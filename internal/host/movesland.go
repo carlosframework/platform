@@ -73,20 +73,21 @@ import (
 // Arming (ruling G17; Plan 5 Task 9a). armPhase1 wires the hooks that exist
 // on main (the guard, park.Local, the own-location lease, RenderHeld, the
 // registry setters, the restore-verification record, the marker writer).
-// ParkLeases, ParkView and ParkAuthorize are the claim's (MoveParks), and
-// ParkRunHeld claim Plan 12's (M5), all set by armMovesParks only once claim
-// Plan 12 lands; nothing stands in for them. landingArmed therefore answers
-// false in production and the pass logs a standing notice instead of
-// landing; the tests arm everything with fakes (movesparkfakes_test.go).
+// ParkLeases, ParkView, ParkAuthorize and ParkLocalAuthorize are the
+// claim's (MoveParks), and ParkRunHeld is park.Engine.RunHeld over the
+// claim's leases (M5), all set by armMovesParks only once the wake-source
+// gate opens (movesWakeSourceRegistered, Plan 5 Task 9b); nothing stands in
+// for them. landingArmed therefore answers false in production and the pass
+// logs a standing notice instead of landing; the tests arm everything with
+// fakes (movesparkfakes_test.go).
 // Under
-// CARLOS_HOST_CLAIM the landing refuses at checking with a recorded reason
-// (ruling G16). The policy its held writes need, hostbox.Policy.Moves, is
-// MovesClaimPolicy (movespolicy.go) and the timers import already selects
-// its Work as held-timers; the refusal stands because the production claim
-// registration (RegisterProductionClaimOwners) requires every owner and the
-// Plan 3 (Inputs, PublicationEvidence, AdmissionEvidence) and Plan 5 (View,
-// Authorize, Evidence, LeaseSet) owners do not exist yet. It lifts when
-// those owners are registered.
+// CARLOS_HOST_CLAIM the landing's held writes select their Work from the
+// claim (Task 7, Q2): the timers as held-timers, the render as held-config
+// and the release as held-release, which the configured step now publishes
+// (T7 only stages under the claim; Paul, 2026-10-12). hostbox.Policy.Moves,
+// MovesClaimPolicy (movespolicy.go), decides them. The landing still refuses
+// at checking with a recorded reason (ruling G16, RollbackClaimWired) until
+// the wake-source gate opens (movesWakeSourceRegistered), and lands after.
 
 // landingStepsPerPass bounds the phases one pass runs.
 const landingStepsPerPass = 8
@@ -111,7 +112,7 @@ const (
 	landStepTimers        = "timers"         // the timers table is the sealed snapshot
 	landStepColumns       = "columns"        // replication and next_due carried over
 	landStepVerify        = "verify"         // the restore-verification entry is gone
-	landStepFilesManifest = "files_manifest" // the prepared files manifest (C8; skipped until it exists)
+	landStepFilesManifest = "files_manifest" // the prepared files manifest's binding (JSON preparedManifest: key, sha256, op, stamp; C8, Task 6)
 	landStepFilesGen      = "files_gen"      // .files-gen written
 	landStepPreInstall    = "pre_install"    // the database's siblings absent before its install (JSON preInstall)
 	landStepInventoryDB   = "inventory_db"   // the installed database and its marker are registered under F (carry (b))
@@ -119,8 +120,10 @@ const (
 	landStepRendered      = "rendered"       // the held render's file, "sha256:<hex>", journalled even when its ack failed (carry (c))
 )
 
-// landingFilesManifestSkipped is what the files_manifest step records while
-// C8 (the prepared-manifest build, region HA spec 1 §5.8) is not on main.
+// landingFilesManifestSkipped is what the files_manifest step recorded
+// before C8 (the prepared-manifest build, Task 6) existed. Nothing writes
+// it now; a journal that holds it counts as not done (filesManifestBuilt),
+// so a replay builds the manifest (ruling Q3 item 2).
 const landingFilesManifestSkipped = "skipped: the prepared files manifest needs C8 (files.BuildPrepared)"
 
 // landingRun is one pass's state for one landing record.
@@ -140,12 +143,13 @@ func parkHooksArmed(cfg moveCfg) bool {
 }
 
 // landingArmed reports whether this box can run the landing: every hook
-// the phases call is wired, the claim's three park hooks and claim Plan 12's
-// RunHeld (M5: the residue parks run under the landing's own lease) among
-// them. In production armMovesParks sets those only with claim Plan 12, so
-// this answers false there until it lands.
+// the phases call is wired, the claim's three park hooks, RunHeld (M5: the
+// residue parks run under the landing's own lease) and the claim's local
+// authorizer (M9: the install's park.Local) among them. In production
+// armMovesParks sets those only once the wake-source gate opens
+// (movesWakeSourceRegistered, Plan 5 Task 9b), so this answers false there.
 func landingArmed(cfg moveCfg) bool {
-	return cfg.Box != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" && parkHooksArmed(cfg) && cfg.ParkRunHeld != nil &&
+	return cfg.Box != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" && parkHooksArmed(cfg) && cfg.ParkRunHeld != nil && cfg.ParkLocalAuthorize != nil &&
 		cfg.OwnLease != nil && cfg.RenderHeld != nil && cfg.ReplaceTimers != nil && cfg.SetReplication != nil &&
 		cfg.SetNextDue != nil && cfg.RemoveVerifyEntry != nil && cfg.WriteGen != nil && cfg.Route != nil &&
 		cfg.FilesDir != nil && cfg.Versioned != nil && cfg.ReleaseReady != nil && cfg.SecretsPriv != nil
@@ -167,7 +171,7 @@ func (w *movesWorker) landingPass(ctx context.Context, s release.Store, rec prov
 		return err
 	}
 	if !landingArmed(cfg) {
-		w.notice(rec.Host+"#landing", "moves: %s: the landing of %s waits: this box's landing is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, rec.Move.ID)
+		w.notice(rec.Host+"#landing", "moves: %s: the landing of %s waits: this box's landing is not armed (the claim's park hooks are set from MoveParks only once this box's moves wake source is registered, Plan 5 Task 9b)", rec.Host, rec.Move.ID)
 		return nil
 	}
 	l := &landingRun{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: rec.Move.ID, Incarnation: rec.Move.Incarnation}}
@@ -480,13 +484,19 @@ func (l *landingRun) ensureLocalDirs() error {
 func (l *landingRun) checking(ctx context.Context) (bool, error) {
 	cfg := l.cfg()
 	host, id := l.rec.Host, l.g.ID
-	// Ruling G16: with host claims on, this box's held writes would need
-	// the claim's selection, and the production registration does not
-	// carry the Plan 3 and Plan 5 owners yet, so no selector exists here.
-	// MovesClaimPolicy (movespolicy.go) is the Policy.Moves half, ready;
-	// this refusal lifts when RegisterProductionClaimOwners has every owner.
+	// Ruling G16, as Task 7 settles it (Q2.3): with host claims on, the
+	// landing's held writes run under the claim's selections (heldRenderer,
+	// heldReleaseHooks, heldTimersReplacer) and MovesClaimPolicy decides
+	// them, but they are granted only once this box's moves source is
+	// registered with the claim. Until the wake-source gate opens
+	// (movesWakeSourceRegistered, Q1's one gate) the landing keeps refusing
+	// here, as before; once it opens it lands. RollbackClaimWired stays
+	// (and stays a legal reason in provision), because old records carry it.
 	if hostwrite.Enabled(os.Getenv) {
-		return l.markRollback(ctx, provision.RollbackClaimWired)
+		if err := movesWakeSourceRegistered(); err != nil {
+			log.Printf("moves: %s: landing %s under CARLOS_HOST_CLAIM before the wake source is registered: %v", host, id, err)
+			return l.markRollback(ctx, provision.RollbackClaimWired)
+		}
 	}
 	rt, err := l.route()
 	if err != nil {
@@ -657,6 +667,8 @@ func (l *landingRun) installSource() installSource {
 			switch why {
 			case refuseFilesOccupied:
 				reason = provision.RollbackFilesOccupied
+			case refuseManifestOccupied:
+				reason = provision.RollbackManifestOccupied
 			case refuseInstallMismatch:
 				reason = provision.RollbackInstallMismatch
 			case refuseConfigChanged:

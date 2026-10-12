@@ -56,7 +56,16 @@ func ExportWake(reg *registry.Registry, host string) (WakeState, error) {
 	if err != nil {
 		return WakeState{}, err
 	}
-	ws := WakeState{V: 1, Host: host, Timers: []WakeTimer{}, NextDue: rt.NextDue, Replication: rt.Replication}
+	return WakeStateOf(host, rows, rt.NextDue, rt.Replication), nil
+}
+
+// WakeStateOf is host's wake state from its timer rows, next wake and
+// replication class, as ExportWake reads them from the registry: an
+// installation that holds the rows it is about to install (a move's
+// sealed timers snapshot) builds its prepared manifest's wake state with
+// it. A finished once-timer is left out, as ExportWake leaves it out.
+func WakeStateOf(host string, rows []registry.Timer, nextDue int64, replication string) WakeState {
+	ws := WakeState{V: 1, Host: host, Timers: []WakeTimer{}, NextDue: nextDue, Replication: replication}
 	for _, t := range rows {
 		if t.Kind == "once" && t.NextAt == 0 {
 			continue
@@ -65,7 +74,7 @@ func ExportWake(reg *registry.Registry, host string) (WakeState, error) {
 			NextAt: t.NextAt, LastAt: t.LastAt, LastStatus: t.LastStatus, LastMs: t.LastMs, Attempts: t.Attempts,
 			CreatedAt: t.CreatedAt, DueAt: t.DueAt, Registration: t.Registration})
 	}
-	return ws, nil
+	return ws
 }
 
 // ImportWake makes host's wake state exactly ws. It validates everything

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
@@ -11,9 +12,11 @@ import (
 )
 
 // The park fakes the moves tests inject (Plan 5 Task 9a). Production has no
-// stand-in for the claim's view or authorizer; these are the rules the
+// stand-in for the claim's view or authorizers; these are the rules the
 // stand-ins had, kept for the tests that do not exercise the real view
-// (movesParkView, movessources_test.go).
+// (movesParkView, movessources_test.go). The rest is the claim's own, as
+// claim Plan 12 landed it (Q10): the claim's lease set and AggregateLeases over the tests' lease
+// table, park.Engine.RunHeld, and the MoveParks local authorizer's wrapper.
 
 // standInView is the tests' park view: the location's objects classified by
 // key, seen from region, and the other side of the move authoritative, which
@@ -61,16 +64,26 @@ func recordView(s release.Store, region, role string) func(context.Context, host
 // so each arm's own operation check (movesArmAuthorize) decides alone.
 func allowParkAuthorize(context.Context, hostclaim.Observed, hostclaim.Obligation) error { return nil }
 
-// allowLocalAuthorize is the tests' claim Plan 12 local authorizer (M9).
-func allowLocalAuthorize(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil }
+// allowLocalAuthorize is the claim's MoveParks local authorizer
+// (claimMoveLocalAuthorizer, M9) over an identity check that passes and the
+// allowing owner: it allows every park-local and refuses anything else.
+var allowLocalAuthorize = claimMoveLocalAuthorizer(func(context.Context) error { return nil }, allowParkAuthorize)
 
-// armParkFakes arms c's park hooks with the tests' fakes: leases, the
-// record-backed stand-in view for region and role, the allowing claim
-// authorizer and claim Plan 12's pieces (testRunHeld, allowLocalAuthorize).
+// claimParkLeases is the claim's park leases over the tests' lease table
+// leases: AggregateLeases with the replica park lease set (M6), as the
+// claim's MoveParks engine resolves them, lending a held lease to RunHeld.
+func claimParkLeases(leases park.Leases) park.Leases {
+	return hostbox.AggregateLeases{Leases: leases, Resolve: hostbox.ReplicaParkLeaseSet}
+}
+
+// armParkFakes arms c's park hooks: the claim's leases over the tests'
+// lease table, the record-backed stand-in view for region and role, the
+// allowing claim authorizer, park.Engine.RunHeld (movesRunHeld, M5) and the
+// claim's local authorizer over the allowing owner.
 func armParkFakes(c *moveCfg, s release.Store, leases park.Leases, region, role string) {
-	c.ParkLeases = leases
+	c.ParkLeases = claimParkLeases(leases)
 	c.ParkView = recordView(s, region, role)
 	c.ParkAuthorize = allowParkAuthorize
-	c.ParkRunHeld = testRunHeld
+	c.ParkRunHeld = movesRunHeld
 	c.ParkLocalAuthorize = allowLocalAuthorize
 }

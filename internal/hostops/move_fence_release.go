@@ -12,10 +12,31 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// FencedTargetOutcome is what one ReleaseFencedTarget step found or wrote,
+// as values, never authority. VerifiedDirty is set only with ErrPending, and
+// only after the fence verified: the target released dirty, which the grant
+// leaves for J4. Every other ErrPending (a withdrawn registration, a spent
+// grant) leaves it unset. Transition is the step's record write, named as the
+// move log names it (moves.TransitionOf over the record before and after the
+// write), and ClaimRolledBack that the step's claim write rolled a landing
+// claim back: the caller logs the write from this evidence, never from a
+// later read (Transition's rule).
+type FencedTargetOutcome struct {
+	VerifiedDirty   bool
+	Transition      *moves.Transition
+	ClaimRolledBack bool
+}
+
 // ReleaseFencedTarget advances one record-first recovery step per grant:
 // record decision, claim release with parks, then record release. Each pass
 // verifies unconsumed authority; completion uses the durable claim evidence.
-func (g *MoveRecoveryGrant) ReleaseFencedTarget(ctx context.Context, ref hostclaim.FenceRef) error {
+func (g *MoveRecoveryGrant) ReleaseFencedTarget(ctx context.Context, ref hostclaim.FenceRef) (FencedTargetOutcome, error) {
+	var out FencedTargetOutcome
+	err := g.releaseFencedTarget(ctx, ref, &out)
+	return out, err
+}
+
+func (g *MoveRecoveryGrant) releaseFencedTarget(ctx context.Context, ref hostclaim.FenceRef, out *FencedTargetOutcome) error {
 	if g == nil || g.state == nil {
 		return ErrPending
 	}
@@ -36,8 +57,15 @@ func (g *MoveRecoveryGrant) ReleaseFencedTarget(ctx context.Context, ref hostcla
 		if err != nil {
 			return err
 		}
-		_, _, err = provision.WriteRecord(provision.WithRecordSequence(ctx), g.w.raw, record.Holder.Key, record.Body, body, record.ETag)
-		return err
+		if _, _, err = provision.WriteRecord(provision.WithRecordSequence(ctx), g.w.raw, record.Holder.Key, record.Body, body, record.ETag); err != nil {
+			return err
+		}
+		if before, err := provision.DecodeRecord(record.Body); err == nil {
+			if t, ok := moves.TransitionOf(before, rec); ok {
+				out.Transition = &t
+			}
+		}
+		return nil
 	}
 	if consumed, ok := hostclaim.ConsumedMoveTargetFence(o.Claim); ok {
 		if consumed != ref || m.Rollback == nil || m.State != provision.MoveRollingBack || rec.Region != m.From {
@@ -78,6 +106,7 @@ func (g *MoveRecoveryGrant) ReleaseFencedTarget(ctx context.Context, ref hostcla
 	}
 	rb := m.Rollback
 	if rb.Dirty {
+		out.VerifiedDirty = true
 		return ErrPending
 	} // J4: a dead dirty target cannot build a return lane.
 	released := rb.TargetPhase == provision.RbTargetReleased && !rb.Dirty
@@ -108,6 +137,7 @@ func (g *MoveRecoveryGrant) ReleaseFencedTarget(ctx context.Context, ref hostcla
 		return err
 	}
 	g.state.active = false
+	landing := false
 	_, err = hostclaim.Update(ctx, g.w.raw, o, func(c *hostclaim.Claim) error {
 		record, err := ReadRecord(ctx, g.w.raw, h.Key)
 		if err != nil {
@@ -125,8 +155,10 @@ func (g *MoveRecoveryGrant) ReleaseFencedTarget(ctx context.Context, ref hostcla
 		}
 		r.Token = fencerelease.New(c.Host, c.Holder.Incarnation, c.Gen, r.OpID, r.RollbackID, r.Target)
 		defer r.Token.Revoke()
+		landing = c.Op.Kind == hostclaim.KindLanding
 		return hostclaim.ReleaseFencedTarget(r)(c)
 	})
+	out.ClaimRolledBack = err == nil && landing
 	return err
 }
 

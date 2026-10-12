@@ -251,3 +251,38 @@ func TestClaimLaunchRouteExistsOnlyInClaimMode(t *testing.T) {
 		t.Fatalf("GET /claim/launch=%d", rec.Code)
 	}
 }
+
+// TestClaimHeldReleaseRouteExistsOnlyInClaimMode (moves Task 7b): the
+// root's held-release route is the claim handler's, and a flag-off mux
+// has none, so an agent's request there reads as unavailable.
+func TestClaimHeldReleaseRouteExistsOnlyInClaimMode(t *testing.T) {
+	legacy := (&Server{Systemctl: func(context.Context, ...string) (string, error) { return "", nil }}).Handler()
+	rec := httptest.NewRecorder()
+	legacy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/claim/held-release", strings.NewReader("{}")))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("flag-off mux answered /claim/held-release with %d", rec.Code)
+	}
+	// Claim mode with moves off (whole-branch fixes, item 6): the route is
+	// not registered, so main's 404 stands rather than the claim handler's
+	// refusal.
+	reached := ""
+	stop := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { reached = r.URL.Path })
+	claimOnly := (&Server{ClaimStop: stop}).Handler()
+	rec = httptest.NewRecorder()
+	claimOnly.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/claim/held-release", strings.NewReader("{}")))
+	if rec.Code != http.StatusNotFound || reached != "" {
+		t.Fatalf("claim mode with moves off answered /claim/held-release with %d (reached %q)", rec.Code, reached)
+	}
+	// Both flags on: the held-release handler is registered and routed.
+	claim := (&Server{ClaimStop: stop, ClaimHeldRelease: stop}).Handler()
+	rec = httptest.NewRecorder()
+	claim.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/claim/held-release", strings.NewReader("{}")))
+	if reached != "/claim/held-release" {
+		t.Fatalf("claim mux did not route /claim/held-release: %q", reached)
+	}
+	rec = httptest.NewRecorder()
+	claim.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/claim/held-release", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /claim/held-release=%d", rec.Code)
+	}
+}

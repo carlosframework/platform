@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,6 +44,29 @@ func Open(ctx context.Context, s release.Store, prefix string) (*Publisher, erro
 		return nil, err
 	}
 	m, etag, _, err := load(ctx, s, prefix)
+	if err != nil {
+		return nil, err
+	}
+	return &Publisher{s: s, prefix: prefix, man: m, etag: etag, next: m.Seq}, nil
+}
+
+// OpenAt is a publisher over the manifest bytes a caller already read and
+// checked, with the token the store answered for them: the publisher's
+// baseline and its compare-and-swap token are exactly those, never a
+// second read (Task 6 fix round 2, finding 2). A manifest replaced at the
+// key after that read makes the first Commit fail (ErrSuperseded) rather
+// than publish over bytes nobody checked.
+func OpenAt(s release.Store, prefix string, body []byte, etag string) (*Publisher, error) {
+	if s == nil {
+		return nil, errors.New("hostfiles: open: no store")
+	}
+	if err := checkPrefix(prefix); err != nil {
+		return nil, err
+	}
+	if etag == "" {
+		return nil, fmt.Errorf("hostfiles: open %s at its read bytes: no token", prefix)
+	}
+	m, err := decode(prefix, body)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +222,29 @@ func (p *Publisher) Commit(ctx context.Context) (int64, error) {
 	}
 	p.man.Seq, p.etag, p.dirty, p.inflight = out.Seq, etag, false, nil
 	return out.Seq, nil
+}
+
+// SetOrigins sets the manifest's carried origin set (Manifest.Origins),
+// sorted and deduplicated. The same set is not a change; a different one
+// goes out with the next Commit.
+func (p *Publisher) SetOrigins(origins []string) {
+	set := map[string]bool{}
+	for _, o := range origins {
+		if o != "" {
+			set[o] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for o := range set {
+		out = append(out, o)
+	}
+	sort.Strings(out)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if slices.Equal(out, p.man.Origins) {
+		return
+	}
+	p.man.Origins, p.dirty = out, true
 }
 
 func (p *Publisher) Dirty() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.dirty }

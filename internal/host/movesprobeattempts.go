@@ -607,8 +607,10 @@ func (p *movesProbeAttempts) recoveryAttempted(ctx context.Context, rec *provisi
 // (Plan 3 Task 5), over the deployment store s, its records and newID, with
 // this worker's data directory and clock. Its RecoveryAttempt is the
 // worker's move log hook (recoveryAttemptLogger), so every recovery probe
-// start it counts is logged (fix round 2, ruling 2). Production builds the
-// journal here once Plan 9b registers the wake source.
+// start it counts is logged (fix round 2, ruling 2). Production's journal
+// is the registered wake source's (movesWakeSources.Open, Plan 5 Task 9b),
+// built the same way before this worker is armed; it reaches this worker's
+// hook through armedMovesWorker (movesWorkerRecoveryAttempt).
 func (w *movesWorker) probeAttempts(s release.Store, records MovesRecordReader, newID func() string) *movesProbeAttempts {
 	return &movesProbeAttempts{Claims: s, Records: records, DataDir: w.cfg.DataDir, Admitted: MovesRecordAdmittedAttempts,
 		NewID: newID, Now: w.cfg.Now, RecoveryAttempt: w.recoveryAttemptLogger(s)}

@@ -1477,3 +1477,416 @@ func TestDestroyedLocalOnlyLogsNoMoveEvent(t *testing.T) {
 		})
 	}
 }
+
+// ---- the target fence (moves after claim Plan 12, Task 5, ruling Q8) ----
+
+// mvTargetFence is a target fence reference, on values.
+var mvTargetFence = hostclaim.FenceRef{Enrollment: strings.Repeat("b", 32), Key: "control/box-fences/" + strings.Repeat("b", 32) + ".json", SHA256: strings.Repeat("c", 64)}
+
+// TestRecoveryPassTargetFenceDecision: on values, when the target's fence has
+// a step left for the grant, and where it sits in the order (Q8): after the
+// flip, ahead of the claim's rollback half and the deadline's rollback, and
+// never once the record carries the consumed fence as its evidence. A dirty
+// target's fence comes after the rollback half, since the grant takes
+// neither half of it.
+func TestRecoveryPassTargetFenceDecision(t *testing.T) {
+	ref := mvTargetFence
+	past := mvT0.Add(-time.Hour)
+	target := func(phase string, dirty bool) func(*provision.Record) {
+		return func(r *provision.Record) { r.Move.Rollback.TargetPhase, r.Move.Rollback.Dirty = phase, dirty }
+	}
+	lost := func(key string) func(*provision.Record) {
+		return func(r *provision.Record) {
+			r.Move.Rollback.TargetPhase, r.Move.Rollback.LossRef = provision.RbTargetLost, key
+		}
+	}
+	committedLoss := func(r *provision.Record) {
+		r.Move.Rollback.TargetPhase, r.Move.Rollback.LossRef, r.Move.Rollback.Evidence = provision.RbTargetReleased, ref.Key, ref.Key
+	}
+	restoring := func(phase, exec string) *hostclaim.Claim {
+		return mvClaim(hostclaim.KindRestoring, phase, func(c *hostclaim.Claim) { c.Op.Exec = exec })
+	}
+	for _, c := range []struct {
+		name     string
+		claim    *hostclaim.Claim
+		rec      provision.Record
+		consumed bool
+		action   moveRecoveryAction
+		half     hostops.MoveRecoveryClaimAction
+	}{
+		{"moving/sealed, record landing: the flip, never the fence", mvClaim(hostclaim.KindMoving, hostclaim.PhaseSealed), mvRecord(provision.MoveLanding), false, moveActClaim, hostops.RecoveryMoveFlip},
+		{"a landing: the fence rolls the record back", mvClaim(hostclaim.KindLanding, "probing"), mvRecord(provision.MoveLanding), false, moveActFence, ""},
+		{"a landing past its deadline: the fence, not the deadline's rollback", mvClaim(hostclaim.KindLanding, "probing"),
+			mvRecord(provision.MoveLanding, func(r *provision.Record) { r.Move.LandingDeadline = &past }), false, moveActFence, ""},
+		{"rolling back, the claim landing: the fence, not the rollback half", mvClaim(hostclaim.KindLanding, "probing"), mvRecord(provision.MoveRollingBack), false, moveActFence, ""},
+		{"rolling back, the target lost under this fence: the fence (its claim half)", mvClaim(hostclaim.KindLanding, "probing"), mvRecord(provision.MoveRollingBack, lost(ref.Key)), false, moveActFence, ""},
+		{"rolling back, the target lost under another loss (J4): not the fence", restoring(hostclaim.PhaseReleased, "none"), mvRecord(provision.MoveRollingBack, lost("control/host-loss/other")), false, moveActNone, ""},
+		{"released clean, the claim restoring/releasing under the target: the fence", restoring(hostclaim.PhaseReleasing, "uk-box"), mvRecord(provision.MoveRollingBack, target(provision.RbTargetReleased, false)), false, moveActFence, ""},
+		{"released clean, the claim past releasing: not the fence", restoring(hostclaim.PhaseClaimed, "ie-box"), mvRecord(provision.MoveRollingBack, target(provision.RbTargetReleased, false)), false, moveActNone, ""},
+		{"cleaned: nothing left for the fence", restoring(hostclaim.PhaseOpened, "ie-box"), mvRecord(provision.MoveRollingBack, target(provision.RbTargetCleaned, false)), false, moveActNone, ""},
+		{"dirty, the claim landing: the rollback half first", mvClaim(hostclaim.KindLanding, "probing"), mvRecord(provision.MoveRollingBack, target(provision.RbTargetReleased, true)), false, moveActClaim, hostops.RecoveryMoveRollback},
+		{"dirty, the claim restoring: the fence (which leaves it to J4)", restoring(hostclaim.PhaseReleasing, "uk-box"), mvRecord(provision.MoveRollingBack, target(provision.RbTargetReleased, true)), false, moveActFence, ""},
+		{"a committed landing: never the fence", mvClaim(hostclaim.KindLanding, hostclaim.PhaseCommitted), mvRecord(provision.MoveLanding), false, moveActNone, ""},
+		{"consumed, the loss not yet on the record: the fence", restoring(hostclaim.PhaseReleased, "none"), mvRecord(provision.MoveRollingBack, lost(ref.Key)), true, moveActFence, ""},
+		{"consumed, LossRef and Evidence the fence: stop", restoring(hostclaim.PhaseReleased, "none"), mvRecord(provision.MoveRollingBack, committedLoss), true, moveActNone, ""},
+		{"consumed, the target released on its own evidence: stop", restoring(hostclaim.PhaseReleased, "none"), mvRecord(provision.MoveRollingBack, target(provision.RbTargetReleased, false)), true, moveActNone, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := decideMoveRecovery(moveRecoveryInput{Now: mvT0, Claim: c.claim, Rec: c.rec, TargetFence: &ref, TargetFenceConsumed: c.consumed})
+			if got.Action != c.action || got.Claim != c.half || got.Record != "" {
+				t.Fatalf("decided %+v, want %s %s", got, c.action, c.half)
+			}
+		})
+	}
+	// With no fence, a landing past its deadline is the deadline's rollback,
+	// as before.
+	d := decideMoveRecovery(moveRecoveryInput{Now: mvT0, Claim: mvClaim(hostclaim.KindLanding, "probing"),
+		Rec: mvRecord(provision.MoveLanding, func(r *provision.Record) { r.Move.LandingDeadline = &past })})
+	if d.Action != moveActRecord || d.Record != hostops.RecoveryMoveDeadlineRollback {
+		t.Fatalf("no fence, past the deadline: %+v", d)
+	}
+}
+
+// fencedTargetWorld is the landing world (j4LandingMove) with its target,
+// uk-box, terminated: the regional worker's fence for it in the bucket, and
+// the pass's fence authority binding it to uk. calls lists the fences the
+// pass's fence calls named.
+func fencedTargetWorld(t *testing.T, code string) (*movePassWorld, hostclaim.FenceRef, func() []hostclaim.FenceRef) {
+	t.Helper()
+	w := landingMovePass(t, code)
+	w.auth = oneBoxFenceAuthority{c7MoveAuthority{region: "uk"}}
+	ref := terminatedSourceFence(t, w.fx, "uk-box", "ie-box")
+	if c := w.claim(t); c.Op.Intent["target_enrollment"] != ref.Enrollment {
+		t.Fatalf("the fence is not the target's: %s, claim %s", ref.Enrollment, c.Op.Intent["target_enrollment"])
+	}
+	var mu sync.Mutex
+	var seen []hostclaim.FenceRef
+	w.fx.srv.moveFenceCall = func(r hostclaim.FenceRef) { mu.Lock(); seen = append(seen, r); mu.Unlock() }
+	return w, ref, func() []hostclaim.FenceRef {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]hostclaim.FenceRef(nil), seen...)
+	}
+}
+
+// TestRecoveryPassReleasesAFencedTargetInThreePasses (Q8): a landing whose
+// target was terminated. The grant takes one step a pass, record first: the
+// record's rollback with the target lost under the fence, then the claim's
+// release that consumes it, then the record's loss commit (released, the
+// fence as its evidence). Each pass writes one object; the fourth writes
+// nothing. The console logs its writes: the rollback, the claim's rollback
+// and the target's release.
+func TestRecoveryPassReleasesAFencedTargetInThreePasses(t *testing.T) {
+	w, ref, calls := fencedTargetWorld(t, "code-mvpass-fence")
+	claim := claimBytes(t, w.fx, j4Host)
+
+	w.pass(t)
+	rec := w.record(t)
+	rb := rec.Move.Rollback
+	if rec.Move.State != provision.MoveRollingBack || rec.Region != "ie" || rb == nil || rb.Reason != provision.RollbackTargetFenced || rb.TargetPhase != provision.RbTargetLost || rb.LossRef != ref.Key {
+		t.Fatalf("the first pass: region %s %+v %+v", rec.Region, rec.Move, rb)
+	}
+	if claimBytes(t, w.fx, j4Host) != claim {
+		t.Fatal("the record's pass wrote the claim too")
+	}
+
+	w.pass(t)
+	c := w.claim(t)
+	if got, ok := hostclaim.ConsumedMoveTargetFence(c); !ok || got != ref || c.Op.Kind != hostclaim.KindRestoring {
+		t.Fatalf("the second pass did not consume the fence: %+v %v %+v", got, ok, c.Op)
+	}
+	if after := w.record(t); after.RecordSeq != rec.RecordSeq {
+		t.Fatalf("the claim's pass wrote the record: %d after %d", after.RecordSeq, rec.RecordSeq)
+	}
+
+	claim = claimBytes(t, w.fx, j4Host)
+	w.pass(t)
+	rec = w.record(t)
+	rb = rec.Move.Rollback
+	if rb.TargetPhase != provision.RbTargetReleased || rb.Dirty || rb.Evidence != ref.Key || rb.LossRef != ref.Key {
+		t.Fatalf("the third pass did not commit the loss on the record: %+v", rb)
+	}
+	if claimBytes(t, w.fx, j4Host) != claim {
+		t.Fatal("the record's loss commit wrote the claim")
+	}
+
+	w.pass(t)
+	if after := w.record(t); after.RecordSeq != rec.RecordSeq || claimBytes(t, w.fx, j4Host) != claim {
+		t.Fatalf("the fourth pass wrote: record %d after %d", after.RecordSeq, rec.RecordSeq)
+	}
+	for i, r := range calls() {
+		if r != ref {
+			t.Fatalf("call %d named %+v, not the target's fence %+v", i, r, ref)
+		}
+	}
+	log := moveLogOf(t, w)
+	if ev := log["rolling_back"]; ev.Actor != "console" || ev.Fields["reason"] != provision.RollbackTargetFenced {
+		t.Fatalf("the fenced rollback's entry: %+v in %+v", ev, log)
+	}
+	if ev := log["rolling_back-target-released"]; ev.Actor != "console" || ev.Event != provision.RbTargetReleased {
+		t.Fatalf("the loss commit's entry: %+v in %+v", ev, log)
+	}
+	if ev := log["claim-rollback"]; ev.Actor != "console" || ev.Event != "claim_rollback" {
+		t.Fatalf("the claim release's rollback entry: %+v in %+v", ev, log)
+	}
+	if p := w.paged(t); len(p) != 0 {
+		t.Fatalf("a clean fenced target paged: %+v", p)
+	}
+}
+
+// TestRecoveryPassFenceBeatsTheDeadlineRollback (Q8): a landing past its
+// deadline whose target was terminated is rolled back by the fence (the
+// grant does both halves), not by the deadline.
+func TestRecoveryPassFenceBeatsTheDeadlineRollback(t *testing.T) {
+	w, ref, _ := fencedTargetWorld(t, "code-mvpass-fence-deadline")
+	past := time.Now().UTC().Add(-time.Minute)
+	j17SetRecord(t, w.fx, func(r *provision.Record) { r.Move.LandingDeadline = &past })
+	w.pass(t)
+	rb := w.record(t).Move.Rollback
+	if rb == nil || rb.Reason != provision.RollbackTargetFenced || rb.TargetPhase != provision.RbTargetLost || rb.LossRef != ref.Key {
+		t.Fatalf("the deadline won: %+v", rb)
+	}
+}
+
+// TestRecoveryPassFlipsBeforeTheFence (Q8): with the claim still moving/sealed
+// and the record landing, the pass writes the flip and does not call the
+// fence (the grant refuses a moving claim). The fence follows on the next
+// pass.
+func TestRecoveryPassFlipsBeforeTheFence(t *testing.T) {
+	d := decideMoveRecovery(moveRecoveryInput{Now: mvT0, Claim: mvClaim(hostclaim.KindMoving, hostclaim.PhaseSealed), Rec: mvRecord(provision.MoveLanding), TargetFence: &mvTargetFence})
+	if d.Action != moveActClaim || d.Claim != hostops.RecoveryMoveFlip {
+		t.Fatalf("decided %+v, want the flip", d)
+	}
+	w, ref, calls := fencedTargetWorld(t, "code-mvpass-fence-flip")
+	w.setClaim(t, func(c *hostclaim.Claim) {
+		c.Op.Kind, c.Op.Phase, c.Op.Exec = hostclaim.KindMoving, hostclaim.PhaseSealed, ""
+		c.Op.Participants = []string{"ie-box", "uk-box"}
+	})
+	w.pass(t)
+	if c := w.claim(t); c.Op.Kind != hostclaim.KindLanding {
+		t.Fatalf("not flipped: %+v", c.Op)
+	}
+	if n := len(calls()); n != 0 {
+		t.Fatalf("the flip's pass called the fence %d times", n)
+	}
+	if m := w.record(t).Move; m.State != provision.MoveLanding {
+		t.Fatalf("the flip's pass rolled the record back: %+v", m)
+	}
+	w.pass(t)
+	if rb := w.record(t).Move.Rollback; rb == nil || rb.LossRef != ref.Key {
+		t.Fatalf("the fence did not follow the flip: %+v", rb)
+	}
+}
+
+// TestRecoveryPassLeavesADirtyFencedTargetToJ4AndPagesOnce (Q8): a target
+// terminated after it released dirty holds writes the source does not have.
+// The grant refuses it (no return lane can be built from a dead box), so the
+// pass writes nothing for the fence, pages once that an operator must declare
+// the target lost, and leaves it for J4.
+func TestRecoveryPassLeavesADirtyFencedTargetToJ4AndPagesOnce(t *testing.T) {
+	w, _, calls := fencedTargetWorld(t, "code-mvpass-fence-dirty")
+	rbID := dirtyFencedRollback(t, w)
+	w.pass(t) // the claim's rollback half, which the fence does not take for a dirty target
+	if c := w.claim(t); c.Op.Kind != hostclaim.KindRestoring || c.Op.Intent["rollback"] != rbID {
+		t.Fatalf("the rollback half: %+v", c.Op)
+	}
+	if n := len(calls()); n != 0 {
+		t.Fatalf("the fence was called before the rollback half: %d", n)
+	}
+	claim, rec := claimBytes(t, w.fx, j4Host), w.record(t)
+	w.pass(t)
+	w.pass(t)
+	w.advance(2 * time.Hour)
+	w.pass(t)
+	if n := len(calls()); n == 0 {
+		t.Fatal("the fence was never tried: its verification is the page's evidence")
+	}
+	if after := w.record(t); after.RecordSeq != rec.RecordSeq || claimBytes(t, w.fx, j4Host) != claim {
+		t.Fatalf("a dirty fenced target was written: %+v", after.Move.Rollback)
+	}
+	p := w.paged(t)
+	if len(p) != 1 {
+		t.Fatalf("pages %+v, want one", p)
+	}
+	subject, body := moveTargetFencedDirtyPage(j4Host, w.id, "uk-box", "uk", "ie")
+	if p[0].Level != alerting.LevelIncident || p[0].Subject != subject || p[0].Body != body {
+		t.Fatalf("the page: %+v", p[0])
+	}
+	if !strings.Contains(body, "--declare-lost uk-box") || !strings.Contains(body, j4Host) {
+		t.Fatalf("the page does not say how to declare the target lost: %q", body)
+	}
+}
+
+// dirtyFencedRollback puts the fenced world at a rollback whose target
+// released dirty, the claim still landing, and returns the rollback's id.
+func dirtyFencedRollback(t *testing.T, w *movePassWorld) string {
+	t.Helper()
+	rbID, at := newRollbackID(t), time.Now().UTC().Add(-time.Minute)
+	deadline := at.Add(time.Hour)
+	j17SetRecord(t, w.fx, func(r *provision.Record) {
+		r.Region = "ie"
+		r.Move.State = provision.MoveRollingBack
+		r.Move.Rollback = &provision.MoveRollback{ID: rbID, RequestedAt: &at, Reason: provision.RollbackLandingDeadline, TargetPhase: provision.RbTargetReleased, Dirty: true,
+			SourcePhase: provision.RbSourceWaiting, ReleaseDeadline: &deadline}
+	})
+	return rbID
+}
+
+// TestRecoveryPassPagesOnlyAVerifiedDirtyTarget (Task 5 fix round 1, item
+// 1): the dirty page rests only on the grant's verified-dirty outcome. The
+// move's registration withdrawn from the admission between the pass's
+// observation and the fence call makes the grant answer ErrPending before it
+// verifies anything: the pass sends no page, then or on a later pass.
+func TestRecoveryPassPagesOnlyAVerifiedDirtyTarget(t *testing.T) {
+	w, _, calls := fencedTargetWorld(t, "code-mvpass-fence-dirty-admission")
+	dirtyFencedRollback(t, w)
+	w.pass(t) // the claim's rollback half
+	ctx := context.Background()
+	withdraw := func(hostclaim.FenceRef) {
+		body, etag, err := w.fx.rel.Get(ctx, "apps/bab/titogo/admission.json")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var a hostops.AppAdmission
+		if err := json.Unmarshal(body, &a); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, ok := a.Registrations[w.id]; !ok {
+			return
+		}
+		delete(a.Registrations, w.id)
+		if body, err = json.Marshal(a); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := w.fx.rel.Put(ctx, "apps/bab/titogo/admission.json", body, etag); err != nil {
+			t.Error(err)
+		}
+	}
+	w.fx.srv.moveFenceCall = withdraw
+	w.pass(t)
+	w.pass(t)
+	if len(calls()) != 0 {
+		t.Fatal("the seam was replaced; the world's own counter should not run")
+	}
+	if p := w.paged(t); len(p) != 0 {
+		t.Fatalf("paged without a verified fence: %+v", p)
+	}
+}
+
+// TestRecoveryPassLogsOnlyItsOwnFenceWrites (Task 5 fix round 1, item 2):
+// the console logs a fence step from the grant's own evidence, never from a
+// record read after it. A box's record write that lands just after the
+// grant's write (the claim's release, then the record's rollback) is not
+// logged as the console's, and the console's own entries are all there:
+// claim_rollback for the claim's step, rolling_back for the record's.
+func TestRecoveryPassLogsOnlyItsOwnFenceWrites(t *testing.T) {
+	recordKey := provision.RecordKey("bab", "titogo", j4Host)
+	claimKey, err := hostclaim.Key(j4Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// landAfter writes the record once, as the source box would (its
+	// rollback's source phase), right after the next accepted Put of key.
+	landAfter := func(t *testing.T, w *movePassWorld, key string) *bool {
+		t.Helper()
+		st := w.fx.rel.(*deletableStore)
+		landed := new(bool)
+		st.afterPut = func(_ context.Context, k string) {
+			if k != key {
+				return
+			}
+			st.afterPut = nil
+			*landed = true
+			j17SetRecord(t, w.fx, func(r *provision.Record) {
+				if r.Move != nil && r.Move.Rollback != nil {
+					r.Move.Rollback.SourcePhase = provision.RbSourceRestoring
+				}
+			})
+		}
+		t.Cleanup(func() { st.afterPut = nil })
+		return landed
+	}
+	notTheConsoles := func(t *testing.T, w *movePassWorld) {
+		t.Helper()
+		if ev, ok := moveLogOf(t, w)["rolling_back-source-"+provision.RbSourceRestoring]; ok {
+			t.Fatalf("the box's write was logged as the console's: %+v", ev)
+		}
+	}
+	t.Run("the claim's step", func(t *testing.T) {
+		w, _, _ := fencedTargetWorld(t, "code-mvpass-fence-log-claim")
+		w.pass(t) // the record's rollback
+		landed := landAfter(t, w, claimKey)
+		w.pass(t) // the claim's release, which rolls the landing claim back
+		if !*landed {
+			t.Fatal("the box's write did not land after the claim's step")
+		}
+		if ev := moveLogOf(t, w)["claim-rollback"]; ev.Actor != "console" || ev.Event != "claim_rollback" {
+			t.Fatalf("the claim's rollback was not logged: %+v in %+v", ev, moveLogOf(t, w))
+		}
+		notTheConsoles(t, w)
+	})
+	t.Run("the record's step", func(t *testing.T) {
+		w, _, _ := fencedTargetWorld(t, "code-mvpass-fence-log-record")
+		landed := landAfter(t, w, recordKey)
+		w.pass(t) // the record's rollback
+		if !*landed {
+			t.Fatal("the box's write did not land after the record's step")
+		}
+		log := moveLogOf(t, w)
+		if ev := log["rolling_back"]; ev.Actor != "console" || ev.Fields["reason"] != provision.RollbackTargetFenced {
+			t.Fatalf("the fenced rollback was not logged: %+v in %+v", ev, log)
+		}
+		if _, ok := log["claim-rollback"]; ok {
+			t.Fatalf("a record step logged a claim rollback: %+v", log)
+		}
+		notTheConsoles(t, w)
+	})
+}
+
+// TestRecoveryPassStopsCallingTheFenceOnceConsumed (Q8): once the claim
+// carries the consumed fence and the record its loss (LossRef and Evidence
+// the fence's key), the pass never calls the fence again.
+func TestRecoveryPassStopsCallingTheFenceOnceConsumed(t *testing.T) {
+	w, ref, calls := fencedTargetWorld(t, "code-mvpass-fence-stop")
+	for range 3 {
+		w.pass(t)
+	}
+	if rb := w.record(t).Move.Rollback; rb == nil || rb.LossRef != ref.Key || rb.Evidence != ref.Key {
+		t.Fatalf("not at the stop condition: %+v", rb)
+	}
+	n := len(calls())
+	if n != 3 {
+		t.Fatalf("%d fence calls for three steps", n)
+	}
+	for range 3 {
+		w.pass(t)
+	}
+	if got := len(calls()); got != n {
+		t.Fatalf("the fence was called %d more times after its loss was committed", got-n)
+	}
+}
+
+// TestRecoveryPassReadsTheConsumedFenceNotTheBucket (Q8): after the claim
+// consumed the fence, the pass takes the reference from the claim, never the
+// bucket: the fence object deleted, the record's loss commit still follows.
+func TestRecoveryPassReadsTheConsumedFenceNotTheBucket(t *testing.T) {
+	w, ref, calls := fencedTargetWorld(t, "code-mvpass-fence-consumed")
+	w.pass(t)
+	w.pass(t)
+	if _, ok := hostclaim.ConsumedMoveTargetFence(w.claim(t)); !ok {
+		t.Fatal("the fence was not consumed in two passes")
+	}
+	if err := w.fx.rel.(*deletableStore).Delete(context.Background(), ref.Key); err != nil {
+		t.Fatal(err)
+	}
+	w.pass(t)
+	if rb := w.record(t).Move.Rollback; rb == nil || rb.TargetPhase != provision.RbTargetReleased || rb.Evidence != ref.Key {
+		t.Fatalf("the loss commit did not follow the deleted fence: %+v", rb)
+	}
+	if got := calls(); len(got) != 3 || got[2] != ref {
+		t.Fatalf("the third call: %+v", got)
+	}
+}

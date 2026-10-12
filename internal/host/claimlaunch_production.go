@@ -14,13 +14,24 @@ import (
 )
 
 // ClaimRootWithLaunch is the claim-mode root handler with the isolated
-// launch route beside the existing claim verbs.
+// launch route beside the existing claim verbs, and the moves held-release
+// route (Task 7b), which is nil, and refuses, unless CARLOS_MOVES_PHASE1 is
+// on (WithProductionMovesHeldRelease).
 type ClaimRootWithLaunch struct {
-	Root   ClaimRootHTTP
-	Launch *ClaimLaunchRoot
+	Root        ClaimRootHTTP
+	Launch      *ClaimLaunchRoot
+	HeldRelease http.Handler
 }
 
 func (h ClaimRootWithLaunch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == heldReleasePath {
+		if h.HeldRelease == nil {
+			http.Error(w, "refused", http.StatusServiceUnavailable)
+			return
+		}
+		h.HeldRelease.ServeHTTP(w, r)
+		return
+	}
 	if r.URL.Path != "/claim/launch" {
 		h.Root.ServeHTTP(w, r)
 		return

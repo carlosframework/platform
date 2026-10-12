@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/termfence"
+	"github.com/superfly/ltx"
 	"strings"
 	"testing"
 )
@@ -34,9 +35,9 @@ func (a *plan12BumpFence) ValidateFence(ctx context.Context, f termfence.Record)
 	return a.c7ReplayAuthority.ValidateFence(ctx, f)
 }
 func TestPlan12RecoveryFenceGrant(t *testing.T) {
-	for _, mode := range []string{"ok", "admitted", "installed", "from-landing", "from-restoring", "record-released", "changed-sequence", "dirty", "escaped", "wrong-ref"} {
+	for _, mode := range []string{"ok", "admitted", "installed", "from-landing", "from-restoring", "record-released", "changed-sequence", "dirty", "dirty-unregistered", "escaped", "wrong-ref"} {
 		t.Run(mode, func(t *testing.T) {
-			w := newC7World(t, func(c *hostclaim.Claim, r *provision.Record, _ *AppAdmission) {
+			w := newC7World(t, func(c *hostclaim.Claim, r *provision.Record, a *AppAdmission) {
 				c.Op.Kind, c.Op.Phase, c.Op.Exec = hostclaim.KindLanding, hostclaim.PhaseProbing, "source"
 				c.Op.Intent["source"], c.Op.Intent["target"], c.Op.Intent["to"], c.Op.Intent["target_enrollment"] = "target", "source", "ie", strings.Repeat("a", 32)
 				c.Op.Participants = []string{"target", "source"}
@@ -45,7 +46,12 @@ func TestPlan12RecoveryFenceGrant(t *testing.T) {
 				r.Region = "uk"
 				r.Move.From, r.Move.To, r.Move.State = "uk", "ie", provision.MoveRollingBack
 				at := r.CreatedAt
-				r.Move.Rollback = &provision.MoveRollback{ID: "rb_abcdefghijklmnopqrstuvwxyz", Reason: provision.RollbackTargetFenced, Evidence: "control/box-fences/" + strings.Repeat("a", 32) + ".json", RequestedAt: &at, TargetPhase: provision.RbTargetLost, LossRef: "control/box-fences/" + strings.Repeat("a", 32) + ".json", LostAt: &at, SourcePhase: provision.RbSourceWaiting, Dirty: mode == "dirty"}
+				r.Move.Rollback = &provision.MoveRollback{ID: "rb_abcdefghijklmnopqrstuvwxyz", Reason: provision.RollbackTargetFenced, Evidence: "control/box-fences/" + strings.Repeat("a", 32) + ".json", RequestedAt: &at, TargetPhase: provision.RbTargetLost, LossRef: "control/box-fences/" + strings.Repeat("a", 32) + ".json", LostAt: &at, SourcePhase: provision.RbSourceWaiting, Dirty: mode == "dirty" || mode == "dirty-unregistered"}
+				if mode == "dirty-unregistered" {
+					// The registration gone: the grant refuses before it
+					// verifies the fence, so the refusal is not verified-dirty.
+					delete(a.Registrations, c.Op.ID)
+				}
 				if mode == "admitted" || mode == "installed" {
 					c.Holder.Session = 7
 					c.Holder.Stamp = 7
@@ -100,6 +106,7 @@ func TestPlan12RecoveryFenceGrant(t *testing.T) {
 				ref.SHA256 = strings.Repeat("e", 64)
 			}
 			var escaped *MoveRecoveryGrant
+			var out FencedTargetOutcome
 			run := func() error {
 				return w.control.RunRecovery(t.Context(), func(ctx context.Context) error {
 					return runMoveRecovery(ctx, w.claim(t), func(ctx context.Context, g *MoveRecoveryGrant) error {
@@ -107,13 +114,20 @@ func TestPlan12RecoveryFenceGrant(t *testing.T) {
 							escaped = g
 							return nil
 						}
-						return g.ReleaseFencedTarget(ctx, ref)
+						var err error
+						out, err = g.ReleaseFencedTarget(ctx, ref)
+						return err
 					}, authority)
 				})
 			}
 			err := run()
 			if mode == "escaped" {
-				err = escaped.ReleaseFencedTarget(t.Context(), ref)
+				out, err = escaped.ReleaseFencedTarget(t.Context(), ref)
+			}
+			// Only a dirty target behind a verified fence is verified-dirty
+			// (Task 5 fix round 1, item 1).
+			if (mode == "dirty") != out.VerifiedDirty || (mode == "dirty" || mode == "dirty-unregistered") && !errors.Is(err, ErrPending) {
+				t.Fatalf("%s: verified-dirty %v, err %v", mode, out.VerifiedDirty, err)
 			}
 			if mode != "ok" && mode != "admitted" && mode != "installed" && mode != "from-landing" && mode != "from-restoring" && mode != "record-released" {
 				if err == nil {
@@ -127,12 +141,29 @@ func TestPlan12RecoveryFenceGrant(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The outcome carries the step's own write (Task 5 fix round 1,
+			// item 2): the record's transition, or the claim's rollback.
+			wantEvent := map[string]string{"from-landing": "rolling_back", "from-restoring": "declared_lost"}[mode]
+			if got := ""; out.Transition != nil || wantEvent != "" {
+				if out.Transition != nil {
+					got = out.Transition.Event
+				}
+				if got != wantEvent {
+					t.Fatalf("%s: the record's transition %q, want %q", mode, got, wantEvent)
+				}
+			}
+			if wantRollback := mode == "ok" || mode == "admitted" || mode == "installed"; out.ClaimRolledBack != wantRollback {
+				t.Fatalf("%s: claim rollback %v, want %v", mode, out.ClaimRolledBack, wantRollback)
+			}
 			if mode == "from-landing" || mode == "from-restoring" {
 				if mode == "from-landing" && w.claim(t).Claim.Op.Kind != hostclaim.KindLanding {
 					t.Fatal("record-first pass changed claim")
 				}
 				if err := run(); err != nil {
 					t.Fatal("claim pass", err)
+				}
+				if out.Transition != nil || out.ClaimRolledBack != (mode == "from-landing") {
+					t.Fatalf("%s: the claim pass's outcome %+v", mode, out)
 				}
 			}
 			o := w.claim(t)
@@ -293,7 +324,10 @@ func plan12GrantLossMaximum(t *testing.T, w *c7World) {
 		s := l.WriteSources[0]
 		return []hostclaim.ValidatedWriteSource{{Reason: s.Reason, Box: s.Box, Session: s.Session, Generation: s.Generation, Region: s.Region, Baseline: s.Baseline, RemoteMaxTXID: 7}}, nil
 	}}}
-	admitted, err := writer.Admit(t.Context(), o, in, &genselect.Plan{Generation: "src", MaxTXID: 3})
+	// The restore plan's selected files reach its maximum
+	// (genselect.GenerationMax, moves Task 4).
+	root := genselect.File{Key: strings.TrimSuffix(o.Claim.Holder.Location, "/") + "/g-src/0009/" + ltx.FormatFilename(1, 3), VersionID: "v1", Level: 9, MinTXID: 1, MaxTXID: 3, Size: 100}
+	admitted, err := writer.Admit(t.Context(), o, in, &genselect.Plan{Generation: "src", Files: []genselect.File{root}, Root: &root, MaxTXID: 3})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1194,7 +1194,7 @@ func TestJournalSweepWaitsForTheTargetPark(t *testing.T) {
 		t.Fatalf("never reached %s: %v", h.rbAt, h.rbHits)
 	}
 	w := &movesWorker{cfg: h.rollbackCfg(t), mirrors: map[string]lease.MirrorStore{}}
-	w.sweepFinalJournals([]provision.Record{h.read(t, p1Host)})
+	w.sweepFinalJournals(context.Background(), h.s, []provision.Record{h.read(t, p1Host)})
 	if _, err := os.Stat(moves.JournalDir(h.tdir, p1Host, p1ID)); err != nil {
 		t.Fatalf("the sweep parked a journal whose cleaning is under way: %v", err)
 	}

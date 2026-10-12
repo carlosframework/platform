@@ -1675,6 +1675,12 @@ const (
 	// installation registered them, so nothing retired them). They are not
 	// the landing's to clear (final review, finding 1).
 	RollbackFilesOccupied = "the files directory already holds files this move did not write"
+	// RollbackManifestOccupied: the prepared files manifest's key under the
+	// location already holds a manifest this landing did not write (moves
+	// Task 6, C8). The prepared manifest is create-only and the landing's
+	// replay reads its own bytes back; anything else there is not the
+	// landing's to replace.
+	RollbackManifestOccupied = "the destination already holds a files manifest this move did not write"
 	// RollbackProbeAttempts: the probe used every attempt it was given
 	// without the app answering (§7.7).
 	RollbackProbeAttempts = "the probe ran out of attempts"
@@ -1719,6 +1725,8 @@ func MoveMarkRollback(g MoveGuard, reason string) func(*Record) error {
 			rec.Move.Reason = RollbackInstallMismatch
 		case RollbackFilesOccupied:
 			rec.Move.Reason = RollbackFilesOccupied
+		case RollbackManifestOccupied:
+			rec.Move.Reason = RollbackManifestOccupied
 		case RollbackProbeAttempts:
 			rec.Move.Reason = RollbackProbeAttempts
 		case RollbackCommitDeadline:
@@ -1932,6 +1940,11 @@ const (
 	// did not write after the source's own pre-move files were parked. A
 	// rollback whose source is at local.
 	StuckReturnFilesOccupied = "the files directory holds files the return did not write"
+	// StuckReturnManifestOccupied: a dirty return's install found the
+	// prepared files manifest's key under the source's location holding a
+	// manifest it did not write (moves Task 6, C8). A rollback whose source
+	// is at local.
+	StuckReturnManifestOccupied = "the source already holds a files manifest the return did not write"
 	// StuckReturnInstallMismatch: the database a dirty return built from its
 	// lane does not verify. A rollback whose source is at configured, where
 	// the database is installed.
@@ -2034,6 +2047,8 @@ func MoveRollBack(g MoveGuard, rbID, reason string, now time.Time) func(*Record)
 			rb.Reason = RollbackInstallMismatch
 		case RollbackFilesOccupied:
 			rb.Reason = RollbackFilesOccupied
+		case RollbackManifestOccupied:
+			rb.Reason = RollbackManifestOccupied
 		case RollbackProbeAttempts:
 			rb.Reason = RollbackProbeAttempts
 		case RollbackCommitDeadline:
@@ -2061,7 +2076,7 @@ func MoveRollBack(g MoveGuard, rbID, reason string, now time.Time) func(*Record)
 func recordedRollbackReason(r string) bool {
 	switch r {
 	case RollbackConfigChanged, RollbackLandingDeadline, RollbackClaimWired, RollbackLandingLayout, RollbackInstallMismatch,
-		RollbackFilesOccupied, RollbackProbeAttempts, RollbackCommitDeadline, RollbackDeclaredLost, RollbackTargetFenced, RollbackProbeUnpriced:
+		RollbackFilesOccupied, RollbackManifestOccupied, RollbackProbeAttempts, RollbackCommitDeadline, RollbackDeclaredLost, RollbackTargetFenced, RollbackProbeUnpriced:
 		return true
 	}
 	return false
@@ -2200,9 +2215,9 @@ func MoveRecordRecoveryInputs(g MoveGuard, rbID string, in MoveInputs) func(*Rec
 //     verified (a clean return's verification, INV-4), or a revert (its
 //     verify);
 //   - StuckRecoveryProbeAttempts: a rollback whose source is at probing;
-//   - StuckReturnFilesOccupied and StuckReturnUnknownStamp: a dirty
-//     rollback whose source is at local (the shared installer, Plan 4
-//     Task 3);
+//   - StuckReturnFilesOccupied, StuckReturnManifestOccupied and
+//     StuckReturnUnknownStamp: a dirty rollback whose source is at local
+//     (the shared installer, Plan 4 Task 3; the prepared manifest, Task 6);
 //   - StuckReturnInstallMismatch: a dirty rollback whose source is at
 //     configured;
 //   - StuckReturnTargetDatabase, StuckReturnTargetChanged and
@@ -2238,6 +2253,8 @@ func MoveMarkStuck(g MoveGuard, reason string) func(*Record) error {
 			why = StuckRevertProbeBudget
 		case StuckReturnFilesOccupied:
 			why = StuckReturnFilesOccupied
+		case StuckReturnManifestOccupied:
+			why = StuckReturnManifestOccupied
 		case StuckReturnInstallMismatch:
 			why = StuckReturnInstallMismatch
 		case StuckReturnUnknownStamp:
@@ -2265,7 +2282,7 @@ func MoveMarkStuck(g MoveGuard, reason string) func(*Record) error {
 					ok = rb.SourcePhase == RbSourceRestoring || rb.SourcePhase == RbSourceVerified
 				case StuckRecoveryProbeAttempts:
 					ok = rb.SourcePhase == RbSourceProbing
-				case StuckReturnFilesOccupied, StuckReturnUnknownStamp:
+				case StuckReturnFilesOccupied, StuckReturnManifestOccupied, StuckReturnUnknownStamp:
 					ok = rb.Dirty && rb.SourcePhase == RbSourceLocal
 				case StuckReturnInstallMismatch:
 					ok = rb.Dirty && rb.SourcePhase == RbSourceConfigured

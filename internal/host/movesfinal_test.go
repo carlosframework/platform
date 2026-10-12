@@ -759,10 +759,10 @@ func TestSourceParkWaitsUnarmedInProduction(t *testing.T) {
 	h := newFinalHarness(t)
 	h.commit(t)
 	for name, unarm := range map[string]func(*moveCfg){
-		"no park leases":                    func(c *moveCfg) { c.ParkLeases = nil },
-		"no park view":                      func(c *moveCfg) { c.ParkView = nil },
-		"no park authorizer":                func(c *moveCfg) { c.ParkAuthorize = nil },
-		"no claim Plan 12 local authorizer": func(c *moveCfg) { c.ParkLocalAuthorize = nil },
+		"no park leases":            func(c *moveCfg) { c.ParkLeases = nil },
+		"no park view":              func(c *moveCfg) { c.ParkView = nil },
+		"no park authorizer":        func(c *moveCfg) { c.ParkAuthorize = nil },
+		"no claim local authorizer": func(c *moveCfg) { c.ParkLocalAuthorize = nil },
 	} {
 		saved := h.cfg
 		unarm(&h.cfg)
@@ -875,7 +875,7 @@ func sourceTestView(_ context.Context, obs hostclaim.Observed) (park.View, error
 		GenerationOf: func(r park.Ref) (string, bool) { return landingGenerationOf(location, r.Key) }}, nil
 }
 
-// sourceTestLocalAuthorize is claim Plan 12's local authorizer (M9) for the
+// sourceTestLocalAuthorize is the claim's local authorizer (M9) for the
 // source's park-local: sourceTestAuthorize over the claim park.Local read.
 func sourceTestLocalAuthorize(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
 	return sourceTestAuthorize(ctx, hostclaim.Observed{Host: p1Host, Claim: c}, o)

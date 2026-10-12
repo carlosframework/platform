@@ -17,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -104,6 +105,9 @@ type movesWorker struct {
 	// landLeases is the landing's own-location lease per host, held from
 	// building through published (movesland.go); guarded by mu.
 	landLeases map[string]park.HeldLease
+	// lost names the hosts whose claim lists this box in Lost, as this pass
+	// read them (lostHere); rebuilt every pass under pass.
+	lost map[string]bool
 }
 
 // staging is the memoized staging writer for a target bucket region.
@@ -157,12 +161,76 @@ func (w *movesWorker) strictHost(host string) bool {
 func (w *movesWorker) setStrict(recs []provision.Record) {
 	m := map[string]bool{}
 	for _, rec := range recs {
-		if rec.Move != nil && !rec.Move.Legacy() &&
-			(rec.Region == w.cfg.Region || rec.Move.To == w.cfg.Region || rec.Move.From == w.cfg.Region) {
+		if movesNamesBox(w.cfg, rec) {
 			m[rec.Host] = true
 		}
 	}
 	w.strict.Store(&m)
+}
+
+// movesNamesBox reports whether rec carries a Phase 1 move naming this
+// box's region: its record's, its source's or its target's. Each record
+// code is compared with this box's engine region by the shared placement
+// rule (park.PlacementMatches under the verified home binding,
+// ParkHomeRegion), so the home's roster name and its "" code are one.
+func movesNamesBox(cfg moveCfg, rec provision.Record) bool {
+	if rec.Move == nil || rec.Move.Legacy() {
+		return false
+	}
+	here := cfg.parkRegion()
+	for _, code := range []string{rec.Region, rec.Move.To, rec.Move.From} {
+		if park.PlacementMatches(cfg.ParkHomeRegion, code, here) {
+			return true
+		}
+	}
+	return false
+}
+
+// lostHere is the lost-box gate (moves Q9, Plan 4 Task 10, delta M15) for
+// a record's round: a record that names this box's region is gated by
+// hostBlocked. A record that names neither this box's region nor a move is
+// not read.
+func (w *movesWorker) lostHere(ctx context.Context, s release.Store, rec provision.Record) bool {
+	if !movesNamesBox(w.cfg, rec) {
+		return false
+	}
+	return w.hostBlocked(ctx, s, rec.Host)
+}
+
+// hostBlocked decides, once per pass, whether this box runs no move step
+// for host: the host's claim lists this box in Lost (until the claim
+// readmits it), or the claim does not read. The quarantine's local
+// retirement is the claim's (readmission requires its retirement receipt);
+// moves adds only this gate. The decision holds for the whole pass (w.lost):
+// the record's round, the target's report pass and the op journal sweep
+// all skip a blocked host, and one standing notice is logged.
+func (w *movesWorker) hostBlocked(ctx context.Context, s release.Store, host string) bool {
+	if w.cfg.Box == "" {
+		return false
+	}
+	if w.lost == nil {
+		w.lost = map[string]bool{}
+	}
+	if blocked, decided := w.lost[host]; decided {
+		return blocked
+	}
+	blocked := false
+	obs, err := hostclaim.Read(ctx, s, host)
+	switch {
+	case err != nil:
+		blocked = true
+		w.notice(host+"#lost", "moves: %s: the host claim does not read: this box runs no move step for it this pass: %v", host, err)
+	case !obs.Absent && obs.Claim != nil:
+		for _, box := range obs.Claim.Lost {
+			if box == w.cfg.Box {
+				blocked = true
+				w.notice(host+"#lost", "moves: %s: this box (%s) is lost on this host's claim: it runs no move step until the claim readmits it", host, box)
+				break
+			}
+		}
+	}
+	w.lost[host] = blocked
+	return blocked
 }
 
 var armedMovesWorker atomic.Pointer[movesWorker]
@@ -193,7 +261,9 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // it off eb.Strict stays nil, so every spawn is main's. providers is the
 // claim wiring's (newClaimWiring builds it before this): with both switches
 // on, the park arms take their engine from its MoveParks (armMovesParks,
-// Plan 5 Task 9a), behind the claim Plan 12 guard. events is the agent's
+// Plan 5 Task 9a), behind the wake-source gate (movesWakeSourceRegistered,
+// Plan 5 Task 9b), which the moves wake source's registration opens, before
+// this runs, in the same agent start. events is the agent's
 // rollout sink, which the move log tells the app's members through (Plan 6
 // Task 3).
 func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink, carry func(ctx context.Context, host, bucket, prefix string) error) {
@@ -257,7 +327,7 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		cfg.TimersDrained = w.holds.drainTimers
 		if cfg.claimRecords {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			if err := armMovesParks(ctx, &cfg, providers, movesPlan12Parks); err != nil {
+			if err := armMovesParks(ctx, &cfg, providers); err != nil {
 				log.Printf("agent: moves: the park arms stay unarmed: %v", err)
 			}
 			cancel()
@@ -298,10 +368,48 @@ func stagingLeaseKey(targetRegion, host string) (string, error) {
 	return moves.StagingLeasePrefix(r, host), nil
 }
 
+// errHeldRenderUnpinned is the held render under the claim refusing, before
+// anything is selected or written, a merge whose inputs are not the
+// landing's pins: the configured step turns it into the landing's
+// "configuration changed" refusal (refuseConfigChanged), never the policy's
+// refusal of the write (the probe's rule, fix round 1 finding 4).
+var errHeldRenderUnpinned = errors.New("moves: the held render's inputs are not the pinned ones")
+
+// heldRenderer is the held row's render (§9.1; Task 7, Q2.2). With the claim
+// off (writes.Enabled false) it is appconfig.RenderHeldBefore, unchanged.
+// Under the claim it is appconfig.RenderHeldUnderBefore (platform-1e's
+// answer to Q2.2): once the merged versions are known, a pin that is not
+// them is errHeldRenderUnpinned, and otherwise the write is selected as
+// held-config for the host (writes.Select) under the identity of exactly
+// the merged configuration (HeldConfigIdentity), which MovesClaimPolicy
+// grants at configured only when it is the pinned one (or, for a return,
+// the recovery's). before still journals the rendered bytes' sha256 before
+// the selection writes them (carry (c)).
+func heldRenderer(writes hostwrite.Config, priv *ecdh.PrivateKey, dataDir, box string) func(ctx context.Context, s release.Store, rt registry.Route, op string, pin *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
+	if !writes.Enabled {
+		return func(ctx context.Context, s release.Store, rt registry.Route, op string, _ *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
+			return appconfig.RenderHeldBefore(ctx, s, priv, dataDir, rt, op, box, before)
+		}
+	}
+	return func(ctx context.Context, s release.Store, rt registry.Route, op string, pin *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
+		return appconfig.RenderHeldUnderBefore(ctx, s, priv, dataDir, rt, op, box, func(pre appconfig.HeldRender) (hostwrite.Work, error) {
+			if pin != nil && (!sameBundle(pre.BundleETags, pin.BundleETags) || pre.OverlayETag != pin.OverlayETag) {
+				return nil, errHeldRenderUnpinned
+			}
+			w, err := writes.Select(ctx, rt.Host, movesActionHeldConfig)
+			if err != nil {
+				return nil, err
+			}
+			return heldIdentityWork{Work: w, ID: HeldConfigIdentity(pre.BundleETags, pre.OverlayETag)}, nil
+		}, before)
+	}
+}
+
 // armPhase1 wires the Phase 1 hooks (moves design §7.3). Only with the
 // switch on: off, none is set and eb.Strict stays nil. writes is the
 // agent's host-write configuration (the claim wiring's): the landing's
-// held timers import selects its Work through it.
+// held timers import, held render and held release select their Work
+// through it.
 func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, getenv func(string) string) {
 	cfg.Box = metricsBoxLabel(getenv, readMachineID())
 	cfg.OptDir = release.OptDir()
@@ -334,9 +442,7 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 			cfg.SecretsKey, cfg.SecretsPriv, cfg.SecretsPub = raw, priv, priv.PublicKey()
 		}
 	}
-	cfg.FilesDir = func(host string) (string, string) {
-		return filepath.Join(dataDir, host), filepath.Join(dataDir, host+".env")
-	}
+	cfg.FilesDir = movesFilesDirFor(dataDir)
 	// The cut (movescut.go).
 	cfg.FinalCheckpoint = finalCheckpoint(hib.Bucket, hib.Prefix, hib.Region)
 	cfg.LocalPosition = localLTXPosition
@@ -353,23 +459,22 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 	}
 	// The landing (movesland.go). Everything that exists on main is wired
 	// here; ParkLeases, ParkView and ParkAuthorize come from the claim's
-	// MoveParks (armMovesParks, Plan 5 Task 9a, in armMovesPass), with claim
-	// Plan 12's RunHeld and local authorizer, and are set only once claim
-	// Plan 12 lands, so landingArmed is false in production and the landing
-	// pass only logs. The held timers
-	// write goes through schedule.SelectedTimers with a held-timers Work
-	// selected from writes (ruling G16, heldTimersReplacer): with
-	// CARLOS_HOST_CLAIM off that is the registry's own ReplaceTimers, as
-	// before; with it on, the claim's selection and hostbox.Policy.Moves
-	// (MovesClaimPolicy) decide, once the production registration carries
-	// the Plan 3 and Plan 5 owners. Until then the landing refuses at
-	// checking under the flag (movesland.go).
+	// MoveParks (armMovesParks, Plan 5 Task 9a, in armMovesPass), with
+	// park.Engine.RunHeld and the MoveParks local authorizer, and are set
+	// only once the wake-source gate opens (movesWakeSourceRegistered, Plan 5
+	// Task 9b: the moves wake source registered with both switches on); until
+	// then landingArmed is false and the landing pass only logs. The held writes select their Work from writes (ruling
+	// G16; Task 7, Q2): the timers through schedule.SelectedTimers as
+	// held-timers (heldTimersReplacer), the render as held-config
+	// (heldRenderer) and the release as held-release (heldReleaseHooks).
+	// With CARLOS_HOST_CLAIM off each is exactly what it was; with it on,
+	// the claim's selection and hostbox.Policy.Moves (MovesClaimPolicy)
+	// decide. The landing still refuses at checking under the flag until
+	// the wake-source gate opens (movesland.go).
 	cfg.Guard = hostguard.Guard{DataDir: dataDir}
 	cfg.Local = park.Local{DataDir: dataDir, Box: cfg.Box}
 	cfg.OwnLease = hostbox.RenewingLeases{Region: hib.Region}.Acquire
-	cfg.RenderHeld = func(ctx context.Context, s release.Store, rt registry.Route, op string, before func(string) error) (appconfig.HeldRender, error) {
-		return appconfig.RenderHeldBefore(ctx, s, cfg.SecretsPriv, dataDir, rt, op, cfg.Box, before)
-	}
+	cfg.RenderHeld = heldRenderer(writes, cfg.SecretsPriv, dataDir, cfg.Box)
 	cfg.RemoveVerifyEntry = dbverify.RemoveHost
 	cfg.WriteGen = hostbox.WriteGenerationMarker
 	if reg != nil {
@@ -431,7 +536,22 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 			log.Printf("moves: held stages are refused: %v", perr)
 			pub = nil
 		}
-		cfg.ReleaseReady = heldReleaseReady(reg, cfg.OptDir, dataDir, cfg.Box, pub, pointerRatchet(false, cfg.OptDir, dataDir, getenv),
+		//
+		// Paul's T7 ruling (2026-10-12): under the claim T7 stages and
+		// verifies without publishing, and the configured step publishes
+		// under the held-release selection (heldReleaseHooks). With the
+		// claim off both are heldReleaseReady, as before.
+		//
+		// Task 7b: under the claim the agent cannot write /opt/carlos, so a
+		// blocked stage and every publication are asked of root over its
+		// control socket (heldReleaseHooksVia), which re-reads the claim,
+		// the record and the render journal and publishes only inside its
+		// own held-release selection.
+		via := heldReleaseVia{Region: cfg.Region}
+		if writes.Enabled {
+			via.Relay = newHeldReleaseRootClient(controlsock.Path)
+		}
+		cfg.ReleaseReady, cfg.ReleaseLive = heldReleaseHooksVia(via, writes, reg, cfg.OptDir, dataDir, cfg.Box, pub, pointerRatchet(false, cfg.OptDir, dataDir, getenv),
 			release.NewProofGate(release.ProofPolicyPath, dataDir), stageMarkerRequester(dataDir))
 		if svc != nil {
 			// S1 asks the instance itself, woken through the activator.
@@ -591,6 +711,15 @@ type moveCfg struct {
 	MeasureS3      func(ctx context.Context, key string) (moves.MeasuredRate, error)
 	MeasureDisk    func(ctx context.Context) (moves.MeasuredRate, moves.FilesRate, error)
 
+	// ReleaseLive is the configured step's release (§9.2 as amended
+	// 2026-10-12): the release published for the held row and proven. With
+	// the claim off it is ReleaseReady itself, which publishes; under the
+	// claim T7 only stages, and this publishes under the landing's
+	// held-release selection (heldReleaseHooks). Nil is ReleaseReady with
+	// the claim off; under the claim a nil ReleaseLive never falls back to
+	// T7's hook, and configured waits (moveCfg.releaseLive).
+	ReleaseLive func(ctx context.Context, s release.Store, rec provision.Record, version string) moves.Check
+
 	// The cut's hooks (§5.3, §7.4, movescut.go). HoldMoving holds the row
 	// "moving" under the move id (holdMoving). TimersDrained waits until
 	// no timer delivery or convergence that could have missed the hold is
@@ -624,12 +753,17 @@ type moveCfg struct {
 	// (MoveParks, armMovesParks): its leases, view and authorizer over the
 	// own bucket. Every arm requires all three (parkHooksArmed) and runs its
 	// own check before the authorizer (movesArmAuthorize); nothing stands
-	// in. In production they are set only once claim Plan 12 lands, which
-	// leaves every arm unarmed there. OwnLease
+	// in. In production they are set only once the wake-source gate opens
+	// (movesWakeSourceRegistered, Plan 5 Task 9b), which leaves every arm
+	// unarmed there. OwnLease
 	// takes the location's lease in the own bucket for the build
-	// (hostbox.RenewingLeases over lease.Acquire). RenderHeld is
-	// appconfig.RenderHeldBefore for the held row (before journals the
-	// render's ownership ahead of its write, carry (c)); ReplaceTimers is the
+	// (hostbox.RenewingLeases over lease.Acquire). RenderHeld is the held
+	// row's render (heldRenderer): appconfig.RenderHeldBefore with the claim
+	// off, appconfig.RenderHeldUnderBefore under a held-config selection with
+	// it on; before journals the render's ownership ahead of its write,
+	// carry (c), and pin, when not nil, is the landing's pinned inputs, which
+	// a render under the claim must merge before anything is selected or
+	// written (errHeldRenderUnpinned); ReplaceTimers is the
 	// registry's through schedule.SelectedTimers with a held-timers Work
 	// (heldTimersReplacer); SetReplication and SetNextDue are the
 	// registry's; RemoveVerifyEntry is
@@ -641,16 +775,17 @@ type moveCfg struct {
 	ParkLeases     park.Leases
 	ParkView       func(context.Context, hostclaim.Observed) (park.View, error)
 	ParkAuthorize  func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
-	// ParkRunHeld and ParkLocalAuthorize are claim Plan 12's pieces of the
-	// MoveParks capability (movesClaimPlan12, movessources.go): RunHeld runs
-	// a chore under a lease the caller holds (M5: the landing's residue park
-	// under its own-location lease), AuthorizeLocal is the owner authorizer
-	// for this box's park.Local chores (M9). Nil in production until claim
-	// Plan 12 lands; armMovesParks sets all five or none.
+	// ParkRunHeld is park.Engine.RunHeld (movesRunHeld): it runs a chore
+	// under a lease the caller holds (M5: the landing's residue park under
+	// its own-location lease), borrowed through the claim's leases
+	// (AcquireHeld). ParkLocalAuthorize is the MoveParks local authorizer,
+	// the owner authorizer for this box's park.Local chores (M9). Nil in
+	// production until the wake-source gate opens; armMovesParks sets all
+	// five or none.
 	ParkRunHeld        func(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error
 	ParkLocalAuthorize func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error
 	OwnLease           func(ctx context.Context, bucket, location string) (park.HeldLease, error)
-	RenderHeld         func(ctx context.Context, s release.Store, rt registry.Route, op string, before func(sha256hex string) error) (appconfig.HeldRender, error)
+	RenderHeld         func(ctx context.Context, s release.Store, rt registry.Route, op string, pin *provision.MoveInputs, before func(sha256hex string) error) (appconfig.HeldRender, error)
 	ReplaceTimers      func(ctx context.Context, host string, rows []registry.Timer) error
 	SetReplication     func(host, class string) error
 	SetNextDue         func(host string, due int64) error
@@ -812,6 +947,7 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		return true
 	}
 	if cfg.Enabled {
+		w.lost = map[string]bool{}
 		w.setStrict(recs)
 		if w.holds != nil {
 			w.holds.refresh(ctx, s, recs)
@@ -832,6 +968,12 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 				if rec.Region == cfg.Region {
 					w.notice(rec.Host+"#switch", "moves: %s: move %s waits: %s is off on this box", rec.Host, rec.Move.ID, moves.SwitchEnv)
 				}
+				continue
+			}
+			// The lost-box gate (Q9, Plan 4 Task 10): a box the host's claim
+			// lists in Lost, or whose claim does not read, runs no move step
+			// for the host this pass.
+			if w.lostHere(ctx, s, rec) {
 				continue
 			}
 			if rec.Move.State == provision.MoveRollingBack && movesParticipantRecord(cfg, rec) == roleSource {
@@ -946,7 +1088,7 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	if cfg.Enabled {
 		// The source's op journals that reached the stamp, whoever's record
 		// no longer routes here (movesfinal.go, fix round 1).
-		w.sweepFinalJournals(recs)
+		w.sweepFinalJournals(ctx, s, recs)
 	}
 	if cfg.Enabled {
 		// Delivered pages of moves retired on this box are removed, now that

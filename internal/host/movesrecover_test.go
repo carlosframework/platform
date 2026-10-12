@@ -119,7 +119,7 @@ func (h *recoverHarness) sourceCfg(t *testing.T) moveCfg {
 	c.Guard = hostguard.Guard{DataDir: h.sdir, LockDir: h.lockDir}
 	c.Local = park.Local{DataDir: h.sdir, Box: "ie-box"}
 	c.ParkView = recordView(h.s, "ie", roleSource)
-	c.RenderHeld = func(_ context.Context, _ release.Store, rt registry.Route, op string, before func(string) error) (appconfig.HeldRender, error) {
+	c.RenderHeld = func(_ context.Context, _ release.Store, rt registry.Route, op string, _ *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
 		h.srcRends++
 		if err := before(h.srcRender.SHA256); err != nil {
 			return appconfig.HeldRender{}, err

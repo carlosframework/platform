@@ -177,11 +177,10 @@ func TestLandingResidueParkKeepsTheFilesLiveSet(t *testing.T) {
 				t.Fatal(err)
 			}
 			if named {
-				filesManifest(t, func(k string, b []byte) {
-					if _, err := h.vs.PutIfAbsent(ctx, "data-uk", k, b); err != nil {
-						t.Fatal(err)
-					}
-				}, cutRoot, p1ID, "kept.txt="+late)
+				// A new version over the prepared manifest the landing's
+				// install built (moves Task 6), as the probe's
+				// establishment writes one.
+				filesManifest(t, func(k string, b []byte) { putNewVersion(h.f, "data-uk", k, b) }, cutRoot, p1ID, "kept.txt="+late)
 			}
 			marker := cutRoot + "/generation.json"
 			markerVer := h.f.nextVersion()
@@ -446,12 +445,19 @@ func putFilesGeneration(t *testing.T, vs *fakeVersioned, bucket, location, gen s
 	if _, err := vs.PutIfAbsent(ctx, bucket, obj, []byte("a live file")); err != nil {
 		t.Fatal(err)
 	}
-	filesManifest(t, func(k string, b []byte) {
-		if _, err := vs.PutIfAbsent(ctx, bucket, k, b); err != nil {
-			t.Fatal(err)
-		}
-	}, location, gen, "a.txt="+obj)
+	// gen's manifest is a new version: a landing's or a return's install
+	// may already have built gen's prepared manifest (moves Task 6), and the
+	// probe's establishment writes the live one over it.
+	filesManifest(t, func(k string, b []byte) { putNewVersion(vs.f, bucket, k, b) }, location, gen, "a.txt="+obj)
 	return obj
+}
+
+// putNewVersion writes body as a new current version of key in bucket,
+// whether or not the key holds one.
+func putNewVersion(f *fakeMoveMirror, bucket, key string, body []byte) {
+	ver := f.nextVersion()
+	f.store(bucket, key, fakeMoveObject{lease.MirrorObject{ETag: "etag-" + ver, Size: int64(len(body))}, string(body)})
+	f.setVersion(bucket, key, ver)
 }
 
 // archivedUnder reports whether bucket holds a parked copy of key, a key

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
@@ -47,9 +50,9 @@ import (
 // fakeParkLeases is one lease table for the landing's own-location lease
 // and the park engine's: a second acquisition of a held location is
 // refused. The landing holds its lease from checking through published
-// (spec §7.6), so its residue parks run under it through claim Plan 12's
-// RunHeld (testRunHeld, M5); an Engine.Run that took the lock again would
-// fail the test.
+// (spec §7.6), so its residue parks run under it through the claim's
+// AggregateLeases and park.Engine.RunHeld (M5); an Engine.Run that took the
+// lock again would fail the test.
 
 type landingHarness struct {
 	*cutHarness
@@ -81,6 +84,14 @@ type landingHarness struct {
 	parkView   func(context.Context, hostclaim.Observed) (park.View, error)
 	landFault  func(point string) error
 	store      lease.VersionedStore // when set, the target's versioned store
+
+	// renderPin, when set, sees the pins each render is asked to hold to
+	// (moves Task 7).
+	renderPin func(pin *provision.MoveInputs)
+	// releaseLive, when set, is the configured step's release
+	// (ReleaseLive, moves Task 7).
+	releaseLive func(ctx context.Context, s release.Store, rec provision.Record, version string) moves.Check
+
 	// probe, when set, is the target's probe wake (Plan 3 Task 6).
 	probe func(context.Context, activator.ProbeConfig) (activator.ProbeResult, error)
 	// probeLive, when set, is the activator's live probe entry.
@@ -103,10 +114,12 @@ type landingHarness struct {
 	// the target's parks use the allowing fake behind their own checks
 	// (Plan 5 Task 3).
 	ownAuthorize bool
-	// parkLeases and runHeld, when set, replace the park fakes' leases and
-	// claim Plan 12's RunHeld (Plan 5 Task 9a, M5).
+	// parkLeases, runHeld and ownLease, when set, replace the park fakes'
+	// leases, the claim's RunHeld (park.Engine.RunHeld, M5) and the
+	// landing's own-location lease.
 	parkLeases park.Leases
 	runHeld    func(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error
+	ownLease   func(ctx context.Context, bucket, location string) (park.HeldLease, error)
 }
 
 // fakeParkLeases refuses a second acquisition of a held location.
@@ -117,15 +130,20 @@ type fakeParkLeases struct {
 	acquired []string
 }
 
-// fakeHeldLease is a park.HeldLease with the Context method hostbox's
-// renewingHeld has: a context derived from it is cancelled when the lease
-// is lost or released.
+// fakeHeldLease is a park.HeldLease with the Context and LeaseScope methods
+// hostbox's renewingHeld has: a context derived from it is cancelled when
+// the lease is lost or released, and the claim's AggregateLeases lends it to
+// RunHeld for its own bucket and scope.
 type fakeHeldLease struct {
-	l      *fakeParkLeases
-	key    string
-	ctx    context.Context
-	cancel context.CancelFunc
+	l             *fakeParkLeases
+	key           string
+	bucket, scope string
+	ctx           context.Context
+	cancel        context.CancelFunc
 }
+
+// LeaseScope is renewingHeld.LeaseScope: the bucket and scope it holds.
+func (h *fakeHeldLease) LeaseScope() (string, string) { return h.bucket, h.scope }
 
 func (l *fakeParkLeases) Acquire(_ context.Context, bucket, scope string) (park.HeldLease, error) {
 	l.mu.Lock()
@@ -140,7 +158,7 @@ func (l *fakeParkLeases) Acquire(_ context.Context, bucket, scope string) (park.
 	l.held[key] = true
 	l.acquired = append(l.acquired, key)
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &fakeHeldLease{l: l, key: key, ctx: ctx, cancel: cancel}
+	h := &fakeHeldLease{l: l, key: key, bucket: bucket, scope: scope, ctx: ctx, cancel: cancel}
 	if l.leases == nil {
 		l.leases = map[string]*fakeHeldLease{}
 	}
@@ -369,11 +387,17 @@ func (h *landingHarness) landingCfg(t *testing.T) moveCfg {
 		c.ParkRunHeld = h.runHeld
 	}
 	c.OwnLease = h.leases.Acquire
+	if h.ownLease != nil {
+		c.OwnLease = h.ownLease
+	}
 	if h.store != nil {
 		c.Versioned = func(context.Context, string, string) (lease.VersionedStore, error) { return h.store, nil }
 	}
-	c.RenderHeld = func(_ context.Context, _ release.Store, _ registry.Route, _ string, before func(string) error) (appconfig.HeldRender, error) {
+	c.RenderHeld = func(_ context.Context, _ release.Store, _ registry.Route, _ string, pin *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
 		h.renders++
+		if h.renderPin != nil {
+			h.renderPin(pin)
+		}
 		if h.renderHook != nil {
 			return h.renderHook(before)
 		}
@@ -386,6 +410,7 @@ func (h *landingHarness) landingCfg(t *testing.T) moveCfg {
 		return hr, err
 	}
 	c.ReleaseReady = func(context.Context, release.Store, provision.Record, string) moves.Check { return h.release }
+	c.ReleaseLive = h.releaseLive
 	c.ReplaceTimers = func(_ context.Context, host string, rows []registry.Timer) error {
 		h.replaced = append(h.replaced, append([]registry.Timer(nil), rows...))
 		return nil
@@ -1250,25 +1275,385 @@ func TestLandingReplaysArePhaseIdempotent(t *testing.T) {
 	}
 }
 
-// The prepared files manifest (spec rev 7.22 §7.6, R19-1) needs C8, which
-// is not on main: local records the step as skipped and the landing goes
-// on. When C8 lands this test becomes TestLocalBindsThePreparedManifestTo
-// TheNewGeneration: the manifest key files/g-<op>/manifest.json, bound to
-// g-<op> while holder.generation is still the source's.
-func TestLocalRecordsThePreparedManifestAsSkippedUntilC8(t *testing.T) {
+// landedPreparedManifest reads the prepared manifest the landing's local
+// phase journalled (Task 6, C8): the binding from the op journal, the
+// manifest at its key in the target's bucket, decoded.
+func landedPreparedManifest(t *testing.T, h *landingHarness) (preparedManifest, hostfiles.Manifest, string) {
+	t.Helper()
+	raw, ok := h.landJournal(t).Steps[landStepFilesManifest]
+	if !ok || raw == landingFilesManifestSkipped {
+		t.Fatalf("files_manifest: %q", raw)
+	}
+	var pm preparedManifest
+	if err := json.Unmarshal([]byte(raw), &pm); err != nil {
+		t.Fatalf("files_manifest %q: %v", raw, err)
+	}
+	obj, ok := h.f.buckets["data-uk"][pm.Key]
+	if !ok {
+		t.Fatalf("no manifest at %s in the target's bucket", pm.Key)
+	}
+	if got := sha([]byte(obj.body)); got != pm.SHA256 {
+		t.Fatalf("the manifest at %s is not the journalled bytes: %s", pm.Key, got)
+	}
+	var m hostfiles.Manifest
+	if err := json.Unmarshal([]byte(obj.body), &m); err != nil {
+		t.Fatal(err)
+	}
+	return pm, m, obj.body
+}
+
+// The prepared files manifest (spec rev 7.22 §7.6, R19-1; C8): local
+// writes it under files/g-<op>/ in the location, bound to {location,
+// g-<op>, op, stamp} in the op journal, at sequence 0, while
+// holder.generation is still the source's. It carries the placed files,
+// <host>.env and the wake state the landing installed.
+func TestLocalBindsThePreparedManifestToTheNewGeneration(t *testing.T) {
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.land(t)
 	h.installed(t)
-	if got := h.landJournal(t).Steps[landStepFilesManifest]; got != landingFilesManifestSkipped {
-		t.Fatalf("files_manifest: %q", got)
-	}
-	if c := h.claim(t); c.Holder.Generation != "cur" {
+	c := h.claim(t)
+	if c.Holder.Generation != "cur" {
 		t.Fatalf("holder.generation moved before the probe: %q", c.Holder.Generation)
 	}
+	pm, m, _ := landedPreparedManifest(t, h)
+	prefix := movesFilesPrefix(c.Holder.Location, p1ID)
+	if pm.Key != hostfiles.ManifestKey(prefix) || pm.Op != p1ID || pm.Stamp != c.Holder.Stamp {
+		t.Fatalf("binding: %+v, want key %s op %s stamp %d", pm, hostfiles.ManifestKey(prefix), p1ID, c.Holder.Stamp)
+	}
+	vs, err := h.vs.ListVersions(context.Background(), "data-uk", pm.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact := ""
+	for _, v := range vs {
+		if v.Key == pm.Key && v.IsLatest {
+			exact = v.VersionID
+		}
+	}
+	if pm.Version == "" || pm.Version != exact {
+		t.Fatalf("the binding's version %q is not the manifest's exact version %q", pm.Version, exact)
+	}
+	if m.Seq != 0 {
+		t.Fatalf("prepared manifest at seq %d", m.Seq)
+	}
+	if err := hostfiles.ValidateManifest(m, []string{prefix}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(h.tdir, p1Host)
+	placed := 0
+	if err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, path)
+		if rel == archive.MarkerName {
+			return nil // .files-gen is written after the manifest, so it is not in it
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		placed++
+		if e := m.Entries[filepath.ToSlash(rel)]; e.SHA256 != sha(body) || e.Seq != 0 {
+			t.Errorf("%s: %+v", rel, e)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if placed == 0 || len(m.Entries) != placed {
+		t.Fatalf("%d entries for %d placed files: %+v", len(m.Entries), placed, m.Entries)
+	}
+	env, err := os.ReadFile(filepath.Join(h.tdir, p1Host+".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := m.Platform[hostfiles.EnvItem]; e.SHA256 != sha(env) {
+		t.Fatalf("env item %+v is not <host>.env", e)
+	}
+	wobj, ok := h.f.buckets["data-uk"][m.Platform[hostfiles.WakeItem].Object]
+	if !ok {
+		t.Fatal("no wake state object")
+	}
+	var ws hostfiles.WakeState
+	if err := json.Unmarshal([]byte(wobj.body), &ws); err != nil {
+		t.Fatal(err)
+	}
+	if ws.V != 1 || ws.Host != p1Host || len(h.replaced) != 1 || len(ws.Timers) != len(h.replaced[0]) || ws.NextDue != h.nextDue[0] || ws.Replication != h.repl[0] {
+		t.Fatalf("wake state %+v, timers replaced %v, next_due %v, replication %v", ws, h.replaced, h.nextDue, h.repl)
+	}
+}
+
+// A journal that records the step as skipped (written before C8 existed)
+// counts as not done (ruling Q3 item 2): a replay builds the manifest and
+// the landing goes on with the binding in its journal.
+func TestSkippedManifestStepIsBuiltOnReplay(t *testing.T) {
+	h := newLandingHarness(t)
+	h.flip(t)
+	h.landAt = "after-verify"
+	h.crashLand(t)
+	j := h.landJournal(t)
+	j.Mark(landStepFilesManifest, landingFilesManifestSkipped)
+	if err := j.Commit(h.tdir); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.landJournal(t).Steps[landStepFilesManifest]; got != landingFilesManifestSkipped {
+		t.Fatalf("the skip was not planted: %q", got)
+	}
+	h.freshTarget()
+	h.land(t)
+	h.installed(t)
+	pm, m, _ := landedPreparedManifest(t, h)
+	if pm.Op != p1ID || m.Seq != 0 {
+		t.Fatalf("replay did not build the manifest: %+v seq %d", pm, m.Seq)
+	}
+}
+
+// A journalled files_manifest value that is not this install's binding
+// (fix round 1, finding 3): empty, malformed, or a binding for another op,
+// stamp or key. The install neither skips the build over it nor rebuilds
+// over it: the replay refuses, the record stays at local, nothing is
+// written under the files prefix and the journal keeps the value for an
+// operator to see.
+func TestLocalRefusesADamagedFilesManifestJournal(t *testing.T) {
+	good := func(h *landingHarness) preparedManifest {
+		c := h.claim(t)
+		return preparedManifest{Key: hostfiles.ManifestKey(movesFilesPrefix(c.Holder.Location, p1ID)), SHA256: sha([]byte("x")), Version: "v1", Op: p1ID, Stamp: c.Holder.Stamp}
+	}
+	for name, plant := range map[string]func(h *landingHarness) string{
+		"empty":         func(*landingHarness) string { return "" },
+		"malformed":     func(*landingHarness) string { return `{"key":` },
+		"another op":    func(h *landingHarness) string { pm := good(h); pm.Op = "mv_other"; return string(mustJSON(t, pm)) },
+		"another stamp": func(h *landingHarness) string { pm := good(h); pm.Stamp++; return string(mustJSON(t, pm)) },
+		"another key": func(h *landingHarness) string {
+			pm := good(h)
+			pm.Key = hostfiles.ManifestKey(movesFilesPrefix(h.claim(t).Holder.Location, "mv_other"))
+			return string(mustJSON(t, pm))
+		},
+		"no version": func(h *landingHarness) string { pm := good(h); pm.Version = ""; return string(mustJSON(t, pm)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newLandingHarness(t)
+			h.flip(t)
+			h.landAt = "after-verify"
+			h.crashLand(t)
+			value := plant(h)
+			j := h.landJournal(t)
+			j.Mark(landStepFilesManifest, value)
+			if err := j.Commit(h.tdir); err != nil {
+				t.Fatal(err)
+			}
+			h.freshTarget()
+			h.land(t)
+			if m := h.read(t, p1Host).Move; m.LandingPhase != provision.LandLocal || m.Reason != "" {
+				t.Fatalf("the record moved over a damaged journal: %+v", m)
+			}
+			j = h.landJournal(t)
+			if got := j.Steps[landStepFilesManifest]; got != value {
+				t.Fatalf("the journal value changed: %q", got)
+			}
+			if _, done := j.Steps[landStepFilesGen]; done {
+				t.Fatal("the install went on past the damaged step")
+			}
+			for k := range h.f.buckets["data-uk"] {
+				if strings.HasPrefix(k, cutRoot+"/files/") {
+					t.Fatalf("written over a damaged journal: %s", k)
+				}
+			}
+		})
+	}
+}
+
+// The placed tree or the placed env file vanishes after placement and
+// before the manifest is built (fix round 1, finding 4): the install
+// refuses rather than publishing an empty or partial image. The record
+// stays at local, nothing is written under the files prefix and the step
+// is not journalled.
+func TestLocalRefusesAVanishedTreeBeforeTheManifest(t *testing.T) {
+	for name, vanish := range map[string]func(h *landingHarness) error{
+		"the files directory": func(h *landingHarness) error { return os.RemoveAll(filepath.Join(h.tdir, p1Host)) },
+		"the env file":        func(h *landingHarness) error { return os.Remove(filepath.Join(h.tdir, p1Host+".env")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newLandingHarness(t)
+			h.flip(t)
+			h.landAt = "after-verify"
+			h.crashLand(t)
+			if err := vanish(h); err != nil {
+				t.Fatal(err)
+			}
+			h.freshTarget()
+			h.land(t)
+			if m := h.read(t, p1Host).Move; m.LandingPhase != provision.LandLocal || m.Reason != "" {
+				t.Fatalf("the record moved: %+v", m)
+			}
+			if _, ok := h.landJournal(t).Steps[landStepFilesManifest]; ok {
+				t.Fatal("the step was journalled over a vanished input")
+			}
+			for k := range h.f.buckets["data-uk"] {
+				if strings.HasPrefix(k, cutRoot+"/files/") {
+					t.Fatalf("written over a vanished input: %s", k)
+				}
+			}
+		})
+	}
+}
+
+// A cross-region landing's prepared manifest names destination-local
+// objects it materialized from the sealed archive (claim P6-D3): every
+// object lies under the manifest's own prefix in the target's bucket, and
+// nothing is written under the source's files prefix.
+func TestCrossRegionLandingManifestNamesDestinationObjects(t *testing.T) {
+	h := newLandingHarness(t)
+	h.flip(t)
+	h.land(t)
+	h.installed(t)
+	c := h.claim(t)
+	pm, m, _ := landedPreparedManifest(t, h)
+	prefix := movesFilesPrefix(c.Holder.Location, p1ID)
+	if !strings.HasPrefix(pm.Key, prefix) {
+		t.Fatalf("manifest key %s is not under %s", pm.Key, prefix)
+	}
+	for _, entries := range []map[string]hostfiles.Entry{m.Entries, m.Platform} {
+		for name, e := range entries {
+			if !strings.HasPrefix(e.Object, prefix+"objects/") {
+				t.Fatalf("%s names %s, outside the destination prefix %s", name, e.Object, prefix)
+			}
+			obj, ok := h.f.buckets["data-uk"][e.Object]
+			if !ok || sha([]byte(obj.body)) != e.SHA256 {
+				t.Fatalf("%s names %s, which the target's bucket does not hold at that digest", name, e.Object)
+			}
+		}
+	}
+	for k := range h.f.buckets["data-ie"] {
+		if strings.Contains(k, "/files/") {
+			t.Fatalf("the landing wrote into the source region's files: %s", k)
+		}
+	}
+}
+
+// A files manifest already at P that is not this install's (another
+// writer's, or a damaged one) is not the landing's to replace: local
+// refuses and the move rolls back (RollbackManifestOccupied), as it does
+// for an occupied files directory.
+func TestLocalRefusesAForeignPreparedManifest(t *testing.T) {
+	h := newLandingHarness(t)
+	h.flip(t)
+	c := h.claim(t)
+	key := hostfiles.ManifestKey(movesFilesPrefix(c.Holder.Location, p1ID))
+	body := `{"v":2,"seq":0,"entries":{"x.txt":{"object":"` + movesFilesPrefix(c.Holder.Location, p1ID) + `objects/0000000000000000-` + sha([]byte("x")) + `","sha256":"` + sha([]byte("x")) + `","size":1,"seq":0}},"platform":{}}`
+	h.f.store("data-uk", key, fakeMoveObject{lease.MirrorObject{ETag: "foreign", Size: int64(len(body))}, body})
+	h.f.setVersion("data-uk", key, h.f.nextVersion())
+	h.land(t)
+	if m := h.read(t, p1Host).Move; m.Reason != provision.RollbackManifestOccupied || m.LandingPhase != provision.LandLocal {
+		t.Fatalf("not refused for %q at local: %+v", provision.RollbackManifestOccupied, m)
+	}
+	if got := h.f.buckets["data-uk"][key].body; got != body {
+		t.Fatal("the foreign manifest was replaced")
+	}
+	if _, ok := h.landJournal(t).Steps[landStepFilesManifest]; ok {
+		t.Fatal("the refused step was journalled as done")
+	}
+}
+
+// moveAuthority hands the landing's op to exec in the claim, as a
+// replacement or a return of the executor would.
+func moveAuthority(t *testing.T, h *landingHarness, exec string) {
+	t.Helper()
+	obs, err := hostclaim.Read(context.Background(), h.s, p1Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hostclaim.Update(context.Background(), h.s, obs, func(c *hostclaim.Claim) error {
+		c.Op.Exec = exec
+		if !slices.Contains(c.Op.Participants, exec) {
+			c.Op.Participants = append(c.Op.Participants, exec)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The prepared build re-checks the installation's authority (the op at
+// phase local with this box executing, the holder at the captured stamp)
+// immediately before every bucket write, retries included (fix round 1,
+// finding 1; region HA's authorityStore). Authority moves to another
+// executor between the first object upload and the next write: the stale
+// writer writes nothing more, no manifest exists, and the step is not
+// journalled. Once authority returns, the installer completes, reusing
+// the one object the stale writer left.
+func TestPreparedBuildRechecksAuthorityBeforeEveryWrite(t *testing.T) {
+	h := newLandingHarness(t)
+	h.flip(t)
+	c := h.claim(t)
+	prefix := movesFilesPrefix(c.Holder.Location, p1ID)
+	moved := false
+	h.vs.deny = func(op, bucket, key string) error {
+		if op == "put-if-absent" && strings.HasPrefix(key, prefix+"objects/") && !moved {
+			moved = true
+			moveAuthority(t, h, "other-box")
+		}
+		return nil
+	}
+	h.land(t)
+	if !moved {
+		t.Fatal("the build never uploaded an object")
+	}
+	objects := 0
+	for k := range h.f.buckets["data-uk"] {
+		if strings.HasPrefix(k, prefix+"objects/") {
+			objects++
+		}
+		if k == hostfiles.ManifestKey(prefix) {
+			t.Fatal("the stale writer published the manifest")
+		}
+	}
+	if objects != 1 {
+		t.Fatalf("%d objects after authority moved, want the one uploaded before it", objects)
+	}
+	if _, ok := h.landJournal(t).Steps[landStepFilesManifest]; ok {
+		t.Fatal("the step was journalled without the manifest")
+	}
+	if m := h.read(t, p1Host).Move; m.LandingPhase != provision.LandLocal || m.Reason != "" {
+		t.Fatalf("the record moved: %+v", m)
+	}
+	moveAuthority(t, h, "uk-box")
+	h.vs.deny = nil
+	h.freshTarget()
+	h.land(t)
+	h.installed(t)
+	pm, m, _ := landedPreparedManifest(t, h)
+	if pm.Op != p1ID || m.Seq != 0 {
+		t.Fatalf("the authorized installer did not complete: %+v", pm)
+	}
+	vs, err := h.vs.ListVersions(context.Background(), "data-uk", prefix+"objects/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{}
+	for _, v := range vs {
+		seen[v.Key]++
+	}
+	for k, n := range seen {
+		if n != 1 {
+			t.Fatalf("%s has %d versions: the replay did not reuse it", k, n)
+		}
+	}
+}
+
+// Nothing is written under the location's files prefix before the
+// files_manifest step: the manifest follows the placed files, the env
+// file, the timers and the columns (the step order of local, §7.6).
+func TestLocalWritesNoFilesManifestBeforeItsStep(t *testing.T) {
+	h := newLandingHarness(t)
+	h.flip(t)
+	h.landAt = "after-verify"
+	h.crashLand(t)
 	for k := range h.f.buckets["data-uk"] {
 		if strings.HasPrefix(k, cutRoot+"/files/") {
-			t.Fatalf("a files manifest was written without C8: %s", k)
+			t.Fatalf("a files manifest was written before the files_manifest step: %s", k)
 		}
 	}
 }

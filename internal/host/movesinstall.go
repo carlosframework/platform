@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/moves/archive"
@@ -62,7 +64,8 @@ import (
 // that ends configured, after the database is installed and its markers
 // written. Every record write goes through a provision transition (the
 // record_seq rule). The installer is unarmed in production, as the landing
-// is (Plan 5 Task 9a: until claim Plan 12 lands): only the landing's pass,
+// is (until the wake-source gate opens, movesWakeSourceRegistered, Plan 5
+// Task 9b): only the landing's pass,
 // the recovery and the tests call it.
 
 // installStepPreMove is the moves-owned rename of a return's pre-move
@@ -87,11 +90,12 @@ type installStamp struct {
 type installRefusal int
 
 const (
-	refuseFilesOccupied   installRefusal = iota + 1 // local: the files paths hold what the install did not write
-	refuseInstallMismatch                           // configured: the build does not verify
-	refuseConfigChanged                             // configured: a landing's render is not its pin
-	refuseDeadline                                  // configured: a landing ran past its deadline
-	refuseUnknownStamp                              // local: a return found paths under a stamp it cannot account for
+	refuseFilesOccupied    installRefusal = iota + 1 // local: the files paths hold what the install did not write
+	refuseInstallMismatch                            // configured: the build does not verify
+	refuseConfigChanged                              // configured: a landing's render is not its pin
+	refuseDeadline                                   // configured: a landing ran past its deadline
+	refuseUnknownStamp                               // local: a return found paths under a stamp it cannot account for
+	refuseManifestOccupied                           // local: the prepared files manifest's key holds a manifest the install did not write
 )
 
 // installSource is one kind of install: what the six phases need from the
@@ -222,27 +226,92 @@ func newInstallRun(s release.Store, w *movesWorker, rec provision.Record, src in
 		ir.local.Box = cfg.Box
 	}
 	if ir.local.Authorize == nil {
-		// park.Local's authorizer: claim Plan 12's local authorizer
+		// park.Local's authorizer: the claim's MoveParks local authorizer
 		// (ParkLocalAuthorize) behind this install's own check; the claim's
-		// engine authorizer refuses a park-local (M9). Until claim Plan 12
-		// lands this install's own rule stands alone: a named exception, the
-		// first of the two. claim Plan 12 F: drop the fallback once
-		// ParkLocalAuthorize is always wired.
-		plan12 := cfg.ParkLocalAuthorize
-		ir.local.Authorize = func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
-			if err := ir.authorizeChore(ctx, c, o); err != nil {
-				return err
-			}
-			if plan12 != nil {
-				return plan12(ctx, c, o)
-			}
-			return nil
-		}
+		// engine authorizer refuses a park-local (M9). Without it every local
+		// chore refuses (landingArmed requires it).
+		ir.local.Authorize = movesLocalAuthorize(cfg.ParkLocalAuthorize, ir.authorizeChore)
 	}
 	return ir
 }
 
 func (ir *installRun) cfg() moveCfg { return ir.w.cfg }
+
+// installAuthority is the install's authority re-check for the prepared
+// manifest's bucket writes (fix round 1, finding 1; region HA's
+// authorityStore pattern): a fresh read of the claim, the install's own
+// claim check at phase (the op at that phase with this box executing) and
+// the holder still at the captured stamp. It runs immediately before every
+// write attempt, retries included, so a delayed build whose executor,
+// phase or stamp moved writes nothing more.
+func (ir *installRun) installAuthority(ctx context.Context, captured hostguard.Captured, phase string) func() error {
+	check := ir.src.ClaimCheck(phase)
+	return func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		obs, err := hostclaim.Read(ctx, ir.s, ir.rec.Host)
+		if err != nil {
+			return err
+		}
+		if obs.Absent || obs.Claim == nil {
+			return fmt.Errorf("%w: %s has no claim", errLandingChanged, ir.rec.Host)
+		}
+		if err := check(obs.Claim); err != nil {
+			return err
+		}
+		if obs.Claim.Holder == nil || obs.Claim.Holder.Stamp != captured.Stamp {
+			return fmt.Errorf("%w: the claim's holder is not at the installation stamp %d", errLandingChanged, captured.Stamp)
+		}
+		return nil
+	}
+}
+
+// installAuthorityStore is the versioned store the prepared build writes
+// through: every write re-checks the install's authority first. Reads are
+// the store's own; the build never deletes.
+type installAuthorityStore struct {
+	lease.VersionedStore
+	check func() error
+}
+
+func (s installAuthorityStore) PutIfAbsent(ctx context.Context, bucket, key string, body []byte) (string, error) {
+	if err := s.check(); err != nil {
+		return "", err
+	}
+	return s.VersionedStore.PutIfAbsent(ctx, bucket, key, body)
+}
+
+func (s installAuthorityStore) CopyVersion(ctx context.Context, sb, sk, sv, db, dk string, createOnly bool) (string, string, error) {
+	if err := s.check(); err != nil {
+		return "", "", err
+	}
+	return s.VersionedStore.CopyVersion(ctx, sb, sk, sv, db, dk, createOnly)
+}
+
+func (installAuthorityStore) DeleteVersion(context.Context, string, string, string) error {
+	return fmt.Errorf("%w: the prepared build never deletes", errLandingChanged)
+}
+
+// preparedManifestJournalled reports whether the journal records the
+// prepared files manifest as built: the step done with this install's
+// binding (decodePreparedManifest: P's key, the op and the captured
+// stamp), not the "skipped" value journals written before C8 existed,
+// which a replay builds (ruling Q3 item 2; the step itself is create-only
+// and replay-safe). Any other value is an error (fix round 1, finding 3):
+// an empty or malformed step, or a binding for another key, op or stamp,
+// is a damaged or foreign journal, and the install neither advances over
+// it nor rebuilds over it.
+func preparedManifestJournalled(j *moves.Journal, key, op string, stamp uint64) (bool, error) {
+	v, ok := j.Steps[landStepFilesManifest]
+	if !ok || v == landingFilesManifestSkipped {
+		return false, nil
+	}
+	if _, err := decodePreparedManifest(v, key, op, stamp); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 // fault is the test seam after a side effect (the landing's points).
 func (ir *installRun) fault(point string) error {
@@ -374,8 +443,8 @@ func (ir *installRun) versioned(ctx context.Context) (lease.VersionedStore, erro
 // of a dirty return it is the pre-move generations (§7.8, D6). Each chore is
 // run once per pass through the park engine. The location's lease is the
 // install's own, held from here (a landing's from checking) through
-// published, and each chore runs under it through claim Plan 12's RunHeld
-// (M5). ErrPending is the expected answer: the acknowledgement waits for
+// published, and each chore runs under it through park.Engine.RunHeld over
+// the claim's leases (ParkRunHeld, M5). ErrPending is the expected answer: the acknowledgement waits for
 // the horizon, and is C4's runner's. The phase advances once every chore's
 // manifest exists and its deletion set is gone (Engine.Parked).
 // Per-generation chores are what let the acknowledgement finish after the
@@ -478,8 +547,9 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 	// The parks run under the build's own lease on the location, which the
 	// install holds from here (a landing from checking) through published:
 	// the residue scope's lease set is that lock (M6), so Engine.Run would
-	// wait on the install itself. claim Plan 12's RunHeld runs each chore
-	// under the held lease instead (M5).
+	// wait on the install itself. park.Engine.RunHeld (ParkRunHeld) runs
+	// each chore under the held lease instead, borrowed through the claim's
+	// AggregateLeases (M5).
 	held, waiting, err := ir.lease(ctx, holder)
 	if waiting || err != nil {
 		return false, err
@@ -499,7 +569,7 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 		}
 		w := park.Work{Host: host, ID: o.ID, Op: id}
 		if cfg.ParkRunHeld == nil {
-			return false, fmt.Errorf("move %s: %w", id, &ClaimDependencyError{Contracts: movesPlan12Contracts[:1]})
+			return false, fmt.Errorf("move %s: %w", id, &ClaimDependencyError{Contracts: []string{"the claim's MoveParks RunHeld (armMovesParks)"}})
 		}
 		if err := cfg.ParkRunHeld(ctx, eng, w, held); err != nil && !errors.Is(err, park.ErrPending) {
 			return false, fmt.Errorf("park generation %s: %w", o.Generation, err)
@@ -698,8 +768,13 @@ func (ir *installRun) published(ctx context.Context) (bool, error) {
 // finding 1; a retry clears only its staging); (4) the new paths are
 // registered under the holder's stamp; (5) the timers table is the sealed
 // snapshot with its registrations, the carried columns are set and the
-// restore-verification entry removed; (6) the prepared files manifest,
-// skipped with a log line until C8 exists; (7) the files directory is synced
+// restore-verification entry removed; (6) the prepared files manifest (C8,
+// Task 6): the placed tree, <host>.env and the wake state as create-only
+// objects and one create-only sequence-0 manifest under files/g-<gen>/ in
+// the location, each write re-checking the install's authority, the
+// binding journalled with the manifest's digest and exact version, and a
+// manifest already there that is not this install's refused
+// (RollbackManifestOccupied); (7) the files directory is synced
 // and .files-gen written last, so its presence vouches for every step
 // before it.
 //
@@ -835,16 +910,71 @@ func (ir *installRun) local_(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
-	if !j.Done(landStepFilesManifest) {
-		// Spec rev 7.22 §7.6 (L17, R19-1): the prepared files manifest under
-		// files/g-<generation>/ in the location, bound to {location,
-		// g-<generation>, op, stamp}. Its build (C8, files.BuildPrepared) is
-		// not on main; until it is, the step is recorded as skipped and the
-		// probe's admission establishes the files baseline (Plan 3).
-		log.Printf("moves: %s: %s", host, landingFilesManifestSkipped)
-		if err := mark(landStepFilesManifest, landingFilesManifestSkipped); err != nil {
+	built, err := preparedManifestJournalled(j, hostfiles.ManifestKey(movesFilesPrefix(holder.Location, gen)), id, captured.Stamp)
+	if err != nil {
+		return false, err
+	}
+	if !built {
+		// Spec rev 7.22 §7.6 (L17, R19-1; C8, Task 6): the prepared files
+		// manifest under files/g-<generation>/ in the location, bound to
+		// {location, g-<generation>, op, stamp}, where the generation is the
+		// installation's prepared destination generation (the move id, or
+		// the rollback id of a dirty return), never holder.generation. It
+		// carries the placed files, <host>.env and the wake state the
+		// install put in place above, as create-only objects and one
+		// create-only sequence-0 manifest through the box's own versioned
+		// store, after the claim sync and stamp capture above (op.exec's
+		// installation authority). The binding is journalled with the
+		// manifest's digest; a replay reuses the objects by digest and reads
+		// the manifest back by key. A journal that records the step as
+		// skipped (written before C8 existed) counts as not done (ruling Q3
+		// item 2). Another manifest at the key is not this install's to
+		// replace: the refusal (RollbackManifestOccupied).
+		// The image is the install's own placement, by the install receipt
+		// (files_placed: the tree's identity, the env file's identity or
+		// none): a vanished tree or env file refuses, and the manifest
+		// carries an env item exactly when the archive carried one (fix
+		// round 1, finding 4).
+		placed, err := journalledStaged(j, landStepFilesPlaced)
+		if err != nil {
 			return false, err
 		}
+		if ok, err := sameIdentity(dir, placed.Files); err != nil || !ok {
+			return false, fmt.Errorf("%w: %s is not the files directory this %s placed (%v)", errLandingChanged, dir, ir.src.Name, err)
+		}
+		wantEnv := placed.Env != ""
+		if wantEnv {
+			if ok, err := sameIdentity(envPath, placed.Env); err != nil || !ok {
+				return false, fmt.Errorf("%w: %s is not the env file this %s placed (%v)", errLandingChanged, envPath, ir.src.Name, err)
+			}
+		}
+		rows, err := ir.sealedTimers(ctx, seal, src.TimersSHA256)
+		if err != nil {
+			return false, err
+		}
+		vs, err := ir.versioned(ctx)
+		if err != nil {
+			return false, err
+		}
+		// Every write re-checks the authority first (installAuthority): a
+		// stale build never wins the create-only manifest.
+		authority := installAuthorityStore{VersionedStore: vs, check: ir.installAuthority(ctx, captured, phase)}
+		pm, err := buildPreparedManifest(ctx, authority, cfg.OwnBucket, holder.Location, gen, id, captured.Stamp, dir, envPath, wantEnv, hostfiles.WakeStateOf(host, rows, src.NextDue, src.Replication))
+		if errors.Is(err, hostfiles.ErrManifestExists) {
+			log.Printf("moves: %s: the prepared files manifest of %s is not this install's: %v", host, id, err)
+			return ir.refuse(ctx, refuseManifestOccupied)
+		}
+		if err != nil {
+			return false, fmt.Errorf("build the prepared files manifest: %w", err)
+		}
+		raw, err := json.Marshal(pm)
+		if err != nil {
+			return false, err
+		}
+		if err := mark(landStepFilesManifest, string(raw)); err != nil {
+			return false, err
+		}
+		log.Printf("moves: %s: the prepared files manifest %s is written (sha256 %s)", host, pm.Key, pm.SHA256)
 	}
 	if err := ir.fault("before-files-gen"); err != nil {
 		return false, err
@@ -1038,12 +1168,29 @@ func supersededOnBox(c *hostclaim.Claim, box string, stamp uint64) bool {
 	return false
 }
 
+// releaseLive is the configured step's release (§9.2 as amended
+// 2026-10-12): ReleaseLive, else, with CARLOS_HOST_CLAIM off, ReleaseReady,
+// which publishes then. Under the claim T7's hook only stages, so it is
+// never the fallback: nil, and configured waits.
+func (c moveCfg) releaseLive() func(context.Context, release.Store, provision.Record, string) moves.Check {
+	switch {
+	case c.ReleaseLive != nil:
+		return c.ReleaseLive
+	case hostwrite.Enabled(os.Getenv):
+		return nil
+	}
+	return c.ReleaseReady
+}
+
 // configured (§7.6, §9.1, §9.2): the held row rendered (RenderHeld, the
 // move-bound ack). A landing requires the render's bundle and overlay etags
 // to be the ones pinned at readiness (else the refusal, "configuration
 // changed during the move") and the pinned release live and proven for the
-// held row through Plan 1's T7 hook (ruling G4: "waiting for the root stage
-// pass" waits, anything else waits until the landing's deadline refuses). A
+// held row through releaseLive (ruling G4: "waiting for the root stage
+// pass" waits, anything else waits until the landing's deadline refuses).
+// Under the claim (Paul's T7 ruling, 2026-10-12) the render is selected as
+// held-config and the release is published here, under held-release: T7
+// only staged it. A
 // return renders the current inputs instead, never compared with
 // move.inputs, gates on the release live on this box, and records what it
 // rendered as Rollback.RecoveryInputs in the CAS that ends the phase
@@ -1081,11 +1228,19 @@ func (ir *installRun) configured(ctx context.Context) (bool, error) {
 	// again as soon as the render answers, even when its config ack failed.
 	// A rollback's cleaning parks <host>.config.env only when its content is
 	// one this op rendered (rollbackOwnership).
-	hr, err := cfg.RenderHeld(ctx, ir.s, rt, ir.src.HoldOp, ir.notePreRender)
+	//
+	// Under the claim the render is selected as held-config, and the pins
+	// decide first (Task 7, Q2.2): a merge that is not them is the
+	// configuration-changed refusal, with nothing selected or written.
+	hr, err := cfg.RenderHeld(ctx, ir.s, rt, ir.src.HoldOp, pin, ir.notePreRender)
 	if hr.SHA256 != "" {
 		if jerr := ir.noteRendered(hr.SHA256); jerr != nil {
 			return false, errors.Join(err, jerr)
 		}
+	}
+	if pin != nil && errors.Is(err, errHeldRenderUnpinned) {
+		log.Printf("moves: %s: the held render's inputs are not the pinned ones (%v, overlay %q): %v", host, pin.BundleETags, pin.OverlayETag, err)
+		return ir.refuse(ctx, refuseConfigChanged)
 	}
 	if err != nil {
 		return false, fmt.Errorf("render the held row: %w", err)
@@ -1109,7 +1264,12 @@ func (ir *installRun) configured(ctx context.Context) (bool, error) {
 		recovery = &provision.MoveInputs{BundleETags: bundle, OverlayETag: hr.OverlayETag, Release: live}
 		want = live
 	}
-	if c := cfg.ReleaseReady(ctx, ir.s, ir.rec, want); !c.OK {
+	live := cfg.releaseLive()
+	if live == nil {
+		ir.w.notice(host+"#release", "moves: %s: release %s cannot be published for the held row: no held-release publication is wired under CARLOS_HOST_CLAIM; retrying", host, want)
+		return false, nil
+	}
+	if c := live(ctx, ir.s, ir.rec, want); !c.OK {
 		ir.w.notice(host+"#release", "moves: %s: release %s is not live and proven for the held row yet (%s); retrying", host, want, c.Reason)
 		return false, nil
 	}
@@ -1355,6 +1515,8 @@ func recoveryInstallSource(w *movesWorker, s release.Store, rec provision.Record
 			switch why {
 			case refuseFilesOccupied:
 				reason = provision.StuckReturnFilesOccupied
+			case refuseManifestOccupied:
+				reason = provision.StuckReturnManifestOccupied
 			case refuseInstallMismatch:
 				reason = provision.StuckReturnInstallMismatch
 			case refuseUnknownStamp:

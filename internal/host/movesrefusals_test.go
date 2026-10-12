@@ -44,7 +44,7 @@ func (l *refusalLog) take() []string {
 }
 
 // TestExpectedMovesRefusalsAreRateLimited: a live move, residue the close
-// does not vouch for and a free host (the provider's dependency refusal) are
+// does not vouch for and a named dependency (the wake-source gate's) are
 // each logged once, then not again within the hour; an unexpected error is
 // logged every time.
 func TestExpectedMovesRefusalsAreRateLimited(t *testing.T) {
@@ -55,7 +55,7 @@ func TestExpectedMovesRefusalsAreRateLimited(t *testing.T) {
 	pass := errors.Join(
 		&MovesSweepRefusal{Host: "a.example", Reason: "the record carries the live move mv_x"},
 		&NotMovesEvidence{Host: "b.example", Generation: "g", Reason: "written after the close"},
-		&ClaimDependencyError{Contracts: []string{movesLegacyCensus}},
+		&ClaimDependencyError{Contracts: []string{movesWakeSourceContract}},
 		boom,
 	)
 	r.report(pass)

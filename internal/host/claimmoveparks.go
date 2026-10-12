@@ -3,6 +3,9 @@ package host
 import (
 	"context"
 	"errors"
+	"log"
+	"sync"
+
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -40,14 +43,39 @@ func RegisterProductionClaimMoveParks(view func(context.Context, hostclaim.Obser
 	return nil
 }
 
-func openProductionClaimMoveWake(ctx context.Context, store release.Store, actor hostbox.Actor, external ClaimProductionMoveSources, out *ClaimOwnerBindings) {
+// claimMoveWakeLogf and claimMoveWakeLogOnce log a moves source that did
+// not open, once per process (per agent start); variables so the tests can
+// read and reset them.
+var (
+	claimMoveWakeLogf    = log.Printf
+	claimMoveWakeLogOnce = new(sync.Once)
+)
+
+// openProductionClaimMoveWake opens the registered moves source over the
+// claim's data bucket as the serving owners see it (moves Task 8 fix round
+// 1): through hostbox.RequestStore, so every bucket request the moves
+// owners make is bounded by the claim's request limit, runs under the
+// operation's own context (its cancellation still reaches the request), and
+// is preceded by check, the box's bound identity (claimBoundIdentity), so a
+// refused identity issues no later bucket call.
+func openProductionClaimMoveWake(ctx context.Context, store release.Store, actor hostbox.Actor, external ClaimProductionMoveSources, out *ClaimOwnerBindings, check func(context.Context) error) {
 	if external == nil {
 		out.wakeUnavailable = &ClaimDependencyError{Contracts: []string{"moves wake owners and C8 origin-qualified files manifest provider"}}
 		return
 	}
-	owners, files, err := external.Open(ctx, store, out.Data, actor, out.moveRead)
+	var data lease.VersionedStore
+	if out.Data != nil && check != nil {
+		data = hostbox.RequestStore{Store: out.Data, Check: check}
+	}
+	owners, files, err := external.Open(ctx, store, data, actor, out.moveRead)
 	if err != nil {
 		out.wakeUnavailable = errors.Join(&ClaimDependencyError{Contracts: []string{"moves wake owners and C8 origin-qualified files manifest provider"}}, err)
+		// Fail closed (platform-1e): every wake on this box is refused. Say
+		// why once, so an operator can see it (for example, an unusable
+		// CARLOS_SECRETS_KEY with CARLOS_MOVES_PHASE1 on).
+		claimMoveWakeLogOnce.Do(func() {
+			claimMoveWakeLogf("host claims: the moves wake source did not open, so every wake on this box is refused, serving included: %v", err)
+		})
 		return
 	}
 	out.Moves, out.Serving.Files = owners, files

@@ -23,6 +23,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/moves/archive"
@@ -34,12 +35,16 @@ import (
 
 // The moves owners for a landing probe (moves Phase 1 Plan 3 Task 5c; claim
 // Plan 9 Group D, D5; rulings H2, H4, H13, H14, H16, H18). The claim's
-// dispatcher (ClaimOwnerDispatch) hands this owner set only the move kinds;
-// of those it serves exactly one shape, a landing probe: the claim at
-// landing/probing with this box executing as the move's target, the policy
-// a probe, the registry row held by the move. Everything else is refused
-// with hostbox.ErrUnsupported or hostbox.ErrChanged, before any lease, stop
-// or launch: the committed wake is Task 7's, the recoveries Plan 4's.
+// dispatcher (ClaimOwnerDispatch) hands this owner set only the move kinds,
+// and it dispatches them again by the observed op's kind (ruling Q7): the
+// restoring and reverting kinds go to the recovery owners
+// (movesRecoveryOwners, movesrecoveryowners.go; Plan 4 Task 9), the moving
+// kind is refused, and the landing is served here. Of the landing it serves
+// one shape, a landing probe: the claim at landing/probing with this box
+// executing as the move's target, the policy a probe, the registry row held
+// by the move (and the committed wake, Task 7's, below). Everything else is
+// refused with hostbox.ErrUnsupported or hostbox.ErrChanged, before any
+// lease, stop or launch.
 //
 // The claim owns the admission, the restore, the launch, readiness,
 // replication and the publication sequence (claimwakeassembly.go). This
@@ -89,8 +94,9 @@ import (
 //     publishes it. PublicationEvidence: this process's receipt for the
 //     admitted session, read back.
 //
-// Production: nothing registers this owner set yet. The probe is unarmed in
-// production until Plan 5 Task 9 arms the parks; the tests use fakes.
+// Production: the moves wake source (movesWakeSources, Plan 5 Task 9b)
+// opens this owner set for the claim with both switches on, and its
+// registration opens the gate that arms the parks.
 type movesProbeOwners struct {
 	HomeRegion, FleetHomeRegion string
 	// Claims is the claim store (the deployment store in production).
@@ -124,8 +130,11 @@ type movesProbeOwners struct {
 	Admitted func(context.Context, *provision.Record) (int, error)
 	// Works selects a held action's claim work at the admitted capture
 	// (hostbox.WorkSource.SelectAt).
-	Works   func(ctx context.Context, host, action string, captured hostguard.Captured) (hostwrite.Work, error)
-	Render  func(ctx context.Context, rt registry.Route, op string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error)
+	Works  func(ctx context.Context, host, action string, captured hostguard.Captured) (hostwrite.Work, error)
+	Render func(ctx context.Context, rt registry.Route, op string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error)
+	// Release makes version live for the held row before a start. On a box
+	// whose agent cannot write /opt/carlos it is heldReleaseProbeRelease
+	// (Task 7b): root publishes, inside root's own held-release selection.
 	Release func(ctx context.Context, rt registry.Route, version string, work hostwrite.Work) error
 	NewID   func() string
 	Now     func() time.Time
@@ -133,6 +142,12 @@ type movesProbeOwners struct {
 	// (movespaging.go, §13): PageOperator once claim Plan 10 registers this
 	// owner set; nil, nothing pages.
 	Page func(ctx context.Context, level, subject, body string) error
+	// Files is the moves C8 files manifest provider (claim §6.2a P6-D3;
+	// Task 6 builds it). The recovery owners' Materialize establishes the
+	// admitted generation's files manifest through it before every start;
+	// without it every recovery kind is refused, typed, before anything is
+	// read (movesrecoveryowners.go).
+	Files ClaimFilesManifest
 	// pageWarned is the pages warned unsent for want of a pager.
 	pageWarned sync.Map
 
@@ -141,6 +156,10 @@ type movesProbeOwners struct {
 	// fences are the admitted spawn selections Materialize ran under, by
 	// host and session: the live fence for the session's marker writes.
 	fences map[string]hostwrite.Work
+	// lossValidated is each host's last LossSources answer, which the
+	// recovery's AdmissionEvidence of the same admission consumes
+	// (movesloss.go).
+	lossValidated map[string]lossValidation
 }
 
 var (
@@ -166,12 +185,15 @@ func (m *movesProbeOwners) owners() ClaimKindOwners {
 	return ClaimKindOwners{Inputs: m, AdmissionEvidence: m.AdmissionEvidence, PublicationEvidence: m.PublicationEvidence}
 }
 
-// MovesOwners is ClaimMovesOwners for the probe: this owner set and ops.
-// ProbeReady stays nil, so the claim binds its own probe readiness check
-// (claimProbeSocketReady: the declared path, 2xx only, a peer in the
-// started role's cgroup; H12).
+// MovesOwners is ClaimMovesOwners for the probe: this owner set and ops,
+// with the moves loss owner (the resolve owner's signed-intent policy,
+// hostops.MoveLossRecoveryOwner) and the loss baseline validator
+// (LossSources, movesloss.go) the claim's writer admits a declared or fenced
+// return through. ProbeReady stays nil, so the claim binds its own probe
+// readiness check (claimProbeSocketReady: the declared path, 2xx only, a
+// peer in the started role's cgroup; H12).
 func (m *movesProbeOwners) MovesOwners(ops OperationAttempts) ClaimMovesOwners {
-	return ClaimMovesOwners{ClaimKindOwners: m.owners(), Operations: ops}
+	return ClaimMovesOwners{LossRecovery: hostops.MoveLossRecoveryOwner(), LossSources: m.LossSources, ClaimKindOwners: m.owners(), Operations: ops}
 }
 
 func (m *movesProbeOwners) valid() bool {
@@ -508,6 +530,9 @@ func probeEnv(env []string) []string {
 
 // Select chooses the probe's launch inputs and admission. It is read-only.
 func (m *movesProbeOwners) Select(ctx context.Context, rt registry.Route, o hostclaim.Observed, p activator.StartPolicy) (ClaimLaunchInputs, error) {
+	if recoveryKind(o) {
+		return m.recovery().Select(ctx, rt, o, p)
+	}
 	v, err := m.landing(ctx, o)
 	if err != nil {
 		return ClaimLaunchInputs{}, err
@@ -589,6 +614,9 @@ func (m *movesProbeOwners) Select(ctx context.Context, rt registry.Route, o host
 // AdmissionEvidence re-derives Select's admission against the observation
 // and a baseline selected again, immediately before the admission's CAS.
 func (m *movesProbeOwners) AdmissionEvidence(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, baseline *genselect.Plan) error {
+	if recoveryKind(o) {
+		return m.recovery().AdmissionEvidence(ctx, o, in, baseline)
+	}
 	v, err := m.landing(ctx, o)
 	if err != nil {
 		return err
@@ -691,6 +719,9 @@ func (w heldIdentityWork) With(ctx context.Context, _ hostwrite.Identity, fn fun
 // verified prepared marker under the admitted writer's fence, then the
 // start check. The spawn follows only if all of it passed.
 func (m *movesProbeOwners) Materialize(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs, work hostwrite.Work) error {
+	if recoveryKind(o) {
+		return m.recovery().Materialize(ctx, o, in, work)
+	}
 	v, err := m.landing(ctx, o)
 	if err != nil {
 		return err
@@ -700,6 +731,12 @@ func (m *movesProbeOwners) Materialize(ctx context.Context, o hostclaim.Observed
 	}
 	if work == nil {
 		return hostwrite.ErrUnavailable
+	}
+	// Without the C8 provider every landing wake is refused by name before
+	// anything is rendered or released (whole-branch fixes, item 1), as the
+	// recovery owners refuse theirs.
+	if m.Files == nil {
+		return claimFilesRefusal()
 	}
 	if v.committed {
 		return m.materializeCommitted(ctx, o, v, in, work)
@@ -760,6 +797,13 @@ func (m *movesProbeOwners) Materialize(ctx context.Context, o hostclaim.Observed
 		m.record(o.Host, h.Session, receipt)
 	}
 	if err := m.repairFilesGen(ctx, o, v, work, in.Identity); err != nil {
+		return err
+	}
+	// The admitted generation's files manifest through C8 before the start
+	// check (whole-branch fixes, item 1): the probe's takes P's prepared
+	// manifest at the journalled version, stages the env file on disk and
+	// drops the adoption record; a refusal stops the start.
+	if err := m.Files.Establish(ctx, o, in, work); err != nil {
 		return err
 	}
 	return m.startCheck(ctx, o, in)
@@ -909,8 +953,12 @@ func (m *movesProbeOwners) readMarker(ctx context.Context, h *hostclaim.Holder) 
 	return &marker, nil
 }
 
-// EmptyAuthority: a move never admits the empty bootstrap.
-func (m *movesProbeOwners) EmptyAuthority(context.Context, hostclaim.Observed, ClaimLaunchInputs) error {
+// EmptyAuthority: a move never admits the empty bootstrap, a recovery
+// included.
+func (m *movesProbeOwners) EmptyAuthority(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs) error {
+	if recoveryKind(o) {
+		return m.recovery().EmptyAuthority(ctx, o, in)
+	}
 	return hostbox.ErrUnsupported
 }
 
@@ -919,6 +967,9 @@ func (m *movesProbeOwners) EmptyAuthority(context.Context, hostclaim.Observed, C
 // finds it and records the receipt. It writes only under the fence
 // Materialize recorded for the admitted session, and refuses without one.
 func (m *movesProbeOwners) Publish(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs) error {
+	if recoveryKind(o) {
+		return m.recovery().Publish(ctx, o, in)
+	}
 	v, err := m.landing(ctx, o)
 	if err != nil {
 		return err
@@ -930,9 +981,7 @@ func (m *movesProbeOwners) Publish(ctx context.Context, o hostclaim.Observed, in
 	if !in.Prepared || in.Admission.NewGeneration != v.op {
 		return hostbox.ErrChanged
 	}
-	m.mu.Lock()
-	work := m.fences[claimPublishedKey(o.Host, h.Session)]
-	m.mu.Unlock()
+	work := m.fence(o.Host, h.Session)
 	if work == nil {
 		return fmt.Errorf("%w: no admitted writer's fence for session %d", hostbox.ErrChanged, h.Session)
 	}
@@ -951,6 +1000,9 @@ func (m *movesProbeOwners) Publish(ctx context.Context, o hostclaim.Observed, in
 // the session's own first root, under the publisher's fence, as the claim's
 // serving publisher does (claimServingOwners.PublishFenced).
 func (m *movesProbeOwners) PublishFenced(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs, pub ClaimPublication) (ClaimPublicationReceipt, error) {
+	if recoveryKind(o) {
+		return m.recovery().PublishFenced(ctx, o, in, pub)
+	}
 	v, err := m.landing(ctx, o)
 	if err != nil {
 		return ClaimPublicationReceipt{}, err
@@ -967,9 +1019,7 @@ func (m *movesProbeOwners) PublishFenced(ctx context.Context, o hostclaim.Observ
 	}
 	// The admitted writer's spawn selection, recorded by Materialize: the
 	// fence the local files marker is refreshed under (fix round 1).
-	m.mu.Lock()
-	work := m.fences[claimPublishedKey(o.Host, h.Session)]
-	m.mu.Unlock()
+	work := m.fence(o.Host, h.Session)
 	if work == nil {
 		return ClaimPublicationReceipt{}, fmt.Errorf("%w: no admitted writer's fence for session %d", hostbox.ErrChanged, h.Session)
 	}
@@ -990,12 +1040,24 @@ func (m *movesProbeOwners) PublishFenced(ctx context.Context, o hostclaim.Observ
 	if err := m.recordFilesDigest(o.Host, v.op, h.Generation, digest); err != nil {
 		return ClaimPublicationReceipt{}, err
 	}
+	return m.publishFresh(ctx, o.Host, h, pub, func() error { return m.refreshFilesGen(ctx, o.Host, v, work, in.Identity, digest) })
+}
+
+// publishFresh is the fenced publication of the holder's fresh generation,
+// shared by the landing's restarted attempt and the recovery owners: the
+// session's replicator synced, the generation's own first root selected,
+// then generation.json naming the generation superseding the current marker
+// by its exact ETag (created when there is none), pub.Check immediately
+// before the write and before every attempt. A replay that finds this
+// generation's marker from this box records it. refresh runs after the
+// marker, before the receipt is recorded (the local files marker).
+func (m *movesProbeOwners) publishFresh(ctx context.Context, host string, h *hostclaim.Holder, pub ClaimPublication, refresh func() error) (ClaimPublicationReceipt, error) {
 	if err := pub.Sync(ctx); err != nil {
 		return ClaimPublicationReceipt{}, err
 	}
 	bounded, cancel := context.WithTimeout(ctx, hostbox.RequestLimit)
 	defer cancel()
-	plan, err := genselect.Select(bounded, m.Data, m.request(o.Host, h))
+	plan, err := genselect.Select(bounded, m.Data, m.request(host, h))
 	if err != nil {
 		return ClaimPublicationReceipt{}, err
 	}
@@ -1014,13 +1076,13 @@ func (m *movesProbeOwners) PublishFenced(ctx context.Context, o hostclaim.Observ
 			return ClaimPublicationReceipt{}, hostbox.ErrChanged
 		}
 		receipt := ClaimPublicationReceipt{MarkerVersion: current.ID, Root: root}
-		if err := m.refreshFilesGen(ctx, o.Host, v, work, in.Identity, digest); err != nil {
+		if err := refresh(); err != nil {
 			return ClaimPublicationReceipt{}, err
 		}
-		m.record(o.Host, h.Session, receipt)
+		m.record(host, h.Session, receipt)
 		return receipt, nil
 	}
-	body, err := json.Marshal(genselect.Marker{Op: h.Generation, Incarnation: h.Incarnation, Host: o.Host, Box: m.Box, InstalledAt: m.Now().UTC()})
+	body, err := json.Marshal(genselect.Marker{Op: h.Generation, Incarnation: h.Incarnation, Host: host, Box: m.Box, InstalledAt: m.Now().UTC()})
 	if err != nil {
 		return ClaimPublicationReceipt{}, err
 	}
@@ -1039,10 +1101,10 @@ func (m *movesProbeOwners) PublishFenced(ctx context.Context, o hostclaim.Observ
 		return ClaimPublicationReceipt{}, hostwrite.ErrUnavailable
 	}
 	receipt := ClaimPublicationReceipt{MarkerVersion: version, Root: root}
-	if err := m.refreshFilesGen(ctx, o.Host, v, work, in.Identity, digest); err != nil {
+	if err := refresh(); err != nil {
 		return ClaimPublicationReceipt{}, err
 	}
-	m.record(o.Host, h.Session, receipt)
+	m.record(host, h.Session, receipt)
 	return receipt, nil
 }
 
@@ -1057,6 +1119,17 @@ func (m *movesProbeOwners) recordFence(host string, session uint64, work hostwri
 	}
 	m.fences[claimPublishedKey(host, session)] = work
 }
+
+// fence is the admitted spawn selection Materialize recorded for the
+// session, or nil.
+func (m *movesProbeOwners) fence(host string, session uint64) hostwrite.Work {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.fences[claimPublishedKey(host, session)]
+}
+
+// recovery is the recovery owners over this owner set's sources.
+func (m *movesProbeOwners) recovery() movesRecoveryOwners { return movesRecoveryOwners{m: m} }
 
 // verifyFiles requires the files directory and <host>.env on disk to be the
 // ones the landing placed: the install receipt's identities
@@ -1207,34 +1280,44 @@ func (m *movesProbeOwners) record(host string, session uint64, receipt ClaimPubl
 // holder's generation, incarnation, host and this box (and, for the move
 // id, the build's pin), and the root it named still exists, current.
 func (m *movesProbeOwners) PublicationEvidence(ctx context.Context, o hostclaim.Observed) error {
+	if recoveryKind(o) {
+		return m.recovery().PublicationEvidence(ctx, o)
+	}
 	v, err := m.landing(ctx, o)
 	if err != nil {
 		return err
 	}
-	h := v.holder
+	return m.publicationEvidence(ctx, o.Host, v.holder, v.op, v.manifest)
+}
+
+// publicationEvidence is PublicationEvidence's check of the admitted
+// session's receipt, shared with the recovery owners. prepared names the
+// prepared generation whose marker also carries manifest's pin and digest
+// ("" for none).
+func (m *movesProbeOwners) publicationEvidence(ctx context.Context, host string, h *hostclaim.Holder, prepared string, manifest moves.InstallManifest) error {
 	if h.WriterBox != m.Box {
 		return hostbox.ErrChanged
 	}
 	m.mu.Lock()
-	receipt, ok := m.published[claimPublishedKey(o.Host, h.Session)]
+	receipt, ok := m.published[claimPublishedKey(host, h.Session)]
 	m.mu.Unlock()
 	prefix, err := hostbox.GenerationPrefix(*h)
 	if !ok || err != nil || receipt.MarkerVersion == "" || receipt.Root.VersionID == "" || !strings.HasPrefix(receipt.Root.Key, prefix) {
 		return hostbox.ErrChanged
 	}
-	plan, err := genselect.Select(ctx, m.Data, m.request(o.Host, h))
+	plan, err := genselect.Select(ctx, m.Data, m.request(host, h))
 	if err != nil {
 		return err
 	}
-	if plan.Generation != h.Generation || plan.Marker == nil || plan.MarkerVersion != receipt.MarkerVersion || plan.Marker.Op != h.Generation || plan.Marker.Box != m.Box || plan.Marker.Incarnation != h.Incarnation || plan.Marker.Host != o.Host {
+	if plan.Generation != h.Generation || plan.Marker == nil || plan.MarkerVersion != receipt.MarkerVersion || plan.Marker.Op != h.Generation || plan.Marker.Box != m.Box || plan.Marker.Incarnation != h.Incarnation || plan.Marker.Host != host {
 		return hostbox.ErrChanged
 	}
-	if h.Generation == v.op {
-		digest, err := manifestDigest(v.manifest)
+	if prepared != "" && h.Generation == prepared {
+		digest, err := manifestDigest(manifest)
 		if err != nil {
 			return err
 		}
-		if plan.Marker.Pin != manifestPin(v.manifest) || plan.Marker.ManifestSHA256 != digest {
+		if plan.Marker.Pin != manifestPin(manifest) || plan.Marker.ManifestSHA256 != digest {
 			return hostbox.ErrChanged
 		}
 	}
@@ -1385,6 +1468,11 @@ func (m *movesProbeOwners) materializeCommitted(ctx context.Context, o hostclaim
 		return err
 	}
 	if err := m.repairFilesGen(ctx, o, v, work, in.Identity); err != nil {
+		return err
+	}
+	// The fresh generation's files manifest through C8, copied from the
+	// admitted predecessor's, before the start check (item 1).
+	if err := m.Files.Establish(ctx, o, in, work); err != nil {
 		return err
 	}
 	return m.startCheck(ctx, o, in)

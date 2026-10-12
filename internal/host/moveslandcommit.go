@@ -43,7 +43,8 @@ import (
 //     rest and only clears the record.
 //
 // Unarmed in production with the rest of the landing: landingArmed fails
-// there until claim Plan 12 lands (Plan 5 Task 9a), and the open needs
+// there until the wake-source gate opens (movesWakeSourceRegistered, Plan 5
+// Task 9b), and the open needs
 // ReleaseHeld.
 
 // probed commits the landing: the record's CAS, then the committed arm.

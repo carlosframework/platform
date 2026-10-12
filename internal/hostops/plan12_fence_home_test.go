@@ -33,7 +33,10 @@ func TestPlan12RecoveryFenceGrantFromHome(t *testing.T) {
 	act := func(fn func(context.Context, *MoveRecoveryGrant) error) error {
 		return w.control.RunRecovery(t.Context(), func(ctx context.Context) error { return runMoveRecovery(ctx, w.claim(t), fn, authority) })
 	}
-	if err := act(func(ctx context.Context, g *MoveRecoveryGrant) error { return g.ReleaseFencedTarget(ctx, w.ref) }); err != nil {
+	if err := act(func(ctx context.Context, g *MoveRecoveryGrant) error {
+		_, err := g.ReleaseFencedTarget(ctx, w.ref)
+		return err
+	}); err != nil {
 		t.Fatalf("the fenced target of a move out of home was not released: %v", err)
 	}
 	o := w.claim(t)
@@ -49,7 +52,10 @@ func TestPlan12RecoveryFenceGrantFromHome(t *testing.T) {
 		}
 	}
 	// The replay writes the record's half (the target released).
-	if err := act(func(ctx context.Context, g *MoveRecoveryGrant) error { return g.ReleaseFencedTarget(ctx, w.ref) }); err != nil {
+	if err := act(func(ctx context.Context, g *MoveRecoveryGrant) error {
+		_, err := g.ReleaseFencedTarget(ctx, w.ref)
+		return err
+	}); err != nil {
 		t.Fatalf("the release's replay: %v", err)
 	}
 	if rec, err := provision.GetRecord(t.Context(), w.raw, "bab", "app", w.host); err != nil || rec.Move.Rollback.TargetPhase != provision.RbTargetReleased {

@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/genselect"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/moves"
@@ -374,6 +375,14 @@ func TestMovesProbeOwnersTrimmedHistoryIsRefused(t *testing.T) {
 	f.writeLocal(poOp, h.Generation, f.inc)
 	trimmed := f.read()
 	before := f.bucket.LatestID("data", f.markerKey())
+	// C8 refuses the unprovable history first (item 1: the establishment
+	// runs before the start check, and a chain it cannot prove is
+	// ErrNoEvidence); behind it the start check stands unweakened.
+	err = f.owners.Materialize(ctx, trimmed, third, newFenceWork())
+	if !errors.Is(err, hostfiles.ErrNoEvidence) {
+		t.Fatalf("a trimmed history through C8: %v", err)
+	}
+	f.owners.Files = noopFiles{}
 	err = f.owners.Materialize(ctx, trimmed, third, newFenceWork())
 	if !errors.Is(err, moves.ErrStartMarker) {
 		t.Fatalf("a trimmed history: %v", err)

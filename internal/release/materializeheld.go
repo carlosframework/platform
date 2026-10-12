@@ -181,8 +181,13 @@ var errHeldNoLock = errors.New("release: a held reading needs the publication's 
 // never sees a link a failing publication is about to take back. A nil
 // lock or gate is refused. A link on another version, or none, is
 // ErrHeldNotLive; a refusal is ErrHeldNotProven.
+//
+// It writes nothing, so it does not consult CARLOS_HOST_CLAIM: under the
+// claim it is the configured step's reading of the release it published
+// under the held-release selection (moves Task 7, Paul's T7 ruling of
+// 2026-10-12).
 func VerifyHeldLive(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, lock func(read func() error) error) error {
-	if err := heldStageable(rt, version); err != nil {
+	if err := heldShape(rt, version); err != nil {
 		return err
 	}
 	if proof == nil {
@@ -251,8 +256,10 @@ func MaterializeHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *Dig
 // around the publication (the caller's held-stage lock). D3's admit and bind
 // are MaterializeHeld's. A nil work is refused before anything is staged; it
 // does not consult CARLOS_HOST_CLAIM, since the selection is the authority.
-// A stage this process cannot write is ErrStageBlocked: there is no root
-// relay under the claim.
+// A stage this process cannot write is ErrStageBlocked. Under the claim the
+// sandboxed agent never calls this on a hardened box: it asks root, which
+// calls it inside root's own held-release selection (moves Task 7b,
+// internal/host movesheldrelease_root.go).
 //
 // pub and r are §4.1's evidence, as for MaterializeHeld: the stage
 // (stageHeld) runs HeldAuthorized first and binds its digest, so a build no
@@ -315,6 +322,51 @@ func StageHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRat
 		return nil, err
 	}
 	return stageHeld(ctx, s, pub, r, optDir, rt, version)
+}
+
+// StageHeldVerified is T7 under the host claim (moves design §7.3 and §9.2
+// as amended on 2026-10-12, Paul's T7 ruling): the pinned version is staged
+// into the shared version store and verified, and live/<host> is never
+// touched. Its publication is the landing's, at configured, under the
+// held-release selection (MaterializeHeldUnder). As adoption does under the
+// claim, the stage runs outside any selection: the version store is shared
+// and a stage is no host's write. So, like MaterializeHeldUnder, it does not
+// consult CARLOS_HOST_CLAIM.
+//
+// Verified is everything MaterializeHeld checks short of the swap: D3's
+// admit before anything is staged (heldProofAdmit), §4.1's authorization
+// and the stage bound to its digest (stageHeld), then D3's bind on the
+// staged bytes, which hashes the version's own file and so needs no link.
+// A refusal of either D3 check is ErrHeldNotProven, and bind's is recorded
+// in the move's held namespace as the publication records it; a build §4.1
+// does not authorize is ErrHeldNotAuthorized, before anything is
+// downloaded; a version store this process cannot write is ErrStageBlocked,
+// which the agent answers by asking root to run this same stage (moves Task
+// 7b, internal/host movesheldrelease_root.go). A nil proof is refused.
+func StageHeldVerified(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir string, rt registry.Route, version string, proof *ProofGate) (*Manifest, error) {
+	if err := heldShape(rt, version); err != nil {
+		return nil, err
+	}
+	if proof == nil {
+		return nil, errHeldNoProofGate
+	}
+	proof.BeginPass()
+	ptr, v, err := heldProofAdmit(ctx, s, optDir, rt, version, proof)
+	if err != nil {
+		return nil, err
+	}
+	m, err := stageHeld(ctx, s, pub, r, optDir, rt, version)
+	if err != nil {
+		return nil, err
+	}
+	cur, err := LiveVersion(optDir, rt.Host)
+	if err != nil {
+		return nil, err
+	}
+	if !proof.bindRecording(optDir, rt, ptr, v, cur, proof.now(), heldRefusalWriter(proof.bakeDir, rt.HoldOp)) {
+		return nil, fmt.Errorf("%w: %s at %s: its staged bytes are not the proven ones", ErrHeldNotProven, rt.Host, version)
+	}
+	return m, nil
 }
 
 // stageHeld is every held stage's one staging step (StageHeld, and

@@ -87,6 +87,25 @@ func RenderHeldUnder(ctx context.Context, s release.Store, priv *ecdh.PrivateKey
 	return renderHeld(ctx, s, priv, dataDir, rt, op, box, work, nil)
 }
 
+// RenderHeldUnderBefore is RenderHeldUnder with RenderHeldBefore's before
+// (moves after claim Plan 12, Task 7; platform-1e's answer to Q2.2): the
+// held render the landing's configured step runs under the claim, which
+// keeps carry (c). The ownership checks, the merge, the renderer, the
+// writer and the move-bound ack are RenderHeld's. work is called once the
+// merged versions are known, as for RenderHeldUnder; before is then called
+// with the hex sha256 of exactly the bytes the render places (or finds in
+// place), and only after it returns is anything written, through the
+// selection work returned. An error from before ends the render: nothing is
+// written, the selection is never entered and no ack is sent. A nil work or
+// a nil before is refused before anything is read. Like RenderHeldUnder it
+// does not consult CARLOS_HOST_CLAIM: the selection is the authority.
+func RenderHeldUnderBefore(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error), before func(sha256hex string) error) (HeldRender, error) {
+	if work == nil || before == nil {
+		return HeldRender{}, hostwrite.ErrUnavailable
+	}
+	return renderHeld(ctx, s, priv, dataDir, rt, op, box, work, before)
+}
+
 func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error), before func(string) error) (HeldRender, error) {
 	if err := heldRenderable(rt, op, box); err != nil {
 		return HeldRender{}, err

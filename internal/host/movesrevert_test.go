@@ -726,7 +726,7 @@ func TestRevertJournalSweptAfterTheClose(t *testing.T) {
 	h.pass(t)
 	h.reopened(t)
 	// In flight: the sweep leaves the marked journal.
-	h.w().sweepFinalJournals([]provision.Record{h.read(t, p1Host)})
+	h.w().sweepFinalJournals(context.Background(), h.s, []provision.Record{h.read(t, p1Host)})
 	if !moveJournalPresent(h.cfg.DataDir, p1Host, p1ID) {
 		t.Fatal("the sweep parked a journal whose revert is in flight")
 	}

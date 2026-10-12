@@ -39,6 +39,7 @@ import (
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/geo"
+	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/lease"
@@ -843,9 +844,13 @@ type Server struct {
 	// unconfirmed declared_lost row, after it read the claim (a TEST SEAM:
 	// a declaration that commits in between, movesrecovery.go).
 	moveLogSettleHook func()
-	dbHandleKey       []byte
-	cfg               Config
-	store             *Store
+	// moveFenceCall, when set, runs as the pass calls the grant's
+	// ReleaseFencedTarget, with the fence it names (a TEST SEAM: which
+	// passes call the target's fence, movesrecovery.go).
+	moveFenceCall func(hostclaim.FenceRef)
+	dbHandleKey   []byte
+	cfg           Config
+	store         *Store
 	// appRegionOf and beforeClaimInsert are TEST SEAMS (nil in
 	// production): a store failure on the app-region read (C20), and a
 	// competing insert landing after the region was resolved.

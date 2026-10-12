@@ -298,6 +298,69 @@ func SelectPrepared(ctx context.Context, s Reader, req Request, prepared Prepare
 	return selectFiles(ctx, s, req.Bucket, base, versions, latest, p, pin)
 }
 
+// GenerationMax is the loss boundary of generation gen in a restore
+// (platform-1e's ruling on #236): the highest TXID of that exact generation
+// under location among the restore plan's selected files (a selected
+// historical pinned version counts, since the plan holds it). It never
+// lists the bucket. A generation the plan holds no file of, which is every
+// generation but the plan's own, is 0 and nil: every write in it is lost.
+// "" and hostclaim.RootGeneration are the location's own level files, the
+// legacy root. A plan file whose recorded coordinates are not its key's is
+// ErrInput. The claim writer's loss restore point (hostbox.Writer) and
+// moves' loss baseline validator read it alike.
+func GenerationMax(p *Plan, location, gen string) (uint64, error) {
+	location = strings.TrimSuffix(location, "/")
+	if p == nil || location == "" || (gen != "" && gen != hostclaim.RootGeneration && !generation(gen)) {
+		return 0, ErrInput
+	}
+	for _, part := range strings.Split(location, "/") {
+		if !component(part) {
+			return 0, ErrInput
+		}
+	}
+	base := prefix(location+"/", origin(gen))
+	max := uint64(0)
+	for _, f := range p.Files {
+		c, ok := coordinates(f.Key, base)
+		if !ok {
+			continue // another generation's file
+		}
+		if c.Level != f.Level || c.MinTXID != f.MinTXID || c.MaxTXID != f.MaxTXID {
+			return 0, ErrInput
+		}
+		if f.MaxTXID > max {
+			max = f.MaxTXID
+		}
+	}
+	return max, nil
+}
+
+// currentFile reads one latest version under base: a current level file
+// (ok), not one (a retention tombstone, another generation's key, a marker),
+// or a key shaped as a level file that does not parse (ErrListing). Select
+// and GenerationMax read the coordinates through it alone.
+func currentFile(v lease.ObjectVersion, base string) (File, bool, error) {
+	if _, ok := coordinates(v.Key, base); !ok {
+		if strings.HasPrefix(v.Key, base) {
+			parts := strings.Split(strings.TrimPrefix(v.Key, base), "/")
+			if len(parts) == 2 && len(parts[0]) == 4 && strings.HasSuffix(parts[1], ".ltx") {
+				if level, e := strconv.ParseUint(parts[0], 16, 16); e == nil && level <= 9 {
+					return File{}, false, ErrListing
+				}
+			}
+		}
+		return File{}, false, nil
+	}
+	if v.DeleteMarker {
+		return File{}, false, nil
+	} // Retention tombstones are not current files.
+	f, err := exactFile(v, base)
+	if err != nil {
+		return File{}, false, err
+	}
+	return f, true, nil
+}
+
 // Both entry points share exact-version root selection and continuation.
 func selectFiles(ctx context.Context, s Reader, bucket, base string, versions []lease.ObjectVersion,
 	latest map[string]lease.ObjectVersion, p *Plan, pin *Pin) (*Plan, error) {
@@ -319,22 +382,12 @@ func selectFiles(ctx context.Context, s Reader, bucket, base string, versions []
 	}
 	var current []File
 	for _, v := range latest {
-		f, ok := coordinates(v.Key, base)
-		if !ok && strings.HasPrefix(v.Key, base) {
-			rel := strings.TrimPrefix(v.Key, base)
-			parts := strings.Split(rel, "/")
-			if len(parts) == 2 && len(parts[0]) == 4 && strings.HasSuffix(parts[1], ".ltx") {
-				if level, e := strconv.ParseUint(parts[0], 16, 16); e == nil && level <= 9 {
-					return nil, ErrListing
-				}
-			}
-		}
-		if !ok || v.DeleteMarker {
-			continue
-		} // Retention tombstones are not current files.
-		f, err := exactFile(v, base)
+		f, ok, err := currentFile(v, base)
 		if err != nil {
 			return nil, err
+		}
+		if !ok {
+			continue
 		}
 		if f.Level == 9 && f.MinTXID != 1 {
 			return nil, ErrRoot

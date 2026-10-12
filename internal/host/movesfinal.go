@@ -71,9 +71,11 @@ import (
 // Arming. Every hook that exists on main is wired (the guard, park.Local, the
 // registry's delete, the versioned store). The claim's park leases, view and
 // authorizer come from its MoveParks (armMovesParks, Plan 5 Task 9a), and
-// park.Local's authorizer is claim Plan 12's (M9); armMovesParks sets them
-// only with claim Plan 12, so sourceFinalArmed answers false in production
-// and the pass only logs until it lands. The tests arm it with fakes.
+// park.Local's authorizer is its MoveParks local authorizer (M9);
+// armMovesParks sets them only once the wake-source gate opens
+// (movesWakeSourceRegistered, Plan 5 Task 9b), so sourceFinalArmed answers
+// false in production and the pass only logs until then. The tests arm it
+// with fakes.
 
 // The finalization's op journal steps (moves.Journal, the source's own
 // journal of this op, which the cut began).
@@ -167,10 +169,11 @@ func (w *movesWorker) participantRound(ctx context.Context, s release.Store, rec
 }
 
 // sourceFinalArmed reports whether this box can run the finalization: every
-// hook it calls is wired, the claim's three park hooks and claim Plan 12's
+// hook it calls is wired, the claim's three park hooks and its MoveParks
 // local authorizer (M9) included. Nothing stands in for a missing owner:
 // the tests inject their own. In production armMovesParks sets them only
-// with claim Plan 12, so this answers false there until it lands.
+// once the wake-source gate opens (movesWakeSourceRegistered, Plan 5 Task
+// 9b), so this answers false there until then.
 func sourceFinalArmed(cfg moveCfg) bool {
 	return cfg.Box != "" && cfg.DataDir != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" &&
 		parkHooksArmed(cfg) && cfg.ParkLocalAuthorize != nil &&
@@ -215,7 +218,7 @@ func (w *movesWorker) finalizeSource(ctx context.Context, s release.Store, rec p
 		return nil
 	}
 	if !sourceFinalArmed(cfg) {
-		w.notice(rec.Host+"#final", "moves: %s: the source's finalization of %s waits: this box's finalization is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, m.ID)
+		w.notice(rec.Host+"#final", "moves: %s: the source's finalization of %s waits: this box's finalization is not armed (the claim's park hooks are set from MoveParks only once this box's moves wake source is registered, Plan 5 Task 9b)", rec.Host, m.ID)
 		return nil
 	}
 	f := &sourceFinal{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: m.ID, Incarnation: m.Incarnation}}
@@ -491,20 +494,19 @@ func (f *sourceFinal) installation(ctx context.Context) (string, error) {
 			local.Box = cfg.Box
 		}
 		if local.Authorize == nil {
-			// park.Local asks claim Plan 12's local authorizer (M9), behind
-			// the finalization's own check over the claim it read under the
-			// guard. The claim's engine authorizer refuses a park-local, and
-			// nothing stands in: sourceFinalArmed requires it.
-			authorize := cfg.ParkLocalAuthorize
-			local.Authorize = func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
+			// park.Local asks the claim's MoveParks local authorizer (M9),
+			// behind the finalization's own check over the claim it read
+			// under the guard. The claim's engine authorizer refuses a
+			// park-local, and nothing stands in: sourceFinalArmed requires it.
+			local.Authorize = movesLocalAuthorize(cfg.ParkLocalAuthorize, func(_ context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
 				if err := f.sourceOf(hostclaim.Observed{Host: host, Claim: c}); err != nil {
 					return err
 				}
 				if o.Op != id || o.Kind != "park-local" || o.Box != cfg.Box {
 					return fmt.Errorf("%w: not this finalization's local chore", park.ErrUnsafe)
 				}
-				return authorize(ctx, c, o)
-			}
+				return nil
+			})
 		}
 		if err := local.RetireInstallation(ctx, host, hostguard.Captured{Incarnation: captured.Incarnation, Stamp: stamp}, chore.ID, id); err != nil {
 			return "", fmt.Errorf("retire the source's installation: %w", err)
@@ -779,7 +781,7 @@ func parkFinalJournal(dataDir, host, op string, j *moves.Journal, mark func(step
 // A journal that has not reached the stamp step (no source-parked step: a
 // landing's, a cut's, a finalization still under way) is never touched, and
 // nothing is ever deleted: a journal is only renamed into its retirement.
-func (w *movesWorker) sweepFinalJournals(recs []provision.Record) {
+func (w *movesWorker) sweepFinalJournals(ctx context.Context, s release.Store, recs []provision.Record) {
 	dd := w.cfg.DataDir
 	if dd == "" {
 		return
@@ -799,6 +801,9 @@ func (w *movesWorker) sweepFinalJournals(recs []provision.Record) {
 		host := hd.Name()
 		if !hd.IsDir() || !journalComponent(host) {
 			continue
+		}
+		if w.hostBlocked(ctx, s, host) {
+			continue // the lost-box gate (movespass.go hostBlocked)
 		}
 		ops, err := os.ReadDir(filepath.Join(dd, ".moves", host))
 		if err != nil {

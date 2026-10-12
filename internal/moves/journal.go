@@ -144,6 +144,14 @@ func journalNames(host, op string) error {
 	return journalName("op", op)
 }
 
+// JournalFile is the journal's file for (host, op):
+// <JournalDir>/journal.json. Root reads it only through an anchored,
+// no-symlink open of a regular file (internal/host's held release), never
+// by name with ReadJournal.
+func JournalFile(dataDir, host, op string) string {
+	return filepath.Join(JournalDir(dataDir, host, op), journalFile)
+}
+
 // ReadJournal loads the journal for (host, op). A journal that does not
 // exist yet is an empty one. A file that exists but cannot be trusted
 // (unreadable, not valid JSON, an unknown version, or naming a different
@@ -153,12 +161,21 @@ func ReadJournal(dataDir, host, op string) (*Journal, error) {
 	if err := journalNames(host, op); err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(filepath.Join(JournalDir(dataDir, host, op), journalFile))
+	b, err := os.ReadFile(JournalFile(dataDir, host, op))
 	if errors.Is(err, fs.ErrNotExist) {
 		return &Journal{V: journalVersion, Host: host, Op: op, Steps: map[string]string{}}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("moves journal %s/%s: %w", host, op, err)
+	}
+	return DecodeJournal(b, host, op)
+}
+
+// DecodeJournal is ReadJournal's judgement of a journal's bytes b, read by
+// the caller: one JSON object of this version naming exactly (host, op).
+func DecodeJournal(b []byte, host, op string) (*Journal, error) {
+	if err := journalNames(host, op); err != nil {
+		return nil, err
 	}
 	var j Journal
 	dec := json.NewDecoder(bytes.NewReader(b))

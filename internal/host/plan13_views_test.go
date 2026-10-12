@@ -65,18 +65,19 @@ func TestPlan13ProductionRemoteHomeView(t *testing.T) {
 	}
 }
 func TestPlan13MovesEngineBindings(t *testing.T) {
+	withMovesWakeSource(t, true)
 	for _, home := range []string{"ie", ""} {
 		region := "uk"
 		if home != "" {
 			region = "ie"
 		}
-		e := park.Engine{HomeRegion: home, Region: region, Bucket: "data", Leases: &fakeParkLeases{}, View: func(context.Context, hostclaim.Observed) (park.View, error) { return park.View{}, nil }, Authorize: allowParkAuthorize}
-		providers := ClaimProviders{moveParks: &claimMoveParks{engine: e, leases: movesLeaseSet("data"), local: func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil }, check: func(context.Context) error { return nil }}}
+		e := park.Engine{HomeRegion: home, Region: region, Bucket: "data", Leases: claimParkLeases(&fakeParkLeases{}), View: func(context.Context, hostclaim.Observed) (park.View, error) { return park.View{}, nil }, Authorize: allowParkAuthorize}
+		providers := ClaimProviders{moveParks: &claimMoveParks{engine: e, leases: hostbox.ReplicaParkLeaseSet, local: func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil }, check: func(context.Context) error { return nil }}}
 		cfg := moveCfg{Region: region, OwnBucket: "data"}
 		if home != "" {
 			cfg.Region = ""
 		}
-		if err := armMovesParks(t.Context(), &cfg, providers, func() (movesClaimPlan12, error) { return &fakePlan12{}, nil }); err != nil {
+		if err := armMovesParks(t.Context(), &cfg, providers); err != nil {
 			t.Fatal(err)
 		}
 		w := &movesWorker{cfg: cfg}
@@ -90,6 +91,7 @@ func TestPlan13MovesEngineBindings(t *testing.T) {
 }
 
 func TestPlan13HomeLaneEngineBinding(t *testing.T) {
+	withMovesWakeSource(t, true)
 	h := newAbortHarness(t)
 	h.abort(t)
 	h.pass(t)
@@ -103,8 +105,8 @@ func TestPlan13HomeLaneEngineBinding(t *testing.T) {
 	engine := park.Engine{Region: "uk", HomeRegion: "uk", Bucket: cfg.OwnBucket, Leases: cfg.ParkLeases, Authorize: allowParkAuthorize, View: func(_ context.Context, o hostclaim.Observed) (park.View, error) {
 		return park.View{Region: park.HomeRegion, ClaimETag: o.ETag, AuthoritativeRegion: "ie"}, nil
 	}}
-	p := ClaimProviders{moveParks: &claimMoveParks{engine: engine, leases: movesLeaseSet(cfg.OwnBucket), local: func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil }, check: func(context.Context) error { return nil }}}
-	if err := armMovesParks(t.Context(), &cfg, p, func() (movesClaimPlan12, error) { return &fakePlan12{}, nil }); err != nil {
+	p := ClaimProviders{moveParks: &claimMoveParks{engine: engine, leases: hostbox.ReplicaParkLeaseSet, local: func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil }, check: func(context.Context) error { return nil }}}
+	if err := armMovesParks(t.Context(), &cfg, p); err != nil {
 		t.Fatal(err)
 	}
 	o, err := hostclaim.Read(t.Context(), h.s, p1Host)

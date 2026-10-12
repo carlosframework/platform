@@ -95,7 +95,8 @@ import (
 // Task 9 (claim Plan 10's recovery admission), so revertSourceArmed answers
 // false and the source only writes the claim half, as Plan 2's arm did; and
 // the target's lane park needs the claim's park leases, view and authorizer,
-// which armMovesParks sets only once claim Plan 12 lands (revertLaneArmed). LogEvent is nil in production,
+// which armMovesParks sets only once the wake-source gate opens
+// (movesWakeSourceRegistered, Plan 5 Task 9b; revertLaneArmed). LogEvent is nil in production,
 // where an event is a log line.
 
 // revertStepsPerPass bounds the steps one pass runs: evidence to the close is
@@ -161,7 +162,8 @@ func revertSourceArmed(cfg moveCfg) bool {
 // park: an engine region (parkRegion, the home's "" included as
 // park.HomeRegion; a code that is no placement is not one), the claim's
 // park leases, view and authorizer, and this box's own bucket. In
-// production armMovesParks sets the three only with claim Plan 12, so this
+// production armMovesParks sets the three only once the wake-source gate
+// opens (movesWakeSourceRegistered, Plan 5 Task 9b), so this
 // answers false there until it lands.
 func revertLaneArmed(cfg moveCfg) bool {
 	return cfg.Box != "" && cfg.parkRegion() != "" && cfg.OwnBucket != "" && parkHooksArmed(cfg) && cfg.Versioned != nil
@@ -881,7 +883,7 @@ func (w *movesWorker) laneParkTarget(ctx context.Context, s release.Store, rec p
 		notice = rec.Host + "#rv-lane"
 	}
 	if !revertLaneArmed(cfg) {
-		w.notice(notice, "moves: %s: the park of move %s's lane waits: this box's park engine is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, m.ID)
+		w.notice(notice, "moves: %s: the park of move %s's lane waits: this box's park engine is not armed (the claim's park hooks are set from MoveParks only once this box's moves wake source is registered, Plan 5 Task 9b)", rec.Host, m.ID)
 		return nil
 	}
 	host, id := rec.Host, m.ID

@@ -3,12 +3,14 @@ package host
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -52,6 +54,11 @@ func RunInstanceControl(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// moves Task 7b: root's held release, only with CARLOS_MOVES_PHASE1 on.
+	handler, err = WithProductionMovesHeldRelease(startup, handler, reg, claimEntryEnv(ctx))
+	if err != nil {
+		log.Fatal(err)
+	}
 	recovery, ok := handler.(interface{ RecoverPending(context.Context) error })
 	if !ok {
 		log.Fatal(ErrClaimStopUnavailable)
@@ -63,7 +70,19 @@ func RunInstanceControl(args []string) {
 	fenceDone := make(chan struct{})
 	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
 	defer func() { cancel(); <-fenceDone }()
-	instancectl.RunWithClaim(args, handler, instanceRegistryHostApp(reg))
+	instancectl.RunWithClaim(args, handler, heldReleaseRouteHandler(handler, claimEntryEnv(ctx)), instanceRegistryHostApp(reg))
+}
+
+// heldReleaseRouteHandler is the handler instancectl registers for the moves
+// held-release route: the claim root (which answers the path itself,
+// refusing while no held release is wired) only with both CARLOS_HOST_CLAIM
+// and CARLOS_MOVES_PHASE1 on; otherwise nil, so the route is not registered
+// and main's 404 stands (whole-branch fixes, item 6).
+func heldReleaseRouteHandler(handler http.Handler, getenv func(string) string) http.Handler {
+	if handler == nil || getenv == nil || !hostwrite.Enabled(getenv) || !moves.Enabled(getenv) {
+		return nil
+	}
+	return handler
 }
 
 func instanceRegistryHostApp(shared *registry.Registry) func(string) (string, string, error) {

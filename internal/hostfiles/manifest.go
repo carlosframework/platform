@@ -59,6 +59,17 @@ type Manifest struct {
 	Seq      int64            `json:"seq"`
 	Entries  map[string]Entry `json:"entries"`
 	Platform map[string]Entry `json:"platform"`
+	// Origins is the admitted origin set the manifest carries forward
+	// (moves Task 6 fix round 2, platform-1e's ruling): the generation
+	// files prefixes whose objects its entries may name, sorted. A
+	// prepared manifest seeds it with its own prefix; each admission's
+	// establishment sets the new manifest's to the previous manifest's set
+	// plus the generations admitted in the then-current chain plus its
+	// own prefix, so a pruned ancestor stays proven by it and a generation
+	// never admitted cannot enter it. A manifest without the field (the
+	// format before this) carries none, and a reader falls back to the
+	// admitted chain alone. Additive: every other field is as before.
+	Origins []string `json:"origins,omitempty"`
 }
 
 func ManifestKey(prefix string) string { return prefix + "manifest.json" }
@@ -126,12 +137,21 @@ func load(ctx context.Context, s release.Store, prefix string) (Manifest, string
 	if err != nil {
 		return Manifest{}, "", false, err
 	}
+	m, err := decode(prefix, raw)
+	if err != nil {
+		return Manifest{}, "", false, err
+	}
+	return m, etag, true, nil
+}
+
+// decode is a manifest from its exact bytes.
+func decode(prefix string, raw []byte) (Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return Manifest{}, "", false, fmt.Errorf("hostfiles: manifest %s: %w", prefix, err)
+		return Manifest{}, fmt.Errorf("hostfiles: manifest %s: %w", prefix, err)
 	}
 	if m.V != ManifestVersion {
-		return Manifest{}, "", false, fmt.Errorf("hostfiles: manifest %s is version %d; this binary reads %d", prefix, m.V, ManifestVersion)
+		return Manifest{}, fmt.Errorf("hostfiles: manifest %s is version %d; this binary reads %d", prefix, m.V, ManifestVersion)
 	}
 	if m.Entries == nil {
 		m.Entries = map[string]Entry{}
@@ -139,5 +159,5 @@ func load(ctx context.Context, s release.Store, prefix string) (Manifest, string
 	if m.Platform == nil {
 		m.Platform = map[string]Entry{}
 	}
-	return m, etag, true, nil
+	return m, nil
 }

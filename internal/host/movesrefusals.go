@@ -3,8 +3,9 @@ package host
 // Quiet refusals (moves Plan 5 Task 9a; the Task 5 rulings). The claim's
 // regional worker asks Task 5's provider about every host at rest, every
 // minute, and an ordinary state refuses: a live move, residue the move's
-// close does not vouch for, a free host whose lanes are claim Plan 12's. The
-// worker reports each refusal, so the agent's log would repeat them every
+// close does not vouch for, a joining claim with no holder to name a record
+// (a free host's lanes are the claim's own free-host proof,
+// claimFreeMoveProof). The worker reports each refusal, so the agent's log would repeat them every
 // minute. movesRefusals keeps them quiet:
 //
 //   - report is the worker's report: a provider refusal (MovesSweepRefusal,

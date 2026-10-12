@@ -141,7 +141,7 @@ func newCutHarness(t *testing.T, opts ...p1Option) *cutHarness {
 		return nil
 	}
 	// The cut guard: the source can recover a failed cut, as every box
-	// will once claim Plan 12 lands (armStandIns).
+	// will once the wake-source gate opens (armStandIns).
 	armStandIns(&h.cfg, h.s, roleSource)
 	return h
 }

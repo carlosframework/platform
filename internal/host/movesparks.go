@@ -47,7 +47,8 @@ import (
 // after Plan 5 Task 9 (park arming) and claim Plans 10 and 11. The committed
 // arm runs only where the landing is armed (landingArmed), and production
 // sets the claim's park leases, view and authorizer (armMovesParks, Plan 5
-// Task 9a) only once claim Plan 12 lands; the commit and the open themselves need the probe wake of
+// Task 9a) only once the wake-source gate opens (movesWakeSourceRegistered,
+// Plan 5 Task 9b); the commit and the open themselves need the probe wake of
 // claim Plan 11's launcher; and the source's location park is acknowledged
 // by C4's regional runner, whose moves evidence is claim Plan 10's. Until
 // then the tests arm everything with fakes.

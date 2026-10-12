@@ -416,3 +416,25 @@ Paul's ruling of 2026-10-11 (N1.3 in the Plan 7 preflight): the source refuses t
 | MV-N441 | internal/provision/provision.go | the target box cannot land the move or roll it back yet | approved |
 | MV-N442 | internal/provision/provision.go | the source box cannot recover the move if the cut fails | approved |
 | MV-N443 | move.go | The cut did not start: <reason>. | approved |
+
+## Moves after claim Plan 12
+
+This branch's rows take MV-N450 to MV-N499 (Ruling F13: each a pending row in the commit of the task that writes it). Task 5's two are the console move pass's page for a dirty fenced target (ruling Q8): a target box terminated after it released with writes the source does not have, whose fence the recovery grant refuses, so the pass leaves it for an operator's declaration (J4) and pages once. `<to>` and `<from>` are the move's regions as a sentence names them (moves.RegionText). MV-N452 and MV-N453 are not used: loss-timer pages are the claim's (platform-1e, 2026-10-12).
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N450 | internal/console/movesrecovery.go | carlos move target terminated before returning its writes: <host> | pending |
+| MV-N451 | internal/console/movesrecovery.go | <box> in <to> was terminated after it wrote data it had not returned to <from>. the move <id> of <host> cannot finish on its own. run carlos move resolve --host <host> --declare-lost <box> to move <host> back to <from>. | pending |
+
+Task 7's row is T7's reason under the claim (Paul's T7 ruling of 2026-10-12). With host claims on, T7 stages the source's release on the target and checks it, and leaves the publication to the landing. When this box cannot write its version store, the release is not staged and there is no root stage pass to relay it to, so `carlos move status` shows MV-N455 while the move prepares.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N455 | internal/host/movesreport.go | the release is not staged on this box yet | pending |
+
+Task 6's two rows are the prepared files manifest's refusal (C8, ruling Q3). `local` writes the prepared manifest create-only under the location's `files/g-<op>/` and a replay reads its own bytes back; a manifest already at that key that is not this install's is not the install's to replace, so the landing rolls back (MV-N454, the sentence `carlos move status` shows, beside MV-N180 for an occupied files directory) and a dirty return goes stuck (MV-N456, beside MV-N307). MV-N457 to MV-N459 are reserved and unused.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N454 | internal/provision/provision.go | the destination already holds a files manifest this move did not write | pending |
+| MV-N456 | internal/provision/provision.go | the source already holds a files manifest the return did not write | pending |

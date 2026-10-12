@@ -23,13 +23,12 @@ import (
 // the own-location lease the build holds from checking through published.
 // The phases are in movesinstall.go, the landing's pass in movesland.go.
 //
-// Nothing stands in for the claim's view or authorizer (Plan 5 Task 9a): an
-// arm without ParkView and ParkAuthorize is not armed, and the tests inject
-// fakes. Each arm keeps its own operation check around the claim's
-// authorizer (M17, movesArmAuthorize). The one exception is park.Local's
-// authorizer for the install's own local chores (M9): until claim Plan 12's
-// local authorizer is wired as ParkLocalAuthorize, the install keeps its own
-// rule (installRun.authorizeChore).
+// Nothing stands in for the claim's view or authorizers (Plan 5 Task 9a,
+// Q10): an arm without ParkView and ParkAuthorize is not armed, nor one that
+// runs a park.Local without ParkLocalAuthorize, and the tests inject fakes.
+// Each arm keeps its own operation check in front of the claim's authorizer
+// (M17): movesArmAuthorize for the engine's chores, movesLocalAuthorize for
+// park.Local's (M9).
 
 // movesArmAuthorize is an arm's park authorizer (M17): the arm's own
 // operation check, then the claim's authorizer, ParkAuthorize from the
@@ -46,6 +45,22 @@ func movesArmAuthorize(claim, own func(context.Context, hostclaim.Observed, host
 	}
 }
 
+// movesLocalAuthorize is an arm's park.Local authorizer (M9): the arm's own
+// operation check, then the claim's MoveParks local authorizer
+// (ParkLocalAuthorize). A missing claim authorizer refuses; the arm's own
+// rule never stands alone.
+func movesLocalAuthorize(claim, own func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error) func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error {
+	return func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
+		if claim == nil || own == nil {
+			return fmt.Errorf("%w: no local park authorizer", park.ErrUnsafe)
+		}
+		if err := own(ctx, c, o); err != nil {
+			return err
+		}
+		return claim(ctx, c, o)
+	}
+}
+
 // authorizeMoveChore is an install's own operation check: a chore is run
 // only when it is the op's own and the claim still names the op, at the
 // install's kind, with this box executing.
@@ -56,11 +71,8 @@ func authorizeMoveChore(c *hostclaim.Claim, o hostclaim.Obligation, opID, kind, 
 	return nil
 }
 
-// authorizeChore is park.Local.Authorize for this install's own local
-// chores while claim Plan 12's local authorizer is missing: a named
-// exception (M9), the only park stand-in left in production.
-// claim Plan 12 F: replace it with ParkLocalAuthorize once the MoveParks
-// capability carries the local authorizer.
+// authorizeChore is the install's own check for its local chores, which
+// park.Local's authorizer runs before the claim's (movesLocalAuthorize, M9).
 func (ir *installRun) authorizeChore(_ context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
 	return authorizeMoveChore(c, o, ir.g.ID, ir.src.kind(), ir.cfg().Box)
 }

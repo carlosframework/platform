@@ -189,16 +189,26 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 	parks := claimMoveSources.Parks
 	claimMoveSources.Unlock()
 	if hostwrite.Enabled(claimEntryEnv(ctx)) && moves.Enabled(claimEntryEnv(ctx)) {
-		openProductionClaimMoveWake(ctx, store, actor, external, &out)
+		openProductionClaimMoveWake(ctx, store, actor, external, &out, claimBoundIdentity(out.Identity.Verify, actor))
 	} else if external != nil {
 		out.Moves, out.Serving.Files, err = external.Open(ctx, store, out.Data, actor, out.moveRead)
 		if err != nil {
 			return out, err
 		}
 	}
+	// The C8 files manifest provider (moves Task 6; platform-1e ruling of
+	// 2026-10-12): registered under CARLOS_HOST_CLAIM alone, apart from the
+	// moves owners, because Establish runs on every claim-on serving wake.
+	closeFiles, err := openClaimFilesManifest(ctx, os.Getenv, productionClaimFilesSource(), store, out.Data, actor, &out, claimBoundIdentity(out.Identity.Verify, actor))
+	if err != nil {
+		return out, err
+	}
 	// Region HA's relocation owners (claim Plan 11), with CARLOS_REGION_HA on.
 	closeRelocation, err := openClaimRelocationOwners(ctx, os.Getenv, productionClaimRelocationSource(), store, out.Data, actor, &out)
 	if err != nil {
+		if closeFiles != nil {
+			err = errors.Join(err, closeFiles(ctx))
+		}
 		return out, err
 	}
 	bindClaimLegacyOwners(&out)
@@ -214,6 +224,9 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 		err := local.Close(ctx)
 		if closeRelocation != nil {
 			err = errors.Join(err, closeRelocation(ctx))
+		}
+		if closeFiles != nil {
+			err = errors.Join(err, closeFiles(ctx))
 		}
 		if external != nil {
 			return errors.Join(err, external.Close(ctx))

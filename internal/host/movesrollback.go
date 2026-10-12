@@ -91,7 +91,8 @@ import (
 //
 // Arming (ruling J18; Plan 5 Task 9a). Like the landing, the rollback's
 // target half needs the claim's park leases, view and authorizer, which
-// armMovesParks sets only once claim Plan 12 lands, so rollbackTargetArmed
+// armMovesParks sets only once the wake-source gate opens
+// (movesWakeSourceRegistered, Plan 5 Task 9b), so rollbackTargetArmed
 // answers false in production and the pass logs a standing notice. The decision is
 // not gated (J10). The move's event log (moves.LogEvent, Plan 6) is the
 // LogEvent hook: nil in production, where the event is a log line. The
@@ -209,11 +210,13 @@ func (w *movesWorker) rollbackClaim(ctx context.Context, s release.Store, rec pr
 }
 
 // rollbackTargetArmed reports whether this box can run the target's half of
-// a rollback: every hook it calls is wired, the claim's three park hooks
-// included. In production armMovesParks sets them only once claim Plan 12
-// lands, so this answers false there (J18).
+// a rollback: every hook it calls is wired, the claim's three park hooks and
+// its local authorizer (M9: the installation's park.Local) included. In
+// production armMovesParks sets them only once the wake-source gate opens
+// (movesWakeSourceRegistered, Plan 5 Task 9b), so this answers false there
+// (J18).
 func rollbackTargetArmed(cfg moveCfg) bool {
-	return cfg.Box != "" && cfg.DataDir != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" && parkHooksArmed(cfg) &&
+	return cfg.Box != "" && cfg.DataDir != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" && parkHooksArmed(cfg) && cfg.ParkLocalAuthorize != nil &&
 		cfg.HandHold != nil && cfg.Fence != nil && cfg.TimersDrained != nil && cfg.Evidence != nil && cfg.FinalCheckpoint != nil &&
 		cfg.LocalPosition != nil && cfg.Timers != nil && cfg.FilesDir != nil && cfg.Route != nil && cfg.Versioned != nil &&
 		cfg.StagingLease != nil && cfg.Staging != nil && cfg.DeleteHeld != nil && cfg.SecretsPub != nil
@@ -243,7 +246,7 @@ func (w *movesWorker) rollbackTarget(ctx context.Context, s release.Store, rec p
 	// nothing held is nothing to release.
 	releaseOwnLease(w, rec.Host)
 	if !rollbackTargetArmed(cfg) {
-		w.notice(rec.Host+"#rollback", "moves: %s: the target's half of rollback %s waits: this box's rollback is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, m.Rollback.ID)
+		w.notice(rec.Host+"#rollback", "moves: %s: the target's half of rollback %s waits: this box's rollback is not armed (the claim's park hooks are set from MoveParks only once this box's moves wake source is registered, Plan 5 Task 9b)", rec.Host, m.Rollback.ID)
 		return nil
 	}
 	r := &rollbackRun{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: m.ID, Incarnation: m.Incarnation}, rb: m.Rollback.ID}
@@ -1262,8 +1265,8 @@ func (r *rollbackRun) engine(vs lease.VersionedStore) park.Engine {
 // authorizeChore is this rollback's own operation check (M17): a chore is
 // run only when it is this op's, the claim is still this rollback's with this
 // box no longer executing, and the chore is this region's or this box's. The
-// engine runs it before the claim's authorizer; park.Local runs it alone
-// while claim Plan 12's local authorizer is missing (installation).
+// engine runs it before the claim's authorizer, and park.Local before the
+// claim's local authorizer (installation, movesLocalAuthorize).
 func (r *rollbackRun) authorizeChore(c *hostclaim.Claim, o hostclaim.Obligation) error {
 	cfg := r.cfg()
 	if r.ours(c) != nil || o.Op != r.g.ID || c.Op.Exec == cfg.Box {
@@ -1340,23 +1343,14 @@ func (r *rollbackRun) installation(ctx context.Context, ours bool) (string, erro
 			local.Box = cfg.Box
 		}
 		if local.Authorize == nil {
-			// park.Local's authorizer: claim Plan 12's local authorizer
+			// park.Local's authorizer: the claim's MoveParks local authorizer
 			// (ParkLocalAuthorize) behind this rollback's own check. The
 			// claim's engine authorizer refuses a park-local (M9), so it is
-			// never asked here. Until claim Plan 12 lands this rollback's own
-			// rule stands alone: a named exception, the second of the two.
-			// claim Plan 12 F: drop the fallback once ParkLocalAuthorize is
-			// always wired.
-			plan12 := cfg.ParkLocalAuthorize
-			local.Authorize = func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
-				if err := r.authorizeChore(c, o); err != nil {
-					return err
-				}
-				if plan12 != nil {
-					return plan12(ctx, c, o)
-				}
-				return nil
-			}
+			// never asked here. Without it the chore refuses
+			// (rollbackTargetArmed requires it).
+			local.Authorize = movesLocalAuthorize(cfg.ParkLocalAuthorize, func(_ context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
+				return r.authorizeChore(c, o)
+			})
 		}
 		if err := r.fault("before-rb-local-retire"); err != nil {
 			return "", err

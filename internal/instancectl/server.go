@@ -34,6 +34,12 @@ import (
 // request reaches systemctl as a string.
 type Server struct {
 	ClaimStop http.Handler
+	// ClaimHeldRelease is the moves held-release route's handler (moves
+	// Task 7b), registered only when set: the host sets it with both
+	// CARLOS_HOST_CLAIM and CARLOS_MOVES_PHASE1 on, so with moves off the
+	// route does not exist and main's 404 stands (whole-branch fixes,
+	// item 6).
+	ClaimHeldRelease http.Handler
 	// Systemctl runs one systemctl invocation and returns its combined
 	// output; production is exec.Command, tests record.
 	Systemctl func(ctx context.Context, args ...string) (string, error)
@@ -127,13 +133,13 @@ const (
 )
 
 // Run is `carlos instance-control`.
-func Run(args []string) { runWithClaim(args, nil, nil) }
+func Run(args []string) { runWithClaim(args, nil, nil, nil) }
 
 func RunWithRegistry(args []string, hostApp func(string) (string, string, error)) {
-	runWithClaim(args, nil, hostApp)
+	runWithClaim(args, nil, nil, hostApp)
 }
 
-func runWithClaim(args []string, claim http.Handler, hostApp func(string) (string, string, error)) {
+func runWithClaim(args []string, claim, heldRelease http.Handler, hostApp func(string) (string, string, error)) {
 	fs := flag.NewFlagSet("instance-control", flag.ExitOnError)
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-control (socket-activated by carlos-instance-control.socket)")
 	_ = fs.Parse(args)
@@ -141,7 +147,8 @@ func runWithClaim(args []string, claim http.Handler, hostApp func(string) (strin
 		log.Fatal("instance-control: this is the root service behind carlos-instance-control.socket; it is not for operators")
 	}
 	s := &Server{
-		ClaimStop: claim,
+		ClaimStop:        claim,
+		ClaimHeldRelease: heldRelease,
 		Systemctl: func(ctx context.Context, args ...string) (string, error) {
 			out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
 			return string(out), err
@@ -277,6 +284,11 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("POST /claim/journal", s.ClaimStop)
 		mux.Handle("POST /claim/writers-stopped", s.ClaimStop)
 		mux.Handle("POST /claim/launch", s.ClaimStop)
+	}
+	if s.ClaimHeldRelease != nil {
+		// moves Task 7b: the held release under the claim, only with both
+		// flags on (item 6); off, the route is absent as on main.
+		mux.Handle("POST /claim/held-release", s.ClaimHeldRelease)
 	}
 	mux.HandleFunc("POST /start", s.claimAwareLegacy(s.handleStart))
 	mux.HandleFunc("POST /seed", s.claimAwareLegacy(s.handleSeed))

@@ -88,9 +88,10 @@ import (
 //     they are recorded the render is granted on the rows above: configured
 //     is the render the record takes them from, and a clean return renders
 //     before its probe with no configured. A dirty return's probe, and every
-//     spawn, need them recorded. A revert records none: its render, its
-//     release and its launch are bound by shape only (a revert inputs field
-//     is carried to Tasks 6 and 9).
+//     spawn, need them recorded. A revert's are Move.RecoveryInputs, which
+//     its probe records before it renders (MoveRecordRevertInputs; M11,
+//     Q11): its render, its release and its launch need them recorded and
+//     are bound to them, never to Move.Inputs.
 //
 // The target's cleaning (ReplaceTimers(host, nil) at cleaning) and the
 // source's revert close are not rows here: their callers use plain registry
@@ -465,6 +466,7 @@ func movesRecoveryPolicy(ctx context.Context, read MovesRecordReader, c *hostcla
 			return refuse("the record is not this revert", nil)
 		}
 		row, ok = revertingRights[c.Op.Journal[hostclaim.JournalRevPhase]]
+		recovery = rec.Move.RecoveryInputs
 	}
 	if !ok || row.claimPhase != c.Op.Phase || !row.actions[s.Action] {
 		return refuse("the phase does not permit the action", nil)
@@ -481,17 +483,14 @@ func movesRecoveryPolicy(ctx context.Context, read MovesRecordReader, c *hostcla
 	if !recoveryIdentityFits(s.Action, id) {
 		return refuse("the identity does not fit the action", nil)
 	}
-	if rb == nil {
-		// A revert records no recovery inputs: its render, its release and
-		// its launch are bound by shape, never by Move.Inputs.
-		return nil
-	}
 	switch s.Action {
 	case movesActionHeldConfig, movesActionHeldRelease:
 		if recovery == nil {
 			// configured renders the inputs its closing CAS records, and a
-			// clean return's render before its probe precedes the record.
-			if rb.SourcePhase == provision.RbSourceConfigured || !rb.Dirty {
+			// clean return's render before its probe precedes the record. A
+			// revert's probe records before it renders (M11), so a revert
+			// has no render before the record.
+			if rb != nil && (rb.SourcePhase == provision.RbSourceConfigured || !rb.Dirty) {
 				return nil
 			}
 			return refuse("no recorded recovery inputs", nil)

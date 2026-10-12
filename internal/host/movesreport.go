@@ -51,6 +51,7 @@ const (
 	t7Waiting         = "waiting for the root stage pass"             // MV-N75
 	t7Failed          = "this box could not stage the source's release"
 	t7NotProven       = "this box requires a proof for the source's release and has not accepted one"
+	t7NotStaged       = "the release is not staged on this box yet" // MV-N455: T7 under the claim, the version store not writable (heldReleaseStaged)
 	t9NotThisMove     = "the host claim is not held by this move"
 	t9Incarnation     = "the host claim names another incarnation of this instance"
 	t9NoMoveJSON      = "the staging lane has no move.json yet"
@@ -147,6 +148,9 @@ func (w *movesWorker) targetReportPass(ctx context.Context, s release.Store, rec
 		live[m.ID] = true
 		if m.State != provision.MovePreparing && m.State != provision.MoveReady {
 			continue
+		}
+		if w.lost[rec.Host] {
+			continue // the lost-box gate (movespass.go lostHere)
 		}
 		if err := w.targetReport(ctx, s, rec, fleet); err != nil {
 			w.logTrouble(rec.Host+" (target)", err)
@@ -283,7 +287,8 @@ func (w *movesWorker) targetReport(ctx context.Context, s release.Store, rec pro
 // 2026-10-11): this box can land the move and roll it back, every hook of
 // both wired, judged as the report is written. The source refuses to start
 // a cut unless the target's latest report states it (cutRun.refuseUnarmed).
-// In production both stay unarmed until claim Plan 12 lands. Its reason is
+// In production both stay unarmed until the wake-source gate opens
+// (movesWakeSourceRegistered, Plan 5 Task 9b). Its reason is
 // copy record MV-N440.
 func checkArmed(cfg moveCfg) moves.Check {
 	if landingArmed(cfg) && rollbackTargetArmed(cfg) {
@@ -693,7 +698,10 @@ func (w *movesWorker) checkDisk(replicaBytes int64, replicaErr error, art verifi
 }
 
 // checkRelease is T7: the source's pinned release materializes for the held
-// row on this box.
+// row on this box. With the claim off that is staged and published
+// (heldReleaseReady); under the claim it is staged and verified, and the
+// landing's configured step publishes it (heldReleaseStaged; Paul's T7
+// ruling, 2026-10-12).
 func (w *movesWorker) checkRelease(ctx context.Context, s release.Store, rec provision.Record, source *moves.SourceReport) moves.Check {
 	if source == nil || source.Release == "" {
 		return moves.Check{Reason: t7NoRelease}

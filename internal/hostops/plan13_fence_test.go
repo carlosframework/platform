@@ -44,7 +44,10 @@ func TestPlan13FenceRecoveryHomeAndNamed(t *testing.T) {
 			}
 			run := func() error {
 				return w.control.RunRecovery(t.Context(), func(ctx context.Context) error {
-					return runMoveRecovery(ctx, w.claim(t), func(ctx context.Context, g *MoveRecoveryGrant) error { return g.ReleaseFencedTarget(ctx, w.ref) }, w.authority)
+					return runMoveRecovery(ctx, w.claim(t), func(ctx context.Context, g *MoveRecoveryGrant) error {
+						_, err := g.ReleaseFencedTarget(ctx, w.ref)
+						return err
+					}, w.authority)
 				})
 			}
 			if err := run(); err != nil {

@@ -354,8 +354,8 @@ func (p *policyProbe) wrap(c *moveCfg) {
 		p.check(movesActionHeldTimers, hostwrite.Identity{})
 		return timers(ctx, host, rows)
 	}
-	c.RenderHeld = func(ctx context.Context, s release.Store, rt registry.Route, op string, before func(string) error) (appconfig.HeldRender, error) {
-		hr, err := render(ctx, s, rt, op, before)
+	c.RenderHeld = func(ctx context.Context, s release.Store, rt registry.Route, op string, pin *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
+		hr, err := render(ctx, s, rt, op, pin, before)
 		if err == nil {
 			p.check(movesActionHeldConfig, HeldConfigIdentity(hr.BundleETags, hr.OverlayETag))
 		}
@@ -364,6 +364,12 @@ func (p *policyProbe) wrap(c *moveCfg) {
 	c.ReleaseReady = func(ctx context.Context, s release.Store, rec provision.Record, v string) moves.Check {
 		p.check(movesActionHeldRelease, hostwrite.Identity{Release: v})
 		return ready(ctx, s, rec, v)
+	}
+	if live := c.ReleaseLive; live != nil {
+		c.ReleaseLive = func(ctx context.Context, s release.Store, rec provision.Record, v string) moves.Check {
+			p.check(movesActionHeldRelease, hostwrite.Identity{Release: v})
+			return live(ctx, s, rec, v)
+		}
 	}
 	c.WriteGen = func(path, generation string) error {
 		p.check(movesActionRestore, hostwrite.Identity{})

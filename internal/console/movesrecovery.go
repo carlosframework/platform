@@ -48,7 +48,8 @@ import (
 //     after its request is aborted through ConsoleMove(ConsoleMoveAbort);
 //     the source's own abort (movesabort.go) takes it from there.
 //  4. The claim half the record decided (§7.5, Review Focus 5): flip,
-//     commit or rollback. Anything else is left alone.
+//     commit or rollback, with the target's fence between the flip and the
+//     rest (below). Anything else is left alone.
 //  5. The deadline: a landing past the earlier of its cut and landing
 //     deadlines is rolled back by the record (J11, J9's recorded reason).
 //  6. A lost target released with nothing of its box or region owed:
@@ -70,11 +71,35 @@ import (
 //     (ruling M4); after a box crashed between the halves, only this pass
 //     writes it, because no box visits a record without a move.
 //
+// The target's fence (moves after claim Plan 12, Task 5, ruling Q8). A
+// landing claim before its commit, or a restoring claim, whose target box was
+// terminated has its regional worker's termination fence at
+// control/box-fences/<target enrollment>.json. The grant's
+// ReleaseFencedTarget takes one step of it per call, record first: on a
+// landing it rolls the record back with the target lost under the fence
+// (RollbackTargetFenced), or on a rollback marks the target lost; then the
+// claim's release, which rolls a landing claim back and consumes the fence in
+// one write; then the record's loss commit (released, the fence as its
+// evidence). The fence comes after the flip (the grant refuses a moving
+// claim) and ahead of the claim's rollback half and the deadline's rollback,
+// because the grant writes both halves itself. Once the claim carries the
+// consumed fence, the reference is the claim's (ConsumedMoveTargetFence),
+// never the bucket's; and once the record carries it as both its loss and its
+// evidence, the pass stops calling it. A dirty target (one that released with
+// writes the source does not have) cannot be finished from a dead box: the
+// grant refuses it after it verified the fence, the pass pages once that an
+// operator must declare the target lost, and leaves it for J4. The page rests
+// only on the grant's verified-dirty outcome, never on a bare ErrPending. Its fence
+// comes after the claim's rollback half, which the grant does not take for
+// it. The console logs the fence's record writes, and its claim rollback, as
+// its own move writes, from the grant's outcome (the write's own evidence).
+//
 // Pages (§13) go through alerting.Page on the sinks cmd/console arms, best
 // effort: a rollback waiting past its release deadline (an incident, again
 // only a full hour after the last attempt), a move preparing for over an
 // hour, an orphan past the seal (an incident), an overdue close the console
-// wrote, and an overdue abort the console leaves to its source (each once).
+// wrote, an overdue abort the console leaves to its source, and a dirty
+// fenced target left for J4 (an incident) (each once).
 // The rate limit is durable: the last attempt's time is kept per finding in
 // the console's store (move_pages, fix round 1 ruling 3), written whether or
 // not delivery worked, so a restarted console keeps the spacing.
@@ -103,7 +128,10 @@ const (
 	moveActClaim        moveRecoveryAction = "claim"
 	moveActRecord       moveRecoveryAction = "record"
 	moveActStampLost    moveRecoveryAction = "stamp-lost"
-	moveActClose        moveRecoveryAction = "close"
+	// moveActFence is one step of the target's termination fence, through
+	// the grant's ReleaseFencedTarget (Q8).
+	moveActFence moveRecoveryAction = "fence"
+	moveActClose moveRecoveryAction = "close"
 	// moveActAbortOverdue writes nothing: an abort due to close, which only
 	// its source may close, is checked for being overdue and paged.
 	moveActAbortOverdue moveRecoveryAction = "abort-overdue"
@@ -117,17 +145,25 @@ const (
 	movePageOrphan          movePageKind = "orphan"
 	movePageCloseOverdue    movePageKind = "close-overdue"
 	movePageAbortOverdue    movePageKind = "abort-overdue"
+	// movePageTargetFencedDirty is a dirty target whose fence the grant
+	// refused: left for J4 (Q8).
+	movePageTargetFencedDirty movePageKind = "target-fenced-dirty"
 )
 
 // moveRecoveryInput is what one observation saw. Start is the op's move-start
 // effect, read only for a moving claim with no record move; Fence is the
-// source's termination fence, read only for a moving claim.
+// source's termination fence, read only for a moving claim. TargetFence is
+// the target's (Q8), read only for a landing claim before its commit or a
+// restoring claim: the claim's consumed fence when it carries one
+// (TargetFenceConsumed), otherwise the bucket's.
 type moveRecoveryInput struct {
-	Now   time.Time
-	Claim *hostclaim.Claim
-	Rec   provision.Record
-	Start *hostops.Effect
-	Fence *hostclaim.FenceRef
+	Now                 time.Time
+	Claim               *hostclaim.Claim
+	Rec                 provision.Record
+	Start               *hostops.Effect
+	Fence               *hostclaim.FenceRef
+	TargetFence         *hostclaim.FenceRef
+	TargetFenceConsumed bool
 }
 
 // moveRecoveryDecision is at most one action, with the grant action it
@@ -183,6 +219,7 @@ func decideMoveRecovery(in moveRecoveryInput) moveRecoveryDecision {
 		d.Pages = append(d.Pages, movePagePreparing)
 	}
 	owed := owedUnderOp(c, op.ID, nil)
+	fence, fenceDirty := targetFenceStep(in)
 
 	switch {
 	case op.Kind == hostclaim.KindMoving && in.Fence != nil && (m.State == provision.MovePreparing || m.State == provision.MoveReady || m.State == provision.MoveCutting || m.State == provision.MoveRelocating):
@@ -191,12 +228,19 @@ func decideMoveRecovery(in moveRecoveryInput) moveRecoveryDecision {
 		d.Action = moveActAbort
 	case m.State == provision.MoveLanding && m.FlippedAt != nil && rec.Region == m.To && sealed:
 		d.Action, d.Claim = moveActClaim, hostops.RecoveryMoveFlip
+	case fence && !fenceDirty:
+		d.Action = moveActFence
 	case m.State == provision.MoveCommitted && m.CommittedAt != nil && m.FlippedAt != nil && rec.Region == m.To && op.Kind == hostclaim.KindLanding && op.Phase == hostclaim.PhaseLandingProbed:
 		d.Action, d.Claim = moveActClaim, hostops.RecoveryMoveCommit
 	case m.State == provision.MoveRollingBack && rb != nil && rec.Region == m.From && (op.Kind == hostclaim.KindLanding && op.Phase != hostclaim.PhaseCommitted || sealed):
 		d.Action, d.Claim = moveActClaim, hostops.RecoveryMoveRollback
 	case m.State == provision.MoveLanding && op.Kind == hostclaim.KindLanding && op.Phase != hostclaim.PhaseCommitted && moveDeadlinePassed(m, in.Now):
 		d.Action, d.Record = moveActRecord, hostops.RecoveryMoveDeadlineRollback
+	case fence:
+		// A dirty target: after the claim's rollback half, which the grant
+		// does not take for it. The grant verifies the fence and refuses it;
+		// the pass pages (movesRecovery).
+		d.Action = moveActFence
 	case m.State == provision.MoveRollingBack && rb != nil && rb.TargetPhase == provision.RbTargetReleased && !rb.Dirty && rb.TargetParkedAt == nil &&
 		hostclaim.LostMoveTargetParked(c, park.PlacementRegion(m.To)):
 		d.Action = moveActStampLost
@@ -211,6 +255,53 @@ func decideMoveRecovery(in moveRecoveryInput) moveRecoveryDecision {
 		d.Action = moveActAbortOverdue
 	}
 	return d
+}
+
+// targetFenceStep reports whether the target's fence (in.TargetFence) has a
+// step left for the grant's ReleaseFencedTarget, and whether the step is a
+// dirty target's, which the grant refuses and the pass leaves for J4 (Q8).
+// The record's regions are compared as the grant compares them, code with
+// code.
+//
+// Consumed (the claim's release is done), the one step left is the record's
+// loss commit: the target lost under this fence. Once the record carries the
+// fence as its loss and its evidence, or the target released on its own
+// evidence, the fence is spent. Not yet consumed, a step is one the grant
+// would take: a landing's rollback; a rollback whose target still holds
+// something the source needs (releasing, returning, or released dirty) is
+// marked lost; the target lost under this fence, the claim's release; or a
+// target that released clean while the claim still waits on it
+// (restoring/releasing under the target), the claim's release. A target
+// lost under another loss (J4's declaration) is not the fence's.
+func targetFenceStep(in moveRecoveryInput) (step, dirty bool) {
+	c, rec, ref := in.Claim, in.Rec, in.TargetFence
+	if ref == nil || c == nil || rec.Move == nil {
+		return false, false
+	}
+	op, m := c.Op, rec.Move
+	rb := m.Rollback
+	if in.TargetFenceConsumed {
+		return op.Kind == hostclaim.KindRestoring && m.State == provision.MoveRollingBack && rb != nil && rec.Region == m.From &&
+			rb.TargetPhase == provision.RbTargetLost && rb.LossRef == ref.Key && !rb.Dirty, false
+	}
+	if !(op.Kind == hostclaim.KindLanding && op.Phase != hostclaim.PhaseCommitted) && op.Kind != hostclaim.KindRestoring {
+		return false, false
+	}
+	if m.State == provision.MoveLanding {
+		return op.Kind == hostclaim.KindLanding && m.FlippedAt != nil && rec.Region == m.To, false
+	}
+	if m.State != provision.MoveRollingBack || rb == nil || rec.Region != m.From {
+		return false, false
+	}
+	switch rb.TargetPhase {
+	case provision.RbTargetReleasing, provision.RbTargetReturning:
+		step = true
+	case provision.RbTargetReleased:
+		step = rb.Dirty || op.Kind == hostclaim.KindRestoring && op.Phase == hostclaim.PhaseReleasing && op.Exec == op.Intent["target"]
+	case provision.RbTargetLost:
+		step = rb.LossRef == ref.Key
+	}
+	return step, step && rb.Dirty
 }
 
 // moveDeadlinePassed is the grant's deadline rule: the earlier of the cut and
@@ -284,6 +375,14 @@ func (s *Server) movesRecovery(ctx context.Context, g *hostops.MoveRecoveryGrant
 			return err
 		}
 	}
+	if ours && (c.Op.Kind == hostclaim.KindLanding && c.Op.Phase != hostclaim.PhaseCommitted || c.Op.Kind == hostclaim.KindRestoring) {
+		// Once consumed, the fence is the claim's, never the bucket's (Q8).
+		if ref, ok := hostclaim.ConsumedMoveTargetFence(c); ok {
+			in.TargetFence, in.TargetFenceConsumed = &ref, true
+		} else if in.TargetFence, err = s.bucketFence(ctx, c.Op.Intent["target_enrollment"]); err != nil {
+			return err
+		}
+	}
 	d := decideMoveRecovery(in)
 	for _, kind := range d.Pages {
 		s.pageMove(ctx, kind, o, c, rec, now)
@@ -352,6 +451,32 @@ func (s *Server) movesRecovery(ctx context.Context, g *hostops.MoveRecoveryGrant
 		return nil
 	case moveActStampLost:
 		return g.StampLostMoveTargetParked(ctx)
+	case moveActFence:
+		if f := s.moveFenceCall; f != nil {
+			f(*in.TargetFence)
+		}
+		out, err := g.ReleaseFencedTarget(ctx, *in.TargetFence)
+		if out.VerifiedDirty && errors.Is(err, hostops.ErrPending) {
+			// Only the grant's verified-dirty outcome pages (fix round 1,
+			// item 1): it is given after the fence verified. Any other
+			// ErrPending (a withdrawn registration, a spent grant) is not
+			// evidence of a terminated target. J4, the operator's
+			// declaration, takes it from here.
+			s.pageMove(ctx, movePageTargetFencedDirty, o, c, rec, now)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// The step's own writes, from the grant's evidence (fix round 1,
+		// item 2), never from a later read of the record.
+		if out.Transition != nil {
+			s.queueMoveLog(o, *out.Transition, now)
+		}
+		if out.ClaimRolledBack {
+			s.queueMoveLog(o, claimTransition(o, rec, "claim_rollback", "claim-rollback"), now)
+		}
+		return nil
 	case moveActClose:
 		if !s.moveCloseOverdue(o, d.Record, now) {
 			return nil
@@ -378,7 +503,13 @@ func (s *Server) movesRecovery(ctx context.Context, g *hostops.MoveRecoveryGrant
 // the reference to control/box-fences/<source enrollment>.json and its exact
 // bytes. Convert verifies it; nothing here trusts it.
 func (s *Server) sourceFence(ctx context.Context, c *hostclaim.Claim) (*hostclaim.FenceRef, error) {
-	enrollment := c.Op.Intent["source_enrollment"]
+	return s.bucketFence(ctx, c.Op.Intent["source_enrollment"])
+}
+
+// bucketFence is the termination fence of the box enrolled as enrollment,
+// when one exists in the bucket: its reference and its exact bytes' digest.
+// The grant verifies it; nothing here trusts it.
+func (s *Server) bucketFence(ctx context.Context, enrollment string) (*hostclaim.FenceRef, error) {
 	if enrollment == "" {
 		return nil, nil
 	}
@@ -465,6 +596,9 @@ func (s *Server) pageMove(ctx context.Context, kind movePageKind, o hostops.Cons
 		subject, body = moveCloseOverduePage(o.Host, o.OpID)
 	case movePageAbortOverdue:
 		subject, body = moveAbortOverduePage(o.Host, o.OpID, rec.Move.To, c.Op.Intent["source"])
+	case movePageTargetFencedDirty:
+		level = alerting.LevelIncident
+		subject, body = moveTargetFencedDirtyPage(o.Host, o.OpID, c.Op.Intent["target"], moves.RegionText(rec.Move.To), moves.RegionText(rec.Move.From))
 	default:
 		return
 	}
@@ -530,6 +664,17 @@ func moveAbortOverduePage(host, id, to, box string) (subject, body string) {
 	subject = fmt.Sprintf("carlos move abort not closed: %s", host)
 	body = fmt.Sprintf("The abort of the move %s of %s has nothing left to park in %s, and %s has not closed it. %s closes it once it has removed the move's snapshots from its own bucket. Check %s.",
 		id, host, to, box, box, box)
+	return subject, body
+}
+
+// moveTargetFencedDirtyPage is a target terminated before it returned the
+// writes it made, whose fence the grant refuses (Q8, left for J4): the
+// subject (MV-N450) and the body (MV-N451). to and from are as a sentence
+// names them (moves.RegionText).
+func moveTargetFencedDirtyPage(host, id, box, to, from string) (subject, body string) {
+	subject = fmt.Sprintf("carlos move target terminated before returning its writes: %s", host)
+	body = fmt.Sprintf("%s in %s was terminated after it wrote data it had not returned to %s. the move %s of %s cannot finish on its own. run carlos move resolve --host %s --declare-lost %s to move %s back to %s.",
+		box, to, from, id, host, host, box, host, from)
 	return subject, body
 }
 

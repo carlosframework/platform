@@ -1,35 +1,39 @@
 package host
 
 // The moves park providers in production (moves Plan 5 Task 9a; the delta's
-// findings M5, M6, M9, M10 and M17, and the Task 9a rulings). Three things
-// are built here and registered with the claim at agent start, before
-// newClaimWiring:
+// findings M5, M6, M9, M10 and M17, the Task 9a rulings, and the rulings
+// after claim Plan 12: Q1, Q10). Two things are built here and registered
+// with the claim at agent start, before newClaimWiring:
 //
 //   - the park view (movesParkView): the spec's authoritative-region table
 //     (§5.1), the exact-version generation marker, and the pins;
-//   - the lease set (movesLeaseSet): the scope's own lock, for moves/<host>
-//     scopes and for instances/<host>[/<inc>] locations alike (M6);
 //   - Task 5's retirement evidence (movesRetirementEvidence), which also
 //     answers VerifyMovesSweep.
 //
+// The lease set for moves scopes (M6) is the claim's own,
+// hostbox.ReplicaParkLeaseSet, which the claim's MoveParks engine resolves
+// through hostbox.AggregateLeases; moves registers none.
+//
 // The moves arms then take the claim's own regional engine through
 // ClaimProviders.MoveParks (armMovesParks): its leases, view and authorizer,
-// after checking that its bucket and region are this box's own (M17).
+// after checking that its bucket and region are this box's own (M17), with
+// park.Engine.RunHeld over those leases (M5) and the MoveParks local
+// authorizer (M9).
 //
-// Production stays unarmed. Registration and arming happen only with both
-// CARLOS_MOVES_PHASE1 and CARLOS_HOST_CLAIM on. Even then, three pieces are
-// claim Plan 12's and are not on main: Engine.RunHeld (M5), the lease-set
-// contract for moves scopes (M6) and the MoveParks local authorizer (M9).
-// Each sits behind movesClaimPlan12, and the production guard
-// (movesPlan12Parks) refuses by name while it is missing. Until it lands:
+// Registration and arming happen only with both CARLOS_MOVES_PHASE1 and
+// CARLOS_HOST_CLAIM on, and both default to off. Even then one gate,
+// movesWakeSourceRegistered, stands in front of both: it opens only once
+// this box's moves source (the wake owners, Plan 5 Task 9b,
+// moveswakesource.go) is registered with the claim through
+// registerMovesWakeSource, which the agent does right after the parks. The
+// conditions production arming still needs are listed in
+// moveswakesource.go. While the gate is shut:
 //
-//   - the registered view and lease set refuse every call with a
-//     *ClaimDependencyError naming claim Plan 12, so the claim's regional
-//     worker queues and runs nothing through them;
-//   - armMovesParks leaves ParkLeases, ParkView and ParkAuthorize unset, so
-//     every moves arm stays unarmed and logs its standing notice.
-//
-// The tests inject fakes for the Plan 12 pieces.
+//   - the registered view refuses every call with a *ClaimDependencyError
+//     naming Task 9b, so the claim's regional worker and its at-rest sweep
+//     queue and run nothing through it;
+//   - armMovesParks leaves every park hook unset, so every moves arm stays
+//     unarmed and logs its standing notice.
 
 import (
 	"context"
@@ -90,41 +94,78 @@ func movesBoxRegion(placement string, resolve func(context.Context) (string, err
 	}
 }
 
-// movesClaimPlan12 is what claim Plan 12 adds to the MoveParks capability.
-// Nothing on main implements it.
-//
-//   - RunHeld (M5) runs one chore under a lease the caller already holds,
-//     the landing's own-location lease, which the landing keeps from
-//     checking through published (spec §7.6). Engine.Run would acquire the
-//     same lock again and wait on itself.
-//   - AuthorizeLocal (M9) is the owner authorizer for this box's own
-//     park.Local chores. The MoveParks engine's authorizer sends every chore
-//     without a bound Park to VerifyBound, which refuses a park-local.
-//
-// The lease-set contract for moves scopes (M6) is agreed with platform-1e and
-// arrives with the same plan; it has no method of its own.
-type movesClaimPlan12 interface {
-	RunHeld(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error
-	AuthorizeLocal(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error
+// movesWakeSourceContract is what the gate names while it is shut.
+const movesWakeSourceContract = "moves wake owners and C8 files manifest provider (Plan 5 Task 9b)"
+
+// movesWakeSourceRegistration is this box's moves source as registered with
+// the claim: a pointer of moves' own, so the gate can tell the claim's
+// registered source is this one and not another.
+type movesWakeSourceRegistration struct{ ClaimProductionMoveSources }
+
+// movesWakeSource is what registerMovesWakeSource registered, nil before.
+var movesWakeSource struct {
+	sync.Mutex
+	registered *movesWakeSourceRegistration
 }
 
-// movesPlan12Contracts names the claim Plan 12 pieces the guard waits on.
-var movesPlan12Contracts = []string{
-	"claim Plan 12 Engine.RunHeld for the landing's own-lease residue park (M5)",
-	"claim Plan 12 lease-set contract for moves scopes (M6)",
-	"claim Plan 12 MoveParks local authorizer (M9)",
-}
-
-// productionMovesPlan12 is claim Plan 12's implementation once it lands.
-var productionMovesPlan12 movesClaimPlan12
-
-// movesPlan12Parks is the production guard: claim Plan 12's pieces, or a
-// refusal that names each one.
-func movesPlan12Parks() (movesClaimPlan12, error) {
-	if productionMovesPlan12 == nil {
-		return nil, &ClaimDependencyError{Contracts: movesPlan12Contracts}
+// registerMovesWakeSource registers src, this box's moves source (the wake
+// owners and the C8 files manifest provider, Plan 5 Task 9b), with the claim
+// (RegisterProductionClaimMoveSources), and records it for the gate. It is
+// one-shot, as the claim's slot is; any refusal records nothing. In
+// production registerProductionMovesWakeSource calls it, with both
+// switches on, and so arms the parks (Plan 5 Task 9b).
+func registerMovesWakeSource(src ClaimProductionMoveSources) error {
+	if src == nil {
+		return hostwrite.ErrUnavailable
 	}
-	return productionMovesPlan12, nil
+	movesWakeSource.Lock()
+	defer movesWakeSource.Unlock()
+	if movesWakeSource.registered != nil {
+		return hostwrite.ErrUnavailable
+	}
+	reg := &movesWakeSourceRegistration{src}
+	if err := RegisterProductionClaimMoveSources(reg); err != nil {
+		return err
+	}
+	movesWakeSource.registered = reg
+	return nil
+}
+
+// movesWakeSourceRegistered is the one gate between the moves parks and
+// production (Q1): nil only once registerMovesWakeSource succeeded and the
+// claim's registered move source is still that registration; otherwise a
+// *ClaimDependencyError naming Task 9b. The parks then arm in the same agent
+// start as the wake owners, never before, and until then the registered
+// view refuses, so the claim's sweep is not widened to every host.
+func movesWakeSourceRegistered() error {
+	movesWakeSource.Lock()
+	reg := movesWakeSource.registered
+	movesWakeSource.Unlock()
+	if reg != nil {
+		claimMoveSources.Lock()
+		ours := claimMoveSources.Source == ClaimProductionMoveSources(reg)
+		claimMoveSources.Unlock()
+		if ours {
+			return nil
+		}
+	}
+	return &ClaimDependencyError{Contracts: []string{movesWakeSourceContract}}
+}
+
+// movesRunHeld is the moves arms' RunHeld (M5): park.Engine.RunHeld, which
+// runs one chore under a lease the caller already holds, the build's
+// own-location lease, which a landing keeps from checking through published
+// (spec §7.6). The engine's leases must lend it (AcquireHeld, the claim's
+// hostbox.AggregateLeases); Engine.Run would take the same lock again and
+// wait on the build itself.
+func movesRunHeld(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error {
+	return e.RunHeld(ctx, w, held)
+}
+
+// heldLender is what park.Engine.RunHeld needs of an engine's leases to
+// borrow the caller's held lease (hostbox.AggregateLeases).
+type heldLender interface {
+	AcquireHeld(ctx context.Context, bucket, scope string, own park.HeldLease) (park.HeldLease, error)
 }
 
 // movesParkView is the park view the claim's engine and the moves arms read
@@ -557,81 +598,29 @@ func holderRecord(ctx context.Context, records MovesRecordReader, obs hostclaim.
 	return rec, nil
 }
 
-// movesLeaseSet is the lease set for the scopes moves parks (M6, platform-1e's
-// answer): the scope's own lock, and nothing else, for each of
-//
-//   - moves/<host> and moves/<host>/<op>: the staging writers' bound is the
-//     scope's evidence_at (seal, abort, revert or return seal bound), which
-//     every staging signature already respects (moves/lease.go), so the
-//     staging lease in the deployment bucket is not named;
-//   - instances/<host> and instances/<host>/<incarnation>: the location's
-//     replica lease is the lock at the location itself, the writer's lease
-//     (lease.Acquire on the holder location), so the scope's own lock is it.
-//
-// Only this box's own data bucket is answered; any other scope refuses.
-func movesLeaseSet(bucket string) hostbox.LeaseSet {
-	return func(ctx context.Context, b, scope string) ([]string, error) {
-		if ctx == nil || bucket == "" || b != bucket {
-			return nil, hostbox.ErrChanged
-		}
-		if !movesLeaseScope(scope) {
-			return nil, fmt.Errorf("%w: %q is not a scope moves names a lease set for", park.ErrUnsafe, scope)
-		}
-		return []string{scope}, nil
-	}
-}
-
-// movesLeaseScope reports whether scope is one movesLeaseSet answers.
-func movesLeaseScope(scope string) bool {
-	parts := strings.Split(scope, "/")
-	if len(parts) < 2 || len(parts) > 3 {
-		return false
-	}
-	if _, err := hostclaim.Key(parts[1]); err != nil {
-		return false
-	}
-	switch parts[0] {
-	case "instances":
-		if len(parts) == 2 {
-			return true
-		}
-		return len(parts[2]) == 64 && isHexString(parts[2]) && strings.ToLower(parts[2]) == parts[2]
-	case "moves":
-		return len(parts) == 2 || moves.ValidOpID(parts[2])
-	}
-	return false
-}
-
-// movesParkSources is what registerMovesParks registers: the view and the
-// lease set behind the claim Plan 12 guard, and Task 5's evidence.
+// movesParkSources is what registerMovesParks registers: the view behind
+// the wake-source gate, and Task 5's evidence.
 type movesParkSources struct {
 	View     func(context.Context, hostclaim.Observed) (park.View, error)
 	Evidence hostbox.RegionalEvidence
-	Leases   hostbox.LeaseSet
 }
 
-// newMovesParkSources builds the three providers. plan12 is the guard
-// (movesPlan12Parks in production): while it refuses, the view and the
-// lease set refuse with its error, so nothing is queued or run through them.
-func newMovesParkSources(records MovesRecordReader, data genselect.Reader, bucket string, regionOf func(context.Context) (string, error), evidence hostbox.RegionalEvidence, plan12 func() (movesClaimPlan12, error)) (movesParkSources, error) {
-	if records == nil || data == nil || bucket == "" || regionOf == nil || evidence == nil || plan12 == nil {
+// newMovesParkSources builds the two providers. While the gate
+// (movesWakeSourceRegistered) is shut the view refuses with its error before
+// it reads anything, so nothing is queued or run through it.
+func newMovesParkSources(records MovesRecordReader, data genselect.Reader, bucket string, regionOf func(context.Context) (string, error), evidence hostbox.RegionalEvidence) (movesParkSources, error) {
+	if records == nil || data == nil || bucket == "" || regionOf == nil || evidence == nil {
 		return movesParkSources{}, hostwrite.ErrUnavailable
 	}
-	view, leases := movesParkViewAt(records, data, bucket, regionOf), movesLeaseSet(bucket)
+	view := movesParkViewAt(records, data, bucket, regionOf)
 	return movesParkSources{
 		View: func(ctx context.Context, obs hostclaim.Observed) (park.View, error) {
-			if _, err := plan12(); err != nil {
+			if err := movesWakeSourceRegistered(); err != nil {
 				return park.View{}, err
 			}
 			return view(ctx, obs)
 		},
 		Evidence: evidence,
-		Leases: func(ctx context.Context, b, scope string) ([]string, error) {
-			if _, err := plan12(); err != nil {
-				return nil, err
-			}
-			return leases(ctx, b, scope)
-		},
 	}, nil
 }
 
@@ -644,12 +633,14 @@ func registerMovesParks(src movesParkSources) error {
 // armMovesParks sets the moves arms' park hooks from the claim's MoveParks
 // capability (M17): its engine's leases, view and authorizer, only when the
 // engine's bucket and region are this box's own bucket and its placement's
-// engine region (parkRegion: park.HomeRegion for the home's ""), and claim
-// Plan 12's RunHeld and local authorizer (M5, M9). An engine region of ""
-// never arms. Any refusal leaves every hook unset, so every arm stays
-// unarmed.
-func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, plan12 func() (movesClaimPlan12, error)) error {
-	if ctx == nil || cfg == nil || plan12 == nil {
+// engine region (parkRegion, compared through the engine's OwnsRegion; a home
+// box only when the claim grants the @home alias, claim Plan 13); RunHeld
+// over those leases, which must lend a held lease (M5); and the MoveParks
+// local authorizer (M9). An engine region of "" never arms, and nothing
+// arms while the wake-source gate is shut (movesWakeSourceRegistered). Any
+// refusal leaves every hook unset, so every arm stays unarmed.
+func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders) error {
+	if ctx == nil || cfg == nil {
 		return hostwrite.ErrUnavailable
 	}
 	engine, _, local, err := providers.MoveParks(ctx)
@@ -659,21 +650,28 @@ func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, 
 	if want := cfg.parkRegion(); want == "" || engine.Bucket != cfg.OwnBucket || !engine.OwnsRegion(want) {
 		return fmt.Errorf("%w: the claim's park engine is %s in %q, this box's moves use %s in %q (placement %q)", hostbox.ErrChanged, engine.Bucket, engine.Region, cfg.OwnBucket, want, cfg.Region)
 	}
+	if cfg.parkRegion() == park.HomeRegion && engine.HomeRegion == "" {
+		// A home box arms only when the claim grants it the @home alias
+		// (claim Plan 13: its signed roster region is the fleet's signed home
+		// designation); any other engine, one naming itself @home included,
+		// leaves it unarmed.
+		return fmt.Errorf("%w: the claim grants this home box no @home alias (engine %s in %q)", hostbox.ErrChanged, engine.Bucket, engine.Region)
+	}
 	if engine.Leases == nil || engine.View == nil || engine.Authorize == nil {
 		return errors.Join(hostwrite.ErrUnavailable, errors.New("the claim's park engine lacks its leases, view or authorizer"))
 	}
-	p12, err := plan12()
-	if err != nil {
-		return err
+	if _, ok := engine.Leases.(heldLender); !ok {
+		return errors.Join(hostwrite.ErrUnavailable, errors.New("the claim's park leases cannot lend a held lease to RunHeld"))
 	}
-	if p12 == nil {
-		return &ClaimDependencyError{Contracts: movesPlan12Contracts}
+	if local == nil {
+		return errors.Join(hostwrite.ErrUnavailable, errors.New("the claim's MoveParks has no local authorizer"))
+	}
+	if err := movesWakeSourceRegistered(); err != nil {
+		return err
 	}
 	cfg.ParkHomeRegion = engine.HomeRegion
 	cfg.ParkLeases, cfg.ParkView, cfg.ParkAuthorize = engine.Leases, engine.View, engine.Authorize
-	cfg.ParkRunHeld = func(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error {
-		return e.RunHeld(ctx, w, held)
-	}
+	cfg.ParkRunHeld = movesRunHeld
 	cfg.ParkLocalAuthorize = local
 	return nil
 }
@@ -682,34 +680,41 @@ func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, 
 // newClaimWiring: only with both CARLOS_HOST_CLAIM and CARLOS_MOVES_PHASE1
 // on (ruling H1), over the deployment store's records, this box's data
 // bucket read by exact version (lease.NewVersionedS3, through rootaws), and
-// the region regionOf answers, behind the claim Plan 12 guard. Production's
+// the region regionOf answers, behind the wake-source gate
+// (movesWakeSourceRegistered): the registered view refuses every host until
+// the moves wake source registers right after it
+// (registerProductionMovesWakeSource, Plan 5 Task 9b), to which it returns
+// the sources it registered. Production's
 // regionOf is productionRosterRegion: the claim's verified roster row (fix
 // round 1), held by movesBoxRegion to the engine region of this box's own
 // placement, CARLOS_REGION. The roster refuses a row with region "", so on
 // a home box it names home otherwise than park.HomeRegion, and the view
 // refuses there until the claim names home as the engine does (home-region
-// parks, part 1). Off, it registers nothing and the claim keeps its named
-// refusals. Task 5's evidence goes through refusals, which pages its
-// anomalies once (movesrefusals.go).
-func registerProductionMovesParks(ctx context.Context, getenv func(string) string, store release.Store, hib activator.Config, regionOf func(context.Context) (string, error), refusals *movesRefusals) error {
+// parks, part 1). Off, it registers nothing, returns no sources, and the
+// claim keeps its named refusals. Task 5's evidence goes through refusals,
+// which pages its anomalies once (movesrefusals.go).
+func registerProductionMovesParks(ctx context.Context, getenv func(string) string, store release.Store, hib activator.Config, regionOf func(context.Context) (string, error), refusals *movesRefusals) (movesParkSources, error) {
 	if !hostwrite.Enabled(getenv) || !moves.Enabled(getenv) {
-		return nil
+		return movesParkSources{}, nil
 	}
 	if ctx == nil || store == nil || hib.Bucket == "" || hib.Region == "" || regionOf == nil || refusals == nil {
-		return errors.Join(hostwrite.ErrUnavailable, errors.New("the moves park view needs the deployment store, the data bucket and this box's roster region"))
+		return movesParkSources{}, errors.Join(hostwrite.ErrUnavailable, errors.New("the moves park view needs the deployment store, the data bucket and this box's roster region"))
 	}
 	data, err := lease.NewVersionedS3(ctx, map[string]string{hib.Bucket: hib.Region})
 	if err != nil {
-		return err
+		return movesParkSources{}, err
 	}
 	records := MovesRecordsFrom(store)
 	evidence := refusals.evidence(movesRetirementEvidence{Records: records, Now: time.Now})
 	region := movesBoxRegion(strings.TrimSpace(getenv("CARLOS_REGION")), cachedRegion(regionOf))
-	src, err := newMovesParkSources(records, data, hib.Bucket, region, evidence, movesPlan12Parks)
+	src, err := newMovesParkSources(records, data, hib.Bucket, region, evidence)
 	if err != nil {
-		return err
+		return movesParkSources{}, err
 	}
-	return registerMovesParks(src)
+	if err := registerMovesParks(src); err != nil {
+		return movesParkSources{}, err
+	}
+	return src, nil
 }
 
 // productionRosterRegion is this box's region as the claim knows it: the

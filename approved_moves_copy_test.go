@@ -87,6 +87,7 @@ var movesCopyIDs = []string{
 	"MV-N380", "MV-N381",
 	"MV-N385", "MV-N386", "MV-N387", "MV-N389", "MV-N390",
 	"MV-N440", "MV-N441", "MV-N442", "MV-N443",
+	"MV-N450", "MV-N451", "MV-N454", "MV-N455", "MV-N456",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -1168,6 +1169,8 @@ var movesScanFiles = []string{
 	"internal/hostops/move_recovery_grant.go",
 	"internal/hostops/move_loss_owner.go",
 	"internal/host/movesrecoveryprobe.go",
+	"internal/host/movesrecoveryowners.go",
+	"internal/host/movesloss.go",
 	"internal/host/claimproduction.go",
 	"internal/host/claimowners.go",
 	"internal/host/claimmoveaccess.go",
@@ -1214,7 +1217,10 @@ var movesScanFiles = []string{
 	"internal/host/movesguard.go",
 	"internal/host/movesheldenv.go",
 	"internal/host/movesheldlock.go",
+	"internal/host/claimstop_run.go",
+	"internal/host/movesfiles.go",
 	"internal/host/movesinstall.go",
+	"internal/host/moveswakesource.go",
 	"internal/host/moveshold.go",
 	"internal/host/movesland.go",
 	"internal/host/moveslandcommit.go",
@@ -1238,6 +1244,11 @@ var movesScanFiles = []string{
 	"internal/host/movesrevert.go",
 	"internal/host/movesrollback.go",
 	"internal/host/movesstage.go",
+	// moves after claim Plan 12, Task 7b: root's held release.
+	"internal/host/movesheldrelease.go",
+	"internal/host/movesheldrelease_linux.go",
+	"internal/host/movesheldrelease_production.go",
+	"internal/host/movesheldrelease_root.go",
 	"internal/host/movesstore.go",
 	"internal/host/refusalwatch.go",
 	"internal/host/systemapply.go",
@@ -1399,8 +1410,11 @@ var movesReturnedSentences = map[string]map[string]bool{
 	// The box's move pages (Plan 6 Task 5, MV-N385 to MV-N390) and M-C20,
 	// the operators' sentence for a stray process (the stray page's body).
 	"internal/host/movespaging.go": {"rolledBackPage": true, "strayPage": true, "strayLine": true, "startRefusedPage": true},
-	// The console's move pass pages (Plan 5 Task 7, MV-N325 to MV-N334).
-	"internal/console/movesrecovery.go": {"moveWaitingPage": true, "movePreparingPageText": true, "moveOrphanPage": true, "moveCloseOverduePage": true, "moveAbortOverduePage": true},
+	// The console's move pass pages (Plan 5 Task 7, MV-N325 to MV-N334), and
+	// the dirty fenced target's page (moves after claim Plan 12, Task 5,
+	// MV-N450 and MV-N451).
+	"internal/console/movesrecovery.go": {"moveWaitingPage": true, "movePreparingPageText": true, "moveOrphanPage": true, "moveCloseOverduePage": true, "moveAbortOverduePage": true,
+		"moveTargetFencedDirtyPage": true},
 }
 
 // movesLiteralFuncs are functions whose every string literal is a sentence

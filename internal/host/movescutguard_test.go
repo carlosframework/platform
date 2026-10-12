@@ -24,7 +24,8 @@ import (
 // the claim is sealed, and the move stays ready with the reason recorded.
 
 // errStandIn is what a harness stand-in answers. The stand-ins arm a box
-// so that the arming predicates hold, as they do once claim Plan 12 lands;
+// so that the arming predicates hold, as they do once the wake-source gate
+// opens (movesWakeSourceRegistered, Plan 5 Task 9b);
 // a test that reaches one has run a step its harness never wired.
 var errStandIn = errors.New("harness stand-in: this hook is not wired in this harness")
 
@@ -42,7 +43,7 @@ func armStandIns(c *moveCfg, s release.Store, role string) {
 		c.Local = park.Local{DataDir: c.DataDir, Box: c.Box}
 	}
 	if c.ParkLeases == nil {
-		c.ParkLeases = &fakeParkLeases{}
+		c.ParkLeases = claimParkLeases(&fakeParkLeases{})
 	}
 	if c.ParkView == nil {
 		c.ParkView = recordView(s, c.Region, role)
@@ -51,7 +52,7 @@ func armStandIns(c *moveCfg, s release.Store, role string) {
 		c.ParkAuthorize = allowParkAuthorize
 	}
 	if c.ParkRunHeld == nil {
-		c.ParkRunHeld = testRunHeld
+		c.ParkRunHeld = movesRunHeld
 	}
 	if c.ParkLocalAuthorize == nil {
 		c.ParkLocalAuthorize = allowLocalAuthorize
@@ -60,7 +61,7 @@ func armStandIns(c *moveCfg, s release.Store, role string) {
 		c.OwnLease = func(context.Context, string, string) (park.HeldLease, error) { return nil, standIn("OwnLease") }
 	}
 	if c.RenderHeld == nil {
-		c.RenderHeld = func(context.Context, release.Store, registry.Route, string, func(string) error) (appconfig.HeldRender, error) {
+		c.RenderHeld = func(context.Context, release.Store, registry.Route, string, *provision.MoveInputs, func(string) error) (appconfig.HeldRender, error) {
 			return appconfig.HeldRender{}, standIn("RenderHeld")
 		}
 	}
@@ -121,7 +122,8 @@ func armStandIns(c *moveCfg, s release.Store, role string) {
 }
 
 // unarmedTarget is the cut harness's target with the landing or the
-// rollback left unwired, as every box is in production until claim Plan 12.
+// rollback left unwired, as every box is in production until the
+// wake-source gate opens (Plan 5 Task 9b).
 func (h *cutHarness) unarmedTarget(t *testing.T, unarm func(*moveCfg)) moveCfg {
 	t.Helper()
 	c := h.target()

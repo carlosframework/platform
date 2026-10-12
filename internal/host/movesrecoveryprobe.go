@@ -23,9 +23,11 @@ import (
 // One call is one probe-shaped claim wake, in this order:
 //
 //  1. the request is checked against the record (this rollback at probing,
-//     nine attempts, the coverage and generation of its return) and the
-//     claim is read fresh (restoring/probing, this op, this rollback, this
-//     box executing, the record's incarnation, a clean return's src_gen);
+//     nine attempts, the coverage and generation of its return; a declared
+//     return, whose record cites the target's declared loss or fence, asks
+//     no coverage, Q6) and the claim is read fresh (restoring/probing, this
+//     op, this rollback, this box executing, the record's incarnation, a
+//     clean return's src_gen, the target's loss the record cites);
 //  2. the inputs the probe will render are selected (the box's current
 //     inputs, as the cut reads them) and recorded through req.Record, which
 //     is provision.MoveRecordRecoveryInputs under the move and rollback ids,
@@ -168,7 +170,7 @@ func (a recoveryProbeAdapter) probe(ctx context.Context, s release.Store, rec pr
 func recoveryProbeMatches(rec provision.Record, req recoveryProbeRequest) error {
 	m := rec.Move
 	if m != nil && m.ID != "" && m.State == provision.MoveReverting {
-		if m.ReopenedAt != nil || req.RollbackID != "" || req.Coverage != "" || req.Generation != "" || !req.Clean || req.Attempts != recoveryProbeAttempts || req.Record == nil {
+		if m.ReopenedAt != nil || req.RollbackID != "" || req.Coverage != "" || req.Generation != "" || !req.Clean || req.Declared || req.Attempts != recoveryProbeAttempts || req.Record == nil {
 			return errRecoveryProbeRequest
 		}
 		return nil
@@ -179,11 +181,25 @@ func recoveryProbeMatches(rec provision.Record, req recoveryProbeRequest) error 
 	if req.Record == nil || req.Attempts != recoveryProbeAttempts || req.Clean == m.Rollback.Dirty {
 		return fmt.Errorf("%w: budget %d, clean %v", errRecoveryProbeRequest, req.Attempts, req.Clean)
 	}
-	if req.Clean {
-		if req.Coverage != recoveryCoverageClean || req.Generation != "" || req.SourceGeneration == "" {
+	// The declared kind (Q6): a return whose record cites a declared loss
+	// or a fence of the target is clean and asks no coverage.
+	declared := m.Rollback.LossRef != ""
+	switch {
+	case req.Declared != declared:
+		return fmt.Errorf("%w: the request's declared return is not the record's", errRecoveryProbeRequest)
+	// SourceGeneration may be "" (whole-branch fixes, item 4): the claim's
+	// legacy encoding of a source whose sessions predate admission records,
+	// which recoverRun.probing passes through from the journal and the
+	// owners normalise as hostclaim.RootGeneration; admits holds it to the
+	// claim's.
+	case declared && (!req.Clean || req.Coverage != "" || req.Generation != ""):
+		return fmt.Errorf("%w: a declared return admits a fresh generation restored from src_gen, uncovered", errRecoveryProbeRequest)
+	case declared:
+	case req.Clean:
+		if req.Coverage != recoveryCoverageClean || req.Generation != "" {
 			return fmt.Errorf("%w: a clean return admits a fresh generation restored from src_gen", errRecoveryProbeRequest)
 		}
-	} else if req.Coverage != recoveryCoverageSealed || req.Generation != req.RollbackID {
+	case req.Coverage != recoveryCoverageSealed || req.Generation != req.RollbackID:
 		return fmt.Errorf("%w: a dirty return admits its sealed return generation", errRecoveryProbeRequest)
 	}
 	return nil
@@ -206,7 +222,18 @@ func (a recoveryProbeAdapter) admits(obs hostclaim.Observed, rec provision.Recor
 	if c.Op.Kind != hostclaim.KindRestoring || c.Op.Intent["rollback"] != req.RollbackID {
 		return hostbox.ErrChanged
 	}
-	if req.SourceGeneration != "" && c.Op.Journal[hostclaim.JournalSrcGen] != req.SourceGeneration {
+	// The fresh claim must still agree with the record on the target's
+	// loss, and with the request's kind (Q6).
+	declared, err := recoveryDeclared(c, rec.Move.Rollback.LossRef)
+	if err != nil {
+		return err
+	}
+	if declared != req.Declared {
+		return fmt.Errorf("%w: the claim's loss of the target is not the request's", hostbox.ErrChanged)
+	}
+	// The claim's src_gen and the request's, normalised as the owners
+	// normalise them (selectedGeneration: "" is the legacy root), must agree.
+	if selectedGeneration(c.Op.Journal[hostclaim.JournalSrcGen]) != selectedGeneration(req.SourceGeneration) {
 		return fmt.Errorf("%w: the claim's src_gen is not the request's", hostbox.ErrChanged)
 	}
 	return nil

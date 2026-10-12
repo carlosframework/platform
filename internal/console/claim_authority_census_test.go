@@ -29,6 +29,10 @@ func claimAuthoritySites(t *testing.T) []string {
 		// The console's move pass (moves Plan 5 Task 7): every write of the
 		// move-recovery grant, and the lost target's stamp.
 		"ResolveStart": true, "Convert": true, "Claim": true, "Record": true, "StampLostMoveTargetParked": true,
+		// The pass's fence action (moves after claim Plan 12, Task 5, Q8)
+		// calls ReleaseFencedTarget, selected above, on the same grant: one
+		// step of the target's fence per observation, with the grant-only
+		// release token minted inside it.
 		// The recovery pass's move log writer (Plan 6 Task 3, fix round 3
 		// ruling 1): minted inside RunRecovery for the console's outbox
 		// drainer; one create-only entry per call, under the entry's own

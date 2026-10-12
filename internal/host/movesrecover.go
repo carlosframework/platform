@@ -93,8 +93,9 @@ import (
 //
 // Arming (rulings J18, G17; Plan 5 Task 9a). Like the landing and the
 // target's half of the rollback, the source's recovery needs the claim's
-// park hooks and claim Plan 12's RunHeld (for the dirty return's residue
-// parks), which armMovesParks sets only once claim Plan 12 lands, so
+// park hooks, RunHeld (for the dirty return's residue parks) and the local
+// authorizer, which armMovesParks sets only once the wake-source gate opens
+// (movesWakeSourceRegistered, Plan 5 Task 9b), so
 // recoverySourceArmed answers false in production and the pass logs a
 // standing notice. The probe hook is
 // the recovery probe adapter (armRecoveryProbe) with CARLOS_HOST_CLAIM on,
@@ -139,9 +140,14 @@ type recoveryProbeRequest struct {
 	// generation and journal.
 	RollbackID string
 	// Clean is the return's kind; Coverage is the admission's coverage,
-	// "sealed" (dirty) or "clean-return".
+	// "sealed" (dirty), "clean-return", or "" for a declared return.
 	Clean    bool
 	Coverage string
+	// Declared is a clean return after a declared-lost or fenced target
+	// (Q6): the record's rollback cites the loss the claim journals. It asks
+	// no coverage, for every session, and carries no loss id: the claim's
+	// writer derives it.
+	Declared bool
 	// Generation is the generation the dirty return installed (the
 	// rollback id); empty for a clean return, whose probe admits a fresh
 	// one restored from SourceGeneration (src_gen, J14).
@@ -155,9 +161,10 @@ type recoveryProbeRequest struct {
 
 // recoverySourceArmed reports whether this box can run the source's
 // recovery: every hook a dirty return's install and the open call is wired,
-// the claim's park hooks and claim Plan 12's RunHeld included (landingArmed).
-// In production armMovesParks sets those only with claim Plan 12, so this
-// answers false there until it lands (J18).
+// the claim's park hooks, RunHeld and local authorizer included
+// (landingArmed). In production armMovesParks sets those only once the
+// wake-source gate opens (movesWakeSourceRegistered, Plan 5 Task 9b), so this
+// answers false there until then (J18).
 func recoverySourceArmed(cfg moveCfg) bool {
 	return landingArmed(cfg) && cfg.DataDir != "" && cfg.HandHold != nil && cfg.ReleaseHeld != nil && cfg.Timers != nil
 }
@@ -194,7 +201,7 @@ func (w *movesWorker) recoverSource(ctx context.Context, s release.Store, rec pr
 		return nil
 	}
 	if !recoverySourceArmed(cfg) {
-		w.notice(rec.Host+"#recover", "moves: %s: the source's recovery of rollback %s waits: this box's recovery is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, m.Rollback.ID)
+		w.notice(rec.Host+"#recover", "moves: %s: the source's recovery of rollback %s waits: this box's recovery is not armed (the claim's park hooks are set from MoveParks only once this box's moves wake source is registered, Plan 5 Task 9b)", rec.Host, m.Rollback.ID)
 		return nil
 	}
 	r := &recoverRun{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: m.ID, Incarnation: m.Incarnation}, rb: m.Rollback.ID}
@@ -629,9 +636,19 @@ func (r *recoverRun) probing(ctx context.Context) (bool, error) {
 			_, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, provision.MoveRecordRecoveryInputs(r.g, r.rb, in))
 			return err
 		}}
-	if rb.Dirty {
+	// A declared or fenced return asks no coverage (Q6); while the record
+	// and the claim disagree on the target's loss the probe waits.
+	declared, err := recoveryDeclared(obs.Claim, rb.LossRef)
+	if err != nil {
+		r.w.notice(host+"#rc-probe", "moves: %s: the recovery probe of rollback %s waits: %v", host, r.rb, err)
+		return false, nil
+	}
+	switch {
+	case rb.Dirty:
 		req.Coverage, req.Generation = recoveryCoverageSealed, r.rb
-	} else {
+	case declared:
+		req.Declared = true
+	default:
 		req.Coverage = recoveryCoverageClean
 	}
 	out, err := cfg.recoveryProbe(ctx, r.s, r.rec, req)

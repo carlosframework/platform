@@ -129,7 +129,7 @@ func plan12LossAdmissionCases(t *testing.T, modes []string) {
 			if mode == "bypass" {
 				admitted, err = hostclaim.Update(t.Context(), store, o, hostclaim.AdmitWriter(in))
 			} else {
-				admitted, err = w.Admit(t.Context(), o, in, &genselect.Plan{MaxTXID: 3})
+				admitted, err = w.Admit(t.Context(), o, in, restorePlan(o.Claim.Holder.Location, "", 3))
 			}
 			if mode != "ok" && mode != "source-cut" && mode != "covered-source" && mode != "no-source" {
 				if err == nil {

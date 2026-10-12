@@ -35,19 +35,23 @@ package host
 //
 // VerifyRetirement answers for less than the proof covers (M7; fix round 1
 // ruling 1). The worker binds its one time to every instances/<host>
-// candidate, so it refuses unless the close is genuine evidence for all of
-// them:
+// candidate, so it refuses unless the close is genuine evidence for the
+// residue at the live location:
 //
-//   - instances/<host> residue outside the holder's live location has no
-//     moves history (the archived-incarnation census is claim Plan 12's);
 //   - at the live location the close covers only generations the move
 //     retired: those superseded at or before the move's own admission. A
 //     generation admitted from that admission on was written past the
 //     close, and ordinary retirement owns it.
 //
-// Nothing registers this provider yet. Task 9a passes it to
-// RegisterProductionClaimMoveParks, which reaches VerifyMovesSweep by type
-// assertion (claimassembly.go).
+// Residue outside the holder's live location is not judged here (Q4). The
+// claim's census places it: ClaimRetirementCensus labels a qualified path by
+// its own identity, and the claim's view refuses unmapped bare history per
+// location (productionClaimRegional.View), so a refusal of it here would
+// only repeat theirs and would skip the lane sweep as well.
+//
+// The provider is registered by RegisterProductionMovesParks, whose view
+// stays closed until movesWakeSourceRegistered opens; the claim reaches
+// VerifyMovesSweep by type assertion (claimassembly.go).
 
 import (
 	"context"
@@ -104,10 +108,6 @@ func (e *NotMovesEvidence) Error() string {
 
 func (e *NotMovesEvidence) Unwrap() error { return ErrNotMovesEvidence }
 
-// movesLegacyCensus is the contract VerifyRetirement waits on for residue it
-// has no history for (M7: the legacy census is claim Plan 12's).
-const movesLegacyCensus = "claim Plan 12 archived-incarnation census for instances/<host> residue outside the live location"
-
 // movesRetirementEvidence implements hostbox.RegionalEvidence and
 // park.MoveSweepVerifier over the host's provisioning record.
 type movesRetirementEvidence struct {
@@ -134,12 +134,6 @@ func (e movesRetirementEvidence) VerifyRetirement(ctx context.Context, o hostcla
 	r, err := e.retired(ctx, o, versions)
 	if err != nil {
 		return "", time.Time{}, err
-	}
-	for _, v := range versions {
-		loc, ok := movesInstancesLocation(r.host, v.Key)
-		if ok && loc != r.location {
-			return "", time.Time{}, &ClaimDependencyError{Contracts: []string{movesLegacyCensus}}
-		}
 	}
 	if err := r.retiredGenerations(versions); err != nil {
 		return "", time.Time{}, err
@@ -232,9 +226,13 @@ func (e movesRetirementEvidence) retired(ctx context.Context, o hostclaim.Observ
 		return movesRetired{}, &MovesSweepRefusal{Host: host, Reason: fmt.Sprintf(format, args...), Anomaly: anomaly}
 	}
 	if c.Holder == nil {
-		// A free or joining claim names no record, so no move history. The
-		// free-host lane proof is claim Plan 12's (fix round 1, ruling 3).
-		return movesRetired{}, &ClaimDependencyError{Contracts: []string{movesLegacyCensus}}
+		// A free or joining claim names no record, so no move history. A free
+		// claim's lanes are the claim's own proof (claimFreeMoveProof), which
+		// the claim asks first; a joining parking claim reaches here. It is an
+		// ordinary state, so it is a refusal, quiet in the agent's log, and
+		// not an anomaly (Q4). Once the claim has a holder again the next
+		// pass proves the move.
+		return refuse(false, "the claim has no holder, so no record to prove a closed move from")
 	}
 	if c.Op.Kind != hostclaim.KindServing {
 		return refuse(false, "the claim is under a %s op", c.Op.Kind)

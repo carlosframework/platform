@@ -278,13 +278,23 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	}
 	claimCtx = withClaimRuntimeResources(claimCtx, ClaimRuntimeResources{Mode: "agent", Registry: reg, Manager: cgm, DataDir: dd, OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system"})
 	// The moves park providers (Plan 5 Task 9a) register before the claim
-	// assembly reads them; only with both switches on, and behind the claim
-	// Plan 12 guard, so the parks still refuse by name until it lands.
-	// Task 5's expected refusals are quiet in the regional worker's log and
-	// its anomalies page once (movesrefusals.go), with both switches on.
+	// assembly reads them, then the moves wake source right after them
+	// (Plan 5 Task 9b): only with both switches on. The parks refuse by
+	// name until the wake source registers, which opens the one gate
+	// (movesWakeSourceRegistered), so the parks arm in the same start as
+	// the wake owners. Task 5's expected refusals are quiet in the regional
+	// worker's log and its anomalies page once (movesrefusals.go).
 	movesRefusalLog := newMovesRefusals(metricsBoxLabel(os.Getenv, readMachineID()), PageOperator, log.Printf, time.Now)
-	if err := registerProductionMovesParks(claimCtx, claimEntryEnv(claimCtx), claimStore(claimCtx), *cfg, productionRosterRegion(claimStore(claimCtx), os.Getenv), movesRefusalLog); err != nil {
+	if parks, err := registerProductionMovesParks(claimCtx, claimEntryEnv(claimCtx), claimStore(claimCtx), *cfg, productionRosterRegion(claimStore(claimCtx), os.Getenv), movesRefusalLog); err != nil {
 		log.Printf("agent: moves: the park providers are not registered: %v", err)
+	} else if err := registerProductionMovesWakeSource(claimEntryEnv(claimCtx), parks, dd); err != nil {
+		log.Printf("agent: moves: the wake source is not registered: %v", err)
+	}
+	// The C8 files manifest provider (moves Task 6) registers under the
+	// claim switch alone: every claim-on serving wake establishes its files
+	// manifest through it (claimfiles.go).
+	if err := registerProductionClaimFiles(claimEntryEnv(claimCtx), dd); err != nil {
+		log.Printf("agent: host claims: the files manifest provider is not registered: %v", err)
 	}
 	claims, err := newClaimWiring(claimCtx, claimEntryEnv(claimCtx), buildClaims)
 	if err != nil {

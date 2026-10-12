@@ -98,7 +98,7 @@ func TestPlan12FencedTargetLossMaximum(t *testing.T) {
 			if mode == "bypass" {
 				got, err = hostclaim.Update(t.Context(), s, o, hostclaim.AdmitWriter(in))
 			} else {
-				got, err = w.Admit(t.Context(), o, in, &genselect.Plan{MaxTXID: 3})
+				got, err = w.Admit(t.Context(), o, in, restorePlan(o.Claim.Holder.Location, "", 3))
 			}
 			if mode != "ok" {
 				if err == nil {

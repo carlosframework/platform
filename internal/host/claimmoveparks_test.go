@@ -91,7 +91,7 @@ func TestMoveParksWakeFailureRemainsWakeRefusal(t *testing.T) {
 	boom := errors.New("wake failed")
 	source := &parkRegistrationWake{failure: boom}
 	out := ClaimOwnerBindings{}
-	openProductionClaimMoveWake(t.Context(), nil, hostbox.Actor{}, source, &out)
+	openProductionClaimMoveWake(t.Context(), nil, hostbox.Actor{}, source, &out, func(context.Context) error { return nil })
 	if source.opens != 1 || !errors.Is(out.wakeUnavailable, boom) {
 		t.Fatalf("wake failure lost: %v", out.wakeUnavailable)
 	}
@@ -99,7 +99,7 @@ func TestMoveParksWakeFailureRemainsWakeRefusal(t *testing.T) {
 	if err := w.Prerequisites(t.Context(), registry.Route{}, hostclaim.Observed{}, activator.StartPolicy{}); !errors.Is(err, boom) {
 		t.Fatalf("wake opened: %v", err)
 	}
-	openProductionClaimMoveWake(t.Context(), nil, hostbox.Actor{}, nil, &out)
+	openProductionClaimMoveWake(t.Context(), nil, hostbox.Actor{}, nil, &out, func(context.Context) error { return nil })
 	if out.wakeUnavailable == nil || !strings.Contains(out.wakeUnavailable.Error(), "C8") {
 		t.Fatal("missing wake not named")
 	}
@@ -167,7 +167,7 @@ func TestMoveParksBuildWithFailedWakeUsesRegionalEngine(t *testing.T) {
 	boom := errors.New("configured wake failed")
 	wakeSource := &parkRegistrationWake{failure: boom}
 	owners := ClaimOwnerBindings{}
-	openProductionClaimMoveWake(ctx, store, actor, wakeSource, &owners)
+	openProductionClaimMoveWake(ctx, store, actor, wakeSource, &owners, claimBoundIdentity(identity.Verify, actor))
 	viewCalls := 0
 	a := ClaimAssembly{
 		wakeUnavailable: owners.wakeUnavailable, Claims: store, Guard: hostguard.Guard{DataDir: base}, Identity: identity,

@@ -28,6 +28,19 @@ import (
 // h as its claim handler, on a real unix socket.
 func serveClaimRoot(t *testing.T, h http.Handler) string {
 	t.Helper()
+	return serveClaimRootWith(t, h, nil)
+}
+
+// serveClaimRootWithHeldRelease serves h as the claim root with the moves
+// held-release route registered to it too, as the host registers it with
+// both flags on (whole-branch fixes, item 6).
+func serveClaimRootWithHeldRelease(t *testing.T, h http.Handler) string {
+	t.Helper()
+	return serveClaimRootWith(t, h, h)
+}
+
+func serveClaimRootWith(t *testing.T, h, heldRelease http.Handler) string {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "cl")
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +52,7 @@ func serveClaimRoot(t *testing.T, h http.Handler) string {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	server := &instancectl.Server{ClaimStop: h, PeerOK: func(net.Conn) error { return nil }}
+	server := &instancectl.Server{ClaimStop: h, ClaimHeldRelease: heldRelease, PeerOK: func(net.Conn) error { return nil }}
 	done := make(chan struct{})
 	go func() { defer close(done); _ = server.Serve(ctx, ln) }()
 	t.Cleanup(func() { cancel(); <-done })
