@@ -282,18 +282,22 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	}
 	wake.AfterAdmission = coldAdmissionHook(guard, owners.Identity, controlsock.Path)
 	wake.RetireArtifacts = func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error { return hostbox.ErrChanged }
+	// Region HA N6 is wired whenever claim mode is on, whatever
+	// CARLOS_REGION_HA says (ruling 82's reasoning): it serves a relocation
+	// that already completed, and without a completion record it does nothing.
+	completed := &relocationCompletedHandover{Guard: guard, Identity: owners.Identity, Socket: controlsock.Path, Box: actor.Box}
+	handover := claimCrossBoxHandover{Guard: guard, Evidence: store, Box: actor.Box, Inventory: inventory, Identity: owners.Identity, Registry: r.Registry, Launches: launches}
+	if owners.RetirementAuthority != nil {
+		handover.PublicKey = owners.RetirementAuthority.Directory.PublicKey
+		handover.Directory = owners.RetirementAuthority.Directory
+		handover.FenceAuthority = hostfence.ClaimFenceAuthority{Directory: owners.RetirementAuthority.Directory, Now: time.Now}
+	}
+	var relocation *ClaimRelocationOwners
+	if movesC1 && groupD.Dispatch.Relocation != nil {
+		relocation = &owners.Relocation
+	}
+	wireProductionAdmission(wake, actor.Box, movesC1, handover, relocation, completed)
 	if movesC1 {
-		handover := claimCrossBoxHandover{Guard: guard, Evidence: store, Box: actor.Box, Inventory: inventory, Identity: owners.Identity, Registry: r.Registry, Launches: launches}
-		if owners.RetirementAuthority != nil {
-			handover.PublicKey = owners.RetirementAuthority.Directory.PublicKey
-			handover.Directory = owners.RetirementAuthority.Directory
-			handover.FenceAuthority = hostfence.ClaimFenceAuthority{Directory: owners.RetirementAuthority.Directory, Now: time.Now}
-		}
-		var relocation *ClaimRelocationOwners
-		if groupD.Dispatch.Relocation != nil {
-			relocation = &owners.Relocation
-		}
-		wireClaimAdmission(wake, actor.Box, wake.AfterAdmission, handover, relocation)
 		retirement := park.Local{Authorize: func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
 			return owners.Authorize(ctx, hostclaim.Observed{Host: c.Host, Claim: c}, o)
 		}, Guard: guard, Claims: store, DataDir: r.DataDir, Box: actor.Box}
@@ -332,6 +336,10 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	// ClaimAssembly.Build binds Retries.StopAttempt to the attempt's persisted
 	// boot and controller tuple; a wake runtime cannot be wrapped without it.
 	reconcile := &hostbox.ReconcileAdapter{Registry: r.Registry, Inventory: inventory, Retirement: hostbox.TypedRetirement{JournalDir: claimRetireJournalDir(r.Mode, r.DataDir)}}
+	// Region HA R5-3 (Task 10b): the source's row held at its fence's
+	// close, with CARLOS_REGION_HA on only. Build copies the adapter and
+	// sets the reconciler's other fields; it keeps these two.
+	relocationSourceRows(claimEntryEnv(ctx), &reconcile.Reconciler, guard, r.Registry)
 	stop.Guard = guard
 	stop.Claims = hostguard.StoreReader{Store: store}
 	stop.Inventory = inventory

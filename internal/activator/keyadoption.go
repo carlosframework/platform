@@ -151,7 +151,7 @@ func writeAdoptionRecord(l AdoptionLaunch, host string, record []byte) error {
 	var cur []byte
 	var err error
 	if l.Beneath {
-		cur, err = instancefs.ReadBeneathLimit(l.Dir, name, 1<<16)
+		cur, err = instancefs.ReadBeneathLimit(l.Dir, name, instancekey.AdoptionReadLimit)
 	} else {
 		cur, err = os.ReadFile(filepath.Join(l.Dir, name))
 	}

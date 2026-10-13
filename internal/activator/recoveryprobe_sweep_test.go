@@ -89,6 +89,11 @@ func TestRecoveryProbeSweepOpensOnlyExactSessionAndFence(t *testing.T) {
 	for _, phase := range []string{hostclaim.PhaseProbing, hostclaim.PhaseProbed, hostclaim.PhaseOpened, "serving", "new-session", "foreign-executor", "unreadable"} {
 		t.Run(phase, func(t *testing.T) {
 			a, r, e, proc, _, admitted := sweptProbe(t)
+			// The cut fence carries an owner (FenceAndStopAs at the same
+			// generation): the opening's lift clears it with the fence.
+			a.mu.Lock()
+			a.fenceOwners = map[string]string{probeHost: "owner-1"}
+			a.mu.Unlock()
 			fresh := admitted
 			c, h := *admitted.Claim, *admitted.Claim.Holder
 			c.Holder = &h
@@ -127,6 +132,12 @@ func TestRecoveryProbeSweepOpensOnlyExactSessionAndFence(t *testing.T) {
 			if opens {
 				if a.Fenced(probeHost) || proc.isStopped() {
 					t.Fatal("exact opening did not release the cut fence and retain its process")
+				}
+				a.mu.Lock()
+				_, owned := a.fenceOwners[probeHost]
+				a.mu.Unlock()
+				if owned {
+					t.Fatal("the opening lifted the cut fence but left its owner")
 				}
 				release, err := a.beginRequest(t.Context(), registry.Route{Host: probeHost})
 				if err != nil {

@@ -18,8 +18,14 @@ import (
 )
 
 // syncDir makes a directory's entries durable. A test seam.
+//
+// The open is descriptor-relative (os.Root) with restoreDirFlags:
+// O_DIRECTORY|O_NONBLOCK|O_NOFOLLOW on unix, so whatever was swapped in at
+// rel since realParents looked (a FIFO, a file) is refused at once rather
+// than waited on: a plain open of a FIFO with no writer never returns, and
+// no context can interrupt it.
 var syncDir = func(root *os.Root, rel string) error {
-	d, err := root.Open(filepath.FromSlash(rel))
+	d, err := root.OpenFile(filepath.FromSlash(rel), restoreDirFlags, 0)
 	if err != nil {
 		return err
 	}
@@ -57,6 +63,32 @@ type RestoreStats struct {
 // whole manifest before anything is touched (ErrOrigin when the key is
 // well formed but its origin is not admitted).
 func Restore(ctx context.Context, s release.Store, prefix, dir string, origins []string) (Manifest, RestoreStats, error) {
+	return restore(ctx, s, prefix, origins, func() (*os.Root, func(), error) {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("hostfiles: restore into %s: %w", dir, err)
+		}
+		return root, func() { root.Close() }, nil
+	})
+}
+
+// RestoreRoot is Restore into a directory the caller has already opened as
+// root, and does not close. os.OpenRoot resolves Restore's dir as a path,
+// following a link anywhere in it and blocking on a FIFO at its last
+// component; a caller restoring into ground someone else can write opens
+// the root itself without either (instancefs.OpenRootBeneath) and restores
+// here. Everything else is Restore's: the one implementation both share.
+func RestoreRoot(ctx context.Context, s release.Store, prefix string, root *os.Root, origins []string) (Manifest, RestoreStats, error) {
+	if root == nil {
+		return Manifest{}, RestoreStats{}, errors.New("hostfiles: restore into a nil root")
+	}
+	return restore(ctx, s, prefix, origins, func() (*os.Root, func(), error) { return root, func() {}, nil })
+}
+
+// restore is Restore and RestoreRoot. open is called only once the
+// manifest is validated and names something to do, so a bad manifest
+// touches no directory and an empty one needs none.
+func restore(ctx context.Context, s release.Store, prefix string, origins []string, open func() (*os.Root, func(), error)) (Manifest, RestoreStats, error) {
 	var st RestoreStats
 	if err := checkPrefix(prefix); err != nil {
 		return Manifest{}, st, err
@@ -83,11 +115,11 @@ func Restore(ctx context.Context, s release.Store, prefix, dir string, origins [
 	if len(live)+len(dead) == 0 {
 		return m, st, nil
 	}
-	root, err := os.OpenRoot(dir)
+	root, done, err := open()
 	if err != nil {
-		return Manifest{}, st, fmt.Errorf("hostfiles: restore into %s: %w", dir, err)
+		return Manifest{}, st, err
 	}
-	defer root.Close()
+	defer done()
 
 	// Tombstones first, deepest first, so a directory that became a file
 	// is emptied before the file is written over it.
@@ -120,25 +152,7 @@ func Restore(ctx context.Context, s release.Store, prefix, dir string, origins [
 		}
 	}
 	sort.Strings(live)
-	// A live file and a live entry beneath it cannot both exist. The newer
-	// one (higher Seq) wins; the other is superseded and left alone.
-	isLive := make(map[string]bool, len(live))
-	for _, p := range live {
-		isLive[p] = true
-	}
-	loser := map[string]bool{}
-	for _, p := range live {
-		for a := path.Dir(p); a != "."; a = path.Dir(a) {
-			if !isLive[a] {
-				continue
-			}
-			if m.Entries[a].Seq > m.Entries[p].Seq {
-				loser[p] = true
-			} else {
-				loser[a] = true
-			}
-		}
-	}
+	loser := superseded(m)
 	for _, p := range live {
 		if loser[p] {
 			st.Superseded = append(st.Superseded, p)
@@ -197,6 +211,33 @@ func Restore(ctx context.Context, s release.Store, prefix, dir string, origins [
 	return m, st, nil
 }
 
+// superseded is the one overlap rule for live entries: a live file and a
+// live entry beneath it cannot both exist, so the newer one (higher Seq)
+// wins and the other is superseded; equal sequences keep the deeper one.
+// Restore leaves a superseded entry unwritten and Present does not look
+// for it, so what Restore produces is exactly what Present accepts
+// (stage B final review A1). Tombstones take no part.
+func superseded(m Manifest) map[string]bool {
+	loser := map[string]bool{}
+	for p, e := range m.Entries {
+		if e.Deleted {
+			continue
+		}
+		for a := path.Dir(p); a != "."; a = path.Dir(a) {
+			above, ok := m.Entries[a]
+			if !ok || above.Deleted {
+				continue
+			}
+			if above.Seq > e.Seq {
+				loser[p] = true
+			} else {
+				loser[a] = true
+			}
+		}
+	}
+	return loser
+}
+
 // ReadPlatform returns a platform-managed item's bytes, verified. A name
 // the manifest does not hold is os.ErrNotExist. prefix is where m was
 // loaded from; origins are as for Restore (nil or empty: prefix alone).
@@ -226,6 +267,9 @@ func checkManifest(m Manifest, origins []string) error {
 	for p, e := range m.Entries {
 		if _, err := CleanPath(p); err != nil {
 			return err
+		}
+		if err := withinTreeCap(p); err != nil {
+			return err // no restore could recreate it: refused before anything is touched
 		}
 		if err := checkEntry(e, origins); err != nil {
 			return fmt.Errorf("hostfiles: %s: %w", p, err)

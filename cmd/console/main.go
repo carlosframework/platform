@@ -316,6 +316,7 @@ func serve() {
 		// correctly draws no bucket node.
 		Bucket:     os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
 		HomeRegion: strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
+		RegionHA:   regionHAEnabled(os.Getenv),
 		// The deployment's AWS account id, the trust anchor of the Phase 1
 		// move door's box identity check (unset: no box verifies).
 		AWSAccount: strings.TrimSpace(os.Getenv("CARLOS_AWS_ACCOUNT")),
@@ -1417,4 +1418,12 @@ func sweepLegacyMail(claims bool, rel release.Store, st *console.Store) {
 	if err := st.DropLegacyMailCounts(true); err != nil {
 		log.Printf("console: mail legacy sweep: dropping mail_counts -> %v", err)
 	}
+}
+
+// regionHAEnabled is CARLOS_REGION_HA as strconv.ParseBool reads it: on
+// for "1", "t", "true" in any case, off for "", "0", "false" and anything
+// unparseable. The same rule as the box's (internal/host/boxrecord.go).
+func regionHAEnabled(getenv func(string) string) bool {
+	on, err := strconv.ParseBool(strings.TrimSpace(getenv("CARLOS_REGION_HA")))
+	return err == nil && on
 }

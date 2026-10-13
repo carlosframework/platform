@@ -78,7 +78,7 @@ func (s *Server) appDefault(ctx context.Context, acct *Account, app string) appD
 		// Nothing is stated about it, and no reason either: the placement
 		// WAS read (controller ruling PF7).
 		return v
-	case ferr != nil, stored != "" && !snap.complete():
+	case ferr != nil, stored != "" && !snap.EvidenceComplete():
 		// A failed listing, or (for a non-home region) a listing with an
 		// edges file or a box snapshot unread: the evidence is not there
 		// to say the region can take an instance, and the create door

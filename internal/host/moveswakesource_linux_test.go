@@ -224,7 +224,7 @@ func (w *mwWorld) build(pub ed25519.PublicKey, inventory *hostbox.StopInventoryD
 		Inputs:      func(context.Context, registry.Route) (string, error) { return "inputs", nil },
 		StopAttempt: func(context.Context, hostclaim.Observed, hostclaim.WakeRetryAttempt) error { return hostbox.ErrChanged }}
 	w.handover = claimCrossBoxHandover{Guard: w.guard, Evidence: f.claims, Box: w.box, PublicKey: pub, FenceAuthority: plan12FenceAuthority{}, Identity: handoverRecoveryIdentity(t, local.Actor), Inventory: inventory, Registry: reg}
-	wireClaimAdmission(wk, w.box, wk.AfterAdmission, w.handover, nil)
+	wireClaimAdmission(wk, w.box, wk.AfterAdmission, w.handover, nil, nil)
 	source := hostbox.WorkSource{Guard: w.guard, Box: w.box, Region: w.region, Now: now,
 		Policy: func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error { return nil },
 		Local:  func(context.Context, *hostclaim.Claim, hostbox.Selection) error { return nil }}

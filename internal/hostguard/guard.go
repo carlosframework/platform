@@ -132,22 +132,8 @@ func (g Guard) With(ctx context.Context, host string, captured Captured, check f
 		if err != nil {
 			return err
 		}
-		if r.Incarnation != captured.Incarnation {
-			return ErrRecordIncarnation
-		}
-		if r.ActiveStamp == 0 {
-			return ErrInactive
-		}
-		if captured.Stamp != r.ActiveStamp {
-			return ErrStampMismatch
-		}
-		if r.ActiveFence != nil && r.ActiveFence.matchesSession(c, captured) {
-			return ErrFenced
-		}
-		for _, receipt := range r.FenceJournal {
-			if receipt.Target.matchesSession(c, captured) {
-				return ErrFenced
-			}
+		if err := r.admits(c, captured); err != nil {
+			return err
 		}
 		if fn == nil {
 			return ErrInvalidInput
@@ -157,6 +143,30 @@ func (g Guard) With(ctx context.Context, host string, captured Captured, check f
 		}
 		return fn()
 	})
+}
+
+// admits is With's reading of the local record: nil only when the record
+// lets the captured installation run claim c's session. AdmissionFenced
+// reads the same, so the two cannot disagree.
+func (r record) admits(c *hostclaim.Claim, captured Captured) error {
+	if r.Incarnation != captured.Incarnation {
+		return ErrRecordIncarnation
+	}
+	if r.ActiveStamp == 0 {
+		return ErrInactive
+	}
+	if captured.Stamp != r.ActiveStamp {
+		return ErrStampMismatch
+	}
+	if r.ActiveFence != nil && r.ActiveFence.matchesSession(c, captured) {
+		return ErrFenced
+	}
+	for _, receipt := range r.FenceJournal {
+		if receipt.Target.matchesSession(c, captured) {
+			return ErrFenced
+		}
+	}
+	return nil
 }
 
 func (r *record) retire() {

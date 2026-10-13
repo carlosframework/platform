@@ -126,6 +126,9 @@ type ClaimAssembly struct {
 	// the verified identity and the instance-control socket.
 	stopLocal   func(context.Context) (claimStopLocal, error)
 	collectStop func(context.Context, StopRequest, StopDrainer) (StopResult, error)
+	// acquireReplicaLease is the relocation build's replica lease, a test
+	// seam for its loss. Nil uses lease.Acquire.
+	acquireReplicaLease func(ctx context.Context, bucket, prefix, region string) (replicaLease, error)
 }
 
 func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {

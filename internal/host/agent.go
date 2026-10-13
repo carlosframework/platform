@@ -293,8 +293,23 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// The C8 files manifest provider (moves Task 6) registers under the
 	// claim switch alone: every claim-on serving wake establishes its files
 	// manifest through it (claimfiles.go).
-	if err := registerProductionClaimFiles(claimEntryEnv(claimCtx), dd); err != nil {
+	if err := registerProductionClaimFiles(claimEntryEnv(claimCtx), dd, reg); err != nil {
 		log.Printf("agent: host claims: the files manifest provider is not registered: %v", err)
+	}
+	if hostwrite.Enabled(claimEntryEnv(claimCtx)) {
+		// Region HA (stage B Task 10): with CARLOS_REGION_HA on, the
+		// relocation owner source is registered before the claim's owners
+		// open. In claim mode the assembly is opened here, as the claim
+		// factory would open it, so the relocation pass, or with region HA
+		// off the completion pass (ruling 82), binds to the same one.
+		if regionHAEnabled(claimEntryEnv(claimCtx)) {
+			if err := registerRelocationSource(claimCtx, dd); err != nil {
+				log.Fatalf("agent: region HA: %v", err)
+			}
+		}
+		if claimCtx, err = ensureProductionClaimAssembly(claimCtx); err != nil {
+			log.Fatalf("agent: host claims: %v", err)
+		}
 	}
 	claims, err := newClaimWiring(claimCtx, claimEntryEnv(claimCtx), buildClaims)
 	if err != nil {
@@ -669,6 +684,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		}
 	}()
 
+	// The relocation pass (stage B Task 10): it says itself what it started.
+	startRelocationPass(agentCtx, claimCtx, claims, reg, svc)
 	go adoptLoop(reg, svc, sd, claims.Writes)
 	go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, claims.Providers.Provision)
 	if logSink != nil {

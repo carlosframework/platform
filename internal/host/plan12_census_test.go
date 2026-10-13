@@ -19,7 +19,7 @@ func plan12Retired(t *testing.T) hostclaim.Observed {
 	o, err = hostclaim.Update(t.Context(), f.claims, o, func(c *hostclaim.Claim) error {
 		c.Holder.Location = "instances/" + o.Host
 		c.Touched = hostclaim.Touched{Complete: true}
-		return hostclaim.BeginDelete("delete", "console", "record", f.now, nil, nil)(c)
+		return hostclaim.BeginDelete("delete", "console", "record", f.now, nil, nil, "")(c)
 	})
 	if err != nil {
 		t.Fatal(err)

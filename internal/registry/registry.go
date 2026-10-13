@@ -1232,7 +1232,7 @@ AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.cla
 
 // HoldStatuses are the row statuses the edge never serves, ticks refuse and
 // no ordinary wake reaches (moves spec §5.2).
-var HoldStatuses = map[string]bool{"moving": true, "landing": true, "restoring": true, "releasing": true}
+var HoldStatuses = map[string]bool{"moving": true, "landing": true, "restoring": true, "releasing": true, "relocating": true}
 
 // IsHold reports whether status is one of HoldStatuses.
 func IsHold(status string) bool { return HoldStatuses[status] }

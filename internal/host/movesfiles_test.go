@@ -149,9 +149,7 @@ func newFilesFixture(t *testing.T) *filesFixture {
 	b.AddBucket("data")
 	x := &filesFixture{t: t, claims: release.NewDirStore(t.TempDir()), bucket: b, data: &recordingReader{VersionedStore: b}, files: casBucketStore{b: b, bucket: "data"}, dir: t.TempDir()}
 	x.f = &movesFiles{Files: x.files, Data: x.data, Bucket: "data", HomeRegion: "ie", Region: "uk", Box: "uk-box", DataDir: x.dir, Proof: ClaimOriginProof{Claims: x.claims, HomeRegion: "ie", Region: "uk"},
-		FilesDir: func(host string) (string, string) {
-			return filepath.Join(x.dir, host), filepath.Join(x.dir, host+".env")
-		}}
+		EnvFile: flatClaimEnvFile(x.dir)}
 	return x
 }
 

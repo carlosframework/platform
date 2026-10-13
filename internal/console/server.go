@@ -502,6 +502,11 @@ type Config struct {
 	// struct. "" is legal — a local CARLOS_DEPLOYMENT_DIR deployment has no
 	// bucket name to draw — and simply draws no bucket node.
 	Bucket string
+	// RegionHA is CARLOS_REGION_HA as strconv.ParseBool reads it (region HA
+	// spec 1 §8 step 2): with it off the console chooses no executor at
+	// create and relocation has no console half. A deployment fact, on
+	// Config for the same reason Bucket is.
+	RegionHA bool
 	// HomeRegion NAMES the deployment's home placement (CONSOLE_HOME_REGION,
 	// e.g. "ie") for consumer pickers (issue #346). It is a NAME, not a
 	// scope: records for the home keep region "" (the unconstrained value

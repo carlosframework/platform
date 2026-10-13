@@ -321,8 +321,9 @@ var errOwnEnvNotRegular = errors.New("activator: the instance env file is not a 
 
 // ownEnvReadLimit caps a flat read of an own env file or its rendered
 // configuration, as instancefs.ReadBeneathLimit caps the nested one: no
-// read under adminTokenMu is unbounded.
-const ownEnvReadLimit = 1 << 20
+// read under adminTokenMu is unbounded. It is instancekey's one cap, the
+// one relocation's reads of the same files use.
+const ownEnvReadLimit = instancekey.EnvReadLimit
 
 // errOwnEnvTooLarge is a flat env file over ownEnvReadLimit.
 var errOwnEnvTooLarge = errors.New("activator: the instance env file is larger than the limit, refused")

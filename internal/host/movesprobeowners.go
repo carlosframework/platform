@@ -441,8 +441,16 @@ func markerKey(h *hostclaim.Holder) string {
 
 // currentMarker is the location's current generation.json version, or nil.
 func (m *movesProbeOwners) currentMarker(ctx context.Context, h *hostclaim.Holder) (*claimMarkerVersion, error) {
+	return currentMarker(ctx, m.Data, m.Bucket, h)
+}
+
+// currentMarker is the location's current generation.json version, or
+// nil when the key has none; a delete marker, or two latest versions, is
+// ErrChanged. The moves probe owners and region HA's relocation inputs
+// share it (8d fix round 1, M3).
+func currentMarker(ctx context.Context, data genselect.Reader, bucket string, h *hostclaim.Holder) (*claimMarkerVersion, error) {
 	key := markerKey(h)
-	versions, err := m.Data.ListVersions(ctx, m.Bucket, key)
+	versions, err := data.ListVersions(ctx, bucket, key)
 	if err != nil {
 		return nil, err
 	}

@@ -353,7 +353,7 @@ func TestProbeIsAColdAdmissionIntoThePreparedGeneration(t *testing.T) {
 // directory and files paths, as the claim assembly binds it: the probe
 // owners' Files is this, not a fake (whole-branch fixes, item 1).
 func (f *poFixture) realC8() *movesFiles {
-	return &movesFiles{Files: casBucketStore{b: f.bucket, bucket: "data"}, Data: f.bucket, Bucket: "data", HomeRegion: "ie", Region: f.owners.Region, Box: f.owners.Box, DataDir: f.dataDir, FilesDir: f.owners.FilesDir,
+	return &movesFiles{Files: casBucketStore{b: f.bucket, bucket: "data"}, Data: f.bucket, Bucket: "data", HomeRegion: "ie", Region: f.owners.Region, Box: f.owners.Box, DataDir: f.dataDir, EnvFile: envFileOf(f.owners.FilesDir),
 		// Plan 15's proof over the fixture's claim store: the admissions the
 		// fixture makes through the real CAS are recorded (both switches
 		// on), and recordOrigins records what a hand-built claim or the

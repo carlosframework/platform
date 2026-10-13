@@ -53,6 +53,17 @@ func openClaimRelocationOwners(ctx context.Context, getenv func(string) string, 
 	if source == nil || getenv == nil || !regionHAEnabled(getenv) {
 		return nil, nil
 	}
+	// N5: region HA's source gets main's own serving launch, markers and
+	// C8 provider, inside the region HA gate, before it opens. Its
+	// Identity is main's serving owners' identity check (carry 5): the
+	// owners' own IdentityProvider.Verify, as claimconstruction.go binds
+	// it before every data-bucket request main's serving owners make.
+	if s, ok := source.(*RelocationSource); ok {
+		serving := out.Serving
+		identity := out.Identity
+		serving.Identity = func(ctx context.Context) error { _, err := identity.Verify(ctx); return err }
+		s.SetServingSources(serving)
+	}
 	owners, refusals, err := source.Open(ctx, store, data, actor)
 	if err != nil {
 		return nil, err

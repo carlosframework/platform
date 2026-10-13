@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -342,4 +344,302 @@ func TestBeginAdmittedMoveIsOneClosure(t *testing.T) {
 			t.Fatalf("%s: refusal changed the claim", name)
 		}
 	}
+}
+
+// J3 (Paul's ruling J3/F5 on amadan #236; the model's
+// fence-converts-committed-landing): a landing whose record committed and
+// whose target is then terminated becomes a failover in the target's
+// region.
+
+const (
+	j3Source    = "ie-box"
+	j3Target    = "uk-box"
+	j3Spare     = "uk-box2"
+	j3SourceEnr = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	j3TargetEnr = "cccccccccccccccccccccccccccccccc"
+	j3SpareEnr  = "dddddddddddddddddddddddddddddddd"
+)
+
+// j3Authority binds every fence to the target's region, uk.
+type j3Authority struct{ region string }
+
+func (a j3Authority) ValidateFence(_ context.Context, f termfence.Record) (FenceBinding, error) {
+	if f.Box != j3Target || f.Enrollment != j3TargetEnr {
+		return FenceBinding{}, ErrFence
+	}
+	region := a.region
+	if region == "" {
+		region = "uk"
+	}
+	return FenceBinding{Region: region, RosterRevision: 11, RosterETag: "roster-uk"}, nil
+}
+
+// j3Guard is the record: committed (moves §7.5) unless refuse says
+// otherwise, read on the calls counted.
+type j3Guard struct {
+	calls    int
+	rejectAt int
+	to       string
+}
+
+func (g *j3Guard) CheckLandingCommitted(_ context.Context, o Observed, id string) (CommittedLanding, error) {
+	g.calls++
+	if id != o.Claim.Op.ID {
+		return CommittedLanding{}, ErrWrongState
+	}
+	if g.rejectAt > 0 && g.calls >= g.rejectAt {
+		return CommittedLanding{}, ErrWrongState // the record is landing or rolling back
+	}
+	to := g.to
+	if to == "" {
+		to = "uk"
+	}
+	src, stg := commitScopes(o.Claim)
+	return CommittedLanding{FromRegion: "ie", ToRegion: to, SourceScope: src, StagingScope: stg}, nil
+}
+
+// j3Landing is a stored admitted landing at phase (probing, probed, or
+// committed: the claim followed the record's commit), its source box
+// holding paths of the stay the move leaves so the commit owes its
+// park-local, plus an unrelated chore of another operation.
+func j3Landing(t *testing.T, phase string) (*c7Store, Observed) {
+	t.Helper()
+	ctx := context.Background()
+	c := probedLanding(t)
+	c.Op.Intent["app_id"], c.Op.Intent["admission_id"] = "app-canonical", moveA
+	c.Op.Intent["source_enrollment"], c.Op.Intent["target_enrollment"] = j3SourceEnr, j3TargetEnr
+	// The probe's cold admission made its generation holder.generation and
+	// the target the writer (claim rev 6.9).
+	c.Holder.WriterBox, c.Holder.Generation = j3Target, moveA
+	c.Inventory = map[string]InventoryEntry{j3Source: {Layout: "flat", Paths: map[string]uint64{"/data/a": 3}}}
+	c.Obligations = []Obligation{{ID: "older", Op: "op_old", Kind: "park-generation", Region: "uk", Generation: "gen-1", Retirement: "r-old", Owner: "region:uk"}}
+	switch phase {
+	case PhaseLandingProbing:
+		c.Op.Phase = PhaseLandingProbing
+	case PhaseLandingCommitted:
+		src, stg := commitScopes(c)
+		if err := KeepWriterSession(moveA, Commit(moveA, "ie", j3Source, "uk", src, stg, counter()))(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &c7Store{Store: release.NewDirStore(t.TempDir())}
+	o, err := Update(ctx, s, Observed{Host: c.Host, Absent: true}, func(n *Claim) error {
+		*n = *c
+		n.Gen = 0
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.puts = 0
+	return s, o
+}
+
+func j3Fence(t *testing.T, s release.Store) FenceRef {
+	t.Helper()
+	f := termfence.Record{V: 1, Box: j3Target, Enrollment: j3TargetEnr, Cloud: boxid.Cloud{Provider: "aws", Account: "123", Region: "eu-west-2", InstanceID: "i-target"},
+		State: "terminated", ObservedAt: "2026-10-10T08:00:00Z", Via: "describe", RequestID: "request", WrittenBy: termfence.WrittenBy{Box: "uk-worker", Enrollment: strings.Repeat("b", 32)}}
+	raw, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	ref := FenceRef{Enrollment: f.Enrollment, Key: "control/box-fences/" + f.Enrollment + ".json", SHA256: hex.EncodeToString(sum[:])}
+	if _, err := s.Put(context.Background(), ref.Key, raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	return ref
+}
+
+func TestJ3CommittedLandingBecomesAFailoverInTheTargetsRegion(t *testing.T) {
+	ctx := context.Background()
+	for _, phase := range []string{PhaseLandingCommitted, PhaseLandingProbed, PhaseLandingProbing} {
+		t.Run("claim at "+phase, func(t *testing.T) {
+			s, before := j3Landing(t, phase)
+			ref := j3Fence(t, s)
+			s.puts = 0
+			// The obligations the claim owes once it follows the commit, as
+			// moves' own commit writes them with the same ids.
+			want := cloneForTest(t, before.Claim)
+			if want.Op.Phase == PhaseLandingProbing {
+				want.Op.Phase = PhaseLandingProbed
+			}
+			if want.Op.Phase == PhaseLandingProbed {
+				src, stg := commitScopes(want)
+				if err := KeepWriterSession(moveA, Commit(moveA, "ie", j3Source, "uk", src, stg, counter()))(want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			guard := &j3Guard{}
+			after, err := ConvertCommittedLanding(ctx, s, before, moveA, j3Target, ref, j3Authority{}, guard, nil, counter())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := after.Claim
+			if s.puts != 1 || c.Gen != before.Claim.Gen+1 || guard.calls != 2 {
+				t.Fatalf("writes=%d gen=%d record reads=%d", s.puts, c.Gen, guard.calls)
+			}
+			// Every cleanup obligation is kept byte for byte: the source's
+			// location park, its park-local, the staging lane's park, and
+			// the unrelated chore.
+			if string(mustJSONAny(t, c.Obligations)) != string(mustJSONAny(t, want.Obligations)) {
+				t.Fatalf("obligations:\n got %s\nwant %s", mustJSONAny(t, c.Obligations), mustJSONAny(t, want.Obligations))
+			}
+			if k := obligationKinds(c); k["park-replica/ie"] != 1 || k["park-replica/uk"] != 1 || k["park-local/"+j3Source] != 1 || k["park-generation/uk"] != 1 {
+				t.Fatalf("the commit's chores: %v", k)
+			}
+			if !reflect.DeepEqual(c.Holder, want.Holder) || !reflect.DeepEqual(c.Touched, before.Claim.Touched) || !reflect.DeepEqual(c.Inventory, before.Claim.Inventory) {
+				t.Fatal("holder, touched or inventory changed")
+			}
+			// A failover in uk with no executor and no target, its source the
+			// dead target, the op id kept.
+			if c.Op.ID != moveA || c.Op.Kind != KindRelocating || c.Op.Phase != PhaseStarting || c.Op.Exec != "none" || len(c.Op.Participants) != 0 || !failover(c.Op) {
+				t.Fatalf("op: %+v", c.Op)
+			}
+			wantIntent := map[string]string{"region": "uk", "source_box": j3Target, "source_enrollment": j3TargetEnr,
+				"move_source_box": j3Source, "move_source_enrollment": j3SourceEnr, "move_to_region": "uk",
+				"app_id": "app-canonical", "admission_id": moveA,
+				"stamp_from": strconv.FormatUint(before.Claim.Holder.Stamp, 10), "generation_from": before.Claim.Holder.Generation}
+			if !reflect.DeepEqual(c.Op.Intent, wantIntent) {
+				t.Fatalf("intent %v", c.Op.Intent)
+			}
+			// The move's journal is kept whole.
+			for k, v := range want.Op.Journal {
+				if c.Op.Journal[k] != v {
+					t.Fatalf("journal %s: %q, was %q", k, c.Op.Journal[k], v)
+				}
+			}
+			if c.Op.Journal["conversion"] != "committed-landing" || c.Op.Journal["conversion_landing_phase"] != phase || c.Op.Journal["move_from_region"] != "ie" ||
+				c.Op.Journal["conversion_claim_etag"] != before.ETag || c.Op.Journal["roster_revision"] != "11" || c.Op.Journal["roster_etag"] != "roster-uk" {
+				t.Fatalf("conversion record: %v", c.Op.Journal)
+			}
+			// The fence is consumed as FenceSource consumes it: lost, the
+			// reference and its observation time, the loss retained.
+			var saved FenceRef
+			if err := json.Unmarshal([]byte(c.Op.Journal["fence."+j3Target]), &saved); err != nil || saved != ref || c.Op.Journal["fence."+j3Target+".observed_at"] != "2026-10-10T08:00:00Z" {
+				t.Fatalf("fence journal: %+v %v", saved, err)
+			}
+			if !slices.Contains(c.Lost, j3Target) || len(c.EvidenceRefs) != 1 || c.EvidenceRefs[0].Box != j3Target || c.EvidenceRefs[0].Role != "source" ||
+				c.EvidenceRefs[0].Kind != KindRelocating || c.EvidenceRefs[0].Fence != ref || !slices.Contains(c.LossRefs, c.EvidenceRefs[0].ID) {
+				t.Fatalf("lost %v evidence %+v loss_refs %v", c.Lost, c.EvidenceRefs, c.LossRefs)
+			}
+			if owner, err := RelocationRecoveryOwner(c); err != nil || owner != "region:uk" {
+				t.Fatalf("owner=%q error=%v", owner, err)
+			}
+			// A stale replay conflicts; a replay of the fresh claim finds no
+			// landing (the sibling conversions' behaviour).
+			if _, err := ConvertCommittedLanding(ctx, s, before, moveA, j3Target, ref, j3Authority{}, &j3Guard{}, nil, counter()); !errors.Is(err, ErrConflict) {
+				t.Fatalf("stale replay: %v", err)
+			}
+			if _, err := ConvertCommittedLanding(ctx, s, after, moveA, j3Target, ref, j3Authority{}, &j3Guard{}, nil, counter()); !errors.Is(err, ErrWrongState) {
+				t.Fatalf("replay over the failover: %v", err)
+			}
+			// It proceeds as an initial failover: the target is named in
+			// starting and acknowledges before any pin.
+			if _, err := Update(ctx, s, after, PinFailover(moveA)); !errors.Is(err, ErrRelocation) {
+				t.Fatalf("pinned before a target was named: %v", err)
+			}
+			o := step(t, s, after, NameTarget(moveA, Target{j3Spare, j3SpareEnr}))
+			if _, err := Update(ctx, s, o, PinFailover(moveA)); !errors.Is(err, ErrRelocation) {
+				t.Fatalf("pinned before the target acknowledged: %v", err)
+			}
+			o = step(t, s, o, AcknowledgeExecution(j3Spare, ExecutionAcknowledgement{Op: moveA, Enrollment: j3SpareEnr, BootID: "boot", ControllerID: "ctl", LeaseETag: "lease", Expires: time.Now().Add(time.Hour)}))
+			o = step(t, s, o, PinFailover(moveA))
+			if o.Claim.Op.Phase != PhasePinning || o.Claim.Op.Exec != "none" || !reflect.DeepEqual(o.Claim.Op.Participants, []string{j3Spare}) {
+				t.Fatalf("after PinFailover: %+v", o.Claim.Op)
+			}
+			if string(mustJSONAny(t, o.Claim.Obligations)) != string(mustJSONAny(t, want.Obligations)) {
+				t.Fatal("the failover's own steps changed an obligation")
+			}
+		})
+	}
+}
+
+func TestJ3ConversionRefusesWithoutWriting(t *testing.T) {
+	for _, tc := range []struct{ name string }{
+		{"record-not-committed"}, {"record-not-committed-claim-committed"}, {"record-rolled-back-during-verify"}, {"record-elsewhere"}, {"claim-before-probing"}, {"not-landing"},
+		{"wrong-op"}, {"wrong-box"}, {"source-box"}, {"fence-region"}, {"stale-fence"}, {"fence-gone"}, {"target-lost"}, {"journal-rebind"},
+		{"exec-elsewhere"}, {"no-guard"}, {"no-ids"}, {"missing-admission"}, {"missing-enrollment"}, {"authority"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			phase := PhaseLandingProbed
+			if tc.name == "record-not-committed-claim-committed" {
+				// The claim says committed; the record does not. The record
+				// is the evidence, so the conversion refuses.
+				phase = PhaseLandingCommitted
+			}
+			s, o := j3Landing(t, phase)
+			ref := j3Fence(t, s)
+			s.puts = 0
+			id, box := moveA, j3Target
+			var guard CommittedLandingGuard = &j3Guard{}
+			var authority FenceAuthority = j3Authority{}
+			newID := counter()
+			switch tc.name {
+			case "record-not-committed", "record-not-committed-claim-committed":
+				guard = &j3Guard{rejectAt: 1} // moves' declared-loss rollback owns the fence
+			case "record-rolled-back-during-verify":
+				guard = &j3Guard{rejectAt: 2}
+			case "record-elsewhere":
+				guard = &j3Guard{to: "us"}
+			case "claim-before-probing":
+				o.Claim.Op.Phase = "restored"
+			case "not-landing":
+				o.Claim.Op.Kind = KindRestoring
+			case "wrong-op":
+				id = moveB
+			case "wrong-box":
+				box = j3Spare
+			case "source-box":
+				box = j3Source
+			case "fence-region":
+				authority = j3Authority{region: "ie"}
+			case "stale-fence":
+				ref.SHA256 = strings.Repeat("0", 64)
+			case "fence-gone":
+				ref.Key = "control/box-fences/" + strings.Repeat("e", 32) + ".json"
+			case "target-lost":
+				o.Claim.Lost = []string{j3Target}
+			case "journal-rebind":
+				o.Claim.Op.Journal["fence."+j3Target] = `{"enrollment":"other"}`
+			case "exec-elsewhere":
+				o.Claim.Op.Exec = j3Source
+			case "no-guard":
+				guard = nil
+			case "no-ids":
+				newID = nil
+			case "missing-admission":
+				delete(o.Claim.Op.Intent, "admission_id")
+			case "missing-enrollment":
+				delete(o.Claim.Op.Intent, "target_enrollment")
+			case "authority":
+				authority = c7Authority{err: ErrFence}
+			}
+			raw := mustJSON(t, o.Claim)
+			_, err := ConvertCommittedLanding(ctx, s, o, id, box, ref, authority, guard, nil, newID)
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			t.Logf("refused: %v", err)
+			if strings.HasPrefix(tc.name, "record-") && tc.name != "record-elsewhere" && !errors.Is(err, ErrWrongState) {
+				t.Fatalf("an uncommitted record: %v", err)
+			}
+			if s.puts != 0 || string(raw) != string(mustJSON(t, o.Claim)) {
+				t.Fatal("refusal wrote or mutated the claim")
+			}
+			if stored, rerr := Read(ctx, s, o.Host); rerr != nil || stored.ETag != o.ETag {
+				t.Fatalf("stored claim moved: %v", rerr)
+			}
+		})
+	}
+}
+
+func mustJSONAny(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

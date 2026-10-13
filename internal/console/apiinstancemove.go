@@ -740,6 +740,8 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 // admitted, with its recorded sentence. The error itself is only logged.
 func moveClaimCASFailed(w http.ResponseWriter, acct *Account, app, host, to string, err error) {
 	switch {
+	case errors.Is(err, hostclaim.ErrRelocationFinishing):
+		jsonError(w, http.StatusConflict, "the instance's last relocation is still finishing. try again in a few minutes")
 	case errors.Is(err, hostclaim.ErrPendingChore):
 		jsonError(w, http.StatusConflict, "the instance has unfinished cleanup in "+to+". wait for it to finish")
 	case errors.Is(err, hostclaim.ErrConflict), errors.Is(err, hostclaim.ErrWrongState):
@@ -1544,7 +1546,7 @@ func (s *Server) readMoveReport(ctx context.Context, key string, into any) (bool
 // roster or a fence cannot be read or trusted: then nothing is concluded.
 func (s *Server) regionHasLiveBox(ctx context.Context, region string) (live, known bool) {
 	snap, err := s.liveEdges(ctx)
-	if err != nil || !snap.complete() {
+	if err != nil || !snap.EvidenceComplete() {
 		log.Printf("console: move detail: the edges snapshot of %s is incomplete (%v)", region, err)
 		return false, false
 	}

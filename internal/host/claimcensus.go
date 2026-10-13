@@ -45,7 +45,25 @@ func claimDataCensus(dataDir string) []string {
 	// census reads neither. The registry is bootstrap's file, shared by
 	// every host, plus SQLite's sidecars once something has opened it.
 	reg := claimCensusRel(dataDir, filepath.Join(dataDir, "registry.db"))
-	return []string{".hostclaims", ".hostexec", "hostguard", hostbox.CensusFile(reg), hostbox.CensusFile(reg + "-wal"), hostbox.CensusFile(reg + "-shm")}
+	// Region HA's relocation journals (N9) verify their own contents, like
+	// the claim's: install and attempt journals, release positions and the
+	// build's scratch, every one keyed by op id under relocate/ and swept
+	// once its operation is over. No installation artifact lives there.
+	// Moves' held-stage relay (N11, until moves ask M-K25 classifies it):
+	// requests and acks are keyed by host, validated field by field by
+	// root against the claim before any effect, and never an installation
+	// artifact. A relocation target whose stage is blocked leaves its
+	// request there (M3).
+	stage := claimCensusRel(dataDir, release.HeldStageDir(dataDir))
+	staged := claimCensusRel(dataDir, release.HeldStagedDir(dataDir))
+	// And its held-stage lock (Task 8c fix round 1, I1): every held
+	// publication, root's relay and the relocation install's own, holds
+	// .moves/held-<host>.lock (withHeldStageLock). Moves removes it when the
+	// stage finishes (M-K25 on #236), but a holder killed mid-stage leaves
+	// it, so the fallback stays, as moves asked: .moves is a shared tree,
+	// not opaque: regular files and directories only, and anything naming
+	// the host being censused still refuses.
+	return []string{".hostclaims", ".hostexec", "hostguard", "relocate", stage, staged, hostbox.CensusTree(movesDirName), hostbox.CensusFile(reg), hostbox.CensusFile(reg + "-wal"), hostbox.CensusFile(reg + "-shm")}
 }
 
 func claimOptCensus(optDir string) []string {

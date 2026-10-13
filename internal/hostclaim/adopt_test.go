@@ -31,7 +31,7 @@ func TestAdoptAndDiscoveryCompletion(t *testing.T) {
 		t.Fatalf("adopt = %+v", c)
 	}
 	// A delete is refused while discovery chores are pending in its write set (CC11).
-	if _, err := Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), []string{"ie", "uk"}, []string{"adi-knitting", "b2"})); !errors.Is(err, ErrPendingChore) {
+	if _, err := Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), []string{"ie", "uk"}, []string{"adi-knitting", "b2"}, "")); !errors.Is(err, ErrPendingChore) {
 		t.Fatalf("delete during discovery = %v", err)
 	}
 	for _, ob := range c.Obligations {
@@ -45,7 +45,7 @@ func TestAdoptAndDiscoveryCompletion(t *testing.T) {
 	if _, err := Update(ctx, s, o, Adopt(nh, "adi-knitting", nil, nil, "op_adopt2", counter())); !errors.Is(err, ErrWrongState) {
 		t.Fatalf("re-adopt = %v", err)
 	}
-	o, err = Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), []string{"ie", "uk"}, []string{"adi-knitting", "b2"}))
+	o, err = Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), []string{"ie", "uk"}, []string{"adi-knitting", "b2"}, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestAdoptWithoutDiscoveryTargets(t *testing.T) {
 	if !reflect.DeepEqual(o.Claim.Touched, want) || len(o.Claim.Obligations) != 0 {
 		t.Fatalf("adopt without discovery targets = %+v", o.Claim)
 	}
-	o, err = Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), nil, nil))
+	o, err = Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), nil, nil, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

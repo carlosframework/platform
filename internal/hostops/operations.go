@@ -15,6 +15,14 @@ import (
 // These callbacks are authority providers, not optional best-effort hints.
 // Production construction waits for the decisions named in this plan.
 type Authority interface {
+	// SelectExecutor chooses the new host's executor once, before the
+	// create CAS (claim P5-D2, region HA §5.2). For a non-production
+	// authority, selected false means no choice at create: Attempt runs
+	// today's BeginCreate and Executor names the box at completion.
+	// Production is ExecutorChooser.Choose behind CARLOS_REGION_HA,
+	// consulted inside StartCreate's own selection; with it off, claim
+	// Plan 5's selectExecutor chooses as before.
+	SelectExecutor(context.Context, hostclaim.Observed, Record) (sel hostclaim.ExecutorSelection, selected bool, err error)
 	Create(context.Context, hostclaim.Observed, Record, string) error
 	Executor(context.Context, hostclaim.Observed, Record) (string, error)
 	StartDelete(context.Context, hostclaim.Observed, Record) error
@@ -50,21 +58,36 @@ func (c Controller) Attempt(ctx context.Context, before hostclaim.Observed, r Re
 	if before.Host != r.Holder.Host || r.Holder.CreatedAt.IsZero() || id == "" {
 		return hostclaim.Observed{}, ErrIdentity
 	}
+	// With region HA on, the executor is selected once, before the CAS,
+	// and recorded in it; off, the create is today's. The production
+	// authority makes that one selection inside StartCreate.
+	production, isProduction := c.Authority.(productionCreateAuthority)
+	var sel hostclaim.ExecutorSelection
+	var selected bool
+	if !isProduction {
+		var err error
+		if sel, selected, err = c.Authority.SelectExecutor(ctx, before, r); err != nil {
+			return hostclaim.Observed{}, err
+		}
+	}
 	// Last pre-CAS read of registration, open admission and purge reservation.
 	if err := c.Authority.Create(ctx, before, r, id); err != nil {
 		return hostclaim.Observed{}, err
 	}
 	var obs hostclaim.Observed
 	var err error
-	if production, ok := c.Authority.(productionCreateAuthority); ok {
+	switch {
+	case isProduction:
 		obs, err = production.StartCreate(ctx, before, r, id, by)
-	} else {
+	case selected:
+		obs, err = hostclaim.Update(ctx, c.Store, before, hostclaim.BeginCreateOn(r.Holder, r.Body, id, by, c.Now(), sel))
+	default:
 		obs, err = hostclaim.Update(ctx, c.Store, before, hostclaim.BeginCreate(r.Holder, r.Body, id, by, c.Now()))
 	}
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}
-	if production, ok := c.Authority.(productionCreateAuthority); ok {
+	if isProduction {
 		if err := production.RecordEffects(ctx, obs, r); err != nil {
 			return obs, err
 		}
@@ -255,7 +278,7 @@ func (c Controller) BeginRetire(ctx context.Context, key, by, expectedInc string
 	}); ok {
 		return production.StartDeleteClaim(ctx, obs, r, by)
 	}
-	return hostclaim.Update(ctx, c.Store, obs, hostclaim.BeginDelete(c.NewID(), by, r.ETag, c.Now(), regions, boxes))
+	return hostclaim.Update(ctx, c.Store, obs, hostclaim.BeginDelete(c.NewID(), by, r.ETag, c.Now(), regions, boxes, ""))
 }
 
 func (c Controller) Retire(ctx context.Context, host, id string) error {

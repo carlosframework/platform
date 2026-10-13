@@ -23,6 +23,9 @@ func (a BackfillAuthority) Adoption(ctx context.Context, r Record) (string, stri
 }
 func (a BackfillAuthority) ClaimBackfill() *Backfill { return a.p.Backfill }
 
+func (a BackfillAuthority) SelectExecutor(context.Context, hostclaim.Observed, Record) (hostclaim.ExecutorSelection, bool, error) {
+	return hostclaim.ExecutorSelection{}, false, nil // the backfill grants no create (Create refuses)
+}
 func (a BackfillAuthority) Create(context.Context, hostclaim.Observed, Record, string) error {
 	return ErrContract
 }

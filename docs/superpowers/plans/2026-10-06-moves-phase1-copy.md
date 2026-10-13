@@ -438,3 +438,11 @@ Task 6's two rows are the prepared files manifest's refusal (C8, ruling Q3). `lo
 |---|---|---|---|
 | MV-N454 | internal/provision/provision.go | the destination already holds a files manifest this move did not write | pending |
 | MV-N456 | internal/provision/provision.go | the source already holds a files manifest the return did not write | pending |
+
+## Region HA completion barrier
+
+Paul's copy review of 2026-10-12 (region HA stage B, final review minor 9). The move door now refuses with its own sentence when the instance's last relocation has completed but its box has not yet discharged it (`hostclaim.ErrRelocationFinishing`, which wraps `ErrPendingChore`). MV-N30 is unchanged and still covers every other pending chore. The row was first numbered MV-N450; moves reserved MV-N450 to MV-N499 for its post-Plan 12 rows, so it is MV-N500, the first number past that range (same text, same approval).
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N500 | internal/console/apiinstancemove.go | the instance's last relocation is still finishing. try again in a few minutes | approved |

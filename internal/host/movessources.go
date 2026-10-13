@@ -297,7 +297,7 @@ func pinFilesLiveSet(ctx context.Context, data genselect.Reader, bucket, locatio
 			continue
 		}
 		seen[gen] = true
-		prefix := location + "/files/g-" + gen + "/"
+		prefix := movesFilesPrefix(location, gen)
 		key := hostfiles.ManifestKey(prefix)
 		var current *lease.ObjectVersion
 		for i := range listing {

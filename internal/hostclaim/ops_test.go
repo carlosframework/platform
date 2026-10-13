@@ -20,14 +20,14 @@ func TestRequireOpRefusesStale(t *testing.T) {
 
 func TestStartGuard(t *testing.T) {
 	h := &Holder{Incarnation: "i"}
-	if err := StartGuard(&Claim{Holder: h, Op: Op{Kind: KindDeleting, ID: "x"}}, nil, nil); !errors.Is(err, ErrWrongState) {
+	if err := StartGuard(&Claim{Holder: h, Op: Op{Kind: KindDeleting, ID: "x"}}, nil, nil, ""); !errors.Is(err, ErrWrongState) {
 		t.Fatalf("start over a running op = %v", err)
 	}
 	busy := &Claim{Holder: h, Op: Op{Kind: KindServing}, Obligations: []Obligation{{Kind: "park-replica", Region: "uk"}}}
-	if err := StartGuard(busy, []string{"uk"}, nil); !errors.Is(err, ErrPendingChore) {
+	if err := StartGuard(busy, []string{"uk"}, nil, ""); !errors.Is(err, ErrPendingChore) {
 		t.Fatalf("start over a pending chore = %v", err)
 	}
-	if err := StartGuard(busy, []string{"ie"}, nil); err != nil {
+	if err := StartGuard(busy, []string{"ie"}, nil, ""); err != nil {
 		t.Fatalf("start elsewhere = %v", err)
 	}
 }
@@ -45,7 +45,7 @@ func TestStartGuardLocalBox(t *testing.T) {
 		{name: "no boxes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := StartGuard(busy, nil, tc.boxes); !errors.Is(err, tc.want) {
+			if err := StartGuard(busy, nil, tc.boxes, ""); !errors.Is(err, tc.want) {
 				t.Fatalf("start with boxes %v = %v, want %v", tc.boxes, err, tc.want)
 			}
 		})

@@ -51,12 +51,22 @@ func (h ClaimRootHTTP) serveColdHandover(w http.ResponseWriter, r *http.Request,
 	w.WriteHeader(http.StatusNoContent)
 }
 func coldAdmissionHook(guard hostguard.Guard, identity hostbox.IdentityProvider, socket string) func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
+	return coldHandoverWith(identity, socket, func(ctx context.Context, prior hostclaim.Observed) (hostguard.FenceReceipt, error) {
+		old := prior.Claim.Holder
+		return guard.CompletedColdPredecessor(ctx, prior.Host, hostguard.Captured{Incarnation: old.Incarnation, Stamp: old.Stamp}, old.Session, prior.Claim.Op.ID, prior.Claim.Op.Phase)
+	})
+}
+
+// coldHandoverWith is coldAdmissionHook with the predecessor's completed
+// receipt found by find (extracted unchanged; region HA N6): root's
+// ColdHandover.Run validates the exact prior receipt and the successor.
+func coldHandoverWith(identity hostbox.IdentityProvider, socket string, find func(context.Context, hostclaim.Observed) (hostguard.FenceReceipt, error)) func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
 	return func(ctx context.Context, prior, admitted hostclaim.Observed) error {
 		if prior.Claim == nil || prior.Claim.Holder == nil || admitted.Claim == nil || admitted.Claim.Holder == nil || prior.Host != admitted.Host {
 			return hostbox.ErrChanged
 		}
-		old, next := prior.Claim.Holder, admitted.Claim.Holder
-		receipt, err := guard.CompletedColdPredecessor(ctx, prior.Host, hostguard.Captured{Incarnation: old.Incarnation, Stamp: old.Stamp}, old.Session, prior.Claim.Op.ID, prior.Claim.Op.Phase)
+		next := admitted.Claim.Holder
+		receipt, err := find(ctx, prior)
 		if err != nil {
 			return err
 		}

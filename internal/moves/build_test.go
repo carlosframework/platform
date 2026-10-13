@@ -347,6 +347,13 @@ func TestGenerationPrefixAndKeys(t *testing.T) {
 	if got := GenerationPrefix("instances/h/inc2", "op1"); got != "instances/h/inc2/g-op1/" {
 		t.Fatalf("GenerationPrefix with an incarnation = %q", got)
 	}
+	// The files twin (spec §7.6, merge round 6): every reader and writer of
+	// a generation's files names them by this rule.
+	for _, loc := range []string{"instances/h/inc2", "instances/h/inc2/"} {
+		if got := GenerationFilesPrefix(loc, "op1"); got != "instances/h/inc2/files/g-op1/" || !strings.HasPrefix(got, FilesGenerationBase(loc)) {
+			t.Fatalf("GenerationFilesPrefix(%q) = %q", loc, got)
+		}
+	}
 	p := "instances/h/g-op1/"
 	if got := SnapshotKey(p, 7); got != p+"0009/0000000000000001-0000000000000007.ltx" {
 		t.Fatalf("SnapshotKey = %q", got)

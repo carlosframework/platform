@@ -401,3 +401,26 @@ func TestNewFromCopyContinuesTheSequenceCreateOnly(t *testing.T) {
 		t.Fatalf("foreign origin: %v", err)
 	}
 }
+
+// The prepared builder and OpenAt hold the same path cap as Publisher:
+// a prepared manifest cannot stage a path no reader accepts, and OpenAt
+// refuses to continue a manifest that holds one (as Open does).
+func TestPreparedAndOpenAtHoldThePathCap(t *testing.T) {
+	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
+	long := strings.Repeat("d/", MaxPathBytes/2+1) + "f"
+	p := prepared(t, s, pfx)
+	if err := p.Stage(ctx, long, []byte("x"), 0o644); !errors.Is(err, ErrTooDeep) {
+		t.Fatalf("Stage past the cap: %v; want ErrTooDeep", err)
+	}
+	if err := p.StageSkipped(long, "too large"); !errors.Is(err, ErrTooDeep) {
+		t.Fatalf("StageSkipped past the cap: %v; want ErrTooDeep", err)
+	}
+	m := Manifest{V: ManifestVersion, Seq: 1, Entries: map[string]Entry{long: {Seq: 1}}, Platform: map[string]Entry{}}
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenAt(s, pfx, body, "etag"); !errors.Is(err, ErrTooDeep) {
+		t.Fatalf("OpenAt over a manifest past the cap: %v; want ErrTooDeep", err)
+	}
+}

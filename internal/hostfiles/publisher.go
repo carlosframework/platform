@@ -47,7 +47,26 @@ func Open(ctx context.Context, s release.Store, prefix string) (*Publisher, erro
 	if err != nil {
 		return nil, err
 	}
+	// A manifest written before the path cap may hold a path past it. No
+	// reader accepts it (checkManifest), and no Commit could ever write it
+	// again, so it is refused here, terminally, rather than continued into
+	// a publisher whose every commit fails. An operator replaces it.
+	if err := manifestWithinCap(m); err != nil {
+		return nil, fmt.Errorf("hostfiles: open %s: the manifest cannot be continued, an operator must replace it: %w", prefix, err)
+	}
 	return &Publisher{s: s, prefix: prefix, man: m, etag: etag, next: m.Seq}, nil
+}
+
+// manifestWithinCap holds every entry path of m to withinTreeCap, the cap
+// the readers apply: Open refuses to continue a manifest that fails it,
+// and Commit refuses to write one.
+func manifestWithinCap(m Manifest) error {
+	for path := range m.Entries {
+		if err := withinTreeCap(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // OpenAt is a publisher over the manifest bytes a caller already read and
@@ -69,6 +88,11 @@ func OpenAt(s release.Store, prefix string, body []byte, etag string) (*Publishe
 	m, err := decode(prefix, body)
 	if err != nil {
 		return nil, err
+	}
+	// The same terminal refusal as Open's: a manifest past the path cap
+	// cannot be continued.
+	if err := manifestWithinCap(m); err != nil {
+		return nil, fmt.Errorf("hostfiles: open %s: the manifest cannot be continued, an operator must replace it: %w", prefix, err)
 	}
 	return &Publisher{s: s, prefix: prefix, man: m, etag: etag, next: m.Seq}, nil
 }
@@ -102,6 +126,9 @@ func (p *Publisher) Stage(ctx context.Context, path string, body []byte, mode ui
 	if err != nil {
 		return err
 	}
+	if err := withinTreeCap(clean); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if cur, ok := p.man.Entries[clean]; ok && !cur.Deleted && cur.Skipped == "" &&
@@ -122,6 +149,9 @@ func (p *Publisher) StageSkipped(path, why string) error {
 	if err != nil {
 		return err
 	}
+	if err := withinTreeCap(clean); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if cur, ok := p.man.Entries[clean]; ok && cur.Skipped == why {
@@ -137,6 +167,9 @@ func (p *Publisher) StageSkipped(path, why string) error {
 func (p *Publisher) StageDelete(path string) error {
 	clean, err := CleanPath(path)
 	if err != nil {
+		return err
+	}
+	if err := withinTreeCap(clean); err != nil {
 		return err
 	}
 	p.mu.Lock()
@@ -178,6 +211,12 @@ func (p *Publisher) Commit(ctx context.Context) (int64, error) {
 	defer p.mu.Unlock()
 	if !p.dirty {
 		return p.man.Seq, nil
+	}
+	// The readers refuse a manifest with a path past the cap
+	// (checkManifest), so none is written: Open refuses to continue one and
+	// Stage refuses to add one; this is the last line before the store.
+	if err := manifestWithinCap(p.man); err != nil {
+		return 0, err
 	}
 	out := p.man
 	out.Seq = p.next

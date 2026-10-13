@@ -74,6 +74,9 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 	}
 	a := &hostops.ProductionAuthority{HomeRegion: s.cfg.dbClaimHomeRegion(), Store: data, Control: control, Directory: d, Now: time.Now, ConsoleID: s.cfg.HostConsoleID, Enrollment: self.Enrollment, Namespace: self.Namespaces[0], Signer: release.RootSigner(s.cfg.Key)}
 	a.Backfill = &hostops.Backfill{Store: data, Directory: d}
+	// Region HA §5.2 (L8): create's executor from the chooser, only with
+	// Config.RegionHA on; nil keeps today's create path.
+	a.Executors = s.executorChooser(d)
 	a.Evidence = hostactors.ExactEvidence{PublicKey: s.cfg.ReleasePub, Store: data, Boxes: d.PrivateBoxReport, Self: s.localHostReport}
 	c := hostops.Controller{Store: data, Control: control, Authority: a, Now: time.Now, NewID: claimOperationID}
 	owner := hostops.RegistrationOwner{Console: s.cfg.HostConsoleID, Enrollment: self.Enrollment, Controller: claimOperationID()}

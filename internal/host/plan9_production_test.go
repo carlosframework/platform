@@ -121,7 +121,7 @@ func TestPlan9ParticipationCleanupDoesNotWaitForItsOpeningSlot(t *testing.T) {
 	p := &productionClaimLocal{assembly: &controller.assembly, slots: map[string]*claimParticipation{recoveryHost: pending}}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if err := p.cleanup(ctx, o); err != nil {
+	if err := p.cleanup(ctx, o, execlease.Binding{}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -169,7 +169,7 @@ func TestPlan9ParticipationCleanupSurvivesRosterWithdrawal(t *testing.T) {
 	controller.assembly.Identity = hostbox.IdentityProvider{}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if err := p.cleanup(ctx, o); err != nil {
+	if err := p.cleanup(ctx, o, execlease.Binding{}); err != nil {
 		t.Fatalf("withdrawal prevented cleanup: %v", err)
 	}
 	if len(f.receipts()) != 1 {

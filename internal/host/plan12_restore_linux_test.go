@@ -182,13 +182,13 @@ func TestPlan12RecoveryRestoreSourceDatabase(t *testing.T) {
 					t.Fatal(e)
 				}
 			}
-			wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil)
+			wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil, nil)
 			if name == "concurrent-update" {
 				h.afterRecoveryRows = func() error {
 					_, err := hostclaim.Update(t.Context(), f.claims, f.read(), func(c *hostclaim.Claim) error { c.Op.Journal["concurrent"] = "acknowledged"; return nil })
 					return err
 				}
-				wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil)
+				wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil, nil)
 			}
 			if name == "intent-crash" {
 				prepare := c.wake.recoveryIntent
@@ -212,14 +212,14 @@ func TestPlan12RecoveryRestoreSourceDatabase(t *testing.T) {
 			}
 			if name == "prejournal-failure" {
 				h.Registry = nil
-				wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil)
+				wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil, nil)
 			}
 			if err := c.wake.stopPredecessor(t.Context(), o); err != nil {
 				t.Fatal(err)
 			}
 			if name == "evidence-read-failure" {
 				h.Evidence = &plan12FailEvidence{Store: f.claims, fail: true}
-				wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil)
+				wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil, nil)
 			}
 			live, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -268,7 +268,7 @@ func TestPlan12RecoveryRestoreSourceDatabase(t *testing.T) {
 				c.assembly.Guard = f.guard
 				c.assembly.bindClaimWakeStop()
 				h.afterRecoveryRows = nil
-				wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil)
+				wireClaimAdmission(c.wake, "box-1", c.wake.AfterAdmission, h, nil, nil)
 				if e := c.wake.stopPredecessor(t.Context(), first); e != nil {
 					t.Fatal("retry chose predecessor stop before handover", e)
 				}

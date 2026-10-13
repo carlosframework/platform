@@ -29,7 +29,7 @@ func (p *productionClaimLocal) clearUntracked(ctx context.Context, actor hostbox
 		return execlease.ErrState
 	}
 	if o.Claim != nil && o.Claim.Holder != nil && state.Incarnation == o.Claim.Holder.Incarnation {
-		if err := p.cleanup(ctx, o); err != nil {
+		if err := p.cleanup(ctx, o, state.Binding); err != nil {
 			return err
 		}
 		return execlease.ClearStale(ctx, cfg)

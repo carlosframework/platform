@@ -32,7 +32,7 @@ func TestPlan9PreviousAgentRetiredParticipation(t *testing.T) {
 			if mode == "launch" {
 				f.controller("boot-old", "controller-old", 901, "101").admit(t, f)
 			}
-			o, err := hostclaim.Update(ctx, f.claims, f.read(), hostclaim.BeginDelete("delete", "console", "record-etag", f.now, nil, nil))
+			o, err := hostclaim.Update(ctx, f.claims, f.read(), hostclaim.BeginDelete("delete", "console", "record-etag", f.now, nil, nil, ""))
 			if err != nil {
 				t.Fatal(err)
 			}

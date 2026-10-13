@@ -74,7 +74,7 @@ func TestSelectedWorkRejectsChangesAndNeverRecaptures(t *testing.T) {
 			}
 			switch mode {
 			case "phase":
-				_, err = hostclaim.Update(ctx, store, obs, hostclaim.BeginDelete("delete", "test", "etag", time.Unix(1, 0), []string{"ie"}, []string{"box"}))
+				_, err = hostclaim.Update(ctx, store, obs, hostclaim.BeginDelete("delete", "test", "etag", time.Unix(1, 0), []string{"ie"}, []string{"box"}, ""))
 			case "executor":
 				_, err = hostclaim.Update(ctx, store, obs, func(c *hostclaim.Claim) error { c.Op.Exec = "other"; c.Op.Participants = []string{"other"}; return nil })
 			case "round-trip":
@@ -112,6 +112,41 @@ func TestSelectedWorkNeedsLocalRecordAndProviders(t *testing.T) {
 	}
 	if _, err := source.Select(context.Background(), "shop.example", "env"); !errors.Is(err, hostguard.ErrNoRecord) {
 		t.Fatal(err)
+	}
+}
+
+// Every execution action waits out quiet_after[region], a relocation
+// target's probe spawn among them (§5.8: like a push).
+func TestSelectedWorkExecutionWaitsOutTheQuietWindow(t *testing.T) {
+	source, store, obs := workFixture(t)
+	source.Policy = func(context.Context, *hostclaim.Claim, Selection, hostwrite.Identity) error { return nil }
+	ctx := context.Background()
+	quiet := time.Unix(200, 0)
+	if _, err := hostclaim.Update(ctx, store, obs, func(c *hostclaim.Claim) error {
+		c.QuietAfter = map[string]time.Time{"ie": quiet}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run := func(now time.Time, action string) error {
+		at := source
+		at.Now = func() time.Time { return now }
+		work, err := at.Select(ctx, "shop.example", action)
+		if err != nil {
+			return err
+		}
+		return work.With(ctx, hostwrite.Identity{}, func() error { return nil })
+	}
+	for _, action := range []string{"probe", "spawn", "install", "restore", "seed", "writer"} {
+		if err := run(quiet, action); !errors.Is(err, ErrChanged) {
+			t.Fatalf("%s inside the quiet window: %v", action, err)
+		}
+		if err := run(quiet.Add(time.Second), action); err != nil {
+			t.Fatalf("%s after the quiet window: %v", action, err)
+		}
+	}
+	if err := run(quiet, "config"); err != nil {
+		t.Fatalf("a non-execution action waited: %v", err)
 	}
 }
 

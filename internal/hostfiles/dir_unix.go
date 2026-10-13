@@ -13,6 +13,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// restoreDirFlags is how Restore opens a directory it is about to sync:
+// read-only, a directory only, never through a link at the last
+// component, and never waiting on a FIFO.
+const restoreDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NONBLOCK | unix.O_NOFOLLOW
+
 // dirHandle is a directory held open by descriptor. Everything beneath it
 // is reached one path component at a time with openat and O_NOFOLLOW, so
 // no symlink is ever followed, inside the tree or out of it, and a
@@ -29,6 +34,22 @@ func openTree(path string) (*dirHandle, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return &dirHandle{os.NewFile(uintptr(fd), path)}, nil
+}
+
+// handleOf wraps a directory the caller opened, and keeps, as the root of
+// a walk: SyncDirAt never closes it. Anything but a directory is refused.
+func handleOf(f *os.File) (*dirHandle, error) {
+	if f == nil {
+		return nil, errors.New("hostfiles: sync of a nil directory")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, &os.PathError{Op: "sync", Path: f.Name(), Err: unix.ENOTDIR}
+	}
+	return &dirHandle{f}, nil
 }
 
 func (d *dirHandle) Close() error { return d.f.Close() }

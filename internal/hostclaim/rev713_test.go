@@ -368,7 +368,7 @@ func TestAdoptLostTargetReturnDeclaresLegacySource(t *testing.T) {
 		t.Fatalf("legacy cut = %+v", cut)
 	}
 	o = updateGenerationTest(t, ctx, s, o, func(c *Claim) error {
-		if err := StartGuard(c, []string{"ie", "uk"}, []string{"boxS", "boxT"}); err != nil {
+		if err := StartGuard(c, []string{"ie", "uk"}, []string{"boxS", "boxT"}, ""); err != nil {
 			return err
 		}
 		c.Op = Op{Kind: KindMoving, ID: "move", Phase: "cut", Exec: "boxS", Participants: []string{"boxS", "boxT"}, Journal: map[string]string{"src_covered": "false"}}

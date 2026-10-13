@@ -26,7 +26,7 @@ func TestPlan11Fix1RelocationAdmissionHooks(t *testing.T) {
 				calls = append(calls, "relocation-after")
 				return nil
 			}}
-			wireClaimAdmission(w, "target", local, claimCrossBoxHandover{}, &reloc)
+			wireClaimAdmission(w, "target", local, claimCrossBoxHandover{}, &reloc, nil)
 			o := plan11Relocating("probing")
 			o.Claim.Op.Exec = "target"
 			o.Claim.Holder.WriterBox = writer
@@ -117,7 +117,7 @@ func TestPlan11Fix1RelocationComposedAdmission(t *testing.T) {
 	wireClaimAdmission(c.wake, "box-1", func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
 		t.Fatal("remote predecessor reached local handover")
 		return nil
-	}, claimCrossBoxHandover{}, &owners)
+	}, claimCrossBoxHandover{}, &owners, nil)
 	prior := f.read()
 	if err := c.wake.stopPredecessor(t.Context(), prior); !errors.Is(err, refusal) {
 		t.Fatalf("release refusal lost: %v", err)

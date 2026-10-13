@@ -92,6 +92,32 @@ func BeginCreate(nh NewHolder, recordBody []byte, opID, by string, now time.Time
 	}
 }
 
+// ExecutorSelection is the box create selects once, with
+// boxchoice.Choose over the eligible set (claim P5-D2, region HA §5.2,
+// H12), and its roster enrollment.
+type ExecutorSelection struct {
+	Box, Enrollment string
+}
+
+// BeginCreateOn is BeginCreate recording the selected executor in the
+// create intent, in the same step 2 CAS, before any effect (claim §5.1,
+// P5-D6 `selected_executor`, `executor_enrollment`). CompleteCreate then
+// sets op.exec to exactly that box; recovery never substitutes another.
+func BeginCreateOn(nh NewHolder, recordBody []byte, opID, by string, now time.Time, sel ExecutorSelection) func(*Claim) error {
+	begin := BeginCreate(nh, recordBody, opID, by, now)
+	return func(c *Claim) error {
+		if !validBoxReference(sel.Box) || sel.Box == "none" || sel.Enrollment == "" {
+			return fmt.Errorf("%w: create needs a selected executor", ErrMalformed)
+		}
+		if err := begin(c); err != nil {
+			return err
+		}
+		c.Op.Intent["selected_executor"] = sel.Box
+		c.Op.Intent["executor_enrollment"] = sel.Enrollment
+		return nil
+	}
+}
+
 func CompleteCreate(opID, execBox string) func(*Claim) error {
 	return func(c *Claim) error {
 		if err := RequireOp(opID)(c); err != nil {

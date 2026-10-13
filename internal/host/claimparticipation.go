@@ -42,6 +42,33 @@ type productionClaimLocal struct {
 	loopCancel   context.CancelFunc
 	loopDone     chan struct{}
 	stopIdentity *claimStopLocal
+	// lockRoot is a test seam (region HA N12). Set, the participation's
+	// hostguard and hostexec locks live under it and its controllers skip
+	// the update-floor check (their UpdateGuardDir is empty; main's floor
+	// tests cover it). Empty is production: /run/carlos's locks and the
+	// floor under OptDir.
+	lockRoot string
+}
+
+// lockDir is the named lock directory under lockRoot, or "" (the
+// package's default) when lockRoot is unset.
+func (p *productionClaimLocal) lockDir(name string) string {
+	if p.lockRoot == "" {
+		return ""
+	}
+	return filepath.Join(p.lockRoot, name)
+}
+
+// updateFloor is the controller's update-floor guard directory and
+// journal: production's under OptDir, none under the N12 test seam. No
+// production constructor sets lockRoot (OpenClaimOwners builds the owner
+// without it; only tests assign it), so the floor is never bypassed in
+// production.
+func (p *productionClaimLocal) updateFloor() (string, string) {
+	if p.lockRoot != "" {
+		return "", ""
+	}
+	return filepath.Join(p.Resources.OptDir, "system", "guard"), filepath.Join(p.Resources.OptDir, "system", "router", "journal.json")
 }
 
 func (p *productionClaimLocal) bind(ctx context.Context, a *ClaimAssembly) error {
@@ -106,7 +133,7 @@ func (p *productionClaimLocal) prepareWith(ctx context.Context, actor hostbox.Ac
 			if err != nil {
 				return err
 			}
-			return p.clearUntracked(ctx, actor, o, state, execlease.Config{Binding: state.Binding, Guard: hostguard.Guard{DataDir: p.Resources.DataDir, Claims: hostguard.StoreReader{Store: p.Store}}})
+			return p.clearUntracked(ctx, actor, o, state, execlease.Config{Binding: state.Binding, Guard: hostguard.Guard{DataDir: p.Resources.DataDir, LockDir: p.lockDir("hostguard"), Claims: hostguard.StoreReader{Store: p.Store}}, LockDir: p.lockDir("hostexec")})
 		}
 		select {
 		case <-old.Ready:
@@ -124,7 +151,7 @@ func (p *productionClaimLocal) prepareWith(ctx context.Context, actor hostbox.Ac
 		// A previous failed cleanup remains denial until this fresh positive
 		// proof succeeds. Its historical error must not veto CC9 forever.
 		if !old.CleanupSucceeded {
-			if err = p.cleanup(ctx, old.Captured); err != nil {
+			if err = p.cleanup(ctx, old.Captured, old.Config.Binding); err != nil {
 				return err
 			}
 		}
@@ -179,9 +206,10 @@ func (p *productionClaimLocal) prepareWith(ctx context.Context, actor hostbox.Ac
 	p.slots[o.Host] = slot
 	p.mu.Unlock()
 	binding := execlease.Binding{Box: actor.Box, Enrollment: actor.Enrollment, Host: o.Host, Incarnation: c.Holder.Incarnation, Op: c.Op.ID, BootID: strings.TrimSpace(string(boot))}
-	slot.Config = execlease.Config{Binding: binding, Store: p.Store, Guard: hostguard.Guard{DataDir: p.Resources.DataDir, Claims: hostguard.StoreReader{Store: p.Store}}, Directory: p.Directory, Clock: execlease.SystemClock{}, UpdateGuardDir: filepath.Join(p.Resources.OptDir, "system", "guard"), UpdateJournal: filepath.Join(p.Resources.OptDir, "system", "router", "journal.json"),
+	floor, journal := p.updateFloor()
+	slot.Config = execlease.Config{Binding: binding, Store: p.Store, Guard: hostguard.Guard{DataDir: p.Resources.DataDir, LockDir: p.lockDir("hostguard"), Claims: hostguard.StoreReader{Store: p.Store}}, Directory: p.Directory, Clock: execlease.SystemClock{}, UpdateGuardDir: floor, UpdateJournal: journal, LockDir: p.lockDir("hostexec"),
 		CloseAdmission: func() { p.cancelWork(o.Host) }, CancelWork: func() { p.cancelWork(o.Host) }, Cleanup: func(ctx context.Context) error {
-			err := p.cleanup(ctx, o)
+			err := p.cleanup(ctx, o, binding)
 			slot.CleanupSucceeded = err == nil
 			return err
 		}}
@@ -204,7 +232,7 @@ func (p *productionClaimLocal) cancelWork(host string) {
 		}
 	}
 }
-func (p *productionClaimLocal) cleanup(ctx context.Context, o hostclaim.Observed) error {
+func (p *productionClaimLocal) cleanup(ctx context.Context, o hostclaim.Observed, binding execlease.Binding) error {
 	p.mu.Lock()
 	a := p.assembly
 	local := p.stopIdentity
@@ -219,6 +247,14 @@ func (p *productionClaimLocal) cleanup(ctx context.Context, o hostclaim.Observed
 		return hostwrite.ErrUnavailable
 	}
 	p.cancelWork(o.Host)
+	// Claim ask C10 (region HA rulings 56, 66): a relocation that completed
+	// on this box is discharged by the persisted participation binding and
+	// its exact completed probe evidence, before any ordinary cleanup, so
+	// no serving-shaped stop ever replaces the probe's fence. The captured
+	// observation is not consulted: after a restart it is the current one.
+	if done, err := a.completedRelocationDischarge(ctx, binding); done || err != nil {
+		return err
+	}
 	// Cleanup uses the journal and producer set directly. It must never call
 	// WorkSource.Select: Open is still waiting for this cleanup to finish.
 	has, err := a.Launches.HasHost(ctx, o.Host)

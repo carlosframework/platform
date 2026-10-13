@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -81,6 +82,87 @@ func SelfCheck(dir string) error {
 // refused by the fstat check unless it is S_IFREG, so nothing non-regular
 // can be read or written through this function at all.
 func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error) {
+	return openBeneathAs(dir, name, flag, perm, unix.S_IFREG)
+}
+
+// OpenDirBeneath opens name under dir as a directory, read-only, exactly as
+// OpenBeneath opens a file: openat2 with no symlink at any component of dir
+// or name, O_NONBLOCK, and then fstat, which accepts only a directory. A
+// name of "." is dir itself. The descriptor is the directory that was
+// vetted: a caller that works from it (an *at call, or OpenRootBeneath)
+// never resolves the path again, so a link swapped in after the open is
+// never followed.
+func OpenDirBeneath(dir, name string) (*os.File, error) {
+	return openBeneathAs(dir, name, os.O_RDONLY|unix.O_DIRECTORY, 0, unix.S_IFDIR)
+}
+
+// OpenRootBeneath is OpenDirBeneath as an *os.Root, for code built on
+// os.Root (hostfiles.RestoreRoot). os.OpenRoot takes only a path and opens
+// it without O_NONBLOCK, so it would follow a link at the name and block
+// on a FIFO there. This opens the directory with OpenDirBeneath and hands
+// os.OpenRoot that descriptor's /proc/self/fd entry, a magic link the
+// kernel resolves to the very directory the descriptor holds: no
+// component is resolved twice. Without /proc it is an error, never a
+// fallback to the path.
+func OpenRootBeneath(dir, name string) (*os.Root, error) {
+	f, err := OpenDirBeneath(dir, name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	betweenOpenAndRoot()
+	r, err := os.OpenRoot(procSelfFD + strconv.Itoa(int(f.Fd())))
+	if err != nil {
+		return nil, fmt.Errorf("instancefs: open %s as a root: %w", filepath.Join(dir, name), err)
+	}
+	return r, nil
+}
+
+// betweenOpenAndRoot is a test seam: where a path swapped after the open
+// would race a root opened by path.
+var betweenOpenAndRoot = func() {}
+
+// procSelfFD is where OpenRootBeneath finds its descriptor's magic link. A
+// test seam: a test points it at a missing directory to pin that no /proc
+// is an error, never a fallback to the path.
+var procSelfFD = "/proc/self/fd/"
+
+// OpenBeneathOrAbsent opens name under dir read-only as OpenBeneath does,
+// and is the one place "absent" is decided on ground someone else can
+// write. It opens dir once and keeps that descriptor: absent is true only
+// when the lookup of name beneath that very descriptor answers ENOENT. A
+// dir that cannot be opened (missing, a symlink, not a directory) is an
+// error wrapped in ErrDirUnopened, never absence: closing a check's
+// descriptor and opening the path again would read a directory renamed
+// away in between as a missing file.
+func OpenBeneathOrAbsent(dir, name string) (*os.File, bool, error) {
+	rel, err := cleanRel(name)
+	if err != nil {
+		return nil, false, err
+	}
+	dfd, err := openDir(dir)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %w", ErrDirUnopened, err)
+	}
+	defer unix.Close(dfd)
+	betweenDirAndLookup()
+	f, err := openAt(dfd, dir, rel, os.O_RDONLY, 0, unix.S_IFREG)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, true, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return f, false, nil
+}
+
+// betweenDirAndLookup is a test seam: after OpenBeneathOrAbsent has opened
+// dir and before it looks name up beneath it.
+var betweenDirAndLookup = func() {}
+
+// openBeneathAs is OpenBeneath's open, accepting only the file type want
+// (S_IFREG or S_IFDIR) from fstat.
+func openBeneathAs(dir, name string, flag int, perm os.FileMode, want uint32) (*os.File, error) {
 	rel, err := cleanRel(name)
 	if err != nil {
 		return nil, err
@@ -90,6 +172,14 @@ func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error)
 		return nil, err
 	}
 	defer unix.Close(dfd)
+	return openAt(dfd, dir, rel, flag, perm, want)
+}
+
+// openAt is the open every function here shares: rel beneath the
+// directory descriptor dfd (which names dir, for errors), openat2 with no
+// symlink at any component, O_NONBLOCK, and then fstat, accepting only the
+// file type want.
+func openAt(dfd int, dir, rel string, flag int, perm os.FileMode, want uint32) (*os.File, error) {
 	how := unix.OpenHow{
 		Flags:   uint64(flag) | unix.O_NONBLOCK | unix.O_CLOEXEC,
 		Mode:    uint64(perm.Perm()),
@@ -111,8 +201,11 @@ func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error)
 		unix.Close(fd)
 		return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+	if st.Mode&unix.S_IFMT != want {
 		unix.Close(fd)
+		if want == unix.S_IFDIR {
+			return nil, fmt.Errorf("%w: %s", ErrNotDir, path)
+		}
 		return nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
 	}
 	return os.NewFile(uintptr(fd), path), nil

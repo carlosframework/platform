@@ -88,6 +88,7 @@ var movesCopyIDs = []string{
 	"MV-N385", "MV-N386", "MV-N387", "MV-N389", "MV-N390",
 	"MV-N440", "MV-N441", "MV-N442", "MV-N443",
 	"MV-N450", "MV-N451", "MV-N454", "MV-N455", "MV-N456",
+	"MV-N500",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -1314,6 +1315,13 @@ var movesScanFiles = []string{
 	"internal/stopevidence/reconstruct_other.go",
 	"main.go",
 	"move.go",
+	// Region HA stage B: relocation files that import internal/moves (the
+	// shared build, the probe attempts, the landing and wake owners).
+	"internal/host/relocationattempts.go",
+	"internal/host/relocationbuild.go",
+	"internal/host/relocationlanding.go",
+	"internal/host/relocationowners.go",
+	"internal/host/relocationwake.go",
 }
 
 // The scan's base is the main commit moves-phase1 last merged: the diff from

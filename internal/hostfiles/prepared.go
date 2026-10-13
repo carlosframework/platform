@@ -131,6 +131,9 @@ func (p *Prepared) Stage(ctx context.Context, path string, body []byte, mode uin
 	if err != nil {
 		return err
 	}
+	if err := withinTreeCap(clean); err != nil {
+		return err
+	}
 	if p.spent {
 		return errors.New("hostfiles: prepared manifest already committed")
 	}
@@ -152,6 +155,9 @@ func (p *Prepared) Stage(ctx context.Context, path string, body []byte, mode uin
 func (p *Prepared) StageSkipped(path, why string) error {
 	clean, err := CleanPath(path)
 	if err != nil {
+		return err
+	}
+	if err := withinTreeCap(clean); err != nil {
 		return err
 	}
 	if p.spent {

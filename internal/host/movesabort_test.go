@@ -354,7 +354,7 @@ func TestAbortWaitsForAnUnreachableTargetRegion(t *testing.T) {
 		}
 	}
 	c := h.claim(t)
-	if err := hostclaim.StartGuard(c, []string{"ie"}, []string{"ie-box"}); err == nil {
+	if err := hostclaim.StartGuard(c, []string{"ie"}, []string{"ie-box"}, ""); err == nil {
 		t.Fatal("a new operation could start over the waiting abort")
 	}
 	// An unarmed target box parks nothing either: the abort's lane park goes

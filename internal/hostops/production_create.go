@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"strconv"
@@ -95,7 +96,12 @@ type executorCandidate struct {
 	hosts                 int
 }
 
-func (a ProductionAuthority) selectExecutor(ctx context.Context, r Record) (string, string, string, error) {
+// selectExecutor is claim Plan 5's create-time selection over this
+// console's namespace, the record's region and pool, active and unfenced.
+// With a chooser (ProductionAuthority.Executors, CARLOS_REGION_HA on) the
+// one choice is the chooser's, over its edges evidence; this scope still
+// binds it, so a chosen box outside it refuses the create.
+func (a ProductionAuthority) selectExecutor(ctx context.Context, before hostclaim.Observed, r Record) (string, string, string, error) {
 	var shape struct {
 		Pool     string   `json:"pool"`
 		Replicas []string `json:"replicas"`
@@ -147,6 +153,14 @@ func (a ProductionAuthority) selectExecutor(ctx context.Context, r Record) (stri
 	if everywhere && servingScope != 1 {
 		return "", "", "", ErrContract
 	}
+	if sel, selected, err := a.SelectExecutor(ctx, before, r); err != nil {
+		return "", "", "", err
+	} else if selected {
+		if c := candidates[sel.Box]; c == nil || c.enrollment != sel.Enrollment {
+			return "", "", "", fmt.Errorf("%w: %s is not in this console's namespace and the record's pool", ErrNoEligibleBox, sel.Box)
+		}
+		return sel.Box, sel.Enrollment, pool, nil
+	}
 	hosts, err := ListClaims(ctx, a.Store)
 	if err != nil {
 		return "", "", "", err
@@ -197,7 +211,7 @@ func (a ProductionAuthority) selectExecutor(ctx context.Context, r Record) (stri
 }
 
 func (a ProductionAuthority) StartCreate(ctx context.Context, before hostclaim.Observed, r Record, id, by string) (hostclaim.Observed, error) {
-	box, enrollment, pool, err := a.selectExecutor(ctx, r)
+	box, enrollment, pool, err := a.selectExecutor(ctx, before, r)
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}

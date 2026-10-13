@@ -78,6 +78,10 @@ func (a ReconcileAdapter) Install(ctx context.Context, rec provision.ClaimRecord
 		}
 		return nil
 	}
+	if reconciler.CheckHeld == nil && a.Census != nil {
+		// The hold-only path's local check is the census's own (Task 10b).
+		reconciler.CheckHeld = a.Census.CheckHeld
+	}
 	return reconciler.Install(ctx, selected, func() error {
 		captured, err := hostguard.Capture(a.Reconciler.Guard.DataDir, rec.Host)
 		if err != nil {
@@ -86,77 +90,125 @@ func (a ReconcileAdapter) Install(ctx context.Context, rec provision.ClaimRecord
 		if captured.Incarnation != inc {
 			return ErrChanged
 		}
-		in, err := a.Inventory.ReadInstallation(ctx, rec.Host, inc, captured.Stamp)
-		if errors.Is(err, sql.ErrNoRows) {
-			if a.Census == nil {
-				return ErrTypedInventory
-			}
-			observed, e := hostclaim.Read(ctx, a.Reconciler.Claims, rec.Host)
-			if e != nil {
-				return e
-			}
-			if observed.Claim == nil || observed.Claim.Holder == nil || observed.Claim.Holder.Incarnation != captured.Incarnation || observed.Claim.Holder.Stamp != captured.Stamp {
-				return ErrChanged
-			}
-			if e = a.Census.Initialize(ctx, observed, selected); e != nil {
-				return e
-			}
-			in, err = a.Inventory.ReadInstallation(ctx, rec.Host, inc, captured.Stamp)
-		}
-		if err != nil {
-			return err
-		}
-		if !in.Complete || in.Box != a.Box || in.Enrollment != a.Enrollment || in.DirectoryRevision != a.DirectoryRevision {
+		return a.ownedRow(ctx, rec, inc, selected, captured, write)
+	})
+}
+
+// ownedRow is the typed-inventory half of a row write under the host guard
+// at captured (extracted unchanged from Install): the installation's
+// inventory (initialised by the census when none exists), one route entry
+// owned by captured's digest, write(owner), and the entry materialized.
+// Install calls it inside Reconciler.Install's selected work; MintHeld
+// inside a relocation install's typed work (region HA rulings 44, 46).
+func (a ReconcileAdapter) ownedRow(ctx context.Context, rec provision.ClaimRecord, inc string, selected RecordSelection, captured hostguard.Captured, write func(registry.ClaimOwnership) error) error {
+	in, err := a.Inventory.ReadInstallation(ctx, rec.Host, inc, captured.Stamp)
+	if errors.Is(err, sql.ErrNoRows) {
+		if a.Census == nil {
 			return ErrTypedInventory
 		}
-		ownerDigest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", rec.Host, inc, captured.Stamp, a.Box)))
-		owner := registry.ClaimOwnership{ClaimIncarnation: inc, ClaimStamp: captured.Stamp, ClaimOwner: hex.EncodeToString(ownerDigest[:])}
-		entry := -1
-		for i, e := range in.Entries {
-			if e.Kind == "route" && e.RelativePath == rec.Host {
-				if entry != -1 || e.Ownership != owner.ClaimOwner || e.RowIdentity == "" {
-					return ErrTypedInventory
-				}
-				entry = i
-				owner.ClaimRowID = e.RowIdentity
-			}
+		observed, e := hostclaim.Read(ctx, a.Reconciler.Claims, rec.Host)
+		if e != nil {
+			return e
 		}
-		if entry < 0 {
-			var id [16]byte
-			if _, err = rand.Read(id[:]); err != nil {
-				return err
-			}
-			owner.ClaimRowID = hex.EncodeToString(id[:])
-			entry = len(in.Entries)
-			in.Entries = append(in.Entries, StopInventoryEntry{Kind: "route", ArtifactID: owner.ClaimRowID, ManagedRoot: "registry", RelativePath: rec.Host, RowIdentity: owner.ClaimRowID, Ownership: owner.ClaimOwner, Materialization: "intended"})
-			if err = a.Inventory.WriteStopInventory(ctx, in); err != nil {
-				return err
-			}
+		if observed.Claim == nil || observed.Claim.Holder == nil || observed.Claim.Holder.Incarnation != captured.Incarnation || observed.Claim.Holder.Stamp != captured.Stamp {
+			return ErrChanged
 		}
+		if e = a.Census.Initialize(ctx, observed, selected); e != nil {
+			return e
+		}
+		in, err = a.Inventory.ReadInstallation(ctx, rec.Host, inc, captured.Stamp)
+	}
+	if err != nil {
+		return err
+	}
+	if !in.Complete || in.Box != a.Box || in.Enrollment != a.Enrollment || in.DirectoryRevision != a.DirectoryRevision {
+		return ErrTypedInventory
+	}
+	ownerDigest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", rec.Host, inc, captured.Stamp, a.Box)))
+	owner := registry.ClaimOwnership{ClaimIncarnation: inc, ClaimStamp: captured.Stamp, ClaimOwner: hex.EncodeToString(ownerDigest[:])}
+	entry := -1
+	for i, e := range in.Entries {
+		if e.Kind == "route" && e.RelativePath == rec.Host {
+			if entry != -1 || e.Ownership != owner.ClaimOwner || e.RowIdentity == "" {
+				return ErrTypedInventory
+			}
+			entry = i
+			owner.ClaimRowID = e.RowIdentity
+		}
+	}
+	if entry < 0 {
+		var id [16]byte
+		if _, err = rand.Read(id[:]); err != nil {
+			return err
+		}
+		owner.ClaimRowID = hex.EncodeToString(id[:])
+		entry = len(in.Entries)
+		in.Entries = append(in.Entries, StopInventoryEntry{Kind: "route", ArtifactID: owner.ClaimRowID, ManagedRoot: "registry", RelativePath: rec.Host, RowIdentity: owner.ClaimRowID, Ownership: owner.ClaimOwner, Materialization: "intended"})
+		if err = a.Inventory.WriteStopInventory(ctx, in); err != nil {
+			return err
+		}
+	}
+	row, err := a.Registry.Get(rec.Host)
+	if err != nil {
+		return err
+	}
+	if row == nil && in.Entries[entry].Materialization == "materialized" {
+		return ErrTypedInventory
+	}
+	if row != nil && row.ClaimOwnership != owner {
+		return registry.ErrClaimOwnership
+	}
+	if err = write(owner); err != nil {
+		return err
+	}
+	row, err = a.Registry.Get(rec.Host)
+	if err != nil {
+		return err
+	}
+	if row == nil || row.ClaimOwnership != owner {
+		return registry.ErrClaimOwnership
+	}
+	in.Entries[entry].Materialization = "materialized"
+	return a.Inventory.WriteStopInventory(ctx, in)
+}
+
+// MintHeld mints, or keeps, the host's row held by op with status under the
+// installation captured, for a relocation target's local install (region
+// HA rulings 31, 44): the route reconcile would mint for rec, nested
+// (ruling 45), with its ClaimOwnership, status and hold_op set in one
+// Upsert; an existing row must already be this installation's and held by
+// op. It runs inside the install's typed work, first, before any file,
+// timer or env is written, so the census initialises the installation
+// from an empty box.
+func (a ReconcileAdapter) MintHeld(ctx context.Context, rec provision.ClaimRecord, captured hostguard.Captured, status, op string) error {
+	if !registry.IsHold(status) || op == "" || a.Registry == nil || a.Inventory == nil || a.Box == "" || a.Enrollment == "" || a.DirectoryRevision == "" {
+		return ErrUnsupported
+	}
+	inc, err := hostclaim.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil {
+		return err
+	}
+	if captured.Incarnation != inc || rec.Family != "instance" || !provision.NestedPaths(a.Reconciler.Guard.DataDir, rec.Route) {
+		return ErrChanged
+	}
+	selected := RecordSelection{Host: rec.Host, Key: rec.Key, Incarnation: inc, Family: rec.Family, Layout: "nested"}
+	return a.ownedRow(ctx, rec, inc, selected, captured, func(owner registry.ClaimOwnership) error {
 		row, err := a.Registry.Get(rec.Host)
 		if err != nil {
 			return err
 		}
-		if row == nil && in.Entries[entry].Materialization == "materialized" {
-			return ErrTypedInventory
+		if row != nil {
+			if row.ClaimOwnership != owner || row.HoldOp != op || !registry.IsHold(row.Status) {
+				return registry.ErrClaimOwnership
+			}
+			return nil
 		}
-		if row != nil && row.ClaimOwnership != owner {
-			return registry.ErrClaimOwnership
-		}
-		if err = write(owner); err != nil {
-			return err
-		}
-		row, err = a.Registry.Get(rec.Host)
-		if err != nil {
-			return err
-		}
-		if row == nil || row.ClaimOwnership != owner {
-			return registry.ErrClaimOwnership
-		}
-		in.Entries[entry].Materialization = "materialized"
-		return a.Inventory.WriteStopInventory(ctx, in)
+		rt := rec.Route
+		rt.ClaimOwnership, rt.Status, rt.HoldOp = owner, status, op
+		return a.Registry.Upsert(rt)
 	})
 }
+
 func (a ReconcileAdapter) Retire(ctx context.Context, row registry.Route) error {
 	if a.Registry == nil || a.Inventory == nil || a.Stop == nil || !row.ClaimOwnership.Valid() {
 		return ErrUnsupported

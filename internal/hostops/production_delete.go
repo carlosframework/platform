@@ -43,6 +43,11 @@ func (a ProductionAuthority) StartDeleteClaim(ctx context.Context, before hostcl
 	if err = a.StartDelete(ctx, before, r); err != nil {
 		return hostclaim.Observed{}, err
 	}
+	// Ruling 86: a delete passes the completion box it verified dead.
+	fenced, err := a.completionFence(ctx, before.Claim)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
 	return a.startHeldClaim(ctx, before, id, scope, func() error {
 		if err := a.StartDelete(ctx, before, r); err != nil {
 			return err
@@ -55,5 +60,5 @@ func (a ProductionAuthority) StartDeleteClaim(ctx context.Context, before hostcl
 			return ErrPending
 		}
 		return nil
-	}, hostclaim.BeginDelete(id, by, r.ETag, a.Now(), regions, boxes))
+	}, hostclaim.BeginDelete(id, by, r.ETag, a.Now(), regions, boxes, fenced))
 }

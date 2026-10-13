@@ -76,6 +76,23 @@ func GenerationPrefix(location, op string) string {
 	return prefix
 }
 
+// FilesGenerationBase is `<location>/files/g-`, the start of every
+// generation's files prefix in a location (GenerationFilesPrefix): what
+// follows it up to the next "/" is the generation.
+func FilesGenerationBase(location string) string {
+	return strings.TrimSuffix(location, "/") + "/files/g-"
+}
+
+// GenerationFilesPrefix is `<location>/files/g-<generation>/` (spec §7.6):
+// a generation's files manifest and the content objects it published. It
+// is the one files prefix rule, GenerationPrefix's twin: the C8 files
+// provider (host.movesFilesPrefix), the park view's files live set and
+// classifier, and region HA's relocation (its pinner, build, install,
+// release flush and probe) all name a generation's files through it.
+func GenerationFilesPrefix(location, generation string) string {
+	return FilesGenerationBase(location) + generation + "/"
+}
+
 // SnapshotKey is the generation's level-9 snapshot [1, n].
 func SnapshotKey(prefix string, n uint64) string {
 	return prefix + fmt.Sprintf("%04x/", litestream.SnapshotLevel) + ltx.FormatFilename(1, ltx.TXID(n))

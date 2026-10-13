@@ -15,10 +15,32 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-type authority struct{ err error }
+type authority struct {
+	err error
+	// selects is region HA's create-time choice; false is today's create.
+	// selected is the box it chooses (box-a when empty); executor is the
+	// box completion offers (box-a when empty); selections counts calls.
+	selects            bool
+	selected, executor string
+	selections         int
+}
 
+func (a *authority) SelectExecutor(context.Context, hostclaim.Observed, Record) (hostclaim.ExecutorSelection, bool, error) {
+	a.selections++
+	if !a.selects {
+		return hostclaim.ExecutorSelection{}, false, a.err
+	}
+	box := a.selected
+	if box == "" {
+		box = "box-a"
+	}
+	return hostclaim.ExecutorSelection{Box: box, Enrollment: "enrollment-" + box[len("box-"):]}, true, a.err
+}
 func (a *authority) Create(context.Context, hostclaim.Observed, Record, string) error { return a.err }
 func (a *authority) Executor(context.Context, hostclaim.Observed, Record) (string, error) {
+	if a.executor != "" {
+		return a.executor, a.err
+	}
 	return "box-a", a.err
 }
 func (a *authority) StartDelete(context.Context, hostclaim.Observed, Record) error { return a.err }
@@ -138,6 +160,47 @@ func TestAttemptUsesPreRegistrationObservation(t *testing.T) {
 		t.Fatal("deleted claim")
 	}
 }
+
+// TestCreateIsTodaysWithoutASelection pins dormancy (region HA §8 step 2):
+// with no create-time choice the claim carries no selected executor and
+// completion takes the box Executor names. With one, Attempt itself
+// records the selection in the create CAS (round 9 finding 2): selection
+// chooses box-b while completion offers box-a, so the completion refuses,
+// the persisted intent names box-b and its enrollment, and a completion
+// with box-b serves without selecting again.
+func TestCreateIsTodaysWithoutASelection(t *testing.T) {
+	f := newFixture(t)
+	obs := f.serving(t, "off.bab.example.com")
+	if obs.Claim.Op.Exec != "box-a" || obs.Claim.Op.Intent["selected_executor"] != "" || obs.Claim.Op.Intent["executor_enrollment"] != "" {
+		t.Fatalf("HA off: %+v", obs.Claim.Op)
+	}
+	f.auth.selects, f.auth.selected, f.auth.selections = true, "box-b", 0
+	const host = "on.bab.example.com"
+	before, err := hostclaim.Read(f.ctx, f.store, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := f.c.NewID()
+	if _, err := f.c.Attempt(f.ctx, before, f.record(t, host), id, "test"); !errors.Is(err, hostclaim.ErrWrongState) {
+		t.Fatalf("completion substituted box-a for the selected box-b: %v", err)
+	}
+	pending, err := hostclaim.Read(f.ctx, f.store, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending.Claim.Op.Kind != hostclaim.KindCreating || pending.Claim.Op.Intent["selected_executor"] != "box-b" || pending.Claim.Op.Intent["executor_enrollment"] != "enrollment-b" {
+		t.Fatalf("HA on, the persisted intent: %+v", pending.Claim.Op)
+	}
+	f.auth.executor = "box-b"
+	done, err := f.c.Complete(f.ctx, host, id)
+	if err != nil || done.Claim.Op.Kind != hostclaim.KindServing || done.Claim.Op.Exec != "box-b" {
+		t.Fatalf("completion with the selected box: %+v %v", done.Claim, err)
+	}
+	if f.auth.selections != 1 {
+		t.Fatalf("selection ran %d times, want once", f.auth.selections)
+	}
+}
+
 func TestRecoverCreateAbsentAndLateOrphan(t *testing.T) {
 	f := newFixture(t)
 	host := "shop.bab.example.com"
@@ -304,7 +367,7 @@ func TestPurgeRetiresUnderOwnOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	obs, err = hostclaim.Update(f.ctx, f.store, obs, BeginPurge("purge", "test", f.now, []string{"ie"}, []string{"box-a"}))
+	obs, err = hostclaim.Update(f.ctx, f.store, obs, BeginPurge("purge", "test", f.now, []string{"ie"}, []string{"box-a"}, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +568,7 @@ func TestPlacementStartKeepsInstallationAndExcludesDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := hostclaim.Update(f.ctx, f.store, placed, hostclaim.BeginDelete("delete", "test", rec.ETag, f.now, nil, nil)); err == nil {
+	if _, err := hostclaim.Update(f.ctx, f.store, placed, hostclaim.BeginDelete("delete", "test", rec.ETag, f.now, nil, nil, "")); err == nil {
 		t.Fatal("delete overlapped placement")
 	}
 }

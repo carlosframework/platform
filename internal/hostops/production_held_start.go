@@ -115,8 +115,15 @@ func (a ProductionAuthority) startAppLifecycle(ctx context.Context, before hostc
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}
+	fenced := ""
+	if !placing {
+		// Ruling 86: a purge passes the completion box it verified dead.
+		if fenced, err = a.completionFence(ctx, before.Claim); err != nil {
+			return hostclaim.Observed{}, err
+		}
+	}
 	return a.startHeldClaim(ctx, before, id, scope, check, func(claim *hostclaim.Claim) error {
-		transition := BeginPurge(id, by, a.Now(), regions, boxes)
+		transition := BeginPurge(id, by, a.Now(), regions, boxes, fenced)
 		if placing {
 			transition = BeginPlacement(id, by, target, a.Now(), regions, boxes)
 		}

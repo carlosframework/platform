@@ -114,6 +114,10 @@ func TestFillStoreErrorIsC20(t *testing.T) {
 }
 
 // codex R2-2: dormancy keeps explicit requests, never app-derived ones.
+// Stage B Task 10 review M5: with no edges file at all but boxes still
+// reporting fresh, the evidence is incomplete (ruling (A)), so the
+// app-derived request is "could not confirm" (C28), not "absent"; once no
+// box reports either, it is C16 absent.
 func TestAppDerivedNeedsPositiveEligibility(t *testing.T) {
 	fx, token, u := fillFixture(t, "uk")
 	for _, k := range []string{"control/edges/uk-box.json", "control/edges/ie-box.json"} {
@@ -123,6 +127,19 @@ func TestAppDerivedNeedsPositiveEligibility(t *testing.T) {
 	}
 	mustCreate(t, u, token, `{"host":"x.go.tito.io","region":"uk"}`)
 	status, _, out := create(t, u, token, `{"host":"y.go.tito.io"}`)
+	if status != http.StatusServiceUnavailable || !strings.Contains(out, msgAppRegionUnconfirmed("uk")) {
+		t.Fatalf("app-derived uk with fresh boxes and no edges files = %d %s, want C28 unconfirmed", status, out)
+	}
+	keys, err := fx.rel.List(t.Context(), "status/boxes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if err := fx.rel.Delete(t.Context(), k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, _, out = create(t, u, token, `{"host":"z.go.tito.io"}`)
 	if status != http.StatusBadRequest || !strings.Contains(out, reasonText("absent")) {
 		t.Fatalf("app-derived uk under dormancy = %d %s, want C16 absent", status, out)
 	}

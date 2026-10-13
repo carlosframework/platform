@@ -172,6 +172,12 @@ type ClaimServingSources struct {
 	Launch  func(context.Context, registry.Route) (ClaimServingLaunch, error)
 	Markers ClaimMarkerStore
 	Files   ClaimFilesManifest
+	// Identity verifies this box's own identity (the roster entry and its
+	// evidence, hostbox.IdentityProvider.Verify) before every data-bucket
+	// request region HA's relocation inputs make, as main's serving owners
+	// do through their RequestStore's Check (claimconstruction.go). Only
+	// the relocation source requires it; main binds its own.
+	Identity func(context.Context) error
 }
 
 // claimMovesC1 decides whether the moves C1 integration (Group D) is bound.
@@ -512,6 +518,13 @@ func (s *claimServingOwners) PublishFenced(ctx context.Context, o hostclaim.Obse
 	if err := s.serving(o); err != nil {
 		return ClaimPublicationReceipt{}, err
 	}
+	return s.publishFresh(ctx, o, in, pub)
+}
+
+// publishFresh is PublishFenced after its kind check, unchanged: the one
+// fresh-generation marker writer, which region HA's later probe attempts
+// also use (rev 2, ruling 47).
+func (s *claimServingOwners) publishFresh(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs, pub ClaimPublication) (ClaimPublicationReceipt, error) {
 	if pub.Sync == nil || pub.Check == nil {
 		return ClaimPublicationReceipt{}, hostwrite.ErrUnavailable
 	}
@@ -639,6 +652,11 @@ func (s *claimServingOwners) publicationEvidence(ctx context.Context, o hostclai
 	if err := s.serving(o); err != nil {
 		return err
 	}
+	return s.freshEvidence(ctx, o)
+}
+
+// freshEvidence is publicationEvidence after its kind check, unchanged.
+func (s *claimServingOwners) freshEvidence(ctx context.Context, o hostclaim.Observed) error {
 	h := o.Claim.Holder
 	s.mu.Lock()
 	receipt, ok := s.published[claimPublishedKey(o.Host, h.Session)]

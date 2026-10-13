@@ -74,7 +74,7 @@ var errEdgesIncomplete = errors.New("console: the fleet's edges files could not 
 // a box that stopped reporting may come back.
 func (s *Server) selectMoveBoxes(ctx context.Context, host, to, from, app string) (moveSelection, error) {
 	snap, err := s.liveEdges(ctx)
-	if err != nil || !snap.complete() {
+	if err != nil || !snap.EvidenceComplete() {
 		return moveSelection{}, errEdgesIncomplete
 	}
 	floor, err := moves.ReadFloor(ctx, s.cfg.Releases)

@@ -1072,7 +1072,7 @@ func TestReconcileConvergesLegacyAddrToAddrs(t *testing.T) {
 	// (shapeMismatch is the adoption gate AND the drift test — the two failures
 	// the un-cleared addr caused, asserted at their source).
 	seed := seedJSON(&Manifest{Seed: []string{"seed"}}) // setup()'s manifest
-	if reason := shapeMismatch(after, routeFor(rec, cfg.DataDir, seed, false, nil)); reason != "" {
+	if reason := shapeMismatch(after, RouteFor(rec, cfg.DataDir, seed, false, nil)); reason != "" {
 		t.Errorf("converged row still diverges from its record (%s) — the pass would log this every tick and refuse re-adoption", reason)
 	}
 
@@ -2655,10 +2655,10 @@ func TestEverywhereClassAgreesAcrossRecordAndRow(t *testing.T) {
 				t.Fatalf("fixture is not a shape this pass would ever see: %v", err)
 			}
 			fromRecord := everywhereClass(f.rec)
-			fromRow := everywhereRoute(routeFor(f.rec, "/data", `["seed"]`, false, nil))
+			fromRow := everywhereRoute(RouteFor(f.rec, "/data", `["seed"]`, false, nil))
 			if fromRecord != fromRow {
 				t.Fatalf("class disagrees across the mint and removal gates: everywhereClass = %v, "+
-					"everywhereRoute(routeFor(...)) = %v — a record this box mints must be a row it can retire",
+					"everywhereRoute(RouteFor(...)) = %v — a record this box mints must be a row it can retire",
 					fromRecord, fromRow)
 			}
 		})
@@ -2674,7 +2674,7 @@ func TestEverywhereClassAgreesAcrossRecordAndRow(t *testing.T) {
 func TestRouteForCarriesAddrsAndHealth(t *testing.T) {
 	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable",
 		Kind: "service", Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"}}
-	rt := routeFor(rec, "/data", "seed", false, nil)
+	rt := RouteFor(rec, "/data", "seed", false, nil)
 	if rt.Addrs != "10.0.0.1:3000,10.0.0.2:3000" {
 		t.Fatalf("Addrs = %q", rt.Addrs)
 	}
@@ -2687,7 +2687,7 @@ func TestRouteForCarriesAddrsAndHealth(t *testing.T) {
 	}
 	// Legacy single-addr record: byte-identical route to before this change.
 	old := Record{Host: "s.example.com", App: "web", Account: "bab", Channel: "stable", Kind: "service", Addr: "10.0.0.9:3000"}
-	ort := routeFor(old, "/data", "seed", false, nil)
+	ort := RouteFor(old, "/data", "seed", false, nil)
 	if ort.Addrs != "" || ort.Health != "" || ort.Addr != "10.0.0.9:3000" {
 		t.Fatalf("legacy record's route changed shape: %+v", ort)
 	}
@@ -2703,7 +2703,7 @@ func TestRouteForMaterializesPartialHealthDefaults(t *testing.T) {
 	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable",
 		Kind: "service", Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"},
 		Health: &Health{Path: "/healthz"}}
-	rt := routeFor(rec, "/data", "seed", false, nil)
+	rt := RouteFor(rec, "/data", "seed", false, nil)
 	var h Health
 	if err := json.Unmarshal([]byte(rt.Health), &h); err != nil {
 		t.Fatalf("health JSON = %q (%v)", rt.Health, err)
@@ -2851,11 +2851,11 @@ func TestReconcileUnsetInboundMintsAsBefore(t *testing.T) {
 // onto the route, byte for byte — no derivation, unlike Hibernate/StatusNamed.
 func TestRouteForCarriesSteering(t *testing.T) {
 	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable", Steering: "latency"}
-	if got := routeFor(rec, "/data", "seed", false, nil).Steering; got != "latency" {
+	if got := RouteFor(rec, "/data", "seed", false, nil).Steering; got != "latency" {
 		t.Fatalf("Steering = %q, want latency", got)
 	}
 	unsteered := Record{Host: "s.example.com", App: "web", Account: "bab", Channel: "stable"}
-	if got := routeFor(unsteered, "/data", "seed", false, nil).Steering; got != "" {
+	if got := RouteFor(unsteered, "/data", "seed", false, nil).Steering; got != "" {
 		t.Fatalf("Steering = %q, want empty for a record that never mentioned it", got)
 	}
 }
@@ -3207,7 +3207,7 @@ func TestReconcileHoldsParticipantRows(t *testing.T) {
 	}
 
 	// The ie box: the source's moving row, held by the move.
-	ieRow := routeFor(acmeRecord(sqid), "/data", `["seed"]`, false, nil)
+	ieRow := RouteFor(acmeRecord(sqid), "/data", `["seed"]`, false, nil)
 	ieRow.Status, ieRow.HoldOp = "moving", "mv_acme"
 	ie := regWith(t, ieRow)
 	keep := true
@@ -3307,7 +3307,7 @@ func TestReconcileHoldsAnExistingRow(t *testing.T) {
 	if err := CreateRecord(ctx, s, rec); err != nil {
 		t.Fatal(err)
 	}
-	owned := routeFor(rec, "/data", `["seed"]`, false, nil)
+	owned := RouteFor(rec, "/data", `["seed"]`, false, nil)
 	cases := []struct {
 		name               string
 		row                registry.Route
@@ -3408,7 +3408,7 @@ func TestReconcileHoldRereadsTheRecordBeforeHoldingARow(t *testing.T) {
 	m.State = MoveCommitted
 	committed.Move = &m
 	cs := &changingStore{Store: s, key: RecordKey(rec.Account, rec.App, rec.Host), first: mustJSON(t, rec), later: mustJSON(t, committed)}
-	reg := regWith(t, routeFor(rec, "/data", `["seed"]`, false, nil)) // the target's row, opened
+	reg := regWith(t, RouteFor(rec, "/data", `["seed"]`, false, nil)) // the target's row, opened
 	var wrote holdLog
 	cfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", HoldWritten: wrote.written,
 		Hold: func(r Record) (string, string, bool) { return "landing", r.Move.ID, r.Move.State == MoveLanding }}
@@ -3434,7 +3434,7 @@ func TestReconcileHoldWriteIsRefusedWhenAnotherOpTookTheRow(t *testing.T) {
 	if err := CreateRecord(ctx, s, rec); err != nil {
 		t.Fatal(err)
 	}
-	reg := regWith(t, routeFor(rec, "/data", `["seed"]`, false, nil)) // unheld at the listing
+	reg := regWith(t, RouteFor(rec, "/data", `["seed"]`, false, nil)) // unheld at the listing
 	var wrote holdLog
 	cfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", HoldWritten: wrote.written,
 		Hold: func(r Record) (string, string, bool) { return "landing", r.Move.ID, r.Move.State == MoveLanding }}
@@ -3475,7 +3475,7 @@ func TestReconcileHoldWriteIsSerialisedWithTheMoveOpening(t *testing.T) {
 	if err := CreateRecord(ctx, s, rec); err != nil {
 		t.Fatal(err)
 	}
-	reg := regWith(t, routeFor(rec, "/data", `["seed"]`, false, nil))
+	reg := regWith(t, RouteFor(rec, "/data", `["seed"]`, false, nil))
 	var wrote holdLog
 	cfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", HoldWritten: wrote.written,
 		Hold: func(r Record) (string, string, bool) { return "landing", r.Move.ID, r.Move.State == MoveLanding }}

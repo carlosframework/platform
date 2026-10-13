@@ -248,7 +248,7 @@ func TestCloseIsRecordFirst(t *testing.T) {
 	if c.Op.Kind != hostclaim.KindLanding || c.Op.Phase != hostclaim.PhaseCommitted || c.Op.ID != p1ID {
 		t.Fatalf("the claim at the crash point: %+v", c.Op)
 	}
-	if err := hostclaim.StartGuard(c, []string{"uk"}, []string{"uk-box"}); err == nil {
+	if err := hostclaim.StartGuard(c, []string{"uk"}, []string{"uk-box"}, ""); err == nil {
 		t.Fatal("a new operation could start over the unreleased claim")
 	}
 	gen := c.Gen

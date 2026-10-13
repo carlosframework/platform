@@ -3,12 +3,14 @@ package host
 import (
 	"context"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
 	execlease "github.com/carlosframework/platform/internal/hostexec"
 	"github.com/carlosframework/platform/internal/instancectl"
 )
@@ -91,9 +93,18 @@ func claimLaunchFor(root ClaimRootHTTP, actor func(context.Context) (hostbox.Act
 	}
 	launch := &ClaimLaunchRoot{ValidateExecutable: claimStagedExecutable(&instancectl.Server{OptDir: roots["opt"], HostApp: instanceRegistryHostApp(nil)}), DataRoot: roots["data"], Clock: execlease.SystemClock{}, Authenticate: root.Stop.Authenticate, Guard: coordinator.Guard, Actor: actor, Journal: root.Launches, Units: units,
 		Kernel: linuxClaimLaunchKernel{OptRoot: roots["opt"], CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc"}}
+	if regionHAEnabled(claimLaunchEnv) {
+		// Claim Plan 11 "Region HA integration and rollout": the root-owned
+		// authoritative attempt reader for kind relocating (region HA ruling
+		// 48). Off, Attempts stays empty and the kind is refused as before.
+		launch.Attempts = map[string]claimLaunchAttemptReader{hostclaim.KindRelocating: relocationAttemptReader{DataDir: roots["data"]}}
+	}
 	root.Stop.Coordinator.Kernel = claimUnitStopKernel{Inner: coordinator.Kernel, Journal: root.Launches, Units: units}
 	return ClaimRootWithLaunch{Root: root, Launch: launch}, nil
 }
+
+// claimLaunchEnv is the process environment; tests replace it.
+var claimLaunchEnv = os.Getenv
 
 func claimLaunchAbs(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p }
 

@@ -164,7 +164,7 @@ func regionCandidates(snap edgesSnapshot, homeName, expectedFP string) []regionC
 	// failing sibling may be the box that is missing, and the keyed box
 	// that WAS read would speak for the region alone. Whole-request scope,
 	// deliberately: simpler, and stricter than per region.
-	evidence := snap.complete()
+	evidence := snap.EvidenceComplete()
 	if !evidence && len(by) > 1 {
 		if _, said := livenessSaid.LoadOrStore("incomplete", true); !said {
 			log.Printf("console: an incomplete read of the edges files or box snapshots (edges complete %v, snapshots complete %v), so no region outside the home is automatically eligible this request; said once", snap.Complete, snap.BoxesComplete)

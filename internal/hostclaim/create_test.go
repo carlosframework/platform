@@ -190,7 +190,7 @@ func TestCreateHomeRegionParksEffectiveRegion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err = Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), nil, nil))
+	o, err = Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), nil, nil, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,5 +274,29 @@ func TestCompleteCreateRefusesExecutionAuthority(t *testing.T) {
 				t.Errorf("complete changed stored claim: before ETag %q, after ETag %q", beforeETag, afterETag)
 			}
 		})
+	}
+}
+
+func TestCreateCompletesOnlyOnTheSelectedExecutor(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := time.Date(2026, 10, 4, 1, 0, 1, 0, time.UTC)
+	reg, _ := Read(ctx, s, testHost)
+	sel := ExecutorSelection{Box: "bri-knitting", Enrollment: "enrollment-b"}
+	if _, err := Update(ctx, s, reg, BeginCreateOn(newHolder(), record, "op_c1", "console", now, ExecutorSelection{})); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("create with no selection: %v", err)
+	}
+	o, err := Update(ctx, s, reg, BeginCreateOn(newHolder(), record, "op_c1", "console", now, sel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Claim.Op.Intent["selected_executor"] != sel.Box || o.Claim.Op.Intent["executor_enrollment"] != sel.Enrollment || o.Claim.Op.Exec != "" {
+		t.Fatalf("intent: %+v", o.Claim.Op)
+	}
+	if _, err := Update(ctx, s, o, CompleteCreate("op_c1", "adi-knitting")); !errors.Is(err, ErrWrongState) {
+		t.Fatalf("completion substituted a box: %v", err)
+	}
+	if o, err = Update(ctx, s, o, CompleteCreate("op_c1", sel.Box)); err != nil || o.Claim.Op.Exec != sel.Box {
+		t.Fatalf("complete: %v %+v", err, o.Claim.Op)
 	}
 }

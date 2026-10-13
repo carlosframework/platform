@@ -152,12 +152,16 @@ func ReleasePurgeFence(id string) func(*hostclaim.Claim) error {
 		return nil
 	}
 }
-func BeginPurge(id, by string, now time.Time, regions, boxes []string) func(*hostclaim.Claim) error {
+
+// BeginPurge starts one host's purge from serving. fencedCompletion is
+// hostclaim.StartGuard's (ruling 86): the completion box whose termination
+// fence the caller verified (ProductionAuthority.completionFence), or "".
+func BeginPurge(id, by string, now time.Time, regions, boxes []string, fencedCompletion string) func(*hostclaim.Claim) error {
 	return func(c *hostclaim.Claim) error {
 		if id == "" || now.IsZero() {
 			return ErrIdentity
 		}
-		if err := hostclaim.StartGuard(c, regions, boxes); err != nil {
+		if err := hostclaim.StartGuard(c, regions, boxes, fencedCompletion); err != nil {
 			return err
 		}
 		c.Op = hostclaim.Op{Kind: hostclaim.KindPurging, ID: id, By: by, StartedAt: now.UTC(), Exec: c.Op.Exec, Participants: c.Op.Participants}
@@ -187,7 +191,7 @@ func BeginPlacement(id, by, target string, now time.Time, regions, boxes []strin
 		if id == "" || now.IsZero() {
 			return ErrIdentity
 		}
-		if err := hostclaim.StartGuard(c, regions, boxes); err != nil {
+		if err := hostclaim.StartGuard(c, regions, boxes, ""); err != nil {
 			return err
 		}
 		c.Op = hostclaim.Op{Kind: hostclaim.KindPlacing, ID: id, By: by, StartedAt: now.UTC(), Exec: c.Op.Exec, Participants: c.Op.Participants, Intent: map[string]string{"target": target}}

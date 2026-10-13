@@ -3,16 +3,21 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/park"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootaws"
 	"github.com/carlosframework/platform/internal/s3compat"
@@ -101,24 +106,89 @@ func openClaimFilesManifest(ctx context.Context, getenv func(string) string, sou
 // bound to the bucket's cloud region. No pin reader is wired on this
 // branch (region HA's ReadPin is not on main), so Evidence is nil and a
 // host with no manifest anywhere in its chain refuses every serving wake
-// until it is.
+// until it is. Routes is this box's registry: the env file Establish
+// carries is found through the host's row, as the launch source found it
+// (claimEnvFileFor).
 type movesFilesSource struct {
 	DataDir  string
+	Routes   claimRoutes
 	newFiles func(ctx context.Context, bucket, region string) (release.Store, error)
+}
+
+// claimRoutes is the part of the box's registry the files provider reads:
+// a host's row, and every row for the layout's identifier check
+// (*registry.Registry).
+type claimRoutes interface {
+	Get(host string) (*registry.Route, error)
+	List() ([]registry.Route, error)
 }
 
 // movesFilesDirFor is the host's files directory and env file under
 // dataDir: <dataDir>/<host> and <dataDir>/<host>.env, the layout
-// moveCfg.FilesDir names.
+// moveCfg.FilesDir names. Moves moves only flat rows (routeRefusal's
+// s1Nested; the landing refuses a nested row at checking), so its own
+// paths stay flat; the C8 provider, which every claim-on wake runs, finds
+// the env file through the row instead (claimEnvFileFor).
 func movesFilesDirFor(dataDir string) func(host string) (string, string) {
 	return func(host string) (string, string) {
 		return filepath.Join(dataDir, host), filepath.Join(dataDir, host+".env")
 	}
 }
 
+// claimEnvFile is where Establish reads a host's env file: the directory
+// and the name in it. Nested says the directory is the host's instance
+// directory, which the tenant can write, so the file is read only beneath
+// it (instancefs: no link at any component, a regular file, bounded) and
+// the adoption record removed the same way.
+type claimEnvFile struct {
+	Dir, Name string
+	Nested    bool
+}
+
+// Path is the env file's path.
+func (e claimEnvFile) Path() string { return filepath.Join(e.Dir, e.Name) }
+
+// claimEnvFileFor resolves a host's env file as the launch source does
+// (activator's pathsFor, through activator.Classify with the exec
+// backend's own box facts: the layout journal and the peer rows): the
+// nested instance directory's <host>.env for a nested row, the flat
+// <dataDir>/<host>.env for a flat or foreign row, which the backend runs
+// as today's exec child with the flat names. The row must be the one the
+// wake selected (its database path, dbPath). Anything else refuses, never
+// a guess at the flat path: no row, a row that cannot be read, a row
+// whose database path moved, a layout migration in flight (fenced), an
+// identifier conflict. A stale flat file is therefore never read for a
+// nested instance.
+func claimEnvFileFor(dataDir string, routes claimRoutes) func(host, dbPath string) (claimEnvFile, error) {
+	return func(host, dbPath string) (claimEnvFile, error) {
+		if dataDir == "" || routes == nil || host == "" {
+			return claimEnvFile{}, hostwrite.ErrUnavailable
+		}
+		rt, err := routes.Get(host)
+		if err != nil {
+			return claimEnvFile{}, fmt.Errorf("host: the row of %s, for its env file: %w", host, err)
+		}
+		if rt == nil || rt.Host != host {
+			return claimEnvFile{}, fmt.Errorf("%w: %s has no row to find its env file by", hostbox.ErrChanged, host)
+		}
+		if dbPath == "" || rt.DBPath != dbPath {
+			return claimEnvFile{}, fmt.Errorf("%w: the row of %s names the database %q, not the wake's %q", hostbox.ErrChanged, host, rt.DBPath, dbPath)
+		}
+		layoutFacts := activator.LayoutInputs{DataDir: dataDir, Journal: func(h string) bool { return layout.JournalPresent(dataDir, h) }, Peers: routes.List}
+		switch l, reason := activator.Classify(*rt, layoutFacts); l {
+		case activator.LayoutNested:
+			return claimEnvFile{Dir: provision.InstanceDir(dataDir, host), Name: host + ".env", Nested: true}, nil
+		case activator.LayoutFlat, activator.LayoutForeign:
+			return claimEnvFile{Dir: dataDir, Name: host + ".env"}, nil
+		default:
+			return claimEnvFile{}, fmt.Errorf("%w: %s's layout is %s (%s); its env file is not read", hostbox.ErrChanged, host, l, reason)
+		}
+	}
+}
+
 func (s *movesFilesSource) Open(ctx context.Context, claims release.Store, data lease.VersionedStore, actor hostbox.Actor) (ClaimFilesManifest, error) {
 	region := park.PlacementRegion(actor.Region)
-	if s == nil || s.DataDir == "" || s.newFiles == nil || claims == nil || data == nil || actor.Bucket == "" || actor.Box == "" || region == "" || actor.Cloud.Region == "" {
+	if s == nil || s.DataDir == "" || s.Routes == nil || s.newFiles == nil || claims == nil || data == nil || actor.Bucket == "" || actor.Box == "" || region == "" || actor.Cloud.Region == "" {
 		return nil, hostwrite.ErrUnavailable
 	}
 	files, err := s.newFiles(ctx, actor.Bucket, actor.Cloud.Region)
@@ -129,7 +199,7 @@ func (s *movesFilesSource) Open(ctx context.Context, claims release.Store, data 
 	// claims live in, with the home alias from the verified roster binding
 	// (actor.HomeRegion) and this box's engine region.
 	proof := ClaimOriginProof{Claims: claims, HomeRegion: actor.HomeRegion, Region: region}
-	return &movesFiles{Files: files, Data: data, Bucket: actor.Bucket, HomeRegion: actor.HomeRegion, Region: region, Box: actor.Box, DataDir: s.DataDir, FilesDir: movesFilesDirFor(s.DataDir), Proof: proof}, nil
+	return &movesFiles{Files: files, Data: data, Bucket: actor.Bucket, HomeRegion: actor.HomeRegion, Region: region, Box: actor.Box, DataDir: s.DataDir, EnvFile: claimEnvFileFor(s.DataDir, s.Routes), Proof: proof}, nil
 }
 
 func (s *movesFilesSource) Close(context.Context) error { return nil }
@@ -152,14 +222,14 @@ func newProductionFilesStore(ctx context.Context, bucket, region string) (releas
 
 // registerProductionClaimFiles is the agent's registration, before
 // newClaimWiring: with CARLOS_HOST_CLAIM on, the production files source
-// over this box's data directory. Off, it registers nothing and the claim
-// keeps its named refusal (claimFilesRefusal).
-func registerProductionClaimFiles(getenv func(string) string, dataDir string) error {
+// over this box's data directory and registry. Off, it registers nothing
+// and the claim keeps its named refusal (claimFilesRefusal).
+func registerProductionClaimFiles(getenv func(string) string, dataDir string, reg *registry.Registry) error {
 	if getenv == nil || !hostwrite.Enabled(getenv) {
 		return nil
 	}
-	if dataDir == "" {
+	if dataDir == "" || reg == nil {
 		return hostwrite.ErrUnavailable
 	}
-	return RegisterProductionClaimFiles(&movesFilesSource{DataDir: dataDir, newFiles: newProductionFilesStore})
+	return RegisterProductionClaimFiles(&movesFilesSource{DataDir: dataDir, Routes: reg, newFiles: newProductionFilesStore})
 }

@@ -197,7 +197,7 @@ func TestEdgesFileWithoutAnyStatusSnapshotIsIncompleteEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.complete() {
+	if snap.EvidenceComplete() {
 		t.Fatalf("a keyless edges file with NO status object left the evidence complete (edges %v, boxes %v)", snap.Complete, snap.BoxesComplete)
 	}
 	if c, _ := findCandidate(regionCandidates(snap, "ie", testKeyFP), "uk"); c.Eligible {
@@ -213,7 +213,7 @@ func TestEdgesFileWithoutAnyStatusSnapshotIsIncompleteEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !snap.complete() {
+	if !snap.EvidenceComplete() {
 		t.Fatalf("a stale snapshot beside its edges file made the evidence incomplete (edges %v, boxes %v); a retired box is complete evidence", snap.Complete, snap.BoxesComplete)
 	}
 	if c, _ := findCandidate(regionCandidates(snap, "ie", testKeyFP), "uk"); !c.Eligible {
@@ -409,7 +409,11 @@ func TestStaleBoxesStillCountForTheKeylessProof(t *testing.T) {
 	}
 }
 
-// F1: snapshots that cannot be loaded make no box fresh, said once.
+// F1: snapshots that cannot be loaded make no box fresh, and the failure
+// is never said twice. The once-per-process throttle lives in edgesfile
+// with the read (stage B Task 10), where TestReadLiveSnapshotSaysALoad
+// FailureOnce resets it; here an earlier test may already have tripped
+// it, so the count is at most one (Task 10 review M10).
 func TestLiveEdgesSnapshotLoadFailureIsNotFreshAndLoggedOnce(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
@@ -420,7 +424,6 @@ func TestLiveEdgesSnapshotLoadFailureIsNotFreshAndLoggedOnce(t *testing.T) {
 	var buf bytes.Buffer
 	restore := captureLogTo(&buf)
 	defer restore()
-	livenessSaid.Delete("load")
 	for i := 0; i < 2; i++ {
 		snap, err := readLiveEdgesSnapshot(ctx, failingListPrefix{Store: s, prefix: "status/boxes/"}, time.Now())
 		if err != nil {
@@ -430,8 +433,8 @@ func TestLiveEdgesSnapshotLoadFailureIsNotFreshAndLoggedOnce(t *testing.T) {
 			t.Fatalf("round %d: snapshots unloadable, uk = %+v, want ineligible", i, c)
 		}
 	}
-	if n := strings.Count(buf.String(), "box snapshots"); n != 1 {
-		t.Fatalf("load failure logged %d times, want once: %s", n, buf.String())
+	if n := strings.Count(buf.String(), "box snapshots"); n > 1 {
+		t.Fatalf("load failure logged %d times, want at most once: %s", n, buf.String())
 	}
 }
 

@@ -2,8 +2,10 @@ package hostfiles
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"sort"
 )
@@ -69,13 +71,51 @@ func SyncDir(ctx context.Context, p *Publisher, dir string, skip func(rel string
 		return SyncStats{}, fmt.Errorf("hostfiles: sync %s: %w", dir, err)
 	}
 	defer root.Close()
+	return SyncDirAt(ctx, p, root.f, skip)
+}
+
+// MaxPathBytes caps a path in a files tree, relative to its root: PATH_MAX
+// (4096) less its terminating NUL, as moves' archive contract has it. It is
+// the one cap every writer (Stage, StageSkipped, StageDelete, Commit, the
+// watcher's publishOne, a walk) and every reader (checkManifest: Restore,
+// CopyManifest, ValidateManifest) applies, so no manifest is written that
+// a reader refuses. Every path it admits can be opened by one openat2
+// beneath the restored root (Present). It also bounds depth (about 2048
+// components of one byte), and with it a walk's open directories and its
+// path strings.
+const MaxPathBytes = 4095
+
+// ErrTooDeep is a path past MaxPathBytes: a writer refuses to stage it,
+// and the walk or manifest that holds it is refused whole.
+var ErrTooDeep = errors.New("hostfiles: a path is past the tree's length cap")
+
+// withinTreeCap is the one cap the writers and readers share.
+func withinTreeCap(rel string) error {
+	if n := len(rel); n > MaxPathBytes {
+		return fmt.Errorf("%w: %d bytes (cap %d), starting %q", ErrTooDeep, n, MaxPathBytes, rel[:64])
+	}
+	return nil
+}
+
+// SyncDirAt is SyncDir over a directory the caller has already opened, and
+// does not close. SyncDir opens its root by path and follows a link there
+// (the path is the platform's own); a caller syncing ground someone else
+// can write opens the root itself without following anything
+// (instancefs.OpenDirBeneath) and syncs here, so the tree published is the
+// directory it vetted, whatever is renamed into the path afterwards.
+// Beneath the root nothing is followed either way.
+func SyncDirAt(ctx context.Context, p *Publisher, dir *os.File, skip func(rel string, isDir bool) bool) (SyncStats, error) {
+	root, err := handleOf(dir)
+	if err != nil {
+		return SyncStats{}, err
+	}
 	return syncRoot(ctx, p, root, skip)
 }
 
 func syncRoot(ctx context.Context, p *Publisher, root *dirHandle, skip func(rel string, isDir bool) bool) (SyncStats, error) {
 	var st SyncStats
 	seen := map[string]bool{}
-	err := syncTree(root, p, skip, func(d *dirHandle, name, rel string) error {
+	err := syncTree(ctx, root, p, skip, func(d *dirHandle, name, rel string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

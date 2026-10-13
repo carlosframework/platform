@@ -21,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
@@ -74,9 +75,12 @@ type movesFiles struct {
 	// placement) and Box its id. Every region comparison goes through
 	// regionname.SameRegion with HomeRegion as the alias.
 	Bucket, HomeRegion, Region, Box string
-	// FilesDir is the host's files directory and env file on this box
-	// (moveCfg.FilesDir).
-	FilesDir func(host string) (dir, envPath string)
+	// EnvFile resolves the host's env file on this box for the wake's
+	// database path, as the launch source that minted the instance key into
+	// it resolved it (claimEnvFileFor): the nested instance directory's for
+	// a nested row, the flat one for a flat row, and an error for anything
+	// it cannot place.
+	EnvFile func(host, dbPath string) (claimEnvFile, error)
 	// Proof proves origins against admissions the claim has recorded
 	// (platform-1e's ruling, fix round 3; claim Plan 15): in production
 	// ClaimOriginProof over the deployment store and the verified home
@@ -127,9 +131,10 @@ func decodePreparedManifest(raw, key, op string, stamp uint64) (preparedManifest
 
 // movesFilesPrefix is a generation's files prefix in its location,
 // <location>/files/g-<generation>/, the rule pinFilesLiveSet and the park
-// view's files live set share (spec §7.6).
+// view's files live set share (spec §7.6), and region HA's relocation
+// with them: moves.GenerationFilesPrefix, the one rule.
 func movesFilesPrefix(location, generation string) string {
-	return strings.TrimSuffix(location, "/") + "/files/g-" + generation + "/"
+	return moves.GenerationFilesPrefix(location, generation)
 }
 
 // movesFilesGeneration accepts a generation name as the claim does
@@ -531,7 +536,7 @@ func (f *movesFiles) movesFilesAllowed(ctx context.Context, o hostclaim.Observed
 	if err != nil {
 		return nil, err
 	}
-	base := strings.TrimSuffix(location, "/") + "/files/g-"
+	base := moves.FilesGenerationBase(location)
 	generations := []string{admitted}
 	for _, origin := range named {
 		rest, under := strings.CutPrefix(origin, base)
@@ -565,7 +570,7 @@ func (f *movesFiles) movesFilesAllowed(ctx context.Context, o hostclaim.Observed
 // set's (pinFilesLiveSet), so every object a live manifest names stays
 // pinned under it.
 func movesFilesOrigins(location, prefix string, m hostfiles.Manifest) ([]string, error) {
-	base := strings.TrimSuffix(location, "/") + "/files/g-"
+	base := moves.FilesGenerationBase(location)
 	seen := map[string]bool{}
 	var out []string
 	for _, entries := range []map[string]hostfiles.Entry{m.Entries, m.Platform} {
@@ -591,12 +596,13 @@ func movesFilesOrigins(location, prefix string, m hostfiles.Manifest) ([]string,
 	return out, nil
 }
 
-// openPrepared is the probe's baseline (in.Prepared): P's prepared
-// manifest at exactly the version the op journal's binding names (fix
-// round 1, finding 2). The binding is decoded and held to P's key, the
-// claim's op and the holder's stamp (the install captured the stamp the
-// probe's first admission keeps); the bytes are read at that version,
-// checked against the journalled digest, and validated as a prepared
+// openPrepared is the probe's baseline (in.Prepared, or a relocating
+// op's opening of P, preparedOpening): P's prepared manifest at exactly
+// the version its installation's binding names (fix round 1, finding 2).
+// The binding is read by preparedBinding, which chooses its reader by the
+// claim's op kind, and is held to P's key, the claim's op and the
+// installation's stamp; the bytes are read at that version,
+// checked against the bound digest, and validated as a prepared
 // manifest (sequence 0, objects within the location by the claim's rule,
 // movesFilesOrigins: a cross-region landing's names destination-local
 // objects by its build, a same-region relocation's may retain source
@@ -611,20 +617,8 @@ func (f *movesFiles) openPrepared(ctx context.Context, files release.Store, o ho
 		return nil, hostwrite.ErrUnavailable
 	}
 	h := o.Claim.Holder
-	j, err := moves.ReadJournal(f.DataDir, o.Host, gen)
-	if err != nil {
-		return nil, err
-	}
-	raw, ok := j.Steps[landStepFilesManifest]
-	if !ok {
-		return nil, fmt.Errorf("%w: the op journal of %s/%s has no prepared files manifest", errLandingChanged, o.Host, gen)
-	}
 	key := hostfiles.ManifestKey(prefix)
-	stamp, err := installationStamp(o.Claim)
-	if err != nil {
-		return nil, err
-	}
-	pm, err := decodePreparedManifest(raw, key, o.Claim.Op.ID, stamp)
+	pm, err := f.preparedBinding(o, gen, key)
 	if err != nil {
 		return nil, err
 	}
@@ -675,6 +669,133 @@ func (f *movesFiles) openPrepared(ctx context.Context, files release.Store, o ho
 	}
 	p.SetOrigins(allowed)
 	return p, nil
+}
+
+// preparedBinding is the binding of P's prepared manifest, read by the
+// reader the claim's op kind names, never by which file happens to exist:
+// a move's install journals it in the moves op journal
+// (.moves/<host>/<P>/journal.json, the files_manifest step); a
+// relocation's install records it in its own install journal
+// (relocate/ops/<op>/install.json), which the claim's local_install
+// receipt binds by digest, and the claim's prepared_authority binds its
+// bytes. Either way the binding names key, op, stamp, digest and version.
+// The absence of one reader's file is never permission to use the other's,
+// and any other kind opens no prepared generation.
+func (f *movesFiles) preparedBinding(o hostclaim.Observed, gen, key string) (preparedManifest, error) {
+	switch kind := o.Claim.Op.Kind; {
+	case kind == hostclaim.KindRelocating:
+		return relocationPreparedManifest(f.DataDir, f.Box, o, gen, key)
+	case claimMovesKind(kind):
+		return movesPreparedManifest(f.DataDir, o, gen, key)
+	default:
+		return preparedManifest{}, fmt.Errorf("%w: a %s claim opens no prepared generation", hostbox.ErrChanged, kind)
+	}
+}
+
+// movesPreparedManifest is a move's binding: the op journal's
+// files_manifest step, held to P's key, the claim's op and the
+// installation's stamp (installationStamp).
+func movesPreparedManifest(dataDir string, o hostclaim.Observed, gen, key string) (preparedManifest, error) {
+	j, err := moves.ReadJournal(dataDir, o.Host, gen)
+	if err != nil {
+		return preparedManifest{}, err
+	}
+	raw, ok := j.Steps[landStepFilesManifest]
+	if !ok {
+		return preparedManifest{}, fmt.Errorf("%w: the op journal of %s/%s has no prepared files manifest", errLandingChanged, o.Host, gen)
+	}
+	stamp, err := installationStamp(o.Claim)
+	if err != nil {
+		return preparedManifest{}, err
+	}
+	return decodePreparedManifest(raw, key, o.Claim.Op.ID, stamp)
+}
+
+// relocationPreparedManifest is a relocation's binding (region HA §5.8).
+// It holds two stamps apart, each exactly. P's build stamp is the one the
+// claim's prepared_authority binds (install_stamp when ToInstalled ran):
+// the authority names P, that stamp and the digest of P's prepared files
+// manifest (sequence 0), and the install journal's files_manifest step
+// binds P's key, the op, that build stamp, the digest and the exact
+// version. This box's install stamp is the claim's current install_stamp,
+// which a replacement target issues anew while keeping P and its
+// authority (hostclaim ReplaceTarget at installed, or in probing before
+// P's first admission): the holder's stamp (the probe's admission keeps
+// it), the claim's local_install receipt (this box, that stamp, the
+// digest of its install journal) and the journal itself (read whole, held
+// to the receipt's digest, naming the host, the op, this box, that stamp
+// and P) all carry it. The build precedes every install, so the build
+// stamp is never past the install stamp. The step's digest must be the
+// authority's. Anything missing or different refuses; neither stamp
+// stands in for the other.
+func relocationPreparedManifest(dataDir, box string, o hostclaim.Observed, gen, key string) (preparedManifest, error) {
+	c := o.Claim
+	auth, err := preparedAuthority(c)
+	if err != nil {
+		return preparedManifest{}, err
+	}
+	stamp, err := relocationInstallStamp(c)
+	if err != nil {
+		return preparedManifest{}, err
+	}
+	if auth.Generation != gen || auth.FilesSeq != 0 || !claimHexDigest(auth.FilesManifestSHA256) || auth.InstallStamp == 0 || auth.InstallStamp > stamp || c.Holder.Stamp != stamp {
+		return preparedManifest{}, fmt.Errorf("%w: the prepared authority %+v is not a build of P %s at or before the install stamp %d", hostbox.ErrChanged, auth, gen, stamp)
+	}
+	var receipt hostclaim.LocalInstall
+	if json.Unmarshal([]byte(c.Op.Journal["local_install"]), &receipt) != nil || receipt.Box != box || receipt.InstallStamp != stamp || !claimHexDigest(receipt.JournalSHA256) {
+		return preparedManifest{}, fmt.Errorf("%w: the claim journals no local install receipt of this box at the install stamp", hostbox.ErrChanged)
+	}
+	path, err := relocationInstallPath(dataDir, c.Op.ID)
+	if err != nil {
+		return preparedManifest{}, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return preparedManifest{}, fmt.Errorf("host: the relocation's install journal: %w", err)
+	}
+	if hostfilesSum(raw) != receipt.JournalSHA256 {
+		return preparedManifest{}, fmt.Errorf("%w: %s is not the install journal the claim's receipt names", hostbox.ErrChanged, path)
+	}
+	var j relocationInstallJournal
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return preparedManifest{}, fmt.Errorf("%w: %s: %v", hostbox.ErrChanged, path, err)
+	}
+	if j.V != 1 || j.Host != o.Host || j.Op != c.Op.ID || j.Box != box || j.InstallStamp != stamp || j.Prepared != gen {
+		return preparedManifest{}, fmt.Errorf("%w: %s is not this box's install of %s at the install stamp", hostbox.ErrChanged, path, gen)
+	}
+	step, ok := j.Steps[relocationStepFilesManifest]
+	if !ok {
+		return preparedManifest{}, fmt.Errorf("%w: the install journal of %s has no prepared files manifest", errLandingChanged, c.Op.ID)
+	}
+	pm, err := decodePreparedManifest(step, key, c.Op.ID, auth.InstallStamp)
+	if err != nil {
+		return preparedManifest{}, err
+	}
+	if pm.SHA256 != auth.FilesManifestSHA256 {
+		return preparedManifest{}, fmt.Errorf("%w: the install bound %s at %s, not the prepared authority's digest", hostbox.ErrChanged, key, pm.SHA256)
+	}
+	return pm, nil
+}
+
+// preparedOpening reports whether this admission opens a prepared
+// generation whose files manifest an installation built. For a move it is
+// in.Prepared. For a relocation it is the probe's admission that opens the
+// journalled P, whether or not the database is empty: relocation always
+// builds P's files manifest (§5.8), so database emptiness (in.Empty) and
+// files preparation are independent, and an empty database still starts
+// from P's files. A relocating admission that says prepared or empty for
+// any other generation is refused.
+func preparedOpening(o hostclaim.Observed, in ClaimLaunchInputs) (bool, error) {
+	c := o.Claim
+	if c.Op.Kind != hostclaim.KindRelocating {
+		return in.Prepared, nil
+	}
+	p := c.Op.Journal["prepared"]
+	opens := p != "" && c.Op.Phase == hostclaim.PhaseRelocatingProbing && in.Admission.NewGeneration == p
+	if (in.Prepared || in.Empty) && !opens {
+		return false, fmt.Errorf("%w: a relocating admission is prepared or empty only when it opens P", hostbox.ErrChanged)
+	}
+	return opens, nil
 }
 
 // installationStamp is the stamp the installation that wrote P's prepared
@@ -830,13 +951,18 @@ func emptyManifest() hostfiles.Manifest {
 
 // Establish is ClaimFilesManifest.Establish. It runs once per start under
 // the start's captured selection, after the launch source has minted the
-// instance key into <host>.env and before the app executes.
+// instance key into <host>.env and before the app executes. The env file
+// is the one the launch source minted into, found through the host's row
+// (EnvFile; a nested row's is in its instance directory).
 //
 // The baseline:
-//   - in.Prepared (the probe's admission opening P): P's own prepared
-//     manifest, read current with its etag so the env revision replaces
-//     exactly it (a new version; the sequence-0 version stays), validated
-//     against P's prefix alone (destination-local objects, P6-D3);
+//   - a prepared opening (preparedOpening: in.Prepared for a move, the
+//     probe's admission opening P for a relocation, whatever its
+//     database): P's own prepared manifest at the version its
+//     installation bound (preparedBinding, by the op's kind), read current
+//     with its etag so the env revision replaces exactly it (a new
+//     version; the sequence-0 version stays), validated against the
+//     origins its entries name;
 //   - in.Empty (the claim's empty bootstrap, EmptyAuthority already run):
 //     no manifest;
 //   - otherwise the newest valid manifest of the chain, read by exact
@@ -852,7 +978,7 @@ func emptyManifest() hostfiles.Manifest {
 // the one local effect. Establish never writes the env file. An error, a
 // bucket that cannot be reached included, fails the wake.
 func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs, work hostwrite.Work) error {
-	if f == nil || f.Files == nil || f.Data == nil || f.Bucket == "" || f.Region == "" || f.Box == "" || f.FilesDir == nil || ctx == nil || work == nil {
+	if f == nil || f.Files == nil || f.Data == nil || f.Bucket == "" || f.Region == "" || f.Box == "" || f.EnvFile == nil || ctx == nil || work == nil {
 		return hostwrite.ErrUnavailable
 	}
 	if o.Absent || o.Claim == nil || o.Claim.Holder == nil || o.Host == "" || in.Identity.Config == "" || in.Identity.Release == "" {
@@ -863,16 +989,23 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 	if in.Admission.Box != f.Box || !regionname.SameRegion(f.HomeRegion, in.Admission.Region, f.Region) || !movesFilesGeneration(gen) || h.Location == "" {
 		return hostbox.ErrChanged
 	}
-	_, envPath := f.FilesDir(o.Host)
-	env, err := os.ReadFile(envPath)
+	envFile, err := f.EnvFile(o.Host, in.DBPath)
+	if err != nil {
+		return err
+	}
+	env, err := readClaimEnvFile(envFile)
 	if err != nil {
 		return fmt.Errorf("host: the env file the files manifest must carry: %w", err)
+	}
+	prepared, err := preparedOpening(o, in)
+	if err != nil {
+		return err
 	}
 	prefix := movesFilesPrefix(h.Location, gen)
 	files := selectionStore{Store: f.Files, fence: writerFence(work, in.Identity)}
 	var p *hostfiles.Publisher
 	switch {
-	case in.Prepared:
+	case prepared:
 		p, err = f.openPrepared(ctx, files, o, in.Admission, gen, prefix, env)
 		if err != nil {
 			return err
@@ -942,10 +1075,37 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 		return err
 	}
 	return work.With(ctx, in.Identity, func() error {
-		adoption := filepath.Join(filepath.Dir(envPath), o.Host+instancekey.AdoptionSuffix)
-		if err := os.Remove(adoption); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		return nil
+		return removeClaimAdoption(envFile, o.Host+instancekey.AdoptionSuffix)
 	})
+}
+
+// readClaimEnvFile reads the env file's exact bytes: in a nested instance
+// directory, which the tenant can write, only beneath it (readInstanceFile:
+// no link at any component, a regular file, at most the env read limit),
+// and a missing file is an error either way.
+func readClaimEnvFile(e claimEnvFile) ([]byte, error) {
+	if !e.Nested {
+		return os.ReadFile(e.Path())
+	}
+	env, absent, err := readInstanceFile(e.Dir, e.Name, instancekey.EnvReadLimit)
+	if err == nil && absent {
+		err = fmt.Errorf("%s: %w", e.Path(), fs.ErrNotExist)
+	}
+	return env, err
+}
+
+// removeClaimAdoption removes the adoption record beside the env file, a
+// nested one beneath the instance directory (instancefs.RemoveBeneath). A
+// record that is not there is already removed.
+func removeClaimAdoption(e claimEnvFile, name string) error {
+	var err error
+	if e.Nested {
+		err = instancefs.RemoveBeneath(e.Dir, name)
+	} else {
+		err = os.Remove(filepath.Join(e.Dir, name))
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }

@@ -162,7 +162,7 @@ func TestPlan12RecoveryAdmissionAfterTargetSession(t *testing.T) {
 			wireClaimAdmission(c.wake, "box-1", func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
 				t.Fatal("local predecessor handover")
 				return nil
-			}, h, nil)
+			}, h, nil, nil)
 			if err := c.wake.stopPredecessor(t.Context(), o); err != nil {
 				t.Fatal(err)
 			}

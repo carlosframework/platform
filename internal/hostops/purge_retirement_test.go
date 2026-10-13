@@ -52,7 +52,7 @@ func TestRetirePurgeHostsDoesNotCompleteParking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	obs, err = hostclaim.Update(f.ctx, f.store, obs, hostclaim.BeginDelete("purge", "test", "record-tag", f.now, nil, nil))
+	obs, err = hostclaim.Update(f.ctx, f.store, obs, hostclaim.BeginDelete("purge", "test", "record-tag", f.now, nil, nil, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

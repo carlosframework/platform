@@ -37,9 +37,10 @@ type watcher interface {
 	Close() error
 }
 
-// Run publishes dir's changes until ctx ends (it returns ctx.Err()) or
-// another writer supersedes the manifest (ErrSuperseded). Where there is
-// no watcher, or the watcher fails, it polls.
+// Run publishes dir's changes until ctx ends (it returns ctx.Err()),
+// another writer supersedes the manifest (ErrSuperseded), or the manifest
+// holds a path past the cap so no commit can succeed (ErrTooDeep). Where
+// there is no watcher, or the watcher fails, it polls.
 func Run(ctx context.Context, p *Publisher, dir string, o Options) error {
 	w, err := newWatcher(dir, o.Skip)
 	if err != nil {
@@ -78,6 +79,7 @@ func run(ctx context.Context, p *Publisher, dir string, o Options, w watcher) er
 	needScan := true // the first pass is a full scan: changes made while nothing watched
 	var lastScan, lastScanTry, lastRepair time.Time
 	coverageLost, scanFailing := false, false // for logging on transitions only
+	loggedTooDeep := false                    // publishOne's over-cap skip, logged once
 	for {
 		select {
 		case <-ctx.Done():
@@ -147,6 +149,17 @@ func run(ctx context.Context, p *Publisher, dir string, o Options, w watcher) er
 		}
 		for _, rel := range q.Due(now) {
 			again, err := publishOne(ctx, p, root, rel, o.Skip)
+			if errors.Is(err, ErrTooDeep) {
+				// Past the path cap: never staged, so never in a manifest a
+				// reader would refuse, and not retried (it cannot shrink).
+				// Logged once per run, so neither the log nor a set of
+				// paths grows with a tenant's supply of them.
+				if !loggedTooDeep {
+					loggedTooDeep = true
+					log.Printf("hostfiles: %s: a path past the %d-byte cap is not published (further ones are skipped without a line): %v", dir, MaxPathBytes, err)
+				}
+				continue
+			}
 			if err != nil {
 				log.Printf("hostfiles: %s: %v", rel, err)
 				q.Touch(rel, now) // try again at the next deadline
@@ -158,6 +171,12 @@ func run(ctx context.Context, p *Publisher, dir string, o Options, w watcher) er
 		}
 		if p.Dirty() {
 			if _, err := p.Commit(ctx); errors.Is(err, ErrSuperseded) {
+				return err
+			} else if errors.Is(err, ErrTooDeep) {
+				// The manifest holds a path past the cap: no commit can
+				// ever succeed, so retrying would only spin. One line, and
+				// stop.
+				log.Printf("hostfiles: %s: cannot commit, stopping: %v", dir, err)
 				return err
 			} else if err != nil {
 				log.Printf("hostfiles: commit: %v", err) // staged changes stay; the next tick retries
@@ -178,6 +197,9 @@ func publishOne(ctx context.Context, p *Publisher, root *dirHandle, rel string, 
 	clean, err := CleanPath(rel)
 	if err != nil {
 		return false, nil // a path the watcher should never have produced: skip it
+	}
+	if err := withinTreeCap(clean); err != nil {
+		return false, err // the caller skips it for good: no reader would accept it
 	}
 	if skipped(skip, clean, false) {
 		return false, nil

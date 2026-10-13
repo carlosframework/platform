@@ -34,6 +34,19 @@ const AdoptionSuffix = ".instance-key-adoption.json"
 // platform items, beside hostfiles' EnvItem ("host.env").
 const AdoptionItem = "instance-key-adoption.json"
 
+// EnvReadLimit caps every read of an own env file (<host>.env) or its
+// rendered configuration (<host>.config.env). Both live in a directory a
+// nested row's tenant can write, and the agent reads them outside the
+// tenant's memory wall, so no read of them is unbounded. The activator's
+// reads and relocation's release flush and install read under this one
+// cap, so a file one accepts the other never refuses as too large.
+const EnvReadLimit = 1 << 20
+
+// AdoptionReadLimit caps every read of the adoption record, as
+// EnvReadLimit caps the env file beside it: the adoption verb's writer and
+// relocation's release flush read the record under this one cap.
+const AdoptionReadLimit = 1 << 16
+
 // ParseEnv parses an EnvironmentFile: KEY=VALUE lines, blank lines and #
 // comments skipped, the key and the value trimmed of surrounding
 // whitespace, the last of two lines for one key winning. It is exactly

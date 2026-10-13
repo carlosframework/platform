@@ -201,3 +201,42 @@ func TestVerifyHeldLiveRechecksAnExistingLink(t *testing.T) {
 		t.Fatal("a reading without a gate passed")
 	}
 }
+
+// Region HA Task 8c: the claim path's reading. VerifyHeldLiveUnder reads
+// under CARLOS_HOST_CLAIM, and still refuses an unproven link, a link on
+// another version, and a reading without the lock. VerifyHeldLive writes
+// nothing, so it reads under the claim too (moves Task 7, Paul's T7 ruling
+// of 2026-10-12).
+func TestVerifyHeldLiveUnderReadsUnderTheClaim(t *testing.T) {
+	e := newHeldProofEnv(t)
+	e.require(t, "console")
+	e.prove(t, e.pinnedSHA)
+	if _, err := MaterializeHeld(e.ctx, e.store, heldPub, nr(t), e.opt, heldRoute(), "v1", e.gate, openGuard); err != nil || e.live() != "v1" {
+		t.Fatalf("publish v1: %v, live %q", err, e.live())
+	}
+	t.Setenv("CARLOS_HOST_CLAIM", "1")
+	verify := func(lock func(func() error) error) error {
+		return VerifyHeldLiveUnder(e.ctx, e.store, e.opt, heldRoute(), "v1", NewProofGate(e.policy, e.bake), lock)
+	}
+	if err := VerifyHeldLive(e.ctx, e.store, e.opt, heldRoute(), "v1", NewProofGate(e.policy, e.bake), passLock); err != nil {
+		t.Fatalf("VerifyHeldLive under the claim: %v", err)
+	}
+	if err := verify(passLock); err != nil {
+		t.Fatalf("published and proven, under the claim: %v", err)
+	}
+	if err := verify(nil); err == nil {
+		t.Fatal("a reading without the lock passed")
+	}
+	if err := StageArtifact(e.opt, "bab", "v1", "console", []byte("replaced later")); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(passLock); !errors.Is(err, ErrHeldNotProven) {
+		t.Fatalf("replaced bytes: %v, want ErrHeldNotProven", err)
+	}
+	if err := PointLive(e.opt, heldTestHost, "bab", "v0", "console"); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(passLock); !errors.Is(err, ErrHeldNotLive) {
+		t.Fatalf("on v0: %v, want ErrHeldNotLive", err)
+	}
+}

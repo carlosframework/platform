@@ -91,6 +91,32 @@ type ProductionAuthority struct {
 	Signer                           release.Signer
 	Evidence                         hostactors.Evidence
 	Backfill                         *Backfill
+	// Executors is create's executor selection (region HA §5.2, L8). The
+	// create door sets it only with CARLOS_REGION_HA on; nil keeps today's
+	// create path (claim Plan 5's selectExecutor), so a claim-enabled
+	// deployment with HA off (every one-box region included) creates
+	// exactly as before.
+	Executors *ExecutorChooser
+}
+
+// SelectExecutor is Authority's create-time selection: choose() once,
+// before the create CAS, when a chooser is configured; otherwise no
+// selection, and the create is today's. The chooser chooses within claim
+// Plan 5's scope: this authority's namespace and the record's pool.
+func (a ProductionAuthority) SelectExecutor(ctx context.Context, obs hostclaim.Observed, r Record) (hostclaim.ExecutorSelection, bool, error) {
+	if a.Executors == nil {
+		return hostclaim.ExecutorSelection{}, false, nil
+	}
+	var shape struct {
+		Pool string `json:"pool"`
+	}
+	if err := json.Unmarshal(r.Body, &shape); err != nil {
+		return hostclaim.ExecutorSelection{}, false, err
+	}
+	x := *a.Executors
+	x.Namespace, x.Pool = a.Namespace, shape.Pool
+	sel, err := x.Choose(ctx, obs, r)
+	return sel, err == nil, err
 }
 
 func reportKey(reservation, box string) (string, error) {

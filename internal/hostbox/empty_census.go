@@ -30,6 +30,67 @@ type EmptyInstallationCensus struct {
 	SharedPaths map[string][]string
 }
 
+// CheckHeld is the hold-only path's local check (region HA R5-3; Astra
+// Task 10b round 1): the row this box would hold for a relocation must be
+// its own existing installation's, for the record's incarnation. It reads
+// the host's row and that installation's inventory at the row's own stamp,
+// never at the claim holder's: a relocation's source is held after
+// ToInstalling has moved holder.stamp to the target's install stamp, which
+// this box never had, and CheckLocal would ask for that. It writes nothing
+// and grants nothing: holding is not installing. The directory revision is
+// not compared: it says which roster admitted the installation, and a hold
+// needs only that the installation is this box's. Absence is never
+// evidence: no row is ErrChanged (there is nothing to hold); a row with no
+// valid ownership, no complete inventory of this box and enrollment at its
+// stamp, or a route entry that does not name exactly its owner and row
+// identity, is ErrTypedInventory; a read failure is its error.
+func (c EmptyInstallationCensus) CheckHeld(ctx context.Context, obs hostclaim.Observed, selected RecordSelection) error {
+	if c.Inventory == nil || c.Registry == nil || obs.Claim == nil || obs.Claim.Holder == nil || c.Box == "" || c.Enrollment == "" {
+		return ErrUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if obs.Host != selected.Host || selected.Incarnation == "" || obs.Claim.Holder.Incarnation != selected.Incarnation {
+		return ErrChanged
+	}
+	row, err := c.Registry.Get(selected.Host)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return ErrChanged
+	}
+	own := row.ClaimOwnership
+	if !own.Valid() || own.ClaimIncarnation != selected.Incarnation {
+		return ErrTypedInventory
+	}
+	in, err := c.Inventory.ReadInstallation(ctx, selected.Host, own.ClaimIncarnation, own.ClaimStamp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrTypedInventory
+	}
+	if err != nil {
+		return err
+	}
+	if !in.Complete || in.Host != selected.Host || in.Incarnation != own.ClaimIncarnation || in.InstallationStamp != own.ClaimStamp || in.Box != c.Box || in.Enrollment != c.Enrollment {
+		return ErrTypedInventory
+	}
+	routes := 0
+	for _, e := range in.Entries {
+		if e.Kind != "route" || e.RelativePath != selected.Host {
+			continue
+		}
+		routes++
+		if e.Ownership != own.ClaimOwner || e.RowIdentity != own.ClaimRowID || e.Materialization != "materialized" {
+			return ErrTypedInventory
+		}
+	}
+	if routes != 1 {
+		return ErrTypedInventory
+	}
+	return nil
+}
+
 func (c EmptyInstallationCensus) CheckLocal(ctx context.Context, obs hostclaim.Observed, selected RecordSelection) error {
 	if c.Inventory == nil || c.Registry == nil || c.Launches == nil || obs.Claim == nil || len(c.Roots) == 0 || c.Box == "" || c.Enrollment == "" || c.DirectoryRevision == "" {
 		return ErrUnsupported

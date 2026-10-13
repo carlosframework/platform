@@ -11,6 +11,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/lease/leasetest"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -145,7 +146,7 @@ func TestClaimFilesReadTheBucketThroughTheRequestStore(t *testing.T) {
 	var refuse error
 	checks := 0
 	check := func(context.Context) error { checks++; return refuse }
-	src := &movesFilesSource{DataDir: t.TempDir(), newFiles: func(context.Context, string, string) (release.Store, error) {
+	src := &movesFilesSource{DataDir: t.TempDir(), Routes: testClaimRoutes{}, newFiles: func(context.Context, string, string) (release.Store, error) {
 		return casBucketStore{b: inner.VersionedBucket, bucket: "data"}, nil
 	}}
 	actor := hostbox.Actor{Box: "uk-box", Region: "uk", Bucket: "data", HomeRegion: "ie", Cloud: hostbox.CloudIdentity{Region: "eu-west-2"}}
@@ -180,9 +181,7 @@ func TestClaimFilesReadTheBucketThroughTheRequestStore(t *testing.T) {
 	// refuses, nothing is written.
 	x := &filesFixture{t: t, bucket: inner.VersionedBucket, files: casBucketStore{b: inner.VersionedBucket, bucket: "data"}, dir: src.DataDir}
 	x.f = f
-	f.FilesDir = func(host string) (string, string) {
-		return filepath.Join(x.dir, host), filepath.Join(x.dir, host+".env")
-	}
+	f.EnvFile = flatClaimEnvFile(x.dir)
 	x.writeEnv("K=1\n")
 	o := servingObserved("g2", "g1:uk:@root:uk", "g2:uk:g1:uk")
 	if err := f.Establish(t.Context(), o, launchInputs("g2"), x); !errors.Is(err, hostbox.ErrChanged) {
@@ -204,7 +203,7 @@ func TestClaimFilesReadTheBucketThroughTheRequestStore(t *testing.T) {
 func TestProductionFilesSourceOpensOverTheActor(t *testing.T) {
 	data := leasetest.NewVersionedBucket()
 	var gotBucket, gotRegion string
-	src := &movesFilesSource{DataDir: "/data", newFiles: func(_ context.Context, bucket, region string) (release.Store, error) {
+	src := &movesFilesSource{DataDir: "/data", Routes: testClaimRoutes{}, newFiles: func(_ context.Context, bucket, region string) (release.Store, error) {
 		gotBucket, gotRegion = bucket, region
 		return release.NewDirStore(t.TempDir()), nil
 	}}
@@ -220,20 +219,33 @@ func TestProductionFilesSourceOpensOverTheActor(t *testing.T) {
 	if gotBucket != "data-ie" || gotRegion != "eu-west-1" || f.Bucket != "data-ie" || f.Box != "box-1" || f.HomeRegion != "ie" || f.Region != "@home" || f.Data == nil || f.Files == nil || f.Evidence != nil {
 		t.Fatalf("provider: %+v (%s %s)", f, gotBucket, gotRegion)
 	}
-	dir, env := f.FilesDir("shop.example.com")
-	if dir != filepath.Join("/data", "shop.example.com") || env != filepath.Join("/data", "shop.example.com.env") {
-		t.Fatalf("files dir %s env %s", dir, env)
+	if f.EnvFile == nil || f.DataDir != "/data" {
+		t.Fatalf("env file resolver set %v, data %s", f.EnvFile != nil, f.DataDir)
 	}
-	// An actor without a bucket, box or region cannot be opened.
+	// An actor without a bucket, box or region cannot be opened, nor a
+	// source without the box's registry to find env files by.
 	if _, err := src.Open(context.Background(), release.NewDirStore(t.TempDir()), data, hostbox.Actor{Box: "box-1"}); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatalf("bare actor: %v", err)
 	}
-	// Registration happens only with the claim on.
+	noRoutes := *src
+	noRoutes.Routes = nil
+	if _, err := noRoutes.Open(context.Background(), release.NewDirStore(t.TempDir()), data, actor); !errors.Is(err, hostwrite.ErrUnavailable) {
+		t.Fatalf("no registry: %v", err)
+	}
+	// Registration happens only with the claim on, and needs the registry.
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
 	withClaimFilesSource(t, nil)
-	if err := registerProductionClaimFiles(func(string) string { return "" }, "/data"); err != nil || productionClaimFilesSource() != nil {
+	if err := registerProductionClaimFiles(func(string) string { return "" }, "/data", reg); err != nil || productionClaimFilesSource() != nil {
 		t.Fatalf("claim off registered: %v %v", err, productionClaimFilesSource())
 	}
-	if err := registerProductionClaimFiles(func(k string) string { return "1" }, "/data"); err != nil || productionClaimFilesSource() == nil {
+	if err := registerProductionClaimFiles(func(k string) string { return "1" }, "/data", nil); !errors.Is(err, hostwrite.ErrUnavailable) || productionClaimFilesSource() != nil {
+		t.Fatalf("claim on without a registry: %v", err)
+	}
+	if err := registerProductionClaimFiles(func(k string) string { return "1" }, "/data", reg); err != nil || productionClaimFilesSource() == nil {
 		t.Fatalf("claim on: %v", err)
 	}
 }

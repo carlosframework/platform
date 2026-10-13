@@ -1228,7 +1228,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		// (C28, the same answer as a failed listing), not C16: the region
 		// may well be fine, and a box that could not be read is the one
 		// that may not be (re-review r1). The home needs no evidence.
-		if region != "" && !snap.complete() {
+		if region != "" && !snap.EvidenceComplete() {
 			log.Printf("console: api instances create %s/%s: incomplete edges or snapshot read, region %s unconfirmed", acct.Sqid, app, region)
 			jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
 			return

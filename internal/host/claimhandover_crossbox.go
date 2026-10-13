@@ -157,28 +157,13 @@ func claimPredecessorStop(w *ClaimWakeAssembly, box string, crossBox func(contex
 
 // wireClaimAdmission routes the source proof to its operation owner before
 // lease acquisition and checks the target installation after admission.
-func wireClaimAdmission(w *ClaimWakeAssembly, box string, local func(context.Context, hostclaim.Observed, hostclaim.Observed) error, landing claimCrossBoxHandover, relocation *ClaimRelocationOwners) {
+// With completed set, region HA's N6 handover goes in front of it
+// (wireCompletedHandover).
+func wireClaimAdmission(w *ClaimWakeAssembly, box string, local func(context.Context, hostclaim.Observed, hostclaim.Observed) error, landing claimCrossBoxHandover, relocation *ClaimRelocationOwners, completed *relocationCompletedHandover) {
 	before := landing.Before
 	after := landing.After
 	if relocation != nil {
-		before = func(ctx context.Context, prior hostclaim.Observed) error {
-			if prior.Claim.Op.Kind != hostclaim.KindRelocating {
-				return landing.Before(ctx, prior)
-			}
-			if relocation.BeforeAdmission == nil || prior.Claim.Op.Exec != box || prior.Claim.Op.Phase != "probing" {
-				return hostbox.ErrChanged
-			}
-			return relocation.BeforeAdmission(ctx, prior)
-		}
-		after = func(ctx context.Context, prior, admitted hostclaim.Observed) error {
-			if prior.Claim.Op.Kind != hostclaim.KindRelocating {
-				return landing.After(ctx, prior, admitted)
-			}
-			if relocation.AfterAdmission == nil || prior.Claim.Op.Exec != box || prior.Claim.Op.Phase != "probing" {
-				return hostbox.ErrChanged
-			}
-			return relocation.AfterAdmission(ctx, prior, admitted)
-		}
+		before, after = relocationBefore(landing, relocation, box), relocationAfter(landing, relocation, box)
 	}
 	w.recoveryIntent = landing.prepareRecovery
 	w.recoveryPrior = landing.pendingRecovery
@@ -190,6 +175,60 @@ func wireClaimAdmission(w *ClaimWakeAssembly, box string, local func(context.Con
 		}
 		return local(ctx, prior, admitted)
 	}, after)
+	if completed != nil {
+		wireCompletedHandover(w, completed)
+	}
+}
+
+// wireCompletedHandover is region HA N6 in front of whatever admission
+// hooks w already has: the first serving wake after a relocation completed
+// on this box hands over from the probe's existing receipt; every other
+// prior keeps those hooks unchanged (with no BeforeAdmission, main's
+// Wake.Stop). It is wired whenever claim mode is on, not only with region
+// HA on (ruling 82's reasoning, Task 9 review): it serves a relocation
+// that has already completed, and without a completion record it does
+// nothing. A serving prior on this box whose completion record cannot be
+// read is refused, never routed to main's stop (absence is never
+// evidence): that stop would replace the probe's fence.
+func wireCompletedHandover(w *ClaimWakeAssembly, completed *relocationCompletedHandover) {
+	before, after := w.BeforeAdmission, w.AfterAdmission
+	completedAfter := completed.After()
+	w.BeforeAdmission = func(ctx context.Context, prior hostclaim.Observed) error {
+		if _, ok, err := completed.completedPrior(prior); err != nil {
+			return err
+		} else if ok {
+			return completed.Before(ctx, prior)
+		}
+		if before != nil {
+			return before(ctx, prior)
+		}
+		return w.Stop(ctx, prior)
+	}
+	w.AfterAdmission = func(ctx context.Context, prior, admitted hostclaim.Observed) error {
+		if _, ok, err := completed.completedPrior(prior); err != nil {
+			return err
+		} else if ok {
+			return completedAfter(ctx, prior, admitted)
+		}
+		if after == nil {
+			return hostbox.ErrChanged
+		}
+		return after(ctx, prior, admitted)
+	}
+}
+
+// wireProductionAdmission is OpenProductionClaimAssembly's admission
+// wiring: with moves C1 on, wireClaimAdmission over the cross-box landing
+// handover and, with region HA's owners bound, the relocating routing;
+// with it off, main's hooks as they are. N6 goes in front in both, so a
+// relocation completed while region HA was on is handed over from its
+// probe's receipt at the first serving wake after region HA is turned off.
+func wireProductionAdmission(w *ClaimWakeAssembly, box string, movesC1 bool, landing claimCrossBoxHandover, relocation *ClaimRelocationOwners, completed *relocationCompletedHandover) {
+	if movesC1 {
+		wireClaimAdmission(w, box, w.AfterAdmission, landing, relocation, completed)
+		return
+	}
+	wireCompletedHandover(w, completed)
 }
 
 func claimRemotePredecessor(prior hostclaim.Observed, box string) bool {
@@ -197,4 +236,31 @@ func claimRemotePredecessor(prior hostclaim.Observed, box string) bool {
 		return false
 	}
 	return (prior.Claim.Op.Kind == hostclaim.KindRestoring && prior.Claim.Holder.WriterBox != "" && prior.Claim.Holder.WriterBox == prior.Claim.Op.Intent["target"]) || prior.Claim.Op.Kind == hostclaim.KindRelocating || (prior.Claim.Op.Kind == hostclaim.KindLanding && prior.Claim.Holder.WriterBox != "")
+}
+
+// relocationBefore and relocationAfter are wireClaimAdmission's relocating
+// routing (Plan 11), unchanged, named so the completed-relocation branch
+// (N6) can fall through to them.
+func relocationBefore(landing claimCrossBoxHandover, relocation *ClaimRelocationOwners, box string) func(context.Context, hostclaim.Observed) error {
+	return func(ctx context.Context, prior hostclaim.Observed) error {
+		if prior.Claim.Op.Kind != hostclaim.KindRelocating {
+			return landing.Before(ctx, prior)
+		}
+		if relocation.BeforeAdmission == nil || prior.Claim.Op.Exec != box || prior.Claim.Op.Phase != "probing" {
+			return hostbox.ErrChanged
+		}
+		return relocation.BeforeAdmission(ctx, prior)
+	}
+}
+
+func relocationAfter(landing claimCrossBoxHandover, relocation *ClaimRelocationOwners, box string) func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
+	return func(ctx context.Context, prior, admitted hostclaim.Observed) error {
+		if prior.Claim.Op.Kind != hostclaim.KindRelocating {
+			return landing.After(ctx, prior, admitted)
+		}
+		if relocation.AfterAdmission == nil || prior.Claim.Op.Exec != box || prior.Claim.Op.Phase != "probing" {
+			return hostbox.ErrChanged
+		}
+		return relocation.AfterAdmission(ctx, prior, admitted)
+	}
 }

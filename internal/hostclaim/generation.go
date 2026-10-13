@@ -50,6 +50,9 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			if err := relocatingAdmission(c, in); err != nil {
 				return err
 			}
+			if err := relocationProbeOpening(c, in); err != nil {
+				return err
+			}
 		}
 		id, err := OperationLossID(c)
 		if err != nil {
@@ -312,5 +315,57 @@ func relocatingAdmission(c *Claim, in Admission) error {
 	if in.Mode != "cold" || in.Box != c.Op.Exec || in.Coverage != "" {
 		return fmt.Errorf("%w: a relocation probe is op.exec's cold admission", ErrWrongState)
 	}
+	return nil
+}
+
+// relocationProbeOpening is region HA's prepared generation P on top of
+// relocatingAdmission (§5.8, L9, rev 12), and it only adds refusals: the
+// probe admission that opens P installs P itself, and P is opened at most
+// once. The opening is journaled with the admission, so it outlives the
+// admission list's trim. A certified opening must be backed by this
+// operation's journaled release, naming the exact predecessor session, and
+// a pin reaching that release's final position: that is the only way a
+// relocation probe certifies its predecessor (claim Plan 11 grants no
+// relocation coverage of its own, so the release is expressed as the
+// generic PredecessorCertified, never as a new coverage value).
+func relocationProbeOpening(c *Claim, in Admission) error {
+	p, opened := c.Op.Journal["prepared"], preparedOpened(c)
+	if p == "" {
+		// No prepared generation journaled: main's cold probe as claim Plan
+		// 11 accepted it (region HA's ToProbing always journals P first).
+		// With no P there is no release to back a certification, so a
+		// certified relocating probe is refused.
+		if in.PredecessorCertified {
+			return fmt.Errorf("%w: a relocating probe certifies only P's opening", ErrWrongState)
+		}
+		return nil
+	}
+	if (!opened && in.NewGeneration != p) || (opened && in.NewGeneration == p) {
+		return fmt.Errorf("%w: the first probe opens P, and only it", ErrWrongState)
+	}
+	if opened {
+		if in.PredecessorCertified {
+			// The release certifies only the session P's opening succeeds.
+			return fmt.Errorf("%w: only P's opening certifies its predecessor", ErrWrongState)
+		}
+		return nil
+	}
+	if in.PredecessorCertified {
+		var r Release
+		var pin RecoveryPin
+		if !readJournal(c.Op, "release", &r) || !readJournal(c.Op, "pin", &pin) || pin.MaxTXID < r.FinalTXID || pin.FilesSeq < r.ManifestSeq {
+			return fmt.Errorf("%w: a certified opening needs this operation's release and a pin reaching it", ErrWrongState)
+		}
+		h := c.Holder
+		predecessor := AdmissionRecord{Session: h.Session, Box: h.WriterBox, Generation: h.Generation}
+		if len(h.Admissions) > 0 {
+			predecessor = h.Admissions[len(h.Admissions)-1]
+		}
+		if predecessor.Box != r.ReleasedBy || predecessor.Session != r.Session || predecessor.Generation != r.Generation {
+			return fmt.Errorf("%w: a certified opening names another predecessor", ErrWrongState)
+		}
+	}
+	ensureJournal(c)
+	c.Op.Journal["prepared_opened"] = p
 	return nil
 }

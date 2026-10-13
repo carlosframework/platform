@@ -46,7 +46,7 @@ const journalReleasedMove = "released_move"
 // found.
 func BeginMove(opID, by, sourceBox, targetBox, targetRegion string, now time.Time) func(*Claim) error {
 	return func(c *Claim) error {
-		if err := StartGuard(c, []string{targetRegion}, []string{targetBox}); err != nil {
+		if err := StartGuard(c, []string{targetRegion}, []string{targetBox}, ""); err != nil {
 			return err
 		}
 		if opID == "" || sourceBox == "" || targetBox == "" || targetRegion == "" {
@@ -90,7 +90,7 @@ func BeginAdmittedMove(opID, by, sourceBox, targetBox, targetRegion string, now 
 		if regionname.SameRegion(a.HomeRegion, targetRegion, regionname.HomeRegion) {
 			regions = append(regions, a.HomeRegion, regionname.HomeRegion)
 		}
-		if err := StartGuard(c, regions, []string{targetBox}); err != nil {
+		if err := StartGuard(c, regions, []string{targetBox}, ""); err != nil {
 			return err
 		}
 		if err := BeginMove(opID, by, sourceBox, targetBox, targetRegion, now)(c); err != nil {

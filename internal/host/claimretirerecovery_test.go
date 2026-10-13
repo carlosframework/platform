@@ -21,7 +21,7 @@ func retirementRecoveryRow(t *testing.T, f *recoveryFixture) registry.Route {
 	t.Helper()
 	o := f.read()
 	var err error
-	o, err = hostclaim.Update(t.Context(), f.claims, o, hostclaim.BeginDelete("delete-1", "console", `"record-etag"`, f.now, nil, nil))
+	o, err = hostclaim.Update(t.Context(), f.claims, o, hostclaim.BeginDelete("delete-1", "console", `"record-etag"`, f.now, nil, nil, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

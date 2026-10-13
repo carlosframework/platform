@@ -402,7 +402,7 @@ func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
 	return !recordOnFleet && !boxOnFleet
 }
 
-// routeFor is the one answer to "what route does this record describe". The
+// RouteFor is the one answer to "what route does this record describe". The
 // mint path builds from it and the adoption match test (design §4.2)
 // compares against it — one function, so a shape the reconciler would mint
 // and a shape it will adopt can never drift apart.
@@ -422,7 +422,7 @@ func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
 // move a flat row to. Only the mint branch passes true, from
 // ReconcileConfig.Layout; the drift and adoption comparisons derive flat
 // and judge a nested row by NestedPaths.
-func routeFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolicy) registry.Route {
+func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolicy) registry.Route {
 	rt := registry.Route{
 		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(), Unit: rec.Unit,
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
@@ -1189,7 +1189,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			log.Printf("provision: %s: not minted this pass: the app's update policy could not be read", rec.Host)
 			continue
 		}
-		nr := routeFor(rec, cfg.DataDir, seed, nested, p)
+		nr := RouteFor(rec, cfg.DataDir, seed, nested, p)
 		// A box that cannot provide this instance's config must not
 		// admit it: it would start without its secrets, and a keyed
 		// sibling would be left with a route that lost the race to one
@@ -1307,7 +1307,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// by design (the layout pass moved them), so when that is the
 				// only difference the line says so, rather than pointing an
 				// operator at `carlos remove`.
-				want := routeFor(rec, cfg.DataDir, seed, false, p)
+				want := RouteFor(rec, cfg.DataDir, seed, false, p)
 				unitDrift := rec.Unit != "" && want.Unit != existing.Unit
 				if want.Kind != existing.Kind || unitDrift ||
 					want.Socket != existing.Socket || want.DBPath != existing.DBPath {
@@ -1334,7 +1334,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// A hand-added row on a nested box (`carlos add` there mints
 				// nested too) matches the record at the nested paths; the row's
 				// own shape says which derivation to compare against.
-				want := routeFor(rec, cfg.DataDir, seed, NestedPaths(cfg.DataDir, existing), p)
+				want := RouteFor(rec, cfg.DataDir, seed, NestedPaths(cfg.DataDir, existing), p)
 				if reason := shapeMismatch(existing, want); reason != "" {
 					log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
 						rec.Host, reason)
@@ -1508,7 +1508,7 @@ func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, 
 		log.Printf("provision: %s: not minted this pass: the app's update policy could not be read", rec.Host)
 		return
 	}
-	nr := routeFor(rec, cfg.DataDir, seed, false, policy)
+	nr := RouteFor(rec, cfg.DataDir, seed, false, policy)
 	nr.Status, nr.HoldOp = status, op
 	if cfg.ConfigGate != nil {
 		if err := cfg.ConfigGate(ctx, nr); err != nil {

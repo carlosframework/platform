@@ -249,7 +249,7 @@ func TestAdmitWriterBoundToOperationAndPhase(t *testing.T) {
 			stale := AdmitWriter(Admission{Region: "ie", PredecessorRegion: "ie", Box: "adi-knitting", Mode: "cold", NewGeneration: "gen_a"})
 			var err error
 			if change == "delete" {
-				o, err = Update(ctx, s, o, BeginDelete("d1", "console", "etag", time.Now(), nil, nil))
+				o, err = Update(ctx, s, o, BeginDelete("d1", "console", "etag", time.Now(), nil, nil, ""))
 			} else {
 				o, err = Update(ctx, s, o, func(c *Claim) error {
 					if change == "operation" {
@@ -302,7 +302,7 @@ func TestAdmitWriterSurvivesOperationReplacement(t *testing.T) {
 				t.Fatalf("admitted holder = %+v", writer)
 			}
 			if transition == "delete" {
-				o, err = Update(ctx, s, o, BeginDelete("d1", "console", "etag", time.Now(), nil, nil))
+				o, err = Update(ctx, s, o, BeginDelete("d1", "console", "etag", time.Now(), nil, nil, ""))
 			} else {
 				o, err = Update(ctx, s, o, func(c *Claim) error {
 					c.Op = Op{Kind: KindMoving, ID: "m1", Phase: "probe", Exec: "boxT"}

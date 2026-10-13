@@ -973,7 +973,10 @@ type Service struct {
 	liveExecGate func(rt registry.Route, build string) error
 	liveGateSaid map[string]string
 
-	fences            map[string]uint64
+	fences map[string]uint64
+	// fenceOwners names the owner of an owned fence (FenceAndStopAs), by
+	// host. A fence installed any other way has no entry. Under a.mu.
+	fenceOwners       map[string]string
 	tokenPreparations map[string]chan struct{}
 	stopHistory       map[string]*stopObservation
 	// straySidecars are legacy sidecars whose termination is unproven, per

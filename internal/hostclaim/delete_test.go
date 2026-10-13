@@ -39,7 +39,7 @@ func TestDeleteParkFree(t *testing.T) {
 	now := time.Date(2026, 10, 4, 2, 0, 0, 0, time.UTC)
 	o := servingClaim(t, ctx, s)
 	inc, stamp := o.Claim.Holder.Incarnation, o.Claim.Holder.Stamp
-	o, err := Update(ctx, s, o, BeginDelete("op_d1", "console", `"etag1"`, now, nil, nil))
+	o, err := Update(ctx, s, o, BeginDelete("op_d1", "console", `"etag1"`, now, nil, nil, ""))
 	if err != nil || o.Claim.Op.Kind != KindDeleting || o.Claim.Op.Intent["etag"] != `"etag1"` {
 		t.Fatalf("begin delete = %+v, %v", o.Claim, err)
 	}
@@ -77,7 +77,7 @@ func TestIncompleteTouchedParksEverywhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	regions, boxes := []string{"ie", "uk", "us"}, []string{"b1", "b2"}
-	o, err = Update(ctx, s, o, BeginDelete("op_d1", "console", `"e"`, now, regions, boxes))
+	o, err = Update(ctx, s, o, BeginDelete("op_d1", "console", `"e"`, now, regions, boxes, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestIncompleteAdoptionPreservesParkingTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	regions := []string{"ie"}
-	o, err = Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), regions, nil))
+	o, err = Update(ctx, s, o, BeginDelete("op_d", "console", `"e"`, time.Now(), regions, nil, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

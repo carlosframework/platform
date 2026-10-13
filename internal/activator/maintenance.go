@@ -51,7 +51,7 @@ func (o *stopObservation) complete() bool {
 // ErrStopUnproven guarantees this call installed a fence, but proves no stop.
 // A missing entry is not evidence that a prior process or replica stopped.
 func (a *Service) FenceAndStop(ctx context.Context, host string, generation uint64) (*StopEvidence, error) {
-	return a.fenceAndStop(ctx, host, generation, false)
+	return a.fenceAndStop(ctx, host, generation, false, "")
 }
 
 // FenceAndStopIfUnfenced is FenceAndStop for a caller that must never take
@@ -62,10 +62,28 @@ func (a *Service) FenceAndStop(ctx context.Context, host string, generation uint
 // generation, it answers ErrFenceHeld, installs nothing and stops nothing.
 // Otherwise it is FenceAndStop, answers included.
 func (a *Service) FenceAndStopIfUnfenced(ctx context.Context, host string, generation uint64) (*StopEvidence, error) {
-	return a.fenceAndStop(ctx, host, generation, true)
+	return a.fenceAndStop(ctx, host, generation, true, "")
 }
 
-func (a *Service) fenceAndStop(ctx context.Context, host string, generation uint64, exclusive bool) (*StopEvidence, error) {
+// FenceAndStopAs is FenceAndStopIfUnfenced for a caller that must be able
+// to meet its own fence again: a retry after a lost answer, or after the
+// caller's own later step failed. owner is the caller's persisted name for
+// this one fence. Under the lock that installs, a held fence is the
+// caller's only when it was installed by FenceAndStopAs with exactly this
+// owner at exactly this generation; then the call is FenceAndStop under it
+// (it re-collects the stop evidence). Any other held fence, of any
+// generation and however installed, answers ErrFenceHeld, installs nothing
+// and stops nothing. Fences live only in this process, so after a restart
+// no fence is the caller's, whatever it persisted. An empty owner is
+// ErrFenceGeneration.
+func (a *Service) FenceAndStopAs(ctx context.Context, host string, generation uint64, owner string) (*StopEvidence, error) {
+	if owner == "" {
+		return nil, ErrFenceGeneration
+	}
+	return a.fenceAndStop(ctx, host, generation, true, owner)
+}
+
+func (a *Service) fenceAndStop(ctx context.Context, host string, generation uint64, exclusive bool, owner string) (*StopEvidence, error) {
 	if a == nil || !controlname.ValidHostShape(host) || generation == 0 {
 		return nil, ErrFenceGeneration
 	}
@@ -100,17 +118,32 @@ func (a *Service) fenceAndStop(ctx context.Context, host string, generation uint
 			a.fences = make(map[string]uint64)
 		}
 		prior := a.fences[host]
+		own := owner != "" && prior == generation && a.fenceOwners[host] == owner
 		// Only before this call installs: on a later round of the loop the
 		// fence held is this call's own.
-		if exclusive && !installed && prior != 0 {
+		if exclusive && !installed && prior != 0 && !own {
 			a.mu.Unlock()
 			return nil, ErrFenceHeld
+		}
+		if owner != "" && installed && !own {
+			// An owned fence replaced while this call waited is no longer
+			// this call's: it installed one, and proves nothing more.
+			a.mu.Unlock()
+			return nil, ErrStopUnproven
 		}
 		if prior > generation {
 			a.mu.Unlock()
 			return nil, ErrFenceGeneration
 		}
 		a.fences[host] = generation
+		if owner != "" {
+			if a.fenceOwners == nil {
+				a.fenceOwners = make(map[string]string)
+			}
+			a.fenceOwners[host] = owner
+		} else {
+			delete(a.fenceOwners, host)
+		}
 		installed = true
 		e := a.entries[host]
 		if e == nil {
@@ -165,6 +198,25 @@ func (a *Service) LiftFence(host string, generation uint64) bool {
 		return false
 	}
 	delete(a.fences, host)
+	delete(a.fenceOwners, host)
+	return true
+}
+
+// LiftFenceAs is LiftFence for an owned fence: it lifts host's fence only
+// when it is exactly the one FenceAndStopAs installed with owner at
+// generation, and reports whether it lifted anything. A fence another
+// operation installed at the same generation stays.
+func (a *Service) LiftFenceAs(host string, generation uint64, owner string) bool {
+	if a == nil || generation == 0 || owner == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fences[host] != generation || a.fenceOwners[host] != owner {
+		return false
+	}
+	delete(a.fences, host)
+	delete(a.fenceOwners, host)
 	return true
 }
 

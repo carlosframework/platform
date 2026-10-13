@@ -28,10 +28,13 @@ func union(known, supplied []string) []string {
 	return result
 }
 
-func BeginDelete(opID, by, recordETag string, now time.Time, allRegions, allBoxes []string) func(*Claim) error {
+// BeginDelete starts a delete from serving. fencedCompletion is
+// StartGuard's (ruling 86): the completion box whose termination fence the
+// caller verified, or "".
+func BeginDelete(opID, by, recordETag string, now time.Time, allRegions, allBoxes []string, fencedCompletion string) func(*Claim) error {
 	return func(c *Claim) error {
 		regions, boxes := WriteSet(c, allRegions, allBoxes)
-		if err := StartGuard(c, regions, boxes); err != nil {
+		if err := StartGuard(c, regions, boxes, fencedCompletion); err != nil {
 			return err
 		}
 		if opID == "" || recordETag == "" {

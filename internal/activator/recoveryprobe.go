@@ -321,8 +321,11 @@ func (a *Service) reviewRecoveryHold(e *actEntry) {
 		// The entry retains both the observed fence and the adapter's
 		// owning generation. Check and remove under the same lock as the
 		// hold transition; never lift a replacement operation's fence.
+		// A lift clears an owned fence's owner with it (FenceAndStopAs),
+		// so no owner outlives its fence.
 		if e.recoveryPolicy.RecoveryFence != 0 && a.fences[e.host] == e.recoveryPolicy.RecoveryFence {
 			delete(a.fences, e.host)
+			delete(a.fenceOwners, e.host)
 		}
 		log.Printf("activator: %s source opened on the recovery probe's session; serving", e.host)
 		if e.gen.N != 0 {

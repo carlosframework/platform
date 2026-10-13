@@ -40,6 +40,14 @@ var ErrEscapes = errors.New("instancefs: path escapes its directory")
 // the files this package reads on a tenant's behalf.
 var ErrNotRegular = errors.New("instancefs: not a regular file")
 
+// ErrDirUnopened wraps whatever kept OpenBeneathOrAbsent from opening its
+// directory: never evidence that the name is absent.
+var ErrDirUnopened = errors.New("instancefs: the directory could not be opened")
+
+// ErrNotDir is returned when OpenDirBeneath resolves to anything other
+// than a directory: a file, or a FIFO, which it never waits on.
+var ErrNotDir = errors.New("instancefs: not a directory")
+
 // ErrOpenat2Unavailable is what SelfCheck returns when this process cannot
 // make the openat2 call every function here is built on. The one cause
 // seen in practice is the unit's own hardening: systemd's RestrictSUIDSGID=
@@ -99,12 +107,31 @@ func ReadBeneathLimit(dir, name string, max int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return readLimit(f, filepath.Join(dir, name), max)
+}
+
+// ReadBeneathLimitOrAbsent is ReadBeneathLimit with absence decided by
+// OpenBeneathOrAbsent: absent only when name was not found beneath the one
+// descriptor dir was opened as. Every other failure, a dir that would not
+// open included, is an error.
+func ReadBeneathLimitOrAbsent(dir, name string, max int64) ([]byte, bool, error) {
+	f, absent, err := OpenBeneathOrAbsent(dir, name)
+	if err != nil || absent {
+		return nil, absent, err
+	}
+	defer f.Close()
+	b, err := readLimit(f, filepath.Join(dir, name), max)
+	return b, false, err
+}
+
+// readLimit reads f whole, refusing more than max bytes.
+func readLimit(f *os.File, path string, max int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(f, max+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(b)) > max {
-		return nil, fmt.Errorf("%w: %s over %d bytes", ErrTooLarge, filepath.Join(dir, name), max)
+		return nil, fmt.Errorf("%w: %s over %d bytes", ErrTooLarge, path, max)
 	}
 	return b, nil
 }

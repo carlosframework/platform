@@ -190,6 +190,24 @@ func VerifyHeldLive(ctx context.Context, s Store, optDir string, rt registry.Rou
 	if err := heldShape(rt, version); err != nil {
 		return err
 	}
+	return verifyHeldLive(ctx, s, optDir, rt, version, proof, lock)
+}
+
+// VerifyHeldLiveUnder is VerifyHeldLive for a held row under the host
+// claim (region HA Task 8c), as MaterializeHeldUnder is MaterializeHeld's:
+// the same reading under the same lock, with heldShape in place of the
+// CARLOS_HOST_CLAIM refusal. It writes nothing; the claim's selection
+// authorized the publication it reads.
+func VerifyHeldLiveUnder(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, lock func(read func() error) error) error {
+	if err := heldShape(rt, version); err != nil {
+		return err
+	}
+	return verifyHeldLive(ctx, s, optDir, rt, version, proof, lock)
+}
+
+// verifyHeldLive is VerifyHeldLive and VerifyHeldLiveUnder after their
+// shape checks.
+func verifyHeldLive(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, lock func(read func() error) error) error {
 	if proof == nil {
 		return errHeldNoProofGate
 	}
