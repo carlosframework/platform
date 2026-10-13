@@ -1,5 +1,96 @@
 {
   "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "v0.26.0": {
+    "Two builds at once, off until your deployment turns it on.": [
+      "zdd-1-generations",
+      "zdd-2-containment",
+      "zdd-3-swap",
+      "zdd-4-release-side",
+      "zdd-5-scheduler",
+      "zdd-6-surfaces",
+      "zdd-flag-readiness"
+    ],
+    "`carlos deploy` follows the rollout box by box.": [
+      "zdd-6-surfaces",
+      "zdd-flag-readiness"
+    ],
+    "`carlos instances list` shows two builds.": [
+      "zdd-4-release-side",
+      "zdd-6-surfaces"
+    ],
+    "Choose how each instance takes new builds.": [
+      "settings-3-console-settings",
+      "settings-4-root-applies",
+      "settings-5-surfaces"
+    ],
+    "Read a database as it was.": [
+      "db-pull-at",
+      "hibernate-retention"
+    ],
+    "Channel digests.": [
+      "settings-1-pointer-digests"
+    ],
+    "`carlos releases authorize <app> <version>`, for operators.": [
+      "settings-2-promotion-records"
+    ],
+    "What an instance is started with.": [
+      "fix-roll-incident-256"
+    ],
+    "`carlos move`, off until your deployment turns moves on.": [
+      "moves-phase1",
+      "moves-phase1-2",
+      "moves-phase1-3",
+      "moves-phase1-3b",
+      "moves-phase1-3c",
+      "moves-phase1-4",
+      "moves-phase1-5",
+      "moves-phase1-5b",
+      "moves-phase1-5c",
+      "moves-phase1-5d",
+      "moves-phase1-5e",
+      "moves-phase1-5f",
+      "moves-phase1-6",
+      "moves-phase1-7",
+      "moves-cut-guard"
+    ],
+    "Smaller fixes.": [
+      "stage-stream-artifact",
+      "zdd-6-surfaces",
+      "setenv-box-route-error"
+    ],
+    "After each box updates, restart `carlos-instance-control.service` on it.": [
+      "fix-roll-incident-256"
+    ],
+    "Before any box rolls, run the instance key checks.": [
+      "instance-key-provision",
+      "instance-key-build"
+    ],
+    "Root ignores AWS profile, endpoint and trust-store settings.": [
+      "fix/267-credentials",
+      "fix/267-adopt-writes",
+      "docs/267-remote-host"
+    ],
+    "Host claims: every roster reader first.": [
+      "feat/hostclaim-home-region",
+      "fix/home-region-followups"
+    ],
+    "Digests: writers before readers.": [
+      "settings-1-pointer-digests"
+    ],
+    "Instance update settings wait for every box.": [
+      "settings-4-root-applies",
+      "settings-5-surfaces"
+    ],
+    "Remove the staging memory drop-ins after the roll.": [
+      "stage-stream-artifact"
+    ],
+    "The `deployment-buckets` module now guards fence writes.": [
+      "feat/hostclaim-activation"
+    ],
+    "Files left behind by earlier moves.": [
+      "fix-roll-incident-256"
+    ]
+  },
   "v0.25.0": {
     "Each instance runs in its own box.": [
       "tenant-iso-default-nested",
