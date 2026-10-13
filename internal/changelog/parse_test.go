@@ -1,6 +1,7 @@
 package changelog
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -124,5 +125,119 @@ func TestCLIDocLinks(t *testing.T) {
 	want := []string{"/docs/cli#carlos-db", "/docs/cli#carlos-store-scan", "/docs/cli#carlos-services"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("CLIDocLinks = %v, want %v", got, want)
+	}
+}
+
+// flatGolden is ParseNotes(bulletNotes) marshalled by the parser before
+// nested items existed. Notes without a nested list must keep it byte for
+// byte, so a reader that predates items sees no change.
+const flatGolden = "{\"form\":\"bullets\",\"sections\":[{\"title\":\"\",\"bullets\":[{\"md\":\"**Canaries have a one-label address, and can be created again.** A canary's host is now `\\u003cname\\u003e-\\u003capp\\u003e`. You need this release's CLI.\"},{\"md\":\"**One address, one app.** `carlos instances create` and `carlos canary` are refused when another app holds the host.\\nIt continues here.\"}]},{\"title\":\"For operators\",\"bullets\":[{\"md\":\"**Check every box's secrets key before rolling the boxes.** A box now takes an exec instance only if it can open the config.\"}]}]}"
+
+func TestParseNotesFlatUnchanged(t *testing.T) {
+	got, err := json.Marshal(ParseNotes(bulletNotes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != flatGolden {
+		t.Fatalf("flat notes changed:\n got %s\nwant %s", got, flatGolden)
+	}
+}
+
+// nestedNotes is the v0.26.0 operator bullets that carry a sub-list, as
+// published, with a flat bullet between and after them.
+const nestedNotes = "carlos v0.26.0 (platform 09c5a4a5, 2026-10-13)\n" +
+	"\n" +
+	"**For operators**\n" +
+	"\n" +
+	"- **Before any box rolls, run the instance key checks.** This release writes a `CARLOS_INSTANCE_KEY` into each instance's `<host>.env` the first time it starts, and starts a replica only with its home's key.\n" +
+	"\n" +
+	"  - On every box, `find <data> -maxdepth 1 -name '*.env' -type l` must print nothing. A `<host>.env` that is a symlink now fails that instance's start. Stop the instance, replace the link with the real file, and treat the token in it as leaked.\n" +
+	"  - On every box with a replica (`sqlite3 <data>/registry.db \"select host from routes where replica=1\"`), compare each replica's key with its home's. A key is the last `CARLOS_INSTANCE_KEY` line of `<host>.env`, or of `<host>.config.env` when `<host>.env` has none, in the data directory for a flat instance or the instance's own directory for an isolated one. Where the two match, add `<replica-host>=<sha256 of the key>` to `/etc/carlos/replica-home-keys` on the replica's box before it rolls. Write the whole list to a temporary file in `/etc/carlos`, make it root:carlos 0640, and rename it into place. Where they differ, the replica is refused after the roll. Tell its owner first.\n" +
+	"  - A replica with no key keeps starting where it has a control socket, but its legacy sidecar and any worker row of its own stop at the roll. List them on each box with a replica, and tell their owners.\n" +
+	"  - Check the agent can read the list: `sudo -u <agent user> test -r /etc/carlos/replica-home-keys && echo ok` must print `ok`.\n" +
+	"  - After the roll, `journalctl -u carlos-edge --since '<roll time>' | grep 'agent: instance keys:'` must show `0 failed`.\n" +
+	"\n" +
+	"- **Root ignores AWS profile, endpoint and trust-store settings.** A box's root processes now ignore `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_CA_BUNDLE`, the `AWS_ENDPOINT_URL` variables, `SSL_CERT_FILE`, `SSL_CERT_DIR` and shared AWS config files, and log an alert when one is set. Before rolling, check that no box's host.env depends on them. On a box outside AWS, `/etc/carlos/credentials` must hold only static keys under `[default]`. The agent rewrites it as root:carlos 0640 on every start.\n" +
+	"\n" +
+	"- **Every dormant switch stays off.** Leave each of these unset, and run none of the commands named, until its own rollout is approved.\n" +
+	"\n" +
+	"  - `CARLOS_SWAP` on every box. Two builds at once still has open items, and only the exact word `overlap` arms it.\n" +
+	"  - `CARLOS_MOVES_PHASE1` on the console and every box. Don't publish a moves protocol floor (`control/moves-protocol.json`) either.\n" +
+	"  - `CARLOS_HOST_CLAIM`, `CARLOS_HOST_CLAIM_ORIGINS` and `CARLOS_HOST_CLAIM_RETIRED_LOCATIONS` on the console and every box, and `CARLOS_CONSOLE_ID` on the console. Don't run `carlos system guard-arm` or `carlos system journal-migrate`.\n" +
+	"  - `CARLOS_REGION_HA` on every box.\n" +
+	"  - `CONSOLE_APP_REGIONS` and `CARLOS_TEMPORARY_APPS` on the console.\n" +
+	"  - `CARLOS_REQUIRE_POINTER_DIGEST` on every box. Don't run `carlos channels digests on` yet.\n" +
+	"\n" +
+	"- **Host claims: every roster reader first.** Binaries older than this release reject a signed roster that names a home region. So before anyone publishes the home designation, every reader of `control/host-actors.json` must run this release: every console, every box's agent and root services, the update and rollback tools, and any offline or recovery binary. The designation is write-once, and this roll doesn't publish it.\n" +
+	"\n" +
+	"Verify a download against `SHA256SUMS.txt`. `SHA256SUMS.txt.sig` is the ed25519 signature (base64) over that file, and `carlos update` checks it against its embedded key.\n"
+
+var instanceKeyItems = []string{
+	"On every box, `find <data> -maxdepth 1 -name '*.env' -type l` must print nothing. A `<host>.env` that is a symlink now fails that instance's start. Stop the instance, replace the link with the real file, and treat the token in it as leaked.",
+	"On every box with a replica (`sqlite3 <data>/registry.db \"select host from routes where replica=1\"`), compare each replica's key with its home's. A key is the last `CARLOS_INSTANCE_KEY` line of `<host>.env`, or of `<host>.config.env` when `<host>.env` has none, in the data directory for a flat instance or the instance's own directory for an isolated one. Where the two match, add `<replica-host>=<sha256 of the key>` to `/etc/carlos/replica-home-keys` on the replica's box before it rolls. Write the whole list to a temporary file in `/etc/carlos`, make it root:carlos 0640, and rename it into place. Where they differ, the replica is refused after the roll. Tell its owner first.",
+	"A replica with no key keeps starting where it has a control socket, but its legacy sidecar and any worker row of its own stop at the roll. List them on each box with a replica, and tell their owners.",
+	"Check the agent can read the list: `sudo -u <agent user> test -r /etc/carlos/replica-home-keys && echo ok` must print `ok`.",
+	"After the roll, `journalctl -u carlos-edge --since '<roll time>' | grep 'agent: instance keys:'` must show `0 failed`.",
+}
+var dormantItems = []string{
+	"`CARLOS_SWAP` on every box. Two builds at once still has open items, and only the exact word `overlap` arms it.",
+	"`CARLOS_MOVES_PHASE1` on the console and every box. Don't publish a moves protocol floor (`control/moves-protocol.json`) either.",
+	"`CARLOS_HOST_CLAIM`, `CARLOS_HOST_CLAIM_ORIGINS` and `CARLOS_HOST_CLAIM_RETIRED_LOCATIONS` on the console and every box, and `CARLOS_CONSOLE_ID` on the console. Don't run `carlos system guard-arm` or `carlos system journal-migrate`.",
+	"`CARLOS_REGION_HA` on every box.",
+	"`CONSOLE_APP_REGIONS` and `CARLOS_TEMPORARY_APPS` on the console.",
+	"`CARLOS_REQUIRE_POINTER_DIGEST` on every box. Don't run `carlos channels digests on` yet.",
+}
+
+func TestParseNotesNestedItems(t *testing.T) {
+	n := ParseNotes(nestedNotes)
+	if n.Form != "bullets" || len(n.Sections) != 1 || n.Sections[0].Title != "For operators" {
+		t.Fatalf("notes = %+v", n)
+	}
+	b := n.Sections[0].Bullets
+	if len(b) != 4 {
+		t.Fatalf("got %d bullets, want 4: %+v", len(b), b)
+	}
+	want := []struct {
+		lead  string
+		items []string
+	}{
+		{"Before any box rolls, run the instance key checks.", instanceKeyItems},
+		{"Root ignores AWS profile, endpoint and trust-store settings.", nil},
+		{"Every dormant switch stays off.", dormantItems},
+		{"Host claims: every roster reader first.", nil},
+	}
+	for i, w := range want {
+		if b[i].Lead != w.lead {
+			t.Errorf("bullet %d lead = %q, want %q", i, b[i].Lead, w.lead)
+		}
+		if !reflect.DeepEqual(b[i].Items, w.items) {
+			t.Errorf("bullet %d items = %q, want %q", i, b[i].Items, w.items)
+		}
+		if strings.Contains(b[i].MD, "\n") {
+			t.Errorf("bullet %d md took a nested line: %q", i, b[i].MD)
+		}
+	}
+	if len(instanceKeyItems) != 5 || len(dormantItems) != 6 {
+		t.Fatalf("fixture lists: %d and %d items", len(instanceKeyItems), len(dormantItems))
+	}
+	out, err := json.Marshal(b[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), `"items"`) {
+		t.Errorf("a flat bullet marshals items: %s", out)
+	}
+}
+
+func TestParseNotesNestedItemContinuation(t *testing.T) {
+	body := "carlos v0.26.0 (platform 09c5a4a5, 2026-10-13)\n\n" +
+		"- **A.** a.\n  - one\n    more of one\n  - two\n\n" +
+		"after a gap, outside any bullet\n\n- **B.** b.\n"
+	b := ParseNotes(body).Sections[0].Bullets
+	if len(b) != 2 || b[0].MD != "**A.** a." || !reflect.DeepEqual(b[0].Items, []string{"one\nmore of one", "two"}) {
+		t.Fatalf("bullets = %+v", b)
+	}
+	if b[1].MD != "**B.** b." || b[1].Items != nil {
+		t.Fatalf("second bullet = %+v", b[1])
 	}
 }

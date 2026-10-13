@@ -66,7 +66,10 @@ type NoteSection struct {
 }
 
 type Bullet struct {
-	MD       string   `json:"md"`
+	MD string `json:"md"`
+	// Items is the bullet's nested list, one markdown string per item, in
+	// order. It is optional: a reader that predates it renders MD alone.
+	Items    []string `json:"items,omitempty"`
 	Lead     string   `json:"-"`
 	Branches []string `json:"branches,omitempty"`
 	Docs     []string `json:"docs,omitempty"`
@@ -77,6 +80,7 @@ var (
 	sectionRe    = regexp.MustCompile(`^\*\*([^*]+)\*\*\s*$`)
 	leadRe       = regexp.MustCompile(`^\*\*(.+?)\*\*`)
 	headingRe    = regexp.MustCompile(`^(#{1,6})(\s)`)
+	nestedItemRe = regexp.MustCompile(`^(?:  +|\t+)[-*+]\s+(.*)$`)
 )
 
 // ParseNotes reads a release body. The boilerplate every release repeats
@@ -110,12 +114,21 @@ func parseBullets(lines []string) *Notes {
 	n := &Notes{Form: "bullets"}
 	cur := &NoteSection{}
 	var b *Bullet
+	// gap is a blank line since b's last line. The bullet stays open
+	// across it, so an indented list after the blank still nests under it;
+	// any other line after a gap closes the bullet, as a blank line always
+	// did. inItem is whether b's last line belongs to its last nested item.
+	gap, inItem := false, false
 	flush := func() {
 		if b != nil {
 			b.MD = strings.TrimSpace(b.MD)
+			for i := range b.Items {
+				b.Items[i] = strings.TrimSpace(b.Items[i])
+			}
 			cur.Bullets = append(cur.Bullets, *b)
 			b = nil
 		}
+		gap, inItem = false, false
 	}
 	for _, l := range lines {
 		t := strings.TrimSpace(l)
@@ -129,6 +142,9 @@ func parseBullets(lines []string) *Notes {
 			if m := leadRe.FindStringSubmatch(md); m != nil {
 				b.Lead = m[1]
 			}
+		case b != nil && nestedItemRe.MatchString(l):
+			b.Items = append(b.Items, nestedItemRe.FindStringSubmatch(l)[1])
+			gap, inItem = false, true
 		case sectionRe.MatchString(t):
 			flush()
 			if len(cur.Bullets) > 0 || cur.Title != "" {
@@ -136,7 +152,13 @@ func parseBullets(lines []string) *Notes {
 			}
 			cur = &NoteSection{Title: sectionRe.FindStringSubmatch(t)[1]}
 		case t == "":
+			if b != nil {
+				gap = true
+			}
+		case b != nil && gap:
 			flush()
+		case b != nil && inItem:
+			b.Items[len(b.Items)-1] += "\n" + t
 		case b != nil:
 			b.MD += "\n" + t
 		}

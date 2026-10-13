@@ -222,7 +222,7 @@ func (b *builder) release(t Tag, earlier []Release) (*Release, error) {
 		for si := range notesSections(r.Notes) {
 			for bi := range r.Notes.Sections[si].Bullets {
 				bl := &r.Notes.Sections[si].Bullets[bi]
-				bl.Docs = capped(CLIDocLinks(bl.MD, b.cliHeadings))
+				bl.Docs = capped(CLIDocLinks(strings.Join(append([]string{bl.MD}, bl.Items...), "\n"), b.cliHeadings))
 			}
 		}
 	}
