@@ -423,21 +423,21 @@ This branch's rows take MV-N450 to MV-N499 (Ruling F13: each a pending row in th
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N450 | internal/console/movesrecovery.go | carlos move target terminated before returning its writes: <host> | pending |
-| MV-N451 | internal/console/movesrecovery.go | <box> in <to> was terminated after it wrote data it had not returned to <from>. the move <id> of <host> cannot finish on its own. run carlos move resolve --host <host> --declare-lost <box> to move <host> back to <from>. | pending |
+| MV-N450 | internal/console/movesrecovery.go | carlos move target terminated before returning its writes: <host> | approved |
+| MV-N451 | internal/console/movesrecovery.go | <box> in <to> was terminated after it wrote data it had not returned to <from>. the move <id> of <host> cannot finish on its own. run carlos move resolve --host <host> --declare-lost <box> to move <host> back to <from>. | approved |
 
 Task 7's row is T7's reason under the claim (Paul's T7 ruling of 2026-10-12). With host claims on, T7 stages the source's release on the target and checks it, and leaves the publication to the landing. When this box cannot write its version store, the release is not staged and there is no root stage pass to relay it to, so `carlos move status` shows MV-N455 while the move prepares.
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N455 | internal/host/movesreport.go | the release is not staged on this box yet | pending |
+| MV-N455 | internal/host/movesreport.go | the release is not staged on this box yet | approved |
 
 Task 6's two rows are the prepared files manifest's refusal (C8, ruling Q3). `local` writes the prepared manifest create-only under the location's `files/g-<op>/` and a replay reads its own bytes back; a manifest already at that key that is not this install's is not the install's to replace, so the landing rolls back (MV-N454, the sentence `carlos move status` shows, beside MV-N180 for an occupied files directory) and a dirty return goes stuck (MV-N456, beside MV-N307). MV-N457 to MV-N459 are reserved and unused.
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N454 | internal/provision/provision.go | the destination already holds a files manifest this move did not write | pending |
-| MV-N456 | internal/provision/provision.go | the source already holds a files manifest the return did not write | pending |
+| MV-N454 | internal/provision/provision.go | the destination already holds a files manifest this move did not write | approved |
+| MV-N456 | internal/provision/provision.go | the source already holds a files manifest the return did not write | approved |
 
 ## Region HA completion barrier
 
@@ -446,3 +446,5 @@ Paul's copy review of 2026-10-12 (region HA stage B, final review minor 9). The 
 | id | file | text | status |
 |---|---|---|---|
 | MV-N500 | internal/console/apiinstancemove.go | the instance's last relocation is still finishing. try again in a few minutes | approved |
+
+The five rows added after Plan 12 (MV-N450, MV-N451, MV-N454, MV-N455 and MV-N456) were approved by Paul on 2026-10-13 with no edits.
