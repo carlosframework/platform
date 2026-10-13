@@ -67,6 +67,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
@@ -1007,6 +1008,7 @@ type configAdmitter interface {
 const configRefusedRetryAfter = 30
 
 var errWakeTimeout = errors.New("timed out waiting for instance wake")
+var errStartupStopped = errors.New("activator stopped during startup")
 
 // Service is the activator (Eleven's activatorSvc). It structurally satisfies
 // the edge package's Activator interface — the edge never imports this
@@ -1014,6 +1016,13 @@ var errWakeTimeout = errors.New("timed out waiting for instance wake")
 // edge.Cache and edge.ListenControl; serve calls edge.MarkAnswered), and the
 // seam back is the interface the edge declares for itself.
 type Service struct {
+	// Startup gates admission while the agent recovers installations. Set before publication.
+	Startup <-chan struct{}
+	// startupSeenAt is when serve first found Startup closed (unix nanos,
+	// 0 until then): requests in the window after it may carry a proxy the
+	// edge chose before recovery moved their upstream.
+	startupSeenAt atomic.Int64
+
 	cfg     Config
 	backend Backend
 	due     DueStore
@@ -1272,6 +1281,46 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 	return a
 }
 
+// startupFreshWindow bounds how long after startup completes a request's
+// route is re-checked against the registry (serve). A proxy the edge chose
+// before Startup closed reaches serve within milliseconds; the window is
+// generous, and costs one registry read per hibernating request inside it.
+const startupFreshWindow = 2 * time.Minute
+
+// nearStartup reports whether this request is within startupFreshWindow of
+// the first time serve found Startup closed. The first observation is at or
+// after the real close, so a request racing the close is always inside it.
+func (a *Service) nearStartup() bool {
+	now := time.Now().UnixNano()
+	at := a.startupSeenAt.Load()
+	if at == 0 {
+		if a.startupSeenAt.CompareAndSwap(0, now) {
+			return true
+		}
+		at = a.startupSeenAt.Load()
+	}
+	return now-at < int64(startupFreshWindow)
+}
+
+func (a *Service) awaitStartup(ctx context.Context, deadline <-chan time.Time) error {
+	if a.Startup == nil {
+		return nil
+	}
+	select {
+	case <-a.Startup:
+		if a.lifeCtx.Err() != nil {
+			return errStartupStopped
+		}
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.lifeCtx.Done():
+		return errStartupStopped
+	case <-deadline:
+		return errWakeTimeout
+	}
+}
+
 // begin registers a request against rt's instance, waking it if asleep.
 //
 // stamp is what separates a visitor from the platform's own clock. Both take
@@ -1284,6 +1333,9 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
 	arrival := time.Now()
+	if err := a.awaitStartup(ctx, deadline.C); err != nil {
+		return nil, err
+	}
 	extended := false
 	for {
 		a.mu.Lock()
@@ -1424,6 +1476,9 @@ var errSidecarAsleep = errors.New("instance asleep; sidecar requests do not wake
 func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) error {
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
+	if err := a.awaitStartup(ctx, deadline.C); err != nil {
+		return err
+	}
 	for {
 		a.mu.Lock()
 		if a.fences[rt.Host] != 0 {
@@ -2922,6 +2977,9 @@ func (a *Service) awaitWorkerSettle(ctx context.Context, e *actEntry, proc Proc)
 func (a *Service) WakeWorker(rt registry.Route) error {
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
+	if err := a.awaitStartup(a.lifeCtx, deadline.C); err != nil {
+		return err
+	}
 	arrival := time.Now()
 	extended := false
 	for {
@@ -4117,6 +4175,11 @@ func (a *Service) Start() {
 	// marks the publication dirty for the sweep to retry; it never fails or
 	// blocks Start.
 	_ = a.persistGenerations()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.shuttingDown {
+		return
+	}
 	a.sweepStop = make(chan struct{})
 	a.sweepDone = make(chan struct{})
 	// Sweep well inside the idle window so a sleep happens promptly after it
@@ -4130,6 +4193,13 @@ func (a *Service) Start() {
 	}
 	go func() {
 		defer close(a.sweepDone)
+		if a.Startup != nil {
+			select {
+			case <-a.Startup:
+			case <-a.sweepStop:
+				return
+			}
+		}
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -4783,6 +4853,7 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// below cover the rest.)
 	a.mu.Lock()
 	a.shuttingDown = true
+	sweepStop, sweepDone := a.sweepStop, a.sweepDone
 	a.mu.Unlock()
 	// …and cancel the service lifetime, which TEARS DOWN any worker spawn
 	// already past that check rather than letting the stop below wait it out.
@@ -4797,9 +4868,9 @@ func (a *Service) Shutdown(ctx context.Context) {
 	if a.lifeStop != nil {
 		a.lifeStop()
 	}
-	if a.sweepStop != nil {
-		close(a.sweepStop)
-		<-a.sweepDone
+	if sweepStop != nil {
+		close(sweepStop)
+		<-sweepDone
 	}
 	a.mu.Lock()
 	// The sweeper is stopped as of the line above, so nothing else will ever
@@ -4937,6 +5008,28 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 }
 
 func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler, stamp bool) bool {
+	if rt.Kind == "instance" && rt.Hibernate && a.Startup != nil {
+		deadline := time.NewTimer(wakeWaitBound)
+		err := a.awaitStartup(r.Context(), deadline.C)
+		deadline.Stop()
+		if err != nil {
+			return a.serveWakeError(w, r, rt, err)
+		}
+		// The edge may have chosen rt and its proxy before startup recovery
+		// ran, whether this request waited here or arrived just as Startup
+		// closed. If recovery moved this host's upstream (a layout journal
+		// finished), that proxy points at the old socket: answer as a wake
+		// still in progress, and the retry is routed afresh. Only requests
+		// near startup are checked; after the window the edge's own
+		// selection is current.
+		if a.nearStartup() && a.Routes != nil {
+			if fresh, ferr := a.Routes.Get(rt.Host); ferr == nil && fresh != nil &&
+				(fresh.Socket != rt.Socket || fresh.Addr != rt.Addr) {
+				return a.serveWakeError(w, r, rt, errWakeTimeout)
+			}
+		}
+	}
+
 	a.mu.Lock()
 	fenced := a.fences[rt.Host] != 0
 	a.mu.Unlock()
@@ -4995,40 +5088,44 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 
 	release, err := a.begin(r.Context(), rt, stamp)
 	if err != nil {
-		var held *errLeaseHeld
-		var refused *errConfigRefused
-		switch {
-		case errors.Is(err, ErrFenced):
-			maintenanceResponse(w, r)
-		case errors.As(err, &refused):
-			// Quiet by design: the config guard logs once per host and
-			// publishes the refusal in the box's status snapshot. A line per
-			// request here would bury that one.
-			w.Header().Set("Retry-After", strconv.Itoa(configRefusedRetryAfter))
-			edge.MarkAnswered(r)
-			http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
-		case errors.As(err, &held):
-			retry := int(held.retryAfter/time.Second) + 1
-			w.Header().Set("Retry-After", strconv.Itoa(retry))
-			edge.MarkAnswered(r)
-			http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
-		case errors.Is(err, errWakeTimeout):
-			w.Header().Set("Retry-After", "5")
-			edge.MarkAnswered(r)
-			http.Error(w, "instance is waking; retry shortly", http.StatusServiceUnavailable)
-		case errors.Is(err, context.Canceled):
-			// The client hung up while queued; nothing to write.
-		default:
-			// The wake failure is already the member's platform log error
-			// (this log line, shipped by logsink.go); marking it keeps the
-			// edge from filing the same failure a second time.
-			log.Printf("activator: wake %s: %v", rt.Host, err)
-			edge.MarkAnswered(r)
-			http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
-		}
-		return true
+		return a.serveWakeError(w, r, rt, err)
 	}
 	defer release()
 	proxy.ServeHTTP(w, r)
+	return true
+}
+
+func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
+	var held *errLeaseHeld
+	var refused *errConfigRefused
+	switch {
+	case errors.Is(err, ErrFenced):
+		maintenanceResponse(w, r)
+	case errors.As(err, &refused):
+		// Quiet by design: the config guard logs once per host and
+		// publishes the refusal in the box's status snapshot. A line per
+		// request here would bury that one.
+		w.Header().Set("Retry-After", strconv.Itoa(configRefusedRetryAfter))
+		edge.MarkAnswered(r)
+		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
+	case errors.As(err, &held):
+		retry := int(held.retryAfter/time.Second) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		edge.MarkAnswered(r)
+		http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
+	case errors.Is(err, errWakeTimeout):
+		w.Header().Set("Retry-After", "5")
+		edge.MarkAnswered(r)
+		http.Error(w, "instance is waking; retry shortly", http.StatusServiceUnavailable)
+	case errors.Is(err, context.Canceled):
+		// The client hung up while queued; nothing to write.
+	default:
+		// The wake failure is already the member's platform log error
+		// (this log line, shipped by logsink.go); marking it keeps the
+		// edge from filing the same failure a second time.
+		log.Printf("activator: wake %s: %v", rt.Host, err)
+		edge.MarkAnswered(r)
+		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
+	}
 	return true
 }

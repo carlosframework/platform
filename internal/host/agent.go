@@ -213,6 +213,9 @@ func RunAgent(args []string) { runAgent(args, productionClaimFactory) }
 func runAgent(args []string, buildClaims ClaimFactory) {
 	agentCtx, cancelAgent := context.WithCancel(context.Background())
 	defer cancelAgent()
+	// Startup can stop before children drain; rollout keeps agentCtx until Close.
+	startupCtx, cancelStartup := context.WithCancel(agentCtx)
+	defer cancelStartup()
 	claimCtx, err := claimEntryContext(agentCtx, os.Getenv, openDeployStore)
 	if err != nil {
 		log.Fatalf("agent: host claims: %v", err)
@@ -375,6 +378,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 
 	var act edge.Activator
 	var svc *activator.Service
+	started := make(chan struct{})
+	var startupDone <-chan struct{}
 	if cfg != nil {
 		// Exec children and carlos-app@ unit tenants share one state machine;
 		// the split backend dispatches per route on Backing. Note the arming
@@ -522,24 +527,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if logSink != nil {
 			svc.Logs = logSink
 		}
-		armAlways(svc, reg, dd) // flag on or off
-		var rolloutSink activator.EventSink
-		if logSink != nil { // a typed nil in the interface would not be nil
-			rolloutSink = logSink
-		}
-		armRolloutAndRelay(agentCtx, os.Getenv, svc, reg, dd, rolloutSink, openDeployStore)
-		// The residence-move machinery (issue #331), armed with the
-		// activator: the staging-fallback restore needs a same-region
-		// mirror client, and the move worker needs the service's quiesce
-		// answer. Both are best-effort — a mirror client that cannot
-		// build logs and leaves the fallback dark, exactly like every
-		// other optional duty here.
-		if m, err := lease.NewS3Mirror(context.Background(), cfg.Region, cfg.Region); err != nil {
-			log.Printf("agent: staging-fallback mirror client: %v (restore fallback disarmed)", err)
-		} else {
-			eb.Mirror = m
-		}
-		armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr))
+
 		// The startup sweep (design §6.7): a leftover instance unit from a
 		// previous agent process, one this box's registry no longer holds
 		// a live wake for, is stopped before this process starts spawning
@@ -553,7 +541,32 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// it, which this does not wait for (the edge below must listen
 		// within the update gate, whatever the box's size); on a claim
 		// box, Start alone. The order and the branch are activatorStart's.
-		activatorStart{
+		svc.Startup = started
+		startupDone = activatorStart{
+			Configure: func(_ context.Context) {
+				armAlways(svc, reg, dd) // flag on or off
+				var rolloutSink activator.EventSink
+				if logSink != nil { // a typed nil in the interface would not be nil
+					rolloutSink = logSink
+				}
+				armRolloutAndRelay(agentCtx, os.Getenv, svc, reg, dd, rolloutSink, openDeployStore)
+				// The residence-move machinery (issue #331), armed with the
+				// activator: the staging-fallback restore needs a same-region
+				// mirror client, and the move worker needs the service's quiesce
+				// answer. Both are best-effort — a mirror client that cannot
+				// build logs and leaves the fallback dark, exactly like every
+				// other optional duty here.
+				if m, err := lease.NewS3Mirror(agentCtx, cfg.Region, cfg.Region); err != nil {
+					log.Printf("agent: staging-fallback mirror client: %v (restore fallback disarmed)", err)
+				} else {
+					eb.Mirror = m
+				}
+				armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr))
+			},
+			Ready: func() {
+				close(started)
+				log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
+			},
 			Claims: claims.Writes.Enabled,
 			Sweep: func(ctx context.Context) error {
 				sw, err := eb.Control.Sweep(ctx)
@@ -576,9 +589,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Slot:    svc.PrepareScheduledToken,
 			Publish: armedLayoutPass.Store,
 			Start:   svc.Start,
-		}.Run(context.Background())
+		}.Run(startupCtx)
 		act = svc
-		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
 
 		// The agent socket: the one channel a sidecar dials back over
 		// (internal/agentsock, Task 7). Constructed only in this branch —
@@ -609,6 +621,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// never delay the edge coming up; runWorkerBootPass itself wakes
 		// its candidates concurrently, bounded, rather than serially.
 		go func() {
+			select {
+			case <-started:
+			case <-startupCtx.Done():
+				return
+			}
 			routes, err := reg.List()
 			if err != nil {
 				log.Printf("agent: worker boot pass: list routes: %v", err)
@@ -618,68 +635,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		}()
 	}
 
-	// Fleet box binding publish, startup half (customer-fleets plan, Task 6):
-	// a one-shot pass over every route already resident in this box's local
-	// registry, covering an agent restart (activator.Service's in-memory
-	// entries are gone, but an already-running child isn't) and routes that
-	// never go through activator.wake at all. Non-authoritative
-	// (publishResidentFleetBindings calls WriteFleetBinding with
-	// takeover=false) — see fleetbind.go's doc comments for why a bare
-	// "this box has this route resident" pass must never steal a binding a
-	// wake-success write (lease-backed, authoritative) already holds for a
-	// DIFFERENT box.
-	if fleetStore != nil {
-		if svc == nil {
-			log.Printf("agent: CARLOS_FLEET=%s set but the hibernation activator is not armed — wake-time fleet bindings will never publish", identity.Fleet)
-		}
-		go publishResidentFleetBindings(fleetStore, identity.Fleet, identity.Label, reg)
+	if svc == nil {
+		close(started)
 	}
 
-	// Scheduled work (schedule spec §6.2/§6.3), built ONCE here and shared by
-	// all three legs below: the seed and the fast leg in fastConvergeLoop, the
-	// hourly leg in adoptLoop, and the runner started here. One converger is a
-	// correctness requirement, not tidiness — its etag memory is what makes a
-	// declaration change cheap and a run signal exactly-once, and a second
-	// instance elsewhere would replay or swallow one. The three legs run in
-	// two different goroutines and do overlap (an hourly pass mid-flight when
-	// a console bump fires the fast one); Converger.Pass serializes itself on
-	// its own mutex, so no call site here needs one.
-	//
-	// The two halves arm on different conditions — armSchedule
-	// (schedule_wiring.go) is that switch, and carries the why. In short:
-	// declared schedules live in the bucket, so the converger needs the
-	// deploy store; the RUNNER needs only the registry, because once-timers
-	// are registered by instances on their control socket (mounted above,
-	// Timers: reg, whenever the activator is armed) straight into this box's
-	// rows, and a box that mounts the verb must also fire what it accepts.
-	//
-	// Guarded assignment, not a direct pass: logSink is a *applog.Sink, and
-	// a nil one handed to an interface parameter is NOT a nil interface —
-	// the same trap the activator's Logs assignment above avoids.
-	var sink activator.EventSink
-	if logSink != nil {
-		sink = logSink
-	}
-	schedStore, schedErr := openDeployStore(context.Background())
-	sd := armSchedule(reg, schedStore, schedErr, svc, sink, dd)
-	// Move holds (moves spec §9.4): one gate for the runner, the converger
-	// and a cut's drain, and the converger's freeze. Nothing with the
-	// Phase 1 switch off.
-	armScheduleHolds(sd, armedHoldView())
-	if err := configureScheduleClaims(claims, sd); err != nil {
-		log.Fatalf("agent: host claims: %v", err)
-	}
-	if sd != nil {
-		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
-	}
-	serialClaims := make(chan struct{}, 1)
-	regionalReport := func(err error) { log.Printf("agent: regional claims: %v", err) }
-	if hostwrite.Enabled(claimEntryEnv(claimCtx)) && moves.Enabled(os.Getenv) {
-		regionalReport = movesRefusalLog.report
-	}
-	if err := claims.startRegional(agentCtx, serialClaims, regionalReport); err != nil {
-		log.Fatalf("agent: regional claims: %v", err)
-	}
 	defer func() {
 		cancelAgent()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -688,63 +647,151 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			log.Printf("agent: regional claims shutdown: %v", err)
 		}
 	}()
+	var stopHousekeeper func()
+	if !claims.Writes.Enabled {
+		// Certificate issuance must not wait for instance recovery.
+		stopHousekeeper = startHousekeeper()
+	}
+	dutiesDone := make(chan struct{})
+	runDuties := func() {
+		defer close(dutiesDone)
+		select {
+		case <-started:
+		case <-startupCtx.Done():
+			return
+		}
+		if startupCtx.Err() != nil {
+			return
+		}
 
-	// The relocation pass (stage B Task 10): it says itself what it started.
-	startRelocationPass(agentCtx, claimCtx, claims, reg, svc)
-	go adoptLoop(reg, svc, sd, claims.Writes)
-	go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, claims.Providers.Provision)
-	if logSink != nil {
-		go logshipLoop(logSink, status.Label(readMachineID()))
+		// Fleet box binding publish, startup half (customer-fleets plan, Task 6):
+		// a one-shot pass over every route already resident in this box's local
+		// registry, covering an agent restart (activator.Service's in-memory
+		// entries are gone, but an already-running child isn't) and routes that
+		// never go through activator.wake at all. Non-authoritative
+		// (publishResidentFleetBindings calls WriteFleetBinding with
+		// takeover=false) — see fleetbind.go's doc comments for why a bare
+		// "this box has this route resident" pass must never steal a binding a
+		// wake-success write (lease-backed, authoritative) already holds for a
+		// DIFFERENT box.
+		if fleetStore != nil {
+			if svc == nil {
+				log.Printf("agent: CARLOS_FLEET=%s set but the hibernation activator is not armed — wake-time fleet bindings will never publish", identity.Fleet)
+			}
+			go publishResidentFleetBindings(fleetStore, identity.Fleet, identity.Label, reg)
+		}
+
+		// Scheduled work (schedule spec §6.2/§6.3), built ONCE here and shared by
+		// all three legs below: the seed and the fast leg in fastConvergeLoop, the
+		// hourly leg in adoptLoop, and the runner started here. One converger is a
+		// correctness requirement, not tidiness — its etag memory is what makes a
+		// declaration change cheap and a run signal exactly-once, and a second
+		// instance elsewhere would replay or swallow one. The three legs run in
+		// two different goroutines and do overlap (an hourly pass mid-flight when
+		// a console bump fires the fast one); Converger.Pass serializes itself on
+		// its own mutex, so no call site here needs one.
+		//
+		// The two halves arm on different conditions — armSchedule
+		// (schedule_wiring.go) is that switch, and carries the why. In short:
+		// declared schedules live in the bucket, so the converger needs the
+		// deploy store; the RUNNER needs only the registry, because once-timers
+		// are registered by instances on their control socket (mounted above,
+		// Timers: reg, whenever the activator is armed) straight into this box's
+		// rows, and a box that mounts the verb must also fire what it accepts.
+		//
+		// Guarded assignment, not a direct pass: logSink is a *applog.Sink, and
+		// a nil one handed to an interface parameter is NOT a nil interface —
+		// the same trap the activator's Logs assignment above avoids.
+		var sink activator.EventSink
+		if logSink != nil {
+			sink = logSink
+		}
+		schedStore, schedErr := openDeployStore(agentCtx)
+		sd := armSchedule(reg, schedStore, schedErr, svc, sink, dd)
+		// Move holds (moves spec §9.4): one gate for the runner, the converger
+		// and a cut's drain, and the converger's freeze. Nothing with the
+		// Phase 1 switch off.
+		armScheduleHolds(sd, armedHoldView())
+		if err := configureScheduleClaims(claims, sd); err != nil {
+			log.Fatalf("agent: host claims: %v", err)
+		}
+		if sd != nil {
+			sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
+		}
+		serialClaims := make(chan struct{}, 1)
+		regionalReport := func(err error) { log.Printf("agent: regional claims: %v", err) }
+		if hostwrite.Enabled(claimEntryEnv(claimCtx)) && moves.Enabled(os.Getenv) {
+			regionalReport = movesRefusalLog.report
+		}
+		if err := claims.startRegional(agentCtx, serialClaims, regionalReport); err != nil {
+			log.Fatalf("agent: regional claims: %v", err)
+		}
+
+		// The relocation pass (stage B Task 10): it says itself what it started.
+		startRelocationPass(agentCtx, claimCtx, claims, reg, svc)
+		go adoptLoop(reg, svc, sd, claims.Writes)
+		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, claims.Providers.Provision)
+		if logSink != nil {
+			go logshipLoop(logSink, status.Label(readMachineID()))
+		}
+		if errSink != nil {
+			go errshipLoop(errSink, status.Label(readMachineID()))
+		}
+		// The build-state report (settings spec rev 11 §4.4) names the rows
+		// keepsBuildState selects, with host claims as the build-state store
+		// sees them (cfg.HostWrites.Enabled, set by configureWakeClaims).
+		buildStateClaims := cfg != nil && cfg.HostWrites.Enabled
+		collectBuildStates := func() (map[string]status.BuildStatePins, error) { return buildStatePins(reg, buildStateClaims) }
+		go statusLoop(reg, svc, collectBuildStates)
+		// The memory early-warning (memory-pressure spec §2.4): per box, gated
+		// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
+		go memwatchLoop()
+		go domainsLoop(reg, peekAcmeCache(args), claims.Writes.Enabled)
+		go instancesLoop(reg, claims.Writes, bs, claims.Providers.Provision)
+		// The deployment-global election, armed BEFORE the loops it gates so a
+		// single-box deployment is holding well before their first tick (a
+		// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
+		// the process's housekeeper and spawns its loop itself. Its stand-down
+		// runs in the post-drain block at the end of this function.
+		if claims.Writes.Enabled {
+			stopHousekeeper = startHousekeeper()
+		}
+		go retentionLoop(reg, collectBuildStates)
+		go registrySnapshotLoop(reg)
+		go edgesFileLoop(reg)
+		// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
+		// with CARLOS_REGION_HA on. See boxrecord.go.
+		go boxRecordLoop()
+		// The mesh key's own loop (multi-region backhaul spec, Part 3 Task 2) —
+		// deliberately NOT a duty riding retentionLoop's tick: that loop returns
+		// early, never arming at all, on a box missing CARLOS_RELEASE_PUBKEY,
+		// and such a box still WINS the housekeeper election. A mint duty living
+		// only inside retentionLoop would then silently never run fleet-wide.
+		// See mintMeshKeyLoop's own comment (housekeeper.go).
+		go mintMeshKeyLoop()
+		// The DNS steering converger (multi-region ingress spec, Part 4) — its
+		// own loop for mintMeshKeyLoop's exact reason, and dormant on every box
+		// today: CARLOS_STEERING_ZONE_ID unset means one log line at arm and
+		// nothing else, ever. See steering_loop.go.
+		go steeringLoop()
+		// The sweep reads the registry only through this closure — the stamped
+		// bespoke units to sample beside the carlos- ones, re-read each tick.
+		go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) }, alerts)
+		go configSyncLoop(reg, svc, dd, claims.Writes)
+		go configGenLoop(reg, svc, dd, claims.Writes)
+		go socketAdvisoryLoop(reg, svc)
+
 	}
-	if errSink != nil {
-		go errshipLoop(errSink, status.Label(readMachineID()))
+	if claims.Writes.Enabled {
+		runDuties()
+	} else {
+		go runDuties()
 	}
-	// The build-state report (settings spec rev 11 §4.4) names the rows
-	// keepsBuildState selects, with host claims as the build-state store
-	// sees them (cfg.HostWrites.Enabled, set by configureWakeClaims).
-	buildStateClaims := cfg != nil && cfg.HostWrites.Enabled
-	collectBuildStates := func() (map[string]status.BuildStatePins, error) { return buildStatePins(reg, buildStateClaims) }
-	go statusLoop(reg, svc, collectBuildStates)
-	// The memory early-warning (memory-pressure spec §2.4): per box, gated
-	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
-	go memwatchLoop()
-	go domainsLoop(reg, peekAcmeCache(args), claims.Writes.Enabled)
-	go instancesLoop(reg, claims.Writes, bs, claims.Providers.Provision)
-	// The deployment-global election, armed BEFORE the loops it gates so a
-	// single-box deployment is holding well before their first tick (a
-	// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
-	// the process's housekeeper and spawns its loop itself. Its stand-down
-	// runs in the post-drain block at the end of this function.
-	stopHousekeeper := startHousekeeper()
-	go retentionLoop(reg, collectBuildStates)
-	go registrySnapshotLoop(reg)
-	go edgesFileLoop(reg)
-	// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
-	// with CARLOS_REGION_HA on. See boxrecord.go.
-	go boxRecordLoop()
-	// The mesh key's own loop (multi-region backhaul spec, Part 3 Task 2) —
-	// deliberately NOT a duty riding retentionLoop's tick: that loop returns
-	// early, never arming at all, on a box missing CARLOS_RELEASE_PUBKEY,
-	// and such a box still WINS the housekeeper election. A mint duty living
-	// only inside retentionLoop would then silently never run fleet-wide.
-	// See mintMeshKeyLoop's own comment (housekeeper.go).
-	go mintMeshKeyLoop()
-	// The DNS steering converger (multi-region ingress spec, Part 4) — its
-	// own loop for mintMeshKeyLoop's exact reason, and dormant on every box
-	// today: CARLOS_STEERING_ZONE_ID unset means one log line at arm and
-	// nothing else, ever. See steering_loop.go.
-	go steeringLoop()
-	// The sweep reads the registry only through this closure — the stamped
-	// bespoke units to sample beside the carlos- ones, re-read each tick.
-	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) }, alerts)
-	go configSyncLoop(reg, svc, dd, claims.Writes)
-	go configGenLoop(reg, svc, dd, claims.Writes)
-	go socketAdvisoryLoop(reg, svc)
 
 	// The same serving loop as `carlos edge`, with the activator injected.
 	// Caching applies here too: cached hits still avoid the activator, which
 	// is the entire point of checking the cache before the hibernation branch.
-	// The ready hook fires synchronously, just before the blocking serve, so
+	// The ready hook fires synchronously before listening, so
 	// tunnelLoop is handed off to its own goroutine rather than called here —
 	// calling it directly would block the front door forever.
 	edgeOpts := append([]edge.RunOption{
@@ -812,6 +859,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		go usageLoop(m.Drain, am)
 	}, edgeOpts...)
 
+	cancelStartup()
+	joinCtx, joinCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer joinCancel()
+	joinAgentStartup(joinCtx, startupDone)
+	joinAgentStartup(joinCtx, dutiesDone)
+
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).
 	if svc != nil {
@@ -846,7 +899,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// roll of a single-box deployment. Stopping cancels every duty in flight
 	// and releases the lock, so the next box (or this one, a second later)
 	// takes over immediately.
-	stopHousekeeper()
+	if stopHousekeeper != nil {
+		stopHousekeeper()
+	}
 }
 
 // statusSocketProbe is the kernel-table probe the status loop hands

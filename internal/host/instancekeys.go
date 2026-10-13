@@ -128,6 +128,9 @@ func backfillInstanceKeys(ctx context.Context, routes []registry.Route, b instan
 	defer cancel()
 	var st instanceKeyBackfill
 	for _, rt := range routes {
+		if ctx.Err() != nil {
+			break
+		}
 		if !instanceKeyRoute(rt) {
 			st.Skipped++
 			continue

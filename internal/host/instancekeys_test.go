@@ -153,20 +153,22 @@ func TestActivatorStartBackfillsOnlyALegacyBoxAfterRecoveryAndStart(t *testing.T
 		listErr error
 		want    []string
 	}{
-		{"legacy box", false, nil, []string{"sweep", "recover", "publish", "start", "backfill"}},
-		{"legacy box, routes unreadable", false, errors.New("db locked"), []string{"sweep", "recover", "publish", "start"}},
-		{"claim box", true, nil, []string{"start"}},
+		{"legacy box", false, nil, []string{"configure", "sweep", "recover", "publish", "start", "ready", "backfill"}},
+		{"legacy box, routes unreadable", false, errors.New("db locked"), []string{"configure", "sweep", "recover", "publish", "start", "ready"}},
+		{"claim box", true, nil, []string{"configure", "start", "ready"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
 			var events []string
 			note := func(e string) { mu.Lock(); events = append(events, e); mu.Unlock() }
 			done := activatorStart{
-				Claims:  tc.claims,
-				Sweep:   func(context.Context) error { note("sweep"); return nil },
-				Recover: func(context.Context, bool) *layout.Pass { note("recover"); return nil },
-				Routes:  func() ([]registry.Route, error) { return []registry.Route{ready}, tc.listErr },
-				Route:   routeOf(ready),
+				Configure: func(context.Context) { note("configure") },
+				Ready:     func() { note("ready") },
+				Claims:    tc.claims,
+				Sweep:     func(context.Context) error { note("sweep"); return nil },
+				Recover:   func(context.Context, bool) *layout.Pass { note("recover"); return nil },
+				Routes:    func() ([]registry.Route, error) { return []registry.Route{ready}, tc.listErr },
+				Route:     routeOf(ready),
 				Keys: keyBackfillFunc(func(context.Context, registry.Route) (activator.InstanceKeyOutcome, error) {
 					note("backfill")
 					return activator.InstanceKeyMinted, nil
@@ -175,6 +177,13 @@ func TestActivatorStartBackfillsOnlyALegacyBoxAfterRecoveryAndStart(t *testing.T
 				Publish: func(*layout.Pass) { note("publish") },
 				Start:   func() { note("start") },
 			}.Run(context.Background())
+			if tc.claims {
+				select {
+				case <-done:
+				default:
+					t.Fatal("claim-box startup became asynchronous")
+				}
+			}
 			select {
 			case <-done:
 			case <-time.After(10 * time.Second):
@@ -304,7 +313,7 @@ func TestActivatorStartDoesNotWaitForTheBackfillOnALargeBox(t *testing.T) {
 		}
 	})
 	began := time.Now()
-	var startedAfter time.Duration
+	started := make(chan time.Duration, 1)
 	done := activatorStart{
 		Sweep:   func(context.Context) error { return nil },
 		Recover: func(context.Context, bool) *layout.Pass { return nil },
@@ -313,11 +322,16 @@ func TestActivatorStartDoesNotWaitForTheBackfillOnALargeBox(t *testing.T) {
 		Keys:    slowBucket,
 		Slot:    (&activator.Service{}).PrepareScheduledToken,
 		Publish: func(*layout.Pass) {},
-		Start:   func() { startedAfter = time.Since(began) },
+		Start:   func() { started <- time.Since(began) },
 	}.Run(ctx)
 	returned := time.Since(began)
-	if startedAfter == 0 || startedAfter > bound {
-		t.Errorf("Start was called %v after Run began, want within %v (the backfill must not hold it)", startedAfter, bound)
+	select {
+	case startedAfter := <-started:
+		if startedAfter > bound {
+			t.Errorf("Start took %v, want within %v", startedAfter, bound)
+		}
+	case <-time.After(bound):
+		t.Fatal("Start waited for the backfill")
 	}
 	if returned > bound {
 		t.Errorf("Run returned after %v, want within %v: the edge waits for Run", returned, bound)
