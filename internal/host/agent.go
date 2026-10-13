@@ -547,9 +547,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// worse off than before this existed (a leftover unit that keeps
 		// running is exactly what an agent restart left before this pass).
 		//
-		// Then, on a legacy box, layout recovery and the instance-key
-		// backfill, before Start can wake anything; on a claim box, Start
-		// alone. The order and the branch are activatorStart's.
+		// Then, on a legacy box, layout recovery before Start can wake
+		// anything, and the instance-key backfill in the background after
+		// it, which this does not wait for (the edge below must listen
+		// within the update gate, whatever the box's size); on a claim
+		// box, Start alone. The order and the branch are activatorStart's.
 		activatorStart{
 			Claims: claims.Writes.Enabled,
 			Sweep: func(ctx context.Context) error {
@@ -568,7 +570,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				return pass
 			},
 			Routes:  reg.List,
+			Route:   reg.Get,
 			Keys:    eb,
+			Slot:    svc.PrepareScheduledToken,
 			Publish: armedLayoutPass.Store,
 			Start:   svc.Start,
 		}.Run(context.Background())

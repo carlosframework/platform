@@ -354,36 +354,58 @@ func startActivator(ctx context.Context, sweep func(context.Context) error, reco
 //
 // On a legacy box it is the sweep, then layout recovery (design §8.2,
 // "Recovery is the journal": every journal a previous agent left is
-// completed and the host converged to the fleet's intent), then the
-// instance-key backfill (L21), then the pass's publication, then Start. The
-// backfill runs after recovery has settled every journal and before the
-// pass is published or the activator wakes anything, so nothing moves a
-// file under it; the pass is published only after recovery, so the serial
-// leg never runs beside it.
+// completed and the host converged to the fleet's intent), then the pass's
+// publication, then Start. The pass is published only after recovery, so
+// the serial leg never runs beside it.
+//
+// The instance-key backfill (L21) runs after Start, in the background, and
+// Run does not wait for it (the v0.26.1 hotfix). Before, it ran between
+// recovery and the publication, one bucket read per keyless row, and on a
+// box with 127 instances the edge, which comes up after Run returns, did
+// not listen within the update gate's 20 seconds. The backfill still runs
+// after recovery has settled every journal. What kept anything from moving
+// a file under it while it ran first, nothing else running yet, is now
+// the activator's per-host preparation slot (keyBackfillInSlot): each row
+// is read again and written inside it; a host that an operation holds
+// fenced (a layout pass, a move) is skipped, and a fence asked for while
+// the row is written waits until the write is done. A start's own mint
+// beside the backfill is serialized by the activator's adminTokenMu, and
+// both are create-only, so the host ends with one key.
 type activatorStart struct {
 	Claims  bool                                     // claims.Writes.Enabled: a claim box
 	Sweep   func(context.Context) error              // the instance-unit sweep
 	Recover func(context.Context, bool) *layout.Pass // builds the pass and recovers under it; the bool is whether the sweep succeeded
 	Routes  func() ([]registry.Route, error)         // the registry's List
+	Route   func(string) (*registry.Route, error)    // the registry's Get: each row is read again in its host's slot
 	Keys    instanceKeyBackfiller                    // the exec backend
+	Slot    hostPreparationSlot                      // the service's PrepareScheduledToken
 	Publish func(*layout.Pass)                       // armedLayoutPass.Store
 	Start   func()                                   // the service's Start
 }
 
-func (s activatorStart) Run(ctx context.Context) {
+// Run starts the activator and returns. The channel closes when the
+// instance-key backfill has finished; on a claim box it is closed already.
+// runAgent does not wait on it.
+func (s activatorStart) Run(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
 	if s.Claims {
 		s.Start()
-		return
+		close(done)
+		return done
 	}
 	startActivator(ctx, s.Sweep, func(ctx context.Context, swept bool) {
-		pass := s.Recover(ctx, swept)
-		if routes, err := s.Routes(); err != nil {
-			log.Printf("agent: instance keys: list routes: %v (each host's next start mints its key)", err)
-		} else {
-			backfillInstanceKeys(ctx, routes, s.Keys)
-		}
-		s.Publish(pass)
+		s.Publish(s.Recover(ctx, swept))
 	}, s.Start)
+	go func() {
+		defer close(done)
+		routes, err := s.Routes()
+		if err != nil {
+			log.Printf("agent: instance keys: list routes: %v (each host's next start mints its key)", err)
+			return
+		}
+		backfillInstanceKeys(ctx, routes, keyBackfillInSlot{keys: s.Keys, slot: s.Slot, route: s.Route})
+	}()
+	return done
 }
 
 // layoutIntentTimeout bounds the one intent read at startup, which the
