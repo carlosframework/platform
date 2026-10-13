@@ -106,10 +106,13 @@ func TestSystemDoorsRefuseAPreLayoutMoveWhileABoxIsNested(t *testing.T) {
 		t.Fatalf("update to v0.19.0 with a nested row = %d %v, want 409", st, out)
 	}
 	// A version at the floor or above is not the guard's business; the
-	// request goes on to the job (and fails there, on this fixture's
-	// absent feed, which is not what this test is about).
-	if st, _ := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "version": "v0.26.0"}, owner); st == http.StatusConflict {
-		t.Error("update to v0.26.0 was refused by the layout guard")
+	// request goes on to the job (and fails there, which is not what this
+	// test is about). The fixture has no SystemFeed, so the job asks the
+	// vendor feed: the version must be one that can never be published, or
+	// the job succeeds once it is (v0.26.0 was, on 2026-10-13), moves the
+	// pointer, and the rollback below lands on the wrong version.
+	if st, _ := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "version": "v99.0.0"}, owner); st == http.StatusConflict {
+		t.Error("update to v99.0.0 was refused by the layout guard")
 	}
 
 	// Every row flat: the rollback goes through.
