@@ -212,7 +212,7 @@ func (w *world) createSteps(p *consolePlan) bool {
 			if on("fence-etag") && w.h2Epoch != p.SeenVer {
 				return restart() // If-Match the epoch read at registration (If-None-Match: * when it was 0)
 			}
-			w.h2 = liteHost{Inc: p.Inc, App: p.App, Kind: "creating", OpID: p.OpID, At: w.now}
+			w.h2 = liteHost{Inc: p.Inc, App: p.App, Kind: "creating", OpID: p.OpID, At: w.now, Box: w.h2Box(p.App)}
 			w.h2Epoch++ // every write changes the claim's ETag
 			w.logf("create %s: second host claimed for app %s", p.OpID, p.App)
 			p.Step = 2
@@ -248,7 +248,9 @@ func (w *world) createSteps(p *consolePlan) bool {
 			}
 			return abandon()
 		}
-		b := w.regionBox(p.Region)
+		// the executor, chosen once and recorded in the intent (region HA
+		// §5.2, H12, L8; claim P5-D6 selected_executor)
+		b := w.chooseBox(p.Region, p.App)
 		if b == nil || (c != nil && contains(c.Lost, b.ID)) {
 			return abandon()
 		}
@@ -264,7 +266,7 @@ func (w *world) createSteps(p *consolePlan) bool {
 				w.violate("INV-20: create %s claimed the host while %d obligation(s) were outstanding (%s %s)", p.OpID, len(n.Obl), n.Obl[0].Kind, n.Obl[0].Prefix)
 			}
 			n.Holder = &holder{Inc: p.Inc, App: p.App, Serial: w.serial, Location: locationFor(p.Inc, false), WriterBox: -1} // no writer yet
-			n.Op = opState{Kind: "creating", ID: p.OpID, Exec: -1, NewInc: p.Inc, NewApp: p.App, NewRegion: p.Region, ReqAt: w.now}
+			n.Op = opState{Kind: "creating", ID: p.OpID, Exec: -1, NewInc: p.Inc, NewApp: p.App, NewRegion: p.Region, NewBox: b.ID, ReqAt: w.now}
 			n.Regions, n.Boxes, n.Complete, n.Obl = []int{p.Region}, []int{b.ID}, true, nil
 			return true
 		}) {
@@ -326,7 +328,7 @@ func (w *world) createSteps(p *consolePlan) bool {
 			}
 			return false
 		}
-		b := w.regionBox(c.Op.NewRegion)
+		b := w.createExecutor(c)
 		if b == nil {
 			return false
 		}
@@ -373,6 +375,9 @@ func (w *world) userDelete() {
 		recVer = w.rec.Ver
 	}
 	if w.cas(c, func(n *claim) bool {
+		if w.completionBarrier(n, w.verifiedCompletionFence(n)) {
+			return false // StartGuard's completion barrier (ruling 77), a verified fence exempt (ruling 86)
+		}
 		n.Op = opState{Kind: "deleting", ID: id, Exec: -1, ReqAt: w.now, RecVer: recVer} // intent: the record's ETag (claim §5.2 step 1)
 		return true
 	}) {
@@ -392,6 +397,35 @@ func (w *world) userMove() {
 	w.moveTo(w.rng.Intn(nRegions)) // drawn only when a move is possible, as before rev 7.3
 }
 
+// h2Box is the executor the second host's create names (region HA §5.2):
+// choose() in region 0, where the model keeps the control-plane-only
+// host. With one box per region it is box 0, as the model always implied.
+func (w *world) h2Box(app string) int {
+	if b := w.chooseBoxFor("h2", 0, app); b != nil {
+		return b.ID
+	}
+	return 0
+}
+
+// createExecutor is the box a create's step 4 hands op.exec to: the one
+// its intent named, never another (region HA §5.2, claim P5-D2: recovery
+// never substitutes a newly available box); nil while that box is gone.
+// The mutation of create-choice-once chooses again, as rev 7.22's
+// region-wide pick did.
+func (w *world) createExecutor(c *claim) *box {
+	if w.perRegion <= 1 {
+		return w.regionBox(c.Op.NewRegion) // the one-box shape: today's region-wide pick, unchanged (spec §4; rev 4, Astra R1-1)
+	}
+	if !on("create-choice-once") {
+		return w.chooseBox(c.Op.NewRegion, c.Holder.App)
+	}
+	b := w.boxByID(c.Op.NewBox)
+	if b == nil || b.Destroyed {
+		return nil
+	}
+	return b
+}
+
 // moveTo requests a move of the serving host to region r. A witness calls
 // it directly (witness_test.go).
 func (w *world) moveTo(r int) {
@@ -406,7 +440,7 @@ func (w *world) moveTo(r int) {
 	if r == src.Region {
 		return
 	}
-	tgt := w.regionBox(r)
+	tgt := w.chooseBox(r, c.Holder.App) // the target box, chosen in the start CAS (region HA L15)
 	if tgt == nil || contains(c.Lost, tgt.ID) || tgt.Old {
 		return
 	}
@@ -419,7 +453,7 @@ func (w *world) moveTo(r int) {
 	}
 	id := w.newID("mv")
 	if w.cas(c, func(n *claim) bool {
-		if n.Op.Kind != "serving" {
+		if n.Op.Kind != "serving" || w.completionBarrier(n, -1) {
 			return false
 		}
 		n.Op = opState{Kind: "moving", ID: id, Phase: "leases", Exec: src.ID, Parts: []int{src.ID, tgt.ID},
@@ -437,7 +471,7 @@ func (w *world) userPush() {
 		return
 	}
 	b := w.execBox(c)
-	if b == nil || b.FailApp {
+	if b == nil || b.FailApp || b.Terminated { // a terminated executor is fenced and failed over, never pushed (region HA §5.9)
 		return
 	}
 	if on("obligations-block-ops") {
@@ -449,7 +483,7 @@ func (w *world) userPush() {
 	}
 	id := w.newID("push")
 	if w.cas(c, func(n *claim) bool {
-		if n.Op.Kind != "serving" {
+		if n.Op.Kind != "serving" || w.completionBarrier(n, -1) {
 			return false
 		}
 		n.Op = opState{Kind: "pushing", ID: id, Phase: "stopping", Exec: b.ID, Parts: []int{b.ID}, Src: b.ID, Tgt: b.ID, SrcRegion: b.Region, TgtRegion: b.Region, ReqAt: w.now}
@@ -706,8 +740,8 @@ func (w *world) purgeSteps(p *consolePlan) bool {
 		}
 		id := w.newID("pg")
 		return w.cas(c, func(n *claim) bool {
-			if n.Op.Kind != "serving" {
-				return false
+			if n.Op.Kind != "serving" || w.completionBarrier(n, w.verifiedCompletionFence(n)) {
+				return false // ruling 86: a completion box whose termination fence verifies is exempt
 			}
 			n.Op = opState{Kind: "purging", ID: id, Exec: -1, ReqAt: w.now}
 			return true
@@ -1069,8 +1103,30 @@ func (w *world) recoveryPass() {
 			return
 		}
 		if w.rec != nil && w.rec.Inc == c.Holder.Inc {
-			b := w.regionBox(c.Op.NewRegion)
+			b := w.createExecutor(c)
 			if b == nil {
+				if nb := w.boxByID(c.Op.NewBox); w.perRegion > 1 && on("create-choice-once") && (nb == nil || nb.Destroyed) {
+					// the chosen box cannot complete the create (the two-box
+					// shape only; the one-box shape waits for its region's
+					// box, as the baseline does): recovery cancels it (claim
+					// §5.1 step 5, P5-D6), retiring the
+					// incarnation; the record is an orphan the cleanup removes
+					inc, app, id := c.Holder.Inc, c.Holder.App, c.Op.ID
+					if w.cas(c, func(n *claim) bool {
+						if !sameOp(n.Op.ID, id) {
+							return false
+						}
+						n.Holder, n.Op = nil, opState{}
+						n.Regions, n.Boxes = nil, nil
+						n.Retired = retire(n.Retired, inc)
+						n.Cancelled = append(n.Cancelled, cancelledCreate{Inc: inc, Until: w.now + 4*horizonH})
+						return true
+					}) {
+						delete(w.admit[app].Reg, id)
+						w.stats["create cancelled: its box is gone"]++
+						w.logf("recovery: cancelled create %s inc %d, its chosen box %d is gone", id, inc, c.Op.NewBox)
+					}
+				}
 				return
 			}
 			if w.cas(c, func(n *claim) bool {
@@ -1192,6 +1248,86 @@ func (w *world) operator() {
 			return
 		}
 	}
+	// a stuck relocation (§5.8): carlos ops host resolve (model ruling 13;
+	// the spec names the command and leaves its effect open). Nothing
+	// moves away from a live box without its stop evidence:
+	//   - a live source still op.exec (starting, releasing, no release):
+	//     the relocation is abandoned and the host serves on the source;
+	//   - a live target op.exec without a release (its receipt lost after
+	//     P opened, its release overdue): it is sent to probe-failed, where
+	//     it runs its release sequence;
+	//   - op.exec none, released, or lost: replayed from pinning with the
+	//     replacement count reset, the exclusions cleared and the source
+	//     eligible again (Resolved), an empty listing accepted
+	if c.Holder != nil && c.Op.Kind == "relocating" && c.Op.Stuck != "" {
+		op := c.Op
+		released := op.Release != nil && op.Release.Box == op.Exec
+		dead := w.boxByID(op.Exec)
+		if dead != nil && !dead.Destroyed {
+			dead = nil
+		}
+		if ex := w.boxByID(op.Exec); ex != nil && !ex.Destroyed && op.Phase == "probe-failed" && !released && !contains(c.Lost, ex.ID) && (w.c1Fallback() || on("reloc-release-needs-flush") && w.releaseUnrecoverable(ex, c)) {
+			// with claim ask C1 open no failed target can release at all
+			// (finding 4), so its release is unrecoverable by construction
+			// a live target that cannot release (its replicator and its
+			// files are gone and nothing recorded a flush, rev 9): no
+			// release will ever come, so the operator stops the box, and
+			// its declared loss (claim D2) lets the next resolve replay
+			// the operation from pinning
+			w.stop(ex)
+			w.stats["operator stopped a target that cannot release"]++
+			w.logf("operator stopped box %d: it cannot release relocation %s", ex.ID, op.ID)
+			return
+		}
+		var what string
+		if w.cas(c, func(n *claim) bool {
+			if !sameOp(n.Op.ID, op.ID) || n.Op.Kind != "relocating" || n.Op.Stuck == "" {
+				return false
+			}
+			if dead != nil && !contains(n.Lost, dead.ID) {
+				// a stopped or terminated executor: the operator's declare-lost
+				// (claim D2) puts it on lost, as a fence would, before the replay
+				w.fenceBox(n, dead)
+				released = false
+			}
+			switch {
+			case op.Exec >= 0 && op.Exec == op.Src && !released && !contains(n.Lost, op.Exec) && (op.Phase == "starting" || op.Phase == "releasing"):
+				src := op.Src
+				n.Op = opState{Kind: "serving", Exec: src, Parts: []int{src}}
+				what = "abandoned; the host serves on its source"
+			case op.Exec >= 0 && !released && !contains(n.Lost, op.Exec):
+				n.Op.Stuck, n.Op.Phase, n.Op.FailedAt, n.Op.Release = "", "probe-failed", w.now, nil
+				what = "sent its live target to probe-failed"
+			default:
+				w.abandonPrepared(n)
+				n.Op.Stuck, n.Op.Replacements, n.Op.Excluded, n.Op.Resolved = "", 0, nil, true
+				n.Op.PinFailover = false // the replay enters pinning directly (rev 6)
+				if released && op.Exec >= 0 && op.Exec != op.Src {
+					// the target that just failed its probe is not the
+					// operator's fresh choice (rev 4); a released source is
+					// eligible again, as ruling 13 says (final review minor 4)
+					n.Op.Excluded = []int{op.Exec}
+				}
+				n.Op.Phase, n.Op.Exec, n.Op.Tgt = "pinning", -1, -1
+				n.Op.Pin, n.Op.Prepared, n.Op.Receipt = nil, "", nil
+				n.Op.BaseKey, n.Op.BaseVer, n.Op.BaseTX = "", 0, 0
+				n.Op.ProbeTries, n.Op.Attempts = 0, 0
+				var parts []int
+				for _, p := range n.Op.Parts {
+					if !contains(n.Lost, p) && p != op.Exec {
+						parts = append(parts, p)
+					}
+				}
+				n.Op.Parts = parts
+				what = "replayed from pinning"
+			}
+			return true
+		}) {
+			w.stats["operator resolved a stuck relocation"]++
+			w.logf("operator resolved stuck relocation %s: %s", op.ID, what)
+		}
+		return
+	}
 	// a host marked failed by the retry policy (rev 7.11 §7.14): the operator
 	// looks at it and clears the mark; the next attempt is a new session
 	for _, b := range w.liveBoxes() {
@@ -1224,6 +1360,40 @@ func (w *world) operator() {
 			return
 		}
 	}
+	w.declareTargetLost(c)
+}
+
+// releaseUnrecoverable is the operator's check before it stops a live
+// target that has not released (rev 10, Astra round 7): only when no
+// release can ever come. That needs no usable flush record for this
+// stop (rev 11: a record counts only with root's durable receipt, or while
+// the controller that recorded it is still running), and either the
+// session's replicator or the box's files directory gone for good
+// (relocRelease refuses without either). Any other release, a slow
+// acknowledgement or a recorded flush not yet journaled, is resumed: the
+// resolve clears stuck and sends the target back to probe-failed. The
+// mutation of operator-stop-unrecoverable-only stops every such target,
+// as rev 9 did.
+func (w *world) releaseUnrecoverable(b *box, c *claim) bool {
+	if !on("operator-stop-unrecoverable-only") {
+		return true
+	}
+	h := c.Holder
+	if r := b.relRecord; r != nil && r.Op == c.Op.ID && r.Phase == c.Op.Phase && r.E.Session == h.Session && r.E.Gen == h.Gen &&
+		(r.Receipt || r.Ctl == b.Epoch || !on("reloc-release-needs-receipt")) {
+		return false // a recorded flush with root's receipt, or its own controller still alive to finish it (rev 11)
+	}
+	replicator := b.DB != nil && b.DB.Inc == h.Inc && b.DB.Gen == h.Gen && b.DB.Epoch == b.Epoch && b.DB.Session == h.Session
+	files := b.Files != nil && b.Files.Inc == h.Inc
+	return !replicator || !files
+}
+
+// declareTargetLost is the declared loss of a landing's or a rollback's
+// target that is gone (claim D2, moves §7.10): the operator's path, and,
+// for a terminated target, the regional worker's automatic fence (claim
+// D2 "Automatic termination", rev 4). It proceeds record first, so a loss
+// racing the record's commit CAS follows whichever the record holds.
+func (w *world) declareTargetLost(c *claim) {
 	if c.Holder == nil {
 		return
 	}

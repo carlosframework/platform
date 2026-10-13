@@ -199,6 +199,102 @@ var witnesses = []witness{
 		"an upload times out and its retry succeeds while the original stays unresolved; the writer's clean close must write no certificate, because a request of its lifetime is unaccounted for; looking at the level-0 queue alone it certifies (claim rev 6.8 §6.4a, R8-5)", wRetryUnresolved},
 	{"build-completion", "build-completion", "INV-2",
 		"a push's build with its snapshot, then its anchor, held, the agent crashing in between each; since rev 7.11 the marker is the admission's, so a build completed from its intent gives the probe nothing to restore from its pinned snapshot, and the next session restores an empty generation (INV-2); rev 7.10 caught it at the marker (INV-11)", wBuildCrashes},
+	// region HA, two boxes per region (L18; plan 2026-10-07-region-ha-hostlife-two-box rev 2)
+	{"reloc-release-first", "reloc-release-first", "INV-1",
+		"a drain: the target's worker pins while the source still runs the host, and the target's probe starts beside it", wRelocReleaseFirst},
+	{"reloc-install-receipt", "reloc-install-receipt,reloc-ensure-local", "INV-4",
+		"the target is terminated at installed, after its receipt; its replacement inherits the receipt and skips its local install, and with EnsureLocal gone too (it restores the install otherwise: 1b-next rev 14's 'each covers the other') it starts over data sealed with the old key", wRelocInstallReceipt},
+	{"reloc-no-reinstall", "reloc-no-reinstall", "acknowledged timer",
+		"the first probe admitted P and registered a timer; the agent restarts and re-applies the pinned wake state over it", wRelocNoReinstall},
+	{"reloc-released-coverage", "reloc-released-coverage", "INV-2",
+		"a failover: the executor is terminated with an acknowledged write whose upload is still in flight; the first admission of P takes released coverage and the write is neither restored nor declared", wRelocReleasedCoverage},
+	{"reloc-source-loss", "reloc-source-loss", "INV-2",
+		"a drain whose source is terminated in releasing before its release is journaled, with an unuploaded write; taken as released at what the remote holds, the write goes undeclared", wRelocSourceLoss},
+	{"reloc-row-cases", "reloc-row-cases,exec-admission,exec-writer", "INV-6",
+		"a stale edges file: after the source's release a paused duplicate open makes its row ready again; reconcile holds it, and with the row case, the exec check and AdmitWriter's op.exec check gone a request admits the released source as a writer, and the stamp its admission issued is activated under the target (INV-6). Since L18 finding 2 no relocating phase admits a non-probe writer, so the admission lands just after the completion, and the target's cold first serving wake activates it (joint round 2 finding 1)", wRelocRowCases},
+	{"fence-discharge-qualified", "fence-discharge-qualified", "INV-26",
+		"a terminated box with a volume that was not DeleteOnTermination has its park-local chores discharged automatically", wFenceDischargeQualified},
+	{"fence-declares-timers", "fence-declares-timers", "acknowledged timer",
+		"the executor registers a timer whose manifest never lands and is terminated; the fence drops the timer silently", wFenceDeclaresTimers},
+	{"reloc-enrolled-only", "reloc-enrolled-only", "INV-27",
+		"the only other box of the region holds no key and a replacement has launched unenrolled; the failover names the unenrolled reference", wRelocEnrolledOnly},
+	{"files-live-set", "files-live-set", "INV-30",
+		"the chain's live manifest is the origin generation's, which a cold admission superseded without publishing (nothing changed: 1b-next rev 12's unchanged file); the origin's park-generation archives it, and the failover finds no manifest carrying instance.key: stuck, never served (rev 3: 1b-next ruling 25 makes the loss fail safe; with files-pin-needs-key also gone it is INV-4)", wFilesLiveSet},
+	{"reloc-pin-claim-gen", "reloc-pin-claim-gen", "INV-3",
+		"a pinner observed the first round after the source's release and stalled; after the target wrote into P and died, its stale selection of generation_from is journaled for the nested pinning, and the build waits forever for objects generation_from's own park retired", wRelocPinClaimGen},
+	{"reloc-release-deadline", "reloc-release-deadline", "INV-3",
+		"a drain whose source can never flush: with the deadline the operation is stuck and the operator's resolve returns the host to the source; without it the drain waits forever", wRelocReleaseDeadline},
+	{"reloc-ensure-local", "reloc-ensure-local", "INV-4",
+		"the target freezes past its lease after its receipt; the scoped cleanup retires the unopened local install, and without EnsureLocal P's first admission starts over data sealed with a key no files directory carries", wRelocEnsureLocal},
+	{"reloc-verify-receipt", "reloc-verify-receipt", "INV-4",
+		"after P opened the target's volume is replaced and its agent restarts; without VerifyReceipt the next attempt is admitted with no install and starts over data sealed with the old key", wRelocVerifyReceipt},
+	{"reloc-prepared-opened-journal", "reloc-prepared-opened-journal", "acknowledged timer",
+		"P opened, a timer registered, a second attempt admitted, and P's admission trimmed from holder.admissions; read from the list alone, P looks unopened after the next restart and the local install is remade over the timer", wRelocPreparedOpenedJournal},
+	{"fence-reassigns-regional", "fence-reassigns-regional", "INV-3",
+		"the terminated executor owns a park-generation chore in the legacy box:<b> form; without the reassignment nothing ever runs it", wFenceReassignsRegional},
+	{"reloc-replace-not-owing", "reloc-replace-not-owing", "INV-3",
+		"the only spare owes a park-local for the host when the target dies at installing; named anyway, its pending retirement retires the new installation's stamp under it, and the operation never converges", wRelocReplaceNotOwing},
+	{"reloc-exhausted-fence", "reloc-exhausted-fence", "INV-1",
+		"three targets die while the live source is still op.exec in starting; with rev 8's exhausted fence op.exec goes to none, the operator's replay installs a spare, and it runs beside the source", wRelocExhaustedFence},
+	{"reloc-pin-evidenced-empty", "reloc-pin-evidenced-empty", "INV-2",
+		"a failover whose listing finds nothing although the writes are durable: with the rule the operation is stuck until an operator resolves it on a listing that shows them; without it the pin is empty and the install loses the durable writes", wRelocPinEvidencedEmpty},
+	{"files-prepared-seq-zero", "files-prepared-seq-zero", "INV-28",
+		"the source's manifests reach sequence 3; P's prepared manifest keeps 3, the probe session publishes its timer at 1, and the nested failover pins and declares from the stale prepared manifest", wFilesPreparedSeqZero},
+	// rev 3: 1b-next rev 17 to 19's fixes for the model's findings, and the L21 window
+	// rev 4: Astra's round 1 and claim §11's additional witnesses
+	{"files-objects-region-bound", "files-objects-region-bound", "INV-3",
+		"claim §11: the host moves to region 1 with a file unchanged since region 0 published it, the source region is cleaned up, then the target dies; the failover pins an object in region 1's bucket, or, without the region binding, can never pin region 0's", wMoveUnchangedFile},
+	{"files-origins-referenced", "files-origins-referenced", "INV-3",
+		"R11-1: a file unchanged through ten cold admissions, holder.admissions trimmed past its origin; the failover pins the origin's object, or, authorized from the trimmed list, is refused for ever", wOriginsAfterTrim},
+	{"reloc-clear-after-cleanup", "reloc-clear-after-cleanup", "INV-29",
+		"claim §11: the former source's scoped cleanup fails after the drain; its controller record stays and root refuses an executable update until the cleanup succeeds; without the rule the update runs over the unfinished cleanup", wClearAfterCleanup},
+	{"fence-converts-committed-landing", "fence-converts-committed-landing", "INV-3",
+		"claim §11, F5: the record commits a landing and its target dies before the claim follows; the fence makes it a failover in the target's region, or nothing ever finishes it", wCommittedLandingTargetLost},
+	{"files-live-set-moves-parks", "files-live-set-moves-parks", "INV-30",
+		"F4: a push parks the whole location; the files live set survives, so the later failover pins the live object, or can never pin the host's files", wPushKeepsLiveFiles},
+	{"files-pin-needs-key", "files-pin-needs-key", "INV-4",
+		"L21, explicit: the pre-start manifest copy landed without instance.key, the app minted the key after starting and replicated rows sealed with it, and the box died before the keyed manifest landed; with the rule recovery is stuck and installs nothing, without it the keyless pin installs a fresh key over the sealed rows", wL21Window},
+	{"reloc-no-spare-bound", "reloc-no-spare-bound", "INV-3",
+		"F1: a drain's target fails its probe in a two-box region with no spare; with the bound the operation is stuck and the operator's resolve returns the host to the source, without it it waits for ever", wNoSpareBound},
+	{"reloc-dead-target-bound", "reloc-dead-target-bound", "INV-3",
+		"rev 18 finding 2: the target dies at installing and no spare is launched; with the bound the fence is consumed into stuck and the operator's replay serves on the source, without it nothing moves", wDeadTargetBound},
+	// the final review's fixes
+	{"park-evidence-every-box", "park-evidence-every-box", "freed with residue",
+		"two-box seed 819: a delete's regional park-replica is run by the writer's sibling while the writer's replicator still runs; with the rule it waits for the writer's own stop evidence, without it the region is parked and the writer's next shipment is residue when the host is freed (INV-10)", wParkEvidenceEveryBox},
+	// joint round 1
+	{"files-live-region", "files-live-region", "residue never retired",
+		"joint round 1 finding 1: the source's manifest PUT is held while the host moves to region 1 and region 0 is cleaned up, then lands in region 0; the files live set is region-qualified, so the at-rest sweep retires it there; read in every region, the chain's newest manifest protects itself and is never retired (INV-10)", wLateManifestAfterMove},
+	{"files-home-move-phases", "files-home-move-phases", "INV-30",
+		"joint round 1 review I1: a park-generation the source's restart queues during a move runs in the move's stopped phase, op.exec none; region 0 is still authoritative (moves §5.1), so the live manifest survives and the failover the source's termination converts the move into pins it and serves; with the files home read from op.exec alone it is archived and the failover is stuck for ever (INV-3)", wMoveStoppedKeepsLiveFiles},
+	{"files-home-move-phases", "files-home-move-phases", "INV-30",
+		"Astra joint round 2: the same park waits until the target's probe is admitted, runs before the commit, and the landing rolls back cleanly; the source region stays the files home until the commit, so the source's failover after the return pins the keyed manifest and serves; home only until the probe's admission, or never, it is archived and the failover is stuck for ever (INV-3)", wRollbackKeepsSourceFiles},
+	// L18 joint round findings 2 and 3 (regionha_completion_witness_test.go)
+	{"reloc-probe-stop", "reloc-probe-stop", "INV-31",
+		"a drain completes: the probe's session is stopped with root's receipt before the serving CAS, and the host wakes on the target afterwards; completed over the running probe, its session outlives the kind change on a box whose participation is not discharged", wProbeStopBeforeServing},
+	{"reloc-probe-fence-owner", "reloc-probe-fence-owner", "INV-32",
+		"another operation fences the host on the target after its probe passed: the probe stop refuses with nothing stopped and ruling 67 makes the relocation stuck; installed over that fence, the stop later lifts it as its own and the serving wake starts the host under it", wProbeStopMeetsAnotherFence},
+	{"reloc-probe-fence-owner", "reloc-probe-fence-owner", "INV-32",
+		"a crash: the target's agent restarts while the discharge fails, emptying the activator's fences, and another operation fences the host; the completion lifts only its own fence and the serving wake waits; lifting any fence opens the host under the other", wLiftAfterRestartMeetsAnotherFence},
+	{"reloc-completion-discharge-first", "reloc-completion-discharge-first", "INV-31",
+		"C10's discharge fails for thirty steps: the hold and the fence stay and no wake moves the holder; then it succeeds, the agent crashes after the hold's release, and the next pass resumes and marks; with the hold released and the fence lifted first, a request admits a writer before the discharge", wDischargeFailsHoldsTheRow},
+	{"reloc-completion-mark-last", "reloc-completion-mark-last", "INV-31",
+		"the discharge fails and a drain from the completion box is asked for: with the mark last the barrier refuses it until the discharge succeeds; marked first, the drain names the box while its participation is still the completed op's, and the discharge is never retried", wMarkLastAfterAFailedDischarge},
+	{"reloc-completion-from-claim", "reloc-completion-from-claim", "INV-3",
+		"the mark fails once after the hold's release and the lift, and a second completion crashes after the lift: each next pass finds the unmarked completion from the claim and marks it; found from the row's hold, which the release removed, it is never marked and nothing starts from the host again", wFailedMarkRetriedFromTheClaim},
+	{"reloc-completion-barrier", "reloc-completion-barrier", "INV-31",
+		"while the completion's discharge fails a drain, a move and a push from the completion box are refused; once marked the drain starts and completes; without the barrier the drain names the box while its participation is still the completed op's", wSuccessorWaitsForTheDischarge},
+	{"reloc-completion-claim-mode", "reloc-completion-claim-mode", "INV-3",
+		"ruling 82: the discharge fails, region HA is turned off and the target's agent restarts; the completion-only pass still discharges, releases, lifts and marks, and the host serves; run with region HA on only, the completion never finishes", wCompletionWithRegionHAOff},
+	{"reloc-completed-handover", "reloc-completed-handover", "INV-3",
+		"N6: the first serving wake after the completion hands over from the probe's receipt and the host runs; routed to main's stop, its serving-shaped fence replaces the probe's and the handover refuses for good", wServingWakeHandsOver},
+	{"reloc-completed-catchup-hold", "reloc-completed-catchup-hold", "INV-33",
+		"finding 3, ruling 85: the source releases, its reconcile is delayed until the target completed, and its next reconcile holds its row for the completed op until its park-local retires it; without the catch-up hold the row its release left ready stays ready", wDelayedSourceHoldsItsRow},
+	{"reloc-probe-stop-flush", "reloc-probe-stop-flush", "INV-34",
+		"ruling 87: the probe session acknowledges a write its replicator has not shipped; the probe stop flushes it before root's stop, so the first serving wake, cold, declares nothing the probe session acknowledged; stopped with nothing flushed, that wake declares the write lost", wProbeStopFlushes},
+	{"dirty-return-needs-admission", "dirty-return-needs-admission", "INV-30",
+		"Astra joint round 4: the source's unreplicated write makes the seal src_covered false and the target stalls before its probe, so the landing rolls back dirty with no target admission; the source keeps the files home and its install parks nothing; without the admission check the install park retires the manifest the source's next install would pin", wDirtyReturnWithoutAdmission},
+	{"reloc-completion-fenced-exempt", "reloc-completion-fenced-exempt", "INV-3",
+		"ruling 86, seed 2224: a purge closes the app's admission and the completion box is terminated before its discharge; once its fence record exists the purge verifies it, starts over the unmarked completion and frees the host; without the exemption the barrier refuses the purge and the closed admission the failover, for ever", wPurgeOverAFencedCompletionBox},
 }
 
 // TestWitnesses is the deterministic half of the mutation evidence.
@@ -295,7 +391,7 @@ func check(t *testing.T, x witness, m string, expectViolation bool, trace bool) 
 	case expectViolation && !violated:
 		t.Errorf("witness %s held under %q, which it must violate", x.rule, m)
 		dump(t, w)
-	case expectViolation && !strings.Contains(w.violations[0], x.want):
+	case expectViolation && !namedFailure(w.violations[0], x.want):
 		t.Errorf("witness %s under %q violated, but not its named failure %q", x.rule, m, x.want)
 		dump(t, w)
 	case !expectViolation && violated:
@@ -305,6 +401,27 @@ func check(t *testing.T, x witness, m string, expectViolation bool, trace bool) 
 	if trace {
 		dump(t, w)
 	}
+}
+
+// namedFailure: the violation names the witness's failure. want is one
+// failure or several separated by "|" (any of them); a failure that ends
+// in a digit must not run on into another (INV-3 is not INV-30).
+func namedFailure(v, want string) bool {
+	for _, f := range strings.Split(want, "|") {
+		for i := 0; ; {
+			j := strings.Index(v[i:], f)
+			if j < 0 {
+				break
+			}
+			end := i + j + len(f)
+			last := f[len(f)-1]
+			if !(last >= '0' && last <= '9') || end == len(v) || v[end] < '0' || v[end] > '9' {
+				return true
+			}
+			i = i + j + 1
+		}
+	}
+	return false
 }
 
 func mutationSet(m string) map[string]bool {
@@ -345,12 +462,12 @@ func dump(t *testing.T, w *world) {
 // newWitness is a clean world: three boxes with the secrets key, no faults
 // armed, no legacy host, the quiet RNG, and the trace kept.
 func newWitness() *world {
-	w := &world{seed: -1, rng: quiet{}, verbose: true, now: 100,
+	w := &world{seed: -1, rng: quiet{}, verbose: true, now: 100, perRegion: 1,
 		stores: map[string]bool{app0: true, app1: true}, cfgVer: map[string]int{app0: 1, app1: 1}, purgeRes: map[string]bool{}, purgeStep: map[string]int{},
 		control: newBucket(), delivered: map[int]bool{}, durable: map[string]map[int]bool{}, writeInc: map[int]int{}, txs: map[int]tx{}, legacyIncs: map[int]bool{}, purgeOp: map[string]string{}, genParent: map[string]string{}, markerAlerted: map[string]bool{}, execLease: map[int]execLease{}, fail: map[string]bool{}, stats: map[string]int{}}
 	for r := 0; r < nRegions; r++ {
 		w.buckets[r] = newBucket()
-		b := &box{ID: r, Region: r, HasKey: true}
+		b := &box{ID: r, Region: r, HasKey: true, Enrolled: true, DeleteOnTermination: true}
 		b.forget()
 		w.boxes = append(w.boxes, b)
 	}
@@ -457,6 +574,9 @@ func (w *world) tick(actors ...func()) {
 		}
 	}
 	w.runStalled()
+	if w.perRegion > 1 {
+		w.twoBoxStep() // replacements launch and enroll, the publisher runs; the quiet source terminates and drains nothing
+	}
 	for _, a := range actors {
 		a()
 	}

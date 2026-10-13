@@ -157,10 +157,14 @@ func (w *world) evidence(b *box, opID string) bool {
 			return false
 		}
 	}
-	if on("evidence-whole-tree") {
-		return len(b.Procs) == 0
+	ok := !on("evidence-whole-tree") || len(b.Procs) == 0
+	if ok {
+		if b.StopEvidence == nil {
+			b.StopEvidence = map[string]bool{}
+		}
+		b.StopEvidence[opID] = true
 	}
-	return true // the mutation certifies an empty cgroup, blind to escapees
+	return ok // the mutation certifies an empty cgroup, blind to escapees
 }
 
 // ---------- restore and spawn ----------
@@ -378,6 +382,16 @@ func (w *world) spawn(b *box, c *claim, want string, probe bool) bool {
 			}
 		}
 	} else {
+		if b.actFence != "" {
+			// the activator's fence on the host (a probe stop's, ruling 75)
+			// refuses every start until its owner lifts it
+			w.stats["start refused: the activator's fence"]++
+			return false
+		}
+		if b.foreignFence != "" {
+			w.violate("INV-32: box %d started the host while %s's activator fence, which its owner never lifted, closed it", b.ID, b.foreignFence)
+			return false
+		}
 		bg, binc := w.bucketGen(b, loc)
 		if on("start-check") && bg != "" && binc != h.Inc {
 			w.logf("box %d start check refused: generation.json %q inc %d, claim inc %d", b.ID, bg, binc, h.Inc)
@@ -592,7 +606,7 @@ func (w *world) appStart(b *box, c *claim, want string, probe bool, mode string)
 		return false // not an app failure: the agent waits for its config pass
 	}
 	// FailApp is the injected "the target cannot run it" fault: landing probes only
-	healthy := !(probe && b.FailApp && c.Op.Kind == "landing")
+	healthy := !(probe && b.FailApp && (c.Op.Kind == "landing" || c.Op.Kind == "relocating" && b.ID != c.Op.Src)) // and relocation probes (region HA, Task 5)
 	// §7.7: the probe checks the launch environment at spawn. The forward
 	// path requires the inputs pinned at admission. A recovery probe (the
 	// source's revert or rollback) runs on the inputs it rendered now and
@@ -925,6 +939,9 @@ func (w *world) resumeOpen(b *box, c *claim, o *openState) bool {
 				}
 			}
 			o.stage = "open"
+			if w.openYield != nil && w.openYield(b) {
+				return false // the marker is published; replication is not open yet
+			}
 		case "open":
 			if !hasMain(b) && b.DB != nil {
 				// the app was stopped idle while the start was still
@@ -1146,7 +1163,7 @@ func (w *world) coverParkedPredecessors(n *claim, region int, gens []string) {
 // that never had anything (INV-17).
 func (w *world) hadFilesIn(r int, loc, gen string) bool {
 	for _, k := range w.buckets[r].keys(dataKey(loc, gen, "")) {
-		if genOf(loc, k) == gen {
+		if genOf(loc, k) == gen && !isFilesKey(k) { // a files manifest is no database object (region HA §5.6)
 			return true
 		}
 	}
@@ -1158,7 +1175,7 @@ func (w *world) hadFilesIn(r int, loc, gen string) bool {
 func (w *world) hasFilesIn(r int, loc, gen string) bool {
 	bk := w.buckets[r]
 	for _, k := range bk.keys(dataKey(loc, gen, "")) {
-		if genOf(loc, k) == gen && bk.current(k) != nil {
+		if genOf(loc, k) == gen && bk.current(k) != nil && !isFilesKey(k) { // a files manifest is no database object (region HA §5.6)
 			return true
 		}
 	}
@@ -1432,8 +1449,14 @@ func (w *world) admits(b *box, c *claim, probe string) bool {
 	case "pushing":
 		return probe == op.ID && op.Phase == "probing"
 	case "relocating":
+		if op.Stuck != "" && on("reloc-stuck-refuses-admission") {
+			return false // relocationAdmission: a stuck operation admits nobody, the source's wake included (ruling 9, R1-16; rev 4, Astra R1-2)
+		}
 		if probe != "" {
 			return probe == op.ID && role(op.Tgt) && op.Phase == "probing"
+		}
+		if role(op.Src) && (op.Phase == "starting" || op.Phase == "releasing" && op.Release == nil) {
+			return b.Row.Status == "ready" && b.relFence != op.ID // the source serves until its admission fence closes (§5.3, §5.8)
 		}
 		return role(op.Tgt) && op.Phase == "opened" && b.Row.Status == "ready"
 	}
@@ -1485,8 +1508,11 @@ func (w *world) certificate(b *box, c *claim) *version {
 // holder.generation is the only authoritative generation, in every kind
 // and phase).
 func installGen(op *opState) string {
-	if op.Kind == "restoring" {
+	switch op.Kind {
+	case "restoring":
 		return op.RollbackID
+	case "relocating":
+		return op.Prepared // P, fresh per installation (region HA §5.8)
 	}
 	return op.ID
 }
@@ -1601,6 +1627,18 @@ func (w *world) admitWriter(b *box, c *claim, want string, probe bool) (admitInp
 		w.stats["admission refused: op kind"]++
 		return a, false
 	}
+	if c.Op.Kind == "relocating" && c.Op.Stuck != "" && on("reloc-stuck-refuses-admission") {
+		w.stats["admission refused: relocation stuck"]++
+		return a, false
+	}
+	if c.Op.Kind == "relocating" && !(probe && c.Op.Phase == "probing") && on("reloc-admits-probe-only") {
+		// relocatingAdmission (1b-next generation.go): a relocating claim
+		// admits only op.exec's cold probe in probing; the source in
+		// starting or releasing keeps the session it has and admits no new
+		// one (L18 joint round 2 finding 3)
+		w.stats["admission refused: relocating admits only the probe"]++
+		return a, false
+	}
 	a.KeepStamp = h.Stamp > h.Session
 	if !on("admit-everywhere") && c.Op.Kind != "serving" {
 		a.Mode, a.NewGeneration = "unguarded", want // the mutation: writer sessions for ordinary wakes only (rev 7.8)
@@ -1612,6 +1650,13 @@ func (w *world) admitWriter(b *box, c *claim, want string, probe bool) (admitInp
 	bk := w.buckets[b.Region]
 	a.RemoteMaxTXID = w.remoteMax(bk, dataKey(h.Location, h.Gen, ""))
 	a.PredecessorCertified = w.certificate(b, c) != nil
+	if w.completedPrior(b, c) {
+		// the first serving wake after a completion (N6) is claimServingOwners'
+		// Select: always cold into a fresh generation, PredecessorCertified
+		// refused, the predecessor's writes_lost recorded; the probe's stop
+		// receipt serves the handover alone (L18 joint round 2 finding 1)
+		a.PredecessorCertified = false
+	}
 
 	if want == "" || want == h.Gen || w.ancestorGen(h.Location, h.Gen, want) {
 		// holder.generation, or an operation's prepared generation that a
@@ -1651,6 +1696,26 @@ func (w *world) admitWriter(b *box, c *claim, want string, probe bool) (admitInp
 		covers = c.Op.ReturnFromDB
 	}
 	a.Mode, a.NewGeneration = "cold", want
+	if c.Op.Kind == "relocating" {
+		// released (claim §6.4a item 2, L9): only on the admission that
+		// opens P, and only when the predecessor is exactly the box and
+		// session whose flushed release this operation journaled and whose
+		// final_txid the pin reached; a failover's first admission and every
+		// later attempt declare (coverage ""). The mutation of
+		// reloc-released-coverage grants it to every first opening of P
+		r := c.Op.Release
+		predBox, predSession, predGen := h.WriterBox, h.Session, h.Gen // the predecessor's identity as admitCommit journals it
+		if l := lastAdmission(h); l != nil {
+			predBox, predSession, predGen = l.Box, l.Session, l.Gen
+		}
+		switch {
+		case !on("reloc-released-coverage"):
+			a.Coverage = "released"
+		case r != nil && r.Flushed && c.Op.Pin != nil && c.Op.Pin.TX >= r.FinalTX && predBox == r.Box && predSession == r.Session && predGen == r.Gen:
+			a.Coverage = "released"
+		}
+		return a, true
+	}
 	if covers {
 		a.Coverage = "sealed"
 	}
@@ -1869,13 +1934,16 @@ func (w *world) admitCommit(b *box, c *claim, a admitInput) bool {
 			// unfinished admission until generation.json names the new
 			// generation; the chore is queued then (claim rev 6.10, R10-2).
 			// The mutation of baseline-live queues it now, as rev 7.10 did
-			if !on("baseline-live") && a.Coverage != "sealed" {
+			if !on("baseline-live") && a.Coverage != "sealed" && a.Coverage != "released" {
 				ret := h.Gen
 				if ret == "" {
 					ret = "@root"
 				}
 				n.Obl = append(n.Obl, w.scoped(obligation{ID: w.newID("ob"), Op: fmt.Sprintf("session:%d", n.Holder.Session), Kind: "park-generation", Region: b.Region, Box: -1, Prefix: n.Holder.Location, Ret: ret, Quiet: w.now + horizonH}, w.now, n.Holder.Inc))
 			}
+		}
+		if n.Op.Kind == "relocating" && n.Op.Prepared != "" && gen == n.Op.Prepared {
+			n.Op.PreparedOpened = gen // prepared_opened, journaled with the admission that opens P (1b-next rev 12 S1)
 		}
 		n.Holder.Admissions = append(n.Holder.Admissions, e)
 		entry = e
@@ -1912,6 +1980,12 @@ func (w *world) admitCommit(b *box, c *claim, a admitInput) bool {
 		n := w.exemptDeclared(b, lost, h, a.NewGeneration, true)
 		w.stats["writes_lost declared"]++
 		w.stats["writes declared lost"] += n
+		if d := c.Op.Completed; n > 0 && c.Op.Kind == "serving" && d != nil && d.Box == b.ID && lost.Session == d.Session && lost.Box == d.Box {
+			// INV-34 (ruling 87): the probe stop flushed every write its
+			// session acknowledged, so the first serving wake's writes_lost,
+			// bounded by the remote's last shipped transaction, names none
+			w.violate("INV-34: box %d's first serving wake after relocation %s declared %d writes the stopped probe session %d acknowledged lost (ruling 87: the probe stop flushes first)", b.ID, d.Op, n, d.Session)
+		}
 		w.lostAlert++
 		w.alert("box %d: writes_lost {box %d, generation %q, session %d, remote_max_txid %d}: %d acknowledged writes", b.ID, lost.Box, lost.Gen, lost.Session, lost.RemoteMaxTXID, n)
 	}
@@ -2169,6 +2243,7 @@ func (w *world) localPark(b *box, inc int) bool {
 	case len(b.Timers) > 0 || len(b.History) > 0 || b.Attempt != 0:
 		b.Timers, b.History, b.Attempt = nil, nil, 0
 	default:
+		b.receipt = nil // a relocation's install journal goes with the installation
 		return true
 	}
 	b.Parked++
@@ -2240,6 +2315,19 @@ func (w *world) doObligation(b *box, c *claim, o obligation) {
 			if (o.Kind == "park-replica" || o.Kind == "park-superseded") && (c.Op.Exec != b.ID || c.Holder == nil) {
 				if !w.evidence(b, o.Op) {
 					return
+				}
+				if w.perRegion > 1 && on("park-evidence-every-box") {
+					// every box of the region publishes its own stop evidence
+					// (hostops collectEvidence over the inventory); the owner's
+					// alone proves nothing about its sibling. The mutation
+					// parks on the owner's evidence alone, and a sibling
+					// writer's replicator ships into the parked region
+					// (seed 819; wParkEvidenceEveryBox)
+					for _, x := range w.regionBoxes(b.Region) {
+						if x != b && !contains(c.Lost, x.ID) && !x.StopEvidence[o.Op] {
+							return
+						}
+					}
 				}
 			}
 			// a replicator's PUT signed before that evidence can land up to
@@ -2330,7 +2418,16 @@ func (w *world) doObligation(b *box, c *claim, o obligation) {
 				retire = "" // the origin generation's sentinel (claim rev 6.10)
 			}
 			inner := keep
-			keep = func(k string) bool { return genOf(o.Prefix, k) != retire || inner != nil && inner(k) }
+			keep = func(k string) bool {
+				if genOf(o.Prefix, k) != retire || inner != nil && inner(k) {
+					return true
+				}
+				if w.filesLive(w.claim, b.Region, k) {
+					w.markSweepOwed(b.Region, k)
+					return true
+				}
+				return false
+			}
 		}
 		if !w.parkStep(b, o.Prefix, o.Dest(), quiet, o.Scope, keep) {
 			return

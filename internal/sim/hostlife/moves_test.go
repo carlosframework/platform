@@ -34,7 +34,7 @@ func (w *world) workerMode(b *box, obl bool) {
 			return
 		}
 		for _, o := range c.Obl {
-			if w.ownerOf(o) == b {
+			if w.ownsObligation(o, b) {
 				w.doObligation(b, c, o)
 				return
 			}
@@ -51,7 +51,18 @@ func (w *world) workerMode(b *box, obl bool) {
 	} else if w.rng.Intn(10) == 0 {
 		b.stale = c.clone()
 	}
+	changed, pending := w.fenceStep(b, c)
+	if changed {
+		return // the regional worker's termination fence (region HA §5.9), before its role
+	}
+	// a relocation participant's fence this worker could not consume yet
+	// (a dead target with no spare before its deadline): Worker.Step
+	// returns w.replace(...) before the phase switch, so the regional
+	// transitions wait; the participant work that does not go through
+	// Worker.Step still runs (rev 8, Astra round 5)
+	b.fencePending = pending
 	w.role(b, c)
+	b.fencePending = false
 }
 
 // initRecord is claim rev 6.5 §6.4's initialization (R5-4): a box creates
@@ -149,11 +160,23 @@ func (w *world) resumeStale(b *box, old *claim) {
 // acting on the claim c it read.
 func (w *world) role(b *box, c *claim) {
 	w.initRecord(b, c)
+	w.finishParticipation(b, c) // a relocation controller whose participation ended (rev 4)
 	// exec lease (claim §7.1)
 	if w.isParticipant(c, b) && !contains(c.Lost, b.ID) {
+		if b.ExecUntil > 0 && w.localNow(b) > b.ExecUntil {
+			w.scopedCleanup(b, c) // the relocation controller's lease was lost (1b-next rev 14 finding 1)
+		}
 		if b.ExecUntil == 0 || b.ExecUntil-w.localNow(b) < execRenew {
 			b.ExecUntil = w.localNow(b) + execTTL
 			w.execLease[b.ID] = execLease{Op: c.Op.ID, Expires: w.now + execTTL}
+		}
+		if c.Op.Kind == "relocating" {
+			w.recordAck(b, c) // exec_ack.<box>, durable (rev 4)
+			if cur := w.claim; cur != nil && cur.Ver != c.Ver {
+				nc := cur.clone()
+				nc.readStamp = c.readStamp
+				c = nc
+			}
 		}
 	} else if c == nil || !w.isParticipant(c, b) {
 		b.ExecUntil = 0
@@ -180,6 +203,7 @@ func (w *world) role(b *box, c *claim) {
 				}
 				if w.localPark(b, inc) { // the quarantine retires the installation
 					b.Row = nil
+					b.owedDischarge = "" // a lost box's participation binds nothing (ruling 77)
 				}
 			}
 		}
@@ -225,6 +249,8 @@ func (w *world) role(b *box, c *claim) {
 		}
 	case "relocating":
 		w.relocate(b, c)
+	case "serving":
+		w.completionPass(b, c) // a relocation completed on this box and not yet marked (ruling 80)
 	}
 }
 
@@ -242,6 +268,8 @@ func (w *world) convertToRelocating(c *claim, src *box) {
 			return false
 		}
 		n.Op.Kind, n.Op.Phase, n.Op.Exec, n.Op.FenceBox = "relocating", "pinning", -1, src.ID
+		n.Op.RelocReason, n.Op.FenceAt, n.Op.Tgt, n.Op.Src = "failover", w.now, -1, src.ID
+		n.Op.Pin, n.Op.Prepared, n.Op.Receipt, n.Op.Release = nil, "", nil, nil
 		// the files the relocation installs: region HA §5.6's files
 		// publisher kept the source's files directory in S3 as it served
 		// (L17); this model has no publisher, so the fence takes the
@@ -267,92 +295,46 @@ func (w *world) convertToRelocating(c *claim, src *box) {
 	}
 }
 
-// relocate is the relocation's worker on a box of the source's region
-// (claim rev 6.28 §4's table, collapsed as this model collapses an install:
-// pinning hands execution to the region's one eligible box with a new
-// installation stamp, the install and the probe are the cold admission's
-// restore of the pinned generation from this region's remote, and the
-// release preserves the outstanding lane park, which is disjoint from the
-// serving location).
+// relocate is the relocation's worker on a box of the operation's region
+// (region HA §5.8's phase table; claim rev 6.30 §4): every live, enrolled
+// box of the region that is not on lost may act, and each phase's CAS is
+// conditional on the operation, the phase and the ETag, so two workers
+// racing make the same CAS and one fails. The phases live in
+// regionha_test.go. A stuck operation waits for the operator.
 func (w *world) relocate(b *box, c *claim) {
 	op := c.Op
-	if b.Region != op.SrcRegion || b.Destroyed || contains(c.Lost, b.ID) {
+	if b.Region != op.SrcRegion || b.Destroyed || contains(c.Lost, b.ID) || !b.Enrolled || op.Stuck != "" || w.haOff {
+		return // with region HA off no relocation pass runs, only the completion pass (ruling 82)
+	}
+	if b.fencePending && on("reloc-fence-pending-blocks") {
+		// Worker.Step returned w.replace(...) before its phase switch (rev
+		// 8, Astra round 5): no regional transition while a participant's
+		// fence is pending. A live executor's own release sequence is the
+		// participant's (1b-next Task 7), not Worker.Step's, so it runs.
+		// The mutation goes on into the phase switch, as rev 7 did
+		w.stats["relocation: phase held, a participant's fence is pending"]++
+		if (op.Phase == "releasing" || op.Phase == "probe-failed") && b.ID == op.Exec && (op.Release == nil || op.Release.Box != op.Exec) {
+			w.relocJournalRelease(b, c, true)
+		}
 		return
 	}
 	switch op.Phase {
+	case "starting":
+		w.relocStarting(b, c)
+	case "releasing":
+		w.relocReleasing(b, c)
 	case "pinning":
-		if op.Exec != -1 {
-			return
-		}
-		if w.cas(c, func(n *claim) bool {
-			if !sameOp(n.Op.ID, op.ID) || n.Op.Kind != "relocating" || n.Op.Phase != "pinning" || n.Op.Exec != -1 {
-				return false
-			}
-			n.Op.Exec, n.Op.Tgt, n.Op.Phase = b.ID, b.ID, "probing"
-			n.Op.Parts = []int{b.ID}
-			n.Boxes = addUniq(n.Boxes, b.ID)
-			n.Holder.Stamp = w.issueStamp(n, b.ID) // a new installation's stamp (claim rev 6.28 §4)
-			return true
-		}) {
-			// the local install (collapsed): the published files directory
-			// (L17) materialized under the new stamp, before the probe
-			if op.StopFiles != nil && b.Files == nil {
-				f := op.StopFiles.clone()
-				f.Done = true
-				b.Files = f
-			}
-			w.logf("relocation %s: box %d takes the host in region %d", op.ID, b.ID, b.Region)
-		}
+		w.relocPinning(b, c)
+	case "installing":
+		w.relocInstalling(b, c)
+	case "installed":
+		w.relocInstalled(b, c)
 	case "probing":
-		if op.Exec != b.ID {
-			return
-		}
-		if b.Row == nil {
-			w.holdRow(b, "landing", op.ID, c)
-			return
-		}
-		if !w.admits(b, c, op.ID) {
-			return
-		}
-		if b.HasKey { // RenderHeld + MaterializeHeld before every probe
-			b.Config, b.CfgVer, b.Live, b.LiveInc = c.Holder.Inc, w.cfgVer[c.Holder.App], c.Holder.App, c.Holder.Inc
-		}
-		if hasMain(b) || w.spawn(b, c, c.Holder.Gen, true) {
-			w.probeAccepted(b, c)
-			w.cas(c, func(n *claim) bool { n.Op.Phase = "probed"; return sameOp(n.Op.ID, op.ID) })
-			return
-		}
-		if b.hostFailed && !b.failCounted {
-			b.failCounted = true
-		} else if b.open != nil || b.hostFailed {
-			return
-		}
-		w.cas(c, func(n *claim) bool {
-			n.Op.ProbeTries++
-			if n.Op.ProbeTries >= probeTries*3 {
-				n.Op.Phase = "stuck"
-			}
-			return sameOp(n.Op.ID, op.ID)
-		})
+		w.relocProbing(b, c)
+	case "probe-failed":
+		w.relocProbeFailed(b, c)
 	case "probed":
-		if op.Exec != b.ID {
-			return
-		}
-		if b.open != nil {
-			return
-		}
-		if !hasMain(b) {
-			w.stats["probe restarted"]++
-			w.cas(c, func(n *claim) bool { n.Op.Phase = "probing"; return sameOp(n.Op.ID, op.ID) })
-			return
-		}
-		if w.openRow(b, op.ID) {
-			w.cas(c, func(n *claim) bool { n.Op.Phase = "opened"; return sameOp(n.Op.ID, op.ID) })
-		}
-	case "opened":
-		if op.Exec == b.ID {
-			w.release(c, b.ID) // outstanding disjoint parks do not block serving (claim rev 6.28 §4)
-		}
+		w.relocSettle(b, c)
 	}
 }
 
@@ -1072,7 +1054,7 @@ func (w *world) landTarget(b *box, c *claim) {
 			w.violate("INV-9: the cut of %s waits on quiet_after[%d] until %d", op.ID, b.Region, c.Quiet[b.Region])
 		}
 		// an earlier stay of this incarnation, in its location here
-		if w.parkStep(b, loc, fmt.Sprintf("superseded/%s/%s/install/", op.ID, host), c.Quiet[b.Region], w.opScope(c, loc), confine(loc)) {
+		if w.parkStep(b, loc, fmt.Sprintf("superseded/%s/%s/install/", op.ID, host), c.Quiet[b.Region], w.opScope(c, loc), w.keepFilesLive(b.Region, confine(loc))) {
 			w.cas(c, func(n *claim) bool { n.Op.LandPhase = "install-copy"; return sameOp(n.Op.ID, op.ID) })
 		}
 	case "install-copy":
@@ -1267,6 +1249,9 @@ func (w *world) landTarget(b *box, c *claim) {
 // written last (R2-6). seal names the files archive version.
 func (w *world) installLocal(b *box, c *claim, gen string, seal ref, _ string, next func(n *claim)) {
 	if b.Files != nil && b.Files.Gen == gen && b.Files.Done && b.Files.Inc == c.Holder.Inc {
+		if w.perRegion > 1 && !w.preparedManifestHere(b, c, gen) {
+			return // moves §7.6 (L17, R18-1) in the two-box shape: the generation's prepared manifest first
+		}
 		// the marker vouches for everything before it
 		w.cas(c, func(n *claim) bool { next(n); return true })
 		return
@@ -1331,6 +1316,9 @@ func (w *world) installLocal(b *box, c *claim, gen string, seal ref, _ string, n
 		b.Row.Repl, b.Row.Next = c.Op.Repl, c.Op.Next
 	}
 	b.Files.Done = true
+	if w.perRegion > 1 && !w.preparedManifestHere(b, c, gen) {
+		return // the first branch finishes once the prepared manifest is acknowledged
+	}
 	w.cas(c, func(n *claim) bool { next(n); return true })
 }
 
@@ -1408,13 +1396,27 @@ func (w *world) release(c *claim, execBox int) {
 		if !sameOp(n.Op.ID, op.ID) {
 			return false
 		}
+		if op.Kind == "relocating" && (n.Op.Kind != "relocating" || n.Op.Phase != op.Phase || n.Op.Exec != execBox) {
+			return false // CompleteRelocation's requireRelocation (L18 finding 2)
+		}
 		// holder.admissions survives the release by living in the holder
 		// (claim rev 6.12): an admission whose start is unfinished at the
 		// release stays explained (seed 1052 / 30,000)
+		if op.Kind == "relocating" {
+			w.relocationLeftovers(n, op) // the abandoned installations' park-local chores (claim §4)
+		}
 		n.Op = opState{Kind: "serving", Exec: execBox, Parts: []int{execBox}}
+		if op.Kind == "relocating" {
+			// completed_relocation (ruling 56): the box and the probe's
+			// session, unmarked until the completion pass discharges it
+			n.Op.Completed = &completedEntry{Op: op.ID, Box: execBox, Session: n.Holder.Session}
+		}
 		return true
 	}) {
 		w.logf("released %s to serving on box %d", op.ID, execBox)
+		if b := w.boxByID(execBox); b != nil && op.Kind == "relocating" {
+			b.owedDischarge = op.ID // ground truth for INV-31
+		}
 		if moveClose(op) && (w.rec == nil || w.rec.LastMove != op.ID || w.rec.MoveID == op.ID) {
 			// K8 as rev 7.23 amends it: never a serving claim over a live
 			// move. Judged only for a release CAS that succeeded: one the
@@ -1625,7 +1627,16 @@ func (w *world) recoverSource(b *box, c *claim) {
 		if !w.evidence(b, op.RollbackID) {
 			return
 		}
-		if w.parkStep(b, c.Holder.Location, fmt.Sprintf("superseded/%s/%s/return/", op.ID, host), op.StopAt+horizonH, w.opScope(c, c.Holder.Location), confine(c.Holder.Location)) {
+		if on("dirty-return-needs-admission") && !targetAdmitted(c) {
+			// movesinstall.go's parking (fix rounds 3 and 4): the target never
+			// admitted this move, so holder.generation is still the pre-move
+			// one, the source's live state; there is no residue, and nothing
+			// is parked. The mutation parks as if the target had admitted
+			w.stats["rollback: dirty return parks nothing, the target never admitted"]++
+			w.cas(c, func(n *claim) bool { n.Op.SrcPhase = "install-copy"; return sameOp(n.Op.ID, op.ID) })
+			return
+		}
+		if w.parkStep(b, c.Holder.Location, fmt.Sprintf("superseded/%s/%s/return/", op.ID, host), op.StopAt+horizonH, w.opScope(c, c.Holder.Location), w.keepFilesLive(b.Region, confine(c.Holder.Location))) {
 			w.cas(c, func(n *claim) bool { n.Op.SrcPhase = "install-copy"; return sameOp(n.Op.ID, op.ID) })
 		}
 	case "install-copy":
@@ -1757,7 +1768,7 @@ func (w *world) pushStep(b *box, c *claim) {
 			return true
 		})
 	case "park":
-		if w.parkStep(b, loc, fmt.Sprintf("superseded/%s/%s/push/", op.ID, host), op.StopAt+horizonH, w.opScope(c, loc), confine(loc)) {
+		if w.parkStep(b, loc, fmt.Sprintf("superseded/%s/%s/push/", op.ID, host), op.StopAt+horizonH, w.opScope(c, loc), w.keepFilesLive(b.Region, confine(loc))) {
 			w.cas(c, func(n *claim) bool { n.Op.Phase = "install"; return sameOp(n.Op.ID, op.ID) })
 		}
 	case "install":
@@ -2008,6 +2019,9 @@ func locationOf(k string) string {
 // in every region.
 func (w *world) deadGeneration(c *claim, r int, k string) bool {
 	h := c.Holder
+	if w.filesLive(c, r, k) {
+		return false
+	}
 	e := w.execBox(c)
 	authoritative := e != nil && e.Region == r
 	if !on("live-set-region") {
@@ -2066,6 +2080,14 @@ func (w *world) deadGeneration(c *claim, r int, k string) bool {
 		}
 		return true // a dead generation's certificates
 	}
+	if isFilesKey(k) {
+		// a files manifest or object outside the files live set (region HA §5.6, L13):
+		// its generation's, as the data keys are
+		if genOf(h.Location, k) == h.Gen {
+			return !authoritative
+		}
+		return true
+	}
 	return isDataKey(k)
 }
 
@@ -2075,6 +2097,9 @@ func (w *world) deadGeneration(c *claim, r int, k string) bool {
 // the lock).
 func genOf(loc, k string) string {
 	rest := strings.TrimPrefix(k, loc)
+	if strings.HasPrefix(rest, "files/") {
+		return "" // a files manifest of the origin generation (region HA §5.6)
+	}
 	if strings.HasPrefix(rest, "g-") {
 		if i := strings.Index(rest, "/"); i > 0 {
 			return rest[2:i]

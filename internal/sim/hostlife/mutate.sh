@@ -9,6 +9,9 @@
 #   internal/sim/hostlife/mutate.sh 3000                 # every rule
 #   internal/sim/hostlife/mutate.sh 30000 rule-a rule-b  # named rules
 #   internal/sim/hostlife/mutate.sh 30000 rule-a,rule-b  # a combination, dropped together
+#   HOSTLIFE_BOXES=2 internal/sim/hostlife/mutate.sh 3000  # the two-box shape (region HA L18); unset is one box per region
+#   HOSTLIFE_BOXES=2 internal/sim/hostlife/mutate.sh 3000 @regionha  # the region HA rules alone (rules_test.go's region HA block)
+#   HOSTLIFE_LIST=1 internal/sim/hostlife/mutate.sh 0 @regionha     # print the rules a run would check, and run nothing
 #
 # Each rule gets two runs under its mutation (rev 7.3): the random sweep
 # (TestHostLifecycle over the seeds) and the rule's deterministic witness
@@ -39,6 +42,10 @@
 # miss is EXPECTED-MISS and a catch is CAUGHT; at N or more a miss is
 # MISSED. The sweep exits nonzero on any ERROR, on any unexpected MISSED,
 # and on any rule listed as `missed` that is CAUGHT (STALE).
+# At HOSTLIFE_BOXES=2 expected-outcomes.two-box.txt overrides it, rule by
+# rule: a line there replaces the rule's line from the base file, and
+# `rule - reason` drops the base line (the rule must then be caught).
+# Unset or 1, the base file is read as it is.
 #
 # Scratch (the binary, every run's log, the verdicts) lives under
 # ${HOSTLIFE_SCRATCH:-$TMPDIR/hostlife-sim}; remove it once, after the
@@ -50,7 +57,27 @@ ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 PKG="$ROOT/internal/sim/hostlife"
 SCRATCH=${HOSTLIFE_SCRATCH:-${TMPDIR:?}/hostlife-sim}
 BIN=${HOSTLIFE_BIN:-$SCRATCH/hostlife.test}
+SHAPE=${HOSTLIFE_BOXES:-1}
+RULES="$*"
+if [ -z "$RULES" ]; then
+	RULES=$(sed -n '/^var allRules/,/^}/p' "$PKG/rules_test.go" | grep -o '^\s*"[a-z0-9-]*"' | tr -d ' "\t')
+elif [ "$RULES" = "@regionha" ]; then
+	# every rule of the region HA block: one mutation check per guard
+	RULES=$(sed -n '/^\t\/\/ region HA (two boxes per region, L18)/,/^}/p' "$PKG/rules_test.go" | grep -o '^\s*"[a-z0-9-]*"' | tr -d ' "\t')
+fi
+if [ -n "${HOSTLIFE_LIST:-}" ]; then
+	printf '%s\n' $RULES
+	exit 0
+fi
 mkdir -p "$SCRATCH/logs" "$SCRATCH/verdicts" || { echo "cannot create $SCRATCH" >&2; exit 2; }
+EXPECT="$PKG/expected-outcomes.txt"
+EXPECT_NAME=expected-outcomes.txt # the file the verdicts cite
+if [ "$SHAPE" = 2 ] && [ -f "$PKG/expected-outcomes.two-box.txt" ]; then
+	EXPECT="$SCRATCH/expected-outcomes.merged"
+	EXPECT_NAME="expected-outcomes.txt merged with expected-outcomes.two-box.txt"
+	awk 'FNR==NR { if ($0 !~ /^#/ && NF) ov[$1]=$0; next } !($1 in ov)' "$PKG/expected-outcomes.two-box.txt" "$PKG/expected-outcomes.txt" >"$EXPECT"
+	awk '$0 !~ /^#/ && NF && $2 != "-"' "$PKG/expected-outcomes.two-box.txt" >>"$EXPECT"
+fi
 if [ ! -x "$BIN" ]; then
 	echo "no test binary at $BIN; build it with: go test -c -o $BIN ./internal/sim/hostlife/" >&2
 	exit 2
@@ -58,10 +85,6 @@ fi
 if [ -n "$(find "$PKG" -name '*.go' -newer "$BIN")" ]; then
 	echo "the test binary $BIN is older than the source; rebuild it" >&2
 	exit 2
-fi
-RULES="$*"
-if [ -z "$RULES" ]; then
-	RULES=$(sed -n '/^var allRules/,/^}/p' "$PKG/rules_test.go" | grep -o '^\s*"[a-z0-9-]*"' | tr -d ' "\t')
 fi
 # the rules that have witnesses (witness_test.go): a run of one of them
 # with no witness output is an ERROR, never "none" (R3-6)
@@ -75,15 +98,15 @@ one() {
 	verdict="$SCRATCH/verdicts/$tag"
 	for x in $(echo "$r" | tr ',' ' '); do
 		if ! sed -n '/^var allRules/,/^}/p' "$PKG/rules_test.go" | grep -q "^\s*\"$x\","; then
-			echo "ERROR   $r: no rule named $x" | tee "$verdict"
+			echo "ERROR   $r [boxes=$SHAPE]: no rule named $x" | tee "$verdict"
 			return
 		fi
 	done
 	# the random sweep
 	HOSTLIFE_MUTATE=$r HOSTLIFE_SEEDS=$SEEDS "$BIN" -test.run '^TestHostLifecycle$' -test.count=1 -test.v -test.timeout 180m >"$log" 2>&1
 	rc=$?
-	expect=$(awk -v r="$r" '$1==r {print $2}' "$PKG/expected-outcomes.txt" 2>/dev/null)
-	depth=$(awk -v r="$r" '$1==r {print $3}' "$PKG/expected-outcomes.txt" 2>/dev/null)
+	expect=$(awk -v r="$r" '$1==r {print $2}' "$EXPECT" 2>/dev/null)
+	depth=$(awk -v r="$r" '$1==r {print $3}' "$EXPECT" 2>/dev/null)
 	nviol=$(grep -o "[0-9]* of $SEEDS seeds violated an invariant" "$log" | head -1 | awk '{print $1}')
 	seed=$(grep -o "first seed [0-9]*" "$log" | head -1 | awk '{print $3}')
 	clean=$(grep -c "^    sim_test.go:[0-9]*: $SEEDS seeds, 0 failed.*mutated=\"$r\"" "$log")
@@ -108,19 +131,19 @@ one() {
 		wit=held
 	fi
 	if [ $wrc -ne 0 ] || grep -q "^panic:\|test timed out" "$wlog"; then
-		echo "ERROR   $r: witness run rc=$wrc; see $wlog" | tee "$verdict"
+		echo "ERROR   $r [boxes=$SHAPE]: witness run rc=$wrc; see $wlog" | tee "$verdict"
 		return
 	fi
 	if [ "$wit" = none ]; then
 		for x in $(echo "$r" | tr ',' ' '); do
 			if echo "$WRULES" | grep -qx "$x"; then
-				echo "ERROR   $r: $x has witnesses but the run produced no witness output; see $wlog" | tee "$verdict"
+				echo "ERROR   $r [boxes=$SHAPE]: $x has witnesses but the run produced no witness output; see $wlog" | tee "$verdict"
 				return
 			fi
 		done
 	fi
 	if [ -z "$sweep" ]; then
-		echo "ERROR   $r: rc=$rc, no parsable sweep verdict; see $log" | tee "$verdict"
+		echo "ERROR   $r [boxes=$SHAPE]: rc=$rc, no parsable sweep verdict; see $log" | tee "$verdict"
 		return
 	fi
 	caught=0
@@ -129,20 +152,20 @@ one() {
 	fi
 	if [ $caught -eq 1 ]; then
 		if [ "$expect" = "missed" ]; then
-			echo "STALE   $r: $sweep; witness $wit; but expected-outcomes.txt says missed" | tee "$verdict"
+			echo "STALE   $r [boxes=$SHAPE]: $sweep; witness $wit; but $EXPECT_NAME says missed" | tee "$verdict"
 		else
-			echo "CAUGHT  $r: $sweep; witness $wit" | tee "$verdict"
+			echo "CAUGHT  $r [boxes=$SHAPE]: $sweep; witness $wit" | tee "$verdict"
 		fi
 	elif [ "$expect" = "missed" ]; then
-		echo "EXPECTED-MISS  $r: $sweep; witness $wit" | tee "$verdict"
+		echo "EXPECTED-MISS  $r [boxes=$SHAPE]: $sweep; witness $wit" | tee "$verdict"
 	elif [ "$expect" = "rare" ] && [ -n "$depth" ] && [ "$SEEDS" -lt "$depth" ]; then
-		echo "EXPECTED-MISS  $r: $sweep; witness $wit (rare: caught at $depth seeds)" | tee "$verdict"
+		echo "EXPECTED-MISS  $r [boxes=$SHAPE]: $sweep; witness $wit (rare: caught at $depth seeds)" | tee "$verdict"
 	else
-		echo "MISSED  $r: $sweep; witness $wit" | tee "$verdict"
+		echo "MISSED  $r [boxes=$SHAPE]: $sweep; witness $wit" | tee "$verdict"
 	fi
 }
 export -f one
-export SEEDS PKG SCRATCH BIN WRULES
+export SEEDS PKG SCRATCH BIN WRULES SHAPE EXPECT EXPECT_NAME
 printf '%s\n' $RULES | xargs -P "${HOSTLIFE_PAR:-8}" -I{} bash -c 'one "$@"' _ {}
 xrc=$?
 if [ $xrc -ne 0 ]; then

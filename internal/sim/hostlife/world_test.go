@@ -124,6 +124,7 @@ type version struct {
 	B         *blob
 	Marker    bool
 	Straggler bool // created by a request that completed after H
+	SweepOwed bool // a dead generation's files key its park kept while live: the at-rest sweep's once obsolete (claim §6.2a)
 }
 
 type bucket struct {
@@ -259,6 +260,11 @@ type filesDir struct {
 	Env   int    // admin token identity in <host>.env
 	Done  bool   // markers written last
 	Stamp int    // the installation stamp that produced it (claim rev 6.5 §6.3)
+	// Obj is the files object that holds this content (region HA §5.6,
+	// rev 4): written by the generation that first held it, in ObjRegion's
+	// bucket; an unchanged file keeps naming it generations later
+	Obj       string
+	ObjRegion int
 }
 
 func (f *filesDir) clone() *filesDir {
@@ -359,6 +365,66 @@ type box struct {
 	FailArchive bool // the final archive fails (too large) on this box
 	FailSettle  bool // the app passes one readiness check, works, then fails
 	Nested      bool // nested layout: children survive an agent crash
+	// region HA (two boxes per region, L18)
+	Terminated   bool // the cloud terminated the instance (H1): it never runs again and never returns; a Destroyed box that is not Terminated is stopped and may start again with its disk
+	TerminatedAt int
+	// a relocation controller's durable record (hostexec, 1b-next Task 7):
+	// the operation it belongs to, whether its scoped cleanup is still owed
+	// (ground truth for INV-29), and the fault that makes the cleanup fail
+	execRecord          string
+	cleanupPending      bool
+	cleanupFails        bool
+	relRecord           *releaseRecord // (rev 9) ReleasePositions: the flushed positions of one release, recorded on disk against its stop; an agent restart keeps it
+	fencePending        bool           // (rev 8) this worker step found a relocation participant's fence it could not consume
+	FenceObservedAt     int            // the box-fences record's observed_at: when a worker first saw it terminated; 0 no record (rev 4)
+	Enrolled            bool           // the roster holds an active entry with its proven cloud identity (H11); a replacement box is enrolled automatically enrollDelay steps after it launches (H16, H17)
+	EnrollAt            int
+	DeleteOnTermination bool // every volume the box had attached carried the flag while it ran (§5.9): decides only the automatic discharge of its park-local chores (H19), never a fence
+	installEpoch        int  // the agent process that made this box's local install for a relocation (B2-5): a later process never remakes it once an admission named P
+	// receipt is the box's install journal for a relocation (1b-next Task 8c,
+	// VerifyReceipt): durable, it survives an agent restart; a park of the
+	// installation removes it, and so does a lost volume (a witness)
+	receipt *receiptEntry
+	// the files publisher (§5.6, Task 4): the generation it publishes in,
+	// its sequence there, the state its last manifest carried (in memory),
+	// and the release's final manifest while its PUT is outstanding
+	pubGen     string
+	pubSeq     int
+	published  string
+	releaseSeq int
+	// attemptTag is the probe attempt this agent process has counted and
+	// not yet ended (memory: a restart forgets it, and the next attempt is
+	// counted again, ruling 19)
+	attemptTag string
+	// L18 joint round findings 2 and 3 (regionha_completion_test.go):
+	// actFence is the activator's fence on the host (its owner; "" none),
+	// in the agent's memory, so a restart empties it; probeFence is the
+	// persisted owner a probe stop installs under (probe-fence.json),
+	// kept until the completion is marked; relFence is root's admission
+	// fence of a release (the op it closed admission for), written with
+	// Collect after the flush and the positions (ruling 28), never a row
+	// hold; owedDischarge
+	// is ground truth, the completed relocation whose participation this
+	// box has not yet discharged (C10). foreignFence is a witness's
+	// stand-in for another operation's fence that its owner never lifted
+	// (INV-32's ground truth). dischargeFails, markFails and crashAfter
+	// are witness knobs on the completion pass
+	actFence   string
+	probeFence string
+	relFence   string
+	// launchClosedOp and launchClosedSession: the session whose launch
+	// journal a release's StopWriters closed (durable; L18 joint round 2
+	// finding 3): it is never relaunched, an admitted start included
+	launchClosedOp      string
+	launchClosedSession int
+	// probeRecord is the probe stop's recorded positions (ruling 87),
+	// durable: a restart after it stops the session without a new flush
+	probeRecord    *probeRecordEntry
+	owedDischarge  string
+	foreignFence   string
+	dischargeFails bool
+	markFails      bool
+	crashAfter     string
 
 	Row     *row
 	DB      *localDB
@@ -414,6 +480,7 @@ type box struct {
 	Epoch         int
 	plans         []*plan
 	stopped       map[string]bool
+	StopEvidence  map[string]bool // published stop evidence, by operation (survives a restart)
 	mem           map[string]bool
 	evidAt        map[string]int
 	pendingTimers []int
@@ -558,6 +625,8 @@ func (b *box) forget() {
 	b.mem = map[string]bool{}
 	b.evidAt = map[string]int{}
 	b.pendingTimers = nil
+	b.attemptTag = ""
+	b.actFence = "" // the activator's fences die with the agent; probe-fence.json survives (ruling 75)
 	if b.DB != nil {
 		b.DB.InFlight = nil // the upload's client is gone; the restarted replica uploads the same file again
 		// a writer that was draining before its clean close is gone with
@@ -647,6 +716,7 @@ type obligation struct {
 	Ret    string
 	Quiet  int        // not before
 	Scope  *parkScope // the persisted park scope of a remote chore (claim rev 6.15 §2), bound before its first step runs
+	Owner  string     // a regional chore's owner: "" is region:<r> (any worker of the region, P6-D5); box:<b> is the legacy form a fence passes to the region (1b-next rev 6 finding 2)
 }
 
 // parkScope is claim rev 6.23's park scope {location, incarnation,
@@ -780,6 +850,41 @@ type opState struct {
 	NewApp               string
 	NewRegion            int
 	NewSerial            int
+	NewBox               int // the executor a create named once (region HA §5.2, H12): never substituted
+	// region HA relocation (spec 1 §5.8; claim rev 6.30 §4 L1). The
+	// journal entries below are what the claim's op.journal carries
+	RelocReason  string        // drain or failover
+	FenceAt      int           // fence.<box>.observed_at of the latest fence the operation cites; 0 none
+	FailedAt     int           // when the target entered probe-failed
+	Release      *releaseEntry // the release sequence's journal entry (§5.8): the source's in releasing, a failed target's in probe-failed
+	Pin          *pinEntry     // the pinned recovery set
+	Prepared     string        // P, the prepared generation this installation builds; "" before installing
+	InstallStamp int           // the stamp of the CAS that handed op.exec to the current target (op.journal.install_stamp)
+	Receipt      *receiptEntry // the executor's local install receipt (local_install)
+	ProbingSince int
+	Replacements int   // targets replaced in this operation; two, then stuck
+	Excluded     []int // replaced targets, never named again for this host
+	InstalledOn  []int // every box this operation handed op.exec for an installation: each owes a park-local at serving unless discharged
+	Discharged   []int // fenced boxes whose park-local chores the fence CAS discharged (L3, H19)
+	Stuck        string
+	// 1b-next rev 16's journal additions
+	ReleasingSince int      // releasing_since: the release deadline's start (ruling 14)
+	Attempts       int      // probe_attempts.<op.exec>: counted before each attempt, at most probeTries (ruling 19)
+	PreparedOpened string   // prepared_opened: journaled by the admission that opened P (rev 12 S1)
+	PinFailover    bool     // (rev 6) the initial failover's starting, 1b-next's StartRelocation with a fence: set by startFailover and by a drain's source lost in starting, cleared by the PinFailover CAS once the target is named and every participant has acknowledged
+	Resolved       bool     // an operator's resolve (model ruling 13): the source is eligible as a target again, and an empty listing is accepted
+	Observed       []int    // every fence.<box>.observed_at the operation consumed, kept through replacements (rev 4)
+	Acks           []int    // exec_ack.<box>: the participants that acknowledged, durable (rev 4)
+	Abandoned      []string // abandoned_prepared: every unopened P the operation replaced or dropped, parked at serving (1b-next ruling 27)
+	// L18 joint round finding 2: the built completion protocol
+	// (regionha_completion_test.go). ProbePassedAt is the probe's
+	// journaled time (Probe.At, ruling 67's bound); ProbeStop the target's
+	// journaled stop of the passed probe's session (ruling 49); Completed
+	// the serving op's completed_relocation record (ruling 56), which the
+	// completion pass marks discharged last (ruling 80)
+	ProbePassedAt int
+	ProbeStop     *probeStopEntry
+	Completed     *completedEntry
 
 	// journal
 	ReportAt     int
@@ -858,6 +963,84 @@ type opState struct {
 	BaseVer int
 }
 
+// releaseEntry is §5.8's release journal entry: the box, generation and
+// session that gave the host up, its stopped database's final TXID (the
+// listing shows it before pinning may cite it), and, until Task 4's files
+// manifest, the files directory and wake state the box published. Flushed
+// is false when the session's replicator was gone (an agent restart) and
+// the entry names what the remote held: released coverage never applies
+// to it, and the next admission declares the rest.
+// releaseRecord is 1b-next Task 7's ReleasePositions record: the
+// release a box computed once its writers stopped and its database and
+// files flushed, bound to the stop (the operation, the phase and the
+// writer session), durable before the producers close (rev 9).
+type releaseRecord struct {
+	Op, Phase string
+	E         releaseEntry
+	// Ctl is the flushing controller's identity: the agent process
+	// (box.Epoch) that flushed and recorded (rev 11). Receipt is root's
+	// durable stop receipt for this stop, persisted after the producers
+	// drained (step 4), tracked apart from the recorded positions: only
+	// the same controller may finish from the positions alone, and after a
+	// restart the release needs the receipt too (1b-next Task 7 Release,
+	// RecoveryReleaseDrain; Astra round 8)
+	Ctl     int
+	Receipt bool
+}
+
+type releaseEntry struct {
+	Box, Session int
+	Gen          string
+	FinalTX      int
+	ManifestSeq  int
+	Flushed      bool
+	Files        *filesDir
+	Timers       []int
+	At           int
+}
+
+// pinEntry is §5.8's pinned recovery set: the database position N the
+// build restores to (exact versions in the real pin; the model's build
+// never restores past N), the files manifest version (Task 4), and when
+// the pin was taken (after a release's final_txid is visible, or after a
+// fence's observed_at plus failoverPinDelay).
+type pinEntry struct {
+	Gen            string // the generation the pin reads (genselect over the admitted chain)
+	TX             int
+	ManKey         string
+	ManVer, ManSeq int
+	At             int
+	ClaimVer       int // the claim version it was selected against (1b-next ruling 16: pin-<gen>.json)
+	// Files and Timers are the files set the pin was taken with, until
+	// Task 4's manifest: the release's, or a failover's stand-in
+	Files  *filesDir
+	Timers []int
+	ManGen string // the generation whose manifest the files pin names (Task 4)
+}
+
+// receiptEntry is the local install receipt (§5.8 local_install): the
+// box and the install_stamp of the CAS that handed it op.exec. A
+// replacement executor never inherits its predecessor's.
+// probeStopEntry is hostclaim.ProbeStop: the target's stop of the passed
+// probe's session, with root's receipt (ruling 49).
+type probeStopEntry struct {
+	Box, Session int
+}
+
+// completedEntry is hostclaim.CompletedRelocation on the serving op: the
+// relocation, the box and stopped probe session it completed with, and
+// Discharged, the mark (MarkCompletedDischarged).
+type completedEntry struct {
+	Op           string
+	Box, Session int
+	Discharged   bool
+}
+
+type receiptEntry struct {
+	Op         string
+	Box, Stamp int
+}
+
 type digest struct {
 	Writes string
 	Files  string
@@ -899,6 +1082,7 @@ type cancelledCreate struct {
 type liteHost struct {
 	Inc  int
 	App  string
+	Box  int    // the box its create named (region HA §5.2); control-plane only
 	Kind string // "", "creating", "serving", "purging", "fenced"
 	OpID string
 	Rec  bool // its record is published
@@ -962,9 +1146,28 @@ type ack struct {
 type intner interface{ Intn(n int) int }
 
 type world struct {
-	t    testingT
-	seed int64
-	rng  intner
+	perRegion int // boxes per region at the start (region HA L18): 1, today's model, or 2
+	issued    int // files manifests issued, in order: INV-28's ground truth (blob.Base)
+	// pinWatch is INV-30's memory: per region that could still serve, the
+	// manifest its next install would pin, as the oracle saw it last step
+	pinWatch map[int]pinWatch
+	// noPinWatch turns INV-30 off: TestFilesWitnessesStuckWithoutINV30's
+	// liveness runs only
+	noPinWatch bool
+	// oneBoxRegion: a witness's region kept at one box by its group in the
+	// two-box shape (H5's minimum is per region)
+	oneBoxRegion [nRegions]bool
+	// L18 joint round findings 2 and 4 (regionha_completion_test.go):
+	// haOff is CARLOS_REGION_HA off with claim mode on, where only the
+	// completion pass runs (ruling 82); claimC1 and claimC11 are claim
+	// asks C1 (a failed target's release obligation) and C11 (root
+	// launches a later probe attempt after P's opening). Both are open
+	// today, so the model runs the built fallbacks; a witness or test of
+	// the post-C1 or post-C11 behaviour sets them
+	haOff, claimC1, claimC11 bool
+	t                        testingT
+	seed                     int64
+	rng                      intner
 	// hold, when set, is a witness's hand on S3: a request it answers true
 	// for is accepted and completes only when the witness says so
 	// (witness_test.go). The random sweep never sets it.
@@ -978,6 +1181,11 @@ type world struct {
 	// startHook runs right after the app starts, before replication opens:
 	// a witness's background worker acknowledging work (R10-1)
 	startHook func(b *box) bool // true: the hook crashed the box
+	// openYield (rev 5, Astra round 2 on claim §11's open boundaries): a
+	// witness's yield after generation.json names the new generation and
+	// before replication opens; true: the start returns there and resumes
+	// at "open" on the next call. Nil outside the witnesses
+	openYield func(b *box) bool
 	// lastIssued is the request issue saw last, for a caller that needs
 	// the request object behind a helper's return value (resumeOpen)
 	lastIssued *request
@@ -1124,6 +1332,28 @@ func (c *claim) clone() *claim {
 	}
 	n.Op.Parts = append([]int(nil), c.Op.Parts...)
 	n.Op.StopFiles = c.Op.StopFiles.clone()
+	n.Op.Excluded = append([]int(nil), c.Op.Excluded...)
+	n.Op.InstalledOn = append([]int(nil), c.Op.InstalledOn...)
+	n.Op.Discharged = append([]int(nil), c.Op.Discharged...)
+	n.Op.Abandoned = append([]string(nil), c.Op.Abandoned...)
+	n.Op.Acks = append([]int(nil), c.Op.Acks...)
+	n.Op.Observed = append([]int(nil), c.Op.Observed...)
+	if r := c.Op.Release; r != nil {
+		cp := *r
+		cp.Files = r.Files.clone()
+		cp.Timers = append([]int(nil), r.Timers...)
+		n.Op.Release = &cp
+	}
+	if p := c.Op.Pin; p != nil {
+		cp := *p
+		cp.Files = p.Files.clone()
+		cp.Timers = append([]int(nil), p.Timers...)
+		n.Op.Pin = &cp
+	}
+	if r := c.Op.Receipt; r != nil {
+		cp := *r
+		n.Op.Receipt = &cp
+	}
 	if c.Holder != nil {
 		n.Holder.Admissions = append([]admissionRecord(nil), c.Holder.Admissions...)
 		for i := range n.Holder.Admissions {

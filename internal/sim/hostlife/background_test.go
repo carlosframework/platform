@@ -91,6 +91,9 @@ func (w *world) wake(b *box) {
 	if !ok || !w.admits(b, c, "") {
 		return
 	}
+	if !w.completedHandover(b, c) {
+		return // N6: the first serving wake after a completion hands over from the probe's receipt
+	}
 	if b.DB == nil && on("quiet-before-ack") && w.now < c.Quiet[b.Region] {
 		return // a first install into this region waits out quiet_after (claim §6.2a)
 	}
@@ -163,7 +166,7 @@ func (w *world) adopt() bool {
 	if w.claim != nil || w.rec == nil {
 		return false
 	}
-	eb := w.regionBox(w.rec.Region)
+	eb := w.adoptionOwner(w.rec.Region) // exactly one proven owner (claim P5-D2)
 	if eb == nil {
 		return false
 	}
@@ -220,7 +223,7 @@ func (w *world) reconcileClaimed(b *box, c *claim) {
 	switch c.Op.Kind {
 	case "serving", "creating", "pushing":
 		if c.Op.Exec == b.ID {
-			if b.Row != nil && b.Row.Status != "ready" && c.Op.Kind == "serving" && on("stale-hold-release") {
+			if b.Row != nil && b.Row.Status != "ready" && c.Op.Kind == "serving" && on("stale-hold-release") && !w.completionHolds(c, b) {
 				// a hold whose operation has ended (the claim is serving here)
 				b.Row.Status, b.Row.HoldOp = "ready", ""
 			}
@@ -228,10 +231,21 @@ func (w *world) reconcileClaimed(b *box, c *claim) {
 				b.Row = &row{Inc: h.Inc, App: h.App, Status: "ready"}
 				w.initRecord(b, c) // the local record from holder.stamp, on this fresh read (claim rev 6.5 §6.4)
 			}
+		} else if w.catchUpHold(b, c) {
+			// a delayed source's row, held for the completed op until its
+			// park-local retires it (finding 3, ruling 85)
 		} else if b.Row != nil && !(on("participant-rows") && w.ownsLocalObligation(c, b)) {
 			w.retireRow(b)
 		}
 	default:
+		if c.Op.Kind == "relocating" && b.ID == c.Op.Src && b.Row != nil && b.Row.Status == "ready" && c.Op.Release != nil {
+			// §5.3, L12 (rule reloc-row-cases): the former executor's row is
+			// held once its admission fence closed, never ready, until its
+			// park-local retires it. The mutation reopens it as a stale hold
+			if on("reloc-row-cases") {
+				b.Row.Status, b.Row.HoldOp = "relocating", c.Op.ID
+			}
+		}
 		if w.isParticipant(c, b) {
 			if !on("participant-rows") && w.rec.Region != b.Region && b.Row != nil {
 				w.retireRow(b) // region mismatch retires a participant's row
@@ -468,9 +482,9 @@ func (w *world) fault() {
 
 func (w *world) replaceDestroyed() {
 	for r := 0; r < nRegions; r++ {
-		if w.regionBox(r) == nil {
+		for len(w.regionBoxes(r)) < w.regionMin(r) { // the region's minimum (H5): the group launches replacements
 			w.nextID++
-			nb := &box{ID: 100 + w.nextID, Region: r, HasKey: true}
+			nb := &box{ID: 100 + w.nextID, Region: r, HasKey: true, Enrolled: w.perRegion == 1, EnrollAt: w.now, DeleteOnTermination: true}
 			nb.forget()
 			w.boxes = append(w.boxes, nb)
 			w.logf("box %d replaces the destroyed box in region %d", nb.ID, r)

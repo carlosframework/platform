@@ -16,7 +16,7 @@ const (
 )
 
 func newWorld(seed int64, verbose bool) *world {
-	w := &world{seed: seed, rng: &counting{r: rand.New(rand.NewSource(seed))}, verbose: verbose,
+	w := &world{seed: seed, rng: &counting{r: rand.New(rand.NewSource(seed))}, verbose: verbose, perRegion: boxesPerRegion,
 		stores: map[string]bool{app0: true, app1: true}, cfgVer: map[string]int{app0: 1, app1: 1}, purgeRes: map[string]bool{}, purgeStep: map[string]int{},
 		control: newBucket(), delivered: map[int]bool{}, durable: map[string]map[int]bool{}, writeInc: map[int]int{}, txs: map[int]tx{}, legacyIncs: map[int]bool{}, purgeOp: map[string]string{}, genParent: map[string]string{}, markerAlerted: map[string]bool{}, execLease: map[int]execLease{}, fail: map[string]bool{}, stats: map[string]int{}}
 	for r := 0; r < nRegions; r++ {
@@ -27,7 +27,7 @@ func newWorld(seed int64, verbose bool) *world {
 		w.fail[f] = w.rng.Intn(2) == 0
 	}
 	for r := 0; r < nRegions; r++ {
-		b := &box{ID: r, Region: r, HasKey: r == 0 || w.rng.Intn(4) != 0, Skew: w.rng.Intn(3) - 1, Nested: w.rng.Intn(2) == 0}
+		b := &box{ID: r, Region: r, HasKey: r == 0 || w.rng.Intn(4) != 0, Skew: w.rng.Intn(3) - 1, Nested: w.rng.Intn(2) == 0, Enrolled: true}
 		if r != 0 && w.rng.Intn(4) == 0 {
 			b.FailApp = true
 		}
@@ -44,6 +44,29 @@ func newWorld(seed int64, verbose bool) *world {
 		w.legacyStart()
 	} else if w.fail["retention"] {
 		w.retentionStart()
+	}
+	// the two-box shape (region HA L18): a second enrolled box in every
+	// region, drawn after every one-box draw of this world, so the one-box
+	// stream is untouched; id nRegions+r, as addBox gives a witness
+	for r := 0; r < nRegions && w.perRegion > 1; r++ {
+		b := &box{ID: nRegions + r, Region: r, HasKey: w.rng.Intn(4) != 0, Skew: w.rng.Intn(3) - 1, Nested: w.rng.Intn(2) == 0, Enrolled: true}
+		if w.rng.Intn(4) == 0 {
+			b.FailApp = true
+		}
+		if w.rng.Intn(10) == 0 {
+			b.FailArchive = true
+		}
+		if w.rng.Intn(2) == 0 {
+			b.FailSettle = true
+		}
+		b.forget()
+		w.boxes = append(w.boxes, b)
+	}
+	if w.perRegion > 1 {
+		w.fail["terminate"] = w.rng.Intn(2) == 0
+		for _, b := range w.boxes {
+			b.DeleteOnTermination = w.rng.Intn(8) != 0 // one box in eight has a volume without the flag (§5.9, H19)
+		}
 	}
 	return w
 }
@@ -132,6 +155,9 @@ func (w *world) step() {
 		}
 	}
 	w.runStalled()
+	if w.perRegion > 1 {
+		w.twoBoxStep() // the two-box shape's own draws, after the one-box ones (ruling 1)
+	}
 	bs := w.liveBoxes()
 	b := bs[w.rng.Intn(len(bs))]
 	n := w.rng.Intn(100)
@@ -221,7 +247,7 @@ func (w *world) heal(final bool) {
 	}
 	if final {
 		for _, b := range w.boxes {
-			if b.Destroyed && w.regionBox(b.Region) == nil && w.rng.Intn(2) == 0 {
+			if b.Destroyed && !b.Terminated && w.regionBox(b.Region) == nil && w.rng.Intn(2) == 0 {
 				b.Destroyed = false // started again, with its old disk
 				b.forget()
 				w.logf("stopped box %d started again", b.ID)
@@ -326,6 +352,9 @@ func (w *world) atRest() bool {
 	if e == nil || e.Row == nil || e.Row.Status != "ready" {
 		return false
 	}
+	if d := c.Op.Completed; d != nil && !d.Discharged || e.actFence != "" {
+		return false // a completion not yet marked, or a fence not yet lifted (L18 finding 2)
+	}
 	if e.Config != c.Holder.Inc || e.Live != c.Holder.App || e.LiveInc != c.Holder.Inc {
 		return false // config sync and adoption still owe this incarnation
 	}
@@ -370,6 +399,19 @@ func (w *world) checkStep() {
 	}
 	if c := w.claim; c != nil && c.Op.Kind == "reverting" && c.Op.RevPhase == "stuck" {
 		w.violate("stuck: source could not revert %s", c.Op.ID)
+	}
+	// INV-27 (region HA HA1, HA7): while relocating, op.exec is none or an
+	// enrolled box that is not on lost; execution authority never names a
+	// fenced or unenrolled reference
+	if c := w.claim; c != nil && c.Op.Kind == "relocating" && c.Op.Exec >= 0 {
+		released := c.Op.Release != nil && c.Op.Release.Box == c.Op.Exec // a released executor fenced before PinAfterRelease (FenceSource after the release, rev 4)
+		if e := w.boxByID(c.Op.Exec); e == nil || !e.Enrolled || contains(c.Lost, e.ID) && !released {
+			w.violate("INV-27: relocation %s names box %d as op.exec, which is unenrolled or lost", c.Op.ID, c.Op.Exec)
+		}
+	}
+	w.checkCompletion() // INV-31 (L18 finding 2): only a relocation sets owedDischarge
+	if w.perRegion > 1 && !w.noPinWatch {
+		w.checkFilesPreserved() // INV-30 (joint round 2): only the two-box shape has files keys
 	}
 }
 
@@ -420,14 +462,14 @@ func (w *world) residueOf(exceptStragglers bool) []string {
 		bk := w.buckets[r]
 		for _, p := range []string{"instances/" + host + "/", "moves/" + host + "/"} {
 			for _, k := range bk.keys(p) {
-				if strings.HasSuffix(k, "lock.json") || (r == serving && (live[k] || isDataKey(k) && live[genPrefixOf(k)] || isClosedKey(k) && live[k[:strings.LastIndex(k, "closed/")+7]])) {
+				if strings.HasSuffix(k, "lock.json") || (r == serving && (live[k] || isDataKey(k) && live[genPrefixOf(k)] || isClosedKey(k) && live[k[:strings.LastIndex(k, "closed/")+7]] || w.filesLiveSet(c, r, k))) {
 					continue
 				}
 				if exceptStragglers && w.owed(r, k) {
 					continue // a pending chore of another operation covers it
 				}
 				for _, v := range bk.objs[k] {
-					if !v.Marker && !(exceptStragglers && v.Straggler) {
+					if !v.Marker && !(exceptStragglers && (v.Straggler || v.SweepOwed)) {
 						out = append(out, fmt.Sprintf("r%d:%s", r, k))
 						break
 					}
@@ -912,8 +954,27 @@ func seedsFromEnv(def int) int {
 
 // TestHostLifecycle runs the joint model. HOSTLIFE_SEEDS sets the seed
 // count (the gate's default is short); HOSTLIFE_SEED=n runs one seed and
-// prints its trace.
+// prints its trace; HOSTLIFE_BOXES=2 runs the two-box shape (region HA
+// L18) in place of the one-box one.
 func TestHostLifecycle(t *testing.T) {
+	sweep(t)
+}
+
+// TestHostLifecycleTwoBox runs the joint model with two boxes per region
+// (region HA L18) beside the one-box sweep, so the gate covers both
+// shapes. With HOSTLIFE_BOXES set, TestHostLifecycle runs that shape and
+// this test stands aside.
+func TestHostLifecycleTwoBox(t *testing.T) {
+	if os.Getenv("HOSTLIFE_BOXES") != "" {
+		t.Skip("HOSTLIFE_BOXES is set: TestHostLifecycle runs that shape")
+	}
+	saved := boxesPerRegion
+	boxesPerRegion = 2
+	defer func() { boxesPerRegion = saved }()
+	sweep(t)
+}
+
+func sweep(t *testing.T) {
 	if s := os.Getenv("HOSTLIFE_SEED"); s != "" {
 		seed, _ := strconv.ParseInt(s, 10, 64)
 		w := runSeed(seed, true)
@@ -947,7 +1008,7 @@ func TestHostLifecycle(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d seeds, %d failed, %d completed operations; mutated=%q", n, failed, ops, mutated)
+	t.Logf("%d seeds, %d failed, %d completed operations; mutated=%q boxes=%d", n, failed, ops, mutated, boxesPerRegion)
 	t.Logf("outcomes: %v", stats)
 	if js, err := json.Marshal(stats); err == nil {
 		t.Logf("COUNTERS %s", js) // structured, for the spec's generator (R10-9)
