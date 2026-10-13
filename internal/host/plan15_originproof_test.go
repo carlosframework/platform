@@ -1,7 +1,6 @@
 package host
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -9,20 +8,9 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-var _ interface {
-	Proven(context.Context, hostclaim.Observed, hostclaim.Admission, []string) (map[string]bool, error)
-} = ClaimOriginProof{}
-
-// The moves session will adopt the batch signature after Plan 15 lands.
-// This test-only bridge checks compatibility with its current singleton API.
-type plan15SingleOriginAdapter struct{ ClaimOriginProof }
-
-var _ movesOriginProof = plan15SingleOriginAdapter{}
-
-func (p plan15SingleOriginAdapter) Proven(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, generation string) (bool, error) {
-	proven, err := p.ClaimOriginProof.Proven(ctx, o, in, []string{generation})
-	return proven[generation], err
-}
+// ClaimOriginProof is the moves provider's proof (movesOriginProof's batch
+// contract), adopted with the Plan 15 switch.
+var _ movesOriginProof = ClaimOriginProof{}
 
 func TestPlan15MovesProof(t *testing.T) {
 	t.Setenv("CARLOS_HOST_CLAIM", "1")
@@ -57,11 +45,6 @@ func TestPlan15MovesProof(t *testing.T) {
 		got, err := p.Proven(t.Context(), o, hostclaim.Admission{NewGeneration: tc.generation}, []string{tc.generation})
 		if got[tc.generation] != tc.want || err != nil {
 			t.Fatalf("%+v: %v %v", tc, got, err)
-		}
-		var adapter movesOriginProof = plan15SingleOriginAdapter{p}
-		one, err := adapter.Proven(t.Context(), o, hostclaim.Admission{NewGeneration: tc.generation}, tc.generation)
-		if one != tc.want || err != nil {
-			t.Fatalf("singleton adapter %+v: %v %v", tc, one, err)
 		}
 	}
 }

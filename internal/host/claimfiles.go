@@ -116,16 +116,20 @@ func movesFilesDirFor(dataDir string) func(host string) (string, string) {
 	}
 }
 
-func (s *movesFilesSource) Open(ctx context.Context, _ release.Store, data lease.VersionedStore, actor hostbox.Actor) (ClaimFilesManifest, error) {
+func (s *movesFilesSource) Open(ctx context.Context, claims release.Store, data lease.VersionedStore, actor hostbox.Actor) (ClaimFilesManifest, error) {
 	region := park.PlacementRegion(actor.Region)
-	if s == nil || s.DataDir == "" || s.newFiles == nil || data == nil || actor.Bucket == "" || actor.Box == "" || region == "" || actor.Cloud.Region == "" {
+	if s == nil || s.DataDir == "" || s.newFiles == nil || claims == nil || data == nil || actor.Bucket == "" || actor.Box == "" || region == "" || actor.Cloud.Region == "" {
 		return nil, hostwrite.ErrUnavailable
 	}
 	files, err := s.newFiles(ctx, actor.Bucket, actor.Cloud.Region)
 	if err != nil {
 		return nil, err
 	}
-	return &movesFiles{Files: files, Data: data, Bucket: actor.Bucket, HomeRegion: actor.HomeRegion, Region: region, Box: actor.Box, DataDir: s.DataDir, FilesDir: movesFilesDirFor(s.DataDir)}, nil
+	// The origin proof is claim Plan 15's, over the deployment store the
+	// claims live in, with the home alias from the verified roster binding
+	// (actor.HomeRegion) and this box's engine region.
+	proof := ClaimOriginProof{Claims: claims, HomeRegion: actor.HomeRegion, Region: region}
+	return &movesFiles{Files: files, Data: data, Bucket: actor.Bucket, HomeRegion: actor.HomeRegion, Region: region, Box: actor.Box, DataDir: s.DataDir, FilesDir: movesFilesDirFor(s.DataDir), Proof: proof}, nil
 }
 
 func (s *movesFilesSource) Close(context.Context) error { return nil }

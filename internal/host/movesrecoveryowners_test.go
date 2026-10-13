@@ -172,6 +172,11 @@ func newRCFixture(t *testing.T, kind string) *rcFixture {
 		t.Fatal(err)
 	}
 	f.putClaim(c)
+	// Plan 15: the source generation the clean kinds bridge from is proven
+	// only when the claim records it; record it as the #250 backfill does.
+	if kind != rcLegacy {
+		recordOrigins(t, f.claims, poHost, hostclaim.OriginTuple{Incarnation: f.inc, Location: "instances/" + poHost, Region: "ie", Generation: "src"})
+	}
 	return f
 }
 

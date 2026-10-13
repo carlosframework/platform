@@ -91,6 +91,10 @@ func (f *poFixture) poFlipClaim() *hostclaim.Claim {
 
 func newPOFixture(t *testing.T) *poFixture {
 	t.Helper()
+	// Claim Plan 15: admissions through the real CAS record their origin
+	// under both switches; the real C8's proof reads that record.
+	t.Setenv("CARLOS_HOST_CLAIM", "1")
+	t.Setenv("CARLOS_HOST_CLAIM_ORIGINS", "1")
 	at := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	inc, err := hostclaim.Incarnation("bab", "jam", poHost, at)
 	if err != nil {
@@ -349,7 +353,12 @@ func TestProbeIsAColdAdmissionIntoThePreparedGeneration(t *testing.T) {
 // directory and files paths, as the claim assembly binds it: the probe
 // owners' Files is this, not a fake (whole-branch fixes, item 1).
 func (f *poFixture) realC8() *movesFiles {
-	return &movesFiles{Files: casBucketStore{b: f.bucket, bucket: "data"}, Data: f.bucket, Bucket: "data", HomeRegion: "ie", Region: f.owners.Region, Box: f.owners.Box, DataDir: f.dataDir, FilesDir: f.owners.FilesDir}
+	return &movesFiles{Files: casBucketStore{b: f.bucket, bucket: "data"}, Data: f.bucket, Bucket: "data", HomeRegion: "ie", Region: f.owners.Region, Box: f.owners.Box, DataDir: f.dataDir, FilesDir: f.owners.FilesDir,
+		// Plan 15's proof over the fixture's claim store: the admissions the
+		// fixture makes through the real CAS are recorded (both switches
+		// on), and recordOrigins records what a hand-built claim or the
+		// #250 backfill would.
+		Proof: ClaimOriginProof{Claims: f.claims, HomeRegion: "ie", Region: f.owners.Region}}
 }
 
 // preparedManifestJournalled builds the prepared manifest local writes for

@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,10 +77,11 @@ type movesFiles struct {
 	// FilesDir is the host's files directory and env file on this box
 	// (moveCfg.FilesDir).
 	FilesDir func(host string) (dir, envPath string)
-	// Proof proves an origin against admissions the claim has recorded
-	// (platform-1e's ruling, fix round 3): nil means chainOriginProof, the
-	// retained admission chain, until claim Plan 15's durable
-	// per-incarnation record slots in behind movesOriginProof.
+	// Proof proves origins against admissions the claim has recorded
+	// (platform-1e's ruling, fix round 3; claim Plan 15): in production
+	// ClaimOriginProof over the deployment store and the verified home
+	// alias, one batch call per establishment. nil refuses: there is no
+	// other route, and retained admissions are never evidence.
 	Proof movesOriginProof
 	// Evidence reads the claim pin's files evidence for a host, when the
 	// claim carries a pin: region HA's ReadPin over the op journal's pin
@@ -450,74 +450,64 @@ func (f *movesFiles) newestManifest(ctx context.Context, o hostclaim.Observed, i
 	return hostfiles.Manifest{}, nil, false, nil
 }
 
-// movesOriginProof proves that a generation of the holder's incarnation
-// was admitted, by the claim's own records (platform-1e's ruling, fix
-// round 3): provenance comes from the claim, never from a manifest, whose
-// writer holds the bucket credentials that could write its Origins too.
-// Today's implementation is chainOriginProof, the retained admission
-// chain; claim Plan 15's durable per-incarnation record (platform-1e's,
-// with a read API) slots in behind this interface. Anything unprovable
-// refuses: a host past the pruning window refuses until Plan 15 lands,
-// and that is accepted.
+// movesOriginProof proves that generations of the holder's incarnation
+// were admitted, by the claim's own records (platform-1e's ruling, fix
+// round 3; claim Plan 15): provenance comes from the claim, never from a
+// manifest, whose writer holds the bucket credentials that could write
+// its Origins too. The implementation is Plan 15's ClaimOriginProof: a
+// batch Proven over the whole wanted set, which authenticates the bound
+// observation against the stored claim (the CAS result the caller holds,
+// never a bare Admission.NewGeneration), walks the claim's recorded
+// admissions once from its committed head, stops as soon as every wanted
+// generation is proven, bounds each node read, and takes home aliases only
+// through the verified roster binding. The chain starts empty: nothing is
+// seeded from retained admissions, which are never evidence, and a claim
+// with no recorded head proves nothing, so every existing host refuses
+// until the #250 files backfill has run. That is intended. A false answer
+// is ErrOrigin; an error is the error.
 type movesOriginProof interface {
-	Proven(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, generation string) (bool, error)
+	Proven(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, generations []string) (map[string]bool, error)
 }
 
-// chainOriginProof proves a generation by the retained admission chain of
-// the bound observation alone (movesFilesChain: the observed holder's
-// generation and each cold admission's predecessor in this region). It
-// never accepts a bare Admission.NewGeneration supplied on its own
-// (platform-1e's condition, fix round 4): the generation an admission
-// opens is proven only once the observation the caller holds records it,
-// which is the observation Materialize is given (the CAS result
-// Writer.Admit returns, BindWakeRetrySession's result, or the resumed
-// recovery's current observation checked against its journal), where the
-// holder's generation is that one. A free-standing generation with no such
-// observation is not proven.
-type chainOriginProof struct{ home, region string }
-
-func (p chainOriginProof) Proven(_ context.Context, o hostclaim.Observed, _ hostclaim.Admission, generation string) (bool, error) {
-	if generation == "" || o.Absent || o.Claim == nil || o.Claim.Holder == nil {
-		return false, nil
+// proveOrigins is the one route to origin proof (fix round 4; Plan 15):
+// one Proven call over the deduplicated set of generations, and a
+// generation's files prefix under location enters the allowed set only
+// when that call proves it. A generation the proof does not prove is
+// ErrOrigin, naming the first; an error is the error; no proof wired
+// refuses. No per-origin calls (Plan 15's review: one walk per
+// establishment).
+func (f *movesFiles) proveOrigins(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, location string, generations []string) ([]string, error) {
+	if f.Proof == nil {
+		return nil, fmt.Errorf("%w: no origin proof is wired", hostwrite.ErrUnavailable)
 	}
-	if slices.Contains(movesFilesChain(o.Claim.Holder, p.home, p.region), generation) {
-		return true, nil
+	set := make([]string, 0, len(generations))
+	seen := map[string]bool{}
+	for _, gen := range generations {
+		if !movesFilesGeneration(gen) {
+			return nil, fmt.Errorf("%w: %q is not a generation name", hostfiles.ErrOrigin, gen)
+		}
+		if !seen[gen] {
+			seen[gen] = true
+			set = append(set, gen)
+		}
 	}
-	// A recovery's source generation (item 3): the claim journalled it at
-	// the flip, and the recovery restores from it; the chain through its
-	// own admissions follows.
-	if src, ok := recoverySourceGeneration(o.Claim); ok && src != "" {
-		return slices.Contains(movesFilesChainFrom(o.Claim.Holder, src, p.home, p.region), generation), nil
-	}
-	return false, nil
-}
-
-func (f *movesFiles) proof() movesOriginProof {
-	if f.Proof != nil {
-		return f.Proof
-	}
-	return chainOriginProof{home: f.HomeRegion, region: f.Region}
-}
-
-// proveOrigin is the one route to origin proof (fix round 4): the
-// generation's files prefix under location enters an allowed set only
-// when movesOriginProof proves the generation. A proof that answers false
-// is ErrOrigin; an error is the error. Nothing enters a set any other way,
-// so a different proof (claim Plan 15's) has the final say over the
-// chain's generations and the prepared generation as over every other.
-func (f *movesFiles) proveOrigin(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, location, gen string) (string, error) {
-	if !movesFilesGeneration(gen) {
-		return "", fmt.Errorf("%w: %q is not a generation name", hostfiles.ErrOrigin, gen)
-	}
-	origin := movesFilesPrefix(location, gen)
-	proven, err := f.proof().Proven(ctx, o, in, gen)
+	proven, err := f.Proof.Proven(ctx, o, in, set)
 	if err != nil {
-		return "", fmt.Errorf("prove the origin %s: %w", origin, err)
+		return nil, fmt.Errorf("prove the origins of %s: %w", location, err)
 	}
-	if !proven {
-		return "", fmt.Errorf("%w: %s is not proven by the claim's recorded admissions", hostfiles.ErrOrigin, origin)
+	origins := make([]string, 0, len(set))
+	for _, gen := range set {
+		if !proven[gen] {
+			return nil, fmt.Errorf("%w: %s is not proven by the claim's recorded admissions", hostfiles.ErrOrigin, movesFilesPrefix(location, gen))
+		}
+		origins = append(origins, movesFilesPrefix(location, gen))
 	}
-	return origin, nil
+	// The prefixes are sorted, not the generation names: the two do not
+	// order alike ("mv1" before "mv1-old", "g-mv1-old/" before "g-mv1/"),
+	// and this is the carried set SetOrigins stores and establishedOver
+	// compares (Astra's finding on the Plan 15 switch).
+	sort.Strings(origins)
+	return origins, nil
 }
 
 // movesFilesAllowed is the origin set an admission allows for m, the
@@ -537,36 +527,26 @@ func (f *movesFiles) proveOrigin(ctx context.Context, o hostclaim.Observed, in h
 // before; only unreferenced hints and unreferenced chain generations, which
 // no entry depends on, are no longer asked about.
 func (f *movesFiles) movesFilesAllowed(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, location, admitted string, m hostfiles.Manifest) ([]string, error) {
-	set := map[string]bool{}
-	own, err := f.proveOrigin(ctx, o, in, location, admitted)
-	if err != nil {
-		return nil, err
-	}
-	set[own] = true
 	named, err := movesFilesOrigins(location, "", m)
 	if err != nil {
 		return nil, err
 	}
 	base := strings.TrimSuffix(location, "/") + "/files/g-"
+	generations := []string{admitted}
 	for _, origin := range named {
-		if set[origin] {
-			continue
-		}
 		rest, under := strings.CutPrefix(origin, base)
 		gen, slash := strings.CutSuffix(rest, "/")
 		if !under || !slash || !movesFilesGeneration(gen) {
 			return nil, fmt.Errorf("%w: %s is not a generation's files prefix of %s", hostfiles.ErrOrigin, origin, location)
 		}
-		if _, err := f.proveOrigin(ctx, o, in, location, gen); err != nil {
-			return nil, err
-		}
-		set[origin] = true
+		generations = append(generations, gen)
 	}
-	allowed := make([]string, 0, len(set))
-	for origin := range set {
-		allowed = append(allowed, origin)
+	// One Proven call over the deduplicated referenced origins plus the
+	// admitted generation (Plan 15).
+	allowed, err := f.proveOrigins(ctx, o, in, location, generations)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(allowed)
 	if err := hostfiles.ValidateManifest(m, allowed); err != nil {
 		return nil, err
 	}
@@ -898,7 +878,7 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 			return err
 		}
 	case in.Empty:
-		own, err := f.proveOrigin(ctx, o, in.Admission, h.Location, gen)
+		own, err := f.proveOrigins(ctx, o, in.Admission, h.Location, []string{gen})
 		if err != nil {
 			return err
 		}
@@ -906,7 +886,7 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 		if err != nil {
 			return err
 		}
-		p.SetOrigins([]string{own})
+		p.SetOrigins(own)
 	default:
 		// The chain is the holder's: the newest authorized manifest through
 		// it wins, a recovery's own included (the prepared rollback
@@ -940,11 +920,11 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 			if !never {
 				return fmt.Errorf("%w: no files manifest in the admitted predecessor chain of %s (%s)", hostfiles.ErrNoEvidence, o.Host, h.Generation)
 			}
-			own, err := f.proveOrigin(ctx, o, in.Admission, h.Location, gen)
+			own, err := f.proveOrigins(ctx, o, in.Admission, h.Location, []string{gen})
 			if err != nil {
 				return err
 			}
-			base, origins = emptyManifest(), []string{own}
+			base, origins = emptyManifest(), own
 		}
 		p, err = hostfiles.NewFromCopy(files, prefix, base, origins)
 		if err != nil {
