@@ -1002,3 +1002,68 @@ func TestBackfillInstanceKeyRefusesFencedAndConflictRows(t *testing.T) {
 		})
 	}
 }
+
+// v0.26.1 hotfix: the agent's backfill now runs beside the activator
+// rather than before it, so a backfill and a start's own mint can reach
+// the same host at once. Both read the files and ask a slow bucket outside
+// adminTokenMu, and both are held there until each has done so, so each
+// decides from a first read that found no key. They still decide and
+// append under the lock, create-only, so the host ends with exactly one
+// key, appended whole after the bytes that were there, and exactly one of
+// the two reports it minted.
+func TestBackfillAndAStartsMintRacingOnOneHostWriteOneKey(t *testing.T) {
+	const rounds = 40
+	tok := "CARLOS_ADMIN_TOKEN=" + strings.Repeat("b", 64) + "\n"
+	for i := range rounds {
+		b := &ExecBackend{DataDir: t.TempDir()}
+		b.ConfiguredKey = func(ctx context.Context, _ registry.Route) (string, error) {
+			select {
+			case <-time.After(5 * time.Millisecond): // a slow bucket that sets no key
+				return "", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		rt := registry.Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Socket: "/run/carlos/shop.sock"}
+		own := filepath.Join(b.DataDir, rt.Host+".env")
+		if err := os.WriteFile(own, []byte(tok), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Both callers pass phase one before either takes the lock.
+		var phase sync.WaitGroup
+		phase.Add(2)
+		instanceKeyHooks.betweenPhases = func(string) { phase.Done(); phase.Wait() }
+		var wg sync.WaitGroup
+		var backfilled, started InstanceKeyOutcome
+		var berr, serr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			backfilled, berr = b.BackfillInstanceKey(t.Context(), rt)
+		}()
+		go func() {
+			defer wg.Done()
+			started, serr = b.ensureInstanceKeyFor(t.Context(), rt, b.pathsFor(rt))
+		}()
+		wg.Wait()
+		instanceKeyHooks.betweenPhases = nil
+		if berr != nil || serr != nil {
+			t.Fatalf("round %d: backfill %v, %v; start %v, %v", i, backfilled, berr, started, serr)
+		}
+		minted := 0
+		for _, o := range []InstanceKeyOutcome{backfilled, started} {
+			switch o {
+			case InstanceKeyMinted:
+				minted++
+			case InstanceKeyPresent:
+			default:
+				t.Fatalf("round %d: outcome %v, want minted or present", i, o)
+			}
+		}
+		raw, _ := os.ReadFile(own)
+		keys := keyLines(raw)
+		if minted != 1 || len(keys) != 1 || !wellFormedInstanceKey(keys[0]) || string(raw) != tok+InstanceKeyVar+"="+keys[0]+"\n" {
+			t.Fatalf("round %d: %d minted, %d keys, file %d bytes; want one whole key appended once", i, minted, len(keys), len(raw))
+		}
+	}
+}

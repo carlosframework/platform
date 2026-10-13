@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,14 +123,29 @@ func (f keyBackfillFunc) BackfillInstanceKey(ctx context.Context, rt registry.Ro
 	return f(ctx, rt)
 }
 
-// Task 6 ruling (K1): the start sequence is activatorStart's, so the two
-// guards runAgent cannot be tested for are pinned here. A claim box starts
-// and nothing else: no sweep, no recovery, no backfill (ruling 7). A legacy
-// box sweeps, recovers, backfills, publishes the pass and then starts, in
-// that order: the backfill after every journal is settled and before the
-// pass is published or anything wakes. A route list that fails skips the
-// backfill only; the pass is still published and the service still starts.
-func TestActivatorStartBackfillsOnlyALegacyBoxBetweenRecoveryAndPublish(t *testing.T) {
+// openSlot is a preparation slot with no fence held: it runs prepare.
+func openSlot(_ string, prepare func() (string, error)) (string, error) { return prepare() }
+
+// routeOf answers the registry's Get from a fixed list.
+func routeOf(routes ...registry.Route) func(string) (*registry.Route, error) {
+	return func(host string) (*registry.Route, error) {
+		for _, rt := range routes {
+			if rt.Host == host {
+				return &rt, nil
+			}
+		}
+		return nil, nil
+	}
+}
+
+// Task 6 ruling (K1), as the v0.26.1 hotfix changed it: the start sequence
+// is activatorStart's, so the two guards runAgent cannot be tested for are
+// pinned here. A claim box starts and nothing else: no sweep, no recovery,
+// no backfill (ruling 7). A legacy box sweeps, recovers, publishes the
+// pass and starts, in that order, and the backfill runs after Start, once
+// every journal is settled. A route list that fails skips the backfill
+// only.
+func TestActivatorStartBackfillsOnlyALegacyBoxAfterRecoveryAndStart(t *testing.T) {
 	ready := registry.Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Socket: "/run/carlos/shop.example.com.sock"}
 	for _, tc := range []struct {
 		name    string
@@ -136,28 +153,185 @@ func TestActivatorStartBackfillsOnlyALegacyBoxBetweenRecoveryAndPublish(t *testi
 		listErr error
 		want    []string
 	}{
-		{"legacy box", false, nil, []string{"sweep", "recover", "backfill", "publish", "start"}},
+		{"legacy box", false, nil, []string{"sweep", "recover", "publish", "start", "backfill"}},
 		{"legacy box, routes unreadable", false, errors.New("db locked"), []string{"sweep", "recover", "publish", "start"}},
 		{"claim box", true, nil, []string{"start"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
 			var events []string
-			note := func(e string) { events = append(events, e) }
-			activatorStart{
+			note := func(e string) { mu.Lock(); events = append(events, e); mu.Unlock() }
+			done := activatorStart{
 				Claims:  tc.claims,
 				Sweep:   func(context.Context) error { note("sweep"); return nil },
 				Recover: func(context.Context, bool) *layout.Pass { note("recover"); return nil },
 				Routes:  func() ([]registry.Route, error) { return []registry.Route{ready}, tc.listErr },
+				Route:   routeOf(ready),
 				Keys: keyBackfillFunc(func(context.Context, registry.Route) (activator.InstanceKeyOutcome, error) {
 					note("backfill")
 					return activator.InstanceKeyMinted, nil
 				}),
+				Slot:    openSlot,
 				Publish: func(*layout.Pass) { note("publish") },
 				Start:   func() { note("start") },
 			}.Run(context.Background())
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the backfill never finished")
+			}
+			mu.Lock()
+			defer mu.Unlock()
 			if !reflect.DeepEqual(events, tc.want) {
 				t.Fatalf("events = %v, want %v", events, tc.want)
 			}
 		})
+	}
+}
+
+// fenceCtx is a context with the deadline FenceAndStop requires.
+func fenceCtx(t *testing.T, d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(t.Context(), d)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// Off the startup path, the backfill shares the box with the layout pass
+// and moves, which fence a host before they move its files. A host that
+// is fenced when its turn comes is skipped and nothing is asked of it, and
+// a row whose status changed after the list (it began a move) is skipped
+// the same way; its next start mints the key. The rest are written from
+// the row as it stands, not as it was listed.
+func TestBackfillInSlotSkipsAFencedHostAndReadsTheRowAgain(t *testing.T) {
+	ready := func(host string) registry.Route {
+		return registry.Route{Host: host, Kind: "instance", Status: "ready", Socket: "/run/carlos/" + host + ".sock"}
+	}
+	fenced, moved, shop := ready("fenced.example.com"), ready("moved.example.com"), ready("shop.example.com")
+	svc := &activator.Service{}
+	if _, err := svc.FenceAndStop(fenceCtx(t, time.Second), fenced.Host, 1); err != nil && !errors.Is(err, activator.ErrStopUnproven) {
+		t.Fatalf("fence: %v", err)
+	}
+	nowMoving := moved
+	nowMoving.Status = "moving"
+	nowShop := shop
+	nowShop.Socket = "/run/carlos/nested/shop.example.com.sock"
+	f := &fakeKeyBackfiller{got: map[string]activator.InstanceKeyOutcome{shop.Host: activator.InstanceKeyMinted}}
+	var sockets []string
+	g := keyBackfillInSlot{
+		keys: keyBackfillFunc(func(ctx context.Context, rt registry.Route) (activator.InstanceKeyOutcome, error) {
+			sockets = append(sockets, rt.Socket)
+			return f.BackfillInstanceKey(ctx, rt)
+		}),
+		slot:  svc.PrepareScheduledToken,
+		route: routeOf(fenced, nowMoving, nowShop),
+	}
+	st := backfillInstanceKeys(t.Context(), []registry.Route{fenced, moved, shop}, g)
+	if !reflect.DeepEqual(f.asked, []string{shop.Host}) {
+		t.Fatalf("asked %v, want only %s", f.asked, shop.Host)
+	}
+	if !reflect.DeepEqual(sockets, []string{nowShop.Socket}) {
+		t.Fatalf("written from %v, want the row as it stands now", sockets)
+	}
+	if st != (instanceKeyBackfill{Minted: 1, Skipped: 2}) {
+		t.Fatalf("stats = %+v, want one minted and two skipped", st)
+	}
+}
+
+// The other half of "nothing moves a file under it": a fence asked for
+// while a row is being written (the layout pass or a move about to move
+// the host's files) is installed only once the write has returned.
+func TestBackfillInSlotHoldsOffAFenceUntilTheWriteReturns(t *testing.T) {
+	rt := registry.Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Socket: "/run/carlos/shop.example.com.sock"}
+	svc := &activator.Service{}
+	writing, release := make(chan struct{}), make(chan struct{})
+	var wrote atomic.Bool
+	g := keyBackfillInSlot{
+		keys: keyBackfillFunc(func(context.Context, registry.Route) (activator.InstanceKeyOutcome, error) {
+			close(writing)
+			<-release
+			wrote.Store(true)
+			return activator.InstanceKeyMinted, nil
+		}),
+		slot:  svc.PrepareScheduledToken,
+		route: routeOf(rt),
+	}
+	done := make(chan instanceKeyBackfill)
+	go func() { done <- backfillInstanceKeys(t.Context(), []registry.Route{rt}, g) }()
+	<-writing
+	fenced := make(chan bool)
+	go func() {
+		_, err := svc.FenceAndStopIfUnfenced(fenceCtx(t, 10*time.Second), rt.Host, 1)
+		if err != nil && !errors.Is(err, activator.ErrStopUnproven) {
+			t.Errorf("fence: %v", err)
+		}
+		fenced <- wrote.Load()
+	}()
+	select {
+	case <-fenced:
+		t.Fatal("the fence was installed while the backfill was writing the host")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if !<-fenced {
+		t.Fatal("the fence was installed before the write returned")
+	}
+	if st := <-done; st != (instanceKeyBackfill{Minted: 1}) {
+		t.Fatalf("stats = %+v", st)
+	}
+}
+
+// v0.26.1 hotfix: the v0.26.0 roll to a 127-instance box failed its update
+// gate because the backfill ran serially before Start, one bucket read per
+// keyless row, and the edge never listened inside the gate's 20 seconds.
+// On a box with hundreds of keyless rows and a slow bucket, Start is
+// called, and Run returns (runAgent goes on to the agent socket and the
+// edge), without waiting for the backfill.
+func TestActivatorStartDoesNotWaitForTheBackfillOnALargeBox(t *testing.T) {
+	const rows, perRow, bound = 300, 30 * time.Millisecond, 2 * time.Second
+	var routes []registry.Route
+	for i := range rows {
+		host := fmt.Sprintf("shop%03d.example.com", i)
+		routes = append(routes, registry.Route{Host: host, Kind: "instance", Status: "ready", Socket: "/run/carlos/" + host + ".sock"})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	slowBucket := keyBackfillFunc(func(ctx context.Context, rt registry.Route) (activator.InstanceKeyOutcome, error) {
+		select {
+		case <-time.After(perRow):
+			return activator.InstanceKeyMinted, nil
+		case <-ctx.Done():
+			return activator.InstanceKeyFailed, fmt.Errorf("%w: %w", activator.ErrInstanceKeyDeferred, ctx.Err())
+		}
+	})
+	began := time.Now()
+	var startedAfter time.Duration
+	done := activatorStart{
+		Sweep:   func(context.Context) error { return nil },
+		Recover: func(context.Context, bool) *layout.Pass { return nil },
+		Routes:  func() ([]registry.Route, error) { return routes, nil },
+		Route:   routeOf(routes...),
+		Keys:    slowBucket,
+		Slot:    (&activator.Service{}).PrepareScheduledToken,
+		Publish: func(*layout.Pass) {},
+		Start:   func() { startedAfter = time.Since(began) },
+	}.Run(ctx)
+	returned := time.Since(began)
+	if startedAfter == 0 || startedAfter > bound {
+		t.Errorf("Start was called %v after Run began, want within %v (the backfill must not hold it)", startedAfter, bound)
+	}
+	if returned > bound {
+		t.Errorf("Run returned after %v, want within %v: the edge waits for Run", returned, bound)
+	}
+	select {
+	case <-done:
+		t.Fatal("the backfill had finished when Run returned; it should still be running")
+	default:
+	}
+	// Agent shutdown is not this test's: cancel the pass and let it end.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the backfill did not end once its context was cancelled")
 	}
 }
