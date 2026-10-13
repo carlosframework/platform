@@ -3,228 +3,228 @@
 package cgroup
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 )
 
-// TestStartUsesCgroupFDFirst: with delegation live and no latch, the child
-// starts via clone3-into-cgroup — SysProcAttr set, host dir created, and NO
-// cgroup.procs write (the kernel placed it, no PID move needed).
-func TestStartUsesCgroupFDFirst(t *testing.T) {
-	root := newDelegatedRoot(t)
-	m, err := SetupAt(root, t.Logf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
-	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err != nil {
-		t.Fatal(err)
-	}
-	if len(*calls) != 1 {
-		t.Fatalf("started %d times, want 1", len(*calls))
-	}
-	attr := (*calls)[0].SysProcAttr
-	if attr == nil || !attr.UseCgroupFD {
-		t.Fatalf("SysProcAttr = %+v, want UseCgroupFD", attr)
-	}
-	dir := filepath.Join(root, ExecName("h.example.com"))
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("host cgroup dir not created: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "cgroup.procs")); !os.IsNotExist(err) {
-		t.Errorf("clone3 path must not write cgroup.procs (the kernel places the child): %v", err)
-	}
-}
-
-// TestStartFallsBackAndLatches pins the refusal path: clone3 refused
-// (seccomp EPERM), the retry WITHOUT the cgroup fd succeeds — proving the
-// cgroup was the problem — the child's PID is moved by file write, and the
-// latch makes every later spawn skip clone3 entirely.
-func TestStartFallsBackAndLatches(t *testing.T) {
-	root := newDelegatedRoot(t)
-	m, err := SetupAt(root, t.Logf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := fakeStart(t, func(cmd *exec.Cmd) error {
-		if cmd.SysProcAttr != nil {
-			return syscall.EPERM // the filter refusing clone3
-		}
-		return nil
+// Every Manager start places through the shim, and the shim keeps the
+// SysProcAttr the caller built (Setpgid, Pdeathsig, ...). No start may set
+// the clone3 cgroup fields: the shim would carry them to its own fork, and
+// the shipped unit answers clone3 with ENOSYS (amadan #272). Only the
+// strict claims path sets them (strict_linux.go).
+func TestManagerStartsNeverSetTheCgroupFD(t *testing.T) {
+	const host = "h.example.com"
+	m, _ := genManager(t, host)
+	var seen []*syscall.SysProcAttr
+	stubPlacement(t, func(_ *Manager, _ string, cmd *exec.Cmd, _ func() error) (bool, error) {
+		seen = append(seen, cmd.SysProcAttr)
+		cmd.Process, _ = os.FindProcess(os.Getpid())
+		return false, nil
 	})
-	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err != nil {
-		t.Fatal(err)
-	}
-	if len(*calls) != 2 {
-		t.Fatalf("first spawn: %d start calls, want 2 (clone3 attempt + plain retry)", len(*calls))
-	}
-	procs := filepath.Join(root, ExecName("h.example.com"), "cgroup.procs")
-	if _, err := os.Stat(procs); err != nil {
-		t.Fatalf("fallback did not move the PID: %v", err)
-	}
-	if !m.fallback.Load() {
-		t.Fatal("refusal did not latch the fallback")
-	}
-
-	if _, err := m.Start("h2.example.com", Limit{}, buildTrue); err != nil {
-		t.Fatal(err)
-	}
-	if len(*calls) != 3 {
-		t.Fatalf("latched spawn: %d total start calls, want 3 (no clone3 re-attempt)", len(*calls))
-	}
-	if (*calls)[2].SysProcAttr != nil {
-		t.Fatal("latched spawn still set SysProcAttr")
-	}
-}
-
-// TestStartMergesIntoBuilderSysProcAttr: build() owns all Cmd configuration
-// — Start must ADD UseCgroupFD/CgroupFD to whatever SysProcAttr build()
-// already set, never replace it. A builder setting Setpgid or Pdeathsig
-// must keep that field on the clone3 attempt.
-func TestStartMergesIntoBuilderSysProcAttr(t *testing.T) {
-	root := newDelegatedRoot(t)
-	m, err := SetupAt(root, t.Logf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
 	build := func() *exec.Cmd {
 		cmd := exec.Command("/bin/true")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		return cmd
 	}
-	if _, err := m.Start("h.example.com", Limit{}, build); err != nil {
+	if _, err := m.Start("flat.example.com", Limit{}, build); err != nil {
 		t.Fatal(err)
 	}
-	attr := (*calls)[0].SysProcAttr
-	if attr == nil || !attr.Setpgid {
-		t.Fatalf("SysProcAttr = %+v, want Setpgid preserved from build()", attr)
+	if _, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, build); err != nil {
+		t.Fatal(err)
 	}
-	if !attr.UseCgroupFD {
-		t.Fatalf("SysProcAttr = %+v, want UseCgroupFD added by Start", attr)
+	if len(seen) != 2 {
+		t.Fatalf("placed %d starts, want the flat and the generation start", len(seen))
+	}
+	for i, attr := range seen {
+		if attr == nil || !attr.Setpgid {
+			t.Errorf("start %d: SysProcAttr = %+v, want build()'s Setpgid kept", i, attr)
+		} else if attr.UseCgroupFD || attr.CgroupFD != 0 {
+			t.Errorf("start %d: SysProcAttr = %+v, want no clone3 cgroup fd", i, attr)
+		}
 	}
 }
 
-// TestStartTransientClone3FailureDoesNotLatch: ENODEV (e.g. the cgroup dir
-// disappearing between os.Open and start, raced by a concurrent
-// CleanupHost) says nothing about whether clone3-into-cgroup works at all —
-// the spawn falls back for THIS call only, and the NEXT Start still
-// attempts clone3.
-func TestStartTransientClone3FailureDoesNotLatch(t *testing.T) {
+// Ruling 2: a flat start whose placement the shim proved failed before exec
+// falls back, for that spawn, to starting the command and moving its PID.
+// The fallback builds a fresh command (a Cmd cannot be reused) and asks
+// before again, since ownership can change between the two attempts.
+func TestFlatPlacementFailureFallsBackToPIDMove(t *testing.T) {
 	root := newDelegatedRoot(t)
 	m, err := SetupAt(root, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls := fakeStart(t, func(cmd *exec.Cmd) error {
-		if cmd.SysProcAttr != nil {
-			return syscall.ENODEV
+	quietOOM(t)
+	stubPlacement(t, func(_ *Manager, _ string, _ *exec.Cmd, before func() error) (bool, error) {
+		// The shim was placed and before agreed; then it died before exec.
+		if err := before(); err != nil {
+			return true, err
 		}
-		return nil
+		return false, &placementError{errors.New("the shim exited before exec")}
 	})
-	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err != nil {
-		t.Fatal(err)
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	builds, asked := 0, 0
+	cmd, err := m.StartGated("h.example.com", Limit{}, func() *exec.Cmd { builds++; return buildTrue() }, func() error { asked++; return nil })
+	if err != nil || cmd == nil {
+		t.Fatalf("StartGated = %v, %v: want the PID-move start", cmd, err)
 	}
-	if len(*calls) != 2 {
-		t.Fatalf("first spawn: %d start calls, want 2 (clone3 attempt + plain retry)", len(*calls))
+	if builds != 2 || asked != 2 || len(*calls) != 1 {
+		t.Fatalf("built %d, asked %d, started %d: want two builds, two asks, one start-and-move", builds, asked, len(*calls))
 	}
-	if m.fallback.Load() {
-		t.Fatal("a transient clone3 failure latched the fallback")
-	}
-
-	if _, err := m.Start("h2.example.com", Limit{}, buildTrue); err != nil {
-		t.Fatal(err)
-	}
-	// The fake keeps refusing clone3 with ENODEV for h2 too, so the second
-	// spawn again pays for a clone3 attempt (fails) plus a plain retry
-	// (succeeds): two more calls. What matters is call index 2 — the second
-	// spawn's FIRST attempt — still carries SysProcAttr: proof clone3 was
-	// retried rather than skipped by a latched fallback.
-	if len(*calls) != 4 {
-		t.Fatalf("second spawn: %d total start calls, want 4 (clone3 attempted again + its own retry)", len(*calls))
-	}
-	if (*calls)[2].SysProcAttr == nil || !(*calls)[2].SysProcAttr.UseCgroupFD {
-		t.Fatal("second spawn did not attempt clone3 again — fallback must not have latched")
+	if got := readFixture(t, filepath.Join(m.hostDir("h.example.com"), "cgroup.procs")); got != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("cgroup.procs = %q, want the child's PID moved in", got)
 	}
 }
 
-// TestStartJoinsBothErrorsOnTotalFailure: when the clone3 attempt AND the
-// PID-move retry both fail, the operator needs to see that a clone3 attempt
-// happened at all — the returned error must reference both, and the ghost
-// host dir must not survive.
-func TestStartJoinsBothErrorsOnTotalFailure(t *testing.T) {
+// The fallback asks before again, and that second answer stands on its
+// own (whole-branch review triage): before agrees at the shim, the shim then
+// fails before exec, and before refuses at the PID-move fallback. Nothing
+// starts, the host dir this spawn made is removed, and the start answers
+// before's own error, unjoined with the placement failure.
+func TestFlatFallbackRefusedByBeforeStartsNothing(t *testing.T) {
 	root := newDelegatedRoot(t)
 	m, err := SetupAt(root, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	errClone3 := errors.New("clone3 boom")
-	errRetry := errors.New("retry boom")
-	first := true
-	fakeStart(t, func(*exec.Cmd) error {
-		if first {
-			first = false
-			return errClone3
+	quietOOM(t)
+	placementFailed := &placementError{errors.New("the shim exited before exec")}
+	stubPlacement(t, func(_ *Manager, _ string, _ *exec.Cmd, before func() error) (bool, error) {
+		if err := before(); err != nil {
+			return true, err
 		}
-		return errRetry
+		return false, placementFailed
 	})
-	_, err = m.Start("h.example.com", Limit{}, buildTrue)
-	if err == nil {
-		t.Fatal("Start with two failing spawns succeeded, want error")
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	refusal := errors.New("ownership changed between the two attempts")
+	builds, asked := 0, 0
+	cmd, err := m.StartGated("h.example.com", Limit{}, func() *exec.Cmd { builds++; return buildTrue() }, func() error {
+		asked++
+		if asked == 1 {
+			return nil
+		}
+		return refusal
+	})
+	if cmd != nil || err != refusal {
+		t.Fatalf("StartGated = %v, %v: want no command and before's own error, unjoined", cmd, err)
 	}
-	if !errors.Is(err, errClone3) || !errors.Is(err, errRetry) {
-		t.Fatalf("Start error = %v, want it to wrap both %v and %v", err, errClone3, errRetry)
+	if errors.Is(err, placementFailed) || isPlacementError(err) {
+		t.Fatalf("the refusal %v carries the placement failure", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(root, ExecName("h.example.com"))); !os.IsNotExist(statErr) {
-		t.Errorf("ghost host dir survived total spawn failure: %v", statErr)
+	if builds != 2 || asked != 2 || len(*calls) != 0 {
+		t.Fatalf("built %d, asked %d, started %d: want two builds, two asks and nothing started", builds, asked, len(*calls))
+	}
+	if n := m.placementsUnder(root); n != 0 {
+		t.Fatalf("%d placements left registered", n)
+	}
+	if _, err := os.Stat(m.hostDir("h.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("host dir after a refused fallback: %v, want it removed", err)
 	}
 }
 
-// Zero-downtime final review wave 2 (F1 completion): the before-start hook
-// is asked again before the PID-move retry that follows a failed clone3
-// start. A refusal there starts nothing more, comes back as the hook's own
-// error (not joined with the clone3 failure), latches nothing, and drops
-// the host dir as a failed spawn does.
-func TestStartGatedAsksAgainBeforeTheRetry(t *testing.T) {
+// A failure that is the command's own (a missing binary) is returned as
+// is, with no PID-move retry: a retry would fail the same way, and an
+// uncertain start must never run a tenant twice.
+func TestFlatCommandFailureIsNotRetried(t *testing.T) {
 	root := newDelegatedRoot(t)
 	m, err := SetupAt(root, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls := fakeStart(t, func(cmd *exec.Cmd) error {
-		if cmd.SysProcAttr != nil && cmd.SysProcAttr.UseCgroupFD {
-			return syscall.EPERM
-		}
-		return nil
-	})
-	refused := errors.New("the attempt was superseded")
-	var asked int
-	cmd, err := m.StartGated("h.example.com", Limit{}, buildTrue, func() error {
-		if asked++; asked == 2 {
-			return refused
-		}
-		return nil
-	})
-	if err != refused || cmd != nil {
-		t.Fatalf("StartGated = %v, %v: want the hook's own error, unjoined, and no command", cmd, err)
+	missing := &os.PathError{Op: "fork/exec", Path: "/x", Err: syscall.ENOENT}
+	stubPlacement(t, func(*Manager, string, *exec.Cmd, func() error) (bool, error) { return false, missing })
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	builds := 0
+	cmd, err := m.Start("h.example.com", Limit{}, func() *exec.Cmd { builds++; return buildTrue() })
+	if err != missing || cmd != nil {
+		t.Fatalf("Start = %v, %v: want the command's own error as is", cmd, err)
 	}
-	if asked != 2 || len(*calls) != 1 {
-		t.Fatalf("hook asked %d times, %d starts: want 2 asks and only the clone3 start", asked, len(*calls))
+	if builds != 1 || len(*calls) != 0 {
+		t.Fatalf("built %d, started %d: want one build and no retry", builds, len(*calls))
 	}
-	if m.fallback.Load() {
-		t.Fatal("a refused retry latched the PID-move fallback")
-	}
-	if _, err := os.Stat(filepath.Join(root, ExecName("h.example.com"))); !os.IsNotExist(err) {
-		t.Fatalf("host dir after a refused start: %v, want it removed", err)
+	if _, err := os.Stat(m.hostDir("h.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("host dir after a failed start: %v, want it removed", err)
 	}
 }
 
-// A refusal before the clone3 start itself: nothing starts, no retry.
+// A flat start whose context is already cancelled (Task 1's review carry):
+// the shim cannot start, which is a placement error by the protocol, so the
+// fallback runs once, and its own Start answers the context's error at
+// once. That error comes back as is, with no box condition beyond the one
+// fallback line, and nothing ran. This uses the real placement: a temp dir
+// is refused by the shim's checks before any fork, as a cancelled start is
+// refused at its fork.
+func TestFlatCancelledContextIsTheCommandsError(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	m.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cmd, err := m.Start("h.example.com", Limit{}, func() *exec.Cmd { return exec.CommandContext(ctx, "/bin/true") })
+	if !errors.Is(err, context.Canceled) || cmd != nil {
+		t.Fatalf("Start = %v, %v: want context.Canceled and no command", cmd, err)
+	}
+	if isPlacementError(err) || errors.Is(err, ErrLimitNotApplied) {
+		t.Fatalf("a cancelled start read as a placement failure: %v", err)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "using the PID-move fallback for this spawn") {
+		t.Fatalf("log lines = %q, want only the one fallback line", lines)
+	}
+	if _, err := os.Stat(m.hostDir("h.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("host dir after a cancelled start: %v, want it removed", err)
+	}
+}
+
+// startAndMoveIn's child runs in the agent's cgroup from its start until its
+// PID is written, so its target is registered in flight for exactly that
+// window: not while before is asked, through the start, and no longer once
+// the PID write has returned.
+func TestStartAndMoveRegistersItsTarget(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quietOOM(t)
+	dir := m.hostDir("h.example.com")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var atBefore, atStart int
+	fakeStart(t, func(*exec.Cmd) error { atStart = m.placementsAt(dir); return nil })
+	cmd, refused, err := m.startAndMoveIn("h.example.com", dir, buildTrue, func() error { atBefore = m.placementsAt(dir); return nil })
+	if err != nil || refused || cmd == nil {
+		t.Fatalf("startAndMoveIn = %v, %v, %v", cmd, refused, err)
+	}
+	if atBefore != 0 || atStart != 1 || m.placementsAt(dir) != 0 {
+		t.Fatalf("in flight: %d at before, %d at the start, %d after the move; want 0, 1, 0", atBefore, atStart, m.placementsAt(dir))
+	}
+	// A failed start ends its registration too.
+	fakeStart(t, func(*exec.Cmd) error { return errors.New("no such binary") })
+	if _, _, err := m.startAndMoveIn("h.example.com", dir, buildTrue, nil); err == nil {
+		t.Fatal("a failing start succeeded")
+	}
+	if n := m.placementsUnder(root); n != 0 {
+		t.Fatalf("%d placements left in flight after a failed start", n)
+	}
+}
+
+// A refusal before any start: nothing starts, no retry. The real placement
+// cannot place in a temp dir (its checks refuse before any fork, so before
+// is not asked there); the fallback then asks before, which refuses.
 func TestStartGatedRefusedBeforeTheFirstStart(t *testing.T) {
 	root := newDelegatedRoot(t)
 	m, err := SetupAt(root, t.Logf)
@@ -244,211 +244,85 @@ func TestStartGatedRefusedBeforeTheFirstStart(t *testing.T) {
 	}
 }
 
-// Task 7, G: a generation start whose clone3 placement fails is never
-// retried by start-and-move. A failure that is the placement's or the
-// box's is ErrLimitNotApplied: the mechanism gone (EPERM, ENOSYS, EINVAL),
-// a cgroup fd the kernel would not place into (EBADF, ENODEV, EBUSY,
-// EOPNOTSUPP), or no room to fork (ENOMEM, EAGAIN). ENOENT and EACCES are
-// the start's own error only while the child is still a live, writable
-// cgroup (fix round 1: placementLive); a removed or unwritable child makes
-// them the placement's. Nothing latches (no retry proved the cgroup was
-// the cause), and nothing is moved by PID.
-func TestAGenerationStartIsNeverRetriedByPIDMove(t *testing.T) {
-	const host = "h.example.com"
-	for name, tc := range map[string]struct {
-		fail error
-		live bool // the child is still a live, writable cgroup at the failure
-		want error
-	}{
-		"clone3 refused":                  {syscall.EPERM, true, ErrLimitNotApplied},
-		"clone3 not understood":           {syscall.EINVAL, true, ErrLimitNotApplied},
-		"not a cgroup":                    {syscall.EBADF, true, ErrLimitNotApplied},
-		"cgroup dead":                     {syscall.ENODEV, true, ErrLimitNotApplied},
-		"out of memory":                   {syscall.ENOMEM, true, ErrLimitNotApplied},
-		"out of processes":                {syscall.EAGAIN, true, ErrLimitNotApplied},
-		"a missing binary":                {syscall.ENOENT, true, syscall.ENOENT},
-		"a cgroup removed under the fd":   {syscall.ENOENT, false, ErrLimitNotApplied},
-		"an unexecutable binary":          {syscall.EACCES, true, syscall.EACCES},
-		"a cgroup that cannot be entered": {syscall.EACCES, false, ErrLimitNotApplied},
-	} {
-		t.Run(name, func(t *testing.T) {
-			m, parent := genManager(t, host)
-			g1 := filepath.Join(parent, "g1")
-			calls := fakeStart(t, func(cmd *exec.Cmd) error {
-				if tc.live {
-					// What cgroupfs shows in a live child: the kernel's own
-					// files, cgroup.procs empty and writable.
-					writeFixture(t, filepath.Join(g1, "cgroup.events"), "populated 0\nfrozen 0\n")
-					writeFixture(t, filepath.Join(g1, "cgroup.procs"), "")
-				}
-				if cmd.SysProcAttr != nil && cmd.SysProcAttr.UseCgroupFD {
-					return &os.PathError{Op: "fork/exec", Path: cmd.Path, Err: tc.fail}
-				}
-				return nil
-			})
-			cmd, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, buildTrue)
-			if !errors.Is(err, tc.want) || cmd != nil {
-				t.Fatalf("StartChild = %v, %v: want %v and no command", cmd, err, tc.want)
-			}
-			if tc.want != ErrLimitNotApplied && errors.Is(err, ErrLimitNotApplied) {
-				t.Errorf("a spawn failure read as a limit failure: %v", err)
-			}
-			if len(*calls) != 1 {
-				t.Fatalf("started %d times, want the one clone3 attempt", len(*calls))
-			}
-			if m.fallback.Load() {
-				t.Error("a generation start latched the PID-move fallback")
-			}
-			if got, err := os.ReadFile(filepath.Join(g1, "cgroup.procs")); err == nil && len(got) != 0 {
-				t.Errorf("a PID was moved into g1: cgroup.procs %q", got)
-			} else if err != nil && !tc.live && !os.IsNotExist(err) {
-				t.Errorf("g1's cgroup.procs: %v", err)
-			}
-		})
-	}
-}
-
-// Fix round 1, finding 1: a generation start reads the PID-move latch once.
-// A flat start elsewhere in the agent may latch the fallback while this
-// generation's child is made and its limits written; the generation still
-// starts the one way it decided on, placed by clone3, never started in the
-// agent's cgroup and moved by PID. The latch is set from applyLimit's
-// summary log line, which comes after the old first read and before the
-// old second one.
-func TestAGenerationStartReadsTheLatchOnce(t *testing.T) {
+// A refusal through the shim (before said no after placement): nothing of
+// the command ran, the refusal comes back as the hook's own error, and
+// there is no PID-move retry, for a flat start and a generation alike.
+func TestARefusalAtPlacementIsNotRetried(t *testing.T) {
 	const host = "h.example.com"
 	m, parent := genManager(t, host)
-	latched := false
-	m.logf = func(format string, args ...any) {
-		t.Logf(format, args...)
-		if !latched && strings.HasPrefix(format, "cgroup: %s: memory.max=") {
-			latched = true
-			m.fallback.Store(true) // a concurrent flat start's shouldLatch
-		}
-	}
-	builds := 0
-	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
-	cmd, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, func() *exec.Cmd { builds++; return buildTrue() })
-	if !latched {
-		t.Fatal("the latch was never set during the start: applyLimit's summary line did not fire")
-	}
-	if err != nil || cmd == nil {
-		t.Fatalf("StartChild = %v, %v: want the clone3 start it decided on", cmd, err)
-	}
-	if builds != 1 || len(*calls) != 1 {
-		t.Fatalf("built %d, started %d times: want one of each", builds, len(*calls))
-	}
-	if attr := (*calls)[0].SysProcAttr; attr == nil || !attr.UseCgroupFD {
-		t.Fatal("the generation was started without its cgroup fd, to be moved by PID")
-	}
-	if _, err := os.Stat(filepath.Join(parent, "g1", "cgroup.procs")); !os.IsNotExist(err) {
-		t.Errorf("a PID was moved into g1: %v", err)
-	}
-}
-
-// placementLive is the ENOENT/EACCES probe: a child that is still a live
-// cgroup with a writable cgroup.procs puts a failed start on the command;
-// one removed, one that is no cgroup, or one whose cgroup.procs cannot be
-// written puts it on the placement. The probe writes nothing.
-func TestPlacementLiveProbesTheChild(t *testing.T) {
-	live := func(t *testing.T) string {
-		dir := t.TempDir()
-		writeFixture(t, filepath.Join(dir, "cgroup.events"), "populated 0\nfrozen 0\n")
-		writeFixture(t, filepath.Join(dir, "cgroup.procs"), "")
-		return dir
-	}
-	t.Run("live and writable", func(t *testing.T) {
-		dir := live(t)
-		if err := placementLive(dir); err != nil {
-			t.Fatalf("placementLive = %v, want nil", err)
-		}
-		if got := readFixture(t, filepath.Join(dir, "cgroup.procs")); got != "" {
-			t.Errorf("the probe wrote cgroup.procs: %q", got)
-		}
-		for _, e := range []error{syscall.ENOENT, syscall.EACCES} {
-			if placementFailed(&os.PathError{Op: "fork/exec", Path: "/bin/x", Err: e}, dir) {
-				t.Errorf("%v into a live child read as the placement's", e)
-			}
-		}
+	refused := errors.New("the attempt was superseded")
+	stubPlacement(t, func(_ *Manager, _ string, _ *exec.Cmd, before func() error) (bool, error) {
+		return true, before()
 	})
-	gone := map[string]func(t *testing.T) string{
-		"removed": func(t *testing.T) string {
-			dir := live(t)
-			if err := os.RemoveAll(dir); err != nil {
-				t.Fatal(err)
-			}
-			return dir
-		},
-		"no cgroup.events": func(t *testing.T) string {
-			dir := live(t)
-			if err := os.Remove(filepath.Join(dir, "cgroup.events")); err != nil {
-				t.Fatal(err)
-			}
-			return dir
-		},
-		"no cgroup.procs": func(t *testing.T) string {
-			dir := live(t)
-			if err := os.Remove(filepath.Join(dir, "cgroup.procs")); err != nil {
-				t.Fatal(err)
-			}
-			return dir
-		},
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	if cmd, err := m.StartGated("flat.example.com", Limit{}, buildTrue, func() error { return refused }); err != refused || cmd != nil {
+		t.Fatalf("StartGated = %v, %v: want the hook's own error", cmd, err)
 	}
-	if os.Geteuid() != 0 { // root opens a read-only file for writing
-		gone["cgroup.procs not writable"] = func(t *testing.T) string {
-			dir := live(t)
-			if err := os.Chmod(filepath.Join(dir, "cgroup.procs"), 0o444); err != nil {
-				t.Fatal(err)
-			}
-			return dir
+	if cmd, err := m.StartChildGated(host, GenChild(1), TierDefault, Limit{}, buildTrue, func() error { return refused }); err != refused || cmd != nil {
+		t.Fatalf("StartChildGated = %v, %v: want the hook's own error", cmd, err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("started %d times after a refusal at placement, want none", len(*calls))
+	}
+	for _, dir := range []string{m.hostDir("flat.example.com"), filepath.Join(parent, "g1")} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("%s after a refused start: %v, want it removed", dir, err)
 		}
-	}
-	for name, mk := range gone {
-		t.Run(name, func(t *testing.T) {
-			dir := mk(t)
-			if err := placementLive(dir); err == nil {
-				t.Fatal("placementLive = nil, want the probe to fail")
-			}
-			for _, e := range []error{syscall.ENOENT, syscall.EACCES} {
-				if !placementFailed(&os.PathError{Op: "fork/exec", Path: "/bin/x", Err: e}, dir) {
-					t.Errorf("%v into a gone child read as the command's", e)
-				}
-			}
-			if placementFailed(&os.PathError{Op: "fork/exec", Path: "/bin/x", Err: syscall.ENOEXEC}, dir) {
-				t.Error("ENOEXEC read as the placement's")
-			}
-		})
 	}
 }
 
 // FakePlacementForTest lets another package's fixture (a temp directory,
-// where clone3 CLONE_INTO_CGROUP answers EBADF) start a generation: the
-// clone3 start runs without the cgroup fd, as if placed, and is restored at
-// the test's cleanup.
-func TestFakePlacementForTestStartsWithoutTheFdAndRestores(t *testing.T) {
+// where the shim cannot place) start a generation: the command starts
+// directly behind its before hook, as if placed, and the shim counts as
+// available even where the binary has no hook. Both are restored at the
+// test's cleanup.
+func TestFakePlacementForTestStartsWithoutTheShimAndRestores(t *testing.T) {
 	const host = "h.example.com"
-	m, _ := genManager(t, host)
+	m, _ := genFixture(t, host)
 	t.Run("faked", func(t *testing.T) {
-		var seen []bool
-		orig := startCmd
-		startCmd = func(cmd *exec.Cmd) error {
-			seen = append(seen, cmd.SysProcAttr != nil && cmd.SysProcAttr.UseCgroupFD)
-			return syscall.EBADF
-		}
-		t.Cleanup(func() { startCmd = orig })
+		noShim(t) // as in a test binary whose TestMain has no hook
 		FakePlacementForTest(t)
-		if _, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, buildTrue); !errors.Is(err, syscall.EBADF) {
-			t.Fatalf("StartChild = %v, want the seam's own answer", err)
+		if !shimAvailable() {
+			t.Fatal("the fake did not make the shim available")
 		}
-		if len(seen) != 1 || seen[0] {
-			t.Fatalf("starts with the cgroup fd = %v, want one start without it", seen)
+		var asked int
+		calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+		if _, err := m.StartChildGated(host, GenChild(1), TierDefault, TierDefault, buildTrue, func() error { asked++; return nil }); err != nil {
+			t.Fatalf("StartChildGated under the fake = %v", err)
+		}
+		if len(*calls) != 1 || asked != 1 {
+			t.Fatalf("started %d times, asked %d: want one direct start behind one ask", len(*calls), asked)
+		}
+		if slices.ContainsFunc(*calls, func(c *exec.Cmd) bool { return slices.Contains(c.Args, ShimVerb) }) {
+			t.Fatal("the fake started a shim")
 		}
 	})
-	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
-	if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); err != nil {
-		t.Fatal(err)
+	if shimForcedForTest.Load() {
+		t.Fatal("the fake's availability override outlived its test")
 	}
-	if len(*calls) != 1 || !(*calls)[0].SysProcAttr.UseCgroupFD {
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); !errors.Is(err, ErrLimitNotApplied) || !isPlacementError(err) {
+		t.Fatalf("StartChild after the fake = %v: want the real shim's placement refusal on a temp dir", err)
+	}
+	if len(*calls) != 0 {
 		t.Fatal("the fake placement outlived its test")
 	}
+}
+
+// The real shim cannot place a process in a temp directory (no cgroup2
+// filesystem). A generation start there is refused as the box's condition,
+// having built the command once and started nothing.
+func TestAGenerationTheShimCannotPlaceIsRefused(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genFixture(t, host)
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	builds := 0
+	cmd, err := m.StartChild(host, RoleChild("seed"), TierDefault, Limit{}, func() *exec.Cmd { builds++; return buildTrue() })
+	if !errors.Is(err, ErrLimitNotApplied) || !isPlacementError(err) || cmd != nil {
+		t.Fatalf("StartChild = %v, %v: want ErrLimitNotApplied from the shim's placement error", cmd, err)
+	}
+	if builds != 1 || len(*calls) != 0 {
+		t.Fatalf("built %d, started %d: want one build and nothing started", builds, len(*calls))
+	}
+	noGenerationChild(t, parent)
 }

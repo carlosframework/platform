@@ -182,7 +182,7 @@ func TestGenStopWithKillKillsStopsWaitsAndRemovesFiles(t *testing.T) {
 	if err := NewClient(sock).StopGen(context.Background(), genHost, 7, true); err != nil {
 		t.Fatal(err)
 	}
-	if want := "kill --signal=SIGKILL " + genUnit + "\nstop " + genUnit; ctl.joined() != want {
+	if want := "kill --signal=SIGKILL " + genUnit + "\nstop " + genUnit + "\nreset-failed " + genUnit; ctl.joined() != want {
 		t.Errorf("calls =\n%s\nwant\n%s", ctl.joined(), want)
 	}
 	if _, err := os.Stat(filepath.Join(dropins, genUnit+".d")); !os.IsNotExist(err) {
@@ -325,7 +325,7 @@ func TestGenStartWhoseInvocationLookupFailsIsKilledBeforeItsFilesGo(t *testing.T
 	if err == nil || errors.Is(err, ErrGenUnproven) {
 		t.Fatalf("StartGen = %v, want an ordinary start failure", err)
 	}
-	if want := "start " + genUnit + "\nshow -p InvocationID --value " + genUnit + "\nkill --signal=SIGKILL " + genUnit + "\nstop " + genUnit; !strings.HasSuffix(ctl.joined(), want) {
+	if want := "start " + genUnit + "\nshow -p InvocationID --value " + genUnit + "\nkill --signal=SIGKILL " + genUnit + "\nstop " + genUnit + "\nreset-failed " + genUnit; !strings.HasSuffix(ctl.joined(), want) {
 		t.Errorf("calls =\n%s\nwant them to end\n%s", ctl.joined(), want)
 	}
 	if dropIn, exe := genFilesPresent(t, s, dropins); dropIn || exe {
@@ -566,5 +566,137 @@ func TestSweepKeepsTheFilesOfAGenerationNotProvenGone(t *testing.T) {
 				t.Errorf("files of a generation not proven gone were removed: drop-in %v exe %v", dropIn, exe)
 			}
 		})
+	}
+}
+
+// genLogServer is genServer with the server's log captured.
+func genLogServer(t *testing.T, ctl *fakeCtl) (*Server, string, *syncLog) {
+	t.Helper()
+	logs := &syncLog{}
+	dropins, exe := t.TempDir(), t.TempDir()
+	s, sock := serveOnSocket(t, ctl, func(s *Server) { s.DropInDir = dropins; s.ExeRoot = exe; s.Logf = logs.logf })
+	return s, sock, logs
+}
+
+type syncLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *syncLog) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *syncLog) text() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+func TestStopGenResetsTheFailedStateAfterAProvenStop(t *testing.T) {
+	for _, kill := range []bool{false, true} {
+		t.Run(fmt.Sprintf("kill=%v", kill), func(t *testing.T) {
+			ctl := genCtl()
+			_, sock, _ := genLogServer(t, ctl)
+			if err := NewClient(sock).StopGen(context.Background(), genHost, 7, kill); err != nil {
+				t.Fatal(err)
+			}
+			want := "stop " + genUnit + "\nreset-failed " + genUnit
+			if kill {
+				want = "kill --signal=SIGKILL " + genUnit + "\n" + want
+			}
+			if ctl.joined() != want {
+				t.Errorf("calls =\n%s\nwant\n%s", ctl.joined(), want)
+			}
+		})
+	}
+}
+
+// reset-failed is cosmetic: the stop succeeded, so the answer stays 204 and
+// the failure is logged; a unit that is no longer loaded is not logged.
+func TestStopGenAnswersNoContentWhenResetFailedFails(t *testing.T) {
+	for _, kill := range []bool{false, true} {
+		t.Run(fmt.Sprintf("kill=%v", kill), func(t *testing.T) {
+			ctl := genCtl()
+			ctl.fail = map[string]error{"reset-failed ": errors.New("bus timeout")}
+			s, sock, logs := genLogServer(t, ctl)
+			if err := s.writeGenDropIn(genHost, 7, cgroup.TierDefault); err != nil {
+				t.Fatal(err)
+			}
+			if err := NewClient(sock).StopGen(context.Background(), genHost, 7, kill); err != nil {
+				t.Fatalf("StopGen = %v, want success", err)
+			}
+			if want := "instance-control: reset-failed " + genUnit + ": bus timeout"; !strings.Contains(logs.text(), want) {
+				t.Errorf("log =\n%s\nwant it to contain %q", logs.text(), want)
+			}
+			if _, err := os.Stat(filepath.Join(s.DropInDir, genUnit+".d")); !os.IsNotExist(err) {
+				t.Errorf("drop-in survived the stop: %v", err)
+			}
+		})
+	}
+}
+
+func TestStopGenIgnoresResetFailedOnAnUnloadedUnit(t *testing.T) {
+	ctl := genCtl()
+	ctl.fail = map[string]error{"reset-failed ": errors.New("Unit " + genUnit + " not loaded.")}
+	_, sock, logs := genLogServer(t, ctl)
+	if err := NewClient(sock).StopGen(context.Background(), genHost, 7, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.text(), "reset-failed") {
+		t.Errorf("an unloaded unit was logged: %s", logs.text())
+	}
+}
+
+func TestStopGenWhoseStopFailsDoesNotResetFailed(t *testing.T) {
+	for _, kill := range []bool{false, true} {
+		t.Run(fmt.Sprintf("kill=%v", kill), func(t *testing.T) {
+			ctl := genCtl()
+			ctl.fail = map[string]error{"stop ": errors.New("stop timed out")}
+			_, sock, _ := genLogServer(t, ctl)
+			if err := NewClient(sock).StopGen(context.Background(), genHost, 7, kill); err == nil {
+				t.Fatal("StopGen succeeded though the stop failed")
+			}
+			if strings.Contains(ctl.joined(), "reset-failed") {
+				t.Errorf("reset-failed after a failed stop:\n%s", ctl.joined())
+			}
+		})
+	}
+}
+
+func TestStopGenWhoseCgroupNeverEmptiesDoesNotResetFailed(t *testing.T) {
+	ctl := genCtl()
+	s, sock, _ := genLogServer(t, ctl)
+	s.cgroupWaitBudget = 100 * time.Millisecond
+	populateGenCgroup(t, s)
+	if err := NewClient(sock).StopGen(context.Background(), genHost, 7, true); err == nil {
+		t.Fatal("StopGen succeeded though the cgroup never emptied")
+	}
+	if strings.Contains(ctl.joined(), "reset-failed") {
+		t.Errorf("reset-failed after an unproven kill:\n%s", ctl.joined())
+	}
+}
+
+func TestAbandonedGenStartResetsFailedOnlyAfterAProvenKill(t *testing.T) {
+	ctl := genCtl()
+	ctl.fail = map[string]error{"start ": errors.New("boom")}
+	_, sock, _ := genLogServer(t, ctl)
+	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err == nil || errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("StartGen = %v, want an ordinary start failure", err)
+	}
+	if want := "kill --signal=SIGKILL " + genUnit + "\nstop " + genUnit + "\nreset-failed " + genUnit; !strings.HasSuffix(ctl.joined(), want) {
+		t.Errorf("calls =\n%s\nwant them to end\n%s", ctl.joined(), want)
+	}
+
+	ctl = genCtl()
+	ctl.fail = map[string]error{"start ": errors.New("boom"), "stop ": errors.New("stop timed out")}
+	_, sock, _ = genLogServer(t, ctl)
+	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); !errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("StartGen = %v, want ErrGenUnproven", err)
+	}
+	if strings.Contains(ctl.joined(), "reset-failed") {
+		t.Errorf("reset-failed after a failed kill:\n%s", ctl.joined())
 	}
 }

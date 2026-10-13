@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,12 @@ type Cleanup struct{ state *cleanupState }
 type cleanupState struct {
 	pin   *Prepared
 	procs *os.File
+	// m and path are the manager that opened the cleanup and the directory
+	// it pinned, as the manager's starts name it: the in-flight registry's
+	// key (inflight.go). A process being placed there or below counts as a
+	// member (Ruling 6).
+	m    *Manager
+	path string
 }
 
 func cleanupFilesystem(root *os.File) error {
@@ -63,7 +70,11 @@ func (m *Manager) openCleanupAt(host, child string, checkFS func(*os.File) error
 		return nil, err
 	}
 	p := &Prepared{strictPreparedState: &strictPreparedState{root: root, host: host}}
-	c := &Cleanup{state: &cleanupState{pin: p}}
+	path := filepath.Join(m.root, ExecName(host))
+	if child != "" {
+		path = filepath.Join(path, child)
+	}
+	c := &Cleanup{state: &cleanupState{pin: p, m: m, path: path}}
 	defer func() {
 		if err != nil {
 			if c.state.procs != nil {
@@ -131,19 +142,31 @@ func (c *Cleanup) Populated() (bool, error) {
 	return c.populationLocked()
 }
 
+// populationLocked is the pinned cgroup's population. A process being
+// placed there or below it (the in-flight registry) makes it populated: a
+// shim spends its first milliseconds in the agent's cgroup, and a flat
+// fallback's child runs there until its PID is moved, so the kernel cannot
+// see either yet. cgroup.events is read inside readQuiet, so a placement
+// that registers during the read, or lands and ends its registration
+// between the read and the registry's, still counts (whole-branch review,
+// finding 1).
 func (c *Cleanup) populationLocked() (bool, error) {
 	p := c.state.pin
 	if err := p.identityOK(); err != nil {
 		return false, err
 	}
-	v, err := strictPopulation(p.events)
+	var (
+		v   bool
+		err error
+	)
+	quiet := c.state.m.readQuiet(c.state.path, func() { v, err = strictPopulation(p.events) })
 	if err != nil {
 		return false, err
 	}
 	if err := p.identityOK(); err != nil {
 		return false, err
 	}
-	return v, nil
+	return v || !quiet, nil
 }
 
 func (c *Cleanup) Members() ([]int, error) {
@@ -168,18 +191,31 @@ const (
 // downtime spec §7.3), so stop evidence taken on it must read its
 // generations'. A flat tenant runs as the agent's uid and can make cgroups
 // of its own under its generation, so the walk goes to any depth, bounded.
+// While a process is being placed there or below it, its PID is not in any
+// cgroup.procs yet, so the list would be short: ErrPlacementInFlight. The
+// walk runs inside readQuiet, so a placement in flight at any moment of it
+// counts, not only one in flight before it began.
 func (c *Cleanup) membersLocked() ([]int, error) {
 	p := c.state.pin
 	if err := p.identityOK(); err != nil {
 		return nil, err
 	}
-	members, err := readProcs(c.state.procs)
+	var (
+		members []int
+		err     error
+	)
+	quiet := c.state.m.readQuiet(c.state.path, func() {
+		if members, err = readProcs(c.state.procs); err != nil {
+			return
+		}
+		groups := 0
+		err = walkMembers(p.dir, 1, &groups, &members)
+	})
 	if err != nil {
 		return nil, err
 	}
-	groups := 0
-	if err := walkMembers(p.dir, 1, &groups, &members); err != nil {
-		return nil, err
+	if !quiet {
+		return nil, ErrPlacementInFlight
 	}
 	slices.Sort(members)
 	if err := p.identityOK(); err != nil {
@@ -284,6 +320,30 @@ func childGroups(dir *os.File, depth int, groups *int) ([]string, error) {
 	}
 }
 
+// cleanupKillWrite writes a pinned cgroup's cgroup.kill: a seam so a test
+// can act right after the kill lands.
+var cleanupKillWrite = func(f *os.File) error { return strictWrite(f, "1") }
+
+// KillAndEmpty kills everything in the pinned cgroup and below it and
+// returns nil only once it is proven empty: unpopulated and no members.
+// Any error is unproven, and ctx must carry a deadline.
+//
+// A process being placed into the cgroup or below it (the in-flight
+// registry, Ruling 6) is a member the kernel cannot see yet. KillAndEmpty
+// first waits for every such placement to resolve, bounded by ctx; an
+// error there is unproven (ErrPlacementInFlight with ctx's error), and
+// nothing is killed. cgroup.kill is then written once. Every emptiness
+// check after it reads the kernel inside readQuiet, so a placement in
+// flight at any moment of a check makes that check populated. A placement
+// that registers after the wait is therefore never missed, but it is not
+// killed either: the kill was written before it landed, and is not written
+// again. Its process keeps the cgroup populated, so the proof ends
+// unproven when ctx ends, unless that process exits first. Never a false
+// empty; a late placement costs the proof, not the tenant. Callers still
+// exclude new starts during a proof as they always have (the lease, and
+// the before hook a start asks immediately before exec); the registry only
+// closes the window a shim, or a flat start awaiting its PID move, spends
+// outside its cgroup.
 func (c *Cleanup) KillAndEmpty(ctx context.Context) error {
 	if c == nil || c.state == nil {
 		return ErrStrictState
@@ -300,6 +360,9 @@ func (c *Cleanup) KillAndEmpty(ctx context.Context) error {
 	}
 	if !time.Now().Before(deadline) {
 		return context.DeadlineExceeded
+	}
+	if err := c.state.m.waitPlacementsUnder(ctx, c.state.path); err != nil {
+		return fmt.Errorf("%w: %w", ErrPlacementInFlight, err)
 	}
 	p := c.state.pin
 	lockTick := time.NewTicker(time.Millisecond)
@@ -322,7 +385,7 @@ func (c *Cleanup) KillAndEmpty(ctx context.Context) error {
 	// the kernel kills anything cloned into one that took cgroup.kill
 	// (amadan #272, recreate_linux.go).
 	markKilled(p.identity)
-	if err := strictWrite(p.kill, "1"); err != nil {
+	if err := cleanupKillWrite(p.kill); err != nil {
 		return err
 	}
 	tick := time.NewTicker(5 * time.Millisecond)
@@ -336,6 +399,10 @@ func (c *Cleanup) KillAndEmpty(ctx context.Context) error {
 			return err
 		}
 		members, err := c.membersLocked()
+		if errors.Is(err, ErrPlacementInFlight) {
+			// In flight during the members read: not empty yet.
+			populated, members, err = true, nil, nil
+		}
 		if err != nil {
 			return err
 		}

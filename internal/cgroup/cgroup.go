@@ -18,6 +18,7 @@
 package cgroup
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -173,21 +174,26 @@ func ParseSelfCgroup(data string) (string, bool) {
 type Manager struct {
 	root string
 	logf func(string, ...any)
-	// fallback, once latched, means clone3-into-cgroup is refused here (a
-	// seccomp filter older than the syscall, an old kernel) and children are
-	// started normally then moved by PID. A filter is static for the life of
-	// the process, so retrying the syscall on every spawn buys nothing.
-	fallback atomic.Bool
 	// locks holds each host's start lock (hostLock), made on first use.
 	locksMu sync.Mutex
 	locks   map[string]*sync.Mutex
+	// placing is the in-flight registry (inflight.go): placements by
+	// cleaned target directory. placeWake is closed and dropped whenever a
+	// count drops or a hold ends, so waitPlacementsUnder and a registration
+	// waiting on a hold wake and recheck. windows are the readQuiet reads in
+	// progress; holds, the directories no placement may register under.
+	placeMu   sync.Mutex
+	placing   map[string]int
+	placeWake chan struct{}
+	windows   map[*placeWindow]struct{}
+	holds     map[string]int
 }
 
 // hostLock is host's start lock. A start holds it while it checks for, and
 // removes, a cgroup of the host that took cgroup.kill (freshen, amadan
 // #272), so two starts of one host never both remove one. It is the
 // innermost lock: nothing is taken while it is held, and it is never held
-// across a before-start hook or a clone3.
+// across a before-start hook or a start.
 func (m *Manager) hostLock(host string) *sync.Mutex {
 	m.locksMu.Lock()
 	defer m.locksMu.Unlock()
@@ -327,9 +333,17 @@ func (m *Manager) sweepStale() {
 // child at once, so nothing is started.
 var ErrKilledCgroupKept = errors.New("cgroup: a cgroup that took cgroup.kill could not be made fresh before a spawn")
 
-// startCmd is Start's spawn seam — a package var so the clone3 refusal
-// path is testable without a seccomp filter in the loop.
+// startCmd is the package's one spawn seam: every exec.Cmd.Start, the
+// shim's own included, goes through it, so a test can fake a start without
+// a process.
 var startCmd = func(cmd *exec.Cmd) error { return cmd.Start() }
+
+// placeStart is startIn's placement: the exec-shim (startViaShim) puts the
+// process in dir before any of its code runs. FakePlacementForTest swaps
+// it for a test whose cgroupfs is a temp directory.
+var placeStart = func(m *Manager, dir string, cmd *exec.Cmd, before func() error) (bool, error) {
+	return m.startViaShim(dir, cmd, before)
+}
 
 // hostDir is the per-host cgroup: instance, sidecar and seed all share it —
 // a seed's first-boot cost and a sidecar's load ARE that instance's work.
@@ -343,31 +357,33 @@ func (m *Manager) hostDir(host string) string { return filepath.Join(m.root, Exe
 // a Cmd cannot be reused after a failed Start. On a non-nil error the
 // returned Cmd may be nil.
 //
-// Primary mechanism: clone3 with CLONE_INTO_CGROUP (SysProcAttr.UseCgroupFD)
-// — the child never spends a cycle in the wrong cgroup. If that start
-// fails, the cgroup fd may or may not be why (a seccomp filter older than
-// clone3 answers EPERM; so does a missing binary): retry WITHOUT the fd,
-// and only if the retry succeeds — proving the cgroup was the problem — and
-// only if the failure actually means the mechanism is gone (shouldLatch),
-// latch the fallback and move the child by PID. A transient, spawn-specific
-// error (e.g. the cgroup dir vanishing between os.Open and start) falls
-// back for this spawn only; the next Start still tries clone3. The window
-// between start and move charges the child's first moments to the agent:
-// mis-accounting in the safe direction. Note the PID write migrates only
-// the child process itself — any grandchildren it has already forked by
-// then stay charged to the agent's cgroup, not the child's.
+// Primary mechanism: the placement exec-shim (startViaShim, amadan #272).
+// The child starts as this binary, writes its own PID into the cgroup,
+// and only then execs the command, so none of the command's code runs in
+// the wrong cgroup. clone3 CLONE_INTO_CGROUP did this until the shipped
+// unit's RestrictNamespaces=yes made clone3 answer ENOSYS. If the shim
+// proves it could not place the child before exec (a placement error),
+// this one spawn falls back to starting the command normally and moving it
+// by PID; the next Start still uses the shim. The window between start and
+// move charges the child's first moments to the agent: mis-accounting in
+// the safe direction. Note the PID write migrates only the child process
+// itself — any grandchildren it has already forked by then stay charged to
+// the agent's cgroup, not the child's. A failure that is the command's own
+// (a missing binary, a bad Dir) is returned as is and never retried.
 func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec.Cmd, error) {
 	return m.StartGated(host, limit, build, nil)
 }
 
 // StartGated is Start with a before-start hook. before, when set, is asked
-// immediately before EACH start attempt, the clone3 one and the PID-move
-// retry alike, so after the cgroup is made and its limits are written
-// (zero-downtime deploys final review F1: the caller's ownership can change
-// during that preparation). A refusal starts nothing, undoes that attempt's
+// immediately before EACH exec of the command, after the cgroup is made and
+// its limits are written (zero-downtime deploys final review F1: the
+// caller's ownership can change during that preparation). Through the shim
+// that is after the child is placed and before it execs (Ruling 13); on
+// the PID-move fallback it is before the start. A refusal runs nothing of
+// the command (a placed shim is killed and reaped), undoes that attempt's
 // preparation as a failed start does (the cgroup dir this spawn would have
 // used is removed if empty), and comes back as before's own error, never
-// joined with an earlier start's. A nil before is Start exactly.
+// joined with an earlier attempt's. A nil before is Start exactly.
 //
 // A host cgroup that took cgroup.kill (KillHost keeps it) is removed and
 // made again before anything is spawned into it, and a start whose killed
@@ -384,12 +400,16 @@ func (m *Manager) StartGated(host string, limit Limit, build func() *exec.Cmd, b
 }
 
 // FakePlacementForTest is for another package's tests over a fake cgroupfs:
-// a temp directory is no cgroup, so the clone3 CLONE_INTO_CGROUP start
-// answers EBADF there, and a generation start (StartChildGated) is never
-// retried by start-and-move. Until t's cleanup, every start runs without
-// the cgroup fd, as if the kernel had placed it. t is a *testing.T. It
-// panics outside a test binary. It swaps a package global, so a test that
-// calls it, and every other test in that binary, must not use t.Parallel.
+// a temp directory is no cgroup, so the placement shim cannot place a
+// process there, and a generation start (StartChildGated) is never retried
+// by start-and-move. Until t's cleanup, every start that would go through
+// the shim instead starts the command directly behind its before hook, as
+// if it had been placed, and the shim counts as available even in a test
+// binary whose TestMain has no RunShimIfRequested. That is safe because the
+// fake never runs a shim, so it cannot make a test binary re-run itself.
+// Both are restored at t's cleanup. t is a *testing.T. It panics outside a
+// test binary. It swaps package globals, so a test that calls it, and every
+// other test in that binary, must not use t.Parallel.
 func FakePlacementForTest(t interface {
 	Helper()
 	Cleanup(func())
@@ -398,30 +418,47 @@ func FakePlacementForTest(t interface {
 		panic("cgroup: FakePlacementForTest called outside a test")
 	}
 	t.Helper()
-	orig := startCmd
-	startCmd = func(cmd *exec.Cmd) error {
-		clearInto(cmd)
-		return orig(cmd)
+	orig := placeStart
+	placeStart = func(_ *Manager, _ string, cmd *exec.Cmd, before func() error) (bool, error) {
+		refused, _, err := startGated(cmd, before, nil)
+		return refused, err
 	}
-	t.Cleanup(func() { startCmd = orig })
+	forced := shimForcedForTest.Swap(true)
+	t.Cleanup(func() {
+		placeStart = orig
+		shimForcedForTest.Store(forced)
+	})
 }
 
 // startGated starts cmd once before, when set, has agreed. refused reports
 // that before said no: nothing was started, and err is before's own error.
-func startGated(cmd *exec.Cmd, before func() error) (refused bool, err error) {
+//
+// register, when set, is called after before agrees and immediately before
+// the start, and the done it returns comes back for the caller to call once
+// the process is where it belongs. A start that fails ends it here, and
+// with no register done is a no-op; either way done may be called.
+func startGated(cmd *exec.Cmd, before func() error, register func() func()) (refused bool, done func(), err error) {
+	done = func() {}
 	if before != nil {
 		if err := before(); err != nil {
-			return true, err
+			return true, done, err
 		}
 	}
-	return false, startCmd(cmd)
+	if register != nil {
+		done = register()
+	}
+	if err := startCmd(cmd); err != nil {
+		done()
+		return false, done, err
+	}
+	return false, done, nil
 }
 
 // startPlain is the unaccounted start (no manager, or no cgroup dir): one
 // start behind before. With before nil it is today's `cmd, startCmd(cmd)`.
 func startPlain(build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
 	cmd := build()
-	refused, err := startGated(cmd, before)
+	refused, _, err := startGated(cmd, before, nil)
 	if refused {
 		return nil, err
 	}
@@ -429,33 +466,36 @@ func startPlain(build func() *exec.Cmd, before func() error) (*exec.Cmd, error) 
 }
 
 // startIn is Start against an explicit cgroup directory: the host's own
-// (Start) or one of its children (StartChild). The clone3 attempt, the
-// fallback and its latch are Start's, unchanged; before is StartGated's.
+// (Start) or one of its children (StartChild). Every start places its
+// process through the shim (placeStart); before is StartGated's.
 //
 // required is the generation layout's (StartChildGated, Task 7): every
-// limit must be in place before the process exists. With it, a child dir
-// that cannot be made or a limit write that fails refuses the start with
-// ErrLimitNotApplied, and the process is only ever placed by clone3
-// CLONE_INTO_CGROUP: a latched fallback, a platform without clone3
-// placement, or a dir that cannot be opened for the clone refuses before
-// build() runs, and a clone3 start that fails is not retried by
-// start-and-move. Without it (StartGated, the flat start) every one of
-// those stays best-effort, exactly as before.
+// limit must be in place before the process exists. With it, a process
+// that no shim can place here (a binary without RunShimIfRequested) is
+// refused before the child dir is made or build() runs, a child dir that
+// cannot be made or a limit write that fails refuses the start, and a
+// placement that fails refuses it too: all with ErrLimitNotApplied, the
+// box's condition. A required start is never started outside its cgroup
+// and moved by PID: it never reaches startAndMoveIn. Without required
+// (StartGated, the flat start) every one of those stays best-effort, and a
+// placement failure falls back to startAndMoveIn for that spawn (Ruling 2).
+//
+// Either way a failure that is the command's own (a missing binary, a bad
+// Dir) is returned as is, unwrapped, and never retried, and an empty dir
+// this spawn made is removed. A start whose exec.CommandContext context
+// ends during the placement is the caller's own condition too, never the
+// box's: the shim reports it as a placement failure (it could not start,
+// or was killed before placement), so startIn tells it apart (cancelWatch)
+// and, required or not, answers what exec.Cmd.Start answers for a command
+// whose context has ended: the context's own error (context.Canceled or
+// context.DeadlineExceeded), bare. Nothing ran and nothing is retried. The
+// placement's detail goes to the operator log only, so a member reading
+// the wake's failure sees what a direct start's cancellation always showed
+// (whole-branch review, finding 3).
 func (m *Manager) startIn(host, dir string, limit Limit, required bool, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
-	// clone3 is whether this start places its process with clone3
-	// CLONE_INTO_CGROUP. A generation start reads the latch ONCE, here, and
-	// that one value decides both the refusal below and the start further
-	// down (Task 7 fix round 1): a concurrent flat start may latch the
-	// fallback while this one makes its child and writes its limits, and a
-	// second read would then send the generation to start-and-move. The flat
-	// start keeps its one read where it always was, after its limits.
-	clone3 := false
-	if required {
-		clone3 = intoCgroupSupported && !m.fallback.Load()
-		if !clone3 {
-			m.logf("cgroup: %s: clone3-into-cgroup is unavailable here, and a generation is never started then moved — generation start refused", host)
-			return nil, fmt.Errorf("%w: %s: clone3-into-cgroup unavailable", ErrLimitNotApplied, host)
-		}
+	if required && !shimAvailable() {
+		m.logf("cgroup: %s: the placement shim is not available in this process, and a generation is never started then moved — generation start refused", host)
+		return nil, fmt.Errorf("%w: %s: the placement shim is not available", ErrLimitNotApplied, host)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		if required {
@@ -470,82 +510,109 @@ func (m *Manager) startIn(host, dir string, limit Limit, required bool, build fu
 		m.logf("cgroup: %s: %s: %v — generation start refused", host, filepath.Base(dir), err)
 		return nil, fmt.Errorf("%w: %s: %w", ErrLimitNotApplied, filepath.Base(dir), err)
 	}
-	if !required {
-		clone3 = intoCgroupSupported && !m.fallback.Load()
+	if !required && !shimAvailable() {
+		cmd, _, err := m.startAndMoveIn(host, dir, build, before)
+		return cmd, err
 	}
-	if clone3 {
-		f, err := os.Open(dir)
-		if err != nil {
-			if required {
-				_ = os.Remove(dir)
-				m.logf("cgroup: %s: open cgroup dir: %v — generation start refused", host, err)
-				return nil, fmt.Errorf("%w: %s: open %s for clone3: %w", ErrLimitNotApplied, host, filepath.Base(dir), err)
-			}
-			m.logf("cgroup: %s: open cgroup dir: %v — using PID-move fallback for this spawn", host, err)
-			cmd, _, err := m.startAndMoveIn(host, dir, build, before)
-			return cmd, err
-		}
-		cmd := build()
-		setInto(cmd, int(f.Fd()))
-		refused, err := startGated(cmd, before)
-		f.Close()
-		if refused {
-			// Nothing started, and no retry: the dir goes as it does after a
-			// spawn that never happened (startAndMoveIn).
-			_ = os.Remove(dir)
-			return nil, err
-		}
-		if err == nil {
-			m.biasOOM(host, cmd)
-			return cmd, nil
-		}
-		firstErr := err
-		if required {
-			// Never start-and-move a generation: no retry, so nothing proves
-			// the cgroup was the cause, and nothing latches. A failure that
-			// is the placement's (placementFailed) is the box's condition;
-			// any other is the start's own, as for a flat start whose retry
-			// failed too. placementFailed may probe dir, so it runs before
-			// the dir goes.
-			placement := placementFailed(firstErr, dir)
-			_ = os.Remove(dir)
-			if placement {
-				m.logf("cgroup: %s: clone3-into-cgroup failed (%v) — generation start refused, not retried by PID move", host, firstErr)
-				return nil, fmt.Errorf("%w: %s: clone3-into-cgroup: %w", ErrLimitNotApplied, host, firstErr)
-			}
-			return nil, firstErr
-		}
-		retried, refused, retryErr := m.startAndMoveIn(host, dir, build, before)
-		if refused {
-			// The hook said no between the failed clone3 start and its
-			// retry: its own answer, not a spawn failure to join.
-			return nil, retryErr
-		}
-		if retryErr != nil {
-			// startAndMoveIn already dropped the ghost dir on its own
-			// failure; join both errors so the operator can see a clone3
-			// attempt happened at all, not just that the retry failed.
-			return nil, errors.Join(firstErr, retryErr)
-		}
-		if shouldLatch(firstErr) {
-			m.fallback.Store(true)
-			m.logf("cgroup: clone3-into-cgroup refused (%v) — latching PID-move fallback for the life of this process", firstErr)
-		} else {
-			m.logf("cgroup: clone3-into-cgroup failed for this spawn (%v) — not latching", firstErr)
-		}
-		return retried, nil
+	cmd := build()
+	watch := watchCancel(cmd)
+	refused, err := placeStart(m, dir, cmd, before)
+	switch {
+	case refused:
+		// Nothing of the command ran, and no retry: the dir goes as it does
+		// after a spawn that never happened (startAndMoveIn).
+		_ = os.Remove(dir)
+		return nil, err
+	case err == nil:
+		m.biasOOM(host, cmd)
+		return cmd, nil
+	case !isPlacementError(err):
+		// The command's own failure: nothing ran, and a retry would fail the
+		// same way.
+		_ = os.Remove(dir)
+		return nil, err
+	}
+	if ctxErr, ended := watch.endedErr(err); ended {
+		// The caller's context ended: nothing ran, and it says nothing
+		// about the box. No fallback either: its Start would answer the
+		// same error at once.
+		_ = os.Remove(dir)
+		m.logf("cgroup: %s: the start's context ended during placement (%v); nothing ran", host, err)
+		return nil, ctxErr
 	}
 	if required {
-		// Unreachable while clone3 is read once above (a required start
-		// without it was refused before its child was made). Kept so no
-		// later edit can send a generation to start-and-move: a generation
-		// is never started outside its cgroup and moved by PID.
 		_ = os.Remove(dir)
-		m.logf("cgroup: %s: a generation start reached the PID-move fallback — generation start refused", host)
-		return nil, fmt.Errorf("%w: %s: a generation is never started then moved", ErrLimitNotApplied, host)
+		m.logf("cgroup: %s: placement before exec failed (%v) — generation start refused", host, err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrLimitNotApplied, host, err)
 	}
-	cmd, _, err := m.startAndMoveIn(host, dir, build, before)
+	// The flat start alone, after a placement failure the shim proved
+	// happened before exec.
+	m.logf("cgroup: %s: placement before exec failed (%v) — using the PID-move fallback for this spawn", host, err)
+	cmd, _, err = m.startAndMoveIn(host, dir, build, before)
 	return cmd, err
+}
+
+// cancelWatch records whether cmd's exec.CommandContext context ended
+// while it was being started: exec.Cmd calls Cancel (by default, a kill)
+// when the context ends after Start, which during a placement kills the
+// shim. A cmd without a context has no Cancel, and nothing is recorded.
+type cancelWatch struct {
+	ended atomic.Bool
+	// probe is a copy of cmd taken before its start, for the context
+	// exec.Cmd keeps unexported (contextErr). Nil without a Cancel.
+	probe *exec.Cmd
+}
+
+func watchCancel(cmd *exec.Cmd) *cancelWatch {
+	w := &cancelWatch{}
+	if cmd.Cancel != nil {
+		probe := *cmd
+		w.probe = &probe
+		cancel := cmd.Cancel
+		cmd.Cancel = func() error {
+			w.ended.Store(true)
+			return cancel()
+		}
+	}
+	return w
+}
+
+// endedErr reports whether a failed placement was the start's context
+// ending, and that context's error: before the shim could start (Start
+// answered the context's error, which the placement error wraps), or
+// during it (Cancel ran, and the shim's answer names no context).
+func (w *cancelWatch) endedErr(err error) (error, bool) {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled, true
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded, true
+	case w.ended.Load():
+		return w.contextErr(), true
+	}
+	return nil, false
+}
+
+// contextErr is the error of the command's context, once Cancel has run,
+// which exec.Cmd does only after that context is done. exec.Cmd keeps the
+// context unexported, but its Start answers ctx.Err() for a context that
+// has ended, before it opens a descriptor or forks. So the copy taken
+// before the start is asked to start, stripped of everything it could
+// otherwise act on: no files, no attributes, no Cancel, and /dev/null as
+// its path, which no exec would run. Should the answer ever be something
+// else, the context still ended, and Canceled is the caller's own end.
+// The unit tests pin both Canceled and DeadlineExceeded through it.
+func (w *cancelWatch) contextErr() error {
+	if w.probe != nil {
+		p := w.probe
+		p.Path, p.Args, p.Env, p.Dir = "/dev/null", nil, []string{}, ""
+		p.Stdin, p.Stdout, p.Stderr, p.ExtraFiles = nil, nil, nil, nil
+		p.SysProcAttr, p.Cancel, p.WaitDelay = nil, nil, 0
+		if err := p.Start(); errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+	}
+	return context.Canceled
 }
 
 // applyLimit writes limit into dir. Best-effort in the package's usual
@@ -621,10 +688,17 @@ func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, 
 
 // startAndMoveIn is startAndMove into an explicit cgroup directory, behind
 // StartGated's before. refused reports that before said no (err is its
-// own error).
+// own error). It is the flat start's fallback only: a generation start
+// never comes here.
+//
+// From the moment before agrees until the PID write has returned, the
+// child runs in the agent's cgroup, not dir, so dir's placement is in
+// flight for that window (the registry, inflight.go): a cleanup's proof
+// that dir is empty must not miss it, as it must not miss a shim's.
 func (m *Manager) startAndMoveIn(host, dir string, build func() *exec.Cmd, before func() error) (*exec.Cmd, bool, error) {
 	cmd := build()
-	if refused, err := startGated(cmd, before); err != nil {
+	refused, done, err := startGated(cmd, before, func() func() { return m.beginPlacement(dir) })
+	if err != nil {
 		// The spawn never happened: drop the now-ownerless dir so a failed
 		// wake doesn't leave the sampler reporting permanent zeros for a
 		// host with nothing running. rmdir-safe: os.Remove refuses a
@@ -636,11 +710,14 @@ func (m *Manager) startAndMoveIn(host, dir string, build func() *exec.Cmd, befor
 		// A broken startCmd seam reporting success with no process: this
 		// package must never panic the agent over it. Log and skip the
 		// move; the child, if any, simply stays unaccounted.
+		done()
 		m.logf("cgroup: %s: start reported success with no process — skipping pid move", host)
 		return cmd, false, nil
 	}
 	procs := filepath.Join(dir, "cgroup.procs")
-	if err := os.WriteFile(procs, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+	err = os.WriteFile(procs, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+	done()
+	if err != nil {
 		m.logf("cgroup: %s: move pid %d: %v — child stays unaccounted", host, cmd.Process.Pid, err)
 	}
 	m.biasOOM(host, cmd)

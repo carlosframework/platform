@@ -138,12 +138,13 @@ var ErrLegacyParentPopulated = errors.New("cgroup: the host's parent cgroup hold
 // controllers could not be delegated (or a live parent does not delegate
 // memory), the parent's backstop could not be written, the generation's own
 // child could not be made or one of its four limit writes failed, or the
-// clone3 CLONE_INTO_CGROUP placement is unavailable, so the process could
-// only be started outside its cgroup and moved after, or it failed on the
-// placement or the box rather than the command (placementFailed). The flat
-// start (StartGated) stays best-effort and never returns it. Nothing is
-// exec'd, and it is no fault of the build: like ErrLegacyParentPopulated,
-// the condition is the box's (Task 7, zdd flag readiness round 2).
+// placement shim is not available in this process, so the process could
+// only be started outside its cgroup and moved after, or the shim could
+// not place it before exec (a placement error, never the command's own
+// failure). The flat start (StartGated) stays best-effort and never
+// returns it. Nothing is exec'd, and it is no fault of the build: like
+// ErrLegacyParentPopulated, the condition is the box's (Task 7, zdd flag
+// readiness round 2).
 var ErrLimitNotApplied = errors.New("cgroup: a generation's limits could not be applied")
 
 // delegatesMemory reports whether dir hands the memory controller to its
@@ -182,10 +183,22 @@ func parentProcs(dir string) (int, error) {
 // ensureParent makes carlos-exec@<host> a generation parent. It first
 // refuses a parent that holds a process directly, whatever children it has
 // (plan review #12): a stale empty g<n> beside a legacy process does not make
-// the parent one. Then, when nothing is alive under it (a cold wake), it
-// delegates the controllers and writes the tier with memory.oom.group=0. With
-// a live generation under it, the parent is left as it is, because a swap
-// raised it on purpose, once it is shown to delegate memory to its children.
+// the parent one. A process being placed (the in-flight registry) counts as
+// one already there: into the parent itself, as a direct process; anywhere
+// below it, as something alive under it. Then, when nothing is alive under
+// it (a cold wake), it delegates the controllers and writes the tier with
+// memory.oom.group=0. With a live generation under it, the parent is left
+// as it is, because a swap raised it on purpose, once it is shown to
+// delegate memory to its children.
+//
+// The decision and the writes it allows are one step against the registry
+// (whole-branch review, finding 1): from before the first read until the
+// limits are written, no placement into the parent or below it can
+// register (holdPlacements), and the placements already in flight are
+// counted when the hold begins. So no sibling can move from "being placed"
+// to "in the kernel's view" unseen between the reads, and none can start
+// while a cold parent is being reset. A placement that waits on the hold
+// waits only for these cgroupfs reads and writes.
 //
 // Nothing here is best-effort (Task 7): a generation started past any of
 // these failures would run without a limit, with nothing to say so. A
@@ -201,16 +214,27 @@ func (m *Manager) ensureParent(host string, tier Limit) error {
 		m.logf("cgroup: %s: create parent cgroup: %v (generation start refused)", host, err)
 		return fmt.Errorf("%w: %s: create parent: %w", ErrLimitNotApplied, host, err)
 	}
+	inflightAt, inflightUnder, release := m.holdPlacements(dir)
+	defer release()
 	n, err := parentProcs(dir)
 	if err != nil {
 		m.logf("cgroup: %s: generation start refused: cannot read the parent's cgroup.procs: %v", host, err)
 		return fmt.Errorf("%w (cgroup.procs unreadable, treated as populated): %v", ErrLegacyParentPopulated, err)
 	}
+	// A flat start being placed into the parent itself is a direct process
+	// the moment it lands (Ruling 6): count it now.
+	n += inflightAt
 	if n > 0 {
 		m.logf("cgroup: %s: generation start refused: the parent cgroup holds %d process(es) directly, so no memory limit could apply to a generation under it; stop them or let them exit", host, n)
 		return fmt.Errorf("%w: %s holds %d process(es)", ErrLegacyParentPopulated, host, n)
 	}
-	if parentPopulated(dir) {
+	// A sibling generation being placed is a live one: the parent is not
+	// cold, and its limits (a swap may have raised them) are left alone.
+	populated := parentPopulated(dir)
+	if placementReadHook != nil {
+		placementReadHook(dir)
+	}
+	if populated || inflightUnder > 0 {
 		if err := delegatesMemory(dir); err != nil {
 			m.logf("cgroup: %s: generation start refused: %v", host, err)
 			return fmt.Errorf("%s: %w", host, err)
@@ -247,12 +271,13 @@ func (m *Manager) StartChild(host, child string, parent, own Limit, build func()
 }
 
 // StartChildGated is StartChild with StartGated's before-start hook: asked
-// immediately before each start attempt, after the parent and the child
-// are prepared. A refusal starts nothing, leaves the child removed (if
-// empty) and the parent as a failed start leaves it, and comes back as
-// before's own error. A nil before is StartChild exactly. A parent that
-// holds a process directly refuses the start with ErrLegacyParentPopulated
-// before anything is created or exec'd (ensureParent).
+// after the parent and the child are prepared and the process is placed in
+// the child, immediately before it execs. A refusal runs nothing of the
+// command, leaves the child removed (if empty) and the parent as a failed
+// start leaves it, and comes back as before's own error. A nil before is
+// StartChild exactly. A parent that holds a process directly refuses the
+// start with ErrLegacyParentPopulated before anything is created or exec'd
+// (ensureParent).
 func (m *Manager) StartChildGated(host, child string, parent, own Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
 	if !isChildName(child) {
 		return nil, fmt.Errorf("cgroup: %s: %q is not a child cgroup name", host, child)

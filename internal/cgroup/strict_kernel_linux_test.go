@@ -157,7 +157,7 @@ func TestStrictKernel(t *testing.T) {
 		for range 12 {
 			go func() {
 				<-begin
-				p, err := (&Manager{root: m.root}).PrepareStrict("concurrent.example", TierDefault)
+				p, err := (&Manager{root: m.root, logf: t.Logf}).PrepareStrict("concurrent.example", TierDefault)
 				results <- result{p, err}
 			}()
 		}
@@ -187,7 +187,7 @@ func TestStrictKernel(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		other := &Manager{root: m.root}
+		other := &Manager{root: m.root, logf: t.Logf}
 		if q, e := other.PrepareStrict(host, TierDefault); e != ErrStrictState || q != nil {
 			t.Fatal("second manager reserved same group", e)
 		}

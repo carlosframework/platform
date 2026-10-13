@@ -61,7 +61,7 @@ func TestSwapResultReportsWhetherTheAttemptsBuildExecuted(t *testing.T) {
 			f.b.genErr = fmt.Errorf("%w: g2: memory.max: is a directory", cgroup.ErrLimitNotApplied)
 		}, SwapAbandoned, false},
 		{"hold, the generation's limits were not applied", ModeHold, func(f *swapFixture) {
-			f.b.genErr = fmt.Errorf("%w: h.example.com: clone3-into-cgroup unavailable", cgroup.ErrLimitNotApplied)
+			f.b.genErr = fmt.Errorf("%w: h.example.com: the placement shim is not available", cgroup.ErrLimitNotApplied)
 		}, SwapAbandoned, false},
 		{"overlap, superseded at the switch", ModeOverlap, func(f *swapFixture) {
 			f.a.genHealth = func(context.Context, Gen) error { f.rev.Add(1); return nil }

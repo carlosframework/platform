@@ -104,7 +104,9 @@ func TestGenKernelChild(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "hog: survived 1 GiB: not confined")
 		os.Exit(3)
 	default:
-		t.Skip("synthetic child only")
+		// Synthetic child only. It returns rather than skips, so a kernel
+		// run's -test.run 'GenKernel' shows no SKIP line (as TestShimKernelChild).
+		return
 	}
 }
 
@@ -477,4 +479,287 @@ func TestGenStrictKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.CleanupHost(host)
+}
+
+// sleepKid starts nothing itself: it is the build for a tenant that sleeps
+// until killed.
+func sleepKid() *exec.Cmd { return exec.Command("/bin/sleep", "60") }
+
+// staysUp fails the test if k's process exits within a moment of its start
+// (amadan #272's symptom: a child SIGKILLed as it lands), and checks that
+// the process is the tenant, exec'd, in want (a path below /sys/fs/cgroup).
+func staysUp(t *testing.T, label string, k *kernelKid, want string) {
+	t.Helper()
+	select {
+	case <-k.reaped():
+		t.Fatalf("%s: the child died as it landed: %v", label, k.err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	pid := k.cmd.Process.Pid
+	rel, err := cgroupOf(pid)
+	if err != nil || "/sys/fs/cgroup/"+rel != want {
+		t.Fatalf("%s: pid %d runs in %q (%v), want %s", label, pid, rel, err, want)
+	}
+	if comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err != nil || strings.TrimSpace(string(comm)) != "sleep" {
+		t.Fatalf("%s: pid %d is %q (%v), want the exec'd tenant, sleep", label, pid, comm, err)
+	}
+}
+
+func inodeOf(t *testing.T, path string) uint64 {
+	t.Helper()
+	var st syscall.Stat_t
+	if err := syscall.Lstat(path, &st); err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return st.Ino
+}
+
+// The respawn scenario amadan #272 found with clone3 (a clone3 into a
+// cgroup that took cgroup.kill is SIGKILLed at once), now through the
+// shim: a flat start (a worker's) lands in carlos-exec@<host> placed before
+// exec, a cleanup kills and proves it empty, and each respawn gets a fresh
+// cgroup (new inode, the tier written again) and stays up as the tenant.
+// The activator's TestClaimContainmentCleanupRespawn runs the same sequence
+// through ExecBackend.KillHost, but needs a delegation with io to arm
+// cgroup.Setup; this one runs under a user manager's (cpu memory pids).
+func TestGenKernelShimRespawnAfterKill(t *testing.T) {
+	m := genKernelManager(t)
+	const host = "respawn.example"
+	dir := m.hostDir(host)
+	t.Cleanup(func() { m.CleanupHost(host) })
+	tier := strconv.FormatInt(TierDefault.MemoryMax, 10)
+	var last uint64
+	for attempt := range 3 {
+		label := fmt.Sprintf("spawn %d", attempt)
+		cmd, err := m.Start(host, TierDefault, sleepKid)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		k := &kernelKid{cmd: cmd, done: make(chan struct{})}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); <-k.reaped() })
+		staysUp(t, label, k, dir)
+		ino := inodeOf(t, dir)
+		if attempt > 0 && ino == last {
+			t.Fatalf("%s reused the killed host cgroup", label)
+		}
+		last = ino
+		if got := strings.TrimSpace(readFixture(t, filepath.Join(dir, "memory.max"))); got != tier {
+			t.Fatalf("%s: memory.max = %q, want the tier", label, got)
+		}
+		c, err := m.OpenCleanup(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		err = c.KillAndEmpty(ctx)
+		cancel()
+		_ = c.Close()
+		if err != nil {
+			t.Fatalf("%s: KillAndEmpty: %v", label, err)
+		}
+		select {
+		case <-k.reaped():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the killed child was not reaped", label)
+		}
+	}
+}
+
+// amadan #272, real-unit check (d), through the shim: a flat start puts its
+// process directly in carlos-exec@<host>, and a generation start beside it
+// is refused (ErrLegacyParentPopulated) before it builds anything or makes
+// a g* child. The recovery control: once the direct member has exited, the
+// same host starts a capped g1 under a parent that holds no process.
+func TestGenKernelGenerationRefusedBesideAFlatMember(t *testing.T) {
+	m := genKernelManager(t)
+	const host = "legacy.example"
+	parent := m.hostDir(host)
+	t.Cleanup(func() {
+		m.RemoveChild(host, GenChild(1))
+		m.CleanupHost(host)
+	})
+	legacy, err := m.Start(host, TierDefault, sleepKid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lk := &kernelKid{cmd: legacy, done: make(chan struct{})}
+	t.Cleanup(func() { _ = legacy.Process.Kill(); <-lk.reaped() })
+	staysUp(t, "flat", lk, parent)
+
+	built := false
+	cmd, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, func() *exec.Cmd { built = true; return sleepKid() })
+	if !errors.Is(err, ErrLegacyParentPopulated) || cmd != nil || built {
+		t.Fatalf("StartChild beside a flat member = %v, %v (built %v): want ErrLegacyParentPopulated, nothing built", cmd, err, built)
+	}
+	if _, err := os.Stat(filepath.Join(parent, GenChild(1))); !os.IsNotExist(err) {
+		t.Fatalf("the refused start made g1: %v", err)
+	}
+
+	_ = legacy.Process.Kill()
+	<-lk.reaped()
+	for deadline := time.Now().Add(5 * time.Second); strings.TrimSpace(readFixture(t, filepath.Join(parent, "cgroup.procs"))) != ""; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the parent still holds the killed flat process")
+		}
+	}
+	g1, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, sleepKid)
+	if err != nil {
+		t.Fatalf("g1 once the flat member exited: %v", err)
+	}
+	gk := reapOnCleanup(t, m, host, GenChild(1), g1)
+	staysUp(t, "g1", gk, filepath.Join(parent, GenChild(1)))
+	if got := strings.TrimSpace(readFixture(t, filepath.Join(parent, GenChild(1), "memory.max"))); got != strconv.FormatInt(TierDefault.MemoryMax, 10) {
+		t.Errorf("g1 memory.max = %q, want the tier", got)
+	}
+	if got := strings.TrimSpace(readFixture(t, filepath.Join(parent, "cgroup.procs"))); got != "" {
+		t.Errorf("the parent holds processes directly: %q", got)
+	}
+}
+
+// Review focus 4 on a real kernel: a generation's shim held before its
+// placement is registered in flight and still in the agent's own cgroup, so
+// the kernel says the host is empty. The host's cleanup must not: Populated
+// is true, Members is ErrPlacementInFlight, and KillAndEmpty waits, killing
+// nothing, until the placement resolves (here: the shim is SIGKILLed, so
+// the start is refused as a placement failure) and only then proves the
+// host empty.
+func TestGenKernelCleanupWaitsForAPlacementInFlight(t *testing.T) {
+	m := genKernelManager(t)
+	const host = "inflight.example"
+	parent := m.hostDir(host)
+	t.Cleanup(func() {
+		m.RemoveChild(host, GenChild(1))
+		m.CleanupHost(host)
+	})
+	setShimVar(t, &shimTestHold, 1)
+	held := make(chan int, 1)
+	orig := startCmd
+	t.Cleanup(func() { startCmd = orig })
+	startCmd = func(cmd *exec.Cmd) error {
+		if err := orig(cmd); err != nil {
+			return err
+		}
+		pid, specFD := cmd.Process.Pid, len(cmd.ExtraFiles) // the shim's spec fd: see TestShimKernelSignalBeforePlacement
+		go func() {
+			if waitShimHeld(pid, specFD) {
+				held <- pid
+			} else {
+				held <- 0
+			}
+		}()
+		return nil
+	}
+	started := make(chan error, 1)
+	go func() {
+		_, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, sleepKid)
+		started <- err
+	}()
+	pid := <-held
+	if pid == 0 {
+		t.Fatal("the shim never reached its hold before placement")
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+
+	c, err := m.OpenCleanup(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	events := readFixture(t, filepath.Join(parent, "cgroup.events"))
+	if !strings.Contains(events, "populated 0") {
+		t.Fatalf("the parent's cgroup.events = %q: want the kernel to see it empty, or this proves nothing", events)
+	}
+	if populated, err := c.Populated(); err != nil || !populated {
+		t.Fatalf("Populated = %v, %v with a shim held before placement: want true", populated, err)
+	}
+	if _, err := c.Members(); !errors.Is(err, ErrPlacementInFlight) {
+		t.Fatalf("Members = %v, want ErrPlacementInFlight", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	err = c.KillAndEmpty(ctx)
+	cancel()
+	if !errors.Is(err, ErrPlacementInFlight) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("KillAndEmpty with a placement in flight = %v: want ErrPlacementInFlight, unproven", err)
+	}
+	if procGone(pid) {
+		t.Fatal("the held shim died: the unproven proof killed it, or the hold did not hold")
+	}
+
+	proof := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		proof <- c.KillAndEmpty(ctx)
+	}()
+	select {
+	case err := <-proof:
+		t.Fatalf("KillAndEmpty returned %v while the placement was still in flight", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-started; !errors.Is(err, ErrLimitNotApplied) || !isPlacementError(err) {
+		t.Fatalf("the generation start = %v, want ErrLimitNotApplied from the placement failure", err)
+	}
+	if err := <-proof; err != nil {
+		t.Fatalf("KillAndEmpty once the placement resolved = %v, want the proof", err)
+	}
+	assertNothingInFlight(t, m)
+}
+
+// A generation start whose exec.CommandContext context ends while its shim
+// is held before placement: exec.Cmd kills the shim, nothing runs, the
+// start is not the box's condition (not ErrLimitNotApplied), the empty
+// child is removed, and nothing is left in flight.
+func TestGenKernelCancelledGenerationStartIsNotABoxCondition(t *testing.T) {
+	m := genKernelManager(t)
+	const host = "cancel.example"
+	parent := m.hostDir(host)
+	t.Cleanup(func() {
+		m.RemoveChild(host, GenChild(1))
+		m.CleanupHost(host)
+	})
+	setShimVar(t, &shimTestHold, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	held := make(chan bool, 1)
+	orig := startCmd
+	t.Cleanup(func() { startCmd = orig })
+	startCmd = func(cmd *exec.Cmd) error {
+		if err := orig(cmd); err != nil {
+			return err
+		}
+		pid, specFD := cmd.Process.Pid, len(cmd.ExtraFiles)
+		go func() {
+			ok := waitShimHeld(pid, specFD)
+			held <- ok
+			cancel()
+		}()
+		return nil
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	var built *exec.Cmd
+	cmd, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, func() *exec.Cmd {
+		built = exec.CommandContext(ctx, "/bin/sh", "-c", `touch "$0"; sleep 60`, marker)
+		return built
+	})
+	if !<-held {
+		t.Fatal("the shim never reached its hold before placement")
+	}
+	if err == nil || cmd != nil || errors.Is(err, ErrLimitNotApplied) {
+		t.Fatalf("StartChild = %v, %v: want a failure that is not ErrLimitNotApplied", cmd, err)
+	}
+	// The context's own error, bare, as exec.Cmd.Start answers an ended
+	// context (whole-branch review, finding 3).
+	if err != context.Canceled {
+		t.Fatalf("StartChild = %v: want context.Canceled itself", err)
+	}
+	t.Logf("cancelled generation start: %v", err)
+	assertReaped(t, built)
+	assertNoMarker(t, marker)
+	assertNothingInFlight(t, m)
+	if _, err := os.Stat(filepath.Join(parent, GenChild(1))); !os.IsNotExist(err) {
+		t.Fatalf("the empty g1 survived: %v", err)
+	}
 }

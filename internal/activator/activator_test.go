@@ -5892,6 +5892,11 @@ func TestSeedCreatedTheDB(t *testing.T) {
 // probe — serving HTTP on a unix socket needs a real program, and the test
 // binary is the one program every `go test` run is guaranteed to have.
 func TestMain(m *testing.M) {
+	// This binary places processes on a real cgroupfs in its kernel tests
+	// (TestGenerationStartRefusedBesideADirectParentMember,
+	// TestClaimContainmentCleanupRespawn), so it serves the placement shim
+	// like the carlos binary does (cgroup.RunShimIfRequested).
+	cgroup.RunShimIfRequested()
 	if os.Getenv("ACTIVATOR_FAKE_APP") == "1" {
 		fakeAppMain()
 		return

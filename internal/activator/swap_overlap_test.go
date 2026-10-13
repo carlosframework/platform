@@ -361,7 +361,7 @@ func TestVerdictOf(t *testing.T) {
 		// all be applied (or it could only be started then moved) is refused
 		// before the exec; no build is at fault.
 		{cgroup.ErrLimitNotApplied, gateNoOwnership},
-		{fmt.Errorf("h: %w: clone3-into-cgroup unavailable", cgroup.ErrLimitNotApplied), gateNoOwnership},
+		{fmt.Errorf("h: %w: the placement shim is not available", cgroup.ErrLimitNotApplied), gateNoOwnership},
 		// A row that cannot run a staged generation: nothing staged spawns.
 		{errUnitNoGens, gateNoOwnership},
 		{instancectl.ErrStagedExe, gateNoOwnership},

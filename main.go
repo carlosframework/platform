@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/instanceexec"
@@ -18,6 +19,10 @@ import (
 )
 
 func main() {
+	// The placement shim (internal/cgroup, #272) must run before anything
+	// else touches the environment or the logger: a shim process carries
+	// none of the tenant's settings and exits from inside this call.
+	cgroup.RunShimIfRequested()
 	rootaws.ScrubEnvironment()
 	// Failure is reported through log.Fatal everywhere in this binary, so
 	// the logger is where the "this went wrong" colour goes — once, rather

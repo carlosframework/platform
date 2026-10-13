@@ -25,7 +25,7 @@ func cleanupFixture(t *testing.T) (*Manager, string, string) {
 			t.Fatal(err)
 		}
 	}
-	return &Manager{root: root}, host, dir
+	return &Manager{root: root, logf: t.Logf}, host, dir
 }
 
 func fixtureCleanup(t *testing.T, m *Manager, host string) *Cleanup {
@@ -331,5 +331,187 @@ func TestOpenCleanupChildRefusesForeignNamesAndMissingChildren(t *testing.T) {
 	}
 	if _, err := m.openCleanupAt(host, "g9", func(*os.File) error { return nil }); !errors.Is(err, ErrNoCgroup) {
 		t.Errorf("missing g9: %v, want ErrNoCgroup", err)
+	}
+}
+
+// Review focus 4, Ruling 6: a process being placed under the host (here a
+// generation into g1) is a member the kernel cannot see yet. While it is in
+// flight the host's cleanup reports populated, refuses to list members,
+// and kills nothing; once it resolves, Populated reads cgroup.events again.
+func TestCleanupCountsPlacementInFlight(t *testing.T) {
+	m, host, dir := cleanupFixture(t)
+	writeFixture(t, filepath.Join(dir, "cgroup.events"), "populated 0\n")
+	writeFixture(t, filepath.Join(dir, "cgroup.procs"), "")
+	c := fixtureCleanup(t, m, host)
+	done := m.beginPlacement(filepath.Join(dir, "g1"))
+	defer done()
+	if populated, err := c.Populated(); err != nil || !populated {
+		t.Fatalf("Populated = %v, %v with a placement in flight: want true", populated, err)
+	}
+	if members, err := c.Members(); !errors.Is(err, ErrPlacementInFlight) {
+		t.Fatalf("Members = %v, %v with a placement in flight: want ErrPlacementInFlight", members, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := c.KillAndEmpty(ctx); err == nil {
+		t.Fatal("KillAndEmpty proved the host empty with a placement in flight")
+	}
+	if got := readFixture(t, filepath.Join(dir, "cgroup.kill")); got != "" {
+		t.Fatalf("cgroup.kill = %q: the kill was written before the placement resolved", got)
+	}
+	done()
+	if populated, err := c.Populated(); err != nil || populated {
+		t.Fatalf("Populated = %v, %v once the placement resolved: want cgroup.events' answer, false", populated, err)
+	}
+	if members, err := c.Members(); err != nil || len(members) != 0 {
+		t.Fatalf("Members = %v, %v once the placement resolved: want none", members, err)
+	}
+}
+
+// Ruling 6: a placement that registers after KillAndEmpty's wait, here
+// right after the kill is written, keeps the proof from finishing: every
+// emptiness check after the kill counts it. The fake cgroupfs says empty
+// throughout, so only the registry stands between the proof and a false
+// empty.
+func TestKillAndEmptySeesAPlacementRegisteredMidProof(t *testing.T) {
+	m, host, dir := cleanupFixture(t)
+	writeFixture(t, filepath.Join(dir, "cgroup.events"), "populated 0\n")
+	writeFixture(t, filepath.Join(dir, "cgroup.procs"), "")
+	c := fixtureCleanup(t, m, host)
+	var done func()
+	orig := cleanupKillWrite
+	cleanupKillWrite = func(f *os.File) error {
+		err := orig(f)
+		done = m.beginPlacement(filepath.Join(dir, "g1"))
+		return err
+	}
+	t.Cleanup(func() {
+		cleanupKillWrite = orig
+		if done != nil {
+			done()
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := c.KillAndEmpty(ctx); err == nil {
+		t.Fatal("KillAndEmpty proved the host empty while a placement registered mid-proof was in flight")
+	}
+	if done == nil {
+		t.Fatal("the kill was never written: the test proves nothing")
+	}
+	// The control: with nothing in flight the same proof finishes.
+	done()
+	ctx2, cancel2 := context.WithTimeout(t.Context(), time.Second)
+	defer cancel2()
+	cleanupKillWrite = orig
+	if err := c.KillAndEmpty(ctx2); err != nil {
+		t.Fatalf("KillAndEmpty with nothing in flight = %v, want the proof", err)
+	}
+}
+
+// Whole-branch review, finding 1, first schedule: a placement registers
+// while the kernel is being read (the hook runs right after the read, before
+// the registry is asked again). The fake cgroupfs says empty, so only the
+// registry can stop a false empty: Populated must answer populated and
+// Members must refuse, even though nothing was in flight when either began.
+func TestCleanupCountsAPlacementRegisteredDuringTheRead(t *testing.T) {
+	m, host, dir := cleanupFixture(t)
+	writeFixture(t, filepath.Join(dir, "cgroup.events"), "populated 0\n")
+	writeFixture(t, filepath.Join(dir, "cgroup.procs"), "")
+	c := fixtureCleanup(t, m, host)
+	var dones []func()
+	t.Cleanup(func() {
+		for _, d := range dones {
+			d()
+		}
+	})
+	reads := 0
+	setPlacementReadHook(t, func(string) {
+		reads++
+		dones = append(dones, m.beginPlacement(filepath.Join(dir, "g1")))
+	})
+	if populated, err := c.Populated(); err != nil || !populated {
+		t.Fatalf("Populated = %v, %v with a placement registered during the read: want true", populated, err)
+	}
+	for _, d := range dones {
+		d()
+	}
+	if members, err := c.Members(); !errors.Is(err, ErrPlacementInFlight) {
+		t.Fatalf("Members = %v, %v with a placement registered during the read: want ErrPlacementInFlight", members, err)
+	}
+	if reads != 2 {
+		t.Fatalf("the read hook ran %d times, want 2: the test proves nothing", reads)
+	}
+	// The control: the same reads with nothing registering answer empty.
+	for _, d := range dones {
+		d()
+	}
+	placementReadHook = nil
+	if populated, err := c.Populated(); err != nil || populated {
+		t.Fatalf("Populated = %v, %v with nothing in flight: want false", populated, err)
+	}
+	if members, err := c.Members(); err != nil || len(members) != 0 {
+		t.Fatalf("Members = %v, %v with nothing in flight: want none", members, err)
+	}
+}
+
+// Finding 1, second schedule: a placement in flight when the kernel is read
+// lands and ends its registration between the kernel read and the
+// registry's. Asked in that order, the registry would read zero beside a
+// kernel view taken before the process arrived. Both answers must count it.
+func TestCleanupCountsAPlacementThatEndsBetweenTheReads(t *testing.T) {
+	m, host, dir := cleanupFixture(t)
+	writeFixture(t, filepath.Join(dir, "cgroup.events"), "populated 0\n")
+	writeFixture(t, filepath.Join(dir, "cgroup.procs"), "")
+	c := fixtureCleanup(t, m, host)
+	var done func()
+	setPlacementReadHook(t, func(string) {
+		if done != nil {
+			done()
+		}
+	})
+	done = m.beginPlacement(filepath.Join(dir, "g1"))
+	if populated, err := c.Populated(); err != nil || !populated {
+		t.Fatalf("Populated = %v, %v with a placement that ended after the kernel read: want true", populated, err)
+	}
+	done = m.beginPlacement(filepath.Join(dir, "g1"))
+	if members, err := c.Members(); !errors.Is(err, ErrPlacementInFlight) {
+		t.Fatalf("Members = %v, %v with a placement that ended after the kernel read: want ErrPlacementInFlight", members, err)
+	}
+	if m.placementsUnder(dir) != 0 {
+		t.Fatal("the hook did not end the placements: the test proves nothing")
+	}
+}
+
+// Finding 1 through KillAndEmpty: a placement registered during each
+// emptiness read after the kill keeps the proof from finishing, so it ends
+// unproven at ctx's end and never answers empty.
+func TestKillAndEmptyCountsAPlacementRegisteredDuringARead(t *testing.T) {
+	m, host, dir := cleanupFixture(t)
+	writeFixture(t, filepath.Join(dir, "cgroup.events"), "populated 0\n")
+	writeFixture(t, filepath.Join(dir, "cgroup.procs"), "")
+	c := fixtureCleanup(t, m, host)
+	var dones []func()
+	t.Cleanup(func() {
+		for _, d := range dones {
+			d()
+		}
+	})
+	setPlacementReadHook(t, func(string) {
+		// Each read sees one registration begin; the previous one ends, so
+		// a check that asked the registry only before its read would see
+		// nothing in flight.
+		for _, d := range dones {
+			d()
+		}
+		dones = append(dones, m.beginPlacement(filepath.Join(dir, "g1")))
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := c.KillAndEmpty(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("KillAndEmpty = %v, want unproven at ctx's end (context.DeadlineExceeded)", err)
+	}
+	if len(dones) == 0 {
+		t.Fatal("no emptiness read ran: the test proves nothing")
 	}
 }

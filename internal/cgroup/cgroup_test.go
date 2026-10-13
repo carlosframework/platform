@@ -185,10 +185,10 @@ func TestStartNilManagerSpawnsPlainly(t *testing.T) {
 	}
 }
 
-// TestStartGenuineSpawnFailureDoesNotLatch: when the retry-without-cgroup
-// ALSO fails, the cgroup was not the problem — the error propagates and the
-// fallback must not latch (the next spawn should still try clone3).
-func TestStartGenuineSpawnFailureDoesNotLatch(t *testing.T) {
+// TestStartGenuineSpawnFailureIsReturned: when the start itself fails (here
+// the PID-move start a temp dir's placement failure falls back to), the
+// error propagates and the host dir this spawn made does not survive it.
+func TestStartGenuineSpawnFailureIsReturned(t *testing.T) {
 	root := newDelegatedRoot(t)
 	m, err := SetupAt(root, t.Logf)
 	if err != nil {
@@ -198,8 +198,8 @@ func TestStartGenuineSpawnFailureDoesNotLatch(t *testing.T) {
 	if _, err := m.Start("h.example.com", Limit{}, buildTrue); err == nil {
 		t.Fatal("Start with a failing spawn succeeded, want error")
 	}
-	if m.fallback.Load() {
-		t.Fatal("a genuine spawn failure latched the clone3 fallback")
+	if _, err := os.Stat(m.hostDir("h.example.com")); !os.IsNotExist(err) {
+		t.Errorf("ghost host dir survived a failed spawn: %v", err)
 	}
 }
 

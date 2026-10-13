@@ -32,7 +32,11 @@ func TestClaimSpawnKernelChild(t *testing.T) {
 // same path again, on a real kernel. On the dev box (amadan #272: arm64,
 // kernel 6.12.105, systemd 257) a clone3(CLONE_INTO_CGROUP) into a cgroup
 // that took cgroup.kill is SIGKILLed at once, so each respawn below must
-// land in a fresh cgroup and stay alive. Three sequences: the strict
+// land in a fresh cgroup and stay alive. The strict primitive still places
+// with clone3; the Manager's starts (the worker's and the sidecar's) now
+// place through the exec-shim, whose cgroup.procs write is not clone3's,
+// and must still land in a fresh cgroup, limits written again, and stay
+// up. Three sequences: the strict
 // primitive (PrepareStrict, then a cleanup handle's kill), a worker's
 // KillHost then its respawn into carlos-exec@<host>, and the legacy
 // sidecar's KillSidecar then its respawn into role-sidecar.

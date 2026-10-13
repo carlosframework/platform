@@ -1,16 +1,20 @@
 package cgroup
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // quietOOM points the oom_score_adj write at a temp dir, so a fake start
@@ -40,8 +44,18 @@ func readFixture(t *testing.T, path string) string {
 }
 
 // genManager is a delegated fixture root whose host dir already lists the
-// four controllers, as a real child of the delegated root would.
+// four controllers, as a real child of the delegated root would. A temp
+// directory is no cgroupfs, so no shim can place a process there: the
+// placement is faked (FakePlacementForTest), as if the kernel had placed
+// it. genFixture is the same root with the real placement.
 func genManager(t *testing.T, host string) (*Manager, string) {
+	t.Helper()
+	m, parent := genFixture(t, host)
+	FakePlacementForTest(t)
+	return m, parent
+}
+
+func genFixture(t *testing.T, host string) (*Manager, string) {
 	t.Helper()
 	quietOOM(t)
 	m, err := SetupAt(newDelegatedRoot(t), t.Logf)
@@ -707,16 +721,16 @@ func TestARefusedGenerationsLimitFailureLogsTheRefusalOnly(t *testing.T) {
 	}
 }
 
-// G: with the clone3 CLONE_INTO_CGROUP placement unavailable, a generation
-// could only be started and then moved by PID: running, for that window,
-// in the agent's cgroup with no limit, and for good if the move fails.
-// A latched fallback refuses before the child is created or build() runs
-// (ensureParent has already run). The flat start keeps the PID-move
-// fallback.
-func TestAGenerationIsNeverStartedThenMovedWhenTheFallbackIsLatched(t *testing.T) {
+// G: with no shim in this process (a binary whose main lacks
+// RunShimIfRequested) a generation could only be started and then moved by
+// PID: running, for that window, in the agent's cgroup with no limit, and
+// for good if the move fails. It is refused before the child is created
+// or build() runs (ensureParent has already run). The flat start keeps the
+// PID-move start.
+func TestGenerationRefusedWithoutTheShim(t *testing.T) {
 	const host = "h.example.com"
-	m, parent := genManager(t, host)
-	m.fallback.Store(true)
+	m, parent := genFixture(t, host)
+	noShim(t)
 	for _, child := range []string{GenChild(1), RoleChild("seed")} {
 		own := Limit{}
 		if child == GenChild(1) {
@@ -727,30 +741,357 @@ func TestAGenerationIsNeverStartedThenMovedWhenTheFallbackIsLatched(t *testing.T
 	}
 	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
 	if cmd, err := m.Start("flat.example.com", TierDefault, buildTrue); err != nil || cmd == nil || len(*calls) != 1 {
-		t.Fatalf("flag-off Start with the latch = %v, %v after %d starts: want the PID-move start", cmd, err, len(*calls))
+		t.Fatalf("flag-off Start without the shim = %v, %v after %d starts: want the PID-move start", cmd, err, len(*calls))
 	}
 	if _, err := os.Stat(filepath.Join(m.hostDir("flat.example.com"), "cgroup.procs")); err != nil {
 		t.Fatalf("flag-off Start did not move the PID: %v", err)
 	}
 }
 
-// G: the child cgroup cannot be opened for the clone. A flat start would
-// fall back to start-and-move for this spawn; a generation start refuses
-// before it builds the command, and drops the child it made.
-func TestAGenerationWhoseCgroupCannotBeOpenedIsRefused(t *testing.T) {
-	if !intoCgroupSupported {
-		t.Skip("no clone3 placement on this platform; every generation start refuses")
-	}
-	if os.Geteuid() == 0 {
-		t.Skip("root opens a mode-0 directory")
-	}
+// noShim makes this test binary one without RunShimIfRequested until t's
+// cleanup.
+func noShim(t *testing.T) {
+	t.Helper()
+	hooked, forced := shimHooked.Swap(false), shimForcedForTest.Swap(false)
+	t.Cleanup(func() {
+		shimHooked.Store(hooked)
+		shimForcedForTest.Store(forced)
+	})
+}
+
+// stubPlacement swaps the placement seam until t's cleanup.
+func stubPlacement(t *testing.T, f func(m *Manager, dir string, cmd *exec.Cmd, before func() error) (bool, error)) {
+	t.Helper()
+	orig := placeStart
+	placeStart = f
+	t.Cleanup(func() { placeStart = orig })
+}
+
+// The fixture's limit files are ordinary files, which keep a refused
+// child's rmdir from succeeding (CleanupHost's comment). The removal tests
+// below start their generation with no limit of its own, so the child is
+// empty when it should go.
+
+// Review focus 5: a missing binary is the command's own failure. The shim
+// answers fork/exec's own error; the start returns it as is, and it is not
+// the box's condition, so it is not ErrLimitNotApplied. The empty child goes.
+func TestGenerationMissingBinaryIsNotABoxCondition(t *testing.T) {
 	const host = "h.example.com"
 	m, parent := genManager(t, host)
-	seed := filepath.Join(parent, RoleChild("seed"))
-	if err := os.Mkdir(seed, 0o000); err != nil { // open: EACCES
-		t.Fatal(err)
+	missing := &os.PathError{Op: "fork/exec", Path: "/x", Err: syscall.ENOENT}
+	stubPlacement(t, func(*Manager, string, *exec.Cmd, func() error) (bool, error) { return false, missing })
+	builds := 0
+	cmd, err := m.StartChild(host, GenChild(1), TierDefault, Limit{}, func() *exec.Cmd { builds++; return buildTrue() })
+	if err != missing || cmd != nil {
+		t.Fatalf("StartChild = %v, %v: want the command's own error, unwrapped, and no command", cmd, err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(seed, 0o755) })
-	refusedChild(t, m, host, RoleChild("seed"), Limit{}, ErrLimitNotApplied)
+	if errors.Is(err, ErrLimitNotApplied) {
+		t.Fatal("a missing binary read as the box's condition")
+	}
+	if builds != 1 {
+		t.Fatalf("built %d times, want once: the command's own failure is never retried", builds)
+	}
+	if _, err := os.Stat(filepath.Join(parent, "g1")); !os.IsNotExist(err) {
+		t.Fatalf("the empty child survived a failed start: %v", err)
+	}
+}
+
+// A placement failure is the box's condition: ErrLimitNotApplied, wrapping
+// the shim's answer, with no retry (a generation is never started then
+// moved) and the empty child removed.
+func TestGenerationPlacementFailureIsLimitNotApplied(t *testing.T) {
+	const host = "h.example.com"
+	m, parent, lines := legacyParent(t, host, "")
+	failed := &placementError{errors.New("the shim exited before placement")}
+	stubPlacement(t, func(*Manager, string, *exec.Cmd, func() error) (bool, error) { return false, failed })
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	builds := 0
+	cmd, err := m.StartChild(host, GenChild(1), TierDefault, Limit{}, func() *exec.Cmd { builds++; return buildTrue() })
+	if !errors.Is(err, ErrLimitNotApplied) || !errors.Is(err, failed) || cmd != nil {
+		t.Fatalf("StartChild = %v, %v: want ErrLimitNotApplied wrapping the placement error, and no command", cmd, err)
+	}
+	if builds != 1 || len(*calls) != 0 {
+		t.Fatalf("built %d, started %d: want one build and no start-and-move", builds, len(*calls))
+	}
+	if _, err := os.Stat(filepath.Join(parent, "g1")); !os.IsNotExist(err) {
+		t.Fatalf("the empty child survived a failed placement: %v", err)
+	}
+	if !slices.ContainsFunc(*lines, func(l string) bool {
+		return strings.Contains(l, "placement before exec failed") && strings.Contains(l, "generation start refused")
+	}) {
+		t.Errorf("log lines = %q, want the refusal line", *lines)
+	}
+}
+
+// Ruling 6: a sibling generation being placed is something alive under the
+// parent, so a cold-parent reset (enable the controllers, write the tier)
+// must not run: a swap may have raised that parent on purpose.
+func TestEnsureParentCountsAPlacementBelowTheParent(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	fakeStart(t, func(*exec.Cmd) error { return nil })
+	writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 0\nfrozen 0\n")
+	writeFixture(t, filepath.Join(parent, "cgroup.subtree_control"), "cpu memory io pids\n")
+	writeFixture(t, filepath.Join(parent, "memory.max"), "1073741824")
+	done := m.beginPlacement(filepath.Join(parent, GenChild(1)))
+	defer done()
+	if _, err := m.StartChildGated(host, GenChild(2), TierDefault, TierDefault, buildTrue, nil); err != nil {
+		t.Fatalf("StartChildGated beside a generation being placed: %v", err)
+	}
+	if got := readFixture(t, filepath.Join(parent, "memory.max")); got != "1073741824" {
+		t.Errorf("the parent's memory.max was rewritten to %q: a placement in flight was taken for a cold parent", got)
+	}
+	if got := readFixture(t, filepath.Join(parent, "cgroup.subtree_control")); got != "cpu memory io pids\n" {
+		t.Errorf("the parent's subtree_control was rewritten to %q", got)
+	}
+}
+
+// Ruling 6: a flat start being placed into the host directory itself is a
+// direct process of the parent, so a generation start is refused as for a
+// legacy parent, before anything is built.
+func TestEnsureParentCountsAPlacementAtTheParent(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	done := m.beginPlacement(parent)
+	defer done()
+	err := refusedChild(t, m, host, GenChild(1), TierDefault, ErrLegacyParentPopulated)
+	if !strings.Contains(err.Error(), "1 process") {
+		t.Errorf("refusal %q, want it to count the placement as one process", err)
+	}
 	noGenerationChild(t, parent)
+}
+
+// A generation start whose exec.CommandContext context ends during the
+// placement (a seed's wake timing out, the agent stopping) is the caller's
+// condition, not the box's: the shim reports it as a placement failure,
+// but the start must not come back as ErrLimitNotApplied. Two ways in:
+// the context had ended before the shim could start (Start answers its
+// error, which the placement error wraps), and it ends while the shim is
+// being placed (exec.Cmd's Cancel kills the shim, whose answer names no
+// context). Either way the start answers the context's own error, bare,
+// as exec.Cmd.Start does for an ended context: context.Canceled or
+// context.DeadlineExceeded as the context ended, with no placement text,
+// which goes to the operator log (whole-branch review, finding 3).
+func TestGenerationCancelledStartIsNotABoxCondition(t *testing.T) {
+	const host = "h.example.com"
+	ended := map[string]func(t *testing.T) context.Context{
+		"cancelled": func(t *testing.T) context.Context {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			return ctx
+		},
+		"past its deadline": func(t *testing.T) context.Context {
+			ctx, cancel := context.WithDeadline(t.Context(), time.Unix(1, 0))
+			t.Cleanup(cancel)
+			return ctx
+		},
+	}
+	for name, place := range map[string]func(*Manager, string, *exec.Cmd, func() error) (bool, error){
+		"ended before the shim started": func(_ *Manager, _ string, cmd *exec.Cmd, _ func() error) (bool, error) {
+			return false, &placementError{fmt.Errorf("start the shim: %w", cmd.Start())}
+		},
+		"ended during the placement": func(_ *Manager, _ string, cmd *exec.Cmd, _ func() error) (bool, error) {
+			_ = cmd.Cancel() // what exec.Cmd's context watcher does
+			return false, &placementError{errors.New("the shim exited before placement")}
+		},
+	} {
+		for ctxName, mkCtx := range ended {
+			t.Run(name+", "+ctxName, func(t *testing.T) {
+				m, parent, lines := legacyParent(t, host, "")
+				stubPlacement(t, place)
+				ctx := mkCtx(t)
+				cmd, err := m.StartChild(host, GenChild(1), TierDefault, Limit{}, func() *exec.Cmd {
+					c := exec.CommandContext(ctx, "/bin/true")
+					c.Cancel = func() error { return nil } // no process to kill here
+					return c
+				})
+				if cmd != nil || err != ctx.Err() {
+					t.Fatalf("StartChild = %v, %v: want the context's own error, %v, bare", cmd, err, ctx.Err())
+				}
+				if errors.Is(err, ErrLimitNotApplied) || isPlacementError(err) {
+					t.Fatalf("StartChild = %v: a cancelled start read as the box's condition", err)
+				}
+				if _, serr := os.Stat(filepath.Join(parent, "g1")); !os.IsNotExist(serr) {
+					t.Fatalf("the empty child survived: %v", serr)
+				}
+				logged := false
+				for _, l := range *lines {
+					if strings.Contains(l, "generation start refused") {
+						t.Errorf("a cancelled start logged a box condition: %q", l)
+					}
+					if strings.Contains(l, "the start's context ended during placement") && strings.Contains(l, "placement before exec") {
+						logged = true
+					}
+				}
+				if !logged {
+					t.Errorf("log lines = %q, want the placement's detail in the operator line", *lines)
+				}
+			})
+		}
+	}
+}
+
+// contextErr asks a copy of the command, taken before its start, for the
+// context's error. The copy must never run anything, even with the
+// original's files and attributes set, and must leave the original as it
+// was.
+func TestCancelWatchContextErrRunsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  func(t *testing.T) context.Context
+		want error
+	}{
+		{"cancelled", func(t *testing.T) context.Context {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			return ctx
+		}, context.Canceled},
+		{"past its deadline", func(t *testing.T) context.Context {
+			ctx, cancel := context.WithDeadline(t.Context(), time.Unix(1, 0))
+			t.Cleanup(cancel)
+			return ctx
+		}, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "ran")
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			defer w.Close()
+			ctx := tc.ctx(t)
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `touch "$0"`, marker)
+			cmd.ExtraFiles = []*os.File{w}
+			cmd.Stdout = io.Discard
+			cmd.Cancel = func() error { return nil } // no process to kill here
+			watch := watchCancel(cmd)
+			_ = cmd.Cancel() // the context watcher's call
+			got, ended := watch.endedErr(&placementError{errors.New("the shim exited before placement")})
+			if !ended || got != tc.want {
+				t.Fatalf("endedErr = %v, %v: want %v", got, ended, tc.want)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatal("the probe ran the command")
+			}
+			if cmd.Path != "/bin/sh" || len(cmd.ExtraFiles) != 1 || cmd.Stdout != io.Discard || cmd.Process != nil {
+				t.Fatalf("the probe changed the original command: %+v", cmd)
+			}
+		})
+	}
+	// Without a context nothing is watched and nothing ended.
+	if _, ended := watchCancel(exec.Command("/bin/true")).endedErr(&placementError{errors.New("x")}); ended {
+		t.Fatal("a command without a context read as ended")
+	}
+}
+
+// Whole-branch review, finding 1, at ensureParent: a sibling generation in
+// flight when the parent's population is read lands, and ends its
+// registration, before the registry is asked. Read in that order, the
+// parent would look cold (the kernel read predates the process, the
+// registry no longer lists it) and its limits, which a swap may have raised,
+// would be reset. The hook ends the placement right after the kernel read.
+func TestEnsureParentCountsASiblingThatLandsBetweenTheReads(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	fakeStart(t, func(*exec.Cmd) error { return nil })
+	writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 0\nfrozen 0\n")
+	writeFixture(t, filepath.Join(parent, "cgroup.subtree_control"), "cpu memory io pids\n")
+	writeFixture(t, filepath.Join(parent, "memory.max"), "1073741824")
+	done := m.beginPlacement(filepath.Join(parent, GenChild(1)))
+	defer done()
+	hooked := false
+	setPlacementReadHook(t, func(string) {
+		if !hooked {
+			hooked = true
+			done() // g1's shim answered placed: the registry drops it
+		}
+	})
+	if _, err := m.StartChildGated(host, GenChild(2), TierDefault, TierDefault, buildTrue, nil); err != nil {
+		t.Fatalf("StartChildGated beside a sibling that landed: %v", err)
+	}
+	if !hooked {
+		t.Fatal("the read hook never ran: the test proves nothing")
+	}
+	if got := readFixture(t, filepath.Join(parent, "memory.max")); got != "1073741824" {
+		t.Errorf("the parent's memory.max was rewritten to %q: a sibling that landed between the reads was taken for a cold parent", got)
+	}
+	if got := readFixture(t, filepath.Join(parent, "cgroup.subtree_control")); got != "cpu memory io pids\n" {
+		t.Errorf("the parent's subtree_control was rewritten to %q", got)
+	}
+}
+
+// Finding 1, the other schedule at ensureParent: a sibling placement that
+// tries to register after the parent was found cold must wait until the
+// cold parent's controllers and limits are written. Otherwise the reset
+// could land on a parent that already has a live generation under it. The
+// hook starts the sibling's registration right after the population read
+// and waits until the registration reports that a hold stopped it.
+func TestEnsureParentHoldsPlacementsUntilTheColdParentIsWritten(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	fakeStart(t, func(*exec.Cmd) error { return nil })
+	writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 0\nfrozen 0\n")
+	blocked := make(chan struct{})
+	var once sync.Once
+	origHeld := placementHeldHook
+	placementHeldHook = func(string) { once.Do(func() { close(blocked) }) }
+	t.Cleanup(func() { placementHeldHook = origHeld })
+
+	type seen struct {
+		max, subtree string
+		done         func()
+	}
+	registered := make(chan seen, 1)
+	hooked := false
+	setPlacementReadHook(t, func(string) {
+		if hooked {
+			return
+		}
+		hooked = true
+		go func() {
+			done := m.beginPlacement(filepath.Join(parent, GenChild(1)))
+			// What the sibling's start would find once it is registered.
+			max, _ := os.ReadFile(filepath.Join(parent, "memory.max"))
+			sub, _ := os.ReadFile(filepath.Join(parent, "cgroup.subtree_control"))
+			registered <- seen{string(max), string(sub), done}
+		}()
+		select {
+		case <-blocked:
+		case r := <-registered:
+			r.done()
+			t.Errorf("a sibling registered while the cold parent was being written (memory.max %q)", r.max)
+		case <-time.After(5 * time.Second):
+			t.Error("the sibling's registration neither registered nor waited on a hold")
+		}
+	})
+	if _, err := m.StartChildGated(host, GenChild(2), TierDefault, TierDefault, buildTrue, nil); err != nil {
+		t.Fatalf("StartChildGated on a cold parent: %v", err)
+	}
+	if !hooked {
+		t.Fatal("the read hook never ran: the test proves nothing")
+	}
+	select {
+	case r := <-registered:
+		defer r.done()
+		if want := strconv.FormatInt(TierDefault.MemoryMax, 10); r.max != want {
+			t.Errorf("the sibling registered with the parent's memory.max %q, want the cold parent's tier %q written first", r.max, want)
+		}
+		if !strings.Contains(r.subtree, "+memory") {
+			t.Errorf("the sibling registered with the parent's subtree_control %q, want the controllers delegated first", r.subtree)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sibling's registration was never released after the parent was written")
+	}
+	if n := m.placementsUnder(parent); n != 1 {
+		t.Fatalf("%d placements registered, want the sibling's one", n)
+	}
+}
+
+// setPlacementReadHook sets placementReadHook for one test.
+func setPlacementReadHook(t *testing.T, f func(dir string)) {
+	t.Helper()
+	orig := placementReadHook
+	placementReadHook = f
+	t.Cleanup(func() { placementReadHook = orig })
 }

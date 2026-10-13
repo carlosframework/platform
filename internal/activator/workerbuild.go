@@ -98,9 +98,10 @@ func runBeforeExec(ctx context.Context, id release.StagedIdentity) error {
 // gate, when set, is the caller's ownership check at the exec (final review
 // F1). Through the staged capability it rides the context as the exec gate
 // (withExecGate), and the backend asks it as an instance spawn's: after the
-// materialization, the publication and the cgroup's preparation, and before
-// EACH start attempt, the PID-move retry after a failed clone3 start
-// included (Astra R3 §5 item 4, ruling 206). In the before-exec hook, as it
+// materialization, the publication, the cgroup's preparation and the
+// process's placement, and before EACH exec, the PID-move fallback after a
+// failed flat placement included (Astra R3 §5 item 4, ruling 206). In the
+// before-exec hook, as it
 // was, it was asked once and before the cgroup was prepared, so ownership
 // lost during that preparation, or between a failed start and its retry,
 // still started the worker. On a backend without the staged capability it

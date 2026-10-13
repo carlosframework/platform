@@ -83,7 +83,7 @@ func TestEveryCauseAndReasonHasAPhrase(t *testing.T) {
 
 func TestEveryUnavailableCodeHasAPhrase(t *testing.T) {
 	// Declined codes
-	for _, code := range []string{"no-cgroup-delegation", "no-generation-control", "generations-off", "host-claims-on"} {
+	for _, code := range []string{"no-cgroup-delegation", "no-generation-control", "generations-off", "host-claims-on", "cgroup-placement-failed"} {
 		phrase := Unavailable(code)
 		if phrase == "" {
 			t.Errorf("Unavailable(%q) = empty string", code)
@@ -117,12 +117,12 @@ func TestEveryUnavailableCodeHasAPhrase(t *testing.T) {
 	}
 }
 
-// UnavailableDeclines is true for exactly the four codes under which a box
+// UnavailableDeclines is true for exactly the five codes under which a box
 // runs today's stop-then-start paths. A refusing code is not one, and nor is
 // a code this binary does not know: a reader cannot assume a newer box's
 // problem leaves its instances safe to wake.
 func TestUnavailableDeclinesOnlyTheKnownDeclinedCodes(t *testing.T) {
-	for _, code := range []string{"no-cgroup-delegation", "no-generation-control", "generations-off", "host-claims-on"} {
+	for _, code := range []string{"no-cgroup-delegation", "no-generation-control", "generations-off", "host-claims-on", "cgroup-placement-failed"} {
 		if !UnavailableDeclines(code) {
 			t.Errorf("UnavailableDeclines(%q) = false, want true", code)
 		}
@@ -137,5 +137,13 @@ func TestUnavailableDeclinesOnlyTheKnownDeclinedCodes(t *testing.T) {
 func TestHostClaimsDeclineReadsAsADecline(t *testing.T) {
 	if Unavailable("host-claims-on") != unavailableDeclined || !UnavailableDeclines("host-claims-on") || UnavailableRefuses("host-claims-on") {
 		t.Fatal("host-claims-on must read and act as a decline")
+	}
+}
+
+// A box whose arm-time test placement failed (#272) declines like the
+// others, in the same approved words: it adds no member-facing text.
+func TestPlacementFailedDeclineReadsAsADecline(t *testing.T) {
+	if Unavailable("cgroup-placement-failed") != unavailableDeclined || !UnavailableDeclines("cgroup-placement-failed") || UnavailableRefuses("cgroup-placement-failed") {
+		t.Fatal("cgroup-placement-failed must read and act as a decline")
 	}
 }

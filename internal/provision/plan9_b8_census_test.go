@@ -630,7 +630,7 @@ var plan9B8CensusInventory = []censusEntry{
 	// Re-signs only the validated channel pointer; the digest-marker helper only reads.
 	{"internal/release/resign.go", "Signer.claimRawResign", "nonrecord", "sel:Put", "30b9a49890bde1ef0f26886c3dd3eb385de4502bc191e1e9a96cd1b75d4cc8e5"},
 	// Dispatches CLI verb names including instances and sidecars; record writes remain in reviewed handlers.
-	{"main.go", "main", "key-site", "lit:instances,lit:sidecars", "3eb1b1a9b8a7fd9cc2820b5a4348046b4f6bac3496d5ac6c4e2c32722233bd15"},
+	{"main.go", "main", "key-site", "lit:instances,lit:sidecars", "057094e4c623855747cb471b013c822dfce18410388470180bc64b925e4512bf"},
 	// Plan 6 Task 1a: `carlos move` builds the console's move door path
 	// (/api/cli/apps/.../instances/<host>/move); it writes no record.
 	{"move.go", "moveMain", "key-site", "lit:instances", "3720fd1090c2f0d81d76157eacbd1a1e338a3bae6508167590339d2f60f2399e"},

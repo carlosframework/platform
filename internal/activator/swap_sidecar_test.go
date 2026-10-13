@@ -589,7 +589,7 @@ func TestStartSidecarGenKeepsTheRoleSidecarChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Checked before the stop: the exit's cleanup removes the empty child
-	// (with clone3 placement nothing is written into it to keep it).
+	// (with placement before exec nothing is written into it to keep it).
 	if fi, err := os.Stat(filepath.Join(parent, "role-sidecar")); err != nil || !fi.IsDir() {
 		_ = p.Stop(context.Background())
 		t.Fatalf("no role-sidecar child: %v", err)

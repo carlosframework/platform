@@ -13,6 +13,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rollout"
@@ -33,6 +34,11 @@ const (
 	// generations file or the good build (#272, "claims-on swaps"), so the
 	// box declines and stays on today's paths.
 	rolloutHostClaims = "host-claims-on"
+	// The flag is on and the box has delegation, but a test placement into
+	// a scratch cgroup through the shim failed (placementCheck): generation
+	// starts could not be placed inside their limits (#272, the second
+	// dev-box check), so the box declines and stays on today's paths.
+	rolloutPlacementFailed = "cgroup-placement-failed"
 	// The flag is on and generations are on, but the scheduler's required
 	// state is unavailable, so every managed start is refused
 	// (refuseManaged).
@@ -87,7 +93,8 @@ func nudgeStatus() {
 var rolloutDown atomic.Pointer[string]
 
 // rolloutDeclined is why CARLOS_SWAP=overlap is set but the box stayed on
-// today's paths: it cannot contain generations (swapArming). Unlike
+// today's paths: it cannot contain generations, has host claims on, or
+// failed its arm-time test placement (swapArming). Unlike
 // rolloutDown nothing is refused and no leg changes, except where failure
 // records an earlier armed run left hold a build for an instance
 // (honourDeclinedFailures, final review F6). The reason is published in the
@@ -138,6 +145,16 @@ func swapDelegation(eb *activator.ExecBackend) string {
 	return ""
 }
 
+// placementCheck is swapArming's arm-time placement check: one real shim
+// placement into a scratch child of the delegated subtree
+// (cgroup.Manager.VerifyPlacement). VerifyPlacement bounds itself, the
+// shim's waits included, at 4 s, so a decline lands well inside the 20 s
+// `carlos system update` gives the restarted edge (systemGateWait). A seam
+// host tests replace, since a temp-dir root can never pass it.
+var placementCheck = func(m *cgroup.Manager) error {
+	return m.VerifyPlacement(context.Background())
+}
+
 // swapArming decides, before the activator exists, whether CARLOS_SWAP=overlap
 // turns generations on (spec §15; plan 3's review: missing delegation must
 // fail closed, CODEX-FINDINGS-ZDD-IMPL-3.md:138). With the flag off it is
@@ -146,7 +163,10 @@ func swapDelegation(eb *activator.ExecBackend) string {
 // ruling, #272): generations, generation containment and the scheduler all stay
 // off, every leg keeps today's paths but for the failure records armRollout
 // honours (honourDeclinedFailures), and the refusal is logged loudly and
-// published as a reason code in the box's status (rolloutStatusProbe).
+// published as a reason code in the box's status (rolloutStatusProbe). With
+// containment present it asks for one real placement last (placementCheck),
+// and declines the same way when it fails: an armed box whose generation
+// starts can never be placed fails every one of them (#272).
 func swapArming(getenv func(string) string, eb *activator.ExecBackend) bool {
 	if !rollout.Enabled(getenv) {
 		return false
@@ -162,6 +182,11 @@ func swapArming(getenv func(string) string, eb *activator.ExecBackend) bool {
 		log.Printf("agent: REFUSING %s=overlap (%s): generation containment needs the agent's delegated cgroup subtree "+
 			"and the control channel's generation units, so this box stays on today's stop-then-wake paths", rollout.SwapEnv, why)
 		declineRollout(why)
+		return false
+	}
+	if err := placementCheck(eb.Cgroups); err != nil {
+		log.Printf("agent: REFUSING %s=overlap (%s): a test placement into a scratch cgroup failed (%v), so generations could not be started inside their limits; this box stays on today's stop-then-wake paths", rollout.SwapEnv, rolloutPlacementFailed, err)
+		declineRollout(rolloutPlacementFailed)
 		return false
 	}
 	return true

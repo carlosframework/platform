@@ -2129,15 +2129,16 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// Spawned through the cgroup manager (nil-tolerant: no delegation means
 	// a plain start, exactly as before) so the child lands in
 	// carlos-exec@<host> and the sampler can account it. build may run
-	// twice — the manager's clone3-refusal fallback — so everything about
-	// the Cmd is configured inside it.
+	// twice — a flat start's PID-move fallback after a failed placement —
+	// so everything about the Cmd is configured inside it.
 	//
 	// The caller's exec gate (final review F1) is the manager's before-start
 	// hook (launchGate): asked after every step above (the token, the config
 	// read, the control socket's bind) AND the cgroup preparation (the
-	// parent, the child, its limits), immediately before each start attempt,
-	// the PID-move retry included. The lease, a fence or the attempt can
-	// change during any of it. A refusal starts nothing; the manager drops
+	// parent, the child, its limits, and the shim's placement), immediately
+	// before each exec, the flat PID-move fallback's included. The lease, a
+	// fence or the attempt can change during any of it. A refusal runs
+	// nothing of the command; the manager drops
 	// the child cgroup and the error path below unbinds the listener, as for
 	// a failed spawn. With no gate on ctx (every live-link spawn) there is no
 	// hook and the spawn is exactly as it was, unless LiveExecGate is set:
@@ -2917,8 +2918,9 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 	// comment names.
 	//
 	// Gated (spawnInCgroupGated): ownership can be lost while the cgroup is
-	// prepared or between a failed clone3 start and its PID-move retry, so
-	// the caller's gate is asked at each start, not once before all of it.
+	// prepared and the process placed, or between a failed placement and
+	// its PID-move fallback, so the caller's gate is asked at each exec, not
+	// once before all of it.
 	// With no gate on ctx (an unplanned wake's spawn passes none) launchGate
 	// is nil and this is spawnInCgroup exactly. The zero tier is
 	// spawnInCgroup's too: the route's live tier (b.tier), as a worker has

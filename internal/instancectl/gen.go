@@ -194,8 +194,21 @@ func (s *Server) abandonGen(ctx context.Context, w http.ResponseWriter, host, un
 		http.Error(w, msg+"; termination unproven: "+err.Error(), statusGenUnproven)
 		return
 	}
+	s.resetGenFailed(dctx, unit)
 	s.removeGenFiles(unit)
 	http.Error(w, msg, http.StatusBadGateway)
+}
+
+// resetGenFailed clears a stopped generation unit's failed state, so a
+// generation that died on its own does not stay in systemctl --failed
+// once the control service has stopped it. It runs only after a stop or
+// kill that proved the unit gone. Best-effort: the stop already succeeded,
+// so a unit that is no longer loaded is ignored and any other failure is
+// logged, never turned into a failed stop.
+func (s *Server) resetGenFailed(ctx context.Context, unit string) {
+	if out, err := s.Systemctl(ctx, "reset-failed", unit); err != nil && !strings.Contains(out+err.Error(), "not loaded") {
+		s.logf("instance-control: reset-failed %s: %v", unit, err)
+	}
 }
 
 // killGen kills a generation unit outright, stops it, and waits until its
@@ -233,6 +246,7 @@ func (s *Server) stopGen(w http.ResponseWriter, r *http.Request, req request) {
 		http.Error(w, "stop: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
 		return
 	}
+	s.resetGenFailed(ctx, unit)
 	s.removeGenFiles(unit)
 	w.WriteHeader(http.StatusNoContent)
 }

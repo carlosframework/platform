@@ -74,6 +74,49 @@ func overlapEnv(pub string) func(string) string {
 
 func noEnv(string) string { return "" }
 
+// stubPlacementCheck replaces swapArming's arm-time placement check with
+// one that answers err, and counts its calls. A temp-dir cgroup root can
+// never pass the real check (cgroup.Manager.VerifyPlacement), so every test
+// that expects swapArming to arm uses this with a nil err.
+func stubPlacementCheck(t *testing.T, err error) *int {
+	t.Helper()
+	orig := placementCheck
+	calls := new(int)
+	placementCheck = func(*cgroup.Manager) error { *calls++; return err }
+	t.Cleanup(func() { placementCheck = orig })
+	return calls
+}
+
+// forbidPlacementCheck fails the test if swapArming runs the placement
+// check: with the flag off, or after an earlier check declined, it must not.
+func forbidPlacementCheck(t *testing.T) {
+	t.Helper()
+	orig := placementCheck
+	placementCheck = func(*cgroup.Manager) error {
+		t.Error("swapArming ran the placement check")
+		return nil
+	}
+	t.Cleanup(func() { placementCheck = orig })
+}
+
+// armableBackend is an exec backend that passes every check swapArming makes
+// before the placement check: claims off, a delegated subtree (over a temp
+// root), and a control channel that speaks the generation verbs.
+func armableBackend(t *testing.T) *activator.ExecBackend {
+	t.Helper()
+	root := t.TempDir()
+	for _, f := range []string{"cgroup.procs", "cgroup.subtree_control"} {
+		if err := os.WriteFile(filepath.Join(root, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cgm, err := cgroup.SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &activator.ExecBackend{Cgroups: cgm, Control: instancectl.NewClient(filepath.Join(t.TempDir(), "ctl.sock"))}
+}
+
 func unusedStore(context.Context) (release.Store, error) { return nil, errors.New("unused") }
 
 func funcPtr(f any) uintptr { return reflect.ValueOf(f).Pointer() }
@@ -121,6 +164,7 @@ func TestTheFlagOffArmsNothing(t *testing.T) {
 	if adoptBounceFn(svc) == nil {
 		t.Fatal("the adopt bounce must stay BounceAdopted")
 	}
+	forbidPlacementCheck(t)
 	if swapArming(noEnv, nil) || activator.GenerationsEnabled() {
 		t.Fatal("CARLOS_SWAP unset turned generations on")
 	}
@@ -472,6 +516,7 @@ func TestNoDelegationDeclinesTheFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	resetRollout(t)
+	forbidPlacementCheck(t)
 	eb := &activator.ExecBackend{Control: instancectl.NewClient(filepath.Join(t.TempDir(), "ctl.sock"))}
 	if swapArming(overlapEnv(pub), eb) {
 		t.Fatal("armed generations with no delegated cgroup subtree")
@@ -512,26 +557,102 @@ func TestDelegationArmsTheFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	resetRollout(t)
-	root := t.TempDir()
-	for _, f := range []string{"cgroup.procs", "cgroup.subtree_control"} {
-		if err := os.WriteFile(filepath.Join(root, f), nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cgm, err := cgroup.SetupAt(root, t.Logf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eb := &activator.ExecBackend{Cgroups: cgm, Control: instancectl.NewClient(filepath.Join(t.TempDir(), "ctl.sock"))}
+	calls := stubPlacementCheck(t, nil)
+	eb := armableBackend(t)
 	if !swapArming(overlapEnv(pub), eb) || rolloutUnarmed() != "" {
 		t.Fatalf("delegation present: declined with %q", rolloutUnarmed())
+	}
+	if *calls != 1 {
+		t.Fatalf("the armed flag ran the placement check %d times, want once", *calls)
 	}
 	if swapArming(noEnv, eb) {
 		t.Fatal("the flag off armed generations")
 	}
+	if *calls != 1 {
+		t.Fatal("the flag off ran the placement check")
+	}
 	eb.Control = nil
 	if swapArming(overlapEnv(pub), eb) || rolloutUnarmed() != rolloutNoGenControl {
 		t.Fatalf("no generation control: armed, or declined with %q", rolloutUnarmed())
+	}
+	if *calls != 1 {
+		t.Fatal("a box that declined on its generation control still ran the placement check")
+	}
+}
+
+// The second dev-box check (#272): a box armed CARLOS_SWAP=overlap and then
+// failed every generation start, because no process could be placed in its
+// cgroup under carlos-edge.service's hardening. Arming now does one real
+// placement into a scratch cgroup and declines when it fails, with a code
+// of its own, a loud operator line, and the code in the box's status.
+func TestSwapArmingDeclinesWhenPlacementFails(t *testing.T) {
+	_, pub, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetRollout(t)
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	eb := armableBackend(t)
+	var got *cgroup.Manager
+	orig := placementCheck
+	placementCheck = func(m *cgroup.Manager) error { got = m; return errors.New("probe exited before exec") }
+	t.Cleanup(func() { placementCheck = orig })
+	if swapArming(overlapEnv(pub), eb) {
+		t.Fatal("armed with a failed placement check")
+	}
+	if got != eb.Cgroups {
+		t.Fatal("the placement check was not run against the backend's cgroup manager")
+	}
+	if rolloutUnarmed() != rolloutPlacementFailed {
+		t.Fatalf("declined as %q", rolloutUnarmed())
+	}
+	if rolloutUnavailable() != "" {
+		t.Fatal("a placement decline refuses managed starts")
+	}
+	if s := buf.String(); !strings.Contains(s, "REFUSING CARLOS_SWAP=overlap (cgroup-placement-failed)") ||
+		!strings.Contains(s, "probe exited before exec") {
+		t.Fatalf("no operator line naming the placement refusal and its error: %q", s)
+	}
+	if r := rolloutStatusProbe(); r == nil || r.Unavailable != rolloutPlacementFailed {
+		t.Fatalf("status %+v: want Unavailable %q", r, rolloutPlacementFailed)
+	}
+}
+
+// A box that declined for a failed placement honours the failure records an
+// earlier armed run left, exactly as the other declined codes do
+// (honourDeclinedFailures keys on the activator built without generations,
+// not on the code), and publishes its own code beside the honoured book.
+func TestPlacementDeclineHonoursFailureRecords(t *testing.T) {
+	t.Setenv("CARLOS_OPT_DIR", t.TempDir())
+	svc, reg, dd := rolloutFixture(t, false)
+	acct := release.RouteAccount(managedRoute("x", ""))
+	writeFailureBook(t, dd, []rollout.FailureRecord{{
+		Account: acct, App: "blog", Build: "v2", Host: "sib.example.com", Cause: "adopt", Mode: "hold", Reason: "health",
+	}}, nil)
+	_, pub, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubPlacementCheck(t, errors.New("the shim exited before placement"))
+	if swapArming(overlapEnv(pub), armableBackend(t)) {
+		t.Fatal("armed with a failed placement check")
+	}
+	m := armRollout(context.Background(), overlapEnv(pub), svc, reg, dd, nil, unusedStore)
+	if m != nil || armedRollout() != nil {
+		t.Fatal("a declined box armed the scheduler")
+	}
+	if heldHolds() == nil || svc.Planner == nil {
+		t.Fatal("a placement decline did not honour the failure records")
+	}
+	blocked := managedRoute("a.example.com", "v2")
+	blocked.GoodVersion, blocked.GoodDigest = "v1", "sha256:v1"
+	if p := svc.Planner(context.Background(), blocked); p.Refuse != refuseNoSwaps {
+		t.Fatalf("a wake onto a held build planned %+v, want refused", p)
+	}
+	if r := rolloutStatusProbe(); r == nil || r.Unavailable != rolloutPlacementFailed || r.FailureBook != rolloutBookHonoured {
+		t.Fatalf("status = %+v, want the decline code %q and the book %q", r, rolloutPlacementFailed, rolloutBookHonoured)
 	}
 }
 
@@ -541,6 +662,7 @@ func TestDelegationArmsTheFlag(t *testing.T) {
 // so a box that has neither says claims.
 func TestSwapArmingDeclinesWhenHostClaimsAreOn(t *testing.T) {
 	resetRollout(t)
+	forbidPlacementCheck(t)
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
@@ -564,6 +686,7 @@ func TestSwapArmingDeclinesWhenHostClaimsAreOn(t *testing.T) {
 
 func TestSwapArmingIgnoresClaimsWithTheFlagOff(t *testing.T) {
 	resetRollout(t)
+	forbidPlacementCheck(t)
 	eb := &activator.ExecBackend{Cfg: activator.Config{HostWrites: hostwrite.Config{Enabled: true}}}
 	if swapArming(noEnv, eb) || rolloutUnarmed() != "" {
 		t.Fatal("flag off: a claims box must say nothing")

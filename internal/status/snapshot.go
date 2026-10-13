@@ -299,14 +299,15 @@ type RolloutReport struct {
 	// Unavailable, when set, is a reason code (not member-facing text) for
 	// why CARLOS_SWAP=overlap is on but the scheduler could not arm. Either
 	// the box cannot contain generations ("no-cgroup-delegation",
-	// "no-generation-control", "generations-off") or has host claims on
-	// ("host-claims-on"), and stays on today's
+	// "no-generation-control", "generations-off"), has host claims on
+	// ("host-claims-on"), or failed its arm-time test placement
+	// ("cgroup-placement-failed"), and stays on today's
 	// paths, or its required state is unavailable ("no-deploy-store",
 	// "no-release-key", "failure-book-unreadable"), and every managed start
 	// is refused meanwhile (Task 14, internal/host's swapArming and
 	// refuseManaged). The rest of the report is then empty. Plan 6 words it.
 	Unavailable string `json:"unavailable,omitempty"`
-	// FailureBook is set only beside a decline code (the first four): what a
+	// FailureBook is set only beside a decline code (the first five): what a
 	// box that cannot contain generations does with the failure records an
 	// earlier armed run left (final review F6). "honoured": a managed wake,
 	// or a bounce, onto a build they hold for that instance is refused.

@@ -204,7 +204,7 @@ const (
 //     would run under could not be applied, or it could only be started
 //     outside its cgroup and moved after (cgroup.ErrLimitNotApplied, zdd
 //     readiness round 2 Task 7): it refuses before it builds the command
-//     (or, for a failed clone3 placement, the kernel refused the clone),
+//     (or, for a failed placement, the shim proved it never reached exec),
 //     so nothing ran, and the condition is the box's;
 //   - root refusing the nested staged executable (instancectl.ErrStagedExe,
 //     Task 9): it validates before it mounts or starts anything;

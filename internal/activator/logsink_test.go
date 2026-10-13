@@ -229,7 +229,7 @@ func TestMemberSafeWakeReasonHidesAKilledCgroupRefusal(t *testing.T) {
 func TestMemberSafeWakeReasonHidesALimitNotAppliedRefusal(t *testing.T) {
 	for _, err := range []error{
 		fmt.Errorf("h.example.com: %w: g2: memory.max: open /sys/fs/cgroup/x/carlos-exec@h.example.com/g2/memory.max: permission denied", cgroup.ErrLimitNotApplied),
-		fmt.Errorf("%w: h.example.com: clone3-into-cgroup unavailable", cgroup.ErrLimitNotApplied),
+		fmt.Errorf("%w: h.example.com: the placement shim is not available", cgroup.ErrLimitNotApplied),
 	} {
 		got := memberSafeWakeReason(err)
 		if got != memberSafeWakeReason(ErrFenced) || strings.Contains(got, "cgroup") || strings.Contains(got, "memory") {
@@ -237,6 +237,44 @@ func TestMemberSafeWakeReasonHidesALimitNotAppliedRefusal(t *testing.T) {
 		}
 		if startMayHaveRun(nil, err) {
 			t.Error("a start refused for its limits counted as one that may have run")
+		}
+	}
+}
+
+// Whole-branch review round 1 of zdd readiness 3, finding 3. A start whose
+// exec.CommandContext context ends while the cgroup manager's shim is being
+// placed answers the context's own error, bare, as exec.Cmd.Start answers
+// an ended context (cgroup's startIn; its unit and kernel tests pin that
+// shape). The only spawn built with a context is the seed, so this is that
+// error as the seed wraps it and the wake event renders it: the classifier
+// reads a cancellation as the caller's own end, and the member reads what a
+// direct start's ended context always read, with no placement, shim or
+// cgroup words (those stay in the agent's log line) and no new text.
+func TestCancelledPlacementReadsAsTheCallersOwnEnd(t *testing.T) {
+	const host = "h.example.com"
+	cancelled := fmt.Errorf("seeding %s: %w", host, context.Canceled)
+	timedOut := fmt.Errorf("seeding %s: %w", host, fmt.Errorf("timed out after %s and was killed: %w", seedTimeout, context.DeadlineExceeded))
+	if got := classifyStep(nil, cancelled); got != stepCancelled {
+		t.Errorf("classifyStep(cancelled placement) = %v, want stepCancelled", got)
+	}
+	if got, want := classifyStep(nil, timedOut), classifyStep(nil, context.DeadlineExceeded); got != want {
+		t.Errorf("classifyStep(timed-out placement) = %v, want %v, as for a direct start's deadline", got, want)
+	}
+	for err, want := range map[error]string{
+		cancelled: "wake failed: seeding h.example.com: context canceled",
+		timedOut:  "wake failed: seeding h.example.com: timed out after " + seedTimeout.String() + " and was killed: context deadline exceeded",
+	} {
+		got := memberSafeWakeReason(err)
+		if got != want {
+			t.Errorf("member reason = %q, want %q", got, want)
+		}
+		for _, word := range []string{"placement", "shim", "cgroup"} {
+			if strings.Contains(got, word) {
+				t.Errorf("member reason %q carries %q", got, word)
+			}
+		}
+		if startMayHaveRun(nil, err) {
+			t.Errorf("a start whose context ended during placement counted as one that may have run: %v", err)
 		}
 	}
 }

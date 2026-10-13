@@ -472,19 +472,23 @@ func TestAWorkerStartIsGatedAfterItsCgroupPreparation(t *testing.T) {
 	}
 }
 
-// The same gate is asked again before the PID-move retry that follows a
-// failed clone3 start (cgroup.StartGated's contract), so ownership lost
-// between the two starts the worker on neither. The temp-dir subtree is no
-// cgroupfs: the clone3-into-cgroup start fails and the manager retries.
-// Before the fix the worker's gate was never asked at a start attempt, and
-// the retry started it.
-func TestAWorkerStartRetryReasksTheGate(t *testing.T) {
-	a, eb, rt, out, _ := workerGateService(t, nil)
+// The same gate is the manager's before hook at the PID-move fallback a
+// flat start takes after a failed placement (cgroup.StartGated's
+// contract), so ownership lost by then starts nothing. The temp-dir subtree
+// is no cgroupfs: the shim's checks refuse the placement before any fork,
+// so the gate (asked after a placement) is first asked at the fallback, and
+// refuses there. That a placement which got past the gate and then failed
+// asks it again at the fallback is internal/cgroup's
+// TestFlatPlacementFailureFallsBackToPIDMove: the hook passed through is
+// this same gate. Before the clone3 start left (amadan #272) this asked
+// twice, at the clone3 start and its retry.
+func TestAWorkerStartFallbackAsksTheGate(t *testing.T) {
+	a, eb, rt, out, dir := workerGateService(t, nil)
 	var asked atomic.Int32
 	eb.launchHook = func(string) { asked.Add(1) }
 	superseded := errors.New("the attempt was superseded")
 	gate := func() error {
-		if asked.Load() >= 2 {
+		if asked.Load() >= 1 {
 			return superseded
 		}
 		return nil
@@ -493,8 +497,11 @@ func TestAWorkerStartRetryReasksTheGate(t *testing.T) {
 	if p != nil {
 		_ = p.Stop(context.Background())
 	}
-	if n := asked.Load(); n != 2 {
-		t.Fatalf("the gate was asked %d times at the starts, want twice: the clone3 start and its retry", n)
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("the gate was asked %d times at the starts, want once: the PID-move fallback's", n)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "cgroup.procs")); err == nil && len(b) != 0 {
+		t.Fatalf("the worker's cgroup was given pid %s after a refusal at its start", b)
 	}
 	if !errors.Is(err, superseded) || p != nil {
 		t.Fatalf("startWorker = %v, %v; want no process and the gate's refusal", p, err)
@@ -508,9 +515,9 @@ func TestAWorkerStartRetryReasksTheGate(t *testing.T) {
 // Final review wave 2 (F1 completion, Astra round 2 finding 1): a flat
 // staged spawn's exec gate is the cgroup manager's before-start hook, so
 // it is asked AFTER the cgroup preparation (the parent's tier, the child
-// cgroup and its limits, their log lines) and before EACH start attempt,
-// the PID-move retry after a failed clone3 start included. Ownership lost
-// during that preparation, or between a failed start and its retry,
+// cgroup and its limits, their log lines) and the placement, before EACH
+// exec, a flat start's PID-move fallback included. Ownership lost during
+// that preparation, or between a failed placement and its fallback,
 // starts nothing: no process, no marker, the control socket unbound, the
 // generation's child cgroup removed, abandonment with no execution
 // evidence. Before the fix the gate ran once, before the cgroup
@@ -521,6 +528,7 @@ func TestTheExecGateIsAskedAtEachCgroupStart(t *testing.T) {
 		b := newLaunchBackend(t, "flat", f.b)
 		b.eb.GenContainment = true
 		parent := gatedCgroups(t, b.eb, b.rt.Host, func() { f.rev.Add(1) })
+		cgroup.FakePlacementForTest(t) // a temp dir is no cgroupfs, and a generation is never moved by PID
 		f.a.backend = b
 		mark := filepath.Join(t.TempDir(), "v2.ran")
 		id := markerScript(t, t.TempDir(), "v2", mark)
@@ -566,14 +574,16 @@ func TestTheExecGateIsAskedAtEachCgroupStart(t *testing.T) {
 		}
 		b.prepGone(t, b.gens()[0])
 	})
-	t.Run("overlap successor, a failed clone3 start is not retried by PID move", func(t *testing.T) {
+	t.Run("overlap successor, a failed placement is not retried by PID move", func(t *testing.T) {
 		f := newSwapFixture(t)
 		b := newLaunchBackend(t, "flat", f.b)
 		b.eb.GenContainment = true
-		// The temp-dir subtree is no cgroupfs: the clone3-into-cgroup start
-		// fails (EBADF). A generation is never started and then moved by
-		// PID (readiness round 2 Task 7), so there is no retry and no second
-		// gate: the start is refused as the box's condition.
+		// The temp-dir subtree is no cgroupfs: the shim's checks refuse the
+		// placement before any fork, so the gate, asked only after a
+		// placement (amadan #272, Ruling 13), is never asked. A generation is
+		// never started and then moved by PID (readiness round 2 Task 7), so
+		// there is no retry and no gate at all: the start is refused as the
+		// box's condition.
 		parent := gatedCgroups(t, b.eb, b.rt.Host, nil)
 		var asked atomic.Int32
 		b.eb.launchHook = func(string) { asked.Add(1) }
@@ -583,15 +593,15 @@ func TestTheExecGateIsAskedAtEachCgroupStart(t *testing.T) {
 		at := f.attempt(ModeOverlap)
 		at.StagedPath, at.Digest = id.StagedPath, id.Digest
 		res := f.a.Swap(context.Background(), at, f.newest)
-		if n := asked.Load(); n != 1 {
-			t.Fatalf("the gate was asked %d times, want once: the clone3 start, and no retry", n)
+		if n := asked.Load(); n != 0 {
+			t.Fatalf("the gate was asked %d times, want never: no placement, and no retry", n)
 		}
 		if res.Outcome != SwapAbandoned || !strings.Contains(res.Reason, cgroup.ErrLimitNotApplied.Error()) || res.Executed {
 			t.Fatalf("Swap = %+v, want abandoned (limits not applied), nothing executed", res)
 		}
 		time.Sleep(100 * time.Millisecond)
 		if b.launched(t, id, mark) {
-			t.Fatal("the successor was launched after its clone3 placement failed")
+			t.Fatal("the successor was launched after its placement failed")
 		}
 		gens := b.gens()
 		b.prepGone(t, gens[0])

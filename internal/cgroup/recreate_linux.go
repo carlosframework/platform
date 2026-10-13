@@ -17,7 +17,11 @@ import (
 // Found on the dev box (arm64, kernel 6.12.105, systemd 257): once
 // cgroup.kill has been written to a cgroup, every later
 // clone3(CLONE_INTO_CGROUP) into that same cgroup is SIGKILLed at once,
-// while a cgroup made fresh at the same path is not. Generation kills
+// while a cgroup made fresh at the same path is not. The Manager's starts
+// now place through the exec-shim, a cgroup.procs write rather than a
+// clone3, but the strict claims path still clones, and a fresh cgroup is
+// also the one place a kept cgroup's limits are written again, so every
+// start still makes a killed cgroup fresh first. Generation kills
 // (KillGen, CloseRemove) remove their child and never meet it. The kills
 // that keep their cgroup are a worker's host cgroup (KillHost) and the
 // legacy sidecar's role child (KillSidecar); a strict group's own kill
@@ -115,11 +119,11 @@ func pathIdentity(path string) (id strictIdentity, ok bool, err error) {
 // the host's start lock (hostLock), so two starts of one host never both
 // remove: the first removes the killed cgroup, and the second finds the
 // fresh one, whose identity took no kill, and keeps it. The lock is held
-// only for the check and the removal, not across the start's clone3: a
+// only for the check and the removal, not across the start's placement: a
 // start's own directory is never removed by another start, because only a
 // killed identity is removed and every start checks under this lock first.
 // What it does not order is a kill landing while a start is between its
-// check and its clone3; the activator never does that (a kept cgroup is
+// check and its placement; the activator never does that (a kept cgroup is
 // killed only once its leader has exited, and nothing of that host or role
 // is started until the proof returns).
 func (m *Manager) freshen(host, dir string) error {

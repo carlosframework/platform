@@ -483,6 +483,7 @@ func TestARetainingSetupMakesEmptyLeftoversFresh(t *testing.T) {
 	}
 	removed := fakeCgroupRmdir(t, nil)
 	fakeStart(t, func(*exec.Cmd) error { return nil })
+	FakePlacementForTest(t) // a temp dir is no cgroupfs, and a role child is never moved by PID
 
 	if _, err := m.Start("worker.example.com", TierDefault, buildTrue); err != nil {
 		t.Fatal(err)

@@ -397,9 +397,10 @@ func (b *SplitBackend) StartSidecarGen(ctx context.Context, rt registry.Route, g
 // host cgroup with the instance, and the terminal stop's evidence on that
 // cgroup is the proof (errNoGenContainment, as KillGen answers).
 //
-// The role child is kept after the kill, and a clone3 into a cgroup that
-// took cgroup.kill is SIGKILLed at once (amadan #272), so the next sidecar
-// start (StartChildGated) removes it and makes it fresh first, or refuses.
+// The role child is kept after the kill, and the next sidecar start
+// (StartChildGated) removes it and makes it fresh first, or refuses: a
+// cgroup that took cgroup.kill is never spawned into again (amadan #272,
+// internal/cgroup/recreate_linux.go).
 func (b *ExecBackend) KillSidecar(ctx context.Context, rt registry.Route) error {
 	switch p := b.pathsFor(rt); p.layout {
 	case LayoutNested:
@@ -492,9 +493,10 @@ func (b *SplitBackend) GenPaths(rt registry.Route, n uint64) (Gen, bool) {
 // so a nested-looking worker is proven there too. An absent cgroup is
 // empty. No cgroup delegation at all is an unproven kill.
 //
-// The host cgroup is kept after the kill, and a clone3 into a cgroup that
-// took cgroup.kill is SIGKILLed at once (amadan #272), so the worker's next
-// start (StartGated) removes it and makes it fresh first, or refuses. That
+// The host cgroup is kept after the kill, and the worker's next start
+// (StartGated) removes it and makes it fresh first, or refuses: a cgroup
+// that took cgroup.kill is never spawned into again (amadan #272,
+// internal/cgroup/recreate_linux.go). That
 // holds with the flag off too, where only Task 15's F6 path reaches here.
 func (b *ExecBackend) KillHost(ctx context.Context, rt registry.Route) error {
 	if b.Cgroups == nil {

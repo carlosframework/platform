@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -436,7 +437,11 @@ func loadRootReadInventory(path string, inv *rootReadInventory, delta bool) erro
 			}
 			inv.Legacy[col[1]] = true
 		case "@removed":
-			if len(col) != 5 || !rootReadKeptTask(col[3]) || strings.TrimSpace(col[4]) == "" {
+			// H3 may own a removal only under a recorded census ruling (census
+			// ruling zddr3); it never becomes a kept owner for an authority,
+			// hint or diagnostic row, so rootReadKeptTask stays unchanged.
+			owned := rootReadKeptTask(col[3]) || (len(col) == 5 && col[3] == "H3" && strings.HasPrefix(col[4], "census-ruling-"))
+			if len(col) != 5 || !owned || strings.TrimSpace(col[4]) == "" {
 				return fmt.Errorf("%s:%d: removal needs owner and basis", path, i+1)
 			}
 			key = col[1] + ":" + col[2]
@@ -640,6 +645,12 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix6.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-zddr3.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census ruling zddr3 (#272): the exec shim's accepted-legacy rows and the
+	// three refreshed legacy rows add thirteen frozen declarations.
+	seal = "c748e02bfe907a009ef42eb544b1a44fe813f4f7c13e454be3980aec4fade568"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {
@@ -682,6 +693,82 @@ func TestPlan14RootReadCensusRejectsDrift(t *testing.T) {
 				t.Fatal("changed read accepted")
 			}
 		})
+	}
+}
+
+// Census ruling zddr3: H3 owns a removal only with a census-ruling basis,
+// and never owns an authority row.
+func TestPlan14RemovedH3NeedsCensusRuling(t *testing.T) {
+	for name, tc := range map[string]struct {
+		row  string
+		load bool
+	}{
+		"ruling":      {"@removed\tinternal/cgroup/cgroup.go\tManager.startIn\tH3\tcensus-ruling-zddr3: placement moved into the shim.", true},
+		"no ruling":   {"@removed\tinternal/cgroup/cgroup.go\tManager.startIn\tH3\tplacement moved into the shim.", false},
+		"inner":       {"@removed\tinternal/cgroup/cgroup.go\tManager.startIn\tH3\tsee census-ruling-zddr3", false},
+		"authority":   {"internal/cgroup/cgroup.go\tManager.startIn\tauthority\tH3\tcensus-ruling-zddr3\tfile:Open@1\t" + strings.Repeat("a", 64), false},
+		"other owner": {"@removed\tinternal/cgroup/cgroup.go\tManager.startIn\tH4\tcensus-ruling-zddr3: placement moved into the shim.", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "overlay.tsv")
+			if err := os.WriteFile(path, []byte(tc.row+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+			err := loadRootReadInventory(path, &inv, true)
+			if tc.load && err != nil {
+				t.Fatal(err)
+			}
+			if !tc.load && err == nil {
+				t.Fatal("row loaded without a census-ruling basis or kept owner")
+			}
+		})
+	}
+}
+
+// Census ruling zddr3: an H3 census-ruling removal retires a still-declared
+// unit only while the scan finds no read in it. Every other removal of a
+// still-declared unit fails as before, and a retired unit that reads again
+// is an unclassified root read that needs a fresh classification.
+func TestPlan14RetiredDeclarationNeedsNoReads(t *testing.T) {
+	e := classifiedRootRead{rootReadEntry: rootReadEntry{File: "internal/cgroup/cgroup.go", Unit: "Manager.startIn", Kinds: "file:Open@40", Digest: strings.Repeat("a", 64)}, Class: "legacy", Task: "accepted-legacy", Basis: "accepted-legacy;rev3=J1;basis=placement"}
+	key := e.File + ":" + e.Unit
+	body := strings.Repeat("b", 64)
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}, Legacy: map[string]bool{rootReadLegacyFingerprint(e): true}, Frozen: map[string]classifiedRootRead{key: e}, Removed: map[string]string{key: "H3;census-ruling-zddr3: no longer reads"}}
+	present := []string{"removed legacy declaration still present " + key}
+
+	// Still declared, no reads: retired.
+	quiet := rootReadScan{Declarations: map[string]string{key: body}}
+	if errs := checkRootReadDeclarations(quiet, inv); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if errs := compareRootReads(quiet, inv); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+
+	// (a) Still declared and still reading: the census-ruling basis does not help.
+	reading := rootReadScan{Entries: []rootReadEntry{{File: e.File, Unit: e.Unit, Kinds: "file:Open@40", Digest: body}}, Declarations: map[string]string{key: body}}
+	if errs := checkRootReadDeclarations(reading, inv); !reflect.DeepEqual(errs, present) {
+		t.Fatalf("retired unit with reads: %v", errs)
+	}
+	// Re-reading: the retired entry gives no silent pass.
+	if errs := compareRootReads(reading, inv); !reflect.DeepEqual(errs, []string{"unclassified root read " + key + " file:Open@40"}) {
+		t.Fatalf("retired unit reading again: %v", errs)
+	}
+
+	// (b) Any removal that is not H3 with a census-ruling basis fails as before.
+	for _, removal := range []string{"C; removed obsolete delegate after reviewed root authority conversion", "E4;census-ruling-zddr3: no longer reads", "H3;no longer reads", "H3; census-ruling-zddr3: no longer reads"} {
+		inv.Removed[key] = removal
+		if errs := checkRootReadDeclarations(quiet, inv); !reflect.DeepEqual(errs, present) {
+			t.Fatalf("%q retired a still-declared unit: %v", removal, errs)
+		}
+	}
+
+	// Still classified: fails even with no reads.
+	inv.Removed[key] = "H3;census-ruling-zddr3: no longer reads"
+	inv.Entries[key] = e
+	if errs := checkRootReadDeclarations(quiet, inv); !reflect.DeepEqual(errs, present) {
+		t.Fatalf("classified unit retired: %v", errs)
 	}
 }
 
@@ -744,7 +831,11 @@ func checkRootReadDeclarations(scan rootReadScan, inv rootReadInventory) []strin
 		current, classified := inv.Entries[key]
 		removal := inv.Removed[key]
 		if removal != "" {
-			if exists || classified {
+			// Census ruling zddr3: an H3 census-ruling removal may retire a
+			// unit that is still declared only when this scan finds no read in
+			// it. The basis text is never evidence; the scan is.
+			retired := exists && strings.HasPrefix(removal, "H3;census-ruling-") && !rootReadScanned(scan, key)
+			if (exists && !retired) || classified {
 				errs = append(errs, "removed legacy declaration still present "+key)
 			}
 			continue
@@ -767,4 +858,14 @@ func checkRootReadDeclarations(scan rootReadScan, inv rootReadInventory) []strin
 	}
 	sort.Strings(errs)
 	return errs
+}
+
+// rootReadScanned reports whether the scan has a read entry for the unit.
+func rootReadScanned(scan rootReadScan, key string) bool {
+	for _, e := range scan.Entries {
+		if e.File+":"+e.Unit == key {
+			return true
+		}
+	}
+	return false
 }
