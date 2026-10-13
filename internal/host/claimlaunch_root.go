@@ -18,6 +18,7 @@ import (
 	execlease "github.com/carlosframework/platform/internal/hostexec"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 // ErrClaimLaunchUnavailable refuses every launch while a root provider of
@@ -58,6 +59,7 @@ type ClaimLaunchObserved struct {
 // roster identity, its local launch journal and its own view of the kernel.
 // A request only names which reservation to run.
 type ClaimLaunchRoot struct {
+	executionState         rootstate.Store
 	ValidateExecutable     func(host, path, digest string) error
 	Local                  hostbox.LocalAuthority
 	Clock                  execlease.Clock

@@ -127,7 +127,7 @@ func TestRelocationRestartDischargeSurvivesAFailedClaimRead(t *testing.T) {
 			stops++
 			return StopResult{}, errors.New("a serving-shaped stop")
 		}}
-	p := &productionClaimLocal{assembly: a, slots: map[string]*claimParticipation{}}
+	p := &productionClaimLocal{legacyParticipation: true, assembly: a, slots: map[string]*claimParticipation{}}
 	// The restart: clearUntracked hands cleanup the current serving
 	// observation and the persisted .hostexec binding.
 	binding := execlease.Binding{Box: box, Enrollment: "enr", Host: host, Incarnation: inc, Op: "rel-1", BootID: "boot-0"}

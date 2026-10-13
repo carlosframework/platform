@@ -13,6 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	execlease "github.com/carlosframework/platform/internal/hostexec"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/instancectl"
 )
@@ -133,6 +134,14 @@ type launchFixture struct {
 func newLaunchFixture(t *testing.T, op hostclaim.Op) *launchFixture {
 	t.Helper()
 	host := "shop.example"
+	boot, err := execlease.BootID()
+	if err != nil {
+		t.Skip("root launch requires Linux")
+	}
+	start, err := claimConstructionProcessStart()
+	if err != nil {
+		t.Fatal(err)
+	}
 	data := t.TempDir()
 	if err := os.Mkdir(filepath.Join(data, "hostguard"), 0o770); err != nil {
 		t.Fatal(err)
@@ -151,15 +160,15 @@ func newLaunchFixture(t *testing.T, op hostclaim.Op) *launchFixture {
 	previousAgentRoot := claimContainmentAgentRoot
 	claimContainmentAgentRoot = func(context.Context) (string, error) { return "/sys/fs/cgroup/system.slice/carlos-edge.service", nil }
 	t.Cleanup(func() { claimContainmentAgentRoot = previousAgentRoot })
-	target := hostguard.FenceTarget{Region: "eu", Host: host, Incarnation: "inc-1", Stamp: 11, Session: 13, Op: op.ID, Phase: op.Phase, Box: "box-1", Enrollment: "enrollment-1", BootID: "boot-1", ControllerID: "controller-1", ClaimETag: "etag-1", DirectoryRevision: "7"}
-	if err = journal.Prelaunch(t.Context(), hostbox.LaunchInventory{ControllerPID: 42, ProcessStart: "start-42", Target: target, Groups: []hostbox.LaunchGroup{{RelativePath: filepath.Join("system.slice/carlos-edge.service", cgroup.ExecName(claimContainmentName(target))), Device: 1, Inode: 9}}, NoState: true}); err != nil {
+	target := hostguard.FenceTarget{Region: "eu", Host: host, Incarnation: "inc-1", Stamp: 11, Session: 13, Op: op.ID, Phase: op.Phase, Box: "box-1", Enrollment: "enrollment-1", BootID: boot, ControllerID: "controller-1", ClaimETag: "etag-1", DirectoryRevision: "7"}
+	if err = journal.Prelaunch(t.Context(), hostbox.LaunchInventory{ControllerPID: os.Getpid(), ProcessStart: start, Target: target, Groups: []hostbox.LaunchGroup{{RelativePath: filepath.Join("system.slice/carlos-edge.service", cgroup.ExecName(claimContainmentName(target))), Device: 1, Inode: 9}}, NoState: true}); err != nil {
 		t.Fatal(err)
 	}
 	actor := &hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7, Region: "eu", Eligible: true}
 	exe := hostbox.LaunchFile{Device: 5, Inode: 6}
 	units := &launchUnits{started: instancectl.ClaimUnitStarted{Unit: instancectl.UnitName(instancectl.RoleRun, host), InvocationID: "unit-inv-1", ControlGroup: instancectl.ClaimUnitControlGroup(host), MainPID: 4242}}
 	kernel := &launchKernel{path: "/opt/carlos/versions/v1/app", want: exe, observed: ClaimLaunchObserved{ProcessStart: "ps-4242", TenantPID: 4243, TenantStart: "ps-4243", Group: hostbox.LaunchFile{Device: 3, Inode: 4}, Executable: exe}}
-	peer := StopPeer{UID: 1001, PID: 42, ProcessStart: "start-42", BootID: "boot-1", ControllerID: "controller-1"}
+	peer := StopPeer{UID: 1001, PID: os.Getpid(), ProcessStart: start, BootID: boot, ControllerID: "controller-1"}
 	root := &ClaimLaunchRoot{ValidateExecutable: func(string, string, string) error { return nil }, Guard: guard, Journal: journal, Units: units, Kernel: kernel, Actor: func(context.Context) (hostbox.Actor, error) { return *actor, nil }}
 	reservation := hostbox.LaunchReservation{ID: "attempt-1:main", Role: "main", InvocationID: "inv-1", Inputs: "inputs-1", Target: target, Group: hostbox.LaunchGroup{RelativePath: instancectl.ClaimUnitControlGroup(host)}, Executable: exe}
 	req := hostbox.RoleLaunchRequest{V: hostbox.RoleLaunchV, Op: hostbox.RoleLaunchStart, Reservation: &reservation, Executable: kernel.path, MemoryMax: cgroup.TierDefault.MemoryMax}

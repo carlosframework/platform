@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 // Task 7b: the root-side held release under the host claim (moves after
@@ -113,6 +114,7 @@ func newHRFixture(t *testing.T) *hrFixture {
 	}
 	f.journal(t, p1ID, hrRendered)
 	f.root = &movesHeldReleaseRoot{
+		OpenRelease:  func() (rootstate.Store, error) { return &plan14ReleaseStore{}, nil },
 		Authenticate: nil,
 		Actor: func(context.Context) (hostbox.Actor, error) {
 			return hostbox.Actor{Box: "uk-box", Region: "uk", Eligible: true}, nil
@@ -509,7 +511,7 @@ func TestHeldReleaseRootReplayAndCrashRecovery(t *testing.T) {
 		if again.Outcome != first.Outcome || !again.Replayed {
 			t.Fatalf("replay = %+v, first = %+v", again, first)
 		}
-		if f.sel.count() != 1 || f.claimReads != reads {
+		if f.sel.count() != 2 || f.claimReads <= reads {
 			t.Fatalf("a replay selected %d time(s) and read the claim %d more time(s)", f.sel.count(), f.claimReads-reads)
 		}
 	})
@@ -604,7 +606,7 @@ func TestHeldReleaseRootReplayAndCrashRecovery(t *testing.T) {
 			t.Fatalf("once the receipt persists: %+v %v", resp, err)
 		}
 		again, err := f.root.Serve(ctx, hrPeer, q)
-		if err != nil || !again.Replayed || f.sel.count() != 3 {
+		if err != nil || !again.Replayed || f.sel.count() != 4 {
 			t.Fatalf("the replay: %+v %v, selections %d", again, err, f.sel.count())
 		}
 		if v, _ := release.LiveVersion(f.opt, p1Host); v != "v7" {

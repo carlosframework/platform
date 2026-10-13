@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"github.com/carlosframework/platform/internal/park"
-	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -110,23 +109,13 @@ func (h *ClaimLaunchRoot) authorize(ctx context.Context, peer StopPeer, q hostbo
 	if err := h.Local.Check(ctx, actor, c, selection); err != nil {
 		return err
 	}
-	// Serving has no execution lease; a leftover operation state denies it.
-	state, localErr := execlease.InspectLocal(h.Guard.DataDir, t.Host)
-	if c.Op.Kind == hostclaim.KindServing {
-		if !errors.Is(localErr, os.ErrNotExist) {
-			return errors.Join(execlease.ErrLost, localErr)
-		}
-	} else {
-		if localErr != nil {
-			return localErr
-		}
-		// The operation lease has its own controller ID. Match its process to
-		// the authenticated agent, and its binding to the current claim/boot.
-		if state.Host != t.Host || state.Op != c.Op.ID || state.Incarnation != t.Incarnation || state.Box != t.Box || state.Enrollment != t.Enrollment || state.BootID != peer.BootID || state.Process.PID != peer.PID || state.Process.Start != peer.ProcessStart || state.Process.KernelBootID != peer.BootID {
+	state, err := h.readExecution(ctx, c)
+	if err != nil {
+		return err
+	}
+	if c.Op.Kind != hostclaim.KindServing {
+		if state.Authority.Box != t.Box || state.Authority.Enrollment != t.Enrollment || state.Peer.KernelBootID != peer.BootID || state.Peer.PID != peer.PID || state.Peer.Start != peer.ProcessStart {
 			return execlease.ErrLost
-		}
-		if err := execlease.CheckLocal(h.Guard.DataDir, state.Binding, h.Clock, h.ExecLockDir); err != nil {
-			return err
 		}
 	}
 	now, boot, err := h.Clock.Now()

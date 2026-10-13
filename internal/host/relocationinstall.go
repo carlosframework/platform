@@ -156,6 +156,23 @@ func (a ClaimAssembly) relocationActivateAt(cfg RelocationAssemblyConfig, phases
 			}
 			return relocationInstallLocal(ctx, src, c, hostguard.Captured{Incarnation: c.Holder.Incarnation, Stamp: c.Holder.Stamp})
 		}}
+		if a.Reconcile != nil && a.Reconcile.Inventory.Remote() {
+			if err := authority(o.Claim); err != nil {
+				return hostguard.Captured{}, err
+			}
+			rec, err := relocationRecord(ctx, cfg.DataDir, a.Claims, o)
+			if err != nil {
+				return hostguard.Captured{}, err
+			}
+			_, etag, err := a.Claims.Get(ctx, rec.Key)
+			if err != nil {
+				return hostguard.Captured{}, err
+			}
+			selected := hostbox.RecordSelection{Host: o.Host, Key: rec.Key, ETag: etag, Incarnation: o.Claim.Holder.Incarnation, Family: rec.Family, Layout: "nested"}
+			if err = a.Reconcile.PrepareInstallation(ctx, selected, hostguard.Captured{Incarnation: o.Claim.Holder.Incarnation, Stamp: o.Claim.Holder.Stamp}); err != nil {
+				return hostguard.Captured{}, err
+			}
+		}
 		if err := guard.Activate(ctx, o.Host, src.Box, nil); err != nil {
 			return hostguard.Captured{}, err
 		}
@@ -574,9 +591,7 @@ func (a ClaimAssembly) relocationInstall(cfg RelocationAssemblyConfig) func(cont
 			return hostclaim.LocalInstall{}, err
 		}
 		journal := relocationInstallJournal{V: 1, Host: o.Host, Op: c.Op.ID, Box: box, Enrollment: local.Actor.Enrollment, InstallStamp: stamp, Prepared: p, Steps: map[string]string{relocationStepFilesManifest: string(bindingRaw)}}
-		if err := work.With(ctx, hostwrite.Identity{}, func() error {
-			return a.Reconcile.MintHeld(ctx, rec, captured, "relocating", c.Op.ID)
-		}); err != nil {
+		if err := a.Reconcile.MintHeldUnder(ctx, rec, captured, "relocating", c.Op.ID, work); err != nil {
 			return hostclaim.LocalInstall{}, err
 		}
 		journal.Steps["row"] = c.Op.ID
@@ -747,7 +762,7 @@ func (a ClaimAssembly) relocationInstall(cfg RelocationAssemblyConfig) func(cont
 		if err != nil {
 			return hostclaim.LocalInstall{}, err
 		}
-		proof := release.NewProofGate(release.ProofPolicyPath, cfg.DataDir)
+		proof := release.NewRootProofGate(release.ProofPolicyPath, cfg.DataDir)
 		lock := func(fn func() error) error { return withHeldStageLock(cfg.DataDir, o.Host, fn) }
 		err = verifyLive(ctx, a.Claims, cfg.OptDir, held, version, proof, lock)
 		if errors.Is(err, release.ErrHeldNotLive) {

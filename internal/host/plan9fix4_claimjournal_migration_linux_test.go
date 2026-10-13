@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 type fix4Owners struct{ ClaimOwnerBindings }
@@ -84,6 +85,10 @@ func fix4JournalFixture(t *testing.T) (release.Store, ClaimRuntimeResources, fix
 		t.Fatal(err)
 	}
 	journalPath := filepath.Join(t.TempDir(), "journals.db")
+	authorityDir := t.TempDir()
+	originalAuthority := openClaimRootAuthority
+	t.Cleanup(func() { openClaimRootAuthority = originalAuthority })
+	openClaimRootAuthority = func() (rootstate.Store, error) { return &rollbackDisk{dir: authorityDir}, nil }
 	original := openClaimRootJournal
 	t.Cleanup(func() { openClaimRootJournal = original })
 	openClaimRootJournal = func() (*hostbox.LaunchJournal, error) { return hostbox.OpenLaunchJournal(journalPath) }

@@ -25,6 +25,7 @@ type ColdSuccessor struct {
 	Stamp, Session                                                                     uint64
 }
 type ColdHandover struct {
+	checkpoint    func(string)
 	afterIntent   func() error
 	afterPark     func() error
 	Guard         hostguard.Guard
@@ -175,6 +176,9 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 	if err := ValidateAgentInventory(j.Inventory, &j.Before.Route, h.Roots["data"]); err != nil {
 		return err
 	}
+	if j.Phase == "prepared" {
+		h.atCheckpoint("intent")
+	}
 	if h.afterIntent != nil && j.Phase == "prepared" {
 		if err := h.afterIntent(); err != nil {
 			return err
@@ -268,6 +272,7 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 	if j.Phase == "complete" {
 		return h.Guard.CompleteColdHandover(ctx, j.Barrier, true, check, func() error { return nil })
 	}
+	h.atCheckpoint("parked")
 	if h.afterPark != nil {
 		if err := h.afterPark(); err != nil {
 			return err
@@ -322,15 +327,22 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 		if err = h.Inventory.WriteStopInventory(ctx, successor); err != nil {
 			return err
 		}
+		h.atCheckpoint("inventory-intent")
 		if err = h.Registry.RestoreClaimRows(ctx, j.ID, j.ID+"-old", j.Before, j.After); err != nil {
 			return err
 		}
+		h.atCheckpoint("rows")
 		successor.Entries[0].Materialization = "materialized"
 		if err = h.Inventory.WriteStopInventory(ctx, successor); err != nil {
 			return err
 		}
+		h.atCheckpoint("inventory-materialized")
 		j.Phase = "complete"
-		return writeColdJournal(path, j)
+		if err := writeColdJournal(path, j); err != nil {
+			return err
+		}
+		h.atCheckpoint("complete-journal")
+		return nil
 	})
 }
 
@@ -614,8 +626,17 @@ func (h ColdHandover) Recover(ctx context.Context) error {
 			}
 		}
 		if err = h.Run(ctx, j.Prior, j.Successor); err != nil {
+			if h.Guard.Root != nil && h.Guard.AbandonColdHandover(ctx, j.Barrier) == nil {
+				continue
+			}
 			return err
 		}
 	}
 	return nil
+}
+
+func (h ColdHandover) atCheckpoint(point string) {
+	if h.checkpoint != nil {
+		h.checkpoint(point)
+	}
 }

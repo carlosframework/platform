@@ -16,7 +16,7 @@ func TestFloorRefusalKeepsRecoveryJournalAndExecutesNothing(t *testing.T) {
 	for _, phase := range []string{systemPhaseBackingUp, systemPhaseInstalled, systemPhaseGated} {
 		t.Run(phase, func(t *testing.T) {
 			f := newApplyFixture(t, "stable", "old-build")
-			f.a.floor = &hostfloor.Disk{Dir: t.TempDir(), Bucket: "bucket", PublicKey: f.pub}
+			f.a.floor = &hostfloor.Disk{Dir: t.TempDir(), Bucket: "bucket", PublicKey: f.pub, Participation: f.a.participation}
 			_ = os.MkdirAll(f.a.rootDir(), 0700)
 			if err := f.a.journal(systemJournal{Phase: phase, Target: "new-build", PrevBuild: "old-build", StartedAt: f.now}); err != nil {
 				t.Fatal(err)
@@ -36,7 +36,7 @@ func TestFloorRefusalKeepsRecoveryJournalAndExecutesNothing(t *testing.T) {
 
 func TestUnpublishedCompletionAndRecovery(t *testing.T) {
 	f := newApplyFixture(t, "stable", "old-build")
-	f.a.floor = &hostfloor.Disk{Dir: t.TempDir(), Bucket: "bucket", PublicKey: f.pub}
+	f.a.floor = &hostfloor.Disk{Dir: t.TempDir(), Bucket: "bucket", PublicKey: f.pub, Participation: f.a.participation}
 	raw, _ := json.Marshal(hostfloor.Policy{Schema: 1, DeploymentBucket: "bucket", Mode: "unpublished"})
 	if err := hostfloor.Durable(filepath.Join(f.a.floor.Dir, "policy.json"), raw, 0644); err != nil {
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func guardRecoveryFixture(t *testing.T) (*applyFixture, string) {
 	t.Helper()
 	f := newApplyFixture(t, "stable", "old-build")
 	a := f.a
-	a.floor = &hostfloor.Disk{Dir: t.TempDir(), Bucket: "bucket", PublicKey: f.pub}
+	a.floor = &hostfloor.Disk{Dir: t.TempDir(), Bucket: "bucket", PublicKey: f.pub, Participation: f.a.participation}
 	a.guardOpen = os.Open // Isolate the state machine from root-owned path checks.
 	sg := release.RootSigner(f.priv)
 	floor, _ := json.Marshal(hostfloor.Floor{Min: 1, MinRelease: "v1.2.3"})

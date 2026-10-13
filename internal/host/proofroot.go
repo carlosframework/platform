@@ -36,6 +36,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/safefile"
@@ -46,10 +47,18 @@ type proofRoot struct {
 	reg        *registry.Registry
 	store      release.Store
 	bakeDir    string
+	healthyDir string
 	policyPath string
 	readKey    func(path string) (ed25519.PrivateKey, error)
 	hourly     bool // carlos-adopt.service, not -stage-only
 	logf       func(format string, a ...any)
+}
+
+func (r proofRoot) historyDir() string {
+	if r.healthyDir != "" {
+		return r.healthyDir
+	}
+	return r.bakeDir
 }
 
 // liveObservation is one look at a route's live build: the live link's
@@ -74,14 +83,12 @@ func (r proofRoot) run(ctx context.Context) {
 }
 
 // around is RunAdopt's order: record the live builds, run the pass, then
-// mint on what the pass left live. A pass error is returned without minting.
+// mint on what the pass left live, including routes unaffected by a pass error.
 func (r proofRoot) around(ctx context.Context, pass func() error) error {
 	obs := r.recordLive(ctx)
-	if err := pass(); err != nil {
-		return err
-	}
+	err := pass()
 	r.mintAndLog(ctx, obs)
-	return nil
+	return err
 }
 
 // recordLive reads the policy, observes every named-unit route's live build,
@@ -98,7 +105,7 @@ func (r proofRoot) recordLive(ctx context.Context) proofObservations {
 		return obs
 	}
 	for _, rt := range routes {
-		if !release.Adoptable(rt) || rt.Unit == "" {
+		if !release.Adoptable(rt) || rt.Unit == "" || rt.Unit == activator.UnitName(rt.Host) {
 			continue
 		}
 		obs.byHost[rt.Host] = r.observeAndRecord(rt, pol.ProveAfter())
@@ -115,9 +122,10 @@ func (r proofRoot) observeAndRecord(rt registry.Route, after time.Duration) live
 	if err != nil {
 		return o
 	}
-	if err := release.RecordHealthy(r.bakeDir, release.RouteAccount(rt), rt.App, release.HealthyBuild{
+	if err := release.RecordHealthy(r.historyDir(), b.binding.Route.Account, b.binding.Route.App, release.HealthyBuild{
 		SHA256: b.SHA256, Version: b.Version, How: "live", At: r.obs.now().UTC()}); err != nil {
 		r.logf("proof: %s: recording the healthy build: %v", rt.Host, err)
+		o.err = err
 	}
 	return o
 }
@@ -127,6 +135,14 @@ func (r proofRoot) observeAndRecord(rt registry.Route, after time.Duration) live
 // the unit is the same process (a rollback can put the link back where it
 // was and restart the unit; that process has not run for after).
 func (r proofRoot) stillLive(rt registry.Route, o liveObservation) bool {
+	if r.obs.resolve == nil {
+		return false
+	}
+	binding, err := r.obs.resolve(context.Background(), rt)
+	if err != nil || binding.Source != o.build.binding.Source {
+		return false
+	}
+	rt = binding.Route
 	target, err := os.Readlink(release.LiveLink(r.obs.optDir, rt.Host))
 	if err != nil || target != o.target {
 		return false
@@ -135,7 +151,11 @@ func (r proofRoot) stillLive(rt registry.Route, o liveObservation) bool {
 		return true
 	}
 	p, err := r.obs.sys.Show(rt.Unit)
-	return err == nil && p.ActiveState == "active" && p.InvocationID == o.build.invocation && p.MainPID == o.build.pid
+	if err != nil || p.ActiveState != "active" || p.InvocationID != o.build.invocation || p.MainPID != o.build.pid {
+		return false
+	}
+	start, err := r.obs.sys.StartTime(p.MainPID)
+	return err == nil && start == o.build.start
 }
 
 // mintAndLog is the second half: mint on a proving box, leave the
@@ -153,7 +173,7 @@ func (r proofRoot) mintAndLog(ctx context.Context, obs proofObservations) {
 	type acctApp struct{ acct, app string }
 	seen := map[acctApp]bool{}
 	for _, rt := range routes {
-		if !release.Adoptable(rt) || rt.Unit == "" {
+		if !release.Adoptable(rt) || rt.Unit == "" || rt.Unit == activator.UnitName(rt.Host) {
 			continue
 		}
 		acct := release.RouteAccount(rt)
@@ -169,7 +189,7 @@ func (r proofRoot) mintAndLog(ctx context.Context, obs proofObservations) {
 			continue
 		}
 		if perr == nil && pol.Proves(rt.App) {
-			r.mint(ctx, pol, rt, acct, o.build)
+			r.mint(ctx, pol, o.build.binding, o.build)
 		}
 	}
 	if perr != nil {
@@ -201,7 +221,7 @@ func (r proofRoot) mintAndLog(ctx context.Context, obs proofObservations) {
 		if _, err := os.Stat(r.requiredMarker(k.app)); err != nil {
 			continue
 		}
-		if n := len(release.ReadHealthy(r.bakeDir, k.acct, k.app)); n > 0 {
+		if n := len(release.ReadHealthy(r.historyDir(), k.acct, k.app)); n > 0 {
 			r.logf("proof: requirement is off for %s on this box: %s has no require entry for it (%d healthy builds on record)",
 				k.app, r.policyPath, n)
 		}
@@ -226,7 +246,8 @@ func (r proofRoot) markRequired(app string) {
 	}
 }
 
-func (r proofRoot) mint(ctx context.Context, pol *release.ProofPolicy, rt registry.Route, acct string, b liveBuild) {
+func (r proofRoot) mint(ctx context.Context, pol *release.ProofPolicy, binding proofBinding, b liveBuild) {
+	rt, acct := binding.Route, binding.Route.Account
 	refusals, err := release.ListRefusals(r.bakeDir)
 	if err != nil {
 		r.logf("proof: %s: reading refusal records: %v; not minting", rt.Host, err)

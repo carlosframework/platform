@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -50,7 +51,8 @@ func (f *fakeUnits) ResetFailed(u string) error {
 	f.restarts = append(f.restarts, "reset-failed "+u)
 	return nil
 }
-func (f *fakeUnits) JournalTail(string, int) string { return f.journal }
+func (f *fakeUnits) JournalTail(string, int) string    { return f.journal }
+func (f *fakeUnits) StartTime(pid int) (string, error) { return strconv.Itoa(pid), nil }
 func (f *fakeUnits) Exe(pid int) (string, error) {
 	if err, ok := f.exeErr[pid]; ok {
 		return "", err
@@ -386,7 +388,7 @@ func TestNamedRestartBindingMismatchKeepsTheError(t *testing.T) {
 	f := &fakeUnits{shows: []unitProps{{ActiveState: "active", InvocationID: "old",
 		ExecPath: filepath.Join(opt, "live", "console.example.com")}}}
 	failing := &failingTry{fakeUnits: f}
-	err := checkedUnitRestart(failing, opt, func(string) string { return "" }, nil)(boundRoute())
+	err := agentCheckedUnitRestart(failing, opt, func(string) string { return "" }, nil)(boundRoute())
 	if err == nil || !strings.Contains(err.Error(), "try-restart failed") {
 		t.Fatalf("err = %v, want the try-restart error propagated (codex 12)", err)
 	}
@@ -399,7 +401,7 @@ func (failingTry) TryRestart(string) error { return errors.New("try-restart fail
 func TestNamedRestartShowFailsFallsBack(t *testing.T) {
 	opt := t.TempDir()
 	sys := &showFails{fakeUnits: &fakeUnits{}}
-	if err := checkedUnitRestart(sys, opt, func(string) string { return "" }, nil)(boundRoute()); err != nil {
+	if err := agentCheckedUnitRestart(sys, opt, func(string) string { return "" }, nil)(boundRoute()); err != nil {
 		t.Fatalf("err = %v, want today's behaviour (plain try-restart, its nil)", err)
 	}
 	if len(sys.restarts) != 1 || sys.restarts[0] != "try-restart console.service" {
@@ -415,7 +417,7 @@ func TestNamedRestartStoppedUnitIsNotChecked(t *testing.T) {
 	opt := t.TempDir()
 	liveTo(t, opt, "platform.example.com", "new")
 	f := &fakeUnits{shows: []unitProps{{ActiveState: "inactive", ExecPath: filepath.Join(opt, "live", "platform.example.com")}}}
-	if err := checkedUnitRestart(f, opt, func(string) string { return "" }, nil)(boundRoute()); err != nil {
+	if err := agentCheckedUnitRestart(f, opt, func(string) string { return "" }, nil)(boundRoute()); err != nil {
 		t.Fatalf("err = %v, want nil for an operator-stopped unit", err)
 	}
 }
@@ -433,7 +435,7 @@ func TestRollbackRestartResetsThenRestarts(t *testing.T) {
 		{ActiveState: "active", InvocationID: "bad"},
 		{ActiveState: "active", InvocationID: "restored", MainPID: 9},
 	}, exe: map[int]string{9: filepath.Join(opt, "versions", "old", "console")}}
-	rb := rollbackUnitRestart(reg, f, opt, func(string) string { return "" })
+	rb := agentRollbackUnitRestart(reg, f, opt, func(string) string { return "" })
 	if err := rb("platform.example.com"); err != nil {
 		t.Fatalf("rollback = %v", err)
 	}
@@ -472,7 +474,7 @@ func TestNamedRestartSettlesAHealthyForwardRestart(t *testing.T) {
 			ExecPath: filepath.Join(opt, "live", "platform.example.com")},
 		{ActiveState: "active", SubState: "running", InvocationID: "new", MainPID: 7},
 	}, exe: map[int]string{7: filepath.Join(newBuildDir(t, opt, "platform.example.com"), "console")}}
-	if err := checkedUnitRestart(f, opt, func(string) string { return "" }, nil)(rt); err != nil {
+	if err := agentCheckedUnitRestart(f, opt, func(string) string { return "" }, nil)(rt); err != nil {
 		t.Fatalf("forward restart = %v, want settled", err)
 	}
 	if strings.Join(f.restarts, ",") != "try-restart console.service" {
@@ -492,7 +494,7 @@ func TestNamedRestartStopDuringSettleIsNotJudged(t *testing.T) {
 			ExecPath: filepath.Join(opt, "live", "platform.example.com")},
 		{ActiveState: "inactive", SubState: "dead", InvocationID: "old"},
 	}}
-	if err := checkedUnitRestart(f, opt, func(string) string { return "" }, nil)(boundRoute()); err != nil {
+	if err := agentCheckedUnitRestart(f, opt, func(string) string { return "" }, nil)(boundRoute()); err != nil {
 		t.Fatalf("err = %v, want nil: a stop is not a verdict on the build", err)
 	}
 	if strings.Join(f.restarts, ",") != "try-restart console.service" {
@@ -510,7 +512,7 @@ func TestNamedRestartFailedStillFails(t *testing.T) {
 		{ActiveState: "failed", SubState: "failed", InvocationID: "new"},
 	}}
 	var nu *release.UnitNotUpError
-	if err := checkedUnitRestart(f, opt, func(string) string { return "" }, nil)(boundRoute()); !errors.As(err, &nu) {
+	if err := agentCheckedUnitRestart(f, opt, func(string) string { return "" }, nil)(boundRoute()); !errors.As(err, &nu) {
 		t.Fatalf("err = %v, want UnitNotUpError for a failed unit", err)
 	}
 }
@@ -530,7 +532,7 @@ func TestRollbackRestartStopDuringSettleIsNotJudged(t *testing.T) {
 		{ActiveState: "active", InvocationID: "bad"},
 		{ActiveState: "inactive", SubState: "dead", InvocationID: "bad"},
 	}}
-	if err := rollbackUnitRestart(reg, f, opt, func(string) string { return "" })("platform.example.com"); err != nil {
+	if err := agentRollbackUnitRestart(reg, f, opt, func(string) string { return "" })("platform.example.com"); err != nil {
 		t.Fatalf("rollback = %v, want nil for a stop during its settle", err)
 	}
 	if strings.Join(f.restarts, ",") != "reset-failed console.service,restart console.service" {

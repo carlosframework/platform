@@ -91,7 +91,7 @@ func claimLaunchFor(root ClaimRootHTTP, actor func(context.Context) (hostbox.Act
 		ExeRoot: filepath.Join(controlsock.Dir, "exe"),
 		Room:    instancectl.DiskRoom(filepath.Join(roots["data"], "instances")),
 	}
-	launch := &ClaimLaunchRoot{ValidateExecutable: claimStagedExecutable(&instancectl.Server{OptDir: roots["opt"], HostApp: instanceRegistryHostApp(nil)}), DataRoot: roots["data"], Clock: execlease.SystemClock{}, Authenticate: root.Stop.Authenticate, Guard: coordinator.Guard, Actor: actor, Journal: root.Launches, Units: units,
+	launch := &ClaimLaunchRoot{ValidateExecutable: claimStagedExecutable(&instancectl.Server{OptDir: roots["opt"], HostApp: rootInstallationHostApp(coordinator.Guard, coordinator.Evidence)}), DataRoot: roots["data"], Clock: execlease.SystemClock{}, Authenticate: root.Stop.Authenticate, Guard: coordinator.Guard, Actor: actor, Journal: root.Launches, Units: units,
 		Kernel: linuxClaimLaunchKernel{OptRoot: roots["opt"], CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc"}}
 	if regionHAEnabled(claimLaunchEnv) {
 		// Claim Plan 11 "Region HA integration and rollout": the root-owned
@@ -100,6 +100,9 @@ func claimLaunchFor(root ClaimRootHTTP, actor func(context.Context) (hostbox.Act
 		launch.Attempts = map[string]claimLaunchAttemptReader{hostclaim.KindRelocating: relocationAttemptReader{DataDir: roots["data"]}}
 	}
 	root.Stop.Coordinator.Kernel = claimUnitStopKernel{Inner: coordinator.Kernel, Journal: root.Launches, Units: units}
+	if root.executionRuntime != nil {
+		root.executionRuntime.root = &root
+	}
 	return ClaimRootWithLaunch{Root: root, Launch: launch}, nil
 }
 

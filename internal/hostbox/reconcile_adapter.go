@@ -16,6 +16,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -82,8 +83,21 @@ func (a ReconcileAdapter) Install(ctx context.Context, rec provision.ClaimRecord
 		// The hold-only path's local check is the census's own (Task 10b).
 		reconciler.CheckHeld = a.Census.CheckHeld
 	}
+	if a.Inventory.remote != nil && rec.Route.Status == "landing" {
+		if rec.DryRun {
+			return nil
+		}
+		obs, err := hostclaim.Read(ctx, a.Reconciler.Claims, rec.Host)
+		if err != nil {
+			return err
+		}
+		return a.RegisterLanding(ctx, obs)
+	}
+	if a.Inventory.remote != nil {
+		return a.installRemote(ctx, rec, selected, reconciler, write)
+	}
 	return reconciler.Install(ctx, selected, func() error {
-		captured, err := hostguard.Capture(a.Reconciler.Guard.DataDir, rec.Host)
+		captured, err := a.Reconciler.Guard.Capture(rec.Host)
 		if err != nil {
 			return err
 		}
@@ -193,6 +207,55 @@ func (a ReconcileAdapter) MintHeld(ctx context.Context, rec provision.ClaimRecor
 	}
 	selected := RecordSelection{Host: rec.Host, Key: rec.Key, Incarnation: inc, Family: rec.Family, Layout: "nested"}
 	return a.ownedRow(ctx, rec, inc, selected, captured, func(owner registry.ClaimOwnership) error {
+		row, err := a.Registry.Get(rec.Host)
+		if err != nil {
+			return err
+		}
+		if row != nil {
+			if row.ClaimOwnership != owner || row.HoldOp != op || !registry.IsHold(row.Status) {
+				return registry.ErrClaimOwnership
+			}
+			return nil
+		}
+		rt := rec.Route
+		rt.ClaimOwnership, rt.Status, rt.HoldOp = owner, status, op
+		return a.Registry.Upsert(rt)
+	})
+}
+
+func (a ReconcileAdapter) MintHeldUnder(ctx context.Context, rec provision.ClaimRecord, captured hostguard.Captured, status, op string, work hostwrite.Work) error {
+	if work == nil || a.Inventory == nil {
+		return ErrUnsupported
+	}
+	if a.Inventory.remote == nil {
+		return work.With(ctx, hostwrite.Identity{}, func() error { return a.MintHeld(ctx, rec, captured, status, op) })
+	}
+	if !registry.IsHold(status) || op == "" || a.Registry == nil || a.Reconciler.Claims == nil || a.Box == "" || a.Enrollment == "" || a.DirectoryRevision == "" || rec.Value == nil {
+		return ErrUnsupported
+	}
+	inc, err := hostclaim.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil {
+		return err
+	}
+	if captured.Incarnation != inc || rec.Family != "instance" || !provision.NestedPaths(a.Reconciler.Guard.DataDir, rec.Route) {
+		return ErrChanged
+	}
+	body, etag, err := a.Reconciler.Claims.Get(ctx, rec.Key)
+	if err != nil {
+		return err
+	}
+	current := reflect.New(reflect.TypeOf(rec.Value))
+	if err = json.Unmarshal(body, current.Interface()); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(current.Elem().Interface(), rec.Value) {
+		return ErrChanged
+	}
+	selected := RecordSelection{Host: rec.Host, Key: rec.Key, ETag: etag, Incarnation: inc, Family: rec.Family, Layout: "nested"}
+	if err := a.prepareRemoteInventory(ctx, selected, captured); err != nil {
+		return err
+	}
+	return a.registerRemote(ctx, selected, captured, work, func(owner registry.ClaimOwnership) error {
 		row, err := a.Registry.Get(rec.Host)
 		if err != nil {
 			return err

@@ -22,26 +22,36 @@ import (
 
 type claimParticipation struct {
 	Binding          execlease.Binding
-	Controller       *execlease.Controller
+	Controller       claimExecutionController
 	Ready            chan struct{}
 	Err              error
 	Config           execlease.Config
 	Captured         hostclaim.Observed
 	CleanupSucceeded bool
 }
+type claimExecutionController interface {
+	Ready(context.Context) (execlease.State, error)
+	Close(context.Context) error
+}
+
 type productionClaimLocal struct {
-	Resources    ClaimRuntimeResources
-	Identity     hostbox.IdentityProvider
-	Directory    hostactors.Directory
-	Store        release.Store
-	mu           sync.Mutex
-	slots        map[string]*claimParticipation
-	assembly     *ClaimAssembly
-	lifetime     context.Context
-	closed       bool
-	loopCancel   context.CancelFunc
-	loopDone     chan struct{}
-	stopIdentity *claimStopLocal
+	executionCall       func(context.Context, execlease.ExecutionRequest) (execlease.ExecutionResponse, error)
+	serving             map[string]execlease.ExecutionRequest
+	legacyParticipation bool // Only legacy-controller fixtures select this path.
+
+	executionRead func(context.Context, *hostclaim.Claim) (execlease.ExecutionRecord, error)
+	Resources     ClaimRuntimeResources
+	Identity      hostbox.IdentityProvider
+	Directory     hostactors.Directory
+	Store         release.Store
+	mu            sync.Mutex
+	slots         map[string]*claimParticipation
+	assembly      *ClaimAssembly
+	lifetime      context.Context
+	closed        bool
+	loopCancel    context.CancelFunc
+	loopDone      chan struct{}
+	stopIdentity  *claimStopLocal
 	// lockRoot is a test seam (region HA N12). Set, the participation's
 	// hostguard and hostexec locks live under it and its controllers skip
 	// the update-floor check (their UpdateGuardDir is empty; main's floor
@@ -97,7 +107,7 @@ func (p *productionClaimLocal) Prepare(ctx context.Context, o hostclaim.Observed
 	}
 	return p.prepareWith(ctx, actor, o)
 }
-func (p *productionClaimLocal) prepareWith(ctx context.Context, actor hostbox.Actor, o hostclaim.Observed) error {
+func (p *productionClaimLocal) prepareLegacyWith(ctx context.Context, actor hostbox.Actor, o hostclaim.Observed) error {
 	var err error
 	c := o.Claim
 	p.mu.Lock()
@@ -109,22 +119,11 @@ func (p *productionClaimLocal) prepareWith(ctx context.Context, actor hostbox.Ac
 	if closed || a == nil || lifetime == nil {
 		return hostwrite.ErrUnavailable
 	}
+	if p.Resources.Mode != "agent" {
+		return p.checkRootParticipation(ctx, actor, c)
+	}
 	if c.Op.Kind == hostclaim.KindServing || c.Free() || !slices.Contains(c.Op.Participants, actor.Box) {
-		if p.Resources.Mode != "agent" {
-			if old != nil {
-				return execlease.ErrInactive
-			}
-			_, err := execlease.InspectLocal(p.Resources.DataDir, o.Host)
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			// Root observers must not acquire CC9 locks. Only the owning agent can
-			// clear stale state while excluding its next Open across the claim read.
-			return execlease.ErrInactive
-		}
+
 		if old == nil {
 			state, err := execlease.InspectLocal(p.Resources.DataDir, o.Host)
 			if errors.Is(err, os.ErrNotExist) {
@@ -180,18 +179,6 @@ func (p *productionClaimLocal) prepareWith(ctx context.Context, actor hostbox.Ac
 		}
 		_, err = old.Controller.Ready(ctx)
 		return err
-	}
-	if p.Resources.Mode != "agent" {
-		state, err := execlease.InspectLocal(p.Resources.DataDir, o.Host)
-		if err != nil {
-			return err
-		}
-		if state.Op != c.Op.ID || state.Incarnation != c.Holder.Incarnation || state.Box != actor.Box || state.Enrollment != actor.Enrollment {
-			return execlease.ErrState
-		}
-		return a.Guard.WithLocal(ctx, o.Host, func() error {
-			return execlease.CheckLocal(p.Resources.DataDir, state.Binding, execlease.SystemClock{}, "")
-		})
 	}
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
@@ -272,7 +259,7 @@ func (p *productionClaimLocal) cleanup(ctx context.Context, o hostclaim.Observed
 	}
 	return a.Reconcile.Census.CheckLocal(ctx, o, hostbox.RecordSelection{Host: o.Host, Incarnation: o.Claim.Holder.Incarnation})
 }
-func (p *productionClaimLocal) Check(ctx context.Context, a hostbox.Actor, c *hostclaim.Claim, s hostbox.Selection) error {
+func (p *productionClaimLocal) checkLegacy(ctx context.Context, a hostbox.Actor, c *hostclaim.Claim, s hostbox.Selection) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -285,6 +272,9 @@ func (p *productionClaimLocal) Check(ctx context.Context, a hostbox.Actor, c *ho
 	p.mu.Unlock()
 	if closed {
 		return execlease.ErrLost
+	}
+	if p.Resources.Mode != "agent" {
+		return p.checkRootParticipation(ctx, a, c)
 	}
 	if c.Op.Kind == hostclaim.KindServing {
 		if slot != nil {
@@ -426,14 +416,14 @@ func (p *productionClaimLocal) participateHost(ctx context.Context, actor hostbo
 	if o.Absent || o.Claim == nil {
 		return nil
 	}
-	p.mu.Lock()
-	tracked := p.slots[host] != nil
-	p.mu.Unlock()
-	if !tracked && (o.Claim.Op.Kind == hostclaim.KindServing || !slices.Contains(o.Claim.Op.Participants, actor.Box)) {
-		// Process memory is not the inventory. A previous agent may have left
-		// active/lost state for a host that no longer selects work on this box.
-		if _, err := execlease.InspectLocal(p.Resources.DataDir, host); errors.Is(err, os.ErrNotExist) {
-			return nil
+	if p.legacyParticipation {
+		p.mu.Lock()
+		tracked := p.slots[host] != nil
+		p.mu.Unlock()
+		if !tracked && (o.Claim.Op.Kind == hostclaim.KindServing || !slices.Contains(o.Claim.Op.Participants, actor.Box)) {
+			if _, err := execlease.InspectLocal(p.Resources.DataDir, host); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 		}
 	}
 	return p.prepareWith(ctx, actor, o)

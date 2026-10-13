@@ -275,7 +275,7 @@ func TestRelocationRuntimeBuildsTheFullPassWithTheOwnersBound(t *testing.T) {
 	data := t.TempDir()
 	a := &ClaimAssembly{Claims: w.store, Guard: hostguard.Guard{DataDir: data}, RetirementAuthority: &hostops.ProductionAuthority{Store: w.store, Directory: w.directory},
 		Wake: &ClaimWakeAssembly{Inputs: ClaimOwnerDispatch{Relocation: &ClaimKindOwners{}}}}
-	local := &productionClaimLocal{assembly: a}
+	local := &productionClaimLocal{legacyParticipation: true, assembly: a}
 	env := map[string]string{"CARLOS_HOST_CLAIM": "1", "CARLOS_REGION_HA": "1", "CARLOS_HIBERNATE_BUCKET": "data-ie"}
 	getenv := func(k string) string { return env[k] }
 	pub, _, err := ed25519.GenerateKey(rand.Reader)

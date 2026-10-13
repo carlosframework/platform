@@ -191,6 +191,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -1113,7 +1114,7 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps,
 		return
 	}
 	optDir := release.OptDir()
-	restart := makeRestartRoute(reg, systemctlTryRestart, checkedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), adoptBounceFn(svc))
+	restart := makeRestartRoute(reg, systemctlTryRestart, agentCheckedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), adoptBounceFn(svc))
 	log.Printf("agent: adopt loop armed (hourly + jitter)")
 	// First pass shortly after boot (Eleven's OnBootSec=5min, compressed —
 	// the edge is already up by the time this fires), then hourly + jitter.
@@ -1165,7 +1166,7 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps,
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
 			release.RestartHibernating(restart),
 			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)),
-			release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)),
+			release.WithRollbackRestart(agentRollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)),
 			release.WithProofGate(agentProofGate()), release.WithHostWrites(writes),
 			release.WithDigestRatchet(pointerRatchet(false, optDir, dataDir(), os.Getenv)),
 			updatesPassOption(dataDir(), false)); err != nil {
@@ -2398,13 +2399,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// sweep instead of the sweep re-cycling the service every tick. The
 	// remaining fields are filled in right below.
 	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir, serialNotify: serialNotify}
-	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, checkedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), adoptBounceFn(svc)))
+	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, agentCheckedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), adoptBounceFn(svc)))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := append(fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(writes))
 	// The rollback's restart (D1): checked like the forward one, and a replace
 	// rather than a start, so a rejected build left up is cycled out.
-	opts = append(opts, release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)))
+	opts = append(opts, release.WithRollbackRestart(agentRollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)))
 	// D3: the process's one proof gate rides every pass this loop runs, and
 	// fastMembers reads its waiting list. The mint asker has its own
 	// requester, so its 2-minute asks never spend the stage budget and its
@@ -3832,7 +3833,7 @@ func unitOnly(f func(unit string) error) func(rt registry.Route) error {
 // during it, a failed settle or an unchecked fallback). The agent loops pass
 // nil: the sandboxed agent cannot hash another unit's executable, and spec
 // §4.5 has root record the healthy history.
-func checkedUnitRestart(sys unitSystem, optDir string, getenv func(string) string, settled func(rt registry.Route)) func(rt registry.Route) error {
+func agentCheckedUnitRestart(sys unitSystem, optDir string, getenv func(string) string, settled func(rt registry.Route) error) func(rt registry.Route) error {
 	return func(rt registry.Route) error {
 		before, err := sys.Show(rt.Unit)
 		if err != nil {
@@ -3871,7 +3872,7 @@ func checkedUnitRestart(sys unitSystem, optDir string, getenv func(string) strin
 			// D3 (proofobserve.go): a build that passed the settle check is a
 			// build this box has run well.
 			if settled != nil {
-				settled(rt)
+				err = settled(rt)
 			}
 		}
 		return err
@@ -3882,7 +3883,7 @@ func checkedUnitRestart(sys unitSystem, optDir string, getenv func(string) strin
 // the live link already names the restored build; replace whatever is
 // running (a deadline failure can leave the rejected build up) and check
 // the restored build comes up too.
-func rollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir string, getenv func(string) string) func(host string) error {
+func agentRollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir string, getenv func(string) string) func(host string) error {
 	return func(host string) error {
 		rt, err := reg.Get(host)
 		if err != nil || rt == nil || rt.Unit == "" {
@@ -3958,10 +3959,6 @@ func systemctlStartUnit(unit string) error {
 // settled is checkedUnitRestart's hook for a named unit whose settle check
 // passed (D3: recordSettled, which adds the build to the healthy history);
 // nil records nothing.
-func rootRestartRoute(reg *registry.Registry, optDir string, settled func(rt registry.Route)) func(host string) error {
-	return makeRestartRoute(reg, systemctlTryRestart, checkedUnitRestart(systemdUnits{}, optDir, os.Getenv, settled), nil)
-}
-
 // bounceFn adapts an activator to makeRestartRoute's bounce parameter,
 // nil-safe: a box with no activator armed gets a nil callback, which
 // makeRestartRoute reads as "nothing running to cycle" rather than falling
@@ -4194,6 +4191,15 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 // runAdoptWithEnsureSystemUnits keeps the root-only unit effect injectable;
 // the rest of adopt startup, including its fatal registry diagnostics, is real.
 func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensureUnits func()) {
+	err := withClaimRootRelease(context.Background(), hostwrite.Enabled(os.Getenv), func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) }, func() error {
+		return runAdoptUnderRootRelease(args, buildClaims, ensureUnits)
+	})
+	if err != nil {
+		log.Fatalf("adopt: %v", err)
+	}
+}
+
+func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUnits func()) error {
 	reapStagingWrites(release.OptDir(), dataDir(), "/etc", log.Printf)
 	if os.Geteuid() == 0 {
 		if err := repairOffcloudCredentials("/etc/carlos/credentials"); err != nil {
@@ -4284,6 +4290,10 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 	// the hour, or within seconds of a SetHold (its caller touches
 	// stage-requested). Here, before the fatal gates below, so a pass that
 	// dies later still judged. Never fatal; one stat on a box with no floor.
+	restartChecks := productionRootRestartChecks(systemdUnits{}, release.OptDir())
+	if err := recoverRootRestarts(claimCtx, systemdUnits{}, release.OptDir(), os.Getenv, restartChecks, claims.Writes); err != nil {
+		log.Printf("adopt: %v", err)
+	}
 	if err := rootJudgePrev(reg); err != nil {
 		log.Printf("adopt: moves protocol floor: %v", err)
 	}
@@ -4329,8 +4339,10 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 	// settled: D1's settle passing records the build in the healthy history
 	// (D3, proofobserve.go). Root is the process that can hash the unit's
 	// executable.
-	restart := rootRestartRoute(reg, release.OptDir(),
-		recordSettled(systemdUnits{}, procExePath, release.OptDir(), dataDir(), time.Now))
+	observer := productionProofObserver(release.OptDir())
+	observer.resolve = restartChecks.resolve
+	settled := observer.recordSettled(release.RootHealthyDir)
+	restart := rootRestartRouteWith(reg, systemdUnits{}, release.OptDir(), os.Getenv, settled, restartChecks)
 	// The restart-request half, and the ONE place it dispatches from —
 	// including for exec-backed routes, whose children belong to the agent:
 	// rootRestartRoute's try-restart arm reaches a carlos-app@ unit, and an
@@ -4347,7 +4359,7 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 			log.Fatalf("adopt: list routes: %v", err)
 		}
 		restartPass(ctx, routes, store, restartMarksPath(dataDir()), restart)
-		return
+		return nil
 	}
 	// Parsed here, before config sync, exactly as the full pass always has
 	// (a box with an unusable release key must die before it converges
@@ -4381,7 +4393,7 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 		// reason: a config write is not a restart request, and running the
 		// comparison here would only move it earlier by minutes at the cost of
 		// firing on a trigger that has nothing to do with it.
-		return
+		return nil
 	}
 
 	// The restart-request half again (issue #113), here as the FLOOR under
@@ -4454,15 +4466,18 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 	// no-ops on the stopped unit, exits 0, and stamps a build that has never
 	// run). -stage-only keeps it for the same reason it keeps the converge:
 	// a relayed stage is exactly the request that performs such a restart.
-	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir()),
-		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(claims.Writes),
+	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir()), release.WithRestartAttemptSettled(restartChecks.finish),
+		release.WithRunningVersion(restartChecks.runningVersion),
+		release.WithSelectedRestarts(
+			rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, settled, restartChecks, false),
+			rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, nil, restartChecks, true)),
+		release.WithStartUnit(rootStartRoute(reg, release.OptDir(), restartChecks)), release.WithHostWrites(claims.Writes),
 		release.WithDigestRatchet(pointerRatchet(true, release.OptDir(), dataDir(), os.Getenv)),
-		release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv)),
+		release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, restartChecks)),
 		// D3's gate: a fresh gate per root pass, so the policy file is read
-		// at the start of this pass (BeginPass) like every other. Its bake
-		// directory is BakeDir's above: the healthy history it reads is the
-		// one this pass and recordSettled write.
-		release.WithProofGate(release.NewProofGate(release.ProofPolicyPath, dataDir())),
+		// at the start of this pass (BeginPass) like every other. Healthy
+		// history is root-owned; diagnostic refusals still use BakeDir.
+		release.WithProofGate(release.NewRootProofGate(release.ProofPolicyPath, dataDir())),
 		// Settings spec §4.3: root alone resolves install requests and
 		// writes /opt/carlos/consumed/<host>, before it stages.
 		updatesPassOption(dataDir(), true)}
@@ -4476,19 +4491,21 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 	// proving box and, on the hourly pass, say when a requirement is off;
 	// a route the pass changed is looked at again first.
 	pr := proofRoot{
-		obs:        productionProofObserver(release.OptDir()),
+		obs:        observer,
 		reg:        reg,
 		store:      store,
 		bakeDir:    dataDir(),
+		healthyDir: release.RootHealthyDir,
 		policyPath: release.ProofPolicyPath,
 		readKey:    readProvingKey,
 		hourly:     !*stageOnly,
 		logf:       log.Printf,
 	}
-	if err := pr.around(ctx, func() error {
+	passErr := pr.around(ctx, func() error {
 		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, passOpts...)
-	}); err != nil {
-		log.Fatalf("adopt: %v", err)
+	})
+	if passErr != nil {
+		log.Printf("adopt: %v", passErr)
 	}
 
 	// A move's held stage (moves design §7.3, T7): the sandboxed agent
@@ -4509,4 +4526,5 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 		adviseBackingMismatches(routes)
 		adviseHostRoleGateMissing(routes, lookupUID, nftGateUIDs)
 	}
+	return passErr
 }

@@ -53,7 +53,7 @@ func TestFloorPairAndPermanentArming(t *testing.T) {
 func TestPendingAndLostControllersBlockUpdate(t *testing.T) {
 	for _, state := range []string{"pending", "active", "lost", "broken"} {
 		t.Run(state, func(t *testing.T) {
-			d := Disk{Dir: t.TempDir()}
+			d := Disk{Dir: t.TempDir(), Participation: floorParticipationFixture(t)}
 			data := t.TempDir()
 			_ = os.Mkdir(filepath.Join(data, ".hostexec"), 0700)
 			_ = os.WriteFile(filepath.Join(data, ".hostexec", "host.json"), []byte(state), 0600)
@@ -65,7 +65,7 @@ func TestPendingAndLostControllersBlockUpdate(t *testing.T) {
 			}
 		})
 	}
-	d := Disk{Dir: t.TempDir()}
+	d := Disk{Dir: t.TempDir(), Participation: floorParticipationFixture(t)}
 	data := t.TempDir()
 	_ = os.Mkdir(filepath.Join(data, ".hostexec"), 0700)
 	if err := d.Begin("update", data); err != nil {

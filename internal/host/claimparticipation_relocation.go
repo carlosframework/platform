@@ -83,6 +83,9 @@ func (p *productionClaimLocal) dischargeCompletedAs(ctx context.Context, actor h
 	if slot != nil {
 		return execlease.ErrInactive
 	}
+	if !p.legacyParticipation {
+		return nil
+	}
 	if _, err := execlease.InspectLocal(p.Resources.DataDir, o.Host); !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(execlease.ErrInactive, err)
 	}

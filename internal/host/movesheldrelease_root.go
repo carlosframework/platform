@@ -25,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/regionname"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 	"github.com/carlosframework/platform/internal/safefile"
 )
 
@@ -40,6 +41,7 @@ const heldReleaseReceiptDir = "/var/lib/carlos-claims/held-release"
 // the anchored path, and its own held-release selection. A request only
 // names what the agent expects them to say.
 type movesHeldReleaseRoot struct {
+	OpenRelease func() (rootstate.Store, error)
 	// Authenticate is root's peer authentication (the edge unit's main
 	// process), the claim root's own.
 	Authenticate func(context.Context, net.Conn) (StopPeer, error)
@@ -100,7 +102,7 @@ func (h *movesHeldReleaseRoot) admit(host string) (func(), error) {
 }
 
 func (h *movesHeldReleaseRoot) complete() bool {
-	return h != nil && h.Actor != nil && h.Store != nil && h.Claims != nil && h.Records != nil && h.Route != nil && h.Works != nil && h.Selected != nil &&
+	return h != nil && h.OpenRelease != nil && h.Actor != nil && h.Store != nil && h.Claims != nil && h.Records != nil && h.Route != nil && h.Works != nil && h.Selected != nil &&
 		len(h.Pub) == ed25519.PublicKeySize && h.Ratchet != nil && h.Proof != nil && filepath.IsAbs(h.OptDir) && filepath.IsAbs(h.DataDir) && filepath.IsAbs(h.ReceiptDir)
 }
 
@@ -197,10 +199,17 @@ func (h *movesHeldReleaseRoot) Serve(ctx context.Context, peer StopPeer, q heldR
 	if !regionname.SameRegion(actor.HomeRegion, q.Region, regionname.PlacementRegion(actor.Region)) {
 		return heldReleaseResponse{}, staleHeldStage("it names region %q and this box is in %q", q.Region, actor.Region)
 	}
-	if q.Action == heldReleaseStage {
-		return h.stageRelease(ctx, actor, q)
-	}
-	return h.publishRelease(ctx, actor, q)
+	var out heldReleaseResponse
+	err = withClaimRootRelease(ctx, true, h.OpenRelease, func() error {
+		var err error
+		if q.Action == heldReleaseStage {
+			out, err = h.stageRelease(ctx, actor, q)
+		} else {
+			out, err = h.publishRelease(ctx, actor, q)
+		}
+		return err
+	})
+	return out, err
 }
 
 // heldReleaseAuthority is root's own read of what a request names.
@@ -268,6 +277,10 @@ func (h *movesHeldReleaseRoot) authority(ctx context.Context, actor hostbox.Acto
 	if rec == nil || rec.Host != q.Host || rec.Account != q.Account || rec.App != q.App || rec.Move == nil || rec.Move.ID != q.MoveID || rec.Move.Incarnation != hd.Incarnation {
 		return heldReleaseAuthority{}, staleHeldStage("the record is not this move")
 	}
+	inc, err := hostclaim.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil || inc != hd.Incarnation || hd.Key != provision.RecordKey(rec.Account, rec.App, rec.Host) {
+		return heldReleaseAuthority{}, hostbox.ErrChanged
+	}
 	if c.Op.Kind == hostclaim.KindRestoring {
 		if rb := rec.Move.Rollback; rec.Move.State != provision.MoveRollingBack || rb == nil || rb.ID != hold {
 			return heldReleaseAuthority{}, staleHeldStage("the record is not this rollback")
@@ -331,7 +344,10 @@ func (h *movesHeldReleaseRoot) stageRelease(ctx context.Context, actor hostbox.A
 	if stage == nil {
 		stage = release.StageHeldVerified
 	}
-	if _, err := stage(ctx, h.Store, h.Pub, h.Ratchet(), h.OptDir, heldReleaseRoute(q), q.Version, h.Proof()); err != nil {
+	if err := withHeldStageLock(h.DataDir, q.Host, func() error {
+		_, err := stage(ctx, h.Store, h.Pub, h.Ratchet(), h.OptDir, heldReleaseRoute(q), q.Version, h.Proof())
+		return err
+	}); err != nil {
 		return heldReleaseResponse{}, err
 	}
 	log.Printf("moves: %q: held release %q staged for %q (no publication)", q.Host, q.Version, q.MoveID)
@@ -405,22 +421,7 @@ func publishVersion(c *hostclaim.Claim, m *provision.MoveState, box string) (str
 	return "", staleHeldStage("a %s op publishes nothing", c.Op.Kind)
 }
 
-// publishRelease is a publication under the claim. In order: a receipt for
-// exactly this request (session, render hash and identity) answers it
-// again, with no read and no effect; the claim, record and row are re-read
-// and must be the request's; the version must be the one publishVersion
-// grants; the render hash journalled at configured must be present (else
-// errHeldReleaseNotYet, at once, holding nothing) and equal the request's;
-// then root selects held-release itself, requires the selection's tuple to
-// be the request's, and runs release.MaterializeHeldUnder inside it with
-// the held-stage lock (bind, swap, re-hash and rollback, the lock a leaf
-// inside Work.With, which re-checks the claim under the hostguard right
-// before the swap). The receipt is written last, and the answer is
-// published only once it has persisted (errHeldReleaseReceipt otherwise).
 func (h *movesHeldReleaseRoot) publishRelease(ctx context.Context, actor hostbox.Actor, q heldReleaseRequest) (heldReleaseResponse, error) {
-	if h.replayed(q) {
-		return heldReleaseResponse{Schema: heldReleaseSchema, RequestID: q.RequestID, Outcome: heldReleaseOutcomePublished, Replayed: true}, nil
-	}
 	a, err := h.authority(ctx, actor, q)
 	if err != nil {
 		return heldReleaseResponse{}, err
@@ -435,18 +436,22 @@ func (h *movesHeldReleaseRoot) publishRelease(ctx context.Context, actor hostbox
 	if a.row == nil {
 		return heldReleaseResponse{}, staleHeldStage("the host has no held row")
 	}
-	read := h.renderHash
-	if read == nil {
-		read = readHeldRenderHash
-	}
-	rendered, err := read(h.DataDir, q.Host, q.HoldOp)
-	switch {
-	case errors.Is(err, os.ErrNotExist) || (err == nil && rendered == ""):
-		return heldReleaseResponse{}, errHeldReleaseNotYet
-	case err != nil:
-		return heldReleaseResponse{}, err
-	case rendered != q.RenderHash:
-		return heldReleaseResponse{}, staleHeldStage("the journalled render is %s", rendered)
+	replayHint := h.replayed(q)
+	if !replayHint {
+		read := h.renderHash
+		if read == nil {
+			read = readHeldRenderHash
+		}
+		rendered, err := read(h.DataDir, q.Host, q.HoldOp)
+		switch {
+		case errors.Is(err, os.ErrNotExist) || (err == nil && rendered == ""):
+			return heldReleaseResponse{}, errHeldReleaseNotYet
+		case err != nil:
+			return heldReleaseResponse{}, err
+		case rendered != q.RenderHash:
+			return heldReleaseResponse{}, staleHeldStage("the journalled render is %s", rendered)
+		}
+
 	}
 	work, err := h.Works(ctx, actor, q.Host, movesActionHeldRelease)
 	if err != nil {
@@ -460,29 +465,73 @@ func (h *movesHeldReleaseRoot) publishRelease(ctx context.Context, actor hostbox
 		sel.Session != q.Session || sel.Generation != q.Generation || sel.Kind != q.Kind || sel.Op != q.MoveID || sel.Phase != q.Phase {
 		return heldReleaseResponse{}, hostbox.ErrChanged
 	}
+	checked := heldReleaseCheckedWork{Work: work, check: func() error {
+		fresh, err := h.authority(ctx, actor, q)
+		if err != nil {
+			return err
+		}
+		version, err := publishVersion(fresh.claim, fresh.rec.Move, actor.Box)
+		if err != nil {
+			return err
+		}
+		if version != q.Version || fresh.row == nil {
+			return hostbox.ErrChanged
+		}
+		return nil
+	}}
+	if replayHint {
+		if err := checked.With(ctx, hostwrite.Identity{Release: q.Version}, func() error {
+			if !h.replayed(q) {
+				return hostbox.ErrChanged
+			}
+			return nil
+		}); err != nil {
+			return heldReleaseResponse{}, err
+		}
+		return heldReleaseResponse{Schema: heldReleaseSchema, RequestID: q.RequestID, Outcome: heldReleaseOutcomePublished, Replayed: true}, nil
+	}
+	checked.after = func() error {
+		if h.afterPublish != nil {
+			if err := h.afterPublish(q.Host); err != nil {
+				return err
+			}
+		}
+		if err := h.writeReceipt(q); err != nil {
+			return fmt.Errorf("%w: %v", errHeldReleaseReceipt, err)
+		}
+		return nil
+	}
 	materialize := h.materialize
 	if materialize == nil {
 		materialize = release.MaterializeHeldUnder
 	}
 	lock := func(publish func() error) error { return withHeldStageLock(h.DataDir, q.Host, publish) }
-	if _, err := materialize(ctx, h.Store, h.Pub, h.Ratchet(), h.OptDir, heldReleaseRoute(q), q.Version, h.Proof(), work, lock); err != nil {
+	if _, err := materialize(ctx, h.Store, h.Pub, h.Ratchet(), h.OptDir, heldReleaseRoute(q), q.Version, h.Proof(), checked, lock); err != nil {
 		return heldReleaseResponse{}, err
-	}
-	if h.afterPublish != nil {
-		if err := h.afterPublish(q.Host); err != nil {
-			return heldReleaseResponse{}, err
-		}
-	}
-	if err := h.writeReceipt(q); err != nil {
-		// Never answered as published without the receipt a replay is
-		// answered from (fix round 1, item 1). The agent asks again; with
-		// no receipt the retry runs this whole path, so it is held to the
-		// same render journal and the same selection checks and publishes
-		// the same release, and it errs again until a receipt persists.
-		return heldReleaseResponse{}, fmt.Errorf("%w: %v", errHeldReleaseReceipt, err)
 	}
 	log.Printf("moves: %q: held release %q published for %q at %q %q", q.Host, q.Version, q.MoveID, q.Kind, q.Phase)
 	return heldReleaseResponse{Schema: heldReleaseSchema, RequestID: q.RequestID, Outcome: heldReleaseOutcomePublished}, nil
+}
+
+type heldReleaseCheckedWork struct {
+	hostwrite.Work
+	check func() error
+	after func() error
+}
+
+func (w heldReleaseCheckedWork) With(ctx context.Context, id hostwrite.Identity, effect func() error) error {
+	return w.Work.With(ctx, id, func() error {
+		if err := w.check(); err != nil {
+			return err
+		}
+		if err := effect(); err != nil {
+			return err
+		}
+		if w.after != nil {
+			return w.after()
+		}
+		return nil
+	})
 }
 
 // heldReleaseReceipt is root's record of a publication it made, one per

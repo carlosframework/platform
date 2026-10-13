@@ -1,0 +1,770 @@
+package provision
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+type rootReadEntry struct{ File, Unit, Kinds, Digest string }
+type rootReadScan struct {
+	Declarations map[string]string
+	Entries      []rootReadEntry
+	Coverage     map[string]string
+	Fields       []string
+}
+
+// Match names conservatively, including method values, aliases and writes.
+// Scanning all production packages avoids an unsound static call graph for
+// callbacks, interfaces, root CLI invocations, and build-tagged root helpers.
+var rootReadIO = strings.Fields(`Open OpenFile OpenRoot OpenInRoot Openat Openat2 Openat64 OpenByHandleAt OpenTree Fdopen Create CreateTemp ReadFile ReadDir Readlink Readlinkat Read ReadAt ReadFrom ReadAll ReadBytes ReadString Readdir Readdirnames Stat Lstat Fstat Fstatat Statx Statfs Fstatfs Access Faccessat Faccessat2 EvalSymlinks Glob Walk WalkDir Mmap Sendfile CopyFileRange Splice Query QueryContext QueryRow QueryRowContext Prepare PrepareContext Syscall Syscall6 RawSyscall RawSyscall6 Command CommandContext StartProcess Exec LoadLibrary LoadDLL NewLazyDLL NewLazySystemDLL`)
+
+type rootReadPackage struct {
+	Dir, ImportPath, Export       string
+	GoFiles, CgoFiles, EmbedFiles []string
+}
+
+func rootReadTyped(root string) (map[string]string, map[string]bool, error) {
+	cmd := exec.Command("go", "list", "-deps", "-export", "-json", "./...")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil, nil, fmt.Errorf("census package exports: %w: %s", err, stderr.String())
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var packages []rootReadPackage
+	exports := map[string]string{}
+	for {
+		var p rootReadPackage
+		err = dec.Decode(&p)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		packages = append(packages, p)
+		exports[p.ImportPath] = p.Export
+	}
+	sites := map[string]string{}
+	active := map[string]bool{}
+	for _, p := range packages {
+		rel, err := filepath.Rel(root, p.Dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		fset := token.NewFileSet()
+		var files []*ast.File
+		for _, name := range append(p.GoFiles, p.CgoFiles...) {
+			path := filepath.Join(p.Dir, name)
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return nil, nil, err
+			}
+			files = append(files, f)
+			active[path] = true
+		}
+		for _, name := range p.EmbedFiles {
+			path := filepath.Join(p.Dir, name)
+			if _, ok := active[path]; !ok {
+				active[path] = false
+			}
+		}
+		if len(files) == 0 {
+			continue
+		}
+		imp := importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+			if exports[path] == "" {
+				return nil, fmt.Errorf("no export for %s", path)
+			}
+			return os.Open(exports[path])
+		})
+		cfg := types.Config{Importer: imp, GoVersion: "go1.26", Sizes: types.SizesFor("gc", "amd64")}
+		info := types.Info{Selections: map[*ast.SelectorExpr]*types.Selection{}, Uses: map[*ast.Ident]types.Object{}}
+		if _, err := cfg.Check(p.ImportPath, fset, files, &info); err != nil {
+			return nil, nil, fmt.Errorf("census types %s: %w", p.ImportPath, err)
+		}
+		selectorBases := map[ast.Node]bool{}
+		for _, f := range files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				if s, ok := n.(*ast.SelectorExpr); ok {
+					selectorBases[s.X] = true
+				}
+				return true
+			})
+		}
+		for id, obj := range info.Uses {
+			v, ok := obj.(*types.Var)
+			if !ok || selectorBases[id] {
+				continue
+			}
+			typ := types.Unalias(v.Type())
+			for {
+				switch t := types.Unalias(typ).(type) {
+				case *types.Pointer:
+					typ = t.Elem()
+				case *types.Slice:
+					typ = t.Elem()
+				case *types.Array:
+					typ = t.Elem()
+				case *types.Map:
+					typ = t.Elem()
+				default:
+					goto peeled
+				}
+			}
+		peeled:
+			n, ok := types.Unalias(typ).(*types.Named)
+			if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != "github.com/carlosframework/platform/internal/registry" || n.Obj().Name() == "Registry" {
+				continue
+			}
+			if _, ok = n.Underlying().(*types.Struct); !ok {
+				continue
+			}
+			pos := fset.Position(id.Pos())
+			sites[fmt.Sprintf("%s@%d:%d", pos.Filename, pos.Offset, fset.Position(id.End()).Offset)] = "whole:" + n.Obj().Name()
+		}
+		for expr, sel := range info.Selections {
+			field, ok := sel.Obj().(*types.Var)
+			if !ok || !field.IsField() || field.Pkg() == nil || field.Pkg().Path() != "github.com/carlosframework/platform/internal/registry" {
+				continue
+			}
+			pos := fset.Position(expr.Pos())
+			sites[fmt.Sprintf("%s@%d:%d", pos.Filename, pos.Offset, fset.Position(expr.End()).Offset)] = "registry:" + field.Name()
+		}
+	}
+	return sites, active, nil
+}
+
+func rootReadProduction(root string) (rootReadScan, error) {
+	out := rootReadScan{Coverage: map[string]string{}, Declarations: map[string]string{}}
+	typed, active, err := rootReadTyped(root)
+	if err != nil {
+		return out, err
+	}
+	files := map[string][]byte{}
+	extra := map[string][]byte{}
+	for path, compiled := range active {
+		if compiled {
+			continue
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return out, err
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return out, err
+		}
+		extra[filepath.ToSlash(rel)] = body
+	}
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != root && (strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_") || d.Name() == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			if strings.HasSuffix(p, ".s") || strings.HasSuffix(p, ".sh") || strings.HasSuffix(p, ".service") || strings.HasSuffix(p, ".path") || strings.HasSuffix(p, ".socket") || strings.HasSuffix(p, ".timer") || strings.HasSuffix(p, ".conf") || strings.HasSuffix(p, ".tf") || strings.HasSuffix(p, ".tftpl") || strings.HasSuffix(p, ".tmpl") || d.Name() == "go.mod" || d.Name() == "go.sum" {
+				b, e := os.ReadFile(p)
+				if e != nil {
+					return e
+				}
+				rel, e := filepath.Rel(root, p)
+				if e != nil {
+					return e
+				}
+				extra[filepath.ToSlash(rel)] = b
+			}
+			return nil
+		}
+		b, e := os.ReadFile(p)
+		if e != nil {
+			return e
+		}
+		rel, e := filepath.Rel(root, p)
+		if e != nil {
+			return e
+		}
+		files[filepath.ToSlash(rel)] = b
+		return nil
+	})
+	if err != nil {
+		return out, err
+	}
+	for path, compiled := range active {
+		if !compiled {
+			continue
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return out, err
+		}
+		if _, ok := files[filepath.ToSlash(rel)]; !ok {
+			return out, fmt.Errorf("production input source excluded from census: %s", path)
+		}
+	}
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	fields := map[string]bool{}
+	// Derive names from ALL registry structs, including embedded ownership,
+	// timers, archives, and the typed registry-child transport. No field list
+	// in the test can silently omit a newly added registry column.
+	for _, p := range paths {
+		if filepath.ToSlash(filepath.Dir(p)) != "internal/registry" {
+			continue
+		}
+		f, e := parser.ParseFile(token.NewFileSet(), p, files[p], 0)
+		if e != nil {
+			return out, e
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			s, ok := n.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, f := range s.Fields.List {
+				for _, n := range f.Names {
+					fields[n.Name] = true
+				}
+				if len(f.Names) == 0 {
+					fields[censusRecvName(f.Type)] = true
+				}
+			}
+			return true
+		})
+	}
+	for f := range fields {
+		out.Fields = append(out.Fields, f)
+	}
+	sort.Strings(out.Fields)
+	ioNames := map[string]bool{}
+	for _, n := range rootReadIO {
+		ioNames[n] = true
+	}
+	coverage := map[string][]string{}
+	for _, p := range paths {
+		src := files[p]
+		sum := sha256.Sum256(src)
+		dir := filepath.ToSlash(filepath.Dir(p))
+		coverage[dir] = append(coverage[dir], p+"\x00"+hex.EncodeToString(sum[:]))
+		fset := token.NewFileSet()
+		f, e := parser.ParseFile(fset, p, src, 0)
+		if e != nil {
+			return out, e
+		}
+		grouped := map[string]int{}
+		for _, decl := range f.Decls {
+			var name string
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				name = d.Name.Name
+				if d.Recv != nil {
+					name = censusRecvName(d.Recv.List[0].Type) + "." + name
+				}
+			case *ast.GenDecl:
+				if d.Tok == token.IMPORT {
+					continue
+				}
+				if d.Lparen.IsValid() {
+					grouped[d.Tok.String()]++
+					name = fmt.Sprintf("%s#%d", d.Tok, grouped[d.Tok.String()])
+				} else {
+					switch s := d.Specs[0].(type) {
+					case *ast.ValueSpec:
+						name = d.Tok.String() + " " + s.Names[0].Name
+					case *ast.TypeSpec:
+						name = "type " + s.Name.Name
+					}
+				}
+			default:
+				continue
+			}
+			start, end := fset.Position(decl.Pos()).Offset, fset.Position(decl.End()).Offset
+			var kinds []string
+			done := map[*ast.Ident]bool{}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				mark := func(kind string, pos token.Pos) {
+					kinds = append(kinds, fmt.Sprintf("%s@%d", kind, fset.Position(pos).Offset-start))
+				}
+				switch n := n.(type) {
+				case *ast.SelectorExpr:
+					if field := typed[fmt.Sprintf("%s@%d:%d", filepath.Join(root, filepath.FromSlash(p)), fset.Position(n.Pos()).Offset, fset.Position(n.End()).Offset)]; field != "" {
+						mark(field, n.Pos())
+					} else if !active[filepath.Join(root, filepath.FromSlash(p))] && fields[n.Sel.Name] {
+						mark("candidate:"+n.Sel.Name, n.Pos())
+					}
+					if ioNames[n.Sel.Name] {
+						mark("file:"+n.Sel.Name, n.Pos())
+					}
+					done[n.Sel] = true
+				case *ast.Ident:
+					if kind := typed[fmt.Sprintf("%s@%d:%d", filepath.Join(root, filepath.FromSlash(p)), fset.Position(n.Pos()).Offset, fset.Position(n.End()).Offset)]; strings.HasPrefix(kind, "whole:") {
+						mark(kind, n.Pos())
+					}
+					// Includes unqualified functions, function-field declarations, dot
+					// imports, and aliases of an input primitive. Definitions overcount.
+					if !done[n] && ioNames[n.Name] {
+						mark("file:"+n.Name, n.Pos())
+					}
+				case *ast.BasicLit:
+					if n.Kind == token.STRING && (strings.Contains(n.Value, "/data") || strings.Contains(n.Value, "CARLOS_DATA") || strings.Contains(n.Value, "DATA_DIR")) {
+						mark("data-literal", n.Pos())
+					}
+				}
+				return true
+			})
+			sum := sha256.Sum256(src[start:end])
+			out.Declarations[p+":"+name] = hex.EncodeToString(sum[:])
+			if len(kinds) == 0 {
+				continue
+			}
+			sort.Strings(kinds)
+			s := sha256.Sum256(src[start:end])
+			out.Entries = append(out.Entries, rootReadEntry{p, name, strings.Join(kinds, ","), hex.EncodeToString(s[:])})
+		}
+	}
+	// A source envelope pins even declarations that use a previously unknown
+	// input primitive, indirect reflection, inline assembly or a wrapper. A
+	// changed/new source cannot disappear through a scanner naming blind spot.
+	for p, body := range extra {
+		sum := sha256.Sum256(body)
+		dir := filepath.ToSlash(filepath.Dir(p))
+		coverage[dir] = append(coverage[dir], p+"\x00"+hex.EncodeToString(sum[:]))
+		// A shell command or unit can read data via a variable. Review the
+		// complete file as authority, rather than matching only literal /data.
+		if p != "go.mod" && p != "go.sum" {
+			out.Declarations[p+":external"] = hex.EncodeToString(sum[:])
+			out.Entries = append(out.Entries, rootReadEntry{p, "external", "file:external@0", hex.EncodeToString(sum[:])})
+		}
+	}
+	sort.Slice(out.Entries, func(i, j int) bool {
+		a, b := out.Entries[i], out.Entries[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		return a.Unit < b.Unit
+	})
+	for dir, rows := range coverage {
+		sort.Strings(rows)
+		s := sha256.Sum256([]byte(strings.Join(rows, "\n")))
+		out.Coverage[dir] = hex.EncodeToString(s[:])
+	}
+	return out, nil
+}
+
+type classifiedRootRead struct {
+	rootReadEntry
+	Class, Task, Basis string
+}
+
+type rootReadInventory struct {
+	Frozen   map[string]classifiedRootRead
+	Removed  map[string]string
+	Entries  map[string]classifiedRootRead
+	Coverage map[string]string
+	Fields   string
+	Legacy   map[string]bool
+}
+
+func loadRootReadInventory(path string, inv *rootReadInventory, delta bool) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for i, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		col := strings.Split(line, "\t")
+		key := ""
+		switch col[0] {
+		case "@legacy":
+			if len(col) != 9 || len(col[1]) != 64 {
+				return fmt.Errorf("%s:%d: legacy fingerprint", path, i+1)
+			}
+			if _, err := hex.DecodeString(col[1]); err != nil {
+				return err
+			}
+			e := classifiedRootRead{rootReadEntry: rootReadEntry{File: col[2], Unit: col[3], Kinds: col[7], Digest: col[8]}, Class: col[4], Task: col[5], Basis: col[6]}
+			if e.Class != "legacy" || rootReadLegacyFingerprint(e) != col[1] {
+				return fmt.Errorf("invalid frozen declaration %s:%s", e.File, e.Unit)
+			}
+			if inv.Frozen == nil {
+				inv.Frozen = map[string]classifiedRootRead{}
+			}
+			identity := e.File + ":" + e.Unit
+			if _, exists := inv.Frozen[identity]; exists && !delta {
+				return fmt.Errorf("duplicate frozen declaration %s", identity)
+			}
+			inv.Frozen[identity] = e
+			key = "@legacy:" + col[1]
+			if inv.Legacy == nil {
+				inv.Legacy = map[string]bool{}
+			}
+			if inv.Legacy[col[1]] {
+				return fmt.Errorf("duplicate legacy fingerprint %s", col[1])
+			}
+			inv.Legacy[col[1]] = true
+		case "@removed":
+			if len(col) != 5 || !rootReadKeptTask(col[3]) || strings.TrimSpace(col[4]) == "" {
+				return fmt.Errorf("%s:%d: removal needs owner and basis", path, i+1)
+			}
+			key = col[1] + ":" + col[2]
+			if inv.Removed == nil {
+				inv.Removed = map[string]string{}
+			}
+			inv.Removed[key] = col[3] + ";" + col[4]
+			key = "@removed:" + key
+		case "@fields":
+			if len(col) != 2 {
+				return fmt.Errorf("%s:%d: fields", path, i+1)
+			}
+			key = "@fields"
+			inv.Fields = col[1]
+		case "@coverage":
+			if len(col) != 3 {
+				return fmt.Errorf("%s:%d: coverage", path, i+1)
+			}
+			key = "@coverage:" + col[1]
+			inv.Coverage[col[1]] = col[2]
+		case "@remove":
+			if !delta || len(col) != 3 {
+				return fmt.Errorf("%s:%d: removal", path, i+1)
+			}
+			key = col[1] + ":" + col[2]
+			if _, ok := inv.Entries[key]; !ok {
+				return fmt.Errorf("removal of unknown %s", key)
+			}
+			delete(inv.Entries, key)
+		default:
+			if len(col) != 7 {
+				return fmt.Errorf("%s:%d: entry", path, i+1)
+			}
+			entry := classifiedRootRead{rootReadEntry: rootReadEntry{File: col[0], Unit: col[1], Kinds: col[5], Digest: col[6]}, Class: col[2], Task: col[3], Basis: col[4]}
+			key = entry.File + ":" + entry.Unit
+			if entry.Class != "authority" && entry.Class != "hint" && entry.Class != "diagnostic" && entry.Class != "legacy" {
+				return fmt.Errorf("unclassified %s", key)
+			}
+			if entry.Class == "legacy" && (entry.Task != "accepted-legacy" || !strings.HasPrefix(entry.Basis, "accepted-legacy;rev3=")) {
+				return fmt.Errorf("invalid legacy disposition %s", key)
+			}
+			if entry.Class == "authority" && !rootReadKeptTask(entry.Task) {
+				return fmt.Errorf("authority without kept-family owner %s", key)
+			}
+			if entry.Task == "" || entry.Basis == "" {
+				return fmt.Errorf("no disposition for %s", key)
+			}
+			if !delta {
+				if _, ok := inv.Entries[key]; ok {
+					return fmt.Errorf("duplicate %s", key)
+				}
+			}
+			inv.Entries[key] = entry
+		}
+		if seen[key] {
+			return fmt.Errorf("duplicate inventory row %s", key)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+func rootReadKeptTask(tasks string) bool {
+	for _, task := range strings.Split(tasks, ",") {
+		switch task {
+		case "A", "B", "B2", "B3", "B4", "C", "D", "E1", "E2", "E3", "E4", "F", "G":
+			return true
+		}
+	}
+	return false
+}
+
+func rootReadLegacyFingerprint(e classifiedRootRead) string {
+	line := strings.Join([]string{e.File, e.Unit, e.Class, e.Task, e.Basis, e.Kinds, e.Digest}, "\t")
+	sum := sha256.Sum256([]byte(line))
+	return hex.EncodeToString(sum[:])
+}
+
+func rootReadLegacySeal(inv rootReadInventory) string {
+	var frozen []string
+	for hash := range inv.Legacy {
+		frozen = append(frozen, hash)
+	}
+	sort.Strings(frozen)
+	sum := sha256.Sum256([]byte(strings.Join(frozen, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+func checkRootReadLegacy(inv rootReadInventory, seal string) []string {
+	var errs []string
+	if rootReadLegacySeal(inv) != seal {
+		errs = append(errs, "changed legacy freeze; separate scope ruling required")
+	}
+	for key, e := range inv.Entries {
+		if e.Class == "legacy" && !inv.Legacy[rootReadLegacyFingerprint(e)] {
+			errs = append(errs, "changed legacy root read "+key+"; reclassify before changing source or disposition")
+		}
+	}
+	sort.Strings(errs)
+	return errs
+}
+
+func compareRootReads(got rootReadScan, want rootReadInventory) []string {
+	var errs []string
+	seen := map[string]bool{}
+	for _, g := range got.Entries {
+		key := g.File + ":" + g.Unit
+		if seen[key] {
+			errs = append(errs, "duplicate scanned unit "+key)
+		}
+		seen[key] = true
+		w, ok := want.Entries[key]
+		if !ok {
+			errs = append(errs, "unclassified root read "+key+" "+g.Kinds)
+			continue
+		}
+		if w.Kinds != g.Kinds || w.Digest != g.Digest {
+			errs = append(errs, "changed root read "+key+"; review class, task, sites and digest")
+		}
+	}
+	for key := range want.Entries {
+		if !seen[key] && !(want.Entries[key].Class != "legacy" && want.Entries[key].Kinds == "" && got.Declarations[key] == want.Entries[key].Digest) {
+			errs = append(errs, "stale root read "+key)
+		}
+	}
+	for dir, hash := range got.Coverage {
+		if want.Coverage[dir] != hash {
+			errs = append(errs, "changed root source envelope "+dir)
+		}
+	}
+	for dir := range want.Coverage {
+		if _, ok := got.Coverage[dir]; !ok {
+			errs = append(errs, "stale root source envelope "+dir)
+		}
+	}
+	if strings.Join(got.Fields, ",") != want.Fields {
+		errs = append(errs, "changed registry schema")
+	}
+	sort.Strings(errs)
+	return errs
+}
+
+func TestPlan14RootReadCensus(t *testing.T) {
+	root := censusRoot(t)
+	got, err := rootReadProduction(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads.tsv"), &inv, false); err != nil {
+		t.Fatal(err)
+	}
+	// This is the explicitly pinned integrated variant, not a generic waiver.
+	// Its exact full production envelope still has to match.
+	seal := "eded8ea32c869352dd0f15b20e817ff91bdb45844c97b9c72883e603a0b1ec16"
+	_, err = os.Stat(filepath.Join(root, "internal/host/movesheldrelease_production.go"))
+	if err == nil {
+		seal = "fddd1cfd0391db80770074c47156dca161c5618d0d92da08669aea2cc22dcf9e"
+		if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves.tsv"), &inv, true); err != nil {
+			t.Fatal(err)
+		}
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-merge.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "c88a37629c95dd397beeb95f5ef101438fa884ac04dc4435aa55387b897d393c"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix1.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "c3351f27f6467fc33b319b36a7e64b75b2d992232f956d9c6243cc49e0c05396"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix2.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-merge3.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "65dba959f80cc47e9fd99be145ba8b24bb3b37ffaf77b47d1b9cc3e01da14b47"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix4.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix5.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix6.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
+	errs = append(errs, checkRootReadDeclarations(got, inv)...)
+	if len(errs) > 0 {
+		t.Fatalf("root read census: %d discrepancies\n%s", len(errs), strings.Join(errs, "\n"))
+	}
+	counts := map[string]int{}
+	sites := 0
+	for _, e := range inv.Entries {
+		counts[e.Class]++
+		sites += len(strings.Split(e.Kinds, ","))
+	}
+	t.Logf("%d units, %d sites, %d source envelopes; classes %v", len(inv.Entries), sites, len(inv.Coverage), counts)
+}
+
+func TestPlan14RootReadCensusRejectsDrift(t *testing.T) {
+	entry := rootReadEntry{File: "internal/host/new.go", Unit: "rootPass", Kinds: "registry:Caps@10", Digest: strings.Repeat("a", 64)}
+	base := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+	if got := compareRootReads(rootReadScan{Entries: []rootReadEntry{entry}}, base); len(got) == 0 {
+		t.Fatal("unclassified read accepted")
+	}
+	base.Entries[entry.File+":"+entry.Unit] = classifiedRootRead{rootReadEntry: entry, Class: "authority", Task: "E4", Basis: "root-route"}
+	if got := compareRootReads(rootReadScan{Entries: []rootReadEntry{entry}}, base); len(got) != 0 {
+		t.Fatal(got)
+	}
+	for _, what := range []string{"body", "site", "removed", "source"} {
+		t.Run(what, func(t *testing.T) {
+			changed := entry
+			scan := rootReadScan{Entries: []rootReadEntry{changed}}
+			switch what {
+			case "body":
+				scan.Entries[0].Digest = strings.Repeat("b", 64)
+			case "site":
+				scan.Entries[0].Kinds += ";registry:Unit@25"
+			case "removed":
+				scan.Entries = nil
+			case "source":
+				scan.Coverage = map[string]string{"internal/host": "new primitive"}
+			}
+			if got := compareRootReads(scan, base); len(got) == 0 {
+				t.Fatal("changed read accepted")
+			}
+		})
+	}
+}
+
+func TestPlan14LegacyFreezeRequiresReclassification(t *testing.T) {
+	e := classifiedRootRead{rootReadEntry: rootReadEntry{File: "internal/host/old.go", Unit: "oldRootRead", Kinds: "registry:Unit@10", Digest: strings.Repeat("a", 64)}, Class: "legacy", Task: "accepted-legacy", Basis: "accepted-legacy;rev3=J1;basis=root-route"}
+	key := e.File + ":" + e.Unit
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{key: e}, Legacy: map[string]bool{rootReadLegacyFingerprint(e): true}}
+	seal := rootReadLegacySeal(inv)
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	for _, change := range []string{"body", "site", "basis", "task", "new"} {
+		t.Run(change, func(t *testing.T) {
+			changed := e
+			switch change {
+			case "body":
+				changed.Digest = strings.Repeat("b", 64)
+			case "site":
+				changed.Kinds = "registry:Caps@10"
+			case "basis":
+				changed.Basis += ";excuse"
+			case "task":
+				changed.Task = "J4"
+			case "new":
+				changed.File = "internal/host/new.go"
+			}
+			inv.Entries[key] = changed
+			// Even a fully refreshed source inventory must fail while legacy.
+			if errs := compareRootReads(rootReadScan{Entries: []rootReadEntry{changed.rootReadEntry}}, rootReadInventory{Entries: map[string]classifiedRootRead{changed.File + ":" + changed.Unit: changed}}); len(errs) != 0 {
+				t.Fatal(errs)
+			}
+			if errs := checkRootReadLegacy(inv, seal); len(errs) == 0 {
+				t.Fatal("changed legacy accepted")
+			}
+			inv.Legacy[rootReadLegacyFingerprint(changed)] = true
+			if errs := checkRootReadLegacy(inv, seal); len(errs) == 0 {
+				t.Fatal("refreshed freeze accepted")
+			}
+			delete(inv.Legacy, rootReadLegacyFingerprint(changed))
+			for _, class := range []string{"authority", "hint", "diagnostic"} {
+				promoted := changed
+				promoted.Class = class
+				promoted.Task = "E4"
+				promoted.Basis = "reviewed independent grant binding"
+				inv.Entries[key] = promoted
+				if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+					t.Fatal(errs)
+				}
+			}
+			inv.Entries[key] = e
+		})
+	}
+}
+
+// Frozen identities survive removal of every recognized input primitive.
+func checkRootReadDeclarations(scan rootReadScan, inv rootReadInventory) []string {
+	var errs []string
+	for key, frozen := range inv.Frozen {
+		digest, exists := scan.Declarations[key]
+		current, classified := inv.Entries[key]
+		removal := inv.Removed[key]
+		if removal != "" {
+			if exists || classified {
+				errs = append(errs, "removed legacy declaration still present "+key)
+			}
+			continue
+		}
+		if !exists || !classified {
+			errs = append(errs, "legacy declaration needs explicit reclassification or removal "+key)
+			continue
+		}
+		if current.Class == "legacy" && (digest != frozen.Digest || rootReadLegacyFingerprint(current) != rootReadLegacyFingerprint(frozen)) {
+			errs = append(errs, "changed legacy declaration "+key)
+		}
+		if current.Class != "legacy" && current.Digest != digest {
+			errs = append(errs, "changed reclassified declaration "+key)
+		}
+	}
+	for key := range inv.Removed {
+		if _, ok := inv.Frozen[key]; !ok {
+			errs = append(errs, "removal of unfrozen declaration "+key)
+		}
+	}
+	sort.Strings(errs)
+	return errs
+}

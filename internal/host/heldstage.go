@@ -201,7 +201,7 @@ func heldStageClaim(obs hostclaim.Observed, req release.HeldStageRequest) error 
 // under pub and admitted by r, root's pointer digest ratchet (the one
 // adoption uses). Anything else is dropped before a byte is downloaded.
 func heldStagePass(ctx context.Context, dataDir, optDir string, pub ed25519.PublicKey, r *release.DigestRatchet, reg *registry.Registry, store release.Store, box string) {
-	proof := release.NewProofGate(release.ProofPolicyPath, dataDir)
+	proof := release.NewRootProofGate(release.ProofPolicyPath, dataDir)
 	if err := release.ServeHeldStageRequests(ctx, store, pub, r, optDir, dataDir, proof, heldStageAuthority(reg, store, box, dataDir)); err != nil {
 		log.Printf("adopt: held stage requests: %v", err)
 	}

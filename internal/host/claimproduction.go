@@ -494,7 +494,7 @@ func (t claimAdminTokens) With(ctx context.Context, host string, effect func() e
 		}
 		return t.Policy(ctx, c, sel, hostwrite.Identity{})
 	}
-	captured, err := hostguard.Capture(t.Guard.DataDir, host)
+	captured, err := t.Guard.Capture(host)
 	if errors.Is(err, hostguard.ErrNoRecord) {
 		return t.Guard.WithNoInstallation(ctx, host, sel.Captured.Incarnation, check, effect)
 	}

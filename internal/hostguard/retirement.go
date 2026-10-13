@@ -80,6 +80,20 @@ func (g Guard) WithNoInstallation(ctx context.Context, host, incarnation string,
 		if err := check(c); err != nil {
 			return err
 		}
+		if g.Root != nil {
+			captured := Captured{Incarnation: incarnation, Stamp: c.Holder.Stamp}
+			view, err := g.Root.viewLocked(host, captured)
+			if err != nil {
+				return err
+			}
+			if err = view.admit(host, captured, c.Holder.Session); err != nil {
+				return err
+			}
+			if !view.Installation.Empty || view.Installation.Account != c.Holder.Account || view.Installation.App != c.Holder.App {
+				return ErrStampMismatch
+			}
+			return fn()
+		}
 		_, err = d.read(host)
 		if !errors.Is(err, ErrNoRecord) {
 			if err != nil {

@@ -134,7 +134,7 @@ func (g Guard) BeginFence(ctx context.Context, target FenceTarget) (FenceTarget,
 // It does not consult the claim and is safe for transport recovery.
 func (g Guard) FenceReceiptFor(ctx context.Context, target FenceTarget) (FenceReceipt, error) {
 	var found FenceReceipt
-	err := g.locked(ctx, target.Host, func(d *recordDir) error {
+	err := g.fenceLocked(ctx, target.Host, Captured{Incarnation: target.Incarnation, Stamp: target.Stamp}, func(d *recordDir) error {
 		r, err := d.read(target.Host)
 		if err != nil {
 			return err

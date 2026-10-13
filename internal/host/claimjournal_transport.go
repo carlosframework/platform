@@ -87,6 +87,20 @@ func (h ClaimRootHTTP) serveJournal(w http.ResponseWriter, r *http.Request, peer
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if q.Op == "fence-view" {
+		h.serveFenceView(w, r, q)
+		return
+	}
+	if q.Op == "inventory-write" && h.Stop.Coordinator.Guard.Root != nil {
+		out, err := h.commitRootInventory(r.Context(), q)
+		if err != nil {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
 	owner := h.Reconcile.Box + "/" + h.Reconcile.Enrollment
 	if out, found, err := h.Journals.Replay(r.Context(), owner, q); err != nil {
 		// Only a proven mismatch (other owner or bytes under a stored ID) is a

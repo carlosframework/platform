@@ -37,6 +37,10 @@ var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
 type PassOption func(*passConfig)
 
 type passConfig struct {
+	runningVersion                 func(context.Context, registry.Route) (string, error)
+	propagateRestarts              bool
+	restartAttemptSettled          func(string) error
+	restartErrors                  *[]error
 	hostWrites                     hostwrite.Config
 	selectedRestart, selectedStart hostwrite.Callback
 	// selected is this pass's release work per adoptable host, captured once
@@ -122,6 +126,12 @@ type passConfig struct {
 	// tags is "<acct>/<app>" -> release version -> its newest semver tag, read
 	// once per pass for apps with a route under a major setting.
 	tags map[string]map[string]string
+}
+
+// WithRunningVersion retains root's verified running build through a repoint.
+// It must already be named by current or previous; PointLive checks that again.
+func WithRunningVersion(running func(context.Context, registry.Route) (string, error)) PassOption {
+	return func(c *passConfig) { c.runningVersion = running }
 }
 
 // FailedBuild reports whether host may not be moved onto build: the
@@ -317,6 +327,14 @@ func WithStartUnit(start func(host string) error) PassOption {
 }
 
 // WithRollbackRestart sets D1's rollback restart (see passConfig).
+func WithRestartAttemptSettled(fn func(string) error) PassOption {
+	return func(c *passConfig) { c.restartAttemptSettled = fn }
+}
+
+func WithRestartFailurePropagation() PassOption {
+	return func(c *passConfig) { c.propagateRestarts = true }
+}
+
 func WithRollbackRestart(fn func(host string) error) PassOption {
 	return func(c *passConfig) { c.rollbackRestart = fn }
 }
@@ -425,6 +443,9 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	var cfg passConfig
 	for _, opt := range opts {
 		opt(&cfg)
+	}
+	if cfg.propagateRestarts {
+		cfg.restartErrors = new([]error)
 	}
 	cfg.pub = pub
 	cfg.route = reg.Get
@@ -1039,6 +1060,9 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
 		adoptHost(ctx, selected[rt.Host], reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg, routeHolds(rt), bakeIgnore(rt))
 	}
+	if cfg.restartErrors != nil {
+		return errors.Join(*cfg.restartErrors...)
+	}
 	return nil
 }
 
@@ -1502,7 +1526,23 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		converged = true
 	}
 
-	if err := withReleaseWork(ctx, work, id, func() error { return PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App) }); err != nil {
+	if err := withReleaseWork(ctx, work, id, func() error {
+		running := ""
+		if cfg.runningVersion != nil {
+			var err error
+			running, err = cfg.runningVersion(ctx, rt)
+			if err != nil {
+				return err
+			}
+		}
+		if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App, running); err != nil {
+			return err
+		}
+		if running != "" {
+			cur = running
+		}
+		return nil
+	}); err != nil {
 		// The symlink did not move, so the box is still serving cur — and the
 		// unit shape on disk is the new version's. Put the old one back, or a
 		// port the running binary never asked for stays publicly bound.
@@ -1566,6 +1606,13 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		// plan.Set is non-nil whenever converged is true (capabilityPlan
 		// guarantees it); the nil check is here anyway, because a nil deref
 		// on this path would panic the root adopt pass for the whole box.
+		if cfg.restartAttemptSettled != nil {
+			defer func() {
+				if err := cfg.restartAttemptSettled(rt.Host); err != nil && cfg.restartErrors != nil {
+					*cfg.restartErrors = append(*cfg.restartErrors, err)
+				}
+			}()
+		}
 		var rerr error
 		daemonRestart := converged && plan.Set != nil && plan.Set.Daemon
 		if cfg.hostWrites.Enabled {
@@ -1580,6 +1627,9 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			rerr = restart(rt.Host)
 		}
 		if rerr != nil {
+			if cfg.restartErrors != nil {
+				*cfg.restartErrors = append(*cfg.restartErrors, rerr)
+			}
 			// Poison the build for the rest of the pass and repoint back —
 			// the host keeps running what it ran. The symlink goes back
 			// FIRST: caps.Restore may start the service, and it must start
@@ -1593,7 +1643,10 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			// restore, the summary line, above all the start — must key on
 			// whether the rollback actually HAPPENED, not on whether one was
 			// attempted.
-			poisoned[ver] = true
+			var temporary interface{ Temporary() bool }
+			if !errors.As(rerr, &temporary) || !temporary.Temporary() {
+				poisoned[ver] = true
+			}
 			var notUp *UnitNotUpError
 			isNotUp := errors.As(rerr, &notUp)
 			rolledBack := false
@@ -1734,8 +1787,15 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 					serr = start(rt.Host)
 				}
 				if serr != nil {
-					fmt.Printf("  %s: rolled back to %s but could not start it: %v — this host may be serving nothing\n",
-						rt.Host, cur, serr)
+					if cfg.restartErrors != nil {
+						*cfg.restartErrors = append(*cfg.restartErrors, serr)
+					}
+					if rt.Unit == "" && !isNotUp {
+						fmt.Printf("  %s: rolled back to %s but could not start it: %v\n", rt.Host, cur, serr)
+					} else {
+						fmt.Printf("  %s: rolled back to %s but could not start it: %v — this host may be serving nothing\n",
+							rt.Host, cur, serr)
+					}
 				}
 			}
 			if isNotUp {

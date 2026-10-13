@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/rootparticipation"
 )
 
 const TTL = 90 * time.Second
@@ -37,11 +38,7 @@ type Binding struct {
 	ControllerID string `json:"controller_id"`
 }
 
-type ControllerProcess struct {
-	KernelBootID string `json:"kernel_boot_id"`
-	PID          int    `json:"pid"`
-	Start        string `json:"start"`
-}
+type ControllerProcess = rootparticipation.ControllerProcess
 
 type State struct {
 	Process ControllerProcess `json:"process,omitzero"`

@@ -352,3 +352,65 @@ func TestCensusCheckHeldRefusesAnInventoryThatDoesNotProveTheRowsInstallation(t 
 		}
 	}
 }
+
+func TestPlan14RemoteSourceHoldReadsInventoryOutsideHostLock(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(strconv.FormatBool(stale), func(t *testing.T) {
+			s := newSourceReconcile(t)
+			before := *s.row(t)
+			s.releasingThenInstalling(t)
+			captured := hostguard.Captured{Incarnation: before.ClaimIncarnation, Stamp: before.ClaimStamp}
+			calls := 0
+			_, remote := RemoteJournals(func(ctx context.Context, q JournalRequest) (JournalResponse, error) {
+				if q.Op != "inventory-version" {
+					t.Fatalf("hold requested %s", q.Op)
+				}
+				calls++
+				var out JournalResponse
+				err := s.guard.WithLocal(ctx, s.f.host, func() error {
+					var err error
+					out, err = s.inv.inventoryVersion(ctx, q.Target)
+					out.ID, out.V = q.ID, 1
+					return err
+				})
+				return out, err
+			})
+			s.adapter.Inventory = remote
+			census := *s.census
+			census.Inventory = remote
+			s.adapter.Census = &census
+			s.adapter.Reconciler.Guard.FenceView = func(ctx context.Context, host string, c hostguard.Captured) (hostguard.FenceView, error) {
+				if c != captured {
+					return hostguard.FenceView{}, ErrChanged
+				}
+				_, revision, err := s.inv.Snapshot(ctx, host, c)
+				if stale {
+					revision++
+				}
+				return hostguard.FenceView{Schema: 1, Host: host, Captured: c, Installation: hostguard.RootInstallation{InventoryRevision: revision}}, err
+			}
+			s.adapter.Configure(&s.cfg)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := s.f.pass(ctx, s.f.store, s.reg, s.cfg); err != nil {
+				t.Fatal(err)
+			}
+			row := s.row(t)
+			if calls != 1 {
+				t.Fatalf("inventory RPCs=%d", calls)
+			}
+			if ctx.Err() != nil {
+				t.Fatal("inventory read deadlocked", ctx.Err())
+			}
+			if stale {
+				if *row != before {
+					t.Fatal("stale inventory changed row")
+				}
+				return
+			}
+			if row.Status != "relocating" || row.HoldOp != "rel-1" || row.ClaimOwnership != before.ClaimOwnership {
+				t.Fatalf("hold: %+v", row)
+			}
+		})
+	}
+}

@@ -95,7 +95,7 @@ func (g Guard) CompletedWriterStops(ctx context.Context, host string, captured C
 		return nil, ErrInvalidInput
 	}
 	var out []FenceReceipt
-	err := g.locked(ctx, host, func(d *recordDir) error {
+	err := g.fenceLocked(ctx, host, captured, func(d *recordDir) error {
 		r, err := d.read(host)
 		if err != nil {
 			return err

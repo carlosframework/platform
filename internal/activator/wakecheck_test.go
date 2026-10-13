@@ -279,6 +279,7 @@ func TestARetainedCopyIsPublishedBeforeItIsRecorded(t *testing.T) {
 	if !publishedFirst.Load() {
 		t.Fatal("the build state named the retained copy before the generations file did")
 	}
+	waitForPublications(t, a.GenerationsFile, 2)
 	waitFor(t, "the serving generation to stay published", names)
 	if b.startCount() != 1 {
 		t.Fatalf("starts = %d", b.startCount())

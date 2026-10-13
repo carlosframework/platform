@@ -50,6 +50,9 @@ func journalPrepare(req JournalRequest, now time.Time) (JournalRequest, error) {
 			return req, err
 		}
 		req.V = 2
+		if req.RecordKey != "" || req.RecordETag != "" {
+			req.V = 3
+		}
 		req.Nonce = hex.EncodeToString(nonce[:])
 		req.IssuedAt = now.UnixNano()
 		req.ID = journalRequestID(req)
@@ -61,6 +64,8 @@ func journalPrepare(req JournalRequest, now time.Time) (JournalRequest, error) {
 // ID is retained by the transport across retries. Root commits the request and
 // its result in the same FULL-synchronous transaction as the journal change.
 type JournalRequest struct {
+	RecordKey    string                `json:"record_key,omitempty"`
+	RecordETag   string                `json:"record_etag,omitempty"`
 	Revision     uint64                `json:"inventory_revision"`
 	V            int                   `json:"v"`
 	ID           string                `json:"request_id"`
@@ -78,16 +83,17 @@ type JournalRequest struct {
 	IssuedAt     int64                 `json:"issued_at,omitempty"`
 }
 type JournalResponse struct {
-	Revision    uint64             `json:"inventory_revision"`
-	LastRequest string             `json:"last_request"`
-	V           int                `json:"v"`
-	ID          string             `json:"request_id"`
-	Launch      LaunchInventory    `json:"launch"`
-	Launches    []LaunchInventory  `json:"launches"`
-	Inventory   StopInventory      `json:"inventory"`
-	Completion  ProducerCompletion `json:"completion"`
-	Found       bool               `json:"found"`
-	Error       string             `json:"error"`
+	FenceView   *hostguard.FenceView `json:"fence_view,omitempty"`
+	Revision    uint64               `json:"inventory_revision"`
+	LastRequest string               `json:"last_request"`
+	V           int                  `json:"v"`
+	ID          string               `json:"request_id"`
+	Launch      LaunchInventory      `json:"launch"`
+	Launches    []LaunchInventory    `json:"launches"`
+	Inventory   StopInventory        `json:"inventory"`
+	Completion  ProducerCompletion   `json:"completion"`
+	Found       bool                 `json:"found"`
+	Error       string               `json:"error"`
 }
 type JournalCall func(context.Context, JournalRequest) (JournalResponse, error)
 
@@ -159,7 +165,7 @@ func JournalReadOrSettle(op string) bool {
 }
 
 func journalRead(op string) bool {
-	return op == "read" || op == "session" || op == "has-host" || op == "has-effects" || op == "inventory-read" || op == "inventory-exact" || op == "inventory-version"
+	return op == "fence-view" || op == "read" || op == "session" || op == "has-host" || op == "has-effects" || op == "inventory-read" || op == "inventory-exact" || op == "inventory-version"
 }
 
 // journalRequestV1 freezes every field, including nested inventories, in an
@@ -203,6 +209,10 @@ func journalRequestV2(q JournalRequest) []byte {
 	return raw
 }
 func journalRequestHash(req JournalRequest) [sha256.Size]byte {
+	if req.V == 3 {
+		raw, _ := json.Marshal([]any{"carlos-journal-request-v3", string(journalRequestV2(req)), req.RecordKey, req.RecordETag})
+		return sha256.Sum256(raw)
+	}
 	if req.V == 2 {
 		return sha256.Sum256(journalRequestV2(req))
 	}
@@ -218,7 +228,7 @@ func journalRequestDigest(req JournalRequest) string {
 }
 func validateJournalRequest(q JournalRequest) error {
 	// The frozen request hash does not carry this root-only response field.
-	if q.Launch.WritersClosed {
+	if q.Launch.WritersClosed || (q.V != 3 && (q.RecordKey != "" || q.RecordETag != "")) || (q.V == 3 && (q.Op != "inventory-write" || q.RecordKey == "" || q.RecordETag == "")) {
 		return ErrTypedJournal
 	}
 	id, err := hex.DecodeString(q.ID)
@@ -233,7 +243,7 @@ func validateJournalRequest(q JournalRequest) error {
 		return nil
 	default:
 		nonce, err := hex.DecodeString(q.Nonce)
-		if q.V != 2 || err != nil || len(nonce) != 16 || q.IssuedAt <= 0 {
+		if (q.V != 2 && q.V != 3) || err != nil || len(nonce) != 16 || q.IssuedAt <= 0 {
 			return ErrTypedJournal
 		}
 	}
@@ -376,6 +386,25 @@ func (s *JournalService) Replay(ctx context.Context, peer string, q JournalReque
 }
 
 func (s *JournalService) Execute(ctx context.Context, peer string, q JournalRequest) (JournalResponse, error) {
+	return s.execute(ctx, peer, q, false)
+}
+func (s *JournalService) CompletePendingInventory(ctx context.Context, peer string, q JournalRequest) (JournalResponse, error) {
+	if q.V != 3 || q.Op != "inventory-write" {
+		return JournalResponse{}, ErrTypedJournal
+	}
+	return s.execute(ctx, peer, q, true)
+}
+func (s *JournalService) ExecuteRootInventory(ctx context.Context, peer string, q JournalRequest, in StopInventory, pending bool) (JournalResponse, error) {
+	if q.V != 3 || q.Op != "inventory-write" || q.Inventory.Host != in.Host || q.Inventory.Incarnation != in.Incarnation || q.Inventory.InstallationStamp != in.InstallationStamp {
+		return JournalResponse{}, ErrTypedJournal
+	}
+	return s.executeWithInventory(ctx, peer, q, pending, &in)
+}
+
+func (s *JournalService) execute(ctx context.Context, peer string, q JournalRequest, pendingInventory bool) (JournalResponse, error) {
+	return s.executeWithInventory(ctx, peer, q, pendingInventory, nil)
+}
+func (s *JournalService) executeWithInventory(ctx context.Context, peer string, q JournalRequest, pendingInventory bool, inventory *StopInventory) (JournalResponse, error) {
 	out := JournalResponse{V: 1, ID: q.ID}
 	if err := validateJournalRequest(q); err != nil {
 		return out, err
@@ -387,6 +416,9 @@ func (s *JournalService) Execute(ctx context.Context, peer string, q JournalRequ
 		return s.read(ctx, q)
 	}
 	digest := journalRequestDigest(q)
+	if inventory != nil {
+		q.Inventory = *inventory
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.Launches.db.BeginTx(ctx, nil)
@@ -416,6 +448,7 @@ func (s *JournalService) Execute(ctx context.Context, peer string, q JournalRequ
 			return out, e
 		}
 		if prior.Revision == q.Revision+1 && prior.LastRequest == q.ID {
+			out.Revision = prior.Revision
 			return out, nil
 		}
 	}
@@ -431,7 +464,7 @@ func (s *JournalService) Execute(ctx context.Context, peer string, q JournalRequ
 	// this transaction deletes, so a pruned request can never execute again
 	// whatever the clock does, and a forward clock jump cannot raise it past
 	// real time: it covers only requests that actually committed.
-	if q.V == 2 {
+	if (q.V == 2 || q.V == 3) && !pendingInventory {
 		age := now.Sub(time.Unix(0, q.IssuedAt))
 		if q.IssuedAt <= rejectBefore || age > JournalRequestWindow || age < -JournalRequestWindow {
 			return out, ErrJournalUncertain
@@ -473,6 +506,7 @@ func (s *JournalService) Execute(ctx context.Context, peer string, q JournalRequ
 			return out, ErrChanged
 		}
 		err = s.Inventory.WriteStopInventory(ctx, q.Inventory)
+		out.Revision = prior.Revision + 1
 	default:
 		return out, ErrUnsupported
 	}

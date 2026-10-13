@@ -19,13 +19,14 @@ type RecordSelection struct {
 	DryRun                               bool
 }
 type Reconciler struct {
-	HomeRegion  string
-	Claims      release.Store
-	Guard       hostguard.Guard
-	Local       park.Local
-	Writes      hostwrite.Config
-	Box, Region string
-	Now         func() time.Time
+	PrepareInventory func(context.Context, RecordSelection, hostguard.Captured) error
+	HomeRegion       string
+	Claims           release.Store
+	Guard            hostguard.Guard
+	Local            park.Local
+	Writes           hostwrite.Config
+	Box, Region      string
+	Now              func() time.Time
 	// CheckRecord directly checks the selected record ETag and ownership acquisition.
 	CheckRecord func(context.Context, RecordSelection) error
 	// CheckLocal includes complete census and journal recovery before initialization.
@@ -239,11 +240,18 @@ func (r Reconciler) checkOn(ctx context.Context, obs hostclaim.Observed, selecte
 	return r.CheckLocal(ctx, obs, selected)
 }
 func (r Reconciler) Install(ctx context.Context, selected RecordSelection, write func() error) error {
+	return r.installWithWork(ctx, selected, func(work hostwrite.Work) error { return work.With(ctx, hostwrite.Identity{}, write) })
+}
+func (r Reconciler) installWithWork(ctx context.Context, selected RecordSelection, write func(hostwrite.Work) error) error {
 	if !r.Writes.Enabled {
 		if selected.DryRun {
 			return nil
 		}
-		return write()
+		work, err := r.Writes.Select(ctx, selected.Host, "reconcile")
+		if err != nil {
+			return err
+		}
+		return write(work)
 	}
 	if write == nil || r.Claims == nil {
 		return ErrUnsupported
@@ -299,9 +307,14 @@ func (r Reconciler) Install(ctx context.Context, selected RecordSelection, write
 	if err := guard.Activate(ctx, selected.Host, r.Box, nil); err != nil {
 		return err
 	}
-	captured, err := hostguard.Capture(guard.DataDir, selected.Host)
+	captured, err := guard.Capture(selected.Host)
 	if err != nil {
 		return err
+	}
+	if r.PrepareInventory != nil {
+		if err := r.PrepareInventory(ctx, selected, captured); err != nil {
+			return err
+		}
 	}
 	selector, ok := r.Writes.Selector.(interface {
 		SelectAt(context.Context, string, string, hostguard.Captured) (hostwrite.Work, error)
@@ -321,7 +334,7 @@ func (r Reconciler) Install(ctx context.Context, selected RecordSelection, write
 	if err := local.RecordInventory(ctx, selected.Host, captured, selected.Layout, selected.Paths, check); err != nil {
 		return err
 	}
-	return work.With(ctx, hostwrite.Identity{}, write)
+	return write(work)
 }
 
 // holdOnly keeps an existing row held for the operation, with no
@@ -358,6 +371,9 @@ func (r Reconciler) holdOnly(ctx context.Context, selected RecordSelection, d Ro
 		}
 		if again != d {
 			return ErrChanged
+		}
+		if err := r.checkOn(ctx, fresh, selected, &decided{row: d, holdOnly: true}); err != nil {
+			return err
 		}
 		return r.HoldRow(ctx, selected.Host, d.HoldOp)
 	})

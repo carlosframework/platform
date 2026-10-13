@@ -74,7 +74,7 @@ func TestCompletionPassAsksNothingMoreWithNothingPending(t *testing.T) {
 	completeOn(t, store.Store, "b.example", "rel-b", "dst", true) // finished already
 	reg := passRegistry(t, "a.example", "b.example", "c.example")
 	identities := 0
-	local := &productionClaimLocal{assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: t.TempDir()}, stopLocal: func(context.Context) (claimStopLocal, error) {
+	local := &productionClaimLocal{legacyParticipation: true, assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: t.TempDir()}, stopLocal: func(context.Context) (claimStopLocal, error) {
 		identities++
 		return claimStopLocal{Actor: hostbox.Actor{Box: "dst"}}, nil
 	}}}
@@ -127,7 +127,7 @@ func TestCompletionPassReadsTheHostsItsJournalsName(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := passRegistry(t, "row.example")
-	local := &productionClaimLocal{assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: data}, stopLocal: func(context.Context) (claimStopLocal, error) {
+	local := &productionClaimLocal{legacyParticipation: true, assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: data}, stopLocal: func(context.Context) (claimStopLocal, error) {
 		return claimStopLocal{Actor: hostbox.Actor{Box: "dst"}}, nil
 	}}}
 	r, err := newCompletionRuntime(local, reg, &activator.Service{})
@@ -267,7 +267,7 @@ func TestLaunchRelocationPassReadsNothingTheLoopOwns(t *testing.T) {
 	store := release.NewDirStore(t.TempDir())
 	passClaim(t, store, "a.example", relocatingOp("rel-a"))
 	reg := passRegistry(t)
-	local := &productionClaimLocal{assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: t.TempDir()}, stopLocal: func(context.Context) (claimStopLocal, error) {
+	local := &productionClaimLocal{legacyParticipation: true, assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: t.TempDir()}, stopLocal: func(context.Context) (claimStopLocal, error) {
 		return claimStopLocal{Actor: hostbox.Actor{Box: "dst"}}, nil
 	}}}
 	stepped := make(chan struct{})

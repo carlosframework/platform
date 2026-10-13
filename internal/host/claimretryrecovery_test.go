@@ -111,6 +111,7 @@ func (k *recoveryKernel) RecoverStopped(ctx context.Context, t hostguard.FenceTa
 }
 
 type recoveryFixture struct {
+	journalPath     string
 	data            genselect.Reader
 	bucket          string
 	t               *testing.T
@@ -159,12 +160,13 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	if err = os.Mkdir(filepath.Join(data, "hostguard"), 0770); err != nil {
 		t.Fatal(err)
 	}
-	journal, err := hostbox.OpenLaunchJournal(filepath.Join(t.TempDir(), "launches.db"))
+	journalPath := filepath.Join(t.TempDir(), "launches.db")
+	journal, err := hostbox.OpenLaunchJournal(journalPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { journal.Close() })
-	return &recoveryFixture{t: t, claims: st, evidence: release.NewDirStore(t.TempDir()), signer: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), guard: hostguard.Guard{DataDir: data, LockDir: t.TempDir(), Claims: hostguard.StoreReader{Store: st}}, journal: journal, kernel: &recoveryKernel{journal: journal}, now: now, recordPrelaunch: true}
+	return &recoveryFixture{journalPath: journalPath, t: t, claims: st, evidence: release.NewDirStore(t.TempDir()), signer: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), guard: hostguard.Guard{DataDir: data, LockDir: t.TempDir(), Claims: hostguard.StoreReader{Store: st}}, journal: journal, kernel: &recoveryKernel{journal: journal}, now: now, recordPrelaunch: true}
 }
 
 func (f *recoveryFixture) newID() string { f.seq++; return fmt.Sprintf("id-%d", f.seq) }

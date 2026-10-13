@@ -1,0 +1,3 @@
+# Plan 14 fix6: under merge ruling 6 the rollback target is an effect, so runningVersion retains nothing without a census; earlier overlays and the legacy freeze are unchanged.
+internal/host/rootrestart.go	rootRestartChecks.runningVersion	authority	B3	rev3=merge-ruling-6;basis=Without a census return no running build, so main's cur stays the rollback target and no record is resolved; census-backed retention unchanged.	registry:Host@151,registry:Unit@104,registry:Unit@121,whole:Route@439	173ae670856b3e93089b04f45d6356b88910f7cd8eeb7c3bc7770c9ff4ab13c9
+@coverage	internal/host	efb1aa8d275862827daeacf4955d653fb48bae69e8fccacb0efdb881334e0419

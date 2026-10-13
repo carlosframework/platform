@@ -19,7 +19,6 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
-	"golang.org/x/sys/unix"
 )
 
 type rev2Local struct{ err error }
@@ -71,37 +70,19 @@ func configureRev2Launch(t *testing.T, f *launchFixture) {
 		})
 	} else {
 		f.root.Attempts = map[string]claimLaunchAttemptReader{f.claims.obs.Claim.Op.Kind: &rev2Attempts{attempt: a, op: f.claims.obs.Claim.Op, stamp: f.target.Stamp, session: f.target.Session}}
-		writeRev2Local(t, f, "active", 1000)
-		for _, suffix := range []string{".lock", ".live"} {
-			file, err := os.OpenFile(filepath.Join(f.root.ExecLockDir, f.target.Host+suffix), os.O_CREATE|os.O_RDWR, 0660)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := file.Chmod(0660); err != nil {
-				t.Fatal(err)
-			}
-			if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { file.Close() })
-		}
 	}
+	configureLaunchParticipation(t, f)
 }
-func writeRev2Local(t *testing.T, f *launchFixture, state string, deadline int64) {
+func writeRev2Local(t *testing.T, f *launchFixture, status string, deadline int64) {
 	t.Helper()
-	s := execlease.State{V: 1, Binding: execlease.Binding{Host: f.target.Host, Incarnation: f.target.Incarnation, Op: f.target.Op, Box: f.target.Box, Enrollment: f.target.Enrollment, BootID: f.peer.BootID, ControllerID: "lease-controller"}, Process: execlease.ControllerProcess{PID: f.peer.PID, Start: f.peer.ProcessStart, KernelBootID: f.peer.BootID}, State: state, LeaseETag: "lease-etag", Expires: time.Now().Add(time.Hour), SafeUntil: deadline}
-	dir := filepath.Join(f.root.Guard.DataDir, ".hostexec")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := json.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, f.target.Host+".json"), raw, 0600); err != nil {
+	q := execlease.ExecutionRequest{Schema: 1, ID: "begin", Operation: "executionBegin", Host: f.target.Host, Incarnation: f.target.Incarnation, Stamp: f.target.Stamp, Session: f.target.Session, Op: f.target.Op}
+	r := execlease.ExecutionRecord{Schema: 1, Request: q, Peer: execlease.ControllerProcess{KernelBootID: f.peer.BootID, PID: f.peer.PID, Start: f.peer.ProcessStart}, Authority: execlease.ExecutionAuthority{Box: f.target.Box, Enrollment: f.target.Enrollment, Migration: 1, Installation: "root-installation"}, Broker: "root", Token: "root-token", Status: status, SafeUntil: deadline, LeaseETag: "root-etag", Expires: time.Now().Add(time.Minute), Replay: map[string]execlease.ExecutionReplay{}}
+	raw, _ := json.Marshal(r)
+	if err := f.root.executionState.Write(f.target.Host+".json", raw); err != nil {
 		t.Fatal(err)
 	}
 }
+
 func rev2Operation() hostclaim.Op {
 	return hostclaim.Op{Kind: hostclaim.KindRelocating, ID: "operation", Phase: "probing", Exec: "box-1", Journal: map[string]string{"install_stamp": "11"}}
 }
@@ -126,11 +107,11 @@ func TestPlan11Rev2OperationVerifierAndLocalState(t *testing.T) {
 			case "admission closed":
 				f.root.Local.(*rev2Local).err = execlease.ErrLost
 			case "released live lock":
-				if err := os.Remove(filepath.Join(f.root.ExecLockDir, f.target.Host+".live")); err != nil {
+				if err := os.Remove(filepath.Join(f.root.executionState.(*launchParticipationDisk).dir, f.target.Host+".live")); err != nil {
 					t.Fatal(err)
 				}
 			case "missing state":
-				if err := os.Remove(filepath.Join(f.root.Guard.DataDir, ".hostexec", f.target.Host+".json")); err != nil {
+				if err := os.Remove(filepath.Join(f.root.executionState.(*launchParticipationDisk).dir, f.target.Host+".json")); err != nil {
 					t.Fatal(err)
 				}
 			}

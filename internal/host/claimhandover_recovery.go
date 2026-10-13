@@ -145,6 +145,9 @@ func (h claimCrossBoxHandover) afterRecovery(ctx context.Context, prior, admitte
 	if h.Registry == nil {
 		return hostbox.ErrTypedInventory
 	}
+	if h.Inventory.Remote() || h.Guard.FenceView != nil {
+		return h.installRecoveryRemote(ctx, prior, admitted)
+	}
 	// Activate retires the prior local stamp through the descriptor-based guard.
 	// The restore hook subsequently retires the source database and marker.
 	if err = h.Guard.Activate(ctx, admitted.Host, h.Box, nil); err != nil {

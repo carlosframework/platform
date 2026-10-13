@@ -40,8 +40,9 @@ func newProofRootEnv(t *testing.T, policy func(keyFile string) string) *proofRoo
 	opt, bake, etc := t.TempDir(), t.TempDir(), t.TempDir()
 	liveTo(t, opt, observedHost, "v1")
 	reg := restartTestRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: observedHost, Kind: "instance", App: "console",
-		Channel: "canary/console", Unit: "console.service", Status: "ready"}); err != nil {
+	rt := registry.Route{Host: observedHost, Kind: "instance", App: "console",
+		Channel: "canary/console", Unit: "console.service", Status: "ready"}
+	if err := reg.Upsert(rt); err != nil {
 		t.Fatal(err)
 	}
 	seed, pubB64, err := release.GenerateKey()
@@ -73,7 +74,7 @@ func newProofRootEnv(t *testing.T, policy func(keyFile string) string) *proofRoo
 		ExecPath: release.LiveLink(opt, observedHost), ActiveEnterTimestamp: e.now.Add(-20 * time.Minute)}}}
 	e.root = proofRoot{
 		obs: proofObserver{sys: units, procExe: func(int) string { return staged }, optDir: opt,
-			now: func() time.Time { return e.now }, ready: func(registry.Route) func() error { return nil }},
+			now: func() time.Time { return e.now }, resolve: proofFixtureResolver(rt), ready: func(registry.Route) func() error { return func() error { return nil } }},
 		reg: reg, store: e.store, bakeDir: bake, policyPath: policyPath, readKey: readProvingKey,
 		logf: func(f string, a ...any) { e.logs = append(e.logs, fmt.Sprintf(f, a...)) },
 	}
@@ -391,7 +392,7 @@ func TestProofRootRecordsTheReplacedBuildBeforeAdoption(t *testing.T) {
 	clock := func() time.Time { return now }
 	root := proofRoot{
 		obs: proofObserver{sys: units, procExe: procExe, optDir: opt, now: clock,
-			ready: func(registry.Route) func() error { return nil }},
+			resolve: proofFixtureResolver(rt), ready: func(registry.Route) func() error { return func() error { return nil } }},
 		reg: reg, store: s, bakeDir: bake, policyPath: policyPath, readKey: readProvingKey,
 		logf: func(f string, a ...any) { t.Logf(f, a...) },
 	}
@@ -400,7 +401,9 @@ func TestProofRootRecordsTheReplacedBuildBeforeAdoption(t *testing.T) {
 	restart := func(host string) error {
 		units.shows, units.n = []unitProps{{ActiveState: "active", InvocationID: "b1", MainPID: 8,
 			ExecPath: link, ActiveEnterTimestamp: now}}, 0
-		recordSettled(units, procExe, opt, bake, clock)(rt)
+		if err := root.obs.recordSettled(bake)(rt); err != nil {
+			return err
+		}
 		return nil
 	}
 	if err := root.around(ctx, func() error {

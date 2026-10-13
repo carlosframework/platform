@@ -132,6 +132,7 @@ func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
 	f.answer["version:"+systemBinaryPath(f.a.optDir)] = "carlos " + build + "\n"
 	f.answer["plan:"+systemBinaryPath(f.a.optDir)] = `{"enabled":["carlos-edge.service","carlos-adopt.timer","carlos-adopt.path","carlos-stage.path","carlos-restart.path","carlos-system-update.path","carlos-system-recover.service"],"inert":["carlos-restore-verify.timer"]}`
 	f.answer["units:"+systemBinaryPath(f.a.optDir)] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-instance-control.service carlos-old-only.timer"
+	f.a.participation = updateParticipationFixture(t)
 	return f
 }
 

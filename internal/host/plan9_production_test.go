@@ -78,7 +78,7 @@ func TestPlan9ProductionLocalServingDoesNotCreateLease(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, ".hostexec"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	p := productionClaimLocal{Resources: ClaimRuntimeResources{DataDir: dir}, slots: map[string]*claimParticipation{}}
+	p := productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: dir}, slots: map[string]*claimParticipation{}}
 	c := &hostclaim.Claim{Host: "x.example", Holder: &hostclaim.Holder{Incarnation: "inc"}, Op: hostclaim.Op{Kind: hostclaim.KindServing}}
 	actor := hostbox.Actor{Box: "box", Region: "ie"}
 	selection := hostbox.Selection{Box: "box", Region: "ie", Captured: hostguard.Captured{Incarnation: "inc"}}
@@ -118,7 +118,7 @@ func TestPlan9ParticipationCleanupDoesNotWaitForItsOpeningSlot(t *testing.T) {
 	o := controller.admit(t, f)
 	controller.assembly.Reconcile = &hostbox.ReconcileAdapter{Census: &hostbox.EmptyInstallationCensus{}}
 	pending := &claimParticipation{Ready: make(chan struct{})}
-	p := &productionClaimLocal{assembly: &controller.assembly, slots: map[string]*claimParticipation{recoveryHost: pending}}
+	p := &productionClaimLocal{legacyParticipation: true, assembly: &controller.assembly, slots: map[string]*claimParticipation{recoveryHost: pending}}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	if err := p.cleanup(ctx, o, execlease.Binding{}); err != nil {
@@ -145,7 +145,7 @@ func TestPlan9ParticipationFailedOpenCanDischargeAfterPositiveCleanup(t *testing
 	close(ready)
 	slot := &claimParticipation{Ready: ready, Err: execlease.ErrLost, CleanupSucceeded: true, Captured: o,
 		Config: execlease.Config{Binding: execlease.Binding{Host: recoveryHost, Box: "box-1", Enrollment: "enrollment-1", Op: "old-op", Incarnation: o.Claim.Holder.Incarnation}, Guard: f.guard, LockDir: t.TempDir()}}
-	p := &productionClaimLocal{Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: identity, assembly: &ClaimAssembly{}, lifetime: t.Context(), slots: map[string]*claimParticipation{recoveryHost: slot}}
+	p := &productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: identity, assembly: &ClaimAssembly{}, lifetime: t.Context(), slots: map[string]*claimParticipation{recoveryHost: slot}}
 	if err := p.Prepare(t.Context(), o); err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestPlan9ParticipationCleanupSurvivesRosterWithdrawal(t *testing.T) {
 	controller := f.controller("boot-1", "controller-1", 4101, "start-1")
 	o := controller.admit(t, f)
 	controller.assembly.Reconcile = &hostbox.ReconcileAdapter{Census: &hostbox.EmptyInstallationCensus{}}
-	p := &productionClaimLocal{slots: map[string]*claimParticipation{}}
+	p := &productionClaimLocal{legacyParticipation: true, slots: map[string]*claimParticipation{}}
 	if err := p.bind(t.Context(), &controller.assembly); err != nil {
 		t.Fatal(err)
 	}
@@ -198,9 +198,9 @@ func TestPlan9RootAndAdoptLeaveStaleParticipationForAgent(t *testing.T) {
 			actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"}
 			// No cleanup dependencies: a root observer must refuse before touching
 			// the journal, root socket or lifetime locks.
-			p := productionClaimLocal{Resources: ClaimRuntimeResources{Mode: mode, DataDir: f.guard.DataDir}, assembly: &ClaimAssembly{}, lifetime: t.Context(), slots: map[string]*claimParticipation{}}
-			if err = p.prepareWith(t.Context(), actor, o); !errors.Is(err, execlease.ErrInactive) {
-				t.Fatalf("root attempted stale cleanup: %v", err)
+			p := productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: mode, DataDir: f.guard.DataDir}, assembly: &ClaimAssembly{}, lifetime: t.Context(), slots: map[string]*claimParticipation{}}
+			if err = p.prepareWith(t.Context(), actor, o); err == nil {
+				t.Fatal("root admitted without root participation")
 			}
 			after, err := os.ReadFile(path)
 			if err != nil {
@@ -235,7 +235,7 @@ func TestPlan9ParticipationDoesNotSkipPreviousAgentState(t *testing.T) {
 			t.Fatal(err)
 		}
 		actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"}
-		p := productionClaimLocal{Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: handoverRecoveryIdentity(t, actor), Store: f.claims, assembly: &ClaimAssembly{}, lifetime: t.Context(), slots: map[string]*claimParticipation{}}
+		p := productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: handoverRecoveryIdentity(t, actor), Store: f.claims, assembly: &ClaimAssembly{}, lifetime: t.Context(), slots: map[string]*claimParticipation{}}
 		// Missing cleanup proof must surface. Success would mean the scan silently
 		// skipped a surviving prior controller just because no slot exists in RAM.
 		if err := p.participate(t.Context()); !errors.Is(err, hostwrite.ErrUnavailable) {
@@ -259,7 +259,7 @@ func TestPlan9ParticipationBoundsEachClaimReadIndependently(t *testing.T) {
 	f := newRecoveryFixture(t)
 	actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"}
 	store := &plan9DeadlineStore{Store: f.claims}
-	p := productionClaimLocal{Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: handoverRecoveryIdentity(t, actor), Store: store, slots: map[string]*claimParticipation{}}
+	p := productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: handoverRecoveryIdentity(t, actor), Store: store, slots: map[string]*claimParticipation{}}
 	before := time.Now()
 	if err := p.participate(t.Context()); err != nil {
 		t.Fatal(err)

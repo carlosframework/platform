@@ -30,7 +30,12 @@ import (
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
+
+var openClaimRootAuthority = func() (rootstate.Store, error) {
+	return rootstate.Open("/var/lib/carlos-claims/authority/fences", true, false)
+}
 
 type ClaimRuntimeResources struct {
 	Mode                      string
@@ -252,6 +257,24 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	}
 	roots := map[string]string{"data": r.DataDir, "opt": r.OptDir, "units": r.UnitsDir}
 	guard := hostguard.Guard{DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}
+	var authority rootstate.Store
+	if r.Mode == "agent" {
+		guard.FenceView = rootFenceViewClient(rootJournalClient(controlsock.Path))
+	} else {
+		authority, err = openClaimRootAuthority()
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if resultErr != nil {
+				_ = authority.Close()
+			}
+		}()
+		guard.Root = hostguard.NewRootAuthorityWithInventory(authority, func(ctx context.Context, host string, c hostguard.Captured) (uint64, error) {
+			_, revision, err := inventory.Snapshot(ctx, host, c)
+			return revision, err
+		})
+	}
 	producers := &ClaimProducerSet{CloseWriters: launches.CloseWriters}
 	inputs, admissionEvidence, publicationEvidence := owners.Inputs, owners.AdmissionEvidence, owners.PublicationEvidence
 	var serving *claimServingOwners
@@ -276,7 +299,7 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 		target := hostguard.FenceTarget{Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Op: o.Claim.Op.ID, Phase: o.Claim.Op.Phase, Box: actor.Box, Region: actor.Region, Enrollment: actor.Enrollment, BootID: strings.TrimSpace(string(boot)), ControllerID: controller, ClaimETag: o.ETag, DirectoryRevision: strconv.FormatUint(actor.Revision, 10)}
 		return producers.Ensure(target, processStart, launches.RecordProducer, launches.CompleteProducer)
 	}
-	wake.Roles = &ClaimRoleAssembly{Manager: r.Manager, Journal: launches, Inventory: inventory, ManagedRoots: roots, Identity: owners.Identity, BootID: strings.TrimSpace(string(boot)), ControllerID: controller}
+	wake.Roles = &ClaimRoleAssembly{Guard: guard, Claims: store, Manager: r.Manager, Journal: launches, Inventory: inventory, ManagedRoots: roots, Identity: owners.Identity, BootID: strings.TrimSpace(string(boot)), ControllerID: controller}
 	if r.Mode == "agent" {
 		wake.Roles.Root = NewClaimRoleRootClient(controlsock.Path)
 	}
@@ -286,7 +309,7 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	// CARLOS_REGION_HA says (ruling 82's reasoning): it serves a relocation
 	// that already completed, and without a completion record it does nothing.
 	completed := &relocationCompletedHandover{Guard: guard, Identity: owners.Identity, Socket: controlsock.Path, Box: actor.Box}
-	handover := claimCrossBoxHandover{Guard: guard, Evidence: store, Box: actor.Box, Inventory: inventory, Identity: owners.Identity, Registry: r.Registry, Launches: launches}
+	handover := claimCrossBoxHandover{RecoveryRebind: recoveryRebindClient(controlsock.Path), Guard: guard, Evidence: store, Box: actor.Box, Inventory: inventory, Identity: owners.Identity, Registry: r.Registry, Launches: launches}
 	if owners.RetirementAuthority != nil {
 		handover.PublicKey = owners.RetirementAuthority.Directory.PublicKey
 		handover.Directory = owners.RetirementAuthority.Directory
@@ -368,7 +391,11 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 			return err
 		}
 		closed = true
-		return errors.Join(inventory.Close(), launches.Close())
+		var rootErr error
+		if authority != nil {
+			rootErr = authority.Close()
+		}
+		return errors.Join(rootErr, inventory.Close(), launches.Close())
 	}
 	return assembly, nil
 }

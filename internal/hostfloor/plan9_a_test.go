@@ -168,8 +168,8 @@ func TestPlan9AControllerDirCreatedWithoutFollowingLinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(t, filepath.Join(data, ".hostexec"))
-		if err := CheckControllersIdle(data); err != nil {
-			t.Fatalf("armed path still refuses: %v", err)
+		if err := (Disk{Participation: floorParticipationFixture(t)}).ControllersIdle(t.Context(), data); err != nil {
+			t.Fatalf("complete root census refused: %v", err)
 		}
 		if err := EnsureControllerDir(data, uid, gid); err != nil {
 			t.Fatalf("second run: %v", err)
@@ -245,7 +245,7 @@ func TestPlan9AControllerDirCreatedWithoutFollowingLinks(t *testing.T) {
 // so completion can tell a finished rollback from an update that never
 // changed the box.
 func TestPlan9AMarkerRecordsRollback(t *testing.T) {
-	d := Disk{Dir: t.TempDir()}
+	d := Disk{Dir: t.TempDir(), Participation: floorParticipationFixture(t)}
 	data := t.TempDir()
 	if err := os.Mkdir(filepath.Join(data, ".hostexec"), 0o700); err != nil {
 		t.Fatal(err)

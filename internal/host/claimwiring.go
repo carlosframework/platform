@@ -8,6 +8,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -20,6 +21,8 @@ type RegionalLoop interface {
 }
 
 type ClaimProviders struct {
+	guard           hostguard.Guard
+	registerLanding func(context.Context, hostclaim.Observed) error
 	moveTargetFence func(context.Context, hostclaim.Observed) (hostclaim.ReturnFence, error)
 	moveParks       *claimMoveParks
 	Delivery        schedule.DeliveryAdmission

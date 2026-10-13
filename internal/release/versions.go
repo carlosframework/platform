@@ -282,7 +282,7 @@ func ReadStagedManifest(optDir, acct, ver, app string) (*Manifest, error) {
 // PointLive atomically repoints a host's live symlink at ver's build of app.
 // It verifies ver is staged first, so a typo can't leave a dangling link
 // that would fail the unit's ExecStart on the next restart.
-func PointLive(optDir, host, acct, ver, app string) error {
+func PointLive(optDir, host, acct, ver, app string, runningVersion ...string) error {
 	target := VersionPath(optDir, acct, ver, app)
 	if _, err := os.Stat(target); err != nil {
 		return fmt.Errorf("version %q of %s is not staged (%s)", ver, app, target)
@@ -291,6 +291,53 @@ func PointLive(optDir, host, acct, ver, app string) error {
 		return err
 	}
 	link := LiveLink(optDir, host)
+	if old, err := os.Readlink(link); err == nil && old != target {
+		dir := filepath.Join(optDir, "previous")
+		// Root may have crashed after the last repoint but before restart.
+		// Keep the verified running build's pointer instead of replacing its
+		// last authority with an intermediate build that never ran.
+		if len(runningVersion) == 1 && runningVersion[0] != "" {
+			if !ValidVersion(runningVersion[0]) {
+				return os.ErrPermission
+			}
+			running := VersionPath(optDir, acct, runningVersion[0], app)
+			current, err := filepath.EvalSymlinks(link)
+			if err != nil {
+				return err
+			}
+			if running != current {
+				prior, err := filepath.EvalSymlinks(filepath.Join(dir, host))
+				if err != nil || prior != running {
+					return os.ErrPermission
+				}
+			}
+			old = running
+		}
+		if err := safefile.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+		previous := filepath.Join(dir, host)
+		pending := previous + ".tmp"
+		_ = os.Remove(pending)
+		if err := os.Symlink(old, pending); err != nil {
+			return err
+		}
+		if err := os.Rename(pending, previous); err != nil {
+			os.Remove(pending)
+			return err
+		}
+		f, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		err = f.Sync()
+		f.Close()
+		if err != nil {
+			return err
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	tmp := link + ".tmp"
 	_ = os.Remove(tmp) // a leftover temp link from a crashed swap
 	if err := os.Symlink(target, tmp); err != nil {

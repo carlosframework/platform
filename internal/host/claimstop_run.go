@@ -13,11 +13,18 @@ import (
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootparticipation"
 )
 
 func RunInstanceControl(args []string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if hostwrite.Enabled(os.Getenv) {
+		if err := rootparticipation.ActivationReady(ctx); err != nil {
+			log.Print(&ClaimDependencyError{Contracts: []string{"census", "registered verifier", "flag must stay off until Part 3 (G)"}})
+			return
+		}
+	}
 	ctx, err := claimEntryContext(ctx, os.Getenv, openDeployStore)
 	if err != nil {
 		log.Fatal(err)
@@ -50,6 +57,14 @@ func RunInstanceControl(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	execution := handler.(ClaimRootHTTP).executionRuntime
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := execution.Close(cleanup); err != nil {
+			log.Printf("instance-control: host claims shutdown: %v", err)
+		}
+	}()
 	handler, err = WithProductionClaimLaunch(startup, handler)
 	if err != nil {
 		log.Fatal(err)
@@ -64,13 +79,14 @@ func RunInstanceControl(args []string) {
 		log.Fatal(ErrClaimStopUnavailable)
 	}
 	if err := recovery.RecoverPending(startup); err != nil {
-		log.Fatal(err)
+		log.Print(err)
 	}
 	finishStartup()
+	execution.Start(ctx)
 	fenceDone := make(chan struct{})
 	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
 	defer func() { cancel(); <-fenceDone }()
-	instancectl.RunWithClaim(args, handler, heldReleaseRouteHandler(handler, claimEntryEnv(ctx)), instanceRegistryHostApp(reg))
+	instancectl.RunWithClaim(args, handler, heldReleaseRouteHandler(handler, claimEntryEnv(ctx)), rootInstallationHostApp(entry.Assembly.Guard, entry.Assembly.Claims))
 }
 
 // heldReleaseRouteHandler is the handler instancectl registers for the moves

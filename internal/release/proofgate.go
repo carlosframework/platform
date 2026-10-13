@@ -65,6 +65,7 @@ type missKey struct{ host, sha string }
 type ProofGate struct {
 	policyPath string
 	bakeDir    string
+	healthyDir string
 	now        func() time.Time
 
 	mu            sync.Mutex
@@ -78,8 +79,19 @@ type ProofGate struct {
 }
 
 func NewProofGate(policyPath, bakeDir string) *ProofGate {
-	return &ProofGate{policyPath: policyPath, bakeDir: bakeDir, now: time.Now,
+	return &ProofGate{policyPath: policyPath, bakeDir: bakeDir, healthyDir: bakeDir, now: time.Now,
 		shas: map[promotionKey]string{}, misses: map[missKey]time.Time{}, waits: map[string]ProofWait{}}
+}
+
+// NewRootProofGate keeps diagnostic output in bakeDir. Health authority is
+// always read from the root-owned history, including in the agent's gate.
+// Do not enable a D3 requirement until both current and previous builds have
+// root history. Service-owned history is not imported; enabling it earlier
+// can block an otherwise authorized promote-previous recovery without proof.
+func NewRootProofGate(policyPath, bakeDir string) *ProofGate {
+	g := NewProofGate(policyPath, bakeDir)
+	g.healthyDir = RootHealthyDir
+	return g
 }
 
 // WithClock replaces the gate's clock (tests).
@@ -261,7 +273,7 @@ func (g *ProofGate) admit(ctx context.Context, s Store, optDir string, rt regist
 	if sha == "" {
 		return v, true // no build for this platform: ensureStaged says so
 	}
-	if IsHealthy(g.bakeDir, acct, rt.App, sha) {
+	if IsHealthy(g.healthyDir, acct, rt.App, sha) {
 		g.clear(rt.Host)
 		return v, true
 	}
@@ -342,7 +354,7 @@ func (g *ProofGate) bindRecording(optDir string, rt registry.Route, ptr *Channel
 	if v.proof != nil && got == v.proof.SHA256 {
 		return true
 	}
-	if IsHealthy(g.bakeDir, acct, rt.App, got) {
+	if IsHealthy(g.healthyDir, acct, rt.App, got) {
 		return true
 	}
 	reason := fmt.Sprintf("staged sha256 %s, manifest sha256 %s", got, v.sha)

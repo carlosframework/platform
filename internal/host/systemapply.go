@@ -29,6 +29,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootparticipation"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -207,7 +208,8 @@ func productionSysOps() sysOps {
 }
 
 type systemApplier struct {
-	floor *hostfloor.Disk
+	participation *rootparticipation.Ledger
+	floor         *hostfloor.Disk
 	// floorHook, when set, decides legacy or floor-guarded state once Run
 	// holds the apply lock, so a concurrent run's marker write is never read.
 	floorHook func(*systemApplier) error

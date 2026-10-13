@@ -42,6 +42,7 @@ type RoleLaunch struct {
 	MemoryMax                    int64
 	RegisterProducer             func(context.Context, string) (RoleProducer, error)
 	Initialize                   func(context.Context) error
+	InitializeUnlocked           func(context.Context) error
 	Parent                       *cgroup.Prepared
 	ParentPath                   string
 	CgroupRoot                   string

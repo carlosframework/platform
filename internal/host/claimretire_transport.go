@@ -14,6 +14,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	execlease "github.com/carlosframework/platform/internal/hostexec"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
@@ -21,12 +22,15 @@ import (
 )
 
 type ClaimRootHTTP struct {
-	RequireNewWork func(context.Context) error
-	Journals       *hostbox.JournalService
-	Launches       *hostbox.LaunchJournal
-	Stop           ClaimStopHTTP
-	Reconcile      hostbox.ReconcileAdapter
-	Roots          map[string]string
+	executionRuntime *claimExecutionRuntime
+	Execution        *execlease.RootBroker
+	InventoryActor   func(context.Context) (hostbox.Actor, error)
+	RequireNewWork   func(context.Context) error
+	Journals         *hostbox.JournalService
+	Launches         *hostbox.LaunchJournal
+	Stop             ClaimStopHTTP
+	Reconcile        hostbox.ReconcileAdapter
+	Roots            map[string]string
 }
 
 func (h ClaimRootHTTP) RecoverPending(ctx context.Context) error {
@@ -47,10 +51,18 @@ func (h ClaimRootHTTP) RecoverPending(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	if err := h.recoverRootInventory(ctx); err != nil {
+		return err
+	}
+	if h.Execution != nil {
+		// Retained failures deny their host; recovery must not remove the
+		// socket needed to finish their existing stop protocol.
+		_ = h.Execution.Recover(ctx)
+	}
+	return ctx.Err()
 }
 func (h ClaimRootHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/claim/retire" && r.URL.Path != "/claim/handover" && r.URL.Path != "/claim/journal" {
+	if r.URL.Path != "/claim/execution" && r.URL.Path != "/claim/recovery-rebind" && r.URL.Path != "/claim/retire" && r.URL.Path != "/claim/handover" && r.URL.Path != "/claim/journal" {
 		h.Stop.ServeHTTP(w, r)
 		return
 	}
@@ -70,6 +82,14 @@ func (h ClaimRootHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if peer.UID == 0 || peer.PID <= 0 || peer.ProcessStart == "" || peer.BootID == "" || peer.ControllerID == "" {
 		http.Error(w, "refused", http.StatusForbidden)
+		return
+	}
+	if r.URL.Path == "/claim/execution" {
+		h.serveExecution(w, r, peer)
+		return
+	}
+	if r.URL.Path == "/claim/recovery-rebind" {
+		h.serveRecoveryRebind(w, r)
 		return
 	}
 	if r.URL.Path == "/claim/journal" {

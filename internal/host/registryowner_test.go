@@ -320,7 +320,9 @@ func TestRunAdoptOpensTheRegistryThroughTheHelper(t *testing.T) {
 	chain := []struct{ name, calls string }{
 		{"RunAdopt", "runAdopt("},
 		{"runAdopt", "runAdoptWithEnsureSystemUnits("},
-		{"runAdoptWithEnsureSystemUnits", "openServiceRegistry("},
+		{"runAdoptWithEnsureSystemUnits", "withClaimRootRelease("},
+		{"runAdoptWithEnsureSystemUnits", "runAdoptUnderRootRelease("},
+		{"runAdoptUnderRootRelease", "openServiceRegistry("},
 	}
 	for _, c := range chain {
 		b := body(c.name)

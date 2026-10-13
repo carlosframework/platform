@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 // WithProductionMovesHeldRelease adds the moves held-release route (Task
@@ -38,7 +39,7 @@ func WithProductionMovesHeldRelease(ctx context.Context, handler http.Handler, r
 	}
 	entry, _ := ctx.Value(claimEntryKey{}).(claimEntry)
 	a := entry.Assembly
-	if a == nil || entry.Store == nil || reg == nil || a.Guard.DataDir == "" || !filepath.IsAbs(a.ManagedRoots["opt"]) || root.Root.Stop.Authenticate == nil {
+	if a == nil || entry.Store == nil || reg == nil || a.Guard.Root == nil || a.Guard.DataDir == "" || !filepath.IsAbs(a.ManagedRoots["opt"]) || root.Root.Stop.Authenticate == nil {
 		return nil, &ClaimDependencyError{Contracts: []string{"moves Task 7b held release: production claim assembly, registry and root peer authentication"}}
 	}
 	pub, err := release.ParsePublicKey(getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
@@ -56,6 +57,7 @@ func WithProductionMovesHeldRelease(ctx context.Context, handler http.Handler, r
 		continues = a.Wake.Continue
 	}
 	root.HeldRelease = &movesHeldReleaseRoot{
+		OpenRelease:  func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) },
 		Authenticate: root.Root.Stop.Authenticate,
 		Actor:        identity.Verify,
 		Store:        store,
@@ -71,7 +73,7 @@ func WithProductionMovesHeldRelease(ctx context.Context, handler http.Handler, r
 		Selected:   hostbox.Selected,
 		Pub:        pub,
 		Ratchet:    func() *release.DigestRatchet { return pointerRatchet(true, optDir, dataDir, getenv) },
-		Proof:      func() *release.ProofGate { return release.NewProofGate(release.ProofPolicyPath, dataDir) },
+		Proof:      func() *release.ProofGate { return release.NewRootProofGate(release.ProofPolicyPath, dataDir) },
 		OptDir:     optDir,
 		DataDir:    dataDir,
 		ReceiptDir: heldReleaseReceiptDir,

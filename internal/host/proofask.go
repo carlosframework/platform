@@ -37,11 +37,10 @@ var (
 	proofGateInst *release.ProofGate
 )
 
-// agentProofGate's bake directory is dataDir(), the same directory every
-// agent pass hands release.BakeDir, so the gate's healthy-history reads and
-// not-proven refusal records land where the pass's own refusal gate looks.
+// agentProofGate reads root-observed healthy history. Its not-proven
+// diagnostics stay in dataDir(), beside the agent pass's refusal records.
 func agentProofGate() *release.ProofGate {
-	proofGateOnce.Do(func() { proofGateInst = release.NewProofGate(release.ProofPolicyPath, dataDir()) })
+	proofGateOnce.Do(func() { proofGateInst = release.NewRootProofGate(release.ProofPolicyPath, dataDir()) })
 	return proofGateInst
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 // Task 7b, the agent's side: under the claim with root's relay wired, T7's
@@ -45,6 +46,7 @@ func (f *hrFixture) relay(seen *[]heldReleaseRequest) heldReleaseRelay {
 func phase1Root(t *testing.T, h *phase1Harness, opt, data string) *movesHeldReleaseRoot {
 	t.Helper()
 	return &movesHeldReleaseRoot{
+		OpenRelease: func() (rootstate.Store, error) { return &plan14ReleaseStore{}, nil },
 		Actor: func(context.Context) (hostbox.Actor, error) {
 			return hostbox.Actor{Box: "uk-box", Region: "uk", Eligible: true}, nil
 		},

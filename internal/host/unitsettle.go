@@ -32,6 +32,9 @@ import (
 )
 
 type unitProps struct {
+	Name         string
+	FragmentPath string
+	DropInPaths  []string
 	ActiveState  string
 	SubState     string // "dead" with ActiveState inactive is a stop, not a crash
 	InvocationID string
@@ -49,13 +52,14 @@ type unitSystem interface {
 	ResetFailed(unit string) error
 	JournalTail(unit string, n int) string
 	Exe(pid int) (string, error)
+	StartTime(pid int) (string, error)
 }
 
 type systemdUnits struct{}
 
 func (systemdUnits) Show(unit string) (unitProps, error) {
 	out, err := exec.Command("systemctl", "show", unit,
-		"-p", "ActiveState", "-p", "SubState", "-p", "InvocationID", "-p", "MainPID", "-p", "NRestarts", "-p", "ExecStart", "-p", "ActiveEnterTimestamp").Output()
+		"-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "ActiveState", "-p", "SubState", "-p", "InvocationID", "-p", "MainPID", "-p", "NRestarts", "-p", "ExecStart", "-p", "ActiveEnterTimestamp").Output()
 	if err != nil {
 		return unitProps{}, fmt.Errorf("systemctl show %s: %w", unit, err)
 	}
@@ -73,6 +77,28 @@ func (systemdUnits) JournalTail(unit string, n int) string {
 
 func (systemdUnits) Exe(pid int) (string, error) {
 	return os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+}
+
+func (systemdUnits) StartTime(pid int) (string, error) {
+	if pid <= 0 {
+		return "", os.ErrPermission
+	}
+	body, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "", err
+	}
+	i := strings.LastIndexByte(string(body), ')')
+	if i < 0 {
+		return "", os.ErrPermission
+	}
+	fields := strings.Fields(string(body[i+1:]))
+	if len(fields) <= 19 {
+		return "", os.ErrPermission
+	}
+	if n, err := strconv.ParseUint(fields[19], 10, 64); err != nil || n == 0 {
+		return "", os.ErrPermission
+	}
+	return fields[19], nil
 }
 
 func systemctlVerb(verb, unit string) error {
@@ -93,6 +119,12 @@ func parseShow(out string) unitProps {
 			continue
 		}
 		switch k {
+		case "Id":
+			p.Name = v
+		case "FragmentPath":
+			p.FragmentPath = v
+		case "DropInPaths":
+			p.DropInPaths = strings.Fields(v)
 		case "ActiveState":
 			p.ActiveState = v
 		case "SubState":
@@ -126,13 +158,14 @@ func parseSystemdTime(v string) time.Time {
 }
 
 type settleOpts struct {
-	Timeout time.Duration // the whole window (CARLOS_UNIT_SETTLE)
-	Poll    time.Duration // 500ms
-	Hold    time.Duration // no-probe readiness: active this long in one invocation
-	WantDir string        // the new version's directory; MainPID's exe must be under it
-	Ready   func() error  // nil = no upstream to probe; Hold applies
-	Now     func() time.Time
-	Sleep   func(time.Duration)
+	RequireExe bool
+	Timeout    time.Duration // the whole window (CARLOS_UNIT_SETTLE)
+	Poll       time.Duration // 500ms
+	Hold       time.Duration // no-probe readiness: active this long in one invocation
+	WantDir    string        // the new version's directory; MainPID's exe must be under it
+	Ready      func() error  // nil = no upstream to probe; Hold applies
+	Now        func() time.Time
+	Sleep      func(time.Duration)
 }
 
 // errUnitStopped is settleUnit's answer for a unit that was stopped while it
@@ -206,7 +239,7 @@ func settleUnit(sys unitSystem, unit, beforeInvocation string, o settleOpts) err
 			if !binCheckSkipped {
 				exe, err := sys.Exe(p.MainPID)
 				if err != nil {
-					if errors.Is(err, os.ErrPermission) {
+					if errors.Is(err, os.ErrPermission) && !o.RequireExe {
 						// Permission error; log once and skip binary check for rest
 						log.Printf("adopt: %s: cannot read /proc/%d/exe (%v); binary check skipped", unit, p.MainPID, err)
 						binCheckSkipped = true

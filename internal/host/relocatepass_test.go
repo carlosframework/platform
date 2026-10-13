@@ -87,7 +87,7 @@ func TestRelocationRuntimeFollowsTheFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	local := &productionClaimLocal{assembly: &ClaimAssembly{Guard: hostguard.Guard{DataDir: t.TempDir()}}}
+	local := &productionClaimLocal{legacyParticipation: true, assembly: &ClaimAssembly{Guard: hostguard.Guard{DataDir: t.TempDir()}}}
 	for _, tc := range []struct {
 		claim, ha  string
 		completion bool
@@ -153,7 +153,7 @@ func TestCompletionPassChangesNothingWithoutACompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := t.TempDir()
-	local := &productionClaimLocal{assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: data}, stopLocal: func(context.Context) (claimStopLocal, error) {
+	local := &productionClaimLocal{legacyParticipation: true, assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: data}, stopLocal: func(context.Context) (claimStopLocal, error) {
 		return claimStopLocal{Actor: hostbox.Actor{Box: "dst"}}, nil
 	}}}
 	claimOnly := func(k string) string {
@@ -510,7 +510,7 @@ func TestRelocationBindsWithARegisteredMovesSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	local := &productionClaimLocal{assembly: &ClaimAssembly{Wake: &ClaimWakeAssembly{Inputs: ClaimOwnerDispatch{}}, Guard: hostguard.Guard{DataDir: t.TempDir()}}}
+	local := &productionClaimLocal{legacyParticipation: true, assembly: &ClaimAssembly{Wake: &ClaimWakeAssembly{Inputs: ClaimOwnerDispatch{}}, Guard: hostguard.Guard{DataDir: t.TempDir()}}}
 	r, err := NewRelocationRuntime(ctx, plan11Env("1", "1"), release.NewDirStore(t.TempDir()), local, ClaimProviders{}, reg, &activator.Service{}, relocationRuntimeInputs{})
 	if err != nil || r == nil || r.Worker != nil || r.Participant != nil || r.Finish == nil {
 		t.Fatalf("a runtime without the relocation owners: %+v %v", r, err)

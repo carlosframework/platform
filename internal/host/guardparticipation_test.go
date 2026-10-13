@@ -108,7 +108,7 @@ func TestSystemGuardUnpublishedKeepsRegionHAParticipation(t *testing.T) {
 	f, _ := applyHappy(t)
 	a := f.a
 	a.regionHA = true
-	a.floor = &hostfloor.Disk{Dir: systemGuardDir(a.optDir), Bucket: "bucket", PublicKey: f.pub}
+	a.floor = &hostfloor.Disk{Dir: systemGuardDir(a.optDir), Bucket: "bucket", PublicKey: f.pub, Participation: a.participation}
 	if err := os.MkdirAll(a.floor.Dir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -149,8 +149,8 @@ func TestSystemGuardUnpublishedKeepsRegionHAParticipation(t *testing.T) {
 	if err := a.Run(t.Context(), true); err == nil {
 		t.Fatal("malformed journal recovered")
 	}
-	if _, err := os.Stat(a.stagingDir()); !os.IsNotExist(err) {
-		t.Fatalf("unpublished cleanup differs from main: %v", err)
+	if _, err := os.Stat(a.stagingDir()); err != nil {
+		t.Fatalf("unresolved root recovery removed staging: %v", err)
 	}
 	if _, err := os.Stat(a.file("journal.json")); err != nil {
 		t.Fatalf("malformed journal discarded: %v", err)

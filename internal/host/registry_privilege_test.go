@@ -95,7 +95,8 @@ func TestRootRegistryRefusesPlantedFilesBeforeSQLite(t *testing.T) {
 
 func TestPrivilegedRegistryEntryPointsUseServiceBoundary(t *testing.T) {
 	for _, tc := range []struct{ file, function, opener string }{
-		{"agent.go", "runAdoptWithEnsureSystemUnits", "openServiceRegistry"},
+		{"agent.go", "runAdoptWithEnsureSystemUnits", "withClaimRootRelease"},
+		{"agent.go", "runAdoptUnderRootRelease", "openServiceRegistry"},
 		{"systemapply.go", "openSystemRegistry", "openServiceRegistry"},
 		{"claimstop_run.go", "RunInstanceControl", "openServiceRegistry"},
 		{"claimstop_run.go", "instanceRegistryHostApp", "openServiceRegistryReadOnly"},

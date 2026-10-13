@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -414,4 +415,57 @@ func shortTempDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	return dir
+}
+
+type plan14LaunchWork struct {
+	held  bool
+	calls int
+	stale bool
+}
+
+func (w *plan14LaunchWork) With(_ context.Context, _ hostwrite.Identity, fn func() error) error {
+	if w.held {
+		return hostwrite.ErrUnavailable
+	}
+	w.calls++
+	if w.stale {
+		return hostwrite.ErrUnavailable
+	}
+	w.held = true
+	defer func() { w.held = false }()
+	return fn()
+}
+func TestPlan14LaunchInitializationOutsideLock(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(strconv.FormatBool(stale), func(t *testing.T) {
+			f := newRootLaunchFixture(t)
+			work := &plan14LaunchWork{}
+			f.launch.Work = work
+			calls := 0
+			f.launch.InitializeUnlocked = func(context.Context) error {
+				if work.held {
+					t.Fatal("root RPC under agent lock")
+				}
+				calls++
+				work.stale = stale
+				return nil
+			}
+			_, _, settle, _, err := f.launch.Start(t.Context(), "main", f.attempt, f.build, f.before)
+			if stale {
+				if err == nil || len(f.root.launches) != 0 {
+					t.Fatal("stale initialization applied")
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = settle(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if calls != 1 || work.calls != 1 {
+				t.Fatal(calls, work.calls)
+			}
+		})
+	}
 }

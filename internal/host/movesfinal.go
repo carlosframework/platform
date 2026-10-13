@@ -584,7 +584,7 @@ func (f *sourceFinal) parkLocal(ctx context.Context, holder hostclaim.Holder, c 
 			return err
 		}
 	}
-	captured, err := hostguard.Capture(guard.DataDir, host)
+	captured, err := guard.Capture(host)
 	switch {
 	case errors.Is(err, hostguard.ErrNoRecord):
 		return guard.WithNoInstallation(ctx, host, f.g.Incarnation, check, work)

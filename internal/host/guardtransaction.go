@@ -140,7 +140,7 @@ func (a *systemApplier) settleGuard(tx guardTransaction, beforeCompletion func()
 		if err := hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json")); err != nil {
 			return err
 		}
-		return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "activation.json"))
+		return a.floor.EndParticipation(context.Background(), tx.ID, func() error { return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "activation.json")) })
 	}
 	if beforeCompletion != nil {
 		if err := beforeCompletion(); err != nil {
@@ -152,7 +152,7 @@ func (a *systemApplier) settleGuard(tx guardTransaction, beforeCompletion func()
 	if err = hostfloor.Durable(filepath.Join(a.floor.Dir, "completed.json"), []byte(tx.ID), 0644); err != nil {
 		return err
 	}
-	return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json"))
+	return a.floor.EndParticipation(context.Background(), tx.ID, func() error { return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json")) })
 }
 func (a *systemApplier) guardTransaction() (guardTransaction, error) {
 	raw, err := os.ReadFile(filepath.Join(a.floor.Dir, "activation.json"))
@@ -223,11 +223,14 @@ func (a *systemApplier) beginGuard(ctx context.Context, target *release.SystemPo
 // Both are terminal after the selected current image has been verified.
 func (a *systemApplier) checkGuardRecovery() error {
 	if !a.guarded() {
-		return nil
+		return a.checkUnarmedParticipationRecovery()
 	}
 	p, _, err := a.floor.Load()
-	if err != nil || p.Mode == "unpublished" {
+	if err != nil {
 		return err
+	}
+	if p.Mode == "unpublished" {
+		return a.checkUnarmedParticipationRecovery()
 	}
 	j, err := readSystemJournal(a.optDir)
 	if err != nil {
@@ -245,7 +248,7 @@ func (a *systemApplier) checkGuardRecovery() error {
 		}
 		completed, readErr := os.ReadFile(filepath.Join(a.floor.Dir, "completed.json"))
 		if readErr == nil && string(completed) == tx.ID {
-			return nil
+			return a.floor.EndParticipation(context.Background(), tx.ID, nil)
 		}
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
@@ -296,9 +299,11 @@ func (a *systemApplier) endGuard() error {
 	return a.settleGuard(tx, nil)
 }
 
-func (a *systemApplier) controllersIdle() error { return hostfloor.CheckControllersIdle(a.dataDir) }
+func (a *systemApplier) controllersIdle() error {
+	return a.participationDisk().ControllersIdle(context.Background(), a.dataDir)
+}
 
-var recoverPendingControllers = execlease.RecoverPending
+var recoverPendingControllers = recoverRootExecution
 
 // controllersRecovered lets root recover a provably dead pending controller
 // before refusing, whether or not a journal is open; a live or unreadable one
@@ -308,18 +313,47 @@ func (a *systemApplier) controllersRecovered() error {
 	if err == nil {
 		return nil
 	}
-	if recoveryErr := recoverPendingControllers(context.Background(), a.dataDir, a.floor.Dir); recoveryErr != nil {
+	guardDir := systemGuardDir(a.optDir)
+	if a.floor != nil {
+		guardDir = a.floor.Dir
+	}
+	required, checkErr := a.participationDisk().ParticipationRequired(context.Background())
+	if checkErr != nil {
+		return errors.Join(err, checkErr)
+	}
+	recover := recoverPendingControllers
+	if !required {
+		recover = execlease.RecoverPending
+	}
+	if recoveryErr := recover(context.Background(), a.dataDir, guardDir); recoveryErr != nil {
 		return errors.Join(err, recoveryErr)
 	}
 	return a.controllersIdle()
 }
 func (a *systemApplier) closeGuardJournal() error {
-	if !a.guarded() {
-		a.removeJournal()
-		return nil
+	required, err := a.participationDisk().ParticipationRequired(context.Background())
+	if err != nil {
+		return err
+	}
+	if !required {
+		if !a.guarded() {
+			a.removeJournal()
+			return nil
+		}
+		if err := hostfloor.RemoveDurable(a.file("journal.json")); err != nil {
+			return err
+		}
+		return a.endGuard()
+	}
+	active, err := a.activeFloor()
+	if err != nil {
+		return err
 	}
 	if err := hostfloor.RemoveDurable(a.file("journal.json")); err != nil {
 		return err
+	}
+	if !active {
+		return a.clearUpdateBegun()
 	}
 	return a.endGuard()
 }

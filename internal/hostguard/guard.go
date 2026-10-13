@@ -3,6 +3,7 @@ package hostguard
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/release"
@@ -39,6 +40,8 @@ func (r StoreReader) Read(ctx context.Context, host string) (hostclaim.Observed,
 }
 
 type Guard struct {
+	Root        *RootAuthority
+	FenceView   FenceViewProvider
 	DataDir     string
 	LockDir     string
 	Claims      ClaimReader
@@ -52,15 +55,46 @@ func (g Guard) locked(ctx context.Context, host string, fn func(*recordDir) erro
 	if g.DataDir == "" || ctx == nil {
 		return ErrInvalidInput
 	}
+	if g.Root != nil {
+		if g.Root.store == nil {
+			return ErrInvalidInput
+		}
+		unlock, err := g.Root.store.Lock(ctx, host+".lock")
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	dir := g.LockDir
 	if dir == "" {
 		dir = "/run/carlos/hostguard"
 	}
-	unlock, err := acquire(ctx, dir, host)
+	lockCtx := ctx
+	cancel := func() {}
+	if g.Root != nil {
+		lockCtx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+	}
+	defer cancel()
+	unlock, err := acquire(lockCtx, dir, host, g.Root != nil)
 	if err != nil {
+		// Contention and I/O errors are retryable, not hostile evidence.
+		// Only a positively unsafe lock can quarantine an installation.
+		if g.Root != nil && errors.Is(err, ErrUnsafeFile) {
+			r, readErr := g.Root.read(host)
+			if readErr == nil {
+				r.quarantined = true
+				return errors.Join(err, g.Root.write(r))
+			}
+			if !errors.Is(readErr, ErrNoRecord) {
+				return errors.Join(err, readErr)
+			}
+		}
 		return err
 	}
 	defer unlock()
+	if g.Root != nil {
+		return fn(&recordDir{root: g.Root})
+	}
 	open := g.openRecords
 	if open == nil {
 		open = openRecordDir
@@ -119,6 +153,18 @@ func (g Guard) With(ctx context.Context, host string, captured Captured, check f
 		if err != nil {
 			return err
 		}
+		if (g.Root != nil || g.FenceView != nil) && c.Holder.Stamp != captured.Stamp {
+			return ErrStampMismatch
+		}
+		if g.FenceView != nil {
+			v, err := g.FenceView(ctx, host, captured)
+			if err != nil {
+				return err
+			}
+			if err := v.admit(host, captured, c.Holder.Session); err != nil {
+				return err
+			}
+		}
 		if c.Holder.Incarnation != captured.Incarnation {
 			return ErrClaimIncarnation
 		}
@@ -141,6 +187,15 @@ func (g Guard) With(ctx context.Context, host string, captured Captured, check f
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if g.FenceView != nil {
+			v, err := g.FenceView(ctx, host, captured)
+			if err != nil {
+				return err
+			}
+			if err := v.admit(host, captured, c.Holder.Session); err != nil {
+				return err
+			}
+		}
 		return fn()
 	})
 }
@@ -149,6 +204,12 @@ func (g Guard) With(ctx context.Context, host string, captured Captured, check f
 // lets the captured installation run claim c's session. AdmissionFenced
 // reads the same, so the two cannot disagree.
 func (r record) admits(c *hostclaim.Claim, captured Captured) error {
+	if r.quarantined || r.pendingInstallation != nil || r.barrier != nil {
+		return ErrFenced
+	}
+	if r.root && (r.installation.Account != c.Holder.Account || r.installation.App != c.Holder.App) {
+		return ErrRecordIncarnation
+	}
 	if r.Incarnation != captured.Incarnation {
 		return ErrRecordIncarnation
 	}
@@ -173,14 +234,33 @@ func (r *record) retire() {
 	if r.ActiveStamp == 0 {
 		return
 	}
+	if r.root {
+		r.rootRetired = append(r.rootRetired, Captured{Incarnation: r.Incarnation, Stamp: r.ActiveStamp})
+	}
 	r.RetiredStamps = append(r.RetiredStamps, r.ActiveStamp)
-	if len(r.RetiredStamps) > 32 {
+	if !r.root && len(r.RetiredStamps) > 32 {
 		r.RetiredStamps = r.RetiredStamps[len(r.RetiredStamps)-32:]
 	}
 	r.ActiveStamp = 0
 }
 
 func (g Guard) Activate(ctx context.Context, host, box string, participant func(*hostclaim.Claim) bool) error {
+	if g.Root != nil {
+		return g.locked(ctx, host, func(d *recordDir) error {
+			c, err := g.fresh(ctx, host)
+			if err != nil {
+				return err
+			}
+			r, err := d.read(host)
+			if err != nil {
+				return err
+			}
+			if r.quarantined || r.pendingInstallation != nil || r.barrier != nil || r.Incarnation != c.Holder.Incarnation || r.ActiveStamp != c.Holder.Stamp || r.ActiveStamp == 0 || r.installation.Box != box {
+				return ErrFenced
+			}
+			return d.sync(host)
+		})
+	}
 	return g.locked(ctx, host, func(d *recordDir) error {
 		c, err := g.fresh(ctx, host)
 		if err != nil {
@@ -257,4 +337,19 @@ func (g Guard) RetireInstallation(ctx context.Context, host string, check func(*
 		}
 		return d.write(r)
 	})
+}
+
+func (g Guard) readLocked(ctx context.Context, host string, fn func(*recordDir) error) error {
+	if g.Root == nil {
+		return g.locked(ctx, host, fn)
+	}
+	if validateFileHost(host) != nil || g.Root.store == nil {
+		return ErrInvalidInput
+	}
+	unlock, err := g.Root.store.Lock(ctx, host+".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn(&recordDir{root: g.Root})
 }

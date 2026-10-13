@@ -1211,6 +1211,11 @@ func (ir *installRun) configured(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if obs.Claim.Op.Kind == hostclaim.KindLanding && cfg.registerLanding != nil {
+		if err := cfg.registerLanding(ctx, obs); err != nil {
+			return false, err
+		}
+	}
 	var pin, recovery *provision.MoveInputs
 	if ir.src.Role == roleTarget {
 		if pin = ir.src.PinInputs; pin == nil {

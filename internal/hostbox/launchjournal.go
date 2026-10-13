@@ -358,3 +358,5 @@ func (j *LaunchJournal) RecordFile(ctx context.Context, t hostguard.FenceTarget,
 		return nil
 	})
 }
+
+func (j *LaunchJournal) Remote() bool { return j != nil && j.remote != nil }

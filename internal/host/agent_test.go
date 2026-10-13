@@ -696,38 +696,13 @@ func TestMakeRestartRouteUnitNameBeatsBacking(t *testing.T) {
 // and cannot write /opt/carlos, so its stage is blocked and relayed here.
 // Everything else about it is unchanged — no activator, so every route it
 // used to try-restart by host still is.
-func TestRootRestartRouteCarriesTheNamedUnitArm(t *testing.T) {
+func TestRootRestartRouteRefusesMissingDeploymentBinding(t *testing.T) {
 	reg := restartTestRegistry(t)
-	if err := reg.Upsert(registry.Route{
-		Host: "console.carloku.com", Kind: "instance", App: "console",
-		Addr: "127.0.0.1:8090", Status: "ready", Unit: "console.service",
-	}); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
-	// A fake systemctl on PATH records the real argv this callback builds —
-	// the same recording trick TestBootstrapStagingRunsNoSystemctl uses — so
-	// this covers the production path (systemctlTryRestartUnit's exec.Command)
-	// and not just the constructor.
-	bin := t.TempDir()
-	callLog := filepath.Join(t.TempDir(), "systemctl-calls")
-	if err := os.WriteFile(filepath.Join(bin, "systemctl"),
-		[]byte("#!/bin/sh\necho \"$@\" >> "+callLog+"\n"), 0o755); err != nil {
+	if err := reg.Upsert(registry.Route{Host: "console.carloku.com", Kind: "instance", App: "console", Addr: "127.0.0.1:8090", Status: "ready", Unit: "console.service"}); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	if err := rootRestartRoute(reg, t.TempDir(), nil)("console.carloku.com"); err != nil {
-		t.Fatalf("root restart: %v", err)
-	}
-	got, err := os.ReadFile(callLog)
-	if err != nil {
-		t.Fatalf("the root pass ran no systemctl at all: %v", err)
-	}
-	// The checked arm reads the unit first (show), finds no binding it can
-	// verify from the fake's empty answer, and falls back to the plain
-	// try-restart: the argv this test pins is the last call.
-	if want := "show console.service -p ActiveState -p SubState -p InvocationID -p MainPID -p NRestarts -p ExecStart -p ActiveEnterTimestamp\ntry-restart console.service\n"; string(got) != want {
-		t.Fatalf("systemctl calls = %q, want %q", got, want)
+	if err := rootRestartRoute(reg, t.TempDir(), nil)("console.carloku.com"); err == nil {
+		t.Fatal("restarted without deployment binding")
 	}
 }
 
@@ -837,7 +812,7 @@ func TestAdoptPassRefusesToStampAVersionAWrongUnitDidNotStart(t *testing.T) {
 	log.SetOutput(&journal)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	restart := rootRestartRoute(reg, optDir, nil)
+	restart := makeRestartRoute(reg, systemctlTryRestart, agentCheckedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), nil)
 	if err := release.Pass(ctx, reg, s, pub, optDir, restart); err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
@@ -964,7 +939,7 @@ func TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart(t *testing.T) {
 	log.SetOutput(&journal)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	if err := release.Pass(ctx, reg, s, pub, optDir, rootRestartRoute(reg, optDir, nil),
+	if err := release.Pass(ctx, reg, s, pub, optDir, makeRestartRoute(reg, systemctlTryRestart, agentCheckedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), nil),
 		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))); err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
@@ -975,7 +950,7 @@ func TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart(t *testing.T) {
 	}
 	// The checked arm's show comes first (its empty fake answer verifies no
 	// binding, so the restart falls back to the plain try-restart).
-	if want := "show console.service -p ActiveState -p SubState -p InvocationID -p MainPID -p NRestarts -p ExecStart -p ActiveEnterTimestamp\ntry-restart console.service\nstart console.service\n"; string(got) != want {
+	if want := "show console.service -p Id -p FragmentPath -p DropInPaths -p ActiveState -p SubState -p InvocationID -p MainPID -p NRestarts -p ExecStart -p ActiveEnterTimestamp\ntry-restart console.service\nstart console.service\n"; string(got) != want {
 		t.Fatalf("systemctl calls = %q, want %q — the rolled-back unit must be STARTED (try-restart would no-op on it)", got, want)
 	}
 	if v, err := release.LiveVersion(optDir, "console.test"); err != nil || v != "old" {

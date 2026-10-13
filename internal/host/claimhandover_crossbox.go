@@ -42,6 +42,7 @@ func claimAdmissionHandover(box string, local, crossBox func(context.Context, ho
 // installation stamp (item 4), so the local record this box initialized for
 // the landing installation is the one the session runs under.
 type claimCrossBoxHandover struct {
+	RecoveryRebind    func(context.Context, recoveryRebindRequest) error
 	Launches          *hostbox.LaunchJournal
 	afterRecoveryRows func() error
 	PublicKey         ed25519.PublicKey

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,8 +64,30 @@ func (a *ClaimRoleAssembly) Prelaunch(ctx context.Context, o hostclaim.Observed,
 		if e != nil {
 			return e
 		}
+		if a.Journal.Remote() {
+			return nil
+		}
 		return a.Journal.Prelaunch(ctx, hostbox.LaunchInventory{ControllerPID: os.Getpid(), ProcessStart: start, Target: target, Groups: []hostbox.LaunchGroup{group}, NoState: true})
 	})
+	if err == nil && a.Journal.Remote() {
+		err = a.Journal.Prelaunch(ctx, hostbox.LaunchInventory{ControllerPID: os.Getpid(), ProcessStart: start, Target: target, Groups: []hostbox.LaunchGroup{group}, NoState: true})
+		if err == nil {
+			err = work.With(ctx, in.Identity, func() error {
+				if parent == nil {
+					return hostbox.ErrChanged
+				}
+				id, e := parent.Identity()
+				if e != nil {
+					return e
+				}
+				if id.Device != group.Device || id.Inode != group.Inode {
+					return hostbox.ErrChanged
+				}
+				return nil
+			})
+		}
+	}
+
 	if err != nil {
 		if parent != nil {
 			err = errors.Join(err, parent.Close())
@@ -137,7 +160,7 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 	launch.Spec = &hostbox.LaunchSpec{Identity: in.Identity, Executable: in.Executable, Digest: in.ExecutableSHA256, Args: append([]string(nil), in.Args...), Env: append([]string(nil), in.Env...)}
 	launch.Target, launch.Work, launch.Identity = target, work, in.Identity
 	var mu sync.Mutex
-	launch.Initialize = func(ctx context.Context) error {
+	initializeFiles := func(ctx context.Context) ([]hostbox.LaunchFile, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		files := []hostbox.LaunchFile{}
@@ -157,23 +180,25 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 				}
 			}
 			if e != nil {
-				return e
+				return nil, e
 			}
 			var stat unix.Stat_t
 			e = unix.Fstat(int(f.Fd()), &stat)
 			closeErr := f.Close()
 			if e != nil || closeErr != nil {
-				return errors.Join(e, closeErr)
+				return nil, errors.Join(e, closeErr)
 			}
 			if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1 {
-				return hostbox.ErrChanged
+				return nil, hostbox.ErrChanged
 			}
 			files = append(files, hostbox.LaunchFile{Device: uint64(stat.Dev), Inode: stat.Ino})
 		}
 		if len(files) == 0 {
-			return hostwrite.ErrUnavailable
+			return nil, hostwrite.ErrUnavailable
 		}
-		// The pre-launch record already exists; files join it before Start.
+		return files, nil
+	}
+	recordFiles := func(ctx context.Context, files []hostbox.LaunchFile) error {
 		for _, f := range files {
 			if err := a.Journal.RecordFile(ctx, target, f); err != nil {
 				return err
@@ -181,6 +206,36 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 		}
 		return nil
 	}
+	if a.Journal.Remote() {
+		launch.InitializeUnlocked = func(ctx context.Context) error {
+			var files []hostbox.LaunchFile
+			if err := work.With(ctx, in.Identity, func() error { var e error; files, e = initializeFiles(ctx); return e }); err != nil {
+				return err
+			}
+			if err := recordFiles(ctx, files); err != nil {
+				return err
+			}
+			return work.With(ctx, in.Identity, func() error {
+				again, err := initializeFiles(ctx)
+				if err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(files, again) {
+					return hostbox.ErrChanged
+				}
+				return nil
+			})
+		}
+	} else {
+		launch.Initialize = func(ctx context.Context) error {
+			files, err := initializeFiles(ctx)
+			if err != nil {
+				return err
+			}
+			return recordFiles(ctx, files)
+		}
+	}
+
 	launch.Executable = func(ctx context.Context, cmd *exec.Cmd) (*os.File, error) {
 		return verifiedClaimExecutable(ctx, cmd, in.Executable, in.ExecutableSHA256)
 	}
@@ -291,6 +346,9 @@ func (a *ClaimRoleAssembly) PrepareState(ctx context.Context, o hostclaim.Observ
 	actor, err := a.Identity.Verify(ctx)
 	if err != nil {
 		return err
+	}
+	if a.Inventory.Remote() {
+		return a.prepareStateRemote(ctx, o, work, in, actor)
 	}
 	return work.With(ctx, in.Identity, func() error {
 		h := o.Claim.Holder

@@ -16,8 +16,10 @@ import (
 )
 
 type recordDir struct {
-	fd    int
-	fsync func(int) error
+	snapshot *record
+	root     *RootAuthority
+	fd       int
+	fsync    func(int) error
 }
 
 func openDirectory(path string) (int, error) {
@@ -76,6 +78,15 @@ func (d *recordDir) openRecord(host string) (*os.File, error) {
 }
 
 func (d *recordDir) read(host string) (record, error) {
+	if d.snapshot != nil {
+		if d.snapshot.Host != host {
+			return record{}, ErrInvalidHost
+		}
+		return *d.snapshot, nil
+	}
+	if d.root != nil {
+		return d.root.read(host)
+	}
 	f, err := d.openRecord(host)
 	if err != nil {
 		return record{}, err
@@ -89,6 +100,16 @@ func (d *recordDir) read(host string) (record, error) {
 }
 
 func (d *recordDir) sync(host string) error {
+	if d.snapshot != nil {
+		return ErrFenced
+	}
+	if d.root != nil {
+		r, err := d.root.read(host)
+		if err != nil {
+			return err
+		}
+		return d.root.write(r)
+	}
 	f, err := d.openRecord(host)
 	if err != nil {
 		return err
@@ -101,6 +122,12 @@ func (d *recordDir) sync(host string) error {
 }
 
 func (d *recordDir) write(r record) error {
+	if d.snapshot != nil {
+		return ErrFenced
+	}
+	if d.root != nil {
+		return d.root.write(r)
+	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err

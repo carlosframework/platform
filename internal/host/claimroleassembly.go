@@ -16,9 +16,12 @@ import (
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 type ClaimRoleAssembly struct {
+	Guard  hostguard.Guard
+	Claims release.Store
 	// Root is the reservation-bearing isolated root launch protocol (claim
 	// Plan 11, R10). Nil keeps every claimed launch refused at Preflight.
 	prepareGroup         func(string, cgroup.Limit) (*cgroup.Prepared, hostbox.LaunchGroup, error)

@@ -26,17 +26,25 @@ type Captured struct {
 }
 
 type record struct {
-	V             int            `json:"v"`
-	Host          string         `json:"host"`
-	Incarnation   string         `json:"incarnation"`
-	ActiveStamp   uint64         `json:"active_stamp"`
-	RetiredStamps []uint64       `json:"retired_stamps"`
-	ActiveFence   *FenceTarget   `json:"active_fence,omitempty"`
-	FenceJournal  []FenceReceipt `json:"fence_journal,omitempty"`
+	quarantined         bool
+	root                bool
+	installation        RootInstallation
+	rootRetired         []Captured
+	rebindCommit        []byte
+	pendingInventory    []byte
+	pendingInstallation *RootInstallation
+	barrier             *FenceTarget
+	V                   int            `json:"v"`
+	Host                string         `json:"host"`
+	Incarnation         string         `json:"incarnation"`
+	ActiveStamp         uint64         `json:"active_stamp"`
+	RetiredStamps       []uint64       `json:"retired_stamps"`
+	ActiveFence         *FenceTarget   `json:"active_fence,omitempty"`
+	FenceJournal        []FenceReceipt `json:"fence_journal,omitempty"`
 }
 
 func (r record) validate(host string) error {
-	if r.V != 1 || r.Host != host || !controlname.ValidHostShape(host) || r.Incarnation == "" || len(r.RetiredStamps) > 32 {
+	if r.V != 1 || r.Host != host || !controlname.ValidHostShape(host) || r.Incarnation == "" || (!r.root && len(r.RetiredStamps) > 32) {
 		return ErrMalformedRecord
 	}
 	var previous uint64

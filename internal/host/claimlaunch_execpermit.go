@@ -25,11 +25,11 @@ func (h *ClaimLaunchRoot) execPermit(ctx context.Context, q hostbox.RoleLaunchRe
 	// Serving also gets a finite start window. An operation's lease may only
 	// shorten it; a later renewal cannot extend this reservation's permit.
 	until := boot + int64(30*time.Second)
+	state, err := h.readExecution(ctx, o.Claim)
+	if err != nil {
+		return instancectl.ClaimExecPermit{}, err
+	}
 	if o.Claim.Op.Kind != hostclaim.KindServing {
-		state, err := execlease.InspectLocal(h.Guard.DataDir, r.Target.Host)
-		if err != nil {
-			return instancectl.ClaimExecPermit{}, err
-		}
 		if state.SafeUntil < until {
 			until = state.SafeUntil
 		}

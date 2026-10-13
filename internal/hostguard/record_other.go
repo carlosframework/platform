@@ -2,7 +2,10 @@
 
 package hostguard
 
-type recordDir struct{}
+type recordDir struct {
+	root     *RootAuthority
+	snapshot *record
+}
 
 func openRecordDir(string) (*recordDir, error) { return nil, ErrUnsupported }
 func (*recordDir) close()                      {}

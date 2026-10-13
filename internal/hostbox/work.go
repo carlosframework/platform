@@ -58,7 +58,7 @@ func (s WorkSource) Select(ctx context.Context, host, action string) (hostwrite.
 	if ctx == nil || s.Box == "" || s.Region == "" || action == "" || s.Guard.Claims == nil || s.Policy == nil || s.Local == nil || s.Now == nil {
 		return nil, ErrUnsupported
 	}
-	captured, err := hostguard.Capture(s.Guard.DataDir, host)
+	captured, err := s.Guard.Capture(host)
 	if err != nil {
 		return nil, err
 	}

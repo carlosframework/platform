@@ -197,5 +197,18 @@ func LivePins(optDir string) (map[string]bool, error) {
 			pins[ver] = true
 		}
 	}
+	entries, err = os.ReadDir(filepath.Join(optDir, "previous"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(optDir, "previous", e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if ver := versionOfTarget(optDir, target); ver != "" {
+			pins[ver] = true
+		}
+	}
 	return pins, nil
 }

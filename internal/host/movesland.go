@@ -498,17 +498,6 @@ func (l *landingRun) checking(ctx context.Context) (bool, error) {
 			return l.markRollback(ctx, provision.RollbackClaimWired)
 		}
 	}
-	rt, err := l.route()
-	if err != nil {
-		return false, err
-	}
-	if rt.DBPath != l.dbPath() {
-		log.Printf("moves: %s: the held row's database is at %s, not the flat %s", host, rt.DBPath, l.dbPath())
-		return l.markRollback(ctx, provision.RollbackLandingLayout)
-	}
-	if !registry.IsHold(rt.Status) || rt.HoldOp != id {
-		return false, fmt.Errorf("the registry row is %q held by %q, not held by landing %s", rt.Status, rt.HoldOp, id)
-	}
 	obs, err := l.claim(ctx)
 	if err != nil {
 		return false, err
@@ -531,6 +520,22 @@ func (l *landingRun) checking(ctx context.Context) (bool, error) {
 	}
 	if cfg.Box == "" || obs.Claim.Op.Exec != cfg.Box {
 		return false, fmt.Errorf("move %s: the claim's executor is %q, not this box", id, obs.Claim.Op.Exec)
+	}
+	if cfg.registerLanding != nil {
+		if err := cfg.registerLanding(ctx, obs); err != nil {
+			return false, err
+		}
+	}
+	rt, err := l.route()
+	if err != nil {
+		return false, err
+	}
+	if rt.DBPath != l.dbPath() {
+		log.Printf("moves: %s: the held row's database is at %s, not the flat %s", host, rt.DBPath, l.dbPath())
+		return l.markRollback(ctx, provision.RollbackLandingLayout)
+	}
+	if !registry.IsHold(rt.Status) || rt.HoldOp != id {
+		return false, fmt.Errorf("the registry row is %q held by %q, not held by landing %s", rt.Status, rt.HoldOp, id)
 	}
 	holder := *obs.Claim.Holder
 	if _, err := writerLease(cfg.OwnPrefix, host, holder); err != nil {

@@ -27,7 +27,7 @@ func AdmissionFenceClosed(g hostguard.Guard) func(context.Context, hostclaim.Obs
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		captured, err := hostguard.Capture(g.DataDir, o.Host)
+		captured, err := g.Capture(o.Host)
 		if err != nil {
 			return false, err
 		}

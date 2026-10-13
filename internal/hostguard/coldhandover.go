@@ -44,6 +44,9 @@ func (g Guard) BeginColdHandover(ctx context.Context, prior, barrier FenceTarget
 		}
 		copied := barrier
 		r.ActiveFence = &copied
+		if r.root {
+			r.barrier = &copied
+		}
 		return d.write(r)
 	})
 }
@@ -64,7 +67,13 @@ func (g Guard) CompleteColdHandover(ctx context.Context, barrier FenceTarget, al
 			return err
 		}
 		if alreadyComplete && r.Incarnation == barrier.Incarnation && r.ActiveStamp == barrier.Stamp && r.ActiveFence == nil {
-			return d.sync(barrier.Host)
+			if g.Root == nil {
+				return d.sync(barrier.Host)
+			}
+			if err := g.refreshRootInventory(ctx, &r); err != nil {
+				return err
+			}
+			return d.write(r)
 		}
 		if r.ActiveFence == nil || *r.ActiveFence != barrier || r.Incarnation != barrier.Incarnation {
 			return ErrFenceTarget
@@ -77,13 +86,17 @@ func (g Guard) CompleteColdHandover(ctx context.Context, barrier FenceTarget, al
 			r.ActiveStamp = barrier.Stamp
 		}
 		r.ActiveFence = nil
+		r.barrier = nil
+		if err := g.refreshRootInventory(ctx, &r); err != nil {
+			return err
+		}
 		return d.write(r)
 	})
 }
 
 func (g Guard) CompletedColdPredecessor(ctx context.Context, host string, captured Captured, session uint64, op, phase string) (FenceReceipt, error) {
 	var found FenceReceipt
-	err := g.locked(ctx, host, func(d *recordDir) error {
+	err := g.fenceLocked(ctx, host, captured, func(d *recordDir) error {
 		r, err := d.read(host)
 		if err != nil {
 			return err
@@ -103,4 +116,35 @@ func (g Guard) CompletedColdPredecessor(ctx context.Context, host string, captur
 		return nil
 	})
 	return found, err
+}
+
+func (g Guard) AbandonColdHandover(ctx context.Context, barrier FenceTarget) error {
+	if g.Root == nil {
+		return ErrUnsupported
+	}
+	return g.readLocked(ctx, barrier.Host, func(d *recordDir) error {
+		c, err := g.fresh(ctx, barrier.Host)
+		if err != nil {
+			return err
+		}
+		if c.Holder.Incarnation == barrier.Incarnation && (c.Holder.Stamp < barrier.Stamp || c.Holder.Session <= barrier.Session) {
+			return ErrFenced
+		}
+		r, err := d.read(barrier.Host)
+		if err != nil {
+			return err
+		}
+		if r.barrier == nil {
+			return nil
+		}
+		if *r.barrier != barrier {
+			return ErrFenceTarget
+		}
+		r.rootRetired = append(r.rootRetired, Captured{Incarnation: barrier.Incarnation, Stamp: barrier.Stamp})
+		r.barrier = nil
+		if r.ActiveFence != nil && *r.ActiveFence == barrier {
+			r.ActiveFence = nil
+		}
+		return d.write(r)
+	})
 }

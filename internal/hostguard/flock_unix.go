@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func acquire(ctx context.Context, dir, host string) (func(), error) {
+func acquire(ctx context.Context, dir, host string, verifyOwner ...bool) (func(), error) {
 	if ctx == nil {
 		return nil, ErrInvalidInput
 	}
@@ -26,6 +26,17 @@ func acquire(ctx context.Context, dir, host string) (func(), error) {
 		return nil, err
 	}
 	defer unix.Close(dirFD)
+	var parent unix.Stat_t
+	if err := unix.Fstat(dirFD, &parent); err != nil {
+		return nil, err
+	}
+	unsafe := func(st unix.Stat_t) bool {
+		return st.Mode&unix.S_IFMT != unix.S_IFREG || (len(verifyOwner) == 1 && verifyOwner[0] && st.Uid != 0 && st.Uid != parent.Uid)
+	}
+	var prior unix.Stat_t
+	if err := unix.Fstatat(dirFD, host+".lock", &prior, unix.AT_SYMLINK_NOFOLLOW); err == nil && unsafe(prior) {
+		return nil, ErrUnsafeFile
+	}
 	flags := unix.O_RDWR | unix.O_CREAT | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
 	fd, err := unix.Openat(dirFD, host+".lock", flags|unix.O_EXCL, 0660)
 	created := err == nil
@@ -33,6 +44,9 @@ func acquire(ctx context.Context, dir, host string) (func(), error) {
 		fd, err = unix.Openat(dirFD, host+".lock", flags, 0660)
 	}
 	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EISDIR) {
+			return nil, ErrUnsafeFile
+		}
 		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), host+".lock")
@@ -41,7 +55,7 @@ func acquire(ctx context.Context, dir, host string) (func(), error) {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return fail(err)
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+	if unsafe(st) {
 		return fail(ErrUnsafeFile)
 	}
 	if created || st.Mode&07777 != 0660 {
@@ -49,8 +63,7 @@ func acquire(ctx context.Context, dir, host string) (func(), error) {
 			return fail(err)
 		}
 	}
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
+	delay := 10 * time.Millisecond
 	for {
 		if err := ctx.Err(); err != nil {
 			return fail(err)
@@ -67,10 +80,13 @@ func acquire(ctx context.Context, dir, host string) (func(), error) {
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
 			return fail(err)
 		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return fail(ctx.Err())
-		case <-tick.C:
+		case <-timer.C:
 		}
+		delay = min(2*delay, 100*time.Millisecond)
 	}
 }

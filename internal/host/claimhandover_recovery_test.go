@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -136,7 +137,31 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 			if err = inventory.WriteStopInventory(ctx, in); err != nil {
 				t.Fatal(err)
 			}
-			root := ClaimRootHTTP{Launches: f.journal, Stop: ClaimStopHTTP{Coordinator: f.root(recoveryStopDrain{}), Authenticate: func(context.Context, net.Conn) (StopPeer, error) { return f.peer, nil }}, Roots: map[string]string{"data": f.guard.DataDir}, Reconcile: hostbox.ReconcileAdapter{Box: "box-1", Enrollment: "enrollment-1", Registry: reg, Inventory: inventory, Retirement: hostbox.TypedRetirement{JournalDir: filepath.Join(base, "retire")}}}
+
+			rootGuard := f.guard
+			rootGuard.Root = hostguard.NewRootAuthorityWithInventory(&rollbackDisk{dir: t.TempDir()}, func(ctx context.Context, host string, c hostguard.Captured) (uint64, error) {
+				_, revision, err := inventory.Snapshot(ctx, host, c)
+				return revision, err
+			})
+			held := prior.Claim.Holder
+			if err := rootGuard.EstablishRoot(ctx, hostguard.RootInstallation{Host: prior.Host, Incarnation: held.Incarnation, Stamp: held.Stamp, Account: held.Account, App: held.App, Record: held.Key, Box: "box-1", Enrollment: "enrollment-1", Migration: 1, InventoryRevision: 1}, func(*hostclaim.Claim) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			observedFence := prior
+			observedFence.ETag = receipt.Target.ClaimETag
+			rootGuard.Claims = rootViewClaimReader{obs: observedFence}
+			if _, err := rootGuard.BeginFence(ctx, receipt.Target); err != nil {
+				t.Fatal("root fence setup", err)
+			}
+			if err := rootGuard.CompleteFence(ctx, receipt.Target, receipt.Bytes, receipt.EvidenceAt, func(_ context.Context, target hostguard.FenceTarget, body []byte, at time.Time) error {
+				return verifyRetirementReceipt(ctx, hostguard.FenceReceipt{Target: target, Bytes: body, EvidenceAt: at})
+			}); err != nil {
+				t.Fatal("root receipt setup", err)
+			}
+			rootGuard.Claims = f.guard.Claims
+			coordinator := f.root(recoveryStopDrain{})
+			coordinator.Guard = rootGuard
+			root := ClaimRootHTTP{Launches: f.journal, Stop: ClaimStopHTTP{Coordinator: coordinator, Authenticate: func(context.Context, net.Conn) (StopPeer, error) { return f.peer, nil }}, Roots: map[string]string{"data": f.guard.DataDir}, Reconcile: hostbox.ReconcileAdapter{Box: "box-1", Enrollment: "enrollment-1", Registry: reg, Inventory: inventory, Retirement: hostbox.TypedRetirement{JournalDir: filepath.Join(base, "retire")}}}
 			socket := startRetirementRecoveryTransport(t, root)
 			unauthenticated := root
 			unauthenticated.Stop.Authenticate = func(context.Context, net.Conn) (StopPeer, error) { return StopPeer{}, errors.New("unknown requester") }
@@ -199,7 +224,7 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 			if body, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(body)) != next.Claim.Holder.Generation {
 				t.Fatalf("next wake generation: %q %v", body, err)
 			}
-			replayed, err := f.guard.FenceReceiptFor(ctx, receipt.Target)
+			replayed, err := rootGuard.FenceReceiptFor(ctx, receipt.Target)
 			if err != nil || !bytes.Equal(replayed.Bytes, receipt.Bytes) || !replayed.EvidenceAt.Equal(receipt.EvidenceAt) || replayed.Target != receipt.Target {
 				t.Fatalf("handover rewrote predecessor evidence: %+v %v", replayed, err)
 			}

@@ -108,7 +108,7 @@ func TestCompletionPassThenFirstServingWakeWithRegionHAOff(t *testing.T) {
 	// mode alone, main's own participation owner and discharge.
 	identity := handoverRecoveryIdentity(t, local.Actor)
 	bound := &ClaimAssembly{Claims: f.claims, Guard: f.guard, stopLocal: func(context.Context) (claimStopLocal, error) { return local, nil }}
-	owner := &productionClaimLocal{Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: identity, Store: f.claims,
+	owner := &productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: identity, Store: f.claims,
 		slots: map[string]*claimParticipation{}, assembly: bound, lifetime: ctx}
 	claimOnly := func(k string) string {
 		if k == "CARLOS_HOST_CLAIM" {

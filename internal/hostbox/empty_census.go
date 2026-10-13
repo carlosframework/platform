@@ -72,6 +72,10 @@ func (c EmptyInstallationCensus) CheckHeld(ctx context.Context, obs hostclaim.Ob
 	if err != nil {
 		return err
 	}
+	return c.checkHeldInventory(selected, own, in)
+}
+
+func (c EmptyInstallationCensus) checkHeldInventory(selected RecordSelection, own registry.ClaimOwnership, in StopInventory) error {
 	if !in.Complete || in.Host != selected.Host || in.Incarnation != own.ClaimIncarnation || in.InstallationStamp != own.ClaimStamp || in.Box != c.Box || in.Enrollment != c.Enrollment {
 		return ErrTypedInventory
 	}
@@ -92,6 +96,15 @@ func (c EmptyInstallationCensus) CheckHeld(ctx context.Context, obs hostclaim.Ob
 }
 
 func (c EmptyInstallationCensus) CheckLocal(ctx context.Context, obs hostclaim.Observed, selected RecordSelection) error {
+	return c.checkLocal(ctx, obs, selected, registry.ClaimOwnership{})
+}
+func (c EmptyInstallationCensus) CheckRootRegisteredRow(ctx context.Context, obs hostclaim.Observed, selected RecordSelection, owner registry.ClaimOwnership) error {
+	if !owner.Valid() {
+		return ErrTypedInventory
+	}
+	return c.checkLocal(ctx, obs, selected, owner)
+}
+func (c EmptyInstallationCensus) checkLocal(ctx context.Context, obs hostclaim.Observed, selected RecordSelection, registered registry.ClaimOwnership) error {
 	if c.Inventory == nil || c.Registry == nil || c.Launches == nil || obs.Claim == nil || len(c.Roots) == 0 || c.Box == "" || c.Enrollment == "" || c.DirectoryRevision == "" {
 		return ErrUnsupported
 	}
@@ -134,7 +147,7 @@ func (c EmptyInstallationCensus) CheckLocal(ctx context.Context, obs hostclaim.O
 		return err
 	}
 	for _, row := range rows {
-		if row.Host == selected.Host {
+		if row.Host == selected.Host && (!registered.Valid() || row.ClaimOwnership != registered) {
 			return ErrTypedInventory
 		}
 	}

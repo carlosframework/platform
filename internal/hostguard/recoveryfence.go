@@ -8,17 +8,20 @@ import (
 )
 
 func (g Guard) PendingFences(ctx context.Context) ([]FenceTarget, error) {
-	entries, err := os.ReadDir(filepath.Join(g.DataDir, "hostguard"))
+	if g.FenceView != nil {
+		return nil, ErrUnsupported
+	}
+	names, err := g.recordNames()
 	if err != nil {
 		return nil, err
 	}
 	var out []FenceTarget
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		host := strings.TrimSuffix(entry.Name(), ".json")
-		err := g.locked(ctx, host, func(d *recordDir) error {
+		host := strings.TrimSuffix(name, ".json")
+		err := g.readLocked(ctx, host, func(d *recordDir) error {
 			r, err := d.read(host)
 			if err != nil {
 				return err
@@ -41,7 +44,7 @@ func (g Guard) PendingFences(ctx context.Context) ([]FenceTarget, error) {
 	return out, nil
 }
 func (g Guard) ResumeFence(ctx context.Context, target FenceTarget) error {
-	return g.locked(ctx, target.Host, func(d *recordDir) error {
+	return g.fenceLocked(ctx, target.Host, Captured{Incarnation: target.Incarnation, Stamp: target.Stamp}, func(d *recordDir) error {
 		r, err := d.read(target.Host)
 		if err != nil {
 			return err
@@ -55,7 +58,7 @@ func (g Guard) ResumeFence(ctx context.Context, target FenceTarget) error {
 
 func (g Guard) ExistingFence(ctx context.Context, want FenceTarget) (FenceTarget, error) {
 	var found FenceTarget
-	err := g.locked(ctx, want.Host, func(d *recordDir) error {
+	err := g.fenceLocked(ctx, want.Host, Captured{Incarnation: want.Incarnation, Stamp: want.Stamp}, func(d *recordDir) error {
 		r, err := d.read(want.Host)
 		if err != nil {
 			return err
@@ -67,4 +70,21 @@ func (g Guard) ExistingFence(ctx context.Context, want FenceTarget) (FenceTarget
 		return nil
 	})
 	return found, err
+}
+
+func (g Guard) recordNames() ([]string, error) {
+	if g.Root != nil {
+		return g.Root.store.Names()
+	}
+	entries, err := os.ReadDir(filepath.Join(g.DataDir, "hostguard"))
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			names = append(names, entry.Name())
+		}
+	}
+	return names, nil
 }

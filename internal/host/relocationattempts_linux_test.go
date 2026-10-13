@@ -167,7 +167,15 @@ func TestRootAuthorizesAReservationTheRelocationJournalHolds(t *testing.T) {
 	admitted := f.admit(f.read(), in)
 	h := admitted.Claim.Holder
 	enrollment := strings.Repeat("a", 32)
-	peer := StopPeer{UID: 1001, PID: 42, ProcessStart: "start-42", BootID: "boot-1", ControllerID: "controller-1"}
+	boot, err := execlease.BootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := claimConstructionProcessStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := StopPeer{UID: 1001, PID: os.Getpid(), ProcessStart: start, BootID: boot, ControllerID: "controller-1"}
 	target := hostguard.FenceTarget{Region: "ie", Host: roHost, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Op: roOp, Phase: hostclaim.PhaseRelocatingProbing, Box: "dst", Enrollment: enrollment, BootID: peer.BootID, ControllerID: peer.ControllerID, ClaimETag: admitted.ETag, DirectoryRevision: "7"}
 
 	// The agent's side: the journal Reserve writes for the admitted session.
@@ -191,25 +199,7 @@ func TestRootAuthorizesAReservationTheRelocationJournalHolds(t *testing.T) {
 			return hostbox.Actor{Box: "dst", Enrollment: enrollment, Revision: 7, Region: "ie", Eligible: true}, nil
 		},
 		Kernel: kernel}
-	state := execlease.State{V: 1, Binding: execlease.Binding{Host: roHost, Incarnation: h.Incarnation, Op: roOp, Box: "dst", Enrollment: enrollment, BootID: peer.BootID, ControllerID: "lease-controller"},
-		Process: execlease.ControllerProcess{PID: peer.PID, Start: peer.ProcessStart, KernelBootID: peer.BootID}, State: "active", LeaseETag: "lease-etag", Expires: time.Now().Add(time.Hour), SafeUntil: 1000}
-	if err := os.MkdirAll(filepath.Join(dataDir, ".hostexec"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	raw, _ := json.Marshal(state)
-	if err := os.WriteFile(filepath.Join(dataDir, ".hostexec", roHost+".json"), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, suffix := range []string{".lock", ".live"} {
-		file, err := os.OpenFile(filepath.Join(root.ExecLockDir, roHost+suffix), os.O_CREATE|os.O_RDWR, 0o660)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { file.Close() })
-	}
+	configureLaunchParticipation(t, &launchFixture{root: root, peer: peer, target: target, claims: &launchClaims{obs: admitted}})
 	spec := &hostbox.LaunchSpec{Identity: in.Identity, Executable: in.Executable, Digest: in.ExecutableSHA256, Args: in.Args, Env: in.Env}
 	reservation := hostbox.LaunchReservation{ID: a.ID + ":main", Role: "main", InvocationID: a.InvocationID, Inputs: a.LaunchInputs, Target: target, Group: hostbox.LaunchGroup{RelativePath: instancectl.ClaimUnitControlGroup(roHost)}, Executable: exe}
 	q := hostbox.RoleLaunchRequest{V: hostbox.RoleLaunchV, Op: hostbox.RoleLaunchStart, Spec: spec, Reservation: &reservation, Executable: in.Executable, MemoryMax: cgroup.TierDefault.MemoryMax}

@@ -293,16 +293,18 @@ func TestPlan9AGuardArmRefusesUpdateState(t *testing.T) {
 	}
 }
 
-// M1-2: guard-arm creates the controller directory, owned by the service
-// account, so the armed update path can prove no controller is active.
+// M1-2: guard-arm creates the service-owned controller hint directory.
+// Root census and launch completeness independently authorize an update.
 func TestPlan9AGuardArmCreatesControllerDir(t *testing.T) {
 	f, id := guardRecoveryFixture(t)
 	a := f.a
 	if err := os.RemoveAll(filepath.Join(a.dataDir, hostexecDir)); err != nil {
 		t.Fatal(err)
 	}
+	verify := a.floor.Participation.VerifyLaunches
+	a.floor.Participation.VerifyLaunches = nil
 	if err := a.floor.Begin(id, a.dataDir); err == nil {
-		t.Fatal("precondition: armed update began without a controller directory")
+		t.Fatal("precondition: update began without root completeness")
 	}
 	me, err := user.Current()
 	if err != nil {
@@ -322,6 +324,10 @@ func TestPlan9AGuardArmCreatesControllerDir(t *testing.T) {
 	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o770 {
 		t.Fatalf("controller dir = %v, %v", fi, err)
 	}
+	if err := a.floor.Begin(id, a.dataDir); err == nil {
+		t.Fatal("agent directory replaced root completeness")
+	}
+	a.floor.Participation.VerifyLaunches = verify
 	if err := a.floor.Begin(id, a.dataDir); err != nil {
 		t.Fatalf("armed update still refused: %v", err)
 	}

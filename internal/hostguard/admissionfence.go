@@ -1,6 +1,9 @@
 package hostguard
 
-import "github.com/carlosframework/platform/internal/hostclaim"
+import (
+	"context"
+	"github.com/carlosframework/platform/internal/hostclaim"
+)
 
 // AdmissionFenced reports whether the host's admission is closed for the
 // installation and session captured names on claim c. It is With's own
@@ -25,6 +28,25 @@ func (g Guard) AdmissionFenced(host string, c *hostclaim.Claim, captured Capture
 	}
 	if c.Holder.Incarnation != captured.Incarnation {
 		return false, ErrClaimIncarnation
+	}
+	if g.Root != nil {
+		r, err := g.Root.read(host)
+		if err != nil {
+			return false, err
+		}
+		return r.admits(c, captured) != nil, nil
+	}
+	if g.FenceView != nil {
+		v, err := g.FenceView(context.Background(), host, captured)
+		if err != nil {
+			return false, err
+		}
+		if err := v.validate(host, captured); err != nil {
+			return false, err
+		}
+		if v.admit(host, captured, c.Holder.Session) != nil {
+			return true, nil
+		}
 	}
 	r, err := readRecord(g.DataDir, host)
 	if err != nil {

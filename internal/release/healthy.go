@@ -43,6 +43,9 @@ func healthyPath(bakeDir, acct, app string) (string, error) {
 }
 
 func ReadHealthy(bakeDir, acct, app string) []HealthyBuild {
+	if bakeDir == RootHealthyDir {
+		return readRootHealthy(acct, app)
+	}
 	p, err := healthyPath(bakeDir, acct, app)
 	if err != nil {
 		return nil
@@ -75,6 +78,9 @@ func IsHealthy(bakeDir, acct, app, sha string) bool {
 // and the newest healthyMax builds. Written atomically and world-readable,
 // because the reader is the sandboxed agent.
 func RecordHealthy(bakeDir, acct, app string, b HealthyBuild) error {
+	if bakeDir == RootHealthyDir {
+		return recordRootHealthy(acct, app, b)
+	}
 	p, err := healthyPath(bakeDir, acct, app)
 	if err != nil {
 		return err

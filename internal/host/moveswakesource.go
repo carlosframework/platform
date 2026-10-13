@@ -146,7 +146,7 @@ func (s *movesWakeSources) Open(ctx context.Context, store release.Store, data l
 		EnvKey: envKey, Admitted: MovesRecordAdmittedAttempts,
 		Works:   read.HeldWork,
 		Render:  movesProbeRender(store, priv, s.DataDir, actor.Box),
-		Release: heldReleaseProbeRelease(via, store, actor.Box, s.OptDir, s.DataDir, release.NewProofGate(release.ProofPolicyPath, s.DataDir)),
+		Release: heldReleaseProbeRelease(via, store, actor.Box, s.OptDir, s.DataDir, release.NewRootProofGate(release.ProofPolicyPath, s.DataDir)),
 		NewID:   s.newID, Now: s.now, Page: PageOperator}
 	if !owners.valid() {
 		return ClaimMovesOwners{}, nil, hostwrite.ErrUnavailable

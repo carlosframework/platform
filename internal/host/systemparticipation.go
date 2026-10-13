@@ -1,9 +1,11 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/rootparticipation"
 	"os"
 	"path/filepath"
 	"time"
@@ -11,20 +13,9 @@ import (
 	"github.com/carlosframework/platform/internal/hostfloor"
 )
 
-// Region HA spec 1 §5.10 (H14), root's half. A box that takes part in a
-// running claim operation never takes an executable update. Each side
-// records its own intent durably, then checks the other's, so of two that
-// race at least one sees the other:
-//
-//   - root writes its update-begun marker, then scans <DataDir>/.hostexec/
-//     and refuses the update while any controller record is there, in any
-//     state, or while it cannot tell;
-//   - a participant writes its .hostexec record (claim D6), then reads the
-//     marker and refuses to acknowledge while one exists. That half waits
-//     for the claim's D6 controller and is not built here.
-//
-// The marker stays until the update finishes or is recovered. Dormant
-// unless CARLOS_REGION_HA is on.
+// Executable updates and claim acquisition share root's transaction lock.
+// The root marker persists through the update journal's terminal state.
+// Agent files may add a refusal, but never establish an idle census.
 
 const (
 	updateBegunFile = "update-begun.json"
@@ -44,12 +35,7 @@ type updateBegun struct {
 	At         time.Time `json:"at"`
 }
 
-// hostexecParticipation reports why this box may still be a participant
-// in a claim operation, or nil when it certainly is not. The directory
-// absent is the only "not". Anything in it, whatever its name or state,
-// and anything root cannot list or that is not a plain directory, is a
-// refusal (spec §5.10, B1-5). Only names are read: root never opens a
-// record here.
+// hostexecParticipation preserves the legacy region-HA check until root owns a census.
 func hostexecParticipation(dataDir string) error {
 	return hostfloor.CheckParticipation(dataDir, false)
 }
@@ -63,7 +49,11 @@ func hostexecParticipation(dataDir string) error {
 // update is refused and retried later). The agent's leg re-requests a
 // deferred apply on its backoff ladder, at most every five minutes.
 func (a *systemApplier) beginExecutableChange(target string, promotedAt time.Time) error {
-	if !a.regionHA {
+	required, err := a.participationDisk().ParticipationRequired(context.Background())
+	if err != nil {
+		return err
+	}
+	if !required && !a.regionHA {
 		return nil
 	}
 	active, err := a.activeFloor()
@@ -87,29 +77,64 @@ func (a *systemApplier) beginExecutableChange(target string, promotedAt time.Tim
 		if json.Unmarshal(raw, &begun) != nil || begun.ID != tx.ID {
 			return hostfloor.ErrFloor
 		}
-		if err := hostfloor.CheckControllersIdle(a.dataDir); err != nil {
+		if err := a.controllersIdle(); err != nil {
 			return fmt.Errorf("%w: %v", errSystemDeferred, err)
 		}
 		return nil
 	}
-	if err := os.MkdirAll(systemGuardDir(a.optDir), 0o755); err != nil {
-		return err
+	if !a.regionHA {
+		return a.participationDisk().WithParticipation(context.Background(), func(l rootparticipation.Ledger) error {
+			return l.BeginUpdate(context.Background(), "system-"+target)
+		}, func() error { return nil })
 	}
-	if err := writeJSONDurable(updateBegunPath(a.optDir), updateBegun{Target: target, PromotedAt: promotedAt, At: a.ops.now().UTC()}, 0o644); err != nil {
-		return err
-	}
-	if reason := hostexecParticipation(a.dataDir); reason != nil {
-		if err := a.clearUpdateBegun(); err != nil {
-			a.ops.logf("system apply: %v", err)
+	writeMarker := func() error {
+		if err := os.MkdirAll(systemGuardDir(a.optDir), 0o755); err != nil {
+			return err
 		}
-		return fmt.Errorf("%w: %v", errSystemDeferred, reason)
+		return writeJSONDurable(updateBegunPath(a.optDir), updateBegun{Target: target, PromotedAt: promotedAt, At: a.ops.now().UTC()}, 0o644)
+	}
+	err = a.participationDisk().BeginParticipation(context.Background(), "system-"+target, a.dataDir, writeMarker, func() error {
+		if err := writeMarker(); err != nil {
+			return err
+		}
+		if reason := a.participationDisk().CheckParticipation(context.Background(), a.dataDir, false); reason != nil {
+			if err := a.clearLegacyUpdateBegun(); err != nil {
+				a.ops.logf("system apply: %v", err)
+			}
+			return reason
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", errSystemDeferred, err)
 	}
 	return nil
 }
 
-// clearUpdateBegun removes the marker durably. A marker that is not there
-// is already cleared.
+// clearUpdateBegun removes both markers only after positive root settlement.
 func (a *systemApplier) clearUpdateBegun() error {
+	return a.participationDisk().WithParticipation(context.Background(), func(l rootparticipation.Ledger) error {
+		id, err := l.UpdateID()
+		if errors.Is(err, os.ErrNotExist) {
+			if _, e := os.Lstat(updateBegunPath(a.optDir)); errors.Is(e, os.ErrNotExist) {
+				return nil
+			}
+			id = "recover-legacy"
+			err = l.BeginUpdate(context.Background(), id)
+		}
+		if err != nil {
+			return err
+		}
+		return l.EndUpdateWith(context.Background(), id, func() error {
+			if _, e := os.Lstat(updateBegunPath(a.optDir)); errors.Is(e, os.ErrNotExist) {
+				return nil
+			}
+			return hostfloor.RemoveDurable(updateBegunPath(a.optDir))
+		})
+	}, a.clearLegacyUpdateBegun)
+}
+
+func (a *systemApplier) clearLegacyUpdateBegun() error {
 	err := os.Remove(updateBegunPath(a.optDir))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -160,4 +185,48 @@ func (a *systemApplier) closeGuardRollback() error {
 		}
 	}
 	return a.closeGuardJournal()
+}
+
+func (a *systemApplier) participationDisk() hostfloor.Disk {
+	if a.floor != nil {
+		return *a.floor
+	}
+	return hostfloor.Disk{Participation: a.participation}
+}
+
+func (a *systemApplier) checkUnarmedParticipationRecovery() error {
+	required, err := a.participationDisk().ParticipationRequired(context.Background())
+	if err != nil || !required {
+		return err
+	}
+	j, err := readSystemJournal(a.optDir)
+	if err != nil {
+		return err
+	}
+	recover, reserve := false, false
+	err = a.participationDisk().WithParticipation(context.Background(), func(l rootparticipation.Ledger) error {
+		_, err := l.UpdateID()
+		if errors.Is(err, os.ErrNotExist) {
+			if j == nil {
+				return nil
+			}
+			reserve = true
+		} else if err != nil {
+			return err
+		}
+		recover = true
+		return nil
+	}, func() error { return nil })
+	if err != nil {
+		return err
+	}
+	if recover {
+		if err := a.controllersRecovered(); err != nil {
+			return err
+		}
+	}
+	if reserve {
+		return a.participationDisk().WithParticipation(context.Background(), func(l rootparticipation.Ledger) error { return l.BeginUpdate(context.Background(), "recover-system") }, func() error { return nil })
+	}
+	return nil
 }

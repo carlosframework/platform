@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -42,9 +43,10 @@ func observeFixture(t *testing.T) (proofObserver, registry.Route, string, time.T
 		procExe: func(int) string { return staged },
 		optDir:  opt,
 		now:     func() time.Time { return now },
-		ready:   func(registry.Route) func() error { return nil },
+		ready:   func(registry.Route) func() error { return func() error { return nil } },
 	}
 	rt := registry.Route{Host: observedHost, App: "console", Unit: "console.service"}
+	o.resolve = proofFixtureResolver(rt)
 	return o, rt, staged, now
 }
 
@@ -121,8 +123,8 @@ func TestSettledRestartRecordsTheRunningExe(t *testing.T) {
 		{ActiveState: "active", InvocationID: "old", ExecPath: filepath.Join(opt, "live", observedHost)},
 		{ActiveState: "active", InvocationID: "new", MainPID: 7, ExecPath: filepath.Join(opt, "live", observedHost)},
 	}, exe: map[int]string{7: staged}}
-	settled := recordSettled(f, func(int) string { return staged }, opt, bake, time.Now)
-	if err := checkedUnitRestart(f, opt, func(string) string { return "" }, settled)(rt); err != nil {
+	settled := proofFixtureSettled(f, func(int) string { return staged }, opt, bake, time.Now, rt)
+	if err := agentCheckedUnitRestart(f, opt, func(string) string { return "" }, settled)(rt); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
 	sha, _ := release.FileSHA256(staged)
@@ -163,7 +165,7 @@ func TestRecordSettledRecordsNothingForAnotherExe(t *testing.T) {
 			rt := registry.Route{Host: observedHost, App: "console", Unit: "console.service"}
 			f := &fakeUnits{shows: []unitProps{{ActiveState: "active", InvocationID: "new", MainPID: 7,
 				ExecPath: c.execPath(opt)}}}
-			recordSettled(f, func(int) string { return exe }, opt, bake, time.Now)(rt)
+			proofFixtureSettled(f, func(int) string { return exe }, opt, bake, time.Now, rt)(rt)
 			if h := release.ReadHealthy(bake, "bab", "console"); len(h) != 0 {
 				t.Fatalf("recorded %+v for a process that is not the live link's build", h)
 			}
@@ -176,7 +178,7 @@ func TestRecordSettledRecordsNothingForAnotherExe(t *testing.T) {
 	f := &fakeUnits{shows: []unitProps{{ActiveState: "active", InvocationID: "new", MainPID: 7,
 		ExecPath: release.LiveLink(opt, observedHost)}}}
 	staged := filepath.Join(opt, "versions", "new", "console")
-	recordSettled(f, func(int) string { return staged }, opt, bake, time.Now)(rt)
+	proofFixtureSettled(f, func(int) string { return staged }, opt, bake, time.Now, rt)(rt)
 	if h := release.ReadHealthy(bake, "bab", "console"); len(h) != 1 || h[0].How != "settle" {
 		t.Fatalf("history = %+v, want the settled build", h)
 	}
@@ -188,8 +190,8 @@ func TestUnsettledRestartRecordsNothing(t *testing.T) {
 	rt := registry.Route{Host: observedHost, App: "console", Unit: "console.service"}
 	f := &fakeUnits{shows: []unitProps{{ActiveState: "active", InvocationID: "old",
 		ExecPath: filepath.Join(opt, "live", "console.example.com")}}}
-	settled := recordSettled(f, func(int) string { return "/nonexistent" }, opt, bake, time.Now)
-	if err := checkedUnitRestart(f, opt, func(string) string { return "" }, settled)(rt); err != nil {
+	settled := proofFixtureSettled(f, func(int) string { return "/nonexistent" }, opt, bake, time.Now, rt)
+	if err := agentCheckedUnitRestart(f, opt, func(string) string { return "" }, settled)(rt); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
 	if h := release.ReadHealthy(bake, "bab", "console"); len(h) != 0 {
@@ -209,8 +211,8 @@ func TestStoppedDuringSettleRecordsNothing(t *testing.T) {
 			ExecPath: filepath.Join(opt, "live", observedHost)},
 		{ActiveState: "inactive", SubState: "dead", InvocationID: "old"},
 	}}
-	settled := recordSettled(f, func(int) string { return staged }, opt, bake, time.Now)
-	if err := checkedUnitRestart(f, opt, func(string) string { return "" }, settled)(rt); err != nil {
+	settled := proofFixtureSettled(f, func(int) string { return staged }, opt, bake, time.Now, rt)
+	if err := agentCheckedUnitRestart(f, opt, func(string) string { return "" }, settled)(rt); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
 	if h := release.ReadHealthy(bake, "bab", "console"); len(h) != 0 {
@@ -229,11 +231,34 @@ func TestFailedSettleRecordsNothing(t *testing.T) {
 			ExecPath: filepath.Join(opt, "live", observedHost)},
 		{ActiveState: "failed", SubState: "failed", InvocationID: "new"},
 	}}
-	settled := recordSettled(f, func(int) string { return staged }, opt, bake, time.Now)
-	if err := checkedUnitRestart(f, opt, func(string) string { return "" }, settled)(rt); err == nil {
+	settled := proofFixtureSettled(f, func(int) string { return staged }, opt, bake, time.Now, rt)
+	if err := agentCheckedUnitRestart(f, opt, func(string) string { return "" }, settled)(rt); err == nil {
 		t.Fatal("a failed unit settled")
 	}
 	if h := release.ReadHealthy(bake, "bab", "console"); len(h) != 0 {
 		t.Fatalf("a failed build recorded %+v", h)
 	}
+}
+
+func proofFixtureResolver(rt registry.Route) proofBindingResolver {
+	rt.Account = release.RouteAccount(rt)
+	return func(_ context.Context, candidate registry.Route) (proofBinding, error) {
+		if candidate.Host != rt.Host || candidate.App != rt.App || candidate.Unit != rt.Unit {
+			return proofBinding{}, os.ErrPermission
+		}
+		return proofBinding{Route: rt, Source: "test-installed-binding", Network: true}, nil
+	}
+}
+
+func proofFixtureSettled(sys unitSystem, procExe func(int) string, opt, history string, now func() time.Time, rt registry.Route) func(registry.Route) error {
+	if f, ok := sys.(*fakeUnits); ok {
+		for i := range f.shows {
+			if f.shows[i].ActiveEnterTimestamp.IsZero() {
+				f.shows[i].ActiveEnterTimestamp = now().Add(-time.Minute)
+			}
+		}
+	}
+	o := proofObserver{sys: sys, procExe: procExe, optDir: opt, now: now, resolve: proofFixtureResolver(rt),
+		ready: func(registry.Route) func() error { return func() error { return nil } }}
+	return o.recordSettled(history)
 }

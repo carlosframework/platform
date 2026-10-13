@@ -42,6 +42,11 @@ func (l RoleLaunch) startIsolated(ctx context.Context, role string, attempt host
 		attempt.Enrollment != l.Target.Enrollment || attempt.BootID != l.Target.BootID || attempt.ControllerID != l.Target.ControllerID {
 		return fail(hostwrite.ErrUnavailable)
 	}
+	if l.InitializeUnlocked != nil {
+		if err := l.InitializeUnlocked(ctx); err != nil {
+			return fail(err)
+		}
+	}
 	host := l.Target.Host
 	var cmd *exec.Cmd
 	var executable *os.File

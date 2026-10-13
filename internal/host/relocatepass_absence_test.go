@@ -67,7 +67,7 @@ func TestRelocationPassBuildsTheFullPassOnceItCan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	local := &productionClaimLocal{assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: t.TempDir()}, stopLocal: func(context.Context) (claimStopLocal, error) {
+	local := &productionClaimLocal{legacyParticipation: true, assembly: &ClaimAssembly{Claims: store, Guard: hostguard.Guard{DataDir: t.TempDir()}, stopLocal: func(context.Context) (claimStopLocal, error) {
 		return claimStopLocal{Actor: hostbox.Actor{Box: "dst"}}, nil
 	}}}
 	buf := captureRacyLog(t)

@@ -15,24 +15,29 @@
 package host
 
 import (
+	"context"
 	"fmt"
-	"log"
+	"os"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
 type liveBuild struct {
+	binding     proofBinding
 	SHA256      string
 	Version     string
 	ActiveSince time.Time
 	// The process observed, so a later look can tell it is the same one.
 	invocation string
 	pid        int
+	start      string
 }
 
 type proofObserver struct {
+	resolve proofBindingResolver
 	sys     unitSystem
 	procExe func(pid int) string // "/proc/<pid>/exe" in production
 	optDir  string
@@ -42,18 +47,30 @@ type proofObserver struct {
 
 func productionProofObserver(optDir string) proofObserver {
 	return proofObserver{sys: systemdUnits{}, procExe: procExePath, optDir: optDir, now: time.Now,
-		ready: func(rt registry.Route) func() error { return routeReady(rt, 2*time.Second) }}
+		resolve: productionRootRestartChecks(systemdUnits{}, optDir).resolve,
+		ready:   func(rt registry.Route) func() error { return proofRouteReady(rt, 2*time.Second) }}
 }
 
 func procExePath(pid int) string { return fmt.Sprintf("/proc/%d/exe", pid) }
 
 func (o proofObserver) observe(rt registry.Route, after time.Duration) (liveBuild, error) {
+	if o.resolve == nil {
+		return liveBuild{}, os.ErrPermission
+	}
+	binding, err := o.resolve(context.Background(), rt)
+	if err != nil {
+		return liveBuild{}, err
+	}
+	if binding.Source == "" {
+		return liveBuild{}, os.ErrPermission
+	}
+	rt = binding.Route
 	link := release.LiveLink(o.optDir, rt.Host)
 	before, err := o.sys.Show(rt.Unit)
 	if err != nil {
 		return liveBuild{}, fmt.Errorf("cannot read %s: %v", rt.Unit, err)
 	}
-	if before.ExecPath != link {
+	if before.ExecPath != proofExecPath(binding, o.optDir) {
 		return liveBuild{}, fmt.Errorf("binding: %s runs %s, not %s", rt.Unit, before.ExecPath, link)
 	}
 	if before.ActiveState != "active" || before.MainPID <= 0 {
@@ -61,6 +78,10 @@ func (o proofObserver) observe(rt registry.Route, after time.Duration) (liveBuil
 	}
 	if before.ActiveEnterTimestamp.IsZero() {
 		return liveBuild{}, fmt.Errorf("%s reports no ActiveEnterTimestamp", rt.Unit)
+	}
+	start, err := o.sys.StartTime(before.MainPID)
+	if err != nil || start == "" {
+		return liveBuild{}, os.ErrPermission
 	}
 	if up := o.now().Sub(before.ActiveEnterTimestamp); up < after {
 		return liveBuild{}, fmt.Errorf("%s has been active for %s, needs %s", rt.Unit, up.Round(time.Second), after)
@@ -76,20 +97,37 @@ func (o proofObserver) observe(rt registry.Route, after time.Duration) (liveBuil
 	if exe != live {
 		return liveBuild{}, fmt.Errorf("the running executable (sha256 %s) is not the live link's build (sha256 %s)", exe, live)
 	}
-	if o.ready != nil {
+	if binding.Network {
+		if o.ready == nil {
+			return liveBuild{}, os.ErrPermission
+		}
 		if ready := o.ready(rt); ready != nil {
 			if err := ready(); err != nil {
 				return liveBuild{}, fmt.Errorf("not ready: %v", err)
 			}
+		} else {
+			return liveBuild{}, os.ErrPermission
 		}
 	}
 	again, err := o.sys.Show(rt.Unit)
 	if err != nil || again.ActiveState != "active" || again.InvocationID != before.InvocationID || again.MainPID != before.MainPID {
 		return liveBuild{}, fmt.Errorf("%s restarted during the check", rt.Unit)
 	}
+	current, err := o.resolve(context.Background(), rt)
+	if err != nil || current.Source != binding.Source {
+		return liveBuild{}, os.ErrPermission
+	}
+	againExe, err := release.FileSHA256(o.procExe(again.MainPID))
+	if err != nil || againExe != exe || again.ExecPath != before.ExecPath {
+		return liveBuild{}, os.ErrPermission
+	}
+	againStart, err := o.sys.StartTime(again.MainPID)
+	if err != nil || againStart != start {
+		return liveBuild{}, os.ErrPermission
+	}
 	ver, _ := release.LiveVersion(o.optDir, rt.Host)
 	return liveBuild{SHA256: exe, Version: ver, ActiveSince: before.ActiveEnterTimestamp,
-		invocation: before.InvocationID, pid: before.MainPID}, nil
+		invocation: before.InvocationID, pid: before.MainPID, start: start, binding: binding}, nil
 }
 
 // recordSettled is checkedUnitRestart's settled hook on the root pass: hash
@@ -104,37 +142,22 @@ func (o proofObserver) observe(rt registry.Route, after time.Duration) (liveBuil
 // the binary; without both checks such a process's bytes could enter the
 // history. A build missed here is recorded later by the root pass's "live for
 // after" rule.
-func recordSettled(sys unitSystem, procExe func(pid int) string, optDir, bakeDir string, now func() time.Time) func(rt registry.Route) {
-	return func(rt registry.Route) {
-		p, err := sys.Show(rt.Unit)
-		if err != nil || p.ActiveState != "active" || p.MainPID <= 0 {
-			log.Printf("adopt: %s: settled, but cannot read %s's process for the healthy history (%v)", rt.Host, rt.Unit, err)
-			return
+func recordSettled(sys unitSystem, procExe func(pid int) string, optDir, bakeDir string, now func() time.Time) func(rt registry.Route) error {
+	o := productionProofObserver(optDir)
+	o.sys, o.procExe, o.now = sys, procExe, now
+	return o.recordSettled(bakeDir)
+}
+
+func (o proofObserver) recordSettled(history string) func(registry.Route) error {
+	return func(rt registry.Route) error {
+		if rt.Unit == "" || rt.Unit == activator.UnitName(rt.Host) {
+			return nil
 		}
-		link := release.LiveLink(optDir, rt.Host)
-		if p.ExecPath != link {
-			log.Printf("adopt: %s: settled, but %s now runs %s, not %s; not recorded as healthy", rt.Host, rt.Unit, p.ExecPath, link)
-			return
-		}
-		sha, err := release.FileSHA256(procExe(p.MainPID))
+		b, err := o.observe(rt, 0)
 		if err != nil {
-			log.Printf("adopt: %s: settled, but hashing its executable failed: %v", rt.Host, err)
-			return
+			return err
 		}
-		live, err := release.FileSHA256(link)
-		if err != nil {
-			log.Printf("adopt: %s: settled, but hashing the live link's build failed: %v", rt.Host, err)
-			return
-		}
-		if sha != live {
-			log.Printf("adopt: %s: settled, but the running executable (sha256 %s) is not the live link's build (sha256 %s); not recorded as healthy",
-				rt.Host, sha, live)
-			return
-		}
-		ver, _ := release.LiveVersion(optDir, rt.Host)
-		if err := release.RecordHealthy(bakeDir, release.RouteAccount(rt), rt.App,
-			release.HealthyBuild{SHA256: sha, Version: ver, How: "settle", At: now().UTC()}); err != nil {
-			log.Printf("adopt: %s: recording the healthy build: %v", rt.Host, err)
-		}
+		return release.RecordHealthy(history, b.binding.Route.Account, b.binding.Route.App,
+			release.HealthyBuild{SHA256: b.SHA256, Version: b.Version, How: "settle", At: o.now().UTC()})
 	}
 }

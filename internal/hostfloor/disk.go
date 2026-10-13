@@ -1,18 +1,21 @@
 package hostfloor
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootparticipation"
 	"io"
 	"os"
 	"path/filepath"
 )
 
 type Disk struct {
-	Dir, Bucket string
-	PublicKey   ed25519.PublicKey
+	Participation *rootparticipation.Ledger
+	Dir, Bucket   string
+	PublicKey     ed25519.PublicKey
 }
 
 func (d Disk) Load() (Policy, Verified, error) {
@@ -146,21 +149,27 @@ func (d Disk) Begin(id, dataDir string) error {
 	raw, _ := json.Marshal(struct {
 		ID string `json:"id"`
 	}{id})
-	if err := Durable(marker, raw, 0644); err != nil {
-		return err
-	}
-	if err := CheckControllersIdle(dataDir); err != nil {
-		removeErr := RemoveDurable(marker)
-		return errors.Join(err, removeErr)
-	}
-	return nil
+	return d.WithParticipation(context.Background(), func(l rootparticipation.Ledger) error {
+		if err := checkLegacyParticipation(dataDir, false); err != nil {
+			return err
+		}
+		return l.BeginUpdateWith(context.Background(), id, func() error { return Durable(marker, raw, 0644) })
+	}, func() error {
+		if err := Durable(marker, raw, 0644); err != nil {
+			return err
+		}
+		if err := checkLegacyParticipation(dataDir, true); err != nil {
+			return errors.Join(err, RemoveDurable(marker))
+		}
+		return nil
+	})
 }
 
 // CheckControllersIdle refuses while any controller state is present. The
 // directory must also be readable: a missing or unreadable directory cannot
 // prove that no controller is active.
 func CheckControllersIdle(dataDir string) error {
-	return CheckParticipation(dataDir, true)
+	return (Disk{}).ControllersIdle(context.Background(), dataDir)
 }
 
 func RemoveDurable(path string) error {
@@ -183,4 +192,77 @@ func UpdateIdle(guardDir, journal string) error {
 		}
 	}
 	return nil
+}
+
+func (d Disk) WithParticipation(ctx context.Context, fn func(rootparticipation.Ledger) error, legacy func() error) error {
+	l := d.Participation
+	var required bool
+	var err error
+	if l != nil {
+		required, err = l.UpdateRequired()
+	} else {
+		var opened rootparticipation.Ledger
+		opened, required, err = rootparticipation.OpenForUpdate()
+		l = &opened
+		if l.State != nil {
+			defer l.State.Close()
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if !required {
+		return legacy()
+	}
+	return fn(*l)
+}
+
+func (d Disk) ParticipationRequired(ctx context.Context) (bool, error) {
+	required := false
+	err := d.WithParticipation(ctx, func(rootparticipation.Ledger) error { required = true; return nil }, func() error { return nil })
+	return required, err
+}
+
+func (d Disk) ControllersIdle(ctx context.Context, dataDir ...string) error {
+	return d.WithParticipation(ctx, func(l rootparticipation.Ledger) error {
+		if err := l.Idle(ctx); err != nil {
+			return err
+		}
+		if len(dataDir) == 1 {
+			return checkLegacyParticipation(dataDir[0], false)
+		}
+		return nil
+	}, func() error {
+		if len(dataDir) != 1 {
+			return ErrFloor
+		}
+		return checkLegacyParticipation(dataDir[0], true)
+	})
+}
+
+func (d Disk) BeginParticipation(ctx context.Context, id, dataDir string, commit, legacy func() error) error {
+	return d.WithParticipation(ctx, func(l rootparticipation.Ledger) error {
+		if err := checkLegacyParticipation(dataDir, false); err != nil {
+			return err
+		}
+		return l.BeginUpdateWith(ctx, id, commit)
+	}, legacy)
+}
+
+func (d Disk) EndParticipation(ctx context.Context, id string, commit func() error) error {
+	return d.WithParticipation(ctx, func(l rootparticipation.Ledger) error {
+		if _, err := l.UpdateID(); errors.Is(err, os.ErrNotExist) {
+			if err := l.BeginUpdate(ctx, id); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		return l.EndUpdateWith(ctx, id, commit)
+	}, func() error {
+		if commit != nil {
+			return commit()
+		}
+		return nil
+	})
 }

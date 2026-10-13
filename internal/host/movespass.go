@@ -273,6 +273,7 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		log.Printf("agent: %s=%q ignored: want a whole number of bytes, 0 or more — keeping the built-in default of %d", moveReadyDeltaEnv, os.Getenv(moveReadyDeltaEnv), defaultMoveReadyDelta)
 	}
 	cfg := moveCfg{
+		registerLanding: providers.registerLanding,
 		Region:          strings.TrimSpace(os.Getenv("CARLOS_REGION")),
 		OwnBucket:       hib.Bucket,
 		OwnBucketRegion: hib.Region,
@@ -323,6 +324,10 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 	w := &movesWorker{mirrors: map[string]lease.MirrorStore{}}
 	if cfg.Enabled {
 		armPhase1(&cfg, w, hib, dataDir, reg, svc, eb, writes, os.Getenv)
+		if writes.Enabled && providers.guard.FenceView != nil {
+			cfg.Guard = providers.guard
+			cfg.Local.Guard = providers.guard
+		}
 		w.holds = newMovesHoldView(cfg.Box, cfg.Region, hostclaim.Read, holdStageRequester(dataDir))
 		cfg.TimersDrained = w.holds.drainTimers
 		if cfg.claimRecords {
@@ -552,7 +557,7 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 			via.Relay = newHeldReleaseRootClient(controlsock.Path)
 		}
 		cfg.ReleaseReady, cfg.ReleaseLive = heldReleaseHooksVia(via, writes, reg, cfg.OptDir, dataDir, cfg.Box, pub, pointerRatchet(false, cfg.OptDir, dataDir, getenv),
-			release.NewProofGate(release.ProofPolicyPath, dataDir), stageMarkerRequester(dataDir))
+			release.NewRootProofGate(release.ProofPolicyPath, dataDir), stageMarkerRequester(dataDir))
 		if svc != nil {
 			// S1 asks the instance itself, woken through the activator.
 			cfg.ReadyProbe = func(ctx context.Context, host, path string) moves.Check {
@@ -603,6 +608,7 @@ func runMovesPass(ctx context.Context, s release.Store) {
 
 // moveCfg carries what the worker needs, injectable for tests.
 type moveCfg struct {
+	registerLanding func(context.Context, hostclaim.Observed) error
 	claimRecords    bool   // Captured CARLOS_HOST_CLAIM, independent of the moves switch.
 	Region          string // this box's placement code, "" included (the home)
 	OwnBucket       string // CARLOS_HIBERNATE_BUCKET

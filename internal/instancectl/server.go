@@ -281,7 +281,9 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("POST /claim/stop", s.ClaimStop)
 		mux.Handle("POST /claim/retire", s.ClaimStop)
 		mux.Handle("POST /claim/handover", s.ClaimStop)
+		mux.Handle("POST /claim/recovery-rebind", s.ClaimStop)
 		mux.Handle("POST /claim/journal", s.ClaimStop)
+		mux.Handle("POST /claim/execution", s.ClaimStop)
 		mux.Handle("POST /claim/writers-stopped", s.ClaimStop)
 		mux.Handle("POST /claim/launch", s.ClaimStop)
 	}

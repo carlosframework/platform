@@ -1,6 +1,7 @@
 package hostfloor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,12 +9,26 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/rootparticipation"
 	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // CheckParticipation reads only directory entries. Floor-armed boxes require
 // the controller directory; legacy region HA boxes may not have one yet.
 func CheckParticipation(dataDir string, requireDirectory bool) error {
+	return (Disk{}).CheckParticipation(context.Background(), dataDir, requireDirectory)
+}
+
+func (d Disk) CheckParticipation(ctx context.Context, dataDir string, requireDirectory bool) error {
+	return d.WithParticipation(ctx, func(l rootparticipation.Ledger) error {
+		if err := l.Idle(ctx); err != nil {
+			return err
+		}
+		return checkLegacyParticipation(dataDir, false)
+	}, func() error { return checkLegacyParticipation(dataDir, requireDirectory) })
+}
+
+func checkLegacyParticipation(dataDir string, requireDirectory bool) error {
 	dir := filepath.Join(dataDir, ".hostexec")
 	f, err := safefile.OpenDir(dir)
 	if errors.Is(err, os.ErrNotExist) && !requireDirectory {

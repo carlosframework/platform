@@ -122,7 +122,7 @@ func newParticipationBox(t *testing.T) *participationBox {
 			b.stops++
 			return StopResult{}, errors.New("root: no stop in this fixture")
 		}}
-	b.p = &productionClaimLocal{Resources: ClaimRuntimeResources{Mode: "agent", DataDir: b.data, OptDir: t.TempDir()}, Identity: handoverRecoveryIdentity(t, b.actor),
+	b.p = &productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: b.data, OptDir: t.TempDir()}, Identity: handoverRecoveryIdentity(t, b.actor),
 		Directory: hostactors.Directory{Store: b.store, PublicKey: pub, Bucket: "bucket"}, Store: b.store, slots: map[string]*claimParticipation{},
 		assembly: a, lifetime: ctx, lockRoot: locks}
 	t.Cleanup(b.closeAll)
