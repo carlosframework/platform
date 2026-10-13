@@ -85,10 +85,20 @@ func memberSafeWakeReason(err error) string {
 	if errors.Is(err, cgroup.ErrLegacyParentPopulated) {
 		// A generation start refused because the host's parent cgroup still
 		// holds a process directly (amadan #272). It is the box's state to
-		// clear, and the cgroup detail (the host, the count) is the
-		// operator's: the agent logs it. The member gets the maintenance
-		// fence's existing text, as for the other holds the platform lifts
-		// itself.
+		// clear: the platform does not lift it by itself; the process must
+		// exit or be stopped (or the flag go off). The cgroup detail (the
+		// host, the count) is the operator's: the agent logs it. The member
+		// gets the maintenance fence's existing text, the box's condition
+		// in the words the platform already uses for it.
+		err = ErrFenced
+	}
+	if errors.Is(err, cgroup.ErrLimitNotApplied) {
+		// A generation start refused because a limit it would run under
+		// could not be applied, or it could only be started outside its
+		// cgroup and moved after (zdd readiness round 2, Task 7). Like the
+		// populated parent above it is the box's condition, and the cgroup
+		// detail is the operator's (the manager logs it), so the member
+		// gets the maintenance fence's existing text.
 		err = ErrFenced
 	}
 	if errors.Is(err, cgroup.ErrKilledCgroupKept) {
@@ -97,6 +107,14 @@ func memberSafeWakeReason(err error) string {
 		// Like the populated parent above it is the box's condition, and the
 		// cgroup detail is the operator's (the manager logs it), so the
 		// member gets the maintenance fence's existing text.
+		err = ErrFenced
+	}
+	if errors.Is(err, errHostUnproven) {
+		// A flag-off wake refused because its host cgroup holds processes
+		// not proven gone (Task 8 fix round 1, finding 4): the platform holds
+		// the host closed until its own proof holds, and it reopens by
+		// itself. The fence's existing text; the cgroup detail is the
+		// operator's (the wake logs it).
 		err = ErrFenced
 	}
 	if errors.Is(err, errWakeUnproven) || genStartUnproven(err) || errors.Is(err, errOutcomeUndelivered) {

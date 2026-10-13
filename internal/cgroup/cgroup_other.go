@@ -12,3 +12,7 @@ const intoCgroupSupported = false
 func setInto(cmd *exec.Cmd, fd int) {}
 
 func shouldLatch(error) bool { return false }
+
+func placementFailed(error, string) bool { return false }
+
+func clearInto(*exec.Cmd) {}

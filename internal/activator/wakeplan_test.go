@@ -1068,19 +1068,30 @@ func TestACancelledFirstWakeRecordsNothing(t *testing.T) {
 // ready and its observer running. Registered late (in afterWake), Current
 // exposed the build as stable meanwhile, and the observer, finding the
 // entry stopping, reported GenCancelled: a real failure of the build lost.
+//
+// Only the first healthy generation crashes. The fixed planner plans the
+// same first wake every time, so a hook that crashed every generation made
+// a livelock: the parked request got out only if it took a.mu in the gap
+// between ready closing and the hook's crash, which the Go scheduler rarely
+// gives it (thousands of recycles at about 0.4 ms each, past the 30 s wake
+// bound in about one run in ten, on main too). Now the request either wins
+// that gap or rides the recycle to a second wake that stays up.
 func TestAFirstWakeIsObservedFromTheMomentItIsReady(t *testing.T) {
 	shrinkFirstWake(t, 55*time.Second, 25*time.Second, 2*time.Second)
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
 	var visible atomic.Bool
+	var crashOnce sync.Once
 	a.OnGen = func(ev GenEvent) {
 		if ev.Kind == GenHealthy {
 			if _, ok := a.Current("one.example.com"); ok {
 				visible.Store(true)
 			}
-			b.procOf(ev.Gen.N).crash()
-			a.sweepOnce() // the sweep sees the exit before the observer runs
+			crashOnce.Do(func() {
+				b.procOf(ev.Gen.N).crash()
+				a.sweepOnce() // the sweep sees the exit before the observer runs
+			})
 		}
 		evs.add(ev)
 	}

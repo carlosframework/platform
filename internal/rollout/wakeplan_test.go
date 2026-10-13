@@ -241,6 +241,14 @@ func TestAnUntriedFirstWakeIsAnOrdinaryWakeOfTheGoodBuild(t *testing.T) {
 
 // Spec §6.4: an intentional stop during the 10 s observation records
 // nothing. GenCancelled only closes the observation.
+//
+// What it must not publish is the observed build, v2 (fix wave 1, item 6).
+// The row's serving build is not required to stay empty: the scheduler last
+// saw host a wanting v1 (registerThenInstall), and with the fake activator
+// now serving v2 its loop may admit a swap back onto v1 at any moment, whose
+// success acks v1 off this goroutine. Asserting "" made the test fail
+// whenever that swap won the race (seen 3 in 300 runs beside the pointer
+// test). The cancel's own writes are flushed before the row is read.
 func TestACancelledObservationRecordsNothing(t *testing.T) {
 	h := newHarness(t, "a")
 	h.stage("v2")
@@ -248,10 +256,11 @@ func TestACancelledObservationRecordsNothing(t *testing.T) {
 	h.act.serve("a", "v2")
 	g, _ := h.act.Current("a")
 	h.m.OnGen(activator.GenEvent{Kind: activator.GenCancelled, Route: h.rows.get("a"), Gen: g, FirstWake: true})
+	h.flushAcks()
 	if _, ok := h.book.Lookup("bab", "blog", "v2"); ok {
 		t.Fatal("a cancelled observation recorded a failure")
 	}
-	if r := h.rows.get("a"); r.GoodVersion != "v1" || r.ServingVersion != "" {
+	if r := h.rows.get("a"); r.GoodVersion != "v1" || r.ServingVersion == "v2" {
 		t.Fatalf("row = %+v: a cancelled observation published a build", r)
 	}
 }

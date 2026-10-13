@@ -34,15 +34,59 @@ type instanceDetail struct {
 	Updates *updatesPageView
 }
 
+// retryable is whether the box's report holds this host back in a way a
+// retry can clear: the host is held, and the box either armed its scheduler
+// or declined the flag while still honouring its failure book
+// (rolloutwords.UnavailableDeclines). A refusing box, and one whose code
+// this console does not know, are never retried. The CLI door
+// (retryHostBuild) and the page both ask this, so they cannot disagree.
+func (r *rolloutView) retryable() bool {
+	return r != nil && r.HeldBy != "" && (r.Unavailable == "" || rolloutwords.UnavailableDeclines(r.Unavailable))
+}
+
+// retryRefusal is why a retryable host's report cannot take a signed grant
+// yet: errRetryUnsupported for a box with no retry_v or no book identity,
+// errRetryUnsaved for a held host at epoch 0, whose book owes a save. nil
+// means the door may sign. The page and retryHostBuild both ask it, so they
+// cannot drift.
+func (r *rolloutView) retryRefusal() error {
+	switch {
+	case r.retryV == 0 || r.heldBook == "":
+		return errRetryUnsupported
+	case r.heldEpoch == 0:
+		return errRetryUnsaved
+	}
+	return nil
+}
+
+// CanRetry is whether the page offers Retry: the host is retryable, and the
+// report lets the door sign a grant the box accepts (retryRefusal is nil).
+func (r *rolloutView) CanRetry() bool {
+	return r.retryable() && r.retryRefusal() == nil
+}
+
+// CanRetry forwards to the rollout view, since the template's dot is the
+// instanceDetail.
+func (d *instanceDetail) CanRetry() bool { return d.Rollout.CanRetry() }
+
 // HoldText is the Failure hold row (spec §9.2), or "" when nothing holds
-// this host back (and always for a box that could not arm its scheduler,
-// whose view carries no hold). A hold-mode failure that left the instance
-// down (attempt down) has nothing serving it, so its row says so rather
-// than naming a build it "stays on" (Astra plan 6 R1 #8).
+// this host back that a retry can clear (and always for a box that could
+// not arm its scheduler and did not decline the flag, whose view carries no
+// hold). A hold-mode failure that left the instance down (attempt down) has
+// nothing serving it, so its row says so rather than naming a build it
+// "stays on" (Astra plan 6 R1 #8). A box that declined the flag holds the
+// build too but will not start the instance on it, so its row says that
+// instead; its Reason is empty and is never formatted.
 func (d *instanceDetail) HoldText() string {
 	r := d.Rollout
-	if r == nil || r.Unavailable != "" || r.HeldBy == "" {
+	if !r.retryable() {
 		return ""
+	}
+	if r.Unavailable != "" {
+		if r.Attempt == status.AttemptDown {
+			return fmt.Sprintf(swapCopy.HoldDeclinedDownText, r.HeldBy)
+		}
+		return fmt.Sprintf(swapCopy.HoldDeclinedText, r.HeldBy)
 	}
 	if r.Attempt == status.AttemptDown {
 		return fmt.Sprintf(swapCopy.HoldDownText, r.HeldBy)

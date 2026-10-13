@@ -341,12 +341,12 @@ func armRollout(ctx context.Context, getenv func(string) string, svc *activator.
 		// nothing it recorded meanwhile would be kept.
 		log.Printf("agent: %s=overlap: %d execution(s) an earlier agent left unrecorded are now failure records", rollout.SwapEnv, n)
 	}
-	// Every open owes a save before anything runs (final review round 1,
-	// finding 3): the open moved the book's sequence past every epoch an
-	// earlier run may have handed out unsaved, and gave a new book its
-	// identity. Unsaved, a crash would hand those epochs out again, so a
-	// grant signed for one restriction could clear another; a box that
-	// cannot save refuses managed starts, as it does for reconciliation.
+	// The book is saved before anything runs: an open may owe a save (a new
+	// book's identity, a book an earlier agent wrote given a new one,
+	// reconciled intents), and until it lands status publishes no
+	// generation and no retry grant clears anything (the crash-epoch hard
+	// limit in rollout.FailureBook's doc). A box that cannot save refuses
+	// managed starts, as it does for reconciliation.
 	if err := book.Flush(); err != nil {
 		log.Printf("agent: %s=overlap: save the failure book after opening it: %v", rollout.SwapEnv, err)
 		refuseManaged(svc, rolloutBookUnreadable)

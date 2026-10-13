@@ -871,7 +871,7 @@ func TestDeclinedBoxProcessesAVerifiedSignedRetry(t *testing.T) {
 	}
 	hr, ok := declinedHostReport(t, host)
 	if !ok || hr.Account != acct || hr.App != "blog" || hr.Installed != "v2" || hr.HeldBy != "v2" || hr.HeldEpoch != epoch || hr.Attempt != status.AttemptDown ||
-		hr.HeldBook == "" || hr.HeldBook != heldHolds().book.ID() {
+		hr.HeldBook == "" || hr.HeldBook != heldHolds().book.ID() || hr.RetryV != status.HostRetryV {
 		t.Fatalf("published %+v (%v), want v2 holding %s down at epoch %d of the box's book", hr, ok, host, epoch)
 	}
 
@@ -910,6 +910,85 @@ func TestDeclinedBoxProcessesAVerifiedSignedRetry(t *testing.T) {
 	}
 	if b.HeldDown(acct, "blog", "v2", host) || b.Blocks(acct, "blog", "v2", host, false) {
 		t.Fatal("the retry was not saved: the book on disk still holds the host")
+	}
+}
+
+// writePreRuleBook writes dd's failure book as an agent before the
+// crash-epoch hard limit left it (readiness round 2, Task 1): schema 2 with
+// a book identity and per-record epochs, no generations and no
+// durable_epochs. v2's record holds host down.
+func writePreRuleBook(t *testing.T, dd, acct, host string) {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"schema": 2,
+		"book":   "old",
+		"seq":    10,
+		"records": []map[string]any{{"account": acct, "app": "blog", "build": "v2", "host": "sib.example.com",
+			"mode": "hold", "reason": "health", "held_down": []string{host}, "epochs": map[string]uint64{"": 11, host: 11}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dd, rollout.FailureFile), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Readiness round 2, Task 1 (plan 10): a declined box saves a book that
+// owes a save at startup, whatever reconciliation found (here a book an
+// earlier agent wrote, whose identity the open rotates), and publishes its
+// generation at once. When that save fails it publishes the hold with no
+// generation, and the next periodic pass, with no pointer or grant
+// arriving, saves the book once the disk recovers and publishes it.
+func TestDeclinedBoxPublishesAGenerationOnceItsBookIsSaved(t *testing.T) {
+	for _, diskFails := range []bool{false, true} {
+		t.Run(map[bool]string{false: "saved at startup", true: "saved by the periodic pass"}[diskFails], func(t *testing.T) {
+			if diskFails && os.Geteuid() == 0 {
+				t.Skip("running as root: a read-only directory does not fail a save")
+			}
+			t.Setenv("CARLOS_OPT_DIR", t.TempDir())
+			svc, reg, dd := rolloutFixture(t, false)
+			const host = "h.example.com"
+			rt := heldRouteIn(t, reg, host, "v2", "v1")
+			acct := release.RouteAccount(rt)
+			writePreRuleBook(t, dd, acct, host)
+			if diskFails {
+				if err := os.Chmod(dd, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(dd, 0o700) })
+			}
+			declineWithBook(t, svc, reg, dd)
+			hr, ok := declinedHostReport(t, host)
+			if !ok || hr.HeldBy != "v2" || hr.Attempt != status.AttemptDown || hr.HeldBook == "old" || hr.HeldBook == "" {
+				t.Fatalf("published %+v (%v), want v2 holding %s down under a new book identity", hr, ok, host)
+			}
+			if diskFails {
+				if hr.HeldEpoch != 0 {
+					t.Fatalf("published generation %d while the book owes a save, want 0", hr.HeldEpoch)
+				}
+				if err := os.Chmod(dd, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if hr, _ := declinedHostReport(t, host); hr.HeldEpoch != 0 {
+					t.Fatalf("published generation %d before any save landed, want 0", hr.HeldEpoch)
+				}
+				p := &pointerReads{ptrs: map[string]*release.ChannelPointer{}, errs: map[string]error{"blog/stable": errors.New("no pointer")}}
+				heldHolds().pass(context.Background(), p.read)
+				hr, _ = declinedHostReport(t, host)
+			}
+			if hr.HeldEpoch == 0 {
+				t.Fatalf("published %+v: want a generation once the book is saved", hr)
+			}
+			b, err := rollout.OpenFailureBook(dd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.ID() != hr.HeldBook || b.PublishedEpoch(acct, "blog", "v2", host) != hr.HeldEpoch {
+				t.Fatalf("the book on disk is %q at %d, want the published %q at %d",
+					b.ID(), b.PublishedEpoch(acct, "blog", "v2", host), hr.HeldBook, hr.HeldEpoch)
+			}
+		})
 	}
 }
 

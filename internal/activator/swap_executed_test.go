@@ -54,6 +54,15 @@ func TestSwapResultReportsWhetherTheAttemptsBuildExecuted(t *testing.T) {
 		{"hold, a killed cgroup would not go", ModeHold, func(f *swapFixture) {
 			f.b.genErr = fmt.Errorf("%w: carlos-exec@h.example.com: device or resource busy", cgroup.ErrKilledCgroupKept)
 		}, SwapAbandoned, false},
+		// Task 7 (readiness round 2): the successor's limits could not be
+		// applied, so the manager refused before it built the command: the
+		// box's condition, nothing ran, the allowance is not spent.
+		{"overlap, the generation's limits were not applied", ModeOverlap, func(f *swapFixture) {
+			f.b.genErr = fmt.Errorf("%w: g2: memory.max: is a directory", cgroup.ErrLimitNotApplied)
+		}, SwapAbandoned, false},
+		{"hold, the generation's limits were not applied", ModeHold, func(f *swapFixture) {
+			f.b.genErr = fmt.Errorf("%w: h.example.com: clone3-into-cgroup unavailable", cgroup.ErrLimitNotApplied)
+		}, SwapAbandoned, false},
 		{"overlap, superseded at the switch", ModeOverlap, func(f *swapFixture) {
 			f.a.genHealth = func(context.Context, Gen) error { f.rev.Add(1); return nil }
 		}, SwapAbandoned, true},

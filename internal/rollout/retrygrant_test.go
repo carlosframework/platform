@@ -8,16 +8,18 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // retry is the console's signed host retry as the box applies it: a grant
-// naming build, carrying the epoch the box's status publishes for it.
+// naming build, carrying the generation the box's status publishes for it.
 func (h *harness) retry(host, build string) bool {
-	return h.m.RetryHost(host, build, h.book.ID(), h.book.RestrictionEpoch("bab", "blog", build, host))
+	return h.m.RetryHost(host, build, h.book.ID(), h.book.PublishedEpoch("bab", "blog", build, host))
 }
 
-// Plan review finding 13: a restriction's epoch is a persisted book
-// sequence that moves whenever the restriction changes for the host.
+// Plan review finding 13, under the crash-epoch hard limit (readiness round
+// 2, Task 1): a restriction's epoch is its app's generation, a persisted
+// book sequence that moves whenever any restriction of the app changes.
 func TestRestrictionEpochFollowsTheRecordAndTheMarker(t *testing.T) {
 	dd := t.TempDir()
 	b, err := OpenFailureBook(dd)
@@ -42,12 +44,15 @@ func TestRestrictionEpochFollowsTheRecordAndTheMarker(t *testing.T) {
 		t.Fatalf("a merged hold-down: a %d, b %d; both must move past %d", e2, b.RestrictionEpoch("bab", "blog", "v2", "b"), e1)
 	}
 	b.MarkHoldRan("c", HoldRan{Account: "bab", App: "blog", Build: "v3"})
-	m, _ := b.HoldRanOn("c")
-	if e := b.RestrictionEpoch("bab", "blog", "v3", "c"); e != m.Seq || e == 0 {
-		t.Fatalf("a marker-only restriction's epoch = %d, want the marker's sequence %d", e, m.Seq)
+	e3 := b.RestrictionEpoch("bab", "blog", "v3", "c")
+	if e3 <= e2 {
+		t.Fatalf("a marker-only restriction's epoch = %d, want the app's generation moved past %d", e3, e2)
 	}
-	if e := b.RestrictionEpoch("bab", "blog", "v2", "c"); e != b.RestrictionEpoch("bab", "blog", "v2", "b") {
-		t.Fatalf("c's epoch for v2 = %d: a marker of v3 must not count for v2", e)
+	if e := b.RestrictionEpoch("bab", "blog", "v2", "b"); e != e3 {
+		t.Fatalf("v2's epoch for b = %d after c's marker: one generation per app, want %d", e, e3)
+	}
+	if e := b.RestrictionEpoch("bab", "blog", "v3", "b"); e != 0 {
+		t.Fatalf("b's epoch for v3 = %d: c's marker of v3 restricts only c, want 0", e)
 	}
 	if e := b.RestrictionEpoch("bab", "shop", "v3", "c"); e != 0 {
 		t.Fatalf("another app's epoch = %d, want 0", e)
@@ -64,9 +69,11 @@ func TestRestrictionEpochFollowsTheRecordAndTheMarker(t *testing.T) {
 	}
 }
 
-// A book an earlier agent wrote has no epochs: the open gives each record
-// and marker one, newer than anything in the file, so its holds can still be
-// retried (a zero epoch is never accepted).
+// A book an earlier agent wrote has no generations: the open gives its app
+// one, and its marker a sequence, newer than anything in the file, so its
+// holds can still be retried (a zero epoch is never accepted). One app has
+// one generation (the crash-epoch hard limit, rule 1), so the record's and
+// the marker's restrictions share it.
 func TestOpenGivesAnOlderFilesRestrictionsAnEpoch(t *testing.T) {
 	dd := t.TempDir()
 	raw, _ := json.Marshal(map[string]any{
@@ -84,8 +91,11 @@ func TestOpenGivesAnOlderFilesRestrictionsAnEpoch(t *testing.T) {
 	}
 	rec := b.RestrictionEpoch("bab", "blog", "v2", "a")
 	mark := b.RestrictionEpoch("bab", "blog", "v3", "c")
-	if rec <= 5 || mark <= 5 || rec == mark {
-		t.Fatalf("epochs record %d, marker %d: want two distinct values newer than the file's 5", rec, mark)
+	if rec <= 5 || rec != mark {
+		t.Fatalf("epochs record %d, marker %d: want the app's one generation, newer than the file's 5", rec, mark)
+	}
+	if m, _ := b.HoldRanOn("c"); m.Seq <= 5 {
+		t.Fatalf("the marker's sequence = %d, want one newer than the file's 5", m.Seq)
 	}
 	if b.Snapshot() <= max(rec, mark) {
 		t.Fatal("a snapshot after the open must be newer than the epochs it handed out")
@@ -248,6 +258,12 @@ func TestStatusPublishesTheHeldEpoch(t *testing.T) {
 	}
 	if got := r.Hosts["b"]; got.HeldBook == "" || got.HeldBook != h.book.ID() || r.Hosts["a"].HeldBook != h.book.ID() {
 		t.Fatalf("held books %q and %q: want the book's identity %q on both arms", r.Hosts["a"].HeldBook, got.HeldBook, h.book.ID())
+	}
+	// Beside HeldBook, the retry protocol this box takes (readiness round 2,
+	// Task 3): its grants ride the host-retry log, which the console checks
+	// before it writes one.
+	if r.Hosts["a"].RetryV != status.HostRetryV || r.Hosts["b"].RetryV != status.HostRetryV || status.HostRetryV != 1 {
+		t.Fatalf("retry_v %d and %d: want %d on both arms", r.Hosts["a"].RetryV, r.Hosts["b"].RetryV, status.HostRetryV)
 	}
 	if !h.m.RetryHost("b", r.Hosts["b"].HeldBy, r.Hosts["b"].HeldBook, r.Hosts["b"].HeldEpoch) {
 		t.Fatal("a grant signed from the status report cleared nothing")

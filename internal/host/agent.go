@@ -2417,7 +2417,9 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// first request to establish itself.
 	restartMem := newRestartMemory()
 	// `carlos instances retry` (zero-downtime spec §8.4) reaches the rollout
-	// manager through the narrowed-restart log, or, on a box that declined
+	// manager through the host-retry log (a third read per app at arming,
+	// and on a move, only where retryHost is set; hostRetryPass) or a legacy
+	// entry in the narrowed-restart log, or, on a box that declined
 	// the flag but honours its failure book, that book (Task 10); nil
 	// otherwise. Each entry's grant is verified against the root key first
 	// (spec §11).

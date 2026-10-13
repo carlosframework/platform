@@ -525,3 +525,57 @@ func (b *SplitBackend) KillHost(ctx context.Context, rt registry.Route) error {
 	}
 	return nil
 }
+
+// EmptyHost proves rt's own host cgroup empty for a flag-off terminal stop
+// (Task 8, F6): it reads cgroup.events and kills only when something is
+// left, so a clean stop leaves no kill mark and nothing for the next start
+// to recreate. A populated cgroup goes through KillAndEmpty, which the
+// next start answers by making it fresh (Task 19). An absent cgroup is
+// empty; no delegated cgroup at all is cgroup.ErrNoDelegation, which the
+// caller treats as the leader-only proof. So is a cgroup with no
+// cgroup.kill (cgroup.ErrNoKill, a kernel before 5.14): nothing could kill
+// a descendant there, and reading it as an unproven kill would hold every
+// flag-off stop's lease on such a box.
+func (b *ExecBackend) EmptyHost(ctx context.Context, rt registry.Route) error {
+	open := b.openHostCleanup
+	if open == nil {
+		if b.Cgroups == nil {
+			return cgroup.ErrNoDelegation
+		}
+		open = b.Cgroups.OpenCleanup
+	}
+	c, err := open(rt.Host)
+	if errors.Is(err, cgroup.ErrNoCgroup) {
+		return nil
+	}
+	if errors.Is(err, cgroup.ErrNoKill) {
+		log.Printf("activator: %s: this kernel has no cgroup.kill, so the host cgroup cannot be killed; its leader's exit is the only proof there is", rt.Host)
+		return fmt.Errorf("%w: %w", cgroup.ErrNoDelegation, err)
+	}
+	if err != nil {
+		return err
+	}
+	populated, err := c.Populated()
+	if err == nil && populated {
+		err = c.KillAndEmpty(ctx)
+	}
+	if cerr := c.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// EmptyHost dispatches like KillHost: a unit-backed row has no host cgroup
+// of ours. An exec side without the read-first proof gets KillHost.
+func (b *SplitBackend) EmptyHost(ctx context.Context, rt registry.Route) error {
+	if rt.Backing == registry.BackingUnit {
+		return nil // systemd owns the unit tenant's tree
+	}
+	if e, ok := b.Exec.(hostEmptier); ok {
+		return e.EmptyHost(ctx, rt)
+	}
+	if k, ok := b.Exec.(hostKiller); ok {
+		return k.KillHost(ctx, rt)
+	}
+	return nil
+}

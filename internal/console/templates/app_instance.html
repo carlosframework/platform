@@ -25,7 +25,7 @@
   {{if .Aliases}}<dt>Web addresses</dt><dd>{{range .Aliases}}<div><a href="https://{{.}}">{{.}}</a></div>{{end}}</dd>{{end}}
 </dl>
 {{with .PromoteRetryText}}<p class="small">{{.}}</p>{{end}}
-{{if .HoldText}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/instances/{{.Row.Host}}/retry">
+{{if .CanRetry}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/instances/{{.Row.Host}}/retry">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
   <button type="submit" class="btn-sm">{{$.SwapCopy.RetryButton}}</button>
 </form>{{end}}

@@ -84,10 +84,12 @@ func (m *Manager) Status() status.RolloutReport {
 				if rec, ok := m.d.Book.Lookup(s.key.acct, s.key.app, h.wantBuild); ok &&
 					m.d.Book.Blocks(s.key.acct, s.key.app, h.wantBuild, host, h.wantBuild == h.good) {
 					hr.Attempt, hr.AttemptBuild, hr.HeldBy, hr.Reason = status.AttemptFailed, rec.Build, rec.Build, reasonWord(rec.Reason)
-					// The epoch the console signs into its retry grant
-					// (plan review finding 13).
-					hr.HeldEpoch = m.d.Book.RestrictionEpoch(s.key.acct, s.key.app, rec.Build, host)
-					hr.HeldBook = m.d.Book.ID() // final review round 1, finding 3
+					// The generation the console signs into its retry grant
+					// (plan review finding 13), 0 while the book owes a
+					// save (the crash-epoch hard limit, rule 2).
+					hr.HeldEpoch = m.d.Book.PublishedEpoch(s.key.acct, s.key.app, rec.Build, host)
+					hr.HeldBook = m.d.Book.ID()   // final review round 1, finding 3
+					hr.RetryV = status.HostRetryV // grants ride the host-retry log
 					if m.d.Book.HeldDown(s.key.acct, s.key.app, h.wantBuild, host) {
 						hr.Attempt = status.AttemptDown
 					}
@@ -107,8 +109,9 @@ func (m *Manager) Status() status.RolloutReport {
 					hr.Attempt = status.AttemptDown
 				case hr.Attempt == "":
 					hr.HeldBy = mark.Build
-					hr.HeldEpoch = m.d.Book.RestrictionEpoch(s.key.acct, s.key.app, mark.Build, host)
+					hr.HeldEpoch = m.d.Book.PublishedEpoch(s.key.acct, s.key.app, mark.Build, host)
 					hr.HeldBook = m.d.Book.ID()
+					hr.RetryV = status.HostRetryV
 					if rec, ok := m.d.Book.Lookup(s.key.acct, s.key.app, mark.Build); ok {
 						hr.Reason = reasonWord(rec.Reason)
 					}

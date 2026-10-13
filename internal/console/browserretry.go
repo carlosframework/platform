@@ -17,6 +17,10 @@ import (
 const (
 	browserRetryNoKeyTitle = "Retry unavailable"
 	browserRetryNoKey      = "No signing key on this host, so this console cannot request a retry."
+	// The flashes for errRetryUnsupported and errRetryUnsaved
+	// (apiRetryUnsupported's and apiRetryUnsaved's twins).
+	browserRetryUnsupported = "This instance's box is too old to take a retry. Update the box, then try again."
+	browserRetryUnsaved     = "This instance's box has not saved its failure yet. Try again in a minute."
 )
 
 // handleInstanceRetry is the instance page's Retry (spec §9.2): the browser
@@ -66,16 +70,26 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, errRetryNotHeld):
 		flash("err", strings.ReplaceAll(swapCopy.NotHeld, "{host}", host))
 		return
+	case errors.Is(err, errRetryUnsupported):
+		flash("err", browserRetryUnsupported)
+		return
+	case errors.Is(err, errRetryUnsaved):
+		flash("err", browserRetryUnsaved)
+		return
 	case err != nil:
 		log.Printf("console: browser retry %s/%s/%s: %v", acct.Sqid, app, host, err)
 		flash("err", swapCopy.RetryFailed)
 		return
 	}
 	fill := strings.NewReplacer("{host}", host, "{build}", held.build)
+	line := swapCopy.RetryLine
+	if held.declined {
+		line = swapCopy.RetryLineDeclined
+	}
 	if !confirmed(r) {
 		s.renderConfirm(w, r, addr, raw, acct, role, app, &ConfirmView{
 			Action: r.URL.Path, Fields: [][2]string{{"csrf", raw}}, CancelURL: back,
-			Title: fill.Replace(swapCopy.RetryTitle), Lines: []string{fill.Replace(swapCopy.RetryLine)},
+			Title: fill.Replace(swapCopy.RetryTitle), Lines: []string{fill.Replace(line)},
 			Button: swapCopy.RetryButton,
 		})
 		return

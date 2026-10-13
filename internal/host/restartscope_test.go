@@ -635,11 +635,61 @@ func askRetry(t *testing.T, ctx context.Context, s release.Store, priv ed25519.P
 	return wire
 }
 
+// askSignedRetry is a console's append of a signed grant to the host-retry
+// log (release.AppendHostRetry).
 func askSignedRetry(t *testing.T, ctx context.Context, s release.Store, acct, app, host, wire string) {
 	t.Helper()
-	if _, err := release.AppendRestartScope(ctx, s, acct, app, release.RestartScope{Kind: release.RestartScopeRetry, Value: host, Signed: wire}); err != nil {
+	if _, err := release.AppendHostRetry(ctx, s, acct, app, host, wire); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// rawRetry appends a retry entry to the log at key with no validation: an
+// unsigned one in the host-retry log (any box can write it), or a retry in
+// the restart-scope log as a console built from main before the host-retry
+// log wrote it (legacyRetry), signed or, from an older one, not.
+func rawRetry(t *testing.T, ctx context.Context, s release.Store, key, host, wire string) string {
+	t.Helper()
+	g := &release.ScopedRestartGeneration{Schema: 1}
+	raw, etag, err := s.Get(ctx, key)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		etag = ""
+	case err != nil:
+		t.Fatal(err)
+	default:
+		if err := json.Unmarshal(raw, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := fmt.Sprintf("raw-%d-%d", len(g.Requests), time.Now().UnixNano())
+	g.Requests = append(g.Requests, release.RestartRequest{ID: id, RequestedAt: time.Now().UTC().Format(time.RFC3339),
+		Scope: release.RestartScope{Kind: release.RestartScopeRetry, Value: host, Signed: wire}})
+	body, err := json.Marshal(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, key, body, etag); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// legacyRetry is a retry in the restart-scope log, as a console built from
+// main before the host-retry log appended it.
+func legacyRetry(t *testing.T, ctx context.Context, s release.Store, acct, app, host, wire string) {
+	t.Helper()
+	rawRetry(t, ctx, s, release.RestartScopeKey(acct, app), host, wire)
+}
+
+// legacySignedRetry signs a grant as legacyRetry's console did.
+func legacySignedRetry(t *testing.T, ctx context.Context, s release.Store, priv ed25519.PrivateKey, acct, app, host, build, book string, epoch uint64) {
+	t.Helper()
+	wire, err := release.SignHostRetry(release.RootSigner(priv), acct, app, host, build, book, epoch, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyRetry(t, ctx, s, acct, app, host, wire)
 }
 
 // Spec §11, Astra impl-6 finding 5: every box can write the restart-scope
@@ -661,7 +711,7 @@ func TestRestartLegDropsARetryThatIsNotTheRootsGrant(t *testing.T) {
 	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem) // baseline
 
-	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "a.example.com")
+	rawRetry(t, ctx, s, release.HostRetryKey("bab", "eleven"), "a.example.com", "")
 	askRetry(t, ctx, s, other, "bab", "eleven", "a.example.com", "v2", "bk", 5)
 	forB, _ := release.SignHostRetry(release.RootSigner(priv), "bab", "eleven", "b.example.com", "v2", "bk", 5, time.Now())
 	askSignedRetry(t, ctx, s, "bab", "eleven", "a.example.com", forB)
@@ -767,7 +817,10 @@ func TestRestartLegRetryGrantsAgainstTheBook(t *testing.T) {
 }
 
 // With no manager armed (flag off, or a box that declined or refused it)
-// nothing is held: the request is consumed, logged, and cycles nothing.
+// nothing is held: a retry an older console left in the restart-scope log
+// is consumed, logged, and cycles nothing. Such a box does not read the
+// host-retry log at all (hostRetryPass): nothing it holds could be
+// cleared.
 func TestRestartLegDropsARetryWithNoManager(t *testing.T) {
 	ctx, s := genKit(t)
 	dd := t.TempDir()
@@ -775,7 +828,7 @@ func TestRestartLegDropsARetryWithNoManager(t *testing.T) {
 	mem := newRestartMemory()
 	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
-	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "a.example.com")
+	legacyRetry(t, ctx, s, "bab", "eleven", "a.example.com", "")
 
 	var logbuf bytes.Buffer
 	log.SetOutput(&logbuf)
@@ -793,6 +846,31 @@ func TestRestartLegDropsARetryWithNoManager(t *testing.T) {
 	}
 	if got := logbuf.String(); strings.Contains(got, "retry requested") {
 		t.Fatalf("the retry was seen again on the next pass: %q", got)
+	}
+}
+
+// Flag-off behaviour is unchanged: a box with no retry path that gains an
+// app, or first sees one, whose restart-scope log holds a legacy retry reads
+// it as history and says nothing about it. (A retry asked for since the last
+// look still gets its dropped line: TestRestartLegDropsARetryWithNoManager.)
+func TestRestartLegSaysNothingOfAHistoricRetryOnABoxWithNoManager(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	one := []registry.Route{execRoute("a.example.com", "bab", "eleven")}
+	both := append(slices.Clone(one), execRoute("c.example.com", "bab", "carloku"))
+	mem := newRestartMemory()
+	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
+	restartRequestLeg(ctx, one, s, dd, bounce, nil, mem) // baseline: carloku is not here yet
+	legacyRetry(t, ctx, s, "bab", "carloku", "c.example.com", "")
+
+	var logbuf bytes.Buffer
+	log.SetOutput(&logbuf)
+	defer log.SetOutput(os.Stderr)
+	if asked := restartRequestLeg(ctx, both, s, dd, bounce, nil, mem); asked {
+		t.Fatal("a historic retry asked for a root pass")
+	}
+	if got := logbuf.String(); strings.Contains(got, "retry") {
+		t.Fatalf("a box with no manager logged about a historic retry: %q", got)
 	}
 }
 
@@ -816,7 +894,7 @@ func TestScopedHostsAndRootPassStepOverARetry(t *testing.T) {
 	ctx, s := genKit(t)
 	marks := restartMarksPath(t.TempDir())
 	restartPass(ctx, routes, s, marks, (&recordingRestart{}).fn) // baseline
-	askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeRetry, "bill.example.com")
+	legacyRetry(t, ctx, s, "bab", "titogo", "bill.example.com", "")
 	rec := &recordingRestart{}
 	restartPass(ctx, routes, s, marks, rec.fn)
 	if len(rec.hosts) != 0 {
@@ -861,7 +939,104 @@ func TestRestartLegLogsARetryWithNothingHeld(t *testing.T) {
 	defer log.SetOutput(os.Stderr)
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
 	got := logbuf.String()
-	if !strings.Contains(got, "retry for a.example.com: nothing held to clear") || strings.Contains(got, "hold is cleared") {
+	if !strings.Contains(got, "retry for a.example.com: nothing cleared") || strings.Contains(got, "hold is cleared") {
 		t.Fatalf("log = %q", got)
+	}
+}
+
+// Plan 9 (Astra), a console built from main before the host-retry log: its
+// signed, book-bound grant in the restart-scope log is verified and applied
+// with the same checks as one in the host-retry log, and an unsigned or
+// foreign one there is dropped with a line and clears nothing. An unchanged
+// log is not handled twice.
+func TestRestartLegAppliesALegacySignedRetryWithTheSameChecks(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven"), execRoute("b.example.com", "bab", "eleven")}
+	mem, priv := retryMemory(t)
+	_, other, _ := ed25519.GenerateKey(nil)
+	var retried []string
+	mem.retryHost = func(h, b, bk string, e uint64) bool {
+		retried = append(retried, fmt.Sprintf("%s %s %s %d", h, b, bk, e))
+		return true
+	}
+	bounce := func(h string) bool { t.Errorf("%s was bounced for a retry", h); return true }
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem) // baseline
+
+	legacySignedRetry(t, ctx, s, priv, "bab", "eleven", "b.example.com", "v2", "bk", 5)
+	legacyRetry(t, ctx, s, "bab", "eleven", "a.example.com", "")
+	legacySignedRetry(t, ctx, s, other, "bab", "eleven", "a.example.com", "v2", "bk", 5)
+	var logbuf bytes.Buffer
+	log.SetOutput(&logbuf)
+	defer log.SetOutput(os.Stderr)
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
+		t.Fatal("a retry-only move asked for a root restart pass")
+	}
+	if !slices.Equal(retried, []string{"b.example.com v2 bk 5"}) {
+		t.Fatalf("retried %v, want the legacy signed grant for b.example.com only", retried)
+	}
+	got := logbuf.String()
+	if strings.Count(got, "agent: retry requested for a.example.com, dropped:") != 2 || !strings.Contains(got, "unsigned") {
+		t.Fatalf("log = %q, want the unsigned and the foreign legacy entries dropped", got)
+	}
+
+	logbuf.Reset()
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	if len(retried) != 1 || strings.Contains(logbuf.String(), "retry") {
+		t.Fatalf("an unchanged log was handled again: retried %v, log %q", retried, logbuf.String())
+	}
+}
+
+// Plan 9 (Astra), the ruling that grants are not seed-skipped: a grant
+// written before an agent restart, and not yet applied, is applied after
+// it, whichever log it rides, because the restart memory is rebuilt and a
+// spent or stale grant is a no-op under the generation rule. A restart
+// request written before the restart keeps today's seed-skip: it cycles
+// nothing. The grants are handled once.
+func TestARetryGrantWrittenBeforeAnAgentRestartIsApplied(t *testing.T) {
+	ctx, s := genKit(t)
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven"), execRoute("b.example.com", "bab", "eleven")}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dd := t.TempDir()
+	first, priv := retryMemory(t)
+	first.retryHost = func(h, b, _ string, e uint64) bool {
+		t.Errorf("the first agent applied %s %s %d", h, b, e)
+		return true
+	}
+	restartSeed(ctx, reg, s, dd, first)
+
+	// The grants and a restart land; the agent restarts before its next
+	// serial move.
+	askRetry(t, ctx, s, priv, "bab", "eleven", "a.example.com", "v2", "bk", 5)
+	legacySignedRetry(t, ctx, s, priv, "bab", "eleven", "b.example.com", "v3", "bk", 6)
+	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeHost, "a.example.com")
+
+	second := newRestartMemory()
+	second.pub = first.pub
+	var retried []string
+	second.retryHost = func(h, b, bk string, e uint64) bool {
+		retried = append(retried, fmt.Sprintf("%s %s %s %d", h, b, bk, e))
+		return true
+	}
+	restartSeed(ctx, reg, s, dd, second)
+	slices.Sort(retried)
+	if !slices.Equal(retried, []string{"a.example.com v2 bk 5", "b.example.com v3 bk 6"}) {
+		t.Fatalf("after the restart retried %v, want both grants written before it", retried)
+	}
+	bounce := func(h string) bool { t.Errorf("%s was bounced: restarted before the agent", h); return true }
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, second); asked {
+		t.Fatal("the first move after the restart asked for a root pass")
+	}
+	if len(retried) != 2 {
+		t.Fatalf("the grants were handled again: %v", retried)
 	}
 }

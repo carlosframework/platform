@@ -185,9 +185,15 @@ func (a *Service) ReplaceWorker(ctx context.Context, at Attempt, fallback *relea
 		// a newer release or a halted cohort since the spawn means this
 		// build must not be recorded good. Its child stays until the newer
 		// attempt replaces it. A one-shot that finished may have been parked
-		// meanwhile: no longer awake, but still not superseded.
+		// meanwhile: no longer awake, but still not superseded. Only the
+		// sweep's clean park of this very child counts (markCleanParkLocked,
+		// past the sweep's own fence and lease checks), and only while no
+		// fence or shutdown stands now. Any other stop of the exited child
+		// (a lost lease, a fence, the agent's shutdown) leaves it not awake
+		// too, with no ownership behind the exit, and is abandoned.
 		err := a.swapChecksLocked(e, at, newest)
-		if r == settleExited && errors.Is(err, errSwapNotAwake) {
+		if r == settleExited && errors.Is(err, errSwapNotAwake) &&
+			e.parkedInc == inc1 && a.fences[at.Host] == 0 && !a.shuttingDown {
 			err = nil
 			if newest(at.Host) != at.SchedRev {
 				err = errSwapSuperseded

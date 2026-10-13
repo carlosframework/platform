@@ -169,12 +169,13 @@ func TestARetryGrantForOneBookClearsNothingInAnother(t *testing.T) {
 	}
 }
 
-// Finding 3's failed-save half: epochs handed out after a save failed live
-// only in memory, and status may already have published them. An agent
-// crash then a reopen must never hand the same values out again for
-// another restriction, or the grant the console signed for the first
-// would clear the second.
-func TestAReopenAfterUnsavedEpochsNeverReissuesThem(t *testing.T) {
+// Finding 3's failed-save half, under the crash-epoch hard limit (readiness
+// round 2, Task 1, which replaced the reopen's bounded advance): a
+// generation handed out after a save failed lives only in memory, so status
+// never publishes it and no grant at it clears anything, before a crash or
+// after. A reopen may hand the same number out again, which no grant can
+// name; every value it hands out is past every one status published.
+func TestAnUnsavedGenerationIsNeverPublished(t *testing.T) {
 	dd := t.TempDir()
 	b, err := OpenFailureBook(dd)
 	if err != nil {
@@ -186,11 +187,21 @@ func TestAReopenAfterUnsavedEpochsNeverReissuesThem(t *testing.T) {
 	if _, err := b.Record(FailureRecord{Account: "bab", App: "blog", Build: "v2", Host: "h"}); err != nil {
 		t.Fatal(err)
 	}
+	saved := b.PublishedEpoch("bab", "blog", "v2", "h")
+	if saved == 0 {
+		t.Fatal("a saved restriction published nothing")
+	}
 	readOnly(t, dd)
 	if _, err := b.Record(FailureRecord{Account: "bab", App: "blog", Build: "v3", Host: "h", HeldDown: []string{"h"}}); err == nil {
 		t.Skip("the save did not fail")
 	}
-	published := grantFor(b, "v3", "h") // status publishes it; the console signs it
+	if e := b.PublishedEpoch("bab", "blog", "v3", "h"); e != 0 {
+		t.Fatalf("status published %d for a restriction not on disk, want 0", e)
+	}
+	unsaved := grantFor(b, "v3", "h") // a console that signed the in-memory value anyway
+	if rec, mark := applyGrant(b, "v3", "h", unsaved); rec || mark {
+		t.Fatal("a grant at the unsaved generation cleared before the save landed")
+	}
 	writable(t, dd)
 
 	b2, err := OpenFailureBook(dd) // the agent crashed: v3's record never reached the disk
@@ -201,11 +212,11 @@ func TestAReopenAfterUnsavedEpochsNeverReissuesThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	b2.Record(FailureRecord{Account: "bab", App: "blog", Build: "v3", Host: "h", HeldDown: []string{"h"}})
-	if e := b2.RestrictionEpoch("bab", "blog", "v3", "h"); e <= published.epoch {
-		t.Fatalf("the reopened book handed out epoch %d, not past the unsaved %d", e, published.epoch)
+	if e := b2.PublishedEpoch("bab", "blog", "v3", "h"); e <= saved {
+		t.Fatalf("the reopened book published %d, not past the published %d", e, saved)
 	}
-	if rec, mark := applyGrant(b2, "v3", "h", published); rec || mark {
-		t.Fatal("the grant for the unsaved restriction cleared the new one")
+	if rec, mark := applyGrant(b2, "v2", "h", grant{book: b.ID(), epoch: saved}); rec || mark {
+		t.Fatal("the grant for the published restriction cleared after the app's restrictions changed")
 	}
 }
 

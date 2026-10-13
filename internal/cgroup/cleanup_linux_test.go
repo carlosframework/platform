@@ -188,6 +188,26 @@ func TestCleanupRejectsMissingControlsAndSymlinks(t *testing.T) {
 	}
 }
 
+// A kernel before 5.14 has no cgroup.kill. A cleanup opened there names
+// that (ErrNoKill), so a caller can fall back to the leader-only proof
+// instead of reading it as an unproven kill on every stop. A cgroup.kill
+// that is there but a symlink is not that case.
+func TestCleanupNamesAMissingKillFile(t *testing.T) {
+	m, host, dir := cleanupFixture(t)
+	if err := os.Remove(filepath.Join(dir, "cgroup.kill")); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := m.openCleanup(host, func(*os.File) error { return nil }); c != nil || !errors.Is(err, ErrNoKill) {
+		t.Fatalf("missing cgroup.kill: %v %v, want ErrNoKill", c, err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "elsewhere"), filepath.Join(dir, "cgroup.kill")); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := m.openCleanup(host, func(*os.File) error { return nil }); c != nil || err == nil || errors.Is(err, ErrNoKill) {
+		t.Fatalf("symlinked cgroup.kill: %v %v, want a refusal that is not ErrNoKill", c, err)
+	}
+}
+
 func mkCgroupFixture(t *testing.T, dir, procs, events string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o700); err != nil {

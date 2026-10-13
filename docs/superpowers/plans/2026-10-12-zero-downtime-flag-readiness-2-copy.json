@@ -1,0 +1,13 @@
+{
+  "approved_by": "Paul",
+  "approved_on": "2026-10-13",
+  "entries": [
+    {"id": "zdd-readiness2.hold-declined", "file": "internal/console/swapcopy.go", "text": "Build %s failed on this box. This box cannot run two builds side by side, so it will not start this instance on that build. Retry it, or ship a newer build."},
+    {"id": "zdd-readiness2.hold-declined-down", "file": "internal/console/swapcopy.go", "text": "Build %s failed on this box, and nothing is serving this instance. This box cannot run two builds side by side. Roll back with carlos rollback, or retry it."},
+    {"id": "zdd-readiness2.retry-line-declined", "file": "internal/console/swapcopy.go", "text": "This clears the failure hold on {host}. Its box cannot run two builds side by side, so its next start runs {build} the old way, with no canary."},
+    {"id": "zdd-readiness2.retry-unsupported.api", "file": "internal/console/apiretry.go", "text": "this instance's box is too old to take a retry. update the box, then try again"},
+    {"id": "zdd-readiness2.retry-unsupported.browser", "file": "internal/console/browserretry.go", "text": "This instance's box is too old to take a retry. Update the box, then try again."},
+    {"id": "zdd-readiness2.retry-unsaved.api", "file": "internal/console/apiretry.go", "text": "this instance's box has not saved its failure yet. try again in a minute"},
+    {"id": "zdd-readiness2.retry-unsaved.browser", "file": "internal/console/browserretry.go", "text": "This instance's box has not saved its failure yet. Try again in a minute."}
+  ]
+}

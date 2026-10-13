@@ -89,3 +89,26 @@ func TestZeroDowntimeReadinessCopyIsApplied(t *testing.T) {
 	}
 	checkApprovedCopy(t, raw, ".", zddReadinessCopyIDs, nil)
 }
+
+// zddReadiness2CopyIDs is the flag-readiness round 2 copy inventory: the
+// seven declined-box and old-box strings Paul approved unchanged on
+// 2026-10-13.
+var zddReadiness2CopyIDs = []string{
+	"zdd-readiness2.hold-declined",
+	"zdd-readiness2.hold-declined-down",
+	"zdd-readiness2.retry-line-declined",
+	"zdd-readiness2.retry-unsupported.api",
+	"zdd-readiness2.retry-unsupported.browser",
+	"zdd-readiness2.retry-unsaved.api",
+	"zdd-readiness2.retry-unsaved.browser",
+}
+
+// Every string Paul approved in the flag-readiness round 2 copy review is
+// present, byte for byte, in the file the record names.
+func TestZeroDowntimeReadiness2CopyIsApplied(t *testing.T) {
+	raw, err := os.ReadFile("docs/superpowers/plans/2026-10-12-zero-downtime-flag-readiness-2-copy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkApprovedCopy(t, raw, ".", zddReadiness2CopyIDs, nil)
+}

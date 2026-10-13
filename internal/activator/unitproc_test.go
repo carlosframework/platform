@@ -533,6 +533,169 @@ func TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain(t *te
 	}
 }
 
+// switchableEvents is a CgroupEvents seam a test can turn from "cannot
+// read" (an unproven cgroup, answered at once rather than after
+// actStopTimeout) to "gone".
+type switchableEvents struct {
+	mu    sync.Mutex
+	err   error
+	reads []string
+}
+
+func (s *switchableEvents) set(err error) { s.mu.Lock(); s.err = err; s.mu.Unlock() }
+func (s *switchableEvents) events(slice, unit string) (bool, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads = append(s.reads, unit)
+	if s.err != nil {
+		return false, false, s.err
+	}
+	return false, false, nil
+}
+func (s *switchableEvents) read() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.reads...)
+}
+
+// Task 8 fix round 1, finding 2: a nested seed writes its obligation ahead
+// as a flat one does, before root is asked to run anything, and a seed
+// whose unit is proven empty removes it.
+func TestANestedSeedRecordsItsObligationBeforeItRuns(t *testing.T) {
+	ctl := &fakeControl{seed: instancectl.SeedResponse{InvocationID: "s1", Result: "success"}}
+	unit := &fakeUnit{}
+	b, rt := nestedBackend(t, ctl, unit)
+	rt.Seed = `["seed"]`
+	ob := rt.DBPath + seedUnprovenSuffix
+	seen := false
+	ctl.onSeed = func() {
+		_, err := os.Stat(ob)
+		seen = err == nil
+	}
+	unit.set("inactive", "", false, false)
+	if err := b.Seed(context.Background(), rt); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	if !seen {
+		t.Fatal("root ran the seed with no obligation on disk")
+	}
+	if _, err := os.Stat(ob); !os.IsNotExist(err) {
+		t.Fatalf("obligation still there (%v) after a proven seed", err)
+	}
+}
+
+// Finding 2: a nested seed whose unit is not proven empty (failed or
+// successful) keeps its database AND leaves the obligation. The next wake
+// proves the nested seed's own unit empty (stopped, then its cgroup read),
+// never carlos-exec@<host>, which a nested seed never ran in: while that
+// proof fails the wake is refused and the database is untouched; once it
+// holds, the database and the obligation go and the wake is fresh.
+func TestAnUnprovenNestedSeedLeavesItsObligationAndTheNextWakeProvesItsUnit(t *testing.T) {
+	for _, result := range []string{"exit-code", "success"} {
+		t.Run(result, func(t *testing.T) {
+			ctl := &fakeControl{seed: instancectl.SeedResponse{InvocationID: "s1", Result: result, Status: "3"}}
+			unit := &fakeUnit{}
+			b, rt := nestedBackend(t, ctl, unit)
+			rt.Seed = `["seed"]`
+			ev := &switchableEvents{err: errors.New("cgroup.events: unreadable")}
+			b.CgroupEvents = ev.events
+			var flat []string
+			b.cgroupKill = func(_ context.Context, _ registry.Route, child string) error {
+				flat = append(flat, child)
+				return errors.New("a nested seed never ran in carlos-exec@<host>")
+			}
+			swapRestoreReplica(t, func(context.Context, string, string, string, string) (bool, error) {
+				return false, nil
+			})
+			ctl.onSeed = func() {
+				if err := os.WriteFile(rt.DBPath, []byte("half"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ob := rt.DBPath + seedUnprovenSuffix
+
+			if err := b.Seed(context.Background(), rt); !errors.Is(err, ErrSeedUnproven) {
+				t.Fatalf("Seed = %v, want ErrSeedUnproven", err)
+			}
+			if _, err := os.Stat(ob); err != nil {
+				t.Fatalf("no obligation beside the nested seed's database: %v", err)
+			}
+
+			if fresh, err := b.Restore(context.Background(), rt); !errors.Is(err, ErrSeedUnproven) || fresh {
+				t.Fatalf("Restore = %v, %v; want a refusal while the seed unit is unproven", fresh, err)
+			}
+			if got, _ := os.ReadFile(rt.DBPath); string(got) != "half" {
+				t.Fatalf("database = %q after a refused wake, want it untouched", got)
+			}
+
+			ev.set(nil)
+			before := strings.Count(ctl.joined(), "stop h.example.com seed")
+			if fresh, err := b.Restore(context.Background(), rt); err != nil || !fresh {
+				t.Fatalf("Restore = %v, %v; want fresh once the seed unit is proven empty", fresh, err)
+			}
+			if strings.Count(ctl.joined(), "stop h.example.com seed") <= before {
+				t.Fatalf("the wake did not stop the seed unit before its proof: %s", ctl.joined())
+			}
+			if len(flat) != 0 {
+				t.Fatalf("the nested seed's proof asked carlos-exec@<host> (%q)", flat)
+			}
+			if reads := ev.read(); len(reads) == 0 || reads[len(reads)-1] != instancectl.UnitName(instancectl.RoleSeed, rt.Host) {
+				t.Fatalf("cgroup reads %q, want the seed unit's", reads)
+			}
+			for _, p := range []string{rt.DBPath, ob} {
+				if _, err := os.Stat(p); !os.IsNotExist(err) {
+					t.Fatalf("%s still there (%v) after the proof held", filepath.Base(p), err)
+				}
+			}
+		})
+	}
+}
+
+// The obligation sits beside the database, on ground the instance can
+// write. A FIFO planted at its name must not hang the wake (the read never
+// waits for a writer), and it must not hold the row down either: it is an
+// obligation that does not say what the seed owned, so it is proven, the
+// database is kept, and the planted name is removed.
+func TestAPlantedFIFOAtTheObligationIsAnsweredNotWaitedOn(t *testing.T) {
+	const host = "fifo-obligation.example.com"
+	b, _ := delegatedBackend(t, host)
+	b.cgroupKill = func(context.Context, registry.Route, string) error { return nil }
+	rt := registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`}
+	db := b.pathsFor(rt).dbPath
+	if err := os.MkdirAll(filepath.Dir(db), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(db, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(db+seedUnprovenSuffix, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	type result struct {
+		fresh bool
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		fresh, err := b.Restore(context.Background(), rt)
+		done <- result{fresh, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil || r.fresh {
+			t.Fatalf("Restore = %v, %v; want the warm database once the proof holds", r.fresh, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Restore hung on a FIFO planted at the obligation's name")
+	}
+	if got, err := os.ReadFile(db); err != nil || string(got) != "data" {
+		t.Fatalf("database = %q, %v; want it kept: the planted name says nothing the seed owned", got, err)
+	}
+	if _, err := os.Lstat(db + seedUnprovenSuffix); !os.IsNotExist(err) {
+		t.Fatalf("the planted name is still there (%v)", err)
+	}
+}
+
 // TestPrepareRemovesAStaleSocketFile covers prepare's stale-socket removal:
 // a file left behind at rt.Socket by an earlier, SIGKILLed invocation must
 // not survive into the next one, or every later wake's health check would

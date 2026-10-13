@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -381,12 +382,13 @@ func TestAnArmedBoxThatCannotSaveItsReconciledBookRefusesManagedStarts(t *testin
 	}
 }
 
-// Final review round 1, finding 3: every open of the book owes a save before
-// the scheduler arms, intents or none. The open moves the book's sequence
-// past every epoch an earlier run may have handed out unsaved; a box that
-// cannot save that could hand the same epochs out again after a crash, so
-// it refuses managed starts, as for an unsaved reconciliation. A box that
-// can save it arms, with the advance and the book's identity on disk.
+// Final review round 1, finding 3, restated for the hard rule (readiness
+// round 2 Task 1; FailureBook's doc, rules 2 to 5): every open of the book
+// owes a save before the scheduler arms, intents or none. A new book starts
+// at sequence 0 with a crypto/rand identity and is written as schema 3 with
+// durable_epochs; a box that cannot save that could publish epochs it never
+// stored, so it refuses managed starts. A box that can save it arms, with
+// the identity and the durable marker on disk.
 func TestAnArmedBoxSavesItsBookOnOpenOrRefusesManagedStarts(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: a read-only directory does not fail a save")
@@ -419,11 +421,27 @@ func TestAnArmedBoxSavesItsBookOnOpenOrRefusesManagedStarts(t *testing.T) {
 		t.Fatalf("the open's advance was not saved before arming: %v", err)
 	}
 	var f struct {
-		Seq  uint64 `json:"seq"`
-		Book string `json:"book"`
+		Schema  int               `json:"schema"`
+		Seq     uint64            `json:"seq"`
+		Book    string            `json:"book"`
+		Durable bool              `json:"durable_epochs"`
+		Records []json.RawMessage `json:"records"`
 	}
-	if err := json.Unmarshal(raw, &f); err != nil || f.Seq == 0 || len(f.Book) != 32 {
-		t.Fatalf("saved book %s (%v): want the advanced sequence and a 16-byte identity", raw, err)
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("saved book %s: %v", raw, err)
+	}
+	if f.Schema != 3 || !f.Durable {
+		t.Fatalf("saved book %s: want schema 3 with durable_epochs true", raw)
+	}
+	if id, err := hex.DecodeString(f.Book); err != nil || len(id) != 16 {
+		t.Fatalf("saved book %s (%v): want a 16-byte hex identity", raw, err)
+	}
+	// This fixture has no records, intents or markers, so the highest value
+	// the book ever held is 0 and a new book hands out none before its first
+	// change: the saved sequence is at least that, and no more than the
+	// open itself needs (the old 2^20 advance is gone).
+	if len(f.Records) != 0 || f.Seq >= 1<<20 {
+		t.Fatalf("saved book %s: want an empty new book with a small sequence", raw)
 	}
 }
 

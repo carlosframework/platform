@@ -11,12 +11,15 @@ import (
 // a box clears a host's failure hold only on a grant the deployment root
 // signed, naming that account, app, host and the build that restricts it.
 //
-// The restart-scope log it rides is writable by every box (Astra impl-6
-// finding 5), so an unsigned entry is a request anyone with a box could
-// have written, and it clears nothing. The signature closes forgery; Epoch
-// closes replay (plan review finding 13): it is the restriction's persisted
-// epoch as the box reported it (rollout.FailureBook.RestrictionEpoch), so a
-// grant clears the restriction the member saw and nothing that failed
+// The host-retry log it rides (HostRetryKey; the restart-scope log before
+// readiness round 2, whose legacy entries boxes still honour) is writable
+// by every box (Astra impl-6 finding 5), so an unsigned entry is a request
+// anyone with a box could have written, and it clears nothing. The signature closes forgery; Epoch
+// and Book close replay (plan review finding 13; the crash-epoch hard limit,
+// readiness round 2 Task 1): Epoch is the app's restriction generation as
+// the box published it (rollout.FailureBook.PublishedEpoch), which the box
+// publishes only once it is on disk and never hands out twice, so a grant
+// clears the restriction state the member saw and nothing that changed
 // after, even across an agent restart.
 type HostRetryGrant struct {
 	V       int    `json:"v"`
@@ -28,9 +31,12 @@ type HostRetryGrant struct {
 	// names that build (plan review finding 5). It is not the build the
 	// host should move to.
 	Build string `json:"build"`
-	// Epoch is the restriction's epoch the console read from the box's
-	// report. Zero is an older box that reported none: the console still
-	// signs it, and no box accepts it.
+	// Epoch is the app's restriction generation as published, which the
+	// console read from the box's report (status.HostRollout.HeldEpoch):
+	// every change to any restriction of the app moves it, so the grant
+	// clears only while nothing of the app's restrictions changed since.
+	// Zero is an older box that reported none, or a box whose book owes a
+	// save: the console still signs it, and no box accepts it.
 	Epoch uint64 `json:"epoch"`
 	// Book is the identity of the failure book Epoch counts in, as the box
 	// reported it (status.HostRollout.HeldBook): epochs are a counter every

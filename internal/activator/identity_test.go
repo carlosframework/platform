@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -434,6 +435,290 @@ func TestNestedSeedExeNamesTheRecordedFile(t *testing.T) {
 	}
 }
 
+// repointingGate is g's gate followed, on every answer, by root's repoint of
+// host's live link at to: the window between a declined start's gate and
+// the moment what it starts is bound or exec'd.
+func repointingGate(t *testing.T, b *ExecBackend, host, to string, g *liveGate) func(registry.Route, string) error {
+	t.Helper()
+	return func(rt registry.Route, build string) error {
+		err := g.gate(rt, build)
+		repointLiveLink(t, b, host, to)
+		return err
+	}
+}
+
+// declinedPinFixture is a nested backend whose root channel names
+// executables, with v1 and v2 staged and the live link at v1. It returns
+// v1's identity and v2's path.
+func declinedPinFixture(t *testing.T, ctl *fakeControl, unit *fakeUnit) (*ExecBackend, registry.Route, instancectl.StagedExe, string) {
+	t.Helper()
+	b, rt := nestedBackend(t, ctl, unit)
+	b.Control = identityControl{ctl}
+	v1 := stageVersion(t, b, rt.Host, "v1", "exit 0\n")
+	v2 := stageVersion(t, b, rt.Host, "v2", "exit 0\n")
+	repointLiveLink(t, b, rt.Host, v1)
+	sum, err := release.FileSHA256(v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, rt, instancectl.StagedExe{Path: v1, Version: "v1", Digest: sum}, v2
+}
+
+// Task 5 (readiness 2, recon A §1): a declined box's nested live-link start
+// pins the link once. The gate is asked about the build the link names, and
+// root is asked to bind exactly that file (StartExe at generation 0,
+// StartGenExe at generation n), so root's repoint of the link at v2 after
+// the gate answered still runs v1. Never a plain Start or StartGen, which
+// would bind whatever the link names when root lays the unit out.
+func TestADeclinedNestedLiveLinkStartRunsThePinnedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gens bool
+		want func(host string, x instancectl.StagedExe) string
+	}{
+		{"generation 0", false, func(h string, x instancectl.StagedExe) string { return exeLine("startexe", h, "run", x) }},
+		{"generation n", true, func(h string, x instancectl.StagedExe) string { return exeLine("startgenexe", h, "6", x) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctl := &fakeControl{inv: "inv1"}
+			unit := &fakeUnit{}
+			b, rt, x, v2 := declinedPinFixture(t, ctl, unit)
+			b.GenContainment = tc.gens
+			g := &liveGate{refuse: map[string]bool{"v2": true}}
+			b.LiveExecGate = repointingGate(t, b, rt.Host, v2, g)
+			sock := rt.Socket
+			if tc.gens {
+				sock = nestedGenSocketIn(b.pathsFor(rt).runDir, 6)
+			}
+			var stopServing func()
+			ctl.onStart = func() { stopServing = serveOK(t, sock) }
+			defer func() {
+				if stopServing != nil {
+					stopServing()
+				}
+			}()
+			unit.set("active", "inv1", true, true)
+			var (
+				p   Proc
+				ver string
+				err error
+			)
+			if tc.gens {
+				var gen Gen
+				p, gen, err = b.StartGen(context.Background(), rt, 6, true)
+				ver = gen.Build
+			} else {
+				p, ver, err = b.Start(context.Background(), rt)
+			}
+			if err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			if !strings.Contains(ctl.joined(), tc.want(rt.Host, x)) {
+				t.Fatalf("root was asked:\n%s\nwant %q", ctl.joined(), tc.want(rt.Host, x))
+			}
+			noPlainVerbs(t, ctl)
+			if got := g.builds(); !slices.Equal(got, []string{"v1"}) {
+				t.Fatalf("gate asked %v, want [v1]", got)
+			}
+			if ver != "v1" {
+				t.Fatalf("version %q, want the pinned v1", ver)
+			}
+			unit.set("inactive", "inv1", false, false)
+			waitFor(t, "the unit to exit", p.Exited)
+		})
+	}
+}
+
+// The same for the legacy sidecar's nested live-link start: root is asked
+// to bind the pinned v1 (StartSidecarExe), never a plain sidecar start.
+func TestADeclinedNestedSidecarStartRunsThePinnedFile(t *testing.T) {
+	ctl := &fakeControl{inv: "inv1"}
+	unit := &fakeUnit{}
+	b, rt, x, v2 := declinedPinFixture(t, ctl, unit)
+	g := &liveGate{refuse: map[string]bool{"v2": true}}
+	b.LiveExecGate = repointingGate(t, b, rt.Host, v2, g)
+	unit.set("active", "inv1", true, true)
+	p, err := b.StartSidecar(context.Background(), rt)
+	if err != nil {
+		t.Fatalf("StartSidecar: %v", err)
+	}
+	if want := exeLine("startsidecarexe", rt.Host, "sidecar", x); !strings.Contains(ctl.joined(), want) {
+		t.Fatalf("root was asked:\n%s\nwant %q", ctl.joined(), want)
+	}
+	noPlainVerbs(t, ctl)
+	if got := g.builds(); !slices.Equal(got, []string{"v1"}) {
+		t.Fatalf("gate asked %v, want [v1]", got)
+	}
+	unit.set("inactive", "inv1", false, false)
+	waitFor(t, "the sidecar unit to exit", p.Exited)
+}
+
+// A declined box's live link outside the version store names no build the
+// gate could judge or root could validate: every nested live-link start
+// (run, sidecar, seed) is refused in recordBuild's words, the gate is asked
+// nothing, and root is asked for nothing.
+func TestADeclinedLinkOutsideTheStoreAsksRootForNothing(t *testing.T) {
+	ctl := &fakeControl{inv: "inv1", seed: instancectl.SeedResponse{InvocationID: "s1", Result: "success", Status: "0", Code: "exited"}}
+	b, rt := nestedBackend(t, ctl, &fakeUnit{})
+	b.Control = identityControl{ctl}
+	rt.Seed = `["seed"]`
+	hand := filepath.Join(t.TempDir(), "app")
+	if err := os.WriteFile(hand, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repointLiveLink(t, b, rt.Host, hand)
+	g := &liveGate{}
+	b.LiveExecGate = g.gate
+	if _, _, err := b.Start(context.Background(), rt); !errors.Is(err, errBuildStateUnwritten) {
+		t.Fatalf("Start = %v, want errBuildStateUnwritten", err)
+	}
+	if _, err := b.StartSidecar(context.Background(), rt); !errors.Is(err, errBuildStateUnwritten) {
+		t.Fatalf("StartSidecar = %v, want errBuildStateUnwritten", err)
+	}
+	if err := b.Seed(context.Background(), rt); !errors.Is(err, errBuildStateUnwritten) {
+		t.Fatalf("Seed = %v, want errBuildStateUnwritten", err)
+	}
+	if got := ctl.joined(); got != "" {
+		t.Fatalf("root was asked:\n%s", got)
+	}
+	if got := g.builds(); len(got) != 0 {
+		t.Fatalf("gate asked %v about a link that names no build", got)
+	}
+}
+
+// Task 5 (recon A §2): a declined box's flat seed on the live link pins the
+// link once and execs the gated file by path, so root's repoint at v2 after
+// the gate answered still seeds with v1. A held build seeds nothing: no
+// process runs and no database is created.
+func TestADeclinedFlatSeedRunsThePinnedFile(t *testing.T) {
+	b := testExecBackend(t)
+	host := "seedpin.example.com"
+	marker := filepath.Join(t.TempDir(), "argv0")
+	// $0 into marker, then the database the seed was handed (--db, $3).
+	body := "printf '%s' \"$0\" > '" + marker + "'\n: > \"$3\"\n"
+	v1 := stageVersion(t, b, host, "v1", body)
+	v2 := stageVersion(t, b, host, "v2", body)
+	repointLiveLink(t, b, host, v1)
+	rt := registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`}
+	db := b.pathsFor(rt).dbPath
+	g := &liveGate{refuse: map[string]bool{"v2": true}}
+	b.LiveExecGate = repointingGate(t, b, host, v2, g)
+	if err := b.Seed(context.Background(), rt); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	if got := waitForFile(t, marker, time.Second); got != v1 {
+		t.Fatalf("seeded with %q, want the pinned %q", got, v1)
+	}
+	if got := g.builds(); !slices.Equal(got, []string{"v1"}) {
+		t.Fatalf("gate asked %v, want [v1]", got)
+	}
+	if _, err := os.Stat(db); err != nil {
+		t.Fatalf("the seed's database: %v", err)
+	}
+
+	// The link names held v2 now. A fresh instance seeds nothing.
+	os.Remove(marker)
+	if err := removeSeedDB(db); err != nil {
+		t.Fatal(err)
+	}
+	held := &liveGate{refuse: map[string]bool{"v2": true}}
+	b.LiveExecGate = held.gate
+	if err := b.Seed(context.Background(), rt); !errors.Is(err, errLiveHeld) {
+		t.Fatalf("Seed onto held v2 = %v, want the gate's refusal", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("held v2 ran as the seed")
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Fatalf("a refused seed left a database: %v", err)
+	}
+	if got := held.builds(); !slices.Equal(got, []string{"v2"}) {
+		t.Fatalf("gate asked %v, want [v2]", got)
+	}
+}
+
+// The nested seed: root is asked to run the seed unit on the pinned v1
+// (SeedExe), never a plain Seed of the link. A held build asks root for
+// nothing.
+func TestADeclinedNestedSeedRunsThePinnedFile(t *testing.T) {
+	ctl := &fakeControl{seed: instancectl.SeedResponse{InvocationID: "s1", Result: "success", Status: "0", Code: "exited"}}
+	b, rt, x, v2 := declinedPinFixture(t, ctl, &fakeUnit{})
+	rt.Seed = `["seed"]`
+	g := &liveGate{refuse: map[string]bool{"v2": true}}
+	b.LiveExecGate = repointingGate(t, b, rt.Host, v2, g)
+	if err := b.Seed(context.Background(), rt); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	if want := exeLine("seedexe", rt.Host, "seed", x); !strings.Contains(ctl.joined(), want) {
+		t.Fatalf("root was asked:\n%s\nwant %q", ctl.joined(), want)
+	}
+	noPlainVerbs(t, ctl)
+	if got := g.builds(); !slices.Equal(got, []string{"v1"}) {
+		t.Fatalf("gate asked %v, want [v1]", got)
+	}
+
+	ctl.mu.Lock()
+	ctl.calls = nil
+	ctl.mu.Unlock()
+	held := &liveGate{refuse: map[string]bool{"v2": true}}
+	b.LiveExecGate = held.gate
+	if err := b.Seed(context.Background(), rt); !errors.Is(err, errLiveHeld) {
+		t.Fatalf("Seed onto held v2 = %v, want the gate's refusal", err)
+	}
+	if got := ctl.joined(); got != "" {
+		t.Fatalf("a held seed reached root:\n%s", got)
+	}
+	if got := held.builds(); !slices.Equal(got, []string{"v2"}) {
+		t.Fatalf("gate asked %v, want [v2]", got)
+	}
+}
+
+// BuildIdentity names build's staged copy of rt's app at the path root's
+// validation expects (VersionPath under the row's account) and hashes it
+// now. An invalid version or app, or a missing copy, names nothing. The
+// SplitBackend forwards it for exec rows and refuses unit rows.
+func TestBuildIdentityNamesTheStagedCopy(t *testing.T) {
+	b := testExecBackend(t)
+	rt := registry.Route{Host: "own.example.com", App: "blog"}
+	path := release.VersionPath(b.OptDir, release.RouteAccount(rt), "v1", "blog")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n# v1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := release.FileSHA256(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := release.StagedIdentity{Version: "v1", StagedPath: path, Digest: sum}
+	if id, err := b.BuildIdentity(rt, "v1"); err != nil || id != want {
+		t.Fatalf("BuildIdentity = %+v, %v; want %+v", id, err, want)
+	}
+	for _, bad := range []string{"", "..", "../v1", "v1/blog", "v9"} {
+		if id, err := b.BuildIdentity(rt, bad); err == nil {
+			t.Errorf("BuildIdentity(%q) = %+v, want a refusal", bad, id)
+		}
+	}
+	for _, app := range []string{"", "..", "a/b"} {
+		bad := rt
+		bad.App = app
+		if id, err := b.BuildIdentity(bad, "v1"); err == nil {
+			t.Errorf("BuildIdentity for app %q = %+v, want a refusal", app, id)
+		}
+	}
+	split := &SplitBackend{Exec: b, Unit: testExecBackend(t)}
+	if id, err := split.BuildIdentity(rt, "v1"); err != nil || id != want {
+		t.Fatalf("SplitBackend.BuildIdentity = %+v, %v; want %+v", id, err, want)
+	}
+	unitRow := rt
+	unitRow.Backing = registry.BackingUnit
+	if id, err := split.BuildIdentity(unitRow, "v1"); err == nil {
+		t.Fatalf("a unit row's BuildIdentity = %+v, want a refusal", id)
+	}
+}
+
 // A control channel that cannot name an executable for the original
 // template refuses a generation-0 start that names one. It never drops the
 // file and binds the live link instead.
@@ -481,6 +766,9 @@ func TestStartGenExeAndSeedExeUseTheRecordedBuildsTier(t *testing.T) {
 		b, parent := delegatedBackend(t, host)
 		b.RunDirOverride = shortRunDir(t)
 		b.GenContainment = gens
+		if gens {
+			cgroup.FakePlacementForTest(t) // a temp dir is no cgroupfs, and a generation is never moved by PID
+		}
 		tierFollowsTheLink(b, "vA")
 		marker := filepath.Join(t.TempDir(), "argv0")
 		stageVersion(t, b, host, "vA", servingBody(t, marker))

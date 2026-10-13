@@ -9,6 +9,7 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -158,6 +159,14 @@ type genKiller interface {
 // terminated (plan 2 D4 keeps workers there).
 type hostKiller interface {
 	KillHost(ctx context.Context, rt registry.Route) error
+}
+
+// hostEmptier is the exec backend's host-cgroup proof for a flag-off
+// terminal stop (Task 8, F6): host's own cgroup is read first and killed
+// only when something is left, then waited empty. stopHostProven prefers
+// it to hostKiller, so a clean stop leaves no kill mark.
+type hostEmptier interface {
+	EmptyHost(ctx context.Context, rt registry.Route) error
 }
 
 // stopMember stops m's process, bounded by actStopTimeout: SIGTERM, the
@@ -346,6 +355,89 @@ func (a *Service) uncontainedHostEmpty(rt registry.Route, g Gen, launched Layout
 	}
 	log.Printf("activator: %s: failed wake's generation %d had no cgroup of its own, and its host cgroup is not proven empty: %v", rt.Host, g.N, err)
 	return false
+}
+
+// stopHostProven is the flag-off half of F6 for a terminal stop (Task 8):
+// a flat or foreign exec row's carlos-exec@<host> is proven empty before
+// the stop releases the lease. The leader's exit says nothing of a process
+// it forked, and with the flag off that process sits in the host cgroup
+// with no generation child to reach it. hostEmptier when the backend has
+// it (read first, kill only when populated), else hostKiller; a backend
+// with neither has no host cgroup, and the leader's exit is all there is.
+// A claims-on process proved its own stop; a nested or unit-backed row has
+// its own proof (hostCgroupIsTheWakes, on the layout the wake launched).
+//
+// Killing is safe here for uncontainedHostEmpty's reasons: the entry is
+// stopping, its sidecar was stopped first, a supervised respawn and a
+// sidecar start are joined before this runs, and nothing of another entry
+// lives in that cgroup. A box with no delegated cgroup
+// (cgroup.ErrNoDelegation) keeps the leader-only proof with a log line
+// (ledger 127). Any other failure answers false, and the stop stays
+// pending with its lease. Never called with a.mu held.
+func (a *Service) stopHostProven(e *actEntry) bool {
+	a.mu.Lock()
+	rt, g, p, launched := e.route, e.gen, e.proc, e.launchLayout
+	a.mu.Unlock()
+	if _, ok := p.(*claimProcess); ok {
+		return true
+	}
+	if !a.hostCgroupIsTheWakes(rt, g, launched) {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
+	defer cancel()
+	var err error
+	if he, ok := a.backend.(hostEmptier); ok {
+		err = he.EmptyHost(ctx, rt)
+	} else if hk, ok := a.backend.(hostKiller); ok {
+		err = hk.KillHost(ctx, rt)
+	} else {
+		return true // a backend with no host cgroup: the leader's exit is all there is
+	}
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, cgroup.ErrNoDelegation) {
+		log.Printf("activator: %s: stopped with no delegated cgroup; its leader's exit is the only proof there is", rt.Host)
+		return true
+	}
+	log.Printf("activator: stop %s: its host cgroup is not proven empty: %v", rt.Host, err)
+	return false
+}
+
+// wakeHostProven is a flag-off wake's proof, under its lease and before
+// Restore (Task 8 fix round 1, finding 4), that carlos-exec@<host> holds
+// nothing: EmptyHost reads cgroup.events and kills only what is left, so a
+// clean host costs one read and leaves no kill mark. Only a row whose child
+// runs there is asked: an exec child (flat or foreign) or a worker, which
+// spawns there whatever its layout says; a nested or unit-backed row runs
+// elsewhere and has its own proofs. A backend with no hostEmptier has no
+// host cgroup to read. No delegated cgroup (cgroup.ErrNoDelegation) is
+// today's wake. Any other failure is errHostUnproven.
+//
+// Killing is safe here for uncontainedHostEmpty's reasons: the wake holds
+// the host's lease, nothing of it has run yet, and the stop that released
+// the lease before it proved its own processes gone, so whatever is left
+// belongs to no live entry. Never called with a.mu held.
+func (a *Service) wakeHostProven(ctx context.Context, e *actEntry, rt registry.Route) error {
+	he, ok := a.backend.(hostEmptier)
+	if !ok || rt.Backing == registry.BackingUnit {
+		return nil
+	}
+	if !e.worker {
+		if c, ok := a.backend.(Classifier); ok {
+			if l, _ := c.Layout(rt); l == LayoutNested {
+				return nil
+			}
+		}
+	}
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
+	defer cancel()
+	err := he.EmptyHost(pctx, rt)
+	if err == nil || errors.Is(err, cgroup.ErrNoDelegation) {
+		return nil
+	}
+	return fmt.Errorf("%w: %v", errHostUnproven, err)
 }
 
 // hostCgroupIsTheWakes reports whether a failed wake of rt may have run in
@@ -588,11 +680,20 @@ func (a *Service) keepPendingLocked(e *actEntry, outcome *stopObservation) {
 	e.stopRetriedAt = a.now()
 }
 
-// reapCurrentGen finishes a pending stop whose main process has exited, once
-// the retain-until-proven rule holds (releasable). A failed proof leaves the
-// stop pending, and the next sweep tries again.
+// reapCurrentGen finishes a pending stop whose main process has exited
+// (finishPendingStops), once its termination proof holds: with generations
+// on, the retain-until-proven rule (releasable); with them off, every
+// sidecar the stop kept unproven re-stopped and exited (sidecarsExited, fix
+// wave 1, item 1), then the host cgroup proven empty (stopHostProven, Task
+// 8, F6). A failed proof leaves the stop pending, and the next sweep tries
+// again. The caller set e.genReaping; this clears it. Never called with
+// a.mu held.
 func (a *Service) reapCurrentGen(e *actEntry) {
-	if !a.releasable(e) {
+	proven := func(e *actEntry) bool { return a.sidecarsExited(e, true) && a.stopHostProven(e) }
+	if a.gens {
+		proven = a.releasable
+	}
+	if !proven(e) {
 		a.mu.Lock()
 		e.genReaping = false
 		a.mu.Unlock()
@@ -606,7 +707,9 @@ func (a *Service) reapCurrentGen(e *actEntry) {
 		outcome = &stopObservation{}
 	}
 	if p == nil {
-		a.finishStop(e, outcome) // only the barrier left it pending
+		// Only the barrier (flag on) or the host proof (flag off) left it
+		// pending.
+		a.finishStop(e, outcome)
 		return
 	}
 	a.finishPendingStop(e, outcome)
@@ -636,6 +739,10 @@ type unprovenWake struct {
 // errWakeUnproven refuses a wake while the host's last failed wake is not
 // proven stopped.
 var errWakeUnproven = errors.New("the last failed wake's generation is not proven stopped")
+
+// errHostUnproven refuses a flag-off wake whose host cgroup holds processes
+// it could not prove gone (wakeHostProven).
+var errHostUnproven = errors.New("the host cgroup holds processes not proven gone")
 
 // genStartUnproven reports whether a generation start's error says the
 // start failed and its kill did not prove the generation gone: plan 2's

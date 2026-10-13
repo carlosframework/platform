@@ -240,10 +240,25 @@ func TestARetainedWakeIsNotCycledOnceRootRepoints(t *testing.T) {
 // published. The wake publishes it as pending (ruling R-COLDPUBLISH) before
 // it records, so root's sweep cannot remove the file between the capture
 // and the exec.
+//
+// The wake goroutine republishes the generations file after the waiting
+// request is let go (wake's tail), so the test waits for that goroutine to
+// end before t.TempDir's cleanup removes the file's directory; a write still
+// in flight there failed the cleanup with "directory not empty" (fix wave 1,
+// item 6, about 15 in 200 runs).
 func TestARetainedCopyIsPublishedBeforeItIsRecorded(t *testing.T) {
 	shrinkWakeWait(t, 2*time.Second)
 	a, b := identityActivator(t, "v3")
 	a.GenerationsFile = filepath.Join(t.TempDir(), "zdd", "generations.json")
+	ended := make(chan struct{}, 1)
+	a.wakeEnded = func(string) { ended <- struct{}{} }
+	t.Cleanup(func() { // before TempDir's own cleanup, which was registered first
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Error("the wake goroutine did not end")
+		}
+	})
 	retained := stagedID(t, t.TempDir(), "v1")
 	a.HeldTarget = func(string) HeldWake { return HeldWake{Target: "v1", Held: true, Staged: &retained} }
 	names := func() bool {

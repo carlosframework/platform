@@ -297,6 +297,9 @@ func TestClassifyStep(t *testing.T) {
 		// Task 19: the start's killed cgroup could not be made fresh, so the
 		// manager refused before any exec.
 		{"a killed cgroup that would not go", live, fmt.Errorf("%w: carlos-exec@h/g2: device or resource busy", cgroup.ErrKilledCgroupKept), stepStale},
+		// Task 7 (readiness round 2): a generation whose limits could not be
+		// applied is refused before any exec: the box's condition.
+		{"a generation's limits not applied", live, fmt.Errorf("h: %w: g2: memory.max: is a directory", cgroup.ErrLimitNotApplied), stepStale},
 		// Root refused the nested staged executable before it mounted or
 		// started anything (Task 9): an abandonment, not a failed build.
 		{"root refused the staged exe", live, fmt.Errorf("start unit: %w: not blog's staged v2", instancectl.ErrStagedExe), stepStale},
@@ -354,6 +357,11 @@ func TestVerdictOf(t *testing.T) {
 		// refused before the command is built; no build is at fault.
 		{cgroup.ErrKilledCgroupKept, gateNoOwnership},
 		{fmt.Errorf("%w: carlos-exec@h/role-sidecar: device or resource busy", cgroup.ErrKilledCgroupKept), gateNoOwnership},
+		// Task 7: a generation start refused because its limits could not
+		// all be applied (or it could only be started then moved) is refused
+		// before the exec; no build is at fault.
+		{cgroup.ErrLimitNotApplied, gateNoOwnership},
+		{fmt.Errorf("h: %w: clone3-into-cgroup unavailable", cgroup.ErrLimitNotApplied), gateNoOwnership},
 		// A row that cannot run a staged generation: nothing staged spawns.
 		{errUnitNoGens, gateNoOwnership},
 		{instancectl.ErrStagedExe, gateNoOwnership},

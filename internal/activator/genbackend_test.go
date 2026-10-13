@@ -245,6 +245,7 @@ func TestExecBackendStartStagedClearsALeftoverCanonicalLink(t *testing.T) {
 func TestExecBackendUsesEachArtifactsTier(t *testing.T) {
 	const host = "t.example.com"
 	b, parent := delegatedBackend(t, host)
+	cgroup.FakePlacementForTest(t) // a temp dir is no cgroupfs, and a generation is never moved by PID
 	b.GenContainment = true
 	b.Tier = func(registry.Route) cgroup.Limit { return cgroup.TierDefault }
 	b.TierOf = func(_ registry.Route, v string) cgroup.Limit {

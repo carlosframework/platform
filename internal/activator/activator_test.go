@@ -32,6 +32,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -371,6 +372,14 @@ type fakeBackend struct {
 	// guessed duration.
 	sidecarStartEntered     chan struct{}
 	sidecarStartEnteredOnce sync.Once
+	// sidecarLabel, when set, labels the sidecars StartSidecar returns from
+	// then on ("sidecar" otherwise), so the order log can tell them apart.
+	sidecarLabel string
+	// sidecarStopGate and sidecarStuck, when set, are given to the sidecars
+	// StartSidecar returns from then on (fakeProc's stopGate and stuck): a
+	// returned sidecar whose stop blocks, or cannot prove its exit.
+	sidecarStopGate chan struct{}
+	sidecarStuck    bool
 	// order interleaves backend calls and proc stops (start:instance,
 	// start:sidecar, nextDue, stop:sidecar, stop:instance) for the ordering
 	// assertions.
@@ -520,7 +529,11 @@ func (b *fakeBackend) StartSidecar(context.Context, registry.Route) (Proc, error
 	if b.sidecarErr != nil {
 		return nil, b.sidecarErr
 	}
-	p := &fakeProc{label: "sidecar", rec: b}
+	label := "sidecar"
+	if b.sidecarLabel != "" {
+		label = b.sidecarLabel
+	}
+	p := &fakeProc{label: label, rec: b, stopGate: b.sidecarStopGate, stuck: b.sidecarStuck}
 	b.sidecars = append(b.sidecars, p)
 	return p, nil
 }
@@ -1216,6 +1229,108 @@ func TestActivatorSeedUnprovenLeavesTheLeaseToItsTTL(t *testing.T) {
 	}
 	if got := b.releaseCount(); got != 0 {
 		t.Fatalf("lease releases = %d for an unproven seed, want exactly 0", got)
+	}
+}
+
+// Task 8, plan 3: a wake whose Restore refuses because an earlier seed's
+// processes are still not proven gone (the <db>.seed-unproven obligation)
+// treats it as the seed's own ErrSeedUnproven: nothing is seeded or
+// started, and the lease is left to its TTL.
+func TestActivatorRestoreRefusedForAnUnprovenSeedLeavesTheLeaseToItsTTL(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Minute)
+	b.restoreErr = fmt.Errorf("unproven.example.com: %w: an earlier seed's processes are not proven gone", ErrSeedUnproven)
+	rt := testRoute("unproven.example.com")
+	rt.Seed = `["seed"]`
+
+	_, err := a.beginRequest(context.Background(), rt)
+	if !errors.Is(err, ErrSeedUnproven) {
+		t.Fatalf("wake error = %v, want it to wrap ErrSeedUnproven", err)
+	}
+	if got := b.releaseCount(); got != 0 {
+		t.Fatalf("lease releases = %d, want 0: something of the earlier seed may still write the database", got)
+	}
+	b.mu.Lock()
+	seeds, starts := b.seeds, b.starts
+	b.mu.Unlock()
+	if seeds != 0 || starts != 0 {
+		t.Fatalf("seeds=%d starts=%d after a refused restore, want neither", seeds, starts)
+	}
+}
+
+// execSeedBackend is fakeBackend with the real ExecBackend's Restore and
+// Seed, so a test can drive doWake through the seed obligation on disk.
+type execSeedBackend struct {
+	*fakeBackend
+	eb *ExecBackend
+}
+
+func (x *execSeedBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
+	x.record("restore")
+	return x.eb.Restore(ctx, rt)
+}
+
+func (x *execSeedBackend) Seed(ctx context.Context, rt registry.Route) error {
+	x.record("seed")
+	return x.eb.Seed(ctx, rt)
+}
+
+// Task 8 fix round 1, finding 8: the next wake after an unproven seed,
+// driven through doWake. The first wake's seed fails and its processes are
+// not proven gone: the lease stays and the obligation is on disk. The next
+// wake, while the proof still fails, is refused before any seed or start,
+// with the lease kept and the database untouched. Once the proof holds, the
+// wake removes the database, seeds again and starts.
+func TestTheNextWakeAfterAnUnprovenSeedWaitsForItsProof(t *testing.T) {
+	const host = "next-wake.example.com"
+	a, b, _, _ := testActivator(t, time.Minute)
+	eb, _ := delegatedBackend(t, host)
+	a.backend = &execSeedBackend{fakeBackend: b, eb: eb}
+	runs := filepath.Join(t.TempDir(), "runs")
+	stageSeedScript(t, eb, host, "v1", fmt.Sprintf(
+		"echo run >> %q\nprintf half > \"$3\"\n[ \"$(wc -l < %q)\" -ge 2 ] && exit 0\nexit 1\n", runs, runs))
+	swapRestoreReplica(t, func(context.Context, string, string, string, string) (bool, error) {
+		return false, nil
+	})
+	rt := testRoute(host)
+	rt.DBPath = ""
+	rt.Seed = `["seed"]`
+	db := filepath.Join(eb.DataDir, host+".db")
+	seedRuns := func() int {
+		raw, _ := os.ReadFile(runs)
+		return strings.Count(string(raw), "run\n")
+	}
+
+	if _, err := a.beginRequest(context.Background(), rt); !errors.Is(err, ErrSeedUnproven) {
+		t.Fatalf("first wake = %v, want ErrSeedUnproven", err)
+	}
+	if _, err := os.Stat(db + seedUnprovenSuffix); err != nil {
+		t.Fatalf("no obligation after the first wake: %v", err)
+	}
+
+	// The proof still fails (a temp dir is no cgroupfs): refused.
+	if _, err := a.beginRequest(context.Background(), rt); !errors.Is(err, ErrSeedUnproven) {
+		t.Fatalf("second wake = %v, want ErrSeedUnproven", err)
+	}
+	if got := b.releaseCount(); got != 0 {
+		t.Fatalf("lease releases = %d, want 0 while the seed is unproven", got)
+	}
+	if n, starts := seedRuns(), b.startCount(); n != 1 || starts != 0 {
+		t.Fatalf("seed runs = %d, starts = %d after a refused wake; want 1 and 0", n, starts)
+	}
+	if got, _ := os.ReadFile(db); string(got) != "half" {
+		t.Fatalf("database = %q after a refused wake, want it untouched", got)
+	}
+
+	// The proof holds: the wake reseeds and starts.
+	eb.cgroupKill = func(context.Context, registry.Route, string) error { return nil }
+	if _, err := a.beginRequest(context.Background(), rt); err != nil {
+		t.Fatalf("third wake = %v, want it to reseed and start", err)
+	}
+	if n, starts := seedRuns(), b.startCount(); n != 2 || starts != 1 {
+		t.Fatalf("seed runs = %d, starts = %d; want the seed to have run again and the instance started", n, starts)
+	}
+	if _, err := os.Stat(db + seedUnprovenSuffix); !os.IsNotExist(err) {
+		t.Fatalf("obligation still there (%v) after a proven wake", err)
 	}
 }
 
@@ -6287,32 +6402,29 @@ func TestDoWakeRefreshesTheRouteFromTheRegistry(t *testing.T) {
 	}
 }
 
-// A restart whose StartSidecar call is still stalled must never install
-// onto a DIFFERENT wake of the same host once it finally returns. The bug
-// it regression-tests: a discard check that compares a per-entry
-// generation counter is always 1 on an entry's first wake (entries are
-// never reused, so nothing ever bumps it a second time), which means it
-// can never tell "this entry" apart from "a completely different entry,
-// for the same host, after a stop and rewake, that also just had its own
-// first wake". A stale restart could install its result straight over a
-// fresh wake's own sidecar. The fix (this test's assertion) compares entry
-// identity: the *actEntry pointer captured when the restart launched, not
-// a counter on it.
-//
-// This test legitimately costs several seconds of wall time: stop() itself
-// waits on the in-flight restart, bounded by sidecarStopTimeout, before it
-// can finish taking the old entry down (that wait is a separate, already
-// covered property, see TestSidecarRestartDoesNotHoldTheLockAcrossTheStart
-// and stop()'s own doc comment). The file has no seam to shrink
-// sidecarStopTimeout for tests, so this accepts the wall time rather than
-// adding one for a single regression test.
-func TestStaleSidecarRestartNeverInstallsOntoAFreshWake(t *testing.T) {
+// A restart whose StartSidecar call is still stalled when its host stops
+// (Task 8, F6 plan 5, flag off): stop() waits for it only so long
+// (sidecarStartJoinWait), and then the stop stays pending, with the lease,
+// until the start returns. The sidecar the start brought back is stopped,
+// and only then is the host cgroup proven empty and the lease released. A
+// stale restart therefore can no longer land on a fresh wake of the host:
+// that wake cannot begin until this entry is gone. The restart still
+// compares entry identity (the *actEntry captured at launch) rather than a
+// counter, and the fresh wake below still gets its own sidecar.
+func TestAStopKeepsTheLeaseUntilAnInFlightSidecarStartReturns(t *testing.T) {
+	prev := sidecarStartJoinWait
+	sidecarStartJoinWait = 50 * time.Millisecond
+	t.Cleanup(func() { sidecarStartJoinWait = prev })
 	a, b, _, _ := testActivator(t, time.Hour)
+	h := &hostEmptyFake{fakeBackend: b}
+	a.backend = h
 	b.sidecarStaged = true
 	host := "stale.example.com"
 
 	arrangeAwake(t, a, testRoute(host))
-	b.lastSidecar().exit() // the sweeper now wants a restart
+	h.reset() // the wake's own proof (finding 4) is not the stop's
+	first := b.lastSidecar()
+	first.exit() // the sweeper now wants a restart
 
 	gate := make(chan struct{})
 	entered := make(chan struct{})
@@ -6323,35 +6435,362 @@ func TestStaleSidecarRestartNeverInstallsOntoAFreshWake(t *testing.T) {
 	a.sweepOnce() // launches the restart; it blocks inside StartSidecar on gate
 	<-entered
 
+	rep, inst := b.lastRep(), b.lastProc()
+	rep.setOnClose(func() {
+		stale := b.lastSidecar()
+		if stale == first || stale.stopCalls() < 1 {
+			t.Error("the lease was released before the in-flight start's sidecar was stopped")
+		}
+		ev := b.events()
+		stopped := slices.Index(ev, "stop:sidecar:late")
+		if stopped < 0 || !slices.Contains(ev[stopped:], "emptyhost") {
+			t.Errorf("events %v: want the late sidecar stopped, then the host proven empty, before the release", ev)
+		}
+	})
 	if !a.Bounce(host) {
 		t.Fatal("Bounce did not find the awake entry")
 	}
-	deadline := time.Now().Add(8 * time.Second)
-	for a.entryCount() != 0 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	waitFor(t, "the instance to stop", inst.isStopped)
+	time.Sleep(4 * sidecarStartJoinWait) // well past stop()'s own wait
+	for range 3 {
+		a.sweepOnce()
 	}
-	if a.entryCount() != 0 {
-		t.Fatal("Bounce'd entry never finished stopping (the stalled restart wedged the stop past its bound)")
+	if rep.isClosed() || a.entryCount() != 1 {
+		t.Fatalf("closed=%v entries=%d while a sidecar start was in flight: the lease went first", rep.isClosed(), a.entryCount())
+	}
+	if n := h.count(); n != 0 {
+		t.Fatalf("the host cgroup was proven %d times before the in-flight start returned", n)
 	}
 
-	// A fresh wake of the same host gets its own sidecar. This is what the
-	// stale restart, still stalled, must not be allowed to overwrite.
 	b.mu.Lock()
 	b.sidecarGate = nil // the fresh wake's own co-spawn must not block on it too
 	b.mu.Unlock()
+	b.lateSidecarLabel("sidecar:late")
+	close(gate) // let the stale StartSidecar call finally return
+	waitFor(t, "the stop to finish once the start returned", func() bool {
+		a.sweepOnce()
+		return rep.isClosed() && a.entryCount() == 0
+	})
+	b.lateSidecarLabel("")
+
+	// A fresh wake of the same host gets its own sidecar.
 	arrangeAwake(t, a, testRoute(host))
 	freshSidecar := b.lastSidecar()
-	wantStarts := b.sidecarStartCount() + 1 // + the stale call, about to land
-
-	close(gate) // let the stale StartSidecar call finally return
-	waitFor(t, "the stale restart to resolve", func() bool { return b.sidecarStartCount() == wantStarts })
-	stale := b.lastSidecar()
-	waitFor(t, "the stale sidecar to be stopped", func() bool { return stale.stopCalls() >= 1 })
-
 	a.mu.Lock()
 	installed := a.entries[host].sidecar
 	a.mu.Unlock()
-	if installed != freshSidecar {
-		t.Fatal("the stale restart installed over the fresh wake's own sidecar")
+	if installed != freshSidecar || freshSidecar.label != "sidecar" {
+		t.Fatal("the fresh wake did not get its own sidecar")
 	}
+}
+
+// hostEmptyFake is fakeBackend with Task 8's host-cgroup proof
+// (hostEmptier), the flag-off terminal stop's: err is its answer, and each
+// call is counted and logged as "emptyhost" in the backend's order log.
+type hostEmptyFake struct {
+	*fakeBackend
+	mu     sync.Mutex
+	err    error
+	calls  int
+	passes int // calls that answered nil
+}
+
+func (h *hostEmptyFake) EmptyHost(context.Context, registry.Route) error {
+	h.mu.Lock()
+	h.calls++
+	err := h.err
+	if err == nil {
+		h.passes++
+	}
+	h.mu.Unlock()
+	h.record("emptyhost")
+	return err
+}
+
+func (h *hostEmptyFake) passed() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.passes
+}
+
+func (h *hostEmptyFake) set(err error) {
+	h.mu.Lock()
+	h.err = err
+	h.mu.Unlock()
+}
+
+func (h *hostEmptyFake) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.calls
+}
+
+// reset forgets the proofs made so far: a stop test calls it after its wake,
+// whose own flag-off proof (finding 4) it does not count.
+func (h *hostEmptyFake) reset() {
+	h.mu.Lock()
+	h.calls, h.passes = 0, 0
+	h.mu.Unlock()
+}
+
+// Task 8 fix round 1, finding 4: after an agent restart the in-memory
+// pending stop and kill marks are gone, so a flag-off wake proves the host
+// cgroup empty itself, under its lease and before Restore. A proof that
+// fails refuses the wake before anything is restored or started, and keeps
+// the lease (a leftover may still write the database). One that holds lets
+// the wake go on.
+func TestAFlagOffWakeProvesTheHostCgroupBeforeItRestores(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Minute)
+	h := &hostEmptyFake{fakeBackend: b}
+	a.backend = h
+	h.set(errors.New("a leftover still populates the host cgroup"))
+	rt := testRoute("leftover.example.com")
+
+	if _, err := a.beginRequest(context.Background(), rt); !errors.Is(err, errHostUnproven) {
+		t.Fatalf("wake = %v, want errHostUnproven", err)
+	}
+	if _, restores, starts := b.counts(); restores != 0 || starts != 0 {
+		t.Fatalf("restores=%d starts=%d over a host cgroup not proven empty, want neither", restores, starts)
+	}
+	if got := b.releaseCount(); got != 0 {
+		t.Fatalf("lease releases = %d, want 0: a leftover may still write the database", got)
+	}
+	if got := memberSafeWakeReason(fmt.Errorf("leftover.example.com: refusing to wake: %w", errHostUnproven)); got != memberSafeWakeReason(ErrFenced) {
+		t.Fatalf("member reads %q, want the fence's existing text", got)
+	}
+
+	h.set(nil)
+	if _, err := a.beginRequest(context.Background(), rt); err != nil {
+		t.Fatalf("wake = %v once the proof holds", err)
+	}
+	ev := b.events()
+	last := func(name string) int {
+		for i := len(ev) - 1; i >= 0; i-- {
+			if ev[i] == name {
+				return i
+			}
+		}
+		return -1
+	}
+	proven, restored := last("emptyhost"), last("restore")
+	if proven < 0 || restored < proven {
+		t.Fatalf("events %v: want the host proven empty before the restore", ev)
+	}
+}
+
+// No delegated cgroup: the wake goes on as today. A row whose child is not
+// in carlos-exec@<host> (nested, unit-backed) asks no proof, and neither
+// does a wake with generations on, whose proofs are its own.
+func TestAWakeAsksTheHostProofOnlyFlagOffForAnExecChild(t *testing.T) {
+	t.Run("no delegation", func(t *testing.T) {
+		a, b, _, _ := testActivator(t, time.Minute)
+		h := &hostEmptyFake{fakeBackend: b}
+		h.set(cgroup.ErrNoDelegation)
+		a.backend = h
+		if _, err := a.beginRequest(context.Background(), testRoute("undelegated-wake.example.com")); err != nil {
+			t.Fatalf("wake = %v, want today's wake with no delegation", err)
+		}
+		if h.count() != 1 {
+			t.Fatalf("proofs = %d, want 1", h.count())
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		setup func(*Service, *fakeBackend, *registry.Route)
+	}{
+		{"nested", func(_ *Service, b *fakeBackend, _ *registry.Route) {
+			b.layoutFn = func(registry.Route) (Layout, string) { return LayoutNested, "" }
+		}},
+		{"unit-backed", func(_ *Service, _ *fakeBackend, rt *registry.Route) { rt.Backing = registry.BackingUnit }},
+		{"generations on", func(a *Service, _ *fakeBackend, _ *registry.Route) { a.gens = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, _, _ := testActivator(t, time.Minute)
+			h := &hostEmptyFake{fakeBackend: b}
+			h.set(errors.New("must not be asked"))
+			a.backend = h
+			rt := testRoute("no-host-proof.example.com")
+			tc.setup(a, b, &rt)
+			_, _ = a.beginRequest(context.Background(), rt)
+			if n := h.count(); n != 0 {
+				t.Fatalf("host proofs = %d, want none", n)
+			}
+		})
+	}
+}
+
+// lateSidecarLabel labels every sidecar StartSidecar returns from now on.
+func (b *fakeBackend) lateSidecarLabel(label string) {
+	b.mu.Lock()
+	b.sidecarLabel = label
+	b.mu.Unlock()
+}
+
+// Task 8 (F6, flag off): an idle stop proves the host cgroup empty before
+// the lease goes. While the proof fails the stop stays pending with the
+// lease held; the sweep retries, and the lease goes only after a proof
+// that holds.
+func TestAFlagOffStopKeepsTheLeaseUntilTheHostCgroupIsProvenEmpty(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Minute)
+	h := &hostEmptyFake{fakeBackend: b}
+	a.backend = h
+	arrangeAwake(t, a, testRoute("f6.example.com"))
+	h.reset() // the wake's own proof (finding 4) is not the stop's
+	h.set(errors.New("the host cgroup still holds a process"))
+
+	clk.advance(2 * time.Minute)
+	a.sweepOnce()
+	waitFor(t, "the stop to go pending on the proof", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		e := a.entries["f6.example.com"]
+		return h.count() >= 1 && e != nil && e.pendingStop && !e.genReaping
+	})
+	rep := b.lastRep()
+	if rep.isClosed() || a.entryCount() != 1 {
+		t.Fatal("the lease was released over a host cgroup not proven empty")
+	}
+
+	rep.setOnClose(func() {
+		if n := h.passed(); n != 1 {
+			t.Errorf("passing proofs before the release = %d, want 1", n)
+		}
+	})
+	h.set(nil)
+	waitFor(t, "the lease to go once the proof holds", func() bool {
+		a.sweepOnce()
+		return rep.isClosed() && a.entryCount() == 0
+	})
+}
+
+// A passing proof releases the lease in the stop itself, after the proof.
+func TestAFlagOffStopProvesTheHostCgroupBeforeTheLeaseGoes(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Minute)
+	h := &hostEmptyFake{fakeBackend: b}
+	a.backend = h
+	arrangeAwake(t, a, testRoute("proven.example.com"))
+	h.reset() // the wake's own proof (finding 4) is not the stop's
+	rep := b.lastRep()
+	var atClose atomic.Int32
+	atClose.Store(-1)
+	rep.setOnClose(func() { atClose.Store(int32(h.count())) })
+
+	clk.advance(2 * time.Minute)
+	a.sweepOnce()
+	waitFor(t, "the stop", func() bool { return a.entryCount() == 0 })
+	if got := atClose.Load(); got != 1 {
+		t.Fatalf("proofs before the release = %d, want 1", got)
+	}
+}
+
+// No delegated cgroup (cgroup.ErrNoDelegation): the leader's exit is the
+// only proof there is (ledger 127), and the lease goes at once.
+func TestAFlagOffStopWithNoDelegationReleasesAtOnce(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Minute)
+	h := &hostEmptyFake{fakeBackend: b}
+	h.set(cgroup.ErrNoDelegation)
+	a.backend = h
+	arrangeAwake(t, a, testRoute("undelegated.example.com"))
+	h.reset() // the wake's own proof (finding 4) is not the stop's
+
+	clk.advance(2 * time.Minute)
+	a.sweepOnce()
+	waitFor(t, "the stop, with no sweep behind it", func() bool { return a.entryCount() == 0 })
+	if !b.lastRep().isClosed() || h.count() != 1 {
+		t.Fatalf("closed=%v proofs=%d, want the lease released after one proof", b.lastRep().isClosed(), h.count())
+	}
+}
+
+// A nested row's child ran as a unit in its host slice, not in
+// carlos-exec@<host>: its stop asks no host proof, decided from the layout
+// the wake launched on (actEntry.launchLayout, set at install).
+func TestAFlagOffStopOfANestedRowAsksNoHostProof(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Minute)
+	b.layoutFn = func(registry.Route) (Layout, string) { return LayoutNested, "" }
+	h := &hostEmptyFake{fakeBackend: b}
+	h.set(errors.New("must not be asked"))
+	a.backend = h
+	arrangeAwake(t, a, testRoute("nested-stop.example.com"))
+
+	clk.advance(2 * time.Minute)
+	a.sweepOnce()
+	waitFor(t, "the stop", func() bool { return a.entryCount() == 0 })
+	if n := h.count(); n != 0 || !b.lastRep().isClosed() {
+		t.Fatalf("proofs=%d closed=%v, want no host proof and the lease released", n, b.lastRep().isClosed())
+	}
+}
+
+// EmptyHost's edges: no delegation is ErrNoDelegation (the caller's
+// leader-only proof), and a unit-backed row has no host cgroup of ours.
+func TestEmptyHostDispatch(t *testing.T) {
+	eb := testExecBackend(t)
+	rt := registry.Route{Host: "edge.example.com"}
+	if err := eb.EmptyHost(context.Background(), rt); !errors.Is(err, cgroup.ErrNoDelegation) {
+		t.Fatalf("EmptyHost with no cgroup manager = %v, want ErrNoDelegation", err)
+	}
+	sb := &SplitBackend{Exec: eb, Unit: &UnitBackend{}}
+	if err := sb.EmptyHost(context.Background(), rt); !errors.Is(err, cgroup.ErrNoDelegation) {
+		t.Fatalf("SplitBackend.EmptyHost (exec row) = %v, want the exec side's answer", err)
+	}
+	rt.Backing = registry.BackingUnit
+	if err := sb.EmptyHost(context.Background(), rt); err != nil {
+		t.Fatalf("SplitBackend.EmptyHost (unit row) = %v, want nil", err)
+	}
+}
+
+// A kernel before 5.14 has no cgroup.kill, so the host cgroup cannot be
+// killed there at all. EmptyHost answers that as no delegation (the
+// leader-only proof, ledger 127), not as an unproven kill that would hold
+// every flag-off stop's lease on such a box.
+func TestEmptyHostWithNoCgroupKillIsTheLeaderOnlyProof(t *testing.T) {
+	eb := testExecBackend(t)
+	opened := 0
+	eb.openHostCleanup = func(string) (*cgroup.Cleanup, error) {
+		opened++
+		return nil, fmt.Errorf("%w: open cgroup.kill: no such file or directory", cgroup.ErrNoKill)
+	}
+	err := eb.EmptyHost(context.Background(), registry.Route{Host: "old-kernel.example.com"})
+	if opened != 1 {
+		t.Fatalf("host cgroup opened %d times, want 1", opened)
+	}
+	if !errors.Is(err, cgroup.ErrNoDelegation) || !errors.Is(err, cgroup.ErrNoKill) {
+		t.Fatalf("EmptyHost with no cgroup.kill = %v, want ErrNoDelegation naming ErrNoKill", err)
+	}
+}
+
+// The pending-stop path (a leader that was still running when stop() asked)
+// is held to the same proof once the leader exits.
+func TestAPendingFlagOffStopProvesTheHostCgroupBeforeTheLeaseGoes(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Minute)
+	h := &hostEmptyFake{fakeBackend: b}
+	a.backend = h
+	b.procStuck = true
+	arrangeAwake(t, a, testRoute("pending-f6.example.com"))
+	h.reset() // the wake's own proof (finding 4) is not the stop's
+	h.set(errors.New("the host cgroup still holds a process"))
+
+	clk.advance(2 * time.Minute)
+	a.sweepOnce()
+	p := b.lastProc()
+	waitFor(t, "the stuck stop", func() bool { return p.stopCalls() >= 1 })
+	p.exit()
+	waitFor(t, "the pending stop's proof", func() bool {
+		a.sweepOnce()
+		return h.count() >= 1
+	})
+	rep := b.lastRep()
+	if rep.isClosed() {
+		t.Fatal("a pending stop released the lease over a host cgroup not proven empty")
+	}
+
+	rep.setOnClose(func() {
+		if n := h.passed(); n != 1 {
+			t.Errorf("passing proofs before the release = %d, want 1", n)
+		}
+	})
+	h.set(nil)
+	waitFor(t, "the lease to go once the proof holds", func() bool {
+		a.sweepOnce()
+		return rep.isClosed() && a.entryCount() == 0
+	})
 }

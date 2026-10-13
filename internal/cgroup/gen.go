@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/carlosframework/platform/internal/controlname"
 )
@@ -101,8 +102,12 @@ func enableChildren(dir string) error {
 	if !strings.Contains(want, "+memory") {
 		return errors.New("no memory controller to delegate")
 	}
-	return os.WriteFile(filepath.Join(dir, "cgroup.subtree_control"), []byte(want), 0o644)
+	return writeSubtreeControl(filepath.Join(dir, "cgroup.subtree_control"), []byte(want))
 }
+
+// writeSubtreeControl is enableChildren's write, a seam so a test can
+// answer it as the kernel would (EBUSY for a parent a process landed in).
+var writeSubtreeControl = func(path string, b []byte) error { return os.WriteFile(path, b, 0o644) }
 
 // parentPopulated reads dir's cgroup.events. An absent file means nothing
 // has ever run there: not populated. A file that cannot be read counts as
@@ -128,6 +133,37 @@ func parentPopulated(dir string) bool {
 // is exec'd, and it is no fault of the build.
 var ErrLegacyParentPopulated = errors.New("cgroup: the host's parent cgroup holds a process directly")
 
+// ErrLimitNotApplied is a generation start refused because a limit it would
+// run under could not be put in place: the parent could not be made, its
+// controllers could not be delegated (or a live parent does not delegate
+// memory), the parent's backstop could not be written, the generation's own
+// child could not be made or one of its four limit writes failed, or the
+// clone3 CLONE_INTO_CGROUP placement is unavailable, so the process could
+// only be started outside its cgroup and moved after, or it failed on the
+// placement or the box rather than the command (placementFailed). The flat
+// start (StartGated) stays best-effort and never returns it. Nothing is
+// exec'd, and it is no fault of the build: like ErrLegacyParentPopulated,
+// the condition is the box's (Task 7, zdd flag readiness round 2).
+var ErrLimitNotApplied = errors.New("cgroup: a generation's limits could not be applied")
+
+// delegatesMemory reports whether dir hands the memory controller to its
+// children: its cgroup.subtree_control lists memory. The kernel reads it
+// back without the "+" this package writes; either spelling counts. An
+// absent or unreadable file is not known to delegate, so it is refused as
+// one that does not.
+func delegatesMemory(dir string) error {
+	b, err := os.ReadFile(filepath.Join(dir, "cgroup.subtree_control"))
+	if err != nil {
+		return fmt.Errorf("%w: cannot read the parent's cgroup.subtree_control: %w", ErrLimitNotApplied, err)
+	}
+	for _, f := range strings.Fields(string(b)) {
+		if strings.TrimPrefix(f, "+") == "memory" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: the parent does not delegate memory (cgroup.subtree_control %q)", ErrLimitNotApplied, strings.TrimSpace(string(b)))
+}
+
 // parentProcs counts the processes dir holds directly: its own cgroup.procs,
 // not cgroup.events, whose "populated" also counts every descendant. An
 // absent file is a directory nothing has run in. A file that cannot be read
@@ -149,17 +185,21 @@ func parentProcs(dir string) (int, error) {
 // the parent one. Then, when nothing is alive under it (a cold wake), it
 // delegates the controllers and writes the tier with memory.oom.group=0. With
 // a live generation under it, the parent is left as it is, because a swap
-// raised it on purpose. The refusal is the one failure that is not
-// best-effort: the rest of the accounting path logs a line and runs children
-// without their limits, but a refusal-free start here would run a generation
-// uncapped with nothing to say so. The error is ErrLegacyParentPopulated,
-// and an unreadable cgroup.procs is refused as the same (unknown is not
-// empty).
+// raised it on purpose, once it is shown to delegate memory to its children.
+//
+// Nothing here is best-effort (Task 7): a generation started past any of
+// these failures would run without a limit, with nothing to say so. A
+// populated parent is ErrLegacyParentPopulated, and an unreadable
+// cgroup.procs is refused as the same (unknown is not empty), as is a
+// subtree_control write the kernel answers EBUSY (a process landed in the
+// parent after the check). A parent that cannot be made, a live parent that
+// does not delegate memory, controllers that cannot be delegated, and a
+// parent backstop that cannot be written are ErrLimitNotApplied.
 func (m *Manager) ensureParent(host string, tier Limit) error {
 	dir := m.hostDir(host)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		m.logf("cgroup: %s: create parent cgroup: %v (children run unaccounted)", host, err)
-		return nil
+		m.logf("cgroup: %s: create parent cgroup: %v (generation start refused)", host, err)
+		return fmt.Errorf("%w: %s: create parent: %w", ErrLimitNotApplied, host, err)
 	}
 	n, err := parentProcs(dir)
 	if err != nil {
@@ -171,15 +211,24 @@ func (m *Manager) ensureParent(host string, tier Limit) error {
 		return fmt.Errorf("%w: %s holds %d process(es)", ErrLegacyParentPopulated, host, n)
 	}
 	if parentPopulated(dir) {
+		if err := delegatesMemory(dir); err != nil {
+			m.logf("cgroup: %s: generation start refused: %v", host, err)
+			return fmt.Errorf("%s: %w", host, err)
+		}
 		return nil
 	}
 	if err := enableChildren(dir); err != nil {
-		m.logf("cgroup: %s: delegate controllers to generations: %v (children run uncapped)", host, err)
-		return nil
+		if errors.Is(err, syscall.EBUSY) {
+			m.logf("cgroup: %s: generation start refused: delegate controllers: %v (a process holds the parent directly)", host, err)
+			return fmt.Errorf("%w: %s: delegate controllers: %w", ErrLegacyParentPopulated, host, err)
+		}
+		m.logf("cgroup: %s: delegate controllers to generations: %v (generation start refused)", host, err)
+		return fmt.Errorf("%w: %s: delegate controllers: %w", ErrLimitNotApplied, host, err)
 	}
 	if tier.MemoryMax > 0 {
 		if err := m.SetParentLimit(host, tier); err != nil {
-			m.logf("cgroup: %s: parent limit: %v", host, err)
+			m.logf("cgroup: %s: parent limit: %v (generation start refused)", host, err)
+			return fmt.Errorf("%w: %w", ErrLimitNotApplied, err)
 		}
 	}
 	return nil
@@ -189,7 +238,10 @@ func (m *Manager) ensureParent(host string, tier Limit) error {
 // carlos-exec@<host>/<child>. own is the child's own limit: the tier for a
 // generation, zero for a role child, which then lives under the parent's
 // limit alone. parent is the tier the parent takes when this spawn finds
-// nothing alive under it. Nil-safe and best-effort like Start.
+// nothing alive under it. Nil-safe like Start, but not best-effort: a
+// generation whose limits cannot all be applied is refused with
+// ErrLimitNotApplied before anything is built or exec'd (ensureParent,
+// startIn), and it is never started outside its cgroup and moved by PID.
 func (m *Manager) StartChild(host, child string, parent, own Limit, build func() *exec.Cmd) (*exec.Cmd, error) {
 	return m.StartChildGated(host, child, parent, own, build, nil)
 }
@@ -217,7 +269,7 @@ func (m *Manager) StartChildGated(host, child string, parent, own Limit, build f
 	if err := m.ensureParent(host, parent); err != nil {
 		return nil, err
 	}
-	return m.startIn(host, filepath.Join(m.hostDir(host), child), own, build, before)
+	return m.startIn(host, filepath.Join(m.hostDir(host), child), own, true, build, before)
 }
 
 // SetParentLimit writes l onto host's parent: memory.max, memory.high

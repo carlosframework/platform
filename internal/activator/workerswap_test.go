@@ -848,3 +848,163 @@ func TestASupersededWorkerAttemptRestoresOnlyWhatProvablyNeverRan(t *testing.T) 
 		})
 	}
 }
+
+// Round 2 Task 6 (recon B §1): a one-shot's clean exit inside its
+// observation is a good build (spec §6.5) only when the sweep parked it
+// after its own fence and lease checks. Any other stop of the exited child
+// (a lost lease, a fence) leaves the entry not awake, and that answer was
+// forgiven for every exited one-shot, so the build was recorded good with no
+// ownership behind it. Those stops are abandoned; the sweep's park is done.
+func TestAnExitedOneShotIsGoodOnlyAfterACleanPark(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stop  func(t *testing.T, a *Service, b *stagedFake, host string)
+		clean bool
+	}{
+		{"parked by the sweep", func(t *testing.T, a *Service, b *stagedFake, host string) {
+			a.sweepOnce()
+		}, true},
+		{"lease lost, then the sweep", func(t *testing.T, a *Service, b *stagedFake, host string) {
+			b.lastRep().setErr(errors.New("renewal failed"))
+			a.sweepOnce()
+		}, false},
+		{"fenced", func(t *testing.T, a *Service, b *stagedFake, host string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := a.FenceAndStop(ctx, host, 1); err != nil {
+				t.Errorf("FenceAndStop: %v", err)
+			}
+		}, false},
+		{"parked, then fenced before the result", func(t *testing.T, a *Service, b *stagedFake, host string) {
+			a.sweepOnce()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := a.FenceAndStop(ctx, host, 1); err != nil {
+				t.Errorf("FenceAndStop: %v", err)
+			}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A 2 s window polls every 250 ms (settlePoll): the stop below
+			// lands well before the observation's first look at the exit.
+			shrinkFirstWake(t, 55*time.Second, 25*time.Second, 2*time.Second)
+			a, b, _, _, _ := stagedActivator(t)
+			host := "bot.x.internal"
+			if err := a.WakeWorker(testWorkerRoute(host)); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				waitForWorkerStarts(t, b, 2)
+				waitFor(t, "the observation", func() bool {
+					a.mu.Lock()
+					defer a.mu.Unlock()
+					e := a.entries[host]
+					return e != nil && e.firstWatch != nil
+				})
+				b.lastWorker().exit() // status 0: the one-shot finished
+				tc.stop(t, a, b, host)
+			}()
+			res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)
+			<-done
+			if tc.clean {
+				if res.Outcome != SwapDone || !res.CleanExit {
+					t.Fatalf("ReplaceWorker = %+v, want done with a clean exit: the sweep parked a finished one-shot", res)
+				}
+				return
+			}
+			if res.Outcome != SwapAbandoned || res.CleanExit {
+				t.Fatalf("ReplaceWorker = %+v, want abandoned: no clean park with no fence stands behind the exit, so its build must not be recorded good", res)
+			}
+		})
+	}
+}
+
+// awaitExtensionSeam installs wakeBoundExtended for one test: the first
+// extension of a waiter's bound lets the wake fail (release) and waits until
+// that failed wake has deleted its entry, the window in which a waiter that
+// re-read the entries map started a second wake.
+func awaitExtensionSeam(t *testing.T, a *Service, release chan struct{}) *atomic.Int32 {
+	t.Helper()
+	var calls atomic.Int32
+	old := wakeBoundExtended
+	wakeBoundExtended = func() {
+		if calls.Add(1) != 1 {
+			return
+		}
+		close(release)
+		waitFor(t, "the failed wake to delete its entry", func() bool { return a.entryCount() == 0 })
+	}
+	t.Cleanup(func() { wakeBoundExtended = old })
+	return &calls
+}
+
+// Round 2 Task 6 (recon B §2): a first wake's waiter extends its bound once
+// (spec §8.2) and then waits again on the SAME ready. It used to loop back to
+// the entries map: a wake that failed inside the extension had deleted its
+// entry, so the waiter found nothing and started a second wake, a second
+// lease acquire and a second spawn (#184's shape).
+func TestWakeWorkerAWakeFailingInsideTheExtensionStartsNoSecond(t *testing.T) {
+	old := wakeWaitBound
+	wakeWaitBound = 50 * time.Millisecond
+	t.Cleanup(func() { wakeWaitBound = old })
+	a, b, _, _, _ := stagedActivator(t)
+	a.gens = true
+	a.backend = &plannedHostKill{stagedFake: b}
+	next := stagedID(t, t.TempDir(), "v2")
+	a.Planner = func(context.Context, registry.Route) WakePlan {
+		return WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true}
+	}
+	boom := errors.New("exec refused")
+	release := make(chan struct{})
+	calls := awaitExtensionSeam(t, a, release)
+	b.mu.Lock()
+	b.workerStartHook = func(registry.Route) {
+		<-release
+		b.mu.Lock()
+		b.workerErr = boom
+		b.mu.Unlock()
+	}
+	b.mu.Unlock()
+	err := a.WakeWorker(testWorkerRoute("bot.x.internal"))
+	if calls.Load() == 0 {
+		t.Fatal("the waiter never extended its bound: the test did not reach the window")
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("WakeWorker = %v, want the wake's own error", err)
+	}
+	if acquires, _, _ := b.counts(); acquires != 1 {
+		t.Fatalf("%d lease acquires, want 1: a waiter whose wake failed inside the extension started a second wake", acquires)
+	}
+}
+
+// The same window for a request (begin): the failed wake reports to its
+// waiter, and nothing wakes the instance a second time.
+func TestBeginAWakeFailingInsideTheExtensionStartsNoSecond(t *testing.T) {
+	old := wakeWaitBound
+	wakeWaitBound = 50 * time.Millisecond
+	t.Cleanup(func() { wakeWaitBound = old })
+	next := stagedID(t, t.TempDir(), "v2")
+	a, b, _ := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true})
+	boom := errors.New("GET / answered 500")
+	release := make(chan struct{})
+	calls := awaitExtensionSeam(t, a, release)
+	a.genHealth = func(context.Context, Gen) error {
+		<-release
+		return boom
+	}
+	_, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+	if calls.Load() == 0 {
+		t.Fatal("the waiter never extended its bound: the test did not reach the window")
+	}
+	if err == nil || errors.Is(err, errWakeTimeout) {
+		t.Fatalf("beginRequest = %v, want the failed wake's error", err)
+	}
+	if acquires, _, _ := b.counts(); acquires != 1 {
+		t.Fatalf("%d lease acquires, want 1: a waiter whose wake failed inside the extension started a second wake", acquires)
+	}
+	if gens := b.started(); len(gens) != 1 {
+		t.Fatalf("spawned %+v, want one generation", gens)
+	}
+}

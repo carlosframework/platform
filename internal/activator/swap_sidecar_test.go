@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -568,12 +569,14 @@ func TestSweepReplacesASidecarLeftOnARetiredGeneration(t *testing.T) {
 func TestStartSidecarGenKeepsTheRoleSidecarChild(t *testing.T) {
 	const host = "sc.example.com"
 	b, parent := delegatedBackend(t, host)
+	cgroup.FakePlacementForTest(t) // a temp dir is no cgroupfs, and a generation is never moved by PID
 	b.GenContainment = true
 	v2 := filepath.Join(b.OptDir, "versions", "v2", "app")
 	if err := os.MkdirAll(filepath.Dir(v2), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(v2, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	// It stays up until the stop: its exit removes its own child.
+	if err := os.WriteFile(v2, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(b.DataDir, host+"-sidecar.env"), []byte("X=1\n"), 0o600); err != nil {
@@ -585,13 +588,16 @@ func TestStartSidecarGenKeepsTheRoleSidecarChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = p.Stop(context.Background())
+	// Checked before the stop: the exit's cleanup removes the empty child
+	// (with clone3 placement nothing is written into it to keep it).
 	if fi, err := os.Stat(filepath.Join(parent, "role-sidecar")); err != nil || !fi.IsDir() {
+		_ = p.Stop(context.Background())
 		t.Fatalf("no role-sidecar child: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(parent, "role-sidecar", "memory.max")); !os.IsNotExist(err) {
 		t.Errorf("the sidecar's child got a limit of its own: %v", err)
 	}
+	_ = p.Stop(context.Background())
 	if got, err := os.ReadFile(filepath.Join(parent, "memory.oom.group")); err != nil || string(got) != "0" {
 		t.Errorf("parent memory.oom.group = %q, %v; want 0", got, err)
 	}

@@ -453,9 +453,9 @@ func TestTheHoldRanMarkerSurvivesReopen(t *testing.T) {
 // older agent wrote (no hold_ran key) opens with no markers. A file with
 // markers still parses into the old shape (plain encoding/json skips the
 // unknown key) with every record intact. Since Task 5 it is written as
-// schema 2, which an older agent's reader refuses on purpose rather than
-// read it and drop the markers and intents
-// (TestASchema2BookIsUnreadableToASchema1Reader).
+// schema 2, and since the crash-epoch hard limit as schema 3, which an older
+// agent's reader refuses on purpose rather than read it and drop the
+// markers and intents (TestTheBookIsUnreadableToAnOlderReader).
 func TestTheHoldRanMarkerIsSchemaAdditive(t *testing.T) {
 	dir := t.TempDir()
 	old := `{"schema": 1, "records": [{"account": "bab", "app": "blog", "build": "v2", "host": "a", "cause": "release",
@@ -488,8 +488,8 @@ func TestTheHoldRanMarkerIsSchemaAdditive(t *testing.T) {
 	if err := json.Unmarshal(raw, &older); err != nil {
 		t.Fatalf("an older agent cannot parse the file with markers: %v", err)
 	}
-	if older.Schema != 2 || len(older.Records) != 1 || older.Records[0].Build != "v2" {
-		t.Fatalf("older agent's view = %+v: want schema 2 and the one record", older)
+	if older.Schema != 3 || len(older.Records) != 1 || older.Records[0].Build != "v2" {
+		t.Fatalf("older agent's view = %+v: want schema 3 and the one record", older)
 	}
 	if !strings.Contains(string(raw), `"hold_ran"`) {
 		t.Fatalf("the marker is not in the file:\n%s", raw)

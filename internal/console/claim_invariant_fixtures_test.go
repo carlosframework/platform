@@ -287,7 +287,7 @@ func (cx *claimCase) heldInstance(t *testing.T, host string) {
 	box := status.CollectBox(nil, status.Probes{MachineID: "claim-box"}, time.Now())
 	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
 		host: {Account: "bab", App: "titogo", Installed: "v2", Serving: "v1", Good: "v1", Awake: true,
-			HeldBy: "v2", Reason: status.ReasonHealth},
+			HeldBy: "v2", Reason: status.ReasonHealth, HeldEpoch: 3, HeldBook: "claim-fixture-book", RetryV: status.HostRetryV},
 	}}}
 	if err := status.WriteBox(context.Background(), cx.rel, box); err != nil {
 		t.Fatal(err)
@@ -939,7 +939,7 @@ var claimFixtures = map[string]claimFixture{
 		setup: func(t *testing.T, cx *claimCase) { cx.heldInstance(t, "web.go.tito.io") },
 		do:    claimForm("/a/bab/apps/titogo/instances/web.go.tito.io/retry", "confirmed", "1"),
 		check: func(t *testing.T, cx *claimCase, open bool) string {
-			g, found, err := release.LoadRestartScopes(context.Background(), cx.rel, "bab", "titogo")
+			g, found, err := release.LoadHostRetries(context.Background(), cx.rel, "bab", "titogo")
 			if err != nil {
 				return err.Error()
 			}
@@ -951,7 +951,7 @@ var claimFixtures = map[string]claimFixture{
 			}
 			switch {
 			case open && !asked:
-				return "the retry request was not written: the handler never reached the narrowed log"
+				return "the retry request was not written: the handler never reached the host-retry log"
 			case !open && asked:
 				return "a retry request was written while the app was closed under a foreign exclusive operation"
 			}
@@ -1310,7 +1310,7 @@ var claimFixtures = map[string]claimFixture{
 		setup: func(t *testing.T, cx *claimCase) { cx.heldInstance(t, "web.go.tito.io") },
 		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/web.go.tito.io/retry", `{}`),
 		check: func(t *testing.T, cx *claimCase, open bool) string {
-			g, found, err := release.LoadRestartScopes(context.Background(), cx.rel, "bab", "titogo")
+			g, found, err := release.LoadHostRetries(context.Background(), cx.rel, "bab", "titogo")
 			if err != nil {
 				return err.Error()
 			}
@@ -1322,7 +1322,7 @@ var claimFixtures = map[string]claimFixture{
 			}
 			switch {
 			case open && !asked:
-				return "the retry request was not written: the handler never reached the narrowed log"
+				return "the retry request was not written: the handler never reached the host-retry log"
 			case !open && asked:
 				return "a retry request was written while the app was closed under a foreign exclusive operation"
 			}

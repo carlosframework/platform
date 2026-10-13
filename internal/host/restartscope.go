@@ -52,6 +52,10 @@ import (
 type restartMemory struct {
 	gen   map[[2]string]string // app -> restart-gen.json etag, or genAbsent
 	scope map[[2]string]string // app -> last applied request id, or release.RestartScopeNone
+	// retries is app -> the ids of the host-retry log's entries this
+	// process has handled (hostRetryPass). It is not a seed mark: an empty
+	// memory, at agent start, handles every entry in the log.
+	retries map[[2]string]map[string]bool
 
 	// retryHost clears one host's failure hold, for a RestartScopeRetry
 	// request whose root-signed grant verified: the grant's build, and the
@@ -69,7 +73,7 @@ type restartMemory struct {
 }
 
 func newRestartMemory() *restartMemory {
-	return &restartMemory{gen: map[[2]string]string{}, scope: map[[2]string]string{}}
+	return &restartMemory{gen: map[[2]string]string{}, scope: map[[2]string]string{}, retries: map[[2]string]map[string]bool{}}
 }
 
 // scopedRestart is one app's outstanding narrowed work: the requests this box
@@ -77,6 +81,12 @@ func newRestartMemory() *restartMemory {
 type scopedRestart struct {
 	app      [2]string
 	requests []release.RestartRequest
+	// history marks retries handed over because the box first saw the app or
+	// lost its place in the log, not because somebody asked for them since
+	// the last look (restartScopePass). A box with nothing that could clear
+	// a hold reads them as history, silently, as it always has
+	// (withoutHistory).
+	history bool
 }
 
 // restartScopePass is the agent's comparison for narrowed requests — the twin
@@ -94,6 +104,14 @@ type scopedRestart struct {
 // so. Restart requests are point-in-time events: a dropped one is recovered by
 // typing the verb again, while a replayed one cycles production for something
 // somebody asked for last week.
+//
+// A retry an earlier console left in this log is the one exception to both
+// (Astra plan 9): it is not a restart, and a grant is not seed-skipped. On
+// a first sight and on a lost position the log's retry entries are
+// reported anyway, for the caller to verify and apply exactly as on a move
+// (retryRequests, applyRetries): a grant spent or made stale since is a
+// no-op under the failure book's generation rule, and an unsigned one is
+// dropped with a line. withoutRetries keeps them out of every restart.
 func restartScopePass(ctx context.Context, routes []registry.Route, store release.Store, cache map[[2]string]string) (out []scopedRestart, readErrs []error) {
 	apps := restartApps(routes)
 	live := make(map[[2]string]bool, len(apps))
@@ -111,7 +129,8 @@ func restartScopePass(ctx context.Context, routes []registry.Route, store releas
 		newest := g.Newest()
 		prev, seen := cache[k]
 		if !seen {
-			cache[k] = newest // first sight: record, ask for nothing
+			cache[k] = newest // first sight: record, cycle nothing
+			out = appendHistory(out, k, g.Requests)
 			continue
 		}
 		if prev == newest {
@@ -121,6 +140,7 @@ func restartScopePass(ctx context.Context, routes []registry.Route, store releas
 		cache[k] = newest
 		if !found {
 			log.Printf("agent: narrowed restarts for %s/%s: this box's position is no longer in the log — re-baselined, nothing cycled (run the verb again if something is still waiting)", k[0], k[1])
+			out = appendHistory(out, k, g.Requests)
 			continue
 		}
 		if len(pending) > 0 {
@@ -192,13 +212,14 @@ type retryRequest struct {
 	signed          string
 }
 
-// retryRequests is the host-retry half of the narrowed log: the entries,
-// oldest first, whose host is one of this box's routes in the requesting
-// app. A host on another box names nothing here. Entries are not merged by
-// host: each carries its own grant, and the box verifies each (a forged
-// entry must not hide a real one behind it). A grant spent by an earlier
-// entry moves its restriction's epoch, so a second one for the same failure
-// clears nothing.
+// retryRequests is the retry entries of work, from the host-retry log
+// (hostRetryPass) or a legacy retry in the narrowed log (restartScopePass):
+// the entries, oldest first, whose host is one of this box's routes in the
+// requesting app. A host on another box names nothing here. Entries are
+// not merged by host: each carries its own grant, and the box verifies
+// each (a forged entry must not hide a real one behind it). A grant spent
+// by an earlier entry moves its restriction's epoch, so a second one for
+// the same failure clears nothing.
 func retryRequests(routes []registry.Route, work []scopedRestart) []retryRequest {
 	var out []retryRequest
 	for _, w := range work {
@@ -215,6 +236,131 @@ func retryRequests(routes []registry.Route, work []scopedRestart) []retryRequest
 		}
 	}
 	return out
+}
+
+// appendRetries adds app's retry entries among requests to out, as one
+// scopedRestart, when there are any.
+func appendRetries(out []scopedRestart, app [2]string, requests []release.RestartRequest) []scopedRestart {
+	var rs []release.RestartRequest
+	for _, req := range requests {
+		if req.Scope.Kind == release.RestartScopeRetry {
+			rs = append(rs, req)
+		}
+	}
+	if len(rs) == 0 {
+		return out
+	}
+	return append(out, scopedRestart{app: app, requests: rs})
+}
+
+// appendHistory is appendRetries for retries that are history: the box first
+// saw the app, or lost its place in the log.
+func appendHistory(out []scopedRestart, app [2]string, requests []release.RestartRequest) []scopedRestart {
+	n := len(out)
+	out = appendRetries(out, app, requests)
+	if len(out) > n {
+		out[n].history = true
+	}
+	return out
+}
+
+// withoutHistory drops the retries that are history (scopedRestart.history)
+// when this box has nothing that could clear a hold (retryHost nil), so the
+// flag-off box does not log, for every legacy retry in a log it has just
+// met, that its rollout manager is not armed. A retry somebody asked for
+// since the last look is not history and still gets its line.
+func withoutHistory(work []scopedRestart, mem *restartMemory) []scopedRestart {
+	if mem.retryHost != nil {
+		return work
+	}
+	var out []scopedRestart
+	for _, w := range work {
+		if !w.history {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// hostRetryPass reads each app's host-retry log (release.HostRetryKey) and
+// returns the entries this process has not handled yet, for retryRequests
+// and applyRetries. It rides the serial like restartScopePass, one GET per
+// app on a move, and none at all on a box with nothing that could clear a
+// hold (retryHost nil), which no grant could change while the agent runs.
+//
+// It is not seed-skipped (Astra plan 9): a memory with no entry for an app,
+// at agent start or for an app this box has just gained, hands over every
+// entry in the log, so a grant written before an agent restart is applied
+// after it. That is safe because a grant is checked, not trusted: one past
+// its window, unsigned, or forged is dropped with a line, and one spent or
+// made stale since is a no-op under the failure book's generation rule
+// (RetryHostAt). Each entry is handled once per process: cache is the ids
+// handled, rebuilt from the log on each read so it stays as small as the
+// log, and an unchanged log hands over nothing, so nothing is verified
+// twice. A read or parse error leaves the app's ids as they were.
+func hostRetryPass(ctx context.Context, routes []registry.Route, store release.Store, mem *restartMemory) (out []scopedRestart, readErrs []error) {
+	if mem.retryHost == nil {
+		return nil, nil
+	}
+	apps := restartApps(routes)
+	live := make(map[[2]string]bool, len(apps))
+	for _, k := range apps {
+		live[k] = true
+		g, _, err := release.LoadHostRetries(ctx, store, k[0], k[1])
+		if err != nil {
+			readErrs = append(readErrs, fmt.Errorf("%s/%s host retries: %w", k[0], k[1], err))
+			continue
+		}
+		done := mem.retries[k]
+		next := make(map[string]bool, len(g.Requests))
+		var pending []release.RestartRequest
+		for _, req := range g.Requests {
+			if !done[req.ID] && !next[req.ID] {
+				pending = append(pending, req)
+			}
+			next[req.ID] = true
+		}
+		mem.retries[k] = next
+		out = appendRetries(out, k, pending)
+	}
+	for k := range mem.retries {
+		if !live[k] {
+			delete(mem.retries, k)
+		}
+	}
+	return out, readErrs
+}
+
+// applyRetries verifies and applies each retry in work naming a host this
+// box serves (retryRequests), the agent's one path for a grant from either
+// log. A retry clears a hold only on the console's root-signed grant for
+// its entry (spec §11, Astra impl-6 finding 5): every box can write both
+// logs, so an unsigned or foreign entry is dropped here, with a line,
+// before anything is cleared. The grant's epoch is checked against the
+// book where the clear is (rollout.Manager.RetryHost, or
+// failureHolds.retryHost on a box that declined the flag but honours its
+// book).
+func applyRetries(routes []registry.Route, work []scopedRestart, mem *restartMemory) {
+	for _, rq := range retryRequests(routes, work) {
+		if mem.retryHost == nil {
+			log.Printf("agent: retry requested for %s, dropped: rollout manager not armed on this box, so nothing is held to clear", rq.host)
+			continue
+		}
+		g, why := verifyRetry(mem.pub, rq, time.Now())
+		if why != "" {
+			log.Printf("agent: retry requested for %s, dropped: %s", rq.host, why)
+			continue
+		}
+		if mem.retryHost(rq.host, g.Build, g.Book, g.Epoch) {
+			next := "its next attempt runs as a canary"
+			if armedRollout() == nil {
+				next = "it starts the build as today" // a declined box runs no canary
+			}
+			log.Printf("agent: retry requested for %s: its failure hold on %s is cleared and %s", rq.host, g.Build, next)
+		} else {
+			log.Printf("agent: retry for %s: nothing cleared for %s at epoch %d of book %q (the restriction has changed since the grant, it was another book's grant, or this box has not saved its failure book yet)", rq.host, g.Build, g.Epoch, g.Book)
+		}
+	}
 }
 
 // verifyRetry is the box's check of one retry entry (spec §11, Paul's

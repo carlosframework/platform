@@ -31,7 +31,8 @@ func writeFleetHeldBox(t *testing.T, fx *consoleFixture, fleet, owner, host, app
 	}
 	box := status.CollectBox(nil, status.Probes{MachineID: fleet + "-box"}, time.Now())
 	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
-		host: {Account: fx.sqid, App: app, Installed: build, Serving: "v1", Good: "v1", Awake: true, HeldBy: build, Reason: status.ReasonHealth},
+		host: {Account: fx.sqid, App: app, Installed: build, Serving: "v1", Good: "v1", Awake: true, HeldBy: build, Reason: status.ReasonHealth,
+			HeldEpoch: heldEpoch, HeldBook: heldBook, RetryV: status.HostRetryV},
 	}}}
 	if err := status.WriteBox(context.Background(), release.NewPrefixStore(fx.rel, "fleets/"+fleet+"/"), box); err != nil {
 		t.Fatal(err)

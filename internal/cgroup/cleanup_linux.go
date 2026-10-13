@@ -103,6 +103,11 @@ func (m *Manager) openCleanupAt(host, child string, checkFS func(*os.File) error
 		return nil, err
 	}
 	p.kill, err = strictOpen(p.dir, "cgroup.kill", unix.O_WRONLY)
+	if errors.Is(err, unix.ENOENT) {
+		// The cgroup is there (its events were opened above), so a missing
+		// cgroup.kill is the kernel's, not a cgroup that went away.
+		return nil, fmt.Errorf("%w: %w", ErrNoKill, err)
+	}
 	if err != nil {
 		return nil, err
 	}

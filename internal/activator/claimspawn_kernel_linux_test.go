@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -179,7 +180,11 @@ func killHostRespawn(t *testing.T, manager *cgroup.Manager, build func() *exec.C
 // killSidecarRespawn is the legacy sidecar's sequence under containment: a
 // flat row's sidecar spawned into carlos-exec@<host>/role-sidecar, proven
 // gone by the real ExecBackend.KillSidecar, then respawned. Each respawn gets
-// a fresh role-sidecar under the same parent, and stays up.
+// a fresh role-sidecar under the same parent, and stays up. A live g1 runs
+// under the parent throughout (zdd readiness round 2, Task 7): a parent
+// populated only through its children is no legacy parent, so no respawn
+// is refused, the parent never holds a process directly, it keeps memory
+// delegated, and g1 is untouched by every kill.
 func killSidecarRespawn(t *testing.T, manager *cgroup.Manager, build func() *exec.Cmd) {
 	const host = "killsidecar.claimspawn.example"
 	b := &ExecBackend{Cgroups: manager, GenContainment: true, DataDir: t.TempDir(), OptDir: t.TempDir()}
@@ -187,11 +192,23 @@ func killSidecarRespawn(t *testing.T, manager *cgroup.Manager, build func() *exe
 		Socket: filepath.Join(provision.SocketDir, host+".sock")}
 	parent := filepath.Join(manager.Root(), cgroup.ExecName(host))
 	child := cgroup.RoleChild("sidecar")
+	g1, _, err := b.spawnInCgroupAt(rt, cgroup.GenChild(1), true, build)
+	if err != nil || g1 == nil {
+		t.Fatalf("live g1: %v, %v", g1, err)
+	}
+	t.Cleanup(func() { _ = g1.Process.Kill() })
+	g1Done := spawnStaysUp(t, "live g1", g1)
 	var last, parentIno uint64
 	for attempt := range 3 {
 		cmd, settle, err := b.spawnInCgroupAt(rt, child, false, build)
 		if err != nil {
-			t.Fatalf("spawn %d: %v", attempt, err)
+			t.Fatalf("spawn %d beside a live g1: %v", attempt, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(parent, "cgroup.procs")); err != nil || strings.TrimSpace(string(got)) != "" {
+			t.Fatalf("spawn %d: the parent holds processes directly: %q, %v", attempt, got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(parent, "cgroup.subtree_control")); err != nil || !slices.Contains(strings.Fields(string(got)), "memory") {
+			t.Fatalf("spawn %d: the parent's subtree_control is %q, %v; want memory delegated", attempt, got, err)
 		}
 		done := spawnStaysUp(t, fmt.Sprintf("sidecar spawn %d", attempt), cmd)
 		ino := cgroupInode(t, filepath.Join(parent, child))
@@ -213,6 +230,18 @@ func killSidecarRespawn(t *testing.T, manager *cgroup.Manager, build func() *exe
 		reaped(t, fmt.Sprintf("sidecar spawn %d", attempt), done)
 		settle()
 	}
+	select {
+	case err := <-g1Done:
+		t.Fatalf("the live g1 died during the sidecar respawns: %v", err)
+	default:
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	err = b.KillGen(ctx, rt, 1)
+	cancel()
+	if err != nil {
+		t.Fatalf("KillGen 1: %v", err)
+	}
+	reaped(t, "live g1", g1Done)
 	manager.RemoveChild(host, child)
 	manager.CleanupHost(host)
 }

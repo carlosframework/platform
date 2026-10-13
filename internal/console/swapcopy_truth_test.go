@@ -44,9 +44,10 @@ func TestInstancePageHoldTextTellsDownFromHeld(t *testing.T) {
 	}
 	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
 	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
-		heldHost: {Account: fx.sqid, App: "kass", Installed: "v2", Serving: "v1", Good: "v1", Awake: true, HeldBy: "v2", Reason: status.ReasonHealth},
+		heldHost: {Account: fx.sqid, App: "kass", Installed: "v2", Serving: "v1", Good: "v1", Awake: true, HeldBy: "v2", Reason: status.ReasonHealth,
+			HeldEpoch: heldEpoch, HeldBook: heldBook, RetryV: status.HostRetryV},
 		down: {Account: fx.sqid, App: "kass", Installed: "v2", Good: "v1", Attempt: status.AttemptDown, AttemptBuild: "v2",
-			HeldBy: "v2", Reason: status.ReasonExit},
+			HeldBy: "v2", Reason: status.ReasonExit, HeldEpoch: heldEpoch, HeldBook: heldBook, RetryV: status.HostRetryV},
 	}}}
 	if err := status.WriteBox(context.Background(), fx.rel, box); err != nil {
 		t.Fatal(err)

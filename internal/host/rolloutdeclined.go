@@ -45,8 +45,10 @@ const refuseNoSwaps = "this box cannot run two builds side by side, which this i
 // `carlos promote --retry` pointer and a signed rollback pointer
 // (applyPointers) each clear in this one book and save it. The planner, the
 // launch gate and the legs read it live, so a clear lets the instance start
-// at once, with no agent restart. It is also written once at arming when an
-// armed run left intents in it (honourDeclinedFailures).
+// at once, with no agent restart. It is also written at arming when it owes
+// a save (an armed run left intents in it, or an earlier agent wrote it),
+// and by the periodic pass while that save keeps failing (pass; the
+// crash-epoch hard limit, rule 6).
 type failureHolds struct {
 	book *rollout.FailureBook
 	// get reads a route by host, for the legs that are handed only a host.
@@ -86,13 +88,10 @@ func honourDeclinedFailures(svc *activator.Service, reg *registry.Registry, dd, 
 	}
 	if n := book.Reconciled(); n > 0 {
 		// An armed run's executions left unrecorded (Task 5): their records
-		// are honoured below whether or not this save lands, since the book
-		// in memory holds them either way, and the next restart reconciles
-		// the intents again if it did not.
+		// are honoured below whether or not the save below lands, since the
+		// book in memory holds them either way, and the next restart
+		// reconciles the intents again if it did not.
 		log.Printf("agent: %s=overlap declined: %d execution(s) an armed run left unrecorded are now failure records", rollout.SwapEnv, n)
-		if err := book.Flush(); err != nil {
-			log.Printf("agent: %s=overlap declined: save the failure book after reconciling it: %v", rollout.SwapEnv, err)
-		}
 	}
 	// Records or hold-ran markers (Task 9): a marker alone still bars the good
 	// build from an instance whose database a hold build may have migrated.
@@ -100,14 +99,16 @@ func honourDeclinedFailures(svc *activator.Service, reg *registry.Registry, dd, 
 	if recs == 0 && marks == 0 {
 		return
 	}
-	// The open moved the book's sequence past every epoch an armed run may
-	// have handed out unsaved (final review round 1, finding 3). A declined
-	// box does not save that here, unlike an armed one: it never writes its
-	// book except to apply a retry or a pointer (bookSnapshot in its
-	// tests), and the values those take are clears, never a restriction's
-	// epoch that status publishes; the only restrictions it makes are
-	// reconciliation's, saved above. Its first such save carries the
-	// advance.
+	// A book that owes a save is saved now, whatever reconciliation found
+	// (the crash-epoch hard limit, rule 6): reconciled records, a new
+	// identity for a book an earlier agent wrote (rule 4), epochs given to
+	// older entries. Until it lands, status publishes no generation and no
+	// retry grant clears anything; the periodic pass (pass) retries it. A
+	// book this rule wrote and the open did not change owes nothing, and is
+	// not written.
+	if err := book.SaveIfDirty(); err != nil {
+		log.Printf("agent: %s=overlap declined: save the failure book after opening it: %v (retried by the periodic pass)", rollout.SwapEnv, err)
+	}
 	h := &failureHolds{book: book, get: reg.Get, list: reg.List, optDir: optDir}
 	declinedHolds.Store(h)
 	svc.Planner = h.plan
@@ -234,11 +235,12 @@ func (h *failureHolds) plan(_ context.Context, rt registry.Route) activator.Wake
 
 // report is the declined box's per-host rollout status (Task 10, plan
 // review #5): each managed instance the book holds, with the build that
-// holds it (HeldBy) and that restriction's epoch (HeldEpoch), which the
-// console's retry doors sign into their grant, attempt down when it stays
-// down for the hold and failed otherwise. Nil when nothing is held or the
-// routes cannot be read. A declined box runs no scheduler, so it reports no
-// serving build and no attempt in progress.
+// holds it (HeldBy) and that restriction's generation as published
+// (HeldEpoch, rollout.FailureBook.PublishedEpoch: 0 while the book owes a
+// save), which the console's retry doors sign into their grant, attempt
+// down when it stays down for the hold and failed otherwise. Nil when
+// nothing is held or the routes cannot be read. A declined box runs no
+// scheduler, so it reports no serving build and no attempt in progress.
 func (h *failureHolds) report() map[string]status.HostRollout {
 	routes, err := h.list()
 	if err != nil {
@@ -259,8 +261,9 @@ func (h *failureHolds) report() map[string]status.HostRollout {
 			out = map[string]status.HostRollout{}
 		}
 		out[rt.Host] = status.HostRollout{Account: acct, App: rt.App, Installed: rt.Version, Good: rt.GoodVersion,
-			Attempt: attempt, AttemptBuild: hd.by, HeldBy: hd.by, HeldEpoch: h.book.RestrictionEpoch(acct, rt.App, hd.by, rt.Host),
-			HeldBook: h.book.ID()} // the book the epoch counts in (final review round 1, finding 3)
+			Attempt: attempt, AttemptBuild: hd.by, HeldBy: hd.by, HeldEpoch: h.book.PublishedEpoch(acct, rt.App, hd.by, rt.Host),
+			HeldBook: h.book.ID(),       // the book the epoch counts in (final review round 1, finding 3)
+			RetryV:   status.HostRetryV} // grants ride the host-retry log (readiness round 2, Task 3)
 	}
 	return out
 }
@@ -284,10 +287,13 @@ func (h *failureHolds) retryHost(host, build, book string, epoch uint64) bool {
 	}
 	acct := release.RouteAccount(*rt)
 	rec, mark, now, err := h.book.RetryHostAt(acct, rt.App, build, host, book, epoch)
-	if err != nil {
+	if err != nil && (rec || mark) {
 		log.Printf("agent: retry %s on %s: save the failure book: %v (cleared in memory)", build, host, err)
-	}
-	if !rec && !mark && now != epoch {
+	} else if err != nil {
+		// The book owed a save and it failed again: nothing is cleared until
+		// one lands (the crash-epoch hard limit, rule 2).
+		log.Printf("agent: retry %s on %s: the failure book cannot be saved (%v), so nothing was cleared", build, host, err)
+	} else if !rec && !mark && now != epoch {
 		log.Printf("agent: retry %s on %s: the grant is for epoch %d, the restriction's is %d, so nothing was cleared", build, host, epoch, now)
 	} else if !rec && !mark && book != h.book.ID() {
 		log.Printf("agent: retry %s on %s: the grant is for book %q, not this box's, so nothing was cleared", build, host, book)
@@ -309,16 +315,31 @@ func (h *failureHolds) applyPointers(ctx context.Context, read rollout.PointerRe
 	}
 }
 
-// pointerLoop runs applyPointers over the registry's routes, at most every
-// rollout.PointerReadEvery, for the life of the agent. An app with nothing
-// the pass could clear costs no read.
+// pass is one turn of the declined box's periodic pass: the save the book
+// owes, if any (the crash-epoch hard limit, rule 6), so a box whose disk
+// recovers publishes its generations again with no pointer or grant
+// arriving, then the pointer pass over the registry's routes.
+func (h *failureHolds) pass(ctx context.Context, read rollout.PointerRead) {
+	if h.book.SaveOwed() {
+		if err := h.book.SaveIfDirty(); err != nil {
+			log.Printf("agent: declined pass: save the failure book: %v", err)
+		} else {
+			nudgeStatus()
+		}
+	}
+	if routes, err := h.list(); err != nil {
+		log.Printf("agent: declined pointer pass: list routes: %v", err)
+	} else {
+		h.applyPointers(ctx, read, routes)
+	}
+}
+
+// pointerLoop runs pass, at most every rollout.PointerReadEvery, for the
+// life of the agent. An app with nothing the pointer pass could clear costs
+// no read.
 func (h *failureHolds) pointerLoop(ctx context.Context, read rollout.PointerRead) {
 	for {
-		if routes, err := h.list(); err != nil {
-			log.Printf("agent: declined pointer pass: list routes: %v", err)
-		} else {
-			h.applyPointers(ctx, read, routes)
-		}
+		h.pass(ctx, read)
 		select {
 		case <-ctx.Done():
 			return

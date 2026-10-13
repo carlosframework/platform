@@ -127,7 +127,7 @@ func TestABeginThatCannotSaveRefusesAndLeavesNothing(t *testing.T) {
 	}
 }
 
-func TestASchema1BookReadsAndIsWrittenAsSchema2(t *testing.T) {
+func TestASchema1BookReadsAndIsWrittenAsSchema3(t *testing.T) {
 	dd := t.TempDir()
 	raw := `{"schema":1,"records":[{"account":"bab","app":"blog","build":"v2","host":"h","cause":"release","mode":"overlap","reason":"x","promoted_at":"2026-10-01T00:00:00Z","at":"2026-10-01T00:00:00Z"}]}`
 	if err := os.WriteFile(filepath.Join(dd, FailureFile), []byte(raw), 0o644); err != nil {
@@ -141,17 +141,18 @@ func TestASchema1BookReadsAndIsWrittenAsSchema2(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, _ := os.ReadFile(filepath.Join(dd, FailureFile))
-	if !strings.Contains(string(out), `"schema": 2`) {
+	if !strings.Contains(string(out), `"schema": 3`) {
 		t.Fatalf("written as %s", out)
 	}
 	if _, err := OpenFailureBook(dd); err != nil {
-		t.Fatalf("schema 2 written, then refused: %v", err)
+		t.Fatalf("schema 3 written, then refused: %v", err)
 	}
 }
 
 // Review Focus 2: what an older agent sees. Its reader refused anything
-// but schema 1 (OpenFailureBook before Task 5).
-func TestASchema2BookIsUnreadableToASchema1Reader(t *testing.T) {
+// but schema 1 (OpenFailureBook before Task 5), or but schema 1 and 2
+// (before the crash-epoch hard limit, readiness round 2 Task 1, fix round 1).
+func TestTheBookIsUnreadableToAnOlderReader(t *testing.T) {
 	var f struct {
 		Schema int `json:"schema"`
 	}
@@ -167,10 +168,13 @@ func TestASchema2BookIsUnreadableToASchema1Reader(t *testing.T) {
 	if f.Schema == 1 {
 		t.Fatal("an old reader would accept the file and drop markers and intents")
 	}
+	if f.Schema == 2 {
+		t.Fatal("a reader before the crash-epoch rule would accept the file, keep its identity and publish unsaved epochs")
+	}
 }
 
 func TestABookOfAnUnknownSchemaIsRefused(t *testing.T) {
-	for _, schema := range []string{"0", "3"} {
+	for _, schema := range []string{"0", "4"} {
 		dd := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dd, FailureFile), []byte(`{"schema":`+schema+`,"records":[]}`), 0o644); err != nil {
 			t.Fatal(err)
@@ -244,7 +248,7 @@ func TestAnIntentLeftOnDiskBecomesItsFailure(t *testing.T) {
 	if err := b2.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if f := fileOf(t, dd); len(f.Intents) != 0 || len(f.Records) != 2 || f.Schema != 2 {
+	if f := fileOf(t, dd); len(f.Intents) != 0 || len(f.Records) != 2 || f.Schema != failureSchema {
 		t.Fatalf("after the flush: %+v", f)
 	}
 	if b3, _ := OpenFailureBook(dd); b3.Reconciled() != 0 || !b3.HeldDown("bab", "blog", "v2", "b") {

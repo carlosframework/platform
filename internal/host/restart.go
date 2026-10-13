@@ -844,37 +844,20 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 	// other for the hourly floor.
 	scoped, scopeErrs := restartScopePass(ctx, routes, store, mem.scope)
 	readErrs = append(readErrs, scopeErrs...)
+	// `carlos instances retry` grants ride their own log (release.HostRetryKey),
+	// read on the same move.
+	grants, grantErrs := hostRetryPass(ctx, routes, store, mem)
+	readErrs = append(readErrs, grantErrs...)
 	if len(readErrs) > 0 {
 		// ONE line per pass, never one per app: the count carries the scale,
 		// the first error the cause — they are the same cause in practice.
 		log.Printf("agent: restart check: %d apps unreadable: %v", len(readErrs), readErrs[0])
 	}
-	// A retry clears a hold only on the console's root-signed grant for this
-	// entry (spec §11, Astra impl-6 finding 5): every box can write the log,
-	// so an unsigned or foreign entry is dropped here, before anything is
-	// cleared. The grant's epoch is checked against the book where the
-	// clear is (rollout.Manager.RetryHost, or failureHolds.retryHost on a
-	// box that declined the flag but honours its book).
-	for _, rq := range retryRequests(routes, scoped) {
-		if mem.retryHost == nil {
-			log.Printf("agent: retry requested for %s, dropped: rollout manager not armed on this box, so nothing is held to clear", rq.host)
-			continue
-		}
-		g, why := verifyRetry(mem.pub, rq, time.Now())
-		if why != "" {
-			log.Printf("agent: retry requested for %s, dropped: %s", rq.host, why)
-			continue
-		}
-		if mem.retryHost(rq.host, g.Build, g.Book, g.Epoch) {
-			next := "its next attempt runs as a canary"
-			if armedRollout() == nil {
-				next = "it starts the build as today" // a declined box runs no canary
-			}
-			log.Printf("agent: retry requested for %s: its failure hold on %s is cleared and %s", rq.host, g.Build, next)
-		} else {
-			log.Printf("agent: retry for %s: nothing held to clear for %s at epoch %d of book %q (cleared already, a newer failure since the grant, or another book's grant)", rq.host, g.Build, g.Epoch, g.Book)
-		}
-	}
+	// Each grant is verified, then applied where the hold is (applyRetries):
+	// the host-retry log's, and a signed retry a console built before that
+	// log left in the narrowed one, with the same checks.
+	applyRetries(routes, grants, mem)
+	applyRetries(routes, withoutHistory(scoped, mem), mem)
 	scoped = withoutRetries(scoped)
 	if len(moved) == 0 && len(scoped) == 0 {
 		return false
@@ -942,6 +925,12 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 // requested" and then cycling nothing unit-shaped. It is one marker touch,
 // once, at arming: the pass it starts is the ordinary one, and once that pass
 // has recorded the narrowed marks no later agent start asks again.
+//
+// Retry grants are the exception to "record, act on nothing" (Astra plan
+// 9): every grant in the host-retry log, and every legacy retry in the
+// narrowed log, is verified and applied here (applyRetries), so one written
+// before this agent started is not lost to the baseline. One spent or made
+// stale since clears nothing.
 func restartSeed(ctx context.Context, reg *registry.Registry, store release.Store, dd string, mem *restartMemory) {
 	routes, err := reg.List()
 	if err != nil {
@@ -949,8 +938,25 @@ func restartSeed(ctx context.Context, reg *registry.Registry, store release.Stor
 		return
 	}
 	_, readErrs := restartGenPass(ctx, routes, store, mem.gen)
-	_, scopeErrs := restartScopePass(ctx, routes, store, mem.scope)
+	// A first sight cycles nothing, but it hands over the retry grants in
+	// both logs: they are not seed-skipped (Astra plan 9), so a grant
+	// written before this agent started, and not yet applied, is applied
+	// now. A grant spent or made stale since clears nothing.
+	scoped, scopeErrs := restartScopePass(ctx, routes, store, mem.scope)
 	readErrs = append(readErrs, scopeErrs...)
+	grants, grantErrs := hostRetryPass(ctx, routes, store, mem)
+	if len(grantErrs) > 0 {
+		// Not a baseline hole: the host-retry log is no restart signal, and
+		// an app it could not be read for is read again on the next move.
+		log.Printf("agent: retry baseline: %d apps unreadable: %v", len(grantErrs), grantErrs[0])
+	}
+	applyRetries(routes, grants, mem)
+	if mem.retryHost != nil {
+		// A box with nothing that could clear a hold reads every legacy
+		// retry at its start as history, silently, as it always has: its
+		// line would only say, at every start, that nothing is held.
+		applyRetries(routes, scoped, mem)
+	}
 	if len(readErrs) > 0 {
 		log.Printf("agent: restart baseline: %d apps unreadable: %v", len(readErrs), readErrs[0])
 		return

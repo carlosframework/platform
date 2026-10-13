@@ -6,8 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -135,6 +137,7 @@ func TestStartChildLeavesALiveParentAlone(t *testing.T) {
 	m, parent := genManager(t, host)
 	fakeStart(t, func(*exec.Cmd) error { return nil })
 	writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 1\nfrozen 0\n")
+	writeFixture(t, filepath.Join(parent, "cgroup.subtree_control"), "cpu memory io pids\n")
 	writeFixture(t, filepath.Join(parent, "memory.max"), "1073741824")
 	if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); err != nil {
 		t.Fatal(err)
@@ -414,6 +417,7 @@ func TestAnEmptyParentWithLiveGenerationsStillStartsASuccessor(t *testing.T) {
 	}
 	writeFixture(t, filepath.Join(parent, "g1", "cgroup.procs"), "5151\n")
 	writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 1\nfrozen 0\n")
+	writeFixture(t, filepath.Join(parent, "cgroup.subtree_control"), "cpu memory io pids\n")
 	writeFixture(t, filepath.Join(parent, "memory.max"), "1073741824")
 	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
 	if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); err != nil {
@@ -446,4 +450,307 @@ func TestAnUnreadableParentProcsFileIsRefusedAndAnAbsentOneIsNot(t *testing.T) {
 	if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); !errors.Is(err, ErrLegacyParentPopulated) {
 		t.Fatalf("StartChild over an unreadable cgroup.procs = %v, want ErrLegacyParentPopulated", err)
 	}
+}
+
+// Task 7 (zdd flag readiness round 2): a generation whose limits cannot be
+// applied does not start. Each case below is one of the branches that used
+// to log a line and run the generation uncapped (recon C, A to G). Each
+// refuses with ErrLimitNotApplied before anything is exec'd (the build
+// function is never even called) and leaves no child cgroup behind.
+
+// refusedChild runs StartChild for g1 at the default tier and checks the
+// refusal: ErrLimitNotApplied (or want), no command, nothing started, and
+// the command never built.
+func refusedChild(t *testing.T, m *Manager, host, child string, own Limit, want error) error {
+	t.Helper()
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	built := false
+	cmd, err := m.StartChild(host, child, TierDefault, own, func() *exec.Cmd { built = true; return buildTrue() })
+	if !errors.Is(err, want) || cmd != nil {
+		t.Fatalf("StartChild(%s) = %v, %v: want %v and no command", child, cmd, err, want)
+	}
+	if len(*calls) != 0 || built {
+		t.Fatalf("StartChild(%s): built %v, started %d times; want neither", child, built, len(*calls))
+	}
+	return err
+}
+
+// noChildBut is noGenerationChild for a fixture that plants a directory
+// under the parent (a control file made a directory so its write fails):
+// the planted ones are the only directories allowed.
+func noChildBut(t *testing.T, parent string, planted ...string) {
+	t.Helper()
+	ents, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.IsDir() && !slices.Contains(planted, e.Name()) {
+			t.Errorf("the refused start created %s under the parent", e.Name())
+		}
+	}
+}
+
+// A: the parent cgroup cannot be made. It used to start the generation in
+// the agent's own cgroup, unaccounted and uncapped. The flat start (flag
+// off) keeps its best-effort plain start.
+func TestAGenerationParentThatCannotBeMadeIsRefused(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	if err := os.RemoveAll(parent); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, parent, "a file where the parent goes") // MkdirAll: ENOTDIR
+	refusedChild(t, m, host, GenChild(1), TierDefault, ErrLimitNotApplied)
+	if fi, err := os.Stat(parent); err != nil || fi.IsDir() {
+		t.Fatalf("the refused start replaced the parent: %v", err)
+	}
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	if cmd, err := m.Start(host, TierDefault, buildTrue); err != nil || cmd == nil || len(*calls) != 1 {
+		t.Fatalf("flag-off Start = %v, %v after %d starts: want today's plain start", cmd, err, len(*calls))
+	}
+}
+
+// B: a parent with live generations is left as it is, but only when it
+// delegates memory to its children. Without memory in its subtree_control
+// (absent, unreadable, or listing other controllers) a new g<n> under it
+// would get no memory.max at all.
+func TestALiveParentThatDoesNotDelegateMemoryIsRefused(t *testing.T) {
+	const host = "h.example.com"
+	for name, subtree := range map[string]*string{
+		"absent":         nil,
+		"without memory": ptr("cpu pids\n"),
+		"empty":          ptr(""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, parent := genManager(t, host)
+			writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 1\nfrozen 0\n")
+			if subtree != nil {
+				writeFixture(t, filepath.Join(parent, "cgroup.subtree_control"), *subtree)
+			}
+			refusedChild(t, m, host, GenChild(2), TierDefault, ErrLimitNotApplied)
+			noGenerationChild(t, parent)
+		})
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		m, parent := genManager(t, host)
+		writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 1\nfrozen 0\n")
+		if err := os.Mkdir(filepath.Join(parent, "cgroup.subtree_control"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		refusedChild(t, m, host, GenChild(2), TierDefault, ErrLimitNotApplied)
+		noChildBut(t, parent, "cgroup.subtree_control")
+	})
+	// Both spellings delegate: the kernel reads back "memory", and this
+	// package's own write (and its fixtures) store "+memory".
+	for _, subtree := range []string{"cpu memory io pids\n", "+cpu +memory +io +pids"} {
+		m, parent := genManager(t, host)
+		writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 1\nfrozen 0\n")
+		writeFixture(t, filepath.Join(parent, "cgroup.subtree_control"), subtree)
+		calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+		if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); err != nil || len(*calls) != 1 {
+			t.Fatalf("subtree_control %q: StartChild = %v after %d starts, want one start", subtree, err, len(*calls))
+		}
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+// C: the controllers cannot be delegated on a cold start. A parent with no
+// memory controller to hand on, or a subtree_control write that fails, is
+// ErrLimitNotApplied; a write the kernel answers EBUSY is the populated
+// parent race (a process landed in the parent after the cgroup.procs
+// check), so it is ErrLegacyParentPopulated. Nothing else is written: no
+// parent limit, no child.
+func TestAParentWhoseControllersCannotBeDelegatedIsRefused(t *testing.T) {
+	const host = "h.example.com"
+	t.Run("no memory controller", func(t *testing.T) {
+		m, parent := genManager(t, host)
+		writeFixture(t, filepath.Join(parent, "cgroup.controllers"), "cpu pids\n")
+		refusedChild(t, m, host, GenChild(1), TierDefault, ErrLimitNotApplied)
+		noGenerationChild(t, parent)
+		if _, err := os.Stat(filepath.Join(parent, "memory.max")); !os.IsNotExist(err) {
+			t.Errorf("the refused start wrote the parent's limit: %v", err)
+		}
+	})
+	for name, tc := range map[string]struct {
+		write error
+		want  error
+	}{
+		"the write is refused":           {syscall.EACCES, ErrLimitNotApplied},
+		"a process landed in the parent": {syscall.EBUSY, ErrLegacyParentPopulated},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, parent := genManager(t, host)
+			orig := writeSubtreeControl
+			writeSubtreeControl = func(path string, _ []byte) error {
+				return &os.PathError{Op: "write", Path: path, Err: tc.write}
+			}
+			t.Cleanup(func() { writeSubtreeControl = orig })
+			err := refusedChild(t, m, host, GenChild(1), TierDefault, tc.want)
+			noGenerationChild(t, parent)
+			if tc.want == ErrLegacyParentPopulated && errors.Is(err, ErrLimitNotApplied) {
+				t.Error("the EBUSY race reads as a limit failure")
+			}
+			if _, err := os.Stat(filepath.Join(parent, "memory.max")); !os.IsNotExist(err) {
+				t.Errorf("the refused start wrote the parent's limit: %v", err)
+			}
+		})
+	}
+}
+
+// D: the parent's backstop cannot be written. A role child (the legacy
+// sidecar, the seed) has no limit of its own, so without the parent's it
+// would have none at all.
+func TestAParentWhoseLimitCannotBeWrittenIsRefused(t *testing.T) {
+	const host = "h.example.com"
+	for _, file := range []string{"memory.max", "memory.oom.group"} {
+		for _, child := range []string{GenChild(1), RoleChild("sidecar")} {
+			m, parent := genManager(t, host)
+			if err := os.Mkdir(filepath.Join(parent, file), 0o755); err != nil { // WriteFile: EISDIR
+				t.Fatal(err)
+			}
+			own := Limit{}
+			if child == GenChild(1) {
+				own = TierDefault
+			}
+			refusedChild(t, m, host, child, own, ErrLimitNotApplied)
+			noChildBut(t, parent, file)
+		}
+	}
+}
+
+// E: the generation's own child cgroup cannot be made. It used to start in
+// the agent's cgroup, unaccounted and uncapped.
+func TestAGenerationChildThatCannotBeMadeIsRefused(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	writeFixture(t, filepath.Join(parent, "g1"), "a file where g1 goes") // MkdirAll: ENOTDIR
+	refusedChild(t, m, host, GenChild(1), TierDefault, ErrLimitNotApplied)
+	noGenerationChild(t, parent)
+}
+
+// F: one of the generation's four limit writes fails. All four are the
+// child's limits (spec §7.3), so any failure refuses the start, and the
+// process never lands in the child (no cgroup.procs write). The flat start
+// keeps logging and spawning (TestStartLimitWriteFailureStillSpawns).
+func TestAGenerationWhoseLimitsCannotBeWrittenIsRefused(t *testing.T) {
+	const host = "h.example.com"
+	for _, file := range []string{"memory.max", "memory.high", "memory.swap.max", "memory.oom.group"} {
+		t.Run(file, func(t *testing.T) {
+			m, parent := genManager(t, host)
+			g1 := filepath.Join(parent, "g1")
+			if err := os.MkdirAll(filepath.Join(g1, file), 0o755); err != nil { // WriteFile: EISDIR
+				t.Fatal(err)
+			}
+			refusedChild(t, m, host, GenChild(1), TierDefault, ErrLimitNotApplied)
+			if _, err := os.Stat(filepath.Join(g1, "cgroup.procs")); !os.IsNotExist(err) {
+				t.Errorf("a process was placed in the refused child: %v", err)
+			}
+			noChildBut(t, parent, "g1")
+		})
+	}
+	// applyLimit reports the first failure; with every write landing it
+	// answers nil.
+	m, parent := genManager(t, host)
+	dir := filepath.Join(parent, "g9")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []bool{false, true} {
+		if err := m.applyLimit(host, dir, TierDefault, required); err != nil {
+			t.Fatalf("applyLimit(required %v) with every write landing = %v", required, err)
+		}
+		if err := m.applyLimit(host, dir, Limit{}, required); err != nil {
+			t.Fatalf("applyLimit(required %v) with no limit = %v", required, err)
+		}
+	}
+}
+
+// Fix round 1, finding 7: a generation whose memory.max cannot be written
+// is refused, so the journal must not say it "runs uncapped". The required
+// path logs one refusal line naming the file; the flat start's lines are
+// unchanged.
+func TestARefusedGenerationsLimitFailureLogsTheRefusalOnly(t *testing.T) {
+	const host = "h.example.com"
+	m, parent, lines := legacyParent(t, host, "")
+	if err := os.MkdirAll(filepath.Join(parent, "g1", "memory.max"), 0o755); err != nil { // WriteFile: EISDIR
+		t.Fatal(err)
+	}
+	refusedChild(t, m, host, GenChild(1), TierDefault, ErrLimitNotApplied)
+	var refusals int
+	for _, l := range *lines {
+		if strings.Contains(l, "uncapped") || strings.Contains(l, ": memory.max=") { // the parent's own "parent memory.max=" line is true
+			t.Errorf("a refused generation logged %q", l)
+		}
+		if strings.Contains(l, "g1: memory.max:") && strings.Contains(l, "generation start refused") {
+			refusals++
+		}
+	}
+	if refusals != 1 {
+		t.Errorf("log lines = %q, want one refusal naming g1's memory.max", *lines)
+	}
+	// The flat start keeps its line.
+	*lines = nil
+	flat := m.hostDir("flat.example.com")
+	if err := os.MkdirAll(filepath.Join(flat, "memory.max"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeStart(t, func(*exec.Cmd) error { return nil })
+	if _, err := m.Start("flat.example.com", TierDefault, buildTrue); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(*lines, func(l string) bool {
+		return strings.Contains(l, "memory.max:") && strings.Contains(l, "child runs uncapped")
+	}) {
+		t.Errorf("flat log lines = %q, want the unchanged \"child runs uncapped\" line", *lines)
+	}
+}
+
+// G: with the clone3 CLONE_INTO_CGROUP placement unavailable, a generation
+// could only be started and then moved by PID: running, for that window,
+// in the agent's cgroup with no limit, and for good if the move fails.
+// A latched fallback refuses before the child is created or build() runs
+// (ensureParent has already run). The flat start keeps the PID-move
+// fallback.
+func TestAGenerationIsNeverStartedThenMovedWhenTheFallbackIsLatched(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	m.fallback.Store(true)
+	for _, child := range []string{GenChild(1), RoleChild("seed")} {
+		own := Limit{}
+		if child == GenChild(1) {
+			own = TierDefault
+		}
+		refusedChild(t, m, host, child, own, ErrLimitNotApplied)
+		noGenerationChild(t, parent)
+	}
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	if cmd, err := m.Start("flat.example.com", TierDefault, buildTrue); err != nil || cmd == nil || len(*calls) != 1 {
+		t.Fatalf("flag-off Start with the latch = %v, %v after %d starts: want the PID-move start", cmd, err, len(*calls))
+	}
+	if _, err := os.Stat(filepath.Join(m.hostDir("flat.example.com"), "cgroup.procs")); err != nil {
+		t.Fatalf("flag-off Start did not move the PID: %v", err)
+	}
+}
+
+// G: the child cgroup cannot be opened for the clone. A flat start would
+// fall back to start-and-move for this spawn; a generation start refuses
+// before it builds the command, and drops the child it made.
+func TestAGenerationWhoseCgroupCannotBeOpenedIsRefused(t *testing.T) {
+	if !intoCgroupSupported {
+		t.Skip("no clone3 placement on this platform; every generation start refuses")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a mode-0 directory")
+	}
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	seed := filepath.Join(parent, RoleChild("seed"))
+	if err := os.Mkdir(seed, 0o000); err != nil { // open: EACCES
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(seed, 0o755) })
+	refusedChild(t, m, host, RoleChild("seed"), Limit{}, ErrLimitNotApplied)
+	noGenerationChild(t, parent)
 }

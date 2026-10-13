@@ -804,11 +804,13 @@ func (m *Manager) retryBuild(k appKey, build, host string) {
 // and that restriction's epoch and book as the box last reported them
 // (plan review findings 5 and 13; final review round 1, finding 3). The
 // book clears build's record for host, when one holds it, and host's
-// hold-ran marker, when the marker names build, and only while the
-// restriction's epoch is still epoch and the grant names this box's book
-// (RetryHostAt): a grant from before a later failure of the same build, one
-// replayed after it was spent, or one for another book's restriction at the
-// same epoch, clears nothing. True means either was cleared.
+// hold-ran marker, when the marker names build, and only while the app's
+// restriction generation is still epoch, the book owes no save, and the
+// grant names this box's book (RetryHostAt; the crash-epoch hard limit in
+// FailureBook's doc): a grant from before any later change of the app's
+// restrictions, one replayed after it was spent, or one for another book's
+// restriction at the same value, clears nothing. True means either was
+// cleared.
 //
 // When the record was cleared and host's slot wants build, its next attempt
 // is a canary. The book entry is cleared and the host's retry flag bound in
@@ -851,10 +853,13 @@ func (m *Manager) RetryHost(host, build, book string, epoch uint64) bool {
 		s.q.wantBuild(host, activator.CauseRetry, build, m.d.Now())
 	}
 	s.mu.Unlock()
-	if err != nil {
+	if err != nil && (cleared || unmarked) {
 		m.d.Logf("rollout: retry %s on %s: %v (cleared in memory)", build, host, err)
-	}
-	if !cleared && !unmarked && cur != epoch {
+	} else if err != nil {
+		// The book owed a save and it failed again: nothing is cleared until
+		// one lands (the crash-epoch hard limit, rule 2).
+		m.d.Logf("rollout: retry %s on %s: the failure book cannot be saved (%v), so nothing was cleared", build, host, err)
+	} else if !cleared && !unmarked && cur != epoch {
 		m.d.Logf("rollout: retry %s on %s: the grant is for epoch %d, the restriction's is %d, so nothing was cleared", build, host, epoch, cur)
 	} else if !cleared && !unmarked && book != m.d.Book.ID() {
 		m.d.Logf("rollout: retry %s on %s: the grant is for book %q, not this box's, so nothing was cleared", build, host, book)
@@ -1096,9 +1101,25 @@ func (m *Manager) dropUnownedWakes() {
 // installed (Manager.planned): the wake was planned before the install moved
 // off it, and its exec may yet boot it. The installed callback runs under the
 // book's lock and reads only this map, built first.
+//
+// The pass also retries a save the book owes (the crash-epoch hard limit,
+// rule 6; SaveIfDirty): while one is owed status publishes no generation
+// and no retry grant clears anything, so a box whose disk recovered must
+// not wait for another change, pointer or grant to save. Prune retries it
+// when it runs; a pass with no routes still calls SaveIfDirty, and so does
+// one whose Prune landed, for a save owed since.
 func (m *Manager) prune(routes []registry.Route) {
+	if err := m.pruneBook(routes); err != nil {
+		m.d.Logf("rollout: prune failure records: %v", err)
+	} else if err := m.d.Book.SaveIfDirty(); err != nil {
+		m.d.Logf("rollout: save the failure book: %v", err)
+	}
+}
+
+// pruneBook is prune's Prune call, nil when there are no routes to judge by.
+func (m *Manager) pruneBook(routes []registry.Route) error {
 	if len(routes) == 0 {
-		return
+		return nil
 	}
 	installed := map[[3]string]bool{}
 	for _, rt := range routes {
@@ -1111,9 +1132,7 @@ func (m *Manager) prune(routes []registry.Route) {
 		installed[[3]string{w.acct, w.app, w.build}] = true
 	}
 	m.mu.Unlock()
-	if err := m.d.Book.Prune(func(acct, app, build string) bool { return installed[[3]string{acct, app, build}] }); err != nil {
-		m.d.Logf("rollout: prune failure records: %v", err)
-	}
+	return m.d.Book.Prune(func(acct, app, build string) bool { return installed[[3]string{acct, app, build}] })
 }
 
 // liftClearedHalts reopens every halted adoption cohort whose failure record

@@ -182,7 +182,7 @@ const (
 // verdictOf types an attempt-gate error. An error that is not the gate's
 // (a failure of the build) is gateProceed: the gate did not refuse.
 //
-// Besides the gate's own refusals, six kinds of refusal that stop a spawn
+// Besides the gate's own refusals, eight kinds of refusal that stop a spawn
 // before anything of the build runs are NoOwnership, so the one classifier
 // reads them as abandonment, never as a failed build:
 //   - plan 2's strict-host gate on placed spawns (index P2-8):
@@ -200,6 +200,12 @@ const (
 //     into took cgroup.kill and could not be made fresh
 //     (cgroup.ErrKilledCgroupKept, amadan #272, Task 19): it refuses before
 //     it builds the command, so nothing ran, and the condition is the box's;
+//   - the cgroup manager refusing a generation start because a limit it
+//     would run under could not be applied, or it could only be started
+//     outside its cgroup and moved after (cgroup.ErrLimitNotApplied, zdd
+//     readiness round 2 Task 7): it refuses before it builds the command
+//     (or, for a failed clone3 placement, the kernel refused the clone),
+//     so nothing ran, and the condition is the box's;
 //   - root refusing the nested staged executable (instancectl.ErrStagedExe,
 //     Task 9): it validates before it mounts or starts anything;
 //   - a build state that could not be written before the exec
@@ -231,7 +237,7 @@ func verdictOf(err error) gateVerdict {
 		errors.Is(err, hostbox.ErrChanged), errors.Is(err, errClaimsAdmission),
 		errors.Is(err, ErrStrictRequired), errors.Is(err, ErrStrictGroupInUse), errors.Is(err, ErrStrictCleanupPending),
 		errors.Is(err, ErrClaimIsolationUnavailable), errors.Is(err, cgroup.ErrLegacyParentPopulated),
-		errors.Is(err, cgroup.ErrKilledCgroupKept),
+		errors.Is(err, cgroup.ErrKilledCgroupKept), errors.Is(err, cgroup.ErrLimitNotApplied),
 		errors.Is(err, errUnitNoGens), errors.Is(err, errSwapNoGens), errors.Is(err, instancectl.ErrStagedExe),
 		errors.Is(err, errBuildStateUnwritten):
 		return gateNoOwnership

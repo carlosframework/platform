@@ -566,36 +566,47 @@ func TestTheExecGateIsAskedAtEachCgroupStart(t *testing.T) {
 		}
 		b.prepGone(t, b.gens()[0])
 	})
-	t.Run("overlap successor, superseded between a failed start and its retry", func(t *testing.T) {
+	t.Run("overlap successor, a failed clone3 start is not retried by PID move", func(t *testing.T) {
 		f := newSwapFixture(t)
 		b := newLaunchBackend(t, "flat", f.b)
 		b.eb.GenContainment = true
 		// The temp-dir subtree is no cgroupfs: the clone3-into-cgroup start
-		// fails, and the manager retries with the PID move.
-		gatedCgroups(t, b.eb, b.rt.Host, nil)
+		// fails (EBADF). A generation is never started and then moved by
+		// PID (readiness round 2 Task 7), so there is no retry and no second
+		// gate: the start is refused as the box's condition.
+		parent := gatedCgroups(t, b.eb, b.rt.Host, nil)
 		var asked atomic.Int32
-		b.eb.launchHook = func(string) {
-			if asked.Add(1) == 2 {
-				f.rev.Add(1)
-			}
-		}
+		b.eb.launchHook = func(string) { asked.Add(1) }
 		f.a.backend = b
 		mark := filepath.Join(t.TempDir(), "v2.ran")
 		id := markerScript(t, t.TempDir(), "v2", mark)
 		at := f.attempt(ModeOverlap)
 		at.StagedPath, at.Digest = id.StagedPath, id.Digest
 		res := f.a.Swap(context.Background(), at, f.newest)
-		if n := asked.Load(); n != 2 {
-			t.Fatalf("the gate was asked %d times, want twice: the clone3 start and its retry", n)
+		if n := asked.Load(); n != 1 {
+			t.Fatalf("the gate was asked %d times, want once: the clone3 start, and no retry", n)
 		}
-		if res.Outcome != SwapAbandoned || !strings.Contains(res.Reason, errSwapSuperseded.Error()) || res.Executed {
-			t.Fatalf("Swap = %+v, want abandoned (superseded), nothing executed", res)
+		if res.Outcome != SwapAbandoned || !strings.Contains(res.Reason, cgroup.ErrLimitNotApplied.Error()) || res.Executed {
+			t.Fatalf("Swap = %+v, want abandoned (limits not applied), nothing executed", res)
 		}
 		time.Sleep(100 * time.Millisecond)
 		if b.launched(t, id, mark) {
-			t.Fatal("the successor was launched by the retry after its attempt was superseded")
+			t.Fatal("the successor was launched after its clone3 placement failed")
 		}
-		b.prepGone(t, b.gens()[0])
+		gens := b.gens()
+		b.prepGone(t, gens[0])
+		// No PID move. In this fixture the child's limit files are ordinary
+		// files, so the refusal's rmdir leaves the child in place: it must
+		// still be there with its memory.max written (else the check below
+		// proves nothing), and with no cgroup.procs at all, which is the
+		// file a start-and-move writes the PID into.
+		child := filepath.Join(parent, cgroup.GenChild(gens[0]))
+		if _, err := os.Stat(filepath.Join(child, "memory.max")); err != nil {
+			t.Fatalf("generation %d's child cgroup has no limit written (%v): the start never reached its placement", gens[0], err)
+		}
+		if got, err := os.ReadFile(filepath.Join(child, "cgroup.procs")); !os.IsNotExist(err) {
+			t.Fatalf("generation %d's child cgroup has a cgroup.procs (%q, %v): a PID move wrote it", gens[0], got, err)
+		}
 	})
 }
 

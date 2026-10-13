@@ -1,6 +1,7 @@
 package release
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -150,15 +151,15 @@ func tamperHostRetry(t *testing.T, wire string, edit func(map[string]any)) strin
 	return string(out)
 }
 
-func TestRestartScopeSignedOnlyOnARetry(t *testing.T) {
-	if err := ValidRestartScope(RestartScope{Kind: RestartScopeRetry, Value: "a.example.com", Signed: `{"payload":"x","sig":"y"}`}); err != nil {
-		t.Fatalf("a signed retry = %v", err)
-	}
+// The restart-scope log takes no signature at all now (grants ride
+// host-retry.json, TestValidRestartScopeRefusesARetryAndASignature), and
+// the field stays additive for the legacy entries a box still reads.
+func TestRestartScopeSignedIsAdditive(t *testing.T) {
 	if err := ValidRestartScope(RestartScope{Kind: RestartScopeHost, Value: "a.example.com", Signed: "x"}); err == nil {
 		t.Fatal("a host restart carrying a signature was valid")
 	}
-	if err := ValidRestartScope(RestartScope{Kind: RestartScopeRetry, Value: "a.example.com", Signed: strings.Repeat("x", MaxRootEnvelopeBytes+1)}); err == nil {
-		t.Fatal("an oversized signature was valid")
+	if _, err := AppendHostRetry(context.Background(), NewDirStore(t.TempDir()), "bab", "blog", "a.example.com", strings.Repeat("x", MaxRootEnvelopeBytes+1)); err == nil {
+		t.Fatal("an oversized signature was appended")
 	}
 	// The field is additive: an older entry has none, and an older reader's
 	// lax parse steps over it.

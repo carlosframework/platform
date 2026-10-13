@@ -2,6 +2,8 @@ package activator
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
@@ -59,6 +61,37 @@ func (b *SplitBackend) identityFor(rt registry.Route) identityBackend {
 		return nil
 	}
 	return identityFor(b.pick(rt), rt)
+}
+
+// buildIdentifier names build's staged executable of rt's app on this box,
+// hashed now: VersionPath(OptDir, RouteAccount(rt), build, rt.App) and its
+// sha256, refused for an invalid version or an unreadable file. A legacy
+// sidecar whose live link names a build the declined gate refuses runs its
+// instance's own build through it instead (Service.startSidecar).
+type buildIdentifier interface {
+	BuildIdentity(rt registry.Route, build string) (release.StagedIdentity, error)
+}
+
+var (
+	_ buildIdentifier = (*ExecBackend)(nil)
+	_ buildIdentifier = (*SplitBackend)(nil)
+)
+
+// errUnitNoBuildIdentity refuses BuildIdentity for a unit row: systemd
+// execs its live link itself, so no staged file can be named for it.
+var errUnitNoBuildIdentity = errors.New("activator: a unit-backed row runs its live link, so no staged build can be named for it")
+
+// BuildIdentity forwards to the exec half for exec rows. A unit row, or an
+// exec half that cannot name a build, refuses.
+func (b *SplitBackend) BuildIdentity(rt registry.Route, build string) (release.StagedIdentity, error) {
+	if rt.Backing == registry.BackingUnit {
+		return release.StagedIdentity{}, errUnitNoBuildIdentity
+	}
+	bi, ok := b.Exec.(buildIdentifier)
+	if !ok {
+		return release.StagedIdentity{}, fmt.Errorf("%s: the exec backend cannot name a staged build", rt.Host)
+	}
+	return bi.BuildIdentity(rt, build)
 }
 
 // stagedExeOf is id as root's control channel names an executable.

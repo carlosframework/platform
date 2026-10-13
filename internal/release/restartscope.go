@@ -80,6 +80,12 @@ const (
 	// restart, a retry lifts a restriction, so the file header's narrowing
 	// argument does not cover it: it acts only on a root-signed grant in
 	// Signed (HostRetryGrant, spec §11), and a box drops one without.
+	//
+	// It is the kind of every entry in the host-retry log (AppendHostRetry,
+	// hostretrylog.go), and no longer written into this one
+	// (ValidRestartScope): a console built before Signed strips it from every
+	// entry when it re-marshals this log. A box still verifies and applies a
+	// signed retry an earlier console left here, with the same checks.
 	RestartScopeRetry = "retry"
 )
 
@@ -113,9 +119,11 @@ type RestartScope struct {
 	// Signed is a retry's root-signed grant (HostRetryGrant, spec §11): a
 	// box clears a hold only on a grant that verifies against this entry's
 	// account, app and host, so a box that can write this log cannot forge
-	// a retry (Astra impl-6 finding 5). Only a retry may carry it. It is
-	// additive: an older box's lax parse steps over it, and an older
-	// console's unsigned retry is dropped by every box that checks.
+	// a retry (Astra impl-6 finding 5). Only a retry carries it, and only in
+	// the host-retry log is one written now (AppendHostRetry); a legacy
+	// entry in the restart-scope log may still carry one. It is additive:
+	// an older box's lax parse steps over it, and an unsigned retry is
+	// dropped by every box that checks.
 	Signed string `json:"signed,omitempty"`
 }
 
@@ -168,23 +176,35 @@ func (sc RestartScope) Selects(rt registry.Route) (selected, understood bool) {
 // could act on. It is the last gate before the bucket, not the first: the
 // door that took the value from a person has already checked its shape and
 // answered a typo with what exists.
+//
+// A retry, and any signature, is refused: retries ride the host-retry log
+// (AppendHostRetry), where no console older than it can strip a grant's
+// signature by re-marshalling the log.
 func ValidRestartScope(sc RestartScope) error {
 	switch sc.Kind {
-	case RestartScopeHost, RestartScopeEnvironment, RestartScopeRetry:
+	case RestartScopeHost, RestartScopeEnvironment:
+	case RestartScopeRetry:
+		return fmt.Errorf("restart scope: a retry is written to the host-retry log, not this one")
 	default:
 		return fmt.Errorf("restart scope: unknown kind %q", sc.Kind)
 	}
-	if sc.Value == "" {
-		return fmt.Errorf("restart scope: %s has no value", sc.Kind)
+	if err := validScopeValue(sc.Kind, sc.Value); err != nil {
+		return err
 	}
-	if len(sc.Value) > 253 || strings.ContainsAny(sc.Value, "\x00\n\r") {
-		return fmt.Errorf("restart scope: %s value is not usable", sc.Kind)
-	}
-	if sc.Signed != "" && sc.Kind != RestartScopeRetry {
+	if sc.Signed != "" {
 		return fmt.Errorf("restart scope: %s carries a signature, which only a retry may", sc.Kind)
 	}
-	if len(sc.Signed) > MaxRootEnvelopeBytes {
-		return fmt.Errorf("restart scope: %s signature is too large", sc.Kind)
+	return nil
+}
+
+// validScopeValue is the shape check every entry's Value passes: present,
+// at most a hostname's length, and no NUL or line break.
+func validScopeValue(kind, value string) error {
+	if value == "" {
+		return fmt.Errorf("restart scope: %s has no value", kind)
+	}
+	if len(value) > 253 || strings.ContainsAny(value, "\x00\n\r") {
+		return fmt.Errorf("restart scope: %s value is not usable", kind)
 	}
 	return nil
 }
@@ -289,7 +309,16 @@ func claimRawAppendRestartScope(ctx context.Context, s Store, acct, app string, 
 	if err := ValidRestartScope(scope); err != nil {
 		return RestartRequest{}, err
 	}
-	key := RestartScopeKey(acct, app)
+	return claimRawAppendRequestLog(ctx, s, RestartScopeKey(acct, app), scope, "restart")
+}
+
+// claimRawAppendRequestLog is the CAS append both request logs share (the
+// restart-scope log and the host-retry log): a fresh random id, the log
+// re-read and appended to on a conflict, at most restartScopeKeep entries
+// kept, and a log this binary cannot parse refused rather than
+// overwritten. verb names the request in the conflict error. The caller
+// has validated the account, the app and the scope.
+func claimRawAppendRequestLog(ctx context.Context, s Store, key string, scope RestartScope, verb string) (RestartRequest, error) {
 	id := make([]byte, 16)
 	if _, err := io.ReadFull(rand.Reader, id); err != nil {
 		return RestartRequest{}, err
@@ -333,7 +362,7 @@ func claimRawAppendRestartScope(ctx context.Context, s Store, acct, app string, 
 		}
 		return req, nil
 	}
-	return RestartRequest{}, fmt.Errorf("restart: %s is being written by someone else — nothing was requested; try again: %w", key, lastErr)
+	return RestartRequest{}, fmt.Errorf("%s: %s is being written by someone else — nothing was requested; try again: %w", verb, key, lastErr)
 }
 func AppendRestartScope(ctx context.Context, s Store, acct, app string, scope RestartScope) (claimResult0 RestartRequest, claimResult1 error) {
 	claimResult1 = WithAppMutation(ctx, s, acct, app, "release.AppendRestartScope", func(claimContext context.Context) error {

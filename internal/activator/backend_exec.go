@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -30,6 +31,7 @@ import (
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/safefile"
 	"github.com/carlosframework/platform/internal/schedule"
 	"github.com/carlosframework/platform/internal/unixdial"
 )
@@ -45,6 +47,17 @@ var spawnHealthTimeout = 30 * time.Second
 // the lease for its own TTL to expire rather than release it over a write
 // that might still be happening.
 var ErrSeedUnproven = errors.New("activator: seed unproven; processes remain")
+
+// seedUnprovenSuffix names a flat seed's unproven-cleanup obligation, kept
+// beside the database (<db>.seed-unproven): a seed failed, its processes
+// were not proven gone, and so its database was kept. While the file is
+// there no wake treats the database as warm (Restore). It does not end in
+// ".db", so the box-wide litestream glob never picks it up.
+const seedUnprovenSuffix = ".seed-unproven"
+
+// writeSeedObligationFile is the obligation's durable write: a var so a
+// test can make it fail (a full disk).
+var writeSeedObligationFile = safefile.WriteFile
 
 // quarantineSuffix names where a restore that failed its integrity check is
 // parked. It deliberately does NOT end in ".db": the box-wide litestream
@@ -204,9 +217,11 @@ type ExecBackend struct {
 	// Service.SetLiveExecGate, before Start), so the plan-time refusal is
 	// repeated at the real launch with the build actually being started
 	// (Astra R1 #6, the R2/R3 declined residuals). It is asked by a flat
-	// instance's live-link spawn (which then execs the staged path it
-	// resolved, not the link), a nested instance's live-link start, and a
-	// worker's spawn from the live link. Nil, on every other box: each of
+	// instance's or sidecar's live-link spawn (which then execs the staged
+	// path it resolved, not the link), a nested instance's or sidecar's
+	// live-link start and a seed from the live link (each pins the link
+	// first, declinedLivePin, and runs the file it pinned), and a worker's
+	// spawn from the live link. Nil, on every other box: each of
 	// those spawns is exactly as it was. It reads only memory, the row it
 	// is handed and the live link, and writes nothing: the activator asks
 	// it under its own lock too (convergeWorkerLocked).
@@ -245,6 +260,15 @@ type ExecBackend struct {
 	// failed health wait). Nil: KillGen. Tests replace this seam, never the
 	// Cgroups field.
 	killGen func(ctx context.Context, rt registry.Route, n uint64) error
+	// cgroupKill is seedDescendantsGone's kill and proof: child "" is the
+	// host cgroup (KillHost), any other name one of its children. Nil: the
+	// cgroup manager's own. Tests replace this seam, never the Cgroups
+	// field.
+	cgroupKill func(ctx context.Context, rt registry.Route, child string) error
+	// openHostCleanup is EmptyHost's open of the host cgroup. Nil:
+	// Cgroups.OpenCleanup. Tests replace this seam, never the Cgroups
+	// field.
+	openHostCleanup func(host string) (*cgroup.Cleanup, error)
 	// strictPreflight is NextSpawnStrict's seam for PrepareStrict's runtime
 	// preflight. Nil: Cgroups.StrictPreflight, the very function
 	// PrepareStrict runs, so S2 and the spawn cannot disagree.
@@ -710,6 +734,12 @@ func (l *execLease) Err() error { return l.held.Err() }
 
 func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	host, dbPath := rt.Host, b.pathsFor(rt).dbPath
+	// A failed seed whose processes were not proven gone left its database
+	// and an obligation (Task 8): it is answered before the database can
+	// count as a warm cache.
+	if err := b.settleSeedObligation(ctx, rt, dbPath); err != nil {
+		return false, err
+	}
 	if _, err := os.Stat(dbPath); err == nil {
 		return false, nil // warm cache — see doWake
 	} else if !os.IsNotExist(err) {
@@ -871,20 +901,31 @@ func seedArgv(rt registry.Route, dbPath string) ([]string, error) {
 	return append(seedArgs, "--db", dbPath), nil
 }
 
-// removeSeedDB deletes a failed seed's own half-built database and its
-// WAL/SHM siblings: the cleanup both spawn paths run when, and only when,
-// seedOwnsDB says the database is the seed's own work (seedCreatedTheDB).
-// Shared so the two paths cannot drift on which files "the database" means.
-func removeSeedDB(dbPath string) {
+// removeSeedDB deletes a seed's own half-built database and its WAL/SHM
+// siblings, proven out of reach of its processes: the cleanup both spawn
+// paths and the next wake's discharge run when, and only when, the
+// database is the seed's own work (seedCreatedTheDB). Shared so the three
+// cannot drift on which files "the database" means. A file already gone
+// is fine; any other failure is returned, and the directory is synced so
+// the removals are durable before the caller removes the obligation.
+func removeSeedDB(dbPath string) error {
 	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
-		_ = os.Remove(p)
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove the seed's %s: %w", p, err)
+		}
 	}
+	if err := syncDir(filepath.Dir(dbPath)); err != nil {
+		return fmt.Errorf("sync %s after removing the seed's database: %w", filepath.Dir(dbPath), err)
+	}
+	return nil
 }
 
 // seedChild is Seed's flat body. exe is the file the seed execs: the live
 // link (Seed), which is materialized first if it is missing, or a staged
 // path SeedExe verified, which is exec'd by path whatever the link names.
-// tier is that file's own; zero is the live tier (b.tier).
+// With LiveExecGate set the live link is pinned instead (declinedLivePin)
+// and the file it named is exec'd. tier is that file's own; zero is the
+// live tier (b.tier).
 func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route, exe string, tier cgroup.Limit) error {
 	host := rt.Host
 	paths := b.pathsFor(rt)
@@ -896,7 +937,17 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route, exe stri
 		return nil // defensive: doWake only calls us for a non-empty seed
 	}
 	if exe == b.liveLink(host) {
-		if err := b.ensureLiveLink(ctx, host); err != nil {
+		if b.LiveExecGate != nil {
+			// A declined box seeds the build its gate passed, by path, at
+			// that build's tier (declinedLivePin), never the link. Before the
+			// database stat below: a refusal runs nothing and so can never
+			// count as a failed seed whose database is removed.
+			id, err := b.declinedLivePin(ctx, rt)
+			if err != nil {
+				return err
+			}
+			exe, tier = id.StagedPath, b.GenTier(rt, id.Version)
+		} else if err := b.ensureLiveLink(ctx, host); err != nil {
 			return err
 		}
 	}
@@ -941,6 +992,14 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route, exe stri
 	if perr != nil {
 		return perr
 	}
+	// The obligation goes on disk, durably, before the seed's first
+	// instruction (Task 8 fix round 1): from here until its processes are
+	// proven gone, nothing may treat the database as warm, whatever happens
+	// to the seed, its disk or this agent. A write that fails refuses the
+	// seed with nothing run.
+	if err := recordSeedObligation(host, dbPath, seedObligation{ownsDB: seedOwnsDB, layout: LayoutFlat}); err != nil {
+		return err
+	}
 	cmd, settle, err := b.spawnInCgroupAtTier(rt, child, false, tier, func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, exe, argv...)
 		// The control-channel vars are agent-owned in BOTH directions here too
@@ -975,44 +1034,337 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route, exe stri
 		cmd.WaitDelay = seedDrainGrace
 		return cmd
 	}, nil)
-	if err == nil {
+	spawned := err == nil
+	if spawned {
 		err = cmd.Wait()
 		settle()
-		b.Cgroups.RemoveChild(host, child) // the seed's own child only; no-op for "" (flag off)
 	}
-	if err != nil {
-		// WaitDelay reports on the SUCCESS path too: a seed that exits 0 after
-		// backgrounding something (a helper, a stray `&`) leaves the inherited
-		// stderr pipe open, and Wait then returns ErrWaitDelay INSTEAD of nil
-		// even though the process exited 0. Treating that as a failure would
-		// fail the wake AND delete the database the seed had just correctly
-		// built — leaving the host fresh again next wake, i.e. permanently
-		// un-wakeable. The exit status is the verdict; the leaked pipe is a
-		// log line.
-		if cmd != nil && errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
-			log.Printf("activator: seeded %s (it exited 0 but left a child holding its output pipe open for more than %s)", host, seedDrainGrace)
-			return nil
-		}
+	// WaitDelay reports on the SUCCESS path too: a seed that exits 0 after
+	// backgrounding something (a helper, a stray `&`) leaves the inherited
+	// stderr pipe open, and Wait then returns ErrWaitDelay INSTEAD of nil
+	// even though the process exited 0. Treating that as a failure would
+	// fail the wake AND delete the database the seed had just correctly
+	// built — leaving the host fresh again next wake, i.e. permanently
+	// un-wakeable. The exit status is the verdict; the leaked pipe is a
+	// log line.
+	exitedZero := spawned && (err == nil || (errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()))
+	var failure error
+	if !exitedZero {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("timed out after %s and was killed: %w", seedTimeout, err)
 		}
-		// Take the half-built database with the failure. Failing the wake is
-		// only half the promise: the file a crashed seed left behind would
-		// look like a warm cache to the NEXT wake — DB present, so not fresh,
-		// so no seed — and the instance would boot on it, which is the
-		// half-seeded instance this whole path exists to prevent. Only a
-		// database that wasn't there when we started is ours to remove, and
-		// under the lease nothing else can have written it.
-		if seedOwnsDB {
-			removeSeedDB(dbPath)
-		}
+		failure = fmt.Errorf("seeding %s: %w", host, err)
 		if tail := strings.TrimSpace(stderr.String()); tail != "" {
-			return fmt.Errorf("seeding %s: %w: %s", host, err, tail)
+			failure = fmt.Errorf("seeding %s: %w: %s", host, err, tail)
 		}
-		return fmt.Errorf("seeding %s: %w", host, err)
 	}
-	log.Printf("activator: seeded %s", host)
+	// What the seed left is proven gone before its database is touched
+	// (Task 8). CommandContext and Wait speak for the leader only, and a
+	// process it forked keeps writing the database, a removed one included.
+	// A failed seed's cgroup is killed and proven empty: flag on its role
+	// child, flag off carlos-exec@<host>, which holds nothing else yet (a
+	// fresh host, before the spawn, under the wake's lease). A successful
+	// seed's role child is too (flag on): a helper that outlived the seed
+	// would otherwise run on beside the instance, out of reach of any
+	// generation kill. Flag off, a successful seed's helper stays in the
+	// host cgroup, where the terminal stop's proof (stopHostProven) finds
+	// it. A spawn that failed ran nothing.
+	if spawned && (failure != nil || child != "") {
+		pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
+		perr := b.seedDescendantsGone(pctx, rt, child)
+		pcancel()
+		if perr != nil {
+			// The database is kept, as seedUnitFailed keeps it: removing it
+			// under a live writer is the hazard itself. The obligation
+			// written ahead stays, so every later wake refuses it as warm
+			// until the proof holds (Restore), and the caller leaves the
+			// lease to its TTL (ErrSeedUnproven).
+			if failure == nil {
+				failure = fmt.Errorf("seed for %s: %w: processes remain after a successful seed: %v", host, ErrSeedUnproven, perr)
+			} else {
+				failure = fmt.Errorf("%w: %w (the seed's processes remain after stopping it; its database was left in place: %v)", failure, ErrSeedUnproven, perr)
+			}
+			log.Printf("activator: %s: the seed's processes are not proven gone; its database is kept and %s refuses it as warm until they are", host, dbPath+seedUnprovenSuffix)
+			return failure
+		}
+		b.Cgroups.RemoveChild(host, child) // the seed's own child only; no-op for "" (flag off)
+	}
+	// From here the seed's processes are proven gone (or a spawn that
+	// failed ran nothing, or a flag-off success's helper is the terminal
+	// stop's to prove), so the obligation is discharged. A failure takes
+	// the half-built database with it first. Failing the wake is only half
+	// the promise: the file a crashed seed left behind would look like a
+	// warm cache to the NEXT wake (DB present, so not fresh, so no seed) and
+	// the instance would boot on it, which is the half-seeded instance this
+	// whole path exists to prevent. Only a database that wasn't there when
+	// we started is ours to remove, and under the lease, with the seed's
+	// processes proven gone above, nothing else can have written it. A
+	// discharge that fails keeps the obligation and fails the wake while
+	// nothing serves; the next wake proves and removes again. A successful
+	// flag-off seed's failed discharge first proves its processes gone, since
+	// no instance will (ErrSeedUnproven otherwise).
+	if derr := dischargeSeedObligation(dbPath, failure != nil && seedOwnsDB); derr != nil {
+		unprovedSuccess := spawned && failure == nil && child == "" // the proof above was skipped
+		if failure == nil {
+			failure = fmt.Errorf("seed for %s: %w", host, derr)
+		} else {
+			failure = fmt.Errorf("%w; and %w", failure, derr)
+		}
+		if unprovedSuccess {
+			// A successful flag-off seed has no proof of its own: its helper
+			// is left for the instance's terminal stop to prove. With the
+			// discharge failed the wake fails, so no instance will run to
+			// prove it, and releasing the lease over it would be the hazard
+			// itself (fix wave 1, item 2): the proof is tried now. Unproven,
+			// the seed is ErrSeedUnproven and the lease is left to its TTL.
+			pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
+			perr := b.seedDescendantsGone(pctx, rt, child)
+			pcancel()
+			if perr != nil {
+				log.Printf("activator: %s: the seed's obligation could not be discharged and its processes are not proven gone; %s stays", host, dbPath+seedUnprovenSuffix)
+				return fmt.Errorf("%w: %w: the seed's processes are not proven gone: %v", failure, ErrSeedUnproven, perr)
+			}
+		}
+		return failure
+	}
+	if failure == nil {
+		if err != nil {
+			log.Printf("activator: seeded %s (it exited 0 but left a child holding its output pipe open for more than %s)", host, seedDrainGrace)
+		} else {
+			log.Printf("activator: seeded %s", host)
+		}
+		return nil
+	}
+	return failure
+}
+
+// seedDescendantsGone kills what a flat seed left and proves it gone: flag
+// on, its own role child (child); flag off, carlos-exec@<host> (""), which
+// holds nothing else yet: a fresh host, before the spawn, under the wake's
+// lease. An absent cgroup is empty. A box with no delegated cgroup
+// (cgroup.ErrNoDelegation) ran the seed unaccounted, with nothing that
+// could reach a descendant, so the leader's exit is the only proof there
+// is (ledger 127): it logs and answers nil. So is a kernel with no
+// cgroup.kill (cgroup.ErrNoKill). Any other failure is returned, and the
+// caller keeps the database (ErrSeedUnproven).
+func (b *ExecBackend) seedDescendantsGone(ctx context.Context, rt registry.Route, child string) error {
+	var err error
+	switch {
+	case b.cgroupKill != nil:
+		err = b.cgroupKill(ctx, rt, child)
+	case child == "":
+		err = b.KillHost(ctx, rt)
+	default:
+		err = b.killChild(ctx, rt.Host, child)
+	}
+	if errors.Is(err, cgroup.ErrNoDelegation) {
+		log.Printf("activator: %s: the seed ran with no delegated cgroup; its leader's exit is the only proof there is", rt.Host)
+		return nil
+	}
+	if errors.Is(err, cgroup.ErrNoKill) {
+		// A kernel before 5.14 can kill nothing in a cgroup (EmptyHost's
+		// rule): read as unproven, an obligation could never be discharged
+		// on such a box and the row would stay down for good.
+		log.Printf("activator: %s: this kernel has no cgroup.kill; the seed's leader's exit is the only proof there is", rt.Host)
+		return nil
+	}
+	return err
+}
+
+// seedObligation is what <db>.seed-unproven records, written ahead of a
+// seed (Task 8 fix round 1): before the seed's first instruction runs, so
+// a seed that dies of a full disk, or an agent that dies mid-seed, cannot
+// leave a partial database with nothing to refuse it. It is removed only
+// once the seed's processes are proven gone (dischargeSeedObligation).
+//
+// ownsDB is seedCreatedTheDB at the seed's start: only then is the
+// database the obligation's to remove. layout is where the seed ran:
+// LayoutNested is root's seed unit in the host slice, not
+// carlos-exec@<host>, so its proof is that unit's (nestedSeedGone);
+// LayoutFlat is an exec child; "" is an obligation that does not say.
+type seedObligation struct {
+	ownsDB bool
+	layout Layout
+}
+
+// The obligation's body: three lines, the first a version. Anything a
+// reader does not recognise reads as the cautious answer: a database that
+// was not the seed's (kept), and the layout the row reads now.
+const (
+	seedObligationHeader = "carlos seed obligation v1"
+	seedObligationOwned  = "db=owned-by-seed"
+	seedObligationKept   = "db=there-before-seed"
+	seedObligationFlat   = "seed=flat"
+	seedObligationNested = "seed=nested"
+)
+
+func (o seedObligation) body() []byte {
+	db, seed := seedObligationKept, seedObligationFlat
+	if o.ownsDB {
+		db = seedObligationOwned
+	}
+	if o.layout == LayoutNested {
+		seed = seedObligationNested
+	}
+	return []byte(seedObligationHeader + "\n" + db + "\n" + seed + "\n")
+}
+
+// recordSeedObligation writes the obligation ahead of a seed, durably
+// (safefile: file fsync, rename, dir fsync). One that is already there is
+// an earlier seed not yet answered (Restore answers it before any seed of
+// a wake): it is never overwritten, since that could lose what it says the
+// earlier seed owned, and the seed is refused with ErrSeedUnproven. A write
+// that fails refuses the seed as an ordinary error: nothing ran.
+func recordSeedObligation(host, dbPath string, o seedObligation) error {
+	ob := dbPath + seedUnprovenSuffix
+	if _, err := os.Lstat(ob); err == nil {
+		return fmt.Errorf("%s: refusing to seed: %w: an earlier seed's obligation %s is not answered", host, ErrSeedUnproven, ob)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s: refusing to seed: read the seed obligation %s: %w", host, ob, err)
+	}
+	if err := writeSeedObligationFile(ob, o.body(), 0o600); err != nil {
+		return fmt.Errorf("%s: refusing to seed: record its obligation %s: %w", host, ob, err)
+	}
 	return nil
+}
+
+// readSeedObligation reads dbPath's obligation. present is false only on a
+// definite "not there"; any other failure to look is an error, never "no
+// obligation".
+//
+// The name sits beside the database, on ground the instance itself can
+// write, so it is opened as the env files are (openOwnEnvNoFollow): a
+// symlink or a FIFO planted there is refused in the open itself, never
+// followed or waited on. Such an entry was not written by a seed, so it
+// reads as an obligation that does not say (the zero value): it is proven
+// and removed like any other, and the database beside it is kept, which
+// neither hangs the wake nor holds the row down.
+func readSeedObligation(dbPath string) (o seedObligation, present bool, err error) {
+	f, err := openOwnEnvNoFollow(dbPath+seedUnprovenSuffix, os.O_RDONLY, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return seedObligation{}, false, nil
+	}
+	if errors.Is(err, errOwnEnvSymlink) || errors.Is(err, errOwnEnvNotRegular) {
+		return seedObligation{}, true, nil
+	}
+	if err != nil {
+		return seedObligation{}, true, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 4<<10))
+	f.Close()
+	if err != nil {
+		return seedObligation{}, true, err
+	}
+	lines := strings.Split(string(raw), "\n")
+	if len(lines) >= 3 && lines[0] == seedObligationHeader {
+		o.ownsDB = lines[1] == seedObligationOwned
+		switch lines[2] {
+		case seedObligationNested:
+			o.layout = LayoutNested
+		case seedObligationFlat:
+			o.layout = LayoutFlat
+		}
+	}
+	return o, true, nil
+}
+
+// dischargeSeedObligation runs once a seed's processes are proven gone:
+// the database files go first when removeDB (removeSeedDB, every error
+// checked and the directory synced), and only then the obligation, synced
+// too, so a crash between the two leaves the obligation, never a database
+// without it. Any failure keeps the obligation, and the next wake proves
+// and removes again.
+func dischargeSeedObligation(dbPath string, removeDB bool) error {
+	if removeDB {
+		if err := removeSeedDB(dbPath); err != nil {
+			return err
+		}
+	}
+	ob := dbPath + seedUnprovenSuffix
+	if err := os.Remove(ob); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove the seed obligation %s: %w", ob, err)
+	}
+	if err := syncDir(filepath.Dir(dbPath)); err != nil {
+		return fmt.Errorf("sync %s after removing the seed obligation: %w", filepath.Dir(dbPath), err)
+	}
+	return nil
+}
+
+// settleSeedObligation answers an earlier seed's obligation before anything
+// treats dbPath as warm. With none there it does nothing. Otherwise the
+// seed's processes are proven gone first (seedObligationProof). A proof
+// that fails refuses the wake with ErrSeedUnproven and removes nothing.
+// One that holds discharges the obligation: a database the seed owned goes
+// with it, so the wake goes on as a first boot and the seed runs again; a
+// database that was there before the seed stays, and is warm. The
+// obligation is a file, so it survives an agent restart.
+func (b *ExecBackend) settleSeedObligation(ctx context.Context, rt registry.Route, dbPath string) error {
+	host := rt.Host
+	o, present, err := readSeedObligation(dbPath)
+	if !present {
+		return nil
+	}
+	if err != nil {
+		// "Couldn't tell" is never "no obligation", and never "proven
+		// gone" either (fix wave 1, item 2): ErrSeedUnproven leaves the
+		// lease to its TTL. A nested wake runs no host proof before this,
+		// so nothing else says the seed's processes are gone.
+		return fmt.Errorf("%s: %w: read the seed obligation %s: %w", host, ErrSeedUnproven, dbPath+seedUnprovenSuffix, err)
+	}
+	if err := b.seedObligationProof(ctx, rt, o); err != nil {
+		return fmt.Errorf("%s: %w: an earlier seed's processes are not proven gone, so its database is not used: %v", host, ErrSeedUnproven, err)
+	}
+	if err := dischargeSeedObligation(dbPath, o.ownsDB); err != nil {
+		return fmt.Errorf("%s: after an earlier seed proven gone: %w", host, err)
+	}
+	if o.ownsDB {
+		log.Printf("activator: %s: the earlier seed's processes are proven gone; its database is removed and the seed runs again", host)
+	} else {
+		log.Printf("activator: %s: the earlier seed's processes are proven gone; the database that was there before it is kept", host)
+	}
+	return nil
+}
+
+// seedObligationProof proves an obligation's seed gone, by where it ran. A
+// nested seed ran as root's seed unit in the host slice: that unit is
+// stopped and its cgroup proven empty (nestedSeedGone). A flat seed ran in
+// carlos-exec@<host>, flag off in it and flag on in its role child, so the
+// host cgroup is proven, whatever CARLOS_SWAP says now: it holds the role
+// child too, so it covers the seed whichever way it ran. An obligation that
+// does not say (an unknown body) is proven by the layout the row reads now.
+//
+// Killing there is safe: this runs under the wake's lease, before anything
+// of this wake has run, and no other entry of the host is live (an unproven
+// failed wake or stray sidecar refuses the wake before the lease).
+func (b *ExecBackend) seedObligationProof(ctx context.Context, rt registry.Route, o seedObligation) error {
+	layout := o.layout
+	if layout == "" {
+		layout = b.pathsFor(rt).layout
+	}
+	if layout == LayoutNested {
+		return b.nestedSeedGone(ctx, rt)
+	}
+	pctx, cancel := context.WithTimeout(ctx, actStopTimeout)
+	defer cancel()
+	return b.seedDescendantsGone(pctx, rt, "")
+}
+
+// nestedSeedGone stops root's seed unit for rt and proves its cgroup empty
+// (waitSeedCgroupEmpty), each bounded and detached from ctx's own
+// cancellation, which may be why the seed failed. A failed stop is logged:
+// the empty cgroup is the proof.
+func (b *ExecBackend) nestedSeedGone(ctx context.Context, rt registry.Route) error {
+	if b.Control == nil {
+		return fmt.Errorf("%s: instance control channel not configured", rt.Host)
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
+	if err := b.Control.Stop(sctx, rt.Host, instancectl.RoleSeed); err != nil {
+		log.Printf("activator: %s: stop seed unit: %v", rt.Host, err)
+	}
+	cancel()
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
+	defer wcancel()
+	return b.waitSeedCgroupEmpty(wctx, rt)
 }
 
 // seedCreatedTheDB decides, from the stat taken just BEFORE a seed ran,
@@ -1075,11 +1427,24 @@ func (c *capBuffer) String() string {
 // wake recorded (SeedExe): root validates it and binds the seed unit's app
 // mount to it, so the live link need not exist and a repoint of it
 // changes nothing. A control channel that cannot name it refuses the seed.
-// tier is that build's own (ruling R-TIER); zero is the live tier.
+// With LiveExecGate set a nil exe pins the live link (declinedLivePin) and
+// seeds that file the same way. tier is that build's own (ruling R-TIER);
+// zero is the live tier.
 func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *instancectl.StagedExe, tier cgroup.Limit) error {
 	host := rt.Host
 	if err := b.nestedGate(rt); err != nil {
 		return err
+	}
+	if exe == nil && b.LiveExecGate != nil {
+		// A declined box names the build its gate passed to root, at that
+		// build's tier (declinedLivePin), as SeedExe does. Before anything
+		// is prepared and before the database stat below, so a refusal asks
+		// root for nothing and removes nothing.
+		id, err := b.declinedLivePin(ctx, rt)
+		if err != nil {
+			return err
+		}
+		exe, tier = stagedExeOf(id), b.GenTier(rt, id.Version)
 	}
 	if tier == (cgroup.Limit{}) {
 		tier = b.tier(rt)
@@ -1118,6 +1483,11 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *inst
 	// unchanged for the unit path.
 	_, statErr := os.Stat(dbPath)
 	seedOwnsDB := seedCreatedTheDB(statErr)
+	// The obligation is written ahead, as seedChild's is, before root is
+	// asked to run anything; it names the seed unit as the proof to ask.
+	if err := recordSeedObligation(host, dbPath, seedObligation{ownsDB: seedOwnsDB, layout: LayoutNested}); err != nil {
+		return err
+	}
 
 	log.Printf("activator: seeding %s: %s", host, strings.Join(argv, " "))
 	// The client already bounds a seed call at instancectl.DeadlineSeed.
@@ -1137,8 +1507,12 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *inst
 	if errors.Is(err, instancectl.ErrStagedExe) {
 		// Root refused the recorded build before it laid out or started
 		// anything (403), so no seed ran: nothing to stop, and the
-		// database is not the seed's work.
-		return fmt.Errorf("seed for %s: %w", host, err)
+		// database is not the seed's work. Its obligation is discharged.
+		cause := fmt.Errorf("seed for %s: %w", host, err)
+		if derr := dischargeSeedObligation(dbPath, false); derr != nil {
+			return fmt.Errorf("%w; and %w", cause, derr)
+		}
+		return cause
 	}
 	if err != nil {
 		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, fmt.Errorf("seed for %s: %w", host, err))
@@ -1149,12 +1523,16 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *inst
 	// A successful seed is not done until its cgroup is empty (design
 	// §6.2): the control service already waited before answering, but the
 	// activator's own proof is what lets the wake go on to Start with no
-	// seed process still holding the database.
+	// seed process still holding the database. Unproven, the obligation
+	// written ahead stays.
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
 	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
 	wcancel()
 	if emptyErr != nil {
 		return fmt.Errorf("seed for %s: %w: processes remain after a successful seed: %v", host, ErrSeedUnproven, emptyErr)
+	}
+	if derr := dischargeSeedObligation(dbPath, false); derr != nil {
+		return fmt.Errorf("seed for %s: %w", host, derr)
 	}
 	log.Printf("activator: seeded %s", host)
 	return nil
@@ -1163,31 +1541,21 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *inst
 // seedUnitFailed is seedUnit's shared failure tail: on EITHER failure
 // shape, whether Control.Seed itself errored or it answered with a
 // non-success result, the seed unit is stopped and its cgroup is proven
-// empty BEFORE any database cleanup runs, never after. Running the cleanup
-// on the bare result instead could race a seed process SIGKILL hadn't
-// actually reaped yet, exactly the class of bug Stop's own ErrStillRunning
-// discipline exists to rule out elsewhere.
-// removeSeedDB runs only when seedOwnsDB AND the wait proved the cgroup
-// empty; when it did not, nothing is removed and the returned error says
-// so, because a database is not safe to delete out from under a process
-// that might still be writing it.
+// empty (nestedSeedGone) BEFORE any database cleanup runs, never after.
+// Running the cleanup on the bare result instead could race a seed process
+// SIGKILL hadn't actually reaped yet, exactly the class of bug Stop's own
+// ErrStillRunning discipline exists to rule out elsewhere.
+// The database goes only when seedOwnsDB AND the proof held, and then the
+// obligation (dischargeSeedObligation); when the proof failed, nothing is
+// removed, the obligation stays and the returned error says so, because a
+// database is not safe to delete out from under a process that might still
+// be writing it.
 func (b *ExecBackend) seedUnitFailed(ctx context.Context, rt registry.Route, dbPath string, seedOwnsDB bool, cause error) error {
-	host := rt.Host
-	// Detached from ctx's own cancellation (it may already be why the seed
-	// failed) but still bounded, exactly like Stop's own stop call.
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
-	if err := b.Control.Stop(sctx, host, instancectl.RoleSeed); err != nil {
-		log.Printf("activator: %s: stop seed unit after failure: %v", host, err)
-	}
-	cancel()
-	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
-	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
-	wcancel()
-	if emptyErr != nil {
+	if emptyErr := b.nestedSeedGone(ctx, rt); emptyErr != nil {
 		return fmt.Errorf("%w: %w (the seed's processes remain after stopping it; its database was left in place: %v)", cause, ErrSeedUnproven, emptyErr)
 	}
-	if seedOwnsDB {
-		removeSeedDB(dbPath)
+	if derr := dischargeSeedObligation(dbPath, seedOwnsDB); derr != nil {
+		return fmt.Errorf("%w; and %w", cause, derr)
 	}
 	return cause
 }
@@ -1319,6 +1687,66 @@ func (b *ExecBackend) LiveIdentity(ctx context.Context, rt registry.Route) (rele
 		return release.StagedIdentity{}, fmt.Errorf("%s: %w", rt.Host, err)
 	}
 	return id, nil
+}
+
+// declinedLivePin is a live-link start's identity on a box with
+// LiveExecGate set (a declined box that honours failure records or hold-ran
+// markers): live/<host> materialized and resolved ONCE, hashed
+// (LiveIdentity), and the gate asked about that version. The caller runs
+// exactly that file: a flat start execs it by path, and a nested one names
+// it to root (StartExe, StartGenExe, StartSidecarExe, SeedExe), which
+// validates it and binds it in place of the link. So the build the gate
+// passed is the build that runs, and root repointing the link after this
+// read changes nothing.
+//
+// A link outside the version store names no build the gate could judge or
+// root could validate (instancectl.validateStagedExe), and is refused in
+// recordBuild's words, as the activator already refuses every exec row's
+// unversioned capture while a build state is kept (ruling
+// R-EXEC-NOVERSION). Nothing has been prepared, launched or asked of root
+// when it returns an error.
+func (b *ExecBackend) declinedLivePin(ctx context.Context, rt registry.Route) (release.StagedIdentity, error) {
+	id, err := b.LiveIdentity(ctx, rt)
+	if err != nil {
+		return release.StagedIdentity{}, err
+	}
+	if id.Version == "" {
+		log.Printf("activator: %s not started: the executable its live link names (%s) is outside the version store, so this box cannot check it against its holds; move the instance onto a promoted build", rt.Host, id.StagedPath)
+		return release.StagedIdentity{}, fmt.Errorf("%s: %w: the executable is outside the version store", rt.Host, errBuildStateUnwritten)
+	}
+	if err := b.LiveExecGate(rt, id.Version); err != nil {
+		return release.StagedIdentity{}, err
+	}
+	return id, nil
+}
+
+// BuildIdentity is buildIdentifier's answer: build's staged executable of
+// rt's app on this box, at the path root's validation expects
+// (release.VersionPath under the row's account; instancectl's
+// validateStagedExe), hashed now. It reads no link. An invalid version, an
+// app name that is not one path segment, or a copy that is not a regular
+// file it can read names nothing. Whether build may run is the caller's
+// question (the live exec gate), not this one's.
+func (b *ExecBackend) BuildIdentity(rt registry.Route, build string) (release.StagedIdentity, error) {
+	if !release.ValidVersion(build) {
+		return release.StagedIdentity{}, fmt.Errorf("%s: %q is not a build version", rt.Host, build)
+	}
+	if rt.App == "" || rt.App == "." || rt.App == ".." || filepath.Base(rt.App) != rt.App {
+		return release.StagedIdentity{}, fmt.Errorf("%s: app %q names no staged copy", rt.Host, rt.App)
+	}
+	path := release.VersionPath(b.OptDir, release.RouteAccount(rt), build, rt.App)
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return release.StagedIdentity{}, fmt.Errorf("%s: build %s: %w", rt.Host, build, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return release.StagedIdentity{}, fmt.Errorf("%s: build %s: %s is not a regular file", rt.Host, build, path)
+	}
+	sum, err := release.FileSHA256(path)
+	if err != nil {
+		return release.StagedIdentity{}, fmt.Errorf("%s: build %s: %w", rt.Host, build, err)
+	}
+	return release.StagedIdentity{Version: build, StagedPath: path, Digest: sum}, nil
 }
 
 // Start dispatches a wake by layout (design §8.1): a nested row starts as a
@@ -1856,7 +2284,9 @@ func (b *ExecBackend) normalizeSocketMode(rt registry.Route, sock string, proc P
 // 3): root validates the path and mounts it in place of the live link, so
 // whatever happens to the live link meanwhile changes nothing, and the
 // caller owns the health deadline and the termination. tier is that
-// artifact's own tier; zero is the live tier (b.tier).
+// artifact's own tier; zero is the live tier (b.tier). With LiveExecGate
+// set a nil exe pins the live link (declinedLivePin) and starts that file as
+// a staged one, at its own tier.
 //
 // n is the generation this spawn is (StartGen's n; 0 from Start). Under
 // GenContainment it selects the carlos-instance-gen@<id>:<n> unit and its
@@ -1870,7 +2300,20 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	if err != nil {
 		return nil, "", err
 	}
-	if exe == nil {
+	pinned := ""
+	if exe == nil && b.LiveExecGate != nil {
+		// A declined box that honours failure records or hold-ran markers
+		// (Task 9) pins the live link once and names that file to root at
+		// its own tier (declinedLivePin), so root binds the build the gate
+		// passed and a repoint after this read changes nothing. Before
+		// anything is prepared: a refusal binds no listener and writes no
+		// launch file.
+		id, err := b.declinedLivePin(ctx, rt)
+		if err != nil {
+			return nil, "", err
+		}
+		exe, tier, pinned = stagedExeOf(id), b.GenTier(rt, id.Version), id.Version
+	} else if exe == nil {
 		// A staged exe is mounted in place of the live link, which then
 		// need not exist (as spawnChildFrom does for a flat host).
 		if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
@@ -1895,8 +2338,12 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	}
 	// Read the symlink immediately before the start, same fail-safe
 	// direction as startChild: a concurrent repoint at worst records the
-	// older version (one extra convergence cycle), never the newer.
-	spawnVer, _ := b.LiveVersion(rt.Host)
+	// older version (one extra convergence cycle), never the newer. A
+	// pinned start names the build it pinned, which is what root binds.
+	spawnVer := pinned
+	if spawnVer == "" {
+		spawnVer, _ = b.LiveVersion(rt.Host)
+	}
 	// The caller's exec gate (final review F1), right before root is asked
 	// to start the unit: the config read, the listeners and the launch file
 	// above all take time. A refusal starts nothing; the generation's own
@@ -1907,20 +2354,6 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		b.launchHook(rt.Host)
 	}
 	err = runExecGate(ctx)
-	if err == nil && exe == nil && b.LiveExecGate != nil {
-		// A declined box that honours failure records or hold-ran markers
-		// (Task 9) asks about the build the live link names now, the one
-		// spawnVer read immediately above: the plan read the link before the
-		// lease and the restore, and root may have repointed it at a held
-		// build since.
-		//
-		// Accepted residual (Task 9 fix round 1, ruling 3; ledgered): the
-		// gate checks the version read above, before root's trampoline
-		// execs the link, and a repoint landing in between escapes it (the
-		// flat spawn execs the path it resolved instead). Closing it needs
-		// an expected identity on Control.Start, owed on #272.
-		err = b.LiveExecGate(rt, spawnVer)
-	}
 	if err != nil {
 		if gen != 0 {
 			_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
@@ -2531,12 +2964,26 @@ func (b *ExecBackend) startSidecarUnit(ctx context.Context, rt registry.Route) (
 }
 
 // startSidecarUnitFrom is startSidecarUnit with the executable and the tier
-// named. A nil exe is the live link (today's start). A staged exe is the
-// serving generation's captured build (zero-downtime spec §7.5), which root
+// named. A nil exe is the live link (today's start), pinned instead on a box
+// with LiveExecGate set (declinedLivePin). A staged exe is the serving
+// generation's captured build (zero-downtime spec §7.5), which root
 // validates before it lays out the mount, and tier that generation's own.
 func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Route, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, error) {
 	if err := b.nestedGate(rt); err != nil {
 		return nil, err
+	}
+	if exe == nil && b.LiveExecGate != nil {
+		// A declined box that honours failure records or hold-ran markers
+		// (Task 9 fix round 1, ruling 1) pins the live link once and names
+		// that file to root at its own tier (declinedLivePin), as the nested
+		// instance start does (spawnUnitFrom): root binds the build the gate
+		// passed, never the link. Before the launch file is written, so a
+		// refusal leaves nothing behind.
+		id, err := b.declinedLivePin(ctx, rt)
+		if err != nil {
+			return nil, err
+		}
+		exe, tier = stagedExeOf(id), b.GenTier(rt, id.Version)
 	}
 	p, _, logs, fileEnv, err := b.prepare(rt, instancectl.RoleSidecar)
 	if err != nil {
@@ -2562,18 +3009,6 @@ func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Rout
 		}
 		inv, err = gc.StartSidecarExe(ctx, rt.Host, tier.MemoryMax, *exe)
 	} else {
-		if b.LiveExecGate != nil {
-			// A declined box that honours failure records or hold-ran
-			// markers (Task 9 fix round 1, ruling 1): the build the live link
-			// names, asked right before root is asked to start the sidecar,
-			// as the nested instance start asks it (spawnUnitFrom), with the
-			// same residual: root's trampoline execs the link itself.
-			ver, _ := b.LiveVersion(rt.Host)
-			if gerr := b.LiveExecGate(rt, ver); gerr != nil {
-				logs.Close()
-				return nil, gerr
-			}
-		}
 		inv, err = b.Control.Start(ctx, rt.Host, instancectl.RoleSidecar, b.tier(rt).MemoryMax)
 	}
 	if err != nil {

@@ -3,15 +3,17 @@
 // runs as a canary. The app-wide retry is `carlos promote --retry`, which
 // re-signs the channel pointer.
 //
-// The request rides the narrowed-restart log as selector kind "retry"
-// (release.RestartScopeRetry). A box built before that kind steps over it;
-// one built after hands it to its rollout manager. Every box can write that
-// log (Astra impl-6 finding 5), so the entry carries a grant the root key
-// signs here (release.HostRetryGrant, spec §11; Paul's ruling on plan 6 Q4,
-// amadan #272), naming the held build and its restriction's epoch as the
-// box reported them, and a box clears nothing on an entry without one. A
-// console with no key (read-only) answers 503 and writes nothing. ROLE:
-// operate, as `carlos restart` is.
+// The request rides the app's host-retry log (release.AppendHostRetry,
+// readiness round 2, Task 3), which no older console rewrites and no older
+// box reads. Every box can write that log (Astra impl-6 finding 5), so the
+// entry carries a grant the root key signs here (release.HostRetryGrant,
+// spec §11; Paul's ruling on plan 6 Q4, amadan #272), naming the held build
+// and its restriction's epoch and book as the box reported them, and a box
+// clears nothing on an entry without one. The door writes only for a box
+// whose report says it can take the grant (retryHostBuild): an older box,
+// or one whose failure book is not saved yet, is refused with a message
+// and nothing is written. A console with no key (read-only) answers 503
+// and writes nothing. ROLE: operate, as `carlos restart` is.
 package console
 
 import (
@@ -25,7 +27,6 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
-	"github.com/carlosframework/platform/internal/rolloutwords"
 )
 
 const (
@@ -35,12 +36,27 @@ const (
 	// apiRetryNoKey is a read-only console's answer: a retry is a grant the
 	// root key signs (spec §11), and there is no key here to sign it.
 	apiRetryNoKey = "no signing key on this host. this console cannot request a retry"
+	// apiRetryUnsupported answers a box whose report has no retry_v or no
+	// held_book: it reads no grant from the host-retry log, so a retry
+	// written for it would clear nothing.
+	apiRetryUnsupported = "this instance's box is too old to take a retry. update the box, then try again"
+	// apiRetryUnsaved answers a held host reported at epoch 0: its box's
+	// failure book owes a save, and no grant clears anything until it lands.
+	apiRetryUnsaved = "this instance's box has not saved its failure yet. try again in a minute"
 )
 
 var (
 	errRetryNoRecord = errors.New("retry: no such instance")
 	errRetryNotHeld  = errors.New("retry: not held")
 	errRetryNoKey    = errors.New("retry: no signing key on this console")
+	// errRetryUnsupported is a held host whose box cannot take a retry:
+	// its report has no retry_v (a box built before the host-retry log) or
+	// no held_book (one built before the book's identity).
+	errRetryUnsupported = errors.New("retry: the box cannot take a retry")
+	// errRetryUnsaved is a held host whose box reports retry_v but epoch 0:
+	// its failure book is not saved (readiness round 2, Task 1), and a grant
+	// signed now would name no epoch the box accepts.
+	errRetryUnsaved = errors.New("retry: the box has not saved its failure book")
 )
 
 // retryHostBuild is the build holding host back, and the epoch of that
@@ -53,9 +69,16 @@ var (
 // flag (a decline code, rolloutwords.UnavailableDeclines) and reports the
 // host held by the failure book it still honours: that box verifies and
 // applies a signed retry too (Task 10, plan review #5). A refusing box, or
-// one whose code this console does not know, is never retried here. A box
-// older than the epoch reports 0, and one older than the book reports "":
-// each is signed as it is, and no box accepts it.
+// one whose code this console does not know, is never retried here.
+//
+// Then the box's report is asked whether it can take the grant (readiness
+// round 2, Task 3), and a retry it could not take is refused with a
+// message rather than written to clear nothing: a report with no retry_v
+// is a box built before the host-retry log, which never reads it, and one
+// with no held_book is older than the book's identity
+// (errRetryUnsupported); a held host at epoch 0 is a box whose failure
+// book owes a save, and no grant clears anything until it lands
+// (errRetryUnsaved).
 func (s *Server) retryHostBuild(ctx context.Context, acct *Account, app, host string) (heldRestriction, error) {
 	if _, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -65,22 +88,28 @@ func (s *Server) retryHostBuild(ctx context.Context, acct *Account, app, host st
 	}
 	join, _ := s.loadRolloutJoin(ctx, acct.Sqid, time.Now(), nil)
 	ro := join.rollout(host, acct.Sqid, app)
-	if ro == nil || ro.HeldBy == "" || (ro.Unavailable != "" && !rolloutwords.UnavailableDeclines(ro.Unavailable)) {
+	if !ro.retryable() {
 		return heldRestriction{}, errRetryNotHeld
 	}
-	return heldRestriction{build: ro.HeldBy, book: ro.heldBook, epoch: ro.heldEpoch}, nil
+	if err := ro.retryRefusal(); err != nil {
+		return heldRestriction{}, err
+	}
+	return heldRestriction{build: ro.HeldBy, book: ro.heldBook, epoch: ro.heldEpoch, declined: ro.Unavailable != ""}, nil
 }
 
 // heldRestriction is what a retry grant names: the build holding the host
 // back, and that restriction's epoch and book as its box reported them.
+// declined marks a box that declined the flag: it runs no canary, so the
+// browser's confirmation says so.
 type heldRestriction struct {
 	build, book string
 	epoch       uint64
+	declined    bool
 }
 
 // requestHostRetry signs the retry grant for held (its build, book and
-// epoch) with the root key, appends it as a retry request, by the same
-// append the narrowed-restart door uses, and announces it on the serial. With no key
+// epoch) with the root key, appends it to the app's host-retry log
+// (release.AppendHostRetry), and announces it on the serial. With no key
 // it writes nothing (errRetryNoKey): an unsigned entry is one every box
 // drops.
 func (s *Server) requestHostRetry(ctx context.Context, acct, app, host string, held heldRestriction) (release.RestartRequest, error) {
@@ -91,8 +120,7 @@ func (s *Server) requestHostRetry(ctx context.Context, acct, app, host string, h
 	if err != nil {
 		return release.RestartRequest{}, err
 	}
-	req, err := release.AppendRestartScope(ctx, s.cfg.Releases, acct, app,
-		release.RestartScope{Kind: release.RestartScopeRetry, Value: host, Signed: signed})
+	req, err := release.AppendHostRetry(ctx, s.cfg.Releases, acct, app, host, signed)
 	if err != nil {
 		return release.RestartRequest{}, err
 	}
@@ -143,6 +171,12 @@ func (s *Server) handleAPIInstanceRetry(w http.ResponseWriter, r *http.Request) 
 		return
 	case errors.Is(err, errRetryNotHeld):
 		jsonError(w, http.StatusConflict, fmt.Sprintf(apiRetryNotHeld, host))
+		return
+	case errors.Is(err, errRetryUnsupported):
+		jsonError(w, http.StatusConflict, apiRetryUnsupported)
+		return
+	case errors.Is(err, errRetryUnsaved):
+		jsonError(w, http.StatusConflict, apiRetryUnsaved)
 		return
 	case err != nil:
 		log.Printf("console: api instance retry %s/%s/%s: %v", acct.Sqid, app, host, err)

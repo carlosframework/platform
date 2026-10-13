@@ -11,7 +11,10 @@
 // delegated subtree, never privilege. When delegation is absent (old unit
 // file, a test, darwin) Setup returns a nil *Manager and every method on it
 // degrades to today's behavior — fail toward absent readings, never toward
-// a broken spawn path.
+// a broken spawn path. The generation layout (StartChildGated, armed only
+// under CARLOS_SWAP) is the exception once a manager exists: a generation
+// whose limits cannot be applied is refused (ErrLimitNotApplied), never run
+// uncapped.
 package cgroup
 
 import (
@@ -24,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 )
 
 // execPrefix is the ONE definition of the per-host exec cgroup naming —
@@ -376,7 +380,30 @@ func (m *Manager) StartGated(host string, limit Limit, build func() *exec.Cmd, b
 	if err := m.freshen(host, m.hostDir(host)); err != nil {
 		return nil, err
 	}
-	return m.startIn(host, m.hostDir(host), limit, build, before)
+	return m.startIn(host, m.hostDir(host), limit, false, build, before)
+}
+
+// FakePlacementForTest is for another package's tests over a fake cgroupfs:
+// a temp directory is no cgroup, so the clone3 CLONE_INTO_CGROUP start
+// answers EBADF there, and a generation start (StartChildGated) is never
+// retried by start-and-move. Until t's cleanup, every start runs without
+// the cgroup fd, as if the kernel had placed it. t is a *testing.T. It
+// panics outside a test binary. It swaps a package global, so a test that
+// calls it, and every other test in that binary, must not use t.Parallel.
+func FakePlacementForTest(t interface {
+	Helper()
+	Cleanup(func())
+}) {
+	if !testing.Testing() {
+		panic("cgroup: FakePlacementForTest called outside a test")
+	}
+	t.Helper()
+	orig := startCmd
+	startCmd = func(cmd *exec.Cmd) error {
+		clearInto(cmd)
+		return orig(cmd)
+	}
+	t.Cleanup(func() { startCmd = orig })
 }
 
 // startGated starts cmd once before, when set, has agreed. refused reports
@@ -404,15 +431,56 @@ func startPlain(build func() *exec.Cmd, before func() error) (*exec.Cmd, error) 
 // startIn is Start against an explicit cgroup directory: the host's own
 // (Start) or one of its children (StartChild). The clone3 attempt, the
 // fallback and its latch are Start's, unchanged; before is StartGated's.
-func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
+//
+// required is the generation layout's (StartChildGated, Task 7): every
+// limit must be in place before the process exists. With it, a child dir
+// that cannot be made or a limit write that fails refuses the start with
+// ErrLimitNotApplied, and the process is only ever placed by clone3
+// CLONE_INTO_CGROUP: a latched fallback, a platform without clone3
+// placement, or a dir that cannot be opened for the clone refuses before
+// build() runs, and a clone3 start that fails is not retried by
+// start-and-move. Without it (StartGated, the flat start) every one of
+// those stays best-effort, exactly as before.
+func (m *Manager) startIn(host, dir string, limit Limit, required bool, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
+	// clone3 is whether this start places its process with clone3
+	// CLONE_INTO_CGROUP. A generation start reads the latch ONCE, here, and
+	// that one value decides both the refusal below and the start further
+	// down (Task 7 fix round 1): a concurrent flat start may latch the
+	// fallback while this one makes its child and writes its limits, and a
+	// second read would then send the generation to start-and-move. The flat
+	// start keeps its one read where it always was, after its limits.
+	clone3 := false
+	if required {
+		clone3 = intoCgroupSupported && !m.fallback.Load()
+		if !clone3 {
+			m.logf("cgroup: %s: clone3-into-cgroup is unavailable here, and a generation is never started then moved — generation start refused", host)
+			return nil, fmt.Errorf("%w: %s: clone3-into-cgroup unavailable", ErrLimitNotApplied, host)
+		}
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		if required {
+			m.logf("cgroup: %s: create cgroup: %v — generation start refused", host, err)
+			return nil, fmt.Errorf("%w: %s: create %s: %w", ErrLimitNotApplied, host, filepath.Base(dir), err)
+		}
 		m.logf("cgroup: %s: create cgroup: %v — spawning unaccounted", host, err)
 		return startPlain(build, before)
 	}
-	m.applyLimit(host, dir, limit)
-	if intoCgroupSupported && !m.fallback.Load() {
+	if err := m.applyLimit(host, dir, limit, required); err != nil && required {
+		_ = os.Remove(dir)
+		m.logf("cgroup: %s: %s: %v — generation start refused", host, filepath.Base(dir), err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrLimitNotApplied, filepath.Base(dir), err)
+	}
+	if !required {
+		clone3 = intoCgroupSupported && !m.fallback.Load()
+	}
+	if clone3 {
 		f, err := os.Open(dir)
 		if err != nil {
+			if required {
+				_ = os.Remove(dir)
+				m.logf("cgroup: %s: open cgroup dir: %v — generation start refused", host, err)
+				return nil, fmt.Errorf("%w: %s: open %s for clone3: %w", ErrLimitNotApplied, host, filepath.Base(dir), err)
+			}
 			m.logf("cgroup: %s: open cgroup dir: %v — using PID-move fallback for this spawn", host, err)
 			cmd, _, err := m.startAndMoveIn(host, dir, build, before)
 			return cmd, err
@@ -432,6 +500,21 @@ func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd,
 			return cmd, nil
 		}
 		firstErr := err
+		if required {
+			// Never start-and-move a generation: no retry, so nothing proves
+			// the cgroup was the cause, and nothing latches. A failure that
+			// is the placement's (placementFailed) is the box's condition;
+			// any other is the start's own, as for a flat start whose retry
+			// failed too. placementFailed may probe dir, so it runs before
+			// the dir goes.
+			placement := placementFailed(firstErr, dir)
+			_ = os.Remove(dir)
+			if placement {
+				m.logf("cgroup: %s: clone3-into-cgroup failed (%v) — generation start refused, not retried by PID move", host, firstErr)
+				return nil, fmt.Errorf("%w: %s: clone3-into-cgroup: %w", ErrLimitNotApplied, host, firstErr)
+			}
+			return nil, firstErr
+		}
 		retried, refused, retryErr := m.startAndMoveIn(host, dir, build, before)
 		if refused {
 			// The hook said no between the failed clone3 start and its
@@ -452,6 +535,15 @@ func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd,
 		}
 		return retried, nil
 	}
+	if required {
+		// Unreachable while clone3 is read once above (a required start
+		// without it was refused before its child was made). Kept so no
+		// later edit can send a generation to start-and-move: a generation
+		// is never started outside its cgroup and moved by PID.
+		_ = os.Remove(dir)
+		m.logf("cgroup: %s: a generation start reached the PID-move fallback — generation start refused", host)
+		return nil, fmt.Errorf("%w: %s: a generation is never started then moved", ErrLimitNotApplied, host)
+	}
 	cmd, _, err := m.startAndMoveIn(host, dir, build, before)
 	return cmd, err
 }
@@ -459,8 +551,13 @@ func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd,
 // applyLimit writes limit into dir. Best-effort in the package's usual
 // sense: a refused write (a kernel without the memory controller here, a
 // control file that isn't ours) is one logged line and an uncapped child.
-// Written BEFORE the child is in the cgroup, so the cap holds from its
-// first page. memory.max first: if that one fails, high is pointless.
+// It returns the first write that failed, for a caller that must not start
+// without the whole limit (startIn's required); the flat start ignores it.
+// With required, the first failure returns at once and logs nothing here:
+// no child will run, so "runs uncapped" would be untrue, and startIn logs
+// the one refusal line (Task 7 fix round 1). Without it, every line is as
+// before. Written BEFORE the child is in the cgroup, so the cap holds from
+// its first page. memory.max first: if that one fails, high is pointless.
 //
 // The cap bounds the cgroup's TOTAL charge — anonymous memory plus the page
 // cache its reads pull in — not RSS. A tenant whose cache alone exceeds
@@ -471,16 +568,23 @@ func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd,
 // memory.oom.group=1 makes an OOM kill inside this cgroup take the whole
 // family: a hub whose children outlive it would otherwise leave orphans
 // holding the socket while the activator respawns a fresh hub beside them.
-func (m *Manager) applyLimit(host, dir string, limit Limit) {
+func (m *Manager) applyLimit(host, dir string, limit Limit, required bool) error {
 	if limit.MemoryMax <= 0 {
-		return
+		return nil
 	}
 	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(strconv.FormatInt(limit.MemoryMax, 10)), 0o644); err != nil {
-		m.logf("cgroup: %s: memory.max: %v — child runs uncapped", host, err)
-		return
+		if !required {
+			m.logf("cgroup: %s: memory.max: %v — child runs uncapped", host, err)
+		}
+		return fmt.Errorf("memory.max: %w", err)
 	}
+	var first error
 	if err := os.WriteFile(filepath.Join(dir, "memory.high"), []byte(strconv.FormatInt(HighOf(limit.MemoryMax), 10)), 0o644); err != nil {
+		if required {
+			return fmt.Errorf("memory.high: %w", err)
+		}
 		m.logf("cgroup: %s: memory.high: %v — child is capped but not throttled first", host, err)
+		first = fmt.Errorf("memory.high: %w", err)
 	}
 	// Swap is bounded too, or the cap isn't one: with zram on the box a
 	// cgroup at memory.max simply pushes its anonymous pages into
@@ -489,12 +593,25 @@ func (m *Manager) applyLimit(host, dir string, limit Limit) {
 	// max: a tenant may spill up to its cap into swap (the slow-then-dead
 	// gradient), then the kill is real.
 	if err := os.WriteFile(filepath.Join(dir, "memory.swap.max"), []byte(strconv.FormatInt(limit.MemoryMax, 10)), 0o644); err != nil {
+		if required {
+			return fmt.Errorf("memory.swap.max: %w", err)
+		}
 		m.logf("cgroup: %s: memory.swap.max: %v — the cap can be exceeded into swap", host, err)
+		if first == nil {
+			first = fmt.Errorf("memory.swap.max: %w", err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "memory.oom.group"), []byte("1"), 0o644); err != nil {
+		if required {
+			return fmt.Errorf("memory.oom.group: %w", err)
+		}
 		m.logf("cgroup: %s: memory.oom.group: %v — an OOM kill here takes one process, not the family", host, err)
+		if first == nil {
+			first = fmt.Errorf("memory.oom.group: %w", err)
+		}
 	}
 	m.logf("cgroup: %s: memory.max=%dM memory.high=%dM", host, limit.MemoryMax>>20, HighOf(limit.MemoryMax)>>20)
+	return first
 }
 
 func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, error) {

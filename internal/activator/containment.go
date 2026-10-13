@@ -299,7 +299,19 @@ func (b *ExecBackend) KillGen(ctx context.Context, rt registry.Route, n uint64) 
 		return cgroup.ErrNoDelegation
 	}
 	child := cgroup.GenChild(n)
-	c, err := b.Cgroups.OpenCleanupChild(rt.Host, child)
+	if err := b.killChild(ctx, rt.Host, child); err != nil {
+		return err
+	}
+	b.Cgroups.RemoveChild(rt.Host, child)
+	return nil
+}
+
+// killChild kills whatever is in one child of host's generation parent and
+// returns once that child is empty. It touches no sibling. An absent child
+// is empty; no delegated cgroup at all is cgroup.ErrNoDelegation. The child
+// is kept: the caller removes it (RemoveChild) once it is done with it.
+func (b *ExecBackend) killChild(ctx context.Context, host, child string) error {
+	c, err := b.Cgroups.OpenCleanupChild(host, child)
 	if errors.Is(err, cgroup.ErrNoCgroup) {
 		return nil // already removed, so already empty
 	}
@@ -310,9 +322,5 @@ func (b *ExecBackend) KillGen(ctx context.Context, rt registry.Route, n uint64) 
 		_ = c.Close()
 		return err
 	}
-	if err := c.Close(); err != nil {
-		return err
-	}
-	b.Cgroups.RemoveChild(rt.Host, child)
-	return nil
+	return c.Close()
 }

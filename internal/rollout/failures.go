@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,14 +48,12 @@ type FailureRecord struct {
 	// Retried are instances `carlos instances retry` cleared: the record no
 	// longer holds them, and their next attempt is a canary.
 	Retried []string `json:"retried,omitempty"`
-	// Epochs are the book's sequence values at which this record last
-	// changed (plan review finding 13): under "" the record as a whole
-	// (created, or merged with a change), under a host that host's standing
-	// in it (a hold-down added, a retry spent or granted). A signed host
-	// retry names the epoch it was issued for (RestrictionEpoch), so it
-	// clears the restriction the member saw and never a later failure of the
-	// same build. Saved with the record, so a reopen keeps them; a record an
-	// earlier agent wrote gets one when the book opens.
+	// Epochs are the per-record epochs an agent before the crash-epoch hard
+	// limit (readiness round 2, Task 1) wrote: the book's sequence values at
+	// which the record last changed. They are read only so a reopen's
+	// sequence starts past them (OpenFailureBook), then dropped, and never
+	// written again: what a signed host retry names now is the app's
+	// generation (FailureBook.gens).
 	Epochs map[string]uint64 `json:"epochs,omitempty"`
 	// MarkHoldRan asks Record to set Host's hold-ran marker onto this
 	// record's build in the same save (final review wave 2, N2): an attempt
@@ -197,17 +196,35 @@ func wakeIntent(id string) bool { return strings.HasPrefix(id, "w") }
 // failed save and a restart.
 var ErrIntentStands = errors.New("another execution on this instance has not recorded its outcome yet")
 
+// ErrSeqExhausted is every save's answer once the book's sequence has run
+// out (seqLimit, fix wave 1, item 5): the book is never saved or published
+// again, so no generation repeats under its identity. Rotating the book's
+// identity alone does not reset an exhausted sequence: a reopen keeps the
+// highest saved sequence (highestSaved), so the next allocation exhausts
+// again. There is no supported reset yet; an exhausted book refuses managed
+// starts on an armed box, as an unreadable book does. The file must not be
+// deleted: it holds the failure records and hold-ran markers that keep
+// instances off builds that failed or ran on them. Reaching the limit takes
+// about 1.8e19 book events, so this is a guard, not an operating condition.
+var ErrSeqExhausted = errors.New("rollout: the failure book's sequence is exhausted; it is never saved or published again")
+
 // reconciledReason is a reconciled intent's Reason. reasonWord reads it as
 // a failed health check (status.ReasonHealth): the execution's verdict was
 // never recorded, which is all the box knows.
 const reconciledReason = "the agent restarted before this execution recorded its outcome"
 
-// failureSchema is the schema the book is written as. Schema 2 added the
-// intents (Task 5). It is written as 2 whatever the file was, so an older
-// agent, which accepts only schema 1, refuses the file rather than read it
-// and drop its markers and intents (an agent downgrade with the flag on
-// refuses managed starts until the file is upgraded or removed).
-const failureSchema = 2
+// failureSchema is the schema the book is written as, whatever the file was,
+// so an older agent refuses the file rather than read it and break what the
+// newer one keeps. Schema 2 added the intents (Task 5): an agent before it
+// accepts only schema 1 and would drop markers and intents. Schema 3 is the
+// crash-epoch hard limit (readiness round 2, Task 1; FailureBook's doc): an
+// agent before it accepts schema 1 and 2, and would keep the book's
+// identity, publish epochs it never saved and drop durable_epochs, so a
+// grant it issued could later match a generation this rule hands out. Either
+// way an agent downgrade with the flag on refuses managed starts until the
+// file is upgraded or removed. This agent reads schema 1, 2 and 3, and gives
+// a file of schema 1 or 2 a new identity (rule 4).
+const failureSchema = 3
 
 type failureFile struct {
 	Schema  int             `json:"schema"`
@@ -222,30 +239,61 @@ type failureFile struct {
 	// Intents are the executions in flight by host (Intent), schema 2.
 	Intents map[string]Intent `json:"intents,omitempty"`
 	// Book is the book's identity (FailureBook.id), additive like HoldRan:
-	// 16 random bytes, hex, made when the book is first created or first
-	// opened without one, and kept for its life.
+	// 16 random bytes, hex, made when the book is first created, and again
+	// when a file from before the crash-epoch rule is adopted (Durable).
 	Book string `json:"book"`
+	// Gens are the apps' restriction generations (FailureBook.gens), keyed
+	// account + "/" + app. Additive: an older agent ignores them.
+	Gens map[string]uint64 `json:"gens,omitempty"`
+	// Durable says the file was written under the crash-epoch rule (rule 4
+	// in FailureBook's doc): every generation it ever published was on disk
+	// first. A file without it, or of schema 1 or 2, was written by an
+	// earlier agent, which may have published epochs it never saved, so
+	// OpenFailureBook gives such a book a new identity.
+	Durable bool `json:"durable_epochs,omitempty"`
 }
 
-// reopenAdvance is how far OpenFailureBook moves the sequence past the one
-// on disk (final review round 1, finding 3): epochs handed out after the
-// last save that landed live only in memory, and status may have published
-// them, so a reopen must not hand the same values out again. The caller
-// saves the advance before it runs anything (Flush); an armed box whose save
-// fails refuses managed starts. A run would need over a million book events
-// between two saves that land to reach it.
-const reopenAdvance = 1 << 20
-
-// newBookID is a book's identity (FailureBook.id). crypto/rand does not fail
-// on the platforms the agent runs on; if it ever did, the clock's
-// nanoseconds still tell two books apart.
-func newBookID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("t%x", time.Now().UnixNano())
+// highestSaved is the largest sequence value the file holds: its own seq,
+// every app's generation, every marker's, and every epoch an earlier agent
+// wrote into a record. A reopen's sequence starts there (rule 3). In a file
+// this rule wrote it is the file's own seq; the max keeps a hand-edited or
+// older file from handing out a value one of its entries already holds.
+func (f failureFile) highestSaved() uint64 {
+	n := f.Seq
+	for _, g := range f.Gens {
+		n = max(n, g)
 	}
-	return hex.EncodeToString(b[:])
+	for _, h := range f.HoldRan {
+		n = max(n, h.Seq)
+	}
+	for _, r := range f.Records {
+		for _, e := range r.Epochs {
+			n = max(n, e)
+		}
+	}
+	return n
 }
+
+// randRead is crypto/rand's Read, the one source of a book's identity
+// (rule 5). A variable so a test can make it fail.
+var randRead = rand.Read
+
+// newBookID is a book's identity (FailureBook.id): 16 bytes from
+// crypto/rand, hex. It never falls back to anything weaker: an identity
+// two books could share would let a grant for one clear the other, so a
+// read that fails is an error for the caller (OpenFailureBook) to fail on.
+// (Since Go 1.24 crypto/rand.Read crashes the process rather than return an
+// error, so in production this path is a guard; the seam reaches it.)
+func newBookID() (string, error) {
+	var b [16]byte
+	if _, err := randRead(b[:]); err != nil {
+		return "", fmt.Errorf("make the failure book's identity: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// genKey is an app's key in FailureBook.gens and failureFile.Gens.
+func genKey(acct, app string) string { return acct + "/" + app }
 
 // FailureBook is the box's failure records. An empty path keeps them in
 // memory only, which is what tests and the simulation use.
@@ -253,6 +301,80 @@ func newBookID() string {
 // Records handed out (Lookup, ForApp, List) are copies, inner slices
 // included, because a status reader holds them outside the lock while
 // RetryHost and Record edit the book.
+//
+// # The crash-epoch hard limit
+//
+// A signed `carlos instances retry` grant (release.HostRetryGrant) names a
+// book, an app and a generation, which the box's status published, and a
+// stale grant must never clear a later failure (Paul's ruling 2026-10-12,
+// readiness round 2 Task 1). The book keeps these rules:
+//
+//  1. One generation per app. gens[acct/app] takes bumpLocked's next value
+//     (touchLocked) on every change to any restriction of that app: a
+//     record created, a merge that changes a record, a host retried, a
+//     record removed (ClearOnPointer, Prune), a marker of the app set,
+//     renewed or replaced (markLocked; a replaced marker of another app
+//     moves that app's too) or removed (ClearHoldRan, ClearHoldRanBefore,
+//     ClearHoldRanOnPointer, RetryHostAt), an intent reconciled into a
+//     record, and an epoch given at open to an older marker or an app
+//     without a generation (epochOlderLocked). A call that changes nothing
+//     (PreRetry, Unchanged, a repeated marker of the same execution) moves
+//     nothing. The generation of build's restriction of host is the app's
+//     when build's record blocks host or host's marker names build, else 0
+//     (restrictionEpochLocked). Prune drops an app's generation only when
+//     the app has no record and no marker left; a later restriction of it
+//     takes a fresh value, larger than every earlier one.
+//  2. Durable before use. dirty is true whenever memory differs from the
+//     last save that landed: every call that changes recs, held, intents,
+//     gens or seq saves under the same hold of mu (a failed save sets
+//     dirty), or the open leaves dirty set. PublishedEpoch answers 0 while
+//     dirty, and RetryHostAt first retries an owed save and clears nothing
+//     while the book is still dirty.
+//  3. Monotonic across restarts. Every landed save writes the in-memory
+//     seq, which only grows, and a reopen starts from the file's seq, maxed
+//     with every saved generation, marker and epoch (highestSaved). So the
+//     disk's seq only grows, every published generation is at most it, and
+//     every value a later run hands out is larger.
+//  4. Adoption rotates the identity. A file of schema 1 or 2, or without
+//     durable_epochs, written by an earlier agent that may have published
+//     epochs it never saved, opens with a new identity and owes a save
+//     (dirty), so nothing is published until the rotation is on disk, and
+//     every grant issued before names the old identity. The book is written
+//     as schema 3 (failureSchema), which an earlier agent refuses to open.
+//  5. The identity comes from crypto/rand only (newBookID). An open that
+//     needs one and cannot get one fails. Only a memory-only book, which
+//     tests and the simulation use, falls back to the clock.
+//  6. An owed save is retried on its own: the armed manager's pass and a
+//     declined box's periodic pass call SaveIfDirty, and a declined box
+//     saves a dirty book at startup.
+//
+// Proof sketch: a grant G names book X, app A and generation E, which
+// status published, so E was on X's disk (2, 4). RetryHostAt clears only
+// when X is this book, memory equals disk, and A's generation now equals E
+// with build still restricting host. Within a run every change takes a
+// fresh larger value (1), so equality means no change of A's restrictions
+// since publication. The values never wrap: past seqLimit the book is
+// exhausted and never saved or published again (ErrSeqExhausted). Across a crash the reopened book starts at the disk's
+// seq, which is at least E, and hands out larger values (3). A book written
+// before the rule has another identity (4), and another book has another
+// random identity (5). So G clears only the restriction state it was
+// issued for.
+//
+// The guarantee rests on two assumptions about the file, which the book
+// cannot check from inside:
+//
+//   - Only an agent of this rule writes it. An earlier agent would keep the
+//     identity while publishing epochs it never saved, and write the file
+//     back without durable_epochs. Schema 3 enforces this against a
+//     downgrade (failureSchema): an earlier agent refuses the file. A hand
+//     edit or another tool writing it is outside the guarantee.
+//   - It is never restored from an older copy. A snapshot, a backup or a
+//     cloned data dir carries the identity with a lower seq than the disk
+//     last held, so a reopen from it can hand out again a generation
+//     already published, and a stale grant naming that value would match
+//     (rule 3 fails); a clone also gives two books one identity (rule 5
+//     fails). Restoring or cloning a data dir must give the copy a new
+//     identity: drop the file's "book" key, and the open makes one (rule 4).
 type FailureBook struct {
 	path string
 	mu   sync.Mutex
@@ -264,27 +386,39 @@ type FailureBook struct {
 	// records.
 	intents    map[string]Intent
 	reconciled int
-	// dirty is set when a save failed. Memory is the truth meanwhile, and
-	// every later mutating call and Prune retries the save until it lands.
-	// What keeps a failure across an agent restart before that is the
-	// execution's intent (Begin), saved before the execution ran anything and
-	// removed only after its outcome was written (End): a restart finds it
-	// on disk and records the failure from it (spec §8.4, Astra R1 #5).
+	// dirty is set whenever memory differs from the last save that landed
+	// (rule 2): a save failed, or the open changed something (a rotated
+	// identity, reconciled intents, epochs given to older entries). Memory is
+	// the truth meanwhile, and every later mutating call, Prune and
+	// SaveIfDirty retry the save until it lands; nothing is published or
+	// retried until then. What keeps a failure across an agent restart before
+	// that is the execution's intent (Begin), saved before the execution ran
+	// anything and removed only after its outcome was written (End): a
+	// restart finds it on disk and records the failure from it (spec §8.4,
+	// Astra R1 #5).
 	dirty bool
 	// now stamps a marker whose caller gave no At (markLocked). Nil means
 	// time.Now; tests and the simulation set their own clock.
 	now func() time.Time
 	// seq orders the book's events that later outcomes are compared with
 	// (Astra R3 N6, ruling 191): every marker set, every retry clear and
-	// every change to a record (its epochs, plan review finding 13) takes the
-	// next value, and an execution takes a Snapshot (seq+1) when it starts.
-	// An outcome is older than an event exactly when its snapshot is not
-	// greater than the event's value. It is saved with the markers and the
-	// records' epochs, so snapshots and epochs after a restart are newer than
-	// every one on disk. The cleared map below is not saved; a host retry's
-	// clear value is, as the host's epoch in its record, so a spent grant
-	// stays spent across a restart.
+	// every app generation (gens) takes the next value, and an execution
+	// takes a Snapshot (seq+1) when it starts. An outcome is older than an
+	// event exactly when its snapshot is not greater than the event's value.
+	// It is saved with the markers and the generations, so snapshots and
+	// generations after a restart are newer than every one on disk (rule 3).
+	// It never reaches seqLimit (bumpLocked). The cleared map below is not
+	// saved; a host retry's clear moves the
+	// app's generation, which is, so a spent grant stays spent across a
+	// restart.
 	seq uint64
+	// exhausted is set once a change needed a sequence value past the last
+	// usable one (bumpLocked): from then on no save lands and nothing is
+	// published (saveLocked), so memory never publishes a repeated value.
+	exhausted bool
+	// gens are the apps' restriction generations by genKey (rule 1), saved
+	// with the records. A signed host retry names the one it was issued for.
+	gens map[string]uint64
 	// cleared holds, in memory only, the sequence of the latest retry clear
 	// per (account, app, build, host): `carlos instances retry` per host
 	// (RetryHost), `carlos promote --retry` app-wide with host "" (a
@@ -298,8 +432,9 @@ type FailureBook struct {
 	// naming it (final review round 1, finding 3, Astra): epochs are a
 	// counter every book starts alike, so two books (a host relocated, a box
 	// rebuilt) can give one value to two restrictions, and without the
-	// identity a grant for one would clear the other. A memory-only book
-	// makes one on first use (idLocked).
+	// identity a grant for one would clear the other. OpenFailureBook sets
+	// it (rules 4 and 5); a memory-only book makes one on first use
+	// (idLocked).
 	id string
 }
 
@@ -310,11 +445,27 @@ func (b *FailureBook) ID() string {
 	return b.idLocked()
 }
 
+// idLocked is the book's identity. Only a memory-only book (tests, the
+// simulation) reaches it without one, since OpenFailureBook always sets
+// it; such a book falls back to the clock if crypto/rand fails (rule 5).
 func (b *FailureBook) idLocked() string {
 	if b.id == "" {
-		b.id = newBookID()
+		id, err := newBookID()
+		if err != nil {
+			id = fmt.Sprintf("m%x", time.Now().UnixNano())
+		}
+		b.id = id
 	}
 	return b.id
+}
+
+// touchLocked moves (acct, app)'s restriction generation to the book's next
+// sequence value (rule 1). The caller holds b.mu and saves.
+func (b *FailureBook) touchLocked(acct, app string) {
+	if b.gens == nil {
+		b.gens = map[string]uint64{}
+	}
+	b.gens[genKey(acct, app)] = b.bumpLocked()
 }
 
 func (b *FailureBook) clock() time.Time {
@@ -324,12 +475,11 @@ func (b *FailureBook) clock() time.Time {
 	return time.Now()
 }
 
-// cloneRec copies r's host lists and epochs so the copy shares nothing
-// with r.
+// cloneRec copies r's host lists so the copy shares nothing with r. A
+// record in memory has no Epochs (OpenFailureBook drops them).
 func cloneRec(r FailureRecord) FailureRecord {
 	r.HeldDown = slices.Clone(r.HeldDown)
 	r.Retried = slices.Clone(r.Retried)
-	r.Epochs = maps.Clone(r.Epochs)
 	return r
 }
 
@@ -339,17 +489,25 @@ func cloneRec(r FailureRecord) FailureRecord {
 // the file become failure records (reconcileLocked, Reconciled), which the
 // caller saves with Flush.
 //
-// Every open moves the sequence reopenAdvance past the file's (final review
-// round 1, finding 3): an epoch handed out after the last save that landed
-// was never written, and must not be handed out again for another
-// restriction. A book with no identity on disk (a new one, or a file an
-// earlier agent wrote) gets one. Both are owed a save (dirty), which the
-// caller makes with Flush before it runs anything.
+// The sequence starts at the largest value the file holds (rule 3 in
+// FailureBook's doc), so nothing handed out from here repeats a generation
+// status published: that was on disk. A book with no file gets a new
+// identity, and so does a file of schema 1 or 2 or without durable_epochs
+// (rule 4): an earlier agent wrote it and may have published epochs it
+// never saved. Either owes a save (dirty), as does an open that reconciled
+// intents or gave older entries epochs; nothing is published until it
+// lands. An identity crypto/rand cannot make is an error (rule 5): the
+// caller treats the book as unreadable. A book this rule wrote opens with
+// no save owed unless the open changed something.
 func OpenFailureBook(dataDir string) (*FailureBook, error) {
 	b := &FailureBook{path: filepath.Join(dataDir, FailureFile)}
 	raw, err := os.ReadFile(b.path)
 	if errors.Is(err, os.ErrNotExist) {
-		b.id, b.seq, b.dirty = newBookID(), reopenAdvance, true
+		id, err := newBookID()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", b.path, err)
+		}
+		b.id, b.dirty = id, true
 		return b, nil
 	}
 	if err != nil {
@@ -359,31 +517,35 @@ func OpenFailureBook(dataDir string) (*FailureBook, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, fmt.Errorf("%s: %w", b.path, err)
 	}
-	// Schema 1 is an agent before Task 5 (no intents); 2 is written now.
-	if f.Schema != 1 && f.Schema != failureSchema {
+	// Schema 1 is an agent before Task 5 (no intents), 2 an agent before the
+	// crash-epoch rule; 3 is written now.
+	if f.Schema != 1 && f.Schema != 2 && f.Schema != failureSchema {
 		return nil, fmt.Errorf("%s: unknown schema %d", b.path, f.Schema)
 	}
 	b.recs = f.Records
 	b.held = f.HoldRan
-	b.seq = f.Seq
 	b.intents = f.Intents
+	b.gens = f.Gens
 	b.id = f.Book
-	if b.id == "" {
-		b.id = newBookID()
-	}
-	for _, h := range b.held {
-		// A marker's sequence is saved with the book's, so this changes
-		// nothing in a file this book wrote; it keeps a hand-edited one from
-		// handing out a snapshot a standing marker is newer than.
-		b.seq = max(b.seq, h.Seq)
-	}
-	for _, r := range b.recs {
-		for _, e := range r.Epochs { // the same, for the records' epochs
-			b.seq = max(b.seq, e)
+	b.seq = f.highestSaved() // the reopen's sequence (rule 3); rolloutsim:M15
+	for i := range b.recs {
+		// An earlier agent's per-record epochs: read for the sequence above,
+		// never written again, and never what a grant is checked against.
+		if b.recs[i].Epochs != nil {
+			b.recs[i].Epochs = nil
+			b.dirty = true
 		}
 	}
-	b.seq += reopenAdvance
-	b.dirty = true
+	if f.Schema < failureSchema || !f.Durable || b.id == "" {
+		// Adoption of the rule (rule 4): grants issued before name the old
+		// identity, or none. Only an agent of this rule writes schema 3, so a
+		// file of an older schema is adopted even if it says durable_epochs.
+		id, err := newBookID()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", b.path, err)
+		}
+		b.id, b.dirty = id, true
+	}
 	b.mu.Lock()
 	b.epochOlderLocked()
 	b.reconcileLocked()
@@ -391,23 +553,15 @@ func OpenFailureBook(dataDir string) (*FailureBook, error) {
 	return b, nil
 }
 
-// epochOlderLocked gives every record and marker an earlier agent wrote
-// without an epoch one now (plan review finding 13): a zero epoch is never
-// accepted by a signed retry, so without one its hold could not be retried
-// from the console. Records first, in file order, then markers by host, so
-// two opens of the same file hand out the same values. The book then owes a
-// save (dirty), which the next mutating call or Prune makes; nothing is
-// written here. The caller holds b.mu.
+// epochOlderLocked gives what an earlier agent wrote without a sequence
+// value one now: each marker with no Seq (by host, sorted), then each app
+// that has a record or a marker and no generation (sorted by key), so two
+// opens of the same file hand out the same values. A zero generation is
+// never accepted by a signed retry, so without one such a hold could not be
+// retried from the console. A marker given a Seq moves its app's generation
+// (rule 1). The book then owes a save (dirty), which the caller or the next
+// mutating call makes; nothing is written here. The caller holds b.mu.
 func (b *FailureBook) epochOlderLocked() {
-	for i := range b.recs {
-		if b.recs[i].Epochs[""] == 0 {
-			if b.recs[i].Epochs == nil {
-				b.recs[i].Epochs = map[string]uint64{}
-			}
-			b.recs[i].Epochs[""] = b.bumpLocked()
-			b.dirty = true
-		}
-	}
 	hosts := make([]string, 0, len(b.held))
 	for host, h := range b.held {
 		if h.Seq == 0 {
@@ -415,10 +569,25 @@ func (b *FailureBook) epochOlderLocked() {
 		}
 	}
 	slices.Sort(hosts)
+	apps := map[string][2]string{}
 	for _, host := range hosts {
 		h := b.held[host]
 		h.Seq = b.bumpLocked()
 		b.held[host] = h
+		apps[genKey(h.Account, h.App)] = [2]string{h.Account, h.App}
+	}
+	for _, r := range b.recs {
+		if b.gens[genKey(r.Account, r.App)] == 0 {
+			apps[genKey(r.Account, r.App)] = [2]string{r.Account, r.App}
+		}
+	}
+	for _, h := range b.held {
+		if b.gens[genKey(h.Account, h.App)] == 0 {
+			apps[genKey(h.Account, h.App)] = [2]string{h.Account, h.App}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(apps)) {
+		b.touchLocked(apps[k][0], apps[k][1])
 		b.dirty = true
 	}
 }
@@ -477,6 +646,25 @@ func (b *FailureBook) Flush() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.saveLocked()
+}
+
+// SaveIfDirty saves the book when a save is owed (dirty: a save failed, or
+// the open changed something), else does nothing and returns nil (rule 6).
+// The armed manager's pass and a declined box's periodic pass call it, so a
+// book whose disk recovers publishes its generations again without waiting
+// for another change, pointer or grant.
+func (b *FailureBook) SaveIfDirty() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.retryLocked()
+}
+
+// SaveOwed reports whether the book owes a save (dirty): while it does,
+// PublishedEpoch answers 0 and RetryHostAt clears nothing.
+func (b *FailureBook) SaveOwed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dirty
 }
 
 // Begin writes host's intent and saves it before the execution runs
@@ -539,12 +727,20 @@ func (b *FailureBook) End(host, id string) error {
 }
 
 // saveLocked writes the book and records whether the file is now behind
-// memory, so a failure is retried by retryLocked rather than forgotten.
+// memory, so a failure is retried by retryLocked rather than forgotten. It
+// writes the in-memory seq, which only grows (rule 3), the generations, and
+// durable_epochs, since everything this agent publishes is on disk first
+// (rule 2).
 func (b *FailureBook) saveLocked() error {
+	if b.exhausted {
+		b.dirty = true
+		return ErrSeqExhausted
+	}
 	if b.path == "" {
 		return nil
 	}
-	raw, err := json.MarshalIndent(failureFile{Schema: failureSchema, Records: b.recs, HoldRan: b.held, Seq: b.seq, Intents: b.intents, Book: b.idLocked()}, "", "  ")
+	raw, err := json.MarshalIndent(failureFile{Schema: failureSchema, Records: b.recs, HoldRan: b.held, Seq: b.seq, Intents: b.intents,
+		Book: b.idLocked(), Gens: b.gens, Durable: true}, "", "  ")
 	if err == nil {
 		err = release.WriteFileAtomic(b.path, raw, 0o644)
 	}
@@ -575,11 +771,30 @@ func (b *FailureBook) find(acct, app, build string) int {
 func (b *FailureBook) Snapshot() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.exhausted || b.seq >= seqLimit-1 {
+		// At the boundary a snapshot would be seqLimit or more: "not known"
+		// instead, the safe answer (fix wave 1, item 5).
+		return 0
+	}
 	return b.seq + 1
 }
 
-// bumpLocked takes the book's next sequence value. The caller holds b.mu.
+// seqLimit bounds the book's sequence (fix wave 1, item 5): every value it
+// hands out, and every snapshot, is below it, so the sequence never wraps
+// and no generation repeats under one identity. The last value handed out
+// is seqLimit-1 (math.MaxUint64-2).
+const seqLimit = math.MaxUint64 - 1
+
+// bumpLocked takes the book's next sequence value. At the boundary it hands
+// out nothing new: the book is exhausted and owes a save that never lands
+// (saveLocked), so nothing is published or cleared again, and the value it
+// returns (seqLimit, never a real one) is never seen outside memory. The
+// caller holds b.mu.
 func (b *FailureBook) bumpLocked() uint64 {
+	if b.exhausted || b.seq >= seqLimit-1 {
+		b.exhausted, b.dirty = true, true
+		return seqLimit
+	}
 	b.seq++
 	return b.seq
 }
@@ -657,47 +872,32 @@ func (b *FailureBook) recordLocked(r FailureRecord) (RecordResult, bool) {
 	}
 	i := b.find(r.Account, r.App, r.Build)
 	if i < 0 {
-		r.Retried = nil
-		// A new record is a new restriction for every host it holds: the
-		// record-wide epoch and the failing host's (plan review finding 13).
-		e := b.bumpLocked()
-		r.Epochs = map[string]uint64{"": e, r.Host: e}
-		for _, h := range r.HeldDown {
-			r.Epochs[h] = e
-		}
+		r.Retried, r.Epochs = nil, nil
+		// A new record is a new restriction of every host of the app (rule 1).
 		b.recs = append(b.recs, cloneRec(r))
+		b.touchLocked(r.Account, r.App) // rolloutsim:M17
 		return Recorded, true
 	}
 	cur := &b.recs[i]
-	var moved []string // hosts whose standing in the record changed
-	recChanged := false
+	changed := false
 	if j := slices.Index(cur.Retried, r.Host); j >= 0 {
 		cur.Retried = slices.Delete(slices.Clone(cur.Retried), j, j+1)
-		moved = append(moved, r.Host)
+		changed = true
 	}
 	if r.PromotedAt.After(cur.PromotedAt) {
 		cur.PromotedAt = r.PromotedAt
-		recChanged = true
+		changed = true
 	}
 	for _, h := range r.HeldDown {
 		if !slices.Contains(cur.HeldDown, h) {
 			cur.HeldDown = append(slices.Clone(cur.HeldDown), h)
-			moved = append(moved, h)
+			changed = true
 		}
 	}
-	if recChanged || len(moved) > 0 {
-		// A merge with a change moves the record-wide epoch and the epochs
-		// of the hosts it moved, so a grant signed before it clears nothing
-		// (plan review finding 13).
-		cur.Epochs = maps.Clone(cur.Epochs)
-		if cur.Epochs == nil {
-			cur.Epochs = map[string]uint64{}
-		}
-		e := b.bumpLocked()
-		cur.Epochs[""] = e
-		for _, h := range moved {
-			cur.Epochs[h] = e
-		}
+	if changed {
+		// A merge with a change moves the app's generation, so a grant
+		// signed before it clears nothing (plan review finding 13, rule 1).
+		b.touchLocked(r.Account, r.App)
 		return Merged, true
 	}
 	return Unchanged, marked
@@ -716,7 +916,11 @@ func (b *FailureBook) recordLocked(r FailureRecord) (RecordResult, bool) {
 // it clears nothing (ClearHoldRanBefore). It keeps the later of the two
 // stamps, whatever the builds (Task 4 fix round 1): a late report of an
 // older execution never moves At back, so a rollback signed between the two
-// runs never looks newer than the marker. The caller holds b.mu and saves.
+// runs never looks newer than the marker.
+//
+// Every marker set, renewed or replaced moves its app's generation (rule
+// 1); a marker of another app it replaces (a host now of another app) moves
+// that app's too. The caller holds b.mu and saves.
 func (b *FailureBook) markLocked(host string, h HoldRan) bool {
 	cur, ok := b.held[host]
 	if ok && cur.same(h) && h.Exec != "" && cur.Exec == h.Exec {
@@ -732,6 +936,11 @@ func (b *FailureBook) markLocked(host string, h HoldRan) bool {
 		h.At = cur.At
 	}
 	h.Seq = b.bumpLocked() // rolloutsim:M12
+	if ok && (cur.Account != h.Account || cur.App != h.App) {
+		b.touchLocked(cur.Account, cur.App) // the replaced marker's app lost a restriction
+	}
+	// The marker set, renewed or replaced: its app's generation moves.
+	b.touchLocked(h.Account, h.App) // rolloutsim:M14
 	b.held[host] = h
 	return true
 }
@@ -774,10 +983,12 @@ func (b *FailureBook) HoldRanCount() int {
 func (b *FailureBook) ClearHoldRan(host string) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.held[host]; !ok {
+	cur, ok := b.held[host]
+	if !ok {
 		return false, b.retryLocked()
 	}
 	delete(b.held, host)
+	b.touchLocked(cur.Account, cur.App)
 	return true, b.saveLocked()
 }
 
@@ -796,6 +1007,7 @@ func (b *FailureBook) ClearHoldRanBefore(host string, snap uint64) (bool, error)
 		return false, b.retryLocked()
 	}
 	delete(b.held, host)
+	b.touchLocked(cur.Account, cur.App)
 	return true, b.saveLocked()
 }
 
@@ -817,6 +1029,7 @@ func (b *FailureBook) ClearHoldRanOnPointer(host, acct, app string, promotedAt t
 		return false, b.retryLocked()
 	}
 	delete(b.held, host)
+	b.touchLocked(acct, app)
 	return true, b.saveLocked()
 }
 
@@ -885,10 +1098,9 @@ func (b *FailureBook) RetryHost(acct, app, build, host string) (bool, error) {
 }
 
 // retryHostLocked is RetryHost's change to memory, and reports whether it
-// un-retried the host. The clear's sequence value is also the host's epoch
-// in the record (plan review finding 13), saved with it: a grant that was
-// spent here never matches again, even after a reopen. The caller holds
-// b.mu and saves.
+// un-retried the host. It moves the app's generation (rule 1), saved with
+// the book: a grant that was spent here never matches again, even after a
+// reopen. The caller holds b.mu and saves.
 func (b *FailureBook) retryHostLocked(acct, app, build, host string) bool {
 	i := b.find(acct, app, build)
 	if i < 0 || slices.Contains(b.recs[i].Retried, host) {
@@ -900,55 +1112,72 @@ func (b *FailureBook) retryHostLocked(acct, app, build, host string) bool {
 	if j := slices.Index(cur.HeldDown, host); j >= 0 {
 		cur.HeldDown = slices.Delete(slices.Clone(cur.HeldDown), j, j+1)
 	}
-	cur.Epochs = maps.Clone(cur.Epochs)
-	if cur.Epochs == nil {
-		cur.Epochs = map[string]uint64{}
-	}
-	cur.Epochs[host] = b.cleared[clearKey(acct, app, build, host)]
+	b.touchLocked(acct, app)
 	return true
 }
 
-// RestrictionEpoch is the epoch of build's restriction of host (plan review
-// finding 13): the larger of the build's record's record-wide and host
-// epochs (FailureRecord.Epochs), and host's hold-ran marker's sequence when
-// the marker names build. Zero when nothing of build restricts host. Status
-// publishes it beside HeldBy (HostRollout.HeldEpoch), the console signs it
-// into its retry grant, and RetryHostAt clears only while it is unchanged.
+// RestrictionEpoch is the generation of build's restriction of host as it
+// stands in memory (restrictionEpochLocked), saved or not. It is for logs
+// and tests: status publishes PublishedEpoch, never this.
 func (b *FailureBook) RestrictionEpoch(acct, app, build, host string) uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.restrictionEpochLocked(acct, app, build, host)
 }
 
+// PublishedEpoch is the generation of build's restriction of host that
+// status publishes beside HeldBy (HostRollout.HeldEpoch) and the console
+// signs into its retry grant: the app's generation when build's record
+// blocks host or host's marker names build, and the book's memory equals
+// its last landed save (rule 2). Zero otherwise: nothing of build restricts
+// host, or the book owes a save, so the value might not survive a crash.
+func (b *FailureBook) PublishedEpoch(acct, app, build, host string) uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dirty { // durable before use (rule 2); rolloutsim:M13
+		return 0
+	}
+	return b.restrictionEpochLocked(acct, app, build, host)
+}
+
+// restrictionEpochLocked is (acct, app)'s generation when build restricts
+// host, through its record (which blocks every host of the app it does not
+// list as retried) or host's hold-ran marker naming build; else 0 (rule 1).
+// The caller holds b.mu.
 func (b *FailureBook) restrictionEpochLocked(acct, app, build, host string) uint64 {
-	var e uint64
-	if i := b.find(acct, app, build); i >= 0 {
-		ep := b.recs[i].Epochs
-		e = max(ep[""], ep[host])
+	i := b.find(acct, app, build)
+	byRecord := i >= 0 && !slices.Contains(b.recs[i].Retried, host)
+	m, ok := b.held[host]
+	byMarker := ok && m.Account == acct && m.App == app && m.Build == build
+	if !byRecord && !byMarker {
+		return 0
 	}
-	if m, ok := b.held[host]; ok && m.Account == acct && m.App == app && m.Build == build {
-		e = max(e, m.Seq)
-	}
-	return e
+	return b.gens[genKey(acct, app)]
 }
 
 // RetryHostAt is a signed `carlos instances retry <host>` grant (spec §8.4,
 // §11; HostRetryGrant) applied to the book: when the grant names this book
-// (book, the book's ID) and epoch is build's restriction of host now
-// (RestrictionEpoch), it clears build's record for
-// host, when that record holds host (RetryHost), and host's hold-ran
-// marker, when the marker names build (plan review finding 5). A grant from
-// before the restriction last changed, a zero epoch, or one for a build that
-// restricts nothing clears nothing. Nor does a grant for another book, or
-// one that names no book (a console or a box from before the identity):
-// its epoch could be another book's (final review round 1, finding 3). The check and the clears are one hold of
-// the lock. now is the epoch at the check, for the caller's log.
+// (book, the book's ID), the book owes no save, and epoch is build's
+// restriction of host now (the app's generation, PublishedEpoch), it clears
+// build's record for host, when that record holds host (RetryHost), and
+// host's hold-ran marker, when the marker names build (plan review finding
+// 5). A grant from before any restriction of the app last changed, a zero
+// epoch, or one for a build that restricts nothing clears nothing. Nor does
+// a grant for another book, or one that names no book (a console or a box
+// from before the identity): its epoch could be another book's (final
+// review round 1, finding 3). An owed save is retried first, and while it
+// fails nothing is cleared (rule 2): the generation in memory may be one no
+// disk holds. The check and the clears are one hold of the lock. now is the
+// generation at the check, for the caller's log; err is the save's.
 func (b *FailureBook) RetryHostAt(acct, app, build, host, book string, epoch uint64) (rec, mark bool, now uint64, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now = b.restrictionEpochLocked(acct, app, build, host)
-	if book == "" || book != b.idLocked() || epoch == 0 || now != epoch {
-		return false, false, now, b.retryLocked()
+	if err := b.retryLocked(); b.dirty {
+		return false, false, now, err
+	}
+	if book == "" || book != b.idLocked() || epoch == 0 || now != epoch { // rolloutsim:M16
+		return false, false, now, nil
 	}
 	if m, ok := b.held[host]; ok && m.Account == acct && m.App == app && m.Build == build {
 		delete(b.held, host)
@@ -956,7 +1185,7 @@ func (b *FailureBook) RetryHostAt(acct, app, build, host, book string, epoch uin
 	}
 	rec = b.retryHostLocked(acct, app, build, host)
 	if !rec && !mark {
-		return false, false, now, b.retryLocked()
+		return false, false, now, nil
 	}
 	if !rec {
 		// Only the marker was removed (no record held the host): still a
@@ -964,9 +1193,10 @@ func (b *FailureBook) RetryHostAt(acct, app, build, host, book string, epoch uin
 		// round 1, finding 4, Astra). A failure of an execution of build on
 		// host that began before it is then stale (Record, PreRetry): no
 		// record, no halt, though a late hold outcome still sets its marker.
-		// retryHostLocked has noted it when it cleared a record, and a retry
-		// that removed nothing notes nothing.
+		// retryHostLocked has noted it, and moved the generation, when it
+		// cleared a record, and a retry that removed nothing notes nothing.
 		b.clearedLocked(acct, app, build, host)
+		b.touchLocked(acct, app)
 	}
 	return rec, mark, now, b.saveLocked()
 }
@@ -987,6 +1217,7 @@ func (b *FailureBook) ClearOnPointer(acct, app, build string, promotedAt time.Ti
 	}
 	b.recs = slices.Delete(b.recs, i, i+1)
 	b.clearedLocked(acct, app, build, "")
+	b.touchLocked(acct, app)
 	return true, b.saveLocked()
 }
 
@@ -1011,6 +1242,11 @@ func (b *FailureBook) ForApp(acct, app string) []FailureRecord {
 // The retry clears of such builds go too (they are in memory only): a stale
 // failure of one arriving after is a new record, which the next Prune drops
 // again.
+//
+// An app that lost a record and still has a record or a marker gets a new
+// generation; an app with neither left loses its generation, which is the
+// only way one is dropped (rule 1): nothing of it restricts any host, and a
+// later restriction takes a fresh value, larger than every earlier one.
 func (b *FailureBook) Prune(installed func(acct, app, build string) bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1019,16 +1255,39 @@ func (b *FailureBook) Prune(installed func(acct, app, build string) bool) error 
 			delete(b.cleared, k)
 		}
 	}
+	lost := map[string][2]string{} // apps that lost a record
 	kept := b.recs[:0]
 	for _, r := range b.recs {
 		if installed(r.Account, r.App, r.Build) {
 			kept = append(kept, r)
+		} else {
+			lost[genKey(r.Account, r.App)] = [2]string{r.Account, r.App}
 		}
 	}
-	if len(kept) == len(b.recs) {
+	b.recs = kept
+	standing := map[string]bool{} // apps with a record or a marker left
+	for _, r := range b.recs {
+		standing[genKey(r.Account, r.App)] = true
+	}
+	for _, h := range b.held {
+		standing[genKey(h.Account, h.App)] = true
+	}
+	changed := false
+	for k := range b.gens {
+		if !standing[k] {
+			delete(b.gens, k)
+			changed = true
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(lost)) {
+		if standing[k] {
+			b.touchLocked(lost[k][0], lost[k][1])
+		}
+		changed = true
+	}
+	if !changed {
 		return b.retryLocked()
 	}
-	b.recs = kept
 	return b.saveLocked()
 }
 

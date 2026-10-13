@@ -682,6 +682,7 @@ func TestAPlacedSpawnWithAFailedHealthWaitProvesItsChild(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			host := "placed.example.com"
 			x, _ := delegatedBackend(t, host)
+			cgroup.FakePlacementForTest(t) // a temp dir is no cgroupfs, and a generation is never moved by PID
 			x.GenContainment = row.containment
 			x.RunDirOverride = shortRunDir(t)
 			stageLive(t, x, host, "v1") // exits at once without binding: the health wait fails

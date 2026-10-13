@@ -222,3 +222,21 @@ func TestMemberSafeWakeReasonHidesAKilledCgroupRefusal(t *testing.T) {
 		t.Error("a start refused for a killed cgroup counted as one that may have run")
 	}
 }
+
+// Task 7 (readiness round 2): a wake refused because its generation's limits
+// could not be applied reads to a member as the maintenance fence's approved
+// text, not as cgroup detail. Nothing of the build ran.
+func TestMemberSafeWakeReasonHidesALimitNotAppliedRefusal(t *testing.T) {
+	for _, err := range []error{
+		fmt.Errorf("h.example.com: %w: g2: memory.max: open /sys/fs/cgroup/x/carlos-exec@h.example.com/g2/memory.max: permission denied", cgroup.ErrLimitNotApplied),
+		fmt.Errorf("%w: h.example.com: clone3-into-cgroup unavailable", cgroup.ErrLimitNotApplied),
+	} {
+		got := memberSafeWakeReason(err)
+		if got != memberSafeWakeReason(ErrFenced) || strings.Contains(got, "cgroup") || strings.Contains(got, "memory") {
+			t.Errorf("member reason = %q, want the fence text alone", got)
+		}
+		if startMayHaveRun(nil, err) {
+			t.Error("a start refused for its limits counted as one that may have run")
+		}
+	}
+}

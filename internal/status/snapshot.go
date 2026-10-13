@@ -332,10 +332,12 @@ type HostRollout struct {
 	ConfigPending bool   `json:"config_pending,omitempty"`
 	// ConfigError is a reason word (Reason*), never raw error text.
 	ConfigError string `json:"config_error,omitempty"`
-	// HeldEpoch is the epoch of HeldBy's restriction of this instance
-	// (rollout.FailureBook.RestrictionEpoch): the console signs it into a
-	// `carlos instances retry` grant, which the box honours only while the
-	// restriction is unchanged. Absent from an older box, which is 0.
+	// HeldEpoch is the generation of HeldBy's restriction of this instance
+	// as published (rollout.FailureBook.PublishedEpoch): the console signs
+	// it into a `carlos instances retry` grant, which the box honours only
+	// while the app's restrictions are unchanged. 0 on a held instance means
+	// the box's failure book is not saved yet; absent from an older box,
+	// which is 0 too.
 	HeldEpoch uint64 `json:"held_epoch,omitempty"`
 	// HeldBook is the identity of the failure book HeldEpoch counts in
 	// (rollout.FailureBook.ID): epochs are a counter every book starts
@@ -343,6 +345,12 @@ type HostRollout struct {
 	// only for its own book (final review round 1, finding 3). Absent from
 	// an older box: a grant signed without it clears nothing.
 	HeldBook string `json:"held_book,omitempty"`
+	// RetryV is the `carlos instances retry` protocol this box takes, set
+	// beside HeldBook: HostRetryV is a root-signed, book-bound grant in the
+	// host-retry log (release.HostRetryKey). Absent (0) from a box built
+	// before that log, which reads no grant there, so the console writes
+	// it none and says the box is too old (readiness round 2, Task 3).
+	RetryV int `json:"retry_v,omitempty"`
 	// Transient is set when the activator owns the host's process but has no
 	// current generation for it: the process is starting or stopping, so the
 	// instance is neither asleep nor awake and no serving build is reported.
@@ -382,6 +390,11 @@ const (
 	AttemptFailed   = "failed"
 	AttemptDown     = "down"
 )
+
+// HostRetryV is HostRollout.RetryV for a box that reads root-signed,
+// book-bound retry grants from the host-retry log and honours a legacy
+// signed one in the restart-scope log with the same checks.
+const HostRetryV = 1
 
 // The reason words: the closed vocabulary a member-facing event or status
 // line may give for a failure. internal/rollout maps every diagnostic text

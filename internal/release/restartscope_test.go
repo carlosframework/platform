@@ -300,13 +300,11 @@ func TestAppendRestartScopeRefusesABadName(t *testing.T) {
 	}
 }
 
-// A retry is a narrowing a box understands only if it was built to: today's
-// Selects must not read it as a restart of anything.
-func TestRetryScopeIsWritableAndSelectsNothing(t *testing.T) {
+// A retry is not a restart: Selects must not read one (an older console's,
+// left in this log) as a restart of anything. No new write puts one here
+// (TestValidRestartScopeRefusesARetryAndASignature).
+func TestRetryScopeSelectsNothing(t *testing.T) {
 	sc := RestartScope{Kind: RestartScopeRetry, Value: "a.example.com"}
-	if err := ValidRestartScope(sc); err != nil {
-		t.Fatalf("ValidRestartScope(retry) = %v", err)
-	}
 	if sel, understood := sc.Selects(registry.Route{Host: "a.example.com"}); sel || understood {
 		t.Fatalf("Selects = %v, %v; a retry must never select a route for a restart", sel, understood)
 	}

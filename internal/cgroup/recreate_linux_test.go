@@ -472,6 +472,7 @@ func TestARetainingSetupMakesEmptyLeftoversFresh(t *testing.T) {
 	// A generation parent whose live g3 survived, beside an empty sidecar
 	// child a KillSidecar left.
 	live := retainedTree(t, root, "live.example.com", "populated 1\n", "", map[string]string{"g3": "populated 1\n", "role-sidecar": "populated 0\n"})
+	writeFixture(t, filepath.Join(live, "cgroup.subtree_control"), "cpu memory io pids\n")
 	claim := retainedTree(t, root, "claim-0123abcd.local", "populated 0\n", "", nil)
 	for _, d := range []string{empty, busy, live, filepath.Join(live, "g3"), filepath.Join(live, "role-sidecar")} {
 		plantSentinel(t, d)

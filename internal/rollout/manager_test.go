@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1141,6 +1142,11 @@ func TestCloseJoinsAnAttemptCancelledByShutdown(t *testing.T) {
 // cleared build at once, before it reads the app's next channel, as the
 // armed pass did before the pointer work was shared (onCleared). Both
 // channels re-sign v2, so the second read always follows a clear.
+//
+// Only the pass's reads are counted (fix wave 1, item 6). The requeued
+// retry's attempt runs on the scheduler's goroutine and reads the pointer
+// too, for its FailedUnder (scheduler.execute, failedUnder); counted, it
+// made a third read about once in a hundred runs.
 func TestAPointerClearRequeuesBeforeTheNextChannelIsRead(t *testing.T) {
 	h := newHarness(t, "a", "b")
 	h.stage("v2")
@@ -1156,6 +1162,9 @@ func TestAPointerClearRequeuesBeforeTheNextChannelIsRead(t *testing.T) {
 	var requeuedLate atomic.Bool
 	h.mu.Lock()
 	h.pointerHook = func() {
+		if !calledFrom("(*Manager).applyPointers") {
+			return
+		}
 		if reads.Add(1) != 2 {
 			return
 		}
@@ -1482,4 +1491,20 @@ func TestAPlannedWakeIsCountedUntilItsIntentEnds(t *testing.T) {
 			t.Fatal("Close did not return once the wake ended")
 		}
 	})
+}
+
+// calledFrom reports whether a function whose name ends in fn is on the
+// calling goroutine's stack.
+func calledFrom(fn string) bool {
+	pc := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(2, pc)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, fn) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }

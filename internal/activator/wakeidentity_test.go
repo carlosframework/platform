@@ -43,6 +43,28 @@ type identityFake struct {
 	onLiveIdentity func(*identityFake)
 	exe            []exeCall
 	last           release.StagedIdentity
+	// buildIDs is every build BuildIdentity was asked to name, and
+	// buildIDErr its answer when set (a staged copy that cannot be read).
+	buildIDs   []string
+	buildIDErr error
+}
+
+// BuildIdentity is the fake's buildIdentifier: build's staged file as
+// fakeIdentity names it, or buildIDErr.
+func (b *fakeBackend) BuildIdentity(_ registry.Route, build string) (release.StagedIdentity, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ident.buildIDs = append(b.ident.buildIDs, build)
+	if b.ident.buildIDErr != nil {
+		return release.StagedIdentity{}, b.ident.buildIDErr
+	}
+	return fakeIdentity(build), nil
+}
+
+func (b *fakeBackend) buildIdentities() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.ident.buildIDs)
 }
 
 type exeCall struct {

@@ -305,9 +305,10 @@ func TestGenOOMKernel(t *testing.T) {
 	if hogPipeErr != nil {
 		t.Fatalf("hog stdin: %v", hogPipeErr)
 	}
-	// StartChild is best-effort: a refused limit write starts the child
-	// uncapped. The hog waits on stdin, so prove it is confined first. Any
-	// failure from here kills it: the cleanup registered above runs.
+	// StartChild refuses a generation whose limits were not written (Task 7),
+	// but prove the confinement here anyway, on the real kernel, before the
+	// hog runs: it waits on stdin. Any failure from here kills it: the
+	// cleanup registered above runs.
 	g2 := filepath.Join(parent, GenChild(2))
 	wantG2 := filepath.Join(strings.TrimPrefix(m.Root(), "/sys/fs/cgroup/"), ExecName(host), GenChild(2))
 	if got, err := os.ReadFile(filepath.Join(g2, "memory.max")); err != nil || strings.TrimSpace(string(got)) != "67108864" {

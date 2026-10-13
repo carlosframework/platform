@@ -432,6 +432,10 @@ type rolloutView struct {
 	// shown: the retry doors sign both into their grant (retryHostBuild).
 	heldEpoch uint64
 	heldBook  string
+	// retryV is the retry protocol the box takes (status.HostRollout.RetryV):
+	// 0 is a box built before the host-retry log, which reads no grant
+	// there, so the retry doors write it none (retryHostBuild).
+	retryV int
 	// refused marks a view built from an Unavailable box, which has no
 	// account or app to check (hosts are unique; the caller filtered by app).
 	refused bool
@@ -686,7 +690,7 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 		}
 		for host, hr := range ro.Hosts {
 			put(host, rolloutView{Box: b.Label, Installed: hr.Installed, Good: hr.Good, Attempt: hr.Attempt, AttemptBuild: hr.AttemptBuild,
-				HeldBy: hr.HeldBy, Reason: hr.Reason, Unavailable: ro.Unavailable, account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook})
+				HeldBy: hr.HeldBy, Reason: hr.Reason, Unavailable: ro.Unavailable, account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook, retryV: hr.RetryV})
 		}
 		return
 	}
@@ -707,7 +711,7 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 			Box: b.Label, Installed: hr.Installed, Serving: hr.Serving, Good: hr.Good, Awake: hr.Awake,
 			Attempt: hr.Attempt, AttemptBuild: hr.AttemptBuild, HeldBy: hr.HeldBy, Reason: hr.Reason,
 			ConfigPending: hr.ConfigPending, Transient: hr.Transient, SchedulerIdle: a.Queued == 0 && a.Running == 0 && a.Settling == 0,
-			account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook,
+			account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook, retryV: hr.RetryV,
 		})
 	}
 }
