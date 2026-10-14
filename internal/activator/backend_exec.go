@@ -1766,15 +1766,19 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 // StartGen is Start for generation n (zero-downtime spec §7.1). perGen false
 // is Start exactly: the canonical socket, the canonical control socket, the
 // same argv. perGen true binds the generation's own socket: GenSocketPath
-// for a flat row, app.<n>.sock in the instance run dir for a nested one. A
-// foreign row keeps its canonical socket either way: it is outside the two
-// layouts the spec gives generation paths to, and keeping it is the
-// conservative reading (plan 1, "Spec questions").
+// for a flat row, g<n>/app.sock in the instance run dir for a nested one
+// (rev 19, rule 1). Only the directory differs from the flag-off launch:
+// the file name, the rest of the argv and the agent-owned environment are
+// the same (rule 2). A foreign row keeps its canonical socket either way:
+// it is outside the two layouts the spec gives generation paths to, and
+// keeping it is the conservative reading (plan 1, "Spec questions"). So
+// does a flat row whose generation path would not fit a unix socket path
+// (genLayout, rule 4).
 //
-// The stale-file rule (spec §7.1): before the app binds, the file at THIS
-// generation's own path is removed (left there by an earlier agent process,
-// whose counter started at 1 like this one's). A sibling generation's path
-// is never touched.
+// The stale-file rule (spec §7.1): before the app binds, the generation's
+// directory is made and the file at THIS generation's own path is removed
+// (left there by an earlier agent process, whose counter started at 1 like
+// this one's). A sibling generation's path is never touched.
 func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
 	return b.startGenFrom(ctx, rt, n, perGen, nil, cgroup.Limit{})
 }
@@ -1820,11 +1824,15 @@ func (b *ExecBackend) startGenFrom(ctx context.Context, rt registry.Route, n uin
 	p := b.pathsFor(rt)
 	sock := rt.Socket
 	if perGen {
-		switch p.layout {
+		switch genLayout(p.layout, rt.Host) {
 		case LayoutFlat:
 			sock = b.flatGenSocket(rt.Host, n)
 		case LayoutNested:
 			sock = nestedGenSocketIn(p.runDir, n)
+		case LayoutForeign:
+			if p.layout == LayoutFlat {
+				log.Printf("activator: %s: a generation socket path would exceed %d bytes; generation %d keeps the canonical socket", rt.Host, maxUnixPath, n)
+			}
 		}
 	}
 	var (
@@ -1834,14 +1842,20 @@ func (b *ExecBackend) startGenFrom(ctx context.Context, rt registry.Route, n uin
 	)
 	switch p.layout {
 	case LayoutNested:
-		// prepareAt removes the stale file at sock for the nested layout.
+		// prepareAt makes sock's generation directory and removes the
+		// stale file at sock for the nested layout.
 		proc, ver, err = b.startUnitAt(ctx, rt, sock, n, unitExe, tier)
 	case LayoutFenced, LayoutConflict:
 		return nil, Gen{}, fmt.Errorf("%s: refusing to wake: %s", rt.Host, p.reason)
 	default:
-		if !perGen {
+		if sock == rt.Socket {
 			// A link left at the canonical path by an agent that ran with
-			// generations on would make the app's bind fail.
+			// generations on would make the app's bind fail. That holds for
+			// every spawn on the canonical socket, not only a flag-off one:
+			// a foreign row, or a flat row too long for a generation path
+			// (rev 19 rule 4) whose box ran the old naming, binds it with
+			// perGen true too (Astra, review of 19c07b2b), as StartStaged's
+			// foreign arm already handles.
 			if err := clearLeftoverCanonicalLink(rt.Socket); err != nil {
 				return nil, Gen{}, fmt.Errorf("%s: leftover canonical link: %w", rt.Host, err)
 			}
@@ -1873,9 +1887,10 @@ func (b *ExecBackend) flatGenSocket(host string, n uint64) string {
 	return GenSocketPath(host, n)
 }
 
-// clearOwnGenSocket makes the flat generation directory and removes a stale
-// file at sock, and only at sock. The directory inherits /run/carlos's
-// setgid carlos-sockets group, as the nested run dirs do.
+// clearOwnGenSocket makes the flat generation's own directory,
+// /run/carlos/g/<n>, and removes a stale file at sock, and only at sock (rev
+// 19, rule 3). The directory is 0750 and inherits /run/carlos's setgid
+// carlos-sockets group, as the nested run dirs do.
 func clearOwnGenSocket(sock string) error {
 	if err := os.MkdirAll(filepath.Dir(sock), 0o750|os.ModeSetgid); err != nil {
 		return err

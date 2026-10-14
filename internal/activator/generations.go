@@ -1,13 +1,16 @@
 // generations.go is the generation identity of zero-downtime deploys
-// (docs/superpowers/specs/2026-10-07-zero-downtime-deploys-design.md §7.1):
-// the process-wide counter, the bounded generation socket paths, the Gen
-// handle, and the dormant switch that keeps all of it off by default.
+// (docs/superpowers/specs/2026-10-07-zero-downtime-deploys-design.md §7.1,
+// as amended by 2026-10-13-zero-downtime-deploys-rev19-amendment.md): the
+// process-wide counter, the generation socket paths, the Gen handle, and the
+// dormant switch that keeps all of it off by default.
 package activator
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"errors"
+	"log"
+	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
@@ -50,7 +53,7 @@ func nextGen() uint64 { return genCounter.Add(1) }
 // staged path.
 type Gen struct {
 	N          uint64 // process-wide, never reused (spec §7.1)
-	Socket     string // generation app socket (bounded path, spec §7.1)
+	Socket     string // generation app socket (spec §7.1, rev 19: the flag-off file name in a directory of its own)
 	Control    string // Socket + ".control"
 	Build      string // version name the generation runs
 	StagedPath string // immutable staged executable it exec'd (spec §7.5 step 3)
@@ -67,13 +70,21 @@ type Gen struct {
 	Worker bool
 }
 
-// GenSocketDir is where flat generation sockets live: /run/carlos/g.
+// GenSocketDir is the root of the flat generation directories:
+// /run/carlos/g. Generation n's directory is /run/carlos/g/<n>.
 const GenSocketDir = provision.SocketDir + "/g"
 
-// GenSocketPath is the bounded flat generation path (spec §7.1):
-// /run/carlos/g/<first 12 hex of sha256(host)>.<n>.sock. It is at most 52
-// bytes (60 with ".control") whatever the hostname, because the hostname
-// never appears in it.
+// maxUnixPath is the longest path a unix socket address holds.
+const maxUnixPath = provision.MaxUnixPath
+
+// GenSocketPath is flat generation n's socket (zero-downtime spec §7.1 as
+// amended by rev 19, rule 1): /run/carlos/g/<n>/<host>.sock. The file name
+// is the flag-off one, because an app may work out its host from the file
+// name of its --socket argument, and a name the flag-off launch never gives
+// it can make it refuse to start (amadan #272, Gate F). Each generation gets
+// its own directory instead. The hostname is in the path, so its length is
+// bounded by the host's: flatGenFits decides whether a host has generation
+// paths at all (rule 4).
 func GenSocketPath(host string, n uint64) string {
 	return genSocketPathIn(GenSocketDir, host, n)
 }
@@ -81,21 +92,77 @@ func GenSocketPath(host string, n uint64) string {
 // genSocketPathIn is GenSocketPath under another directory (a test's
 // RunDirOverride).
 func genSocketPathIn(dir, host string, n uint64) string {
-	sum := sha256.Sum256([]byte(host))
-	return filepath.Join(dir, hex.EncodeToString(sum[:])[:12]+"."+strconv.FormatUint(n, 10)+".sock")
+	return filepath.Join(dir, strconv.FormatUint(n, 10), host+".sock")
 }
 
-// NestedGenSocket is the nested layout's generation socket:
-// /run/carlos/instances/<InstanceID>/app.<n>.sock (spec §7.1). The
-// identifier is bounded at 40 bytes, so this is at most 92 bytes (100 with
-// ".control").
+// flatGenFits reports whether host's flat generation sockets fit a unix
+// socket address (provision.MaxUnixPath, 107 bytes) for every generation
+// number (rev 19, rule 4): the control socket, the longer of the pair, at
+// the longest number a generation can have. That admits hosts of up to 59
+// bytes; the flag-off control socket already caps a flat host at 82. It
+// depends on the host alone, so a row never changes treatment as
+// the process-wide counter grows, and an attempt admitted as an overlap
+// never meets a generation that cannot bind. A host that does not fit is
+// handled as a foreign row is (genLayout): it keeps its canonical socket.
+//
+// It is measured against GenSocketDir even under a test's RunDirOverride,
+// so a test sees the decision a box makes.
+func flatGenFits(host string) bool {
+	return len(GenSocketPath(host, math.MaxUint64)+".control") <= maxUnixPath
+}
+
+// genLayout is layout l of host's row as generations see it (rev 19, rule
+// 4): a flat row whose generation sockets would not fit a unix socket path
+// (flatGenFits) reads foreign, so it keeps its canonical socket and an
+// overlap on it runs as a hold, exactly as for a foreign row. Every other
+// layout is l. Classify and pathsFor are unchanged: the flag-off spawn, the
+// layout pass and every path but the generation socket's still read the row
+// as flat.
+func genLayout(l Layout, host string) Layout {
+	if l == LayoutFlat && !flatGenFits(host) {
+		return LayoutForeign
+	}
+	return l
+}
+
+// NestedGenSocket is the nested layout's generation socket (rev 19, rule
+// 1): /run/carlos/instances/<InstanceID>/g<n>/app.sock, the flag-off file
+// name in a directory of the generation's own. The identifier is bounded at
+// 40 bytes, so this is at most 93 bytes (101 with ".control") whatever n is.
 func NestedGenSocket(host string, n uint64) string {
 	return nestedGenSocketIn(provision.InstanceRunDir(host), n)
 }
 
 // nestedGenSocketIn is NestedGenSocket under an already-resolved run dir.
 func nestedGenSocketIn(runDir string, n uint64) string {
-	return filepath.Join(runDir, "app."+strconv.FormatUint(n, 10)+".sock")
+	return filepath.Join(runDir, "g"+strconv.FormatUint(n, 10), "app.sock")
+}
+
+// removeGenDir removes generation g's own socket directory once g's
+// termination is proven, if it is empty (rev 19, rule 3). It touches only a
+// directory named for g.N (flat: <n>, nested: g<n>) that holds g.Socket, so
+// a sibling's directory, the run dir and GenSocketDir itself are never
+// touched. A generation on its row's canonical socket (generations off, a
+// foreign row, a unit tenant) has no directory of its own and is skipped. A
+// directory that still holds a file (an app that left its socket behind)
+// stays: it is harmless, and the stale-file rule clears that file if the
+// number is ever used again.
+func removeGenDir(rt registry.Route, g Gen) {
+	if g.N == 0 || !linksCanonical(rt, g) {
+		return
+	}
+	dir := filepath.Dir(g.Socket)
+	n := strconv.FormatUint(g.N, 10)
+	if base := filepath.Base(dir); base != n && base != "g"+n {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		return
+	}
+	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("activator: %s: remove generation %d's socket directory: %v", rt.Host, g.N, err)
+	}
 }
 
 // canonicalGen is the generation handle of a spawn that bound the route's

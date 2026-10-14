@@ -38,9 +38,11 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 }
 
 // prepareAt is prepare for a run role whose app socket is sock: rt.Socket,
-// or a generation socket (StartGen, zero-downtime spec §7.1). Only the
-// file at sock is removed, never a sibling generation's, and the control
-// listener binds sock + ".control". The seed and sidecar roles ignore sock.
+// or a generation socket (StartGen, zero-downtime spec §7.1). A generation
+// socket's own directory, g<n> in the run dir, is made first (rev 19, rule
+// 3). Only the file at sock is removed, never a sibling generation's, and
+// the control listener binds sock + ".control". The seed and sidecar roles
+// ignore sock.
 // gen is the generation unit being prepared (0 for the original templates):
 // it keys the log socket and the exit records cleared (zero-downtime spec
 // §7.6).
@@ -107,6 +109,17 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		// no member-facing diagnosis at all, unlike the flat path's #129
 		// handling, which at least turns the bind failure into a named
 		// error (memberSafeWakeReason).
+		//
+		// A generation's socket lives in a directory of its own (rev 19,
+		// rule 1), made here with the run dir's mode. It inherits the run
+		// dir's setgid carlos-sockets group, and it sits inside the run dir
+		// the generation unit binds, so the app (uid carlos, as this agent
+		// is) can bind its socket there.
+		if dir := filepath.Dir(sock); dir != p.runDir {
+			if err := os.MkdirAll(dir, 0o750|os.ModeSetgid); err != nil {
+				return p, nil, nil, nil, err
+			}
+		}
 		_ = os.Remove(sock)
 		ctl = b.listenControl(rt, sock+".control", p.envFile, gen)
 	}

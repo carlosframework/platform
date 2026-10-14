@@ -456,11 +456,11 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 			return errSwapKind
 		}
 		// A foreign row keeps its canonical socket (plan 1), so two
-		// generations of it cannot coexist. It may still hold-swap.
-		if c, ok := a.backend.(Classifier); ok {
-			if l, _ := c.Layout(e.route); l != LayoutFlat && l != LayoutNested {
-				return errSwapLayout
-			}
+		// generations of it cannot coexist. It may still hold-swap. So
+		// can a flat row whose generation path would not fit (rev 19
+		// rule 4), which swapLayout reads as foreign.
+		if l, ok := a.swapLayout(e.route); ok && l != LayoutFlat && l != LayoutNested {
+			return errSwapLayout
 		}
 		// A parent still marked raised with no member is a restore that
 		// failed and awaits the sweep's retry (final review F11): an overlap

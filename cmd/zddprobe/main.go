@@ -9,6 +9,17 @@
 // `<binary> -socket <sock>`. The probe takes both. It keeps no data, so --db
 // is accepted and ignored.
 //
+// On a platform launch, the one that passes --db, the probe checks before
+// it listens what a real app may rely on (zero-downtime spec rev 19, rule
+// 5), and exits 1 with a line on stderr if either is wrong: CARLOS_HOST
+// must be set, and the file name of --socket must be the flag-off one,
+// app.sock (nested) or $CARLOS_HOST.sock (flat). A generation launch that
+// named its socket anything else crash-looped a tenant whose framework
+// reads its host from that name (amadan #272); the probe ignored the name
+// and passed. Vet's boot passes no --db, no CARLOS_HOST and a socket name
+// of its own choosing, so it skips the check and the probe serves. (The
+// flag package reads -db and --db alike, so --db being given is the test.)
+//
 // version is set at build time with -ldflags "-X main.version=...".
 //
 // With ZDDPROBE_TRACE=1 the probe writes one line, "serving", to stdout as a
@@ -26,6 +37,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -41,6 +53,19 @@ func main() {
 	}
 }
 
+// checkLaunch is rule 5's check of a platform launch: host (CARLOS_HOST)
+// is set, and sock's file name is app.sock or <host>.sock, the names a
+// flag-off launch gives.
+func checkLaunch(sock, host string) error {
+	if host == "" {
+		return errors.New("zddprobe: CARLOS_HOST is empty; the platform sets it on every instance launch")
+	}
+	if base := filepath.Base(sock); base != "app.sock" && base != host+".sock" {
+		return fmt.Errorf("zddprobe: --socket file name is %q; want app.sock or %s.sock, the flag-off names", base, host)
+	}
+	return nil
+}
+
 func run(args []string, stop <-chan os.Signal) error {
 	fs := flag.NewFlagSet("zddprobe", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -51,6 +76,13 @@ func run(args []string, stop <-chan os.Signal) error {
 	}
 	if *sock == "" {
 		return errors.New("zddprobe: --socket is required")
+	}
+	platform := false
+	fs.Visit(func(f *flag.Flag) { platform = platform || f.Name == "db" })
+	if platform {
+		if err := checkLaunch(*sock, os.Getenv("CARLOS_HOST")); err != nil {
+			return err
+		}
 	}
 	_ = os.Remove(*sock)
 	l, err := net.Listen("unix", *sock)

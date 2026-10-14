@@ -248,3 +248,72 @@ func TestPlan14Zddr3OverlayPreservesLegacySeal(t *testing.T) {
 		t.Fatal("unapproved legacy fingerprint accepted")
 	}
 }
+
+// Census ruling zddr4 (zero-downtime deploys rev 19, Gate F, #272): the
+// generation socket overlay, loaded after hotfix281.
+func TestPlan14Zddr4OverlayPreservesLegacySeal(t *testing.T) {
+	root := censusRoot(t)
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv"} {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if errs := checkRootReadLegacy(inv, "6da50872e15f7f396d23e5b1b2e044a73cd9e5c07d85c8e22252b0a1a5304bbd"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	original := make(map[string]bool, len(inv.Legacy))
+	for hash := range inv.Legacy {
+		original[hash] = true
+	}
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-zddr4.tsv", &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	for hash := range original {
+		if !inv.Legacy[hash] {
+			t.Fatalf("zddr4 removed original freeze %s", hash)
+		}
+	}
+	if len(inv.Legacy) != len(original)+14 {
+		t.Fatal("census ruling zddr4 permits exactly fourteen new frozen declarations")
+	}
+	// Census ruling zddr4 seal: ten changed activator rows (startGenFrom,
+	// GenPaths, StartStaged, genTerminated, handlelessGenEmpty,
+	// failedWakeStopped, prepareAt, swapOverlap, foreignRow,
+	// holdAdmitLocked) plus four new ones (ExecBackend.GenLayout,
+	// SplitBackend.GenLayout, removeGenDir, swapLayout).
+	const seal = "e736a5e2652cc546db02c5a385ae7da9fa8a4313d3064f6b431642431974d65d"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	units := []string{
+		"internal/activator/backend_exec.go:ExecBackend.startGenFrom",
+		"internal/activator/genbackend.go:ExecBackend.GenPaths",
+		"internal/activator/genbackend.go:ExecBackend.StartStaged",
+		"internal/activator/opset.go:Service.genTerminated",
+		"internal/activator/opset.go:Service.handlelessGenEmpty",
+		"internal/activator/opset.go:Service.failedWakeStopped",
+		"internal/activator/prepare.go:ExecBackend.prepareAt",
+		"internal/activator/swap.go:Service.swapOverlap",
+		"internal/activator/swaphold.go:Service.foreignRow",
+		"internal/activator/swaphold.go:Service.holdAdmitLocked",
+		"internal/activator/genbackend.go:ExecBackend.GenLayout",
+		"internal/activator/genbackend.go:SplitBackend.GenLayout",
+		"internal/activator/generations.go:removeGenDir",
+		"internal/activator/swaphold.go:Service.swapLayout",
+	}
+	const boundary = "Boundary: agent-side, running as carlos; generation socket directories under the agent's own /run/carlos tree; no root decision; no registry, /data, release or claim read beyond what the unit read before."
+	for _, key := range units {
+		e, ok := inv.Entries[key]
+		if !ok || e.Class != "legacy" || e.Task != "accepted-legacy" || !strings.HasPrefix(e.Basis, "accepted-legacy;rev3=census-ruling-zddr4;") || !strings.HasSuffix(e.Basis, boundary) {
+			t.Fatalf("wrong zddr4 disposition for %s: %+v", key, e)
+		}
+		if f, ok := inv.Frozen[key]; !ok || rootReadLegacyFingerprint(f) != rootReadLegacyFingerprint(e) {
+			t.Fatalf("%s is not frozen as classified", key)
+		}
+	}
+	inv.Legacy[strings.Repeat("0", 64)] = true
+	if errs := checkRootReadLegacy(inv, seal); len(errs) == 0 {
+		t.Fatal("unapproved legacy fingerprint accepted")
+	}
+}

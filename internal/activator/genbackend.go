@@ -178,13 +178,15 @@ func (a *Service) SetLiveExecGate(gate func(rt registry.Route, build string) err
 // child execs g.StagedPath directly. A nested unit's executable mount names
 // it, which is Task 9's leg; until then a nested row is refused. A foreign
 // row keeps its canonical socket (plan 1): it gets one generation at a time
-// (a cold, pinned or hold start), and Swap never overlaps it.
+// (a cold, pinned or hold start), and Swap never overlaps it. A flat row
+// whose generation path would not fit a unix socket path is handled the
+// same way (genLayout, rev 19 rule 4).
 func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error) {
 	if g.Tier == (cgroup.Limit{}) {
 		g.Tier = b.GenTier(rt, g.Build)
 	}
 	p := b.pathsFor(rt)
-	switch p.layout {
+	switch genLayout(p.layout, rt.Host) {
 	case LayoutFlat:
 		sock := b.flatGenSocket(rt.Host, g.N)
 		if err := clearOwnGenSocket(sock); err != nil {
@@ -452,18 +454,50 @@ func (b *ExecBackend) writeFence(host string, gen uint64) schedule.WriteFence {
 	return func(write func()) bool { return b.ScheduleFence(host, gen, write) }
 }
 
+// genLayouter is a backend whose rows can read differently to generations
+// than to Classify (genLayout, rev 19 rule 4). The swap's layout decisions
+// ask it before Classifier (Service.swapLayout).
+type genLayouter interface {
+	GenLayout(rt registry.Route) Layout
+}
+
+var (
+	_ genLayouter = (*ExecBackend)(nil)
+	_ genLayouter = (*SplitBackend)(nil)
+)
+
+// GenLayout is Layout as generations see it: a flat row whose generation
+// path would not fit a unix socket path reads foreign (genLayout).
+func (b *ExecBackend) GenLayout(rt registry.Route) Layout {
+	l, _ := b.Layout(rt)
+	return genLayout(l, rt.Host)
+}
+
+// GenLayout forwards to the exec half for exec rows. A unit row reads as
+// its Layout does.
+func (b *SplitBackend) GenLayout(rt registry.Route) Layout {
+	if rt.Backing != registry.BackingUnit {
+		if g, ok := b.Exec.(genLayouter); ok {
+			return g.GenLayout(rt)
+		}
+	}
+	l, _ := b.Layout(rt)
+	return l
+}
+
 // genPather is a backend that can name a generation's sockets.
 type genPather interface {
 	GenPaths(rt registry.Route, n uint64) (Gen, bool)
 }
 
 // GenPaths is the generation socket pair a spawn of generation n of rt
-// binds, as plan 1 lays them out. It reports false for a row with no
-// generation path (foreign, fenced, conflict).
+// binds, as rev 19 lays them out. It reports false for a row with no
+// generation path (foreign, fenced, conflict, and a flat row whose
+// generation path would not fit a unix socket path, genLayout).
 func (b *ExecBackend) GenPaths(rt registry.Route, n uint64) (Gen, bool) {
 	p := b.pathsFor(rt)
 	var sock string
-	switch p.layout {
+	switch genLayout(p.layout, rt.Host) {
 	case LayoutFlat:
 		sock = b.flatGenSocket(rt.Host, n)
 	case LayoutNested:

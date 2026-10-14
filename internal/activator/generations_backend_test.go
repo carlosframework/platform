@@ -105,14 +105,14 @@ func TestStartGenWithGenerationsOffBindsTheCanonicalSocket(t *testing.T) {
 	}
 }
 
-// Flag on, flat: a 120-byte host binds the bounded generation socket and
-// its control socket, and only the generation's OWN stale file is removed.
-// The canonical path for this host would not even fit a socket address.
+// Flag on, flat: the host binds its generation socket, g/<n>/<host>.sock
+// (rev 19), and its control socket beside it, and only the generation's OWN
+// stale file is removed.
 func TestStartGenFlatBindsItsOwnGenerationSocket(t *testing.T) {
 	requireUnixSockets(t)
 	b := testExecBackend(t)
 	b.RunDirOverride = shortRunDir(t)
-	host := strings.Repeat("b", 113) + ".bab.io" // 120 bytes
+	host := "shop.example.com"
 	stageServingLive(t, b, host)
 	rt := flatGenRoute(b, host)
 	if l, _ := b.Layout(rt); l != LayoutFlat {
@@ -120,10 +120,13 @@ func TestStartGenFlatBindsItsOwnGenerationSocket(t *testing.T) {
 	}
 	own := genSocketPathIn(filepath.Join(b.RunDirOverride, "g"), host, 9)
 	sibling := genSocketPathIn(filepath.Join(b.RunDirOverride, "g"), host, 8)
-	if err := os.MkdirAll(filepath.Dir(own), 0o750); err != nil {
-		t.Fatal(err)
+	if want := filepath.Join(b.RunDirOverride, "g", "9", host+".sock"); own != want {
+		t.Fatalf("own generation path %s, want %s", own, want)
 	}
 	for _, p := range []string{own, sibling} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(p, []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -152,19 +155,20 @@ func TestStartGenFlatBindsItsOwnGenerationSocket(t *testing.T) {
 	}
 }
 
-// Flag on, nested: the launch file names app.<n>.sock, the control env
-// follows it, and prepare removes only that generation's stale file.
-func TestStartGenNestedUsesAppNSock(t *testing.T) {
+// Flag on, nested: the launch file names g<n>/app.sock (rev 19), the
+// control env follows it, and prepare removes only that generation's stale
+// file.
+func TestStartGenNestedUsesItsOwnDirectory(t *testing.T) {
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)
 	runDir := filepath.Dir(rt.Socket)
-	own := filepath.Join(runDir, "app.9.sock")
-	sibling := filepath.Join(runDir, "app.8.sock")
-	if err := os.MkdirAll(runDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
+	own := filepath.Join(runDir, "g9", "app.sock")
+	sibling := filepath.Join(runDir, "g8", "app.sock")
 	for _, p := range []string{rt.Socket, sibling, own} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(p, []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}

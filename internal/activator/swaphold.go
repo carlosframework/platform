@@ -214,10 +214,8 @@ func (a *Service) holdAdmitLocked(e *actEntry, at Attempt, newest func(string) u
 	}
 	// The layouts that can run a staged generation: flat, foreign on its
 	// canonical socket, and nested (root mounts the staged build, Task 9).
-	if c, ok := a.backend.(Classifier); ok {
-		if l, _ := c.Layout(e.route); l != LayoutFlat && l != LayoutForeign && l != LayoutNested {
-			return errSwapLayout
-		}
+	if l, ok := a.swapLayout(e.route); ok && l != LayoutFlat && l != LayoutForeign && l != LayoutNested {
+		return errSwapLayout
 	}
 	if len(e.ops.members) > 0 {
 		return errSwapBusy
@@ -479,12 +477,10 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 }
 
 // foreignRow reports whether host's row has the foreign layout (a
-// hand-set socket path), which keeps its canonical socket.
+// hand-set socket path), which keeps its canonical socket. A flat row whose
+// generation path would not fit a unix socket path reads foreign here too
+// (swapLayout, rev 19 rule 4).
 func (a *Service) foreignRow(host string) bool {
-	c, ok := a.backend.(Classifier)
-	if !ok {
-		return false
-	}
 	a.mu.Lock()
 	e := a.entries[host]
 	var rt registry.Route
@@ -495,6 +491,22 @@ func (a *Service) foreignRow(host string) bool {
 	if e == nil {
 		return false
 	}
-	l, _ := c.Layout(rt)
-	return l == LayoutForeign
+	l, ok := a.swapLayout(rt)
+	return ok && l == LayoutForeign
+}
+
+// swapLayout is rt's layout for the swap's decisions: the backend's
+// GenLayout where it has one (a flat row whose generation path would not
+// fit reads foreign, rev 19 rule 4), else its Classifier layout. ok is false
+// for a backend that can say neither, whose rows are never refused on
+// layout here.
+func (a *Service) swapLayout(rt registry.Route) (Layout, bool) {
+	if g, ok := a.backend.(genLayouter); ok {
+		return g.GenLayout(rt), true
+	}
+	if c, ok := a.backend.(Classifier); ok {
+		l, _ := c.Layout(rt)
+		return l, true
+	}
+	return "", false
 }

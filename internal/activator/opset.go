@@ -214,12 +214,17 @@ func (a *Service) stopMember(e *actEntry, m *genMember) bool {
 // process handle (a member that never spawned, a failed wake whose start
 // returned none): its own child, proven empty through KillGen. A number of
 // 0 names no child, so it is trivially proven for a member (nothing was
-// ever asked to start under it).
+// ever asked to start under it). Once proven, the generation's own socket
+// directory goes if it is empty (removeGenDir, rev 19 rule 3).
 func (a *Service) handlelessGenEmpty(rt registry.Route, g Gen) bool {
 	if g.N == 0 {
 		return true
 	}
-	return a.genChildEmpty(rt, &genMember{gen: g})
+	if !a.genChildEmpty(rt, &genMember{gen: g}) {
+		return false
+	}
+	removeGenDir(rt, g)
+	return true
 }
 
 // genTerminated is the ONE termination proof for a generation (spec §7.3,
@@ -228,6 +233,12 @@ func (a *Service) handlelessGenEmpty(rt registry.Route, g Gen) bool {
 // set asks it: a member's stop, the reaper, the current generation's stop,
 // a pending stop's finish, a failed wake and its retained retry. A nil
 // process never ran.
+//
+// Once it holds for a process that ran, the generation's own socket
+// directory goes if it is empty (removeGenDir, rev 19 rule 3). Its socket
+// is gone by then unless the app left it behind, and the agent's control
+// listener closed with the stop. A nil process proves nothing about a
+// directory, so it is left; a leftover is harmless (rule 3).
 func (a *Service) genTerminated(rt registry.Route, g Gen, p Proc) bool {
 	if p == nil {
 		if g.Worker {
@@ -240,7 +251,11 @@ func (a *Service) genTerminated(rt registry.Route, g Gen, p Proc) bool {
 	if !p.Exited() {
 		return false
 	}
-	return a.genChildEmpty(rt, &genMember{gen: g, proc: p})
+	if !a.genChildEmpty(rt, &genMember{gen: g, proc: p}) {
+		return false
+	}
+	removeGenDir(rt, g)
+	return true
 }
 
 // genChildEmpty proves m's generation child empty, after its leader has
@@ -766,6 +781,9 @@ func genStartUnproven(err error) bool {
 // Astra IMPL-3 F6). Its leader's exit, all genTerminated can see there,
 // leaves whatever the leader forked running in carlos-exec@<host>. launched
 // is the layout the wake's launch used (wokenInstance.launchLayout).
+//
+// Once the whole proof holds, and never before, the generation's own empty
+// socket directory goes (removeGenDir, rev 19 rule 3).
 func (a *Service) failedWakeStopped(rt registry.Route, g Gen, p Proc, launched Layout) bool {
 	if p == nil && g.N == 0 {
 		log.Printf("activator: %s: failed wake left no process handle and no generation number; it cannot be proven stopped, so its lease stays held", rt.Host)
@@ -780,9 +798,14 @@ func (a *Service) failedWakeStopped(rt registry.Route, g Gen, p Proc, launched L
 	if !proven {
 		return false
 	}
-	if uncontained {
-		return a.uncontainedHostEmpty(rt, g, launched)
+	if uncontained && !a.uncontainedHostEmpty(rt, g, launched) {
+		return false
 	}
+	// The whole proof holds, the host cgroup's included where it is needed:
+	// the generation's own socket directory goes if it is empty (rev 19
+	// rule 3), as genTerminated does for every other path (Astra, review of
+	// 19c07b2b: a failed wake bypassed it, and directories piled up).
+	removeGenDir(rt, g)
 	return true
 }
 

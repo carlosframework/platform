@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -80,7 +81,7 @@ func getOverUnix(t *testing.T, sock, path string) string {
 func TestProbeServesWithThePlatformsRunArgv(t *testing.T) {
 	dir := t.TempDir()
 	sock, db := filepath.Join(dir, "app.sock"), filepath.Join(dir, "app.db")
-	cmd, stdout := launch(t, []string{"ZDDPROBE_TRACE=1"}, "--socket", sock, "--db", db) // backend_exec.go:2335
+	cmd, stdout := launch(t, []string{"ZDDPROBE_TRACE=1", "CARLOS_HOST=shop.example.com"}, "--socket", sock, "--db", db) // backend_exec.go spawnUnitFrom
 	if body := getOverUnix(t, sock, "/healthz"); !strings.HasPrefix(body, "ok ") {
 		t.Fatalf("body %q", body)
 	}
@@ -122,7 +123,9 @@ func TestProbeServesWithThePlatformsRunArgv(t *testing.T) {
 
 func TestProbeServesWithVetsArgv(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "app.sock")
-	launch(t, nil, "-socket", sock) // internal/vet/vet.go:135
+	// Vet's argv: no --db and no CARLOS_HOST. Rule 5 is a platform-launch
+	// check and does not apply.
+	launch(t, []string{"CARLOS_HOST="}, "-socket", sock) // internal/vet/vet.go bootHealthz: no --db, no CARLOS_HOST
 	if body := getOverUnix(t, sock, "/"); !strings.HasPrefix(body, "ok ") {
 		t.Fatalf("body %q", body)
 	}
@@ -130,7 +133,7 @@ func TestProbeServesWithVetsArgv(t *testing.T) {
 
 func TestProbeIsSilentWithoutTrace(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "app.sock")
-	cmd, stdout := launch(t, []string{"ZDDPROBE_TRACE="}, "--socket", sock)
+	cmd, stdout := launch(t, []string{"ZDDPROBE_TRACE=", "CARLOS_HOST=shop.example.com"}, "--socket", sock)
 	getOverUnix(t, sock, "/")
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
@@ -145,8 +148,93 @@ func TestProbeIsSilentWithoutTrace(t *testing.T) {
 }
 
 func TestProbeRequiresSocket(t *testing.T) {
-	cmd, _ := launch(t, nil, "--db", "x.db")
+	cmd, _ := launch(t, []string{"CARLOS_HOST=shop.example.com"}, "--db", "x.db")
 	if err := cmd.Wait(); err == nil {
 		t.Fatal("probe without --socket exited 0")
+	}
+}
+
+// The flat flag-off name, <host>.sock, is served like app.sock.
+func TestProbeServesOnTheFlatHostSocketName(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "shop.example.com.sock")
+	launch(t, []string{"CARLOS_HOST=shop.example.com"}, "--socket", sock, "--db", "x.db")
+	if body := getOverUnix(t, sock, "/"); !strings.HasPrefix(body, "ok ") {
+		t.Fatalf("body %q", body)
+	}
+}
+
+// A vet boot is not checked whatever its socket is called: vet picks the
+// name, and CARLOS_HOST is not set.
+func TestProbeServesVetsArgvWithAnyName(t *testing.T) {
+	for _, form := range []string{"-socket", "--socket"} {
+		t.Run(form, func(t *testing.T) {
+			sock := filepath.Join(t.TempDir(), "probe.3.sock")
+			launch(t, []string{"CARLOS_HOST="}, form, sock)
+			if body := getOverUnix(t, sock, "/"); !strings.HasPrefix(body, "ok ") {
+				t.Fatalf("body %q", body)
+			}
+		})
+	}
+}
+
+// Rev 19, rule 5: a platform launch (it passes --db) whose socket file name
+// is not a flag-off one, or that has no CARLOS_HOST, exits 1 with a line on
+// stderr, before it listens, so a probe on such a launch fails its health
+// check as the tenant did. -db and --db are the same flag.
+func TestProbeRefusesALaunchARealAppMightRefuse(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, file, want string
+	}{
+		{"generation file name", "shop.example.com", "app.3.sock", `--socket file name is "app.3.sock"`},
+		{"hashed file name", "shop.example.com", "0123456789ab.3.sock", "want app.sock or shop.example.com.sock"},
+		{"another host's name", "shop.example.com", "other.example.com.sock", `"other.example.com.sock"`},
+		{"no CARLOS_HOST, nested name", "", "app.sock", "CARLOS_HOST is empty"},
+		{"no CARLOS_HOST, flat name", "", "shop.example.com.sock", "CARLOS_HOST is empty"},
+	} {
+		for _, form := range []string{"--db", "-db"} {
+			t.Run(tc.name+" "+form, func(t *testing.T) {
+				refused(t, tc.host, tc.file, form, tc.want)
+			})
+		}
+	}
+}
+
+func refused(t *testing.T, host, file, dbFlag, want string) {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), file)
+	cmd := exec.Command(os.Args[0], "--socket", sock, dbFlag, "x.db")
+	cmd.Env = append(os.Environ(), "ZDDPROBE_AS_MAIN=1", "CARLOS_HOST="+host)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("exit = %v, want status 1", err)
+	}
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr %q, want it to say %q", stderr.String(), want)
+	}
+	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+		t.Fatalf("the probe listened before refusing (lstat %s: %v)", sock, err)
+	}
+}
+
+func TestCheckLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		sock, host string
+		ok         bool
+	}{
+		{"/run/carlos/instances/shop.example.com/g3/app.sock", "shop.example.com", true},
+		{"/run/carlos/instances/shop.example.com/app.sock", "shop.example.com", true},
+		{"/run/carlos/g/3/shop.example.com.sock", "shop.example.com", true},
+		{"/run/carlos/shop.example.com.sock", "shop.example.com", true},
+		{"/run/carlos/instances/shop.example.com/app.3.sock", "shop.example.com", false},
+		{"/run/carlos/g/0123456789ab.3.sock", "shop.example.com", false},
+		{"/run/carlos/shop.example.com.sock", "", false},
+		{"/run/carlos/.sock", "", false},
+	} {
+		if err := checkLaunch(tc.sock, tc.host); (err == nil) != tc.ok {
+			t.Errorf("checkLaunch(%q, %q) = %v, want ok %v", tc.sock, tc.host, err, tc.ok)
+		}
 	}
 }

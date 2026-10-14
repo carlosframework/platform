@@ -2,6 +2,7 @@ package activator
 
 import (
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,48 +21,92 @@ func withGenerations(t *testing.T, on bool) {
 	t.Cleanup(func() { SetGenerations(prev) })
 }
 
-// The cross-plan review item this plan owns: a 120-byte hostname gets
-// generation and control sockets under the 108-byte sockaddr_un limit, in
-// both layouts, at the largest generation number a uint64 can hold.
-func TestGenerationSocketsFitSockaddrUnForLongHosts(t *testing.T) {
+// Rev 19, rule 4: a nested generation's socket pair fits a unix socket
+// address for any host and any generation number, because the instance
+// identifier is bounded. A flat one fits for every number exactly when
+// flatGenFits says so, and a flat host that does not fit has no generation
+// path at all.
+func TestGenerationSocketsFitSockaddrUn(t *testing.T) {
 	for _, host := range []string{
 		"h",
-		strings.Repeat("a", 110) + ".bab.io", // 117 bytes
-		strings.Repeat("b", 113) + ".bab.io", // 120 bytes
-		strings.Repeat("c", 253),
+		"shop.example.com",
+		strings.Repeat("a", 59-len(".example.com")) + ".example.com", // 59 bytes: the longest that fits
+		strings.Repeat("b", 60-len(".example.com")) + ".example.com", // 60 bytes
+		strings.Repeat("c", 113) + ".bab.io",                         // 120 bytes
+		strings.Repeat("d", 253),
 	} {
+		fits := flatGenFits(host)
+		if want := len(host) <= 59; fits != want {
+			t.Errorf("flatGenFits(%d-byte host) = %v, want %v", len(host), fits, want)
+		}
 		for _, n := range []uint64{1, 42, math.MaxUint64} {
-			flat := GenSocketPath(host, n)
-			if got := len(flat + ".control"); got > 60 {
-				t.Errorf("GenSocketPath(%d-byte host, %d)+.control = %d bytes, want at most 60 (spec §7.1)", len(host), n, got)
-			}
 			nested := NestedGenSocket(host, n)
-			for _, p := range []string{flat, flat + ".control", nested, nested + ".control"} {
+			paths := []string{nested, nested + ".control"}
+			if fits {
+				flat := GenSocketPath(host, n)
+				paths = append(paths, flat, flat+".control")
+			}
+			for _, p := range paths {
 				if len(p) > provision.MaxUnixPath {
 					t.Errorf("%q is %d bytes, over the %d a unix socket address holds", p, len(p), provision.MaxUnixPath)
 				}
 			}
 		}
+		if !fits && len(GenSocketPath(host, math.MaxUint64)+".control") <= provision.MaxUnixPath {
+			t.Errorf("%d-byte host refused, yet its longest generation control socket fits", len(host))
+		}
 	}
 }
 
+// Rev 19, rule 1: a generation socket's file name is the flag-off one, in a
+// directory of the generation's own.
 func TestGenSocketPathShape(t *testing.T) {
-	got := GenSocketPath("bill.go.tito.io", 7)
-	if !strings.HasPrefix(got, "/run/carlos/g/") || !strings.HasSuffix(got, ".7.sock") {
-		t.Fatalf("GenSocketPath = %q, want /run/carlos/g/<h12>.7.sock", got)
+	host := "shop.example.com"
+	if got, want := GenSocketPath(host, 7), "/run/carlos/g/7/shop.example.com.sock"; got != want {
+		t.Fatalf("GenSocketPath = %q, want %q", got, want)
 	}
-	h12 := strings.TrimSuffix(strings.TrimPrefix(got, "/run/carlos/g/"), ".7.sock")
-	if len(h12) != 12 || strings.Trim(h12, "0123456789abcdef") != "" {
-		t.Fatalf("hash part %q is not 12 lower-case hex digits", h12)
+	if got, want := filepath.Base(GenSocketPath(host, 7)), filepath.Base(provision.DefaultSocket(host)); got != want {
+		t.Fatalf("flat generation file name %q, want the flag-off %q", got, want)
 	}
-	if strings.Contains(got, "bill") {
-		t.Fatalf("GenSocketPath %q embeds the hostname; the bound depends on it never doing so", got)
-	}
-	if GenSocketPath("bill.go.tito.io", 8) == got || GenSocketPath("other.go.tito.io", 7) == got {
-		t.Fatal("generation paths collide across generations or hosts")
-	}
-	if got, want := NestedGenSocket("bill.go.tito.io", 7), "/run/carlos/instances/bill.go.tito.io/app.7.sock"; got != want {
+	if got, want := NestedGenSocket(host, 7), "/run/carlos/instances/"+provision.InstanceID(host)+"/g7/app.sock"; got != want {
 		t.Fatalf("NestedGenSocket = %q, want %q", got, want)
+	}
+	if got, want := filepath.Base(NestedGenSocket(host, 7)), filepath.Base(provision.NestedSocket(host)); got != want {
+		t.Fatalf("nested generation file name %q, want the flag-off %q", got, want)
+	}
+	for _, pair := range [][2]string{
+		{GenSocketPath(host, 7), GenSocketPath(host, 8)},
+		{GenSocketPath(host, 7), GenSocketPath("other.example.com", 7)},
+		{NestedGenSocket(host, 7), NestedGenSocket(host, 8)},
+		{NestedGenSocket(host, 7), provision.NestedSocket(host)},
+	} {
+		if pair[0] == pair[1] {
+			t.Fatalf("generation paths collide: %q", pair[0])
+		}
+	}
+	if got := filepath.Dir(NestedGenSocket(host, 7)); filepath.Dir(got) != provision.InstanceRunDir(host) {
+		t.Fatalf("nested generation directory %q is not directly in the run dir %q", got, provision.InstanceRunDir(host))
+	}
+}
+
+// Rev 19, rule 4: genLayout reads only an over-long flat row as foreign.
+func TestGenLayoutReadsAnOverLongFlatRowAsForeign(t *testing.T) {
+	short, long := "shop.example.com", strings.Repeat("a", 60-len(".example.com"))+".example.com"
+	for _, tc := range []struct {
+		l    Layout
+		host string
+		want Layout
+	}{
+		{LayoutFlat, short, LayoutFlat},
+		{LayoutFlat, long, LayoutForeign},
+		{LayoutNested, long, LayoutNested},
+		{LayoutForeign, short, LayoutForeign},
+		{LayoutFenced, long, LayoutFenced},
+		{LayoutConflict, long, LayoutConflict},
+	} {
+		if got := genLayout(tc.l, tc.host); got != tc.want {
+			t.Errorf("genLayout(%s, %d-byte host) = %s, want %s", tc.l, len(tc.host), got, tc.want)
+		}
 	}
 }
 
