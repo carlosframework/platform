@@ -684,6 +684,13 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	// rows, three new proof units and the reclassified instance-control
 	// Server declaration add twelve frozen declarations.
 	seal = "3b2506dd2ab3986d0df0ceda7f596e5a46ea4d1dfbc17b1d0fd8d5f176e8038d"
+	// Census ruling 275 (amadan #275, platform-1e): envelope-only, for the SDK
+	// clients held as method values in awsinv, alerting, host, edge and
+	// steering. No root-read unit changed or was added, so the legacy seal
+	// above stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-census-ruling-275.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

@@ -43,6 +43,34 @@ type route53API interface {
 	GetChange(ctx context.Context, in *route53.GetChangeInput, optFns ...func(*route53.Options)) (*route53.GetChangeOutput, error)
 }
 
+// route53Methods satisfies route53API from method values of one route53 client.
+// Storing the *route53.Client itself in the interface would make the linker keep every exported Route53 method once html/template is linked in (discussion #275); method values keep only the calls made here.
+type route53Methods struct {
+	listHostedZonesByName    func(ctx context.Context, in *route53.ListHostedZonesByNameInput, optFns ...func(*route53.Options)) (*route53.ListHostedZonesByNameOutput, error)
+	changeResourceRecordSets func(ctx context.Context, in *route53.ChangeResourceRecordSetsInput, optFns ...func(*route53.Options)) (*route53.ChangeResourceRecordSetsOutput, error)
+	getChange                func(ctx context.Context, in *route53.GetChangeInput, optFns ...func(*route53.Options)) (*route53.GetChangeOutput, error)
+}
+
+func (m route53Methods) ListHostedZonesByName(ctx context.Context, in *route53.ListHostedZonesByNameInput, opts ...func(*route53.Options)) (*route53.ListHostedZonesByNameOutput, error) {
+	return m.listHostedZonesByName(ctx, in, opts...)
+}
+
+func (m route53Methods) ChangeResourceRecordSets(ctx context.Context, in *route53.ChangeResourceRecordSetsInput, opts ...func(*route53.Options)) (*route53.ChangeResourceRecordSetsOutput, error) {
+	return m.changeResourceRecordSets(ctx, in, opts...)
+}
+
+func (m route53Methods) GetChange(ctx context.Context, in *route53.GetChangeInput, opts ...func(*route53.Options)) (*route53.GetChangeOutput, error) {
+	return m.getChange(ctx, in, opts...)
+}
+
+func newRoute53Methods(c *route53.Client) route53Methods {
+	return route53Methods{
+		listHostedZonesByName:    c.ListHostedZonesByName,
+		changeResourceRecordSets: c.ChangeResourceRecordSets,
+		getChange:                c.GetChange,
+	}
+}
+
 type route53DNS struct {
 	client  route53API
 	mu      sync.Mutex
@@ -62,7 +90,7 @@ func newRoute53DNS(ctx context.Context) (dnsProvider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("route53: load aws config: %w", err)
 	}
-	return &route53DNS{client: route53.NewFromConfig(cfg), zoneIDs: map[string]string{}}, nil
+	return &route53DNS{client: newRoute53Methods(route53.NewFromConfig(cfg)), zoneIDs: map[string]string{}}, nil
 }
 
 // present satisfies dnsProvider: UPSERT the challenge TXT, wait for INSYNC,

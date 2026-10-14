@@ -44,6 +44,16 @@ type metricPutter interface {
 	PutMetricData(context.Context, *cloudwatch.PutMetricDataInput, ...func(*cloudwatch.Options)) (*cloudwatch.PutMetricDataOutput, error)
 }
 
+// putMetricFunc is the metricPutter over one bound method value. Storing the
+// *cloudwatch.Client itself in the interface would make the linker keep every
+// exported CloudWatch method once html/template is linked in (discussion
+// #275); a method value keeps PutMetricData alone.
+type putMetricFunc func(context.Context, *cloudwatch.PutMetricDataInput, ...func(*cloudwatch.Options)) (*cloudwatch.PutMetricDataOutput, error)
+
+func (f putMetricFunc) PutMetricData(ctx context.Context, in *cloudwatch.PutMetricDataInput, opts ...func(*cloudwatch.Options)) (*cloudwatch.PutMetricDataOutput, error) {
+	return f(ctx, in, opts...)
+}
+
 type memwatch struct {
 	put        metricPutter
 	instanceID string
@@ -109,7 +119,7 @@ func memwatchLoop() {
 		return
 	}
 	w := memwatch{
-		put:        cloudwatch.NewFromConfig(cfg),
+		put:        putMetricFunc(cloudwatch.NewFromConfig(cfg).PutMetricData),
 		instanceID: id,
 		mem:        readMemBytes,
 		pressure:   readPressureFile,

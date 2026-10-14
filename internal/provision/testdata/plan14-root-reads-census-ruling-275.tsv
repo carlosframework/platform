@@ -1,0 +1,6 @@
+# Plan 14 census ruling 275 (amadan #275, owner platform-1e, basis census-ruling-275): #275: SDK clients stored as method values; same calls, no new read. The AWS SDK clients in internal/awsinv, internal/alerting (SNS), internal/host (CloudWatch memwatch), internal/edge (Route53 DNS) and internal/steering (Route53) are now held as method values bound to the calls each package already made, instead of as whole clients, so the linker stops keeping every exported SDK method (the linux/arm64 binary is 45.7 MB, was 77.7 MB). Envelope-only: no root-read unit changed or was added, nothing runs as root that did not before, and no registry, /data, release or claim read was added, so the legacy seal stands.
+@coverage	internal/alerting	11731f92da401e275f068cc916bbded5bb9c8fd6d13aa6081173ef25e992d490
+@coverage	internal/awsinv	ff24caa8df601c6888977ccd22cb5e09a064a42b513239a9015ee7802982a90f
+@coverage	internal/edge	bbae68d643e8f24ed46127e18f19b3eef67deea5ab8d2f50059b8f3b6d056835
+@coverage	internal/host	e97a6b497c56ba6f884eebdc1a9806f053a2a88075d2c4b22ceecdeb92dfd36a
+@coverage	internal/steering	a55ccdbc5d6ee2404a50c840fa290807e012df332f14c613b08bf14d0b8e19d4

@@ -274,5 +274,16 @@ func NewSNSClient(ctx context.Context, region string) (Publisher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return sns.NewFromConfig(cfg), nil
+	return publishFunc(sns.NewFromConfig(cfg).Publish), nil
+}
+
+// publishFunc is the Publisher over one bound method value. It is not
+// `return sns.NewFromConfig(cfg), nil` on purpose: an *sns.Client stored in
+// an interface makes the linker keep every exported SNS method once
+// html/template is linked in (discussion #275, ~0.75 MB here and ~15 MB
+// across the SDK clients). A method value keeps Publish alone.
+type publishFunc func(context.Context, *sns.PublishInput, ...func(*sns.Options)) (*sns.PublishOutput, error)
+
+func (f publishFunc) Publish(ctx context.Context, in *sns.PublishInput, opts ...func(*sns.Options)) (*sns.PublishOutput, error) {
+	return f(ctx, in, opts...)
 }

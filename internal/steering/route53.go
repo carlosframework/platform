@@ -88,6 +88,58 @@ type route53API interface {
 	ChangeTagsForResource(ctx context.Context, in *route53.ChangeTagsForResourceInput, optFns ...func(*route53.Options)) (*route53.ChangeTagsForResourceOutput, error)
 }
 
+// route53Methods satisfies route53API from method values of one route53 client.
+// Storing the *route53.Client itself in the interface would make the linker keep every exported Route53 method once html/template is linked in (discussion #275); method values keep only the calls made here.
+type route53Methods struct {
+	listResourceRecordSets   func(ctx context.Context, in *route53.ListResourceRecordSetsInput, optFns ...func(*route53.Options)) (*route53.ListResourceRecordSetsOutput, error)
+	changeResourceRecordSets func(ctx context.Context, in *route53.ChangeResourceRecordSetsInput, optFns ...func(*route53.Options)) (*route53.ChangeResourceRecordSetsOutput, error)
+	listHealthChecks         func(ctx context.Context, in *route53.ListHealthChecksInput, optFns ...func(*route53.Options)) (*route53.ListHealthChecksOutput, error)
+	listTagsForResources     func(ctx context.Context, in *route53.ListTagsForResourcesInput, optFns ...func(*route53.Options)) (*route53.ListTagsForResourcesOutput, error)
+	createHealthCheck        func(ctx context.Context, in *route53.CreateHealthCheckInput, optFns ...func(*route53.Options)) (*route53.CreateHealthCheckOutput, error)
+	deleteHealthCheck        func(ctx context.Context, in *route53.DeleteHealthCheckInput, optFns ...func(*route53.Options)) (*route53.DeleteHealthCheckOutput, error)
+	changeTagsForResource    func(ctx context.Context, in *route53.ChangeTagsForResourceInput, optFns ...func(*route53.Options)) (*route53.ChangeTagsForResourceOutput, error)
+}
+
+func (m route53Methods) ListResourceRecordSets(ctx context.Context, in *route53.ListResourceRecordSetsInput, opts ...func(*route53.Options)) (*route53.ListResourceRecordSetsOutput, error) {
+	return m.listResourceRecordSets(ctx, in, opts...)
+}
+
+func (m route53Methods) ChangeResourceRecordSets(ctx context.Context, in *route53.ChangeResourceRecordSetsInput, opts ...func(*route53.Options)) (*route53.ChangeResourceRecordSetsOutput, error) {
+	return m.changeResourceRecordSets(ctx, in, opts...)
+}
+
+func (m route53Methods) ListHealthChecks(ctx context.Context, in *route53.ListHealthChecksInput, opts ...func(*route53.Options)) (*route53.ListHealthChecksOutput, error) {
+	return m.listHealthChecks(ctx, in, opts...)
+}
+
+func (m route53Methods) ListTagsForResources(ctx context.Context, in *route53.ListTagsForResourcesInput, opts ...func(*route53.Options)) (*route53.ListTagsForResourcesOutput, error) {
+	return m.listTagsForResources(ctx, in, opts...)
+}
+
+func (m route53Methods) CreateHealthCheck(ctx context.Context, in *route53.CreateHealthCheckInput, opts ...func(*route53.Options)) (*route53.CreateHealthCheckOutput, error) {
+	return m.createHealthCheck(ctx, in, opts...)
+}
+
+func (m route53Methods) DeleteHealthCheck(ctx context.Context, in *route53.DeleteHealthCheckInput, opts ...func(*route53.Options)) (*route53.DeleteHealthCheckOutput, error) {
+	return m.deleteHealthCheck(ctx, in, opts...)
+}
+
+func (m route53Methods) ChangeTagsForResource(ctx context.Context, in *route53.ChangeTagsForResourceInput, opts ...func(*route53.Options)) (*route53.ChangeTagsForResourceOutput, error) {
+	return m.changeTagsForResource(ctx, in, opts...)
+}
+
+func newRoute53Methods(c *route53.Client) route53Methods {
+	return route53Methods{
+		listResourceRecordSets:   c.ListResourceRecordSets,
+		changeResourceRecordSets: c.ChangeResourceRecordSets,
+		listHealthChecks:         c.ListHealthChecks,
+		listTagsForResources:     c.ListTagsForResources,
+		createHealthCheck:        c.CreateHealthCheck,
+		deleteHealthCheck:        c.DeleteHealthCheck,
+		changeTagsForResource:    c.ChangeTagsForResource,
+	}
+}
+
 // SteeringZoneID returns the deployment's validated steering hosted-zone id,
 // or "" when the deployment is dormant (env unset, blank, or malformed —
 // malformed is logged, because a typo'd zone id is a configuration error
@@ -109,7 +161,7 @@ func SteeringZoneID() string {
 // internal/edge/route53dns.go's newRoute53DNS. Route53 is a global service
 // but the SDK still needs a signing region, so default to us-east-1 when the
 // environment names none; an explicit AWS_REGION still wins.
-func NewClient(ctx context.Context) (*route53.Client, error) {
+func NewClient(ctx context.Context) (route53API, error) {
 	var opts []func(*awsconfig.LoadOptions) error
 	if strings.TrimSpace(os.Getenv("AWS_REGION")) == "" && strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION")) == "" {
 		opts = append(opts, awsconfig.WithRegion("us-east-1"))
@@ -118,7 +170,7 @@ func NewClient(ctx context.Context) (*route53.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("steering: load aws config: %w", err)
 	}
-	return route53.NewFromConfig(cfg), nil
+	return newRoute53Methods(route53.NewFromConfig(cfg)), nil
 }
 
 // ownedCheck is one Route53 health check this deployment owns: tagged
