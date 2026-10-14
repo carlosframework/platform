@@ -1,5 +1,29 @@
 {
   "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "v0.27.2": {
+    "Two builds at once keeps each build's socket name.": [
+      "zdd-gen-socket-names"
+    ],
+    "A long host name keeps stop-then-start updates.": [
+      "zdd-gen-socket-names"
+    ]
+  },
+  "v0.27.1": {
+    "A box with many instances no longer fails its update while it starts.": [
+      "hotfix-startup-sweep-281"
+    ]
+  },
+  "v0.27.0": {
+    "Root keeps its own record of each box's releases.": [
+      "feat/claim-root-trusted-state"
+    ],
+    "`carlos __cgexec` can appear in `ps`.": [
+      "zdd-flag-readiness-3"
+    ],
+    "After the roll, check placement on each box.": [
+      "zdd-flag-readiness-3"
+    ]
+  },
   "v0.26.0": {
     "Two builds at once, off until your deployment turns it on.": [
       "zdd-1-generations",
