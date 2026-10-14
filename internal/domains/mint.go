@@ -130,6 +130,13 @@ const mintAttempts = 5
 // materialization, which skips it): handing that id to somebody else would put
 // two objects on one identity, which is the single thing this scheme exists to
 // prevent.
+//
+// An id whose sqid is reserved (IsReservedSqid, #285) is stepped over: the
+// answer is the first id past the highest claimed one whose sqid is free. No
+// manifest or tombstone is written for the skipped id, and none is needed.
+// The skip is a pure function of the id, so every minter computes the same
+// answer, a restart changes nothing, and once a later id is minted the
+// skipped one sits below the highest claim, where nothing allocates.
 func NextAccountID(ctx context.Context, s release.Store) (int64, error) {
 	keys, err := s.List(ctx, "accounts/")
 	if err != nil {
@@ -155,7 +162,7 @@ func NextAccountID(ctx context.Context, s release.Store) (int64, error) {
 			max = m.ID
 		}
 	}
-	return max + 1, nil
+	return skipReservedIDs(max + 1), nil
 }
 
 // MintAccount allocates the next free account id and publishes its manifest,

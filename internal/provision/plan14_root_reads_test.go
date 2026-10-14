@@ -668,6 +668,12 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	// activator rows and four new ones (generation socket directories) add
 	// fourteen frozen declarations.
 	seal = "e736a5e2652cc546db02c5a385ae7da9fa8a4313d3064f6b431642431974d65d"
+	// Census overlay reserved285 (#285): envelope-only, for the reserved-sqid
+	// skip in the account allocator and its materialization log line. No
+	// root-read unit changes, so the legacy seal above stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-reserved285.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

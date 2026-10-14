@@ -48,10 +48,14 @@ func TestAuthCLI(t *testing.T) {
 	fc := newFakeConsole(t)
 	home := t.TempDir()
 	creds := filepath.Join(home, ".carlos", "credentials")
-	env := append(os.Environ(),
+	// carlosTestEnv, never os.Environ(): openStore prefers an inherited
+	// CARLOS_DEPLOYMENT_BUCKET over any dir store, so blank it (and the AWS
+	// profile) so no child can reach a real bucket.
+	env := carlosTestEnv(t,
+		"CARLOS_DEPLOYMENT_BUCKET=",
+		"AWS_PROFILE=",
 		"CARLOS_CREDENTIALS="+creds,
 		"HOME="+home,
-		"CARLOS_CONSOLE=",
 	)
 
 	run := func(args ...string) (string, error) {
@@ -128,12 +132,13 @@ func TestAuthCLI(t *testing.T) {
 func TestAccountsCreateNeedsAnOwner(t *testing.T) {
 	bin := buildCarlos(t)
 	tmp := t.TempDir()
-	env := append(os.Environ(),
+	env := carlosTestEnv(t,
+		"CARLOS_DEPLOYMENT_BUCKET=",
+		"AWS_PROFILE=",
 		"CARLOS_DEPLOYMENT_DIR="+filepath.Join(tmp, "store"),
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
 		"HOME="+tmp,
-		"CARLOS_CONSOLE=",
 	)
 	cmd := exec.Command(bin, "accounts", "create", "-name", "orphan")
 	cmd.Env = env
@@ -191,12 +196,13 @@ func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 	tmp := t.TempDir()
 	storeDir := filepath.Join(tmp, "store")
 	cmd := exec.Command(bin, "accounts", "create", "-name", "kass", "-owner", "paul@keymail.dev")
-	cmd.Env = append(os.Environ(),
+	cmd.Env = carlosTestEnv(t,
+		"CARLOS_DEPLOYMENT_BUCKET=",
+		"AWS_PROFILE=",
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
 		"HOME="+tmp,
-		"CARLOS_CONSOLE=",
 	)
 	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
 	cmd.Dir = tmp
@@ -225,6 +231,47 @@ func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 	}
 }
 
+// The headless path mints through the same allocator as the console, so it
+// steps over a reserved sqid too (#285): with 1167 the highest account in the
+// bucket, the next account is 1169 ("dew"), never 1168 ("dev").
+func TestAccountsCreateSkipsAReservedSqid(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	store := release.NewDirStore(storeDir)
+	if _, err := store.Put(t.Context(), domains.AccountManifestKey(domains.Sqid(1167)),
+		[]byte(`{"id":1167,"sqid":"`+domains.Sqid(1167)+`","name":"neighbour","created_at":"2026-08-02T09:00:00Z"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "accounts", "create", "-name", "shop", "-owner", "owner@example.com")
+	// openStore prefers CARLOS_DEPLOYMENT_BUCKET over CARLOS_DEPLOYMENT_DIR, so
+	// an inherited bucket (plus AWS credentials) would mint a real account.
+	// Blank both, so the child can only reach the dir store.
+	cmd.Env = carlosTestEnv(t,
+		"CARLOS_DEPLOYMENT_BUCKET=",
+		"AWS_PROFILE=",
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_DATA_DIR="+tmp,
+	)
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("carlos accounts create --owner: %v\n%s", err, out)
+	}
+	if _, _, err := store.Get(t.Context(), domains.AccountManifestKey("dev")); err == nil {
+		t.Fatalf("accounts create minted the reserved sqid dev:\n%s", out)
+	}
+	body, _, err := store.Get(t.Context(), domains.AccountManifestKey("dew"))
+	if err != nil {
+		t.Fatalf("no manifest at accounts/dew/ (%v):\n%s", err, out)
+	}
+	var m domains.AccountManifest
+	if err := json.Unmarshal(body, &m); err != nil || m.ID != 1169 || m.Name != "shop" {
+		t.Fatalf("manifest = %+v (%v), want shop at id 1169", m, err)
+	}
+}
+
 // A padded name is trimmed BEFORE it is validated or minted — the gate and
 // the write must agree on what "the name" is. Before this fix, -name "
 // kass " passed ValidAccountName on the trimmed copy but handed the
@@ -236,6 +283,8 @@ func TestAccountsCreateTrimsTheNameBeforeMinting(t *testing.T) {
 	storeDir := filepath.Join(tmp, "store")
 	cmd := exec.Command(bin, "accounts", "create", "-name", " kass ", "-owner", "paul@keymail.dev")
 	cmd.Env = carlosTestEnv(t,
+		"CARLOS_DEPLOYMENT_BUCKET=",
+		"AWS_PROFILE=",
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
 		"CARLOS_DATA_DIR="+tmp,
 	)
@@ -282,13 +331,16 @@ func TestAccountsCreateUsesTheLoggedInIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(bin, "accounts", "create", "-name", "kass")
-	cmd.Env = append(os.Environ(),
+	cmd.Env = carlosTestEnv(t,
+		// No deployment store of any kind: the console owns the bucket write
+		// on this path, and a laptop has none configured. Blanked rather than
+		// left out, so an inherited bucket (or dir) can never be reached.
+		"CARLOS_DEPLOYMENT_BUCKET=",
+		"CARLOS_DEPLOYMENT_DIR=",
+		"AWS_PROFILE=",
 		"CARLOS_CREDENTIALS="+creds,
 		"CARLOS_DATA_DIR="+tmp,
 		"HOME="+tmp,
-		"CARLOS_CONSOLE=",
-		// Deliberately no CARLOS_DEPLOYMENT_DIR: the console owns the bucket
-		// write on this path, and a laptop has no deployment store configured.
 	)
 	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
 	cmd.Dir = tmp

@@ -80,6 +80,15 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 				"not a new account", key, sqid, m.Sqid, m.ID, domains.Sqid(m.ID))
 			continue
 		}
+		// A live account holding a reserved sqid (#285). The allocator never
+		// mints one, so this fires only if the list grows over an existing
+		// account or a manifest was written by hand. The account is left alone,
+		// as the ruling says; this line is what makes it visible on every
+		// console start instead of surfacing as broken DNS.
+		if !m.Deleted() && domains.IsReservedSqid(m.Sqid) {
+			log.Printf("console: account %s (id %d) has a reserved sqid; its hostnames under the apps domain "+
+				"collide with platform infrastructure (#285)", m.Sqid, m.ID)
+		}
 		// Everything the row and the manifest can say to each other. Only the
 		// last case — never seen here, and live — falls through to birth.
 		switch {
