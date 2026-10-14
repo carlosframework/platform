@@ -18,8 +18,8 @@ plans 1 to 6, in `platform-design-zero-downtime-deploys`.
 - **AWS profiles.** Assumed-role profiles need the Bash sandbox off for that
   command. Dev is profile `kass`. The flagship is profile `keymail`.
 - **Order.** Boxes first, then the console's swap-policy settings, then the
-  flag: dev, then `bab/adopt-probe` on the flagship, then the rest of the
-  flagship. The deploy docs and release notes carry the migrations rule
+  flag: dev, then one flagship box with a fresh probe app (Gate F), then the
+  rest of the flagship. The deploy docs and release notes carry the migrations rule
   before the flag goes on across the fleet. Plan 5 keeps the flag off
   outside dev until this plan has merged.
 - **The flag.** `CARLOS_SWAP=overlap` in a box's `/etc/carlos/host.env`. Only
@@ -1049,6 +1049,15 @@ first. The unit is `carlos-edge` and it loads `/etc/carlos/host.env`
 Restarting `carlos-edge` stops every instance on the box (spec section 10).
 Each wakes on its next request.
 
+To revert a box, remove the `CARLOS_SWAP=` line from `/etc/carlos/host.env`
+and restart `carlos-edge`. Then remove the last generation's leftover `g<n>/`
+directory under each instance's run directory,
+`/run/carlos/instances/<host>/g<n>/`. Dev round 5 (#272) found that the
+flag-off restart leaves it behind with a stale `app.sock`. Nothing uses a
+`g<n>/` directory with the flag off, so it stays until a reboot. List what is
+left with `ls -d /run/carlos/instances/*/g[0-9]*/` after the restart, and
+remove each one.
+
 Then run the probe below against a dev app. Create one with:
 
 ```bash
@@ -1071,19 +1080,45 @@ dash means the box did not arm (see the dash note above).
 
 ## Gate F: the flagship probe box
 
+**Status: passed on annie-welding (`ie`) on 2026-10-14 (#272). annie stays
+armed.** The first attempt, on 2026-10-13, was reverted. The retry ran the
+probe against a fresh app, as below. Its arm restart left one tenant's lease
+held for 15 minutes; that is the edge restart, not the flag (#292).
+
 Needs Paul's approval, naming the box and its region. The approval also
-names the probe's app actions: flipping `bab/adopt-probe`'s swap policy to
-`hold` and back, and four deploys of it. **Do not start this gate while the
-"Before Gate E: owed" list has an open item that Paul has not waived.**
+names the probe's app actions: creating a throwaway app in `bab` with one
+instance on that box, flipping its swap policy to `hold` and back, four
+deploys of it, and deleting it afterwards. **Do not start this gate while
+the "Before Gate E: owed" list has an open item that Paul has not waived.**
 
-Find the probe's region with:
+**Use a fresh app with no program history, not `bab/adopt-probe`.**
+adopt-probe's recorded program is `adoptprobe`, so root refuses a zddprobe
+build for it as the wrong program unless that build is shipped with
+`carlos ship --program-change`, which `carlos deploy` cannot do. That
+refusal, not a slow root pass, is what stopped zdd-1 in the first Gate F:
+root logged `wrong program` and restored the old build, and the watch timed
+out waiting for an install that would never come.
 
-```bash
-carlos instances list --app adopt-probe --account bab --console https://console.carloku.com
-```
+The 2026-10-14 retry set the app up like this:
 
-(REGION column; the instance is `probe1.bab.oncarlos.com`.) The flagship
-boxes, profile `keymail`:
+1. Create the app in `bab` through the console's New app form, with no
+   region. It was `bab/zdd-probe`.
+2. An operator runs `carlos instances enable --app zdd-probe --account bab`,
+   then creates one instance:
+
+   ```bash
+   carlos instances create --app zdd-probe --account bab --host zddprobe1.bab.oncarlos.com --console https://console.carloku.com
+   ```
+
+3. Check it landed on the gate's box: `carlos instances list --app zdd-probe
+   --account bab --console https://console.carloku.com` shows that box's
+   region (the retry's was "Ireland · Dublin"), and only that box's edges
+   file lists the host.
+4. A new host may not resolve yet. While DNS lags, point the load at the
+   box's public IPv4 with `RESOLVE` (see "The probe"):
+   `RESOLVE=zddprobe1.bab.oncarlos.com:443:<box IP>`.
+
+The flagship boxes, profile `keymail`:
 
 | box | instance id | region |
 | --- | --- | --- |
@@ -1099,8 +1134,15 @@ Run Gate E's flag command against that one box with `--profile keymail` and
 its region. Then run the probe with:
 
 ```bash
-APP=adopt-probe ACCOUNT=bab CONSOLE=https://console.carloku.com HOST=probe1.bab.oncarlos.com
+APP=zdd-probe ACCOUNT=bab CONSOLE=https://console.carloku.com HOST=zddprobe1.bab.oncarlos.com
+RESOLVE=zddprobe1.bab.oncarlos.com:443:<box IP>   # only while DNS lags
 ```
+
+Afterwards, delete the app: `carlos apps delete zdd-probe --account bab
+--console https://console.carloku.com`. On 2026-10-14 the retry then removed
+the instance's leftovers on annie by hand (its instance, builds, links, data
+and `/data/programs/` file) and its bucket object, and checked that no
+`g<n>/` directory was left. An empty `carlos-instances-zddprobe1…slice` stayed.
 
 ## Gate G: the rest of the flagship
 
@@ -1116,8 +1158,8 @@ is Tito's operator's call; do not touch Tito's boxes from here.
 ## The probe
 
 Spec section 12: zero failed requests under continuous load, and no request
-held longer than a normal response. Run it at Gate E (dev) and Gate F
-(`adopt-probe`).
+held longer than a normal response. Run it at Gate E (dev) and Gate F (a
+fresh app on the flagship box, never `adopt-probe`; see Gate F for why).
 
 ### 1. Build the probe app, in scratch
 
@@ -1142,7 +1184,8 @@ done
 ### 2. A load phase
 
 Four request loops for the given seconds, cache-busted, logging status and
-time:
+time. With `RESOLVE` set (`<host>:443:<box IP>`), curl skips DNS and goes
+straight to that box:
 
 ```bash
 load() { # usage: load <phase> <secs>
@@ -1150,7 +1193,7 @@ load() { # usage: load <phase> <secs>
   for i in 1 2 3 4; do
     ( end=$((SECONDS+$2)); n=0
       while [ $SECONDS -lt $end ]; do n=$((n+1))
-        curl -s -o /dev/null -m 35 -w '%{http_code} %{time_total}\n' "https://$HOST/?zdd=$1-$i-$n" >> "$TMPDIR/zdd-probe/$1/load-$i.log"
+        curl -s ${RESOLVE:+--resolve "$RESOLVE"} -o /dev/null -m 35 -w '%{http_code} %{time_total}\n' "https://$HOST/?zdd=$1-$i-$n" >> "$TMPDIR/zdd-probe/$1/load-$i.log"
       done ) &
   done
   wait
@@ -1199,7 +1242,8 @@ rerun the hold phase once with the policy already set.
 rm -rf "$TMPDIR/zdd-probe"
 ```
 
-On dev, run `carlos apps delete zdd-probe` once Paul is done with it.
+On dev, run `carlos apps delete zdd-probe` once Paul is done with it. On
+the flagship, delete the Gate F app as Gate F says.
 
 ## Names checked against this branch
 

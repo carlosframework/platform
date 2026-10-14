@@ -332,7 +332,32 @@ func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *w
 		err := w.proc.Stop(stopCtx)
 		w.stopOutcome.mainStop, w.stopOutcome.mainExited = err == nil, w.proc.Exited()
 	}
-	if (a.gens || w.genUnproven || w.proc != nil) && !a.failedWakeStopped(rt, w.gen, w.proc, w.launchLayout) {
+	// An aborted or failed start of the host's original run unit that root
+	// may still carry out (#292, Astra P1): cancelling the client's /start
+	// leaves a start job systemd queued, and released over it, the lease
+	// would let that job launch a writer no lease covers. The unit is
+	// stopped (a stop job replaces the queued start) and proven gone on a
+	// budget of its own first. Unproven, the lease is KEPT: retained below
+	// and retried by the reaper, and at worst left to its TTL. A stall is
+	// the safe outcome; two writers are not.
+	legacy := w.proc == nil && w.legacyUncertain && !w.genUnproven
+	if legacy {
+		if err := a.legacyRunGone(rt); err != nil {
+			log.Printf("activator: %s: the aborted start's unit is not proven stopped (%v); keeping the lease until it is", rt.Host, err)
+			w.stopOutcome.mainExited = false
+			w.stopOutcome.uncertain = true
+			a.mu.Lock()
+			if a.unprovenWakes == nil {
+				a.unprovenWakes = make(map[string]*unprovenWake)
+			}
+			a.unprovenWakes[rt.Host] = &unprovenWake{rt: rt, gen: w.gen, lease: lease, rep: w.rep, build: w.spawnIdentity,
+				layout: w.launchLayout, legacy: true}
+			a.mu.Unlock()
+			return
+		}
+		w.stopOutcome.mainStop, w.stopOutcome.mainExited = true, true
+	}
+	if !legacy && (a.gens || w.genUnproven || w.proc != nil) && !a.failedWakeStopped(rt, w.gen, w.proc, w.launchLayout) {
 		// Its leader did not exit (ErrStillRunning, a failed kill) or its
 		// child is not proven empty.
 		w.stopOutcome.mainExited = false
@@ -359,5 +384,5 @@ func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *w
 		w.stopOutcome.leaseReleased = w.stopOutcome.replicaClosed
 		return
 	}
-	w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+	w.stopOutcome.leaseReleased = a.giveBack(ctx, rt.Host, lease)
 }

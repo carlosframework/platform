@@ -362,6 +362,21 @@ func (b *SplitBackend) KillGen(ctx context.Context, rt registry.Route, n uint64)
 	return k.KillGen(ctx, rt, n)
 }
 
+// LegacyRunGone is legacyRunProver for the composed backend (#292): an
+// exec row's nested run unit is the exec side's to stop and prove. A
+// unit-backed row never starts a carlos-instance@ unit, so it refuses
+// rather than claiming a proof.
+func (b *SplitBackend) LegacyRunGone(ctx context.Context, rt registry.Route) error {
+	if rt.Backing == registry.BackingUnit {
+		return fmt.Errorf("%s: a unit-backed row has no instance run unit: %w", rt.Host, errNoLegacyProof)
+	}
+	p, ok := b.Exec.(legacyRunProver)
+	if !ok {
+		return fmt.Errorf("%s: %w", rt.Host, errNoLegacyProof)
+	}
+	return p.LegacyRunGone(ctx, rt)
+}
+
 // Layout implements Classifier for the composed backend: a unit-backed row
 // is always today's flat unit shape (the exec-only layouts do not apply to
 // it), and an exec row defers to the exec side's own classification.

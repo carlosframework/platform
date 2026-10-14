@@ -28,9 +28,26 @@ type fakeCtl struct {
 	// simulate a client that disconnects the instant systemctl start
 	// answers (fix round 1, item 4).
 	onStart func()
+	// before, keyed by a verb (args[0]), runs once, synchronously, before
+	// that verb's call is recorded: a test holds a handler there.
+	before map[string]func()
+	// unseenCancel models a handler that has not yet seen its client go
+	// (#292): its systemctl calls run although the request's context is
+	// done, the race exec.CommandContext cannot close on its own.
+	unseenCancel bool
 }
 
 func (f *fakeCtl) run(ctx context.Context, args ...string) (string, error) {
+	f.mu.Lock()
+	var pre func()
+	if len(args) > 0 && f.before[args[0]] != nil {
+		pre = f.before[args[0]]
+		delete(f.before, args[0])
+	}
+	f.mu.Unlock()
+	if pre != nil {
+		pre()
+	}
 	f.mu.Lock()
 	line := strings.Join(args, " ")
 	f.calls = append(f.calls, line)
@@ -38,6 +55,7 @@ func (f *fakeCtl) run(ctx context.Context, args ...string) (string, error) {
 	if len(args) > 0 && args[0] == "start" && f.onStart != nil {
 		hook, f.onStart = f.onStart, nil
 	}
+	unseen := f.unseenCancel
 	f.mu.Unlock()
 	if hook != nil {
 		hook()
@@ -47,7 +65,7 @@ func (f *fakeCtl) run(ctx context.Context, args ...string) (string, error) {
 	// must behave the same way, or a test cannot tell a handler that used
 	// the request's context apart from one that used a detached one (fix
 	// round 1, item 4).
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !unseen {
 		return "", ctx.Err()
 	}
 	f.mu.Lock()

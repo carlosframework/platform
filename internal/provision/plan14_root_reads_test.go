@@ -674,6 +674,16 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-reserved285.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-292.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census ruling 292 (amadan #292, platform-1e, extended): the agent's
+	// shutdown gates, the legacy run unit's termination proof, the retried
+	// conditional lease release, and root's per-host ordering of legacy run
+	// starts against stops (type Server, J2,J4). Eight changed activator
+	// rows, three new proof units and the reclassified instance-control
+	// Server declaration add twelve frozen declarations.
+	seal = "3b2506dd2ab3986d0df0ceda7f596e5a46ea4d1dfbc17b1d0fd8d5f176e8038d"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

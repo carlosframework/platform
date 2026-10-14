@@ -594,8 +594,12 @@ func TestAFencedWakeReleasesUnderALiveContext(t *testing.T) {
 	}
 }
 
-// Flag off: Shutdown keeps today's rule and does not wait for a waking entry.
-func TestShutdownLeavesAWakingEntryWithSwapOff(t *testing.T) {
+// Flag off: Shutdown joins a waking entry exactly as it does with swaps on
+// (#292). It used to leave one to resolve on its own, and the agent then
+// exited with the wake still holding its lease. Here the start ignores its
+// cancelled context, so Shutdown must wait it out, stop what it woke and
+// give the lease back under a live context.
+func TestShutdownJoinsAWakingEntryWithSwapOff(t *testing.T) {
 	a, b, _, _ := testActivator(t, time.Hour)
 	gate := make(chan struct{})
 	b.startGate = gate
@@ -610,18 +614,29 @@ func TestShutdownLeavesAWakingEntryWithSwapOff(t *testing.T) {
 	go func() { a.Shutdown(context.Background()); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("Shutdown waited for a waking entry with swaps off")
+		t.Fatal("Shutdown returned while a wake was still spawning, with swaps off")
+	case <-time.After(100 * time.Millisecond):
 	}
 	close(gate)
-	waitFor(t, "the wake to finish", func() bool {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		e := a.entries[host]
-		return e != nil && e.state == actAwake
-	})
-	a.Bounce(host)
-	waitFor(t, "cleanup", func() bool { return a.entryCount() == 0 })
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown never returned")
+	}
+	if !b.lastProc().isStopped() {
+		t.Fatal("the woken child outlived Shutdown")
+	}
+	if got := b.releaseCount(); got != 1 {
+		t.Fatalf("lease releases = %d, want 1", got)
+	}
+	for _, err := range b.releaseCtxErrors() {
+		if err != nil {
+			t.Fatalf("the lease was released under a dead context (%v)", err)
+		}
+	}
+	if n := a.entryCount(); n != 0 {
+		t.Fatalf("Shutdown left %d entr(ies) behind", n)
+	}
 }
 
 // execGenBackend wakes through a real ExecBackend's StartGen (a placed flat

@@ -317,3 +317,80 @@ func TestPlan14Zddr4OverlayPreservesLegacySeal(t *testing.T) {
 		t.Fatal("unapproved legacy fingerprint accepted")
 	}
 }
+
+// Census ruling 292 (amadan #292, platform-1e, extended): the edge-restart
+// lease overlay, loaded after reserved285, the last overlay before it.
+func TestPlan14Overlay292PreservesLegacySeal(t *testing.T) {
+	root := censusRoot(t)
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv", "plan14-root-reads-zddr4.tsv", "plan14-root-reads-reserved285.tsv"} {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if errs := checkRootReadLegacy(inv, "e736a5e2652cc546db02c5a385ae7da9fa8a4313d3064f6b431642431974d65d"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	original := make(map[string]bool, len(inv.Legacy))
+	for hash := range inv.Legacy {
+		original[hash] = true
+	}
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-292.tsv", &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	for hash := range original {
+		if !inv.Legacy[hash] {
+			t.Fatalf("292 removed original freeze %s", hash)
+		}
+	}
+	if len(inv.Legacy) != len(original)+12 {
+		t.Fatal("census ruling 292 permits exactly twelve new frozen declarations")
+	}
+	// Census ruling 292 seal: eight changed activator rows (begin,
+	// BeginSidecarRequest, doWake, sweepOnce, wake, spawnUnitFrom,
+	// cleanupFailedWake, reapUnprovenWake), three new proof units
+	// (ExecBackend.LegacyRunGone, SplitBackend.LegacyRunGone,
+	// legacyRunGone) and instance-control's Server declaration.
+	const seal = "3b2506dd2ab3986d0df0ceda7f596e5a46ea4d1dfbc17b1d0fd8d5f176e8038d"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	agent := []string{
+		"internal/activator/activator.go:Service.BeginSidecarRequest",
+		"internal/activator/activator.go:Service.begin",
+		"internal/activator/activator.go:Service.doWake",
+		"internal/activator/activator.go:Service.sweepOnce",
+		"internal/activator/activator.go:Service.wake",
+		"internal/activator/backend_exec.go:ExecBackend.spawnUnitFrom",
+		"internal/activator/backend_exec.go:ExecBackend.LegacyRunGone",
+		"internal/activator/backend_unit.go:SplitBackend.LegacyRunGone",
+		"internal/activator/containment.go:Service.legacyRunGone",
+		"internal/activator/maintenance.go:Service.cleanupFailedWake",
+		"internal/activator/opset.go:Service.reapUnprovenWake",
+	}
+	const boundary = "Boundary: agent-side shutdown gates running as carlos; they refuse or stop new work once shutdown begins, and a cancelled wake releases its lease; no new read and no root decision; plus the legacy run unit's termination proof (systemctl show state and cgroup.events, as the exit observer reads), and a retried conditional lease delete of the same record."
+	const rootClause = "Boundary: root's legacy start/stop serialisation per host: a stop fences, cancels and joins that host's in-flight legacy starts before its systemd stop; stop-only direction, no new start, path or read."
+	check := func(key, rev3, suffix string) {
+		t.Helper()
+		e, ok := inv.Entries[key]
+		if !ok || e.Class != "legacy" || e.Task != "accepted-legacy" || !strings.HasPrefix(e.Basis, "accepted-legacy;rev3="+rev3+";") || !strings.HasSuffix(e.Basis, suffix) {
+			t.Fatalf("wrong 292 disposition for %s: %+v", key, e)
+		}
+		if f, ok := inv.Frozen[key]; !ok || rootReadLegacyFingerprint(f) != rootReadLegacyFingerprint(e) {
+			t.Fatalf("%s is not frozen as classified", key)
+		}
+	}
+	for _, key := range agent {
+		check(key, "census-ruling-292", boundary)
+	}
+	check("internal/instancectl/server.go:type Server", "census-ruling-292,J2,J4", rootClause)
+	for _, key := range []string{"internal/activator/activator.go:Service.begin", "internal/activator/activator.go:Service.wake"} {
+		if !strings.Contains(inv.Entries[key].Basis, "claim wakes are cancelled at shutdown with swaps off, matching the fence path; stop-only, and the lease is released.") {
+			t.Fatalf("%s lacks the claims note", key)
+		}
+	}
+	inv.Legacy[strings.Repeat("0", 64)] = true
+	if errs := checkRootReadLegacy(inv, seal); len(errs) == 0 {
+		t.Fatal("unapproved legacy fingerprint accepted")
+	}
+}

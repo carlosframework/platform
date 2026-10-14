@@ -352,6 +352,12 @@ The first release that understands app regions is v0.23.0.
 6. Turn the switch on. Re-run step 5 after any period with the switch off,
    and whenever a new region becomes eligible.
 
+**#292: instance-control changes.** The release carrying #292 changes
+`carlos-instance-control`: it orders a host's legacy run starts against
+its stops. So the service must restart on roll. A box whose updater is
+v0.26.0 or later does that itself, so no manual step is needed; an older
+updater needs the hand restart described under "Old updaters" above.
+
 ### Tenant email senders, plan 2 of 5 (2026-09-21)
 
 This release turns the one implicit per-app email sender into an explicit

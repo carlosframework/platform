@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
@@ -116,6 +117,18 @@ type Server struct {
 	genMu       sync.Mutex
 	genStarting map[string]bool
 
+	// Legacy run start attempts per host (legacystart.go, #292): the
+	// starts in flight, the stops in progress, and each host's barrier,
+	// the accept order of the latest stop's request. connSeq numbers
+	// connections in accept order.
+	legacyMu       sync.Mutex
+	legacyStarts   map[string]map[*legacyAttempt]struct{}
+	legacyStopping map[string]int
+	legacyBarrier  map[string]uint64
+	connSeq        atomic.Uint64
+	// legacyJoin overrides legacyJoinBudget; tests shorten it.
+	legacyJoin time.Duration
+
 	mu     sync.Mutex
 	report ProbeReport
 	probed bool
@@ -203,7 +216,11 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, hostApp func(s
 // yields vetted connections.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	vetted := &vettedListener{Listener: ln, ok: s.peerOK, logf: s.logf}
-	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ConnContext: requestConnContext}
+	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ConnContext: s.connContext}
+	// One request per connection (#292): a connection's accept order is the
+	// request's (connContext), which the legacy start fence relies on, so a
+	// client may not reuse one. The agent's client never does.
+	srv.SetKeepAlivesEnabled(false)
 	go func() {
 		<-ctx.Done()
 		srv.Close()
@@ -436,6 +453,17 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if req.role == RoleRun {
+		// An attempt a /stop of this host can cancel and join, and that a
+		// stop which has already run refuses (legacystart.go, #292).
+		attempt, finish, err := s.beginLegacyStart(ctx, req.host, requestSeq(ctx))
+		if err != nil {
+			http.Error(w, "start: "+err.Error(), http.StatusConflict)
+			return
+		}
+		defer finish()
+		ctx = attempt
+	}
 	unit := UnitName(req.role, req.host)
 	// A sidecar naming its generation's staged build, or a run unit naming
 	// the build its cold wake recorded, is validated before anything is
@@ -468,6 +496,12 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		s.logf("instance-control: %s: slice populated, leaving its limit to the generation owner", req.host)
 	} else if err := s.setTier(ctx, req.host, req.tier); err != nil {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	// Never submitted once cancelled (#292): a /stop of this host cancels
+	// the attempt before it joins it, and the client may have gone.
+	if err := ctx.Err(); err != nil {
+		http.Error(w, "start: cancelled before it was submitted: "+err.Error(), http.StatusConflict)
 		return
 	}
 	if out, err := s.Systemctl(ctx, "start", unit); err != nil {
@@ -616,6 +650,21 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	if req.gen != 0 {
 		s.stopGen(w, r, req)
 		return
+	}
+	if req.role == RoleRun {
+		// Every start of this host's run unit in flight is cancelled and
+		// joined first, and earlier requests' starts are refused from here
+		// on (legacystart.go, #292): once this answers, no start from an
+		// earlier request can still be submitted, and the stop below
+		// replaces any job a joined start had submitted.
+		release, err := s.fenceLegacyStarts(r.Context(), req.host)
+		defer release()
+		if err != nil {
+			// Stopped anyway, but not proven final: a start may follow.
+			_, _ = s.Systemctl(r.Context(), "stop", UnitName(req.role, req.host))
+			http.Error(w, "stop: "+err.Error(), http.StatusBadGateway)
+			return
+		}
 	}
 	if out, err := s.Systemctl(r.Context(), "stop", UnitName(req.role, req.host)); err != nil {
 		http.Error(w, "stop: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)

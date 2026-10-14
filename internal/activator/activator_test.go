@@ -34,6 +34,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 
@@ -243,6 +244,8 @@ func (p *fakeProc) exit() {
 type fakeLease struct {
 	rep *fakeRep
 	b   *fakeBackend // records the sync interval the wake threads through
+	// owed: a Release failed and RetryRelease has not yet landed. Under b.mu.
+	owed bool
 }
 
 func (l *fakeLease) Replicate(_ context.Context, _ string, syncInterval time.Duration) (Rep, error) {
@@ -272,10 +275,67 @@ func (l *fakeLease) Err() error {
 func (l *fakeLease) Release(ctx context.Context) error {
 	if l.b != nil {
 		l.b.mu.Lock()
-		l.b.releases++
+		defer l.b.mu.Unlock()
 		l.b.releaseCtxErrs = append(l.b.releaseCtxErrs, ctx.Err())
-		l.b.mu.Unlock()
+		if len(l.b.releaseErrs) > 0 {
+			err := l.b.releaseErrs[0]
+			l.b.releaseErrs = l.b.releaseErrs[1:]
+			l.owed = true
+			return err
+		}
+		l.b.releases++
+		l.b.queuedAtRelease = append(l.b.queuedAtRelease, l.b.queuedJobs)
 	}
+	return nil
+}
+
+// RetryRelease is lease.Held's: it discharges what a failed Release left
+// owed, and counts as the release once it lands.
+func (l *fakeLease) RetryRelease(context.Context) error {
+	if l.b == nil {
+		return nil
+	}
+	l.b.mu.Lock()
+	defer l.b.mu.Unlock()
+	l.b.retries++
+	if !l.owed {
+		return nil
+	}
+	if len(l.b.retryErrs) > 0 {
+		err := l.b.retryErrs[0]
+		l.b.retryErrs = l.b.retryErrs[1:]
+		if l.b.leaseLapsed {
+			l.owed = false
+			return fmt.Errorf("%w: %w", lease.ErrReleaseLapsed, err)
+		}
+		return err
+	}
+	l.owed = false
+	l.b.releases++
+	l.b.queuedAtRelease = append(l.b.queuedAtRelease, l.b.queuedJobs)
+	return nil
+}
+
+// LegacyRunGone is ExecBackend's: the legacy run unit's stop, which
+// replaces a queued start job, and its proof.
+func (b *fakeBackend) LegacyRunGone(ctx context.Context, _ registry.Route) error {
+	b.mu.Lock()
+	b.legacyStops++
+	block := b.legacyBlock
+	b.mu.Unlock()
+	if block {
+		<-ctx.Done()
+		b.mu.Lock()
+		b.legacyEnded++
+		b.mu.Unlock()
+		return ctx.Err()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.legacyStopErr != nil {
+		return b.legacyStopErr
+	}
+	b.queuedJobs = 0
 	return nil
 }
 
@@ -306,8 +366,40 @@ type fakeBackend struct {
 	seedRoutes   []registry.Route
 	startErr     error
 	startGate    chan struct{} // when non-nil, Start() blocks until closed
-	reps         []*fakeRep
-	procs        []*fakeProc
+	// startQueued, when non-nil, blocks Start() until it is closed or the
+	// wake's context ends. It models a nested legacy start whose systemctl
+	// start job systemd has queued behind an edge restart (#292). The
+	// instance-control client gives up when its context does, but the
+	// queued job SURVIVES that: a cancelled start counts one in queuedJobs
+	// and answers as ExecBackend does (no process, legacyStartUncertain).
+	// Only LegacyRunGone, the unit's stop, clears it.
+	startQueued chan struct{}
+	queuedJobs  int
+	// legacyStops counts LegacyRunGone calls; legacyStopErr is what they
+	// answer (an unproven stop) while set.
+	legacyStops   int
+	legacyStopErr error
+	// legacyBlock holds every LegacyRunGone until its context ends (a
+	// stop that never proves); legacyEnded counts those that returned.
+	legacyBlock bool
+	legacyEnded int
+	// startLegacyFail fails every Start as a legacy run unit's start root
+	// may still carry out, at once, outside any shutdown.
+	startLegacyFail bool
+	// leaseLapsed: the owed records have passed their expiry, so a retry
+	// that fails again answers lease.ErrReleaseLapsed, as lease.Held does.
+	leaseLapsed bool
+	// queuedAtRelease is queuedJobs at each lease release that landed: a
+	// release over a still-queued job is the single-writer violation.
+	queuedAtRelease []int
+	// releaseErrs fails the next Release calls, in order (a store that
+	// refuses or times out the DELETE); retryErrs does the same for
+	// RetryRelease. retries counts RetryRelease calls.
+	releaseErrs []error
+	retryErrs   []error
+	retries     int
+	reps        []*fakeRep
+	procs       []*fakeProc
 	// syncIntervals records, per wake, the replication-class tick doWake
 	// threads into Replicate() — the ladder's seam assertion.
 	syncIntervals []time.Duration
@@ -470,11 +562,12 @@ func (b *fakeBackend) Seed(_ context.Context, rt registry.Route) error {
 	return b.seedErr
 }
 
-func (b *fakeBackend) Start(_ context.Context, rt registry.Route) (Proc, string, error) {
+func (b *fakeBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
 	b.mu.Lock()
 	b.starts++
 	b.order = append(b.order, "start:instance")
 	gate := b.startGate
+	queued := b.startQueued
 	fn := b.execVerFn
 	startErr := b.startErr
 	proc := &fakeProc{label: "instance", rec: b, stuck: b.procStuck}
@@ -484,8 +577,24 @@ func (b *fakeBackend) Start(_ context.Context, rt registry.Route) (Proc, string,
 	if startErr != nil {
 		return nil, "", startErr
 	}
+	b.mu.Lock()
+	legacyFail := b.startLegacyFail
+	b.mu.Unlock()
+	if legacyFail {
+		return nil, "", markLegacyStartUncertain(markStartUncertain(fmt.Errorf("%s: start unit: root did not answer", rt.Host)))
+	}
 	if gate != nil {
 		<-gate
+	}
+	if queued != nil {
+		select {
+		case <-queued:
+		case <-ctx.Done():
+			b.mu.Lock()
+			b.queuedJobs++
+			b.mu.Unlock()
+			return nil, "", markLegacyStartUncertain(markStartUncertain(fmt.Errorf("%s: start unit: %w", rt.Host, ctx.Err())))
+		}
 	}
 	ver := ""
 	if fn != nil {

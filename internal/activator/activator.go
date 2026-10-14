@@ -75,6 +75,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -251,6 +252,95 @@ func releaseLease(ctx context.Context, lease Lease) error {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseBudget)
 	defer cancel()
 	return lease.Release(rctx)
+}
+
+// releaseRetrier is the OPTIONAL half of Lease that a failed Release
+// leaves something to retry with (#292, Astra P3): lease.Held.Release
+// spends its handle even when the DELETE fails, so the same conditional
+// delete is re-issued through RetryRelease. execLease has it.
+type releaseRetrier interface {
+	RetryRelease(ctx context.Context) error
+}
+
+// owedRelease is a lease whose release failed: kept, and retried by
+// finishPendingStops (the sweep, and Shutdown's polling) until it lands or
+// Shutdown's budget ends. busy marks a retry in flight; lastLog paces the
+// failure lines. Both under a.mu.
+type owedRelease struct {
+	host    string
+	lease   releaseRetrier
+	busy    bool
+	lastLog time.Time
+}
+
+// giveBack is releaseLease for a lease the agent holds for host, with a
+// failure kept as an obligation instead of forgotten (#292, Astra P3).
+// It reports whether the release landed now.
+func (a *Service) giveBack(ctx context.Context, host string, lease Lease) bool {
+	err := releaseLease(ctx, lease)
+	if err != nil {
+		a.oweRelease(host, lease, err)
+	}
+	return err == nil
+}
+
+// oweRelease records a failed release of host's lease for retry. A lease
+// that cannot retry is left to its TTL, as before. Never called with a.mu
+// held.
+func (a *Service) oweRelease(host string, lease Lease, err error) {
+	r, ok := lease.(releaseRetrier)
+	if !ok {
+		log.Printf("activator: %s: giving the lease back failed: %v (the lease's TTL frees it)", host, err)
+		return
+	}
+	log.Printf("activator: %s: giving the lease back failed: %v; retrying it", host, err)
+	a.mu.Lock()
+	if a.owedReleases == nil {
+		a.owedReleases = make(map[*owedRelease]struct{})
+	}
+	a.owedReleases[&owedRelease{host: host, lease: r, lastLog: time.Now()}] = struct{}{}
+	a.mu.Unlock()
+}
+
+// retryOwedReleasesLocked starts one retry of every owed release that has
+// none in flight. The caller holds a.mu.
+func (a *Service) retryOwedReleasesLocked() {
+	for o := range a.owedReleases {
+		if o.busy {
+			continue
+		}
+		o.busy = true
+		go a.retryOwedRelease(o)
+	}
+}
+
+// retryOwedRelease is one conditional retry, under the release budget of
+// its own. Landed, or no longer ours to release, the obligation goes.
+func (a *Service) retryOwedRelease(o *owedRelease) {
+	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseBudget)
+	err := o.lease.RetryRelease(ctx)
+	cancel()
+	// A record past its own expiry is retired even though the delete still
+	// fails (lease.ErrReleaseLapsed): the lease is free to any acquirer by
+	// then, and a persistent refusal must not keep obligations forever.
+	lapsed := errors.Is(err, lease.ErrReleaseLapsed)
+	a.mu.Lock()
+	o.busy = false
+	logIt := err == nil || lapsed || time.Since(o.lastLog) >= 30*time.Second
+	if err == nil || lapsed {
+		delete(a.owedReleases, o)
+	} else if logIt {
+		o.lastLog = time.Now()
+	}
+	a.mu.Unlock()
+	switch {
+	case err == nil:
+		log.Printf("activator: %s: lease given back on retry", o.host)
+	case lapsed:
+		log.Printf("activator: %s: lease release retired, never deleted: %v", o.host, err)
+	case logIt:
+		log.Printf("activator: %s: retrying the lease's release: %v", o.host, err)
+	}
 }
 
 // leaseHealth is the OPTIONAL half of Lease: a held lease that can say
@@ -1010,6 +1100,10 @@ const configRefusedRetryAfter = 30
 var errWakeTimeout = errors.New("timed out waiting for instance wake")
 var errStartupStopped = errors.New("activator stopped during startup")
 
+// errShuttingDown refuses a request once Shutdown has begun (#292): nothing
+// wakes, and nothing is recycled, after the agent has started going away.
+var errShuttingDown = errors.New("activator: the agent is shutting down")
+
 // Service is the activator (Eleven's activatorSvc). It structurally satisfies
 // the edge package's Activator interface — the edge never imports this
 // package: the dependency points activator→edge only (backend_exec.go takes
@@ -1060,7 +1154,16 @@ type Service struct {
 	// shuttingDown is set by Shutdown before it stops anything, and read by
 	// the supervised-respawn goroutines: the agent is going away, so nothing
 	// new may be spawned against a DB whose lease is about to be released.
+	// begin, WakeWorker, wake and the sweep read it too, with swaps on or
+	// off (#292): once it is set nothing wakes, and an exited child is
+	// Shutdown's to stop, never recycled as an unexpected exit.
 	shuttingDown bool
+	// shutdownCtx is Shutdown's budget, set with shuttingDown: a legacy
+	// proof runs under the sooner of its own budget and this (#292).
+	shutdownCtx context.Context
+	// proofCancels are the legacy proofs running now (legacyRunGone), so
+	// Shutdown can end them with its budget. Under a.mu.
+	proofCancels map[*byte]context.CancelFunc
 
 	// convergeBudget is how many build-convergence cycles this sweep may
 	// still start: reset to maxConvergeCyclesPerSweep at the top of every
@@ -1099,6 +1202,9 @@ type Service struct {
 	// the host's next wake until the sweep proves it
 	// (reapUnprovenWakesLocked). Under a.mu.
 	unprovenWakes map[string]*unprovenWake
+	// owedReleases are lease releases that failed and are retried until
+	// they land (giveBack, #292). Under a.mu.
+	owedReleases map[*owedRelease]struct{}
 	// outcomeFences are planned-wake outcomes taken but not yet delivered
 	// to OnGen, per host, made lazily (final review F3): a failed or
 	// fallen-back first wake's, from before its entry goes until afterWake's
@@ -1343,6 +1449,17 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 			a.mu.Unlock()
 			return nil, ErrFenced
 		}
+		// Once Shutdown has begun, a request wakes nothing and recycles
+		// nothing (#292), WakeWorker's rule. Checked on every pass of the
+		// loop, not only at entry: a request queued on a stop or a wake
+		// before the shutdown began would otherwise come round and wake the
+		// host afresh, taking a lease Shutdown never sees. An exited child
+		// found here is left for Shutdown's own stop, not read as the
+		// build's failure.
+		if a.shuttingDown {
+			a.mu.Unlock()
+			return nil, errShuttingDown
+		}
 		e := a.entries[rt.Host]
 		if e == nil {
 			// Asleep → kick off ONE wake; this request and any latecomers all
@@ -1486,7 +1603,9 @@ func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) er
 			return ErrFenced
 		}
 		e := a.entries[rt.Host]
-		if e == nil {
+		if e == nil || a.shuttingDown {
+			// Shutting down: the stop is Shutdown's, and an exited child is
+			// not recycled here (#292).
 			a.mu.Unlock()
 			return errSidecarAsleep
 		}
@@ -1603,7 +1722,10 @@ func (a *Service) wake(e *actEntry) {
 	// Real time, not a.now: it anchors a first wake's real health deadline
 	// (spawnPlanned, doClaimWake).
 	e.wakeStart = time.Now()
-	if a.fences[e.host] != 0 || (a.gens && a.shuttingDown) {
+	// A wake that starts after Shutdown began is cancelled before its
+	// lease, whatever CARLOS_SWAP says (#292): with swaps off it used to run
+	// on, and take a lease the exiting agent never gave back.
+	if a.fences[e.host] != 0 || a.shuttingDown {
 		cancel()
 	}
 	a.mu.Unlock()
@@ -1755,7 +1877,7 @@ func (a *Service) wake(e *actEntry) {
 		// already reachable. The fence and bounce checks below come after
 		// it, so a stop they begin cancels it.
 		a.armFirstWatchLocked(e, w)
-		if a.fences[e.host] != 0 || (a.gens && a.shuttingDown) {
+		if a.fences[e.host] != 0 || a.shuttingDown {
 			a.beginStopLocked(e)
 		} else if e.bounceAfterWake {
 			// A config delivery or `carlos restart` asked for while this wake
@@ -1871,6 +1993,10 @@ type wokenInstance struct {
 	// kill was not proven (genStartUnproven). cleanupFailedWake keeps the
 	// lease until the sweep proves it, whatever a.gens says.
 	genUnproven bool
+	// legacyUncertain: the spawn was a start of the host's original run
+	// unit that root may still carry out (legacyStartUncertain, #292).
+	// cleanupFailedWake keeps the lease until the unit is proven gone.
+	legacyUncertain bool
 	// pend is the build a cold wake captured and published as pending at
 	// step 2b (settleWakeIdentity; ruling R-COLDPUBLISH). wake() drops it in
 	// the critical section that ends the wake: by then the entry's
@@ -2061,7 +2187,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	if err != nil {
 		if lease != nil {
 			w.stopOutcome.uncertain = true
-			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		}
 		var held *errLeaseHeld
 		if errors.As(err, &held) {
@@ -2072,7 +2198,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	}
 
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
 	}
 	// 1.5. Flag off, the host cgroup is proven empty under the lease before
@@ -2108,12 +2234,12 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			log.Printf("activator: %s: %v; leaving the lease to its TTL", host, err)
 			w.stopOutcome.uncertain = true
 		} else {
-			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		}
 		return w, fmt.Errorf("restore %s: %w", host, err)
 	}
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
 	}
 
@@ -2134,7 +2260,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	if plan.planned() {
 		next, err := a.checkPlan(ctx, e, rt, plan)
 		if err != nil {
-			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, fmt.Errorf("start %s: %w", host, err)
 		}
 		plan = next
@@ -2147,7 +2273,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		// file, so the link is read once more just before the start. It
 		// narrows a repoint after the wait; it cannot close it.
 		if v := a.liveVersion(host); v != held {
-			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, fmt.Errorf("start %s: %w: %s is on %q, wants %s", host, errStaleLink, host, v, held)
 		}
 	}
@@ -2155,7 +2281,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		var idErr error
 		id, w.pend, idErr = a.settleWakeIdentity(ctx, ib, e, rt, held, heldID)
 		if idErr != nil {
-			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, fmt.Errorf("start %s: %w", host, idErr)
 		}
 		if id.StagedPath == "" {
@@ -2193,7 +2319,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 				// the same way stop() leaves ErrStillRunning.
 				log.Printf("activator: %s: %v; leaving the lease to its TTL", host, err)
 			} else {
-				w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+				w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			}
 			return w, fmt.Errorf("seed %s: %w", host, err)
 		}
@@ -2226,7 +2352,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		token    string
 	)
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
 	}
 	w.stopOutcome.uncertain = true
@@ -2245,7 +2371,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		if err != nil {
 			// w goes back with the error, so wake() drops step 2b's
 			// pending build (w.pend) and records this stop's outcome.
-			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, fmt.Errorf("start %s: %w", host, err)
 		}
 		// Published onto the entry NOW, not at the awake transition: the
@@ -2345,10 +2471,14 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		// running with no process handle (plan 2's startUnitAt). Its lease
 		// is kept, process or not (P2-13).
 		w.genUnproven = genStartUnproven(err) // swapsim:M9
-		if proc != nil || w.genUnproven {
+		// A legacy run unit's start that root may still carry out (a start
+		// job systemd queued, which cancelling the client does not cancel)
+		// is stopped and proven gone before its lease goes (#292, P1).
+		w.legacyUncertain = legacyStartMayRun(err)
+		if proc != nil || w.genUnproven || w.legacyUncertain {
 			a.cleanupFailedWake(ctx, rt, w, lease)
 		} else {
-			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		}
 		return w, fmt.Errorf("start %s: %w", host, err)
 	}
@@ -3967,6 +4097,8 @@ func (a *Service) finishPendingStops() {
 	// Failed wakes whose generation is not proven stopped hold their lease
 	// until it is (zero-downtime spec §7.4).
 	a.reapUnprovenWakesLocked()
+	// Lease releases that failed are retried on the same tick (#292).
+	a.retryOwedReleasesLocked()
 	a.reapStraySidecarsLocked()
 	for _, e := range a.entries {
 		// Members first (zero-downtime spec §7.4): a generation whose stop
@@ -4262,6 +4394,14 @@ func (a *Service) sweepOnce() {
 		earliest = nil
 	}
 	a.mu.Lock()
+	if a.shuttingDown {
+		// Shutdown has begun and is about to stop this sweeper: from here it
+		// owns every entry (#292). A child found exited now is its stop's,
+		// not an unexpected exit to recycle, and nothing is due-woken or
+		// started. Shutdown runs finishPendingStops itself.
+		a.mu.Unlock()
+		return
+	}
 	// Finish stops that were left pending because proc.Stop returned
 	// ErrStillRunning (design §6.3, codex R2-5): termination wasn't proven
 	// at the time, so stop() kept the lease and returned without forgetting
@@ -4853,8 +4993,13 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// below cover the rest.)
 	a.mu.Lock()
 	a.shuttingDown = true
+	// Proofs that start or run from here end with this budget too
+	// (legacyRunGone, #292): none may outlive Shutdown.
+	a.shutdownCtx = ctx
 	sweepStop, sweepDone := a.sweepStop, a.sweepDone
 	a.mu.Unlock()
+	// …and those already running end with it too (Astra, round 3).
+	context.AfterFunc(ctx, a.cancelProofs)
 	// …and cancel the service lifetime, which TEARS DOWN any worker spawn
 	// already past that check rather than letting the stop below wait it out.
 	// The wait is right for a Bounce or an idle sleep — no deadline, and
@@ -4889,26 +5034,50 @@ func (a *Service) Shutdown(ctx context.Context) {
 		case actStopping:
 			waits = append(waits, e.stopped)
 		case actWaking:
-			// With swaps on, Shutdown covers waking entries too
-			// (zero-downtime spec §7.4). The wake is cancelled, and once it
-			// resolves, wake() itself stops the entry through the barrier.
-			// With swaps off, today's rule holds: a mid-flight wake resolves
-			// on its own, its instance is orphaned only if it wins the race
-			// with process exit, and the lease TTL still bounds the damage.
-			if a.gens { // swapsim:M6
-				if e.wakeCancel != nil {
-					e.wakeCancel()
-				}
-				waking = append(waking, e)
+			// Shutdown covers waking entries too (zero-downtime spec §7.4),
+			// whatever CARLOS_SWAP says. The wake is cancelled, and once it
+			// resolves, wake() itself stops the entry (through the barrier
+			// with swaps on), or the failed wake has given its lease back
+			// under a budget of its own (releaseLease).
+			//
+			// Swaps off used to leave a waking entry to resolve on its own,
+			// with the lease's TTL to bound the damage. That is #292: an
+			// edge restart stops every carlos-instance@ unit before the
+			// agent's SIGTERM, the agent recycles one and a request wakes it
+			// again, and that wake's start is a systemctl start job queued
+			// behind the edge restart. The agent exited with the wake still
+			// holding its lease, and the next agent refused the host for the
+			// lease's whole 15 minutes.
+			if e.wakeCancel != nil {
+				e.wakeCancel()
 			}
+			waking = append(waking, e) // swapsim:M6
 		}
 	}
 	a.mu.Unlock()
+	// One ticker for every wait below, the wake joins included (#292,
+	// Astra P2): a wake that ignores its cancellation can hold a join until
+	// the deadline, and a stop left pending meanwhile must still be
+	// finished, and its lease given back, as soon as its process is proven
+	// gone, not once every wake has joined.
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
+	pollPending := func() {
+		a.mu.Lock()
+		a.finishPendingStops()
+		a.mu.Unlock()
+	}
 	for _, e := range waking {
-		select {
-		case <-e.ready:
-		case <-ctx.Done():
-			return
+		for joined := false; !joined; {
+			select {
+			case <-e.ready:
+				joined = true
+			case <-poll.C:
+				pollPending()
+			case <-ctx.Done():
+				a.logUnresolvedAtExit()
+				return
+			}
 		}
 		a.mu.Lock()
 		if a.entries[e.host] == e && e.state == actStopping {
@@ -4916,18 +5085,15 @@ func (a *Service) Shutdown(ctx context.Context) {
 		}
 		a.mu.Unlock()
 	}
-	poll := time.NewTicker(100 * time.Millisecond)
-	defer poll.Stop()
 	for _, w := range waits {
 		for done := false; !done; {
 			select {
 			case <-w:
 				done = true
 			case <-poll.C:
-				a.mu.Lock()
-				a.finishPendingStops()
-				a.mu.Unlock()
+				pollPending()
 			case <-ctx.Done():
+				a.logUnresolvedAtExit()
 				return
 			}
 		}
@@ -4946,9 +5112,13 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// exception to dormancy from the task 2 fix). That flag-off retention
 	// proves only the leader's exit, not its descendants (final review F6,
 	// deferred). With neither, the map is empty and this returns at once.
+	//
+	// Lease releases that failed (#292, Astra P3) are retried here the same
+	// way, inside the same budget (retryOwedReleasesLocked, also inside
+	// finishPendingStops), and named at exit if they are still owed.
 	for {
 		a.mu.Lock()
-		left := len(a.unprovenWakes)
+		left := len(a.unprovenWakes) + len(a.owedReleases)
 		if left > 0 {
 			a.finishPendingStops()
 		}
@@ -4959,16 +5129,32 @@ func (a *Service) Shutdown(ctx context.Context) {
 		select {
 		case <-poll.C:
 		case <-ctx.Done():
-			a.mu.Lock()
-			var held []string
-			for host, u := range a.unprovenWakes {
-				held = append(held, fmt.Sprintf("%s (generation %d)", host, u.gen.N))
-			}
-			a.mu.Unlock()
-			slices.Sort(held)
-			log.Printf("activator: shutdown: out of time with %d failed wake(s) not proven stopped, their leases still held: %s", len(held), strings.Join(held, ", "))
+			a.logUnresolvedAtExit()
 			return
 		}
+	}
+}
+
+// logUnresolvedAtExit names what Shutdown's budget ran out on: failed
+// wakes not proven stopped, whose leases are kept, and lease releases that
+// failed and were not resolved by a retry. The TTL frees either.
+func (a *Service) logUnresolvedAtExit() {
+	a.mu.Lock()
+	var held, owed []string
+	for host, u := range a.unprovenWakes {
+		held = append(held, fmt.Sprintf("%s (generation %d)", host, u.gen.N))
+	}
+	for o := range a.owedReleases {
+		owed = append(owed, o.host)
+	}
+	a.mu.Unlock()
+	if len(held) > 0 {
+		slices.Sort(held)
+		log.Printf("activator: shutdown: out of time with %d failed wake(s) not proven stopped, their leases still held: %s", len(held), strings.Join(held, ", "))
+	}
+	if len(owed) > 0 {
+		slices.Sort(owed)
+		log.Printf("activator: shutdown: out of time with %d lease release(s) unresolved, held until their TTL: %s", len(owed), strings.Join(owed, ", "))
 	}
 }
 

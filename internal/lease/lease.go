@@ -142,6 +142,11 @@ type Held struct {
 	poison           error
 	replicaClient    litestream.ReplicaClient // private local-replica test seam
 	generationPrefix string
+	// owed is the lease record a failed Release could not delete (#292).
+	// Release spends the handle either way; RetryRelease re-issues the
+	// same conditional delete until it lands or the lease is no longer
+	// ours. Guarded by mu.
+	owed *litestream.Lease
 }
 
 // Acquire claims the single-writer lease at s3://bucket/prefix/lock.json
@@ -276,7 +281,70 @@ func (h *Held) Release(ctx context.Context) error {
 	if lease == nil {
 		return nil
 	}
-	return h.leaser.ReleaseLease(ctx, lease)
+	err := h.leaser.ReleaseLease(ctx, lease)
+	if err != nil && !releaseSettled(err) {
+		// The handle is spent, but the lease record may still stand: keep
+		// it so RetryRelease can delete it, on the same condition (#292).
+		h.mu.Lock()
+		h.owed = lease
+		h.mu.Unlock()
+	}
+	return err
+}
+
+// releaseSettled reports whether a release error still leaves nothing of
+// this lease to delete: the record is already gone, or its ETag no longer
+// matches (the lease lapsed and is someone else's now).
+func releaseSettled(err error) bool {
+	return errors.Is(err, lss3.ErrLeaseAlreadyReleased) || errors.Is(err, litestream.ErrLeaseNotHeld)
+}
+
+// ReleaseOwed reports whether a failed Release left the lease record
+// standing for RetryRelease.
+func (h *Held) ReleaseOwed() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.owed != nil
+}
+
+// ErrReleaseLapsed is RetryRelease's answer when the delete failed again
+// but the owed record has passed its own expiry: the lease is free to any
+// acquirer by then, so the obligation is retired rather than retried
+// forever (#292). It wraps the delete's own error.
+var ErrReleaseLapsed = errors.New("lease release retired: the lease record has passed its expiry")
+
+// RetryRelease discharges what a failed Release left owed (#292): the same
+// conditional delete (If-Match on the lease's ETag), so it can never delete
+// a lease someone else has taken since. nil once nothing is owed, including
+// when the record is already gone or is no longer ours. A delete that fails
+// again once the record has passed its own expiry retires the obligation
+// with ErrReleaseLapsed: under a persistent refusal (AccessDenied, say)
+// obligations would otherwise pile up and be retried forever. Callers do
+// not run it concurrently with itself.
+func (h *Held) RetryRelease(ctx context.Context) error {
+	h.mu.Lock()
+	lease := h.owed
+	h.mu.Unlock()
+	if lease == nil {
+		return nil
+	}
+	if err := h.leaser.ReleaseLease(ctx, lease); err != nil && !releaseSettled(err) {
+		if lease.ExpiresAt.IsZero() || time.Now().Before(lease.ExpiresAt) {
+			return err
+		}
+		h.mu.Lock()
+		if h.owed == lease {
+			h.owed = nil
+		}
+		h.mu.Unlock()
+		return fmt.Errorf("%w (expired %s): %w", ErrReleaseLapsed, lease.ExpiresAt.UTC().Format(time.RFC3339), err)
+	}
+	h.mu.Lock()
+	if h.owed == lease {
+		h.owed = nil
+	}
+	h.mu.Unlock()
+	return nil
 }
 
 // Replicate trades the held lease for running replication of dbPath to the

@@ -749,6 +749,9 @@ type unprovenWake struct {
 	// (wokenInstance.launchLayout), which every retry of the proof decides
 	// by (finding 6).
 	layout Layout
+	// legacy: an aborted start of the host's original run unit whose
+	// queued job may still run (#292, Astra P1). Proven by legacyRunGone.
+	legacy bool
 }
 
 // errWakeUnproven refuses a wake while the host's last failed wake is not
@@ -828,10 +831,13 @@ func (a *Service) reapUnprovenWakesLocked() {
 //
 // A failed close or release is logged and recorded in the stop history, and
 // the wake is still forgotten: the generation, which is what retention
-// guards, is proven stopped, and a lease handle is spent by its first
-// release attempt (lease.Held.Release answers ErrSpent ever after), so a
-// retry could never succeed and would refuse the host's wakes forever. The
-// lease's TTL bounds a failed release, as for finishStop.
+// guards, is proven stopped. A failed close is bounded by the lease's TTL,
+// as for finishStop. A failed raw release is kept as an obligation that is
+// retried with the same conditional delete (giveBack, #292).
+//
+// A retained legacy start (#292, Astra P1) has no process and no unit
+// generation: it is proven by stopping its original run unit again
+// (legacyRunGone), never by the generation proof.
 func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 	if u.proc != nil && !u.proc.Exited() {
 		ctx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
@@ -841,7 +847,13 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 			log.Printf("activator: %s: retry stop of failed wake's generation %d: %v", host, u.gen.N, err)
 		}
 	}
-	if !a.failedWakeStopped(u.rt, u.gen, u.proc, u.layout) {
+	proven := false
+	if u.legacy {
+		proven = a.legacyRunGone(u.rt) == nil
+	} else {
+		proven = a.failedWakeStopped(u.rt, u.gen, u.proc, u.layout)
+	}
+	if !proven {
 		a.mu.Lock()
 		u.busy = false
 		a.mu.Unlock()
@@ -855,11 +867,14 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 		outcome.replicaClosed = err == nil
 	} else if u.lease != nil {
 		err = releaseLease(ctx, u.lease)
+		if err != nil {
+			a.oweRelease(host, u.lease, err)
+		}
 	}
 	cancel()
 	outcome.leaseReleased = err == nil
 	if err != nil {
-		log.Printf("activator: %s: failed wake's generation %d is proven stopped, but giving its lease back failed: %v (the lease's TTL frees it)", host, u.gen.N, err)
+		log.Printf("activator: %s: failed wake's generation %d is proven stopped, but giving its lease back failed: %v", host, u.gen.N, err)
 	} else {
 		log.Printf("activator: %s: failed wake's generation %d is proven stopped; lease given back", host, u.gen.N)
 	}

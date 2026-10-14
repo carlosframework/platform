@@ -37,6 +37,88 @@ func (e startUncertain) Unwrap() error { return e.err }
 // markStartUncertain wraps err as startUncertain.
 func markStartUncertain(err error) error { return startUncertain{err: err} }
 
+// legacyStartUncertain marks a failed start of a nested host's original
+// run unit (generation 0, carlos-instance@) that root was asked for and may
+// still carry out (#292): cancelling the client's /start does not cancel a
+// start job systemd has queued, and that job can launch a writer later.
+// The failed wake's cleanup must stop the unit and prove it gone
+// (legacyRunProver) before the lease goes; unproven, the lease is kept.
+// Like startUncertain it changes neither the text nor errors.Is, so the
+// member's wording is unchanged.
+type legacyStartUncertain struct{ err error }
+
+func (e legacyStartUncertain) Error() string { return e.err.Error() }
+func (e legacyStartUncertain) Unwrap() error { return e.err }
+
+// markLegacyStartUncertain wraps err as legacyStartUncertain.
+func markLegacyStartUncertain(err error) error { return legacyStartUncertain{err: err} }
+
+// legacyStartMayRun reports whether err is a legacy run unit's start whose
+// queued job may still run (legacyStartUncertain).
+func legacyStartMayRun(err error) bool {
+	var l legacyStartUncertain
+	return errors.As(err, &l)
+}
+
+// legacyRunProver is the backend half of that proof: stop the host's
+// original run unit through instance-control and prove it gone (stop
+// answered, unit inactive, its cgroup empty). nil is the proof.
+// ExecBackend has it; SplitBackend passes it to its exec side.
+type legacyRunProver interface {
+	LegacyRunGone(ctx context.Context, rt registry.Route) error
+}
+
+// errNoLegacyProof: the backend cannot stop a legacy run unit, so nothing
+// proves an aborted start gone and its lease is kept.
+var errNoLegacyProof = errors.New("activator: this backend cannot prove a run unit stopped")
+
+// legacyStopBudget bounds one legacy proof: the stop call and the wait for
+// the unit to read stopped, on a context of its own (a cancelled wake's
+// context is often why the start was aborted).
+const legacyStopBudget = instancectl.DeadlineControl
+
+// legacyRunGone runs the backend's proof for rt under legacyStopBudget and
+// never past Shutdown's own budget (Astra, rounds 2 and 3): a proof started
+// once Shutdown has begun runs under its context, and every proof is
+// registered so that one already running when Shutdown began is cancelled
+// the moment that budget ends (cancelProofs). A proof cut short is
+// unproven, so the lease is kept.
+func (a *Service) legacyRunGone(rt registry.Route) error {
+	p, ok := a.backend.(legacyRunProver)
+	if !ok {
+		return errNoLegacyProof
+	}
+	parent := context.Background()
+	token := new(byte)
+	a.mu.Lock()
+	if a.shutdownCtx != nil {
+		parent = a.shutdownCtx
+	}
+	ctx, cancel := context.WithTimeout(parent, legacyStopBudget)
+	if a.proofCancels == nil {
+		a.proofCancels = make(map[*byte]context.CancelFunc)
+	}
+	a.proofCancels[token] = cancel
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.proofCancels, token)
+		a.mu.Unlock()
+		cancel()
+	}()
+	return p.LegacyRunGone(ctx, rt)
+}
+
+// cancelProofs cancels every legacy proof still running: Shutdown arms it
+// on its own context, so none outlives the shutdown budget.
+func (a *Service) cancelProofs() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, cancel := range a.proofCancels {
+		cancel()
+	}
+}
+
 // errStartedThenExited is the one uncertain start whose outcome is known to
 // be a crash at the start: root started the unit and it had exited before
 // root read its invocation (Astra R3 ruling 206, zdd-readiness Task 6). The

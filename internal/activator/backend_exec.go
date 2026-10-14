@@ -728,6 +728,10 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 
 func (l *execLease) Release(ctx context.Context) error { return l.held.Release(ctx) }
 
+// RetryRelease is releaseRetrier: the held lease's conditional retry of a
+// release that failed (#292).
+func (l *execLease) RetryRelease(ctx context.Context) error { return l.held.RetryRelease(ctx) }
+
 // Err is the held lease's liveness (leaseHealth): a failed renewal, a
 // spent handle or a poisoned one.
 func (l *execLease) Err() error { return l.held.Err() }
@@ -2417,7 +2421,11 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		return fail(markStartUncertain(fmt.Errorf("%s: start unit: %w", rt.Host, err)))
 	}
 	if err != nil {
-		return fail(markStartUncertain(fmt.Errorf("%s: start unit: %w", rt.Host, err)))
+		// The original run unit (generation 0). Root was asked to start
+		// it, and a start job systemd queued (behind an edge restart, say)
+		// outlives this call's cancellation, so the wake's cleanup stops
+		// the unit and proves it gone before the lease goes (#292).
+		return fail(markLegacyStartUncertain(markStartUncertain(fmt.Errorf("%s: start unit: %w", rt.Host, err))))
 	}
 	if inv == "" {
 		// The server read the invocation after the start and found none:
@@ -2487,6 +2495,65 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 	}
 	b.normalizeSocketMode(rt, sock, up)
 	return up, spawnVer, nil
+}
+
+// LegacyRunGone stops rt's original run unit (carlos-instance@, generation
+// 0) and proves it gone (#292, Astra P1): the failed-wake cleanup's proof
+// before an aborted start's lease goes back. The stop goes through
+// instance-control's /stop, which runs `systemctl stop`. systemd keeps one
+// job per unit and a stop job replaces a queued start job, so a successful
+// stop also means that no start job is still queued, even while the edge
+// restart that queued it is in progress. Then the unit must read inactive
+// (or failed) with its cgroup empty or gone, the facts the exit observer
+// trusts (observe, design §6.5). Bounded by ctx, which the caller gives a
+// budget of its own; anything short of the proof is an error, and the
+// caller keeps the lease.
+func (b *ExecBackend) LegacyRunGone(ctx context.Context, rt registry.Route) error {
+	if b.Control == nil {
+		return fmt.Errorf("%s: instance control channel not configured", rt.Host)
+	}
+	unit := unitName(instancectl.RoleRun, rt.Host, 0)
+	if err := b.Control.Stop(ctx, rt.Host, instancectl.RoleRun); err != nil {
+		return fmt.Errorf("stop %s: %w", unit, err)
+	}
+	state := b.UnitState
+	if state == nil {
+		state = systemctlUnitState
+	}
+	events := b.CgroupEvents
+	if events == nil {
+		events = cgroupEventsUnder(b.cgroupRoot())
+	}
+	poll := b.ObservePoll
+	if poll <= 0 {
+		poll = time.Second
+	}
+	slice := instancectl.SliceName(rt.Host)
+	var last error
+	for {
+		active, _, err := state(ctx, unit)
+		switch {
+		case err != nil:
+			last = fmt.Errorf("unit state: %w", err)
+		case active != "inactive" && active != "failed":
+			last = fmt.Errorf("unit is %s", active)
+		default:
+			exists, populated, eerr := events(slice, unit)
+			switch {
+			case eerr != nil:
+				last = fmt.Errorf("cgroup.events: %w", eerr)
+			case exists && populated:
+				last = errors.New("processes remain in its cgroup")
+			default:
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s not proven stopped: %v", unit, last)
+		case <-time.After(poll):
+		}
+	}
 }
 
 // killFailedGen ends a generation whose start failed or answered no
