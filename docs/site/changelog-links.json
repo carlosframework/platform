@@ -1,5 +1,19 @@
 {
   "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "v0.27.3": {
+    "Restarting the edge no longer leaves an instance unreachable for 15 minutes.": [
+      "fix-shutdown-lease-292"
+    ],
+    "New accounts never get a reserved address.": [
+      "reserved-sqids-285"
+    ],
+    "Instance control restarts with this update.": [
+      "fix-shutdown-lease-292"
+    ],
+    "Roll the console as well as the boxes.": [
+      "reserved-sqids-285"
+    ]
+  },
   "v0.27.2": {
     "Two builds at once keeps each build's socket name.": [
       "zdd-gen-socket-names"
