@@ -17,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/moves/archive"
@@ -76,6 +77,26 @@ func s1SpecialFile(host, path string) string {
 func s1OverCap(host string) string {
 	return host + " keeps more than 256 MiB of files beside its database. Keep large files in object storage."
 }
+
+// s1FilesPastCap is MV-N501 (#236): the files manifest a recovery of the
+// host would restore holds an entry path past the readers' cap, so no
+// recovery after the cut could restore it (sourceFilesRefusal).
+func s1FilesPastCap(host string) string {
+	return host + " has a files manifest with a path longer than 4095 bytes, so it cannot move. an operator must replace the manifest"
+}
+
+// s1FilePastCap is MV-N502 (#236 fix round 1): the files directory itself
+// holds a path longer than the files tree's cap (archive.ErrPastTreeCap,
+// one byte under the archive format's MV-N81 bound). The archive could
+// carry it, but the target's prepared files manifest could not, so the
+// landing would fail after the cut; the source refuses here instead.
+func s1FilePastCap(host string) string {
+	return host + " has a file whose path is longer than 4095 bytes, so it cannot move. shorten the path or remove the file"
+}
+
+// The rows say 4095, so the sentences do; this fails to compile if
+// hostfiles.MaxPathBytes is ever changed without the rows.
+const _ = uint(hostfiles.MaxPathBytes-4095) + uint(4095-hostfiles.MaxPathBytes)
 
 // s1TooManyEntries and s1LongPath are MV-N79 and MV-N81, the archive's own
 // rows, written here from data (the sentinel, the path the error carries)
@@ -309,7 +330,7 @@ func (w *movesWorker) sourceRound(ctx context.Context, s release.Store, rec prov
 	// The box-step refusals (§7.1: every box step re-checks), and the
 	// one-box rule the door applied (D15, ruling G13): a region that has
 	// gained a second box since is refused here, every round.
-	if why, err := w.sourceRefusal(ctx, s, rec); err != nil {
+	if why, err := w.sourceRefusal(ctx, s, rec, obs.Claim.Holder); err != nil {
 		return nil, nil, err
 	} else if why != "" {
 		return report(&srcRound{s1: &moves.Check{Reason: why}})
@@ -532,8 +553,9 @@ func (w *movesWorker) refreshCrossRate(ctx context.Context, gm *guardedMirror, s
 
 // sourceRefusal is the box-step re-check (§6.2, §7.1, F14): the reason this
 // source cannot move, or "". A registry or bucket read that fails is an
-// error and ends the round.
-func (w *movesWorker) sourceRefusal(ctx context.Context, s release.Store, rec provision.Record) (string, error) {
+// error and ends the round. holder is the claim's, as the round read it
+// under the staging lease.
+func (w *movesWorker) sourceRefusal(ctx context.Context, s release.Store, rec provision.Record, holder *hostclaim.Holder) (string, error) {
 	cfg := w.cfg
 	if cfg.Route == nil {
 		return "", errors.New("no registry to re-check the source against")
@@ -564,6 +586,85 @@ func (w *movesWorker) sourceRefusal(ctx context.Context, s release.Store, rec pr
 	}
 	if cfg.SecretsPub == nil || cfg.SecretsKey == "" {
 		return s1NoSecretsKey, nil
+	}
+	return w.sourceFilesRefusal(ctx, rec, holder)
+}
+
+// movesFilesPreflightTimeout bounds sourceFilesRefusal's reads together:
+// creating the versioned reader, listing the manifest key's versions for
+// each generation of the chain, and downloading the selected manifest. A
+// files manifest is one JSON object, small next to what a round copies, so
+// a healthy read takes well under a second; 30 seconds absorbs a slow
+// bucket, is a quarter of the claim's own request limit
+// (hostbox.RequestLimit), and is far inside the 45-minute staging lease the
+// round holds (moves.StagingLeaseTTL). Past it the round ends with an
+// error and no report, and the next pass tries again.
+const movesFilesPreflightTimeout = 30 * time.Second
+
+// movesFilesPreflightBound is the bound in force: movesFilesPreflightTimeout,
+// a variable only so a test can watch a stalled read end without waiting
+// the full 30 seconds.
+var movesFilesPreflightBound = movesFilesPreflightTimeout
+
+// sourceFilesRefusal is the cut's files preflight (#236; Paul's ruling of
+// 2026-10-15): the files manifest a recovery of this host would restore
+// must pass the readers' path cap, or the move never reaches its cut. A
+// manifest written before the cap (a8cebad) can hold a path past it, and
+// every reader refuses that manifest terminally: a recovery that selected
+// it would fail its establishment and leave the source offline after the
+// cut. It runs in every preparing round and in the cut's requested round
+// (G13), before any staging write, stop or cut.
+//
+// The manifest is the one the establishment selects (movesFilesSelect):
+// the newest manifest of the holder's admitted chain in this region. That
+// is the one a revert restores (its holder never leaves the source), and
+// the one a clean return's src_gen bridge restores, since the flip
+// journals the holder's generation as src_gen and every later write of a
+// manifest is held to the cap by Commit. A dirty return restores from a
+// prepared manifest its install builds through the capped writers, so
+// nothing published before the cap reaches it. The rule is the
+// establishment's own (movesFilesRestorable). A host with no files
+// manifest has nothing to check here. A read that fails ends the round.
+//
+// It is deny-only (census ruling moves-overcap-cut-236, platform-1e,
+// 2026-10-15; binding): it can only refuse a move, never allow anything.
+// Passing it grants nothing, and it never skips or short-circuits the
+// establishment's own check of the same manifest, which reads through the
+// claim's identity-bound store (hostbox.RequestStore) and applies
+// movesFilesRestorable and ValidateManifest again. Its reads go through
+// cfg.Versioned, the moves worker's own reader, and are bounded by
+// movesFilesPreflightTimeout. A change that lets it authorize anything
+// needs a new census ruling.
+func (w *movesWorker) sourceFilesRefusal(ctx context.Context, rec provision.Record, holder *hostclaim.Holder) (string, error) {
+	cfg := w.cfg
+	if holder == nil || holder.Location == "" {
+		return "", nil // no location, no files manifest (a legacy holder)
+	}
+	if cfg.Versioned == nil {
+		return "", errors.New("no versioned reader to check the files manifest with")
+	}
+	// The round runs under the staging lease and the pass mutex every moves
+	// pass shares, and the instances loop calls it with no deadline: a
+	// stalled listing or download must end the round, not hold both.
+	ctx, cancel := context.WithTimeout(ctx, movesFilesPreflightBound)
+	defer cancel()
+	vs, err := cfg.Versioned(ctx, cfg.OwnBucket, cfg.OwnBucketRegion)
+	if err != nil {
+		return "", fmt.Errorf("the data bucket, to check the files manifest: %w", err)
+	}
+	m, key, version, found, err := movesFilesSelect(ctx, vs, cfg.OwnBucket, holder.Location, movesFilesChain(holder, cfg.ParkHomeRegion, cfg.parkRegion()))
+	if err != nil {
+		return "", fmt.Errorf("read the files manifest: %w", err)
+	}
+	if !found {
+		return "", nil
+	}
+	if err := movesFilesRestorable(m); err != nil {
+		if !errors.Is(err, hostfiles.ErrTooDeep) {
+			return "", fmt.Errorf("the files manifest %s@%s: %w", key, version, err)
+		}
+		log.Printf("moves: %s: the files manifest %s@%s cannot be restored (%v); an operator must replace it", rec.Host, key, version, err)
+		return s1FilesPastCap(rec.Host), nil
 	}
 	return "", nil
 }
@@ -810,6 +911,8 @@ func archiveFailure(host string, err error) (why string, retry bool, ferr error)
 		return s1SpecialFile(host, pe.Path), false, nil // M-C14, hard links too
 	case errors.Is(err, archive.ErrOverCap):
 		return s1OverCap(host), false, nil // M-C15
+	case errors.Is(err, archive.ErrPastTreeCap):
+		return s1FilePastCap(host), false, nil // MV-N502
 	case errors.Is(err, archive.ErrTooManyEntries):
 		return s1TooManyEntries, false, nil // MV-N79
 	case errors.Is(err, archive.ErrBadPath) && hasPath:

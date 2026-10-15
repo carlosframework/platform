@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -25,6 +26,17 @@ const (
 	MaxEntries = 1 << 17
 	MaxPathLen = 4096
 )
+
+// TreePathLen is the files tree's own cap, hostfiles' (MaxPathBytes, 4095
+// bytes): the most a path inside the files directory may hold and still be
+// staged into the prepared files manifest the target builds after the cut
+// (hostfiles.Prepared.Stage refuses anything longer). It is one byte under
+// MaxPathLen, the archive format's bound that MV-N81 states, so Build
+// refuses a path of exactly MaxPathLen with ErrPastTreeCap (a refusal at
+// S1, before the cut), and every reader refuses one past TreePathLen
+// (checkName), so an archive an older source built with such a path never
+// passes the target's verification (#236 fix round 1).
+const TreePathLen = hostfiles.MaxPathBytes
 
 // entryOverhead is the most tar bytes one entry costs beyond its content:
 // a 512-byte header, a PAX header (512 bytes plus the path record, at most
@@ -88,6 +100,9 @@ func checkName(name string, dir bool) (rel string, isEnv bool, err error) {
 	rel, ok := strings.CutPrefix(name, FilesPrefix)
 	if !ok || rel == "" {
 		return "", false, bad("is outside files/ and env")
+	}
+	if len(rel) > TreePathLen {
+		return "", false, bad("is past the files tree's length cap")
 	}
 	if rel == MarkerName || strings.HasPrefix(rel, MarkerName+"/") {
 		return "", false, bad("is the protocol marker or inside it")

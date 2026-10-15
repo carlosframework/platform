@@ -267,6 +267,7 @@ func refusedStreams() map[string]refusedStreamCase {
 		"nested late dir": {[]rawEntry{dirEntry("files/a/"), reg("files/a/b/c", "x"), dirEntry("files/a/b/")}, ErrBadPath},
 		"env as dir":      {[]rawEntry{dirEntry("env/")}, ErrBadPath},
 		"too long":        {[]rawEntry{reg("files/"+strings.Repeat("a", MaxPathLen+1), "x")}, ErrBadPath},
+		"past tree cap":   {[]rawEntry{reg("files/"+strings.Repeat("a", TreePathLen+1), "x")}, ErrBadPath},
 		"symlink":         {[]rawEntry{{hdr: tar.Header{Name: "files/l", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}}}, ErrSpecialFile},
 		"hard link":       {[]rawEntry{reg("files/a", "x"), {hdr: tar.Header{Name: "files/l", Typeflag: tar.TypeLink, Linkname: "files/a"}}}, ErrSpecialFile},
 		"char device":     {[]rawEntry{{hdr: tar.Header{Name: "files/d", Typeflag: tar.TypeChar, Devmajor: 1, Devminor: 3}}}, ErrSpecialFile},
@@ -468,9 +469,10 @@ func TestThousandsOfSmallFilesArchive(t *testing.T) {
 // path Build admits, so every archive Build writes is one Extract accepts.
 func TestTheLongestPathFitsTheEntryOverhead(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "h")
-	// Components of 200 bytes nested to a relative path of MaxPathLen-ish.
+	// Components of 200 bytes nested to a relative path of TreePathLen-ish:
+	// the longest Build admits is the files tree's cap (#236 fix round 1).
 	rel := ""
-	for len(rel)+201 <= MaxPathLen-10 {
+	for len(rel)+201 <= TreePathLen-10 {
 		if rel != "" {
 			rel += "/"
 		}
@@ -479,8 +481,8 @@ func TestTheLongestPathFitsTheEntryOverhead(t *testing.T) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	leaf := rel + "/" + strings.Repeat("f", MaxPathLen-len(rel)-1)
-	if len(leaf) != MaxPathLen {
+	leaf := rel + "/" + strings.Repeat("f", TreePathLen-len(rel)-1)
+	if len(leaf) != TreePathLen {
 		t.Fatalf("leaf %d", len(leaf))
 	}
 	// Created through a Root (openat), as Build reads it: the absolute
@@ -503,13 +505,95 @@ func TestTheLongestPathFitsTheEntryOverhead(t *testing.T) {
 	if per := (b.tarBytes - 2*512 - b.content) / int64(b.count); per > entryOverhead {
 		t.Fatalf("per-entry overhead %d over the bound %d", per, entryOverhead)
 	}
-	// One byte longer is refused by Build, naming the path.
+	// One byte longer (MaxPathLen) is past the tree's cap: refused by Build
+	// with ErrPastTreeCap, naming the path.
 	if err := root.Rename(leaf, leaf+"x"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := build(dir, "", io.Discard); !errors.Is(err, ErrBadPath) {
+	var pe *PathError
+	if _, err := build(dir, "", io.Discard); !errors.Is(err, ErrPastTreeCap) || errors.Is(err, ErrBadPath) || !errors.As(err, &pe) || pe.Path != leaf+"x" {
+		t.Fatalf("a path of MaxPathLen: %v", err)
+	}
+	// Past MaxPathLen it is the format's own refusal (MV-N81), as before.
+	if err := root.Rename(leaf+"x", leaf+"xy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := build(dir, "", io.Discard); !errors.Is(err, ErrBadPath) || !errors.As(err, &pe) || pe.Path != leaf+"xy" {
 		t.Fatalf("over-long path: %v", err)
 	}
+}
+
+// #236 fix round 1: a path of exactly the files tree's cap (TreePathLen,
+// hostfiles.MaxPathBytes) goes through Build, Seal, Verify and Extract, into
+// a destination whose absolute path is past PATH_MAX once the path is
+// added; one byte longer never leaves the source, and a stream that carries
+// it (an older source's) is refused by Verify and Extract (the "past tree
+// cap" hostile stream).
+func TestATreeCapPathRoundTrips(t *testing.T) {
+	// TreePathLen is hostfiles.MaxPathBytes by definition; MaxPathLen is
+	// one byte more, which the next line fails to compile without.
+	const _ = uint(MaxPathLen-1-TreePathLen) + uint(TreePathLen-(MaxPathLen-1))
+	dir := filepath.Join(t.TempDir(), "h")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	leaf := treeCapPath(TreePathLen)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.MkdirAll(filepath.Dir(leaf), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(leaf, []byte("deep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var tarz bytes.Buffer
+	plain, entries, n, err := Build(dir, "", &tarz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, b := keys(t)
+	var sealed bytes.Buffer
+	key, sealedSHA, err := Seal(bytes.NewReader(tarz.Bytes()), pub, b, &sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{V: ManifestVersion, Op: "mv_x", Incarnation: "i", Plain: plain, Sealed: sealedSHA, Bytes: n, Entries: entries, SealedDataKey: key, Chunk: ChunkSize}
+	if err := Verify(bytes.NewReader(sealed.Bytes()), m, priv, b); err != nil {
+		t.Fatalf("Verify of a tree-cap path: %v", err)
+	}
+	_, files, env := extractTarget(t)
+	if len(files)+1+len(leaf) <= 4096 {
+		t.Fatalf("the destination %s does not put the path past PATH_MAX", files)
+	}
+	if err := Extract(bytes.NewReader(tarz.Bytes()), files, env); err != nil {
+		t.Fatalf("Extract of a tree-cap path: %v", err)
+	}
+	out, err := os.OpenRoot(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	if got, err := out.ReadFile(leaf); err != nil || string(got) != "deep" {
+		t.Fatalf("extracted %q, %v", got, err)
+	}
+}
+
+// treeCapPath is a relative path of exactly n bytes, 200-byte directory
+// components and a leaf.
+func treeCapPath(n int) string {
+	var b strings.Builder
+	for b.Len()+201 <= n-10 {
+		if b.Len() > 0 {
+			b.WriteByte('/')
+		}
+		b.WriteString(strings.Repeat("d", 200))
+	}
+	b.WriteByte('/')
+	b.WriteString(strings.Repeat("f", n-b.Len()))
+	return b.String()
 }
 
 // Build, Verify and Extract share one entry-count limit, and Extract and

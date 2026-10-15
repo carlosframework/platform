@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -474,11 +475,11 @@ func TestPreparedBuildBoundsEveryRead(t *testing.T) {
 	x.writeEnv("K=1\n")
 	reads := 0
 	orig := readFileBounded
-	readFileBounded = func(path string, limit int64) ([]byte, bool, error) {
-		if filepath.Base(path) == "big.bin" {
+	readFileBounded = func(root *os.Root, rel string, limit int64) ([]byte, bool, error) {
+		if path.Base(rel) == "big.bin" {
 			reads++
 		}
-		return orig(path, limit)
+		return orig(root, rel, limit)
 	}
 	defer func() { readFileBounded = orig }()
 	if _, err := x.f.BuildPrepared(ctx, filesLoc, "g1", "g1", 7, dir, x.envPath(), true, hostfiles.WakeState{V: 1, Host: filesHost, Timers: []hostfiles.WakeTimer{}}); err != nil {
@@ -501,11 +502,16 @@ func TestPreparedBuildBoundsEveryRead(t *testing.T) {
 	if err := os.WriteFile(small, []byte("0123456789"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	body, tooLarge, err := orig(small, 4)
+	xroot, err := os.OpenRoot(x.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer xroot.Close()
+	body, tooLarge, err := orig(xroot, "small", 4)
 	if err != nil || !tooLarge || len(body) > 5 {
 		t.Fatalf("over the limit: %q %v %v", body, tooLarge, err)
 	}
-	body, tooLarge, err = orig(small, 10)
+	body, tooLarge, err = orig(xroot, "small", 10)
 	if err != nil || tooLarge || string(body) != "0123456789" {
 		t.Fatalf("at the limit: %q %v %v", body, tooLarge, err)
 	}

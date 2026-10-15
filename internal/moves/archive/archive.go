@@ -42,6 +42,9 @@ var (
 	ErrBadPath        = errors.New("archive: refused path")
 	ErrTooLarge       = errors.New("archive: the decoded archive is over its size limit")
 	ErrNotEmpty       = errors.New("archive: the destination files directory is not empty")
+	// ErrPastTreeCap is Build's refusal of a path longer than TreePathLen
+	// (hostfiles' cap) but within MaxPathLen; the source says MV-N502.
+	ErrPastTreeCap = errors.New("archive: a path is past the files tree's length cap")
 )
 
 // PathError is a Build refusal that names a file: Err is the sentinel
@@ -82,6 +85,14 @@ func changedError(path string) error {
 // The row says 4096, so the sentence does; this fails to compile if
 // MaxPathLen is ever changed without the row.
 const _ = uint(MaxPathLen-4096) + uint(4096-MaxPathLen)
+
+// treePathError is a path past TreePathLen but within MaxPathLen: the
+// archive format could carry it, the target's files manifest could not.
+// The operator's sentence is the caller's (MV-N502, from the sentinel);
+// this text reaches the log only.
+func treePathError(path string) error {
+	return &PathError{Err: ErrPastTreeCap, Path: path, msg: fmt.Sprintf("archive: refused path: %s is longer than the files tree's %d-byte cap", path, TreePathLen)}
+}
 
 func longPathError(path string) error {
 	return &PathError{Err: ErrBadPath, Path: path, msg: fmt.Sprintf("archive: refused path: %s is longer than 4096 bytes", path)}
@@ -157,6 +168,9 @@ func walk(root *os.Root, envPath string) ([]item, error) {
 				}
 				return nil
 			}
+			// Through the root only (census ruling moves-overcap-cut-236,
+			// binding): a read that fails refuses the walk, never a retry by
+			// path.
 			info, err := root.Lstat(p)
 			if err != nil {
 				return err
@@ -166,6 +180,9 @@ func walk(root *os.Root, envPath string) ([]item, error) {
 			}
 			if len(p) > MaxPathLen {
 				return longPathError(p)
+			}
+			if len(p) > TreePathLen {
+				return treePathError(p)
 			}
 			return add(item{name: FilesPrefix + p, rel: p, root: root, info: info})
 		})

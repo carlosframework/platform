@@ -249,16 +249,28 @@ func buildPrepared(ctx context.Context, s release.Store, location, generation, o
 	if err != nil {
 		return preparedManifest{}, err
 	}
-	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	// The tree is read through an os.Root over dir, every name relative to
+	// it (#236 fix round 1): a path within the files tree's cap (4095 bytes,
+	// which the archive the install extracted holds every path to) is past
+	// PATH_MAX once the data directory is prefixed, so an absolute walk
+	// fails with ENAMETOOLONG after the cut. The root also keeps every read
+	// inside dir.
+	//
+	// Census ruling moves-overcap-cut-236 (platform-1e, 2026-10-15;
+	// binding): no read here falls back to a path-based open. A root that
+	// cannot be opened, or a name it cannot open (readFileBounded), refuses
+	// the build; nothing retries by absolute path.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return preparedManifest{}, fmt.Errorf("%w: the files directory %s the install placed: %v", errLandingChanged, dir, err)
+	}
+	defer root.Close()
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if path == dir || d.IsDir() || !d.Type().IsRegular() {
+		if rel == "." || d.IsDir() || !d.Type().IsRegular() {
 			return nil
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -269,16 +281,16 @@ func buildPrepared(ctx context.Context, s release.Store, location, generation, o
 		// its stat or by growing while it is read, is recorded as skipped
 		// and never held whole in memory.
 		if info.Size() > hostfiles.MaxFileBytes {
-			return p.StageSkipped(filepath.ToSlash(rel), movesFilesTooLarge(info.Size()))
+			return p.StageSkipped(rel, movesFilesTooLarge(info.Size()))
 		}
-		body, tooLarge, err := readFileBounded(path, hostfiles.MaxFileBytes)
+		body, tooLarge, err := readFileBounded(root, rel, hostfiles.MaxFileBytes)
 		if err != nil {
 			return err
 		}
 		if tooLarge {
-			return p.StageSkipped(filepath.ToSlash(rel), movesFilesTooLarge(int64(len(body))))
+			return p.StageSkipped(rel, movesFilesTooLarge(int64(len(body))))
 		}
-		return p.Stage(ctx, filepath.ToSlash(rel), body, uint32(info.Mode().Perm()))
+		return p.Stage(ctx, rel, body, uint32(info.Mode().Perm()))
 	})
 	if err != nil {
 		return preparedManifest{}, fmt.Errorf("prepared manifest of %s: %w", dir, err)
@@ -312,12 +324,15 @@ func movesFilesTooLarge(size int64) string {
 	return fmt.Sprintf("over the %d-byte limit (%d bytes or more)", hostfiles.MaxFileBytes, size)
 }
 
-// readFileBounded reads path whole when it holds at most limit bytes. It
-// reads at most limit+1 bytes however large the file is or becomes while
-// it is read; tooLarge reports that the file exceeded the limit, and the
-// bytes returned with it are then not the whole file. A test seam.
-var readFileBounded = func(path string, limit int64) ([]byte, bool, error) {
-	f, err := os.Open(path)
+// readFileBounded reads rel, relative to root, whole when it holds at most
+// limit bytes. It reads at most limit+1 bytes however large the file is or
+// becomes while it is read; tooLarge reports that the file exceeded the
+// limit, and the bytes returned with it are then not the whole file. A
+// test seam.
+var readFileBounded = func(root *os.Root, rel string, limit int64) ([]byte, bool, error) {
+	// Through the root only (census ruling moves-overcap-cut-236, binding):
+	// an open that fails is the error, never a retry by path.
+	f, err := root.Open(rel)
 	if err != nil {
 		return nil, false, err
 	}
@@ -405,7 +420,14 @@ func movesFilesChainFrom(h *hostclaim.Holder, start, home, region string) []stri
 // names it: "" when the key has no current object. A delete marker or an
 // unversioned current object is an error.
 func (f *movesFiles) manifestVersion(ctx context.Context, key string) (string, error) {
-	vs, err := f.Data.ListVersions(ctx, f.Bucket, key)
+	return movesManifestVersion(ctx, f.Data, f.Bucket, key)
+}
+
+// movesManifestVersion is manifestVersion over any versioned reader of the
+// data bucket: the cut's preflight reads with the moves worker's own
+// (sourceFilesRefusal), the establishment with the claim's.
+func movesManifestVersion(ctx context.Context, data lease.VersionedStore, bucket, key string) (string, error) {
+	vs, err := data.ListVersions(ctx, bucket, key)
 	if err != nil {
 		return "", err
 	}
@@ -429,30 +451,58 @@ func (f *movesFiles) manifestVersion(ctx context.Context, key string) (string, e
 // one in its place). found is false when no generation of the chain has a
 // manifest.
 func (f *movesFiles) newestManifest(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, location string, chain []string) (hostfiles.Manifest, []string, bool, error) {
+	m, key, version, found, err := movesFilesSelect(ctx, f.Data, f.Bucket, location, chain)
+	if err != nil || !found {
+		return hostfiles.Manifest{}, nil, false, err
+	}
+	allowed, err := f.movesFilesAllowed(ctx, o, in, location, in.NewGeneration, m)
+	if err != nil {
+		return hostfiles.Manifest{}, nil, false, fmt.Errorf("host: the files manifest %s@%s: %w", key, version, err)
+	}
+	return m, allowed, true, nil
+}
+
+// movesFilesSelect is newestManifest's selection, apart from its
+// validation: the first generation of chain whose manifest key has a
+// current version, read at exactly that version, with the key and the
+// version. found is false when no generation of chain has a manifest. The
+// establishment (newestManifest, the src_gen bridge included) and the
+// cut's preflight (sourceFilesRefusal) both select through it, so the cut
+// checks the manifest a recovery would restore, not a guess at it (#236).
+func movesFilesSelect(ctx context.Context, data lease.VersionedStore, bucket, location string, chain []string) (m hostfiles.Manifest, key, version string, found bool, err error) {
 	for _, g := range chain {
 		prefix := movesFilesPrefix(location, g)
 		key := hostfiles.ManifestKey(prefix)
-		version, err := f.manifestVersion(ctx, key)
+		version, err := movesManifestVersion(ctx, data, bucket, key)
 		if err != nil {
-			return hostfiles.Manifest{}, nil, false, err
+			return hostfiles.Manifest{}, "", "", false, err
 		}
 		if version == "" {
 			continue
 		}
-		m, found, err := hostfiles.Load(ctx, versionStore{data: f.Data, bucket: f.Bucket, key: key, version: version}, prefix)
+		m, found, err := hostfiles.Load(ctx, versionStore{data: data, bucket: bucket, key: key, version: version}, prefix)
 		if err != nil {
-			return hostfiles.Manifest{}, nil, false, err
+			return hostfiles.Manifest{}, "", "", false, err
 		}
 		if !found {
-			return hostfiles.Manifest{}, nil, false, fmt.Errorf("host: the files manifest %s@%s is not readable", key, version)
+			return hostfiles.Manifest{}, "", "", false, fmt.Errorf("host: the files manifest %s@%s is not readable", key, version)
 		}
-		allowed, err := f.movesFilesAllowed(ctx, o, in, location, in.NewGeneration, m)
-		if err != nil {
-			return hostfiles.Manifest{}, nil, false, fmt.Errorf("host: the files manifest %s@%s: %w", key, version, err)
-		}
-		return m, allowed, true, nil
+		return m, key, version, true, nil
 	}
-	return hostfiles.Manifest{}, nil, false, nil
+	return hostfiles.Manifest{}, "", "", false, nil
+}
+
+// movesFilesRestorable is the reader's path cap as moves applies it
+// (hostfiles.RestorableWithinCap, the rule checkManifest applies to every
+// entry, live, tombstoned or skipped): a manifest that fails it is
+// hostfiles.ErrTooDeep, and no establishment restores it. The recovery's
+// establishment (movesFilesAllowed) and the cut's preflight
+// (sourceFilesRefusal) both call it, so a move whose recovery could not
+// restore the source's files never starts its cut (#236; Paul's ruling of
+// 2026-10-15). If region HA relaxes the readers' rule, RestorableWithinCap
+// follows it, and both sides here with it.
+func movesFilesRestorable(m hostfiles.Manifest) error {
+	return hostfiles.RestorableWithinCap(m)
 }
 
 // movesOriginProof proves that generations of the holder's incarnation
@@ -532,6 +582,13 @@ func (f *movesFiles) proveOrigins(ctx context.Context, o hostclaim.Observed, in 
 // before; only unreferenced hints and unreferenced chain generations, which
 // no entry depends on, are no longer asked about.
 func (f *movesFiles) movesFilesAllowed(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, location, admitted string, m hostfiles.Manifest) ([]string, error) {
+	// The path cap first, by the rule the cut's preflight applies
+	// (movesFilesRestorable): ValidateManifest below refuses the same
+	// manifest with the same error, so this only refuses it before any
+	// origin proof, and keeps the two sides on one function.
+	if err := movesFilesRestorable(m); err != nil {
+		return nil, err
+	}
 	named, err := movesFilesOrigins(location, "", m)
 	if err != nil {
 		return nil, err

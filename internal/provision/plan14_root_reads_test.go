@@ -741,6 +741,24 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-hostfiles-cap-236.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	// Census overlay moves-overcap-cut-236 (#236, moves' part of Paul's
+	// ruling of 2026-10-15), loaded last: the moves source round's files
+	// manifest preflight, under census ruling moves-overcap-cut-236
+	// (platform-1e, 2026-10-15). sourceRefusal and sourceRound stay
+	// accepted-legacy with the ruling's lines, on the binding condition that
+	// the preflight is deny-only (the overlay's header). The ruling's
+	// extension (fix round 1) covers archive.walk, buildPrepared and
+	// readFileBounded for the files tree's cap, on the binding condition that
+	// no read falls back to a path-based open when a root open fails. The
+	// seal moves; the internal/host and internal/moves/archive envelopes are
+	// re-pinned.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves-overcap-cut-236.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "fc38db001ebd8825709a8ca9c41cc0e8f165c1b1967e5967347dc9bd3556afec"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {
