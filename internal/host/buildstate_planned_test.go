@@ -80,7 +80,12 @@ func (b *plannedBackend) StartWorker(context.Context, registry.Route, map[string
 	return nil, "", errors.New("no worker")
 }
 
-func (b *plannedBackend) StartStaged(_ context.Context, _ registry.Route, g activator.Gen) (activator.Gen, activator.Proc, error) {
+func (b *plannedBackend) StartStaged(ctx context.Context, _ registry.Route, g activator.Gen) (activator.Gen, activator.Proc, error) {
+	// The exec seam, as ExecBackend's: the caller's gate and the wake's
+	// pending record (amadan #272), before anything starts.
+	if err := activator.RunExecGate(ctx); err != nil {
+		return g, nil, err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.started = append(b.started, g.Build)

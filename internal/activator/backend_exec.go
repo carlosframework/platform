@@ -1037,7 +1037,7 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route, exe stri
 		// wedged seed would hold the lease until the wake's own 5m budget expired.
 		cmd.WaitDelay = seedDrainGrace
 		return cmd
-	}, nil)
+	}, pendingRecordHook(ctx)) // the wake's record, at the exec (amadan #272)
 	spawned := err == nil
 	if spawned {
 		err = cmd.Wait()
@@ -1491,6 +1491,19 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *inst
 	// asked to run anything; it names the seed unit as the proof to ask.
 	if err := recordSeedObligation(host, dbPath, seedObligation{ownsDB: seedOwnsDB, layout: LayoutNested}); err != nil {
 		return err
+	}
+	// Then the wake's pending record (amadan #272), the last step before
+	// root is asked, as the flat seed's comes at its exec after its
+	// obligation (Astra review of zdd-owed-items, P2): an obligation that
+	// cannot be written records nothing. A record that fails, or a recheck
+	// that refuses after it, runs no seed, so the obligation just written
+	// is discharged and the database, which no seed touched, is kept.
+	if _, err := runPendingRecord(ctx); err != nil {
+		cause := fmt.Errorf("seed for %s: %w", host, err)
+		if derr := dischargeSeedObligation(dbPath, false); derr != nil {
+			return fmt.Errorf("%w; and %w", cause, derr)
+		}
+		return cause
 	}
 
 	log.Printf("activator: seeding %s: %s", host, strings.Join(argv, " "))

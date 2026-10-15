@@ -691,6 +691,18 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-census-ruling-275.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-census-ruling-owed.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census ruling owed (amadan #272, zdd-owed-items, platform-1e): a cold
+	// wake's build-state record is written at its first exec, after the
+	// replica-key gate and the cgroup refusals, and the exec is decided
+	// again after the write. Four changed activator rows add four frozen
+	// declarations.
+	seal = "79db70c4c396457e563bf792027f98eeed7cef3dc54fff8abedb025e7db1dfbb"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

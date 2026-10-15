@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -28,10 +29,13 @@ var errBuildStateUnwritten = errors.New("the build state could not be written, s
 // those carry startWorker's exec-time hook on a worker spawn's context, and
 // that hook is one of recordBuild's callers.
 //
-// A wake that already recorded this build (withRecordedBuild) is not
-// written twice. A build with no name (an executable outside the version
-// store) is refused while the hook is set: no build state could name it
-// (ruling R-EXEC-NOVERSION).
+// A cold wake's own record is pending until its first exec
+// (settleWakeIdentity, amadan #272): a call for that build writes nothing
+// here, and the exec seam writes it (runPendingRecord), after every refusal
+// the backend makes. A call for another build writes now and supersedes
+// it, so the exec seam never writes the wake's build over this one. A build
+// with no name (an executable outside the version store) is refused while
+// the hook is set: no build state could name it (ruling R-EXEC-NOVERSION).
 //
 // With host claims off the lease is the hibernate lease, so a context that
 // names no location gets that one (Config.Bucket, HibernatePrefix), and the
@@ -42,7 +46,7 @@ func (a *Service) recordBuild(ctx context.Context, host, build string) error {
 	if a.BeforeExec == nil {
 		return nil
 	}
-	if build != "" && recordedBuild(ctx) == build {
+	if p := pendingRecordFrom(ctx); p != nil && p.defers(build) {
 		return nil
 	}
 	if build == "" {
@@ -96,8 +100,9 @@ func (a *Service) claimedBuild(host string, s ClaimStart) error {
 }
 
 // settleWakeIdentity is doWake's step 2b (settings spec §4.2, Astra I1
-// #5): the one file this wake runs, its seed included, chosen and recorded
-// under the wake's lease after the restore and before anything execs.
+// #5): the one file this wake runs, its seed included, chosen under the
+// wake's lease after the restore and before anything execs. Its record is
+// made pending on the context it returns, and written at the first exec.
 //
 //   - A planned wake runs its plan's boot build, and a pinned wake (a hold
 //     swap's) its pin. Step 0.8 published both before the lease.
@@ -131,9 +136,21 @@ func (a *Service) claimedBuild(host string, s ClaimStart) error {
 //     identity with no file comes back, nothing is published or recorded,
 //     and the caller takes the live-link calls in every layout.
 //
-// Then the record (recordBuild). Any error means nothing was seeded or
-// spawned; the caller releases the lease.
-func (a *Service) settleWakeIdentity(ctx context.Context, ib identityBackend, e *actEntry, rt registry.Route, held string, heldID *release.StagedIdentity) (release.StagedIdentity, pendingGeneration, error) {
+// The record is not written here (amadan #272). The context returned
+// carries it pending (withPendingRecord), and the seed's or the spawn's
+// exec seam writes it (runPendingRecord): after the backend's own refusals
+// (the replica-key gate, and the cgroup's: a killed cgroup kept, a
+// populated legacy parent, a limit not applied, a placement that failed),
+// immediately before the process execs. A launch refused before its exec
+// leaves no record naming a build that never ran, and completes no request
+// (settings spec §4.2: the record is what completes a request, at
+// execution). A recovery plan's boot (the good build in place of the
+// installed one the failure book blocks) is recorded with the planner's
+// selection (ruling R-PLANNED-RECOVERY), so the agent's revalidation admits
+// it before root's consumed file names the installed build failed. With no
+// hook nothing is pending, as nothing is recorded. Any error means nothing
+// was seeded or spawned; the caller releases the lease.
+func (a *Service) settleWakeIdentity(ctx context.Context, ib identityBackend, e *actEntry, rt registry.Route, held string, heldID *release.StagedIdentity) (release.StagedIdentity, pendingGeneration, context.Context, error) {
 	a.mu.Lock()
 	pin, plan := e.pin, e.plan
 	a.mu.Unlock()
@@ -152,24 +169,24 @@ func (a *Service) settleWakeIdentity(ctx context.Context, ib identityBackend, e 
 	default:
 		var err error
 		if id, err = ib.LiveIdentity(ctx, rt); err != nil {
-			return release.StagedIdentity{}, 0, err
+			return release.StagedIdentity{}, 0, ctx, err
 		}
 		captured = true
 	}
 	if !heldIdentityOK(held, id, plan, rt) {
 		log.Printf("activator: %s not woken: it is held on %s, and this wake would run %q (the live link moved after the check); the next wake checks again", rt.Host, held, id.Version)
-		return release.StagedIdentity{}, 0, fmt.Errorf("%w: %s would run %q, wants %s", errStaleLink, rt.Host, id.Version, held)
+		return release.StagedIdentity{}, 0, ctx, fmt.Errorf("%w: %s would run %q, wants %s", errStaleLink, rt.Host, id.Version, held)
 	}
 	if captured {
 		if id.Version == "" {
-			return release.StagedIdentity{}, 0, a.recordBuild(ctx, rt.Host, "")
+			return release.StagedIdentity{}, 0, ctx, a.recordBuild(ctx, rt.Host, "")
 		}
 		// A declined box's exec-time gate, asked about the file this wake
 		// will run, before it is published or recorded (askLiveExecGate):
 		// the spawn below runs it by path, past the backend's live-link
 		// check. Its refusal comes back as it is, as the backend's would.
 		if err := a.askLiveExecGate(rt, id.Version); err != nil {
-			return release.StagedIdentity{}, 0, err
+			return release.StagedIdentity{}, 0, ctx, err
 		}
 		pend = a.addPendingGeneration(rt.Host, id)
 		if err := a.persistGenerations(); err != nil {
@@ -177,35 +194,144 @@ func (a *Service) settleWakeIdentity(ctx context.Context, ib identityBackend, e 
 			if e.worker {
 				// A worker's wake reads as its exec-time refusal always has
 				// (startWorker's hook, final review F9).
-				return id, pend, fmt.Errorf("%w: %v", ErrBuildNotPublished, err)
+				return id, pend, ctx, fmt.Errorf("%w: %v", ErrBuildNotPublished, err)
 			}
-			return id, pend, errStagedBuildNotPublished
+			return id, pend, ctx, errStagedBuildNotPublished
 		}
 	}
-	// A recovery plan's boot (the good build in place of the installed one
-	// the failure book blocks) is recorded with the planner's selection
-	// (ruling R-PLANNED-RECOVERY), so the agent's revalidation admits it
-	// before root's consumed file names the installed build failed.
+	if a.BeforeExec == nil {
+		return id, pend, ctx, nil
+	}
 	rctx := ctx
 	if plan.planned() {
 		rctx = withRecoverySelection(ctx, plan, rt, id.Version)
 	}
-	if err := a.recordBuild(rctx, rt.Host, id.Version); err != nil {
-		return id, pend, err
+	build := id.Version
+	write := func() error { return a.recordBuild(rctx, rt.Host, build) }
+	// The wake's own admission, asked again once the write is done (Astra
+	// review of zdd-owed-items, P1): the bucket write takes time, and a
+	// fence raised or the wake's context ended meanwhile must start
+	// nothing, as doWake's own check before the spawn refuses it.
+	recheck := func() error {
+		if ctx.Err() != nil || !a.wakeAllowed(rt.Host) {
+			return ErrFenced
+		}
+		return nil
 	}
-	return id, pend, nil
+	return id, pend, withPendingRecord(ctx, build, write, recheck), nil
 }
 
-type recordedBuildKey struct{}
+// pendingRecord is one wake's record of build, written at most once, at
+// the first exec that asks for it (runPendingRecord).
+//
+// The write is a bucket PUT, and the lease can be lost, a fence raised or
+// an attempt superseded while it runs. So every exec that consults the
+// record asks recheck (the wake's own admission: its context and the
+// maintenance fence) after it, and an exec seam that has an exec gate asks
+// that gate again once the write has run (runExecGate, launchGateWith).
+// Either refusal starts nothing.
+//
+// A refusal there leaves the record naming a build that did not run. It is
+// not undone. An undo would be a second bucket write, made after the lease
+// may already be lost, so it could land under another holder's lease; the
+// object's CAS would stop it overwriting that holder's record, but writing
+// outside the lease is exactly what the build state's single-writer rule
+// (ruling R-BS-UPDATE) forbids. The window is the one main had before
+// amadan #272, where step 2b wrote the record and doWake then checked the
+// fence: the record names a build that passed every refusal of its own and
+// was about to run, the next wake records again, and a request it completed
+// was the request for that build.
+type pendingRecord struct {
+	build   string
+	write   func() error
+	recheck func() error
 
-// withRecordedBuild marks ctx as carrying a wake that has already recorded
-// build (doWake's step 2b records once, before its seed and its spawn).
-func withRecordedBuild(ctx context.Context, build string) context.Context {
-	return context.WithValue(ctx, recordedBuildKey{}, build)
+	mu sync.Mutex
+	// done is set once the write ran; err is its answer, which every later
+	// exec of the wake gets too.
+	done bool
+	err  error
+	// superseded is set once a record of another build was written in this
+	// wake (recordBuild): the pending one would name the wrong build.
+	superseded bool
 }
 
-// recordedBuild is the build ctx's wake already recorded, or "".
-func recordedBuild(ctx context.Context) string {
-	s, _ := ctx.Value(recordedBuildKey{}).(string)
-	return s
+type pendingWakeKey struct{}
+
+// withPendingRecord returns ctx carrying build's pending record, written by
+// write and followed by recheck (nil asks nothing) at every exec.
+func withPendingRecord(ctx context.Context, build string, write, recheck func() error) context.Context {
+	return context.WithValue(ctx, pendingWakeKey{}, &pendingRecord{build: build, write: write, recheck: recheck})
+}
+
+func pendingRecordFrom(ctx context.Context) *pendingRecord {
+	p, _ := ctx.Value(pendingWakeKey{}).(*pendingRecord)
+	return p
+}
+
+// defers reports whether a record of build is the pending one's to write
+// (recordBuild then writes nothing). A record of another build supersedes
+// it, and once it is superseded nothing defers to it.
+func (p *pendingRecord) defers(build string) bool {
+	if build == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if build != p.build {
+		p.superseded = true
+		return false
+	}
+	return !p.superseded
+}
+
+// run writes the record once, then asks recheck. wrote reports that this
+// call made the write. A superseded record writes and asks nothing.
+func (p *pendingRecord) run() (wrote bool, err error) {
+	p.mu.Lock()
+	if p.superseded {
+		p.mu.Unlock()
+		return false, nil
+	}
+	if !p.done {
+		p.err, p.done, wrote = p.write(), true, true
+	}
+	err = p.err
+	p.mu.Unlock()
+	if err != nil {
+		return wrote, err
+	}
+	if p.recheck != nil {
+		if err := p.recheck(); err != nil {
+			return wrote, err
+		}
+	}
+	return wrote, nil
+}
+
+// runPendingRecord writes ctx's pending wake record, if it carries one that
+// is still due. Every exec seam a cold wake reaches asks it immediately
+// before its exec: the flat seed's and spawn's cgroup before-start hook,
+// a worker's, and, nested, right before root is asked to run the seed or
+// the run unit. An error refuses that exec, with nothing run. wrote
+// reports that this call made the write, so a seam with an exec gate asks
+// it again.
+func runPendingRecord(ctx context.Context) (wrote bool, err error) {
+	if p := pendingRecordFrom(ctx); p != nil {
+		return p.run()
+	}
+	return false, nil
+}
+
+// pendingRecordHook is runPendingRecord as a cgroup before-start hook for
+// a spawn that has no other: nil when ctx carries no pending record, so
+// that spawn is exactly as it was.
+func pendingRecordHook(ctx context.Context) func() error {
+	if pendingRecordFrom(ctx) == nil {
+		return nil
+	}
+	return func() error {
+		_, err := runPendingRecord(ctx)
+		return err
+	}
 }

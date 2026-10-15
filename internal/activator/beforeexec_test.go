@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // execLog is a BeforeExec hook that records host@build, the backend's spawn
@@ -102,22 +104,65 @@ func TestTheHookIsToldWhereTheLeaseIs(t *testing.T) {
 	}
 }
 
-// A wake that already recorded this build (Task 5b) is not written twice;
-// another build is.
+// A wake's own record (Task 5b) is pending until its first exec (amadan
+// #272): a call for that build writes nothing, the exec seam writes it
+// once, and another build is written at once. A record of another build
+// supersedes the pending one, which the exec seam then never writes.
 func TestARecordedBuildIsNotWrittenTwice(t *testing.T) {
+	rt := registry.Route{Host: "one.example.com"}
 	a := &Service{cfg: Config{Bucket: "b"}}
 	var l execLog
 	a.BeforeExec = l.hook
-	ctx := withRecordedBuild(context.Background(), "v1")
-	if err := a.recordBuild(ctx, "one.example.com", "v1"); err != nil {
+	ctx := wakeRecord(a, rt.Host, "v1")
+	if err := a.recordBuild(ctx, rt.Host, "v1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.recordBuild(ctx, "one.example.com", "v2"); err != nil {
+	if calls, _, _ := l.seen(); len(calls) != 0 {
+		t.Fatalf("calls = %v before any exec, want none", calls)
+	}
+	for range 2 {
+		if _, err := runPendingRecord(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.recordBuild(ctx, rt.Host, "v2"); err != nil {
 		t.Fatal(err)
 	}
-	if calls, _, _ := l.seen(); len(calls) != 1 || calls[0] != "one.example.com@v2" {
-		t.Fatalf("calls = %v, want only the fallback's v2", calls)
+	if calls, _, _ := l.seen(); !slices.Equal(calls, []string{"one.example.com@v1", "one.example.com@v2"}) {
+		t.Fatalf("calls = %v, want v1 once at the exec, then the fallback's v2", calls)
 	}
+
+	var s execLog
+	a.BeforeExec = s.hook
+	ctx = wakeRecord(a, rt.Host, "v1")
+	if err := a.recordBuild(ctx, rt.Host, "v2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runPendingRecord(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls, _, _ := s.seen(); !slices.Equal(calls, []string{"one.example.com@v2"}) {
+		t.Fatalf("calls = %v, want only v2: the superseded v1 is never written", calls)
+	}
+
+	// A write that fails refuses every exec of the wake, and is not retried.
+	f := execLog{fail: failAll}
+	a.BeforeExec = f.hook
+	ctx = wakeRecord(a, rt.Host, "v1")
+	for range 2 {
+		if _, err := runPendingRecord(ctx); !errors.Is(err, errBuildStateUnwritten) {
+			t.Fatalf("err = %v, want errBuildStateUnwritten", err)
+		}
+	}
+	if calls, _, _ := f.seen(); len(calls) != 1 {
+		t.Fatalf("calls = %v, want one attempt", calls)
+	}
+}
+
+// wakeRecord is the context settleWakeIdentity returns for a wake of host
+// that settled build: its record pending.
+func wakeRecord(a *Service, host, build string) context.Context {
+	return withPendingRecord(context.Background(), build, func() error { return a.recordBuild(context.Background(), host, build) }, nil)
 }
 
 // Ruling R-WAKEWORDS: a member never sees the internal text.

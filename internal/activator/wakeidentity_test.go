@@ -125,7 +125,12 @@ func (b *fakeBackend) LiveIdentity(_ context.Context, rt registry.Route) (releas
 	return fakeIdentity(b.ident.live), nil
 }
 
-func (b *fakeBackend) StartGenExe(_ context.Context, rt registry.Route, n uint64, perGen bool, id release.StagedIdentity) (Proc, Gen, error) {
+func (b *fakeBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint64, perGen bool, id release.StagedIdentity) (Proc, Gen, error) {
+	// The exec seam, as the real backend's: the exec gate and the wake's
+	// pending record (amadan #272), before anything starts.
+	if err := runExecGate(ctx); err != nil {
+		return nil, Gen{}, err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.starts++
@@ -147,7 +152,10 @@ func (b *fakeBackend) StartGenExe(_ context.Context, rt registry.Route, n uint64
 	return proc, g, nil
 }
 
-func (b *fakeBackend) SeedExe(_ context.Context, rt registry.Route, id release.StagedIdentity) error {
+func (b *fakeBackend) SeedExe(ctx context.Context, rt registry.Route, id release.StagedIdentity) error {
+	if _, err := runPendingRecord(ctx); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.seeds++
@@ -399,8 +407,9 @@ func TestAReplanBeforeTheSeedSeedsAndBootsOneBuild(t *testing.T) {
 }
 
 // D6: a replan that only the exec's own selection gate makes (after step
-// 2b recorded the first plan's boot) is recorded again by startPinnedAt
-// before it execs.
+// 2b settled the first plan's boot) is recorded by startPinnedAt before it
+// execs. The first plan's boot never ran, so its pending record is never
+// written (amadan #272).
 func TestAReplanAfterTheRecordRecordsTheNewBuild(t *testing.T) {
 	dir := t.TempDir()
 	stale, next := stagedID(t, dir, "v2"), stagedID(t, dir, "v3")
@@ -415,8 +424,8 @@ func TestAReplanAfterTheRecordRecordsTheNewBuild(t *testing.T) {
 	}
 	done()
 	calls, at, _ := l.seen()
-	if !slices.Equal(calls, []string{"one.example.com@v2", "one.example.com@v3"}) || at[1] != 0 {
-		t.Fatalf("records %v at spawn counts %v, want v2 at the wake, then v3 before the replanned exec", calls, at)
+	if !slices.Equal(calls, []string{"one.example.com@v3"}) || at[0] != 0 {
+		t.Fatalf("records %v at spawn counts %v, want only v3, before the replanned exec", calls, at)
 	}
 	if gens := b.started(); len(gens) != 1 || gens[0].Build != "v3" {
 		t.Fatalf("spawned %+v, want the replanned v3", gens)
@@ -612,8 +621,10 @@ func TestARefusingHookStartsNothing(t *testing.T) {
 	if err := sa.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); !errors.Is(err, errBuildStateUnwritten) {
 		t.Fatalf("WakeWorker = %v, want errBuildStateUnwritten", err)
 	}
-	if n := len(sb.calls()); n != 0 || sb.workerStarts() != 0 {
-		t.Fatalf("%d staged worker spawns, %d children after a refused record", n, sb.workerStarts())
+	// The record is written at the worker's exec (amadan #272), so the
+	// spawn is entered and refused there: no child.
+	if sb.workerStarts() != 0 {
+		t.Fatalf("%d children after a refused record", sb.workerStarts())
 	}
 
 	next := stagedID(t, t.TempDir(), "v3")
@@ -925,7 +936,8 @@ func TestARefusedSidecarRecordStartsNoSidecar(t *testing.T) {
 	}
 
 	// At the wake: a replanned build is recorded again by its sidecar (the
-	// wake's context names the first plan's), and that record is refused.
+	// wake's context names the first plan's, which never ran and so is never
+	// written), and that record is refused.
 	dir := t.TempDir()
 	stale, next := stagedID(t, dir, "v2"), stagedID(t, dir, "v3")
 	pa, pb, _ := planActivator(t, WakePlan{})
@@ -933,15 +945,15 @@ func TestARefusedSidecarRecordStartsNoSidecar(t *testing.T) {
 	pb.sidecarStaged = true
 	pa.Planner = laterReplan(stale, next)
 	var n atomic.Int32
-	pl := &execLog{fail: func(string) bool { return n.Add(1) == 3 }}
+	pl := &execLog{fail: func(string) bool { return n.Add(1) == 2 }}
 	pa.BeforeExec = pl.hook
 	done, err = pa.beginRequest(context.Background(), identityRoute(t, host))
 	if err != nil {
 		t.Fatalf("the wake failed over its sidecar's record: %v", err)
 	}
 	done()
-	if calls, _, _ := pl.seen(); !slices.Equal(calls, []string{host + "@v2", host + "@v3", host + "@v3"}) {
-		t.Fatalf("records %v, want the wake's, the replanned spawn's and the sidecar's", calls)
+	if calls, _, _ := pl.seen(); !slices.Equal(calls, []string{host + "@v3", host + "@v3"}) {
+		t.Fatalf("records %v, want the replanned spawn's and the sidecar's", calls)
 	}
 	if sc := pb.sidecarsOn(); len(sc) != 0 || pb.sidecarStartCount() != 0 {
 		t.Fatalf("sidecars %+v (%d live): a sidecar ran unrecorded", sc, pb.sidecarStartCount())

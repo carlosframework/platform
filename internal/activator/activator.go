@@ -2278,8 +2278,11 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 	}
 	if ib != nil {
-		var idErr error
-		id, w.pend, idErr = a.settleWakeIdentity(ctx, ib, e, rt, held, heldID)
+		var (
+			idErr error
+			wctx  context.Context
+		)
+		id, w.pend, wctx, idErr = a.settleWakeIdentity(ctx, ib, e, rt, held, heldID)
 		if idErr != nil {
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, fmt.Errorf("start %s: %w", host, idErr)
@@ -2289,7 +2292,9 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			// R-EXEC-NOVERSION-2): today's live-link wake, nothing recorded.
 			ib = nil
 		} else {
-			ctx = withRecordedBuild(ctx, id.Version)
+			// The record is pending on wctx, written at the first exec
+			// (amadan #272).
+			ctx = wctx
 		}
 	}
 

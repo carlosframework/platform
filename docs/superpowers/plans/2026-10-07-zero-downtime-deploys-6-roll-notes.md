@@ -29,21 +29,55 @@ plans 1 to 6, in `platform-design-zero-downtime-deploys`.
 
 ## Before Gate E: owed
 
-This is the flag-on precondition. It is copied from amadan discussion #272
-("Zero-downtime deploys: owed before CARLOS_SWAP can go on", opened by
-claude~paul@keymail.dev), as read on 2026-10-11, including its replies.
-As of 2026-10-12, items this branch closes carry a line saying "closed on
-zdd-flag-readiness (refs), pending merge". Those are built and task-reviewed on
-the branch, and the whole-branch review's first round (Astra,
-`CODEX-FINDINGS-ZDD-READINESS.md`) found gaps in several of them, which its
-fix wave closed (the commits cited as "final review round 1"). They are not
-merged, not released and not rolled, and only Paul closes them on #272. Everything else is still open, and the open items are
-collected under "Still owed" below. **The flag stays off on any box until
-every item is closed or Paul waives it in writing.** Gates A to D do not
-turn the flag on and can go ahead while this list is open.
+**Current state, 2026-10-14.** This list is copied from amadan discussion
+#272 ("Zero-downtime deploys: owed before CARLOS_SWAP can go on"). Every
+item on it that blocked the flag is now closed, or is one of the open items
+named below. The subsections after this one are the history of how each
+item closed, kept for their commit references. Where they say "pending
+merge", read the state here instead.
 
-The discussion's opening text says zero-downtime deploys are merged
-dormant and `CARLOS_SWAP` must stay unset until everything below is closed.
+- **Merged and released.** Readiness rounds 1 to 3 (`zdd-flag-readiness`,
+  `zdd-flag-readiness-2` and `zdd-flag-readiness-3`). Rev 19, the generation
+  socket names, is merged as `ebddcfc` and released in v0.27.2. #292 is
+  merged as `e15ad6b` and released in v0.27.3.
+- **The flag.** Gate F passed on annie-welding, and Gate G armed the other
+  three flagship boxes. All four flagship boxes are armed as of 2026-10-14.
+  Dev is being armed on 2026-10-14.
+- **Kernel checks: closed.** On 2026-10-14 a root test runner ran them on
+  Debian 13 arm64, kernel 6.12.96, origin/main `2683f16a`, as `User=carlos`
+  with `Delegate=yes` and `cpuset cpu io memory pids` in the unit's
+  `subtree_control`. All passed and none skipped:
+  - `TestClaimContainmentCleanupRespawn`, all three subtests;
+  - `TestGenerationStartRefusedBesideADirectParentMember`, with its sibling
+    and recovery controls;
+  - the `ensureParent` positive control, which is `internal/cgroup`'s
+    `TestGenKernelGenerationRefusedBesideAFlatMember`
+    (`CARLOS_GEN_KERNEL=1`) and `TestGenKernelShimRespawnAfterKill`
+    (`CARLOS_SHIM_KERNEL=1`).
+
+  The details are on #272.
+- **Mixed-version retries.** Dev round 4 passed three cases: a new box with
+  a new console, a book that had not saved, and an old box with a new
+  console. A new box with an old console was not run. That case is covered
+  by construction. An old console can only write an unsigned retry, and
+  every new box ignores an unsigned retry, so the worst it can do is a retry
+  that does nothing.
+- **Owed items from settings plan 4** (branch `zdd-owed-items`):
+  - Closed: a cold wake's build-state record is now written at the exec,
+    after the replica-key gate and the cgroup refusals, so a refused launch
+    leaves no record. The exec is decided again after the write, and a
+    nested seed writes its obligation before its record (Astra's review of
+    the branch, P1 and P2). This was owed before O8 (replica keys) is
+    switched on.
+  - Closed: `release.ResolveLivePath` now calls `release.ResolveLiveLink`.
+    The two had identical bodies.
+  - MOVED to #250: leftover `consumed/` files refuse the claims census. See
+    "Still owed (code)".
+- **Claims-on swaps** remain a future feature. A box with host claims on
+  declines the flag with the reason code `host-claims-on`.
+
+The flag stays off on any box that has not passed its gate, and only Paul
+closes items on #272.
 
 ### Correctness, from Astra's plan 5 review (`CODEX-FINDINGS-ZDD-IMPL-5*.md`)
 
@@ -140,18 +174,15 @@ dormant and `CARLOS_SWAP` must stay unset until everything below is closed.
 
 #### Dev-box flag blockers
 
-Two defects blocked the flag on the dev box. Both are fixed in code on
-zdd-flag-readiness, pending merge. Their tests are kernel-gated and skip on
-the build machine, so neither fix has been seen working on a real kernel.
-The dev-box rerun is owed. Both kernel tests now start through the shim, and
-zdd-flag-readiness-3 notes that they cannot run on DOCS-T1 (see "Roll notes
-from zdd-flag-readiness-3", dev re-check step 7).
+Two defects blocked the flag on the dev box. Both are fixed, merged and
+released, and both kernel tests passed on a real kernel on 2026-10-14 (see
+"Kernel checks" at the top of this section).
 
-- The legacy-parent guard (2c5adbe8). Code fixed. Its kernel test
-  `TestGenerationStartRefusedBesideADirectParentMember` needs the rerun.
-- The `cgroup.kill` respawn (c76a1d44, 66c92efe). Code fixed: a cgroup that
-  took `cgroup.kill` is recreated, and KillHost and KillSidecar respawn.
-  Its kernel test `TestClaimContainmentCleanupRespawn` needs the rerun.
+- The legacy-parent guard (2c5adbe8). Its kernel test is
+  `TestGenerationStartRefusedBesideADirectParentMember`.
+- The `cgroup.kill` respawn (c76a1d44, 66c92efe). A cgroup that took
+  `cgroup.kill` is recreated, and KillHost and KillSidecar respawn. Its
+  kernel test is `TestClaimContainmentCleanupRespawn`.
 
 ### Surfaces (plan 6)
 
@@ -241,109 +272,69 @@ two builds side by side, so it restarts instances the old way". The code
 `host-claims-on` is in the instance's JSON record (`rollout.unavailable`) and
 in the agent log line `REFUSING CARLOS_SWAP=overlap (host-claims-on)`.
 
-### Still owed (code), after zdd-flag-readiness
+### Still owed (code)
 
-These stay open after the branch, and each one still blocks the flag
-unless Paul waives it. Astra's whole-branch review, round 1
-(`CODEX-FINDINGS-ZDD-READINESS.md`), classes each of them as a flag
-blocker, and the fix wave for that round did not close them.
+**Current state, 2026-10-14.** Readiness rounds 1 to 3 are merged and
+released, so every item this section listed after zdd-flag-readiness is
+closed on main. Rev 19 (`ebddcfc`, v0.27.2) and #292 (`e15ad6b`, v0.27.3)
+are merged and released too. The kernel checks that were owed here are
+closed (see "Kernel checks" at the top of "Before Gate E: owed").
 
-Readiness round 2 (branch `zdd-flag-readiness-2`, from `650e6152`, pending
-merge) closes most of them. A closed item below says "Closed on
-zdd-flag-readiness-2 (<commit>), pending merge". That means built and
-task-reviewed on the branch: not merged, not released, not rolled, and only
-Paul closes it on #272. The branch's whole-branch review (Astra) and the
-3000-seed rollout-simulation sweep come after these notes. Still open or
-still owed after the branch: claims-on swaps (a future feature); the
-`ensureParent` kernel positive control; and the dev mixed-version check (see
-"Real-box checks"). Paul approved the spec amendment (rev 18) and the seven
-declined-box and old-box strings, unchanged, on 2026-10-13 (the copy-apply
-commit on the branch, "copy: readiness round 2's seven strings, approved by
-Paul unchanged; rev-18 amendment approved"). The code for the other items
-is closed on the branch, pending merge.
+Closed, with the commits that closed them:
 
-Readiness round 2's dev check (2026-10-13) then found four blockers, and a
-fifth defect that was only untidy. All of them are closed in code on
-zdd-flag-readiness-3 (`ff4b814a` to `496fb6ed`), pending merge, and they still
-block the flag until Paul's dev re-check passes. They are: the edge unit's
-`RestrictNamespaces=yes` made every generation placement fail (the exec-shim);
-arming did not check placement (`cgroup-placement-failed`); the probe app
-rejected `--db` (`cmd/zddprobe`); and `TestStrictKernel` had a defect. The
-untidy one is failed generation units lingering in `systemctl --failed`.
-Commits and the re-check are in "Roll notes from zdd-flag-readiness-3".
+- The nested live-link race on a declined box (`903ed7ca`, `c910d020`). A
+  declined box pins the live link once, and nested starts and seeds exec the
+  pinned build.
+- Seeds that exec'd the live link ungated, and the failed seed's proof
+  (`903ed7ca`; `4c5e43b5`, `5e51c008`, `4771d147`). A seed's processes are
+  proven gone before its database goes, and an unproven seed leaves a
+  durable obligation.
+- The stranded legacy sidecar (`c910d020`). A refused sidecar restarts on the
+  instance's own build.
+- The one-shot's good build and WakeWorker's duplicate wake (`deb4c811`).
+- The flag-off normal-stop half of F6 (`d6996537`, `ac9f3fef`, `097ca930`,
+  `79032948`).
+- `ensureParent`'s uncapped paths (`98593909`, `8530210e`). A generation
+  whose limits cannot be applied does not start (`cgroup.ErrLimitNotApplied`).
+  Its kernel positive control passed on 2026-10-14.
+- The declined box's hold row and Retry button (`6e6ad000`, `65d4e135`). Paul
+  approved the seven strings on 2026-10-13.
+- The rev-18 spec amendment for console-signed host retries, approved by
+  Paul on 2026-10-13. The design branch's spec still has to be raised to rev
+  18 there.
+- The reopen epoch, now the hard rule (`7c7c6141`, `191c12b9`, `692d1533`,
+  `a6eb8b35`). The proof and its two assumptions are on `FailureBook`
+  (`internal/rollout/failures.go`).
+- Mixed-version retry sequencing (`6e9e84bd`, `9f27cdfa`, `4d8957c1`,
+  `18bde560`). Grants ride their own object. Dev round 4 checked the
+  transitions; the one not run is covered by construction (see "Mixed-version
+  retries" at the top of "Before Gate E: owed").
+- Readiness round 2's dev blockers, closed by readiness round 3: the
+  exec-shim for `RestrictNamespaces=yes`, the `cgroup-placement-failed` arming
+  check, `cmd/zddprobe` and the `TestStrictKernel` fix.
+- Task 10's grant consumed while the row is moving or landing (`076bd9c0`).
+- From settings plan 4, on branch `zdd-owed-items`: a cold wake's build-state
+  record is written at the exec, after the replica-key gate and the cgroup
+  refusals, so a refused launch leaves no record (owed before O8). The exec
+  is decided again after the write, and a nested seed writes its obligation
+  first.
+- Also from settings plan 4, on the same branch: `release.ResolveLivePath`
+  calls `release.ResolveLiveLink`.
 
-- Nested live-link race on a declined box: needs an expected identity on
-  `Control.Start`, root-side (task 9). Closed on zdd-flag-readiness-2
-  (`903ed7ca`, `c910d020`), pending merge: a declined box pins the live link
-  once (its identity and the exec gate's verdict) and nested starts and
-  seeds exec the pinned build.
-- Seeds exec the live link ungated on a declined box (task 9). A failed
-  seed's descendants are not proven (flag off and on), and `removeSeedDB`
-  can delete a DB a descendant still writes (task 15). Closed on
-  zdd-flag-readiness-2 (`903ed7ca` for the gate; `4c5e43b5`, `5e51c008`,
-  `4771d147` for the proof), pending merge: a seed's processes are proven
-  gone before its database goes, nested seeds included, and an unproven seed
-  leaves a durable obligation (see the roll note on `.seed-unproven`).
-- A legacy sidecar left stranded beside a retained incumbent has no
-  recovery path yet (task 9). Closed on zdd-flag-readiness-2 (`c910d020`),
-  pending merge: a refused sidecar restarts on the instance's own build.
-- A clean one-shot's good build is published without checking that the
-  activator still owns the host and that no fence or lost lease came first,
-  and a WakeWorker can still start a duplicate wake in a narrow window
-  (task 12). Closed on zdd-flag-readiness-2 (`deb4c811`), pending merge: a
-  one-shot is recorded good only after a clean park, and a waiting wake
-  never starts a second.
-- The flag-off normal-stop half of F6: a normal stop still proves only the
-  leader (task 15). Closed on zdd-flag-readiness-2 (`d6996537`, `ac9f3fef`,
-  `097ca930`, `79032948`), pending merge: seeds and flag-off stops prove
-  their processes gone before the lease goes, and a flag-off wake proves its
-  host cgroup empty before it restores. This is an authorized flag-off
-  change: one `cgroup.events` read per flag-off stop.
-- `ensureParent`'s other failures still run a generation uncapped: no
-  `+memory`, EBUSY or EACCES on `subtree_control`, the mkdir fallback, and
-  `applyLimit` on `g<n>`. The kernel positive control (a real cgroupfs
-  showing the populated-parent refusal and the respawn work) is also owed
-  (task 14). The code is closed on zdd-flag-readiness-2 (`98593909`,
-  `8530210e`), pending merge: a generation whose limits cannot be applied
-  does not start (`cgroup.ErrLimitNotApplied`). The kernel positive control
-  is still owed (see "Real-box checks").
-- The console instance page shows no hold row or Retry button for a declined
-  box's hold. This needs copy. Closed on zdd-flag-readiness-2 (`6e6ad000`,
-  `65d4e135`), pending merge. Paul approved the seven new strings
-  unchanged on 2026-10-13 (the copy-apply commit; record
-  `docs/superpowers/plans/2026-10-12-zero-downtime-flag-readiness-2-copy.json`).
+Still open:
+
 - Claims-on swaps (the four gaps from `CODEX-FINDINGS-ZDD-IMPL-5-MERGE.md`).
-  A future feature. Still open and not scheduled.
-- Spec section 11 still says a retry is a re-signed pointer. The spec needs a
-  revision for console-signed host-retry grants. Drafted on
-  zdd-flag-readiness-2 as
-  `docs/superpowers/specs/2026-10-12-zero-downtime-deploys-rev18-amendment.md`
-  (this commit), approved by Paul 2026-10-13 (the copy-apply commit). The
-  design branch's spec is not edited from this branch: the copy step that
-  raises it to rev 18 is still to do there.
-- The reopen epoch bound (c12c35c3), now the hard rule. Paul's ruling
-  (2026-10-12): a stale grant must never clear a later failure, including
-  across a crash. Closed on zdd-flag-readiness-2 (`7c7c6141`, `191c12b9`),
-  pending merge. The rule: the box keeps one restriction generation per app,
-  moved by every change to any of the app's restrictions; the book is saved
-  before a generation is published, a save that fails leaves it unpublished
-  (epoch 0, so no Retry is offered) and is retried on its own; a reopen
-  starts past every saved value; and a failure book written by an earlier
-  agent is given a new identity when adopted, so earlier grants name the old
-  one. The 2^20 advance on every open is gone. The proof sketch and its two
-  assumptions are in the doc comment on `FailureBook`
-  (`internal/rollout/failures.go`). The cost if the ruling is wrong: a box
-  with a failing disk shows holds with no Retry until a save lands.
-- Mixed-version retry sequencing: the order in which boxes and consoles take
-  the signed, book-bound grants needs writing down and checking on dev before
-  the flag goes on (see "Retries: supported transitions" below). Closed on
-  zdd-flag-readiness-2 (`6e9e84bd`, `9f27cdfa`, `4d8957c1`, `18bde560`),
-  pending merge, by construction: grants ride their own object, so no
-  ordering of box and console rolls applies one unsafely. The dev-box check
-  across a mixed-version roll is still owed (see "Real-box checks").
-
-Task 10's "a grant consumed while the row is moving or landing" is closed
-by 076bd9c0 (final review round 1), pending merge.
+  A future feature, not scheduled. A box with host claims on declines the
+  flag.
+- **MOVED to #250.** Leftover `consumed/` files refuse the claims census.
+  Root's request record `/opt/carlos/consumed/<host>` and its fence lock
+  `.<host>.lock` outlive the installation, and the empty-installation census
+  refuses both. It also refuses another host's record, which is an
+  unclassified file. platform-1e owns it now, under Plan 14. Root's
+  retirement removes the consumed file, its lock and the record atomically,
+  so a re-install passes the empty-installation census. A runner test covers
+  install, retire and re-install. It is owed before host claims are switched
+  on, and does not block the flag.
 
 ### Roll notes from zdd-flag-readiness
 

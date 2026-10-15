@@ -84,11 +84,36 @@ func withExecGate(ctx context.Context, gate func() error) context.Context {
 	return context.WithValue(ctx, execGateKey{}, gate)
 }
 
-// runExecGate asks ctx's exec gate, if it carries one. A spawn with a gate
-// also honours its context there: one that has ended starts nothing. With
-// no gate (every live-link spawn, the flag off) it is a no-op, so those
+// runExecGate asks ctx's exec gate, if it carries one, then writes ctx's
+// pending wake record, if it carries one (runPendingRecord, amadan #272),
+// and, once that write has run, asks the gate again (Astra review of
+// zdd-owed-items, P1): the lease, a fence or the attempt can change during
+// the bucket write, and the exec follows the second answer. A spawn with a
+// gate also honours its context there: one that has ended starts nothing.
+// With neither (every live-link spawn, the flag off) it is a no-op, so those
 // spawns are exactly as they were.
 func runExecGate(ctx context.Context) error {
+	if err := askExecGate(ctx); err != nil {
+		return err
+	}
+	wrote, err := runPendingRecord(ctx)
+	if err != nil {
+		return err
+	}
+	if wrote {
+		return askExecGate(ctx)
+	}
+	return nil
+}
+
+// RunExecGate is runExecGate for a Backend implemented outside this
+// package: such a backend asks it immediately before its exec, as
+// ExecBackend does, so the caller's gate and the wake's pending record
+// (amadan #272) are honoured there.
+func RunExecGate(ctx context.Context) error { return runExecGate(ctx) }
+
+// askExecGate is runExecGate's gate alone.
+func askExecGate(ctx context.Context) error {
 	gate, ok := ctx.Value(execGateKey{}).(func() error)
 	if !ok || gate == nil {
 		return nil
@@ -103,25 +128,43 @@ func runExecGate(ctx context.Context) error {
 // worker's) before-start hook for the cgroup
 // manager (final review F1): launchHook (the test seam), then ctx's exec
 // gate, asked immediately before each start attempt, after the cgroup's
-// preparation. Nil when ctx carries no gate and no test seam is set, so a
-// live-link spawn hands the manager no hook and starts exactly as it did.
+// preparation, then ctx's pending wake record (runPendingRecord), and the
+// gate again once that write has run. Nil
+// when ctx carries no gate and no pending record and no test seam is set, so
+// a live-link spawn hands the manager no hook and starts exactly as it did.
 func (b *ExecBackend) launchGate(ctx context.Context, host string) func() error {
 	return b.launchGateWith(ctx, host, nil)
 }
 
 // launchGateWith is launchGate with live, a live-link spawn's LiveExecGate
 // check for the build it resolved (Task 9), asked after ctx's exec gate at
-// the same point. A nil live is launchGate exactly, so a spawn on a box with
-// no LiveExecGate hands the manager the hook it always did.
+// the same point, before the pending record and again after its write. A
+// nil live is launchGate
+// exactly, so a spawn on a box with no LiveExecGate hands the manager the
+// hook it always did.
 func (b *ExecBackend) launchGateWith(ctx context.Context, host string, live func() error) func() error {
-	if _, ok := ctx.Value(execGateKey{}).(func() error); !ok && b.launchHook == nil && live == nil {
+	if _, ok := ctx.Value(execGateKey{}).(func() error); !ok && b.launchHook == nil && live == nil && pendingRecordFrom(ctx) == nil {
 		return nil
 	}
 	return func() error {
 		if b.launchHook != nil {
 			b.launchHook(host)
 		}
-		if err := runExecGate(ctx); err != nil {
+		if err := askExecGate(ctx); err != nil {
+			return err
+		}
+		if live != nil {
+			if err := live(); err != nil {
+				return err
+			}
+		}
+		wrote, err := runPendingRecord(ctx)
+		if err != nil || !wrote {
+			return err
+		}
+		// The write took time: the gate and the live check are asked again
+		// immediately before the exec (Astra review of zdd-owed-items, P1).
+		if err := askExecGate(ctx); err != nil {
 			return err
 		}
 		if live != nil {
