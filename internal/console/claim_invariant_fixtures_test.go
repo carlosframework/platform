@@ -1133,6 +1133,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/system/activation/cancel":         claimNonApp("cancels an unpublished system activation"),
 	"route POST /api/cli/system/pointer-digests":           claimNonApp("operator switch: writes or removes each account's root-signed pointer digest marker (releases/<acct>/pointer-digests), classified exactly by the mutation boundary"),
 	"route POST /api/cli/system/rollback":                  claimNonApp("rolls the platform system pointer back"),
+	"route POST /api/cli/system/seeds-floor":               claimNonApp("operator seeds floor publish: control/seeds-protocol.json, classified exactly by the mutation boundary"),
 	"route POST /api/cli/system/update":                    claimNonApp("moves the platform system pointer to a signed release"),
 	"route PUT /api/cli/system/upload":                     claimNonApp("uploads and signs a platform system release"),
 	"route PUT /api/cli/system/geoip":                      claimNonApp("operator GeoIP publish: the platform database blob and pointer under control/geoip/, each classified exactly by the mutation boundary"),
@@ -1287,6 +1288,43 @@ var claimFixtures = map[string]claimFixture{
 			cx.instance(t, `{"host":"web.go.tito.io","region":"ie","channel":"edge"}`)
 		},
 		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/web.go.tito.io/channel", `{"channel":"beta"}`),
+	}},
+	// Seeded instances wait for the claim's protocol (#250, seeded-instances
+	// spec §3.4): every import door refuses on a host-claim console before
+	// it reads the record (claimUnsupported).
+	"route PUT /api/cli/apps/{account}/{app}/instances/{host}/import": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPut, "/api/cli/apps/bab/titogo/instances/old.example.com/import", "SQLite format 3"),
+		status: http.StatusConflict,
+		msg:    seedClaimConsoleRefusal().Msg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/import/stopped": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/old.example.com/import/stopped", ""),
+		status: http.StatusConflict,
+		msg:    seedClaimConsoleRefusal().Msg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/old.example.com/import/commit", ""),
+		status: http.StatusConflict,
+		msg:    seedClaimConsoleRefusal().Msg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/old.example.com/import/abort", ""),
+		status: http.StatusConflict,
+		msg:    seedClaimConsoleRefusal().Msg,
+	}},
+	// The legacy route assignment (seeded-instances spec §6.4) says which
+	// app may import routes filed under the operator account. It waits for
+	// #250 with the import doors, and refuses before it reads anything; the
+	// app it names is the one whose imports it would widen.
+	"route POST /api/cli/system/legacy-routes": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/kass"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/system/legacy-routes", `{"name":"kass","to":"bab/kass"}`),
+		status: http.StatusConflict,
+		msg:    seedClaimConsoleRefusal().Msg,
 	}},
 	// carlos run waits for the claim's reservation protocol (#250): every
 	// run route refuses on a host-claim console (claimUnsupported).
@@ -1662,6 +1700,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker PublishMovesConsole":       claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off"),
 	"worker ReportApexSquats":          claimRead("logs apex squats found in the registry; writes nothing"),
 	"worker StartRunSweep":             claimRead("off on a host-claim console, where every run route refuses: it logs that and writes nothing"),
+	"worker StartSeedsPass":            claimRead("off on a host-claim console, where every seed door and finishSeed refuse: it logs that and writes nothing"),
 	"worker StartAlertWatcher":         claimNonApp("box alert state under alerts/boxes and operator mail"),
 	"worker StartEconomicsPass":        claimNonApp("daily usage census, statements and bills: deployment and account economics"),
 	"worker StartGeoipJobs":            claimNonApp("GeoIP orphan sweep, D1 expiry and feed status under control/geoip/: the platform database, no app"),

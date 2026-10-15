@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -593,6 +594,12 @@ func (ir *installRun) restore(ctx context.Context, obs hostclaim.Observed) (sha 
 				} else if !errors.Is(err, os.ErrNotExist) {
 					return err
 				}
+			}
+			// No seed marker may stand beside the database this landing
+			// installs: it would name another seed's leftover for it
+			// (re-review finding 8).
+			if err := os.Remove(dbPath + activator.SeedMarkerSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
 			if err := ir.notePreInstall(); err != nil {
 				return err

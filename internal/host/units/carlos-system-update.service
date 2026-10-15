@@ -23,6 +23,11 @@
 # before. The line carries no percent sign and no dollar sign, both of which
 # systemd expands before the shell sees them.
 #
+# The seeds floor (seeded-instances spec §3.3) adds the same test for its
+# own files: once /data/.moves/seeds-floor.min-release is there and not
+# empty, carlos.prev runs only when /opt/carlos/carlos.prev.seeds-allowed
+# names that same floor, byte for byte.
+#
 # Deliberately no filesystem-sandboxing directive and no dedicated run
 # account: it must write /opt/carlos and /etc/systemd/system, which only
 # root can do. StartLimitIntervalSec=0 because the path unit can fire in
@@ -39,7 +44,7 @@ OnFailure=carlos-system-recover.service
 Type=oneshot
 TimeoutStartSec=15min
 EnvironmentFile=-/etc/carlos/host.env
-ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; }; then exec /opt/carlos/carlos.prev system apply; fi; exec /opt/carlos/carlos system apply'
+ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; } && [ ! -L /data/.moves/seeds-floor.min-release ] && { [ ! -e /data/.moves/seeds-floor.min-release ] || [ -f /data/.moves/seeds-floor.min-release ]; } && { ! [ -s /data/.moves/seeds-floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/seeds-floor.min-release /opt/carlos/carlos.prev.seeds-allowed; }; then exec /opt/carlos/carlos.prev system apply; fi; exec /opt/carlos/carlos system apply'
 
 # --- hardening (the carlos-stage.service set) ---
 ProtectHome=yes

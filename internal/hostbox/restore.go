@@ -212,7 +212,10 @@ func removeRestoreTemp(tmpPath string) {
 }
 
 func purgeDB(path string) error {
-	for _, p := range []string{path, path + "-wal", path + "-shm", path + ".gen"} {
+	// ".seed" is the activator's seed marker (activator.SeedMarkerSuffix),
+	// spelled out because the activator imports this package: a marker
+	// must not outlive the database it named (re-review finding 8).
+	for _, p := range []string{path, path + "-wal", path + "-shm", path + ".gen", path + ".seed"} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("purge %s: %w", p, err)
 		}

@@ -128,63 +128,108 @@ func (s *Server) dbGate(w http.ResponseWriter, r *http.Request) (dbRequest, bool
 		return dbRequest{}, false
 	}
 	host := r.PathValue("host")
-	if !provision.ValidHostShape(host) {
-		http.NotFound(w, r)
-		return dbRequest{}, false
-	}
 	ctx := r.Context()
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
-	if errors.Is(err, os.ErrNotExist) {
-		http.NotFound(w, r)
-		return dbRequest{}, false
-	}
-	if err != nil {
-		log.Printf("console: api db %s/%s/%s: read record: %v", acct.Sqid, app, host, err)
-		jsonError(w, http.StatusBadGateway, "could not read the instance. Try again.")
-		return dbRequest{}, false
-	}
-	if msg := dbClassRefusal(*rec); msg != "" {
-		jsonError(w, http.StatusConflict, msg)
-		return dbRequest{}, false
-	}
-	prefix, err := s.resolveReplica(*rec, host)
+	src, err := s.resolveDBSource(ctx, acct, actor, app, host)
 	switch {
-	case errors.Is(err, ErrBadHost):
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, ErrBadHost):
 		http.NotFound(w, r)
+		return dbRequest{}, false
+	case errors.Is(err, errSourceClass):
+		jsonError(w, http.StatusConflict, dbClassRefusal(src.rec))
 		return dbRequest{}, false
 	case errors.Is(err, ErrPooled):
 		jsonError(w, http.StatusConflict, fmt.Sprintf(
-			"%s runs in the pool %s, so its data is on the pool's own server. carlos db cannot read it.", host, rec.Pool))
+			"%s runs in the pool %s, so its data is on the pool's own server. carlos db cannot read it.", host, src.rec.Pool))
 		return dbRequest{}, false
 	case errors.Is(err, ErrResidency):
-		jsonError(w, http.StatusConflict, s.dbResidencyRefusal(*rec))
+		jsonError(w, http.StatusConflict, s.dbResidencyRefusal(src.rec))
 		return dbRequest{}, false
-	case err != nil:
-		log.Printf("console: api db %s/%s/%s: resolve: %v", acct.Sqid, app, host, err)
-		jsonError(w, http.StatusBadGateway, "could not read the replica. Try again.")
-		return dbRequest{}, false
-	}
-	if s.cfg.HostClaim {
+	case errors.Is(err, errSourceClaim):
 		g := dbRequest{acct: acct, actor: actor, app: app, host: host}
 		if s.cfg.DBVersions == nil {
 			jsonError(w, http.StatusServiceUnavailable, "this console has no versioned database reader")
 			return dbRequest{}, false
 		}
-		g.claim, err = s.dbClaim(ctx, g, *rec)
-		if err != nil {
-			s.dbClaimFailure(w, r, g, err)
-			return dbRequest{}, false
-		}
-		g.prefix = g.claim.Claim.Holder.Location
-		return g, true
+		s.dbClaimFailure(w, r, g, src.claimErr)
+		return dbRequest{}, false
+	case errors.Is(err, errSourceResolve):
+		log.Printf("console: api db %s/%s/%s: resolve: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the replica. Try again.")
+		return dbRequest{}, false
+	case err != nil:
+		log.Printf("console: api db %s/%s/%s: read record: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the instance. Try again.")
+		return dbRequest{}, false
 	}
-	rd, err := s.dbReplica(ctx, prefix)
+	if s.cfg.HostClaim {
+		return dbRequest{claim: src.claim, acct: acct, actor: actor, app: app, host: host, prefix: src.prefix}, true
+	}
+	rd, err := s.dbReplica(ctx, src.prefix)
 	if err != nil {
 		log.Printf("console: api db %s/%s/%s: replica client: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not read the replica. Try again.")
 		return dbRequest{}, false
 	}
-	return dbRequest{acct: acct, actor: actor, app: app, host: host, prefix: prefix, rd: rd}, true
+	return dbRequest{acct: acct, actor: actor, app: app, host: host, prefix: src.prefix, rd: rd}, true
+}
+
+var (
+	errSourceClass = errors.New("db: not an instance the platform keeps a replica of")
+	errSourceClaim = errors.New("db: the instance's claim could not be read")
+	// errSourceResolve marks a resolveReplica failure that is none of the
+	// named refusals, so the db door keeps its own log line and answer for
+	// it apart from a failed record read.
+	errSourceResolve = errors.New("db: the replica could not be resolved")
+)
+
+// dbSource is a replica source both the db door and the --from door may
+// read (seeded-instances spec §4, codex 17): a record of this account and
+// app, an instance with a replica of its own, homed in this console's
+// region, and, with claims on, its versioned claim. claimErr is the claim
+// read's own error, set beside the errSourceClaim wrap so a caller can hand
+// it to dbClaimFailure unwrapped.
+type dbSource struct {
+	rec      provision.Record
+	prefix   string
+	claim    hostclaim.Observed
+	claimErr error
+}
+
+// resolveDBSource holds the source checks dbGate made inline. It does no
+// authorization: dbGate keeps its person-only gate, and the --from door
+// authorizes through cliRoute's instance role.
+func (s *Server) resolveDBSource(ctx context.Context, acct *Account, actor, app, host string) (dbSource, error) {
+	if !provision.ValidHostShape(host) {
+		return dbSource{}, fmt.Errorf("%w: %q", ErrBadHost, host)
+	}
+	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	if err != nil {
+		return dbSource{}, err // os.ErrNotExist passes through as itself
+	}
+	if msg := dbClassRefusal(*rec); msg != "" {
+		return dbSource{rec: *rec}, fmt.Errorf("%w: %s", errSourceClass, msg)
+	}
+	prefix, err := s.resolveReplica(*rec, host)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrBadHost), errors.Is(err, ErrPooled), errors.Is(err, ErrResidency):
+			return dbSource{rec: *rec}, err
+		}
+		return dbSource{rec: *rec}, fmt.Errorf("%w: %w", errSourceResolve, err)
+	}
+	src := dbSource{rec: *rec, prefix: prefix}
+	if s.cfg.HostClaim {
+		if s.cfg.DBVersions == nil {
+			return src, fmt.Errorf("%w: this console has no versioned database reader", errSourceClaim)
+		}
+		g := dbRequest{acct: acct, actor: actor, app: app, host: host}
+		if src.claim, err = s.dbClaim(ctx, g, *rec); err != nil {
+			src.claimErr = err
+			return src, fmt.Errorf("%w: %w", errSourceClaim, err)
+		}
+		src.prefix = src.claim.Claim.Holder.Location
+	}
+	return src, nil
 }
 
 // dbClassRefusal is the class rail as a sentence, or "" for an
@@ -270,10 +315,23 @@ func (s *Server) handleAPIDBList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	itr, err := g.rd.LTXFiles(r.Context(), level, 0, false)
+	out, err := listReplicaLevel(r.Context(), g.rd, level)
 	if err != nil {
 		s.dbStoreFailure(w, g, fmt.Sprintf("list level %d", level), err)
 		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// listReplicaLevel lists one level of rd in the door's wire shape, ordered
+// by MinTXID, with an empty level as an empty list. The db door and the
+// console's own in-process door (replicaDoer, for --from) both list
+// through it, so a seeded copy restores from the listing carlos db pull
+// reads.
+func listReplicaLevel(ctx context.Context, rd replicaReader, level int) (dbdoor.ListResponse, error) {
+	itr, err := rd.LTXFiles(ctx, level, 0, false)
+	if err != nil {
+		return dbdoor.ListResponse{}, err
 	}
 	out := dbdoor.ListResponse{Files: []dbdoor.LTXFile{}}
 	for itr.Next() {
@@ -288,11 +346,10 @@ func (s *Server) handleAPIDBList(w http.ResponseWriter, r *http.Request) {
 		err = cerr
 	}
 	if err != nil {
-		s.dbStoreFailure(w, g, fmt.Sprintf("list level %d", level), err)
-		return
+		return dbdoor.ListResponse{}, err
 	}
 	sort.Slice(out.Files, func(i, j int) bool { return out.Files[i].MinTXID < out.Files[j].MinTXID })
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 // handleAPIDBGet streams one LTX file by coordinate. The bytes pass through

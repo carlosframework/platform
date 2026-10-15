@@ -178,6 +178,9 @@ route POST /api/cli/apps/{account}/{app}/features
 route POST /api/cli/apps/{account}/{app}/instance-token
 route POST /api/cli/apps/{account}/{app}/instances
 route POST /api/cli/apps/{account}/{app}/instances/{host}/channel
+route POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort
+route POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit
+route POST /api/cli/apps/{account}/{app}/instances/{host}/import/stopped
 route GET /api/cli/apps/{account}/{app}/instances/{host}/updates
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move
@@ -235,8 +238,10 @@ route POST /api/cli/services/{account}/{name}/rotate
 route POST /api/cli/system/activation/cancel
 route POST /api/cli/system/antivirus
 route POST /api/cli/system/layout
+route POST /api/cli/system/legacy-routes
 route POST /api/cli/system/pointer-digests
 route POST /api/cli/system/rollback
+route POST /api/cli/system/seeds-floor
 route POST /api/cli/system/update
 route POST /api/ses/events
 route POST /auth/cli/accounts
@@ -253,6 +258,7 @@ route PUT /api/cli/apps/{account}/{app}/config
 route PUT /api/cli/apps/{account}/{app}/domains/{host}/paths
 route PUT /api/cli/apps/{account}/{app}/email/events/push
 route PUT /api/cli/apps/{account}/{app}/instances-manifest
+route PUT /api/cli/apps/{account}/{app}/instances/{host}/import
 route PUT /api/cli/apps/{account}/{app}/pipeline
 route PUT /api/cli/apps/{account}/{app}/sidecars-manifest
 route PUT /api/cli/apps/{account}/{app}/swap
@@ -276,3 +282,4 @@ worker StartMailEventPush
 worker StartRelay
 worker StartRunSweep
 worker StartScanPass
+worker StartSeedsPass

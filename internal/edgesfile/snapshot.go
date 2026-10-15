@@ -74,6 +74,11 @@ type PlacementView struct {
 	MovesFloorMinRelease string `json:"moves_floor_min_release"`
 	PrevRelease          string `json:"prev_release"`
 	PrevAllowedFor       string `json:"prev_allowed_for"`
+	// The seeds floor (seeded-instances spec §3.3), read only by the
+	// console's seedRegionReady.
+	SeedsProtocol        int    `json:"seeds_protocol"`
+	SeedsFloorMinRelease string `json:"seeds_floor_min_release"`
+	PrevSeedsAllowedFor  string `json:"prev_seeds_allowed_for"`
 	// Fresh is not on the wire: ReadLiveSnapshot sets it when the
 	// box's own status snapshot is still fresh (status.BoxStale). An edges
 	// file is not liveness, see ReadLiveSnapshot.

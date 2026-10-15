@@ -1343,3 +1343,80 @@ func TestManifestPrivateStorageIsAdditive(t *testing.T) {
 		t.Errorf("an app without the policy still writes the key: %s", raw)
 	}
 }
+
+func TestListRecordsStrict(t *testing.T) {
+	s, sqid := shopSetup(t)
+	for _, h := range []string{"c.example.com", "a.example.com", "b.example.com"} {
+		rec := Record{Schema: 1, Host: h, Slug: h[:1], App: "shop", Account: sqid, Channel: "stable", CreatedAt: time.Now().UTC()}
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recs, unreadable, err := ListRecordsStrict(ctx, s, sqid, "shop", 3)
+	if err != nil || len(unreadable) != 0 || unreadable == nil || len(recs) != 3 {
+		t.Fatalf("clean listing = %+v, %#v, %v", recs, unreadable, err)
+	}
+	for i, want := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		if recs[i].Host != want {
+			t.Errorf("recs[%d].Host = %q, want %q", i, recs[i].Host, want)
+		}
+	}
+
+	// The cap is an error, not a flag: one key over, and at 0 or below.
+	for _, max := range []int{2, 0, -1} {
+		recs, unreadable, err := ListRecordsStrict(ctx, s, sqid, "shop", max)
+		if !errors.Is(err, ErrRecordsTruncated) || recs != nil || unreadable != nil {
+			t.Fatalf("max %d = %+v, %v, %v; want ErrRecordsTruncated and nothing else", max, recs, unreadable, err)
+		}
+	}
+	// An app with no records is complete at any cap.
+	if recs, unreadable, err := ListRecordsStrict(ctx, s, sqid, "empty", 0); err != nil || len(recs) != 0 || len(unreadable) != 0 {
+		t.Fatalf("empty app = %+v, %v, %v", recs, unreadable, err)
+	}
+
+	// A body that does not decode, and one that names another host, are
+	// reported by the host in their key. ListRecords skips them.
+	if _, err := s.Put(ctx, RecordKey(sqid, "shop", "z.example.com"), []byte("not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	liar := Record{Schema: 1, Host: "elsewhere.example.com", Slug: "y", App: "shop", Account: sqid, Channel: "stable", CreatedAt: time.Now().UTC()}
+	raw, err := json.Marshal(liar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, RecordKey(sqid, "shop", "y.example.com"), raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	recs, unreadable, err = ListRecordsStrict(ctx, s, sqid, "shop", 10)
+	if err != nil || len(recs) != 3 || len(unreadable) != 2 || !unreadable["z.example.com"] || !unreadable["y.example.com"] {
+		t.Fatalf("with two bad bodies = %d recs, %v, %v", len(recs), unreadable, err)
+	}
+	if plain, _, err := ListRecords(ctx, s, sqid, "shop", 10); err != nil || len(plain) != 3 {
+		t.Fatalf("ListRecords must keep skipping them: %d, %v", len(plain), err)
+	}
+}
+
+func TestListRecordsStrictFailsOnAnyReadFailure(t *testing.T) {
+	inner, sqid := shopSetup(t)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		rec := Record{Schema: 1, Host: h, Slug: h[:1], App: "shop", Account: sqid, Channel: "stable", CreatedAt: time.Now().UTC()}
+		if err := CreateRecord(ctx, inner, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// ListRecords drops the record it cannot Get; the strict listing fails.
+	fs := &failStore{Store: inner}
+	fs.failReadsFor(RecordKey(sqid, "shop", "b.example.com"))
+	if plain, _, err := ListRecords(ctx, fs, sqid, "shop", 10); err != nil || len(plain) != 1 {
+		t.Fatalf("ListRecords over an unreadable record = %d, %v", len(plain), err)
+	}
+	if recs, unreadable, err := ListRecordsStrict(ctx, fs, sqid, "shop", 10); err == nil || recs != nil || unreadable != nil {
+		t.Fatalf("ListRecordsStrict over an unreadable record = %+v, %v, %v; want an error", recs, unreadable, err)
+	}
+	// A listing that fails is an error too.
+	ls := &bucketShaped{Store: inner, failList: RecordsPrefix(sqid, "shop")}
+	if recs, unreadable, err := ListRecordsStrict(ctx, ls, sqid, "shop", 10); err == nil || recs != nil || unreadable != nil {
+		t.Fatalf("ListRecordsStrict over a failed listing = %+v, %v, %v; want an error", recs, unreadable, err)
+	}
+}

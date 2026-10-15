@@ -165,6 +165,30 @@ Columns: id, file, text, status.
 | SD-N107 | internal/console/apilegacyroutes.go | could not read the legacy route assignments. Try again. | approved |
 | SD-N108 | system_legacy_routes.go | the app name the legacy routes are filed under, in the operator account | approved |
 | SD-N109 | system_legacy_routes.go | the account and app they belong to, as <account>/<app> | approved |
-| SD-N110 | docs/site/cli.md | carlos system legacy-routes assign says which account and app the routes an operator filed by hand belong to. A route added with carlos add in direct mode is filed under the operator account, so its app name alone does not say whose it is. An import takes over such a route only when an assignment maps its name to the importing app. A name has one assignment, and it cannot change while an import under it is between its swap and its commit. | approved |
+| SD-N110 | docs/site/cli.md | carlos system legacy-routes assign says which account and app the routes an operator filed by hand belong to. A route added with carlos add in direct mode is filed under the operator account, so its app name alone does not say whose it is. An import takes over such a route only when an assignment maps its name to the importing app. A name has one assignment, and it cannot change while an import under it is in progress, from when its old process is marked stopped until it is committed or aborted. | approved |
 | SD-N116 | internal/console/apilegacyroutes.go | could not save the legacy route assignment. Try again. | approved |
 | SD-N111 | docs/site/cli.md | carlos system seeds-floor publish sets the first release whose boxes can place a seed. Publish it once every box runs that release. Each box arms it within the hour, and from then on a box never recovers to an older build. Until every box in a region has armed it, carlos instances create --from and carlos instances import refuse there. | approved |
+| SD-N117 | internal/console/apiinstanceimport.go | a create takes from or import, not both. | approved |
+| SD-N118 | internal/console/apiinstanceimport.go | an import runs in this console's region, <console-region>. To run <host> elsewhere, import it here, commit it, and then run carlos move. | approved |
+| SD-N119 | internal/console/apiinstanceseed.go | <host> is app <label>'s platform apex. That app was created while this instance was being written, so the instance was not kept. | approved |
+| SD-N120 | internal/console/apiinstanceimport.go | could not update the import of <host>. Try again. | approved |
+| SD-N121 | internal/console/apiinstanceimport.go | the import of <host> is already aborted. Once the box puts the old route back on its next pass, delete <host> again. | approved |
+| SD-N122 | internal/console/apiinstanceimport.go | could not delete the instance. Try again. | approved |
+| SD-N123 | instances_import.go | usage: carlos instances import --app <a> --host <h> --file <snapshot> --replaces <host:port> | approved |
+| SD-N124 | instances_import.go | [--verify <path>] [--environment <e>] | approved |
+| SD-N125 | instances_import.go | carlos instances import commit --app <a> --host <h> | approved |
+| SD-N126 | instances_import.go | carlos instances import abort  --app <a> --host <h> | approved |
+| SD-N127 | instances_import.go | carlos instances import moves an instance the platform never ran onto the platform. | approved |
+| SD-N128 | instances_import.go | the console has not kept the upload of <host> after <minutes> minutes. Check carlos instances list. To start over, run carlos instances import abort --app <app> --host <host>, then run the import again. | approved |
+| SD-N129 | instances_import.go | the import of <host> has ended. It was deleted, or another import of <host> began. Check carlos instances list. | approved |
+| SD-N130 | instances_import.go | <host> is not an instance of <app>, so there is no import to abort. An import that was aborted and cleaned up leaves no instance behind. | approved |
+| SD-N131 | internal/console/apiinstanceseed.go | <source> has replicated up to txid <latest>, so there is no txid <txid> to copy yet. Leave out --at to copy the latest. | approved |
+| SD-N132 | internal/console/apiinstanceseed.go | could not copy <source>, so no instance was created. <host> is free again within about 5 minutes. Try again then. | approved |
+| SD-N133 | internal/console/apiinstanceseed.go | environment <env> is already used by another instance of <app>. A seeded instance gets a new environment named after its host, so choose another host. | approved |
+| SD-N134 | system_legacy_routes.go | say which account and app the routes an operator filed by hand belong to | approved |
+| SD-N135 | internal/console/apilegacyroutes.go | the routes are filed under <name>, so they can only be assigned to an app named <name>. Use --to <account>/<name>. | approved |
+| SD-N136 | internal/console/seedmove.go | could not update this app's instances. Try again. | approved |
+| SD-N137 | internal/hostops/backfill_seeds.go | box <box> reported no seed state, so an import in flight there cannot be ruled out | approved |
+| SD-N138 | internal/hostops/backfill_seeds.go | box <box> still holds an import journal row for <host> | approved |
+| SD-N139 | internal/hostops/backfill_seeds.go | box <box> still gates <host> for an import | approved |
+| SD-N140 | internal/hostops/backfill_seeds.go | <host> has an unfinished seed (<kind>, <state>) | approved |

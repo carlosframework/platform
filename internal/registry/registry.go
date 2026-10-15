@@ -73,6 +73,20 @@ type Route struct {
 	// folded in only when non-empty so an unheld registry hashes exactly as it
 	// did before the column existed.
 	HoldOp string
+	// SeedSource is the record's seed as this row needs it
+	// (seeds.RowSeed's JSON, "" for none), written by the provision pass
+	// (seeded-instances spec §3.4): the activator's restore fallback reads
+	// it, never the record. Upsert keeps a non-empty value over an empty
+	// one; SetSeedSource converges it. Not in Fingerprint.
+	SeedSource string
+	// ImportGate is an uncommitted import's gate (seeded-instances spec
+	// §5.4): the sha256 of its verify token, or ImportGateClosed during a
+	// rollback. Set: the edge answers 503 to every request without the
+	// matching token, and ticks skip the row. Only the import transactions
+	// (importjournal.go) write it; Upsert's conflict path never changes it.
+	// In Fingerprint (the edge must reload on a change), folded only when
+	// non-empty.
+	ImportGate string
 
 	LastError   string
 	DBPath      string
@@ -593,6 +607,8 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN serving_version TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN update_settings TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN build_state TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN seed_source TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN import_gate TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -673,6 +689,12 @@ CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;`); 
 		return err
 	}
 	if _, err := r.sql.Exec(`ALTER TABLE timers ADD COLUMN registration TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	if err := r.migrateImportJournal(); err != nil {
+		return err
+	}
+	if err := r.migrateFenceGenerations(); err != nil {
 		return err
 	}
 	if err := r.migrateAccounts(); err != nil {
@@ -858,23 +880,32 @@ func (r *Registry) Accounts() ([]Account, error) {
 	return out, rows.Err()
 }
 
-// routeCols is the column list every route read and the one route write
-// share, 53 names, in this exact order. scanRoute's destinations, Upsert's
-// placeholder row and Upsert's argument list all count from here, as does
-// coldhandover.go's positional values list; adding a column means adding it
-// in SIX places: the Route struct, the migration list, routeCols with
-// scanRoute, Upsert (placeholders, CASE arm and arguments),
-// coldhandover.go's values, and remote_dispatch.go's remoteRequest and
-// dispatch case for its narrow setter. A miscount is a silent column shift
-// rather than an error (TestUpsertRoundTripsAllColumns is what catches one;
-// a missing cold-handover value fails the INSERT on column count).
+// routeCols is the column list every route read and every route insert
+// share: routeColCount names, in this exact order. scanRoute's destinations
+// and routeArgs's values count from here, and every insert (Upsert, the
+// import swap, coldhandover.go's restore) binds through routeArgs. Adding a
+// column means adding it in SIX places: the Route struct, the migration
+// list, routeCols with routeColCount and scanRoute, routeArgs, Upsert's CASE
+// arm, and remote_dispatch.go's remoteRequest and dispatch case for its
+// narrow setter. A miscount is a silent column shift rather than an error
+// (TestUpsertRoundTripsAllColumns is what catches one; an insert whose
+// values miss a column fails on column count).
 const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
-good_version, good_digest, good_demand, serving_version, update_settings, build_state`
+good_version, good_digest, good_demand, serving_version, update_settings, build_state,
+seed_source, import_gate`
+
+// routeColCount is the number of names in routeCols.
+const routeColCount = 55
+
+// placeholders is n comma-joined bind parameters.
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -886,7 +917,8 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
-		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState)
+		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
+		&t.SeedSource, &t.ImportGate)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -1141,42 +1173,9 @@ func (r *Registry) Upsert(t Route) error {
 		return err
 	}
 
-	if t.CreatedAt == 0 {
-		t.CreatedAt = time.Now().Unix()
-	}
-	if t.Status == "" {
-		t.Status = "ready"
-	}
-	if t.Kind == "" {
-		t.Kind = "instance"
-	}
-	// The replication invariant, INSERT half (the ON CONFLICT half is the
-	// `excluded.hibernate = 0` arm below): a non-empty class on a row that
-	// does not hibernate is a column that lies. Nothing reads it there —
-	// the activator's wake path is its only reader, and box-wide
-	// /etc/litestream.yml covers every non-hibernating database at its own
-	// interval — so a stored `daily` would be reported by `carlos routes`
-	// while the database was streamed every second. See SetHibernate.
-	if !t.Hibernate {
-		t.Replication = ""
-	}
-	// #162's replica invariant, its clean form: a replica SET on a row that
-	// IS itself a replica is a column that lies — a replica of a replica is
-	// not a shape any supported writer produces, and a replica row's
-	// placement is its own Region. Dropped silently, like the replication
-	// rung above.
-	if t.Replica {
-		t.Replicas = ""
-	}
-	b2i := func(b bool) int {
-		if b {
-			return 1
-		}
-		return 0
-	}
 	res, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (`+placeholders(routeColCount)+`)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr,
@@ -1208,18 +1207,11 @@ ON CONFLICT(host) DO UPDATE SET
   update_settings=CASE WHEN `+tenantChangedSQL+` THEN excluded.update_settings
     WHEN excluded.update_settings = '' THEN routes.update_settings ELSE excluded.update_settings END,
   build_state=CASE WHEN `+tenantChangedSQL+` THEN excluded.build_state
-    WHEN excluded.build_state = '' THEN routes.build_state ELSE excluded.build_state END
+    WHEN excluded.build_state = '' THEN routes.build_state ELSE excluded.build_state END,
+  seed_source=CASE WHEN excluded.seed_source = '' THEN routes.seed_source ELSE excluded.seed_source END
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
-		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
-		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
-		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
-		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
-		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
-		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
-		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
-		t.Replicas, b2i(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
-		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState)
+		routeArgs(normalizeRoute(t))...)
 	if err != nil {
 		return err
 	}
@@ -1228,6 +1220,76 @@ AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.cla
 		return ErrClaimOwnership
 	}
 	return err
+}
+
+// normalizeRoute applies Upsert's defaults and invariants to a row about to
+// be inserted. The import swap's new row goes through it too; a restored
+// original does not (it goes back exactly as it was stored).
+func normalizeRoute(t Route) Route {
+	if t.CreatedAt == 0 {
+		t.CreatedAt = time.Now().Unix()
+	}
+	if t.Status == "" {
+		t.Status = "ready"
+	}
+	if t.Kind == "" {
+		t.Kind = "instance"
+	}
+	// The replication invariant, INSERT half (the ON CONFLICT half is the
+	// `excluded.hibernate = 0` arm in Upsert): a non-empty class on a row that
+	// does not hibernate is a column that lies. Nothing reads it there —
+	// the activator's wake path is its only reader, and box-wide
+	// /etc/litestream.yml covers every non-hibernating database at its own
+	// interval — so a stored `daily` would be reported by `carlos routes`
+	// while the database was streamed every second. See SetHibernate.
+	if !t.Hibernate {
+		t.Replication = ""
+	}
+	// #162's replica invariant, its clean form: a replica SET on a row that
+	// IS itself a replica is a column that lies — a replica of a replica is
+	// not a shape any supported writer produces, and a replica row's
+	// placement is its own Region. Dropped silently, like the replication
+	// rung above.
+	if t.Replica {
+		t.Replicas = ""
+	}
+	return t
+}
+
+// routeArgs is t's values in routeCols order, exactly as given: every route
+// insert binds through it, so a column added later is added here once.
+func routeArgs(t Route) []any {
+	return []any{
+		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
+		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
+		b2iDB(t.Hibernate), b2iDB(t.Canary), t.Replication, t.NextDue, t.Backing,
+		b2iDB(t.StatusNamed), b2iDB(t.Platform), t.DNSStatus, t.DNSCheckedAt,
+		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
+		b2iDB(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
+		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
+		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
+		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
+		t.SeedSource, t.ImportGate,
+	}
+}
+
+// SetSeedSource converges a row's seed column from its record.
+func (r *Registry) SetSeedSource(host, v string) error {
+	if r.remote != nil {
+		return errRemoteMethod
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET seed_source = ? WHERE host = ?`, v, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
 }
 
 // HoldStatuses are the row statuses the edge never serves, ticks refuse and
@@ -3006,7 +3068,7 @@ func (r *Registry) Fingerprint() (string, error) {
 	}
 	rows, err := db.Query(`
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-       db_path, region, fleet_box, addrs, health, gate, hold_op,
+       db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -3018,9 +3080,9 @@ FROM routes ORDER BY rowid`)
 	for rows.Next() {
 		var rowid, hibernate int64
 		var claim ClaimOwnership
-		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp string
+		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
-			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp,
+			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID); err != nil {
 			return "", err
 		}
@@ -3033,6 +3095,12 @@ FROM routes ORDER BY rowid`)
 		// moves it.
 		if holdOp != "" {
 			fmt.Fprintf(h, "\x1fhold_op=%s", holdOp)
+		}
+		// An import's gate follows the same rule: the edge must reload when a
+		// gate is set, closed or cleared, and an ungated registry digests as
+		// it did before the column existed.
+		if importGate != "" {
+			fmt.Fprintf(h, "\x1fimport_gate=%q", importGate)
 		}
 		// Ownership follows the same rule: the all-default value is omitted,
 		// and each non-default field is tagged and quoted so a partial value
@@ -3290,6 +3358,22 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 				}
 				continue
 			}
+			// seed_source follows the same rule: a registry with no seeded
+			// rows digests exactly as it did before the column existed.
+			if cols[i] == "seed_source" {
+				if v.Valid && v.String != "" {
+					fmt.Fprintf(h, "seed_source=%s\x1f", v.String)
+				}
+				continue
+			}
+			// So does import_gate: a registry with no gated rows digests
+			// exactly as it did before the column existed.
+			if cols[i] == "import_gate" {
+				if v.Valid && v.String != "" {
+					fmt.Fprintf(h, "import_gate=%s\x1f", v.String)
+				}
+				continue
+			}
 			// Claim ownership columns follow the hold_op rule: default
 			// values are omitted, anything else is tagged and quoted.
 			if snapshotClaimCols[cols[i]] {
@@ -3373,6 +3457,9 @@ FROM fleet_boxes ORDER BY fleet, label`)
 		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%d\x1e", fleet, label, tokenHash, status, rev)
 	}
 	if err := brows.Err(); err != nil {
+		return "", err
+	}
+	if err := hashImportJournal(db, h); err != nil {
 		return "", err
 	}
 

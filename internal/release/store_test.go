@@ -381,3 +381,16 @@ func TestPrefixStoreListDirsRebasesAndStrips(t *testing.T) {
 		t.Fatalf("ListDirs = %v, want exactly [status/boxes/]", dirs)
 	}
 }
+
+func TestNewS3StoreInPinsTheRegion(t *testing.T) {
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "k")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "s")
+	s, err := NewS3StoreIn(context.Background(), "b", "eu-west-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Client.Options().Region; got != "eu-west-1" {
+		t.Fatalf("region = %q, want eu-west-1", got)
+	}
+}

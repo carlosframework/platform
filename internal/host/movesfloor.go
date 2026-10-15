@@ -450,11 +450,18 @@ func withPrevLock(optDir string, fn func() error) error {
 	return fn()
 }
 
-// rootJudgePrev is the root adopt pass's judgement (every mode): the same
-// judge decidePrev runs, under the same lock, learning carlos.prev's
-// version by running it when the sidecar is missing (a box whose
-// carlos.prev was installed by a build before the floor existed).
+// rootJudgePrev is the root adopt pass's judgement (every mode): the moves
+// half, then the seeds half (seedsfloor.go). Each runs whatever the other
+// returns.
 func rootJudgePrev(reg *registry.Registry) error {
+	return errors.Join(rootJudgeMovesPrev(reg), rootJudgeSeedsPrev())
+}
+
+// rootJudgeMovesPrev is the moves half: the same judge decidePrev runs,
+// under the same lock, learning carlos.prev's version by running it when
+// the sidecar is missing (a box whose carlos.prev was installed by a build
+// before the floor existed).
+func rootJudgeMovesPrev(reg *registry.Registry) error {
 	optDir, dd := release.OptDir(), dataDir()
 	if _, err := os.Stat(filepath.Join(dd, moves.FloorFile)); errors.Is(err, os.ErrNotExist) {
 		// No floor armed: nothing to judge and no verdict to keep. The one
@@ -475,11 +482,13 @@ func rootJudgePrev(reg *registry.Registry) error {
 }
 
 // movesFloorRefresh is one pass of the agent's refresh: syncLocalFloor on
-// the agent's own store handle, logged when it fails.
+// the agent's own store handle, logged when it fails, then the seeds
+// floor's (seedsFloorRefresh) on the same handle.
 func movesFloorRefresh(ctx context.Context, s release.Store, dataDir string, logf func(string, ...any)) {
 	if _, err := syncLocalFloor(ctx, s, dataDir); err != nil {
 		logf("agent: moves protocol floor refresh: %v", err)
 	}
+	seedsFloorRefresh(ctx, s, dataDir, logf)
 }
 
 // movesFloorLoop refreshes the local floor files at start and every hour.

@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/seeds"
 	"github.com/carlosframework/platform/internal/telemetry"
 )
 
@@ -669,6 +670,17 @@ var claimNonAppProbes = map[string]claimProbe{
 			m, err := release.ReadDigestMarker(context.Background(), cx.rel, cx.pub, "bab")
 			if err != nil || m == nil || m.By != claimFxOwner {
 				return "bab's pointer digest marker is not on, written by the owner"
+			}
+			return ""
+		},
+	},
+	"route POST /api/cli/system/seeds-floor": {
+		do:   claimAPIReply(http.MethodPost, "/api/cli/system/seeds-floor", `{"min_release":"v0.27.0"}`),
+		body: []string{`"min_release":"v0.27.0"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			f, err := seeds.ReadFloor(context.Background(), cx.rel)
+			if err != nil || f == nil || f.MinRelease != "v0.27.0" {
+				return "no seeds floor at v0.27.0 was published"
 			}
 			return ""
 		},

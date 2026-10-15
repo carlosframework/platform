@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
@@ -415,4 +416,28 @@ func TestLandingCutDeadlineMarksRollback(t *testing.T) {
 			t.Fatalf("installed past the cut deadline: %v", err)
 		}
 	})
+}
+
+// Re-review finding 8: a seed marker left beside the destination by some
+// earlier seed never survives the landing's database install, so the
+// installed database is never read as that seed's leftover.
+func TestLandingInstallRemovesAStaleSeedMarker(t *testing.T) {
+	h := newLandingHarness(t)
+	h.flip(t)
+	h.route.Replication = ""
+	db := provision.DefaultDBPath(h.tdir, p1Host)
+	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(db+activator.SeedMarkerSuffix, []byte("sd_aaaaaaaaaaaaaaaaaaaaaaaaaa\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.land(t)
+	h.installed(t)
+	if _, err := os.Stat(db); err != nil {
+		t.Fatalf("the database was not installed: %v", err)
+	}
+	if _, err := os.Lstat(db + activator.SeedMarkerSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the stale seed marker survived the install: %v", err)
+	}
 }

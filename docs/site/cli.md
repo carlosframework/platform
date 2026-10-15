@@ -796,6 +796,21 @@ holds the account's authoritative data, and until a batch of orders drains
 home it holds order data in its own region — so the placement set is an
 explicit decision on the home's record, never a default.
 
+To start a new instance from a copy of another instance's database, add --from. The copy comes from the source's replica, so the source keeps serving. Both instances belong to the same app and account, and the copy stays in the source's region; run carlos move afterwards to put it somewhere else. The new instance gets its own environment, never the source's, and an empty private store when the app uses one. Add --at with a transaction id to copy an earlier point in the source's history.
+
+```sh
+carlos instances create --app shop --host canary.example.com --from www.example.com
+carlos instances create --app shop --host canary.example.com --from www.example.com --at 4211
+```
+
+carlos instances import moves an instance the platform never ran onto the platform. Stop the old process, take a consistent snapshot of its database (VACUUM INTO works), and run the import with the address of the route it replaces. The console checks the file, the box swaps the route on its next pass, and from then until you commit, the host answers only requests that carry the verify token. With --verify, the CLI requests that path with the token and commits on a 2xx or aborts otherwise. Without it, the CLI prints the token and the two commands to finish by hand. Aborting puts the old route back exactly as it was.
+
+```sh
+carlos instances import --app shop --host main.shop.example.com --file main.db --replaces 127.0.0.1:8401 --verify /up
+carlos instances import commit --app shop --host main.shop.example.com
+carlos instances import abort --app shop --host main.shop.example.com
+```
+
 #### What an instance is started with
 
 A hibernating instance is started by the box when a request arrives for it,
@@ -2168,6 +2183,22 @@ GeoIP files after a day; the bucket is versioned, and otherwise old copies
 would linger.
 
 Ops account owners and `CARLOS_SYSTEM_OPERATORS`.
+
+#### The seeds floor
+
+carlos system seeds-floor publish sets the first release whose boxes can place a seed. Publish it once every box runs that release. Each box arms it within the hour, and from then on a box never recovers to an older build. Until every box in a region has armed it, carlos instances create --from and carlos instances import refuse there.
+
+```sh
+carlos system seeds-floor publish --min-release v0.27.0
+```
+
+#### Legacy route assignments
+
+carlos system legacy-routes assign says which account and app the routes an operator filed by hand belong to. A route added with carlos add in direct mode is filed under the operator account, so its app name alone does not say whose it is. An import takes over such a route only when an assignment maps its name to the importing app. A name has one assignment, and it cannot change while an import under it is in progress, from when its old process is marked stopped until it is committed or aborted.
+
+```sh
+carlos system legacy-routes assign --name shop --to bac/shop
+```
 
 ### carlos move
 

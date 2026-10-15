@@ -85,6 +85,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		ServingVersion: "serve012",
 		UpdateSettings: `{"updates":"manual","channel":"stable"}`,
 		BuildState:     `{"known":true,"state":{"schema":1,"last_executed":"bs345"}}`,
+		SeedSource:     `{"id":"sd_aaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"replica","state":"ready"}`,
+		ImportGate:     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)

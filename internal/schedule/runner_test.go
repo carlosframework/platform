@@ -1258,3 +1258,145 @@ func TestRunnerWithoutTheGateIsMain(t *testing.T) {
 		}
 	}
 }
+
+// ---- the import gate (seeded-instances spec §5.4) ----
+
+const gateSeedID = "sd_aaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// gateForImport swaps host's row for a gated import row in one journal
+// transaction, the way the swap does.
+func gateForImport(t *testing.T, reg *registry.Registry, host string) {
+	t.Helper()
+	stored, err := reg.Get(host)
+	if err != nil || stored == nil {
+		t.Fatalf("get %s: %v %v", host, stored, err)
+	}
+	next := *stored
+	next.Provisioned = true
+	next.ImportGate = strings.Repeat("a", 64)
+	next.SeedSource = `{"id":"` + gateSeedID + `","kind":"import","state":"swapped"}`
+	if err := reg.SwapForImport(registry.ImportJournal{Host: host, SeedID: gateSeedID, Original: *stored, At: 1,
+		RecordKey: "apps/bab/app/instances/" + host + ".json"}, next); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A gated row gets no ticks, whether or not the hold wiring is armed, and
+// its bookkeeping does not move; commit opens it.
+func TestTickSkipsGatedRows(t *testing.T) {
+	for _, armed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("holds armed %v", armed), func(t *testing.T) {
+			reg, r := runnerFixture(t, nil)
+			now := at("2026-08-23T13:07:00Z")
+			r.Now = func() time.Time { return now }
+			if armed {
+				r.Gate = &HostGate{}
+			}
+			delivered := 0
+			r.Deliver = deliverFunc(func(registry.Route, *http.Request) (int, error) { delivered++; return 204, nil })
+			gateForImport(t, reg, holdHost)
+			reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "remind", Kind: KindOnce, Spec: "at 1", Path: "/r", NextAt: 1})
+			before := timersOf(t, reg, holdHost)
+			r.tick()
+			if delivered != 0 {
+				t.Fatalf("delivered %d tick(s) to a gated row", delivered)
+			}
+			if got := timersOf(t, reg, holdHost); !sameTimers(got, before) {
+				t.Fatalf("a gated row's bookkeeping moved:\n got %+v\nwant %+v", got, before)
+			}
+			if r.Busy(holdHost) {
+				t.Fatal("the runner kept a claim on a gated host")
+			}
+			if err := reg.CommitImport(holdHost, gateSeedID); err != nil {
+				t.Fatal(err)
+			}
+			r.tick()
+			if delivered != 1 {
+				t.Fatalf("after commit delivered %d, want 1", delivered)
+			}
+		})
+	}
+}
+
+// M14: the swap lands between the tick's pre-filter read and its claim. The
+// decision read inside the claim sees the gate and lets go: nothing is
+// delivered and the bookkeeping does not move.
+func TestGateLandingBeforeTheClaimGetsNoTick(t *testing.T) {
+	d := &fakeDeliverer{status: 204}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	r.Gate = &HostGate{}
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "remind", Kind: KindOnce, Spec: "at 1", Path: "/r", NextAt: 1})
+	before := timersOf(t, reg, holdHost)
+	swapped := false
+	r.beforeClaim = func(host string) {
+		if host == holdHost && !swapped {
+			swapped = true
+			gateForImport(t, reg, holdHost)
+		}
+	}
+	r.tick()
+	if !swapped {
+		t.Fatal("test bug: the tick never reached its claim")
+	}
+	if len(d.calls) != 0 {
+		t.Fatalf("a row gated before the claim got %d tick(s)", len(d.calls))
+	}
+	if got := timersOf(t, reg, holdHost); !sameTimers(got, before) {
+		t.Fatalf("the gated row's bookkeeping moved:\n got %+v\nwant %+v", got, before)
+	}
+	if r.Busy(holdHost) {
+		t.Fatal("the tick kept its claim after seeing the gate")
+	}
+}
+
+// Final review F5: 64 gated due timers (four uncommitted imports with 16
+// each, due first) and one ordinary due timer on another host. The batch
+// leaves the gated rows out before its limit, so the ordinary timer is
+// delivered on the first tick, and the gated rows' bookkeeping does not
+// move.
+func TestGatedTimersDoNotStarveAnotherHost(t *testing.T) {
+	for _, armed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("holds armed %v", armed), func(t *testing.T) {
+			reg, r := runnerFixture(t, nil)
+			now := at("2026-08-23T13:07:00Z")
+			r.Now = func() time.Time { return now }
+			if armed {
+				r.Gate = &HostGate{}
+			}
+			var delivered []string
+			r.Deliver = deliverFunc(func(rt registry.Route, _ *http.Request) (int, error) {
+				delivered = append(delivered, rt.Host)
+				return 204, nil
+			})
+			var gated []string
+			for i := range 4 {
+				host := fmt.Sprintf("g%d.bab.oncarlos.com", i)
+				gated = append(gated, host)
+				if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Account: "bab", App: "app", Status: "ready", Hibernate: true}); err != nil {
+					t.Fatal(err)
+				}
+				gateForImport(t, reg, host)
+				for n := range dueBatch / 4 {
+					reg.UpsertTimer(registry.Timer{Host: host, Name: fmt.Sprintf("t%d", n), Kind: KindOnce, Spec: "at 1", Path: "/r", NextAt: int64(1 + n)})
+				}
+			}
+			reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "remind", Kind: KindOnce, Spec: "at 1", Path: "/r", NextAt: 100})
+			before := map[string][]registry.Timer{}
+			for _, h := range gated {
+				before[h] = timersOf(t, reg, h)
+			}
+			r.tick()
+			r.wait()
+			if len(delivered) != 1 || delivered[0] != holdHost {
+				t.Fatalf("delivered %q, want the ordinary host's timer alone", delivered)
+			}
+			for _, h := range gated {
+				if got := timersOf(t, reg, h); !sameTimers(got, before[h]) {
+					t.Fatalf("%s's gated rows moved:\n got %+v\nwant %+v", h, got, before[h])
+				}
+			}
+		})
+	}
+}

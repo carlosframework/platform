@@ -823,6 +823,12 @@ func (a *Service) reapUnprovenWakesLocked() {
 		if u.busy {
 			continue
 		}
+		// A legacy start's failed wake records its outcome as its entry
+		// goes, in one critical section; its proof waits for that record,
+		// which it may discharge (seeded pre-land review, P2).
+		if u.legacy && a.entries[host] != nil {
+			continue
+		}
 		u.busy = true
 		go a.reapUnprovenWake(host, u)
 	}
@@ -883,7 +889,19 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 		log.Printf("activator: %s: failed wake's generation %d is proven stopped; lease given back", host, u.gen.N)
 	}
 	a.mu.Lock()
-	a.rememberStopLocked(host, outcome)
+	if h := a.stopHistory[host]; u.legacy && h != nil && h.uncertain && h.owedBy == u {
+		// The history's only uncertainty was this start's, and #292's
+		// whole proof now holds: it is discharged, and the stages the
+		// failed wake never reached hold (seeded pre-land review, P2).
+		outcome.uncertain = false
+		outcome.sidecarStop, outcome.sidecarExited = true, true
+		if u.rep == nil {
+			outcome.replicaClosed = true
+		}
+		a.stopHistory[host] = outcome
+	} else {
+		a.rememberStopLocked(host, outcome)
+	}
 	if a.unprovenWakes[host] == u {
 		delete(a.unprovenWakes, host)
 	}

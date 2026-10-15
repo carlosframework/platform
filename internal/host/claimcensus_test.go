@@ -162,6 +162,9 @@ func claimCensusBox(t *testing.T) ClaimRuntimeResources {
 	if err := os.WriteFile(prevAllowedPath(r.OptDir), []byte("v0.1.0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(seedsPrevAllowedPath(r.OptDir), []byte("v0.1.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	newDir := filepath.Join(a.stagingDir(), "new")
 	stageEnv(newDir)
 	if err := bootstrap(newDir, nil); err != nil {

@@ -91,17 +91,20 @@ func withExecGate(ctx context.Context, gate func() error) context.Context {
 // the bucket write, and the exec follows the second answer. A spawn with a
 // gate also honours its context there: one that has ended starts nothing.
 // With neither (every live-link spawn, the flag off) it is a no-op, so those
-// spawns are exactly as they were.
+// spawns are exactly as they were. Every refusal is marked launchRefused:
+// it is asked immediately before the exec, so nothing of the launch ran.
 func runExecGate(ctx context.Context) error {
 	if err := askExecGate(ctx); err != nil {
-		return err
+		return launchRefused{err}
 	}
 	wrote, err := runPendingRecord(ctx)
 	if err != nil {
-		return err
+		return launchRefused{err}
 	}
 	if wrote {
-		return askExecGate(ctx)
+		if err := askExecGate(ctx); err != nil {
+			return launchRefused{err}
+		}
 	}
 	return nil
 }

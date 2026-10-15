@@ -308,6 +308,15 @@ func (b *SplitBackend) AdmitConfig(ctx context.Context, rt registry.Route) error
 	}
 	return nil
 }
+
+// SeedPlaced dispatches on Backing, like every other call. A unit tenant
+// never carries a seed.
+func (b *SplitBackend) SeedPlaced(ctx context.Context, rt registry.Route, rep Rep) error {
+	if p, ok := b.pick(rt).(seedPlacer); ok {
+		return p.SeedPlaced(ctx, rt, rep)
+	}
+	return nil
+}
 func (b *SplitBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	return b.pick(rt).Restore(ctx, rt)
 }

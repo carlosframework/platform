@@ -121,6 +121,13 @@ func parseMovesCopyRecord(path string) ([]copyRow, error) {
 }
 
 func parseMovesCopyTable(src, name string) ([]copyRow, error) {
+	return parseCopyTable(src, name, movesCopyIDPattern, "an M-C<n>, MV-N<n>, HC5-N<n> or RUN-C<n>")
+}
+
+// parseCopyTable reads a copy record's tables: the moves record, the run
+// deck and the seeded deck share the format. ids is the record's id pattern
+// and idKind names it in the refusal.
+func parseCopyTable(src, name string, ids *regexp.Regexp, idKind string) ([]copyRow, error) {
 	var rows []copyRow
 	seen := map[string]int{}
 	inTable := false
@@ -162,8 +169,8 @@ func parseMovesCopyTable(src, name string) ([]copyRow, error) {
 			Text:   strings.TrimSpace(strings.Join(raw[2:last], "|")),
 			Status: cells[last],
 		}
-		if !movesCopyIDPattern.MatchString(r.ID) {
-			return nil, fmt.Errorf("%s: %q is not an M-C<n>, MV-N<n>, HC5-N<n> or RUN-C<n> id", at, r.ID)
+		if !ids.MatchString(r.ID) {
+			return nil, fmt.Errorf("%s: %q is not %s id", at, r.ID, idKind)
 		}
 		if r.File == "" || r.Text == "" {
 			return nil, fmt.Errorf("%s: %s has an empty file or text cell", at, r.ID)

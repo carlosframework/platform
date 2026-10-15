@@ -27,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 // ReconcileConfig is everything one pass reads its world through — the same
@@ -132,6 +133,9 @@ type ReconcileConfig struct {
 	// notes the record and acts after the pass, by which time a row this
 	// pass minted is in the registry. Nil: no one is told.
 	RunSeen func(rec Record)
+	// Seeds is the seeded-instances wiring (seedreconcile.go). Nil: every
+	// seeded record is left alone.
+	Seeds *SeedHooks
 
 	// beforeHoldWrite is the tests' pause under the host's hold lock, just
 	// before holdExisting's conditional write (TestReconcileHoldWrite...).
@@ -444,6 +448,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		// §3.2); "" for default settings, so an untouched fleet mints the
 		// row it always did.
 		UpdateSettings: EffectiveUpdates(rec, policy).Column(),
+		SeedSource:     SeedColumn(rec),
 	}
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
@@ -1056,6 +1061,13 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		return m.Updates, true
 	}
+	// policyUnread says a row was not minted because policyFor could not
+	// read the app's policy. A read failure is not "no policy": minting now
+	// would mint an instance that inherits manual as auto, and root would
+	// adopt the head over its data's build. Absent is known.
+	policyUnread := func(host string) {
+		log.Printf("provision: %s: not minted this pass: the app's update policy could not be read", host)
+	}
 
 	// --- trash cache, per (acct, app), lazily ---------------------------------
 	// An app in the trash provisions nothing, and its existing routes are
@@ -1118,8 +1130,20 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		byHost[rt.Host] = rt
 	}
 	mintLayout := mintLayoutReader(ctx, s, cfg)
+	// The import journal is read before the records are acted on, every
+	// pass (seeded-instances spec §5.7, seedreconcile.go). A host it handled
+	// is skipped by the loop below, and every journaled host by the removal
+	// phase: the journal owns the row until its row is gone. An unreadable
+	// journal could hide any host, so the removal phase does not run.
+	journalHandled, journaled, journalOK := journalPass(ctx, s, reg, cfg, recs, readFailed, protect)
+	if !journalOK {
+		readFailed = true
+	}
 
 	for _, rec := range recs {
+		if journalHandled[rec.Host] {
+			continue
+		}
 		if trashedFor(rec.Account, rec.App) {
 			continue
 		}
@@ -1132,6 +1156,41 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// clobber, and a later pass converges it once the manifest reads.
 		seed, seedIsKnown := seedFor(rec.Account, rec.App)
 		existing, ok := byHost[rec.Host]
+		// A seed is dispatched before anything else (seeded-instances spec
+		// §3.2, codex 13): an aborted one is finished, an unready one is
+		// skipped, and a seeded row never carries the manifest's seed
+		// command.
+		if rec.Seed != nil {
+			var row *registry.Route
+			if ok {
+				row = &existing
+			}
+			switch seedAction(rec, row, cfg, mintLayout, journalOK) {
+			case seedSkip:
+				continue
+			case seedSwap:
+				// The swap mints the import's row, so it waits for the
+				// app's update policy as a mint does (settings spec §3.2).
+				p, pKnown := policyFor(rec.Account, rec.App)
+				if !pKnown {
+					policyUnread(rec.Host)
+					continue
+				}
+				swapImport(ctx, s, reg, cfg, rec, row, mintLayout, p)
+				continue
+			case seedFinishAbort:
+				// A --from seed this box minted is still running: its row
+				// goes first, and a later pass that finds no row rolls the
+				// seed back (seedreconcile.go).
+				if ok && rec.Seed.Kind == seeds.KindReplica {
+					retireAbortedSeedRow(ctx, reg, cfg, rec, existing)
+					continue
+				}
+				finishAbortedSeed(ctx, s, reg, cfg, rec)
+				continue
+			}
+			seed, seedIsKnown = "", true
+		}
 		// A move's hold is judged first (moves spec §9.6). A missing row is
 		// minted held by mintHeld, which has a ready mint's refusals and
 		// the same claim hook (below) around its write, so the hold and the
@@ -1193,10 +1252,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// TestReconcileMints.
 		p, pKnown := policyFor(rec.Account, rec.App)
 		if !ok && !pKnown {
-			// A read failure is not "no policy": minting now would mint an
-			// instance that inherits manual as auto, and root would adopt
-			// the head over its data's build. Absent is known.
-			log.Printf("provision: %s: not minted this pass: the app's update policy could not be read", rec.Host)
+			policyUnread(rec.Host)
 			continue
 		}
 		nr := RouteFor(rec, cfg.DataDir, seed, nested, p)
@@ -1289,9 +1345,25 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						log.Printf("provision: converged %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
 					}
 				}
+				// The seed source goes first, and the seed command follows only
+				// once it has landed (seeded-instances preflight M10). A row
+				// whose record has a seed gets its seed column before its seed
+				// command is cleared, so between the two writes it is placeable
+				// (seededRestore, never fresh). In the other order, or with the
+				// source write failed and the command cleared anyway, the row
+				// would hold neither, and a wake then could boot it empty.
+				sourceConverged := true
+				if col := SeedColumn(rec); existing.SeedSource != col {
+					if cfg.DryRun {
+						log.Printf("provision: dry-run: would converge %s seed source", rec.Host)
+					} else if err := reg.SetSeedSource(rec.Host, col); err != nil {
+						log.Printf("provision: converge seed source on %s: %v", rec.Host, err)
+						sourceConverged = false
+					}
+				}
 				// seedIsKnown guards against stamping a transient manifest-read
 				// failure's "" fallback over a working seed — see seedFor.
-				if seedIsKnown && existing.Seed != seed {
+				if sourceConverged && seedIsKnown && existing.Seed != seed {
 					if cfg.DryRun {
 						log.Printf("provision: dry-run: would converge %s seed", rec.Host)
 					} else if err := reg.SetSeed(rec.Host, seed); err != nil {
@@ -1464,6 +1536,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					continue
 				}
 				why = "app in the trash"
+			}
+			if journaled[rt.Host] {
+				continue // the import journal owns the row (seedreconcile.go)
 			}
 			if protect[rt.Host] {
 				log.Printf("provision: not removing %s: its record exists but could not be read cleanly this pass", rt.Host)
@@ -1798,8 +1873,34 @@ func trashGate(ctx context.Context, s release.Store, what string) func(acct, app
 // skipped and logged (Reconcile's `protect` treatment, minus the registry
 // bookkeeping). One malformed record must not blind a caller to every other.
 func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
-	recs, _, err := readAllRecords(ctx, s, true)
+	recs, _, _, err := readAllRecords(ctx, s, true)
 	return recs, err
+}
+
+// ListAllRecordsStrict is ListAllRecords with one more answer: the hosts it
+// skipped. ListAllRecords is already fail-closed on every READ failure (a
+// listing that fails, a manifest or a record that will not Get is an error
+// and no records come back), but it logs and drops a record that reads and
+// then does not decode, or whose body disagrees with its own path, so the
+// set it returns is silently short of those records. A caller that draws a
+// conclusion from a record's absence (the seeds sweep deciding no record
+// names a snapshot) cannot tell that gap from a record that is not there.
+// ListAllRecordsStrict names the gap: unreadable holds the host of each
+// record key whose body did not decode or disagreed with its path (keyed by
+// the host in the path, never the body's). unreadable is non-nil on
+// success. The records returned are exactly ListAllRecords' set, and every
+// error is ListAllRecords' error; a caller deleting on absence must keep
+// everything that belongs to a host in unreadable.
+//
+// One more blind spot, shared with ListAllRecords and Reconcile: records
+// under an account with no manifest, or whose manifest is soft-deleted, are
+// not in recs and not in unreadable. They are invisible, not unreadable.
+func ListAllRecordsStrict(ctx context.Context, s release.Store) (recs []Record, unreadable map[string]bool, err error) {
+	recs, _, unreadable, err = readAllRecords(ctx, s, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return recs, unreadable, nil
 }
 
 // ListAllRecordsTolerant is ListAllRecords for a caller that acts on each
@@ -1811,21 +1912,25 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 // when nothing could be read. A caller that also draws conclusions from
 // absence must act on that only when complete is true.
 func ListAllRecordsTolerant(ctx context.Context, s release.Store) (recs []Record, complete bool, err error) {
-	return readAllRecords(ctx, s, false)
+	recs, complete, _, err = readAllRecords(ctx, s, false)
+	return recs, complete, err
 }
 
 // readAllRecords is both: strict fails on any read failure, as
 // ListAllRecords documents; tolerant logs it, skips what it could not read
-// and reports complete false.
-func readAllRecords(ctx context.Context, s release.Store, strict bool) (recs []Record, complete bool, err error) {
+// and reports complete false. In both modes unreadable holds the path host
+// of every record that read but did not decode or disagreed with its path
+// (skipped, logged); it is non-nil whenever err is nil.
+func readAllRecords(ctx context.Context, s release.Store, strict bool) (recs []Record, complete bool, unreadable map[string]bool, err error) {
 	complete = true
+	unreadable = map[string]bool{}
 	known, readFailed, err := knownAccounts(ctx, s)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if readFailed {
 		if strict {
-			return nil, false, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
+			return nil, false, nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
 		}
 		log.Printf("provision: an account manifest could not be read cleanly: that account's records are skipped")
 		complete = false
@@ -1834,11 +1939,11 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool) (recs []R
 	// from it — is stable call to call, whatever order the store lists in.
 	keys, partial, err := listAppSubtree(ctx, s, known, "instances/")
 	if err != nil {
-		return nil, false, fmt.Errorf("provision: list apps: %w", err)
+		return nil, false, nil, fmt.Errorf("provision: list apps: %w", err)
 	}
 	if partial {
 		if strict {
-			return nil, false, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
+			return nil, false, nil, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
 		}
 		log.Printf("provision: an app's records could not be listed: they are skipped")
 		complete = false
@@ -1856,7 +1961,7 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool) (recs []R
 			raw, err := bodies[key].body, bodies[key].err
 			if err != nil {
 				if strict {
-					return nil, false, fmt.Errorf("provision: read record %s: %w", key, err)
+					return nil, false, nil, fmt.Errorf("provision: read record %s: %w", key, err)
 				}
 				log.Printf("provision: skipping record %s: unreadable: %v", key, err)
 				complete = false
@@ -1865,17 +1970,19 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool) (recs []R
 			rec, err := DecodeRecord(raw)
 			if err != nil {
 				log.Printf("provision: skipping record %s: malformed: %v", key, err)
+				unreadable[host] = true
 				continue
 			}
 			if rec.Host != host || rec.Account != acct || rec.App != app {
 				log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
 					key, rec.Host, rec.Account, rec.App)
+				unreadable[host] = true
 				continue
 			}
 			recs = append(recs, rec)
 		}
 	}
-	return recs, complete, nil
+	return recs, complete, unreadable, nil
 }
 
 // listAppSubtree returns the keys a record reader needs to see: every key

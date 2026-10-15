@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	"github.com/carlosframework/platform/internal/rootaws"
@@ -689,7 +690,22 @@ type S3Store struct {
 // in internal/s3compat, so this store and the hibernation lease cannot drift
 // apart against the same bucket. See that package for the quirk table.
 func NewS3Store(ctx context.Context, bucket string) (*S3Store, error) {
-	cfg, err := rootaws.LoadDefaultConfig(ctx)
+	return newS3Store(ctx, bucket)
+}
+
+// NewS3StoreIn is NewS3Store with the bucket's region pinned: a box's or a
+// console's data bucket is named with its region beside it
+// (CARLOS_HIBERNATE_REGION), and the default chain's region may be
+// another. An empty region is NewS3Store.
+func NewS3StoreIn(ctx context.Context, bucket, region string) (*S3Store, error) {
+	if region == "" {
+		return newS3Store(ctx, bucket)
+	}
+	return newS3Store(ctx, bucket, awsconfig.WithRegion(region))
+}
+
+func newS3Store(ctx context.Context, bucket string, opts ...func(*awsconfig.LoadOptions) error) (*S3Store, error) {
+	cfg, err := rootaws.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("s3store: load aws config: %w", err)
 	}

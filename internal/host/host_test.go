@@ -1322,7 +1322,7 @@ func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
 	u := read("carlos-system-update.service")
 	for _, want := range []string{"Type=oneshot", "StartLimitIntervalSec=0", "TimeoutStartSec=15min", "OnFailure=carlos-system-recover.service",
 		"EnvironmentFile=-/etc/carlos/host.env", "system apply", "carlos.prev", "MemoryMax=256M",
-		"floor.min-release", "carlos.prev.allowed", floorGateCall} {
+		"floor.min-release", "carlos.prev.allowed", floorGateCall, "seeds-floor.min-release", "carlos.prev.seeds-allowed", seedsFloorGateCall} {
 		if !strings.Contains(u, want) {
 			t.Errorf("update unit lacks %q", want)
 		}
@@ -1337,7 +1337,7 @@ func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
 	}
 	r := read("carlos-system-recover.service")
 	for _, want := range []string{"Type=oneshot", "Before=carlos-edge.service", "WantedBy=multi-user.target", "TimeoutStartSec=10min", "system apply --recover", "carlos.prev",
-		"floor.min-release", "carlos.prev.allowed", floorGateCall} {
+		"floor.min-release", "carlos.prev.allowed", floorGateCall, "seeds-floor.min-release", "carlos.prev.seeds-allowed", seedsFloorGateCall} {
 		if !strings.Contains(r, want) {
 			t.Errorf("recover unit lacks %q", want)
 		}
@@ -1779,6 +1779,10 @@ func TestPlanCarriesArmedList(t *testing.T) {
 // against an armed floor: carlos.prev's own floor gate (root's trusted
 // path, never a PATH lookup), with both files named in the unit.
 const floorGateCall = "/opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed"
+
+// seedsFloorGateCall is the same gate asked about the seeds floor's two
+// files (seeded-instances spec §3.3): the units' second clause.
+const seedsFloorGateCall = "/opt/carlos/carlos.prev system floor-allows-prev /data/.moves/seeds-floor.min-release /opt/carlos/carlos.prev.seeds-allowed"
 
 // floorGateHelperEnv makes this test binary act as the floor gate for the
 // unit stubs in TestSystemUnitsSelectPrevByTheFloor.

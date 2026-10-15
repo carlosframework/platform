@@ -198,8 +198,18 @@ func claimRawGrant(ctx context.Context, s release.Store, p Provisioner, d Deploy
 // IAM principal and delivered bundle are all its own. Every property Grant's
 // doc comment states holds here unchanged — the environment is another
 // coordinate of WHICH estate, never a change to how the walk behaves.
+//
+// seed is the seed id this grant is for (GrantInFor), "" for every other
+// grant. Any grant of a record whose declaration carries another seed's
+// mark (Declared.Seed), a first grant or a re-run, clears the mark in the
+// walk's first write (with the grant block, on a first grant): the store
+// is then held by this grant, not the seed, and the seed's finish must
+// never tear it down (seeded-instances spec §4 Storage). An aborted
+// seed's bucket can leak that way, which is the safe direction. A mark
+// therefore survives only while its own seed is the only one granting.
+// A record with no mark is written exactly as before.
 func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
-	sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket string, now time.Time) (*Record, error) {
+	sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (*Record, error) {
 	// 1. resolve + write the grant block
 	rec, etag, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
@@ -248,8 +258,17 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	if err := claimStoreNames(ctx, s, acct, app, env, bucket, user, rec.Grant == nil, now); err != nil {
 		return nil, err
 	}
-	if rec.Grant == nil {
-		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
+	// A grant for any seed but the one that marked the record clears the
+	// mark, first grant or re-run, in this same write: whoever grants the
+	// store now holds it, and the seed's finish must not tear it down.
+	clearMark := rec.Declared.Seed != "" && rec.Declared.Seed != seed
+	if clearMark {
+		rec.Declared.Seed = ""
+	}
+	if rec.Grant == nil || clearMark {
+		if rec.Grant == nil {
+			rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
+		}
 		if etag, err = PutIn(ctx, s, acct, app, env, rec, etag); err != nil {
 			return nil, err
 		}
@@ -902,8 +921,14 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment, se
 	return
 }
 func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment, sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+	return GrantInFor(ctx, s, p, d, sealPub, acct, app, env, actor, source, adoptBucket, "", now)
+}
+
+// GrantInFor is GrantIn for a seeded create's store: seed is the seed id
+// whose mark the grant keeps. Every other grant is GrantIn, seed "".
+func GrantInFor(ctx context.Context, s release.Store, p Provisioner, d Deployment, sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (claimResult0 *Record, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.GrantIn", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawGrantIn(claimContext, s, p, d, sealPub, acct, app, env, actor, source, adoptBucket, now)
+		claimResult0, claimResult1 = claimRawGrantIn(claimContext, s, p, d, sealPub, acct, app, env, actor, source, adoptBucket, seed, now)
 		return claimResult1
 	})
 	return

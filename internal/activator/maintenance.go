@@ -38,10 +38,36 @@ type stopObservation struct {
 	sidecarStop, sidecarExited bool
 	replicaClosed              bool
 	uncertain                  bool
+	// owedBy is the one retained failed wake whose unproven legacy start
+	// (#292) is this observation's only uncertainty, or nil. Only that
+	// wake's proof discharges it (reapUnprovenWake); any other source of
+	// uncertainty clears it, and then the uncertainty stays.
+	owedBy *unprovenWake
+	// noStart: a wake refused before anything of it started (notStarted).
+	// It is evidence for a host with no stop history, and leaves any
+	// history the host has exactly as it was (rememberStopLocked).
+	noStart bool
 }
 
 func (o *stopObservation) complete() bool {
 	return o != nil && !o.uncertain && o.mainStop && o.mainExited && o.sidecarStop && o.sidecarExited && o.replicaClosed
+}
+
+// wakeStartedNothing reports whether a failed wake holds no process,
+// replica or sidecar of its own: the condition for notStarted.
+func wakeStartedNothing(w *wokenInstance) bool {
+	return w != nil && w.proc == nil && w.rep == nil && w.sidecar == nil
+}
+
+// notStarted records a wake whose launch is known not to have started: no
+// process, no sidecar and no replica of it exist, so every stage holds and
+// nothing is uncertain (seeded pre-land review, P2).
+func (o *stopObservation) notStarted() {
+	o.mainStop, o.mainExited = true, true
+	o.sidecarStop, o.sidecarExited = true, true
+	o.replicaClosed = true
+	o.uncertain = false
+	o.noStart = true
 }
 
 // FenceAndStop installs a local fence before collecting stop evidence. Once this
@@ -289,9 +315,21 @@ func (a *Service) rememberStopLocked(host string, observation *stopObservation) 
 	if a.stopHistory == nil {
 		a.stopHistory = make(map[string]*stopObservation)
 	}
-	if prior := a.stopHistory[host]; prior != nil && prior.uncertain {
+	prior := a.stopHistory[host]
+	if observation.noStart && prior != nil {
+		// A wake that started nothing says nothing about what an earlier
+		// one left: that record, its obligations and their owner, stay.
+		return
+	}
+	if prior != nil && prior.uncertain {
 		retained := *observation
 		retained.uncertain = true
+		// The prior's uncertainty stays one retained wake's alone only
+		// while that same wake is the one recording.
+		retained.owedBy = nil
+		if observation.uncertain && observation.owedBy == prior.owedBy {
+			retained.owedBy = prior.owedBy
+		}
 		observation = &retained
 	}
 	a.stopHistory[host] = observation
@@ -346,16 +384,32 @@ func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *w
 			log.Printf("activator: %s: the aborted start's unit is not proven stopped (%v); keeping the lease until it is", rt.Host, err)
 			w.stopOutcome.mainExited = false
 			w.stopOutcome.uncertain = true
+			u := &unprovenWake{rt: rt, gen: w.gen, lease: lease, rep: w.rep, build: w.spawnIdentity,
+				layout: w.launchLayout, legacy: true}
+			// This wake's uncertainty is this retained start's, and its
+			// proof discharges it (reapUnprovenWake; seeded pre-land
+			// review, P2).
+			w.stopOutcome.owedBy = u
 			a.mu.Lock()
 			if a.unprovenWakes == nil {
 				a.unprovenWakes = make(map[string]*unprovenWake)
 			}
-			a.unprovenWakes[rt.Host] = &unprovenWake{rt: rt, gen: w.gen, lease: lease, rep: w.rep, build: w.spawnIdentity,
-				layout: w.launchLayout, legacy: true}
+			a.unprovenWakes[rt.Host] = u
 			a.mu.Unlock()
 			return
 		}
+		// #292's whole proof held: the start's unit is stopped and its
+		// cgroup empty. That was this wake's only uncertainty; it reached
+		// no sidecar, and no replica unless it holds one, which is closed
+		// below (seeded pre-land review, P2).
 		w.stopOutcome.mainStop, w.stopOutcome.mainExited = true, true
+		w.stopOutcome.uncertain = false
+		if w.sidecar == nil {
+			w.stopOutcome.sidecarStop, w.stopOutcome.sidecarExited = true, true
+		}
+		if w.rep == nil {
+			w.stopOutcome.replicaClosed = true
+		}
 	}
 	if !legacy && (a.gens || w.genUnproven || w.proc != nil) && !a.failedWakeStopped(rt, w.gen, w.proc, w.launchLayout) {
 		// Its leader did not exit (ErrStillRunning, a failed kill) or its

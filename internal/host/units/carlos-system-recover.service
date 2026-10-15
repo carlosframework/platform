@@ -24,6 +24,11 @@
 # carlos.prev below the floor. No floor file: the choice is exactly as
 # before. The line carries no percent sign and no dollar sign, both of which
 # systemd expands before the shell sees them.
+#
+# The seeds floor (seeded-instances spec §3.3) adds the same test for its
+# own files: once /data/.moves/seeds-floor.min-release is there and not
+# empty, carlos.prev runs only when /opt/carlos/carlos.prev.seeds-allowed
+# names that same floor, byte for byte.
 [Unit]
 Description=carlos platform self-update recovery
 Before=carlos-edge.service
@@ -33,7 +38,7 @@ DefaultDependencies=yes
 Type=oneshot
 TimeoutStartSec=10min
 EnvironmentFile=-/etc/carlos/host.env
-ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; }; then exec /opt/carlos/carlos.prev system apply --recover; fi; exec /opt/carlos/carlos system apply --recover'
+ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; } && [ ! -L /data/.moves/seeds-floor.min-release ] && { [ ! -e /data/.moves/seeds-floor.min-release ] || [ -f /data/.moves/seeds-floor.min-release ]; } && { ! [ -s /data/.moves/seeds-floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/seeds-floor.min-release /opt/carlos/carlos.prev.seeds-allowed; }; then exec /opt/carlos/carlos.prev system apply --recover; fi; exec /opt/carlos/carlos system apply --recover'
 
 ProtectHome=yes
 PrivateTmp=yes

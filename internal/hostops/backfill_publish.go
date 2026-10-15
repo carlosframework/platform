@@ -50,6 +50,12 @@ func (b *Backfill) Publish(ctx context.Context, signer release.Signer, collectin
 		sum := sha256.Sum256(body)
 		p.Reports[box] = hex.EncodeToString(sum[:])
 	}
+	// No activation over unfinished seed state (seeded-instances; merge
+	// review S2): with claims on nothing can commit, abort or finish it.
+	// Checked here, under the collecting freeze, on the census just read.
+	if err := activationSeedRefusal(census); err != nil {
+		return err
+	}
 	for _, r := range census.Records {
 		if err := CheckHostQuarantine(ctx, b.Store, r.Holder.Host); err != nil {
 			return err

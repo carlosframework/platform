@@ -53,7 +53,7 @@ var censusMethods = map[string]bool{
 // typed-record-writer touchpoint. Keep these names aligned with the APIs above.
 var (
 	censusKeySuffixes = []string{"recordkey", "recordsprefix", "sidecarsprefix", "sidecarkey", "sidecarmanifestkey", "writerecord", "sequencedrecord"}
-	censusKeyExact    = map[string]bool{"createrecord": true, "updaterecord": true, "setrecordregion": true, "setrecordmove": true, "setrecordrun": true, "createsidecarrecord": true, "claimrawupdaterecord": true}
+	censusKeyExact    = map[string]bool{"createrecord": true, "updaterecord": true, "setrecordregion": true, "setrecordmove": true, "setrecordrun": true, "setrecordseed": true, "createsidecarrecord": true, "claimrawupdaterecord": true}
 	censusLitWords    = []string{"instances", "sidecars"}
 )
 
@@ -541,7 +541,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"apimode.go", "apiSession.sidecarGet", "key-site", "lit:sidecars", "1a35497dbb705df114430141c124296fb6be30690c07eeedb50ee3cc2b33de93"},
 	{"apimode.go", "apiSession.sidecarDelete", "key-site", "lit:sidecars", "f23690fec191a001df364d3f39d06d3c287ce95f8a2b1b4ea94306d3536fbb3c"},
 	{"apimode.go", "apiSession.sidecarWake", "key-site", "lit:sidecars", "9d1239f5d3c2977de9f406ede15ca97756ff2929268857047a58c28d344d9868"},
-	{"cli.go", "runInstances", "key-site", "lit:instances", "affba21523d741fd2455a78bd433d29cbf295b74d312d12a44dc5a9a1c3f26d5"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's body with the `import` verb case beside `create`; it writes no record.
+	{"cli.go", "runInstances", "key-site", "lit:instances", "342c14b2ecd4100405e59eb5a13d7be893d625b70eaff4ca0e0074ae31908210"},
 	{"instances_cli.go", "apiSession.instanceRetry", "key-site", "lit:instances", "68e68933d4817ed2191cefa45bb63e70b2d71bdf7acec76aeb79ce8f07245b6e"},
 	// Settings plan 5: builds the console API path .../instances/<host>/updates for `carlos instances set` and `update`; the CLI writes through the console door, never a record.
 	{"instances_updates.go", "updatesPath", "key-site", "lit:instances", "9c6f5c6025c023127d490e91bf52d6c536fd8c05efb89b213d9a183690d87880"},
@@ -653,14 +654,17 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/console/apidomains.go", "Server.handleAPIDomainAttach", "key-site", "lit:instances", "f235eb06f14a7a2d74b69214076329b7d506eb5d49532ba74aa78b61e90fc5e2"},
 	{"internal/console/apidoorkeys.go", "Server.publishDoorKeysLocked", "foreign-recordkey", "key:RecordKey,sel:Put", "0fc498cd4af50570a0b7ed3ff71994213cab40040f6701a303bdf85d94f958da"},
 	{"internal/console/apiinstancemove.go", "Server.moveTransitionSaying", "record-writer", "key:SetRecordMove", "d1f7162eecdc234607c708a83e9633cdf77cc6931bac6754fb51042dd8409377"},
-	{"internal/console/apiinstancemove.go", "Server.handleAPIInstanceMoveRequest", "record-writer", "key:SetRecordMove,lit:instances", "708ef4614cf5fd9c1ad382cb79da55af0b1192a235fd719765affda92aaf1668"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's door with the seed rule (refuseSeedMove) after its gate and before the transition; the transition is unchanged and refuses the same seed again under its CAS.
+	{"internal/console/apiinstancemove.go", "Server.handleAPIInstanceMoveRequest", "record-writer", "key:SetRecordMove,lit:instances", "d4350f8b160076e4e69a0e6fdb5da9a042f4445a7c768dee49be0f6281fc20f3"},
 	{"internal/console/apiinstancemove.go", "Server.registerMovesPhase1Routes", "key-site", "lit:instances", "5af589d288ba22856f631481c40cc001aac342ea74cee6ee0464ec77d0320bbc"},
 	{"internal/console/apiinstances.go", "Server.instanceManifest", "key-site", "lit:instances", "e6160ffe84abda9163527ccb33e2ffff2109b35908adb2f3a754534325658fdf"},
 	{"internal/console/apiinstances.go", "Server.handleAPIInstanceList", "key-site", "lit:instances", "558d0b3e7b0f06faa8e5067ff6f8c131eb899f13d08b71218dfb2454c3e319e1"},
 	// Region HA stage B: the edges read moved whole into internal/edgesfile (EvidenceComplete); the record is still created through CreateRecord.
 	// Re-reviewed 2026-10-12 (merge of main's home-region work): main's body (claimPlacementRegion) with stage B's one-line EvidenceComplete call; no new write.
-	{"internal/console/apiinstances.go", "Server.handleAPIInstanceCreate", "record-writer", "key:CreateRecord", "3a4cbb44368f1e93d722f0fe90d25d43e271a780b7b96f1bd44542a0ccf0c913"},
-	{"internal/console/apiinstances.go", "Server.handleAPIInstanceUpdate", "record-writer", "key:UpdateRecord", "4b792c410399631eb3b38c78829df85dda045651bbc32df769767cf52f015b6d"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's door with the two seed hand-offs: once every ordinary check has passed, a create that names `from` or `import` leaves for createFrom or createImport, which write their own record (beginFrom, beginImport, below) and refuse a claim console first (seedRegionReady); the ordinary create asks bindEnvironmentCreate before its write. The door's own CreateRecord and its claim create are as main wrote them.
+	{"internal/console/apiinstances.go", "Server.handleAPIInstanceCreate", "record-writer", "key:CreateRecord", "6763eab45774b9e624a9b820ce1585ef3910355bc3ce589b82298e1d12469a2e"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's door under the environment-binding lock (lockEnvironmentUpdate); the UpdateRecord call is unchanged, and UpdateRecord refuses any change to the record's seed.
+	{"internal/console/apiinstances.go", "Server.handleAPIInstanceUpdate", "record-writer", "key:UpdateRecord", "43a8bead675a4aa33777c6c68431882d55d79a9c1d27e1a54c8f103dda087de0"},
 	{"internal/console/apiscan.go", "Server.writeScanRecord", "nonrecord", "sel:Put", "c3c092f4b7be9bf6bf09d0fe1e2c9fe52892ee97e57f6c7ab964b85fe36fb5c6"},
 	{"internal/console/apisidecars.go", "Server.handleAPISidecarList", "key-site", "lit:sidecars", "6a5e461256c985ea4924bf7ba7c0793ae601a59efe8ef570913138ef8b47441a"},
 	{"internal/console/apisidecars.go", "Server.handleAPISidecarCreate", "record-writer", "key:CreateSidecarRecord", "f3b049692e3289d9bb3c77e9e6a55dbdfac78bd9ff90af893b6cc753e76a0164"},
@@ -675,7 +679,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/console/appsettings.go", "Server.handleAppGate", "record-writer", "key:UpdateRecord", "011431f5459529c0abf354edc2cb772cb6a7f2816d3bb50d91598d7d241838ce"},
 	// Registers instance and sidecar HTTP paths; record handlers use the reviewed provision writers.
 	// Re-reviewed at the merge of main into carlos-run (2026-10-13): main's routes (the retry door among them) with the five run doors registered beside them; record writes stay in the reviewed handlers.
-	{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "929cd7a4286657f20bf416334a398d5d4091096e02ea7830388096ceb8a5a7ef"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's routes and the run doors with the four import doors, the seeds-floor door and the legacy-routes door registered beside them; record writes stay in the reviewed handlers.
+	{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "bb32a85461c3253b2b20f4191ae5fb1f2aa26e5e6c038bc338b6d16a14e7301a"},
 	{"internal/console/browserrestart.go", "Server.handleBrowserRestart", "key-site", "lit:instances", "955d71813504f2cfec1e1f64817d5aa5a921aa38e1044c0e903d2cfbe4d073f4"},
 	// Builds the instance page path and picks the confirmation line (a declined box's own line); the only write is the reviewed retry door (requestHostRetry), no record write here.
 	{"internal/console/browserretry.go", "Server.handleInstanceRetry", "key-site", "lit:instances", "4d85d392f3660373f3c282c6391f58d8e25b6df738257ccc067b816e24dfe7ff"},
@@ -693,7 +698,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/console/economicspass.go", "Server.upsertBill", "nonrecord", "sel:Put", "2af1ed6992d6856f5273d5ce6305fa4b9d434f94b25c9843c5cd45a6c69362b1"},
 	{"internal/console/economicspass.go", "Server.putScenario", "nonrecord", "sel:Put", "80557ccbb43b60fe9e8a54a4aaf3be1e7982a92a9ba2d6e33be43ddf51329ab5"},
 	{"internal/console/economicspass.go", "Server.putActiveScenario", "nonrecord", "sel:Put", "0711f7092a78e391af67eca8c4a5b30224297bbddb8c7a92add8c375faef3bff"},
-	{"internal/console/fleets.go", "Server.placeAppTarget", "record-writer", "key:RecordsPrefix,key:SetRecordRegion", "6a17750f7774b5036e51578b23e075fb929af044304de7296c9b1f1f9e1e7118"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's body with the seed rule ahead of its writes (placeSeedBlock, a strict read that writes nothing) and SetRecordRegion's seed refusal answered as its sentence; the stamp is still SetRecordRegion.
+	{"internal/console/fleets.go", "Server.placeAppTarget", "record-writer", "key:RecordsPrefix,key:SetRecordRegion", "4db293feeb0709c6c9c113e6bf438525f7d60a7d16849d8610c4db0c553f8dbf"},
 	{"internal/console/geoipfeed.go", "geoipFeeder.writeStatus", "nonrecord", "sel:Put", "ec634a43acb480fd1a65723bf370f7ce4e13faaf48229ddfa682efb50807ee07"},
 	{"internal/console/geoippublish.go", "geoipPublisher.Commit", "nonrecord", "sel:Put,sel:PutObjectFrom", "c86ed5277e20e40b0fef15badc2baa4da03625bc7d9b0456ead59fcd79257234"},
 	{"internal/console/geoippublish.go", "geoipPublisher.ExpireIfDue", "nonrecord", "sel:Put", "a7d4f24a25c7bda40f18268d34a99203b58aa07bc10eda0db2306b54cb08302b"},
@@ -703,7 +709,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/console/relayops.go", "Server.relayAcquire", "nonrecord", "sel:Put", "3c757e1c92f1c0ce41c3b5f00aa1397ce5a0c4faabc2f176b23355cf5a41f5fb"},
 	{"internal/console/relayops.go", "Server.relayPublishOnce", "nonrecord", "sel:Put", "783a3c20337914e08f92be783f6b48ab14288437a8043c0d5bf29f281a7a9b1d"},
 	{"internal/console/relayops.go", "Server.relayRotate", "nonrecord", "sel:Put", "58e0090a4990e2d5e793cec2ec7bcbfb3626b4043307f64484a55766099e1434"},
-	{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "c64947bcee0f87734fc362fc61ec065de52bb35c756c10a92d5d2d317d5f1414"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's body plus the start of the seed scratch pool; no record write.
+	{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "c4ce8eee8845435795d010af428d162c452186c1579330688e9adc40df695d31"},
 	{"internal/console/server.go", "Server.PublishMovesConsole", "nonrecord", "sel:PutReplace", "b228397d413769f93209645db9ac6bd4a47cc9db31f06c8699cb540cffea9b5a"},
 	{"internal/console/server.go", "Server.handleAppInstances", "key-site", "lit:instances", "7368e00fa1bf20365b61361815db216441b7fd21b3d330349dc09170045d45b7"},
 	{"internal/console/server.go", "Server.handleAppActivity", "key-site", "lit:instances", "265425be83a63bf2fbcd88e1b75600933cf1a2e8b7fa9cc90046fdd329db9786"},
@@ -811,7 +818,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/hostfiles/prepared.go", "Prepared.Commit", "nonrecord", "sel:Put", "375def2559531419376e77104d3b86c318a0b6181055947aa6d57e68b53061de"},
 	{"internal/hostfiles/prepared.go", "Prepared.put", "nonrecord", "sel:Put", "902a2f060e7475a68d5d3eb2cfbff14f8de2cbcef35d690931f81e25ae3d9182"},
 	{"internal/hostguard/record.go", "writeRecord", "key-site", "key:writeRecord", "0ba1097cba3d4a5f5fc0b06765de6f8ee535befb939e83f1cc7167c7996ac60b"},
-	{"internal/hostops/backfill_publish.go", "Backfill.Publish", "nonrecord", "sel:Put", "7b2be2fa910195260a7c0c63a859290d4fc25e06b41a8592dc95cf2d4f41975f"},
+	// Re-reviewed for merge review S2 (2026-10-13): before it checks the frozen hosts, Publish refuses the census while any box's report carries no seed state, any box journals or gates an import, or any record's seed is unfinished (activationSeedRefusal, reads only). Its one Put, of the backfill manifest, is unchanged.
+	{"internal/hostops/backfill_publish.go", "Backfill.Publish", "nonrecord", "sel:Put", "e38e617a2f62b857cdf5c0fadf7ffe11d32e7287c15d46cc6f08f1aa812ac6bb"},
 	{"internal/hostops/backfill_publish.go", "PublishCensusReport", "nonrecord", "sel:Put", "5c7ae54a82c3cf47d166c3b02123b60a9aff06e52b500a34d84cd668f4e29b36"},
 	{"internal/hostops/control_writer.go", "ControlWriter.updateAdmission", "nonrecord", "sel:Put", "b8777d9f07582d452e6d12a4e2f417e9c1804f1b87d32b13cb7172c515854cf5"},
 	{"internal/hostops/create_effects.go", "ProductionAuthority.RecordEffects", "record-writer", "key:WriteRecord,sel:Put", "21550e2b7d739956fcfad7b9ad7aaaf7a3f8c98948de8417ad9fd557f666251f"},
@@ -936,23 +944,29 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/provision/provision.go", "claimRawPutManifest", "nonrecord", "sel:Put", "cb88150470d6fe2a6273d37f0f65af54690c38b60c23f8ef79c4dc5e3ff1edf7"},
 	{"internal/provision/provision.go", "claimRawPutManifestIfMatch", "nonrecord", "sel:Put", "66922918fe679fa9facbabe954aeefc49a2c4e10af9cf2a630e04d8fb33fc325"},
 	{"internal/provision/provision.go", "CreateRecord", "record-writer", "key:CreateRecord,key:RecordKey,key:WriteRecord", "029e9dd2bfb9ae39911ba556159193a8cc3b8bc3dbba19431295ce06677c6911"},
-	{"internal/provision/provision.go", "SetRecordRegion", "record-writer", "key:SetRecordRegion,key:updateRecord", "fc222730ce2bbb99e1ef95621325f2d6d77c78a08b042e6a97f423d95b0e56fb"},
-	{"internal/provision/provision.go", "updateRecord", "record-writer", "key:RecordKey,key:WriteRecord,key:updateRecord", "dbf350aebca87b7e27330e8ce941406f67d0cd70afdc3638864c5ae41889549b"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): refuses a region change of a seed that may not move yet (seedMoveRefusal) inside the same updateRecord closure; the write is unchanged.
+	{"internal/provision/provision.go", "SetRecordRegion", "record-writer", "key:SetRecordRegion,key:updateRecord", "79b0a949e85ff68c7d8ed81cacead3d0eb6e3fa4e2e267df6d52dce15201be26"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): now one call of updateRecordSeeding (below) with seedWrite false, so every caller is refused a change to Seed; its body, WriteRecord included, moved there.
+	{"internal/provision/provision.go", "updateRecord", "record-writer", "key:updateRecord", "40f49b5ea34dd4fd25449f0d04ab7bc4c77a7234db2cb9bf29647130fe07a6bb"},
 	{"internal/provision/provision.go", "SetRecordMove", "record-writer", "key:SetRecordMove,key:updateRecord", "4823514845c8f036d37db3fbefdfe4a93a7f62b9ca3c0728a571dd9db1da4f9e"},
 	{"internal/provision/provision.go", "DeleteRecord", "key-site", "key:RecordKey", "67e8f77d784d3e84626f2856bd45d219759ba4b603bc3daebbb9e315131c4945"},
-	{"internal/provision/provision.go", "claimRawUpdateRecord", "record-writer", "key:RecordKey,key:WriteRecord,key:claimRawUpdateRecord", "26adfc4074be815031c8aee929914f60537de925a6d1aba6737772b149b8987c"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's body plus one refusal: a change to the record's seed is ErrSeedProtected, as in updateRecordSeeding; the write is still WriteRecord.
+	{"internal/provision/provision.go", "claimRawUpdateRecord", "record-writer", "key:RecordKey,key:WriteRecord,key:claimRawUpdateRecord", "9ecb91710e7460a8a91ad6299b3082ace6a8a38ba21b2edfef0199e6ab05d3e4"},
 	{"internal/provision/provision.go", "GetRecordETag", "key-site", "key:RecordKey", "d9f71e5a52091dce7ea6b6aa3e5d725456d5944efa180727674e7df0006d4fa5"},
-	{"internal/provision/provision.go", "ListRecordsComplete", "key-site", "key:RecordsPrefix", "c04c10f73680b0f4e0a00caf6c5b39f7812ebd72dae89c87f076a8167a16104b"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): the host-list loop is factored into recordHosts, shared with ListRecordsStrict; reads only.
+	{"internal/provision/provision.go", "ListRecordsComplete", "key-site", "key:RecordsPrefix", "3231a8ccb6a058d899b296c9bf7420575e91b73875dc2daf2c1405ce21969487"},
 	{"internal/provision/provision.go", "InstanceDir", "key-site", "lit:instances", "4defc7f996c83afe8d2d2efddd31f4de79d94a5c84e7ee99e8d639ca03d7bf81"},
 	{"internal/provision/provision.go", "InstanceRunDir", "key-site", "lit:instances", "c0e58b35ea6c773c71524a7d9f5ab22c9a7bec46d0e0ab230784b935f77186c9"},
 	{"internal/provision/provision.go", "NestedPaths", "key-site", "lit:instances", "64a91261fe43412aab90175f5af2333c35a5fef7232ce20c64fd678a27130826"},
 	// Region HA stage B: routeFor exported as RouteFor so the relocation install mints the same route (relocationRecord); the reads are unchanged.
 	// Re-reviewed at the merge of main (2026-10-12): main's update-policy argument and its policy-unknown waits are kept as main wrote them; only the name differs.
 	// Re-reviewed at the merge of main into carlos-run (2026-10-13): main's body with the run pass's one RunSeen call on each record that carries a run; the reads are unchanged and nothing is written.
-	{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "fb5dce248023ff696af058ad675bc4ec13a8f5641bffb66c3318825f1b28b4d2"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): main's body with the seed dispatch ahead of the per-record handling (the journal pass, then seedAction: skip, swap or finish an abort), the seed column's converge, and the import swap waiting on the app's update policy as a mint does (policyUnread). The pass's record writes are the seed transitions in the units below, each through SetRecordSeed.
+	{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "4dbcb2300e2598da672bac77c37de9479ce04f7a29cfbe9ded8f36baed05abb6"},
 	{"internal/provision/reconcile.go", "mintHeld", "key-site", "key:RecordKey", "7fae368f0465f2922f9a552358b0ab156ee5718d19dad46976c16cfdba57ee82"},
 	// Reads every record, strictly (ListAllRecords) or tolerantly (ListAllRecordsTolerant, the run sweep); writes none.
-	{"internal/provision/reconcile.go", "readAllRecords", "key-site", "key:ParseRecordKey,lit:instances", "4137a125315cbc3c67092a3271aeaa5aa20074fcde4b6c7b80ed75b6b43b6e9d"},
+	// Re-reviewed at the merge of carlos-run into seeded-instances (2026-10-13): also returns the hosts whose records did not decode, for the journal pass; reads only.
+	{"internal/provision/reconcile.go", "readAllRecords", "key-site", "key:ParseRecordKey,lit:instances", "7d53a24dfca2e4dcaa0770486a45206b71aada94192ec10cc447ee3058b68e34"},
 	{"internal/provision/record_sequence.go", "IsRecordKey", "key-site", "key:IsRecordKey,lit:instances,lit:sidecars", "71ee3cc5e6c1399befa39612262a7a6656f2464c760419c1a87438d8c600b6cb"},
 	{"internal/provision/record_sequence.go", "type preparedRecordKey", "key-site", "key:preparedRecordKey", "76c4a83eb76398bbe14e31fe82f9999b863e030082c240389bcd990e2d0475dd"},
 	{"internal/provision/record_sequence.go", "WriteRecord", "record-primitive", "key:IsRecordKey,key:WriteRecord,key:preparedRecordKey,sel:Put", "8632f3fa656c3cbda8d7aafebaf193be4d810f43de3dc6be39c30584169949b2"},
@@ -1073,6 +1087,93 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/runs/store.go", "WriteResult", "nonrecord", "sel:Put", "49e910f0a26ac0c71b2fdbe0c9d82eb16e9f7730141766eadbb885cdaafdb8b3"},
 	// Builds the CLI's /instances/<host>/runs URL path; writes nothing.
 	{"run.go", "runAPI.path", "key-site", "lit:instances", "f79afcb16fb7967e4948e5cf7b31763e9efe252208448f2b81ab4b4cec1a5da1"},
+	// BEGIN seeded instances (#260, #261)
+	// Reviewed at the merge of carlos-run into seeded-instances (2026-10-13): the
+	// seeded series was built before this census reached its base. Every record
+	// write below goes through the typed API (CreateRecord, SetRecordSeed), every
+	// record delete is a CAS on the etag read, and every console door refuses a
+	// claim console before it writes (seedRegionReady, importGate, finishSeed, the
+	// sweep). On a claim-armed box the swap and the rollback are not armed and the
+	// journal pass only protects; the two writes left there are the swap's refusal
+	// (swapImport) and the no-journal finish of an aborted seed (finishAbortedSeed),
+	// both through SetRecordSeed.
+	// Builds the import doors' path (/api/cli/apps/.../instances/<host>/import...); it writes no record.
+	{"apimode.go", "importDoor", "key-site", "lit:instances", "96919f2814950abf43f4915bd8d231f73cc347a75e9ad787abae1e0434a0d7dd"},
+	// The import door's begin: creates the record with its seed at awaiting-upload through CreateRecord (create-only), after every check of the create door and after seedRegionReady, which refuses a claim console.
+	{"internal/console/apiinstanceimport.go", "Server.beginImport", "record-writer", "key:CreateRecord", "d21e6b6ec8fd4f863eaddc5560f3d378891037a04b51d15f4fe4acbb26ebd0b9"},
+	// The ordinary delete bound to the etag the import rule read (DeleteIfMatch on the record's key). Never on a claim console, whose delete is the claim's.
+	{"internal/console/apiinstanceimport.go", "Server.deleteRead", "key-site", "key:RecordKey", "21ccc54bc677dccd66168fe0632d39be820721986a9f76ffeda49f47ac4a98de"},
+	// Moves an import to aborted through SetRecordSeed (SeedAbort), behind importGate, which refuses a claim console.
+	{"internal/console/apiinstanceimport.go", "Server.handleAPIImportAbort", "record-writer", "key:SetRecordSeed", "33d3aaaa898ff7916b0aafda1caa0c4578be598471e4567e392ee95f4c796192"},
+	// placed to committed through SetRecordSeed (SeedCommit), behind importGate.
+	{"internal/console/apiinstanceimport.go", "Server.handleAPIImportCommit", "record-writer", "key:SetRecordSeed", "90cff112c9c64bc78590c585aabdd91d29cd1848afc26dabb9f02c665bb82355"},
+	// uploaded to ready through SetRecordSeed (SeedStopped), behind importGate.
+	{"internal/console/apiinstanceimport.go", "Server.handleAPIImportStopped", "record-writer", "key:SetRecordSeed", "ee5be2c30d4c1aab2b396d5bf3f8a7ffc8c9d9057fe23d4bf2a6bdddfaf15463"},
+	// The delete door's import rule: an import no box has swapped is rolled back through SetRecordSeed (SeedRolledBackBeforeSwap) and finished; an uncommitted import on a claim console is refused.
+	{"internal/console/apiinstanceimport.go", "Server.importDeleteRule", "record-writer", "key:SetRecordSeed", "99a68247f8f146b2822d8c20b407dd76524b3f01481ec48da93efdf0bfa04d3c"},
+	// Reads the record the delete rule decides on; writes none.
+	{"internal/console/apiinstanceimport.go", "Server.readDeletedRecord", "key-site", "key:RecordKey", "c635b439ae4bec54933118a8ff983251d47b81b40d1bb42663e881b55a6452d3"},
+	// The detached upload: uploaded, or aborted with its reason, through SetRecordSeed (SeedUploaded, SeedAbortUploadBecause).
+	{"internal/console/apiinstanceimport.go", "Server.runImportUpload", "record-writer", "key:SetRecordSeed", "89493b89ce87a88922be284ab0e004de6fb053857abf24dd9606a63ca281f584"},
+	// Undoes a begin that failed after its record was written: SetRecordSeed (SeedRolledBackBeforeSwap), then the finish.
+	{"internal/console/apiinstanceimport.go", "Server.unbeginImport", "record-writer", "key:SetRecordSeed", "8c95ef345a005af753ae5e85672aa420972c415b22d9091bbe9c1c448fc520a0"},
+	// Writes an import's snapshot object (seeds/<host>/<id>/snapshot.db, create-only) to the home region's data bucket; no record key.
+	{"internal/console/apiinstanceimport.go", "putSnapshot", "nonrecord", "sel:PutObjectFrom", "685e888b76285bddaef6fd424cd5b37df381ebd86da4740400ac90d9a666135d"},
+	// The --from door's reservation: creates the record with its seed at reserving through CreateRecord (create-only), after seedRegionReady, which refuses a claim console.
+	{"internal/console/apiinstanceseed.go", "Server.beginFrom", "record-writer", "key:CreateRecord", "9343266a950ad056ce5a480a017bcb847460ea33ac69449f49e5ba64cb5037a3"},
+	// The detached copy: ready, or aborted with its reason, through SetRecordSeed (SeedPublishReplica, SeedAbortBecause).
+	{"internal/console/apiinstanceseed.go", "Server.runFrom", "record-writer", "key:SetRecordSeed", "79932f08e270bc802608ab8284b8ce2cb86fec8688803fbbe9bb523fa37d5e53"},
+	// Writes a --from seed's snapshot object (seeds/<host>/<id>/snapshot.db, create-only) to the home region's data bucket; no record key.
+	{"internal/console/apiinstanceseed.go", "uploadSnapshot", "nonrecord", "sel:PutObjectFrom", "bdbe065ac75e6d3b874f20ab4e2a3ecae72e282038e414126fa013e92b2e114e"},
+	// Writes control/legacy-route-owners.json by CAS; its door refuses a claim console first. No record key.
+	{"internal/console/apilegacyroutes.go", "assignLegacyRoute", "nonrecord", "sel:Put", "e2053006c28db3a564ea2c5364ef6a87347118310c7528316d6cef28fb737536"},
+	// Deletes a rolled-back seed's record by CAS on the etag it read (DeleteIfMatch), last, after the store teardown and the snapshot; finishSeed refuses a claim console.
+	{"internal/console/seedfinish.go", "Server.finishSeedOnce", "key-site", "key:RecordKey", "2cc0f6bc838e2a09e5e5accf068fad812ed763fe75f858ed1e3b4c0d48396289"},
+	// The sweep's abandon of a stale seed, to aborted through SetRecordSeed; the sweep is off on a claim console.
+	{"internal/console/seedsweep.go", "Server.abandonSeed", "record-writer", "key:SetRecordSeed", "a1ac6747620b8d60a9d5222d593f22e1db41f7e03690882c2986cdc510a5bbfe"},
+	// The box's placed recorder: SetRecordSeed (SeedPlace) after the first upload, then the snapshot's delete. It is assigned whatever the claim flag says. Its two callers are the plain wake's step 5b and the seed fallback's finish, and neither runs with claim control on: a claims-on wake is the claim's own (doClaimWake), and the fallback refuses under ClaimArmed before it reaches the finish. (Corrected after merge review: it is not "wired only with claim control off".)
+	{"internal/host/seedwiring.go", "seedPlacedHook", "record-writer", "key:SetRecordSeed", "8583e0cce0e00cd4c724162bed93f357fb326c2a0635a413e7666a71419bcf76"},
+	// Puts a store record back as it was, or deletes it, by CAS, under RevertIn's app mutation: a store record, not a host record.
+	{"internal/objstore/objstore.go", "claimRawRevertIn", "nonrecord", "sel:Put", "bfbde7d63e304a08494280d250c4cd50179e5c465b6d37015d5f56b29c32a5fc"},
+	// Reads every record of an app, strictly; writes none.
+	{"internal/provision/provision.go", "ListRecordsStrict", "key-site", "key:RecordKey,key:RecordsPrefix", "da53d4cc38f8fed89e530aa868dd8a44973ef1f5ce22c51c0b0bfbe53379ba78"},
+	// updateRecord's scaffold, moved here: read, mutate, refuse a change to a protected field or (unless seedWrite) to Seed, then WriteRecord, with one retry.
+	{"internal/provision/provision.go", "updateRecordSeeding", "record-writer", "key:RecordKey,key:WriteRecord", "1382563a6a4ee430edfc3bb34c808b64cfed93c21afec2863dc6a04f3f273683"},
+	// The seed transitions' typed writer: updateRecordSeeding with seedWrite true.
+	{"internal/provision/seed.go", "SetRecordSeed", "record-writer", "key:SetRecordSeed", "726f353d829549d36b2634cb6dc2ce98d30e5f8f565044f6b2f7315daefacea3"},
+	// An aborted seed with no journal row: deletes its snapshot, then SetRecordSeed (SeedRolledBack).
+	{"internal/provision/seedreconcile.go", "finishAbortedSeed", "record-writer", "key:SetRecordSeed", "c8b2d4d24cda9430cecba42cb5a93ccde50ee02ed2c0c2aef42d7e01bf4a32f0"},
+	// Compares each journal row's record key with the record the pass read; writes no record.
+	// Re-reviewed for merge review S2 (2026-10-13): with claim control on for the box every journaled host is protected and handled and nothing else is done: no rollback, no redone record CAS, no cleared gate. It still writes no record itself.
+	{"internal/provision/seedreconcile.go", "journalPass", "key-site", "key:RecordKey", "ef46f7c4ae634f472ac53b4754c030f0f24317aa3bd8a13598e80aa23269a528"},
+	// Picks the record a journal row names, by key; reads only.
+	{"internal/provision/seedreconcile.go", "journalRecord", "key-site", "key:RecordKey", "ed4f8cd033967157e6ba96cb84f95da7ed8a08898f18f8c66334eaeb62b97453"},
+	// The rollback's steps 6 to 8: the bucket cleanup, the journal row's delete, then SetRecordSeed (SeedRolledBack).
+	{"internal/provision/seedrollback.go", "cleanUpImport", "record-writer", "key:SetRecordSeed", "08c1f537f2bd62c3349958f742ec460f2741433aa09d66e31a4013ae193c5d42"},
+	// Reads the record under the journal row's key; writes none.
+	{"internal/provision/seedrollback.go", "journalRecordByKey", "key-site", "key:RecordKey", "3424932d53adbfd085c8ae4fb8dab4b0619ac0e56946a69087c4561d1355178a"},
+	// Lists the records that name the host, to decide whose replica it is; writes none.
+	{"internal/provision/seedrollback.go", "replicaIsTheImports", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "2b1925d38da3102d13d372a700a458379f0936b393a0e06449e05ab9cea929ed"},
+	// ready to swapped through SetRecordSeed (SeedSwapped), after the registry transaction committed.
+	{"internal/provision/seedswap.go", "markSwapped", "record-writer", "key:SetRecordSeed", "8d3c844b0370e574b73a7bbdf92d1749cd69ddc343357b5b450059e713d035d2"},
+	// The swap: it names the journal row's record key, and its one record write before the transaction is a refusal through SetRecordSeed (SeedRefuse), which is all it writes with claims on.
+	// Re-reviewed for merge review S1 (2026-10-13): before its registry transaction the swap asks the box what the host's own env file holds (SeedHooks.EnvBefore) and keeps the answer in the journal row; a read that fails defers the swap. No record write was added.
+	{"internal/provision/seedswap.go", "swapImport", "record-writer", "key:RecordKey,key:SetRecordSeed", "af87cf52f0588a695e273f6719c74ad9738db80cbb07282e0dac2a993e610016"},
+	// RecordKey here is the journal row's column naming its record; a registry transaction, no bucket write.
+	// Re-reviewed for merge review S1 (2026-10-13): the journal row also stores EnvBefore (one of three values, or empty), in the same transaction; still no bucket write.
+	{"internal/registry/importjournal.go", "Registry.SwapForImport", "key-site", "key:RecordKey", "f55fae3ef3a731c6ea57d82573c214082316a2c7e01255b0e8f549a6d4f25474"},
+	// Reads the journal's record_key column into the snapshot digest; no bucket write.
+	// Re-reviewed for merge review S1 (2026-10-13): also folds env_before into the digest, when set; no bucket write.
+	{"internal/registry/importjournal.go", "hashImportJournal", "key-site", "key:recordKey", "7c60d298ba3a000711feb49c5a2a6964d78c645ee5bbf0253a8d244f19920a46"},
+	// Scans a journal row, its record key among the columns; no bucket write.
+	// Re-reviewed for merge review S1 (2026-10-13): scans env_before too; no bucket write.
+	{"internal/registry/importjournal.go", "scanJournalRow", "key-site", "key:RecordKey", "752a3b638a5580ea0a1d03f3b031b5669539d1cfc899f0a520c51e2c845da983"},
+	// The journal row's struct; RecordKey is a field naming the import's record.
+	// Re-reviewed for merge review S1 (2026-10-13): gains the EnvBefore field; RecordKey is unchanged.
+	{"internal/registry/importjournal.go", "type ImportJournal", "key-site", "key:RecordKey", "905b3ca8c1a9366d8c4eb310d1fdbfb34c14cc57f30c722f424c3dd46c8d4515"},
+	// Writes control/seeds-protocol.json by CAS (classified in hostops' mutation classifier); no record key.
+	{"internal/seeds/floor.go", "PublishFloor", "nonrecord", "sel:Put", "3085ce28914a709f1a55c5c430fe9ef9f66b94f1c6a54694d092dcff272978fe"},
+	// END seeded instances
 }
 
 // END REVIEWED INVENTORY

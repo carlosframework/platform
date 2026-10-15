@@ -182,6 +182,10 @@ func flockWithin(f *os.File, deadline time.Time) error {
 	}
 }
 
+// writeHook, when set, is called with each file name WriteDurable is about
+// to write: a test seam for the order the floor files are written in.
+var writeHook func(name string)
+
 // names reports whether name in the directory is still the file f has
 // open: a regular file at the name with f's device and inode. A name that
 // is gone is false, not an error.
@@ -263,6 +267,9 @@ var lockNamedOpened = func(name string) {}
 // temp file, fsync, rename, fsync of the directory), all relative to the
 // directory's fd. The temp name is random, so two writers never share one.
 func (d *movesDir) WriteDurable(name string, data []byte, mode os.FileMode) error {
+	if writeHook != nil {
+		writeHook(name)
+	}
 	return safefile.WriteAt(d.fd, name, data, mode)
 }
 

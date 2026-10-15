@@ -19,6 +19,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/runs"
+	"github.com/carlosframework/platform/internal/seeds"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -248,7 +249,7 @@ func TestAPIRunCreateRefusesInOrder(t *testing.T) {
 			t.Errorf("%q: %d %s", c.msg, status, body)
 		}
 	}
-	putShopRecord(t, fx.consoleFixture, provision.Record{Host: "import.example.com", Seed: &provision.SeedSource{Kind: provision.SeedKindImport, State: "placed"}})
+	putShopRecord(t, fx.consoleFixture, provision.Record{Host: "import.example.com", Seed: &provision.SeedSource{Kind: seeds.KindImport, State: seeds.StatePlaced}})
 	if status, body := postRun(t, fx.runsURL("import.example.com"), fx.member, okMeta(), nil); status != http.StatusConflict || errorOf(t, body) != "import.example.com is an import that is not committed yet. finish or abort the import first" {
 		t.Errorf("import: %d %s", status, body)
 	}

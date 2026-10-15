@@ -502,6 +502,10 @@ func (s *Server) appPlacement(reg consoleRegistry, acct *Account, app string) (s
 	return "", nil
 }
 
+// placeInstancesFailed is placeAppTarget's answer when it cannot read the
+// app's instance records.
+const placeInstancesFailed = "could not update this app's instances — try again"
+
 // placeAppTarget is placement's whole mechanism, and the ONLY place it
 // lives: repoints where an app's routes (and its already-provisioned
 // instances) should run. target "" clears placement back to
@@ -601,6 +605,18 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 		}
 	}
 
+	// A place re-homes every record of the app, so a seed that may not move
+	// yet (spec §5.8) refuses it, before any write. A record that cannot be
+	// read refuses it too. SetRecordRegion refuses such a seed again under
+	// its CAS, for a record created after this read.
+	switch block, err := placeSeedBlock(ctx, s.cfg.Releases, acct.Sqid, app); {
+	case err != nil:
+		log.Printf("console: place %s/%s: read instances: %v", acct.Sqid, app, err)
+		return http.StatusBadGateway, placeSeedReadFailed
+	case block != "":
+		return http.StatusConflict, provision.SeedMoveSentence(block)
+	}
+
 	// The store-of-record write (2026-08-06 ruling): appPlacement consults
 	// THIS before it ever walks a route. It has to land before routes/records
 	// are stamped below, not after — the same "never observe an app in a
@@ -662,7 +678,7 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	keys, err := s.cfg.Releases.List(ctx, prefix)
 	if err != nil {
 		log.Printf("console: place %s/%s: list instances: %v", acct.Sqid, app, err)
-		return http.StatusBadGateway, "could not update this app's instances — try again"
+		return http.StatusBadGateway, placeInstancesFailed
 	}
 	for _, key := range keys {
 		rest, ok := strings.CutPrefix(key, prefix)
@@ -683,6 +699,9 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 				// indistinguishable from success.
 				log.Printf("console: place %s/%s: instance %s vanished mid-walk, skipping", acct.Sqid, app, host)
 				continue
+			}
+			if msg := seedMoveConflict(err); msg != "" {
+				return http.StatusConflict, msg
 			}
 			log.Printf("console: place %s/%s: stamp instance %s: %v", acct.Sqid, app, host, err)
 			return http.StatusBadGateway, "could not update every instance — try again"

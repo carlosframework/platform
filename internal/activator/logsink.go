@@ -51,6 +51,12 @@ var absPathToken = regexp.MustCompile(`(^|[\s"(=])(/[\w@.\-/]+)`)
 // text itself originates in our own code (backends, materialize, lease) —
 // this is a rendering pass, not a secrecy boundary.
 func memberSafeWakeReason(err error) string {
+	// The seed fallback's refusals are composed for the member (SD-N14 to
+	// SD-N19) and pass through whole, without the wrapping around them.
+	var seed *SeedPlacementError
+	if errors.As(err, &seed) {
+		return "wake failed: " + seed.Sentence
+	}
 	// The held wake check's refusals (settings spec §4.3 rule 3; ruling
 	// R-WAKEWORDS). Unknown and failed need the member's action, so they get
 	// the settings words (approved copy, settings plan 4). A wait

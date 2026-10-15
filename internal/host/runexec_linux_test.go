@@ -19,6 +19,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/runs"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 type fakeHandle struct {
@@ -391,12 +392,13 @@ func TestRunRefusesAnIncarnationThatDoesNotMatch(t *testing.T) {
 func TestRunRefusesAnImportUncommittedAtLaunch(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	rec, req := pickedRun(t, s, 60)
-	cur, etag, err := provision.GetRecordETag(context.Background(), s, rec.Account, rec.App, rec.Host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cur.Seed = &provision.SeedSource{Kind: provision.SeedKindImport, State: "placed"}
-	if err := provision.UpdateRecord(context.Background(), s, *cur, etag); err != nil {
+	// Admission refuses an uncommitted import, so no walk of the seed
+	// transitions reaches a picked run on one: the launch check is the
+	// backstop. Give the record its seed through the seed writer directly.
+	if _, err := provision.SetRecordSeed(context.Background(), s, rec.Account, rec.App, rec.Host, func(r *provision.Record) error {
+		r.Seed = &provision.SeedSource{ID: "sd_aaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: seeds.KindImport, State: seeds.StatePlaced}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if res := runWith(t, s, &fakeLauncher{handle: &fakeHandle{}}, rec, req, newRunHandle()); res.Refused != runs.RefusedImport {

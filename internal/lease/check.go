@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/benbjohnson/litestream"
+	"github.com/superfly/ltx"
 	_ "modernc.org/sqlite"
 )
 
@@ -143,4 +145,47 @@ func ChangeCounter(path string) (uint32, error) {
 		return 0, fmt.Errorf("not a SQLite database")
 	}
 	return binary.BigEndian.Uint32(header[24:28]), nil
+}
+
+// HasReplica reports whether s3://bucket/prefix holds any LTX file at any
+// level: the seed fallback's "has this host a replica of its own" (seeded
+// instances spec §3.4 step 1). A listing error is returned, never read as
+// "no replica".
+func HasReplica(ctx context.Context, bucket, prefix, region string) (bool, error) {
+	region, err := resolveRegion(ctx, region)
+	if err != nil {
+		return false, err
+	}
+	client, err := newReplicaClient(bucket, prefix, region)
+	if err != nil {
+		return false, err
+	}
+	return hasReplicaIn(ctx, client)
+}
+
+// ltxLister is the one replica-client method HasReplica needs.
+type ltxLister interface {
+	LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error)
+}
+
+func hasReplicaIn(ctx context.Context, client ltxLister) (bool, error) {
+	for level := 0; level <= litestream.SnapshotLevel; level++ {
+		itr, err := client.LTXFiles(ctx, level, 0, false)
+		if err != nil {
+			return false, err
+		}
+		found := itr.Next()
+		ierr := itr.Err()
+		cerr := itr.Close()
+		if ierr != nil {
+			return false, ierr
+		}
+		if cerr != nil {
+			return false, cerr
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
 }

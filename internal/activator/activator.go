@@ -1110,6 +1110,12 @@ type configAdmitter interface {
 	AdmitConfig(ctx context.Context, rt registry.Route) error
 }
 
+// seedPlacer is the optional half of a Backend that records a seed placed
+// after the first upload (seeded-instances spec §3.4).
+type seedPlacer interface {
+	SeedPlaced(ctx context.Context, rt registry.Route, rep Rep) error
+}
+
 // configRefusedRetryAfter is the Retry-After (seconds) a refused wake sends.
 const configRefusedRetryAfter = 30
 
@@ -2076,7 +2082,11 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	}
 	rt := e.route
 	host := rt.Host
+	// Until the lease (step 1) this wake starts nothing, so a refusal before
+	// it is known-no-start evidence, which leaves the host's stop history as
+	// it was (seeded pre-land re-review, P2; census ruling 292fix).
 	w := &wokenInstance{stopOutcome: &stopObservation{}}
+	w.stopOutcome.notStarted()
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		return w, ErrFenced
 	}
@@ -2098,6 +2108,11 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 		if fresh.DBPath != rt.DBPath || fresh.Socket != rt.Socket {
 			log.Printf("activator: %s: route refreshed: db %q -> %q socket %q -> %q", rt.Host, rt.DBPath, fresh.DBPath, rt.Socket, fresh.Socket)
+		}
+		// The refreshed row must still be the route this wake began for,
+		// and the activator's to wake (final review F4, wakeidentity.go).
+		if err := wakeRouteChanged(rt, *fresh, e.worker); err != nil {
+			return w, err
 		}
 		rt = *fresh
 		a.mu.Lock()
@@ -2162,6 +2177,12 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			if fresh == nil {
 				return w, fmt.Errorf("%s: no route", host)
 			}
+			// The wait for root can be long: the row read after it must
+			// still be the route this wake began for, as at step 0 (final
+			// review F4, wakeidentity.go).
+			if err := wakeRouteChanged(rt, *fresh, e.worker); err != nil {
+				return w, err
+			}
 			rt = *fresh
 			a.mu.Lock()
 			if e := a.entries[rt.Host]; e != nil {
@@ -2207,6 +2228,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// single writer. Contention is not retried here — on one box it means a
 	// previous incarnation hasn't released; tell the client to come back after
 	// the TTL instead of stalling its request.
+	*w.stopOutcome = stopObservation{}
 	lease, err := a.backend.Acquire(ctx, rt)
 	if err != nil {
 		if lease != nil {
@@ -2504,9 +2526,22 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		// job systemd queued, which cancelling the client does not cancel)
 		// is stopped and proven gone before its lease goes (#292, P1).
 		w.legacyUncertain = legacyStartMayRun(err)
-		if proc != nil || w.genUnproven || w.legacyUncertain {
+		switch {
+		case proc != nil || w.genUnproven || w.legacyUncertain:
 			a.cleanupFailedWake(ctx, rt, w, lease)
-		} else {
+		case launchNotStarted(err) && wakeStartedNothing(w):
+			// A start its pre-exec gate refused ran nothing, and this wake
+			// has started nothing else: its seed (step 3) has finished, and
+			// its replica (step 5) and sidecar (step 6) come after this
+			// spawn. Its stop is known, not uncertain (seeded pre-land
+			// review, P2; census ruling 292fix).
+			w.stopOutcome.notStarted()
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+		case launchNotStarted(err):
+			// Something of this wake is running after all: it goes through
+			// the failed wake's cleanup and its proofs, not the shortcut.
+			a.cleanupFailedWake(ctx, rt, w, lease)
+		default:
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		}
 		return w, fmt.Errorf("start %s: %w", host, err)
@@ -2545,6 +2580,15 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	if err != nil {
 		a.cleanupFailedWake(ctx, rt, w, lease)
 		return w, fmt.Errorf("replicate %s: %w", host, err)
+	}
+
+	// 5b. A seeded row's first upload, then its record (spec §3.4 step 5).
+	// A failure here does not fail the wake: the instance is serving from
+	// the placed file, and the next wake records it (finishPlacement).
+	if p, ok := a.backend.(seedPlacer); ok {
+		if err := p.SeedPlaced(ctx, rt, rep); err != nil {
+			log.Printf("activator: %s: seed placement not recorded yet: %v", host, err)
+		}
 	}
 
 	// 6. Co-spawn the sidecar, last — only once the instance is healthy and

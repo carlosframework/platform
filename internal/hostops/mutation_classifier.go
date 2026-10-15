@@ -47,6 +47,7 @@ type nonAppFamily struct {
 var nonAppFamilies = []nonAppFamily{
 	{exact: "control/serial", reason: "deployment convergence notification counter; contains no app state"},
 	{exact: "control/relay-writer.json", reason: "deployment relay writer lease; app effects remain separately admitted"},
+	{exact: "control/seeds-protocol.json", reason: "operator-published seeds floor; a protocol number and a release, no app state"},
 	{prefix: "status/boxes/", deletes: true, reason: "per-box heartbeats; no app state"},
 	{exact: "status/fleet.json", reason: "deployment fleet status summary"},
 	{exact: "status/index.html", reason: "deployment status page"},

@@ -75,10 +75,11 @@ type Record struct {
 	// (run.go) write it. Additive and omitempty.
 	ActiveRun *RunState `json:"run,omitempty"`
 
-	// Seed is the record's seed provenance (seeded-instances spec §3.2).
-	// This series reads Kind and State only, to refuse runs on an import
-	// that is not committed (run spec §5.1 step 9); the seeded-instances
-	// plan adds the rest of SeedSource. Additive and omitempty.
+	// Seed is where this instance's database started (seeded-instances spec
+	// §3.2): a sibling's replica (--from) or an uploaded snapshot (import).
+	// Additive and omitempty. Like Maintenance, it is preserved by ordinary
+	// writers and changed only through the named seed transitions (seed.go);
+	// it stays on the record after placement as provenance.
 	Seed *SeedSource `json:"seed,omitempty"`
 
 	// --- shape fields (2026-08-10 route-records design §3) --------------
@@ -913,6 +914,11 @@ func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
 // nothing.
 func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, region string) error {
 	_, err := updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
+		if rec.Region != region {
+			if err := seedMoveRefusal(rec); err != nil {
+				return err
+			}
+		}
 		rec.Region = region
 		return nil
 	})
@@ -924,6 +930,12 @@ func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, regi
 // re-applying a narrow mutation on a lost race changes nothing about what
 // it meant. Returns the record as written.
 func updateRecord(ctx context.Context, s release.Store, acct, app, host string, mut func(*Record) error) (*Record, error) {
+	return updateRecordSeeding(ctx, s, acct, app, host, mut, false)
+}
+
+// updateRecordSeeding is updateRecord's scaffold. seedWrite is true only for
+// the seed transitions: every other caller is refused a change to Seed.
+func updateRecordSeeding(ctx context.Context, s release.Store, acct, app, host string, mut func(*Record) error, seedWrite bool) (*Record, error) {
 	key := RecordKey(acct, app, host)
 	update := func() (*Record, error) {
 		raw, etag, err := s.Get(ctx, key)
@@ -939,11 +951,15 @@ func updateRecord(ctx context.Context, s release.Store, acct, app, host string, 
 		}
 		before := rec
 		before.Maintenance = append(MaintenanceProjection(nil), rec.Maintenance...)
+		before.Seed = cloneSeed(rec.Seed) // deep: mut edits rec.Seed through its pointer
 		if err := mut(&rec); err != nil {
 			return nil, err
 		}
 		if !protectedFieldsEqual(before, rec) {
 			return nil, ErrMaintenanceProjection
+		}
+		if !seedWrite && !seedEqual(before.Seed, rec.Seed) {
+			return nil, ErrSeedProtected
 		}
 		body, err := json.Marshal(rec)
 		if err != nil {
@@ -1232,6 +1248,9 @@ func SetRecordMove(ctx context.Context, s release.Store, acct, app, host string,
 // flight — the caller aborts first or waits.
 func MoveRequest(to string, now time.Time) func(*Record) error {
 	return func(rec *Record) error {
+		if err := seedMoveRefusal(rec); err != nil {
+			return err
+		}
 		if rec.ActiveRun.Open() {
 			return &MoveRunOpenError{Run: *rec.ActiveRun}
 		}
@@ -1266,6 +1285,9 @@ type MoveStart struct {
 // without an id has no journal to run.
 func MoveStartTransition(p MoveStart) func(*Record) error {
 	return func(rec *Record) error {
+		if err := seedMoveRefusal(rec); err != nil {
+			return err
+		}
 		if rec.ActiveRun.Open() {
 			return &MoveRunOpenError{Run: *rec.ActiveRun}
 		}
@@ -2683,6 +2705,9 @@ func claimRawUpdateRecord(ctx context.Context, s release.Store, rec Record, etag
 	if !protectedFieldsEqual(before, rec) {
 		return ErrMaintenanceProjection
 	}
+	if !seedEqual(before.Seed, rec.Seed) {
+		return ErrSeedProtected
+	}
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -2719,6 +2744,27 @@ func GetRecordETag(ctx context.Context, s release.Store, acct, app, host string)
 	return &rec, etag, nil
 }
 
+// recordHosts picks the record hosts out of a listing of RecordsPrefix:
+// the keys of the form <prefix><host>.json, in listing order. Anything else
+// (a key nested below the level, a name without .json) is not a record at
+// this level. Both ListRecords and ListRecordsStrict read through it, so
+// the two never disagree about what a record key looks like.
+func recordHosts(keys []string, prefix string) []string {
+	var hosts []string
+	for _, key := range keys {
+		rest, ok := strings.CutPrefix(key, prefix)
+		if !ok || rest == "" || strings.Contains(rest, "/") {
+			continue
+		}
+		host, ok := strings.CutSuffix(rest, ".json")
+		if !ok || host == "" {
+			continue
+		}
+		hosts = append(hosts, host)
+	}
+	return hosts
+}
+
 // ListRecords lists an app's instance records, sorted by host, capped at
 // max with truncated reporting whether more existed. The cap is decided on
 // the KEY count — how many instances/<host>.json objects exist under the
@@ -2753,18 +2799,7 @@ func ListRecordsComplete(ctx context.Context, s release.Store, acct, app string,
 	if err != nil {
 		return nil, false, nil, err
 	}
-	var hosts []string
-	for _, key := range keys {
-		rest, ok := strings.CutPrefix(key, prefix)
-		if !ok || rest == "" || strings.Contains(rest, "/") {
-			continue // not a record at this level (e.g. a nested key never written here)
-		}
-		host, ok := strings.CutSuffix(rest, ".json")
-		if !ok || host == "" {
-			continue
-		}
-		hosts = append(hosts, host)
-	}
+	hosts := recordHosts(keys, prefix)
 	sort.Strings(hosts)
 	if len(hosts) > max {
 		truncated = true
@@ -2779,6 +2814,58 @@ func ListRecordsComplete(ctx context.Context, s release.Store, acct, app string,
 		recs = append(recs, *rec)
 	}
 	return recs, truncated, skipped, nil
+}
+
+// ErrRecordsTruncated is ListRecordsStrict's answer when the app holds more
+// record keys than the caller's cap.
+var ErrRecordsTruncated = errors.New("provision: the app has more records than the cap allows")
+
+// ListRecordsStrict is ListRecords for a caller that decides something from
+// the whole record set, or from a record's absence: whether another record
+// shares an environment, whether an import is in flight. ListRecords is
+// built for display and quietly drops what it cannot show; this one never
+// does, and the difference is in three places.
+//
+//   - A listing that fails, or a record key that will not Get (any error,
+//     including not-found: the key was listed a moment ago), is an error and
+//     no records come back. ListRecords skips such a record.
+//   - More record keys than max is the error ErrRecordsTruncated, not a
+//     flag the caller might forget to read. max < 0 is clamped to 0, as in
+//     ListRecords, so an app with any record fails at a cap of 0.
+//   - A record that reads but does not decode, or whose body disagrees with
+//     its own path, is not returned and not skipped silently: its host (the
+//     host in the key) is in unreadable. A caller must treat each such host
+//     as a record that could be anything, and fail closed on it.
+//
+// recs is sorted by host. unreadable is non-nil whenever err is nil.
+func ListRecordsStrict(ctx context.Context, s release.Store, acct, app string, max int) (recs []Record, unreadable map[string]bool, err error) {
+	if max < 0 {
+		max = 0
+	}
+	prefix := RecordsPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, nil, fmt.Errorf("provision: list records of %s/%s: %w", acct, app, err)
+	}
+	hosts := recordHosts(keys, prefix)
+	if len(hosts) > max {
+		return nil, nil, ErrRecordsTruncated
+	}
+	sort.Strings(hosts)
+	unreadable = map[string]bool{}
+	for _, host := range hosts {
+		raw, _, err := s.Get(ctx, RecordKey(acct, app, host))
+		if err != nil {
+			return nil, nil, fmt.Errorf("provision: read record %s: %w", RecordKey(acct, app, host), err)
+		}
+		rec, err := DecodeRecord(raw)
+		if err != nil || rec.Account != acct || rec.App != app || rec.Host != host {
+			unreadable[host] = true
+			continue
+		}
+		recs = append(recs, rec)
+	}
+	return recs, unreadable, nil
 }
 
 // SocketDir is where a hibernating instance's control socket lives — the

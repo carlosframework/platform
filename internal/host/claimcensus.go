@@ -74,6 +74,10 @@ func claimOptCensus(optDir string) []string {
 		hostbox.CensusFile(claimCensusRel(optDir, systemPrevPath(optDir))),
 		hostbox.CensusFile(claimCensusRel(optDir, prevVersionPath(optDir))),
 		hostbox.CensusFile(claimCensusRel(optDir, prevAllowedPath(optDir))),
+		// The seeds floor's verdict on carlos.prev (seedsfloor.go), beside
+		// the moves verdict and written by the same root passes. Its floor
+		// files live in .moves, the shared tree above.
+		hostbox.CensusFile(claimCensusRel(optDir, seedsPrevAllowedPath(optDir))),
 		// The shared release store: <opt>/versions/<ver>/[<acct>/]<app>.
 		// Directories and regular files only; a symlink in it is refused.
 		hostbox.CensusTree(claimCensusRel(optDir, filepath.Dir(filepath.Dir(release.VersionPath(optDir, "", "v", "a"))))),

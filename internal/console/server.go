@@ -481,9 +481,17 @@ type Config struct {
 
 	HostClaim      bool
 	WakeRetryReset *WakeRetryResetDoor
-	DBVersions     lease.VersionedStore
-	Origin         string // the console's public origin — the OAuth client_id
-	Keymail        string // keymail base URL
+	// SeedScratchDir is <console data>/scratch/seeds: --from restores and
+	// import spools. Start-up removes the pool's own leftovers from it.
+	// Empty: the seed doors answer 507.
+	SeedScratchDir string
+	// SeedData is the home region's data bucket, where seeds/ lives (the
+	// bucket HibernateBucket names, at its root). nil: the seed doors
+	// answer 503.
+	SeedData   release.Store
+	DBVersions lease.VersionedStore
+	Origin     string // the console's public origin — the OAuth client_id
+	Keymail    string // keymail base URL
 	// Registry is the path to the platform registry DB. Read-mostly (routes,
 	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
 	// fleets plan, Task 7) genuinely write through it via openRegistry
@@ -854,8 +862,13 @@ type Server struct {
 	// passes call the target's fence, movesrecovery.go).
 	moveFenceCall func(hostclaim.FenceRef)
 	dbHandleKey   []byte
-	cfg           Config
-	store         *Store
+	seedScratch   *seedScratch
+	// seedCopies counts --from copies and import uploads running detached
+	// from their request (apiinstanceseed.go, apiinstanceimport.go), so a
+	// test can wait for one to finish.
+	seedCopies sync.WaitGroup
+	cfg        Config
+	store      *Store
 	// appRegionOf and beforeClaimInsert are TEST SEAMS (nil in
 	// production): a store failure on the app-region read (C20), and a
 	// competing insert landing after the region was resolved.
@@ -1281,6 +1294,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// each other apart (relayops.go).
 		relayHolder: relayHolderID(),
 	}
+	s.seedScratch = startSeedScratch(cfg.SeedScratchDir)
 	if s.lookupTXT == nil {
 		s.lookupTXT = net.DefaultResolver.LookupTXT
 	}

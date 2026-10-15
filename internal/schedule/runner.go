@@ -196,6 +196,12 @@ func (r *Runner) Tick(ctx context.Context) {
 		if r.holdsArmed() && registry.IsHold(rt.Status) {
 			continue
 		}
+		// An uncommitted import's row gets no ticks (seeded-instances spec
+		// §5.4): only verify requests reach it until commit. Whether or not
+		// the hold wiring is armed.
+		if rt.ImportGate != "" {
+			continue
+		}
 		if r.beforeClaim != nil {
 			r.beforeClaim(host)
 		}
@@ -214,7 +220,9 @@ func (r *Runner) Tick(ctx context.Context) {
 				rt, readErr = r.Reg.Get(host)
 				return readErr
 			})
-			if err != nil || rt == nil || registry.IsHold(rt.Status) {
+			// The import gate is part of the decision too: a swap that
+			// landed after the pre-filter read gets no tick.
+			if err != nil || rt == nil || registry.IsHold(rt.Status) || rt.ImportGate != "" {
 				if err != nil {
 					log.Printf("schedule: %s: registry read inside the claim: %v. skipping this tick", host, err)
 				}

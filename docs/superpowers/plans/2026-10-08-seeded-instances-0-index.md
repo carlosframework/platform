@@ -31,11 +31,12 @@ There is no feature flag. The seeds floor (spec §3.3) is the switch:
   seed-capable, the nested layout and no claim control (Plan 3 Task 5); the
   import door also requires a one-box region (a deviation, Plan 3 Task 5);
 - a box reports `seeds_protocol` from `seeds.ProtocolVersion`, which Plan 3
-  introduces at **0** and Plan 7's last task raises to **1**, once the box
-  can place, swap and roll back;
+  introduces at **0** and Plan 8's Task 6 raises to **1**, once the box
+  can place, swap and roll back, refuses moves of an unplaced or
+  uncommitted seed, and the console sweeps and assigns;
 - the console requires `seeds_protocol >= 1` from every box.
 
-So Plans 2 to 6 merge dark: no box running their builds can claim to be
+So Plans 2 to 7 merge dark: no box running their builds can claim to be
 seed-capable, and no operator can publish a floor that a box would arm in a
 way that lets a door through. Plan 8 completes the console side. Rollout
 (spec §10) needs Paul.
@@ -50,8 +51,8 @@ way that lets a door through. Plan 8 completes the console side. Rollout
 | 4 | [`2026-10-08-seeded-instances-4-placement.md`](2026-10-08-seeded-instances-4-placement.md) | the registry's `seed_source` column, reconcile's seed-state dispatch for `--from` records, the plain-path restore fallback with the `<db>.seed` marker and the purge, the first-upload `placed` CAS and the seed-ID-scoped snapshot delete, refusal on flat and claim-armed boxes | 2 |
 | 5 | [`2026-10-08-seeded-instances-5-from.md`](2026-10-08-seeded-instances-5-from.md) | `resolveDBSource`, the instance-role gate, `RestoreTo` with a TXID target, the last-LTX-header size, the scratch reservation pool and shared limits, reserve then upload then publish, private-storage rules with the seed ID on the store, `--from` and `--at` in the CLI, the list cell | 2, 3 |
 | 6 | [`2026-10-08-seeded-instances-6-import-door.md`](2026-10-08-seeded-instances-6-import-door.md) | begin, upload, stopped, commit and abort, the delete refusal, the console's finish of an abandoned seed (`finishSeed`: seed-ID-guarded store teardown, record deleted last), `carlos instances import` with `--verify`, `import commit` and `import abort` | 2, 3, 5; Task 5 also needs the run series' `Record.ActiveRun` |
-| 7 | [`2026-10-08-seeded-instances-7-swap-rollback.md`](2026-10-08-seeded-instances-7-swap-rollback.md) | `import_gate` and the `import_journal` table, the operator assignment reader, the journal-first dispatch, the swap transaction with every predicate, crash resume, the gate at the edge and door and in the schedule runner, commit's clear, the fenced rollback, `cleanup-pending`, and `seeds.ProtocolVersion = 1` | 2, 4 |
-| 8 | [`2026-10-08-seeded-instances-8-finish-sweeps.md`](2026-10-08-seeded-instances-8-finish-sweeps.md) | the seeds sweep (stale reservations and imports abandoned by CAS, rolled-back seeds finished, unreferenced snapshots deleted), the move door and worker refusals, `carlos system legacy-routes assign`, the series' last copy-gate check | 5, 6, 7 |
+| 7 | [`2026-10-08-seeded-instances-7-swap-rollback.md`](2026-10-08-seeded-instances-7-swap-rollback.md) | `import_gate` and the `import_journal` table, the operator assignment reader, the journal-first dispatch, the swap transaction with every predicate, crash resume, the gate at the edge and door and in the schedule runner, commit's clear, the fenced rollback, and `cleanup-pending` (the protocol stays 0) | 2, 4 |
+| 8 | [`2026-10-08-seeded-instances-8-finish-sweeps.md`](2026-10-08-seeded-instances-8-finish-sweeps.md) | the seeds sweep (stale reservations and imports abandoned by CAS, rolled-back seeds finished, unreferenced snapshots deleted), the move door and worker refusals, `carlos system legacy-routes assign`, `seeds.ProtocolVersion = 1`, the series' last copy-gate check | 5, 6, 7 |
 
 ```
 main ─► Plan 1 ─► Plan 2 ─┬─► Plan 3 ─┬─► Plan 5 ─► Plan 6 ─┐

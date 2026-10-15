@@ -373,6 +373,9 @@ func runInstances(args []string) {
 		case "create":
 			runInstancesCreate(args[1:])
 			return
+		case "import":
+			runInstancesImport(args[1:])
+			return
 		case "list":
 			runInstancesList(args[1:])
 			return

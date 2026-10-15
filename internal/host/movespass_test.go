@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 // fakeMoveMirror keeps S3's ETag rules (lease's fakeMirror explains them):
@@ -1040,5 +1041,186 @@ func TestMovesPassAbortClearsReceipts(t *testing.T) {
 	}
 	if _, ok := h.f.buckets["data-ie"][activator.MoveReceiptsKey(host)]; ok {
 		t.Fatal("the receipts survived the abort")
+	}
+}
+
+func TestMovesPassSkipsAnUnplacedSeed(t *testing.T) {
+	logs := captureLog(t)
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	id, _ := seeds.NewID()
+	rec := provision.Record{Schema: 1, Host: host, Slug: "s", App: "app", Account: "bab", Region: "ie", Channel: "stable",
+		CreatedAt: time.Now().UTC(),
+		Move:      &provision.MoveState{To: "uk", State: provision.MovePreparing, RequestedAt: time.Now().UTC()},
+		Seed:      &provision.SeedSource{ID: id, Kind: seeds.KindReplica, State: seeds.StateReady, By: "t", At: time.Now().UTC()}}
+	if err := provision.CreateRecord(context.Background(), h.s, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.f.put("data-ie", "instances/"+host+"/generations/g/wal/000", "e1")
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if staged, _ := h.f.List(context.Background(), "data-uk", "moves/"+host+"/"); len(staged) != 0 {
+		t.Fatalf("the worker mirrored an unplaced seed: %v", staged)
+	}
+	if got := h.read(t, host); got.Move.State != provision.MovePreparing {
+		t.Fatalf("state = %s", got.Move.State)
+	}
+	if len(h.f.ops) != 0 {
+		t.Fatalf("a skipped round wrote: %v", h.f.ops)
+	}
+	if want := "moves: " + host + ": " + provision.SeedMoveSentence(provision.SeedMoveUnplaced); !strings.Contains(logs(), want) {
+		t.Fatalf("log %q lacks %q", logs(), want)
+	}
+	// Placed, the same record moves on the next pass.
+	if _, err := provision.SetRecordSeed(context.Background(), h.s, "bab", "app", host, func(r *provision.Record) error {
+		r.Seed.State = seeds.StatePlaced
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if staged, _ := h.f.List(context.Background(), "data-uk", "moves/"+host+"/"); len(staged) != 1 {
+		t.Fatalf("a placed seed did not mirror: %v", staged)
+	}
+}
+
+// The skip is for preparing only: a legacy move an old console already
+// took past preparing has had its effects, and the worker carries it on.
+func TestMovesPassCarriesOnAReadyMoveWithAnUnplacedSeed(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	id, _ := seeds.NewID()
+	now := time.Now().UTC()
+	rec := provision.Record{Schema: 1, Host: host, Slug: "s", App: "app", Account: "bab", Region: "ie", Channel: "stable",
+		CreatedAt: now,
+		Move:      &provision.MoveState{To: "uk", State: provision.MoveReady, RequestedAt: now, ReadyAt: &now},
+		Seed:      &provision.SeedSource{ID: id, Kind: seeds.KindReplica, State: seeds.StateReady, By: "t", At: now}}
+	if err := provision.CreateRecord(context.Background(), h.s, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.f.put("data-ie", "instances/"+host+"/generations/g/wal/000", "e1")
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if staged, _ := h.f.List(context.Background(), "data-uk", "moves/"+host+"/"); len(staged) != 1 {
+		t.Fatalf("a ready move stopped mirroring: %v", staged)
+	}
+}
+
+// seedTheMove gives the Phase 1 harness's record a seed after its move
+// started: a record that slipped past an old console, whose doors did not
+// refuse it (spec §5.8). The seed writer is the only writer of Seed.
+func seedTheMove(t *testing.T, h *phase1Harness, kind, state string) {
+	t.Helper()
+	id, err := seeds.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provision.SetRecordSeed(context.Background(), h.s, "bab", "app", p1Host, func(r *provision.Record) error {
+		r.Seed = &provision.SeedSource{ID: id, Kind: kind, State: state, By: "t", At: h.clock.Now()}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setSeedState(t *testing.T, h *phase1Harness, state string) {
+	t.Helper()
+	if _, err := provision.SetRecordSeed(context.Background(), h.s, "bab", "app", p1Host, func(r *provision.Record) error {
+		r.Seed.State = state
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The Phase 1 source round refuses an uncommitted import before its first
+// effect: no staging lease, no claim touch, no staging write, no source
+// report. Committed, the same move prepares.
+func TestPhase1SourceSkipsAnUncommittedImport(t *testing.T) {
+	logs := captureLog(t)
+	h := newPhase1Harness(t)
+	h.start(t, "manual")
+	seedTheMove(t, h, seeds.KindImport, seeds.StateSwapped)
+	before := h.claim(t)
+	h.pass(t)
+	if got := h.read(t, p1Host).Move.State; got != provision.MovePreparing {
+		t.Fatalf("state = %s, want preparing", got)
+	}
+	if h.lease.acquired != 0 {
+		t.Fatalf("the skipped round took the staging lease %d times", h.lease.acquired)
+	}
+	if calls := h.f.stagingCalls(); len(calls) != 0 {
+		t.Fatalf("the skipped round staged: %+v", calls)
+	}
+	if keys := stagedKeys(h, moves.StagingPrefix(p1Host, p1ID)); len(keys) != 0 {
+		t.Fatalf("the lane holds %v", keys)
+	}
+	if sr := h.sourceReport(t); sr != nil {
+		t.Fatalf("the skipped round published a source report: %+v", sr)
+	}
+	if after := h.claim(t); fmt.Sprint(after.Touched) != fmt.Sprint(before.Touched) {
+		t.Fatalf("the skipped round touched the claim: %+v, was %+v", after.Touched, before.Touched)
+	}
+	if len(h.probePaths) != 0 {
+		t.Fatalf("the skipped round probed the instance: %v", h.probePaths)
+	}
+	if want := "moves: " + p1Host + ": " + provision.SeedMoveSentence(provision.SeedMoveUncommitted); !strings.Contains(logs(), want) {
+		t.Fatalf("log %q lacks %q", logs(), want)
+	}
+
+	setSeedState(t, h, seeds.StateCommitted)
+	h.pass(t)
+	if keys := stagedKeys(h, moves.StagingPrefix(p1Host, p1ID)); !containsString(keys, "move.json") {
+		t.Fatalf("a committed import did not prepare: %v", keys)
+	}
+	if h.sourceReport(t) == nil {
+		t.Fatal("a committed import published no source report")
+	}
+}
+
+// The target box writes no report for a move whose seed is unplaced.
+// Placed, it does.
+func TestPhase1TargetSkipsAnUnplacedSeed(t *testing.T) {
+	logs := captureLog(t)
+	h := newPhase1Harness(t)
+	h.start(t, "manual")
+	seedTheMove(t, h, seeds.KindReplica, seeds.StateReady)
+	h.targetPass(t, h.targetCfg())
+	if tr := h.targetReport(t); tr != nil {
+		t.Fatalf("the target reported on an unplaced seed: %+v", tr)
+	}
+	if calls := h.f.stagingCalls(); len(calls) != 0 {
+		t.Fatalf("the target's skipped round staged: %+v", calls)
+	}
+	if got := h.read(t, p1Host).Move.State; got != provision.MovePreparing {
+		t.Fatalf("state = %s, want preparing", got)
+	}
+	if want := "moves: " + p1Host + ": " + provision.SeedMoveSentence(provision.SeedMoveUnplaced); !strings.Contains(logs(), want) {
+		t.Fatalf("log %q lacks %q", logs(), want)
+	}
+
+	setSeedState(t, h, seeds.StatePlaced)
+	h.targetPass(t, h.targetCfg())
+	if h.targetReport(t) == nil {
+		t.Fatal("the target wrote no report for a placed seed")
+	}
+}
+
+// A box that is neither the move's source nor its target says nothing
+// about the seed: the log line belongs to the boxes the move waits on.
+func TestMovesPassSeedNoticeOnlyOnParticipants(t *testing.T) {
+	logs := captureLog(t)
+	h := newPhase1Harness(t)
+	h.start(t, "manual")
+	seedTheMove(t, h, seeds.KindReplica, seeds.StateReady)
+	c := h.targetCfg()
+	c.Region, c.Box = "us", "us-box"
+	h.targetPass(t, c)
+	if strings.Contains(logs(), provision.SeedMoveSentence(provision.SeedMoveUnplaced)) {
+		t.Fatalf("a bystander logged the seed: %q", logs())
 	}
 }

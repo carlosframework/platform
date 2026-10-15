@@ -39,24 +39,11 @@ func (r *RunState) Open() bool {
 	return r != nil && (r.State == RunQueued || r.State == RunPicked || r.State == RunCancel)
 }
 
-// SeedSource is the part of the seeded-instances spec's SeedSource that
-// runs read (its §3.2). The seeded-instances plan extends this type; Kind
-// and State keep these json tags.
-type SeedSource struct {
-	Kind  string `json:"kind"`
-	State string `json:"state"`
-}
-
-const (
-	SeedKindImport = "import"
-	SeedCommitted  = "committed"
-)
-
 // ImportUncommitted reports whether the record's seed is an import that is
 // not committed yet (seeded spec §5.4): a run is refused then, at the door
 // and again at launch (run spec §5.1 step 9, codex R2-2).
 func (r Record) ImportUncommitted() bool {
-	return r.Seed != nil && r.Seed.Kind == SeedKindImport && r.Seed.State != SeedCommitted
+	return r.Seed.BlocksRun()
 }
 
 var (

@@ -49,7 +49,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "help", "-h", "--help":
+	case "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -84,6 +84,10 @@ func runSystem(args []string) {
 		runSystemLayout(rest)
 	case "geoip":
 		runSystemGeoipVerb(rest)
+	case "seeds-floor":
+		runSystemSeedsFloorVerb(rest)
+	case "legacy-routes":
+		runSystemLegacyRoutesVerb(rest)
 	case "help", "-h", "--help":
 		systemUsage()
 	default:
@@ -116,6 +120,8 @@ func systemUsage() {
        carlos system router <verb> [flags]
        carlos system antivirus <status|enable|disable> [flags]
        carlos system geoip <publish|status|off> [flags]
+       carlos system seeds-floor publish --min-release <release>
+       carlos system legacy-routes assign --name <name> --to <account>/<app>
 
 The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
 
@@ -128,6 +134,10 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
   apply     (root oneshot behind carlos-system-update.service; not for operators)
   layout    migrate|revert|status: move every instance into its own directory
             and namespace, or back; see carlos system layout help
+  seeds-floor publish --min-release <release>
+            the first release whose boxes can place a seed, such as v0.27.0
+  legacy-routes assign --name <name> --to <account>/<app>
+            `+systemLegacyRoutesVerb+`
 
 Deployment-wide settings (CARLOS_STORE_OPERATORS):
 

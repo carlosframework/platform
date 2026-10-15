@@ -3304,6 +3304,9 @@ type apiInstanceRecord struct {
 	// store afterwards is Environment, and `carlos store status` is what
 	// reads it.
 	PrivateStoreBucket string `json:"private_store_bucket"`
+	// Seed is the record's seed (seeded-instances spec §3.2); nil on an
+	// unseeded record and on an older console.
+	Seed *apiSeed `json:"seed,omitempty"`
 	// RegionName and RegionFrom say where the create put the record and how
 	// that was chosen (nearest-region §9). Empty from a console that predates
 	// them, and then the CLI prints today's line.
@@ -3870,6 +3873,100 @@ func (s *apiSession) instanceGet(ctx context.Context, a apiAcct, app, host strin
 		return apiInstanceRecord{}, false, fmt.Errorf("instance: unreadable response: %w", err)
 	}
 	return out, true, nil
+}
+
+// importBegin is the import door's begin (seeded-instances spec §5.1): the
+// ordinary create body plus "import". The verify token comes back once and
+// is returned, never stored or logged. Begin may provision a private store,
+// which can take the console up to a minute, so it gets storeProvision's
+// scoped client rather than the session's 30-second one (a cut begin would
+// lose the only copy of the token).
+func (s *apiSession) importBegin(ctx context.Context, a apiAcct, app, host, environment, sha string, bytes int64, replaces string, messages ...string) (apiInstanceRecord, string, error) {
+	in := struct {
+		Host        string `json:"host"`
+		Environment string `json:"environment,omitempty"`
+		Message     string `json:"message,omitempty"`
+		Import      struct {
+			SHA256   string `json:"sha256"`
+			Bytes    int64  `json:"bytes"`
+			Replaces string `json:"replaces"`
+		} `json:"import"`
+	}{Host: host, Environment: environment, Message: firstMutationMessage(messages)}
+	in.Import.SHA256, in.Import.Bytes, in.Import.Replaces = sha, bytes, replaces
+	clone := *s
+	client := *s.c
+	httpc := *s.c.httpc
+	httpc.Timeout = storeProvisionHTTPTimeout
+	client.httpc = &httpc
+	clone.c = &client
+	status, body, err := clone.postJSON(ctx, apiPath(a, app, "/instances"), in)
+	if err != nil {
+		return apiInstanceRecord{}, "", err
+	}
+	if status != http.StatusCreated {
+		return apiInstanceRecord{}, "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		apiInstanceRecord
+		VerifyToken string `json:"verify_token"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, "", fmt.Errorf("instances import: unreadable response: %w", err)
+	}
+	if out.VerifyToken == "" {
+		return apiInstanceRecord{}, "", errors.New("instances import: unreadable response")
+	}
+	return out.apiInstanceRecord, out.VerifyToken, nil
+}
+
+// importUploadDeadline bounds the upload: the console reads the body for
+// up to 60 minutes and answers 202 straight after the last byte.
+const importUploadDeadline = 65 * time.Minute
+
+// importDoor is the path of host's import door, or of its verb, naming
+// seed id: the console acts only on the import the caller means (final
+// review F1), so a delayed request cannot land on a later import of the
+// same host.
+func importDoor(host, verb, id string) string {
+	p := "/instances/" + url.PathEscape(host) + "/import"
+	if verb != "" {
+		p += "/" + verb
+	}
+	return p + "?seed=" + url.QueryEscape(id)
+}
+
+// importUpload streams the snapshot (spec §5.2) on doStream's client, which
+// has no overall timeout, under importUploadDeadline. Expect: 100-continue
+// lets a refusal (busy scratch, wrong state) arrive before gigabytes are
+// sent. A 202 means the console checks and stores it on its own; the
+// caller follows the record to "uploaded".
+func (s *apiSession) importUpload(ctx context.Context, a apiAcct, app, host, id string, f *os.File, size int64) error {
+	ctx, cancel := context.WithTimeout(ctx, importUploadDeadline)
+	defer cancel()
+	res, err := s.c.doStream(ctx, http.MethodPut, apiPath(a, app, importDoor(host, "", id)), f, size,
+		http.Header{"Content-Type": {"application/octet-stream"}, "Expect": {"100-continue"}})
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode != http.StatusAccepted {
+		return apiErrorFromBody(res.StatusCode, raw)
+	}
+	return nil
+}
+
+// importVerb is the import's stopped, commit or abort (spec §5.3, §5.4,
+// §5.6): a bodiless POST that answers 200.
+func (s *apiSession) importVerb(ctx context.Context, a apiAcct, app, host, id, verb string) error {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, importDoor(host, verb, id)), struct{}{})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
 }
 
 // apiSidecarManifest mirrors the console's sidecars-manifest response

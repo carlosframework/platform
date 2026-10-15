@@ -314,6 +314,8 @@ func runInstancesCreate(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	role := fs.String("role", "", "instance role (default: the serving home); \"replica\" provisions a second instance of the account holding a one-way mirror of it, selling near the buyer — needs --region naming the replica's placement")
+	from := fs.String("from", "", "copy this instance's database into the new one. The source must be an instance of the same app, in this console's region")
+	at := fs.Int64("at", 0, "with --from, the transaction id to copy at (default: the latest)")
 	replicas := fs.String("replicas", "", "comma-separated placement codes the account's replicas live in (the HOME record's opt-in; e.g. ie,uk) — this instance's own replica must be --role replica with --region")
 	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
@@ -324,6 +326,12 @@ func runInstancesCreate(args []string) {
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	addrs := parseAddrList(*addr, set["addr"])
 	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
+	if set["at"] && (*at <= 0 || *from == "") {
+		log.Fatalf("instances create: %s", "at must be a transaction id, a whole number above 0")
+	}
+	if *from != "" && (*kind != "" || set["addr"] || *role != "" || *replicas != "") {
+		log.Fatalf("instances create: %s", "a seeded instance is an ordinary instance. Drop --kind, --addr and --role.")
+	}
 	sess := requireAPISession("create", *consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
@@ -331,6 +339,13 @@ func runInstancesCreate(args []string) {
 	message, merr := resolveMutationMessage(fs, messageFlags)
 	if merr != nil {
 		log.Fatalf("instances create: %v", merr)
+	}
+	if *from != "" {
+		if err := sess.runSeededCreate(context.Background(), stdout, acct, app2, strings.TrimSpace(*host), strings.TrimSpace(*region),
+			strings.TrimSpace(*channel), strings.TrimSpace(*environment), strings.TrimSpace(*from), uint64(*at), message); err != nil {
+			log.Fatalf("instances create: %v", err)
+		}
+		return
 	}
 	rec, err := sess.instanceCreate(context.Background(), acct, app2,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
@@ -345,6 +360,12 @@ func runInstancesCreate(args []string) {
 		mutedf(stdout, "  private storage: bucket %s\n", rec.PrivateStoreBucket)
 	}
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
+}
+
+// seedCopyingLine is what `instances create --from` says when the console
+// has reserved the record and the copy begins.
+func seedCopyingLine(source, host string) string {
+	return fmt.Sprintf("copying %s into %s. A large database can take several minutes.", source, host)
 }
 
 // instanceCreatedLine is the text after "created instance" or "canary
@@ -552,15 +573,15 @@ func runInstancesList(args []string) {
 		log.Fatalf("instances list: %v", err)
 	}
 	w := newTable(stdout)
-	fmt.Fprintln(w, instancesListHeader)
+	fmt.Fprintln(w, instancesListHeader+"\t"+"SEED")
 	for _, r := range recs {
 		rowHealth := r.Health
 		if rowHealth == "" {
 			rowHealth = "—" // an old console: the field predates it, not "unhealthy"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool,
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool,
 			installedCell(r), servingCell(r), rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes),
-			r.CreatedAt, r.CreatedBy, reasonCell(r))
+			r.CreatedAt, r.CreatedBy, reasonCell(r), seedCell(r))
 	}
 	w.Flush()
 	// Spec §8.4: a held build is retried everywhere by `promote --retry`, or

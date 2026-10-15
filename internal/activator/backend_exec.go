@@ -34,6 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/safefile"
 	"github.com/carlosframework/platform/internal/schedule"
+	"github.com/carlosframework/platform/internal/seeds"
 	"github.com/carlosframework/platform/internal/unixdial"
 )
 
@@ -202,6 +203,16 @@ type ExecBackend struct {
 	// gate (every unit test and any box that predates the check). Wired in
 	// production by Task 6.
 	NestedOK func() error
+	// Seeds reads a seed's snapshot from this region's data bucket
+	// (seeded-instances spec §3.4). Nil: no seed can be placed here, and a
+	// seeded row's wake fails rather than starting empty.
+	Seeds SeedObjects
+	// ClaimArmed is CARLOS_HOST_CLAIM on this box. The seed fallback is the
+	// plain path only; with claims armed it refuses (spec §3.4, #250).
+	ClaimArmed bool
+	// OnSeedPlaced records a seed placed (Task 4): the record's CAS to
+	// placed, then the snapshot's delete. Nil: not recorded here.
+	OnSeedPlaced func(ctx context.Context, account, app, host, id string) error
 	// ConfigGate answers whether this box can provide rt's config (amadan
 	// #213): nil means yes, an error means refuse. Acquire asks it BEFORE
 	// lease.Acquire, so a box that would start the instance without its
@@ -730,6 +741,14 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 	return rep, nil
 }
 
+// The Rep execLease.Replicate hands back is lease.Held's *lease.Replicator,
+// and SeedPlaced records a seed placed only through its SyncAndWait. Pinned
+// here so a change to either fails the build, not every seeded wake.
+var (
+	_ func(*lease.Held, context.Context, string, time.Duration) (*lease.Replicator, error) = (*lease.Held).Replicate
+	_ interface{ SyncAndWait(context.Context) error }                                      = (*lease.Replicator)(nil)
+)
+
 func (l *execLease) Release(ctx context.Context) error { return l.held.Release(ctx) }
 
 // RetryRelease is releaseRetrier: the held lease's conditional retry of a
@@ -740,12 +759,34 @@ func (l *execLease) RetryRelease(ctx context.Context) error { return l.held.Retr
 // spent handle or a poisoned one.
 func (l *execLease) Err() error { return l.held.Err() }
 
+// Restore puts the row's database in place for a wake. A row whose seed is
+// placeable (ready, swapped or placed) or committed goes through the seed
+// fallback (seedplace.go), which never reports fresh; every other row
+// restores plainly. A seed column that does not parse fails the wake:
+// reading it as "no seed" would boot a seeded instance empty.
 func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
+	src, err := seeds.ParseRowSeed(rt.SeedSource)
+	if err != nil {
+		return false, err
+	}
+	if seedRestores(src) {
+		return b.seededRestore(ctx, rt, src)
+	}
+	return b.restorePlain(ctx, rt)
+}
+
+// restorePlain is Restore for a row with no seed to place: the warm cache,
+// then the staging fallback, then the host's own replica, and fresh only
+// when there is none of the three.
+func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool, error) {
 	host, dbPath := rt.Host, b.pathsFor(rt).dbPath
 	// A failed seed whose processes were not proven gone left its database
 	// and an obligation (Task 8): it is answered before the database can
-	// count as a warm cache.
+	// count as a warm cache, and before the marker check below can purge it.
 	if err := b.settleSeedObligation(ctx, rt, dbPath); err != nil {
+		return false, err
+	}
+	if err := reconcileSeedMarker(rt, dbPath); err != nil {
 		return false, err
 	}
 	if _, err := os.Stat(dbPath); err == nil {
@@ -3293,7 +3334,9 @@ func MoveReceiptsKey(host string) string { return "move-receipts/" + host + ".js
 // absence is what got us here); a residence move's cut uses the full form:
 // the activator's warm-cache trust is exactly right for crashes and exactly
 // wrong after a cut, where a stale local file would resurrect a moved-away
-// instance's history.
+// instance's history. The full form removes the database's <db>.seed
+// marker too (final review carry item): a marker that outlived its
+// database would name a seed for whatever database is put there later.
 func PurgeLocalDBArtifacts(dbPath string, full bool) {
 	for _, p := range []string{dbPath + "-wal", dbPath + "-shm"} {
 		_ = os.Remove(p)
@@ -3302,6 +3345,7 @@ func PurgeLocalDBArtifacts(dbPath string, full bool) {
 	_ = os.RemoveAll(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
 	if full {
 		_ = os.Remove(dbPath)
+		_ = os.Remove(dbPath + SeedMarkerSuffix)
 	}
 }
 

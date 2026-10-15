@@ -774,7 +774,7 @@ func (a *systemApplier) notePrev(ctx context.Context, replace bool, version stri
 	steps := func() error {
 		ran = true
 		if replace {
-			if err := a.floorStep(errors.Join(removeDurable(prevAllowedPath(a.optDir)), removeDurable(prevVersionPath(a.optDir)))); err != nil {
+			if err := a.floorStep(errors.Join(removeDurable(prevAllowedPath(a.optDir)), removeDurable(seedsPrevAllowedPath(a.optDir)), removeDurable(prevVersionPath(a.optDir)))); err != nil {
 				return err
 			}
 			if copyErr = copyFileDurable(systemBinaryPath(a.optDir), systemPrevPath(a.optDir), 0o755); copyErr != nil {
@@ -786,7 +786,7 @@ func (a *systemApplier) notePrev(ctx context.Context, replace bool, version stri
 				}
 			}
 		}
-		return a.floorStep(judgePrevWith(a.optDir, a.dataDir, a.freezeHolds, func() string { return a.prevBuild(ctx) }))
+		return a.floorStep(errors.Join(judgePrevWith(a.optDir, a.dataDir, a.freezeHolds, func() string { return a.prevBuild(ctx) }), judgeSeedsPrev(a.optDir, a.dataDir)))
 	}
 	err := withPrevLock(a.optDir, steps)
 	if !ran {
@@ -805,10 +805,11 @@ func (a *systemApplier) notePrev(ctx context.Context, replace bool, version stri
 
 // floorArmed reports whether a moves protocol floor is armed on this box:
 // a local floor file that reads, or one that is there and cannot be read
-// (armed, value unknown).
+// (armed, value unknown). An armed seeds floor (seedsfloor.go) counts too,
+// since the floor's steps write and judge both.
 func (a *systemApplier) floorArmed() bool {
 	f, err := readLocalFloor(a.dataDir)
-	return err != nil || f != nil
+	return err != nil || f != nil || seedsFloorArmed(a.dataDir)
 }
 
 // floorStep is the dormancy rule for the floor's own steps (moves Task 13,
@@ -831,7 +832,11 @@ func (a *systemApplier) floorStep(err error) error {
 // enforce less than the floor. Anything else (the store not answering, no
 // object, an unusable one) keeps what is on disk and is one log line, so a
 // deployment that never published a floor updates exactly as main does.
+// The seeds floor is armed first, by the same rule (armSeedsFloor).
 func (a *systemApplier) armFloor(ctx context.Context) error {
+	if err := a.armSeedsFloor(ctx); err != nil {
+		return err
+	}
 	f, err := syncLocalFloor(ctx, a.store, a.dataDir)
 	if err == nil {
 		return nil
@@ -862,6 +867,9 @@ func (a *systemApplier) armFloor(ctx context.Context) error {
 //
 // With no floor armed it reads neither the registry nor any version and
 // allows, with one log line: main's behaviour.
+//
+// The seeds floor (seedsActivationRefusal) is checked first, on every one
+// of these paths and the same way as the floor half; it has no hold half.
 //
 // This is the EARLY check, made before anything is staged so a refused
 // build is never copied in or run. It can go stale by the time the build is
@@ -942,6 +950,9 @@ func (a *systemApplier) activationGuard(target, running string, fn func() error)
 	locked := false
 	err := withFloorLock(a.dataDir, true, func(*movesDir) error {
 		locked = true
+		if err := seedsActivationRefusal(target, a.dataDir); err != nil {
+			return err
+		}
 		floor, err := readLocalFloor(a.dataDir)
 		if err != nil {
 			return refuse("moves protocol floor: the floor on this box cannot be read: %v", err)
@@ -1010,6 +1021,9 @@ func holdRefusal(version, running string, held []registry.Route) error {
 // guards nothing by itself; the step it precedes runs under
 // activationGuard.
 func (a *systemApplier) activationRule(version string, running func() string) error {
+	if err := seedsActivationRefusal(version, a.dataDir); err != nil {
+		return err
+	}
 	floor, err := readLocalFloor(a.dataDir)
 	if err != nil {
 		return refuse("moves protocol floor: the floor on this box cannot be read: %v", err)
@@ -1041,6 +1055,9 @@ func (a *systemApplier) activationRule(version string, running func() string) er
 // the gated build is already the one on disk, so only the floor can refuse
 // it. Unarmed: allowed.
 func (a *systemApplier) floorAllowsForward(version string) error {
+	if err := seedsActivationRefusal(version, a.dataDir); err != nil {
+		return err
+	}
 	floor, err := readLocalFloor(a.dataDir)
 	if err != nil {
 		return fmt.Errorf("moves protocol floor: the floor on this box cannot be read: %v", err)

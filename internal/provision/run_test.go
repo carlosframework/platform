@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 func runTestRecord(t *testing.T, s release.Store) Record {
@@ -122,18 +123,35 @@ func TestRunAdmitRefusesAMoveAndAnUncommittedImport(t *testing.T) {
 	if _, err := setRun(t, s, rec, RunAdmit(RunAdmission{ID: "run_a", Deadline: at})); !errors.Is(err, ErrRunMoving) {
 		t.Fatalf("admit while moving: %v, want ErrRunMoving", err)
 	}
+	// An import walks its path by the seed transitions; admission is tried
+	// at each state on the way.
 	s2 := release.NewDirStore(t.TempDir())
-	imp := runTestRecord(t, s2)
-	for state, refused := range map[string]bool{"swapped": true, "placed": true, "committed": false} {
-		if _, err := updateRecord(context.Background(), s2, imp.Account, imp.App, imp.Host, func(r *Record) error {
-			r.Seed, r.ActiveRun = &SeedSource{Kind: SeedKindImport, State: state}, nil
-			return nil
-		}); err != nil {
-			t.Fatal(err)
+	seedID, err := seeds.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	imp := Record{Schema: 1, Host: "a.go.example.com", Slug: "s", App: "app", Account: "bab", Region: "ie", Channel: "stable", CreatedAt: time.Now().UTC(),
+		Seed: &SeedSource{ID: seedID, Kind: seeds.KindImport, State: seeds.StateAwaitingUpload}}
+	if err := CreateRecord(context.Background(), s2, imp); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		mut     func(*Record) error
+		state   string
+		refused bool
+	}{
+		{SeedUploaded(seedID), seeds.StateUploaded, true},
+		{SeedStopped(seedID), seeds.StateReady, true},
+		{SeedSwapped(seedID), seeds.StateSwapped, true},
+		{SeedPlace(seedID), seeds.StatePlaced, true},
+		{SeedCommit(seedID), seeds.StateCommitted, false},
+	} {
+		if _, err := SetRecordSeed(context.Background(), s2, imp.Account, imp.App, imp.Host, step.mut); err != nil {
+			t.Fatalf("to %s: %v", step.state, err)
 		}
-		_, err := setRun(t, s2, imp, RunAdmit(RunAdmission{ID: "run_" + state, Deadline: at}))
-		if refused != errors.Is(err, ErrRunImport) {
-			t.Errorf("import %s: err %v, refused want %v (codex R2-2)", state, err, refused)
+		_, err := setRun(t, s2, imp, RunAdmit(RunAdmission{ID: "run_" + step.state, Deadline: at}))
+		if step.refused != errors.Is(err, ErrRunImport) {
+			t.Errorf("import %s: err %v, refused want %v (codex R2-2)", step.state, err, step.refused)
 		}
 	}
 }

@@ -106,6 +106,8 @@ var claimUnsupported = map[string]string{
 		"no operation gates both, so every transfer is refused",
 	claimMoveResolveUnavailableMsg: "the operator's door out of a stuck move (CARLOS_MOVES_PHASE1) has only its gate until " +
 		"the Moves resolution body lands; it answers this sentence and writes nothing",
+	seedClaimConsoleRefusal().Msg: "seeded instances need nested boxes, and the claim-armed path waits for #250 (seeded-instances spec §3.4); " +
+		"every import door refuses before it reads the record, and the legacy route assignment before it reads anything",
 }
 
 // claimLifecycleRoot is the classifier's NonApp reason for a lifecycle CAS

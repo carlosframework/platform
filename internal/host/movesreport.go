@@ -152,6 +152,9 @@ func (w *movesWorker) targetReportPass(ctx context.Context, s release.Store, rec
 		if w.lost[rec.Host] {
 			continue // the lost-box gate (movespass.go lostHere)
 		}
+		if m.State == provision.MovePreparing && rec.Seed.MoveBlock() != "" {
+			continue // movesPass's seed rule (spec §5.8), which logged it
+		}
 		if err := w.targetReport(ctx, s, rec, fleet); err != nil {
 			w.logTrouble(rec.Host+" (target)", err)
 			continue

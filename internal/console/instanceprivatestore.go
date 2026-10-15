@@ -20,6 +20,7 @@ package console
 
 import (
 	"context"
+	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"log"
@@ -174,10 +175,203 @@ func (s *Server) instanceStoreNames(acct *Account, app, env string, derived bool
 // create door's own deadline, and a walk that inherited a fifteen-second
 // budget would abandon a bucket it had already paid for.
 func (s *Server) instanceStoreProvision(ctx context.Context, w http.ResponseWriter, acct *Account, app, env, actor string) (*objstore.Record, bool) {
+	out, ok, _ := s.instanceStoreProvisionFor(ctx, w, acct, app, env, actor, "")
+	return out, ok
+}
+
+// errSeedStoreTaken is instanceStoreProvisionFor's one refusal it does not
+// answer itself: the environment already has a store that holds estate and
+// was not made by this seed (seeded-instances spec §4 Storage). The seed
+// door speaks that refusal, naming the store it got back.
+var errSeedStoreTaken = errors.New("console: the environment's store is not this seed's")
+
+// instanceStoreProvisionFor is instanceStoreProvision for a seeded create
+// when seedID is set. With seedID "" it is instanceStoreProvision exactly,
+// and its error is always nil.
+//
+// With a seed, the store must be new and empty, or this seed's own from an
+// earlier attempt. That is re-checked under the store lock, on the record
+// read there, before anything is declared or granted: a check made before
+// the lock (the seed door's own) can be overtaken by a concurrent `carlos
+// store create --environment`, and GrantIn would then reuse that grant.
+// On that refusal it answers nothing on w and returns the record it found,
+// false and errSeedStoreTaken. The environment must also be one no other
+// instance names (final review F6): errSeedStoreTaken again, or
+// errSeedEnvironmentUnread when that cannot be read, also unanswered.
+// Every other refusal is answered on w and returns a nil error, as
+// instanceStoreProvision's do.
+//
+// A seed's declaration carries its id (objstore.Declared.Seed). A record
+// that is declared and holds no estate is declared again for this seed.
+// When the grant then fails before writing its block, the declaration is
+// rolled back under the lock: deleted if this call created the record,
+// else restored to its previous bytes.
+func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseWriter, acct *Account, app, env, actor, seedID string) (*objstore.Record, bool, error) {
+	pub, ok := s.instanceStorePreflight(ctx, w, acct, app)
+	if !ok {
+		return nil, false, nil
+	}
+	effectStore, effectProvisioner := claimStoreAdapters(ctx, s.cfg.Releases, s.cfg.StoreProvisioner)
+	// The same lock handleAPIStoreProvision takes, keyed the same way, so a
+	// signup creating an instance and a member running `carlos store create
+	// --environment` against the same name serialise against each other.
+	defer s.storeWalks.lock(acct.Sqid, app, env)()
+	// The walk's deadline starts AFTER the lock, for the reason that door
+	// states: a request that queued behind a full-length walk would
+	// otherwise reach the backend holding a spent context.
+	walkCtx, cancel := context.WithTimeout(ctx, storeGrantTimeout)
+	defer cancel()
+	// Re-read under the lock: a queued request may have waited while an
+	// operator declined the account.
+	e, ok := s.storeProvisionApproval(walkCtx, w, acct)
+	if !ok {
+		return nil, false, nil
+	}
+	// The declaration the walk requires. GrantIn refuses a store nobody
+	// declared (ErrNotDeclared) because the env prefix is the member's
+	// choice and a store with nowhere to be delivered is not one to invent
+	// — under this policy the APP made that choice, once, on the manifest,
+	// so the declaration is written here rather than demanded of a caller
+	// who has no verb to write it with.
+	prefix, ok := s.storeInheritedPrefix(walkCtx, w, acct, app)
+	if !ok {
+		return nil, false, nil
+	}
+	rec, etag, err := objstore.GetIn(walkCtx, effectStore, acct.Sqid, app, env)
+	if err != nil {
+		log.Printf("console: instance store read %s/%s/%s: %v", acct.Sqid, app, env, err)
+		jsonError(w, http.StatusBadGateway, "could not read this instance's store record — try again")
+		return nil, false, nil
+	}
+	if seedID != "" && !seedOwnsStore(rec, seedID) {
+		return rec, false, errSeedStoreTaken
+	}
+	// A seed's environment must also be unused (final review F6), checked
+	// here under the lock an environment binding takes (seedenvbind.go): a
+	// binding either landed before this read, or finds the store marked
+	// and takes it from the seed.
+	if seedID != "" {
+		user, err := s.seedEnvironmentUser(walkCtx, acct.Sqid, app, env, seedID)
+		if err != nil {
+			log.Printf("console: instance store %s/%s/%s: seed %s: who names the environment: %v", acct.Sqid, app, env, seedID, err)
+			return nil, false, errSeedEnvironmentUnread
+		}
+		if user != "" {
+			log.Printf("console: instance store %s/%s/%s: seed %s: instance %s already names the environment", acct.Sqid, app, env, seedID, user)
+			return rec, false, errSeedStoreTaken
+		}
+	}
+	existed := rec != nil
+	if rec == nil {
+		rec = &objstore.Record{}
+	}
+	// Only when absent. A re-run over an existing declaration must not
+	// re-stamp its author and timestamp, and must not move a prefix the app
+	// is already reading — that is the one rewrite handleAPIStoreCreate
+	// refuses with a 409, and this path has no member to show it to.
+	//
+	// A seed is the exception: a declared-only record holds no estate, and
+	// one not marked with this seed is declared again, for this seed, so
+	// the store this seed makes is marked as its own. That replaces the
+	// other writer's EnvPrefix, By and At: a member's chosen --env-prefix
+	// on a store with no estate yet is lost, and the app's inherited prefix
+	// is delivered instead.
+	redeclare := rec.Declared == nil
+	if seedID != "" && rec.Declared != nil && rec.Grant == nil && rec.Provisioned == nil && rec.Declared.Seed != seedID {
+		redeclare = true
+	}
+	// What a seed's failed grant rolls back to (below): the record's exact
+	// bytes before this call declared it, or nil when there was no record.
+	var prevRaw []byte
+	if seedID != "" && redeclare && existed {
+		raw, rawTag, err := effectStore.Get(walkCtx, objstore.KeyIn(acct.Sqid, app, env))
+		if err != nil {
+			log.Printf("console: instance store read %s/%s/%s: %v", acct.Sqid, app, env, err)
+			jsonError(w, http.StatusBadGateway, "could not read this instance's store record — try again")
+			return nil, false, nil
+		}
+		if rawTag != etag {
+			jsonError(w, http.StatusConflict,
+				"this instance's store record changed while it was being created — try again")
+			return nil, false, nil
+		}
+		prevRaw = raw
+	}
+	declaredTag := ""
+	if redeclare {
+		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: actor, Seed: seedID}
+		if declaredTag, err = objstore.PutIn(walkCtx, effectStore, acct.Sqid, app, env, rec, etag); err != nil {
+			if errors.Is(err, release.ErrCASConflict) {
+				jsonError(w, http.StatusConflict,
+					"this instance's store record changed while it was being created — try again")
+				return nil, false, nil
+			}
+			log.Printf("console: instance store declare %s/%s/%s: %v", acct.Sqid, app, env, err)
+			jsonError(w, http.StatusBadGateway, "could not declare this instance's store — nothing was created; try again")
+			return nil, false, nil
+		}
+	}
+	out, err := objstore.GrantInFor(walkCtx, effectStore, effectProvisioner, s.cfg.StoreDeployment,
+		pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", seedID, time.Now())
+	if err != nil && seedID != "" && redeclare {
+		// A seed's declaration must not outlive a grant that wrote nothing:
+		// another path could grant that record later and keep the mark, and
+		// the seed's own finish would then tear down a store it never made
+		// (spec §4 Storage). Still under the lock, the record goes back to
+		// what it was, conditionally on declaredTag. A grant that did write
+		// its block has moved the record past declaredTag, and that estate
+		// is this seed's to finish.
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
+		rerr := objstore.RevertIn(rbCtx, effectStore, acct.Sqid, app, env, prevRaw, declaredTag)
+		rbCancel()
+		if errors.Is(rerr, release.ErrCASConflict) {
+			log.Printf("console: instance store %s/%s/%s: seed %s declaration not rolled back: the record was written since (its grant block or another writer), left as it is", acct.Sqid, app, env, seedID)
+		} else if rerr != nil {
+			log.Printf("console: instance store %s/%s/%s: roll back seed %s declaration: %v", acct.Sqid, app, env, seedID, rerr)
+		}
+	}
+	if err == nil && seedID != "" && (out.Declared == nil || out.Declared.Seed != seedID) {
+		// The declare door takes no store lock, so a `carlos store create
+		// --environment` between this declaration and the grant can rewrite
+		// it without the mark. The store is still new, but this seed's
+		// abort can no longer tear it down: said in the log, for an operator.
+		log.Printf("console: instance store %s/%s/%s: granted for seed %s but its declaration no longer names the seed", acct.Sqid, app, env, seedID)
+	}
+	if errors.Is(err, objstore.ErrStoreNameTaken) {
+		log.Printf("console: instance store provision %s/%s/%s: %v", acct.Sqid, app, env, err)
+		jsonError(w, http.StatusConflict,
+			"another store already uses this instance's storage names (app and environment names are joined with \"-\"), so the instance was not created. use a different host name")
+		return nil, false, nil
+	}
+	if err != nil {
+		// Logged, not returned: a walk error carries bucket names, IAM ARNs
+		// and request ids. The sentence the caller gets is the one they can
+		// act on, and it is honest about what is now true — the declaration
+		// may stand, the instance does not, and a retry of the SAME host
+		// resumes this exact store because its name came from the host.
+		log.Printf("console: instance store provision %s/%s/%s: %v", acct.Sqid, app, env, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not provision this instance's storage, so the instance was not created — run the same command again to resume it")
+		return nil, false, nil
+	}
+	// Audited from here as well as from the store doors, because this is the
+	// one path where a bucket is minted by a caller that is not a person:
+	// an account reading its own rows has to be able to see that its signup
+	// path spent money, and by whom it was authorised.
+	s.audit(acct, app, actor, "store-provision",
+		"provisioned "+storeBucketName(out)+" for instance environment "+env+" (instance create)")
+	return out, true, nil
+}
+
+// instanceStorePreflight is the store plane's gates that write nothing and
+// take no lock: a temporary app, no backend, no standing approval, no
+// sealing key. It answers w itself on a refusal. instanceStoreProvisionFor
+// runs it first; a seed door runs it before reserving its record, so these
+// refusals never leave an aborted record behind.
+func (s *Server) instanceStorePreflight(ctx context.Context, w http.ResponseWriter, acct *Account, app string) (*ecdh.PublicKey, bool) {
 	if s.refuseTemporary(w, acct, app, "give it object storage") {
 		return nil, false
 	}
-	effectStore, effectProvisioner := claimStoreAdapters(ctx, s.cfg.Releases, s.cfg.StoreProvisioner)
 	if s.cfg.StoreProvisioner == nil {
 		// The manifest carries a policy this deployment cannot honour. The
 		// enable door refuses to write one in this state (§5), so reaching
@@ -192,87 +386,17 @@ func (s *Server) instanceStoreProvision(ctx context.Context, w http.ResponseWrit
 	if _, ok := s.storeProvisionApproval(preCtx, w, acct); !ok {
 		return nil, false
 	}
-	pub, ok := s.storeSealKey(w)
-	if !ok {
-		return nil, false
+	return s.storeSealKey(w)
+}
+
+// seedOwnsStore reports whether a seeded create may use rec (spec §4
+// Storage): there is no store, the record holds no estate yet, or the
+// estate was made by this very seed.
+func seedOwnsStore(rec *objstore.Record, seedID string) bool {
+	if rec == nil || (rec.Grant == nil && rec.Provisioned == nil) {
+		return true
 	}
-	// The same lock handleAPIStoreProvision takes, keyed the same way, so a
-	// signup creating an instance and a member running `carlos store create
-	// --environment` against the same name serialise against each other.
-	defer s.storeWalks.lock(acct.Sqid, app, env)()
-	// The walk's deadline starts AFTER the lock, for the reason that door
-	// states: a request that queued behind a full-length walk would
-	// otherwise reach the backend holding a spent context.
-	walkCtx, cancel := context.WithTimeout(ctx, storeGrantTimeout)
-	defer cancel()
-	// Re-read under the lock: a queued request may have waited while an
-	// operator declined the account.
-	e, ok := s.storeProvisionApproval(walkCtx, w, acct)
-	if !ok {
-		return nil, false
-	}
-	// The declaration the walk requires. GrantIn refuses a store nobody
-	// declared (ErrNotDeclared) because the env prefix is the member's
-	// choice and a store with nowhere to be delivered is not one to invent
-	// — under this policy the APP made that choice, once, on the manifest,
-	// so the declaration is written here rather than demanded of a caller
-	// who has no verb to write it with.
-	prefix, ok := s.storeInheritedPrefix(walkCtx, w, acct, app)
-	if !ok {
-		return nil, false
-	}
-	rec, etag, err := objstore.GetIn(walkCtx, effectStore, acct.Sqid, app, env)
-	if err != nil {
-		log.Printf("console: instance store read %s/%s/%s: %v", acct.Sqid, app, env, err)
-		jsonError(w, http.StatusBadGateway, "could not read this instance's store record — try again")
-		return nil, false
-	}
-	if rec == nil {
-		rec = &objstore.Record{}
-	}
-	// Only when absent. A re-run over an existing declaration must not
-	// re-stamp its author and timestamp, and must not move a prefix the app
-	// is already reading — that is the one rewrite handleAPIStoreCreate
-	// refuses with a 409, and this path has no member to show it to.
-	if rec.Declared == nil {
-		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: actor}
-		if _, err := objstore.PutIn(walkCtx, effectStore, acct.Sqid, app, env, rec, etag); err != nil {
-			if errors.Is(err, release.ErrCASConflict) {
-				jsonError(w, http.StatusConflict,
-					"this instance's store record changed while it was being created — try again")
-				return nil, false
-			}
-			log.Printf("console: instance store declare %s/%s/%s: %v", acct.Sqid, app, env, err)
-			jsonError(w, http.StatusBadGateway, "could not declare this instance's store — nothing was created; try again")
-			return nil, false
-		}
-	}
-	out, err := objstore.GrantIn(walkCtx, effectStore, effectProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
-	if errors.Is(err, objstore.ErrStoreNameTaken) {
-		log.Printf("console: instance store provision %s/%s/%s: %v", acct.Sqid, app, env, err)
-		jsonError(w, http.StatusConflict,
-			"another store already uses this instance's storage names (app and environment names are joined with \"-\"), so the instance was not created. use a different host name")
-		return nil, false
-	}
-	if err != nil {
-		// Logged, not returned: a walk error carries bucket names, IAM ARNs
-		// and request ids. The sentence the caller gets is the one they can
-		// act on, and it is honest about what is now true — the declaration
-		// may stand, the instance does not, and a retry of the SAME host
-		// resumes this exact store because its name came from the host.
-		log.Printf("console: instance store provision %s/%s/%s: %v", acct.Sqid, app, env, err)
-		jsonError(w, http.StatusBadGateway,
-			"could not provision this instance's storage, so the instance was not created — run the same command again to resume it")
-		return nil, false
-	}
-	// Audited from here as well as from the store doors, because this is the
-	// one path where a bucket is minted by a caller that is not a person:
-	// an account reading its own rows has to be able to see that its signup
-	// path spent money, and by whom it was authorised.
-	s.audit(acct, app, actor, "store-provision",
-		"provisioned "+storeBucketName(out)+" for instance environment "+env+" (instance create)")
-	return out, true
+	return rec.Declared != nil && rec.Declared.Seed == seedID
 }
 
 // storeInheritedPrefix reads the app's own store for the variable-name

@@ -560,9 +560,14 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 			release.NewRootProofGate(release.ProofPolicyPath, dataDir), stageMarkerRequester(dataDir))
 		if svc != nil {
 			// S1 asks the instance itself, woken through the activator.
+			// An uncommitted import's row (a gate set, or closed by its
+			// rollback) is never woken for S1: only its own verify requests
+			// reach it (seeded-instances spec §5.4), and it moves only once
+			// committed (§5.8). ServeScheduled does not read the gate, so
+			// this does, for every round that probes, preparing or ready.
 			cfg.ReadyProbe = func(ctx context.Context, host, path string) moves.Check {
 				rt, err := reg.Get(host)
-				if err != nil || rt == nil {
+				if err != nil || rt == nil || rt.ImportGate != "" {
 					return moves.Check{Reason: s1NoAnswer(host)}
 				}
 				return probeInstance(ctx, svc.ServeScheduled, *rt, path)
@@ -966,6 +971,20 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		// re-review 1, I1).
 		if cfg.Enabled {
 			w.retireMoves(rec)
+		}
+		// A seed moves only once placed, an import only once committed
+		// (seeded-instances spec §5.8): a record that slipped past an old
+		// console is refused here, before the first copy, in every round
+		// (legacy, Phase 1 source, participant). targetReportPass holds
+		// the same rule for the target. Only the move's source and target
+		// say so: every box lists every record.
+		if rec.Move != nil && rec.Move.State == provision.MovePreparing {
+			if b := rec.Seed.MoveBlock(); b != "" {
+				if rec.Region == cfg.Region || rec.Move.To == cfg.Region {
+					w.notice(rec.Host+"#seed", "moves: %s: %s", rec.Host, provision.SeedMoveSentence(b))
+				}
+				continue
+			}
 		}
 		if rec.Move != nil && !rec.Move.Legacy() {
 			// A Phase 1 record. With the switch off it is never touched

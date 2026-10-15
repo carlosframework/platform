@@ -43,6 +43,10 @@ type CensusReport struct {
 	CapturedAt        time.Time            `json:"captured_at"`
 	Complete          bool                 `json:"complete"`
 	Installations     []CensusInstallation `json:"installations"`
+	// Seeds is the box's own seed state (backfill_seeds.go). Signed with
+	// the rest of the report. Nil is a box that did not say, which
+	// activation reads as unknown and refuses.
+	Seeds *CensusSeeds `json:"seeds,omitempty"`
 }
 type Census struct {
 	Records []Record

@@ -1056,6 +1056,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		// kind/environment's — one flat body, no nesting for the caller to
 		// discover.
 		replicaFields
+		// The seed doors (seeded-instances spec §4, §5.1): a create that
+		// starts from a sibling's replica or an uploaded snapshot. Both run
+		// every check below, then leave this handler (apiinstanceseed.go,
+		// apiinstanceimport.go).
+		From   *seedFromReq   `json:"from,omitempty"`
+		Import *seedImportReq `json:"import,omitempty"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -1063,6 +1069,17 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	message, ok := checkedActivityMessage(w, req.Message)
 	if !ok {
 		return
+	}
+	seeded := req.From != nil || req.Import != nil
+	if seeded {
+		if ref := seedOneDoorRefusal(req.From != nil, req.Import != nil); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		if ref := seedCommonRefusal(strings.TrimSpace(req.Kind), req.Addrs, strings.TrimSpace(req.Role), req.Replicas); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
 	}
 	host := strings.TrimSpace(req.Host)
 	// Path-traversal defence stated as such (spec §11): this host becomes a
@@ -1453,6 +1470,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// Stamped BEFORE ValidateShape so the shape rail sees the same
 	// environment the box will, and before the ceiling and the walk below so
 	// neither can be asked about a record that was never legal.
+	//
+	// A seeded instance takes no explicit environment under the policy: its
+	// store must be new and empty, and a named one may be shared (spec §4).
+	if seeded && m.PrivateStorage && strings.TrimSpace(req.Environment) != "" {
+		s.refuseSeededEnvironment(w)
+		return
+	}
 	if m.PrivateStorage {
 		env, derived := rec.Environment, false
 		if env == "" {
@@ -1527,11 +1551,28 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	// Every ordinary check has passed: a seed door takes over from here, and
+	// writes its own record (apiinstanceseed.go).
+	if req.From != nil {
+		s.createFrom(w, r, seedCreate{acct: acct, app: app, principal: principal, message: message, m: m,
+			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel}, *req.From)
+		return
+	}
+	if req.Import != nil {
+		s.createImport(w, r, seedCreate{acct: acct, app: app, principal: principal, message: message, m: m,
+			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel}, *req.Import)
+		return
+	}
 	// A fresh budget for the write and its rollback: validation and the
 	// rail's listings may have spent most of the original one.
 	cancel()
 	ctx, cancel = context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// An environment named without a store walk of its own takes the store
+	// from a seed that made it (final review F3, seedenvbind.go).
+	if !m.PrivateStorage && !s.bindEnvironmentCreate(ctx, w, rec) {
+		return
+	}
 	var claimRequest *claimCreateRequest
 	createContext := r.Context()
 	if s.cfg.HostClaim {
@@ -2044,6 +2085,13 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 				"in place; delete "+host+" and create it again with the shape you want")
 		return
 	}
+	// A new environment binding is serialised with a seed's store teardown,
+	// and takes the store from the seed (final review F3, seedenvbind.go).
+	unlockEnv, ok := s.lockEnvironmentUpdate(ctx, w, stored, *rec)
+	if !ok {
+		return
+	}
+	defer unlockEnv()
 	// provision.UpdateRecord marshals the whole record through the canonical
 	// writer: nothing here hand-builds an object body, so upstream ORDER —
 	// which the reconcile pass's shapeMismatch compares verbatim against the
@@ -2145,6 +2193,17 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// With CARLOS_MOVES_PHASE1 on, a host being moved is not deleted
 	// (M-C19, apiinstancemove.go); with it off this is main's door.
 	if s.refuseDeleteDuringMove(ctx, w, acct.Sqid, app, host) {
+		return
+	}
+	if answered, finished := s.refuseImportDelete(w, r, acct, app, host); answered {
+		if finished {
+			s.auditActivity(acct, app, principal, Activity{
+				Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
+				Detail: "deleted instance " + host + " (cli)",
+			})
+			s.bumpSerial(ctx)
+			writeJSON(w, http.StatusOK, map[string]any{"result": "deleted"})
+		}
 		return
 	}
 	if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, ""); err != nil {

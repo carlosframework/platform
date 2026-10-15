@@ -325,6 +325,20 @@ func newLayoutPass(reg *registry.Registry, svc *activator.Service, dd string, ne
 	if svc != nil {
 		p.Fence = svc
 	}
+	// The pass fences from the box's generation source, the one the import
+	// rollback's journal stores its generation from (fenceGenerations), so
+	// a rollback resumed after a restart never meets this pass's fence
+	// under its own number. A source that fails falls back to the pass's
+	// own default, the wall clock.
+	if reg != nil {
+		next := fenceGenerations(reg)
+		p.Generation = func() uint64 {
+			if g, err := next(); err == nil {
+				return g
+			}
+			return uint64(time.Now().UnixNano())
+		}
+	}
 	// The default's readiness is this same gate (defaultLayoutIntent).
 	if nestedOK != nil {
 		layoutDefaultGate.Store(&nestedOK)

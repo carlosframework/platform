@@ -118,6 +118,7 @@ type remoteResponse struct {
 	Timers     []Timer
 	Number     int
 	Times      map[string]int64
+	Hosts      []string
 }
 
 func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback func(remoteResponse) error) (out remoteResponse, err error) {
@@ -186,6 +187,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		out.Number64, out.Text, err = r.AccountBySqid(q.Sqid)
 	case "Accounts":
 		out.Accounts, err = r.Accounts()
+	case "ImportJournalHosts":
+		out.Hosts, err = r.ImportJournalHosts()
 	case "List":
 		out.Routes, err = r.List()
 	case "Get":

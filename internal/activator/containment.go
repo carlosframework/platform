@@ -53,6 +53,24 @@ func (e legacyStartUncertain) Unwrap() error { return e.err }
 // markLegacyStartUncertain wraps err as legacyStartUncertain.
 func markLegacyStartUncertain(err error) error { return legacyStartUncertain{err: err} }
 
+// launchRefused marks a start that its pre-exec gate refused
+// (runExecGate): the caller's exec gate, the wake's pending record or the
+// recheck after it answered no, immediately before the exec or before root
+// was asked. Nothing of that launch ran, so a failed wake whose start comes
+// back marked is known not started, not uncertain (seeded pre-land review,
+// P2). Like startUncertain it changes neither the text nor errors.Is.
+type launchRefused struct{ err error }
+
+func (e launchRefused) Error() string { return e.err.Error() }
+func (e launchRefused) Unwrap() error { return e.err }
+
+// launchNotStarted reports whether err is a start its pre-exec gate
+// refused (launchRefused), and nothing marks it as one that may have run.
+func launchNotStarted(err error) bool {
+	var r launchRefused
+	return errors.As(err, &r) && !legacyStartMayRun(err) && !startMayHaveRun(nil, err)
+}
+
 // legacyStartMayRun reports whether err is a legacy run unit's start whose
 // queued job may still run (legacyStartUncertain).
 func legacyStartMayRun(err error) bool {

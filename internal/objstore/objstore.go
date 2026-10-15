@@ -30,6 +30,10 @@ type Declared struct {
 	EnvPrefix string    `json:"env_prefix"`
 	At        time.Time `json:"at"`
 	By        string    `json:"by"`
+	// Seed is the seed id that created this store (seeded-instances spec §4
+	// Storage, codex R5-1, R6-1): only a retry of that seed may use it, and
+	// only that seed's abort may tear it down. Empty for every other store.
+	Seed string `json:"seed,omitempty"`
 }
 
 // Grant sources (#381). Source records WHY a grant exists, mirroring
@@ -314,6 +318,30 @@ func PutIn(ctx context.Context, s release.Store, acct, app, env string, rec *Rec
 		return claimResult1
 	})
 	return
+}
+
+// RevertIn puts one store record back the way it was before a write the
+// caller made, which left the record at etag: prev's exact bytes, or no
+// record at all when prev is nil. Both are conditional on etag: a record
+// written since, by a grant or by another writer (the declare door takes
+// no store lock), is not the caller's to undo, and RevertIn leaves it and
+// answers release.ErrCASConflict. A record already gone counts as deleted.
+func RevertIn(ctx context.Context, s release.Store, acct, app, env string, prev []byte, etag string) error {
+	return release.WithAppMutation(ctx, s, acct, app, "objstore.RevertIn", func(claimContext context.Context) error {
+		return claimRawRevertIn(claimContext, s, acct, app, env, prev, etag)
+	})
+}
+
+func claimRawRevertIn(ctx context.Context, s release.Store, acct, app, env string, prev []byte, etag string) error {
+	if env != "" && !appconfig.ValidEnvironmentName(env) {
+		return fmt.Errorf("objstore: invalid environment %q", env)
+	}
+	key := KeyIn(acct, app, env)
+	if prev == nil {
+		return release.DeleteIfMatch(ctx, s, key, etag)
+	}
+	_, err := s.Put(ctx, key, prev, etag)
+	return err
 }
 
 // ErrStoreInventory means a store listing or body cannot establish its estate.

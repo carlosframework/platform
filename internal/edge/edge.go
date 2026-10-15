@@ -1603,6 +1603,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.unknownHost(w, r)
 		return
 	}
+	// The import gate (importgate.go): after the door's scope, before the
+	// meter, the password gate, the cache and the activator.
+	if !e.importGateAdmit(w, r, host, up.route) {
+		return
+	}
 
 	// Observe every route this box serves except the platform's own status
 	// host (not billable, and not a member's app) — wrapping w here, once,
@@ -1729,8 +1734,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// instead of being answered from cache, which is the invariant this cache
 	// exists to hold: the status host caches for itself; its responses never
 	// enter the shared response cache.
+	//
+	// A gated row's verify request is exempt in both directions too: it must
+	// reach the import rather than a response cached for the legacy route,
+	// and the import's answer must not outlive a rollback.
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-		up.route.Kind != "status"
+		up.route.Kind != "status" && up.route.ImportGate == ""
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}

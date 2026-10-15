@@ -50,6 +50,15 @@ func (f flakyStore) Get(ctx context.Context, key string) ([]byte, string, error)
 	return f.Store.Get(ctx, key)
 }
 
+// DeleteIfMatch forwards the conditional delete the wrapped DirStore has,
+// as production's S3 and directory stores do: the embedded interface does
+// not promote it, and the console's instance delete is conditional on the
+// etag its import check read (final review F7), with no unconditional
+// fallback.
+func (f flakyStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	return release.DeleteIfMatch(ctx, f.Store, key, etag)
+}
+
 // regionE2EConsole starts the console with titogo claimed in appRegion. An
 // empty appRegion is a home app, the way CreateAppIn records one: stored "".
 func regionE2EConsole(t *testing.T, appRegion string) *regionE2E {

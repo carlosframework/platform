@@ -487,7 +487,7 @@ func TestPlaceStampsRoutesAndInstances(t *testing.T) {
 }
 
 // vanishOnGetStore wraps a release.Store and deletes ONE key out from under
-// itself the first time that key is Get — a stand-in for I4's race: an
+// itself the first time that key is Get after skip Gets — a stand-in for I4's race: an
 // instance record retired (DeleteRecord) in the gap between handleAPIPlace's
 // List of a prefix and its per-key SetRecordRegion write reaching that same
 // key. Every other key, and every other method, is the embedded Store's real
@@ -495,11 +495,14 @@ func TestPlaceStampsRoutesAndInstances(t *testing.T) {
 type vanishOnGetStore struct {
 	release.Store
 	vanish  string
+	skip    int // Gets of vanish to let through first
 	deleted bool
 }
 
 func (v *vanishOnGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
-	if key == v.vanish && !v.deleted {
+	if key == v.vanish && !v.deleted && v.skip > 0 {
+		v.skip--
+	} else if key == v.vanish && !v.deleted {
 		v.deleted = true
 		if err := v.Store.Delete(ctx, key); err != nil {
 			return nil, "", err
@@ -546,7 +549,8 @@ func TestPlaceSkipsVanishedRecordMidWalk(t *testing.T) {
 	// found it, exactly the race SetRecordRegion's os.ErrNotExist-wrapped
 	// return exists to name.
 	ghostKey := provision.RecordKey(fx.sqid, "titogo", "ghost.go.tito.io")
-	fx.srv.cfg.Releases = &vanishOnGetStore{Store: fx.rel, vanish: ghostKey}
+	// skip 1: the place's strict read (seedmove.go) reads ghost first.
+	fx.srv.cfg.Releases = &vanishOnGetStore{Store: fx.rel, vanish: ghostKey, skip: 1}
 
 	status, body := postJSON(t, placeURL(fx, "titogo"), map[string]string{"target": "fleet/pi"}, token)
 	if status != http.StatusOK {

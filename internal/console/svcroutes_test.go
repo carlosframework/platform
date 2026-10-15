@@ -104,6 +104,13 @@ var closedDoors = []string{
 	"PUT /api/cli/system/geoip",
 	"GET /api/cli/system/geoip",
 	"DELETE /api/cli/system/geoip",
+	// The seeds floor (seeded-instances spec §3.3): deployment-wide and
+	// operator-only. Publishing arms a floor every box enforces.
+	"POST /api/cli/system/seeds-floor",
+	// Legacy route assignments (seeded-instances spec §6.4): operator-only.
+	// An assignment lets an import take over routes filed under the
+	// operator account.
+	"POST /api/cli/system/legacy-routes",
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3.
 	"POST /api/cli/apps/{account}/{app}/instance-token",
@@ -509,6 +516,14 @@ var exemptFromLegacyPin = map[string]bool{
 	// nothing about the account; only what the deployment's database says
 	// about an address the caller chose.
 	"GET /api/cli/apps/{account}/{app}/geo": true,
+	// The import door (seeded-instances spec §6.1) is new access on the
+	// create door's footing: every import call takes the instance role, as
+	// the create that begins the import does. It did not exist before
+	// service principals.
+	"PUT /api/cli/apps/{account}/{app}/instances/{host}/import":          true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/import/stopped": true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit":  true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort":   true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec
@@ -947,8 +962,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 58 {
-		t.Errorf("walked %d closed doors, want all %d (and 58 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and the five run doors)",
+	if seen != len(closedDoors) || seen != 60 {
+		t.Errorf("walked %d closed doors, want all %d (and 60 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and the five run doors)",
 			seen, len(closedDoors))
 	}
 }

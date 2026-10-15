@@ -3584,3 +3584,99 @@ func TestReconcileHandsRunsToRunSeen(t *testing.T) {
 		t.Fatalf("RunSeen saw %q", seen)
 	}
 }
+
+// strictShopRecord is a record of app "shop" under sqid, on a host under
+// example.com, for the strict-listing tests below.
+func strictShopRecord(sqid, slug string) Record {
+	return Record{Schema: 1, Host: slug + ".shop.example.com", Slug: slug, App: "shop",
+		Account: sqid, Region: "ie", Channel: "stable", CreatedAt: time.Now()}
+}
+
+func TestListAllRecordsStrictNamesUnreadableHosts(t *testing.T) {
+	s, sqid := shopSetup(t)
+	for _, slug := range []string{"good", "garbled", "liar"} {
+		if err := CreateRecord(ctx, s, strictShopRecord(sqid, slug)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putReplace(t, s, RecordKey(sqid, "shop", "garbled.shop.example.com"), []byte("{not json"))
+	// A body that decodes but names another host than its path does.
+	liar := strictShopRecord(sqid, "other")
+	putReplace(t, s, RecordKey(sqid, "shop", "liar.shop.example.com"), mustJSON(t, liar))
+
+	recs, unreadable, err := ListAllRecordsStrict(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].Host != "good.shop.example.com" {
+		t.Fatalf("recs %+v, want only good.shop.example.com", recs)
+	}
+	if len(unreadable) != 2 || !unreadable["garbled.shop.example.com"] || !unreadable["liar.shop.example.com"] {
+		t.Fatalf("unreadable %v, want garbled and liar keyed by their path hosts", unreadable)
+	}
+
+	// The wrappers behave as they always did: the same records, no
+	// unreadable host, no error.
+	plain, err := ListAllRecords(ctx, s)
+	if err != nil || len(plain) != 1 || plain[0].Host != "good.shop.example.com" {
+		t.Fatalf("ListAllRecords = %+v, %v", plain, err)
+	}
+	tol, complete, err := ListAllRecordsTolerant(ctx, s)
+	if err != nil || !complete || len(tol) != 1 || tol[0].Host != "good.shop.example.com" {
+		t.Fatalf("ListAllRecordsTolerant = %+v, complete %v, %v", tol, complete, err)
+	}
+}
+
+// The tolerant reader fills the same set. No wrapper exposes it, so this
+// reads readAllRecords directly: a record that reads but does not decode is
+// skipped, named, and does not make the set incomplete (it was read).
+func TestReadAllRecordsTolerantNamesUnreadableHosts(t *testing.T) {
+	s, sqid := shopSetup(t)
+	for _, slug := range []string{"good", "garbled"} {
+		if err := CreateRecord(ctx, s, strictShopRecord(sqid, slug)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putReplace(t, s, RecordKey(sqid, "shop", "garbled.shop.example.com"), []byte("{not json"))
+	recs, complete, unreadable, err := readAllRecords(ctx, s, false)
+	if err != nil || !complete || len(recs) != 1 || recs[0].Host != "good.shop.example.com" {
+		t.Fatalf("recs %+v complete %v err %v", recs, complete, err)
+	}
+	if len(unreadable) != 1 || !unreadable["garbled.shop.example.com"] {
+		t.Fatalf("unreadable %v, want garbled.shop.example.com", unreadable)
+	}
+}
+
+func TestListAllRecordsStrictCleanSetHasNoUnreadableHosts(t *testing.T) {
+	s, sqid := shopSetup(t)
+	if err := CreateRecord(ctx, s, strictShopRecord(sqid, "one")); err != nil {
+		t.Fatal(err)
+	}
+	recs, unreadable, err := ListAllRecordsStrict(ctx, s)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("recs %+v err %v", recs, err)
+	}
+	if unreadable == nil || len(unreadable) != 0 {
+		t.Fatalf("unreadable = %#v, want an empty non-nil map", unreadable)
+	}
+}
+
+// A read failure is still an error, with no records and no map: the strict
+// listing adds to ListAllRecords' answer and never weakens it.
+func TestListAllRecordsStrictKeepsFailingClosed(t *testing.T) {
+	inner, sqid := shopSetup(t)
+	if err := CreateRecord(ctx, inner, strictShopRecord(sqid, "one")); err != nil {
+		t.Fatal(err)
+	}
+	s := &bucketShaped{Store: inner, failList: RecordsPrefix(sqid, "shop")}
+	recs, unreadable, err := ListAllRecordsStrict(ctx, s)
+	if err == nil || recs != nil || unreadable != nil {
+		t.Fatalf("a failed app listing = %+v, %v, %v; want an error and nothing else", recs, unreadable, err)
+	}
+	fs := &failStore{Store: inner}
+	fs.failReadsFor(RecordKey(sqid, "shop", "one.shop.example.com"))
+	recs, unreadable, err = ListAllRecordsStrict(ctx, fs)
+	if err == nil || recs != nil || unreadable != nil {
+		t.Fatalf("a record that will not Get = %+v, %v, %v; want an error and nothing else", recs, unreadable, err)
+	}
+}

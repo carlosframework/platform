@@ -476,3 +476,126 @@ func TestPlan14CarlosRunOverlayPreservesLegacySeal(t *testing.T) {
 		t.Fatal("unapproved legacy fingerprint accepted")
 	}
 }
+
+// Census ruling seeded-instances (Plan 14 controller, 2026-10-14). The
+// overlay is loaded last, after carlos-run's. This pins what the ruling
+// writes: 100 new frozen fingerprints, 115 rows, every basis naming the
+// ruling, main's authority rows kept, the ruled classes, nothing removed.
+// Three rows are the census ruling 292fix block (Plan 14 controller,
+// 2026-10-15), an extension of census ruling 292 for the seeded pre-land
+// review's P2: Service.doWake (moved there from the seeded rows) and
+// #292's cleanupFailedWake and reapUnprovenWake.
+func TestPlan14SeededInstancesOverlayPreservesLegacySeal(t *testing.T) {
+	root := censusRoot(t)
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv", "plan14-root-reads-zddr4.tsv", "plan14-root-reads-reserved285.tsv", "plan14-root-reads-292.tsv", "plan14-root-reads-census-ruling-275.tsv", "plan14-root-reads-census-ruling-owed.tsv", "plan14-root-reads-carlos-run.tsv"} {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if errs := checkRootReadLegacy(inv, "96e521e60dfc0b55e2bc08adbb7a7682a607a30599a8cf66e7c5689d6cf7fe5a"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	original := make(map[string]bool, len(inv.Legacy))
+	for hash := range inv.Legacy {
+		original[hash] = true
+	}
+	before := make(map[string]classifiedRootRead, len(inv.Entries))
+	for key, e := range inv.Entries {
+		before[key] = e
+	}
+	removed := len(inv.Removed)
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-seeded-instances.tsv", &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	for hash := range original {
+		if !inv.Legacy[hash] {
+			t.Fatalf("seeded-instances removed original freeze %s", hash)
+		}
+	}
+	if len(inv.Legacy) != len(original)+100 {
+		t.Fatalf("the seeded-instances overlay adds exactly 100 frozen fingerprints, not %d", len(inv.Legacy)-len(original))
+	}
+	// Census ruling seeded-instances seal: 96 service-user and CLI rows plus
+	// activationGuard and activationRule, accepted legacy (J1) as on main,
+	// less doWake, which moved to the 292fix block; and that block's
+	// three rows.
+	const seal = "10e024eccd584f40b64e959a105c551302585e3e14e55104fc250dae5960898a"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	proposed := map[string]bool{
+		"internal/activator/activator.go:Service.doWake":              true,
+		"internal/activator/maintenance.go:Service.cleanupFailedWake": true,
+		"internal/activator/opset.go:Service.reapUnprovenWake":        true,
+	}
+	written := 0
+	for key, e := range inv.Entries {
+		if e == before[key] {
+			continue
+		}
+		written++
+		marker := "census-ruling-seeded-instances"
+		if proposed[key] {
+			// Main's rows, changed by the pre-land fix: their class is
+			// kept, under census ruling 292fix.
+			marker = "census-ruling-292fix"
+			if before[key].Class != "legacy" {
+				t.Fatalf("%s was %s on main; the fix's block keeps only legacy rows", key, before[key].Class)
+			}
+		}
+		if !strings.Contains(e.Basis, "rev3="+marker+";") {
+			t.Fatalf("%s does not name %s: %+v", key, marker, e)
+		}
+		if e.Class == "legacy" && (e.Task != "accepted-legacy" || !strings.HasPrefix(e.Basis, "accepted-legacy;rev3="+marker+";")) {
+			t.Fatalf("wrong seeded-instances disposition: %+v", e)
+		}
+		if strings.Contains(e.Basis, "NEEDS RULING") {
+			t.Fatalf("%s still waits for a ruling: %+v", key, e)
+		}
+	}
+	if written != 115 {
+		t.Fatalf("the seeded-instances overlay writes 115 rows, not %d", written)
+	}
+	// Main's authority rows keep their class and family. rootJudgeMovesPrev
+	// is the body of main's rootJudgePrev under a new name and carries its
+	// family; rootJudgePrev is still declared and reads nothing. The ruled
+	// rows: the seeds floor's root readers F,J4, the two deny-only
+	// activation inputs G, and Upsert's moved code E3.
+	for key, task := range map[string]string{
+		"internal/host/agent.go:runAgent":                                "B,C,D,F",
+		"internal/host/movespass.go:armPhase1":                           "B2,C",
+		"internal/provision/reconcile.go:RouteFor":                       "C,E3",
+		"internal/registry/registry.go:Registry.Upsert":                  "E3",
+		"internal/host/units/carlos-system-recover.service:external":     "F,J4",
+		"internal/host/units/carlos-system-update.service:external":      "F,J4",
+		"internal/host/movesfloor.go:rootJudgeMovesPrev":                 "F,J4",
+		"internal/host/movesfloor.go:rootJudgePrev":                      "F,J4",
+		"internal/host/seedsfloor.go:readLocalSeedsFloor":                "F,J4",
+		"internal/host/seedsfloor.go:judgeSeedsPrev":                     "F,J4",
+		"internal/host/seedsfloor.go:rootJudgeSeedsPrev":                 "F,J4",
+		"internal/hostops/backfill_seeds.go:CollectCensusSeeds":          "G",
+		"internal/registry/importjournal.go:Registry.ImportJournalHosts": "G",
+		"internal/registry/registry.go:normalizeRoute":                   "E3",
+		"internal/registry/registry.go:routeArgs":                        "E3",
+	} {
+		if e := inv.Entries[key]; e.Class != "authority" || e.Task != task {
+			t.Fatalf("%s lost its authority: %+v", key, e)
+		}
+	}
+	for _, key := range []string{"internal/host/systemapply.go:systemApplier.activationGuard", "internal/host/systemapply.go:systemApplier.activationRule"} {
+		if e := inv.Entries[key]; e.Class != "legacy" || e.Task != "accepted-legacy" {
+			t.Fatalf("%s is not accepted legacy, as on main: %+v", key, e)
+		}
+	}
+	if e := inv.Entries["internal/host/movesfloor.go:rootJudgePrev"]; e.Kinds != "" {
+		t.Fatalf("rootJudgePrev is recorded with read sites: %+v", e)
+	}
+	if len(inv.Removed) != removed {
+		t.Fatalf("census ruling seeded-instances removes nothing, not %d declarations", len(inv.Removed)-removed)
+	}
+	inv.Legacy[strings.Repeat("0", 64)] = true
+	if errs := checkRootReadLegacy(inv, seal); len(errs) == 0 {
+		t.Fatal("unapproved legacy fingerprint accepted")
+	}
+}

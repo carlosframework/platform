@@ -201,13 +201,45 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// Trashed apps stop routing NOW: every route of a trashed (account, app)
 	// is removed, and the shrunken slice is what minting sees, so nothing
 	// below re-mints an apex or canary host for an app in the trash.
+	//
+	// Except a host in the import journal (seeded-instances spec §5.7): its
+	// row is an uncommitted import's, and the journal owns it until the
+	// rollback puts the original route back and retires the journal row.
+	// Deleting it here would lose the import's gate and leave the rollback
+	// no row to restore over. The provision pass skips these hosts for the
+	// same reason. The row goes on a later pass, once the journal lets go.
+	// A journal that cannot be read could hide any host, so then no trashed
+	// route is removed this pass.
+	//
+	// The list is from the top of the pass, and this loop runs alongside
+	// the provision pass. A rollback can put another owner's original row
+	// back at a listed host and retire its journal row in between, so the
+	// delete is conditional on the row still being the one listed
+	// (DeleteIfUnchanged); a row that changed is left for the next pass.
 	if len(trashed) > 0 {
+		journaled, jerr := importJournalHosts(reg)
+		if jerr != nil {
+			log.Printf("domains: the import journal could not be read: %v (no route of a trashed app is removed this pass)", jerr)
+		}
 		keptLive := routes[:0]
 		for _, rt := range routes {
 			if rt.App != "" && trashed[appKey{release.RouteAccount(rt), rt.App}] != nil {
-				if err := reg.Delete(rt.Host); err != nil {
+				if jerr != nil || journaled[rt.Host] {
+					if jerr == nil {
+						log.Printf("domains: not removing route %s of trashed app %s yet: an import on it is still journaled", rt.Host, rt.App)
+					}
+					keptLive = append(keptLive, rt)
+					continue
+				}
+				deleted, err := reg.DeleteIfUnchanged(rt)
+				if err != nil {
 					log.Printf("domains: remove route %s of trashed app %s: %v", rt.Host, rt.App, err)
 					keptLive = append(keptLive, rt) // still there; try next pass
+					continue
+				}
+				if !deleted {
+					log.Printf("domains: not removing route %s of trashed app %s: the row changed since this pass listed it", rt.Host, rt.App)
+					keptLive = append(keptLive, rt) // judged again next pass, from a fresh list
 					continue
 				}
 				log.Printf("domains: removed route %s — app %s is in the trash", rt.Host, rt.App)
@@ -931,4 +963,17 @@ func certExpiry(path string) int64 {
 		return cert.NotAfter.Unix()
 	}
 	return 0
+}
+
+// importJournalHosts is every host the registry's import journal holds.
+func importJournalHosts(reg *registry.Registry) (map[string]bool, error) {
+	js, err := reg.ImportJournals()
+	if err != nil {
+		return nil, err
+	}
+	hosts := make(map[string]bool, len(js))
+	for _, j := range js {
+		hosts[j.Host] = true
+	}
+	return hosts, nil
 }

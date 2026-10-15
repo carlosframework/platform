@@ -718,6 +718,23 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "96e521e60dfc0b55e2bc08adbb7a7682a607a30599a8cf66e7c5689d6cf7fe5a"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	// Census ruling seeded-instances (Plan 14 controller, 2026-10-14): the
+	// seeded-instances branch's overlay (seeded instances, #260 and #261),
+	// loaded last, after carlos-run's. It adds 98 frozen declarations. The
+	// seeds floor's root readers are authority F,J4 and deny-only;
+	// CollectCensusSeeds and ImportJournalHosts are authority G on the
+	// condition, recorded in the overlay's header, that they only ever feed
+	// a refusal. Its last block is census ruling 292fix (Plan 14 controller,
+	// 2026-10-15), an extension of census ruling 292 for the seeded pre-land
+	// review's P2: doWake, cleanupFailedWake and reapUnprovenWake, accepted
+	// legacy as on main.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-seeded-instances.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "10e024eccd584f40b64e959a105c551302585e3e14e55104fc250dae5960898a"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

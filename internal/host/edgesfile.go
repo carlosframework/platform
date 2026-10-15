@@ -303,6 +303,15 @@ type edgesFile struct {
 	// carlos.prev was judged at or above. Absent: no verdict.
 	PrevAllowedFor string `json:"prev_allowed_for,omitempty"`
 
+	// The seeds protocol (seeded-instances spec §3.3), read by the console's
+	// seedRegionReady. SeedsProtocol is not omitempty: 0 is a real answer
+	// (a build that cannot place a seed). SeedsFloorMinRelease is the
+	// armed seeds floor's min_release (absent: not armed), and
+	// PrevSeedsAllowedFor the floor carlos.prev was judged at or above.
+	SeedsProtocol        int    `json:"seeds_protocol"`
+	SeedsFloorMinRelease string `json:"seeds_floor_min_release,omitempty"`
+	PrevSeedsAllowedFor  string `json:"prev_seeds_allowed_for,omitempty"`
+
 	Generation string              `json:"generation"`
 	Hosts      map[string]edgeHost `json:"hosts"`
 }
@@ -815,6 +824,7 @@ func edgesFileLoop(reg *registry.Registry) {
 		}
 		ident.Headroom = headroomFor(ident.Capabilities, dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
+		ident = withSeedsFields(ident, dataDir, optDir)
 		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an

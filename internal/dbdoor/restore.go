@@ -26,6 +26,9 @@ var (
 	// ErrCheckFailed: the copy restored, but lease.CheckDB refused it. It
 	// is never handed over.
 	ErrCheckFailed = errors.New("dbdoor: the restored copy failed its check")
+	// ErrHistoryGone: a restore target older than the replica's retained
+	// history (seeded-instances spec §4 step 4).
+	ErrHistoryGone = errors.New("dbdoor: history before the target is no longer kept")
 	// ErrBeforeHistory: an as-of restore asked for a time earlier than
 	// anything the replica keeps. RestoreAsOf returns it as a
 	// *BeforeHistoryError naming the oldest point there is.
@@ -88,7 +91,21 @@ var checkDB = lease.CheckDBContext
 // recovery. On any failure the directory is removed, so no copy of
 // production data is left behind.
 func RestoreTo(ctx context.Context, c *Client, parent string) (*Restored, error) {
-	return RestoreAsOf(ctx, c, parent, time.Time{})
+	return restoreAt(ctx, c, parent, 0, time.Time{})
+}
+
+// RestoreToTarget is RestoreTo at a target transaction: 0 is the latest.
+//
+// A nonzero target restores exactly to target or not at all. litestream
+// v0.5.14's CalcRestorePlan skips every file whose MaxTXID is past target
+// and refuses unless the chain it builds ends exactly at target, so the
+// copy never reaches past it and Restored.TXID is target. A target no
+// retained chain ends at (older than the retained history, inside a
+// compacted file, or past the latest transaction) is refused as
+// ErrHistoryGone. Ask for a PlanRestore's TXID: that restore produces
+// exactly the plan's RestoredBytes.
+func RestoreToTarget(ctx context.Context, c *Client, parent string, target uint64) (*Restored, error) {
+	return restoreAt(ctx, c, parent, target, time.Time{})
 }
 
 // RestoreAsOf is RestoreTo stopped at a point in time: the copy holds every
@@ -108,6 +125,15 @@ func RestoreAsOf(ctx context.Context, c *Client, parent string, at time.Time) (*
 	if !at.IsZero() && at.Truncate(time.Second).Before(EarliestAsOf) {
 		at = EarliestAsOf
 	}
+	return restoreAt(ctx, c, parent, 0, at)
+}
+
+// restoreAt is the one restore behind RestoreTo, RestoreToTarget and
+// RestoreAsOf. At most one of target and at is set: a target transaction
+// (RestoreToTarget) or an as-of time (RestoreAsOf). Neither is the newest
+// copy. Each keeps its own refusal: a target no chain ends at is
+// ErrHistoryGone, and a time before the kept history is ErrBeforeHistory.
+func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at time.Time) (*Restored, error) {
 	dir, err := os.MkdirTemp(parent, "carlos-db-")
 	if err != nil {
 		return nil, err
@@ -122,7 +148,7 @@ func RestoreAsOf(ctx context.Context, c *Client, parent string, at time.Time) (*
 	var rec *recorder
 	for attempt := 0; ; attempt++ {
 		rec = &recorder{Client: c, dir: dir, at: at}
-		err = restoreOnce(ctx, rec, out, at)
+		err = restoreOnce(ctx, rec, out, target, at)
 		if err == nil {
 			break
 		}
@@ -151,6 +177,9 @@ func RestoreAsOf(ctx context.Context, c *Client, parent string, at time.Time) (*
 		case errors.Is(err, ErrNoTimes):
 			return nil, ErrNoTimes
 		case errors.Is(err, litestream.ErrNoSnapshots) || errors.Is(err, litestream.ErrTxNotAvailable):
+			if target != 0 {
+				return nil, ErrHistoryGone
+			}
 			if oldest := rec.oldestStart(); !at.IsZero() && !oldest.IsZero() {
 				if !oldest.Before(at.Truncate(time.Second)) {
 					// The first whole second after the oldest file: the
@@ -185,13 +214,16 @@ func RestoreAsOf(ctx context.Context, c *Client, parent string, at time.Time) (*
 	return &Restored{Path: out, Dir: dir, TXID: txid, At: at}, nil
 }
 
-func restoreOnce(ctx context.Context, client litestream.ReplicaClient, out string, at time.Time) error {
+func restoreOnce(ctx context.Context, client litestream.ReplicaClient, out string, target uint64, at time.Time) error {
 	opt := litestream.NewRestoreOptions()
 	opt.OutputPath = out
+	// A target transaction (RestoreToTarget); zero is none.
+	opt.TXID = ltx.TXID(target)
 	// S3 lists LastModified to the whole second, rounded down: a file
 	// uploaded at 14:00:00.7 lists as 14:00:00, before a T of 14:00:00.5,
 	// though it holds writes after T. Rounding T down to its second keeps
 	// it out: a listed time before a whole second means an upload before it.
+	// A zero at stays zero: no time bound.
 	opt.Timestamp = at.Truncate(time.Second)
 	// Follow stays false (spec §12 condition ii); IntegrityCheck is left at
 	// litestream's default and CheckDB runs after (condition iii).

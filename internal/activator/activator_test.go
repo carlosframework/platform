@@ -37,6 +37,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/seeds"
 
 	_ "modernc.org/sqlite"
 )
@@ -6605,6 +6606,50 @@ func TestAStopKeepsTheLeaseUntilAnInFlightSidecarStartReturns(t *testing.T) {
 	a.mu.Unlock()
 	if installed != freshSidecar || freshSidecar.label != "sidecar" {
 		t.Fatal("the fresh wake did not get its own sidecar")
+	}
+}
+
+// seedCountingBackend is fakeBackend plus the optional seed recorder.
+type seedCountingBackend struct {
+	fakeBackend
+	placed     []string
+	rep        Rep
+	replicated int // Replicate calls seen when SeedPlaced ran
+	err        error
+}
+
+func (b *seedCountingBackend) SeedPlaced(_ context.Context, rt registry.Route, rep Rep) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.placed = append(b.placed, rt.Host)
+	b.rep, b.replicated = rep, len(b.syncIntervals)
+	return b.err
+}
+
+func TestDoWakeRecordsSeedPlacementAfterReplication(t *testing.T) {
+	for _, recErr := range []error{nil, errors.New("record unreachable")} {
+		b := &seedCountingBackend{err: recErr}
+		reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+		rt := testRoute("shop.example.com")
+		rt.SeedSource = seeds.RowSeed{ID: "sd_aaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: seeds.KindReplica, State: seeds.StateReady}.Encode()
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+		// A failed record never fails the wake: the instance serves.
+		arrangeAwake(t, a, rt)
+		if len(b.placed) != 1 || b.placed[0] != rt.Host {
+			t.Fatalf("SeedPlaced calls = %q, want one, after replication started", b.placed)
+		}
+		if len(b.reps) != 1 || b.rep != Rep(b.reps[0]) || b.replicated != 1 {
+			t.Fatalf("SeedPlaced saw rep %v after %d replications; want the wake's own, after Replicate", b.rep, b.replicated)
+		}
+		if !a.Owns(rt.Host) {
+			t.Fatalf("recorder error %v: the wake did not serve", recErr)
+		}
 	}
 }
 

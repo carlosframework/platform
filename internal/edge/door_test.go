@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 // doorTestAddr is the box's public address in these tests. It is TEST-NET-3
@@ -736,6 +737,42 @@ func TestDoorGatedRouteStillAnswersWithTheGatePage(t *testing.T) {
 	}
 	if n := upstreamCalls(s.gated); n != 0 {
 		t.Fatalf("the gated upstream saw %d request(s)", n)
+	}
+}
+
+// 5a. The door is not a bypass of the import gate either (seeded-instances
+// spec §5.4): the caller's own route, swapped for an uncommitted import,
+// passes the door's scope check and then meets the gate. Without the verify
+// token the answer is the gate's 503, not unknown host; with it, a GET
+// reaches the import and the app never sees the header. Another app's key
+// is still refused at the scope check, before the gate says anything.
+func TestDoorMeetsTheImportGate(t *testing.T) {
+	s := newDoorScene(t)
+	importSrv, imported := newGateBackend(t, "imported", "")
+	token, hash, err := seeds.NewVerifyToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateForImport(t, s.e.reg, doorOwnHost, importSrv.Listener.Addr().String(), hash, false)
+	if err := s.e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	wantGateRefusal(t, s.do(t, http.MethodGet, doorOwnHost, "/", s.key, nil, nil), token, "the door with no token")
+	wantGateRefusal(t, s.do(t, http.MethodPost, doorOwnHost, "/", s.key, map[string]string{ImportVerifyHeader: token}, nil),
+		token, "the door with the token on a POST")
+	if n, _ := imported.seen(); n != 0 || upstreamCalls(s.own) != 0 {
+		t.Fatalf("the door reached a gated row: import %d, legacy %d", n, upstreamCalls(s.own))
+	}
+	wantUnknownHost(t, s.do(t, http.MethodGet, doorOwnHost, "/", s.otherKey, map[string]string{ImportVerifyHeader: token}, nil),
+		"another app's key on a gated host")
+
+	rec := s.do(t, http.MethodGet, doorOwnHost, "/", s.key, map[string]string{ImportVerifyHeader: token}, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != "imported" {
+		t.Fatalf("verify through the door = %d %q, want the import", rec.Code, rec.Body.String())
+	}
+	if n, saw := imported.seen(); n != 1 || len(saw) != 0 {
+		t.Fatalf("verify through the door: import reached %d times, header at the app %q", n, saw)
 	}
 }
 

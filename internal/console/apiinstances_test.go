@@ -2008,6 +2008,12 @@ func (u undeletableStore) Delete(context.Context, string) error {
 	return errors.New(brokenStoreErr)
 }
 
+// DeleteIfMatch fails the same way: the delete door deletes a record
+// conditionally on the etag its import check read (final review F7).
+func (u undeletableStore) DeleteIfMatch(context.Context, string, string) error {
+	return errors.New(brokenStoreErr)
+}
+
 // TestAPIInstanceStoreFailure: a bucket that cannot be read or written is a
 // 502, and its error text — bucket names, request ids — never reaches the
 // caller. A read failure is NOT reported as "instances are not enabled".
@@ -2032,6 +2038,13 @@ func TestAPIInstanceStoreFailure(t *testing.T) {
 	}
 	if strings.Contains(out, "instances enable") {
 		t.Fatalf("a read failure was reported as the feature being disabled: %s", out)
+	}
+	// The record must exist for a delete to be attempted: a host with no
+	// record is the delete's idempotent 200 with nothing deleted (final
+	// review F7).
+	fx.srv.cfg.Releases = fx.rel
+	if status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
 	}
 	fx.srv.cfg.Releases = undeletableStore{fx.rel}
 	status, _, out = rawReq(t, http.MethodDelete, u+"/acme.go.tito.io", token, "")

@@ -561,6 +561,22 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				} else {
 					eb.Mirror = m
 				}
+				// Seeded instances (seeded-instances spec §3.4): the seed reader,
+				// the placed recorder, the provision pass's hooks and the claim
+				// flag the seed fallback refuses under. In Configure, like the
+				// mirror, as it was before the startup moved to the background
+				// (#281): before the sweep, before Start, and so before Ready
+				// closes the startup latch. Every wake waits on that latch
+				// (awaitStartup) and the reconcile loops start after it, so no
+				// seeded row is woken, and no seeded record acted on, before
+				// this has run. The import swap and rollback (spec §5.4, §5.6)
+				// fence through this activator, delete the replica under
+				// cfg.Prefix, and trust an unproven stop only after the startup
+				// sweep below (seedSweptAtStart, set in Recover, which also
+				// comes before the latch).
+				wireSeedPlacement(eb, claims.Writes.Enabled, seedDataOpener(cfg.Bucket, cfg.Region),
+					func() (release.Store, error) { return openDeployStore(context.Background()) },
+					seedBox{Fence: svc, Prefix: cfg.Prefix, Swept: seedSweptAtStart.Load, NextFenceGen: fenceGenerations(reg)})
 				armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr))
 				// carlos run's worker, armed with the moves pass as it was
 				// before the startup moved to the background (#281). Its
@@ -586,6 +602,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				return err
 			},
 			Recover: func(ctx context.Context, swept bool) *layout.Pass {
+				seedSweptAtStart.Store(swept)
 				pass := newLayoutPass(reg, svc, dd, eb.NestedOK, swept)
 				intent := startupRecoveryIntent(ctx, dd, openDeployStore, metricsBoxLabel(os.Getenv, readMachineID()))
 				recoverLayoutAtStart(ctx, pass, intent)
@@ -1393,6 +1410,11 @@ func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Reg
 		cfg.Layout = func(ctx context.Context, s release.Store) (string, error) {
 			return mintLayoutIntentWith(ctx, s, reg.List)
 		}
+	}
+	// Seeded records (seeded-instances spec §3.2): acted on only once the
+	// activator has armed the data bucket (wireSeedPlacement).
+	if cfg.Seeds == nil {
+		cfg.Seeds = armedSeedHooks.Load()
 	}
 	// Move holds (moves spec §9.6): participant rows minted held and kept.
 	// Unchanged with the Phase 1 switch off.

@@ -14,6 +14,7 @@ func (s *Server) registerClaimWorkers() {
 		"StartScanPass":             s.StartScanPass,
 		"StartExpiryPass":           s.StartExpiryPass,
 		"StartRunSweep":             s.StartRunSweep,
+		"StartSeedsPass":            s.StartSeedsPass,
 		"StartRelay":                s.StartRelay,
 		"StartMailEventPush":        s.StartMailEventPush,
 		"StartDoorKeyResign":        s.StartDoorKeyResign,

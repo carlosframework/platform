@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 )
 
@@ -99,5 +100,25 @@ func TestPlacementsDormantWithoutAnyPlacementCode(t *testing.T) {
 	}
 	if _, published := placements(ctx, fx.rel); published {
 		t.Error("published = true with no placement code anywhere — the gate must stay dormant")
+	}
+}
+
+// The seeds fields are additive: an edges file from a box that predates
+// them parses, and reads as no protocol, no floor and no verdict.
+func TestEdgesFilePlacementViewSeedsFields(t *testing.T) {
+	var old edgesFilePlacementView
+	if err := json.Unmarshal([]byte(`{"box":"kass-1","moves_protocol":1}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.SeedsProtocol != 0 || old.SeedsFloorMinRelease != "" || old.PrevSeedsAllowedFor != "" {
+		t.Fatalf("old writer = %+v", old)
+	}
+	var cur edgesFilePlacementView
+	body := `{"box":"kass-1","seeds_protocol":2,"seeds_floor_min_release":"v0.27.0","prev_seeds_allowed_for":"v0.27.0"}`
+	if err := json.Unmarshal([]byte(body), &cur); err != nil {
+		t.Fatal(err)
+	}
+	if cur.SeedsProtocol != 2 || cur.SeedsFloorMinRelease != "v0.27.0" || cur.PrevSeedsAllowedFor != "v0.27.0" {
+		t.Fatalf("current writer = %+v", cur)
 	}
 }

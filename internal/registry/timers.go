@@ -265,8 +265,15 @@ func (r *Registry) DueUnheldTimers(now int64, limit int, excludeHosts []string) 
 	return r.dueTimers(now, limit, excludeHosts, true)
 }
 
+// dueTimers is both queries. Neither returns the rows of a gated route (an
+// uncommitted import's, seeded-instances spec §5.4), and the exclusion is
+// in the query, before the LIMIT (final review F5): the runner skips such a
+// row without advancing it, so gated rows left in the batch would stay due
+// for ever and could fill every slot of it, hiding every other host's due
+// timer. The runner keeps its own check.
 func (r *Registry) dueTimers(now int64, limit int, excludeHosts []string, skipHeld bool) ([]Timer, error) {
-	q := `SELECT ` + timerCols + ` FROM timers WHERE next_at > 0 AND next_at <= ?`
+	q := `SELECT ` + timerCols + ` FROM timers WHERE next_at > 0 AND next_at <= ?` +
+		` AND host NOT IN (SELECT host FROM routes WHERE import_gate != '')`
 	args := []any{now}
 	if skipHeld {
 		statuses := make([]string, 0, len(HoldStatuses))

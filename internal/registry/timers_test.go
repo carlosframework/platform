@@ -3,6 +3,7 @@ package registry
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -588,5 +589,51 @@ func TestDueUnheldTimersExcludesHeldHostsBeforeTheLimit(t *testing.T) {
 	un, _ = r.DueUnheldTimers(100, 2, nil)
 	if len(un) != 2 || un[0].Host != "held.test" {
 		t.Fatalf("after the release DueUnheldTimers = %+v", un)
+	}
+}
+
+// Final review F5: both due queries leave out every row of a gated route
+// (an uncommitted import's) before the limit. The runner skips such a row
+// without advancing it, so 64 of them, due first, would otherwise fill the
+// runner's whole batch on every tick and hide another host's due timer for
+// ever. A row whose host has no route is still returned.
+func TestDueTimersExcludeGatedRoutesBeforeTheLimit(t *testing.T) {
+	r := openTimersReg(t)
+	const batch = 64
+	for i := range 4 {
+		host := fmt.Sprintf("gated%d.test", i)
+		if err := r.Upsert(Route{Host: host, Kind: "instance", Socket: "/s", ImportGate: ImportGateClosed}); err != nil {
+			t.Fatal(err)
+		}
+		for n := range batch / 4 {
+			if err := r.UpsertTimer(Timer{Host: host, Name: fmt.Sprintf("t%d", n), Kind: "schedule", Spec: "every 1h0m0s", Path: "/j",
+				NextAt: int64(10 + n)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := r.Upsert(Route{Host: "free.test", Kind: "instance", Socket: "/s"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.UpsertTimer(Timer{Host: "free.test", Name: "t", Kind: "schedule", Spec: "every 1h0m0s", Path: "/j", NextAt: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.UpsertTimer(Timer{Host: "gone.test", Name: "t", Kind: "schedule", Spec: "every 1h0m0s", Path: "/j", NextAt: 95}); err != nil {
+		t.Fatal(err)
+	}
+	for name, due := range map[string]func(int64, int, []string) ([]Timer, error){
+		"DueTimers": r.DueTimers, "DueUnheldTimers": r.DueUnheldTimers,
+	} {
+		got, err := due(100, batch, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hosts []string
+		for _, tm := range got {
+			hosts = append(hosts, tm.Host)
+		}
+		if len(hosts) != 2 || hosts[0] != "free.test" || hosts[1] != "gone.test" {
+			t.Fatalf("%s hosts = %q, want free.test then gone.test", name, hosts)
+		}
 	}
 }

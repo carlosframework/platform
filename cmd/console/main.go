@@ -302,6 +302,16 @@ func serve() {
 			log.Fatalf("console: versioned database reader: %v", err)
 		}
 	}
+	// The seed doors write seeds/ at the root of the same data bucket the db
+	// door reads and the box's activator writes (seeded-instances spec §3.1).
+	var seedData release.Store
+	if dbBucket != "" {
+		if sd, err := release.NewS3StoreIn(context.Background(), dbBucket, dbRegion); err != nil {
+			log.Printf("console: seed data store: %v (the seed doors will answer 503)", err)
+		} else {
+			seedData = sd
+		}
+	}
 	// Before the server exists: every door that seals reads this switch.
 	appconfig.SetBoundSealing(secretsEnvelopeV2())
 	geoReader := consoleGeoReader(strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_DB")))
@@ -328,6 +338,10 @@ func serve() {
 		// Next to CONSOLE_DB, on disk (an upload can be 1 GiB), and used
 		// for nothing else: NewServer clears it (geoip spec §4.2).
 		GeoipStagingDir: filepath.Join(filepath.Dir(envOr("CONSOLE_DB", "/data/console/console.db")), "geoip-staging"),
+		// --from restores and import spools, next to CONSOLE_DB on disk;
+		// NewServer clears the pool's own leftovers from it.
+		SeedScratchDir: filepath.Join(filepath.Dir(envOr("CONSOLE_DB", "/data/console/console.db")), "scratch", "seeds"),
+		SeedData:       seedData,
 		// The feed (geoip spec §10.1). The key goes nowhere but MaxMind.
 		GeoipFeed:           os.Getenv("CONSOLE_GEOIP_FEED"),
 		GeoipMaxMindAccount: strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_MAXMIND_ACCOUNT")),
@@ -459,6 +473,11 @@ func serve() {
 	// The run sweep (internal/console/runsweep.go): expires queued runs,
 	// ends lost ones, deletes a day-old run's objects. Same placement rule.
 	go srv.RunClaimWorker(context.Background(), "StartRunSweep")
+	// The seeds sweep (internal/console/seedsweep.go, seeded-instances spec
+	// §3.1, §5.6): abandons stale reservations and imports, finishes
+	// rolled-back seeds, deletes snapshots no live seed needs. Same
+	// placement rule as every pass above.
+	go srv.RunClaimWorker(context.Background(), "StartSeedsPass")
 	// The relay's writer lease and its converging reconcile
 	// (internal/console/relayops.go). Same placement rule as every pass
 	// above, and it returns immediately when CARLOS_RELAY_REGIONS is empty —

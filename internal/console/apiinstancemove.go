@@ -354,6 +354,9 @@ func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
+	if s.refuseSeedMove(w, rec) {
+		return
+	}
 	// A replica is refused at the request only (G14): moveGate also fronts
 	// the status and abort doors, and a replica that got a move before this
 	// rail existed must still be able to read and abort it.
@@ -505,6 +508,9 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	}
 	acct, app, host, rec, addr, ok := s.moveOperatorGate(w, r)
 	if !ok {
+		return
+	}
+	if s.refuseSeedMove(w, rec) {
 		return
 	}
 	// Host-claim consoles start the move under the app's admission: the
