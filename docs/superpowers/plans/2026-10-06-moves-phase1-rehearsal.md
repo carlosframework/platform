@@ -553,8 +553,11 @@ reached the stopped position). The target box logs both:
 - [x] SSM parameters: nothing to copy. No box reads SSM at boot or at
   runtime. Never copy `/carlos/release-key` to a region whose host role can
   read `/carlos/*`. In `eu-west-2` the `carlos-dev-uk` role can.
-- [ ] `carlos-dev-uk` needs the dev console's `CARLOS_SECRETS_KEY` before
-  Run 1 (T2 and config sync). This needs Paul's go.
+- [x] `carlos-dev-uk` needs the dev console's `CARLOS_SECRETS_KEY` before
+  Run 1 (T2 and config sync). Done 2026-10-15: `dennis-stenciling` got the
+  dev key through SSM `eu-west-2` `/carlos/secrets-key`. Its
+  `secrets_key_fp` is `sha256:bb067582…f5fe`, the same as sophie's. The key
+  is backed up in 1Password as "CARLOS_SECRETS_KEY dev".
 - [ ] `CARLOS_REGION_HA=true` on `carlos-dev-ie` and `carlos-dev-uk`, and
   `CARLOS_AWS_ACCOUNT` on the dev console.
 - [ ] Keep `carlos-dev-ie-b` ineligible: no `CARLOS_REGION_HA` in its
