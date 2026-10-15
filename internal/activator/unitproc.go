@@ -14,6 +14,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -61,7 +62,38 @@ type unitProc struct {
 	// control service removed the unit's drop-in and exe layout with it,
 	// so finaliseGen need not ask again.
 	genFilesGone atomic.Bool
+	// launchEnv is the file environment (the config bundle with the
+	// instance's own file on top) a run role's unit launched with, before
+	// the agent-owned variables. It is written once, before the handle
+	// leaves spawnUnitFrom, and never again. A run against this generation
+	// composes its environment from it (LaunchEnv; merge ruling M3). nil
+	// for every other role.
+	launchEnv map[string]string
+	// launchKeyLayer is the layer launchEnv's CARLOS_INSTANCE_KEY came
+	// from, decided by the read that composed launchEnv (instance-key
+	// ruling 29). Written with launchEnv, never again.
+	launchKeyLayer instancekey.Layer
 }
+
+// launchEnvProc is a generation handle that kept the file environment its
+// generation launched with (merge ruling M3).
+type launchEnvProc interface {
+	LaunchEnv() map[string]string
+}
+
+// LaunchEnv is the file environment this generation launched with, or nil
+// when it kept none. The map is the handle's own: callers must not write
+// it.
+func (p *unitProc) LaunchEnv() map[string]string { return p.launchEnv }
+
+// launchKeyLayerProc is a generation handle that also kept where its
+// launch environment's instance key came from.
+type launchKeyLayerProc interface {
+	LaunchKeyLayer() instancekey.Layer
+}
+
+// LaunchKeyLayer is the layer LaunchEnv's CARLOS_INSTANCE_KEY came from.
+func (p *unitProc) LaunchKeyLayer() instancekey.Layer { return p.launchKeyLayer }
 
 func (b *ExecBackend) newUnitProc(rt registry.Route, role instancectl.Role, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) *unitProc {
 	return b.newUnitProcFor(rt, role, 0, p, inv, ctl, logs)

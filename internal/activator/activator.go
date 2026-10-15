@@ -493,11 +493,27 @@ type actEntry struct {
 	route           registry.Route
 	state           actState
 
-	ready            chan struct{} // waking: closed when the wake resolves; then check err
-	err              error         // waking: the wake's outcome
-	stopped          chan struct{} // stopping: closed when the stop completes
-	wakeCancel       context.CancelFunc
-	stopOutcome      *stopObservation
+	ready       chan struct{} // waking: closed when the wake resolves; then check err
+	err         error         // waking: the wake's outcome
+	stopped     chan struct{} // stopping: closed when the stop completes
+	wakeCancel  context.CancelFunc
+	stopOutcome *stopObservation
+
+	// stopWhy is why this entry is stopping (beginStopLocked), written under
+	// a.mu; finishStop hands it to a run it interrupts (run spec §5.3).
+	stopWhy string
+
+	// cmd is the run attached to this instance (run spec §5.3), written
+	// under a.mu. While it is set the idle sweep never stops the entry;
+	// every other stop stops and settles its unit in finishStop, before
+	// replication closes, and a unit not proven settled keeps the stop
+	// pending with replication and the lease held (merge ruling M1).
+	cmd *cmdHold
+	// cmdLeft holds runs released before their unit was proven settled
+	// (cmdRun.Release): their Stop failed or never came. finishStop settles
+	// them as it does cmd, before replication closes. Written under a.mu.
+	cmdLeft []*cmdHold
+
 	sidecarUncertain bool
 
 	// Activity tracking: an instance is idle only when nothing is in flight
@@ -1491,15 +1507,17 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 			// request waits for it then re-wakes — recovery is the routine
 			// wake path.
 			if repErr := e.rep.Err(); repErr != nil || e.proc.Exited() {
+				why := StopExited
 				if repErr != nil {
 					log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
+					why = StopLeaseLost
 				} else {
 					log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
 					// Not an intentional stop: a first wake's observation
 					// reads it as the build's failure (spec §6.4).
 					e.unexpectedExit = true
 				}
-				a.beginStopLocked(e)
+				a.beginStopLocked(e, why)
 				a.mu.Unlock()
 				continue
 			}
@@ -1620,13 +1638,15 @@ func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) er
 			// (or absent) entry and turns this request away instead of
 			// chaining into a re-wake.
 			if repErr := e.rep.Err(); repErr != nil || e.proc.Exited() {
+				why := StopExited
 				if repErr != nil {
 					log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
+					why = StopLeaseLost
 				} else {
 					log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
 					e.unexpectedExit = true // the build's failure inside a first wake's observation (spec §6.4)
 				}
-				a.beginStopLocked(e)
+				a.beginStopLocked(e, why)
 				a.mu.Unlock()
 				continue
 			}
@@ -1878,7 +1898,11 @@ func (a *Service) wake(e *actEntry) {
 		// it, so a stop they begin cancels it.
 		a.armFirstWatchLocked(e, w)
 		if a.fences[e.host] != 0 || a.shuttingDown {
-			a.beginStopLocked(e)
+			why := StopFenced
+			if a.fences[e.host] == 0 {
+				why = StopShutdown
+			}
+			a.beginStopLocked(e, why)
 		} else if e.bounceAfterWake {
 			// A config delivery or `carlos restart` asked for while this wake
 			// was under way (Bounce). Same spot and same reason as the fence
@@ -2568,8 +2592,10 @@ const actStopTimeout = 20 * time.Second
 // idle sweep (instance has been idle past cfg.Idle), a dead child, a lost
 // lease (open requests on either of the last two are already doomed), and
 // Bounce (config changed — the instance may be mid-request, but the drain
-// still gives it actStopTimeout to finish before SIGKILL).
-func (a *Service) beginStopLocked(e *actEntry) {
+// still gives it actStopTimeout to finish before SIGKILL). Every caller says
+// why (the Stop* reasons in cmd.go): a run the stop interrupts tells the
+// member (run spec §5.3).
+func (a *Service) beginStopLocked(e *actEntry, why string) {
 	// A hold canary's settle ends with an intentional stop, before anything
 	// is stopped (zero-downtime spec §6.4). A process that already exited
 	// died of its build, and its stop must not hide that.
@@ -2584,6 +2610,10 @@ func (a *Service) beginStopLocked(e *actEntry) {
 		e.firstWatch()
 	}
 	e.state = actStopping
+	e.stopWhy = why
+	if e.cmd != nil {
+		e.cmd.cancelPrepare() // a stop interrupts a run's download
+	}
 	e.stopped = make(chan struct{})
 	go a.stop(e)
 }
@@ -2671,7 +2701,7 @@ func (a *Service) bounceLocked(e *actEntry) bool {
 		msg = "sidecar restarting (carlos restart)"
 	}
 	emitEvent(a.Logs, e.route, "info", msg)
-	a.beginStopLocked(e)
+	a.beginStopLocked(e, StopRestart)
 	return true
 }
 
@@ -3004,7 +3034,7 @@ func (a *Service) ConvergeAdopted(host, ver string) bool {
 		return false
 	}
 	log.Printf("activator: %s serving %s but %s is adopted — cycling onto the new build", host, e.spawnVersion, ver)
-	a.beginStopLocked(e)
+	a.beginStopLocked(e, StopRelease)
 	return true
 }
 
@@ -3159,13 +3189,15 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 			// dead child: its proc is mid-replacement, so leave it be.
 			if !e.workerRespawning {
 				if repErr := e.rep.Err(); repErr != nil || e.proc.Exited() {
+					why := StopExited
 					if repErr != nil {
 						log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
+						why = StopLeaseLost
 					} else {
 						log.Printf("activator: worker %s exited — recycling", e.host)
 						e.unexpectedExit = true // not an intentional stop (spec §6.4)
 					}
-					a.beginStopLocked(e)
+					a.beginStopLocked(e, why)
 					a.mu.Unlock()
 					continue
 				}
@@ -3616,7 +3648,7 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			// lease, so a keyed sibling can take it. Nothing re-wakes it here
 			// until the box can provide the config (the config gate refuses
 			// every wake before then).
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopRestart)
 			a.mu.Unlock()
 			log.Printf("activator: worker %s NOT respawned (%s): %v — standing down and releasing its lease", host, why, refused)
 		case verdictOf(err) != gateProceed:
@@ -3750,7 +3782,7 @@ func (a *Service) SleepWorker(host string) {
 		return
 	}
 	emitEvent(a.Logs, e.route, "info", "sidecar reported idle — stopping")
-	a.beginStopLocked(e)
+	a.beginStopLocked(e, StopIdle)
 }
 
 // WorkerToken reports the live per-incarnation token for host, or "" — the
@@ -4115,6 +4147,9 @@ func (a *Service) finishPendingStops() {
 		// A parent restore that failed when the last member left keeps its
 		// obligation and is retried here (final review F11).
 		a.retryParentRestoreLocked(e)
+		// A run whose stop was asked for and is not proven, pending stop
+		// or not (re-review 6).
+		a.retryCmdSettlesLocked(e)
 		if !e.pendingStop || len(e.ops.members) > 0 || !a.respawnSettledLocked(e) {
 			continue
 		}
@@ -4246,6 +4281,21 @@ func (a *Service) retryPendingStop(e *actEntry) {
 // ErrStillRunning and returned, plus whatever finishPendingStop's own
 // retried proc.Stop just added.
 func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
+	// A run attached to this instance is stopped and settled before
+	// replication closes (run spec §5.3, codex 1): everything it committed
+	// is in the final checkpoint, and nothing writes the database after.
+	// A run whose stop is not proven keeps the entry, replication, the
+	// lease and its handle (merge ruling M1): the stop stays pending, as
+	// for any process whose termination is unproven, and the sweep tries
+	// the run's settle again (finishPendingStops). The check lives here, so
+	// no stop path can skip it.
+	if !a.settleCmds(e) {
+		log.Printf("activator: stop %s: a run is not proven stopped; keeping replication and the lease until it is", e.host)
+		a.mu.Lock()
+		a.keepPendingLocked(e, outcome)
+		a.mu.Unlock()
+		return
+	}
 	// Close = final sync + lease release. After a lost lease the release part
 	// fails harmlessly (someone else owns the lock); the sync still preserves
 	// a local checkpoint.
@@ -4444,7 +4494,7 @@ func (a *Service) sweepOnce() {
 		}
 		if err := e.rep.Err(); err != nil {
 			log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, err)
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopLeaseLost)
 			continue
 		}
 		if e.proc.Exited() {
@@ -4493,7 +4543,7 @@ func (a *Service) sweepOnce() {
 			} else {
 				log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
 			}
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopExited)
 			continue
 		}
 		// The idle predicate is shared verbatim; only its WINDOW can differ.
@@ -4525,7 +4575,7 @@ func (a *Service) sweepOnce() {
 		if e.workerIdle > 0 {
 			idleWindow = e.workerIdle
 		}
-		if hibernates && e.inflight == 0 && now.Sub(e.lastActive) >= idleWindow {
+		if hibernates && e.inflight == 0 && e.cmd == nil && now.Sub(e.lastActive) >= idleWindow {
 			// Don't sleep into an imminent tick. A wake/sleep pair is a full
 			// checkpoint-and-restore round trip; spending one to be absent
 			// for less time than we would have idled anyway is a straight
@@ -4539,7 +4589,7 @@ func (a *Service) sweepOnce() {
 			heldForTick := ok && time.Unix(next, 0).Sub(now) <= idleWindow
 			if !heldForTick {
 				log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
-				a.beginStopLocked(e)
+				a.beginStopLocked(e, StopIdle)
 				continue
 			}
 			// Fall through to the convergence check below: a host held awake
@@ -4566,7 +4616,7 @@ func (a *Service) sweepOnce() {
 				continue
 			}
 			log.Printf("activator: %s hit its max_run of %s — stopping", e.host, e.workerMaxRun)
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopIdle)
 			continue
 		}
 		// Converge onto a shipped build. A running child never re-reads
@@ -4623,7 +4673,7 @@ func (a *Service) sweepOnce() {
 				}
 			} else if !a.liveGateRefusesLocked(e, cur, "it keeps running "+e.spawnVersion) {
 				log.Printf("activator: %s serving %s but live symlink is now %s — cycling onto the new build", e.host, e.spawnVersion, cur)
-				a.beginStopLocked(e)
+				a.beginStopLocked(e, StopRelease)
 				a.convergeBudget--
 				continue
 			}
@@ -4943,7 +4993,7 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 		switch e.state {
 		case actAwake:
 			log.Printf("activator: %s is no longer hibernate-managed — releasing", e.host)
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopRetired)
 		case actWaking:
 			// A wake can't be stopped mid-flight; finish the retire once it
 			// resolves (below, off-lock).
@@ -4963,7 +5013,7 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 			// same host means the route was re-flagged in the meantime.
 			if a.entries[e.host] == e && e.state == actAwake {
 				log.Printf("activator: %s is no longer hibernate-managed — releasing (wake finished first)", e.host)
-				a.beginStopLocked(e)
+				a.beginStopLocked(e, StopRetired)
 			}
 		}(e)
 	}
@@ -5034,7 +5084,7 @@ func (a *Service) Shutdown(ctx context.Context) {
 	for _, e := range a.entries {
 		switch e.state {
 		case actAwake:
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopShutdown)
 			waits = append(waits, e.stopped)
 		case actStopping:
 			waits = append(waits, e.stopped)

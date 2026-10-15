@@ -77,7 +77,7 @@ func TestWorkerGenerationsFileFollowsTheCapturedBuild(t *testing.T) {
 
 	// The stop every path takes (a hibernation, a stand-down, a shutdown).
 	a.mu.Lock()
-	a.beginStopLocked(a.entries[host])
+	a.beginStopLocked(a.entries[host], StopIdle)
 	a.mu.Unlock()
 	waitFor(t, "the worker's stop", func() bool {
 		a.mu.Lock()

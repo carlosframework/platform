@@ -32,7 +32,7 @@ var invocationShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
 func RunExit(args []string) {
 	fs := flag.NewFlagSet("instance-exit", flag.ExitOnError)
 	runDir := fs.String("run-dir", provision.SocketDir, "run directory holding instances/<id>")
-	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exit <run|seed|sidecar> <instance-id>")
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exit <run|seed|sidecar|cmd> <instance-id>")
 	_ = fs.Parse(args)
 	if fs.NArg() != 2 {
 		fs.Usage()
@@ -40,7 +40,7 @@ func RunExit(args []string) {
 	}
 	role, ok := instancectl.ParseRole(fs.Arg(0))
 	if !ok {
-		log.Printf("instance-exit: role %q is not run, seed or sidecar", fs.Arg(0))
+		log.Printf("instance-exit: role %q is not run, seed, sidecar or cmd", fs.Arg(0))
 		return
 	}
 	if err := writeExitRecord(*runDir, role, fs.Arg(1), os.Getenv, time.Now()); err != nil {

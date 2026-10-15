@@ -541,6 +541,26 @@ instances that sleep have a replica. An instance on your own fleet, in
 another region, or in a pool cannot be read this way, and the command says
 which.
 
+### carlos run
+
+Runs one command of your app against one instance, as that instance: the same build, user, directories, database and environment it serves with. Output streams back to your terminal about a second behind, and carlos exits with the command's own status.
+
+```sh
+carlos run --app shop --instance shop.example.com --file orders.csv -- import orders.csv
+```
+
+Any person who is a member of the account can run a command. A service credential cannot.
+
+Each --file is uploaded with the request and placed, under its own name, in the directory CARLOS_RUN_DIR names. Together they can come to 64 MB. The directory is deleted when the run ends.
+
+The command runs for at most 30 minutes unless you pass --timeout, up to 6 hours. Ctrl-C cancels it on the box. A second Ctrl-C stops waiting, and the cancel still happens. If your terminal goes away the run carries on, and carlos run --app <app> --instance <host> --follow <id> picks its output up again. carlos prints that command when the run starts. Output is kept until carlos has read all of it, and for 24 hours at most.
+
+A hibernating instance is woken first. A live one keeps serving, and the command opens the same database beside it. One run at a time per instance. carlos run needs the instance's box on the nested layout, and it is refused while the instance is moving.
+
+carlos run exits with the command's own status, 128 plus the signal number when a signal ended it, 124 when it timed out, 125 when it was interrupted or the instance let go of it without a result, 130 when you cancelled it, 3 when the box refused it or did not pick it up within 60 seconds, and 2 when the console refused it.
+
+Arguments are kept in the account's audit log, with who ran them. Never put a secret in an argument. Pass it in a --file, or keep it in the instance's environment.
+
 ### carlos schedule
 
 Gives an app a timetable. A schedule is a time and a path: at each fire the
@@ -800,6 +820,16 @@ no bundle can override:
 
 A seed (the `--seed` command of `carlos instances enable`) runs with the same
 environment, `CARLOS_HOST` included, and no control socket.
+
+A command started with carlos run gets the same environment, without CARLOS_CONTROL_SOCKET or CARLOS_PURGE, and three variables of its own:
+
+| Variable | Value |
+|---|---|
+| `CARLOS_DB` | the instance's database, the path --db names when the instance starts |
+| `CARLOS_RUN_ID` | this run's id |
+| `CARLOS_RUN_DIR` | a directory holding the files passed with --file, under their own names. Always set, even with no files. Deleted after the run |
+
+Its arguments are exactly what followed --, after your binary. The platform adds nothing. It runs in the instance's data directory. On a cancel, a timeout or an instance stop it gets SIGTERM, then SIGKILL 20 seconds later.
 
 #### Storage of its own, for every instance
 
@@ -2252,12 +2282,12 @@ link with exactly the arguments and environment in it, refusing anything
 that is not the platform's own live link. It then stays on as the
 instance's first process: it passes stop signals on to the app, cleans up
 exited processes, and exits with the app's status, so an app with no
-signal handling still stops cleanly. `ExecStart=` of the three instance
-templates.
+signal handling still stops cleanly.
+`ExecStart=` of the four instance templates.
 
 ### carlos instance-exit
 
-`ExecStopPost=` of the three instance templates. It leaves an advisory
+`ExecStopPost=` of the four instance templates. It leaves an advisory
 exit record in the instance's run directory from the four variables
 systemd provides; the agent proves termination from the unit's state and
 its cgroup, not from this file.

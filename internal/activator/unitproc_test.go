@@ -41,6 +41,10 @@ type fakeControl struct {
 	// might have written to disk before it failed. A test uses it to give
 	// seedOwnsDB cleanup something real to (not) remove.
 	onSeed func()
+
+	cmdInv    string
+	cmdErr    error
+	cmdStatus instancectl.CmdStatus
 }
 
 func (f *fakeControl) rec(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
@@ -57,6 +61,14 @@ func (f *fakeControl) Seed(_ context.Context, host string, max int64) (instancec
 		f.onSeed()
 	}
 	return f.seed, nil
+}
+func (f *fakeControl) Cmd(_ context.Context, host string, max int64) (string, error) {
+	f.rec("cmd " + host)
+	return f.cmdInv, f.cmdErr
+}
+func (f *fakeControl) CmdStatus(_ context.Context, host, inv string) (instancectl.CmdStatus, error) {
+	f.rec("cmdstatus " + host + " " + inv)
+	return f.cmdStatus, nil
 }
 func (f *fakeControl) Stop(_ context.Context, host string, role instancectl.Role) error {
 	f.rec("stop " + host + " " + string(role))

@@ -125,6 +125,13 @@ type ReconcileConfig struct {
 	// stage-requested marker: root re-judges what it staged under the new
 	// hold (registry.SetHold's contract, G10). Nil: nobody is told.
 	HoldWritten func(host string)
+	// RunSeen is called with every in-scope record of an untrashed app that
+	// carries a run, once per pass, before the pass acts on the record (run
+	// spec §5.2: pickup rides reconcile's own record reads, so an idle box
+	// pays nothing extra). It must not block: the box's runs worker only
+	// notes the record and acts after the pass, by which time a row this
+	// pass minted is in the registry. Nil: no one is told.
+	RunSeen func(rec Record)
 
 	// beforeHoldWrite is the tests' pause under the host's hold lock, just
 	// before holdExisting's conditional write (TestReconcileHoldWrite...).
@@ -1116,6 +1123,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if trashedFor(rec.Account, rec.App) {
 			continue
 		}
+		if cfg.RunSeen != nil && rec.ActiveRun != nil {
+			cfg.RunSeen(rec)
+		}
 		// A mint-only fallback ("", the record-already-written-is-truth
 		// case) is fine here even when the manifest is unreadable this
 		// pass — there is no existing seed value a brand new route could
@@ -1788,21 +1798,50 @@ func trashGate(ctx context.Context, s release.Store, what string) func(acct, app
 // skipped and logged (Reconcile's `protect` treatment, minus the registry
 // bookkeeping). One malformed record must not blind a caller to every other.
 func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
+	recs, _, err := readAllRecords(ctx, s, true)
+	return recs, err
+}
+
+// ListAllRecordsTolerant is ListAllRecords for a caller that acts on each
+// record it reads, one at a time, and draws nothing from a record's absence
+// (the run sweep's expiry and lost-run phases). An account manifest that
+// will not read cleanly, an app whose records will not list, or a record
+// that will not Get is logged and skipped, and complete comes back false;
+// every other record is returned. err is only the top-level listing failing,
+// when nothing could be read. A caller that also draws conclusions from
+// absence must act on that only when complete is true.
+func ListAllRecordsTolerant(ctx context.Context, s release.Store) (recs []Record, complete bool, err error) {
+	return readAllRecords(ctx, s, false)
+}
+
+// readAllRecords is both: strict fails on any read failure, as
+// ListAllRecords documents; tolerant logs it, skips what it could not read
+// and reports complete false.
+func readAllRecords(ctx context.Context, s release.Store, strict bool) (recs []Record, complete bool, err error) {
+	complete = true
 	known, readFailed, err := knownAccounts(ctx, s)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if readFailed {
-		return nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
+		if strict {
+			return nil, false, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
+		}
+		log.Printf("provision: an account manifest could not be read cleanly: that account's records are skipped")
+		complete = false
 	}
 	// Sorted (listAppSubtree sorts) so the result — and anything folded
 	// from it — is stable call to call, whatever order the store lists in.
 	keys, partial, err := listAppSubtree(ctx, s, known, "instances/")
 	if err != nil {
-		return nil, fmt.Errorf("provision: list apps: %w", err)
+		return nil, false, fmt.Errorf("provision: list apps: %w", err)
 	}
 	if partial {
-		return nil, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
+		if strict {
+			return nil, false, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
+		}
+		log.Printf("provision: an app's records could not be listed: they are skipped")
+		complete = false
 	}
 	var recordKeys []string
 	for _, key := range keys {
@@ -1810,14 +1849,18 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 			recordKeys = append(recordKeys, key)
 		}
 	}
-	var recs []Record
 	for _, part := range chunks(recordKeys) {
 		bodies := getEach(ctx, s, part)
 		for _, key := range part {
 			acct, app, host, _ := ParseRecordKey(key, known)
 			raw, err := bodies[key].body, bodies[key].err
 			if err != nil {
-				return nil, fmt.Errorf("provision: read record %s: %w", key, err)
+				if strict {
+					return nil, false, fmt.Errorf("provision: read record %s: %w", key, err)
+				}
+				log.Printf("provision: skipping record %s: unreadable: %v", key, err)
+				complete = false
+				continue
 			}
 			rec, err := DecodeRecord(raw)
 			if err != nil {
@@ -1832,7 +1875,7 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 			recs = append(recs, rec)
 		}
 	}
-	return recs, nil
+	return recs, complete, nil
 }
 
 // listAppSubtree returns the keys a record reader needs to see: every key

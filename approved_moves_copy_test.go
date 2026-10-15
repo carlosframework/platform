@@ -106,7 +106,7 @@ func (r copyRow) Path() string {
 	return r.File
 }
 
-var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N|HC5-N)[0-9]+$`)
+var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N|HC5-N|RUN-C)[0-9]+$`)
 
 // parseMovesCopyRecord reads the record's tables. A data row is a line that
 // follows a `| id | file | text | status |` header; the separator line is
@@ -163,7 +163,7 @@ func parseMovesCopyTable(src, name string) ([]copyRow, error) {
 			Status: cells[last],
 		}
 		if !movesCopyIDPattern.MatchString(r.ID) {
-			return nil, fmt.Errorf("%s: %q is not an M-C<n>, MV-N<n> or HC5-N<n> id", at, r.ID)
+			return nil, fmt.Errorf("%s: %q is not an M-C<n>, MV-N<n>, HC5-N<n> or RUN-C<n> id", at, r.ID)
 		}
 		if r.File == "" || r.Text == "" {
 			return nil, fmt.Errorf("%s: %s has an empty file or text cell", at, r.ID)

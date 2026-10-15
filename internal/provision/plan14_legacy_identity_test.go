@@ -394,3 +394,85 @@ func TestPlan14Overlay292PreservesLegacySeal(t *testing.T) {
 		t.Fatal("unapproved legacy fingerprint accepted")
 	}
 }
+
+// Census ruling carlos-run (Plan 14 controller, 2026-10-14): the carlos-run
+// branch's overlay (carlos run, #259), loaded last, after census ruling
+// owed. It keeps every earlier freeze, adds exactly 59 frozen declarations
+// (the 58 it was ruled with, and type Server as census ruling 292 classed
+// it), and every row it writes names the ruling. The two units that still exist and no longer
+// read are retired under the ruling's name, in the form zddr3 used.
+func TestPlan14CarlosRunOverlayPreservesLegacySeal(t *testing.T) {
+	root := censusRoot(t)
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv", "plan14-root-reads-zddr4.tsv", "plan14-root-reads-reserved285.tsv", "plan14-root-reads-292.tsv", "plan14-root-reads-census-ruling-275.tsv", "plan14-root-reads-census-ruling-owed.tsv"} {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if errs := checkRootReadLegacy(inv, "79db70c4c396457e563bf792027f98eeed7cef3dc54fff8abedb025e7db1dfbb"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	original := make(map[string]bool, len(inv.Legacy))
+	for hash := range inv.Legacy {
+		original[hash] = true
+	}
+	before := make(map[string]classifiedRootRead, len(inv.Entries))
+	for key, e := range inv.Entries {
+		before[key] = e
+	}
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-carlos-run.tsv", &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	for hash := range original {
+		if !inv.Legacy[hash] {
+			t.Fatalf("carlos-run removed original freeze %s", hash)
+		}
+	}
+	if len(inv.Legacy) != len(original)+59 {
+		t.Fatalf("census ruling carlos-run permits exactly 59 new frozen declarations, not %d", len(inv.Legacy)-len(original))
+	}
+	// Census ruling carlos-run seal: 54 service-user and CLI rows, the four
+	// instance-control rows that extend the J4 seed pattern, and type
+	// Server re-digested as census ruling 292 classed it.
+	const seal = "96e521e60dfc0b55e2bc08adbb7a7682a607a30599a8cf66e7c5689d6cf7fe5a"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	written := 0
+	for key, e := range inv.Entries {
+		if e == before[key] {
+			continue
+		}
+		written++
+		if !strings.Contains(e.Basis, "rev3=census-ruling-carlos-run;") {
+			t.Fatalf("%s does not name the ruling: %+v", key, e)
+		}
+		if e.Class == "legacy" && (e.Task != "accepted-legacy" || !strings.HasPrefix(e.Basis, "accepted-legacy;rev3=census-ruling-carlos-run;")) {
+			t.Fatalf("wrong carlos-run disposition: %+v", e)
+		}
+	}
+	if written != 61 {
+		t.Fatalf("census ruling carlos-run writes 61 rows, not %d", written)
+	}
+	// Main's authority rows keep their class and family.
+	for key, task := range map[string]string{"internal/host/agent.go:runAgent": "B,C,D,F", "internal/host/agent.go:fastConvergeLoop": "B3"} {
+		if e := inv.Entries[key]; e.Class != "authority" || e.Task != task {
+			t.Fatalf("%s lost main's authority: %+v", key, e)
+		}
+	}
+	if e := inv.Entries["internal/instancectl/server.go:type Server"]; e.Class != "legacy" || e.Task != "accepted-legacy" {
+		t.Fatalf("type Server lost census ruling 292's disposition: %+v", e)
+	}
+	for _, key := range []string{"apimode.go:apiSession.getJSON", "internal/instancectl/hardening.go:ensureExe"} {
+		if !strings.HasPrefix(inv.Removed[key], "H3;census-ruling-carlos-run: ") {
+			t.Fatalf("%s lost its census-ruling removal", key)
+		}
+		if _, present := inv.Entries[key]; present {
+			t.Fatalf("%s still classified", key)
+		}
+	}
+	inv.Legacy[strings.Repeat("0", 64)] = true
+	if errs := checkRootReadLegacy(inv, seal); len(errs) == 0 {
+		t.Fatal("unapproved legacy fingerprint accepted")
+	}
+}

@@ -239,7 +239,7 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		return u[start:end]
 	}
 	ref := block("carlos-instance@.service")
-	for _, name := range []string{"carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-probe.service"} {
+	for _, name := range []string{"carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-probe.service"} {
 		if block(name) != ref {
 			t.Errorf("%s namespace block differs from carlos-instance@.service", name)
 		}
@@ -282,6 +282,9 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		"carlos-instance-seed@.service": {"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=120", "ExecStart=/opt/carlos/carlos instance-exec seed %I",
 			"ExecStopPost=/opt/carlos/carlos instance-exit seed %I", "StandardOutput=file:/run/carlos/logs/%I.seed.sock",
 			"KillMode=mixed", "TimeoutStopSec=20", "WorkingDirectory=/data/instances/%I"},
+		"carlos-instance-cmd@.service": {"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=6h5m", "ExecStart=/opt/carlos/carlos instance-exec cmd %I",
+			"ExecStopPost=/opt/carlos/carlos instance-exit cmd %I", "StandardOutput=file:/run/carlos/logs/%I.cmd.sock",
+			"StandardError=file:/run/carlos/logs/%I.cmd-err.sock", "KillMode=mixed", "TimeoutStopSec=20", "WorkingDirectory=/data/instances/%I"},
 		"carlos-instance-sidecar@.service": {"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec sidecar %I",
 			"ExecStopPost=/opt/carlos/carlos instance-exit sidecar %I", "StandardOutput=file:/run/carlos/logs/%I.sidecar.sock",
 			"SuccessExitStatus=129 130 141 143", "WorkingDirectory=/data/instances/%I"},
@@ -304,7 +307,7 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 			t.Errorf("%s uses ExecStopPost=+: the plus prefix keeps the unit's tmpfs (codex R3-2)", name)
 		}
 		// A seed a signal ended has not seeded (#126).
-		if name == "carlos-instance-seed@.service" && strings.Contains(u, "\nSuccessExitStatus=") {
+		if (name == "carlos-instance-seed@.service" || name == "carlos-instance-cmd@.service") && strings.Contains(u, "\nSuccessExitStatus=") {
 			t.Errorf("%s counts a signal's exit status as success", name)
 		}
 		if name != "carlos-instance-probe.service" && !strings.Contains(u, "User=carlos") {
@@ -406,6 +409,66 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 	for _, cred := range []string{"/etc/carlos/relay-masters"} {
 		if !hidden(cred) {
 			t.Errorf("credential input %s is not hidden from tenants", cred)
+		}
+	}
+}
+
+// The cmd template is the seed template outside seven named lines (run
+// spec §5.4, codex 4; the executable mount's own sources, merge ruling
+// M4): every sandbox line is the seed's, so a command has exactly the
+// reach a seed has. Comments and blank lines are free; every
+// directive is compared, in order.
+func TestCmdTemplateEqualsSeedOutsideTheNamedLines(t *testing.T) {
+	directives := func(name string) []string {
+		var out []string
+		for _, line := range strings.Split(readUnit(t, name), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			out = append(out, line)
+		}
+		return out
+	}
+	swap := map[string]string{
+		"Description=carlos exec-backed instance %I (seed)":     "Description=carlos exec-backed instance %I (cmd)",
+		"TimeoutStartSec=120":                                   "TimeoutStartSec=6h5m",
+		"ExecStart=/opt/carlos/carlos instance-exec seed %I":    "ExecStart=/opt/carlos/carlos instance-exec cmd %I",
+		"ExecStopPost=/opt/carlos/carlos instance-exit seed %I": "ExecStopPost=/opt/carlos/carlos instance-exit cmd %I",
+		"StandardOutput=file:/run/carlos/logs/%I.seed.sock":     "StandardOutput=file:/run/carlos/logs/%I.cmd.sock",
+		"StandardError=inherit":                                 "StandardError=file:/run/carlos/logs/%I.cmd-err.sock",
+		"BindReadOnlyPaths=/run/carlos-control/exe/%I/app:/opt/carlos/app /run/carlos-control/exe/%I/live:/opt/carlos/live": "BindReadOnlyPaths=/run/carlos-control/exe/%I/cmd-app:/opt/carlos/app /run/carlos-control/exe/%I/cmd-live:/opt/carlos/live",
+	}
+	seed, cmd := directives("carlos-instance-seed@.service"), directives("carlos-instance-cmd@.service")
+	want := make([]string, len(seed))
+	used := map[string]bool{}
+	for i, l := range seed {
+		if c, ok := swap[l]; ok {
+			want[i], used[l] = c, true
+			continue
+		}
+		want[i] = l
+	}
+	for l := range swap {
+		if !used[l] {
+			t.Errorf("the seed template no longer has %q; the run spec names it as a cmd difference", l)
+		}
+	}
+	for i := 0; i < len(want) || i < len(cmd); i++ {
+		var w, g string
+		if i < len(want) {
+			w = want[i]
+		}
+		if i < len(cmd) {
+			g = cmd[i]
+		}
+		if w != g {
+			t.Fatalf("directive %d: cmd template has %q, want %q (the seed's line with the named swaps)", i, g, w)
+		}
+	}
+	for _, keep := range []string{"Type=oneshot", "RemainAfterExit=yes", "KillMode=mixed", "TimeoutStopSec=20", "WorkingDirectory=/data/instances/%I"} {
+		if !hasDirective(readUnit(t, "carlos-instance-cmd@.service"), keep) {
+			t.Errorf("cmd template lacks %q", keep)
 		}
 	}
 }

@@ -222,13 +222,24 @@ type swapFixture struct {
 
 func newSwapFixture(t *testing.T) *swapFixture {
 	t.Helper()
+	return newSwapFixtureOn(t, nil)
+}
+
+// newSwapFixtureOn is newSwapFixture with the Service's backend made by
+// wrap from the swap fake, for a test that needs one more capability.
+func newSwapFixtureOn(t *testing.T, wrap func(*fakeSwapBackend) Backend) *swapFixture {
+	t.Helper()
 	b := &fakeSwapBackend{fakeBackend: &fakeBackend{}}
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, b, reg)
+	var be Backend = b
+	if wrap != nil {
+		be = wrap(b)
+	}
+	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, be, reg)
 	a.gens = true // plan 1's switch, as plan 5 sets it from CARLOS_SWAP
 	a.now = clk.now
 	a.genHealth = func(context.Context, Gen) error { return nil }

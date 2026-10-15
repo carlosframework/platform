@@ -28,7 +28,7 @@ import (
 )
 
 // Server is the root instance-control service (design §5). It does four
-// things and nothing else: starts, stops and sweeps the three templates'
+// things and nothing else: starts, stops and sweeps the four templates'
 // instances, sets a host slice's memory tier before a start, runs the
 // readiness probe, and answers /ready. Every systemctl argument it passes
 // is built from a validated host by UnitName/SliceName; nothing from a
@@ -89,6 +89,17 @@ type Server struct {
 	DataRoot  string
 	Statfs    func(path string) (avail, total uint64, err error)
 	DiskEvery time.Duration
+
+	// cmdPollEvery, cmdWaitBound and cmdStartBound pace the cmd routes:
+	// how often GET /cmd/{host} re-reads the unit (250 ms), how long it
+	// holds a request (30 s, run spec §5.4), and how long POST /cmd waits
+	// for the queued start to show a new invocation (10 s). Zero is the
+	// default; tests shorten them.
+	cmdPollEvery, cmdWaitBound, cmdStartBound time.Duration
+	// cmdLocks holds one *sync.Mutex per host, taken by handleCmd from its
+	// ActiveState read to its answer, so two starts for one host cannot both
+	// pass the check.
+	cmdLocks sync.Map
 
 	// Run executes one command as root and returns its combined output;
 	// production is exec.CommandContext, tests record. Only
@@ -315,6 +326,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /reset", s.claimAwareLegacy(s.handleReset))
 	mux.HandleFunc("POST /sweep", s.claimAwareLegacy(s.handleSweep))
 	mux.HandleFunc("POST /parent", s.claimAwareLegacy(s.handleParent))
+	mux.HandleFunc("POST /cmd", s.claimAwareLegacy(s.handleCmd))
+	mux.HandleFunc("GET /cmd/{host}", s.claimAwareLegacy(s.handleCmdStatus))
 	mux.HandleFunc("GET /ready", s.handleReady)
 	return mux
 }
@@ -336,10 +349,13 @@ type verbShape struct {
 	tier  bool
 	gen   bool
 	kill  bool
-	exe   bool // a start or seed verb: the staged build its unit binds
+	exe   bool // a start, seed or cmd verb: the staged build its unit binds
 	// seed is the /seed verb, which names no role: its unit is the seed
 	// unit, which may bind a staged build (settings spec §4.2).
 	seed bool
+	// cmd is /cmd, whose staged build is the serving generation's, as the
+	// legacy sidecar's is (run spec §5.4 under zero-downtime spec §7.5).
+	cmd bool
 }
 
 func parseRequest(r *http.Request, v verbShape) (request, error) {
@@ -352,7 +368,7 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 	if len(v.roles) > 0 {
 		role, ok := ParseRole(q.Get("role"))
 		if !ok {
-			return request{}, fmt.Errorf("role %q is not run, seed or sidecar", q.Get("role"))
+			return request{}, fmt.Errorf("role %q is not run, seed, sidecar or cmd", q.Get("role"))
 		}
 		allowed := false
 		for _, r := range v.roles {
@@ -401,13 +417,13 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 		}
 		if x := q.Get("exe"); x != "" {
 			// A generation start; the legacy sidecar (zero-downtime spec
-			// §7.5: it runs its instance's serving artifact); or the
-			// original template's run unit and the seed unit, which run
-			// the build a cold wake recorded (settings spec §4.2). Every
-			// one is validated before anything is laid out
-			// (refuseStagedExe).
-			if req.gen == 0 && !v.seed && req.role != RoleRun && req.role != RoleSidecar {
-				return request{}, errors.New("exe is only for a run, seed or sidecar unit, or a generation start")
+			// §7.5: it runs its instance's serving artifact); a run's
+			// command, which runs that same artifact; or the original
+			// template's run unit and the seed unit, which run the build a
+			// cold wake recorded (settings spec §4.2). Every one is
+			// validated before anything is laid out (refuseStagedExe).
+			if req.gen == 0 && !v.seed && !v.cmd && req.role != RoleRun && req.role != RoleSidecar {
+				return request{}, errors.New("exe is only for a run, seed or sidecar unit, a run's command, or a generation start")
 			}
 			req.exe = StagedExe{Path: x, Version: q.Get("version"), Digest: q.Get("digest")}
 		} else {
@@ -642,7 +658,7 @@ func (s *Server) stopUnit(ctx context.Context, unit string) {
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar}, gen: true, kill: true})
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd}, gen: true, kill: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -676,11 +692,14 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.role == RoleCmd {
+		s.cleanCmdExe(r.Context(), req.host)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar}, gen: true})
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd}, gen: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -696,7 +715,7 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleSweep stops every instance of the three templates that is not
+// handleSweep stops every instance of the four templates that is not
 // inactive or has a job, keyed on the names systemd reports, so a unit
 // whose identifier is hashed and whose row is gone is still stopped
 // (design §6.7, codex R7-1).
@@ -704,7 +723,7 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	targets := map[string]bool{}
 	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager",
-		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixGen+"*.service")
+		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixCmd+"*.service", UnitPrefixGen+"*.service")
 	if err != nil {
 		http.Error(w, "list-units: "+err.Error(), http.StatusBadGateway)
 		return
@@ -766,6 +785,11 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 		}
 		stopped = append(stopped, unit)
 		s.removeGenFiles(unit)
+		if role, esc, _ := ParseUnitName(unit); role == RoleCmd {
+			if iid, ok := Unescape(esc); ok {
+				s.removeCmdExe(iid)
+			}
+		}
 	}
 	s.sweepGenLeftovers(ctx, failed)
 	if len(failed) > 0 {

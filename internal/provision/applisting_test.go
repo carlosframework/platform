@@ -281,6 +281,37 @@ func TestListAllRecordsRefusesAPartialWalk(t *testing.T) {
 	}
 }
 
+// ListAllRecordsTolerant reports what it could read and says it is
+// incomplete, where ListAllRecords refuses: an app it could not list, a
+// record it could not Get.
+func TestListAllRecordsTolerantSkipsWhatItCannotRead(t *testing.T) {
+	inner, sqid := setup(t)
+	first := acmeRecord(sqid)
+	first.Host, first.Slug = "one.example.com", "one"
+	second := acmeRecord(sqid)
+	second.Host, second.Slug = "two.example.com", "two"
+	for _, rec := range []Record{first, second} {
+		if err := CreateRecord(ctx, inner, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if recs, complete, err := ListAllRecordsTolerant(ctx, inner); err != nil || !complete || len(recs) != 2 {
+		t.Fatalf("a clean read = %d records, complete %v, %v", len(recs), complete, err)
+	}
+	s := &countingGets{Store: inner, failKey: RecordKey(sqid, first.App, first.Host)}
+	recs, complete, err := ListAllRecordsTolerant(ctx, s)
+	if err != nil || complete || len(recs) != 1 || recs[0].Host != second.Host {
+		t.Fatalf("one record unreadable = %+v, complete %v, %v", recs, complete, err)
+	}
+	if _, err := ListAllRecords(ctx, s); err == nil {
+		t.Fatal("ListAllRecords read past an unreadable record")
+	}
+	walk := &bucketShaped{Store: inner, failList: RecordsPrefix(sqid, first.App)}
+	if recs, complete, err := ListAllRecordsTolerant(ctx, walk); err != nil || complete || len(recs) != 0 {
+		t.Fatalf("an app that will not list = %+v, complete %v, %v", recs, complete, err)
+	}
+}
+
 // The sidecar reader over the walk mints the sidecar it mints over the full
 // listing, and keeps it on the next pass. Returning no sidecar keys at all
 // would otherwise pass every other test here.

@@ -41,7 +41,7 @@ func dataDir() string {
 // RunExec is `carlos instance-exec <role> <iid>`.
 func RunExec(args []string) {
 	fs := flag.NewFlagSet("instance-exec", flag.ExitOnError)
-	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec <run|seed|sidecar> <instance-id>")
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec <run|seed|sidecar|cmd> <instance-id>")
 	claimSnapshot := fs.String("claim-reservation", "", "root launch reservation")
 	_ = fs.Parse(args)
 	if fs.NArg() != 2 {
@@ -50,7 +50,7 @@ func RunExec(args []string) {
 	}
 	role, ok := instancectl.ParseRole(fs.Arg(0))
 	if !ok {
-		log.Fatalf("instance-exec: role %q is not run, seed or sidecar", fs.Arg(0))
+		log.Fatalf("instance-exec: role %q is not run, seed, sidecar or cmd", fs.Arg(0))
 	}
 	// The tenant is scoped (#178, see ScopeAbstractUnix) and runs under
 	// the trampoline as its init (#126, see init_linux.go).

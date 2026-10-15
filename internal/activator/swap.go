@@ -469,6 +469,15 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		if len(e.ops.members) > 0 || e.ops.raised {
 			return errSwapBusy
 		}
+		// A run's unit may be starting against the incumbent right now
+		// (merge ruling M2). Admitting now could retire the incumbent under
+		// a command that has not even started; the attempt is abandoned
+		// instead, and the scheduler tries again once the start has
+		// returned. From here on RunCmd waits for this successor rather
+		// than starting a unit (switchPendingLocked).
+		if cmdStartInFlightLocked(e) {
+			return errSwapBusy
+		}
 		a.addMemberLocked(e, m)
 		rt, incumbent = e.route, e.gen
 		return nil
@@ -608,6 +617,13 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		if m.proc == nil || m.proc.Exited() {
 			return errSuccessorExited
 		}
+		// Admission refused a run's start in flight and RunCmd starts none
+		// while this successor is live, so none can be in flight here
+		// (merge ruling M2). Checked again because a switch over one would
+		// retire the generation that run is starting against.
+		if cmdStartInFlightLocked(e) {
+			return errSwapBusy
+		}
 		// The canonical symlink, the purge and the socket mode first. If the
 		// link cannot move, nothing has switched yet. This runs under a.mu,
 		// in the same critical section that sets e.gen below: plan 1's lock
@@ -622,6 +638,11 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		e.gen, e.proc = m.gen, m.proc
 		e.spawnVersion, e.staleSince, e.spawnedAt = m.gen.Build, time.Time{}, a.now()
 		a.noteCurrent(e.host, m.gen.N) // plan 1's cache generation (C4)
+		// Runs admitted against the retiring generation are interrupted
+		// with it, as a scheduled restart's stop interrupts them (merge
+		// ruling M2): a command never outlives the build it was started
+		// from as that build retires.
+		a.interruptCmdsLocked(e, retiring.gen.N, stopWhyFor(at.Cause))
 		switched = true
 		return nil
 	})

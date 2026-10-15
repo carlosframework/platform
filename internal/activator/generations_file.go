@@ -167,7 +167,9 @@ func (a *Service) generationsSnapshotLocked() release.Generations {
 //   - a hold's pinned generation, from the moment its waking entry exists;
 //   - a planned wake's build and its fallback, from the moment the plan is
 //     stored, so both are on disk before either execs;
-//   - a socketless attempt's build and fallback (Task 11).
+//   - a socketless attempt's build and fallback (Task 11);
+//   - the generation every run not yet proven settled was admitted
+//     against (merge ruling M2).
 //
 // The plan's builds stay listed while the entry lives, as e.plan does
 // (afterWake reads it after the wake): a few more pins than the processes
@@ -200,6 +202,12 @@ func (a *Service) entryGenerationsLocked(e *actEntry, add func(release.StagedIde
 	}
 	for _, v := range e.attemptBuilds {
 		add(release.StagedIdentity{Version: v})
+	}
+	// A run's generation, until the run is proven settled (merge ruling
+	// M2): its command execs that build, and may outlive the generation's
+	// own process once a swap retires it.
+	for _, h := range cmdHoldsLocked(e) {
+		gen(h.gen)
 	}
 }
 

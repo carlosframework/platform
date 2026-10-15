@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -244,6 +245,9 @@ type ExecBackend struct {
 	// Service.ScheduleWrite by the agent. Nil (tests, a box before this
 	// wiring) refuses nothing.
 	ScheduleFence func(host string, gen uint64, write func()) bool
+	// layoutFn, when set, replaces Classify in StartCmd's layout check; a
+	// unit test's way to stand a temp directory in for a nested host.
+	layoutFn func(rt registry.Route) (Layout, string)
 	// Strict, when non-nil and true for a host, makes every spawn of that
 	// host strict (moves design §5.3): the child starts only inside a group
 	// prepareStrict prepared, which is drained (KillAndEmpty) and closed
@@ -1583,6 +1587,12 @@ func (b *ExecBackend) seedUnitFailed(ctx context.Context, rt registry.Route, dbP
 // caller as a log line, not a failure: it is the deciding result's
 // confidence that is at stake here, not the wake itself.
 func (b *ExecBackend) waitSeedCgroupEmpty(ctx context.Context, rt registry.Route) error {
+	return b.waitRoleCgroupEmpty(ctx, rt, instancectl.RoleSeed)
+}
+
+// waitRoleCgroupEmpty polls role's unit's cgroup.events until it reports
+// empty or actStopTimeout elapses, honouring ctx and b.ObservePoll.
+func (b *ExecBackend) waitRoleCgroupEmpty(ctx context.Context, rt registry.Route, role instancectl.Role) error {
 	events := b.CgroupEvents
 	if events == nil {
 		events = cgroupEventsUnder(b.cgroupRoot())
@@ -1592,7 +1602,7 @@ func (b *ExecBackend) waitSeedCgroupEmpty(ctx context.Context, rt registry.Route
 		poll = time.Second
 	}
 	slice := instancectl.SliceName(rt.Host)
-	unit := instancectl.UnitName(instancectl.RoleSeed, rt.Host)
+	unit := instancectl.UnitName(role, rt.Host)
 	deadline := time.Now().Add(actStopTimeout)
 	for {
 		exists, populated, err := events(slice, unit)
@@ -2353,7 +2363,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 			return nil, "", err
 		}
 	}
-	p, ctl, logs, fileEnv, err := b.prepareAt(rt, instancectl.RoleRun, sock, gen)
+	p, ctl, logs, fileEnv, keyLayer, err := b.prepareKeyedAt(rt, instancectl.RoleRun, sock, gen)
 	if err != nil {
 		return nil, "", err
 	}
@@ -2452,6 +2462,14 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	}
 	log.Printf("activator: %s: started %s memory.max=%d", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), started.MemoryMax)
 	up := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)
+	// The file environment this generation launched with, kept on its
+	// handle: a run against it composes its environment from this, never
+	// from the files config sync has delivered since (merge ruling M3).
+	// It carries the generation's CARLOS_INSTANCE_KEY, minted or
+	// configured before this launch, and the layer that key came from is
+	// kept with it, decided by the same read (instance-key ruling 29), so
+	// a run's command passes the replica gate on exactly what it is given.
+	up.launchEnv, up.launchKeyLayer = maps.Clone(fileEnv), keyLayer
 	if b.Cache != nil {
 		// A fresh process for this host is exactly the moment its cached
 		// content becomes suspect, same rule as startChild.

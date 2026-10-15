@@ -57,6 +57,7 @@ route GET /api/cli/apps/{account}/{app}/geo
 route GET /api/cli/apps/{account}/{app}/instances
 route GET /api/cli/apps/{account}/{app}/instances/{host}
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move
+route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}
 route GET /api/cli/apps/{account}/{app}/ledgers
 route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head
 route GET /api/cli/apps/{account}/{app}/logs
@@ -182,6 +183,10 @@ route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut
 route POST /api/cli/apps/{account}/{app}/instances/{host}/retry
+route POST /api/cli/apps/{account}/{app}/instances/{host}/runs
+route POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack
+route POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/cancel
+route POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/expire
 route POST /api/cli/apps/{account}/{app}/instances/{host}/updates/install
 route POST /api/cli/apps/{account}/{app}/keep
 route POST /api/cli/apps/{account}/{app}/ledgers/publish
@@ -269,4 +274,5 @@ worker StartHostReports
 worker StartInfraPass
 worker StartMailEventPush
 worker StartRelay
+worker StartRunSweep
 worker StartScanPass

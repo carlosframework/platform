@@ -54,14 +54,17 @@ func TestUnitAndSliceNamesAreKeyedByEscapedInstanceID(t *testing.T) {
 }
 
 func TestParseUnitNameRoundTrips(t *testing.T) {
-	for _, role := range []Role{RoleRun, RoleSeed, RoleSidecar} {
+	for _, role := range []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd} {
 		u := UnitName(role, "bill-2.example.com")
 		gotRole, esc, ok := ParseUnitName(u)
 		if !ok || gotRole != role || esc != `bill\x2d2.example.com` {
 			t.Errorf("ParseUnitName(%q) = %q %q %v", u, gotRole, esc, ok)
 		}
 	}
-	for _, bad := range []string{"carlos-edge.service", "carlos-app@x.service", "carlos-instance@x.socket", "carlos-instance@.service", "carlos-instances-x.slice"} {
+	if got := UnitName(RoleCmd, "bill-2.example.com"); got != `carlos-instance-cmd@bill\x2d2.example.com.service` {
+		t.Errorf("cmd unit = %q", got)
+	}
+	for _, bad := range []string{"carlos-edge.service", "carlos-app@x.service", "carlos-instance@x.socket", "carlos-instance@.service", "carlos-instance-cmd@.service", "carlos-instances-x.slice"} {
 		if _, _, ok := ParseUnitName(bad); ok {
 			t.Errorf("ParseUnitName(%q) accepted", bad)
 		}
@@ -69,12 +72,12 @@ func TestParseUnitNameRoundTrips(t *testing.T) {
 }
 
 func TestParseRole(t *testing.T) {
-	for _, s := range []string{"run", "seed", "sidecar"} {
+	for _, s := range []string{"run", "seed", "sidecar", "cmd"} {
 		if r, ok := ParseRole(s); !ok || string(r) != s {
 			t.Errorf("ParseRole(%q) = %q %v", s, r, ok)
 		}
 	}
-	for _, s := range []string{"", "Run", "exec", "run "} {
+	for _, s := range []string{"", "Run", "exec", "run ", "Cmd", "cmd-err"} {
 		if _, ok := ParseRole(s); ok {
 			t.Errorf("ParseRole(%q) accepted", s)
 		}

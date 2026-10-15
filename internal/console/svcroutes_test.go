@@ -204,6 +204,13 @@ var closedDoors = []string{
 	// §6, "Who may open it").
 	"GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}",
 	"GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}",
+	// `carlos run` (run spec §2 ruling 1): a person who is a member, the same
+	// rule as the db door. A service credential cannot run commands.
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs",
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}",
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/cancel",
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/expire",
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack",
 	// The build probe is what `carlos deploy`'s watch TRUSTS in place of the
 	// X-Carlos-Version header — the header being the thing that reports a
 	// release before any process has restarted. A credential that could
@@ -940,8 +947,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 53 {
-		t.Errorf("walked %d closed doors, want all %d (and 53 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 58 {
+		t.Errorf("walked %d closed doors, want all %d (and 58 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and the five run doors)",
 			seen, len(closedDoors))
 	}
 }

@@ -99,6 +99,9 @@ const (
 	// token's noise would starve the app's own signups, and a busy signup
 	// hour would refuse its minter's promotes.
 	cliInstanceBurst = 60
+	// cliRunsBurst is the follow routes' per-token budget per window: a
+	// once-a-second poll, its acks and cancels, with room.
+	cliRunsBurst = 600
 
 	// cliCreateWindow is app creation's own budget window — a DAY, the
 	// longest here, because claiming an app name is the rarest deliberate
@@ -335,6 +338,10 @@ type cliLimits struct {
 	// apidb.go): a restore is dozens of reads, a different shape from the
 	// instance verbs.
 	db *rateLimiter
+	// runs is the follow routes' budget (run spec §5.6): the CLI polls once
+	// a second, which the 60-a-minute instance window would refuse. The
+	// create door spends instances, as spec refusal 3 says.
+	runs *rateLimiter
 	// svcCreate, svcWrite and svcShip are the SERVICE side of create/write/
 	// ship — separate counters, separate keys (principalKey's NAME, not the
 	// person's ADDRESS or the ship-person's token hash), so a credential's
@@ -380,6 +387,7 @@ func newCLILimits() *cliLimits {
 		// budget is the wrong principal for it in both directions.
 		instances: newRateLimiter(cliInstanceBurst, cliRateWindow),
 		db:        newRateLimiter(cliDBBurst, cliRateWindow),
+		runs:      newRateLimiter(cliRunsBurst, cliRateWindow),
 		// Create gets its own budget on its own (day-long) window, keyed by
 		// address — the stolen-token ceiling handleAPICreateApp explains.
 		create: newRateLimiter(cliCreateBurst, cliCreateWindow),
@@ -702,6 +710,11 @@ func (s *Server) registerCLIRoutes() {
 		s.registerMovesPhase1Routes()
 	}
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceDelete)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/runs", svcrole.Set{}, s.handleAPIRunCreate)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}", svcrole.Set{}, s.handleAPIRunGet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/cancel", svcrole.Set{}, s.handleAPIRunCancel)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/expire", svcrole.Set{}, s.handleAPIRunExpire)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack", svcrole.Set{}, s.handleAPIRunAck)
 	// `carlos instances retry <host>` (apiretry.go): the operate family's, as
 	// restart is. The {host} wildcard and the 404 are the instance family's.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/retry", svcrole.Allow(svcrole.Operate), s.handleAPIInstanceRetry)

@@ -1288,6 +1288,38 @@ var claimFixtures = map[string]claimFixture{
 		},
 		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/web.go.tito.io/channel", `{"channel":"beta"}`),
 	}},
+	// carlos run waits for the claim's reservation protocol (#250): every
+	// run route refuses on a host-claim console (claimUnsupported).
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/runs": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.example.com/runs", `{}`),
+		status: http.StatusConflict,
+		msg:    claimRunUnsupportedMsg,
+	}},
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/titogo/instances/acme.example.com/runs/run_aaaaaaaaaaaaaaaaaaaaaaaaaa", ""),
+		status: http.StatusConflict,
+		msg:    claimRunUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/cancel": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.example.com/runs/run_aaaaaaaaaaaaaaaaaaaaaaaaaa/cancel", `{}`),
+		status: http.StatusConflict,
+		msg:    claimRunUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/expire": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.example.com/runs/run_aaaaaaaaaaaaaaaaaaaaaaaaaa/expire", `{}`),
+		status: http.StatusConflict,
+		msg:    claimRunUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.example.com/runs/run_aaaaaaaaaaaaaaaaaaaaaaaaaa/ack", `{}`),
+		status: http.StatusConflict,
+		msg:    claimRunUnsupportedMsg,
+	}},
 	// Instance moves are intentionally unsupported (claimUnsupported): the
 	// request is valid (a staging region exists), the cut follows a
 	// promote-ready move.
@@ -1629,6 +1661,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker LogPlacementDiscrepancies": claimRead("logs region drift between the registry and instance records; writes nothing"),
 	"worker PublishMovesConsole":       claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off"),
 	"worker ReportApexSquats":          claimRead("logs apex squats found in the registry; writes nothing"),
+	"worker StartRunSweep":             claimRead("off on a host-claim console, where every run route refuses: it logs that and writes nothing"),
 	"worker StartAlertWatcher":         claimNonApp("box alert state under alerts/boxes and operator mail"),
 	"worker StartEconomicsPass":        claimNonApp("daily usage census, statements and bills: deployment and account economics"),
 	"worker StartGeoipJobs":            claimNonApp("GeoIP orphan sweep, D1 expiry and feed status under control/geoip/: the platform database, no app"),

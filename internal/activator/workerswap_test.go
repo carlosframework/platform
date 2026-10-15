@@ -524,7 +524,7 @@ func TestReplaceWorkerAnIntentionalStopDuringTheObservationIsNoVerdict(t *testin
 			return e != nil && e.firstWatch != nil
 		})
 		a.mu.Lock()
-		a.beginStopLocked(a.entries[host]) // an operator's stop
+		a.beginStopLocked(a.entries[host], StopIdle) // an operator's stop
 		a.mu.Unlock()
 	}()
 	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)

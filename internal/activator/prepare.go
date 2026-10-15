@@ -30,7 +30,7 @@ import (
 
 // prepare is everything a nested role needs before its unit starts
 // (design §6.1): the two directories, the admin token and merged env (for
-// run and seed), the control listener (run only), the role's log listener,
+// run and seed; a cmd's env is its generation's, and prepare returns none), the control listener (run only), the role's log listener,
 // and stale records cleared. It returns the listeners so the caller can
 // hand them to the proc or close them on a failed start.
 func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
@@ -47,38 +47,53 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 // it keys the log socket and the exit records cleared (zero-downtime spec
 // §7.6).
 func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock string, gen uint64) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
+	p, ctl, logs, env, _, err := b.prepareKeyedAt(rt, role, sock, gen)
+	return p, ctl, logs, env, err
+}
+
+// prepareKeyedAt is prepareAt returning, with the env, the layer its
+// CARLOS_INSTANCE_KEY came from, decided by the same read (instance-key
+// ruling 29). The nested run spawn keeps both on the generation's handle,
+// for a run's command against that generation (StartCmd).
+func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, sock string, gen uint64) (instancePaths, *edge.ControlListener, *logListener, map[string]string, instancekey.Layer, error) {
 	p := b.pathsFor(rt)
 	if err := os.MkdirAll(p.dataDir, 0o700); err != nil {
-		return p, nil, nil, nil, err
+		return p, nil, nil, nil, instancekey.LayerNone, err
 	}
 	if err := os.MkdirAll(p.runDir, 0o750|os.ModeSetgid); err != nil {
-		return p, nil, nil, nil, err
+		return p, nil, nil, nil, instancekey.LayerNone, err
 	}
 	if err := os.MkdirAll(filepath.Dir(b.logSocketFor(rt.Host, role, gen)), 0o700); err != nil {
-		return p, nil, nil, nil, err
+		return p, nil, nil, nil, instancekey.LayerNone, err
 	}
 	var env map[string]string
 	var keyLayer instancekey.Layer // the layer env's key came from, read with it (ruling 29)
-	if role == instancectl.RoleRun || role == instancectl.RoleSeed {
+	switch role {
+	case instancectl.RoleRun, instancectl.RoleSeed:
 		// p.dataDir is the instance directory here, tenant-writable ground
 		// (design §3.2), so the token file is minted and read through
 		// instancefs rather than a plain path-based open.
 		if err := EnsureAdminTokenBeneath(p.dataDir, rt.Host+".env"); err != nil {
-			return p, nil, nil, nil, fmt.Errorf("admin token for %s: %w", rt.Host, err)
+			return p, nil, nil, nil, instancekey.LayerNone, fmt.Errorf("admin token for %s: %w", rt.Host, err)
 		}
 		if _, err := b.ensureInstanceKeyFor(context.Background(), rt, p); err != nil { // prepareAt has no ctx to bound the mint's bucket read; configReadTimeout does
-			return p, nil, nil, nil, fmt.Errorf("instance key for %s: %w", rt.Host, err)
+			return p, nil, nil, nil, instancekey.LayerNone, fmt.Errorf("instance key for %s: %w", rt.Host, err)
 		}
 		var err error
 		env, keyLayer, err = b.instanceEnvLayer(rt)
 		if err != nil {
-			return p, nil, nil, nil, err
+			return p, nil, nil, nil, instancekey.LayerNone, err
 		}
-	} else {
+	case instancectl.RoleCmd:
+		// A run's environment is the one its generation launched with
+		// (merge ruling M3), which StartCmd has. The delivered files are
+		// not read: config sync may have written a revision the serving
+		// generation has not activated.
+	default:
 		var err error
 		env, err = readEnvFileBeneath(p.dataDir, filepath.Base(p.sidecarEnv))
 		if err != nil {
-			return p, nil, nil, nil, err
+			return p, nil, nil, nil, instancekey.LayerNone, err
 		}
 		keyLayer = sidecarKeyLayer(env)
 	}
@@ -117,7 +132,7 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		// is) can bind its socket there.
 		if dir := filepath.Dir(sock); dir != p.runDir {
 			if err := os.MkdirAll(dir, 0o750|os.ModeSetgid); err != nil {
-				return p, nil, nil, nil, err
+				return p, nil, nil, nil, instancekey.LayerNone, err
 			}
 		}
 		_ = os.Remove(sock)
@@ -126,21 +141,31 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 	// A replica's roles are gated like a flat launch (ruling 26): the seed
 	// and the sidecar have no control socket, the run role has the one just
 	// bound or none. The sidecar's key, if its own file holds one, is
-	// checked as the flat sidecar's is (sidecarKeyLayer).
-	if err := b.replicaKeyGate(rt, env, keyLayer, ctl != nil); err != nil {
-		if ctl != nil {
-			ctl.Close()
+	// checked as the flat sidecar's is (sidecarKeyLayer). A cmd is gated in
+	// StartCmd, on the environment its generation launched with: prepare
+	// read none for it.
+	if role != instancectl.RoleCmd {
+		if err := b.replicaKeyGate(rt, env, keyLayer, ctl != nil); err != nil {
+			if ctl != nil {
+				ctl.Close()
+			}
+			return p, nil, nil, nil, instancekey.LayerNone, err
 		}
-		return p, nil, nil, nil, err
 	}
-	logs, err := listenLogs(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt))
-	if err != nil {
-		if ctl != nil {
-			ctl.Close()
+	// The cmd role's output goes only to its own chunks, never to the
+	// journal or the app log, so it has no app-log listener.
+	var logs *logListener
+	if role != instancectl.RoleCmd {
+		var err error
+		logs, err = listenLogs(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt))
+		if err != nil {
+			if ctl != nil {
+				ctl.Close()
+			}
+			return p, nil, nil, nil, instancekey.LayerNone, fmt.Errorf("log listener for %s %s: %w", rt.Host, role, err)
 		}
-		return p, nil, nil, nil, fmt.Errorf("log listener for %s %s: %w", rt.Host, role, err)
 	}
-	return p, ctl, logs, env, nil
+	return p, ctl, logs, env, keyLayer, nil
 }
 
 // exitPrefix is the exit records prepare clears before a start: this
@@ -205,10 +230,16 @@ func (b *ExecBackend) logSocketFor(host string, role instancectl.Role, gen uint6
 		}
 		return instancectl.GenLogSocket(host, gen)
 	}
+	return b.logSocketNamed(host, string(role))
+}
+
+// logSocketNamed is an original template's log socket for any listener
+// name: the cmd role has two, "cmd" and "cmd-err" (run spec §5.4).
+func (b *ExecBackend) logSocketNamed(host, name string) string {
 	if b.RunDirOverride != "" {
-		return filepath.Join(b.RunDirOverride, "logs", provision.InstanceID(host)+"."+string(role)+".sock")
+		return filepath.Join(b.RunDirOverride, "logs", provision.InstanceID(host)+"."+name+".sock")
 	}
-	return provision.LogSocket(host, string(role))
+	return provision.LogSocket(host, name)
 }
 
 // logEmitter is the same sink teeStd feeds, or nil when Logs is unset.

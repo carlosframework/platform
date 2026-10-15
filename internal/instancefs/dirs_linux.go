@@ -156,3 +156,63 @@ func RenameBetweenNoReplace(srcDir, srcName, dstDir, dstName string) error {
 	}
 	return nil
 }
+
+// RemoveAllBeneath removes name, directly under dir, and everything below
+// it. No symlink is followed at any depth: dir itself is opened without
+// following one (ErrSymlink), every entry is examined with fstatat
+// AT_SYMLINK_NOFOLLOW, and a symlink is unlinked, never its target. A
+// tenant sharing the agent's uid can plant links and directories in a run
+// directory (run spec §5.2); this is the only way the agent deletes one.
+// A missing name is not an error.
+func RemoveAllBeneath(dir, name string) error {
+	if err := bareName(name); err != nil {
+		return err
+	}
+	dfd, err := openDir(dir)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dfd)
+	return removeAt(dfd, name, filepath.Join(dir, name), 0)
+}
+
+// removeAt removes name under the directory fd parent; path is for errors.
+func removeAt(parent int, name, path string, depth int) error {
+	if depth > 64 {
+		return fmt.Errorf("instancefs: %s is nested more than 64 deep", path)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return &os.PathError{Op: "fstatat", Path: path, Err: err}
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if err := unix.Unlinkat(parent, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return &os.PathError{Op: "unlinkat", Path: path, Err: err}
+		}
+		return nil
+	}
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "openat", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		f.Close()
+		return err
+	}
+	for _, n := range names {
+		if err := removeAt(fd, n, filepath.Join(path, n), depth+1); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	f.Close()
+	if err := unix.Unlinkat(parent, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+		return &os.PathError{Op: "unlinkat", Path: path, Err: err}
+	}
+	return nil
+}

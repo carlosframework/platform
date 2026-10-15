@@ -113,10 +113,39 @@ func (s *Server) ensureGenExeAt(host string, n uint64, x StagedExe) error {
 // original templates bind: <ExeRoot>/<id>/app). It points at a validated
 // staged build when x names one (a legacy sidecar's start, or a run or seed
 // unit running the build its cold wake recorded), and at the live link
-// otherwise (ensureHostExe).
+// otherwise (ensureHostExe). A run's command has a mount of its own
+// (ensureCmdExeAt), so none of these starts can repoint the source a
+// command is about to bind.
 func (s *Server) ensureHostExeAt(host string, x StagedExe) error {
 	if x.Path == "" {
 		return s.ensureHostExe(host)
 	}
 	return ensureExe(s.ExeRoot, provision.InstanceID(host), x.Path, host)
+}
+
+// ensureCmdExeAt lays out a run's executable mount, apart from the host's
+// (merge ruling M4): <ExeRoot>/<id>/cmd-app and cmd-live/<host>, which only
+// the cmd template binds. A command and a sidecar starting on different
+// builds around a swap therefore never overwrite the source the other is
+// about to bind. It points at a validated staged build when x names one,
+// and at the live link otherwise.
+func (s *Server) ensureCmdExeAt(host string, x StagedExe) error {
+	target := x.Path
+	if target == "" {
+		target = filepath.Join(LiveDir, host)
+	}
+	return ensureExeAs(s.ExeRoot, provision.InstanceID(host), target, host, CmdExeApp, CmdExeLive)
+}
+
+// removeCmdExe removes a run's executable mount sources, once its unit is
+// stopped: they name a build the instance may no longer serve. Best-effort,
+// as removeGenFiles is: a leftover is two links in /run, rewritten by the
+// next run's start.
+func (s *Server) removeCmdExe(iid string) {
+	if s.ExeRoot == "" || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {
+		return
+	}
+	dir := filepath.Join(s.ExeRoot, iid)
+	_ = os.Remove(filepath.Join(dir, CmdExeApp))
+	_ = os.RemoveAll(filepath.Join(dir, CmdExeLive))
 }

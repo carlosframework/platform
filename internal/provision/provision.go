@@ -67,6 +67,20 @@ type Record struct {
 	// absent on every record at rest on main.
 	LastMove *MoveOutcome `json:"last_move,omitempty"`
 
+	// ActiveRun is the instance's `carlos run`, if any (run spec §5.1):
+	// queued, picked or cancelling while open, then done, cancelled or
+	// expired until the console clears it. Runs, moves and imports all
+	// change this one object, so they serialize on its ETag. Ordinary
+	// writers carry it through unchanged; only the Run* transitions
+	// (run.go) write it. Additive and omitempty.
+	ActiveRun *RunState `json:"run,omitempty"`
+
+	// Seed is the record's seed provenance (seeded-instances spec §3.2).
+	// This series reads Kind and State only, to refuse runs on an import
+	// that is not committed (run spec §5.1 step 9); the seeded-instances
+	// plan adds the rest of SeedSource. Additive and omitempty.
+	Seed *SeedSource `json:"seed,omitempty"`
+
 	// --- shape fields (2026-08-10 route-records design §3) --------------
 	// Every one is omitempty with a zero value that reproduces the mint
 	// reconcile hardcoded before they existed: a record written by an older
@@ -1218,6 +1232,9 @@ func SetRecordMove(ctx context.Context, s release.Store, acct, app, host string,
 // flight — the caller aborts first or waits.
 func MoveRequest(to string, now time.Time) func(*Record) error {
 	return func(rec *Record) error {
+		if rec.ActiveRun.Open() {
+			return &MoveRunOpenError{Run: *rec.ActiveRun}
+		}
 		if rec.Move != nil {
 			return fmt.Errorf("%w: a move to %s is already %s", ErrMoveConflict, rec.Move.To, rec.Move.State)
 		}
@@ -1249,6 +1266,9 @@ type MoveStart struct {
 // without an id has no journal to run.
 func MoveStartTransition(p MoveStart) func(*Record) error {
 	return func(rec *Record) error {
+		if rec.ActiveRun.Open() {
+			return &MoveRunOpenError{Run: *rec.ActiveRun}
+		}
 		if rec.Move != nil {
 			return fmt.Errorf("%w: %s", ErrMoveConflict, fmt.Sprintf("a move to %s is already %s", rec.Move.To, rec.Move.State))
 		}

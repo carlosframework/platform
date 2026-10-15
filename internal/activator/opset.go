@@ -671,9 +671,13 @@ func (a *Service) reapExited(e *actEntry, m *genMember) {
 // §7.4): a stop finishes, and its lease is released, only when every
 // member has left the operation set, no parent restore retry is in flight
 // (final review R2-2), no stray sidecar of the host is tracked (Task 7),
-// and the current generation has passed genTerminated (its leader exited
-// and its child, or a worker's host cgroup, empty). It runs without a.mu
-// held; genTerminated may take DeadlineControl.
+// the current generation has passed genTerminated (its leader exited and
+// its child, or a worker's host cgroup, empty), and every run of the
+// instance is proven stopped, its unit stopped and its cgroup empty
+// (settleCmds; run spec §5.3, merge ruling M1). A run writes the database
+// as the serving process does, so it is held to the same rule. It runs
+// without a.mu held; genTerminated may take DeadlineControl, and a run's
+// settle up to cmdStopBound.
 func (a *Service) releasable(e *actEntry) bool {
 	a.mu.Lock()
 	members, strays, restoring := len(e.ops.members), len(a.straySidecars[e.host]), e.ops.restoring
@@ -682,7 +686,7 @@ func (a *Service) releasable(e *actEntry) bool {
 	if members > 0 || strays > 0 || restoring {
 		return false
 	}
-	return a.genTerminated(rt, g, p)
+	return a.genTerminated(rt, g, p) && a.settleCmds(e)
 }
 
 // keepPendingLocked leaves a stop pending with its lease held: the entry

@@ -53,7 +53,7 @@ var censusMethods = map[string]bool{
 // typed-record-writer touchpoint. Keep these names aligned with the APIs above.
 var (
 	censusKeySuffixes = []string{"recordkey", "recordsprefix", "sidecarsprefix", "sidecarkey", "sidecarmanifestkey", "writerecord", "sequencedrecord"}
-	censusKeyExact    = map[string]bool{"createrecord": true, "updaterecord": true, "setrecordregion": true, "setrecordmove": true, "createsidecarrecord": true, "claimrawupdaterecord": true}
+	censusKeyExact    = map[string]bool{"createrecord": true, "updaterecord": true, "setrecordregion": true, "setrecordmove": true, "setrecordrun": true, "createsidecarrecord": true, "claimrawupdaterecord": true}
 	censusLitWords    = []string{"instances", "sidecars"}
 )
 
@@ -630,7 +630,8 @@ var plan9B8CensusInventory = []censusEntry{
 	// Re-signs only the validated channel pointer; the digest-marker helper only reads.
 	{"internal/release/resign.go", "Signer.claimRawResign", "nonrecord", "sel:Put", "30b9a49890bde1ef0f26886c3dd3eb385de4502bc191e1e9a96cd1b75d4cc8e5"},
 	// Dispatches CLI verb names including instances and sidecars; record writes remain in reviewed handlers.
-	{"main.go", "main", "key-site", "lit:instances,lit:sidecars", "057094e4c623855747cb471b013c822dfce18410388470180bc64b925e4512bf"},
+	// Re-reviewed at the merges of main into carlos-run (2026-10-13; again at 21d91fd6 for main's placement-shim call, #272): main's body with the one `run` verb case and its usage line; no record write.
+	{"main.go", "main", "key-site", "lit:instances,lit:sidecars", "2293301d562503e602b1734c8d036f4405d0dc2874eaab815fff9830387a842e"},
 	// Plan 6 Task 1a: `carlos move` builds the console's move door path
 	// (/api/cli/apps/.../instances/<host>/move); it writes no record.
 	{"move.go", "moveMain", "key-site", "lit:instances", "3720fd1090c2f0d81d76157eacbd1a1e338a3bae6508167590339d2f60f2399e"},
@@ -673,7 +674,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/console/browserupdates.go", "Server.updatesFormGate", "key-site", "lit:instances", "f2dc5d4d9d0347999d9098c775f6a492b7d949237cd876701223031703321a09"},
 	{"internal/console/appsettings.go", "Server.handleAppGate", "record-writer", "key:UpdateRecord", "011431f5459529c0abf354edc2cb772cb6a7f2816d3bb50d91598d7d241838ce"},
 	// Registers instance and sidecar HTTP paths; record handlers use the reviewed provision writers.
-	{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "d254edd637189a7e407f27c402ef1950d106ec373025c530d398ebb6397b6069"},
+	// Re-reviewed at the merge of main into carlos-run (2026-10-13): main's routes (the retry door among them) with the five run doors registered beside them; record writes stay in the reviewed handlers.
+	{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "929cd7a4286657f20bf416334a398d5d4091096e02ea7830388096ceb8a5a7ef"},
 	{"internal/console/browserrestart.go", "Server.handleBrowserRestart", "key-site", "lit:instances", "955d71813504f2cfec1e1f64817d5aa5a921aa38e1044c0e903d2cfbe4d073f4"},
 	// Builds the instance page path and picks the confirmation line (a declined box's own line); the only write is the reviewed retry door (requestHostRetry), no record write here.
 	{"internal/console/browserretry.go", "Server.handleInstanceRetry", "key-site", "lit:instances", "4d85d392f3660373f3c282c6391f58d8e25b6df738257ccc067b816e24dfe7ff"},
@@ -858,7 +860,7 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/hostresolve/service.go", "acceptanceKey", "key-site", "key:LossRecordKey", "64b38b14a779519167ccb041705cb17daaeaad11944975bbc28de66b65549a93"},
 	// Reads a local instance launch file and execs its validated command; does not write provision records.
 	{"internal/instanceexec/exec.go", "execLaunch", "key-site", "lit:instances", "2719b7fa5431c0de1f62c68c272bab91c94824aa824a473c3d7abbb91bfd2670"},
-	{"internal/instanceexec/exit.go", "RunExit", "key-site", "lit:instances", "8769b8529df484503286391fa1623bd4a554d08833738d01faea163f14e2a9e5"},
+	{"internal/instanceexec/exit.go", "RunExit", "key-site", "lit:instances", "aa5c1d7630601adc541920f2c35064d9dae7629fb7b910cf297cffeb484e9a3b"},
 	// Writes a local invocation exit file under the runtime instances directory, not a deployment record.
 	{"internal/instanceexec/exit.go", "writeExitRecord", "key-site", "lit:instances", "2a523d575a1956c4d097f4cbf834751a2a41a067974057f0b8f7bbb9028ae78b"},
 	{"internal/instanceexec/probe.go", "runChecks", "key-site", "lit:instances", "da0d0ab869742d938ed6474ad84a2ae1283935b66402261e3338ce6644e39116"},
@@ -946,9 +948,11 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/provision/provision.go", "NestedPaths", "key-site", "lit:instances", "64a91261fe43412aab90175f5af2333c35a5fef7232ce20c64fd678a27130826"},
 	// Region HA stage B: routeFor exported as RouteFor so the relocation install mints the same route (relocationRecord); the reads are unchanged.
 	// Re-reviewed at the merge of main (2026-10-12): main's update-policy argument and its policy-unknown waits are kept as main wrote them; only the name differs.
-	{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "49532dc978a617588559a3150fc87441e2fab5262b2627b24dadd1321e2f96e4"},
+	// Re-reviewed at the merge of main into carlos-run (2026-10-13): main's body with the run pass's one RunSeen call on each record that carries a run; the reads are unchanged and nothing is written.
+	{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "fb5dce248023ff696af058ad675bc4ec13a8f5641bffb66c3318825f1b28b4d2"},
 	{"internal/provision/reconcile.go", "mintHeld", "key-site", "key:RecordKey", "7fae368f0465f2922f9a552358b0ab156ee5718d19dad46976c16cfdba57ee82"},
-	{"internal/provision/reconcile.go", "ListAllRecords", "key-site", "key:ParseRecordKey,lit:instances", "2396d277161244603476c6700c71d7bf6d89e0f8ccfd8eae12f8a05fa446e75d"},
+	// Reads every record, strictly (ListAllRecords) or tolerantly (ListAllRecordsTolerant, the run sweep); writes none.
+	{"internal/provision/reconcile.go", "readAllRecords", "key-site", "key:ParseRecordKey,lit:instances", "4137a125315cbc3c67092a3271aeaa5aa20074fcde4b6c7b80ed75b6b43b6e9d"},
 	{"internal/provision/record_sequence.go", "IsRecordKey", "key-site", "key:IsRecordKey,lit:instances,lit:sidecars", "71ee3cc5e6c1399befa39612262a7a6656f2464c760419c1a87438d8c600b6cb"},
 	{"internal/provision/record_sequence.go", "type preparedRecordKey", "key-site", "key:preparedRecordKey", "76c4a83eb76398bbe14e31fe82f9999b863e030082c240389bcd990e2d0475dd"},
 	{"internal/provision/record_sequence.go", "WriteRecord", "record-primitive", "key:IsRecordKey,key:WriteRecord,key:preparedRecordKey,sel:Put", "8632f3fa656c3cbda8d7aafebaf193be4d810f43de3dc6be39c30584169949b2"},
@@ -1032,6 +1036,43 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/usage/edge.go", "UpsertEdgeDay", "nonrecord", "sel:Put", "ddd80746e03de810dbc2147195ef6a319292da124c02358e06eb17f10194946b"},
 	{"internal/usage/statement.go", "UpsertStatement", "nonrecord", "sel:Put", "d4e69ee3b62fb292111680f1119fab74749ae4aa6d9ab09c75a839b47ee61fda"},
 	{"internal/usage/statement.go", "CreateDayObject", "nonrecord", "sel:Put", "047ea4bfa15d794d655f13dab54720fea80ee9a2e8a25be02a4c4c1d0b71fc81"},
+	// carlos run (#259), merged onto Plan 9 B8 on 2026-10-10: every unit reviewed.
+	// Admits a run onto the record through SetRecordRun (RunAdmit).
+	{"internal/console/apiruns.go", "Server.admitRun", "record-writer", "key:SetRecordRun", "5018e39854b4d5e96211f5adaaecbbbd0cfc7202c7ba481bcc1f5f7bf08963d3"},
+	// Writes a run's request.json and --file inputs under apps/<acct>/<app>/runs/<id>/, never a record key.
+	{"internal/console/apiruns.go", "Server.writeRunObjects", "nonrecord", "sel:Put,sel:PutObjectFrom", "228773cd5a10ea4772c60450956e7fe43d2bf741303b29217f5d241513165b06"},
+	// Puts the run's audited marker under runs/<id>/; not a record object.
+	{"internal/console/apirunsfollow.go", "Server.auditRunEnd", "nonrecord", "sel:Put", "74df5f7189faa30cb93f3c80a870adb4d0c5304808e63ba68744ea4c9ad95bce"},
+	// Clears an acknowledged terminal run through SetRecordRun (RunClear).
+	{"internal/console/apirunsfollow.go", "Server.handleAPIRunAck", "record-writer", "key:SetRecordRun", "463d44dd5efb9d3da3ced08712bf9107afed708a9e503ea327b4bd8b1c062452"},
+	// Cancels a run through SetRecordRun (RunCancelTransition).
+	{"internal/console/apirunsfollow.go", "Server.handleAPIRunCancel", "record-writer", "key:SetRecordRun", "5c59e678b121e39e4cd333819959f66569080bde32c8bca861c31162d3eb6aec"},
+	// Expires a queued run through SetRecordRun (RunExpire).
+	{"internal/console/apirunsfollow.go", "Server.handleAPIRunExpire", "record-writer", "key:SetRecordRun", "903ab23c58ae0fc3c9dfda46dd185d364999fecc0592a1868cd7243a9b4f7644"},
+	// The run sweep's expiry through SetRecordRun (RunExpire).
+	{"internal/console/runsweep.go", "Server.sweepExpireQueued", "record-writer", "key:SetRecordRun", "4c597abbafbda5ef667ae9dcb9796a16f6553e3b0ad688d6d9a580913bf58924"},
+	// The run sweep closes a lost run through SetRecordRun (RunFinish).
+	{"internal/console/runsweep.go", "Server.sweepLostRun", "record-writer", "key:SetRecordRun", "c4be7204e06cc4f7a7afe2217f8feddadf67b7abfa5a9049bce24aab33aa3936"},
+	// The run sweep clears a terminal run past retention through SetRecordRun (RunClear).
+	{"internal/console/runsweep.go", "Server.sweepTerminalRun", "record-writer", "key:SetRecordRun", "78e3510bbf056dbf28446391b552c87060094ca803a3b1a8b7d7013163ee136b"},
+	// The box records a run's end through SetRecordRun (runFinishOurs).
+	{"internal/host/runexec.go", "runsWorker.finish", "record-writer", "key:SetRecordRun", "570fe08f48923e8b2d94104a2b895410fad712efc3a14c278ca5547309ceaff2"},
+	// The box closes a run an agent restart interrupted through SetRecordRun (runFinishOurs).
+	{"internal/host/runs.go", "runsWorker.closeInterrupted", "record-writer", "key:SetRecordRun", "ccd125779b839856806e888a8d0897bd379625756c5e3d78ba88c41b9c868f27"},
+	// The box finishes a run of this boot whose result is written through SetRecordRun (RunFinish).
+	{"internal/host/runs.go", "runsWorker.finishStranded", "record-writer", "key:SetRecordRun", "2d775d33b9ba97e4ed2953eb1880d33affcfba95fe5857dcdde72eb0f9acadf0"},
+	// The box picks a queued run up by CAS through SetRecordRun (RunPick).
+	{"internal/host/runs.go", "runsWorker.pickup", "record-writer", "key:SetRecordRun", "d5f092e8a69d0c9907dbfb065b06f46895cb1eeafd2251009622923f797ee3b5"},
+	// The run transitions' one writer: updateRecord's read-CAS-write through WriteRecord (carlos run, run spec §5.1).
+	{"internal/provision/run.go", "SetRecordRun", "record-writer", "key:SetRecordRun,key:updateRecord", "9e355288ad58464da1af8a06f1604d3e4a51bc7c5b7e26c1e6c9910e674b102b"},
+	// Puts a run's output chunk under runs/<id>/out/; not a record object.
+	{"internal/runs/chunker.go", "Chunker.flushLocked", "nonrecord", "sel:Put", "6ddb95192afb4b9e4f692fdbe8b440c63a361fb8043c57bc3226e13c7224689d"},
+	// Removes leftover run directories beneath local instance data directories; no store write.
+	{"internal/runs/stage.go", "SweepRunDirs", "key-site", "lit:instances", "3c469bec8c6ec91936dff0dd18ca6708d30147c1f30c826ebbb02e0bafaa535c"},
+	// Puts a run's result.json under runs/<id>/; not a record object.
+	{"internal/runs/store.go", "WriteResult", "nonrecord", "sel:Put", "49e910f0a26ac0c71b2fdbe0c9d82eb16e9f7730141766eadbb885cdaafdb8b3"},
+	// Builds the CLI's /instances/<host>/runs URL path; writes nothing.
+	{"run.go", "runAPI.path", "key-site", "lit:instances", "f79afcb16fb7967e4948e5cf7b31763e9efe252208448f2b81ab4b4cec1a5da1"},
 }
 
 // END REVIEWED INVENTORY

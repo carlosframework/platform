@@ -139,7 +139,7 @@ func (a *Service) ReplaceWorker(ctx context.Context, at Attempt, fallback *relea
 			// and stays down until its next attempt or wake. Abandoned, not
 			// a failure of the build: it was superseded, not seen to fail.
 			log.Printf("activator: worker %s: hold attempt onto %s was superseded after its exec; the build it replaced (%s) is not restored, and the worker stops", at.Host, onto.Version, prev.Version)
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopRelease)
 		default:
 			a.restoreLocked(e, prev)
 		}
@@ -227,7 +227,7 @@ func (a *Service) ReplaceWorker(ctx context.Context, at Attempt, fallback *relea
 		return SwapResult{Outcome: SwapFailed, Reason: reason}
 	case at.Mode == ModeHold:
 		if mine {
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopRelease)
 		}
 		a.mu.Unlock()
 		return SwapResult{Outcome: SwapDown, Reason: reason}
@@ -237,7 +237,7 @@ func (a *Service) ReplaceWorker(ctx context.Context, at Attempt, fallback *relea
 		a.mu.Unlock()
 		return SwapResult{Outcome: SwapFailed, Reason: reason}
 	case fallback == nil:
-		a.beginStopLocked(e)
+		a.beginStopLocked(e, StopRelease)
 		a.mu.Unlock()
 		return SwapResult{Outcome: SwapFailed, Reason: reason + "; no good build to fall back to"}
 	}

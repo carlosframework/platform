@@ -87,6 +87,8 @@ func main() {
 		runRestart(args)
 	case "db":
 		runDB(args)
+	case "run":
+		runRun(args)
 	case "steering":
 		runSteering(args)
 	case "schedule":
@@ -242,6 +244,7 @@ Your apps — ship and run software on a CARLOS deployment
                    --host or --environment narrows it, --dry-run names the set
   db              read a copy of an instance's database, restored from its
                    replica: pull (save it) | query (one read-only query)
+  run             run one of your app's commands against one instance, as that instance
   schedule        recurring or one-shot work per app: ls | set | rm | run
   store           object storage: create | status | apply | approvals | approve | decline | grant | rotate
   relay           the platform STUN/TURN relay: serve (what the unit runs)

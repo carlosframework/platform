@@ -562,6 +562,14 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 					eb.Mirror = m
 				}
 				armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr))
+				// carlos run's worker, armed with the moves pass as it was
+				// before the startup moved to the background (#281). Its
+				// passes ride the converge and instances loops, which the
+				// duties start only once Ready has closed the startup
+				// latch: no run is picked up before the startup sweep has
+				// stopped a previous agent's leftover units, the cmd units
+				// among them.
+				armRunsPass(svc, reg, dd)
 			},
 			Ready: func() {
 				close(started)
@@ -1389,6 +1397,9 @@ func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Reg
 	// Move holds (moves spec §9.6): participant rows minted held and kept.
 	// Unchanged with the Phase 1 switch off.
 	cfg = withMovesHolds(cfg)
+	// Runs ride this pass's record reads (run spec §5.2): the worker notes
+	// every in-scope record with a run, and acts after the pass.
+	cfg = withRunsHook(cfg)
 	return errors.Join(
 		provision.Reconcile(ctx, s, reg, cfg),
 		provision.ReconcileSidecars(ctx, s, reg, cfg),
@@ -2508,6 +2519,9 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// runs before the first moves pass, and an unbuilt view freezes every
 	// host (moves spec §9.4). Nothing with the Phase 1 switch off.
 	refreshMovesHolds(ctx, store)
+	// carlos run's boot pass (run spec §5.2, index item 2): reconcile's
+	// first pass is a minute away and the CLI expires a run at 60 s.
+	runRunsBootPass(ctx)
 	// The schedule converge's own seed, on restartSeed's precedent and for the
 	// same shape of reason: the leg below runs only on a serial MOVE, so
 	// without one pass here a box that booted after the bump would carry no
@@ -2558,6 +2572,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		mark("telemetry")
 		runMovesPass(ctx, store)
 		mark("moves")
+		runRunsPass(ctx)
+		mark("runs")
 		// Folded once per pass and handed in, never re-read inside the
 		// loop: this leg runs on every serial bump (a seconds cadence),
 		// and the fold is a LoadBoxes plus a List plus one Get per edges
@@ -3137,6 +3153,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 		}
 		telemetryPass(ctx, store, reg)
 		runMovesPass(ctx, store)
+		runRunsPass(ctx)
 		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
 		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)

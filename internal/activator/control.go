@@ -17,6 +17,10 @@ import (
 type Control interface {
 	Start(ctx context.Context, host string, role instancectl.Role, memoryMax int64) (string, error)
 	Seed(ctx context.Context, host string, memoryMax int64) (instancectl.SeedResponse, error)
+	// Cmd starts host's cmd unit and returns its invocation; CmdStatus
+	// long-polls it (run spec §5.4).
+	Cmd(ctx context.Context, host string, memoryMax int64) (string, error)
+	CmdStatus(ctx context.Context, host, invocation string) (instancectl.CmdStatus, error)
 	Stop(ctx context.Context, host string, role instancectl.Role) error
 	Reset(ctx context.Context, host string, role instancectl.Role) error
 	Sweep(ctx context.Context) (instancectl.SweepResponse, error)

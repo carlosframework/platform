@@ -81,3 +81,10 @@ func RemoveBeneath(dir, name string) error {
 	}
 	return errors.ErrUnsupported
 }
+
+func RemoveAllBeneath(dir, name string) error {
+	if err := bareName(name); err != nil {
+		return err
+	}
+	return errors.ErrUnsupported
+}

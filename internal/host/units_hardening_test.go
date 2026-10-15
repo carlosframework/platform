@@ -42,7 +42,7 @@ const instanceDeny = "IPAddressDeny=localhost multicast " +
 // the four templates and the probe (TestInstanceTemplatesShareOneNamespace),
 // so pinning it on carlos-instance@ pins it on all five.
 func TestNamespaceBlockCarriesTheHardening(t *testing.T) {
-	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-probe.service"} {
+	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-probe.service"} {
 		u := readUnit(t, name)
 		for _, want := range []string{
 			// #214 item 2: no other app's build is visible.
@@ -103,15 +103,19 @@ func TestInstanceDenyCoversTheDocEngineFence(t *testing.T) {
 
 // Each template binds back exactly its own build (#214 item 2): the control
 // service writes the two sources before every start (instancectl ensureExe).
+// The cmd template binds sources of its own, cmd-app and cmd-live, which no
+// other template's start writes (merge ruling M4).
 func TestInstanceTemplatesBindOnlyTheirOwnBuild(t *testing.T) {
-	for name, iid := range map[string]string{
-		"carlos-instance@.service":         "%I",
-		"carlos-instance-seed@.service":    "%I",
-		"carlos-instance-sidecar@.service": "%I",
-		"carlos-instance-probe.service":    "_probe",
+	for name, src := range map[string][2]string{
+		"carlos-instance@.service":         {"%I", ""},
+		"carlos-instance-seed@.service":    {"%I", ""},
+		"carlos-instance-sidecar@.service": {"%I", ""},
+		"carlos-instance-cmd@.service":     {"%I", "cmd-"},
+		"carlos-instance-probe.service":    {"_probe", ""},
 	} {
 		u := readUnit(t, name)
-		want := "BindReadOnlyPaths=/run/carlos-control/exe/" + iid + "/app:/opt/carlos/app /run/carlos-control/exe/" + iid + "/live:/opt/carlos/live"
+		iid, pre := src[0], src[1]
+		want := "BindReadOnlyPaths=/run/carlos-control/exe/" + iid + "/" + pre + "app:/opt/carlos/app /run/carlos-control/exe/" + iid + "/" + pre + "live:/opt/carlos/live"
 		if !hasDirective(u, want) {
 			t.Errorf("%s lacks %q", name, want)
 		}

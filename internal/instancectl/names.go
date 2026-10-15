@@ -22,19 +22,22 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 )
 
-// Role is which of the three template units a request or a file is about.
+// Role is which of the four template units a request or a file is about.
 type Role string
 
 const (
 	RoleRun     Role = "run"
 	RoleSeed    Role = "seed"
 	RoleSidecar Role = "sidecar"
+	// RoleCmd is one `carlos run` command (run spec §5.4). "run" is the
+	// serving role already, so the command's role is cmd.
+	RoleCmd Role = "cmd"
 )
 
-// ParseRole accepts exactly the three literals.
+// ParseRole accepts exactly the four literals.
 func ParseRole(s string) (Role, bool) {
 	switch Role(s) {
-	case RoleRun, RoleSeed, RoleSidecar:
+	case RoleRun, RoleSeed, RoleSidecar, RoleCmd:
 		return Role(s), true
 	}
 	return "", false
@@ -65,12 +68,22 @@ func Escape(s string) string {
 	return b.String()
 }
 
-// The three template prefixes. A unit under any of them is the platform's
+// The four template prefixes. A unit under any of them is the platform's
 // to start, stop and sweep; nothing else is (design §5.3).
 const (
 	UnitPrefixRun     = "carlos-instance@"
 	UnitPrefixSeed    = "carlos-instance-seed@"
 	UnitPrefixSidecar = "carlos-instance-sidecar@"
+	UnitPrefixCmd     = "carlos-instance-cmd@"
+)
+
+// CmdExeApp and CmdExeLive are the cmd template's executable mount
+// sources under <ExeRoot>/<instance id>, apart from the app and live the
+// other original templates bind (merge ruling M4). They are bound at the
+// same places in the namespace, /opt/carlos/app and /opt/carlos/live.
+const (
+	CmdExeApp  = "cmd-app"
+	CmdExeLive = "cmd-live"
 )
 
 func prefixFor(role Role) string {
@@ -79,12 +92,14 @@ func prefixFor(role Role) string {
 		return UnitPrefixSeed
 	case RoleSidecar:
 		return UnitPrefixSidecar
+	case RoleCmd:
+		return UnitPrefixCmd
 	}
 	return UnitPrefixRun
 }
 
 // UnitName is the template instance for a role and a host:
-// carlos-instance[-seed|-sidecar]@<Escape(InstanceID(host))>.service.
+// carlos-instance[-seed|-sidecar|-cmd]@<Escape(InstanceID(host))>.service.
 func UnitName(role Role, host string) string {
 	return prefixFor(role) + Escape(provision.InstanceID(host)) + ".service"
 }
@@ -96,7 +111,7 @@ func SliceName(host string) string {
 }
 
 // UnitPrefixGen is the generation template (zero-downtime deploys spec
-// §7.6): one instance per spawn of a host's run role. The three templates
+// §7.6): one instance per spawn of a host's run role. The four templates
 // above stay for every box and binary still running them.
 const UnitPrefixGen = "carlos-instance-gen@"
 
@@ -202,7 +217,7 @@ func Unescape(s string) (string, bool) {
 	return b.String(), true
 }
 
-// ParseUnitName recognises the three templates' instances and returns the
+// ParseUnitName recognises the four templates' instances and returns the
 // role and the ESCAPED identifier (systemd reports names escaped). Anything
 // else, including a template with no instance, is not ours.
 func ParseUnitName(unit string) (Role, string, bool) {
@@ -217,7 +232,7 @@ func ParseUnitName(unit string) (Role, string, bool) {
 	for _, p := range []struct {
 		prefix string
 		role   Role
-	}{{UnitPrefixSeed, RoleSeed}, {UnitPrefixSidecar, RoleSidecar}, {UnitPrefixRun, RoleRun}} {
+	}{{UnitPrefixSeed, RoleSeed}, {UnitPrefixSidecar, RoleSidecar}, {UnitPrefixCmd, RoleCmd}, {UnitPrefixRun, RoleRun}} {
 		if strings.HasPrefix(body, p.prefix) {
 			esc := strings.TrimPrefix(body, p.prefix)
 			if esc == "" {
@@ -313,6 +328,25 @@ type SeedResponse struct {
 	Status       string `json:"status"`
 	Code         string `json:"code"`
 }
+
+// CmdStatus is GET /cmd/{host}'s answer (run spec §5.4). State is running,
+// done once the named invocation's main process has exited (active
+// (exited), failed, or inactive after a stop), or gone when the unit's
+// invocation is another one or none. Result, Status and Code are systemd's
+// Result, ExecMainStatus and ExecMainCode as `systemctl show` prints them.
+type CmdStatus struct {
+	State        string `json:"state"`
+	InvocationID string `json:"invocation_id"`
+	Result       string `json:"result"`
+	Status       string `json:"status"`
+	Code         string `json:"code"`
+}
+
+const (
+	CmdRunning = "running"
+	CmdDone    = "done"
+	CmdGone    = "gone"
+)
 
 type SweepResponse struct {
 	Units  []string          `json:"units"`

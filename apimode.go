@@ -825,26 +825,33 @@ func apiErrorFromBody(status int, body []byte) error {
 // doesn't: a caller here needs the FULL body (to try apiErrorFromBody's
 // json-first decode), not just a pre-picked message.
 func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, error) {
+	status, _, body, err := s.getJSONHeader(ctx, path)
+	return status, body, err
+}
+
+// getJSONHeader is getJSON that also hands back the response headers, for
+// the caller that reads one (Retry-After).
+func (s *apiSession) getJSONHeader(ctx context.Context, path string) (int, http.Header, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.c.base+path, nil)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	if s.c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.c.token)
 	}
 	res, err := s.c.httpc.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer res.Body.Close()
 	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
-		return res.StatusCode, nil, offerConsoleMoved(merr)
+		return res.StatusCode, res.Header, nil, offerConsoleMoved(merr)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
-		return res.StatusCode, nil, err
+		return res.StatusCode, res.Header, nil, err
 	}
-	return res.StatusCode, body, nil
+	return res.StatusCode, res.Header, body, nil
 }
 
 // sendJSON runs one JSON request over the given method and hands back the

@@ -169,7 +169,9 @@ func (a *Service) swapHold(ctx context.Context, at Attempt, newest func(string) 
 		}
 		e.holdNext = h
 		held, stopAt = e, time.Now()
-		a.beginStopLocked(e)
+		// A run the stop interrupts reads the attempt's cause: a restart or
+		// a config change is a restart, not a new release (stopWhyFor).
+		a.beginStopLocked(e, stopWhyFor(at.Cause))
 		return nil
 	})
 	if err != nil {

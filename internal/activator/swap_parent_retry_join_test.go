@@ -75,7 +75,7 @@ func TestAParentRestoreRetryIsJoinedByTheEntrysStop(t *testing.T) {
 		joining := joinSignal(f)
 		rep := f.b.lastRep()
 		f.a.mu.Lock()
-		f.a.beginStopLocked(f.a.entries[f.host])
+		f.a.beginStopLocked(f.a.entries[f.host], StopIdle)
 		f.a.mu.Unlock()
 		waitFor(t, "the stop to join the retry or finish", func() bool {
 			select {
@@ -104,7 +104,7 @@ func TestAParentRestoreRetryIsJoinedByTheEntrysStop(t *testing.T) {
 		f.a.mu.Unlock()
 		cur.setStopGate(stopGate)
 		f.a.mu.Lock()
-		f.a.beginStopLocked(e)
+		f.a.beginStopLocked(e, StopIdle)
 		f.a.mu.Unlock()
 		// Past the barrier, inside the current generation's Stop.
 		waitFor(t, "the stop to reach the current generation", func() bool { return cur.stopEntered() > 0 })

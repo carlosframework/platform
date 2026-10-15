@@ -108,9 +108,12 @@ func (r *fakeRep) isClosed() bool {
 }
 
 type fakeProc struct {
-	mu      sync.Mutex
-	stopped bool
-	dead    bool
+	// launchEnv is what LaunchEnv answers (merge ruling M3); nil answers
+	// an empty environment, as a generation launched with no files has.
+	launchEnv map[string]string
+	mu        sync.Mutex
+	stopped   bool
+	dead      bool
 	// stopGate, when non-nil, blocks Stop() until closed — holds an entry in
 	// the stopping state so a test can poke at it.
 	stopGate chan struct{}
@@ -139,6 +142,13 @@ type fakeProc struct {
 	// onStopEnter, when set, runs as Stop is entered, before the gate: a
 	// test records what was already true when the stop began.
 	onStopEnter func()
+}
+
+func (p *fakeProc) LaunchEnv() map[string]string {
+	if p.launchEnv == nil {
+		return map[string]string{}
+	}
+	return p.launchEnv
 }
 
 func (p *fakeProc) Stop(context.Context) error {
@@ -4084,7 +4094,7 @@ func TestStopScheduledAfterTheInterlockClearStillWaitsForTheShed(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // exec completes; that goroutine queues on a.mu
 	e := a.entries["bot.x.internal"]
 	if e != nil {
-		a.beginStopLocked(e)
+		a.beginStopLocked(e, StopIdle)
 	}
 	a.mu.Unlock()
 	if e == nil {

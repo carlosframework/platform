@@ -281,8 +281,19 @@ func (a *Service) BounceFor(host string, cause Cause) bool {
 		return false
 	}
 	emitEvent(a.Logs, e.route, "info", bounceText(e.worker, cause))
-	a.beginStopLocked(e)
+	a.beginStopLocked(e, stopWhyFor(cause))
 	return true
+}
+
+// stopWhyFor is the run-interruption reason (run spec §5.3) for a scheduled
+// attempt's bounce: a new build for release, install and retry, a restart
+// otherwise.
+func stopWhyFor(cause Cause) string {
+	switch cause {
+	case CauseRelease, CauseInstall, CauseRetry:
+		return StopRelease
+	}
+	return StopRestart
 }
 
 // bounceText is the one place BounceFor words its event. The words are

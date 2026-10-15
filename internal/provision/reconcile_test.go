@@ -3551,3 +3551,36 @@ func TestWithHostHoldLockIsExclusivePerHost(t *testing.T) {
 		t.Fatal("the lock was not handed on")
 	}
 }
+
+// Reconcile's own reads carry the runs to the box (run spec §5.2): every
+// in-scope record with a run, including one whose row this very pass
+// mints, and none out of scope.
+func TestReconcileHandsRunsToRunSeen(t *testing.T) {
+	s, sqid := setup(t)
+	shopRecord := func(host, slug string) Record {
+		rec := acmeRecord(sqid)
+		rec.Host, rec.Slug, rec.App, rec.Pool = host, slug, "shop", "shared"
+		return rec
+	}
+	withRun := shopRecord("acme.example.com", "acme")
+	withRun.ActiveRun = &RunState{ID: "run_abcdefghijklmnopqrstuvwxyz", State: RunQueued, Deadline: time.Now().Add(time.Minute)}
+	plain := shopRecord("plain.example.com", "plain")
+	away := shopRecord("away.example.com", "away")
+	away.Region = "uk"
+	away.ActiveRun = withRun.ActiveRun
+	for _, rec := range []Record{withRun, plain, away} {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var seen []string
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"shared"}, DataDir: "/data", RunSeen: func(rec Record) {
+		seen = append(seen, rec.Host+":"+rec.ActiveRun.ID)
+	}}
+	if err := Reconcile(ctx, s, regWith(t), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0] != "acme.example.com:run_abcdefghijklmnopqrstuvwxyz" {
+		t.Fatalf("RunSeen saw %q", seen)
+	}
+}

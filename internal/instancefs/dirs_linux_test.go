@@ -229,3 +229,74 @@ func TestRemoveBeneathRemovesTheEntryNotItsTarget(t *testing.T) {
 		t.Fatalf("second remove: err = %v, want ErrNotExist", err)
 	}
 }
+
+func TestRemoveAllBeneathRemovesATree(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"run/a", "run/sub/b", "run/sub/deeper/c"} {
+		full := filepath.Join(dir, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RemoveAllBeneath(dir, "run"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "run")); !os.IsNotExist(err) {
+		t.Fatalf("run survived: %v", err)
+	}
+	if err := RemoveAllBeneath(dir, "run"); err != nil {
+		t.Fatalf("a missing name must be nil: %v", err)
+	}
+}
+
+func TestRemoveAllBeneathNeverFollowsASymlink(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	keep := filepath.Join(outside, "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "run", "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "top")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveAllBeneath(dir, "run"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveAllBeneath(dir, "top"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("a symlink's target was removed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "top")); !os.IsNotExist(err) {
+		t.Fatalf("the top-level symlink itself survived: %v", err)
+	}
+}
+
+func TestRemoveAllBeneathRefusesPathsAndSymlinkedParents(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	if err := RemoveAllBeneath(dir, "a/b"); !errors.Is(err, ErrEscapes) {
+		t.Errorf("a/b: %v, want ErrEscapes", err)
+	}
+	link := filepath.Join(dir, "parent")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(outside, "run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveAllBeneath(link, "run"); !errors.Is(err, ErrSymlink) {
+		t.Errorf("symlinked parent: %v, want ErrSymlink", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "run")); err != nil {
+		t.Errorf("removed through a symlinked parent: %v", err)
+	}
+}

@@ -397,6 +397,15 @@ func (b *SplitBackend) StartWorker(ctx context.Context, rt registry.Route, env m
 	return b.pick(rt).StartWorker(ctx, rt, env)
 }
 
+// StartCmd dispatches like every other call; a unit-backed row has no
+// nested instance to run a command in.
+func (b *SplitBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (CmdUnit, error) {
+	if c, ok := b.pick(rt).(CmdBackend); ok {
+		return c.StartCmd(ctx, rt, spec)
+	}
+	return nil, fmt.Errorf("%w: %s is unit-backed", ErrCmdNotNested, rt.Host)
+}
+
 // StartWorkerStaged forwards spec §7.9's staged spawn to the backend the
 // route picks. One without the capability (UnitBackend, which refuses
 // workers anyway) gets today's StartWorker, and its identity is the version

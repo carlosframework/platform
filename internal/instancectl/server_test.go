@@ -707,3 +707,31 @@ func TestReadyRefusesWhenTheRunningBinaryIsNotTheInstalledOne(t *testing.T) {
 		t.Fatalf("after the restart: %v %v", resp, err)
 	}
 }
+
+func TestStopResetAndSweepCoverTheCmdRole(t *testing.T) {
+	ctl := &fakeCtl{answers: map[string]string{
+		"list-units":                  "carlos-instance-cmd@a.example.com.service loaded active exited carlos exec-backed instance a.example.com (cmd)\n",
+		"show -p ActiveState --value": "inactive\n",
+	}}
+	s, c := newServer(t, ctl)
+	s.cgroupWaitBudget = time.Second
+	if resp := post(t, c, "/stop?host=a.example.com&role=cmd"); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("stop status %d", resp.StatusCode)
+	}
+	if resp := post(t, c, "/reset?host=a.example.com&role=cmd"); resp.StatusCode/100 != 2 {
+		t.Fatalf("reset status %d", resp.StatusCode)
+	}
+	if resp := post(t, c, "/sweep"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("sweep status %d", resp.StatusCode)
+	}
+	calls := ctl.joined()
+	for _, want := range []string{
+		"stop carlos-instance-cmd@a.example.com.service",
+		"reset-failed carlos-instance-cmd@a.example.com.service",
+		"carlos-instance-cmd@*.service",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in\n%s", want, calls)
+		}
+	}
+}

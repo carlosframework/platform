@@ -703,6 +703,21 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	// again after the write. Four changed activator rows add four frozen
 	// declarations.
 	seal = "79db70c4c396457e563bf792027f98eeed7cef3dc54fff8abedb025e7db1dfbb"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	// Census ruling carlos-run (Plan 14 controller, 2026-10-14): the
+	// carlos-run branch's overlay (carlos run, #259), loaded last, after
+	// census ruling owed. It adds 59 frozen declarations: the 58 it was ruled
+	// with, and instance control's type Server, which census ruling 292 made
+	// accepted-legacy and which this overlay re-digests as main classed it.
+	// Its four instance-control rows are accepted legacy on two conditions,
+	// recorded in the overlay's header: the cmd template-equality test
+	// stays, and the cmd verb stays on refuseStagedExe.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-carlos-run.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "96e521e60dfc0b55e2bc08adbb7a7682a607a30599a8cf66e7c5689d6cf7fe5a"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

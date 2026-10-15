@@ -30,8 +30,9 @@ type exeControl struct {
 	// (in place of exeErr): an empty invocation with no error is a unit
 	// that exited before root observed it.
 	exeAnswer  func(instancectl.StagedExe) (string, error)
-	stopGens   int   // StopGen calls
-	stopGenErr error // what StopGen answers
+	stopGens   int                     // StopGen calls
+	stopGenErr error                   // what StopGen answers
+	cmdExes    []instancectl.StagedExe // Cmd (a zero StagedExe: the live link) and CmdExe calls
 }
 
 func (c *exeControl) Start(_ context.Context, _ string, role instancectl.Role, _ int64) (string, error) {
@@ -56,6 +57,21 @@ func (c *exeControl) Sweep(context.Context) (instancectl.SweepResponse, error) {
 	return instancectl.SweepResponse{}, nil
 }
 func (c *exeControl) Ready(context.Context) error { return nil }
+func (c *exeControl) Cmd(context.Context, string, int64) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cmdExes = append(c.cmdExes, instancectl.StagedExe{})
+	return "inv-cmd", nil
+}
+func (c *exeControl) CmdExe(_ context.Context, _ string, _ int64, x instancectl.StagedExe) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cmdExes = append(c.cmdExes, x)
+	return "inv-cmd", nil
+}
+func (c *exeControl) CmdStatus(context.Context, string, string) (instancectl.CmdStatus, error) {
+	return instancectl.CmdStatus{State: instancectl.CmdDone}, nil
+}
 func (c *exeControl) StartGen(context.Context, string, uint64, int64) (string, error) {
 	return "", errors.New("test: the live-link generation start was used")
 }

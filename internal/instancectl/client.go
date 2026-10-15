@@ -25,6 +25,9 @@ const (
 	DeadlineSeed    = 150 * time.Second
 	DeadlineSweep   = 60 * time.Second
 	DeadlineReady   = 5 * time.Second
+
+	// DeadlineCmdPoll bounds GET /cmd/{host}; the server answers within 30 s.
+	DeadlineCmdPoll = 35 * time.Second
 )
 
 // Client is the agent's side of the control channel. It is plain HTTP over
@@ -188,6 +191,45 @@ func setStagedExe(q url.Values, x StagedExe) {
 func (c *Client) Stop(ctx context.Context, host string, role Role) error {
 	_, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/stop", hostRole(host, role), nil)
 	return err
+}
+
+// Cmd starts host's cmd unit and returns its invocation (run spec §5.4).
+func (c *Client) Cmd(ctx context.Context, host string, memoryMax int64) (string, error) {
+	return c.cmdQuery(ctx, host, memoryMax, nil)
+}
+
+// CmdExe is Cmd with the executable named: the serving generation's staged
+// build, which root validates and mounts in place of the live link, as for
+// the legacy sidecar (zero-downtime spec §7.5). A 403 is root's refusal,
+// reported as ErrStagedExe.
+func (c *Client) CmdExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (string, error) {
+	return c.cmdQuery(ctx, host, memoryMax, &x)
+}
+
+func (c *Client) cmdQuery(ctx context.Context, host string, memoryMax int64, x *StagedExe) (string, error) {
+	q := hostRole(host, "")
+	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
+	if x != nil {
+		q.Set("exe", x.Path)
+		q.Set("version", x.Version)
+		q.Set("digest", x.Digest)
+	}
+	var out StartResponse
+	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/cmd", q, &out)
+	if err != nil {
+		if status == http.StatusForbidden && x != nil {
+			return "", fmt.Errorf("%w: %v", ErrStagedExe, err)
+		}
+		return "", err
+	}
+	return out.InvocationID, nil
+}
+
+// CmdStatus long-polls the named invocation of host's cmd unit.
+func (c *Client) CmdStatus(ctx context.Context, host, invocation string) (CmdStatus, error) {
+	var out CmdStatus
+	_, _, err := c.do(ctx, DeadlineCmdPoll, http.MethodGet, "/cmd/"+url.PathEscape(host), url.Values{"invocation": {invocation}}, &out)
+	return out, err
 }
 
 func (c *Client) Reset(ctx context.Context, host string, role Role) error {

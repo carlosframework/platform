@@ -153,7 +153,7 @@ func (a *Service) joinRecoveryProbe(ctx context.Context, e *actEntry, p StartPol
 					e.wakeCancel()
 				}
 				if e.state == actAwake {
-					a.beginStopLocked(e)
+					a.beginStopLocked(e, StopFenced)
 				}
 			}
 			a.mu.Unlock()
@@ -191,7 +191,7 @@ func (a *Service) joinRecoveryProbe(ctx context.Context, e *actEntry, p StartPol
 			}
 			_, err = recoveryHoldVerdict(admitted, fresh, r.Box)
 			if err != nil && e.probeHeld {
-				a.beginStopLocked(e)
+				a.beginStopLocked(e, StopFenced)
 			}
 			return err
 		default:
@@ -239,11 +239,15 @@ func (a *Service) finishRecoveryProbe(e *actEntry, fence uint64, w *wokenInstanc
 	e.bounceAfterWake = false
 	if e.probeObsolete {
 		e.err = hostbox.ErrChanged
-		a.beginStopLocked(e)
+		a.beginStopLocked(e, StopFenced)
 	} else if a.shuttingDown || a.recoveryFenceChangedLocked(e) {
 		log.Printf("activator: %s recovery probe healthy, but its fence changed; stopping it", e.host)
 		e.err = ErrFenced
-		a.beginStopLocked(e)
+		why := StopFenced
+		if a.shuttingDown {
+			why = StopShutdown
+		}
+		a.beginStopLocked(e, why)
 	} else {
 		log.Printf("activator: %s recovery probe healthy; held until the source opens", e.host)
 	}
@@ -316,7 +320,7 @@ func (a *Service) reviewRecoveryHold(e *actEntry) {
 	switch {
 	case err != nil:
 		log.Printf("activator: %s recovery probe's session is over (%v); stopping it", e.host, err)
-		a.beginStopLocked(e)
+		a.beginStopLocked(e, StopFenced)
 	case open:
 		// The entry retains both the observed fence and the adapter's
 		// owning generation. Check and remove under the same lock as the
@@ -347,7 +351,15 @@ func (a *Service) reviewRecoveryHold(e *actEntry) {
 func (a *Service) retireRecoveryProbeLocked(e *actEntry) bool {
 	fenceChanged := e.probeHeld && a.recoveryFenceChangedLocked(e)
 	if e.probeObsolete || fenceChanged || e.proc == nil || e.proc.Exited() || e.rep == nil || e.rep.Err() != nil {
-		a.beginStopLocked(e)
+		why := StopFenced
+		switch {
+		case e.probeObsolete || fenceChanged:
+		case e.rep == nil || e.rep.Err() != nil:
+			why = StopLeaseLost
+		default:
+			why = StopExited
+		}
+		a.beginStopLocked(e, why)
 		return true
 	}
 	return false

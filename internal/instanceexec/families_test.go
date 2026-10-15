@@ -15,7 +15,7 @@ import (
 )
 
 // Every carlos process inside an instance unit (the probe, the trampoline
-// and its exit hook, for all three templates) runs under
+// and its exit hook, for all four templates) runs under
 // RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX. A socket of any other
 // family is refused, so code that asks for one fails on every box: the
 // probe's net.InterfaceAddrs, which is netlink, kept every box on v0.25.0

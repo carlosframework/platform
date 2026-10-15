@@ -215,7 +215,7 @@ func TestMaintenanceOrdinaryStopFailureRemainsObservable(t *testing.T) {
 	a, e, main, _, _ := maintenanceAwake(t)
 	main.err = errors.New("stop refused")
 	a.mu.Lock()
-	a.beginStopLocked(e)
+	a.beginStopLocked(e, StopIdle)
 	done := e.stopped
 	a.mu.Unlock()
 	<-done
@@ -228,14 +228,14 @@ func TestMaintenanceLaterOrdinaryStopCannotEraseUnresolvedCleanup(t *testing.T) 
 	a, e, main, _, _ := maintenanceAwake(t)
 	main.err = errors.New("earlier process may still run")
 	a.mu.Lock()
-	a.beginStopLocked(e)
+	a.beginStopLocked(e, StopIdle)
 	done := e.stopped
 	a.mu.Unlock()
 	<-done
 	replacement := &actEntry{host: e.host, route: e.route, state: actAwake, proc: &maintenanceProc{}, sidecar: &maintenanceProc{}, rep: &maintenanceRep{}}
 	a.mu.Lock()
 	a.entries[e.host] = replacement
-	a.beginStopLocked(replacement)
+	a.beginStopLocked(replacement, StopIdle)
 	done = replacement.stopped
 	a.mu.Unlock()
 	<-done
@@ -693,7 +693,7 @@ func TestStopUncertainCoversLiveEntriesAndIncompleteHistory(t *testing.T) {
 	// entry but leaves an incomplete observation in stopHistory.
 	main.err = errors.New("stop refused")
 	a.mu.Lock()
-	a.beginStopLocked(e)
+	a.beginStopLocked(e, StopIdle)
 	done := e.stopped
 	a.mu.Unlock()
 	<-done

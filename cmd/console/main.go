@@ -456,6 +456,9 @@ func serve() {
 	// The temporary-app expiry pass (internal/console/expirypass.go). Same
 	// placement rule as every pass above: started here, never in NewServer.
 	go srv.RunClaimWorker(context.Background(), "StartExpiryPass")
+	// The run sweep (internal/console/runsweep.go): expires queued runs,
+	// ends lost ones, deletes a day-old run's objects. Same placement rule.
+	go srv.RunClaimWorker(context.Background(), "StartRunSweep")
 	// The relay's writer lease and its converging reconcile
 	// (internal/console/relayops.go). Same placement rule as every pass
 	// above, and it returns immediately when CARLOS_RELAY_REGIONS is empty —

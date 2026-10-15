@@ -404,7 +404,7 @@ func TestTheGenerationsFileIsUnchangedWithTheFlagOff(t *testing.T) {
 	a.sweepOnce()
 	check("after a sweep")
 	a.mu.Lock()
-	a.beginStopLocked(a.entries["one.example.com"])
+	a.beginStopLocked(a.entries["one.example.com"], StopIdle)
 	a.mu.Unlock()
 	waitFor(t, "the instance's stop", func() bool {
 		a.mu.Lock()

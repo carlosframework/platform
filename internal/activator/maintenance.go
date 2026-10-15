@@ -165,7 +165,7 @@ func (a *Service) fenceAndStop(ctx context.Context, host string, generation uint
 			}
 			wait = e.ready
 		case actAwake:
-			a.beginStopLocked(e)
+			a.beginStopLocked(e, StopFenced)
 			wait = e.stopped
 		case actStopping:
 			wait = e.stopped

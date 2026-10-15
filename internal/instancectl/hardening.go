@@ -52,6 +52,16 @@ const (
 // anything else found in live/ is removed all the same, because live/ is
 // bound into a tenant.
 func ensureExe(root, iid, target, name string) error {
+	return ensureExeAs(root, iid, target, name, "app", "live")
+}
+
+// ensureExeAs is ensureExe with the two sources named: app and live under
+// root/<iid>/. The cmd template binds its own pair (CmdExeApp, CmdExeLive;
+// merge ruling M4), so a command's start and an instance's or sidecar's
+// start never write a source the other is about to bind. Inside the
+// namespace both pairs are bound at the same places, so the link in live
+// is ../app either way.
+func ensureExeAs(root, iid, target, name, app, liveName string) error {
 	if root == "" {
 		return errors.New("no exe root")
 	}
@@ -60,7 +70,7 @@ func ensureExe(root, iid, target, name string) error {
 		return fmt.Errorf("exe: %q/%q is not a name", iid, name)
 	}
 	dir := filepath.Join(root, iid)
-	live := filepath.Join(dir, "live")
+	live := filepath.Join(dir, liveName)
 	for _, d := range []string{root, dir, live} {
 		if err := os.Mkdir(d, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
@@ -73,7 +83,7 @@ func ensureExe(root, iid, target, name string) error {
 			return fmt.Errorf("exe: %s is not a directory", d)
 		}
 	}
-	if err := replaceLink(filepath.Join(dir, "app"), target); err != nil {
+	if err := replaceLink(filepath.Join(dir, app), target); err != nil {
 		return err
 	}
 	if err := replaceLink(filepath.Join(live, name), "../app"); err != nil {
