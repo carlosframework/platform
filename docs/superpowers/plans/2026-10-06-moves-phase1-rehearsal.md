@@ -548,8 +548,13 @@ reached the stopped position). The target box logs both:
 `eu-west-2`, box `carlos-dev-uk`, data bucket
 `carlos-dev-uk-640012953448` (platform-infrastructure#42). Before Run 1:
 
-- [ ] Bootstrap `carlos-dev-uk`.
-- [ ] Copy the SSM parameters a dev box reads at boot to `eu-west-2`.
+- [x] Bootstrap `carlos-dev-uk`. Done 2026-10-15: box `dennis-stenciling`
+  on v0.27.3, with `CARLOS_SWAP=overlap` and `CARLOS_REGION=uk`.
+- [x] SSM parameters: nothing to copy. No box reads SSM at boot or at
+  runtime. Never copy `/carlos/release-key` to a region whose host role can
+  read `/carlos/*`. In `eu-west-2` the `carlos-dev-uk` role can.
+- [ ] `carlos-dev-uk` needs the dev console's `CARLOS_SECRETS_KEY` before
+  Run 1 (T2 and config sync). This needs Paul's go.
 - [ ] `CARLOS_REGION_HA=true` on `carlos-dev-ie` and `carlos-dev-uk`, and
   `CARLOS_AWS_ACCOUNT` on the dev console.
 - [ ] Keep `carlos-dev-ie-b` ineligible: no `CARLOS_REGION_HA` in its
