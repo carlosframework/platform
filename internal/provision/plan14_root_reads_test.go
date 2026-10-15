@@ -735,6 +735,12 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "10e024eccd584f40b64e959a105c551302585e3e14e55104fc250dae5960898a"
+	// Census overlay hostfiles-cap-236 (amadan #236): envelope-only, for
+	// hostfiles exporting its cap rule as RestorableWithinCap. No root-read
+	// unit changed or was added, so the legacy seal above stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-hostfiles-cap-236.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

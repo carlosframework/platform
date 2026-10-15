@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,5 +113,30 @@ func TestRunStopsOnAManifestItCannotCommit(t *testing.T) {
 	after, _, err := s.Get(context.Background(), ManifestKey(pfx))
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("something was committed: %v", err)
+	}
+}
+
+// RestorableWithinCap is the readers' rule, exported for the checks made
+// before work that needs a manifest restored (#236): an entry of any kind
+// past the cap, live, tombstoned or skipped, is ErrTooDeep, and every
+// reader refuses the same manifest.
+func TestRestorableWithinCapIsTheReadersRule(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	for name, e := range map[string]Entry{
+		"live":      {Object: pfx + objectKey(1, sha), SHA256: sha, Seq: 1, Size: 1},
+		"tombstone": {Seq: 1, Deleted: true},
+		"skipped":   {Seq: 1, Skipped: "too-large"},
+	} {
+		past := Manifest{V: ManifestVersion, Seq: 1, Entries: map[string]Entry{pathOfBytes(MaxPathBytes + 1): e}, Platform: map[string]Entry{}}
+		if err := RestorableWithinCap(past); !errors.Is(err, ErrTooDeep) {
+			t.Fatalf("%s past the cap: %v", name, err)
+		}
+		if err := ValidateManifest(past, []string{pfx}); !errors.Is(err, ErrTooDeep) {
+			t.Fatalf("%s past the cap, ValidateManifest: %v", name, err)
+		}
+		at := Manifest{V: ManifestVersion, Seq: 1, Entries: map[string]Entry{pathOfBytes(MaxPathBytes): e}, Platform: map[string]Entry{}}
+		if err := RestorableWithinCap(at); err != nil {
+			t.Fatalf("%s at the cap: %v", name, err)
+		}
 	}
 }

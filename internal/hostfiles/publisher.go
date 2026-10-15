@@ -57,6 +57,14 @@ func Open(ctx context.Context, s release.Store, prefix string) (*Publisher, erro
 	return &Publisher{s: s, prefix: prefix, man: m, etag: etag, next: m.Seq}, nil
 }
 
+// RestorableWithinCap is the check a caller makes before it starts work
+// that will need m restored (a move's cut, the claim's files backfill):
+// every entry path of m, live, tombstoned or skipped, within the tree's
+// length cap. A manifest that fails it is ErrTooDeep: no reader accepts
+// it, so an operator replaces it before anything that needs it starts
+// (#236, Paul's ruling of 2026-10-15).
+func RestorableWithinCap(m Manifest) error { return manifestWithinCap(m) }
+
 // manifestWithinCap holds every entry path of m to withinTreeCap, the cap
 // the readers apply: Open refuses to continue a manifest that fails it,
 // and Commit refuses to write one.
