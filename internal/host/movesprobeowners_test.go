@@ -25,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease/leasetest"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/moves/archive"
+	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -71,6 +72,32 @@ type poFixture struct {
 	inc              string
 	snapshotVersion  string
 	sourceGeneration string
+	// The move's sides (poSides): the source box and its engine region, the
+	// target box, its engine region (its roster name) and its placement
+	// code, the claim's intent "to" and the fleet's home designation.
+	poSides
+}
+
+// poSides names the fixture's two boxes. The default is ie-box in ie to
+// uk-box in uk; poIntoHome is a move from ca-box in ca into the home
+// region, whose box home-box has the roster name ie, the record code "" and
+// the claim's to @home (home part 2).
+type poSides struct {
+	srcBox, srcRegion                 string
+	dstBox, dstEngine, dstCode, dstTo string
+	home                              string
+}
+
+var poNamed = poSides{srcBox: "ie-box", srcRegion: "ie", dstBox: "uk-box", dstEngine: "uk", dstCode: "uk", dstTo: "uk"}
+
+// poOption adjusts the fixture's sides before it is built.
+type poOption func(*poSides)
+
+// poIntoHome is a move from ca-box into the home region: the target is
+// home-box, its roster name ie, the record's code "" and the claim's to the
+// placement-derived @home, with the fleet's home designation ie.
+func poIntoHome(s *poSides) {
+	*s = poSides{srcBox: "ca-box", srcRegion: "ca", dstBox: "home-box", dstEngine: "ie", dstCode: "", dstTo: park.PlacementRegion(""), home: "ie"}
 }
 
 // poFlipClaim is the claim as the flip leaves it (moves §7.5): landing at
@@ -79,17 +106,21 @@ type poFixture struct {
 func (f *poFixture) poFlipClaim() *hostclaim.Claim {
 	f.t.Helper()
 	journal := map[string]string{hostclaim.JournalSeal: f.seal.Encode(), hostclaim.JournalCutSession: "15", hostclaim.JournalEvidenceSource: "moves/bab/jam/" + poHost + "/" + poOp + "/stopped-source.json", hostclaim.JournalSourceStamp: "15", hostclaim.JournalSrcGen: "src"}
+	intent := map[string]string{"to": f.dstTo, "source": f.srcBox, "target": f.dstBox}
+	if f.home != "" {
+		intent["home_region"] = f.home
+	}
 	c := &hostclaim.Claim{V: 2, Host: poHost, Gen: 19,
-		Holder: &hostclaim.Holder{Family: "instance", Key: "apps/bab/jam/instances/" + poHost + ".json", Account: "bab", App: "jam", CreatedAt: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), Incarnation: f.inc, Location: "instances/" + poHost, Generation: "src", Stamp: 18, Session: 15, WriterBox: "ie-box",
-			Admissions: []hostclaim.AdmissionRecord{{Session: 15, Box: "ie-box", Generation: "src", Predecessor: "", Region: "ie", Mode: "cold"}}},
-		Op: hostclaim.Op{Kind: hostclaim.KindLanding, ID: poOp, Phase: hostclaim.PhaseLandingProbing, Exec: "uk-box", Participants: []string{"ie-box", "uk-box"}, Intent: map[string]string{"to": "uk", "source": "ie-box", "target": "uk-box"}, Journal: journal}}
+		Holder: &hostclaim.Holder{Family: "instance", Key: "apps/bab/jam/instances/" + poHost + ".json", Account: "bab", App: "jam", CreatedAt: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), Incarnation: f.inc, Location: "instances/" + poHost, Generation: "src", Stamp: 18, Session: 15, WriterBox: f.srcBox,
+			Admissions: []hostclaim.AdmissionRecord{{Session: 15, Box: f.srcBox, Generation: "src", Predecessor: "", Region: f.srcRegion, Mode: "cold"}}},
+		Op: hostclaim.Op{Kind: hostclaim.KindLanding, ID: poOp, Phase: hostclaim.PhaseLandingProbing, Exec: f.dstBox, Participants: []string{f.srcBox, f.dstBox}, Intent: intent, Journal: journal}}
 	if err := c.Validate(); err != nil {
 		f.t.Fatal(err)
 	}
 	return c
 }
 
-func newPOFixture(t *testing.T) *poFixture {
+func newPOFixture(t *testing.T, opts ...poOption) *poFixture {
 	t.Helper()
 	// Claim Plan 15: admissions through the real CAS record their origin
 	// under both switches; the real C8's proof reads that record.
@@ -100,7 +131,10 @@ func newPOFixture(t *testing.T) *poFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &poFixture{t: t, claims: release.NewDirStore(t.TempDir()), bucket: leasetest.NewVersionedBucket(), dataDir: t.TempDir(), files: t.TempDir(), inc: inc}
+	f := &poFixture{t: t, claims: release.NewDirStore(t.TempDir()), bucket: leasetest.NewVersionedBucket(), dataDir: t.TempDir(), files: t.TempDir(), inc: inc, poSides: poNamed}
+	for _, o := range opts {
+		o(&f.poSides)
+	}
 	f.bucket.AddBucket("data")
 	f.seal = moves.Seal{V: moves.SealVersion, N: 42, FromDB: true, SrcCovered: true, SealedAt: at, LeaseUntil: at.Add(time.Minute),
 		Replica: []moves.SealedObject{{Key: "moves/" + poHost + "/" + poOp + "/replica/0009/" + ltx.FormatFilename(1, 42), VersionID: "v1", Size: int64(ltx.HeaderSize)}},
@@ -149,22 +183,24 @@ func newPOFixture(t *testing.T) *poFixture {
 	pins := mpPins()
 	pins.EnvReport = "sha256:env"
 	deadline := time.Date(2026, 10, 9, 12, 10, 0, 0, time.UTC)
-	f.rec = &provision.Record{Host: poHost, Account: "bab", App: "jam", Region: "uk",
-		Move: &provision.MoveState{ID: poOp, Incarnation: inc, From: "ie", To: "uk", State: provision.MoveLanding, LandingPhase: provision.LandProbing, Inputs: pins, CutDeadline: &deadline,
+	f.rec = &provision.Record{Host: poHost, Account: "bab", App: "jam", Region: f.dstCode,
+		Move: &provision.MoveState{ID: poOp, Incarnation: inc, From: f.srcRegion, To: f.dstCode, State: provision.MoveLanding, LandingPhase: provision.LandProbing, Inputs: pins, CutDeadline: &deadline,
 			Landing: &provision.MoveLandingJournal{Attempts: 1, InstalledDBSHA256: "sha256:" + f.manifest.DBSHA256}}}
 	f.launch = ClaimServingLaunch{Identity: hostwrite.Identity{Config: "sha256:snapshot", Release: "sha256:bytes"}, Executable: "/opt/carlos/live/" + poHost, ExecutableSHA256: strings.Repeat("b", 64), Args: []string{"--socket", f.route.Socket, "--db", f.route.DBPath}, Env: []string{"A=1", "CARLOS_MOVE_PROBE=0"}, Version: pins.Release}
 	pins.EnvReport = envDigest(poEnvKey, f.launch.Env)
 	f.admitted = 3
 	f.renderETags, f.renderOverlay = pins.BundleETags, pins.OverlayETag
-	f.owners = &movesProbeOwners{Claims: f.claims, Data: f.bucket, Bucket: "data", Region: "uk", Box: "uk-box", DataDir: f.dataDir,
+	f.owners = &movesProbeOwners{Claims: f.claims, Data: f.bucket, Bucket: "data", Region: f.dstEngine, Box: f.dstBox, DataDir: f.dataDir,
 		Records:   func(context.Context, string, string, string) (*provision.Record, error) { f.reads++; return f.rec, nil },
 		ReadyPath: func(context.Context, string, string) (string, error) { return "/healthz", nil },
 		FilesDir:  func(string) (string, string) { return f.files, filepath.Join(f.dataDir, poHost+".env") },
 		Markers:   plan9D5Markers{f.bucket},
 		Route:     func(string) (*registry.Route, error) { rt := f.route; return &rt, nil },
-		Launch: func(context.Context, registry.Route) (ClaimServingLaunch, error) {
+		// The launch and its env report, made from the same env as the
+		// production launch source makes it (claimMoveLaunchSource).
+		Launch: func(context.Context, registry.Route) (ClaimServingLaunch, moves.EnvReport, error) {
 			f.launches++
-			return f.launch, nil
+			return f.launch, moves.ReportLaunch(poEnvKey, launchVars(f.launch.Env), nil), nil
 		},
 		EnvKey:   poEnvKey,
 		Admitted: func(context.Context, *provision.Record) (int, error) { return f.admitted, nil },
@@ -189,6 +225,10 @@ func newPOFixture(t *testing.T) *poFixture {
 		},
 		NewID: func() string { f.seq++; return fmt.Sprintf("fresh%d", f.seq) },
 		Now:   func() time.Time { return time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC) }}
+	if f.home != "" {
+		// The target is the home box: the roster grants it the alias.
+		f.owners.HomeRegion, f.owners.FleetHomeRegion = f.home, f.home
+	}
 	// The C8 provider is the real one over the fixture's bucket, as the
 	// claim assembly binds it (whole-branch fixes, item 1).
 	f.owners.Files = f.realC8()
@@ -862,8 +902,8 @@ func TestMovesProbeOwnersThroughTheClaimRuntime(t *testing.T) {
 		ReadyPath: func(context.Context, string, string) (string, error) { return "/ready", nil },
 		FilesDir:  func(string) (string, string) { return filesDir, "" },
 		Route:     func(string) (*registry.Route, error) { rt := route; return &rt, nil },
-		Launch: func(context.Context, registry.Route) (ClaimServingLaunch, error) {
-			return ClaimServingLaunch{Executable: "/usr/bin/true", ExecutableSHA256: strings.Repeat("a", 64), Env: []string{"A=1"}, Version: pins.Release}, nil
+		Launch: func(context.Context, registry.Route) (ClaimServingLaunch, moves.EnvReport, error) {
+			return ClaimServingLaunch{Executable: "/usr/bin/true", ExecutableSHA256: strings.Repeat("a", 64), Env: []string{"A=1"}, Version: pins.Release}, moves.ReportLaunch(poEnvKey, map[string]string{"A": "1"}, nil), nil
 		},
 		EnvKey:   poEnvKey,
 		Admitted: MovesRecordAdmittedAttempts,

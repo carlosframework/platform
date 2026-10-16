@@ -112,19 +112,23 @@ type movesProbeOwners struct {
 	Markers  ClaimMarkerStore
 	Route    func(host string) (*registry.Route, error)
 	// Launch is the held row's launch: the live executable, its digest,
-	// arguments, environment and version (the claim's launch snapshot).
-	Launch func(context.Context, registry.Route) (ClaimServingLaunch, error)
-	// EnvKey is the env report's HMAC key (moves.ReportKeyFromSecrets). The
-	// pin is checked against moves.ReportEnv(EnvKey, env) of the selected
-	// launch's own environment, so no report can be decoupled from what
-	// runs (fix round 1, finding 3). Normalisation contract: env is the
-	// launch's K=V list, last value wins (childEnv's dedupe), with the
-	// probe-only variables (probeOnlyVars: CARLOS_MOVE_PROBE) removed,
-	// since the source never ran with them and the probe adds
-	// CARLOS_MOVE_PROBE=1 after the pin. The production Launch must
-	// therefore be the env the readiness pin was reported over
-	// (ExecBackend.LaunchEnvironment's composition; claim Plan 10's launch
-	// accessor).
+	// arguments, environment and version (the claim's launch snapshot), and
+	// the moves env report of that same environment, computed at capture
+	// from the one composition that produced the env (claimMoveLaunchSource:
+	// ExecBackend.LaunchLayers, moves.ReportLaunch). The report's Digest is
+	// the launch's move-portable pin. It is the moves owners' own value:
+	// never persisted, and never digested by the claim (fix round 4).
+	Launch func(context.Context, registry.Route) (ClaimServingLaunch, moves.EnvReport, error)
+	// EnvKey is the env report's HMAC key (moves.ReportKeyFromSecrets), the
+	// key Launch's report is made with. The pin is checked against the
+	// report of the selected launch's own environment, so no report can be
+	// decoupled from what runs (fix round 1, finding 3). Normalisation
+	// contract: the report covers the launch's K=V list, last value wins
+	// (childEnv's dedupe), with the probe-only variables (probeOnlyVars:
+	// CARLOS_MOVE_PROBE) removed, since the source never ran with them and
+	// the probe adds CARLOS_MOVE_PROBE=1 after the pin, and its digest is the
+	// move-portable one (moves.PortableDigest). The production Launch is this
+	// box's own composition (claim Plan 10's launch accessor).
 	EnvKey []byte
 	// Admitted is the number of probe attempts T11 admitted (H10).
 	Admitted func(context.Context, *provision.Record) (int, error)
@@ -153,6 +157,13 @@ type movesProbeOwners struct {
 
 	mu        sync.Mutex
 	published map[string]ClaimPublicationReceipt
+	// envPins are the move-portable pins Select captured, by host, each
+	// bound to the exact launch environment it was computed for
+	// (captureEnvPin): what Materialize checks the same inputs against.
+	// Memory only, never persisted, never digested by the claim. Each lives
+	// as long as its wake (holdEnvPin) and never past its deadline.
+	envPins   map[string]capturedEnvPin
+	envPinSeq uint64
 	// fences are the admitted spawn selections Materialize ran under, by
 	// host and session: the live fence for the session's marker writes.
 	fences map[string]hostwrite.Work
@@ -331,9 +342,122 @@ func (m *movesProbeOwners) admissible(ctx context.Context, v probeLanding) error
 // readiness pin never saw.
 var probeOnlyVars = map[string]bool{"CARLOS_MOVE_PROBE": true}
 
-// envDigest is the env report digest of a launch environment, normalised
-// as EnvKey's comment states.
-func envDigest(key []byte, env []string) string {
+// capturedEnvPin is a launch environment's move-portable pin as Select
+// computed it at capture (Launch's report), bound to that environment by
+// its fingerprint. seq names this capture, so the end of an earlier wake
+// never drops a later one; until is the wake's deadline, after which the
+// entry is gone whether or not the wake ever reached Materialize; held is
+// set once its wake's start loop holds it (holdEnvPin).
+type capturedEnvPin struct {
+	env, pin string
+	seq      uint64
+	until    time.Time
+	held     bool
+}
+
+// envPinHold bounds a captured pin whose wake names no deadline (the
+// committed wake's policy).
+const envPinHold = 15 * time.Minute
+
+// envFingerprint identifies a launch environment exactly: every entry, in
+// order.
+func envFingerprint(env []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(env, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+// captureEnvPin records the pin Select computed for the inputs it returns
+// (env is ClaimLaunchInputs.Env), replacing any earlier one for host. The
+// entry lasts until its wake ends (holdEnvPin) and never past deadline (the
+// wake's StartPolicy.Deadline, or envPinHold when it names none): a wake
+// abandoned before Materialize leaves nothing behind longer than that.
+// Every capture first drops the expired entries.
+func (m *movesProbeOwners) captureEnvPin(host string, env []string, pin string, deadline time.Time) {
+	now := m.now()
+	if deadline.IsZero() {
+		deadline = now.Add(envPinHold)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.envPins == nil {
+		m.envPins = map[string]capturedEnvPin{}
+	}
+	m.pruneEnvPins(now)
+	m.envPinSeq++
+	m.envPins[host] = capturedEnvPin{env: envFingerprint(env), pin: pin, seq: m.envPinSeq, until: deadline}
+}
+
+// now is the owners' clock, the wall clock when none is set.
+func (m *movesProbeOwners) now() time.Time {
+	if m.Now == nil {
+		return time.Now()
+	}
+	return m.Now()
+}
+
+// pruneEnvPins drops the entries past their deadline. m.mu is held.
+func (m *movesProbeOwners) pruneEnvPins(now time.Time) {
+	for host, c := range m.envPins {
+		if !now.Before(c.until) {
+			delete(m.envPins, host)
+		}
+	}
+}
+
+// capturedPin is the pin Select captured for exactly env on host; false
+// when Select captured none for it in this process, or it has expired
+// (Materialize then refuses, fail closed).
+func (m *movesProbeOwners) capturedPin(host string, env []string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneEnvPins(m.now())
+	c, ok := m.envPins[host]
+	if !ok || c.env != envFingerprint(env) {
+		return "", false
+	}
+	return c.pin, true
+}
+
+// holdEnvPin ties host's captured pin to its wake: ctx is the context the
+// activator's start loop passes Materialize, which it cancels when the
+// wake ends, completed, failed or abandoned. Every retry of the same
+// launch runs under the same context and finds the entry; the end of the
+// wake drops it, and never a later capture for the same host (seq). Held
+// once per capture.
+func (m *movesProbeOwners) holdEnvPin(ctx context.Context, host string) {
+	m.mu.Lock()
+	c, ok := m.envPins[host]
+	if !ok || c.held {
+		m.mu.Unlock()
+		return
+	}
+	c.held = true
+	m.envPins[host] = c
+	m.mu.Unlock()
+	seq := c.seq
+	context.AfterFunc(ctx, func() { m.dropEnvPin(host, seq) })
+}
+
+// dropEnvPin removes host's captured pin if it is still capture seq.
+func (m *movesProbeOwners) dropEnvPin(host string, seq uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, ok := m.envPins[host]; ok && c.seq == seq {
+		delete(m.envPins, host)
+	}
+}
+
+// localEnvDigest is the digest of the whole launch environment, every
+// variable but the probe-only ones (moves.LocalDigest): the recovery's
+// check against inputs this same box recorded just before the wake (fix
+// round 2, platform-1e's same-box rule).
+func localEnvDigest(key []byte, env []string) string {
+	return moves.LocalDigest(key, launchVars(env))
+}
+
+// launchVars is a launch's K=V list as a map, last value wins, the
+// probe-only variables dropped.
+func launchVars(env []string) map[string]string {
 	vars := map[string]string{}
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
@@ -342,7 +466,7 @@ func envDigest(key []byte, env []string) string {
 		}
 		vars[k] = v
 	}
-	return moves.ReportEnv(key, vars).Digest
+	return vars
 }
 
 // manifestDigest is install.json's digest: the build writes the manifest
@@ -549,7 +673,7 @@ func (m *movesProbeOwners) Select(ctx context.Context, rt registry.Route, o host
 		if p.Probe || p.Prepared != nil || p.Inputs != nil {
 			return ClaimLaunchInputs{}, hostbox.ErrUnsupported
 		}
-		return m.selectCommitted(ctx, rt, o, v)
+		return m.selectCommitted(ctx, rt, o, v, p.Deadline)
 	}
 	if !p.Probe {
 		return ClaimLaunchInputs{}, hostbox.ErrUnsupported
@@ -601,7 +725,7 @@ func (m *movesProbeOwners) Select(ctx context.Context, rt registry.Route, o host
 	}
 	// The launch-input pin at spawn: the authoritative check, after
 	// readiness's (Plan 2's configured), since the inputs can change between.
-	l, err := m.Launch(ctx, rt)
+	l, report, err := m.Launch(ctx, rt)
 	if err != nil {
 		return ClaimLaunchInputs{}, err
 	}
@@ -611,12 +735,17 @@ func (m *movesProbeOwners) Select(ctx context.Context, rt registry.Route, o host
 	if l.Version != pins.Release {
 		return ClaimLaunchInputs{}, probeInputsChanged()
 	}
-	if pins.EnvReport == "" || envDigest(m.EnvKey, l.Env) != pins.EnvReport {
+	// A v1 pin is refused whatever it hashes: it cannot tell an instance's
+	// box variable from the box's (moves.EnvReportVersion). The launch's own
+	// pin is its report's, computed at capture with its env.
+	if !moves.CurrentEnvPin(pins.EnvReport) || report.Digest != pins.EnvReport {
 		return ClaimLaunchInputs{}, probeInputsChanged()
 	}
-	return ClaimLaunchInputs{Roles: []string{"main"}, Identity: launchIdentity(pins), Baseline: plan, Admission: admission,
+	in := ClaimLaunchInputs{Roles: []string{"main"}, Identity: launchIdentity(pins), Baseline: plan, Admission: admission,
 		Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: probeEnv(l.Env),
-		DBPath: rt.DBPath, Version: l.Version, Staged: l.Staged, Limit: l.Limit, Prepared: prepared, ReadyPath: ready}, nil
+		DBPath: rt.DBPath, Version: l.Version, Staged: l.Staged, Limit: l.Limit, Prepared: prepared, ReadyPath: ready}
+	m.captureEnvPin(rt.Host, in.Env, report.Digest, p.Deadline)
+	return in, nil
 }
 
 // AdmissionEvidence re-derives Select's admission against the observation
@@ -730,6 +859,10 @@ func (m *movesProbeOwners) Materialize(ctx context.Context, o hostclaim.Observed
 	if recoveryKind(o) {
 		return m.recovery().Materialize(ctx, o, in, work)
 	}
+	// The captured pin lives as long as this wake: every start attempt
+	// materializes under the start loop's context, which ends with the
+	// wake, completed, failed or abandoned.
+	m.holdEnvPin(ctx, o.Host)
 	v, err := m.landing(ctx, o)
 	if err != nil {
 		return err
@@ -793,7 +926,9 @@ func (m *movesProbeOwners) Materialize(ctx context.Context, o hostclaim.Observed
 	if err := m.Release(ctx, rt, pins.Release, heldIdentityWork{Work: released, ID: hostwrite.Identity{Release: pins.Release}}); err != nil {
 		return err
 	}
-	if envDigest(m.EnvKey, in.Env) != pins.EnvReport {
+	// The launch Materialize prepares is the one Select pinned: its env's
+	// pin as captured (captureEnvPin), never recomputed from another read.
+	if pin, ok := m.capturedPin(o.Host, in.Env); !ok || !moves.CurrentEnvPin(pins.EnvReport) || pin != pins.EnvReport {
 		return probeInputsChanged()
 	}
 	m.recordFence(o.Host, h.Session, work)
@@ -1394,7 +1529,7 @@ func (m *movesProbeOwners) committedAdmission(o hostclaim.Observed, v probeLandi
 		NewGeneration: gen, KeepStamp: h.Stamp > h.Session, Region: m.Region, PredecessorRegion: predecessor, RemoteMaxTXID: plan.MaxTXID}, nil
 }
 
-func (m *movesProbeOwners) selectCommitted(ctx context.Context, rt registry.Route, o hostclaim.Observed, v probeLanding) (ClaimLaunchInputs, error) {
+func (m *movesProbeOwners) selectCommitted(ctx context.Context, rt registry.Route, o hostclaim.Observed, v probeLanding, deadline time.Time) (ClaimLaunchInputs, error) {
 	if err := committedRoute(rt, o.Host, v.op); err != nil {
 		return ClaimLaunchInputs{}, err
 	}
@@ -1410,7 +1545,7 @@ func (m *movesProbeOwners) selectCommitted(ctx context.Context, rt registry.Rout
 	if err != nil {
 		return ClaimLaunchInputs{}, err
 	}
-	l, err := m.Launch(ctx, rt)
+	l, report, err := m.Launch(ctx, rt)
 	if err != nil {
 		return ClaimLaunchInputs{}, err
 	}
@@ -1420,17 +1555,19 @@ func (m *movesProbeOwners) selectCommitted(ctx context.Context, rt registry.Rout
 	// The committed wake runs the move's pinned inputs (InputPolicy), judged
 	// on the launch itself: its environment's report and its release.
 	pins := v.rec.Move.Inputs
-	id := committedLaunchIdentity(m.EnvKey, l.Env, l.Version)
-	if pins.EnvReport == "" || id != pinnedLaunchIdentity(pins) {
+	id := committedLaunchIdentity(report.Digest, l.Version)
+	if !moves.CurrentEnvPin(pins.EnvReport) || id != pinnedLaunchIdentity(pins) {
 		return ClaimLaunchInputs{}, fmt.Errorf("%w: the launch is not the move's pinned inputs", hostbox.ErrChanged)
 	}
 	admission, err := m.committedAdmission(o, v, gen, plan)
 	if err != nil {
 		return ClaimLaunchInputs{}, err
 	}
-	return ClaimLaunchInputs{Roles: []string{"main"}, Identity: id, Baseline: plan, Admission: admission,
+	in := ClaimLaunchInputs{Roles: []string{"main"}, Identity: id, Baseline: plan, Admission: admission,
 		Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: withoutProbeVars(l.Env),
-		DBPath: rt.DBPath, Version: l.Version, Staged: l.Staged, Limit: l.Limit}, nil
+		DBPath: rt.DBPath, Version: l.Version, Staged: l.Staged, Limit: l.Limit}
+	m.captureEnvPin(rt.Host, in.Env, report.Digest, deadline)
+	return in, nil
 }
 
 func (m *movesProbeOwners) committedEvidence(ctx context.Context, o hostclaim.Observed, v probeLanding, in hostclaim.Admission, baseline *genselect.Plan) error {
@@ -1458,7 +1595,8 @@ func (m *movesProbeOwners) committedEvidence(ctx context.Context, o hostclaim.Ob
 func (m *movesProbeOwners) materializeCommitted(ctx context.Context, o hostclaim.Observed, v probeLanding, in ClaimLaunchInputs, work hostwrite.Work) error {
 	// The identity is the launch that will run (in.Env, in.Version), and it
 	// is the pins'.
-	if in.Identity != committedLaunchIdentity(m.EnvKey, in.Env, in.Version) || in.Identity != pinnedLaunchIdentity(v.rec.Move.Inputs) {
+	pin, ok := m.capturedPin(o.Host, in.Env)
+	if !ok || in.Identity != committedLaunchIdentity(pin, in.Version) || in.Identity != pinnedLaunchIdentity(v.rec.Move.Inputs) {
 		return hostbox.ErrChanged
 	}
 	if err := writerFence(work, in.Identity)(ctx); err != nil {
@@ -1512,7 +1650,7 @@ func (m *movesProbeOwners) InputPolicy(ctx context.Context, c *hostclaim.Claim, 
 		rec.Move.State != provision.MoveCommitted || rec.Move.Inputs == nil || rec.Move.Inputs.Release == "" {
 		return hostbox.ErrChanged
 	}
-	if rec.Move.Inputs.EnvReport == "" || id != pinnedLaunchIdentity(rec.Move.Inputs) {
+	if !moves.CurrentEnvPin(rec.Move.Inputs.EnvReport) || id != pinnedLaunchIdentity(rec.Move.Inputs) {
 		return fmt.Errorf("%w: the committed launch is not the move's pinned inputs", hostbox.ErrChanged)
 	}
 	return nil
@@ -1523,11 +1661,11 @@ func (m *movesProbeOwners) InputPolicy(ctx context.Context, c *hostclaim.Claim, 
 const committedEnvPrefix = "launch-env:"
 
 // committedLaunchIdentity is the committed wake's identity, computed from
-// the launch that will run (fix round 2, item 2): its environment's report
-// digest under the probe's normalisation contract (envDigest: CARLOS_MOVE_PROBE
+// the launch that will run (fix round 2, item 2): its environment's
+// move-portable pin as captured with it (Launch's report, CARLOS_MOVE_PROBE
 // excluded) and its release. The input policy compares it with the pins.
-func committedLaunchIdentity(key []byte, env []string, version string) hostwrite.Identity {
-	return hostwrite.Identity{Config: committedEnvPrefix + envDigest(key, env), Release: version}
+func committedLaunchIdentity(pin, version string) hostwrite.Identity {
+	return hostwrite.Identity{Config: committedEnvPrefix + pin, Release: version}
 }
 
 // pinnedLaunchIdentity is the identity a launch matching the move's pins

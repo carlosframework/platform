@@ -46,6 +46,10 @@ type recoverHarness struct {
 	// and answers.
 	probe  func(req recoveryProbeRequest) (recoveryProbeOutcome, error)
 	probes []recoveryProbeRequest
+	// recoveryWake, when set, replaces the fake: the production adapter
+	// runs with it as the activator's recovery probe entry (home part 2,
+	// Task 4).
+	recoveryWake ClaimRecoveryProbeWake
 	// srcPage, when set, is the source's pager instead of pages.hook().
 	srcPage pageFunc
 	rcAt    string
@@ -58,9 +62,9 @@ type recoverHarness struct {
 // release: dirty makes the target's state differ from what it installed, so
 // its release is dirty and its return a snapshot. The caller rolls back and
 // runs the target's pass.
-func newRecoverHarness(t *testing.T, dirty bool) *recoverHarness {
+func newRecoverHarness(t *testing.T, dirty bool, opts ...p1Option) *recoverHarness {
 	t.Helper()
-	h := &recoverHarness{rollbackHarness: newRollbackHarness(t)}
+	h := &recoverHarness{rollbackHarness: newRollbackHarness(t, opts...)}
 	if dirty {
 		h.targetChanged(t)
 	}
@@ -102,7 +106,8 @@ func (h *recoverHarness) released(t *testing.T) *provision.MoveRollback {
 func (h *recoverHarness) sourceCfg(t *testing.T) moveCfg {
 	t.Helper()
 	c := h.landingCfg(t)
-	c.Region, c.Box, c.OwnBucket, c.OwnBucketRegion = "ie", "ie-box", "data-ie", "eu-west-1"
+	c.Region, c.Box, c.OwnBucket, c.OwnBucketRegion = h.src, h.srcBox, h.srcBucket, h.srcAWS
+	c.ParkHomeRegion = ""
 	c.DataDir = h.sdir
 	c.OptDir = h.optDir
 	c.OwnsRoute = func(host string) bool { return host == p1Host }
@@ -117,8 +122,8 @@ func (h *recoverHarness) sourceCfg(t *testing.T) moveCfg {
 		return filepath.Join(h.sdir, host), filepath.Join(h.sdir, host+".env")
 	}
 	c.Guard = hostguard.Guard{DataDir: h.sdir, LockDir: h.lockDir}
-	c.Local = park.Local{DataDir: h.sdir, Box: "ie-box"}
-	c.ParkView = recordView(h.s, "ie", roleSource)
+	c.Local = park.Local{DataDir: h.sdir, Box: h.srcBox}
+	c.ParkView = recordView(h.s, park.PlacementRegion(h.src), roleSource)
 	c.RenderHeld = func(_ context.Context, _ release.Store, rt registry.Route, op string, _ *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
 		h.srcRends++
 		if err := before(h.srcRender.SHA256); err != nil {
@@ -164,8 +169,15 @@ func (h *recoverHarness) sourceCfg(t *testing.T) moveCfg {
 	if h.srcPage != nil {
 		c.Page = h.srcPage
 	}
-	c.recoveryProbe = func(ctx context.Context, _ release.Store, rec provision.Record, req recoveryProbeRequest) (recoveryProbeOutcome, error) {
+	c.recoveryProbe = func(ctx context.Context, s release.Store, rec provision.Record, req recoveryProbeRequest) (recoveryProbeOutcome, error) {
 		h.probes = append(h.probes, req)
+		if h.recoveryWake != nil {
+			// The production adapter (armRecoveryProbe's) over this worker:
+			// the box's current inputs recorded, then the wake.
+			w := h.sw
+			a := recoveryProbeAdapter{Box: w.cfg.Box, Claims: true, Route: w.cfg.Route, Current: w.recoveryInputs, Wake: h.recoveryWake}
+			return a.probe(ctx, s, rec, req)
+		}
 		if h.probe != nil {
 			return h.probe(req)
 		}
@@ -232,7 +244,7 @@ func (h *recoverHarness) opened(t *testing.T) *provision.MoveRollback {
 		t.Fatalf("opened without its stamps: %+v", rb)
 	}
 	c := h.claim(t)
-	if c.Op.Kind != hostclaim.KindRestoring || c.Op.Phase != hostclaim.PhaseOpened || c.Op.Exec != "ie-box" || c.Op.Intent["rollback"] != rb.ID {
+	if c.Op.Kind != hostclaim.KindRestoring || c.Op.Phase != hostclaim.PhaseOpened || c.Op.Exec != h.srcBox || c.Op.Intent["rollback"] != rb.ID {
 		t.Fatalf("claim: %+v", c.Op)
 	}
 	if h.srcRoute.Status != "ready" || h.srcRoute.HoldOp != "" {

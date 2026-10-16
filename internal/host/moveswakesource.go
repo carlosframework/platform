@@ -199,13 +199,13 @@ func movesReadRoute(read ClaimMoveReadAccess) func(host string) (*registry.Route
 	}
 }
 
-// movesReadLaunch is the claim's move read access as the owners' launch.
-// The owners judge the launch's environment themselves (envDigest), so the
-// access's report is not used.
-func movesReadLaunch(read ClaimMoveReadAccess) func(context.Context, registry.Route) (ClaimServingLaunch, error) {
-	return func(ctx context.Context, rt registry.Route) (ClaimServingLaunch, error) {
-		l, _, err := read.Launch(ctx, rt.Host)
-		return l, err
+// movesReadLaunch is the claim's move read access as the owners' launch,
+// with the access's env report: made from the same composition as the
+// launch's env (claimMoveLaunchSource), its digest is the launch's
+// move-portable pin, which the owners check (fix round 4).
+func movesReadLaunch(read ClaimMoveReadAccess) func(context.Context, registry.Route) (ClaimServingLaunch, moves.EnvReport, error) {
+	return func(ctx context.Context, rt registry.Route) (ClaimServingLaunch, moves.EnvReport, error) {
+		return read.Launch(ctx, rt.Host)
 	}
 }
 

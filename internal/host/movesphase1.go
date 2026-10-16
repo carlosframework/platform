@@ -972,10 +972,10 @@ func (w *movesWorker) writeSourceReport(ctx context.Context, s release.Store, re
 		key, err := moves.ReportKeyFromSecrets(cfg.SecretsKey)
 		if err != nil {
 			sr.S1 = moves.Check{Reason: s1NoSecretsKey}
-		} else if env, _, err := cfg.LaunchEnv(rec.Host); err != nil {
+		} else if env, instance, err := cfg.LaunchEnv(rec.Host); err != nil {
 			return nil, fmt.Errorf("compose the launch environment: %w", err)
 		} else {
-			sr.Env = moves.ReportEnv(key, env)
+			sr.Env = moves.ReportLaunch(key, env, instance)
 		}
 	}
 	body, err := json.Marshal(sr)

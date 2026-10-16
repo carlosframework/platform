@@ -810,7 +810,7 @@ func TestOnlyAPassingRoundRequestsTheCut(t *testing.T) {
 			archivePlainDigest = func(string, string) (string, int64, int, error) { return "", 0, 0, archive.ErrChanged }
 		},
 		"the launch environment cannot be composed": func(t *testing.T, h *phase1Harness) {
-			h.cfg.LaunchEnv = func(string) (map[string]string, []string, error) { return nil, nil, errors.New("no row") }
+			h.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) { return nil, nil, errors.New("no row") }
 		},
 		"a staging write fails": func(t *testing.T, h *phase1Harness) {
 			h.f.putSized("data-ie", "instances/"+p1Host+"/"+h.inc+"/g-cur/0000/0000000000000003-0000000000000003.ltx", "new", 10)

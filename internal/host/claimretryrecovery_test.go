@@ -130,6 +130,40 @@ type recoveryFixture struct {
 	restoreFailure  error
 	recordPrelaunch bool
 	revision        uint64
+	// box, enrollment, region and leaseRegion are the controller's box
+	// identity: box-1, enrollment-1, ie and eu-west-1 when unset. A moves
+	// fixture sets its target box's (home part 2: home-box in its roster
+	// region ie).
+	box, enrollment, region, leaseRegion string
+	// homeRegion is the writer's verified home alias (hostbox.Writer's
+	// HomeRegion), "" for none. admissionEvidence, when set, is the
+	// writer's AdmissionEvidence: the claim's owner dispatch in production
+	// (claimassembly.go), bound before the runtime is built because Build
+	// captures the writer. Unset, every admission's evidence passes.
+	homeRegion        string
+	admissionEvidence func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error
+	// fleetHomeRegion is the fleet's signed home designation the box's
+	// actor carries; with homeRegion it is the controller's own stop
+	// identity's home binding (park.VerifiedHome). "" for none.
+	fleetHomeRegion string
+}
+
+// identity is the controller's box identity, the defaults filled in.
+func (f *recoveryFixture) identity() (box, enrollment, region, leaseRegion string) {
+	box, enrollment, region, leaseRegion = "box-1", "enrollment-1", "ie", "eu-west-1"
+	if f.box != "" {
+		box = f.box
+	}
+	if f.enrollment != "" {
+		enrollment = f.enrollment
+	}
+	if f.region != "" {
+		region = f.region
+	}
+	if f.leaseRegion != "" {
+		leaseRegion = f.leaseRegion
+	}
+	return box, enrollment, region, leaseRegion
 }
 
 type recoveryController struct {
@@ -217,7 +251,8 @@ func (f *recoveryFixture) root(drain StopDrainer) ClaimStopCoordinator {
 				return StopInventory{}, err
 			}
 			h := o.Claim.Holder
-			return StopInventory{Complete: true, Host: host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: "box-1", Enrollment: "enrollment-1", DirectoryRevision: "7"}, nil
+			box, enrollment, _, _ := f.identity()
+			return StopInventory{Complete: true, Host: host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: box, Enrollment: enrollment, DirectoryRevision: "7"}, nil
 		})}
 }
 
@@ -229,10 +264,11 @@ func (f *recoveryFixture) controller(boot, controller string, pid int, start str
 	if revision == 0 {
 		revision = 7
 	}
-	local := claimStopLocal{Actor: hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: revision, Region: "ie"}, BootID: boot, ControllerID: controller, PID: pid, ProcessStart: start}
+	box, enrollment, region, leaseRegion := f.identity()
+	local := claimStopLocal{Actor: hostbox.Actor{Box: box, Enrollment: enrollment, Revision: revision, Region: region, HomeRegion: f.homeRegion, FleetHomeRegion: f.fleetHomeRegion}, BootID: boot, ControllerID: controller, PID: pid, ProcessStart: start}
 	f.peer = StopPeer{UID: 1001, PID: pid, ProcessStart: start, BootID: boot, ControllerID: controller}
 	producers := &ClaimProducerSet{}
-	w := &ClaimWakeAssembly{LeaseRegion: "eu-west-1", Inputs: recoveryInputs{f}, Manager: new(cgroup.Manager)}
+	w := &ClaimWakeAssembly{LeaseRegion: leaseRegion, Inputs: recoveryInputs{f}, Manager: new(cgroup.Manager)}
 	w.AfterAdmission = func(context.Context, hostclaim.Observed, hostclaim.Observed) error { return nil }
 	// The unprivileged state-directory fixture runs under the real selected
 	// work; ColdRestore and its generation-marker writes remain unchanged.
@@ -262,7 +298,7 @@ func (f *recoveryFixture) controller(boot, controller string, pid int, start str
 		}
 		return &activator.RoleLaunch{Target: target, Journal: f.journal}, nil
 	}
-	w.Retries = activator.ServingRetries{Claims: f.claims, Box: "box-1", Enrollment: "enrollment-1", BootID: boot, ControllerID: controller, Now: func() time.Time { return f.now }, NewID: f.newID, Inputs: func(context.Context, registry.Route) (string, error) { return "inputs", nil }}
+	w.Retries = activator.ServingRetries{Claims: f.claims, Box: box, Enrollment: enrollment, BootID: boot, ControllerID: controller, Now: func() time.Time { return f.now }, NewID: f.newID, Inputs: func(context.Context, registry.Route) (string, error) { return "inputs", nil }}
 	a := ClaimAssembly{Claims: f.claims, Launches: f.journal, Wake: w, Producers: producers, stopLocal: func(context.Context) (claimStopLocal, error) { return local, nil }}
 	a.collectStop = func(ctx context.Context, req StopRequest, drain StopDrainer) (StopResult, error) {
 		f.requests = append(f.requests, req)
@@ -273,8 +309,12 @@ func (f *recoveryFixture) controller(boot, controller string, pid int, start str
 		return validateTransportStop(req, result)
 	}
 	a.bindClaimWakeStop()
-	source := hostbox.WorkSource{Guard: f.guard, Box: "box-1", Region: "ie", Now: func() time.Time { return f.now }, Policy: func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error { return nil }, Local: func(context.Context, *hostclaim.Claim, hostbox.Selection) error { return nil }}
-	writer := hostbox.Writer{Data: f.data, Bucket: f.bucket, Claims: f.claims, Box: "box-1", Region: "ie", AdmissionEvidence: func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error { return nil }}
+	source := hostbox.WorkSource{Guard: f.guard, Box: box, Region: region, Now: func() time.Time { return f.now }, Policy: func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error { return nil }, Local: func(context.Context, *hostclaim.Claim, hostbox.Selection) error { return nil }}
+	evidence := f.admissionEvidence
+	if evidence == nil {
+		evidence = func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error { return nil }
+	}
+	writer := hostbox.Writer{HomeRegion: f.homeRegion, Data: f.data, Bucket: f.bucket, Claims: f.claims, Box: box, Region: region, AdmissionEvidence: evidence}
 	runtime, err := w.Build(t.Context(), source, writer)
 	if err != nil {
 		t.Fatal(err)

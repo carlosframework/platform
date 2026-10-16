@@ -52,12 +52,13 @@ var errEdgesIncomplete = errors.New("console: the fleet's edges files could not 
 //     (account, and the AWS region expected for the code) plus the one-box
 //     refusal below (D15). Enroll's roster check (one instance under two
 //     references) is not run;
-//   - awsRegion per code is s.regionCands(snap)'s AWSRegion (the majority
-//     of the code's eligible boxes' AWS regions); a code with none has no
+//   - awsRegion per code is regionCandidates' AWSRegion (the majority of
+//     the code's eligible boxes' AWS regions); a code with none has no
 //     eligible box;
-//   - homeName is s.cfg.HomeRegion and expectedFP is s.expectedSecretsFP(),
-//     as regionCands passes them; lost is nil (Phase 1 consumes no loss
-//     records, contract C6);
+//   - homeName is s.moveHomeName() (the name homeRegionIn translates
+//     with, so the door and the selection agree on a claim-mode fallback
+//     home) and expectedFP is s.expectedSecretsFP(); lost is nil (Phase 1
+//     consumes no loss records, contract C6);
 //   - running is nil, and chooseBox is unchanged: its spread, load and
 //     hash tie-break preferences are never reached, because a region with
 //     two eligible boxes is refused before chooseBox could choose between
@@ -81,8 +82,9 @@ func (s *Server) selectMoveBoxes(ctx context.Context, host, to, from, app string
 	if err != nil {
 		return moveSelection{}, err
 	}
+	home := s.moveHomeName()
 	aws := map[string]string{}
-	for _, c := range s.regionCands(snap) {
+	for _, c := range regionCandidates(snap, home, s.expectedSecretsFP()) {
 		aws[c.Code] = c.AWSRegion
 	}
 	roster, err := s.verifiedRoster(ctx, snap, aws, to, from)
@@ -112,7 +114,7 @@ func (s *Server) selectMoveBoxes(ctx context.Context, host, to, from, app string
 	}
 	fp := s.expectedSecretsFP()
 	for _, code := range []string{to, from} {
-		cands := eligibleBoxes(snap, roster, code, aws[code], s.cfg.HomeRegion, fp, nil)
+		cands := eligibleBoxes(snap, roster, code, aws[code], home, fp, nil)
 		if len(cands) > 1 {
 			sel.Many, sel.ManyRegion = true, s.homeRegionOut(code)
 			return sel, nil

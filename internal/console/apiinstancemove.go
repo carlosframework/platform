@@ -246,6 +246,59 @@ func stagingCodes(caps map[string]placementCapability) string {
 	return strings.Join(codes, ", ")
 }
 
+// stagingNames is stagingCodes as the Phase 1 door says it (MV-N20): each
+// code under the name a caller passes (homeRegionOut), so movePlacements'
+// folded home is listed by its name. An unnamed home has no name a caller
+// could pass and is left out, and a home that is both folded and published
+// under its name is listed once.
+func (s *Server) stagingNames(caps map[string]placementCapability) string {
+	names := make([]string, 0, len(caps))
+	for c, cap := range caps {
+		if name := s.homeRegionOut(c); name != "" && cap.Reachable && cap.Staging {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	if len(names) == 0 {
+		return "(none)"
+	}
+	return strings.Join(names, ", ")
+}
+
+// moveHomeName is the home region's configured name as the move door uses
+// it: the claim's home (dbClaimHomeRegion) on a host-claim console,
+// CONSOLE_HOME_REGION otherwise. It is the name homeRegionIn and
+// homeRegionOut translate with (they spell the rule out inline, which keeps
+// the copy gate's derivation of their sentences shallow), and box selection
+// reads the home with it, so the door and the selection agree when the
+// console's home is the claim-mode fallback.
+func (s *Server) moveHomeName() string {
+	if s.cfg.HostClaim {
+		return s.cfg.dbClaimHomeRegion()
+	}
+	return s.cfg.HomeRegion
+}
+
+// moveRegionAllowed is the manifest's allow-list for a move target. A
+// named target must be listed as it is. The home target ("") is allowed
+// when some entry names the home, read through homeRegionIn as the door
+// reads the caller's region. An empty list allows any target.
+func (s *Server) moveRegionAllowed(allowed []string, to string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	if to != "" {
+		return slices.Contains(allowed, to)
+	}
+	for _, r := range allowed {
+		if s.homeRegionIn(r) == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // homeRegionIn/Out translate between the home region's NAME (Config's
 // CONSOLE_HOME_REGION, what pickers and callers speak — issue #346) and the
 // record's "" (the unconstrained value the fleet's reconcile has always
@@ -553,12 +606,22 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusBadRequest, "invalid region")
 		return
 	}
-	if to == "" {
-		jsonError(w, http.StatusBadRequest, "moves to the home region are not supported yet. the home publishes no staging lane")
+	// Ruling R1 (home part 2): a move into the home region is admitted only
+	// on a host-claim console, whose claim pins the home's engine region
+	// (@home) under the roster's designation. The plain path refuses it
+	// before any read or write.
+	if to == "" && !s.cfg.HostClaim {
+		jsonError(w, http.StatusBadRequest, "moves into the home region need host claims. this console runs without them")
 		return
 	}
+	// toName is the target as the caller named it, which is
+	// homeRegionOut(to): homeRegionIn maps only the home's own name to "",
+	// so the round trip gives region back (Ruling R3: the caller names the
+	// home by its configured name). Every sentence below names the home so,
+	// never by the record's "".
+	toName := region
 	if to == rec.Region {
-		jsonError(w, http.StatusConflict, "the instance is already in "+s.homeRegionOut(to))
+		jsonError(w, http.StatusConflict, "the instance is already in "+toName)
 		return
 	}
 	// Both policy reads fail closed (round-4 finding 13): an unreadable
@@ -569,8 +632,8 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusServiceUnavailable, "could not read the app's instances manifest. try again")
 		return
 	}
-	if m != nil && len(m.Regions) > 0 && !slices.Contains(m.Regions, to) {
-		jsonError(w, http.StatusBadRequest, "region "+to+" is not one of this app's regions: "+strings.Join(m.Regions, ", "))
+	if m != nil && !s.moveRegionAllowed(m.Regions, to) {
+		jsonError(w, http.StatusBadRequest, "region "+toName+" is not one of this app's regions: "+strings.Join(m.Regions, ", "))
 		return
 	}
 	// Private storage is the instance's BINDING, not the app's create-time
@@ -591,13 +654,24 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	caps, published := placements(ctx, s.cfg.Releases)
+	caps, homeNamed, published := movePlacements(ctx, s.cfg.Releases, s.moveHomeName())
+	// Review Focus 5: a box that sets CARLOS_REGION to the home's name is
+	// home to the console but not to itself, so it cannot take a move into
+	// home. It is refused here, before the staging check: the home's fold
+	// takes placementless files only, so that check would answer "publishes
+	// no staging bucket", which hides what the operator has to fix. The
+	// files are not liveness-joined, so a stale file of a box that has gone
+	// refuses too (fail closed): the sentence names the file's box.
+	if to == "" && len(homeNamed) > 0 {
+		jsonError(w, http.StatusConflict, homeNamed[0]+" sets CARLOS_REGION, so it cannot take a move into the home region")
+		return
+	}
 	if !published {
 		jsonError(w, http.StatusBadRequest, "this deployment publishes no armed regions. nothing to move to")
 		return
 	}
 	if !caps[to].Reachable || !caps[to].Staging {
-		jsonError(w, http.StatusBadRequest, "region "+to+" cannot take a move in this deployment. it publishes no staging bucket. Regions that can: "+stagingCodes(caps))
+		jsonError(w, http.StatusBadRequest, "region "+toName+" cannot take a move in this deployment. it publishes no staging bucket. Regions that can: "+s.stagingNames(caps))
 		return
 	}
 	from := s.homeRegionOut(rec.Region)
@@ -618,7 +692,7 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if sel.Target == "" {
-		jsonError(w, http.StatusBadRequest, "no box in "+to+" publishes an edges file yet")
+		jsonError(w, http.StatusBadRequest, "no box in "+toName+" publishes an edges file yet")
 		return
 	}
 	if sel.Source == "" {
@@ -630,7 +704,7 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if !sel.FloorOK {
-		jsonError(w, http.StatusConflict, "a box in "+from+" or "+to+" is below the moves protocol floor. roll the platform first")
+		jsonError(w, http.StatusConflict, "a box in "+from+" or "+toName+" is below the moves protocol floor. roll the platform first")
 		return
 	}
 	inc, err := hostclaim.Incarnation(acct.Sqid, app, host, rec.CreatedAt)
@@ -727,7 +801,7 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	}
 	moving, err := hostclaim.Update(ctx, s.cfg.Releases, obs, hostclaim.BeginMove(id, addr, exec, sel.Target, to, now))
 	if err != nil {
-		moveClaimCASFailed(w, acct, app, host, to, err)
+		moveClaimCASFailed(w, acct, app, host, toName, err)
 		return
 	}
 	got, err := provision.SetRecordMove(ctx, s.cfg.Releases, acct.Sqid, app, host, start)
@@ -744,12 +818,14 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 
 // moveClaimCASFailed answers a refused or failed start CAS, plain or
 // admitted, with its recorded sentence. The error itself is only logged.
-func moveClaimCASFailed(w http.ResponseWriter, acct *Account, app, host, to string, err error) {
+// toName is the target as the caller named it (homeRegionOut), never the
+// record's "" for the home.
+func moveClaimCASFailed(w http.ResponseWriter, acct *Account, app, host, toName string, err error) {
 	switch {
 	case errors.Is(err, hostclaim.ErrRelocationFinishing):
 		jsonError(w, http.StatusConflict, "the instance's last relocation is still finishing. try again in a few minutes")
 	case errors.Is(err, hostclaim.ErrPendingChore):
-		jsonError(w, http.StatusConflict, "the instance has unfinished cleanup in "+to+". wait for it to finish")
+		jsonError(w, http.StatusConflict, "the instance has unfinished cleanup in "+toName+". wait for it to finish")
 	case errors.Is(err, hostclaim.ErrConflict), errors.Is(err, hostclaim.ErrWrongState):
 		jsonError(w, http.StatusConflict, "the host claim changed under this request. try again")
 	default:
@@ -781,9 +857,12 @@ func moveClaimCASFailed(w http.ResponseWriter, acct *Account, app, host, to stri
 func (s *Server) startClaimModeMove(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, obs hostclaim.Observed, ms provision.MoveStart, target, from, recRegion string, dir hostactors.Directory, roster hostactors.Observed) {
 	ctx := r.Context()
 	a := s.cfg.ClaimAuthority
+	// to is the record's code ("" for the home), which the claim calls
+	// receive; toName is what the sentences say (home part 2).
 	to := ms.To
+	toName := s.homeRegionOut(to)
 	if !roster.Roster.MatchesHome(s.cfg.dbClaimHomeRegion()) || !claimMoveRosterPlaces(roster.Roster, obs.Claim.Op.Exec, target, recRegion, to, s.cfg.dbClaimHomeRegion()) {
-		jsonError(w, http.StatusConflict, "the host roster does not allow this move. the source and target must be active boxes in "+from+" and "+to)
+		jsonError(w, http.StatusConflict, "the host roster does not allow this move. the source and target must be active boxes in "+from+" and "+toName)
 		return
 	}
 	fenced, err := dir.TerminationFence(ctx, roster, target, time.Now())
@@ -793,7 +872,7 @@ func (s *Server) startClaimModeMove(w http.ResponseWriter, r *http.Request, acct
 		return
 	}
 	if fenced {
-		jsonError(w, http.StatusConflict, "the host roster does not allow this move. the source and target must be active boxes in "+from+" and "+to)
+		jsonError(w, http.StatusConflict, "the host roster does not allow this move. the source and target must be active boxes in "+from+" and "+toName)
 		return
 	}
 	appID, err := s.store.ClaimAppID(acct.ID, app)
@@ -828,7 +907,7 @@ func (s *Server) startClaimModeMove(w http.ResponseWriter, r *http.Request, acct
 		case errors.Is(err, hostops.ErrPending):
 			jsonError(w, http.StatusConflict, "another operation holds this app. try again when it finishes")
 		default:
-			moveClaimCASFailed(w, acct, app, host, to, err)
+			moveClaimCASFailed(w, acct, app, host, toName, err)
 		}
 		return
 	}

@@ -2283,6 +2283,12 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	return p, spawnVer, nil
 }
 
+// agentOwnedNames are the variables agentOwnedVars decides: it sets or
+// removes each of them on every launch, whatever the instance's files say.
+// moves.AgentOwnedVars is the same set (TestAgentOwnedVarsAreMovesBoxOwned
+// pins both against agentOwnedVars itself).
+var agentOwnedNames = []string{"CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_REGION", "CARLOS_HOST"}
+
 // agentOwnedVars composes the child's agent-owned environment variables,
 // namely the control socket, the purge channel, and the region, on top of
 // fileEnv, exactly as startChild did inline before the unit spawn path
@@ -2732,11 +2738,24 @@ func (b *ExecBackend) instanceEnvParts(rt registry.Route) (cfgEnv, ownEnv map[st
 // not a reconstruction of it. The values are raw: the caller HMACs them
 // and must never log or return them.
 func (b *ExecBackend) LaunchEnvironment(rt registry.Route) (map[string]string, []string, error) {
+	env, _, shadowed, err := b.LaunchLayers(rt)
+	return env, shadowed, err
+}
+
+// LaunchLayers is LaunchEnvironment with the names whose running value the
+// instance's own layers supplied: every name of the rendered configuration
+// file and the instance's own <host>.env, as mergeEnv merged them, except
+// the names agentOwnedVars decides (agentOwnedNames), whose running value
+// is the agent's whatever the files say. A name in the composed env that is
+// not in instance came from the agent: its own variables or its process
+// environment (childEnv). The move's env pin needs the difference
+// (moves.ReportLaunch): a box variable such as HOSTNAME is the box's when
+// inherited and the instance's when its files set it.
+func (b *ExecBackend) LaunchLayers(rt registry.Route) (env map[string]string, instance map[string]bool, shadowed []string, err error) {
 	cfgEnv, ownEnv, err := b.instanceEnvParts(rt)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	var shadowed []string
 	for k := range ownEnv {
 		if _, rendered := cfgEnv[k]; rendered {
 			if k == instancekey.Var && ownEnv[k] == "" {
@@ -2747,13 +2766,20 @@ func (b *ExecBackend) LaunchEnvironment(rt registry.Route) (map[string]string, [
 	}
 	sort.Strings(shadowed)
 	fileEnv := mergeEnv(cfgEnv, ownEnv)
+	instance = make(map[string]bool, len(fileEnv))
+	for k := range fileEnv {
+		instance[k] = true
+	}
+	for _, k := range agentOwnedNames {
+		delete(instance, k)
+	}
 	out := map[string]string{}
 	for _, kv := range childEnv(b.agentOwnedVars(rt, rt.Socket+".control", fileEnv, true)) {
 		if i := strings.IndexByte(kv, '='); i > 0 {
 			out[kv[:i]] = kv[i+1:]
 		}
 	}
-	return out, shadowed, nil
+	return out, instance, shadowed, nil
 }
 
 // childEnv is the child's complete environment: the agent's own, minus

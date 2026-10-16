@@ -87,16 +87,16 @@ func TestTargetReportPassFlagsEachCheck(t *testing.T) {
 		want  string
 	}{
 		"ComposeHeldEnv": {moves.CheckEnv, func(c *moveCfg) {
-			c.ComposeHeldEnv = func(context.Context, release.Store, provision.Record, []byte) (map[string]string, []string, provision.MoveInputs, error) {
-				return nil, nil, provision.MoveInputs{}, hookErr
+			c.ComposeHeldEnv = func(context.Context, release.Store, provision.Record, []byte) (map[string]string, map[string]bool, []string, provision.MoveInputs, error) {
+				return nil, nil, nil, provision.MoveInputs{}, hookErr
 			}
 		}, t3NoCompose},
 		"ComposeHeldEnv differs": {moves.CheckEnv, func(c *moveCfg) {
 			inner := c.ComposeHeldEnv
-			c.ComposeHeldEnv = func(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, []string, provision.MoveInputs, error) {
-				env, sh, in, err := inner(ctx, s, rec, carried)
+			c.ComposeHeldEnv = func(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, map[string]bool, []string, provision.MoveInputs, error) {
+				env, inst, sh, in, err := inner(ctx, s, rec, carried)
 				env["APP_MODE"] = "staging"
-				return env, sh, in, err
+				return env, inst, sh, in, err
 			}
 		}, t3Differs([]string{"APP_MODE (differs)"})},
 		"ProbeStore": {moves.CheckStorage, func(c *moveCfg) {
@@ -199,7 +199,7 @@ func TestComposeHeldEnvReportsShadowedNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := provision.Record{Host: p1Host, Account: "bab", App: "app"}
-	env, shadowed, in, err := composeHeldEnv(priv, "uk", true)(ctx, s, rec, []byte("APP_MODE=carried\nCARRIED=1\n"))
+	env, _, shadowed, in, err := composeHeldEnv(priv, "uk", true)(ctx, s, rec, []byte("APP_MODE=carried\nCARRIED=1\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestComposeHeldEnvReportsShadowedNames(t *testing.T) {
 		t.Fatalf("inputs %+v, want the bundle etag %q", in, etag)
 	}
 	// No cache on the live box: no CARLOS_PURGE.
-	env, _, _, err = composeHeldEnv(priv, "uk", false)(ctx, s, rec, nil)
+	env, _, _, _, err = composeHeldEnv(priv, "uk", false)(ctx, s, rec, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,9 +228,9 @@ func TestComposeHeldEnvReportsShadowedNames(t *testing.T) {
 	h.pass(t)
 	tc := h.targetCfg()
 	inner := tc.ComposeHeldEnv
-	tc.ComposeHeldEnv = func(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, []string, provision.MoveInputs, error) {
-		env, _, in, err := inner(ctx, s, rec, carried)
-		return env, []string{"APP_MODE"}, in, err
+	tc.ComposeHeldEnv = func(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, map[string]bool, []string, provision.MoveInputs, error) {
+		env, inst, _, in, err := inner(ctx, s, rec, carried)
+		return env, inst, []string{"APP_MODE"}, in, err
 	}
 	h.targetPass(t, tc)
 	r := h.targetReport(t)

@@ -169,7 +169,7 @@ func claimMoveLaunchSource(backend *activator.ExecBackend) func(context.Context,
 		if err := declinedClaimGate(backend.OptDir, rt, snapshot); err != nil {
 			return ClaimServingLaunch{}, moves.EnvReport{}, err
 		}
-		env, _, err := backend.LaunchEnvironment(rt)
+		env, supplied, _, err := backend.LaunchLayers(rt)
 		if err != nil {
 			return ClaimServingLaunch{}, moves.EnvReport{}, err
 		}
@@ -189,7 +189,9 @@ func claimMoveLaunchSource(backend *activator.ExecBackend) func(context.Context,
 		}
 		digest := sha256.Sum256(raw)
 		snapshot.Identity.Config = hex.EncodeToString(digest[:])
-		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: entries, Version: snapshot.Version, Staged: snapshot.Staged, Limit: snapshot.Limit}, moves.ReportEnv(key, env), nil
+		// The report is made from this same composition, so its pin and the
+		// launch's env can never come from different reads (fix round 4).
+		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: entries, Version: snapshot.Version, Staged: snapshot.Staged, Limit: snapshot.Limit}, moves.ReportLaunch(key, env, supplied), nil
 	}
 }
 

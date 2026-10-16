@@ -68,7 +68,6 @@ Columns: id, file, text, status.
 | MV-N18 | internal/console/apiinstancemove.go | could not read this instance's storage binding. try again | approved |
 | MV-N19 | internal/console/apiinstancemove.go | this deployment publishes no armed regions. nothing to move to | approved |
 | MV-N20 | internal/console/apiinstancemove.go | region <to> cannot take a move in this deployment. it publishes no staging bucket. Regions that can: <list> | approved |
-| MV-N21 | internal/console/apiinstancemove.go | moves to the home region are not supported yet. the home publishes no staging lane | approved |
 | MV-N22 | internal/console/apiinstancemove.go | could not read the moves protocol floor. try again | approved |
 | MV-N23 | internal/console/apiinstancemove.go | no box in <to> publishes an edges file yet | approved |
 | MV-N24 | internal/console/apiinstancemove.go | no eligible box in <from> publishes an edges file | approved |
@@ -462,3 +461,26 @@ Fix round 1 (Astra's second P2 on #236). The same cap applies to the files direc
 | id | file | text | status |
 |---|---|---|---|
 | MV-N502 | internal/host/movesphase1.go | <host> has a file whose path is longer than 4095 bytes, so it cannot move. shorten the path or remove the file | approved |
+
+## Moves into home (part 2)
+
+Plan `docs/superpowers/plans/2026-10-15-moves-home-region-part2.md` (amadan #236). Its rows take MV-N510 to MV-N529, each a pending row in the commit of the task that writes it. Task 1's row is T3's new kind. A home box sets no `CARLOS_REGION`, so a move into home fails T3 only when the target does set one: that box is not the home box. `region-present` is a fill-in inside MV-N129's list (`<NAME (kind)>, ...`), so it has its own row, as MV-N146's fill-in does.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N512 | internal/moves/envreport.go (a T3 kind inside MV-N129's list) | region-present | approved |
+
+Task 2b's row (fix round 3) is T3's refusal of a version 1 env report. A v1 report carries no instance layer names, so it cannot say whether a box variable such as HOSTNAME came from the instance's files or the box: a target on this release refuses it before comparing anything, fail closed, until the source runs this release too.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N513 | internal/host/movesreport.go | the source reported its launch environment in an older format | approved |
+
+Task 5's rows are the Phase 1 request door's two new refusals of a home target. MV-N510 is Ruling R1: only a host-claim console admits a move into home, so the plain path refuses it before any read or write. MV-N511 is a box that sets `CARLOS_REGION` to the home's name. The console reads that box as home but the box does not, so it cannot take the move; the door names it before the staging check, which would otherwise answer MV-N20 for a bucket the box may well publish.
+
+Task 5 withdraws MV-N21 ("moves to the home region are not supported yet. the home publishes no staging lane"), withdrawal approved by Paul 2026-10-15. The Phase 1 door no longer speaks it: MV-N510 replaces it on the plain path, and a host-claim console admits the move. The legacy door (switch off) keeps main's em-dash sentence, which the gate exempts as main's own (`movesLegacyFuncs`) until Plan 6 Task 8 retires that door. MV-N2, MV-N5, MV-N20, MV-N23, MV-N30 and MV-N177 keep their approved text. Only their fills change: `<to>` (and MV-N20's `<list>`) now name the home by its configured name instead of the empty code. MV-N16 already did.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N510 | internal/console/apiinstancemove.go | moves into the home region need host claims. this console runs without them | approved |
+| MV-N511 | internal/console/apiinstancemove.go | <box> sets CARLOS_REGION, so it cannot take a move into the home region | approved |

@@ -393,7 +393,7 @@ func TestMovesProbeOwnersCommittedWakeJudgesTheRealLaunch(t *testing.T) {
 	if _, err := f.owners.Select(ctx, f.route, o, poWake); err == nil {
 		t.Fatal("a changed launch environment was selected")
 	}
-	changed := committedLaunchIdentity(poEnvKey, f.launch.Env, f.launch.Version)
+	changed := committedLaunchIdentity(envDigest(poEnvKey, f.launch.Env), f.launch.Version)
 	if err := f.owners.InputPolicy(ctx, c, sel, changed); err == nil {
 		t.Fatal("the changed launch's identity was accepted")
 	}

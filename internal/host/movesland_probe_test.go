@@ -61,7 +61,7 @@ func (p *probeLog) wake(ctx context.Context, cfg activator.ProbeConfig) (activat
 	}
 	h := obs.Claim.Holder
 	gen := p1ID
-	if h.WriterBox == "uk-box" {
+	if h.WriterBox == p.h.dstBox {
 		gen = "fresh" + strconv.Itoa(n)
 	}
 	// The predecessor's region is the probe owners' own rule: the last
@@ -71,7 +71,7 @@ func (p *probeLog) wake(ctx context.Context, cfg activator.ProbeConfig) (activat
 		return activator.ProbeResult{}, err
 	}
 	admitted, err := hostclaim.Update(ctx, p.h.s, obs, hostclaim.AdmitWriter(hostclaim.Admission{ObservedOpID: p1ID, ObservedPhase: provision.LandProbing,
-		ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: "uk-box", Mode: "cold", NewGeneration: gen, KeepStamp: h.Stamp > h.Session, Region: "uk", PredecessorRegion: from}))
+		ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: p.h.dstBox, Mode: "cold", NewGeneration: gen, KeepStamp: h.Stamp > h.Session, Region: p.h.dstEngine, PredecessorRegion: from}))
 	if err != nil {
 		return activator.ProbeResult{}, err
 	}

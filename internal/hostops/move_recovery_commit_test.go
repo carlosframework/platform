@@ -112,3 +112,65 @@ func TestMoveRecoveryCommitFromHome(t *testing.T) {
 		}
 	}
 }
+
+// Home part 2, Task 3 (the inventory's witness for this Commit site): the
+// console's commit of a move into home, from clean claim state. The record
+// names the target by the home's code, ""; the start CAS wrote the op's to
+// as @home with home_region uk, the roster name of uk-box, whose admissions
+// keep their engine region uk. The commit queues the lane park in @home,
+// owned by region:@home, and the source's location park in ie; nothing is
+// queued under uk or "".
+func TestMoveRecoveryCommitIntoHome(t *testing.T) {
+	w := newLossWorld(t, "landing", func(c *hostclaim.Claim, r *provision.Record, _ *AppAdmission) {
+		c.Op.Phase = hostclaim.PhaseLandingProbed
+		c.Op.Intent["to"], c.Op.Intent["home_region"] = park.HomeRegion, "uk"
+		r.Move.State = provision.MoveCommitted
+		r.Move.CommittedAt = r.Move.FlippedAt
+		r.Move.To, r.Region = "", ""
+	})
+	// The console names the same home (CONSOLE_HOME_REGION), as the
+	// operation's binding requires.
+	w.control.homeRegion = "uk"
+	before := w.claim(t)
+	if len(before.Claim.Obligations) != 0 {
+		t.Fatalf("fixture: the claim already owes %+v", before.Claim.Obligations)
+	}
+	rec, _ := w.record(t)
+	err := w.control.RunRecovery(context.Background(), func(ctx context.Context) error {
+		return runMoveRecovery(ctx, before, func(ctx context.Context, g *MoveRecoveryGrant) error {
+			return g.Claim(ctx, RecoveryMoveCommit)
+		})
+	})
+	after := w.claim(t)
+	if err != nil || after.Claim.Op.Phase != hostclaim.PhaseCommitted {
+		t.Fatalf("commit: %v, claim=%+v", err, after.Claim.Op)
+	}
+	source, staging, err := moves.CommitScopes(before.Claim, rec.Move.FlippedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lane, loc bool
+	for _, o := range after.Claim.Obligations {
+		if o.Region == "" || o.Region == "uk" {
+			t.Fatalf("a chore named %q: %+v", o.Region, o)
+		}
+		switch {
+		case o.Kind == "park-replica" && o.Park != nil && *o.Park == staging:
+			if o.Region != park.HomeRegion || o.Owner != "region:"+park.HomeRegion {
+				t.Fatalf("the lane park %+v, want it in %s", o, park.HomeRegion)
+			}
+			lane = true
+		case o.Kind == "park-replica" && o.Park != nil && *o.Park == source:
+			if o.Region != "ie" || o.Owner != "region:ie" {
+				t.Fatalf("the source's location park %+v, want it in ie", o)
+			}
+			loc = true
+		}
+	}
+	if !lane || !loc {
+		t.Fatalf("the commit's parks: lane %v location %v in %+v", lane, loc, after.Claim.Obligations)
+	}
+	if after.Claim.Op.Intent["to"] != park.HomeRegion {
+		t.Fatalf("the op's to after the commit: %+v", after.Claim.Op.Intent)
+	}
+}

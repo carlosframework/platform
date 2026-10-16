@@ -303,9 +303,9 @@ func newLandingHarness(t *testing.T, opts ...p1Option) *landingHarness {
 	client, n, rows := realReplica(t, 2)
 	h.n, h.rows = n, rows
 	loc := "instances/" + p1Host + "/" + h.inc + "/"
-	for k := range h.f.buckets["data-ie"] {
+	for k := range h.f.buckets[h.srcBucket] {
 		if strings.HasPrefix(k, loc+"g-cur/") && strings.HasSuffix(k, ".ltx") {
-			delete(h.f.buckets["data-ie"], k)
+			delete(h.f.buckets[h.srcBucket], k)
 		}
 	}
 	for level := 0; level <= litestream.SnapshotLevel; level++ {
@@ -320,7 +320,7 @@ func newLandingHarness(t *testing.T, opts ...p1Option) *landingHarness {
 				t.Fatal(err)
 			}
 			key := loc + "g-cur/" + fmt.Sprintf("%04x/", level) + ltx.FormatFilename(info.MinTXID, info.MaxTXID)
-			h.f.store("data-ie", key, fakeMoveObject{lease.MirrorObject{ETag: "r-" + filepath.Base(key), Size: int64(len(body))}, string(body)})
+			h.f.store(h.srcBucket, key, fakeMoveObject{lease.MirrorObject{ETag: "r-" + filepath.Base(key), Size: int64(len(body))}, string(body)})
 		}
 	}
 	h.localPos = n
@@ -345,7 +345,7 @@ func newLandingHarness(t *testing.T, opts ...p1Option) *landingHarness {
 		return appconfig.HeldRender{Path: filepath.Join(h.tdir, p1Host+".json"), SHA256: "x", BundleETags: in.BundleETags, OverlayETag: in.OverlayETag}, nil
 	}
 	// The restore-verification record names the host: local removes it.
-	if err := dbverify.Publish(context.Background(), h.s, &dbverify.Record{V: 1, Box: "uk-box", CheckedAt: h.clock.Now(),
+	if err := dbverify.Publish(context.Background(), h.s, &dbverify.Record{V: 1, Box: h.dstBox, CheckedAt: h.clock.Now(),
 		Hosts: map[string]dbverify.Verdict{p1Host: {OK: true, VerifiedAt: h.clock.Now()}, "other.example": {OK: true, VerifiedAt: h.clock.Now()}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -371,9 +371,9 @@ func (h *landingHarness) landingCfg(t *testing.T) moveCfg {
 		return filepath.Join(h.tdir, host), filepath.Join(h.tdir, host+".env")
 	}
 	c.Guard = hostguard.Guard{DataDir: h.tdir, LockDir: t.TempDir()}
-	c.Local = park.Local{DataDir: h.tdir, Box: "uk-box"}
+	c.Local = park.Local{DataDir: h.tdir, Box: h.dstBox}
 	inherited := c.ParkAuthorize
-	armParkFakes(&c, h.s, h.leases, c.Region, roleTarget)
+	armParkFakes(&c, h.s, h.leases, park.PlacementRegion(c.Region), roleTarget)
 	if h.parkView != nil {
 		c.ParkView = func(ctx context.Context, obs hostclaim.Observed) (park.View, error) { return h.parkView(ctx, obs) }
 	}
@@ -484,7 +484,7 @@ func (h *landingHarness) flip(t *testing.T) {
 	h.ready(t)
 	h.cut(t)
 	h.pass(t)
-	if rec := h.read(t, p1Host); rec.Region != "uk" || rec.Move.State != provision.MoveLanding || rec.Move.LandingPhase != provision.LandChecking {
+	if rec := h.read(t, p1Host); rec.Region != h.dst || rec.Move.State != provision.MoveLanding || rec.Move.LandingPhase != provision.LandChecking {
 		t.Fatalf("the fixture did not flip: %s %+v", rec.Region, rec.Move)
 	}
 }
@@ -563,7 +563,7 @@ func (h *landingHarness) installed(t *testing.T) moves.InstallManifest {
 		t.Fatalf("record: %+v", m)
 	}
 	c := h.claim(t)
-	if c.Op.Kind != hostclaim.KindLanding || c.Op.Phase != provision.LandRestored || c.Op.Exec != "uk-box" || !containsString(c.Touched.Boxes, "uk-box") {
+	if c.Op.Kind != hostclaim.KindLanding || c.Op.Phase != provision.LandRestored || c.Op.Exec != h.dstBox || !containsString(c.Touched.Boxes, h.dstBox) {
 		t.Fatalf("claim: %+v touched %+v", c.Op, c.Touched)
 	}
 	j := h.landJournal(t)
@@ -590,7 +590,7 @@ func (h *landingHarness) installed(t *testing.T) moves.InstallManifest {
 	if body, err := os.ReadFile(filepath.Join(h.tdir, p1Host, "upload.txt")); err != nil || string(body) != "hello" {
 		t.Fatalf("the extracted files: %q %v", body, err)
 	}
-	if body, err := os.ReadFile(filepath.Join(h.tdir, p1Host+".env")); err != nil || string(body) != "APP_MODE=prod\n" {
+	if body, err := os.ReadFile(filepath.Join(h.tdir, p1Host+".env")); err != nil || string(body) != h.srcEnvFile {
 		t.Fatalf("the extracted env: %q %v", body, err)
 	}
 	if held := h.leases.holding(); len(held) != 0 {
@@ -811,7 +811,7 @@ func (h *landingHarness) residue(t *testing.T) []string {
 		cutRoot + "/generation.json",
 	}
 	for _, k := range keys {
-		if _, err := h.vs.PutIfAbsent(ctx, "data-uk", k, []byte("residue "+k)); err != nil {
+		if _, err := h.vs.PutIfAbsent(ctx, h.dstBucket, k, []byte("residue "+k)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1031,7 +1031,7 @@ func (h *landingHarness) earlierStay(t *testing.T) {
 		t.Fatal(err)
 	}
 	rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
-		c.Inventory = map[string]hostclaim.InventoryEntry{"uk-box": {Layout: "flat", Paths: map[string]uint64{p1Host + ".db": 1, p1Host + ".db.gen": 1, p1Host: 1, p1Host + ".env": 1}}}
+		c.Inventory = map[string]hostclaim.InventoryEntry{h.dstBox: {Layout: "flat", Paths: map[string]uint64{p1Host + ".db": 1, p1Host + ".db.gen": 1, p1Host: 1, p1Host + ".env": 1}}}
 	})
 	if err := os.MkdirAll(filepath.Join(h.tdir, p1Host), 0o755); err != nil {
 		t.Fatal(err)
@@ -1288,7 +1288,7 @@ func landedPreparedManifest(t *testing.T, h *landingHarness) (preparedManifest, 
 	if err := json.Unmarshal([]byte(raw), &pm); err != nil {
 		t.Fatalf("files_manifest %q: %v", raw, err)
 	}
-	obj, ok := h.f.buckets["data-uk"][pm.Key]
+	obj, ok := h.f.buckets[h.dstBucket][pm.Key]
 	if !ok {
 		t.Fatalf("no manifest at %s in the target's bucket", pm.Key)
 	}

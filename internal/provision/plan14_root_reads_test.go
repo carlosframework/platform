@@ -767,6 +767,26 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	}
 	// FS-R6 preserves three legacy readers; FS-R10 re-digests the test-only S3 server. Other proposals remain unapproved.
 	seal = "624e96c0f0fd397d09575e807f7347f86cbcb109b4b713eb8369f0b64622e483"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	// Census overlay home-part2 (amadan #236, moves into home part 2): T3's
+	// home rule (moves.CompareEnv's targetHome) and the move-portable env
+	// pin (moves.Pinned, ReportLaunch, LocalDigest; ExecBackend.LaunchLayers).
+	// Twelve changed or new units re-frozen at main's dispositions, ten of
+	// them legacy, add ten frozen declarations; Task 4's revert fix adds
+	// revertRun.probing, frozen at its sibling units' disposition, an
+	// eleventh. Task 5's move door (a home target under host claims)
+	// re-freezes Server.handleAPIInstanceMoveRequest and
+	// Server.startClaimModeMove at main's dispositions, read sets
+	// unchanged, two more. Ruled 2026-10-16 as census-ruling-home-part2
+	// (the overlay's header), on the condition that revertRun.probing's
+	// re-read accepts only the probe wake's own writes; that check
+	// re-pinned revertRun.probing at the same disposition, so the seal moved.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-home-part2.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "5d1b9b6addf6c9964ed18b417ee5b3d0d49fd43e1acabb775e054bba4b6e314e"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

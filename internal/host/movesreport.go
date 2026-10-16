@@ -42,25 +42,29 @@ const (
 	t2Differs         = "this box's secrets key is not the console's"
 	t3NoSource        = "the source has not published a readiness report yet" // MV-N62's text
 	t3NoCompose       = "this box could not compose the launch environment of the held row"
-	t5NoArchive       = "the source has published no archive yet" // MV-N73
-	t5Unreadable      = "this box could not read the archive the source published"
-	t5Refused         = "the archive does not open with this box's key or does not match its manifest"
-	t5NotPinned       = "the source staged its archive without a fixed version id"
-	t6Unmeasured      = "this box could not measure its free disk space"
-	t7NoRelease       = "the source has not reported its release yet" // MV-N76
-	t7Waiting         = "waiting for the root stage pass"             // MV-N75
-	t7Failed          = "this box could not stage the source's release"
-	t7NotProven       = "this box requires a proof for the source's release and has not accepted one"
-	t7NotStaged       = "the release is not staged on this box yet" // MV-N455: T7 under the claim, the version store not writable (heldReleaseStaged)
-	t9NotThisMove     = "the host claim is not held by this move"
-	t9Incarnation     = "the host claim names another incarnation of this instance"
-	t9NoMoveJSON      = "the staging lane has no move.json yet"
-	t9OtherMove       = "the staging lane holds another move's move.json" // MV-N9, aligned
-	t10NoBucket       = "the source region publishes no data bucket"
-	t10Failed         = "this box cannot write the return lane in the source's bucket"
-	t11NoReplica      = "no replica has been staged yet"
-	t11Unmeasured     = "the database size could not be measured" // MV-N69
-	t13NotArmed       = "this box cannot land the move or roll it back yet"
+	// t3OldReport is MV-N513: the source's env report is version 1, whose
+	// pin cannot tell an instance's box variable from the box's
+	// (moves.EnvReportVersion).
+	t3OldReport   = "the source reported its launch environment in an older format"
+	t5NoArchive   = "the source has published no archive yet" // MV-N73
+	t5Unreadable  = "this box could not read the archive the source published"
+	t5Refused     = "the archive does not open with this box's key or does not match its manifest"
+	t5NotPinned   = "the source staged its archive without a fixed version id"
+	t6Unmeasured  = "this box could not measure its free disk space"
+	t7NoRelease   = "the source has not reported its release yet" // MV-N76
+	t7Waiting     = "waiting for the root stage pass"             // MV-N75
+	t7Failed      = "this box could not stage the source's release"
+	t7NotProven   = "this box requires a proof for the source's release and has not accepted one"
+	t7NotStaged   = "the release is not staged on this box yet" // MV-N455: T7 under the claim, the version store not writable (heldReleaseStaged)
+	t9NotThisMove = "the host claim is not held by this move"
+	t9Incarnation = "the host claim names another incarnation of this instance"
+	t9NoMoveJSON  = "the staging lane has no move.json yet"
+	t9OtherMove   = "the staging lane holds another move's move.json" // MV-N9, aligned
+	t10NoBucket   = "the source region publishes no data bucket"
+	t10Failed     = "this box cannot write the return lane in the source's bucket"
+	t11NoReplica  = "no replica has been staged yet"
+	t11Unmeasured = "the database size could not be measured" // MV-N69
+	t13NotArmed   = "this box cannot land the move or roll it back yet"
 )
 
 func t1Below(min int) string {
@@ -500,7 +504,7 @@ func (w *movesWorker) checkEnv(ctx context.Context, s release.Store, rec provisi
 	if cfg.ComposeHeldEnv == nil {
 		return heldEnv{}, moves.Check{Reason: t3NoCompose}, nil
 	}
-	env, shadowed, in, err := cfg.ComposeHeldEnv(ctx, s, rec, art.env)
+	env, instance, shadowed, in, err := cfg.ComposeHeldEnv(ctx, s, rec, art.env)
 	if err != nil {
 		log.Printf("moves: %s: T3: %v", rec.Host, err)
 		return heldEnv{}, moves.Check{Reason: t3NoCompose}, nil
@@ -510,7 +514,16 @@ func (w *movesWorker) checkEnv(ctx context.Context, s release.Store, rec provisi
 	for _, name := range shadowed {
 		notes = append(notes, t3Shadowed(name))
 	}
-	for _, d := range moves.CompareEnv(source.Env, moves.ReportEnv(key, env), true) {
+	// A v1 report cannot say which box variables the instance supplied, so
+	// it is refused before any comparison (fail closed).
+	if !moves.CurrentEnvReport(source.Env) {
+		return held, moves.Check{Reason: t3OldReport}, notes
+	}
+	// A move into home names the home's code, "", on the record: T3's home
+	// rule follows the record, never this box's region, so a second
+	// placementless box stays T8's failure and is not T3's pass.
+	targetHome := rec.Move.To == ""
+	for _, d := range moves.CompareEnv(source.Env, moves.ReportLaunch(key, env, instance), true, targetHome) {
 		if d.Note() {
 			notes = append(notes, d.Name+" ("+d.Kind+")")
 			continue

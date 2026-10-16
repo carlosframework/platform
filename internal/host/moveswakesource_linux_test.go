@@ -65,7 +65,13 @@ func (a mwAccess) Launch(_ context.Context, host string) (ClaimServingLaunch, mo
 	if host != a.f.route.Host {
 		return ClaimServingLaunch{}, moves.EnvReport{}, hostbox.ErrChanged
 	}
-	return a.f.launch, moves.EnvReport{}, nil
+	// The env report of the same launch env, as claimMoveLaunchSource makes
+	// it: its digest is the launch's move-portable pin.
+	key, err := moves.ReportKeyFromSecrets(mwSecretsKey)
+	if err != nil {
+		return ClaimServingLaunch{}, moves.EnvReport{}, err
+	}
+	return a.f.launch, moves.ReportLaunch(key, launchVars(a.f.launch.Env), nil), nil
 }
 
 // mwWorld is one box's registered moves wake source over a poFixture's
@@ -166,10 +172,10 @@ func mwRegister(t *testing.T, f *poFixture, box, region string, files ClaimFiles
 			mv.Inputs.EnvReport = envDigest(key, f.launch.Env)
 		}
 		if mv.RecoveryInputs != nil {
-			mv.RecoveryInputs.EnvReport = envDigest(key, f.launch.Env)
+			mv.RecoveryInputs.EnvReport = localEnvDigest(key, f.launch.Env)
 		}
 		if mv.Rollback != nil && mv.Rollback.RecoveryInputs != nil {
-			mv.Rollback.RecoveryInputs.EnvReport = envDigest(key, f.launch.Env)
+			mv.Rollback.RecoveryInputs.EnvReport = localEnvDigest(key, f.launch.Env)
 		}
 	}
 	return w
@@ -781,7 +787,7 @@ func TestLostTargetRecoveryRunsAgainstARealDeclaration(t *testing.T) {
 		t.Fatal(err)
 	}
 	inputs := *f.inputs
-	inputs.EnvReport = envDigest(key, f.launch.Env)
+	inputs.EnvReport = localEnvDigest(key, f.launch.Env)
 	*f.inputs = inputs
 	g := provision.MoveGuard{ID: poOp, Incarnation: f.inc}
 	for _, step := range [][2]string{{provision.RbSourceWaiting, provision.RbSourceClaimed}, {provision.RbSourceClaimed, provision.RbSourceRestoring}, {provision.RbSourceRestoring, provision.RbSourceVerified}, {provision.RbSourceVerified, provision.RbSourceProbing}} {

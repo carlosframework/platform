@@ -156,28 +156,59 @@ func placements(ctx context.Context, s release.Store) (caps map[string]placement
 			continue
 		}
 		published = true
-		c := caps[f.Placement]
-		// Every capability below is gated on reachability: a box with no
-		// dial address contributes nothing, however well configured it is.
-		// The code is still RECORDED, so an unreachable region reads as
-		// known-and-unarmed rather than as absent.
-		if f.EIP == "" {
-			caps[f.Placement] = c
-			continue
-		}
-		// Unknown is not no. An absent hibernation_configured with no
-		// data_bucket is a writer that predates the field, and it keeps the
-		// eligibility it had before the field existed.
-		hosting := true
-		if f.HibernationConfigured != nil {
-			hosting = *f.HibernationConfigured
-		}
-		c.Reachable = true
-		c.Hosting = c.Hosting || hosting
-		c.Staging = c.Staging || f.DataBucket != ""
-		caps[f.Placement] = c
+		caps[f.Placement] = foldCapability(caps[f.Placement], f)
 	}
 	return caps, published
+}
+
+// foldCapability adds one box's edges file to its code's capability.
+func foldCapability(c placementCapability, f edgesFilePlacementView) placementCapability {
+	// Every capability below is gated on reachability: a box with no dial
+	// address contributes nothing, however well configured it is. The code
+	// is still RECORDED, so an unreachable region reads as known-and-unarmed
+	// rather than as absent.
+	if f.EIP == "" {
+		return c
+	}
+	// Unknown is not no. An absent hibernation_configured with no
+	// data_bucket is a writer that predates the field, and it keeps the
+	// eligibility it had before the field existed.
+	hosting := true
+	if f.HibernationConfigured != nil {
+		hosting = *f.HibernationConfigured
+	}
+	c.Reachable = true
+	c.Hosting = c.Hosting || hosting
+	c.Staging = c.Staging || f.DataBucket != ""
+	return c
+}
+
+// movePlacements is the move door's reading of the same files: placements
+// plus the home, folded under the record's "" from every edges file that
+// carries no placement (a home box sets no CARLOS_REGION). The rules are
+// placements' own: no dial address, no capability, and staging is a
+// published data bucket. homeNamed is the sorted boxes whose file names
+// home as its placement (only when home is named): the console reads such a
+// box as home (homeRegionIn), but the box does not, so it cannot take a
+// move into home (MV-N511). published keeps placements' meaning, so a fleet
+// whose only boxes are the home's still publishes no armed regions.
+//
+// A separate reader, not a flag on placements (Review Focus 4):
+// placements feeds the create gate's published flag and armedPlacements,
+// and a home folded in there would change create.
+func movePlacements(ctx context.Context, s release.Store, home string) (caps map[string]placementCapability, homeNamed []string, published bool) {
+	caps = map[string]placementCapability{}
+	for _, f := range readEdgesFiles(ctx, s) {
+		if f.Placement != "" {
+			published = true
+			if homePlacementCode(home, f.Placement) == "" {
+				homeNamed = append(homeNamed, f.Box)
+			}
+		}
+		caps[f.Placement] = foldCapability(caps[f.Placement], f)
+	}
+	sort.Strings(homeNamed)
+	return caps, homeNamed, published
 }
 
 // armedPlacements is the picker answer in the shape its callers have always

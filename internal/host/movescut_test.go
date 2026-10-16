@@ -120,7 +120,7 @@ func newCutHarness(t *testing.T, opts ...p1Option) *cutHarness {
 		if host != p1Host || prefix != cutLineage {
 			t.Errorf("checkpoint of %s at %s, want %s at the claim's lineage %s", host, prefix, p1Host, cutLineage)
 		}
-		h.f.store("data-ie", prefix+lastTXKey, fakeMoveObject{lease.MirrorObject{ETag: "cur-c", Size: int64(len(last))}, string(last)})
+		h.f.store(h.srcBucket, prefix+lastTXKey, fakeMoveObject{lease.MirrorObject{ETag: "cur-c", Size: int64(len(last))}, string(last)})
 		return nil
 	}
 	h.cfg.LocalPosition = func(string) (uint64, error) { return h.localPos, nil }
@@ -149,17 +149,16 @@ func newCutHarness(t *testing.T, opts ...p1Option) *cutHarness {
 // targetCfg composes with the harness's current bundle versions.
 func (h *cutHarness) target() moveCfg {
 	c := h.targetCfg()
-	c.ComposeHeldEnv = func(context.Context, release.Store, provision.Record, []byte) (map[string]string, []string, provision.MoveInputs, error) {
-		env := map[string]string{}
-		for k, v := range h.env {
-			env[k] = v
+	c.ComposeHeldEnv = func(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, map[string]bool, []string, provision.MoveInputs, error) {
+		env, instance, err := h.heldEnv(ctx, s, rec, carried)
+		if err != nil {
+			return nil, nil, nil, provision.MoveInputs{}, err
 		}
-		env["CARLOS_REGION"] = "uk"
 		b := map[string]string{}
 		for k, v := range h.bundle {
 			b[k] = v
 		}
-		return env, nil, provision.MoveInputs{BundleETags: b}, nil
+		return env, instance, nil, provision.MoveInputs{BundleETags: b}, nil
 	}
 	return c
 }
@@ -187,10 +186,10 @@ func (h *cutHarness) ready(t *testing.T) {
 func rootHolder(t *testing.T, h *phase1Harness) {
 	t.Helper()
 	scoped := "instances/" + p1Host + "/" + h.inc + "/"
-	for k, o := range h.f.buckets["data-ie"] {
+	for k, o := range h.f.buckets[h.srcBucket] {
 		if rel, ok := strings.CutPrefix(k, scoped); ok {
-			delete(h.f.buckets["data-ie"], k)
-			h.f.store("data-ie", cutRoot+"/"+rel, o)
+			delete(h.f.buckets[h.srcBucket], k)
+			h.f.store(h.srcBucket, cutRoot+"/"+rel, o)
 		}
 	}
 	rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) { c.Holder.Location = cutRoot })
@@ -701,7 +700,7 @@ func (h *cutHarness) writeOnStop(t *testing.T) {
 
 func snapshotSealed(h *cutHarness) []string {
 	var out []string
-	for k := range h.f.buckets["data-ie"] {
+	for k := range h.f.buckets[h.srcBucket] {
 		if strings.HasPrefix(k, moves.SnapshotsPrefix(p1Host, p1ID)) && strings.HasSuffix(k, ".sealed") {
 			out = append(out, k)
 		}

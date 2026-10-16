@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
@@ -355,7 +357,99 @@ type phase1Harness struct {
 	// src is the source box's placement code: "ie", or the home's "" for a
 	// move out of home (fromHome).
 	src string
+	// The source box, its data bucket and the bucket's AWS region: ie-box,
+	// data-ie and eu-west-1 by default.
+	srcBox, srcBucket, srcAWS string
+	// dst is the target box's placement code: "uk", or the home's "" for a
+	// move into home (intoHome). dstBox, dstBucket and dstAWS name the
+	// target box, its data bucket and the bucket's AWS region.
+	dst, dstBox, dstBucket, dstAWS string
+	// dstEngine is the target box's claim engine region, its roster name:
+	// "uk", or the home box's roster name "ie" for a move into home (claim
+	// Plan 13 keeps the roster name as a home box's engine region and grants
+	// it the @home alias).
+	dstEngine string
+	// homeRegion is the fleet's signed home designation, "" when the
+	// fixture names none. With it the claim's op carries home_region and the
+	// target's ParkHomeRegion is set, as armMovesParks sets it.
+	homeRegion string
+	// admitted starts the move as the claim-mode door does
+	// (hostclaim.BeginAdmittedMove with the roster's enrollments), not the
+	// plain BeginMove.
+	admitted bool
+	// roster is the signed roster the fixture's boxes resolve through.
+	roster p1Roster
+	// retain is the claim state seeded at start as an earlier stay left it
+	// (retainTouched, retainQuiet, retainChore).
+	retain p1Retained
+	// realEnv composes both sides' environments through the production
+	// composer (realLaunchEnv): the source's launch report is its
+	// ExecBackend's LaunchEnvironment, the target's held env composeHeldEnv
+	// with the target's own region, each box's agent-owned variables its
+	// own.
+	realEnv bool
+	// srcEnvFile is the source's own <host>.env, the instance layer the
+	// archive carries: "APP_MODE=prod\n" by default (sourceEnvFile).
+	srcEnvFile string
 }
+
+// sourceEnvFile sets the source's own <host>.env.
+func sourceEnvFile(body string) p1Option { return func(h *phase1Harness) { h.srcEnvFile = body } }
+
+// realLaunchEnv composes both boxes' environments through the production
+// composer instead of the h.env fixture (home part 2, Task 2b): the source
+// pins what its ExecBackend would launch, and the target composes its own,
+// so the box-owned variables differ between the two exactly as they do in
+// production.
+func realLaunchEnv(h *phase1Harness) { h.realEnv = true }
+
+// heldEnv is the target's held environment for rec: the h.env fixture with
+// the target's region rule, or under realLaunchEnv the production
+// composition over the carried env with the target's region.
+func (h *phase1Harness) heldEnv(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, map[string]bool, error) {
+	if h.realEnv {
+		env, instance, _, _, err := composeHeldEnv(h.cfg.SecretsPriv, h.dst, false)(ctx, s, rec, carried)
+		return env, instance, err
+	}
+	env := map[string]string{}
+	for k, v := range h.env {
+		env[k] = v
+	}
+	setHeldRegion(env, h.dst)
+	return env, nil, nil
+}
+
+// p1Roster is the fixture's signed roster: each box's actor, as
+// hostbox.Roster answers it.
+type p1Roster map[string]hostbox.Actor
+
+func (r p1Roster) Actor(_ context.Context, box string) (hostbox.Actor, error) {
+	a, ok := r[box]
+	if !ok {
+		return hostbox.Actor{}, hostbox.ErrChanged
+	}
+	return a, nil
+}
+
+// p1Retained is claim state an earlier stay left, seeded at start in
+// whichever spelling of home the option names: touched.regions, a
+// quiet_after key, and an earlier residue chore owed in the home region.
+type p1Retained struct {
+	touched, quiet, chore string
+}
+
+// retainedChoreOp is the earlier op whose residue chore retainChore seeds,
+// and retainedChoreGeneration the earlier stay's generation it parks.
+const (
+	retainedChoreOp         = "mv_earlierstayearlierstayearlie"
+	retainedChoreGeneration = "old"
+)
+
+// The fixture's enrollments (the roster's 32-hex tokens).
+const (
+	p1SrcEnrollment = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+	p1DstEnrollment = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"
+)
 
 // p1Option adjusts a Phase 1 harness before it is built.
 type p1Option func(*phase1Harness)
@@ -365,13 +459,56 @@ type p1Option func(*phase1Harness)
 // parks, part 1). The source box keeps its name and bucket.
 func fromHome(h *phase1Harness) { h.src = "" }
 
+// intoHome builds the harness for a move into the home placement, the
+// mirror of fromHome for the target (home part 2). The source is placed in a
+// named code that is not the home's name (ca-box in ca, bucket data-ca), so
+// no fixture name suggests home. The target is home-box: placement "",
+// bucket data-home in eu-west-1, an edges file with a data bucket and no
+// placement, and a held environment with no CARLOS_REGION. The roster names
+// home-box in region ie and designates ie the fleet's home; the claim's op
+// carries home_region ie (BeginAdmittedMove), and the target's
+// ParkHomeRegion is ie, as armMovesParks sets it.
+func intoHome(h *phase1Harness) {
+	h.src, h.srcBox, h.srcBucket, h.srcAWS = "ca", "ca-box", "data-ca", "ca-central-1"
+	h.dst, h.dstBox, h.dstBucket, h.dstAWS, h.dstEngine = "", "home-box", "data-home", "eu-west-1", "ie"
+	h.homeRegion, h.admitted = "ie", true
+}
+
+// retainTouched seeds touched.regions with region, an earlier stay's
+// spelling of home ("ie" or "@home").
+func retainTouched(region string) p1Option {
+	return func(h *phase1Harness) { h.retain.touched = region }
+}
+
+// retainQuiet seeds a past quiet_after key under region, either spelling.
+func retainQuiet(region string) p1Option { return func(h *phase1Harness) { h.retain.quiet = region } }
+
+// retainChore seeds an earlier op's residue chore owed under region (the
+// roster name "ie" for home), after the start, as an earlier stay left it:
+// a park-generation of the generation retainedChoreGeneration, scoped to
+// the holder's location, the shape hostclaim.QueueResidueParks queues.
+func retainChore(region string) p1Option { return func(h *phase1Harness) { h.retain.chore = region } }
+
 func newPhase1Harness(t *testing.T, opts ...p1Option) *phase1Harness {
 	t.Helper()
-	h := &phase1Harness{moveHarness: newMoveHarness(t), lease: &fakeStagingLease{}, clock: &stepClock{now: time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)}, src: "ie"}
+	h := &phase1Harness{moveHarness: newMoveHarness(t), lease: &fakeStagingLease{}, clock: &stepClock{now: time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)}, src: "ie",
+		srcEnvFile: "APP_MODE=prod\n", srcBox: "ie-box", srcBucket: "data-ie", srcAWS: "eu-west-1", dst: "uk", dstBox: "uk-box", dstBucket: "data-uk", dstAWS: "eu-west-2", dstEngine: "uk"}
 	for _, o := range opts {
 		o(h)
 	}
 	h.cfg.Region = h.src
+	h.cfg.OwnBucket, h.cfg.OwnBucketRegion = h.srcBucket, h.srcAWS
+	h.roster = p1Roster{
+		h.srcBox: {Box: h.srcBox, Enrollment: p1SrcEnrollment, Region: park.PlacementRegion(h.src), FleetHomeRegion: h.homeRegion, Bucket: h.srcBucket, Eligible: true},
+		h.dstBox: {Box: h.dstBox, Enrollment: p1DstEnrollment, Region: h.dstEngine, FleetHomeRegion: h.homeRegion, Bucket: h.dstBucket, Eligible: true},
+	}
+	if h.dst == "" {
+		// The home box's roster entry equals the fleet's home designation:
+		// the claim grants it the @home alias (claim Plan 13).
+		a := h.roster[h.dstBox]
+		a.HomeRegion = h.homeRegion
+		h.roster[h.dstBox] = a
+	}
 	h.vs = &fakeVersioned{f: h.f}
 	h.lease.until = h.clock.now.Add(moves.StagingLeaseTTL)
 	inc, err := hostclaim.Incarnation("bab", "app", p1Host, p1Created)
@@ -395,7 +532,7 @@ func newPhase1Harness(t *testing.T, opts ...p1Option) *phase1Harness {
 	ctx := context.Background()
 
 	h.cfg.Enabled = true
-	h.cfg.Box = "ie-box"
+	h.cfg.Box = h.srcBox
 	h.cfg.Now = h.clock.Now
 	h.cfg.OptDir = h.optDir
 	h.cfg.DeployBucket = "deploy"
@@ -413,7 +550,14 @@ func newPhase1Harness(t *testing.T, opts ...p1Option) *phase1Harness {
 	h.cfg.Staging = func(context.Context, string) (lease.StagingWriter, error) { return h.f, nil }
 	h.cfg.Versioned = func(context.Context, string, string) (lease.VersionedStore, error) { return h.vs, nil }
 	h.cfg.SecretsKey, h.cfg.SecretsPriv, h.cfg.SecretsPub = privB64, priv, priv.PublicKey()
-	h.cfg.LaunchEnv = func(string) (map[string]string, []string, error) { return h.env, nil, nil }
+	h.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) { return h.env, nil, nil }
+	if h.realEnv {
+		src := &activator.ExecBackend{DataDir: h.cfg.DataDir, Region: h.src}
+		h.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) {
+			env, instance, _, err := src.LaunchLayers(h.route)
+			return env, instance, err
+		}
+	}
 	h.cfg.FilesDir = func(host string) (string, string) {
 		return filepath.Join(h.cfg.DataDir, host), filepath.Join(h.cfg.DataDir, host+".env")
 	}
@@ -440,23 +584,38 @@ func newPhase1Harness(t *testing.T, opts ...p1Option) *phase1Harness {
 	if err := os.WriteFile(filepath.Join(files, "upload.txt"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(h.cfg.DataDir, p1Host+".env"), []byte("APP_MODE=prod\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(h.cfg.DataDir, p1Host+".env"), []byte(h.srcEnvFile), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	pointLiveForTest(t, h.optDir, p1Host, "v7")
 	loc := "instances/" + p1Host + "/" + inc + "/"
-	h.f.store("data-ie", loc+"g-cur/0000/0000000000000001-0000000000000002.ltx",
+	h.f.store(h.srcBucket, loc+"g-cur/0000/0000000000000001-0000000000000002.ltx",
 		fakeMoveObject{lease.MirrorObject{ETag: "cur-a", Size: 2 << 20}, string(ltxForTest(t, 4096, 4, 1, 2))})
-	h.f.store("data-ie", loc+"g-cur/0001/0000000000000001-0000000000000002.ltx",
+	h.f.store(h.srcBucket, loc+"g-cur/0001/0000000000000001-0000000000000002.ltx",
 		fakeMoveObject{lease.MirrorObject{ETag: "cur-b", Size: 4096}, string(ltxForTest(t, 4096, 4, 1, 2))})
-	h.f.putSized("data-ie", loc+"g-old/0000/0000000000000001-0000000000000001.ltx", "old-a", 4096)
-	h.f.put("data-ie", loc+"generation.json", "gen")
-	h.f.put("data-ie", loc+"g-cur/lock.json", "lock")
+	h.f.putSized(h.srcBucket, loc+"g-old/0000/0000000000000001-0000000000000001.ltx", "old-a", 4096)
+	h.f.put(h.srcBucket, loc+"generation.json", "gen")
+	h.f.put(h.srcBucket, loc+"g-cur/lock.json", "lock")
 
 	// The source's edges file: ie publishes its data bucket too (T10).
-	if _, err := h.s.Put(ctx, "control/edges/ie-box.json",
-		[]byte(`{"v":1,"box":"ie-box","eip":"1.2.3.5","placement":"`+h.src+`","data_bucket":"data-ie","data_bucket_region":"eu-west-1","hosts":{}}`), ""); err != nil {
+	if _, err := h.s.Put(ctx, "control/edges/"+h.srcBox+".json",
+		[]byte(`{"v":1,"box":"`+h.srcBox+`","eip":"1.2.3.5","placement":"`+h.src+`","data_bucket":"`+h.srcBucket+`","data_bucket_region":"`+h.srcAWS+`","hosts":{}}`), ""); err != nil {
 		t.Fatal(err)
+	}
+	// The target's edges file, when it is not newMoveHarness's uk-box: a
+	// home box publishes its data bucket and no placement.
+	if h.dstBox != "uk-box" {
+		if err := h.s.Delete(ctx, "control/edges/uk-box.json"); err != nil {
+			t.Fatal(err)
+		}
+		placement := ""
+		if h.dst != "" {
+			placement = `"placement":"` + h.dst + `",`
+		}
+		if _, err := h.s.Put(ctx, "control/edges/"+h.dstBox+".json",
+			[]byte(`{"v":1,"box":"`+h.dstBox+`","eip":"1.2.3.4",`+placement+`"data_bucket":"`+h.dstBucket+`","data_bucket_region":"`+h.dstAWS+`","hosts":{}}`), ""); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The app's instances manifest: it declares no readiness path.
 	if err := provision.PutManifest(ctx, h.s, "bab", "app", provision.Manifest{Schema: 1}); err != nil {
@@ -489,7 +648,11 @@ func pointLiveForTest(t *testing.T, optDir, host, v string) {
 
 // start writes the record (MoveStart'ed, id p1ID, cut mode cut) and the
 // claim the door's CAS leaves: serving under exec ie-box, then moving with
-// target uk-box. The claim has touched ie and ie-box only.
+// target uk-box. The claim has touched ie and ie-box only. Under intoHome
+// the source is ca-box, the target home-box and the move's region the
+// placement-derived @home, begun with the admission as the claim-mode door
+// begins it (BeginAdmittedMove, home_region ie). The retained options add
+// the claim state an earlier stay left.
 func (h *phase1Harness) start(t *testing.T, cut string) provision.Record {
 	t.Helper()
 	ctx := context.Background()
@@ -498,21 +661,45 @@ func (h *phase1Harness) start(t *testing.T, cut string) provision.Record {
 		t.Fatal(err)
 	}
 	if _, err := provision.SetRecordMove(ctx, h.s, "bab", "app", p1Host, provision.MoveStartTransition(provision.MoveStart{
-		ID: p1ID, Incarnation: h.inc, From: h.src, To: "uk", Cut: cut, By: "op", Now: h.clock.Now()})); err != nil {
+		ID: p1ID, Incarnation: h.inc, From: h.src, To: h.dst, Cut: cut, By: "op", Now: h.clock.Now()})); err != nil {
 		t.Fatal(err)
 	}
 	obs, err := hostclaim.Update(ctx, h.s, hostclaim.Observed{Host: p1Host, Absent: true}, func(c *hostclaim.Claim) error {
 		c.Holder = &hostclaim.Holder{Family: "instance", Key: provision.RecordKey("bab", "app", p1Host), Account: "bab", App: "app",
 			Incarnation: h.inc, CreatedAt: p1Created, Location: "instances/" + p1Host + "/" + h.inc, Generation: "cur", Stamp: 1}
-		c.Op = hostclaim.Op{Kind: hostclaim.KindServing, Exec: "ie-box"}
-		c.Touched = hostclaim.Touched{Complete: true, Regions: []string{park.PlacementRegion(h.src)}, Boxes: []string{"ie-box"}}
+		c.Op = hostclaim.Op{Kind: hostclaim.KindServing, Exec: h.srcBox}
+		c.Touched = hostclaim.Touched{Complete: true, Regions: []string{park.PlacementRegion(h.src)}, Boxes: []string{h.srcBox}}
+		if h.retain.touched != "" {
+			c.Touched.Regions = append(c.Touched.Regions, h.retain.touched)
+		}
+		if h.retain.quiet != "" {
+			c.QuietAfter = map[string]time.Time{h.retain.quiet: h.clock.Now().Add(-time.Hour).UTC()}
+		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := hostclaim.Update(ctx, h.s, obs, hostclaim.BeginMove(p1ID, "op", "ie-box", "uk-box", "uk", h.clock.Now())); err != nil {
+	to := park.PlacementRegion(h.dst)
+	begin := hostclaim.BeginMove(p1ID, "op", h.srcBox, h.dstBox, to, h.clock.Now())
+	if h.admitted {
+		begin = hostclaim.BeginAdmittedMove(p1ID, "op", h.srcBox, h.dstBox, to, h.clock.Now(), hostclaim.MoveAdmission{HomeRegion: h.homeRegion,
+			AppID: "app_" + p1Host, AdmissionID: p1ID, SourceEnrollment: h.roster[h.srcBox].Enrollment, TargetEnrollment: h.roster[h.dstBox].Enrollment})
+	}
+	if _, err := hostclaim.Update(ctx, h.s, obs, begin); err != nil {
 		t.Fatal(err)
+	}
+	if h.retain.chore != "" {
+		// An earlier stay's residue chore in the home region, owed under
+		// the spelling the earlier op wrote: one generation of the earlier
+		// stay, parked under the location's scope, as QueueResidueParks
+		// queues a landing's residue. Seeded after the start: the start
+		// guard refuses a move into a region with a chore owed.
+		rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
+			c.Obligations = append(c.Obligations, hostclaim.Obligation{ID: "chore-earlier", Op: retainedChoreOp, Kind: "park-generation", Region: h.retain.chore,
+				Generation: retainedChoreGeneration, Owner: "region:" + h.retain.chore, Retirement: "retirement-earlier",
+				Park: &hostclaim.ParkScope{Location: c.Holder.Location, Incarnation: h.inc, EvidenceAt: h.clock.Now().Add(-time.Hour).UTC(), RequestLimit: moves.ParkRequestLimit}})
+		})
 	}
 	return h.read(t, p1Host)
 }
@@ -544,19 +731,20 @@ func (h *phase1Harness) w() *movesWorker {
 }
 
 // targetCfg is the uk box's configuration over the same store and buckets,
-// its hooks stubbed to pass (each test turns one off).
+// its hooks stubbed to pass (each test turns one off). Under intoHome it is
+// home-box's: placement "", ParkHomeRegion ie, and a held environment with
+// no CARLOS_REGION.
 func (h *phase1Harness) targetCfg() moveCfg {
 	c := h.cfg
-	c.Region, c.Box, c.OwnBucket, c.OwnBucketRegion = "uk", "uk-box", "data-uk", "eu-west-2"
+	c.Region, c.Box, c.OwnBucket, c.OwnBucketRegion = h.dst, h.dstBox, h.dstBucket, h.dstAWS
+	if h.dst == "" {
+		c.ParkHomeRegion = h.homeRegion
+	}
 	c.OwnsRoute = func(string) bool { return false }
 	c.Route = func(string) (*registry.Route, error) { return nil, nil }
-	c.ComposeHeldEnv = func(context.Context, release.Store, provision.Record, []byte) (map[string]string, []string, provision.MoveInputs, error) {
-		env := map[string]string{}
-		for k, v := range h.env {
-			env[k] = v
-		}
-		env["CARLOS_REGION"] = "uk"
-		return env, nil, provision.MoveInputs{BundleETags: map[string]string{"default": "e1", "environment": ""}}, nil
+	c.ComposeHeldEnv = func(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, map[string]bool, []string, provision.MoveInputs, error) {
+		env, instance, err := h.heldEnv(ctx, s, rec, carried)
+		return env, instance, nil, provision.MoveInputs{BundleETags: map[string]string{"default": "e1", "environment": ""}}, err
 	}
 	c.ProbeStore = func(context.Context, map[string]string, string) (string, error) { return "", nil }
 	c.DiskFree = func(string) (uint64, uint64, error) { return 100 << 30, 90 << 30, nil }
@@ -575,6 +763,17 @@ func (h *phase1Harness) targetCfg() moveCfg {
 	// as every box will once the wake-source gate opens (armStandIns).
 	armStandIns(&c, h.s, roleTarget)
 	return c
+}
+
+// setHeldRegion is the agent's rule for the target's held environment
+// (agentOwnedVars): CARLOS_REGION is the box's placement when it has one,
+// and absent on a home box.
+func setHeldRegion(env map[string]string, placement string) {
+	if placement == "" {
+		delete(env, "CARLOS_REGION")
+		return
+	}
+	env["CARLOS_REGION"] = placement
 }
 
 // targetPass runs one pass as the target box.
@@ -609,7 +808,7 @@ func (h *phase1Harness) sourceReport(t *testing.T) *moves.SourceReport {
 
 func (h *phase1Harness) ledger(t *testing.T) moveLedger {
 	t.Helper()
-	l, err := readMoveLedger(context.Background(), h.f, "data-ie", moves.LedgerKey(p1Host, p1ID))
+	l, err := readMoveLedger(context.Background(), h.f, h.srcBucket, moves.LedgerKey(p1Host, p1ID))
 	if err != nil {
 		t.Fatal(err)
 	}

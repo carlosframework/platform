@@ -47,7 +47,7 @@ var movesCopyIDs = []string{
 	"M-C18", "M-C19", "M-C20", "M-C21", "M-C22", "MV-N1", "MV-N2", "MV-N3",
 	"MV-N4", "MV-N5", "MV-N6", "MV-N7", "MV-N8", "MV-N9", "MV-N10", "MV-N11",
 	"MV-N12", "MV-N13", "MV-N14", "MV-N15", "MV-N16", "MV-N17", "MV-N18",
-	"MV-N19", "MV-N20", "MV-N21", "MV-N22", "MV-N23", "MV-N24", "MV-N25",
+	"MV-N19", "MV-N20", "MV-N22", "MV-N23", "MV-N24", "MV-N25",
 	"MV-N26", "MV-N27", "MV-N28", "MV-N29", "MV-N30", "MV-N31", "MV-N32",
 	"MV-N33", "MV-N34", "MV-N35", "MV-N36", "MV-N37", "MV-N38", "MV-N39",
 	"MV-N40", "MV-N41", "MV-N42", "MV-N43", "MV-N44", "MV-N45", "MV-N46",
@@ -90,6 +90,7 @@ var movesCopyIDs = []string{
 	"MV-N450", "MV-N451", "MV-N454", "MV-N455", "MV-N456",
 	"MV-N500",
 	"MV-N501", "MV-N502",
+	"MV-N510", "MV-N511", "MV-N512", "MV-N513",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is

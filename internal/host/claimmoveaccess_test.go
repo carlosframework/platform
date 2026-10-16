@@ -216,7 +216,7 @@ func (m *plan10InputOwner) InputPolicy(ctx context.Context, c *hostclaim.Claim, 
 func TestPlan10CommittedInputDispatch(t *testing.T) {
 	reader := &mpReader{rec: mpRecord()}
 	reader.rec.Move.State = provision.MoveCommitted
-	reader.rec.Move.Inputs.EnvReport = "report"
+	reader.rec.Move.Inputs.EnvReport = "env2:sha256:report" // a v2 pin (moves.CurrentEnvPin)
 	owner := &plan10InputOwner{movesProbeOwners: &movesProbeOwners{Records: reader.read}}
 	serving := 0
 	legacy := func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error {
@@ -307,7 +307,7 @@ func TestPlan10CommittedColdAdmissionInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			rec := &provision.Record{Host: recoveryHost, Move: &provision.MoveState{ID: "m1", Incarnation: o.Claim.Holder.Incarnation, State: provision.MoveCommitted, Inputs: mpPins()}}
-			rec.Move.Inputs.EnvReport = "report"
+			rec.Move.Inputs.EnvReport = "env2:sha256:report" // a v2 pin (moves.CurrentEnvPin)
 			read := MovesRecordReader(func(context.Context, string, string, string) (*provision.Record, error) { return rec, nil })
 			owner := &plan10InputOwner{movesProbeOwners: &movesProbeOwners{Records: read}}
 			bindings := ClaimOwnerBindings{InputPolicy: func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error {

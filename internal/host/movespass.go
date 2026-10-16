@@ -578,7 +578,7 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		cfg.StrictNext = eb.NextSpawnStrict
 		cfg.ComposeHeldEnv = composeHeldEnv(cfg.SecretsPriv, cfg.Region, eb.Cache != nil)
 		if reg != nil {
-			cfg.LaunchEnv = func(host string) (map[string]string, []string, error) {
+			cfg.LaunchEnv = func(host string) (map[string]string, map[string]bool, error) {
 				rt, err := reg.Get(host)
 				if err != nil {
 					return nil, nil, err
@@ -586,7 +586,8 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 				if rt == nil {
 					return nil, nil, fmt.Errorf("%s has no registry row on this box", host)
 				}
-				return eb.LaunchEnvironment(*rt)
+				env, instance, _, err := eb.LaunchLayers(*rt)
+				return env, instance, err
 			}
 		}
 		eb.Strict = w.strictHost
@@ -700,9 +701,10 @@ type moveCfg struct {
 	SecretsKey  string
 	SecretsPub  *ecdh.PublicKey
 	SecretsPriv *ecdh.PrivateKey
-	// LaunchEnv is the source's composed launch environment
-	// (ExecBackend.LaunchEnvironment over the host's row).
-	LaunchEnv func(host string) (env map[string]string, shadowed []string, err error)
+	// LaunchEnv is the source's composed launch environment and the names
+	// the instance's own layers supplied (ExecBackend.LaunchLayers over the
+	// host's row).
+	LaunchEnv func(host string) (env map[string]string, instance map[string]bool, err error)
 	// FilesDir is the files directory and <host>.env the archive carries
 	// (flat: <DataDir>/<host>/ and <DataDir>/<host>.env).
 	FilesDir func(host string) (dir, envPath string)
@@ -714,7 +716,7 @@ type moveCfg struct {
 	// The target's hooks: T3's composition of the held row, T4's store
 	// probe, T6's disk reading, T7's release, T10's lane probe and T11's
 	// regional S3 and disk measurements.
-	ComposeHeldEnv func(ctx context.Context, s release.Store, rec provision.Record, carriedEnv []byte) (env map[string]string, shadowed []string, in provision.MoveInputs, err error)
+	ComposeHeldEnv func(ctx context.Context, s release.Store, rec provision.Record, carriedEnv []byte) (env map[string]string, instance map[string]bool, shadowed []string, in provision.MoveInputs, err error)
 	ProbeStore     func(ctx context.Context, env map[string]string, moveID string) (prefix string, err error)
 	DiskFree       func(dir string) (total, avail uint64, err error)
 	ReleaseReady   func(ctx context.Context, s release.Store, rec provision.Record, version string) moves.Check

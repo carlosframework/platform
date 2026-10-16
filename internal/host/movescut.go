@@ -357,8 +357,26 @@ func (c *cutRun) inputsHold(ctx context.Context) (bool, error) {
 
 // currentInputs are the inputs the admission compares (§7.4 admitted): the
 // bundle and overlay versions, the live release and the launch report's
-// digest, as this box would publish them now.
+// digest, as this box would publish them now. The digest is the
+// move-portable one (moves.PortableDigest), since the pin it is compared
+// with crosses to the target.
 func (w *movesWorker) currentInputs(ctx context.Context, s release.Store, rec provision.Record) (provision.MoveInputs, error) {
+	return w.inputsDigested(ctx, s, rec, moves.PortableDigest)
+}
+
+// recoveryInputs are the inputs a recovery probe records and then checks on
+// this same box (movesrecoveryprobe.go): currentInputs' fields, with the
+// digest of the whole composed environment (moves.LocalDigest), box-owned
+// variables included. The record and the check are made on one box just
+// before the wake, so the box's own variables are part of what runs and
+// must not change between them either (fix round 2).
+func (w *movesWorker) recoveryInputs(ctx context.Context, s release.Store, rec provision.Record) (provision.MoveInputs, error) {
+	return w.inputsDigested(ctx, s, rec, func(key []byte, env map[string]string, _ map[string]bool) string {
+		return moves.LocalDigest(key, env)
+	})
+}
+
+func (w *movesWorker) inputsDigested(ctx context.Context, s release.Store, rec provision.Record, digest func(key []byte, env map[string]string, instance map[string]bool) string) (provision.MoveInputs, error) {
 	cfg := w.cfg
 	if cfg.InputVersions == nil || cfg.LaunchEnv == nil {
 		return provision.MoveInputs{}, errors.New("no way to read the current inputs on this box")
@@ -375,11 +393,19 @@ func (w *movesWorker) currentInputs(ctx context.Context, s release.Store, rec pr
 	if err != nil {
 		return provision.MoveInputs{}, err
 	}
-	env, _, err := cfg.LaunchEnv(rec.Host)
+	env, instance, err := cfg.LaunchEnv(rec.Host)
 	if err != nil {
 		return provision.MoveInputs{}, fmt.Errorf("compose the launch environment: %w", err)
 	}
-	return provision.MoveInputs{BundleETags: bundle, OverlayETag: overlay, Release: live, EnvReport: moves.ReportEnv(key, env).Digest}, nil
+	// The probe-only variables are dropped as the owners' checks drop them
+	// (launchVars): the probe sets its own, whatever the files say.
+	vars := make(map[string]string, len(env))
+	for k, v := range env {
+		if !probeOnlyVars[k] {
+			vars[k] = v
+		}
+	}
+	return provision.MoveInputs{BundleETags: bundle, OverlayETag: overlay, Release: live, EnvReport: digest(key, vars, instance)}, nil
 }
 
 // sameInputs is the admission's comparison: every bundle etag, the overlay

@@ -71,14 +71,17 @@ type rcFixture struct {
 // rcInputs are the inputs the recovery probe recorded: neither the move's
 // pins nor the landing's.
 func rcInputs(env []string) *provision.MoveInputs {
-	return &provision.MoveInputs{BundleETags: map[string]string{"default": "e-recovered"}, OverlayETag: "e-overlay-2", Release: "v1.3.0", EnvReport: envDigest(poEnvKey, env)}
+	return &provision.MoveInputs{BundleETags: map[string]string{"default": "e-recovered"}, OverlayETag: "e-overlay-2", Release: "v1.3.0", EnvReport: localEnvDigest(poEnvKey, env)}
 }
 
-func newRCFixture(t *testing.T, kind string) *rcFixture {
+func newRCFixture(t *testing.T, kind string, opts ...poOption) *rcFixture {
 	t.Helper()
-	po := newPOFixture(t)
+	po := newPOFixture(t, opts...)
 	f := &rcFixture{poFixture: po, kind: kind, c8: &rcFiles{f: po}}
-	f.owners.Box, f.owners.Region = "ie-box", "ie"
+	// The recovery runs on the source box, which is never the home box
+	// here: no alias, the fleet's designation only.
+	f.owners.Box, f.owners.Region = f.srcBox, f.srcRegion
+	f.owners.HomeRegion, f.owners.FleetHomeRegion = "", f.home
 	f.owners.Files = f.c8
 	f.launch.Version = "v1.3.0"
 	f.inputs = rcInputs(f.launch.Env)
@@ -90,11 +93,11 @@ func newRCFixture(t *testing.T, kind string) *rcFixture {
 		f.bucket.Put("data", "instances/"+poHost+"/0009/"+ltx.FormatFilename(1, 30), f.ltxHeader(1, 30))
 	} else {
 		f.bucket.Put("data", "instances/"+poHost+"/g-src/0009/"+ltx.FormatFilename(1, 30), f.ltxHeader(1, 30))
-		f.bucket.Put("data", "instances/"+poHost+"/generation.json", mustJSON(t, genselect.Marker{Op: "src", Incarnation: f.inc, Host: poHost, Box: "ie-box", InstalledAt: at}))
+		f.bucket.Put("data", "instances/"+poHost+"/generation.json", mustJSON(t, genselect.Marker{Op: "src", Incarnation: f.inc, Host: poHost, Box: f.srcBox, InstalledAt: at}))
 	}
 
 	c := f.recoveryClaim()
-	f.rec.Region = "ie"
+	f.rec.Region = f.srcRegion
 	f.rec.Move.LandingPhase = provision.LandRestored
 	f.route.Status, f.route.HoldOp = "restoring", rpRB
 	switch kind {
@@ -175,7 +178,7 @@ func newRCFixture(t *testing.T, kind string) *rcFixture {
 	// Plan 15: the source generation the clean kinds bridge from is proven
 	// only when the claim records it; record it as the #250 backfill does.
 	if kind != rcLegacy {
-		recordOrigins(t, f.claims, poHost, hostclaim.OriginTuple{Incarnation: f.inc, Location: "instances/" + poHost, Region: "ie", Generation: "src"})
+		recordOrigins(t, f.claims, poHost, hostclaim.OriginTuple{Incarnation: f.inc, Location: "instances/" + poHost, Region: f.srcRegion, Generation: "src"})
 	}
 	return f
 }
@@ -187,12 +190,16 @@ func newRCFixture(t *testing.T, kind string) *rcFixture {
 // left the source.
 func (f *rcFixture) recoveryClaim() *hostclaim.Claim {
 	h := &hostclaim.Holder{Family: "instance", Key: "apps/bab/jam/instances/" + poHost + ".json", Account: "bab", App: "jam", CreatedAt: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), Incarnation: f.inc, Location: "instances/" + poHost,
-		Generation: poOp, Stamp: rcS, Session: 20, WriterBox: "uk-box",
-		Admissions: []hostclaim.AdmissionRecord{{Session: 15, Box: "ie-box", Generation: "src", Region: "ie", Mode: "cold"},
-			{Session: 20, Box: "uk-box", Generation: poOp, Predecessor: "src", Region: "uk", PredecessorRegion: "ie", Mode: "cold", Coverage: "sealed"}}}
+		Generation: poOp, Stamp: rcS, Session: 20, WriterBox: f.dstBox,
+		Admissions: []hostclaim.AdmissionRecord{{Session: 15, Box: f.srcBox, Generation: "src", Region: f.srcRegion, Mode: "cold"},
+			{Session: 20, Box: f.dstBox, Generation: poOp, Predecessor: "src", Region: f.dstEngine, PredecessorRegion: f.srcRegion, Mode: "cold", Coverage: "sealed"}}}
 	journal := map[string]string{hostclaim.JournalSourceStamp: "15", hostclaim.JournalSrcGen: "src", hostclaim.JournalCutSession: "15", hostclaim.JournalEvidenceSource: "moves/bab/jam/" + poHost + "/" + poOp + "/stopped-source.json"}
-	op := hostclaim.Op{Kind: hostclaim.KindRestoring, ID: poOp, Phase: hostclaim.PhaseProbing, Exec: "ie-box", Participants: []string{"ie-box", "uk-box"},
-		Intent: map[string]string{"to": "uk", "source": "ie-box", "target": "uk-box", "rollback": rpRB}, Journal: journal}
+	intent := map[string]string{"to": f.dstTo, "source": f.srcBox, "target": f.dstBox, "rollback": rpRB}
+	if f.home != "" {
+		intent["home_region"] = f.home
+	}
+	op := hostclaim.Op{Kind: hostclaim.KindRestoring, ID: poOp, Phase: hostclaim.PhaseProbing, Exec: f.srcBox, Participants: []string{f.srcBox, f.dstBox},
+		Intent: intent, Journal: journal}
 	gen := uint64(30)
 	switch f.kind {
 	case rcClean:
@@ -204,7 +211,7 @@ func (f *rcFixture) recoveryClaim() *hostclaim.Claim {
 		h.Admissions[0].Predecessor = ""
 		journal[hostclaim.JournalSrcGen] = ""
 	case rcRevert:
-		h.Generation, h.Session, h.WriterBox, h.Admissions = "src", 15, "ie-box", h.Admissions[:1]
+		h.Generation, h.Session, h.WriterBox, h.Admissions = "src", 15, f.srcBox, h.Admissions[:1]
 		op.Kind = hostclaim.KindReverting
 		delete(op.Intent, "rollback")
 		journal[hostclaim.JournalRevPhase] = hostclaim.PhaseProbing
@@ -1042,7 +1049,7 @@ func TestRecoveryStartGateRefusesATreeChangedBeforeTheFirstStart(t *testing.T) {
 // the owners' AdmissionEvidence, then the CAS.
 func (f *rcFixture) admitThroughWriter(o hostclaim.Observed, in ClaimLaunchInputs) hostclaim.Observed {
 	f.t.Helper()
-	w := hostbox.Writer{Claims: f.claims, Data: f.bucket, Bucket: "data", Region: "ie", Box: "ie-box", AdmissionEvidence: f.owners.AdmissionEvidence}
+	w := hostbox.Writer{Claims: f.claims, Data: f.bucket, Bucket: "data", Region: f.srcRegion, Box: f.srcBox, AdmissionEvidence: f.owners.AdmissionEvidence}
 	admitted, err := w.Admit(f.t.Context(), o, in.Admission, in.Baseline)
 	if err != nil {
 		f.t.Fatal(err)

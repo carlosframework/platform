@@ -2,10 +2,12 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,9 +50,16 @@ type revertHarness struct {
 	rvHits   []string
 }
 
-func newRevertHarness(t *testing.T) *revertHarness {
+func newRevertHarness(t *testing.T, opts ...p1Option) *revertHarness {
 	t.Helper()
-	h := &revertHarness{cutHarness: newCutHarness(t), tdir: t.TempDir(), tleases: &fakeParkLeases{}}
+	return newRevertHarnessOn(t, newCutHarness(t, opts...))
+}
+
+// newRevertHarnessOn is newRevertHarness over a cut harness the caller
+// built (a landing harness's, whose source replica is a real one).
+func newRevertHarnessOn(t *testing.T, ch *cutHarness) *revertHarness {
+	t.Helper()
+	h := &revertHarness{cutHarness: ch, tdir: t.TempDir(), tleases: &fakeParkLeases{}}
 	// The row follows the cut's hold, as holdMoving keeps it: held moving
 	// under the op, a row held by another op refused.
 	h.cfg.HoldMoving = func(host, op string) error {
@@ -81,7 +90,7 @@ func (h *revertHarness) fromStopping(t *testing.T) {
 	if m.State != provision.MoveReverting || m.CutPhase != provision.CutStopping || m.Source != nil || m.Reason != provision.RevertStopEvidenceBudget {
 		t.Fatalf("the fixture did not revert at stopping: %+v", m)
 	}
-	if c := h.claim(t); c.Op.Kind != hostclaim.KindMoving || c.Op.Exec != "ie-box" {
+	if c := h.claim(t); c.Op.Kind != hostclaim.KindMoving || c.Op.Exec != h.srcBox {
 		t.Fatalf("the fixture's claim: %+v", c.Op)
 	}
 	if h.route.Status != "moving" || h.route.HoldOp != p1ID {
@@ -165,7 +174,7 @@ func revertRendered() provision.MoveInputs {
 func (h *revertHarness) laneCfg() moveCfg {
 	c := h.target()
 	c.DataDir = h.tdir
-	armParkFakes(&c, h.s, h.tleases, c.Region, roleTarget)
+	armParkFakes(&c, h.s, h.tleases, park.PlacementRegion(c.Region), roleTarget)
 	return c
 }
 
@@ -200,7 +209,7 @@ func (h *revertHarness) revPhase(t *testing.T) string {
 func (h *revertHarness) laneChore(t *testing.T) *hostclaim.Obligation {
 	t.Helper()
 	for _, o := range h.claim(t).Obligations {
-		if o.Op == p1ID && o.Kind == "park-replica" && o.Region == "uk" && o.Park != nil && o.Park.Location == moves.ScopeLocation(p1Host, p1ID) {
+		if o.Op == p1ID && o.Kind == "park-replica" && o.Region == park.PlacementRegion(h.dst) && o.Park != nil && o.Park.Location == moves.ScopeLocation(p1Host, p1ID) {
 			return &o
 		}
 	}
@@ -210,7 +219,7 @@ func (h *revertHarness) laneChore(t *testing.T) *hostclaim.Obligation {
 // laneKeys are the objects still in the move's lane in the target bucket.
 func (h *revertHarness) laneKeys() []string {
 	var out []string
-	for k := range h.f.buckets["data-uk"] {
+	for k := range h.f.buckets[h.dstBucket] {
 		if strings.HasPrefix(k, moves.ScopeLocation(p1Host, p1ID)+"/") {
 			out = append(out, k)
 		}
@@ -236,7 +245,7 @@ func (h *revertHarness) reopened(t *testing.T) {
 		t.Fatalf("the source did not reopen: %+v", m)
 	}
 	c := h.claim(t)
-	if c.Op.Kind != hostclaim.KindReverting || c.Op.Phase != hostclaim.PhaseOpened || c.Op.Exec != "ie-box" || c.Op.Journal[hostclaim.JournalRevPhase] != hostclaim.PhaseOpened {
+	if c.Op.Kind != hostclaim.KindReverting || c.Op.Phase != hostclaim.PhaseOpened || c.Op.Exec != h.srcBox || c.Op.Journal[hostclaim.JournalRevPhase] != hostclaim.PhaseOpened {
 		t.Fatalf("the claim after the reopen: %+v", c.Op)
 	}
 	if h.route.HoldOp != "" || h.route.Status != "ready" {
@@ -269,11 +278,11 @@ func (h *revertHarness) drive(t *testing.T) {
 func (h *revertHarness) closed(t *testing.T) {
 	t.Helper()
 	rec := h.read(t, p1Host)
-	if rec.Move != nil || rec.Region != "ie" || rec.LastMove == nil || rec.LastMove.ID != p1ID || rec.LastMove.Outcome != "rolled_back" {
+	if rec.Move != nil || rec.Region != h.src || rec.LastMove == nil || rec.LastMove.ID != p1ID || rec.LastMove.Outcome != "rolled_back" {
 		t.Fatalf("the record after the close: region %s move %+v last %+v", rec.Region, rec.Move, rec.LastMove)
 	}
 	c := h.claim(t)
-	if c.Op.Kind != hostclaim.KindServing || c.Op.Exec != "ie-box" || hostclaim.RequireReleasedMove(p1ID)(c) != nil {
+	if c.Op.Kind != hostclaim.KindServing || c.Op.Exec != h.srcBox || hostclaim.RequireReleasedMove(p1ID)(c) != nil {
 		t.Fatalf("the claim after the close: %+v", c.Op)
 	}
 	if h.route.HoldOp != "" || h.route.Status != "ready" {
@@ -644,6 +653,221 @@ func countString(xs []string, s string) int {
 		}
 	}
 	return n
+}
+
+// Home part 2, Task 4 (found by TestMoveIntoHomePreFlipRevert): a real
+// recovery probe wake admits a writer, so the claim the revert's step read
+// before the probe is stale when the probe answers. The probed step reads
+// the claim again; with the step's own read it lost the CAS every pass, and
+// each pass's probe admitted one more fresh generation until the attempts
+// were spent. Here, on the default named move, the probe runs through the
+// production adapter and the claim runtime (Admit, Prepare, Restore,
+// Reserve, Materialize) with the production recovery owners, and admits
+// once; the source then reopens in the same pass.
+func TestRevertProbedAfterARealAdmission(t *testing.T) {
+	h := newRevertHarnessOn(t, newLandingHarness(t, realLaunchEnv).cutHarness)
+	h.fromStopped(t)
+	h.arm(t)
+	rec := revertRecovery(t, h)
+	h.pass(t)
+	h.reopened(t)
+	if rec.wakes != 1 || rec.materialized.Claim == nil {
+		t.Fatalf("the revert probe's starts: %d, materialized %v", rec.wakes, rec.materialized.Claim != nil)
+	}
+	h.pass(t)
+	h.reopened(t)
+	if rec.wakes != 1 {
+		t.Fatalf("a pass after the reopen probed again: %d starts", rec.wakes)
+	}
+}
+
+// The census condition on that re-read (census-ruling-home-part2): the
+// fresh claim is taken only when it differs from the step's own read by the
+// probe wake's own writes (its admission of a new generation for this box's
+// writer and its restore's re-tag of this box's database). Here the real
+// probe answers as above, and one foreign write lands after it and before
+// the probed CAS: a change to the op, to the holder or its session, or to a
+// claim field the probe never writes. The step refuses it as a conflict,
+// the claim stays at probing with the foreign change in place, and the row
+// stays held: the step is left to its next pass, as the stale CAS left it.
+func TestRevertProbedRefusesAForeignWrite(t *testing.T) {
+	for _, e := range []struct {
+		name string
+		edit func(*hostclaim.Claim)
+	}{
+		{"op target", func(c *hostclaim.Claim) { c.Op.Intent["target"] = "other-box" }},
+		{"op journal", func(c *hostclaim.Claim) { c.Op.Journal[hostclaim.JournalSrcGen] = "other" }},
+		{"holder session", func(c *hostclaim.Claim) {
+			c.Holder.Session++
+			c.Holder.Admissions[len(c.Holder.Admissions)-1].Session++
+		}},
+		{"holder writer box", func(c *hostclaim.Claim) { c.Holder.WriterBox = "uk-box" }},
+		{"quiet key", func(c *hostclaim.Claim) {
+			c.QuietAfter = map[string]time.Time{"uk-box": p1Created}
+		}},
+		{"chore", func(c *hostclaim.Claim) {
+			o := c.Obligations[0]
+			o.ID = "0123456789abcdef0123456789abcdef"
+			c.Obligations = append(c.Obligations, o)
+		}},
+		{"another box's inventory", func(c *hostclaim.Claim) {
+			c.Inventory["uk-box"] = hostclaim.InventoryEntry{Layout: "flat", Paths: map[string]uint64{p1Host + ".db": 1}}
+		}},
+	} {
+		t.Run(e.name, func(t *testing.T) {
+			h := newRevertHarnessOn(t, newLandingHarness(t, realLaunchEnv).cutHarness)
+			h.fromStopped(t)
+			h.arm(t)
+			rec := revertRecovery(t, h)
+			probe, wrote := h.cfg.recoveryProbe, false
+			var foreign *hostclaim.Claim
+			var before, own hostclaim.Observed
+			read := func() hostclaim.Observed {
+				o, err := hostclaim.Read(context.Background(), h.s, p1Host)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return o
+			}
+			h.cfg.recoveryProbe = func(ctx context.Context, s release.Store, r provision.Record, req recoveryProbeRequest) (recoveryProbeOutcome, error) {
+				before = read()
+				out, err := probe(ctx, s, r, req)
+				if out == recoveryProbeAnswered && !wrote {
+					wrote = true
+					own = read()
+					rewriteP1Claim(t, h.s, e.edit)
+					foreign = h.claim(t)
+				}
+				return out, err
+			}
+			err := h.w().revertSource(context.Background(), h.s, h.read(t, p1Host), nil)
+			if !wrote || rec.wakes != 1 {
+				t.Fatalf("the probe did not answer once: wrote %v, %d starts", wrote, rec.wakes)
+			}
+			if !errors.Is(err, hostclaim.ErrConflict) {
+				t.Fatalf("the revert's probed took a foreign write: %v", err)
+			}
+			// The same change in place of the probe's own last write (the
+			// gen alone cannot tell them apart) is refused too, and the
+			// probe's own writes alone pass.
+			box := h.w().cfg.Box
+			if err := revertProbeWrites(box, h.cfg.DataDir, before, own); err != nil || own.Claim.Gen != before.Claim.Gen+2 {
+				t.Fatalf("the probe's own writes (gen %d to %d): %v", before.Claim.Gen, own.Claim.Gen, err)
+			}
+			swapped, err := revertClaimCopy(own.Claim)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.edit(swapped)
+			if err := revertProbeWrites(box, h.cfg.DataDir, before, hostclaim.Observed{Host: own.Host, ETag: own.ETag + "-foreign", Claim: swapped}); !errors.Is(err, hostclaim.ErrConflict) {
+				t.Fatalf("a foreign change at the probe's own gen was taken: %v", err)
+			}
+			c := h.claim(t)
+			if c.Op.Phase != hostclaim.PhaseProbing || c.Op.Journal[hostclaim.JournalRevPhase] != hostclaim.PhaseProbing || c.Gen != foreign.Gen {
+				t.Fatalf("the claim after the refusal: gen %d (foreign %d), %+v", c.Gen, foreign.Gen, c.Op)
+			}
+			if m := h.move(t); m.ReopenedAt != nil || h.route.HoldOp != p1ID {
+				t.Fatalf("the refusal reopened: %+v, row %+v", m, h.route)
+			}
+		})
+	}
+}
+
+// TestRevertProbedRefusesAnUnreplayableAdmission pins today's stall, so it
+// is explicit and not silent (amadan #300). revertProbeWrites replays the
+// probe's admission with hostclaim.AdmitWriter, which cannot vouch for a
+// loss-bound admission (AdmitWriterWithLoss) or a fence-bound one
+// (AdmitWriterWithFencedTargetLoss): their verified flags are hostclaim's
+// own and are not exposed, since exposing them would be a forging surface.
+// So the re-read refuses such an admission with hostclaim.ErrConflict and
+// the step stays at probing, as it did before the re-read existed. The later
+// fix is a hostclaim-owned function that re-verifies those admissions (#300).
+//
+// The recovery fixtures produce both kinds only on a return (a restoring
+// claim); revertProbeWrites reads no op kind, so the real admissions made
+// through the claim's writer are checked against it directly, beside a plain
+// admission over the same fixture that does replay. The revert step itself
+// is then driven with a probe whose one claim write is shaped as a
+// loss-bound admission.
+func TestRevertProbedRefusesAnUnreplayableAdmission(t *testing.T) {
+	admit := func(t *testing.T, f *rcFixture, pub ed25519.PublicKey) (hostclaim.Observed, hostclaim.Observed) {
+		t.Helper()
+		before := f.read()
+		in := f.selectAdmission(before)
+		after, err := f.lossWriter(pub).Admit(t.Context(), before, in.Admission, in.Baseline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Claim.Gen != before.Claim.Gen+1 {
+			t.Fatalf("the admission wrote gen %d over %d", after.Claim.Gen, before.Claim.Gen)
+		}
+		return before, after
+	}
+	t.Run("a plain admission replays", func(t *testing.T) {
+		f := newRCFixture(t, rcClean)
+		before, after := admit(t, f, nil)
+		if err := revertProbeWrites(f.srcBox, f.dataDir, before, after); err != nil {
+			t.Fatalf("the plain admission was refused: %v", err)
+		}
+	})
+	t.Run("loss-bound", func(t *testing.T) {
+		f := newRCFixture(t, rcClean)
+		pub := f.declare(false, []hostclaim.WriteSource{rcTargetSource("t2", 25), rcTargetSource(poOp, 20), rcCutSource()}, func(c *hostclaim.Claim) {
+			c.Holder.Session = 25
+			c.Holder.Admissions = append(c.Holder.Admissions, hostclaim.AdmissionRecord{Session: 25, Box: "uk-box", Generation: "t2", Predecessor: poOp, Region: "uk", PredecessorRegion: "uk", Mode: "cold"})
+		})
+		before, after := admit(t, f, pub)
+		if a := after.Claim.Holder.Admissions[len(after.Claim.Holder.Admissions)-1]; a.LossID != rcLossID {
+			t.Fatalf("not a loss-bound admission: %+v", a)
+		}
+		if err := revertProbeWrites(f.srcBox, f.dataDir, before, after); !errors.Is(err, hostclaim.ErrConflict) || !strings.Contains(err.Error(), "amadan #300") {
+			t.Fatalf("a loss-bound admission was replayed: %v", err)
+		}
+	})
+	t.Run("fence-bound", func(t *testing.T) {
+		f := newRCFixture(t, rcClean)
+		record := f.fence()
+		before, after := admit(t, f, nil)
+		if after.Claim.Op.Journal["fence_admitted."+record.ID] == "" {
+			t.Fatalf("not a fence-bound admission: %+v", after.Claim.Op.Journal)
+		}
+		if err := revertProbeWrites(f.srcBox, f.dataDir, before, after); !errors.Is(err, hostclaim.ErrConflict) || !strings.Contains(err.Error(), "amadan #300") {
+			t.Fatalf("a fence-bound admission was replayed: %v", err)
+		}
+	})
+	t.Run("the revert step stays at probing", func(t *testing.T) {
+		h := newRevertHarness(t)
+		h.fromStopped(t)
+		h.arm(t)
+		var admitted *hostclaim.Claim
+		h.probe = func(recoveryProbeRequest) (recoveryProbeOutcome, error) {
+			if admitted == nil {
+				rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
+					hd := c.Holder
+					session := c.Gen + 1
+					hd.Admissions = append(hd.Admissions, hostclaim.AdmissionRecord{Session: session, Box: h.srcBox, Generation: "lost-gen", Predecessor: hd.Generation, Mode: "cold", Region: "ie", PredecessorRegion: "ie", LossID: rcLossID})
+					hd.Session, hd.Stamp, hd.Generation, hd.WriterBox = session, session, "lost-gen", h.srcBox
+					c.Op.Journal["loss_admitted."+rcLossID] = strconv.FormatUint(session, 10)
+				})
+				admitted = h.claim(t)
+			}
+			return recoveryProbeAnswered, nil
+		}
+		err := h.w().revertSource(context.Background(), h.s, h.read(t, p1Host), nil)
+		if admitted == nil {
+			t.Fatal("the probe never ran")
+		}
+		if !errors.Is(err, hostclaim.ErrConflict) || !strings.Contains(err.Error(), "amadan #300") {
+			t.Fatalf("the revert's probed took a loss-bound admission: %v", err)
+		}
+		c := h.claim(t)
+		if c.Gen != admitted.Gen || c.Op.Phase != hostclaim.PhaseProbing || c.Op.Journal[hostclaim.JournalRevPhase] != hostclaim.PhaseProbing {
+			t.Fatalf("the claim after the refusal: gen %d (admitted %d), %+v", c.Gen, admitted.Gen, c.Op)
+		}
+		if m := h.move(t); m.ReopenedAt != nil || h.route.HoldOp != p1ID {
+			t.Fatalf("the refusal reopened: %+v, row %+v", m, h.route)
+		}
+	})
 }
 
 // TestRevertReplays: a crash after any of the revert's side effects, then a

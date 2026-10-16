@@ -21,12 +21,12 @@ func TestEnvReportComparesTheInstanceKey(t *testing.T) {
 	} {
 		// The kind is the whole check: T3 (movesreport.go) fails on every
 		// kind but advisory-differs, which only an advisory variable gets.
-		diffs := CompareEnv(src, ReportEnv(key, tc.target), false)
+		diffs := CompareEnv(src, ReportEnv(key, tc.target), false, false)
 		if len(diffs) != 1 || diffs[0].Name != name || diffs[0].Kind != tc.want {
 			t.Fatalf("diffs = %+v, want one %s on %s", diffs, tc.want, name)
 		}
 	}
-	if diffs := CompareEnv(src, ReportEnv(key, map[string]string{name: "a2V5LW9uZQ==", "CARLOS_REGION": "uk"}), false); len(diffs) != 0 {
+	if diffs := CompareEnv(src, ReportEnv(key, map[string]string{name: "a2V5LW9uZQ==", "CARLOS_REGION": "uk"}), false, false); len(diffs) != 0 {
 		t.Fatalf("the same key reported a difference: %+v", diffs)
 	}
 }

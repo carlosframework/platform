@@ -53,9 +53,9 @@ type rollbackHarness struct {
 	beforeHand func()
 }
 
-func newRollbackHarness(t *testing.T) *rollbackHarness {
+func newRollbackHarness(t *testing.T, opts ...p1Option) *rollbackHarness {
 	t.Helper()
-	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
+	h := &rollbackHarness{landingHarness: newLandingHarness(t, opts...)}
 	h.flip(t)
 	h.land(t)
 	h.installed(t)

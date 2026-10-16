@@ -447,7 +447,7 @@ func TestPlan10J2AdapterDrivesTheRecoveryPass(t *testing.T) {
 					return a(ctx, s, rec, req)
 				}
 				h.sw.cfg = c
-				h.sw.cfg.LaunchEnv = func(string) (map[string]string, []string, error) { return map[string]string{"A": "1"}, nil, nil }
+				h.sw.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) { return map[string]string{"A": "1"}, nil, nil }
 				h.sw.cfg.InputVersions = func(context.Context, release.Store, provision.Record) (map[string]string, string, error) {
 					in := h.renderedInputs()
 					return in.BundleETags, in.OverlayETag, nil

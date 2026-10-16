@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -594,6 +595,20 @@ func (r *revertRun) probing(ctx context.Context, obs hostclaim.Observed) (bool, 
 		out = recoveryProbeWaiting
 	}
 	if out == recoveryProbeAnswered {
+		// The probe's wake wrote the claim (its admission, then its
+		// restore's re-tag), so the step's own read is stale: read it
+		// again, as the rollback's probed does. The fresh claim is taken
+		// only when it is the step's read plus those writes and nothing
+		// else (revertProbeWrites, census-ruling-home-part2's condition);
+		// any other change is refused as the stale CAS was.
+		fresh, err := hostclaim.Read(ctx, r.s, host)
+		if err != nil {
+			return false, fmt.Errorf("re-read the host claim: %w", err)
+		}
+		if err := revertProbeWrites(cfg.Box, cfg.DataDir, obs, fresh); err != nil {
+			return false, fmt.Errorf("the revert's probed: %w", err)
+		}
+		obs = fresh
 		if err := r.update(ctx, obs, "the revert's probed", hostclaim.SetRevPhase(id, hostclaim.PhaseProbing, hostclaim.PhaseProbed, r.rec.Move.Source != nil)); err != nil {
 			return false, err
 		}
@@ -642,6 +657,120 @@ func (r *revertRun) probing(ctx context.Context, obs hostclaim.Observed) (bool, 
 		return false, err
 	}
 	return r.stuck(ctx, reason, why)
+}
+
+// revertProbeWrites is census-ruling-home-part2's condition on the revert's
+// re-read after its probe answers: fresh must be earlier, the step's own
+// read, with only the probe wake's own claim writes over it. Those are the
+// claim's own transitions, in order: hostclaim.AdmitWriter's cold admission
+// of a new generation for box, this op's source writer (with the origin its
+// CAS records), then, when the admitted stamp is new, the restore's re-tag
+// of box's database paths, checked by FS-R11's claimRestoreObservation.retag.
+// Each is replayed over earlier and the result must equal fresh exactly, as
+// FS-R11's advance compares, so the op, its phase and journal, the holder's
+// identity, every chore, fence, quiet key and every other box's inventory
+// stand as the step read them, and the admission must be the first write
+// after that read (its session is the claim gen it was made at). A claim no
+// write touched passes. The probe's attempt reservation is not a claim
+// write here: a reverting op's attempts are journalled on the box
+// (movesProbeAttempts), and hostclaim.ReserveWakeRetryAttempt refuses a
+// claim that is not serving. Anything else is hostclaim.ErrConflict.
+func revertProbeWrites(box, dataDir string, earlier, fresh hostclaim.Observed) error {
+	if sameClaimObservation(earlier, fresh) {
+		return nil
+	}
+	conflict := func(why string) error {
+		return fmt.Errorf("%w: the host claim changed under the probe other than by its own writes: %s", hostclaim.ErrConflict, why)
+	}
+	if earlier.Absent || fresh.Absent || earlier.Host != fresh.Host || earlier.ETag == "" || earlier.Claim == nil || fresh.Claim == nil ||
+		earlier.Claim.Holder == nil || fresh.Claim.Holder == nil {
+		return conflict("it is not the claim the step read")
+	}
+	e, f := earlier.Claim, fresh.Claim
+	n := len(f.Holder.Admissions)
+	if n == 0 {
+		return conflict("no admission")
+	}
+	last := f.Holder.Admissions[n-1]
+	if last.LossID != "" {
+		// A loss-bound admission (as a fence-bound one, which AdmitWriter
+		// refuses below) is verified only inside hostclaim, which does not
+		// expose that; until a hostclaim-owned function re-verifies it
+		// (amadan #300), the step stalls here as it did before the re-read.
+		return conflict("a loss-bound admission, which only hostclaim can verify (amadan #300)")
+	}
+	if last.Box != box || last.Mode != "cold" || last.Generation == "" || last.Generation == e.Holder.Generation {
+		return conflict("the last admission is not a new generation for this box's writer")
+	}
+	in := hostclaim.Admission{
+		ObservedOpID: e.Op.ID, ObservedPhase: e.Op.Phase, ObservedSession: e.Holder.Session, ObservedGeneration: e.Holder.Generation,
+		Box: box, Mode: "cold", NewGeneration: last.Generation, PredecessorCertified: last.WritesLost == nil, KeepStamp: f.Holder.Stamp != last.Session,
+		Coverage: last.Coverage, Region: last.Region, PredecessorRegion: last.PredecessorRegion, AdditionalWritesLost: last.AdditionalWritesLost,
+	}
+	if last.WritesLost != nil {
+		in.RemoteMaxTXID = last.WritesLost.RemoteMaxTXID
+	}
+	admitted, err := revertClaimCopy(e)
+	if err != nil {
+		return err
+	}
+	if err := hostclaim.AdmitWriter(in)(admitted); err != nil {
+		if errors.Is(err, hostclaim.ErrFence) {
+			return conflict("a fence-bound admission, which only hostclaim can verify (amadan #300)")
+		}
+		return conflict(err.Error())
+	}
+	admitted.Gen = e.Gen + 1
+	// The admission's CAS moves the origin head by exactly one node, or
+	// leaves it when the chain's last node is already this origin.
+	if eh, fh := e.Origins, f.Origins; (eh == nil) != (fh == nil) || eh != nil && *eh != *fh {
+		var count uint64
+		if eh != nil {
+			count = eh.Count
+		}
+		if fh == nil || fh.Count != count+1 {
+			return conflict("the origin head moved by more than the admission")
+		}
+		head := *fh
+		admitted.Origins = &head
+	}
+	// The copy drops the origin AdmitWriter staged for Update's CAS.
+	if admitted, err = revertClaimCopy(admitted); err != nil {
+		return err
+	}
+	switch f.Gen {
+	case admitted.Gen:
+		if !reflect.DeepEqual(admitted, f) {
+			return conflict("the admission")
+		}
+	case admitted.Gen + 1:
+		db := provision.DefaultDBPath(dataDir, earlier.Host)
+		if e.Inventory[box].Layout == "nested" {
+			db = provision.NestedDBPath(dataDir, earlier.Host)
+		}
+		mid := hostclaim.Observed{Host: earlier.Host, ETag: earlier.ETag + "+admitted", Claim: admitted}
+		ob := &claimRestoreObservation{observed: mid, box: box, dataDir: dataDir, db: db}
+		if err := ob.retag(mid, fresh); err != nil {
+			return conflict("the restore's re-tag")
+		}
+	default:
+		return conflict(fmt.Sprintf("gen %d to %d", e.Gen, f.Gen))
+	}
+	return nil
+}
+
+// revertClaimCopy is a deep copy of c through its JSON form, as the claim
+// store decodes it.
+func revertClaimCopy(c *hostclaim.Claim) (*hostclaim.Claim, error) {
+	body, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	var out hostclaim.Claim
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // probed (§7.4 probed): reopened_at on the record (J26), the conditional open

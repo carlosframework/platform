@@ -54,8 +54,15 @@ func newFinalHarness(t *testing.T, opts ...p1Option) *finalHarness {
 // prepared before the flip.
 func newFinalHarnessFrom(t *testing.T, lh *landingHarness) *finalHarness {
 	t.Helper()
+	lh.flip(t)
+	return newFinalHarnessFlipped(t, lh)
+}
+
+// newFinalHarnessFlipped is newFinalHarnessFrom over a landing harness the
+// caller already flipped (and may have changed after the flip).
+func newFinalHarnessFlipped(t *testing.T, lh *landingHarness) *finalHarness {
+	t.Helper()
 	h := &finalHarness{landingHarness: lh}
-	h.flip(t)
 	h.land(t)
 	h.installed(t)
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
@@ -82,7 +89,7 @@ func newFinalHarnessFrom(t *testing.T, lh *landingHarness) *finalHarness {
 			t.Fatal(err)
 		}
 	}
-	if _, err := h.s.Put(context.Background(), appconfig.ConfigAckKey("ie-box", p1Host), []byte(finalAckBody), ""); err != nil {
+	if _, err := h.s.Put(context.Background(), appconfig.ConfigAckKey(h.srcBox, p1Host), []byte(finalAckBody), ""); err != nil {
 		t.Fatal(err)
 	}
 	h.cfg.Route = func(host string) (*registry.Route, error) { return reg.Get(host) }
@@ -98,10 +105,11 @@ func newFinalHarnessFrom(t *testing.T, lh *landingHarness) *finalHarness {
 		return ok, err
 	}
 	h.cfg.Guard = hostguard.Guard{DataDir: dd, LockDir: t.TempDir()}
-	h.cfg.Local = park.Local{DataDir: dd, Box: "ie-box"}
+	h.cfg.Local = park.Local{DataDir: dd, Box: h.srcBox}
 	h.cfg.ParkLeases = h.leases
-	h.cfg.ParkView, h.cfg.ParkAuthorize = sourceTestView, sourceTestAuthorize
-	h.cfg.ParkLocalAuthorize = sourceTestLocalAuthorize
+	h.cfg.ParkView = sourceTestViewFor(park.PlacementRegion(h.src), park.PlacementRegion(h.dst))
+	h.cfg.ParkAuthorize = sourceTestAuthorizeFor(h.srcBox, park.PlacementRegion(h.src))
+	h.cfg.ParkLocalAuthorize = sourceTestLocalAuthorizeFor(h.srcBox, park.PlacementRegion(h.src))
 	h.cfg.parkFault = h.lcfg.parkFault
 	h.cfg.finalFault = func(point string) error {
 		h.finalHits = append(h.finalHits, point)
@@ -162,7 +170,7 @@ func (h *finalHarness) commitClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	staging := hostclaim.ParkScope{Location: moves.ScopeLocation(p1Host, p1ID), Incarnation: h.inc, EvidenceAt: *rec.Move.FlippedAt, RequestLimit: cutRequestLimit}
-	if _, err := hostclaim.Update(ctx, h.s, obs, hostclaim.Commit(p1ID, "ie", "ie-box", "uk", scope, staging, obligationID)); err != nil {
+	if _, err := hostclaim.Update(ctx, h.s, obs, hostclaim.Commit(p1ID, park.PlacementRegion(h.src), h.srcBox, park.PlacementRegion(h.dst), scope, staging, obligationID)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -244,7 +252,7 @@ func (h *finalHarness) untouched(t *testing.T, why string) {
 	if m := h.read(t, p1Host).Move; m == nil || m.SourceParkedAt != nil {
 		t.Fatalf("%s: record %+v", why, m)
 	}
-	if _, _, err := h.s.Get(context.Background(), appconfig.ConfigAckKey("ie-box", p1Host)); err != nil {
+	if _, _, err := h.s.Get(context.Background(), appconfig.ConfigAckKey(h.srcBox, p1Host)); err != nil {
 		t.Fatalf("%s: the config ack: %v", why, err)
 	}
 	for _, step := range []string{finalStepRemote, finalStepInstallation, finalStepLocal + "-plan", finalStepRowDeleted} {
@@ -866,31 +874,57 @@ func testSourcePaths() []string {
 // under the location is selected; a chore is authorized only when it is
 // this move's, for ie-box or ie, under the move's committed landing with
 // ie-box its source.
-func sourceTestView(_ context.Context, obs hostclaim.Observed) (park.View, error) {
-	if obs.Absent || obs.Claim == nil || obs.Claim.Holder == nil {
-		return park.View{}, park.ErrUnsafe
+func sourceTestView(ctx context.Context, obs hostclaim.Observed) (park.View, error) {
+	return sourceTestViewFor("ie", "uk")(ctx, obs)
+}
+
+// sourceTestViewFor is sourceTestView for a source seen from region with
+// the target's region authoritative (the harness's sides: intoHome's is ca
+// with @home authoritative).
+func sourceTestViewFor(region, authoritative string) func(context.Context, hostclaim.Observed) (park.View, error) {
+	return func(_ context.Context, obs hostclaim.Observed) (park.View, error) {
+		if obs.Absent || obs.Claim == nil || obs.Claim.Holder == nil {
+			return park.View{}, park.ErrUnsafe
+		}
+		location := strings.TrimSuffix(obs.Claim.Holder.Location, "/")
+		return park.View{ClaimETag: obs.ETag, Region: region, AuthoritativeRegion: authoritative,
+			GenerationOf: func(r park.Ref) (string, bool) { return landingGenerationOf(location, r.Key) }}, nil
 	}
-	location := strings.TrimSuffix(obs.Claim.Holder.Location, "/")
-	return park.View{ClaimETag: obs.ETag, Region: "ie", AuthoritativeRegion: "uk",
-		GenerationOf: func(r park.Ref) (string, bool) { return landingGenerationOf(location, r.Key) }}, nil
 }
 
 // sourceTestLocalAuthorize is the claim's local authorizer (M9) for the
 // source's park-local: sourceTestAuthorize over the claim park.Local read.
 func sourceTestLocalAuthorize(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
-	return sourceTestAuthorize(ctx, hostclaim.Observed{Host: p1Host, Claim: c}, o)
+	return sourceTestLocalAuthorizeFor("ie-box", "ie")(ctx, c, o)
 }
 
-func sourceTestAuthorize(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
-	c := obs.Claim
-	if obs.Absent || c == nil || c.Op.ID != p1ID || c.Op.Kind != hostclaim.KindLanding || c.Op.Phase != hostclaim.PhaseCommitted ||
-		len(c.Op.Participants) != 2 || c.Op.Participants[0] != "ie-box" || o.Op != p1ID {
+// sourceTestLocalAuthorizeFor is sourceTestLocalAuthorize for the source
+// box and its engine region.
+func sourceTestLocalAuthorizeFor(box, region string) func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error {
+	authorize := sourceTestAuthorizeFor(box, region)
+	return func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
+		return authorize(ctx, hostclaim.Observed{Host: p1Host, Claim: c}, o)
+	}
+}
+
+func sourceTestAuthorize(ctx context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
+	return sourceTestAuthorizeFor("ie-box", "ie")(ctx, obs, o)
+}
+
+// sourceTestAuthorizeFor is sourceTestAuthorize for the source box and its
+// engine region.
+func sourceTestAuthorizeFor(box, region string) func(context.Context, hostclaim.Observed, hostclaim.Obligation) error {
+	return func(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
+		c := obs.Claim
+		if obs.Absent || c == nil || c.Op.ID != p1ID || c.Op.Kind != hostclaim.KindLanding || c.Op.Phase != hostclaim.PhaseCommitted ||
+			len(c.Op.Participants) != 2 || c.Op.Participants[0] != box || o.Op != p1ID {
+			return park.ErrUnsafe
+		}
+		if (o.Kind == "park-local" && o.Box == box) || (o.Kind == "park-replica" && o.Region == region) {
+			return nil
+		}
 		return park.ErrUnsafe
 	}
-	if (o.Kind == "park-local" && o.Box == "ie-box") || (o.Kind == "park-replica" && o.Region == "ie") {
-		return nil
-	}
-	return park.ErrUnsafe
 }
 
 // Fix round 1, ruling 1: a crash after source_parked_at is stamped and

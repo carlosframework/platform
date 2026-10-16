@@ -374,7 +374,7 @@ func (r movesRecoveryOwners) Select(ctx context.Context, rt registry.Route, o ho
 	if err != nil {
 		return ClaimLaunchInputs{}, err
 	}
-	l, err := m.Launch(ctx, rt)
+	l, _, err := m.Launch(ctx, rt)
 	if err != nil {
 		return ClaimLaunchInputs{}, err
 	}
@@ -384,7 +384,7 @@ func (r movesRecoveryOwners) Select(ctx context.Context, rt registry.Route, o ho
 	if l.Version != v.inputs.Release {
 		return ClaimLaunchInputs{}, recoveryInputsChanged("live release")
 	}
-	if v.inputs.EnvReport == "" || envDigest(m.EnvKey, l.Env) != v.inputs.EnvReport {
+	if v.inputs.EnvReport == "" || localEnvDigest(m.EnvKey, l.Env) != v.inputs.EnvReport {
 		return ClaimLaunchInputs{}, recoveryInputsChanged("launch environment")
 	}
 	return ClaimLaunchInputs{Roles: []string{"main"}, Identity: launchIdentity(v.inputs), Baseline: plan, Admission: admission,
@@ -503,7 +503,7 @@ func (r movesRecoveryOwners) Materialize(ctx context.Context, o hostclaim.Observ
 	if err := m.Release(ctx, rt, v.inputs.Release, heldIdentityWork{Work: released, ID: hostwrite.Identity{Release: v.inputs.Release}}); err != nil {
 		return err
 	}
-	if envDigest(m.EnvKey, in.Env) != v.inputs.EnvReport {
+	if localEnvDigest(m.EnvKey, in.Env) != v.inputs.EnvReport {
 		return recoveryInputsChanged("launch environment")
 	}
 	m.recordFence(o.Host, h.Session, work)
