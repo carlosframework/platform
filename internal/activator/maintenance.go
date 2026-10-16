@@ -128,6 +128,10 @@ func (a *Service) fenceAndStop(ctx context.Context, host string, generation uint
 			}
 			return nil, ErrFenceNotInstalled
 		}
+		if a.seedExclusions[host] != nil {
+			a.mu.Unlock()
+			return nil, ErrFenceHeld
+		}
 		if preparation := a.tokenPreparations[host]; preparation != nil {
 			a.mu.Unlock()
 			select {
@@ -220,7 +224,7 @@ func (a *Service) LiftFence(host string, generation uint64) bool {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.fences[host] != generation {
+	if a.seedExclusions[host] != nil || a.fences[host] != generation {
 		return false
 	}
 	delete(a.fences, host)
@@ -238,7 +242,7 @@ func (a *Service) LiftFenceAs(host string, generation uint64, owner string) bool
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.fences[host] != generation || a.fenceOwners[host] != owner {
+	if a.seedExclusions[host] != nil || a.fences[host] != generation || a.fenceOwners[host] != owner {
 		return false
 	}
 	delete(a.fences, host)

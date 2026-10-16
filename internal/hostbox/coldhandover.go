@@ -25,28 +25,30 @@ type ColdSuccessor struct {
 	Stamp, Session                                                                     uint64
 }
 type ColdHandover struct {
-	checkpoint    func(string)
-	afterIntent   func() error
-	afterPark     func() error
-	Guard         hostguard.Guard
-	Claims        release.Store
-	Registry      *registry.Registry
-	Inventory     *StopInventoryDB
-	Launches      *LaunchJournal
-	Roots         map[string]string
-	JournalDir    string
-	VerifyReceipt hostguard.CleanupVerify
+	OperationsOnly bool
+	checkpoint     func(string)
+	afterIntent    func() error
+	afterPark      func() error
+	Guard          hostguard.Guard
+	Claims         release.Store
+	Registry       *registry.Registry
+	Inventory      *StopInventoryDB
+	Launches       *LaunchJournal
+	Roots          map[string]string
+	JournalDir     string
+	VerifyReceipt  hostguard.CleanupVerify
 }
 type coldJournal struct {
-	V              int
-	IntendedAbsent bool
-	ID, Phase      string
-	Prior          hostguard.FenceTarget
-	Barrier        hostguard.FenceTarget
-	Successor      ColdSuccessor
-	Inventory      StopInventory
-	Receipt        hostguard.FenceReceipt
-	Before, After  registry.ColdRows
+	ServingInstallation *hostguard.RootInstallation `json:",omitempty"`
+	V                   int
+	IntendedAbsent      bool
+	ID, Phase           string
+	Prior               hostguard.FenceTarget
+	Barrier             hostguard.FenceTarget
+	Successor           ColdSuccessor
+	Inventory           StopInventory
+	Receipt             hostguard.FenceReceipt
+	Before, After       registry.ColdRows
 }
 
 func ownershipFor(host, incarnation string, stamp uint64, box string) string {
@@ -58,6 +60,9 @@ func rowIDFor(owner, kind, name string) string {
 	return hex.EncodeToString(sum[:])
 }
 func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next ColdSuccessor) error {
+	if h.OperationsOnly && (next.Op == "" || next.Phase == "") {
+		return ErrUnsupported
+	}
 	if h.Claims == nil || h.Registry == nil || h.Inventory == nil || h.Launches == nil || h.VerifyReceipt == nil || !filepath.IsAbs(h.JournalDir) || len(h.Roots) == 0 || next.Host != prior.Host || next.Incarnation != prior.Incarnation || next.Stamp <= prior.Stamp || next.Session <= prior.Session || next.Stamp != next.Session || next.Box != prior.Box || next.Enrollment != prior.Enrollment || next.ETag == "" || next.Generation == "" {
 		return ErrUnsupported
 	}

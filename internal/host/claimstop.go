@@ -128,18 +128,19 @@ type StopResult struct {
 }
 
 type ClaimStopCoordinator struct {
-	EvidenceSigner ed25519.PrivateKey
-	RequestLimit   time.Duration
-	Guard          hostguard.Guard
-	Claims         StopClaimReader
-	Peers          StopPeerProvider
-	Inventory      StopInventoryReader
-	Drainer        StopDrainer
-	Kernel         StopKernelVerifier
-	Evidence       release.Store
-	CarlosUID      uint32
-	NewID          func() string
-	Now            func() time.Time
+	RetainNoProcess func(context.Context, hostclaim.Observed, StopResult) error
+	EvidenceSigner  ed25519.PrivateKey
+	RequestLimit    time.Duration
+	Guard           hostguard.Guard
+	Claims          StopClaimReader
+	Peers           StopPeerProvider
+	Inventory       StopInventoryReader
+	Drainer         StopDrainer
+	Kernel          StopKernelVerifier
+	Evidence        release.Store
+	CarlosUID       uint32
+	NewID           func() string
+	Now             func() time.Time
 }
 
 func stopComponent(s string) bool {
@@ -383,7 +384,7 @@ func (c ClaimStopCoordinator) witnessNoProcess(ctx context.Context, req StopRequ
 		return StopResult{}, ErrClaimStopIdentity
 	}
 	claim, holder := observed.Claim, observed.Claim.Holder
-	if holder.Incarnation != req.Incarnation || holder.Stamp != req.InstallationStamp || holder.Session != 0 || holder.WriterBox != "" || holder.Generation != "" || len(holder.Admissions) != 0 {
+	if holder.Incarnation != req.Incarnation || holder.Stamp != req.InstallationStamp || holder.Session != 0 || (holder.WriterBox != "" && (c.RetainNoProcess == nil || holder.WriterBox != req.Box || claim.Op.Kind != hostclaim.KindServing)) || holder.Generation != "" || len(holder.Admissions) != 0 {
 		return StopResult{}, ErrClaimStopIdentity
 	}
 	target := hostguard.FenceTarget{Region: req.Region, ClaimGen: claim.Gen, ObligationID: req.ObligationID, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp,
@@ -431,6 +432,11 @@ func (c ClaimStopCoordinator) witnessNoProcess(ctx context.Context, req StopRequ
 	}
 	sum := sha256.Sum256(body)
 	result := StopResult{Target: target, Key: stopEvidenceKey(req.Host, req.OperationID, req.Box, receiptID), Digest: hex.EncodeToString(sum[:]), Bytes: body, EvidenceAt: evidenceAt}
+	if c.RetainNoProcess != nil && claim.Op.Kind == hostclaim.KindServing {
+		if err := c.RetainNoProcess(ctx, observed, result); err != nil {
+			return StopResult{}, err
+		}
+	}
 	if err := c.Publish(ctx, result); err != nil {
 		return result, err
 	}

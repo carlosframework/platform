@@ -113,16 +113,17 @@ type ClaimStart struct {
 	// OpenProbe journals the first app-start time before execution and returns
 	// that same time on retries, including after controller restart. Its
 	// provider binds the moves attempt and admission, never resets Opened.
-	OpenProbe   func(context.Context, time.Time) (time.Time, error)
-	Work        hostwrite.Work
-	Identity    hostwrite.Identity
-	Manager     *cgroup.Manager
-	Host        string
-	Limit       cgroup.Limit
-	Restore     func(context.Context) error
-	Materialize func(context.Context) error
-	Build       func() *exec.Cmd
-	Ready       func(context.Context, *exec.Cmd) error
+	OpenProbe       func(context.Context, time.Time) (time.Time, error)
+	Work            hostwrite.Work
+	Identity        hostwrite.Identity
+	Manager         *cgroup.Manager
+	Host            string
+	Limit           cgroup.Limit
+	Restore         func(context.Context) error
+	Materialize     func(context.Context) error
+	RetryClaimWrite func(hostclaim.Observed, hostclaim.Observed) error
+	Build           func() *exec.Cmd
+	Ready           func(context.Context, *exec.Cmd) error
 	// Reserve(0) validates the already reserved first attempt. Later calls CAS.
 	Reserve   func(context.Context, int) error
 	Failed    func(context.Context, int) error

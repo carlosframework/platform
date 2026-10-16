@@ -11,6 +11,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -165,5 +166,121 @@ func TestServingRetriesHealthBindsExactLaunch(t *testing.T) {
 	fresh, _ = hostclaim.Read(ctx, st, o.Host)
 	if retryOf(fresh) != nil {
 		t.Fatal("exact health did not clear")
+	}
+}
+
+func TestServingDiskRefusalSpendsNoRetry(t *testing.T) {
+	st, o, base, d, _, stops := servingRetryFixture(t)
+	effects := 0
+	base.Prerequisites = func(context.Context, registry.Route, hostclaim.Observed, StartPolicy) error { effects++; return nil }
+	d.BeforeReserve = func(context.Context, registry.Route, hostclaim.Observed) error { return instancectl.ErrDiskFull }
+	runtime, err := d.Wrap(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 12; i++ {
+		if err := runtime.Prerequisites(t.Context(), registry.Route{Host: o.Host}, o, StartPolicy{}); !errors.Is(err, instancectl.ErrDiskFull) {
+			t.Fatal(err)
+		}
+		if _, err := runtime.Admit(t.Context(), registry.Route{Host: o.Host}, o, StartPolicy{}); !errors.Is(err, instancectl.ErrDiskFull) {
+			t.Fatal(err)
+		}
+	}
+	after, err := hostclaim.Read(t.Context(), st, o.Host)
+	if err != nil || after.ETag != o.ETag || effects != 0 || *stops != 0 {
+		t.Fatal("low disk spent a retry or stopped a writer", err, effects, *stops)
+	}
+}
+
+func TestServingSeedRerunSettlesWithoutReservation(t *testing.T) {
+	for _, fault := range []string{"", "stop-fails", "stale"} {
+		t.Run(fault, func(t *testing.T) {
+			st, o, base, d, _, stops := servingRetryFixture(t)
+			runtime, err := d.Wrap(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			admitted, err := runtime.Admit(t.Context(), registry.Route{Host: o.Host}, o, StartPolicy{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := admitted.Claim.Holder.WakeRetry.AttemptsReserved
+			if fault == "stop-fails" {
+				d.StopAttempt = func(context.Context, hostclaim.Observed, hostclaim.WakeRetryAttempt) error { return hostbox.ErrChanged }
+			}
+			if fault == "stale" {
+				admitted.ETag = "stale"
+			}
+			d.BeforeReserve = func(context.Context, registry.Route, hostclaim.Observed) error {
+				t.Fatal("settlement required new preparation capacity")
+				return nil
+			}
+			settled, err := d.SettleAbandoned(t.Context(), admitted)
+			if fault != "" {
+				if err == nil {
+					t.Fatal("settled", fault)
+				}
+				return
+			}
+			r := settled.Claim.Holder.WakeRetry
+			if err != nil || r.State != "open" || r.Attempt != nil || r.AttemptsReserved != expected || *stops != 1 {
+				t.Fatal("rerun settlement", r, err, *stops)
+			}
+			again, err := d.SettleAbandoned(t.Context(), settled)
+			if err != nil || again.ETag != settled.ETag || *stops != 1 {
+				t.Fatal("settled replay changed state", err)
+			}
+			fresh, err := hostclaim.Read(t.Context(), st, o.Host)
+			if err != nil || fresh.ETag != settled.ETag {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestServingRetriesReturnOwnClaimWrites(t *testing.T) {
+	st, o, base, d, now, _ := servingRetryFixture(t)
+	var expected hostclaim.Observed
+	calls := 0
+	base.Prepare = func(_ context.Context, _ registry.Route, o hostclaim.Observed, _ StartPolicy) (ClaimStart, error) {
+		expected = o
+		return ClaimStart{RetryClaimWrite: func(before, after hostclaim.Observed) error {
+			if before.ETag != expected.ETag || after.ETag == before.ETag || after.Claim.Gen != before.Claim.Gen+1 {
+				t.Fatal("write did not chain from Prepare")
+			}
+			expected = after
+			calls++
+			return nil
+		}}, nil
+	}
+	runtime, err := d.Wrap(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := registry.Route{Host: o.Host}
+	admitted, err := runtime.Admit(t.Context(), rt, o, StartPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := runtime.Prepare(t.Context(), rt, admitted, StartPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := start.Reserve(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatal("first reservation invented a write")
+	}
+	if err := start.Failed(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * time.Second)
+	if err := start.Reserve(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := hostclaim.Read(t.Context(), st, o.Host)
+	if err != nil || calls != 2 || expected.ETag != actual.ETag {
+		t.Fatal("lost retry write", calls, err)
 	}
 }

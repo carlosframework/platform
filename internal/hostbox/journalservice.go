@@ -53,6 +53,9 @@ func journalPrepare(req JournalRequest, now time.Time) (JournalRequest, error) {
 		if req.RecordKey != "" || req.RecordETag != "" {
 			req.V = 3
 		}
+		if req.ServingPark != nil {
+			req.V = 4
+		}
 		req.Nonce = hex.EncodeToString(nonce[:])
 		req.IssuedAt = now.UnixNano()
 		req.ID = journalRequestID(req)
@@ -61,9 +64,11 @@ func journalPrepare(req JournalRequest, now time.Time) (JournalRequest, error) {
 }
 
 // JournalRequest carries values, never SQL or caller-chosen filesystem paths.
-// ID is retained by the transport across retries. Root commits the request and
-// its result in the same FULL-synchronous transaction as the journal change.
+// ID is retained by the transport across retries. Journal-only effects and
+// their replies share a FULL-synchronous transaction. Parking records a pending
+// receipt before filesystem work and a completed reply afterwards.
 type JournalRequest struct {
+	ServingPark  *ServingParkRequest   `json:"serving_park,omitempty"`
 	RecordKey    string                `json:"record_key,omitempty"`
 	RecordETag   string                `json:"record_etag,omitempty"`
 	Revision     uint64                `json:"inventory_revision"`
@@ -83,6 +88,7 @@ type JournalRequest struct {
 	IssuedAt     int64                 `json:"issued_at,omitempty"`
 }
 type JournalResponse struct {
+	ServingPark *ServingParkResult   `json:"serving_park,omitempty"`
 	FenceView   *hostguard.FenceView `json:"fence_view,omitempty"`
 	Revision    uint64               `json:"inventory_revision"`
 	LastRequest string               `json:"last_request"`
@@ -209,6 +215,10 @@ func journalRequestV2(q JournalRequest) []byte {
 	return raw
 }
 func journalRequestHash(req JournalRequest) [sha256.Size]byte {
+	if req.V == 4 {
+		raw, _ := json.Marshal([]any{"carlos-journal-request-v4", string(journalRequestV2(req)), journalServingParkV4(req.ServingPark)})
+		return sha256.Sum256(raw)
+	}
 	if req.V == 3 {
 		raw, _ := json.Marshal([]any{"carlos-journal-request-v3", string(journalRequestV2(req)), req.RecordKey, req.RecordETag})
 		return sha256.Sum256(raw)
@@ -227,6 +237,12 @@ func journalRequestDigest(req JournalRequest) string {
 	return hex.EncodeToString(sum[:])
 }
 func validateJournalRequest(q JournalRequest) error {
+	if q.V == 4 {
+		return validateServingParkRequest(q)
+	}
+	if q.ServingPark != nil || ServingParkOperation(q.Op) {
+		return ErrTypedJournal
+	}
 	// The frozen request hash does not carry this root-only response field.
 	if q.Launch.WritersClosed || (q.V != 3 && (q.RecordKey != "" || q.RecordETag != "")) || (q.V == 3 && (q.Op != "inventory-write" || q.RecordKey == "" || q.RecordETag == "")) {
 		return ErrTypedJournal
@@ -304,6 +320,7 @@ func journalIdentity(path string, original os.FileInfo) error {
 // batches. inventory-write needs no receipt to replay: its version row names
 // the last committed request.
 type JournalService struct {
+	parkGate  chan struct{}
 	Launches  *LaunchJournal
 	Inventory *StopInventoryDB
 	Now       func() time.Time
@@ -356,7 +373,7 @@ func NewJournalService(j *LaunchJournal) (*JournalService, error) {
 	if err != nil || closeErr != nil {
 		return nil, errors.Join(err, closeErr)
 	}
-	return &JournalService{Launches: j, Inventory: &StopInventoryDB{db: j.db, shared: true}}, nil
+	return &JournalService{parkGate: make(chan struct{}, 1), Launches: j, Inventory: &StopInventoryDB{db: j.db, shared: true}}, nil
 }
 
 // Replay returns only a byte-identical request by the same authenticated owner.

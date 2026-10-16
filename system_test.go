@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +25,7 @@ func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 		{[]string{"antivirus", "status"}, "antivirus", "router", 1},
 		{[]string{"antivirus", "enable", "--console", "x"}, "antivirus", "router", 3},
 		{[]string{"antivirus"}, "antivirus", "router", 0},
+		{[]string{"files", "seed", "--host", "b.example"}, "files", "router", 3},
 		// layout is a family too: its sub-verb and flags stay in rest.
 		{[]string{"layout", "migrate", "--box", "x"}, "layout", "router", 3},
 		{[]string{"layout", "revert", "--force", "--yes"}, "layout", "router", 3},
@@ -271,5 +274,19 @@ func TestPrintSystemLayoutStatus(t *testing.T) {
 	printSystemLayoutStatus(&b, systemLayoutResponse{Mode: "flat", RequestedAt: "2026-10-06T10:00:00Z"})
 	if !strings.Contains(b.String(), "intent: flat for every box (recorded 2026-10-06T10:00:00Z)") {
 		t.Errorf("fleet: %q", b.String())
+	}
+}
+
+func TestSystemFilesSeedCommandEntryRefusesBeforeEffects(t *testing.T) {
+	bin := buildCarlos(t)
+	for _, flags := range []string{"", "1"} {
+		cmd := exec.Command(bin, "system", "files", "seed", "--host", "seed.example")
+		cmd.Dir = t.TempDir()
+		cmd.Env = carlosTestEnv(t, "CARLOS_HOST_CLAIM="+flags, "CARLOS_HOST_CLAIM_ORIGINS="+flags, "CARLOS_MOVES_PHASE1=", "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR="+t.TempDir(), "AWS_EC2_METADATA_DISABLED=true")
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), "Files seed failed:") {
+			t.Fatalf("dispatch: %v %s", err, out)
+		}
 	}
 }

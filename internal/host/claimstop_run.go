@@ -82,7 +82,11 @@ func RunInstanceControl(args []string) {
 		log.Print(err)
 	}
 	finishStartup()
-	execution.Start(ctx)
+	lifecycle, ok := handler.(interface{ Start(context.Context) })
+	if !ok {
+		log.Fatal(ErrClaimStopUnavailable)
+	}
+	lifecycle.Start(ctx)
 	fenceDone := make(chan struct{})
 	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
 	defer func() { cancel(); <-fenceDone }()

@@ -22,6 +22,7 @@ import (
 )
 
 type ClaimRootHTTP struct {
+	servingParks     *servingParkRuntime
 	executionRuntime *claimExecutionRuntime
 	Execution        *execlease.RootBroker
 	InventoryActor   func(context.Context) (hostbox.Actor, error)
@@ -33,33 +34,30 @@ type ClaimRootHTTP struct {
 	Roots            map[string]string
 }
 
-func (h ClaimRootHTTP) RecoverPending(ctx context.Context) error {
+func (h ClaimRootHTTP) Start(ctx context.Context) {
+	if h.executionRuntime != nil {
+		h.executionRuntime.Start(ctx)
+	}
+	h.servingParks.Start(ctx)
+}
 
-	cold := hostbox.ColdHandover{Guard: h.Stop.Coordinator.Guard, Claims: h.Stop.Coordinator.Evidence, Registry: h.Reconcile.Registry, Inventory: h.Reconcile.Inventory, Launches: h.Launches, Roots: h.Roots, JournalDir: filepath.Join(h.Reconcile.Retirement.JournalDir, "cold"), VerifyReceipt: verifyRetirementReceipt}
-	if err := cold.Recover(ctx); err != nil {
-		return err
-	}
-	if err := h.Stop.RecoverPending(ctx); err != nil {
-		return err
-	}
-	journals, err := hostbox.SavedRetirementJournals(h.Reconcile.Retirement.JournalDir)
-	if err != nil {
-		return err
-	}
-	for _, journal := range journals {
-		if err = h.retire(ctx, *journal.Target); err != nil {
-			return err
-		}
-	}
-	if err := h.recoverRootInventory(ctx); err != nil {
-		return err
-	}
+func (h ClaimRootHTTP) RecoverPending(ctx context.Context) (recoveryErr error) {
+	// Controller recovery is independent of per-host retained journals and parks.
 	if h.Execution != nil {
-		// Retained failures deny their host; recovery must not remove the
-		// socket needed to finish their existing stop protocol.
-		_ = h.Execution.Recover(ctx)
+		recoveryErr = h.Execution.Recover(ctx)
 	}
-	return ctx.Err()
+	recoveryErr = errors.Join(recoveryErr, h.Stop.RecoverPending(ctx))
+	recoveryErr = errors.Join(recoveryErr, h.servingHandover().Recover(ctx))
+	cold := hostbox.ColdHandover{OperationsOnly: true, Guard: h.Stop.Coordinator.Guard, Claims: h.Stop.Coordinator.Evidence, Registry: h.Reconcile.Registry, Inventory: h.Reconcile.Inventory, Launches: h.Launches, Roots: h.Roots, JournalDir: filepath.Join(h.Reconcile.Retirement.JournalDir, "cold"), VerifyReceipt: verifyRetirementReceipt}
+	recoveryErr = errors.Join(recoveryErr, cold.Recover(ctx))
+	journals, err := hostbox.SavedRetirementJournals(h.Reconcile.Retirement.JournalDir)
+	recoveryErr = errors.Join(recoveryErr, err)
+	for _, journal := range journals {
+		recoveryErr = errors.Join(recoveryErr, h.retire(ctx, *journal.Target))
+	}
+	recoveryErr = errors.Join(recoveryErr, h.recoverRootInventory(ctx))
+	recoveryErr = errors.Join(recoveryErr, h.servingParks.recoverPending(ctx))
+	return errors.Join(recoveryErr, ctx.Err())
 }
 func (h ClaimRootHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/claim/execution" && r.URL.Path != "/claim/recovery-rebind" && r.URL.Path != "/claim/retire" && r.URL.Path != "/claim/handover" && r.URL.Path != "/claim/journal" {

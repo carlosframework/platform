@@ -313,9 +313,9 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	req := StopRequest{Region: actor.Region, Recover: recovering, Host: observed.Host, Incarnation: holder.Incarnation, InstallationStamp: holder.Stamp, WriterSession: holder.Session, OperationID: claim.Op.ID, Phase: claim.Op.Phase, ObligationID: obligation, Box: actor.Box, Enrollment: actor.Enrollment, BootID: owner.BootID, ControllerID: owner.ControllerID, ExpectedClaimETag: observed.ETag, ExpectedDirectoryRevision: directoryRevision}
 	target := hostguard.FenceTarget{Region: req.Region, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp, Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box}
 	if zero && claim.Op.Kind == hostclaim.KindServing {
-		// A created incarnation names no writer box or admission; its
-		// authority is the executor, and root checks the never-admitted holder.
-		if claim.Op.Exec != actor.Box || holder.WriterBox != "" || len(holder.Admissions) != 0 {
+		// A never-admitted holder may be a new creator or an adopted legacy
+		// writer on this box. Root independently proves that no process remains.
+		if claim.Op.Exec != actor.Box || (holder.WriterBox != "" && holder.WriterBox != actor.Box) || len(holder.Admissions) != 0 {
 			return StopResult{}, hostbox.ErrChanged
 		}
 	} else if !hostguard.StopAuthorityMatches(claim, target) {

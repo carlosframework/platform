@@ -188,7 +188,7 @@ func (d *plan9D4) controller(boot, controller string, pid int, start string, bou
 // lease, then Admit, Prepare and the production Restore closure, whose
 // ColdRestore calls RetireArtifacts. The written database stands in for the
 // started app's own writes.
-func (d *plan9D4) start(t *testing.T, c *recoveryController, p activator.StartPolicy, stop bool) (hostclaim.Observed, error) {
+func (d *plan9D4) start(t *testing.T, c *recoveryController, p activator.StartPolicy, stop bool, materialize ...func(hostclaim.Observed, activator.ClaimStart) error) (hostclaim.Observed, error) {
 	t.Helper()
 	ctx := t.Context()
 	o := d.f.read()
@@ -214,6 +214,11 @@ func (d *plan9D4) start(t *testing.T, c *recoveryController, p activator.StartPo
 	}
 	if err := s.Restore(ctx); err != nil {
 		return admitted, err
+	}
+	for _, run := range materialize {
+		if err := run(admitted, s); err != nil {
+			return admitted, err
+		}
 	}
 	session := admitted.Claim.Holder.Session
 	return admitted, os.WriteFile(d.db, []byte(fmt.Sprintf("written by session %d", session)), 0600)

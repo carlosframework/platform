@@ -45,6 +45,8 @@ func (h ClaimRootWithLaunch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Launch.ServeHTTP(w, r)
 }
 
+func (h ClaimRootWithLaunch) Start(ctx context.Context) { h.Root.Start(ctx) }
+
 func (h ClaimRootWithLaunch) RecoverPending(ctx context.Context) error {
 	return h.Root.RecoverPending(ctx)
 }
@@ -91,7 +93,7 @@ func claimLaunchFor(root ClaimRootHTTP, actor func(context.Context) (hostbox.Act
 		ExeRoot: filepath.Join(controlsock.Dir, "exe"),
 		Room:    instancectl.DiskRoom(filepath.Join(roots["data"], "instances")),
 	}
-	launch := &ClaimLaunchRoot{ValidateExecutable: claimStagedExecutable(&instancectl.Server{OptDir: roots["opt"], HostApp: rootInstallationHostApp(coordinator.Guard, coordinator.Evidence)}), DataRoot: roots["data"], Clock: execlease.SystemClock{}, Authenticate: root.Stop.Authenticate, Guard: coordinator.Guard, Actor: actor, Journal: root.Launches, Units: units,
+	launch := &ClaimLaunchRoot{SeedController: verifyFilesSeedDelegation, ValidateExecutable: claimStagedExecutable(&instancectl.Server{OptDir: roots["opt"], HostApp: rootInstallationHostApp(coordinator.Guard, coordinator.Evidence)}), DataRoot: roots["data"], Clock: execlease.SystemClock{}, Authenticate: root.Stop.Authenticate, Guard: coordinator.Guard, Actor: actor, Journal: root.Launches, Units: units,
 		Kernel: linuxClaimLaunchKernel{OptRoot: roots["opt"], CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc"}}
 	if regionHAEnabled(claimLaunchEnv) {
 		// Claim Plan 11 "Region HA integration and rollout": the root-owned

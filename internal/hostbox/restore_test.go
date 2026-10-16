@@ -346,3 +346,77 @@ func TestGenerationMarkerIsSharedWithTheColdRestore(t *testing.T) {
 		t.Fatalf("a refused write changed the marker: %q", got)
 	}
 }
+
+func TestLoadPinnedNormalizesOnlyAfterOriginalProof(t *testing.T) {
+	key, original, _ := snapshotFixture(t, "checksummed")
+	var spec ltx.FileSpec
+	if _, err := spec.ReadFrom(bytes.NewReader(original)); err != nil {
+		t.Fatal(err)
+	}
+	checksum := ltx.Checksum(0)
+	for _, page := range spec.Pages {
+		checksum ^= ltx.ChecksumPage(page.Header.Pgno, page.Data)
+	}
+	checksum |= ltx.ChecksumFlag
+	spec.Header.Flags = 0
+	spec.Trailer.PostApplyChecksum = checksum
+	var encoded bytes.Buffer
+	if _, err := spec.WriteTo(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	original = append([]byte(nil), encoded.Bytes()...)
+	for _, fault := range []string{"valid", "pin", "file-checksum", "database-checksum"} {
+		t.Run(fault, func(t *testing.T) {
+			body := append([]byte(nil), original...)
+			pin := uint64(spec.Trailer.FileChecksum)
+			switch fault {
+			case "pin":
+				pin ^= 1
+			case "file-checksum":
+				body[len(body)-1] ^= 1
+			case "database-checksum":
+				bad := spec
+				bad.Trailer.PostApplyChecksum ^= 1
+				var out bytes.Buffer
+				if _, err := bad.WriteTo(&out); err != nil {
+					t.Fatal(err)
+				}
+				body, pin = out.Bytes(), uint64(bad.Trailer.FileChecksum)
+			}
+			reader := &restoreReader{data: map[string][]byte{key + "@selected": body}}
+			plan := &genselect.Plan{Generation: "one", MaxTXID: 1, Pin: &genselect.Pin{SnapshotCRC64: pin}, Files: []genselect.File{{Key: key, VersionID: "selected", Level: 9, MinTXID: 1, MaxTXID: 1, Size: int64(len(body))}}}
+			files, final, err := loadPinned(t.Context(), reader, "data", plan)
+			if fault != "valid" {
+				if err == nil {
+					t.Fatal("normalization bypassed original proof")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if final != checksum || len(files) != 1 || !bytes.Equal(reader.data[key+"@selected"], original) {
+				t.Fatal("normalization changed selected bytes or lost database checksum")
+			}
+			var converted ltx.FileSpec
+			if _, err := converted.ReadFrom(bytes.NewReader(files[0].data)); err != nil {
+				t.Fatal(err)
+			}
+			if !converted.Header.NoChecksum() || converted.Header.PreApplyChecksum != 0 || converted.Trailer.PostApplyChecksum != 0 {
+				t.Fatal("incompatible restore stream")
+			}
+			if len(converted.Pages) != len(spec.Pages) {
+				t.Fatal("page loss")
+			}
+			for i := range converted.Pages {
+				if converted.Pages[i].Header != spec.Pages[i].Header || !bytes.Equal(converted.Pages[i].Data, spec.Pages[i].Data) {
+					t.Fatal("normalization changed database pages")
+				}
+			}
+			path := filepath.Join(t.TempDir(), "restored.db")
+			if err := (ColdRestore{Reader: reader, Bucket: "data", Generation: "successor", Work: &restoreWork{}}).Install(t.Context(), path, plan); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

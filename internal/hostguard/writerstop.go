@@ -111,6 +111,39 @@ func (g Guard) CompletedWriterStops(ctx context.Context, host string, captured C
 	return out, err
 }
 
+// CompletedServingStops selects completed stops for one serving installation.
+// Operation receipts cannot stand in for a serving stop.
+func (g Guard) CompletedServingStops(ctx context.Context, host string, captured Captured, session uint64, box string) ([]FenceReceipt, error) {
+	if ctx == nil || host == "" || captured.Incarnation == "" || captured.Stamp == 0 || session == 0 || box == "" {
+		return nil, ErrInvalidInput
+	}
+	var out []FenceReceipt
+	err := g.fenceLocked(ctx, host, captured, func(d *recordDir) error {
+		r, err := d.read(host)
+		if err != nil {
+			return err
+		}
+		for _, receipt := range r.FenceJournal {
+			t := receipt.Target
+			if t.Host != host || t.Incarnation != captured.Incarnation || t.Stamp != captured.Stamp || t.Box != box || t.Op != "" || t.Phase != "" || t.ObligationID != "" {
+				continue
+			}
+			if t.Session != session {
+				return ErrNoFenceReceipt
+			}
+			out = append(out, receipt)
+		}
+		if len(out) == 0 {
+			return ErrNoFenceReceipt
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func RecoveryWriter(c *hostclaim.Claim, box string) (hostclaim.AdmissionRecord, bool) {
 	if c == nil || (c.Op.Kind != hostclaim.KindRestoring && c.Op.Kind != hostclaim.KindReverting) || c.Op.Intent["source"] != box {
 		return hostclaim.AdmissionRecord{}, false

@@ -13,12 +13,10 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// I-2: with CARLOS_MOVES_PHASE1 off the constructor uses the provider's
-// legacy owner fields. A registered moves source supplies the serving sources
-// (Files included), but D5's serving owners are reachable only through
-// owners.Serving under movesC1. The legacy fields keep main's typed refusal,
-// so a moves-off serving wake consumes no stop, lease or session.
-func TestPlan9I2MovesOffKeepsLegacyRefusalWithRegisteredSource(t *testing.T) {
+// The claims-off fallback keeps the legacy refusal even when serving
+// sources exist. Claims-on dispatch is covered by the assembly flag matrix.
+func TestClaimOffKeepsLegacyRefusalWithRegisteredSource(t *testing.T) {
+	t.Setenv("CARLOS_HOST_CLAIM", "")
 	served := 0
 	d5 := plan9D5Fixture(t)
 	sources := d5.owners.Sources

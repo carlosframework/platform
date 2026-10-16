@@ -397,12 +397,12 @@ func TestRunAgentStartupWiring(t *testing.T) {
 				key = types.ExprString(fd.Recv.List[0].Type) + "." + key
 			}
 			switch key {
-			case "runAgent", "startActivator", "recoverLayoutAtStart", "activatorStart.Run":
+			case "runAgent", "startActivator", "recoverLayoutAtStart", "activatorStart.Run", "joinAgentShutdown":
 				decls[key] = fd
 			}
 		}
 	}
-	for _, key := range []string{"runAgent", "startActivator", "recoverLayoutAtStart", "activatorStart.Run"} {
+	for _, key := range []string{"runAgent", "startActivator", "recoverLayoutAtStart", "activatorStart.Run", "joinAgentShutdown"} {
 		if decls[key] == nil {
 			t.Fatalf("%s not found in package host", key)
 		}
@@ -451,13 +451,45 @@ func TestRunAgentStartupWiring(t *testing.T) {
 		return token.NoPos
 	}
 	prev, prevName := edgeCall.Pos(), "edge.RunWithActivatorReady"
-	for _, step := range []struct{ name, arg string }{{"cancelStartup", ""}, {"joinAgentStartup", "startupDone"}, {"Shutdown", ""}} {
+	for _, step := range []struct{ name, arg string }{{"joinAgentShutdown", "dutiesDone"}, {"Shutdown", ""}} {
 		p := after(step.name, step.arg)
 		if p == token.NoPos || p < prev {
 			t.Errorf("runAgent: %s is not called synchronously after %s", step.name, prevName)
 			continue
 		}
 		prev, prevName = p, step.name
+	}
+
+	// Follow the synchronous helper without weakening cancel/join ordering or
+	// allowing the caller to pass different startup channels or cancellation.
+	for _, call := range sync {
+		if calleeName(call) != "joinAgentShutdown" {
+			continue
+		}
+		want := []string{"seedCtx", "seedCancel", "seedServer", "cancelStartup", "startupDone", "dutiesDone"}
+		if len(call.Args) != len(want) {
+			t.Fatal("shutdown helper argument count", len(call.Args))
+		}
+		for i, arg := range call.Args {
+			if str(arg) != want[i] {
+				t.Errorf("shutdown argument %d: %s, want %s", i, str(arg), want[i])
+			}
+		}
+	}
+	helper := syncCalls(decls["joinAgentShutdown"].Body)
+	previous := token.NoPos
+	for _, step := range []struct{ name, arg string }{{"cancelStartup", ""}, {"joinAgentStartup", "startupDone"}, {"joinAgentStartup", "dutiesDone"}} {
+		found := token.NoPos
+		for _, call := range helper {
+			if calleeName(call) == step.name && (step.arg == "" || len(call.Args) > 0 && str(call.Args[len(call.Args)-1]) == step.arg) {
+				found = call.Pos()
+				break
+			}
+		}
+		if found == token.NoPos || found <= previous {
+			t.Fatalf("shutdown helper lost synchronous order at %s(%s)", step.name, step.arg)
+		}
+		previous = found
 	}
 
 	// The activatorStart fields the child copies, and the steps inside

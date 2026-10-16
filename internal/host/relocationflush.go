@@ -67,9 +67,20 @@ func (f ReleaseFlushFiles) Flush(ctx context.Context, obs hostclaim.Observed) (i
 	if err != nil {
 		return 0, err
 	}
-	if err := hostfiles.StageWake(ctx, p, ws); err != nil {
+	root, err := instancefs.OpenDirBeneath(filepath.Dir(filesDir), filepath.Base(filesDir))
+	if err != nil {
+		return 0, fmt.Errorf("%w: release flush of %s: %w", ErrClaimStopUnavailable, obs.Host, err)
+	}
+	defer root.Close()
+	tenantRootSeam("opened")
+	st, err := hostfiles.Seed(ctx, p, root, ws, f.Skip)
+	if err != nil {
+		if len(st.Unreadable) > 0 || len(st.Retry) > 0 || len(st.Torn) > 0 {
+			return 0, fmt.Errorf("hostfiles: release flush of %s: unreadable %q replaced %q torn %q", obs.Host, st.Unreadable, st.Retry, st.Torn)
+		}
 		return 0, err
 	}
+
 	// The env file and the adoption record live in the instance directory,
 	// which the tenant can write: both are read through main's one safe
 	// read for that ground (readInstanceFile), never os.ReadFile.
@@ -119,31 +130,7 @@ func (f ReleaseFlushFiles) Flush(ctx context.Context, obs hostclaim.Observed) (i
 			return 0, err
 		}
 	}
-	// SyncDir opens its root by path and follows a symlink there (the
-	// root is the platform's own on main); beneath it nothing is
-	// followed. This root, <instance dir>/<host>, is the tenant's to
-	// rename, so a link planted at it would publish whatever directory it
-	// names (the box's own /data among them) as the tenant's files. So the
-	// flush opens it once, with no symlink at any component and never
-	// waiting on a FIFO (instancefs.OpenDirBeneath), and publishes from
-	// that descriptor (SyncDirAt): a link renamed in after the open is
-	// never followed.
-	root, err := instancefs.OpenDirBeneath(filepath.Dir(filesDir), filepath.Base(filesDir))
-	if err != nil {
-		return 0, fmt.Errorf("%w: release flush of %s: %w", ErrClaimStopUnavailable, obs.Host, err)
-	}
-	defer root.Close()
-	tenantRootSeam("opened")
-	st, err := hostfiles.SyncDirAt(ctx, p, root, f.Skip)
-	if err != nil {
-		return 0, err
-	}
-	if len(st.Unreadable) > 0 || len(st.Retry) > 0 || len(st.Torn) > 0 {
-		// Writers are stopped (step 1), so an unstable file is a fault,
-		// not a race: the release does not vouch for an image it could
-		// not read whole.
-		return 0, fmt.Errorf("hostfiles: release flush of %s: unreadable %q replaced %q torn %q", obs.Host, st.Unreadable, st.Retry, st.Torn)
-	}
+
 	return p.Commit(ctx)
 }
 

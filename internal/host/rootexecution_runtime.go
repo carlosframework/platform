@@ -19,6 +19,7 @@ var openClaimExecutionAuthority = func() (rootstate.Store, error) {
 }
 
 type claimExecutionRuntime struct {
+	parks  *servingParkRuntime
 	broker *execlease.RootBroker
 	state  rootstate.Store
 	mu     sync.Mutex
@@ -92,6 +93,9 @@ func (r *claimExecutionRuntime) Close(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+	if err := r.parks.Close(ctx); err != nil {
+		return err
 	}
 	err := r.broker.Close(ctx)
 	if ctx.Err() != nil {

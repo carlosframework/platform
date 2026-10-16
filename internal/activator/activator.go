@@ -1209,7 +1209,9 @@ type Service struct {
 	liveExecGate func(rt registry.Route, build string) error
 	liveGateSaid map[string]string
 
-	fences map[string]uint64
+	fences          map[string]uint64
+	seedExclusions  map[string]*SeedExclusion
+	seedDiagnostics map[string]*seedDiagnostic
 	// fenceOwners names the owner of an owned fence (FenceAndStopAs), by
 	// host. A fence installed any other way has no entry. Under a.mu.
 	fenceOwners       map[string]string
@@ -4924,7 +4926,9 @@ func (a *Service) sweepOnce() {
 		// otherwise every box sweeping a due entry would race a wake per tick
 		// (the lease would let exactly one win, but loudly, forever). Eleven:
 		// `if a.mesh != nil && !a.mesh.owns(rt.Host) { continue }`.
-		log.Printf("activator: %s has a scheduled delivery due — waking it", rt.Host)
+		if a.allowFilesDiagnosticLocked(a.seedDiagnostics[rt.Host], "due") {
+			log.Printf("activator: %s has a scheduled delivery due — waking it", rt.Host)
+		}
 		// A sidecar row comes up as a WORKER (registry.DueInstances returns
 		// both kinds, because the due-time index is a sidecar's only timer
 		// wake source — nothing can dial one). Woken through the instance path
@@ -5408,7 +5412,9 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 		// The wake failure is already the member's platform log error
 		// (this log line, shipped by logsink.go); marking it keeps the
 		// edge from filing the same failure a second time.
-		log.Printf("activator: wake %s: %v", rt.Host, err)
+		if a.allowFilesDiagnostic(rt.Host, err, "http") {
+			log.Printf("activator: wake %s: %v", rt.Host, err)
+		}
 		edge.MarkAnswered(r)
 		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
 	}

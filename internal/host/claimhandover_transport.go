@@ -14,6 +14,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/instancectl"
 )
 
 type coldHandoverRequest struct {
@@ -29,7 +30,15 @@ func (h ClaimRootHTTP) serveColdHandover(w http.ResponseWriter, r *http.Request,
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if request.Prior.BootID != peer.BootID || request.Prior.ControllerID != peer.ControllerID {
+	if request.Prior.Session == 0 && request.Prior.Op == "" && request.Prior.Phase == "" {
+		prior, err := h.servingLegacyHandoverTarget(r.Context(), request)
+		if err != nil {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		request.Prior = prior
+	}
+	if request.Prior.Session != 0 && (request.Prior.BootID != peer.BootID || request.Prior.ControllerID != peer.ControllerID) {
 		// ServeHTTP authenticates the live requester independently. Recovery
 		// preserves the predecessor's recorded tuple; only its exact completed
 		// root receipt grants cleanup authority, never the requester's tuple.
@@ -43,8 +52,25 @@ func (h ClaimRootHTTP) serveColdHandover(w http.ResponseWriter, r *http.Request,
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	handover := hostbox.ColdHandover{Guard: h.Stop.Coordinator.Guard, Claims: h.Stop.Coordinator.Evidence, Registry: h.Reconcile.Registry, Inventory: h.Reconcile.Inventory, Launches: h.Launches, Roots: h.Roots, JournalDir: filepath.Join(h.Reconcile.Retirement.JournalDir, "cold"), VerifyReceipt: verifyRetirementReceipt}
-	if err := handover.Run(r.Context(), request.Prior, request.Next); err != nil {
+	handover := hostbox.ColdHandover{OperationsOnly: true, Guard: h.Stop.Coordinator.Guard, Claims: h.Stop.Coordinator.Evidence, Registry: h.Reconcile.Registry, Inventory: h.Reconcile.Inventory, Launches: h.Launches, Roots: h.Roots, JournalDir: filepath.Join(h.Reconcile.Retirement.JournalDir, "cold"), VerifyReceipt: verifyRetirementReceipt}
+	var err error
+	if request.Next.Op == "" && request.Next.Phase == "" {
+		serving := h.servingHandover()
+		serving.Validate = func(ctx context.Context, c *hostclaim.Claim, p hostguard.FenceTarget, n hostbox.ColdSuccessor, in hostbox.StopInventory, installation hostguard.RootInstallation) error {
+			fresh, err := h.Stop.Authenticate(ctx, instancectl.RequestConn(r.Context()))
+			if err != nil {
+				return err
+			}
+			if fresh != peer {
+				return ErrClaimStopIdentity
+			}
+			return h.validateServingHandover(ctx, c, p, n, in, installation)
+		}
+		err = serving.Run(r.Context(), request.Prior, request.Next)
+	} else {
+		err = handover.Run(r.Context(), request.Prior, request.Next)
+	}
+	if err != nil {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
@@ -53,6 +79,13 @@ func (h ClaimRootHTTP) serveColdHandover(w http.ResponseWriter, r *http.Request,
 func coldAdmissionHook(guard hostguard.Guard, identity hostbox.IdentityProvider, socket string) func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
 	return coldHandoverWith(identity, socket, func(ctx context.Context, prior hostclaim.Observed) (hostguard.FenceReceipt, error) {
 		old := prior.Claim.Holder
+		if old.Session == 0 && prior.Claim.Op.Kind == hostclaim.KindServing && prior.Claim.Op.ID == "" && prior.Claim.Op.Phase == "" {
+			actor, err := identity.Verify(ctx)
+			if err != nil {
+				return hostguard.FenceReceipt{}, err
+			}
+			return hostguard.FenceReceipt{Target: hostguard.FenceTarget{Host: prior.Host, Incarnation: old.Incarnation, Stamp: old.Stamp, Box: actor.Box, Enrollment: actor.Enrollment}}, nil
+		}
 		return guard.CompletedColdPredecessor(ctx, prior.Host, hostguard.Captured{Incarnation: old.Incarnation, Stamp: old.Stamp}, old.Session, prior.Claim.Op.ID, prior.Claim.Op.Phase)
 	})
 }

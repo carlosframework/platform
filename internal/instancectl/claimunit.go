@@ -203,7 +203,7 @@ func (u ClaimUnits) start(ctx context.Context, in ClaimUnit, launch *Launch, che
 			}
 			started := ClaimUnitStarted{Unit: unit, InvocationID: id, ControlGroup: ClaimUnitControlGroup(in.Host), MainPID: pid}
 			if gate != nil {
-				if err := gate.authorize(ready, u, started, check); err != nil {
+				if err := gate.authorize(ready, u, &started, check); err != nil {
 					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.budget())
 					defer cancel()
 					if sameErr := u.Same(cleanup, started); sameErr != nil {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/carlosframework/platform/internal/safefile"
@@ -84,7 +85,7 @@ func (u ClaimUnits) prepareExecGate(ctx context.Context, host string, p ClaimExe
 	return gate, nil
 }
 
-func (g *claimExecGate) authorize(ctx context.Context, u ClaimUnits, s ClaimUnitStarted, check func() error) error {
+func (g *claimExecGate) authorize(ctx context.Context, u ClaimUnits, s *ClaimUnitStarted, check func() error) error {
 	deadline := time.Now().Add(u.budget())
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -104,10 +105,22 @@ func (g *claimExecGate) authorize(ctx context.Context, u ClaimUnits, s ClaimUnit
 	if err = conn.SetDeadline(deadline); err != nil {
 		return err
 	}
+	// PrivatePIDs startup can hand MainPID from systemd's setup process to
+	// the namespace init after start returns. Pin the current main process
+	// only within the same invocation and cgroup, then authenticate the peer.
+	state, err := u.show(ctx, s.Unit, "InvocationID", "MainPID", "ControlGroup", "ActiveState")
+	if err != nil {
+		return err
+	}
+	pid, err := strconv.Atoi(state["MainPID"])
+	if err != nil || pid <= 0 || state["InvocationID"] != s.InvocationID || state["ControlGroup"] != "/"+s.ControlGroup || state["ActiveState"] != "active" {
+		return ErrClaimUnit
+	}
+	s.MainPID = pid
 	if err = claimExecPeer(conn, s.MainPID); err != nil {
 		return err
 	}
-	if err = u.Same(ctx, s); err != nil {
+	if err = u.Same(ctx, *s); err != nil {
 		return err
 	}
 	var asked ClaimExecPermit
@@ -121,7 +134,7 @@ func (g *claimExecGate) authorize(ctx context.Context, u ClaimUnits, s ClaimUnit
 	if err = check(); err != nil {
 		return err
 	}
-	if err = u.Same(ctx, s); err != nil {
+	if err = u.Same(ctx, *s); err != nil {
 		return err
 	}
 	// One connection, one permit. Closing/restarting root cannot replay it.

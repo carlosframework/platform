@@ -181,20 +181,16 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 	tokens := claimAdminTokens{Guard: hostguard.Guard{DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}, Claims: store, Verify: out.Identity.Verify, Local: out.Identity.Local(local), Policy: hostbox.Policy{Held: hostbox.RegistryHoldPolicy(r.Registry)}.Check, Now: time.Now}
 	out.Serving.Launch = claimServingLaunchSource(backend, tokens)
 	out.Serving.Markers = marker
-	if hostwrite.Enabled(claimEntryEnv(ctx)) && moves.Enabled(claimEntryEnv(ctx)) {
+	moveWakeEnabled := hostwrite.Enabled(claimEntryEnv(ctx)) && moves.Enabled(claimEntryEnv(ctx))
+	if moveWakeEnabled {
 		out.moveRead = &claimMoveReadAccess{check: claimBoundIdentity(out.Identity.Verify, actor), actor: actor, route: r.Registry.Get, launch: claimMoveLaunchSource(backend)}
 	}
 	claimMoveSources.Lock()
 	external := claimMoveSources.Source
 	parks := claimMoveSources.Parks
 	claimMoveSources.Unlock()
-	if hostwrite.Enabled(claimEntryEnv(ctx)) && moves.Enabled(claimEntryEnv(ctx)) {
+	if moveWakeEnabled {
 		openProductionClaimMoveWake(ctx, store, actor, external, &out, claimBoundIdentity(out.Identity.Verify, actor))
-	} else if external != nil {
-		out.Moves, out.Serving.Files, err = external.Open(ctx, store, out.Data, actor, out.moveRead)
-		if err != nil {
-			return out, err
-		}
 	}
 	// The C8 files manifest provider (moves Task 6; platform-1e ruling of
 	// 2026-10-12): registered under CARLOS_HOST_CLAIM alone, apart from the
@@ -228,7 +224,7 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 		if closeFiles != nil {
 			err = errors.Join(err, closeFiles(ctx))
 		}
-		if external != nil {
+		if external != nil && moveWakeEnabled {
 			return errors.Join(err, external.Close(ctx))
 		}
 		return err
@@ -292,11 +288,8 @@ func claimInputPolicy(route func(string) (*registry.Route, error), store release
 	}
 }
 
-// bindClaimLegacyOwners fills the legacy owner fields the constructor uses
-// with either flag off. They keep main's typed refusal, before any stop, lease
-// or session. D5's serving owners are built by the constructor from
-// out.Serving, and only under movesC1 (claim Plan 9 D5 gating), so a
-// registered moves source cannot reach them with moves off.
+// bindClaimLegacyOwners fills the claims-off fallback. Claimed serving uses
+// out.Serving independently of moves and never dispatches through these fields.
 func bindClaimLegacyOwners(out *ClaimOwnerBindings) {
 	legacy := claimLegacyRefusal{}
 	out.Inputs = legacy

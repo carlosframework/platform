@@ -315,6 +315,9 @@ func (k LinuxStopKernel) RecoverStopped(ctx context.Context, t hostguard.FenceTa
 		}
 	}
 	if _, err := scanStopCgroupsMode(ctx, k.CgroupRoot, j.Cgroups, false); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return k.recoverUnlaunchedAbsent(ctx, t, in, j, journal)
+		}
 		return refuse(err)
 	}
 	groups := append([]hostbox.StopCgroupIdentity(nil), j.Cgroups...)

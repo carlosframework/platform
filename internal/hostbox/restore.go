@@ -33,6 +33,12 @@ type ColdRestore struct {
 	Work            hostwrite.Work
 	Identity        hostwrite.Identity
 	RetireArtifacts RetireArtifacts
+	// BeforeLegacyInstall parks an unmarked source outside Work.With. The
+	// caller must bind it for serving, including a genuinely empty creator.
+	BeforeLegacyInstall func(context.Context, string, string) error
+	// BeforeInstallLocked validates enrollment after the marker recheck. An
+	// error prevents purge, temporary database creation and marker writes.
+	BeforeInstallLocked func(context.Context, string, string) error
 }
 
 // Install purges the old local state and restores plan into dbPath. All local
@@ -64,6 +70,11 @@ func (r ColdRestore) Install(ctx context.Context, dbPath string, plan *genselect
 			return fmt.Errorf("retire generation %q: %w", capturedGeneration, err)
 		}
 	}
+	if capturedGeneration == "" && r.BeforeLegacyInstall != nil {
+		if err := r.BeforeLegacyInstall(ctx, dbPath, r.Generation); err != nil {
+			return err
+		}
+	}
 	return r.Work.With(ctx, r.Identity, func() error {
 		currentGeneration, err := readGeneration(dbPath + ".gen")
 		if err != nil {
@@ -79,6 +90,11 @@ func (r ColdRestore) Install(ctx context.Context, dbPath string, plan *genselect
 			}
 		} else if currentGeneration != capturedGeneration {
 			return ErrChanged
+		}
+		if r.BeforeInstallLocked != nil {
+			if err := r.BeforeInstallLocked(ctx, dbPath, r.Generation); err != nil {
+				return err
+			}
 		}
 		if err := purgeDB(dbPath); err != nil {
 			return err
@@ -169,6 +185,11 @@ func (r ColdRestore) InstallEmpty(ctx context.Context, dbPath string, authority 
 			return err
 		}
 	}
+	if captured == "" && r.BeforeLegacyInstall != nil {
+		if err := r.BeforeLegacyInstall(ctx, dbPath, r.Generation); err != nil {
+			return err
+		}
+	}
 	return r.Work.With(ctx, r.Identity, func() error {
 		current, err := readGeneration(dbPath + ".gen")
 		if err != nil {
@@ -180,6 +201,11 @@ func (r ColdRestore) InstallEmpty(ctx context.Context, dbPath string, authority 
 			}
 		} else if current != captured {
 			return ErrChanged
+		}
+		if r.BeforeInstallLocked != nil {
+			if err := r.BeforeInstallLocked(ctx, dbPath, r.Generation); err != nil {
+				return err
+			}
 		}
 		if err := purgeDB(dbPath); err != nil {
 			return err
@@ -339,6 +365,24 @@ func loadPinned(ctx context.Context, reader genselect.Reader, bucket string, pla
 		if uint64(h.MinTXID) != selected.MinTXID || uint64(h.MaxTXID) != selected.MaxTXID {
 			return nil, 0, fmt.Errorf("selected %s range mismatch", selected.Key)
 		}
+		// Litestream emits HeaderFlagNoChecksum but copies the last input's
+		// database checksum. Re-encode one page at a time for that format,
+		// retaining the original checksum for the final restored database.
+		// Nothing uses the converted bytes until the original proof passes.
+		var encoded bytes.Buffer
+		var enc *ltx.Encoder
+		if !h.NoChecksum() {
+			enc, err = ltx.NewEncoder(&encoded)
+			if err != nil {
+				return nil, 0, err
+			}
+			normalized := h
+			normalized.Flags |= ltx.HeaderFlagNoChecksum
+			normalized.PreApplyChecksum = 0
+			if err = enc.EncodeHeader(normalized); err != nil {
+				return nil, 0, err
+			}
+		}
 		buf := make([]byte, h.PageSize)
 		var ph ltx.PageHeader
 		for {
@@ -349,6 +393,11 @@ func loadPinned(ctx context.Context, reader genselect.Reader, bucket string, pla
 			if err != nil {
 				return nil, 0, fmt.Errorf("decode %s: %w", selected.Key, err)
 			}
+			if enc != nil {
+				if err := enc.EncodePage(ph, buf); err != nil {
+					return nil, 0, err
+				}
+			}
 		}
 		if err := dec.Close(); err != nil {
 			return nil, 0, fmt.Errorf("verify %s trailer: %w", selected.Key, err)
@@ -356,6 +405,12 @@ func loadPinned(ctx context.Context, reader genselect.Reader, bucket string, pla
 		t := dec.Trailer()
 		if i == 0 && plan.Pin != nil && plan.Pin.SnapshotCRC64 != 0 && uint64(t.FileChecksum) != plan.Pin.SnapshotCRC64 {
 			return nil, 0, genselect.ErrPinnedMismatch
+		}
+		if enc != nil {
+			if err := enc.Close(); err != nil {
+				return nil, 0, err
+			}
+			data = encoded.Bytes()
 		}
 		info := &ltx.FileInfo{Level: selected.Level, MinTXID: h.MinTXID, MaxTXID: h.MaxTXID, PreApplyChecksum: h.PreApplyChecksum, PostApplyChecksum: t.PostApplyChecksum, Size: int64(len(data))}
 		files = append(files, pinnedFile{plan: selected, data: data, info: info, infoPageSize: int(h.PageSize)})

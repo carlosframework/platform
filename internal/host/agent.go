@@ -159,6 +159,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -166,6 +167,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -664,9 +666,23 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		close(started)
 	}
 
+	seedEnabled := claims.Writes.Enabled && os.Getenv("CARLOS_HOST_CLAIM_ORIGINS") == "1" && svc != nil
+	safeClaimClose := true
+	var shutdownCtx context.Context
+	var shutdownCancel context.CancelFunc
 	defer func() {
+		if shutdownCancel != nil {
+			defer shutdownCancel()
+		}
 		cancelAgent()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if !safeClaimClose {
+			return
+		}
+		base := shutdownCtx
+		if !seedEnabled || base == nil {
+			base = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(base, 5*time.Second)
 		defer cancel()
 		if err := claims.close(ctx); err != nil {
 			log.Printf("agent: regional claims shutdown: %v", err)
@@ -813,6 +829,24 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		go runDuties()
 	}
 
+	// Seed handlers borrow this agent's resources and finish before they close.
+	var seedCtx context.Context
+	var seedCancel context.CancelFunc
+	var seedServer *filesSeedServer
+	if seedEnabled {
+		seedCtx, seedCancel = signal.NotifyContext(claimCtx, syscall.SIGTERM, os.Interrupt)
+		defer seedCancel()
+		var seedFinish func()
+		seedCtx, seedFinish = activator.WithCleanupBudget(seedCtx, 30*time.Second)
+		defer seedFinish()
+		stopSeed := context.AfterFunc(startupCtx, seedCancel)
+		defer stopSeed()
+		seedServer, err = startAgentFilesSeed(seedCtx, svc.Startup, svc)
+		if err != nil {
+			log.Printf("Files seed failed: %s.", err)
+		}
+	}
+
 	// The same serving loop as `carlos edge`, with the activator injected.
 	// Caching applies here too: cached hits still avoid the activator, which
 	// is the entire point of checking the cache before the hibernation branch.
@@ -884,17 +918,18 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		go usageLoop(m.Drain, am)
 	}, edgeOpts...)
 
-	cancelStartup()
-	joinCtx, joinCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer joinCancel()
-	joinAgentStartup(joinCtx, startupDone)
-	joinAgentStartup(joinCtx, dutiesDone)
+	var seedErr error
+	shutdownCtx, shutdownCancel, seedErr = joinAgentShutdown(seedCtx, seedCancel, seedServer, cancelStartup, startupDone, dutiesDone)
+	if seedErr != nil {
+		safeClaimClose = false
+		log.Printf("Files seed failed: %s.", seedErr)
+		os.Exit(1)
+	}
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).
 	if svc != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
+		ctx := shutdownCtx
 		svc.Shutdown(ctx)
 		// Then the scheduler, under the same budget (spec §8.6, Task 11): an
 		// attempt whose swap Shutdown just cancelled finishes its done(), its

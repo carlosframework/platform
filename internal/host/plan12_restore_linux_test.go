@@ -319,8 +319,25 @@ func TestPlan12RecoveryRestoreSourceDatabase(t *testing.T) {
 				}
 				return
 			}
-			if err := launch.Restore(t.Context()); err != nil {
-				t.Fatal(err)
+			restoreErr := launch.Restore(t.Context())
+			if name == "concurrent-update" {
+				if !errors.Is(restoreErr, hostclaim.ErrConflict) {
+					t.Fatal("stale admission accepted foreign journal write", restoreErr)
+				}
+				if f.read().Claim.Op.Journal["concurrent"] != "acknowledged" {
+					t.Fatal("concurrent journal write lost")
+				}
+				if _, err := os.Stat(db); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("foreign update reached database installation", err)
+				}
+				retired := filepath.Join(f.guard.DataDir, ".parked", admitted.Claim.Holder.Incarnation, o.Host, fmt.Sprintf("superseded-%d-%d", admitted.Claim.Holder.Session, stamp), "artifacts", dbRel)
+				if got, err := os.ReadFile(retired); err != nil || string(got) != "source database" {
+					t.Fatalf("foreign update lost retired predecessor: %q %v", got, err)
+				}
+				return
+			}
+			if restoreErr != nil {
+				t.Fatal(restoreErr)
 			}
 			if got, err := os.ReadFile(db + ".gen"); err != nil || string(got) != admitted.Claim.Holder.Generation+"\n" {
 				t.Fatal(string(got), err)
@@ -369,7 +386,7 @@ func (in plan12ReturnInputs) Select(ctx context.Context, rt registry.Route, o ho
 	return selected, err
 }
 
-func plan12RestoreBaseline(t *testing.T, f *recoveryFixture) *genselect.Plan {
+func plan12RestoreBaseline(t *testing.T, f *recoveryFixture, extraBytes ...int) *genselect.Plan {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "selected.db")
 	db, err := sql.Open("sqlite", path)
@@ -378,6 +395,11 @@ func plan12RestoreBaseline(t *testing.T, f *recoveryFixture) *genselect.Plan {
 	}
 	if _, err := db.Exec("CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('selected recovery baseline')"); err != nil {
 		t.Fatal(err)
+	}
+	if len(extraBytes) > 0 && extraBytes[0] > 0 {
+		if _, err := db.Exec("CREATE TABLE padding(value BLOB); INSERT INTO padding VALUES (zeroblob(?))", extraBytes[0]); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -401,7 +423,7 @@ func plan12RestoreBaseline(t *testing.T, f *recoveryFixture) *genselect.Plan {
 	if _, err := spec.WriteTo(&out); err != nil {
 		t.Fatal(err)
 	}
-	key := "instances/" + recoveryHost + "/g-src/0009/" + ltx.FormatFilename(1, 1)
+	key := "instances/" + f.hostName() + "/g-src/0009/" + ltx.FormatFilename(1, 1)
 	bucket := leasetest.NewVersionedBucket()
 	bucket.AddBucket("data")
 	version := bucket.Put("data", key, out.Bytes())

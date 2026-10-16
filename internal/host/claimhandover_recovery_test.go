@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -94,11 +95,15 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 			f := newRecoveryFixture(t)
 			// Production reads claims and publishes evidence in the same bucket.
 			f.evidence = f.claims
-			former := f.controller("boot-1", "controller-1", 4101, "start-1")
+			recordedBoot, parkRuntime := servingRecoveryFilesystem(t, f.guard.DataDir)
+			if boot == "boot-1" {
+				boot = recordedBoot
+			}
+			former := f.controller(recordedBoot, "controller-1", 4101, "start-1")
 			admitted := former.admit(t, f)
 			f.revision = 8
 			restarted := f.controller(boot, "controller-2", 4202, "start-2")
-			route := registry.Route{Host: recoveryHost, Kind: "instance", ClaimOwnership: registry.ClaimOwnership{ClaimIncarnation: admitted.Claim.Holder.Incarnation, ClaimStamp: admitted.Claim.Holder.Stamp, ClaimOwner: "old-installation", ClaimRowID: "old-route"}}
+			route := registry.Route{Host: recoveryHost, Kind: "instance", Account: admitted.Claim.Holder.Account, App: admitted.Claim.Holder.App, DBPath: provision.NestedDBPath(f.guard.DataDir, recoveryHost), Socket: provision.NestedSocket(recoveryHost), ClaimOwnership: registry.ClaimOwnership{ClaimIncarnation: admitted.Claim.Holder.Incarnation, ClaimStamp: admitted.Claim.Holder.Stamp, ClaimOwner: "old-installation", ClaimRowID: "old-route"}}
 			f.kernel.alive = true
 			if err := restarted.runtime.Prerequisites(ctx, route, f.read(), recoveryPolicy); !errors.Is(err, ErrClaimStopControllerAlive) {
 				t.Fatalf("live predecessor accepted: %v", err)
@@ -115,7 +120,7 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if receipt.Target.ControllerID != "controller-1" || receipt.Target.BootID != "boot-1" || receipt.Target.DirectoryRevision != "7" {
+			if receipt.Target.ControllerID != "controller-1" || receipt.Target.BootID != recordedBoot || receipt.Target.DirectoryRevision != "7" {
 				t.Fatalf("recovered tuple was rewritten: %+v", receipt.Target)
 			}
 			base := t.TempDir()
@@ -134,6 +139,27 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 			}
 			owner := route.ClaimOwnership
 			in := hostbox.StopInventory{Complete: true, Host: route.Host, Incarnation: owner.ClaimIncarnation, InstallationStamp: owner.ClaimStamp, Box: "box-1", Enrollment: "enrollment-1", DirectoryRevision: "7", Entries: []hostbox.StopInventoryEntry{{Kind: "route", ArtifactID: owner.ClaimRowID, ManagedRoot: "registry", RelativePath: route.Host, RowIdentity: owner.ClaimRowID, Ownership: owner.ClaimOwner, Materialization: "materialized"}}}
+			if err = os.MkdirAll(filepath.Dir(route.DBPath), 0700); err != nil {
+				t.Fatal(err)
+			}
+			rel, err := filepath.Rel(f.guard.DataDir, filepath.Dir(route.DBPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			roots := map[string]string{"data": f.guard.DataDir}
+			a, err := (hostbox.TypedParker{Roots: roots, ParkedRoots: roots, Incarnation: owner.ClaimIncarnation, Host: route.Host, Retirement: "fixture"}).CaptureArtifact("data", rel, owner.ClaimOwner, hostbox.ArtifactPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.Entries = append(in.Entries, hostbox.StopInventoryEntry{Kind: "path", ArtifactID: "state", ManagedRoot: "data", RelativePath: rel, Ownership: owner.ClaimOwner, Materialization: "materialized", Device: a.Dev, Inode: a.Ino, Type: a.Type})
+			holder := prior.Claim.Holder
+			body, err := json.Marshal(provision.Record{Schema: 1, Host: prior.Host, Account: holder.Account, App: holder.App, CreatedAt: holder.CreatedAt, Channel: "edge"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = f.claims.Put(ctx, holder.Key, body, ""); err != nil {
+				t.Fatal(err)
+			}
 			if err = inventory.WriteStopInventory(ctx, in); err != nil {
 				t.Fatal(err)
 			}
@@ -162,6 +188,13 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 			coordinator := f.root(recoveryStopDrain{})
 			coordinator.Guard = rootGuard
 			root := ClaimRootHTTP{Launches: f.journal, Stop: ClaimStopHTTP{Coordinator: coordinator, Authenticate: func(context.Context, net.Conn) (StopPeer, error) { return f.peer, nil }}, Roots: map[string]string{"data": f.guard.DataDir}, Reconcile: hostbox.ReconcileAdapter{Box: "box-1", Enrollment: "enrollment-1", Registry: reg, Inventory: inventory, Retirement: hostbox.TypedRetirement{JournalDir: filepath.Join(base, "retire")}}}
+			root.servingParks = parkRuntime
+			root.RequireNewWork = func(context.Context) error { return nil }
+			root.InventoryActor = func(context.Context) (hostbox.Actor, error) {
+				actor := restarted.local.Actor
+				actor.Eligible = true
+				return actor, nil
+			}
 			socket := startRetirementRecoveryTransport(t, root)
 			unauthenticated := root
 			unauthenticated.Stop.Authenticate = func(context.Context, net.Conn) (StopPeer, error) { return StopPeer{}, errors.New("unknown requester") }

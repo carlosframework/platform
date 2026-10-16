@@ -599,3 +599,59 @@ func TestPlan14SeededInstancesOverlayPreservesLegacySeal(t *testing.T) {
 		t.Fatal("unapproved legacy fingerprint accepted")
 	}
 }
+
+func TestPlan14SeedOverlayPreservesLegacySeal(t *testing.T) {
+	root := censusRoot(t)
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv", "plan14-root-reads-zddr4.tsv", "plan14-root-reads-reserved285.tsv", "plan14-root-reads-292.tsv", "plan14-root-reads-census-ruling-275.tsv", "plan14-root-reads-census-ruling-owed.tsv", "plan14-root-reads-carlos-run.tsv", "plan14-root-reads-seeded-instances.tsv", "plan14-root-reads-hostfiles-cap-236.tsv", "plan14-root-reads-moves-overcap-cut-236.tsv"} {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const seal = "fc38db001ebd8825709a8ca9c41cc0e8f165c1b1967e5967347dc9bd3556afec"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	before := len(inv.Legacy)
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-seed.tsv", &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.Legacy) != before+7 {
+		t.Fatal("FS-R6, FS-R10 and FS-R11 preserve exactly seven additional legacy fingerprints")
+	}
+	if errs := checkRootReadLegacy(inv, "624e96c0f0fd397d09575e807f7347f86cbcb109b4b713eb8369f0b64622e483"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	for _, key := range []string{"internal/activator/servingretry.go:ServingRetries.Wrap", "internal/activator/servingretry.go:ServingRetries.settle", "internal/park/local.go:Local.RetireSuperseded"} {
+		if e := inv.Entries[key]; e.Class != "legacy" || e.Task != "accepted-legacy" || !strings.Contains(e.Basis, "census-ruling-FS-R11") {
+			t.Fatalf("own-CAS threading changed legacy authority %s: %+v", key, e)
+		}
+	}
+	// FS-R6 keeps these existing legacy classes; the seed cannot promote them.
+	for _, key := range []string{"internal/activator/activator.go:Service.sweepOnce", "internal/activator/servingretry.go:ServingRetries.Wrap", "internal/host/relocationflush.go:ReleaseFlushFiles.Flush"} {
+		if e := inv.Entries[key]; e.Class != "legacy" || e.Task != "accepted-legacy" || !strings.Contains(e.Basis, "census-ruling-FS-R6") {
+			t.Fatalf("unruled legacy disposition %s: %+v", key, e)
+		}
+	}
+	if e := inv.Entries["internal/lease/leasetest/s3server.go:NewS3Server"]; e.Class != "legacy" || !strings.Contains(e.Basis, "census-ruling-FS-R10") {
+		t.Fatal("test S3 fixture lost its legacy ruling", e)
+	}
+	if e := inv.Entries["internal/host/claimwakeassembly.go:ClaimWakeAssembly.Build"]; e.Task != "C,G,J1,J4" {
+		t.Fatal("wake assembly lost its owners", e.Task)
+	}
+	for _, key := range []string{
+		"internal/host/claimconstruction.go:OpenProductionClaimAssembly",
+		"internal/host/claimproduction.go:ProductionClaimOwnerProvider.OpenClaimOwners",
+		"internal/host/claimowners.go:checkClaimServingSources",
+		"internal/host/claimowners.go:claimServingOwners.serving",
+		"internal/host/claimwakeassembly.go:ClaimWakeAssembly.Build",
+		"internal/hostbox/restore.go:ColdRestore.Install",
+		"internal/hostbox/restore.go:ColdRestore.InstallEmpty",
+		"internal/hostguard/writerstop.go:Guard.CompletedServingStops",
+	} {
+		e, ok := inv.Entries[key]
+		if !ok || e.Class != "authority" || !strings.HasPrefix(e.Basis, "rev3=PROPOSED-seed;") || !rootReadKeptTask(e.Task) {
+			t.Fatalf("unproposed or unowned seed authority %s: %+v", key, e)
+		}
+	}
+}

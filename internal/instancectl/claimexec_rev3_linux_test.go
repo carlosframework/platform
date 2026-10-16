@@ -13,7 +13,7 @@ import (
 )
 
 func TestRev3ReservedUnitChecksAtTrampolineBoundary(t *testing.T) {
-	for _, name := range []string{"valid", "expired during setup", "wrong peer", "wrong reservation", "replacement invocation"} {
+	for _, name := range []string{"valid", "expired during setup", "wrong peer", "wrong reservation", "replacement invocation", "main PID handed over"} {
 		t.Run(name, func(t *testing.T) {
 			u, ctl, in, _ := claimUnitFixture(t)
 			dir, err := os.MkdirTemp("", "rg")
@@ -31,13 +31,18 @@ func TestRev3ReservedUnitChecksAtTrampolineBoundary(t *testing.T) {
 			original := u.Systemctl
 			u.Systemctl = func(ctx context.Context, args ...string) (string, error) {
 				out, err := original(ctx, args...)
+				if name == "main PID handed over" && args[0] == "show" && strings.Contains(strings.Join(args, ","), "MainPID") {
+					ctl.mu.Lock()
+					ctl.pid = os.Getpid()
+					ctl.mu.Unlock()
+				}
 				if args[0] != "start" || err != nil {
 					return out, err
 				}
 				setup = true
 				ctl.mu.Lock()
 				ctl.pid = os.Getpid()
-				if name == "wrong peer" {
+				if name == "wrong peer" || name == "main PID handed over" {
 					ctl.pid++
 				}
 				ctl.mu.Unlock()
@@ -66,7 +71,7 @@ func TestRev3ReservedUnitChecksAtTrampolineBoundary(t *testing.T) {
 				return out, nil
 			}
 			l := Launch{Schema: LaunchSchema, Host: in.Host, Argv: []string{LiveDir + "/" + in.Host}}
-			_, err = u.StartReserved(t.Context(), in, l, p, func() error {
+			started, err := u.StartReserved(t.Context(), in, l, p, func() error {
 				checks++
 				if setup && name == "expired during setup" {
 					return ErrClaimUnit
@@ -79,8 +84,8 @@ func TestRev3ReservedUnitChecksAtTrampolineBoundary(t *testing.T) {
 				return nil
 			})
 			clientErr := <-received
-			if name == "valid" {
-				if err != nil || clientErr != nil || checks != 2 {
+			if name == "valid" || name == "main PID handed over" {
+				if err != nil || clientErr != nil || checks != 2 || started.MainPID != os.Getpid() {
 					t.Fatalf("start=%v gate=%v checks=%d", err, clientErr, checks)
 				}
 				source, _, _ := u.launchPaths(in.Host)

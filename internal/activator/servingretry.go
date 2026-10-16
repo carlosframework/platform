@@ -14,6 +14,7 @@ import (
 )
 
 type ServingRetries struct {
+	BeforeReserve                         func(context.Context, registry.Route, hostclaim.Observed) error
 	Claims                                release.Store
 	Box, Enrollment, BootID, ControllerID string
 	Now                                   func() time.Time
@@ -38,7 +39,7 @@ func retryOf(o hostclaim.Observed) *hostclaim.WakeRetry {
 	return o.Claim.Holder.WakeRetry
 }
 
-func (d ServingRetries) settle(ctx context.Context, expected hostclaim.Observed) error {
+func (d ServingRetries) settle(ctx context.Context, expected hostclaim.Observed, writes ...func(hostclaim.Observed, hostclaim.Observed) error) error {
 	r := retryOf(expected)
 	if r == nil || r.State != "attempting" || r.Attempt == nil {
 		return nil
@@ -59,7 +60,16 @@ func (d ServingRetries) settle(ctx context.Context, expected hostclaim.Observed)
 	if err != nil {
 		return err
 	}
-	_, err = hostclaim.Update(ctx, d.Claims, o, hostclaim.FailWakeRetryAttempt(hostclaim.WakeRetryResult{HolderIncarnation: expected.Claim.Holder.Incarnation, EpisodeID: r.EpisodeID, Attempt: *r.Attempt, Now: d.Now()}))
+	written, err := hostclaim.Update(ctx, d.Claims, o, hostclaim.FailWakeRetryAttempt(hostclaim.WakeRetryResult{HolderIncarnation: expected.Claim.Holder.Incarnation, EpisodeID: r.EpisodeID, Attempt: *r.Attempt, Now: d.Now()}))
+	if err == nil {
+		for _, write := range writes {
+			if write != nil {
+				if err := write(o, written); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return err
 }
 
@@ -82,6 +92,11 @@ func (d ServingRetries) Wrap(base *ClaimRuntime) (*ClaimRuntime, error) {
 				}
 			}
 		}
+		if o.Claim != nil && o.Claim.Op.Kind == hostclaim.KindServing && !p.Probe && d.BeforeReserve != nil {
+			if err := d.BeforeReserve(ctx, rt, o); err != nil {
+				return err
+			}
+		}
 		return base.Prerequisites(ctx, rt, o, p)
 	}
 	out.Admit = func(ctx context.Context, rt registry.Route, o hostclaim.Observed, p StartPolicy) (result hostclaim.Observed, resultErr error) {
@@ -91,11 +106,16 @@ func (d ServingRetries) Wrap(base *ClaimRuntime) (*ClaimRuntime, error) {
 		cleanupObservation := o
 		defer func() {
 			if resultErr != nil {
-				recovery, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				recovery, cancel := CleanupContext(ctx, 10*time.Second)
 				defer cancel()
 				resultErr = errors.Join(resultErr, base.FailedAdmission(recovery, cleanupObservation, resultErr))
 			}
 		}()
+		if d.BeforeReserve != nil {
+			if err := d.BeforeReserve(ctx, rt, o); err != nil {
+				return hostclaim.Observed{}, err
+			}
+		}
 		inputs, err := d.Inputs(ctx, rt)
 		if err != nil || inputs == "" {
 			return hostclaim.Observed{}, errors.Join(err, hostwrite.ErrUnavailable)
@@ -105,6 +125,11 @@ func (d ServingRetries) Wrap(base *ClaimRuntime) (*ClaimRuntime, error) {
 			episode = r.EpisodeID
 		}
 		attempt := d.attempt(inputs, 0)
+		if d.BeforeReserve != nil {
+			if err := d.BeforeReserve(ctx, rt, o); err != nil {
+				return hostclaim.Observed{}, err
+			}
+		}
 		reserved, err := hostclaim.Update(ctx, d.Claims, o, hostclaim.ReserveWakeRetryAttempt(hostclaim.WakeRetryReservation{HolderIncarnation: o.Claim.Holder.Incarnation, EpisodeID: episode, Attempt: attempt, Now: d.Now()}))
 		if err != nil {
 			return hostclaim.Observed{}, err
@@ -117,7 +142,7 @@ func (d ServingRetries) Wrap(base *ClaimRuntime) (*ClaimRuntime, error) {
 			err = hostbox.ErrChanged
 		}
 		if err != nil {
-			recovery, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			recovery, cancel := CleanupContext(ctx, 10*time.Second)
 			defer cancel()
 			// An ambiguous admission or bind is settled using the stored attempt, never refunded.
 			fresh, readErr := hostclaim.Read(recovery, d.Claims, o.Host)
@@ -189,14 +214,17 @@ func (d ServingRetries) Wrap(base *ClaimRuntime) (*ClaimRuntime, error) {
 				return hostbox.ErrChanged
 			}
 			next := d.attempt(inputs, o.Claim.Holder.Session)
-			_, err = hostclaim.Update(ctx, d.Claims, fresh, hostclaim.ReserveWakeRetryAttempt(hostclaim.WakeRetryReservation{HolderIncarnation: inc, EpisodeID: episode, Attempt: next, Now: d.Now()}))
+			written, err := hostclaim.Update(ctx, d.Claims, fresh, hostclaim.ReserveWakeRetryAttempt(hostclaim.WakeRetryReservation{HolderIncarnation: inc, EpisodeID: episode, Attempt: next, Now: d.Now()}))
 			if err == nil {
 				attempt = next
+				if s.RetryClaimWrite != nil {
+					return s.RetryClaimWrite(fresh, written)
+				}
 			}
 			return err
 		}
 		s.Failed = func(ctx context.Context, _ int) error {
-			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			recovery, cancel := CleanupContext(ctx, 10*time.Second)
 			defer cancel()
 			fresh, err := hostclaim.Read(recovery, d.Claims, o.Host)
 			if err != nil {
@@ -206,7 +234,7 @@ func (d ServingRetries) Wrap(base *ClaimRuntime) (*ClaimRuntime, error) {
 			if rr == nil || rr.EpisodeID != episode || rr.Attempt == nil || *rr.Attempt != attempt {
 				return hostbox.ErrChanged
 			}
-			return d.settle(recovery, fresh)
+			return d.settle(recovery, fresh, s.RetryClaimWrite)
 		}
 		s.Healthy = func(ctx context.Context, _ int, cmd *exec.Cmd) error {
 			if cmd == nil || cmd.Process == nil {
@@ -235,4 +263,23 @@ func (d ServingRetries) Wrap(base *ClaimRuntime) (*ClaimRuntime, error) {
 		return s, nil
 	}
 	return &out, nil
+}
+
+// SettleAbandoned is the seed rerun's settlement boundary. Its caller holds the
+// host exclusion. It spends no new attempt and remains usable below disk floor.
+func (d ServingRetries) SettleAbandoned(ctx context.Context, expected hostclaim.Observed) (hostclaim.Observed, error) {
+	if !d.valid() || ctx == nil || expected.Absent || expected.Claim == nil || expected.Claim.Holder == nil || expected.Claim.Op.Kind != hostclaim.KindServing || expected.Claim.Op.Exec != d.Box {
+		return hostclaim.Observed{}, hostwrite.ErrUnavailable
+	}
+	fresh, err := hostclaim.Read(ctx, d.Claims, expected.Host)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
+	if fresh.Absent || fresh.ETag != expected.ETag || !hostclaim.SameWriterIdentity(fresh, expected) {
+		return hostclaim.Observed{}, hostbox.ErrChanged
+	}
+	if err := d.settle(ctx, fresh); err != nil {
+		return hostclaim.Observed{}, err
+	}
+	return hostclaim.Read(ctx, d.Claims, expected.Host)
 }

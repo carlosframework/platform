@@ -111,6 +111,7 @@ func (k *recoveryKernel) RecoverStopped(ctx context.Context, t hostguard.FenceTa
 }
 
 type recoveryFixture struct {
+	host            string
 	journalPath     string
 	data            genselect.Reader
 	bucket          string
@@ -138,14 +139,18 @@ type recoveryController struct {
 	assembly ClaimAssembly
 }
 
-func newRecoveryFixture(t *testing.T) *recoveryFixture {
+func newRecoveryFixture(t *testing.T, hosts ...string) *recoveryFixture {
+	host := recoveryHost
+	if len(hosts) > 0 {
+		host = hosts[0]
+	}
 	t.Helper()
 	ctx := t.Context()
 	st := release.NewDirStore(t.TempDir())
 	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
-	in := hostclaim.NewHolder{Family: "instance", Key: "apps/bab/jam/instances/" + recoveryHost + ".json", Account: "bab", App: "jam", Host: recoveryHost, Region: "ie", RecordRegion: "ie", CreatedAt: now}
-	body := []byte(`{"schema":1,"host":"shop.bab.oncarlos.com","account":"bab","app":"jam","region":"ie","created_at":"2026-10-06T12:00:00Z"}`)
-	absent, err := hostclaim.Read(ctx, st, recoveryHost)
+	in := hostclaim.NewHolder{Family: "instance", Key: "apps/bab/jam/instances/" + host + ".json", Account: "bab", App: "jam", Host: host, Region: "ie", RecordRegion: "ie", CreatedAt: now}
+	body := []byte(strings.ReplaceAll(`{"schema":1,"host":"shop.bab.oncarlos.com","account":"bab","app":"jam","region":"ie","created_at":"2026-10-06T12:00:00Z"}`, recoveryHost, host))
+	absent, err := hostclaim.Read(ctx, st, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,14 +171,21 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { journal.Close() })
-	return &recoveryFixture{journalPath: journalPath, t: t, claims: st, evidence: release.NewDirStore(t.TempDir()), signer: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), guard: hostguard.Guard{DataDir: data, LockDir: t.TempDir(), Claims: hostguard.StoreReader{Store: st}}, journal: journal, kernel: &recoveryKernel{journal: journal}, now: now, recordPrelaunch: true}
+	return &recoveryFixture{host: host, journalPath: journalPath, t: t, claims: st, evidence: release.NewDirStore(t.TempDir()), signer: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), guard: hostguard.Guard{DataDir: data, LockDir: t.TempDir(), Claims: hostguard.StoreReader{Store: st}}, journal: journal, kernel: &recoveryKernel{journal: journal}, now: now, recordPrelaunch: true}
 }
 
 func (f *recoveryFixture) newID() string { f.seq++; return fmt.Sprintf("id-%d", f.seq) }
 
+func (f *recoveryFixture) hostName() string {
+	if f.host != "" {
+		return f.host
+	}
+	return recoveryHost
+}
+
 func (f *recoveryFixture) read() hostclaim.Observed {
 	f.t.Helper()
-	o, err := hostclaim.Read(f.t.Context(), f.claims, recoveryHost)
+	o, err := hostclaim.Read(f.t.Context(), f.claims, f.hostName())
 	if err != nil {
 		f.t.Fatal(err)
 	}

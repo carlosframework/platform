@@ -88,7 +88,11 @@ func (r claimArtifactRetirement) Retire(ctx context.Context, admitted hostclaim.
 		return nil
 	}
 	retirement := fmt.Sprintf("superseded-%d-%d", c.Holder.Session, stamp)
-	return r.Local.RetireSuperseded(ctx, admitted.Host, hostguard.Captured{Incarnation: h.Incarnation, Stamp: h.Stamp}, c.Op.ID, retirement, stamp, []string{database, marker}, check)
+	before, after, err := r.Local.RetireSuperseded(ctx, admitted.Host, hostguard.Captured{Incarnation: h.Incarnation, Stamp: h.Stamp}, c.Op.ID, retirement, stamp, []string{database, marker}, check)
+	if err != nil {
+		return err
+	}
+	return in.observeClaimWrite(before, after)
 }
 
 // stoppedAt requires root's completed full stop of the writer session that ran

@@ -87,6 +87,10 @@ func (h ClaimRootHTTP) serveJournal(w http.ResponseWriter, r *http.Request, peer
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if hostbox.ServingParkOperation(q.Op) || q.ServingPark != nil || q.V == 4 {
+		h.serveServingPark(w, r, q)
+		return
+	}
 	if q.Op == "fence-view" {
 		h.serveFenceView(w, r, q)
 		return

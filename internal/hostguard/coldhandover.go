@@ -6,8 +6,19 @@ import (
 )
 
 func (g Guard) BeginColdHandover(ctx context.Context, prior, barrier FenceTarget, check func(*hostclaim.Claim) error) error {
+	return g.beginColdHandover(ctx, prior, barrier, nil, check)
+}
+
+func (g Guard) BeginServingHandover(ctx context.Context, prior, barrier FenceTarget, installation RootInstallation, check func(*hostclaim.Claim) error) error {
+	if g.Root == nil || prior.Op != "" || prior.Phase != "" || prior.ObligationID != "" || barrier.Op != "" || barrier.Phase != "" || barrier.ObligationID != "" || installation.Empty || installation.Host != prior.Host || installation.Incarnation != prior.Incarnation || installation.Stamp != prior.Stamp || installation.Box != prior.Box || installation.Enrollment != prior.Enrollment || installation.InventoryRevision == 0 {
+		return ErrInvalidInput
+	}
+	return g.beginColdHandover(ctx, prior, barrier, &installation, check)
+}
+
+func (g Guard) beginColdHandover(ctx context.Context, prior, barrier FenceTarget, installation *RootInstallation, check func(*hostclaim.Claim) error) error {
 	return g.locked(ctx, prior.Host, func(d *recordDir) error {
-		if prior.validate(prior.Host) != nil || barrier.validate(prior.Host) != nil || prior.Host != barrier.Host || prior.Incarnation != barrier.Incarnation || barrier.Stamp <= prior.Stamp || barrier.Session <= prior.Session || barrier.Stamp != barrier.Session || check == nil {
+		if ((installation == nil || prior.Session != 0) && prior.validate(prior.Host) != nil) || barrier.validate(prior.Host) != nil || prior.Host != barrier.Host || prior.Incarnation != barrier.Incarnation || barrier.Stamp <= prior.Stamp || barrier.Session <= prior.Session || barrier.Stamp != barrier.Session || check == nil {
 			return ErrInvalidInput
 		}
 		claim, err := g.fresh(ctx, prior.Host)
@@ -24,14 +35,20 @@ func (g Guard) BeginColdHandover(ctx context.Context, prior, barrier FenceTarget
 		if err != nil {
 			return err
 		}
+		if installation != nil && (r.installation != *installation || r.quarantined || r.pendingInstallation != nil) {
+			return ErrRecordIncarnation
+		}
 		found := false
 		for _, receipt := range r.FenceJournal {
 			if receipt.Target == prior {
 				found = true
 			}
 		}
-		if !found {
+		if !found && (installation == nil || prior.Session != 0) {
 			return ErrNoFenceReceipt
+		}
+		if installation != nil && prior.Session == 0 && (prior.FenceID != "" || (r.ActiveFence != nil && *r.ActiveFence != barrier)) {
+			return ErrFenceTarget
 		}
 		if r.ActiveFence != nil && *r.ActiveFence == barrier {
 			return d.sync(prior.Host)

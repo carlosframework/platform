@@ -55,6 +55,7 @@ import (
 // Absence of a manifest, of a pin, or of a reader is never evidence: with
 // Evidence nil, a chain without a manifest refuses every wake.
 type movesFiles struct {
+	Seed *filesSeedOperation
 	// Files is this box's data bucket as a release.Store: current reads
 	// with the object's etag, create-only and compare-and-swap writes
 	// (the S3 store's Put with If-None-Match and If-Match). Every write
@@ -1058,8 +1059,16 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 	if err != nil {
 		return err
 	}
+
 	prefix := movesFilesPrefix(h.Location, gen)
-	files := selectionStore{Store: f.Files, fence: writerFence(work, in.Identity)}
+	var storage release.Store = f.Files
+	if f.Seed != nil {
+		if err := f.Seed.check(ctx, o, in); err != nil {
+			return err
+		}
+		storage = filesSeedCheckingStore{Store: f.Files, data: f.Data, bucket: f.Bucket, prefix: prefix}
+	}
+	files := selectionStore{Store: storage, fence: writerFence(work, in.Identity)}
 	var p *hostfiles.Publisher
 	switch {
 	case prepared:
@@ -1100,14 +1109,14 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 		}
 		if !found {
 			never := false
-			if f.Evidence != nil {
+			if f.Evidence != nil && f.Seed == nil {
 				pin, ok, err := f.Evidence(ctx, o)
 				if err != nil {
 					return fmt.Errorf("host: the claim pin's files evidence: %w", err)
 				}
 				never = ok && pin.NeverPublished()
 			}
-			if !never {
+			if !never && f.Seed == nil {
 				return fmt.Errorf("%w: no files manifest in the admitted predecessor chain of %s (%s)", hostfiles.ErrNoEvidence, o.Host, h.Generation)
 			}
 			own, err := f.proveOrigins(ctx, o, in.Admission, h.Location, []string{gen})
@@ -1122,11 +1131,21 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 		}
 		p.SetOrigins(origins)
 	}
+	if f.Seed != nil {
+		if err := f.Seed.stage(ctx, o, in, work, p, envFile); err != nil {
+			return err
+		}
+	}
 	if err := p.StagePlatform(ctx, hostfiles.EnvItem, env); err != nil {
 		return err
 	}
 	if err := p.StagePlatformDelete(instancekey.AdoptionItem); err != nil {
 		return err
+	}
+	if f.Seed != nil {
+		if err := f.Seed.check(ctx, o, in); err != nil {
+			return err
+		}
 	}
 	if _, err := p.Commit(ctx); err != nil {
 		return err

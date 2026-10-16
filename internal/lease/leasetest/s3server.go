@@ -160,6 +160,9 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 				writeErr(w, err)
 				return
 			}
+			if v, ok := f.find(bucket, key, versionID); ok {
+				w.Header().Set("ETag", `"`+v.etag+`"`)
+			}
 			if hdr := r.Header.Get("Range"); hdr != "" {
 				span, ok := strings.CutPrefix(hdr, "bytes=")
 				start, end, dash := strings.Cut(span, "-")
@@ -187,6 +190,13 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
 			f.serveCopy(w, r, bucket, key)
 		case r.Method == http.MethodPut:
+			if match := r.Header.Get("If-Match"); match != "" {
+				current := f.buckets[bucket][key]
+				if len(current) == 0 || current[0].deleteMarker || current[0].etag != strings.Trim(match, `"`) {
+					s3err(w, http.StatusPreconditionFailed, "PreconditionFailed")
+					return
+				}
+			}
 			var id string
 			var err error
 			if r.Header.Get("If-None-Match") == "*" {

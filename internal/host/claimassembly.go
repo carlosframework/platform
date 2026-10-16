@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/genselect"
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -209,6 +210,11 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	if wake == nil || wake.Read == nil || wake.Prerequisites == nil || wake.Admit == nil || wake.Prepare == nil || wake.StopForeign == nil || wake.FailedAdmission == nil {
 		return ClaimProviders{}, hostwrite.ErrUnavailable
 	}
+	if a.Mode == "agent" && a.wakeUnavailable == nil {
+		a.Wake.seedFactory = func(call context.Context, op *filesSeedOperation, exclusion *activator.SeedExclusion) (*activator.ClaimRuntime, *ClaimWakeAssembly, error) {
+			return newFilesSeedRuntime(call, a, source, writer, op, exclusion)
+		}
+	}
 	// Where claimed wakes lease (writer.Bucket, a.Wake.LeaseRegion above):
 	// the agent's build-state store reads and writes beside that lease.
 	wake.Bucket, wake.LeaseRegion = actor.Bucket, actor.Cloud.Region
@@ -359,11 +365,23 @@ func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	runtime, err := newClaimExecutionRuntime(root, state)
+	if assembly.Wake == nil || assembly.Wake.Inputs == nil {
+		state.Close()
+		return nil, hostbox.ErrUnsupported
+	}
+	root, err = withServingParkRoot(root, assembly.Wake.Inputs)
 	if err != nil {
 		state.Close()
 		return nil, err
 	}
+	runtime, err := newClaimExecutionRuntime(root, state)
+	if err != nil {
+		root.servingParks.Close(ctx)
+		state.Close()
+		return nil, err
+	}
+	runtime.parks = root.servingParks
+	runtime.root = &root
 	root.Execution, root.executionRuntime = runtime.broker, runtime
 	return root, nil
 }

@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"log"
 	"path/filepath"
 	"time"
 
@@ -42,6 +43,8 @@ func recoverRootExecution(ctx context.Context, dataDir, guardDir string) (result
 		return err
 	}
 	defer reg.Close()
+	// FS-R4: an enrolled census keeps retained root state under maintenance
+	// even if claims are now off; the no-census branch above stays separate.
 	ctx = context.WithValue(ctx, claimEntryKey{}, claimEntry{FlagRead: true, Enabled: true, Store: store})
 	ctx = withClaimRuntimeResources(ctx, ClaimRuntimeResources{Mode: "instance-control", Registry: reg, DataDir: dataDir, OptDir: filepath.Dir(filepath.Dir(guardDir)), UnitsDir: "/etc/systemd/system"})
 	ctx, err = ensureProductionClaimAssembly(ctx)
@@ -69,8 +72,15 @@ func recoverRootExecution(ctx context.Context, dataDir, guardDir string) (result
 		return err
 	}
 	root := handler.(ClaimRootWithLaunch).Root
-	if err := root.RecoverPending(ctx); err != nil {
+	return recoverRootExecutionBeforeUpdate(ctx, runtime.broker, root)
+}
+
+func recoverRootExecutionBeforeUpdate(ctx context.Context, broker *execlease.RootBroker, root ClaimRootHTTP) error {
+	if err := broker.Recover(ctx); err != nil {
 		return err
 	}
-	return runtime.broker.Recover(ctx)
+	if err := root.RecoverPending(ctx); err != nil {
+		log.Print(err)
+	}
+	return nil
 }

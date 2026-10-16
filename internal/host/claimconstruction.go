@@ -58,7 +58,8 @@ type ClaimOwnerBindings struct {
 	Local               hostbox.LocalAuthority
 	Controllers         StopControllerReader
 	Data                lease.VersionedStore
-	// Legacy owners are used unchanged unless both feature flags enable Group D.
+	// Claims-off callers keep the legacy owners. Claimed serving has its own
+	// bindings; the moves flag extends that dispatch with operation owners.
 	Inputs              ClaimWakeInputs
 	AdmissionEvidence   func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error
 	PublicationEvidence func(context.Context, hostclaim.Observed) error
@@ -162,9 +163,10 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	if owners.Local == nil || owners.Controllers == nil || owners.Data == nil || owners.InputPolicy == nil || owners.MovesPolicy == nil || owners.Evidence == nil || owners.LeaseSet == nil || owners.View == nil || owners.Authorize == nil {
 		return nil, hostwrite.ErrUnavailable
 	}
-	if movesC1 {
-		if owners.Serving.Launch == nil || owners.Serving.Markers == nil {
-			return nil, hostwrite.ErrUnavailable
+	servingEnabled := hostwrite.Enabled(claimEntryEnv(ctx))
+	if servingEnabled {
+		if err := checkClaimServingSources(owners.Serving); err != nil {
+			owners.wakeUnavailable = errors.Join(owners.wakeUnavailable, err)
 		}
 	} else if owners.Inputs == nil || owners.AdmissionEvidence == nil || owners.PublicationEvidence == nil {
 		return nil, hostwrite.ErrUnavailable
@@ -280,17 +282,21 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	var serving *claimServingOwners
 	var publisher ClaimFencedPublication
 	var groupD claimGroupD
-	if movesC1 {
+	if servingEnabled {
 		serving = &claimServingOwners{HomeRegion: actor.HomeRegion, Data: hostbox.RequestStore{Store: owners.Data, Check: func(ctx context.Context) error { _, err := owners.Identity.Verify(ctx); return err }}, Bucket: actor.Bucket, Region: park.PlacementRegion(actor.Region), Box: actor.Box, NewID: newID, Now: time.Now, Sources: owners.Serving}
-		groupD, err = claimGroupDWiring(claimEntryEnv(ctx), serving.owners(), owners.Moves, owners.Relocation)
-		if err != nil {
-			return nil, err
+		dispatch := ClaimOwnerDispatch{Serving: serving.owners()}
+		if movesC1 {
+			groupD, err = claimGroupDWiring(claimEntryEnv(ctx), serving.owners(), owners.Moves, owners.Relocation)
+			if err != nil {
+				return nil, err
+			}
+			dispatch = groupD.Dispatch
 		}
-		dispatch := groupD.Dispatch
 		inputs, admissionEvidence, publicationEvidence = dispatch, dispatch.AdmissionEvidence, dispatch.PublicationEvidence
 		publisher = dispatch
 	}
-	wake := &ClaimWakeAssembly{Manager: r.Manager, Inputs: inputs, LeaseRegion: actor.Cloud.Region, Publication: publisher}
+	wake := &ClaimWakeAssembly{Ready: claimSocketReady, Manager: r.Manager, Inputs: inputs, LeaseRegion: actor.Cloud.Region, Publication: publisher}
+	wake.RequireServingEnrollment = servingEnabled
 	wake.Producers = func(ctx context.Context, o hostclaim.Observed) (*ClaimProducers, error) {
 		if o.Claim == nil || o.Claim.Holder == nil || controller == "" {
 			return nil, hostwrite.ErrUnavailable
@@ -330,6 +336,13 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 		wake.Operations = groupD.Operations
 		wake.ProbeReady = groupD.ProbeReady
 	}
+	if servingEnabled {
+		retirement := &claimServingArtifactRetirement{Claims: store, Guard: guard, DataDir: r.DataDir, Box: actor.Box, Region: actor.Region, Root: hostbox.ServingParkClient{Call: rootJournalClient(controlsock.Path)}}
+		if err := bindServingArtifactRetirement(wake, retirement); err != nil {
+			return nil, err
+		}
+	}
+
 	wake.Retain = wake.retainCaptured
 	wake.ObserveLoss = func(o hostclaim.Observed, err error) { log.Printf("host claim lease loss for %s: %v", o.Host, err) }
 	wake.Retries = activator.ServingRetries{Claims: store, Box: actor.Box, Enrollment: actor.Enrollment, BootID: strings.TrimSpace(string(boot)), ControllerID: controller, Now: time.Now, NewID: newID}
@@ -353,7 +366,17 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 		digest := sha256.Sum256(raw)
 		return hex.EncodeToString(digest[:]), nil
 	}
-	if movesC1 {
+	if servingEnabled {
+		wake.ServingPrerequisites = servingFilesPrerequisites(store, owners.Serving.Files)
+		wake.Retries.BeforeReserve = func(ctx context.Context, rt registry.Route, o hostclaim.Observed) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := wake.ServingPrerequisites(ctx, rt, o); err != nil {
+				return err
+			}
+			return claimServingRoom(r.DataDir)
+		}
 		wake.Retries.Inputs = serving.launchDigest
 	}
 	// ClaimAssembly.Build binds Retries.StopAttempt to the attempt's persisted

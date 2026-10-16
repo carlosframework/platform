@@ -100,23 +100,23 @@ func (l Local) RetireArtifacts(ctx context.Context, host string, captured hostgu
 // successor records before it materializes them (§6.6 P6-D2), so its own
 // successor can retire them in turn. No stamp moves and every other path and
 // box is left as found. A replay of the same retirement resumes its journal.
-func (l Local) RetireSuperseded(ctx context.Context, host string, captured hostguard.Captured, op, retirement string, stamp uint64, paths []string, check func(*hostclaim.Claim) error) error {
+func (l Local) RetireSuperseded(ctx context.Context, host string, captured hostguard.Captured, op, retirement string, stamp uint64, paths []string, check func(*hostclaim.Claim) error) (before, after hostclaim.Observed, resultErr error) {
 	if !localSupported() {
-		return ErrLocalUnsupported
+		return before, after, ErrLocalUnsupported
 	}
 	if ctx == nil || check == nil || l.Claims == nil || l.Box == "" || l.DataDir == "" || l.Guard.DataDir != l.DataDir || captured.Incarnation == "" || captured.Stamp == 0 ||
 		stamp == 0 || stamp >= captured.Stamp || !localComponent(op) || !localComponent(retirement) || len(paths) == 0 {
-		return ErrLocalIdentity
+		return before, after, ErrLocalIdentity
 	}
 	sorted := append([]string(nil), paths...)
 	sort.Strings(sorted)
 	for i := range sorted {
 		if !localPath(sorted[i]) {
-			return ErrLocalInventory
+			return before, after, ErrLocalInventory
 		}
 		for k := i + 1; k < len(sorted); k++ {
 			if sorted[k] == sorted[i] || strings.HasPrefix(sorted[k], sorted[i]+"/") {
-				return ErrLocalInventory
+				return before, after, ErrLocalInventory
 			}
 		}
 	}
@@ -169,7 +169,8 @@ func (l Local) RetireSuperseded(ctx context.Context, host string, captured hostg
 		if fresh.Absent {
 			return ErrLocalIdentity
 		}
-		_, err = hostclaim.Update(ctx, l.Claims, fresh, func(c *hostclaim.Claim) error {
+		before = fresh
+		after, err = hostclaim.Update(ctx, l.Claims, fresh, func(c *hostclaim.Claim) error {
 			if err := selected(c); err != nil {
 				return err
 			}
@@ -192,9 +193,9 @@ func (l Local) RetireSuperseded(ctx context.Context, host string, captured hostg
 	}
 	err := l.Guard.With(ctx, host, captured, guarded, work)
 	if errors.Is(err, errLocalComplete) {
-		return nil
+		return before, after, nil
 	}
-	return err
+	return before, after, err
 }
 
 func (l Local) RetireInstallation(ctx context.Context, host string, captured hostguard.Captured, id, op string) error {

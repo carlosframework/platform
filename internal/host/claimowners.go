@@ -328,13 +328,23 @@ type claimServingOwners struct {
 	published           map[string]ClaimPublicationReceipt
 }
 
+func checkClaimServingSources(s ClaimServingSources) error {
+	if s.Launch == nil || s.Markers == nil || s.Files == nil {
+		return &ClaimDependencyError{Contracts: []string{"claimed serving launch, marker and C8 files owners"}}
+	}
+	return nil
+}
+
 func (s *claimServingOwners) owners() ClaimKindOwners {
 	return ClaimKindOwners{Inputs: s, AdmissionEvidence: s.admissionEvidence, PublicationEvidence: s.publicationEvidence}
 }
 
 func (s *claimServingOwners) serving(o hostclaim.Observed) error {
-	if s == nil || s.Data == nil || s.Bucket == "" || s.Region == "" || s.Box == "" || s.NewID == nil || s.Now == nil || s.Sources.Launch == nil || s.Sources.Markers == nil {
+	if s == nil || s.Data == nil || s.Bucket == "" || s.Region == "" || s.Box == "" || s.NewID == nil || s.Now == nil {
 		return hostwrite.ErrUnavailable
+	}
+	if err := checkClaimServingSources(s.Sources); err != nil {
+		return err
 	}
 	if o.Absent || o.Claim == nil || o.Claim.Holder == nil || o.Claim.Op.Kind != hostclaim.KindServing || o.Claim.Op.ID != "" || o.Claim.Op.Phase != "" || o.Claim.Op.Exec != s.Box {
 		return hostbox.ErrChanged

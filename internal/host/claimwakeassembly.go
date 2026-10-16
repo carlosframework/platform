@@ -27,6 +27,7 @@ import (
 // ClaimLaunchInputs is an in-process adapter result, never a new persisted
 // held-input format. The moves adapter retains its MoveInputs and manifest.
 type ClaimLaunchInputs struct {
+	claimWrite       func(hostclaim.Observed, hostclaim.Observed) error
 	Roles            []string
 	Identity         hostwrite.Identity
 	Baseline         *genselect.Plan
@@ -95,21 +96,26 @@ type claimSyncer interface {
 // ClaimWakeAssembly owns cold restore, lease transfer and failure cleanup.
 // Root supplies Stop and Launch; moves supplies only its input/publication API.
 type ClaimWakeAssembly struct {
-	recoveryIntent      func(context.Context, hostclaim.Observed, hostclaim.Admission) (hostclaim.Admission, error)
-	recoveryPrior       func(context.Context, hostclaim.Observed) (hostclaim.Observed, bool, error)
-	recoveryPrelaunched func(context.Context, hostclaim.Observed) error
-	retained            []*retainedClaimWork
-	AfterAdmission      func(context.Context, hostclaim.Observed, hostclaim.Observed) error
-	BeforeAdmission     func(context.Context, hostclaim.Observed) error
-	Roles               *ClaimRoleAssembly
-	LeaseRegion         string
-	Producers           func(context.Context, hostclaim.Observed) (*ClaimProducers, error)
-	Inputs              ClaimWakeInputs
-	Manager             *cgroup.Manager
-	Retries             activator.ServingRetries
-	Stop                func(context.Context, hostclaim.Observed) error
-	RetireArtifacts     func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error
-	RecoverArtifacts    func(context.Context, hostclaim.Observed, ClaimLaunchInputs) error
+	seedFactory              filesSeedRuntimeFactory
+	ServingPrerequisites     func(context.Context, registry.Route, hostclaim.Observed) error
+	recoveryIntent           func(context.Context, hostclaim.Observed, hostclaim.Admission) (hostclaim.Admission, error)
+	recoveryPrior            func(context.Context, hostclaim.Observed) (hostclaim.Observed, bool, error)
+	recoveryPrelaunched      func(context.Context, hostclaim.Observed) error
+	retained                 []*retainedClaimWork
+	AfterAdmission           func(context.Context, hostclaim.Observed, hostclaim.Observed) error
+	BeforeAdmission          func(context.Context, hostclaim.Observed) error
+	Roles                    *ClaimRoleAssembly
+	LeaseRegion              string
+	Producers                func(context.Context, hostclaim.Observed) (*ClaimProducers, error)
+	Inputs                   ClaimWakeInputs
+	Manager                  *cgroup.Manager
+	Retries                  activator.ServingRetries
+	Stop                     func(context.Context, hostclaim.Observed) error
+	RetireArtifacts          func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error
+	RecoverArtifacts         func(context.Context, hostclaim.Observed, ClaimLaunchInputs) error
+	RequireServingEnrollment bool
+	BeforeLegacyInstall      func(context.Context, hostclaim.Observed, ClaimLaunchInputs, hostwrite.Work) error
+	BeforeInstallLocked      func(context.Context, hostclaim.Observed, ClaimLaunchInputs) error
 	// Prelaunch journals the admitted session's recoverable record before
 	// restore or materialization; Launch later completes that same record.
 	PrepareState func(context.Context, hostclaim.Observed, hostwrite.Work, ClaimLaunchInputs) error
@@ -177,6 +183,9 @@ type claimWakeAttempt struct {
 }
 
 func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource, writer hostbox.Writer) (*activator.ClaimRuntime, error) {
+	if w != nil && w.RequireServingEnrollment && (w.BeforeLegacyInstall == nil || w.BeforeInstallLocked == nil || w.RecoverArtifacts == nil) {
+		return nil, &ClaimDependencyError{Contracts: []string{"serving artifact enrollment and root retirement"}}
+	}
 	if w == nil || w.LeaseRegion == "" || w.AfterAdmission == nil || w.Inputs == nil || w.Manager == nil || w.Stop == nil || w.RetireArtifacts == nil || w.Retain == nil || w.ObserveLoss == nil || w.Producers == nil {
 		return nil, hostwrite.ErrUnavailable
 	}
@@ -404,8 +413,28 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			return activator.ClaimStart{}, err
 		}
 		_, in := a.snapshot()
+		observation := &claimRestoreObservation{observed: o, box: writer.Box, dataDir: source.Guard.DataDir, db: in.DBPath}
+		in.claimWrite = observation.retag
 		selected = claimLeaseWork{Work: selected, Alive: a.ctx, Check: a.leaseErr}
 		restore := hostbox.ColdRestore{Reader: writer.Data, Bucket: writer.Bucket, Generation: o.Claim.Holder.Generation, Work: selected, Identity: in.Identity, RetireArtifacts: func(ctx context.Context, g string) error { return w.RetireArtifacts(ctx, o, in, g) }}
+		if o.Claim.Op.Kind == hostclaim.KindServing {
+			if w.BeforeLegacyInstall != nil {
+				restore.BeforeLegacyInstall = func(ctx context.Context, path, generation string) error {
+					if path != in.DBPath || generation != o.Claim.Holder.Generation {
+						return hostbox.ErrChanged
+					}
+					return w.BeforeLegacyInstall(ctx, o, in, selected)
+				}
+			}
+			if w.BeforeInstallLocked != nil {
+				restore.BeforeInstallLocked = func(ctx context.Context, path, generation string) error {
+					if path != in.DBPath || generation != o.Claim.Holder.Generation {
+						return hostbox.ErrChanged
+					}
+					return w.BeforeInstallLocked(ctx, o, in)
+				}
+			}
+		}
 		s := activator.ClaimStart{Live: a.ctx, Work: selected, Identity: in.Identity, Manager: w.Manager, Host: rt.Host, Limit: in.Limit, Version: in.Version, Staged: in.Staged}
 		s.Restore = func(call context.Context) error {
 			if err := a.admitsWriters(); err != nil {
@@ -427,7 +456,22 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			}
 			return restore.Install(call, in.DBPath, in.Baseline)
 		}
-		s.Materialize = func(ctx context.Context) error { return w.Inputs.Materialize(ctx, o, in, selected) }
+		s.RetryClaimWrite = observation.retry
+		s.Materialize = func(ctx context.Context) error {
+			expected := observation.snapshot()
+			fresh, err := read(ctx, o.Host)
+			if err != nil {
+				return err
+			}
+			if !sameClaimObservation(expected, fresh) {
+				return hostclaim.ErrConflict
+			}
+			if !a.advance(expected, w.Continue) {
+				return hostbox.ErrChanged
+			}
+			return w.Inputs.Materialize(ctx, expected, in, selected)
+		}
+
 		s.Build = func() *exec.Cmd {
 			cmd := exec.Command(in.Executable, in.Args...)
 			cmd.Env = append([]string(nil), in.Env...)
@@ -554,7 +598,22 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		}
 		return w.release(ctx, o.Host, a)
 	}
-	return w.Retries.Wrap(runtime)
+	wrapped, err := w.Retries.Wrap(runtime)
+	if err != nil {
+		return nil, err
+	}
+	if w.ServingPrerequisites != nil {
+		previous := wrapped.Prerequisites
+		wrapped.Prerequisites = func(ctx context.Context, rt registry.Route, o hostclaim.Observed, p activator.StartPolicy) error {
+			if !p.Probe {
+				if err := w.ServingPrerequisites(ctx, rt, o); err != nil {
+					return err
+				}
+			}
+			return previous(ctx, rt, o, p)
+		}
+	}
+	return wrapped, nil
 }
 
 // claimHeldLease is the part of lease.Held one admitted attempt uses.

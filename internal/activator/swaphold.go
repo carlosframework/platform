@@ -396,6 +396,9 @@ func (a *Service) pinExecReached(e *actEntry) bool {
 // member's timeline. A pinned build that ran and failed gets the wording
 // every failed wake gets.
 func (a *Service) wakeFailureEvent(e *actEntry, err error) (string, bool) {
+	if !a.allowFilesDiagnostic(e.host, err, "event") {
+		return "", false
+	}
 	if e.pin == nil {
 		return memberSafeWakeReason(err), true
 	}

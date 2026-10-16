@@ -226,3 +226,32 @@ func TestS3ServerValidatesCopyBody(t *testing.T) {
 		}
 	}
 }
+
+func TestS3ServerConditionalReplaceUsesReadETag(t *testing.T) {
+	m := NewVersionedBucket()
+	m.AddBucket("data")
+	h, _ := NewS3Server(m)
+	first := do(t, h, http.MethodPut, "/data/lock.json", "expired", map[string]string{"If-None-Match": "*"})
+	read := do(t, h, http.MethodGet, "/data/lock.json", "", nil)
+	etag := read.Header().Get("ETag")
+	if etag == "" || etag != first.Header().Get("ETag") {
+		t.Fatal("GET did not return current ETag", etag)
+	}
+	if got := do(t, h, http.MethodPut, "/data/lock.json", "new-owner", map[string]string{"If-Match": etag}); got.Code != 200 {
+		t.Fatal("takeover", got.Code)
+	}
+	before := m.Snapshot()
+	if got := do(t, h, http.MethodPut, "/data/lock.json", "stale-owner", map[string]string{"If-Match": etag}); got.Code != http.StatusPreconditionFailed {
+		t.Fatal("stale CAS accepted", got.Code)
+	}
+	if m.Snapshot() != before {
+		t.Fatal("stale CAS mutated versions")
+	}
+	if got := do(t, h, http.MethodPut, "/data/missing", "new", map[string]string{"If-Match": etag}); got.Code != http.StatusPreconditionFailed {
+		t.Fatal("CAS on missing accepted", got.Code)
+	}
+	do(t, h, http.MethodDelete, "/data/lock.json", "", nil)
+	if got := do(t, h, http.MethodPut, "/data/lock.json", "new", map[string]string{"If-Match": etag}); got.Code != http.StatusPreconditionFailed {
+		t.Fatal("CAS over delete marker accepted", got.Code)
+	}
+}

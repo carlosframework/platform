@@ -59,6 +59,7 @@ type ClaimLaunchObserved struct {
 // roster identity, its local launch journal and its own view of the kernel.
 // A request only names which reservation to run.
 type ClaimLaunchRoot struct {
+	SeedController         func(context.Context, StopPeer) error
 	executionState         rootstate.Store
 	ValidateExecutable     func(host, path, digest string) error
 	Local                  hostbox.LocalAuthority
@@ -93,6 +94,15 @@ func (h *ClaimLaunchRoot) Serve(ctx context.Context, peer StopPeer, q hostbox.Ro
 	out := hostbox.RoleLaunchResponse{V: hostbox.RoleLaunchV, Protocol: hostbox.RoleLaunchProtocol}
 	switch q.Op {
 	case hostbox.RoleLaunchCapability:
+		if q.Kind == "files-seed" {
+			if h.SeedController == nil {
+				return hostbox.RoleLaunchResponse{}, hostbox.ErrUnsupported
+			}
+			if err := h.SeedController(ctx, peer); err != nil {
+				return hostbox.RoleLaunchResponse{}, err
+			}
+			return out, nil
+		}
 		if q.Kind != "" && q.Kind != hostclaim.KindServing {
 			if (q.Kind != hostclaim.KindLanding && q.Kind != hostclaim.KindRelocating) || h.Attempts[q.Kind] == nil {
 				return hostbox.RoleLaunchResponse{}, hostbox.ErrUnsupported

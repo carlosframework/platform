@@ -1163,6 +1163,7 @@ func TestMovesTextAppliedPlaceholders(t *testing.T) {
 // copy" task appends the files it touched; TestMovesScanFilesCoverTheDiff
 // fails when the list falls behind.
 var movesScanFiles = []string{
+	"internal/host/relocationflush.go",
 	"internal/host/relocationinstall.go",
 	"internal/host/rootfloor_reconstruct.go",
 	// Claim-owned pages share the alert transport; keep their drafts in the copy census.

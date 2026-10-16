@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -116,8 +117,11 @@ func TestNoProcessWitnessRefuses(t *testing.T) {
 		"a writer was admitted": {func(_ *ClaimStopCoordinator, _ *StopRequest, _ *noProcessKernelFake, cl *changingClaims) {
 			cl.obs.Claim.Holder.Admissions = []hostclaim.AdmissionRecord{{Box: "box-1", Session: 1}}
 		}, ErrClaimStopIdentity},
-		"a writer box is named": {func(_ *ClaimStopCoordinator, _ *StopRequest, _ *noProcessKernelFake, cl *changingClaims) {
-			cl.obs.Claim.Holder.WriterBox = "box-1"
+		"a legacy holder without retention": {func(_ *ClaimStopCoordinator, r *StopRequest, _ *noProcessKernelFake, cl *changingClaims) {
+			cl.obs.Claim.Holder.WriterBox = r.Box
+		}, ErrClaimStopIdentity},
+		"a foreign writer box is named": {func(_ *ClaimStopCoordinator, _ *StopRequest, _ *noProcessKernelFake, cl *changingClaims) {
+			cl.obs.Claim.Holder.WriterBox = "box-2"
 		}, ErrClaimStopIdentity},
 		"another executor": {func(_ *ClaimStopCoordinator, _ *StopRequest, _ *noProcessKernelFake, cl *changingClaims) {
 			cl.obs.Claim.Op.Exec = "box-2"
@@ -203,5 +207,39 @@ func TestFailedSessionZeroAdmissionStopsNothing(t *testing.T) {
 	o.Claim.Holder.Session = 1
 	if err := w.stopAttempt(t.Context(), &claimWakeAttempt{}, o); err != nil || stops != 1 {
 		t.Fatalf("an admitted session was not stopped: %v, stops %d", err, stops)
+	}
+}
+
+func TestNoProcessWitnessRetainsBeforePublication(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		t.Run(fmt.Sprint(reject), func(t *testing.T) {
+			c, req, _, claims := noProcessFixture(t)
+			claims.obs.Claim.Holder.WriterBox = req.Box
+			calls := 0
+			c.RetainNoProcess = func(ctx context.Context, o hostclaim.Observed, result StopResult) error {
+				calls++
+				if o.ETag != req.ExpectedClaimETag || o.Claim.Holder.Session != 0 || result.Target.FenceID != "" {
+					t.Fatal("wrong retained observation")
+				}
+				keys, err := c.Evidence.List(ctx, "control/")
+				if err != nil || len(keys) != 0 {
+					t.Fatal("published before retention")
+				}
+				if reject {
+					return hostbox.ErrChanged
+				}
+				return nil
+			}
+			_, err := c.FenceAndStop(t.Context(), req)
+			if calls != 1 || (err != nil) != reject {
+				t.Fatalf("retention %d %v", calls, err)
+			}
+			if reject {
+				keys, _ := c.Evidence.List(t.Context(), "control/")
+				if len(keys) != 0 {
+					t.Fatal("published despite failed retention")
+				}
+			}
+		})
 	}
 }

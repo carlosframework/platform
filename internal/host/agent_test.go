@@ -528,6 +528,11 @@ func restartTestRegistry(t *testing.T) *registry.Registry {
 	if err != nil {
 		t.Fatalf("open registry: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := reg.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	return reg
 }
 
