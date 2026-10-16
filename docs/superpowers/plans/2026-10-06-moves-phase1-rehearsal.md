@@ -1179,7 +1179,7 @@ copy is `docs/superpowers/plans/2026-10-06-moves-phase1-copy.md`.
 
 | what | where |
 |---|---|
-| moves into home: refused without host claims (MV-N510), and a box whose edges file names the home as its placement refused (MV-N511), both before any claim read; the home's staging from placementless edges files | `2026-10-15-moves-home-region-part2.md` (Task 5); merge commit `____`; on its branch `internal/console/apiinstancemove.go:614`, `:665-666`, `internal/console/instancesplacement.go:199` |
+| moves into home: refused without host claims (MV-N510), and a box whose edges file names the home as its placement refused (MV-N511), both before any claim read; the home's staging from placementless edges files | `2026-10-15-moves-home-region-part2.md` (Task 5); merge commit a89e35ca; at that commit `internal/console/apiinstancemove.go:614`, `:665-666`, `internal/console/instancesplacement.go:199` |
 | one placementless box: S1 and T8 count every edges file per placement, fresh or not, before the data-bucket check | `internal/host/movesreport.go:113` (`loadMoveFleet`) |
 | Ruling R2's procedure, R6 (Run 4 stays out of home, Run 1b) and R7 (a home landing on the console's box) | `2026-10-15-moves-home-region-part2.md`, "Rulings needed" |
 | a region with no staging bucket is refused | `internal/console/apiinstancemove.go:580-583`; staging from `data_bucket`, `internal/console/instancesplacement.go:366` |
@@ -1259,7 +1259,7 @@ copy is `docs/superpowers/plans/2026-10-06-moves-phase1-copy.md`.
 | what | where |
 |---|---|
 | the cut guard and T13 | branch `moves-cut-guard`, commits `083a6eaa` and `6871d2e3` |
-| the home parks fix part 2 (moves into home) | `2026-10-15-moves-home-region-part2.md`, branch `moves-home-part2-plan`; merge commit `____`; #236. Part 1 is on main as 359e8ac2 |
+| the home parks fix part 2 (moves into home) | `2026-10-15-moves-home-region-part2.md`, merged to main as a89e35ca (branch `moves-home-part2-plan`); #236. Part 1 is on main as 359e8ac2 |
 | claim Plan 12; moves Plan 5 Tasks 9b and 8, Plan 4 Tasks 9 and 10 | plans only; the landing, rollback and recovery are unarmed until then, `internal/host/movespass.go:335-340` |
 | dev's second region | platform-infrastructure#42 |
 
