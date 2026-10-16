@@ -1259,6 +1259,25 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		if c, ok := findCandidate(cands, region); ok {
 			reason = c.unavailableReason()
 		}
+		// Region HA (spec 2 §7, H27): the region is judged by the eligible
+		// set the create door's chooser will choose from, never by every
+		// sibling's own answer, and an empty set is the door's no-room
+		// refusal, alert included.
+		if x := s.placementChooser(""); x != nil {
+			switch boxes, err := x.PlaceableBoxes(ctx, s.cfg.claimPlacementRegion(region)); {
+			case errors.Is(err, hostops.ErrContract):
+				reason = "absent"
+			case err != nil:
+				log.Printf("console: api instances create %s/%s: region %s placeable boxes: %v", acct.Sqid, app, region, err)
+				jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
+				return
+			case len(boxes) == 0:
+				writeClaimResponseError(w, s.noRoom(ctx, region))
+				return
+			default:
+				reason = ""
+			}
+		}
 		// Each list names only what an explicit request for this same
 		// instance would pass (codex plan-R4 2): instanceChoices.
 		if reason != "" {
@@ -1331,6 +1350,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// provision.Record's own (DerivesPaths), asked of a probe record rather
 	// than restated here, so it cannot drift from what reconcile will mint.
 	if placed == "" && region != "" {
+		// Region HA (spec 2 §7, H27): a region with no box that has room is
+		// the no-room refusal, before this gate answers it as a 400.
+		if err := s.roomIn(ctx, region, m.Pool); err != nil {
+			writeClaimResponseError(w, err)
+			return
+		}
 		probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs, Role: probeRec.Role}
 		caps, published := placements(ctx, s.cfg.Releases)
 		// The replica placement rides the same gate as the record's own
@@ -1568,25 +1593,36 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	cancel()
 	ctx, cancel = context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	buildClaim := func(now time.Time, acquisition string) (hostops.Record, error) {
+		rec.CreatedAt = time.Time{}
+		rec.Acquisition = acquisition
+		region := s.cfg.claimPlacementRegion(rec.Region)
+		prepared, err := hostops.PrepareInstance(rec, now, region)
+		if err == nil {
+			rec.CreatedAt = now
+		}
+		return prepared, err
+	}
+	// Region HA (spec 2 §7, H27): the box is chosen before the door's first
+	// write, the environment binding below, so a create refused for want of
+	// room changes nothing. beginClaimCreate keeps this choice.
+	createContext := r.Context()
+	if s.cfg.HostClaim {
+		var chooseErr error
+		if createContext, chooseErr = s.chooseCreateFirst(createContext, host, buildClaim); chooseErr != nil {
+			writeClaimResponseError(w, chooseErr)
+			return
+		}
+	}
 	// An environment named without a store walk of its own takes the store
 	// from a seed that made it (final review F3, seedenvbind.go).
 	if !m.PrivateStorage && !s.bindEnvironmentCreate(ctx, w, rec) {
 		return
 	}
 	var claimRequest *claimCreateRequest
-	createContext := r.Context()
 	if s.cfg.HostClaim {
 		var createErr error
-		claimRequest, createErr = s.beginClaimCreate(r.Context(), acct, app, host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
-			rec.CreatedAt = time.Time{}
-			rec.Acquisition = acquisition
-			region := s.cfg.claimPlacementRegion(rec.Region)
-			prepared, err := hostops.PrepareInstance(rec, now, region)
-			if err == nil {
-				rec.CreatedAt = now
-			}
-			return prepared, err
-		})
+		claimRequest, createErr = s.beginClaimCreate(createContext, acct, app, host, principal, buildClaim)
 		if createErr != nil {
 			writeClaimResponseError(w, createErr)
 			return

@@ -21,11 +21,15 @@ import (
 // region HA executor.
 const Capability = "region-ha-1"
 
-// Headroom is what a box reports it has free.
+// Headroom is what a box reports it has free, and (region HA spec 2 §7)
+// the totals the free figures are fractions of. A total of 0 is a writer
+// that predates it, or a reading that failed.
 type Headroom struct {
-	MemFreeMiB  int64 `json:"mem_free_mib"`
-	DiskFreeMiB int64 `json:"disk_free_mib"`
-	Awake       int   `json:"awake"`
+	MemFreeMiB   int64 `json:"mem_free_mib"`
+	DiskFreeMiB  int64 `json:"disk_free_mib"`
+	MemTotalMiB  int64 `json:"mem_total_mib"`
+	DiskTotalMiB int64 `json:"disk_total_mib"`
+	Awake        int   `json:"awake"`
 }
 
 // Box is one box's edges file (control/edges/<box>.json, written by
@@ -48,6 +52,9 @@ type Box struct {
 	Capabilities          []string  `json:"capabilities"`
 	Draining              bool      `json:"draining"`
 	Headroom              *Headroom `json:"headroom"`
+	// Generation is when the box last wrote the file (RFC 3339). Spec 2's
+	// policy trusts headroom only from a recent file (Placeable).
+	Generation string `json:"generation"`
 	// Fresh is the caller's verdict that the box's own status snapshot is
 	// still fresh. An edges file outlives its box, so the file alone is
 	// not liveness.
@@ -76,10 +83,13 @@ type RosterBox struct {
 // Candidate is one box that may be named as a host's executor (region HA
 // spec 1 §2, "eligible box").
 type Candidate struct {
-	BoxID                   string
-	Region                  string
-	MemFreeMiB, DiskFreeMiB int64
-	Awake                   int
+	BoxID                     string
+	Region                    string
+	MemFreeMiB, DiskFreeMiB   int64
+	MemTotalMiB, DiskTotalMiB int64
+	Awake                     int
+	// Generation is the box's edges file's (Box.Generation).
+	Generation string
 }
 
 // Load is what claims already place on a box.
@@ -132,9 +142,10 @@ func Eligible(snap Snapshot, roster map[string]RosterBox, placement, awsRegion, 
 		case !slices.Contains(f.Capabilities, Capability):
 		case f.Draining, lost[f.BoxID]:
 		default:
-			c := Candidate{BoxID: f.BoxID, Region: rb.Cloud.Region}
+			c := Candidate{BoxID: f.BoxID, Region: rb.Cloud.Region, Generation: f.Generation}
 			if f.Headroom != nil {
 				c.MemFreeMiB, c.DiskFreeMiB, c.Awake = f.Headroom.MemFreeMiB, f.Headroom.DiskFreeMiB, f.Headroom.Awake
+				c.MemTotalMiB, c.DiskTotalMiB = f.Headroom.MemTotalMiB, f.Headroom.DiskTotalMiB
 			}
 			out = append(out, c)
 		}

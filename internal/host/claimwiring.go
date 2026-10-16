@@ -10,6 +10,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/schedule"
 )
@@ -94,6 +95,12 @@ func (w *ClaimWiring) startRegional(ctx context.Context, serial <-chan struct{},
 	w.cancel = cancel
 	w.joined = make(chan struct{})
 	go func() { defer close(w.joined); w.Providers.Regional.Loop(workerCtx, serial, report) }()
+	// The claim agent is running: it refused to start without its
+	// host-actor enrollment and a matching roster row, so this box is
+	// hosting (region HA spec 2 §5, §6). Plan 2b's mode selection owns
+	// this flag from then on: joining mode leaves it false, and only an
+	// active roster entry with an armed guard sets it.
+	lbhealth.Default.SetHosting(true)
 	return nil
 }
 func (w *ClaimWiring) close(ctx context.Context) error {

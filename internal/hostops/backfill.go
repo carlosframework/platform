@@ -107,9 +107,15 @@ type ProductionAuthority struct {
 // before the create CAS, when a chooser is configured; otherwise no
 // selection, and the create is today's. The chooser chooses within claim
 // Plan 5's scope: this authority's namespace and the record's pool.
+//
+// A door that already chose for this host (WithChosenExecutor) is held to
+// that choice, so the create names the box the door checked (H27).
 func (a ProductionAuthority) SelectExecutor(ctx context.Context, obs hostclaim.Observed, r Record) (hostclaim.ExecutorSelection, bool, error) {
 	if a.Executors == nil {
 		return hostclaim.ExecutorSelection{}, false, nil
+	}
+	if sel, ok := ChosenExecutor(ctx, r.Holder.Host); ok {
+		return sel, true, nil
 	}
 	var shape struct {
 		Pool string `json:"pool"`

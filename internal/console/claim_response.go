@@ -15,6 +15,11 @@ const claimResponseUnavailable = "This operation is temporarily unavailable. Try
 
 func claimResponseRefusal(err error) *doorRefusal {
 	log.Printf("console: claim request refused: %v", err)
+	// No box has room (region HA spec 2 §7, H27): every create door's 503.
+	var full *noCapacityError
+	if errors.As(err, &full) {
+		return &doorRefusal{http.StatusServiceUnavailable, noCapacityRefusal(full.Region)}
+	}
 	if errors.Is(err, hostops.ErrPending) || errors.Is(err, hostclaim.ErrConflict) || errors.Is(err, hostclaim.ErrWrongState) || errors.Is(err, release.ErrCASConflict) {
 		return &doorRefusal{http.StatusConflict, claimRetireBusyMsg}
 	}
@@ -24,6 +29,7 @@ func claimResponseRefusal(err error) *doorRefusal {
 func writeClaimResponseError(w http.ResponseWriter, err error) {
 	ref := claimResponseRefusal(err)
 	w.Header().Set("Retry-After", "2")
+	setNoCapacityRetryAfter(w, ref)
 	jsonError(w, ref.Status, ref.Msg)
 }
 

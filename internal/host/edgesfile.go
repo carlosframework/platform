@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -151,6 +152,11 @@ type edgeHeadroom struct {
 	MemFreeMiB  int64 `json:"mem_free_mib"`
 	DiskFreeMiB int64 `json:"disk_free_mib"`
 	Awake       int   `json:"awake"`
+	// MemTotalMiB and DiskTotalMiB are what the free figures are shares
+	// of (region HA spec 2 §7). Additive and omitted when 0, a reading
+	// that failed: a reader takes absent and 0 alike, as unknown.
+	MemTotalMiB  int64 `json:"mem_total_mib,omitempty"`
+	DiskTotalMiB int64 `json:"disk_total_mib,omitempty"`
 }
 
 const capRegionHA1 = "region-ha-1"
@@ -200,6 +206,13 @@ type edgesFile struct {
 	Box    string `json:"box"`
 	EIP    string `json:"eip"`
 	Region string `json:"region,omitempty"`
+	// PrivateIP is the address an edge in this box's region dials (region
+	// HA spec 2 §6), and PrivateCIDR the region network that holds it,
+	// both validated by edgesfile.PrivateAddress before they are written.
+	// Routing data only. Additive and omitempty: a reader that does not know
+	// them, or finds them absent, dials EIP, as before.
+	PrivateIP   string `json:"private_ip,omitempty"`
+	PrivateCIDR string `json:"private_cidr,omitempty"`
 	// Placement is this box's CARLOS placement code — CARLOS_REGION verbatim
 	// ("ie", "uk"), the OTHER region vocabulary (see Region above, issue
 	// #329). Additive and omitempty like Region: a pre-placement body parses
@@ -367,6 +380,10 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool) error {
 	return edgesFileWriteClaims(ctx, s, reg, ident, eip, last, refresh, nil)
 }
+
+// errBoxAddressesUnknown fails an edges file pass whose address source could
+// not tell what this box holds (region HA on). Nothing has been written.
+var errBoxAddressesUnknown = errors.New("edges file: the box's addresses could not be read")
 
 // edgesFileWriteClaims is edgesFileWrite with the claim reader region HA
 // adds (edgesclaims.go). claims is nil unless CARLOS_REGION_HA is on, and
@@ -586,7 +603,22 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app, Stamp: stamp}
 	}
 
-	if eip == "" && *last != nil {
+	var private BoxAddresses
+	if claims != nil && claims.addrs != nil {
+		// Region HA spec 2 §6 (A1-12): publish only what the box's address
+		// source reports now. An authoritative blank publishes no address,
+		// never the last one: that may be the region's EIP, which the load
+		// balancer has since taken. An unknown read (a metadata hiccup)
+		// writes nothing: the previous file stands and the loop retries,
+		// so one failed request does not hide a healthy box from its
+		// readers.
+		read, ok := claims.addrs.BoxAddresses()
+		if !ok {
+			return errBoxAddressesUnknown
+		}
+		private = read
+		eip = private.Public
+	} else if eip == "" && *last != nil {
 		var prior edgesFile
 		if err := json.Unmarshal(*last, &prior); err == nil {
 			eip = prior.EIP
@@ -595,6 +627,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 
 	f := ident
 	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
+	f.PrivateIP, f.PrivateCIDR = private.Private, private.PrivateCIDR
 	gateCopy := f
 	gateCopy.Headroom = nil // a changing reading is not, by itself, a reason to write
 	gate, err := json.Marshal(gateCopy)

@@ -1715,7 +1715,7 @@ func TestHomeMapReportsTwoBoxesAtTheSameStamp(t *testing.T) {
 		"control/edges/betty.json": file("betty", "2.2.2.2", map[string]edgesHostView{
 			"tied.test": {Role: "home", Stamp: 7}, "fine.test": {Role: "home", Stamp: 9}, "plain.test": {Role: "home"}}),
 	}
-	hosts, tied := foldHomes(files, "carol")
+	hosts, tied := foldHomes(files, "carol", false)
 	if len(tied) != 1 || tied[0] != "tied.test" {
 		t.Fatalf("tied = %v, want [tied.test]: unstamped duplicates are normal (static sites run on every box) and are not reported", tied)
 	}
@@ -1735,7 +1735,7 @@ func TestHomeMapReportsATieBelowTheWinner(t *testing.T) {
 		"control/edges/betty.json": file("betty", "2.2.2.2", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 7}}),
 		"control/edges/carol.json": file("carol", "3.3.3.3", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 7}}),
 	}
-	hosts, tied := foldHomes(files, "dave")
+	hosts, tied := foldHomes(files, "dave", false)
 	if len(tied) != 1 || tied[0] != "h.test" {
 		t.Fatalf("tied = %v, want [h.test]", tied)
 	}
@@ -1751,7 +1751,7 @@ func TestHomeMapReportsATieWithThisBoxItself(t *testing.T) {
 		"control/edges/annie.json": file("annie", "1.1.1.1", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 7}}),
 		"control/edges/betty.json": file("betty", "2.2.2.2", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 7}}),
 	}
-	hosts, tied := foldHomes(files, "annie")
+	hosts, tied := foldHomes(files, "annie", false)
 	if len(tied) != 1 || tied[0] != "h.test" {
 		t.Fatalf("tied = %v, want [h.test]", tied)
 	}

@@ -49,7 +49,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "help", "-h", "--help":
+	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "box", "group", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -90,6 +90,10 @@ func runSystem(args []string) {
 		runSystemSeedsFloorVerb(rest)
 	case "legacy-routes":
 		runSystemLegacyRoutesVerb(rest)
+	case "box":
+		runSystemBoxVerb(rest)
+	case "group":
+		runSystemGroupVerb(rest)
 	case "help", "-h", "--help":
 		systemUsage()
 	default:
@@ -124,6 +128,8 @@ func systemUsage() {
        carlos system geoip <publish|status|off> [flags]
        carlos system seeds-floor publish --min-release <release>
        carlos system legacy-routes assign --name <name> --to <account>/<app>
+       carlos system box role <box> <default|legacy|platform>
+       carlos system group role <region> <default|legacy>
 
 The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
 
@@ -140,6 +146,12 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
             the first release whose boxes can place a seed, such as v0.27.0
   legacy-routes assign --name <name> --to <account>/<app>
             `+systemLegacyRoutesVerb+`
+  box role <box> <default|legacy|platform>
+            whether new instances may be placed on a box. A legacy or
+            platform box keeps the instances it has and takes no new ones
+  group role <region> <default|legacy>
+            the same for every box a region's group has enrolled, and for
+            every box it enrolls later
 
 Deployment-wide settings (CARLOS_STORE_OPERATORS):
 

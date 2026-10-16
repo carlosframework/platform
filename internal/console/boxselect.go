@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 
 	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/moves"
 )
 
@@ -115,6 +117,11 @@ func (s *Server) selectMoveBoxes(ctx context.Context, host, to, from, app string
 	fp := s.expectedSecretsFP()
 	for _, code := range []string{to, from} {
 		cands := eligibleBoxes(snap, roster, code, aws[code], home, fp, nil)
+		if code == to {
+			if err := s.moveRoomCheck(ctx, to, cands); err != nil {
+				return moveSelection{}, err
+			}
+		}
 		if len(cands) > 1 {
 			sel.Many, sel.ManyRegion = true, s.homeRegionOut(code)
 			return sel, nil
@@ -163,4 +170,48 @@ func (s *Server) verifiedRoster(ctx context.Context, snap edgesSnapshot, aws map
 		out[f.BoxID] = rosterBox{Placement: f.Placement, Cloud: ev.Cloud}
 	}
 	return out, nil
+}
+
+// roomCheckError is a placement read moveRoomCheck could not complete (an
+// incomplete snapshot, or an error reading it). It is not a refusal for
+// want of room: the move door answers it as temporarily unavailable
+// (writeClaimResponseError), never as the protocol floor's 503. It wraps
+// the read's error, so hostops.ErrEvidenceIncomplete is still found.
+type roomCheckError struct{ err error }
+
+func (e *roomCheckError) Error() string { return "move room check: " + e.err.Error() }
+func (e *roomCheckError) Unwrap() error { return e.err }
+
+// moveRoomCheck is a move's destination under region HA (spec 2 §7,
+// H27): the destination is a door that chooses a box, so when it has
+// candidates and none of them is a box the create door's chooser would
+// place on (roles, headroom, fresh edges files), the move is the no-room
+// refusal. It only refuses (census ruling region-ha-2a rev 2): the
+// candidates, and so the destination main's selection picks, are never
+// narrowed or changed. It answers nil, and main's own checks answer, when
+// region HA is off or there is no claim runtime (no roster is read), when
+// the destination has no candidates (main's "no box publishes an edges
+// file yet"), and when the roster does not place the region
+// (hostops.ErrContract), matching roomIn: it refuses only where placement
+// is known to have no room. The source is never checked, so an instance on
+// an excluded box can still move out (A10-3). A read that could not be
+// completed is a *roomCheckError, never no room.
+func (s *Server) moveRoomCheck(ctx context.Context, to string, cands []boxCandidate) error {
+	x := s.placementChooser("")
+	if x == nil || len(cands) == 0 {
+		return nil
+	}
+	boxes, err := x.PlaceableBoxes(ctx, s.cfg.claimPlacementRegion(to))
+	switch {
+	case errors.Is(err, hostops.ErrContract):
+		return nil
+	case err != nil:
+		return &roomCheckError{err}
+	}
+	for _, c := range cands {
+		if slices.Contains(boxes, c.BoxID) {
+			return nil
+		}
+	}
+	return s.noRoom(ctx, to)
 }

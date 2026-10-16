@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -13,13 +14,16 @@ import (
 
 // scopedChooser plugs create's chooser into the fixture's worker, scoped
 // to namespace, with every fixture box fresh and eligible on its edges
-// file and spa the most loaded.
+// file, equally roomy under spec 2's policy (§7), and spa the most loaded.
 func scopedChooser(f *fixture, namespace string) RegionChooser {
 	yes := true
 	snap := boxchoice.Snapshot{Complete: true}
+	generation := f.w.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
 	for _, ref := range []string{"src", "dst", "spa", "sp2"} {
 		snap.Boxes = append(snap.Boxes, boxchoice.Box{BoxID: ref, EIP: "203.0.113.1", Region: "eu-west-1", Placement: "ie", Fresh: true,
-			HibernationConfigured: &yes, ServesSharedPool: &yes, AcceptsInbound: &yes, SecretsKeyFP: "fp", Capabilities: []string{boxchoice.Capability}})
+			HibernationConfigured: &yes, ServesSharedPool: &yes, AcceptsInbound: &yes, SecretsKeyFP: "fp", Capabilities: []string{boxchoice.Capability},
+			Headroom:   &boxchoice.Headroom{MemFreeMiB: 4000, MemTotalMiB: 8000, DiskFreeMiB: 50000, DiskTotalMiB: 100000},
+			Generation: generation})
 	}
 	loads := map[string]boxchoice.Load{"spa": {Hosts: 9, Apps: map[string]int{"bab/jam": 3}}}
 	return RegionChooser{Records: f.s, Namespace: namespace, Region: "ie",

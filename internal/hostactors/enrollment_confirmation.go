@@ -18,6 +18,9 @@ type Region struct {
 	AWSRegion  string   `json:"aws_region"`
 	GroupName  string   `json:"group_name"`
 	GroupARN   string   `json:"group_arn"`
+	// Role is the role every box automatic enrollment admits from the
+	// group takes (roles.go): "" (default) or legacy.
+	Role string `json:"role,omitempty"`
 }
 type TerminatedEnrollment struct {
 	PassID     string    `json:"pass_id"`

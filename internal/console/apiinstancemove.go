@@ -654,6 +654,14 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	// Region HA (spec 2 §7, H27): a destination with no box that has room
+	// is the no-room refusal, before the placement checks below answer it
+	// as a 400. It only refuses: nothing is chosen. An incomplete read is
+	// the temporarily unavailable 503, never no room.
+	if err := s.roomIn(ctx, to, ""); err != nil {
+		writeClaimResponseError(w, err)
+		return
+	}
 	caps, homeNamed, published := movePlacements(ctx, s.cfg.Releases, s.moveHomeName())
 	// Review Focus 5: a box that sets CARLOS_REGION to the home's name is
 	// home to the console but not to itself, so it cannot take a move into
@@ -676,6 +684,17 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	}
 	from := s.homeRegionOut(rec.Region)
 	sel, err := s.selectMoveBoxes(ctx, host, to, rec.Region, acct.Sqid+"/"+app)
+	// No box in the destination has room (region HA spec 2 §7, H27), or the
+	// read that would tell could not be completed: the claim doors' answers,
+	// not the protocol floor's below.
+	var (
+		full  *noCapacityError
+		check *roomCheckError
+	)
+	if errors.As(err, &full) || errors.As(err, &check) {
+		writeClaimResponseError(w, err)
+		return
+	}
 	if errors.Is(err, errEdgesIncomplete) {
 		jsonError(w, http.StatusConflict, "the fleet's edges files could not all be read. try again")
 		return

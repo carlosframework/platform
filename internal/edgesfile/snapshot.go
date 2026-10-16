@@ -58,11 +58,18 @@ type PlacementView struct {
 	Capabilities []string `json:"capabilities"`
 	Draining     bool     `json:"draining"`
 	Headroom     *struct {
-		MemFreeMiB  int64 `json:"mem_free_mib"`
-		DiskFreeMiB int64 `json:"disk_free_mib"`
-		Awake       int   `json:"awake"`
+		MemFreeMiB   int64 `json:"mem_free_mib"`
+		DiskFreeMiB  int64 `json:"disk_free_mib"`
+		MemTotalMiB  int64 `json:"mem_total_mib"`
+		DiskTotalMiB int64 `json:"disk_total_mib"`
+		Awake        int   `json:"awake"`
 	} `json:"headroom"`
 	Hosts map[string]json.RawMessage `json:"hosts"`
+
+	// Generation is when the box last wrote the file (RFC 3339), which
+	// region HA spec 2's placement policy reads as headroom's age.
+	Generation string `json:"generation"`
+
 	// The moves protocol (moves spec §11), read only by the Phase 1 move
 	// door's floor check (selectMoveBoxes); Task 13 adds the writer's side.
 	// MovesProtocol is the protocol the box speaks (absent: 0).
@@ -246,10 +253,11 @@ func (s Snapshot) BoxChoice() boxchoice.Snapshot {
 			Box: f.Box, BoxID: f.BoxID, EIP: f.EIP, Region: f.Region, Placement: f.Placement,
 			HibernationConfigured: f.HibernationConfigured, ServesSharedPool: f.ServesSharedPool,
 			AcceptsInbound: f.AcceptsInbound, SecretsKeyFP: f.SecretsKeyFP, Capabilities: f.Capabilities,
-			Draining: f.Draining, Fresh: f.Fresh,
+			Draining: f.Draining, Generation: f.Generation, Fresh: f.Fresh,
 		}
 		if f.Headroom != nil {
-			b.Headroom = &boxchoice.Headroom{MemFreeMiB: f.Headroom.MemFreeMiB, DiskFreeMiB: f.Headroom.DiskFreeMiB, Awake: f.Headroom.Awake}
+			b.Headroom = &boxchoice.Headroom{MemFreeMiB: f.Headroom.MemFreeMiB, DiskFreeMiB: f.Headroom.DiskFreeMiB,
+				MemTotalMiB: f.Headroom.MemTotalMiB, DiskTotalMiB: f.Headroom.DiskTotalMiB, Awake: f.Headroom.Awake}
 		}
 		out.Boxes = append(out.Boxes, b)
 	}

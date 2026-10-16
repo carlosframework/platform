@@ -56,6 +56,7 @@ import (
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
+	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -131,6 +132,14 @@ type Edge struct {
 	// environment; see steeringprobe.go for why it is a serving concern at
 	// all.
 	steeringHost string
+	// lbHealth is the load balancer health state (region HA spec 2 §6):
+	// lbhealth.Default with CARLOS_REGION_HA on, nil and inert with it
+	// off. Set once in New.
+	lbHealth *lbhealth.State
+	// probing is set while a serving-path probe (servingPathLive) is
+	// waiting on a lock, so a wedged lock costs one goroutine, not one a
+	// tick.
+	probing atomic.Bool
 	// appsDomain is the platform apps domain (PLATFORM_APPS_DOMAIN,
 	// normalized), read once in New; cookieLogged is the set of route hosts
 	// whose cookie rewrite has been logged. Both serve cookiescope.go. ""
@@ -368,7 +377,8 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv()}
+	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
+		lbHealth: lbHealthFromEnv(os.Getenv, act)}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
 	// Generations (zero-downtime spec §7.2), before the startup Reload so
@@ -2226,6 +2236,12 @@ func (e *Edge) httpFallbackHandler() http.Handler {
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
+		// The load balancer's health check (region HA spec 2 §6, lbhealth.go):
+		// any host, so it comes before every host-based branch. Inert with
+		// region HA off.
+		if e.lbHealthAnswer(w, r) {
+			return
+		}
 		// The steering hostname answers here too (ServeHTTP's own first
 		// branch, and the same reasoning): the health check is HTTPS today,
 		// but a :80 probe — or an operator's curl — must not be handed this
@@ -2305,6 +2321,12 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 			continue
 		}
 		errs = 0
+		// The edge's own loop is alive, its routing table readable, and the
+		// :443 path's shared lock free (region HA spec 2 §6, servingPathLive).
+		// A wedged poll or a wedged request path stops beating.
+		if e.lbHealth != nil && e.servingPathLive() {
+			e.lbHealth.EdgeBeat(time.Now())
+		}
 		if fp == last {
 			continue
 		}

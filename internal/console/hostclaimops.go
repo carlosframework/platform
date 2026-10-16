@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -42,6 +43,14 @@ func (s *Server) StartClaimRecoveryPass(ctx context.Context) {
 	if s.cfg.HostClaimOps == nil {
 		log.Printf("console: claim recovery: %v", hostops.ErrContract)
 		return
+	}
+	// The eligible-capacity metric (region HA spec 2 §4, regioncapacity.go)
+	// runs beside claim recovery, on a host-claim console with region HA
+	// on and a metrics adapter armed.
+	if s.cfg.RegionHA {
+		if pub := capacityPublisherFromEnv(ctx, os.Getenv); pub != nil {
+			go s.runCapacityPass(ctx, pub)
+		}
 	}
 	t := time.NewTicker(claimRecoveryInterval)
 	defer t.Stop()

@@ -1239,6 +1239,10 @@ type Service struct {
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
+	// lastSweep is when the sweeper last finished a sweep, in unix
+	// nanoseconds (0: never): the hosting loop's own beat, which the load
+	// balancer's health answer reads (region HA spec 2 §6, LastSweep).
+	lastSweep atomic.Int64
 
 	// gens is the generations switch (SetGenerations) as read at New. Off:
 	// every spawn binds the canonical socket and no retire hook fires.
@@ -4441,9 +4445,25 @@ func (a *Service) Start() {
 				return
 			case <-t.C:
 				a.sweepOnce()
+				a.lastSweep.Store(time.Now().UnixNano())
 			}
 		}
 	}()
+}
+
+// LastSweep is when the sweeper last finished a sweep, or the zero time
+// before its first. The sweep runs at least every 30 seconds, so a box
+// whose last sweep is older than a minute has a hosting loop that is stuck
+// (region HA spec 2 §6). A nil service has never swept.
+func (a *Service) LastSweep() time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	n := a.lastSweep.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
 }
 
 // markCleanParkLocked records that a clean-exit park is stopping e's current

@@ -39,6 +39,14 @@ type Box struct {
 	State              string            `json:"state"`
 	QuarantineRevision uint64            `json:"quarantine_revision"`
 	LossIDs            []string          `json:"loss_ids"`
+	// Group is the Auto Scaling group automatic enrollment admitted the box
+	// from (the region's GroupName then); "" for a box an operator
+	// enrolled. It never changes.
+	Group string `json:"group,omitempty"`
+	// Role is the box's placement role (roles.go): "" (default), legacy or
+	// platform. It is the one field besides the state fields a roster
+	// write may change on an enrolled box.
+	Role string `json:"role,omitempty"`
 }
 type Console struct {
 	EnrolledAt       time.Time       `json:"enrolled_at,omitzero"`
@@ -114,11 +122,19 @@ func (r Roster) Validate(bucket string) error {
 		if b.State != "active" && b.State != "quarantined" && b.State != "retired" {
 			return ErrRoster
 		}
+		if !validBoxRole(b.Role) {
+			return ErrRoster
+		}
 		if b.State == "quarantined" && (b.QuarantineRevision == 0 || len(b.LossIDs) == 0) {
 			return ErrRoster
 		}
 		ids[b.Enrollment] = true
 		clouds[b.Cloud] = true
+	}
+	for _, g := range r.Regions {
+		if !validGroupRole(g.Role) || (g.Role != RoleDefault && g.GroupName == "") {
+			return ErrRoster
+		}
 	}
 	for id, c := range r.Consoles {
 		if !segment(id) || !token.MatchString(c.Enrollment) || ids[c.Enrollment] || c.InstanceID != id || c.DeploymentBucket != bucket || len(c.Namespaces) == 0 {
@@ -246,6 +262,8 @@ func (d Directory) Replace(ctx context.Context, sg release.Signer, before Observ
 		z.QuarantineRevision = 0
 		a.LossIDs = nil
 		z.LossIDs = nil
+		a.Role = ""
+		z.Role = ""
 		if !reflect.DeepEqual(a, z) || b.QuarantineRevision < old.QuarantineRevision {
 			return Observed{}, ErrRoster
 		}

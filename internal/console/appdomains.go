@@ -153,5 +153,6 @@ func (s *Server) renderDoorRefusal(w http.ResponseWriter, r *http.Request, ref *
 		http.NotFound(w, r)
 		return
 	}
+	setNoCapacityRetryAfter(w, ref)
 	s.renderMessage(w, r, ref.Status, "Refused", ref.Msg)
 }

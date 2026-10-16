@@ -837,6 +837,10 @@ type Config struct {
 type Server struct {
 	claimLossPageMu   sync.Mutex
 	claimLossPageDone chan struct{}
+
+	// noCapacity limits the no-capacity alert to once per region an hour
+	// in this process (region HA spec 2 §7, H27, nocapacity.go).
+	noCapacity noCapacityAlerts
 	// Enabled claim runtime (ConfigureClaimRuntime). Unset flag-off.
 	claimRuntimeConfigured bool
 	claimOwner             hostops.RegistrationOwner

@@ -50,6 +50,11 @@ func serving(exec string, stamp uint64) *hostclaim.Claim {
 
 func publishWithClaims(t *testing.T, reg *registry.Registry, claims *edgesClaims) map[string]edgeHost {
 	t.Helper()
+	// These tests are about the hosts; the box's addresses come from a
+	// fixed source, never from IMDS. nil claims is region HA off.
+	if claims != nil {
+		claims.addrs = staticAddresses{Public: "1.2.3.4"}
+	}
 	st := release.NewDirStore(t.TempDir())
 	var last []byte
 	if err := edgesFileWriteClaims(context.Background(), st, reg, edgesFile{Box: "annie", BoxID: "annie"}, "1.2.3.4", &last, false, claims); err != nil {

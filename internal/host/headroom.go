@@ -14,7 +14,23 @@ func headroomFor(caps []string, dataDir string, reg *registry.Registry) *edgeHea
 	if len(caps) == 0 {
 		return nil
 	}
-	return readHeadroom(dataDir, awakeCount(reg))
+	h := readHeadroom(dataDir, awakeCount(reg))
+	h.MemTotalMiB, h.DiskTotalMiB = capacityMiB(readMemBytes, func() (uint64, uint64, error) { return diskBytes(dataDir) })
+	return h
+}
+
+// capacityMiB is the box's total memory and its data volume's size, in
+// MiB: the totals region HA spec 2's placement policy judges the free
+// figures against (§7). A reading that fails is 0, which the policy reads
+// as a box it cannot judge, and so does not place on.
+func capacityMiB(mem func() (total, avail *int64), disk func() (total, avail uint64, err error)) (memMiB, diskMiB int64) {
+	if total, _ := mem(); total != nil && *total > 0 {
+		memMiB = *total / (1 << 20)
+	}
+	if total, _, err := disk(); err == nil {
+		diskMiB = int64(total / (1 << 20))
+	}
+	return memMiB, diskMiB
 }
 
 // parseMemAvailableMiB returns the MemAvailable line in MiB, or 0.

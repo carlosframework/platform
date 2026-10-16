@@ -1,0 +1,2 @@
+route POST /api/cli/system/boxes/{box}/role
+route POST /api/cli/system/groups/{region}/role

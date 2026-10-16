@@ -80,10 +80,13 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -132,6 +135,41 @@ type edgesFileView struct {
 	Box   string                   `json:"box"`
 	EIP   string                   `json:"eip"`
 	Hosts map[string]edgesHostView `json:"hosts"`
+	// PrivateIP, PrivateCIDR, Region and Placement choose the dial address
+	// (region HA spec 2 §6, dialAddress). All are absent from a writer that
+	// predates them, and the dial is then EIP, as before.
+	PrivateIP   string `json:"private_ip"`
+	PrivateCIDR string `json:"private_cidr"`
+	Region      string `json:"region"`
+	Placement   string `json:"placement"`
+}
+
+// dialAddress is where this edge dials f's box (region HA spec 2 §6). With
+// privateDial (this edge's own region HA switch) on, a box that publishes
+// the same AWS region and placement as this one is dialled at its private
+// address, so the dial stays inside the region's network, but only when
+// that address passes edgesfile.PrivateAddress against the network this
+// box's own file publishes (census ruling region-ha-2a). The home's
+// placement code is "", so two home boxes share a placement as two boxes
+// of one named region do; a home box and a named one never do (Astra 2a
+// final review, P2). Every other box, and every box with privateDial off,
+// is dialled at its public address, as before. self is this box's own
+// file, which selfKnown says was found. "" is nothing to dial.
+func dialAddress(f, self edgesFileView, selfKnown, privateDial bool) string {
+	if privateDial && selfKnown && f.Region != "" &&
+		f.Region == self.Region && f.Placement == self.Placement {
+		if addr, _ := edgesfile.PrivateAddress(f.PrivateIP, []string{self.PrivateCIDR}); addr != "" {
+			return addr
+		}
+	}
+	return f.EIP
+}
+
+// regionHAFromEnv is CARLOS_REGION_HA as strconv.ParseBool reads it, the
+// reading every region HA switch makes.
+func regionHAFromEnv(getenv func(string) string) bool {
+	on, err := strconv.ParseBool(strings.TrimSpace(getenv("CARLOS_REGION_HA")))
+	return err == nil && on
 }
 
 // edgesHostView is the per-host object. An object rather than a bare string is
@@ -161,6 +199,8 @@ type edgesHostView struct {
 
 // homeEntry is one folded answer: where to dial, and which box that is.
 type homeEntry struct {
+	// eip is the address to dial: dialAddress's answer, the home box's
+	// private address within its region and its EIP from anywhere else.
 	eip string
 	box string
 	// platform carries the publisher's class mark through the fold.
@@ -238,6 +278,15 @@ type homeMap struct {
 	keyMu      sync.RWMutex
 	keyCurrent []byte
 	keyNext    []byte
+
+	// privateDial is this edge's region HA switch: only with it on does
+	// the fold dial a same-region box's private address (dialAddress).
+	privateDial bool
+
+	// health is the load balancer health state (region HA spec 2 §6),
+	// nil without region HA: Refresh latches the first loaded map and key
+	// and stamps every attempt it completes.
+	health *lbhealth.State
 }
 
 func newHomeMap(s release.Store, self string) *homeMap {
@@ -253,17 +302,33 @@ func (e *Edge) newHomeMap() *homeMap {
 	if e.staticStore == nil {
 		return nil
 	}
-	return newHomeMap(e.staticStore, e.box)
+	m := newHomeMap(e.staticStore, e.box)
+	m.privateDial = regionHAFromEnv(os.Getenv)
+	m.health = e.lbHealth
+	return m
 }
 
 // Refresh rebuilds the host fold and re-reads the mesh keys. The two halves
 // fail INDEPENDENTLY — a bucket that answered the edges list but not the key
 // object should still land the fold — so both run and their errors join.
 // Whatever fails leaves its own last-good in place; the caller logs.
+//
+// For the load balancer's health answer (region HA spec 2 §6) each half
+// latches its first success, and every call that returns stamps an
+// attempt, failed or not: a bucket outage after arming leaves the box
+// healthy, and only a refresh stuck inside one attempt goes stale.
 func (m *homeMap) Refresh(ctx context.Context) error {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	return errors.Join(m.refreshHosts(ctx), m.refreshKeys(ctx))
+	hostsErr, keysErr := m.refreshHosts(ctx), m.refreshKeys(ctx)
+	if hostsErr == nil {
+		m.health.MapLoaded()
+	}
+	if current, _ := m.meshKeys(); keysErr == nil && len(current) > 0 {
+		m.health.KeyLoaded()
+	}
+	m.health.RefreshAttempted(time.Now())
+	return errors.Join(hostsErr, keysErr)
 }
 
 // refreshHosts rebuilds the whole map from one list plus a get per key — no
@@ -330,7 +395,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	if failed > 0 {
 		m.logPartialPoll(failed, tried, lastErr)
 	}
-	hosts, tied := foldHomes(next, m.self)
+	hosts, tied := foldHomes(next, m.self, m.privateDial)
 	if len(tied) > 0 {
 		// One claim revision names one executor, so two boxes publishing
 		// one host at the same stamp is a fault upstream. The fold stays
@@ -532,9 +597,11 @@ func (m *homeMap) logPartialPoll(failed, tried int, err error) {
 //     target would have the edge dial itself. Excluded by the file's own box
 //     field rather than by its object name, because the field is what the
 //     publisher stamps and what self is derived to match.
-//   - NO EIP. Task 1 publishes a box with no discoverable public IP as
-//     eip:"" so the DR runbook still gets its hosts list. There is nothing to
-//     dial, so it is not a target.
+//   - NO DIAL ADDRESS. Task 1 publishes a box with no discoverable public IP
+//     as eip:"" so the DR runbook still gets its hosts list. There is
+//     nothing to dial, so it is not a target. The address is dialAddress's:
+//     a box in this box's own region is dialled at its private address when
+//     it publishes one (region HA spec 2 §6), every other at its EIP.
 //   - A ROLE THIS BUILD DOES NOT KNOW. Only "home" routes. The role field
 //     exists so read-local roles can be added later; a reader that treated
 //     every role as a home would send traffic to a box that had declared it
@@ -546,28 +613,36 @@ func (m *homeMap) logPartialPoll(failed, tried int, err error) {
 // split-and-wrong: the whole fleet aiming at one box is a condition that heals
 // on the next publish, where half the fleet aiming at each is a condition that
 // looks fine from any single box.
-func foldHomes(files map[string]edgesFileView, self string) (map[string]homeEntry, []string) {
+func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (map[string]homeEntry, []string) {
 	keys := make([]string, 0, len(files))
 	for k := range files {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	var own edgesFileView
+	ownKnown := false
+	for _, k := range keys {
+		if f := files[k]; self != "" && f.Box == self {
+			own, ownKnown = f, true
+		}
+	}
 	hosts := make(map[string]homeEntry)
 	for _, k := range keys {
 		f := files[k]
 		if f.Box == "" || f.Box == self {
 			continue
 		}
+		addr := dialAddress(f, own, ownKnown, privateDial)
 		for host, h := range f.Hosts {
 			if host == "" {
 				continue
 			}
 			switch h.Role {
 			case edgeRoleHome:
-				// A dial target needs an address. A file with no EIP (a box
+				// A dial target needs an address. A file with none (a box
 				// with no discoverable public IP) still carries its cert
 				// halves below; its dial halves are simply not dialable.
-				if f.EIP == "" {
+				if addr == "" {
 					if !h.Wildcard || !strings.HasPrefix(host, "*.") {
 						continue
 					}
@@ -583,7 +658,7 @@ func foldHomes(files map[string]edgesFileView, self string) (map[string]homeEntr
 			default:
 				continue
 			}
-			in := homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome,
+			in := homeEntry{eip: addr, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome,
 				account: h.Account, app: h.App, stamp: h.Stamp}
 			prev, dup := hosts[host]
 			if !dup {

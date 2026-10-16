@@ -512,6 +512,13 @@ func (s *Server) registerCLIRoutes() {
 		// ActorDirectory both routes stop at the same inert refusal.
 		s.cliRoute("POST /api/cli/ops/hosts/{host}/resolve/inspect", svcrole.Set{}, s.handleAPIHostResolveInspect)
 		s.cliRoute("POST /api/cli/ops/hosts/{host}/resolve", svcrole.Set{}, s.handleAPIHostResolve)
+		// Box and group roles (region HA spec 2 §7, apiboxroles.go):
+		// operator-only, and registered only with CARLOS_REGION_HA on too,
+		// so with it off they answer as any unknown route, as on main.
+		if s.cfg.RegionHA {
+			s.cliRoute("POST /api/cli/system/boxes/{box}/role", svcrole.Set{}, s.handleAPISystemBoxRole)
+			s.cliRoute("POST /api/cli/system/groups/{region}/role", svcrole.Set{}, s.handleAPISystemGroupRole)
+		}
 	}
 	// carlos status --layout (plan 4, task 5): which layout each instance is
 	// on, box by box. Same posture as the door above — an empty role set, the

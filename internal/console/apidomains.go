@@ -452,6 +452,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// route the claim names.
 		res, ref := s.attachDomainAs(ctx, acct, app, host, in.Kind, in.Channel, principal, in.Platform, message)
 		if ref != nil {
+			setNoCapacityRetryAfter(w, ref)
 			jsonError(w, ref.Status, ref.Msg)
 			return
 		}

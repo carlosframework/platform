@@ -1547,3 +1547,37 @@ func TestEdgesFilePublishesMovesProtocolFloorAndPrev(t *testing.T) {
 		t.Fatalf("no verdict, yet published %s", body)
 	}
 }
+
+// Region HA spec 2 §7 reads a box's edges file as stale after 15 minutes
+// (boxchoice.MaxEdgesAge), and the gate clears Generation, so a quiet box
+// stays placeable only if its timed pass rewrites an UNCHANGED body. With
+// headroom published (region HA on) it does, every timed pass (at most six
+// minutes apart); an untimed pass with nothing changed does not; and with
+// region HA off (no headroom) nothing is ever rewritten.
+func TestEdgesFileQuietBoxStaysFreshOnTimedPassesOnlyWithRegionHA(t *testing.T) {
+	ctx, reg := context.Background(), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	run := func(ident edgesFile) (untimedPuts, timedPuts int) {
+		st := &putCountingStore{Store: release.NewDirStore(t.TempDir())}
+		var last []byte
+		if err := edgesFileWrite(ctx, st, reg, ident, "1.2.3.4", &last, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := edgesFileWrite(ctx, st, reg, ident, "1.2.3.4", &last, false); err != nil {
+			t.Fatal(err)
+		}
+		untimedPuts = st.puts
+		if err := edgesFileWrite(ctx, st, reg, ident, "1.2.3.4", &last, true); err != nil {
+			t.Fatal(err)
+		}
+		return untimedPuts, st.puts
+	}
+	on := edgesFile{Box: "annie", Capabilities: []string{capRegionHA1},
+		Headroom: &edgeHeadroom{MemFreeMiB: 100, DiskFreeMiB: 100, Awake: 1, MemTotalMiB: 1000, DiskTotalMiB: 1000}}
+	if untimed, timed := run(on); untimed != 1 || timed != 2 {
+		t.Fatalf("region HA on: puts = %d untimed, %d after a timed pass; want 1, 2", untimed, timed)
+	}
+	if untimed, timed := run(edgesFile{Box: "annie"}); untimed != 1 || timed != 1 {
+		t.Fatalf("region HA off: puts = %d untimed, %d after a timed pass; want 1, 1", untimed, timed)
+	}
+}

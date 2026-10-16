@@ -68,7 +68,15 @@ func (d Directory) enroll(ctx context.Context, sg release.Signer, o Observed, v 
 		a.Consumed = true
 		r.EnrollmentAttempts[in.Reference] = a
 	}
-	r.Boxes[in.Reference] = Box{Enrollment: enrollment, Namespace: in.Namespace, BoxID: in.Reference, Label: in.Label, Region: in.Region, Pool: in.Pool, Cloud: cloud, EvidenceSHA256: evidence.RecordSHA256, State: "active", LossIDs: []string{}}
+	box := Box{Enrollment: enrollment, Namespace: in.Namespace, BoxID: in.Reference, Label: in.Label, Region: in.Region, Pool: in.Pool, Cloud: cloud, EvidenceSHA256: evidence.RecordSHA256, State: "active", LossIDs: []string{}}
+	if automatic {
+		// A box the group launched takes the group's role in this same
+		// write (region HA spec 2 §7, A11-1): a replacement for an
+		// excluded group is never placeable, even for a moment.
+		g := r.Regions[in.Region]
+		box.Group, box.Role = g.GroupName, g.Role
+	}
+	r.Boxes[in.Reference] = box
 	return d.Replace(ctx, sg, o, r)
 }
 

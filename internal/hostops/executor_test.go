@@ -43,7 +43,12 @@ func chooserFixtureWith(t *testing.T, edit func(*hostactors.Roster), boxes ...st
 		roster.Boxes[ref] = hostactors.Box{Enrollment: strings.Repeat(string("abcdef"[i]), 32), Namespace: "platform", BoxID: ref, Label: ref, Region: "ie", Pool: "default",
 			Cloud: hostactors.Cloud{Provider: "aws", Account: "123", Region: "eu-west-1", InstanceID: "i-" + ref}, EvidenceSHA256: strings.Repeat("c", 64), State: "active"}
 		snap.Boxes = append(snap.Boxes, boxchoice.Box{BoxID: ref, EIP: "203.0.113.1", Region: "eu-west-1", Placement: "ie", Fresh: true,
-			HibernationConfigured: &yes, ServesSharedPool: &yes, AcceptsInbound: &yes, SecretsKeyFP: "fp", Capabilities: []string{boxchoice.Capability}})
+			HibernationConfigured: &yes, ServesSharedPool: &yes, AcceptsInbound: &yes, SecretsKeyFP: "fp", Capabilities: []string{boxchoice.Capability},
+			// Equal, roomy headroom from a file a minute old: spec 2's
+			// policy (§7) admits every box, and the choice falls through
+			// to the hash unless a test changes it.
+			Headroom:   &boxchoice.Headroom{MemFreeMiB: 4000, MemTotalMiB: 8000, DiskFreeMiB: 50000, DiskTotalMiB: 100000},
+			Generation: "2026-10-07T08:59:00Z"})
 	}
 	if edit != nil {
 		edit(&roster)
@@ -68,9 +73,9 @@ func chooserRecord() Record {
 		Body: []byte(`{"host":"shop.bab.oncarlos.com","account":"bab","app":"jam","region":"ie"}`)}
 }
 
-func TestExecutorChooserSpreadsThenBalancesThenHashes(t *testing.T) {
+func TestExecutorChooserSpreadsThenPrefersMemoryThenHashes(t *testing.T) {
 	ctx := context.Background()
-	x, _, _, loads := chooserFixture(t, "box-a", "box-b")
+	x, _, snap, loads := chooserFixture(t, "box-a", "box-b")
 	absent := hostclaim.Observed{Host: "shop.bab.oncarlos.com", Absent: true}
 	first, err := x.Choose(ctx, absent, chooserRecord())
 	if err != nil {
@@ -85,10 +90,80 @@ func TestExecutorChooserSpreadsThenBalancesThenHashes(t *testing.T) {
 	if got, _ := x.Choose(ctx, absent, chooserRecord()); got.Box != other {
 		t.Fatalf("soft spread: got %s, want %s", got.Box, other)
 	}
-	// Both run the app: the fewest hosts wins.
+	// Both run the app: the most free memory wins (spec 2 §7), whatever
+	// the host counts say.
 	loads[other] = boxchoice.Load{Hosts: 5, Apps: map[string]int{"bab/jam": 1}}
-	if got, _ := x.Choose(ctx, absent, chooserRecord()); got.Box != first.Box {
-		t.Fatalf("headroom: got %s, want %s", got.Box, first.Box)
+	for i := range snap.Boxes {
+		if snap.Boxes[i].BoxID == other {
+			snap.Boxes[i].Headroom.MemFreeMiB = 6000
+		}
+	}
+	if got, _ := x.Choose(ctx, absent, chooserRecord()); got.Box != other {
+		t.Fatalf("headroom: got %s, want %s", got.Box, other)
+	}
+}
+
+// withRole sets one box's roster role before the roster is signed.
+func withRole(ref, role string) func(*hostactors.Roster) {
+	return func(r *hostactors.Roster) {
+		b := r.Boxes[ref]
+		b.Role = role
+		r.Boxes[ref] = b
+	}
+}
+
+// Region HA spec 2 §7: the chooser, and so creates and relocation
+// targets, applies the roster's roles and the policy's thresholds after
+// Eligible. Permits answers the same set, and Capacity counts it.
+func TestExecutorChooserAppliesRolesAndHeadroom(t *testing.T) {
+	ctx := context.Background()
+	absent := hostclaim.Observed{Host: "shop.bab.oncarlos.com", Absent: true}
+	cases := []struct {
+		name   string
+		roster func(*hostactors.Roster)
+		edges  func(*boxchoice.Box)
+	}{
+		{"legacy role", withRole("box-a", hostactors.RoleLegacy), nil},
+		{"platform role", withRole("box-a", hostactors.RolePlatform), nil},
+		{"memory under 15%", nil, func(b *boxchoice.Box) { b.Headroom.MemFreeMiB = 1199 }},
+		{"disk under 10%", nil, func(b *boxchoice.Box) { b.Headroom.DiskFreeMiB = 9999 }},
+		{"edges file 16 minutes old", nil, func(b *boxchoice.Box) { b.Generation = "2026-10-07T08:44:00Z" }},
+		{"no headroom", nil, func(b *boxchoice.Box) { b.Headroom = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			x, _, snap, _ := chooserFixtureWith(t, tc.roster, "box-a", "box-b")
+			for i := range snap.Boxes {
+				if snap.Boxes[i].BoxID == "box-a" && tc.edges != nil {
+					tc.edges(&snap.Boxes[i])
+				}
+			}
+			for range 4 {
+				got, err := x.Choose(ctx, absent, chooserRecord())
+				if err != nil || got.Box != "box-b" {
+					t.Fatalf("chose %+v %v, want box-b", got, err)
+				}
+			}
+			if err := x.Permits(ctx, absent, chooserRecord(), "box-a"); !errors.Is(err, ErrNoEligibleBox) {
+				t.Fatalf("Permits(box-a) = %v, want ErrNoEligibleBox", err)
+			}
+			if err := x.Permits(ctx, absent, chooserRecord(), "box-b"); err != nil {
+				t.Fatalf("Permits(box-b) = %v", err)
+			}
+			if n, aws, err := x.Capacity(ctx, "ie"); err != nil || n != 1 || aws != "eu-west-1" {
+				t.Fatalf("Capacity = %d in %q, %v; want 1 in eu-west-1", n, aws, err)
+			}
+			if boxes, err := x.PlaceableBoxes(ctx, "ie"); err != nil || len(boxes) != 1 || boxes[0] != "box-b" {
+				t.Fatalf("PlaceableBoxes = %v, %v; want [box-b]", boxes, err)
+			}
+		})
+	}
+	x, _, _, _ := chooserFixture(t, "box-a", "box-b")
+	if n, aws, err := x.Capacity(ctx, "ie"); err != nil || n != 2 || aws != "eu-west-1" {
+		t.Fatalf("Capacity with both placeable = %d in %q, %v; want 2 in eu-west-1", n, aws, err)
+	}
+	if _, _, err := x.Capacity(ctx, "us"); !errors.Is(err, ErrContract) {
+		t.Fatalf("Capacity of a region the roster lacks = %v, want ErrContract", err)
 	}
 }
 
@@ -171,10 +246,11 @@ func TestExecutorChooserNeverNamesAFencedLostOrUnknownBox(t *testing.T) {
 		}
 	})
 	t.Run("an incomplete snapshot", func(t *testing.T) {
+		// Region HA 2a Task 11 ruling: a partial read is not "no room".
 		x, _, snap, _ := chooserFixture(t, "box-a")
 		snap.Complete = false
-		if _, err := x.Choose(ctx, absent, chooserRecord()); !errors.Is(err, ErrNoEligibleBox) {
-			t.Fatalf("chose from a partial read: %v", err)
+		if _, err := x.Choose(ctx, absent, chooserRecord()); !errors.Is(err, ErrEvidenceIncomplete) || errors.Is(err, ErrNoEligibleBox) {
+			t.Fatalf("chose from a partial read: %v, want ErrEvidenceIncomplete", err)
 		}
 	})
 	t.Run("an unreadable fence", func(t *testing.T) {
@@ -414,5 +490,83 @@ func TestExecutorChooserPlacesAHomeRecordUnderTheHomeBinding(t *testing.T) {
 	x.HomeName = ""
 	if _, err := x.Choose(ctx, absent, r); !errors.Is(err, ErrContract) {
 		t.Fatalf("unbound: %v", err)
+	}
+}
+
+// Region HA spec 2 §7 (H27): a door that chose before registering holds
+// the create to its choice, for that host only; Plan 5's scope still
+// binds it (TestProductionCreateSelectsThroughTheChooser).
+func TestSelectExecutorHonoursTheDoorsChoice(t *testing.T) {
+	ctx := context.Background()
+	x, _, snap, _ := chooserFixture(t, "box-a", "box-b")
+	a := ProductionAuthority{Namespace: "platform", Executors: &x}
+	r := chooserRecord()
+	absent := hostclaim.Observed{Host: r.Holder.Host, Absent: true}
+	chosen := hostclaim.ExecutorSelection{Box: "box-b", Enrollment: strings.Repeat("b", 32)}
+	// Every box is now ineligible, yet the door's earlier choice stands.
+	for i := range snap.Boxes {
+		snap.Boxes[i].Draining = true
+	}
+	sel, ok, err := a.SelectExecutor(WithChosenExecutor(ctx, r.Holder.Host, chosen), absent, r)
+	if err != nil || !ok || sel != chosen {
+		t.Fatalf("with the door's choice: %+v %v %v", sel, ok, err)
+	}
+	// Another host's choice is not this create's.
+	if _, _, err := a.SelectExecutor(WithChosenExecutor(ctx, "other.bab.oncarlos.com", chosen), absent, r); !errors.Is(err, ErrNoEligibleBox) {
+		t.Fatalf("another host's choice was used: %v", err)
+	}
+	// No chooser (region HA off): no selection, whatever the context says.
+	if _, ok, err := (ProductionAuthority{}).SelectExecutor(WithChosenExecutor(ctx, r.Holder.Host, chosen), absent, r); ok || err != nil {
+		t.Fatalf("region HA off selected: %v %v", ok, err)
+	}
+}
+
+// Region HA 2a Task 11 ruling: an incomplete placement read (an unreadable
+// or malformed edges file, an unread status listing, a fresh box with no
+// edges file: boxchoice.Snapshot.Complete false) is ErrEvidenceIncomplete
+// from every chooser question, never ErrNoEligibleBox or an empty set, so
+// a door never answers or pages a partial read as "no room". The same
+// placeable box is chosen, permitted and counted once the read completes.
+func TestExecutorChooserAnIncompleteReadIsNotNoRoom(t *testing.T) {
+	ctx := context.Background()
+	x, _, snap, _ := chooserFixture(t, "box-a")
+	absent := hostclaim.Observed{Host: "shop.bab.oncarlos.com", Absent: true}
+	snap.Complete = false
+	incomplete := func(what string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrEvidenceIncomplete) || errors.Is(err, ErrNoEligibleBox) {
+			t.Fatalf("%s on a partial read = %v, want ErrEvidenceIncomplete", what, err)
+		}
+	}
+	_, err := x.Choose(ctx, absent, chooserRecord())
+	incomplete("Choose", err)
+	incomplete("Permits", x.Permits(ctx, absent, chooserRecord(), "box-a"))
+	boxes, err := x.PlaceableBoxes(ctx, "ie")
+	incomplete("PlaceableBoxes", err)
+	if boxes != nil {
+		t.Fatalf("PlaceableBoxes named %v from a partial read", boxes)
+	}
+	_, _, err = x.Capacity(ctx, "ie")
+	incomplete("Capacity", err)
+	_, _, err = (ProductionAuthority{Namespace: "platform", Executors: &x}).SelectExecutor(ctx, absent, chooserRecord())
+	incomplete("SelectExecutor", err)
+
+	snap.Complete = true
+	if sel, err := x.Choose(ctx, absent, chooserRecord()); err != nil || sel.Box != "box-a" {
+		t.Fatalf("Choose on a complete read: %+v %v", sel, err)
+	}
+	if err := x.Permits(ctx, absent, chooserRecord(), "box-a"); err != nil {
+		t.Fatalf("Permits on a complete read: %v", err)
+	}
+	if n, aws, err := x.Capacity(ctx, "ie"); err != nil || n != 1 || aws != "eu-west-1" {
+		t.Fatalf("Capacity on a complete read: %d in %q %v", n, aws, err)
+	}
+	// A complete read with no placeable box is still no room.
+	snap.Boxes[0].Fresh = false
+	if _, err := x.Choose(ctx, absent, chooserRecord()); !errors.Is(err, ErrNoEligibleBox) {
+		t.Fatalf("Choose with every box stale: %v, want ErrNoEligibleBox", err)
+	}
+	if n, aws, err := x.Capacity(ctx, "ie"); err != nil || n != 0 || aws != "eu-west-1" {
+		t.Fatalf("Capacity with every box stale: %d in %q %v", n, aws, err)
 	}
 }

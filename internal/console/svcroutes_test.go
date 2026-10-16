@@ -287,6 +287,12 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 		"POST /api/cli/ops/hosts/{host}/resolve/inspect",
 		"POST /api/cli/ops/hosts/{host}/resolve",
 	}
+	// Box and group roles (region HA spec 2 §7): closed doors (operator
+	// only), registered only with host claims and CARLOS_REGION_HA both on.
+	regionHADoors := []string{
+		"POST /api/cli/system/boxes/{box}/role",
+		"POST /api/cli/system/groups/{region}/role",
+	}
 	movesDoors := []string{
 		"POST /api/cli/apps/{account}/{app}/instances/{host}/move/resolve",
 	}
@@ -295,11 +301,14 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 		name      string
 		hostClaim bool
 		moves     bool
+		regionHA  bool
 	}{
-		{"flag-off", false, false},
-		{"flag-on", true, false},
-		{"moves-on", false, true},
-		{"flag-on-moves-on", true, true},
+		{"flag-off", false, false, false},
+		{"flag-on", true, false, false},
+		{"moves-on", false, true, false},
+		{"flag-on-moves-on", true, true, false},
+		{"region-ha-on", false, false, true},
+		{"flag-on-region-ha-on", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := openTestStore(t)
@@ -311,7 +320,7 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				}
 				t.Cleanup(func() { st.Close() })
 			}
-			s, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: tc.hostClaim, MovesEnabled: tc.moves}, st)
+			s, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: tc.hostClaim, MovesEnabled: tc.moves, RegionHA: tc.regionHA}, st)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -322,8 +331,12 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				}
 			}
 			wantClosed := append([]string(nil), closedDoors...)
+			roles := tc.hostClaim && tc.regionHA
 			if tc.hostClaim {
 				wantClosed = append(wantClosed, hostClaimDoors...)
+			}
+			if roles {
+				wantClosed = append(wantClosed, regionHADoors...)
 			}
 			sort.Strings(empty)
 			sort.Strings(wantClosed)
@@ -348,6 +361,18 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				set, present := s.cliRoles[pattern]
 				if present != tc.hostClaim || (present && !set.Empty()) {
 					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), tc.hostClaim)
+				}
+			}
+			for _, pattern := range regionHADoors {
+				if !wantRegistered[pattern] {
+					t.Errorf("region HA route missing from source: %s", pattern)
+				}
+				if !roles {
+					delete(wantRegistered, pattern)
+				}
+				set, present := s.cliRoles[pattern]
+				if present != roles || (present && !set.Empty()) {
+					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), roles)
 				}
 			}
 			for _, pattern := range movesDoors {

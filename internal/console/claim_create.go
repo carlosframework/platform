@@ -39,6 +39,12 @@ func (s *Server) beginClaimCreate(ctx context.Context, acct *Account, app, host,
 	if err != nil {
 		return nil, err
 	}
+	// Region HA (spec 2 §7, H27): choose before registering anything. A
+	// door's earlier choice is kept only if this read is the claim it was
+	// decided on (census ruling region-ha-2a, item 5).
+	if ctx, err = s.chooseExecutorFirst(ctx, host, before, build); err != nil {
+		return nil, err
+	}
 	appID, err := s.store.ClaimAppID(acct.ID, app)
 	if err != nil {
 		return nil, err

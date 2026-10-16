@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"math"
+	"os"
 	"sort"
 	"time"
 
@@ -71,11 +72,15 @@ type edgesClaims struct {
 	passDeadline time.Duration
 	logf         func(format string, a ...any)
 	failingRun   int // consecutive passes with a failed claim read
+	// addrs is the box's own addresses, read before every publication
+	// (region HA spec 2 §6). It rides here because this cache exists
+	// exactly when region HA is on.
+	addrs AddressSource
 }
 
 func newEdgesClaims(self string, read func(context.Context, string) (hostclaim.Observed, error)) *edgesClaims {
 	return &edgesClaims{self: self, read: read, now: time.Now, entries: map[string]edgesClaimEntry{},
-		passDeadline: edgesClaimPassDeadline, logf: log.Printf}
+		passDeadline: edgesClaimPassDeadline, logf: log.Printf, addrs: boxAddressSource(os.Getenv)}
 }
 
 // relocatableRow is spec 1 §2's relocatable host as a registry row shows

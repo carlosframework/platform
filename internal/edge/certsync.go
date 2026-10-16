@@ -50,6 +50,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 	"golang.org/x/net/idna"
 
+	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -516,6 +517,10 @@ type certMirror struct {
 	// first-and-every-tenth log cadence.
 	partialPolls int
 
+	// health is the load balancer health state the first landed refresh
+	// latches (region HA spec 2 §6); nil without region HA.
+	health *lbhealth.State
+
 	// synced remembers, per name, the mirrored bytes last reconciled into the
 	// local cache, so a steady state costs no local I/O at all.
 	syncMu sync.Mutex
@@ -546,6 +551,7 @@ func (e *Edge) newCertMirror(local autocert.Cache) *certMirror {
 		return nil
 	}
 	m := newCertMirror(e.staticStore, local)
+	m.health = e.lbHealth
 	m.gated = func() bool {
 		_, held := e.issuerGate()
 		return !held
@@ -752,6 +758,10 @@ apply:
 	m.snap = snap
 	m.mu.Unlock()
 	m.syncLocal(ctx, snap)
+	// The local cache the handshake reads now holds what the bucket does:
+	// the certificate condition is met for good (§6). A later failed
+	// refresh keeps serving this copy and leaves the latch set.
+	m.health.CertsLoaded()
 	if m.wake != nil && wildcardMaterialChanged(prev, snap) {
 		// A takeover (or a first wildcard for a new account) reaches the
 		// serving path in one poll instead of up to twelve hours.

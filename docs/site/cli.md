@@ -2200,6 +2200,19 @@ carlos system legacy-routes assign says which account and app the routes an oper
 carlos system legacy-routes assign --name shop --to bac/shop
 ```
 
+#### Box and group roles
+
+carlos system box role says whether new instances may be placed on a box. A box with the default role can take them. A legacy or platform box keeps the instances it has and takes no new ones: no new instance, relocation or move lands on it. carlos system group role sets the role of every box a region's group has enrolled, and of every box it enrolls later. Both work only on a console with region HA on.
+
+Do not set a role until every box and console in the deployment runs a release that knows about roles. A box on an older release cannot read a roster that carries one.
+
+```sh
+carlos system box role i-0123456789abcdef0 legacy
+carlos system group role ie default
+```
+
+Ops account owners and `CARLOS_SYSTEM_OPERATORS`.
+
 ### carlos move
 
 Moves one instance to another region. The instance keeps serving while its
