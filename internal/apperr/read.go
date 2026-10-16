@@ -11,15 +11,18 @@ import (
 
 // Prefix is the app's errors/ subtree (spec §3.2): a sibling family of
 // logs/ with the same key shape below it.
-func Prefix(acct, app string) string { return applog.FamilyPrefix(applog.FamilyErrors, acct, app) }
+// An invalid account or app is refused (applog.ErrBadKeySegment).
+func Prefix(acct, app string) (string, error) {
+	return applog.FamilyPrefix(applog.FamilyErrors, acct, app)
+}
 
 // BoxPrefix is one box's subtree within an app's errors.
-func BoxPrefix(acct, app, box string) string {
+func BoxPrefix(acct, app, box string) (string, error) {
 	return applog.FamilyBoxPrefix(applog.FamilyErrors, acct, app, box)
 }
 
 // ChunkKey names one flushed errors chunk; see applog.ChunkKey.
-func ChunkKey(acct, app, box, hour string, seq uint64, size int) string {
+func ChunkKey(acct, app, box, hour string, seq uint64, size int) (string, error) {
 	return applog.FamilyChunkKey(applog.FamilyErrors, acct, app, box, hour, seq, size)
 }
 
@@ -89,7 +92,11 @@ func ReadWindow(ctx context.Context, s release.Store, acct, app string, f Filter
 	if !listSince.IsZero() {
 		listSince = listSince.Add(-time.Hour)
 	}
-	perBox, trimmed, err := applog.ReadChunks[Record](ctx, s, Prefix(acct, app), listSince, f.Until, f.Match, collectCap)
+	prefix, err := Prefix(acct, app)
+	if err != nil {
+		return nil, false, err
+	}
+	perBox, trimmed, err := applog.ReadChunks[Record](ctx, s, prefix, listSince, f.Until, f.Match, collectCap)
 	if err != nil {
 		return nil, false, err
 	}

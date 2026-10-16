@@ -62,7 +62,11 @@ func Dates(from, to time.Time) []string {
 // day; a store error fails the read.
 func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to time.Time) (Summary, error) {
 	sum := Summary{From: usage.DayOf(from), To: usage.DayOf(to)}
-	boxDirs, err := s.ListDirs(ctx, Prefix(sqid, app))
+	prefix, err := Prefix(sqid, app)
+	if err != nil {
+		return sum, err
+	}
+	boxDirs, err := s.ListDirs(ctx, prefix)
 	if err != nil {
 		return sum, err
 	}
@@ -76,7 +80,11 @@ func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to 
 		ds := DaySummary{Date: date}
 		vis := &HLL{}
 		for _, box := range sum.Boxes {
-			raw, _, err := s.Get(ctx, DayKey(sqid, app, box, date))
+			key, err := DayKey(sqid, app, box, date)
+			if err != nil {
+				return sum, err
+			}
+			raw, _, err := s.Get(ctx, key)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}

@@ -77,14 +77,32 @@ type Delta struct {
 	requeued bool
 }
 
-// Prefix is the app's analytics/ subtree.
-func Prefix(sqid, app string) string { return applog.FamilyPrefix(applog.FamilyAnalytics, sqid, app) }
+// Prefix is the app's analytics/ subtree. An invalid account or app is
+// refused (applog.ErrBadKeySegment), never built.
+func Prefix(sqid, app string) (string, error) {
+	return applog.FamilyPrefix(applog.FamilyAnalytics, sqid, app)
+}
 
 // BoxPrefix is one box's day files.
-func BoxPrefix(sqid, app, box string) string { return Prefix(sqid, app) + box + "/days/" }
+func BoxPrefix(sqid, app, box string) (string, error) {
+	p, err := applog.FamilyBoxPrefix(applog.FamilyAnalytics, sqid, app, box)
+	if err != nil {
+		return "", err
+	}
+	return p + "days/", nil
+}
 
 // DayKey is one day file.
-func DayKey(sqid, app, box, date string) string { return BoxPrefix(sqid, app, box) + date + ".json" }
+func DayKey(sqid, app, box, date string) (string, error) {
+	p, err := BoxPrefix(sqid, app, box)
+	if err != nil {
+		return "", err
+	}
+	if err := applog.CheckSegment("date", date); err != nil {
+		return "", err
+	}
+	return p + date + ".json", nil
+}
 
 // Merge folds x into d unless x.Seq is not above the recorded seq for
 // x.Box — the idempotency rule that makes a retried conditional put safe.
@@ -146,7 +164,10 @@ func addDrops(a, b DropCounts) DropCounts {
 // Merge, conditional put; on ErrCASConflict re-read and retry, three
 // attempts. A no-op merge (seq already recorded) writes nothing.
 func UpsertDay(ctx context.Context, s release.Store, sqid, app string, x Delta) error {
-	key := DayKey(sqid, app, x.Box, x.Date)
+	key, err := DayKey(sqid, app, x.Box, x.Date)
+	if err != nil {
+		return err
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		var day Day
 		raw, etag, err := s.Get(ctx, key)

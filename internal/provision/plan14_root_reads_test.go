@@ -786,6 +786,14 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-home-part2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay fix-empty-app-key (RULING OWED, platform-1e), loaded
+	// last: envelope-only, at main's dispositions. The apps/<sqid>/<app>/
+	// family key builders refuse an empty or invalid segment, and the box
+	// shippers skip a refused app. No root-read unit changed or was added, so
+	// the seal below is home-part2's.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix-empty-app-key.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	seal = "5d1b9b6addf6c9964ed18b417ee5b3d0d49fd43e1acabb775e054bba4b6e314e"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)

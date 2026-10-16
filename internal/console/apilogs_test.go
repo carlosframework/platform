@@ -40,7 +40,7 @@ func seedLogChunks(t *testing.T, fx *consoleFixture, now time.Time) []applog.Rec
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := applog.ChunkKey(release.OpsAccount, "titogo", "box1", applog.HourOf(recs[0].TS), recs[0].Seq, len(body))
+	key := mustKey(t)(applog.ChunkKey(release.OpsAccount, "titogo", "box1", applog.HourOf(recs[0].TS), recs[0].Seq, len(body)))
 	if _, err := fx.rel.Put(context.Background(), key, body, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func seedManyLogRecords(t *testing.T, fx *consoleFixture, now time.Time, n int) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := applog.ChunkKey(release.OpsAccount, "titogo", "box-many", applog.HourOf(recs[0].TS), recs[0].Seq, len(body))
+	key := mustKey(t)(applog.ChunkKey(release.OpsAccount, "titogo", "box-many", applog.HourOf(recs[0].TS), recs[0].Seq, len(body)))
 	if _, err := fx.rel.Put(context.Background(), key, body, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestAPILogsTailFiltersAndFollow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := applog.ChunkKey(release.OpsAccount, "titogo", "box1", applog.HourOf(extra[0].TS), 102, len(body))
+	key := mustKey(t)(applog.ChunkKey(release.OpsAccount, "titogo", "box1", applog.HourOf(extra[0].TS), 102, len(body)))
 	if _, err := fx.rel.Put(context.Background(), key, body, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -348,5 +348,17 @@ func TestAppLogsPage(t *testing.T) {
 	status, _, body = get(t, c, fx.u("/apps/titogo/logs?since=1ns"))
 	if status != http.StatusOK || !strings.Contains(body, "No log lines in this window") {
 		t.Fatalf("empty window page: %d", status)
+	}
+}
+
+// must unwraps a key builder's (key, error) for fixtures whose names are
+// known good: mustKey(t)(ChunkKey(...)).
+func mustKey(t testing.TB) func(string, error) string {
+	return func(k string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
 	}
 }

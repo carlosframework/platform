@@ -77,7 +77,7 @@ func TestUpsertDayCASAcrossBoxes(t *testing.T) {
 	if err := UpsertDay(ctx, s, "bab", "web", delta("box-a", 2, 4)); err != nil { // retry of an ambiguous put
 		t.Fatal(err)
 	}
-	raw, _, err := s.Get(ctx, DayKey("bab", "web", "box-a", "2026-09-07"))
+	raw, _, err := s.Get(ctx, must(t)(DayKey("bab", "web", "box-a", "2026-09-07")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,9 +86,21 @@ func TestUpsertDayCASAcrossBoxes(t *testing.T) {
 	if d.Hours["09"].PV != 7 || d.Seq["box-a"] != 2 {
 		t.Fatalf("day = %+v", d)
 	}
-	if DayKey("bab", "web", "box-a", "2026-09-07") != "apps/bab/web/analytics/box-a/days/2026-09-07.json" {
-		t.Fatal(DayKey("bab", "web", "box-a", "2026-09-07"))
+	if k := must(t)(DayKey("bab", "web", "box-a", "2026-09-07")); k != "apps/bab/web/analytics/box-a/days/2026-09-07.json" {
+		t.Fatal(k)
 	}
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
+
+// must unwraps a key builder's (key, error) for fixtures whose names are
+// known good: must(t)(ChunkKey(...)).
+func must(t testing.TB) func(string, error) string {
+	return func(k string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+}

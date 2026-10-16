@@ -196,7 +196,11 @@ func forEachBounded(ctx context.Context, n int, fn func(i int) error) error {
 // second return says so. Store errors fail the read — a partial answer
 // that looks whole is the one thing this must never produce.
 func ReadWindow(ctx context.Context, s release.Store, acct, app string, f Filter, collectCap int) ([]Record, bool, error) {
-	perBox, trimmed, err := ReadChunks[Record](ctx, s, Prefix(acct, app), f.Since, f.Until, f.Match, collectCap)
+	prefix, err := Prefix(acct, app)
+	if err != nil {
+		return nil, false, err
+	}
+	perBox, trimmed, err := ReadChunks[Record](ctx, s, prefix, f.Since, f.Until, f.Match, collectCap)
 	if err != nil {
 		return nil, false, err
 	}

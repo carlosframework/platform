@@ -218,7 +218,10 @@ func TestFleetBoxConvergesWithoutBucketCredentials(t *testing.T) {
 	w.put(t, "accounts/"+w.other+"/account.json", fapiAccountManifest(fapiOtherID, w.other, "Intruder"))
 	otherChannelKey := "apps/" + w.other + "/" + fapiOtherApp + "/channels/stable.json"
 	w.put(t, otherChannelKey, `{"app":"intruder","version":"v9"}`)
-	otherLogKey := applog.ChunkKey(w.other, fapiOtherApp, fapiBoxA, applog.HourOf(time.Now()), 1, 9)
+	otherLogKey, err := applog.ChunkKey(w.other, fapiOtherApp, fapiBoxA, applog.HourOf(time.Now()), 1, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
 	w.put(t, otherLogKey, "not yours")
 	w.put(t, "fleets/other/status/boxes/box-a.json", `{"label":"box-a"}`)
 
@@ -507,7 +510,10 @@ func TestFleetBoxConvergesWithoutBucketCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("(g) EncodeChunk: %v", err)
 	}
-	chunkKey := applog.ChunkKey(w.sqid, fapiApp, fapiBoxA, hour, 1, len(chunk))
+	chunkKey, err := applog.ChunkKey(w.sqid, fapiApp, fapiBoxA, hour, 1, len(chunk))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := w.boxA.Put(ctx, chunkKey, chunk, ""); err != nil {
 		t.Fatalf("(g) ship a log chunk through the door: %v", err)
 	}
@@ -519,7 +525,11 @@ func TestFleetBoxConvergesWithoutBucketCredentials(t *testing.T) {
 	if err != nil || len(recs) != 1 || recs[0].Msg != "listening" {
 		t.Fatalf("(g) chunk round trip = %+v, %v", recs, err)
 	}
-	listed, err := w.boxA.List(ctx, applog.BoxPrefix(w.sqid, fapiApp, fapiBoxA))
+	boxPrefix, err := applog.BoxPrefix(w.sqid, fapiApp, fapiBoxA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := w.boxA.List(ctx, boxPrefix)
 	if err != nil || !slices.Contains(listed, chunkKey) {
 		t.Fatalf("(g) list own log subtree = %v, %v; want %s", listed, err, chunkKey)
 	}

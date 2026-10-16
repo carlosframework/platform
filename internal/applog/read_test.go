@@ -23,7 +23,7 @@ func seedWindow(t *testing.T, s release.Store) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Put(ctx, ChunkKey("bde", "ledgerpay", box, hour, seq, len(body)), body, ""); err != nil {
+		if _, err := s.Put(ctx, must(t)(ChunkKey("bde", "ledgerpay", box, hour, seq, len(body))), body, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -119,11 +119,11 @@ func TestReadChunksWalksAnyFamily(t *testing.T) {
 	}
 	now := time.Date(2026, 9, 7, 10, 30, 0, 0, time.UTC)
 	body, _ := EncodeJSONL([]ev{{TS: now, Name: "boom"}, {TS: now.Add(time.Minute), Name: "skip"}})
-	key := FamilyChunkKey(FamilyErrors, "bab", "web", "box1", HourOf(now), 1, len(body))
+	key := must(t)(FamilyChunkKey(FamilyErrors, "bab", "web", "box1", HourOf(now), 1, len(body)))
 	if _, err := s.Put(ctx, key, body, ""); err != nil {
 		t.Fatal(err)
 	}
-	perBox, trimmed, err := ReadChunks[ev](ctx, s, FamilyPrefix(FamilyErrors, "bab", "web"),
+	perBox, trimmed, err := ReadChunks[ev](ctx, s, must(t)(FamilyPrefix(FamilyErrors, "bab", "web")),
 		now.Add(-time.Hour), now.Add(time.Hour), func(e ev) bool { return e.Name != "skip" }, 100)
 	if err != nil || trimmed {
 		t.Fatalf("ReadChunks: %v trimmed=%v", err, trimmed)
@@ -132,7 +132,7 @@ func TestReadChunksWalksAnyFamily(t *testing.T) {
 		t.Fatalf("perBox = %+v", perBox)
 	}
 	// An hour outside the window is never listed.
-	perBox, _, err = ReadChunks[ev](ctx, s, FamilyPrefix(FamilyErrors, "bab", "web"),
+	perBox, _, err = ReadChunks[ev](ctx, s, must(t)(FamilyPrefix(FamilyErrors, "bab", "web")),
 		now.Add(2*time.Hour), time.Time{}, func(ev) bool { return true }, 100)
 	if err != nil || len(perBox) != 1 || len(perBox[0]) != 0 {
 		t.Fatalf("out-of-window read = %+v, %v", perBox, err)
@@ -185,7 +185,7 @@ func TestReadChunksConcurrentIsSerialOrder(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				key := ChunkKey("bde", "ledgerpay", box, HourOf(hour), seq, len(body))
+				key := must(t)(ChunkKey("bde", "ledgerpay", box, HourOf(hour), seq, len(body)))
 				if _, err := dir.Put(ctx, key, body, ""); err != nil {
 					t.Fatal(err)
 				}
@@ -196,7 +196,7 @@ func TestReadChunksConcurrentIsSerialOrder(t *testing.T) {
 	}
 	s := &slowStore{Store: dir}
 	all := func(Record) bool { return true }
-	perBox, trimmed, err := ReadChunks[Record](ctx, s, Prefix("bde", "ledgerpay"), time.Time{}, time.Time{}, all, 1000)
+	perBox, trimmed, err := ReadChunks[Record](ctx, s, must(t)(Prefix("bde", "ledgerpay")), time.Time{}, time.Time{}, all, 1000)
 	if err != nil || trimmed || len(perBox) != 3 {
 		t.Fatalf("read: %v trimmed=%v boxes=%d", err, trimmed, len(perBox))
 	}
@@ -213,13 +213,13 @@ func TestReadChunksConcurrentIsSerialOrder(t *testing.T) {
 		t.Fatalf("peak in-flight GETs = %d, want 2..%d", s.peak, readConcurrency)
 	}
 
-	perBox, trimmed, err = ReadChunks[Record](ctx, s, Prefix("bde", "ledgerpay"), time.Time{}, time.Time{}, all, 5)
+	perBox, trimmed, err = ReadChunks[Record](ctx, s, must(t)(Prefix("bde", "ledgerpay")), time.Time{}, time.Time{}, all, 5)
 	if err != nil || !trimmed || len(perBox[0]) != 5 || perBox[0][4].Msg != "box1 h4 c7" || perBox[0][0].Msg != "box1 h4 c3" {
 		t.Fatalf("capped read kept %+v (err %v, trimmed %v)", perBox[0], err, trimmed)
 	}
 
 	s.fail = someKey
-	if _, _, err := ReadChunks[Record](ctx, s, Prefix("bde", "ledgerpay"), time.Time{}, time.Time{}, all, 1000); err == nil {
+	if _, _, err := ReadChunks[Record](ctx, s, must(t)(Prefix("bde", "ledgerpay")), time.Time{}, time.Time{}, all, 1000); err == nil {
 		t.Fatal("a failed chunk must fail the read, never return a partial answer")
 	}
 }

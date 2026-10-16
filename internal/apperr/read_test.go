@@ -17,7 +17,7 @@ func TestReadWindowMergesAndFilters(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Put(ctx, ChunkKey("bab", "web", box, HourOf(recs[0].TS), recs[0].Seq, len(body)), body, ""); err != nil {
+		if _, err := s.Put(ctx, must(t)(ChunkKey("bab", "web", box, HourOf(recs[0].TS), recs[0].Seq, len(body))), body, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -72,7 +72,7 @@ func TestReadWindowListsHourBeforeSince(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Put(ctx, ChunkKey("bab", "web", "box1", HourOf(recs[0].TS), recs[0].Seq, len(body)), body, ""); err != nil {
+	if _, err := s.Put(ctx, must(t)(ChunkKey("bab", "web", "box1", HourOf(recs[0].TS), recs[0].Seq, len(body))), body, ""); err != nil {
 		t.Fatal(err)
 	}
 	since := time.Date(2026, 9, 7, 11, 0, 0, 0, time.UTC)
@@ -83,5 +83,17 @@ func TestReadWindowListsHourBeforeSince(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].FP != "flong" {
 		t.Fatalf("window = %+v, want only flong", got)
+	}
+}
+
+// must unwraps a key builder's (key, error) for fixtures whose names are
+// known good: must(t)(ChunkKey(...)).
+func must(t testing.TB) func(string, error) string {
+	return func(k string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
 	}
 }

@@ -81,7 +81,12 @@ func errshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKe
 			delete(pending, k)
 			continue
 		}
-		key := apperr.ChunkKey(k.Acct, k.App, recs[0].Box, apperr.HourOf(recs[0].TS), recs[0].Seq, len(body))
+		key, err := apperr.ChunkKey(k.Acct, k.App, recs[0].Box, apperr.HourOf(recs[0].TS), recs[0].Seq, len(body))
+		if err != nil {
+			unshippable(applog.FamilyErrors, k, err)
+			delete(pending, k)
+			continue
+		}
 		if _, err := s.Put(ctx, key, body, ""); err != nil {
 			log.Printf("agent: errship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs))
 			continue

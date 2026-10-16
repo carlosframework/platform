@@ -89,7 +89,10 @@ func TestE2ELogsThroughConsole(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := applog.ChunkKey(release.OpsAccount, "titogo", "box1", applog.HourOf(recs[0].TS), seq, len(body))
+		key, err := applog.ChunkKey(release.OpsAccount, "titogo", "box1", applog.HourOf(recs[0].TS), seq, len(body))
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := relStore.Put(context.Background(), key, body, ""); err != nil {
 			t.Fatal(err)
 		}

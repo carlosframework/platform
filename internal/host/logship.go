@@ -17,6 +17,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/applog"
@@ -124,7 +125,12 @@ func logshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKe
 			delete(pending, k)
 			continue
 		}
-		key := applog.ChunkKey(k.Acct, k.App, recs[0].Box, applog.HourOf(recs[0].TS), recs[0].Seq, len(body))
+		key, err := applog.ChunkKey(k.Acct, k.App, recs[0].Box, applog.HourOf(recs[0].TS), recs[0].Seq, len(body))
+		if err != nil {
+			unshippable(applog.FamilyLogs, k, err)
+			delete(pending, k)
+			continue
+		}
 		if _, err := s.Put(ctx, key, body, ""); err != nil {
 			log.Printf("agent: logship flush %s/%s: %v (%d records held)", k.Acct, k.App, err, len(recs))
 			continue
@@ -159,7 +165,11 @@ func logshipKnownApps(pending map[applog.AppKey][]applog.Record, sink *applog.Si
 // subtree's key-embedded sizes total over the byte cap. Errors are logged
 // and left for the next hourly pass — retention is idempotent.
 func chunkPrune(ctx context.Context, s release.Store, fam applog.Family, box string, k applog.AppKey, now time.Time) {
-	prefix := applog.FamilyBoxPrefix(fam, k.Acct, k.App, box)
+	prefix, err := applog.FamilyBoxPrefix(fam, k.Acct, k.App, box)
+	if err != nil {
+		unshippable(fam, k, err)
+		return
+	}
 	hourDirs, err := s.ListDirs(ctx, prefix)
 	if err != nil {
 		log.Printf("agent: logship prune %s: %v", prefix, err)
@@ -208,4 +218,27 @@ func chunkPrune(ctx context.Context, s release.Store, fam applog.Family, box str
 		}
 		total -= h.bytes
 	}
+}
+
+// unshippableSeen remembers which (family, app) pairs unshippable has
+// already reported, so a route that can never ship says so once per
+// process rather than every tick. Bounded by the routes a box serves.
+var unshippableSeen sync.Map
+
+type unshippableKey struct {
+	fam applog.Family
+	app applog.AppKey
+}
+
+// unshippable reports, once per family and app, that the family's key
+// builder refused the app (applog.ErrBadKeySegment): the records are
+// dropped, and no write or prune happens for it. The case that put this
+// here is a route with no app, filed under its account with an empty app
+// name; writing it would make apps/<sqid>//..., which hostops.Apps refuses
+// to walk.
+func unshippable(fam applog.Family, k applog.AppKey, err error) {
+	if _, dup := unshippableSeen.LoadOrStore(unshippableKey{fam, k}, true); dup {
+		return
+	}
+	log.Printf("agent: %s: not shipping for account %q app %q, dropping its records (logged once): %v", fam, k.Acct, k.App, err)
 }

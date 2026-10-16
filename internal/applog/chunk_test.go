@@ -39,18 +39,18 @@ func TestKeysAndHourFormat(t *testing.T) {
 	if got := HourOf(at); got != "2026-08-10-21" {
 		t.Fatalf("HourOf = %q", got) // same vocabulary as metrics' hourFormat
 	}
-	if got := Prefix("bde", "ledgerpay"); got != "apps/bde/ledgerpay/logs/" {
+	if got := must(t)(Prefix("bde", "ledgerpay")); got != "apps/bde/ledgerpay/logs/" {
 		t.Fatalf("Prefix = %q", got)
 	}
-	if got := BoxPrefix("bde", "ledgerpay", "box1"); got != "apps/bde/ledgerpay/logs/box1/" {
+	if got := must(t)(BoxPrefix("bde", "ledgerpay", "box1")); got != "apps/bde/ledgerpay/logs/box1/" {
 		t.Fatalf("BoxPrefix = %q", got)
 	}
-	if got := HourPrefix("bde", "ledgerpay", "box1", "2026-08-10-21"); got != "apps/bde/ledgerpay/logs/box1/2026-08-10-21/" {
+	if got := must(t)(HourPrefix("bde", "ledgerpay", "box1", "2026-08-10-21")); got != "apps/bde/ledgerpay/logs/box1/2026-08-10-21/" {
 		t.Fatalf("HourPrefix = %q", got)
 	}
 	// Zero-padded so lexical order is numeric order; the byte size rides in
 	// the key so retention can count without a Store interface change.
-	key := ChunkKey("bde", "ledgerpay", "box1", "2026-08-10-21", 41822, 8123)
+	key := must(t)(ChunkKey("bde", "ledgerpay", "box1", "2026-08-10-21", 41822, 8123))
 	if key != "apps/bde/ledgerpay/logs/box1/2026-08-10-21/0000000000041822-8123.jsonl.gz" {
 		t.Fatalf("ChunkKey = %q", key)
 	}
@@ -133,13 +133,13 @@ func TestHourBefore(t *testing.T) {
 }
 
 func TestFamilyKeysMirrorLogs(t *testing.T) {
-	if got, want := FamilyPrefix(FamilyLogs, "bab", "web"), Prefix("bab", "web"); got != want {
+	if got, want := must(t)(FamilyPrefix(FamilyLogs, "bab", "web")), must(t)(Prefix("bab", "web")); got != want {
 		t.Fatalf("FamilyPrefix(logs) = %q, Prefix = %q", got, want)
 	}
-	if got, want := FamilyChunkKey(FamilyLogs, "bab", "web", "box1", "2026-09-07-10", 42, 7), ChunkKey("bab", "web", "box1", "2026-09-07-10", 42, 7); got != want {
+	if got, want := must(t)(FamilyChunkKey(FamilyLogs, "bab", "web", "box1", "2026-09-07-10", 42, 7)), must(t)(ChunkKey("bab", "web", "box1", "2026-09-07-10", 42, 7)); got != want {
 		t.Fatalf("FamilyChunkKey(logs) = %q, ChunkKey = %q", got, want)
 	}
-	got := FamilyChunkKey(FamilyErrors, "bab", "web", "box1", "2026-09-07-10", 42, 7)
+	got := must(t)(FamilyChunkKey(FamilyErrors, "bab", "web", "box1", "2026-09-07-10", 42, 7))
 	want := "apps/bab/web/errors/box1/2026-09-07-10/0000000000000042-7.jsonl.gz"
 	if got != want {
 		t.Fatalf("errors key = %q, want %q", got, want)
@@ -174,5 +174,17 @@ func TestEncodeJSONLRoundTripsAnyShape(t *testing.T) {
 	dc, _ := DecodeJSONL[Record](c)
 	if len(da) != 1 || len(dc) != 1 || da[0].Msg != dc[0].Msg || !da[0].TS.Equal(dc[0].TS) {
 		t.Fatalf("EncodeChunk and EncodeJSONL disagree: %+v vs %+v", da, dc)
+	}
+}
+
+// must unwraps a key builder's (key, error) for fixtures whose names are
+// known good: must(t)(ChunkKey(...)).
+func must(t testing.TB) func(string, error) string {
+	return func(k string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
 	}
 }

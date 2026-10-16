@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -46,38 +47,88 @@ const (
 	FamilyAnalytics Family = "analytics"
 )
 
+// ErrBadKeySegment is every family builder's refusal: an account or app
+// that is not a valid name, or a box or hour that is empty or carries a
+// slash. Writers skip the write on it; readers fail the read. A bad
+// segment never becomes a key, so no box can write apps/<sqid>//... (an
+// app-less route once did exactly that, and hostops.Apps, rightly, refuses
+// to walk a bucket holding it).
+var ErrBadKeySegment = errors.New("applog: refusing to build a key from an empty or invalid segment")
+
+// CheckApp is the account and app half of every family builder's check:
+// the same names hostops.Apps accepts when it walks apps/.
+func CheckApp(acct, app string) error {
+	if !release.ValidAccount(acct) || !release.ValidApp(app) {
+		return fmt.Errorf("%w: account %q, app %q", ErrBadKeySegment, acct, app)
+	}
+	return nil
+}
+
+// CheckSegment refuses a box, hour or date segment that would collapse or
+// split a path level. internal/analytics uses it for its day-file leaf.
+func CheckSegment(what, v string) error {
+	if v == "" || strings.ContainsRune(v, '/') {
+		return fmt.Errorf("%w: %s %q", ErrBadKeySegment, what, v)
+	}
+	return nil
+}
+
 // FamilyPrefix is the app's whole subtree for one family — under
 // release.AppPrefix on purpose (spec §3): it is the app's data, so the
 // owner gate maps onto the prefix and app trash/purge sweeps it for free.
-func FamilyPrefix(fam Family, acct, app string) string {
-	return release.AppPrefix(acct, app) + string(fam) + "/"
+// An invalid account or app is refused (ErrBadKeySegment), never built.
+func FamilyPrefix(fam Family, acct, app string) (string, error) {
+	if err := CheckApp(acct, app); err != nil {
+		return "", err
+	}
+	return release.AppPrefix(acct, app) + string(fam) + "/", nil
 }
 
 // FamilyBoxPrefix is one box's subtree within a family — the unit of
 // write-side ownership: each box prunes only what it wrote.
-func FamilyBoxPrefix(fam Family, acct, app, box string) string {
-	return FamilyPrefix(fam, acct, app) + box + "/"
+func FamilyBoxPrefix(fam Family, acct, app, box string) (string, error) {
+	p, err := FamilyPrefix(fam, acct, app)
+	if err != nil {
+		return "", err
+	}
+	if err := CheckSegment("box", box); err != nil {
+		return "", err
+	}
+	return p + box + "/", nil
 }
 
 // FamilyHourPrefix is one UTC hour within a box's subtree.
-func FamilyHourPrefix(fam Family, acct, app, box, hour string) string {
-	return FamilyBoxPrefix(fam, acct, app, box) + hour + "/"
+func FamilyHourPrefix(fam Family, acct, app, box, hour string) (string, error) {
+	p, err := FamilyBoxPrefix(fam, acct, app, box)
+	if err != nil {
+		return "", err
+	}
+	if err := CheckSegment("hour", hour); err != nil {
+		return "", err
+	}
+	return p + hour + "/", nil
 }
 
 // FamilyChunkKey names one flushed chunk in any family. See ChunkKey for
 // why seq and size live in the key.
-func FamilyChunkKey(fam Family, acct, app, box, hour string, seq uint64, size int) string {
-	return fmt.Sprintf("%s%016d-%d.jsonl.gz", FamilyHourPrefix(fam, acct, app, box, hour), seq, size)
+func FamilyChunkKey(fam Family, acct, app, box, hour string, seq uint64, size int) (string, error) {
+	p, err := FamilyHourPrefix(fam, acct, app, box, hour)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s%016d-%d.jsonl.gz", p, seq, size), nil
 }
 
 // Prefix is the app's whole log subtree: FamilyPrefix for logs.
-func Prefix(acct, app string) string { return FamilyPrefix(FamilyLogs, acct, app) }
+func Prefix(acct, app string) (string, error) { return FamilyPrefix(FamilyLogs, acct, app) }
 
 // BoxPrefix is one box's subtree within an app's logs.
-func BoxPrefix(acct, app, box string) string { return FamilyBoxPrefix(FamilyLogs, acct, app, box) }
+func BoxPrefix(acct, app, box string) (string, error) {
+	return FamilyBoxPrefix(FamilyLogs, acct, app, box)
+}
 
 // HourPrefix is one UTC hour within a box's log subtree.
-func HourPrefix(acct, app, box, hour string) string {
+func HourPrefix(acct, app, box, hour string) (string, error) {
 	return FamilyHourPrefix(FamilyLogs, acct, app, box, hour)
 }
 
@@ -89,7 +140,7 @@ func HourPrefix(acct, app, box, hour string) string {
 // sizes — embedding them costs a suffix, extending the Store interface
 // costs every implementation. Chunks are written once and never appended
 // or rewritten (spec §3).
-func ChunkKey(acct, app, box, hour string, seq uint64, size int) string {
+func ChunkKey(acct, app, box, hour string, seq uint64, size int) (string, error) {
 	return FamilyChunkKey(FamilyLogs, acct, app, box, hour, seq, size)
 }
 

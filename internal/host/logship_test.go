@@ -32,7 +32,7 @@ func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {
 	}
 
 	for _, app := range []applog.AppKey{{Acct: "bde", App: "ledgerpay"}, {Acct: "bab", App: "kass"}} {
-		keys, err := s.List(context.Background(), applog.Prefix(app.Acct, app.App))
+		keys, err := s.List(context.Background(), mustKey(t)(applog.Prefix(app.Acct, app.App)))
 		if err != nil || len(keys) != 1 {
 			t.Fatalf("chunks for %v: %v (%v)", app, keys, err)
 		}
@@ -87,7 +87,7 @@ func TestLogshipPrune(t *testing.T) {
 	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
 
 	put := func(box, hour string, seq uint64, size int) string {
-		key := applog.ChunkKey(k.Acct, k.App, box, hour, seq, size)
+		key := mustKey(t)(applog.ChunkKey(k.Acct, k.App, box, hour, seq, size))
 		if _, err := s.Put(ctx, key, make([]byte, size), ""); err != nil {
 			t.Fatal(err)
 		}
@@ -121,7 +121,7 @@ func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
 	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
-	key := applog.ChunkKey(k.Acct, k.App, "box1", "2026-08-10-11", 1, 10)
+	key := mustKey(t)(applog.ChunkKey(k.Acct, k.App, "box1", "2026-08-10-11", 1, 10))
 	if _, err := s.Put(ctx, key, make([]byte, 10), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -131,5 +131,17 @@ func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	}
 	if !strings.HasPrefix(key, "apps/bde/ledgerpay/logs/") {
 		t.Fatalf("key layout drifted: %s", key)
+	}
+}
+
+// must unwraps a key builder's (key, error) for fixtures whose names are
+// known good: mustKey(t)(ChunkKey(...)).
+func mustKey(t testing.TB) func(string, error) string {
+	return func(k string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
 	}
 }

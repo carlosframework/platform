@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/analytics"
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
 )
@@ -29,7 +30,13 @@ func usageFlush(ctx context.Context, s, raw release.Store, box string, drain fun
 	failed := map[analytics.AppKey][]analytics.Delta{}
 	for k, ds := range am.Drain() {
 		for _, d := range ds {
-			if uerr := analytics.UpsertDay(ctx, raw, k.Acct, k.App, d); uerr != nil {
+			uerr := analytics.UpsertDay(ctx, raw, k.Acct, k.App, d)
+			if errors.Is(uerr, applog.ErrBadKeySegment) {
+				// No key, so no retry can ever land it: drop, never re-queue.
+				unshippable(applog.FamilyAnalytics, k, uerr)
+				continue
+			}
+			if uerr != nil {
 				log.Printf("agent: analytics flush %s/%s %s: %v (re-queued)", k.Acct, k.App, d.Date, uerr)
 				failed[k] = append(failed[k], d)
 			}
