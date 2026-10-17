@@ -44,10 +44,10 @@ func TestUnpublishedCompletionAndRecovery(t *testing.T) {
 	if err := f.a.beginGuard(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.a.endGuard(); err != nil {
+	if err := f.a.endGuard(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.a.checkGuardRecovery(); err != nil {
+	if err := f.a.checkGuardRecovery(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(f.a.floor.Dir, "activation.json")); !os.IsNotExist(err) {
@@ -119,7 +119,7 @@ func TestGuardRecoveryEveryTerminalCrashState(t *testing.T) {
 			marker := filepath.Join(a.floor.Dir, "update-begun.json")
 			completed := filepath.Join(a.floor.Dir, "completed.json")
 			if state != "prepared" {
-				if err := a.floor.Begin(id, a.dataDir); err != nil {
+				if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -157,7 +157,7 @@ func TestGuardRecoveryEveryTerminalCrashState(t *testing.T) {
 			if len(f.calls) != 0 {
 				t.Fatal("recovery executed a binary", f.calls)
 			}
-			if err := a.floor.Begin("next", a.dataDir); err != nil {
+			if err := a.floor.Begin(t.Context(), "next", a.dataDir); err != nil {
 				t.Fatal("subsequent update blocked", err)
 			}
 		})
@@ -168,7 +168,7 @@ func TestGuardRecoveryRetainsMarkerOnInvalidImageOrMarker(t *testing.T) {
 		t.Run(bad, func(t *testing.T) {
 			f, id := guardRecoveryFixture(t)
 			a := f.a
-			if err := a.floor.Begin(id, a.dataDir); err != nil {
+			if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 				t.Fatal(err)
 			}
 			marker := filepath.Join(a.floor.Dir, "update-begun.json")
@@ -230,7 +230,7 @@ func TestGuardRecoveryRefusesControllersAfterBegin(t *testing.T) {
 			t.Run(state.name+"-"+path.name, func(t *testing.T) {
 				f, id := guardRecoveryFixture(t)
 				a := f.a
-				if err := a.floor.Begin(id, a.dataDir); err != nil {
+				if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 					t.Fatal(err)
 				}
 				marker := filepath.Join(a.floor.Dir, "update-begun.json")
@@ -381,7 +381,7 @@ func TestPlan9M8GuardRecoveryRecoversPendingWithoutJournal(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				f, id := guardRecoveryFixture(t)
 				a := f.a
-				if err := a.floor.Begin(id, a.dataDir); err != nil {
+				if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 					t.Fatal(err)
 				}
 				marker := filepath.Join(a.floor.Dir, "update-begun.json")

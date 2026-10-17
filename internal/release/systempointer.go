@@ -37,6 +37,7 @@ type SystemPointer struct {
 type SystemRelease struct {
 	ConsoleArtifacts map[string]SystemArtifact `json:"console_artifacts,omitempty"`
 	ReleaseTag       string                    `json:"release_tag,omitempty"`
+	SeedsProtocol    int                       `json:"seeds_protocol,omitempty"`
 	MovesProtocol    int                       `json:"moves_protocol,omitempty"`
 	Version          string                    `json:"version"`
 	Artifacts        map[string]SystemArtifact `json:"artifacts"` // keyed by "<goos>-<goarch>"

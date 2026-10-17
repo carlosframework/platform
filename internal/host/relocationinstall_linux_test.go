@@ -137,7 +137,7 @@ func (f *installFixture) onBox(r ClaimRuntimeResources, actor hostbox.Actor) {
 	}
 	reg := f.reg
 	t.Cleanup(func() { reg.Close() })
-	if f.inv, err = hostbox.OpenStopInventoryDB(filepath.Join(r.DataDir, ".hostclaims", "inventory.db")); err != nil {
+	if f.inv, err = openLegacyInventory(t, filepath.Join(r.DataDir, ".hostclaims", "inventory.db")); err != nil {
 		t.Fatal(err)
 	}
 	inv := f.inv

@@ -87,7 +87,7 @@ func TestPlan9AUnchangedTransactionRecordsNoCompletion(t *testing.T) {
 			marker := filepath.Join(a.floor.Dir, updateBegunFile)
 			record := filepath.Join(a.dataDir, hostexecDir, "pending.json")
 			if state != "prepared" {
-				if err := a.floor.Begin(id, a.dataDir); err != nil {
+				if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -99,7 +99,7 @@ func TestPlan9AUnchangedTransactionRecordsNoCompletion(t *testing.T) {
 				if err := os.WriteFile(record, []byte(`{"state":"pending"}`), 0600); err != nil {
 					t.Fatal(err)
 				}
-				if err := a.beginExecutableChange("new-build", f.now); !errors.Is(err, errSystemDeferred) {
+				if err := a.beginExecutableChange(t.Context(), "new-build", f.now); !errors.Is(err, errSystemDeferred) {
 					t.Fatalf("late participation = %v", err)
 				}
 			case "abandoned-install":
@@ -133,7 +133,7 @@ func TestPlan9AUnchangedTransactionRecordsNoCompletion(t *testing.T) {
 				}
 			}
 			// The retry begins the same reservation again.
-			if err := a.floor.Begin(id, a.dataDir); err != nil {
+			if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 				t.Fatalf("retry blocked: %v", err)
 			}
 		})
@@ -144,7 +144,7 @@ func TestPlan9AUnchangedTransactionRecordsNoCompletion(t *testing.T) {
 func TestPlan9AForwardFinishRecordsCompletion(t *testing.T) {
 	f, id := plan9aTargetFixture(t)
 	a := f.a
-	if err := a.floor.Begin(id, a.dataDir); err != nil {
+	if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.journal(systemJournal{Phase: systemPhaseGated, Target: "new-build", PrevBuild: "old-build", StartedAt: f.now}); err != nil {
@@ -153,7 +153,7 @@ func TestPlan9AForwardFinishRecordsCompletion(t *testing.T) {
 	if err := os.WriteFile(systemBinaryPath(a.optDir), plan9aNewBody, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.closeGuardJournal(); err != nil {
+	if err := a.closeGuardJournal(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if raw, err := os.ReadFile(filepath.Join(a.floor.Dir, "completed.json")); err != nil || string(raw) != id {
@@ -171,7 +171,7 @@ func TestPlan9ABackwardRecoveryRecordsCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.floor.Begin(id, a.dataDir); err != nil {
+	if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(systemPrevPath(a.optDir), old, 0755); err != nil {
@@ -223,7 +223,7 @@ func TestPlan9ABackwardRecoveryRecordsCompletion(t *testing.T) {
 func TestPlan9ARolledBackMarkerCompletesAfterCrash(t *testing.T) {
 	f, id := plan9aTargetFixture(t)
 	a := f.a
-	if err := a.floor.Begin(id, a.dataDir); err != nil {
+	if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := hostfloor.MarkRolledBack(a.floor.Dir, id); err != nil {
@@ -249,7 +249,7 @@ func TestPlan9ARollbackCloseRefusesForeignMarker(t *testing.T) {
 	if err := a.journal(systemJournal{Phase: systemPhaseUnits, Target: "new-build", PrevBuild: "old-build", StartedAt: f.now}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.closeGuardRollback(); err == nil {
+	if err := a.closeGuardRollback(t.Context()); err == nil {
 		t.Fatal("foreign marker accepted")
 	}
 	if _, err := os.Stat(a.file("journal.json")); err != nil {
@@ -303,7 +303,7 @@ func TestPlan9AGuardArmCreatesControllerDir(t *testing.T) {
 	}
 	verify := a.floor.Participation.VerifyLaunches
 	a.floor.Participation.VerifyLaunches = nil
-	if err := a.floor.Begin(id, a.dataDir); err == nil {
+	if err := a.floor.Begin(t.Context(), id, a.dataDir); err == nil {
 		t.Fatal("precondition: update began without root completeness")
 	}
 	me, err := user.Current()
@@ -324,11 +324,11 @@ func TestPlan9AGuardArmCreatesControllerDir(t *testing.T) {
 	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o770 {
 		t.Fatalf("controller dir = %v, %v", fi, err)
 	}
-	if err := a.floor.Begin(id, a.dataDir); err == nil {
+	if err := a.floor.Begin(t.Context(), id, a.dataDir); err == nil {
 		t.Fatal("agent directory replaced root completeness")
 	}
 	a.floor.Participation.VerifyLaunches = verify
-	if err := a.floor.Begin(id, a.dataDir); err != nil {
+	if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 		t.Fatalf("armed update still refused: %v", err)
 	}
 	lookupServiceUser = func(string) (*user.User, error) { return nil, user.UnknownUserError(serviceUser) }

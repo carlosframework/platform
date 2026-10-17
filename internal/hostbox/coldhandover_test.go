@@ -16,6 +16,14 @@ import (
 )
 
 func TestColdHandoverParksFilesRestoresOwnedRowsAndNeverReplaysOverStartedSuccessor(t *testing.T) {
+	coldHandoverTimers(t, false)
+}
+
+func TestPlan14ColdHandoverAbandonedTimers(t *testing.T) {
+	coldHandoverTimers(t, true)
+}
+
+func coldHandoverTimers(t *testing.T, abandoned bool) {
 	t.Setenv("CARLOS_HOST_CLAIM", "1")
 	source, store, initial := workFixture(t)
 	ctx := t.Context()
@@ -68,12 +76,17 @@ func TestColdHandoverParksFilesRestoresOwnedRowsAndNeverReplaysOverStartedSucces
 	if err != nil {
 		t.Fatal(err)
 	}
-	parker := TypedParker{Roots: map[string]string{"data": source.Guard.DataDir}, ParkedRoot: source.Guard.DataDir, Incarnation: prior.Incarnation, Host: prior.Host, Retirement: "capture"}
+	parker := TypedParker{CapturePersistent: true, Roots: map[string]string{"data": source.Guard.DataDir}, ParkedRoot: source.Guard.DataDir, Incarnation: prior.Incarnation, Host: prior.Host, Retirement: "capture"}
 	artifact, err := parker.CaptureArtifact("data", old.Host+".db", owner.ClaimOwner, ArtifactPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := StopInventory{Complete: true, Host: old.Host, Incarnation: prior.Incarnation, InstallationStamp: prior.Stamp, Box: "box", Enrollment: "enrollment", DirectoryRevision: "1", Entries: []StopInventoryEntry{{Kind: "route", ArtifactID: owner.ClaimRowID, ManagedRoot: "registry", RelativePath: old.Host, RowIdentity: owner.ClaimRowID, Ownership: owner.ClaimOwner, Materialization: "materialized"}, {Kind: "path", ArtifactID: "database", ManagedRoot: "data", RelativePath: artifact.Name, Ownership: artifact.Owner, Materialization: "materialized", Device: artifact.Dev, Inode: artifact.Ino, Type: artifact.Type}}}
+	in := StopInventory{Complete: true, Host: old.Host, Incarnation: prior.Incarnation, InstallationStamp: prior.Stamp, Box: "box", Enrollment: "enrollment", DirectoryRevision: "1", Entries: []StopInventoryEntry{{Kind: "route", ArtifactID: owner.ClaimRowID, ManagedRoot: "registry", RelativePath: old.Host, RowIdentity: owner.ClaimRowID, Ownership: owner.ClaimOwner, Materialization: "materialized"}, {Kind: "path", ArtifactID: "database", ManagedRoot: "data", RelativePath: artifact.Name, Ownership: artifact.Owner, Materialization: "materialized", Identity: artifact.Identity, Device: artifact.Dev, Inode: artifact.Ino, Type: artifact.Type}}}
+	if abandoned {
+		for _, name := range []string{"abandoned", "withdrawn"} {
+			in.Entries = append(in.Entries, StopInventoryEntry{Kind: "timer", ArtifactID: name, ManagedRoot: "registry", RelativePath: old.Host + "/" + name, Ownership: owner.ClaimOwner, RowIdentity: name, Materialization: "intended", TimerRetired: name == "withdrawn"})
+		}
+	}
 	if err = inventory.WriteStopInventory(ctx, in); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +149,7 @@ func TestColdHandoverParksFilesRestoresOwnedRowsAndNeverReplaysOverStartedSucces
 		t.Fatalf("timer bookkeeping not retained: %+v %v", after, err)
 	}
 	retained, err := inventory.ReadInstallation(ctx, old.Host, prior.Incarnation, prior.Stamp)
-	if err != nil || len(retained.Entries) != 2 {
+	if err != nil || len(retained.Entries) != len(in.Entries) {
 		t.Fatal("predecessor inventory discarded")
 	}
 	if err = os.WriteFile(dbPath, []byte("new-runtime-data"), 0600); err != nil {

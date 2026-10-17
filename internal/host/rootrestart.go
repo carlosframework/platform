@@ -22,6 +22,10 @@ import (
 )
 
 type rootRestartChecks struct {
+	unitShape       func(context.Context, string, *registry.Route) error
+	preserveOutcome bool
+	history         func() (*release.RootHistoryPass, error)
+	readLive        func(string) (string, error)
 	legacy          func() (bool, error)
 	legacyLog       *sync.Once
 	legacyReady     func(registry.Route) func() error
@@ -34,6 +38,7 @@ type rootRestartChecks struct {
 	attempts        func() (rootstate.Store, error)
 	rollback        func(context.Context, proofBinding) (proofBinding, error)
 	prepareRollback func(context.Context, proofBinding) (proofBinding, error)
+	recovered       func(context.Context, proofBinding) (proofBinding, error)
 	identity        hostwrite.Identity
 	effect          func(func() error) error
 	verifyOnly      bool
@@ -63,7 +68,21 @@ func productionRootRestartChecks(sys unitSystem, optDir string) rootRestartCheck
 		cached = productionProofBindingSource(s, sys, optDir)
 		return cached, nil
 	}
-	return rootRestartChecks{legacy: legacyRootRestart, legacyLog: &sync.Once{}, targetFile: rootstate.OpenTrustedFile, started: &sync.Map{},
+	return rootRestartChecks{unitShape: rootClaimRestartShape, legacy: legacyRootRestart, legacyLog: &sync.Once{}, targetFile: rootstate.OpenTrustedFile, started: &sync.Map{}, readLive: rootstate.ReadTrustedLink,
+		recovered: func(ctx context.Context, b proofBinding) (proofBinding, error) {
+			s, err := source(ctx)
+			if err != nil {
+				return proofBinding{}, err
+			}
+			return s.recovered(ctx, b)
+		},
+		history: func() (*release.RootHistoryPass, error) {
+			s, err := openDeployStore(context.Background())
+			if err != nil {
+				return nil, err
+			}
+			return openRootHistory(s, optDir)
+		},
 		dispatch: func(ctx context.Context, rt registry.Route) (bool, error) {
 			s, err := source(ctx)
 			if err != nil {
@@ -148,6 +167,9 @@ func checkedUnitRestart(sys unitSystem, optDir string, getenv func(string) strin
 			c.noteLegacy()
 			return legacyCheckedUnitRestart(sys, optDir, getenv, candidate, settled, c)
 		}
+		if err := c.checkUnitShape(context.Background(), candidate.Host, &candidate); err != nil {
+			return err
+		}
 		if c.attempts == nil {
 			return os.ErrPermission
 		}
@@ -175,7 +197,7 @@ func checkedUnitRestart(sys unitSystem, optDir string, getenv func(string) strin
 		if !pointerBoundUnit(before) && (before.ActiveState != "active" || before.MainPID <= 0 || before.MainPID != binding.PID || before.InvocationID != binding.Invocation) {
 			return os.ErrPermission
 		}
-		target, err := filepath.EvalSymlinks(release.LiveLink(optDir, candidate.Host))
+		target, err := c.live(optDir, candidate.Host)
 		if err != nil {
 			return err
 		}
@@ -233,7 +255,7 @@ func checkedUnitRestart(sys unitSystem, optDir string, getenv func(string) strin
 		if err := writeRollbackState(s, rollbackHostKey(candidate.Host)+".previous", captured); err != nil {
 			return err
 		}
-		attempt, err := captureRollback(s, captured, c.now(), unitSettleTimeout(getenv), target, c.identity, targetDigest)
+		attempt, err := historyRestartAttempt(s, captured, c, target, getenv)
 		if err != nil {
 			return err
 		}
@@ -278,7 +300,7 @@ func restartBoundUnit(sys unitSystem, optDir string, getenv func(string) string,
 	if before.ActiveState == "inactive" {
 		return errUnitStopped
 	}
-	want, err := filepath.EvalSymlinks(release.LiveLink(optDir, rt.Host))
+	want, err := c.live(optDir, rt.Host)
 	if err != nil {
 		return err
 	}
@@ -329,9 +351,15 @@ func restartBoundUnit(sys unitSystem, optDir string, getenv func(string) string,
 		return err
 	}
 	var observed proofBinding
+	observe := func() (proofBinding, error) {
+		if rollback && c.recovered != nil {
+			return c.recovered(context.Background(), binding)
+		}
+		return c.host(context.Background(), rt.Host)
+	}
 	var bindingErr error
 	checkedReady := func() error {
-		first, err := c.host(context.Background(), rt.Host)
+		first, err := observe()
 		if err != nil || first.Source != binding.Source || want != release.VersionPath(optDir, first.Route.Account, first.Version, first.Route.App) {
 			bindingErr = errors.Join(errRestartBinding, err)
 			return bindingErr
@@ -347,7 +375,7 @@ func restartBoundUnit(sys unitSystem, optDir string, getenv func(string) string,
 		if err := ready(); err != nil {
 			return err
 		}
-		last, err := c.host(context.Background(), rt.Host)
+		last, err := observe()
 		if err != nil || last.Source != first.Source || last.Version != first.Version || last.Digest != first.Digest || last.Invocation != first.Invocation || last.PID != first.PID || last.Start != first.Start {
 			bindingErr = errors.Join(errRestartBinding, err)
 			return bindingErr
@@ -361,11 +389,14 @@ func restartBoundUnit(sys unitSystem, optDir string, getenv func(string) string,
 	})
 	if err != nil {
 		if bindingErr != nil && !restartEffectFailed(err) {
+			if c.preserveOutcome {
+				return errors.Join(err, bindingErr)
+			}
 			return bindingErr
 		}
 		return err
 	}
-	current, err := c.host(context.Background(), rt.Host)
+	current, err := observe()
 	if err != nil {
 		return errors.Join(errRestartBinding, err)
 	}
@@ -380,6 +411,13 @@ func restartBoundUnit(sys unitSystem, optDir string, getenv func(string) string,
 	return nil
 }
 
+func (c rootRestartChecks) live(optDir, host string) (string, error) {
+	if c.readLive != nil {
+		return c.readLive(release.LiveLink(optDir, host))
+	}
+	return filepath.EvalSymlinks(release.LiveLink(optDir, host))
+}
+
 func rollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir string, getenv func(string) string, checks ...rootRestartChecks) func(string) error {
 	c := productionRootRestartChecks(sys, optDir)
 	if len(checks) == 1 {
@@ -389,6 +427,9 @@ func rollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir string, 
 	return func(host string) (result error) {
 		c := c
 		rt, routeErr := reg.Get(host)
+		if err := c.checkUnitShape(context.Background(), host, rt); err != nil {
+			return err
+		}
 		if rt != nil && (rt.Unit == "" || (c.legacyStart != nil && rt.Hibernate)) {
 			return nil
 		}
@@ -471,7 +512,11 @@ func rollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir string, 
 		if err := writeRollbackState(s, rollbackJournalKey(host), attempt); err != nil {
 			return err
 		}
-		return restartBoundUnit(sys, optDir, getenv, binding, true, nil, c)
+		if err := restartBoundUnit(sys, optDir, getenv, binding, true, nil, c); err != nil {
+			return err
+		}
+		attempt.Verified = true
+		return c.settleHistory(context.Background(), attempt, true)
 	}
 
 }
@@ -479,10 +524,6 @@ func rollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir string, 
 func rootStartRoute(reg *registry.Registry, optDir string, checks rootRestartChecks) func(string) error {
 	checks.legacyStart = systemctlStartUnit
 	return rollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv, checks)
-}
-
-func rootRestartRoute(reg *registry.Registry, optDir string, settled func(registry.Route) error) func(string) error {
-	return rootRestartRouteWith(reg, systemdUnits{}, optDir, os.Getenv, settled, productionRootRestartChecks(systemdUnits{}, optDir))
 }
 
 func rootSelectedRestart(reg *registry.Registry, sys unitSystem, optDir string, getenv func(string) string, settled func(registry.Route) error, checks rootRestartChecks, rollback bool) hostwrite.Callback {
@@ -504,6 +545,9 @@ func rootRestartRouteWith(reg *registry.Registry, sys unitSystem, optDir string,
 	restart := checkedUnitRestart(sys, optDir, getenv, settled, checks)
 	return func(host string) error {
 		rt, err := reg.Get(host)
+		if shapeErr := checks.checkUnitShape(context.Background(), host, rt); shapeErr != nil {
+			return shapeErr
+		}
 		if err != nil || rt == nil || rt.Unit == "" {
 			return restartOrdinaryUnit(sys, host)
 		}

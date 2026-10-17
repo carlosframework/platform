@@ -124,7 +124,7 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 				t.Fatalf("recovered tuple was rewritten: %+v", receipt.Target)
 			}
 			base := t.TempDir()
-			inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(base, "inventory.db"))
+			inventory, err := openLegacyInventory(t, filepath.Join(base, "inventory.db"))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -66,6 +66,7 @@ func WithProductionClaimLaunch(ctx context.Context, handler http.Handler) (http.
 		return nil, &ClaimDependencyError{Contracts: []string{"claim Plan 11 isolated root launch: production claim assembly"}}
 	}
 	a := entry.Assembly
+	root.history = productionCreationHistory
 	wrapped, err := claimLaunchFor(root, a.Identity.Verify, a.ManagedRoots)
 	if err != nil {
 		return nil, err
@@ -74,6 +75,12 @@ func WithProductionClaimLaunch(ctx context.Context, handler http.Handler) (http.
 		return nil, ErrClaimLaunchUnavailable
 	}
 	wrapped.Launch.Local = a.Local
+	wrapped.Launch.history = root.history
+	wrapped.Launch.generations = productionRootGenerations(a.Claims, a.ManagedRoots["opt"])
+	wrapped.Launch.installedProgram = wrapped.Launch.rootInstalledProgram
+	if err := bindProductionClaimUnits(ctx, &wrapped, a); err != nil {
+		return nil, err
+	}
 	return wrapped, nil
 }
 

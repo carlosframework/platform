@@ -57,10 +57,11 @@ func WithProductionMovesHeldRelease(ctx context.Context, handler http.Handler, r
 		continues = a.Wake.Continue
 	}
 	root.HeldRelease = &movesHeldReleaseRoot{
-		OpenRelease:  func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) },
-		Authenticate: root.Root.Stop.Authenticate,
-		Actor:        identity.Verify,
-		Store:        store,
+		generationPins: productionRootGenerationPins(),
+		OpenRelease:    func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) },
+		Authenticate:   root.Root.Stop.Authenticate,
+		Actor:          identity.Verify,
+		Store:          store,
 		Claims: func(ctx context.Context, host string) (hostclaim.Observed, error) {
 			return hostclaim.Read(ctx, store, host)
 		},

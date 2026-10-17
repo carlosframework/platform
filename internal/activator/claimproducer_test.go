@@ -59,3 +59,32 @@ func TestClaimProducerCancellationStopsAndJoinsProcess(t *testing.T) {
 		t.Fatalf("containment closed %d times", containment.closed)
 	}
 }
+
+func TestClaimProducerCancellationRetriesRootSettlement(t *testing.T) {
+	p := &claimProcess{root: true, done: make(chan struct{})}
+	close(p.done)
+	var attempts int
+	p.settle = func(context.Context) error {
+		attempts++
+		if attempts < 3 {
+			return errors.New("root stop temporarily refused")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	p.bindProducer(RoleProducer{Context: ctx, Finish: func(err error) { finished <- err }})
+	cancel()
+	select {
+	case err := <-finished:
+		if err != nil || attempts != 3 {
+			t.Fatalf("completion before root settlement: attempts=%d error=%v", attempts, err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("producer did not retry root settlement")
+	}
+	if err := p.Stop(t.Context()); err != nil || attempts != 3 {
+		t.Fatalf("settled stop was not idempotent: attempts=%d error=%v", attempts, err)
+	}
+}

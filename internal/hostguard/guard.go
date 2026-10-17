@@ -219,6 +219,9 @@ func (r record) admits(c *hostclaim.Claim, captured Captured) error {
 	if captured.Stamp != r.ActiveStamp {
 		return ErrStampMismatch
 	}
+	if migrationAdmissionDenied(r.migrationDenies, r.FenceJournal, captured, c.Holder.Session) {
+		return ErrFenced
+	}
 	if r.ActiveFence != nil && r.ActiveFence.matchesSession(c, captured) {
 		return ErrFenced
 	}

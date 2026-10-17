@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/carlosframework/platform/internal/rootparticipation"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/carlosframework/platform/internal/rootparticipation"
 
 	"github.com/carlosframework/platform/internal/hostfloor"
 )
@@ -35,11 +36,6 @@ type updateBegun struct {
 	At         time.Time `json:"at"`
 }
 
-// hostexecParticipation preserves the legacy region-HA check until root owns a census.
-func hostexecParticipation(dataDir string) error {
-	return hostfloor.CheckParticipation(dataDir, false)
-}
-
 // beginExecutableChange is §5.10's root side, run under the apply lock
 // just before the first box-changing step: write the marker durably, then
 // look for participation. On a refusal the marker is removed again and the
@@ -48,8 +44,8 @@ func hostexecParticipation(dataDir string) error {
 // this one must be retried once the operation ends (spec §5.10: the
 // update is refused and retried later). The agent's leg re-requests a
 // deferred apply on its backoff ladder, at most every five minutes.
-func (a *systemApplier) beginExecutableChange(target string, promotedAt time.Time) error {
-	required, err := a.participationDisk().ParticipationRequired(context.Background())
+func (a *systemApplier) beginExecutableChange(ctx context.Context, target string, promotedAt time.Time) error {
+	required, err := a.participationDisk().ParticipationRequired(ctx)
 	if err != nil {
 		return err
 	}
@@ -77,14 +73,14 @@ func (a *systemApplier) beginExecutableChange(target string, promotedAt time.Tim
 		if json.Unmarshal(raw, &begun) != nil || begun.ID != tx.ID {
 			return hostfloor.ErrFloor
 		}
-		if err := a.controllersIdle(); err != nil {
+		if err := a.controllersIdle(ctx); err != nil {
 			return fmt.Errorf("%w: %v", errSystemDeferred, err)
 		}
 		return nil
 	}
 	if !a.regionHA {
-		return a.participationDisk().WithParticipation(context.Background(), func(l rootparticipation.Ledger) error {
-			return l.BeginUpdate(context.Background(), "system-"+target)
+		return a.participationDisk().WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
+			return l.BeginUpdate(ctx, "system-"+target)
 		}, func() error { return nil })
 	}
 	writeMarker := func() error {
@@ -93,11 +89,11 @@ func (a *systemApplier) beginExecutableChange(target string, promotedAt time.Tim
 		}
 		return writeJSONDurable(updateBegunPath(a.optDir), updateBegun{Target: target, PromotedAt: promotedAt, At: a.ops.now().UTC()}, 0o644)
 	}
-	err = a.participationDisk().BeginParticipation(context.Background(), "system-"+target, a.dataDir, writeMarker, func() error {
+	err = a.participationDisk().BeginParticipation(ctx, "system-"+target, a.dataDir, writeMarker, func() error {
 		if err := writeMarker(); err != nil {
 			return err
 		}
-		if reason := a.participationDisk().CheckParticipation(context.Background(), a.dataDir, false); reason != nil {
+		if reason := a.participationDisk().CheckParticipation(ctx, a.dataDir, false); reason != nil {
 			if err := a.clearLegacyUpdateBegun(); err != nil {
 				a.ops.logf("system apply: %v", err)
 			}
@@ -112,20 +108,20 @@ func (a *systemApplier) beginExecutableChange(target string, promotedAt time.Tim
 }
 
 // clearUpdateBegun removes both markers only after positive root settlement.
-func (a *systemApplier) clearUpdateBegun() error {
-	return a.participationDisk().WithParticipation(context.Background(), func(l rootparticipation.Ledger) error {
+func (a *systemApplier) clearUpdateBegun(ctx context.Context) error {
+	return a.participationDisk().WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
 		id, err := l.UpdateID()
 		if errors.Is(err, os.ErrNotExist) {
 			if _, e := os.Lstat(updateBegunPath(a.optDir)); errors.Is(e, os.ErrNotExist) {
 				return nil
 			}
 			id = "recover-legacy"
-			err = l.BeginUpdate(context.Background(), id)
+			err = l.BeginUpdate(ctx, id)
 		}
 		if err != nil {
 			return err
 		}
-		return l.EndUpdateWith(context.Background(), id, func() error {
+		return l.EndUpdateWith(ctx, id, func() error {
 			if _, e := os.Lstat(updateBegunPath(a.optDir)); errors.Is(e, os.ErrNotExist) {
 				return nil
 			}
@@ -150,14 +146,14 @@ func (a *systemApplier) clearLegacyUpdateBegun() error {
 // got past its first step. A kept journal (a rollback that could not
 // finish) keeps the marker with it. Run with or without CARLOS_REGION_HA,
 // so a marker left behind after the flag is turned off still goes.
-func (a *systemApplier) settleUpdateBegun() {
+func (a *systemApplier) settleUpdateBegun(ctx context.Context) {
 	if active, err := a.activeFloor(); err != nil || active {
 		return
 	}
 	if j, err := readSystemJournal(a.optDir); err != nil || j != nil {
 		return
 	}
-	if err := a.clearUpdateBegun(); err != nil {
+	if err := a.clearUpdateBegun(ctx); err != nil {
 		a.ops.logf("system apply: %v", err)
 	}
 }
@@ -168,7 +164,7 @@ func (a *systemApplier) settleUpdateBegun() {
 // completion that follows is recorded for an image that is not the target
 // (Opus re-review M1-4). A marker for another transaction refuses and keeps
 // the journal. With no armed floor this is closeGuardJournal, as on main.
-func (a *systemApplier) closeGuardRollback() error {
+func (a *systemApplier) closeGuardRollback(ctx context.Context) error {
 	active, err := a.activeFloor()
 	if err != nil {
 		return err
@@ -184,7 +180,7 @@ func (a *systemApplier) closeGuardRollback() error {
 			return err
 		}
 	}
-	return a.closeGuardJournal()
+	return a.closeGuardJournal(ctx)
 }
 
 func (a *systemApplier) participationDisk() hostfloor.Disk {
@@ -194,8 +190,8 @@ func (a *systemApplier) participationDisk() hostfloor.Disk {
 	return hostfloor.Disk{Participation: a.participation}
 }
 
-func (a *systemApplier) checkUnarmedParticipationRecovery() error {
-	required, err := a.participationDisk().ParticipationRequired(context.Background())
+func (a *systemApplier) checkUnarmedParticipationRecovery(ctx context.Context) error {
+	required, err := a.participationDisk().ParticipationRequired(ctx)
 	if err != nil || !required {
 		return err
 	}
@@ -204,8 +200,15 @@ func (a *systemApplier) checkUnarmedParticipationRecovery() error {
 		return err
 	}
 	recover, reserve := false, false
-	err = a.participationDisk().WithParticipation(context.Background(), func(l rootparticipation.Ledger) error {
-		_, err := l.UpdateID()
+	err = a.participationDisk().WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
+		c, err := l.RecoveryCensus()
+		if err != nil {
+			return err
+		}
+		if c.Pending == "acquisition" {
+			recover = true
+		}
+		_, err = l.UpdateID()
 		if errors.Is(err, os.ErrNotExist) {
 			if j == nil {
 				return nil
@@ -221,12 +224,14 @@ func (a *systemApplier) checkUnarmedParticipationRecovery() error {
 		return err
 	}
 	if recover {
-		if err := a.controllersRecovered(); err != nil {
+		if err := a.controllersRecovered(ctx); err != nil {
 			return err
 		}
 	}
 	if reserve {
-		return a.participationDisk().WithParticipation(context.Background(), func(l rootparticipation.Ledger) error { return l.BeginUpdate(context.Background(), "recover-system") }, func() error { return nil })
+		return a.participationDisk().WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
+			return l.BeginUpdate(ctx, "recover-system")
+		}, func() error { return nil })
 	}
 	return nil
 }

@@ -309,6 +309,8 @@ type edgesFile struct {
 	// MovesFloorMinRelease is the min_release of the floor armed on this box
 	// (<DataDir>/.moves/floor.min-release); absent: none armed.
 	MovesFloorMinRelease string `json:"moves_floor_min_release,omitempty"`
+	MovesFloorState      string `json:"moves_floor_state,omitempty"`
+	MovesFloorGeneration uint64 `json:"moves_floor_generation,omitempty"`
 	// PrevRelease is carlos.prev's release (carlos.prev.version); "none"
 	// when there is no carlos.prev; absent when it is unknown.
 	PrevRelease string `json:"prev_release,omitempty"`
@@ -321,6 +323,8 @@ type edgesFile struct {
 	// (a build that cannot place a seed). SeedsFloorMinRelease is the
 	// armed seeds floor's min_release (absent: not armed), and
 	// PrevSeedsAllowedFor the floor carlos.prev was judged at or above.
+	SeedsFloorState      string `json:"seeds_floor_state,omitempty"`
+	SeedsFloorGeneration uint64 `json:"seeds_floor_generation,omitempty"`
 	SeedsProtocol        int    `json:"seeds_protocol"`
 	SeedsFloorMinRelease string `json:"seeds_floor_min_release,omitempty"`
 	PrevSeedsAllowedFor  string `json:"prev_seeds_allowed_for,omitempty"`

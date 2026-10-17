@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/hostfloor"
@@ -60,7 +59,14 @@ func (s *proofBindingSource) trustedBytes(path string) ([]byte, proofUnitFile, e
 	if len(raw) > rootstate.MaxRecord {
 		return nil, proofUnitFile{}, os.ErrPermission
 	}
-	return raw, proofUnitFile{Path: path, Identity: identity}, nil
+	file := proofUnitFile{Path: path, Identity: identity}
+	if s.persistent != nil {
+		file.Persistent, err = s.persistent(f)
+		if err != nil {
+			return nil, proofUnitFile{}, err
+		}
+	}
+	return raw, file, nil
 }
 
 func (s *proofBindingSource) record(ctx context.Context, host string) (proofRecord, error) {
@@ -80,7 +86,13 @@ func (s *proofBindingSource) record(ctx context.Context, host string) (proofReco
 			return nil, err
 		}
 		evidence = append(evidence, file)
-		identity, _ := json.Marshal(file)
+		identity := proofFileSource(file)
+		if file.Persistent.Boot == "" {
+			identity, _ = json.Marshal(struct {
+				Path     string
+				Identity rootstate.FileIdentity
+			}{file.Path, file.Identity})
+		}
 		hash.Write(identity)
 		hash.Write(raw)
 		return raw, nil
@@ -142,62 +154,11 @@ func (s *proofBindingSource) record(ctx context.Context, host string) (proofReco
 	return proofRecord{record: rec, key: s.namedPath, revision: hex.EncodeToString(hash.Sum(nil)), execPath: execPath, local: true, files: evidence}, nil
 }
 
-func (s *proofBindingSource) capturedVersion(host, source, exe, digest string) bool {
-	if s.attempts == nil {
-		return false
-	}
-	store, err := s.attempts()
-	if err != nil {
-		return false
-	}
-	defer store.Close()
-	now := time.Now()
-	if s.now != nil {
-		now = s.now()
-	}
-	attempt, binding, err := loadRollback(store, host, now)
-	return err == nil && binding.Source == source && attempt.Target == exe && attempt.TargetDigest == digest && !attempt.Failed && !attempt.Recovering
-}
-
 func proofExecPath(b proofBinding, opt string) string {
 	if b.ExecPath != "" {
 		return b.ExecPath
 	}
 	return release.LiveLink(opt, b.Route.Host)
-}
-
-func (s *proofBindingSource) installedConsoleVersion(version, digest string) bool {
-	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
-	if err != nil {
-		return false
-	}
-	dir, err := rootstate.Open(filepath.Join(s.optDir, "system", "guard", "identities"), false, true)
-	if err != nil {
-		return false
-	}
-	defer dir.Close()
-	names, err := dir.Names()
-	if err != nil {
-		return false
-	}
-	for _, name := range names {
-		if !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		raw, err := dir.Read(name)
-		if err != nil {
-			return false
-		}
-		p, err := release.VerifySystemIdentity(pub, raw)
-		if err != nil {
-			return false
-		}
-		artifact, ok := p.Current.ConsoleArtifacts[release.AdoptPlatform()]
-		if ok && p.Current.Version == version && artifact.SHA256 == digest && name == p.Current.ReleaseTag+".json" {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *proofBindingSource) findRecord(ctx context.Context, host string) (*provision.Record, string, error) {

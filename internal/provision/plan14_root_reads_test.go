@@ -806,6 +806,19 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "8198674d8809ef90ecebac55324bfd75e69fb3d73bc27b942f29ca2f43e3fe8d"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	// Track E precedes Part 3, which records their merged declarations.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-e.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-p3.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-activation-tools.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {
@@ -1006,7 +1019,13 @@ func checkRootReadDeclarations(scan rootReadScan, inv rootReadInventory) []strin
 			errs = append(errs, "changed reclassified declaration "+key)
 		}
 	}
-	for key := range inv.Removed {
+	for key, removal := range inv.Removed {
+		if strings.HasSuffix(removal, ";census-ruling-J4") || strings.HasSuffix(removal, ";census-ruling-activation-tools-removal") {
+			if _, exists := scan.Declarations[key]; exists || inv.Entries[key].Class != "" {
+				errs = append(errs, "removed declaration still present "+key)
+			}
+			continue
+		}
 		if _, ok := inv.Frozen[key]; !ok {
 			errs = append(errs, "removal of unfrozen declaration "+key)
 		}
@@ -1023,4 +1042,50 @@ func rootReadScanned(scan rootReadScan, key string) bool {
 		}
 	}
 	return false
+}
+
+func TestPlan14J4RemovalRequiresAbsentDeclaration(t *testing.T) {
+	key := "root.go:dead"
+	scan := rootReadScan{Declarations: map[string]string{}}
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Removed: map[string]string{key: "E2;census-ruling-J4"}}
+	if errs := checkRootReadDeclarations(scan, inv); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	scan.Declarations[key] = "digest"
+	if len(checkRootReadDeclarations(scan, inv)) == 0 {
+		t.Fatal("live removed declaration accepted")
+	}
+	delete(scan.Declarations, key)
+	inv.Entries[key] = classifiedRootRead{Class: "authority"}
+	if len(checkRootReadDeclarations(scan, inv)) == 0 {
+		t.Fatal("retained removed row accepted")
+	}
+	delete(inv.Entries, key)
+	inv.Removed[key] = "E2;unruled"
+	if len(checkRootReadDeclarations(scan, inv)) == 0 {
+		t.Fatal("unruled removal accepted")
+	}
+}
+
+func TestPlan14ActivationToolsRemovalRequiresAbsentDeclaration(t *testing.T) {
+	key := "root.go:dead"
+	scan := rootReadScan{Declarations: map[string]string{}}
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Removed: map[string]string{key: "G,J4;census-ruling-activation-tools-removal"}}
+	if errs := checkRootReadDeclarations(scan, inv); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	scan.Declarations[key] = "digest"
+	if len(checkRootReadDeclarations(scan, inv)) == 0 {
+		t.Fatal("live removed declaration accepted")
+	}
+	delete(scan.Declarations, key)
+	inv.Entries[key] = classifiedRootRead{Class: "authority"}
+	if len(checkRootReadDeclarations(scan, inv)) == 0 {
+		t.Fatal("retained removed row accepted")
+	}
+	delete(inv.Entries, key)
+	inv.Removed[key] = "E2;unruled"
+	if len(checkRootReadDeclarations(scan, inv)) == 0 {
+		t.Fatal("unruled removal accepted")
+	}
 }

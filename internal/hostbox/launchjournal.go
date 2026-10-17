@@ -20,6 +20,7 @@ type LaunchGroup struct {
 	InvocationID  string
 }
 type LaunchReservation struct {
+	NeverIntended                                       bool `json:",omitempty"`
 	ID, Role, InvocationID, Inputs, State, ProcessStart string
 	Target                                              hostguard.FenceTarget
 	Group                                               LaunchGroup
@@ -252,7 +253,7 @@ func (j *LaunchJournal) Reserve(ctx context.Context, r LaunchReservation) error 
 		return err
 	}
 
-	if r.ID == "" || r.Role == "" || r.InvocationID == "" || r.Inputs == "" || r.Group.RelativePath == "" || r.Group.Device == 0 || r.Group.Inode == 0 || r.Executable.Device == 0 || r.Executable.Inode == 0 || r.State != "" || r.PID != 0 || r.Group.InvocationID != r.InvocationID {
+	if r.NeverIntended || r.ID == "" || r.Role == "" || r.InvocationID == "" || r.Inputs == "" || r.Group.RelativePath == "" || r.Group.Device == 0 || r.Group.Inode == 0 || r.Executable.Device == 0 || r.Executable.Inode == 0 || r.State != "" || r.PID != 0 || r.Group.InvocationID != r.InvocationID {
 		return ErrUnsupported
 	}
 	return j.mutate(ctx, r.Target, func(in *LaunchInventory) error {

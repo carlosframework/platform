@@ -25,7 +25,11 @@ func (u ClaimUnits) launchPaths(host string) (string, string, error) {
 	if !provision.ValidHostShape(host) {
 		return "", "", ErrClaimUnit
 	}
-	return filepath.Join(u.ExeRoot, ".claim", provision.InstanceID(host)), filepath.Join(u.UnitRoot, UnitName(RoleRun, host)+".d"), nil
+	unit, _, err := u.Placement(host)
+	if err != nil {
+		return "", "", err
+	}
+	return filepath.Join(u.ExeRoot, ".claim", provision.InstanceID(host)), filepath.Join(u.UnitRoot, unit+".d"), nil
 }
 
 func (u ClaimUnits) freezeLaunch(ctx context.Context, host string, launch Launch) error {

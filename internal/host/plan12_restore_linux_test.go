@@ -147,7 +147,7 @@ func TestPlan12RecoveryRestoreSourceDatabase(t *testing.T) {
 			if e = unix.Lstat(filepath.Dir(db), &stat); e != nil {
 				t.Fatal(e)
 			}
-			inv.Entries = append(inv.Entries, hostbox.StopInventoryEntry{Kind: "path", ArtifactID: "state", ManagedRoot: "data", RelativePath: dirRel, Ownership: "old-owner", Device: uint64(stat.Dev), Inode: stat.Ino, Type: unix.S_IFDIR, Materialization: "materialized"})
+			inv.Entries = append(inv.Entries, hostbox.StopInventoryEntry{Identity: inventoryIdentityFixture(t, f.guard.DataDir, dirRel), Kind: "path", ArtifactID: "state", ManagedRoot: "data", RelativePath: dirRel, Ownership: "old-owner", Device: uint64(stat.Dev), Inode: stat.Ino, Type: unix.S_IFDIR, Materialization: "materialized"})
 			if e = h.Inventory.WriteStopInventory(t.Context(), inv); e != nil {
 				t.Fatal(e)
 			}
@@ -157,7 +157,7 @@ func TestPlan12RecoveryRestoreSourceDatabase(t *testing.T) {
 			}
 			c.wake.Prelaunch, c.wake.PrepareState = roles.Prelaunch, roles.PrepareState
 			if name == "missing-inventory" {
-				replacement, e := hostbox.OpenStopInventoryDB(filepath.Join(t.TempDir(), "empty.db"))
+				replacement, e := openLegacyInventory(t, filepath.Join(t.TempDir(), "empty.db"))
 				if e != nil {
 					t.Fatal(e)
 				}

@@ -8,6 +8,14 @@ import (
 )
 
 func (g Guard) PendingFences(ctx context.Context) ([]FenceTarget, error) {
+	return g.pendingFences(ctx, true)
+}
+
+func (g Guard) PendingStopFences(ctx context.Context) ([]FenceTarget, error) {
+	return g.pendingFences(ctx, false)
+}
+
+func (g Guard) pendingFences(ctx context.Context, handovers bool) ([]FenceTarget, error) {
 	if g.FenceView != nil {
 		return nil, ErrUnsupported
 	}
@@ -26,7 +34,7 @@ func (g Guard) PendingFences(ctx context.Context) ([]FenceTarget, error) {
 			if err != nil {
 				return err
 			}
-			if r.ActiveFence == nil {
+			if r.ActiveFence == nil || (!handovers && r.root && r.barrier != nil && *r.barrier == *r.ActiveFence) {
 				return nil
 			}
 			for _, receipt := range r.FenceJournal {

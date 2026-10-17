@@ -23,11 +23,13 @@ import (
 // idle. Root calls it only after validating the reservation under the host
 // guard; it adds no request surface of its own.
 type ClaimUnits struct {
-	Systemctl  func(context.Context, ...string) (string, error)
-	CgroupRoot string
-	ExeRoot    string
-	UnitRoot   string
-	DataRoot   string
+	BoundHost, BoundUnit string
+	BoundAddr            string
+	Systemctl            func(context.Context, ...string) (string, error)
+	CgroupRoot           string
+	ExeRoot              string
+	UnitRoot             string
+	DataRoot             string
 	// Room is the disk floor check; nil skips it, as a nil Statfs does.
 	Room       func() error
 	WaitBudget time.Duration
@@ -94,7 +96,11 @@ func (u ClaimUnits) show(ctx context.Context, unit string, props ...string) (map
 
 // cgroupEmpty reads the unit's cgroup.events: an absent group is empty.
 func (u ClaimUnits) cgroupEmpty(host string) error {
-	events := filepath.Join(u.CgroupRoot, parentSlices, SliceName(host), UnitName(RoleRun, host), "cgroup.events")
+	_, group, err := u.Placement(host)
+	if err != nil {
+		return err
+	}
+	events := filepath.Join(u.CgroupRoot, group, "cgroup.events")
 	b, err := os.ReadFile(events)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -133,7 +139,13 @@ func (u ClaimUnits) start(ctx context.Context, in ClaimUnit, launch *Launch, che
 		!filepath.IsAbs(in.Executable) || filepath.Clean(in.Executable) != in.Executable || in.Executable == SystemBinary || strings.HasPrefix(in.Executable, LiveDir+"/") {
 		return ClaimUnitStarted{}, ErrClaimUnit
 	}
-	unit := UnitName(RoleRun, in.Host)
+	unit, group, err := u.Placement(in.Host)
+	if err != nil {
+		return ClaimUnitStarted{}, err
+	}
+	if u.BoundUnit != "" && (permit == nil || launch == nil || check == nil) {
+		return ClaimUnitStarted{}, ErrClaimUnit
+	}
 	before, err := u.show(ctx, unit, "ActiveState", "InvocationID")
 	if err != nil {
 		return ClaimUnitStarted{}, err
@@ -155,9 +167,13 @@ func (u ClaimUnits) start(ctx context.Context, in ClaimUnit, launch *Launch, che
 	if err := sliceTier(ctx, u.Systemctl, in.Host, tier); err != nil {
 		return ClaimUnitStarted{}, err
 	}
+	var invocation string
 	refuse := func(cause error) (ClaimUnitStarted, error) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.budget())
 		defer cancel()
+		if u.BoundUnit != "" {
+			return ClaimUnitStarted{}, errors.Join(cause, u.StopInvocation(cleanup, in.Host, invocation))
+		}
 		return ClaimUnitStarted{}, errors.Join(cause, u.Stop(cleanup, in.Host))
 	}
 	if launch != nil {
@@ -183,7 +199,6 @@ func (u ClaimUnits) start(ctx context.Context, in ClaimUnit, launch *Launch, che
 	}
 	ready, cancel := context.WithTimeout(ctx, u.budget())
 	defer cancel()
-	var invocation string
 	for {
 		after, err := u.show(ready, unit, "InvocationID", "MainPID", "ControlGroup", "ActiveState")
 		if err != nil {
@@ -198,10 +213,10 @@ func (u ClaimUnits) start(ctx context.Context, in ClaimUnit, launch *Launch, che
 		}
 		pid, _ := strconv.Atoi(after["MainPID"])
 		if id != "" && pid > 0 && after["ActiveState"] == "active" {
-			if after["ControlGroup"] != "/"+ClaimUnitControlGroup(in.Host) {
+			if after["ControlGroup"] != "/"+group {
 				return refuse(ErrClaimUnit)
 			}
-			started := ClaimUnitStarted{Unit: unit, InvocationID: id, ControlGroup: ClaimUnitControlGroup(in.Host), MainPID: pid}
+			started := ClaimUnitStarted{Unit: unit, InvocationID: id, ControlGroup: group, MainPID: pid}
 			if gate != nil {
 				if err := gate.authorize(ready, u, &started, check); err != nil {
 					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.budget())
@@ -229,7 +244,10 @@ func (u ClaimUnits) Stop(ctx context.Context, host string) error {
 	if u.Systemctl == nil || u.CgroupRoot == "" || !provision.ValidHostShape(host) {
 		return ErrClaimUnit
 	}
-	unit := UnitName(RoleRun, host)
+	unit, _, err := u.Placement(host)
+	if err != nil {
+		return err
+	}
 	if out, err := u.Systemctl(ctx, "stop", unit); err != nil {
 		return fmt.Errorf("stop %s: %s: %w", unit, strings.TrimSpace(out), err)
 	}
@@ -259,11 +277,15 @@ func (u ClaimUnits) Gone(ctx context.Context, host, invocation string) error {
 	if u.Systemctl == nil || u.CgroupRoot == "" || !provision.ValidHostShape(host) {
 		return ErrClaimUnit
 	}
-	state, err := u.show(ctx, UnitName(RoleRun, host), "ActiveState", "InvocationID")
+	unit, _, err := u.Placement(host)
 	if err != nil {
 		return err
 	}
-	if invocation != "" && state["InvocationID"] != "" && state["InvocationID"] != invocation {
+	state, err := u.show(ctx, unit, "ActiveState", "InvocationID")
+	if err != nil {
+		return err
+	}
+	if u.BoundUnit == "" && invocation != "" && state["InvocationID"] != "" && state["InvocationID"] != invocation {
 		return nil
 	}
 	if !idleState(state["ActiveState"]) {
@@ -294,6 +316,12 @@ func DiskRoom(dataRoot string) func() error {
 func (u ClaimUnits) Same(ctx context.Context, s ClaimUnitStarted) error {
 	if u.Systemctl == nil || s.Unit == "" || s.InvocationID == "" || s.MainPID <= 0 {
 		return ErrClaimUnit
+	}
+	if u.BoundUnit != "" {
+		unit, group, err := u.Placement(u.BoundHost)
+		if err != nil || s.Unit != unit || s.ControlGroup != group {
+			return ErrClaimUnit
+		}
 	}
 	state, err := u.show(ctx, s.Unit, "InvocationID", "MainPID", "ControlGroup", "ActiveState")
 	if err != nil {

@@ -3,16 +3,28 @@ package hostguard
 import "context"
 
 type FenceView struct {
-	Schema       int
-	Host         string
-	Captured     Captured
-	Installation RootInstallation
-	Retired      []Captured
-	Pending      *FenceTarget
-	Receipts     []FenceReceipt
-	Barrier      *FenceTarget
+	MigrationDenies []MigrationDeny
+	Schema          int
+	Host            string
+	Captured        Captured
+	Installation    RootInstallation
+	Retired         []Captured
+	Pending         *FenceTarget
+	Receipts        []FenceReceipt
+	Barrier         *FenceTarget
 }
 type FenceViewProvider func(context.Context, string, Captured) (FenceView, error)
+
+// Installation reads one atomic root record without acquiring the host lock.
+// A caller using it to authorize an effect must hold Guard.With's exclusion.
+// It does not confer admission or replace the guard's fresh claim checks.
+func (a *RootAuthority) Installation(ctx context.Context, host string, captured Captured) (RootInstallation, error) {
+	if err := ctx.Err(); err != nil {
+		return RootInstallation{}, err
+	}
+	v, err := a.viewLocked(host, captured)
+	return v.Installation, err
+}
 
 func (a *RootAuthority) View(ctx context.Context, host string, captured Captured) (FenceView, error) {
 	if err := ctx.Err(); err != nil {
@@ -46,7 +58,7 @@ func (a *RootAuthority) viewLocked(host string, captured Captured) (FenceView, e
 	if !known {
 		return FenceView{}, ErrStampMismatch
 	}
-	return FenceView{Schema: 1, Host: host, Captured: captured, Installation: r.installation, Retired: r.rootRetired, Pending: r.ActiveFence, Receipts: r.FenceJournal, Barrier: r.barrier}, nil
+	return FenceView{MigrationDenies: r.migrationDenies, Schema: 1, Host: host, Captured: captured, Installation: r.installation, Retired: r.rootRetired, Pending: r.ActiveFence, Receipts: r.FenceJournal, Barrier: r.barrier}, nil
 }
 func (v FenceView) validate(host string, c Captured) error {
 	if v.Schema != 1 || v.Host != host || v.Installation.Host != host || v.Installation.Migration == 0 || v.Captured != c {
@@ -77,6 +89,9 @@ func (v FenceView) admit(host string, c Captured, claimSession uint64) error {
 			return ErrRetiredStamp
 		}
 	}
+	if migrationAdmissionDenied(v.MigrationDenies, v.Receipts, c, claimSession) {
+		return ErrFenced
+	}
 	if v.Barrier != nil {
 		return ErrFenced
 	}
@@ -104,6 +119,6 @@ func (g Guard) fenceLocked(ctx context.Context, host string, c Captured, fn func
 	if err := view.validate(host, c); err != nil {
 		return err
 	}
-	r := record{V: 1, Host: host, Incarnation: view.Installation.Incarnation, ActiveStamp: view.Installation.Stamp, ActiveFence: view.Pending, FenceJournal: view.Receipts, root: true, installation: view.Installation, rootRetired: view.Retired, barrier: view.Barrier}
+	r := record{migrationDenies: view.MigrationDenies, V: 1, Host: host, Incarnation: view.Installation.Incarnation, ActiveStamp: view.Installation.Stamp, ActiveFence: view.Pending, FenceJournal: view.Receipts, root: true, installation: view.Installation, rootRetired: view.Retired, barrier: view.Barrier}
 	return fn(&recordDir{snapshot: &r})
 }

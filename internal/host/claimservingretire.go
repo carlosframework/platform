@@ -211,7 +211,7 @@ func (r *claimServingArtifactRetirement) BeforeLegacyInstall(ctx context.Context
 	if stamp != 0 {
 		return r.Recover(ctx, admitted, in)
 	}
-	prior := servingLegacyPredecessor{Session: in.Admission.ObservedSession, Generation: in.Admission.ObservedGeneration, Empty: in.Empty}
+	prior := servingLegacyPredecessor{Session: in.Admission.ObservedSession, Generation: in.Admission.ObservedGeneration, Empty: in.Empty && in.Admission.ObservedSession == 0}
 	if (prior.Session == 0) != (prior.Generation == "") || prior.Session >= current.Session || (prior.Empty && prior.Session != 0) {
 		return hostbox.ErrChanged
 	}

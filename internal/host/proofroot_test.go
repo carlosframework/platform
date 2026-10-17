@@ -73,6 +73,7 @@ func newProofRootEnv(t *testing.T, policy func(keyFile string) string) *proofRoo
 	units := &fakeUnits{shows: []unitProps{{ActiveState: "active", InvocationID: "i1", MainPID: 7,
 		ExecPath: release.LiveLink(opt, observedHost), ActiveEnterTimestamp: e.now.Add(-20 * time.Minute)}}}
 	e.root = proofRoot{
+		mintCensus: func() (bool, error) { return true, nil },
 		obs: proofObserver{sys: units, procExe: func(int) string { return staged }, optDir: opt,
 			now: func() time.Time { return e.now }, resolve: proofFixtureResolver(rt), ready: func(registry.Route) func() error { return func() error { return nil } }},
 		reg: reg, store: e.store, bakeDir: bake, policyPath: policyPath, readKey: readProvingKey,
@@ -456,4 +457,30 @@ func TestProofRootReusesAnUnchangedObservation(t *testing.T) {
 func sha256Hex(s string) string {
 	h := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(h[:])
+}
+
+func TestPlan14NoCensusProofKeepsMain(t *testing.T) {
+	for _, flag := range []string{"", "1"} {
+		t.Run("flag="+flag, func(t *testing.T) {
+			t.Setenv("CARLOS_HOST_CLAIM", flag)
+			e := newProofRootEnv(t, provePolicy)
+			e.root.mintCensus = nil
+			before, _ := os.ReadDir(e.bake)
+			history, err := configureRootProof(&e.root, rootRestartChecks{legacy: func() (bool, error) { return true, nil }}, func() (*release.RootHistoryPass, error) {
+				t.Fatal("no-census history creation")
+				return nil, os.ErrPermission
+			})
+			if err != nil || history != nil || e.root.recordProgram != nil || e.root.refusals != nil || e.root.mintCensus != nil {
+				t.Fatal("new root policy on legacy box", err)
+			}
+			after, _ := os.ReadDir(e.bake)
+			if len(before) != len(after) {
+				t.Fatal("configuration wrote state")
+			}
+			e.root.run(t.Context())
+			if e.proof(t) == nil {
+				t.Fatal("legacy proving box stopped minting", e.logs)
+			}
+		})
+	}
 }

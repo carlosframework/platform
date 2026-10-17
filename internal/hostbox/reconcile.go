@@ -20,6 +20,7 @@ type RecordSelection struct {
 }
 type Reconciler struct {
 	PrepareInventory func(context.Context, RecordSelection, hostguard.Captured) error
+	Prepare          func(context.Context, hostclaim.Observed) error
 	HomeRegion       string
 	Claims           release.Store
 	Guard            hostguard.Guard
@@ -299,6 +300,11 @@ func (r Reconciler) installWithWork(ctx context.Context, selected RecordSelectio
 	}
 	if dec != nil && dec.holdOnly {
 		return r.holdOnly(ctx, selected, dec.row)
+	}
+	if r.Prepare != nil {
+		if err := r.Prepare(ctx, obs); err != nil {
+			return err
+		}
 	}
 	// Activate's participant callback is not an admission validator for executors.
 	// The reader validates EVERY fresh read while Activate holds hostguard.

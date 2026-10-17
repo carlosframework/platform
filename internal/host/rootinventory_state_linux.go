@@ -106,7 +106,7 @@ func (a *ClaimRoleAssembly) prepareStateInventory(in ClaimLaunchInputs, inventor
 			return false, hostbox.ErrTypedInventory
 		}
 		e := inventory.Entries[index]
-		if e.Materialization != "materialized" || stat.Mode&unix.S_IFMT != unix.S_IFDIR || uint64(stat.Dev) != e.Device || stat.Ino != e.Inode {
+		if e.Materialization != "materialized" || stat.Mode&unix.S_IFMT != unix.S_IFDIR || verifyPreparedStateIdentity(root, e) != nil {
 			return false, hostbox.ErrTypedInventory
 		}
 		return false, nil
@@ -132,9 +132,28 @@ func (a *ClaimRoleAssembly) prepareStateInventory(in ClaimLaunchInputs, inventor
 		return false, err
 	}
 	entry := &inventory.Entries[index]
-	entry.Device = uint64(stat.Dev)
-	entry.Inode = stat.Ino
+	entry.Identity, err = hostbox.CaptureInventoryIdentity(root, relative)
+	if err != nil {
+		return false, err
+	}
+	entry.Device = entry.Identity.Device
+	entry.Inode = entry.Identity.Inode
 	entry.Type = unix.S_IFDIR
 	entry.Materialization = "materialized"
 	return true, nil
+}
+
+func verifyPreparedStateIdentity(root string, e hostbox.StopInventoryEntry) error {
+	if err := hostbox.VerifyInventoryIdentity(root, e); err == nil || !errors.Is(err, hostbox.ErrChanged) {
+		return err
+	}
+	current, err := hostbox.CaptureInventoryIdentity(root, e.RelativePath)
+	if err != nil {
+		return err
+	}
+	if e.Identity.Device != e.Device || e.Identity.Inode != e.Inode || e.Identity.Mode&unix.S_IFMT != e.Type ||
+		current.Boot != e.Identity.Boot || current.SameMountNamespace(e.Identity) || !current.Same(e.Identity) {
+		return hostbox.ErrChanged
+	}
+	return nil
 }

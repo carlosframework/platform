@@ -46,7 +46,14 @@ func RunSystemGuardExec(args []string) {
 			return
 		}
 	}
-	if policy.Mode != "unpublished" {
+	networkFree := false
+	if args[0] == "recover" {
+		_, networkFree, err = rootMovesFloorIdentity()
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	if policy.Mode != "unpublished" && !networkFree {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		store, pub, e := openSystemStore(ctx)
 		if e == nil {
@@ -84,6 +91,25 @@ func RunSystemGuardExec(args []string) {
 		args = []string{"agent"}
 	default:
 		log.Fatal(hostfloor.ErrFloor)
+	}
+	if component == "router" && len(args) > 1 && args[0] == "system" {
+		id, required, e := rootMovesFloorIdentity()
+		if e != nil {
+			log.Fatal(e)
+		}
+		if required {
+			journal, e := rootFloorJournalPresent(release.OptDir())
+			if e != nil {
+				log.Fatal(e)
+			}
+			e = withRootFloorGuardCandidate(context.Background(), release.OptDir(), id, journal && len(args) > 1 && args[0] == "system", func(selected string) error {
+				return d.Exec(selected, runtime.GOOS+"-"+runtime.GOARCH, args, os.Environ(), component)
+			})
+			if e != nil {
+				log.Fatal(e)
+			}
+			return
+		}
 	}
 	if err = d.Exec(candidate, runtime.GOOS+"-"+runtime.GOARCH, args, os.Environ(), component); err != nil {
 		log.Fatal(err)

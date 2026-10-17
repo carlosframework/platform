@@ -45,7 +45,7 @@ func NewProductionClaimStopHandler(c ClaimStopCoordinator, j hostbox.StopKernelJ
 		}
 		return hex.EncodeToString(b[:])
 	}
-	c.Kernel = newProductionStopKernel(j, roots[0])
+	c.Kernel = newProductionStopKernel(j, roots[0], c.Guard.Root != nil)
 	authenticate := func(ctx context.Context, conn net.Conn) (StopPeer, error) {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()

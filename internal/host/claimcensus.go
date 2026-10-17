@@ -119,6 +119,9 @@ func claimUnitCensus(unitsDir string) []string {
 		// file bootstrap and the applier install for the whole box.
 		entries = append(entries, hostbox.CensusFile(name))
 	}
+	for _, unit := range []string{"carlos-edge.service", "carlos-system-update.service", "carlos-system-recover.service"} {
+		entries = append(entries, hostbox.CensusFile(unit+".d/90-host-floor.conf"))
+	}
 	for _, unit := range claimCensusEnabledUnits() {
 		if !slices.Contains(names, unit) || strings.Contains(unit, "@") {
 			continue

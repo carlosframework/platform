@@ -161,7 +161,7 @@ func TestPlan9AControllerDirCreatedWithoutFollowingLinks(t *testing.T) {
 	}
 	t.Run("absent", func(t *testing.T) {
 		data := t.TempDir()
-		if err := CheckControllersIdle(data); err == nil {
+		if err := CheckControllersIdle(t.Context(), data); err == nil {
 			t.Fatal("precondition: armed path accepted a missing directory")
 		}
 		if err := EnsureControllerDir(data, uid, gid); err != nil {
@@ -256,7 +256,7 @@ func TestPlan9AMarkerRecordsRollback(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(d.Dir, "update-begun.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("marking created a marker", err)
 	}
-	if err := d.Begin("tx", data); err != nil {
+	if err := d.Begin(t.Context(), "tx", data); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := ReadBegun(d.Dir); err != nil || b.ID != "tx" || b.RolledBack {

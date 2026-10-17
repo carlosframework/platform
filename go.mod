@@ -22,8 +22,8 @@ require (
 	github.com/pion/stun/v3 v3.0.1
 	github.com/pion/turn/v4 v4.1.4
 	github.com/superfly/ltx v0.5.1
-	golang.org/x/crypto v0.52.0
-	golang.org/x/net v0.55.0
+	golang.org/x/crypto v0.53.0
+	golang.org/x/net v0.56.0
 	golang.org/x/sys v0.46.0
 	modernc.org/sqlite v1.55.0
 )
@@ -72,7 +72,7 @@ require (
 	github.com/wasilibs/go-re2 v1.3.0 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	golang.org/x/sync v0.21.0 // indirect
-	golang.org/x/text v0.37.0 // indirect
+	golang.org/x/text v0.38.0 // indirect
 	google.golang.org/protobuf v1.36.10 // indirect
 	modernc.org/libc v1.74.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
@@ -84,6 +84,8 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sns v1.43.0
 	github.com/klauspost/compress v1.18.0
 	github.com/oschwald/maxminddb-golang v1.13.1
+	golang.org/x/mod v0.37.0
+	golang.org/x/tools v0.47.0
 )
 
 replace amadan.net/carlos/platform.git/launchctx => ./launchctx

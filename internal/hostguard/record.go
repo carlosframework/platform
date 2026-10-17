@@ -26,6 +26,7 @@ type Captured struct {
 }
 
 type record struct {
+	migrationDenies     []MigrationDeny
 	quarantined         bool
 	root                bool
 	installation        RootInstallation

@@ -24,6 +24,7 @@ func (o ClaimOwnership) Valid() bool {
 }
 
 type ClaimRow struct {
+	AllowAbsent  bool `json:",omitempty"`
 	Kind         string
 	Host         string
 	Name         string
@@ -113,6 +114,9 @@ func (r *Registry) RetireClaimRows(ctx context.Context, journal string, targets 
 	pending := make([]bool, len(targets))
 	seen := map[string]bool{}
 	for i, t := range targets {
+		if t.AllowAbsent && t.Kind != "timer" {
+			return ErrClaimOwnership
+		}
 		if !t.Ownership.Valid() || t.Host == "" || (t.Kind != "route" && t.Kind != "timer") || (t.Kind == "timer" && (t.Name == "" || t.Registration == "")) || (t.Kind == "route" && (t.Name != "" || t.Registration != "")) {
 			return ErrClaimOwnership
 		}
@@ -147,6 +151,10 @@ func (r *Registry) RetireClaimRows(ctx context.Context, journal string, targets 
 			content, err = json.Marshal(row)
 		case "timer":
 			row, e := scanTimer(tx.QueryRowContext(ctx, `SELECT `+timerCols+` FROM timers WHERE host=? AND name=?`, t.Host, t.Name))
+			if errors.Is(e, sql.ErrNoRows) && t.AllowAbsent {
+				content, err = []byte("null"), nil
+				break
+			}
 			if e != nil {
 				return fmt.Errorf("%w: %v", ErrClaimOwnership, e)
 			}
@@ -194,7 +202,7 @@ func (r *Registry) RetireClaimRows(ctx context.Context, journal string, targets 
 		if e != nil {
 			return e
 		}
-		if n != 1 {
+		if n != 1 && !(n == 0 && t.AllowAbsent && string(archives[i].Contents) == "null") {
 			return ErrClaimOwnership
 		}
 	}

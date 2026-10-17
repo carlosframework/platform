@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -128,7 +129,7 @@ func (l *servingParkLedger) prepareRebootLocked(ctx context.Context, saved servi
 	if err != nil {
 		return err
 	}
-	name := servingRebootPreparationName(a.ID, first.Observation.Topology.BootID)
+	name := servingNamespacePreparationName(a.ID, first.Observation.Topology)
 	body, err := l.state.Read(name)
 	if err == nil {
 		var prior servingParkRebootPreparation
@@ -220,4 +221,12 @@ func (p *servingParkRoot) validateServingRebootAuthority(ctx context.Context, o 
 
 func servingRebootPreparationName(id, boot string) string {
 	return "reboot-" + id + "-" + boot + ".json"
+}
+
+func servingNamespacePreparationName(id string, t servingParkRebootObservation) string {
+	boot := t.BootID
+	if t.CurrentParent.Mount != t.Previous.Parent.Mount {
+		boot += "-" + strconv.FormatUint(t.CurrentParent.Mount, 10)
+	}
+	return servingRebootPreparationName(id, boot)
 }

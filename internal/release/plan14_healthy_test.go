@@ -103,3 +103,40 @@ func TestPlan14RootHistoryStrictShape(t *testing.T) {
 		t.Fatalf("%v %v", b, err)
 	}
 }
+
+func TestPlan14HealthyErasureRequiresProof(t *testing.T) {
+	for _, target := range []string{"record", "parent"} {
+		t.Run(target, func(t *testing.T) {
+			e := newProofEnv(t)
+			e.requireDev(t)
+			e.gate = NewRootProofGate(e.policy, e.bake).WithClock(func() time.Time { return e.clock })
+			if err := RecordHealthy(e.bake, "bab", "console", HealthyBuild{SHA256: e.newSHA, How: "live", At: e.clock}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(e.bake, "healthy", "bab", "console.json")
+			if target == "parent" {
+				path = filepath.Join(e.bake, "healthy")
+			}
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatal(err)
+			}
+			e.pass(t, e.store)
+			if e.live() != "old" {
+				t.Fatal("erased history granted adoption")
+			}
+			rt, err := e.reg.Get(proofHost)
+			if err != nil || rt == nil {
+				t.Fatal(err)
+			}
+			if e.gate.bind(e.opt, *rt, &ChannelPointer{Version: "new"}, proofVerdict{required: true, sha: e.newSHA}, "old", e.clock) {
+				t.Fatal("erased history granted binding")
+			}
+			e.putAt(t, e.newSHA, e.signed(t, e.prover, "console", e.newSHA, "dev"))
+			e.clock = e.clock.Add(ProofMissTTL + time.Second)
+			e.pass(t, e.store)
+			if e.live() != "new" {
+				t.Fatal("signed positive refused after erasure")
+			}
+		})
+	}
+}

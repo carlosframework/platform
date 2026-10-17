@@ -63,7 +63,7 @@ func TestSeedsFloorIsDormantWhenNeverPublished(t *testing.T) {
 	if err := judgeSeedsPrev(opt, dd); err != nil {
 		t.Fatal(err)
 	}
-	if err := rootJudgePrev(nil); err != nil {
+	if err := rootJudgePrevWithSource(nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dd, ".moves")); !errors.Is(err, os.ErrNotExist) {
@@ -125,7 +125,7 @@ func TestRootJudgePrevJudgesTheSeedsFloorWithoutAMovesFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	armLocalSeedsFloor(t, dd, seeds.Floor{Min: 1, MinRelease: "v0.27.0"})
-	if err := rootJudgePrev(nil); err != nil {
+	if err := rootJudgePrevWithSource(nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if line, ok := readLine(seedsPrevAllowedPath(opt)); !ok || line != "v0.27.0" {
@@ -133,7 +133,7 @@ func TestRootJudgePrevJudgesTheSeedsFloorWithoutAMovesFloor(t *testing.T) {
 	}
 	// The floor rises past carlos.prev: the next pass takes the verdict away.
 	armLocalSeedsFloor(t, dd, seeds.Floor{Min: 1, MinRelease: "v0.28.0"})
-	if err := rootJudgePrev(nil); err != nil {
+	if err := rootJudgePrevWithSource(nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(seedsPrevAllowedPath(opt)); !errors.Is(err, os.ErrNotExist) {
@@ -143,7 +143,7 @@ func TestRootJudgePrevJudgesTheSeedsFloorWithoutAMovesFloor(t *testing.T) {
 	writeFileDurable(seedsPrevAllowedPath(opt), []byte("v0.27.0\n"), 0o644)
 	os.Remove(filepath.Join(dd, seeds.FloorFile))
 	os.Remove(filepath.Join(dd, seeds.FloorMinReleaseFile))
-	if err := rootJudgePrev(nil); err != nil {
+	if err := rootJudgePrevWithSource(nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(seedsPrevAllowedPath(opt)); !errors.Is(err, os.ErrNotExist) {

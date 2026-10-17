@@ -139,6 +139,10 @@ func OpenDir(path string) (*os.File, error) {
 }
 
 func writeAt(dir int, path string, mode os.FileMode, write func(io.Writer) error) error {
+	return writeAtSteps(dir, path, mode, write, func(_ string, op func() error) error { return op() })
+}
+
+func writeAtSteps(dir int, path string, mode os.FileMode, write func(io.Writer) error, step func(string, func() error) error) error {
 	if path != filepath.Base(path) || path == "." || path == ".." {
 		return fmt.Errorf("invalid file name")
 	}
@@ -176,20 +180,20 @@ func writeAt(dir int, path string, mode os.FileMode, write func(io.Writer) error
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
 		return fmt.Errorf("not a regular file with one link")
 	}
-	if err := write(f); err != nil {
+	if err := step("write", func() error { return write(f) }); err != nil {
 		return err
 	}
-	if err := f.Chmod(mode); err != nil {
+	if err := step("chmod", func() error { return f.Chmod(mode) }); err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := step("file-sync", f.Sync); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := step("close", f.Close); err != nil {
 		return err
 	}
-	if err := unix.Renameat(stage, "data", dir, filepath.Base(path)); err != nil {
+	if err := step("rename", func() error { return unix.Renameat(stage, "data", dir, filepath.Base(path)) }); err != nil {
 		return err
 	}
-	return unix.Fsync(dir)
+	return step("parent-sync", func() error { return unix.Fsync(dir) })
 }

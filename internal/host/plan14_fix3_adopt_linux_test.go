@@ -9,11 +9,12 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 func TestR2AdoptFoundationFailureExitsOne(t *testing.T) {
 	if os.Getenv("PLAN14_FIX3_ADOPT_CHILD") == "1" {
-		runAdoptWithEnsureSystemUnits([]string{"-stage-only", "-registry", os.Getenv("PLAN14_FIX3_REGISTRY")}, nil, func() {})
+		runAdoptWithEnsureSystemUnits([]string{"-stage-only", "-registry", os.Getenv("PLAN14_FIX3_REGISTRY")}, nil, func() {}, noCensusAdoptSource(func() (rootstate.Store, error) { return &rollbackMemory{files: map[string][]byte{}}, nil }))
 		return
 	}
 	if os.Geteuid() == 0 {

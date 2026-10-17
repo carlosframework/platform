@@ -1927,6 +1927,49 @@ refused.
 `get` and `put` work only with `CARLOS_DEPLOYMENT_BUCKET` or
 `CARLOS_DEPLOYMENT_DIR` set, because a proof lives only in a bucket.
 
+#### carlos proof history
+
+Read or reconstruct a box's root release history. These operator commands use
+`CARLOS_DEPLOYMENT_BUCKET` (or `CARLOS_DEPLOYMENT_DIR` for a local store),
+`CARLOS_RELEASE_PUBKEY` and the deployment root signing key in
+`CARLOS_RELEASE_KEY`. Scoped signing keys cannot authorize this work.
+
+```sh
+carlos proof history status --bucket <bucket> --box <box> --enrollment <id> --account <sqid> --app <app> --host <host> --state status.json
+```
+
+The command saves its signed request before delivery, then waits up to 30
+seconds for a signed response from the enrolled box. The JSON response includes
+category completeness, revisions, pending reconstruction and retained recovery
+outcomes. A successful status read does not mean migration is complete.
+
+To reconstruct history, prepare a JSON `HistoryReconstruction` decision using
+the identity, revision, app revision, bake revision and host sources from that
+response. Set `schema` to `1`, `kind` to `carlos-release-history`, a unique
+`operation` and the current `issued_at` time. Name every affected host and its
+revision and refusals. Explicitly state the historical `production`,
+`production_set_at` and `holds` bounds; hold windows use nanoseconds. Review
+those decisions before signing. For an interrupted reconstruction, `replaces`
+must name the exact `pending_digest`. Root retains the pending decision's denies.
+
+```sh
+carlos proof history reconstruct --bucket <bucket> --box <box> --enrollment <id> --account <sqid> --app <app> --host <host> --input decision.json --state reconstruction.json
+carlos proof history resume --bucket <bucket> --state reconstruction.json
+```
+
+`reconstruct` succeeds only after the box confirms the exact signed decision.
+It does not retire independent recovery outcomes or establish a fresh install.
+`retire` takes the same flags with a `HistoryRecoveryRetirement` decision:
+`schema: 1`, `kind: carlos-release-recovery-retirement`, `identity`, `operation`,
+`issued_at`, `binding`, `source`, `attempt_id`, `outcome_digest`, `verified_id`
+and `verified_digest`. The witness must be a later root-verified success.
+Pending originals and unrelated outcomes remain restrictive.
+
+Use a new `--state` file for each decision. Keep it if the command times out or
+is interrupted. `resume` reuses the saved authorization and challenge without
+a signing key. It does not refresh their 24-hour validity. `--wait` changes the
+readback wait. A delivery acknowledgement alone never reports completion.
+
 ### carlos economics
 
 Records one month's AWS bill so the console's economics dashboard has a real
@@ -2108,6 +2151,14 @@ console executable and its `.prev` recovery image in place.
 image before starting `apply`, `recover`, `edge` or `console`. Once armed,
 the local floor remains enforced independently of `CARLOS_HOST_CLAIM`.
 The member command remains `carlos ops host resolve`.
+
+#### carlos system claims
+
+`carlos system claims` prepares the dev claim mechanics trial. Run `help` for the commands and required inputs. `run` executes one revision-checked phase from a protected plan on the trusted signing host; `inspect` returns the verified roster and its signed envelope. Box installers run as root. Add `--dry-run` to preview an operation.
+
+`install-control` installs only instance-control and reloads systemd. `console-config` uses a separate console environment file and leaves host execution claims off. Neither installer starts its service.
+
+After starting the guarded console, run `console-report` on its box as root. It checks the signed roster, guard, systemd process and running executable, then records that process in the existing private box report. It refuses stale box evidence and leaves the report’s timestamp unchanged. Run it again after a console restart and immediately before floor publication; the next agent report may replace the process entry.
 
 #### carlos system journal-migrate
 

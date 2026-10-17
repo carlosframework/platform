@@ -3,6 +3,7 @@ package hostbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -68,5 +69,56 @@ func TestAggregateContextCancelsOnAnyConstituent(t *testing.T) {
 	case <-ctx.Done():
 	case <-time.After(time.Second):
 		t.Fatal("aggregate loss not propagated")
+	}
+}
+
+type releaseContextLease struct {
+	renewableFake
+	check func(context.Context) error
+}
+
+func (h *releaseContextLease) Release(ctx context.Context) error { h.released++; return h.check(ctx) }
+func TestRenewingReleaseSurvivesItsOwnCancellation(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		t.Run(fmt.Sprint(cancelled), func(t *testing.T) {
+			h := &releaseContextLease{renewableFake: renewableFake{lost: make(chan struct{})}}
+			l := RenewingLeases{Region: "eu-west-1", Open: func(context.Context, string, string, string) (Renewable, error) { return h, nil }}
+			held, err := l.Acquire(t.Context(), "bucket", "instances/x.example/inc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(held.(interface {
+				Context(context.Context) context.Context
+			}).Context(t.Context()))
+			defer cancel()
+			if cancelled {
+				cancel()
+			}
+			h.check = func(cleanup context.Context) error {
+				if err := cleanup.Err(); err != nil {
+					return err
+				}
+				deadline, ok := cleanup.Deadline()
+				if !ok || time.Until(deadline) > RequestLimit || time.Until(deadline) <= 0 {
+					t.Fatal("release is not request bounded")
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					t.Fatal("work context still active during release")
+				}
+				return cleanup.Err()
+			}
+			if err := held.Release(ctx); err != nil {
+				t.Fatal("release cancelled itself", err)
+			}
+			held.Close()
+			if h.released != 1 {
+				t.Fatalf("released %d times", h.released)
+			}
+			if err := held.Check(t.Context()); err == nil {
+				t.Fatal("released lease still grants work")
+			}
+		})
 	}
 }

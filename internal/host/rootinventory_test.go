@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 func TestPlan14RootInventoryEstablishment(t *testing.T) {
@@ -91,9 +92,30 @@ func TestPlan14RootInventoryEstablishment(t *testing.T) {
 }
 
 func TestPlan14InventoryRegistrationCompletesWithoutAgentLock(t *testing.T) {
-	for _, stale := range []bool{false, true} {
+	testInventoryRegistration(t, false)
+}
+func TestPlan14RootInventoryPersistentProducer(t *testing.T) { testInventoryRegistration(t, true) }
+func TestPlan14RootInventoryRejectsOldBootMaterialization(t *testing.T) {
+	testInventoryRegistration(t, true, true)
+}
+
+func testInventoryRegistration(t *testing.T, persistent bool, oldBoot ...bool) {
+	testInventoryRegistrationWith(t, persistent, oldBoot, nil, nil)
+}
+func testInventoryRegistrationWith(t *testing.T, persistent bool, oldBoot []bool, authority rootstate.Store, after func(*testing.T, *recoveryFixture, ClaimRootHTTP, registry.Route, hostbox.Actor)) {
+	cases := []bool{false, true}
+	if after != nil {
+		cases = []bool{false}
+	}
+	for _, stale := range cases {
 		t.Run(fmt.Sprint(stale), func(t *testing.T) {
 			f := newRecoveryFixture(t)
+			if after != nil {
+				o := f.read()
+				if _, err := hostclaim.Update(t.Context(), f.claims, o, hostclaim.AdmitWriter(hostclaim.Admission{ObservedSession: o.Claim.Holder.Session, ObservedGeneration: o.Claim.Holder.Generation, Box: "box-1", Region: "ie", Mode: "cold", NewGeneration: "first-generation"})); err != nil {
+					t.Fatal(err)
+				}
+			}
 			obs := f.read()
 			holder := obs.Claim.Holder
 			rec := provision.Record{Schema: 1, Host: obs.Host, Account: holder.Account, App: holder.App, Channel: "stable", CreatedAt: f.now}
@@ -105,13 +127,46 @@ func TestPlan14InventoryRegistrationCompletesWithoutAgentLock(t *testing.T) {
 			}
 			rootGuard := f.guard
 			rootGuard.Root = hostguard.NewRootAuthority(&rollbackDisk{dir: t.TempDir()})
+			if authority != nil {
+				rootGuard.Root = hostguard.NewRootAuthority(authority)
+			}
 			roots := map[string]string{"data": f.guard.DataDir, "opt": t.TempDir(), "units": t.TempDir()}
 			actor := hostbox.Actor{Box: "box-1", Enrollment: "en", Revision: 1, Region: "ie"}
 			census := &hostbox.EmptyInstallationCensus{Inventory: journals.Inventory, Registry: reg, Launches: f.journal, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: "1", Roots: roots, SharedPaths: map[string][]string{"data": {"hostguard"}}}
 			root := ClaimRootHTTP{Journals: journals, Launches: f.journal, Roots: roots, InventoryActor: func(context.Context) (hostbox.Actor, error) { return actor, nil }, Reconcile: hostbox.ReconcileAdapter{Registry: reg, Inventory: journals.Inventory, Census: census, Box: actor.Box, Enrollment: actor.Enrollment}, Stop: ClaimStopHTTP{Coordinator: ClaimStopCoordinator{Guard: rootGuard, Evidence: f.claims}}}
+			if persistent {
+				root.inventoryIdentity = rootstate.ObjectIdentity
+			}
 			_, remote := hostbox.RemoteJournals(func(ctx context.Context, q hostbox.JournalRequest) (hostbox.JournalResponse, error) {
 				if q.Op == "inventory-write" {
-					out, err := root.commitRootInventory(ctx, q)
+					if persistent {
+						for i, e := range q.Inventory.Entries {
+							if e.Kind == "path" {
+								q.Inventory.Entries[i].Identity = rootstate.FileIdentity{Boot: e.Identity.Boot, Filesystem: "fake", Handle: "fake"}
+								if len(oldBoot) > 0 && e.Materialization == "materialized" {
+									q.Inventory.Entries[i].Identity.Boot = "previous-boot"
+								}
+							}
+						}
+					}
+					var out hostbox.JournalResponse
+					var err error
+					if persistent {
+						_, sender := hostbox.RemoteJournals(func(ctx context.Context, signed hostbox.JournalRequest) (hostbox.JournalResponse, error) {
+							var e error
+							out, e = root.commitRootInventory(ctx, signed)
+							if e == nil {
+								if _, replayErr := root.commitRootInventory(ctx, signed); replayErr != nil {
+									t.Fatal("root identity replay", replayErr)
+								}
+							}
+							return out, e
+						})
+						_, err = sender.WriteExpected(ctx, q.Inventory, hostbox.InventoryExpectation{Revision: q.Revision, RecordKey: q.RecordKey, RecordETag: q.RecordETag, Target: q.Target})
+						out.ID = q.ID
+					} else {
+						out, err = root.commitRootInventory(ctx, q)
+					}
 					if stale && q.Revision == 1 && err == nil {
 						rec.RecordSeq++
 						plan14PutRecord(t, f.claims, rec)
@@ -154,12 +209,38 @@ func TestPlan14InventoryRegistrationCompletesWithoutAgentLock(t *testing.T) {
 				t.Fatal(err)
 			}
 			roles := &ClaimRoleAssembly{Inventory: remote, ManagedRoots: roots, Guard: guard, Claims: f.claims}
-			if err := roles.prepareStateRemote(ctx, f.read(), work, ClaimLaunchInputs{DBPath: row.DBPath}, actor); err != nil {
+			err = roles.prepareStateRemote(ctx, f.read(), work, ClaimLaunchInputs{DBPath: row.DBPath}, actor)
+			if len(oldBoot) > 0 {
+				if err == nil {
+					t.Fatal("old-boot numeric identity admitted new materialization")
+				}
+				saved, _, snapshotErr := journals.Inventory.Snapshot(t.Context(), rec.Host, hostguard.Captured{Incarnation: holder.Incarnation, Stamp: holder.Stamp})
+				if snapshotErr != nil {
+					t.Fatal(snapshotErr)
+				}
+				for _, e := range saved.Entries {
+					if e.Kind == "path" && e.Materialization == "materialized" {
+						t.Fatal("refused old boot wrote materialized authority")
+					}
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("state registration failed or blocked: %v", err)
 			}
-			_, revision, err = journals.Inventory.Snapshot(t.Context(), rec.Host, hostguard.Captured{Incarnation: holder.Incarnation, Stamp: holder.Stamp})
+			saved, revision, err := journals.Inventory.Snapshot(t.Context(), rec.Host, hostguard.Captured{Incarnation: holder.Incarnation, Stamp: holder.Stamp})
+			if persistent && err == nil {
+				for _, e := range saved.Entries {
+					if e.Kind == "path" && (e.Identity.Boot == "" || e.Identity.Filesystem == "fake" || e.Identity.Handle == "fake") {
+						t.Fatal("agent minted root identity", e)
+					}
+				}
+			}
 			if err != nil || revision != 5 {
 				t.Fatalf("state phases missing: %d %v", revision, err)
+			}
+			if after != nil {
+				after(t, f, root, row, actor)
 			}
 
 		})

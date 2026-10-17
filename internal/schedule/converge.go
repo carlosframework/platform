@@ -263,9 +263,7 @@ func (c *Converger) convergeHost(ctx context.Context, rt registry.Route, decl De
 		kept := before[:0]
 		for _, row := range before {
 			if row.Kind == KindOnce && row.NextAt == 0 && row.LastAt < cutoff {
-				if err := withTimerWork(ctx, func() error {
-					return c.Reg.DeleteTimerRegistration(row.Host, row.Name, row.Registration)
-				}); err != nil {
+				if err := deleteSelectedTimer(ctx, c.Reg, row); err != nil {
 					return false, err
 				}
 				continue
@@ -280,11 +278,7 @@ func (c *Converger) convergeHost(ctx context.Context, rt registry.Route, decl De
 		// still carries from before the flip, so "no rows" stays true for
 		// every unit-backed host, not just ones that were always unit-backed.
 		var n int
-		err := withTimerWork(ctx, func() error {
-			var writeErr error
-			n, writeErr = c.deleteSchedules(rt.Host, before, map[string]bool{})
-			return writeErr
-		})
+		n, err := c.deleteSchedules(ctx, rt.Host, before, map[string]bool{})
 		if err != nil {
 			return false, err
 		}
@@ -336,19 +330,34 @@ func (c *Converger) convergeHost(ctx context.Context, rt registry.Route, decl De
 		// A new occurrence is due whenever next moves (DueAt rides NextAt —
 		// UpsertTimer leaves both alone when NextAt is 0 and nothing changed).
 		var installed *registry.Timer
-		err = withTimerWork(ctx, func() error {
-			t := registry.Timer{Host: rt.Host, Name: sc.Name, Kind: KindSchedule, Spec: sp.String(), Path: sc.Path, NextAt: next, DueAt: next, CreatedAt: now.Unix()}
-			if !c.HostWrites.Enabled {
-				return c.Reg.UpsertTimer(t)
-			}
+		t := registry.Timer{Host: rt.Host, Name: sc.Name, Kind: KindSchedule, Spec: sp.String(), Path: sc.Path, NextAt: next, DueAt: next, CreatedAt: now.Unix()}
+		handled := false
+		if c.HostWrites.Enabled {
 			expected := ""
 			if prev != nil {
 				expected = prev.Registration
 			}
-			var err error
-			installed, err = c.Reg.UpsertTimerRegistration(t, expected)
-			return err
-		})
+			if prev != nil && !wouldChange && hasTimerMutator(ctx) {
+				installed, handled = prev, true
+			} else {
+				installed, handled, err = mutateSelectedTimer(ctx, t, expected, false)
+			}
+		}
+		if !handled {
+			err = withTimerWork(ctx, func() error {
+				if !c.HostWrites.Enabled {
+					return c.Reg.UpsertTimer(t)
+				}
+				expected := ""
+				if prev != nil {
+					expected = prev.Registration
+				}
+				var err error
+				installed, err = c.Reg.UpsertTimerRegistration(t, expected)
+				return err
+			})
+		}
+
 		if errors.Is(err, registry.ErrTimerKind) {
 			// Nothing was written — a collision must not pin `changed`,
 			// or a permanently-colliding name reports every single pass.
@@ -376,12 +385,7 @@ func (c *Converger) convergeHost(ctx context.Context, rt registry.Route, decl De
 			changed = true
 		}
 	}
-	var n int
-	err := withTimerWork(ctx, func() error {
-		var writeErr error
-		n, writeErr = c.deleteSchedules(rt.Host, before, keep)
-		return writeErr
-	})
+	n, err := c.deleteSchedules(ctx, rt.Host, before, keep)
 	if err != nil {
 		return changed, err
 	}
@@ -389,12 +393,30 @@ func (c *Converger) convergeHost(ctx context.Context, rt registry.Route, decl De
 		changed = true
 	}
 	if fireName != "" && keep[fireName] {
-		if err := withTimerWork(ctx, func() error {
+		fire := func() error {
 			if c.HostWrites.Enabled {
-				return c.Reg.FireTimerNowRegistration(rt.Host, fireName, registrations[fireName], now.Unix())
+				row, err := c.Reg.GetTimer(rt.Host, fireName)
+				if err != nil {
+					return err
+				}
+				if row.Registration != registrations[fireName] {
+					return registry.ErrTimerChanged
+				}
+				row.NextAt, row.DueAt, row.Attempts = now.Unix(), now.Unix(), 0
+				expected := row.Registration
+				row.Registration = ""
+				if _, handled, err := mutateSelectedTimer(ctx, *row, expected, false); handled {
+					return err
+				}
 			}
-			return c.Reg.FireTimerNow(rt.Host, fireName, now.Unix())
-		}); err != nil {
+			return withTimerWork(ctx, func() error {
+				if c.HostWrites.Enabled {
+					return c.Reg.FireTimerNowRegistration(rt.Host, fireName, registrations[fireName], now.Unix())
+				}
+				return c.Reg.FireTimerNow(rt.Host, fireName, now.Unix())
+			})
+		}
+		if err := fire(); err != nil {
 			return changed, err
 		}
 		changed = true
@@ -518,16 +540,19 @@ func holdsAwake(t registry.Timer, idle time.Duration, now time.Time) bool {
 
 // deleteSchedules only removes rows observed by this pass. A same-name
 // replacement keeps its registration and survives the stale deletion.
-func (c *Converger) deleteSchedules(host string, before []registry.Timer, keep map[string]bool) (int, error) {
+func (c *Converger) deleteSchedules(ctx context.Context, host string, before []registry.Timer, keep map[string]bool) (int, error) {
 	if !c.HostWrites.Enabled {
 		return c.Reg.DeleteTimersExcept(host, KindSchedule, keep)
+	}
+	if err := withTimerWork(ctx, func() error { return nil }); err != nil {
+		return 0, err
 	}
 	n := 0
 	for _, row := range before {
 		if row.Kind != KindSchedule || keep[row.Name] {
 			continue
 		}
-		if err := c.Reg.DeleteTimerRegistration(host, row.Name, row.Registration); err != nil {
+		if err := deleteSelectedTimer(ctx, c.Reg, row); err != nil {
 			return n, err
 		}
 		n++

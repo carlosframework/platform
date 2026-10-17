@@ -12,6 +12,7 @@ import (
 // It sets FenceClosed and HoldRow with CARLOS_REGION_HA on, and neither
 // with it off, so reconcile there is main's.
 func TestProductionClaimAssemblySetsTheSourceHoldOnlyWithRegionHA(t *testing.T) {
+	fixtureWithoutRootMigrationCensus(t)
 	for _, v := range []string{"", "0", "1"} {
 		on := v == "1"
 		t.Run("CARLOS_REGION_HA="+v, func(t *testing.T) {

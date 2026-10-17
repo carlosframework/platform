@@ -22,6 +22,7 @@ const claimControlEnvironment = "EnvironmentFile=-/etc/carlos/host.env\n"
 
 type claimUnitSettings struct {
 	enabled   bool
+	rootRetry bool
 	data, opt string
 }
 
@@ -83,6 +84,12 @@ func readClaimUnitSettings(path string) (claimUnitSettings, error) {
 			}
 		}
 	}
+	if cfg.enabled {
+		cfg.rootRetry, err = prepareRootRetryUnitDirectory()
+		if err != nil {
+			return claimUnitSettings{}, err
+		}
+	}
 	return cfg, nil
 }
 
@@ -96,7 +103,10 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 		}
 		return strconv.Quote(strings.ReplaceAll(p, "%", "%%"))
 	}
-	roots := []string{"/run/carlos-control", "/run/carlos", "/var/lib/carlos-claims", "/run/systemd/system", cfg.data, cfg.opt, "/etc/systemd/system", "/sys/fs/cgroup"}
+	roots := []string{"/run/carlos-control", "/run/carlos", "/var/lib/carlos-claims", rootReleasePrivate, "/run/systemd/system", cfg.data, cfg.opt, "/etc/systemd/system", "/sys/fs/cgroup"}
+	if cfg.rootRetry {
+		roots = append(roots, rootRetryProjection)
+	}
 	for i, p := range roots {
 		roots[i] = quote(p)
 	}

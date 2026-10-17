@@ -540,7 +540,9 @@ type configLegs struct {
 // each instance the book holds, with the build holding it and that
 // restriction's epoch (failureHolds.report; Task 10, plan review #5), so
 // the console can sign a retry for it.
-func rolloutStatusProbe() *status.RolloutReport {
+func rolloutStatusProbe() *status.RolloutReport { return rootRetryStatus(legacyRolloutStatusProbe()) }
+
+func legacyRolloutStatusProbe() *status.RolloutReport {
 	m := armedRollout()
 	if m == nil {
 		if why := rolloutUnarmed(); why != "" {

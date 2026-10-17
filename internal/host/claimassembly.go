@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/rootstate"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -161,6 +163,9 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	a.Guard.Claims = hostguard.StoreReader{Store: a.Claims}
 	// Continue is the moves C1 session table, nil unless both flags are on (D1).
 	source := hostbox.WorkSource{FleetHomeRegion: actor.FleetHomeRegion, HomeRegion: actor.HomeRegion, Guard: a.Guard, Box: actor.Box, Region: park.PlacementRegion(actor.Region), Now: time.Now, Policy: a.Policy.Check, Local: a.Identity.Local(a.Local), Continue: a.Wake.Continue}
+	source.Timer = func(ctx context.Context, work hostwrite.Work, timer registry.Timer, expected string, remove bool) (*registry.Timer, error) {
+		return a.Reconcile.MutateTimer(ctx, work, timer, expected, remove)
+	}
 	a.Reconcile.Reconciler.Claims = a.Claims
 	a.Reconcile.Reconciler.Guard = a.Guard
 	a.Reconcile.Reconciler.Writes = hostwrite.Config{Enabled: true, Selector: source}
@@ -179,7 +184,6 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	a.Reconcile.RemoteRetire = func(ctx context.Context, target hostguard.FenceTarget) error {
 		return RetireClaimOverSocket(ctx, controlsock.Path, target)
 	}
-	a.Provision = a.Reconcile.Configure
 	check := claimBoundIdentity(a.Identity.Verify, actor)
 	data := hostbox.RequestStore{Store: a.Data, Check: check}
 	writer := hostbox.Writer{HomeRegion: actor.HomeRegion, Loss: a.LossAdmission, Claims: a.Claims, Data: data, Bucket: actor.Bucket, Region: park.PlacementRegion(actor.Region), Box: actor.Box, AdmissionEvidence: a.AdmissionEvidence, PublicationEvidence: a.PublicationEvidence, NewID: a.NewID}
@@ -188,9 +192,11 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 		if err := local.bind(ctx, &a); err != nil {
 			return ClaimProviders{}, err
 		}
+		a.Reconcile.Reconciler.Prepare = local.Prepare
 		source.Prepare = local.Prepare
 		a.Reconcile.Reconciler.Writes = hostwrite.Config{Enabled: true, Selector: source}
 	}
+	a.Provision = a.Reconcile.Configure
 	if a.moveRead != nil {
 		if err := a.moveRead.bind(ctx, source); err != nil {
 			return ClaimProviders{}, err
@@ -360,7 +366,7 @@ func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
 	reconcile := *assembly.Reconcile
 	reconcile.Box, reconcile.Enrollment = actor.Box, actor.Enrollment
 	reconcile.Census = &hostbox.EmptyInstallationCensus{Inventory: assembly.Reconcile.Inventory, Registry: assembly.Reconcile.Registry, Launches: assembly.Launches, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: fmt.Sprint(actor.Revision), Roots: assembly.ManagedRoots, SharedPaths: assembly.SharedPaths}
-	root := ClaimRootHTTP{InventoryActor: assembly.actorForRoot, Journals: assembly.Journals, RequireNewWork: func(ctx context.Context) error { _, err := assembly.Identity.Verify(ctx); return err }, Launches: assembly.Launches, Stop: stop, Reconcile: reconcile, Roots: assembly.ManagedRoots}
+	root := ClaimRootHTTP{inventoryIdentity: rootstate.ObjectIdentity, InventoryActor: assembly.actorForRoot, Journals: assembly.Journals, RequireNewWork: func(ctx context.Context) error { _, err := assembly.Identity.Verify(ctx); return err }, Launches: assembly.Launches, Stop: stop, Reconcile: reconcile, Roots: assembly.ManagedRoots}
 	state, err := openClaimExecutionAuthority()
 	if err != nil {
 		return nil, err

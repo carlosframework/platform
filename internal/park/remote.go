@@ -380,6 +380,9 @@ func (e Engine) selected(ctx context.Context, w Work, o hostclaim.Obligation, he
 			if o.Kind == "park-generation" && g != o.Generation {
 				continue
 			}
+			if o.Kind == "park-generation" && !live[g] && v.Pinned[ref(x)] && v.FilePins[ref(x)] && strings.HasPrefix(x.Key, obs.Claim.Holder.Location+"/files/") {
+				continue
+			}
 			if live[g] || v.Pinned[ref(x)] || ref(x) == v.Marker {
 				return obs, v, nil, ErrUnsafe
 			}

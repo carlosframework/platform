@@ -42,6 +42,7 @@ func (g Guard) RebindRootInventory(ctx context.Context, prior Captured, revision
 				return ErrFenced
 			}
 		}
+		next.Artifacts = r.installation.Artifacts
 		if r.installation == next && r.pendingInstallation == nil && bytes.Equal(r.rebindCommit, intent) {
 			return d.sync(next.Host)
 		}

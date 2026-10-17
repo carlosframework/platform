@@ -31,7 +31,7 @@ func TestPlan9Fix4InventoryRefusesFlatRestartMarksArtifact(t *testing.T) {
 	t.Cleanup(func() { inventory.Close() })
 	in := StopInventory{Complete: true, Host: host, Incarnation: "inc", InstallationStamp: 1, Box: "box", Enrollment: "enrollment", DirectoryRevision: "1", Entries: []StopInventoryEntry{{
 		Kind: "path", ArtifactID: "restart-marks", ManagedRoot: "data", RelativePath: artifact.Name, Ownership: artifact.Owner,
-		Materialization: "materialized", Device: artifact.Dev, Inode: artifact.Ino, Type: artifact.Type,
+		Materialization: "materialized", Identity: artifact.Identity, Device: artifact.Dev, Inode: artifact.Ino, Type: artifact.Type,
 	}}}
 	if err = inventory.WriteStopInventory(t.Context(), in); err != nil {
 		t.Fatal(err)

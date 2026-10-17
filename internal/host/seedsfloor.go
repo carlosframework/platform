@@ -55,6 +55,9 @@ func readLocalSeedsFloor(dataDir string) (*seeds.Floor, error) {
 // withSeedsFields sets the edges file's seeds fields from this box's own
 // files, read at each write, as withMovesFields does for the moves floor.
 func withSeedsFields(f edgesFile, dataDir, optDir string) edgesFile {
+	if _, err := os.Lstat(rootSeedsFloorDir(optDir)); f.MovesFloorState != "" || !errors.Is(err, os.ErrNotExist) {
+		return withRootSeedsFields(f, optDir)
+	}
 	f.SeedsProtocol = seeds.ProtocolVersion
 	f.SeedsFloorMinRelease = ""
 	if fl, err := readLocalSeedsFloor(dataDir); err == nil && fl != nil {
@@ -204,6 +207,11 @@ func seedsActivationRefusal(version, dataDir string) error {
 // floor this box could not write down defers the apply; anything else is a
 // log line.
 func (a *systemApplier) armSeedsFloor(ctx context.Context) error {
+	if id, required, err := a.rootMoves.read(); err != nil {
+		return err
+	} else if required {
+		return refreshRootSeedsFloor(ctx, a.store, a.optDir, a.dataDir, id)
+	}
 	f, err := syncLocalSeedsFloor(ctx, a.store, a.dataDir)
 	if err == nil {
 		return nil

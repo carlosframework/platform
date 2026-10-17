@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"time"
@@ -18,6 +19,7 @@ import (
 	execlease "github.com/carlosframework/platform/internal/hostexec"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootstate"
 )
 
@@ -51,6 +53,7 @@ type ClaimLaunchObserved struct {
 	TenantStart       string
 	Group, Executable hostbox.LaunchFile
 	Running           hostbox.LaunchFile
+	Launcher          hostbox.LaunchFile
 }
 
 // ClaimLaunchRoot is root's side of the reservation-bearing isolated launch
@@ -59,6 +62,12 @@ type ClaimLaunchObserved struct {
 // roster identity, its local launch journal and its own view of the kernel.
 // A request only names which reservation to run.
 type ClaimLaunchRoot struct {
+	boundReady             func(context.Context, string, instancectl.ClaimUnitStarted) error
+	unitProgram            func(claimUnitShape) (claimUnitProgram, error)
+	unitBindings           *claimUnitBindings
+	history                rootHistoryAccess
+	generations            *rootGenerationSource
+	installedProgram       func(context.Context, hostbox.RoleLaunchRequest, instancectl.ClaimUnitStarted, ClaimLaunchObserved) (string, error)
 	SeedController         func(context.Context, StopPeer) error
 	executionState         rootstate.Store
 	ValidateExecutable     func(host, path, digest string) error
@@ -93,6 +102,12 @@ func (h *ClaimLaunchRoot) Serve(ctx context.Context, peer StopPeer, q hostbox.Ro
 	}
 	out := hostbox.RoleLaunchResponse{V: hostbox.RoleLaunchV, Protocol: hostbox.RoleLaunchProtocol}
 	switch q.Op {
+	case hostbox.RoleLaunchInputs:
+		inputs, err := h.boundInputs(ctx, *q.Route)
+		if err != nil {
+			return hostbox.RoleLaunchResponse{}, err
+		}
+		out.Inputs = inputs
 	case hostbox.RoleLaunchCapability:
 		if q.Kind == "files-seed" {
 			if h.SeedController == nil {
@@ -156,7 +171,7 @@ func (h *ClaimLaunchRoot) launchRecord(ctx context.Context, peer StopPeer, t hos
 	if err != nil {
 		return err
 	}
-	if err := validatePersistedClaimContainment(ctx, rec); err != nil {
+	if err := validatePersistedUnitContainment(ctx, rec, h.Units); err != nil {
 		return err
 	}
 	if rec.ControllerPID != peer.PID || rec.ProcessStart != peer.ProcessStart {
@@ -169,12 +184,29 @@ func (h *ClaimLaunchRoot) launchRecord(ctx context.Context, peer StopPeer, t hos
 }
 
 func (h *ClaimLaunchRoot) start(ctx context.Context, peer StopPeer, q hostbox.RoleLaunchRequest) (hostbox.RoleLaunchGrant, error) {
+	if h.history == nil {
+		if h.generations != nil {
+			return hostbox.RoleLaunchGrant{}, os.ErrPermission
+		}
+		return h.startRecorded(ctx, peer, q, nil)
+	}
+	var out hostbox.RoleLaunchGrant
+	err := h.history(ctx, func(history *release.RootHistory) error {
+		var err error
+		out, err = h.startRecorded(ctx, peer, q, history)
+		return err
+	})
+	return out, err
+}
+
+func (h *ClaimLaunchRoot) startRecorded(ctx context.Context, peer StopPeer, q hostbox.RoleLaunchRequest, history *release.RootHistory) (hostbox.RoleLaunchGrant, error) {
 	r := *q.Reservation
 	t := r.Target
 	if t.BootID != peer.BootID || t.ControllerID != peer.ControllerID {
 		return hostbox.RoleLaunchGrant{}, ErrClaimStopIdentity
 	}
-	if r.Group.RelativePath != instancectl.ClaimUnitControlGroup(t.Host) || !claimLaunchTier(q.MemoryMax) {
+	_, group, placementErr := claimLaunchPlacement(h.Units, t.Host)
+	if placementErr != nil || r.Group.RelativePath != group || !claimLaunchTier(q.MemoryMax) {
 		return hostbox.RoleLaunchGrant{}, hostbox.ErrRoleLaunchShape
 	}
 	actor, err := h.Actor(ctx)
@@ -188,19 +220,103 @@ func (h *ClaimLaunchRoot) start(ctx context.Context, peer StopPeer, q hostbox.Ro
 		return hostbox.RoleLaunchGrant{}, err
 	}
 	var grant hostbox.RoleLaunchGrant
+	var binding release.HistoryBinding
+	if history != nil {
+		if h.Guard.Root == nil || h.installedProgram == nil {
+			return grant, ErrClaimLaunchUnavailable
+		}
+		view, err := h.Guard.Root.View(ctx, t.Host, hostguard.Captured{Incarnation: t.Incarnation, Stamp: t.Stamp})
+		if err != nil {
+			return grant, err
+		}
+		in := view.Installation
+		if in.Box != t.Box || in.Enrollment != t.Enrollment || in.InventoryRevision == 0 {
+			return grant, hostbox.ErrChanged
+		}
+		binding = release.HistoryBinding{Host: in.Host, Account: in.Account, App: in.App}
+	}
 	check := func(c *hostclaim.Claim) error { return h.authorize(ctx, peer, q, c) }
 	// The fence, the claim check, the journal intention, the unit start and
 	// the started record all happen under the host guard a root fence also
 	// takes, so no fence or second launch interleaves with them.
-	err = h.Guard.With(ctx, t.Host, hostguard.Captured{Incarnation: t.Incarnation, Stamp: t.Stamp}, check, func() error {
+	err = h.Guard.With(ctx, t.Host, hostguard.Captured{Incarnation: t.Incarnation, Stamp: t.Stamp}, check, func() (outcome error) {
+		if history != nil {
+			if err := history.ConsumeCreation(binding); err != nil {
+				return err
+			}
+		}
+		var pin *generationLaunchPermit
+		if h.generations != nil {
+			var err error
+			pin, err = h.generations.reserve(ctx, h, peer, q)
+			if err != nil {
+				return err
+			}
+			defer pin.ledger.Store.Close()
+			if pin.closeUpdate != nil {
+				defer pin.closeUpdate()
+			}
+			if pin.finishUpdate != nil {
+				defer func() {
+					finished := pin.finishUpdate(grant.UnitInvocationID, outcome, func() error {
+						started := instancectl.ClaimUnitStarted{Unit: grant.Unit, InvocationID: grant.UnitInvocationID, MainPID: grant.PID, ControlGroup: grant.Group.RelativePath}
+						observed, err := h.waitReady(ctx, r.Target.Host, started, r.Executable)
+						if err != nil {
+							return err
+						}
+						if observed.ProcessStart != grant.ProcessStart || observed.Group.Device != grant.Group.Device || observed.Group.Inode != grant.Group.Inode {
+							return hostbox.ErrChanged
+						}
+						return h.Units.Same(ctx, started)
+					})
+					if finished != nil && outcome == nil && grant.UnitInvocationID != "" {
+						cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+						defer cancel()
+						stopped := claimStopInvocation(cleanup, h.Units, t.Host, grant.UnitInvocationID)
+						if stopped == nil {
+							stopped = h.settleGone(cleanup, t, r.ID, grant.UnitInvocationID)
+						}
+						finished = errors.Join(finished, stopped)
+					}
+					outcome = errors.Join(outcome, finished)
+				}()
+			}
+		}
 		var e error
-		grant, e = h.launchLocked(ctx, peer, q, r)
+		grant, e = h.launchLocked(ctx, peer, q, r, pin)
+		if e == nil && history != nil {
+			started := instancectl.ClaimUnitStarted{Unit: grant.Unit, InvocationID: grant.UnitInvocationID, MainPID: grant.PID, ControlGroup: grant.Group.RelativePath}
+			observed, err := h.waitReady(ctx, r.Target.Host, started, r.Executable)
+			if err != nil {
+				return err
+			}
+			if observed.ProcessStart != grant.ProcessStart {
+				return hostbox.ErrChanged
+			}
+			program, err := h.installedProgram(ctx, q, started, observed)
+			if err != nil {
+				return err
+			}
+			fresh, err := h.Guard.Claims.Read(ctx, t.Host)
+			if err != nil {
+				return err
+			}
+			if fresh.Absent {
+				return hostbox.ErrChanged
+			}
+			if err := h.authorize(ctx, peer, q, fresh.Claim); err != nil {
+				return err
+			}
+			if err := history.RecordInstalledProgram(binding, program); err != nil {
+				return err
+			}
+		}
 		return e
 	})
 	return grant, err
 }
 
-func (h *ClaimLaunchRoot) launchLocked(ctx context.Context, peer StopPeer, q hostbox.RoleLaunchRequest, r hostbox.LaunchReservation) (hostbox.RoleLaunchGrant, error) {
+func (h *ClaimLaunchRoot) launchLocked(ctx context.Context, peer StopPeer, q hostbox.RoleLaunchRequest, r hostbox.LaunchReservation, pin *generationLaunchPermit) (hostbox.RoleLaunchGrant, error) {
 	t := r.Target
 	if err := h.launchRecord(ctx, peer, t); err != nil {
 		return hostbox.RoleLaunchGrant{}, err
@@ -217,7 +333,7 @@ func (h *ClaimLaunchRoot) launchLocked(ctx context.Context, peer StopPeer, q hos
 		if err != nil {
 			return hostbox.RoleLaunchGrant{}, err
 		}
-		if err := validatePersistedClaimContainment(ctx, record); err != nil {
+		if err := validatePersistedUnitContainment(ctx, record, h.Units); err != nil {
 			return hostbox.RoleLaunchGrant{}, err
 		}
 		if old.Group.RelativePath != r.Group.RelativePath {
@@ -277,6 +393,9 @@ func (h *ClaimLaunchRoot) launchLocked(ctx context.Context, peer StopPeer, q hos
 		if err := h.authorize(ctx, peer, q, fresh.Claim); err != nil {
 			return err
 		}
+		if err := pin.check(); err != nil {
+			return err
+		}
 		_, boot, err := h.Clock.Now()
 		if err != nil {
 			return err
@@ -289,13 +408,16 @@ func (h *ClaimLaunchRoot) launchLocked(ctx context.Context, peer StopPeer, q hos
 	if err != nil {
 		return hostbox.RoleLaunchGrant{}, errors.Join(err, h.settleGone(cleanup, t, r.ID, ""))
 	}
-	observed, err := h.waitReady(ctx, started, r.Executable)
+	observed, err := h.waitReady(ctx, r.Target.Host, started, r.Executable)
 	if err == nil && (started.ControlGroup != r.Group.RelativePath || observed.Executable != r.Executable || observed.ProcessStart == "" || observed.Group.Device == 0 || observed.Group.Inode == 0) {
 		err = hostbox.ErrChanged
 	}
 	group := hostbox.LaunchGroup{RelativePath: r.Group.RelativePath, Device: observed.Group.Device, Inode: observed.Group.Inode, InvocationID: started.InvocationID}
 	if err == nil {
 		err = h.Journal.StartedUnit(ctx, r, group, started.MainPID, observed.ProcessStart)
+	}
+	if err == nil {
+		err = pin.started(hostbox.RoleLaunchGrant{PID: started.MainPID, ProcessStart: observed.ProcessStart, Group: group, UnitInvocationID: started.InvocationID}, observed)
 	}
 	if err != nil {
 		// A replacement detected while waiting is never stopped by the old
@@ -304,7 +426,7 @@ func (h *ClaimLaunchRoot) launchLocked(ctx context.Context, peer StopPeer, q hos
 		if sameErr := h.Units.Same(cleanup, started); sameErr != nil {
 			stopErr = h.settleGone(cleanup, t, r.ID, started.InvocationID)
 		} else {
-			stopErr = h.Units.Stop(cleanup, t.Host)
+			stopErr = claimStopInvocation(cleanup, h.Units, t.Host, started.InvocationID)
 			if stopErr == nil {
 				stopErr = h.settleGone(cleanup, t, r.ID, started.InvocationID)
 			}
@@ -334,7 +456,11 @@ func sameUnitRequest(old, r hostbox.LaunchReservation) bool {
 // serializes with a launch. A reservation root never saw is spent.
 func (h *ClaimLaunchRoot) stop(ctx context.Context, peer StopPeer, r hostbox.LaunchReservation) error {
 	t := r.Target
-	if r.Group.RelativePath != instancectl.ClaimUnitControlGroup(t.Host) {
+	if err := h.checkUnitBinding(ctx, t, true); err != nil {
+		return err
+	}
+	_, group, err := claimLaunchPlacement(h.Units, t.Host)
+	if err != nil || r.Group.RelativePath != group {
 		return hostbox.ErrRoleLaunchShape
 	}
 	if t.BootID != peer.BootID || t.ControllerID != peer.ControllerID {
@@ -345,7 +471,7 @@ func (h *ClaimLaunchRoot) stop(ctx context.Context, peer StopPeer, r hostbox.Lau
 		if err != nil {
 			return err
 		}
-		if err := validatePersistedClaimContainment(ctx, rec); err != nil {
+		if err := validatePersistedUnitContainment(ctx, rec, h.Units); err != nil {
 			return err
 		}
 		if rec.ControllerPID != peer.PID || rec.ProcessStart != peer.ProcessStart {
@@ -366,7 +492,7 @@ func (h *ClaimLaunchRoot) stop(ctx context.Context, peer StopPeer, r hostbox.Lau
 			} else if !errors.Is(err, instancectl.ErrClaimUnitBusy) {
 				return err
 			}
-			if err := h.Units.Stop(ctx, t.Host); err != nil {
+			if err := claimStopInvocation(ctx, h.Units, t.Host, old.Group.InvocationID); err != nil {
 				return err
 			}
 			return h.settleGone(ctx, t, r.ID, old.Group.InvocationID)
@@ -438,7 +564,7 @@ func (k claimUnitStopKernel) settleUnits(ctx context.Context, t hostguard.FenceT
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePersistedClaimContainment(ctx, in); err != nil {
+	if err := validatePersistedUnitContainment(ctx, in, k.Units); err != nil {
 		return nil, err
 	}
 	ids := []string{}
@@ -473,6 +599,16 @@ func (k claimUnitStopKernel) VerifyStopped(ctx context.Context, t hostguard.Fenc
 	}
 	evidence.UnitInvocationIDs = append(evidence.UnitInvocationIDs, ids...)
 	return evidence, nil
+}
+
+func (k claimUnitStopKernel) VerifyUnjournaled(ctx context.Context, t hostguard.FenceTarget, inv StopInventory) (StopKernelEvidence, error) {
+	kernel, ok := k.Inner.(interface {
+		VerifyUnjournaled(context.Context, hostguard.FenceTarget, StopInventory) (StopKernelEvidence, error)
+	})
+	if !ok {
+		return StopKernelEvidence{}, ErrClaimStopUnavailable
+	}
+	return kernel.VerifyUnjournaled(ctx, t, inv)
 }
 
 func (k claimUnitStopKernel) RecoverStopped(ctx context.Context, t hostguard.FenceTarget, in StopInventory) (StopKernelEvidence, DrainAcknowledgement, error) {

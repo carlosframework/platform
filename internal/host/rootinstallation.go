@@ -17,7 +17,7 @@ func rootInstallationHostApp(guard hostguard.Guard, store release.Store) func(st
 		if err != nil {
 			return "", "", err
 		}
-		view, err := guard.Root.View(context.Background(), host, captured)
+		in, err := guard.Root.Installation(context.Background(), host, captured)
 		if err != nil {
 			return "", "", err
 		}
@@ -29,7 +29,6 @@ func rootInstallationHostApp(guard hostguard.Guard, store release.Store) func(st
 			return "", "", os.ErrPermission
 		}
 		h := observed.Claim.Holder
-		in := view.Installation
 		if h.Incarnation != in.Incarnation || h.Stamp != in.Stamp || h.Account != in.Account || h.App != in.App || h.Key != in.Record {
 			return "", "", os.ErrPermission
 		}

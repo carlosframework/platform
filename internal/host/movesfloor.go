@@ -124,20 +124,11 @@ var movesDirName = filepath.Dir(moves.FloorFile)
 // locked: fn runs with a nil dir. An error opening or locking is returned
 // without running fn.
 //
-// Lock order, everywhere both are taken: the apply flock
-// (system/router/lock, held by systemApplier.Run for the whole run), then
-// the carlos.prev lock (root only), then this one, then the registry's
-// write lock (WithHoldsFrozen), then a host's held-stage lock
-// (withHeldStageLock), which is a leaf: its holder takes no other lock. The
-// agent takes only this one and holds
-// nothing else while it does; the adopt pass (rootJudgePrev) takes the
-// carlos.prev lock and this one and never the apply flock. Nothing that
-// holds this lock or the registry's may then take the apply flock: the
-// claim release floor's guard (installFloorHook, checkGuardRecovery,
-// beginGuard, endGuard) takes only the apply flock, through Run, and none
-// of its steps inside activationGuard (closeGuardJournal) takes a lock.
-// TestActivationGuardLockOrder pins the apply flock and this lock both
-// held at an activation.
+// Lock order on census boxes: root release exclusion, the apply flock for
+// system updates, carlos.prev lock, participation transaction, moves floor, then
+// registry write lock. A held-stage lock is a leaf. Adoption omits the apply
+// flock. Guarded close and rollback receive the outer release token; they
+// never acquire release exclusion while holding floor or registry locks.
 func withFloorLock(dataDir string, create bool, fn func(d *movesDir) error) error {
 	d, err := openMovesDir(dataDir, create)
 	if errors.Is(err, os.ErrNotExist) && !create {
@@ -454,14 +445,25 @@ func withPrevLock(optDir string, fn func() error) error {
 // half, then the seeds half (seedsfloor.go). Each runs whatever the other
 // returns.
 func rootJudgePrev(reg *registry.Registry) error {
-	return errors.Join(rootJudgeMovesPrev(reg), rootJudgeSeedsPrev())
+	return rootJudgePrevWithSource(reg, rootMovesFloorIdentity)
 }
 
-// rootJudgeMovesPrev is the moves half: the same judge decidePrev runs,
-// under the same lock, learning carlos.prev's version by running it when
-// the sidecar is missing (a box whose carlos.prev was installed by a build
-// before the floor existed).
-func rootJudgeMovesPrev(reg *registry.Registry) error {
+func rootJudgePrevWithSource(reg *registry.Registry, source rootFloorIdentitySource) error {
+	if id, required, err := source.read(); err != nil {
+		return err
+	} else if required {
+		return errors.Join(rootJudgeMovesPrevWithSource(reg, source), rootRefreshAndJudgeSeedsPrev(id))
+	}
+	return errors.Join(rootJudgeMovesPrevWithSource(reg, source), rootJudgeSeedsPrev())
+}
+
+func rootJudgeMovesPrevWithSource(reg *registry.Registry, source rootFloorIdentitySource) error {
+	if id, required, err := source.read(); err != nil {
+		return err
+	} else if required {
+		return rootRefreshAndJudgeMovesPrev(id)
+	}
+
 	optDir, dd := release.OptDir(), dataDir()
 	if _, err := os.Stat(filepath.Join(dd, moves.FloorFile)); errors.Is(err, os.ErrNotExist) {
 		// No floor armed: nothing to judge and no verdict to keep. The one
@@ -508,6 +510,12 @@ func movesFloorLoop(ctx context.Context, s release.Store, dataDir string) {
 // there is no carlos.prev; absent: unknown) and the verdict (absent: no
 // verdict, which the door reads as below the floor).
 func withMovesFields(f edgesFile, dataDir, optDir string) edgesFile {
+	// The public root marker is the agent's mode indication; it cannot inspect
+	// the private census. G2 installs this marker before completing migration.
+	if _, err := os.Lstat(rootFloorDir(optDir)); !errors.Is(err, os.ErrNotExist) {
+		return withRootMovesFields(f, optDir)
+	}
+
 	f.MovesProtocol = moves.ProtocolVersion
 	// From floor.json, the file every Go reader trusts: floor.min-release
 	// is written first and can be ahead of it (writeFloorFiles).

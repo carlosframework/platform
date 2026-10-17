@@ -900,12 +900,16 @@ func TestSourceJournalsParkedAfterTheClose(t *testing.T) {
 // claim (and after each record step), then a restarted worker, ends opened
 // with one hold, opened once.
 func TestSourceRecoveryReplays(t *testing.T) {
+	slots := make(chan struct{}, 4)
 	for _, point := range []string{
 		"after-record-claimed", "after-return-claimed", "after-activate", "after-record-restoring", "after-hand",
 		"verify", "after-record-verified", "after-claim-probing", "after-record-probing", "after-claim-probed",
 		"after-record-recovered", "after-row-opened", "after-claim-opened", "after-record-opened",
 	} {
 		t.Run(point, func(t *testing.T) {
+			t.Parallel()
+			slots <- struct{}{}
+			defer func() { <-slots }()
 			h := newRecoverHarness(t, false)
 			rb := h.released(t)
 			h.rcAt = point

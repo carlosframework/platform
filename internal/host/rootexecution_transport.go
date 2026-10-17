@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +27,10 @@ func (h ClaimRootHTTP) serveExecution(w http.ResponseWriter, r *http.Request, pe
 		return
 	}
 	out, err := h.Execution.Execute(r.Context(), execlease.ControllerProcess{KernelBootID: peer.BootID, PID: peer.PID, Start: peer.ProcessStart}, q)
+	if errors.Is(err, errReinstallRetired) {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusConflict)
 		return
@@ -55,6 +61,10 @@ func rootExecutionClient(path string) func(context.Context, execlease.ExecutionR
 			if e != nil {
 				err = e
 				continue
+			}
+			if resp.StatusCode == http.StatusGone {
+				resp.Body.Close()
+				return out, fmt.Errorf("%s: %w", q.Host, errReinstallRetired)
 			}
 			if resp.StatusCode != http.StatusOK {
 				resp.Body.Close()

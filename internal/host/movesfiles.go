@@ -55,7 +55,8 @@ import (
 // Absence of a manifest, of a pin, or of a reader is never evidence: with
 // Evidence nil, a chain without a manifest refuses every wake.
 type movesFiles struct {
-	Seed *filesSeedOperation
+	emptyRecovery claimEmptyRecovery
+	Seed          *filesSeedOperation
 	// Files is this box's data bucket as a release.Store: current reads
 	// with the object's etag, create-only and compare-and-swap writes
 	// (the S3 store's Put with If-None-Match and If-Match). Every write

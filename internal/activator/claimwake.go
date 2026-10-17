@@ -851,6 +851,15 @@ func (p *claimProcess) bindProducer(producer RoleProducer) {
 		}
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = p.Stop(cleanup)
+		for {
+			if err := p.Stop(cleanup); err == nil {
+				return
+			}
+			select {
+			case <-cleanup.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
 	}()
 }

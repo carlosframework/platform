@@ -342,6 +342,9 @@ func hostRetryPass(ctx context.Context, routes []registry.Route, store release.S
 // book).
 func applyRetries(routes []registry.Route, work []scopedRestart, mem *restartMemory) {
 	for _, rq := range retryRequests(routes, work) {
+		if relayRootRetry(mem.pub, rq) {
+			continue
+		}
 		if mem.retryHost == nil {
 			log.Printf("agent: retry requested for %s, dropped: rollout manager not armed on this box, so nothing is held to clear", rq.host)
 			continue

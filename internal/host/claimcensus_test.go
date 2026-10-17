@@ -216,6 +216,15 @@ func claimCensusBox(t *testing.T) ClaimRuntimeResources {
 			t.Fatal(err)
 		}
 	}
+	for unit, mode := range map[string]string{"carlos-edge.service": "edge", "carlos-system-update.service": "apply", "carlos-system-recover.service": "recover"} {
+		path := filepath.Join(r.UnitsDir, unit+".d", "90-host-floor.conf")
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("[Service]\nExecStart=\nExecStart=/opt/carlos/system/guard/carlos system guard-exec "+mode+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return r
 }
 
@@ -312,6 +321,8 @@ func claimCensusMutations(r ClaimRuntimeResources, host string) []claimCensusMut
 		}
 	}
 	mutations := []claimCensusMutation{
+		{"unknown guarded-edge drop-in", newFile(unit("carlos-edge.service.d/91-unknown.conf"), "[Service]\nExecStart=/bin/true\n")},
+		{"guard drop-in symlink", relink(unit("carlos-edge.service.d/90-host-floor.conf"), "/missing/guard")},
 		{"unknown data file", newFile(filepath.Join(r.DataDir, "unclassified.db"), "old")},
 		{"unknown opt file", newFile(filepath.Join(r.OptDir, "unexplained"), "old")},
 		{"unknown vendor link", newLink(unit("multi-user.target.wants/ssh.service"), "/usr/lib/systemd/system/ssh.service")},
@@ -368,7 +379,7 @@ func testClaimProductionCensusInstallation(t *testing.T, fenced bool) {
 	}
 	defer reg.Close()
 	r.Registry = reg
-	inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(r.DataDir, ".hostclaims", "inventory.db"))
+	inventory, err := openLegacyInventory(t, filepath.Join(r.DataDir, ".hostclaims", "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,7 +28,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const proofUsage = "usage: carlos proof keygen [--out <file>] | get --app <a> --sha256 <hex> [--prover <name>] | put --app <a> <file>"
+const proofUsage = "usage: carlos proof history <status|reconstruct|retire|resume> [flags] | keygen [--out <file>] | get --app <a> --sha256 <hex> [--prover <name>] | put --app <a> <file>"
 
 func runProof(args []string) {
 	if len(args) == 0 {
@@ -36,6 +36,8 @@ func runProof(args []string) {
 	}
 	ctx := context.Background()
 	switch args[0] {
+	case "history":
+		runHistory(args[1:])
 	case "keygen":
 		fs := flag.NewFlagSet("proof keygen", flag.ExitOnError)
 		out := fs.String("out", "/etc/carlos/proving.key", "where to write the private key (root only, mode 0600)")

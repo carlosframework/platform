@@ -22,7 +22,7 @@ func (l *servingParkLedger) commitRebootLocked(ctx context.Context, saved servin
 	if err != nil {
 		return err
 	}
-	body, err := l.state.Read(servingRebootPreparationName(saved.Authorization.ID, fresh.Observation.Topology.BootID))
+	body, err := l.state.Read(servingNamespacePreparationName(saved.Authorization.ID, fresh.Observation.Topology))
 	if err != nil {
 		return err
 	}

@@ -175,7 +175,7 @@ func TestPlan14Fix2PlatformUpdateClaimsOffNoCensus(t *testing.T) {
 			if err != nil || required {
 				t.Fatalf("unactivated census blocked update: %v %v", required, err)
 			}
-			if rootparticipation.ActivationReady(t.Context()) == nil {
+			if legacyActivationReady(t.Context()) == nil {
 				t.Fatal("claims activated without census and verifier")
 			}
 			guard := hostfloor.Disk{Dir: t.TempDir()}
@@ -183,7 +183,7 @@ func TestPlan14Fix2PlatformUpdateClaimsOffNoCensus(t *testing.T) {
 			if err := os.Mkdir(filepath.Join(data, ".hostexec"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := guard.Begin("update", data); err != nil {
+			if err := guard.Begin(t.Context(), "update", data); err != nil {
 				t.Fatal("real update path", err)
 			}
 			if _, err := os.Stat(filepath.Join(guard.Dir, "update-begun.json")); err != nil {

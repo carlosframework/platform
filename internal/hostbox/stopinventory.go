@@ -1,6 +1,10 @@
 package hostbox
 
+import "github.com/carlosframework/platform/internal/rootstate"
+
 type StopInventoryEntry struct {
+	Identity        rootstate.FileIdentity `json:",omitempty"`
+	TimerRetired    bool                   `json:",omitempty"`
 	Device, Inode   uint64
 	Type            uint32
 	Kind            string

@@ -299,3 +299,34 @@ func TestSelectMoveBoxesComposesTheCreateDoorsInputs(t *testing.T) {
 		}
 	})
 }
+
+func TestPlan14MoveSelectionMixedRootFloors(t *testing.T) {
+	for _, state := range []string{"", "quarantined", "accepted"} {
+		t.Run(state, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			if _, err := fx.rel.Put(t.Context(), moves.FloorKey, []byte(`{"min":1,"min_release":"v0.23.0"}`), ""); err != nil {
+				t.Fatal(err)
+			}
+			armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+			key := edgesFilePrefix + "uk-box.json"
+			raw, tag, err := fx.rel.Get(t.Context(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			body["moves_floor_generation"] = 1
+			body["moves_floor_state"] = state
+			raw, _ = json.Marshal(body)
+			if _, err := fx.rel.Put(t.Context(), key, raw, tag); err != nil {
+				t.Fatal(err)
+			}
+			got, err := fx.srv.selectMoveBoxes(t.Context(), "acme.go.tito.io", "uk", "ie", "bab/titogo")
+			if err != nil || got.Source != "ie-box" || got.Target != "uk-box" || got.FloorOK != (state == "accepted") {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}

@@ -143,6 +143,12 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	if ctx == nil || store == nil || provider == nil || r.Registry == nil || (r.Mode != "agent" && r.Mode != "adopt" && r.Mode != "instance-control") || !filepath.IsAbs(r.DataDir) || !filepath.IsAbs(r.OptDir) || !filepath.IsAbs(r.UnitsDir) {
 		return nil, hostwrite.ErrUnavailable
 	}
+	if err := claimActivationPreflight(r.Registry); err != nil {
+		return nil, err
+	}
+	if err := claimActivationVerified(ctx, store, r); err != nil {
+		return nil, err
+	}
 	owners, err := provider.OpenClaimOwners(ctx, store, r)
 	if err != nil {
 		return nil, err
@@ -222,6 +228,14 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 			return nil, errors.Join(refreshErr, hostwrite.ErrUnavailable)
 		}
 		actor = fresh
+		if err := recoverRootInventoryStartup(ctx, store, r, owners, actor, journals, launches); err != nil {
+			launches.Close()
+			return nil, err
+		}
+		if err := verifyRootMigrationStartup(ctx, rootFloorIdentity{Deployment: actor.ControlBucket, Box: actor.Box, Enrollment: actor.Enrollment}, journals.Inventory); err != nil {
+			launches.Close()
+			return nil, err
+		}
 		stop, err = owners.claimEvidenceCoordinator(ctx, store, r.Mode, actor)
 		if err != nil {
 			launches.Close()
@@ -284,6 +298,10 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	var groupD claimGroupD
 	if servingEnabled {
 		serving = &claimServingOwners{HomeRegion: actor.HomeRegion, Data: hostbox.RequestStore{Store: owners.Data, Check: func(ctx context.Context) error { _, err := owners.Identity.Verify(ctx); return err }}, Bucket: actor.Bucket, Region: park.PlacementRegion(actor.Region), Box: actor.Box, NewID: newID, Now: time.Now, Sources: owners.Serving}
+		serving.emptyRecovery = rootEmptyRecovery(guard)
+		if files, ok := serving.Sources.Files.(*movesFiles); ok {
+			files.emptyRecovery = serving.emptyRecovery
+		}
 		dispatch := ClaimOwnerDispatch{Serving: serving.owners()}
 		if movesC1 {
 			groupD, err = claimGroupDWiring(claimEntryEnv(ctx), serving.owners(), owners.Moves, owners.Relocation)

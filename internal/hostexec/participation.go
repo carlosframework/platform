@@ -15,6 +15,12 @@ func PreinstallationParticipant(c *hostclaim.Claim, box, enrollment string) erro
 		}
 		return nil
 	}
+	if c.Op.Kind == hostclaim.KindCreating {
+		if c.Op.Phase != "" || c.Op.ID == "" || c.Op.Exec != "" || c.Holder.Stamp != 0 || c.Holder.Session != 0 || c.Holder.WriterBox != "" || len(c.Op.Participants) != 1 || c.Op.Participants[0] != box || c.Op.Intent["selected_executor"] != box || c.Op.Intent["executor_enrollment"] != enrollment {
+			return ErrInactive
+		}
+		return nil
+	}
 	if !slices.Contains(c.Op.Participants, box) || c.Op.ID == "" || c.Holder.Family != "instance" {
 		return ErrInactive
 	}

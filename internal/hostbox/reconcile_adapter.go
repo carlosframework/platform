@@ -22,6 +22,7 @@ import (
 )
 
 type ReconcileAdapter struct {
+	RequireTimerInventory              bool
 	DataRoot                           string
 	RemoteRetire                       func(context.Context, hostguard.FenceTarget) error
 	Census                             *EmptyInstallationCensus
@@ -309,10 +310,10 @@ func (a ReconcileAdapter) Retire(ctx context.Context, row registry.Route) error 
 	}
 	inventory := RetirementInventory{Host: row.Host, Captured: hostguard.Captured{Incarnation: row.ClaimIncarnation, Stamp: row.ClaimStamp}, Ownership: row.ClaimOwner}
 	for _, e := range in.Entries {
-		if e.Ownership != row.ClaimOwner || e.Materialization != "materialized" {
+		if e.Ownership != row.ClaimOwner || (e.Materialization != "materialized" && !(a.RequireTimerInventory && e.Kind == "timer" && e.Materialization == "intended")) {
 			return ErrTypedInventory
 		}
-		inventory.Artifacts = append(inventory.Artifacts, Artifact{Kind: ArtifactKind(e.Kind), Root: e.ManagedRoot, Name: e.RelativePath, Owner: e.Ownership, RowID: e.RowIdentity, Dev: e.Device, Ino: e.Inode, Type: e.Type})
+		inventory.Artifacts = append(inventory.Artifacts, Artifact{AllowAbsent: e.Kind == "timer" && (e.TimerRetired || e.Materialization == "intended"), Kind: ArtifactKind(e.Kind), Root: e.ManagedRoot, Name: e.RelativePath, Owner: e.Ownership, RowID: e.RowIdentity, Identity: e.Identity, Dev: e.Device, Ino: e.Inode, Type: e.Type})
 	}
 	if err = checkTrustedJournalDir(a.Retirement.JournalDir, true); err != nil {
 		return err
@@ -335,7 +336,11 @@ func (a ReconcileAdapter) Retire(ctx context.Context, row registry.Route) error 
 				timers = append(timers, x)
 			}
 		}
-		want, err := NewRetirementJournal(target.FenceID, RetirementInventory{Host: inventory.Host, Captured: inventory.Captured, Ownership: inventory.Ownership, Artifacts: append(append([]Artifact(nil), inventory.Artifacts...), timers...)})
+		combined, err := retirementWithTimers(inventory, timers, a.RequireTimerInventory)
+		if err != nil {
+			return err
+		}
+		want, err := NewRetirementJournal(target.FenceID, combined)
 		if err != nil {
 			return ErrTypedJournal
 		}
@@ -355,7 +360,10 @@ func (a ReconcileAdapter) Retire(ctx context.Context, row registry.Route) error 
 			if t.ClaimIncarnation != row.ClaimIncarnation || t.ClaimStamp != row.ClaimStamp || t.ClaimOwner != row.ClaimOwner || t.ClaimRowID == "" || t.Registration == "" {
 				return ErrTypedInventory
 			}
-			inventory.Artifacts = append(inventory.Artifacts, Artifact{Kind: ArtifactTimer, Root: "registry", Name: row.Host + "/" + t.Name, Owner: row.ClaimOwner, RowID: t.ClaimRowID + "~" + t.Registration})
+			inventory, err = retirementWithTimers(inventory, []Artifact{{Kind: ArtifactTimer, Root: "registry", Name: row.Host + "/" + t.Name, Owner: row.ClaimOwner, RowID: t.ClaimRowID + "~" + t.Registration}}, a.RequireTimerInventory)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

@@ -149,6 +149,7 @@ func TestClaimReviewSystemStageUsesLiveControlSettings(t *testing.T) {
 }
 
 func TestClaimReviewControlEntryKeepsServiceLifetime(t *testing.T) {
+	fixtureWithoutRootMigrationCensus(t)
 	service, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var startup context.Context

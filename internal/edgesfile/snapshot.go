@@ -79,10 +79,14 @@ type PlacementView struct {
 	// carlos.prev was judged at or above.
 	MovesProtocol        int    `json:"moves_protocol"`
 	MovesFloorMinRelease string `json:"moves_floor_min_release"`
+	MovesFloorState      string `json:"moves_floor_state,omitempty"`
+	MovesFloorGeneration uint64 `json:"moves_floor_generation,omitempty"`
 	PrevRelease          string `json:"prev_release"`
 	PrevAllowedFor       string `json:"prev_allowed_for"`
 	// The seeds floor (seeded-instances spec §3.3), read only by the
 	// console's seedRegionReady.
+	SeedsFloorState      string `json:"seeds_floor_state,omitempty"`
+	SeedsFloorGeneration uint64 `json:"seeds_floor_generation,omitempty"`
 	SeedsProtocol        int    `json:"seeds_protocol"`
 	SeedsFloorMinRelease string `json:"seeds_floor_min_release"`
 	PrevSeedsAllowedFor  string `json:"prev_seeds_allowed_for"`

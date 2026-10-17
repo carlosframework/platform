@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/safefile"
 )
 
@@ -19,6 +20,7 @@ import (
 type ClaimExecPermit struct {
 	Reservation, Inputs, BootID string
 	SafeUntil                   int64
+	Containment                 uint8 `json:",omitempty"`
 }
 
 func (p ClaimExecPermit) Valid() bool {
@@ -30,7 +32,7 @@ const ClaimExecSnapshot = "/run/carlos/claim-exec.json"
 const ClaimExecBootID = "/run/carlos/claim-boot-id"
 
 func (u ClaimUnits) StartReserved(ctx context.Context, in ClaimUnit, l Launch, p ClaimExecPermit, check func() error) (ClaimUnitStarted, error) {
-	if !p.Valid() || check == nil {
+	if !p.Valid() || p.Containment != 1 || check == nil {
 		return ClaimUnitStarted{}, ErrClaimUnit
 	}
 	return u.start(ctx, in, &l, check, &p)
@@ -75,7 +77,11 @@ func (u ClaimUnits) prepareExecGate(ctx context.Context, host string, p ClaimExe
 	if err != nil {
 		return fail(err)
 	}
-	body = append(body, []byte("BindReadOnlyPaths="+socket+":"+ClaimExecSocket+"\nBindReadOnlyPaths="+filepath.Join(source, "permit.json")+":"+ClaimExecSnapshot+"\nBindReadOnlyPaths=/proc/sys/kernel/random/boot_id:"+ClaimExecBootID+"\nExecStart=\nExecStart="+SystemBinary+" instance-exec -claim-reservation="+ClaimExecSnapshot+" run %I\n")...)
+	instance := "%I"
+	if u.BoundUnit != "" {
+		instance = provision.InstanceID(host)
+	}
+	body = append(body, []byte("BindReadOnlyPaths="+socket+":"+ClaimExecSocket+"\nBindReadOnlyPaths="+filepath.Join(source, "permit.json")+":"+ClaimExecSnapshot+"\nBindReadOnlyPaths=/proc/sys/kernel/random/boot_id:"+ClaimExecBootID+"\nExecStart=\nExecStart="+SystemBinary+" instance-exec -claim-reservation="+ClaimExecSnapshot+" run "+instance+"\n")...)
 	if err = safefile.WriteFile(filepath.Join(dropin, "60-claim-launch.conf"), body, 0644); err != nil {
 		return fail(err)
 	}
@@ -105,19 +111,7 @@ func (g *claimExecGate) authorize(ctx context.Context, u ClaimUnits, s *ClaimUni
 	if err = conn.SetDeadline(deadline); err != nil {
 		return err
 	}
-	// PrivatePIDs startup can hand MainPID from systemd's setup process to
-	// the namespace init after start returns. Pin the current main process
-	// only within the same invocation and cgroup, then authenticate the peer.
-	state, err := u.show(ctx, s.Unit, "InvocationID", "MainPID", "ControlGroup", "ActiveState")
-	if err != nil {
-		return err
-	}
-	pid, err := strconv.Atoi(state["MainPID"])
-	if err != nil || pid <= 0 || state["InvocationID"] != s.InvocationID || state["ControlGroup"] != "/"+s.ControlGroup || state["ActiveState"] != "active" {
-		return ErrClaimUnit
-	}
-	s.MainPID = pid
-	if err = claimExecPeer(conn, s.MainPID); err != nil {
+	if err = u.pinExecPeer(ctx, conn, s); err != nil {
 		return err
 	}
 	if err = u.Same(ctx, *s); err != nil {
@@ -137,6 +131,48 @@ func (g *claimExecGate) authorize(ctx context.Context, u ClaimUnits, s *ClaimUni
 	if err = u.Same(ctx, *s); err != nil {
 		return err
 	}
+	if u.BoundAddr != "" {
+		if err = u.restrictBoundNetwork(*s); err != nil {
+			return err
+		}
+		if err = u.Same(ctx, *s); err != nil {
+			return err
+		}
+	}
 	// One connection, one permit. Closing/restarting root cannot replay it.
 	return json.NewEncoder(conn).Encode(g.permit)
+}
+
+// PrivatePIDs may replace systemd's setup PID with the namespace init PID.
+// Only this pre-exec handshake may pin that transition. The invocation and
+// cgroup must stay fixed, and systemd must identify the socket peer as MainPID.
+func (u ClaimUnits) pinExecPeer(ctx context.Context, conn net.Conn, s *ClaimUnitStarted) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := claimExecPeer(conn, s.MainPID); err == nil {
+			return nil
+		}
+		state, err := u.show(ctx, s.Unit, "InvocationID", "MainPID", "ControlGroup", "ActiveState")
+		if err != nil {
+			return err
+		}
+		if state["InvocationID"] != s.InvocationID || state["ControlGroup"] != "/"+s.ControlGroup || state["ActiveState"] != "active" {
+			return ErrClaimUnit
+		}
+		pid, err := strconv.Atoi(state["MainPID"])
+		if err != nil || pid <= 0 {
+			return ErrClaimUnit
+		}
+		if err := claimExecPeer(conn, pid); err == nil {
+			s.MainPID = pid
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(u.poll()):
+		}
+	}
 }

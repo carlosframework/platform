@@ -15,7 +15,7 @@ import (
 )
 
 func TestPlan14RootTimerInventory(t *testing.T) {
-	for _, attack := range []string{"none", "intended", "missing", "row identity", "owner", "path", "root", "shape"} {
+	for _, attack := range []string{"unrecorded", "intended", "missing", "omitted-timer", "row identity", "owner", "path", "root", "shape"} {
 		t.Run(attack, func(t *testing.T) {
 			t.Setenv("CARLOS_HOST_CLAIM", "1")
 			f := newRecoveryFixture(t)
@@ -50,7 +50,7 @@ func TestPlan14RootTimerInventory(t *testing.T) {
 			}
 			g := f.guard
 			g.Root = hostguard.NewRootAuthority(&rollbackDisk{dir: t.TempDir()})
-			if err = g.EstablishRoot(t.Context(), hostguard.RootInstallation{Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Account: h.Account, App: h.App, Record: h.Key, Box: "box-1", Enrollment: "en", Migration: 1, InventoryRevision: 1}, func(*hostclaim.Claim) error { return nil }); err != nil {
+			if err = g.EstablishRoot(t.Context(), hostguard.RootInstallation{Artifacts: hostguard.InstallationArtifacts{Schema: 1, StateDirectory: true}, Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Account: h.Account, App: h.App, Record: h.Key, Box: "box-1", Enrollment: "en", Migration: 1, InventoryRevision: 1}, func(*hostclaim.Claim) error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 			actor := hostbox.Actor{Box: "box-1", Enrollment: "en", Revision: 1}
@@ -75,10 +75,12 @@ func TestPlan14RootTimerInventory(t *testing.T) {
 			case "shape":
 				e.Inode = 1
 			}
-			in.Entries = append(in.Entries, e)
+			if attack != "omitted-timer" {
+				in.Entries = append(in.Entries, e)
+			}
 			_, client := hostbox.RemoteJournals(root.commitRootInventory)
 			_, err = client.WriteExpected(t.Context(), in, hostbox.InventoryExpectation{Revision: 1, RecordKey: h.Key, RecordETag: etag, Target: hostguard.FenceTarget{Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Box: actor.Box, Enrollment: actor.Enrollment, ClaimETag: o.ETag, Op: o.Claim.Op.ID, Phase: o.Claim.Op.Phase}})
-			valid := attack == "none" || attack == "intended"
+			valid := attack == "intended"
 			if valid && err != nil || !valid && err == nil {
 				t.Fatal(attack, err)
 			}
@@ -86,6 +88,12 @@ func TestPlan14RootTimerInventory(t *testing.T) {
 			want := uint64(1)
 			if valid {
 				want = 2
+			}
+			if valid {
+				views, readErr := g.Root.GenerationInstallations(t.Context())
+				if readErr != nil || len(views) != 1 || views[0].Installation.Artifacts.Timers != "daily" {
+					t.Fatalf("timer obligation not retained: %+v %v", views, readErr)
+				}
 			}
 			if revision != want {
 				t.Fatal(revision, want)

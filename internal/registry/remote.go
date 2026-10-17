@@ -275,7 +275,7 @@ func serveRemote(path string, input io.Reader, output io.Writer, readOnly bool) 
 		}
 	}()
 	for q := range requests {
-		if readOnly && q.Method != "Get" {
+		if readOnly && q.Method != "Get" && q.Method != "TimersFor" && q.Method != "ArtifactHosts" {
 			out := remoteResponse{}
 			setResponseError(&out, errRemoteMethod)
 			if err := enc.Encode(out); err != nil {

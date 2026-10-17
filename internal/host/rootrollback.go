@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootstate"
 )
 
@@ -19,16 +20,22 @@ const rollbackMargin = 30 * time.Second
 const rootRestartState = "/var/lib/carlos-release/private/restarts"
 
 type rollbackAttempt struct {
-	ID           string
-	Host         string
-	Created      time.Time
-	Deadline     time.Time
-	Failed       bool
-	Recovering   bool
-	Settled      bool
-	TargetDigest string
-	Target       string
-	Identity     hostwrite.Identity
+	ID             string
+	Host           string
+	Created        time.Time
+	Deadline       time.Time
+	Failed         bool
+	Recovering     bool
+	Settled        bool
+	Verified       bool `json:",omitempty"`
+	Independent    bool `json:",omitempty"`
+	Target         string
+	Previous       string `json:",omitempty"`
+	PreviousDigest string `json:",omitempty"`
+	Identity       hostwrite.Identity
+	History        *release.HistoryAttempt `json:",omitempty"`
+	HistoryBinding release.HistoryBinding  `json:",omitempty"`
+	TargetDigest   string
 }
 
 type rollbackCapability struct {
@@ -69,6 +76,11 @@ func readRollbackAttempt(s rootstate.Store, host string) (rollbackAttempt, error
 func settleRollbackAttempt(s rootstate.Store, a rollbackAttempt) error {
 	if !a.Settled {
 		a.Settled = true
+		if a.Independent {
+			if err := writeRollbackState(s, recoveryResultKey(a), a); err != nil {
+				return err
+			}
+		}
 		if err := writeRollbackState(s, rollbackJournalKey(a.Host), a); err != nil {
 			return err
 		}
@@ -76,7 +88,7 @@ func settleRollbackAttempt(s rootstate.Store, a rollbackAttempt) error {
 	return removeRollbackCapabilities(s, a.Host)
 }
 
-func captureRollback(s rootstate.Store, b proofBinding, now time.Time, timeout time.Duration, target string, identity hostwrite.Identity, targetDigest ...string) (rollbackAttempt, error) {
+func captureRollback(s rootstate.Store, b proofBinding, now time.Time, timeout time.Duration, target string, identity hostwrite.Identity, link ...historyRollbackLink) (rollbackAttempt, error) {
 	if b.Source == "" || b.Version == "" || b.Digest == "" {
 		return rollbackAttempt{}, os.ErrPermission
 	}
@@ -94,9 +106,24 @@ func captureRollback(s rootstate.Store, b proofBinding, now time.Time, timeout t
 	if _, err := rand.Read(id); err != nil {
 		return rollbackAttempt{}, err
 	}
-	a := rollbackAttempt{ID: hex.EncodeToString(id), Host: b.Route.Host, Created: now, Deadline: now.Add(2 * timeout), Target: target, Identity: identity}
-	if len(targetDigest) == 1 {
-		a.TargetDigest = targetDigest[0]
+	a := rollbackAttempt{ID: hex.EncodeToString(id), Host: b.Route.Host, Created: now, Deadline: now.Add(2 * timeout), Target: target, Identity: identity, Previous: b.Version, PreviousDigest: b.Digest}
+	if len(link) > 1 {
+		return rollbackAttempt{}, os.ErrPermission
+	}
+	if len(link) == 1 {
+		l := link[0]
+		a.TargetDigest = l.TargetDigest
+		if l.Attempt.ID != "" {
+			if l.Binding.Host != b.Route.Host || l.Binding.Account != b.Route.Account || l.Binding.App != b.Route.App || l.Attempt.Source != b.Source {
+				return rollbackAttempt{}, os.ErrPermission
+			}
+			if l.Independent {
+				l.Attempt.ID = a.ID
+			}
+			a.History, a.HistoryBinding = &l.Attempt, l.Binding
+			a.Independent = l.Independent
+			a.TargetDigest = l.Attempt.SHA256
+		}
 	}
 	if err := writeRollbackState(s, rollbackCapabilityKey(a.Host, a.ID), rollbackCapability{Attempt: a, Binding: b}); err != nil {
 		return rollbackAttempt{}, err
@@ -120,7 +147,7 @@ func loadRollback(s rootstate.Store, host string, now time.Time) (rollbackAttemp
 		return a, proofBinding{}, err
 	}
 	var cap rollbackCapability
-	if json.Unmarshal(b, &cap) != nil || cap.Attempt.ID != a.ID || cap.Attempt.Host != host || cap.Attempt.Target != a.Target || cap.Attempt.TargetDigest != a.TargetDigest || cap.Attempt.Identity != a.Identity || !cap.Attempt.Deadline.Equal(a.Deadline) || !cap.Attempt.Created.Equal(a.Created) || cap.Binding.Route.Host != host {
+	if json.Unmarshal(b, &cap) != nil || cap.Attempt.ID != a.ID || cap.Attempt.TargetDigest != a.TargetDigest || cap.Attempt.Independent != a.Independent || cap.Attempt.HistoryBinding != a.HistoryBinding || !sameHistoryAttempt(cap.Attempt.History, a.History) || cap.Attempt.Previous != a.Previous || cap.Attempt.PreviousDigest != a.PreviousDigest || cap.Attempt.Host != host || cap.Attempt.Target != a.Target || cap.Attempt.Identity != a.Identity || !cap.Attempt.Deadline.Equal(a.Deadline) || !cap.Attempt.Created.Equal(a.Created) || cap.Binding.Route.Host != host {
 		return a, proofBinding{}, os.ErrPermission
 	}
 	return a, cap.Binding, nil
@@ -172,4 +199,11 @@ func removeRollbackCapabilities(s rootstate.Store, host string) error {
 		}
 	}
 	return nil
+}
+
+func sameHistoryAttempt(a, b *release.HistoryAttempt) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }

@@ -123,7 +123,7 @@ func (f *servingParkFS) inspectRebootTopology(ctx context.Context) (servingParkR
 	if err != nil {
 		return zero, err
 	}
-	if servingParkDecode(body, &n) != nil || n.Version != 1 || !validServingParkBootID(n.BootID) || n.BootID == boot || n.BootID != p.BootID || n.Parent != p.Parent || n.Topology == nil || !n.Topology.Parent.valid() || !n.Topology.Root.valid() || n.Root.Device != n.Parent.Device || n.Root.Mount != n.Parent.Mount || n.Root.Inode == 0 {
+	if servingParkDecode(body, &n) != nil || n.Version != 1 || !validServingParkBootID(n.BootID) || n.BootID != p.BootID || n.Parent != p.Parent || n.Topology == nil || !n.Topology.Parent.valid() || !n.Topology.Root.valid() || n.Root.Device != n.Parent.Device || n.Root.Mount != n.Parent.Mount || n.Root.Inode == 0 {
 		return zero, hostbox.ErrChanged
 	}
 	if _, err := f.state.Read("namespace-quarantine.json"); !errors.Is(err, os.ErrNotExist) {
@@ -145,6 +145,15 @@ func (f *servingParkFS) inspectRebootTopology(ctx context.Context) (servingParkR
 	// Device and mount numbers are boot-local. Across boots, require the same
 	// filesystem and persistent handles below, plus unchanged inode numbers.
 	// Both directories must still share the current device and mount.
+	if n.BootID == boot && pid.Device != n.Parent.Device {
+		return zero, hostbox.ErrChanged
+	}
+	if n.BootID == boot && pid.Mount == n.Parent.Mount {
+		prior, err := servingParkReadBinding(f.state, "namespace")
+		if err != nil || prior == nil || prior.BeforeBoot != n.BootID || prior.BeforeParent != n.Parent {
+			return zero, hostbox.ErrChanged
+		}
+	}
 	if pid.Inode != n.Parent.Inode || rid.Device != pid.Device || rid.Inode != n.Root.Inode || rid.Mount != pid.Mount {
 		return zero, hostbox.ErrChanged
 	}

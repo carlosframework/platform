@@ -43,9 +43,20 @@ func (h ClaimRootHTTP) cleanupExecution(ctx context.Context, r execlease.Executi
 	var launches []hostbox.LaunchInventory
 	captured := hostguard.Captured{Incarnation: q.Incarnation, Stamp: q.Stamp}
 	if a.ParticipationOnly && a.Installation != "" {
-		captured, err = guard.Capture(q.Host)
-		if err != nil {
-			return err
+		if a.Kind == hostclaim.KindDeleting || a.Kind == hostclaim.KindParking {
+			view, viewErr := guard.Root.View(ctx, q.Host, captured)
+			if viewErr != nil {
+				return viewErr
+			}
+			in := view.Installation
+			if view.Barrier != nil || in.Incarnation != captured.Incarnation || in.Stamp != captured.Stamp || in.Box != a.Box || in.Enrollment != a.Enrollment || in.Account != a.Account || in.App != a.App || in.Migration != a.Migration {
+				return execlease.ErrLost
+			}
+		} else {
+			captured, err = guard.Capture(q.Host)
+			if err != nil {
+				return err
+			}
 		}
 		if captured.Incarnation != q.Incarnation || fmt.Sprintf("%s/%d/%s/%s", captured.Incarnation, captured.Stamp, a.Box, a.Enrollment) != a.Installation {
 			return execlease.ErrLost
@@ -96,7 +107,7 @@ func (h ClaimRootHTTP) cleanupExecution(ctx context.Context, r execlease.Executi
 		if err != nil {
 			return err
 		}
-		return h.Reconcile.Census.CheckLocal(ctx, o, hostbox.RecordSelection{Host: q.Host, Incarnation: q.Incarnation})
+		return h.rootEmptyCensus().CheckLocal(ctx, o, hostbox.RecordSelection{Host: q.Host, Incarnation: q.Incarnation})
 	}
 	view, err := guard.Root.View(ctx, q.Host, captured)
 	if err != nil {
@@ -143,12 +154,34 @@ func (h ClaimRootHTTP) cleanupExecution(ctx context.Context, r execlease.Executi
 		if err != nil {
 			return err
 		}
+		if retired, err := retiredExecutionLaunch(view, launch); retired || err != nil {
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		ack := DrainClaimAcknowledgement(receipt.Target.FenceID, launch.Target.ControllerID, launch.ProcessStart, launch.ProducerIDs, launch.Completed)
 		if _, err := h.Stop.Coordinator.Kernel.VerifyStopped(ctx, receipt.Target, inventory, ack); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func retiredExecutionLaunch(view hostguard.FenceView, launch hostbox.LaunchInventory) (bool, error) {
+	t := launch.Target
+	if !slices.Contains(view.Retired, hostguard.Captured{Incarnation: t.Incarnation, Stamp: t.Stamp}) {
+		return false, nil
+	}
+	if view.Host != t.Host || view.Barrier != nil || !launch.WritersClosed || !launch.Completed.Valid() {
+		return true, ErrClaimStopInventory
+	}
+	for _, r := range launch.Reservations {
+		if !hostbox.SameLaunchOwner(r.Target, t) || (hostbox.IsUnitReservation(r) && r.State != hostbox.UnitSettled) || (!hostbox.IsUnitReservation(r) && r.State != "settled") {
+			return true, ErrClaimStopInventory
+		}
+	}
+	return true, nil
 }
 
 func (h ClaimRootHTTP) transitionExecution(ctx context.Context, old execlease.ExecutionRecord, q execlease.ExecutionRequest, next execlease.ExecutionAuthority) error {

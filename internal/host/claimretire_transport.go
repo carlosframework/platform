@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/rootstate"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -22,16 +24,19 @@ import (
 )
 
 type ClaimRootHTTP struct {
-	servingParks     *servingParkRuntime
-	executionRuntime *claimExecutionRuntime
-	Execution        *execlease.RootBroker
-	InventoryActor   func(context.Context) (hostbox.Actor, error)
-	RequireNewWork   func(context.Context) error
-	Journals         *hostbox.JournalService
-	Launches         *hostbox.LaunchJournal
-	Stop             ClaimStopHTTP
-	Reconcile        hostbox.ReconcileAdapter
-	Roots            map[string]string
+	servingParks      *servingParkRuntime
+	inventoryIdentity func(*os.File) (rootstate.FileIdentity, error)
+	retireBoundUnit   func(context.Context, hostguard.FenceTarget) error
+	history           rootHistoryAccess
+	executionRuntime  *claimExecutionRuntime
+	Execution         *execlease.RootBroker
+	InventoryActor    func(context.Context) (hostbox.Actor, error)
+	RequireNewWork    func(context.Context) error
+	Journals          *hostbox.JournalService
+	Launches          *hostbox.LaunchJournal
+	Stop              ClaimStopHTTP
+	Reconcile         hostbox.ReconcileAdapter
+	Roots             map[string]string
 }
 
 func (h ClaimRootHTTP) Start(ctx context.Context) {
@@ -156,9 +161,13 @@ func (h ClaimRootHTTP) retire(ctx context.Context, target hostguard.FenceTarget)
 	a.DataRoot = h.Roots["data"]
 	a.Box = target.Box
 	a.Reconciler.Guard = h.Stop.Coordinator.Guard
+	a.RequireTimerInventory = a.RequireTimerInventory || a.Reconciler.Guard.Root != nil
 	a.Stop = func(context.Context, registry.Route) (hostguard.FenceTarget, error) { return target, nil }
-	a.Retirement.Filesystem = hostbox.TypedParker{Roots: h.Roots, ParkedRoots: h.Roots, Incarnation: target.Incarnation, Host: target.Host, Retirement: target.FenceID}
+	a.Retirement.Filesystem = hostbox.TypedParker{CapturePersistent: h.inventoryIdentity != nil, Roots: h.Roots, ParkedRoots: h.Roots, Incarnation: target.Incarnation, Host: target.Host, Retirement: target.FenceID}
 	a.Retirement.Authority = hostbox.InstallationCleanup{Guard: a.Reconciler.Guard, Verify: verifyRetirementReceipt}
+	if h.retireBoundUnit != nil {
+		a.Retirement.Authority = claimBoundUnitCleanup{inner: a.Retirement.Authority, retire: h.retireBoundUnit}
+	}
 	a.Retirement.Ack = retirementAcknowledgement(h.Stop.Coordinator.Evidence)
 	return a.Retire(ctx, row)
 }

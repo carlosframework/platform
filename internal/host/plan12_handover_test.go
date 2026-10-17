@@ -108,7 +108,7 @@ func plan12Handover(t *testing.T, kind, mode string) (*recoveryFixture, hostclai
 		}
 	}
 	h.Identity = handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7, Region: "ie"})
-	h.Inventory, err = hostbox.OpenStopInventoryDB(filepath.Join(t.TempDir(), "inventory.db"))
+	h.Inventory, err = openLegacyInventory(t, filepath.Join(t.TempDir(), "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -375,9 +375,7 @@ func (r *Runner) prune(ctx context.Context, now time.Time) {
 			if row.Kind != KindOnce || row.NextAt != 0 || row.LastAt >= cutoff {
 				continue
 			}
-			if err := withTimerWork(hctx, func() error {
-				return r.Reg.DeleteTimerRegistration(row.Host, row.Name, row.Registration)
-			}); err != nil {
+			if err := deleteSelectedTimer(hctx, r.Reg, row); err != nil {
 				log.Printf("schedule: runner prune %s/%s: %v", row.Host, row.Name, err)
 			}
 		}
@@ -495,7 +493,7 @@ func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) 
 	sp, err := ParseSpec(t.Spec)
 	if err != nil {
 		log.Printf("schedule: %s/%s: bad spec %q: %v — dropping the row", rt.Host, t.Name, t.Spec, err)
-		if err := withTimerWork(ctx, func() error { return r.Reg.DeleteTimerRegistration(rt.Host, t.Name, t.Registration) }); err != nil {
+		if err := deleteSelectedTimer(ctx, r.Reg, t); err != nil {
 			log.Printf("schedule: %s/%s: drop bad row: %v", rt.Host, t.Name, err)
 		}
 		return

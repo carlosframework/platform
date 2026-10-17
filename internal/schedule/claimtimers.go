@@ -27,9 +27,16 @@ func (s SelectedTimers) write(host string, fn func() error) error {
 	return s.Work.With(s.Context, hostwrite.Identity{}, fn)
 }
 func (s SelectedTimers) UpsertTimer(t registry.Timer) error {
+	t.Registration = ""
+	if handled, err := s.mutate(t, false); handled {
+		return err
+	}
 	return s.write(t.Host, func() error { return s.Store.UpsertTimer(t) })
 }
 func (s SelectedTimers) DeleteTimer(host, name string) error {
+	if handled, err := s.mutate(registry.Timer{Host: host, Name: name}, true); handled {
+		return err
+	}
 	return s.write(host, func() error { return s.Store.DeleteTimer(host, name) })
 }
 func (s SelectedTimers) GetTimer(host, name string) (*registry.Timer, error) {
@@ -76,6 +83,34 @@ func (s SelectedTimers) ReplaceTimers(host string, rows []registry.Timer) error 
 		if row.Host != host {
 			return errTimerHost
 		}
+	}
+	if _, ok := s.Work.(timerMutator); ok {
+		seen := map[string]bool{}
+		for _, row := range copyRows {
+			if row.Registration == "" || seen[row.Name] {
+				return registry.ErrClaimOwnership
+			}
+			seen[row.Name] = true
+		}
+		old, err := s.TimersFor(host)
+		if err != nil {
+			return err
+		}
+		keep := map[string]bool{}
+		for _, row := range copyRows {
+			keep[row.Name] = true
+			if _, err := s.mutate(row, false); err != nil {
+				return err
+			}
+		}
+		for _, row := range old {
+			if !keep[row.Name] {
+				if err := s.DeleteTimer(host, row.Name); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	return s.write(host, func() error { return replacement.ReplaceTimers(host, copyRows) })
 }

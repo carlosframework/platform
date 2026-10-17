@@ -118,6 +118,18 @@ func (g Guard) CompletedColdPredecessor(ctx context.Context, host string, captur
 		if err != nil {
 			return err
 		}
+		if r.root && r.ActiveFence != nil {
+			t := *r.ActiveFence
+			if t.Host == host && t.Incarnation == captured.Incarnation && t.Stamp == captured.Stamp && t.Session == session && t.Op == op && t.Phase == phase {
+				for _, receipt := range r.FenceJournal {
+					if receipt.Target == t {
+						found = receipt
+						return nil
+					}
+				}
+				return ErrNoFenceReceipt
+			}
+		}
 		for _, receipt := range r.FenceJournal {
 			t := receipt.Target
 			if t.Host == host && t.Incarnation == captured.Incarnation && t.Stamp == captured.Stamp && t.Session == session && t.Op == op && t.Phase == phase {

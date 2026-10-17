@@ -188,7 +188,7 @@ func newWritersKernelFixture(t *testing.T) *writersKernelFixture {
 	}
 	sdev, sino := fileID(t, state)
 	fx.inv = StopInventory{Complete: true, Host: fx.target.Host, Incarnation: "inc-1", InstallationStamp: 11, Box: "box-1", Enrollment: "enrollment-1",
-		Entries: []StopInventoryEntry{{Kind: "path", ManagedRoot: "data", RelativePath: "shop.example", Type: syscall.S_IFDIR, Device: sdev, Inode: sino, Materialization: "materialized"}}}
+		Entries: []StopInventoryEntry{{Kind: "path", ManagedRoot: "data", RelativePath: "shop.example", Identity: inventoryIdentityFixture(t, fx.dataRoot, "shop.example"), Type: syscall.S_IFDIR, Device: sdev, Inode: sino, Materialization: "materialized"}}}
 	fx.holdDB(t, 20, 7)
 	dev, ino := fileID(t, fx.db)
 	fx.hints = []stopevidence.DescriptorHint{{FD: 7, Device: dev, Inode: ino}}

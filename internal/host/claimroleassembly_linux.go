@@ -148,7 +148,7 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 		if err = unix.Lstat(stateDir, &stat); err != nil {
 			return nil, err
 		}
-		if stat.Mode&unix.S_IFMT != unix.S_IFDIR || uint64(stat.Dev) != entry.Device || stat.Ino != entry.Inode {
+		if stat.Mode&unix.S_IFMT != unix.S_IFDIR || hostbox.VerifyInventoryIdentity(root, entry) != nil {
 			return nil, hostbox.ErrChanged
 		}
 		owned = true
@@ -157,6 +157,7 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 		return nil, hostwrite.ErrUnavailable
 	}
 	launch := *pre
+	launch.Unit = in.Unit
 	launch.Spec = &hostbox.LaunchSpec{Identity: in.Identity, Executable: in.Executable, Digest: in.ExecutableSHA256, Args: append([]string(nil), in.Args...), Env: append([]string(nil), in.Env...)}
 	launch.Target, launch.Work, launch.Identity = target, work, in.Identity
 	var mu sync.Mutex
@@ -310,7 +311,20 @@ func verifiedClaimExecutable(ctx context.Context, cmd *exec.Cmd, path, digest st
 	if _, err = f.Seek(0, 0); err != nil {
 		return refuse(err)
 	}
-	return f, nil
+	return claimExecutableName(f, path)
+}
+
+func claimExecutableName(f *os.File, path string) (*os.File, error) {
+	namedFD, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err = f.Close(); err != nil {
+		unix.Close(namedFD)
+		return nil, err
+	}
+	return os.NewFile(uintptr(namedFD), path), nil
 }
 
 func claimReadyPeer(conn net.Conn, pid int) error {
@@ -397,7 +411,7 @@ func (a *ClaimRoleAssembly) PrepareState(ctx context.Context, o hostclaim.Observ
 				return hostbox.ErrTypedInventory
 			}
 			e := inventory.Entries[index]
-			if e.Materialization != "materialized" || stat.Mode&unix.S_IFMT != unix.S_IFDIR || uint64(stat.Dev) != e.Device || stat.Ino != e.Inode {
+			if e.Materialization != "materialized" || stat.Mode&unix.S_IFMT != unix.S_IFDIR || hostbox.VerifyInventoryIdentity(root, e) != nil {
 				return hostbox.ErrTypedInventory
 			}
 			return nil
@@ -426,8 +440,12 @@ func (a *ClaimRoleAssembly) PrepareState(ctx context.Context, o hostclaim.Observ
 			return err
 		}
 		entry := &inventory.Entries[index]
-		entry.Device = uint64(stat.Dev)
-		entry.Inode = stat.Ino
+		entry.Identity, err = hostbox.CaptureInventoryIdentity(root, relative)
+		if err != nil {
+			return err
+		}
+		entry.Device = entry.Identity.Device
+		entry.Inode = entry.Identity.Inode
 		entry.Type = unix.S_IFDIR
 		entry.Materialization = "materialized"
 		return a.Inventory.WriteStopInventory(ctx, inventory)

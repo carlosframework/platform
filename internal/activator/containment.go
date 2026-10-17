@@ -232,6 +232,9 @@ func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier b
 // nothing, is cleaned up as a failed start is, and comes back as before's
 // own error. Nil is the spawn exactly as it was.
 func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTier bool, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
+	if b.Cfg.HostWrites.Enabled {
+		return nil, nil, ErrClaimIsolationUnavailable
+	}
 	if child == "" {
 		return b.spawnInCgroupGated(rt, tier, build, before)
 	}
@@ -323,6 +326,9 @@ func (b *ExecBackend) unitGen(n uint64) (uint64, error) {
 // refuses the start: dropping exe would bind the live link, a build
 // nobody recorded.
 func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role instancectl.Role, gen uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (string, error) {
+	if b.Cfg.HostWrites.Enabled {
+		return "", ErrClaimIsolationUnavailable
+	}
 	if gen == 0 {
 		if exe == nil {
 			return b.Control.Start(ctx, rt.Host, role, b.tier(rt).MemoryMax)

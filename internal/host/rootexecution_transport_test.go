@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"testing"
@@ -22,8 +23,12 @@ func TestPlan14ExecutionBrokerTransport(t *testing.T) {
 	peer := StopPeer{UID: 1001, PID: 42, ProcessStart: "start", BootID: "boot", ControllerID: "controller"}
 	root.Stop.Authenticate = func(context.Context, net.Conn) (StopPeer, error) { return peer, nil }
 	calls := 0
+	retired := false
 	b, err := execlease.NewRootBroker(execlease.RootBrokerConfig{State: &rollbackDisk{dir: t.TempDir()}, Remote: f.claims, Clock: execlease.SystemClock{}, BootID: peer.BootID, Identity: "broker", Authority: func(ctx context.Context, q execlease.ExecutionRequest, p execlease.ControllerProcess) (execlease.ExecutionAuthority, error) {
 		calls++
+		if retired {
+			return execlease.ExecutionAuthority{}, errReinstallRetired
+		}
 		a, e := root.executionAuthority(ctx, q, p)
 		a.Migration = 1
 		return a, e
@@ -67,6 +72,11 @@ func TestPlan14ExecutionBrokerTransport(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest || calls != 0 {
 		t.Fatalf("oversized request reached authority: status=%d calls=%d", resp.StatusCode, calls)
 	}
+	retired = true
+	if _, err := rootExecutionClient(socket)(t.Context(), q); !errors.Is(err, errReinstallRetired) || errors.Is(err, execlease.ErrLost) || err.Error() != q.Host+": "+errReinstallRetired.Error() {
+		t.Fatalf("retired refusal lost: %v", err)
+	}
+	retired = false
 	out, err := rootExecutionClient(socket)(t.Context(), q)
 	if err != nil {
 		t.Fatal(err)

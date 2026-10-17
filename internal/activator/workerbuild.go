@@ -108,6 +108,9 @@ func runBeforeExec(ctx context.Context, id release.StagedIdentity) error {
 // is asked immediately before StartWorker. Its refusal execs nothing and is
 // returned as is.
 func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity, gate func() error) (Proc, release.StagedIdentity, pendingGeneration, error) {
+	if a.cfg.HostWrites.Enabled {
+		return nil, release.StagedIdentity{}, 0, ErrClaimIsolationUnavailable
+	}
 	s, ok := a.backend.(stagedWorkerStarter)
 	if !ok {
 		// No staged capability: no identity is captured, so no build state

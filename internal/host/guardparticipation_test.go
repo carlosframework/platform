@@ -26,17 +26,17 @@ func sharedGuardFixture(t *testing.T) (*applyFixture, string) {
 func TestSystemGuardRegionHAPreservesReservationThroughRecovery(t *testing.T) {
 	f, id := sharedGuardFixture(t)
 	a := f.a
-	if err := a.floor.Begin(id, a.dataDir); err != nil {
+	if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.ReadFile(updateBegunPath(a.optDir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.beginExecutableChange("new-build", f.now); err != nil {
+	if err := a.beginExecutableChange(t.Context(), "new-build", f.now); err != nil {
 		t.Fatal(err)
 	}
-	a.settleUpdateBegun()
+	a.settleUpdateBegun(t.Context())
 	after, err := os.ReadFile(updateBegunPath(a.optDir))
 	if err != nil || string(after) != string(before) {
 		t.Fatalf("region HA changed the floor reservation: %s, %v", after, err)
@@ -61,7 +61,7 @@ func TestSystemGuardRegionHAKeepsFailedCompletionEvidence(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			f, id := sharedGuardFixture(t)
 			a := f.a
-			if err := a.floor.Begin(id, a.dataDir); err != nil {
+			if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.MkdirAll(a.stagingDir(), 0755); err != nil {
@@ -80,18 +80,18 @@ func TestSystemGuardRegionHAKeepsFailedCompletionEvidence(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(a.dataDir, hostexecDir, "pending.json"), []byte(`{"state":"pending"}`), 0600); err != nil {
 					t.Fatal(err)
 				}
-				if err := a.beginExecutableChange("new-build", f.now); !errors.Is(err, errSystemDeferred) {
+				if err := a.beginExecutableChange(t.Context(), "new-build", f.now); !errors.Is(err, errSystemDeferred) {
 					t.Fatalf("late participation = %v", err)
 				}
 			case "marker":
 				if err := os.WriteFile(updateBegunPath(a.optDir), []byte(`{"target":"new-build"}`), 0600); err != nil {
 					t.Fatal(err)
 				}
-				if err := a.beginExecutableChange("new-build", f.now); err == nil {
+				if err := a.beginExecutableChange(t.Context(), "new-build", f.now); err == nil {
 					t.Fatal("region marker accepted for an armed transaction")
 				}
 			}
-			a.settleUpdateBegun()
+			a.settleUpdateBegun(t.Context())
 			if err := a.Run(t.Context(), true); err == nil {
 				t.Fatal("unsafe recovery succeeded")
 			}
@@ -119,7 +119,7 @@ func TestSystemGuardUnpublishedKeepsRegionHAParticipation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(hostexec(t, f), "pending.json"), []byte(`{}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.beginExecutableChange("v2", f.now); !errors.Is(err, errSystemDeferred) {
+	if err := a.beginExecutableChange(t.Context(), "v2", f.now); !errors.Is(err, errSystemDeferred) {
 		t.Fatalf("unpublished floor bypassed participation: %v", err)
 	}
 	if _, err := os.Stat(updateBegunPath(a.optDir)); !os.IsNotExist(err) {
@@ -128,7 +128,7 @@ func TestSystemGuardUnpublishedKeepsRegionHAParticipation(t *testing.T) {
 	if err := os.Remove(filepath.Join(a.dataDir, hostexecDir, "pending.json")); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.beginExecutableChange("v2", f.now); err != nil {
+	if err := a.beginExecutableChange(t.Context(), "v2", f.now); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(updateBegunPath(a.optDir))
@@ -136,7 +136,7 @@ func TestSystemGuardUnpublishedKeepsRegionHAParticipation(t *testing.T) {
 	if err != nil || json.Unmarshal(raw, &begun) != nil || begun.Target != "v2" {
 		t.Fatalf("unpublished marker = %s, %v", raw, err)
 	}
-	a.settleUpdateBegun()
+	a.settleUpdateBegun(t.Context())
 	if _, err := os.Stat(updateBegunPath(a.optDir)); !os.IsNotExist(err) {
 		t.Fatalf("completed unarmed update retained marker: %v", err)
 	}

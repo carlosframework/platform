@@ -16,7 +16,12 @@ import (
 )
 
 func scopedClaimInit(argv0 string, argv, env []string, snapshot string) error {
-	return runInitChecked(argv0, argv, env, ScopeAbstractUnix, func() error {
+	return runInitChecked(argv0, argv, env, func() error {
+		if err := ScopeAbstractUnix(); err != nil {
+			return err
+		}
+		return ScopeClaimGeneration()
+	}, func() error {
 		return checkClaimExec(snapshot, instancectl.ClaimExecSocket, 0, claimBootTime)
 	})
 }
@@ -52,7 +57,7 @@ func checkClaimExec(snapshot, socket string, owner uint32, now func() (string, i
 	if err = json.NewDecoder(io.LimitReader(f, 4096)).Decode(&want); err != nil {
 		return err
 	}
-	if !want.Valid() {
+	if !want.Valid() || want.Containment != 1 {
 		return instancectl.ErrClaimUnit
 	}
 	conn, err := net.DialTimeout("unix", socket, 5*time.Second)

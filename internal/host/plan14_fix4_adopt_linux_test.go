@@ -10,6 +10,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 func TestPlan14Fix4AdoptPerHostFailureExitsZero(t *testing.T) {
@@ -18,7 +19,7 @@ func TestPlan14Fix4AdoptPerHostFailureExitsZero(t *testing.T) {
 		if os.Getenv("PLAN14_FIX4_STAGE") == "1" {
 			args = append(args, "-stage-only")
 		}
-		runAdoptWithEnsureSystemUnits(args, nil, func() {})
+		runAdoptWithEnsureSystemUnits(args, nil, func() {}, noCensusAdoptSource(func() (rootstate.Store, error) { return &rollbackMemory{files: map[string][]byte{}}, nil }))
 		return
 	}
 	if os.Geteuid() == 0 {

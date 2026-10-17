@@ -4,6 +4,7 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestServingParkRequiresRootObservedTenantStart(t *testing.T) {
-	for _, state := range []string{"prelaunch", "intended", "started", "settled-unobserved", "settled-started", "tombstoned", "missing", "remote"} {
+	for _, state := range []string{"prelaunch", "intended", "started", "settled-unobserved", "settled-started", "tombstoned", "cancelled", "missing", "remote"} {
 		for _, database := range []bool{true, false} {
 			t.Run(state+map[bool]string{true: "/database", false: "/no-database"}[database], func(t *testing.T) {
 				f, _, _, in := servingRetirementFixture(t)
@@ -30,7 +31,7 @@ func TestServingParkRequiresRootObservedTenantStart(t *testing.T) {
 					if err := f.journal.IntendUnit(t.Context(), reservation); err != nil {
 						t.Fatal(err)
 					}
-				case "tombstoned":
+				case "tombstoned", "cancelled":
 					if err := f.journal.TombstoneUnit(t.Context(), reservation); err != nil {
 						t.Fatal(err)
 					}
@@ -46,6 +47,11 @@ func TestServingParkRequiresRootObservedTenantStart(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				if state == "cancelled" {
+					if err := f.journal.CloseWriters(t.Context(), target); err != nil {
+						t.Fatal(err)
+					}
+				}
 				journal := f.journal
 				remoteCalls := 0
 				if state == "remote" {
@@ -58,11 +64,24 @@ func TestServingParkRequiresRootObservedTenantStart(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, err := servingGenerationParkDisposition(t.Context(), journal, prior, []hostguard.FenceReceipt{receipt}, database)
+				receipts := []hostguard.FenceReceipt{receipt}
+				if state == "cancelled" {
+					recovered := receipt
+					recovered.Target.ControllerID = "recovery-controller"
+					recovered.Target.FenceID = "recovery-fence"
+					var proof StopReceipt
+					if err := json.Unmarshal(receipt.Bytes, &proof); err != nil {
+						t.Fatal(err)
+					}
+					proof.ControllerID, proof.FenceID = recovered.Target.ControllerID, recovered.Target.FenceID
+					recovered.Bytes = mustMarshalStopReceipt(proof)
+					receipts = append([]hostguard.FenceReceipt{recovered}, receipts...)
+				}
+				got, err := servingGenerationParkDisposition(t.Context(), journal, prior, receipts, database)
 				want := servingParkRefuse
 				if !database {
 					want = servingParkArtifactFree
-				} else if state == "prelaunch" {
+				} else if state == "prelaunch" || state == "cancelled" {
 					want = servingParkDiscard
 				} else if state == "settled-started" {
 					want = servingParkRetain

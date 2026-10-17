@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"github.com/carlosframework/platform/internal/provision"
 	"io"
 	"os"
@@ -29,6 +28,7 @@ type proofBinding struct {
 	Version       string
 	Digest        string
 	Historical    bool
+	Signed        bool `json:",omitempty"`
 	History       *release.HealthyBuild
 	Invocation    string
 	PID           int
@@ -40,29 +40,32 @@ type proofBinding struct {
 }
 
 type proofUnitFile struct {
-	Path     string
-	Identity rootstate.FileIdentity
+	Persistent rootstate.FileIdentity `json:",omitzero"`
+	Path       string
+	Identity   rootstate.FileIdentity
 }
 
 type proofBindingResolver func(context.Context, registry.Route) (proofBinding, error)
 
 type proofBindingSource struct {
-	indexMu       sync.Mutex
-	index         *provision.RecordIndex
-	indexErr      error
-	cacheIndex    bool
-	checkPointers func(string) error
-	now           func() time.Time
-	namedPath     string
-	attempts      func() (rootstate.Store, error)
-	store         release.Store
-	claim         func(context.Context, string) (hostclaim.Observed, error)
-	box           func(context.Context) (string, error)
-	sys           unitSystem
-	optDir        string
-	openFile      func(string) (*os.File, error)
-	unitDirs      []string
-	healthy       func(string, string, string, string) *release.HealthyBuild
+	signedRecovery bool
+	persistent     func(*os.File) (rootstate.FileIdentity, error)
+	indexMu        sync.Mutex
+	index          *provision.RecordIndex
+	indexErr       error
+	cacheIndex     bool
+	checkPointers  func(string) error
+	now            func() time.Time
+	namedPath      string
+	attempts       func() (rootstate.Store, error)
+	store          release.Store
+	claim          func(context.Context, string) (hostclaim.Observed, error)
+	box            func(context.Context) (string, error)
+	sys            unitSystem
+	optDir         string
+	openFile       func(string) (*os.File, error)
+	unitDirs       []string
+	healthy        func(string, string, string, string) *release.HealthyBuild
 }
 
 func proofRouteReady(rt registry.Route, timeout time.Duration) func() error {
@@ -106,6 +109,10 @@ func productionProofBindingSource(store release.Store, sys unitSystem, optDir st
 			}
 			return nil
 		}}
+	if legacy, err := legacyRootRestart(); err == nil && !legacy {
+		source.persistent = rootstate.PersistentIdentity
+		source.signedRecovery = true
+	}
 	if hostwrite.Enabled(os.Getenv) {
 		source.claim = func(ctx context.Context, host string) (hostclaim.Observed, error) {
 			return hostclaim.Read(ctx, store, host)
@@ -132,32 +139,32 @@ func (s *proofBindingSource) resolve(ctx context.Context, candidate registry.Rou
 	return b, nil
 }
 
-func (s *proofBindingSource) binding(ctx context.Context, host string, rollback *proofBinding, prepare ...bool) (proofBinding, error) {
+func (s *proofBindingSource) unitBinding(ctx context.Context, host string) (*provision.Record, proofBinding, unitProps, error) {
 	if s.store == nil || s.sys == nil || s.openFile == nil {
-		return proofBinding{}, os.ErrPermission
+		return nil, proofBinding{}, unitProps{}, os.ErrPermission
 	}
 	evidence, err := s.record(ctx, host)
 	if err != nil {
-		return proofBinding{}, err
+		return nil, proofBinding{}, unitProps{}, err
 	}
 	rec, etag := evidence.record, evidence.revision
 	rt, err := rootRecordRoute(rec)
 	if err != nil {
-		return proofBinding{}, err
+		return nil, proofBinding{}, unitProps{}, err
 	}
 	if rt.Unit == "" {
-		return proofBinding{}, os.ErrPermission
+		return nil, proofBinding{}, unitProps{}, os.ErrPermission
 	}
 	p, err := s.sys.Show(rt.Unit)
 	if err != nil {
-		return proofBinding{}, err
+		return nil, proofBinding{}, unitProps{}, err
 	}
 	execPath := evidence.execPath
 	if execPath == "" {
 		execPath = release.LiveLink(s.optDir, host)
 	}
 	if p.Name != rt.Unit || p.ExecPath != execPath {
-		return proofBinding{}, os.ErrPermission
+		return nil, proofBinding{}, unitProps{}, os.ErrPermission
 	}
 	if evidence.local && execPath != release.LiveLink(s.optDir, host) {
 		expected := filepath.Join(s.unitDirs[0], "console.service.d", "90-host-floor.conf")
@@ -168,11 +175,11 @@ func (s *proofBindingSource) binding(ctx context.Context, host string, rollback 
 			}
 		}
 		if !found {
-			return proofBinding{}, os.ErrPermission
+			return nil, proofBinding{}, unitProps{}, os.ErrPermission
 		}
 		f, err := s.openFile(execPath)
 		if err != nil {
-			return proofBinding{}, err
+			return nil, proofBinding{}, unitProps{}, err
 		}
 		f.Close()
 	}
@@ -186,28 +193,36 @@ func (s *proofBindingSource) binding(ctx context.Context, host string, rollback 
 			}
 		}
 		if !allowed {
-			return proofBinding{}, os.ErrPermission
+			return nil, proofBinding{}, unitProps{}, os.ErrPermission
 		}
 		f, err := s.openFile(path)
 		if err != nil {
-			return proofBinding{}, err
+			return nil, proofBinding{}, unitProps{}, err
 		}
 		identity, err := rootstate.Identity(f)
 		if err != nil {
 			f.Close()
-			return proofBinding{}, err
+			return nil, proofBinding{}, unitProps{}, err
 		}
-		files = append(files, proofUnitFile{Path: path, Identity: identity})
-		encoded, _ := json.Marshal(identity)
+		file := proofUnitFile{Path: path, Identity: identity}
+		if s.persistent != nil {
+			file.Persistent, err = s.persistent(f)
+			if err != nil {
+				f.Close()
+				return nil, proofBinding{}, unitProps{}, err
+			}
+		}
+		files = append(files, file)
+		encoded := proofFileSource(file)
 		definition.Write(encoded)
 		definition.Write([]byte(path + "\x00"))
 		n, copyErr := io.Copy(definition, io.LimitReader(f, rootstate.MaxRecord+1))
 		f.Close()
 		if copyErr != nil {
-			return proofBinding{}, copyErr
+			return nil, proofBinding{}, unitProps{}, copyErr
 		}
 		if n > rootstate.MaxRecord {
-			return proofBinding{}, os.ErrPermission
+			return nil, proofBinding{}, unitProps{}, os.ErrPermission
 		}
 	}
 	claimID := ""
@@ -215,14 +230,24 @@ func (s *proofBindingSource) binding(ctx context.Context, host string, rollback 
 		claimID, err = s.claimIdentity(ctx, rec)
 	}
 	if err != nil {
-		return proofBinding{}, err
+		return nil, proofBinding{}, unitProps{}, err
 	}
 	source := claimID + evidence.key + "@" + etag + "@" + hex.EncodeToString(definition.Sum(nil))
+	return rec, proofBinding{ExecPath: execPath, Local: evidence.local, Route: rt, Source: source, Network: true, RecordKey: evidence.key, RecordETag: etag, CandidateUnit: rec.Unit, Files: files}, p, nil
+}
+
+func (s *proofBindingSource) binding(ctx context.Context, host string, rollback *proofBinding, prepare ...bool) (proofBinding, error) {
+	rec, unit, p, err := s.unitBinding(ctx, host)
+	if err != nil {
+		return proofBinding{}, err
+	}
+	rt, source, etag, files := unit.Route, unit.Source, unit.RecordETag, unit.Files
+	running := rollback == nil || (len(prepare) == 2 && prepare[1])
+	if rollback != nil && (rollback.Source != source || !sameProofFiles(rollback.Files, files)) {
+		return proofBinding{}, os.ErrPermission
+	}
 	var exe string
-	if rollback != nil {
-		if rollback.Source != source {
-			return proofBinding{}, os.ErrPermission
-		}
+	if !running {
 		exe, err = filepath.EvalSymlinks(release.LiveLink(s.optDir, host))
 		if len(prepare) == 1 && prepare[0] {
 			exe, err = release.VersionPath(s.optDir, rec.Account, rollback.Version, rec.App), nil
@@ -279,15 +304,25 @@ func (s *proofBindingSource) binding(ctx context.Context, host string, rollback 
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
 	var history *release.HealthyBuild
-	if s.healthy != nil {
+	if rollback == nil && s.healthy != nil {
 		history = s.healthy(rec.Account, rec.App, version, digest)
 	}
 	historical := history != nil
-	if rollback != nil && (rollback.Version != version || rollback.Digest != digest) {
-		return proofBinding{}, os.ErrPermission
+	signed := false
+	if rollback != nil {
+		if rollback.Version != version || rollback.Digest != digest {
+			return proofBinding{}, os.ErrPermission
+		}
+		historical, history, signed = rollback.Historical, rollback.History, rollback.Signed
+	} else if !historical && s.signedRecovery {
+		pub, keyErr := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+		if keyErr == nil {
+			m, authErr := release.AuthorizedManifest(ctx, s.store, pub, rec.Account, rec.App, version)
+			signed = authErr == nil && m.Kind == "binary" && m.Artifacts[release.AdoptPlatform()].SHA256 == digest
+		}
 	}
 	start := ""
-	if rollback == nil && p.MainPID > 0 {
+	if running && p.MainPID > 0 {
 		start, err = s.sys.StartTime(p.MainPID)
 		if err != nil || start == "" {
 			return proofBinding{}, os.ErrPermission
@@ -301,13 +336,11 @@ func (s *proofBindingSource) binding(ctx context.Context, host string, rollback 
 			return proofBinding{}, os.ErrPermission
 		}
 	}
-	return proofBinding{ExecPath: execPath, Local: evidence.local, CandidateUnit: rec.Unit, History: history, Invocation: p.InvocationID, PID: p.MainPID, Start: start, Route: rt, Source: source, Network: true, Version: version, Digest: digest, Historical: historical, RecordKey: evidence.key, RecordETag: etag, Files: files}, nil
+	return proofBinding{ExecPath: unit.ExecPath, Local: unit.Local, CandidateUnit: rec.Unit, Signed: signed, History: history, Invocation: p.InvocationID, PID: p.MainPID, Start: start, Route: rt, Source: source, Network: true, Version: version, Digest: digest, Historical: historical, RecordKey: unit.RecordKey, RecordETag: etag, Files: files}, nil
 }
 
-// A unit without a process still has its checked unit definition and root
-// release pointer. Inactive units bind for repointing but must stay asleep.
-func pointerBoundUnit(p unitProps) bool {
-	return p.MainPID == 0 && (p.ActiveState == "failed" || p.ActiveState == "inactive" || p.ActiveState == "activating" || p.SubState == "auto-restart")
+func (b proofBinding) authorizedRecovery() bool {
+	return b.Signed || (b.Historical && b.History != nil && b.History.Version == b.Version && b.History.SHA256 == b.Digest)
 }
 
 func (s *proofBindingSource) forHost(ctx context.Context, host string) (proofBinding, error) {
@@ -319,4 +352,12 @@ func (s *proofBindingSource) rollback(ctx context.Context, b proofBinding) (proo
 
 func (s *proofBindingSource) prepareRollback(ctx context.Context, b proofBinding) (proofBinding, error) {
 	return s.binding(ctx, b.Route.Host, &b, true)
+}
+
+func (s *proofBindingSource) recovered(ctx context.Context, b proofBinding) (proofBinding, error) {
+	return s.binding(ctx, b.Route.Host, &b, false, true)
+}
+
+func pointerBoundUnit(p unitProps) bool {
+	return p.MainPID == 0 && (p.ActiveState == "failed" || p.ActiveState == "inactive" || p.ActiveState == "activating" || p.SubState == "auto-restart")
 }

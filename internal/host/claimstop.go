@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -296,7 +297,7 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 		// Root reads the tuple's own launch record and proves its controller
 		// dead, or the boot gone, before it kills, verifies and settles. A
 		// missing record or a live controller refuses; the fence stays pending.
-		kernel, ack, err = recovery.RecoverStopped(ctx, target, inv)
+		kernel, ack, err = c.recoverKernel(ctx, recovery, target, inv)
 		if err != nil {
 			return StopResult{}, err
 		}
@@ -304,6 +305,9 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 			(req.BootID == peer.BootID && req.ControllerID == peer.ControllerID && ack.ProcessStart == peer.ProcessStart) {
 			return StopResult{}, ErrClaimStopIdentity
 		}
+	} else if absent, absentErr := c.verifyUnjournaled(ctx, target, inv, sql.ErrNoRows); absentErr == nil {
+		kernel = absent
+		ack = DrainClaimAcknowledgement(fenceID, req.ControllerID, peer.ProcessStart, nil, hostbox.ProducerCompletion{})
 	} else {
 		ack, err = c.Drainer.DrainClaim(ctx, req, fenceID)
 		if err != nil {
@@ -313,6 +317,9 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 			return StopResult{}, ErrClaimStopIdentity
 		}
 		kernel, err = c.Kernel.VerifyStopped(ctx, target, inv, ack)
+		if err != nil {
+			kernel, err = c.verifyUnjournaled(ctx, target, inv, err)
+		}
 		if err != nil {
 			return StopResult{}, err
 		}

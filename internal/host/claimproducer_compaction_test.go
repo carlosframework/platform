@@ -39,7 +39,8 @@ func TestClaimCompletedProducersBoundStopAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const deliveries = 30000
+	const deliveries = 1024
+	producerID := func(n int) string { return fmt.Sprintf("%01024d", n) }
 	set := &ClaimProducerSet{}
 	if err := set.Add(p); err != nil {
 		t.Fatal(err)
@@ -54,10 +55,10 @@ func TestClaimCompletedProducersBoundStopAndRetry(t *testing.T) {
 	route := registry.Route{Host: req.Host, ClaimOwnership: registry.ClaimOwnership{ClaimIncarnation: req.Incarnation, ClaimStamp: req.InstallationStamp}}
 	timer := registry.Timer{Host: req.Host, ClaimOwnership: route.ClaimOwnership}
 	seq := 0
-	deliver := ClaimTimerDelivery(set, func() string { id := fmt.Sprintf("%032d", seq); seq++; return id })
+	deliver := ClaimTimerDelivery(set, func() string { id := producerID(seq); seq++; return id })
 	oldIDs := make([]string, 0, deliveries)
 	for n := 0; n < deliveries; n++ {
-		id := fmt.Sprintf("timer-%032d", n)
+		id := "timer-" + producerID(n)
 		oldIDs = append(oldIDs, id)
 		_, finish, err := deliver(t.Context(), work, route, timer)
 		if err != nil {

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // The reservation-bearing extension of main's isolated root launch protocol
@@ -27,6 +28,7 @@ const (
 	RoleLaunchCapability = "capability"
 	RoleLaunchStart      = "start"
 	RoleLaunchStop       = "stop"
+	RoleLaunchInputs     = "unit-inputs"
 
 	// Unit reservation states. Only root writes them, in its local launch
 	// journal. None of the agent's journal operations moves a unit
@@ -47,6 +49,7 @@ var ErrRoleLaunchShape = fmt.Errorf("%w: role launch shape is not carried by the
 // agent asks root to run, the build it pinned and the slice tier; stop names
 // the same reservation; capability carries nothing.
 type RoleLaunchRequest struct {
+	Route       *registry.Route    `json:"route,omitempty"`
 	Kind        string             `json:"kind,omitempty"`
 	Spec        *LaunchSpec        `json:"spec,omitempty"`
 	V           int                `json:"v"`
@@ -58,10 +61,16 @@ type RoleLaunchRequest struct {
 
 // RoleLaunchResponse answers every call with the protocol root speaks. A
 // start answers with the grant root journaled.
+type UnitLaunchInputs struct {
+	Unit, Socket, Addr, DBPath, Program string
+	Args, Env                           []string
+}
+
 type RoleLaunchResponse struct {
-	V        int              `json:"v"`
-	Protocol string           `json:"protocol"`
-	Grant    *RoleLaunchGrant `json:"grant,omitempty"`
+	Inputs   *UnitLaunchInputs `json:"inputs,omitempty"`
+	V        int               `json:"v"`
+	Protocol string            `json:"protocol"`
+	Grant    *RoleLaunchGrant  `json:"grant,omitempty"`
 }
 
 // RoleLaunchGrant is root's record of the unit it started for a reservation:
@@ -86,7 +95,7 @@ func UnitGroupPath(p string) bool {
 // a pinned build and a complete owner tuple, with the unit's cgroup named but
 // not identified, and nothing root alone records.
 func unitReservationShape(r LaunchReservation) bool {
-	return r.ID != "" && r.Role == "main" && r.InvocationID != "" && r.Inputs != "" && r.State == "" && r.PID == 0 && r.ProcessStart == "" &&
+	return !r.NeverIntended && r.ID != "" && r.Role == "main" && r.InvocationID != "" && r.Inputs != "" && r.State == "" && r.PID == 0 && r.ProcessStart == "" &&
 		r.Parent == (LaunchGroup{}) && r.Executable.Device != 0 && r.Executable.Inode != 0 && validLaunchOwner(r.Target) && component(r.Target.Host) &&
 		UnitGroupPath(r.Group.RelativePath) && r.Group.Device == 0 && r.Group.Inode == 0 && r.Group.InvocationID == ""
 }
@@ -96,7 +105,14 @@ func (q RoleLaunchRequest) Validate() error {
 	if q.V != RoleLaunchV {
 		return ErrRoleLaunchShape
 	}
+	if q.Op != RoleLaunchInputs && q.Route != nil {
+		return ErrRoleLaunchShape
+	}
 	switch q.Op {
+	case RoleLaunchInputs:
+		if q.Route == nil || !component(q.Route.Host) || q.Kind != "" || q.Spec != nil || q.Reservation != nil || q.Executable != "" || q.MemoryMax != 0 {
+			return ErrRoleLaunchShape
+		}
 	case RoleLaunchCapability:
 		if q.Spec != nil || q.Reservation != nil || q.Executable != "" || q.MemoryMax != 0 {
 			return ErrRoleLaunchShape
@@ -216,6 +232,7 @@ func (j *LaunchJournal) TombstoneUnit(ctx context.Context, r LaunchReservation) 
 			}
 		}
 		r.State = UnitSettled
+		r.NeverIntended = true
 		in.Reservations = append(in.Reservations, r)
 		return nil
 	})

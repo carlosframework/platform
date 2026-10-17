@@ -193,7 +193,9 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootparticipation"
 	"github.com/carlosframework/platform/internal/rootstate"
+	"github.com/carlosframework/platform/internal/schedule"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -418,6 +420,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			UpdatesReader: updatesReader(reg, release.OptDir()),
 			// Asked inside Acquire, before the lease (amadan #213).
 			ConfigGate: configGate(),
+		}
+		if claims.Writes.Enabled {
+			eb.Timers = schedule.ClaimTimers{TimerStore: reg, Writes: claims.Writes, Context: agentCtx}
 		}
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
@@ -4319,16 +4324,22 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 
 // runAdoptWithEnsureSystemUnits keeps the root-only unit effect injectable;
 // the rest of adopt startup, including its fatal registry diagnostics, is real.
-func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensureUnits func()) {
-	err := withClaimRootRelease(context.Background(), hostwrite.Enabled(os.Getenv), func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) }, func() error {
-		return runAdoptUnderRootRelease(args, buildClaims, ensureUnits)
-	})
+func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensureUnits func(), sources ...adoptRootSource) {
+	open := func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) }
+	probe := rootparticipation.OpenForUpdate
+	if len(sources) == 1 {
+		open = sources[0].OpenRelease
+		probe = sources[0].Census
+	}
+	err := withClaimRootRelease(context.Background(), hostwrite.Enabled(os.Getenv), open, func() error {
+		return runAdoptUnderRootRelease(args, buildClaims, ensureUnits, probe, productionRootUpdates(dataDir(), probe))
+	}, probe)
 	if err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
 }
 
-func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUnits func()) error {
+func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUnits func(), census func() (rootparticipation.Ledger, bool, error), updateProviders ...release.RootUpdateOpener) error {
 	reapStagingWrites(release.OptDir(), dataDir(), "/etc", log.Printf)
 	if os.Geteuid() == 0 {
 		if err := repairOffcloudCredentials("/etc/carlos/credentials"); err != nil {
@@ -4420,6 +4431,16 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// stage-requested). Here, before the fatal gates below, so a pass that
 	// dies later still judged. Never fatal; one stat on a box with no floor.
 	restartChecks := productionRootRestartChecks(systemdUnits{}, release.OptDir())
+	restartChecks.legacy = func() (bool, error) {
+		if census == nil {
+			return false, os.ErrPermission
+		}
+		ledger, required, err := census()
+		if ledger.State != nil {
+			ledger.State.Close()
+		}
+		return !required && err == nil, err
+	}
 	if err := recoverRootRestarts(claimCtx, systemdUnits{}, release.OptDir(), os.Getenv, restartChecks, claims.Writes); err != nil {
 		log.Printf("adopt: %v", err)
 	}
@@ -4443,8 +4464,9 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// minute per loop, and walking the version store that often to free a
 	// day's worth of shipping is work for no gain. -config-only and
 	// -restart-only are narrow triggers that must do their one job.
+	generationPins := productionRootGenerationPins()
 	if passLockErr == nil && !*stageOnly && !*configOnly && !*restartOnly {
-		sweepStagedVersionsPass(reg)
+		sweepStagedVersionsPass(reg, generationPins)
 	}
 
 	ctx := context.Background()
@@ -4483,11 +4505,14 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// parsed below and is fatal when unusable. A restart request must not fail
 	// on a key it never needs.
 	if *restartOnly {
-		routes, err := reg.List()
-		if err != nil {
-			log.Fatalf("adopt: list routes: %v", err)
-		}
-		restartPass(ctx, routes, store, restartMarksPath(dataDir()), restart)
+		logRestartRequestError(productionRestartRequestPass(ctx, store, claims.Writes, func() error {
+			routes, err := reg.List()
+			if err != nil {
+				log.Fatalf("adopt: list routes: %v", err)
+			}
+			restartPass(ctx, routes, store, restartMarksPath(dataDir()), restart)
+			return nil
+		}))
 		return nil
 	}
 	// Parsed here, before config sync, exactly as the full pass always has
@@ -4524,7 +4549,6 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		// firing on a trigger that has nothing to do with it.
 		return nil
 	}
-
 	// The restart-request half again (issue #113), here as the FLOOR under
 	// carlos-restart.path: that relay can drop an event that lands while the
 	// service is mid-run, exactly as the config one can, and a dropped restart
@@ -4534,11 +4558,14 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// with an unstageable release would otherwise never reach this line — and
 	// a wedged instance is most worth cycling precisely on a box where
 	// something else is already wrong.
-	if routes, err := reg.List(); err != nil {
-		log.Printf("adopt: list routes for the restart pass: %v", err)
-	} else {
-		restartPass(ctx, routes, store, restartMarksPath(dataDir()), restart)
-	}
+	logRestartRequestError(productionRestartRequestPass(ctx, store, claims.Writes, func() error {
+		if routes, err := reg.List(); err != nil {
+			log.Printf("adopt: list routes for the restart pass: %v", err)
+		} else {
+			restartPass(ctx, routes, store, restartMarksPath(dataDir()), restart)
+		}
+		return nil
+	}))
 
 	// Step 2 (spec §4d): the grant-drift capability converge, BETWEEN config
 	// sync and release adoption. Before release.Pass because it repairs the
@@ -4556,7 +4583,7 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	//
 	// Never fatal. A failure here is the registry not listing; adoption of
 	// releases is a separate job and must still run.
-	if err := capabilityPass(reg, release.OptDir(), caps.Ops{}); err != nil {
+	if err := capabilityPass(reg, release.OptDir(), productionClaimCapsOps(caps.Ops{}, restartChecks.allowLegacy)); err != nil {
 		log.Printf("adopt: capability pass: %v", err)
 	}
 
@@ -4595,7 +4622,22 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// no-ops on the stopped unit, exits 0, and stamps a build that has never
 	// run). -stage-only keeps it for the same reason it keeps the converge:
 	// a relayed stage is exactly the request that performs such a restart.
-	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir()), release.WithRestartAttemptSettled(restartChecks.finish),
+	pr := proofRoot{
+		obs: observer, reg: reg, store: store, bakeDir: dataDir(),
+		healthyDir: release.RootHealthyDir, policyPath: release.ProofPolicyPath,
+		readKey: readProvingKey, hourly: !*stageOnly, logf: log.Printf,
+	}
+	history, err := configureRootProof(&pr, restartChecks, func() (*release.RootHistoryPass, error) {
+		return openRootHistory(store, release.OptDir())
+	})
+	if err != nil {
+		log.Printf("adopt: %v", err)
+	} else if history != nil {
+		defer history.History.Store.Close()
+		linkRootHistory(history, restartChecks, release.OptDir(), os.Getenv)
+	}
+	recovery := productionNamedUnitRecovery(store, pub, release.OptDir(), claims.Writes)
+	passOpts := []release.PassOption{release.WithRootGenerationPins(generationPins), release.WithCapabilities(productionClaimCapsOps(caps.Ops{}, restartChecks.allowLegacy)), release.BakeDir(dataDir()), release.WithRestartAttemptSettled(restartChecks.finish),
 		release.WithRunningVersion(restartChecks.runningVersion),
 		release.WithSelectedRestarts(
 			rootSelectedRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv, settled, restartChecks, false),
@@ -4609,7 +4651,11 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		release.WithProofGate(release.NewRootProofGate(release.ProofPolicyPath, dataDir())),
 		// Settings spec §4.3: root alone resolves install requests and
 		// writes /opt/carlos/consumed/<host>, before it stages.
-		updatesPassOption(dataDir(), true)}
+		updatesPassOption(dataDir(), true, updateProviders...)}
+	passOpts, err = rootAdoptionOptions(passOpts, restartChecks, history, func() release.PassOption { return recovery.passOption(reg, restartChecks, os.Getenv) })
+	if err != nil {
+		return err
+	}
 	if !*stageOnly {
 		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
 	}
@@ -4619,17 +4665,6 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// adopt a proven head over it (final review H4). After it, mint on a
 	// proving box and, on the hourly pass, say when a requirement is off;
 	// a route the pass changed is looked at again first.
-	pr := proofRoot{
-		obs:        observer,
-		reg:        reg,
-		store:      store,
-		bakeDir:    dataDir(),
-		healthyDir: release.RootHealthyDir,
-		policyPath: release.ProofPolicyPath,
-		readKey:    readProvingKey,
-		hourly:     !*stageOnly,
-		logf:       log.Printf,
-	}
 	passErr := pr.around(ctx, func() error {
 		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, passOpts...)
 	})

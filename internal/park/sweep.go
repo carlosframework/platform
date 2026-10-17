@@ -28,6 +28,7 @@ type View struct {
 	MarkerGeneration                       string
 	Marker                                 Ref
 	Pinned                                 map[Ref]bool
+	FilePins                               map[Ref]bool
 	GenerationOf                           func(Ref) (string, bool)
 }
 type Alert struct{ Location, Reason string }
@@ -63,6 +64,9 @@ func protected(c *hostclaim.Claim, v View, location string) (map[string]bool, er
 			g, ok := v.GenerationOf(r)
 			if !ok {
 				return nil, ErrUnsafe
+			}
+			if v.FilePins[r] && strings.HasPrefix(r.Key, c.Holder.Location+"/files/") {
+				continue
 			}
 			live[generation(g)] = true
 		}

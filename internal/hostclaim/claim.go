@@ -155,8 +155,9 @@ type CancelledCreate struct {
 }
 
 type Claim struct {
-	Origins         *OriginHead `json:"admitted_origins,omitempty"`
-	originAdmission *originTuple
+	RetainedAdmissionLosses []RetainedAdmissionLoss `json:"retained_admission_losses,omitempty"`
+	Origins                 *OriginHead             `json:"admitted_origins,omitempty"`
+	originAdmission         *originTuple
 
 	RetiredLocations    map[string]string         `json:"retired_locations,omitempty"`
 	EvidenceRefs        []AutomaticLoss           `json:"evidence_refs,omitempty"`
@@ -233,6 +234,9 @@ func (c *Claim) Validate() error {
 	}
 	if c == nil || c.V != schemaVersion || !controlname.ValidHostShape(c.Host) || c.Gen == 0 {
 		return fmt.Errorf("%w: header", ErrMalformed)
+	}
+	if err := validateRetainedAdmissionLosses(c); err != nil {
+		return err
 	}
 	if err := validateRelocating(c); err != nil {
 		return err

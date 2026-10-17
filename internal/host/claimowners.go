@@ -103,6 +103,7 @@ func claimRelocationC1(getenv func(string) string, movesC1 bool, r ClaimRelocati
 // environment, the cgroup limit, the live version, and the config and
 // release identities the provider's InputPolicy accepts for that route.
 type ClaimServingLaunch struct {
+	Unit             *hostbox.UnitLaunchInputs
 	Identity         hostwrite.Identity
 	Executable       string
 	ExecutableSHA256 string
@@ -318,6 +319,7 @@ func (d ClaimOwnerDispatch) PublicationEvidence(ctx context.Context, o hostclaim
 // acknowledged (INV-11), and publication evidence binds the exact marker
 // version this process wrote and the exact root version it named.
 type claimServingOwners struct {
+	emptyRecovery       claimEmptyRecovery
 	HomeRegion          string
 	Data                genselect.Reader
 	Bucket, Region, Box string
@@ -434,9 +436,16 @@ func (s *claimServingOwners) Select(ctx context.Context, rt registry.Route, o ho
 	if len(roles) == 0 {
 		roles = []string{"main"}
 	}
-	in := ClaimLaunchInputs{Roles: roles, Identity: l.Identity, Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: append([]string(nil), l.Env...), DBPath: rt.DBPath, Version: l.Version, Staged: l.Staged, Limit: l.Limit,
+	in := ClaimLaunchInputs{Unit: l.Unit, Roles: roles, Identity: l.Identity, Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: append([]string(nil), l.Env...), DBPath: rt.DBPath, Version: l.Version, Staged: l.Staged, Limit: l.Limit,
 		Admission: hostclaim.Admission{ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: s.Box, Mode: "cold", NewGeneration: generation, Region: s.Region}}
-	if claimEmptyBootstrap(h) {
+	empty, err := s.emptyBootstrap(ctx, o)
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	if empty {
+		if len(h.Admissions) > 0 {
+			in.Admission.PredecessorRegion = h.Admissions[len(h.Admissions)-1].Region
+		}
 		in.Empty = true
 		return in, nil
 	}
@@ -485,21 +494,29 @@ func (s *claimServingOwners) EmptyAuthority(ctx context.Context, o hostclaim.Obs
 		return err
 	}
 	h := o.Claim.Holder
-	if !in.Empty || in.Baseline != nil || len(h.Admissions) != 1 || h.WriterBox != s.Box {
+	if !in.Empty || in.Baseline != nil || len(h.Admissions) == 0 || h.WriterBox != s.Box {
 		return hostbox.ErrChanged
 	}
-	a := h.Admissions[0]
-	if a.Session != h.Session || a.Box != s.Box || a.Mode != "cold" || a.Generation != h.Generation || a.Generation != in.Admission.NewGeneration || a.Predecessor != "" || a.PredecessorRegion != "" || a.Region != s.Region {
+	n := len(h.Admissions)
+	a := h.Admissions[n-1]
+	predecessor, region := "", ""
+	if n > 1 {
+		if s.emptyRecovery == nil {
+			return hostbox.ErrChanged
+		}
+		yes, err := s.emptyRecovery(ctx, o, h.Admissions[:n-1])
+		if err != nil {
+			return err
+		}
+		if !yes {
+			return hostbox.ErrChanged
+		}
+		predecessor, region = h.Admissions[n-2].Generation, h.Admissions[n-2].Region
+	}
+	if a.Session != h.Session || a.Box != s.Box || a.Mode != "cold" || a.Generation != h.Generation || a.Generation != in.Admission.NewGeneration || a.Predecessor != predecessor || a.PredecessorRegion != region || a.Region != s.Region {
 		return hostbox.ErrChanged
 	}
-	versions, err := s.Data.ListVersions(ctx, s.Bucket, strings.TrimSuffix(h.Location, "/")+"/")
-	if err != nil {
-		return err
-	}
-	if len(versions) != 0 {
-		return hostbox.ErrChanged
-	}
-	return nil
+	return s.emptyLocation(ctx, h.Location, h.Admissions[:n-1]...)
 }
 
 func claimPublishedKey(host string, session uint64) string {
@@ -628,8 +645,16 @@ func (s *claimServingOwners) admissionEvidence(ctx context.Context, o hostclaim.
 		in.Mode != "cold" || in.PredecessorCertified || in.KeepStamp || in.Coverage != "" || len(in.AdditionalWritesLost) != 0 || in.LossID != "" || !claimFreshGeneration(h, in.NewGeneration) {
 		return hostbox.ErrChanged
 	}
-	if claimEmptyBootstrap(h) {
-		if baseline != nil || in.RemoteMaxTXID != 0 || in.PredecessorRegion != "" {
+	empty, err := s.emptyBootstrap(ctx, o)
+	if err != nil {
+		return err
+	}
+	if empty {
+		region := ""
+		if len(h.Admissions) > 0 {
+			region = h.Admissions[len(h.Admissions)-1].Region
+		}
+		if baseline != nil || in.RemoteMaxTXID != 0 || in.PredecessorRegion != region {
 			return hostbox.ErrChanged
 		}
 		return nil

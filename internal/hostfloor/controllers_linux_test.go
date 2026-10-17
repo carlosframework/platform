@@ -28,7 +28,7 @@ func TestControllerDirectoryRefusesLinkedAncestor(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, strict := range []bool{false, true} {
-		if err := CheckParticipation(data, strict); err == nil {
+		if err := CheckParticipation(t.Context(), data, strict); err == nil {
 			t.Fatalf("participation accepted linked ancestor with requireDirectory=%v", strict)
 		}
 	}

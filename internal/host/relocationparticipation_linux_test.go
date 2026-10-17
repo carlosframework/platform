@@ -99,7 +99,7 @@ func newParticipationBox(t *testing.T) *participationBox {
 		}
 	}
 	b.guard = hostguard.Guard{DataDir: b.data, LockDir: filepath.Join(locks, "hostguard"), Claims: hostguard.StoreReader{Store: b.store}}
-	inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(t.TempDir(), "inventory.db"))
+	inventory, err := openLegacyInventory(t, filepath.Join(t.TempDir(), "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

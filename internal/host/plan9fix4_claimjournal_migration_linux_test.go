@@ -96,6 +96,7 @@ func fix4JournalFixture(t *testing.T) (release.Store, ClaimRuntimeResources, fix
 }
 
 func TestPlan9Fix4RootAssemblyIgnoresReplacedLegacyDirectory(t *testing.T) {
+	fixtureWithoutRootMigrationCensus(t)
 	for _, mode := range []string{"instance-control", "adopt"} {
 		for _, replacement := range []string{"missing", "renamed", "symlink", "file"} {
 			t.Run(mode+"/"+replacement, func(t *testing.T) {
@@ -184,7 +185,7 @@ func TestPlan9Fix4MigrationRetryAfterCommitRecoversOwnedMask(t *testing.T) {
 			if err = launch.Close(); err != nil {
 				t.Fatal(err)
 			}
-			inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(legacy, "inventory.db"))
+			inventory, err := openLegacyInventory(t, filepath.Join(legacy, "inventory.db"))
 			if err != nil {
 				t.Fatal(err)
 			}

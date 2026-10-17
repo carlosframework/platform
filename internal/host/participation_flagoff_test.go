@@ -99,7 +99,7 @@ func TestPlan14ParticipationFlagAndCensusExclusion(t *testing.T) {
 					}
 				}
 				f.a.participation.VerifyLaunches = nil
-				err := f.a.beginExecutableChange("new", f.now)
+				err := f.a.beginExecutableChange(t.Context(), "new", f.now)
 				if (err != nil) != (flag != "" || census) {
 					t.Fatalf("admission error=%v flag=%q census=%t", err, flag, census)
 				}
@@ -121,13 +121,13 @@ func TestPlan14ParticipationFlagOffControllersRecovered(t *testing.T) {
 		return nil
 	}
 	dir := hostexec(t, f)
-	if err := f.a.controllersRecovered(); err != nil {
+	if err := f.a.controllersRecovered(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "pending.json"), []byte(`{}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.a.controllersRecovered(); err == nil {
+	if err := f.a.controllersRecovered(t.Context()); err == nil {
 		t.Fatal("malformed legacy controller admitted")
 	}
 }
@@ -140,10 +140,10 @@ func TestPlan14ParticipationFlagOffGuardRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.participation.VerifyLaunches = nil
-	if err := a.floor.Begin(id, a.dataDir); err != nil {
+	if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.beginExecutableChange("new-build", f.now); err != nil {
+	if err := a.beginExecutableChange(t.Context(), "new-build", f.now); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.journal(systemJournal{Phase: systemPhaseBackingUp, Target: "new-build", PrevBuild: "old-build", StartedAt: f.now}); err != nil {

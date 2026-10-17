@@ -250,7 +250,7 @@ func TestHeldReleaseOldConsumers(t *testing.T) {
 		}
 		t.Setenv("CARLOS_HOST_CLAIM", "")
 		authorized := false
-		if err := release.ServeHeldStageRequests(ctx, h.s, hsPub, hsRatchet(t), opt, data, offProofGate(t), func(release.HeldStageRequest, func() error) error {
+		if err := release.ServeHeldStageRequestsWithPins(ctx, h.s, hsPub, hsRatchet(t), opt, data, offProofGate(t), func(release.HeldStageRequest, func() error) error {
 			authorized = true
 			return nil
 		}); err != nil {

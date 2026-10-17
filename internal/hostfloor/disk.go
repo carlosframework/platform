@@ -136,7 +136,7 @@ func (d Disk) VerifyFile(f *os.File, platform string, roles ...string) (string, 
 	}
 	return "", ErrFloor
 }
-func (d Disk) Begin(id, dataDir string) error {
+func (d Disk) Begin(ctx context.Context, id, dataDir string) error {
 	if id == "" {
 		return ErrFloor
 	}
@@ -149,11 +149,11 @@ func (d Disk) Begin(id, dataDir string) error {
 	raw, _ := json.Marshal(struct {
 		ID string `json:"id"`
 	}{id})
-	return d.WithParticipation(context.Background(), func(l rootparticipation.Ledger) error {
+	return d.WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
 		if err := checkLegacyParticipation(dataDir, false); err != nil {
 			return err
 		}
-		return l.BeginUpdateWith(context.Background(), id, func() error { return Durable(marker, raw, 0644) })
+		return l.BeginUpdateWith(ctx, id, func() error { return Durable(marker, raw, 0644) })
 	}, func() error {
 		if err := Durable(marker, raw, 0644); err != nil {
 			return err
@@ -168,8 +168,8 @@ func (d Disk) Begin(id, dataDir string) error {
 // CheckControllersIdle refuses while any controller state is present. The
 // directory must also be readable: a missing or unreadable directory cannot
 // prove that no controller is active.
-func CheckControllersIdle(dataDir string) error {
-	return (Disk{}).ControllersIdle(context.Background(), dataDir)
+func CheckControllersIdle(ctx context.Context, dataDir string) error {
+	return (Disk{}).ControllersIdle(ctx, dataDir)
 }
 
 func RemoveDurable(path string) error {
@@ -194,8 +194,21 @@ func UpdateIdle(guardDir, journal string) error {
 	return nil
 }
 
-func (d Disk) WithParticipation(ctx context.Context, fn func(rootparticipation.Ledger) error, legacy func() error) error {
+func (d Disk) WithParticipation(ctx context.Context, fn func(context.Context, rootparticipation.Ledger) error, legacy func() error) error {
+	return d.withParticipation(ctx, fn, legacy, true)
+}
+
+func (d Disk) withParticipation(ctx context.Context, fn func(context.Context, rootparticipation.Ledger) error, legacy func() error, exclude bool) error {
 	l := d.Participation
+	if held, ok, err := rootparticipation.TransactionLedger(ctx); ok || err != nil {
+		if err != nil {
+			return err
+		}
+		if l != nil && l.State != held.State {
+			return rootparticipation.ErrUnavailable
+		}
+		l = &held
+	}
 	var required bool
 	var err error
 	if l != nil {
@@ -214,17 +227,20 @@ func (d Disk) WithParticipation(ctx context.Context, fn func(rootparticipation.L
 	if !required {
 		return legacy()
 	}
-	return fn(*l)
+	if !exclude {
+		return fn(ctx, *l)
+	}
+	return l.WithLaunchExclusion(ctx, func(ctx context.Context) error { return fn(ctx, *l) })
 }
 
 func (d Disk) ParticipationRequired(ctx context.Context) (bool, error) {
 	required := false
-	err := d.WithParticipation(ctx, func(rootparticipation.Ledger) error { required = true; return nil }, func() error { return nil })
+	err := d.withParticipation(ctx, func(context.Context, rootparticipation.Ledger) error { required = true; return nil }, func() error { return nil }, false)
 	return required, err
 }
 
 func (d Disk) ControllersIdle(ctx context.Context, dataDir ...string) error {
-	return d.WithParticipation(ctx, func(l rootparticipation.Ledger) error {
+	return d.WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
 		if err := l.Idle(ctx); err != nil {
 			return err
 		}
@@ -241,7 +257,7 @@ func (d Disk) ControllersIdle(ctx context.Context, dataDir ...string) error {
 }
 
 func (d Disk) BeginParticipation(ctx context.Context, id, dataDir string, commit, legacy func() error) error {
-	return d.WithParticipation(ctx, func(l rootparticipation.Ledger) error {
+	return d.WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
 		if err := checkLegacyParticipation(dataDir, false); err != nil {
 			return err
 		}
@@ -250,7 +266,7 @@ func (d Disk) BeginParticipation(ctx context.Context, id, dataDir string, commit
 }
 
 func (d Disk) EndParticipation(ctx context.Context, id string, commit func() error) error {
-	return d.WithParticipation(ctx, func(l rootparticipation.Ledger) error {
+	return d.WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
 		if _, err := l.UpdateID(); errors.Is(err, os.ErrNotExist) {
 			if err := l.BeginUpdate(ctx, id); err != nil {
 				return err

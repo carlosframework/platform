@@ -63,6 +63,9 @@ func ToParking(opID string, allRegions, allBoxes []string, newID func() string) 
 		regions, boxes := WriteSet(c, allRegions, allBoxes)
 		appendParkObligations(c, opID, regions, boxes, newID)
 		retire(c, c.Holder.Incarnation)
+		if c.Op.Kind == KindDeleting && c.Op.Phase == "" {
+			c.Op.Phase = "park"
+		}
 		c.Op.Kind = KindParking
 		return nil
 	}
@@ -119,7 +122,7 @@ func FreeAfterPark(opID string) func(*Claim) error {
 		if c.Op.Kind != KindParking || len(c.Obligations) > 0 {
 			return fmt.Errorf("%w: kind %q, %d obligations left", ErrWrongState, c.Op.Kind, len(c.Obligations))
 		}
-		if err := RequireLossEvidenceArchived(c); err != nil {
+		if err := retainNativeAdmissionLosses(c); err != nil {
 			return err
 		}
 		c.Holder, c.Op, c.Touched, c.Inventory = nil, Op{}, Touched{}, nil

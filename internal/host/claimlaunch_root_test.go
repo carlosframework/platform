@@ -132,8 +132,11 @@ type launchFixture struct {
 }
 
 func newLaunchFixture(t *testing.T, op hostclaim.Op) *launchFixture {
+	return newLaunchFixtureHost(t, op, "shop.example")
+}
+
+func newLaunchFixtureHost(t *testing.T, op hostclaim.Op, host string) *launchFixture {
 	t.Helper()
-	host := "shop.example"
 	boot, err := execlease.BootID()
 	if err != nil {
 		t.Skip("root launch requires Linux")

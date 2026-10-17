@@ -13,7 +13,7 @@ func TestPlan14ProofBindingProvenance(t *testing.T) {
 	if !plan14RootFixture(t) {
 		return
 	}
-	for _, attack := range []string{"nonroot owner", "writable parent", "writable file", "symlink", "rename"} {
+	for _, attack := range []string{"nonroot owner", "writable parent", "writable file", "symlink", "rename", "erasure"} {
 		t.Run(attack, func(t *testing.T) {
 			e, rt, _, source := plan14ProofFixture(t)
 			path := source.sys.(*fakeUnits).shows[0].FragmentPath
@@ -43,6 +43,10 @@ func TestPlan14ProofBindingProvenance(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(path+".real", path); err != nil {
+					t.Fatal(err)
+				}
+			case "erasure":
+				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
 			case "rename":

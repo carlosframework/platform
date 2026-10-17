@@ -146,6 +146,7 @@ func (h ServingHandover) Run(ctx context.Context, prior hostguard.FenceTarget, n
 					return err
 				}
 				e.Device = a.Dev
+				e.Identity = a.Identity
 			}
 			e.Ownership = j.After.Route.ClaimOwner
 			if e.Kind == "route" {
@@ -239,7 +240,7 @@ func (h ServingHandover) validate(ctx context.Context, j coldJournal, c *hostcla
 			return ErrTypedInventory
 		}
 	}
-	if routes != 1 || paths != 1 || timers != len(j.Before.Timers) {
+	if routes != 1 || paths > 1 || (paths == 0 && p.Session != 0) || timers != len(j.Before.Timers) {
 		return ErrTypedInventory
 	}
 	return h.Validate(ctx, c, p, n, j.Inventory, *j.ServingInstallation)

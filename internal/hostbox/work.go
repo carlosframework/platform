@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/carlosframework/platform/internal/park"
+	"github.com/carlosframework/platform/internal/registry"
 	"sync"
 	"time"
 
@@ -24,6 +25,7 @@ type Selection struct {
 }
 
 type WorkSource struct {
+	Timer           func(context.Context, hostwrite.Work, registry.Timer, string, bool) (*registry.Timer, error)
 	FleetHomeRegion string
 	HomeRegion      string
 	Prepare         func(context.Context, hostclaim.Observed) error

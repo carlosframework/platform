@@ -83,7 +83,7 @@ func TestPlan14RecoveryRebindAuthority(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "missing inventory":
-				root.Reconcile.Inventory, _ = hostbox.OpenStopInventoryDB(filepath.Join(t.TempDir(), "missing.db"))
+				root.Reconcile.Inventory, _ = openLegacyInventory(t, filepath.Join(t.TempDir(), "missing.db"))
 				t.Cleanup(func() { root.Reconcile.Inventory.Close() })
 			case "plain stopped report":
 				o := f.read()

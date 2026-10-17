@@ -366,7 +366,8 @@ func TestPlan9B8RecordWriteCensus(t *testing.T) {
 	if len(got) < 100 {
 		t.Fatalf("census found only %d units under %s; the walk is broken", len(got), root)
 	}
-	problems := append(censusDiff(plan9B8CensusInventory, got), censusPolicy(plan9B8CensusInventory)...)
+	inventory := plan14ActivationToolsWriteCensusInventory()
+	problems := append(censusDiff(inventory, got), censusPolicy(inventory)...)
 	if len(problems) > 0 {
 		t.Fatalf("record-write census rejected %d site(s); update the explicit inventory only after reviewing the source:\n  %s", len(problems), strings.Join(problems, "\n  "))
 	}
@@ -481,6 +482,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/host/claimservingpark_linux.go", "servingParkFS.parent", "key-site", "lit:instances", "1d241a7d446bbbade6e460efd911863f8a5246b8ac1d47b2548034e3feb2f216"},
 	{"internal/host/claimservinghandover_reboot_linux.go", "ClaimRootHTTP.verifyServingHandoverDirectory", "key-site", "lit:instances", "03e6aa32c980b6fc3512c88bbf5e93f18e84606c36357810bede2b7d3df25b12"},
 	{"internal/host/claimservingparksource_linux.go", "servingParkStateDirectory", "key-site", "lit:instances", "ec4a121330c5c8f27343f21af0bbe458cced885d4754e96c0d87b12d9b4a8f35"},
+	{"internal/host/rootgeneration_inventory.go", "generationReconciler.reconcile", "key-site", "key:RecordKey", "35fba4c4b286b530288f83d150f93a49980cb5a587bdea1b69c4f71a90442fbf"},
+	{"internal/host/rootgenerations_launch.go", "rootGenerationSource.resolve", "key-site", "key:RecordKey", "1d66e9ffa6aca3ea4a2d370c04f782b01c8a15d9ae6ca93a9356632d2b032977"},
 	{"internal/host/rootinventory.go", "ClaimRootHTTP.recoverRootInventory", "key-site", "key:RecordKey", "10d09b5ab6d07d316437233c9a65bf0bcdfe1083db4d0769fa8303b255dfd0ac"},
 	{"internal/host/proofnamed.go", "proofBindingSource.record", "key-site", "key:RecordKey", "10a99ff4b355907831a904010b7019d480ce93f2f595e99e076d3c702d10ca2b"},
 	{"internal/host/rootrecovery_rebind.go", "type recoveryRebindRequest", "key-site", "key:RecordKey", "b5db3e4dcd4807edea1d053eb1787fbf222be97d3f892e2ab66771457a51dc3d"},
@@ -494,8 +497,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/hostbox/inventory_registration.go", "ReconcileAdapter.CaptureInventory", "key-site", "key:RecordKey", "75b520c9ebd7816e4e0ce9fa0d767c35282f745055ff923cef54f35be109cac5"},
 	// Files seed v4 rejects RecordKey; these remain key sites for older journal versions.
 	{"internal/hostbox/journalservice.go", "journalPrepare", "key-site", "key:RecordKey", "c8d747d257f0ad48a7bfc645de0a9c50a05fec4c333a75df2a1360d9de9fb9f1"},
-	{"internal/hostbox/journalservice.go", "journalRequestHash", "key-site", "key:RecordKey", "aa4856b2927d21a68cd14a360b09a6d02057afadbe71fffbfee682aef3719ac4"},
-	{"internal/hostbox/journalservice.go", "type JournalRequest", "key-site", "key:RecordKey", "ef8b893667b6334a25b126a26cfa4712a3dd1d4a208187c10ecc3c2d1bb9c6b4"},
+	{"internal/hostbox/journalservice.go", "journalRequestHash", "key-site", "key:RecordKey", "b6248a416cb57046d014a95b22f3798f156e0cde5aba189f5f82c36d4c7a5e78"},
+	{"internal/hostbox/journalservice.go", "type JournalRequest", "key-site", "key:RecordKey", "be65901745c9d840a1f6cbb7c82f2443482f85b652b7b1635f38fc0524aec38c"},
 	{"internal/hostbox/journalservice.go", "validateJournalRequest", "key-site", "key:RecordKey", "2d05c14a0afd5bbe4b5dd9e03e7eb885329caec62fb360e02256183d2894d351"},
 	// Fix3 extends PID-zero binding states; RecordKey remains an identity read, with no record write.
 	{"internal/host/proofbinding.go", "proofBindingSource.binding", "key-site", "key:RecordKey", "8824e9a950f7d92ddbef2315938ec7702ec93814be24f067c6b8df1009ff4835"},

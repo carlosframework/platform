@@ -234,7 +234,7 @@ func TestRootRebootFilesSeedTwoHostPhase2(t *testing.T) {
 					t.Fatal("real filesystem device did not renumber")
 				}
 				if !strings.Contains(t.Name(), "Renumber") && (entry.Device != uint64(current.Dev) || entry.Inode != current.Ino) {
-					t.Fatal("unchanged-number reboot control changed identity")
+					t.Fatalf("unchanged-number reboot control changed identity: device %d -> %d, inode %d -> %d", entry.Device, current.Dev, entry.Inode, current.Ino)
 				}
 				t.Logf("reboot directory host=%s recordedDevice=%d currentDevice=%d recordedInode=%d currentInode=%d", savedHost.Host, entry.Device, current.Dev, entry.Inode, current.Ino)
 			}

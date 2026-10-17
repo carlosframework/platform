@@ -6,7 +6,7 @@ import (
 )
 
 func (q ExecutionRequest) Valid() bool {
-	if q.Schema != 1 || !validID(q.ID) || len(q.ID) > 128 || !controlname.ValidHostShape(q.Host) || !validID(q.Incarnation) || q.Stamp == 0 {
+	if q.Schema != 1 || !validID(q.ID) || len(q.ID) > 128 || !controlname.ValidHostShape(q.Host) || !validID(q.Incarnation) || (q.Stamp == 0 && (q.Session != 0 || !validID(q.Op))) {
 		return false
 	}
 	if q.Operation == "executionView" && q.Token == "" {

@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"time"
@@ -18,6 +19,30 @@ type stopRecoveryKernel interface {
 }
 type exactStopInventory interface {
 	ReadExactStopInventory(context.Context, hostguard.FenceTarget) (StopInventory, error)
+}
+
+func (c ClaimStopCoordinator) verifyUnjournaled(ctx context.Context, target hostguard.FenceTarget, in StopInventory, cause error) (StopKernelEvidence, error) {
+	kernel, ok := c.Kernel.(interface {
+		VerifyUnjournaled(context.Context, hostguard.FenceTarget, StopInventory) (StopKernelEvidence, error)
+	})
+	if !ok || c.Guard.Root == nil || !errors.Is(cause, sql.ErrNoRows) {
+		return StopKernelEvidence{}, cause
+	}
+	if err := c.Guard.ResumeFence(ctx, target); err != nil {
+		return StopKernelEvidence{}, err
+	}
+	return kernel.VerifyUnjournaled(ctx, target, in)
+}
+
+func (c ClaimStopCoordinator) recoverKernel(ctx context.Context, kernel stopRecoveryKernel, target hostguard.FenceTarget, in StopInventory) (StopKernelEvidence, DrainAcknowledgement, error) {
+	evidence, ack, err := kernel.RecoverStopped(ctx, target, in)
+	if err != nil {
+		evidence, err = c.verifyUnjournaled(ctx, target, in, err)
+		if err == nil {
+			ack = DrainClaimAcknowledgement(target.FenceID, target.ControllerID, "unlaunched", nil, hostbox.ProducerCompletion{})
+		}
+	}
+	return evidence, ack, err
 }
 
 func (c ClaimStopCoordinator) RecoverStopped(ctx context.Context, target hostguard.FenceTarget) (StopResult, error) {
@@ -39,7 +64,7 @@ func (c ClaimStopCoordinator) RecoverStopped(ctx context.Context, target hostgua
 	if in.Host != target.Host || in.Incarnation != target.Incarnation || in.InstallationStamp != target.Stamp || in.Box != target.Box || in.Enrollment != target.Enrollment || in.DirectoryRevision != target.DirectoryRevision {
 		return StopResult{}, ErrClaimStopInventory
 	}
-	evidence, ack, err := kernel.RecoverStopped(ctx, target, in)
+	evidence, ack, err := c.recoverKernel(ctx, kernel, target, in)
 	if err != nil {
 		return StopResult{}, err
 	}
@@ -65,7 +90,7 @@ func (c ClaimStopCoordinator) RecoverStopped(ctx context.Context, target hostgua
 	return StopResult{Target: target, Key: stopEvidenceKey(target.Host, target.Op, target.Box, id), Digest: digestRawStop(body), Bytes: body, EvidenceAt: at}, nil
 }
 func (h ClaimStopHTTP) RecoverPending(ctx context.Context) error {
-	targets, err := h.Coordinator.Guard.PendingFences(ctx)
+	targets, err := h.Coordinator.Guard.PendingStopFences(ctx)
 	if err != nil {
 		return err
 	}

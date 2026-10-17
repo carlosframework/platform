@@ -202,7 +202,7 @@ func heldStageClaim(obs hostclaim.Observed, req release.HeldStageRequest) error 
 // adoption uses). Anything else is dropped before a byte is downloaded.
 func heldStagePass(ctx context.Context, dataDir, optDir string, pub ed25519.PublicKey, r *release.DigestRatchet, reg *registry.Registry, store release.Store, box string) {
 	proof := release.NewRootProofGate(release.ProofPolicyPath, dataDir)
-	if err := release.ServeHeldStageRequests(ctx, store, pub, r, optDir, dataDir, proof, heldStageAuthority(reg, store, box, dataDir)); err != nil {
+	if err := release.ServeHeldStageRequestsWithPins(ctx, store, pub, r, optDir, dataDir, proof, heldStageAuthority(reg, store, box, dataDir), productionRootGenerationPins()); err != nil {
 		log.Printf("adopt: held stage requests: %v", err)
 	}
 	retireEndedHeldRefusals(ctx, store, dataDir, box)

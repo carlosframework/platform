@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -29,15 +30,7 @@ func retirementRecoveryRow(t *testing.T, f *recoveryFixture) registry.Route {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Local stop receipts bind operation, phase and obligation together. The
-	// deletion fixture predates phased parking, so give this park its phase.
-	o, err = hostclaim.Update(t.Context(), f.claims, o, func(c *hostclaim.Claim) error {
-		c.Op.Phase = "park"
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+
 	h := o.Claim.Holder
 	return registry.Route{Host: o.Host, ClaimOwnership: registry.ClaimOwnership{ClaimIncarnation: h.Incarnation, ClaimStamp: h.Stamp, ClaimOwner: "installation", ClaimRowID: "route-1"}}
 }
@@ -183,7 +176,7 @@ func TestClaimRetirementRecoversPersistedLaunchOwner(t *testing.T) {
 	}
 
 	base := t.TempDir()
-	inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(base, "inventory.db"))
+	inventory, err := openLegacyInventory(t, filepath.Join(base, "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,4 +274,68 @@ func TestClaimRetirementRefusesMissingOrAmbiguousLaunchJournal(t *testing.T) {
 			t.Fatalf("ambiguous journal produced evidence: %+v", got)
 		}
 	})
+}
+
+func TestClaimRetirementAfterServingStopSameController(t *testing.T) {
+	f := newRecoveryFixture(t)
+	controller := f.controller("boot-1", "controller-1", 4101, "start-1")
+	admitted := controller.admit(t, f)
+	if err := controller.wake.Stop(t.Context(), admitted); err != nil {
+		t.Fatal("serving stop", err)
+	}
+	row := retirementRecoveryRow(t, f)
+	target, err := controller.assembly.collectRetirementStop(t.Context(), row)
+	if err != nil {
+		t.Fatal("retirement after serving stop", err)
+	}
+	if target.Op != "delete-1" || target.Phase != "park" || target.ObligationID == "" || target.Session != admitted.Claim.Holder.Session {
+		t.Fatalf("retirement tuple: %+v", target)
+	}
+}
+
+func TestClaimRetirementCannotReplaceUnfinishedDrain(t *testing.T) {
+	target := hostguard.FenceTarget{Host: "app.example", Incarnation: "inc", Stamp: 1, Session: 1, Box: "box", Enrollment: "en", BootID: "boot", ControllerID: "controller"}
+	p, err := NewClaimProducers(target, "start", func(context.Context, hostguard.FenceTarget, string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := make(chan struct{})
+	defer func() {
+		select {
+		case <-finish:
+		default:
+			close(finish)
+		}
+	}()
+	if err = p.Launch(t.Context(), target, "writer", func(ctx context.Context) error { <-ctx.Done(); <-finish; return ctx.Err() }); err != nil {
+		t.Fatal(err)
+	}
+	req := StopRequest{Host: target.Host, Incarnation: target.Incarnation, InstallationStamp: 1, WriterSession: 1, Box: target.Box, Enrollment: target.Enrollment, BootID: target.BootID, ControllerID: target.ControllerID}
+	short, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	_, err = p.DrainClaim(short, req, "serving-fence")
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("unfinished drain", err)
+	}
+	short, cancel = context.WithTimeout(t.Context(), 20*time.Millisecond)
+	_, err = p.DrainClaim(short, req, "retirement-fence")
+	cancel()
+	if !errors.Is(err, ErrClaimStopIdentity) {
+		t.Fatal("replaced unfinished drain", err)
+	}
+	close(finish)
+	if _, err = p.DrainClaim(t.Context(), req, "serving-fence"); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := p.DrainClaim(t.Context(), req, "retirement-fence")
+	if err != nil || ack.FenceID != "retirement-fence" {
+		t.Fatal("completed drain retirement", ack, err)
+	}
+	req.WriterSession++
+	if _, err = p.DrainClaim(t.Context(), req, "foreign-fence"); !errors.Is(err, ErrClaimStopIdentity) {
+		t.Fatal("foreign session rebound", err)
+	}
+	if err = p.Launch(t.Context(), target, "new-writer", func(context.Context) error { return nil }); err == nil {
+		t.Fatal("retirement reopened producer admission")
+	}
 }

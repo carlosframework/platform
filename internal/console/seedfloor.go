@@ -77,7 +77,8 @@ func (s *Server) seedRegionReady(ctx context.Context, region string, oneBox bool
 			continue
 		}
 		prevOK := f.PrevRelease == "none" || f.PrevSeedsAllowedFor == floor.MinRelease
-		if f.SeedsFloorMinRelease != floor.MinRelease || !prevOK {
+		rootRefused := (f.MovesFloorState != "" || f.MovesFloorGeneration != 0 || f.SeedsFloorState != "" || f.SeedsFloorGeneration != 0) && (f.SeedsFloorState != "accepted" || f.SeedsFloorGeneration == 0)
+		if rootRefused || f.SeedsFloorMinRelease != floor.MinRelease || !prevOK {
 			below = append(below, f.Box)
 		}
 	}

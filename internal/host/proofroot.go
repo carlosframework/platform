@@ -43,15 +43,18 @@ import (
 )
 
 type proofRoot struct {
-	obs        proofObserver
-	reg        *registry.Registry
-	store      release.Store
-	bakeDir    string
-	healthyDir string
-	policyPath string
-	readKey    func(path string) (ed25519.PrivateKey, error)
-	hourly     bool // carlos-adopt.service, not -stage-only
-	logf       func(format string, a ...any)
+	mintCensus    func() (bool, error)
+	recordProgram func(liveBuild) error
+	refusals      func(release.HistoryBinding) ([]release.Refusal, error)
+	obs           proofObserver
+	reg           *registry.Registry
+	store         release.Store
+	bakeDir       string
+	healthyDir    string
+	policyPath    string
+	readKey       func(path string) (ed25519.PrivateKey, error)
+	hourly        bool // carlos-adopt.service, not -stage-only
+	logf          func(format string, a ...any)
 }
 
 func (r proofRoot) historyDir() string {
@@ -127,6 +130,13 @@ func (r proofRoot) observeAndRecord(rt registry.Route, after time.Duration) live
 		r.logf("proof: %s: recording the healthy build: %v", rt.Host, err)
 		o.err = err
 	}
+	if r.recordProgram != nil {
+		if err := r.recordProgram(b); err != nil {
+			r.logf("proof: %s: recording the installed program: %v", rt.Host, err)
+			o.err = errors.Join(o.err, err)
+		}
+	}
+
 	return o
 }
 
@@ -164,6 +174,19 @@ func (r proofRoot) stillLive(rt registry.Route, o liveObservation) bool {
 // if it qualifies); every other route reuses recordLive's observation.
 func (r proofRoot) mintAndLog(ctx context.Context, obs proofObservations) {
 	pol, perr := obs.pol, obs.perr
+	mintAllowed := r.refusals == nil && r.recordProgram == nil
+	if perr == nil && pol != nil && pol.Prove != nil {
+		var err error
+		if r.mintCensus != nil {
+			mintAllowed, err = r.mintCensus()
+		}
+		if err != nil {
+			mintAllowed = false
+			r.logf("proof: reading root census: %v; not minting", err)
+		} else if !mintAllowed {
+			r.logf("proof: minting paused until this box has a root census")
+		}
+	}
 	routes, err := r.reg.List()
 	if err != nil {
 		r.logf("proof: list routes: %v", err)
@@ -188,7 +211,7 @@ func (r proofRoot) mintAndLog(ctx context.Context, obs proofObservations) {
 			}
 			continue
 		}
-		if perr == nil && pol.Proves(rt.App) {
+		if mintAllowed && perr == nil && pol.Proves(rt.App) {
 			r.mint(ctx, pol, o.build.binding, o.build)
 		}
 	}
@@ -248,7 +271,13 @@ func (r proofRoot) markRequired(app string) {
 
 func (r proofRoot) mint(ctx context.Context, pol *release.ProofPolicy, binding proofBinding, b liveBuild) {
 	rt, acct := binding.Route, binding.Route.Account
-	refusals, err := release.ListRefusals(r.bakeDir)
+	var refusals []release.Refusal
+	var err error
+	if r.refusals != nil {
+		refusals, err = r.refusals(release.HistoryBinding{Host: rt.Host, Account: acct, App: rt.App})
+	} else {
+		refusals, err = release.ListRefusals(r.bakeDir)
+	}
 	if err != nil {
 		r.logf("proof: %s: reading refusal records: %v; not minting", rt.Host, err)
 		return
@@ -313,4 +342,30 @@ func readProvingKey(path string) (ed25519.PrivateKey, error) {
 		return nil, fmt.Errorf("proving key: %w", err)
 	}
 	return release.ParseSigningKey(string(b), path)
+}
+
+func configureRootProof(pr *proofRoot, checks rootRestartChecks, open func() (*release.RootHistoryPass, error)) (*release.RootHistoryPass, error) {
+	legacy, err := checks.allowLegacy()
+	if err == nil && legacy {
+		return nil, nil
+	}
+	pr.mintCensus = func() (bool, error) {
+		legacy, err := checks.allowLegacy()
+		return !legacy && err == nil, err
+	}
+	var history *release.RootHistoryPass
+	pr.refusals = func(b release.HistoryBinding) ([]release.Refusal, error) {
+		if history == nil {
+			return nil, os.ErrPermission
+		}
+		return checks.mintRefusals(history.History, b)
+	}
+	if err != nil {
+		return nil, err
+	}
+	history, err = open()
+	if err == nil && history != nil {
+		pr.recordProgram = func(b liveBuild) error { return recordRootProgram(history, b) }
+	}
+	return history, err
 }

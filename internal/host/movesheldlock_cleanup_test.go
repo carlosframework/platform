@@ -29,7 +29,7 @@ import (
 func heldLockCensus(t *testing.T, data, host string, extra ...string) error {
 	t.Helper()
 	base := t.TempDir()
-	inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(base, "inventory.db"))
+	inventory, err := openLegacyInventory(t, filepath.Join(base, "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

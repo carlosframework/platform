@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 var ErrLegacyJournalProof = errors.New("legacy journal requires root-signed stop evidence")
@@ -68,6 +69,7 @@ func journalPrepare(req JournalRequest, now time.Time) (JournalRequest, error) {
 // their replies share a FULL-synchronous transaction. Parking records a pending
 // receipt before filesystem work and a completed reply afterwards.
 type JournalRequest struct {
+	Timer        *TimerMutation        `json:"timer,omitempty"`
 	ServingPark  *ServingParkRequest   `json:"serving_park,omitempty"`
 	RecordKey    string                `json:"record_key,omitempty"`
 	RecordETag   string                `json:"record_etag,omitempty"`
@@ -215,6 +217,22 @@ func journalRequestV2(q JournalRequest) []byte {
 	return raw
 }
 func journalRequestHash(req JournalRequest) [sha256.Size]byte {
+	identities := make([]rootstate.FileIdentity, len(req.Inventory.Entries))
+	present := false
+	for i, e := range req.Inventory.Entries {
+		identities[i] = e.Identity
+		present = present || e.Identity != (rootstate.FileIdentity{})
+	}
+	if present {
+		base := req
+		base.Inventory.Entries = append([]StopInventoryEntry(nil), req.Inventory.Entries...)
+		for i := range base.Inventory.Entries {
+			base.Inventory.Entries[i].Identity = rootstate.FileIdentity{}
+		}
+		raw, _ := json.Marshal([]any{"carlos-inventory-identity-v1", journalRequestHash(base), identities})
+		return sha256.Sum256(raw)
+	}
+
 	if req.V == 4 {
 		raw, _ := json.Marshal([]any{"carlos-journal-request-v4", string(journalRequestV2(req)), journalServingParkV4(req.ServingPark)})
 		return sha256.Sum256(raw)

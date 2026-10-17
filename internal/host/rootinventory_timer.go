@@ -21,13 +21,45 @@ func (h ClaimRootHTTP) verifyInventoryTimer(host string, owner registry.ClaimOwn
 		return err
 	}
 	if timer == nil {
-		if e.Materialization != "intended" {
+		if e.Materialization != "intended" && !e.TimerRetired {
 			return hostbox.ErrTypedInventory
 		}
 		return nil
 	}
-	if (e.Materialization != "intended" && e.Materialization != "materialized") || timer.Host != host || timer.Name != name || timer.ClaimIncarnation != owner.ClaimIncarnation || timer.ClaimStamp != owner.ClaimStamp || timer.ClaimOwner != e.Ownership || timer.ClaimRowID != e.RowIdentity {
+	if e.TimerRetired || (e.Materialization != "intended" && e.Materialization != "materialized") || timer.Host != host || timer.Name != name || timer.ClaimIncarnation != owner.ClaimIncarnation || timer.ClaimStamp != owner.ClaimStamp || timer.ClaimOwner != e.Ownership || timer.ClaimRowID != e.RowIdentity || timer.Registration != e.RowIdentity {
 		return hostbox.ErrTypedInventory
+	}
+	return nil
+}
+
+func (h ClaimRootHTTP) verifyNewTimerIntentions(prior, next hostbox.StopInventory) error {
+	for _, e := range next.Entries {
+		if e.TimerRetired && e.Kind != "timer" {
+			return hostbox.ErrTypedInventory
+		}
+		if e.Kind != "timer" {
+			continue
+		}
+		known := false
+		for _, old := range prior.Entries {
+			if old.Kind == "timer" && old.ArtifactID == e.ArtifactID {
+				known = true
+				break
+			}
+		}
+		if known {
+			continue
+		}
+		if e.Materialization != "intended" || e.TimerRetired {
+			return hostbox.ErrTypedInventory
+		}
+		row, err := h.Reconcile.Registry.GetTimer(next.Host, strings.TrimPrefix(e.RelativePath, next.Host+"/"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if row != nil {
+			return hostbox.ErrTypedInventory
+		}
 	}
 	return nil
 }

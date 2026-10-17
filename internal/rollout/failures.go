@@ -376,9 +376,10 @@ func genKey(acct, app string) string { return acct + "/" + app }
 //     fails). Restoring or cloning a data dir must give the copy a new
 //     identity: drop the file's "book" key, and the open makes one (rule 4).
 type FailureBook struct {
-	path string
-	mu   sync.Mutex
-	recs []FailureRecord
+	write func([]byte) error
+	path  string
+	mu    sync.Mutex
+	recs  []FailureRecord
 	// held is the hold-ran markers by host (HoldRan), saved with the records.
 	held map[string]HoldRan
 	// intents are the executions in flight by host (Intent), saved with the
@@ -736,13 +737,17 @@ func (b *FailureBook) saveLocked() error {
 		b.dirty = true
 		return ErrSeqExhausted
 	}
-	if b.path == "" {
+	if b.path == "" && b.write == nil {
 		return nil
 	}
 	raw, err := json.MarshalIndent(failureFile{Schema: failureSchema, Records: b.recs, HoldRan: b.held, Seq: b.seq, Intents: b.intents,
 		Book: b.idLocked(), Gens: b.gens, Durable: true}, "", "  ")
 	if err == nil {
-		err = release.WriteFileAtomic(b.path, raw, 0o644)
+		if b.write != nil {
+			err = b.write(raw)
+		} else {
+			err = release.WriteFileAtomic(b.path, raw, 0o644)
+		}
 	}
 	b.dirty = err != nil
 	return err

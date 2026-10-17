@@ -59,8 +59,10 @@ func newClaimExecutionRuntime(h ClaimRootHTTP, state rootstate.Store) (*claimExe
 		Transition: func(ctx context.Context, r execlease.ExecutionRecord, q execlease.ExecutionRequest, a execlease.ExecutionAuthority) error {
 			return runtime.root.transitionExecution(ctx, r, q, a)
 		},
-		Exclude:   ledger.Acquire,
-		Recovered: ledger.RecoverAcquisition,
+		Exclude: ledger.Acquire,
+		Recovered: func(ctx context.Context) error {
+			return rootparticipation.WithLaunchExclusion(ctx, ledger.RecoverAcquisition)
+		},
 	})
 	if err != nil {
 		return nil, err

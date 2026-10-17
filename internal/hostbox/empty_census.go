@@ -28,6 +28,7 @@ type EmptyInstallationCensus struct {
 	// fences; excluding that directory here never assigns its contents to an
 	// installation artifact inventory.
 	SharedPaths map[string][]string
+	OtherPath   func(context.Context, string, string, string) (bool, error)
 }
 
 // CheckHeld is the hold-only path's local check (region HA R5-3; Astra
@@ -126,7 +127,7 @@ func (c EmptyInstallationCensus) checkLocal(ctx context.Context, obs hostclaim.O
 			return ErrChanged
 		}
 	} else {
-		if h.Stamp == 0 {
+		if h.Stamp == 0 && (obs.Claim.Op.Kind != hostclaim.KindCreating || obs.Claim.Op.Phase != "" || obs.Claim.Op.Exec != "" || h.Session != 0 || h.WriterBox != "" || len(obs.Claim.Op.Participants) != 1 || obs.Claim.Op.Participants[0] != c.Box || obs.Claim.Op.Intent["selected_executor"] != c.Box || obs.Claim.Op.Intent["executor_enrollment"] != c.Enrollment) {
 			return ErrChanged
 		}
 		in, err := c.Inventory.ReadInstallation(ctx, selected.Host, h.Incarnation, h.Stamp)
@@ -205,8 +206,23 @@ func (c EmptyInstallationCensus) checkLocal(ctx context.Context, obs hostclaim.O
 			if censusNamesHost(rel, selected.Host) {
 				return ErrTypedInventory
 			}
+			if c.OtherPath != nil {
+				known, err := c.OtherPath(ctx, selected.Host, name, rel)
+				if err != nil {
+					return err
+				}
+				if known {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
 			if rule, ok := rules[rel]; ok {
 				return rule.check(path, d)
+			}
+			if name == "units" && censusVendorUnitLink(root, path) {
+				return nil
 			}
 			if censusInTree(rules, rel) {
 				// Shared release content: directories and regular files only.

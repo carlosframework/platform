@@ -26,6 +26,15 @@ func (f *movesFiles) checkServingFilesEvidence(ctx context.Context, o hostclaim.
 	if claimEmptyBootstrap(h) {
 		return nil
 	}
+	if f.emptyRecovery != nil {
+		yes, err := f.emptyRecovery(ctx, o, h.Admissions)
+		if err != nil {
+			return err
+		}
+		if yes {
+			return nil
+		}
+	}
 	bounded, cancel := context.WithTimeout(ctx, hostbox.RequestLimit)
 	defer cancel()
 	chain := movesFilesChain(h, f.HomeRegion, f.Region)

@@ -22,7 +22,7 @@ func (r RegistryRows) RetireRowsJournal(ctx context.Context, id, owner string, r
 		if a.Root != "registry" || a.Owner != owner {
 			return ErrTypedInventory
 		}
-		target := registry.ClaimRow{Kind: string(a.Kind), Host: r.Inventory.Host, Ownership: registry.ClaimOwnership{ClaimIncarnation: r.Inventory.Captured.Incarnation, ClaimStamp: r.Inventory.Captured.Stamp, ClaimOwner: owner, ClaimRowID: a.RowID}}
+		target := registry.ClaimRow{AllowAbsent: a.AllowAbsent, Kind: string(a.Kind), Host: r.Inventory.Host, Ownership: registry.ClaimOwnership{ClaimIncarnation: r.Inventory.Captured.Incarnation, ClaimStamp: r.Inventory.Captured.Stamp, ClaimOwner: owner, ClaimRowID: a.RowID}}
 		if a.Kind == ArtifactRoute {
 			if a.Name != target.Host {
 				return ErrTypedInventory

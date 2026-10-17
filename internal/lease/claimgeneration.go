@@ -156,6 +156,9 @@ func (c *generationClient) OpenLTXFile(ctx context.Context, level int, min, max 
 	return &generationReader{ReadCloser: rc, cancel: cancel}, nil
 }
 func (c *generationClient) WriteLTXFile(ctx context.Context, level int, min, max ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if pipe, ok := r.(*io.PipeReader); ok {
+		defer pipe.Close()
+	}
 	if err := generationCoords(level, min, max); err != nil || r == nil {
 		return nil, ErrGenerationBinding
 	}

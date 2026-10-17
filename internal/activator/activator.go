@@ -3452,6 +3452,12 @@ var respawnJoinBound = actStopTimeout + workerSpawnTimeout + sidecarStopTimeout
 // sees Exited and the crash-restart path takes over with its backoff. A failed
 // converge degrades into supervision rather than into a hole.
 func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, onto *release.StagedIdentity) {
+	if a.cfg.HostWrites.Enabled {
+		e.attemptVeto = ErrClaimIsolationUnavailable
+		e.respawnDone = make(chan struct{})
+		close(e.respawnDone)
+		return
+	}
 	e.workerRespawning = true
 	e.respawnDone = make(chan struct{})
 	done, rt, host := e.respawnDone, e.route, e.host

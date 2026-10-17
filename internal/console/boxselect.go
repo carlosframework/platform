@@ -106,7 +106,8 @@ func (s *Server) selectMoveBoxes(ctx context.Context, host, to, from, app string
 		}
 		if floor != nil {
 			prevOK := f.PrevRelease == "none" || f.PrevAllowedFor == floor.MinRelease
-			if f.MovesFloorMinRelease != floor.MinRelease || !prevOK {
+			rootFloorRefused := (f.MovesFloorState != "" || f.MovesFloorGeneration != 0) && (f.MovesFloorState != "accepted" || f.MovesFloorGeneration == 0)
+			if rootFloorRefused || f.MovesFloorMinRelease != floor.MinRelease || !prevOK {
 				sel.FloorOK = false
 			}
 		}

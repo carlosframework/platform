@@ -140,11 +140,11 @@ func (p productionClaimRegional) VerifyMovesSweep(ctx context.Context, o hostcla
 	if _, err := p.Identity.Verify(ctx); err != nil {
 		return park.MoveSweepProof{}, err
 	}
+	if p.Parks == nil {
+		return park.MoveSweepProof{}, park.ErrUnsafe
+	}
 	if o.Claim != nil && o.Claim.Free() {
 		return claimFreeMoveProof(o)
-	}
-	if p.Parks == nil {
-		return park.MoveSweepProof{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 newest retired move fence or release evidence"}}
 	}
 	verifier, ok := p.Parks.Evidence.(park.MoveSweepVerifier)
 	if !ok {

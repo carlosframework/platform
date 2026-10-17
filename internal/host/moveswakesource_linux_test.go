@@ -351,7 +351,7 @@ func (w *mwWorld) sourceInstallationRow(rowStamp uint64) mwSourceInstallation {
 	if err := local.RecordInventory(ctx, poHost, hostguard.Captured{Incarnation: h.Incarnation, Stamp: rcS}, "flat", []string{dbRel, dbRel + ".gen"}, func(*hostclaim.Claim) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	inv, err := hostbox.OpenStopInventoryDB(filepath.Join(t.TempDir(), "inventory.db"))
+	inv, err := openLegacyInventory(t, filepath.Join(t.TempDir(), "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

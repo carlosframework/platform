@@ -234,6 +234,11 @@ func (p *productionClaimLocal) cleanup(ctx context.Context, o hostclaim.Observed
 		return hostwrite.ErrUnavailable
 	}
 	p.cancelWork(o.Host)
+	if !p.legacyParticipation {
+		if done, err := a.completedRetirementDischarge(ctx, o, binding); done || err != nil {
+			return err
+		}
+	}
 	// Claim ask C10 (region HA rulings 56, 66): a relocation that completed
 	// on this box is discharged by the persisted participation binding and
 	// its exact completed probe evidence, before any ordinary cleanup, so
@@ -256,6 +261,9 @@ func (p *productionClaimLocal) cleanup(ctx context.Context, o hostclaim.Observed
 	}
 	if o.Claim == nil || o.Claim.Holder == nil {
 		return ErrClaimStopInventory
+	}
+	if !p.legacyParticipation && a.Launches.Remote() && a.Reconcile.Inventory.Remote() {
+		return ctx.Err()
 	}
 	return a.Reconcile.Census.CheckLocal(ctx, o, hostbox.RecordSelection{Host: o.Host, Incarnation: o.Claim.Holder.Incarnation})
 }
@@ -426,5 +434,11 @@ func (p *productionClaimLocal) participateHost(ctx context.Context, actor hostbo
 			}
 		}
 	}
-	return p.prepareWith(ctx, actor, o)
+	if err := p.prepareWith(ctx, actor, o); err != nil {
+		return err
+	}
+	if p.legacyParticipation {
+		return nil
+	}
+	return p.acknowledgeOperation(ctx, actor, o)
 }

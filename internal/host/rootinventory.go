@@ -18,14 +18,26 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/registry"
-	"github.com/carlosframework/platform/internal/rootstate"
-	"github.com/carlosframework/platform/internal/safefile"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func (h ClaimRootHTTP) commitRootInventory(ctx context.Context, q hostbox.JournalRequest) (hostbox.JournalResponse, error) {
-	return h.commitRootInventoryPending(ctx, q, false)
+	return h.withRootInventoryHistory(ctx, q, false)
 }
-func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox.JournalRequest, pending bool) (hostbox.JournalResponse, error) {
+func (h ClaimRootHTTP) withRootInventoryHistory(ctx context.Context, q hostbox.JournalRequest, pending bool) (hostbox.JournalResponse, error) {
+	if h.history == nil {
+		return h.commitRootInventoryPending(ctx, q, pending, nil)
+	}
+	var out hostbox.JournalResponse
+	err := h.history(ctx, func(history *release.RootHistory) error {
+		var err error
+		out, err = h.commitRootInventoryPending(ctx, q, pending, history)
+		return err
+	})
+	return out, err
+}
+
+func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox.JournalRequest, pending bool, history *release.RootHistory) (hostbox.JournalResponse, error) {
 	var out hostbox.JournalResponse
 	if !pending && (q.V == 2 || q.V == 3) {
 		now := time.Now()
@@ -51,6 +63,7 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 		return out, err
 	}
 	in, t := q.Inventory, q.Target
+	in.Entries = append([]hostbox.StopInventoryEntry(nil), in.Entries...)
 	if q.Op != "inventory-write" || !in.Complete || in.Box != actor.Box || in.Enrollment != actor.Enrollment || in.DirectoryRevision != strconv.FormatUint(actor.Revision, 10) || t.Host != in.Host || t.Incarnation != in.Incarnation || t.Stamp != in.InstallationStamp || t.Box != actor.Box || t.Enrollment != actor.Enrollment || t.ClaimETag == "" || q.RecordKey == "" || q.RecordETag == "" {
 		return out, hostbox.ErrChanged
 	}
@@ -98,7 +111,7 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 		return out, err
 	}
 	replayed := false
-	err = guard.CommitRootInventory(ctx, installation, raw, func(c *hostclaim.Claim) error {
+	err = guard.CommitRootInventoryArtifacts(ctx, installation, raw, func(c *hostclaim.Claim) error {
 		if !reflect.DeepEqual(c, observed.Claim) {
 			return hostbox.ErrChanged
 		}
@@ -157,6 +170,12 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 		} else if err := hostbox.ValidateAgentInventory(in, &canonical, h.Roots["data"]); err != nil {
 			return err
 		}
+		if err := h.verifyInventoryTimers(in); err != nil {
+			return err
+		}
+		if err := h.bindInventoryPaths(ctx, &in); err != nil {
+			return err
+		}
 		for _, e := range in.Entries {
 			if e.Ownership != canonical.ClaimOwner {
 				return hostbox.ErrTypedInventory
@@ -168,7 +187,7 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 				continue
 			}
 			if e.Kind == "timer" {
-				if err := h.verifyInventoryTimer(in.Host, canonical.ClaimOwnership, e); err != nil {
+				if err := h.verifyTimerMutationRow(in.Host, canonical.ClaimOwnership, e, q.Timer); err != nil {
 					return err
 				}
 				continue
@@ -214,16 +233,23 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 		if revision != q.Revision {
 			return hostbox.ErrChanged
 		}
+		if err := h.verifyNewInventoryIdentities(prior, in); err != nil {
+			return err
+		}
+		if err := h.verifyTimerMutation(prior, in, q.Timer); err != nil {
+			return err
+		}
 		if revision == 0 {
 			if (!firstLanding && len(in.Entries) != 0) || rootFirstInstallation(observed.Claim, actor) != nil {
 				return hostbox.ErrChanged
 			}
+			census := h.rootEmptyCensus()
 			selected := hostbox.RecordSelection{Host: in.Host, Key: holder.Key, ETag: q.RecordETag, Incarnation: in.Incarnation, Family: holder.Family}
 			if firstLanding && currentRow != nil && priorRoot.Registration == installation.Registration {
-				if err := h.Reconcile.Census.CheckRootRegisteredRow(ctx, observed, selected, currentRow.ClaimOwnership); err != nil {
+				if err := census.CheckRootRegisteredRow(ctx, observed, selected, currentRow.ClaimOwnership); err != nil {
 					return err
 				}
-			} else if err := h.Reconcile.Census.CheckLocal(ctx, observed, selected); err != nil {
+			} else if err := census.CheckLocal(ctx, observed, selected); err != nil {
 				return err
 			}
 		} else {
@@ -234,8 +260,12 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 				found := false
 				for _, next := range in.Entries {
 					if old.ArtifactID == next.ArtifactID {
+						if q.Timer != nil && old.Kind == "timer" && old.RelativePath == q.Timer.Timer.Host+"/"+q.Timer.Timer.Name {
+							old.RowIdentity, old.Materialization, old.TimerRetired = next.RowIdentity, next.Materialization, next.TimerRetired
+						}
 						if old.Materialization == "intended" && next.Materialization == "materialized" {
 							old.Materialization = next.Materialization
+							old.Identity = next.Identity
 							old.Device = next.Device
 							old.Inode = next.Inode
 							old.Type = next.Type
@@ -252,7 +282,12 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 			}
 		}
 		return nil
-	}, func(hostguard.RootInstallation) error {
+	}, func(prior hostguard.RootInstallation) error {
+		if history != nil && q.Revision == 0 && prior.InventoryRevision == 0 && observed.Claim.Op.Kind == hostclaim.KindServing && holder.Session == 0 && holder.WriterBox == "" {
+			if err := history.RecordCreation(release.HistoryBinding{Host: in.Host, Account: holder.Account, App: holder.App}, rootHistoryInstallation(installation)); err != nil {
+				return err
+			}
+		}
 		if firstLanding && currentRow == nil {
 			if err := h.Reconcile.Registry.Upsert(canonical); err != nil {
 				return err
@@ -261,7 +296,12 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 		if replayed {
 			return nil
 		}
-		if firstLanding {
+		if q.Timer != nil {
+			if err := h.applyTimerMutation(*q.Timer); err != nil {
+				return err
+			}
+		}
+		if firstLanding || h.inventoryIdentity != nil {
 			out, err = h.Journals.ExecuteRootInventory(ctx, actor.Box+"/"+actor.Enrollment, q, in, pending)
 		} else if pending {
 			out, err = h.Journals.CompletePendingInventory(ctx, actor.Box+"/"+actor.Enrollment, q)
@@ -269,6 +309,8 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 			out, err = h.Journals.Execute(ctx, actor.Box+"/"+actor.Enrollment, q)
 		}
 		return err
+	}, func(prior hostguard.RootInstallation) (hostguard.InstallationArtifacts, error) {
+		return rootInventoryArtifacts(prior, canonical, in, q.Revision)
 	})
 	return out, err
 }
@@ -287,30 +329,33 @@ func (h ClaimRootHTTP) verifyInventoryPath(e hostbox.StopInventoryEntry) error {
 	if e.Materialization != "materialized" {
 		return hostbox.ErrTypedInventory
 	}
-	f, err := safefile.OpenDir(path)
-	if err != nil {
-		f, err = safefile.OpenFile(path, os.O_RDONLY, 0)
-	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	id, err := rootstate.Identity(f)
-	if err != nil {
-		return err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	kind := uint32(0100000)
-	if st.IsDir() {
-		kind = 0040000
-	} else if !st.Mode().IsRegular() {
-		return hostbox.ErrTypedInventory
-	}
-	if id.Device != e.Device || id.Inode != e.Inode || kind != e.Type {
-		return hostbox.ErrChanged
+	return hostbox.VerifyInventoryIdentity(h.Roots["data"], e)
+}
+
+func (h ClaimRootHTTP) verifyNewInventoryIdentities(prior, next hostbox.StopInventory) error {
+	for _, e := range next.Entries {
+		if e.Kind != "path" || e.Materialization != "materialized" {
+			continue
+		}
+		retained := false
+		for _, old := range prior.Entries {
+			if old.ArtifactID == e.ArtifactID && old.Materialization == "materialized" {
+				retained = true
+			}
+		}
+		if retained {
+			continue
+		}
+		current, err := hostbox.CaptureInventoryIdentity(h.Roots[e.ManagedRoot], e.RelativePath)
+		if err != nil {
+			return err
+		}
+		if e.Identity.Boot != current.Boot {
+			return hostbox.ErrChanged
+		}
+		if err := h.verifyInventoryPath(e); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -346,7 +391,12 @@ func (h ClaimRootHTTP) recoverRootInventory(ctx context.Context) error {
 		if err = json.Unmarshal(raw, &q); err != nil {
 			return err
 		}
-		if _, err = h.commitRootInventoryPending(ctx, q, true); err != nil {
+		if settled, settleErr := h.settleTimerInventory(ctx, q, raw); settled {
+			continue
+		} else if settleErr != nil {
+			return settleErr
+		}
+		if _, err = h.withRootInventoryHistory(ctx, q, true); err != nil {
 			if errors.Is(err, hostbox.ErrChanged) || errors.Is(err, hostbox.ErrJournalUncertain) {
 				err = errors.Join(err, h.Stop.Coordinator.Guard.AbandonRootInventory(ctx, q.Target.Host, raw, func(c *hostclaim.Claim) bool {
 					fresh, readErr := hostclaim.Read(ctx, h.Stop.Coordinator.Evidence, q.Target.Host)

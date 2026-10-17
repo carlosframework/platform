@@ -42,7 +42,7 @@ func TestPlan14ParticipationFlagOffFloor(t *testing.T) {
 			if err := d.ControllersIdle(t.Context(), data); (err == nil) != want {
 				t.Fatalf("idle=%v want admitted=%t", err, want)
 			}
-			if err := d.Begin("legacy-update", data); (err == nil) != want {
+			if err := d.Begin(t.Context(), "legacy-update", data); (err == nil) != want {
 				t.Fatalf("begin=%v want admitted=%t", err, want)
 			}
 			marker := filepath.Join(d.Dir, "update-begun.json")
@@ -94,7 +94,7 @@ func TestPlan14ParticipationRetainedCensusFloor(t *testing.T) {
 				if err := d.ControllersIdle(t.Context(), data); (err == nil) != want {
 					t.Fatalf("idle=%v want admitted=%t", err, want)
 				}
-				if err := d.Begin("update", data); (err == nil) != want {
+				if err := d.Begin(t.Context(), "update", data); (err == nil) != want {
 					t.Fatalf("begin=%v want admitted=%t", err, want)
 				}
 				if state == "idle" {

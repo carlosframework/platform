@@ -16,7 +16,11 @@ func plan14RootFixture(t *testing.T) bool {
 		if err := unix.Mount("/proc", filepath.Join(root, "proc"), "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 			t.Fatal(err)
 		}
-		if err := unix.Mount("/usr/bin/true", filepath.Join(root, "foreign"), "", unix.MS_BIND, ""); err != nil {
+		source := "/usr/bin/true"
+		if os.Getenv("PLAN14_REAL_ROOT") == "1" {
+			source = filepath.Join(root, "foreign-source")
+		}
+		if err := unix.Mount(source, filepath.Join(root, "foreign"), "", unix.MS_BIND, ""); err != nil {
 			t.Fatal(err)
 		}
 		if err := unix.Mount("/usr", filepath.Join(root, "foreign-dir"), "", unix.MS_BIND, ""); err != nil {
@@ -57,6 +61,20 @@ func plan14RootFixture(t *testing.T) bool {
 	}
 	cmd := exec.Command("unshare", "--user", "--map-root-user", "--mount", binary, "-test.run=^"+t.Name()+"$", "-test.v")
 	cmd.Env = append(os.Environ(), "PLAN14_ROOT_FIXTURE="+t.Name(), "PLAN14_ROOT_DIR="+root)
+	if os.Geteuid() == 0 {
+		raw, err := os.ReadFile("/usr/bin/true")
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := filepath.Join(root, "foreign-source")
+		if err := os.WriteFile(source, raw, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(source, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Env = append(cmd.Env, "PLAN14_REAL_ROOT=1")
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("isolated root fixture: %v\n%s", err, out)
 	} else {

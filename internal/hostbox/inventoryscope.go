@@ -24,6 +24,9 @@ func ValidateAgentInventory(in StopInventory, row *registry.Route, dataDir strin
 	}
 	seen := make(map[string]bool)
 	for _, e := range in.Entries {
+		if e.TimerRetired && e.Kind != "timer" {
+			return ErrTypedInventory
+		}
 		key := e.ManagedRoot + "\x00" + e.RelativePath
 		if seen[key] || !managedName(e.RelativePath) || (row != nil && e.Ownership != row.ClaimOwner) {
 			return ErrTypedInventory

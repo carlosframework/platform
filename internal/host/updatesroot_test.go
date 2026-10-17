@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"os"
 	"path/filepath"
 	"testing"
@@ -54,7 +55,9 @@ func TestUpdatesPassOptionReadsTheBookEveryPass(t *testing.T) {
 			}
 		}
 	}
-	opts := []release.PassOption{updatesPassOption(data, true)} // built once
+	opts := []release.PassOption{updatesPassOption(data, true, func(context.Context, release.Store, ed25519.PublicKey) (*release.RootUpdateInputs, error) {
+		return nil, nil
+	})} // built once
 	pass := func() {
 		t.Helper()
 		if err := release.PassFilter(ctx, reg, store, pub, opt, nil, nil, opts...); err != nil {

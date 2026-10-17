@@ -24,7 +24,7 @@ func TestRev3ReservedUnitChecksAtTrampolineBoundary(t *testing.T) {
 			u.ExeRoot = filepath.Join(dir, "exe")
 			u.UnitRoot = filepath.Join(dir, "unit")
 			u.DataRoot = filepath.Join(dir, "data")
-			p := ClaimExecPermit{Reservation: "a:main", Inputs: "hash", BootID: "boot", SafeUntil: 200}
+			p := ClaimExecPermit{Reservation: "a:main", Inputs: "hash", BootID: "boot", SafeUntil: 200, Containment: 1}
 			setup := false
 			checks := 0
 			received := make(chan error, 1)

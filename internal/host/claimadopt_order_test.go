@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 func TestRunAdoptDisabledClaimsArmsSystemUnitsBeforeRegistryOpenFailure(t *testing.T) {
@@ -43,7 +45,8 @@ func TestRunAdoptDisabledClaimsArmsSystemUnitsBeforeRegistryOpenFailure(t *testi
 				log.Printf,
 			)
 		}
-		runAdoptWithEnsureSystemUnits([]string{"-registry", os.Getenv("CARLOS_TEST_ADOPT_REGISTRY")}, nil, ensure)
+		runAdoptWithEnsureSystemUnits([]string{"-registry", os.Getenv("CARLOS_TEST_ADOPT_REGISTRY")}, nil, ensure,
+			noCensusAdoptSource(func() (rootstate.Store, error) { return &plan14ReleaseStore{}, nil }))
 		return
 	}
 

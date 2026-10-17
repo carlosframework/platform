@@ -46,8 +46,8 @@ func TestBoxRefusesWrongProgramWithNoManifestField(t *testing.T) {
 	if v, _ := LiveVersion(opt, host); v != "old" {
 		t.Fatalf("live = %q, want old", v)
 	}
-	if !strings.Contains(out.String(), "example.com/carlos") || !strings.Contains(out.String(), "not pointed live") ||
-		!strings.Contains(out.String(), "ship a new version with carlos ship --program-change and promote it, if the change is intended") {
+	want := "  console.example.com: new is example.com/carlos, but this route has only run example.com/console. not pointed live (ship a new version with carlos ship --program-change and promote it, if the change is intended)\n"
+	if !strings.Contains(out.String(), want) {
 		t.Fatalf("printed %q, want the program refusal and its way out", out.String())
 	}
 	r, _ := ReadRefusal(bake, host)

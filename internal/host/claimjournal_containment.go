@@ -50,6 +50,10 @@ func validateClaimGroups(parent string, groups []hostbox.LaunchGroup) error {
 }
 
 func validateClaimContainment(in hostbox.LaunchInventory, parent string) error {
+	return validateClaimContainmentUnit(in, parent, instancectl.ClaimUnitControlGroup(in.Target.Host))
+}
+
+func validateClaimContainmentUnit(in hostbox.LaunchInventory, parent, unitGroup string) error {
 	if err := validateClaimGroups(parent, in.Groups); err != nil {
 		return err
 	}
@@ -67,7 +71,7 @@ func validateClaimContainment(in hostbox.LaunchInventory, parent string) error {
 			return ErrClaimStopInventory
 		}
 		if hostbox.IsUnitReservation(r) {
-			if r.Parent != (hostbox.LaunchGroup{}) || r.Group.RelativePath != instancectl.ClaimUnitControlGroup(in.Target.Host) {
+			if r.Parent != (hostbox.LaunchGroup{}) || r.Group.RelativePath != unitGroup {
 				return ErrClaimStopInventory
 			}
 			continue
@@ -197,4 +201,20 @@ func validateStopClaimGroups(t hostguard.FenceTarget, j hostbox.StopKernelJourna
 		groups = append(groups, hostbox.LaunchGroup{RelativePath: g.RelativePath, Device: g.Device, Inode: g.Inode, InvocationID: g.InvocationID})
 	}
 	return validateClaimGroups(parent, groups)
+}
+
+func validatePersistedUnitContainment(ctx context.Context, in hostbox.LaunchInventory, units ClaimLaunchUnits) error {
+	agent, err := claimContainmentAgentRoot(ctx)
+	if err != nil {
+		return err
+	}
+	parent, err := claimContainmentParent(agent, in.Target)
+	if err != nil {
+		return err
+	}
+	_, group, err := claimLaunchPlacement(units, in.Target.Host)
+	if err != nil {
+		return err
+	}
+	return validateClaimContainmentUnit(in, parent, group)
 }

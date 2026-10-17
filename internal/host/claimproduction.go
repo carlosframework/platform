@@ -16,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/genselect"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -179,7 +180,11 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 	// The token mint is the only write this source makes. It runs under the
 	// same guard and claim store the assembly's WorkSource uses.
 	tokens := claimAdminTokens{Guard: hostguard.Guard{DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}, Claims: store, Verify: out.Identity.Verify, Local: out.Identity.Local(local), Policy: hostbox.Policy{Held: hostbox.RegistryHoldPolicy(r.Registry)}.Check, Now: time.Now}
-	out.Serving.Launch = claimServingLaunchSource(backend, tokens)
+	unitInputs := claimUnitInputReader(NewClaimRoleRootClient(controlsock.Path).UnitInputs)
+	if r.Mode != "agent" {
+		unitInputs = rootClaimUnitInputs
+	}
+	out.Serving.Launch = claimServingLaunchSource(backend, tokens, unitInputs)
 	out.Serving.Markers = marker
 	moveWakeEnabled := hostwrite.Enabled(claimEntryEnv(ctx)) && moves.Enabled(claimEntryEnv(ctx))
 	if moveWakeEnabled {
@@ -208,7 +213,8 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 		return out, err
 	}
 	bindClaimLegacyOwners(&out)
-	out.InputPolicy = claimInputPolicy(r.Registry.Get, store, pub, backend)
+	out.InputPolicy = claimInputPolicy(r.Registry.Get, store, pub, backend, unitInputs)
+	out.PolicyRefusals = append(out.PolicyRefusals, productionClaimUnitShapePolicy(r.Mode, r.Registry.Get))
 	out.MovesPolicy = MovesClaimPolicy(MovesRecordsFrom(store))
 	bindProductionClaimInputPolicy(claimEntryEnv(ctx), &out, MovesRecordsFrom(store))
 	regional := productionClaimRegional{Identity: out.Identity, Parks: parks, Local: local}
@@ -252,7 +258,7 @@ func claimExecBackend(r ClaimRuntimeResources, keys instanceKeyReaders) *activat
 // launched here, so the replica gate does not run, no bucket is read for a
 // configured key, and the answer is hostbox.ErrChanged or nil, never a
 // launch refusal (final review I4).
-func claimInputPolicy(route func(string) (*registry.Route, error), store release.Store, pub ed25519.PublicKey, backend *activator.ExecBackend) func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error {
+func claimInputPolicy(route func(string) (*registry.Route, error), store release.Store, pub ed25519.PublicKey, backend *activator.ExecBackend, readers ...claimUnitInputReader) func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error {
 	return func(ctx context.Context, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity) error {
 		if c == nil || c.Holder == nil || c.Op.Kind != hostclaim.KindServing || s.Host != c.Host || s.Captured.Incarnation != c.Holder.Incarnation || s.Captured.Stamp != c.Holder.Stamp {
 			return hostbox.ErrChanged
@@ -263,6 +269,32 @@ func claimInputPolicy(route func(string) (*registry.Route, error), store release
 		}
 		if rt == nil {
 			return hostbox.ErrChanged
+		}
+		var unit *hostbox.UnitLaunchInputs
+		if len(readers) == 1 {
+			unit, err = readers[0](ctx, *rt)
+			if err != nil {
+				return err
+			}
+		}
+		if unit != nil {
+			if id.Config != "" && id.Release == "" {
+				if id.Config != unit.Program {
+					return hostbox.ErrChanged
+				}
+				return nil
+			}
+			if id.Release != "" && id.Config == "" {
+				return release.CheckRouteReleaseIdentity(ctx, store, pub, *rt, id)
+			}
+			snapshot, err := claimBoundSnapshot(ctx, backend, *rt, func(context.Context, registry.Route) (*hostbox.UnitLaunchInputs, error) { return unit, nil })
+			if err != nil {
+				return err
+			}
+			if id != snapshot.Identity {
+				return hostbox.ErrChanged
+			}
+			return nil
 		}
 		if id.Config != "" && id.Release == "" {
 			var private *ecdh.PrivateKey
@@ -372,7 +404,10 @@ type productionClaimRegional struct {
 }
 
 func (p productionClaimRegional) View(ctx context.Context, o hostclaim.Observed) (park.View, error) {
-	if p.Parks == nil || p.Parks.View == nil {
+	if p.Parks == nil {
+		return p.ordinaryView(ctx, o)
+	}
+	if p.Parks.View == nil {
 		return park.View{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 exact-version generation and files-manifest view"}}
 	}
 	actor, err := p.Identity.Verify(ctx)
@@ -422,7 +457,13 @@ func (p productionClaimRegional) Authorize(ctx context.Context, o hostclaim.Obse
 	if err != nil {
 		return err
 	}
-	if o.Claim == nil || ob.Op != o.Claim.Op.ID || (ob.Owner != "box:"+a.Box && (ob.Owner != "region:"+ob.Region || !park.SameRegion(a.HomeRegion, ob.Region, a.Region))) || (ob.Box != "" && ob.Box != a.Box) || (ob.Region != "" && !park.SameRegion(a.HomeRegion, ob.Region, a.Region)) {
+	ordinary := p.Parks == nil && ob.Kind == "park-generation" && strings.HasPrefix(ob.Op, "session:")
+	if ordinary {
+		if _, err := p.VerifyObligation(ctx, o, ob); err != nil {
+			return err
+		}
+	}
+	if o.Claim == nil || (!ordinary && ob.Op != o.Claim.Op.ID) || (ob.Owner != "box:"+a.Box && (ob.Owner != "region:"+ob.Region || !park.SameRegion(a.HomeRegion, ob.Region, a.Region))) || (ob.Box != "" && ob.Box != a.Box) || (ob.Region != "" && !park.SameRegion(a.HomeRegion, ob.Region, a.Region)) {
 		return hostbox.ErrChanged
 	}
 	found := false
@@ -433,6 +474,12 @@ func (p productionClaimRegional) Authorize(ctx context.Context, o hostclaim.Obse
 	}
 	if !found {
 		return hostbox.ErrChanged
+	}
+	if ordinary {
+		return nil
+	}
+	if p.Parks == nil && ob.Owner == "region:"+ob.Region && p.Local != nil && p.Local.assembly != nil && (p.Local.assembly.Guard.Root != nil || p.Local.assembly.Guard.FenceView != nil) {
+		return p.authorizeOrdinaryRetirement(ctx, o, ob)
 	}
 	return p.Local.Prepare(ctx, o)
 }
@@ -504,9 +551,25 @@ func (t claimAdminTokens) With(ctx context.Context, host string, effect func() e
 // authorized token initialization, then the read-only snapshot with the
 // replica gate (SelectClaimLaunch), then a declined box's launch gate
 // (declinedClaimGate).
-func claimServingLaunchSource(backend *activator.ExecBackend, tokens claimAdminTokens) func(context.Context, registry.Route) (ClaimServingLaunch, error) {
+func claimServingLaunchSource(backend *activator.ExecBackend, tokens claimAdminTokens, readers ...claimUnitInputReader) func(context.Context, registry.Route) (ClaimServingLaunch, error) {
 	return func(ctx context.Context, rt registry.Route) (ClaimServingLaunch, error) {
-		if err := backend.EnsureClaimAdminToken(ctx, rt, func(ctx context.Context, effect func() error) error { return tokens.With(ctx, rt.Host, effect) }); err != nil {
+		if len(readers) != 0 {
+			unit, err := readers[0](ctx, rt)
+			if err != nil {
+				return ClaimServingLaunch{}, err
+			}
+			if unit != nil {
+				return claimBoundSnapshot(ctx, backend, rt, func(context.Context, registry.Route) (*hostbox.UnitLaunchInputs, error) { return unit, nil })
+			}
+		}
+		if err := ensureClaimLaunchToken(ctx, backend, rt, func(ctx context.Context, effect func() error) error {
+			if layout, _ := backend.Layout(rt); layout == activator.LayoutNested {
+				if err := tokens.prepareState(ctx, rt); err != nil {
+					return err
+				}
+			}
+			return tokens.With(ctx, rt.Host, effect)
+		}); err != nil {
 			return ClaimServingLaunch{}, err
 		}
 		snapshot, err := backend.SelectClaimLaunch(ctx, rt)

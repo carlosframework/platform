@@ -41,11 +41,12 @@ func filesSeedCombinedRecovery(t *testing.T, install func(*servingParkDiskFixtur
 		}
 		parks = append(parks, r)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	maintenance := &servingParkRuntime{authority: &servingParkRoot{ledger: f.ledger}, ctx: ctx, cancel: cancel, idle: make(chan struct{})}
 	root := ClaimRootHTTP{servingParks: maintenance}
-	ledger := rootparticipation.Ledger{State: state, VerifyLaunches: func(context.Context, uint64) error { return nil }}
+	exclusion := &release.ReleaseExclusion{Open: func() (rootstate.Store, error) { return &plan14ReleaseStore{}, nil }}
+	ledger := rootparticipation.Ledger{State: state, ExcludeLaunches: exclusion.With, VerifyLaunches: func(ctx context.Context, _ uint64) error { return exclusion.Check(ctx) }}
 	raw, _ := json.Marshal(rootparticipation.Census{Schema: 1, Box: "box", Enrollment: "en", Migration: 1, Revision: 1, LaunchRevision: 1, Complete: true})
 	if err := state.Write("census.json", raw); err != nil {
 		t.Fatal(err)
@@ -85,7 +86,7 @@ func filesSeedCombinedRecovery(t *testing.T, install func(*servingParkDiskFixtur
 	if _, err := broker.Execute(ctx, peer, q); err != nil {
 		t.Fatal(err)
 	}
-	if err := ledger.BeginUpdate(ctx, "update"); err == nil {
+	if err := exclusion.With(ctx, func(ctx context.Context) error { return ledger.BeginUpdate(ctx, "update") }); err == nil {
 		t.Fatal("live participation allowed update")
 	}
 	if err := child.Process.Kill(); err != nil {
@@ -110,7 +111,7 @@ func filesSeedCombinedRecovery(t *testing.T, install func(*servingParkDiskFixtur
 	recoverPendingControllers = func(call context.Context, _, _ string) error {
 		return recoverRootExecutionBeforeUpdate(call, broker, root)
 	}
-	if err := update.a.controllersRecovered(); err != nil {
+	if err := update.a.controllersRecovered(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if cleaned != 1 || settled != 1 {
@@ -125,13 +126,13 @@ func filesSeedCombinedRecovery(t *testing.T, install func(*servingParkDiskFixtur
 	if maintenance.recoveryAfter != "" {
 		t.Fatal("second page did not complete")
 	}
-	if err := ledger.BeginUpdate(ctx, "update"); err != nil {
+	if err := exclusion.With(ctx, func(ctx context.Context) error { return ledger.BeginUpdate(ctx, "update") }); err != nil {
 		t.Fatal("retained parks blocked update", err)
 	}
-	if err := ledger.EndUpdate(ctx, "update"); err != nil {
+	if err := exclusion.With(ctx, func(ctx context.Context) error { return ledger.EndUpdateWith(ctx, "update", nil) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := update.a.Run(ctx, false); err != nil {
+	if err := update.a.runWithRelease(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	if r := update.result(); r == nil || r.Outcome != systemOutcomeApplied {

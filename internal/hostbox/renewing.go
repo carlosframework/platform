@@ -82,7 +82,7 @@ func (h *renewingHeld) Release(ctx context.Context) error {
 	h.once.Do(func() {
 		h.cancel()
 		<-h.done
-		bounded, cancel := context.WithTimeout(ctx, RequestLimit)
+		bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), RequestLimit)
 		defer cancel()
 		h.releaseErr = h.h.Release(bounded)
 	})

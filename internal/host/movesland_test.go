@@ -1226,11 +1226,15 @@ func TestLandingDeadlineRollsBack(t *testing.T) {
 // a fresh worker to restored, yields one object per generation key, one
 // timers replacement, one install manifest, and the same end state.
 func TestLandingReplaysArePhaseIdempotent(t *testing.T) {
+	slots := make(chan struct{}, 4)
 	points := []string{"after-previous", "after-activate", "after-record-parking", "after-residue-queued", "after-record-building", "after-build",
 		"after-record-published", "after-record-local", "after-retired", "after-staged", "after-files-rename", "after-files_placed", "after-extracted", "after-inventory", "after-timers",
 		"after-columns", "after-verify", "after-files_manifest", "before-files-gen", "after-files_gen", "after-record-configured", "after-release-ready", "after-db-rename"}
 	for _, point := range points {
 		t.Run(point, func(t *testing.T) {
+			t.Parallel()
+			slots <- struct{}{}
+			defer func() { <-slots }()
 			h := newLandingHarness(t)
 			h.flip(t)
 			h.earlierStay(t)

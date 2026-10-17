@@ -19,8 +19,11 @@ import (
 func RunInstanceControl(args []string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if err := registerProductionLaunchVerifier(); err != nil {
+		log.Fatal(err)
+	}
 	if hostwrite.Enabled(os.Getenv) {
-		if err := rootparticipation.ActivationReady(ctx); err != nil {
+		if err := claimRecoveryReady(rootparticipation.OpenForUpdate); err != nil {
 			log.Print(&ClaimDependencyError{Contracts: []string{"census", "registered verifier", "flag must stay off until Part 3 (G)"}})
 			return
 		}
@@ -74,23 +77,33 @@ func RunInstanceControl(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	recovery, ok := handler.(interface{ RecoverPending(context.Context) error })
-	if !ok {
-		log.Fatal(ErrClaimStopUnavailable)
-	}
-	if err := recovery.RecoverPending(startup); err != nil {
-		log.Print(err)
+	if err := activateClaimRoot(ctx, startup, handler); err != nil {
+		log.Fatal(err)
 	}
 	finishStartup()
-	lifecycle, ok := handler.(interface{ Start(context.Context) })
-	if !ok {
-		log.Fatal(ErrClaimStopUnavailable)
-	}
-	lifecycle.Start(ctx)
 	fenceDone := make(chan struct{})
 	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
 	defer func() { cancel(); <-fenceDone }()
 	instancectl.RunWithClaim(args, handler, heldReleaseRouteHandler(handler, claimEntryEnv(ctx)), rootInstallationHostApp(entry.Assembly.Guard, entry.Assembly.Claims))
+}
+
+func activateClaimRoot(ctx, startup context.Context, handler http.Handler) error {
+	recovery, ok := handler.(interface{ RecoverPending(context.Context) error })
+	if !ok {
+		return ErrClaimStopUnavailable
+	}
+	if err := recovery.RecoverPending(startup); err != nil {
+		log.Print(err)
+	}
+	if err := claimActivationReady(startup, rootparticipation.OpenForUpdate); err != nil {
+		return err
+	}
+	lifecycle, ok := handler.(interface{ Start(context.Context) })
+	if !ok {
+		return ErrClaimStopUnavailable
+	}
+	lifecycle.Start(ctx)
+	return nil
 }
 
 // heldReleaseRouteHandler is the handler instancectl registers for the moves
@@ -125,4 +138,35 @@ func instanceRegistryHostApp(shared *registry.Registry) func(string) (string, st
 		}
 		return row.Account, row.App, nil
 	}
+}
+
+func claimActivationReady(ctx context.Context, open func() (rootparticipation.Ledger, bool, error)) error {
+	l, required, err := open()
+	if l.State != nil {
+		defer l.State.Close()
+	}
+	if err != nil {
+		return err
+	}
+	if !required {
+		return rootparticipation.ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return l.WithLaunchExclusion(ctx, l.ActivationReady)
+}
+
+func claimRecoveryReady(open func() (rootparticipation.Ledger, bool, error)) error {
+	l, required, err := open()
+	if l.State != nil {
+		defer l.State.Close()
+	}
+	if err != nil {
+		return err
+	}
+	if !required {
+		return rootparticipation.ErrUnavailable
+	}
+	_, err = l.RecoveryCensus()
+	return err
 }

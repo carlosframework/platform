@@ -28,6 +28,7 @@ type Ledger struct {
 	State           rootstate.Store
 	Box, Enrollment string
 	VerifyLaunches  func(context.Context, uint64) error
+	ExcludeLaunches func(context.Context, func(context.Context) error) error
 }
 
 func Decode(raw []byte, v any) error {
@@ -73,7 +74,7 @@ func (l Ledger) Acquire(ctx context.Context, commit func() error) error {
 	if l.State == nil || commit == nil {
 		return ErrUnavailable
 	}
-	unlock, e := l.State.Lock(ctx, "transaction.lock")
+	unlock, e := l.lockTransaction(ctx)
 	if e != nil {
 		return e
 	}
@@ -127,7 +128,7 @@ func (l Ledger) Idle(ctx context.Context) error {
 	if l.State == nil {
 		return ErrUnavailable
 	}
-	unlock, e := l.State.Lock(ctx, "transaction.lock")
+	unlock, e := l.lockTransaction(ctx)
 	if e != nil {
 		return e
 	}
@@ -146,7 +147,7 @@ func (l Ledger) BeginUpdateWith(ctx context.Context, id string, commit func() er
 	if l.State == nil || !validID(id) {
 		return ErrUnavailable
 	}
-	unlock, e := l.State.Lock(ctx, "transaction.lock")
+	unlock, e := l.lockTransaction(ctx)
 	if e != nil {
 		return e
 	}
@@ -174,15 +175,12 @@ func (l Ledger) BeginUpdateWith(ctx context.Context, id string, commit func() er
 	}
 	return nil
 }
-func (l Ledger) EndUpdate(ctx context.Context, id string) error {
-	return l.EndUpdateWith(ctx, id, nil)
-}
 
 func (l Ledger) EndUpdateWith(ctx context.Context, id string, commit func() error) error {
 	if l.State == nil {
 		return ErrUnavailable
 	}
-	unlock, e := l.State.Lock(ctx, "transaction.lock")
+	unlock, e := l.lockTransaction(ctx)
 	if e != nil {
 		return e
 	}
@@ -240,7 +238,7 @@ func (l Ledger) RecoverAcquisition(ctx context.Context) error {
 	if l.State == nil {
 		return ErrUnavailable
 	}
-	unlock, err := l.State.Lock(ctx, "transaction.lock")
+	unlock, err := l.lockTransaction(ctx)
 	if err != nil {
 		return err
 	}
@@ -252,9 +250,15 @@ func (l Ledger) RecoverAcquisition(ctx context.Context) error {
 	if c.Pending == "" {
 		return nil
 	}
-	if err := l.idle(ctx, c); err != nil {
+	if err := l.idle(context.WithValue(ctx, acquisitionRecoveryKey{}, true), c); err != nil {
 		return err
 	}
 	c.Pending = ""
 	return l.writeCensus(c)
+}
+
+type acquisitionRecoveryKey struct{}
+
+func IsAcquisitionRecovery(ctx context.Context) bool {
+	return ctx.Value(acquisitionRecoveryKey{}) == true
 }

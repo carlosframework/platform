@@ -31,6 +31,7 @@ type RootRoleLauncher interface {
 }
 
 type RoleLaunch struct {
+	Unit *hostbox.UnitLaunchInputs
 	Spec *hostbox.LaunchSpec
 	// Root carries a reservation to root's isolated launcher. Nil keeps
 	// every claimed launch refused.

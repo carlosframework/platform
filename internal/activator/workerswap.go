@@ -38,6 +38,9 @@ import (
 // calls PublishHeldServing for a fallback's identity. newest is called with
 // a.mu held, as Swap's is.
 func (a *Service) ReplaceWorker(ctx context.Context, at Attempt, fallback *release.StagedIdentity, newest func(host string) uint64) (out SwapResult) {
+	if a.cfg.HostWrites.Enabled {
+		return abandon(ErrClaimIsolationUnavailable)
+	}
 	// The execution evidence (SwapResult.Executed, final review F8): the
 	// attempt's respawn started a process of its build (attemptExec),
 	// installed or shed. Read once the respawn is over; false before it

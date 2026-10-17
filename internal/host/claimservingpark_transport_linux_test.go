@@ -54,7 +54,9 @@ func servingTransportRoot(t *testing.T, f *servingRootFixture) ClaimRootHTTP {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &servingParkRuntime{authority: f.p, state: servingBorrowedState{f.p.ledger.state}, ctx: ctx, cancel: cancel, idle: make(chan struct{})}
 	t.Cleanup(func() {
-		if err := p.Close(t.Context()); err != nil {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := p.Close(cleanup); err != nil {
 			t.Error(err)
 		}
 	})

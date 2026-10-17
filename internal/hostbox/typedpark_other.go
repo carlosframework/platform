@@ -7,6 +7,7 @@ import "context"
 var ErrTypedParkUnsupported = ErrUnsupported
 
 type TypedParker struct {
+	CapturePersistent                         bool
 	Roots                                     map[string]string
 	ParkedRoots                               map[string]string
 	ParkedRoot, Incarnation, Host, Retirement string

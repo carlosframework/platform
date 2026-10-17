@@ -18,7 +18,14 @@ type InstallationRegistration struct {
 	Session                uint64
 }
 
+type InstallationArtifacts struct {
+	Schema         int
+	StateDirectory bool
+	Timers         string
+}
+
 type RootInstallation struct {
+	Artifacts                                                InstallationArtifacts    `json:",omitzero"`
 	Registration                                             InstallationRegistration `json:",omitempty"`
 	Empty                                                    bool
 	Host, Incarnation, Account, App, Record, Box, Enrollment string
@@ -32,8 +39,9 @@ type RootAuthority struct {
 func NewRootAuthority(store rootstate.Store) *RootAuthority { return &RootAuthority{store: store} }
 
 type rootRecord struct {
-	Quarantined         bool   `json:",omitempty"`
-	RebindCommit        []byte `json:",omitempty"`
+	MigrationDenies     []MigrationDeny `json:",omitempty"`
+	Quarantined         bool            `json:",omitempty"`
+	RebindCommit        []byte          `json:",omitempty"`
 	Schema              int
 	Installation        RootInstallation
 	Retired             []Captured
@@ -57,10 +65,32 @@ func (a *RootAuthority) read(host string) (record, error) {
 	var saved rootRecord
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&saved) != nil || dec.Decode(new(any)) != io.EOF || saved.Schema != 1 || saved.Installation.Host != host || saved.Installation.Incarnation != saved.State.Incarnation || saved.Installation.Stamp != saved.State.ActiveStamp || saved.Installation.Migration == 0 {
+	if dec.Decode(&saved) != nil || dec.Decode(new(any)) != io.EOF || saved.Schema != 1 || saved.Installation.Host != host || saved.Installation.Incarnation != saved.State.Incarnation || saved.Installation.Migration == 0 {
 		return record{}, ErrMalformedRecord
 	}
 	r := saved.State
+	if r.ActiveStamp != 0 {
+		if saved.Installation.Stamp != r.ActiveStamp {
+			return record{}, ErrMalformedRecord
+		}
+	} else {
+		// Older retired records cleared both stamps. Recover only the last
+		// exact root-retained tuple, never an agent supplied installation.
+		if len(saved.Retired) == 0 {
+			return record{}, ErrMalformedRecord
+		}
+		last := saved.Retired[len(saved.Retired)-1]
+		if last.Incarnation != r.Incarnation || last.Stamp == 0 || (saved.Installation.Stamp != 0 && saved.Installation.Stamp != last.Stamp) {
+			return record{}, ErrMalformedRecord
+		}
+		saved.Installation.Stamp = last.Stamp
+	}
+	r.migrationDenies = saved.MigrationDenies
+	for _, deny := range r.migrationDenies {
+		if deny.Incarnation == "" || deny.Stamp == 0 || deny.Session == 0 {
+			return record{}, ErrMalformedRecord
+		}
+	}
 	r.quarantined = saved.Quarantined
 	r.root = true
 	r.installation = saved.Installation
@@ -81,8 +111,11 @@ func (a *RootAuthority) write(r record) error {
 	if a == nil || a.store == nil || !r.root || r.validate(r.Host) != nil {
 		return ErrMalformedRecord
 	}
-	r.installation.Host, r.installation.Incarnation, r.installation.Stamp = r.Host, r.Incarnation, r.ActiveStamp
-	b, err := json.Marshal(rootRecord{Quarantined: r.quarantined, RebindCommit: r.rebindCommit, Schema: 1, Installation: r.installation, Retired: r.rootRetired, Barrier: r.barrier, PendingInventory: r.pendingInventory, PendingInstallation: r.pendingInstallation, State: r})
+	r.installation.Host, r.installation.Incarnation = r.Host, r.Incarnation
+	if r.ActiveStamp != 0 {
+		r.installation.Stamp = r.ActiveStamp
+	}
+	b, err := json.Marshal(rootRecord{MigrationDenies: r.migrationDenies, Quarantined: r.quarantined, RebindCommit: r.rebindCommit, Schema: 1, Installation: r.installation, Retired: r.rootRetired, Barrier: r.barrier, PendingInventory: r.pendingInventory, PendingInstallation: r.pendingInstallation, State: r})
 	if err != nil {
 		return err
 	}
@@ -106,9 +139,10 @@ func (g Guard) CommitRootInstallation(ctx context.Context, in RootInstallation, 
 	if commit == nil {
 		return ErrInvalidInput
 	}
-	return g.CommitRootInventory(ctx, in, nil, check, nil, func(RootInstallation) error { return commit() })
+	return g.CommitRootInventoryArtifacts(ctx, in, nil, check, nil, func(RootInstallation) error { return commit() }, nil)
 }
-func (g Guard) CommitRootInventory(ctx context.Context, in RootInstallation, intent []byte, check func(*hostclaim.Claim) error, validate func(RootInstallation) error, commit func(RootInstallation) error) error {
+
+func (g Guard) CommitRootInventoryArtifacts(ctx context.Context, in RootInstallation, intent []byte, check func(*hostclaim.Claim) error, validate func(RootInstallation) error, commit func(RootInstallation) error, artifacts func(RootInstallation) (InstallationArtifacts, error)) error {
 	if g.Root == nil || check == nil || commit == nil || in.Host == "" || in.Incarnation == "" || in.Stamp == 0 || in.Migration == 0 || in.Account == "" || in.App == "" || in.Record == "" || in.Box == "" || in.Enrollment == "" {
 		return ErrInvalidInput
 	}
@@ -147,6 +181,9 @@ func (g Guard) CommitRootInventory(ctx context.Context, in RootInstallation, int
 				return ErrRecordIncarnation
 			}
 		}
+		if migrationAdmissionDenied(r.migrationDenies, r.FenceJournal, want, c.Holder.Session) {
+			return ErrFenced
+		}
 		if r.ActiveFence != nil && r.ActiveFence.matchesSession(c, want) {
 			return ErrFenced
 		}
@@ -164,6 +201,14 @@ func (g Guard) CommitRootInventory(ctx context.Context, in RootInstallation, int
 		prior := r.installation
 		if prior.Incarnation == in.Incarnation && prior.Stamp == in.Stamp && in.Registration == (InstallationRegistration{}) {
 			in.Registration = prior.Registration
+		}
+		if artifacts != nil {
+			in.Artifacts, err = artifacts(prior)
+			if err != nil {
+				return err
+			}
+		} else if prior.Incarnation == in.Incarnation && in.Artifacts == (InstallationArtifacts{}) {
+			in.Artifacts = prior.Artifacts
 		}
 		if r.pendingInstallation != nil && (*r.pendingInstallation != in || !bytes.Equal(r.pendingInventory, intent)) {
 			return ErrFenced

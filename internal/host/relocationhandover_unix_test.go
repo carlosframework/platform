@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -141,7 +142,12 @@ func TestRelocationCompletedHandoverRoutesOnlyTheCompletedPrior(t *testing.T) {
 // recording every request it is posted.
 func handoverRoot(t *testing.T) (string, *[]coldHandoverRequest) {
 	t.Helper()
-	socket := filepath.Join(t.TempDir(), "c.sock")
+	dir, err := os.MkdirTemp(os.TempDir(), "handover-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "c.sock")
 	l, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)

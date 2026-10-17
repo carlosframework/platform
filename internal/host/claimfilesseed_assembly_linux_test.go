@@ -24,6 +24,7 @@ import (
 )
 
 func TestClaimServingAssemblyWithoutMoves(t *testing.T) {
+	fixtureWithoutRootMigrationCensus(t)
 	t.Setenv("CARLOS_HOST_CLAIM", "1")
 	t.Setenv("CARLOS_HOST_CLAIM_ORIGINS", "1")
 	t.Setenv("CARLOS_MOVES_PHASE1", "")
@@ -196,6 +197,7 @@ func TestClaimServingMissingSourcesRefusesBeforeSelection(t *testing.T) {
 }
 
 func TestClaimServingAssemblyFlagMatrix(t *testing.T) {
+	fixtureWithoutRootMigrationCensus(t)
 	for _, claims := range []string{"", "1"} {
 		for _, moves := range []string{"", "1"} {
 			for _, partial := range []bool{false, true} {

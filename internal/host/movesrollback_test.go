@@ -1203,12 +1203,16 @@ func TestJournalSweepWaitsForTheTargetPark(t *testing.T) {
 // Fix round 1, ruling 4: a crash at each durable step of the cleaning, then a
 // fresh worker, finishes it with nothing live left.
 func TestTargetCleaningReplays(t *testing.T) {
+	slots := make(chan struct{}, 4)
 	for _, point := range []string{
 		"before-rb-local-retire", "after-rb-local-retire", "after-" + rbStepInstallation,
 		"after-" + rbStepLocal + "-plan", "after-rename:" + p1Host + ".db-wal", "after-" + rbStepLocal,
 		"after-rb-row-pending", "after-rb-row-delete", "after-" + rbStepRowDeleted,
 	} {
 		t.Run(point, func(t *testing.T) {
+			t.Parallel()
+			slots <- struct{}{}
+			defer func() { <-slots }()
 			h := newRollbackHarness(t)
 			if err := os.WriteFile(provision.DefaultDBPath(h.tdir, p1Host)+"-wal", []byte("a wal"), 0o600); err != nil {
 				t.Fatal(err)

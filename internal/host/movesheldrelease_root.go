@@ -60,10 +60,11 @@ type movesHeldReleaseRoot struct {
 	// Pub, Ratchet and Proof are §4.1's and D3's evidence, as for root's
 	// adoption pass: the release key, root's pointer digest ratchet and a
 	// fresh proof gate per request.
-	Pub     ed25519.PublicKey
-	Ratchet func() *release.DigestRatchet
-	Proof   func() *release.ProofGate
-	OptDir  string
+	Pub            ed25519.PublicKey
+	Ratchet        func() *release.DigestRatchet
+	Proof          func() *release.ProofGate
+	OptDir         string
+	generationPins release.PinSource
 	// DataDir is the box's data directory: the render journals and the
 	// held-stage lock.
 	DataDir    string
@@ -200,7 +201,7 @@ func (h *movesHeldReleaseRoot) Serve(ctx context.Context, peer StopPeer, q heldR
 		return heldReleaseResponse{}, staleHeldStage("it names region %q and this box is in %q", q.Region, actor.Region)
 	}
 	var out heldReleaseResponse
-	err = withClaimRootRelease(ctx, true, h.OpenRelease, func() error {
+	err = withRootReleaseStore(ctx, h.OpenRelease, func() error {
 		var err error
 		if q.Action == heldReleaseStage {
 			out, err = h.stageRelease(ctx, actor, q)
@@ -342,7 +343,10 @@ func (h *movesHeldReleaseRoot) stageRelease(ctx context.Context, actor hostbox.A
 	}
 	stage := h.stage
 	if stage == nil {
-		stage = release.StageHeldVerified
+		pins := h.heldGenerationPins(ctx, q.Version)
+		stage = func(ctx context.Context, s release.Store, pub ed25519.PublicKey, ratchet *release.DigestRatchet, opt string, rt registry.Route, version string, proof *release.ProofGate) (*release.Manifest, error) {
+			return release.StageHeldVerifiedWithPins(ctx, s, pub, ratchet, opt, rt, version, proof, pins)
+		}
 	}
 	if err := withHeldStageLock(h.DataDir, q.Host, func() error {
 		_, err := stage(ctx, h.Store, h.Pub, h.Ratchet(), h.OptDir, heldReleaseRoute(q), q.Version, h.Proof())
@@ -503,7 +507,10 @@ func (h *movesHeldReleaseRoot) publishRelease(ctx context.Context, actor hostbox
 	}
 	materialize := h.materialize
 	if materialize == nil {
-		materialize = release.MaterializeHeldUnder
+		pins := h.heldGenerationPins(ctx, q.Version)
+		materialize = func(ctx context.Context, s release.Store, pub ed25519.PublicKey, ratchet *release.DigestRatchet, opt string, rt registry.Route, version string, proof *release.ProofGate, work hostwrite.Work, guard func(func() error) error) (*release.Manifest, error) {
+			return release.MaterializeHeldUnderWithPins(ctx, s, pub, ratchet, opt, rt, version, proof, work, guard, pins)
+		}
 	}
 	lock := func(publish func() error) error { return withHeldStageLock(h.DataDir, q.Host, publish) }
 	if _, err := materialize(ctx, h.Store, h.Pub, h.Ratchet(), h.OptDir, heldReleaseRoute(q), q.Version, h.Proof(), checked, lock); err != nil {
@@ -511,6 +518,21 @@ func (h *movesHeldReleaseRoot) publishRelease(ctx context.Context, actor hostbox
 	}
 	log.Printf("moves: %q: held release %q published for %q at %q %q", q.Host, q.Version, q.MoveID, q.Kind, q.Phase)
 	return heldReleaseResponse{Schema: heldReleaseSchema, RequestID: q.RequestID, Outcome: heldReleaseOutcomePublished}, nil
+}
+
+// Serve holds release exclusion until publication returns. Capture before the
+// leaf held-stage lock: retirement may acquire root-host and legacy-host locks.
+// Keep a failed read restrictive only for writes, so an unchanged artifact can
+// still be used and a wholly absent version tree can still be staged.
+func (h *movesHeldReleaseRoot) heldGenerationPins(ctx context.Context, version string) release.PinSource {
+	if h.generationPins == nil {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(h.OptDir, "versions", version)); errors.Is(err, os.ErrNotExist) {
+		return h.generationPins
+	}
+	pins, err := h.generationPins.StagedPins(ctx, h.OptDir)
+	return release.PinSourceFunc(func(context.Context, string) (release.StagedPaths, error) { return pins, err })
 }
 
 type heldReleaseCheckedWork struct {

@@ -166,7 +166,11 @@ func (k linuxClaimLaunchKernel) Observe(s instancectl.ClaimUnitStarted) (ClaimLa
 	if group.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return ClaimLaunchObserved{}, hostbox.ErrChanged
 	}
-	observed := ClaimLaunchObserved{ProcessStart: start, Group: hostbox.LaunchFile{Device: uint64(group.Dev), Inode: group.Ino}}
+	var launcher unix.Stat_t
+	if err := unix.Stat(filepath.Join(k.ProcRoot, strconv.Itoa(s.MainPID), "exe"), &launcher); err != nil {
+		return ClaimLaunchObserved{}, err
+	}
+	observed := ClaimLaunchObserved{Launcher: hostbox.LaunchFile{Device: uint64(launcher.Dev), Inode: launcher.Ino}, ProcessStart: start, Group: hostbox.LaunchFile{Device: uint64(group.Dev), Inode: group.Ino}}
 	if err := k.member(s.MainPID, s.ControlGroup); err != nil {
 		return observed, err
 	}

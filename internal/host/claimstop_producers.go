@@ -25,6 +25,7 @@ type ClaimProducers struct {
 	target       hostguard.FenceTarget
 	processStart string
 	fence        string
+	drained      bool
 	// writersStopped closes admission to every producer but the retained
 	// ones (StopWriters); the full drain still cancels those.
 	writersStopped bool
@@ -74,11 +75,11 @@ func (p *ClaimProducers) DrainClaim(ctx context.Context, r StopRequest, fence st
 		return DrainAcknowledgement{}, ErrClaimStopUnavailable
 	}
 	p.mu.Lock()
-	if p.target.Host != r.Host || p.target.Incarnation != r.Incarnation || p.target.Stamp != r.InstallationStamp || p.target.Session != r.WriterSession || p.target.Box != r.Box || p.target.Enrollment != r.Enrollment || p.target.BootID != r.BootID || p.target.ControllerID != r.ControllerID || (p.fence != "" && p.fence != fence) {
+	if p.target.Host != r.Host || p.target.Incarnation != r.Incarnation || p.target.Stamp != r.InstallationStamp || p.target.Session != r.WriterSession || p.target.Box != r.Box || p.target.Enrollment != r.Enrollment || p.target.BootID != r.BootID || p.target.ControllerID != r.ControllerID || (p.fence != "" && p.fence != fence && !p.drained) {
 		p.mu.Unlock()
 		return DrainAcknowledgement{}, ErrClaimStopIdentity
 	}
-	p.fence = fence
+	p.fence, p.drained = fence, false
 	if p.closeWriters != nil {
 		if err := p.closeWriters(ctx, p.target); err != nil {
 			p.mu.Unlock()
@@ -110,6 +111,7 @@ func (p *ClaimProducers) DrainClaim(ctx context.Context, r StopRequest, fence st
 	for id := range p.workers {
 		ids = append(ids, id)
 	}
+	p.drained = true
 	return DrainClaimAcknowledgement(fence, r.ControllerID, p.processStart, ids, p.completed), nil
 }
 

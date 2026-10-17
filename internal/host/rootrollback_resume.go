@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostwrite"
@@ -47,7 +46,7 @@ func recoverRootRestarts(ctx context.Context, sys unitSystem, optDir string, get
 			failures = append(failures, errors.Join(err, os.ErrPermission))
 			continue
 		}
-		if a.Settled {
+		if a.Settled && a.History == nil {
 			if err := removeRollbackCapabilities(s, a.Host); err != nil {
 				failures = append(failures, err)
 			}
@@ -69,6 +68,9 @@ func resumeRootRestart(ctx context.Context, sys unitSystem, optDir string, geten
 	current, err := readRollbackAttempt(s, expected.Host)
 	if err != nil || current.ID != expected.ID {
 		return errors.Join(err, os.ErrPermission)
+	}
+	if current.History != nil {
+		return resumeHistoryRestart(ctx, sys, optDir, getenv, checks, writes, s, current)
 	}
 	if current.Settled {
 		return nil
@@ -100,7 +102,7 @@ func resumeRootRestart(ctx context.Context, sys unitSystem, optDir string, geten
 		if p.ActiveState == "inactive" {
 			return errUnitStopped
 		}
-		live, err := filepath.EvalSymlinks(release.LiveLink(optDir, a.Host))
+		live, err := checks.live(optDir, a.Host)
 		old := release.VersionPath(optDir, b.Route.Account, b.Version, b.Route.App)
 		if err != nil || (live != a.Target && live != old) {
 			return os.ErrPermission

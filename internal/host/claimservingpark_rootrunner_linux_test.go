@@ -271,6 +271,10 @@ func servingRunnerSystemctl(t *testing.T, args ...string) string {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
 	if err != nil {
+		if len(args) > 1 && args[0] == "start" {
+			journal, _ := exec.CommandContext(ctx, "journalctl", "-u", args[1], "--no-pager", "-n", "60").CombinedOutput()
+			t.Log(string(journal))
+		}
 		t.Fatalf("systemctl %v: %v\n%s", args, err, out)
 	}
 	return string(out)
@@ -294,7 +298,7 @@ func TestRootServingParkInstalledUnit(t *testing.T) {
 	data := filepath.Join(root, "data")
 	opt := filepath.Join(root, "opt")
 	// Create only absent deployment directories and remove only those on exit.
-	for _, path := range []string{data, opt, "/run/carlos-control", "/run/carlos", "/var/lib/carlos-claims"} {
+	for _, path := range []string{data, opt, "/run/carlos-control", "/run/carlos", "/var/lib/carlos-claims", "/var/lib/carlos-release", rootReleasePrivate} {
 		if err := os.Mkdir(path, 0700); err == nil {
 			if path == data || path == opt {
 				continue
@@ -712,7 +716,7 @@ func servingRunnerPrepareReboot(t *testing.T, fs *servingParkFS, r servingParkRe
 	if err := prepare(); err != nil {
 		t.Fatal("durable reboot preparation", err)
 	}
-	name := servingRebootPreparationName(a.ID, observe.Topology.BootID)
+	name := servingNamespacePreparationName(a.ID, observe.Topology)
 	before, err := fs.state.Read(name)
 	if err != nil {
 		t.Fatal(err)

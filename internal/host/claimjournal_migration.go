@@ -56,16 +56,24 @@ func RunSystemJournalMigrate(args []string) {
 		provider = ProductionClaimOwnerProvider{}
 	}
 	r := ClaimRuntimeResources{Mode: "instance-control", Registry: reg, DataDir: dataDir(), OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system"}
-	if err = migrateClaimJournals(ctx, claimStore(ctx), r, provider); err != nil {
+	if err = migrateClaimJournalsWith(ctx, claimStore(ctx), r, provider, true); err != nil {
 		log.Fatal(err)
 	}
 }
 
-// migrateClaimJournals opens only what the import needs: the verified actor,
-// root's journal and the retirement directory for the legacy stop proofs.
-func migrateClaimJournals(ctx context.Context, store release.Store, r ClaimRuntimeResources, provider ClaimOwnerProvider) (resultErr error) {
+func migrateClaimJournalsWith(ctx context.Context, store release.Store, r ClaimRuntimeResources, provider ClaimOwnerProvider, census bool) (resultErr error) {
 	if store == nil || provider == nil || r.Mode != "instance-control" || !filepath.IsAbs(r.DataDir) {
 		return hostwrite.ErrUnavailable
+	}
+	if census {
+		if err := claimActivationPreflight(r.Registry); err != nil {
+			return err
+		}
+	}
+	if census {
+		if err := claimActivationVerified(ctx, store, r); err != nil {
+			return err
+		}
 	}
 	owners, err := provider.OpenClaimOwners(ctx, store, r)
 	if err != nil {
@@ -90,6 +98,9 @@ func migrateClaimJournals(ctx context.Context, store release.Store, r ClaimRunti
 	journals, err := hostbox.NewJournalService(launches)
 	if err != nil {
 		return err
+	}
+	if census {
+		return migrateRootClaimAuthority(ctx, store, r, owners, actor, journals, launches)
 	}
 	return journals.MigrateLegacy(ctx, filepath.Join(r.DataDir, ".hostclaims"), actor.Box, actor.Enrollment, quiesceLegacyClaimJournals, legacyJournalProof(store, owners.RetirementAuthority.Directory), recoverLegacyClaimEdgeMask)
 }

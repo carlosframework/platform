@@ -148,7 +148,7 @@ func TestPlan14AdoptPublishNoLockInversion(t *testing.T) {
 				return nil, err
 			}
 			adopt := func() error {
-				return withClaimRootRelease(ctx, true, f.root.OpenRelease, func() error {
+				return withRootReleaseStore(ctx, f.root.OpenRelease, func() error {
 					captured, err := g.Capture(f.claim.Host)
 					if err != nil {
 						return err

@@ -137,3 +137,36 @@ func TestTypedParkerRetryAfterRenameFsyncFailureSyncsBothParents(t *testing.T) {
 		t.Fatalf("sync calls=%d, want initial and replay", calls)
 	}
 }
+
+func TestTypedParkerKeepsRecordedNestedMount(t *testing.T) {
+	p := TypedParker{CapturePersistent: true, Roots: map[string]string{"data": "/data"}, ParkedRoots: map[string]string{"data": "/data"}}
+	for _, tc := range []struct{ name, mount, artifact, want string }{
+		{"bind mount", "/data/instances", "instances/shop.example", "/data/instances"},
+		{"root mount", "/data", "instances/shop.example", "/data"},
+		{"ancestor mount", "/", "instances/shop.example", "/data"},
+		{"absent legacy mount", "", "instances/shop.example", "/data"},
+		{"mount itself", "/data/instances", "instances", ""},
+		{"foreign mount", "/elsewhere", "instances/shop.example", ""},
+		{"prefix collision", "/data/instance", "instances/shop.example", ""},
+		{"unclean mount", "/data/../data/instances", "instances/shop.example", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := Artifact{Root: "data", Name: tc.artifact}
+			a.Identity.MountPoint = tc.mount
+			got, err := p.ParkedArtifactRoot(a)
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("root=%q error=%v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestTypedParkerLegacyDestinationUnchanged(t *testing.T) {
+	p := TypedParker{Roots: map[string]string{"data": "/data"}, ParkedRoots: map[string]string{"data": "/data"}}
+	a := Artifact{Root: "data", Name: "instances/shop.example"}
+	a.Identity.MountPoint = "/data/instances"
+	root, err := p.ParkedArtifactRoot(a)
+	if err != nil || root != "/data" {
+		t.Fatalf("legacy destination=%q error=%v", root, err)
+	}
+}

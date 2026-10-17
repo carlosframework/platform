@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -56,14 +57,30 @@ func (l RoleLaunch) startIsolated(ctx context.Context, role string, attempt host
 		}
 	}()
 	reservation := hostbox.LaunchReservation{ID: attempt.ID + ":" + role, Role: role, InvocationID: attempt.InvocationID, Inputs: attempt.LaunchInputs, Target: l.Target, Group: hostbox.LaunchGroup{RelativePath: instancectl.ClaimUnitControlGroup(host)}}
+	if l.Unit != nil {
+		if !instancectl.ValidBoundClaimUnit(l.Unit.Unit) {
+			return fail(hostbox.ErrRoleLaunchShape)
+		}
+		reservation.Group.RelativePath = instancectl.BoundClaimUnitControlGroup(host, l.Unit.Unit)
+	}
 	err := l.Work.With(ctx, l.Identity, func() error {
 		cmd = build()
 		if cmd == nil {
 			return hostwrite.ErrUnavailable
 		}
-		argv, socket, err := isolatedArgv(cmd, host, l.LaunchDir, l.RunDir)
-		if err != nil {
-			return err
+		var argv []string
+		var socket string
+		var err error
+		if l.Unit != nil {
+			if l.Spec == nil || len(cmd.Args) == 0 || !slices.Equal(cmd.Args[1:], l.Unit.Args) || !slices.Equal(cmd.Env, l.Unit.Env) || !slices.Equal(l.Spec.Args, l.Unit.Args) || !slices.Equal(l.Spec.Env, l.Unit.Env) {
+				return hostbox.ErrRoleLaunchShape
+			}
+			argv = append([]string{filepath.Join(instancectl.LiveDir, host)}, l.Unit.Args...)
+		} else {
+			argv, socket, err = isolatedArgv(cmd, host, l.LaunchDir, l.RunDir)
+			if err != nil {
+				return err
+			}
 		}
 		if l.Initialize != nil {
 			if err = l.Initialize(ctx); err != nil {
@@ -90,8 +107,10 @@ func (l RoleLaunch) startIsolated(ctx context.Context, role string, attempt host
 		if err = os.MkdirAll(l.RunDir, 0o750|os.ModeSetgid); err != nil {
 			return err
 		}
-		if err = os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if socket != "" {
+			if err = os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 		raw, err := json.MarshalIndent(instancectl.Launch{Schema: instancectl.LaunchSchema, Host: host, Argv: argv, Env: append([]string(nil), cmd.Env...)}, "", "  ")
 		if err != nil {

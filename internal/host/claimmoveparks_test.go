@@ -153,7 +153,7 @@ func TestMoveParksBuildWithFailedWakeUsesRegionalEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(base, "inventory.db"))
+	inventory, err := openLegacyInventory(t, filepath.Join(base, "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

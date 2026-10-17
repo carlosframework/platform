@@ -21,6 +21,7 @@ import (
 )
 
 type LinuxStopKernel struct {
+	rootAuthority        bool
 	Journal              hostbox.StopKernelJournalReader
 	ManagedRoots         map[string]string
 	CgroupRoot, ProcRoot string
@@ -78,6 +79,15 @@ func (k LinuxStopKernel) VerifyStopped(ctx context.Context, t hostguard.FenceTar
 	}
 	if _, err := scanStopCgroups(ctx, k.CgroupRoot, j.Cgroups); err != nil {
 		return StopKernelEvidence{}, err
+	}
+	if raw, ok := k.Journal.(stopLaunchHosts); ok && k.rootAuthority {
+		records, err := raw.HostLaunches(ctx, t.Host)
+		if err != nil {
+			return StopKernelEvidence{}, err
+		}
+		if stopNeverIntended(records, t) {
+			groups = append(groups, "unlaunched:"+digestStop(t))
+		}
 	}
 	units := []string{}
 	return StopKernelEvidence{ObservedBootID: t.BootID, InventorySHA256: digestStop(inv), LocalJournalSHA256: digestStop(j), CgroupIdentities: groups, UnitInvocationIDs: units}, nil
@@ -271,8 +281,12 @@ func scanStopDescriptors(ctx context.Context, proc string, files []hostbox.StopF
 	return nil
 }
 
-func newProductionStopKernel(j hostbox.StopKernelJournalReader, roots map[string]string) StopKernelVerifier {
-	return LinuxStopKernel{Journal: j, ManagedRoots: roots, CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc", AgentCgroup: agentUnitCgroup}
+func newProductionStopKernel(j hostbox.StopKernelJournalReader, roots map[string]string, rootAuthority ...bool) StopKernelVerifier {
+	agent := agentUnitCgroup
+	if len(rootAuthority) == 1 && rootAuthority[0] {
+		agent = rootStopAgentCgroup
+	}
+	return LinuxStopKernel{rootAuthority: len(rootAuthority) == 1 && rootAuthority[0], Journal: j, ManagedRoots: roots, CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc", AgentCgroup: agent}
 }
 
 func (k LinuxStopKernel) RecoverStopped(ctx context.Context, t hostguard.FenceTarget, in StopInventory) (StopKernelEvidence, DrainAcknowledgement, error) {
@@ -419,7 +433,11 @@ func (k LinuxStopKernel) recoverAfterReboot(ctx context.Context, t hostguard.Fen
 	if err != nil {
 		return refuse(err)
 	}
-	if err := scanStopDescriptors(ctx, k.ProcRoot, j.Files, paths); err != nil {
+	files, err := k.rebootStopFiles(ctx, in, j.Files)
+	if err != nil {
+		return refuse(err)
+	}
+	if err := scanStopDescriptors(ctx, k.ProcRoot, files, paths); err != nil {
 		return refuse(err)
 	}
 	if err := journal.SettleRecovered(ctx, t); err != nil {

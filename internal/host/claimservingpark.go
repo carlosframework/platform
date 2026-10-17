@@ -33,26 +33,36 @@ func servingGenerationParkDisposition(ctx context.Context, journal *hostbox.Laun
 		if t.Host != prior.Host || t.Box != prior.Box || t.Region != prior.Region || t.Incarnation != prior.Incarnation || t.Stamp != prior.Stamp || t.Session != prior.Session || t.Op != "" || t.Phase != "" || t.ObligationID != "" || verifyRetirementReceipt(ctx, receipt) != nil {
 			return servingParkRefuse, ErrClaimStopReceipt
 		}
-		// Artifact-free retirement never replaces or refreshes an existing park.
-		if !databasePresent {
-			continue
-		}
+	}
+	if databasePresent {
+		t := receipts[0].Target
 		records, err := journal.RootSessionLaunches(ctx, prior.Host, prior.Incarnation, prior.Stamp, prior.Session, prior.Box, t.Enrollment)
 		if err != nil {
 			return servingParkRefuse, err
 		}
-		if len(records) != 1 || !hostbox.SameLaunchOwner(records[0].Target, t) {
+		if len(records) != 1 {
+			return servingParkRefuse, hostbox.ErrChanged
+		}
+		record := records[0]
+		matched := false
+		for _, receipt := range receipts {
+			matched = matched || hostbox.SameLaunchOwner(record.Target, receipt.Target)
+		}
+		if !matched {
 			return servingParkRefuse, hostbox.ErrChanged
 		}
 		seen := make(map[string]bool)
-		for _, reservation := range records[0].Reservations {
+		for _, reservation := range record.Reservations {
 			if reservation.Role != "main" {
 				continue
 			}
-			if reservation.ID == "" || seen[reservation.ID] || !hostbox.SameLaunchOwner(reservation.Target, t) {
+			if reservation.ID == "" || seen[reservation.ID] || !hostbox.SameLaunchOwner(reservation.Target, record.Target) {
 				return servingParkRefuse, hostbox.ErrChanged
 			}
 			seen[reservation.ID] = true
+			if reservation.NeverIntended && record.WritersClosed && reservation.State == hostbox.UnitSettled && reservation.PID == 0 && reservation.ProcessStart == "" && reservation.Group.InvocationID == "" && reservation.Group.Device == 0 && reservation.Group.Inode == 0 {
+				continue
+			}
 			if !hostbox.IsUnitReservation(reservation) || reservation.State != hostbox.UnitSettled || reservation.PID <= 0 || reservation.ProcessStart == "" || reservation.Group.InvocationID == "" || reservation.Group.Device == 0 || reservation.Group.Inode == 0 || reservation.Executable.Device == 0 || reservation.Executable.Inode == 0 {
 				return servingParkRefuse, hostbox.ErrChanged
 			}

@@ -43,10 +43,17 @@ func OpenRootFenceStore(ctx context.Context, bucket string) (release.Store, erro
 	if err != nil {
 		return nil, err
 	}
-	if st.Mode().Perm() != 0400 {
+	if st.Mode().Perm() != 0400 && st.Mode().Perm() != 0600 {
 		return nil, os.ErrPermission
 	}
-	c, err := decodeFenceCredentials(f, bucket)
+	var reader io.Reader = f
+	if st.Mode().Perm() == 0600 {
+		reader, err = activationCredentialReader(f)
+		if err != nil {
+			return nil, err
+		}
+	}
+	c, err := decodeFenceCredentials(reader, bucket)
 	if err != nil {
 		return nil, err
 	}

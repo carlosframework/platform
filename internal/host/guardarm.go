@@ -129,6 +129,24 @@ func RunSystemGuardArm(args []string) {
 			log.Fatal(err)
 		}
 	}
+	// A migrated box retains its recovery checker until the root floor and
+	// selector are durable. No-census arming keeps its original ordering.
+	if id, required, e := rootMovesFloorIdentity(); e != nil {
+		log.Fatal(e)
+	} else if required {
+		projection, e := readRootFloorProjection(release.OptDir())
+		if e != nil || projection.Identity != id {
+			log.Fatal(errRootFloorHistory)
+		}
+		signed, e := release.VerifySystemIdentity(d.PublicKey, identity)
+		if e != nil {
+			log.Fatal(e)
+		}
+		image := rootFloorBinary{Version: signed.Current.ReleaseTag, Protocol: signed.Current.MovesProtocol, Digest: hash}
+		if !image.supports(projection.Floor) {
+			log.Fatal(errRootFloorHistory)
+		}
+	}
 	// The checker is outside system/router and outside every restore set.
 	if err = copyFileDurable("/proc/self/exe", filepath.Join(d.Dir, "carlos"), 0755); err != nil {
 		log.Fatal(err)

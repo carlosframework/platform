@@ -214,6 +214,25 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 			// An intended path is an intent PrepareState persisted before its
 			// mkdir and never finalized. It carries no captured identity, so it
 			// is handled only by retireIntended below, never as an artifact.
+			if entry.Kind == "timer" && (entry.Materialization == "intended" || entry.TimerRetired) {
+				if entry.Device != 0 || entry.Inode != 0 || entry.Type != 0 || entry.ManagedRoot != "registry" || entry.RowIdentity == "" {
+					return ErrTypedInventory
+				}
+				present := false
+				for _, timer := range j.Before.Timers {
+					if entry.RelativePath != timer.Host+"/"+timer.Name {
+						continue
+					}
+					if entry.TimerRetired || timer.Registration != entry.RowIdentity || timer.ClaimRowID != entry.RowIdentity || timer.ClaimOwner != entry.Ownership {
+						return ErrTypedInventory
+					}
+					present = true
+				}
+				if !present {
+					inventory.Artifacts = append(inventory.Artifacts, Artifact{Kind: ArtifactTimer, Root: entry.ManagedRoot, Name: entry.RelativePath, Owner: entry.Ownership, RowID: entry.RowIdentity + "~" + entry.RowIdentity, AllowAbsent: true})
+				}
+				continue
+			}
 			if entry.Materialization == "intended" {
 				if entry.Kind != "path" || entry.Device != 0 || entry.Inode != 0 || !managedName(entry.RelativePath) || h.Roots[entry.ManagedRoot] == "" {
 					return ErrTypedInventory
@@ -227,7 +246,7 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 			if entry.Kind == "timer" {
 				continue
 			}
-			inventory.Artifacts = append(inventory.Artifacts, Artifact{Kind: ArtifactKind(entry.Kind), Root: entry.ManagedRoot, Name: entry.RelativePath, Owner: entry.Ownership, RowID: entry.RowIdentity, Dev: entry.Device, Ino: entry.Inode, Type: entry.Type})
+			inventory.Artifacts = append(inventory.Artifacts, Artifact{Kind: ArtifactKind(entry.Kind), Root: entry.ManagedRoot, Name: entry.RelativePath, Owner: entry.Ownership, RowID: entry.RowIdentity, Identity: entry.Identity, Dev: entry.Device, Ino: entry.Inode, Type: entry.Type})
 		}
 		for _, timer := range j.Before.Timers {
 			inventory.Artifacts = append(inventory.Artifacts, Artifact{Kind: ArtifactTimer, Root: "registry", Name: timer.Host + "/" + timer.Name, Owner: timer.ClaimOwner, RowID: timer.ClaimRowID + "~" + timer.Registration})
@@ -246,7 +265,7 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 		if err = h.retireIntended(ctx, j, intended); err != nil {
 			return err
 		}
-		retire := TypedRetirement{JournalDir: filepath.Join(h.JournalDir, "retired"), Authority: InstallationCleanup{Guard: h.Guard, Verify: h.VerifyReceipt}, Filesystem: TypedParker{Roots: h.Roots, ParkedRoots: h.Roots, Incarnation: prior.Incarnation, Host: prior.Host, Retirement: intent.ID}, Rows: RegistryRows{Registry: h.Registry, Inventory: inventory}, Ack: func(context.Context, RetirementJournal) error { return nil }}
+		retire := TypedRetirement{JournalDir: filepath.Join(h.JournalDir, "retired"), Authority: InstallationCleanup{Guard: h.Guard, Verify: h.VerifyReceipt}, Filesystem: TypedParker{CapturePersistent: h.Guard.Root != nil, Roots: h.Roots, ParkedRoots: h.Roots, Incarnation: prior.Incarnation, Host: prior.Host, Retirement: intent.ID}, Rows: RegistryRows{Registry: h.Registry, Inventory: inventory}, Ack: func(context.Context, RetirementJournal) error { return nil }}
 		if err = retire.Run(ctx, prior, intent); err != nil {
 			return err
 		}
@@ -375,7 +394,7 @@ func (h ColdHandover) retireIntended(ctx context.Context, j coldJournal, intende
 	}
 	id := j.ID + "-intended"
 	dir := filepath.Join(h.JournalDir, "retired")
-	parker := TypedParker{Roots: h.Roots, ParkedRoots: h.Roots, Incarnation: j.Prior.Incarnation, Host: j.Prior.Host, Retirement: id}
+	parker := TypedParker{CapturePersistent: h.Guard.Root != nil, Roots: h.Roots, ParkedRoots: h.Roots, Incarnation: j.Prior.Incarnation, Host: j.Prior.Host, Retirement: id}
 	want := RetirementInventory{Host: j.Prior.Host, Captured: hostguard.Captured{Incarnation: j.Prior.Incarnation, Stamp: j.Prior.Stamp}, Ownership: j.Before.Route.ClaimOwner}
 	body, err := readTrustedJournal(filepath.Join(dir, id+".json"))
 	resumed := err == nil

@@ -26,7 +26,7 @@ import (
 // The pass prints the unreadable-book line on root's pass only. The agent's
 // opener logs it here once per distinct error, since the fast loop runs a
 // pass every few seconds with options built once.
-func updatesPassOption(dd string, root bool) release.PassOption {
+func updatesPassOption(dd string, root bool, providers ...release.RootUpdateOpener) release.PassOption {
 	var (
 		mu      sync.Mutex
 		lastErr string
@@ -50,5 +50,13 @@ func updatesPassOption(dd string, root bool) release.PassOption {
 			return book.Blocks(acct, app, build, host, served) || book.HeldDown(acct, app, build, host)
 		}, nil
 	}
-	return release.WithUpdateSettings(open, rollout.Managed, root)
+	legacy := release.WithUpdateSettings(open, rollout.Managed, root)
+	if !root {
+		return legacy
+	}
+	provider := productionRootUpdates(dd)
+	if len(providers) == 1 {
+		provider = providers[0]
+	}
+	return release.CombinePassOptions(legacy, release.WithRootUpdateInputs(provider))
 }

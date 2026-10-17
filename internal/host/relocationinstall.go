@@ -490,6 +490,9 @@ func (a ClaimAssembly) relocationInstall(cfg RelocationAssemblyConfig) func(cont
 	}
 	if materialize == nil {
 		materialize = func(ctx context.Context, s release.Store, optDir string, rt registry.Route, version string, proof *release.ProofGate, work hostwrite.Work, guard func(func() error) error) (*release.Manifest, error) {
+			if hostwrite.Enabled(os.Getenv) {
+				return nil, errHeldReleaseUnavailable
+			}
 			return release.MaterializeHeldUnder(ctx, s, cfg.ReleasePub, cfg.Ratchet, optDir, rt, version, proof, work, guard)
 		}
 	}

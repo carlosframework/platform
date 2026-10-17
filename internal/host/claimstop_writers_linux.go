@@ -147,6 +147,34 @@ func verifyNoProcessAt(ctx context.Context, roots stopKernelRoots, launches stop
 	if launches == nil || t.Session != 0 || !filepath.IsAbs(roots.AgentCgroup) {
 		return StopKernelEvidence{}, ErrClaimStopUnavailable
 	}
+	return verifyNoLaunchAt(ctx, roots, launches, t, inv)
+}
+
+func (k LinuxStopKernel) VerifyUnjournaled(ctx context.Context, t hostguard.FenceTarget, inv StopInventory) (StopKernelEvidence, error) {
+	roots, err := k.realRoots()
+	if err != nil {
+		return StopKernelEvidence{}, err
+	}
+	launches, ok := k.Journal.(stopLaunchHosts)
+	if !ok || k.AgentCgroup == nil || t.Session == 0 || t.FenceID == "" {
+		return StopKernelEvidence{}, ErrClaimStopUnavailable
+	}
+	if roots.AgentCgroup, err = k.AgentCgroup(ctx); err != nil {
+		return StopKernelEvidence{}, err
+	}
+	boot, err := os.ReadFile(filepath.Join(roots.Proc, "sys/kernel/random/boot_id"))
+	if err != nil || strings.TrimSpace(string(boot)) == "" {
+		return StopKernelEvidence{}, errors.Join(ErrClaimStopIdentity, err)
+	}
+	evidence, err := verifyNoLaunchAt(ctx, roots, launches, t, inv)
+	evidence.ObservedBootID = strings.TrimSpace(string(boot))
+	if err == nil {
+		evidence.CgroupIdentities = append(evidence.CgroupIdentities, "unlaunched:"+digestStop(t))
+	}
+	return evidence, err
+}
+
+func verifyNoLaunchAt(ctx context.Context, roots stopKernelRoots, launches stopLaunchHosts, t hostguard.FenceTarget, inv StopInventory) (StopKernelEvidence, error) {
 	records, err := launches.HostLaunches(ctx, t.Host)
 	if err != nil {
 		return StopKernelEvidence{}, err
@@ -159,7 +187,11 @@ func verifyNoProcessAt(ctx context.Context, roots stopKernelRoots, launches stop
 			return StopKernelEvidence{}, ErrClaimStopInventory
 		}
 	}
-	groups, err := noProcessGroups(ctx, roots, t.Host, records...)
+	containments := records
+	if t.Session != 0 {
+		containments = append(append([]hostbox.LaunchInventory(nil), records...), hostbox.LaunchInventory{Target: t})
+	}
+	groups, err := noProcessGroups(ctx, roots, t.Host, containments...)
 	if err != nil {
 		return StopKernelEvidence{}, err
 	}
@@ -182,7 +214,7 @@ func verifyNoProcessAt(ctx context.Context, roots stopKernelRoots, launches stop
 	if err != nil || !reflect.DeepEqual(records, again) {
 		return StopKernelEvidence{}, errors.Join(ErrClaimStopInventory, err)
 	}
-	if again, err := noProcessGroups(ctx, roots, t.Host, records...); err != nil || !reflect.DeepEqual(again, groups) {
+	if again, err := noProcessGroups(ctx, roots, t.Host, containments...); err != nil || !reflect.DeepEqual(again, groups) {
 		return StopKernelEvidence{}, errors.Join(ErrClaimStopInventory, err)
 	}
 	journal := digestStop(records)
@@ -210,6 +242,10 @@ func rootInstallationCoverage(managed map[string]string, host string, inv StopIn
 			return nil, nil, ErrClaimStopInventory
 		}
 		entry.Device, entry.Inode, entry.Materialization = uint64(st.Dev), st.Ino, "materialized"
+		entry.Identity, err = hostbox.CaptureInventoryIdentity(managed["data"], rel)
+		if err != nil {
+			return nil, nil, err
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, err
 	}
@@ -260,8 +296,7 @@ func installationCoverage(managed map[string]string, inv StopInventory, dataOnly
 		if err != nil {
 			return nil, nil, err
 		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || !info.IsDir() || uint64(st.Dev) != e.Device || st.Ino != e.Inode {
+		if !info.IsDir() || hostbox.VerifyInventoryIdentity(root, e) != nil {
 			return nil, nil, fmt.Errorf("%w: %s is not the inventory's directory", ErrClaimStopInventory, path)
 		}
 		entries, err := os.ReadDir(path)
@@ -393,4 +428,77 @@ func noProcessGroups(ctx context.Context, roots stopKernelRoots, host string, re
 		out = append(out, observed)
 	}
 	return out, nil
+}
+
+func rootStopAgentCgroup(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "ControlGroup,Id,Slice,ActiveState", "carlos-edge.service").Output()
+	if err != nil {
+		return "", err
+	}
+	return rootStopAgentGroup(raw)
+}
+
+func rootStopAgentGroup(raw []byte) (string, error) {
+	fields := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			return "", ErrClaimStopUnavailable
+		}
+		if _, exists := fields[key]; exists {
+			return "", ErrClaimStopUnavailable
+		}
+		fields[key] = value
+	}
+	if fields["Id"] != "carlos-edge.service" {
+		return "", ErrClaimStopUnavailable
+	}
+	rel := strings.TrimPrefix(fields["ControlGroup"], "/")
+	if rel == "" {
+		if fields["ActiveState"] != "inactive" && fields["ActiveState"] != "failed" {
+			return "", ErrClaimStopUnavailable
+		}
+		slice := fields["Slice"]
+		if !strings.HasSuffix(slice, ".slice") || !filepath.IsLocal(slice) || filepath.Base(slice) != slice {
+			return "", ErrClaimStopUnavailable
+		}
+		if slice != "-.slice" {
+			parts := strings.Split(strings.TrimSuffix(slice, ".slice"), "-")
+			for i, part := range parts {
+				if part == "" {
+					return "", ErrClaimStopUnavailable
+				}
+				rel = filepath.Join(rel, strings.Join(parts[:i+1], "-")+".slice")
+			}
+		}
+		rel = filepath.Join(rel, fields["Id"])
+	}
+	if !filepath.IsLocal(rel) || filepath.Clean(rel) != rel {
+		return "", ErrClaimStopUnavailable
+	}
+	return filepath.Join("/sys/fs/cgroup", rel), nil
+}
+
+func stopNeverIntended(records []hostbox.LaunchInventory, t hostguard.FenceTarget) bool {
+	found := false
+	for _, in := range records {
+		if in.Target.Host != t.Host {
+			return false
+		}
+		if in.Target.Incarnation != t.Incarnation || in.Target.Stamp != t.Stamp {
+			continue
+		}
+		if !in.WritersClosed || len(in.Groups) != 1 {
+			return false
+		}
+		found = true
+		for _, r := range in.Reservations {
+			if !hostbox.IsUnitReservation(r) || r.State != hostbox.UnitSettled || !r.NeverIntended || r.PID != 0 || r.ProcessStart != "" || r.Group.Device != 0 || r.Group.Inode != 0 || r.Group.InvocationID != "" {
+				return false
+			}
+		}
+	}
+	return found
 }

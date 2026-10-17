@@ -37,6 +37,13 @@ var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
 type PassOption func(*passConfig)
 
 type passConfig struct {
+	openRootUpdates                RootUpdateOpener
+	rootUpdates                    *RootUpdateInputs
+	legacyRecovery                 func() (bool, error)
+	recovery                       func(context.Context, registry.Route) (bool, error)
+	rootHistory                    *RootHistoryPass
+	requireRootHistory             bool
+	historySelected                map[string]historySelection
 	runningVersion                 func(context.Context, registry.Route) (string, error)
 	propagateRestarts              bool
 	restartAttemptSettled          func(string) error
@@ -99,7 +106,8 @@ type passConfig struct {
 	// pins is WithPinSource's provider: staged copies that something beyond
 	// the registry rows, the live links and the generations file still
 	// refers to. nil adds nothing.
-	pins PinSource
+	pins           PinSource
+	generationPins PinSource
 
 	// stage is what ensureStagedChecked needs to judge a staged copy it is
 	// about to reuse (spec §4.2). PassFilter sets it once per pass.
@@ -444,14 +452,78 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	if cfg.propagateRestarts {
+	if cfg.propagateRestarts || cfg.requireRootHistory {
 		cfg.restartErrors = new([]error)
+	}
+	if cfg.openRootUpdates != nil {
+		var err error
+		cfg.rootUpdates, err = cfg.openRootUpdates(ctx, s, pub)
+		if err != nil {
+			return err
+		}
+		if cfg.rootUpdates != nil && cfg.rootUpdates.Close != nil {
+			defer cfg.rootUpdates.Close()
+		}
 	}
 	cfg.pub = pub
 	cfg.route = reg.Get
+	if cfg.recovery != nil {
+		routes, err := reg.List()
+		if err != nil {
+			return err
+		}
+		if cfg.rootUpdates != nil {
+			routes, err = cfg.rootUpdates.routes(ctx, routes)
+			if err != nil {
+				return err
+			}
+		}
+		handled := map[string]bool{}
+		var failures []error
+		remaining := false
+		for _, rt := range routes {
+			if extra != nil && !extra(rt) {
+				continue
+			}
+			done, err := cfg.recovery(ctx, rt)
+			handled[rt.Host] = done
+			if err != nil {
+				failures = append(failures, err)
+			}
+			if !done && (Adoptable(rt) || SidecarAdoptable(rt)) {
+				remaining = true
+			}
+		}
+		if !remaining && len(handled) > 0 {
+			return errors.Join(failures...)
+		}
+		for _, done := range handled {
+			if done {
+				prior := extra
+				extra = func(rt registry.Route) bool { return !handled[rt.Host] && (prior == nil || prior(rt)) }
+				break
+			}
+		}
+		cfg.recovery = nil
+		opts = append(opts, func(c *passConfig) { c.recovery = nil })
+		if cfg.legacyRecovery != nil {
+			legacy := len(routes) == 0
+			var err error
+			if !legacy {
+				legacy, err = cfg.legacyRecovery()
+			}
+			if err != nil {
+				return errors.Join(errors.Join(failures...), err)
+			}
+			if legacy {
+				opts = append(opts, func(c *passConfig) { c.requireRootHistory = false; c.rootHistory = nil })
+			}
+		}
+		return errors.Join(errors.Join(failures...), PassFilter(ctx, reg, s, pub, optDir, restart, extra, opts...))
+	}
 	// Settings spec §4.3: the failure book is read fresh for every pass, so a
 	// record the agent persisted since the last one counts now.
-	if cfg.settings && cfg.openFailed != nil {
+	if cfg.rootUpdates == nil && cfg.settings && cfg.openFailed != nil {
 		cfg.failed, cfg.failedErr = cfg.openFailed()
 		if cfg.failedErr != nil && cfg.resolve {
 			fmt.Printf("  failure book unreadable (%v): routes with update settings and managed routes install nothing this pass\n", cfg.failedErr)
@@ -464,13 +536,27 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	if err != nil {
 		return err
 	}
+	if cfg.rootUpdates != nil {
+		routes, err = cfg.rootUpdates.routes(ctx, routes)
+		if err != nil {
+			return err
+		}
+	}
 	adopts := func(rt registry.Route) bool {
 		return (Adoptable(rt) || SidecarAdoptable(rt)) && (extra == nil || extra(rt))
 	}
 	selected := make(map[string]hostwrite.Work, len(routes))
+	cfg.historySelected = make(map[string]historySelection)
 	for _, rt := range routes {
 		if !adopts(rt) {
 			continue
+		}
+		if cfg.requireRootHistory {
+			sel, err := cfg.rootHistory.selectRoute(ctx, rt)
+			if err != nil {
+				return err
+			}
+			cfg.historySelected[rt.Host] = sel
 		}
 		work, selectErr := cfg.hostWrites.Select(ctx, rt.Host, "release")
 		if selectErr != nil {
@@ -485,7 +571,8 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// release, so a healthy pass never pays for it, and it reads fresh then,
 	// so a host this pass has already repointed counts.
 	cfg.stage = stageCheck{
-		verified: map[string]string{},
+		beforeWrite: func(path string) error { return cfg.generationWriteCheck(ctx, optDir, path) },
+		verified:    map[string]string{},
 		refs: func() (StagedPaths, error) {
 			rows, err := reg.List()
 			if err != nil {
@@ -705,9 +792,20 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// it. now is stamped once so every observation and verdict this pass
 	// answers the same instant.
 	now := time.Now()
-	bake := LoadFirstSeen(FirstSeenPath(optDir))
-	if cfg.bakeDir != "" {
+	var bake *FirstSeen
+	if cfg.requireRootHistory {
+		bindings := make([]HistoryBinding, 0, len(cfg.historySelected))
+		for _, sel := range cfg.historySelected {
+			bindings = append(bindings, sel.binding)
+		}
+		bake, err = cfg.rootHistory.History.LoadBake(bindings, now)
+		if err != nil {
+			return err
+		}
+	} else if cfg.bakeDir != "" {
 		bake = LoadFirstSeenMigrating(FirstSeenPath(cfg.bakeDir), FirstSeenPath(optDir))
+	} else {
+		bake = LoadFirstSeen(FirstSeenPath(optDir))
 	}
 	// bake.migrated forces this pass's Save even if nothing new is observed
 	// below: otherwise a changed-gated Save could leave the new path absent
@@ -1189,7 +1287,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// settings: this route's build is the instance update settings' decision
 	// (settings spec §4.3). Rules 1-3 need no channel head, so a route with
 	// settings is not skipped when the pointer is unreadable (Astra I1 #9).
-	settings := cfg.settings && rt.Kind == "instance" && rt.Unit == ""
+	settings := cfg.settings && ((rt.Kind == "instance" && rt.Unit == "") || cfg.rootUpdates != nil)
 	if ptr == nil && !settings {
 		return
 	}
@@ -1236,7 +1334,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// This call never fails the pass: an absent or unreadable sibling is the
 	// safe leave-alone state, so a repeated failure here is only a log line.
 	if cur != "" && ptr != nil {
-		backfillManifestDigest(ctx, s, optDir, RouteAccount(rt), rt.App, cur, rt.Host, ptr.DigestOf(cur))
+		backfillManifestDigest(ctx, s, optDir, RouteAccount(rt), rt.App, cur, rt.Host, ptr.DigestOf(cur), cfg.stage)
 	}
 	// Instance update settings (settings spec §4): one decision per route.
 	// Everything below (bake for the decisions that take it, the proof gate,
@@ -1260,6 +1358,16 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	sel := ptr
 	if ptr == nil || ver != ptr.Version {
 		sel = &ChannelPointer{Channel: channel, Version: ver}
+	}
+	if cfg.requireRootHistory && sel == ptr && ptr != nil {
+		if err := cfg.recheckHistory(ctx, rt); err != nil {
+			cfg.historyError(err)
+			return
+		}
+		if err := cfg.rootHistory.History.RetireD1(cfg.historySelected[rt.Host].binding, ptr); err != nil {
+			cfg.historyError(err)
+			return
+		}
 	}
 	if cur == ver {
 		cfg.proof.clear(rt.Host) // live on its target: nothing left to wait for
@@ -1322,7 +1430,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// refusal too (final review H3). The agent cannot remove root's file;
 	// that failure is ignored and the next root pass clears it. D1 and D2
 	// records never depend on the policy.
-	if cfg.bakeDir != "" {
+	if cfg.bakeDir != "" && !cfg.requireRootHistory {
 		r, err := ReadRefusal(cfg.bakeDir, rt.Host)
 		if err == nil && r.Blocks(sel) && r.Kind == RefusalNotProven {
 			if required, _ := cfg.proof.Requires(rt.App); !required {
@@ -1354,6 +1462,19 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			}
 			cfg.proof.clear(rt.Host)
 			return
+		}
+	}
+	if cfg.requireRootHistory {
+		selHistory := cfg.historySelected[rt.Host]
+		refs, err := cfg.rootHistory.History.Refusals(selHistory.binding)
+		if err != nil {
+			cfg.historyError(err)
+			return
+		}
+		for _, ref := range refs {
+			if ref.Kind == RefusalNotUp && ref.Blocks(sel) {
+				return
+			}
 		}
 	}
 	// D3's cheap gate (proofgate.go, spec §4.5 check 1): before ensureStaged,
@@ -1408,19 +1529,35 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// D2 (programhistory.go): the staged bytes, not the manifest, decide.
 	// Skipped for non-Go binaries and when this pass has no bake dir.
 	newProg := FileProgram(VersionPath(optDir, RouteAccount(rt), ver, rt.App))
-	if cfg.bakeDir != "" && newProg != "" {
-		hist := ReadPrograms(cfg.bakeDir, rt.Host)
+	if (cfg.bakeDir != "" || cfg.requireRootHistory) && newProg != "" {
+		var hist []string
+		fresh := false
+		if cfg.requireRootHistory {
+			hist, err = cfg.rootHistory.History.Programs(cfg.historySelected[rt.Host].binding)
+			if err != nil {
+				cfg.historyError(err)
+				return
+			}
+			sel := cfg.historySelected[rt.Host]
+			fresh, err = cfg.rootHistory.History.FreshInstallation(sel.binding, sel.creation)
+			if err != nil {
+				cfg.historyError(err)
+				return
+			}
+		} else {
+			hist = ReadPrograms(cfg.bakeDir, rt.Host)
+		}
 		// The live binary is what the route is running, so its program belongs
 		// in the history whatever the file already says: a history of [A] on a
 		// route that is live on B (a change made before this check existed, or
 		// a record lost) must not refuse the next B build.
-		if cur != "" {
+		if cur != "" && !cfg.requireRootHistory {
 			if live := FileProgram(VersionPath(optDir, RouteAccount(rt), cur, rt.App)); live != "" && !slices.Contains(hist, live) {
 				_ = RecordProgram(cfg.bakeDir, rt.Host, live)
 				hist = append(slices.Clone(hist), live)
 			}
 		}
-		if len(hist) > 0 && !slices.Contains(hist, newProg) && m == nil {
+		if (len(hist) > 0 || cfg.requireRootHistory && !fresh) && !slices.Contains(hist, newProg) && m == nil {
 			// ensureStaged has the binary but could not obtain its manifest
 			// (no sibling, and the store did not answer), so whether the
 			// release carries --program-change is unknown. Unknown is not a
@@ -1432,15 +1569,20 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 				rt.Host, ver, newProg)
 			return
 		}
-		if len(hist) > 0 && !slices.Contains(hist, newProg) && !m.ProgramChange {
-			fmt.Printf("  %s: %s is %s, but this route has only run %s — not pointed live (ship a new version with carlos ship --program-change and promote it, if the change is intended)\n",
+		programChange := m != nil && m.ProgramChange
+		if cfg.requireRootHistory {
+			programChange = programChange && ptr.DigestOf(ver) != ""
+		}
+		if (len(hist) > 0 || cfg.requireRootHistory && !fresh) && !slices.Contains(hist, newProg) && !programChange {
+			fmt.Printf("  %s: %s is %s, but this route has only run %s. not pointed live (ship a new version with carlos ship --program-change and promote it, if the change is intended)\n",
 				rt.Host, ver, newProg, strings.Join(hist, ", "))
 			sha := m.Artifacts[adoptPlatform].SHA256
 			// Nothing was restarted, so the box is still on its old build.
-			if err := WriteRefusal(cfg.bakeDir, Refusal{Host: rt.Host, App: rt.App, Version: ver, SHA256: sha,
+			if err := cfg.recordRefusal(ctx, rt, Refusal{Host: rt.Host, App: rt.App, Version: ver, SHA256: sha,
 				Platform: adoptPlatform, PointerPromotedAt: sel.PromotedAt, RefusedAt: now.UTC(),
 				Reason: "wrong program: " + newProg,
 				Kind:   RefusalWrongProgram, Recovered: true, RestoredVersion: cur}); err != nil {
+				cfg.historyError(err)
 				fmt.Printf("  %s: writing refusal record: %v\n", rt.Host, err)
 			}
 			return
@@ -1449,8 +1591,24 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 
 	// D3's binding check (spec §4.5 check 2): the staged bytes themselves
 	// must be the proven ones, or a build this box has run well.
-	if !cfg.proof.bind(optDir, rt, sel, verdict, cur, now) {
+	if !cfg.bindProof(ctx, optDir, rt, sel, verdict, cur, now) {
 		return
+	}
+	var historyAttempt string
+	if cfg.requireRootHistory {
+		if m == nil || m.Artifacts[adoptPlatform].SHA256 == "" {
+			cfg.historyError(os.ErrPermission)
+			return
+		}
+		historyIdentity := id
+		if !cfg.hostWrites.Enabled {
+			historyIdentity = hostwrite.Identity{}
+		}
+		historyAttempt, err = cfg.rootHistory.begin(ctx, rt, cfg.historySelected[rt.Host], sel, strings.ToLower(m.Artifacts[adoptPlatform].SHA256), now, historyIdentity)
+		if err != nil {
+			cfg.historyError(err)
+			return
+		}
 	}
 
 	// The capability converge for the NEW version, BEFORE PointLive (spec
@@ -1481,6 +1639,10 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		var res caps.Result
 		if err == nil {
 			err = withReleaseWork(ctx, work, id, func() error {
+				if err := cfg.recheckHistory(ctx, rt); err != nil {
+					cfg.historyError(err)
+					return err
+				}
 				var convergeErr error
 				res, convergeErr = caps.Converge(*cfg.capsOps, plan)
 				return convergeErr
@@ -1527,6 +1689,9 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	}
 
 	if err := withReleaseWork(ctx, work, id, func() error {
+		if err := cfg.recheckHistory(ctx, rt); err != nil {
+			return err
+		}
 		running := ""
 		if cfg.runningVersion != nil {
 			var err error
@@ -1543,6 +1708,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		}
 		return nil
 	}); err != nil {
+		cfg.historyError(err)
 		// The symlink did not move, so the box is still serving cur — and the
 		// unit shape on disk is the new version's. Put the old one back, or a
 		// port the running binary never asked for stays publicly bound.
@@ -1570,7 +1736,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		}
 		return
 	}
-	if cfg.bakeDir != "" && newProg != "" {
+	if cfg.bakeDir != "" && newProg != "" && !cfg.requireRootHistory {
 		if err := RecordProgram(cfg.bakeDir, rt.Host, newProg); err != nil {
 			fmt.Printf("  %s: recording program history: %v\n", rt.Host, err)
 		}
@@ -1593,7 +1759,8 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	}
 
 	if restart != nil {
-		if err := withReleaseWork(ctx, work, id, func() error { return nil }); err != nil {
+		if err := withReleaseWork(ctx, work, id, func() error { return cfg.recheckHistory(ctx, rt) }); err != nil {
+			cfg.historyError(err)
 			fmt.Printf("  %s: release authority changed before restart: %v\n", rt.Host, err)
 			return
 		}
@@ -1827,6 +1994,12 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			return
 		}
 	}
+	if cfg.requireRootHistory {
+		if err := cfg.rootHistory.complete(ctx, rt, cfg.historySelected[rt.Host], historyAttempt, ver); err != nil {
+			cfg.historyError(err)
+			return
+		}
+	}
 	if err := withReleaseWork(ctx, work, id, func() error { return reg.SetVersions(rt.Host, ver, cur) }); err != nil {
 		fmt.Printf("  %s: repointed but recording the version failed: %v\n", rt.Host, err)
 		return
@@ -1917,6 +2090,7 @@ func capabilityPlan(rt registry.Route, m *Manifest, canRestart bool) (caps.Plan,
 // stageCheck is what ensureStagedChecked needs to judge a staged copy it is
 // about to reuse (spec §4.2).
 type stageCheck struct {
+	beforeWrite func(string) error
 	// refs reports the staged copies something on this box still refers to.
 	// nil, or an error, means unknown, and unknown never permits a restage.
 	refs func() (StagedPaths, error)
@@ -2036,7 +2210,7 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 	art, hasBuild := m.Artifacts[adoptPlatform]
 	if staged {
 		if v := chk.verified[path]; v != "" && (!bound || hasBuild && strings.EqualFold(v, art.SHA256)) {
-			sibling(optDir, acct, app, ver, host, raw)
+			sibling(optDir, acct, app, ver, host, raw, chk)
 			return m, nil
 		}
 		sum, herr := FileSHA256(path)
@@ -2047,7 +2221,7 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 			if chk.verified != nil {
 				chk.verified[path] = art.SHA256
 			}
-			sibling(optDir, acct, app, ver, host, raw)
+			sibling(optDir, acct, app, ver, host, raw, chk)
 			return m, nil
 		}
 		// Different bytes under the same name. Overwrite only a copy nothing
@@ -2085,6 +2259,11 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 	}
 	// Streamed to disk and hashed on the way (#269): a build read whole
 	// outgrew the stage pass's memory cap.
+	if chk.beforeWrite != nil {
+		if err := chk.beforeWrite(path); err != nil {
+			return nil, err
+		}
+	}
 	err := stageArtifactFrom(optDir, acct, ver, app, art.SHA256, func() (io.ReadCloser, error) {
 		rc, _, err := OpenQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
 		return rc, err
@@ -2137,11 +2316,11 @@ func ensureStagedDigest(ctx context.Context, s Store, optDir, acct, app, ver, ho
 // alone when it already is, written otherwise, including over a sibling that
 // reads but is some other manifest's bytes (an older binary's re-marshal, or
 // a release since replaced under the name). Best-effort, like repairSibling.
-func syncSibling(optDir, acct, app, ver, host string, raw []byte) {
+func syncSibling(optDir, acct, app, ver, host string, raw []byte, checks ...stageCheck) {
 	if cur, err := safefile.ReadFile(StagedManifestPath(optDir, acct, ver, app)); err == nil && bytes.Equal(cur, raw) {
 		return
 	}
-	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+	if err := stageGenerationSibling(optDir, acct, app, ver, raw, checks); err != nil {
 		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
 }
@@ -2150,11 +2329,11 @@ func syncSibling(optDir, acct, app, ver, host string, raw []byte) {
 // sibling is absent or does not read: the back-fill for versions staged
 // before the sibling existed, and the repair for one a different binary
 // wrote. A sibling that reads is left alone, as before. Best-effort.
-func repairSibling(optDir, acct, app, ver, host string, raw []byte) {
+func repairSibling(optDir, acct, app, ver, host string, raw []byte, checks ...stageCheck) {
 	if sib, err := ReadStagedManifest(optDir, acct, ver, app); err == nil && sib != nil {
 		return
 	}
-	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+	if err := stageGenerationSibling(optDir, acct, app, ver, raw, checks); err != nil {
 		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
 }
@@ -2172,7 +2351,7 @@ func repairSibling(optDir, acct, app, ver, host string, raw []byte) {
 // converge pass treats it as "unknown", never as "no capabilities"), so a
 // repeated failure here is only ever worth a log line, host-prefixed like
 // every other line adoptHost prints.
-func backfillManifest(ctx context.Context, s Store, optDir, acct, app, ver, host string) {
+func backfillManifest(ctx context.Context, s Store, optDir, acct, app, ver, host string, checks ...stageCheck) {
 	if _, err := os.Stat(StagedManifestPath(optDir, acct, ver, app)); err == nil {
 		return
 	}
@@ -2181,7 +2360,7 @@ func backfillManifest(ctx context.Context, s Store, optDir, acct, app, ver, host
 		fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
 		return
 	}
-	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+	if err := stageGenerationSibling(optDir, acct, app, ver, raw, checks); err != nil {
 		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
 }
@@ -2192,9 +2371,9 @@ func backfillManifest(ctx context.Context, s Store, optDir, acct, app, ver, host
 // (CheckManifestDigest) and the checked canonical bytes are what is written;
 // a mismatch is a log line and no sibling, the same leave-alone state as any
 // other failure here.
-func backfillManifestDigest(ctx context.Context, s Store, optDir, acct, app, ver, host, want string) {
+func backfillManifestDigest(ctx context.Context, s Store, optDir, acct, app, ver, host, want string, checks ...stageCheck) {
 	if want == "" {
-		backfillManifest(ctx, s, optDir, acct, app, ver, host)
+		backfillManifest(ctx, s, optDir, acct, app, ver, host, checks...)
 		return
 	}
 	if _, err := os.Stat(StagedManifestPath(optDir, acct, ver, app)); err == nil {
@@ -2205,7 +2384,7 @@ func backfillManifestDigest(ctx context.Context, s Store, optDir, acct, app, ver
 		fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
 		return
 	}
-	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+	if err := stageGenerationSibling(optDir, acct, app, ver, raw, checks); err != nil {
 		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
 }
@@ -2225,6 +2404,9 @@ func backfillManifestDigest(ctx context.Context, s Store, optDir, acct, app, ver
 // none, and root's write replaces it (ruling R26).
 func settingsTarget(ctx context.Context, optDir string, bake *FirstSeen, rt registry.Route, ptr *ChannelPointer, cur string, now time.Time,
 	cfg passConfig, holds map[string]time.Duration, ignore bool) (string, TargetDecision, bool) {
+	if cfg.rootUpdates != nil {
+		return cfg.rootUpdates.target(ctx, rt, ptr, bake, now, cfg, holds, ignore)
+	}
 	stop := func(dec TargetDecision) (string, TargetDecision, bool) {
 		cfg.proof.clear(rt.Host)
 		return "", dec, true

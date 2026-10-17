@@ -379,11 +379,11 @@ func TestHeldPublicationIsGuardedByTheAuthority(t *testing.T) {
 				t.Fatalf("authority before staging: %v", err)
 			}
 			rt := registry.Route{Host: req.Host, Account: req.Account, App: req.App, HoldOp: req.Op}
-			if _, err := release.StageHeld(ctx, s, hsPub, hsRatchet(t), opt, rt, req.Version); err != nil {
+			if _, err := release.StageHeldVerified(ctx, s, hsPub, hsRatchet(t), opt, rt, req.Version, offProofGate(t)); err != nil {
 				t.Fatalf("StageHeld: %v", err)
 			}
 			tc.during(t, reg, s)
-			err := release.PublishHeld(ctx, s, opt, rt, req.Version, offProofGate(t), func(publish func() error) error { return auth(req, publish) })
+			_, err := release.MaterializeHeld(ctx, s, hsPub, hsRatchet(t), opt, rt, req.Version, offProofGate(t), func(publish func() error) error { return auth(req, publish) })
 			got, _ := release.LiveVersion(opt, hsHost)
 			if tc.stale {
 				if !errors.Is(err, release.ErrStaleHeldStage) || got != "" {

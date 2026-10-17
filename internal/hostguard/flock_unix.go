@@ -58,6 +58,11 @@ func acquire(ctx context.Context, dir, host string, verifyOwner ...bool) (func()
 	if unsafe(st) {
 		return fail(ErrUnsafeFile)
 	}
+	if created && len(verifyOwner) == 1 && verifyOwner[0] && os.Geteuid() == 0 {
+		if err := unix.Fchown(fd, -1, int(parent.Gid)); err != nil {
+			return fail(err)
+		}
+	}
 	if created || st.Mode&07777 != 0660 {
 		if err := unix.Fchmod(fd, 0660); err != nil {
 			return fail(err)

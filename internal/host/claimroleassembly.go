@@ -94,6 +94,9 @@ func (a *ClaimRoleAssembly) PreflightLaunch(host string, in ClaimLaunchInputs) e
 	if err != nil {
 		return err
 	}
+	if in.Unit != nil {
+		return claimBoundInputMatch(host, in)
+	}
 	// The same validator startIsolated runs on the built command.
 	_, socket, db, err := activator.IsolatedArgv(host, paths.LaunchDir, paths.RunDir, in.Args, in.Env)
 	if err != nil {

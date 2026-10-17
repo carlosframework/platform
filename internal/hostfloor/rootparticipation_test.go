@@ -49,7 +49,7 @@ func floorParticipationFixture(t *testing.T) *rootparticipation.Ledger {
 	if err := d.Write("census.json", raw); err != nil {
 		t.Fatal(err)
 	}
-	return &rootparticipation.Ledger{State: d, VerifyLaunches: func(context.Context, uint64) error { return nil }}
+	return &rootparticipation.Ledger{State: d, VerifyLaunches: func(context.Context, uint64) error { return nil }, ExcludeLaunches: func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) }}
 }
 
 func TestPlan14ExecutionFloorUsesRootCensus(t *testing.T) {
@@ -58,18 +58,18 @@ func TestPlan14ExecutionFloorUsesRootCensus(t *testing.T) {
 	if err := d.Participation.State.Write("shop.example.json", []byte("{\"Schema\":1,\"Status\":\"lost\"}")); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Begin("update", data); err == nil {
+	if err := d.Begin(t.Context(), "update", data); err == nil {
 		t.Fatal("missing agent directory cleared root obligation")
 	}
 	if err := d.Participation.State.Remove("shop.example.json"); err != nil {
 		t.Fatal(err)
 	}
 	d.Participation.VerifyLaunches = nil
-	if err := d.Begin("update", data); err == nil {
+	if err := d.Begin(t.Context(), "update", data); err == nil {
 		t.Fatal("missing kernel completeness permitted update")
 	}
 	d.Participation.VerifyLaunches = func(context.Context, uint64) error { return nil }
-	if err := d.Begin("update", data); err != nil {
+	if err := d.Begin(t.Context(), "update", data); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Participation.Acquire(t.Context(), func() error { return nil }); err == nil {
@@ -97,7 +97,7 @@ func TestPlan14ExecutionFloorUpdateRace(t *testing.T) {
 				return d.Participation.Acquire(t.Context(), func() error { return state.Write("shop.example.json", []byte(`{"Schema":1,"Status":"pending"}`)) })
 			}
 			data := t.TempDir()
-			update := func() error { return d.Begin("update", data) }
+			update := func() error { return d.Begin(t.Context(), "update", data) }
 			a, b := acquisition, update
 			if first == "update" {
 				a, b = update, acquisition

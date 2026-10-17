@@ -67,6 +67,9 @@ func RunSystemFloorAllowsPrev(args []string) {
 // carlos.prev may not run. It returns the exit code.
 func floorGateMain(args []string, floorOwners, verdictOwners []uint32, stderr io.Writer) int {
 	err := errFloorGateUsage
+	if len(args) == 2 && args[0] == "--root" {
+		err = rootFloorAllowsPrev(args[1])
+	}
 	if len(args) == 2 && filepath.IsAbs(args[0]) && filepath.IsAbs(args[1]) {
 		err = floorAllowsPrev(args[0], args[1], floorOwners, verdictOwners)
 	}

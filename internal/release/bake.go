@@ -138,6 +138,7 @@ type FirstSeen struct {
 	Holds map[string]*holdMemory `json:"holds,omitempty"`
 
 	path string // where Save persists; set by LoadFirstSeen
+	save func() error
 
 	// migrated marks a clock LoadFirstSeenMigrating built from its
 	// legacy-fallback branch (the new path didn't exist yet). PassFilter
@@ -327,6 +328,9 @@ func (st *FirstSeen) Observe(acct, app, channel, version string, now time.Time) 
 // fresh 72h. Any failure path removes the temp file rather than leaving it
 // behind for the next Save to trip over.
 func (st *FirstSeen) Save() error {
+	if st.save != nil {
+		return st.save()
+	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err

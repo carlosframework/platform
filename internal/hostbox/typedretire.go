@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 var (
@@ -33,14 +34,16 @@ const (
 // Artifact binds a managed name to the installation identity which created it.
 // Root is a configured root identifier, never an arbitrary absolute pathname.
 type Artifact struct {
-	Kind  ArtifactKind `json:"kind"`
-	Root  string       `json:"root"`
-	Name  string       `json:"name"`
-	Owner string       `json:"owner"`
-	RowID string       `json:"row_id,omitempty"`
-	Dev   uint64       `json:"dev,omitempty"`
-	Ino   uint64       `json:"ino,omitempty"`
-	Type  uint32       `json:"type,omitempty"`
+	Identity    rootstate.FileIdentity `json:",omitempty"`
+	AllowAbsent bool                   `json:"allow_absent,omitempty"`
+	Kind        ArtifactKind           `json:"kind"`
+	Root        string                 `json:"root"`
+	Name        string                 `json:"name"`
+	Owner       string                 `json:"owner"`
+	RowID       string                 `json:"row_id,omitempty"`
+	Dev         uint64                 `json:"dev,omitempty"`
+	Ino         uint64                 `json:"ino,omitempty"`
+	Type        uint32                 `json:"type,omitempty"`
 }
 
 type RetirementInventory struct {
@@ -117,6 +120,9 @@ func validateInventory(in RetirementInventory) error {
 				return ErrTypedInventory
 			}
 		default:
+			return ErrTypedInventory
+		}
+		if a.AllowAbsent && a.Kind != ArtifactTimer {
 			return ErrTypedInventory
 		}
 		key := string(a.Kind) + "\x00" + a.Root + "\x00" + a.Name + "\x00" + a.RowID

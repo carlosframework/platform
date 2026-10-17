@@ -130,24 +130,6 @@ func (o proofObserver) observe(rt registry.Route, after time.Duration) (liveBuil
 		invocation: before.InvocationID, pid: before.MainPID, start: start, binding: binding}, nil
 }
 
-// recordSettled is checkedUnitRestart's settled hook on the root pass: hash
-// the executable that just passed the settle check and add it to the app's
-// healthy history. Every failure is a log line; a missed record costs only a
-// proof wait later.
-//
-// It holds the process to observe's two equalities (Ruling 8): the unit's
-// ExecPath is the route's live link, and the bytes of /proc/<MainPID>/exe
-// are the live link's. This Show is a second look after the settle, and in
-// that moment the unit can have restarted, or its new process not yet exec'd
-// the binary; without both checks such a process's bytes could enter the
-// history. A build missed here is recorded later by the root pass's "live for
-// after" rule.
-func recordSettled(sys unitSystem, procExe func(pid int) string, optDir, bakeDir string, now func() time.Time) func(rt registry.Route) error {
-	o := productionProofObserver(optDir)
-	o.sys, o.procExe, o.now = sys, procExe, now
-	return o.recordSettled(bakeDir)
-}
-
 func (o proofObserver) recordSettled(history string) func(registry.Route) error {
 	return func(rt registry.Route) error {
 		if rt.Unit == "" || rt.Unit == activator.UnitName(rt.Host) {

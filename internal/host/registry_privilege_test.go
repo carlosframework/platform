@@ -100,6 +100,7 @@ func TestPrivilegedRegistryEntryPointsUseServiceBoundary(t *testing.T) {
 		{"systemapply.go", "openSystemRegistry", "openServiceRegistry"},
 		{"claimstop_run.go", "RunInstanceControl", "openServiceRegistry"},
 		{"claimstop_run.go", "instanceRegistryHostApp", "openServiceRegistryReadOnly"},
+		{"rootgeneration_rows.go", "productionGenerationRegistryInventory", "openServiceRegistryReadOnly"},
 		{"claimjournal_migration.go", "RunSystemJournalMigrate", "openServiceRegistry"},
 	} {
 		t.Run(tc.function, func(t *testing.T) {

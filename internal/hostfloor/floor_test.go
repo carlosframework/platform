@@ -57,7 +57,7 @@ func TestPendingAndLostControllersBlockUpdate(t *testing.T) {
 			data := t.TempDir()
 			_ = os.Mkdir(filepath.Join(data, ".hostexec"), 0700)
 			_ = os.WriteFile(filepath.Join(data, ".hostexec", "host.json"), []byte(state), 0600)
-			if err := d.Begin("update", data); err == nil {
+			if err := d.Begin(t.Context(), "update", data); err == nil {
 				t.Fatal("controller did not block")
 			}
 			if _, err := os.Stat(filepath.Join(d.Dir, "update-begun.json")); !os.IsNotExist(err) {
@@ -68,7 +68,7 @@ func TestPendingAndLostControllersBlockUpdate(t *testing.T) {
 	d := Disk{Dir: t.TempDir(), Participation: floorParticipationFixture(t)}
 	data := t.TempDir()
 	_ = os.Mkdir(filepath.Join(data, ".hostexec"), 0700)
-	if err := d.Begin("update", data); err != nil {
+	if err := d.Begin(t.Context(), "update", data); err != nil {
 		t.Fatal(err)
 	}
 	if err := UpdateIdle(d.Dir, filepath.Join(data, "journal.json")); err == nil {

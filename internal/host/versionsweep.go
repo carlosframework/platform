@@ -1,8 +1,11 @@
 package host
 
 import (
+	"context"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -46,7 +49,7 @@ type routeLister interface {
 // returns: an unreadable live dir, an unlistable registry or an incomplete
 // generations file means the pin set is incomplete, and an incomplete pin set is how a running app loses its
 // binary. Freeing disk an hour later is cheap; deleting a live version is not.
-func sweepStagedVersions(reg routeLister, optDir, genPath string, grace time.Duration, now time.Time) {
+func sweepStagedVersions(reg routeLister, optDir, genPath string, grace time.Duration, now time.Time, sources ...release.PinSource) {
 	pinned, err := release.LivePins(optDir)
 	if err != nil {
 		log.Printf("adopt: staged-version sweep skipped: %v", err)
@@ -99,6 +102,22 @@ func sweepStagedVersions(reg routeLister, optDir, genPath string, grace time.Dur
 	for v := range gens {
 		pinned[v] = true
 	}
+	for _, source := range sources {
+		paths, err := source.StagedPins(context.Background(), optDir)
+		if err != nil {
+			log.Printf("adopt: staged-version sweep skipped: generations: %v", err)
+			return
+		}
+		for path := range paths {
+			rel, err := filepath.Rel(filepath.Join(optDir, "versions"), path)
+			version, _, _ := strings.Cut(rel, string(filepath.Separator))
+			if err != nil || !filepath.IsLocal(rel) || !release.ValidVersion(version) {
+				log.Printf("adopt: staged-version sweep skipped: generations: %v", os.ErrPermission)
+				return
+			}
+			pinned[version] = true
+		}
+	}
 	res, err := release.SweepStaged(optDir, pinned, grace, now)
 	if err != nil {
 		log.Printf("adopt: staged-version sweep: %v", err)
@@ -121,8 +140,8 @@ func sweepStagedVersions(reg routeLister, optDir, genPath string, grace time.Dur
 
 // sweepStagedVersionsPass is the RunAdopt entry point: the grace from the
 // environment, the clock from the wall.
-func sweepStagedVersionsPass(reg routeLister) {
-	sweepStagedVersions(reg, release.OptDir(), release.GenerationsPath(dataDir()), versionSweepGrace(os.Getenv), time.Now())
+func sweepStagedVersionsPass(reg routeLister, sources ...release.PinSource) {
+	sweepStagedVersions(reg, release.OptDir(), release.GenerationsPath(dataDir()), versionSweepGrace(os.Getenv), time.Now(), sources...)
 }
 
 // settingsPins is every build the rows' update settings and build-state

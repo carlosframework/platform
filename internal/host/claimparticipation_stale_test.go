@@ -76,7 +76,7 @@ func TestPlan9PreviousAgentRetiredParticipation(t *testing.T) {
 					}
 				}
 			}
-			inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(t.TempDir(), "inventory.db"))
+			inventory, err := openLegacyInventory(t, filepath.Join(t.TempDir(), "inventory.db"))
 			if err != nil {
 				t.Fatal(err)
 			}

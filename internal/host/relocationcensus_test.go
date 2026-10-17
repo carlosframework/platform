@@ -42,7 +42,7 @@ func censusWithSharedFiles(t *testing.T, classified string, files map[string]str
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(r.DataDir, ".hostclaims", "inventory.db"))
+	inventory, err := openLegacyInventory(t, filepath.Join(r.DataDir, ".hostclaims", "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

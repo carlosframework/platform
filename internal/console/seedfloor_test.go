@@ -352,3 +352,18 @@ func TestSeedsFloorDoorIsForSystemOperators(t *testing.T) {
 		t.Fatalf("floor = %+v, %v", f, err)
 	}
 }
+
+func TestPlan14SeedsFloorMixedFleet(t *testing.T) {
+	fx := newConsoleFixture(t)
+	publishSeedsFloorFx(t, fx, "v0.27.0")
+	seedReadyBox(t, fx, "kass-1", "", 1, "v0.27.0", "v0.27.0", "nested", false)
+	for _, extra := range []string{``, `,"moves_floor_state":"accepted"`, `,"moves_floor_state":"accepted","seeds_floor_state":"quarantined","seeds_floor_generation":1`, `,"moves_floor_state":"accepted","seeds_floor_state":"accepted","seeds_floor_generation":1`} {
+		putSeedEdges(t, fx, "kass-2", `{"v":1,"box":"kass-2","eip":"1.2.3.4","hosts":{},"seeds_protocol":1,"seeds_floor_min_release":"v0.27.0","prev_release":"none"`+extra+`}`)
+		putSeedHeartbeat(t, fx, "kass-2", "nested", false, time.Now())
+		ref := fx.srv.seedRegionReady(t.Context(), "", false)
+		accepted := extra == "" || strings.Contains(extra, `"seeds_floor_state":"accepted"`)
+		if (ref == nil) != accepted {
+			t.Fatal("mixed fleet", extra, ref)
+		}
+	}
+}

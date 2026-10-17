@@ -11,6 +11,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // ClaimRoleRootClient is the agent's client of POST /claim/launch on the
@@ -123,4 +124,15 @@ func (c *ClaimRoleRootClient) KindCapability(ctx context.Context, kind string) e
 		return hostbox.ErrChanged
 	}
 	return nil
+}
+
+func (c *ClaimRoleRootClient) UnitInputs(ctx context.Context, route registry.Route) (*hostbox.UnitLaunchInputs, error) {
+	out, err := c.call(ctx, hostbox.RoleLaunchRequest{V: hostbox.RoleLaunchV, Op: hostbox.RoleLaunchInputs, Route: &route})
+	if err != nil {
+		return nil, err
+	}
+	if out.Protocol != hostbox.RoleLaunchProtocol {
+		return nil, hostbox.ErrChanged
+	}
+	return out.Inputs, nil
 }

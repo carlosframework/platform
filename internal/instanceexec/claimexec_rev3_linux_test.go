@@ -35,7 +35,7 @@ func TestRev3TrampolineExpiresBeforeForkExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	p := instancectl.ClaimExecPermit{Reservation: "attempt:main", Inputs: "digest", BootID: "boot", SafeUntil: 200}
+	p := instancectl.ClaimExecPermit{Reservation: "attempt:main", Inputs: "digest", BootID: "boot", SafeUntil: 200, Containment: 1}
 	b, _ := json.Marshal(p)
 	if err = os.WriteFile(filepath.Join(dir, "permit"), b, 0444); err != nil {
 		t.Fatal(err)
@@ -74,14 +74,17 @@ func TestRev3TrampolineExpiresBeforeForkExec(t *testing.T) {
 	}
 }
 func TestRev3BoundaryTrustAndPermit(t *testing.T) {
-	for _, name := range []string{"valid", "expired", "wrong boot", "wrong reservation", "writable", "missing", "symlink"} {
+	for _, name := range []string{"valid", "expired", "wrong boot", "wrong reservation", "old containment", "old snapshot", "writable", "missing", "symlink"} {
 		t.Run(name, func(t *testing.T) {
 			dir, err := os.MkdirTemp("", "rp")
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer os.RemoveAll(dir)
-			p := instancectl.ClaimExecPermit{Reservation: "attempt:main", Inputs: "digest", BootID: "boot", SafeUntil: 200}
+			p := instancectl.ClaimExecPermit{Reservation: "attempt:main", Inputs: "digest", BootID: "boot", SafeUntil: 200, Containment: 1}
+			if name == "old snapshot" {
+				p.Containment = 0
+			}
 			path := filepath.Join(dir, "permit")
 			b, _ := json.Marshal(p)
 			if err = os.WriteFile(path, b, 0444); err != nil {
@@ -111,6 +114,9 @@ func TestRev3BoundaryTrustAndPermit(t *testing.T) {
 				var q instancectl.ClaimExecPermit
 				if json.NewDecoder(c).Decode(&q) != nil {
 					return
+				}
+				if name == "old containment" {
+					p.Containment = 0
 				}
 				if name == "wrong reservation" {
 					p.Reservation = "other"

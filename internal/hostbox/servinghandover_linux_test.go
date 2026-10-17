@@ -21,6 +21,11 @@ import (
 
 func servingHandoverFixture(t *testing.T, deviceDelta ...uint64) (ServingHandover, hostguard.FenceTarget, ColdSuccessor) {
 	t.Helper()
+	return servingHandoverInitialFixture(t, false, false, deviceDelta...)
+}
+
+func servingHandoverInitialFixture(t *testing.T, first, omitPath bool, deviceDelta ...uint64) (ServingHandover, hostguard.FenceTarget, ColdSuccessor) {
+	t.Helper()
 	t.Setenv("CARLOS_HOST_CLAIM", "1")
 	source, store, initial := workFixture(t)
 	admit := func(o hostclaim.Observed, g string) hostclaim.Observed {
@@ -30,7 +35,10 @@ func servingHandoverFixture(t *testing.T, deviceDelta ...uint64) (ServingHandove
 		}
 		return n
 	}
-	old := admit(initial, "first")
+	old := initial
+	if !first {
+		old = admit(initial, "first")
+	}
 	base := t.TempDir()
 	disk := &plan14ColdDisk{dir: t.TempDir()}
 	reg, err := registry.Open(filepath.Join(base, "registry.db"))
@@ -79,6 +87,9 @@ func servingHandoverFixture(t *testing.T, deviceDelta ...uint64) (ServingHandove
 		{Kind: "route", ArtifactID: "old-route", ManagedRoot: "registry", RelativePath: old.Host, RowIdentity: "old-route", Ownership: owner, Materialization: "materialized"},
 		{Kind: "path", ArtifactID: "state", ManagedRoot: "data", RelativePath: rel, Ownership: owner, Materialization: "materialized", Device: a.Dev, Inode: a.Ino, Type: a.Type},
 	}}
+	if omitPath {
+		in.Entries = in.Entries[:1]
+	}
 	if err = inv.WriteStopInventory(t.Context(), in); err != nil {
 		t.Fatal(err)
 	}
@@ -91,11 +102,15 @@ func servingHandoverFixture(t *testing.T, deviceDelta ...uint64) (ServingHandove
 		t.Fatal(err)
 	}
 	prior := hostguard.FenceTarget{FenceID: "stop", Region: "ie", Host: old.Host, Incarnation: holder.Incarnation, Stamp: holder.Stamp, Session: holder.Session, Box: "box", Enrollment: "enrollment", BootID: "boot", ControllerID: "controller", ClaimETag: old.ETag, DirectoryRevision: "1"}
-	if _, err = guard.BeginFence(t.Context(), prior); err != nil {
-		t.Fatal(err)
-	}
-	if err = guard.CompleteFence(t.Context(), prior, []byte("verified stop"), time.Now().UTC(), func(context.Context, hostguard.FenceTarget, []byte, time.Time) error { return nil }); err != nil {
-		t.Fatal(err)
+	if !first {
+		if _, err = guard.BeginFence(t.Context(), prior); err != nil {
+			t.Fatal(err)
+		}
+		if err = guard.CompleteFence(t.Context(), prior, []byte("verified stop"), time.Now().UTC(), func(context.Context, hostguard.FenceTarget, []byte, time.Time) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		prior.FenceID = ""
 	}
 	successor := admit(old, "second")
 	n := successor.Claim.Holder
@@ -151,6 +166,15 @@ func TestServingHandoverRecoversEveryBoundary(t *testing.T) {
 			}
 			if err = h.Guard.With(t.Context(), p.Host, hostguard.Captured{Incarnation: n.Incarnation, Stamp: n.Stamp}, allowed, func() error { return nil }); err != nil {
 				t.Fatal("completed transfer", err)
+			}
+			successor, err := h.Inventory.ReadInstallation(t.Context(), n.Host, n.Incarnation, n.Stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range successor.Entries {
+				if e.Kind == "path" && (e.Identity.Boot == "" || VerifyInventoryIdentity(h.Roots[e.ManagedRoot], e) != nil) {
+					t.Fatal("successor lost verified directory identity", e)
+				}
 			}
 			retained, _, err := h.Inventory.Snapshot(t.Context(), p.Host, hostguard.Captured{Incarnation: p.Incarnation, Stamp: p.Stamp})
 			if err != nil || !reflect.DeepEqual(retained, old) {
@@ -312,5 +336,60 @@ func TestServingHandoverEqualNumbersRequireProof(t *testing.T) {
 				t.Fatal("successor inventory exists", gotErr)
 			}
 		})
+	}
+}
+
+func TestServingHandoverFreshRouteWithoutState(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		t.Run(fmt.Sprint(first), func(t *testing.T) {
+			h, p, n := servingHandoverInitialFixture(t, first, true)
+			err := h.Run(t.Context(), p, n)
+			if !first {
+				if !errors.Is(err, ErrTypedInventory) {
+					t.Fatal("running predecessor without state", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("first route handover", err)
+			}
+			if err := h.Run(t.Context(), p, n); err != nil {
+				t.Fatal("replay", err)
+			}
+			in, err := h.Inventory.ReadInstallation(t.Context(), n.Host, n.Incarnation, n.Stamp)
+			if err != nil || len(in.Entries) != 1 || in.Entries[0].Kind != "route" {
+				t.Fatal("unexpected state authority", in, err)
+			}
+		})
+	}
+}
+
+func TestServingHandoverBarrierIsNotPendingStop(t *testing.T) {
+	h, prior, next := servingHandoverFixture(t)
+	crashed := errors.New("crash after durable barrier")
+	h.checkpoint = func(point string) error {
+		if point == "barrier" {
+			return crashed
+		}
+		return nil
+	}
+	if err := h.Run(t.Context(), prior, next); !errors.Is(err, crashed) {
+		t.Fatal(err)
+	}
+	all, err := h.Guard.PendingFences(t.Context())
+	if err != nil || len(all) != 1 {
+		t.Fatal(all, err)
+	}
+	stops, err := h.Guard.PendingStopFences(t.Context())
+	if err != nil || len(stops) != 0 {
+		t.Fatal("handover exposed as a stop", stops, err)
+	}
+	h.checkpoint = nil
+	if err := h.Recover(t.Context()); err != nil {
+		t.Fatal("recover handover", err)
+	}
+	all, err = h.Guard.PendingFences(t.Context())
+	if err != nil || len(all) != 0 {
+		t.Fatal(all, err)
 	}
 }

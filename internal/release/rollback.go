@@ -4,7 +4,9 @@
 package release
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -115,7 +117,7 @@ type recovery struct {
 // so each record carries the recovery's real outcome (spec §2.6).
 func writeGroupRefusals(cfg passConfig, hosts []string, app string, ptr *ChannelPointer,
 	rejected, sha, platform string, nu *UnitNotUpError, rec recovery, now time.Time) {
-	if cfg.bakeDir == "" {
+	if cfg.bakeDir == "" && !cfg.requireRootHistory {
 		return
 	}
 	reason := nu.Reason
@@ -127,7 +129,17 @@ func writeGroupRefusals(cfg passConfig, hosts []string, app string, ptr *Channel
 		r := Refusal{Host: h, App: app, Version: rejected, SHA256: sha, Platform: platform,
 			PointerPromotedAt: ptr.PromotedAt, RefusedAt: now.UTC(), Reason: reason,
 			RestoredVersion: rec.restored, Recovered: rec.recovered, RecoveryError: rec.err}
-		if err := WriteRefusal(cfg.bakeDir, r); err != nil {
+		rt := registry.Route{Host: h, App: app}
+		if cfg.requireRootHistory {
+			current, err := cfg.route(h)
+			if err != nil || current == nil || current.App != app {
+				cfg.historyError(os.ErrPermission)
+				continue
+			}
+			rt = *current
+		}
+		if err := cfg.recordRefusal(context.Background(), rt, r); err != nil {
+			cfg.historyError(err)
 			fmt.Printf("  %s: writing refusal record: %v\n", h, err)
 		}
 	}

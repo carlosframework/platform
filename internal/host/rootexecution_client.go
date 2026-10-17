@@ -203,3 +203,37 @@ func (p *productionClaimLocal) Check(ctx context.Context, actor hostbox.Actor, c
 	}
 	return client.Check(ctx, executionExpectation(c))
 }
+
+func (p *productionClaimLocal) acknowledgeOperation(ctx context.Context, actor hostbox.Actor, o hostclaim.Observed) error {
+	c := o.Claim
+	if c == nil || c.Holder == nil || (c.Op.Kind != hostclaim.KindCreating && c.Op.Kind != hostclaim.KindDeleting && c.Op.Kind != hostclaim.KindPurging) || !slices.Contains(c.Op.Participants, actor.Box) || c.Op.Journal["exec_ack."+actor.Box] != "" {
+		return nil
+	}
+	p.mu.Lock()
+	slot := p.slots[o.Host]
+	p.mu.Unlock()
+	if slot == nil {
+		return execlease.ErrInactive
+	}
+	select {
+	case <-slot.Ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if slot.Err != nil {
+		return slot.Err
+	}
+	if slot.Controller == nil {
+		return execlease.ErrInactive
+	}
+	state, err := slot.Controller.Ready(ctx)
+	if err != nil {
+		return err
+	}
+	if state.State != "active" || state.Host != o.Host || state.Incarnation != c.Holder.Incarnation || state.Op != c.Op.ID || state.Box != actor.Box || state.Enrollment != actor.Enrollment {
+		return execlease.ErrLost
+	}
+	ack := hostclaim.ExecutionAcknowledgement{Op: state.Op, Enrollment: state.Enrollment, BootID: state.BootID, ControllerID: state.ControllerID, LeaseETag: state.LeaseETag, Expires: state.Expires}
+	_, err = hostclaim.Update(ctx, p.Store, o, hostclaim.AcknowledgeExecution(actor.Box, ack))
+	return err
+}

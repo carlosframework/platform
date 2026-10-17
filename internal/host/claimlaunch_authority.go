@@ -48,6 +48,9 @@ func (h *ClaimLaunchRoot) launchSpec(q hostbox.RoleLaunchRequest) (instancectl.L
 		return instancectl.Launch{}, hostbox.ErrRoleLaunchShape
 	}
 	t := q.Reservation.Target
+	if launch, bound, err := h.boundLaunchSpec(q); bound || err != nil {
+		return launch, err
+	}
 	paths, err := claimIsolatedPaths(map[string]string{"data": h.DataRoot}, t.Host, ClaimLaunchInputs{DBPath: provision.NestedDBPath(h.DataRoot, t.Host), Limit: cgroup.Limit{MemoryMax: q.MemoryMax}})
 	if err != nil {
 		return instancectl.Launch{}, err
@@ -66,6 +69,9 @@ func (h *ClaimLaunchRoot) launchSpec(q hostbox.RoleLaunchRequest) (instancectl.L
 // StartChecked after namespace/tier preparation and immediately before start.
 func (h *ClaimLaunchRoot) authorize(ctx context.Context, peer StopPeer, q hostbox.RoleLaunchRequest, c *hostclaim.Claim) error {
 	t, r := q.Reservation.Target, *q.Reservation
+	if err := h.checkUnitBinding(ctx, t, false); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -133,7 +139,7 @@ func (h *ClaimLaunchRoot) authorize(ctx context.Context, peer StopPeer, q hostbo
 
 // waitReady observes one start, never reserves or starts another attempt.
 // Type=simple returns before namespace setup and the trampoline exec.
-func (h *ClaimLaunchRoot) waitReady(ctx context.Context, s instancectl.ClaimUnitStarted, want hostbox.LaunchFile) (ClaimLaunchObserved, error) {
+func (h *ClaimLaunchRoot) waitReady(ctx context.Context, host string, s instancectl.ClaimUnitStarted, want hostbox.LaunchFile) (ClaimLaunchObserved, error) {
 	budget, poll := h.ReadyBudget, h.ReadyPoll
 	if budget <= 0 {
 		budget = 5 * time.Second
@@ -170,7 +176,12 @@ func (h *ClaimLaunchRoot) waitReady(ctx context.Context, s instancectl.ClaimUnit
 			if err := h.Units.Same(ctx, s); err != nil {
 				return ClaimLaunchObserved{}, err
 			}
-			return got, nil
+			if h.boundReady == nil || h.boundReady(ctx, host, s) == nil {
+				if err := h.Units.Same(ctx, s); err != nil {
+					return ClaimLaunchObserved{}, err
+				}
+				return got, nil
+			}
 		}
 		select {
 		case <-ctx.Done():

@@ -201,3 +201,13 @@ func TestIncompleteAdoptionPreservesParkingTargets(t *testing.T) {
 		t.Fatalf("not free after all chores: %+v", o.Claim)
 	}
 }
+
+func TestOrdinaryDeleteProducesPhasedParking(t *testing.T) {
+	c := &Claim{Host: "app.example", Holder: &Holder{Incarnation: "inc", Location: "instances/app.example/inc"}, Op: Op{Kind: KindDeleting, ID: "delete"}, Touched: Touched{Complete: true, Boxes: []string{"box"}}}
+	if err := ToParking("delete", nil, nil, func() string { return "id" })(c); err != nil {
+		t.Fatal(err)
+	}
+	if c.Op.Kind != KindParking || c.Op.Phase != "park" || len(c.Obligations) != 1 || c.Obligations[0].Kind != "park-local" {
+		t.Fatalf("ordinary parking stop authority: %+v", c)
+	}
+}

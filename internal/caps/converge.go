@@ -41,6 +41,9 @@ const (
 // the converge tests need no systemd, no root, and no /etc — the same seam
 // shape activator.UnitBackend.Systemctl uses.
 type Ops struct {
+	Authorize func() error
+
+	CheckHost  func(string) error
 	EtcDir     string                        // "" = DefaultEtcDir
 	StateRoot  string                        // "" = DefaultStateRoot
 	RunDir     string                        // "" = DefaultRunDir
@@ -186,7 +189,15 @@ func DropInPaths(etcDir, host string) (service, socket string) {
 // the minute running the right unit text, so it is accepted here too.
 func Converge(o Ops, p Plan) (Result, error) {
 	var res Result
+	if o.CheckHost != nil {
+		if err := o.CheckHost(p.Host); err != nil {
+			return res, err
+		}
+	}
 	res.Prev.Host = p.Host
+	if err := o.authorizeMutation(); err != nil {
+		return res, err
+	}
 
 	// The host becomes a filename under /etc/systemd/system, written as
 	// root. Same guard, same reason, same trust level as appconfig.syncHost's
@@ -921,6 +932,15 @@ func CheckClaims(plans []Plan) map[string]error {
 // not ours when the snapshot was taken is not ours to write over or delete
 // now either.
 func Restore(o Ops, prev Snapshot) error {
+	if err := o.authorizeMutation(); err != nil {
+		return err
+
+	}
+	if o.CheckHost != nil {
+		if err := o.CheckHost(prev.Host); err != nil {
+			return err
+		}
+	}
 	if err := validHost(prev.Host); err != nil {
 		o.logf("  %q: %v", prev.Host, err)
 		return err
@@ -951,6 +971,15 @@ func Restore(o Ops, prev Snapshot) error {
 // not this function's business: rootRestartRoute's try-restart keeps owning them,
 // byte-identically.
 func Restart(o Ops, p Plan) error {
+	if err := o.authorizeMutation(); err != nil {
+		return err
+
+	}
+	if o.CheckHost != nil {
+		if err := o.CheckHost(p.Host); err != nil {
+			return err
+		}
+	}
 	if err := validHost(p.Host); err != nil {
 		o.logf("  %q: %v", p.Host, err)
 		return err

@@ -20,6 +20,7 @@ import (
 // the delegated-kernel suite separately proves actual containment and controls.
 func strictFixture(t *testing.T) *Prepared {
 	t.Helper()
+	forgetKillsAfter(t)
 	root := t.TempDir()
 	host := "fixture.example"
 	dir := filepath.Join(root, ExecName(host))

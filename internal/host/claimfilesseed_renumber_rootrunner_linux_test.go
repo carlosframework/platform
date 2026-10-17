@@ -21,7 +21,7 @@ func TestRootRebootFilesSeedTwoHostRenumberPhase2(t *testing.T) {
 	TestRootRebootFilesSeedTwoHostPhase2(t)
 }
 
-func seedRunnerRenumberDisk(t *testing.T) {
+func seedRunnerRebootDisk(t *testing.T) {
 	t.Helper()
 	command := func(args ...string) string {
 		t.Helper()
@@ -55,6 +55,8 @@ func seedRunnerRenumberDisk(t *testing.T) {
 	image := filepath.Join(seedRebootPath, "data.ext4")
 	deviceFile := filepath.Join(seedRebootPath, "data.device")
 	first := strings.HasSuffix(t.Name(), "Phase1")
+	renumber := strings.Contains(t.Name(), "Renumber")
+	device := ""
 	if first {
 		create(image, 2<<30)
 		command("mkfs.ext4", "-q", "-F", image)
@@ -70,12 +72,19 @@ func seedRunnerRenumberDisk(t *testing.T) {
 		if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
 			t.Fatal(err)
 		}
-		blocker := filepath.Join(seedRebootPath, "blocker")
-		create(blocker, 1<<20)
-		command("losetup", string(old), blocker)
-		detach(string(old))
+		if renumber {
+			blocker := filepath.Join(seedRebootPath, "blocker")
+			create(blocker, 1<<20)
+			command("losetup", string(old), blocker)
+			detach(string(old))
+		} else {
+			device = string(old)
+			command("losetup", device, image)
+		}
 	}
-	device := command("losetup", "--find", "--show", image)
+	if device == "" {
+		device = command("losetup", "--find", "--show", image)
+	}
 	detach(device)
 	if first {
 		if err := os.WriteFile(deviceFile, []byte(device), 0600); err != nil {
@@ -83,8 +92,8 @@ func seedRunnerRenumberDisk(t *testing.T) {
 		}
 	} else {
 		old, err := os.ReadFile(deviceFile)
-		if err != nil || string(old) == device {
-			t.Fatal("device number did not change", err)
+		if err != nil || (string(old) != device) != renumber {
+			t.Fatal("unexpected reboot device number", err)
 		}
 	}
 	if err := unix.Mount(device, "/data", "ext4", unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {

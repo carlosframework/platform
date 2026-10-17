@@ -227,7 +227,9 @@ func fix5Run(t *testing.T, kind, history string, main bool) []fix5Result {
 		run := func() error {
 			opts := []release.PassOption{release.WithStartUnit(start), release.WithRollbackRestart(rollback)}
 			if !main {
-				opts = append(opts, release.WithRunningVersion(f.c.runningVersion), release.WithRestartAttemptSettled(f.c.finish))
+				recovery := productionNamedUnitRecovery(f.e.store, f.pub, f.u.opt, hostwrite.Config{})
+				opts = append(opts, release.WithRootHistory(nil), release.WithRunningVersion(f.c.runningVersion), release.WithRestartAttemptSettled(f.c.finish),
+					recovery.passOption(f.e.root.reg, f.c, getenv))
 			}
 			return release.Pass(t.Context(), f.e.root.reg, f.e.store, f.pub, f.u.opt, restart, opts...)
 		}
@@ -261,6 +263,7 @@ func fix5Run(t *testing.T, kind, history string, main bool) []fix5Result {
 }
 
 func TestPlan14Fix5MainEquivalence(t *testing.T) {
+	slots := make(chan struct{}, 4)
 	if !plan14RootFixture(t) {
 		return
 	}
@@ -270,6 +273,9 @@ func TestPlan14Fix5MainEquivalence(t *testing.T) {
 			for _, kind := range []string{"none", "record", "list", "guard", "different stamp"} {
 				for _, history := range []string{"healthy", "crash", "failed-then-reset-failed before rollback", "auto-restart", "inactive", "incident reset before", "incident reset after", "TestR4ForwardResetFailedError", "TestR4ForwardTryRestartError", "interrupted repoint"} {
 					t.Run(kind+"/"+history, func(t *testing.T) {
+						t.Parallel()
+						slots <- struct{}{}
+						defer func() { <-slots }()
 						want := fix5Run(t, kind, history, true)
 						got := fix5Run(t, kind, history, false)
 						if !reflect.DeepEqual(got, want) {

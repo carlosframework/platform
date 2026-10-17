@@ -68,7 +68,7 @@ func descendSync(parent *os.File, parts []string, create, public bool, owner uin
 		mode = 0755
 	}
 	for _, name := range parts {
-		if !component(name) {
+		if !component(name) && !(public && !create && component(strings.ReplaceAll(name, "@", "_"))) {
 			return nil, os.ErrPermission
 		}
 		next, e := unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -117,6 +117,12 @@ func descendSync(parent *os.File, parts []string, create, public bool, owner uin
 }
 
 func (d *directory) Close() error { return d.file.Close() }
+func (d *directory) Sync() error {
+	if err := d.check(); err != nil {
+		return err
+	}
+	return d.file.Sync()
+}
 func (d *directory) check() error { return trusted(int(d.file.Fd()), d.owner, unix.S_IFDIR) }
 func (d *directory) Read(name string) ([]byte, error) {
 	if !component(name) {
@@ -141,6 +147,10 @@ func (d *directory) Read(name string) ([]byte, error) {
 }
 
 func (d *directory) Write(name string, body []byte) error {
+	return d.write(name, body, safefile.WriteAt)
+}
+
+func (d *directory) write(name string, body []byte, write func(int, string, []byte, os.FileMode) error) error {
 	if !component(name) || len(body) > MaxRecord || uint32(os.Geteuid()) != d.owner {
 		return os.ErrPermission
 	}
@@ -150,7 +160,7 @@ func (d *directory) Write(name string, body []byte) error {
 	if _, err := d.Read(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return safefile.WriteAt(int(d.file.Fd()), name, body, fileMode(d.public))
+	return write(int(d.file.Fd()), name, body, fileMode(d.public))
 }
 
 func (d *directory) Names() ([]string, error) {

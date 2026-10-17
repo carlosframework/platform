@@ -96,6 +96,10 @@ func TestPlan14RootFences(t *testing.T) {
 			if err != nil || len(pending) != 1 || pending[0] != target {
 				t.Fatalf("lost recovery: %+v %v", pending, err)
 			}
+			stops, err := f.g.PendingStopFences(t.Context())
+			if err != nil || len(stops) != 1 || stops[0] != target {
+				t.Fatalf("ordinary stop missing from recovery: %+v %v", stops, err)
+			}
 			after, err := store.Read(target.Host + ".json")
 			if err != nil || string(before) != string(after) {
 				t.Fatal("root evidence changed", err)
@@ -326,7 +330,9 @@ func TestPlan14RootInventoryCommitRetainsDenials(t *testing.T) {
 	}
 }
 
-func TestPlan14ColdHandoverRefreshesRootInventory(t *testing.T) {
+func TestPlan14ColdHandoverRefreshesRootInventory(t *testing.T) { testRootColdHandover(t, false) }
+func TestPlan14MigrationPredecessorReadmission(t *testing.T)    { testRootColdHandover(t, true) }
+func testRootColdHandover(t *testing.T, migration bool) {
 	f, prior, captured := fenceFixture(t)
 	f.obs.Claim.Holder.Account, f.obs.Claim.Holder.App = "bab", "app"
 	store := &rootTestStore{dir: t.TempDir()}
@@ -339,6 +345,11 @@ func TestPlan14ColdHandoverRefreshesRootInventory(t *testing.T) {
 	in := RootInstallation{Host: prior.Host, Incarnation: prior.Incarnation, Stamp: prior.Stamp, Account: "bab", App: "app", Record: "record", Box: prior.Box, Enrollment: prior.Enrollment, Migration: 1, InventoryRevision: 5}
 	if err := f.g.EstablishRoot(t.Context(), in, allow); err != nil {
 		t.Fatal(err)
+	}
+	if migration {
+		if err := f.g.Root.RetainMigrationDeny(t.Context(), in, prior.Session); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := f.g.BeginFence(t.Context(), prior); err != nil {
 		t.Fatal(err)
@@ -358,8 +369,21 @@ func TestPlan14ColdHandoverRefreshesRootInventory(t *testing.T) {
 	if err := f.g.Activate(t.Context(), prior.Host, prior.Box, nil); err == nil {
 		t.Fatal("activation cleared cold barrier")
 	}
-	if err := f.g.CompleteColdHandover(t.Context(), next, false, allow, func() error { return nil }); err != nil {
+	if migration {
+		fail := errors.New("interrupted handover")
+		if err := f.g.CompleteColdHandover(t.Context(), next, false, allow, func() error { return fail }); !errors.Is(err, fail) {
+			t.Fatal(err)
+		}
+		if err := f.g.With(t.Context(), prior.Host, Captured{Incarnation: prior.Incarnation, Stamp: 17}, allow, func() error { t.Fatal("pending successor ran"); return nil }); err == nil {
+			t.Fatal("pending handover allowed")
+		}
+	}
+	completed := 0
+	if err := f.g.CompleteColdHandover(t.Context(), next, false, allow, func() error { completed++; return nil }); err != nil {
 		t.Fatal(err)
+	}
+	if err := f.g.CompleteColdHandover(t.Context(), next, true, allow, func() error { completed++; return nil }); err != nil || completed != 1 {
+		t.Fatal("handover replay", err, completed)
 	}
 	view, err := f.g.Root.View(t.Context(), prior.Host, Captured{Incarnation: prior.Incarnation, Stamp: 17})
 	if err != nil || view.Installation.InventoryRevision != 2 || view.Barrier != nil {

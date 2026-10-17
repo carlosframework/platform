@@ -81,7 +81,17 @@ func (p *servingParkRoot) recoverServingParks(ctx context.Context, after string,
 		if readErr == nil {
 			result.Host = r.Authorization.Successor.Host
 			fs, ok := p.ledger.fs.(*servingParkFS)
-			if ok && r.Source.BootID != "" && fs.checkBoot(r.Source.BootID) != nil {
+			parentChanged := false
+			if ok {
+				parent, id, e := fs.parent()
+				if e != nil {
+					result.Err = e
+				} else {
+					parent.Close()
+					parentChanged = id != r.Source.Parent
+				}
+			}
+			if ok && result.Err == nil && r.Source.BootID != "" && (fs.checkBoot(r.Source.BootID) != nil || parentChanged) {
 				result.Err = p.commitServingReboot(ctx, id)
 				if result.Err == nil {
 					r, result.Err = p.ledger.read(id)

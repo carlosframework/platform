@@ -56,15 +56,17 @@ func (f *servingParkFS) observeRebootRecord(ctx context.Context, id string) (ser
 	n := topology.Previous
 	// A later retirement binds its parent to namespace history with root-private
 	// persistent evidence. Device/mount numbers constrain only the same boot.
-	if r.Source.BootID == n.BootID {
-		if r.Source.Parent != n.Parent {
-			return out, hostbox.ErrChanged
-		}
-	} else if !r.Source.ParentPersistent.valid() || r.Source.ParentPersistent != n.Topology.Parent {
+	if (r.Source.BootID != n.BootID || r.Source.Parent != n.Parent) && (!r.Source.ParentPersistent.valid() || r.Source.ParentPersistent != n.Topology.Parent) {
 		return out, hostbox.ErrChanged
 	}
-	if !validServingParkBootID(r.Source.BootID) || r.Source.BootID == topology.BootID || !r.Source.Persistent.valid() || r.Source.Parent.Inode != n.Parent.Inode || r.Source.Persistent.Filesystem != n.Topology.Parent.Filesystem || r.Prepared && (r.Namespace.Inode != n.Root.Inode || r.Namespace.Mount != r.Source.Parent.Mount) {
+	if !validServingParkBootID(r.Source.BootID) || (r.Source.BootID == topology.BootID && r.Source.Parent.Device != topology.CurrentParent.Device) || !r.Source.Persistent.valid() || r.Source.Parent.Inode != n.Parent.Inode || r.Source.Persistent.Filesystem != n.Topology.Parent.Filesystem || r.Prepared && (r.Namespace.Inode != n.Root.Inode || r.Namespace.Mount != r.Source.Parent.Mount) {
 		return out, hostbox.ErrChanged
+	}
+	if r.Source.BootID == topology.BootID && r.Source.Parent.Mount == topology.CurrentParent.Mount {
+		prior, err := servingParkReadBinding(f.state, "retirement-"+id)
+		if err != nil || prior == nil || prior.BeforeBoot != r.Source.BootID || prior.BeforeParent != r.Source.Parent {
+			return out, hostbox.ErrChanged
+		}
 	}
 	parent, pid, err := f.parent()
 	if err != nil {

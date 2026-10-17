@@ -13,18 +13,20 @@ import (
 
 var launchVerifier struct {
 	sync.RWMutex
-	verify func(context.Context, uint64) error
+	verify  func(context.Context, uint64) error
+	exclude func(context.Context, func(context.Context) error) error
 }
 
 // RegisterLaunchVerifier binds E2's root reservation and kernel census reader.
 // It runs under participation exclusion and must not call the agent or broker.
-func RegisterLaunchVerifier(verify func(context.Context, uint64) error) error {
+func RegisterLaunchVerifier(verify func(context.Context, uint64) error, exclude func(context.Context, func(context.Context) error) error) error {
 	launchVerifier.Lock()
 	defer launchVerifier.Unlock()
-	if verify == nil || launchVerifier.verify != nil {
+	if verify == nil || exclude == nil || launchVerifier.verify != nil {
 		return ErrUnavailable
 	}
 	launchVerifier.verify = verify
+	launchVerifier.exclude = exclude
 	return nil
 }
 
@@ -34,9 +36,9 @@ func Open() (Ledger, error) {
 		return Ledger{}, err
 	}
 	launchVerifier.RLock()
-	verify := launchVerifier.verify
+	verify, exclude := launchVerifier.verify, launchVerifier.exclude
 	launchVerifier.RUnlock()
-	return Ledger{State: state, VerifyLaunches: verify}, nil
+	return Ledger{State: state, VerifyLaunches: verify, ExcludeLaunches: exclude}, nil
 }
 
 func VerifyLaunchCensus(ctx context.Context, revision uint64) error {
@@ -86,12 +88,7 @@ func OpenForUpdate() (Ledger, bool, error) {
 	return l, required, nil
 }
 
-func ActivationReady(ctx context.Context) error {
-	l, err := Open()
-	if err != nil {
-		return err
-	}
-	defer l.State.Close()
+func (l Ledger) ActivationReady(ctx context.Context) error {
 	c, err := l.Census()
 	if err != nil {
 		return err
@@ -100,4 +97,21 @@ func ActivationReady(ctx context.Context) error {
 		return ErrUnavailable
 	}
 	return l.VerifyLaunches(ctx, c.LaunchRevision)
+}
+
+func WithLaunchExclusion(ctx context.Context, fn func(context.Context) error) error {
+	launchVerifier.RLock()
+	exclude := launchVerifier.exclude
+	launchVerifier.RUnlock()
+	if exclude == nil {
+		return ErrUnavailable
+	}
+	return exclude(ctx, fn)
+}
+
+func (l Ledger) WithLaunchExclusion(ctx context.Context, fn func(context.Context) error) error {
+	if l.ExcludeLaunches == nil {
+		return ErrUnavailable
+	}
+	return l.ExcludeLaunches(ctx, fn)
 }

@@ -17,7 +17,7 @@ func TestRootRetirementJournalsBeforeAcknowledgementAndPreservesSuccessor(t *tes
 		t.Fatal(err)
 	}
 	base := t.TempDir()
-	inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(base, "inventory.db"))
+	inventory, err := openLegacyInventory(t, filepath.Join(base, "inventory.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -289,7 +289,7 @@ func TestPreparingRelaysHeldStageOnAHardenedBox(t *testing.T) {
 
 	// The root pass, with the relay's own authority, materializes it.
 	heldMaterialize = prev
-	if err := release.ServeHeldStageRequests(ctx, h.s, hsPub, hsRatchet(t), targetOpt, targetData, offProofGate(t), heldStageAuthority(reg, h.s, "uk-box", targetData)); err != nil {
+	if err := release.ServeHeldStageRequestsWithPins(ctx, h.s, hsPub, hsRatchet(t), targetOpt, targetData, offProofGate(t), heldStageAuthority(reg, h.s, "uk-box", targetData)); err != nil {
 		t.Fatal(err)
 	}
 	if v, err := release.LiveVersion(targetOpt, p1Host); err != nil || v != "v7" {
@@ -309,7 +309,7 @@ func TestPreparingRelaysHeldStageOnAHardenedBox(t *testing.T) {
 		if err := writeHeldStageRequest(targetData, bad); err != nil {
 			t.Fatal(err)
 		}
-		if err := release.ServeHeldStageRequests(ctx, h.s, hsPub, hsRatchet(t), opt, targetData, offProofGate(t), heldStageAuthority(reg, h.s, "uk-box", targetData)); err != nil {
+		if err := release.ServeHeldStageRequestsWithPins(ctx, h.s, hsPub, hsRatchet(t), opt, targetData, offProofGate(t), heldStageAuthority(reg, h.s, "uk-box", targetData)); err != nil {
 			t.Fatal(err)
 		}
 		if v, _ := release.LiveVersion(opt, p1Host); v != "" {

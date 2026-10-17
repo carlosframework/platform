@@ -123,6 +123,8 @@ type remoteResponse struct {
 
 func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback func(remoteResponse) error) (out remoteResponse, err error) {
 	switch q.Method {
+	case "ArtifactHosts":
+		out.Hosts, err = r.ArtifactHosts()
 	case "SetClaimHold":
 		err = r.SetClaimHold(ctx, q.Host, q.Owner, q.Expected, q.Next)
 	case "AdoptClaimRoute":
@@ -133,6 +135,10 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		})
 	case "AdoptClaimTimer":
 		err = r.AdoptClaimTimer(ctx, q.ObservedValue, q.Owner)
+	case "MaterializeTimerRegistration":
+		out.Timer, err = r.MaterializeTimerRegistration(q.T, q.Expected)
+	case "DeleteTimerOwnedRegistration":
+		err = r.DeleteTimerOwnedRegistration(q.T)
 	case "UpsertTimerRegistration":
 		out.Timer, err = r.UpsertTimerRegistration(q.T, q.Expected)
 	case "SetTimerStatusRegistration":

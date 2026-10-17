@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/carlosframework/platform/internal/safefile"
 	"io"
 	"os"
 	"os/exec"
@@ -83,6 +84,9 @@ func TestClaimExecutableAcceptsRootOwnedSystemBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
+	if f.Name() != path {
+		t.Fatalf("verified executable name %q, want %q", f.Name(), path)
+	}
 	got, err := io.ReadAll(f)
 	if err != nil || string(got) != string(body) {
 		t.Fatalf("pinned system executable differs: %v", err)
@@ -148,5 +152,43 @@ func TestClaimExecutableRefusesHardLinkAndSymlinkParent(t *testing.T) {
 				t.Fatal("unsafe executable accepted")
 			}
 		})
+	}
+}
+
+func TestClaimExecutableNameKeepsPinnedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "program")
+	if err := os.WriteFile(path, []byte("verified bytes"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := safefile.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	before, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	named, err := claimExecutableName(f, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer named.Close()
+	after, err := named.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if named.Name() != path || !os.SameFile(before, after) {
+		t.Fatal("named executable lost its identity", named.Name(), path)
+	}
+	body, err := io.ReadAll(named)
+	if err != nil || string(body) != "verified bytes" {
+		t.Fatal(string(body), err)
 	}
 }

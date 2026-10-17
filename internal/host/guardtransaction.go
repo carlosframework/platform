@@ -131,7 +131,7 @@ func (a *systemApplier) guardFinished(tx guardTransaction) (bool, error) {
 // result, and the console's reservation stays held for the agent's retry
 // or an operator. The withdrawal does not wait for controllers: it gives up
 // only root's intent, on a box it did not change.
-func (a *systemApplier) settleGuard(tx guardTransaction, beforeCompletion func() error) error {
+func (a *systemApplier) settleGuard(ctx context.Context, tx guardTransaction, beforeCompletion func() error) error {
 	finished, err := a.guardFinished(tx)
 	if err != nil {
 		return err
@@ -140,7 +140,7 @@ func (a *systemApplier) settleGuard(tx guardTransaction, beforeCompletion func()
 		if err := hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json")); err != nil {
 			return err
 		}
-		return a.floor.EndParticipation(context.Background(), tx.ID, func() error { return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "activation.json")) })
+		return a.floor.EndParticipation(ctx, tx.ID, func() error { return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "activation.json")) })
 	}
 	if beforeCompletion != nil {
 		if err := beforeCompletion(); err != nil {
@@ -152,7 +152,7 @@ func (a *systemApplier) settleGuard(tx guardTransaction, beforeCompletion func()
 	if err = hostfloor.Durable(filepath.Join(a.floor.Dir, "completed.json"), []byte(tx.ID), 0644); err != nil {
 		return err
 	}
-	return a.floor.EndParticipation(context.Background(), tx.ID, func() error { return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json")) })
+	return a.floor.EndParticipation(ctx, tx.ID, func() error { return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json")) })
 }
 func (a *systemApplier) guardTransaction() (guardTransaction, error) {
 	raw, err := os.ReadFile(filepath.Join(a.floor.Dir, "activation.json"))
@@ -215,22 +215,22 @@ func (a *systemApplier) beginGuard(ctx context.Context, target *release.SystemPo
 	if string(x) != string(y) {
 		return hostfloor.ErrFloor
 	}
-	return a.floor.Begin(tx.ID, a.dataDir)
+	return a.floor.Begin(ctx, tx.ID, a.dataDir)
 }
 
 // checkGuardRecovery runs with the apply lock held. No-journal markers can
 // only precede the first destructive step or follow durable journal removal.
 // Both are terminal after the selected current image has been verified.
-func (a *systemApplier) checkGuardRecovery() error {
+func (a *systemApplier) checkGuardRecovery(ctx context.Context) error {
 	if !a.guarded() {
-		return a.checkUnarmedParticipationRecovery()
+		return a.checkUnarmedParticipationRecovery(ctx)
 	}
 	p, _, err := a.floor.Load()
 	if err != nil {
 		return err
 	}
 	if p.Mode == "unpublished" {
-		return a.checkUnarmedParticipationRecovery()
+		return a.checkUnarmedParticipationRecovery(ctx)
 	}
 	j, err := readSystemJournal(a.optDir)
 	if err != nil {
@@ -248,12 +248,12 @@ func (a *systemApplier) checkGuardRecovery() error {
 		}
 		completed, readErr := os.ReadFile(filepath.Join(a.floor.Dir, "completed.json"))
 		if readErr == nil && string(completed) == tx.ID {
-			return a.floor.EndParticipation(context.Background(), tx.ID, nil)
+			return a.floor.EndParticipation(ctx, tx.ID, nil)
 		}
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
 		}
-		return a.settleGuard(tx, a.controllersRecovered)
+		return a.settleGuard(ctx, tx, func() error { return a.controllersRecovered(ctx) })
 	}
 	if err != nil {
 		return err
@@ -269,9 +269,9 @@ func (a *systemApplier) checkGuardRecovery() error {
 		return hostfloor.ErrFloor
 	}
 	if j == nil {
-		return a.settleGuard(tx, a.controllersRecovered)
+		return a.settleGuard(ctx, tx, func() error { return a.controllersRecovered(ctx) })
 	}
-	if err := a.controllersRecovered(); err != nil {
+	if err := a.controllersRecovered(ctx); err != nil {
 		return err
 	}
 	if j.Phase == systemPhaseBackingUp {
@@ -279,7 +279,7 @@ func (a *systemApplier) checkGuardRecovery() error {
 	}
 	return a.guardImage(systemPrevPath(a.optDir))
 }
-func (a *systemApplier) endGuard() error {
+func (a *systemApplier) endGuard(ctx context.Context) error {
 	if !a.guarded() {
 		return nil
 	}
@@ -296,11 +296,11 @@ func (a *systemApplier) endGuard() error {
 	} else if j != nil {
 		return hostfloor.ErrFloor
 	}
-	return a.settleGuard(tx, nil)
+	return a.settleGuard(ctx, tx, nil)
 }
 
-func (a *systemApplier) controllersIdle() error {
-	return a.participationDisk().ControllersIdle(context.Background(), a.dataDir)
+func (a *systemApplier) controllersIdle(ctx context.Context) error {
+	return a.participationDisk().ControllersIdle(ctx, a.dataDir)
 }
 
 var recoverPendingControllers = recoverRootExecution
@@ -308,8 +308,8 @@ var recoverPendingControllers = recoverRootExecution
 // controllersRecovered lets root recover a provably dead pending controller
 // before refusing, whether or not a journal is open; a live or unreadable one
 // still refuses.
-func (a *systemApplier) controllersRecovered() error {
-	err := a.controllersIdle()
+func (a *systemApplier) controllersRecovered(ctx context.Context) error {
+	err := a.controllersIdle(ctx)
 	if err == nil {
 		return nil
 	}
@@ -317,7 +317,7 @@ func (a *systemApplier) controllersRecovered() error {
 	if a.floor != nil {
 		guardDir = a.floor.Dir
 	}
-	required, checkErr := a.participationDisk().ParticipationRequired(context.Background())
+	required, checkErr := a.participationDisk().ParticipationRequired(ctx)
 	if checkErr != nil {
 		return errors.Join(err, checkErr)
 	}
@@ -325,13 +325,13 @@ func (a *systemApplier) controllersRecovered() error {
 	if !required {
 		recover = execlease.RecoverPending
 	}
-	if recoveryErr := recover(context.Background(), a.dataDir, guardDir); recoveryErr != nil {
+	if recoveryErr := recover(ctx, a.dataDir, guardDir); recoveryErr != nil {
 		return errors.Join(err, recoveryErr)
 	}
-	return a.controllersIdle()
+	return a.controllersIdle(ctx)
 }
-func (a *systemApplier) closeGuardJournal() error {
-	required, err := a.participationDisk().ParticipationRequired(context.Background())
+func (a *systemApplier) closeGuardJournal(ctx context.Context) error {
+	required, err := a.participationDisk().ParticipationRequired(ctx)
 	if err != nil {
 		return err
 	}
@@ -343,7 +343,7 @@ func (a *systemApplier) closeGuardJournal() error {
 		if err := hostfloor.RemoveDurable(a.file("journal.json")); err != nil {
 			return err
 		}
-		return a.endGuard()
+		return a.endGuard(ctx)
 	}
 	active, err := a.activeFloor()
 	if err != nil {
@@ -353,11 +353,34 @@ func (a *systemApplier) closeGuardJournal() error {
 		return err
 	}
 	if !active {
-		return a.clearUpdateBegun()
+		return a.clearUpdateBegun(ctx)
 	}
-	return a.endGuard()
+	return a.endGuard(ctx)
 }
 func (a *systemApplier) guardRun(ctx context.Context, wait time.Duration, name string, args ...string) (string, error) {
+	if id, required, err := a.rootMoves.read(); err != nil {
+		return "", err
+	} else if required {
+		binary, err := readRootFloorBinary(a.optDir, name)
+		if err != nil {
+			return "", err
+		}
+		floor, err := readEffectiveMovesFloor(a.rootMoves, a.optDir, a.dataDir)
+		if err != nil {
+			return "", err
+		}
+		if !binary.supports(floor) {
+			repair := name == systemBinaryPath(a.optDir) || name == filepath.Join(systemGuardDir(a.optDir), "carlos")
+			if name == systemPrevPath(a.optDir) && rootFloorAllowsPrevIdentity(a.optDir, id) == nil {
+				repair = true
+			}
+			if !binary.supports(nil) || !repair {
+				return "", errRootFloorHistory
+			}
+			rootFloorAlert()
+		}
+	}
+
 	if !a.guarded() {
 		return a.ops.run(ctx, wait, name, args...)
 	}

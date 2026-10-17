@@ -453,6 +453,9 @@ func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (
 // R-TIER); zero is b.tier(rt), the live link's, which is every caller but
 // a staged spawn.
 func (b *ExecBackend) spawnInCgroupGated(rt registry.Route, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
+	if b.Cfg.HostWrites.Enabled {
+		return nil, nil, ErrClaimIsolationUnavailable
+	}
 	if tier == (cgroup.Limit{}) {
 		tier = b.tier(rt)
 	}
@@ -1480,6 +1483,9 @@ func (c *capBuffer) String() string {
 // seeds that file the same way. tier is that build's own (ruling R-TIER);
 // zero is the live tier.
 func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *instancectl.StagedExe, tier cgroup.Limit) error {
+	if b.Cfg.HostWrites.Enabled {
+		return ErrClaimIsolationUnavailable
+	}
 	host := rt.Host
 	if err := b.nestedGate(rt); err != nil {
 		return err
@@ -3151,6 +3157,9 @@ func (b *ExecBackend) startSidecarUnit(ctx context.Context, rt registry.Route) (
 // generation's captured build (zero-downtime spec §7.5), which root
 // validates before it lays out the mount, and tier that generation's own.
 func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Route, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, error) {
+	if b.Cfg.HostWrites.Enabled {
+		return nil, ErrClaimIsolationUnavailable
+	}
 	if err := b.nestedGate(rt); err != nil {
 		return nil, err
 	}

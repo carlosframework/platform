@@ -181,7 +181,7 @@ func TestUnitTombstoneBurnsAnUnseenReservation(t *testing.T) {
 		t.Fatalf("start after its stop accepted: %v", err)
 	}
 	got, err := j.UnitReservation(ctx, r.Target, r.ID)
-	if err != nil || got.State != UnitSettled || got.PID != 0 {
+	if err != nil || got.State != UnitSettled || got.PID != 0 || !got.NeverIntended {
 		t.Fatalf("tombstone=%+v %v", got, err)
 	}
 }
@@ -206,5 +206,22 @@ func TestUnitJournalRefusesRemoteAndMissingRecords(t *testing.T) {
 	defer j.Close()
 	if err := j.IntendUnit(ctx, r); err == nil {
 		t.Fatal("intention without the prelaunch record")
+	}
+}
+
+func TestPlan14NeverIntendedIsRootOnly(t *testing.T) {
+	j, r := roleLaunchFixture(t)
+	r.NeverIntended = true
+	if unitReservationShape(r) {
+		t.Fatal("agent set root cancellation proof")
+	}
+	if err := j.TombstoneUnit(t.Context(), r); err == nil {
+		t.Fatal("forged cancellation proof accepted")
+	}
+	if err := j.IntendRole(t.Context(), r); err == nil {
+		t.Fatal("forged legacy intention accepted")
+	}
+	if err := j.Reserve(t.Context(), r); err == nil {
+		t.Fatal("forged legacy reservation accepted")
 	}
 }

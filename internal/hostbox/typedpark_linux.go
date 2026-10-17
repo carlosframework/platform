@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/rootstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -19,6 +20,7 @@ var ErrTypedParkUnsupported = errors.New("hostbox: typed park unsupported")
 // TypedParker resolves inventory root IDs only from trusted configuration.
 // ParkedRoot is the provisioned filesystem root containing .parked.
 type TypedParker struct {
+	CapturePersistent                         bool
 	Roots                                     map[string]string
 	ParkedRoots                               map[string]string
 	ParkedRoot, Incarnation, Host, Retirement string
@@ -50,7 +52,14 @@ func (p TypedParker) CaptureArtifact(rootID, name, owner string, kind ArtifactKi
 	if err := unix.Fstatat(fd.dir, fd.base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return Artifact{}, err
 	}
-	return Artifact{Kind: kind, Root: rootID, Name: name, Owner: owner, Dev: uint64(st.Dev), Ino: st.Ino, Type: st.Mode & unix.S_IFMT}, nil
+	identity, err := inventoryIdentityAt(fd.dir, fd.base, true)
+	if err != nil {
+		return Artifact{}, err
+	}
+	if identity.Device != uint64(st.Dev) || identity.Inode != st.Ino {
+		return Artifact{}, ErrChanged
+	}
+	return Artifact{Identity: identity, Kind: kind, Root: rootID, Name: name, Owner: owner, Dev: uint64(st.Dev), Ino: st.Ino, Type: st.Mode & unix.S_IFMT}, nil
 }
 
 func (p TypedParker) Park(ctx context.Context, id string, a Artifact) error {
@@ -59,6 +68,9 @@ func (p TypedParker) Park(ctx context.Context, id string, a Artifact) error {
 	}
 	if err := p.validate(); err != nil {
 		return err
+	}
+	if p.CapturePersistent && a.Identity.Boot == "" {
+		return ErrTypedInventory
 	}
 	if id == "" || !managedName(a.Name) || a.Dev == 0 || a.Ino == 0 || a.Type == 0 {
 		return ErrTypedInventory
@@ -79,16 +91,13 @@ func (p TypedParker) Park(ctx context.Context, id string, a Artifact) error {
 		}
 		return err
 	}
-	if !sameArtifact(a, &st) {
+	if !sameArtifactAt(a, src.dir, src.base, &st) || !artifactRootChecked(a, srcRoot) {
 		return ErrChanged
 	}
 	dstRel := filepath.Join(".parked", p.Incarnation, p.Host, p.Retirement, a.Root, a.Name)
-	parkedRoot := p.ParkedRoots[a.Root]
-	if parkedRoot == "" {
-		parkedRoot = p.ParkedRoot
-	}
-	if parkedRoot == "" {
-		return ErrTypedInventory
+	parkedRoot, err := p.ParkedArtifactRoot(a)
+	if err != nil {
+		return err
 	}
 	dst, err := openParent(parkedRoot, dstRel, true)
 	if err != nil {
@@ -116,12 +125,9 @@ func (p TypedParker) Park(ctx context.Context, id string, a Artifact) error {
 
 func (p TypedParker) verifyDestination(a Artifact, srcParent int) error {
 	rel := filepath.Join(".parked", p.Incarnation, p.Host, p.Retirement, a.Root, a.Name)
-	parkedRoot := p.ParkedRoots[a.Root]
-	if parkedRoot == "" {
-		parkedRoot = p.ParkedRoot
-	}
-	if parkedRoot == "" {
-		return ErrTypedInventory
+	parkedRoot, err := p.ParkedArtifactRoot(a)
+	if err != nil {
+		return err
 	}
 	fd, err := openParent(parkedRoot, rel, false)
 	if err != nil {
@@ -132,7 +138,7 @@ func (p TypedParker) verifyDestination(a Artifact, srcParent int) error {
 	if err := unix.Fstatat(fd.dir, fd.base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	if !sameArtifact(a, &st) {
+	if !sameArtifactAt(a, fd.dir, fd.base, &st) || !artifactRootChecked(a, parkedRoot) {
 		return ErrChanged
 	}
 	return p.sync(srcParent, fd.dir)
@@ -151,7 +157,7 @@ type parentFD struct {
 }
 
 func openParent(rootPath, name string, create bool) (parentFD, error) {
-	root, err := unix.Open(rootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	root, err := unix.Openat2(unix.AT_FDCWD, rootPath, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
 	if err != nil {
 		return parentFD{}, err
 	}
@@ -188,9 +194,19 @@ func openParent(rootPath, name string, create bool) (parentFD, error) {
 	}
 	return parentFD{cur, parts[len(parts)-1]}, nil
 }
-func sameArtifact(a Artifact, st *unix.Stat_t) bool {
-	return a.Dev == uint64(st.Dev) && a.Ino == st.Ino && a.Type == st.Mode&unix.S_IFMT
+func artifactRootChecked(a Artifact, root string) bool {
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return err == nil && (a.Identity.Boot == strings.TrimSpace(string(boot)) || checkedInventoryAncestry(root) == nil)
 }
+
+func sameArtifactAt(a Artifact, parent int, name string, st *unix.Stat_t) bool {
+	if a.Identity == (rootstate.FileIdentity{}) {
+		return false
+	}
+	current, err := inventoryIdentityAt(parent, name, true)
+	return err == nil && current.Device == uint64(st.Dev) && current.Inode == st.Ino && a.Identity.Device == a.Dev && a.Identity.Inode == a.Ino && a.Type == current.Mode&unix.S_IFMT && sameInventoryIdentity(a.Identity, current)
+}
+
 func syncFDs(a, b int) error {
 	if err := unix.Fsync(a); err != nil {
 		return fmt.Errorf("sync source: %w", err)
@@ -206,6 +222,9 @@ func syncFDs(a, b int) error {
 func (p TypedParker) VerifyEmptyDirectory(a Artifact) error {
 	if err := p.validate(); err != nil {
 		return err
+	}
+	if p.CapturePersistent && a.Identity.Boot == "" {
+		return ErrTypedInventory
 	}
 	root, ok := p.Roots[a.Root]
 	if !ok || !managedName(a.Name) || a.Type != unix.S_IFDIR {
@@ -226,7 +245,7 @@ func (p TypedParker) VerifyEmptyDirectory(a Artifact) error {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	if !sameArtifact(a, &st) {
+	if !sameArtifactAt(a, parent.dir, parent.base, &st) || !artifactRootChecked(a, root) {
 		return ErrChanged
 	}
 	if names, err := f.Readdirnames(1); len(names) != 0 || !errors.Is(err, io.EOF) {

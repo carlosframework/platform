@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -54,7 +55,11 @@ func TestStartupServesWhileSweepAndRecoveryWait(t *testing.T) {
 	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.example.com")
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "slow sweep and recovery", true: "unreachable instance control"}[fail], func(t *testing.T) {
-			dd := t.TempDir()
+			dd, err := os.MkdirTemp(os.TempDir(), "startup-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(dd) })
 			reg, err := registry.Open(filepath.Join(dd, "registry.db"))
 			if err != nil {
 				t.Fatal(err)

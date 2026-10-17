@@ -27,6 +27,7 @@ import (
 // ClaimLaunchInputs is an in-process adapter result, never a new persisted
 // held-input format. The moves adapter retains its MoveInputs and manifest.
 type ClaimLaunchInputs struct {
+	Unit             *hostbox.UnitLaunchInputs
 	claimWrite       func(hostclaim.Observed, hostclaim.Observed) error
 	Roles            []string
 	Identity         hostwrite.Identity
@@ -257,7 +258,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if err := w.admitsOperation(o, p, writer.Box); err != nil {
 			return err
 		}
-		if rt.Seed != "" || rt.Backing != "" || rt.Unit != "" || rt.IsSidecar() || rt.Tunnel != "" {
+		if rt.Seed != "" || rt.IsSidecar() || rt.Tunnel != "" {
 			return hostbox.ErrUnsupported
 		}
 		prior, _, err := w.pendingRecovery(call, o)
@@ -267,6 +268,9 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		in, err := w.Inputs.Select(call, rt, prior, p)
 		if err != nil {
 			return err
+		}
+		if (rt.Unit != "" || rt.Backing != "") && in.Unit == nil {
+			return hostbox.ErrUnsupported
 		}
 		if len(in.Roles) != 1 || in.Roles[0] != "main" || in.Executable == "" || len(in.ExecutableSHA256) != 64 || in.DBPath == "" || in.Identity.Config == "" || in.Identity.Release == "" || in.Admission.Mode != "cold" || (in.Baseline == nil && !in.Empty) {
 			return hostbox.ErrUnsupported
@@ -965,6 +969,9 @@ func (w *ClaimWakeAssembly) readiness(o hostclaim.Observed, p activator.StartPol
 			launch := a.launch
 			a.mu.Unlock()
 			if launch != nil && launch.Root != nil {
+				if in.Unit != nil {
+					return nil
+				}
 				return claimPollReady(ctx, rt.Socket, "http://carlos/", func(conn net.Conn) error { return launch.PeerInRole(ctx, conn, cmd) }, func(status int) bool { return status < 500 })
 			}
 			return w.Ready(ctx, cmd, rt, in)

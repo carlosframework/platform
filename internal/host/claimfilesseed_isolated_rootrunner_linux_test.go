@@ -94,8 +94,8 @@ func rootFilesSeedIsolatedWitness(t *testing.T, binary string, twoHosts ...bool)
 			t.Fatal("refuse existing fixture path", dir, err)
 		}
 		t.Cleanup(func() { os.RemoveAll(dir) })
-		if dir == "/data" && strings.HasPrefix(t.Name(), "TestRootRebootFilesSeedTwoHostRenumber") {
-			seedRunnerRenumberDisk(t)
+		if dir == "/data" && strings.HasPrefix(t.Name(), "TestRootRebootFilesSeedTwoHost") {
+			seedRunnerRebootDisk(t)
 		}
 	}
 	account, err := user.Lookup("carlos")
