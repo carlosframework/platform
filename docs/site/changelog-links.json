@@ -1,5 +1,29 @@
 {
   "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "v0.28.0": {
+    "`carlos run` runs one of your app's commands against one instance.": [
+      "carlos-run"
+    ],
+    "New instances can start from a copy of another instance's database.": [
+      "seeded-instances"
+    ],
+    "The download is smaller again.": [
+      "fix-binary-size-275"
+    ],
+    "Roll the boxes first, then every console.": [
+      "carlos-run"
+    ],
+    "Give the console room for run uploads.": [
+      "carlos-run"
+    ],
+    "Seeded instances stay off until you publish the seeds floor.": [
+      "seeded-instances"
+    ],
+    "The host claim is still off.": [
+      "feat/claim-root-trusted-state-p3",
+      "feat/claim-files-backfill"
+    ]
+  },
   "v0.27.3": {
     "Restarting the edge no longer leaves an instance unreachable for 15 minutes.": [
       "fix-shutdown-lease-292"
