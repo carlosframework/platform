@@ -896,6 +896,35 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-console-invite-delivery.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay claim-untagged-pointer (install-channel --policy takes
+	// --identity, the published release identity, because the channel
+	// pointer carlos system update writes before a floor is published
+	// carries no release tag; controller ruling R1), loaded last, under
+	// census-ruling-claim-untagged-pointer (platform-1e, accepted as
+	// proposed; docs/superpowers/notes/census-proposal-claim-untagged-pointer.md):
+	// channelInstall.run and openChannelPolicy re-pinned with corrected
+	// bases at unchanged digests, sites and class F,J4, and the internal/host
+	// envelope re-pinned. It adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-untagged-pointer.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-untagged-pointer-fix1 (review fix round 1: a
+	// missing identity object gets its own refusal; openChannelPolicy's
+	// comment names both files), loaded last. Envelope only. Under
+	// census-ruling-claim-untagged-pointer-fix1 (platform-1e, accepted as
+	// proposed; docs/superpowers/notes/census-proposal-claim-untagged-pointer.md,
+	// "Fix round 1"). The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-untagged-pointer-fix1.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-untagged-pointer-fix2 (Paul's copy approval
+	// applied: the re-approved RHB-C19 usage), loaded last. Envelope only.
+	// Under census-ruling-claim-untagged-pointer-fix2 (platform-1e, accepted
+	// as proposed; docs/superpowers/notes/census-proposal-claim-untagged-pointer.md,
+	// "Fix round 2"). The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-untagged-pointer-fix2.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	seal = "53b3cbb6f46d657ce32f49dad84dae79316c80da949ccf37273833eef5c5b2d7"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)

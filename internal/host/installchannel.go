@@ -53,10 +53,23 @@ import (
 // carlos.prev, the release before, is replaced by that artifact
 // (refreshPrev), because guard-arm requires both slots to be the
 // identity's release. Without --policy nothing here changes.
+//
+// --identity FILE (claim trial, untagged-pointer ruling R1) goes with
+// --policy, and only with it. FILE is exactly what `carlos system claims run`
+// publish-identity writes. The channel pointer `carlos system update` writes
+// before a floor is published carries no release tag (the console tags a
+// release only once a floor is published), so with --policy the release's
+// identity is never found through the pointer: --identity must verify under
+// CARLOS_RELEASE_PUBKEY, be byte for byte the object published under its own
+// tag, and name the version and this platform's artifact sha256 the verified
+// pointer names (and its tag, if the pointer carries one). That identity is
+// the one the floor is checked against and the one kept for guard-arm.
 
-const installChannelUsage = "usage: carlos system install-channel [--policy FILE]\n\nInstall the release this box's channel names, as root, on a box that has none yet.\n"
+const installChannelUsage = "usage: carlos system install-channel [--policy FILE --identity FILE]\n\nInstall the release this box's channel names, as root, on a box that has none yet.\n"
 
 const installChannelPolicyFlag = "the armed policy carlos system claims run sign-policy wrote, used as the host floor until one is published"
+
+const installChannelIdentityFlag = "the release identity carlos system claims run publish-identity wrote, used with --policy in place of the channel's release tag"
 
 const installChannelNotRoot = "carlos system install-channel runs as root: it installs the platform binary"
 
@@ -76,6 +89,9 @@ type channelInstall struct {
 	own     func(path string) error
 	// policy is --policy's file, byte for byte; nil without the flag.
 	policy []byte
+	// identity is --identity's file, byte for byte; set with policy and
+	// only with it.
+	identity []byte
 }
 
 // slotKind is what one protected slot holds (slotState).
@@ -99,10 +115,15 @@ type channelInstalled struct {
 func RunSystemInstallChannel(args []string) {
 	fs := flag.NewFlagSet("system install-channel", flag.ExitOnError)
 	policyPath := fs.String("policy", "", installChannelPolicyFlag)
+	identityPath := fs.String("identity", "", installChannelIdentityFlag)
 	fs.Usage = cliflag.Usage(fs, installChannelUsage)
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 {
 		fs.Usage()
+		os.Exit(2)
+	}
+	if (*policyPath == "") != (*identityPath == "") {
+		fmt.Fprintln(os.Stderr, errChannelPolicyIdentity)
 		os.Exit(2)
 	}
 	if os.Geteuid() != 0 {
@@ -114,16 +135,12 @@ func RunSystemInstallChannel(args []string) {
 		fmt.Fprintln(os.Stderr, fmt.Sprintf("%s=%q is not a channel, so nothing was installed", systemChannelEnv, invalid))
 		os.Exit(1)
 	}
-	var policy []byte
-	if *policyPath != "" {
-		raw, err := readChannelPolicy(*policyPath)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		policy = raw
+	policy, identity, err := readChannelInputs(*policyPath, *identityPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	in := newChannelInstall(channel, policy)
+	in := newChannelInstall(channel, policy, identity)
 	got, err := in.run(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -140,12 +157,20 @@ const channelPolicyLimit = 64 << 10
 // alike before and after its signature is checked.
 var errChannelPolicy = errors.New("the --policy file is not an armed policy signed for this deployment, so nothing was installed")
 
+// errChannelPolicyIdentity refuses --policy without --identity, or
+// --identity without --policy.
+var errChannelPolicyIdentity = errors.New("--policy and --identity go together, so nothing was installed")
+
+// errChannelIdentity is --identity's refusal of a file that is not a release
+// identity signed under the box's release key.
+var errChannelIdentity = errors.New("the --identity file is not a release identity signed for this deployment, so nothing was installed")
+
 // newChannelInstall is the production run. The --policy path refreshes
 // carlos.prev as an update does, so its applier reads the root
 // participation census as the update's does (systemapply.go): on a census
 // box it takes the root moves floor branch, where a floor step that fails
 // fails (fix round 1, I2). Without --policy the applier is as it was.
-func newChannelInstall(channel string, policy []byte) channelInstall {
+func newChannelInstall(channel string, policy, identity []byte) channelInstall {
 	in := channelInstall{
 		a: &systemApplier{ops: productionSysOps(), openStore: openSystemStore, channel: channel, optDir: release.OptDir(),
 			dataDir: dataDir(), etcDir: "/etc", build: version.Build, platform: runtime.GOOS + "-" + runtime.GOARCH},
@@ -153,13 +178,35 @@ func newChannelInstall(channel string, policy []byte) channelInstall {
 		fetchTo: func(ctx context.Context, s release.Store, key, dst, sha string) error {
 			return release.FetchToFile(ctx, s, key, dst, systemArtifactLimit, sha)
 		},
-		own:    ownByService,
-		policy: policy,
+		own:      ownByService,
+		policy:   policy,
+		identity: identity,
 	}
 	if policy != nil {
 		in.a.rootMoves = rootMovesFloorIdentity
 	}
 	return in
+}
+
+// readChannelInputs reads --policy's and --identity's files, before the lock
+// or any store read: both or neither (errChannelPolicyIdentity), the policy
+// first (readChannelPolicy), then the identity through the same hardened
+// open (openChannelPolicy). The identity is verified once the release key is
+// known (channelIdentity). With neither flag nothing is read.
+func readChannelInputs(policyPath, identityPath string) (policy, identity []byte, err error) {
+	if (policyPath == "") != (identityPath == "") {
+		return nil, nil, errChannelPolicyIdentity
+	}
+	if policyPath == "" {
+		return nil, nil, nil
+	}
+	if policy, err = readChannelPolicy(policyPath); err != nil {
+		return nil, nil, err
+	}
+	if identity, err = openChannelPolicy(identityPath, channelPolicyLimit); err != nil {
+		return nil, nil, fmt.Errorf("the identity %s could not be read, so nothing was installed: %w", identityPath, err)
+	}
+	return policy, identity, nil
 }
 
 // readChannelPolicy reads --policy's file and refuses, before anything else
@@ -238,6 +285,9 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 	var policy *hostfloor.Policy
 	var policyFloor hostfloor.Verified
 	if in.policy != nil {
+		if in.identity == nil {
+			return got, errChannelPolicyIdentity
+		}
 		pol, f, err := channelPolicy(in.policy, pub, in.bucket)
 		if err != nil {
 			return got, errChannelPolicy
@@ -262,10 +312,13 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 	if applied != nil && applied.Version != p.Current.Version {
 		return got, fmt.Errorf("this box already runs %s, so carlos system update installs its releases", applied.Version)
 	}
-	wire, err := in.checkFloor(ctx, p, art, pub, policy, policyFloor)
+	wire, tag, err := in.checkFloor(ctx, p, art, pub, policy, policyFloor)
 	if err != nil {
 		return got, err
 	}
+	// The tag is the identity's: with --policy it is --identity's, which an
+	// untagged pointer cannot name.
+	got.Tag = tag
 	// With --policy, a box whose update has not finished (an open journal,
 	// or an update-begun marker beside the guard) is refused, as guard-arm
 	// refuses it: recovery owns carlos.prev until then (fix round 1, I1).
@@ -383,44 +436,87 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 // refuses: a joining box could not arm its guard without one, and a read
 // that failed says nothing about where the floor is. With --policy
 // (policy non-nil) the policy's verified floor is the floor instead
-// (policyFloorPublished).
-func (in channelInstall) checkFloor(ctx context.Context, p *release.SystemPointer, art release.SystemArtifact, pub ed25519.PublicKey, policy *hostfloor.Policy, policyFloor hostfloor.Verified) ([]byte, error) {
+// (policyFloorPublished), and the identity is --identity's, never one found
+// through the pointer's tag (channelIdentity). The tag returned is the
+// identity's.
+func (in channelInstall) checkFloor(ctx context.Context, p *release.SystemPointer, art release.SystemArtifact, pub ed25519.PublicKey, policy *hostfloor.Policy, policyFloor hostfloor.Verified) ([]byte, string, error) {
 	s := in.a.store
 	var floor hostfloor.Verified
+	var wire []byte
+	tag := p.Current.ReleaseTag
 	if policy != nil {
 		if err := policyFloorPublished(ctx, s, *policy); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		floor = policyFloor
+		var err error
+		if wire, tag, err = in.channelIdentity(ctx, s, p, art, pub); err != nil {
+			return nil, "", err
+		}
 	} else {
 		raw, _, err := s.Get(ctx, hostfloor.Key)
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, errors.New("no host floor is published, so this box could not arm its guard and nothing was installed")
+			return nil, "", errors.New("no host floor is published, so this box could not arm its guard and nothing was installed")
 		}
 		if err != nil {
-			return nil, fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
+			return nil, "", fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
 		}
 		auth, _, err := s.Get(ctx, hostfloor.AuthKey)
 		if err != nil {
-			return nil, fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
+			return nil, "", fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
 		}
 		floor, err = hostfloor.Verify(pub, in.bucket, raw, auth)
 		if err != nil {
-			return nil, fmt.Errorf("the host floor does not verify, so nothing was installed: %w", err)
+			return nil, "", fmt.Errorf("the host floor does not verify, so nothing was installed: %w", err)
+		}
+		key, err := release.IdentityKey(p.Current.ReleaseTag)
+		if err != nil {
+			return nil, "", fmt.Errorf("the %s channel names %s with no release tag, so nothing was installed", in.a.channel, p.Current.Version)
+		}
+		wire, _, err = s.Get(ctx, key)
+		if err != nil {
+			return nil, "", fmt.Errorf("the release identity for %s could not be read, so nothing was installed: %w", p.Current.ReleaseTag, err)
 		}
 	}
-	key, err := release.IdentityKey(p.Current.ReleaseTag)
-	if err != nil {
-		return nil, fmt.Errorf("the %s channel names %s with no release tag, so nothing was installed", in.a.channel, p.Current.Version)
-	}
-	wire, _, err := s.Get(ctx, key)
-	if err != nil {
-		return nil, fmt.Errorf("the release identity for %s could not be read, so nothing was installed: %w", p.Current.ReleaseTag, err)
-	}
 	if err := hostfloor.CheckImage(pub, floor, wire, p.Current.Version, in.a.platform, art.SHA256); err != nil {
-		return nil, fmt.Errorf("%s (%s) is below the host floor %s or is not the release its identity names, so nothing was installed", p.Current.Version, p.Current.ReleaseTag, floor.Floor.MinRelease)
+		return nil, "", fmt.Errorf("%s (%s) is below the host floor %s or is not the release its identity names, so nothing was installed", p.Current.Version, tag, floor.Floor.MinRelease)
 	}
-	return wire, nil
+	return wire, tag, nil
+}
+
+// channelIdentity is --identity's check (untagged-pointer ruling R1), once
+// the release key is known: the file verifies as a release identity under
+// it, is byte for byte the object published at release.IdentityKey of its
+// own tag (none published under it is its own refusal), and names what the
+// verified pointer names: the same version and
+// the same sha256 for this platform's artifact, and, when the pointer
+// carries a release tag, that tag. It returns the identity's bytes and tag.
+// Nothing is read through the pointer's tag.
+func (in channelInstall) channelIdentity(ctx context.Context, s release.Store, p *release.SystemPointer, art release.SystemArtifact, pub ed25519.PublicKey) ([]byte, string, error) {
+	id, err := release.VerifySystemIdentity(pub, in.identity)
+	if err != nil {
+		return nil, "", errChannelIdentity
+	}
+	tag := id.Current.ReleaseTag
+	key, err := release.IdentityKey(tag)
+	if err != nil {
+		return nil, "", errChannelIdentity
+	}
+	published, _, err := s.Get(ctx, key)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, "", fmt.Errorf("the release identity for %s could not be read, so nothing was installed: %w", tag, err)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("no release identity is published for %s, so nothing was installed", tag)
+	}
+	if !bytes.Equal(published, in.identity) {
+		return nil, "", fmt.Errorf("the --identity file is not the identity published for %s, so nothing was installed", tag)
+	}
+	router, ok := id.Current.Artifacts[in.a.platform]
+	if !ok || router.SHA256 != art.SHA256 || id.Current.Version != p.Current.Version || p.Current.ReleaseTag != "" && p.Current.ReleaseTag != tag {
+		return nil, "", fmt.Errorf("the --identity file names %s (%s), not the release the %s channel names, so nothing was installed", id.Current.Version, tag, in.a.channel)
+	}
+	return in.identity, tag, nil
 }
 
 // policyFloorPublished checks --policy against what the bucket holds: no

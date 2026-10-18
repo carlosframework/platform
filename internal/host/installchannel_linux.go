@@ -38,10 +38,11 @@ func ownDir(path string, uid, gid int) error {
 	return unix.Fchown(fd, uid, gid)
 }
 
-// openChannelPolicy reads --policy's file: opened with O_NOFOLLOW (a
-// symlink is refused, never followed) and O_NONBLOCK (a FIFO never blocks
-// the open), fstat'd to be a regular file of at most limit bytes, and only
-// then read, from the descriptor, up to limit.
+// openChannelPolicy reads each operator-staged file install-channel --policy
+// takes, the --policy file and the --identity file (readChannelInputs):
+// opened with O_NOFOLLOW (a symlink is refused, never followed) and
+// O_NONBLOCK (a FIFO never blocks the open), fstat'd to be a regular file of
+// at most limit bytes, and only then read, from the descriptor, up to limit.
 func openChannelPolicy(path string, limit int64) ([]byte, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {

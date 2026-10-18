@@ -55,16 +55,24 @@ func updatedChannelBox(t *testing.T) (f *channelFixture, old []byte) {
 // fetch and request (systemLeg), then the real apply.
 func applyChannelUpdate(t *testing.T, f *channelFixture, version string, body []byte, identity bool) {
 	t.Helper()
-	ctx := context.Background()
-	if identity {
-		f.publish(t, version, body)
-	} else {
+	applyChannelUpdateWith(t, f, version, body, func() {
+		if identity {
+			f.publish(t, version, body)
+			return
+		}
 		rel := release.SystemRelease{Version: version, ReleaseTag: version, MovesProtocol: 1, Artifacts: map[string]release.SystemArtifact{
 			"linux-arm64": {Key: release.SystemArtifactKey(version, "linux-arm64"), SHA256: hostfloor.Digest(body)}}}
-		if _, err := release.PromoteSystem(ctx, f.store, release.RootSigner(f.priv), "router", "stable", rel, release.SystemPromoteOptions{}); err != nil {
+		if _, err := release.PromoteSystem(context.Background(), f.store, release.RootSigner(f.priv), "router", "stable", rel, release.SystemPromoteOptions{}); err != nil {
 			t.Fatal(err)
 		}
-	}
+	})
+}
+
+// applyChannelUpdateWith is applyChannelUpdate with the promote given.
+func applyChannelUpdateWith(t *testing.T, f *channelFixture, version string, body []byte, promote func()) {
+	t.Helper()
+	ctx := context.Background()
+	promote()
 	p, _, err := release.GetSystemPointer(ctx, f.store, f.pub, release.SystemComponentRouter, "stable")
 	if err != nil {
 		t.Fatal(err)
@@ -154,6 +162,7 @@ func TestInstallChannelPolicyArmsAnUpdatedBoxAtTheChannelHead(t *testing.T) {
 	applied, _ := os.ReadFile(f.a.file("applied.json"))
 	seen, _ := os.ReadFile(f.a.file("seen.json"))
 	f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	f.in.identity = f.identityOf(t, "v1.4.0")
 	got, err := f.in.run(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -241,9 +250,11 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 	}{
 		{"signed by another key", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, otherKey, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 		}, "the --policy file is not an armed policy signed for this deployment, so nothing was installed"},
 		{"for another bucket", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "another-bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 		}, "the --policy file is not an armed policy signed for this deployment, so nothing was installed"},
 		{"re-indented", func(t *testing.T, f *channelFixture) {
 			var b bytes.Buffer
@@ -251,12 +262,15 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.in.policy = b.Bytes()
+			f.in.identity = f.identityOf(t, "v1.4.0")
 		}, "the --policy file is not an armed policy signed for this deployment, so nothing was installed"},
 		{"unpublished mode", func(t *testing.T, f *channelFixture) {
 			f.in.policy = []byte(`{"schema":1,"deployment_bucket":"bucket","mode":"unpublished"}`)
+			f.in.identity = f.identityOf(t, "v1.4.0")
 		}, "the --policy file is not an armed policy signed for this deployment, so nothing was installed"},
 		{"an armed guard", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			if err := os.MkdirAll(systemGuardDir(f.a.optDir), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -266,19 +280,23 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 		}, "this box's host lifecycle guard is armed, so carlos system update installs its releases"},
 		{"another release", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			f.publish(t, "v1.5.0", []byte("#!/bin/sh\necho carlos v1.5.0\n"))
 		}, "this box already runs v1.4.0, so carlos system update installs its releases"},
 		{"below the floor", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v2.0.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 		}, "v1.4.0 (v1.4.0) is below the host floor v2.0.0 or is not the release its identity names, so nothing was installed"},
 		{"another floor published", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			if err := hostfloor.Publish(context.Background(), f.store, release.RootSigner(f.priv), "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.3.0"}); err != nil {
 				t.Fatal(err)
 			}
 		}, "the published host floor is not the floor in the --policy file, so nothing was installed"},
 		{"another floor half published", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			_, auth, err := hostfloor.Authorize(release.RootSigner(f.priv), "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.3.0"})
 			if err != nil {
 				t.Fatal(err)
@@ -289,6 +307,7 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 		}, "the published host floor is not the floor in the --policy file, so nothing was installed"},
 		{"an unreadable floor", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			open := f.a.openStore
 			f.a.openStore = func(ctx context.Context) (release.Store, ed25519.PublicKey, error) {
 				s, k, err := open(ctx)
@@ -297,12 +316,14 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 		}, "the host floor could not be read, so nothing was installed: door restarting"},
 		{"a foreign carlos", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			if err := os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1.4.0 rebuilt\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}, "%opt%/carlos holds a build this command did not install, so nothing was installed"},
 		{"a symlinked carlos.prev", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			elsewhere := filepath.Join(t.TempDir(), "carlos.prev")
 			if err := os.Rename(systemPrevPath(f.a.optDir), elsewhere); err != nil {
 				t.Fatal(err)
@@ -313,12 +334,14 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 		}, "%opt%/carlos.prev holds a build this command did not install, so nothing was installed"},
 		{"an unreadable install record", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			if err := os.WriteFile(f.a.file("applied.json"), []byte("{"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}, "this box's install record could not be read, so nothing was installed: unexpected end of JSON input"},
 		{"a carlos.prev that is a directory", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			if err := os.Remove(systemPrevPath(f.a.optDir)); err != nil {
 				t.Fatal(err)
 			}
@@ -328,6 +351,7 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 		}, "%opt%/carlos.prev holds a build this command did not install, so nothing was installed"},
 		{"an unreadable guard", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			if err := os.MkdirAll(systemGuardDir(f.a.optDir), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -337,12 +361,14 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 		}, "this box's host lifecycle guard could not be read, so nothing was installed: hostfloor: authenticated floor required"},
 		{"an open update journal", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			if err := os.WriteFile(f.a.file("journal.json"), []byte("{}"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}, "an update on this box has not finished, so nothing was installed: %opt%/system/router/journal.json is open; let the update finish or recover first"},
 		{"an update-begun marker", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			if err := os.MkdirAll(systemGuardDir(f.a.optDir), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -352,6 +378,7 @@ func TestInstallChannelPolicyRefusals(t *testing.T) {
 		}, "an update on this box has not finished, so nothing was installed: %opt%/system/guard/" + updateBegunFile + " is present; let the update finish or recover first"},
 		{"a census that cannot be read", func(t *testing.T, f *channelFixture) {
 			f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+			f.in.identity = f.identityOf(t, "v1.4.0")
 			f.a.rootMoves = func() (rootFloorIdentity, bool, error) {
 				return rootFloorIdentity{}, true, errors.New("census unreadable")
 			}
@@ -388,6 +415,7 @@ func TestInstallChannelPolicyInstallsAFreshBoxBeforeTheFloor(t *testing.T) {
 		t.Fatalf("without --policy: %v", err)
 	}
 	f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	f.in.identity = f.identityOf(t, "v1.4.0")
 	got, err := f.in.run(ctx)
 	if err != nil || got.Already || got.Replaced {
 		t.Fatalf("%+v %v", got, err)
@@ -408,6 +436,7 @@ func TestInstallChannelPolicyInstallsAFreshBoxBeforeTheFloor(t *testing.T) {
 	// A hand-rolled slot is still refused with --policy.
 	g := newChannelFixture(t, "")
 	g.in.policy = signedPolicy(t, g.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	g.in.identity = g.identityOf(t, "v1.4.0")
 	if err := os.WriteFile(systemPrevPath(g.a.optDir), []byte("#!/bin/sh\necho hand rolled\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -437,6 +466,7 @@ func TestInstallChannelPolicyFailsWhenThePrevRecordCannotBeWritten(t *testing.T)
 	f, _ := updatedChannelBox(t)
 	ctx := context.Background()
 	f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	f.in.identity = f.identityOf(t, "v1.4.0")
 	restore := failPrevRecord(t)
 	got, err := f.in.run(ctx)
 	if err == nil || err.Error() != prevRecordRefusal || got.Replaced || got.Already {
@@ -479,6 +509,7 @@ func TestInstallChannelPolicyCompletesACutOffRefreshOverAMatchingIdentity(t *tes
 	f := newChannelFixture(t, "")
 	ctx := context.Background()
 	f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	f.in.identity = f.identityOf(t, "v1.4.0")
 	if got, err := f.in.run(ctx); err != nil || got.Already || got.Replaced {
 		t.Fatalf("install A: %+v %v", got, err)
 	}
@@ -564,6 +595,7 @@ func TestInstallChannelPolicyFillsAnAbsentPrev(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	f.in.identity = f.identityOf(t, "v1.4.0")
 	got, err := f.in.run(context.Background())
 	if err != nil || got.Replaced || got.Already {
 		t.Fatalf("%+v %v", got, err)
@@ -587,6 +619,7 @@ func TestInstallChannelPolicyTakesTheCensusBranch(t *testing.T) {
 	}
 	f, _ := updatedChannelBox(t)
 	f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	f.in.identity = f.identityOf(t, "v1.4.0")
 	f.a.rootMoves = func() (rootFloorIdentity, bool, error) {
 		return rootFloorIdentity{Deployment: "bucket", Box: "box", Enrollment: "en"}, true, nil
 	}
@@ -597,10 +630,10 @@ func TestInstallChannelPolicyTakesTheCensusBranch(t *testing.T) {
 	if after := boxFiles(t, f); !equalFiles(before, after) {
 		t.Fatalf("changed: %v", diffFiles(before, after))
 	}
-	if newChannelInstall("stable", nil).a.rootMoves != nil {
+	if newChannelInstall("stable", nil, nil).a.rootMoves != nil {
 		t.Fatal("the no-policy applier reads the census")
 	}
-	if newChannelInstall("stable", []byte("{}")).a.rootMoves == nil {
+	if newChannelInstall("stable", []byte("{}"), []byte("{}")).a.rootMoves == nil {
 		t.Fatal("the --policy applier does not read the census")
 	}
 }
@@ -613,6 +646,7 @@ func abaReturn(t *testing.T) *channelFixture {
 	t.Helper()
 	f := newChannelFixture(t, "")
 	f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	f.in.identity = f.identityOf(t, "v1.4.0")
 	if got, err := f.in.run(context.Background()); err != nil || got.Already || got.Replaced {
 		t.Fatalf("install A: %+v %v", got, err)
 	}

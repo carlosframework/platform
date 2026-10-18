@@ -48,6 +48,7 @@ func TestRootInstallChannelPolicyCensusBox(t *testing.T) {
 		return release.FetchToFile(ctx, s, key, dst, systemArtifactLimit, sha)
 	}, own: func(string) error { return nil }}
 	f.in.policy = signedPolicy(t, f.priv, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.4.0"})
+	f.in.identity = f.identityOf(t, "v1.4.0")
 	got, err := f.in.run(context.Background())
 	if err != nil || !got.Replaced {
 		t.Fatalf("install-channel --policy on a census box: %+v %v", got, err)

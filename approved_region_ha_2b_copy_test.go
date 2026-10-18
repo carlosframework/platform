@@ -70,7 +70,8 @@ func TestRegionHA2bBuiltCopyIsApplied(t *testing.T) {
 	rows := builtRows(mustParseRegionHA2bRecord(t), regionHA2bCopyBuilt)
 	// A table cell holds one line, so in this record a row's text writes a
 	// newline as \n: RHB-C19, the install-channel usage Paul re-approved on
-	// 2026-10-18 (claim-prev-rehearsal), is two lines and a blank one.
+	// 2026-10-18 (claim-prev-rehearsal, then claim-untagged-pointer), is two
+	// lines and a blank one.
 	for i := range rows {
 		rows[i].Text = strings.ReplaceAll(rows[i].Text, `\n`, "\n")
 	}

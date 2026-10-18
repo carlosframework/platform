@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -493,4 +494,49 @@ func TestSystemFeedIsAllThreeFieldsOrNone(t *testing.T) {
 			t.Errorf("%s: systemFeed() = %+v, want %+v", c.name, got, c.want)
 		}
 	}
+}
+
+// TestSystemUpdateWritesAnUntaggedPointerBeforeTheFloor pins the channel
+// pointer `carlos system update --version <tag>` writes while no host floor
+// is published (the claim trial's dev pointers on v0.28.3, untagged-pointer
+// ruling R2): the release as the door resolved it, {Version, Source
+// "release:<tag>", Artifacts}, and nothing else. No release tag, no moves
+// protocol and no console artifacts, because reserveHostUpdate tags a
+// release only once a floor is published. internal/host's install-channel
+// tests and the root-runner activation witness promote exactly this shape.
+func TestSystemUpdateWritesAnUntaggedPointerBeforeTheFloor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	arm := []byte("ELF arm64")
+	systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": arm})
+	seedBox(t, fx, "ie", "linux-arm64", "stable", "v0.17.0")
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-untagged")
+	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "stable", "version": "v0.18.0", "spread": "0s"}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("update = %d %v", st, out)
+	}
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != "" {
+		t.Fatalf("job failed: %v", job)
+	}
+	p, _, err := release.GetSystemPointer(context.Background(), fx.rel, fx.pub, "router", "stable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sha256.Sum256(arm)
+	want := release.SystemRelease{Version: "v0.18.0", Source: "release:v0.18.0", ReleasedAt: p.Current.ReleasedAt,
+		Artifacts: map[string]release.SystemArtifact{"linux-arm64": {Key: release.SystemArtifactKey("v0.18.0", "linux-arm64"), SHA256: hex.EncodeToString(s[:])}}}
+	if !reflect.DeepEqual(p.Current, want) || p.Spread != "0s" {
+		t.Fatalf("pointer current = %+v spread %s, want %+v", p.Current, p.Spread, want)
+	}
+	if _, err := release.VerifySystemIdentity(fx.pub, mustGetObject(t, fx, release.SystemPointerKey("router", "stable"))); err == nil {
+		t.Fatal("an untagged pointer verified as a release identity")
+	}
+}
+
+func mustGetObject(t *testing.T, fx *consoleFixture, key string) []byte {
+	t.Helper()
+	raw, _, err := fx.rel.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }

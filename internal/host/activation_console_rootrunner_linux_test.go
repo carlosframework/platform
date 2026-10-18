@@ -35,6 +35,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -94,33 +95,48 @@ type activationPhaseResult struct {
 }
 
 // The claim trial's steps 6 and 7, rehearsed on a box the platform made
-// (prev-rehearsal ruling R2). Nothing on the box is written by hand but what
-// the region-host README's four steps write (the first binary and host.env)
-// and the box-only console.service with its database:
+// (prev-rehearsal ruling R2) with no hand-made input on the trial's path
+// (untagged-pointer ruling R2). Every pointer, identity, floor, policy,
+// roster and slot comes from the platform's own commands and code paths, as
+// on dev:
 //
 //   - the box is installed at v0.9.0 (README steps 1 to 4: the binary,
-//     host.env, `carlos bootstrap`, the edge), and the real agent and
-//     `carlos system apply`, run by carlos-system-update.service, update it
-//     to v1.0.0, leaving v0.9.0 in carlos.prev, as on the trial's boxes;
+//     host.env, `carlos bootstrap`, the edge);
+//   - the operator's system promote of v1.0.0 is an in-process store.Put of
+//     the artifact (scaffolding) and release.PromoteSystem with the untagged
+//     release {Version, Source "release:<tag>", Artifacts}, so the pointer
+//     carries no release tag and no moves protocol, as dev's v0.28.3
+//     pointers do. It is tied to `carlos system update`'s door only through
+//     the console's TestSystemUpdateWritesAnUntaggedPointerBeforeTheFloor,
+//     which drives the real door with no floor and pins that shape. The real agent and `carlos system apply` then update the box
+//     to v1.0.0, leaving v0.9.0 in carlos.prev;
 //   - its AWS identity record is published by `carlos system box
-//     publish-record` as the agent user, as step 5.0 runs it;
-//   - the roster is made by `claims run` initialize to enroll-console, and
-//     the box and its console are enrolled with the runner's real AWS
-//     identity;
-//   - the trial's 6.2 stop is reproduced, then `install-channel --policy`
-//     makes carlos.prev the release (R1), and step 6 and step 7 run as the
-//     runbook gives them, with the real agent's box reports as evidence.
+//     publish-record` as the agent user (step 5.0);
+//   - the console release is step 5.0a's: `carlos channels digests on`,
+//     `carlos ship` and `carlos promote` run by the operator's CLI, and the
+//     box stages the promoted head through the adopt pass's staging
+//     (release.StageSignedHead) into /opt/carlos/versions;
+//   - the roster is made by `claims run` initialize to enroll-console, with
+//     the runner's real AWS identity; sign-policy is the real binary;
+//     publish-identity is claims run's own producing path
+//     (reserveActivationOutput, runProducingPhase, activationRunner) with
+//     only the sums key swapped, because the vendor key cannot sign a
+//     fixture (the real binary's refusal of the fixture sums is checked);
+//   - the trial's 6.2 stop is reproduced, then `install-channel --policy
+//     --identity` (R1) makes carlos.prev the release over the untagged
+//     pointer, and step 6 and step 7 run as the runbook gives them, with
+//     the real agent's box reports as evidence.
 //
 // One AWS instance can be enrolled as one box only (boxid refuses a second
 // reference for an instance), so this box is both the trial's hosting box
 // and its console box: guard-arm runs in leo's form, then in sophie's.
-// Fixtures that remain: the loopback S3 bucket, the console release (shipped
-// and promoted in-process with the production functions), publish-identity's
-// sums key (the vendor key cannot sign a fixture; the real binary's refusal
-// of the fixture sums is checked), the console's versions tree, the console
-// unit and database, and the claim state behind the authenticated reset.
-// Network: every carlos unit gets a runtime drop-in allowing only loopback
-// and the instance metadata service.
+// What the witness still writes itself, all outside the trial's path, is
+// listed in the untagged-pointer report: the loopback S3 bucket, the
+// operator's inputs (host.env, the first binary, plan files, floor.json, the
+// fixture sums), the file transfers the runbook does with box_put and jq,
+// the console unit and its database, and the claim state behind the
+// authenticated reset after step 7. Network: every carlos unit gets a
+// runtime drop-in allowing only loopback and the instance metadata service.
 func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	if os.Geteuid() != 0 || len(activationConsoleImage) == 0 || len(activationCarlosImage) == 0 || len(activationCarlosOldImage) == 0 {
 		t.Fatal("requires root and embedded activation binaries")
@@ -286,13 +302,23 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 		write("/run/systemd/system/"+u+".d/10-rootrunner-network.conf", []byte("[Service]\nIPAddressDeny=any\nIPAddressAllow=127.0.0.1 169.254.169.254\n"), 0644)
 	}
 	ctl("daemon-reload")
-	// The operator promotes v1.0.0 on the box's channel, as the console's
-	// system update door does.
+	// The operator's promote of v1.0.0, before any floor is published. This
+	// is not the console door or the carlos system update CLI: it is an
+	// in-process store.Put of the artifact (scaffolding, standing in for the
+	// door's mirror) and release.PromoteSystem with the untagged release
+	// {Version, Source "release:<tag>", Artifacts}. That shape is tied to the
+	// real door only through the console's
+	// TestSystemUpdateWritesAnUntaggedPointerBeforeTheFloor, which drives the
+	// door with no floor and pins exactly this pointer.
 	artifact := release.SystemArtifact{Key: release.SystemArtifactKey("v1.0.0", "linux-arm64"), SHA256: hostfloor.Digest(activationCarlosImage)}
 	_, err := store.Put(ctx, artifact.Key, activationCarlosImage, "")
 	check(err)
-	_, err = release.PromoteSystem(ctx, store, signer, release.SystemComponentRouter, "stable", release.SystemRelease{Version: "v1.0.0", ReleaseTag: "v1.0.0", MovesProtocol: 1, Artifacts: map[string]release.SystemArtifact{"linux-arm64": artifact}}, release.SystemPromoteOptions{Actor: "root-runner"})
+	_, err = release.PromoteSystem(ctx, store, signer, release.SystemComponentRouter, "stable", release.SystemRelease{Version: "v1.0.0", Source: "release:v1.0.0", Artifacts: map[string]release.SystemArtifact{"linux-arm64": artifact}}, release.SystemPromoteOptions{Actor: "operator@example.test"})
 	check(err)
+	// The pointer is dev's: no release tag, no moves protocol.
+	if p, _, e := release.GetSystemPointer(ctx, store, pub, release.SystemComponentRouter, "stable"); e != nil || p.Current.ReleaseTag != "" || p.Current.MovesProtocol != 0 || p.Current.Source != "release:v1.0.0" {
+		t.Fatal("the operator's promote is not the untagged pointer the trial found", p, e)
+	}
 	// Step 4: the edge. Its agent finds the promote, fetches the build and
 	// asks root, and carlos-system-update.service applies it.
 	ctl("start", "carlos-edge.service")
@@ -438,73 +464,112 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	if o := refresh(); o.Roster.Consoles[consoleID].Compute == nil || len(o.Roster.Boxes) != 1 {
 		t.Fatal("inspect", o.Roster)
 	}
-	// The box's staged inputs (/root/claim-trial on the trial's boxes).
+	// The box's staged inputs (/root/claim-trial on the trial's boxes). The
+	// enrollment file is 5.1's jq over the signer's inspect output,
+	// '{box:$box,enrollment:.roster.boxes[$box].enrollment,instance_id:.roster.boxes[$box].cloud.instance_id}',
+	// as jq prints it, then box_put. enrollmentRaw is what guard-arm then
+	// writes to host-actor.json.
 	bd := filepath.Join(d, "box")
 	check(os.MkdirAll(bd, 0700))
+	inspected := refresh().Roster.Boxes[box]
+	enrollmentFile, err := json.MarshalIndent(struct {
+		Box        string `json:"box"`
+		Enrollment string `json:"enrollment"`
+		InstanceID string `json:"instance_id"`
+	}{box, inspected.Enrollment, inspected.Cloud.InstanceID}, "", "  ")
+	check(err)
+	enrollmentFile = append(enrollmentFile, '\n')
+	write(sd+"/"+box+"-enrollment.json", enrollmentFile, 0600)
+	write(bd+"/"+box+"-enrollment.json", enrollmentFile, 0600)
 	enrollmentRaw, _ := json.Marshal(hostfloor.Enrollment{Box: box, Enrollment: enrolled.Enrollment, InstanceID: enrolled.Cloud.InstanceID})
-	write(bd+"/"+box+"-enrollment.json", enrollmentRaw, 0600)
 
 	// Step 6.1: the armed policy, through the real binary's sign-policy.
 	floor := hostfloor.Floor{Min: 1, MinRelease: "v1.0.0"}
 	floorRaw, _ := json.Marshal(floor)
-	signed := applyPlan(claimactivation.Plan{Phase: "sign-policy", Bucket: bucket, ExpectedRevision: refresh().Roster.Revision, Floor: &floor}, sd+"/policy.json")
-	policyRaw, err := os.ReadFile(sd + "/policy.json")
+	signed := applyPlan(claimactivation.Plan{Phase: "sign-policy", Bucket: bucket, ExpectedRevision: refresh().Roster.Revision, Floor: &floor}, sd+"/policy.v1.0.0.json")
+	policyRaw, err := os.ReadFile(sd + "/policy.v1.0.0.json")
 	check(err)
 	if len(signed.Writes) != 0 || signed.FloorSHA256 != hostfloor.Digest(floorRaw) || signed.OutputSHA256 != hostfloor.Digest(policyRaw) {
 		t.Fatal("sign-policy", signed.Result)
 	}
-	signerCLI(false, runArgs(sd+"/policy.json")...) // --out is never replaced
+	signerCLI(false, runArgs(sd+"/policy.v1.0.0.json")...) // --out is never replaced
 	var policy hostfloor.Policy
 	check(json.Unmarshal(policyRaw, &policy))
-	if st, e := os.Stat(sd + "/policy.json"); e != nil || st.Mode().Perm() != 0600 || !bytes.Equal(policy.Floor, floorRaw) || policy.Mode != "armed" {
+	if st, e := os.Stat(sd + "/policy.v1.0.0.json"); e != nil || st.Mode().Perm() != 0600 || !bytes.Equal(policy.Floor, floorRaw) || policy.Mode != "armed" {
 		t.Fatal("policy file", st, e)
 	}
-	// The identity. The console release, as carlos ship and carlos promote
-	// leave it with pointer digests on (step 5.0a).
-	check(release.WriteDigestMarker(ctx, store, signer, "bab", "root-runner"))
-	check(release.Ship(ctx, store, "bab", release.Manifest{App: "console", Version: "abc1234", Kind: "binary", Artifacts: map[string]release.Artifact{"linux-arm64": {}}}, map[string][]byte{"linux-arm64": activationConsoleImage}))
-	check(signer.Promote(ctx, store, "bab", "console", "canary/console", "abc1234"))
-	// publish-identity over the production S3 store (create-only PUT)
-	// against the loopback bucket. The router hash comes from a signed
-	// checksum list; the runner's sums key is this fixture's, because the
-	// vendor key cannot sign a fixture. The real binary's own refusal of that
-	// list is checked below.
+	// Step 5.0a, the console release, by the operator's CLI in direct-bucket
+	// mode as ship-app.sh runs it: pointer digests on for the account, then
+	// carlos ship and carlos promote of the prebuilt console.
+	od := filepath.Join(d, "operator")
+	check(os.MkdirAll(od+"/home", 0700))
+	write(od+"/console-linux-arm64", activationConsoleImage, 0755)
+	operator := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, sd+"/carlos", args...)
+		cmd.Env = append(append([]string{}, shellEnv...), "HOME="+od+"/home", "CARLOS_RELEASE_KEY="+base64.StdEncoding.EncodeToString(key.Seed()))
+		cmd.Dir = od
+		out, e := cmd.CombinedOutput()
+		if e != nil {
+			t.Fatal(args, string(out), e)
+		}
+		return string(out)
+	}
+	t.Log(operator("channels", "digests", "on", "--account-id", "bab"))
+	t.Log(operator("ship", "--app", "console", "--account-id", "bab", "--version", "abc1234", "--kind", "binary", od+"/console-linux-arm64"))
+	t.Log(operator("promote", "-app", "console", "--account-id", "bab", "abc1234", "canary/console"))
+	// publish-identity through claims run's own producing path (phase_out:
+	// --out reserved before the phase, the dry run, then the apply, the file
+	// read back) over the production S3 store against the loopback bucket.
+	// The runner is the CLI's (activationRunner) with only its sums key
+	// swapped: the vendor key cannot sign a fixture checksum list. The real
+	// binary's own refusal of that list is checked below.
 	s3, err := release.NewS3StoreIn(ctx, bucket, "eu-west-1")
 	check(err)
 	sumsPub, sumsKey, _ := ed25519.GenerateKey(nil)
-	identityRunner := claimactivation.Runner{Directory: hostactors.Directory{Store: s3, PublicKey: pub, Bucket: bucket}, Signer: signer, SumsKey: base64.StdEncoding.EncodeToString(sumsPub)}
+	identityRunner := activationRunner(s3, pub, bucket, key)
+	identityRunner.SumsKey = base64.StdEncoding.EncodeToString(sumsPub)
 	sums := hostfloor.Digest(activationCarlosImage) + "  carlos-linux-arm64\n" + hostfloor.Digest([]byte("amd64 deb")) + "  carlos_1.0.0_amd64.deb\n" + hostfloor.Digest([]byte("arm64 deb")) + "  carlos_1.0.0_arm64.deb\n"
 	identityPlan := claimactivation.Plan{Phase: "publish-identity", Bucket: bucket, ExpectedRevision: refresh().Roster.Revision, Identity: &claimactivation.IdentityInput{ReleaseTag: "v1.0.0", MovesProtocol: 1, Sums: sums,
 		SumsSignature: base64.StdEncoding.EncodeToString(ed25519.Sign(sumsKey, []byte(sums))),
 		Console:       claimactivation.ConsoleRelease{Account: "bab", App: "console", Channel: "canary/console", Version: "abc1234"}}}
-	preview, err := identityRunner.Run(ctx, identityPlan, true)
+	producing := func(out string, dry bool) (claimactivation.Result, error) {
+		t.Helper()
+		reserved, e := reserveActivationOutput(out, dry)
+		if e != nil {
+			return claimactivation.Result{}, e
+		}
+		return runProducingPhase(ctx, identityRunner, &putAttempts{Store: s3}, identityPlan, reserved, dry)
+	}
+	beforeIdentity := controlSnapshot()
+	preview, err := producing(sd+"/identity.v1.0.0.json", true)
 	check(err)
-	if _, _, e := store.Get(ctx, "control/system/router/releases/v1.0.0.json"); !errors.Is(e, os.ErrNotExist) || preview.Output != nil {
+	if _, _, e := store.Get(ctx, "control/system/router/releases/v1.0.0.json"); !errors.Is(e, os.ErrNotExist) || preview.Output != nil || !reflect.DeepEqual(beforeIdentity, controlSnapshot()) {
 		t.Fatal("identity dry run published", e)
 	}
-	published, err := identityRunner.Run(ctx, identityPlan, false)
+	absent(sd + "/identity.v1.0.0.json")
+	published, err := producing(sd+"/identity.v1.0.0.json", false)
 	check(err)
-	identityOut, err := reserveActivationOutput(sd+"/identity.json", false)
+	identityRaw, err := os.ReadFile(sd + "/identity.v1.0.0.json")
 	check(err)
-	check(identityOut.finish(published.Output))
-	identityOut.close()
-	identityRaw, err := os.ReadFile(sd + "/identity.json")
-	check(err)
+	if published.OutputSHA256 != hostfloor.Digest(identityRaw) || published.IdentityKey != "control/system/router/releases/v1.0.0.json" {
+		t.Fatal("publish-identity's --out file", published)
+	}
 	planRaw, _ := json.Marshal(identityPlan)
 	write(sd+"/plan.json", planRaw, 0600)
-	if _, stderr := signerCLI(false, runArgs(sd+"/identity-vendor.json")...); !strings.Contains(stderr, sd+"/identity-vendor.json was kept. run it again with a new --out path") {
+	if _, stderr := signerCLI(false, runArgs(sd+"/identity-vendor.v1.0.0.json")...); !strings.Contains(stderr, sd+"/identity-vendor.v1.0.0.json was kept. run it again with a new --out path") {
 		t.Fatal("vendor-key refusal", stderr)
 	}
-	if st, e := os.Stat(sd + "/identity-vendor.json"); e != nil || st.Size() != 0 {
+	if st, e := os.Stat(sd + "/identity-vendor.v1.0.0.json"); e != nil || st.Size() != 0 {
 		t.Fatal("the refused run's reservation", st, e)
 	}
 	// Staged on the box, byte for byte (box_put).
-	write(bd+"/policy.json", policyRaw, 0600)
-	write(bd+"/identity.json", identityRaw, 0600)
+	write(bd+"/policy.v1.0.0.json", policyRaw, 0600)
+	write(bd+"/identity.v1.0.0.json", identityRaw, 0600)
 
 	// Step 6.2 as the trial ran it: guard-arm refuses the updated box, whose
 	// carlos.prev is the release before, and writes nothing.
-	armLeo := []string{"system", "guard-arm", "--policy", bd + "/policy.json", "--identity", bd + "/identity.json", "--enrollment", bd + "/" + box + "-enrollment.json"}
+	armLeo := []string{"system", "guard-arm", "--policy", bd + "/policy.v1.0.0.json", "--identity", bd + "/identity.v1.0.0.json", "--enrollment", bd + "/" + box + "-enrollment.json"}
 	_, guardBefore := os.Lstat(systemGuardDir(opt))
 	if _, stderr := carlos(false, armLeo...); !strings.Contains(stderr, "hostfloor: authenticated floor required") {
 		t.Fatal("the trial's stop did not reproduce", stderr)
@@ -519,9 +584,19 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	if _, stderr := carlos(false, "system", "install-channel"); !strings.HasSuffix("\n"+strings.TrimSpace(stderr), "\nno host floor is published, so this box could not arm its guard and nothing was installed") {
 		t.Fatal("install-channel without --policy", stderr)
 	}
-	// R1: install-channel --policy on the box.
-	if out, _ := carlos(true, "system", "install-channel", "--policy", bd+"/policy.json"); strings.TrimSpace(out) != "replaced the rollback copy carlos.prev with v1.0.0 (v1.0.0) from the stable channel, the release carlos already runs. the release carlos.prev held before is no longer on this box" {
-		t.Fatal("install-channel --policy", out)
+	// --policy alone is refused up front (untagged-pointer R1), and changes
+	// nothing.
+	slotsBefore := activationSlotFiles(t, opt)
+	if _, stderr, e := try("/opt/carlos/carlos", "system", "install-channel", "--policy", bd+"/policy.v1.0.0.json"); e == nil || !strings.HasSuffix("\n"+strings.TrimSpace(stderr), "\n--policy and --identity go together, so nothing was installed") {
+		t.Fatal("install-channel --policy without --identity", stderr, e)
+	}
+	if !reflect.DeepEqual(slotsBefore, activationSlotFiles(t, opt)) {
+		t.Fatal("the refused install-channel changed the box")
+	}
+	// 6.1a: install-channel --policy --identity over the untagged pointer.
+	installChannel := []string{"system", "install-channel", "--policy", bd + "/policy.v1.0.0.json", "--identity", bd + "/identity.v1.0.0.json"}
+	if out, _ := carlos(true, installChannel...); strings.TrimSpace(out) != "replaced the rollback copy carlos.prev with v1.0.0 (v1.0.0) from the stable channel, the release carlos already runs. the release carlos.prev held before is no longer on this box" {
+		t.Fatal("install-channel --policy --identity", out)
 	}
 	cur, _ = os.ReadFile(systemBinaryPath(opt))
 	prev, _ = os.ReadFile(systemPrevPath(opt))
@@ -531,8 +606,8 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	if held, e := os.ReadFile(channelIdentityPath(opt)); e != nil || !bytes.Equal(held, identityRaw) {
 		t.Fatal("the channel identity is not the published one", e)
 	}
-	if out, _ := carlos(true, "system", "install-channel", "--policy", bd+"/policy.json"); strings.TrimSpace(out) != "v1.0.0 (v1.0.0) from the stable channel is already installed" {
-		t.Fatal("install-channel --policy again", out)
+	if out, _ := carlos(true, installChannel...); strings.TrimSpace(out) != "v1.0.0 (v1.0.0) from the stable channel is already installed" {
+		t.Fatal("install-channel --policy --identity again", out)
 	}
 	// Readers (P3's box line): both slots are the trial release.
 	if c, p := readers(); c != "carlos v1.0.0" || p != "carlos v1.0.0" {
@@ -553,12 +628,19 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	// carlos-owned versions tree as on the dev console box.
 	uid, gid := activationServiceIDs(t)
 	check(os.Chmod(d, 0755))
-	source := d + "/versions/abc1234/console"
-	write(source, activationConsoleImage, 0755)
-	write(d+"/versions/other/console", append([]byte("not the release "), activationConsoleImage[:64]...), 0755)
-	for _, p := range []string{d + "/versions", d + "/versions/abc1234", source} {
-		check(os.Chown(p, uid, gid))
+	// 5.0a on the console box: the adopt pass stages the promoted head into
+	// the box's versions tree (StageSignedHead: the channel's signed
+	// digest, the manifest that hashes to it, then the artefact by its
+	// sha256), and install-console takes it as --source, as sophie's
+	// /opt/carlos/versions/50f5b268/console.
+	_, stagedManifest, err := release.StageSignedHead(ctx, s3, pub, nil, opt, registry.Route{Account: "bab", App: "console", Channel: "canary/console", Host: "platform.example.test"})
+	check(err)
+	source := release.VersionPath(opt, "bab", "abc1234", "console")
+	if body, e := os.ReadFile(source); e != nil || !bytes.Equal(body, activationConsoleImage) || stagedManifest.Version != "abc1234" {
+		t.Fatal("the staged console is not the promoted build", source, e)
 	}
+	// A refusal input only: a build that is not the release.
+	write(d+"/versions/other/console", append([]byte("not the release "), activationConsoleImage[:64]...), 0755)
 	// The box-only console.service and its database.
 	dbPath := "/data/console.db"
 	st, err := console.Open(dbPath)
@@ -618,7 +700,7 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	}
 	rev := boxInspect()
 	install := func(src string) []string {
-		return []string{"system", "claims", "install-console", "--identity", bd + "/identity.json", "--source", src, "--bucket", bucket, "--aws-region", "eu-west-1", "--public-key", pubArg}
+		return []string{"system", "claims", "install-console", "--identity", bd + "/identity.v1.0.0.json", "--source", src, "--bucket", bucket, "--aws-region", "eu-west-1", "--public-key", pubArg}
 	}
 	carlos(false, install(d+"/versions/other/console")...)
 	carlos(false, install(systemBinaryPath(opt))...)
@@ -821,7 +903,7 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	if _, err = publishActivationConsoleReport(ctx, store, pub, bucket, consoleID, o.Roster.Revision, false); err == nil {
 		t.Fatal("reported stopped console")
 	}
-	t.Log("PASS steps 6 and 7 on a box made by bootstrap and the real update: the 6.2 stop reproduced, install-channel --policy, guard-arm in both forms, the guarded console, floor, home, key and console runtime, with the agent's own box reports")
+	t.Log("PASS steps 6 and 7 on a box made by bootstrap and the real update: the 6.2 stop reproduced, install-channel --policy --identity over the untagged pointer, guard-arm in both forms, the guarded console, floor, home, key and console runtime, with the agent's own box reports")
 }
 
 // activationServiceIDs is the service user bootstrap created.
@@ -1050,4 +1132,28 @@ func activationResetFixture(t *testing.T, s release.Store, origin, token, other,
 		t.Fatal("stale reset mutated claim")
 	}
 	t.Log("exhausted retry reset through production runtime; holder/session/stamp preserved")
+}
+
+// activationSlotFiles is every file in the box's /opt/carlos and in root's
+// system/router directory, by name and content, so a refused command can be
+// shown to have changed nothing.
+func activationSlotFiles(t *testing.T, opt string) map[string]string {
+	t.Helper()
+	got := map[string]string{}
+	for _, dir := range []string{opt, systemRootDir(opt)} {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range ents {
+			path := filepath.Join(dir, e.Name())
+			if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+				b, _ := os.ReadFile(path)
+				got[path] = hostfloor.Digest(b)
+			} else if err == nil {
+				got[path] = fi.Mode().String()
+			}
+		}
+	}
+	return got
 }
