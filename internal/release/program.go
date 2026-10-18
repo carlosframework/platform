@@ -32,6 +32,54 @@ func ArtifactProgram(b []byte) string {
 	return bi.Path
 }
 
+// BuildStampFlag is the linker flag that stamps a carlos build's version
+// (internal/version.Build). Its value is a release build's tag.
+const BuildStampFlag = "github.com/carlosframework/platform/internal/version.Build"
+
+// ArtifactBuild is the version.Build stamp a linux-arm64 Go binary's build
+// info records: the value of the one "-X <BuildStampFlag>=<v>" in its
+// recorded -ldflags. It is "" when the bytes fail CheckELFBounds, have no
+// build info, or record the flag absent, more than once or in any other
+// form, so a caller that needs a stamp refuses all of those alike.
+//
+// It reads the RECORDED flag, not the linked value of version.Build: a
+// release binary is stripped (-s -w), so there is no symbol table to read
+// the variable from, and a build's recorded flags could be edited without
+// changing its linked value. Its caller (claims publish-identity) relies on
+// the release key's authentication of the artefact: the signed pointer,
+// manifest digest and sha256 only the operator can produce. Owed before
+// production cohorts: trusted build attestation tied to the artefact digest
+// (controller ruling F2, accepted as a trial gap).
+func ArtifactBuild(b []byte) string {
+	if CheckELFBounds(b) != nil {
+		return ""
+	}
+	bi, err := buildinfo.Read(bytes.NewReader(b))
+	if err != nil {
+		return ""
+	}
+	ldflags := ""
+	for _, s := range bi.Settings {
+		if s.Key == "-ldflags" {
+			ldflags = s.Value
+		}
+	}
+	fields := strings.Fields(ldflags)
+	stamp, seen := "", 0
+	for i, f := range fields {
+		if strings.Contains(f, BuildStampFlag) {
+			seen++
+			if i > 0 && fields[i-1] == "-X" && strings.HasPrefix(f, BuildStampFlag+"=") {
+				stamp = strings.TrimPrefix(f, BuildStampFlag+"=")
+			}
+		}
+	}
+	if seen != 1 {
+		return ""
+	}
+	return stamp
+}
+
 // FileProgram extracts the Go main package path from a file at path,
 // returning "" if the file is not a Go binary or buildinfo is unreadable.
 func FileProgram(path string) string {

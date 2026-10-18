@@ -80,16 +80,47 @@ func Read(ctx context.Context, s release.Store, pub ed25519.PublicKey, bucket st
 	}
 	return Verify(pub, bucket, raw, auth)
 }
-func Publish(ctx context.Context, s release.Store, sg release.Signer, bucket string, f Floor) error {
-	raw, err := json.Marshal(f)
+
+// Authorize returns the exact floor bytes and the root-signed moves-protocol
+// authorization over them, verified before they are returned. It is the one
+// signer of that pair: Publish writes what it returns, and ArmedPolicy puts
+// the same bytes in the policy a box arms with before publication. ed25519
+// is deterministic and a Floor marshals one way, so the same key, bucket and
+// floor always give the same bytes, and a box armed offline holds exactly
+// the pair that is published later.
+func Authorize(sg release.Signer, bucket string, f Floor) (raw, auth []byte, err error) {
+	raw, err = json.Marshal(f)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	auth, err := release.SignRootEnvelope(sg, Authorization{1, "moves-protocol", bucket, Key, Digest(raw)})
+	auth, err = release.SignRootEnvelope(sg, Authorization{1, "moves-protocol", bucket, Key, Digest(raw)})
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if _, err = Verify(sg.RootPublicKey(), bucket, raw, auth); err != nil {
+		return nil, nil, err
+	}
+	return raw, auth, nil
+}
+
+// ArmedPolicy is the policy guard-arm takes: the floor and its
+// authorization from Authorize, signed on the trusted host and written
+// nowhere. Publishing the floor is a separate, later step.
+func ArmedPolicy(sg release.Signer, bucket string, f Floor) (Policy, error) {
+	raw, auth, err := Authorize(sg, bucket, f)
+	if err != nil {
+		return Policy{}, err
+	}
+	p := Policy{Schema: 1, DeploymentBucket: bucket, Mode: "armed", Floor: raw, Authorization: auth}
+	if _, err = p.Verify(sg.RootPublicKey(), bucket); err != nil {
+		return Policy{}, err
+	}
+	return p, nil
+}
+
+func Publish(ctx context.Context, s release.Store, sg release.Signer, bucket string, f Floor) error {
+	raw, auth, err := Authorize(sg, bucket, f)
+	if err != nil {
 		return err
 	}
 	if err = release.CreateExact(ctx, s, AuthKey, auth); err != nil {

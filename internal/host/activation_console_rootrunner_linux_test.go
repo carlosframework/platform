@@ -5,6 +5,7 @@ package host
 import (
 	"bytes"
 	"crypto/ed25519"
+	"debug/buildinfo"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -20,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,6 +38,41 @@ import (
 
 var activationConsoleImage, activationCarlosImage []byte
 
+// activationImagesBuild is how the two embedded images are built, from the
+// worktree root, before `go test -c -tags rootrunner,activationconsole`
+// (controller ruling C5). Both are stripped (-s -w), as release builds are:
+// an unstripped Go binary carries compressed DWARF sections, which the
+// bounded ELF pre-check refuses (F1). Both are stamped v1.0.0 because the identity
+// names that version: guard-arm compares the carlos build with it, and the
+// console's own floor report (Disk.Running) compares the console's build
+// with it, so publish-identity refuses a console stamped otherwise.
+// checkActivationImages asserts both images match this command.
+const activationImagesBuild = `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=-buildvcs=false go build -ldflags "-s -w -X github.com/carlosframework/platform/internal/version.Build=v1.0.0" -o internal/host/activation-carlos-runner.bin .
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=-buildvcs=false go build -ldflags "-s -w -X github.com/carlosframework/platform/internal/version.Build=v1.0.0" -o internal/host/activation-console-runner.bin ./cmd/console`
+
+func checkActivationImages(t *testing.T) {
+	t.Helper()
+	for _, img := range []struct {
+		raw          []byte
+		path, ldflag string
+	}{
+		{activationCarlosImage, "github.com/carlosframework/platform", "-s -w -X github.com/carlosframework/platform/internal/version.Build=v1.0.0"},
+		{activationConsoleImage, "github.com/carlosframework/platform/cmd/console", "-s -w -X github.com/carlosframework/platform/internal/version.Build=v1.0.0"},
+	} {
+		info, err := buildinfo.Read(bytes.NewReader(img.raw))
+		if err != nil {
+			t.Fatal("embedded image has no build info; build it with:\n"+activationImagesBuild, err)
+		}
+		settings := map[string]string{}
+		for _, s := range info.Settings {
+			settings[s.Key] = s.Value
+		}
+		if info.Path != img.path || settings["GOOS"] != "linux" || settings["GOARCH"] != "arm64" || settings["CGO_ENABLED"] != "0" || settings["-ldflags"] != img.ldflag {
+			t.Fatalf("embedded image %s (%v) is not the one this command builds:\n%s", info.Path, settings, activationImagesBuild)
+		}
+	}
+}
+
 // This test allows only loopback HTTP to its S3 and console fixtures. The
 // executable, guard, systemd, proc observation, HTTP auth and reset are real.
 // Sophie uses the runner’s real AWS identity; Leo, box telemetry and initial
@@ -44,6 +81,7 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	if os.Geteuid() != 0 || len(activationConsoleImage) == 0 || len(activationCarlosImage) == 0 {
 		t.Fatal("requires root and embedded activation binaries")
 	}
+	checkActivationImages(t)
 	uid, gid := generationRunnerRegistryUser(t)
 	instance := status.InstanceID()
 	if instance == "" {
@@ -120,37 +158,132 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	c := hostactors.Console{InstanceID: "dev-console", Enrollment: strings.Repeat("c", 32), DeploymentBucket: bucket, Namespaces: []string{"platform"}, Compute: &hostactors.ComputeBinding{Box: "sophie", Enrollment: next.Boxes["sophie"].Enrollment}}
 	phase(claimactivation.Plan{Phase: "invite-console", Console: &c})
 	phase(claimactivation.Plan{Phase: "enroll-console", Console: &c})
-	rel := release.SystemRelease{Version: "v1.0.0", Source: "release:v1.0.0", ReleaseTag: "v1.0.0", MovesProtocol: 1, Artifacts: map[string]release.SystemArtifact{"linux-arm64": {Key: release.SystemArtifactKey("v1.0.0", "linux-arm64"), SHA256: hostfloor.Digest(activationCarlosImage)}}, ConsoleArtifacts: map[string]release.SystemArtifact{"linux-arm64": {Key: "bootstrap/console/v1.0.0/carlos-linux-arm64", SHA256: hostfloor.Digest(activationConsoleImage)}}}
-	_, err = release.PromoteSystem(ctx, store, signer, "router", "stable", rel, release.SystemPromoteOptions{})
-	check(err)
-	identity, _, err := store.Get(ctx, release.SystemPointerKey("router", "stable"))
-	check(err)
-	check(release.PublishSystemIdentity(ctx, store, pub, identity))
-	floor := hostfloor.Floor{Min: 1, MinRelease: "v1.0.0"}
-	floorRaw, _ := json.Marshal(floor)
-	auth, err := release.SignRootEnvelope(signer, hostfloor.Authorization{Schema: 1, Purpose: "moves-protocol", DeploymentBucket: bucket, Key: hostfloor.Key, SHA256: hostfloor.Digest(floorRaw)})
-	check(err)
-	policy := hostfloor.Policy{Schema: 1, DeploymentBucket: bucket, Mode: "armed", Floor: floorRaw, Authorization: auth}
-	policyRaw, _ := json.Marshal(policy)
-	local := hostfloor.Enrollment{Box: "sophie", Enrollment: c.Compute.Enrollment, InstanceID: instance}
-	localRaw, _ := json.Marshal(local)
+	// The environment every real carlos command below runs with, as host.env
+	// would give it on a box. In-process S3 clients get the same endpoint.
+	environment := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "CARLOS_DEPLOYMENT_BUCKET=" + bucket, "AWS_REGION=eu-west-1", "AWS_DEFAULT_REGION=eu-west-1", "AWS_ACCESS_KEY_ID=fixture", "AWS_SECRET_ACCESS_KEY=fixture", "AWS_EC2_METADATA_DISABLED=true", "AWS_CONFIG_FILE=/nonexistent", "AWS_SHARED_CREDENTIALS_FILE=/nonexistent", "CARLOS_S3_ENDPOINT=" + endpoint, "CARLOS_RELEASE_PUBKEY=" + base64.StdEncoding.EncodeToString(pub), "CARLOS_RELEASE_KEY=" + base64.StdEncoding.EncodeToString(key.Seed()), "CARLOS_DATA_DIR=" + d + "/data"}
+	for _, kv := range environment {
+		if k, v, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "AWS_") || k == "CARLOS_S3_ENDPOINT" {
+			t.Setenv(k, v)
+		}
+	}
+	pubArg := base64.StdEncoding.EncodeToString(pub)
+	carlos := func(want bool, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "/opt/carlos/carlos", args...)
+		cmd.Env = environment
+		output, e := cmd.CombinedOutput()
+		if (e == nil) != want {
+			t.Fatal(args, string(output), e)
+		}
+		return string(output)
+	}
+	absent := func(path string) {
+		t.Helper()
+		if _, e := os.Lstat(path); !os.IsNotExist(e) {
+			t.Fatal("present", path, e)
+		}
+	}
 	write("/opt/carlos/carlos", activationCarlosImage, 0755)
 	write("/opt/carlos/carlos.prev", activationCarlosImage, 0755)
-	write("/opt/carlos/console", activationConsoleImage, 0755)
-	write("/opt/carlos/console.prev", activationConsoleImage, 0755)
-	write(d+"/policy.json", policyRaw, 0600)
-	write(d+"/identity.json", identity, 0600)
+	write(d+"/release.key", []byte(base64.StdEncoding.EncodeToString(key.Seed())+"\n"), 0600)
+
+	// The console release, as carlos ship and carlos promote leave it with
+	// pointer digests on: a signed pointer naming the build and its manifest
+	// digest.
+	check(release.WriteDigestMarker(ctx, store, signer, "bab", "root-runner"))
+	check(release.Ship(ctx, store, "bab", release.Manifest{App: "console", Version: "abc1234", Kind: "binary", Artifacts: map[string]release.Artifact{"linux-arm64": {}}}, map[string][]byte{"linux-arm64": activationConsoleImage}))
+	check(signer.Promote(ctx, store, "bab", "console", "canary/console", "abc1234"))
+
+	// The release identity, through the publish-identity phase over the
+	// production S3 store (create-only PUT) against the loopback bucket. The
+	// router hash comes from a signed checksum list; the runner's sums key is
+	// this fixture's, because the vendor key cannot sign a fixture. The real
+	// binary's own refusal of that list is checked below.
+	s3, err := release.NewS3StoreIn(ctx, bucket, "eu-west-1")
+	check(err)
+	sumsPub, sumsKey, _ := ed25519.GenerateKey(nil)
+	identityRunner := claimactivation.Runner{Directory: hostactors.Directory{Store: s3, PublicKey: pub, Bucket: bucket}, Signer: signer, SumsKey: base64.StdEncoding.EncodeToString(sumsPub)}
+	sums := hostfloor.Digest(activationCarlosImage) + "  carlos-linux-arm64\n" + hostfloor.Digest([]byte("amd64 deb")) + "  carlos_1.0.0_amd64.deb\n" + hostfloor.Digest([]byte("arm64 deb")) + "  carlos_1.0.0_arm64.deb\n"
+	o, err = directory.Read(ctx)
+	check(err)
+	identityPlan := claimactivation.Plan{Phase: "publish-identity", Bucket: bucket, ExpectedRevision: o.Roster.Revision, Identity: &claimactivation.IdentityInput{ReleaseTag: "v1.0.0", MovesProtocol: 1, Sums: sums,
+		SumsSignature: base64.StdEncoding.EncodeToString(ed25519.Sign(sumsKey, []byte(sums))),
+		Console:       claimactivation.ConsoleRelease{Account: "bab", App: "console", Channel: "canary/console", Version: "abc1234"}}}
+	preview, err := identityRunner.Run(ctx, identityPlan, true)
+	check(err)
+	if _, _, e := store.Get(ctx, "control/system/router/releases/v1.0.0.json"); !errors.Is(e, os.ErrNotExist) || preview.Output != nil {
+		t.Fatal("identity dry run published", e)
+	}
+	published, err := identityRunner.Run(ctx, identityPlan, false)
+	check(err)
+	identityOut, err := reserveActivationOutput(d+"/identity.json", false)
+	check(err)
+	check(identityOut.finish(published.Output))
+	identityOut.close()
+	planRaw, _ := json.Marshal(identityPlan)
+	write(d+"/identity-plan.json", planRaw, 0600)
+	carlos(false, "system", "claims", "run", "--plan", d+"/identity-plan.json", "--signing-key", d+"/release.key", "--public-key", pubArg, "--aws-region", "eu-west-1", "--out", d+"/identity-vendor.json")
+	absent(d + "/identity-vendor.json")
+
+	// The armed policy, through the real binary's sign-policy phase, to --out.
+	floor := hostfloor.Floor{Min: 1, MinRelease: "v1.0.0"}
+	floorRaw, _ := json.Marshal(floor)
+	o, err = directory.Read(ctx)
+	check(err)
+	planRaw, _ = json.Marshal(claimactivation.Plan{Phase: "sign-policy", Bucket: bucket, ExpectedRevision: o.Roster.Revision, Floor: &floor})
+	write(d+"/sign-policy.json", planRaw, 0600)
+	sign := []string{"system", "claims", "run", "--plan", d + "/sign-policy.json", "--signing-key", d + "/release.key", "--public-key", pubArg, "--aws-region", "eu-west-1", "--out", d + "/policy.json"}
+	before := activationStoreSnapshot(t, store)
+	carlos(true, append(append([]string{}, sign...), "--dry-run")...)
+	absent(d + "/policy.json")
+	t.Log("sign-policy", carlos(true, sign...))
+	carlos(false, sign...) // --out is never replaced
+	if !reflect.DeepEqual(before, activationStoreSnapshot(t, store)) {
+		t.Fatal("sign-policy wrote to the bucket")
+	}
+	policyRaw, err := os.ReadFile(d + "/policy.json")
+	check(err)
+	var policy hostfloor.Policy
+	check(json.Unmarshal(policyRaw, &policy))
+	if st, e := os.Stat(d + "/policy.json"); e != nil || st.Mode().Perm() != 0600 || !bytes.Equal(policy.Floor, floorRaw) || policy.Mode != "armed" {
+		t.Fatal("policy file", st, e)
+	}
+
+	// The protected console copies, from a carlos-owned versions tree as on
+	// the dev console box, through the real binary's install-console.
+	source := d + "/versions/abc1234/console"
+	write(source, activationConsoleImage, 0755)
+	write(d+"/versions/other/console", append([]byte("not the release "), activationConsoleImage[:64]...), 0755)
+	for _, p := range []string{d + "/versions", d + "/versions/abc1234", source} {
+		check(os.Chown(p, uid, gid))
+	}
+	install := func(src string) []string {
+		return []string{"system", "claims", "install-console", "--identity", d + "/identity.json", "--source", src, "--bucket", bucket, "--aws-region", "eu-west-1", "--public-key", pubArg}
+	}
+	carlos(false, install(d+"/versions/other/console")...)
+	carlos(false, install("/opt/carlos/carlos")...)
+	absent("/opt/carlos/system/console")
+	carlos(true, append(install(source), "--dry-run")...)
+	absent("/opt/carlos/system/console")
+	t.Log("install-console", carlos(true, install(source)...))
+	for _, p := range []string{"/opt/carlos/system/console/console", "/opt/carlos/system/console/console.prev"} {
+		body, e := os.ReadFile(p)
+		st, se := os.Stat(p)
+		if e != nil || se != nil || !bytes.Equal(body, activationConsoleImage) || st.Mode().Perm() != 0755 || st.Sys().(*syscall.Stat_t).Uid != 0 || st.Sys().(*syscall.Stat_t).Gid != 0 {
+			t.Fatal("protected console", p, e, se)
+		}
+	}
+	if out := carlos(true, install(source)...); !strings.Contains(out, `"already_installed": true`) {
+		t.Fatal("rerun was not a no-op", out)
+	}
+	local := hostfloor.Enrollment{Box: "sophie", Enrollment: c.Compute.Enrollment, InstanceID: instance}
+	localRaw, _ := json.Marshal(local)
 	write(d+"/enrollment.json", localRaw, 0600)
 	check(os.MkdirAll(d+"/data", 0755))
 	check(os.Chown(d+"/data", uid, gid))
 	check(os.Chmod(d, 0755))
-	environment := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "CARLOS_DEPLOYMENT_BUCKET=" + bucket, "AWS_REGION=eu-west-1", "AWS_DEFAULT_REGION=eu-west-1", "AWS_ACCESS_KEY_ID=fixture", "AWS_SECRET_ACCESS_KEY=fixture", "AWS_EC2_METADATA_DISABLED=true", "AWS_CONFIG_FILE=/nonexistent", "AWS_SHARED_CREDENTIALS_FILE=/nonexistent", "CARLOS_S3_ENDPOINT=" + endpoint, "CARLOS_RELEASE_PUBKEY=" + base64.StdEncoding.EncodeToString(pub), "CARLOS_RELEASE_KEY=" + base64.StdEncoding.EncodeToString(key.Seed()), "CARLOS_DATA_DIR=" + d + "/data"}
 	write("/etc/carlos/host.env", []byte(strings.Join(environment[1:], "\n")+"\n"), 0600)
-	cmd := exec.CommandContext(ctx, "/opt/carlos/carlos", "system", "guard-arm", "--policy", d+"/policy.json", "--identity", d+"/identity.json", "--enrollment", d+"/enrollment.json", "--console", "/opt/carlos/console")
-	cmd.Env = environment
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatal("guard arm", string(output), err)
-	}
+	carlos(true, "system", "guard-arm", "--policy", d+"/policy.json", "--identity", d+"/identity.json", "--enrollment", d+"/enrollment.json", "--console", "/opt/carlos/system/console/console")
 	dbPath := d + "/data/console.db"
 	st, err := console.Open(dbPath)
 	check(err)
@@ -187,7 +320,7 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	check(err)
 	addr := ln.Addr().String()
 	check(ln.Close())
-	unit := "[Service]\nType=notify\nUser=carlos\nGroup=carlos\nEnvironmentFile=/etc/carlos/host.env\nEnvironment=CONSOLE_ADDR=" + addr + " CONSOLE_ORIGIN=http://" + addr + " CONSOLE_KEYMAIL=http://127.0.0.1:1 CONSOLE_DB=" + dbPath + "\nExecStart=/opt/carlos/console serve\nRestart=no\nTimeoutStartSec=30s\nNoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths=" + d + "/data\nPrivateTmp=yes\nIPAddressDeny=any\nIPAddressAllow=127.0.0.1 169.254.169.254\n"
+	unit := "[Service]\nType=notify\nUser=carlos\nGroup=carlos\nEnvironmentFile=/etc/carlos/host.env\nEnvironment=CONSOLE_ADDR=" + addr + " CONSOLE_ORIGIN=http://" + addr + " CONSOLE_KEYMAIL=http://127.0.0.1:1 CONSOLE_DB=" + dbPath + "\nExecStart=/opt/carlos/system/console/console serve\nRestart=no\nTimeoutStartSec=30s\nNoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths=" + d + "/data\nPrivateTmp=yes\nIPAddressDeny=any\nIPAddressAllow=127.0.0.1 169.254.169.254\n"
 	write("/etc/systemd/system/console.service", []byte(unit), 0644)
 	config := func(enabled bool) {
 		t.Helper()
@@ -228,6 +361,26 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 		return hostactors.Report{}
 	}
 	first := report(false, "")
+	// The console runs under the guard drop-in as the service user, from
+	// the protected copy's bytes.
+	pidOut, err := exec.Command("systemctl", "show", "-p", "MainPID", "--value", "console.service").Output()
+	check(err)
+	pid := strings.TrimSpace(string(pidOut))
+	statusRaw, err := os.ReadFile("/proc/" + pid + "/status")
+	check(err)
+	if !strings.Contains(string(statusRaw), fmt.Sprintf("\nUid:\t%d\t%d\t", uid, uid)) {
+		t.Fatal("console is not the service user", string(statusRaw))
+	}
+	exe, err := os.ReadFile("/proc/" + pid + "/exe")
+	check(err)
+	if hostfloor.Digest(exe) != hostfloor.Digest(activationConsoleImage) {
+		t.Fatal("console process image differs from the protected copy")
+	}
+	dropIn, err := os.ReadFile("/etc/systemd/system/console.service.d/90-host-floor.conf")
+	check(err)
+	if string(dropIn) != hostfloor.ConsoleGuardDropIn("/opt/carlos/system/console/console") {
+		t.Fatal("guard drop-in", string(dropIn))
+	}
 	// Box reports are fixture telemetry. The console process entry is produced
 	// by the real root observer below, never copied from the console report.
 	put := func(k string, v any) {
@@ -264,6 +417,13 @@ func TestRootActivationConsoleRuntimePayload(t *testing.T) {
 	}
 	publish()
 	phase(claimactivation.Plan{Phase: "publish-floor", Floor: &floor})
+	// The floor publish-floor wrote is the armed policy's, byte for byte.
+	for k, want := range map[string][]byte{hostfloor.Key: policy.Floor, hostfloor.AuthKey: policy.Authorization} {
+		got, _, e := store.Get(ctx, k)
+		if e != nil || !bytes.Equal(got, want) {
+			t.Fatal("published floor differs from the armed policy", k, e)
+		}
+	}
 	phase(claimactivation.Plan{Phase: "home", HomeRegion: "ie"})
 	binding := hostactors.CensusKeyBinding{Bucket: bucket, Box: "leo", Enrollment: next.Boxes["leo"].Enrollment}
 	proof, err := installActivationEvidenceKey(d+"/leo-evidence.key", binding, false)

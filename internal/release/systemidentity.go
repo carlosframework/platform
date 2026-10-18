@@ -49,6 +49,26 @@ func IdentityKey(tag string) (string, error) {
 	return "control/system/router/releases/" + tag + ".json", nil
 }
 
+// SignSystemIdentity signs one release's identity on the trusted host: the
+// router component on the stable channel, no history, no audit and a zero
+// spread, so the record says only what the release is. The channel is
+// required by the pointer format and read by nothing that checks an
+// identity. rel.ReleasedAt is kept as given (zero from the claims phase), so
+// signing the same release again gives an equal Current and
+// PublishSystemIdentity treats it as a no-op. The result verifies as an
+// identity before it is returned.
+func SignSystemIdentity(sg Signer, rel SystemRelease) ([]byte, error) {
+	p := &SystemPointer{Component: SystemComponentRouter, Channel: "stable", Current: rel, Spread: "0s"}
+	wire, err := signSystemPointer(sg, p)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = VerifySystemIdentity(sg.verifyPub(), wire); err != nil {
+		return nil, err
+	}
+	return wire, nil
+}
+
 // PublishSystemIdentity accepts a release-workflow signed pointer, never an
 // upload request's assertion of its own tag.
 func PublishSystemIdentity(ctx context.Context, s Store, pub ed25519.PublicKey, wire []byte) error {

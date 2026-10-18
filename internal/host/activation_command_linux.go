@@ -13,7 +13,10 @@ import (
 	"github.com/carlosframework/platform/internal/claimactivation"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/version"
+	"runtime"
 )
 
 func runSystemClaims(args []string, out io.Writer) error {
@@ -40,6 +43,8 @@ func runSystemClaims(args []string, out io.Writer) error {
 	source := fs.String("source", "", "")
 	bucket := fs.String("bucket", "", "")
 	role := fs.String("role", "", "")
+	outPath := fs.String("out", "", "")
+	identityPath := fs.String("identity", "", "")
 	if err := fs.Parse(args[1:]); err != nil || len(fs.Args()) != 0 {
 		return errActivation
 	}
@@ -187,16 +192,35 @@ func runSystemClaims(args []string, out io.Writer) error {
 		if !bytes.Equal(key.Public().(ed25519.PublicKey), pub) {
 			return errActivation
 		}
+		// sign-policy and publish-identity produce a file, written to --out
+		// byte for byte; every other phase takes no --out.
+		produces := plan.Phase == "sign-policy" || plan.Phase == "publish-identity"
+		if produces != (*outPath != "") {
+			return errActivation
+		}
 		store, err := release.NewS3StoreIn(ctx, plan.Bucket, *region)
 		if err != nil {
 			return err
 		}
-		runner := claimactivation.Runner{Directory: hostactors.Directory{Store: store, PublicKey: pub, Bucket: plan.Bucket}, Signer: release.RootSigner(key)}
-		result, err := runner.Run(ctx, plan, *dry)
+		runner := activationRunner(store, pub, plan.Bucket, key)
+		var result claimactivation.Result
+		if produces {
+			// Reserved before the phase can write to the bucket (F4).
+			out, e := reserveActivationOutput(*outPath, *dry)
+			if e != nil {
+				return e
+			}
+			result, err = runProducingPhase(ctx, runner, &putAttempts{Store: store}, plan, out, *dry)
+		} else {
+			result, err = runner.Run(ctx, plan, *dry)
+		}
 		if err != nil {
 			return err
 		}
-		return encode(result)
+		return encode(struct {
+			claimactivation.Result
+			Out string `json:"out,omitempty"`
+		}{result, *outPath})
 	case "evidence-key":
 		if *rosterPath == "" || *revision == 0 || *bucket == "" || *box == "" || *enrollment == "" {
 			return errActivation
@@ -243,6 +267,23 @@ func runSystemClaims(args []string, out io.Writer) error {
 			return err
 		}
 		return encode(map[string]any{"dry_run": *dry, "source": *source, "target": target, "mode": "0600", "bucket": *bucket, "aws_region": *region, "role": *role})
+	case "install-console":
+		if *identityPath == "" || *source == "" || *bucket == "" || *region == "" {
+			return errActivation
+		}
+		pub, err := release.ParsePublicKey(*pubValue, "public-key")
+		if err != nil {
+			return errActivation
+		}
+		store, err := release.NewS3StoreIn(ctx, *bucket, *region)
+		if err != nil {
+			return err
+		}
+		tag, sha, got, err := runInstallConsole(ctx, store, pub, *identityPath, *source, consoleInstallDir, version.Build, runtime.GOOS+"-"+runtime.GOARCH, *dry)
+		if err != nil {
+			return err
+		}
+		return encode(map[string]any{"dry_run": *dry, "release_tag": tag, "sha256": sha, "source": *source, "path": got.Path, "previous": got.Previous, "already_installed": got.Already, "mode": "0755"})
 	case "install-control":
 		if err := verifyOfflineRootMigration(ctx); err != nil {
 			return err
@@ -254,4 +295,12 @@ func runSystemClaims(args []string, out io.Writer) error {
 	default:
 		return errActivation
 	}
+}
+
+// activationRunner is claims run's runner. Its sums key is the vendor's
+// release key that the carlos binary embeds (publicrelease.Default, the same
+// key update.go's cliUpdatePubKey holds), so publish-identity accepts only a
+// checksum list the vendor signed.
+func activationRunner(store release.Store, pub ed25519.PublicKey, bucket string, key ed25519.PrivateKey) claimactivation.Runner {
+	return claimactivation.Runner{Directory: hostactors.Directory{Store: store, PublicKey: pub, Bucket: bucket}, Signer: release.RootSigner(key), SumsKey: publicrelease.Default().PubKey}
 }

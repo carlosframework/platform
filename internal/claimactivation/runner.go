@@ -32,6 +32,30 @@ type Plan struct {
 	Floor            *hostfloor.Floor             `json:"floor,omitempty"`
 	Binding          *hostactors.CensusKeyBinding `json:"binding,omitempty"`
 	Proof            []byte                       `json:"proof,omitempty"`
+	Identity         *IdentityInput               `json:"identity,omitempty"`
+}
+
+// IdentityInput is publish-identity's plan: a release tag, its moves
+// protocol, the release's signed checksum list (SHA256SUMS.txt and its .sig,
+// byte for byte) and the console release whose binary the identity names.
+// No sha256 is typed: the router's comes from the signed sums, the
+// console's from the console app's signed channel pointer and the manifest
+// digest it signs.
+type IdentityInput struct {
+	ReleaseTag    string         `json:"release_tag"`
+	MovesProtocol int            `json:"moves_protocol"`
+	Sums          string         `json:"sha256sums"`
+	SumsSignature string         `json:"sha256sums_sig"`
+	Console       ConsoleRelease `json:"console"`
+}
+
+// ConsoleRelease selects one shipped console build by its version (the
+// console build sha) on a channel whose signed pointer names it.
+type ConsoleRelease struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+	Channel string `json:"channel"`
+	Version string `json:"version"`
 }
 type BoxInput struct {
 	Reference  string `json:"reference"`
@@ -54,11 +78,39 @@ type Result struct {
 	DryRun   bool    `json:"dry_run"`
 	Revision uint64  `json:"revision"`
 	Writes   []Write `json:"writes"`
+	// sign-policy and publish-identity only. FloorSHA256 is the policy's
+	// floor digest; IdentityKey and Release are the identity's key and the
+	// release it names, as read back. Output is the exact file the phase
+	// produces (the armed policy, or the published identity's stored bytes),
+	// set only when the phase is applied. It is never part of the JSON: the
+	// command writes it to --out unchanged, because re-indenting either would
+	// change bytes guard-arm verifies.
+	FloorSHA256  string                 `json:"floor_sha256,omitempty"`
+	IdentityKey  string                 `json:"identity_key,omitempty"`
+	Release      *release.SystemRelease `json:"release,omitempty"`
+	OutputSHA256 string                 `json:"output_sha256,omitempty"`
+	Output       []byte                 `json:"-"`
 }
 type Runner struct {
 	Directory hostactors.Directory
 	Signer    release.Signer
+	// SumsKey verifies a release's SHA256SUMS.txt (base64 ed25519). The
+	// command sets the vendor key the carlos binary embeds; an empty key
+	// refuses publish-identity.
+	SumsKey string
+	// ConsoleBuild reads a console artefact's version.Build stamp; nil is
+	// release.ArtifactBuild. A test seam only.
+	ConsoleBuild func([]byte) string
 }
+
+// IdentityPlatform is the one platform publish-identity names: the dev
+// trial's boxes are linux-arm64.
+const IdentityPlatform = "linux-arm64"
+
+// ConsoleProgram is the Go main package a console release must report when
+// its manifest records one (console release defences D2). It refuses the
+// 2026-10-06 shape, the carlos CLI shipped as the console.
+const ConsoleProgram = "github.com/carlosframework/platform/cmd/console"
 
 func (r Runner) Run(ctx context.Context, p Plan, dry bool) (Result, error) {
 	result := Result{DryRun: dry, Writes: []Write{}}
@@ -102,6 +154,14 @@ func (r Runner) Run(ctx context.Context, p Plan, dry bool) (Result, error) {
 		allowed[hostactors.Key] = true
 		allowed[hostfloor.Key] = true
 		allowed[hostfloor.AuthKey] = true
+	case "publish-identity":
+		if p.Identity != nil {
+			if key, e := release.IdentityKey(p.Identity.ReleaseTag); e == nil {
+				allowed[key] = true
+			}
+		}
+	case "sign-policy":
+		// Writes nothing: the policy goes to the operator's file.
 	}
 	store := &checkedStore{allowed: allowed, Store: d.Store, pub: d.PublicKey, bucket: d.Bucket, expected: o.ETag, dry: dry, overlay: map[string]overlayObject{}, writes: &result.Writes}
 	d.Store = store
@@ -214,6 +274,16 @@ func (r Runner) Run(ctx context.Context, p Plan, dry bool) (Result, error) {
 			return result, ErrActivation
 		}
 		_, err = d.BindCensusKey(ctx, r.Signer, o, *p.Binding, p.Proof)
+	case "sign-policy":
+		if p.Floor == nil {
+			return result, ErrActivation
+		}
+		err = r.signPolicy(ctx, d, o, *p.Floor, dry, &result)
+	case "publish-identity":
+		if p.Identity == nil {
+			return result, ErrActivation
+		}
+		err = r.publishIdentity(ctx, d, *p.Identity, dry, &result)
 	default:
 		return result, ErrActivation
 	}

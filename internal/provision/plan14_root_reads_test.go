@@ -835,6 +835,29 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-box-publish-record.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay claim-step6-artifacts (claim trial step 6: sign-policy,
+	// publish-identity, install-console and guard-arm's parse), loaded last.
+	// Ruled by the controller, accepted as proposed
+	// (docs/superpowers/notes/census-proposal-claim-step6-artifacts.md). It
+	// adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step6-artifacts.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-step6-artifacts-fix1 (fix round 1: F1 bounded ELF
+	// pre-check, F3 sums bound to the tag, F4 --out reserved before the
+	// phase), loaded last, under census-ruling-claim-step6-artifacts-fix1
+	// (platform-1e, accepted as proposed). It adds no accepted-legacy row, so
+	// the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step6-artifacts-fix1.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-step6-artifacts-fix2 (fix round 2: F1 name caps,
+	// F5 a reserved --out file is never removed), loaded last, under
+	// census-ruling-claim-step6-artifacts-fix2 (platform-1e, accepted as
+	// proposed). It adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step6-artifacts-fix2.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

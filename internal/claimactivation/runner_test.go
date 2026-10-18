@@ -1,6 +1,7 @@
 package claimactivation
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -289,8 +290,24 @@ func TestActivationFloorWaitsForGuardAndComputeReport(t *testing.T) {
 	if o.Roster.Publication != "preparing" {
 		t.Fatal("preview published")
 	}
+	// The policy a box arms with, signed offline before publication,
+	// carries exactly the floor and authorization publish-floor writes.
+	signed, err := r.Run(ctx, Plan{Phase: "sign-policy", Bucket: "bucket", ExpectedRevision: o.Roster.Revision, Floor: &floor}, false)
+	if err != nil || len(signed.Writes) != 0 || signed.FloorSHA256 != digest {
+		t.Fatal("sign-policy", signed, err)
+	}
+	var armed hostfloor.Policy
+	if err = json.Unmarshal(signed.Output, &armed); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = r.Run(ctx, p, false); err != nil {
 		t.Fatal(err)
+	}
+	for key, want := range map[string][]byte{hostfloor.Key: armed.Floor, hostfloor.AuthKey: armed.Authorization} {
+		got, _, err := store.Get(ctx, key)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("published %s differs from the armed policy: %s vs %s (%v)", key, got, want, err)
+		}
 	}
 	o, _ = r.Directory.Read(ctx)
 	if o.Roster.Publication != "published" {

@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -49,14 +50,6 @@ func RunSystemGuardArm(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	var p hostfloor.Policy
-	if json.Unmarshal(raw, &p) != nil || p.Mode != "armed" {
-		log.Fatal(hostfloor.ErrFloor)
-	}
-	f, err := p.Verify(d.PublicKey, d.Bucket)
-	if err != nil {
-		log.Fatal(err)
-	}
 	identity, err := os.ReadFile(*identityPath)
 	if err != nil {
 		log.Fatal(err)
@@ -66,7 +59,8 @@ func RunSystemGuardArm(args []string) {
 		log.Fatal(err)
 	}
 	platform := runtime.GOOS + "-" + runtime.GOARCH
-	if err = hostfloor.CheckImage(d.PublicKey, f, identity, version.Build, platform, hash); err != nil {
+	p, f, err := guardArmInputs(raw, identity, d.PublicKey, d.Bucket, version.Build, platform, hash)
+	if err != nil {
 		log.Fatal(err)
 	}
 	if err = guardArmIdle(d.Dir, systemRootDir(release.OptDir())); err != nil {
@@ -204,6 +198,26 @@ func RunSystemGuardArm(args []string) {
 	if err = d.Persist(p, map[string][]byte{snapshot.Current.ReleaseTag: identity}); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// guardArmInputs is guard-arm's parse of its --policy and --identity files,
+// byte for byte as read: an armed policy for this deployment, and an identity
+// that names the running build (build, platform and the executing image's
+// hash) at or above the policy's floor. The claims phases sign-policy and
+// publish-identity write exactly these files (--out).
+func guardArmInputs(policy, identity []byte, pub ed25519.PublicKey, bucket, build, platform, hash string) (hostfloor.Policy, hostfloor.Verified, error) {
+	var p hostfloor.Policy
+	if json.Unmarshal(policy, &p) != nil || p.Mode != "armed" {
+		return hostfloor.Policy{}, hostfloor.Verified{}, hostfloor.ErrFloor
+	}
+	f, err := p.Verify(pub, bucket)
+	if err != nil {
+		return hostfloor.Policy{}, hostfloor.Verified{}, err
+	}
+	if err = hostfloor.CheckImage(pub, f, identity, build, platform, hash); err != nil {
+		return hostfloor.Policy{}, hostfloor.Verified{}, err
+	}
+	return p, f, nil
 }
 
 // guardArmIdle refuses to arm while root's update state is on the box: an
