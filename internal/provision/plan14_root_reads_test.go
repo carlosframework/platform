@@ -858,6 +858,32 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step6-artifacts-fix2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay claim-prev-rehearsal (install-channel --policy: arm an
+	// updater-installed box, controller ruling R1), loaded last, under
+	// census-ruling-claim-prev-rehearsal (platform-1e, accepted as proposed;
+	// docs/superpowers/notes/census-proposal-claim-prev-rehearsal.md). It
+	// adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-prev-rehearsal.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-prev-rehearsal-fix1 (fix round 1: mandatory
+	// carlos.prev record, unfinished-update refusal, the census branch for
+	// --policy, the hardened policy read), loaded last, under
+	// census-ruling-claim-prev-rehearsal-fix1 (platform-1e, accepted as
+	// proposed; docs/superpowers/notes/census-proposal-claim-prev-rehearsal.md,
+	// "Fix round 1"). It adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-prev-rehearsal-fix1.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-prev-rehearsal-fix2 (fix round 2: carlos.prev's
+	// judgement always finished on --policy's already-installed path),
+	// loaded last. Envelope only. Under census-ruling-claim-prev-rehearsal-fix2
+	// (platform-1e, accepted as proposed;
+	// docs/superpowers/notes/census-proposal-claim-prev-rehearsal.md,
+	// "Fix round 2"). The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-prev-rehearsal-fix2.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

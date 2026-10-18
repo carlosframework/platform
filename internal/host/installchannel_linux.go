@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -35,6 +36,37 @@ func ownDir(path string, uid, gid int) error {
 	}
 	defer unix.Close(fd)
 	return unix.Fchown(fd, uid, gid)
+}
+
+// openChannelPolicy reads --policy's file: opened with O_NOFOLLOW (a
+// symlink is refused, never followed) and O_NONBLOCK (a FIFO never blocks
+// the open), fstat'd to be a regular file of at most limit bytes, and only
+// then read, from the descriptor, up to limit.
+func openChannelPolicy(path string, limit int64) ([]byte, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if st.Size() > limit {
+		return nil, fmt.Errorf("larger than %d bytes", limit)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("larger than %d bytes", limit)
+	}
+	return raw, nil
 }
 
 // openat2 is unix.Openat2, a seam for the test that a kernel without it

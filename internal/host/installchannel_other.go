@@ -15,3 +15,5 @@ func ownDir(path string, uid, gid int) error { return errOwnNotLinux }
 func removeCacheEntry(dataDir, version string) error { return errOwnNotLinux }
 
 func slotState(path, want string) (slotKind, error) { return slotAbsent, errOwnNotLinux }
+
+func openChannelPolicy(path string, limit int64) ([]byte, error) { return nil, errOwnNotLinux }

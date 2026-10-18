@@ -1,14 +1,17 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/hostfloor"
@@ -37,9 +40,23 @@ import (
 // another release this way or through an update, is refused: its releases
 // come through `carlos system update`. Run again on a box it has already
 // installed, it changes nothing.
+//
+// --policy FILE (claim trial, prev-rehearsal ruling R1) is for arming a box
+// before the host floor is published. FILE is exactly what `carlos system
+// claims run` sign-policy writes. Its floor is verified as guard-arm
+// verifies it (the root-signed moves-protocol authorization, for this
+// deployment's bucket, under CARLOS_RELEASE_PUBKEY) and stands in for the
+// published floor while there is none; a published floor, or either half
+// of one, must be the policy's own bytes. Every other refusal stands. It
+// also admits the one updated box A2-2 would otherwise leave unarmable:
+// one whose carlos already is the channel release's signed artifact. Its
+// carlos.prev, the release before, is replaced by that artifact
+// (refreshPrev), because guard-arm requires both slots to be the
+// identity's release. Without --policy nothing here changes.
 
-const installChannelUsage = "usage: carlos system install-channel\n\n" +
-	"Install the release this box's channel names, as root, on a box that has none yet.\n"
+const installChannelUsage = "usage: carlos system install-channel [--policy FILE]\n\nInstall the release this box's channel names, as root, on a box that has none yet.\n"
+
+const installChannelPolicyFlag = "the armed policy carlos system claims run sign-policy wrote, used as the host floor until one is published"
 
 const installChannelNotRoot = "carlos system install-channel runs as root: it installs the platform binary"
 
@@ -57,6 +74,8 @@ type channelInstall struct {
 	bucket  string
 	fetchTo func(ctx context.Context, s release.Store, key, dst, sha string) error
 	own     func(path string) error
+	// policy is --policy's file, byte for byte; nil without the flag.
+	policy []byte
 }
 
 // slotKind is what one protected slot holds (slotState).
@@ -72,11 +91,14 @@ const (
 type channelInstalled struct {
 	Version, Tag, Channel string
 	Already               bool
+	// Replaced: --policy replaced an updated box's carlos.prev (refreshPrev).
+	Replaced bool
 }
 
 // RunSystemInstallChannel is `carlos system install-channel`.
 func RunSystemInstallChannel(args []string) {
 	fs := flag.NewFlagSet("system install-channel", flag.ExitOnError)
+	policyPath := fs.String("policy", "", installChannelPolicyFlag)
 	fs.Usage = cliflag.Usage(fs, installChannelUsage)
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 {
@@ -92,15 +114,16 @@ func RunSystemInstallChannel(args []string) {
 		fmt.Fprintln(os.Stderr, fmt.Sprintf("%s=%q is not a channel, so nothing was installed", systemChannelEnv, invalid))
 		os.Exit(1)
 	}
-	in := channelInstall{
-		a: &systemApplier{ops: productionSysOps(), openStore: openSystemStore, channel: channel, optDir: release.OptDir(),
-			dataDir: dataDir(), etcDir: "/etc", build: version.Build, platform: runtime.GOOS + "-" + runtime.GOARCH},
-		bucket: os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
-		fetchTo: func(ctx context.Context, s release.Store, key, dst, sha string) error {
-			return release.FetchToFile(ctx, s, key, dst, systemArtifactLimit, sha)
-		},
-		own: ownByService,
+	var policy []byte
+	if *policyPath != "" {
+		raw, err := readChannelPolicy(*policyPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		policy = raw
 	}
+	in := newChannelInstall(channel, policy)
 	got, err := in.run(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -109,7 +132,72 @@ func RunSystemInstallChannel(args []string) {
 	fmt.Println(installedLine(got))
 }
 
+// channelPolicyLimit caps --policy's file: sign-policy writes about 500
+// bytes.
+const channelPolicyLimit = 64 << 10
+
+// errChannelPolicy is --policy's one refusal of the policy itself, said
+// alike before and after its signature is checked.
+var errChannelPolicy = errors.New("the --policy file is not an armed policy signed for this deployment, so nothing was installed")
+
+// newChannelInstall is the production run. The --policy path refreshes
+// carlos.prev as an update does, so its applier reads the root
+// participation census as the update's does (systemapply.go): on a census
+// box it takes the root moves floor branch, where a floor step that fails
+// fails (fix round 1, I2). Without --policy the applier is as it was.
+func newChannelInstall(channel string, policy []byte) channelInstall {
+	in := channelInstall{
+		a: &systemApplier{ops: productionSysOps(), openStore: openSystemStore, channel: channel, optDir: release.OptDir(),
+			dataDir: dataDir(), etcDir: "/etc", build: version.Build, platform: runtime.GOOS + "-" + runtime.GOARCH},
+		bucket: os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
+		fetchTo: func(ctx context.Context, s release.Store, key, dst, sha string) error {
+			return release.FetchToFile(ctx, s, key, dst, systemArtifactLimit, sha)
+		},
+		own:    ownByService,
+		policy: policy,
+	}
+	if policy != nil {
+		in.a.rootMoves = rootMovesFloorIdentity
+	}
+	return in
+}
+
+// readChannelPolicy reads --policy's file and refuses, before anything else
+// is read, a file that is not an armed policy at all. It is opened without
+// following a symlink or waiting on a FIFO, and must be a regular file of
+// at most channelPolicyLimit bytes (openChannelPolicy). Its signature is
+// checked once the release key is known (channelPolicy).
+func readChannelPolicy(path string) ([]byte, error) {
+	raw, err := openChannelPolicy(path, channelPolicyLimit)
+	if err != nil {
+		return nil, fmt.Errorf("the policy %s could not be read, so nothing was installed: %w", path, err)
+	}
+	var p hostfloor.Policy
+	if json.Unmarshal(raw, &p) != nil || p.Mode != "armed" {
+		return nil, errChannelPolicy
+	}
+	return raw, nil
+}
+
+// channelPolicy is guard-arm's check of --policy (guardArmInputs, first
+// half): an armed policy whose floor carries the root-signed
+// moves-protocol authorization for this deployment's bucket.
+func channelPolicy(raw []byte, pub ed25519.PublicKey, bucket string) (hostfloor.Policy, hostfloor.Verified, error) {
+	var p hostfloor.Policy
+	if json.Unmarshal(raw, &p) != nil || p.Mode != "armed" {
+		return hostfloor.Policy{}, hostfloor.Verified{}, hostfloor.ErrFloor
+	}
+	f, err := p.Verify(pub, bucket)
+	if err != nil {
+		return hostfloor.Policy{}, hostfloor.Verified{}, err
+	}
+	return p, f, nil
+}
+
 func installedLine(got channelInstalled) string {
+	if got.Replaced {
+		return fmt.Sprintf("replaced the rollback copy carlos.prev with %s (%s) from the %s channel, the release carlos already runs. the release carlos.prev held before is no longer on this box", got.Version, got.Tag, got.Channel)
+	}
 	if got.Already {
 		return fmt.Sprintf("%s (%s) from the %s channel is already installed", got.Version, got.Tag, got.Channel)
 	}
@@ -147,6 +235,15 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 		return channelInstalled{}, fmt.Errorf("the %s channel could not be read, so nothing was installed: %w", a.channel, err)
 	}
 	got := channelInstalled{Version: p.Current.Version, Tag: p.Current.ReleaseTag, Channel: a.channel}
+	var policy *hostfloor.Policy
+	var policyFloor hostfloor.Verified
+	if in.policy != nil {
+		pol, f, err := channelPolicy(in.policy, pub, in.bucket)
+		if err != nil {
+			return got, errChannelPolicy
+		}
+		policy, policyFloor = &pol, f
+	}
 	art, ok := p.Current.Artifacts[a.platform]
 	if !ok {
 		return got, fmt.Errorf("the %s channel names %s with no artifact for %s, so nothing was installed", a.channel, p.Current.Version, a.platform)
@@ -165,9 +262,22 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 	if applied != nil && applied.Version != p.Current.Version {
 		return got, fmt.Errorf("this box already runs %s, so carlos system update installs its releases", applied.Version)
 	}
-	wire, err := in.checkFloor(ctx, p, art, pub)
+	wire, err := in.checkFloor(ctx, p, art, pub, policy, policyFloor)
 	if err != nil {
 		return got, err
+	}
+	// With --policy, a box whose update has not finished (an open journal,
+	// or an update-begun marker beside the guard) is refused, as guard-arm
+	// refuses it: recovery owns carlos.prev until then (fix round 1, I1).
+	if policy != nil {
+		if err := guardArmIdle(systemGuardDir(a.optDir), systemRootDir(a.optDir)); err != nil {
+			// The reason is the journal or marker guard-arm names, without
+			// guard-arm's floor prefix: it is an unfinished update.
+			if errors.Is(err, hostfloor.ErrFloor) {
+				err = errors.New(strings.TrimPrefix(err.Error(), hostfloor.ErrFloor.Error()+": "))
+			}
+			return got, fmt.Errorf("an update on this box has not finished, so nothing was installed: %w", err)
+		}
 	}
 	already := systemCacheHolds(systemBinaryPath(a.optDir), art.SHA256) && systemCacheHolds(systemPrevPath(a.optDir), art.SHA256) &&
 		systemCacheHolds(channelIdentityPath(a.optDir), hostfloor.Digest(wire))
@@ -176,8 +286,28 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 		// either this install, complete, or a box an update has since
 		// managed: its releases come through carlos system update.
 		if already {
+			// With --policy, "already installed" also needs carlos.prev's
+			// version record to name this release, and its judgement to have
+			// run. A record a cut-off run left missing or stale is completed
+			// first (which judges); otherwise the judgement runs again, as it
+			// is idempotent, so one a run left unfinished is finished. Either
+			// failing fails the run (fix round 2).
+			if policy != nil {
+				var err error
+				if !prevRecorded(a.optDir, p.Current.Version) {
+					err = in.completePrev(ctx, p.Current.Version, false)
+				} else {
+					err = channelPrevJudge(a, ctx)
+				}
+				if err != nil {
+					return got, err
+				}
+			}
 			got.Already = true
 			return got, nil
+		}
+		if policy != nil {
+			return in.refreshPrev(ctx, p, art, wire, got)
 		}
 		return got, fmt.Errorf("this box already runs %s, so carlos system update installs its releases", applied.Version)
 	}
@@ -223,6 +353,13 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 			return got, fmt.Errorf("%s does not hold %s after the copy", slot, p.Current.Version)
 		}
 	}
+	// With --policy, carlos.prev's version record is part of the install
+	// (completePrev); without it the install is exactly as it was.
+	if policy != nil {
+		if err := in.completePrev(ctx, p.Current.Version, false); err != nil {
+			return got, err
+		}
+	}
 	if err := hostfloor.Durable(channelIdentityPath(a.optDir), wire, 0o644); err != nil {
 		return got, err
 	}
@@ -244,23 +381,33 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 // identity, and returns the identity once the release passes the floor
 // exactly as guard-arm will check it. No floor, or one that cannot be read,
 // refuses: a joining box could not arm its guard without one, and a read
-// that failed says nothing about where the floor is.
-func (in channelInstall) checkFloor(ctx context.Context, p *release.SystemPointer, art release.SystemArtifact, pub ed25519.PublicKey) ([]byte, error) {
+// that failed says nothing about where the floor is. With --policy
+// (policy non-nil) the policy's verified floor is the floor instead
+// (policyFloorPublished).
+func (in channelInstall) checkFloor(ctx context.Context, p *release.SystemPointer, art release.SystemArtifact, pub ed25519.PublicKey, policy *hostfloor.Policy, policyFloor hostfloor.Verified) ([]byte, error) {
 	s := in.a.store
-	raw, _, err := s.Get(ctx, hostfloor.Key)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("no host floor is published, so this box could not arm its guard and nothing was installed")
-	}
-	if err != nil {
-		return nil, fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
-	}
-	auth, _, err := s.Get(ctx, hostfloor.AuthKey)
-	if err != nil {
-		return nil, fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
-	}
-	floor, err := hostfloor.Verify(pub, in.bucket, raw, auth)
-	if err != nil {
-		return nil, fmt.Errorf("the host floor does not verify, so nothing was installed: %w", err)
+	var floor hostfloor.Verified
+	if policy != nil {
+		if err := policyFloorPublished(ctx, s, *policy); err != nil {
+			return nil, err
+		}
+		floor = policyFloor
+	} else {
+		raw, _, err := s.Get(ctx, hostfloor.Key)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("no host floor is published, so this box could not arm its guard and nothing was installed")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
+		}
+		auth, _, err := s.Get(ctx, hostfloor.AuthKey)
+		if err != nil {
+			return nil, fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
+		}
+		floor, err = hostfloor.Verify(pub, in.bucket, raw, auth)
+		if err != nil {
+			return nil, fmt.Errorf("the host floor does not verify, so nothing was installed: %w", err)
+		}
 	}
 	key, err := release.IdentityKey(p.Current.ReleaseTag)
 	if err != nil {
@@ -274,6 +421,140 @@ func (in channelInstall) checkFloor(ctx context.Context, p *release.SystemPointe
 		return nil, fmt.Errorf("%s (%s) is below the host floor %s or is not the release its identity names, so nothing was installed", p.Current.Version, p.Current.ReleaseTag, floor.Floor.MinRelease)
 	}
 	return wire, nil
+}
+
+// policyFloorPublished checks --policy against what the bucket holds: no
+// floor published, or a published pair (or the half of one that a torn
+// publication leaves; hostfloor.Publish writes the authorization first)
+// that is the policy's floor and authorization byte for byte. Anything
+// else, a read that fails included, refuses.
+func policyFloorPublished(ctx context.Context, s release.Store, policy hostfloor.Policy) error {
+	for _, half := range []struct {
+		key  string
+		want []byte
+	}{{hostfloor.AuthKey, policy.Authorization}, {hostfloor.Key, policy.Floor}} {
+		got, _, err := s.Get(ctx, half.key)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("the host floor could not be read, so nothing was installed: %w", err)
+		}
+		if !bytes.Equal(got, half.want) {
+			return errors.New("the published host floor is not the floor in the --policy file, so nothing was installed")
+		}
+	}
+	return nil
+}
+
+// channelPrevVersionWrite is writePrevVersion, a seam for the tests that
+// the record's write failing fails the --policy install.
+var channelPrevVersionWrite = writePrevVersion
+
+// prevRecorded reports whether carlos.prev's version record names version.
+func prevRecorded(optDir, version string) bool {
+	v, ok := readLine(prevVersionPath(optDir))
+	return ok && v == version
+}
+
+// completePrev is --policy's refresh of carlos.prev's records, the steps
+// an update's notePrev takes but with every one mandatory, armed floor or
+// not (prev-rehearsal fix round 1): under the prev lock, the verdicts and
+// the version record of what carlos.prev held are removed, carlos is
+// copied over it when copyCurrent is set, and the version record is
+// written and read back. Any failure fails the run, which then keeps no
+// identity and reports nothing done; a retry completes it. The floor's
+// judgement follows as an update makes it (notePrev without a replace):
+// a judgement that cannot be made leaves no verdict, which refuses.
+func (in channelInstall) completePrev(ctx context.Context, version string, copyCurrent bool) error {
+	a := in.a
+	err := withPrevLock(a.optDir, func() error {
+		for _, path := range []string{prevAllowedPath(a.optDir), seedsPrevAllowedPath(a.optDir), prevVersionPath(a.optDir)} {
+			if err := removeDurable(path); err != nil {
+				return err
+			}
+		}
+		if copyCurrent {
+			if err := copyFileDurable(systemBinaryPath(a.optDir), systemPrevPath(a.optDir), 0o755); err != nil {
+				return err
+			}
+		}
+		return channelPrevVersionWrite(a.optDir, version)
+	})
+	if err == nil && !prevRecorded(a.optDir, version) {
+		err = fmt.Errorf("%s does not name %s", prevVersionPath(a.optDir), version)
+	}
+	if err != nil {
+		return fmt.Errorf("the record of the release in carlos.prev could not be written, so the install is not complete. run it again: %w", err)
+	}
+	return channelPrevJudge(a, ctx)
+}
+
+// channelPrevJudge is the floor's judgement of carlos.prev, as an update
+// makes it (notePrev without a replace); a seam for the tests of a
+// judgement that fails or is cut off.
+var channelPrevJudge = func(a *systemApplier, ctx context.Context) error { return a.notePrev(ctx, false, "") }
+
+// refreshPrev is --policy's one admission of an updated box (applied.json
+// names the channel release, and the slots and the identity are not yet
+// install-channel's): carlos must already hold the channel release's
+// signed artifact, hashed from a descriptor opened with O_NOFOLLOW
+// (slotState). Its carlos.prev, the release the update replaced, is then
+// refreshed from carlos the way an update refreshes it (notePrev: the
+// sidecar and verdicts of the old carlos.prev removed first, the copy, the
+// version sidecar, the floor's judgement), every step mandatory here
+// (completePrev), and only then is the identity kept beside
+// them. Nothing is fetched, and applied.json and seen.json are the
+// update's and stay as they are. The caller has already refused an armed
+// guard, another release and a release below the policy's floor.
+//
+// Why A2-2 allows it: A2-2 puts the identity's artifact in both slots so
+// guard-arm's two-slot rule can pass, and on a fresh box carlos.prev is
+// then a copy of carlos. Here carlos already is that artifact, so this
+// reaches A2-2's end state exactly. What is lost is the rollback to the
+// release before, which is below the floor whenever the floor is the
+// release being armed, and which the armed guard would refuse to run.
+func (in channelInstall) refreshPrev(ctx context.Context, p *release.SystemPointer, art release.SystemArtifact, wire []byte, got channelInstalled) (channelInstalled, error) {
+	a := in.a
+	current, prev := systemBinaryPath(a.optDir), systemPrevPath(a.optDir)
+	state, err := slotState(current, art.SHA256)
+	if err != nil {
+		return got, fmt.Errorf("this box's install record could not be read, so nothing was installed: %w", err)
+	}
+	if state != slotHolds {
+		return got, fmt.Errorf("%s holds a build this command did not install, so nothing was installed", current)
+	}
+	held, err := slotState(prev, art.SHA256)
+	if err != nil {
+		return got, fmt.Errorf("this box's install record could not be read, so nothing was installed: %w", err)
+	}
+	if held == slotForeign {
+		// The release before is replaced; a symlink or anything but a
+		// regular file is not what an update leaves, and is refused.
+		if fi, err := os.Lstat(prev); err != nil {
+			return got, fmt.Errorf("this box's install record could not be read, so nothing was installed: %w", err)
+		} else if !fi.Mode().IsRegular() {
+			return got, fmt.Errorf("%s holds a build this command did not install, so nothing was installed", prev)
+		}
+	}
+	// Always, even over a carlos.prev a cut-off run already copied, so the
+	// version record is this release's. The record is mandatory here.
+	if err := in.completePrev(ctx, p.Current.Version, true); err != nil {
+		return got, err
+	}
+	// The replaced line names a release that was there; a retry that found
+	// carlos.prev already this release, or none, says only what is installed.
+	replaced := held == slotForeign
+	for _, slot := range []string{prev, current} {
+		if state, err := slotState(slot, art.SHA256); err != nil || state != slotHolds {
+			return got, fmt.Errorf("%s does not hold %s after the copy", slot, p.Current.Version)
+		}
+	}
+	if err := hostfloor.Durable(channelIdentityPath(a.optDir), wire, 0o644); err != nil {
+		return got, err
+	}
+	got.Replaced = replaced
+	return got, nil
 }
 
 // cacheDir makes the agent's cache entry for version and reconciles the

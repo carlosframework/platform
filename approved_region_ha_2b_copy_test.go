@@ -5,6 +5,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -66,5 +67,12 @@ func TestRegionHA2bBuiltCopyIsApproved(t *testing.T) {
 }
 
 func TestRegionHA2bBuiltCopyIsApplied(t *testing.T) {
-	reportAll(t, checkRunApplied(builtRows(mustParseRegionHA2bRecord(t), regionHA2bCopyBuilt), "."))
+	rows := builtRows(mustParseRegionHA2bRecord(t), regionHA2bCopyBuilt)
+	// A table cell holds one line, so in this record a row's text writes a
+	// newline as \n: RHB-C19, the install-channel usage Paul re-approved on
+	// 2026-10-18 (claim-prev-rehearsal), is two lines and a blank one.
+	for i := range rows {
+		rows[i].Text = strings.ReplaceAll(rows[i].Text, `\n`, "\n")
+	}
+	reportAll(t, checkRunApplied(rows, "."))
 }
