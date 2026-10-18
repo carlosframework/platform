@@ -68,6 +68,19 @@
 // field nil rather than stopping the console from booting — see
 // mailBackends' doc comment.
 //
+// The console's own email (the invite fallback when Keymail cannot deliver)
+// sends From CARLOS_CONSOLE_MAIL_FROM, defaulting to
+// noreply@console-mail.bab.<CARLOS_MAIL_PLATFORM_SUFFIX> when the suffix is set.
+// It needs CARLOS_MAIL_REGION (a mail Provisioner) and the host role's
+// ses:SendEmail grant from infra/modules/region-host's console_mail_from and
+// console_mail_region variables, which must equal the resolved From and
+// CARLOS_MAIL_REGION. With neither a From nor a suffix there is no console
+// email, and invites go by Keymail or by hand. If the domain is already an
+// SES identity the console did not create, mail.EnsureDomain refuses it
+// until a _carlos-mail.<domain> TXT proof is published (#216). There is no
+// console email while CARLOS_HOST_CLAIM is on, because the console mailer
+// does not yet go through the claim mail gate (#250).
+//
 // grant/revoke/owners need only CONSOLE_DB.
 package main
 
@@ -275,7 +288,8 @@ func serve() {
 	} else {
 		log.Print("console: CARLOS_RELEASE_KEY unset — promotions disabled, running read-only")
 	}
-	st := openServeDB(hostClaimEnabled(os.Getenv))
+	hostClaim := hostClaimEnabled(os.Getenv)
+	st := openServeDB(hostClaim)
 	storeProvisioner, storeDeployment := storeBackend()
 	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
 	mailDep := mailDeployment()
@@ -283,8 +297,8 @@ func serve() {
 	// One release.Store, named, because the senders sweep below needs the
 	// same one the server got.
 	rel := openStore()
+	consoleMail, ensureConsoleMail := consoleMailer(mailDep, rel, mailProvisioner, dnsWriter, mail.NewSESEmailSender, hostClaim)
 	dbBucket, dbRegion, dbPrefix, placement := dbDoorWiring()
-	hostClaim := hostClaimEnabled(os.Getenv)
 	var dbVersions lease.VersionedStore
 	if hostClaim {
 		buckets := map[string]string{}
@@ -406,6 +420,11 @@ func serve() {
 		MailOperators:   mailOperators(),
 		MailProvisioner: mailProvisioner,
 		DNSWriter:       dnsWriter,
+		// ConsoleMail is the console's own email sender, the invite fallback
+		// when Keymail cannot deliver (consoleMailer above). nil on every
+		// deployment with no From address or no mail Provisioner — invites
+		// then fall through to the hand-off link.
+		ConsoleMail: consoleMail,
 		// The STUN/TURN relay (relay spec §5). The region list is the whole
 		// switch: unset is every deployment until an operator arms one, and
 		// it leaves the relay doors refusing and no background loop running.
@@ -427,6 +446,18 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// The console mailer's identity ensure (consoleMailer above) — makes or
+	// re-reads the sending domain's SES/DKIM identity. Started here, not in
+	// NewServer, same reasoning as the alert watcher below: constructing a
+	// Server never starts a goroutine or sends mail. Bounded: the AWS SDK has
+	// no overall timeout, and an ensure that never returns would hold the
+	// mailer for good (a send gives up at its own deadline, but every one
+	// would).
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		ensureConsoleMail(ctx)
+	}()
 	// The senders migration's tail (tenant-email senders design §5): once a
 	// release has passed with every console writing senders/app.json, an
 	// operator sets CARLOS_MAIL_LEGACY_SWEEP=1 and the next start deletes the
@@ -956,6 +987,30 @@ func mailBackends(
 		}
 	}
 	return provisioner, writer
+}
+
+// consoleMailer builds the console's own email sender, the invite fallback
+// when Keymail cannot deliver (internal/console/consolemail.go). From is
+// CARLOS_CONSOLE_MAIL_FROM, else noreply on the ops account's platform name.
+// Like mailBackends, nothing here is fatal: no From, no provisioner or no
+// SES client leaves invites on Keymail and the hand-off link.
+func consoleMailer(dep mail.Deployment, releases release.Store, p mail.Provisioner, w dnsrec.Writer,
+	newSES func(context.Context, string) (mail.EmailSender, error), hostClaim bool) (console.ConsoleMailer, func(context.Context)) {
+	if hostClaim {
+		log.Print("console: no console email while CARLOS_HOST_CLAIM is on (the console mailer does not go through the claim mail gate yet; #250); invites go by Keymail or by hand")
+		return nil, func(context.Context) {}
+	}
+	from := console.ConsoleMailFrom(os.Getenv("CARLOS_CONSOLE_MAIL_FROM"), dep.PlatformSuffix)
+	if from == "" || p == nil {
+		log.Printf("console: no console email (set CARLOS_CONSOLE_MAIL_FROM or CARLOS_MAIL_PLATFORM_SUFFIX, and CARLOS_MAIL_REGION); invites go by Keymail or by hand")
+		return nil, func(context.Context) {}
+	}
+	ses, err := newSES(context.Background(), dep.Region)
+	if err != nil {
+		log.Printf("console: no console email, SES client unavailable: %v", err)
+		return nil, func(context.Context) {}
+	}
+	return console.NewConsoleMailer(from, releases, p, w, dep, ses)
 }
 
 // edgeIPs parses PLATFORM_EDGE_IPS (comma-separated) — the SAME variable the

@@ -217,3 +217,19 @@ variable "relay" {
   type        = bool
   default     = false
 }
+
+variable "console_mail_from" {
+  description = "The console's own From address (CARLOS_CONSOLE_MAIL_FROM, or noreply@console-mail.bab.<platform suffix>). Empty: the host role gets no ses:SendEmail and the console sends no email of its own."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.console_mail_from == "" || can(regex("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$", var.console_mail_from))
+    error_message = "console_mail_from must be one lowercase email address, the exact From the console sends (CARLOS_CONSOLE_MAIL_FROM, or noreply@console-mail.bab.<platform suffix>)."
+  }
+}
+
+variable "console_mail_region" {
+  description = "SES region the console sends from (CARLOS_MAIL_REGION). Required when console_mail_from is set."
+  type        = string
+  default     = ""
+}

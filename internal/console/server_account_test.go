@@ -321,8 +321,8 @@ func TestInviteAcceptCreatesMembership(t *testing.T) {
 	if len(pending) != 1 || pending[0].Address != "sam@keymail.dev" {
 		t.Fatalf("PendingInvites = %+v", pending)
 	}
-	// The link went into sam's Keymail inbox, not an email.
-	sent := fx.fk.sentBodies()
+	// The link went into sam's Keymail inbox by federation.
+	sent := fx.fk.fedBodies()
 	if len(sent) == 0 || !strings.Contains(strings.Join(sent, "\n"), "/invite/"+pending[0].Token) {
 		t.Fatalf("invite link not delivered through keymail: %v", sent)
 	}

@@ -54,6 +54,23 @@ type fakeKeymail struct {
 	reauth   bool
 	authTime time.Time
 	stepUp   bool
+
+	// Federation (federation.go / relay.go proxyAPI). fedSends is every
+	// envelope accepted over /api/federation/deliver (Kind "federation").
+	// powBits is the price this mailbox charges a sender it doesn't know yet.
+	// noMailbox marks local parts with no claimed mailbox (404 at lookup).
+	// blocked marks senders this mailbox has blocked. senders is the
+	// registered-sender table: from -> the sign_pub it proved. registrations
+	// counts successful /api/federation/register calls. challenges is the
+	// outstanding challenge-token table (the real Keymail seals the token
+	// instead of keeping a map, but the wire is the same).
+	fedSends      []sentMessage
+	powBits       int
+	noMailbox     map[string]bool
+	blocked       map[string]bool
+	senders       map[string]string
+	registrations int
+	challenges    map[string]fakeChallenge
 }
 
 // sentBodies is every message body the fake has accepted — how a test proves
@@ -76,13 +93,22 @@ func newFakeKeymail(t *testing.T, address string) *fakeKeymail {
 	}
 	// reauth defaults on: the deployments this console talks to are relays, and
 	// a test that wants the fail-closed path turns it off explicitly.
-	f := &fakeKeymail{t: t, address: address, boxPriv: boxPriv, reauth: true}
+	f := &fakeKeymail{
+		t: t, address: address, boxPriv: boxPriv, reauth: true,
+		powBits:   8,
+		noMailbox: map[string]bool{},
+		blocked:   map[string]bool{},
+		senders:   map[string]string{},
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/keymail", f.handleWellKnown)
 	mux.HandleFunc("POST /api/oauth/token", f.handleToken)
 	mux.HandleFunc("POST /api/oauth/revoke", f.handleRevoke)
 	mux.HandleFunc("GET /api/federation/lookup", f.handleLookup)
 	mux.HandleFunc("POST /api/app/send", f.handleSend)
+	mux.HandleFunc("POST /api/federation/challenge", f.handleChallenge)
+	mux.HandleFunc("POST /api/federation/register", f.handleRegister)
+	mux.HandleFunc("POST /api/federation/deliver", f.handleDeliver)
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
@@ -175,16 +201,174 @@ func (f *fakeKeymail) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
+// handleLookup routes like the relay (keymail/relay.go proxyAPI) and prices
+// like the instance (keymail/federation.go handleLookup): a host other than
+// keymail.dev never resolves (the relay only owns that one host), and an
+// unclaimed local part 404s as "no such mailbox" one level up from "no such
+// inbox" — the fake collapses the two hops into one handler.
 func (f *fakeKeymail) handleLookup(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	addr := r.URL.Query().Get("addr")
+	local, host, ok := strings.Cut(addr, "@")
+	if !ok || host != "keymail.dev" {
+		jsonErr(w, http.StatusBadRequest, "could not determine target mailbox")
+		return
+	}
+	if f.noMailbox[local] {
+		jsonErr(w, http.StatusNotFound, "no such mailbox")
+		return
+	}
+	bits := f.powBits
+	if _, known := f.senders[r.URL.Query().Get("from")]; known {
+		bits = 0 // keymail prices a known sender at 0 whatever key it brings
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"addr":     r.URL.Query().Get("addr"),
+		"addr":     addr,
 		"sign_pub": "",
 		"box_pub":  base64.StdEncoding.EncodeToString(f.boxPriv.PublicKey().Bytes()),
-		"pow_bits": 8,
+		"pow_bits": bits,
 	})
+}
+
+// fakeChallenge is the outstanding-challenge record keyed by token. The real
+// Keymail seals the challenge instead of keeping a map (federation.go
+// sealChallenge/openChallenge), but the wire — and what register checks — is
+// the same.
+type fakeChallenge struct {
+	to, from, signPub string
+	bits              int
+}
+
+func (f *fakeKeymail) handleChallenge(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var raw struct {
+		To      string `json:"to"`
+		From    string `json:"from"`
+		SignPub string `json:"sign_pub"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		jsonErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	if f.blocked[raw.From] {
+		jsonErr(w, http.StatusForbidden, "blocked")
+		return
+	}
+	bits := f.powBits
+	if f.senders[raw.From] == raw.SignPub {
+		bits = 0
+	}
+	tok := make([]byte, 16)
+	rand.Read(tok)
+	token := base64.RawURLEncoding.EncodeToString(tok)
+	if f.challenges == nil {
+		f.challenges = map[string]fakeChallenge{}
+	}
+	f.challenges[token] = fakeChallenge{to: raw.To, from: raw.From, signPub: raw.SignPub, bits: bits}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"challenge": token, "bits": bits, "expires_at": time.Now().Add(time.Minute).Unix()})
+}
+
+func (f *fakeKeymail) handleRegister(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var req struct {
+		To          string `json:"to"`
+		Challenge   string `json:"challenge"`
+		Counter     uint64 `json:"counter"`
+		From        string `json:"from"`
+		SignPub     string `json:"sign_pub"`
+		BoxPub      string `json:"box_pub"`
+		Attestation string `json:"attestation"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	c, ok := f.challenges[req.Challenge]
+	if !ok {
+		jsonErr(w, http.StatusBadRequest, "bad challenge")
+		return
+	}
+	delete(f.challenges, req.Challenge)
+	if c.from != req.From || c.signPub != req.SignPub {
+		jsonErr(w, http.StatusBadRequest, "challenge does not match this sender")
+		return
+	}
+	nonce := sha256.Sum256([]byte(req.Challenge))
+	signPubRaw, _ := base64.StdEncoding.DecodeString(req.SignPub)
+	if refLeadingZeros(refHash(nonce[:], signPubRaw, req.Counter)) < c.bits {
+		jsonErr(w, http.StatusForbidden, "proof of work does not meet difficulty")
+		return
+	}
+	attest := []byte("keymail-attest-v1\n" + req.From + "\n" + req.SignPub + "\n" + req.BoxPub)
+	if !testVerify(req.SignPub, attest, req.Attestation) {
+		jsonErr(w, http.StatusForbidden, "bad key attestation")
+		return
+	}
+	f.senders[req.From] = req.SignPub
+	f.registrations++
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "proven"})
+}
+
+func (f *fakeKeymail) handleDeliver(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var req struct {
+		Envelope envelope `json:"envelope"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	e := req.Envelope
+	if f.blocked[e.From] {
+		jsonErr(w, http.StatusForbidden, "blocked")
+		return
+	}
+	reg, known := f.senders[e.From]
+	if !known {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]any{"error": "unknown_sender", "pow_bits": f.powBits})
+		return
+	}
+	if reg != e.SignPub {
+		jsonErr(w, http.StatusForbidden, "signing key does not match registered key")
+		return
+	}
+	if e.V != "keymail1" || e.ID == "" || e.Date == "" ||
+		!testVerify(e.SignPub, envelopeMsg(e.ID, e.From, e.To, e.Date, e.Blob), e.Sig) {
+		jsonErr(w, http.StatusBadRequest, "bad envelope signature")
+		return
+	}
+	plain, err := testOpen(f.boxPriv, e.Blob)
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "blob does not open")
+		return
+	}
+	var p struct{ Subject, Body string }
+	json.Unmarshal(plain, &p)
+	f.fedSends = append(f.fedSends, sentMessage{ID: e.ID, From: e.From, To: e.To, Subject: p.Subject, Body: p.Body, Kind: "federation"})
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "delivered"})
+}
+
+// fedBodies is every message body the fake has accepted over federation —
+// how a test proves an invite reached someone who never granted the
+// console anything.
+func (f *fakeKeymail) fedBodies() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, len(f.fedSends))
+	for _, s := range f.fedSends {
+		out = append(out, s.Body)
+	}
+	return out
 }
 
 func (f *fakeKeymail) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -203,12 +387,16 @@ func (f *fakeKeymail) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := req.Envelope
-	// Any recipient is accepted: a real keymail delivers to whoever the
-	// envelope names (that is how an invite reaches a teammate). The fake has
-	// one box key, so everything seals to it — the recipient is recorded, not
-	// gated. From/signature/blob checks below are the ones that matter.
 	if e.To == "" {
 		jsonErr(w, http.StatusForbidden, "envelope needs a recipient")
+		return
+	}
+	// The grant authorizes exactly one recipient: the user who approved it
+	// (keymail appapi.go handleAppSend). This fake used to accept anyone,
+	// which is how invites shipped broken.
+	grantUser := strings.TrimPrefix(f.token, "user.tok-")
+	if e.To != grantUser {
+		jsonErr(w, http.StatusForbidden, "envelope to must be "+grantUser)
 		return
 	}
 	if host := OriginHost(f.origin); !strings.HasSuffix(e.From, "@"+host) {

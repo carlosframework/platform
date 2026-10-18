@@ -38,6 +38,19 @@ import (
 // road back is the OAuth ceremony, which rotates the grant.
 var ErrGrantRevoked = errors.New("keymail: grant revoked or invalid")
 
+// keymailError is a non-200 answer from Keymail. Error() keeps the text
+// do() has always produced; Status and Msg let callers classify without
+// matching strings.
+type keymailError struct {
+	Status       int
+	Method, Path string
+	Msg          string // Keymail's {"error": ...}, or the HTTP status line
+}
+
+func (e *keymailError) Error() string {
+	return fmt.Sprintf("keymail: %s %s: %s", e.Method, e.Path, e.Msg)
+}
+
 // Keymail is a client bound to one keymail base URL and one console origin.
 type Keymail struct {
 	base    string // keymail base URL, no trailing slash
@@ -229,6 +242,34 @@ const (
 	envSigContext   = "keymail-env-v1"
 )
 
+// sealEnvelope seals {subject, body} to the recipient's box key and signs
+// the envelope with the console's key. SendApp and SendFederated share it,
+// so the two wires cannot drift apart.
+func (k *Keymail) sealEnvelope(from, to, boxPub, subject, body string) (envelope, error) {
+	payload, err := json.Marshal(map[string]string{"subject": subject, "body": body})
+	if err != nil {
+		return envelope{}, err
+	}
+	blob, err := sealToBox(boxPub, payload)
+	if err != nil {
+		return envelope{}, fmt.Errorf("keymail: seal to %s: %w", to, err)
+	}
+	idb := make([]byte, 16)
+	if _, err := rand.Read(idb); err != nil {
+		return envelope{}, err
+	}
+	id := hex.EncodeToString(idb)
+	date := time.Now().UTC().Format(time.RFC3339)
+	sig, err := signRaw(k.signKey, envelopeMsg(id, from, to, date, blob))
+	if err != nil {
+		return envelope{}, err
+	}
+	return envelope{
+		V: protocolVersion, ID: id, From: from, To: to, Date: date,
+		SignPub: k.SignPub(), Blob: blob, Sig: sig,
+	}, nil
+}
+
 // SendApp delivers one sealed message (kind "app" → the user's Apps inbox)
 // to the granting user, using the stored grant token. It looks up the
 // recipient's box key, seals {subject, body} to it, signs the envelope with
@@ -249,27 +290,9 @@ func (k *Keymail) SendApp(ctx context.Context, token, to, subject, body string) 
 	if _, err := k.do(ctx, http.MethodGet, lu, "", nil, &lr); err != nil {
 		return "", fmt.Errorf("keymail: lookup %s: %w", to, err)
 	}
-	payload, err := json.Marshal(map[string]string{"subject": subject, "body": body})
+	env, err := k.sealEnvelope(from, to, lr.BoxPub, subject, body)
 	if err != nil {
 		return "", err
-	}
-	blob, err := sealToBox(lr.BoxPub, payload)
-	if err != nil {
-		return "", fmt.Errorf("keymail: seal to %s: %w", to, err)
-	}
-	idb := make([]byte, 16)
-	if _, err := rand.Read(idb); err != nil {
-		return "", err
-	}
-	id := hex.EncodeToString(idb)
-	date := time.Now().UTC().Format(time.RFC3339)
-	sig, err := signRaw(k.signKey, envelopeMsg(id, from, to, date, blob))
-	if err != nil {
-		return "", err
-	}
-	env := envelope{
-		V: protocolVersion, ID: id, From: from, To: to, Date: date,
-		SignPub: k.SignPub(), Blob: blob, Sig: sig,
 	}
 	status, err := k.do(ctx, http.MethodPost, "/api/app/send", token,
 		map[string]any{"envelope": env, "kind": "app"}, nil)
@@ -279,7 +302,7 @@ func (k *Keymail) SendApp(ctx context.Context, token, to, subject, body string) 
 	if err != nil {
 		return "", err
 	}
-	return id, nil
+	return env.ID, nil
 }
 
 // OriginHost strips the scheme off an origin: the host (with port, if any)
@@ -330,7 +353,7 @@ func (k *Keymail) do(ctx context.Context, method, path, bearer string, in, out a
 		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
 			msg = e.Error
 		}
-		return res.StatusCode, fmt.Errorf("keymail: %s %s: %s", method, path, msg)
+		return res.StatusCode, &keymailError{Status: res.StatusCode, Method: method, Path: path, Msg: msg}
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {

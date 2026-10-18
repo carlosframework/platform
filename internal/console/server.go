@@ -20,6 +20,7 @@ import (
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	netmail "net/mail"
 	"net/url"
 	"os"
 	"regexp"
@@ -778,6 +779,9 @@ type Config struct {
 	// unaffected either way: it calls mail.SetPaused directly, never
 	// through this door.
 	MailOperators []string
+	// ConsoleMail is the console's own email sender (consolemail.go), the
+	// invite fallback when Keymail cannot deliver. nil: no email fallback.
+	ConsoleMail ConsoleMailer
 	// RelayRegions are the AWS regions this deployment runs a STUN/TURN
 	// relay in (CARLOS_RELAY_REGIONS, comma-separated), IN THE ORDER an
 	// enabled app's CARLOS_RELAY lists them — the order every browser will
@@ -933,6 +937,16 @@ type Server struct {
 	// km.SendApp in production, a capture in tests. A field rather than a
 	// direct call so an alertPass assertion needs no keymail server.
 	sendApp func(ctx context.Context, token, to, subject, body string) (string, error)
+	// Invite delivery (handleInvite): Keymail federation first, then the
+	// console's own email. Fields so tests can substitute and shrink them.
+	sendFederated      func(ctx context.Context, to, subject, body string) (string, error)
+	consoleMail        ConsoleMailer
+	inviteTimeout      time.Duration
+	inviteKeymailShare time.Duration
+	// inviteRate is each account's invites created in the last hour
+	// (maxInvitesPerHour). In memory: a restart forgets it, and the pending
+	// cap still holds.
+	inviteRate inviteWindow
 	// metricsCache holds the result of LoadMetrics's last successful bucket
 	// sweep (metricsview.go). Concurrent callers within metricsCacheTTL share
 	// it outright; callers arriving later still get it immediately (stale-
@@ -1286,12 +1300,15 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// human running `carlos ship` by hand, tight enough that a fleet of
 		// slow-loris uploads against a stolen or shared token can't pile up
 		// goroutines and buffers without bound.
-		shipSem:        make(chan struct{}, 2),
-		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
-		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
-		lookupCNAME:    net.DefaultResolver.LookupCNAME,
-		lookupTXT:      cfg.LookupTXT,
-		storeWalks:     newStoreWalkLocks(),
+		shipSem:            make(chan struct{}, 2),
+		delegationZone:     normalizeDelegationZone(cfg.DelegationZone),
+		steeringHost:       normalizeSteeringHost(cfg.SteeringHost),
+		lookupCNAME:        net.DefaultResolver.LookupCNAME,
+		lookupTXT:          cfg.LookupTXT,
+		storeWalks:         newStoreWalkLocks(),
+		consoleMail:        cfg.ConsoleMail,
+		inviteTimeout:      20 * time.Second,
+		inviteKeymailShare: 12 * time.Second,
 		// This process's identity in the relay writer lease. Random rather
 		// than derived from the host: two consoles on one box during a
 		// deploy overlap are two writers, and they must be able to tell
@@ -1309,6 +1326,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp
+		s.sendFederated = s.km.SendFederated
 	}
 	// No goroutine is started here: StartAlertWatcher is serve()'s job, so a
 	// test that constructs a Server gets a Server and nothing else.
@@ -2389,10 +2407,11 @@ func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/a/"+url.PathEscape(a.Sqid)+"/", http.StatusSeeOther)
 }
 
-// handleInvite sends a single-use invitation into the addressee's Keymail
-// Apps inbox — the same sealed-envelope path sign-in confirmations use. The
-// platform never emails anyone: the invite arrives in the mailbox the
-// identity itself is anchored to.
+// handleInvite creates a single-use invitation and delivers its link:
+// Keymail federation first (into the invitee's main inbox, as the console
+// itself, no grant involved), then the console's own email, then the link
+// shown to the owner to pass on. The invite row exists whichever way it
+// went, so a failed delivery is a flash, not a rollback.
 func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, ok := s.owner(w, r)
 	if !ok {
@@ -2407,7 +2426,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
 	}
 	to := strings.ToLower(strings.TrimSpace(r.FormValue("address")))
-	if !ValidAddress(to) {
+	// ValidAddress alone lets through "a@x.com,b@y.com" and "x<v@y.com>",
+	// which an email To header reads as two recipients or a display name.
+	// One bare address only.
+	if parsed, err := netmail.ParseAddress(to); !ValidAddress(to) || err != nil || parsed.Address != to {
 		back("err", "That doesn't look like a keymail address.")
 		return
 	}
@@ -2418,32 +2440,141 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		back("err", to+" is already a member of this account.")
 		return
 	}
+	// Volume limits (each invite is a send as the platform): first the
+	// account's waiting invites, then its last hour. Both refuse before a row
+	// exists or any delivery is tried.
+	if n, err := s.store.CountPendingInvites(acct.ID, time.Now()); err != nil {
+		log.Printf("console: count pending invites: %v", err)
+		back("err", "Could not create the invitation. Please try again.")
+		return
+	} else if n >= maxPendingInvites {
+		back("err", inviteFlashTooManyPending())
+		return
+	}
+	if !s.inviteRate.take(acct.ID) {
+		back("err", inviteFlashTooManyPerHour())
+		return
+	}
 	tok, err := s.store.CreateInvite(acct.ID, to, addr, time.Now())
 	if err != nil {
+		s.inviteRate.giveBack(acct.ID)
 		log.Printf("console: create invite: %v", err)
 		back("err", "Could not create the invitation. Please try again.")
 		return
 	}
 	link := s.cfg.Origin + "/invite/" + url.PathEscape(tok)
-	// The console's own grant is the instrument: it can only send from the
-	// INVITER's stored token, so an owner who has never completed the OAuth
-	// ceremony cannot invite. The invite row still exists, and the owner can
-	// pass the link on by hand — which is why the failure is a flash, not a
-	// rollback.
-	if gt, _ := s.store.GrantToken(addr); gt != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-		if _, err := s.km.SendApp(ctx, gt, to,
-			"You've been invited to an account on the CARLOS platform",
-			addr+" invited you to the account \""+acct.Name+"\" on the CARLOS platform.\n\n"+
-				"Open this link while signed in as "+to+" to accept. It works once and expires in 7 days:\n\n"+
-				link+"\n\nIf you weren't expecting this, ignore it — nothing happens without the link."); err != nil {
-			log.Printf("console: invite send to %s: %v", to, err)
-			back("err", "Invited "+to+", but delivering the link failed — you can send it on yourself: "+link)
+	subject, body := inviteMessage(addr, acct.Name, to, link)
+	ctx, cancel := context.WithTimeout(r.Context(), s.inviteTimeout)
+	defer cancel()
+	kctx, kcancel := context.WithTimeout(ctx, s.inviteKeymailShare)
+	_, err = s.sendFederated(kctx, to, subject, body)
+	kcancel()
+	if err == nil {
+		back("ok", inviteFlashKeymail(to))
+		return
+	}
+	switch {
+	case IsKeymailBlocked(err):
+		// The recipient blocked the console. That is their answer; email
+		// to the same address would go round it.
+		log.Printf("console: invite to %s: the recipient blocked the console on keymail; not emailing", to)
+		back("err", inviteFlashFailed(to, link))
+		return
+	case errors.Is(err, ErrNoKeymailMailbox):
+		log.Printf("console: invite to %s: no keymail mailbox, trying email", to)
+	default:
+		log.Printf("console: invite to %s by keymail: %v", to, err)
+	}
+	if s.consoleMail != nil {
+		merr := s.consoleMail.Send(ctx, to, subject, body)
+		if merr == nil {
+			back("ok", inviteFlashEmail(to))
 			return
 		}
+		log.Printf("console: invite to %s by email: %v", to, merr)
 	}
-	back("ok", "Invited "+to+" — the link is in their Keymail Apps inbox.")
+	back("err", inviteFlashFailed(to, link))
+}
+
+// inviteMessage is the subject and body for an invitation, whichever channel
+// carries it (Keymail federation or the console's own email).
+func inviteMessage(inviter, account, to, link string) (subject, body string) {
+	return "You've been invited to an account on the CARLOS platform",
+		inviter + " invited you to the account \"" + account + "\" on the CARLOS platform.\n\n" +
+			"Open this link while signed in as " + to + " to accept. It works once and expires in 7 days:\n\n" +
+			link + "\n\nIf you weren't expecting this, ignore it. Nothing happens without the link."
+}
+
+func inviteFlashKeymail(to string) string {
+	return "Invited " + to + ". The link is in their Keymail inbox."
+}
+func inviteFlashEmail(to string) string { return "Invited " + to + ". We emailed them the link." }
+func inviteFlashFailed(to, link string) string {
+	return "Invited " + to + ", but we couldn't deliver the link. Send it to them yourself: " + link
+}
+
+// The two volume refusals. DRAFTS under copy review: the approved text goes
+// here and in TestInviteCopyHelpers.
+func inviteFlashTooManyPending() string {
+	return "This account already has 20 invites waiting. Revoke some before you send more."
+}
+func inviteFlashTooManyPerHour() string {
+	return "This account has sent 20 invites in the last hour. Try again later."
+}
+
+// Invite volume limits. Every invite is a message sent as the platform, to
+// an address of the owner's choosing, from an account anyone signed in can
+// create.
+const (
+	maxPendingInvites = 20
+	maxInvitesPerHour = 20
+)
+
+// inviteWindow is a per-account sliding hour of invite creations. The zero
+// value is ready to use.
+type inviteWindow struct {
+	mu   sync.Mutex
+	now  func() time.Time // nil: time.Now
+	sent map[int64][]time.Time
+}
+
+// take records one invite for acct and reports true, or reports false
+// without recording when acct already has maxInvitesPerHour in the last hour.
+// Check and record are one step, so concurrent invites cannot both slip
+// under the limit.
+func (w *inviteWindow) take(acct int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := time.Now()
+	if w.now != nil {
+		now = w.now()
+	}
+	cutoff := now.Add(-time.Hour)
+	kept := w.sent[acct][:0]
+	for _, t := range w.sent[acct] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= maxInvitesPerHour {
+		w.sent[acct] = kept
+		return false
+	}
+	if w.sent == nil {
+		w.sent = map[int64][]time.Time{}
+	}
+	w.sent[acct] = append(kept, now)
+	return true
+}
+
+// giveBack undoes the latest take for acct: the row it was for was never
+// created.
+func (w *inviteWindow) giveBack(acct int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ts := w.sent[acct]; len(ts) > 0 {
+		w.sent[acct] = ts[:len(ts)-1]
+	}
 }
 
 func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
@@ -3843,6 +3974,21 @@ func validBuildProbe(p string) bool {
 // it here. See the call site for why that default matters.
 func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
 
+// reservedAppName reports whether no app in acct may take name, by create or
+// by rename.
+//
+// "new" is the literal path segment GET /a/{sqid}/apps/new resolves to —
+// Go 1.22's mux prefers it over apps/{app}, so an app named "new" could
+// never be viewed.
+//
+// The console's own mail identity hangs off consoleMailApp in the ops
+// account (consolemail.go). The mail layer refuses to tear that domain down
+// whatever app holds the name, but an app wearing it would still read as
+// the domain's owner everywhere else.
+func reservedAppName(acct *Account, name string) bool {
+	return name == "new" || (acct.Sqid == release.OpsAccount && name == consoleMailApp)
+}
+
 // claimApp is the permanent claim every existing door makes: claimAppWith
 // with a zero expiresAt.
 func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq) (outcome claimOutcome, placed string, held *apexHold) {
@@ -3907,10 +4053,8 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 	if !release.ValidApp(name) {
 		return claimInvalid, "", nil
 	}
-	// "new" is the literal path segment GET /a/{sqid}/apps/new resolves to —
-	// Go 1.22's mux prefers it over apps/{app}, so an app named "new" could
-	// never be viewed. Reserved before any store write, same as an invalid name.
-	if name == "new" {
+	// Reserved before any store write, same as an invalid name.
+	if reservedAppName(acct, name) {
 		return claimReserved, "", nil
 	}
 	temporary := !expiresAt.IsZero()

@@ -1518,6 +1518,14 @@ func claimUnserializedTeardown(ctx context.Context, s release.Store, p Provision
 		}
 	}
 
+	// The console's own sending domain (ConsoleMailApp) is never torn down
+	// with an app: its record, claim, identity and DNS are the console's,
+	// and an app that reached the reserved name by a move or a migrate is
+	// not their owner. Its credentials above and its records below still go.
+	if isConsoleMail(acct, app) {
+		return deleteMailRecords(ctx, s, acct, app, rec)
+	}
+
 	domains, err := listDomains(ctx, s, acct)
 	if err != nil {
 		return err
@@ -1617,6 +1625,11 @@ func claimUnserializedTeardown(ctx context.Context, s release.Store, p Provision
 		}
 	}
 
+	return deleteMailRecords(ctx, s, acct, app, rec)
+}
+
+// deleteMailRecords is Teardown's last step: the app's own email records.
+func deleteMailRecords(ctx context.Context, s release.Store, acct, app string, rec *Record) error {
 	if rec != nil {
 		// Both objects: the sender the app is on, and the legacy one the
 		// migration deliberately leaves standing until the sweep. Leaving
@@ -1714,6 +1727,10 @@ func claimUnserializedRemoveDomain(ctx context.Context, s release.Store, p Provi
 	if !ValidDomain(domain) {
 		return nil, fmt.Errorf("mail: invalid domain %q", domain)
 	}
+	// The console's own referrer never releases its domain (see Teardown).
+	if isConsoleMail(acct, app) {
+		return nil, fmt.Errorf("mail: %s: %w", domain, ErrConsoleMailReserved)
+	}
 
 	// The From check runs FIRST, before anything is read about the domain
 	// and long before anything is written: a refusal must cost the caller
@@ -1802,6 +1819,11 @@ func removeOrphanedClaim(ctx context.Context, s release.Store, p Provisioner,
 	// an oracle for who holds a domain the caller does not.
 	if claim == nil || claim.Account != acct {
 		return nil, fmt.Errorf("mail: no sending domain %s for this account: %w", domain, ErrDomainNotReferenced)
+	}
+	// The console's own claim with no record is an ensure the console will
+	// retry; releasing it here would delete the identity from under it.
+	if isConsoleMail(acct, claim.App) {
+		return nil, fmt.Errorf("mail: %s: %w", domain, ErrConsoleMailReserved)
 	}
 	// Only an identity this claim's walk created, as in Teardown's sweep.
 	if claim.createdIdentityIn(d.Region) {

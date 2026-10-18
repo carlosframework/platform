@@ -5,8 +5,11 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/sesv2"
+
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // failIfCalled builds a newProvisioner/newWriter seam that fails the test if
@@ -125,4 +128,51 @@ func TestMailBackendsBothConfiguredBothConstructed(t *testing.T) {
 	if writer != dnsrec.Writer(wantW) {
 		t.Errorf("writer = %v, want the constructed MemWriter", writer)
 	}
+}
+
+// TestConsoleMailerWiring covers consoleMailer's own coordinates (From,
+// Provisioner, SES client construction) — distinct from mailBackends' above,
+// since the console mailer additionally needs a From address and a working
+// SES client, neither of which mailBackends' Provisioner/Writer pair cover.
+func TestConsoleMailerWiring(t *testing.T) {
+	sesOK := func(context.Context, string) (mail.EmailSender, error) { return fakeSESClient{}, nil }
+	dep := mail.Deployment{Region: "eu-west-1", PlatformSuffix: "oncarlos.test"}
+	store := release.NewDirStore(t.TempDir())
+	prov := mail.NewMemProvisioner("1")
+
+	t.Setenv("CARLOS_CONSOLE_MAIL_FROM", "")
+	if m, _ := consoleMailer(dep, store, prov, nil, sesOK, false); m == nil {
+		t.Error("suffix set, no explicit From: want a mailer on the default address")
+	}
+	if m, _ := consoleMailer(mail.Deployment{Region: "eu-west-1"}, store, prov, nil, sesOK, false); m != nil {
+		t.Error("no suffix, no explicit From: want no mailer")
+	}
+	if m, _ := consoleMailer(dep, store, nil, nil, sesOK, false); m != nil {
+		t.Error("no provisioner: want no mailer")
+	}
+	t.Setenv("CARLOS_CONSOLE_MAIL_FROM", "invites@shop.example")
+	if m, _ := consoleMailer(mail.Deployment{Region: "eu-west-1"}, store, prov, nil, sesOK, false); m == nil {
+		t.Error("explicit From, no suffix: want a mailer")
+	}
+	sesFail := func(context.Context, string) (mail.EmailSender, error) { return nil, errors.New("no creds") }
+	if m, _ := consoleMailer(dep, store, prov, nil, sesFail, false); m != nil {
+		t.Error("SES client construction failed: want no mailer, not a crash")
+	}
+	// #250: a console under claims must not have console mail until a gate
+	// route exists — hostClaim true refuses even when every other coordinate
+	// (suffix, region, provisioner) is set, and must do so before touching
+	// SES at all.
+	sesMustNotBeCalled := func(context.Context, string) (mail.EmailSender, error) {
+		t.Fatal("newSES called — consoleMailer must not construct a SES client when hostClaim is true")
+		return nil, nil
+	}
+	if m, _ := consoleMailer(dep, store, prov, nil, sesMustNotBeCalled, true); m != nil {
+		t.Error("hostClaim true: want no mailer, even with suffix, region and provisioner set")
+	}
+}
+
+type fakeSESClient struct{}
+
+func (fakeSESClient) SendEmail(context.Context, *sesv2.SendEmailInput, ...func(*sesv2.Options)) (*sesv2.SendEmailOutput, error) {
+	return &sesv2.SendEmailOutput{}, nil
 }

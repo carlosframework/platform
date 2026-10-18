@@ -884,6 +884,19 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-prev-rehearsal-fix2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay console-invite-delivery (console invite delivery),
+	// loaded last, under census-ruling-console-invite-delivery (platform-1e,
+	// R1-R5): seven units accepted legacy under the console (carlos-console)
+	// or tofu on an operator's machine, since the root carlos binary links
+	// neither internal/console nor internal/mail (R1, pinned by
+	// TestRootBinaryLinksNoConsoleOrMail); Keymail.SendApp retired by an H3
+	// census-ruling removal (R2); the rev3 tag rewritten to the ruling's
+	// name (R4). The ruling is the scope ruling the freeze needs, and the
+	// seal moves.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-console-invite-delivery.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "53b3cbb6f46d657ce32f49dad84dae79316c80da949ccf37273833eef5c5b2d7"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

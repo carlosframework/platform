@@ -1393,6 +1393,15 @@ func (s *Store) RevokeInvite(token string) error {
 	return err
 }
 
+// CountPendingInvites counts an account's unaccepted invitations that have
+// not expired at now: the ones handleInvite's cap is about.
+func (s *Store) CountPendingInvites(accountID int64, now time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM invites WHERE account_id = ? AND accepted_at = 0 AND expires_at >= ?`,
+		accountID, now.Unix()).Scan(&n)
+	return n, err
+}
+
 // PendingInvites lists an account's unaccepted, unexpired invitations.
 func (s *Store) PendingInvites(accountID int64) ([]Invite, error) {
 	rows, err := s.db.Query(`SELECT token, account_id, address, invited_by, created_at, expires_at

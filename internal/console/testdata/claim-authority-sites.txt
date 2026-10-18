@@ -45,6 +45,7 @@
 ../mail/aws.go|NewAWSProvisioner|iam.NewFromConfig(cfg)
 ../mail/aws.go|NewAWSProvisioner|sesv2.NewFromConfig(cfg)
 ../mail/aws.go|NewAWSProvisioner|sts.NewFromConfig(cfg)
+../mail/sessend.go|NewSESEmailSender|sesv2.NewFromConfig(cfg)
 apihostclaim.go|handleAPIHostResolveInspect|s.cfg.ClaimAuthority.InspectMoveLoss(r.Context(), actor, account, app, r.PathValue("host"), in.Box)
 apihostclaim.go|handleAPIHostResolve|s.cfg.ClaimAuthority.DeclareMoveLoss(r.Context(), actor, account, app, r.PathValue("host"), s.claimChallengeBox(in.Submission), in.Submission)
 apiinstancemove.go|claimConsoleMove|a.Control.ConsoleMove(ctx, o, action)

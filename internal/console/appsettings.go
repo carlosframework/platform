@@ -782,16 +782,18 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Normalized exactly as the create doors normalize (normalizeAppName),
-	// and refused exactly where claimApp refuses: "new" is the create form's
-	// own literal route, and an app renamed onto it would be unreachable —
-	// the mux prefers the literal, so no console page could ever show it.
+	// and refused exactly where claimApp refuses (reservedAppName): "new" is
+	// the create form's own literal route, and an app renamed onto it would
+	// be unreachable — the mux prefers the literal, so no console page could
+	// ever show it; consoleMailApp in the ops account is the console's own
+	// mail referrer.
 	to := normalizeAppName(r.FormValue("to"))
 	if !release.ValidApp(to) {
 		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
 			"App names are lowercase letters, digits and dashes.", map[string]string{"rename": r.FormValue("to")})
 		return
 	}
-	if to == "new" {
+	if reservedAppName(acct, to) {
 		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
 			"That name is reserved.", map[string]string{"rename": r.FormValue("to")})
 		return
