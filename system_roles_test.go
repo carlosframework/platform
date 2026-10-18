@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"os/exec"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -14,6 +18,36 @@ func TestSystemVerbKnowsBoxAndGroup(t *testing.T) {
 		if got != verb || len(rest) != 3 || rest[0] != "role" {
 			t.Fatalf("systemVerb(%s) = %q %q", verb, got, rest)
 		}
+	}
+}
+
+// carlos system box publish-record reaches the box verb, not the console
+// role call: run in a child on a fleet box, it prints the fleet refusal
+// (or, as root, the root refusal) and exits 1 before any store, console
+// or IMDS is touched.
+func TestSystemBoxPublishRecordDispatch(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_PUBLISH_RECORD_CHILD") == "1" {
+		runSystem([]string{"box", "publish-record"})
+		os.Exit(0)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSystemBoxPublishRecordDispatch$")
+	scratch := t.TempDir()
+	cmd.Dir = scratch
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + scratch, "CARLOS_TEST_PUBLISH_RECORD_CHILD=1",
+		"CARLOS_FLEET=acme", "CARLOS_FLEET_BOX=kass-1"}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("exit: %v; stdout %q stderr %q", err, stdout.String(), stderr.String())
+	}
+	want := "this is a fleet box. fleet boxes publish no identity record, so nothing was written"
+	if os.Geteuid() == 0 { // root is refused first (census ruling R1)
+		want = "carlos system box publish-record runs as the agent user, not root. run it with systemd-run -p User=carlos."
+	}
+	if got := strings.TrimSpace(stderr.String()); got != want {
+		t.Fatalf("stderr = %q", got)
 	}
 }
 

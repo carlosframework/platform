@@ -141,6 +141,7 @@ func systemUsage() {
        carlos system seeds-floor publish --min-release <release>
        carlos system legacy-routes assign --name <name> --to <account>/<app>
        carlos system box role <box> <default|legacy|platform>
+       carlos system box publish-record
        carlos system group role <region> <default|legacy>
        carlos system host-env <write|seed> --deployment <name> --region <code> [flags]
 
@@ -165,6 +166,10 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
   group role <region> <default|legacy>
             the same for every box a region's group has enrolled, and for
             every box it enrolls later
+  box publish-record
+            run on a box as the agent user, with systemd-run -p User=carlos:
+            publish its AWS-signed identity record to the deployment
+            bucket, once. It never replaces or deletes a record
 
 A box a region's group launches (region HA):
 

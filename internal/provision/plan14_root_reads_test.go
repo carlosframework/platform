@@ -827,6 +827,14 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "fc584e113d0c6786bdeb3344354ae567c112c607e68f85056352545557a91b5d"
+	// Census overlay box-publish-record (carlos system box publish-record),
+	// loaded last, under census-ruling-box-publish-record (platform-1e,
+	// R1-R4): root unreachable, the verb refuses euid 0 (R1). Envelope-only:
+	// it re-pins the internal/host and root package envelopes, adds and
+	// changes no root-read unit, and the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-box-publish-record.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

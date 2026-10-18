@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+
+	"github.com/carlosframework/platform/internal/host"
 )
 
 // carlos system box role <box> <role> and carlos system group role
@@ -94,6 +96,12 @@ func roleArgs(rest []string) (name, role, console string) {
 }
 
 func runSystemBoxVerb(rest []string) {
+	if len(rest) > 0 && rest[0] == "publish-record" {
+		// On the box itself, not through the console (internal/host
+		// boxpublish.go).
+		host.RunSystemBoxPublishRecord(rest[1:])
+		return
+	}
 	box, role, consoleFlag := roleArgs(rest)
 	sess := requireDeployAPISession(consoleFlag)
 	printUsing(stdout, sess)
