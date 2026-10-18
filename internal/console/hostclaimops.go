@@ -51,6 +51,9 @@ func (s *Server) StartClaimRecoveryPass(ctx context.Context) {
 		if pub := capacityPublisherFromEnv(ctx, os.Getenv); pub != nil {
 			go s.runCapacityPass(ctx, pub)
 		}
+		// Automatic enrollment of the boxes regions' groups launch
+		// (region HA spec 2 §5 step 5, enrollpass.go).
+		s.startEnrollPass(ctx)
 	}
 	t := time.NewTicker(claimRecoveryInterval)
 	defer t.Stop()

@@ -715,6 +715,10 @@ func loadAlertState(path, box string) metrics.AlertState {
 // label rather than disabling metrics outright, mirroring statusLoop's own
 // degrade-don't-disable choice.
 func metricsBoxLabel(getenv func(string) string, machineID string) string {
+	if groupReferenced(getenv) {
+		// A box its region's group launched (boxreference.go).
+		return groupBoxReference()
+	}
 	if identity, err := resolveFleetIdentity(getenv); err == nil {
 		return identity.Label
 	} else if !errors.Is(err, errNotFleetBox) {

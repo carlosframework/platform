@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/release"
@@ -22,97 +21,68 @@ type Region struct {
 	// group takes (roles.go): "" (default) or legacy.
 	Role string `json:"role,omitempty"`
 }
-type TerminatedEnrollment struct {
-	PassID     string    `json:"pass_id"`
-	Box        string    `json:"box"`
-	Enrollment string    `json:"enrollment"`
-	InstanceID string    `json:"instance_id"`
-	State      string    `json:"state"`
-	ObservedAt time.Time `json:"observed_at"`
-	RequestID  string    `json:"request_id"`
-}
-type MembershipConfirmation struct {
-	PassID         string `json:"pass_id"`
-	AttemptID      string `json:"attempt_id"`
-	ConfirmationID string `json:"confirmation_id"`
-	EvidenceSHA256 string `json:"evidence_sha256"`
 
-	TargetPlacement        string    `json:"target_placement"`
-	AWSRegion              string    `json:"aws_region"`
-	GroupName              string    `json:"group_name"`
-	GroupARN               string    `json:"group_arn"`
-	InstanceID             string    `json:"instance_id"`
-	Account                string    `json:"account"`
-	AvailabilityZoneRegion string    `json:"availability_zone_region"`
-	LifecycleState         string    `json:"lifecycle_state"`
-	InstanceState          string    `json:"instance_state"`
-	ObservedAt             time.Time `json:"observed_at"`
-	RequestIDs             []string  `json:"request_ids"`
-	Confirmer              struct {
-		Box        string `json:"box"`
-		Enrollment string `json:"enrollment"`
-		Region     string `json:"region"`
-	} `json:"confirmer"`
-	TerminatedEnrollments []TerminatedEnrollment `json:"terminated_enrollments"`
+// EnrollAutomatic admits a box its region's group launched (H16, H28). The
+// console confirms the box's group membership itself, here: Member is
+// asked, through r, and every store call of the enrolling write,
+// checkMembership's reads and Replace's Put included, runs on the store
+// writeBound binds to that read's deadline, the single enforcement point:
+// none is issued at or after it. No box writes or contributes membership
+// evidence, and no caller can hand a confirmation in: membershipread.go
+// builds it from r's answer alone. The evidence comes back whenever the
+// cloud answered, so every read can be logged.
+func (d Directory) EnrollAutomatic(ctx context.Context, sg release.Signer, o Observed, v boxid.Verifier, in EnrollmentRequest, raw []byte, instance string, r MembershipReader, now func() time.Time) (Observed, MembershipEvidence, error) {
+	pinned, c, err := d.checkConfirmed(ctx, o, v, in, raw, instance, r, now)
+	if err != nil {
+		return Observed{}, c.evidence(), err
+	}
+	bd, bctx, cancel := writeBound(ctx, d, c, now)
+	defer cancel()
+	next, err := bd.enroll(bctx, sg, o, v, pinned, raw, true)
+	if err != nil {
+		return Observed{}, c.evidence(), err
+	}
+	// Callers go on with the store itself, not the bound one.
+	return next, c.evidence(), nil
 }
 
-// Confirmers write this create-only evidence with read-only ASG/EC2 results.
-// This consumer gives H16/H17 their admission boundary; spec 4 owns producing it.
-func (d Directory) EnrollAutomatic(ctx context.Context, sg release.Signer, o Observed, v boxid.Verifier, in EnrollmentRequest, raw []byte, instance string, now time.Time) (Observed, error) {
+// checkConfirmed is EnrollAutomatic's admission check, made without
+// writing: the attempt in the roster matches the request and the record,
+// the request's reference is the instance's group reference
+// (GroupBoxReference), and a describe made now confirms the attempt's
+// instance is a current member of the region's group. It returns in
+// pinned to that instance and the confirmation the read built, which
+// never leaves this package. The console's enrollment pass asks it
+// immediately before it invites a box, and makes the invitation on the
+// store writeBound binds to that confirmation (autoenroll.go).
+func (d Directory) checkConfirmed(ctx context.Context, o Observed, v boxid.Verifier, in EnrollmentRequest, raw []byte, instance string, r MembershipReader, now func() time.Time) (EnrollmentRequest, membershipConfirmation, error) {
 	if err := validateScope(o.Roster, Scope{Namespace: in.Namespace, Regions: []string{in.Region}, Pools: []string{in.Pool}}); err != nil {
-		return Observed{}, err
+		return EnrollmentRequest{}, membershipConfirmation{}, err
 	}
 	region, ok := o.Roster.Regions[in.Region]
 	if !ok || region.Account != v.Account || region.AWSRegion != in.AWSRegion || region.GroupARN == "" || region.GroupName == "" || !segment(instance) || !segment(in.Reference) || in.ExistingReference {
-		return Observed{}, ErrRoster
+		return EnrollmentRequest{}, membershipConfirmation{}, ErrRoster
+	}
+	// A group box is enrolled only under the reference derived from its
+	// instance, never one it chose (census ruling region-ha-2b).
+	if in.Reference != GroupBoxReference(region.Account, instance) {
+		return EnrollmentRequest{}, membershipConfirmation{}, ErrRoster
 	}
 	attempt, ok := o.Roster.EnrollmentAttempts[in.Reference]
 	if !ok || attempt.Consumed || !token.MatchString(in.AttemptID) || !token.MatchString(in.ConfirmationID) || in.AttemptID == in.ConfirmationID || attempt.AttemptID != in.AttemptID || attempt.ConfirmationID != in.ConfirmationID || attempt.InstanceID != instance || attempt.EvidenceSHA256 != hostfloor.Digest(raw) || attempt.Region != in.Region || attempt.Account != region.Account || attempt.AWSRegion != region.AWSRegion || attempt.GroupARN != region.GroupARN || attempt.GroupName != region.GroupName {
-		return Observed{}, ErrRoster
+		return EnrollmentRequest{}, membershipConfirmation{}, ErrRoster
 	}
-	body, _, err := d.Store.Get(ctx, ConfirmationKey(in.Reference, in.AttemptID, in.ConfirmationID))
+	c, err := confirmMembership(ctx, r, region, instance, now)
 	if err != nil {
-		return Observed{}, err
+		return EnrollmentRequest{}, c, err
 	}
-	var c MembershipConfirmation
-	if json.Unmarshal(body, &c) != nil || !segment(c.PassID) || c.AttemptID != attempt.AttemptID || c.ConfirmationID != attempt.ConfirmationID || c.EvidenceSHA256 != attempt.EvidenceSHA256 || c.TargetPlacement != in.Region || c.AWSRegion != region.AWSRegion || c.Account != region.Account || c.GroupARN != region.GroupARN || c.GroupName != region.GroupName || c.InstanceID != instance || c.AvailabilityZoneRegion != region.AWSRegion || (c.LifecycleState != "Pending" && c.LifecycleState != "InService") || (c.InstanceState != "pending" && c.InstanceState != "running") || !freshConfirmation(c.ObservedAt, now) || len(c.RequestIDs) < 2 {
-		return Observed{}, ErrRoster
-	}
-	for _, id := range c.RequestIDs {
-		if id == "" {
-			return Observed{}, ErrRoster
-		}
-	}
-	confirmer, ok := o.Roster.Boxes[c.Confirmer.Box]
-	if !ok || confirmer.State != "active" || confirmer.Enrollment != c.Confirmer.Enrollment || confirmer.Region != c.Confirmer.Region {
-		return Observed{}, ErrRoster
-	}
-	fenced, err := d.TerminationFence(ctx, o, c.Confirmer.Box, now)
-	if err != nil || fenced {
-		return Observed{}, ErrRoster
-	}
-	if confirmer.Region != in.Region {
-		seen := map[string]bool{}
-		for _, read := range c.TerminatedEnrollments {
-			b, ok := o.Roster.Boxes[read.Box]
-			if !ok || read.PassID != c.PassID || seen[read.Box] || b.Region != in.Region || b.Enrollment != read.Enrollment || b.Cloud.InstanceID != read.InstanceID || read.State != "terminated" || read.RequestID == "" || !freshConfirmation(read.ObservedAt, now) || read.ObservedAt.Before(c.ObservedAt.Add(-time.Minute)) || read.ObservedAt.After(c.ObservedAt) {
-				return Observed{}, ErrRoster
-			}
-			seen[read.Box] = true
-		}
-		for ref, b := range o.Roster.Boxes {
-			if b.Region == in.Region && (b.State == "active" || b.State == "quarantined") && !seen[ref] {
-				return Observed{}, ErrRoster
-			}
-		}
+	if err := c.fresh(now()); err != nil {
+		return EnrollmentRequest{}, c, err
 	}
 	// Pin the verified IMDS identity to the instance that membership proved.
 	in.TofuInstanceID = instance
 	in.ExistingReference = true
-	return d.enroll(ctx, sg, o, v, in, raw, true)
-}
-func freshConfirmation(at, now time.Time) bool {
-	return !at.IsZero() && now.Sub(at) <= time.Minute && !at.After(now.Add(5*time.Second))
+	return in, c, nil
 }
 
 type EnrollmentAttempt struct {
@@ -126,10 +96,6 @@ type EnrollmentAttempt struct {
 	GroupName      string `json:"group_name"`
 	GroupARN       string `json:"group_arn"`
 	Consumed       bool   `json:"consumed"`
-}
-
-func ConfirmationKey(ref, attempt, confirmation string) string {
-	return "control/box-enrollment/" + ref + "/" + attempt + "/" + confirmation + ".json"
 }
 
 // BeginEnrollmentAttempt supersedes evidence by CAS in the signed authority.

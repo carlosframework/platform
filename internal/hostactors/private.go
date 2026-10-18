@@ -7,9 +7,18 @@ import (
 	"strings"
 )
 
+// PrivateBoxReport reads the private status report of box ref. A box its
+// region's group enrolled (b.Group set) is read under the reference the
+// console derives from the instance the roster pins, never under the key
+// the box chose (GroupBoxReference); every other box under ref, as before.
 func (d Directory) PrivateBoxReport(ctx context.Context, ref string, b Box) (Report, error) {
 	key := "status/boxes/" + ref + ".json"
-	if strings.HasPrefix(b.Namespace, "fleet:") {
+	if b.Group != "" {
+		if b.Cloud.Account == "" || !segment(b.Cloud.InstanceID) {
+			return Report{}, ErrRoster
+		}
+		key = "status/boxes/" + GroupBoxReference(b.Cloud.Account, b.Cloud.InstanceID) + ".json"
+	} else if strings.HasPrefix(b.Namespace, "fleet:") {
 		fleet := strings.TrimPrefix(b.Namespace, "fleet:")
 		if !segment(fleet) || !segment(b.Label) {
 			return Report{}, ErrRoster

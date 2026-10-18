@@ -2264,6 +2264,29 @@ carlos system group role ie default
 
 Ops account owners and `CARLOS_SYSTEM_OPERATORS`.
 
+#### Boxes a region's group launches
+
+In a region with HA on, the boxes its Auto Scaling group launches set themselves up with no hand steps. A box's start-up runs two commands as root before it starts the agent.
+
+carlos system host-env write builds /etc/carlos/host.env from the deployment's parameters: SecureStrings in AWS SSM under /carlos/<deployment>/<region>/ and, for the values every region shares, /carlos/<deployment>/shared/. If a required value is missing, it stops and writes nothing.
+
+carlos system install-channel installs the release the box's channel names, as both carlos and carlos.prev, once it passes the published host floor. A box that already runs a release is refused: carlos system update moves it.
+
+```sh
+carlos system host-env write --deployment prod --region ie
+carlos system install-channel
+```
+
+The agent then joins. It publishes the box's identity record and hosts nothing. Once the console has checked with AWS that the new box belongs to the region's group, it invites the box. The box arms its host lifecycle guard, the console checks the group again and enrolls it, and the box restarts as a hosting box. Only then does the load balancer send it traffic.
+
+carlos system host-env seed copies a box's existing host.env into those parameters, once per region. It writes the region's own values and any shared value not yet set. It refuses to change a shared value another region has set.
+
+```sh
+carlos system host-env seed --deployment prod --region ie --kms-key alias/carlos-prod-config
+```
+
+Seeding needs ssm:GetParametersByPath and ssm:PutParameter on the deployment's two parameter paths, and kms:Encrypt and kms:Decrypt on its configuration key.
+
 ### carlos move
 
 Moves one instance to another region. The instance keeps serving while its

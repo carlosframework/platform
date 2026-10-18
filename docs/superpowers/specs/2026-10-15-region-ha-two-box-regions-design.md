@@ -1,6 +1,18 @@
 # Region HA, spec 2: two-box regions
 
-Design, 2026-10-16, **rev 15**. Approved by Paul on 2026-10-16. Nothing here is built.
+Design, 2026-10-17, **rev 21**. Rev 15 was approved by Paul on 2026-10-16; rev 16's ruling H28 was approved in direction the same day, and platform-1e's census ruling region-ha-2b was RULED by the Plan 14 controller the same evening, with conditions. Nothing here is built.
+
+**Rev 18** answers Astra's third review of plan 2b (`docs/superpowers/plans/CODEX-REVIEW-REGION-HA-2B-3.md`, cited **B3-n**) and the census ruling's conditions where the spec changes: the write deadline's anchor, edge and single enforcement point, and the read-back of an unknown enrolment (§5 step 5); a group box publishes no status until its reference resolves, and the status reader's listing (§5 step 5); host.env's allowlist and cross-check (§5 step 2). §30 maps them.
+
+**Rev 19** answers Astra's fourth review of plan 2b (`docs/superpowers/plans/CODEX-REVIEW-REGION-HA-2B-4.md`, cited **B4-n**) with two simplifications the claim owner and platform-1e agreed: an unknown enrolment is settled by the next pass's roster read, with no read-back and no page, and a detached-but-running instance is spec 3's (§5 step 5, §12); every store call of a bound write has a hard 15-second timeout, and a success after the deadline is unknown (§5 step 5; rev 20 corrects what that bounds); host.env's path is fixed and written only through directories root alone can write, held by descriptor (§5 step 2). §31 maps them.
+
+**Rev 20** answers Astra's fifth review of plan 2b (`docs/superpowers/plans/CODEX-REVIEW-REGION-HA-2B-5.md`, cited **B5-n**) and platform-1e's acceptance of revision 4: the 15-second timeout bounds how long the console waits, not when a write commits, and rev 19's 75-second commit ceiling is withdrawn; every write in the invitation and enrolment paths is conditional, so a late commit lands only where it was aimed (§5 step 5). §32 maps them.
+
+**Rev 21** answers Astra's final review of the plan 2b build (`docs/superpowers/plans/CODEX-FINAL-REVIEW-REGION-HA-2B.md`, cited **BF-n**): each membership describe is cut off at 15 seconds as unknown (§5 step 5); host.env's allowlist leaves out the alert webhook and the status destination overrides (§5 step 2); and automatic enrolment gains two activation gates (§5). §33 maps them.
+
+**Rev 17** answers Astra's second review of plan 2b (`docs/superpowers/plans/CODEX-REVIEW-REGION-HA-2B-2.md`, cited **B2-n**) where the spec changes: the membership read's 60 seconds are a deadline on the write itself, not a check before it (§5 step 5); a box its region's group launched is referenced by a group reference, not a status label (§5); operator seeding needs `kms:Decrypt` (§5 step 2); and automatic enrolment has two activation gates (§5). §29 maps them.
+
+**Rev 16** records Paul's ruling **H28**: the console is the only membership confirmer. It confirms a group box's membership itself, with its own read-only Auto Scaling and EC2 describes, immediately before it invites and before it enrolls; no box writes or contributes membership evidence, and H17's cross-region box confirmer is withdrawn. It answers Astra's review of plan 2b (`docs/superpowers/plans/CODEX-REVIEW-REGION-HA-2B-1.md`, cited **B1-n**) where the spec changes: §4's IAM, §5's boot order and enrolment, §10, §11 and §25. §28 maps them.
 
 **Rev 15** records Paul's ruling **H27**: no pending creates. When no box qualifies, the create door refuses with a clear message and alerts the operator. It also settles the certificate-readiness wording in §6. Plans: 2a (core), 2b (joining and enrolment), 2c (infrastructure and boot), 2d (single-box fixes).
 
@@ -61,8 +73,8 @@ But a box's instances still go down with it until spec 3 lands.
 
 ## 2. Rulings
 
-Paul's rulings of 2026-10-04 (S1 §2, H1 to H19) stand. These are new,
-from 2026-10-15:
+Paul's rulings of 2026-10-04 (S1 §2, H1 to H19) stand, except H17, which H28 withdraws. These are new,
+from 2026-10-15 and 2026-10-16:
 
 | # | Ruling |
 |---|---|
@@ -74,6 +86,7 @@ from 2026-10-15:
 | H25 | **(2026-10-16) Spec 2 doesn't empty the old boxes.** Each region's old fixed box keeps the instances it has and takes no new ones. Those instances keep today's single-box behaviour until spec 4's drain moves them, or until spec 3's failover moves them if AWS terminates the box. Each region runs three boxes until then. |
 | H26 | **(2026-10-16) Multi-box regions stay AWS-only until a provider-neutral box identity exists** (#299). Box identity, enrolment, roster validation and placement eligibility rest on AWS's signed instance document on main today. Spec 2 doesn't make that worse: its own new AWS parts are adapters (§25). |
 | H27 | **(2026-10-16) No pending creates; this supersedes H4's "waits as unplaced".** When no box qualifies, every door that chooses a box refuses with HTTP 503 and a clear message: no capacity in that region right now, try again shortly. The operator is alerted, at most once per region per hour per console process. A console restart may send one extra alert, which is accepted rather than persisting the limit. The door chooses before it registers anything, so a refusal leaves no claim write and no recovery work. The doors that choose a box are: instance create, domain attach (first route), standalone sidecar create, and the move door's destination. A sidecar attached to an instance runs on that instance's box and chooses nothing. |
+| H28 | **(2026-10-16) The console is the only membership confirmer.** "H16 stands (automatic enrolment by the console). The console confirms group membership itself, with its own credentials, by read-only Auto Scaling and EC2 describes in the region's AWS region, immediately before it invites and before it enrols. No box writes or contributes membership evidence. H17's cross-region box confirmer is withdrawn as unnecessary: the console can read any region, so an emptied region recovers the same way." With platform-1e's authority line: a box never writes, approves or mints roster membership; the console verifies and signs. |
 
 Design choices Paul approved in section review on the same day, recorded
 here so they aren't reopened:
@@ -136,8 +149,9 @@ that don't want HA.
     - The group's `GroupInServiceInstances < desired` is kept as a second signal.
 - **Termination evidence.** The EventBridge rule and SQS queue already on main (`main.tf:738-804`) cover group instances unchanged, because they match every EC2 `terminated` event in the account and region.
 - **IAM.**
-  - The box role gains `autoscaling:DescribeAutoScalingInstances` and `autoscaling:DescribeAutoScalingGroups` (read-only), for H16's membership confirmation.
-  - The box role gains `ssm:GetParameter` and `GetParametersByPath` on exactly `/carlos/<deployment>/<region>/*` and `/carlos/<deployment>/shared/*`.
+  - **Membership is the console's to read (H28).** The console's role gains `autoscaling:DescribeAutoScalingInstances` and `ec2:DescribeInstances`, read-only, conditioned on `aws:RequestedRegion` being one of the deployment's AWS regions. Neither action takes a resource ARN, so the region condition is the limit. `DescribeAutoScalingGroups` isn't needed: the read binds to the group name and ARN the signed roster names.
+  - **The box role gains no Auto Scaling or EC2 describe, and no write under `control/box-enrollment/`.** 2c's infrastructure test checks both denials with a box's credentials.
+  - The box role gains `ssm:GetParameter` and `GetParametersByPath` on exactly `/carlos/<deployment>/<region>/*` and `/carlos/<deployment>/shared/*`. The start-up script reads `/carlos/<deployment>/shared/bootstrap-sha256` with the AWS CLI before any `carlos` binary is on the box.
   - **Encryption** (A1-§13): one dedicated KMS key per deployment for its configuration parameters. The box role's `kms:Decrypt` on it is conditioned on `kms:ViaService = ssm.<region>.amazonaws.com` and on the encryption context `PARAMETER_ARN` matching the two paths. A separate key for the secrets key adds nothing, because the same boxes read both.
   - **The existing explicit SSM Deny** (`main.tf:456-475`) is kept, covering `GetParameter`, `GetParameters`, `GetParametersByPath` and `GetParameterHistory` on every parameter **outside** the two paths. A narrow Allow alone wouldn't constrain the managed-policy grants (`AmazonSSMManagedInstanceCore`).
 
@@ -163,44 +177,55 @@ A group box boots in two modes. **Joining** publishes evidence and installs the 
 - the roster has a matching, active entry for this box;
 - the guard is armed for that enrolment.
 
+For a box its region's group launched, a fourth: the instance is still the launch it was enrolled on. A stopped group box that is started again finds all three intact, so it would otherwise resume hosting on a stale enrolment. EC2 sets the identity document's `pendingTime` at every start, never at a reboot. When the current document's `pendingTime` differs from the one in the identity record the roster entry binds, the box is held in joining mode: it answers 503, and the group replaces it. It can't prove membership again under the same reference while its roster entry stands. A box an operator enrolled isn't asked, because fixed boxes are stopped and started for maintenance.
+
 Anything else is joining mode. Joining resumes from whatever it finds: no invitation yet, invited, guard installed, or guard-ready reported. A restart at any point repeats the next step. Today the claim-mode agent refuses to start without `/etc/carlos/host-actor.json` and a matching roster entry (`internal/host/claimproduction.go:87`). And a box added after the floor is published needs its guard-ready report first (`internal/hostactors/membership.go:40`). So a joining mode is required (A1-2).
 
 1. **Harden.** Apply what `harden-box.sh` and `harden-host.sh` do today, including the nftables gate that keeps tenant processes away from IMDS credentials. Nothing tenant-facing starts before this.
-2. **Configure.** Assemble `/etc/carlos/host.env` from SecureString parameters. Every value a hosting box needs today (`bootstrap-box.sh:49-57`, `README.md:339-342`) has one:
-   - the buckets and their regions;
-   - `CARLOS_RELEASE_PUBKEY` and `CARLOS_SECRETS_KEY`;
-   - `CARLOS_REGION` and `CARLOS_SYSTEM_CHANNEL`;
-   - the alert topic;
-   - `CARLOS_HOST_CLAIM`, `CARLOS_HOST_CLAIM_ORIGINS` and `CARLOS_REGION_HA`.
+2. **Configure.**
+   - **First, the bootstrap binary** (B1-5). The launch template's user data names the deployment, its bucket, the region and its AWS region, so this needs no `carlos` binary. With the AWS CLI, download `s3://<deployment-bucket>/bootstrap/carlos`, read `/carlos/<deployment>/shared/bootstrap-sha256` (`aws ssm get-parameter --with-decryption`), and check the download's sha256 against it. A mismatch, or a read that fails, stops the boot.
+   - Then run the bootstrap binary's `carlos system host-env write` as root, which assembles `/etc/carlos/host.env` from SecureString parameters. Every value a hosting box needs today (`bootstrap-box.sh:49-57`, `README.md:339-342`) has one:
+     - the buckets and their regions;
+     - `CARLOS_RELEASE_PUBKEY` and `CARLOS_SECRETS_KEY`;
+     - `CARLOS_REGION` and `CARLOS_SYSTEM_CHANNEL`;
+     - the alert topic;
+     - `CARLOS_HOST_CLAIM`, `CARLOS_HOST_CLAIM_ORIGINS` and `CARLOS_REGION_HA`.
 
-   The file is written mode 0600, owned by root. A missing required parameter stops the boot. Configuration comes before the install, because the install verifies the release with the key it holds.
+   The file is written mode 0600, owned by root. A missing required parameter stops the boot. Configuration comes before the install, because the install verifies the release with the key it holds. Shared values are seeded create-only, so two seeds can't leave different shared values behind. Only an allowlist of variable names is taken from the parameters (any other is refused by name), values are limited to a safe set, and the file is replaced whole. The allowlist leaves out credentials, `CARLOS_ALERT_WEBHOOK` among them, since a webhook URL can carry one (BF-3), and the status destination overrides, `CARLOS_STATUS_BUCKET`, `CARLOS_STATUS_PREFIX` and `CARLOS_STATUS_REGION`: a group box reports to the deployment bucket, unprefixed, where the console reads its guard-ready report, while joining and once hosting (BF-2). Its path is fixed, `/etc/carlos/host.env`, with no flag to move it (B4-4). `/etc` and `/etc/carlos` are each opened by descriptor, without following a symlink, and refused unless they are directories root owns that no group or other can write (a missing `/etc/carlos` is created 0755, then opened and checked the same way); the new file is created 0600 inside the held directory, fsynced, renamed over the old one within it, and the directory fsynced. Off Linux the write refuses. The two values that select a box's authority, the group marker below and `CARLOS_REGION`, are checked against the signed roster before a group box hosts, not at write, since at boot the box has no roster entry yet. Box roles never write the parameters. Seeding reads the shared values back decrypted, so the operator needs `ssm:GetParametersByPath` and `ssm:PutParameter` on the two paths, `kms:Encrypt` on the configuration key, and `kms:Decrypt` on it conditioned on `kms:ViaService = ssm.<region>.amazonaws.com` and the `PARAMETER_ARN` encryption context of the two paths (B2-new-2). `host-env write` also adds `CARLOS_BOX_REFERENCE=group`, which marks the box as one its group launched; it is never a parameter.
 3. **Install the signed channel release** (A1-6).
-   - Download `s3://<deployment-bucket>/bootstrap/carlos` and check its sha256 against the SSM parameter `/carlos/<deployment>/shared/bootstrap-sha256`, refusing on a mismatch.
-   - Run `carlos bootstrap` for users, directories and units (`internal/host/bootstrap.go`). It doesn't install a release.
-   - Then install the release named by the signed channel pointer, verified with `CARLOS_RELEASE_PUBKEY`, through the same staging and verification path `carlos system update` uses (`internal/host/systemleg.go`, `internal/release/systempointer.go`).
+   - Run the bootstrap binary's `carlos bootstrap` for users, directories and units (`internal/host/bootstrap.go`). It doesn't install a release.
+   - Then install the release named by the signed channel pointer, verified with `CARLOS_RELEASE_PUBKEY`, through the same staging and verification path `carlos system update` uses (`internal/host/systemleg.go`, `internal/release/systempointer.go`): `carlos system install-channel`. The directories it creates under `/data` are handed to the service user, as bootstrap's own are, so the agent's later updates can download there.
    - **Both protected slots, the current binary and `carlos.prev`, are the verified channel artifact** (A2-2). `guard-arm` checks both installed binaries against the supplied identity and the exact artifact hash (`internal/host/guardarm.go:75`, `internal/hostfloor/floor.go:138`). A bootstrap binary of a different build in either slot would make the guard refuse. The bootstrap binary is deleted once the install verifies.
    - The result: the box runs its neighbours' release, never the bootstrap object's. The box refuses to continue if the release is below the published host floor.
-   - The plan names the exact command. If no existing command does exactly this, spec 2 adds `carlos system install-channel`.
 4. **Join.** Start the agent in joining mode, a new mode, selected because no `host-actor.json` exists yet. It:
    - publishes the signed identity record, `control/boxes/<ref>.json` (`internal/host/boxrecord.go`, already built);
    - does **not** publish an edges file (A1-5). An edges file naming the box would make it referenced (`internal/hostactors/references.go:63`), and automatic enrolment refuses a referenced box (`enroll.go:37`);
    - does not admit or serve any instance. The edge runs, but its health answer stays 503 (§6), so the NLB sends it nothing.
-5. **Enrol** (A2-1). `EnrollAutomatic` needs a matching `Roster.EnrollmentAttempts` entry, which only `BeginEnrollmentAttempt` creates. It also needs confirmation evidence **no older than one minute** (`internal/hostactors/enrollment_confirmation.go:66, 111`). So membership is confirmed twice, once to decide whether to invite and once, fresh, to enrol:
-   1. **First attempt.** The console's enrolment pass sees the identity record and calls `BeginEnrollmentAttempt`. A regional worker confirms membership for that attempt (H16):
-      - any hosting box in the same region reads the identity record;
-      - using the new read-only Auto Scaling describe, it confirms the instance is a current member of the region's group;
-      - it writes the create-only confirmation `control/box-enrollment/<ref>/<attempt>/<confirmation>.json`;
-      - in a region with no hosting box, a box in another region confirms it (H17, S1 §5.1).
-   2. **Invite.** On that confirmation, the console issues a signed invitation (`hostactors.Invite`, built, with no caller yet). The invitation is stable: later attempts reuse it.
+5. **Enrol** (A2-1, H28). `EnrollAutomatic` needs a matching `Roster.EnrollmentAttempts` entry, which only `BeginEnrollmentAttempt` creates, and the attempt is single-use (`Consumed`). The console is the only membership confirmer: it reads membership itself, through its own read-only client, immediately before each write that membership allows.
+   1. **Attempt.** The console's enrolment pass sees the identity record and calls `BeginEnrollmentAttempt`.
+   2. **Confirm, then invite.** The console describes the attempt's instance, with `DescribeAutoScalingInstances` and `DescribeInstances` in the region's AWS region. The instance is a member only when it is in the region's group, `Pending` or `InService`, `pending` or `running`, owned by the region's account, in its AWS region, with a request id from each call. On that read the console issues a signed invitation (`hostactors.Invite`). The invitation is stable: later attempts reuse it.
    3. **Install the guard.** The joining agent fetches the invitation, writes `host-actor.json`, runs `carlos system guard-arm` with the identity and binaries from step 3, and publishes its guard-ready report.
-   4. **Fresh attempt, then enrol.** When the guard-ready report appears, the console begins a fresh attempt, the worker confirms it, and the console calls `hostactors.EnrollAutomatic` (built, with no caller yet) within the one-minute window. If the window lapses (a slow worker, a console restart), the pass simply begins another attempt. Attempts are cheap and the invitation is unchanged. With the guard-ready report present, `membership.go:40`'s rule is satisfied.
+   4. **Confirm again, then enrol.** When the guard-ready report appears, the console calls `hostactors.EnrollAutomatic`, which reads membership again itself and makes the enrolling write. With the guard-ready report present, `membership.go:40`'s rule is satisfied.
    5. **Hosting mode.** The agent's next start check finds the roster entry and the armed guard, and it restarts as the claim-mode agent. Only now does it publish edges files and answer health 200 (§6), and only then is it eligible for placement (§7).
+
+   **The rules of the read.**
+   - **Freshness: 60 seconds, enforced at the write, and a 15-second hard timeout per call** (B2-new-1, B3, B4-1). A fresh describe runs immediately before each write, the invitation and the enrolment. **The write deadline is anchored at the completion of the membership describe or earlier, never later (2b anchors it at the describe's start), and a write 60 s or more after the anchor is refused: the write is issued no later than 60 s after the membership read. Each store call issued before the deadline has a hard timeout of 15 s.** What that guarantees (B5-1): every store call of the invite and the enrolling write is issued before the deadline (60 s from the start of the membership describe); the console waits at most 15 s for any call; a write whose result the console did not see is unknown and is settled on a later pass by reading the roster. A cancelled write can still commit later; such an enrolment rests on a membership read that was true when the write was issued, and is the same exposure as an instance detached after enrolment, which spec 3's worker reconciles. The invitation and the enrolling write, with every bucket read and signature they make on the way (the sealed `Invite`, `checkMembership` and `Replace` unchanged), run on a store bound to the deadline, the single enforcement point. It guarantees that no store call, the roster `Put` included, is issued at or after the deadline; its context cancels a call in flight at the deadline; a call not answered 15 s after it was issued is cut off by the wrapper itself, whether or not the store honours its context; and a call that answers only after the deadline, even with success, is unknown. So a write whose commit can't be confirmed before the deadline is unknown. The hard timeout is the call's own context, which the S3 client enforces at the HTTP layer; the console's shared S3 client is not changed and no second client is built. Every write on these paths is conditional: the roster write is a compare-and-swap on the ETag the pass read, and an invitation is created only if absent, through every wrapper of the console's store. So a write that commits late lands only on the exact roster revision it was built against, and never overwrites a newer revision or another enrolment. A missed deadline keeps the attempt and its backoff; a describe that itself took 60 seconds or more counts against it. The describe has the same 15-second cut-off (BF-1): neither AWS call sets a deadline of its own, and a stalled connection would otherwise hold the serial pass and every box behind it. A describe cut off is unknown, its attempt kept and its backoff unchanged, and the pass goes on to the next box.
+   - **Unknown outcomes are settled by the roster** (B4-2, B4-3). An outcome the bound can't confirm is resolved the ordinary way, by the next pass's read of the signed roster: a box the roster lists is enrolled and done; one it doesn't list goes on with the same attempt while that attempt is still valid, under the same rules, and an unknown doesn't grow its backoff. Nothing is read back, remembered or paged. A terminated instance is kept out of hosting and capacity by its termination fence, a stopped one by the stale-edges rule and the restart hold. One that left its group but still runs keeps its enrolment until an operator removes it; reconciling that is spec 3's (§12).
+   - **Unforgeable.** `EnrollAutomatic` and its check take the console's reader and make the describe themselves; the confirmation is built inside `hostactors` from that answer and never leaves it. No exported path takes a confirmation, so nothing a box writes can stand in for one.
+   - **Unknown is not invalid** (B1-7). A read that fails, or isn't an answer, is unknown: the pass asks again with the same attempt, and its backoff doesn't grow. Only the cloud's positive answer that the instance isn't a current member, or a read that went stale before its write, counts against the attempt. The pass then keeps the attempt, without describing again, for a wait that doubles with each refusal up to 32 times its base, before it begins another.
+   - **Audit.** The roster has no field for the describes' request ids, and none is added: the console logs every membership read with the box's reference, its attempt id, its instance id, both request ids, the read's time and what came of it.
+
+   **Group references** (B2-3, census ruling region-ha-2b). A box its region's group launched is referenced by `g-` and the first 20 hex digits of `sha256("carlos-box-ref-v1|" + account + "|" + instance)`, never a status label: labels come from 1,600 values, identity records are never deleted, and a box whose label another record holds could never publish its own. The box publishes its identity record, its status reports and its edges files under it; `statusLoop`'s tick publishes under it, the one change to that sealed unit, under platform-1e's ruling. Until the reference resolves, a group box publishes no status report at all, and never under a status label, which may be another box's key (B3-1); it asks again every tick, whatever the claim and HA switches say. The console never trusts the key a box chose: it derives the reference from the instance the identity record proves (the attempt's, then the roster's pinned one), refuses a record or request under any other key, and reads the box's reports under the derived key, so a report another box writes there fails on its instance and enrollment. The public `status/fleet.json` shows only the pseudonym. Every box an operator enrolled, fleet boxes included, keeps its label and status key unchanged.
+
+   **The status listing** (B3-2). Each replaced group box leaves a report under its own reference. The status reader drops reports no box has rewritten in a day, from the listing's write times, before any read and before its key cap, so the cap bounds current reports only. It's an optimisation, not authority: every reader still judges a report's own age as before. The deployment bucket also expires `status/boxes/` objects after 30 days, as hygiene; nothing reads old reports for history, and nothing depends on the rule, so a store without lifecycle rules works the same.
+
+   **Activation gates.** Automatic enrolment isn't switched on for any region until (1) a release with group references runs on every box of that region and on the console: without them, a region in its first build, whose group never replaces an unhealthy box, could stall on a label collision that an alarm reports but nothing repairs (B2-3); (2) the `pendingTime` behaviour behind the stopped-box rule has been seen on dev, before the first region: a group box stopped and started is held and replaced, one rebooted hosts again; (3) on dev, a fresh group box goes guard-arm, then carlos-system-recover, then guard-exec across the joining-to-hosting restart, and comes up hosting, since static inspection can't establish that systemd transition (BF); and (4) carloku.com's host.env files have been checked against the allowlist, which now excludes the status destination overrides and the alert webhook, before the first seed (BF-2, BF-3).
 
 **What spec 2 builds here:**
 - the start-up script, and the SSM parameter layout with a `carlos` command that writes it from today's `host.env`;
 - the channel-release install step;
 - joining mode;
-- the membership-confirmation worker (S1 called it spec 4's producer);
+- the console's membership read (S1 called the producer spec 4's; H28 makes it the console's);
 - the console's enrolment pass (invitation, then enrolment);
 - the eligible-capacity metric.
 
@@ -377,7 +402,7 @@ Each is closed by a code change, or by showing it's safe under claim mode, befor
 | A group box hangs or fails its health check | The NLB stops sending it traffic within about 20s, and the group terminates it once its health check has failed (after the grace period, for a new box). Its instances are down until spec 3 relocates them. A replacement boots, enrols and becomes placeable with no hand steps. |
 | A group box is terminated by AWS | As above, without the health-check delay. |
 | An old box (`legacy` or `platform`) dies | Its own instances are down, as today. EC2 auto-recovery covers hardware faults. If AWS terminates it, spec 3's failover relocates them. Otherwise it's an operator job. In IE, the console and platform services are down too (S1 §12). Instances on the group boxes are unaffected. |
-| Both group boxes in a region fail | The region's instances are down. The group replaces both, and the first replacement is confirmed from another region (H17). |
+| Both group boxes in a region fail | The region's instances are down. The group replaces both. The console confirms each replacement's membership itself, so an emptied region recovers like any other (H28). |
 | The NLB's availability zone fails | The region's ingress is down until the zone recovers (§6). |
 | A replacement can't boot | It's never healthy, the group keeps replacing it, and the eligible-capacity alarm fires at 25 minutes. |
 | A box boots but can't enrol | It stays in joining mode, its health answer stays 503, and it takes no traffic. The group replaces it at the end of the grace period, except during a region's first build (§5). The eligible-capacity alarm fires at 25 minutes either way. |
@@ -389,10 +414,10 @@ Each is closed by a code change, or by showing it's safe under claim mode, befor
 ## 11. Testing
 
 - **Tofu.** The module's tests cover group mode: the launch template, group, NLB, target groups, the health check path, IAM scoped to the parameter path, the alarms, and fixed-mode attachment to the target groups. Fixed mode stays identical when group mode is off.
-- **Boot.** The start-up script is tested on dev from a clean launch, and every failure path is checked: bad sha256, missing parameter, failed hardening. Each must leave the box unhealthy.
-- **Enrolment.** Unit tests for the membership-confirmation worker against a fake Auto Scaling describe, covering a member, a non-member, a terminated instance, and confirmation from another region (H17). Tests that joining mode never publishes an edges file or admits an instance. A test that the full sequence (confirm, invite, guard-ready, enrol, hosting) is satisfied against `membership.go`'s rule when a floor is published. On dev, a real launch enrols with no operator.
+- **Boot.** The start-up script is tested on dev from a clean launch, and every failure path is checked: bad sha256, missing parameter, failed hardening. Each must leave the box unhealthy. With a box's credentials, a write under `control/box-enrollment/` and an Auto Scaling describe are both denied.
+- **Enrolment.** Unit tests for the console's membership read against a fake reader: a member, a non-member, a terminated instance, a read that fails (unknown, never a refusal, and the attempt kept), a read over a minute old at its write, a store call that ignores its context (cut off at the hard timeout, unknown), a write that answers success after the deadline (unknown, settled by the next pass's roster read), a replayed attempt, and no exported path that takes a confirmation. Tests that joining mode never publishes an edges file or admits an instance. A test that the full sequence (confirm, invite, guard-ready, enrol, hosting) is satisfied against `membership.go`'s rule when a floor is published. On dev, a real launch enrols with no operator.
 - **Install.** A fresh box installs the channel release into both protected slots, never the bootstrap binary, refuses a release below the host floor, and then passes `guard-arm`.
-- **Mode selection.** A restart at each joining state (no invitation, invited, guard installed, guard-ready reported) resumes joining. Only an active roster entry plus an armed guard starts hosting.
+- **Mode selection.** A restart at each joining state (no invitation, invited, guard installed, guard-ready reported) resumes joining. Only an active roster entry plus an armed guard starts hosting. A group box stopped and started since its enrolment is held; one rebooted hosts. On dev, both are tried once.
 - **No capacity.** A create with every box ineligible is refused with 503, writes nothing to the claim, and alerts at most once per region per hour.
 - **Health answer.** Edge tests for `/.carlos/lb-health`: any host, exact path, GET and HEAD only, and 503 for each failing condition (joining mode, forwarding never armed, no certificate cache, a stalled heartbeat). A test that an unreachable bucket after arming leaves the answer at 200, because failed refresh attempts still count as progress, and that a refresh worker blocked inside one attempt turns it 503.
 - **Forwarding.**
@@ -414,7 +439,7 @@ Each is closed by a code change, or by showing it's safe under claim mode, befor
 
 ## 12. Out of scope
 
-- **Spec 3:** relocating a terminated box's instances (the placer loop), waking always-on and scheduled instances, the failover gap target.
+- **Spec 3:** relocating a terminated box's instances (the placer loop), waking always-on and scheduled instances, the failover gap target. Spec 2 hands it one requirement (B4-2, platform-1e): **the regional worker reconciles roster membership against Auto Scaling group membership, including detached-but-running instances.** Spec 2 enrols a box only on the console's own membership read, but removes nothing from the roster: an instance detached from its group that keeps running stays enrolled until an operator removes it or spec 3 reconciles it.
 - **Spec 4:**
   - automatic scale-out and scale-in, and rebalancing;
   - offering zone B's ingress address to customers, so the region's published addresses span both zones (§6). The NLB already has a node in each zone;
@@ -555,7 +580,7 @@ A deployment without AWS runs one box per region with claim mode off, unaffected
 | Placement policy, box and group roles, pending creates (§7) | Core | Spec 2's new rules live in a function that takes candidates already filtered for identity. #299 then changes only the identity filter (`boxchoice.Eligible`'s AWS checks), not the policy |
 | The health answer `/.carlos/lb-health` (§6) | Core | Plain HTTP |
 | Forwarding by private address in a region, own public address between regions (§6) | Core, with an **address source** | The AWS adapter reads IMDS. The core fallback is `CARLOS_PRIVATE_IP` and `CARLOS_PUBLIC_IP` in `host.env`, or the primary interface's address |
-| Joining and hosting modes (§5) | Core, with a **membership confirmer** | The AWS adapter is the Auto Scaling describe (H16, H17). Joining itself names no provider |
+| Joining and hosting modes, and the console's enrolment (§5) | Core, with a **membership reader** | The console confirms membership through a reader interface; its AWS adapter is the Auto Scaling and EC2 describe (H16, H28). Joining itself names no provider |
 | `host.env` assembly from SSM and KMS (§5) | AWS adapter | `host.env` stays a file. SSM is one way of writing it |
 | The channel-release install and guard (§5) | Core | They read the bucket and the release key |
 | The `region-host` module's group mode (§4) | AWS adapter | Tofu, AWS by nature |
@@ -566,7 +591,7 @@ A deployment without AWS runs one box per region with claim mode off, unaffected
 **Enforcement.**
 - An import test: spec 2's new core files import no `github.com/aws/...` package. Adapters live in clearly named files or packages, for example `internal/host/awsaddr.go` and `internal/hostactors/awsmembership`.
 - A test that every `s3.NewFromConfig` call site in the packages spec 2 touches passes `s3compat.Options()`.
-- Unit tests for each core piece with the AWS adapters absent: the address source from `host.env`, the health answer, the placement policy over identity-filtered candidates, and joining with a fake confirmer.
+- Unit tests for each core piece with the AWS adapters absent: the address source from `host.env`, the health answer, the placement policy over identity-filtered candidates, and the console's enrolment with a fake membership reader.
 - A full multi-box lifecycle test without AWS waits for #299, because it needs a non-AWS identity.
 
 ## 26. Astra round 13 dispositions (rev 14)
@@ -583,3 +608,65 @@ A deployment without AWS runs one box per region with claim mode off, unaffected
 |---|---|
 | A1-7, A2-5 (the unplaced claim contract, the pending-create handoff) | Superseded by H27: no pending state exists, and a refused create writes nothing |
 | §7's pending creates and the placement retry pass | Removed. The eligible-capacity metric is published by its own console pass |
+
+## 28. Astra plan 2b round 1 dispositions (rev 16)
+
+Findings from Astra's review of plan 2b's first draft that change this spec. The rest (B1-2, B1-4, B1-6, B1-8) are the plan's alone. B1-3 (box references outside the label space) waited on a census ruling in rev 16; rev 17 builds it (§29).
+
+| Finding | Disposition |
+|---|---|
+| B1-1 P1: box-written confirmations don't authenticate their writer | Accepted, by H28: the console is the only confirmer, reading membership itself immediately before it invites and before it enrols; no box writes evidence or holds a describe or `control/box-enrollment/` grant (§2, §4, §5 step 5, §10, §11, §25) |
+| B1-5 P2: the boot order runs a binary before fetching it | Accepted: the bootstrap binary is fetched and checked with the AWS CLI first, then assembles `host.env`, then bootstraps and installs (§5 steps 2 and 3) |
+| B1-7 P3: an unreadable confirmation supersedes a valid attempt | Accepted: a read that fails is unknown, keeps the attempt and doesn't grow the backoff; only a positive non-member answer or a stale read counts against it (§5 step 5) |
+| The claim owner's conditions on H28 (C1 to C4) | Accepted: the confirmation can't be supplied by a caller; a 60-second bound at the moment of each write, with request ids logged; a group box started again is held and replaced (§5); the console's describes are region-limited and a box has none, checked by 2c's infrastructure test (§4, §11) |
+
+## 29. Astra plan 2b round 2 dispositions (rev 17)
+
+Findings from Astra's second review of plan 2b that change this spec. B2's partly open B1-2 (ownership on a retry) is the plan's alone.
+
+| Finding | Disposition |
+|---|---|
+| B2-3 (B1-3 open): label collisions; activation must wait for the fix | Accepted, with platform-1e's ruling: group references, derived by the console from the proven instance, and `statusLoop` re-sealed to publish under them; automatic enrolment gated on their release (§5 step 5) |
+| B2-new-1 P2: freshness checked before intervening I/O, not at the write | Accepted: the read sets a 60-second deadline on the write itself, enforced on every store call of the sealed writers; a missed deadline is unknown (§5 step 5) |
+| B2-new-2 P2: the seeding contract omits decryption | Accepted: seeding's permissions name `kms:Decrypt`, conditioned as the box's is, and the SSM read (§5 step 2) |
+| B2's note on C3: `pendingTime` is documented as launch time, not the exact stop/start invariant | Accepted as an activation gate: verified on dev before the first region (§5 step 5) |
+
+## 30. Astra plan 2b round 3 dispositions, and the census ruling's conditions (rev 18)
+
+| Finding or condition | Disposition |
+|---|---|
+| B3-1 P2: an unresolved group reference overwrites another box's status | Accepted: a group box publishes no status until its reference resolves, never under a status label, asked again every tick (§5 step 5) |
+| B3-2 P2: replaced boxes' reports exceed the status reader's key cap | Accepted: the reader drops reports no box has rewritten in a day before its cap; a 30-day expiry as hygiene (§5 step 5) |
+| B3: the two redundant freshness checks | Accepted: removed; the deadline-bound store is the single enforcement point (§5 step 5) |
+| The claim owner: the deadline's anchor and edge, and the read-back | Accepted: anchored no later than the describe's completion, refused at 60 seconds or more, in-flight calls cancelled and unknown; a landed unknown enrolment accepted only on a fresh describe, paged once if no longer a member (§5 step 5) |
+| platform-1e: host.env's conditions | Accepted: box roles never write the parameters; an allowlist of names, safe values, a whole write through a checked directory; the group marker and `CARLOS_REGION` checked against the roster before a group box hosts (§5 step 2) |
+| platform-1e: the join trigger | Accepted: the path unit's file is only a trigger; root reads nothing from it |
+
+## 31. Astra plan 2b round 4 dispositions, and two simplifications (rev 19)
+
+| Finding or ruling | Disposition |
+|---|---|
+| B4-1 P2: a success that returns after the deadline escapes the bound | Accepted (U2): every store call of a bound write has a hard 15-second timeout; the wrapper returns on its own when the store doesn't answer, and a call that answers after the deadline, even with success, is unknown. Rev 20 corrects the bound this row claimed: the timeout bounds the console's waiting, not the commit (§5 step 5, §32) |
+| B4-2 P2: the read-back accepts a stale describe | Superseded (U1): the read-back is removed. An unknown outcome is settled by the next pass's roster read, under the same rules as any other; spec 3 reconciles detached-but-running instances (§5 step 5, §12) |
+| B4-3 P2: a failed page discards the only escalation | Superseded (U1): the page is removed with the read-back; no page is sent, so none is lost. The requirement moves to spec 3 (§12) |
+| B4-4 P2: host.env's directory check doesn't protect the write path | Accepted (U3): the path is fixed; `/etc` and `/etc/carlos` are held by descriptor, without following symlinks, and refused unless only root can write them; the file is written and renamed inside the held directory, and the directory synced. Off Linux the write refuses (§5 step 2) |
+| platform-1e: spec 3's requirement | Accepted: "the regional worker reconciles roster membership against Auto Scaling group membership, including detached-but-running instances" (§12) |
+
+## 32. Astra plan 2b round 5 dispositions, and platform-1e's acceptance of revision 4 (rev 20)
+
+| Finding or ruling | Disposition |
+|---|---|
+| B5-1 P2: the timeout does not establish a 75-second commit ceiling | Accepted: the claim is withdrawn and no mechanism added. The guarantee: every store call of the invite and the enrolling write is issued before the deadline (60 s from the start of the membership describe); the console waits at most 15 s for any call; a write whose result the console did not see is unknown and is settled on a later pass by reading the roster. A cancelled write can still commit later; such an enrolment rests on a membership read that was true when the write was issued, and is the same exposure as an instance detached after enrolment, which spec 3's worker reconciles. (§5 step 5) |
+| platform-1e: the per-call context reaches the SDK | Accepted: plan 2b tests it through the console's production stores, down to the HTTP request |
+| platform-1e: late commits land only where they were aimed | Confirmed from main's code: the roster write is a compare-and-swap and an invitation is create-only, through every wrapper of the console's store (§5 step 5) |
+| platform-1e: the two host.env units | Ruled A,J4 under census ruling region-ha-2b |
+
+## 33. Astra's final review of the plan 2b build (rev 21)
+
+| Finding | Disposition |
+|---|---|
+| BF-1 P2: a stalled membership read stops enrolment across all regions | Accepted: each describe gets the 15-second cut-off each bound store call has; a describe cut off is unknown, the attempt kept, its backoff unchanged, and the pass goes on to the next box (§5 step 5) |
+| BF-2 P2: accepted status overrides break the group-report contract | Accepted, refused up front: `CARLOS_STATUS_BUCKET`, `CARLOS_STATUS_PREFIX` and `CARLOS_STATUS_REGION` leave host.env's allowlist. A group box reports to the deployment bucket, unprefixed, where the console reads. A deployment that needs a separate status bucket can't use group boxes until joining, hosting and the console share that destination (§5 step 2) |
+| BF-3 P3: the allowlist admits credentials embedded in webhook URLs | Accepted: `CARLOS_ALERT_WEBHOOK` leaves the allowlist, on the rule that keeps the DNSimple token off it. Group boxes alert through SNS until a reviewed exception or a credential store exists (§5 step 2) |
+| BF, before activation: the guard's restart transition | Accepted as activation gate 3: on dev, a fresh group box goes guard-arm, then carlos-system-recover, then guard-exec across the joining-to-hosting restart, and comes up hosting. The stop/start and reboot check stays gate 2 (§5) |
+| BF, before activation: the allowlist against real boxes | Activation gate 4: carloku.com's host.env files checked against the allowlist before the first seed (§5) |

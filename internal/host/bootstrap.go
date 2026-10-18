@@ -166,6 +166,9 @@ const relayUnitName = "carlos-relay.service"
 
 var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
 	"carlos-system-update.path", "carlos-system-recover.service",
+	// Region HA joining (spec 2 §5 step 5.3): root's half, on the agent's
+	// request. Idle on every box that is not joining.
+	"carlos-system-join.path",
 	// The isolated-exec mounts (design §3.2): the edge Requires= them.
 	"data-instances.mount", "run-carlos-instances.mount", "run-carlos-logs.mount",
 	// The root instance-control channel (design §5.2); socket-activated, so

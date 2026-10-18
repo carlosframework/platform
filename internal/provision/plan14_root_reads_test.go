@@ -819,6 +819,14 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-activation-tools.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay region-ha-2b (region HA spec 2, plan 2b), loaded last.
+	// Its header says what each plan task added. The rows it adds are
+	// census ruling region-ha-2b's (platform-1e); its accepted-legacy rows
+	// move the seal.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-region-ha-2b.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "fc584e113d0c6786bdeb3344354ae567c112c607e68f85056352545557a91b5d"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

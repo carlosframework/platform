@@ -170,19 +170,29 @@ func boxRecordLoop() {
 		log.Printf("agent: box record not published: %v", err)
 		return
 	}
-	box := metricsBoxLabel(os.Getenv, readMachineID())
 	client := &http.Client{Timeout: 2 * time.Second}
-	read := func() (boxid.Record, error) { return readIdentityRecord(client, imdsBase, box, time.Now()) }
 	for attempt := 1; ; attempt++ {
-		done, err := publishBoxRecord(ctx, store, box, read)
+		// A group box's reference comes from its identity document, which
+		// IMDS may not answer yet: that is a retry, never a refusal
+		// (boxreference.go).
+		box := metricsBoxLabel(os.Getenv, readMachineID())
+		read := func() (boxid.Record, error) { return readIdentityRecord(client, imdsBase, box, time.Now()) }
+		done, err := false, errors.New("this box's group reference could not be read")
+		if box != "" {
+			done, err = publishBoxRecord(ctx, store, box, read)
+		}
+		name := box
+		if name == "" {
+			name = "this group box"
+		}
 		if done {
 			if err != nil {
-				log.Printf("agent: box record for %s: %v (region HA cannot enroll this box until an operator resolves it)", box, err)
+				log.Printf("agent: box record for %s: %v (region HA cannot enroll this box until an operator resolves it)", name, err)
 			}
 			return
 		}
 		if attempt == 1 || attempt%60 == 0 {
-			log.Printf("agent: box record for %s not published yet (#%d): %v", box, attempt, err)
+			log.Printf("agent: box record for %s not published yet (#%d): %v", name, attempt, err)
 		}
 		time.Sleep(boxRecordRetry)
 	}

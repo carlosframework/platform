@@ -43,6 +43,11 @@ func claimAuthoritySites(t *testing.T) []string {
 		"EnrollBackfillApp": true, "OpenGated": true, "WithAppMutation": true,
 		"withClaimSQL": true, "withPreparedClaimSQL": true, "RegisterIngest": true, "RecoverIngest": true, "RecoverSQLTransaction": true, "BindTransaction": true, "PrepareSQLPermit": true, "FenceSQL": true, "FenceSQLOutcome": true, "WithProjection": true,
 		"BindMutationRunner": true, "claimEnrollmentContext": true,
+		// Region HA spec 2's automatic enrollment pass (plan 2b Task 5): its
+		// construction hands this console's roster directory and root
+		// signer to hostactors.AutoEnroller, its start runs it, and its one
+		// invocation is the pass that invites and enrolls boxes.
+		"newAutoEnroller": true, "runEnrollPass": true, "EnrollPass": true,
 	}
 	fs := token.NewFileSet()
 	var sites []string

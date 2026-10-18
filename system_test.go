@@ -30,6 +30,13 @@ func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 		{[]string{"layout", "migrate", "--box", "x"}, "layout", "router", 3},
 		{[]string{"layout", "revert", "--force", "--yes"}, "layout", "router", 3},
 		{[]string{"layout", "status"}, "layout", "router", 1},
+		// claims is a family: its command and flags stay in rest.
+		{[]string{"claims", "inspect", "--bucket", "b"}, "claims", "router", 3},
+		// Region HA joining (spec 2 §5): host-env is a family; join and
+		// install-channel take no arguments.
+		{[]string{"host-env", "write", "--deployment", "flagship", "--region", "ie"}, "host-env", "router", 5},
+		{[]string{"install-channel"}, "install-channel", "router", 0},
+		{[]string{"join"}, "join", "router", 0},
 		{[]string{}, "", "router", 0},
 		{[]string{"router"}, "", "router", 0},
 	}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/host"
+	"github.com/carlosframework/platform/internal/hostenv"
 )
 
 // carlos system: what is not an app (spec §0, the console-as-an-app
@@ -49,7 +50,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "claims", "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "box", "group", "help", "-h", "--help":
+	case "claims", "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "box", "group", "install-channel", "join", "host-env", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -96,6 +97,15 @@ func runSystem(args []string) {
 		runSystemBoxVerb(rest)
 	case "group":
 		runSystemGroupVerb(rest)
+	case "install-channel":
+		// A joining box's own release (region HA spec 2 §5 step 3); root.
+		host.RunSystemInstallChannel(rest)
+	case "join":
+		// Root's half of joining, behind carlos-system-join.service.
+		host.RunSystemJoin(rest)
+	case "host-env":
+		// host.env from and into the deployment's parameters (§5 step 2).
+		hostenv.RunSystemHostEnv(rest)
 	case "help", "-h", "--help":
 		systemUsage()
 	default:
@@ -132,6 +142,7 @@ func systemUsage() {
        carlos system legacy-routes assign --name <name> --to <account>/<app>
        carlos system box role <box> <default|legacy|platform>
        carlos system group role <region> <default|legacy>
+       carlos system host-env <write|seed> --deployment <name> --region <code> [flags]
 
 The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
 
@@ -154,6 +165,13 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
   group role <region> <default|legacy>
             the same for every box a region's group has enrolled, and for
             every box it enrolls later
+
+A box a region's group launches (region HA):
+
+  host-env write   build host.env from the deployment's parameters (root)
+  host-env seed    copy a box's host.env into the deployment's parameters
+  install-channel  install the release this box's channel names (root)
+  join             (root oneshot behind carlos-system-join.service; not for operators)
 
 Deployment-wide settings (CARLOS_STORE_OPERATORS):
 

@@ -235,8 +235,48 @@ func LoadBoxesComplete(ctx context.Context, s release.Store) (boxes []Box, compl
 	return loadBoxesReport(ctx, s)
 }
 
+// statusListingHorizon is how long ago a report's object may last have
+// been written and still be listed as a box (region HA plan 2b). Each box
+// rewrites its own report every SnapshotPeriod, so an object older than a
+// day is a box that has gone: with automatic replacement such reports pile
+// up, one per replaced box, and could fill the key cap below, hiding the
+// boxes that are running. They are dropped from the listing before any
+// read and before the cap, so the cap bounds current reports only. This is
+// an optimisation, never authority: every reader still judges each
+// report's own GeneratedAt as before (BoxStale, the console's
+// VerifyReport), and a day keeps every box an operator would still look
+// for as stale. A store that cannot say when an object was written is
+// listed whole, as before: one that is not a release.ModLister, and one
+// that is but whose ListMod fails. The second is the claim's boundary
+// stores (hostops' mutation boundary and conditional record store, the
+// mail claim gate): they always have a ListMod method and answer it with
+// their own refusal when the store they wrap has none, while their List
+// still reads. Because the horizon is only an optimisation, a failed
+// ListMod never fails the read: List answers, with main's errors.
+const statusListingHorizon = 24 * time.Hour
+
+// listBoxKeys lists status/boxes/, without the reports the horizon drops.
+func listBoxKeys(ctx context.Context, s release.Store) ([]string, error) {
+	ml, ok := s.(release.ModLister)
+	if !ok {
+		return s.List(ctx, "status/boxes/")
+	}
+	mods, err := ml.ListMod(ctx, "status/boxes/")
+	if err != nil {
+		return s.List(ctx, "status/boxes/")
+	}
+	cut := time.Now().Add(-statusListingHorizon)
+	keys := make([]string, 0, len(mods))
+	for _, m := range mods {
+		if m.Mod.IsZero() || !m.Mod.Before(cut) {
+			keys = append(keys, m.Key)
+		}
+	}
+	return keys, nil
+}
+
 func loadBoxesReport(ctx context.Context, s release.Store) (boxes []Box, complete bool, err error) {
-	keys, err := s.List(ctx, "status/boxes/")
+	keys, err := listBoxKeys(ctx, s)
 	if err != nil {
 		return nil, false, err
 	}

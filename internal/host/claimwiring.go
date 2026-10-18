@@ -94,13 +94,18 @@ func (w *ClaimWiring) startRegional(ctx context.Context, serial <-chan struct{},
 	workerCtx, cancel := context.WithCancel(ctx)
 	w.cancel = cancel
 	w.joined = make(chan struct{})
-	go func() { defer close(w.joined); w.Providers.Regional.Loop(workerCtx, serial, report) }()
-	// The claim agent is running: it refused to start without its
-	// host-actor enrollment and a matching roster row, so this box is
-	// hosting (region HA spec 2 §5, §6). Plan 2b's mode selection owns
-	// this flag from then on: joining mode leaves it false, and only an
-	// active roster entry with an armed guard sets it.
-	lbhealth.Default.SetHosting(true)
+	// The load balancer's hosting condition (region HA spec 2 §5, §6) is
+	// this process's mode, as RunAgent's gate chose it (agentHosting):
+	// the claim agent of an enrolled box with an armed guard. It is set
+	// before the worker starts and cleared when the worker ends, so a box
+	// whose claim worker has stopped never answers healthy.
+	hosting := agentHosting.Load()
+	lbhealth.Default.SetHosting(hosting)
+	go func() {
+		defer close(w.joined)
+		defer lbhealth.Default.SetHosting(false)
+		w.Providers.Regional.Loop(workerCtx, serial, report)
+	}()
 	return nil
 }
 func (w *ClaimWiring) close(ctx context.Context) error {

@@ -212,7 +212,20 @@ func dataDir() string {
 // edge.Run's (-registry, -dev, -http, -https, ...): the args pass through to
 // edge.RunWithActivator, which owns the serving loop and blocks until
 // SIGTERM/SIGINT.
-func RunAgent(args []string) { runAgent(args, productionClaimFactory) }
+//
+// With CARLOS_HOST_CLAIM and CARLOS_REGION_HA on, a box that is not yet
+// enrolled with its guard armed runs region HA's joining mode instead, and
+// RunAgent returns once it can host, so systemd starts it again as the
+// claim agent (hostingGate, joining.go).
+//
+// Before either, a box its region's group launched resolves its group
+// reference, whatever the switches say: the loops runAgent starts read
+// the box's label once and keep it (agentEntry, joining.go).
+func RunAgent(args []string) {
+	agentEntry(os.Getenv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf,
+		func() bool { return hostingGate(args) },
+		func() { runAgent(args, productionClaimFactory) })
+}
 
 func runAgent(args []string, buildClaims ClaimFactory) {
 	agentCtx, cancelAgent := context.WithCancel(context.Background())
@@ -3713,7 +3726,10 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			}
 		}
 
-		if err := statusTick(ctx, store, reg, p, publish, fleetLabel); err != nil {
+		// groupStatusTick is statusTick for every box but one its region's
+		// group launched, which publishes only under its group reference
+		// (census ruling region-ha-2b, boxreference.go).
+		if err := groupStatusTick(ctx, store, reg, p, publish, fleetLabel, os.Getenv); err != nil {
 			log.Printf("agent: status tick: %v", err)
 		}
 

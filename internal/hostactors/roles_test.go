@@ -189,9 +189,9 @@ func TestAutomaticEnrollmentInheritsTheGroupRole(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			raw, _ := json.Marshal(boxid.Record{V: 1, Box: "new", IdentityDocument: base64.StdEncoding.EncodeToString(doc), IdentitySignature: base64.StdEncoding.EncodeToString(sig)})
+			raw, _ := json.Marshal(boxid.Record{V: 1, Box: newRef, IdentityDocument: base64.StdEncoding.EncodeToString(doc), IdentitySignature: base64.StdEncoding.EncodeToString(sig)})
 			v := boxid.Verifier{Account: "123", Certs: map[string]*x509.Certificate{"eu-west-1": {PublicKey: &key.PublicKey, PublicKeyAlgorithm: x509.RSA}}}
-			in := EnrollmentRequest{Reference: "new", Namespace: "platform", Label: "new", Region: "ie", Pool: "default", AWSRegion: "eu-west-1"}
+			in := EnrollmentRequest{Reference: newRef, Namespace: "platform", Label: newRef, Region: "ie", Pool: "default", AWSRegion: "eu-west-1"}
 			next := Clone(o.Roster)
 			next.Regions = map[string]Region{"ie": {Account: "123", AWSRegion: "eu-west-1", GroupName: "routers", GroupARN: "group-arn", Namespaces: []string{"platform"}, Pools: []string{"default"}, Role: role}}
 			if o, err = d.Replace(ctx, sg, o, next); err != nil {
@@ -204,19 +204,14 @@ func TestAutomaticEnrollmentInheritsTheGroupRole(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			now := time.Now().UTC()
-			c := MembershipConfirmation{PassID: "pass-1", AttemptID: a.AttemptID, ConfirmationID: a.ConfirmationID, EvidenceSHA256: a.EvidenceSHA256, TargetPlacement: "ie", AWSRegion: "eu-west-1", GroupName: "routers", GroupARN: "group-arn", InstanceID: "i-new", Account: "123", AvailabilityZoneRegion: "eu-west-1", LifecycleState: "InService", InstanceState: "running", ObservedAt: now, RequestIDs: []string{"asg", "ec2"}}
-			c.Confirmer.Box, c.Confirmer.Enrollment, c.Confirmer.Region = "box", o.Roster.Boxes["box"].Enrollment, "ie"
-			wire, _ := json.Marshal(c)
-			if err := release.CreateExact(ctx, d.Store, ConfirmationKey(in.Reference, a.AttemptID, a.ConfirmationID), wire); err != nil {
-				t.Fatal(err)
-			}
+			// The console's own read: a running member of the group.
+			cloud := &fakeMembership{members: map[string]Membership{"i-new": member("routers")}}
 			in.AttemptID, in.ConfirmationID = a.AttemptID, a.ConfirmationID
-			admitted, err := d.EnrollAutomatic(ctx, sg, o, v, in, raw, "i-new", now)
+			admitted, _, err := d.EnrollAutomatic(ctx, sg, o, v, in, raw, "i-new", cloud, time.Now)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b := admitted.Roster.Boxes["new"]
+			b := admitted.Roster.Boxes[newRef]
 			if b.Group != "routers" || b.Role != role {
 				t.Fatalf("admitted box group %q role %q, want routers %q", b.Group, b.Role, role)
 			}
