@@ -31,7 +31,7 @@ func RunSystemGuardArm(args []string) {
 		log.Fatal(hostfloor.ErrFloor)
 	}
 	lockDir := systemRootDir(release.OptDir())
-	if err := os.MkdirAll(lockDir, 0755); err != nil {
+	if err := prepareGuardArmLockDir(release.OptDir(), lockDir); err != nil {
 		log.Fatal(err)
 	}
 	lock, err := os.OpenFile(filepath.Join(lockDir, systemLockFile), os.O_CREATE|os.O_RDWR, 0600)
@@ -111,8 +111,12 @@ func RunSystemGuardArm(args []string) {
 	if err = guardArmControllers(dataDir()); err != nil {
 		log.Fatal(err)
 	}
+	// The guard directories are traversed by non-root units (the console
+	// and the edge exec the guard binary through them), so their mode
+	// cannot depend on the caller's umask: a umask 077 shell once left
+	// them 0700 and the guarded console failed with exit 203.
 	for _, dir := range []string{d.Dir, filepath.Join(d.Dir, "identities")} {
-		if err = os.MkdirAll(dir, 0755); err != nil {
+		if err = mkdirAllExact(dir, 0755); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -268,4 +272,43 @@ func guardArmControllers(dataDir string) error {
 		return fmt.Errorf("%w: %s has gid %q", hostfloor.ErrFloor, serviceUser, u.Gid)
 	}
 	return hostfloor.EnsureControllerDir(dataDir, uid, gid)
+}
+
+// mkdirAllExact is os.MkdirAll with the caller's umask taken out: every
+// directory it creates, and dir itself whether or not it was created, ends
+// with exactly mode. Existing parents keep their modes.
+func mkdirAllExact(dir string, mode os.FileMode) error {
+	var created []string
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		created = append(created, p)
+		if parent := filepath.Dir(p); parent == p {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, mode); err != nil {
+		return err
+	}
+	for _, p := range append(created, filepath.Clean(dir)) {
+		if err := os.Chmod(p, mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// prepareGuardArmLockDir makes guard-arm's lock directory under
+// <opt>/system without the caller's umask, and repairs <opt>/system itself
+// to 0755: the guard directories sit under the same parent and non-root
+// units exec the guard binary through it, so a umask 077 run must not
+// leave it closed.
+func prepareGuardArmLockDir(optDir, lockDir string) error {
+	if err := mkdirAllExact(filepath.Join(optDir, "system"), 0755); err != nil {
+		return err
+	}
+	return mkdirAllExact(lockDir, 0755)
 }

@@ -925,6 +925,14 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-untagged-pointer-fix2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay claim-guard-umask (guard-arm's directories ignore the
+	// caller's umask), loaded last, under census-ruling-claim-guard-umask
+	// (platform-1e): RunSystemGuardArm re-pinned at its class F,J4, the new
+	// mkdirAllExact classified G,J4, and the internal/host envelope
+	// re-pinned. It adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-guard-umask.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	seal = "53b3cbb6f46d657ce32f49dad84dae79316c80da949ccf37273833eef5c5b2d7"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
