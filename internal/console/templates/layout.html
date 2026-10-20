@@ -98,12 +98,25 @@
   header .switcher[open] > summary > .icon { transform: rotate(180deg); }
   header .switcher-menu {
     position: absolute; z-index: 20; top: calc(100% + 0.6rem); left: -0.5rem;
-    min-width: 13rem; max-width: 20rem;
+    /* max-content, not shrink-to-fit: the menu's containing block is the
+       narrow trigger, so shrink-to-fit pinned it at min-width and wrapped
+       any name longer than that mid-word. */
+    width: max-content; min-width: 13rem; max-width: 20rem;
     background: var(--bg); border: 1px solid var(--rule); border-radius: 0.6rem;
     padding: 0.35rem; font-size: 0.9rem;
     box-shadow: 0 0.4rem 1.5rem rgba(0, 0, 0, 0.14);
   }
-  header .switcher-menu ul { list-style: none; margin: 0; padding: 0; }
+  /* Someone in dozens of accounts gets a list that scrolls inside the menu
+     instead of running off the bottom of the screen. */
+  header .switcher-menu ul {
+    list-style: none; margin: 0; padding: 0;
+    max-height: min(22rem, 60vh); overflow-y: auto; overscroll-behavior: contain;
+  }
+  /* The filter box only renders past a handful of accounts, and stays
+     hidden until the script at the foot shows it: with JS off it could not
+     filter anything. */
+  header .switcher-find { display: block; width: 100%; margin: 0 0 0.35rem; }
+  header .switcher-none { padding: 0.35rem 0.55rem; color: var(--muted); }
   header .switcher-menu a, header .switcher-menu .current {
     display: flex; align-items: baseline; gap: 0.5rem;
     padding: 0.35rem 0.55rem; border-radius: 0.4rem;
@@ -545,6 +558,8 @@
       {{icon "chevron-down"}}
     </summary>
     <div class="switcher-menu">
+      {{if gt (len .Accounts) 7}}<input type="search" class="switcher-find" placeholder="Find an account" aria-label="Find an account" autocomplete="off" spellcheck="false" hidden>
+      <p class="switcher-none" hidden>No account matches that.</p>{{end}}
       <ul>
         {{range .Accounts}}<li>{{if eq .Sqid $.Account.Sqid}}
           <span class="current" aria-current="true"><span class="mark">{{icon "check"}}</span>{{.Name}}</span>
@@ -585,6 +600,9 @@
 // This adds the two behaviours a menu is expected to have and the element
 // does not — Escape closes it (returning focus to the trigger), and a click
 // anywhere else closes it. With JS off, the dropdown is unchanged.
+//
+// For a long list it also adds the filter box: typing narrows the rows by
+// name, Enter opens the first row left, and the arrow keys walk the rows.
 (function () {
   var d = document.getElementById("switcher");
   if (!d) return;
@@ -593,6 +611,57 @@
   });
   document.addEventListener("click", function (e) {
     if (d.open && !d.contains(e.target)) d.open = false;
+  });
+
+  var find = d.querySelector(".switcher-find");
+  var none = d.querySelector(".switcher-none");
+  var list = d.querySelector(".switcher-menu ul");
+  if (!list) return;
+  var rows = Array.prototype.slice.call(list.children);
+  if (find) find.hidden = false;
+
+  function shown() {
+    return rows.filter(function (li) { return !li.hidden; })
+      .map(function (li) { return li.querySelector("a"); })
+      .filter(Boolean);
+  }
+  function filter() {
+    var q = find.value.trim().toLowerCase(), any = false;
+    rows.forEach(function (li) {
+      li.hidden = q !== "" && li.textContent.toLowerCase().indexOf(q) < 0;
+      if (!li.hidden) any = true;
+    });
+    none.hidden = any;
+    list.hidden = !any;
+  }
+  if (find) {
+    find.addEventListener("input", filter);
+    find.addEventListener("keydown", function (e) {
+      var links = shown();
+      if (e.key === "Enter" && links.length) { e.preventDefault(); links[0].click(); }
+      if (e.key === "ArrowDown" && links.length) { e.preventDefault(); links[0].focus(); }
+    });
+  }
+  list.addEventListener("keydown", function (e) {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    var links = shown(), i = links.indexOf(document.activeElement);
+    if (i < 0) return;
+    e.preventDefault();
+    if (e.key === "ArrowDown") { if (i + 1 < links.length) links[i + 1].focus(); }
+    else if (i > 0) links[i - 1].focus();
+    else if (find) find.focus();
+  });
+  d.addEventListener("toggle", function () {
+    if (!d.open) {
+      if (find && find.value) { find.value = ""; filter(); }
+      return;
+    }
+    // Open on the account you are in, wherever it sits in a long list.
+    var cur = list.querySelector("[aria-current]");
+    if (cur) list.scrollTop = cur.parentNode.offsetTop - list.offsetTop - list.clientHeight / 2;
+    // Type straight away with a keyboard; a phone does not get its
+    // on-screen keyboard thrown up just for opening the menu.
+    if (find && window.matchMedia("(pointer: fine)").matches) find.focus();
   });
 })();
 </script>

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -391,6 +392,38 @@ func TestSwitcherListsOnlyMyAccounts(t *testing.T) {
 	}
 	if !strings.Contains(body, "/a/"+accountSqid(mineID)+"/") {
 		t.Error("switcher has no link to the user's other account")
+	}
+}
+
+// The switcher's filter box appears once the list is long enough to need it,
+// and not before: a short list is quicker to read than to search.
+func TestSwitcherFilterOnlyForLongLists(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	accts, err := fx.st.AccountsFor("paul@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := len(accts); n < 7; n++ {
+		id := testAccountID()
+		if err := fx.st.CreateAccount(id, accountSqid(id), fmt.Sprintf("short%d", n), "paul@keymail.dev", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, body := get(t, c, fx.u("/"))
+	if strings.Contains(header(t, body), "switcher-find") {
+		t.Errorf("seven accounts rendered the filter box:\n%s", header(t, body))
+	}
+
+	id := testAccountID()
+	if err := fx.st.CreateAccount(id, accountSqid(id), "eighth", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/"))
+	h := header(t, body)
+	if !strings.Contains(h, `class="switcher-find"`) || !strings.Contains(h, `class="switcher-none" hidden`) {
+		t.Errorf("eight accounts rendered no filter box:\n%s", h)
 	}
 }
 

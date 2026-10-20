@@ -1011,6 +1011,19 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "826c54be9447f0a7c42386dba6be5888fc5a708bf1e5a57f2a6de6da4662a62f"
+	// Census overlay console-switcher-filter (the console's account switcher
+	// gains a client-side filter box and a scrolling list), loaded last.
+	// PROPOSED-console-switcher-filter, asked of the census owner on #280.
+	// layout.html is a legacy UI template re-frozen at its main disposition;
+	// only browser-side CSS and script change. One frozen declaration is
+	// added, so the seal moves; moves-offline-fixes' is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-console-switcher-filter.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "a42b90d7a5c440ae8d94981fa3d80f46891e676ed0783574e193afc3534fef1a"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {
