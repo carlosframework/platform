@@ -373,6 +373,24 @@ type movesUniverse struct {
 	paramSinks   map[string]bool   // functions whose parameter reaches a sink
 	files        []string
 	steps        int
+	// diagSkipped counts, per movesDiagnosticWrites entry, the writes the
+	// universe left out of the field's writes.
+	diagSkipped map[string]int
+}
+
+// callsError reports whether e calls an Error method: the write carries an
+// error's text. Only such writes can be listed in movesDiagnosticWrites.
+func callsError(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := c.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 func (u *movesUniverse) at(p string) string {
@@ -386,7 +404,7 @@ func newUniverse(t *testing.T, root string, files []string) *movesUniverse {
 	t.Helper()
 	u := &movesUniverse{t: t, root: root, fieldWrites: map[string][]*fieldWrite{}, fieldTypes: map[string]map[string]bool{},
 		structFields: map[string][]string{}, fieldTypeOf: map[string]map[string]ast.Expr{}, results: map[string]*fieldResult{}, fieldTexts: map[string]string{}, used: map[string]bool{},
-		paramSinks: map[string]bool{}, files: files}
+		paramSinks: map[string]bool{}, files: files, diagSkipped: map[string]int{}}
 	parsed := map[string]*ast.File{}
 	for _, f := range files {
 		af, err := parser.ParseFile(movesFset, u.at(f), nil, 0)
@@ -468,6 +486,12 @@ func newUniverse(t *testing.T, root string, files []string) *movesUniverse {
 				for i, el := range n.Elts {
 					if kv, ok := el.(*ast.KeyValueExpr); ok {
 						if k, ok := kv.Key.(*ast.Ident); ok {
+							if fd != nil {
+								if key := fd.Name.Name + "|" + ctype + "." + k.Name; movesDiagnosticWrites[f][key].Why != "" && callsError(kv.Value) {
+									u.diagSkipped[f+"|"+key]++
+									continue
+								}
+							}
 							u.fieldWrites[k.Name] = append(u.fieldWrites[k.Name], &fieldWrite{file: f, fd: fd, expr: kv.Value, ctype: ctype})
 						}
 					} else if i < len(order) {

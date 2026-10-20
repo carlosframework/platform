@@ -950,6 +950,28 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "53b3cbb6f46d657ce32f49dad84dae79316c80da949ccf37273833eef5c5b2d7"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	// Census overlay moves-offline (the offline operator move), loaded last.
+	// census-ruling-moves-offline: RULED by the census owner (platform-1c,
+	// 2026-10-20), accepted as proposed
+	// (docs/superpowers/notes/census-proposal-moves-offline.md). Its 39 new
+	// units run as the agent, the console or the CLI and make no root
+	// decision, so they are proposed accepted legacy at their moves
+	// siblings' dispositions; four changed legacy units are re-frozen and
+	// two authority units re-pinned at main's class. 43 frozen declarations
+	// are added, so the seal moves. The ruling's extension (platform-1c,
+	// for 8dc2a544's release item) re-freezes landRun.release at its
+	// disposition and accepts landRun.liveNotSealed as legacy, on the
+	// condition that it compares the live link's Readlink target string and
+	// follows nothing beyond the link; 44 frozen declarations in all.
+	// OfflineStart re-pinned for a text-only helper extraction (copy gate),
+	// 2026-10-20; no read, class or behaviour change.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves-offline.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "393e7f456d8f02b2eee0c683880e5f7bf696b6ee0c87f20e5c113434065bec29"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

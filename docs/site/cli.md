@@ -2347,6 +2347,20 @@ to confirm.
 
 Operators who are members of the instance's account.
 
+`carlos move offline` moves one instance with planned downtime, one step at a time. It is for operators, works with host claims and Phase 1 moves off, and never acts on its own: each verb does one step and says which verb comes next.
+
+```sh
+carlos move offline start  --host <host> --to <region>
+carlos move offline seal   --host <host>
+carlos move offline flip   --host <host>
+carlos move offline open   --host <host>
+carlos move offline finish --host <host>
+carlos move offline abort  --host <host>
+carlos move offline status --host <host>
+```
+
+The instance is offline from `start` until `open`. Until `open`, `abort` puts it back where it was with nothing lost. After `open`, moving it back is a new move.
+
 ## On the host
 
 These are what systemd starts. You will rarely type them, but knowing what

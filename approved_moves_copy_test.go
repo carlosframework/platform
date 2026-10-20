@@ -91,6 +91,20 @@ var movesCopyIDs = []string{
 	"MV-N500",
 	"MV-N501", "MV-N502",
 	"MV-N510", "MV-N511", "MV-N512", "MV-N513",
+	// The offline operator move (plans/2026-10-20-offline-operator-move.md).
+	"MV-O1", "MV-O2", "MV-O3", "MV-O4", "MV-O5", "MV-O6", "MV-O7", "MV-O8", "MV-O9", "MV-O10",
+	"MV-O20", "MV-O21", "MV-O22", "MV-O23", "MV-O24", "MV-O25", "MV-O26", "MV-O27", "MV-O28", "MV-O29", "MV-O30", "MV-O31",
+	"MV-O32", "MV-O33",
+	"MV-O34", "MV-O35", "MV-O36", "MV-O37", "MV-O38", "MV-O39", "MV-O40", "MV-O41", "MV-O42", "MV-O43",
+	"MV-O50", "MV-O51", "MV-O52", "MV-O53", "MV-O54", "MV-O55", "MV-O56", "MV-O57", "MV-O58", "MV-O59", "MV-O60", "MV-O61", "MV-O62", "MV-O63", "MV-O64", "MV-O65",
+	"MV-O66", "MV-O67", "MV-O68", "MV-O69", "MV-O70", "MV-O71", "MV-O72", "MV-O73", "MV-O74", "MV-O75", "MV-O76", "MV-O77", "MV-O78", "MV-O79", "MV-O80", "MV-O81",
+	"MV-O82", "MV-O83", "MV-O84", "MV-O85", "MV-O86", "MV-O87", "MV-O88", "MV-O89", "MV-O90", "MV-O91", "MV-O92", "MV-O93", "MV-O94", "MV-O95", "MV-O96", "MV-O97",
+	"MV-O98",
+	"MV-O110", "MV-O111", "MV-O112", "MV-O113", "MV-O114", "MV-O115", "MV-O116", "MV-O117", "MV-O118", "MV-O119", "MV-O120", "MV-O121", "MV-O122", "MV-O123", "MV-O124", "MV-O125",
+	"MV-O126", "MV-O127", "MV-O128", "MV-O129", "MV-O130", "MV-O131", "MV-O132", "MV-O133", "MV-O134", "MV-O135", "MV-O136", "MV-O137", "MV-O138", "MV-O139", "MV-O140", "MV-O141",
+	"MV-O142", "MV-O143", "MV-O144", "MV-O145", "MV-O146", "MV-O147", "MV-O148", "MV-O149", "MV-O150", "MV-O151", "MV-O152", "MV-O153", "MV-O154", "MV-O155", "MV-O156", "MV-O157",
+	"MV-O158", "MV-O159", "MV-O160", "MV-O161", "MV-O162", "MV-O163", "MV-O164", "MV-O165", "MV-O166", "MV-O167", "MV-O168", "MV-O169", "MV-O170", "MV-O171",
+	"MV-O172", "MV-O173", "MV-O174", "MV-O175", "MV-O176", "MV-O177",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -108,7 +122,7 @@ func (r copyRow) Path() string {
 	return r.File
 }
 
-var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N|HC5-N|RUN-C)[0-9]+$`)
+var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N|MV-O|HC5-N|RUN-C)[0-9]+$`)
 
 // parseMovesCopyRecord reads the record's tables. A data row is a line that
 // follows a `| id | file | text | status |` header; the separator line is
@@ -123,7 +137,7 @@ func parseMovesCopyRecord(path string) ([]copyRow, error) {
 }
 
 func parseMovesCopyTable(src, name string) ([]copyRow, error) {
-	return parseCopyTable(src, name, movesCopyIDPattern, "an M-C<n>, MV-N<n>, HC5-N<n> or RUN-C<n>")
+	return parseCopyTable(src, name, movesCopyIDPattern, "an M-C<n>, MV-N<n>, MV-O<n>, HC5-N<n> or RUN-C<n>")
 }
 
 // parseCopyTable reads a copy record's tables: the moves record, the run
@@ -1184,6 +1198,7 @@ var movesScanFiles = []string{
 	"internal/host/movessources.go",
 	"internal/host/movesrefusals.go",
 	"internal/console/movesrecovery.go",
+	"internal/console/apiinstancemove_offline.go",
 	"internal/console/claim_runtime.go",
 	"internal/alerting/alerting.go",
 	"internal/hostops/move_log_writer.go",
@@ -1254,6 +1269,9 @@ var movesScanFiles = []string{
 	"internal/host/movesparks.go",
 	"internal/host/movespaging.go",
 	"internal/host/movespass.go",
+	"internal/host/movesoffline.go",
+	"internal/host/movesoffline_seal.go",
+	"internal/host/movesoffline_land.go",
 	"internal/host/movesphase1.go",
 	"internal/host/movespolicy.go",
 	"internal/host/movesprobe.go",
@@ -1307,6 +1325,7 @@ var movesScanFiles = []string{
 	"internal/moves/lease.go",
 	"internal/moves/log.go",
 	"internal/moves/ltxbuild.go",
+	"internal/moves/offline.go",
 	"internal/moves/operatorcopy.go",
 	"internal/moves/parkscope.go",
 	"internal/moves/probe.go",
@@ -1397,8 +1416,11 @@ func movesScanBaseRef(t *testing.T) string {
 // Passing return (bool, string), sourceRefusal (string, error)); its error
 // results are not.
 var movesLocalSinks = map[string]map[string]int{
-	"internal/moves/readiness.go":         {"fail": 0, "reasonOr": 1},
-	"internal/host/movesreport.go":        {"fail": 0},
+	"internal/moves/readiness.go":  {"fail": 0, "reasonOr": 1},
+	"internal/host/movesreport.go": {"fail": 0},
+	// The landing's item reasons (offline move Task 5): every reason goes
+	// through one of these, never an error's text (MV-O110 on).
+	"internal/host/movesoffline_land.go":  {"landWait": 1, "landWaitErr": 1, "landFail": 1, "landFailErr": 1, "landFailAll": 0, "landWaitAll": 0},
 	"internal/console/apiinstancemove.go": {"moveTransitionSaying": 8},
 	// Every operator sentence of `carlos move` goes through moveSay, L13's
 	// say (named so because the scan resolves helpers by name, and
@@ -1438,6 +1460,9 @@ var movesReturnedSentences = map[string]map[string]bool{
 	// The box's move pages (Plan 6 Task 5, MV-N385 to MV-N390) and M-C20,
 	// the operators' sentence for a stray process (the stray page's body).
 	"internal/host/movespaging.go": {"rolledBackPage": true, "strayPage": true, "strayLine": true, "startRefusedPage": true},
+	// The offline sealer's lost-stop page, its two causes and the lease
+	// states the first names (offline move Task 4, MV-O66 to MV-O75).
+	"internal/host/movesoffline_seal.go": {"offlineLostStopPage": true, "offlineLeaseCause": true, "offlinePastSealCause": true, "offlineLeaseText": true},
 	// The console's move pass pages (Plan 5 Task 7, MV-N325 to MV-N334), and
 	// the dirty fenced target's page (moves after claim Plan 12, Task 5,
 	// MV-N450 and MV-N451).
@@ -1450,7 +1475,8 @@ var movesReturnedSentences = map[string]map[string]bool{
 // the operator, and the literals it compares are exactly the ones allowed
 // through (anything else answers one fixed sentence).
 var movesLiteralFuncs = map[string][]string{
-	"internal/console/apiinstancemove.go": {"phase1Conflict"},
+	"internal/console/apiinstancemove.go":         {"phase1Conflict"},
+	"internal/console/apiinstancemove_offline.go": {"offlineConflict"},
 }
 
 // movesLegacyFiles are files the series touched only for plumbing (a copy
@@ -1515,6 +1541,39 @@ var movesSinkAllow = map[string]map[string]string{
 	},
 }
 
+// movesDiagnosticWrites are field writes the scan leaves out of a field's
+// writes because what they write is an OS diagnostic for the operator's
+// eye, not copy. Paul's rule (2026-10-16): internal error fragments and
+// diagnostics stay out of copy review. The key is "<function>|<struct>.<field>".
+// An entry leaves out only the composite-literal writes of that field in that
+// function of that file whose value calls Error(), and says how many there are
+// (Count), so the field's other writes in the same function stay scanned, and
+// so do its other writers (the Phase 1 Reason reads in move.go among them).
+// TestMovesDiagnosticWritesAreReal holds each entry to exactly that many.
+type movesDiagnosticWrite struct {
+	Why   string
+	Count int
+}
+
+var movesDiagnosticWrites = map[string]map[string]movesDiagnosticWrite{
+	"internal/host/movesoffline.go": {
+		"retire|RetiredPath.Reason": {
+			Why:   "the parked report's reason for a path left in place ends in the OS error of the rename (leftCannot or leftNotYet plus err.Error()), a box diagnostic that `carlos move offline status` shows as MV-O58's <reason>; it is not copy",
+			Count: 2,
+		},
+	},
+	"internal/host/movesoffline_seal.go": {
+		"offlineTakeSeal|sealRefusal.Reason": {
+			Why:   "the env-pin refusal for a CARLOS_SECRETS_KEY that does not decode is moves.ReportKeyFromSecrets' own error text (err.Error()), a box diagnostic that `carlos move offline status` shows as MV-O55's <detail>; it is not copy",
+			Count: 1,
+		},
+		"offlineArchive|sealRefusal.Reason": {
+			Why:   "the files refusal for an archive Build refuses is archive.Build's own error text (err.Error()), whose sentinels are already rows MV-N77 to MV-N81 and MV-N86; a box diagnostic that `carlos move offline status` shows as MV-O55's <detail>",
+			Count: 1,
+		},
+	},
+}
+
 // movesServerText names, per file, the type that carries text the console
 // wrote (fix round 2 of Plan 6 Task 1a, ruling 1). It is made in one function
 // that reads an HTTP response body, and said through one sink; the gate
@@ -1532,7 +1591,8 @@ var movesServerText = map[string]movesServerTextSpec{
 // is taken; any other return is checked as usual. Anything else answers a fixed
 // sentence.
 var movesMappingHelpers = map[string]map[string]bool{
-	"internal/console/apiinstancemove.go": {"phase1Conflict": true},
+	"internal/console/apiinstancemove.go":         {"phase1Conflict": true},
+	"internal/console/apiinstancemove_offline.go": {"offlineConflict": true},
 }
 
 // diagnosticPrefixes are the ids the readiness code puts before a reason
@@ -2458,6 +2518,22 @@ func TestMovesServerTextRefusesForgedValues(t *testing.T) {
 		sort.Strings(want)
 		if strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Errorf("%s:\n got %q\nwant %q", c.dir, got, want)
+		}
+	}
+}
+
+// Every movesDiagnosticWrites entry leaves out exactly the writes it counts,
+// and the reason it gives is a sentence.
+func TestMovesDiagnosticWritesAreReal(t *testing.T) {
+	u := newUniverse(t, ".", movesScanFiles)
+	for f, keys := range movesDiagnosticWrites {
+		for key, w := range keys {
+			if len(w.Why) < 40 {
+				t.Errorf("%s %s: the reason is too short to be one", f, key)
+			}
+			if got := u.diagSkipped[f+"|"+key]; got != w.Count {
+				t.Errorf("%s %s leaves out %d writes, want exactly %d", f, key, got, w.Count)
+			}
 		}
 	}
 }

@@ -4,12 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // failingReader yields some bytes and then an error, like a dropped upload.
@@ -253,5 +258,164 @@ func TestS3ServerConditionalReplaceUsesReadETag(t *testing.T) {
 	do(t, h, http.MethodDelete, "/data/lock.json", "", nil)
 	if got := do(t, h, http.MethodPut, "/data/lock.json", "new", map[string]string{"If-Match": etag}); got.Code != http.StatusPreconditionFailed {
 		t.Fatal("CAS over delete marker accepted", got.Code)
+	}
+}
+
+// DeleteObject honours If-Match as S3 does: a stale ETag is a 412 and removes
+// nothing, a missing key is a 404, the current ETag deletes, and a plain
+// delete (no header) is unchanged.
+func TestS3ServerConditionalDeleteUsesReadETag(t *testing.T) {
+	m := NewVersionedBucket()
+	m.AddBucket("data")
+	h, _ := NewS3Server(m)
+	do(t, h, http.MethodPut, "/data/lock.json", "one", map[string]string{"If-None-Match": "*"})
+	stale := do(t, h, http.MethodGet, "/data/lock.json", "", nil).Header().Get("ETag")
+	do(t, h, http.MethodPut, "/data/lock.json", "two", map[string]string{"If-Match": stale})
+	current := do(t, h, http.MethodGet, "/data/lock.json", "", nil).Header().Get("ETag")
+	before := m.Snapshot()
+	if got := do(t, h, http.MethodDelete, "/data/lock.json", "", map[string]string{"If-Match": stale}); got.Code != http.StatusPreconditionFailed {
+		t.Fatal("stale conditional delete accepted", got.Code)
+	}
+	if m.Snapshot() != before {
+		t.Fatal("stale conditional delete mutated versions")
+	}
+	if got := do(t, h, http.MethodDelete, "/data/lock.json", "", map[string]string{"If-Match": current}); got.Code != http.StatusNoContent {
+		t.Fatal("current conditional delete refused", got.Code)
+	}
+	if got := do(t, h, http.MethodDelete, "/data/lock.json", "", map[string]string{"If-Match": current}); got.Code != http.StatusNotFound {
+		t.Fatal("conditional delete of a deleted key", got.Code)
+	}
+	if got := do(t, h, http.MethodDelete, "/data/never", "", map[string]string{"If-Match": current}); got.Code != http.StatusNotFound {
+		t.Fatal("conditional delete of a missing key", got.Code)
+	}
+	if got := do(t, h, http.MethodDelete, "/data/never", "", nil); got.Code != http.StatusNoContent {
+		t.Fatal("plain delete changed", got.Code)
+	}
+}
+
+// listV2 decodes one ListObjectsV2 page from the raw wire.
+func listV2(t *testing.T, h http.Handler, query string) (listBucketResult, int) {
+	t.Helper()
+	rec := do(t, h, http.MethodGet, "/data?list-type=2"+query, "", nil)
+	var res listBucketResult
+	if rec.Code == http.StatusOK {
+		if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("decode %q: %v", rec.Body.String(), err)
+		}
+	}
+	return res, rec.Code
+}
+
+// ListObjectsV2 on the wire: the current objects under a prefix in key
+// order, each with its size and quoted ETag; a key whose newest version is
+// a delete marker, an older version and a sibling prefix are not listed;
+// max-keys pages, and the continuation token resumes after the page;
+// start-after skips; a bad token and a negative max-keys are 400s; a
+// delimiter rolls keys into common prefixes, which page like keys.
+func TestS3ServerListObjectsV2(t *testing.T) {
+	m := NewVersionedBucket()
+	m.AddBucket("data")
+	h, _ := NewS3Server(m)
+	for _, k := range []string{"p/c", "p/a", "p/b/x", "p/d", "q/a", "p2/a"} {
+		m.Put("data", k, []byte("body of "+k))
+	}
+	m.Put("data", "p/a", []byte("newer"))
+	m.BareDelete("data", "p/d")
+	res, code := listV2(t, h, "&prefix=p/")
+	if code != http.StatusOK {
+		t.Fatal(code)
+	}
+	var keys []string
+	for _, o := range res.Contents {
+		keys = append(keys, o.Key)
+	}
+	if strings.Join(keys, ",") != "p/a,p/b/x,p/c" || res.IsTruncated || res.KeyCount != 3 || res.NextContinuationToken != "" {
+		t.Fatalf("listing %+v", res)
+	}
+	if o := res.Contents[0]; o.Size != int64(len("newer")) || o.ETag != `"`+md5hex([]byte("newer"))+`"` {
+		t.Fatalf("p/a listed as %+v", o)
+	}
+
+	first, _ := listV2(t, h, "&prefix=p/&max-keys=2")
+	if len(first.Contents) != 2 || !first.IsTruncated || first.NextContinuationToken == "" || first.Contents[1].Key != "p/b/x" {
+		t.Fatalf("first page %+v", first)
+	}
+	second, _ := listV2(t, h, "&prefix=p/&max-keys=2&continuation-token="+url.QueryEscape(first.NextContinuationToken))
+	if len(second.Contents) != 1 || second.Contents[0].Key != "p/c" || second.IsTruncated || second.ContinuationToken != first.NextContinuationToken {
+		t.Fatalf("second page %+v", second)
+	}
+	after, _ := listV2(t, h, "&prefix=p/&start-after=p/a")
+	if len(after.Contents) != 2 || after.Contents[0].Key != "p/b/x" {
+		t.Fatalf("start-after %+v", after)
+	}
+	if _, code := listV2(t, h, "&continuation-token=%21%21"); code != http.StatusBadRequest {
+		t.Fatal("bad token", code)
+	}
+	if _, code := listV2(t, h, "&max-keys=-1"); code != http.StatusBadRequest {
+		t.Fatal("negative max-keys", code)
+	}
+	// A delimiter rolls p/b/x into the common prefix p/b/, which counts
+	// against max-keys and can end a page.
+	m.Put("data", "p/b/y", []byte("y"))
+	d1, _ := listV2(t, h, "&prefix=p/&delimiter=/&max-keys=2")
+	if len(d1.Contents) != 1 || d1.Contents[0].Key != "p/a" || len(d1.CommonPrefixes) != 1 || d1.CommonPrefixes[0].Prefix != "p/b/" ||
+		d1.KeyCount != 2 || !d1.IsTruncated || d1.Delimiter != "/" {
+		t.Fatalf("delimited first page %+v", d1)
+	}
+	d2, _ := listV2(t, h, "&prefix=p/&delimiter=/&max-keys=2&continuation-token="+url.QueryEscape(d1.NextContinuationToken))
+	if len(d2.Contents) != 1 || d2.Contents[0].Key != "p/c" || len(d2.CommonPrefixes) != 0 || d2.IsTruncated {
+		t.Fatalf("delimited second page %+v", d2)
+	}
+	top, _ := listV2(t, h, "&delimiter=/")
+	var tops []string
+	for _, p := range top.CommonPrefixes {
+		tops = append(tops, p.Prefix)
+	}
+	if len(top.Contents) != 0 || strings.Join(tops, ",") != "p/,p2/,q/" {
+		t.Fatalf("top level %+v", top)
+	}
+}
+
+// The SDK's own paginator, through lease.NewS3Mirror, reads every page:
+// 2,500 keys at the default 1,000 a page, and again at a PageSize of 7.
+func TestS3ServerListObjectsV2PaginatesTheSDK(t *testing.T) {
+	m := NewVersionedBucket()
+	m.AddBucket("data")
+	h, _ := NewS3Server(m)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_CONFIG_FILE", t.TempDir()+"/absent")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", t.TempDir()+"/absent")
+	t.Setenv("CARLOS_S3_ENDPOINT", srv.URL)
+	want := map[string]bool{}
+	for i := range 2500 {
+		k := fmt.Sprintf("big/%05d", i)
+		m.Put("data", k, []byte(k))
+		want[k] = true
+	}
+	m.Put("data", "bigger/x", []byte("x")) // a sibling prefix, never listed
+	ctx := context.Background()
+	mirror, err := lease.NewS3Mirror(ctx, "eu-west-1", "eu-west-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, page := range []int{1000, 7} {
+		m.PageSize = page
+		got, err := mirror.List(ctx, "data", "big/")
+		if err != nil {
+			t.Fatalf("page size %d: %v", page, err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("page size %d: listed %d keys, want %d", page, len(got), len(want))
+		}
+		for k, o := range got {
+			if !want[k] || o.Size != int64(len(k)) || o.ETag != md5hex([]byte(k)) {
+				t.Fatalf("page size %d: %s listed as %+v", page, k, o)
+			}
+		}
 	}
 }

@@ -1094,3 +1094,719 @@ func TestMoveStatusSaysWhyTheCutDidNotStart(t *testing.T) {
 	}
 	wantLines(t, out, mc12)
 }
+
+// ---- carlos move offline ----
+
+// tOffMovePth is the move door of the offline tests' instance, oHost of the
+// app shop.
+const tOffMovePth = "/api/cli/apps/bab/shop/instances/" + oHost + "/move"
+
+const tOfflinePth = tOffMovePth + "/offline"
+
+// offPost is one scripted answer of a mutating door; the last one repeats.
+type offPost struct {
+	code int
+	body any
+}
+
+// fakeOfflineConsole answers the offline doors in T6's shapes. Each GET of the
+// status door returns the next scripted view (the last repeats); each POST
+// returns the next scripted answer of its door. Anything outside the offline
+// doors is a 404, so a verb that read the Phase 1 door would fail.
+type fakeOfflineConsole struct {
+	mu    sync.Mutex
+	gets  []frame
+	i     int
+	posts map[string][]offPost // keyed by the door's tail: "", "/seal", ...
+	n     map[string]int
+	log   []string // method path body
+}
+
+func (c *fakeOfflineConsole) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	write := func(code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	body, _ := io.ReadAll(r.Body)
+	c.log = append(c.log, r.Method+" "+strings.TrimPrefix(r.URL.Path, tOffMovePth)+" "+strings.TrimSpace(string(body)))
+	if !strings.HasPrefix(r.URL.Path, tOfflinePth) {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == tOfflinePth {
+		n := c.i
+		if n >= len(c.gets) {
+			n = len(c.gets) - 1
+		}
+		c.i++
+		write(http.StatusOK, c.gets[n])
+		return
+	}
+	tail := strings.TrimPrefix(r.URL.Path, tOfflinePth)
+	list := c.posts[tail]
+	if r.Method != http.MethodPost || len(list) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	if c.n == nil {
+		c.n = map[string]int{}
+	}
+	k := c.n[tail]
+	if k >= len(list) {
+		k = len(list) - 1
+	}
+	c.n[tail]++
+	write(list[k].code, list[k].body)
+}
+
+func (c *fakeOfflineConsole) requests() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.log...)
+}
+
+// posted counts the POSTs a door got.
+func (c *fakeOfflineConsole) posted(tail string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n[tail]
+}
+
+func runOfflineAgainst(t *testing.T, c *fakeOfflineConsole, args ...string) (int, string) {
+	t.Helper()
+	ts := httptest.NewServer(c)
+	t.Cleanup(ts.Close)
+	var out bytes.Buffer
+	deps := moveDeps{
+		session: func(string) (*apiSession, error) {
+			return &apiSession{c: newConsoleClient(ts.URL, "cli-token"), console: ts.URL, address: "op@keymail.dev"}, nil
+		},
+		euid:  func() int { return 1000 },
+		poll:  time.Millisecond,
+		stdin: strings.NewReader(""),
+	}
+	args = append([]string{"offline"}, args...)
+	args = append(args, "--host", oHost, "--account", "bab", "--app", "shop")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	code := moveMain(ctx, args, &out, deps)
+	return code, out.String()
+}
+
+// offView is the offline status view of a move in state, as T6 builds it.
+func offView(state string, extra frame) frame {
+	f := frame{"host": oHost, "state": state, "id": tMoveID, "from": "ie", "to": "uk",
+		"sealer": "ie-box", "boxes": []string{"ie-box"}}
+	for k, v := range extra {
+		f[k] = v
+	}
+	return f
+}
+
+func offDone(outcome string, offlineS float64) frame {
+	return frame{"host": oHost, "state": "none",
+		"last": frame{"id": tMoveID, "outcome": outcome, "at": "2026-10-20T10:00:00Z", "offline_s": offlineS}}
+}
+
+func offReport(box, role, phase string, fresh bool) frame {
+	return frame{"box": box, "role": role, "phase": phase, "fresh": fresh}
+}
+
+const (
+	oHost = "acme.shop.example.com"
+
+	oStarting = "Moving acme.shop.example.com from ie to uk."
+	oOffline  = "acme.shop.example.com is offline from now until the move opens or is aborted."
+	oStopped  = "Every box in ie has stopped acme.shop.example.com. Run carlos move offline seal --host acme.shop.example.com to copy it."
+	oCopying  = "Copying acme.shop.example.com to uk."
+	oCopied   = "Copied and checked. Run carlos move offline flip --host acme.shop.example.com to start it in uk."
+	oFlipped  = "Stopped in ie. Starting in uk."
+	oLanded   = "uk holds everything acme.shop.example.com needs. Nothing is served yet. Run carlos move offline open --host acme.shop.example.com to serve it from uk."
+	oServed   = "acme.shop.example.com is served from uk. Run carlos move offline finish --host acme.shop.example.com once ie has cleaned up."
+	oBack     = "Moving acme.shop.example.com back to ie."
+	oPutBack  = "Every box has put acme.shop.example.com back in ie. Run carlos move offline finish --host acme.shop.example.com to end the move."
+	oWaitBox  = "Waiting for ie-box in ie to confirm it has stopped acme.shop.example.com. acme.shop.example.com is offline."
+)
+
+func TestParseMoveArgsOffline(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		ok   bool
+		sub  string
+	}{
+		{[]string{"offline", "start", "--host", oHost, "--to", "uk"}, true, "start"},
+		{[]string{"offline", "seal", "--host", oHost}, true, "seal"},
+		{[]string{"offline", "flip", "--host", oHost}, true, "flip"},
+		{[]string{"offline", "open", "--host", oHost}, true, "open"},
+		{[]string{"offline", "finish", "--host", oHost}, true, "finish"},
+		{[]string{"offline", "abort", "--host", oHost}, true, "abort"},
+		{[]string{"offline", "status", "--host", oHost, "--app", "x", "--account", "y"}, true, "status"},
+		{[]string{"offline", "start", "--host", oHost}, false, ""},
+		{[]string{"offline", "start", "--to", "uk"}, false, ""},
+		{[]string{"offline", "seal", "--host", oHost, "--to", "uk"}, false, ""},
+		{[]string{"offline", "seal", "--host", oHost, "--no-wait"}, false, ""},
+		{[]string{"offline", "seal", "--host", oHost, "extra"}, false, ""},
+		{[]string{"offline"}, false, ""},
+		{[]string{"offline", "cut", "--host", oHost}, false, ""},
+		{[]string{"offline", "--host", oHost}, false, ""},
+	} {
+		got, err := parseMoveArgs(c.args, io.Discard)
+		if (err == nil) != c.ok || (c.ok && (got.verb != "offline" || got.offline != c.sub)) {
+			t.Errorf("parseMoveArgs(%q) = %+v, %v; want ok %v offline %q", c.args, got, err, c.ok, c.sub)
+		}
+	}
+	var out bytes.Buffer
+	if _, err := parseMoveArgs([]string{"offline", "cut", "--host", oHost}, &out); err == nil {
+		t.Fatal("an unknown offline verb parsed")
+	}
+	wantLines(t, out.String(), "carlos move offline needs start, seal, flip, open, finish, abort or status.")
+	out.Reset()
+	_, _ = parseMoveArgs([]string{"offline", "start", "--host", oHost}, &out)
+	wantLines(t, out.String(), "carlos move needs --to <region>.")
+	// The Phase 1 verbs are untouched.
+	if got, err := parseMoveArgs([]string{"abort", "--host", oHost}, io.Discard); err != nil || got.verb != "abort" || got.offline != "" {
+		t.Errorf("carlos move abort = %+v, %v", got, err)
+	}
+}
+
+func TestMoveOfflineStart(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"": {{202, offView("offline-stopping", frame{"waiting": oWaitBox})}}},
+		gets: []frame{
+			offView("offline-stopping", frame{"waiting": oWaitBox}),
+			offView("offline-stopping", frame{"waiting": oWaitBox}),
+			offView("offline-stopping", frame{"next": "seal"}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "start", "--to", "uk")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	want := oStarting + "\n" + oOffline + "\n" + oWaitBox + "\n" + oStopped + "\n"
+	if out != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", out, want)
+	}
+	reqs := c.requests()
+	if reqs[0] != `POST  {"region":"uk"}` && reqs[0] != `POST /offline {"region":"uk"}` {
+		t.Fatalf("first request %q", reqs[0])
+	}
+	for _, r := range reqs {
+		if !strings.Contains(r, "/offline") {
+			t.Errorf("a request left the offline doors: %q", r)
+		}
+	}
+}
+
+func TestMoveOfflineRefusals(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		code int
+		body any
+		exit int
+		say  string
+	}{
+		{"claim console", 409, frame{"error": "offline moves are not available while host claims or Phase 1 moves are on"}, 5, "offline moves are not available while host claims or Phase 1 moves are on"},
+		{"not found", 404, "404 page not found", 5, "Not found. Check --account and --app, and that you are a member of the instance's account."},
+		{"console error", 502, frame{"error": "could not write the move. try again"}, 1, "could not write the move. try again"},
+		{"no reason", 500, frame{}, 1, "The console answered 500 and gave no reason."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeOfflineConsole{posts: map[string][]offPost{"": {{c.code, c.body}}, "/seal": {{c.code, c.body}}}, gets: []frame{offView("offline-stopping", nil)}}
+			for _, args := range [][]string{{"start", "--to", "uk"}, {"seal"}} {
+				code, out := runOfflineAgainst(t, f, args...)
+				if code != c.exit || out != c.say+"\n" {
+					t.Errorf("%v: exit %d, output %q; want %d, %q", args, code, out, c.exit, c.say)
+				}
+			}
+			for _, r := range f.requests() {
+				if strings.HasPrefix(r, "GET") {
+					t.Errorf("a refused verb polled: %q", r)
+				}
+			}
+		})
+	}
+}
+
+func TestMoveOfflineSeal(t *testing.T) {
+	proc := "ie-box still runs a process for acme.shop.example.com. wait for it to stop, then flip"
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/seal": {{202, offView("offline-sealing", nil)}}},
+		gets: []frame{
+			offView("offline-sealing", nil),
+			offView("offline-sealing", nil),
+			offView("offline-sealed", frame{"waiting": proc}),
+			offView("offline-sealed", frame{"waiting": proc}),
+			offView("offline-sealed", frame{"next": "flip"}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "seal")
+	if want := oCopying + "\n" + proc + "\n" + oCopied + "\n"; code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, out, want)
+	}
+	if got := c.requests()[0]; !strings.HasPrefix(got, "POST /offline/seal") {
+		t.Errorf("first request %q", got)
+	}
+}
+
+func TestMoveOfflineSealFails(t *testing.T) {
+	item := func(status, detail string) frame {
+		return frame{"id": "files", "owner": "seal", "status": status, "detail": detail}
+	}
+	for _, c := range []struct {
+		name  string
+		extra frame
+		say   string
+	}{
+		{"item", frame{"items": []frame{item("ok", ""), item("failed", "a file over 256 MiB")}}, "The move could not finish a step: a file over 256 MiB. Run carlos move offline status --host acme.shop.example.com for each item."},
+		{"item without detail", frame{"items": []frame{item("failed", "")}}, "The move could not finish a step: files. Run carlos move offline status --host acme.shop.example.com for each item."},
+		{"failed flag and report", frame{"failed": true, "reports": []frame{{"box": "ie-box", "role": "sealer", "phase": "failed", "fresh": true,
+			"items": frame{"db": frame{"ok": true, "reason": ""}, "files": frame{"ok": false, "reason": "special file in the archive"}}}}},
+			"The move could not finish a step: special file in the archive. Run carlos move offline status --host acme.shop.example.com for each item."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeOfflineConsole{
+				posts: map[string][]offPost{"/seal": {{202, offView("offline-sealing", nil)}}},
+				gets:  []frame{offView("offline-sealing", c.extra)},
+			}
+			code, out := runOfflineAgainst(t, f, "seal")
+			if want := oCopying + "\n" + c.say + "\n"; code != 4 || out != want {
+				t.Fatalf("exit %d, output:\n%s\nwant 4:\n%s", code, out, want)
+			}
+		})
+	}
+}
+
+func TestMoveOfflineFlip(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/flip": {{202, offView("offline-landing", nil)}}},
+		gets: []frame{
+			offView("offline-landing", nil),
+			offView("offline-landed", frame{"waiting": "this move is offline-landed. run carlos move offline status --host acme.shop.example.com to see what it waits for"}),
+			offView("offline-landed", frame{"next": "open"}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "flip")
+	want := oFlipped + "\nthis move is offline-landed. run carlos move offline status --host acme.shop.example.com to see what it waits for\n" + oLanded + "\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, out, want)
+	}
+}
+
+func TestMoveOfflineFlipFails(t *testing.T) {
+	failedItem := frame{"id": "db", "owner": "landing", "status": "failed", "detail": "the listing differs"}
+	for _, c := range []struct {
+		name  string
+		extra frame
+		say   string
+	}{
+		{"item", frame{"items": []frame{failedItem}}, "uk could not take acme.shop.example.com: the listing differs. Run carlos move offline abort --host acme.shop.example.com to move it back."},
+		{"failed flag, check in the report", frame{"failed": true, "reports": []frame{{"box": "uk-box", "role": "target", "phase": "failed", "fresh": true,
+			"items": frame{"env-pin": frame{"ok": false, "reason": "the app settings differ"}}}}},
+			"uk could not take acme.shop.example.com: the app settings differ. Run carlos move offline abort --host acme.shop.example.com to move it back."},
+		{"failed flag only", frame{"failed": true}, "uk could not take acme.shop.example.com: failed. Run carlos move offline abort --host acme.shop.example.com to move it back."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeOfflineConsole{
+				posts: map[string][]offPost{"/flip": {{202, offView("offline-landing", nil)}}},
+				gets:  []frame{offView("offline-landing", nil), offView("offline-landing", c.extra)},
+			}
+			code, out := runOfflineAgainst(t, f, "flip")
+			if want := oFlipped + "\n" + c.say + "\n"; code != 4 || out != want {
+				t.Fatalf("exit %d, output:\n%s\nwant 4:\n%s", code, out, want)
+			}
+			if f.posted("/flip") != 1 {
+				t.Error("flip posted more than once")
+			}
+		})
+	}
+}
+
+func TestMoveOfflineOpen(t *testing.T) {
+	src := func(phase string) frame { return offReport("ie-box", "source", phase, true) }
+	tgt := func(phase string) frame { return offReport("uk-box", "target", phase, true) }
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/open": {{202, offView("offline-open", nil)}}},
+		gets: []frame{
+			offView("offline-open", frame{"reports": []frame{src("stopped"), tgt("landed")}}),
+			offView("offline-open", frame{"reports": []frame{src("stopped"), tgt("landed")}}),
+			offView("offline-open", frame{"reports": []frame{src("stopped"), tgt("opened")}}),
+			offView("offline-open", frame{"next": "finish", "reports": []frame{src("parked"), tgt("opened")}}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "open")
+	// The served line waits for the target's opened report.
+	want := "Waiting for ie-box to clean up acme.shop.example.com.\n" + oServed + "\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, out, want)
+	}
+	// Or for finish to be next, when the target's report is not in the view.
+	c = &fakeOfflineConsole{
+		posts: map[string][]offPost{"/open": {{202, offView("offline-open", nil)}}},
+		gets:  []frame{offView("offline-open", frame{"next": "finish"})},
+	}
+	if code, out := runOfflineAgainst(t, c, "open"); code != 0 || out != "Waiting for ie-box to clean up acme.shop.example.com.\n"+oServed+"\n" {
+		t.Fatalf("exit %d, output:\n%s", code, out)
+	}
+}
+
+// finish posts twice for a move that was open: the first starts the clean-up
+// and answers offline-finishing; once the boxes are gone and the tombstone is
+// lifted, the status shows finish again and the second post ends the move.
+func TestMoveOfflineFinishPostsTwice(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/finish": {
+			{202, offView("offline-finishing", frame{"reports": []frame{offReport("ie-box", "source", "parked", true)}})},
+			{202, offDone("done", 1800)},
+		}},
+		gets: []frame{
+			offView("offline-open", frame{"next": "finish"}),
+			offView("offline-finishing", frame{"reports": []frame{offReport("ie-box", "source", "parked", true)}}),
+			offView("offline-finishing", frame{"reports": []frame{offReport("ie-box", "source", "gone", true), offReport("ie-box", "sealer", "sealed", true)}}),
+			offView("offline-finishing", frame{"next": "finish", "reports": []frame{offReport("ie-box", "source", "gone", true), offReport("ie-box", "sealer", "lifted", true)}}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "finish")
+	want := "Waiting for ie-box to clean up acme.shop.example.com.\nMoved. acme.shop.example.com is served from uk. It was offline for 1800 seconds.\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, out, want)
+	}
+	if n := c.posted("/finish"); n != 2 {
+		t.Fatalf("finish posted %d times, want 2:\n%v", n, c.requests())
+	}
+}
+
+// A finish before the boxes have parked does not ask the door early.
+func TestMoveOfflineFinishWaitsBeforeThePost(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/finish": {{202, offDone("done", 12)}}},
+		gets: []frame{
+			offView("offline-open", frame{"reports": []frame{offReport("ie-box", "source", "stopped", true)}}),
+			offView("offline-open", frame{"next": "finish"}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "finish")
+	if code != 0 || !strings.HasSuffix(out, "It was offline for 12 seconds.\n") || !strings.HasPrefix(out, "Waiting for ie-box to clean up acme.shop.example.com.\n") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	reqs := c.requests()
+	post := -1
+	for i, r := range reqs {
+		if strings.HasPrefix(r, "POST") {
+			post = i
+		}
+	}
+	if post < 2 {
+		t.Fatalf("the door was posted before the status showed finish:\n%v", reqs)
+	}
+}
+
+func TestMoveOfflineFinishAfterAbort(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/finish": {{202, offDone("aborted", 0)}}},
+		gets:  []frame{offView("offline-reverting", frame{"next": "finish"})},
+	}
+	code, out := runOfflineAgainst(t, c, "finish")
+	if want := "acme.shop.example.com is back in ie and serving. Nothing was lost.\n"; code != 3 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 3:\n%s", code, out, want)
+	}
+	if c.posted("/finish") != 1 {
+		t.Error("finish after an abort posted more than once")
+	}
+}
+
+func TestMoveOfflineFinishRefusedAndOutcomeNotRecorded(t *testing.T) {
+	// Nothing in flight: the door's own sentence, exit 5.
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/finish": {{409, frame{"error": "acme.shop.example.com has no offline move in flight"}}}},
+		gets:  []frame{{"host": oHost, "state": "none"}},
+	}
+	if code, out := runOfflineAgainst(t, c, "finish"); code != 5 || out != "acme.shop.example.com has no offline move in flight\n" {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	// An outcome that is another move's is not this move's.
+	c = &fakeOfflineConsole{
+		posts: map[string][]offPost{"/finish": {{202, frame{"host": oHost, "state": "none", "last": frame{"id": "mv_other", "outcome": "done"}}}}},
+		gets:  []frame{offView("offline-reverting", frame{"next": "finish"})},
+	}
+	if code, out := runOfflineAgainst(t, c, "finish"); code != 4 || out != "This move's outcome is not recorded.\n" {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+func TestMoveOfflineAbort(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/abort": {{202, offView("offline-reverting", nil)}}},
+		gets: []frame{
+			offView("offline-reverting", frame{"reports": []frame{offReport("ie-box", "source", "stopped", true)}}),
+			offView("offline-reverting", frame{"next": "finish", "reports": []frame{offReport("ie-box", "source", "reverted", true)}}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "abort")
+	want := oBack + "\nWaiting for ie-box to clean up acme.shop.example.com.\n" + oPutBack + "\n"
+	if code != 3 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 3:\n%s", code, out, want)
+	}
+	if c.posted("/finish") != 0 {
+		t.Error("abort ran finish by itself")
+	}
+	// Once open, the door refuses and the CLI says so as sent.
+	c = &fakeOfflineConsole{posts: map[string][]offPost{"/abort": {{409, frame{"error": "acme.shop.example.com is already served from uk. move it back with a new move"}}}}}
+	if code, out := runOfflineAgainst(t, c, "abort"); code != 5 || out != "acme.shop.example.com is already served from uk. move it back with a new move\n" {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+// A verb whose step is overtaken (another terminal aborted) says where the
+// move stands and leaves the decision to the operator.
+func TestMoveOfflineOvertaken(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/seal": {{202, offView("offline-sealing", nil)}}},
+		gets:  []frame{offView("offline-reverting", nil)},
+	}
+	code, out := runOfflineAgainst(t, c, "seal")
+	if want := oCopying + "\n" + oStarting + "\n" + oBack + "\nWaiting for ie-box to clean up acme.shop.example.com.\n"; code != 4 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 4:\n%s", code, out, want)
+	}
+}
+
+func TestMoveOfflineStatus(t *testing.T) {
+	c := &fakeOfflineConsole{gets: []frame{offView("offline-sealed", frame{
+		"next": "flip",
+		"items": []frame{
+			{"id": "db", "owner": "landing", "status": "waiting"},
+			{"id": "files", "owner": "seal", "status": "ok", "detail": "12 files"},
+		},
+		"reports": []frame{offReport("ie-box", "source", "stopped", true), offReport("ie-box", "sealer", "sealed", false)},
+	})}}
+	code, out := runOfflineAgainst(t, c, "status")
+	want := oStarting + "\n" + oCopied + "\n" +
+		"Item db is waiting.\nItem files is ok: 12 files.\n" +
+		"ie-box is stopped as the source.\nie-box is sealed as the sealer. Its report is not current.\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, out, want)
+	}
+	if reqs := c.requests(); len(reqs) != 1 || !strings.HasPrefix(reqs[0], "GET /offline") {
+		t.Fatalf("status sent %v", reqs)
+	}
+
+	// A failed item is the operator's: exit 4.
+	c = &fakeOfflineConsole{gets: []frame{offView("offline-landing", frame{"items": []frame{{"id": "db", "owner": "landing", "status": "failed", "detail": "digest differs"}}})}}
+	code, out = runOfflineAgainst(t, c, "status")
+	wantF := oStarting + "\nuk could not take acme.shop.example.com: digest differs. Run carlos move offline abort --host acme.shop.example.com to move it back.\nItem db is failed: digest differs.\n"
+	if code != 4 || out != wantF {
+		t.Fatalf("exit %d, output:\n%s\nwant 4:\n%s", code, out, wantF)
+	}
+
+	// Waiting states say the console's sentence.
+	c = &fakeOfflineConsole{gets: []frame{offView("offline-stopping", frame{"waiting": oWaitBox})}}
+	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != oStarting+"\n"+oWaitBox+"\n" {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+
+	// Nothing in flight.
+	c = &fakeOfflineConsole{gets: []frame{{"host": oHost, "state": "none"}}}
+	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != "No move is in flight for acme.shop.example.com.\n" {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	c = &fakeOfflineConsole{gets: []frame{offDone("done", 5)}}
+	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != "Move "+tMoveID+" of acme.shop.example.com is done.\n" {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+func TestMoveOfflineWaitingAfterOpenAndAbort(t *testing.T) {
+	// Status of an open move names the boxes still cleaning up.
+	c := &fakeOfflineConsole{gets: []frame{offView("offline-finishing", frame{
+		"reports": []frame{offReport("ie-box", "source", "gone", true), offReport("ie-box", "sealer", "sealed", true)}})}}
+	code, out := runOfflineAgainst(t, c, "status")
+	want := oStarting + "\n" + oServed + "\nWaiting for ie-box to clean up acme.shop.example.com.\n" +
+		"ie-box is gone as the source.\nie-box is sealed as the sealer.\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, out, want)
+	}
+}
+
+func TestMoveOfflineNeedsNoPhase1AndRefusesRoot(t *testing.T) {
+	// The Phase 1 door is never read: the fake 404s everything outside
+	// /move/offline, and the verb still works (the other tests). Root is
+	// refused as for every carlos move.
+	c := &fakeOfflineConsole{gets: []frame{{"host": oHost, "state": "none"}}}
+	ts := httptest.NewServer(c)
+	defer ts.Close()
+	var out bytes.Buffer
+	deps := moveDeps{session: func(string) (*apiSession, error) { t.Error("signed in as root"); return nil, nil }, euid: func() int { return 0 }, poll: time.Millisecond}
+	if code := moveMain(context.Background(), []string{"offline", "status", "--host", oHost, "--app", "shop"}, &out, deps); code != 5 {
+		t.Fatalf("exit %d:\n%s", code, out.String())
+	}
+	wantLines(t, out.String(), "Run carlos move as yourself, not as root. It uses your own credentials.")
+	if len(c.requests()) != 0 {
+		t.Error("a root run reached the console")
+	}
+}
+
+func TestMoveOfflineRidesOutARateLimit(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/seal": {{429, frame{"error": "too many instance requests. wait a minute and try again"}}, {202, offView("offline-sealing", nil)}}},
+		gets:  []frame{offView("offline-sealed", frame{"next": "flip"})},
+	}
+	code, out := runOfflineAgainst(t, c, "seal")
+	if want := "The console is limiting requests. Checking every 10 seconds.\n" + oCopying + "\n" + oCopied + "\n"; code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, out, want)
+	}
+	if c.posted("/seal") != 2 {
+		t.Errorf("seal posted %d times, want 2", c.posted("/seal"))
+	}
+}
+
+// The page's paragraph is the copy record's rows MV-O32 and MV-O33, word for
+// word, and its examples parse as the seven offline verbs.
+func TestMoveDocsOfflineParagraph(t *testing.T) {
+	raw, err := os.ReadFile("docs/site/cli.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(raw)
+	rec, err := os.ReadFile("docs/superpowers/plans/2026-10-06-moves-phase1-copy.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"MV-O32", "MV-O33"} {
+		text := ""
+		for _, line := range strings.Split(string(rec), "\n") {
+			if cells := strings.Split(line, "|"); len(cells) >= 5 && strings.TrimSpace(cells[1]) == id {
+				text = strings.TrimSpace(cells[3])
+			}
+		}
+		if text == "" {
+			t.Fatalf("the copy record has no row %s", id)
+		}
+		if !strings.Contains(page, "\n"+text+"\n") {
+			t.Errorf("the page does not carry %s word for word: %q", id, text)
+		}
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(page, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[0] != "carlos" || fields[1] != "move" || fields[2] != "offline" {
+			continue
+		}
+		args := fields[2:]
+		for i, a := range args {
+			if strings.HasPrefix(a, "<") {
+				args[i] = "x"
+			}
+		}
+		got, err := parseMoveArgs(args, io.Discard)
+		if err != nil {
+			t.Errorf("the page's example %q does not parse: %v", line, err)
+			continue
+		}
+		seen[got.offline] = true
+	}
+	for _, v := range offlineVerbs {
+		if !seen[v] {
+			t.Errorf("the page has no example of carlos move offline %s", v)
+		}
+	}
+}
+
+// status of a failed move: exit 4 on the flag alone, a failed seal is not
+// headlined as progress, and the role the view marks decides MV-O6 or MV-O9.
+func TestMoveOfflineStatusFailed(t *testing.T) {
+	sealerFailed := frame{"box": "ie-box", "role": "sealer", "phase": "failed", "fresh": true,
+		"items": frame{"files": frame{"ok": false, "reason": "special file in the archive"}}}
+	targetFailed := frame{"box": "uk-box", "role": "target", "phase": "failed", "fresh": true}
+	for _, c := range []struct {
+		name  string
+		state string
+		extra frame
+		say   string
+	}{
+		{"failed seal, flag only", "offline-sealing", frame{"failed": true},
+			"The move could not finish a step: failed. Run carlos move offline status --host acme.shop.example.com for each item."},
+		{"failed seal, sealer report", "offline-sealing", frame{"failed": true, "reports": []frame{sealerFailed}},
+			"The move could not finish a step: special file in the archive. Run carlos move offline status --host acme.shop.example.com for each item."},
+		{"failed landing, target report", "offline-landed", frame{"failed": true, "reports": []frame{targetFailed}},
+			"uk could not take acme.shop.example.com: failed. Run carlos move offline abort --host acme.shop.example.com to move it back."},
+		{"failed target before the flip", "offline-stopping", frame{"failed": true, "reports": []frame{targetFailed}},
+			"uk could not take acme.shop.example.com: failed. Run carlos move offline abort --host acme.shop.example.com to move it back."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeOfflineConsole{gets: []frame{offView(c.state, c.extra)}}
+			code, out := runOfflineAgainst(t, f, "status")
+			if code != 4 {
+				t.Errorf("exit %d, want 4:\n%s", code, out)
+			}
+			if !strings.HasPrefix(out, oStarting+"\n"+c.say+"\n") {
+				t.Errorf("output:\n%s\nwant the failure line after the headline: %s", out, c.say)
+			}
+			wantNoLine(t, out, "Copying")
+		})
+	}
+}
+
+func TestMoveOfflineStatusShowsPathsLeft(t *testing.T) {
+	c := &fakeOfflineConsole{gets: []frame{offView("offline-finishing", frame{
+		"next": "finish",
+		"left": []frame{{"box": "ie-box", "path": "/opt/carlos/live/acme.shop.example.com", "reason": "a root-owned directory"}},
+	})}}
+	code, out := runOfflineAgainst(t, c, "status")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	wantLines(t, out, "ie-box left /opt/carlos/live/acme.shop.example.com in place: a root-owned directory.")
+}
+
+// A failed report seen after the open is not silent: status says it and exits
+// 4, and open stops polling with the same line.
+func TestMoveOfflineFailedReportAfterTheOpen(t *testing.T) {
+	failedRep := func(box, role, check string) frame {
+		f := offReport(box, role, "failed", true)
+		f["items"] = frame{check: frame{"ok": false, "reason": "the " + check + " check failed"}}
+		return f
+	}
+	for _, c := range []struct {
+		name  string
+		state string
+		rep   frame
+		say   string
+	}{
+		// Abort refuses once open, so a target failure there says MV-O9.
+		{"target, open", "offline-open", failedRep("uk-box", "target", "config"),
+			"The move could not finish a step: the config check failed. Run carlos move offline status --host acme.shop.example.com for each item."},
+		{"sealer, finishing", "offline-finishing", failedRep("ie-box", "sealer", "lease"),
+			"The move could not finish a step: the lease check failed. Run carlos move offline status --host acme.shop.example.com for each item."},
+		{"source, open", "offline-open", failedRep("ie-box", "source", "warm-cache"),
+			"ie-box could not clean up acme.shop.example.com: the warm-cache check failed. Run carlos move offline status --host acme.shop.example.com for each item."},
+		{"source, reverting", "offline-reverting", failedRep("ie-box", "source", "warm-cache"),
+			"ie-box could not clean up acme.shop.example.com: the warm-cache check failed. Run carlos move offline status --host acme.shop.example.com for each item."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeOfflineConsole{gets: []frame{offView(c.state, frame{"reports": []frame{c.rep}})}}
+			code, out := runOfflineAgainst(t, f, "status")
+			if code != 4 || !strings.HasPrefix(out, oStarting+"\n"+c.say+"\n") {
+				t.Errorf("status exit %d, output:\n%s\nwant 4 and %q after the headline", code, out, c.say)
+			}
+			if c.state == "offline-open" {
+				f := &fakeOfflineConsole{
+					posts: map[string][]offPost{"/open": {{202, offView("offline-open", nil)}}},
+					gets:  []frame{offView(c.state, frame{"reports": []frame{c.rep}})},
+				}
+				code, out := runOfflineAgainst(t, f, "open")
+				if code != 4 || !strings.HasSuffix(out, c.say+"\n") {
+					t.Errorf("open exit %d, output:\n%s\nwant 4 ending in %q", code, out, c.say)
+				}
+			}
+		})
+	}
+	// A target or sealer that failed before an abort is being put back: a
+	// reverting move shows only a failed source box.
+	stale := offReport("uk-box", "target", "failed", true)
+	f := &fakeOfflineConsole{gets: []frame{offView("offline-reverting", frame{"next": "finish", "reports": []frame{stale}})}}
+	if code, out := runOfflineAgainst(t, f, "status"); code != 0 || strings.Contains(out, "could not") {
+		t.Errorf("a reverting move with an old failed target: exit %d:\n%s", code, out)
+	}
+}

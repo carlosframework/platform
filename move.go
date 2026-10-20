@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostresolve"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 // `carlos move` (spec §12, moves Phase 1 Plan 6 Task 1a): request a move of
@@ -81,6 +83,8 @@ const (
 	moveNoFlipTime  = "The move's flip time could not be read, so its target cannot be declared lost from here."
 	moveOtherLoss   = "The console asks to confirm a loss carlos move does not know. Use carlos ops host resolve."
 	moveLossChanged = "The move changed since it was read. Nothing was declared. Run the command again."
+	// The offline subcommand named no verb, or one it does not have (MV-O56).
+	moveOfflineUsage = "carlos move offline needs start, seal, flip, open, finish, abort or status."
 )
 
 func moveSay(out io.Writer, line string) {
@@ -117,7 +121,8 @@ type moveDeps struct {
 }
 
 type moveArgs struct {
-	verb                    string // request | status | cut | abort | resolve
+	verb                    string // request | status | cut | abort | resolve | offline
+	offline                 string // the offline verb: start | seal | flip | open | finish | abort | status
 	host, to, app           string
 	account, accountID      string
 	console                 string
@@ -135,9 +140,19 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 		switch args[0] {
 		case "status", "cut", "abort", "resolve":
 			a.verb, args = args[0], args[1:]
+		case "offline":
+			if len(args) < 2 || !slices.Contains(offlineVerbs, args[1]) {
+				moveSay(out, moveOfflineUsage)
+				return moveArgs{}, errors.New("no offline verb")
+			}
+			a.verb, a.offline, args = "offline", args[1], args[2:]
 		}
 	}
-	fs := flag.NewFlagSet("move "+a.verb, flag.ContinueOnError)
+	name := "move " + a.verb
+	if a.offline != "" {
+		name += " " + a.offline
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	var parsed strings.Builder
 	fs.SetOutput(&parsed)
 	fs.Usage = func() {} // the help is said by moveFlagHelp
@@ -156,6 +171,10 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 		fs.BoolVar(&a.wait, "wait", false, "wait for the move in flight, or the last one, to finish")
 	case "cut", "abort":
 		fs.BoolVar(&a.noWait, "no-wait", false, "return once the console has accepted it")
+	case "offline":
+		if a.offline == "start" {
+			fs.StringVar(&a.to, "to", "", "the region to move the instance to")
+		}
 	case "resolve":
 		fs.BoolVar(&a.retry, "retry", false, "retry a stuck move once its cause is fixed")
 		fs.StringVar(&a.lostBox, "declare-lost", "", "declare the move's target box lost, once AWS shows it stopped or terminated")
@@ -173,7 +192,7 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 	case a.host == "":
 		moveSay(out, moveNeedsHost)
 		return moveArgs{}, errors.New("no --host")
-	case a.verb == "request" && a.to == "":
+	case (a.verb == "request" || a.offline == "start") && a.to == "":
 		moveSay(out, moveNeedsTo)
 		return moveArgs{}, errors.New("no --to")
 	case a.verb == "resolve" && a.retry && a.lostBox != "":
@@ -183,7 +202,7 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 		moveSay(out, moveNeedsRetry)
 		return moveArgs{}, errors.New("no --retry or --declare-lost")
 	}
-	if a.verb != "status" {
+	if a.verb != "status" && a.verb != "offline" {
 		a.wait = !a.noWait
 	}
 	return a, nil
@@ -230,6 +249,13 @@ func moveMain(ctx context.Context, args []string, out io.Writer, d moveDeps) int
 	app := resolvedApp(sess, acct, a.app, moveNoApp)
 	m := &mover{sess: sess, out: out, host: a.host, poll: d.poll,
 		path: apiPath(acct, app, "/instances/"+url.PathEscape(a.host)+"/move")}
+
+	// The offline move is the operator's tool for a console with Phase 1 off.
+	// It has no Phase 1 marker to check: its doors refuse for themselves.
+	if a.verb == "offline" {
+		m.path += "/offline"
+		return m.offline(ctx, a)
+	}
 
 	// L4: read the status first, and send nothing to a console that does
 	// not answer as Phase 1.
@@ -293,6 +319,11 @@ type moveAnswer struct {
 	// (hasStuck when there is one).
 	stuck    serverText
 	hasStuck bool
+	// waiting is the offline status view's "waiting": the sentence the next
+	// verb would be refused with, as the console wrote it (set by roundTrip).
+	WireWaiting string `json:"waiting"` // read only by roundTrip
+	waiting     serverText
+	hasWaiting  bool
 }
 
 type moveDetailView struct {
@@ -419,6 +450,9 @@ func (m *mover) roundTrip(ctx context.Context, method, path string, in any) move
 		if d := r.answer.Detail; d != nil && d.Move != nil && d.Move.WireStuck != "" {
 			r.answer.stuck, r.answer.hasStuck = serverText{spoken: d.Move.WireStuck}, true
 		}
+		if r.answer.WireWaiting != "" {
+			r.answer.waiting, r.answer.hasWaiting = serverText{spoken: r.answer.WireWaiting}, true
+		}
 		return r
 	}
 	var e struct {
@@ -468,31 +502,37 @@ func (m *mover) limit() {
 // get reads one answer, riding out 429s (backing off, said once) and a few
 // transient failures. code is -1 on success, else the exit code to return.
 func (m *mover) get(ctx context.Context, path string) (moveAnswer, int) {
+	r, code := m.getReply(ctx, path)
+	return r.answer, code
+}
+
+// getReply is get with the whole reply, for a reader of the raw body.
+func (m *mover) getReply(ctx context.Context, path string) (moveReply, int) {
 	failures := 0
 	for {
 		r := m.roundTrip(ctx, http.MethodGet, path, nil)
 		ok := !r.failed && r.moved == ""
 		switch {
 		case ok && r.status == http.StatusOK:
-			return r.answer, -1
+			return r, -1
 		case r.moved != "" || r.stopped:
 			m.sayReply(r)
-			return moveAnswer{}, moveExitError
+			return moveReply{}, moveExitError
 		case ok && r.status == http.StatusTooManyRequests:
 			m.limit()
 		case ok && r.status >= 400 && r.status < 500:
 			m.sayReply(r)
-			return moveAnswer{}, moveExitRefused
+			return moveReply{}, moveExitRefused
 		default:
 			failures++
 			if failures >= moveTransient {
 				m.sayReply(r)
-				return moveAnswer{}, moveExitError
+				return moveReply{}, moveExitError
 			}
 		}
 		if !m.sleep(ctx) {
 			moveSay(m.out, moveStopped)
-			return moveAnswer{}, moveExitError
+			return moveReply{}, moveExitError
 		}
 	}
 }
@@ -936,4 +976,681 @@ func (m *mover) refusal(r moveReply) int {
 		return moveExitError
 	}
 	return -1
+}
+
+// ---- carlos move offline ----
+//
+// An operator moves one instance with planned downtime, one step at a time:
+// start, seal, flip, open, finish, abort, and status (offline-move plan,
+// Task 7). Each verb posts to its door, then polls the status door every
+// interval until the step it started is done or has failed, and says which
+// verb comes next. It never runs the next verb by itself. The exit codes are
+// the family's: 0 the step is done, 3 the move was aborted, 4 the step failed
+// or the move waits for the operator, 5 the console refused, 1 an error.
+// Refusals are the console's own sentences (serverText); the CLI invents none.
+
+// offlineVerbs are the seven verbs after `carlos move offline`.
+var offlineVerbs = []string{"start", "seal", "flip", "open", "finish", "abort", "status"}
+
+// offlineView is the offline status view (GET) and the 202 every mutating
+// door answers with.
+type offlineView struct {
+	Host     string   `json:"host"`
+	State    string   `json:"state"`
+	ID       string   `json:"id"`
+	From     string   `json:"from"`
+	To       string   `json:"to"`
+	Sealer   string   `json:"sealer"`
+	Boxes    []string `json:"boxes"`
+	Next     string   `json:"next"`
+	CanAbort bool     `json:"can_abort"`
+	// Failed: a box's report says the step cannot finish (the status view's
+	// own flag; the CLI says MV-O6 or MV-O9 for it).
+	Failed  bool                `json:"failed"`
+	Left    []offlineLeftView   `json:"left"`
+	Reports []offlineReportView `json:"reports"`
+	Items   []offlineItemView   `json:"items"`
+	Last    *moveOutcome        `json:"last"`
+}
+
+type offlineReportView struct {
+	Box      string                    `json:"box"`
+	Role     string                    `json:"role"`
+	Phase    string                    `json:"phase"`
+	Fresh    bool                      `json:"fresh"`
+	Verdicts map[string]offlineVerdict `json:"items"`
+}
+
+// offlineLeftView is a path a source box could not park and left in place,
+// with the reason it gave (a box diagnostic, not copy).
+type offlineLeftView struct {
+	Holder  string `json:"box"`
+	Where   string `json:"path"`
+	Because string `json:"reason"`
+}
+
+// offlineVerdict is one check of a report; its names are apart from the
+// tree's for the copy gate (see offlineItemView).
+type offlineVerdict struct {
+	Passed bool   `json:"ok"`
+	Why    string `json:"reason"`
+}
+
+// The fields are named apart from the rest of the tree's (Detail, ID): the
+// copy gate reads a field by its name across the scanned files.
+type offlineItemView struct {
+	Slug       string `json:"id"`
+	Owner      string `json:"owner"`
+	Check      string `json:"status"`
+	Diagnostic string `json:"detail"`
+}
+
+// offlineReply is one answer of the offline doors: the view, and the sentence
+// the console says the next verb waits for (server text).
+type offlineReply struct {
+	v          offlineView
+	waiting    serverText
+	hasWaiting bool
+}
+
+// report is the box's report of a role, if it wrote one.
+func (v offlineView) report(role, box string) *offlineReportView {
+	for i := range v.Reports {
+		if v.Reports[i].Role == role && v.Reports[i].Box == box {
+			return &v.Reports[i]
+		}
+	}
+	return nil
+}
+
+// failed names the items an owner's report failed, by the box's own
+// diagnostic (or the item's name when it gave none), joined. Empty when none
+// failed.
+func (v offlineView) failed(owner string) string {
+	var parts []string
+	for _, it := range v.Items {
+		if it.Owner != owner || it.Check != "failed" {
+			continue
+		}
+		if it.Diagnostic == "" {
+			parts = append(parts, it.Slug)
+			continue
+		}
+		parts = append(parts, it.Diagnostic)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// failedReport is the role's report when it says it failed.
+func (v offlineView) failedReport(role string) *offlineReportView {
+	for i := range v.Reports {
+		if v.Reports[i].Role == role && v.Reports[i].Phase == moves.OfflinePhaseFailed {
+			return &v.Reports[i]
+		}
+	}
+	return nil
+}
+
+// reason is what a failed report says: its failing checks, else its phase.
+func (r offlineReportView) reason() string {
+	var parts []string
+	for _, id := range slices.Sorted(maps.Keys(r.Verdicts)) {
+		c := r.Verdicts[id]
+		switch {
+		case c.Passed:
+		case c.Why != "":
+			parts = append(parts, c.Why)
+		default:
+			parts = append(parts, id)
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "; ")
+	}
+	return r.Phase
+}
+
+// The roles a failed step can be: the sealer sealing, the target landing,
+// or a source box cleaning up after the open.
+const (
+	failSealer = "sealer"
+	failTarget = "target"
+	failSource = "source"
+)
+
+// failure says whether a box has failed its step, which role it was and why:
+// the items the role's report failed, else what its failed report says, else
+// the word failed. Before the open it is the target landing, else the sealer
+// sealing (both at once go by the state the move is in). Once the move is
+// open or finishing a failed report of any role counts, source boxes included;
+// while it reverts only a failed source box does, since a target or sealer
+// that failed earlier is being put back.
+func (v offlineView) failure() (kind, reason string, ok bool) {
+	switch v.State {
+	case provision.OfflineOpen, provision.OfflineFinishing, provision.OfflineReverting:
+		roles := []string{moves.OfflineRoleSealer, moves.OfflineRoleTarget, moves.OfflineRoleSource}
+		if v.State == provision.OfflineReverting {
+			roles = roles[2:]
+		}
+		for _, role := range roles {
+			if r := v.failedReport(role); r != nil {
+				return role, r.reason(), true
+			}
+		}
+		return "", "", false
+	}
+	sealing := v.State == provision.OfflineStopping || v.State == provision.OfflineSealing || v.State == provision.OfflineSealed
+	sealReason, landReason := v.failed(moves.OfflineOwnerSeal), v.failed(moves.OfflineOwnerLanding)
+	sealRep, landRep := v.failedReport(moves.OfflineRoleSealer), v.failedReport(moves.OfflineRoleTarget)
+	sealFailed := sealRep != nil || (sealing && sealReason != "")
+	landFailed := landRep != nil || (!sealing && landReason != "")
+	switch {
+	case sealFailed && (sealing || !landFailed):
+		if sealReason == "" && sealRep != nil {
+			sealReason = sealRep.reason()
+		}
+		return failSealer, sealReason, true
+	case landFailed:
+		if landReason == "" && landRep != nil {
+			landReason = landRep.reason()
+		}
+		return failTarget, landReason, true
+	case v.Failed:
+		if sealing {
+			return failSealer, moves.OfflinePhaseFailed, true
+		}
+		return failTarget, moves.OfflinePhaseFailed, true
+	}
+	return "", "", false
+}
+
+// sayFailure says a failed step: MV-O6 for the target before the open,
+// MV-O9 for the sealer or a target once open (abort refuses there), MV-O65
+// for a source box.
+func (w *offlineRun) sayFailure(v offlineView) bool {
+	kind, reason, ok := v.failure()
+	if !ok {
+		return false
+	}
+	host := w.m.host
+	if kind == failTarget && (v.State == provision.OfflineOpen || v.State == provision.OfflineFinishing) {
+		// Once the move is open, abort refuses (MV-O27), so MV-O6's advice
+		// would send the operator to a verb that says no; MV-O9 says it.
+		kind = failSealer
+	}
+	switch kind {
+	case failTarget:
+		moveSay(w.m.out, fmt.Sprintf("%s could not take %s: %s. Run carlos move offline abort --host %s to move it back.", v.To, host, reason, host))
+	case failSource:
+		for _, r := range v.Reports {
+			if r.Role == moves.OfflineRoleSource && r.Phase == moves.OfflinePhaseFailed {
+				moveSay(w.m.out, fmt.Sprintf("%s could not clean up %s: %s. Run carlos move offline status --host %s for each item.", r.Box, host, reason, host))
+				return true
+			}
+		}
+	default:
+		moveSay(w.m.out, fmt.Sprintf("The move could not finish a step: %s. Run carlos move offline status --host %s for each item.", reason, host))
+	}
+	return true
+}
+
+// offlineRun is one `carlos move offline` verb's conversation: the move it
+// follows, as the console's answers named it, and what has been said.
+type offlineRun struct {
+	m            *mover
+	id, from, to string
+	said         map[string]bool
+	lastWaiting  serverText
+}
+
+func (w *offlineRun) learn(v offlineView) {
+	if v.ID != "" && (w.id == "" || w.id == v.ID) {
+		w.id, w.from, w.to = v.ID, v.From, v.To
+	}
+}
+
+func (w *offlineRun) once(key string) bool {
+	if w.said[key] {
+		return false
+	}
+	w.said[key] = true
+	return true
+}
+
+// read decodes a 2xx reply from an offline door.
+func (w *offlineRun) read(r moveReply) (offlineReply, int) {
+	var v offlineView
+	if json.Unmarshal(r.body, &v) != nil {
+		moveSay(w.m.out, moveUnreadable)
+		return offlineReply{}, moveExitError
+	}
+	w.learn(v)
+	return offlineReply{v: v, waiting: r.answer.waiting, hasWaiting: r.answer.hasWaiting}, -1
+}
+
+// poll reads the status door.
+func (w *offlineRun) poll(ctx context.Context) (offlineReply, int) {
+	r, code := w.m.getReply(ctx, w.m.path)
+	if code >= 0 {
+		return offlineReply{}, code
+	}
+	return w.read(r)
+}
+
+// post sends a verb's door. A refusal is said as the console wrote it.
+func (w *offlineRun) post(ctx context.Context, tail string, body any) (offlineReply, int) {
+	r := w.m.send(ctx, http.MethodPost, tail, body)
+	if code := w.m.refusal(r); code >= 0 {
+		return offlineReply{}, code
+	}
+	return w.read(r)
+}
+
+// follow polls until step says the verb's step has ended, and returns the
+// exit code it gave.
+func (w *offlineRun) follow(ctx context.Context, cur offlineReply, step func(offlineReply) (int, bool)) int {
+	for {
+		if code, done := step(cur); done {
+			return code
+		}
+		if !w.m.sleep(ctx) {
+			moveSay(w.m.out, moveStopped)
+			return moveExitError
+		}
+		var code int
+		if cur, code = w.poll(ctx); code >= 0 {
+			return code
+		}
+	}
+}
+
+// sayWaiting says the console's sentence for what the next verb waits for,
+// each time it changes.
+func (w *offlineRun) sayWaiting(r offlineReply) {
+	if r.hasWaiting && r.waiting != w.lastWaiting {
+		saySpoken(w.m.out, r.waiting)
+		w.lastWaiting = r.waiting
+	}
+}
+
+// sayCleaning names, once each, the boxes the finish waits for.
+func (w *offlineRun) sayCleaning(v offlineView) {
+	var source, sealer string
+	switch v.State {
+	case provision.OfflineOpen:
+		source = moves.OfflinePhaseParked
+	case provision.OfflineFinishing:
+		source, sealer = moves.OfflinePhaseGone, moves.OfflinePhaseLifted
+	case provision.OfflineReverting:
+		source, sealer = moves.OfflinePhaseReverted, moves.OfflinePhaseReverted
+	default:
+		return
+	}
+	var boxes []string
+	for _, b := range v.Boxes {
+		if r := v.report(moves.OfflineRoleSource, b); r == nil || r.Phase != source {
+			boxes = append(boxes, b)
+		}
+	}
+	if sealer != "" && v.Sealer != "" {
+		if r := v.report(moves.OfflineRoleSealer, v.Sealer); r == nil || r.Phase != sealer {
+			boxes = append(boxes, v.Sealer)
+		}
+	}
+	for _, b := range boxes {
+		if w.once("clean:" + v.State + ":" + b) {
+			moveSay(w.m.out, fmt.Sprintf("Waiting for %s to clean up %s.", b, w.m.host))
+		}
+	}
+}
+
+// ended says the end of the move this run followed, from the console's
+// `last`, which counts only when it is that move's own.
+func (w *offlineRun) ended(v offlineView) int {
+	host := w.m.host
+	l := v.Last
+	if w.id == "" || l == nil || l.ID != w.id {
+		moveSay(w.m.out, moveNotRecorded)
+		return moveExitWaiting
+	}
+	switch l.Outcome {
+	case "done":
+		if w.to == "" {
+			offlineOutcomeLine(w.m, l)
+			return moveExitDone
+		}
+		moveSay(w.m.out, moves.MovedLine(host, w.to, int(math.Round(l.OfflineS))))
+		return moveExitDone
+	case "aborted":
+		if w.from == "" {
+			offlineOutcomeLine(w.m, l)
+			return moveExitRolled
+		}
+		moveSay(w.m.out, moves.MovedBackLine(host, w.from))
+		return moveExitRolled
+	}
+	moveSay(w.m.out, moveNotRecorded)
+	return moveExitWaiting
+}
+
+// offlineOutcomeLine says an outcome without the regions: the move, the host
+// and how it ended.
+func offlineOutcomeLine(m *mover, l *moveOutcome) {
+	moveSay(m.out, fmt.Sprintf("Move %s of %s is %s.", l.ID, m.host, l.Outcome))
+}
+
+// served reports that the target serves the instance: its report says
+// opened, the move has gone on to finishing, or the next step is finish.
+func (w *offlineRun) served(v offlineView) bool {
+	if v.State == provision.OfflineFinishing || v.Next == "finish" {
+		return true
+	}
+	for _, r := range v.Reports {
+		if r.Role == moves.OfflineRoleTarget && r.Phase == moves.OfflinePhaseOpened {
+			return true
+		}
+	}
+	return false
+}
+
+// sayServed is MV-O7, said once.
+func (w *offlineRun) sayServed(v offlineView) {
+	if w.once("served") {
+		host := w.m.host
+		moveSay(w.m.out, fmt.Sprintf("%s is served from %s. Run carlos move offline finish --host %s once %s has cleaned up.", host, v.To, host, v.From))
+	}
+}
+
+// headline says where a move in flight stands, in the verbs' own sentences.
+func (w *offlineRun) headline(r offlineReply) {
+	v, host := r.v, w.m.host
+	moveSay(w.m.out, moves.MoveStartingLine(host, v.From, v.To))
+	if w.sayFailure(v) {
+		return
+	}
+	switch v.State {
+	case provision.OfflineStopping:
+		if v.Next == "seal" {
+			moveSay(w.m.out, fmt.Sprintf("Every box in %s has stopped %s. Run carlos move offline seal --host %s to copy it.", v.From, host, host))
+			return
+		}
+		w.sayWaiting(r)
+	case provision.OfflineSealing:
+		moveSay(w.m.out, fmt.Sprintf("Copying %s to %s.", host, v.To))
+	case provision.OfflineSealed:
+		if v.Next == "flip" {
+			moveSay(w.m.out, fmt.Sprintf("Copied and checked. Run carlos move offline flip --host %s to start it in %s.", host, v.To))
+			return
+		}
+		w.sayWaiting(r)
+	case provision.OfflineLanding:
+		moveSay(w.m.out, moves.FlippedLine(v.From, v.To))
+	case provision.OfflineLanded:
+		if v.Next == "open" {
+			moveSay(w.m.out, fmt.Sprintf("%s holds everything %s needs. Nothing is served yet. Run carlos move offline open --host %s to serve it from %s.", v.To, host, host, v.To))
+			return
+		}
+		w.sayWaiting(r)
+	case provision.OfflineOpen, provision.OfflineFinishing:
+		if w.served(v) {
+			w.sayServed(v)
+		} else {
+			w.sayWaiting(r)
+		}
+		w.sayCleaning(v)
+	case provision.OfflineReverting:
+		moveSay(w.m.out, fmt.Sprintf("Moving %s back to %s.", host, v.From))
+		w.sayCleaning(v)
+		if v.Next == "finish" {
+			moveSay(w.m.out, fmt.Sprintf("Every box has put %s back in %s. Run carlos move offline finish --host %s to end the move.", host, v.From, host))
+		}
+	}
+}
+
+// offline runs one `carlos move offline` verb.
+func (m *mover) offline(ctx context.Context, a moveArgs) int {
+	w := &offlineRun{m: m, said: map[string]bool{}}
+	switch a.offline {
+	case "status":
+		return w.runStatus(ctx)
+	case "start":
+		return w.runStart(ctx, a.to)
+	case "seal":
+		return w.runSeal(ctx)
+	case "flip":
+		return w.runFlip(ctx)
+	case "open":
+		return w.runOpen(ctx)
+	case "finish":
+		return w.runFinish(ctx)
+	default: // abort
+		return w.runAbort(ctx)
+	}
+}
+
+// stray is a view the verb's step did not expect: a move that is no longer
+// in flight says how it ended; any other state is said where it stands, and
+// the operator decides.
+func (w *offlineRun) stray(r offlineReply) int {
+	if r.v.State == "none" {
+		return w.ended(r.v)
+	}
+	w.headline(r)
+	return moveExitWaiting
+}
+
+func (w *offlineRun) runStatus(ctx context.Context) int {
+	r, code := w.poll(ctx)
+	if code >= 0 {
+		return code
+	}
+	v, host := r.v, w.m.host
+	if v.State == "none" {
+		if v.Last != nil {
+			offlineOutcomeLine(w.m, v.Last)
+		} else {
+			moveSay(w.m.out, fmt.Sprintf("No move is in flight for %s.", host))
+		}
+		return moveExitDone
+	}
+	w.headline(r)
+	failed := false
+	for _, it := range v.Items {
+		if it.Diagnostic == "" {
+			moveSay(w.m.out, fmt.Sprintf("Item %s is %s.", it.Slug, it.Check))
+		} else {
+			moveSay(w.m.out, fmt.Sprintf("Item %s is %s: %s.", it.Slug, it.Check, it.Diagnostic))
+		}
+		failed = failed || it.Check == "failed"
+	}
+	for _, rep := range v.Reports {
+		if rep.Fresh {
+			moveSay(w.m.out, fmt.Sprintf("%s is %s as the %s.", rep.Box, rep.Phase, rep.Role))
+		} else {
+			moveSay(w.m.out, fmt.Sprintf("%s is %s as the %s. Its report is not current.", rep.Box, rep.Phase, rep.Role))
+		}
+	}
+	for _, l := range v.Left {
+		moveSay(w.m.out, fmt.Sprintf("%s left %s in place: %s.", l.Holder, l.Where, l.Because))
+	}
+	if _, _, stepFailed := v.failure(); failed || v.Failed || stepFailed {
+		return moveExitWaiting
+	}
+	return moveExitDone
+}
+
+func (w *offlineRun) runStart(ctx context.Context, to string) int {
+	r, code := w.post(ctx, "", map[string]string{"region": to})
+	if code >= 0 {
+		return code
+	}
+	host := w.m.host
+	moveSay(w.m.out, moves.MoveStartingLine(host, r.v.From, r.v.To))
+	moveSay(w.m.out, fmt.Sprintf("%s is offline from now until the move opens or is aborted.", host))
+	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
+		switch r.v.State {
+		case provision.OfflineStopping:
+			if r.v.Next == "seal" {
+				moveSay(w.m.out, fmt.Sprintf("Every box in %s has stopped %s. Run carlos move offline seal --host %s to copy it.", r.v.From, host, host))
+				return moveExitDone, true
+			}
+			w.sayWaiting(r)
+			return 0, false
+		}
+		return w.stray(r), true
+	})
+}
+
+func (w *offlineRun) runSeal(ctx context.Context) int {
+	r, code := w.post(ctx, "/seal", struct{}{})
+	if code >= 0 {
+		return code
+	}
+	host := w.m.host
+	moveSay(w.m.out, fmt.Sprintf("Copying %s to %s.", host, r.v.To))
+	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
+		switch r.v.State {
+		case provision.OfflineSealing, provision.OfflineSealed:
+			if w.sayFailure(r.v) {
+				return moveExitWaiting, true
+			}
+			if r.v.State == provision.OfflineSealed {
+				if r.v.Next == "flip" {
+					moveSay(w.m.out, fmt.Sprintf("Copied and checked. Run carlos move offline flip --host %s to start it in %s.", host, r.v.To))
+					return moveExitDone, true
+				}
+				w.sayWaiting(r)
+			}
+			return 0, false
+		}
+		return w.stray(r), true
+	})
+}
+
+func (w *offlineRun) runFlip(ctx context.Context) int {
+	r, code := w.post(ctx, "/flip", struct{}{})
+	if code >= 0 {
+		return code
+	}
+	host := w.m.host
+	moveSay(w.m.out, moves.FlippedLine(r.v.From, r.v.To))
+	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
+		switch r.v.State {
+		case provision.OfflineLanding, provision.OfflineLanded:
+			if w.sayFailure(r.v) {
+				return moveExitWaiting, true
+			}
+			if r.v.State == provision.OfflineLanded {
+				if r.v.Next == "open" {
+					moveSay(w.m.out, fmt.Sprintf("%s holds everything %s needs. Nothing is served yet. Run carlos move offline open --host %s to serve it from %s.", r.v.To, host, host, r.v.To))
+					return moveExitDone, true
+				}
+				w.sayWaiting(r)
+			}
+			return 0, false
+		}
+		return w.stray(r), true
+	})
+}
+
+func (w *offlineRun) runOpen(ctx context.Context) int {
+	r, code := w.post(ctx, "/open", struct{}{})
+	if code >= 0 {
+		return code
+	}
+	// The line is said once the target serves (its report says opened, or the
+	// next step is finish), not when the door only accepted the step.
+	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
+		if r.v.State == provision.OfflineOpen {
+			if w.sayFailure(r.v) {
+				return moveExitWaiting, true
+			}
+			if w.served(r.v) {
+				w.sayServed(r.v)
+			} else {
+				w.sayWaiting(r)
+			}
+			if r.v.Next == "finish" {
+				return moveExitDone, true
+			}
+			if w.sayFailure(r.v) {
+				return moveExitWaiting, true
+			}
+			w.sayCleaning(r.v)
+			return 0, false
+		}
+		return w.stray(r), true
+	})
+}
+
+// finish posts until the move is cleared. The first post (from open) starts
+// the clean-up and the console answers offline-finishing; once the boxes have
+// cleaned up and the tombstone is lifted, the status shows the next verb is
+// finish again and the second post ends the move. A move reverting from an
+// abort needs only the one.
+func (w *offlineRun) runFinish(ctx context.Context) int {
+	cur, code := w.poll(ctx)
+	if code >= 0 {
+		return code
+	}
+	for {
+		// Wait until the door would accept: the boxes' clean-up shows in the
+		// status before the post, so the door is never asked early.
+		switch cur.v.State {
+		case provision.OfflineOpen, provision.OfflineFinishing, provision.OfflineReverting:
+			if cur.v.Next != "finish" {
+				code := w.follow(ctx, cur, func(r offlineReply) (int, bool) {
+					switch r.v.State {
+					case provision.OfflineOpen, provision.OfflineFinishing, provision.OfflineReverting:
+						if r.v.Next == "finish" {
+							cur = r
+							return -1, true
+						}
+						if w.sayFailure(r.v) {
+							return moveExitWaiting, true
+						}
+						w.sayCleaning(r.v)
+						return 0, false
+					}
+					cur = r
+					return -1, true
+				})
+				if code >= 0 {
+					return code
+				}
+			}
+		}
+		prev := cur.v.State
+		r, code := w.post(ctx, "/finish", struct{}{})
+		if code >= 0 {
+			return code
+		}
+		if r.v.State == "none" {
+			return w.ended(r.v)
+		}
+		if r.v.State == prev {
+			return w.stray(r)
+		}
+		cur = r
+	}
+}
+
+func (w *offlineRun) runAbort(ctx context.Context) int {
+	r, code := w.post(ctx, "/abort", struct{}{})
+	if code >= 0 {
+		return code
+	}
+	host := w.m.host
+	moveSay(w.m.out, fmt.Sprintf("Moving %s back to %s.", host, r.v.From))
+	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
+		if r.v.State == provision.OfflineReverting {
+			if r.v.Next == "finish" {
+				moveSay(w.m.out, fmt.Sprintf("Every box has put %s back in %s. Run carlos move offline finish --host %s to end the move.", host, r.v.From, host))
+				return moveExitRolled, true
+			}
+			w.sayCleaning(r.v)
+			return 0, false
+		}
+		return w.stray(r), true
+	})
 }

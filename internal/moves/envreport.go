@@ -32,10 +32,26 @@ var (
 	// deliberately makes it advisory, and the spec ledger records that.
 	AdvisoryVars = map[string]bool{"CARLOS_PURGE": true}
 	// BoxVars are the per-process variables of a box's own shell or
-	// systemd unit, never compared. systemd may inject others
-	// (SYSTEMD_EXEC_PID, MEMORY_PRESSURE_WATCH); the rehearsal checks the
-	// real box.
-	BoxVars = map[string]bool{"INVOCATION_ID": true, "JOURNAL_STREAM": true, "HOSTNAME": true, "PWD": true, "OLDPWD": true, "SHLVL": true, "_": true}
+	// systemd unit, and the box facts its unit's environment carries,
+	// never compared. The agent hands instances its own environment bar
+	// the CARLOS_ names, so every non-CARLOS_ variable of carlos-edge's
+	// process is here unless it is the same on every box. Read from the
+	// agent process on dev and flagship boxes, 2026-10-20: systemd 257
+	// adds SYSTEMD_EXEC_PID and MEMORY_PRESSURE_*, and the units set
+	// AWS_REGION, STATUS_BOX_REGION, PLATFORM_* and, on a console box,
+	// CONSOLE_*. HOME, LANG, LOGNAME, PATH and USER are the same on every
+	// box and stay pinned. The rest of systemd's per-process set is here
+	// so a unit that gains one cannot fail every move.
+	BoxVars = map[string]bool{
+		"INVOCATION_ID": true, "JOURNAL_STREAM": true, "HOSTNAME": true, "PWD": true, "OLDPWD": true, "SHLVL": true, "_": true,
+		"SYSTEMD_EXEC_PID": true, "MEMORY_PRESSURE_WATCH": true, "MEMORY_PRESSURE_WRITE": true,
+		"NOTIFY_SOCKET": true, "WATCHDOG_PID": true, "WATCHDOG_USEC": true, "MAINPID": true,
+		"LISTEN_PID": true, "LISTEN_FDS": true, "LISTEN_FDNAMES": true,
+		"RUNTIME_DIRECTORY": true, "STATE_DIRECTORY": true, "CACHE_DIRECTORY": true, "LOGS_DIRECTORY": true,
+		"CONFIGURATION_DIRECTORY": true, "CREDENTIALS_DIRECTORY": true,
+		"AWS_REGION": true, "STATUS_BOX_REGION": true, "PLATFORM_EDGE_IPS": true, "PLATFORM_APPS_DOMAIN": true,
+		"CONSOLE_DENY_DOMAINS": true, "CONSOLE_HOME_REGION": true,
+	}
 	// AgentOwnedVars are the variables the agent sets, overwrites or
 	// removes on every launch (activator ExecBackend.agentOwnedVars): the
 	// control socket, the purge channel, the box's region and the host

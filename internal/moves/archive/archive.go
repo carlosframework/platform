@@ -143,7 +143,14 @@ type item struct {
 // marker. The files directory is read through an os.Root, so nothing a
 // tenant does inside it (a directory swapped for a symlink mid-walk) can
 // make the walk or a later open leave it.
-func walk(root *os.Root, envPath string) ([]item, error) {
+//
+// skip, when non-nil, is asked each path relative to the files directory
+// (slash-separated, as the archive names it) before anything else is read
+// about it: a path it accepts is left out as the marker is, a directory
+// with everything under it, and is neither typed nor counted, so a
+// platform artifact of any kind (a socket, a FIFO) cannot fail the walk.
+// envPath is never asked.
+func walk(root *os.Root, envPath string, skip func(rel string) bool) ([]item, error) {
 	var items []item
 	add := func(it item) error {
 		if len(items) >= entryLimit {
@@ -160,9 +167,10 @@ func walk(root *os.Root, envPath string) ([]item, error) {
 			if p == "." {
 				return nil
 			}
-			if p == MarkerName {
+			if p == MarkerName || (skip != nil && skip(p)) {
 				// The marker is never archived, nor anything under it if
-				// it is (wrongly) a directory.
+				// it is (wrongly) a directory; nor is a path the caller
+				// skips.
 				if d.IsDir() {
 					return fs.SkipDir
 				}
@@ -323,6 +331,11 @@ func openFilesRoot(filesDir string) (*os.Root, error) {
 // build writes the tar of filesDir and envPath to out and returns what
 // Build and PlainDigest report.
 func build(filesDir, envPath string, out io.Writer) (built, error) {
+	return buildFiltered(filesDir, envPath, nil, out)
+}
+
+// buildFiltered is build over the paths skip leaves in (walk).
+func buildFiltered(filesDir, envPath string, skip func(rel string) bool, out io.Writer) (built, error) {
 	root, err := openFilesRoot(filesDir)
 	if err != nil {
 		return built{}, err
@@ -330,7 +343,7 @@ func build(filesDir, envPath string, out io.Writer) (built, error) {
 	if root != nil {
 		defer root.Close()
 	}
-	items, err := walk(root, envPath)
+	items, err := walk(root, envPath, skip)
 	if err != nil {
 		return built{}, err
 	}
@@ -410,11 +423,24 @@ func copyItem(tw io.Writer, it item, size int64) (Entry, error) {
 // can never collide with the overlay. A missing envPath (or "") means the
 // archive has no env entry; a missing filesDir is an empty one.
 func Build(filesDir, envPath string, w io.Writer) (plain string, entries []Entry, bytes int64, err error) {
+	return BuildFiltered(filesDir, envPath, nil, w)
+}
+
+// BuildFiltered is Build over the files directory without the paths skip
+// accepts. skip is asked each path relative to filesDir, slash-separated
+// (a top-level entry is its bare name); a skipped directory is skipped
+// whole, and a skipped entry of any type is never read, typed or counted.
+// The env entry is never asked. A nil skip is Build. Nothing calls it with
+// a filter today: the offline move's sealer archives a nested instance's
+// files directory (<instance dir>/<host>, which holds nothing of the
+// platform's but the marker) with Build, and refuses the seal over any
+// entry of the app's beside it.
+func BuildFiltered(filesDir, envPath string, skip func(rel string) bool, w io.Writer) (plain string, entries []Entry, bytes int64, err error) {
 	zw, err := zstd.NewWriter(w, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(zstdWindow))
 	if err != nil {
 		return "", nil, 0, err
 	}
-	b, err := build(filesDir, envPath, zw)
+	b, err := buildFiltered(filesDir, envPath, skip, zw)
 	if err != nil {
 		zw.Close()
 		return "", nil, 0, err

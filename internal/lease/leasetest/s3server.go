@@ -2,6 +2,7 @@ package leasetest
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -105,7 +107,7 @@ func writeErr(w http.ResponseWriter, err error) {
 }
 
 // NewS3Server speaks the subset of the S3 wire protocol VersionedStore uses,
-// path-style, over f, holding f.mu for each request. The second result
+// and ListObjectsV2 (serveListV2), path-style, over f, holding f.mu for each request. The second result
 // counts requests served. With serves non-empty, the endpoint answers only
 // for those request buckets (a regional endpoint); any other bucket gets
 // 301 PermanentRedirect, as S3 answers a wrong-region request. A copy's
@@ -145,6 +147,8 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 		switch {
 		case r.Method == http.MethodGet && key == "" && q.Has("versions"):
 			f.serveList(w, bucket, q)
+		case r.Method == http.MethodGet && key == "" && q.Get("list-type") == "2":
+			f.serveListV2(w, bucket, q)
 		case r.Method == http.MethodGet && key != "":
 			versionID := q.Get("versionId")
 			if versionID == "" { // no version named: the current one
@@ -217,6 +221,17 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodDelete && key != "":
+			if match := r.Header.Get("If-Match"); match != "" { // as S3 enforces it on DeleteObject
+				current := f.buckets[bucket][key]
+				if len(current) == 0 || current[0].deleteMarker {
+					s3err(w, http.StatusNotFound, "NoSuchKey")
+					return
+				}
+				if current[0].etag != strings.Trim(match, `"`) {
+					s3err(w, http.StatusPreconditionFailed, "PreconditionFailed")
+					return
+				}
+			}
 			id, err := f.bareDeleteLocked(bucket, key) // versioning on: a delete marker
 			if err != nil {
 				writeErr(w, err)
@@ -273,6 +288,127 @@ func (f *VersionedBucket) serveList(w http.ResponseWriter, bucket string, q url.
 	}
 	if more && len(vs) > 0 {
 		res.NextKeyMarker, res.NextVersionIdMarker = vs[len(vs)-1].Key, vs[len(vs)-1].VersionID
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	xml.NewEncoder(w).Encode(res)
+}
+
+type xmlObject struct {
+	Key          string
+	LastModified string
+	ETag         string
+	Size         int64
+	StorageClass string
+}
+
+type xmlCommonPrefix struct {
+	Prefix string
+}
+
+type listBucketResult struct {
+	XMLName               xml.Name `xml:"ListBucketResult"`
+	Name                  string
+	Prefix                string
+	Delimiter             string `xml:",omitempty"`
+	MaxKeys               int
+	KeyCount              int
+	IsTruncated           bool
+	ContinuationToken     string `xml:",omitempty"`
+	NextContinuationToken string `xml:",omitempty"`
+	StartAfter            string `xml:",omitempty"`
+	Contents              []xmlObject
+	CommonPrefixes        []xmlCommonPrefix
+}
+
+// serveListV2 is ListObjectsV2, the subset litestream's replica client
+// (its restore lists with a delimiter) and lease.NewS3Mirror page through:
+// the current objects under prefix in key order (an object whose newest
+// version is a delete marker is not listed), a delimiter rolling every key
+// that holds it after the prefix into one common prefix, max-keys (at most
+// 1000, and at most PageSize when that is set lower; keys and common
+// prefixes both count) and continuation-token pagination. The token is
+// opaque to the client; here it is the last key or common prefix of the
+// previous page, and a page resumes after it (after every key under it,
+// for a common prefix). start-after is honoured on the first page.
+func (f *VersionedBucket) serveListV2(w http.ResponseWriter, bucket string, q url.Values) {
+	prefix, delim := q.Get("prefix"), q.Get("delimiter")
+	if err := f.fail("list", prefix); err != nil {
+		writeErr(w, err)
+		return
+	}
+	size := 1000
+	if f.PageSize > 0 && f.PageSize < size {
+		size = f.PageSize
+	}
+	if raw := q.Get("max-keys"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			s3err(w, http.StatusBadRequest, "InvalidArgument")
+			return
+		}
+		size = min(size, n)
+	}
+	after := q.Get("start-after")
+	token := q.Get("continuation-token")
+	if token != "" {
+		last, err := base64.StdEncoding.DecodeString(token)
+		if err != nil || len(last) == 0 {
+			s3errMsg(w, http.StatusBadRequest, "InvalidArgument", "The continuation token provided is incorrect")
+			return
+		}
+		after = string(last)
+	}
+	// entries are the page candidates in key order: a key, or a common
+	// prefix (isPrefix) standing for every key under it.
+	type entry struct {
+		name     string
+		isPrefix bool
+	}
+	var keys []string
+	for k, vs := range f.buckets[bucket] {
+		if strings.HasPrefix(k, prefix) && len(vs) > 0 && !vs[0].deleteMarker {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var entries []entry
+	for _, k := range keys {
+		e := entry{name: k}
+		if delim != "" {
+			if i := strings.Index(k[len(prefix):], delim); i >= 0 {
+				e = entry{name: k[:len(prefix)+i+len(delim)], isPrefix: true}
+			}
+		}
+		if n := len(entries); n > 0 && entries[n-1] == e {
+			continue
+		}
+		// A common prefix that ended the last page is that page's token
+		// itself, and so is every key rolled into it.
+		if e.name <= after {
+			continue
+		}
+		entries = append(entries, e)
+	}
+	res := listBucketResult{Name: bucket, Prefix: prefix, Delimiter: delim, MaxKeys: size, ContinuationToken: token}
+	if token == "" {
+		res.StartAfter = q.Get("start-after")
+	}
+	page := entries
+	if len(page) > size {
+		page = page[:size]
+		res.IsTruncated = size > 0
+	}
+	for _, e := range page {
+		if e.isPrefix {
+			res.CommonPrefixes = append(res.CommonPrefixes, xmlCommonPrefix{Prefix: e.name})
+			continue
+		}
+		v := f.buckets[bucket][e.name][0]
+		res.Contents = append(res.Contents, xmlObject{Key: e.name, LastModified: v.modified.UTC().Format(time.RFC3339), ETag: `"` + v.etag + `"`, Size: int64(len(v.body)), StorageClass: "STANDARD"})
+	}
+	res.KeyCount = len(page)
+	if res.IsTruncated && len(page) > 0 {
+		res.NextContinuationToken = base64.StdEncoding.EncodeToString([]byte(page[len(page)-1].name))
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	xml.NewEncoder(w).Encode(res)

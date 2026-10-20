@@ -420,3 +420,24 @@ func TestEnvReportVersionTwo(t *testing.T) {
 		t.Fatal("the local digest changed form")
 	}
 }
+
+// TestBoxVarsCoverTheMeasuredAgentEnvironment pins the non-CARLOS_
+// variables read from carlos-edge's process on dev and flagship boxes
+// (2026-10-20) that differ from box to box: each must be box-owned, or
+// the env pin of every move between two boxes fails.
+func TestBoxVarsCoverTheMeasuredAgentEnvironment(t *testing.T) {
+	for _, name := range []string{
+		"INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE",
+		"AWS_REGION", "STATUS_BOX_REGION", "PLATFORM_EDGE_IPS", "PLATFORM_APPS_DOMAIN",
+		"CONSOLE_DENY_DOMAINS", "CONSOLE_HOME_REGION",
+	} {
+		if !BoxOwned(name) {
+			t.Errorf("%s differs per box but is not box-owned", name)
+		}
+	}
+	for _, name := range []string{"HOME", "LANG", "LOGNAME", "PATH", "USER"} {
+		if BoxOwned(name) {
+			t.Errorf("%s is the same on every box and must stay pinned", name)
+		}
+	}
+}

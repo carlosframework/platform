@@ -88,7 +88,7 @@ func TestValidateJudgesTheJournalsExtraNames(t *testing.T) {
 // wrote, which no move can take.
 func TestUnattributedEntriesSkipsHostsAndPlatformNames(t *testing.T) {
 	dd := t.TempDir()
-	for _, name := range []string{"blobs", "registry.db", "layout", ".instances", "instances", host, host + "-blobs", "cache.tmp"} {
+	for _, name := range []string{"blobs", "registry.db", "layout", ".instances", "instances", ".offline-moves", host, host + "-blobs", "cache.tmp"} {
 		if err := os.MkdirAll(filepath.Join(dd, name), 0o700); err != nil {
 			t.Fatal(err)
 		}

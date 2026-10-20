@@ -953,6 +953,9 @@ func updateRecordSeeding(ctx context.Context, s release.Store, acct, app, host s
 		before.Maintenance = append(MaintenanceProjection(nil), rec.Maintenance...)
 		before.Seed = cloneSeed(rec.Seed) // deep: mut edits rec.Seed through its pointer
 		if err := mut(&rec); err != nil {
+			if errors.Is(err, errRecordUnchanged) {
+				return &rec, nil // the record already says it: no write, no sequence advance
+			}
 			return nil, err
 		}
 		if !protectedFieldsEqual(before, rec) {
@@ -1051,6 +1054,17 @@ type MoveState struct {
 	// Relocation is the durable pre-flip conversion decision
 	// (move_relocation.go). It never installs anything.
 	Relocation *MoveRelocationDecision `json:"relocation,omitempty"`
+
+	// Kind, Sealer and Boxes belong to the offline operator move
+	// (offline_move.go). All three are additive and omitempty: a journal
+	// written before them parses and re-encodes byte for byte. Kind is
+	// "offline" for that move and empty for every other.
+	Kind string `json:"kind,omitempty"`
+	// Sealer is the one box that seals the move, named at seal.
+	Sealer string `json:"sealer,omitempty"`
+	// Boxes are the source-region boxes that had to confirm the stop, named
+	// at seal.
+	Boxes []string `json:"boxes,omitempty"`
 }
 
 // MoveInputs (what the target was checked against, §7.3 T3) is NOT
@@ -1067,6 +1081,11 @@ type MoveSource struct {
 	Files        *MoveFilesDigest `json:"files,omitempty"`
 	TimersSHA256 string           `json:"timers_sha256,omitempty"`
 	Evidence     string           `json:"evidence,omitempty"`
+	// Release and EnvDigest are the offline move's: the build the source
+	// ran and the portable digest of its launch environment, recorded at
+	// seal. Additive and omitempty.
+	Release   string `json:"release,omitempty"`
+	EnvDigest string `json:"env_digest,omitempty"`
 }
 
 type MoveFilesDigest struct {
@@ -1334,6 +1353,11 @@ type MoveGuard struct{ ID, Incarnation string }
 func (g MoveGuard) check(rec *Record) error {
 	if rec.Move == nil || rec.Move.Legacy() {
 		return fmt.Errorf("%w: %s", ErrMoveConflict, refusedNoJournaledMove)
+	}
+	// An offline move has its own transitions and no incarnation. A guard
+	// with an empty incarnation must not reach it: kinds never cross.
+	if rec.Move.Offline() {
+		return fmt.Errorf("%w: %s", ErrMoveConflict, refusedOfflineKind)
 	}
 	if rec.Move.ID != g.ID || rec.Move.Incarnation != g.Incarnation {
 		return fmt.Errorf("%w: %s", ErrMoveConflict, fmt.Sprintf("the record's move is %s for incarnation %s", rec.Move.ID, rec.Move.Incarnation))

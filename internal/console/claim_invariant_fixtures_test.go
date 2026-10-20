@@ -528,6 +528,43 @@ func (cx *claimCase) stagedMove(t *testing.T, more ...func(*provision.Record) er
 	}
 }
 
+// claimOfflineMoveID is the offline move offlineMove stages.
+const claimOfflineMoveID = "mv_zyxwvutsrqponmlkjihgfedcba"
+
+// offlineMove is movableInstance with an offline move from ie to uk walked
+// through the record's own transitions until it reaches state: the state a
+// door acts on, so its request is valid.
+func (cx *claimCase) offlineMove(t *testing.T, state string) {
+	t.Helper()
+	cx.movableInstance(t)
+	now := time.Now()
+	steps := []func(*provision.Record) error{provision.OfflineStart(claimOfflineMoveID, "ie", "uk", claimFxOwner, now)}
+	switch state {
+	case provision.OfflineStopping:
+	case provision.OfflineSealed, provision.OfflineLanded, provision.OfflineOpen:
+		steps = append(steps,
+			provision.OfflineSeal(claimOfflineMoveID, "ie-box", []string{"ie-box"}),
+			provision.OfflineSealedBy(claimOfflineMoveID, "ie-box", provision.MoveSource{}))
+		if state != provision.OfflineSealed {
+			steps = append(steps, provision.OfflineFlip(claimOfflineMoveID), provision.OfflineLandedBy(claimOfflineMoveID, "uk"))
+		}
+		if state == provision.OfflineOpen {
+			steps = append(steps, provision.OfflineOpenTransition(claimOfflineMoveID, now))
+		}
+	default:
+		t.Fatalf("offlineMove: no staging for %s", state)
+	}
+	for _, mut := range steps {
+		if _, err := provision.SetRecordMove(context.Background(), cx.rel, "bab", "titogo", "acme.go.tito.io", mut); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec, err := provision.GetRecord(context.Background(), cx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil || rec.Move == nil || rec.Move.State != state {
+		t.Fatalf("offlineMove: staged %+v (%v), want %s", rec, err, state)
+	}
+}
+
 // claimSecondSqid is the second account the account-move door moves into.
 var claimSecondSqid = domains.Sqid(2)
 
@@ -1374,6 +1411,60 @@ var claimFixtures = map[string]claimFixture{
 		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/cut", ""),
 		status: http.StatusConflict,
 		msg:    claimMoveUnsupportedMsg,
+	}},
+	// The offline operator move's doors are intentionally unsupported on a
+	// claim console (claimUnsupported, MV-O20), as the legacy move doors
+	// are. Each request is valid: the start names a movable instance and
+	// another region, and each verb finds the offline move in the state it
+	// acts on. The status view refuses the same way.
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.offlineMove(t, provision.OfflineStopping) },
+		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/offline", ""),
+		status: http.StatusConflict,
+		msg:    claimOfflineMoveUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.movableInstance(t) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/offline", `{"region":"uk"}`),
+		status: http.StatusConflict,
+		msg:    claimOfflineMoveUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/abort": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.offlineMove(t, provision.OfflineStopping) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/offline/abort", ""),
+		status: http.StatusConflict,
+		msg:    claimOfflineMoveUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/finish": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.offlineMove(t, provision.OfflineOpen) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/offline/finish", ""),
+		status: http.StatusConflict,
+		msg:    claimOfflineMoveUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/flip": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.offlineMove(t, provision.OfflineSealed) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/offline/flip", ""),
+		status: http.StatusConflict,
+		msg:    claimOfflineMoveUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.offlineMove(t, provision.OfflineLanded) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/offline/open", ""),
+		status: http.StatusConflict,
+		msg:    claimOfflineMoveUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/seal": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.offlineMove(t, provision.OfflineStopping) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/offline/seal", ""),
+		status: http.StatusConflict,
+		msg:    claimOfflineMoveUnsupportedMsg,
 	}},
 	"route POST /api/cli/apps/{account}/{app}/instances/{host}/retry": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),

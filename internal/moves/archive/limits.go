@@ -209,8 +209,13 @@ func (b *boundedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// newDecoder always streams from r. WithDecodeBuffersBelow(0) turns off
+// the decoder's shortcut for a reader with Bytes() and Len() (a
+// *bytes.Buffer) under 128 KiB, which decodes the whole buffer at once and
+// never drains it: requireEOF would then read the archive again and refuse
+// it as data after the archive.
 func newDecoder(r io.Reader) (*zstd.Decoder, error) {
-	return zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(zstdWindow))
+	return zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(zstdWindow), zstd.WithDecodeBuffersBelow(0))
 }
 
 // requireEOF reads the raw stream once more after the decoder finished. A

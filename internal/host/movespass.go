@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -174,7 +176,7 @@ func (w *movesWorker) setStrict(recs []provision.Record) {
 // rule (park.PlacementMatches under the verified home binding,
 // ParkHomeRegion), so the home's roster name and its "" code are one.
 func movesNamesBox(cfg moveCfg, rec provision.Record) bool {
-	if rec.Move == nil || rec.Move.Legacy() {
+	if rec.Move == nil || rec.Move.Legacy() || rec.Move.Offline() {
 		return false
 	}
 	here := cfg.parkRegion()
@@ -321,7 +323,12 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		Events:   events,
 		LogEvent: moveLogWriter(events),
 	}
-	w := &movesWorker{mirrors: map[string]lease.MirrorStore{}}
+	// The edges box label and the version store, whatever the switch says:
+	// the offline move reports under the label (movesoffline.go). armPhase1
+	// sets the same two values.
+	cfg.Box = metricsBoxLabel(os.Getenv, readMachineID())
+	cfg.OptDir = release.OptDir()
+	w := newMovesWorker(cfg)
 	if cfg.Enabled {
 		armPhase1(&cfg, w, hib, dataDir, reg, svc, eb, writes, os.Getenv)
 		if writes.Enabled && providers.guard.FenceView != nil {
@@ -338,8 +345,84 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 			cancel()
 		}
 	}
+	armOffline(&cfg, dataDir, reg, svc, eb, writes, os.Getenv)
 	w.cfg = cfg
 	armedMovesWorker.Store(w)
+}
+
+// armOffline sets every moveCfg field the offline operator move reads
+// (movesoffline.go and Tasks 4 and 5 of docs/superpowers/plans/2026-10-20-
+// offline-operator-move.md), whatever the Phase 1 switch says, after
+// armPhase1 so a hook it already set is kept. Nothing here acts: the fields
+// are read only by offline steps, which run only on a capable box and only
+// for a record with an offline move.
+func armOffline(cfg *moveCfg, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, getenv func(string) string) {
+	cfg.OfflineCapable = offlineCapable(getenv, hibernationConfigured(getenv))
+	cfg.Offline = newOfflineView(*cfg, holdStageRequester(dataDir))
+	if svc != nil {
+		cfg.FenceAs = fenceAsWith(svc)
+		cfg.LiftFenceAs = svc.LiftFenceAs
+	}
+	if reg != nil {
+		cfg.Registry = reg
+		// The caller holds provision.WithHostHoldLock; a release that
+		// landed touches the stage-requested marker, so root re-judges the
+		// now-ready row (registry.SetHold's contract, G10).
+		cfg.ReleaseHold = releaseHeld(reg, holdStageRequester(dataDir))
+		// The row and the timers the move landed on it, in one
+		// transaction, only while op holds the row.
+		cfg.DeleteIfHold = reg.DeleteIfHoldWithTimers
+	}
+	if eb != nil {
+		cfg.LaunchLayers = eb.LaunchLayers
+		cgRoot := eb.CgroupRoot
+		if cgRoot == "" {
+			cgRoot = "/sys/fs/cgroup"
+		}
+		execRoot := eb.Cgroups.Root()
+		cfg.Procs = func(host string) (int, error) {
+			return cgroup.HostProcs(execRoot, host, hostSliceCgroup(cgRoot, host))
+		}
+	}
+	if raw := strings.TrimSpace(getenv("CARLOS_SECRETS_KEY")); raw != "" {
+		if priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY"); err == nil {
+			cfg.ConfigPriv, cfg.ConfigPub = priv, priv.PublicKey()
+			if cfg.SecretsKey == "" {
+				cfg.SecretsKey = raw
+			}
+		}
+	}
+	if cfg.RenderHeld == nil {
+		cfg.RenderHeld = heldRenderer(writes, cfg.ConfigPriv, dataDir, cfg.Box)
+	}
+	optDir := cfg.OptDir
+	cfg.LiveVersion = func(host string) (string, error) { return release.LiveVersion(optDir, host) }
+	pub, perr := release.ParsePublicKey(getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	cfg.ChannelVersion = func(ctx context.Context, s release.Store, rt registry.Route) (string, error) {
+		if perr != nil {
+			return "", perr
+		}
+		return channelVersion(ctx, s, pub, rt)
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+}
+
+// channelVersion is the build the row's channel points at, as adoption
+// resolves it: the account-qualified pointer of the row's account, app and
+// channel ("stable" when the row names none), verified under the release
+// key.
+func channelVersion(ctx context.Context, s release.Store, pub ed25519.PublicKey, rt registry.Route) (string, error) {
+	channel := rt.Channel
+	if channel == "" {
+		channel = "stable"
+	}
+	ptr, err := release.Channel(ctx, s, pub, release.RouteAccount(rt), rt.App, channel)
+	if err != nil {
+		return "", err
+	}
+	return ptr.Version, nil
 }
 
 // movesDataDir is the data directory the moves worker is built with,
@@ -892,6 +975,55 @@ type moveCfg struct {
 	// laneParkTarget's, armed as the revert's (revertLaneArmed). abFault is
 	// its test seam, nil in production.
 	abFault func(point string) error
+
+	// The offline operator move (movesoffline.go; docs/superpowers/plans/
+	// 2026-10-20-offline-operator-move.md, Tasks 3 to 5). armOffline sets
+	// every field below whatever the Phase 1 switch says, and so Box,
+	// OptDir, SecretsKey, RenderHeld and Now above; tests set them by hand.
+	// The sealer (Task 4) and the target (Task 5) read only these, plus the
+	// hibernate coordinates, DataDir, Region, Mirror, Quiesced, Route,
+	// Checkpoint and CarryRequest above.
+	//
+	// OfflineCapable is offlineCapable for this box: false, and every
+	// offline step logs one notice per host and does nothing. Offline is the
+	// keep view reconcile reads (offlineView.keep); the hold needs none.
+	OfflineCapable bool
+	Offline        *offlineView
+	// FenceAs installs, or meets again, an owned activator fence
+	// (activator.Service.FenceAndStopAs under a 2 s deadline,
+	// ErrStopUnproven counted as installed: fenceAsWith); LiftFenceAs lifts
+	// exactly that fence. Nil (no activator): never fenced.
+	FenceAs     func(ctx context.Context, host string, generation uint64, owner string) error
+	LiftFenceAs func(host string, generation uint64, owner string) bool
+	// ReleaseHold opens a row held by op (registry.ReleaseHold, touching the
+	// stage-requested marker when it landed); DeleteIfHold deletes a row
+	// held by op, with its timers rows, in one transaction
+	// (registry.DeleteIfHoldWithTimers). Both answer false when op does not
+	// hold the row. The caller holds provision.WithHostHoldLock.
+	ReleaseHold  func(host, op string) (bool, error)
+	DeleteIfHold func(host, op string) (bool, error)
+	// Registry is this box's registry: TimersFor, ReplaceTimers,
+	// SetNextDue, SetReplication and Get.
+	Registry *registry.Registry
+	// LaunchLayers is the exec backend's composed launch environment for a
+	// row (activator.ExecBackend.LaunchLayers).
+	LaunchLayers func(rt registry.Route) (env map[string]string, instance map[string]bool, shadowed []string, err error)
+	// ConfigPriv and ConfigPub are the deployment's config keypair, parsed
+	// from CARLOS_SECRETS_KEY: ConfigPub seals the files archive, ConfigPriv
+	// opens it and renders the held config. Nil without the key.
+	ConfigPriv *ecdh.PrivateKey
+	ConfigPub  *ecdh.PublicKey
+	// LiveVersion is the build a row's live link names on this box
+	// (release.LiveVersion over OptDir). ChannelVersion is the build the
+	// row's channel points at, as adoption resolves it (channelVersion,
+	// verified under CARLOS_RELEASE_PUBKEY; an error when that key does
+	// not parse).
+	LiveVersion    func(host string) (string, error)
+	ChannelVersion func(ctx context.Context, s release.Store, rt registry.Route) (string, error)
+	// Procs counts the processes left for a host in its exec cgroup and its
+	// nested slice (cgroup.HostProcs). Nil, or an error: unknown, which a
+	// source report records as -1, not stopped.
+	Procs func(host string) (int, error)
 }
 
 // defaultMoveReadyDelta is the readiness bar when
@@ -942,7 +1074,9 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		w.flushPageOutbox(ctx)
 		w.flushLogOutbox(ctx, s)
 	}
-	recs, err := provision.ListAllRecords(ctx, s)
+	// Strict returns exactly ListAllRecords' records and errors, plus the
+	// hosts whose record did not decode, which the offline keep view keeps.
+	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, s)
 	if err != nil {
 		return fmt.Errorf("moves: list records: %w", err)
 	}
@@ -966,7 +1100,23 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 			w.holds.refresh(ctx, s, recs)
 		}
 	}
+	// The offline keep view, from the list this pass read (movesoffline.go).
+	if cfg.Offline != nil {
+		cfg.Offline.refresh(recs, unreadable)
+	}
 	for _, rec := range recs {
+		// An offline operator move is routed first, ahead of the Phase 1
+		// skip and the lost-box gate below: its id makes it look like a
+		// Phase 1 record, which with the switch off is skipped, and it
+		// never reads a host claim (movesoffline.go).
+		if rec.Move.Offline() {
+			if err := w.offlineRound(ctx, s, rec); err != nil {
+				w.logTrouble(rec.Host, err)
+				continue
+			}
+			w.trouble.Delete(rec.Host)
+			continue
+		}
 		// A move closed or replaced by another writer is forgotten by the
 		// move log's memory (movesevents.go). With the switch off the pass
 		// touches no outbox, index or memory of the move log at all (final
@@ -1134,7 +1284,7 @@ const legacyMoveSentence = "this move was started by an older console and has no
 // hasPhase1Into reports whether any Phase 1 move targets region.
 func hasPhase1Into(recs []provision.Record, region string) bool {
 	for _, rec := range recs {
-		if rec.Move != nil && !rec.Move.Legacy() && rec.Move.To == region {
+		if rec.Move != nil && !rec.Move.Legacy() && !rec.Move.Offline() && rec.Move.To == region {
 			return true
 		}
 	}

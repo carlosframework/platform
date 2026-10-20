@@ -57,6 +57,7 @@ route GET /api/cli/apps/{account}/{app}/geo
 route GET /api/cli/apps/{account}/{app}/instances
 route GET /api/cli/apps/{account}/{app}/instances/{host}
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move
+route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}
 route GET /api/cli/apps/{account}/{app}/ledgers
 route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head
@@ -185,6 +186,12 @@ route GET /api/cli/apps/{account}/{app}/instances/{host}/updates
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut
+route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline
+route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/abort
+route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/finish
+route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/flip
+route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open
+route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/seal
 route POST /api/cli/apps/{account}/{app}/instances/{host}/retry
 route POST /api/cli/apps/{account}/{app}/instances/{host}/runs
 route POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack

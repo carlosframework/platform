@@ -529,11 +529,21 @@ var exemptFromLegacyPin = map[string]bool{
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":     true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": true,
 	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/move":   true,
-	"GET /api/cli/apps/{account}/{app}/sidecars":                   true,
-	"POST /api/cli/apps/{account}/{app}/sidecars":                  true,
-	"GET /api/cli/apps/{account}/{app}/sidecars/{name}":            true,
-	"DELETE /api/cli/apps/{account}/{app}/sidecars/{name}":         true,
-	"POST /api/cli/apps/{account}/{app}/sidecars/{name}/wake":      true,
+	// The offline operator move's doors: each is operator-only behind
+	// moveOperatorGate (a service token meets the family's 404), and
+	// refuses with MV-O20 on a console with host claims or Phase 1 on.
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline":         true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline":        true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/seal":   true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/flip":   true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open":   true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/finish": true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/abort":  true,
+	"GET /api/cli/apps/{account}/{app}/sidecars":                              true,
+	"POST /api/cli/apps/{account}/{app}/sidecars":                             true,
+	"GET /api/cli/apps/{account}/{app}/sidecars/{name}":                       true,
+	"DELETE /api/cli/apps/{account}/{app}/sidecars/{name}":                    true,
+	"POST /api/cli/apps/{account}/{app}/sidecars/{name}/wake":                 true,
 	// The platform's GeoIP lookup (geoip spec §11.1) is new access on the
 	// analytics read's footing: it did not exist before service principals,
 	// and the app itself is the consumer (a batch job or a webhook handler

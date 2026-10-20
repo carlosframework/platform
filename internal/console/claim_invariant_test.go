@@ -87,6 +87,10 @@ type claimRefusalFixture struct {
 	msg    string
 }
 
+// claimOfflineMoveUnsupportedMsg is MV-O20, what every offline move door
+// answers on a console with host claims or Phase 1 moves on (offlineGate).
+const claimOfflineMoveUnsupportedMsg = "offline moves are not available while host claims or Phase 1 moves are on"
+
 // claimUnsupported is the closed list of operations an enabled console
 // refuses on purpose, keyed by the exact message production answers. Only
 // these may be a refused fixture; every other app mutator is a door that
@@ -97,6 +101,8 @@ var claimUnsupported = map[string]string{
 	claimHostResolveUnsupportedMsg: "host-loss declaration/readmission changes claim roots; the existing service has no scoped lifecycle grant in this slice",
 	claimMoveUnsupportedMsg: "instance move request, cut and abort rewrite the record's move journal, " +
 		"which only the unbuilt host-claim Moves protocol may do under its own operation",
+	claimOfflineMoveUnsupportedMsg: "the offline operator move (MV-O20) is only for consoles with host claims and Phase 1 moves off; " +
+		"every offline door, the status view included, refuses after its operator gate and before it reads evidence or writes the record",
 	claimRefusalText(errClaimAliasDetachUnsupported): "removing an alias-only marker needs its own conditional effect operation; " +
 		"a first-route detach retires its record and is a door",
 	claimRefusalText(errClaimAliasCapabilitiesUnsupported): "wildcard and catch-all claims are written only by the legacy capability path",

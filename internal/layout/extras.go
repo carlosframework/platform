@@ -321,6 +321,17 @@ func FlatLeftovers(dataDir, host string, hosts []string) []string {
 	return ours
 }
 
+// RawInstanceDir is a nested host's instance directory through the raw
+// directory behind the /data/instances bind mount, for a caller outside this
+// package that renames entries out of it. The offline operator move parks a
+// nested source's contents this way (docs/superpowers/plans/2026-10-20-
+// offline-operator-move.md, Task 3): a rename through the mount answers
+// EXDEV, as the pass's own renames would (Artifact). rename(2) and lstat(2)
+// act on names, never on what a planted link points at; a caller uses only
+// those and a listing of the directory itself, and never follows a link
+// beneath it.
+func RawInstanceDir(dataDir, host string) string { return rawInstanceDir(dataDir, host) }
+
 // platformNames are the entries the platform itself keeps directly under
 // the data directory. UnattributedEntries leaves them out of its report.
 var platformNames = map[string]bool{
@@ -328,6 +339,10 @@ var platformNames = map[string]bool{
 	"instances": true, ".instances": true, "layout": true, "system": true,
 	"moves": true, ".moves": true, ".hostexec": true, "litestream.env": true,
 	"lost+found": true,
+	// The offline operator move's park directory: local state it renames
+	// aside, never deletes (docs/superpowers/plans/2026-10-20-offline-
+	// operator-move.md).
+	".offline-moves": true,
 }
 
 // UnattributedEntries lists the entries directly under dataDir that no

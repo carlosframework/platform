@@ -1457,6 +1457,14 @@ var reconcileMu sync.Mutex
 // not hide an instance-side one, and neither must stop the other running —
 // each pass is independently safe to run and independently valuable.
 func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig) error {
+	return reconcileSerializedWith(ctx, s, reg, cfg, armedMovesWorker.Load())
+}
+
+// reconcileSerializedWith is reconcileSerialized with the moves worker whose
+// offline hooks the pass takes (movesoffline.go): the armed worker in the
+// agent, a box's own worker in a test. A nil worker, or one on a box that
+// cannot take part in an offline move, adds nothing.
+func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig, w *movesWorker) error {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
 	// A fresh row is minted at the layout this box's intent names
@@ -1477,6 +1485,17 @@ func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Reg
 	// Move holds (moves spec §9.6): participant rows minted held and kept.
 	// Unchanged with the Phase 1 switch off.
 	cfg = withMovesHolds(cfg)
+	// Offline move holds: the hold from the record alone, the keep from the
+	// view, which is read here first if no listing has been read yet or the
+	// last one failed, so keep never fails closed on a box whose listing
+	// reads. Nothing on a box that cannot take part, and nothing where
+	// Phase 1's hooks are set.
+	if w != nil && w.cfg.OfflineCapable && w.cfg.Offline != nil {
+		if !w.cfg.Offline.built() || w.cfg.Offline.failed() {
+			refreshOfflineView(ctx, s, w.cfg.Offline)
+		}
+		cfg = withOfflineHolds(cfg, offlineHold(w.cfg), w.cfg.Offline)
+	}
 	// Runs ride this pass's record reads (run spec §5.2): the worker notes
 	// every in-scope record with a run, and acts after the pass.
 	cfg = withRunsHook(cfg)
@@ -2618,6 +2637,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// runs before the first moves pass, and an unbuilt view freezes every
 	// host (moves spec §9.4). Nothing with the Phase 1 switch off.
 	refreshMovesHolds(ctx, store)
+	// The offline keep view, likewise before any reconcile pass: once it is
+	// read, keep answers false for every host with no offline move, so the
+	// first pass removes what it always has (movesoffline.go).
+	refreshOfflineView(ctx, store, armedOfflineView())
 	// carlos run's boot pass (run spec §5.2, index item 2): reconcile's
 	// first pass is a minute away and the CLI expires a run at 60 s.
 	runRunsBootPass(ctx)

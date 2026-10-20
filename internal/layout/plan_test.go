@@ -150,6 +150,69 @@ func TestRawRunDirIsTheDottedRawSocketTree(t *testing.T) {
 	}
 }
 
+// NestedPlatformNames is exactly the plan's raw-directory names (every
+// nested artifact the pass moves into the instance directory, the socket
+// aside) plus the generation markers, litestream's stock meta directory and
+// the adoption record; and it covers every name a nested plan's artifacts
+// land at in the raw directory, so no platform file of the layout pass can
+// reach an app archive.
+func TestNestedPlatformNamesAreThePlansRawNames(t *testing.T) {
+	const h = "h.example.com"
+	got := NestedPlatformNames(h)
+	want := map[string]bool{
+		h + ".db": true, h + ".db-wal": true, h + ".db-shm": true, h + ".db.corrupt": true,
+		h + ".env": true, h + "-sidecar.env": true, h + ".config.env": true,
+		".activator-" + h + ".db-litestream": true, ".files-gen": true,
+		h + ".db.gen": true, h + ".db-litestream": true, h + ".instance-key-adoption.json": true,
+		h + ".db.seed":    true,
+		"launch.run.json": true, "launch.seed.json": true, "launch.sidecar.json": true, "launch.cmd.json": true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("NestedPlatformNames = %v, want %v", got, want)
+	}
+	for n := range want {
+		if !got[n] {
+			t.Errorf("%s missing", n)
+		}
+	}
+	p, err := PlanFor("/data", "/run/carlos", h, ModeNested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := rawInstanceDir("/data", h)
+	for _, a := range p.Artifacts {
+		if filepath.Dir(a.Dst) == raw && !got[filepath.Base(a.Dst)] {
+			t.Errorf("artifact %s lands at %s, which NestedPlatformNames does not name", a.Name, a.Dst)
+		}
+		if a.Name == "socket" && got[filepath.Base(a.Dst)] {
+			t.Errorf("the socket is in the run directory, not the instance directory")
+		}
+	}
+}
+
+// IsNestedPlatformName is NestedPlatformNames plus a generation's launch
+// descriptor exactly as instancectl.GenLaunchFileName writes it; anything
+// shaped almost like one is the app's.
+func TestIsNestedPlatformNameMatchesGenerationLaunchFilesExactly(t *testing.T) {
+	const h = "h.example.com"
+	for name := range NestedPlatformNames(h) {
+		if !IsNestedPlatformName(h, name) {
+			t.Errorf("%s: not a platform name", name)
+		}
+	}
+	for _, name := range []string{"launch.gen.0.json", "launch.gen.7.json", "launch.gen.18446744073709551615.json"} {
+		if !IsNestedPlatformName(h, name) {
+			t.Errorf("%s: not a platform name", name)
+		}
+	}
+	for _, name := range []string{h, "launch.gen.json", "launch.gen..json", "launch.gen.07.json", "launch.gen.-1.json", "launch.gen.7.json.bak",
+		"launch.gen.7", "xlaunch.gen.7.json", "launch.gen.x.json", "launch.gen.18446744073709551616.json", "launch.other.json", h + "-blobs", "uploads"} {
+		if IsNestedPlatformName(h, name) {
+			t.Errorf("%s: taken for a platform name", name)
+		}
+	}
+}
+
 func TestPlanForRefusesBadInput(t *testing.T) {
 	if _, err := PlanFor("/data", "/run/carlos", "h.example.com", Mode("sideways")); err == nil {
 		t.Error("unknown mode accepted")

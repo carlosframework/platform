@@ -104,6 +104,98 @@ func TestBuildIsDeterministicAndExcludesTheMarker(t *testing.T) {
 	}
 }
 
+// BuildFiltered over a nested-shaped directory leaves out exactly what
+// skip accepts (a top-level file, a top-level directory with everything
+// under it, and a symlink, which unskipped would refuse the walk), never
+// asks about env, and writes byte for byte the archive Build writes over a
+// flat directory holding only the app's files; that archive extracts flat
+// and its extraction digests to the same plaintext. Build is BuildFiltered
+// with a nil skip.
+func TestBuildFilteredLeavesOutWhatSkipAccepts(t *testing.T) {
+	flat, env := filesFixture(t)
+	nested := filepath.Join(t.TempDir(), "nested")
+	if err := os.CopyFS(nested, os.DirFS(flat)); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"a.txt", "sub", "sub/b.bin", "env", "sub/env", "sub/env/x", ".files-gen"} {
+		info, err := os.Lstat(filepath.Join(flat, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(nested, rel), info.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(t, filepath.Join(nested, "h.db"), []byte("database"), 0o600)
+	if err := os.MkdirAll(filepath.Join(nested, ".activator-h.db-litestream", "ltx", "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(nested, ".activator-h.db-litestream", "ltx", "0", "f.ltx"), []byte("ltx"), 0o600)
+	if err := os.Symlink("/etc/passwd", filepath.Join(nested, "h.config.env")); err != nil {
+		t.Fatal(err)
+	}
+	// A nested file that shares a skipped name below the top level is kept.
+	mustWrite(t, filepath.Join(nested, "sub", "h.db"), []byte("an app file"), 0o644)
+	mustWrite(t, filepath.Join(flat, "sub", "h.db"), []byte("an app file"), 0o644)
+	platform := map[string]bool{"h.db": true, ".activator-h.db-litestream": true, "h.config.env": true}
+	var asked []string
+	skip := func(rel string) bool {
+		asked = append(asked, rel)
+		return !strings.Contains(rel, "/") && platform[rel]
+	}
+	if _, _, _, err := Build(nested, env, io.Discard); !errors.Is(err, ErrSpecialFile) {
+		t.Fatalf("unfiltered, the symlink should refuse the walk: %v", err)
+	}
+	var got, want bytes.Buffer
+	plain, entries, n, err := BuildFiltered(nested, env, skip, &got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wplain, wentries, wn, err := Build(flat, env, &want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain != wplain || n != wn || len(entries) != len(wentries) || !bytes.Equal(got.Bytes(), want.Bytes()) {
+		t.Fatalf("filtered %s %d %v, flat %s %d %v", plain, n, entries, wplain, wn, wentries)
+	}
+	for _, rel := range asked {
+		if strings.HasPrefix(rel, ".activator-h.db-litestream/") {
+			t.Fatalf("asked about %q inside a skipped directory", rel)
+		}
+	}
+	if !slicesContains(asked, "sub/h.db") || !slicesContains(asked, "h.db") {
+		t.Fatalf("asked %v", asked)
+	}
+	// Extract flat, then digest the extraction as Build would.
+	parent := t.TempDir()
+	files, outEnv := filepath.Join(parent, "h"), filepath.Join(parent, "h.env")
+	if err := Extract(bytes.NewReader(got.Bytes()), files, outEnv); err != nil {
+		t.Fatal(err)
+	}
+	if p, _, _, err := PlainDigest(files, outEnv); err != nil || p != plain {
+		t.Fatalf("extraction digests to %s (%v), want %s", p, err, plain)
+	}
+	for _, name := range []string{"h.db", ".activator-h.db-litestream", "h.config.env"} {
+		if _, err := os.Lstat(filepath.Join(files, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s extracted: %v", name, err)
+		}
+	}
+	// A nil skip is Build.
+	var nilSkip bytes.Buffer
+	if p, _, _, err := BuildFiltered(flat, env, nil, &nilSkip); err != nil || p != wplain || !bytes.Equal(nilSkip.Bytes(), want.Bytes()) {
+		t.Fatalf("nil skip: %s %v", p, err)
+	}
+}
+
+func slicesContains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
 func mustDecode(t *testing.T, b []byte) io.Reader {
 	t.Helper()
 	zr, err := zstd.NewReader(bytes.NewReader(b))
@@ -828,6 +920,45 @@ func TestExtractWithoutEnvLeavesNoEnv(t *testing.T) {
 	}
 	if p2, _, _, _ := PlainDigest(out, stale); p2 != plain {
 		t.Fatal("plain differs")
+	}
+}
+
+// A small archive handed over in a *bytes.Buffer (under the decoder's
+// 128 KiB shortcut for a reader with Bytes() and Len()) is read as a
+// stream like any other: Extract, the decode Verify runs, and Verify itself
+// accept it, rather than finding the whole archive still unread after it.
+func TestASmallArchiveInABytesBufferExtractsAndVerifies(t *testing.T) {
+	dir, env := filesFixture(t)
+	var tarz bytes.Buffer
+	plain, entries, n, err := Build(dir, env, &tarz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tarz.Len() >= 128<<10 {
+		t.Fatalf("fixture: %d bytes is not under 128 KiB", tarz.Len())
+	}
+	raw := append([]byte(nil), tarz.Bytes()...)
+	parent := t.TempDir()
+	files, envOut := filepath.Join(parent, "h"), filepath.Join(parent, "h.env")
+	if err := Extract(bytes.NewBuffer(append([]byte(nil), raw...)), files, envOut); err != nil {
+		t.Fatalf("Extract from a *bytes.Buffer: %v", err)
+	}
+	if got, _, _, err := PlainDigest(files, envOut); err != nil || got != plain {
+		t.Fatalf("the extraction digests to %s (%v), want %s", got, err, plain)
+	}
+	m := Manifest{V: ManifestVersion, Op: "mv_x", Plain: plain, Bytes: n, Entries: entries, Chunk: ChunkSize}
+	if got, err := verifyStream(bytes.NewBuffer(append([]byte(nil), raw...)), m); err != nil || got != plain {
+		t.Fatalf("verifyStream from a *bytes.Buffer: %s, %v", got, err)
+	}
+	pub, priv, b := keys(t)
+	var sealed bytes.Buffer
+	key, sealedSHA, err := Seal(bytes.NewReader(raw), pub, b, &sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Sealed, m.SealedDataKey = sealedSHA, key
+	if err := Verify(&sealed, m, priv, b); err != nil {
+		t.Fatalf("Verify from a *bytes.Buffer: %v", err)
 	}
 }
 

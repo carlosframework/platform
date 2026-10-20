@@ -9,6 +9,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -162,12 +163,35 @@ type edgeHeadroom struct {
 const capRegionHA1 = "region-ha-1"
 
 // edgesFileCapabilities publishes region-ha-1 only when CARLOS_REGION_HA is
-// set to something other than "" or "0".
+// set to something other than "" or "0". offline-move-1 is added per pass
+// by withOfflineCapability.
 func edgesFileCapabilities(getenv func(string) string) []string {
 	if !regionHAEnabled(getenv) {
 		return nil
 	}
 	return []string{capRegionHA1}
+}
+
+// withOfflineCapability is caps with offline-move-1 when capable. The loop
+// passes armedOfflineCapable(): the armed moves worker's own answer, the one
+// the reconcile hooks act on, so a box never publishes the capability
+// without the hold that makes it safe (a target that published it with no
+// armed worker would mint a landing row ready). caps is not modified.
+func withOfflineCapability(caps []string, capable bool) []string {
+	if !capable {
+		return caps
+	}
+	return append(slices.Clone(caps), capOfflineMove1)
+}
+
+// headroomCapabilities is what headroomFor is asked about: region HA's
+// capability alone. offline-move-1 publishes no headroom, so a box that
+// gains only it publishes the file it always has, plus the one string.
+func headroomCapabilities(caps []string) []string {
+	if slices.Contains(caps, capRegionHA1) {
+		return caps
+	}
+	return nil
 }
 
 // awakeCount is how many routes this box has running now. An error reads
@@ -815,6 +839,9 @@ func edgesFileLoop(reg *registry.Registry) {
 		BoxID:                 box,
 		Capabilities:          edgesFileCapabilities(os.Getenv),
 	}
+	// The flag-derived capabilities; offline-move-1 joins them on each pass
+	// once the moves worker is armed and capable.
+	baseCaps := ident.Capabilities
 	dataDir := provisionTickConfig(os.Getenv).DataDir
 	optDir := release.OptDir()
 	// The local floor files this file publishes are refreshed hourly by
@@ -859,7 +886,8 @@ func edgesFileLoop(reg *registry.Registry) {
 		if state.timed() {
 			eip = readPublicIP()
 		}
-		ident.Headroom = headroomFor(ident.Capabilities, dataDir, reg)
+		ident.Capabilities = withOfflineCapability(baseCaps, armedOfflineCapable())
+		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
 		ident = withSeedsFields(ident, dataDir, optDir)
 		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims)

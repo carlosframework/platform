@@ -135,3 +135,24 @@ func TestBuildRefusalsCarryTheirPath(t *testing.T) {
 		})
 	}
 }
+
+// A FIFO (a platform socket or pipe in a nested instance directory) that
+// skip accepts is never opened or typed: BuildFiltered archives around it.
+// The same FIFO unskipped is refused, naming it.
+func TestBuildFilteredNeverTypesASkippedFIFO(t *testing.T) {
+	files := t.TempDir()
+	if err := os.WriteFile(filepath.Join(files, "a"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(files, "app.fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var pe *PathError
+	if _, _, _, err := BuildFiltered(files, "", nil, io.Discard); !errors.Is(err, ErrSpecialFile) || !errors.As(err, &pe) || pe.Path != "app.fifo" {
+		t.Fatalf("unskipped FIFO: %v", err)
+	}
+	_, entries, _, err := BuildFiltered(files, "", func(rel string) bool { return rel == "app.fifo" }, io.Discard)
+	if err != nil || len(entries) != 1 || entries[0].Path != "files/a" {
+		t.Fatalf("skipped FIFO: %v %v", entries, err)
+	}
+}
