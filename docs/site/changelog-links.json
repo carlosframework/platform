@@ -1,5 +1,46 @@
 {
   "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "v0.28.4": {
+    "Console invites now arrive.": [
+      "design-console-invite-delivery"
+    ],
+    "An account can have 20 invites waiting at most, and send 20 an hour.": [
+      "design-console-invite-delivery"
+    ],
+    "Console email can switch itself on.": [
+      "design-console-invite-delivery"
+    ],
+    "Sending also needs a grant that is off by default.": [
+      "design-console-invite-delivery"
+    ],
+    "With `CARLOS_HOST_CLAIM` on, the console sends no email.": [
+      "design-console-invite-delivery"
+    ],
+    "`carlos system install-channel --policy` now also takes `--identity`.": [
+      "claim-untagged-pointer"
+    ]
+  },
+  "v0.28.3": {
+    "`carlos system install-channel --policy` prepares a box that is already running for host claims.": [
+      "claim-prev-rehearsal"
+    ]
+  },
+  "v0.28.2": {
+    "Three new `carlos system claims` commands prepare a box for host claims.": [
+      "claim-step6-artifacts"
+    ]
+  },
+  "v0.28.1": {
+    "A box can publish its identity record by hand.": [
+      "box-publish-record"
+    ],
+    "A box that has not reported for a day drops out of status.": [
+      "region-ha-2b-build"
+    ],
+    "Each box gets an idle join unit.": [
+      "region-ha-2b-build"
+    ]
+  },
   "v0.28.0": {
     "`carlos run` runs one of your app's commands against one instance.": [
       "carlos-run"
