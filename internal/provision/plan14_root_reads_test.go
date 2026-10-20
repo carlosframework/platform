@@ -933,6 +933,15 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-guard-umask.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay adopt-unit-root-pass-315 (amadan #315: a non-root agent
+	// hands a named unit's routes to the root pass), loaded last. PROPOSED-315,
+	// ruling asked of the census owner on #280: adoptHost re-pinned at its
+	// class, type passConfig gains a bool, and unitServed (new) classified
+	// with processGroup, whose membership it inverts. Both envelopes
+	// re-pinned. It adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-adopt-unit-root-pass-315.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	seal = "53b3cbb6f46d657ce32f49dad84dae79316c80da949ccf37273833eef5c5b2d7"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)

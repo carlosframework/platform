@@ -66,6 +66,32 @@ func processGroup(reg *registry.Registry, bound registry.Route) []registry.Route
 	return out
 }
 
+// unitServed reports whether rt's process is a unit an operator named: rt
+// names one itself, or rt is in the processGroup of a route that does. A
+// registry that cannot be listed answers true, so a RootRestartsUnits pass
+// hands the route to root rather than stamp a build the unit may not run.
+func unitServed(reg *registry.Registry, rt registry.Route) bool {
+	if rt.Unit != "" {
+		return true
+	}
+	up := upstream(rt)
+	if up == "" {
+		return false
+	}
+	all, err := reg.List()
+	if err != nil {
+		return true
+	}
+	for _, r := range all {
+		if r.Host != rt.Host && r.Unit != "" && r.App == rt.App &&
+			RouteAccount(r) == RouteAccount(rt) && upstream(r) == up &&
+			routeChannel(r) == routeChannel(rt) {
+			return true
+		}
+	}
+	return false
+}
+
 // rollbackGroup puts every group route whose link names the rejected version
 // onto restored (what bound now runs), stamps it to match, and returns bound
 // and every group host: the hosts writeGroupRefusals refuses. restored ""

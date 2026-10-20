@@ -1295,14 +1295,19 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps,
 		// DO NOT add the platform self-update here either: the system leg
 		// lives in the fast loop and re-observes hourly on its own, so an
 		// hourly call here would only double the pointer read.
-		if err := release.Pass(ctx, reg, store, pub, optDir, restart,
+		//
+		// agentUnitsOption hands named units to root when this process is
+		// not root (issue #315), which leaves WithStartUnit and
+		// WithRollbackRestart to an agent run as root.
+		opts := append([]release.PassOption{
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
 			release.RestartHibernating(restart),
 			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)),
 			release.WithRollbackRestart(agentRollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)),
 			release.WithProofGate(agentProofGate()), release.WithHostWrites(writes),
 			release.WithDigestRatchet(pointerRatchet(false, optDir, dataDir(), os.Getenv)),
-			updatesPassOption(dataDir(), false)); err != nil {
+			updatesPassOption(dataDir(), false)}, agentUnitsOption()...)
+		if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
@@ -1727,9 +1732,10 @@ func stageMarkerRequester(dd string) func(host, ver string, err error) {
 		}
 		// One line for every cause the marker relays (Task 12a): a build
 		// this process cannot stage, an install request only root
-		// resolves (ErrInstallRequestNeedsRoot), and a held wake's target
-		// only root installs. The throttle does not carry the cause.
-		log.Printf("agent: %s needs a root pass for %s (a build only root can stage or install, or an install request only root resolves); asked for one", host, ver)
+		// resolves (ErrInstallRequestNeedsRoot), a named unit only root
+		// restarts (ErrUnitRestartNeedsRoot), and a held wake's target only
+		// root installs. The throttle does not carry the cause.
+		log.Printf("agent: %s needs a root pass for %s (a build only root can stage or install, a unit only root can restart, or an install request only root resolves); asked for one", host, ver)
 	})
 }
 
@@ -2020,8 +2026,11 @@ type restartFailure struct {
 // did not already need, and it cannot fire for a sleeper: only an
 // ERRORED restart reaches it, and every arm that can meet a sleeping
 // route swallows its failure.
+//
+// unitsOption hands named units to root when this process is not root
+// (issue #315); see agentUnitsOption.
 func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart, start func(string) error) []release.PassOption {
-	return []release.PassOption{
+	return append([]release.PassOption{
 		release.BakeDir(dd),
 		release.OnStageBlocked(stageReq),
 		release.RestartHibernating(restart),
@@ -2031,7 +2040,22 @@ func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart
 		// resolves. The book is opened per pass, not here: these options are
 		// built once per agent run.
 		updatesPassOption(dd, false),
+	}, agentUnitsOption()...)
+}
+
+// agentRunsAsRoot is the agent's euid test, a seam for tests.
+var agentRunsAsRoot = func() bool { return os.Geteuid() == 0 }
+
+// agentUnitsOption is release.RootRestartsUnits for an agent that is not
+// root (issue #315). carlos-edge.service runs as User=carlos, and systemd
+// refuses that user a restart of any unit a route names, so a named-unit
+// route goes to the root pass through the stage relay before anything moves.
+// An agent run as root restarts the unit itself, as before.
+func agentUnitsOption() []release.PassOption {
+	if agentRunsAsRoot() {
+		return nil
 	}
+	return []release.PassOption{release.RootRestartsUnits()}
 }
 
 // fastMembers computes the fast set for one tick — the routes with a reason

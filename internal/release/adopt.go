@@ -86,6 +86,11 @@ type passConfig struct {
 	// is consulted for them at all.
 	restartHibernating func(host string) error
 
+	// unitsToRoot hands every route that names its own unit to the root pass
+	// before anything is staged or repointed (RootRestartsUnits). false, the
+	// default and RunAdopt's, restarts the named unit in this pass.
+	unitsToRoot bool
+
 	// startUnit is consulted ONLY on adoptHost's restart-failure rollback
 	// path, after the symlink has gone back (WithStartUnit). nil — every
 	// call site that does not pass the option, and every existing test —
@@ -153,6 +158,40 @@ type FailedBuild func(acct, app, build, host string, served bool) bool
 // callback only asks for root's pass, and the version is the request's T as
 // this pass sees it. Never shown to members.
 var ErrInstallRequestNeedsRoot = errors.New("release: an install request waits for root's pass to resolve it")
+
+// ErrUnitRestartNeedsRoot is what a RootRestartsUnits pass hands
+// OnStageBlocked's callback for a route that names its own unit: nothing
+// failed, and the version is the build root's pass should install. Never
+// shown to members.
+var ErrUnitRestartNeedsRoot = errors.New("release: a route's named unit is restarted by root's pass")
+
+// RootRestartsUnits is for a pass whose process cannot restart a unit an
+// operator named (issue #315): the agent's in-process loops when they do not
+// run as root. carlos-edge.service is User=carlos, and systemd refuses it
+// ("Interactive authentication required") for console.service and every
+// other route.Unit. Before this option such a pass repointed the live link,
+// failed the restart, read the refusal as a broken build, rolled back,
+// poisoned the version and tried to start the old build over a process that
+// had never stopped.
+//
+// With it, a route that names its unit, and every route in that unit's
+// process group (processGroup: same account, app, channel and upstream), is
+// handed to root before anything is staged or repointed, through
+// OnStageBlocked with ErrUnitRestartNeedsRoot, the way a build this process
+// cannot stage is. The live links keep naming the running build, so no
+// sibling is stamped with a build the unit does not run. Nothing is poisoned
+// and no refusal is recorded; root's
+// pass stages, repoints, restarts and stamps. Every hold, refusal and proof
+// check before the hand-off still applies, so root is only asked for a build
+// this pass would have installed.
+//
+// Lifecycle host writes (WithHostWrites) restart through the selected
+// receiver instead, so the option does nothing under them. Nor for a route
+// this pass would not restart (restart nil: a sleeper on a pass without
+// RestartHibernating, a sidecar).
+func RootRestartsUnits() PassOption {
+	return func(c *passConfig) { c.unitsToRoot = true }
+}
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
 // line per expired canary/* route the call sees, written to w.
@@ -1481,6 +1520,15 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// so an unproven build is neither downloaded nor relayed to root.
 	verdict, admitted := cfg.proof.admit(ctx, s, optDir, rt, sel, cur)
 	if !admitted {
+		return
+	}
+	// A named unit this process cannot restart is root's (RootRestartsUnits),
+	// and so is every route its process serves: ask for root's pass and touch
+	// nothing. Silent on the tick; the requester logs each request it writes.
+	if cfg.unitsToRoot && restart != nil && !cfg.hostWrites.Enabled && unitServed(reg, rt) {
+		if cfg.stageBlocked != nil {
+			cfg.stageBlocked(rt.Host, ver, ErrUnitRestartNeedsRoot)
+		}
 		return
 	}
 	// The evidence that authorizes ver (settings spec §4.1). Only today's
