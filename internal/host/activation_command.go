@@ -19,7 +19,7 @@ const activationClaimsUsage = `usage: carlos system claims <command> [flags]
   fence-credentials  --source FILE --bucket B --aws-region R --role ARN
   console-config     --roster FILE --expect-revision N --bucket B --console-id ID --public-key K [--enable-console-runtime]
   console-report     --bucket B --aws-region R --expect-revision N --console-id ID --public-key K
-  install-console    --identity FILE --source FILE --bucket B --aws-region R --public-key K
+  install-console    --identity FILE --source FILE --bucket B --aws-region R --public-key K [--upgrade --from SHA256]
   install-control
 
 For commands that write, add --dry-run to validate and print the planned operation without writing.

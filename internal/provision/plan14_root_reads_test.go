@@ -981,6 +981,20 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-armed-box-updates.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay install-console-upgrade (claims install-console
+	// --upgrade --from: a guard-armed box's protected console can be
+	// replaced, not only installed once), loaded last.
+	// census-ruling-install-console-upgrade: RULED by platform-d8, accepted as proposed at da0a33b7 and b913bb65
+	// (docs/superpowers/notes/census-proposal-install-console-upgrade.md).
+	// runSystemClaims is re-pinned at its class, consoleSlotHolds's read
+	// moves into consoleSlotSHA, and upgradeProtectedConsole and
+	// writeConsoleTemp are new, all authority G,J4. Round 2 (Astra's
+	// review): readConsoleSource's read moves into readConsoleSourceFile,
+	// and consoleDigest and consoleCounter.Read are new, also G,J4. No
+	// legacy row; the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-install-console-upgrade.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

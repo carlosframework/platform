@@ -45,7 +45,12 @@ func runSystemClaims(args []string, out io.Writer) error {
 	role := fs.String("role", "", "")
 	outPath := fs.String("out", "", "")
 	identityPath := fs.String("identity", "", "")
+	upgrade := fs.Bool("upgrade", false, "")
+	from := fs.String("from", "", "")
 	if err := fs.Parse(args[1:]); err != nil || len(fs.Args()) != 0 {
+		return errActivation
+	}
+	if upgradeFlagsRefused(args[0], fs, *upgrade, *from) {
 		return errActivation
 	}
 	ctx := context.Background()
@@ -279,11 +284,15 @@ func runSystemClaims(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		tag, sha, got, err := runInstallConsole(ctx, store, pub, *identityPath, *source, consoleInstallDir, version.Build, runtime.GOOS+"-"+runtime.GOARCH, *dry)
+		tag, sha, got, err := runInstallConsole(ctx, store, pub, *identityPath, *source, consoleInstallDir, version.Build, runtime.GOOS+"-"+runtime.GOARCH, *from, *dry)
 		if err != nil {
 			return err
 		}
-		return encode(map[string]any{"dry_run": *dry, "release_tag": tag, "sha256": sha, "source": *source, "path": got.Path, "previous": got.Previous, "already_installed": got.Already, "mode": "0755"})
+		result := map[string]any{"dry_run": *dry, "release_tag": tag, "sha256": sha, "source": *source, "path": got.Path, "previous": got.Previous, "already_installed": got.Already, "mode": "0755"}
+		if *upgrade {
+			result["upgraded"], result["from"], result["previous_sha"] = true, got.From, got.PreviousSHA
+		}
+		return encode(result)
 	case "install-control":
 		if err := verifyOfflineRootMigration(ctx); err != nil {
 			return err
@@ -295,6 +304,15 @@ func runSystemClaims(args []string, out io.Writer) error {
 	default:
 		return errActivation
 	}
+}
+
+// upgradeFlagsRefused reports whether parsed flags misuse --upgrade and
+// --from: they belong to install-console and come together, so anything
+// else is refused as an unknown flag was before them.
+func upgradeFlagsRefused(command string, fs *flag.FlagSet, upgrade bool, from string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == "upgrade" || f.Name == "from" })
+	return set && (command != "install-console" || !upgrade || from == "")
 }
 
 // activationRunner is claims run's runner. Its sums key is the vendor's

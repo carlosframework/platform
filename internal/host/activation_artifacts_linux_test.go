@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -232,6 +233,128 @@ func TestInstallConsoleRefusesWithoutRoot(t *testing.T) {
 	}
 }
 
+func TestInstallConsoleUpgradeRefusesWithoutRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("runs as non-root")
+	}
+	body := []byte("console build")
+	src := filepath.Join(t.TempDir(), "console")
+	if err := os.WriteFile(src, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "protected")
+	for _, dry := range []bool{true, false} {
+		if _, err := upgradeProtectedConsole(dir, src, artifactSHA(body), artifactSHA([]byte("old")), dry); err == nil {
+			t.Fatal("upgraded without root")
+		}
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatal("refusal created the directory", err)
+	}
+}
+
+// consoleDigest refuses more than consoleMaxBytes, by size or by bytes read
+// (a pipe reports size 0), and an upgrade refuses a source path inside the
+// console directory before reading anything.
+func TestConsoleDigestRefusesOversized(t *testing.T) {
+	big := filepath.Join(t.TempDir(), "big")
+	if err := os.WriteFile(big, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(big, consoleMaxBytes+2); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := consoleDigest(f); err == nil {
+		t.Fatal("hashed an oversized file")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	go func() {
+		buf := make([]byte, 1<<20)
+		for n := int64(0); n <= consoleMaxBytes; n += int64(len(buf)) {
+			if _, err := w.Write(buf); err != nil {
+				break
+			}
+		}
+		w.Close()
+	}()
+	if _, err := consoleDigest(r); err == nil {
+		t.Fatal("hashed an oversized stream")
+	}
+	small := filepath.Join(t.TempDir(), "small")
+	if err := os.WriteFile(small, []byte("console build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, err := os.Open(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, err := consoleDigest(s); err != nil || got != artifactSHA([]byte("console build")) {
+		t.Fatal(got, err)
+	}
+}
+
+// --upgrade and --from are install-console's, and come together; anywhere
+// else they are refused before any input is read, as unknown flags were.
+func TestClaimsUpgradeFlagsBelongToInstallConsole(t *testing.T) {
+	sha := artifactSHA([]byte("old"))
+	for _, args := range [][]string{
+		{"install-console", "--upgrade"},
+		{"install-console", "--from", sha},
+		{"install-console", "--upgrade=false", "--from", sha},
+		{"install-console", "--upgrade", "--from", ""},
+		{"install-console", "--upgrade=false"},
+		{"inspect", "--upgrade", "--from", sha},
+		{"console-report", "--from", sha},
+	} {
+		var out bytes.Buffer
+		if err := runSystemClaims(args, &out); !errors.Is(err, errActivation) || out.Len() != 0 {
+			t.Fatal("accepted", args, err, out.String())
+		}
+	}
+	parse := func(args ...string) *flag.FlagSet {
+		fs := flag.NewFlagSet("claims", flag.ContinueOnError)
+		fs.Bool("upgrade", false, "")
+		fs.String("from", "", "")
+		fs.String("source", "", "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return fs
+	}
+	for _, tc := range []struct {
+		command string
+		args    []string
+		upgrade bool
+		from    string
+		refused bool
+	}{
+		{"install-console", []string{"--source", "x"}, false, "", false},
+		{"inspect", nil, false, "", false},
+		{"install-console", []string{"--upgrade", "--from", sha}, true, sha, false},
+		{"install-console", []string{"--upgrade"}, true, "", true},
+		{"install-console", []string{"--from", sha}, false, sha, true},
+		{"install-console", []string{"--upgrade=false"}, false, "", true},
+		{"install-console", []string{"--upgrade", "--from", ""}, true, "", true},
+		{"inspect", []string{"--upgrade", "--from", sha}, true, sha, true},
+		{"install-control", []string{"--from", sha}, false, sha, true},
+		{"install-control", []string{"--upgrade"}, true, "", true},
+	} {
+		if got := upgradeFlagsRefused(tc.command, parse(tc.args...), tc.upgrade, tc.from); got != tc.refused {
+			t.Fatal(tc.command, tc.args, "refused", got)
+		}
+	}
+}
+
 // claims run verifies release checksum lists with the vendor key the
 // binary embeds, never a key from its inputs.
 func TestActivationRunnerUsesTheVendorSumsKey(t *testing.T) {
@@ -243,7 +366,7 @@ func TestActivationRunnerUsesTheVendorSumsKey(t *testing.T) {
 }
 
 func TestClaimsUsageNamesTheArtifactCommands(t *testing.T) {
-	for _, want := range []string{"install-console    --identity FILE --source FILE --bucket B --aws-region R --public-key K", "[--out FILE]"} {
+	for _, want := range []string{"install-console    --identity FILE --source FILE --bucket B --aws-region R --public-key K [--upgrade --from SHA256]\n", "[--out FILE]"} {
 		if !strings.Contains(activationClaimsUsage, want) {
 			t.Fatal("usage lacks", want)
 		}

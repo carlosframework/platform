@@ -233,10 +233,13 @@ func consoleInstallTarget(identity, published []byte, pub ed25519.PublicKey, bui
 	return p.Current.ReleaseTag, a.SHA256, nil
 }
 
-// consoleInstalled is what one install-console run did.
+// consoleInstalled is what one install-console run did. An upgrade also
+// reports the build it replaced (From) and what console.prev holds after it
+// (PreviousSHA).
 type consoleInstalled struct {
-	Path, Previous string
-	Already        bool
+	Path, Previous    string
+	Already           bool
+	From, PreviousSHA string
 }
 
 // installProtectedConsole copies the console at source into dir as console
@@ -336,24 +339,8 @@ func installProtectedConsole(dir, source, sha string, dry bool) (consoleInstalle
 // owned regular file, one link, mode 0755, holding sha (true). Anything else
 // is refused.
 func consoleSlotHolds(d *os.File, name, sha string) (bool, error) {
-	var st unix.Stat_t
-	err := unix.Fstatat(int(d.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
-	if err == unix.ENOENT {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Uid != 0 || st.Gid != 0 || st.Mode&0o7777 != 0o755 {
-		return false, errActivation
-	}
-	f, err := safefile.OpenFileAt(int(d.Fd()), name, os.O_RDONLY, 0)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	hash, err := hostfloor.DigestReader(io.LimitReader(f, consoleMaxBytes+1))
-	if err != nil {
+	hash, err := consoleSlotSHA(d, name)
+	if err != nil || hash == "" {
 		return false, err
 	}
 	if hash != sha {
@@ -362,24 +349,293 @@ func consoleSlotHolds(d *os.File, name, sha string) (bool, error) {
 	return true, nil
 }
 
+// consoleSlotSHA returns "" when name in d is absent, and otherwise the
+// sha256 of a root:root regular file with one link and mode 0755, checked
+// on the entry, not followed, and again on the descriptor it hashes.
+// Anything else is refused.
+func consoleSlotSHA(d *os.File, name string) (string, error) {
+	var st unix.Stat_t
+	err := unix.Fstatat(int(d.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err == unix.ENOENT {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	shape := func(st *unix.Stat_t) bool {
+		return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 1 && st.Uid == 0 && st.Gid == 0 && st.Mode&0o7777 == 0o755
+	}
+	if !shape(&st) {
+		return "", errActivation
+	}
+	f, err := safefile.OpenFileAt(int(d.Fd()), name, os.O_RDONLY, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var held unix.Stat_t
+	if err = unix.Fstat(int(f.Fd()), &held); err != nil {
+		return "", err
+	}
+	if !shape(&held) || held.Dev != st.Dev || held.Ino != st.Ino {
+		return "", errActivation
+	}
+	return consoleDigest(f)
+}
+
+// consoleDigest hashes a console slot through EOF. A file larger than
+// consoleMaxBytes is refused, by its size and by the bytes read, never
+// hashed by its prefix.
+func consoleDigest(f *os.File) (string, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return "", err
+	}
+	if st.Size < 0 || st.Size > consoleMaxBytes {
+		return "", errActivation
+	}
+	r := &consoleCounter{r: io.LimitReader(f, consoleMaxBytes+1)}
+	hash, err := hostfloor.DigestReader(r)
+	if err != nil {
+		return "", err
+	}
+	if r.n > consoleMaxBytes {
+		return "", errActivation
+	}
+	return hash, nil
+}
+
+// consoleCounter counts the bytes read through it.
+type consoleCounter struct {
+	r io.Reader
+	n int64
+}
+
+func (c *consoleCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// consoleUpgradeSync fsyncs the console directory at the end of an upgrade
+// and before an Already result. Tests replace it to see that it ran.
+var consoleUpgradeSync = func(fd int) error { return unix.Fsync(fd) }
+
+// consoleUpgradeTemp is the one name an upgrade writes the new console to
+// before renaming it into place. Only an upgrade creates it, under the
+// directory's exclusive lock, and a rerun removes a leftover one.
+const consoleUpgradeTemp = "console.next"
+
+// upgradeProtectedConsole replaces a guarded box's protected console with
+// the build at source, which must hash to sha, for claims install-console
+// --upgrade. The source and root checks are installProtectedConsole's, and
+// the directory must already exist: an upgrade never creates it.
+//
+// Under the directory's exclusive lock, console and console.prev must each
+// be absent or a root:root regular file, mode 0755, one link; anything else
+// refuses. console.prev's bytes are not checked, because they are replaced.
+//   - console holding sha: Already, and nothing changes, so a rerun after
+//     success is a no-op.
+//   - console holding from: the upgrade.
+//   - console absent and console.prev holding from: a run cut off between
+//     its two renames; this run completes it.
+//   - anything else refuses and changes nothing.
+//
+// A source that is, or is inside, the console directory refuses, by its
+// path and by the device and inode of the descriptor it was read from
+// against console, console.prev and console.next: an upgrade must never
+// consume its own source.
+//
+// A non-dry Already fsyncs the directory first, so a rerun after a run cut
+// off before its final fsync makes that run's renames durable.
+//
+// The upgrade writes the build to console.next (exclusive create, 0755,
+// fsync), renames console to console.prev, replacing the old .prev,
+// renames console.next to console, and fsyncs the directory. A console.next
+// left by a run cut off before its renames is removed first: only this
+// function creates that name, under the lock, in a directory only root can
+// write, and its bytes are never used. A console.next that is not a regular
+// file refuses. Both slots are then read back as guard-arm reads them
+// (hostfloor.OpenProtected): console must hash to sha and console.prev to
+// from. The dry run makes every check and writes nothing.
+func upgradeProtectedConsole(dir, source, sha, from string, dry bool) (consoleInstalled, error) {
+	got := consoleInstalled{Path: filepath.Join(dir, "console"), Previous: filepath.Join(dir, "console.prev"), From: from}
+	if len(sha) != 64 || !isLowerHex(from, 64) || !filepath.IsAbs(source) || filepath.Clean(source) != source {
+		return got, errActivation
+	}
+	if source == dir || strings.HasPrefix(source, dir+"/") {
+		return got, errActivation
+	}
+	if os.Geteuid() != 0 {
+		return got, errActivation
+	}
+	body, src, err := readConsoleSourceFile(source, sha)
+	if err != nil {
+		return got, err
+	}
+	d, err := consoleDir(dir, false)
+	if err != nil {
+		return got, err
+	}
+	defer d.Close()
+	if !dry {
+		if err = unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			return got, err
+		}
+	}
+	for _, name := range []string{"console", "console.prev", consoleUpgradeTemp} {
+		var st unix.Stat_t
+		err = unix.Fstatat(int(d.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil && st.Dev == src.Dev && st.Ino == src.Ino {
+			return got, errActivation
+		}
+		if err != nil && err != unix.ENOENT {
+			return got, err
+		}
+	}
+	current, err := consoleSlotSHA(d, "console")
+	if err != nil {
+		return got, err
+	}
+	previous, err := consoleSlotSHA(d, "console.prev")
+	if err != nil {
+		return got, err
+	}
+	if current == sha {
+		got.Already, got.PreviousSHA = true, previous
+		if !dry {
+			if err = consoleUpgradeSync(int(d.Fd())); err != nil {
+				return got, err
+			}
+		}
+		return got, nil
+	}
+	if current != from && (current != "" || previous != from) {
+		return got, errActivation
+	}
+	got.PreviousSHA = from
+	var st unix.Stat_t
+	switch err = unix.Fstatat(int(d.Fd()), consoleUpgradeTemp, &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case err == unix.ENOENT:
+	case err != nil:
+		return got, err
+	case st.Mode&unix.S_IFMT != unix.S_IFREG:
+		return got, errActivation
+	case !dry:
+		if err = unix.Unlinkat(int(d.Fd()), consoleUpgradeTemp, 0); err != nil {
+			return got, err
+		}
+	}
+	if dry {
+		return got, nil
+	}
+	if err = writeConsoleTemp(d, body); err != nil {
+		unix.Unlinkat(int(d.Fd()), consoleUpgradeTemp, 0)
+		return got, err
+	}
+	if current != "" {
+		if err = unix.Renameat(int(d.Fd()), "console", int(d.Fd()), "console.prev"); err != nil {
+			return got, err
+		}
+	}
+	if err = unix.Renameat(int(d.Fd()), consoleUpgradeTemp, int(d.Fd()), "console"); err != nil {
+		return got, err
+	}
+	if err = consoleUpgradeSync(int(d.Fd())); err != nil {
+		return got, err
+	}
+	for path, want := range map[string]string{got.Path: sha, got.Previous: from} {
+		f, err := hostfloor.OpenProtected(path)
+		if err != nil {
+			return got, err
+		}
+		err = unix.Fstat(int(f.Fd()), &st)
+		var hash string
+		if err == nil {
+			hash, err = consoleDigest(f)
+		}
+		f.Close()
+		if err != nil {
+			return got, err
+		}
+		if hash != want || st.Mode&0o7777 != 0o755 || st.Nlink != 1 || st.Uid != 0 || st.Gid != 0 {
+			return got, errActivation
+		}
+	}
+	return got, nil
+}
+
+// writeConsoleTemp creates consoleUpgradeTemp in d exclusively, never
+// following a link, writes body, sets mode 0755 whatever the umask, checks
+// it is root's and fsyncs it.
+func writeConsoleTemp(d *os.File, body []byte) error {
+	f, err := safefile.OpenFileAt(int(d.Fd()), consoleUpgradeTemp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = f.Write(body); err != nil {
+		return err
+	}
+	if err = f.Chmod(0o755); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+		return err
+	}
+	if st.Uid != 0 || st.Gid != 0 || st.Nlink != 1 {
+		return errActivation
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// isLowerHex reports whether s is exactly n lower-case hex digits.
+func isLowerHex(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // readConsoleSource reads the source console, no symlink followed on its
 // path, a regular file with one link, at most consoleMaxBytes, and refuses
 // it unless it hashes to sha.
 func readConsoleSource(source, sha string) ([]byte, error) {
+	body, _, err := readConsoleSourceFile(source, sha)
+	return body, err
+}
+
+// readConsoleSourceFile is readConsoleSource, also returning the stat of
+// the descriptor the bytes were read from, so an upgrade can refuse a
+// source that is one of its own slots.
+func readConsoleSourceFile(source, sha string) ([]byte, unix.Stat_t, error) {
+	var st unix.Stat_t
 	f, err := safefile.OpenFile(source, os.O_RDONLY, 0)
 	if err != nil {
-		return nil, err
+		return nil, st, err
 	}
 	defer f.Close()
+	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+		return nil, st, err
+	}
 	body, err := io.ReadAll(io.LimitReader(f, consoleMaxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, st, err
 	}
 	sum := sha256.Sum256(body)
 	if len(body) > consoleMaxBytes || hex.EncodeToString(sum[:]) != sha {
-		return nil, errActivation
+		return nil, st, errActivation
 	}
-	return body, nil
+	return body, st, nil
 }
 
 // consoleDir opens dir component by component from /, never following a
@@ -439,8 +695,9 @@ func consoleDir(dir string, create bool) (*os.File, error) {
 
 // runInstallConsole is install-console's work after its flags: the staged
 // identity checked against the published one in store, then the protected
-// copies.
-func runInstallConsole(ctx context.Context, store release.Store, pub ed25519.PublicKey, identityPath, source, dir, build, platform string, dry bool) (string, string, consoleInstalled, error) {
+// copies. A non-empty from is --upgrade --from: the installed console must
+// hash to it, and it is replaced.
+func runInstallConsole(ctx context.Context, store release.Store, pub ed25519.PublicKey, identityPath, source, dir, build, platform, from string, dry bool) (string, string, consoleInstalled, error) {
 	identity, err := activationRead(identityPath, false)
 	if err != nil {
 		return "", "", consoleInstalled{}, err
@@ -460,6 +717,10 @@ func runInstallConsole(ctx context.Context, store release.Store, pub ed25519.Pub
 	tag, sha, err := consoleInstallTarget(identity, published, pub, build, platform)
 	if err != nil {
 		return "", "", consoleInstalled{}, err
+	}
+	if from != "" {
+		got, err := upgradeProtectedConsole(dir, source, sha, from, dry)
+		return tag, sha, got, err
 	}
 	got, err := installProtectedConsole(dir, source, sha, dry)
 	return tag, sha, got, err
