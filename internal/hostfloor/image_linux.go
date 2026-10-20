@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -68,9 +69,24 @@ func (d Disk) Run(ctx context.Context, path, platform string, args ...string) (s
 	if _, err = d.VerifyFile(f, platform); err != nil {
 		return "", err
 	}
+	return runImage(ctx, f, args...)
+}
+
+// runImage runs the verified image open as f and returns its stdout only.
+// A caller parses that output (a version line, a JSON plan), so anything
+// the image writes to stderr, such as progress or an alert, must not be
+// mixed into it; stderr is kept for the error when the run fails.
+func runImage(ctx context.Context, f *os.File, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "/proc/self/fd/3", args...)
 	cmd.ExtraFiles = []*os.File{f}
-	out, err := cmd.CombinedOutput()
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			err = fmt.Errorf("%w: %s", err, msg)
+		}
+	}
 	return string(out), err
 }
 func ExecutingHash() (string, error) {

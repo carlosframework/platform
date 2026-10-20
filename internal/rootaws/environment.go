@@ -57,7 +57,7 @@ func scrubEnvironment(euid int) {
 		}
 	}
 	for _, key := range keys {
-		if _, set := os.LookupEnv(key); set {
+		if value, set := os.LookupEnv(key); set && !inheritedSentinel(key, value) {
 			changed = true
 		}
 		_ = os.Unsetenv(key)
@@ -75,6 +75,15 @@ func scrubEnvironment(euid int) {
 	if changed {
 		log.Print("ALERT: root AWS file, profile, endpoint and trust-store environment overrides ignored")
 	}
+}
+
+// inheritedSentinel reports a shared-file key that already holds the value
+// this scrub sets: a root child of a scrubbed root parent inherits it, and
+// that is not an override. Alerting on it would put the alert on the child's
+// stderr, where a guarded updater reading `version` with combined output
+// refuses the candidate.
+func inheritedSentinel(key, value string) bool {
+	return (key == "AWS_CONFIG_FILE" || key == "AWS_SHARED_CREDENTIALS_FILE") && value == disabledSharedFile
 }
 
 // imdsHosts are the IPv4 and IPv6 instance metadata addresses.

@@ -149,3 +149,41 @@ func TestScrubEnvironmentKeepsProxyButBypassesIMDS(t *testing.T) {
 		t.Fatal("non-root NO_PROXY changed")
 	}
 }
+
+// A root child of a root process inherits the parent's own disabled shared
+// files. That is not an override: it must stay silent, or a guarded updater
+// that reads a candidate's `version` with its output combined refuses the
+// candidate (an armed box could then take no router update at all).
+func TestScrubEnvironmentInheritedSentinelIsNotAnOverride(t *testing.T) {
+	for _, key := range rootScrubbedEnvironment {
+		t.Setenv(key, "")
+		os.Unsetenv(key)
+	}
+	t.Setenv("AWS_CONFIG_FILE", disabledSharedFile)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", disabledSharedFile)
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
+	scrubEnvironment(0)
+	if logs.Len() != 0 {
+		t.Fatalf("alert for the inherited sentinel: %q", logs.String())
+	}
+	if os.Getenv("AWS_CONFIG_FILE") != disabledSharedFile || os.Getenv("AWS_SHARED_CREDENTIALS_FILE") != disabledSharedFile {
+		t.Fatal("shared files not disabled for root")
+	}
+	// Any other value for either key is still an override.
+	for _, key := range []string{"AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"} {
+		logs.Reset()
+		t.Setenv("AWS_CONFIG_FILE", disabledSharedFile)
+		t.Setenv("AWS_SHARED_CREDENTIALS_FILE", disabledSharedFile)
+		t.Setenv(key, disabledSharedFile+"x")
+		scrubEnvironment(0)
+		if strings.Count(logs.String(), "ALERT:") != 1 {
+			t.Fatalf("%s set to another file did not alert: %q", key, logs.String())
+		}
+		if os.Getenv(key) != disabledSharedFile {
+			t.Fatalf("%s not reset to the sentinel", key)
+		}
+	}
+}

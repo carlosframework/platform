@@ -972,6 +972,15 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "393e7f456d8f02b2eee0c683880e5f7bf696b6ee0c87f20e5c113434065bec29"
+	// Census overlay armed-box-updates (cherry-picked from the claim branch
+	// for v0.28.5): rootaws's scrub treats its own inherited disabled-file
+	// sentinels as no override, and hostfloor's guarded run returns stdout
+	// only, so a guard-armed box's updater can read a candidate's version and
+	// plan. Loaded last, under census-ruling-claim-rootaws-sentinel
+	// (platform-1c). No legacy row; the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-armed-box-updates.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {
