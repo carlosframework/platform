@@ -995,6 +995,22 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-install-console-upgrade.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay moves-offline-fixes (harness Run 9's defects 6 to 8 in
+	// the offline operator move), loaded last, under
+	// census-ruling-moves-offline-fixes (platform-1c, 2026-10-20); the
+	// proposal names each unit's executing identity
+	// (docs/superpowers/notes/census-proposal-moves-offline-fixes.md). Every
+	// unit runs in the agent and makes no root decision: changed legacy
+	// units re-frozen at main's disposition, new ones proposed accepted
+	// legacy at their siblings'. Frozen declarations are added, so the seal
+	// moves; main's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves-offline-fixes.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "826c54be9447f0a7c42386dba6be5888fc5a708bf1e5a57f2a6de6da4662a62f"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

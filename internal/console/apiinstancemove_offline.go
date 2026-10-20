@@ -53,7 +53,10 @@ import (
 const offlineMoveCapability = "offline-move-1"
 
 // offlineReportFresh is how recently a box's report must be written for a
-// door to believe it. Boxes rewrite their reports on every moves pass.
+// door to believe it. Boxes rewrite their reports on every moves pass, and a
+// source or sealer box every 15 s or so while its report is one a door reads
+// (internal/host offlineReassertEvery), so a report older than this is from a
+// box that has stopped reporting, and the door says so (MV-O178).
 const offlineReportFresh = 2 * time.Minute
 
 // Every sentence a door speaks has its row in the copy record (MV-O20 to
@@ -111,6 +114,16 @@ func offlineStateRefusal(state, host string) *offlineRefusal {
 // confirmed the stop.
 func (s *Server) offlineWaitRefusal(box, from, host string) *offlineRefusal {
 	return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("Waiting for %s in %s to confirm it has stopped %s. %s is offline.", box, from, host, host)}
+}
+
+// offlineStaleRefusal is MV-O178: box's report is there but older than
+// offlineReportFresh. That says nothing about the box's process or its stop,
+// only that the door cannot believe the report yet; a box taking part in a
+// move rewrites it every few seconds, so the step is retried, not looked into
+// (harness Run 9, finding 7: flip answered MV-O31 for a stale report, and an
+// operator went looking for a process that was not there).
+func offlineStaleRefusal(box string) *offlineRefusal {
+	return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("the report from %s is not current. it reports again within a minute. try again then", box)}
 }
 
 // offlineRefusal is what a door refuses with: the status and the sentence.
@@ -798,7 +811,10 @@ func (s *Server) offlineSealCheck(f offlineFleet, ev offlineEvidence, mv *provis
 	var data []string
 	for _, b := range src {
 		rep, ok := ev.get(moves.OfflineRoleSource, b.Box)
-		if !ok || !offlineFresh(rep.OfflineReport, now) || !offlineStopped(rep.OfflineReport) || offlineServes(b, host) {
+		if ok && !offlineFresh(rep.OfflineReport, now) {
+			return "", nil, offlineStaleRefusal(b.Box)
+		}
+		if !ok || !offlineStopped(rep.OfflineReport) || offlineServes(b, host) {
 			return "", nil, s.offlineWaitRefusal(b.Box, from, host)
 		}
 		boxes = append(boxes, b.Box)
@@ -841,8 +857,11 @@ func (s *Server) offlineFlipCheck(ev offlineEvidence, mv *provision.MoveState, h
 	}
 	for _, box := range mv.Boxes {
 		rep, ok := ev.get(moves.OfflineRoleSource, box)
-		if !ok || !offlineFresh(rep.OfflineReport, now) {
-			return processRefusal(box, host)
+		if !ok {
+			return s.offlineWaitRefusal(box, from, host)
+		}
+		if !offlineFresh(rep.OfflineReport, now) {
+			return offlineStaleRefusal(box)
 		}
 		if !offlineStopped(rep.OfflineReport) {
 			return s.offlineWaitRefusal(box, from, host)
@@ -874,12 +893,18 @@ func (s *Server) offlineOpenCheck(ev offlineEvidence, mv *provision.MoveState, h
 		return offlineStateRefusal(mv.State, host)
 	}
 	seal, ok := ev.get(moves.OfflineRoleSealer, mv.Sealer)
-	if !ok || !offlineFresh(seal.OfflineReport, now) || seal.TombstoneOwner != moves.TombstoneOwner(mv.ID) || !seal.TombstoneUntil.After(now) {
+	if ok && !offlineFresh(seal.OfflineReport, now) {
+		return offlineStaleRefusal(mv.Sealer)
+	}
+	if !ok || seal.TombstoneOwner != moves.TombstoneOwner(mv.ID) || !seal.TombstoneUntil.After(now) {
 		return offlineStateRefusal(mv.State, host)
 	}
 	for _, box := range mv.Boxes {
 		rep, ok := ev.get(moves.OfflineRoleSource, box)
-		if !ok || !offlineFresh(rep.OfflineReport, now) || !offlineStopped(rep.OfflineReport) {
+		if ok && !offlineFresh(rep.OfflineReport, now) {
+			return offlineStaleRefusal(box)
+		}
+		if !ok || !offlineStopped(rep.OfflineReport) {
 			return s.offlineWaitRefusal(box, from, host)
 		}
 	}

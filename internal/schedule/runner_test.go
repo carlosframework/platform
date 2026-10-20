@@ -1400,3 +1400,95 @@ func TestGatedTimersDoNotStarveAnotherHost(t *testing.T) {
 		})
 	}
 }
+
+// Skip (harness Run 9, defect 8): a host the agent says not to touch, here a
+// held row with the move-hold wiring off (an offline move's source after
+// open), gets no token, no delivery and no bookkeeping. And a hold written
+// between the tick's route read and the fire is seen before the token, the
+// one write a tick makes on the instance's own ground.
+func TestSkipMintsNoTokenAndRecordsNothing(t *testing.T) {
+	d := &fakeDeliverer{status: 204}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-10-20T17:27:04Z")
+	r.Now = func() time.Time { return now }
+	tokens := 0
+	r.Token = func(string) (string, error) { tokens++; return "tok", nil }
+	r.Skip = func(rt registry.Route) bool { return registry.IsHold(rt.Status) }
+	if err := reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "every-minute", Kind: KindSchedule, Spec: "every 1m0s", Path: "/tick", NextAt: now.Unix() - 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetHold(holdHost, "moving", "mv_a"); err != nil {
+		t.Fatal(err)
+	}
+	before := timersOf(t, reg, holdHost)
+	r.tick()
+	if tokens != 0 || len(d.calls) != 0 || !sameTimers(timersOf(t, reg, holdHost), before) || r.Busy(holdHost) {
+		t.Fatalf("a skipped host: %d tokens, %d deliveries, timers %+v (were %+v)", tokens, len(d.calls), timersOf(t, reg, holdHost), before)
+	}
+
+	// The row reads ready at the tick's read; the hold lands before the claim.
+	if ok, err := reg.ReleaseHold(holdHost, "mv_a"); err != nil || !ok {
+		t.Fatalf("release hold = %v %v", ok, err)
+	}
+	r.beforeClaim = func(host string) {
+		if err := reg.SetHold(host, "moving", "mv_b"); err != nil {
+			t.Error(err)
+		}
+	}
+	r.tick()
+	if tokens != 0 || len(d.calls) != 0 || !sameTimers(timersOf(t, reg, holdHost), before) {
+		t.Fatalf("a hold written before the fire: %d tokens, %d deliveries", tokens, len(d.calls))
+	}
+
+	// Ready again, nothing skipped: the tick fires as it always has.
+	if ok, err := reg.ReleaseHold(holdHost, "mv_b"); err != nil || !ok {
+		t.Fatalf("release hold = %v %v", ok, err)
+	}
+	r.beforeClaim = nil
+	r.tick()
+	if tokens != 1 || len(d.calls) != 1 {
+		t.Fatalf("a ready host: %d tokens, %d deliveries", tokens, len(d.calls))
+	}
+}
+
+// Astra's review of moves-offline-fixes, finding 1: with the hold wiring off
+// (Gate nil, as on an offline move's boxes), a host Skip names must not fill
+// the due batch. 64 earlier due rows of a skipped host, held or not, and one
+// later row of an ordinary host: the ordinary one fires on the first tick.
+func TestSkippedHostsDoNotStarveAnotherHostsTimer(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		d := &fakeDeliverer{status: 204}
+		reg, r := runnerFixture(t, d)
+		now := at("2026-10-20T17:27:04Z")
+		r.Now = func() time.Time { return now }
+		const other = "b.bab.oncarlos.com"
+		if err := reg.Upsert(registry.Route{Host: other, Kind: "instance", Account: "bab", App: "app", Status: "ready", Hibernate: true}); err != nil {
+			t.Fatal(err)
+		}
+		if held {
+			if err := reg.SetHold(holdHost, "moving", "mv_a"); err != nil {
+				t.Fatal(err)
+			}
+			r.Skip = func(rt registry.Route) bool { return registry.IsHold(rt.Status) }
+		} else {
+			// Ready, but named elsewhere (an offline move's record names
+			// another region): only Skip knows.
+			r.Skip = func(rt registry.Route) bool { return rt.Host == holdHost }
+		}
+		for i := range dueBatch {
+			if err := reg.UpsertTimer(registry.Timer{Host: holdHost, Name: fmt.Sprintf("t%02d", i), Kind: KindSchedule, Spec: "every 1m0s", Path: "/tick", NextAt: now.Unix() - 1000 + int64(i)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := reg.UpsertTimer(registry.Timer{Host: other, Name: "later", Kind: KindSchedule, Spec: "every 1m0s", Path: "/tick", NextAt: now.Unix() - 5}); err != nil {
+			t.Fatal(err)
+		}
+		if r.Gate != nil {
+			t.Fatal("fixture: the hold wiring is armed")
+		}
+		r.tick()
+		if len(d.calls) != 1 || d.hosts[0] != other {
+			t.Fatalf("held %v: deliveries to %v, want exactly one to %s", held, d.hosts, other)
+		}
+	}
+}

@@ -439,11 +439,15 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 	// the errors.As branch below.
 	said := map[appKey]bool{}
 
+	// done is WithHostOutcome's answer per in-scope host: false until the
+	// host's file is as this pass resolved it.
+	done := map[string]bool{}
 	for _, rt := range routes {
 		in, addrShape, sidecarShape := inScope(rt)
 		if !in {
 			continue
 		}
+		done[rt.Host] = false
 		// A host the layout pass holds has its files between two
 		// directories, and either path this pass could pick would be the
 		// wrong one by the time the pass finishes. Nothing is written or
@@ -635,8 +639,30 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 				hostCallbacks.Delivered = nil
 			}
 		}
-		if err := syncExecHostClaimed(ctx, selected[rt.Host], rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack, hostCallbacks); err != nil && hostWrites.Enabled {
+		err := syncExecHostClaimed(ctx, selected[rt.Host], rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack, hostCallbacks)
+		// A nested row's bundle lives in its instance directory, which the
+		// activator makes at the first wake. Before then the write cannot
+		// land, so the row is named and the pass goes on to the other
+		// routes, claims on or off; the agent runs the pass again once the
+		// directory is there (WhenInstanceDirAbsent). A render that failed
+		// fails as before, directory or not.
+		if errors.Is(err, errInstanceDirAbsent) {
+			fmt.Printf("  %s: instance directory not made yet; config is written once it is\n", rt.Host)
+			if o.dirAbsent != nil {
+				o.dirAbsent(rt.Host, filepath.Dir(ConfigEnvPath(dataDir, rt)))
+			}
+			continue
+		}
+		if err != nil && hostWrites.Enabled {
 			return err
+		}
+		if err == nil {
+			done[rt.Host] = true
+		}
+	}
+	if o.outcome != nil {
+		for host, ok := range done {
+			o.outcome(host, ok)
 		}
 	}
 	// Stale-secrets notice (issue #18 design ruling, ratified 2026-08-03
@@ -726,8 +752,23 @@ type SyncOption func(*syncOptions)
 
 type syncOptions struct {
 	fenced         func(host string) bool
+	dirAbsent      func(host, dir string)
+	outcome        func(host string, done bool)
 	hostWrites     hostwrite.Config
 	hostWriteCount int
+}
+
+// WhenInstanceDirAbsent hands SyncExec a callback for every nested row whose
+// bundle it could not write because the row's instance directory does not
+// exist yet: the activator makes that directory at the instance's first
+// wake (prepare), so a nested row created with settings has nowhere to put
+// its <host>.config.env until then. The pass skips such a row cleanly, says
+// so, and calls dirAbsent with the host and the directory it waits for, so
+// the agent can run the pass again as soon as the directory appears rather
+// than leaving the instance without its settings until the hourly floor
+// (harness Run 9, finding 6).
+func WhenInstanceDirAbsent(dirAbsent func(host, dir string)) SyncOption {
+	return func(o *syncOptions) { o.dirAbsent = dirAbsent }
 }
 
 func WithHostWrite(cfg hostwrite.Config) SyncOption {
@@ -746,6 +787,20 @@ func WithHostWrite(cfg hostwrite.Config) SyncOption {
 // be read.
 func SkipFenced(fenced func(host string) bool) SyncOption {
 	return func(o *syncOptions) { o.fenced = fenced }
+}
+
+// WithHostOutcome hands SyncExec a callback it calls, once a pass has gone
+// through every route without stopping, for each in-scope route: done is
+// true when the route's file is as the pass resolved it (written, already up
+// to date, removed, or rightly left absent), and false when the pass left it
+// as it was for any reason (an unresolved bundle or overlay, a guard, a
+// layout migration in flight, a write that failed, an instance directory not
+// made yet). A route out of scope is not named. The agent keeps a host whose
+// instance directory it waits for until the host is done (fix round 1,
+// Astra's finding 3: a pass that skipped a host on a transient read failure
+// returned nil, and the agent took that as delivered).
+func WithHostOutcome(outcome func(host string, done bool)) SyncOption {
+	return func(o *syncOptions) { o.outcome = outcome }
 }
 
 // execRouteBase is the lifecycle-managed-instance shape every exec route
@@ -1311,6 +1366,10 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 	return nil
 }
 
+// errInstanceDirAbsent is a nested row's write that found no instance
+// directory: the activator has not woken the instance here yet.
+var errInstanceDirAbsent = errors.New("the instance directory is not made yet")
+
 // execRender is what renderExecConfig did: the file's path, the bytes it
 // holds now, whether this call wrote them, and the identity the writes were
 // guarded under (zero when nothing was written).
@@ -1433,6 +1492,9 @@ func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registr
 	// temp-then-rename it always used.
 	if nestedRoute(dataDir, rt) {
 		if err := guarded(ctx, work, id, func() error { return instancefs.WriteAtomic(filepath.Dir(path), filepath.Base(path), rendered, 0o600) }); err != nil {
+			if _, lerr := os.Lstat(filepath.Dir(path)); errors.Is(lerr, os.ErrNotExist) {
+				return execRender{}, fmt.Errorf("%w: %s", errInstanceDirAbsent, filepath.Dir(path))
+			}
 			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
 			return execRender{}, err
 		}

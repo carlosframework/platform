@@ -87,6 +87,7 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 			Reg:     reg,
 			Deliver: &activatorDeliverer{svc: svc},
 			Token:   scheduleToken(dd, svc, reg),
+			Skip:    scheduleSkip,
 			Event:   event,
 			Box:     box,
 			Build:   version.Build,
@@ -143,6 +144,29 @@ func armSchedule(reg *registry.Registry, store release.Store, storeErr error, sv
 		log.Printf("agent: scheduled work disabled: %v", storeErr)
 		return nil
 	}
+}
+
+// scheduleSkip is the runner's Skip (harness Run 9, defect 8): a host whose
+// row this box holds, and a host whose offline move's record names another
+// region. After open the source keeps its row, held, until finishing, and
+// open has lifted the fence that used to refuse the token; so the source's
+// tick minted a fresh <host>.env (an admin token) inside the instance
+// directory the move had just parked, a stray secret for a host served
+// elsewhere, and recorded a delivery the activator refuses for a held row
+// anyway (ServeScheduled). The token is the only instance file the runner
+// writes; delivery wakes nothing for a held row, and the converger writes
+// registry rows and the bucket status only. Any hold counts, not only an
+// offline move's: no held row is ever served a tick, and a hold whose move
+// has just ended is still a hold until reconcile removes or releases the
+// row.
+func scheduleSkip(rt registry.Route) bool {
+	if registry.IsHold(rt.Status) {
+		return true
+	}
+	if v := armedOfflineView(); v != nil {
+		return v.elsewhere(rt.Host)
+	}
+	return false
 }
 
 // scheduleToken is the runner's Token: ensure-then-read on the activator's

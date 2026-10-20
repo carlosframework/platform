@@ -428,6 +428,9 @@ func msgO25(state string) string {
 func msgMC10(box string) string {
 	return "Waiting for " + box + " in ie to confirm it has stopped " + offlineHost + ". " + offlineHost + " is offline."
 }
+func msgO178(box string) string {
+	return "the report from " + box + " is not current. it reports again within a minute. try again then"
+}
 func msgO31(box string) string {
 	return box + " still runs a process for " + offlineHost + ". wait for it to stop, then flip"
 }
@@ -732,7 +735,7 @@ func TestOfflineSealDoor(t *testing.T) {
 			r.At = time.Now().Add(-5 * time.Minute)
 		}
 	}, "ie-a", "ie-b")
-	w.refused(http.MethodPost, "/seal", "", http.StatusConflict, msgMC10("ie-b"))
+	w.refused(http.MethodPost, "/seal", "", http.StatusConflict, msgO178("ie-b"))
 	// A box still listing the host has not stopped serving it.
 	w.stopped(nil, "ie-a", "ie-b")
 	still := ieOff("ie-b")
@@ -830,8 +833,10 @@ func TestOfflineFlipDoor(t *testing.T) {
 	w.refused(http.MethodPost, "/flip", "", http.StatusConflict, msgO31("ie-box"))
 	w.stopped(func(_ string, r *moves.OfflineReport) { r.LayoutJournal = true }, "ie-box")
 	w.refused(http.MethodPost, "/flip", "", http.StatusConflict, msgO31("ie-box"))
+	// A stale report is not a process (harness Run 9, finding 7): MV-O178,
+	// never MV-O31.
 	w.stopped(func(_ string, r *moves.OfflineReport) { r.At = time.Now().Add(-3 * time.Minute) }, "ie-box")
-	w.refused(http.MethodPost, "/flip", "", http.StatusConflict, msgO31("ie-box"))
+	w.refused(http.MethodPost, "/flip", "", http.StatusConflict, msgO178("ie-box"))
 	w.stopped(func(_ string, r *moves.OfflineReport) { r.Fenced = false }, "ie-box")
 	w.refused(http.MethodPost, "/flip", "", http.StatusConflict, msgMC10("ie-box"))
 	// All clear.
@@ -876,7 +881,7 @@ func TestOfflineOpenDoorRechecksTheStop(t *testing.T) {
 		r.TombstoneOwner = moves.TombstoneOwner(w.id)
 		r.TombstoneUntil = time.Now().Add(time.Hour)
 	})
-	w.refused(http.MethodPost, "/open", "", http.StatusConflict, msgO25(provision.OfflineLanded))
+	w.refused(http.MethodPost, "/open", "", http.StatusConflict, msgO178("ie-box"))
 	reset()
 	// A tombstone that is another move's, or none, or run out.
 	for name, edit := range map[string]func(*moves.OfflineReport){
@@ -901,7 +906,7 @@ func TestOfflineOpenDoorRechecksTheStop(t *testing.T) {
 	w.stopped(func(_ string, r *moves.OfflineReport) { r.Fenced = false }, "ie-box")
 	w.refused(http.MethodPost, "/open", "", http.StatusConflict, msgMC10("ie-box"))
 	w.stopped(func(_ string, r *moves.OfflineReport) { r.At = time.Now().Add(-10 * time.Minute) }, "ie-box")
-	w.refused(http.MethodPost, "/open", "", http.StatusConflict, msgMC10("ie-box"))
+	w.refused(http.MethodPost, "/open", "", http.StatusConflict, msgO178("ie-box"))
 	reset()
 	// The seal changed under the move.
 	sealKey := moves.OfflineSealKey(offlineHost, w.id)

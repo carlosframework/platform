@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +35,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/schedule"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -407,12 +409,22 @@ func (w *e2eWorld) publish(b *offBox) {
 // report freshness by.
 func (w *e2eWorld) tick(b *offBox) {
 	w.t.Helper()
-	w.wd.mu.Lock()
-	w.wd.now = time.Now()
-	w.wd.mu.Unlock()
+	w.tickAt(b, time.Now())
+}
+
+// tickAt is tick with the boxes' clock reading at.
+func (w *e2eWorld) tickAt(b *offBox, at time.Time) {
+	w.t.Helper()
+	w.setBoxClock(at)
 	b.reconcile()
 	w.publish(b)
 	b.pass()
+}
+
+func (w *e2eWorld) setBoxClock(at time.Time) {
+	w.wd.mu.Lock()
+	w.wd.now = at
+	w.wd.mu.Unlock()
 }
 
 func (w *e2eWorld) tickAll() {
@@ -663,8 +675,15 @@ func (w *e2eWorld) begin() {
 		t.Fatal("ie-box still lists the host after its stop")
 	}
 
-	// Config sync's render at rest, standing in: the source's config.env
-	// from the bundle (store binding and secret).
+	w.renderSourceConfig()
+}
+
+// renderSourceConfig stands in for config sync's render at rest: the
+// source's config.env from the bundle (store binding and secret), and the
+// source's bytes the move is judged against.
+func (w *e2eWorld) renderSourceConfig() {
+	t := w.t
+	t.Helper()
 	hr, err := w.ie.w.cfg.RenderHeld(context.Background(), w.wd.s, *w.ie.row(offHost), w.id, nil, func(string) error { return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -1048,6 +1067,168 @@ func TestOfflineMoveE2E(t *testing.T) {
 	t.Run("nested source with launch files", func(t *testing.T) { offlineMoveDone(t, landOpts{nested: true}) })
 	t.Run("no files directory", func(t *testing.T) { offlineMoveDone(t, landOpts{noFiles: true}) })
 	t.Run("rollback after a tampered archive", offlineMoveRollback)
+	// Harness Run 9, finding 7: the doors driven with nothing between them
+	// but what production runs (each door's serial bump, the boxes' own
+	// nudges and the offline re-assert loop), first back to back, then with
+	// the operator three minutes behind at every step, past the doors' two
+	// minutes of belief in a report.
+	t.Run("doors back to back", func(t *testing.T) { offlineMoveDoorsApart(t, 0) })
+	t.Run("doors three minutes apart", func(t *testing.T) { offlineMoveDoorsApart(t, 3*time.Minute) })
+}
+
+// e2eLoops are what acts on the two boxes between door calls in production,
+// and nothing else: each box's fast-converge tick (fastTick, the real serial
+// rule: a moved serial runs the pass set once per clamp, and a nudge made
+// during the pass runs it again), whose pass set is the agent's order
+// (reconcile, the edges file, the moves pass); and each box's offline
+// re-assert tick (offlineReassert). Nothing else ticks a box.
+type e2eLoops struct {
+	w      *e2eWorld
+	fast   map[*offBox]*fastDeps
+	tickAt time.Time // fastTick's own clock, stepped past the clamp each round
+	boxAt  time.Time // what the boxes' clock reads during a serial pass
+	passes int       // serial passes run
+	again  int       // re-assert ticks run
+}
+
+func (w *e2eWorld) loops() *e2eLoops {
+	l := &e2eLoops{w: w, fast: map[*offBox]*fastDeps{}, tickAt: time.Now()}
+	for _, b := range []*offBox{w.ie, w.uk} {
+		// The sweep's registry is empty: the sweep stages releases and is
+		// not what this test is about. The serial leg is.
+		l.fast[b] = &fastDeps{reg: restartTestRegistry(w.t), store: w.rs, fullPass: func(context.Context) {
+			l.passes++
+			w.tickAt(b, l.boxAt)
+		}}
+	}
+	l.round() // the boot read seeds each box's serial
+	return l
+}
+
+// round is one fastTick on each box; it reports whether either ran its pass.
+func (l *e2eLoops) round() bool {
+	before := l.passes
+	l.tickAt = l.tickAt.Add(fastFullClamp + time.Second)
+	for _, b := range []*offBox{l.w.ie, l.w.uk} {
+		fastTick(context.Background(), l.fast[b], l.tickAt)
+	}
+	return l.passes > before
+}
+
+// after is what the boxes do once a door has bumped the serial, when the
+// operator runs the next door gap later: the serial passes at the time of
+// the bump, then the re-assert loop's ticks through the gap, up to now.
+func (l *e2eLoops) after(gap time.Duration) {
+	t := l.w.t
+	t.Helper()
+	l.boxAt = time.Now().Add(-gap)
+	rounds := 0
+	for l.round() {
+		if rounds++; rounds > 4 {
+			t.Fatal("the serial kept moving after four rounds of passes")
+		}
+	}
+	if gap > 0 {
+		// Without the re-assert, a door would read the reports as the bump's
+		// passes left them: older than it believes. The status view says
+		// so, and never as a process (MV-O31).
+		if v := l.w.status(); v.Next != "" || !strings.Contains(v.Waiting, "is not current") {
+			t.Fatalf("%s behind the bump, the view read %+v; want a report that is not current", gap, v)
+		}
+	}
+	for at := l.boxAt.Add(offlineReassertEvery); !at.After(time.Now()); at = at.Add(offlineReassertEvery) {
+		l.reassert(at)
+	}
+}
+
+func (l *e2eLoops) reassert(at time.Time) {
+	l.w.setBoxClock(at)
+	for _, b := range []*offBox{l.w.ie, l.w.uk} {
+		b.w.offlineReassert(context.Background(), l.w.rs)
+	}
+	l.again++
+}
+
+// offlineMoveDoorsApart drives start to open with the operator gap behind
+// each door's bump, and wants every door accepted on its first or second try,
+// the second after one more re-assert tick. It logs the time each door took
+// to its answer and from start to open.
+func offlineMoveDoorsApart(t *testing.T, gap time.Duration) {
+	w := newE2EWorld(t, landOpts{})
+	l := w.loops()
+	tries := map[string]int{}
+	door := func(verb, body, want string) e2eView {
+		t.Helper()
+		for try := 1; ; try++ {
+			code, out := w.door(verb, body)
+			if code == http.StatusAccepted {
+				tries[verbName(verb)] = try
+				v := w.decode(out)
+				if v.State != want {
+					t.Fatalf("%s: state %q, want %q", verbName(verb), v.State, want)
+				}
+				return v
+			}
+			if try == 2 {
+				t.Fatalf("%s refused twice, %s behind the previous step: %d %s", verbName(verb), gap, code, out)
+			}
+			l.reassert(time.Now())
+		}
+	}
+	next := func(step, verb string) {
+		t.Helper()
+		if v := w.status(); v.Next != verb {
+			t.Fatalf("after %s, %s behind: next %q, want %q (waiting %q)", step, gap, v.Next, verb, v.Waiting)
+		}
+	}
+	timers, err := w.ie.reg.TimersFor(offHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.srcTimers = map[string]registry.Timer{}
+	for _, tm := range timers {
+		w.srcTimers[tm.Name] = tm
+	}
+	began := time.Now()
+	var took []string
+	timed := func(name string, f func()) {
+		at := time.Now()
+		f()
+		took = append(took, fmt.Sprintf("%s %s", name, time.Since(at).Round(time.Millisecond)))
+	}
+
+	timed("start", func() {
+		w.id = door("", `{"region":"uk"}`, provision.OfflineStopping).ID
+		l.after(gap)
+	})
+	next("start", "seal")
+	w.renderSourceConfig()
+	timed("seal", func() {
+		door("seal", "", provision.OfflineSealing)
+		l.after(gap)
+	})
+	if st := w.wd.record().Move.State; st != provision.OfflineSealed {
+		t.Fatalf("state %s after the seal's passes", st)
+	}
+	next("seal", "flip")
+	timed("flip", func() {
+		door("flip", "", provision.OfflineLanding)
+		l.after(gap)
+	})
+	if st := w.wd.record().Move.State; st != provision.OfflineLanded {
+		t.Fatalf("state %s after the flip's passes", st)
+	}
+	next("flip", "open")
+	timed("open", func() {
+		door("open", "", provision.OfflineOpen)
+		l.after(0)
+	})
+	next("open", "finish")
+	total := time.Since(began).Round(time.Millisecond)
+	t.Logf("operator gap %s: start to open in %s of test time (%s); %d serial passes, %d re-assert ticks; tries %v",
+		gap, total, strings.Join(took, ", "), l.passes, l.again, tries)
+	// The move is the real one: the target holds what the source had.
+	w.requireTarget()
 }
 
 func offlineMoveDone(t *testing.T, opts landOpts) {
@@ -1090,6 +1271,7 @@ func offlineMoveDone(t *testing.T, opts landOpts) {
 		t.Fatal("ie-box's row went before finishing")
 	}
 	w.requireTombstoned("after open")
+	w.requireSourceSchedulerQuiet()
 	// The writes so far, before the first wake (which is not the tool's).
 	w.requireClosedWriteSet("through open")
 	w.firstWake()
@@ -1128,6 +1310,67 @@ func offlineMoveDone(t *testing.T, opts landOpts) {
 		t.Fatalf("data-ie after finish: %v", err)
 	}
 	held.Release(ctx)
+}
+
+// requireSourceSchedulerQuiet is harness Run 9's defect 8. After open the
+// source keeps its row, held, until finishing, its timers with it, and open
+// has lifted the fence. The source's own schedule runner, built as the agent
+// builds it (newScheduleDeps over ie-box's registry, the deployment store,
+// its activator and data directory), ticks with every timer due: it writes
+// nothing for the host. No env file at either layout's path (the tick used
+// to mint one, a fresh admin token, in the parked instance directory), no
+// timer row moves, and no store write.
+func (w *e2eWorld) requireSourceSchedulerQuiet() {
+	t := w.t
+	t.Helper()
+	ie := w.ie
+	if ie.svc.Fenced(offHost) {
+		t.Fatal("fixture: ie-box is still fenced after open")
+	}
+	// Run 9's app declared a one-minute schedule; the row is the source's
+	// as the converger writes it, due now. (The fixture's own timers are
+	// the seal's, kept for the digest, and are not all ones the runner can
+	// fire.)
+	if err := ie.reg.UpsertTimer(registry.Timer{Host: offHost, Name: "every-minute", Kind: schedule.KindSchedule, Spec: "every 1m0s", Path: "/tick", NextAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := ie.reg.TimersFor(offHost)
+	if err != nil || len(before) == 0 {
+		t.Fatalf("fixture: ie-box keeps no timers for the host after open (%v)", err)
+	}
+	mark := w.rs.mark()
+	sd := newScheduleDeps(ie.reg, w.rs, ie.svc, nil, ie.dd)
+	sd.runner.Tick(context.Background())
+	// A delivery the tick started holds the host's claim until it ends.
+	for deadline := time.Now().Add(10 * time.Second); sd.runner.Busy(offHost); {
+		if time.Now().After(deadline) {
+			t.Fatal("the source's tick did not finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, p := range []string{
+		filepath.Join(ie.dd, offHost+".env"),
+		filepath.Join(provision.InstanceDir(ie.dd, offHost), offHost+".env"),
+		filepath.Join(layout.RawInstanceDir(ie.dd, offHost), offHost+".env"),
+	} {
+		if lexists(p) {
+			t.Fatalf("the source's scheduler wrote %s after open", p)
+		}
+	}
+	after, err := ie.reg.TimersFor(offHost)
+	// The runner's daily sweep of finished once-rows is box-wide and is not
+	// a tick of the host (the timers digest leaves that history out, joint
+	// N14): only the live rows are compared.
+	live := func(ts []registry.Timer) []registry.Timer {
+		return slices.DeleteFunc(slices.Clone(ts), func(tm registry.Timer) bool { return tm.Kind == "once" && tm.NextAt == 0 })
+	}
+	before, after = live(before), live(after)
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatalf("the source's tick moved the host's timers (%v):\nbefore %+v\nafter  %+v", err, before, after)
+	}
+	if ops := w.rs.since(mark); len(ops) != 0 {
+		t.Fatalf("the source's tick wrote to the store: %v", ops)
+	}
 }
 
 // requireRetiredAfterFinish: finishing removed the row and nothing parked

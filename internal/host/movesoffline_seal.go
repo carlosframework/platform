@@ -967,6 +967,57 @@ func (w *movesWorker) offlineKeepStop(ctx context.Context, s release.Store, rec 
 	return writeOfflineReport(ctx, s, living)
 }
 
+// offlineSealerRefresh is the sealer's half of the report refresh
+// (offlineReassert), from offline-sealed to offline-landed: offlineKeepStop's
+// checks without its write to the lease. It reads the seal and the lease, a
+// tombstone that is not this move's live one is the lost stop it always is,
+// it checks the source positions against the seal, and it rewrites the
+// living report with the tombstone's owner and expiry exactly as read. It
+// never re-asserts the tombstone (fix round 1, Astra's finding 2: a refresh
+// every 15 s through offlineKeepStop pushed the expiry out seven days each
+// time); the sealer's ordinary pass keeps doing that, once a pass.
+func (w *movesWorker) offlineSealerRefresh(ctx context.Context, s release.Store, rec provision.Record) error {
+	cfg := w.cfg
+	m, host := rec.Move, rec.Host
+	if !m.Offline() || cfg.Box == "" || m.Sealer != cfg.Box {
+		return nil
+	}
+	switch m.State {
+	case provision.OfflineSealed, provision.OfflineLanding, provision.OfflineLanded:
+	default:
+		return nil
+	}
+	raw, err := w.offlineSealRecord(ctx, s, rec)
+	if err != nil {
+		return err
+	}
+	seal, err := decodeSeal(raw, host, m.ID)
+	if err != nil {
+		return fmt.Errorf("offline move %s: %s: %w; it is never rewritten, so abort the move", m.ID, host, err)
+	}
+	st, err := w.offlineLock(ctx, host)
+	if err != nil {
+		return err
+	}
+	if !st.mine(m.ID) {
+		return w.offlineLeaseLost(ctx, s, rec, seal, st)
+	}
+	if seal != nil {
+		if err := w.offlineCheckPositions(ctx, s, rec, seal); err != nil {
+			return err
+		}
+	}
+	living := moves.OfflineReport{Op: m.ID, Host: host, Box: cfg.Box, Role: moves.OfflineRoleSealer}
+	if seal != nil {
+		living = *seal
+	}
+	living.Phase = moves.OfflinePhaseSealed
+	living.At = cfg.now().UTC()
+	living.TombstoneOwner = st.owner
+	living.TombstoneUntil = st.expires.UTC()
+	return writeOfflineReport(ctx, s, living)
+}
+
 // offlineCheckPositions is the backstop behind the holds and the fence:
 // every source report written since the seal (at or after its At) must be
 // at or below the sealed final position. One past it is a box that wrote

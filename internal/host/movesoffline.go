@@ -139,6 +139,7 @@ type offlineView struct {
 
 type offlineSnapshot struct {
 	moves  map[string]provision.MoveState // host -> its offline move
+	owners map[string][2]string           // host -> the account and app its record lives under
 	failed bool                           // the listing failed: keep everything
 	// unreadable are the hosts whose record read but did not decode, or
 	// disagreed with its path (provision.ListAllRecordsStrict): their move
@@ -157,10 +158,11 @@ func newOfflineView(cfg moveCfg, written func(host string)) *offlineView {
 // (fail closed for keep only; the hold never reads the view) and logged at
 // most once a minute each.
 func (v *offlineView) refresh(recs []provision.Record, unreadable map[string]bool) {
-	next := &offlineSnapshot{moves: map[string]provision.MoveState{}, unreadable: map[string]bool{}}
+	next := &offlineSnapshot{moves: map[string]provision.MoveState{}, owners: map[string][2]string{}, unreadable: map[string]bool{}}
 	for _, rec := range recs {
 		if rec.Move.Offline() {
 			next.moves[rec.Host] = *rec.Move
+			next.owners[rec.Host] = [2]string{rec.Account, rec.App}
 		}
 	}
 	now := time.Now()
@@ -209,6 +211,28 @@ func (v *offlineView) keep(host string) bool {
 		return m.State != provision.OfflineFinishing
 	}
 	return false
+}
+
+// elsewhere reports whether host's offline move has its record name a region
+// other than this box's: the target's from landing to finishing, the source's
+// while reverting. Such a host is not this box's to touch whatever its row
+// says (scheduleSkip). A view with no listing yet, and a host with no
+// offline move, answer false: the row's own hold answers for those.
+func (v *offlineView) elsewhere(host string) bool {
+	snap := v.snap.Load()
+	if snap == nil || snap.failed || v.region == "" {
+		return false
+	}
+	m, ok := snap.moves[host]
+	if !ok {
+		return false
+	}
+	region := m.From
+	switch m.State {
+	case provision.OfflineLanding, provision.OfflineLanded, provision.OfflineOpen, provision.OfflineFinishing:
+		region = m.To
+	}
+	return !park.PlacementMatches(v.home, region, v.region)
 }
 
 // refreshOfflineView reads the record list once, outside a moves pass: at
@@ -317,6 +341,99 @@ func (w *movesWorker) offlineRound(ctx context.Context, s release.Store, rec pro
 		errs = append(errs, w.offlineTargetStep(ctx, s, rec))
 	}
 	return errors.Join(errs...)
+}
+
+// offlineReassertEvery is how often a box that takes part in an offline move
+// rewrites the reports a door judges by age (harness Run 9, finding 7). The
+// doors believe a report for two minutes (offlineReportFresh, internal/
+// console), and the moves pass runs on a serial move or every five to six
+// minutes. So a report written on the pass one door's bump started was stale
+// by the time an operator who waited over two minutes ran the next door, and
+// flip and open refused until the timed pass: most of Run 9's 366 s offline.
+// At this cadence a participant's report is never much more than 20 s old.
+const offlineReassertEvery = 15 * time.Second
+
+// offlineReassertRoles says which of this box's steps keep its report current
+// while a move is in m's state: a source box's stop from stopping to landed,
+// and the sealer's keep from sealed to landed. Those are the reports seal,
+// flip and open judge by age. The seal itself (sealing) and the target's
+// landing are not repeated here: they are long, and they run on the pass a
+// door's serial bump starts. From open on no door reads a report by age.
+// The sealer only re-reads and reports (offlineSealerRefresh): its ordinary
+// pass re-asserts the tombstone, and the refresh never does.
+func offlineReassertRoles(m *provision.MoveState, source, sealer bool) (asSource, asSealer bool) {
+	switch m.State {
+	case provision.OfflineStopping, provision.OfflineSealing:
+		return source, false
+	case provision.OfflineSealed, provision.OfflineLanding, provision.OfflineLanded:
+		return source, sealer
+	}
+	return false, false
+}
+
+// offlineReassert is one tick of offlineReassertLoop: for each offline move
+// the view holds in which this box's report is judged by age, it reads the
+// record again and runs this box's source or sealer step for it, in
+// offlineRound's order, under the pass lock. Each step is an ensure that ends
+// by rewriting the box's report (offlineSourceStop, and offlineSealerRefresh,
+// which checks the tombstone but never re-asserts it). With no
+// such move in flight it reads nothing at all. It returns how many records it
+// acted on.
+func (w *movesWorker) offlineReassert(ctx context.Context, s release.Store) int {
+	cfg := w.cfg
+	v := cfg.Offline
+	if !cfg.OfflineCapable || v == nil || s == nil || cfg.Box == "" {
+		return 0
+	}
+	snap := v.snap.Load()
+	if snap == nil || snap.failed || len(snap.moves) == 0 {
+		return 0
+	}
+	here := cfg.parkRegion()
+	roles := func(m *provision.MoveState) (bool, bool) {
+		source := here != "" && park.PlacementMatches(cfg.ParkHomeRegion, m.From, here)
+		return offlineReassertRoles(m, source, m.Sealer == cfg.Box)
+	}
+	var hosts []string
+	for host, m := range snap.moves {
+		if asSource, asSealer := roles(&m); asSource || asSealer {
+			hosts = append(hosts, host)
+		}
+	}
+	if len(hosts) == 0 {
+		return 0
+	}
+	sort.Strings(hosts)
+	w.pass.Lock()
+	defer w.pass.Unlock()
+	acted := 0
+	for _, host := range hosts {
+		owner := snap.owners[host]
+		rec, err := provision.GetRecord(ctx, s, owner[0], owner[1], host)
+		if err != nil {
+			w.logTrouble(host, fmt.Errorf("offline move: read the record to report again: %w", err))
+			continue
+		}
+		if !rec.Move.Offline() {
+			continue
+		}
+		asSource, asSealer := roles(rec.Move)
+		if !asSource && !asSealer {
+			continue
+		}
+		acted++
+		var errs []error
+		if asSource {
+			errs = append(errs, w.offlineSourceStep(ctx, s, *rec))
+		}
+		if asSealer {
+			errs = append(errs, w.offlineSealerRefresh(ctx, s, *rec))
+		}
+		if err := errors.Join(errs...); err != nil {
+			w.logTrouble(host, err)
+		}
+	}
+	return acted
 }
 
 // now is cfg.Now, or the wall clock when a test left it unset.

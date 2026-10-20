@@ -1403,3 +1403,75 @@ func TestOfflineSealLostStopOnASourcePastTheSealedPosition(t *testing.T) {
 		t.Fatalf("the tombstone is %s", owner)
 	}
 }
+
+// Fix round 1, Astra's finding 2: the report refresh (offlineReassert) is
+// report-only for the sealer. Repeated refreshes rewrite the sealer's report
+// with the tombstone's expiry as read and leave the lock object byte for
+// byte; an expired, missing or replaced tombstone makes the refresh report
+// the lost stop, never a fresh report, and the lock is not written.
+func TestOfflineSealerRefreshNeverRenewsTheTombstone(t *testing.T) {
+	sw := newSealWorld(t)
+	ie := sw.ie
+	sw.instance(ie)
+	sw.startAndSeal("ie-a", ie)
+	sw.mustPass(ie) // seals, takes the tombstone, records sealed
+	if st := sw.record().Move.State; st != provision.OfflineSealed {
+		t.Fatalf("fixture: state %s", st)
+	}
+	sw.mustPass(ie) // the view learns sealed, as every pass refreshes it
+	ctx := context.Background()
+	key := sealPrefix + "/" + offHost + "/lock.json"
+	ours, ok := sw.fake.Current(sealIE, key)
+	if !ok {
+		t.Fatal("fixture: no tombstone")
+	}
+	_, expires, _ := sw.lock()
+	for i := range 3 {
+		time.Sleep(20 * time.Millisecond) // a renewal would write a later expiry
+		sw.advance(15 * time.Second)
+		if n := ie.w.offlineReassert(ctx, sw.s); n != 1 {
+			t.Fatalf("refresh %d acted on %d records", i, n)
+		}
+		if now, _ := sw.fake.Current(sealIE, key); !bytes.Equal(now, ours) {
+			t.Fatalf("refresh %d rewrote the tombstone:\nbefore %s\nafter  %s", i, ours, now)
+		}
+		r := sw.report(moves.OfflineRoleSealer, "ie-a")
+		if r.Phase != moves.OfflinePhaseSealed || !r.At.Equal(sw.clock()) || !r.TombstoneUntil.Equal(expires.UTC()) || r.TombstoneOwner != moves.TombstoneOwner(offID) {
+			t.Fatalf("refresh %d: report %+v, want sealed at %v with the expiry %v as read", i, r, sw.clock(), expires)
+		}
+	}
+
+	lockBody := func(owner string, exp time.Time) []byte {
+		b, err := json.Marshal(litestream.Lease{Generation: 1, Owner: owner, ExpiresAt: exp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for _, c := range []struct {
+		name   string
+		damage func()
+	}{
+		{"expired", func() { sw.fake.Put(sealIE, key, lockBody(moves.TombstoneOwner(offID), time.Now().Add(-time.Second))) }},
+		{"missing", func() { sw.fake.BareDelete(sealIE, key) }},
+		{"replaced", func() { sw.fake.Put(sealIE, key, lockBody(moves.TombstoneOwner(offID2), time.Now().Add(time.Hour))) }},
+	} {
+		sw.fake.Put(sealIE, key, ours)
+		sw.advance(15 * time.Second)
+		ie.w.offlineReassert(ctx, sw.s)
+		if r := sw.report(moves.OfflineRoleSealer, "ie-a"); r.Phase != moves.OfflinePhaseSealed {
+			t.Fatalf("%s: before the damage the report is %s", c.name, r.Phase)
+		}
+		c.damage()
+		before := sw.fake.Snapshot()
+		sw.advance(15 * time.Second)
+		ie.w.offlineReassert(ctx, sw.s)
+		if sw.fake.Snapshot() != before {
+			t.Fatalf("%s: the refresh wrote the lease", c.name)
+		}
+		r := sw.report(moves.OfflineRoleSealer, "ie-a")
+		if r.Phase != moves.OfflinePhaseFailed || r.Items["lease"].OK || !strings.Contains(r.Items["lease"].Reason, "lost stop") || r.TombstoneOwner != "" {
+			t.Fatalf("%s: report %+v, want the lost stop", c.name, r)
+		}
+	}
+}

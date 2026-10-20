@@ -1281,3 +1281,112 @@ func TestOfflineKeep(t *testing.T) {
 		}
 	}
 }
+
+// readCountingStore counts the reads made through it.
+type readCountingStore struct {
+	release.Store
+	mu    sync.Mutex
+	reads int
+}
+
+func (c *readCountingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	c.mu.Lock()
+	c.reads++
+	c.mu.Unlock()
+	return c.Store.Get(ctx, key)
+}
+
+func (c *readCountingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	c.mu.Lock()
+	c.reads++
+	c.mu.Unlock()
+	return c.Store.List(ctx, prefix)
+}
+
+// Harness Run 9, finding 7: between moves passes, a source box rewrites its
+// report on the re-assert tick while a door judges that report by age
+// (stopping to landed), and only then. It never runs the seal itself, it
+// reads nothing while no offline move is in flight, and a box that is
+// neither a source nor the sealer does nothing.
+func TestOfflineReassertRewritesOnlyTheReportsADoorReads(t *testing.T) {
+	wd := newOffWorld(t)
+	a := wd.box("ie-a", "", nil)
+	uk := wd.box("uk-box", "uk", nil)
+	a.tick()
+	uk.tick()
+	cs := &readCountingStore{Store: wd.s}
+	ctx := context.Background()
+	if n := a.w.offlineReassert(ctx, cs); n != 0 || cs.reads != 0 {
+		t.Fatalf("no move in flight: acted on %d, %d store reads", n, cs.reads)
+	}
+
+	wd.start()
+	a.tick() // the start door's bump
+	uk.tick()
+	wd.advance(3 * time.Minute)
+	for _, state := range []string{provision.OfflineStopping, provision.OfflineSealing} {
+		if state == provision.OfflineSealing {
+			wd.seal()
+			wd.advance(time.Minute)
+		}
+		if n := a.w.offlineReassert(ctx, cs); n != 1 {
+			t.Fatalf("%s: the source acted on %d records, want 1", state, n)
+		}
+		if r := wd.report(moves.OfflineRoleSource, "ie-a"); !r.At.Equal(wd.clock()) || !r.Held || !r.Fenced {
+			t.Fatalf("%s: the source's report %+v, want rewritten at %v", state, r, wd.clock())
+		}
+		if n := uk.w.offlineReassert(ctx, cs); n != 0 {
+			t.Fatalf("%s: the target acted on %d records", state, n)
+		}
+	}
+	if _, _, err := wd.s.Get(ctx, moves.OfflineSealKey(offHost, offID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the re-assert ran the seal (err %v)", err)
+	}
+
+	// From open on, no door reads a report by age: nothing is rewritten.
+	wd.sealed()
+	wd.flip()
+	wd.landed()
+	wd.open()
+	a.pass() // the view learns the state the way it always does
+	at := wd.report(moves.OfflineRoleSource, "ie-a").At
+	wd.advance(time.Minute)
+	if n := a.w.offlineReassert(ctx, cs); n != 0 {
+		t.Fatalf("open: the source acted on %d records", n)
+	}
+	if r := wd.report(moves.OfflineRoleSource, "ie-a"); !r.At.Equal(at) {
+		t.Fatalf("open: the source's report was rewritten at %v", r.At)
+	}
+}
+
+// elsewhere, scheduleSkip's second half (harness Run 9, defect 8): the box
+// whose region the record does not name, through every state the record
+// moves through.
+func TestOfflineElsewhereFollowsTheRecordsRegion(t *testing.T) {
+	wd := newOffWorld(t)
+	a := wd.box("ie-a", "", nil)
+	uk := wd.box("uk-box", "uk", nil)
+	a.tick()
+	uk.tick()
+	check := func(when string, ieElsewhere, ukElsewhere bool) {
+		t.Helper()
+		a.pass()
+		uk.pass()
+		if got := a.w.cfg.Offline.elsewhere(offHost); got != ieElsewhere {
+			t.Fatalf("%s: ie-a elsewhere = %v", when, got)
+		}
+		if got := uk.w.cfg.Offline.elsewhere(offHost); got != ukElsewhere {
+			t.Fatalf("%s: uk-box elsewhere = %v", when, got)
+		}
+	}
+	check("no move", false, false)
+	wd.start()
+	check("stopping", false, true)
+	wd.seal()
+	wd.sealed()
+	check("sealed", false, true)
+	wd.flip()
+	check("landing", true, false)
+	wd.abort()
+	check("reverting", false, true)
+}

@@ -70,6 +70,15 @@ type Runner struct {
 	// inside fire for the rows that get that far, so a tick delivers only
 	// when the hold and the admission both allow it.
 	Gate *HostGate
+	// Skip names a host this box must not touch at all, whatever the hold
+	// wiring says: its due timers are neither delivered nor written, no
+	// token is minted for it and nothing is reported. The agent sets it for
+	// a held row and for a host whose offline move's record names another
+	// region (harness Run 9, defect 8: after open, the source's tick minted
+	// a fresh <host>.env in the instance directory the move had parked).
+	// Asked at the tick's route read and again just before the token, so a
+	// hold written in between is seen. Nil: none is skipped.
+	Skip func(rt registry.Route) bool
 
 	// beforeClaim is the tests' pause between a tick's route read and its
 	// claim (TestDrainRaceCannotAdvanceBookkeeping). Nil in the agent.
@@ -142,13 +151,13 @@ func (r *Runner) Tick(ctx context.Context) {
 	// the same reason: a held row is skipped below with no bookkeeping, so
 	// a held host's rows would sit at the front of every tick's batch and
 	// starve the rest. Off, the query is main's.
-	var due []registry.Timer
-	var err error
-	if r.holdsArmed() {
-		due, err = r.Reg.DueUnheldTimers(now.Unix(), dueBatch, r.busyHosts())
-	} else {
-		due, err = r.Reg.DueTimers(now.Unix(), dueBatch, r.busyHosts())
-	}
+	//
+	// Skip set (the agent's scheduleSkip) is the same rule for the hosts it
+	// names, before the limit too (Astra, moves-offline-fixes review 1): a
+	// held host's rows are left out by the query, and a host Skip names on
+	// other grounds is added to the exclusion and the batch read again, so
+	// a skipped host's due rows can never fill the batch.
+	due, err := r.dueRows(now)
 	if err != nil {
 		log.Printf("schedule: due query: %v", err)
 		return
@@ -186,6 +195,9 @@ func (r *Runner) Tick(ctx context.Context) {
 		if rt == nil {
 			// Converge prunes these; until it does, they are not ours to fire.
 			continue
+		}
+		if r.Skip != nil && r.Skip(*rt) {
+			continue // not this box's host to touch: no bookkeeping either
 		}
 		// A held row (moves spec §5.2, §9.4 "frozen") is skipped with no
 		// bookkeeping at all: before this, its delivery was refused by the
@@ -272,6 +284,43 @@ func (r *Runner) Tick(ctx context.Context) {
 				}
 			}
 		}(hctx, host, *rt, byHost[host])
+	}
+}
+
+// dueRows is Tick's due query: busy hosts excluded, held hosts too when the
+// hold wiring is armed or Skip is set, and, with Skip set, every host it
+// names, read again with each one found added to the exclusion. Each read
+// either has no skipped host or adds at least one host to the exclusion, so
+// the loop ends within one read per host with due rows. A host whose row
+// cannot be read is left in the batch: the tick's own read reports it.
+func (r *Runner) dueRows(now time.Time) ([]registry.Timer, error) {
+	exclude := r.busyHosts()
+	for {
+		var due []registry.Timer
+		var err error
+		if r.holdsArmed() || r.Skip != nil {
+			due, err = r.Reg.DueUnheldTimers(now.Unix(), dueBatch, exclude)
+		} else {
+			due, err = r.Reg.DueTimers(now.Unix(), dueBatch, exclude)
+		}
+		if err != nil || r.Skip == nil || len(due) == 0 {
+			return due, err
+		}
+		var skipped []string
+		seen := map[string]bool{}
+		for _, t := range due {
+			if seen[t.Host] {
+				continue
+			}
+			seen[t.Host] = true
+			if rt, err := r.Reg.Get(t.Host); err == nil && rt != nil && r.Skip(*rt) {
+				skipped = append(skipped, t.Host)
+			}
+		}
+		if len(skipped) == 0 {
+			return due, nil
+		}
+		exclude = append(exclude, skipped...)
 	}
 }
 
@@ -497,6 +546,19 @@ func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) 
 			log.Printf("schedule: %s/%s: drop bad row: %v", rt.Host, t.Name, err)
 		}
 		return
+	}
+	if r.Skip != nil {
+		// The token is the one write a tick makes on the instance's own
+		// ground, so the row is read again right before it.
+		var current *registry.Route
+		err := withTimerWork(ctx, func() error {
+			var readErr error
+			current, readErr = r.Reg.Get(rt.Host)
+			return readErr
+		})
+		if err != nil || current == nil || r.Skip(*current) {
+			return
+		}
 	}
 	start := r.now()
 	token, err := r.Token(rt.Host)

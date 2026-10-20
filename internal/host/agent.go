@@ -1375,17 +1375,119 @@ var configSyncMu sync.Mutex
 func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
-	opts := []appconfig.SyncOption{appconfig.SkipFenced(func(host string) bool { return layout.JournalPresent(dd, host) })}
+	pending := map[string]string{}
+	outcomes := map[string]bool{}
+	opts := []appconfig.SyncOption{
+		appconfig.SkipFenced(func(host string) bool { return layout.JournalPresent(dd, host) }),
+		appconfig.WhenInstanceDirAbsent(func(host, dir string) { pending[host] = dir }),
+		appconfig.WithHostOutcome(func(host string, done bool) { outcomes[host] = done }),
+	}
 	for _, cfg := range writes {
 		opts = append(opts, appconfig.WithHostWrite(cfg))
 	}
 	// CARLOS_SWAP=overlap: the scheduler restarts, paced, and acknowledges a
 	// revision once it is active; refusing: no restart. configSyncMu above
 	// is what makes ConfigDelivered serial per host.
+	var err error
 	if cb, ok := rolloutConfigCallbacks(ctx, store, configLegs{awake: managedAwake(svc, reg), restart: bounce(svc)}); ok {
-		return appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, dd, os.Getenv("PLATFORM_APPS_DOMAIN"), cb, opts...)
+		err = appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, dd, os.Getenv("PLATFORM_APPS_DOMAIN"), cb, opts...)
+	} else {
+		err = appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"), opts...)
 	}
-	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"), opts...)
+	configDirsPending.record(pending, outcomes, err == nil)
+	return err
+}
+
+// configDirsPending is what the last config pass could not write because a
+// nested row's instance directory did not exist yet (harness Run 9, finding
+// 6): host -> the directory. The activator makes that directory at the
+// first wake, and before this the only pass that came back for the file was
+// configSyncLoop's hourly one, so a nested instance created with settings
+// woke and ran without them, its store binding included, for up to an hour.
+// configGenLoop now looks at these directories on every tick and runs the
+// pass again as soon as one is there.
+var configDirsPending pendingDirs
+
+type pendingDirs struct {
+	mu   sync.Mutex
+	dirs map[string]*pendingDir
+}
+
+// pendingDir is one host the config pass waits for: its instance directory,
+// and, once the directory is there, how many passes since have left the host
+// undone and how many ticks to let go by before the next retry.
+type pendingDir struct {
+	dir       string
+	failures  int
+	waitTicks int
+}
+
+// pendingRetryCap bounds the retry backoff: at most 16 generation-loop ticks
+// (about a minute) between passes for a host whose directory is there but
+// whose config a pass keeps leaving undone (a bundle that will not read).
+const pendingRetryCap = 16
+
+// record keeps what one pass found: absent, the hosts whose instance
+// directory was not there; outcomes, every in-scope host the pass named,
+// done or not (appconfig.WithHostOutcome). A host stays waited for until a
+// pass reports it done (fix round 1, Astra's finding 3: a pass that left it
+// undone on a read failure still returned nil), or until a complete pass no
+// longer has it in scope (its row is gone or no longer takes a bundle). A
+// pass that failed part way names fewer hosts than it might have, so it only
+// adds. A host a pass leaves undone with its directory there backs off,
+// doubling from the next tick up to pendingRetryCap ticks.
+func (p *pendingDirs) record(absent map[string]string, outcomes map[string]bool, complete bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.dirs == nil {
+		p.dirs = map[string]*pendingDir{}
+	}
+	for host, e := range p.dirs {
+		if _, again := absent[host]; again {
+			continue
+		}
+		done, named := outcomes[host]
+		switch {
+		case named && done, !named && complete:
+			delete(p.dirs, host)
+		case named:
+			// The count saturates once the delay reaches the cap, so the
+			// shift below never overflows however long a host keeps failing.
+			if 1<<e.failures <= pendingRetryCap {
+				e.failures++
+			}
+			e.waitTicks = min(1<<(e.failures-1), pendingRetryCap) - 1
+		}
+	}
+	for host, dir := range absent {
+		if e, ok := p.dirs[host]; ok {
+			e.dir = dir
+			continue
+		}
+		p.dirs[host] = &pendingDir{dir: dir}
+	}
+}
+
+// appeared names a host whose instance directory a pass waited for, which
+// exists now, and whose retry is due; ok is false when there is none. Each
+// call is one tick of the backoff. Lstat only: the directory is the
+// activator's, and nothing here follows or opens it.
+func (p *pendingDirs) appeared() (host string, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for h, e := range p.dirs {
+		if _, err := os.Lstat(e.dir); err != nil {
+			continue
+		}
+		if e.waitTicks > 0 {
+			e.waitTicks--
+			continue
+		}
+		if !ok {
+			host, ok = h, true
+		}
+	}
+	return host, ok
 }
 
 // configAckFunc builds the callback config sync's two passes (the root
@@ -1906,32 +2008,46 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string, wr
 			log.Printf("agent: config generation poll: list routes: %v", err)
 			continue
 		}
-		execChanged, unitChanged, readErrs := genPollPass(ctx, routes, store, cache)
-		if len(readErrs) > 0 {
-			// ONE line per pass, never one per app: a bucket having a bad
-			// minute would otherwise flood the journal at 20 lines a minute
-			// per app. The count carries the scale, the first error carries
-			// the cause; they are the same cause in practice.
-			log.Printf("agent: config generation poll: %d apps unreadable: %v", len(readErrs), readErrs[0])
+		configGenTick(ctx, routes, reg, store, priv, dd, svc, writes, cache)
+	}
+}
+
+// configGenTick is one tick of configGenLoop over the routes it listed, split
+// out so a test can run the loop's own decision.
+func configGenTick(ctx context.Context, routes []registry.Route, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes hostwrite.Config, cache *genCache) {
+	execChanged, unitChanged, readErrs := genPollPass(ctx, routes, store, cache)
+	if len(readErrs) > 0 {
+		// ONE line per pass, never one per app: a bucket having a bad
+		// minute would otherwise flood the journal at 20 lines a minute
+		// per app. The count carries the scale, the first error carries
+		// the cause; they are the same cause in practice.
+		log.Printf("agent: config generation poll: %d apps unreadable: %v", len(readErrs), readErrs[0])
+	}
+	if unitChanged {
+		// Requested first and never fatal: the write is instant while
+		// syncExecSerialized can block on a serialized pass, so the root
+		// run gets to start alongside it rather than behind it. A failed
+		// marker write costs those apps the wait until
+		// carlos-adopt.timer's next hourly pass — never correctness.
+		if err := requestRootSync(dd); err != nil {
+			log.Printf("agent: request root config sync: %v", err)
+		} else {
+			log.Printf("agent: config changed for unit-backed app(s), requested root config sync pass")
 		}
-		if unitChanged {
-			// Requested first and never fatal: the write is instant while
-			// syncExecSerialized can block on a serialized pass, so the root
-			// run gets to start alongside it rather than behind it. A failed
-			// marker write costs those apps the wait until
-			// carlos-adopt.timer's next hourly pass — never correctness.
-			if err := requestRootSync(dd); err != nil {
-				log.Printf("agent: request root config sync: %v", err)
-			} else {
-				log.Printf("agent: config changed for unit-backed app(s), requested root config sync pass")
-			}
-		}
-		if !execChanged {
-			continue
-		}
-		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc, writes); err != nil {
-			log.Printf("agent: config generation sync: %v", err)
-		}
+	}
+	// A nested row an earlier pass could not write for because its instance
+	// directory was not there yet: the first wake has made it, so its
+	// bundle goes in now (finding 6). The pass bounces the instance onto
+	// its settings once the wake it is in has finished (Service.Bounce).
+	if host, ok := configDirsPending.appeared(); ok && !execChanged {
+		log.Printf("agent: %s: its instance directory is there now, writing its config", host)
+		execChanged = true
+	}
+	if !execChanged {
+		return
+	}
+	if err := syncExecSerialized(ctx, reg, store, priv, dd, svc, writes); err != nil {
+		log.Printf("agent: config generation sync: %v", err)
 	}
 }
 
@@ -3257,6 +3373,9 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 	// predicate, already covered by TestShouldSkipPublisherElection, answers
 	// both.
 	isFleetBox := shouldSkipPublisherElection(os.Getenv)
+	// An offline move's participants keep their reports current between the
+	// passes below (finding 7); idle, it reads nothing.
+	go offlineReassertLoop(ctx, store)
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
@@ -3284,6 +3403,20 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
 				log.Printf("agent: fleet bindings reconcile: %v", err)
 			}
+		}
+	}
+}
+
+// offlineReassertLoop runs the armed moves worker's offlineReassert every
+// offlineReassertEvery plus up to 5 s of jitter, for the life of the agent:
+// while this box takes part in an offline move, its source and sealer reports
+// stay current for the doors whatever the serial does. Thin and untested by
+// convention, like instancesLoop; the tick is offlineReassert.
+func offlineReassertLoop(ctx context.Context, s release.Store) {
+	for {
+		time.Sleep(offlineReassertEvery + rand.N(5*time.Second))
+		if w := armedMovesWorker.Load(); w != nil {
+			w.offlineReassert(ctx, s)
 		}
 	}
 }
