@@ -601,23 +601,82 @@ func (s *Server) mirrorSystemArtifact(ctx context.Context, job *systemJob, versi
 // object beside it would make the peak two copies of a platform binary per
 // in-flight promote, for no purpose beyond computing one sha256.
 func (s *Server) systemArtifactMatches(ctx context.Context, key, sha string) (bool, error) {
-	rc, _, err := release.OpenObject(ctx, s.cfg.Releases, key)
+	got, err := s.objectSHA256(ctx, key)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return false, nil
 	case err != nil:
 		return false, err
 	}
-	h := sha256.New()
-	_, err = io.Copy(h, rc)
-	rc.Close()
-	if err != nil {
-		return false, fmt.Errorf("%s: reading the mirrored object to compare it: %w", key, err)
-	}
-	if hex.EncodeToString(h.Sum(nil)) == sha {
+	if got == sha {
 		return true, nil
 	}
 	return false, fmt.Errorf("%s exists with different bytes — versions are immutable; pick a new version", key)
+}
+
+// objectSHA256 streams the object at key through a hasher; absent is
+// os.ErrNotExist. A ctx that ended during the read is its error, even on a
+// store that read on regardless.
+func (s *Server) objectSHA256(ctx context.Context, key string) (string, error) {
+	rc, _, err := release.OpenObject(ctx, s.cfg.Releases, key)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, rc); err != nil {
+		return "", fmt.Errorf("%s: reading the object to compare it: %w", key, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%s: reading the object to compare it: %w", key, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// bootstrapKey is the binary a new, rebuilt or failover box downloads at
+// first boot. `carlos system update` mirrors each release under
+// bootstrap/router/ and never writes this key, so it falls behind the fleet
+// unless an operator copies stable's build over it (issue #316).
+const bootstrapKey = "bootstrap/carlos"
+
+// bootstrapPlatform is the one platform bootstrap/carlos serves.
+const bootstrapPlatform = "linux-arm64"
+
+// bootstrapReadBudget bounds the comparison. It reads the whole binary, and
+// the status read it rides (also `carlos system update`'s preview) must
+// answer inside the CLI's 30-second timeout on slow storage: past the budget
+// the row reads unreadable and the rest of the response stands.
+var bootstrapReadBudget = 10 * time.Second
+
+// bootstrapState is the status row for bootstrapKey against stable's signed
+// linux-arm64 artifact, or nil when there is nothing to compare: no verified
+// stable pointer, no linux-arm64 artifact in it, or no bootstrap object (a
+// deployment that bootstraps another way). A read failure is reported, never
+// fatal to the status read.
+func (s *Server) bootstrapState(ctx context.Context, stable *release.SystemPointer) map[string]any {
+	if stable == nil {
+		return nil
+	}
+	art, ok := stable.Current.Artifacts[bootstrapPlatform]
+	if !ok || art.SHA256 == "" {
+		return nil
+	}
+	row := map[string]any{"version": stable.Current.Version, "key": art.Key}
+	ctx, cancel := context.WithTimeout(ctx, bootstrapReadBudget)
+	defer cancel()
+	got, err := s.objectSHA256(ctx, bootstrapKey)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		log.Printf("console: api system status: %s: %v", bootstrapKey, err)
+		row["state"], row["error"] = "unreadable", err.Error()
+	case strings.EqualFold(got, art.SHA256):
+		row["state"] = "current"
+	default:
+		row["state"] = "behind"
+	}
+	return row
 }
 
 func (s *Server) handleAPISystemJob(w http.ResponseWriter, r *http.Request) {
@@ -806,6 +865,7 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	pointers := map[string]any{}
 	targets := map[string]string{}
+	var stable *release.SystemPointer
 	for _, ch := range []string{release.RungCanary, release.RungStable} {
 		p, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, s.cfg.ReleasePub, release.SystemComponentRouter, ch)
 		switch {
@@ -824,6 +884,9 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 			pointers[ch] = map[string]any{"version": p.Current.Version, "promoted_at": p.PromotedAt, "spread": p.Spread, "source": p.Current.Source,
 				"history": len(p.History)}
 			targets[ch] = p.Current.Version
+			if ch == release.RungStable {
+				stable = p
+			}
 		}
 	}
 	boxes, partial, err := s.systemBoxes(ctx, false)
@@ -854,5 +917,8 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 	// could not be read. Always present, so a reader never has to tell a
 	// missing key from a false one, and so "no boxes on that fleet" and
 	// "could not ask that fleet" are different answers here.
-	writeJSON(w, http.StatusOK, map[string]any{"pointers": pointers, "boxes": rows, "partial": partial})
+	//
+	// bootstrap is null when there is nothing to compare (bootstrapState).
+	writeJSON(w, http.StatusOK, map[string]any{"pointers": pointers, "boxes": rows, "partial": partial,
+		"bootstrap": s.bootstrapState(ctx, stable)})
 }

@@ -942,6 +942,13 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-adopt-unit-root-pass-315.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay bootstrap-carlos-follows-316 (amadan #316: system status
+	// compares bootstrap/carlos with stable's build), loaded last. Envelope
+	// only, proposed; ruling asked of the census owner on #280. The seal
+	// stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-bootstrap-carlos-follows-316.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	seal = "53b3cbb6f46d657ce32f49dad84dae79316c80da949ccf37273833eef5c5b2d7"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)

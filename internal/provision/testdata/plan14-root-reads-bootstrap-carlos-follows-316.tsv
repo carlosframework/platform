@@ -1,0 +1,3 @@
+# Census overlay bootstrap-carlos-follows-316 (amadan #316: carlos system status compares bootstrap/carlos with stable's signed linux-arm64 artifact), loaded LAST. Envelope only: no root-read unit is added or changed; the console's status door gains a store read of bootstrap/carlos and the CLI prints the result. Proposed; ruling asked of the census owner on #280. The seal stands.
+@coverage	internal/console	f697865970fd453298b73b42dc31b7c3b4ae2fd97e27a4837522eb8bc9b604b0
+@coverage	.	ea902ca81c5eff7e3eb4b6b36afe1e0557101e8b27e27b6821f7b2073534c0a3

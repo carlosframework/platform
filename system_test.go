@@ -297,3 +297,38 @@ func TestSystemFilesSeedCommandEntryRefusesBeforeEffects(t *testing.T) {
 		}
 	}
 }
+
+// Issue #316: status says when bootstrap/carlos is not stable's build, and is
+// quiet when it is, when there is nothing to compare, and under --channel
+// canary.
+func TestPrintSystemStatusSaysWhenBootstrapLags(t *testing.T) {
+	stable := map[string]*systemPointerRow{"stable": {Version: "v0.28.0"}}
+	behind := "bootstrap/carlos is not stable's build (v0.28.0), so a new box would boot a different one. Copy bootstrap/router/v0.28.0/carlos-linux-arm64 over it."
+	for _, tc := range []struct {
+		name, channel, want string
+		row                 *systemBootstrapRow
+	}{
+		{"behind", "", behind, &systemBootstrapRow{Version: "v0.28.0", Key: "bootstrap/router/v0.28.0/carlos-linux-arm64", State: "behind"}},
+		{"behind, stable only", "stable", behind, &systemBootstrapRow{Version: "v0.28.0", Key: "bootstrap/router/v0.28.0/carlos-linux-arm64", State: "behind"}},
+		{"unreadable", "", "bootstrap/carlos could not be read, so this can't say what a new box would boot: access denied",
+			&systemBootstrapRow{Version: "v0.28.0", State: "unreadable", Error: "access denied"}},
+		{"current", "", "", &systemBootstrapRow{Version: "v0.28.0", State: "current"}},
+		{"nothing to compare", "", "", nil},
+		{"canary only", "canary", "", &systemBootstrapRow{Version: "v0.28.0", State: "behind"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b strings.Builder
+			printSystemStatus(&b, systemStatusResponse{Pointers: stable, Bootstrap: tc.row}, tc.channel)
+			out := b.String()
+			if tc.want == "" {
+				if strings.Contains(out, "bootstrap/carlos") {
+					t.Fatalf("output mentions bootstrap/carlos:\n%s", out)
+				}
+				return
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("output lacks %q:\n%s", tc.want, out)
+			}
+		})
+	}
+}

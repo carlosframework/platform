@@ -248,9 +248,20 @@ type systemBoxRow struct {
 // list is INCOMPLETE — a fleet's heartbeats could not be read — so a short
 // list is never mistaken for a small fleet.
 type systemStatusResponse struct {
-	Pointers map[string]*systemPointerRow `json:"pointers"`
-	Boxes    []systemBoxRow               `json:"boxes"`
-	Partial  bool                         `json:"partial"`
+	Pointers  map[string]*systemPointerRow `json:"pointers"`
+	Boxes     []systemBoxRow               `json:"boxes"`
+	Partial   bool                         `json:"partial"`
+	Bootstrap *systemBootstrapRow          `json:"bootstrap"`
+}
+
+// systemBootstrapRow is bootstrap/carlos, the binary a new box boots,
+// against stable's signed linux-arm64 artifact (issue #316). nil when there
+// is nothing to compare, or the console predates the field.
+type systemBootstrapRow struct {
+	Version string `json:"version"` // stable's version
+	Key     string `json:"key"`     // stable's mirrored linux-arm64 artifact
+	State   string `json:"state"`   // current, behind or unreadable
+	Error   string `json:"error"`
 }
 
 // ---- carlos system update ----------------------------------------------
@@ -493,6 +504,16 @@ func printSystemStatus(w io.Writer, resp systemStatusResponse, channel string) {
 				parts = append(parts, p.Source)
 			}
 			fmt.Fprintln(w, strings.Join(parts, "  "))
+		}
+	}
+	// What a new box would boot (issue #316): quiet unless it is not stable's
+	// build, and only where stable is shown.
+	if b := resp.Bootstrap; b != nil && (channel == "" || channel == "stable") {
+		switch b.State {
+		case "behind":
+			fmt.Fprintln(w, c.warn(fmt.Sprintf("bootstrap/carlos is not stable's build (%s), so a new box would boot a different one. Copy %s over it.", b.Version, b.Key)))
+		case "unreadable":
+			fmt.Fprintln(w, c.warn("bootstrap/carlos could not be read, so this can't say what a new box would boot: "+b.Error))
 		}
 	}
 	fmt.Fprintln(w)
