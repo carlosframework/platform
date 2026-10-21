@@ -75,6 +75,7 @@ route GET /api/cli/apps/{account}/{app}/sidecars
 route GET /api/cli/apps/{account}/{app}/sidecars/{name}
 route GET /api/cli/apps/{account}/{app}/store
 route GET /api/cli/apps/{account}/{app}/store/scan
+route GET /api/cli/apps/{account}/{app}/store/scan/object
 route GET /api/cli/apps/{account}/{app}/tags
 route GET /api/cli/apps/{account}/{app}/tags/{version}
 route GET /api/cli/apps/{account}/{app}/version-target
@@ -226,8 +227,10 @@ route POST /api/cli/apps/{account}/{app}/store/provision
 route POST /api/cli/apps/{account}/{app}/store/rotate
 route POST /api/cli/apps/{account}/{app}/store/rotate/finish
 route POST /api/cli/apps/{account}/{app}/store/scan
+route POST /api/cli/apps/{account}/{app}/store/scan/callback-key/rotate
 route POST /api/cli/apps/{account}/{app}/store/scan/enforce
 route POST /api/cli/apps/{account}/{app}/store/scan/grant
+route POST /api/cli/apps/{account}/{app}/store/scan/object
 route POST /api/cli/apps/{account}/{app}/store/scan/revoke
 route POST /api/cli/apps/{account}/{app}/store/scan/sweep
 route POST /api/cli/apps/{account}/{app}/ttl
@@ -244,6 +247,7 @@ route POST /api/cli/services/{account}/{name}/revoke
 route POST /api/cli/services/{account}/{name}/rotate
 route POST /api/cli/system/activation/cancel
 route POST /api/cli/system/antivirus
+route POST /api/cli/system/antivirus/rotate-webhook-key
 route POST /api/cli/system/layout
 route POST /api/cli/system/legacy-routes
 route POST /api/cli/system/pointer-digests
@@ -288,5 +292,6 @@ worker StartInfraPass
 worker StartMailEventPush
 worker StartRelay
 worker StartRunSweep
+worker StartScanDrain
 worker StartScanPass
 worker StartSeedsPass

@@ -51,7 +51,7 @@ func TestScanDoorsGateOrder(t *testing.T) {
 	fx.srv.cfg.StoreOperators = []string{"eve@keymail.dev", "alice@keymail.dev"}
 	eve := cliToken(t, fx, "eve@keymail.dev", "code-scan-gate-eve")
 
-	for _, door := range []string{"", "/grant", "/revoke", "/sweep", "/enforce"} {
+	for _, door := range []string{"", "/grant", "/revoke", "/sweep", "/enforce", "/callback-key/rotate"} {
 		t.Run("scan"+door, func(t *testing.T) {
 			// (a) an operator who is a member of nothing, against a real app.
 			statusA, bodyA := postRaw(t, scanURL(fx, "titogo")+door, map[string]any{}, eve)
@@ -502,7 +502,7 @@ func disableDeploymentScanning(t *testing.T, fx *consoleFixture) {
 // this reply, so omitting the deployment half is a new way for the status
 // output to lie — the same lie the engine_error branch already refuses to tell
 // about the wiring half.
-func TestScanStatusReportsTheDeploymentSwitch(t *testing.T) {
+func TestStoreScanStatusReportsDeploymentState(t *testing.T) {
 	ctx := context.Background()
 	fx, _, token := scanArmed(t, "code-scan-depstate")
 	requestScanning(t, fx, token, false)
@@ -544,5 +544,22 @@ func TestScanStatusReportsTheDeploymentSwitch(t *testing.T) {
 	// separately, never collapsed.
 	if out["scanning"] == nil {
 		t.Fatal("the per-app record vanished from the reply")
+	}
+}
+
+func TestStoreScanStatusReportsQueueDepth(t *testing.T) {
+	fx, _, token := scanArmed(t, "code-scan-queue-depth")
+	requestScanning(t, fx, token, false)
+	if _, err := objstore.Enqueue(context.Background(), fx.rel, fx.srv.scanQueue,
+		fixtureAcct, "titogo", &objstore.QueueItem{Key: "uploads/a.pdf", By: "test"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	status, out := getJSON(t, scanURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if got := int(out["queue_depth"].(float64)); got != 1 {
+		t.Fatalf("queue_depth = %d, want 1", got)
 	}
 }

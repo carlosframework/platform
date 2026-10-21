@@ -369,6 +369,33 @@ func (cx *claimCase) scanGranted(t *testing.T) {
 	cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/titogo/store/scan/grant", `{}`, http.StatusOK)
 }
 
+// scanObjectStaged is scanGranted with claim-fixture.txt present in the
+// granted bucket, the object claimOneObjectLister lists.
+func (cx *claimCase) scanObjectStaged(t *testing.T) {
+	t.Helper()
+	cx.scanGranted(t)
+	rec, _, err := objstore.Get(context.Background(), cx.rel, "bab", "titogo")
+	if err != nil || rec == nil || rec.Provisioned == nil {
+		t.Fatalf("granted store record %+v %v", rec, err)
+	}
+	cx.scanFake.PutObject(rec.Provisioned.Bucket, "claim-fixture.txt", `"claim-fixture"`, time.Now().Add(-time.Hour), 3)
+}
+
+// scanQueued stages one on-demand item for the drain to read.
+func (cx *claimCase) scanQueued(t *testing.T) {
+	t.Helper()
+	cx.scanObjectStaged(t)
+	cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/titogo/store/scan/object", `{"key":"claim-fixture.txt"}`, http.StatusAccepted)
+}
+
+// scanMasterRotated replaces the deployment's callback master, so every
+// granted app is behind the current key id.
+func (cx *claimCase) scanMasterRotated(t *testing.T) {
+	t.Helper()
+	cx.scanGranted(t)
+	cx.srv.cfg.CallbackSigner = callbackTestSigner(t, "claim-fixture-webhook-master-2", "claim-fixture-webhook-master")
+}
+
 // relayArmed stages one armed region with a loaded master and takes the
 // writer lease, as armRelay does for the flag-off fixtures.
 func (cx *claimCase) relayArmed(t *testing.T, masters string) {
@@ -762,37 +789,39 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/sidecars/{name}": claimRead("reads one sidecar record"),
 	"route GET /api/cli/apps/{account}/{app}/store":           claimRead("reads the store record (never a secret)"),
 	"route GET /api/cli/apps/{account}/{app}/store/scan":      claimRead("reads scanning status"),
-	"route GET /api/cli/apps/{account}/{app}/tags":            claimRead("lists release tags"),
-	"route GET /api/cli/apps/{account}/{app}/tags/{version}":  claimRead("reads one tag"),
-	"route GET /api/cli/apps/{account}/{app}/version-target":  claimRead("reads the version target"),
-	"route GET /api/cli/fleets/{account}":                     claimRead("lists an account's fleets"),
-	"route GET /api/cli/services/{account}":                   claimRead("lists service credentials"),
-	"route GET /api/cli/status/instances":                     claimRead("operator live tenancy view"),
-	"route GET /api/cli/status/layout":                        claimRead("operator layout view"),
-	"route GET /api/cli/store/approvals":                      claimRead("operator entitlement queue"),
-	"route GET /api/cli/system/antivirus":                     claimRead("reads the deployment scanning setting"),
-	"route GET /api/cli/system/geoip":                         claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
-	"route GET /api/cli/system/jobs/{id}":                     claimRead("reads a system update job"),
-	"route GET /api/cli/system/layout":                        claimRead("reads the deployment layout intent"),
-	"route GET /api/cli/system/pointer-digests":               claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),
-	"route GET /api/cli/system/status":                        claimRead("reads platform release status"),
-	"route GET /apps":                                         claimRead("legacy redirect into the account"),
-	"route GET /apps/{app}":                                   claimRead("legacy redirect into the account"),
-	"route GET /auth/callback":                                claimNonApp("completes sign-in: session, user and possibly a person's first account"),
-	"route GET /auth/cli":                                     claimRead("renders the device-code approval page"),
-	"route GET /auth/cli/tokens":                              claimRead("redirects to /settings"),
-	"route GET /auth/cli/whoami":                              claimRead("names the bearer's principal"),
-	"route GET /auth/confirm":                                 claimNonApp("consumes a sign-in confirmation link: confirmations and sessions"),
-	"route GET /auth/signin":                                  claimNonApp("starts an OAuth flow: the auth cookie and its PKCE state"),
-	"route GET /fleet":                                        claimRead("operator fleet view"),
-	"route GET /fleet/economics":                              claimRead("operator economics view"),
-	"route GET /fleet/economics/accounts":                     claimRead("operator per-account economics table"),
-	"route GET /fleet/metrics":                                claimRead("operator box metrics"),
-	"route GET /fleet/store":                                  claimRead("operator entitlement queue page"),
-	"route GET /healthz":                                      claimRead("answers ok and the build"),
-	"route GET /invite/{token}":                               claimRead("shows an invitation; joining is the POST"),
-	"route GET /settings":                                     claimRead("personal settings: the caller's own tokens"),
-	"route GET /{$}":                                          claimRead("the front door: redirects or renders sign-in"),
+	"route GET /api/cli/apps/{account}/{app}/store/scan/object": claimRead(
+		"reads one object's verdict from its tags or a fallback result; parks on an in-process channel, writes nothing"),
+	"route GET /api/cli/apps/{account}/{app}/tags":           claimRead("lists release tags"),
+	"route GET /api/cli/apps/{account}/{app}/tags/{version}": claimRead("reads one tag"),
+	"route GET /api/cli/apps/{account}/{app}/version-target": claimRead("reads the version target"),
+	"route GET /api/cli/fleets/{account}":                    claimRead("lists an account's fleets"),
+	"route GET /api/cli/services/{account}":                  claimRead("lists service credentials"),
+	"route GET /api/cli/status/instances":                    claimRead("operator live tenancy view"),
+	"route GET /api/cli/status/layout":                       claimRead("operator layout view"),
+	"route GET /api/cli/store/approvals":                     claimRead("operator entitlement queue"),
+	"route GET /api/cli/system/antivirus":                    claimRead("reads the deployment scanning setting"),
+	"route GET /api/cli/system/geoip":                        claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
+	"route GET /api/cli/system/jobs/{id}":                    claimRead("reads a system update job"),
+	"route GET /api/cli/system/layout":                       claimRead("reads the deployment layout intent"),
+	"route GET /api/cli/system/pointer-digests":              claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),
+	"route GET /api/cli/system/status":                       claimRead("reads platform release status"),
+	"route GET /apps":                                        claimRead("legacy redirect into the account"),
+	"route GET /apps/{app}":                                  claimRead("legacy redirect into the account"),
+	"route GET /auth/callback":                               claimNonApp("completes sign-in: session, user and possibly a person's first account"),
+	"route GET /auth/cli":                                    claimRead("renders the device-code approval page"),
+	"route GET /auth/cli/tokens":                             claimRead("redirects to /settings"),
+	"route GET /auth/cli/whoami":                             claimRead("names the bearer's principal"),
+	"route GET /auth/confirm":                                claimNonApp("consumes a sign-in confirmation link: confirmations and sessions"),
+	"route GET /auth/signin":                                 claimNonApp("starts an OAuth flow: the auth cookie and its PKCE state"),
+	"route GET /fleet":                                       claimRead("operator fleet view"),
+	"route GET /fleet/economics":                             claimRead("operator economics view"),
+	"route GET /fleet/economics/accounts":                    claimRead("operator per-account economics table"),
+	"route GET /fleet/metrics":                               claimRead("operator box metrics"),
+	"route GET /fleet/store":                                 claimRead("operator entitlement queue page"),
+	"route GET /healthz":                                     claimRead("answers ok and the build"),
+	"route GET /invite/{token}":                              claimRead("shows an invitation; joining is the POST"),
+	"route GET /settings":                                    claimRead("personal settings: the caller's own tokens"),
+	"route GET /{$}":                                         claimRead("the front door: redirects or renders sign-in"),
 
 	// GET that writes: a replica file download streams versioned objects (reads
 	// only) but audits every successful GET as an activity row of the app
@@ -1714,6 +1743,23 @@ var claimFixtures = map[string]claimFixture{
 		setup: func(t *testing.T, cx *claimCase) { cx.scanGranted(t) },
 		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/store/scan/sweep", `{}`),
 	}},
+	"route POST /api/cli/apps/{account}/{app}/store/scan/object": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.scanGranted(t) },
+		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/store/scan/object", `{"key":"claim-fixture.txt"}`),
+	}},
+	"route POST /api/cli/apps/{account}/{app}/store/scan/callback-key/rotate": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.scanGranted(t) },
+		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/store/scan/callback-key/rotate", `{}`),
+	}},
+	// Deployment-wide, but every effect is one scanning app's config and
+	// store record, each written under that app's own mutation.
+	"route POST /api/cli/system/antivirus/rotate-webhook-key": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.scanMasterRotated(t) },
+		do:    claimAPI(http.MethodPost, "/api/cli/system/antivirus/rotate-webhook-key", `{}`),
+	}},
 	"route POST /api/cli/apps/{account}/{app}/ttl": {door: &claimDoor{
 		apps:  claimRefs("bab/tmp-claim-ttl"),
 		setup: func(t *testing.T, cx *claimCase) { cx.temporary(t, "tmp-claim-ttl") },
@@ -1863,6 +1909,11 @@ var claimFixtures = map[string]claimFixture{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.scanGranted(t) },
 		do:    claimWorker("StartScanPass"),
+	}},
+	"worker StartScanDrain": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.scanQueued(t) },
+		do:    claimWorker("StartScanDrain"),
 	}},
 }
 

@@ -381,22 +381,40 @@ Absence is `os.ErrNotExist` (`trash.go:64`), never an error.
 **Files:** `internal/console/apiscan.go`, `authcli.go`,
 `internal/console/scanhook.go` (new — the path validator only).
 
-- [ ] One test per refusal: `not_granted`, `not_requested`, `encrypted`,
+- [x] One test per refusal: `not_granted`, `not_requested`, `encrypted`,
   `not_enabled`, `disabled`, 429.
-- [ ] `TestEnqueueRefusesWithoutAttestation` — **the consent hole review 3
+- [x] `TestEnqueueRefusesWithoutAttestation` — **the consent hole review 3
   found.** The sweep refuses without the member's attestation
   (`sweep.go:151-160`) and grant refuses without a request
   (`apiscan.go:268-285`); a door checking only the deployment switch went
   straight through it.
-- [ ] `TestEnqueueRequiresServiceRole` — `serviceToken`; `Admin` reaches it by
+- [x] `TestEnqueueRequiresServiceRole` — `serviceToken`; `Admin` reaches it by
   construction (`svcrole.go:109`), which the test states rather than fights.
-- [ ] **`TestCallbackPathValidation`** — the §6.2 hostile table lands **here**,
+- [x] **`TestCallbackPathValidation`** — the §6.2 hostile table lands **here**,
   not in the webhook task: absolute URLs, `//evil/x`, `/\evil/x`,
   `@`-authority, traversal, raw and encoded CRLF, fragments, >1KB. Draft 1
   accepted the field in this task and validated it four commits later, so
   commits in between stored hostile paths.
 
 **Commit:** `console: the scan enqueue door, behind the consent chain`
+
+**Landed** as `console: the scan enqueue door, behind the consent chain`.
+Two things came out differently from this plan, both worth carrying forward:
+
+- The refusal mapping was moved OUT of the handler into `scanRefusalAnswer`.
+  Two of its arms are unreachable through the door — a trashed app is a 404 at
+  `apiAccountApp` before the chain is consulted, and an undefined refusal name
+  cannot be sent — and both survived mutation testing through HTTP for that
+  reason alone. Task 12's drain has the same pair of unreachable conclusions
+  (§7.5's keep-or-delete) and should be written as a table from the start
+  rather than as a switch inside the goroutine.
+- `objstore.queuePermitted` is now exported as `QueuePermitted`, because the
+  door is in another package and §5.1.1 forbids a second derivation.
+
+`TestCallbackPathValidation` was already landed with the validator; what this
+task added on top is the door-level proof that the door CALLS it, which is a
+different claim and the one that keeps hostile paths out of the bucket.
+
 
 ---
 
@@ -408,19 +426,19 @@ thing that collects a stranded item, so it is not optional" and task 9's
 
 **Files:** `internal/console/scandrain.go` (new) + test.
 
-- [ ] `TestBootRebuildFindsStrandedItem` — an item written with no index entry
+- [x] `TestBootRebuildFindsStrandedItem` — an item written with no index entry
   is drained after a rebuild.
-- [ ] `TestBootRebuildCollectsExpiredItemsAndResults` — both prefixes, 24h TTL.
-- [ ] `TestDrainRunsWhileSweepIsBlocked` — **observable**, not nominal:
+- [x] `TestBootRebuildCollectsExpiredItemsAndResults` — both prefixes, 24h TTL.
+- [x] `TestDrainRunsWhileSweepIsBlocked` — **observable**, not nominal:
   `TestDrainIsItsOwnGoroutine` as named would pass against anything. Park
   `scanPass` in a blocking lister and assert an item still drains. `scanPass`
   sweeps apps sequentially for a full budget each (`scanpass.go:86-103`), so a
   queue phase behind it starves for up to N × 60s.
-- [ ] `TestDrainRoundRobinFairness` — one app's flood does not delay another's
+- [x] `TestDrainRoundRobinFairness` — one app's flood does not delay another's
   item beyond one tick.
-- [ ] `TestDrainAgeSweepsResultObjects` — per visited app, so a console that
+- [x] `TestDrainAgeSweepsResultObjects` — per visited app, so a console that
   never restarts does not accumulate them.
-- [ ] `TestQueueDepthReported` — §4.4 and §10 both want it; **it is delivered
+- [x] `TestQueueDepthReported` — §4.4 and §10 both want it; **it is delivered
   here** and surfaced in task 17. Task 6 lands before this and cannot surface
   it.
 
@@ -431,36 +449,95 @@ waiters, deleting the result object when a later scan records a real verdict.
 
 ---
 
+**Landed** as `console: the scan drain, its own goroutine and its own clock`.
+
+Two lines in the tick are documented as NOT being the guarantee they look
+like, because mutation testing showed neither changes anything observable: the
+deployment-switch check and the engine check are both about avoiding work,
+since `DrainApp` re-reads consent and refuses on its own. The first is asserted
+the only way it can be — by counting listings — and the second is marked
+unassertable in the comment rather than left looking tested.
+
+`TestDrainRoundRobinFairness` also pinned down something the spec left
+implicit: an app's index entry is released on the first tick that lists
+NOTHING, not on the tick that empties it, because a consumed page reports "not
+empty". Task 17's queue-depth surface should say "apps with work" rather than
+"apps with items", or it will read as off-by-one for one tick.
+
+---
+
 ## Task 13: the status door and long-poll
 
 **Files:** `internal/console/apiscan.go` + test.
 
-- [ ] `TestStatusDoorReadsTagThenResultObject`.
-- [ ] `TestStatusDoorRefusesStaleResultObject` — the door-level half of task
+- [x] `TestStatusDoorReadsTagThenResultObject`.
+- [x] `TestStatusDoorRefusesStaleResultObject` — the door-level half of task
   9's unit test.
-- [ ] `TestStatusDoorReportsFailedAndDenied` — as themselves, never `pending`.
-- [ ] `TestStatusDoorGoneForMissingObject`.
-- [ ] `TestLongPollWakesOnDrain`, `TestLongPollCapsWaiters` — global **and**
+- [x] `TestStatusDoorReportsFailedAndDenied` — as themselves, never `pending`.
+- [x] `TestStatusDoorGoneForMissingObject`.
+- [x] `TestLongPollWakesOnDrain`, `TestLongPollCapsWaiters` — global **and**
   per-app.
 
 **Commit:** `console: the scan status door, long-polling and honest`
 
 ---
 
+**Landed** as `console: the scan status door, long-polling and honest`.
+Eleven mutations, all caught. Two gaps are recorded rather than papered over:
+
+- [ ] **`at`, `engine` and `signature` are missing from the TAG answer.** §5.2's
+  example shows `{"state":"clean","at":"...","engine":"clamav","signature":"..."}`,
+  but the `Scanner.Status` seam §5.2 itself specifies returns the verdict and
+  the object and nothing else. The door reports provenance where it genuinely
+  has it — a result object records all three — and says NOTHING in the tag
+  branch, because the only value available there is this deployment's CURRENT
+  engine, which may not be the one that judged the object. That would be a
+  guess dressed as a record, in the one feature whose whole purpose is not
+  reporting coverage it does not have. Closing this means widening `Status` to
+  return the tag's provenance, which is a change to a reviewed interface and
+  belongs in its own task rather than smuggled into this one.
+- The register-before-read ordering in the long-poll is not asserted: catching
+  the wrong order needs a drain to land between two adjacent statements and
+  there is no seam to hold it there. Noted in the code. Losing that race costs
+  one expired wait, never a wrong answer — the door re-reads on its timer and
+  never answers from the notification itself.
+
+---
+
 ## Task 14: callback signing (pure)
 
-**Files:** `internal/console/scanhook.go` + test.
+**Revised after review 7**, which found five blockers in tasks 14-17 before any
+of it was written. The additions below are all its findings.
 
-- [ ] `TestSignatureRejectsTamperedBody`, `TestSignatureIsPerApp` (app A's does
+**Files:** `internal/console/scansign.go` (new — signing is its own file, not
+more of the path validator) + test.
+
+- [x] `TestSignatureRejectsTamperedBody`, `TestSignatureIsPerApp` (app A's does
   not verify for app B), `TestSignatureRejectsStaleTimestamp`,
-  `TestTwoMasterRotationVerifies`, `TestTargetURLBuiltStructurally`.
+  `TestTwoMasterRotationVerifies`.
+- [x] **`VerifyCallback(key, header, body, now)` — the reference verifier**, and
+  it is the deliverable §11.3 was missing. "A stale timestamp is refused" and
+  "both masters verify" are properties of the APP's verifier, which is tenant
+  code; without a reference implementation the tests test nothing anybody runs.
+  The docs show verifier examples implementing the same MAC and timestamp checks; they accept unknown signature fields.
+- [x] `TestSignatureIsOverRawBodyBytes` — an app that re-serialises the JSON
+  before verifying gets a different byte string and fails. Said in the docs.
+- [x] `TestVerifierToleratesTwoSignaturesAndUnknownKeyIds` — the rotation
+  window depends on it.
+- [x] `TestPreviousEqualToCurrentIsRefused` — a rotation that rotated to
+  nothing, refused exactly as `NewTagSigner` refuses it.
 
-Per-app key `HMAC(master, sqid + "/" + app)` derived at sign time — nothing
-extra stored, and without it one deployment secret lets app A forge callbacks
-to app B. Delimiter is injection-safe: sqid `^[a-z]{3,16}$` (`qualified.go:56`),
-app `^[a-z][a-z0-9-]{0,31}$` (`release.go:242`).
+Per-app key `HMAC(master, "carlos-scan-webhook-v1" + 0x00 + sqid + "/" + app +
+"/" + gen)` derived at sign time — nothing extra stored, and without it one
+deployment secret lets app A forge callbacks to app B. Delimiter is
+injection-safe: sqid `^[a-z]{3,16}$` (`qualified.go:56`), app
+`^[a-z][a-z0-9-]{0,31}$` (`release.go:242`), verified in the repo. The domain
+label and the per-app `gen` are review 7's; so is the key id's distinct label.
 
-**Commit:** `console: per-app callback signing`
+`TestTargetURLBuiltStructurally` is dropped — it landed with the validator as
+`TestCallbackTargetIsBuiltStructurally`.
+
+**Commit:** `console: per-app callback signing, and the verifier apps will run`
 
 ---
 
@@ -470,22 +547,55 @@ app `^[a-z][a-z0-9-]{0,31}$` (`release.go:242`).
 `internal/console/apiscan.go` (`regrantForScanning`, `apiscan.go:492`, is the
 hook), `apisystem.go`, root `system.go`, `authcli.go`.
 
-- [ ] `TestGrantDeliversWebhookKey` — sealed via `appconfig.Apply`
+- [x] `TestGrantDeliversWebhookKey` — sealed via `appconfig.Apply`
   (`generation.go:119`), gated by `storeSealKey` (`apistore.go:425`). **Grant
   stamps `webhook_key_id` as well as rotation does**, or the first
   `rotate-webhook-key` after any grant re-seals and restarts every app under an
   unchanged master.
-- [ ] `TestRotateWebhookKeySkipsUnchangedApps` — **not "re-seals identical
+- [x] `TestRotateWebhookKeySkipsUnchangedApps` — **not "re-seals identical
   plaintext".** `appconfig.Seal` uses a fresh ephemeral key and nonce on every
   call (`internal/appconfig/crypto.go:85-87`), so the ciphertext always differs
   and Sync would restart the unit every time; the console holds only the public
-  key and cannot compare by opening the old value. Rotation therefore records a
-  **key id** in the record — `ScanBlock` gains `webhook_key_id`, additive and
-  safe under the PARSER LIST rule — and skips any app already carrying the
-  current one. The test asserts the skip.
-- [ ] `TestRotateWebhookKeyDoesNotDropPrevious` — dropping `_PREVIOUS` is a
+  key and cannot compare by opening the old value. Rotation records a **key
+  id** in the record — `ScanBlock` gains `webhook_key_id`, additive and safe
+  under the PARSER LIST rule — and skips any app already carrying the current
+  one. The test asserts the skip.
+- [x] `TestRotateWebhookKeyDoesNotDropPrevious` — dropping `_PREVIOUS` is a
   separate operator step, because "done" means sealed, not converged
   (`server.go:566-569` makes this point for store rotation).
+- [x] **`TestGrantFoldsBothSecretsIntoOneApply`** — a first grant writes the
+  store credential and the callback secret. Two `Apply` calls are two
+  generation bumps and therefore two unit restarts for one operator action.
+- [x] **`TestRevokeUnsetsTheCallbackSecret`** — a key outliving the consent it
+  was issued under is the same mistake as a result object outliving it.
+- [x] **`TestRotateIsBudgetedAndResumable`** — "paced" needs a mechanism, and
+  it is `scan sweep`'s: one budget per call, an answer saying how many apps
+  remain, the CLI loops. No background job, no pacing state; idempotence by key
+  id is what makes a re-run safe.
+- [x] **`TestNoMasterRefusesACallbackPath`** — with no `CARLOS_SCAN_WEBHOOK_KEY`
+  the enqueue door refuses `callback_path` with 503 `callbacks_not_configured`.
+  A 202 would promise a delivery that cannot happen. (The door already accepts
+  the field, so this is a fix, not only an addition.)
+- [x] **`TestPerAppKeyGenerationRotatesOneApp`** — `webhook_gen` in `ScanBlock`;
+  a tenant that leaks its key must not need a deployment-wide rotation.
+- [x] **`TestReclaimedAppNameGetsADifferentKey`** — and this one needs
+  `webhook_gen` to be RANDOM rather than a counter. `PurgeApp` deletes
+  `store.json` with the rest of the app prefix (`trash.go:229-241`), so a
+  counter from zero restarts at zero for whoever claims the name next and
+  derives the identical key. Mint a random positive int below 2^53 at grant
+  and again on each per-app rotation. Zero stays legal: records predating this
+  have no field, their apps hold keys derived with zero, and
+  `rotate-webhook-key` is the backfill.
+
+**The app-side variable is NOT `CARLOS_SCAN_WEBHOOK_KEY`.** Same name for the
+master and the derived child is a copy-paste footgun that ends with a master in
+a tenant environment. Follow `EnvNames(prefix)` (`walk.go:598`):
+`<PREFIX>_SCAN_CALLBACK_SECRET`.
+
+**Multi-console ordering, which the spec now states:** every console must be
+restarted with `KEY=new, PREVIOUS=old` BEFORE `rotate-webhook-key` runs, or a
+console still on the old master signs only under old while apps another console
+re-sealed hold only new.
 
 **Commit:** `console: webhook key delivery and rotation`
 
@@ -493,19 +603,39 @@ hook), `apisystem.go`, root `system.go`, `authcli.go`.
 
 ## Task 16: delivery
 
-**Files:** `internal/console/scandrain.go`, `scanhook.go`.
+**Files:** `internal/console/scandeliver.go` (new — the worker pool),
+`scandrain.go`, `server.go`.
 
-- [ ] `TestCallbackGoesToPlatformHostOnly` — never a custom domain; the
-  outbound fetcher picks the first ready non-static route
-  (`instances.go:88-97`), which a tenant can point where they like.
-- [ ] `TestCallbackRefusesRedirects` — Go follows them by default and a tenant
+- [x] **`TestDeliveryDoesNotBlockTheTick`** — review 7's blocker. Delivery in
+  the drain's goroutine puts a tenant's hanging endpoint in the path of every
+  other tenant's verdict: 50 items times a bounded retry schedule, inside a
+  tick that sweeps apps sequentially. That is the starvation §7.2 and §7.3
+  exist to prevent and a trivial tenant-triggered DoS. A bounded worker pool
+  fed from `done` after `scanNotify`, a bounded queue (overflow drops and logs
+  — best effort by construction), a per-app in-flight cap, retries scheduled by
+  the pool.
+- [x] `TestCallbackGoesToPlatformHostOnly` — never a custom domain.
+- [x] `TestCallbackRefusesRedirects` — Go follows them by default and a tenant
   302 turns a signed POST into a GET at an internal address
   (`sesevents.go:143-158` is the precedent).
-- [ ] `TestCallbackRetriesAreBounded` — §6.4.
-- [ ] `TestDroppedCallbackStillReadableFromStatusDoor` — the §13 promise that
+- [x] **`TestTransportDoesNotSkipTLSVerification`** — a tested ABSENCE, because
+  TLS name verification is the second lock that makes DNS rebinding irrelevant
+  (§6.2). Needs `Config.CallbackTransport http.RoundTripper` (nil = production)
+  as the test seam; name it, or the test cannot intercept an https POST.
+- [x] **`TestNeverPostsUnsigned`** — with no signer there is no request.
+- [x] `TestCallbackRetriesAreBounded` — 2xx success; 3xx and 4xx not retried;
+  5xx/429/timeout retried, three attempts at 1s/4s/16s; 10s client timeout;
+  response body drained through a 4KiB `LimitReader` and discarded.
+- [x] `TestDroppedCallbackStillReadableFromStatusDoor` — the §13 promise that
   makes lazy retries acceptable.
-- [ ] `TestCallbackBodyCarriesRecorded` — or a callback saying `clean` and a
+- [x] `TestCallbackBodyCarriesRecorded` — or a callback saying `clean` and a
   door saying `recorded:false` disagree.
+- [x] **`TestCallbackBodyOmitsTheVersionToken`** — §11.7. The body carries
+  account, app, key, the bare ETag, verdict, recorded, and provenance; never
+  the opaque version.
+- [x] **`TestNoPlatformHostIsNotAnError`** — an app with no ready route has
+  nowhere to be called back yet; it polls. Refuse at the door rather than
+  building `https:///hooks`.
 
 **Commit:** `console: callback delivery, bounded and backstopped by the door`
 
@@ -519,23 +649,71 @@ hook), `apisystem.go`, root `system.go`, `authcli.go`.
 `docs/site/cli.md`,
 `docs/superpowers/plans/2026-09-01-carloku-scanning-rollout.md`.
 
-- [ ] `TestScanUsageCountsOnDemandOnly` — sweep scans are not attributed to a
+- [x] `TestScanUsageCountsOnDemandOnly` — sweep scans are not attributed to a
   tenant who did not ask for them.
-- [ ] `TestScanUsageFoldsPerTick` — not per object.
-- [ ] `TestStoreScanStatusReportsDeploymentState` — a per-app record saying
+- [x] `TestScanUsageFoldsPerTick` — not per object. `Drained.Scanned` and
+  `Size` already exist for this; the fold accumulates per account across
+  `drainScanApp` calls and writes once at the end of `scanDrainTick`.
+- [x] `TestStoreScanStatusReportsDeploymentState` — a per-app record saying
   `enabled: clamav` while the deployment switch is off is a new way for the
   status output to lie.
-- [ ] `TestPrintScanStatusShowsQueueDepth` (per app) and
-  **`TestPrintSystemAntivirusStatusShowsQueueDepth`** (deployment-wide, §4.4).
-  Task 6 lands before the drain exists and cannot surface either.
+- [ ] `TestPrintScanStatusShowsQueueDepth` (per app, `objstore.QueueDepth`) and
+  **`TestPrintSystemAntivirusStatusShowsQueueDepth`** (deployment-wide,
+  `Server.ScanQueueDepth`, §4.4). Both landed in task 12; this surfaces them.
+  Note the deployment number counts APPS WITH WORK, and an app's entry survives
+  one extra tick after its last item drains — say "apps with work", not "apps
+  with items", or it reads as off by one.
+
+**Docs must carry, and this is review 7's list:**
+- *If no callback arrives within your own timeout, poll the status door.*
+  Delivery is best effort and may be lost or duplicated; the callback is an accelerator, not the
+  delivery mechanism.
+- The idempotency tuple: `(account, app, key, etag, verdict)`.
+- The signature is over the RAW BODY BYTES.
+- `store scan grant` and `rotate-webhook-key` RESTART apps as a side effect.
+- The corrected platform-host sentence (§6.2): an app with no ready route has
+  no platform host yet — not "an app with only its own domain".
 
 `usage/scan/<date>.json`, CAS-merged as `UpsertEdgeDay` (`edge.go:85-116`);
-meter names frozen once merged (`usage.go:4-5`). Rollout plan step 4 becomes
-`CARLOS_CLAMD_ADDR` + `enable`; rollback becomes `disable`, no restart.
+meter names frozen once merged (`usage.go:4-5`), so they are named in this task
+and not later. Rollout plan step 4 becomes `CARLOS_CLAMD_ADDR` + `enable`;
+rollback becomes `disable`, no restart.
 
 **Commit:** `console+cli: scan metering, surfaces and docs`
 
 ---
+
+---
+
+## Where this stands (2026-09-08)
+
+Tasks 1-17 are implemented on `worktree-store-scan-on-demand`. 14-17 were
+written by codex (gpt-5.6-sol) against this plan, then mutation-tested and in
+several places re-tested here; every commit says which parts came from where.
+
+**What is NOT done, and why.** The two printer tests above, and the docs, need
+copy a person has approved — a printer line is a sentence somebody reads, and
+this project reviews user-facing language before it ships. Three pieces are
+waiting:
+
+1. The CLI reference for both `rotate-webhook-key` verbs (drafted, held out of
+   the commits, in `cli-copy-for-review.diff`).
+2. Two status lines: `queue: N item(s) waiting` and `queue: N apps with work`.
+3. **The tenant-facing half**, which the final review argues should land WITH
+   the merge rather than after it: once merged, the enqueue door accepts
+   `callback_path` from any Service credential and the console will POST signed
+   bodies to apps that have no documented way to verify them. That page must
+   carry `VerifyCallback`, and it must say that the delivered secret is HEX
+   while the MAC is keyed on the raw bytes — an author who feeds the
+   environment string straight into HMAC fails every verification, and the
+   next move after that is to turn verification off.
+
+**Known and recorded, not fixed.** A tag verdict answers without `at`, and
+`skipped` without a reason, because the `Scanner.Status` seam carries neither;
+widening it is its own task and is the same seam §5.2's example assumes.
+Metering counts a size-ceiling `skipped` as bytes, which is wrong and unpriced
+— fix before pricing. The long-poll checks consent once for up to 30s of
+waiting, answering from tags rather than bytes.
 
 ## Remaining §13 coverage, assigned
 

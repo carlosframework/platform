@@ -13,6 +13,12 @@ var knownFenceLangs = map[string]bool{
 	"sh": true, "bash": true, "console": true, "json": true,
 	"go": true, "yaml": true, "toml": true, "ini": true,
 	"text": true, "http": true,
+	// python, for the callback verifier on scan-callbacks.md. The page ships
+	// a second implementation on purpose: most people writing a webhook
+	// verifier against this platform are not writing Go, and the one mistake
+	// that page exists to prevent (hex secret, raw-byte key) is the one they
+	// make in whatever language they are in.
+	"python": true,
 }
 
 func TestFenceLanguagesAreDeclared(t *testing.T) {

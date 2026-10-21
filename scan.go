@@ -34,7 +34,7 @@ import (
 	"time"
 )
 
-const storeScanUsage = `usage: carlos store scan <request|status|grant|revoke|sweep|enforce> [flags]
+const storeScanUsage = `usage: carlos store scan <request|status|grant|revoke|sweep|enforce|rotate-webhook-key> [flags]
 
   request --app <a> (--plaintext | --client-encrypted)
                           ask for this store's objects to be scanned. One of
@@ -51,6 +51,9 @@ const storeScanUsage = `usage: carlos store scan <request|status|grant|revoke|sw
   enforce --app <a> on|off
                           operator-only: deny the app's own credentials read
                           access to any object the engine tagged infected.
+  rotate-webhook-key --app <a>
+                          operator-only: replace this app's callback secret
+                          and restart it, without touching any other app.
 
 Flags: --account/--account-id to disambiguate, --console to pick a console.
 `
@@ -73,6 +76,8 @@ func runStoreScan(args []string) {
 		runStoreScanSimple(args[1:], "sweep")
 	case "enforce":
 		runStoreScanEnforce(args[1:])
+	case "rotate-webhook-key":
+		runStoreScanSimple(args[1:], "rotate-webhook-key")
 	default:
 		fmt.Fprint(os.Stderr, storeScanUsage)
 		os.Exit(1)
@@ -152,6 +157,8 @@ func runStoreScanSimple(args []string, verb string) {
 		res, err = sess.scanRevoke(ctx, acct, name)
 	case "sweep":
 		res, err = sess.scanSweep(ctx, acct, name)
+	case "rotate-webhook-key":
+		res, err = sess.scanRotateCallbackKey(ctx, acct, name)
 	}
 	if err != nil {
 		log.Fatalf("store scan %s: %v", verb, err)
@@ -219,6 +226,7 @@ func printScanRequest(w io.Writer, res apiScanReply, encrypted bool) {
 func printScanStatus(w io.Writer, res apiScanReply) {
 	c := colorFor(w)
 	fmt.Fprintf(w, "%s %s\n", c.head("object scanning for"), res.App)
+	fmt.Fprintf(w, "Queued objects: %d\n", res.QueueDepth)
 
 	if res.Scanning == nil || (res.Scanning.Requested == nil && res.Scanning.Enabled == nil) {
 		mutedf(w, "not requested — carlos store scan request --app %s --plaintext", res.App)

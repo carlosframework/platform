@@ -99,6 +99,7 @@ var closedDoors = []string{
 	// credential's.
 	"GET /api/cli/system/antivirus",
 	"POST /api/cli/system/antivirus",
+	"POST /api/cli/system/antivirus/rotate-webhook-key",
 	// Platform GeoIP (geoip spec §4.2): deployment-wide, operator-only, a
 	// person's decision. Publishing replaces what every edge serves.
 	"PUT /api/cli/system/geoip",
@@ -997,8 +998,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 60 {
-		t.Errorf("walked %d closed doors, want all %d (and 60 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and the five run doors)",
+	if seen != len(closedDoors) || seen != 61 {
+		t.Errorf("walked %d closed doors, want all %d (and 61 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and the five run doors)",
 			seen, len(closedDoors))
 	}
 }

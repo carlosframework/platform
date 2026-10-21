@@ -292,6 +292,16 @@ func serve() {
 	st := openServeDB(hostClaim)
 	storeProvisioner, storeDeployment := storeBackend()
 	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
+	var callbackSigner *console.CallbackSigner
+	if os.Getenv("CARLOS_SCAN_WEBHOOK_KEY") == "" && os.Getenv("CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS") != "" {
+		log.Fatal("console: CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS is set without CARLOS_SCAN_WEBHOOK_KEY")
+	}
+	if os.Getenv("CARLOS_SCAN_WEBHOOK_KEY") != "" {
+		callbackSigner, err = console.NewCallbackSigner(os.Getenv("CARLOS_SCAN_WEBHOOK_KEY"), os.Getenv("CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS"))
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	mailDep := mailDeployment()
 	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
 	// One release.Store, named, because the senders sweep below needs the
@@ -388,6 +398,7 @@ func serve() {
 		ScanBudget:                envDuration("CARLOS_STORE_SCAN_BUDGET", time.Minute),
 		ScanInterval:              envDuration("CARLOS_STORE_SCAN_INTERVAL", 24*time.Hour),
 		ScanMaxSigAge:             envDuration("CARLOS_CLAMD_MAX_SIG_AGE", 168*time.Hour),
+		CallbackSigner:            callbackSigner,
 		StoreDeployment:           storeDeployment,
 		StoreMaxPerApp:            envCount("CARLOS_STORE_MAX_PER_APP", 0),
 		StoreOperators:            storeOperators(),
@@ -498,6 +509,10 @@ func serve() {
 	// here, never in NewServer. It returns immediately when no engine is
 	// configured, which is every deployment that has not opted in.
 	go srv.RunClaimWorker(context.Background(), "StartScanPass")
+	// The on-demand drain, on its own clock (spec §7.2). Separate goroutine
+	// from the sweep above and not a phase inside it: a queue phase behind a
+	// sequential per-app budget would starve for as long as the sweep takes.
+	go srv.RunClaimWorker(context.Background(), "StartScanDrain")
 	// The temporary-app expiry pass (internal/console/expirypass.go). Same
 	// placement rule as every pass above: started here, never in NewServer.
 	go srv.RunClaimWorker(context.Background(), "StartExpiryPass")

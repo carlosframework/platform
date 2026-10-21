@@ -941,6 +941,19 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/revoke", svcrole.Allow(svcrole.Admin), s.handleAPIScanRevoke)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/sweep", svcrole.Allow(svcrole.Admin), s.handleAPIScanSweep)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/enforce", svcrole.Allow(svcrole.Admin), s.handleAPIScanEnforce)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/callback-key/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIScanCallbackRotate)
+	// The ONE scan door an app's own credential reaches: "scan this object
+	// now" (spec §5.1). Service, not Admin, and the difference is the point —
+	// every verb above decides POLICY (who may scan, whether enforcement is
+	// on) and belongs to a person, while this one asks for work inside a
+	// policy somebody already set. It can add nothing an operator has not
+	// already granted: the consent chain in the handler refuses unless the
+	// store was requested, granted and enabled, so the worst a stolen service
+	// token achieves is queueing scans of its own app's objects.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/object", svcrole.Allow(svcrole.Service), s.handleAPIScanEnqueue)
+	// And reading the answer back (spec §5.2), same role and same reasoning:
+	// an app asking about its own object.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/store/scan/object", svcrole.Allow(svcrole.Service), s.handleAPIScanObject)
 	// The relay family (internal/console/apirelay.go, relay spec §5): the
 	// platform STUN/TURN relay's app-facing doors. enable/status/disable are
 	// the member's own verbs — declaring, inspecting and ending the app's own
@@ -991,6 +1004,7 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/system/layout", svcrole.Set{}, s.handleAPISystemLayoutSet)
 	s.cliRoute("GET /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusGet)
 	s.cliRoute("POST /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusSet)
+	s.cliRoute("POST /api/cli/system/antivirus/rotate-webhook-key", svcrole.Set{}, s.handleAPISystemWebhookRotate)
 	// Platform GeoIP (geoip spec §4.2): apiSystemRoller, like the update
 	// doors, never CARLOS_STORE_OPERATORS.
 	s.cliRoute("PUT /api/cli/system/geoip", svcrole.Set{}, s.handleAPISystemGeoipPut)

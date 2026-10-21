@@ -697,6 +697,13 @@ type Config struct {
 	// a fresh one, and an audit answer that cannot tell them apart is worth
 	// less than it looks.
 	ScanMaxSigAge time.Duration
+	// CallbackSigner retains the deployment master because callbacks are signed
+	// after grant. nil is a supported deployment shape; callback enrollment and
+	// key delivery refuse rather than ever falling back to unsigned delivery.
+	CallbackSigner *CallbackSigner
+	// CallbackTransport is the scan callback test seam. nil uses the production
+	// transport, including ordinary TLS certificate and hostname verification.
+	CallbackTransport http.RoundTripper
 	// StoreDeployment is the deployment-wide half of every store: which
 	// backend, which region and endpoint buckets are made in, and the prefix
 	// minted bucket names carry. Threaded into every walk so this config is
@@ -970,6 +977,26 @@ type Server struct {
 	// sweep is driven against a MemProvisioner's buckets with no S3 and no
 	// credentials.
 	storeListerFor func(ctx context.Context, p *objstore.Provisioned) (objstore.ObjectLister, error)
+
+	// scanQueue is which apps have on-demand scan work waiting (spec §7.1).
+	//
+	// SOFT STATE, and never the queue itself: the items are objects in each
+	// app's own prefix, and this only says where to look. Losing it costs
+	// latency, not items — the boot rebuild finds anything stranded and the
+	// hourly sweep reaches every object regardless.
+	//
+	// Built in NewServer rather than lazily, because both writers reach it
+	// without coordination: the enqueue door bumps it from a request
+	// goroutine while the drain reads it from its own. A nil map assigned on
+	// first use would be the race, and a Server that always has one cannot
+	// have it.
+	scanQueue    *objstore.QueueIndex
+	scanDelivery *scanDeliveryPool
+	// scanWaits is the in-process wake the status door's long-poll selects on
+	// (scandrain.go). Zero value is usable, which is why it is a value rather
+	// than a pointer: a Server built by a test that never starts the drain
+	// still answers scanWait and scanNotify rather than panicking.
+	scanWaits scanWaiters
 	// ceCosts is billPass's test/fake seam for Cost Explorer (cepull.go,
 	// economicspass.go): nil means "use the real, lazily-built CE client"
 	// (s.realCECosts); tests inject a fake so a pull can be proven to
@@ -1314,6 +1341,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// deploy overlap are two writers, and they must be able to tell
 		// each other apart (relayops.go).
 		relayHolder: relayHolderID(),
+		scanQueue:   objstore.NewQueueIndex(),
 	}
 	s.seedScratch = startSeedScratch(cfg.SeedScratchDir)
 	if s.lookupTXT == nil {

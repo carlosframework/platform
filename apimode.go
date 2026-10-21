@@ -2111,11 +2111,12 @@ func decodeStoreAccountReply(action string, status int, body []byte, err error) 
 // with the engine unreachable, and an operator debugging "nothing is scanning"
 // needs to know which half is missing.
 type apiSystemAntivirusReply struct {
-	Wired   bool   `json:"wired"`
-	Enabled bool   `json:"enabled"`
-	Engine  string `json:"engine,omitempty"` // the engine the RECORD names
-	At      string `json:"at,omitempty"`
-	By      string `json:"by,omitempty"`
+	Wired             bool   `json:"wired"`
+	Enabled           bool   `json:"enabled"`
+	QueueAppsWithWork int    `json:"queue_apps_with_work"`
+	Engine            string `json:"engine,omitempty"` // the engine the RECORD names
+	At                string `json:"at,omitempty"`
+	By                string `json:"by,omitempty"`
 	// EngineWired is what the wired engine calls itself, which can differ from
 	// the record's name — that difference is engine drift, and it is why the
 	// two are separate fields rather than one.
@@ -2219,6 +2220,26 @@ func (s *apiSession) storeApprovals(ctx context.Context) (apiStoreApprovalsReply
 	return out, nil
 }
 
+type apiWebhookRotateReply struct {
+	Rotated   int `json:"rotated"`
+	Remaining int `json:"remaining"`
+}
+
+func (s *apiSession) systemWebhookRotate(ctx context.Context) (apiWebhookRotateReply, error) {
+	status, body, err := s.postJSON(ctx, "/api/cli/system/antivirus/rotate-webhook-key", struct{}{})
+	if err != nil {
+		return apiWebhookRotateReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiWebhookRotateReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiWebhookRotateReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return out, fmt.Errorf("rotate webhook key: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 // ---- store scanning (scan.go) ----------------------------------------
 
 // The scan reply's blocks, mirrored here rather than imported from
@@ -2288,6 +2309,7 @@ type apiScanReply struct {
 	MaxSignatureAgeSeconds int64            `json:"max_signature_age_seconds"`
 	Scanning               *apiScanBlock    `json:"scanning"`
 	Coverage               *apiScanCoverage `json:"coverage"`
+	QueueDepth             int              `json:"queue_depth"`
 }
 
 // scanCall is every scan door's round trip: they all answer the same shape, so
@@ -2346,6 +2368,10 @@ func (s *apiSession) scanEnforce(ctx context.Context, a apiAcct, app string, on 
 		On bool `json:"on"`
 	}{on}
 	return s.scanCall(ctx, "store scan enforce", apiPath(a, app, "/store/scan/enforce"), in)
+}
+
+func (s *apiSession) scanRotateCallbackKey(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan rotate-webhook-key", apiPath(a, app, "/store/scan/callback-key/rotate"), struct{}{})
 }
 
 // storeCreate asks the console to declare (or re-declare) a store for app,

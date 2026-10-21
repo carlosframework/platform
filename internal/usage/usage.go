@@ -36,6 +36,11 @@ const (
 	// requests that crossed a region before being served. Informational,
 	// unpriced, same posture.
 	MeterBackhaulRequests1k = "backhaul_requests_1k"
+	// Scan meters stay in the units the scanner observes. Converting bytes to
+	// decimal gigabytes at collection time would discard small scans forever,
+	// and neither meter is priced today.
+	MeterScanObjects = "scan_objects"
+	MeterScanBytes   = "scan_bytes"
 )
 
 // DayOf is the UTC date label used in every usage key.

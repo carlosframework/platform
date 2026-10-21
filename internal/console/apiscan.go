@@ -23,11 +23,16 @@ package console
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -47,6 +52,18 @@ const scanSweepTimeout = 2 * time.Minute
 // have done.
 func scanNoEngine(w http.ResponseWriter) {
 	jsonError(w, http.StatusServiceUnavailable,
+		"no virus-scanning engine is configured for this deployment (CARLOS_CLAMD_ADDR)")
+}
+
+// scanNoEngineState is scanNoEngine in §5.1's reply SHAPE, for the two
+// app-facing doors.
+//
+// The older operator verbs keep the plain {"error": ...}: a person reading a
+// CLI message wants the sentence. An APP branches on `reason`, and §5.1 and
+// §5.2 both promise it one — a door that answered a bare error would leave a
+// client that did exactly what the spec told it with nothing to switch on.
+func scanNoEngineState(w http.ResponseWriter) {
+	scanUnavailable(w, http.StatusServiceUnavailable, "no_engine",
 		"no virus-scanning engine is configured for this deployment (CARLOS_CLAMD_ADDR)")
 }
 
@@ -90,12 +107,17 @@ func (s *Server) scanReply(ctx context.Context, acct *Account, app string, rec *
 		// fail the whole door.
 		log.Printf("console: api scan status %s/%s: sidecar: %v", acct.Sqid, app, err)
 	}
+	queueDepth, err := objstore.QueueDepth(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]any{
 		"app":                       app,
 		"backend":                   s.cfg.StoreDeployment.Backend,
 		"scanning":                  rec.Scanning,
 		"coverage":                  side,
 		"max_signature_age_seconds": int64(s.scanMaxSigAge() / time.Second),
+		"queue_depth":               queueDepth,
 	}
 	// THE DEPLOYMENT SWITCH IS PART OF THE ANSWER, not context somebody else
 	// holds. A per-app record saying `enabled: clamav` while the deployment is
@@ -298,6 +320,14 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 		scanNoEngine(w)
 		return
 	}
+	var pub *ecdh.PublicKey
+	if s.cfg.CallbackSigner != nil {
+		var ok bool
+		pub, ok = s.storeSealKey(w)
+		if !ok {
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
 
@@ -359,6 +389,13 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 			rec.Scanning.Enabled = &objstore.ScanEnabled{
 				Engine: engine, At: time.Now().UTC(), By: addr,
 			}
+			if s.cfg.CallbackSigner != nil && rec.Scanning.WebhookGen == 0 {
+				gen, err := randomWebhookGeneration()
+				if err != nil {
+					return err
+				}
+				rec.Scanning.WebhookGen = gen
+			}
 			return nil
 		})
 		return err
@@ -372,6 +409,22 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: api scan grant %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not record the engine — try again")
 		return
+	}
+	if s.cfg.CallbackSigner != nil {
+		err = s.appMutation(ctx, acct, app, "scan-regrant", func(ctx context.Context) error {
+			if err := s.regrantForScanning(ctx, pub, acct, app, addr); err != nil {
+				return err
+			}
+			var syncErr error
+			_, rec, syncErr = s.convergeCallbackKey(ctx, pub, acct, app)
+			return syncErr
+		})
+		if err != nil {
+			log.Printf("console: api scan grant %s/%s: deliver callback key: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway,
+				"scanning was enabled but its callback secret was not delivered — re-run the grant to resume")
+			return
+		}
 	}
 	s.audit(acct, app, addr, "store-scan-grant", "enabled "+engine+" scanning on the store (cli)")
 	s.replyScan(w, r, acct, app, rec)
@@ -426,6 +479,9 @@ func (s *Server) handleAPIScanRevoke(w http.ResponseWriter, r *http.Request) {
 			}
 			rec.Scanning.Enabled = nil
 			rec.Scanning.Enforce = nil
+			rec.Scanning.WebhookGen = 0
+			rec.Scanning.WebhookKeyID = ""
+			rec.Scanning.WebhookConfigHash = ""
 			return nil
 		})
 		return err
@@ -444,6 +500,14 @@ func (s *Server) handleAPIScanRevoke(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway,
 			"the record was cleared but the store policy was not rewritten — re-run `carlos store grant` to converge it")
 		return
+	}
+	if rec.Declared != nil {
+		callbackName := rec.Declared.EnvPrefix + "_SCAN_CALLBACK_SECRET"
+		if _, err := appconfig.Apply(ctx, s.cfg.Releases, acct.Sqid, app, nil, []string{callbackName}); err != nil {
+			log.Printf("console: api scan revoke %s/%s: unset callback secret: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "scanning was revoked but its callback secret could not be removed — re-run to resume")
+			return
+		}
 	}
 	s.audit(acct, app, addr, "store-scan-revoke", "disabled object scanning on the store (cli)")
 	s.replyScan(w, r, acct, app, rec)
@@ -565,6 +629,7 @@ func (s *Server) regrantForScanning(ctx context.Context, pub *ecdh.PublicKey, ac
 	if rec == nil || rec.Provisioned == nil {
 		return nil
 	}
+
 	// The grant SOURCE is carried from the record rather than restated. This
 	// is a policy convergence, not a new grant: Grant writes the block only
 	// when it is absent, so a store approved at account level would keep its
@@ -580,6 +645,112 @@ func (s *Server) regrantForScanning(ctx context.Context, pub *ecdh.PublicKey, ac
 			pub, acct.Sqid, app, addr, source, "", time.Now())
 	})
 	return err
+}
+
+func (s *Server) deliverCallbackSecret(ctx context.Context, pub *ecdh.PublicKey, acct, app string, rec *objstore.Record, gen int) error {
+	_, err := s.deliverCallbackRevision(ctx, pub, acct, app, rec, gen)
+	return err
+}
+
+// randomWebhookGeneration deliberately does not survive app deletion. A
+// reclaimed name starts from a fresh random value rather than repeating a
+// counter whose record was swept with the old app. Keep it below 2^53 so the
+// value round-trips through JSON implementations that store numbers as
+// IEEE-754 doubles; zero remains reserved for records written before this
+// field existed.
+func randomWebhookGeneration() (int, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return 0, fmt.Errorf("mint callback generation: %w", err)
+	}
+	return int(binary.BigEndian.Uint64(raw[:])%((1<<53)-1)) + 1, nil
+}
+
+// handleAPIScanCallbackRotate changes only this app's derived key. The
+// generation is recorded before it is used again for signing; a deployment
+// master rotation leaves it untouched.
+func (s *Server) handleAPIScanCallbackRotate(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.storeOperator(addr) {
+		jsonError(w, http.StatusForbidden, "rotating a scan callback key needs a deployment operator (CARLOS_STORE_OPERATORS)")
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.storeWalkGates(w, p) {
+		return
+	}
+	pub, ok := s.storeSealKey(w)
+	if !ok {
+		return
+	}
+	if s.cfg.CallbackSigner == nil {
+		scanUnavailable(w, http.StatusServiceUnavailable, "callbacks_not_configured", "scan callbacks are not configured for this deployment (CARLOS_SCAN_WEBHOOK_KEY)")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
+	defer cancel()
+	rec, _, ok := s.scanRecord(ctx, w, acct, app)
+	if !ok {
+		return
+	}
+	if rec.Scanning == nil || rec.Scanning.Enabled == nil {
+		jsonError(w, http.StatusConflict, "scanning is not enabled on this store — run `carlos store scan grant` first")
+		return
+	}
+	gen, err := randomWebhookGeneration()
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "could not mint a new callback key — try again")
+		return
+	}
+	// The delivery and the record write are one app mutation, as in grant.
+	errRotateNoStore := errors.New("no store record")
+	errRotateNotEnabled := errors.New("scanning not enabled")
+	err = s.appMutation(ctx, acct, app, "store-scan-callback-rotate", func(ctx context.Context) error {
+		fresh, _, gerr := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+		if gerr != nil {
+			return gerr
+		}
+		if fresh == nil {
+			return errRotateNoStore
+		}
+		if fresh.Scanning == nil || fresh.Scanning.Enabled == nil {
+			return errRotateNotEnabled
+		}
+		var err error
+		rec, err = s.writeScanRecord(ctx, acct, app, func(rec *objstore.Record) error {
+			if rec.Scanning == nil || rec.Scanning.Enabled == nil {
+				return errRotateNotEnabled
+			}
+			rec.Scanning.WebhookGen = gen
+			rec.Scanning.WebhookKeyID = ""
+			rec.Scanning.WebhookConfigHash = ""
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		_, rec, err = s.convergeCallbackKey(ctx, pub, acct, app)
+		return err
+	})
+	switch {
+	case errors.Is(err, errRotateNoStore):
+		jsonError(w, http.StatusConflict,
+			"no store is declared for this app — run `carlos store create` first")
+		return
+	case errors.Is(err, errRotateNotEnabled), errors.Is(err, objstore.ErrQueueNotPermitted):
+		jsonError(w, http.StatusConflict, "scanning is not enabled on this store — run `carlos store scan grant` first")
+		return
+	}
+	if err != nil {
+		log.Printf("console: api scan callback rotate %s/%s: deliver: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not deliver the rotated callback secret — re-run to resume")
+		return
+	}
+	s.bumpSerial(ctx)
+	s.replyScan(w, r, acct, app, rec)
 }
 
 // handleAPIScanSweep answers `carlos store scan sweep`: run one budget of
@@ -652,4 +823,205 @@ func (s *Server) replyScan(w http.ResponseWriter, r *http.Request, acct *Account
 		return
 	}
 	writeJSON(w, http.StatusOK, reply)
+}
+
+// ---- the on-demand enqueue door (spec §5.1) ---------------------------------
+
+// scanEnqueueBody is the request. Two fields, and the second is optional: an
+// app with no platform-assigned host, or one that would rather poll, sends
+// only the key.
+type scanEnqueueBody struct {
+	Key          string `json:"key"`
+	CallbackPath string `json:"callback_path"`
+}
+
+// scanUnavailable writes §5.1's refusal shape: a machine-readable reason AND
+// a sentence.
+//
+// The reason is what an app branches on — "not_granted" and "disabled" want
+// different behaviour from a client, and neither is a retry. The sentence is
+// for the person reading the log when the client did the wrong thing anyway,
+// and it uses the same "error" key every other door on this console uses, so
+// a generic client that only knows how to print an error still prints
+// something true.
+func scanUnavailable(w http.ResponseWriter, status int, reason, msg string) {
+	writeJSON(w, status, map[string]string{
+		"state":  "unavailable",
+		"reason": reason,
+		"error":  msg,
+	})
+}
+
+// scanAnswer is how one QueueRefusal is answered at the enqueue door: a
+// status and a sentence, or the family's 404.
+type scanAnswer struct {
+	status   int
+	notFound bool
+	unknown  bool
+	msg      string
+}
+
+func (a scanAnswer) refused() bool { return a.status != 0 || a.notFound }
+
+// scanRefusalAnswer maps every name the consent chain can produce onto this
+// door's answer.
+//
+// A TABLE, not a switch inside the handler, and the reason is testability
+// rather than tidiness: the two arms that matter most are the two the handler
+// cannot be driven into. A trashed app is already a 404 at apiAccountApp, so
+// the trashed arm is unreachable through HTTP; an unrecognised name does not
+// exist yet, by definition. Left inline, both would be branches nothing could
+// assert — and an unasserted refusal branch is exactly where "the door that
+// did not recognise it let it through" gets written.
+//
+// The default is a REFUSAL, so a name added to objstore and not taught to
+// this door costs a working feature rather than an unscanned object.
+func scanRefusalAnswer(r objstore.QueueRefusal) scanAnswer {
+	switch r {
+	case objstore.RefusalNone:
+		return scanAnswer{}
+	case objstore.RefusalTrashed:
+		// The SAME 404 apiAccountApp already gives, so that if the two
+		// checks ever drift apart this door does not become the one that
+		// confirms an app exists by refusing differently.
+		return scanAnswer{notFound: true}
+	case objstore.RefusalNotGranted:
+		return scanAnswer{status: http.StatusConflict,
+			msg: "this store has not been granted yet — an operator runs `carlos store grant`"}
+	case objstore.RefusalNotRequested:
+		return scanAnswer{status: http.StatusConflict,
+			msg: "scanning has not been requested for this store — a member runs `carlos store scan request`"}
+	case objstore.RefusalEncrypted:
+		return scanAnswer{status: http.StatusConflict,
+			msg: "this store is attested client-encrypted, so a verdict on its bytes would mean nothing"}
+	case objstore.RefusalNotEnabled:
+		return scanAnswer{status: http.StatusConflict,
+			msg: "scanning has not been granted for this store — an operator runs `carlos store scan grant`"}
+	case objstore.RefusalDisabled:
+		return scanAnswer{status: http.StatusServiceUnavailable,
+			msg: "object scanning is disabled for this deployment — an operator runs `carlos system antivirus enable`"}
+	default:
+		return scanAnswer{status: http.StatusConflict, unknown: true,
+			msg: "this store may not be scanned right now — run `carlos store scan status`"}
+	}
+}
+
+// handleAPIScanEnqueue asks for one object to be scanned soon, and answers
+// 202 without scanning it.
+//
+// IT ENQUEUES; IT DOES NOT SCAN. Scanning inline would hold a console
+// goroutine for as long as an engine takes on an object of the tenant's
+// choosing, which hands one app a trivial way to occupy all of them. The
+// drain reads the item on its own clock (§7.2).
+//
+// THE CONSENT CHAIN RUNS HERE TOO, and this is the door where forgetting it
+// was the hole review 3 found. The sweep will not read a tenant's bytes
+// without the member's attestation, and `scan grant` will not start on an
+// operator's say-so alone — so a door that checked only the deployment switch
+// would let an app's own credential make the console fetch and scan objects
+// in a store that was never requested, never granted, or attested as
+// client-encrypted. Every one of those refusals is objstore's
+// QueuePermitted, not a re-derivation here.
+//
+// ORDER: the store's own state before the deployment's. An app learns why ITS
+// store cannot be scanned before it learns anything about the deployment it
+// happens to be running on, and the two 503s below stay the last word.
+func (s *Server) handleAPIScanEnqueue(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	// STRICT, and this is the door that needs it: an app that misspells
+	// callback_path would otherwise be answered 202 for an item carrying no
+	// callback at all, and would then wait for a delivery nothing ever
+	// promised. A door whose optional field is a PROMISE must not accept a
+	// body it half-understands.
+	var body scanEnqueueBody
+	if !readJSONStrictLimit(w, r, &body, 8<<10) {
+		return
+	}
+	key := body.Key
+	if strings.TrimSpace(key) == "" {
+		jsonError(w, http.StatusBadRequest,
+			`name the object to scan, e.g. {"key": "uploads/x.pdf"}`)
+		return
+	}
+	if body.CallbackPath != "" {
+		if err := validCallbackPath(body.CallbackPath); err != nil {
+			// The validator's own words. They name the shape that was
+			// refused ("protocol-relative", "'..' segment"), which is what
+			// the app author needs, and none of them echoes the input back
+			// into the response.
+			jsonError(w, http.StatusBadRequest, err.Error()+
+				" — callback_path is a path on your app's platform host, not a URL")
+			return
+		}
+		if s.cfg.CallbackSigner == nil {
+			scanUnavailable(w, http.StatusServiceUnavailable, "callbacks_not_configured",
+				"scan callbacks are not configured for this deployment (CARLOS_SCAN_WEBHOOK_KEY)")
+			return
+		}
+		host, err := s.scanCallbackHost(objstore.AppRef{Account: acct.Sqid, App: app})
+		if err != nil {
+			log.Printf("console: api scan enqueue %s/%s: platform host: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "the app's platform route could not be read — try again")
+			return
+		}
+		if host == "" {
+			jsonError(w, http.StatusConflict, "this app has no ready route yet — omit callback_path and poll scan status")
+			return
+		}
+	}
+	if s.cfg.Releases == nil {
+		scanNoEngineState(w)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
+	defer cancel()
+
+	// The record itself is not wanted here. The door's whole use of the
+	// consent chain is the NAME it comes back with — QueuePermitted returns
+	// a record only for the one reversible refusal, and this door has
+	// nothing to say about a store it is refusing.
+	_, refusal, err := objstore.QueuePermitted(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api scan enqueue %s/%s: consent: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "the store record could not be read — try again")
+		return
+	}
+	if ans := scanRefusalAnswer(refusal); ans.refused() {
+		if ans.unknown {
+			log.Printf("console: api scan enqueue %s/%s: unhandled refusal %q", acct.Sqid, app, refusal)
+		}
+		if ans.notFound {
+			http.NotFound(w, r)
+			return
+		}
+		scanUnavailable(w, ans.status, string(refusal), ans.msg)
+		return
+	}
+	// LAST, because it is the deployment's state rather than this store's,
+	// and because it is the one refusal that is about whether the queue can
+	// ever drain: with no engine wired the item would sit until its TTL and
+	// the 202 would have been a lie.
+	if s.cfg.StoreScanner == nil {
+		scanNoEngineState(w)
+		return
+	}
+	if _, err := objstore.Enqueue(ctx, s.cfg.Releases, s.scanQueue, acct.Sqid, app,
+		&objstore.QueueItem{Key: key, By: addr, CallbackPath: body.CallbackPath},
+		time.Now()); err != nil {
+		log.Printf("console: api scan enqueue %s/%s %q: %v", acct.Sqid, app, key, err)
+		jsonError(w, http.StatusBadGateway, "the scan could not be queued — try again")
+		return
+	}
+	// NO ID IN THE REPLY. The status door (§5.2) is keyed by object key, not
+	// by queue id, so an id here would be a handle with nothing to hand it
+	// to — and one clients would build on before it meant anything.
+	writeJSON(w, http.StatusAccepted, map[string]string{"state": "pending"})
 }
