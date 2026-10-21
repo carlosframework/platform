@@ -540,6 +540,7 @@ var exemptFromLegacyPin = map[string]bool{
 	// refuses with MV-O20 on a console with host claims or Phase 1 on.
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline":         true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline":        true,
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/stage":  true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/seal":   true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/flip":   true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open":   true,

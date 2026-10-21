@@ -31,11 +31,19 @@ const MoveKindOffline = "offline"
 
 // The offline move's states, in the order a move takes them:
 //
-//	offline-stopping -> offline-sealing -> offline-sealed -> offline-landing
-//	-> offline-landed -> offline-open -> offline-finishing -> (cleared)
+//	[offline-staging ->] offline-stopping -> offline-sealing -> offline-sealed
+//	-> offline-landing -> offline-landed -> offline-open -> offline-finishing
+//	-> (cleared)
 //
-// offline-reverting is abort's state, reached from stopping through landed.
+// offline-staging is optional: OfflineStage creates the move there instead
+// of in stopping, and the one source box that stages (moves.OfflineStager)
+// pre-copies the replica into the target's staging prefix while the
+// instance keeps serving. Nothing holds, fences or tombstones the instance
+// in staging. OfflineStartStaged then takes it to stopping, and the seal's
+// own round finds the pre-copied objects and skips them by their receipts.
+// offline-reverting is abort's state, reached from staging through landed.
 const (
+	OfflineStaging   = "offline-staging"
 	OfflineStopping  = "offline-stopping"
 	OfflineSealing   = "offline-sealing"
 	OfflineSealed    = "offline-sealed"
@@ -118,6 +126,33 @@ func offlineIs(rec *Record, id string) error {
 // malformed id. It stamps kind, id, from, to, state, requested_by and
 // requested_at; it does not touch the region.
 func OfflineStart(id, from, to, by string, now time.Time) func(*Record) error {
+	return offlineBegin(id, from, to, by, now, OfflineStopping)
+}
+
+// StageTarget is what a stage fixes for the whole move: the one box that
+// copies (Stager) and where the copy goes (Bucket, the target's data
+// bucket, in Region).
+type StageTarget struct{ Stager, Bucket, Region string }
+
+// OfflineStage is OfflineStart into offline-staging: the same refusals and
+// the same stamps, plus staged_at, the stager and the staging destination
+// (a stage that names any of them empty is malformed). The instance keeps
+// serving.
+func OfflineStage(id, from, to, by string, st StageTarget, now time.Time) func(*Record) error {
+	begin := offlineBegin(id, from, to, by, now, OfflineStaging)
+	return func(rec *Record) error {
+		if st.Stager == "" || st.Bucket == "" {
+			return fmt.Errorf("%w: %s", ErrMoveConflict, refusedMalformedStart)
+		}
+		if err := begin(rec); err != nil {
+			return err
+		}
+		rec.Move.Stager, rec.Move.StageBucket, rec.Move.StageRegion = st.Stager, st.Bucket, st.Region
+		return nil
+	}
+}
+
+func offlineBegin(id, from, to, by string, now time.Time, state string) func(*Record) error {
 	return func(rec *Record) error {
 		if err := seedMoveRefusal(rec); err != nil {
 			return err
@@ -145,12 +180,72 @@ func OfflineStart(id, from, to, by string, now time.Time) func(*Record) error {
 			ID:          id,
 			From:        from,
 			To:          to,
-			State:       OfflineStopping,
+			State:       state,
 			RequestedBy: by,
 			RequestedAt: now.UTC(),
 		}
+		if state == OfflineStaging {
+			t := now.UTC()
+			rec.Move.StagedAt = &t
+		}
 		return nil
 	}
+}
+
+// OfflineStartStaged is staging to stopping: the operator takes a staged
+// instance offline. The record's region must still be the move's source.
+// It stamps requested_by and requested_at anew, since the instance is
+// offline from now, and requested_at is always after staged_at, which is
+// how OfflineFinish tells a move that started from one that never did.
+func OfflineStartStaged(id, by string, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := offlineAt(rec, id, OfflineStaging); err != nil {
+			return err
+		}
+		if rec.Region != rec.Move.From {
+			return fmt.Errorf("%w: %s", ErrMoveConflict, offlineRegionMoved(rec.Region))
+		}
+		if now.IsZero() {
+			return fmt.Errorf("%w: %s", ErrMoveConflict, refusedMalformedStart)
+		}
+		t := now.UTC()
+		if s := rec.Move.StagedAt; s != nil && !t.After(*s) {
+			t = s.Add(time.Nanosecond)
+		}
+		rec.Move.State, rec.Move.RequestedBy, rec.Move.RequestedAt = OfflineStopping, by, t
+		return nil
+	}
+}
+
+// OfflineRestage is staging to staging: the operator asked for another
+// pre-copy round. It moves staged_at to now (always forward), which is the
+// request the stager answers with exactly one round (the stager report's
+// stage_request names the staged_at it served). requested_at stays, so the
+// move still reads as never started.
+func OfflineRestage(id string, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := offlineAt(rec, id, OfflineStaging); err != nil {
+			return err
+		}
+		if rec.Region != rec.Move.From {
+			return fmt.Errorf("%w: %s", ErrMoveConflict, offlineRegionMoved(rec.Region))
+		}
+		if now.IsZero() {
+			return fmt.Errorf("%w: %s", ErrMoveConflict, refusedMalformedStart)
+		}
+		t := now.UTC()
+		if s := rec.Move.StagedAt; s != nil && !t.After(*s) {
+			t = s.Add(time.Nanosecond)
+		}
+		rec.Move.StagedAt = &t
+		return nil
+	}
+}
+
+// StartedOffline reports whether the move ever took its instance offline:
+// a move created in stopping did at once, a staged one at OfflineStartStaged.
+func (m *MoveState) StartedOffline() bool {
+	return m.StagedAt == nil || m.RequestedAt.After(*m.StagedAt)
 }
 
 // regionWord is a region as a sentence names it: the home placement's empty
@@ -269,8 +364,8 @@ func OfflineFinishingTransition(id string) func(*Record) error {
 	}
 }
 
-// OfflineAbort puts the move on its way back: any of stopping, sealing,
-// sealed, landing or landed becomes reverting. From landing and landed the
+// OfflineAbort puts the move on its way back: any of staging, stopping,
+// sealing, sealed, landing or landed becomes reverting. From landing and landed the
 // region goes back to the source in the same write (the flip is undone with
 // the state, never separately). From open and finishing it refuses, because
 // the target already serves. From reverting it changes nothing and writes
@@ -285,7 +380,7 @@ func OfflineAbort(id string) func(*Record) error {
 		switch rec.Move.State {
 		case OfflineReverting:
 			return errRecordUnchanged
-		case OfflineStopping, OfflineSealing, OfflineSealed:
+		case OfflineStaging, OfflineStopping, OfflineSealing, OfflineSealed:
 		case OfflineLanding, OfflineLanded:
 			rec.Region = rec.Move.From
 		default:
@@ -300,7 +395,8 @@ func OfflineAbort(id string) func(*Record) error {
 // legal from finishing (outcome done, region must be the target's) and from
 // reverting (outcome aborted, region must be the source's); anything else is
 // refused. The outcome's offline time runs from the request to the open for a
-// done move and to now for an aborted one.
+// done move and to now for an aborted one; a move aborted while it was still
+// staging was never offline, and records none.
 func OfflineFinish(id string, now time.Time) func(*Record) error {
 	return func(rec *Record) error {
 		if err := offlineIs(rec, id); err != nil {
@@ -326,7 +422,7 @@ func OfflineFinish(id string, now time.Time) func(*Record) error {
 		default:
 			return fmt.Errorf("%w: %s", ErrMoveConflict, offlineFinishState(m.State))
 		}
-		if s := end.Sub(m.RequestedAt).Seconds(); s > 0 {
+		if s := end.Sub(m.RequestedAt).Seconds(); s > 0 && m.StartedOffline() {
 			out.OfflineS = s
 		}
 		rec.LastMove, rec.Move = out, nil

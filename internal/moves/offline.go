@@ -118,11 +118,15 @@ func OfflineSourced() []OfflineItem {
 }
 
 // The roles a report names: a source-region box that stopped the host, the
-// one source box that seals, and the target box that lands.
+// one source box that seals, the target box that lands, and the one source
+// box that pre-copies the replica while the move is offline-staging (the
+// stager, which the stage door picks with OfflineStager and pins on the
+// record as move.stager).
 const (
 	OfflineRoleSource = "source"
 	OfflineRoleSealer = "sealer"
 	OfflineRoleTarget = "target"
+	OfflineRoleStager = "stager"
 )
 
 // The phases a report names.
@@ -136,6 +140,8 @@ const (
 	OfflinePhaseLifted   = "lifted"
 	OfflinePhaseReverted = "reverted"
 	OfflinePhaseFailed   = "failed"
+	// OfflinePhaseStaged is a stager's report after a pre-copy round.
+	OfflinePhaseStaged = "staged"
 )
 
 // OfflineReportVersion is OfflineReport.V.
@@ -213,15 +219,37 @@ type OfflineReport struct {
 
 	// Retired is the parked report's inventory of what the source kept.
 	Retired []RetiredPath `json:"retired,omitempty"`
+
+	// The stager's progress, rewritten after every pre-copy round while
+	// the move is offline-staging (At is when the round ended): the
+	// replica as the round's own listing after it found it, lock.json
+	// aside; how much of it the staged copy holds, key and size for key
+	// and size; and what the round itself copied. A failed round keeps
+	// the last progress it had and says why in StageError, a box
+	// diagnostic and never copy.
+	ReplicaObjects int    `json:"replica_objects,omitempty"`
+	ReplicaBytes   int64  `json:"replica_bytes,omitempty"`
+	StagedObjects  int    `json:"staged_objects,omitempty"`
+	StagedBytes    int64  `json:"staged_bytes,omitempty"`
+	RoundObjects   int    `json:"round_objects,omitempty"`
+	RoundBytes     int64  `json:"round_bytes,omitempty"`
+	StageError     string `json:"stage_error,omitempty"`
+	// StageRequest is the record's staged_at the round answered: one round
+	// per stage request (provision.OfflineStage, OfflineRestage), and a
+	// stager runs none while its report already answers the record's.
+	StageRequest time.Time `json:"stage_request,omitzero"`
 }
 
 var (
-	offlineRoles  = map[string]bool{OfflineRoleSource: true, OfflineRoleSealer: true, OfflineRoleTarget: true}
+	offlineRoles  = map[string]bool{OfflineRoleSource: true, OfflineRoleSealer: true, OfflineRoleTarget: true, OfflineRoleStager: true}
 	offlinePhases = map[string]bool{OfflinePhaseStopped: true, OfflinePhaseSealed: true, OfflinePhaseLanded: true, OfflinePhaseOpened: true,
-		OfflinePhaseParked: true, OfflinePhaseGone: true, OfflinePhaseLifted: true, OfflinePhaseReverted: true, OfflinePhaseFailed: true}
+		OfflinePhaseParked: true, OfflinePhaseGone: true, OfflinePhaseLifted: true, OfflinePhaseReverted: true, OfflinePhaseFailed: true,
+		OfflinePhaseStaged: true}
 )
 
-// offlineCarries reports whether a role's report may carry the item.
+// offlineCarries reports whether a role's report may carry the item. A
+// stager's report carries none: the pre-copy decides nothing the doors
+// check, and the seal's own round proves the db item.
 func offlineCarries(role string, it OfflineItem) bool {
 	switch role {
 	case OfflineRoleSource, OfflineRoleSealer:
@@ -302,7 +330,8 @@ func offlineSegment(s string) bool {
 
 // OfflineReportKey is where a box writes its report:
 // control/offline-moves/<host>/<op>/<role>/<box>.json. It is "" when host
-// fails provision.ValidHostShape, role is not source, sealer or target, or op
+// fails provision.ValidHostShape, role is not source, sealer, target or
+// stager, or op
 // or box is not a plain name; a caller that gets "" has a bug and writes
 // nothing. The prefix is outside every create-only and no-delete prefix, so
 // a box may rewrite its own report.
@@ -369,6 +398,23 @@ func ValidateOfflineSeal(r OfflineReport, host, op string) error {
 		return fmt.Errorf("offline seal: items not OK: %v", bad)
 	}
 	return nil
+}
+
+// OfflineStager is the stage door's choice of the box that pre-copies the
+// replica while a move is offline-staging: the lexically first of boxes,
+// the source region's eligible boxes as the fleet's edges files list them,
+// "" for none. The door pins it on the record (MoveState.Stager) and it
+// never changes for the move: a box that joins later never stages or
+// cleans for it, so exactly one box ever writes the staging prefix (Astra
+// round 1, finding 2).
+func OfflineStager(boxes []string) string {
+	stager := ""
+	for _, b := range boxes {
+		if b != "" && (stager == "" || b < stager) {
+			stager = b
+		}
+	}
+	return stager
 }
 
 // OfflineActiveKey is the one lock of the offline move: while it names a

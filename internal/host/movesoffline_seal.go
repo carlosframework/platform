@@ -351,6 +351,12 @@ func (w *movesWorker) offlineTakeSeal(ctx context.Context, s release.Store, rec 
 	if err != nil {
 		return seal, err
 	}
+	// A staged move hands over in the destination its stage fixed (Astra
+	// round 2, finding 2). A target that publishes anything else now is
+	// not sealed into; the seal door refuses it first (MV-O192).
+	if m.StagedAt != nil && (tgt.DataBucket != m.StageBucket || tgt.DataBucketRegion != m.StageRegion) {
+		return seal, fmt.Errorf("the target now publishes %s (%s), not the staging bucket %s (%s) the stage fixed", tgt.DataBucket, tgt.DataBucketRegion, m.StageBucket, m.StageRegion)
+	}
 	mirror, err := w.offlineMirror(ctx, tgt.DataBucketRegion)
 	if err != nil {
 		return seal, err

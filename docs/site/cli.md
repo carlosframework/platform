@@ -2415,6 +2415,7 @@ Operators who are members of the instance's account.
 `carlos move offline` moves one instance with planned downtime, one step at a time. It is for operators, works with host claims and Phase 1 moves off, and never acts on its own: each verb does one step and says which verb comes next.
 
 ```sh
+carlos move offline stage  --host <host> --to <region>
 carlos move offline start  --host <host> --to <region>
 carlos move offline seal   --host <host>
 carlos move offline flip   --host <host>
@@ -2425,6 +2426,8 @@ carlos move offline status --host <host>
 ```
 
 The instance is offline from `start` until `open`. Until `open`, `abort` puts it back where it was with nothing lost. After `open`, moving it back is a new move.
+
+`stage` is optional and comes before `start`. It copies the instance's data to the region it moves to while the instance keeps serving, and each time it runs it copies only what is new. The more it has copied, the less is left to copy while the instance is offline. Until `start`, `abort` removes the staged copy and the instance is never offline.
 
 ## On the host
 

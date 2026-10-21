@@ -330,6 +330,14 @@ func (w *movesWorker) offlineRound(ctx context.Context, s release.Store, rec pro
 		}
 		return nil
 	}
+	if m.State == provision.OfflineStaging {
+		// The pre-copy (movesoffline_stage.go): nothing holds or fences
+		// the instance, and only the stager acts.
+		if source {
+			return w.offlineStageStep(ctx, s, rec)
+		}
+		return nil
+	}
 	var errs []error
 	if source {
 		errs = append(errs, w.offlineSourceStep(ctx, s, rec))
@@ -535,7 +543,9 @@ func (w *movesWorker) offlineSourceStep(ctx context.Context, s release.Store, re
 	}
 	switch rec.Move.State {
 	case provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed, provision.OfflineLanding, provision.OfflineLanded:
-		return w.offlineSourceStop(ctx, s, rec)
+		// The pinned stager's stop acknowledgement first: the seal door
+		// needs it beside this box's stop (movesoffline_stage.go).
+		return errors.Join(w.offlineStagerStopped(ctx, s, rec), w.offlineSourceStop(ctx, s, rec))
 	case provision.OfflineOpen:
 		return w.offlineSourcePark(ctx, s, rec)
 	case provision.OfflineFinishing:
@@ -1077,6 +1087,10 @@ func (w *movesWorker) offlineSourceRevert(ctx context.Context, s release.Store, 
 	}
 	if rt != nil && rt.HoldOp == m.ID {
 		return fmt.Errorf("offline move %s: %s is still held by the move", m.ID, host)
+	}
+	// A staged move's pre-copy is removed before this box says reverted.
+	if err := w.offlineUnstage(ctx, s, rec); err != nil {
+		return err
 	}
 	r, err := w.sourceReport(host, m, rt, false, moves.OfflinePhaseReverted)
 	if err != nil {

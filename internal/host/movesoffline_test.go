@@ -933,11 +933,11 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 	if !armedOfflineCapable() {
 		t.Fatal("a capable armed worker does not publish")
 	}
-	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capOfflineMove1}) {
+	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capOfflineMove1, capOfflineStage1}) {
 		t.Fatalf("capable box: %v", got)
 	}
 	base := edgesFileCapabilities(env("CARLOS_REGION_HA", "1"))
-	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capRegionHA1, capOfflineMove1}) || !slices.Equal(base, []string{capRegionHA1}) {
+	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capRegionHA1, capOfflineMove1, capOfflineStage1}) || !slices.Equal(base, []string{capRegionHA1}) {
 		t.Fatalf("region HA too: %v (base %v)", got, base)
 	}
 	for _, kv := range [][]string{
@@ -952,7 +952,7 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 		}
 		incapable := wdCap.box("incapable", "", map[string]string{kv[0]: kv[1]})
 		armedMovesWorker.Store(incapable.w)
-		if got := withOfflineCapability(edgesFileCapabilities(env(kv...)), armedOfflineCapable()); slices.Contains(got, capOfflineMove1) {
+		if got := withOfflineCapability(edgesFileCapabilities(env(kv...)), armedOfflineCapable()); slices.Contains(got, capOfflineMove1) || slices.Contains(got, capOfflineStage1) {
 			t.Fatalf("%s=%q publishes: %v", kv[0], kv[1], got)
 		}
 	}
@@ -1128,7 +1128,7 @@ func TestOfflineDormantIsMain(t *testing.T) {
 	if json.Unmarshal(b1, &m1) != nil || json.Unmarshal(b2, &m2) != nil {
 		t.Fatal("edges files do not parse")
 	}
-	if caps, _ := m2["capabilities"].([]any); len(caps) != 1 || caps[0] != capOfflineMove1 {
+	if caps, _ := m2["capabilities"].([]any); len(caps) != 2 || caps[0] != capOfflineMove1 || caps[1] != capOfflineStage1 {
 		t.Fatalf("capabilities: %v", m2["capabilities"])
 	}
 	delete(m2, "capabilities")

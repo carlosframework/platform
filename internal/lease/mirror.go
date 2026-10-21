@@ -223,6 +223,10 @@ func MirrorPrefixKeep(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, 
 	if versioned {
 		round.Versions = map[string]string{}
 	}
+	// The plan: which objects this round copies. Deciding a skip reads only
+	// the two listings and the receipts, so it is done here, in key order,
+	// before any copy starts; the copies then run side by side.
+	var jobs []string
 	for _, r := range rel {
 		// The lease's lock.json is COORDINATION state, not data (live
 		// rehearsal catch, 2026-08-29): the renewer rewrites it on every
@@ -233,9 +237,8 @@ func MirrorPrefixKeep(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, 
 		if r == leaseLockName {
 			continue
 		}
-		sk, dk := srcPrefix+r, dstPrefix+r
-		s := src[sk]
-		d, staged := dst[dk]
+		s := src[srcPrefix+r]
+		d, staged := dst[dstPrefix+r]
 		if staged && d.ETag == s.ETag && !versioned {
 			continue
 		}
@@ -257,23 +260,50 @@ func MirrorPrefixKeep(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, 
 				continue
 			}
 		}
+		jobs = append(jobs, r)
+	}
+	// The copies, up to mirrorWorkers(m) at once (#175 offline-move
+	// speedup: one server-side copy at a time took six minutes for a 1.6 GB
+	// replica while the instance was offline). Every update to round and
+	// to the book is made under mu, in whatever order the copies finish;
+	// neither depends on that order. The first failure stops the round: no
+	// further copy starts, the ones in flight are cancelled, and every copy
+	// that did land keeps its receipt (the best-effort save below).
+	//
+	// No network request is ever made under mu (Astra round 1, finding 3):
+	// a receipts read that stalled there would hold every other worker,
+	// the first failure's included, so the round could not stop. The book
+	// is read here, before any copy, whenever this round copies anything
+	// and keeps receipts; set and drop then touch memory only. (A round
+	// that copies nothing still reads no receipts.)
+	if len(jobs) > 0 {
+		if err := book.load(ctx); err != nil {
+			return round, err
+		}
+	}
+	var mu sync.Mutex
+	err = forEachParallel(ctx, mirrorWorkers(m), len(jobs), func(cctx context.Context, i int) error {
+		r := jobs[i]
+		sk, dk := srcPrefix+r, dstPrefix+r
+		s := src[sk]
 		var etag, ver string
 		var err error
 		if versioned {
-			etag, ver, err = vc.CopyVersioned(ctx, srcBucket, sk, s.ETag, dstBucket, dk)
+			etag, ver, err = vc.CopyVersioned(cctx, srcBucket, sk, s.ETag, dstBucket, dk)
 		} else {
-			etag, err = m.Copy(ctx, srcBucket, sk, s.ETag, dstBucket, dk)
+			etag, err = m.Copy(cctx, srcBucket, sk, s.ETag, dstBucket, dk)
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		if errors.Is(err, ErrCopySourceChanged) {
 			book.drop(r)
 			round.Changed++
 			round.Deferred++
 			round.BytesDeferred += s.Size
-			continue
+			return nil
 		}
 		if err != nil {
-			book.save(ctx) // best effort: what already landed keeps its receipts
-			return round, fmt.Errorf("mirror: copy %s: %w", sk, err)
+			return fmt.Errorf("mirror: copy %s: %w", sk, err)
 		}
 		if !UsableVersionID(ver) {
 			ver = "" // never recorded or sealed by
@@ -288,34 +318,142 @@ func MirrorPrefixKeep(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, 
 			if dstETag == "" {
 				dstETag = s.ETag
 			}
-			// A failed read here loses this receipt (one recopy next
-			// round), never a wrong skip.
-			if err := book.set(ctx, r, copyReceipt{SrcETag: s.ETag, SrcSize: s.Size, DstETag: dstETag, DstVersionID: ver}); err != nil {
-				return round, err
-			}
-		} else {
-			book.drop(r)
+			// The book was read before the copies began, so this is a
+			// write to memory, never a request under mu.
+			return book.set(ctx, r, copyReceipt{SrcETag: s.ETag, SrcSize: s.Size, DstETag: dstETag, DstVersionID: ver})
 		}
+		book.drop(r)
+		return nil
+	})
+	if err != nil {
+		book.save(ctx) // best effort: what already landed keeps its receipts
+		return round, err
 	}
+	// The deletes, only once every copy has landed (as before), and side
+	// by side among themselves: their order never mattered.
+	var gone []string
 	for dk := range dst {
 		r := dk[len(dstPrefix):]
 		if r == leaseLockName {
 			continue
 		}
 		if _, ok := src[srcPrefix+r]; !ok {
-			if err := m.Delete(ctx, dstBucket, dk); err != nil {
-				book.save(ctx)
-				return round, fmt.Errorf("mirror: delete %s: %w", dk, err)
-			}
-			book.drop(r)
-			round.Changed++
+			gone = append(gone, r)
 		}
+	}
+	sort.Strings(gone)
+	err = forEachParallel(ctx, mirrorWorkers(m), len(gone), func(cctx context.Context, i int) error {
+		r := gone[i]
+		if err := m.Delete(cctx, dstBucket, dstPrefix+r); err != nil {
+			return fmt.Errorf("mirror: delete %s: %w", dstPrefix+r, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		book.drop(r)
+		round.Changed++
+		return nil
+	})
+	if err != nil {
+		book.save(ctx)
+		return round, err
 	}
 	book.prune(func(r string) bool { _, ok := src[srcPrefix+r]; return ok })
 	if err := book.save(ctx); err != nil {
 		return round, err
 	}
 	return round, nil
+}
+
+// DefaultMirrorWorkers is how many copies (and, after them, deletes) one
+// delta round runs at once. Each is one server-side request, so the round's
+// wall time is the slowest request of each batch rather than their sum.
+const DefaultMirrorWorkers = 8
+
+// MirrorConcurrency is the optional half of a MirrorStore that sets how many
+// requests a round runs at once. A store that does not implement it gets
+// DefaultMirrorWorkers; an answer below one is one (a strictly serial
+// round, as every round was before). Tests use it; production stores do not.
+type MirrorConcurrency interface {
+	MirrorWorkers() int
+}
+
+func mirrorWorkers(m MirrorStore) int {
+	if c, ok := m.(MirrorConcurrency); ok {
+		if n := c.MirrorWorkers(); n >= 1 {
+			return n
+		}
+		return 1
+	}
+	return DefaultMirrorWorkers
+}
+
+// forEachParallel calls do for every index below n, on up to workers
+// goroutines, starting them in index order. The first error do returns
+// stops it: no further index starts, the context handed to the calls still
+// in flight is cancelled, and once they have returned that first error is
+// the answer (any error a cancelled call returns after it is dropped). A ctx
+// that ends before every index has started is its own error. Calls that
+// were in flight when it stopped have returned by the time it does, so the
+// caller's state is final.
+func forEachParallel(ctx context.Context, workers, n int, do func(ctx context.Context, i int) error) error {
+	if n == 0 {
+		return nil
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > n {
+		workers = n
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		mu    sync.Mutex
+		first error
+		wg    sync.WaitGroup
+	)
+	next := make(chan int)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range next {
+				if err := do(cctx, i); err != nil {
+					mu.Lock()
+					if first == nil {
+						first = err
+						cancel()
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	started := 0
+feed:
+	for ; started < n; started++ {
+		// Checked first: a select with both cases ready picks at random,
+		// and a stopped round must not start another copy.
+		if cctx.Err() != nil {
+			break
+		}
+		select {
+		case next <- started:
+		case <-cctx.Done():
+			break feed
+		}
+	}
+	close(next)
+	wg.Wait()
+	if first != nil {
+		return first
+	}
+	if started < n {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("mirror: %w", err)
+		}
+	}
+	return nil
 }
 
 // receiptLedger is one round's view of the receipts object. It reads the

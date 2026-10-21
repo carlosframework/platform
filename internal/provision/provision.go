@@ -1065,6 +1065,27 @@ type MoveState struct {
 	// Boxes are the source-region boxes that had to confirm the stop, named
 	// at seal.
 	Boxes []string `json:"boxes,omitempty"`
+	// StagedAt is when an offline move was staged (OfflineStage): created
+	// in offline-staging, with the instance still serving. RequestedAt is
+	// then moved to the start, when the instance went offline, so a staged
+	// move's offline time counts from the start like any other's; and a
+	// move aborted before its start was never offline (OfflineFinish).
+	// Additive and omitempty like the three above.
+	StagedAt *time.Time `json:"staged_at,omitempty"`
+	// Stager is the one source box that pre-copies a staged move, named
+	// by the stage door and never changed (Astra round 1, finding 2): no
+	// other box ever writes the staging prefix for this move, and an abort
+	// of a staged move finishes only once this box has removed the staged
+	// copy. Additive and omitempty.
+	Stager string `json:"stager,omitempty"`
+	// StageBucket and StageRegion are the staged copy's destination, the
+	// target's data bucket and its region as the stage door read them,
+	// fixed before any copy (Astra round 2, finding 2). Every stage round,
+	// the seal's hand-over and an abort's cleanup use them; a target that
+	// later publishes other coordinates is refused, never followed.
+	// Additive and omitempty.
+	StageBucket string `json:"stage_bucket,omitempty"`
+	StageRegion string `json:"stage_region,omitempty"`
 }
 
 // MoveInputs (what the target was checked against, §7.3 T3) is NOT

@@ -578,10 +578,12 @@ func TestCutRevertsAfterThreeDeferredRounds(t *testing.T) {
 		if strings.HasSuffix(srcKey, lastTXKey) {
 			// The source changes under the copy: the conditional copy is
 			// refused and the object deferred.
+			h.f.bmu.Lock()
 			n++
 			o := h.f.buckets["data-ie"][srcKey]
 			o.ETag = "changed-" + string(rune('a'+n))
 			h.f.buckets["data-ie"][srcKey] = o
+			h.f.bmu.Unlock()
 		}
 	}
 	h.cut(t)

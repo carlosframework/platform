@@ -83,8 +83,9 @@ const (
 	moveNoFlipTime  = "The move's flip time could not be read, so its target cannot be declared lost from here."
 	moveOtherLoss   = "The console asks to confirm a loss carlos move does not know. Use carlos ops host resolve."
 	moveLossChanged = "The move changed since it was read. Nothing was declared. Run the command again."
-	// The offline subcommand named no verb, or one it does not have (MV-O56).
-	moveOfflineUsage = "carlos move offline needs start, seal, flip, open, finish, abort or status."
+	// The offline subcommand named no verb, or one it does not have (MV-O181,
+	// which replaced MV-O56 when stage became a verb).
+	moveOfflineUsage = "carlos move offline needs stage, start, seal, flip, open, finish, abort or status."
 )
 
 func moveSay(out io.Writer, line string) {
@@ -122,7 +123,7 @@ type moveDeps struct {
 
 type moveArgs struct {
 	verb                    string // request | status | cut | abort | resolve | offline
-	offline                 string // the offline verb: start | seal | flip | open | finish | abort | status
+	offline                 string // the offline verb: stage | start | seal | flip | open | finish | abort | status
 	host, to, app           string
 	account, accountID      string
 	console                 string
@@ -172,7 +173,7 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 	case "cut", "abort":
 		fs.BoolVar(&a.noWait, "no-wait", false, "return once the console has accepted it")
 	case "offline":
-		if a.offline == "start" {
+		if a.offline == "start" || a.offline == "stage" {
 			fs.StringVar(&a.to, "to", "", "the region to move the instance to")
 		}
 	case "resolve":
@@ -192,7 +193,7 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 	case a.host == "":
 		moveSay(out, moveNeedsHost)
 		return moveArgs{}, errors.New("no --host")
-	case (a.verb == "request" || a.offline == "start") && a.to == "":
+	case (a.verb == "request" || a.offline == "start" || a.offline == "stage") && a.to == "":
 		moveSay(out, moveNeedsTo)
 		return moveArgs{}, errors.New("no --to")
 	case a.verb == "resolve" && a.retry && a.lostBox != "":
@@ -982,15 +983,17 @@ func (m *mover) refusal(r moveReply) int {
 //
 // An operator moves one instance with planned downtime, one step at a time:
 // start, seal, flip, open, finish, abort, and status (offline-move plan,
-// Task 7). Each verb posts to its door, then polls the status door every
+// Task 7). stage comes before start when the operator wants the offline
+// window short: it copies the instance's data to the target while it keeps
+// serving, and can be run again. Each verb posts to its door, then polls the status door every
 // interval until the step it started is done or has failed, and says which
 // verb comes next. It never runs the next verb by itself. The exit codes are
 // the family's: 0 the step is done, 3 the move was aborted, 4 the step failed
 // or the move waits for the operator, 5 the console refused, 1 an error.
 // Refusals are the console's own sentences (serverText); the CLI invents none.
 
-// offlineVerbs are the seven verbs after `carlos move offline`.
-var offlineVerbs = []string{"start", "seal", "flip", "open", "finish", "abort", "status"}
+// offlineVerbs are the eight verbs after `carlos move offline`.
+var offlineVerbs = []string{"stage", "start", "seal", "flip", "open", "finish", "abort", "status"}
 
 // offlineView is the offline status view (GET) and the 202 every mutating
 // door answers with.
@@ -1004,6 +1007,12 @@ type offlineView struct {
 	Boxes    []string `json:"boxes"`
 	Next     string   `json:"next"`
 	CanAbort bool     `json:"can_abort"`
+	// NeverOffline: staged and never started, so an abort only removes
+	// the staged copy.
+	NeverOffline bool `json:"never_offline"`
+	// StagedAt is the latest stage request (Unix nanoseconds), which
+	// Copying.Answered equals once the stager has run its round.
+	StagedAt int64 `json:"staged_at"`
 	// Failed: a box's report says the step cannot finish (the status view's
 	// own flag; the CLI says MV-O6 or MV-O9 for it).
 	Failed  bool                `json:"failed"`
@@ -1011,6 +1020,50 @@ type offlineView struct {
 	Reports []offlineReportView `json:"reports"`
 	Items   []offlineItemView   `json:"items"`
 	Last    *moveOutcome        `json:"last"`
+	// Copying is the pre-copy's progress (the console's stage), nil when no
+	// box has staged this move.
+	Copying *offlineCopying `json:"stage"`
+}
+
+// offlineCopying is the status view's stage: the stager's last round. The
+// fields are named apart from the tree's for the copy gate; Trouble is the
+// box's own diagnostic, not copy.
+type offlineCopying struct {
+	Stager     string `json:"box"`
+	Phase      string `json:"phase"`
+	RoundAt    int64  `json:"at"`
+	Total      int    `json:"replica_objects"`
+	TotalBytes int64  `json:"replica_bytes"`
+	Done       int    `json:"staged_objects"`
+	DoneBytes  int64  `json:"staged_bytes"`
+	Trouble    string `json:"error"`
+	Answered   int64  `json:"request"`
+}
+
+// megabytes is a byte count as a progress line says it.
+func megabytes(n int64) string { return fmt.Sprintf("%.1f", float64(n)/1e6) }
+
+// sayStaged says the stage's last round: how much of the replica the
+// target holds and when (MV-O183), that the round failed (MV-O185), or
+// that none has run yet (MV-O186).
+func (w *offlineRun) sayStaged(v offlineView) {
+	host, c := w.m.host, v.Copying
+	if c == nil {
+		moveSay(w.m.out, fmt.Sprintf("Waiting for the first staging round of %s.", host))
+		return
+	}
+	if c.Phase == moves.OfflinePhaseFailed {
+		moveSay(w.m.out, fmt.Sprintf("The last staging round failed: %s. Run carlos move offline stage --host %s --to %s to try again.", c.Trouble, host, v.To))
+		return
+	}
+	at := time.Unix(c.RoundAt, 0).UTC().Format("2006-01-02 15:04 UTC")
+	moveSay(w.m.out, fmt.Sprintf("Staged %d of %d objects for %s in %s (%s of %s MB) at %s.", c.Done, c.Total, host, v.To, megabytes(c.DoneBytes), megabytes(c.TotalBytes), at))
+}
+
+// sayStartWhenReady is MV-O184: what comes after a stage.
+func (w *offlineRun) sayStartWhenReady(v offlineView) {
+	host := w.m.host
+	moveSay(w.m.out, fmt.Sprintf("%s keeps serving. Run carlos move offline start --host %s --to %s when you are ready to take it offline.", host, host, v.To))
 }
 
 type offlineReportView struct {
@@ -1364,6 +1417,16 @@ func (w *offlineRun) sayServed(v offlineView) {
 // headline says where a move in flight stands, in the verbs' own sentences.
 func (w *offlineRun) headline(r offlineReply) {
 	v, host := r.v, w.m.host
+	if v.State == provision.OfflineStaging {
+		moveSay(w.m.out, fmt.Sprintf("Staging %s in %s. %s keeps serving while the data is copied.", host, v.To, host))
+		w.sayStaged(v)
+		if v.Next == "start" {
+			w.sayStartWhenReady(v)
+			return
+		}
+		w.sayWaiting(r)
+		return
+	}
 	moveSay(w.m.out, moves.MoveStartingLine(host, v.From, v.To))
 	if w.sayFailure(v) {
 		return
@@ -1413,6 +1476,8 @@ func (m *mover) offline(ctx context.Context, a moveArgs) int {
 	switch a.offline {
 	case "status":
 		return w.runStatus(ctx)
+	case "stage":
+		return w.runStage(ctx, a.to)
 	case "start":
 		return w.runStart(ctx, a.to)
 	case "seal":
@@ -1454,6 +1519,14 @@ func (w *offlineRun) runStatus(ctx context.Context) int {
 		return moveExitDone
 	}
 	w.headline(r)
+	if v.State == provision.OfflineStaging {
+		// Nothing of the manifest is checked before the start, so the
+		// items would all say waiting. The stage's own line said it.
+		if v.Copying != nil && v.Copying.Phase == moves.OfflinePhaseFailed {
+			return moveExitWaiting
+		}
+		return moveExitDone
+	}
 	failed := false
 	for _, it := range v.Items {
 		if it.Diagnostic == "" {
@@ -1477,6 +1550,37 @@ func (w *offlineRun) runStatus(ctx context.Context) int {
 		return moveExitWaiting
 	}
 	return moveExitDone
+}
+
+// runStage posts the stage door, then waits for the round that answers the
+// stage request the post made (or a later one's, if another terminal ran
+// stage meanwhile).
+func (w *offlineRun) runStage(ctx context.Context, to string) int {
+	r, code := w.post(ctx, "/stage", map[string]string{"region": to})
+	if code >= 0 {
+		return code
+	}
+	host := w.m.host
+	if r.v.State != provision.OfflineStaging {
+		return w.stray(r)
+	}
+	moveSay(w.m.out, fmt.Sprintf("Staging %s in %s. %s keeps serving while the data is copied.", host, r.v.To, host))
+	asked := r.v.StagedAt
+	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
+		if r.v.State != provision.OfflineStaging {
+			return w.stray(r), true
+		}
+		c := r.v.Copying
+		if c == nil || c.Answered < asked || c.Answered != r.v.StagedAt {
+			return 0, false
+		}
+		w.sayStaged(r.v)
+		if c.Phase == moves.OfflinePhaseFailed {
+			return moveExitWaiting, true
+		}
+		w.sayStartWhenReady(r.v)
+		return moveExitDone, true
+	})
 }
 
 func (w *offlineRun) runStart(ctx context.Context, to string) int {
@@ -1640,6 +1744,11 @@ func (w *offlineRun) runAbort(ctx context.Context) int {
 	if code >= 0 {
 		return code
 	}
+	// A move aborted while staging was never offline: there is nothing to
+	// move back, only the staged copy to remove.
+	if r.v.NeverOffline {
+		return w.abortStaged(ctx, r)
+	}
 	host := w.m.host
 	moveSay(w.m.out, fmt.Sprintf("Moving %s back to %s.", host, r.v.From))
 	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
@@ -1649,6 +1758,23 @@ func (w *offlineRun) runAbort(ctx context.Context) int {
 				return moveExitRolled, true
 			}
 			w.sayCleaning(r.v)
+			return 0, false
+		}
+		return w.stray(r), true
+	})
+}
+
+// abortStaged follows an abort from staging: the stager removes the staged
+// copy, every source box reports, and the operator runs finish.
+func (w *offlineRun) abortStaged(ctx context.Context, r offlineReply) int {
+	host := w.m.host
+	moveSay(w.m.out, fmt.Sprintf("Removing the staged copy of %s from %s.", host, r.v.To))
+	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
+		if r.v.State == provision.OfflineReverting {
+			if r.v.Next == "finish" {
+				moveSay(w.m.out, fmt.Sprintf("The staged copy of %s is removed. Run carlos move offline finish --host %s to end the move.", host, host))
+				return moveExitRolled, true
+			}
 			return 0, false
 		}
 		return w.stray(r), true

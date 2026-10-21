@@ -76,7 +76,10 @@ func (f *fakeMoveMirror) putAt(op string, signAt time.Time, bucket, key string, 
 	if err := f.logAt(op, signAt, bucket, key); err != nil {
 		return "", err
 	}
-	if _, ok := f.buckets[bucket][key]; ok && createOnly {
+	f.bmu.Lock()
+	_, exists := f.buckets[bucket][key]
+	f.bmu.Unlock()
+	if exists && createOnly {
 		return "", lease.ErrExists
 	}
 	ver := f.nextVersion()
@@ -99,7 +102,9 @@ func (f *fakeMoveMirror) setVersion(bucket, key, ver string) {
 		if f.history == nil {
 			f.history = map[string]fakeMoveObject{}
 		}
+		f.bmu.Lock()
 		f.history[bucket+"/"+key+"@"+ver] = f.buckets[bucket][key]
+		f.bmu.Unlock()
 	}
 }
 

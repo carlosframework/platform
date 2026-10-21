@@ -65,7 +65,8 @@ func offlineClaimFor(t *testing.T, fx *consoleFixture, host, box, region string)
 // snapshot.
 type offlineBox struct {
 	Box, Placement, Bucket string
-	NoCap                  bool     // no offline-move-1
+	NoCap                  bool     // no offline-move-1 (nor offline-stage-1)
+	NoStageCap             bool     // no offline-stage-1
 	ClaimsOn               bool     // its status report says claims are on
 	NoMetrics              bool     // its status report carries no metrics
 	NotSharedPool          bool     // serves_shared_pool false
@@ -142,6 +143,9 @@ func (w *offlineWorld) fleet(boxes ...offlineBox) {
 		caps := []string{"region-ha-1"}
 		if !b.NoCap {
 			caps = append(caps, offlineMoveCapability)
+			if !b.NoStageCap {
+				caps = append(caps, offlineStageCapability)
+			}
 		}
 		hosts := map[string]any{}
 		for _, h := range b.Hosts {
@@ -153,7 +157,7 @@ func (w *offlineWorld) fleet(boxes ...offlineBox) {
 		}
 		body, err := json.Marshal(map[string]any{
 			"v": 1, "box": b.Box, "box_id": b.Box, "eip": "1.2.3.4", "region": aws, "placement": b.Placement,
-			"data_bucket": b.Bucket, "hibernation_configured": !b.NoHibernation, "serves_shared_pool": !b.NotSharedPool,
+			"data_bucket": b.Bucket, "data_bucket_region": aws, "hibernation_configured": !b.NoHibernation, "serves_shared_pool": !b.NotSharedPool,
 			"accepts_inbound": true, "secrets_key_fp": fp, "capabilities": caps, "hosts": hosts,
 		})
 		if err != nil {
@@ -438,6 +442,7 @@ func msgO31(box string) string {
 var offlineRoutes = []struct{ method, path, body string }{
 	{http.MethodGet, "", ""},
 	{http.MethodPost, "", `{"region":"uk"}`},
+	{http.MethodPost, "/stage", `{"region":"uk"}`},
 	{http.MethodPost, "/seal", ""},
 	{http.MethodPost, "/flip", ""},
 	{http.MethodPost, "/open", ""},

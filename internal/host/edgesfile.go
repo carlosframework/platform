@@ -172,7 +172,8 @@ func edgesFileCapabilities(getenv func(string) string) []string {
 	return []string{capRegionHA1}
 }
 
-// withOfflineCapability is caps with offline-move-1 when capable. The loop
+// withOfflineCapability is caps with offline-move-1 and offline-stage-1 when
+// capable (a box that can take part in an offline move can stage one). The loop
 // passes armedOfflineCapable(): the armed moves worker's own answer, the one
 // the reconcile hooks act on, so a box never publishes the capability
 // without the hold that makes it safe (a target that published it with no
@@ -181,7 +182,7 @@ func withOfflineCapability(caps []string, capable bool) []string {
 	if !capable {
 		return caps
 	}
-	return append(slices.Clone(caps), capOfflineMove1)
+	return append(slices.Clone(caps), capOfflineMove1, capOfflineStage1)
 }
 
 // headroomCapabilities is what headroomFor is asked about: region HA's

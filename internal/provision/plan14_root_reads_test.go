@@ -1062,6 +1062,24 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "4f5e0ed6adf7d6bcefdfc9ce50599a21adb06ae3e6d49cab71835e116968df17"
+	// Census overlay moves-offline-precopy (parallel copies in
+	// lease.MirrorPrefix and the carlos move offline stage door), loaded
+	// last, after design-plans-and-caps, under
+	// census-ruling-moves-offline-precopy (the coordinator, as census owner,
+	// 2026-10-21); the ruling names each unit's executing identity
+	// (docs/superpowers/notes/census-proposal-moves-offline-precopy.md).
+	// offlineSourceRevert is re-frozen at its disposition, offlineBegin
+	// (OfflineStart's body) is new accepted legacy, and OfflineStart is
+	// retired by an H3 census-ruling removal; offlineTakeSeal is re-frozen
+	// for Astra's round 2. Three frozen declarations are added, so the seal
+	// moves; design-plans-and-caps' is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves-offline-precopy.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "940ed1bba8d911e0f57af83ecac253c77ba5e14dad590258e0ee03ec98ccb818"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

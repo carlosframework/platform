@@ -288,7 +288,9 @@ func TestRestoreIgnoresMoveReceipts(t *testing.T) {
 }
 
 // fakeMirrorStore is the test double for lease.MirrorStore, bucket→key→object.
+// A mirror round copies and deletes side by side, so every method holds mu.
 type fakeMirrorStore struct {
+	mu       sync.Mutex
 	buckets  map[string]map[string]lease.MirrorObject
 	failList bool
 }
@@ -297,12 +299,19 @@ func newFakeMirrorStore() *fakeMirrorStore {
 	return &fakeMirrorStore{buckets: map[string]map[string]lease.MirrorObject{}}
 }
 func (f *fakeMirrorStore) put(bucket, key, etag string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putLocked(bucket, key, etag)
+}
+func (f *fakeMirrorStore) putLocked(bucket, key, etag string) {
 	if f.buckets[bucket] == nil {
 		f.buckets[bucket] = map[string]lease.MirrorObject{}
 	}
 	f.buckets[bucket][key] = lease.MirrorObject{ETag: etag}
 }
 func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[string]lease.MirrorObject, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.failList {
 		return nil, context.DeadlineExceeded
 	}
@@ -315,6 +324,8 @@ func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[st
 	return out, nil
 }
 func (f *fakeMirrorStore) Copy(_ context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	o, ok := f.buckets[srcBucket][srcKey]
 	if !ok || (srcETag != "" && o.ETag != srcETag) {
 		return "", lease.ErrCopySourceChanged
@@ -326,16 +337,22 @@ func (f *fakeMirrorStore) Copy(_ context.Context, srcBucket, srcKey, srcETag, ds
 	return o.ETag, nil
 }
 func (f *fakeMirrorStore) Get(_ context.Context, bucket, key string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if _, ok := f.buckets[bucket][key]; !ok {
 		return nil, lease.ErrMirrorNotFound
 	}
 	return []byte("{}"), nil
 }
 func (f *fakeMirrorStore) Put(_ context.Context, bucket, key string, _ []byte) error {
-	f.put(bucket, key, "receipts")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putLocked(bucket, key, "receipts")
 	return nil
 }
 func (f *fakeMirrorStore) Delete(_ context.Context, bucket, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	delete(f.buckets[bucket], key)
 	return nil
 }

@@ -25,7 +25,14 @@ import (
 // a single-part object's ETag is its body, a multipart one's is
 // body+"-27", and a copy lands single-part with the body as its ETag. An
 // op log records ordering.
+//
+// A mirror round runs its copies and deletes side by side
+// (lease.DefaultMirrorWorkers), so buckets and ops are guarded by bmu
+// whenever a round can be running; a test reads them directly between
+// rounds. beforeCopy runs without the lock, so it may call the fake. Lock
+// order: mu, then bmu.
 type fakeMoveMirror struct {
+	bmu        sync.Mutex
 	buckets    map[string]map[string]fakeMoveObject
 	ops        []string
 	beforeCopy func(srcKey string)
@@ -62,12 +69,20 @@ func (f *fakeMoveMirror) putMultipart(bucket, key, body string, size int64) {
 	f.store(bucket, key, fakeMoveObject{lease.MirrorObject{ETag: body + "-27", Size: size}, body})
 }
 func (f *fakeMoveMirror) store(bucket, key string, o fakeMoveObject) {
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
+	f.storeLocked(bucket, key, o)
+}
+
+func (f *fakeMoveMirror) storeLocked(bucket, key string, o fakeMoveObject) {
 	if f.buckets[bucket] == nil {
 		f.buckets[bucket] = map[string]fakeMoveObject{}
 	}
 	f.buckets[bucket][key] = o
 }
 func (f *fakeMoveMirror) List(_ context.Context, bucket, prefix string) (map[string]lease.MirrorObject, error) {
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
 	out := map[string]lease.MirrorObject{}
 	for k, v := range f.buckets[bucket] {
 		if strings.HasPrefix(k, prefix) {
@@ -77,18 +92,25 @@ func (f *fakeMoveMirror) List(_ context.Context, bucket, prefix string) (map[str
 	return out, nil
 }
 func (f *fakeMoveMirror) Copy(_ context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (string, error) {
-	if f.beforeCopy != nil {
-		f.beforeCopy(srcKey)
+	f.bmu.Lock()
+	before := f.beforeCopy
+	f.bmu.Unlock()
+	if before != nil {
+		before(srcKey)
 	}
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
 	o, ok := f.buckets[srcBucket][srcKey]
 	if !ok || (srcETag != "" && o.ETag != srcETag) {
 		return "", lease.ErrCopySourceChanged
 	}
 	f.ops = append(f.ops, "copy "+dstBucket+"/"+dstKey)
-	f.store(dstBucket, dstKey, fakeMoveObject{lease.MirrorObject{ETag: o.body, Size: o.Size}, o.body})
+	f.storeLocked(dstBucket, dstKey, fakeMoveObject{lease.MirrorObject{ETag: o.body, Size: o.Size}, o.body})
 	return o.body, nil
 }
 func (f *fakeMoveMirror) Delete(_ context.Context, bucket, key string) error {
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
 	f.ops = append(f.ops, "delete "+bucket+"/"+key)
 	delete(f.buckets[bucket], key)
 	return nil
@@ -99,6 +121,8 @@ func (f *fakeMoveMirror) Get(_ context.Context, bucket, key string) ([]byte, err
 			return nil, err
 		}
 	}
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
 	o, ok := f.buckets[bucket][key]
 	if !ok {
 		return nil, lease.ErrMirrorNotFound
@@ -106,14 +130,18 @@ func (f *fakeMoveMirror) Get(_ context.Context, bucket, key string) ([]byte, err
 	return []byte(o.body), nil
 }
 func (f *fakeMoveMirror) Put(_ context.Context, bucket, key string, body []byte) error {
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
 	f.ops = append(f.ops, "put "+bucket+"/"+key)
-	f.store(bucket, key, fakeMoveObject{lease.MirrorObject{ETag: "receipts", Size: int64(len(body))}, string(body)})
+	f.storeLocked(bucket, key, fakeMoveObject{lease.MirrorObject{ETag: "receipts", Size: int64(len(body))}, string(body)})
 	return nil
 }
 
 // bodies is a prefix's content by relative key: what a byte-exact
 // comparison compares (ETags differ across a multipart copy by design).
 func (f *fakeMoveMirror) bodies(bucket, prefix string) map[string]string {
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
 	out := map[string]string{}
 	for k, v := range f.buckets[bucket] {
 		if strings.HasPrefix(k, prefix) {
@@ -804,10 +832,10 @@ func TestMovesPassDeferredBytesCountAgainstTheBar(t *testing.T) {
 	h.moveRound(t, host)
 	big := "instances/" + host + "/ltx/1/0.ltx"
 	h.f.putMultipart("data-ie", big, "level-0b", 138<<20)
+	var once sync.Once
 	h.f.beforeCopy = func(k string) {
 		if k == big {
-			h.f.putMultipart("data-ie", big, "level-0c", 138<<20)
-			h.f.beforeCopy = nil
+			once.Do(func() { h.f.putMultipart("data-ie", big, "level-0c", 138<<20) })
 		}
 	}
 	if st := h.moveRound(t, host); st != provision.MovePreparing {
@@ -864,10 +892,10 @@ func TestMovesPassCutStopsOnADeferredCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	big := "instances/" + host + "/ltx/1/3.ltx"
+	var once sync.Once
 	h.f.beforeCopy = func(k string) {
 		if k == big {
-			h.f.putMultipart("data-ie", big, "level-3b", 138<<20)
-			h.f.beforeCopy = nil
+			once.Do(func() { h.f.putMultipart("data-ie", big, "level-3b", 138<<20) })
 		}
 	}
 	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {

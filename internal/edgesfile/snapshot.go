@@ -37,6 +37,9 @@ type PlacementView struct {
 	// coordinates, and doubles as positive hosting evidence from a writer
 	// too old to publish HibernationConfigured.
 	DataBucket string `json:"data_bucket"`
+	// DataBucketRegion is that bucket's AWS region, as the box publishes it
+	// beside DataBucket. An offline move's stage fixes both on the record.
+	DataBucketRegion string `json:"data_bucket_region"`
 	// HibernationConfigured is the box's own answer to "is my hibernation
 	// activator wired" (internal/host/edgesfile.go). A POINTER because
 	// absent and false are different facts and the difference is the whole

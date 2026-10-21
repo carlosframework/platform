@@ -1238,6 +1238,8 @@ func TestParseMoveArgsOffline(t *testing.T) {
 		sub  string
 	}{
 		{[]string{"offline", "start", "--host", oHost, "--to", "uk"}, true, "start"},
+		{[]string{"offline", "stage", "--host", oHost, "--to", "uk"}, true, "stage"},
+		{[]string{"offline", "stage", "--host", oHost}, false, ""},
 		{[]string{"offline", "seal", "--host", oHost}, true, "seal"},
 		{[]string{"offline", "flip", "--host", oHost}, true, "flip"},
 		{[]string{"offline", "open", "--host", oHost}, true, "open"},
@@ -1262,7 +1264,7 @@ func TestParseMoveArgsOffline(t *testing.T) {
 	if _, err := parseMoveArgs([]string{"offline", "cut", "--host", oHost}, &out); err == nil {
 		t.Fatal("an unknown offline verb parsed")
 	}
-	wantLines(t, out.String(), "carlos move offline needs start, seal, flip, open, finish, abort or status.")
+	wantLines(t, out.String(), "carlos move offline needs stage, start, seal, flip, open, finish, abort or status.")
 	out.Reset()
 	_, _ = parseMoveArgs([]string{"offline", "start", "--host", oHost}, &out)
 	wantLines(t, out.String(), "carlos move needs --to <region>.")
@@ -1808,5 +1810,105 @@ func TestMoveOfflineFailedReportAfterTheOpen(t *testing.T) {
 	f := &fakeOfflineConsole{gets: []frame{offView("offline-reverting", frame{"next": "finish", "reports": []frame{stale}})}}
 	if code, out := runOfflineAgainst(t, f, "status"); code != 0 || strings.Contains(out, "could not") {
 		t.Errorf("a reverting move with an old failed target: exit %d:\n%s", code, out)
+	}
+}
+
+// ---- carlos move offline stage ----
+
+const (
+	oStaging  = "Staging acme.shop.example.com in uk. acme.shop.example.com keeps serving while the data is copied."
+	oReady    = "acme.shop.example.com keeps serving. Run carlos move offline start --host acme.shop.example.com --to uk when you are ready to take it offline."
+	oUnstage  = "Removing the staged copy of acme.shop.example.com from uk."
+	oUnstaged = "The staged copy of acme.shop.example.com is removed. Run carlos move offline finish --host acme.shop.example.com to end the move."
+)
+
+// stageView is a staging move's view with the stager's last round, which
+// answered the request at answered (0: no round yet).
+func stageView(stagedAt, answered int64, phase string, extra frame) frame {
+	f := frame{"staged_at": stagedAt, "never_offline": true, "sealer": "", "boxes": nil, "can_abort": true}
+	if answered != 0 {
+		f["stage"] = frame{"box": "ie-box", "phase": phase, "at": int64(1792573200), "replica_objects": 305, "replica_bytes": 1_580_000_000,
+			"staged_objects": 305, "staged_bytes": 1_580_000_000, "round_objects": 305, "round_bytes": 1_580_000_000, "request": answered,
+			"error": "mirror: copy instances/x: boom"}
+	}
+	for k, v := range extra {
+		f[k] = v
+	}
+	return offView("offline-staging", f)
+}
+
+// stage posts and then waits for the round that answers its own request:
+// not the earlier round the answer already showed.
+func TestMoveOfflineStage(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/stage": {{202, stageView(200, 100, "staged", nil)}}},
+		gets: []frame{
+			stageView(200, 100, "staged", nil),
+			stageView(200, 200, "staged", frame{"next": "start"}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "stage", "--to", "uk")
+	want := oStaging + "\nStaged 305 of 305 objects for acme.shop.example.com in uk (1580.0 of 1580.0 MB) at 2026-10-21 09:00 UTC.\n" + oReady + "\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
+	}
+	if got := c.requests(); len(got) == 0 || got[0] != `POST /offline/stage {"region":"uk"}` {
+		t.Fatalf("requests %q", got)
+	}
+	if c.posted("") != 0 {
+		t.Error("stage started the move by itself")
+	}
+	// A failed round: the box's reason, the way on, exit 4.
+	c = &fakeOfflineConsole{
+		posts: map[string][]offPost{"/stage": {{202, stageView(300, 0, "", nil)}}},
+		gets:  []frame{stageView(300, 300, "failed", nil)},
+	}
+	code, out = runOfflineAgainst(t, c, "stage", "--to", "uk")
+	want = oStaging + "\nThe last staging round failed: mirror: copy instances/x: boom. Run carlos move offline stage --host acme.shop.example.com --to uk to try again.\n"
+	if code != 4 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 4:\n%s", code, out, want)
+	}
+	// A refusal is the console's sentence, as sent.
+	refusal := "acme.shop.example.com is staged for uk. abort the move to move it to another region"
+	c = &fakeOfflineConsole{posts: map[string][]offPost{"/stage": {{409, frame{"error": refusal}}}}}
+	if code, out := runOfflineAgainst(t, c, "stage", "--to", "us"); code != 5 || out != refusal+"\n" {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+// status while staging: the stage's line instead of the manifest's items.
+func TestMoveOfflineStatusWhileStaging(t *testing.T) {
+	c := &fakeOfflineConsole{gets: []frame{stageView(200, 0, "", nil)}}
+	code, out := runOfflineAgainst(t, c, "status")
+	if want := oStaging + "\nWaiting for the first staging round of acme.shop.example.com.\n"; code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
+	}
+	c = &fakeOfflineConsole{gets: []frame{stageView(200, 200, "staged", frame{"next": "start"})}}
+	code, out = runOfflineAgainst(t, c, "status")
+	want := oStaging + "\nStaged 305 of 305 objects for acme.shop.example.com in uk (1580.0 of 1580.0 MB) at 2026-10-21 09:00 UTC.\n" + oReady + "\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
+	}
+	c = &fakeOfflineConsole{gets: []frame{stageView(200, 200, "failed", nil)}}
+	if code, _ := runOfflineAgainst(t, c, "status"); code != 4 {
+		t.Fatalf("status of a failed round exit %d, want 4", code)
+	}
+}
+
+// abort of a move still staging: nothing to move back, only the staged copy.
+func TestMoveOfflineAbortStaged(t *testing.T) {
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/abort": {{202, offView("offline-reverting", frame{"never_offline": true, "sealer": ""})}}},
+		gets: []frame{
+			offView("offline-reverting", frame{"never_offline": true, "sealer": ""}),
+			offView("offline-reverting", frame{"never_offline": true, "sealer": "", "next": "finish"}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "abort")
+	if want := oUnstage + "\n" + oUnstaged + "\n"; code != 3 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 3:\n%s", code, out, want)
+	}
+	if c.posted("/finish") != 0 {
+		t.Error("abort ran finish by itself")
 	}
 }

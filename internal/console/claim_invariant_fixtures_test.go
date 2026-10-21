@@ -1490,6 +1490,13 @@ var claimFixtures = map[string]claimFixture{
 		status: http.StatusConflict,
 		msg:    claimOfflineMoveUnsupportedMsg,
 	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/stage": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.movableInstance(t) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/offline/stage", `{"region":"uk"}`),
+		status: http.StatusConflict,
+		msg:    claimOfflineMoveUnsupportedMsg,
+	}},
 	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/seal": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo"),
 		setup:  func(t *testing.T, cx *claimCase) { cx.offlineMove(t, provision.OfflineStopping) },

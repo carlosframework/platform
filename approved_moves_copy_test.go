@@ -96,7 +96,7 @@ var movesCopyIDs = []string{
 	"MV-O20", "MV-O21", "MV-O22", "MV-O23", "MV-O24", "MV-O25", "MV-O26", "MV-O27", "MV-O28", "MV-O29", "MV-O30", "MV-O31",
 	"MV-O32", "MV-O33",
 	"MV-O34", "MV-O35", "MV-O36", "MV-O37", "MV-O38", "MV-O39", "MV-O40", "MV-O41", "MV-O42", "MV-O43",
-	"MV-O50", "MV-O51", "MV-O52", "MV-O53", "MV-O54", "MV-O55", "MV-O56", "MV-O57", "MV-O58", "MV-O59", "MV-O60", "MV-O61", "MV-O62", "MV-O63", "MV-O64", "MV-O65",
+	"MV-O50", "MV-O51", "MV-O52", "MV-O53", "MV-O54", "MV-O55", "MV-O57", "MV-O58", "MV-O59", "MV-O60", "MV-O61", "MV-O62", "MV-O63", "MV-O64", "MV-O65",
 	"MV-O66", "MV-O67", "MV-O68", "MV-O69", "MV-O70", "MV-O71", "MV-O72", "MV-O73", "MV-O74", "MV-O75", "MV-O76", "MV-O77", "MV-O78", "MV-O79", "MV-O80", "MV-O81",
 	"MV-O82", "MV-O83", "MV-O84", "MV-O85", "MV-O86", "MV-O87", "MV-O88", "MV-O89", "MV-O90", "MV-O91", "MV-O92", "MV-O93", "MV-O94", "MV-O95", "MV-O96", "MV-O97",
 	"MV-O98",
@@ -106,6 +106,8 @@ var movesCopyIDs = []string{
 	"MV-O158", "MV-O159", "MV-O160", "MV-O161", "MV-O162", "MV-O163", "MV-O164", "MV-O165", "MV-O166", "MV-O167", "MV-O168", "MV-O169", "MV-O170", "MV-O171",
 	"MV-O172", "MV-O173", "MV-O174", "MV-O175", "MV-O176", "MV-O177",
 	"MV-O178",
+	"MV-O179", "MV-O180", "MV-O181", "MV-O182", "MV-O183", "MV-O184", "MV-O185", "MV-O186", "MV-O187", "MV-O188", "MV-O189",
+	"MV-O190", "MV-O191", "MV-O192",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -1273,6 +1275,7 @@ var movesScanFiles = []string{
 	"internal/host/movesoffline.go",
 	"internal/host/movesoffline_seal.go",
 	"internal/host/movesoffline_land.go",
+	"internal/host/movesoffline_stage.go",
 	"internal/host/movesphase1.go",
 	"internal/host/movespolicy.go",
 	"internal/host/movesprobe.go",

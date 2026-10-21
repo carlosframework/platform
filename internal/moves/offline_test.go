@@ -493,3 +493,33 @@ func TestOfflineSealKeyAndValidation(t *testing.T) {
 		t.Errorf("evidence = %q", ev)
 	}
 }
+
+// The stager (offline-staging's pre-copy): its report is a report like any
+// other, under its own role, and carries no manifest item; the stager is the
+// lexically first box, whatever order the listing gave.
+func TestOfflineStagerReport(t *testing.T) {
+	r := OfflineReport{V: OfflineReportVersion, Op: offTestOp, Host: offTestHost, Box: "box-a", Role: OfflineRoleStager, Phase: OfflinePhaseStaged,
+		ReplicaObjects: 10, ReplicaBytes: 100, StagedObjects: 9, StagedBytes: 90, RoundObjects: 3, RoundBytes: 30}
+	if err := ValidateOfflineReport(r); err != nil {
+		t.Fatal(err)
+	}
+	if got := OfflineReportKey(offTestHost, offTestOp, OfflineRoleStager, "box-a"); got != "control/offline-moves/"+offTestHost+"/"+offTestOp+"/stager/box-a.json" {
+		t.Fatalf("key = %q", got)
+	}
+	r.Items = map[string]Check{"db": {OK: true}}
+	if ValidateOfflineReport(r) == nil {
+		t.Fatal("a stager report carrying an item was accepted")
+	}
+	body, err := json.Marshal(OfflineReport{V: 1})
+	if err != nil || strings.Contains(string(body), "replica_objects") || strings.Contains(string(body), "stage_error") {
+		t.Fatalf("the stager's fields are not omitempty: %s", body)
+	}
+	for _, c := range []struct {
+		boxes []string
+		want  string
+	}{{nil, ""}, {[]string{"box-c", "box-a", "box-b"}, "box-a"}, {[]string{"", "box-z"}, "box-z"}} {
+		if got := OfflineStager(c.boxes); got != c.want {
+			t.Errorf("OfflineStager(%v) = %q, want %q", c.boxes, got, c.want)
+		}
+	}
+}

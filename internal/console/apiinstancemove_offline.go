@@ -29,7 +29,8 @@ import (
 // offline-operator-move.md, Task 6). One hibernating instance moves between
 // two regions with planned downtime, an operator at each step:
 //
-//	POST .../instances/{host}/move/offline           {"region":"uk"}   start
+//	POST .../instances/{host}/move/offline/stage     {"region":"uk"}   pre-copy: -> staging
+//	POST .../instances/{host}/move/offline           {"region":"uk"}   start (staging -> stopping)
 //	POST .../instances/{host}/move/offline/seal                        stopping -> sealing
 //	POST .../instances/{host}/move/offline/flip                        sealed -> landing
 //	POST .../instances/{host}/move/offline/open                        landed -> open
@@ -51,6 +52,12 @@ import (
 // when hibernation is configured and host claims, Phase 1 and an armed or
 // enforced guard are all off (internal/host, Task 3).
 const offlineMoveCapability = "offline-move-1"
+
+// offlineStageCapability is the one a box publishes beside it when it can
+// stage (internal/host movesoffline_stage.go): run the pre-copy as the
+// stager and remove it on abort. A box without it treats a staging record
+// as nothing to do, so the stage door refuses a region holding one.
+const offlineStageCapability = "offline-stage-1"
 
 // offlineReportFresh is how recently a box's report must be written for a
 // door to believe it. Boxes rewrite their reports on every moves pass, and a
@@ -469,62 +476,64 @@ func (s *Server) offlineClaimEvidence(ctx context.Context, d offlineDoor) *offli
 	return nil
 }
 
-func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Request) {
-	d, ok := s.offlineGate(w, r)
-	if !ok {
-		return
-	}
+// offlineBeginChecks is what start and stage check before either writes:
+// the instance's class, its claims, the region asked for, the app's
+// regions and the fleet's box rules (offlineSelect). It answers the region
+// code and the fleet it read, or false once it has answered the request.
+// A staged move is checked again in full when it starts: the fleet and the
+// claims may have changed since the stage.
+func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d offlineDoor) (string, offlineFleet, bool) {
 	rec, host := d.rec, d.host
 	if s.refuseSeedMove(w, rec) {
-		return
+		return "", offlineFleet{}, false
 	}
 	if rec.Role != "" {
 		jsonError(w, http.StatusBadRequest, "a replica does not move. delete it and create one in the new region")
-		return
+		return "", offlineFleet{}, false
 	}
 	if len(rec.Replicas) > 0 {
 		jsonError(w, http.StatusBadRequest, "a home with replicas does not move. remove its replicas first")
-		return
+		return "", offlineFleet{}, false
 	}
 	if rec.Steering != "" || rec.Unit != "" {
 		jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s is steered or runs under a unit. offline moves cannot carry either yet", host))
-		return
+		return "", offlineFleet{}, false
 	}
 	ctx := r.Context()
 	if ref := s.offlineClaimEvidence(ctx, d); ref != nil {
 		writeRefusal(w, ref)
-		return
+		return "", offlineFleet{}, false
 	}
 	var req struct {
 		Region string `json:"region"`
 	}
 	if !readJSON(w, r, &req) {
-		return
+		return "", offlineFleet{}, false
 	}
 	region := strings.TrimSpace(req.Region)
 	to := s.homeRegionIn(region)
 	if region == "" || !provision.ValidRegion(to) {
 		jsonError(w, http.StatusBadRequest, "invalid region")
-		return
+		return "", offlineFleet{}, false
 	}
 	if to == rec.Region {
 		jsonError(w, http.StatusConflict, "the instance is already in "+region)
-		return
+		return "", offlineFleet{}, false
 	}
 	m, err := provision.GetManifest(ctx, s.cfg.Releases, d.acct.Sqid, d.app)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("console: offline move %s: manifest: %v", host, err)
 		jsonError(w, http.StatusServiceUnavailable, "could not read the app's instances manifest. try again")
-		return
+		return "", offlineFleet{}, false
 	}
 	if m != nil && !s.moveRegionAllowed(m.Regions, to) {
 		jsonError(w, http.StatusBadRequest, "region "+region+" is not one of this app's regions: "+strings.Join(m.Regions, ", "))
-		return
+		return "", offlineFleet{}, false
 	}
 	fleet, ok := s.readOfflineFleet(ctx)
 	if !ok {
 		jsonError(w, http.StatusConflict, "the fleet's edges files could not all be read. try again")
-		return
+		return "", offlineFleet{}, false
 	}
 	if to == "" || rec.Region == "" {
 		// A box that sets CARLOS_REGION to the home's name is home to this
@@ -533,22 +542,173 @@ func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Re
 		for _, f := range fleet.snap.Files {
 			if f.Placement != "" && homePlacementCode(s.moveHomeName(), f.Placement) == "" {
 				jsonError(w, http.StatusConflict, f.Box+" sets CARLOS_REGION, so it cannot take a move into the home region")
-				return
+				return "", offlineFleet{}, false
 			}
 		}
 	}
 	if ref := s.offlineSelect(ctx, fleet, host, rec.Region, to); ref != nil {
 		writeRefusal(w, ref)
+		return "", offlineFleet{}, false
+	}
+	return to, fleet, true
+}
+
+// offlineStagedFor is the refusal of a start or a stage that names another
+// region than the one the instance is staged for (MV-O179).
+func (s *Server) offlineStagedFor(host, to string) *offlineRefusal {
+	return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s is staged for %s. abort the move to move it to another region", host, s.offlineName(to))}
+}
+
+// offlineStaged is the record's offline move when it is staging.
+func offlineStaged(rec *provision.Record) (*provision.MoveState, bool) {
+	if mv := rec.Move; mv.Offline() && mv.State == provision.OfflineStaging {
+		return mv, true
+	}
+	return nil, false
+}
+
+// offlineStagerGone is MV-O190: the pinned stager of a staged move no
+// longer publishes an edges file in the source region. Its disappearance
+// is never proof that it stopped copying, so start and seal refuse.
+func (s *Server) offlineStagerGone(box, host, from string) *offlineRefusal {
+	return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s, which staged %s, no longer publishes an edges file in %s. bring it back or abort the move", box, host, from)}
+}
+
+// offlineStageCoords refuses a staged move whose target publishes other
+// staging coordinates than the ones the stage fixed on the record (MV-O192,
+// Astra round 2, finding 2): the staged copy is in the stored bucket, and
+// nothing is ever retargeted. offlineSelect has already required exactly
+// one target box.
+func (s *Server) offlineStageCoords(f offlineFleet, mv *provision.MoveState, host string) *offlineRefusal {
+	if mv.StagedAt == nil {
+		return nil
+	}
+	tgt := f.boxesAt(mv.To)
+	if len(tgt) != 1 || tgt[0].DataBucket != mv.StageBucket || tgt[0].DataBucketRegion != mv.StageRegion {
+		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s now publishes a different data bucket or region from what was recorded when %s was staged. abort the move and stage it again", s.offlineName(mv.To), host)}
+	}
+	return nil
+}
+
+// offlineStagerPresent refuses a staged move whose pinned stager is not in
+// the source region's fleet now (MV-O190).
+func (s *Server) offlineStagerPresent(f offlineFleet, mv *provision.MoveState, host string) *offlineRefusal {
+	if mv.StagedAt == nil {
+		return nil
+	}
+	for _, b := range f.boxesAt(mv.From) {
+		if b.Box == mv.Stager {
+			return nil
+		}
+	}
+	return s.offlineStagerGone(mv.Stager, host, s.offlineName(mv.From))
+}
+
+func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.offlineGate(w, r)
+	if !ok {
 		return
 	}
+	to, fleet, ok := s.offlineBeginChecks(w, r, d)
+	if !ok {
+		return
+	}
+	// A staged instance starts the move it is staged for: staging to
+	// stopping, the instance offline from now. The lock is the stage's.
+	if mv, staged := offlineStaged(d.rec); staged {
+		if to != mv.To {
+			writeRefusal(w, s.offlineStagedFor(d.host, mv.To))
+			return
+		}
+		if ref := s.offlineStagerPresent(fleet, mv, d.host); ref != nil {
+			writeRefusal(w, ref)
+			return
+		}
+		if ref := s.offlineStageCoords(fleet, mv, d.host); ref != nil {
+			writeRefusal(w, ref)
+			return
+		}
+		s.offlineAdvance(w, r, d, provision.OfflineStartStaged(mv.ID, d.addr, time.Now()))
+		return
+	}
+	s.offlineBegin(w, r, d, func(id string) func(*provision.Record) error {
+		return provision.OfflineStart(id, d.rec.Region, to, d.addr, time.Now())
+	})
+}
+
+// handleAPIInstanceOfflineStage is the pre-copy door. On a record at rest it
+// creates the move in offline-staging, checked exactly as start is and
+// under the same one-move lock, and the source region's stager runs one
+// round on the serial bump. On a record already staging for that region it
+// moves staged_at forward (OfflineRestage), so the stager runs one more
+// round; each round copies only what is new (the receipts).
+func (s *Server) handleAPIInstanceOfflineStage(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.offlineGate(w, r)
+	if !ok {
+		return
+	}
+	to, fleet, ok := s.offlineBeginChecks(w, r, d)
+	if !ok {
+		return
+	}
+	if mv, staged := offlineStaged(d.rec); staged {
+		if to != mv.To {
+			writeRefusal(w, s.offlineStagedFor(d.host, mv.To))
+			return
+		}
+		if ref := s.offlineStageCoords(fleet, mv, d.host); ref != nil {
+			writeRefusal(w, ref)
+			return
+		}
+		s.offlineAdvance(w, r, d, provision.OfflineRestage(mv.ID, time.Now()))
+		return
+	}
+	for _, b := range append(fleet.boxesAt(d.rec.Region), fleet.boxesAt(to)...) {
+		if !slices.Contains(b.Capabilities, offlineStageCapability) {
+			jsonError(w, http.StatusConflict, fmt.Sprintf("%s cannot stage an offline move. it runs an older release", b.Box))
+			return
+		}
+	}
+	// The stager is pinned here, for the whole move: the one box that ever
+	// writes this move's staging prefix, and the one whose cleanup an abort
+	// waits for (Astra round 1, finding 2). offlineSelect has already
+	// required at least one source box.
+	var names []string
+	for _, b := range fleet.boxesAt(d.rec.Region) {
+		names = append(names, b.Box)
+	}
+	// The staging destination is fixed here too, before any copy (Astra
+	// round 2, finding 2): the one target box's data bucket and region, as
+	// offlineSelect found it. A target that publishes a source box's own
+	// bucket is refused: the activator there would promote the staged copy
+	// over the serving replica on its next wake (MV-O191).
+	tgt := fleet.boxesAt(to)[0]
+	for _, b := range fleet.boxesAt(d.rec.Region) {
+		if b.DataBucket == tgt.DataBucket {
+			jsonError(w, http.StatusConflict, fmt.Sprintf("%s publishes the same data bucket as %s. a staged copy there would replace the serving one", s.offlineName(to), s.offlineName(d.rec.Region)))
+			return
+		}
+	}
+	st := provision.StageTarget{Stager: moves.OfflineStager(names), Bucket: tgt.DataBucket, Region: tgt.DataBucketRegion}
+	s.offlineBegin(w, r, d, func(id string) func(*provision.Record) error {
+		return provision.OfflineStage(id, d.rec.Region, to, d.addr, st, time.Now())
+	})
+}
+
+// offlineBegin mints the move's id and writes the transition begin makes
+// with it (OfflineStart or OfflineStage) under the one-move lock, then
+// bumps the serial and answers 202 with the status view.
+func (s *Server) offlineBegin(w http.ResponseWriter, r *http.Request, d offlineDoor, begin func(id string) func(*provision.Record) error) {
+	ctx := r.Context()
+	host := d.host
 	id, err := moves.NewMoveID(rand.Reader)
 	if err != nil {
 		log.Printf("console: offline move %s: move id: %v", host, err)
 		jsonError(w, http.StatusBadGateway, "could not mint a move id")
 		return
 	}
-	start := provision.OfflineStart(id, rec.Region, to, d.addr, time.Now())
-	probe := *rec
+	start := begin(id)
+	probe := *d.rec
 	if err := start(&probe); err != nil {
 		jsonError(w, http.StatusConflict, offlineConflict(err))
 		return
@@ -708,6 +868,7 @@ func (s *Server) offlineReleaseLock(ctx context.Context, host, id string) {
 
 // The verbs.
 const (
+	offlineVerbStart  = "start"
 	offlineVerbSeal   = "seal"
 	offlineVerbFlip   = "flip"
 	offlineVerbOpen   = "open"
@@ -718,6 +879,8 @@ const (
 // wait for a box, not for the operator.
 func offlineVerbOf(state string) string {
 	switch state {
+	case provision.OfflineStaging:
+		return offlineVerbStart
 	case provision.OfflineStopping:
 		return offlineVerbSeal
 	case provision.OfflineSealed:
@@ -746,6 +909,23 @@ func offlineOpenMut(id string, now time.Time) func(*provision.Record) error {
 func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provision.MoveState, ev offlineEvidence, now time.Time) (offlineStep, *offlineRefusal) {
 	host, from := d.host, s.offlineName(mv.From)
 	switch mv.State {
+	case provision.OfflineStaging:
+		// What start would check of the fleet now; its request checks
+		// (the class, the claims, the region) are the start door's.
+		fleet, ok := s.readOfflineFleet(ctx)
+		if !ok {
+			return offlineStep{}, &offlineRefusal{status: http.StatusConflict, msg: "the fleet's edges files could not all be read. try again"}
+		}
+		if ref := s.offlineSelect(ctx, fleet, host, mv.From, mv.To); ref != nil {
+			return offlineStep{}, ref
+		}
+		if ref := s.offlineStagerPresent(fleet, mv, host); ref != nil {
+			return offlineStep{}, ref
+		}
+		if ref := s.offlineStageCoords(fleet, mv, host); ref != nil {
+			return offlineStep{}, ref
+		}
+		return offlineStep{mut: provision.OfflineStartStaged(mv.ID, d.addr, now)}, nil
 	case provision.OfflineStopping:
 		fleet, ok := s.readOfflineFleet(ctx)
 		if !ok {
@@ -795,6 +975,14 @@ func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provisio
 		if ref := offlineFinishCheck(ev, mv, host, "", sealerPhase, moves.OfflinePhaseReverted, boxes); ref != nil {
 			return offlineStep{}, ref
 		}
+		// A staged move also waits for its pinned stager to say the staged
+		// copy is gone, whatever its last round reported (Astra round 1,
+		// findings 1 and 2).
+		if mv.StagedAt != nil {
+			if rep, ok := ev.get(moves.OfflineRoleStager, mv.Stager); !ok || rep.Phase != moves.OfflinePhaseReverted {
+				return offlineStep{}, offlineStateRefusal(mv.State, host)
+			}
+		}
 		return offlineStep{mut: provision.OfflineFinish(mv.ID, now)}, nil
 	}
 	return offlineStep{}, offlineStateRefusal(mv.State, host)
@@ -807,6 +995,28 @@ func (s *Server) offlineSealCheck(f offlineFleet, ev offlineEvidence, mv *provis
 	src := f.boxesAt(mv.From)
 	if len(src) == 0 {
 		return "", nil, &offlineRefusal{status: http.StatusBadRequest, msg: "no eligible box in " + from + " publishes an edges file"}
+	}
+	// A staged move's pinned stager is part of the barrier whatever the
+	// fleet says (Astra round 2, finding 1): it must still be in the
+	// source region's fleet (so it is one of the boxes below, and of the
+	// boxes the seal names), and it must have said, after the move left
+	// staging and under its pass lock, that no stage round is in flight
+	// and none will start (its stager report, phase stopped, fresh). The
+	// staging destination must still be the one the stage fixed.
+	if mv.StagedAt != nil {
+		if ref := s.offlineStagerPresent(f, mv, host); ref != nil {
+			return "", nil, ref
+		}
+		if ref := s.offlineStageCoords(f, mv, host); ref != nil {
+			return "", nil, ref
+		}
+		ack, ok := ev.get(moves.OfflineRoleStager, mv.Stager)
+		if ok && ack.Phase == moves.OfflinePhaseStopped && !offlineFresh(ack.OfflineReport, now) {
+			return "", nil, offlineStaleRefusal(mv.Stager)
+		}
+		if !ok || ack.Phase != moves.OfflinePhaseStopped {
+			return "", nil, s.offlineWaitRefusal(mv.Stager, from, host)
+		}
 	}
 	var data []string
 	for _, b := range src {
@@ -1056,25 +1266,77 @@ type offlineItemView struct {
 // verb would be refused with. CanAbort says abort is legal. Failed says the
 // sealer or the target reported it could not do its step: abort is the way on.
 type offlineView struct {
-	Host        string                 `json:"host"`
-	State       string                 `json:"state"`
-	ID          string                 `json:"id,omitempty"`
-	From        string                 `json:"from,omitempty"`
-	To          string                 `json:"to,omitempty"`
-	Sealer      string                 `json:"sealer,omitempty"`
-	Boxes       []string               `json:"boxes,omitempty"`
-	RequestedBy string                 `json:"requested_by,omitempty"`
-	RequestedAt int64                  `json:"requested_at,omitempty"`
-	UpdatedAt   int64                  `json:"updated_at,omitempty"`
-	OpenedAt    int64                  `json:"opened_at,omitempty"`
-	Next        string                 `json:"next,omitempty"`
-	Waiting     string                 `json:"waiting,omitempty"`
-	CanAbort    bool                   `json:"can_abort,omitempty"`
-	Failed      bool                   `json:"failed,omitempty"`
-	Left        []offlineLeftView      `json:"left,omitempty"`
-	Reports     []offlineReportView    `json:"reports,omitempty"`
-	Items       []offlineItemView      `json:"items,omitempty"`
-	Last        *provision.MoveOutcome `json:"last,omitempty"`
+	Host        string   `json:"host"`
+	State       string   `json:"state"`
+	ID          string   `json:"id,omitempty"`
+	From        string   `json:"from,omitempty"`
+	To          string   `json:"to,omitempty"`
+	Sealer      string   `json:"sealer,omitempty"`
+	Stager      string   `json:"stager,omitempty"`
+	Boxes       []string `json:"boxes,omitempty"`
+	RequestedBy string   `json:"requested_by,omitempty"`
+	RequestedAt int64    `json:"requested_at,omitempty"`
+	UpdatedAt   int64    `json:"updated_at,omitempty"`
+	OpenedAt    int64    `json:"opened_at,omitempty"`
+	Next        string   `json:"next,omitempty"`
+	Waiting     string   `json:"waiting,omitempty"`
+	CanAbort    bool     `json:"can_abort,omitempty"`
+	// NeverOffline: the move was staged and never started, so its
+	// instance has kept serving throughout (an abort from staging).
+	NeverOffline bool `json:"never_offline,omitempty"`
+	// StagedAt is the record's staged_at in Unix nanoseconds: the latest
+	// stage request. Stage.Request equals it once the stager has answered
+	// that request.
+	StagedAt int64                  `json:"staged_at,omitempty"`
+	Failed   bool                   `json:"failed,omitempty"`
+	Left     []offlineLeftView      `json:"left,omitempty"`
+	Stage    *offlineStageView      `json:"stage,omitempty"`
+	Reports  []offlineReportView    `json:"reports,omitempty"`
+	Items    []offlineItemView      `json:"items,omitempty"`
+	Last     *provision.MoveOutcome `json:"last,omitempty"`
+}
+
+// offlineStageView is the pre-copy's progress, from the latest stager
+// report: when its last round ended, the replica as that round listed it,
+// how much of it the target's staging prefix holds, and what the round
+// copied. Phase failed carries the box's own diagnostic in Error. Stager
+// reports are rewritten each moves pass, not every few seconds, so their
+// age is shown and never judged.
+type offlineStageView struct {
+	Box            string `json:"box"`
+	Phase          string `json:"phase"`
+	At             int64  `json:"at"`
+	ReplicaObjects int    `json:"replica_objects"`
+	ReplicaBytes   int64  `json:"replica_bytes"`
+	StagedObjects  int    `json:"staged_objects"`
+	StagedBytes    int64  `json:"staged_bytes"`
+	RoundObjects   int    `json:"round_objects"`
+	RoundBytes     int64  `json:"round_bytes"`
+	Error          string `json:"error,omitempty"`
+	// Request is the staged_at (Unix nanoseconds) the round answered.
+	Request int64 `json:"request,omitempty"`
+}
+
+// offlineStageOf is the stage view of the newest stager report, nil when no
+// box has staged this move.
+func offlineStageOf(ev offlineEvidence) *offlineStageView {
+	var latest *offlineReport
+	for _, r := range ev.byRole(moves.OfflineRoleStager) {
+		if latest == nil || r.At.After(latest.At) {
+			latest = &r
+		}
+	}
+	if latest == nil {
+		return nil
+	}
+	r := latest.OfflineReport
+	v := &offlineStageView{Box: r.Box, Phase: r.Phase, At: r.At.Unix(),
+		ReplicaObjects: r.ReplicaObjects, ReplicaBytes: r.ReplicaBytes, StagedObjects: r.StagedObjects, StagedBytes: r.StagedBytes,
+		RoundObjects: r.RoundObjects, RoundBytes: r.RoundBytes, Error: r.StageError}
+	if !r.StageRequest.IsZero() {
+		v.Request = r.StageRequest.UnixNano()
+	}
+	return v
 }
 
 // offlineViewOf builds the status view of a record. Evidence it cannot read
@@ -1088,13 +1350,17 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 	now := time.Now()
 	v.State, v.ID = mv.State, mv.ID
 	v.From, v.To = s.offlineName(mv.From), s.offlineName(mv.To)
-	v.Sealer, v.Boxes = mv.Sealer, mv.Boxes
+	v.Sealer, v.Boxes, v.Stager = mv.Sealer, mv.Boxes, mv.Stager
+	v.NeverOffline = !mv.StartedOffline()
+	if mv.StagedAt != nil {
+		v.StagedAt = mv.StagedAt.UnixNano()
+	}
 	v.RequestedBy, v.RequestedAt, v.UpdatedAt = mv.RequestedBy, mv.RequestedAt.Unix(), mv.UpdatedAt.Unix()
 	if mv.OpenedAt != nil {
 		v.OpenedAt = mv.OpenedAt.Unix()
 	}
 	switch mv.State {
-	case provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed, provision.OfflineLanding, provision.OfflineLanded:
+	case provision.OfflineStaging, provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed, provision.OfflineLanding, provision.OfflineLanded:
 		v.CanAbort = true
 	}
 	ev, err := s.readOfflineEvidence(ctx, rec.Host, mv.ID)
@@ -1107,6 +1373,7 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 		v.Reports = append(v.Reports, offlineReportView{OfflineReport: r.OfflineReport, Fresh: offlineFresh(r.OfflineReport, now)})
 	}
 	v.Items = offlineItems(ev, mv)
+	v.Stage = offlineStageOf(ev)
 	for _, r := range ev.byRole(moves.OfflineRoleSource) {
 		for _, p := range r.Retired {
 			if p.Action == moves.RetiredLeft {

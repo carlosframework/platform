@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -15,16 +16,31 @@ import (
 // single-part: the destination's ETag is the body, whatever the source's
 // was. The fakes before #175 kept the source ETag on copy, and hid the bug
 // that made every multipart object look changed on every round.
+//
+// A round runs its copies side by side, so every method holds mu, and the
+// hooks (beforeCopy, onCopy) run without it: a hook may call the fake.
+// workers is the round's concurrency (MirrorConcurrency); zero is the
+// production default.
 type fakeMirror struct {
+	mu      sync.Mutex
 	buckets map[string]map[string]fakeObject
 	ops     []string
 	failOn  string
 	// beforeCopy runs at the top of Copy, before the precondition check:
 	// the window between a round's listing and its copy.
 	beforeCopy func(srcKey string)
-	failPut    bool
-	failGet    bool
-	puts       int
+	// onCopy runs after the precondition check and before the object
+	// lands; ctx is the copy's own. An error it returns is the copy's.
+	onCopy func(ctx context.Context, srcKey string) error
+	// onGet runs at the top of Get, without the lock.
+	onGet   func(key string)
+	failPut bool
+	failGet bool
+	puts    int
+	gets    int
+	workers int
+	// inFlight and peak count the copies running at once.
+	inFlight, peak int
 }
 
 type fakeObject struct {
@@ -33,6 +49,13 @@ type fakeObject struct {
 }
 
 func newFakeMirror() *fakeMirror { return &fakeMirror{buckets: map[string]map[string]fakeObject{}} }
+
+func (f *fakeMirror) MirrorWorkers() int {
+	if f.workers == 0 {
+		return DefaultMirrorWorkers
+	}
+	return f.workers
+}
 
 func (f *fakeMirror) put(bucket, key, etag string) { f.putSized(bucket, key, etag, 0) }
 
@@ -48,13 +71,36 @@ func (f *fakeMirror) putMultipart(bucket, key, body string, size int64) {
 }
 
 func (f *fakeMirror) store(bucket, key string, o fakeObject) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.storeLocked(bucket, key, o)
+}
+
+func (f *fakeMirror) storeLocked(bucket, key string, o fakeObject) {
 	if f.buckets[bucket] == nil {
 		f.buckets[bucket] = map[string]fakeObject{}
 	}
 	f.buckets[bucket][key] = o
 }
 
+// remove deletes one object, as a test's own hand does.
+func (f *fakeMirror) remove(bucket, key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.buckets[bucket], key)
+}
+
+// object is one stored object, as a test reads it.
+func (f *fakeMirror) object(bucket, key string) (fakeObject, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.buckets[bucket][key]
+	return o, ok
+}
+
 func (f *fakeMirror) List(_ context.Context, bucket, prefix string) (map[string]MirrorObject, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := map[string]MirrorObject{}
 	for k, v := range f.buckets[bucket] {
 		if strings.HasPrefix(k, prefix) {
@@ -64,32 +110,64 @@ func (f *fakeMirror) List(_ context.Context, bucket, prefix string) (map[string]
 	return out, nil
 }
 
-func (f *fakeMirror) Copy(_ context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (string, error) {
-	if f.failOn == srcKey {
+func (f *fakeMirror) Copy(ctx context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (string, error) {
+	f.mu.Lock()
+	failOn, before, on := f.failOn, f.beforeCopy, f.onCopy
+	f.inFlight++
+	if f.inFlight > f.peak {
+		f.peak = f.inFlight
+	}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.inFlight--
+		f.mu.Unlock()
+	}()
+	if failOn == srcKey {
 		return "", fmt.Errorf("injected copy failure on %s", srcKey)
 	}
-	if f.beforeCopy != nil {
-		f.beforeCopy(srcKey)
+	if before != nil {
+		before(srcKey)
 	}
+	f.mu.Lock()
 	o, ok := f.buckets[srcBucket][srcKey]
+	f.mu.Unlock()
 	if !ok {
 		return "", fmt.Errorf("no such key %s", srcKey)
 	}
 	if srcETag != "" && o.ETag != srcETag {
 		return "", ErrCopySourceChanged
 	}
+	if on != nil {
+		if err := on(ctx, srcKey); err != nil {
+			return "", err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.ops = append(f.ops, "copy "+srcKey+" -> "+dstBucket+"/"+dstKey)
-	f.store(dstBucket, dstKey, fakeObject{MirrorObject{ETag: o.body, Size: o.Size}, o.body})
+	f.storeLocked(dstBucket, dstKey, fakeObject{MirrorObject{ETag: o.body, Size: o.Size}, o.body})
 	return o.body, nil
 }
 
 func (f *fakeMirror) Delete(_ context.Context, bucket, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.ops = append(f.ops, "delete "+bucket+"/"+key)
 	delete(f.buckets[bucket], key)
 	return nil
 }
 
 func (f *fakeMirror) Get(_ context.Context, bucket, key string) ([]byte, error) {
+	f.mu.Lock()
+	on := f.onGet
+	f.mu.Unlock()
+	if on != nil {
+		on(key)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gets++
 	if f.failGet {
 		return nil, fmt.Errorf("injected get failure on %s", key)
 	}
@@ -101,12 +179,14 @@ func (f *fakeMirror) Get(_ context.Context, bucket, key string) ([]byte, error) 
 }
 
 func (f *fakeMirror) Put(_ context.Context, bucket, key string, body []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.failPut {
 		return fmt.Errorf("injected put failure on %s", key)
 	}
 	f.puts++
 	f.ops = append(f.ops, "put "+bucket+"/"+key)
-	f.store(bucket, key, fakeObject{MirrorObject{ETag: fmt.Sprint("put-", f.puts), Size: int64(len(body))}, string(body)})
+	f.storeLocked(bucket, key, fakeObject{MirrorObject{ETag: fmt.Sprint("put-", f.puts), Size: int64(len(body))}, string(body)})
 	return nil
 }
 
@@ -390,10 +470,10 @@ func TestMirrorPrefixSourceChangedMidRoundIsDeferred(t *testing.T) {
 	f := newFakeMirror()
 	f.putMultipart("src", "instances/h/ltx/1/a.ltx", "v1", 100<<20)
 	f.putSized("src", "instances/h/ltx/0/b.ltx", "b", 10)
+	var once sync.Once
 	f.beforeCopy = func(k string) {
 		if k == "instances/h/ltx/1/a.ltx" {
-			f.putMultipart("src", k, "v2", 120<<20)
-			f.beforeCopy = nil
+			once.Do(func() { f.putMultipart("src", k, "v2", 120<<20) })
 		}
 	}
 	r := mirrorRound(t, f, testReceipts)
@@ -495,16 +575,22 @@ func (f *fakeVersionedMirror) CopyVersioned(ctx context.Context, sb, sk, se, db,
 	if err != nil {
 		return "", "", err
 	}
-	f.n++
-	return etag, fmt.Sprintf("v%d", f.n), nil
+	return etag, f.next(), nil
 }
 
 func (f *fakeVersionedMirror) PutVersioned(ctx context.Context, b, k string, body []byte) (string, error) {
 	if err := f.fakeMirror.Put(ctx, b, k, body); err != nil {
 		return "", err
 	}
+	return f.next(), nil
+}
+
+// next is the next version id; copies run side by side, so under mu.
+func (f *fakeVersionedMirror) next() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.n++
-	return fmt.Sprintf("v%d", f.n), nil
+	return fmt.Sprintf("v%d", f.n)
 }
 
 func TestMirrorPrefixRecordsDestinationVersions(t *testing.T) {
