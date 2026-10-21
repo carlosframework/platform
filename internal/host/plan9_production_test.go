@@ -141,7 +141,7 @@ func TestPlan9ParticipationFailedOpenCanDischargeAfterPositiveCleanup(t *testing
 	if err := os.Mkdir(filepath.Join(f.guard.DataDir, ".hostexec"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"})
+	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Binding: "1", Region: "ie"})
 	ready := make(chan struct{})
 	close(ready)
 	slot := &claimParticipation{Ready: ready, Err: execlease.ErrLost, CleanupSucceeded: true, Captured: o,
@@ -196,7 +196,7 @@ func TestPlan9RootAndAdoptLeaveStaleParticipationForAgent(t *testing.T) {
 			if err = os.WriteFile(path, raw, 0600); err != nil {
 				t.Fatal(err)
 			}
-			actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"}
+			actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Binding: "1", Region: "ie"}
 			// No cleanup dependencies: a root observer must refuse before touching
 			// the journal, root socket or lifetime locks.
 			p := productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: mode, DataDir: f.guard.DataDir}, assembly: &ClaimAssembly{}, lifetime: t.Context(), slots: map[string]*claimParticipation{}}
@@ -236,7 +236,7 @@ func TestPlan9ParticipationDoesNotSkipPreviousAgentState(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(directory, o.Host+".json"), body, 0600); err != nil {
 			t.Fatal(err)
 		}
-		actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"}
+		actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Binding: "1", Region: "ie"}
 		p := productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: handoverRecoveryIdentity(t, actor), Store: f.claims, assembly: &ClaimAssembly{}, lifetime: t.Context(), slots: map[string]*claimParticipation{}}
 		// Missing cleanup proof must surface. Success would mean the scan silently
 		// skipped a surviving prior controller just because no slot exists in RAM.
@@ -260,7 +260,7 @@ func (s *plan9DeadlineStore) Get(ctx context.Context, key string) ([]byte, strin
 func TestPlan9ParticipationBoundsEachClaimReadIndependently(t *testing.T) {
 	t.Parallel()
 	f := newRecoveryFixture(t)
-	actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"}
+	actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Binding: "1", Region: "ie"}
 	store := &plan9DeadlineStore{Store: f.claims}
 	p := productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: f.guard.DataDir}, Identity: handoverRecoveryIdentity(t, actor), Store: store, slots: map[string]*claimParticipation{}}
 	before := time.Now()

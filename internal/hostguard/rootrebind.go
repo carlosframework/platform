@@ -71,7 +71,7 @@ func (g Guard) RebindRootInventory(ctx context.Context, prior Captured, revision
 		r.retire()
 		r.Incarnation, r.ActiveStamp, r.installation = next.Incarnation, next.Stamp, next
 		r.pendingInventory, r.pendingInstallation = nil, nil
-		r.quarantined = false
+		r.quarantined, r.settled = false, false
 		r.rebindCommit = append([]byte(nil), intent...)
 		return d.write(r)
 	})

@@ -40,7 +40,7 @@ func (b *participationBox) probeStopped() (hostclaim.Observed, hostguard.FenceTa
 	}
 	h := probing.Claim.Holder
 	target := hostguard.FenceTarget{FenceID: "fence-1", Region: "ie", Host: participationHost, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: 12, Op: "rel-1", Phase: hostclaim.PhaseRelocatingProbing,
-		ObligationID: hostguard.WriterStopObligation(12), Box: "dst", Enrollment: b.actor.Enrollment, BootID: "boot", ControllerID: "ctl", ClaimETag: probing.ETag, DirectoryRevision: "4"}
+		ObligationID: hostguard.WriterStopObligation(12), Box: "dst", Enrollment: b.actor.Enrollment, BootID: "boot", ControllerID: "ctl", ClaimETag: probing.ETag, DirectoryRevision: "4", RosterRevision: 4}
 	// The probe's launch is in the box's launch journal, as the wake
 	// journals it: main's ordinary cleanup would stop that session again.
 	if err := b.launches.Prelaunch(ctx, hostbox.LaunchInventory{ControllerPID: 4101, ProcessStart: "start-1", Target: target,
@@ -53,7 +53,7 @@ func (b *participationBox) probeStopped() (hostclaim.Observed, hostguard.FenceTa
 	at := time.Date(2026, 10, 7, 3, 1, 0, 0, time.UTC)
 	receipt := mustMarshalStopReceipt(StopReceipt{V: 1, ID: "r1", Kind: StopReceiptStopped, Region: "ie", ClaimETag: probing.ETag, ObligationID: target.ObligationID, FenceID: "fence-1", Host: participationHost,
 		Incarnation: h.Incarnation, InstallationStamp: h.Stamp, WriterSession: 12, OperationID: "rel-1", Phase: hostclaim.PhaseRelocatingProbing, Box: "dst", Enrollment: b.actor.Enrollment,
-		BootID: "boot", ControllerID: "ctl", DirectoryRevision: "4", EvidenceAt: at})
+		BootID: "boot", ControllerID: "ctl", DirectoryRevision: testReceiptNumeral(target), Binding: "4", EvidenceAt: at})
 	if err := b.guard.CompleteFence(ctx, target, receipt, at, func(context.Context, hostguard.FenceTarget, []byte, time.Time) error { return nil }); err != nil {
 		b.t.Fatal(err)
 	}

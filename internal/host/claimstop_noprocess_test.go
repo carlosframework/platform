@@ -178,7 +178,7 @@ func TestStopCapturedSessionZeroAsksRootForTheWitness(t *testing.T) {
 	var drain StopDrainer
 	a := ClaimAssembly{Claims: f.claims, Wake: &ClaimWakeAssembly{}}
 	a.stopLocal = func(context.Context) (claimStopLocal, error) {
-		return claimStopLocal{Actor: hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Region: "ie", Revision: 7}, BootID: "boot-1", ControllerID: "controller-1", PID: 42, ProcessStart: "start-42"}, nil
+		return claimStopLocal{Actor: hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Region: "ie", Revision: 7, Binding: "7"}, BootID: "boot-1", ControllerID: "controller-1", PID: 42, ProcessStart: "start-42"}, nil
 	}
 	a.collectStop = func(_ context.Context, r StopRequest, d StopDrainer) (StopResult, error) {
 		got, drain = r, d

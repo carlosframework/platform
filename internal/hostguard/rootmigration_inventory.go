@@ -8,6 +8,8 @@ import (
 
 // MigrationInstallations is a refusal-only census, including incomplete
 // inventory. It makes no repair writes before the active-move preflight.
+// A settled installation (SettleObsoleteRootInventory) is listed, marked
+// Settled; any other quarantined or pending one refuses the census.
 func (a *RootAuthority) MigrationInstallations(ctx context.Context) ([]FenceView, error) {
 	names, err := a.store.Names()
 	if err != nil {
@@ -30,7 +32,7 @@ func (a *RootAuthority) MigrationInstallations(ctx context.Context) ([]FenceView
 		if err != nil {
 			return nil, err
 		}
-		view, err := a.viewLocked(host, Captured{Incarnation: r.Incarnation, Stamp: r.installation.Stamp})
+		view, err := a.readView(host, Captured{Incarnation: r.Incarnation, Stamp: r.installation.Stamp}, true)
 		if err != nil {
 			return nil, err
 		}

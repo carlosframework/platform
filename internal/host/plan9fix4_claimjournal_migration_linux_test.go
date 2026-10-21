@@ -46,7 +46,7 @@ func fix4JournalFixture(t *testing.T) (release.Store, ClaimRuntimeResources, fix
 	root := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
 	evidence := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
 	store := release.NewDirStore(t.TempDir())
-	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Revision: 1, Region: "ie", ControlBucket: "deployment"})
+	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Revision: 1, Binding: "1", Region: "ie", ControlBucket: "deployment"})
 	actor, err := identity.Verify(t.Context())
 	if err != nil {
 		t.Fatal(err)

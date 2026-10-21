@@ -213,7 +213,7 @@ func (h *ClaimLaunchRoot) startRecorded(ctx context.Context, peer StopPeer, q ho
 	if err != nil {
 		return hostbox.RoleLaunchGrant{}, err
 	}
-	if actor.Quarantined || actor.Box != t.Box || actor.Enrollment != t.Enrollment || actor.Region != t.Region || strconv.FormatUint(actor.Revision, 10) != t.DirectoryRevision {
+	if actor.Quarantined || actor.Box != t.Box || actor.Enrollment != t.Enrollment || actor.Region != t.Region || actor.Binding == "" || actor.Binding != t.DirectoryRevision {
 		return hostbox.RoleLaunchGrant{}, hostbox.ErrChanged
 	}
 	if err = h.Kernel.Verify(q.Executable, r.Executable); err != nil {

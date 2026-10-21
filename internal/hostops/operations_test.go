@@ -58,6 +58,8 @@ type faultStore struct {
 	failGet      string
 	afterList    func(string, []string) error
 	beforePut    func(string) error
+	afterGet     func(string)
+	afterPut     func(string)
 	beforeDelete func(string, string) error
 	bareDeletes  int
 }
@@ -74,7 +76,11 @@ func (s *faultStore) Get(ctx context.Context, key string) ([]byte, string, error
 	if key == s.failGet {
 		return nil, "", errors.New("read failed")
 	}
-	return s.Store.Get(ctx, key)
+	b, tag, err := s.Store.Get(ctx, key)
+	if err == nil && s.afterGet != nil {
+		s.afterGet(key)
+	}
+	return b, tag, err
 }
 func (s *faultStore) Put(ctx context.Context, key string, b []byte, e string) (string, error) {
 	if s.beforePut != nil {
@@ -82,7 +88,11 @@ func (s *faultStore) Put(ctx context.Context, key string, b []byte, e string) (s
 			return "", err
 		}
 	}
-	return s.Store.Put(ctx, key, b, e)
+	tag, err := s.Store.Put(ctx, key, b, e)
+	if err == nil && s.afterPut != nil {
+		s.afterPut(key)
+	}
+	return tag, err
 }
 func (s *faultStore) Delete(context.Context, string) error {
 	s.bareDeletes++

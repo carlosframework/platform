@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/carlosframework/platform/internal/rootstate"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -23,6 +24,11 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// ClaimRootHTTP is instance-control's root claim handler. startupBinding is
+// this box's binding in root's startup roster read (the cleanup identity's):
+// a pending inventory or rebind intent stamped with another binding is
+// obsolete and is settled, never replayed (roster binding N3). Empty skips
+// that check.
 type ClaimRootHTTP struct {
 	servingParks      *servingParkRuntime
 	inventoryIdentity func(*os.File) (rootstate.FileIdentity, error)
@@ -37,6 +43,7 @@ type ClaimRootHTTP struct {
 	Stop              ClaimStopHTTP
 	Reconcile         hostbox.ReconcileAdapter
 	Roots             map[string]string
+	startupBinding    string
 }
 
 func (h ClaimRootHTTP) Start(ctx context.Context) {
@@ -53,7 +60,17 @@ func (h ClaimRootHTTP) RecoverPending(ctx context.Context) (recoveryErr error) {
 	}
 	recoveryErr = errors.Join(recoveryErr, h.Stop.RecoverPending(ctx))
 	recoveryErr = errors.Join(recoveryErr, h.servingHandover().Recover(ctx))
-	cold := hostbox.ColdHandover{OperationsOnly: true, Guard: h.Stop.Coordinator.Guard, Claims: h.Stop.Coordinator.Evidence, Registry: h.Reconcile.Registry, Inventory: h.Reconcile.Inventory, Launches: h.Launches, Roots: h.Roots, JournalDir: filepath.Join(h.Reconcile.Retirement.JournalDir, "cold"), VerifyReceipt: verifyRetirementReceipt}
+	// Startup resumes a journaled cold handover only through the fresh
+	// successor admission (B1). One whose successor was stamped under a
+	// binding other than the startup binding is settled instead (B3).
+	cold := h.coldHandover()
+	cold.Obsolete = func(next hostbox.ColdSuccessor) bool {
+		if !h.obsoleteIntent(next.DirectoryRevision) {
+			return false
+		}
+		log.Printf("instance-control: %s: obsolete cold handover: stamped %s current %s", next.Host, next.DirectoryRevision, h.startupBinding)
+		return true
+	}
 	recoveryErr = errors.Join(recoveryErr, cold.Recover(ctx))
 	journals, err := hostbox.SavedRetirementJournals(h.Reconcile.Retirement.JournalDir)
 	recoveryErr = errors.Join(recoveryErr, err)
@@ -177,7 +194,10 @@ func verifyRetirementReceipt(_ context.Context, receipt hostguard.FenceReceipt) 
 		return ErrClaimStopReceipt
 	}
 	t := receipt.Target
-	if s.Kind != "stopped" || s.Region != t.Region || s.ClaimETag != t.ClaimETag || s.ClaimGen != t.ClaimGen || s.ObligationID != t.ObligationID || s.FenceID != t.FenceID || s.Host != t.Host || s.Incarnation != t.Incarnation || s.InstallationStamp != t.Stamp || s.WriterSession != t.Session || s.OperationID != t.Op || s.Phase != t.Phase || s.Box != t.Box || s.Enrollment != t.Enrollment || s.BootID != t.BootID || s.ControllerID != t.ControllerID || s.DirectoryRevision != t.DirectoryRevision || !s.EvidenceAt.Equal(receipt.EvidenceAt) {
+	if s.Kind != "stopped" || s.Region != t.Region || s.ClaimETag != t.ClaimETag || s.ClaimGen != t.ClaimGen || s.ObligationID != t.ObligationID || s.FenceID != t.FenceID || s.Host != t.Host || s.Incarnation != t.Incarnation || s.InstallationStamp != t.Stamp || s.WriterSession != t.Session || s.OperationID != t.Op || s.Phase != t.Phase || s.Box != t.Box || s.Enrollment != t.Enrollment || s.BootID != t.BootID || s.ControllerID != t.ControllerID || s.Binding != t.DirectoryRevision || !s.EvidenceAt.Equal(receipt.EvidenceAt) {
+		return ErrClaimStopReceipt
+	}
+	if numeral, err := stopReceiptNumeral(t); err != nil || s.DirectoryRevision != numeral {
 		return ErrClaimStopReceipt
 	}
 	return nil

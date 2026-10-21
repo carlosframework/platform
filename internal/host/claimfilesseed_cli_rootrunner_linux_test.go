@@ -302,9 +302,10 @@ func TestFilesSeedCLIStopFixture(t *testing.T) {
 	c.Kernel = f.f.kernel
 	f.p.root.Stop.Coordinator = c
 	c.RetainNoProcess = f.p.retainLegacyNoProcess
+	c.VerifiedRosterRevision = fixedRosterRevision(f.actor.Revision)
 	o := f.f.read()
 	h := o.Claim.Holder
-	req := StopRequest{Region: f.actor.Region, Host: o.Host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: f.actor.Box, Enrollment: f.actor.Enrollment, BootID: f.f.peer.BootID, ControllerID: f.f.peer.ControllerID, ExpectedClaimETag: o.ETag, ExpectedDirectoryRevision: strconv.FormatUint(f.actor.Revision, 10)}
+	req := StopRequest{Region: f.actor.Region, Host: o.Host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: f.actor.Box, Enrollment: f.actor.Enrollment, BootID: f.f.peer.BootID, ControllerID: f.f.peer.ControllerID, ExpectedClaimETag: o.ETag, ExpectedDirectoryRevision: f.actor.Binding, RosterRevision: f.actor.Revision}
 	if _, err := c.FenceAndStop(t.Context(), req); err != nil {
 		t.Fatal("CLI fixture no-process", err)
 	}

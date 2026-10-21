@@ -35,7 +35,10 @@ func verifyClaimCleanupEnrollment(ctx context.Context, identity hostbox.Identity
 	if !ok || roster.Roster.RequestLimitNS != int64(hostbox.RequestLimit) {
 		return nil, ErrClaimStopIdentity
 	}
-	actor := hostbox.Actor{FleetHomeRegion: roster.Roster.HomeRegion, ControlBucket: directory.Bucket, Box: row.BoxID, Enrollment: row.Enrollment, Revision: roster.Roster.Revision, Region: row.Region, Bucket: identity.Bucket, Namespace: row.Namespace, Cloud: hostbox.CloudIdentity{Provider: row.Cloud.Provider, Account: row.Cloud.Account, Region: row.Cloud.Region, InstanceID: row.Cloud.InstanceID}}
+	// Binding is the row's binding in this startup read. It stamps only what the
+	// cleanup identity itself constructs; fresh authority is never this actor.
+	binding, _ := hostactors.BoxBinding(roster.Roster, identity.Box)
+	actor := hostbox.Actor{FleetHomeRegion: roster.Roster.HomeRegion, ControlBucket: directory.Bucket, Box: row.BoxID, Enrollment: row.Enrollment, Revision: roster.Roster.Revision, Binding: binding, Region: row.Region, Bucket: identity.Bucket, Namespace: row.Namespace, Cloud: hostbox.CloudIdentity{Provider: row.Cloud.Provider, Account: row.Cloud.Account, Region: row.Cloud.Region, InstanceID: row.Cloud.InstanceID}}
 	identity.Roster = cleanupCloudRoster{actor}
 	if _, err := identity.Verify(ctx); err != nil {
 		return nil, err
@@ -59,6 +62,27 @@ func (p *claimCleanupEnrollment) configureSigner(ctx context.Context, c *ClaimSt
 	c.EvidenceSigner = append(ed25519.PrivateKey(nil), private...)
 	c.RequestLimit = hostbox.RequestLimit
 	return nil
+}
+
+// rosterRevision is root's own verified roster read at the moment of the
+// call (directory.Read checks the deployment's signature): the write
+// counter of a roster that still names this box under its enrollment. It
+// holds while the box is quarantined, so historical cleanup keeps working;
+// only the bound it gives a stop request's numeral matters (fix round 1,
+// finding 3). It is never the startup read.
+func (p *claimCleanupEnrollment) rosterRevision(ctx context.Context) (uint64, error) {
+	if p == nil {
+		return 0, ErrClaimStopUnavailable
+	}
+	roster, err := p.directory.Read(ctx)
+	if err != nil {
+		return 0, err
+	}
+	row, ok := roster.Roster.Boxes[p.actor.Box]
+	if !ok || row.Enrollment != p.actor.Enrollment || roster.Roster.Revision == 0 {
+		return 0, ErrClaimStopIdentity
+	}
+	return roster.Roster.Revision, nil
 }
 
 func (o ClaimOwnerBindings) actorForConstruction(ctx context.Context, mode string) (hostbox.Actor, error) {

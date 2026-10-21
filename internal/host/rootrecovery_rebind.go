@@ -65,14 +65,18 @@ func (h ClaimRootHTTP) rebindRecoveryInventory(ctx context.Context, q recoveryRe
 		return err
 	}
 	n := q.Next
-	if n.Box != actor.Box || n.Enrollment != actor.Enrollment || n.DirectoryRevision != strconv.FormatUint(actor.Revision, 10) || n.Incarnation != q.Prior.Incarnation || n.Stamp <= q.Prior.Stamp || n.Session != n.Stamp || n.Generation == "" || n.ETag == "" {
+	if n.Box != actor.Box || n.Enrollment != actor.Enrollment || actor.Binding == "" || n.DirectoryRevision != actor.Binding || n.Incarnation != q.Prior.Incarnation || n.Stamp <= q.Prior.Stamp || n.Session != n.Stamp || n.Generation == "" || n.ETag == "" {
 		return hostbox.ErrChanged
 	}
 	source, revision, err := h.Reconcile.Inventory.Snapshot(ctx, n.Host, q.Prior)
 	if err != nil {
 		return err
 	}
-	if revision != q.Revision || !source.Complete || source.Host != n.Host || source.Incarnation != q.Prior.Incarnation || source.InstallationStamp != q.Prior.Stamp || source.Box != actor.Box || source.Enrollment != actor.Enrollment || len(source.Entries) == 0 {
+	// The predecessor is reused only under today's binding (roster binding
+	// R3): an installation stamped under another binding (before a
+	// quarantine, or a numeral) is refused before any reuse, so the rebound
+	// inventory copies a verified value.
+	if revision != q.Revision || !source.Complete || source.Host != n.Host || source.Incarnation != q.Prior.Incarnation || source.InstallationStamp != q.Prior.Stamp || source.Box != actor.Box || source.Enrollment != actor.Enrollment || source.DirectoryRevision != actor.Binding || len(source.Entries) == 0 {
 		return hostbox.ErrTypedInventory
 	}
 	observed, err := hostclaim.Read(ctx, h.Stop.Coordinator.Evidence, n.Host)

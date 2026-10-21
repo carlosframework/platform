@@ -28,6 +28,11 @@ type claimParticipation struct {
 	Config           execlease.Config
 	Captured         hostclaim.Observed
 	CleanupSucceeded bool
+	// AckController is the controller ID this slot's controller recorded in
+	// its first execution acknowledgement. Only that acknowledgement is ever
+	// refreshed: a restarted agent opens a new slot and leaves an older
+	// controller's acknowledgement alone. Guarded by productionClaimLocal.mu.
+	AckController string
 }
 type claimExecutionController interface {
 	Ready(context.Context) (execlease.State, error)
@@ -58,6 +63,9 @@ type productionClaimLocal struct {
 	// tests cover it). Empty is production: /run/carlos's locks and the
 	// floor under OptDir.
 	lockRoot string
+	// now is a test seam for the acknowledgement refresh's wall clock; nil
+	// is time.Now.
+	now func() time.Time
 }
 
 // lockDir is the named lock directory under lockRoot, or "" (the

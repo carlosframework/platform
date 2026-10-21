@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"reflect"
-	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -41,7 +40,7 @@ func (p *servingParkRoot) retainLegacyNoProcess(ctx context.Context, o hostclaim
 				return err
 			}
 			t := result.Target
-			if !actor.Eligible || actor.Quarantined || actor.Box != t.Box || actor.Region != t.Region || actor.Enrollment != t.Enrollment || actor.Revision == 0 || strconv.FormatUint(actor.Revision, 10) != t.DirectoryRevision {
+			if !actor.Eligible || actor.Quarantined || actor.Box != t.Box || actor.Region != t.Region || actor.Enrollment != t.Enrollment || actor.Revision == 0 || !servingPriorBinding(t.DirectoryRevision, actor) {
 				return hostbox.ErrChanged
 			}
 			fresh, err := p.root.Stop.Coordinator.Guard.Claims.Read(ctx, o.Host)
@@ -99,7 +98,7 @@ func (p *servingParkRoot) validateLegacyRootEvidence(ctx context.Context, o host
 			return hostbox.ErrChanged
 		}
 		t, h := saved.Result.Target, saved.Observed.Claim.Holder
-		if t.Enrollment != actor.Enrollment || !servingPriorRevision(t.DirectoryRevision, actor.Revision) || h.Account != o.Claim.Holder.Account || h.App != o.Claim.Holder.App || h.Key != o.Claim.Holder.Key || !h.CreatedAt.Equal(o.Claim.Holder.CreatedAt) {
+		if t.Enrollment != actor.Enrollment || !servingPriorBinding(t.DirectoryRevision, actor) || h.Account != o.Claim.Holder.Account || h.App != o.Claim.Holder.App || h.Key != o.Claim.Holder.Key || !h.CreatedAt.Equal(o.Claim.Holder.CreatedAt) {
 			return hostbox.ErrChanged
 		}
 		for _, r := range o.Claim.Holder.Admissions {

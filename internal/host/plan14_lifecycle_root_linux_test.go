@@ -114,7 +114,7 @@ type lifecycleOwners struct{ t *testing.T }
 
 func (p lifecycleOwners) OpenClaimOwners(ctx context.Context, store release.Store, r ClaimRuntimeResources) (ClaimOwnerBindings, error) {
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
-	identity := handoverRecoveryIdentity(p.t, hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Revision: 1, Region: "ie", FleetHomeRegion: "ie", ControlBucket: "deployment"})
+	identity := handoverRecoveryIdentity(p.t, hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Revision: 1, Binding: "1", Region: "ie", FleetHomeRegion: "ie", ControlBucket: "deployment"})
 	identity.HomeRegion = "ie"
 	actor, err := identity.Verify(ctx)
 	if err != nil {
@@ -230,7 +230,7 @@ func lifecycleRun(t *testing.T) {
 	lifecycleEnvironment(t, server.URL)
 	store := release.NewDirStore(lifecycleHome + "/deployment")
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
-	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Revision: 1, Region: "ie", FleetHomeRegion: "ie", ControlBucket: "deployment"})
+	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Revision: 1, Binding: "1", Region: "ie", FleetHomeRegion: "ie", ControlBucket: "deployment"})
 	identity.HomeRegion = "ie"
 	actor, err := identity.Verify(t.Context())
 	lifecycleCheck(t, "identity", err)
@@ -968,6 +968,13 @@ func TestPlan14LifecycleControlProcessPayload(t *testing.T) {
 	wrapped, err := WithProductionClaimLaunch(ctx, root)
 	lifecycleCheck(t, "launch constructor", err)
 	rootHTTP := wrapped.(ClaimRootWithLaunch)
+	// lifecycleOwners opens no cleanup enrollment, so production wiring
+	// leaves the stop numeral bound unset (every stop refuses); the fixture
+	// bounds by its identity's roster revision instead.
+	rootHTTP.Root.Stop.Coordinator.VerifiedRosterRevision = func(ctx context.Context) (uint64, error) {
+		actor, err := assembly.Identity.Verify(ctx)
+		return actor.Revision, err
+	}
 	rootHTTP.Root.Stop.Coordinator.Kernel = &lifecycleStopTrace{claimUnitStopKernel: rootHTTP.Root.Stop.Coordinator.Kernel.(claimUnitStopKernel), t: t}
 	rootHTTP.Launch.Kernel = lifecycleKernelTrace{rootHTTP.Launch.Kernel, t}
 	rootHTTP.Launch.Units = lifecycleUnitsTrace{rootHTTP.Launch.Units, t}

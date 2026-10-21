@@ -207,7 +207,7 @@ func TestRelocatePassFinishesACompletionFromItsRecord(t *testing.T) {
 // to the world's assembly: DischargeCompleted is the production discharge
 // (carry 6), its identity a verifying one for dst.
 func (w *finishWorld) productionLocal() *productionClaimLocal {
-	identity := handoverRecoveryIdentity(w.t, hostbox.Actor{Box: "dst", Enrollment: "enr", Region: "ie", Revision: 1})
+	identity := handoverRecoveryIdentity(w.t, hostbox.Actor{Box: "dst", Enrollment: "enr", Region: "ie", Revision: 1, Binding: "1"})
 	return &productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: w.dataDir}, Identity: identity, Store: w.store,
 		slots: map[string]*claimParticipation{}, assembly: w.assembly, lifetime: w.t.Context()}
 }

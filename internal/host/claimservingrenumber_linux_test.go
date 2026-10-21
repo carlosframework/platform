@@ -84,7 +84,7 @@ func TestServingParkRebootDeviceRenumber(t *testing.T) {
 			var active *servingParkRebootAuthority
 			if !r.Complete {
 				a := r.activeAuthorization()
-				active = &servingParkRebootAuthority{ClaimETag: "fixture", Actor: hostbox.Actor{Box: a.Successor.Box, Region: a.Successor.Region, Enrollment: "fixture", Revision: 1, Eligible: true}, Directory: got.Source, Tags: a.TagsFrom}
+				active = &servingParkRebootAuthority{ClaimETag: "fixture", Actor: hostbox.Actor{Box: a.Successor.Box, Region: a.Successor.Region, Enrollment: "fixture", Revision: 1, Binding: "1", Eligible: true}, Directory: got.Source, Tags: a.TagsFrom}
 			}
 			if err := f.ledger.prepareRebootLocked(t.Context(), r, active); err != nil {
 				t.Fatal("prepare", err)

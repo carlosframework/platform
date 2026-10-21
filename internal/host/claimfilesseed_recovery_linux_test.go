@@ -12,7 +12,7 @@ import (
 )
 
 func TestServingParkIncompleteRecoveryRechecksEnrollment(t *testing.T) {
-	for _, change := range []string{"enrollment", "revision"} {
+	for _, change := range []string{"enrollment", "binding"} {
 		t.Run(change, func(t *testing.T) {
 			f := newServingRootFixture(t, true)
 			a, err := f.park()
@@ -28,7 +28,7 @@ func TestServingParkIncompleteRecoveryRechecksEnrollment(t *testing.T) {
 			if change == "enrollment" {
 				f.actor.Enrollment = "new-enrollment"
 			} else {
-				f.actor.Revision++
+				f.actor.Binding = "8"
 			}
 			// Reconstruct the authority object, retaining only durable journals.
 			root := &servingParkRoot{root: f.p.root, ledger: &servingParkLedger{state: f.p.ledger.state, fs: f.p.ledger.fs, journal: f.f.journal, now: f.p.ledger.now}}

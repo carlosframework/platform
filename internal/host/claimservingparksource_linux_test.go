@@ -22,7 +22,7 @@ func TestServingParkSourceUsesRootInventory(t *testing.T) {
 			f, _, _, inputs := servingRetirementFixture(t)
 			o := servingAdmit(t, f, &inputs, "G")
 			h := o.Claim.Holder
-			actor := hostbox.Actor{Box: "box-1", Region: "ie", Enrollment: "enrollment", Revision: 7}
+			actor := hostbox.Actor{Box: "box-1", Region: "ie", Enrollment: "enrollment", Revision: 7, Binding: "7"}
 			root := hostguard.RootInstallation{Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Migration: 1, InventoryRevision: 3, Account: h.Account, App: h.App, Record: h.Key, Box: actor.Box, Enrollment: actor.Enrollment}
 			d, err := os.Open(filepath.Dir(inputs.DBPath))
 			if err != nil {

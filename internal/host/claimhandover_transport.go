@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -52,7 +51,7 @@ func (h ClaimRootHTTP) serveColdHandover(w http.ResponseWriter, r *http.Request,
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	handover := hostbox.ColdHandover{OperationsOnly: true, Guard: h.Stop.Coordinator.Guard, Claims: h.Stop.Coordinator.Evidence, Registry: h.Reconcile.Registry, Inventory: h.Reconcile.Inventory, Launches: h.Launches, Roots: h.Roots, JournalDir: filepath.Join(h.Reconcile.Retirement.JournalDir, "cold"), VerifyReceipt: verifyRetirementReceipt}
+	handover := h.coldHandover()
 	var err error
 	if request.Next.Op == "" && request.Next.Phase == "" {
 		serving := h.servingHandover()
@@ -76,6 +75,39 @@ func (h ClaimRootHTTP) serveColdHandover(w http.ResponseWriter, r *http.Request,
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// coldHandover is root's operation cold handover. Its successor admission
+// (roster binding N5, B1) runs before Run takes any step, for a new
+// handover and for a replay alike: the prior keeps its historical authority
+// (its exact receipt, record-to-record checks), the successor must be
+// stamped with the binding the roster gives this box now.
+func (h ClaimRootHTTP) coldHandover() hostbox.ColdHandover {
+	return hostbox.ColdHandover{OperationsOnly: true, Guard: h.Stop.Coordinator.Guard, Claims: h.Stop.Coordinator.Evidence, Registry: h.Reconcile.Registry, Inventory: h.Reconcile.Inventory, Launches: h.Launches, Roots: h.Roots, JournalDir: filepath.Join(h.Reconcile.Retirement.JournalDir, "cold"), VerifyReceipt: verifyRetirementReceipt, Admit: h.admitColdSuccessor}
+}
+
+// admitColdSuccessor is the fresh successor check (roster binding N5): new
+// work must be allowed (a quarantined box is refused) and the successor must
+// name this box, its enrollment and its binding as the fresh identity reads
+// them. It is checked before any successor state exists.
+func (h ClaimRootHTTP) admitColdSuccessor(ctx context.Context, next hostbox.ColdSuccessor) error {
+	if h.InventoryActor == nil {
+		return hostbox.ErrUnsupported
+	}
+	if h.RequireNewWork != nil {
+		if err := h.RequireNewWork(ctx); err != nil {
+			return err
+		}
+	}
+	actor, err := h.InventoryActor(ctx)
+	if err != nil {
+		return err
+	}
+	if actor.Binding == "" || next.Box != actor.Box || next.Enrollment != actor.Enrollment || next.DirectoryRevision != actor.Binding {
+		return hostbox.ErrChanged
+	}
+	return nil
+}
+
 func coldAdmissionHook(guard hostguard.Guard, identity hostbox.IdentityProvider, socket string) func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
 	return coldHandoverWith(identity, socket, func(ctx context.Context, prior hostclaim.Observed) (hostguard.FenceReceipt, error) {
 		old := prior.Claim.Holder
@@ -107,7 +139,7 @@ func coldHandoverWith(identity hostbox.IdentityProvider, socket string, find fun
 		if err != nil {
 			return err
 		}
-		request := coldHandoverRequest{Prior: receipt.Target, Next: hostbox.ColdSuccessor{Host: admitted.Host, Incarnation: next.Incarnation, Stamp: next.Stamp, Session: next.Session, Generation: next.Generation, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: fmt.Sprint(actor.Revision), ETag: admitted.ETag, Op: admitted.Claim.Op.ID, Phase: admitted.Claim.Op.Phase}}
+		request := coldHandoverRequest{Prior: receipt.Target, Next: hostbox.ColdSuccessor{Host: admitted.Host, Incarnation: next.Incarnation, Stamp: next.Stamp, Session: next.Session, Generation: next.Generation, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: actor.Binding, ETag: admitted.ETag, Op: admitted.Claim.Op.ID, Phase: admitted.Claim.Op.Phase}}
 		body, err := json.Marshal(request)
 		if err != nil {
 			return err

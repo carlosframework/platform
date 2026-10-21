@@ -163,11 +163,11 @@ func newLaunchFixtureHost(t *testing.T, op hostclaim.Op, host string) *launchFix
 	previousAgentRoot := claimContainmentAgentRoot
 	claimContainmentAgentRoot = func(context.Context) (string, error) { return "/sys/fs/cgroup/system.slice/carlos-edge.service", nil }
 	t.Cleanup(func() { claimContainmentAgentRoot = previousAgentRoot })
-	target := hostguard.FenceTarget{Region: "eu", Host: host, Incarnation: "inc-1", Stamp: 11, Session: 13, Op: op.ID, Phase: op.Phase, Box: "box-1", Enrollment: "enrollment-1", BootID: boot, ControllerID: "controller-1", ClaimETag: "etag-1", DirectoryRevision: "7"}
+	target := hostguard.FenceTarget{Region: "eu", Host: host, Incarnation: "inc-1", Stamp: 11, Session: 13, Op: op.ID, Phase: op.Phase, Box: "box-1", Enrollment: "enrollment-1", BootID: boot, ControllerID: "controller-1", ClaimETag: "etag-1", DirectoryRevision: "7", RosterRevision: 7}
 	if err = journal.Prelaunch(t.Context(), hostbox.LaunchInventory{ControllerPID: os.Getpid(), ProcessStart: start, Target: target, Groups: []hostbox.LaunchGroup{{RelativePath: filepath.Join("system.slice/carlos-edge.service", cgroup.ExecName(claimContainmentName(target))), Device: 1, Inode: 9}}, NoState: true}); err != nil {
 		t.Fatal(err)
 	}
-	actor := &hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7, Region: "eu", Eligible: true}
+	actor := &hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7, Binding: "7", Region: "eu", Eligible: true}
 	exe := hostbox.LaunchFile{Device: 5, Inode: 6}
 	units := &launchUnits{started: instancectl.ClaimUnitStarted{Unit: instancectl.UnitName(instancectl.RoleRun, host), InvocationID: "unit-inv-1", ControlGroup: instancectl.ClaimUnitControlGroup(host), MainPID: 4242}}
 	kernel := &launchKernel{path: "/opt/carlos/versions/v1/app", want: exe, observed: ClaimLaunchObserved{ProcessStart: "ps-4242", TenantPID: 4243, TenantStart: "ps-4243", Group: hostbox.LaunchFile{Device: 3, Inode: 4}, Executable: exe}}
@@ -248,7 +248,7 @@ func TestClaimLaunchRootTrustsOnlyItsOwnProviders(t *testing.T) {
 		"restarted controller": func(f *launchFixture) { f.peer.ProcessStart = "start-43" },
 		"roster box":           func(f *launchFixture) { f.actor.Box = "box-2" },
 		"roster enrollment":    func(f *launchFixture) { f.actor.Enrollment = "enrollment-2" },
-		"roster revision":      func(f *launchFixture) { f.actor.Revision = 8 },
+		"box binding":          func(f *launchFixture) { f.actor.Binding = "8" },
 		"roster region":        func(f *launchFixture) { f.actor.Region = "us" },
 		"quarantined box":      func(f *launchFixture) { f.actor.Quarantined = true },
 		"holder session":       func(f *launchFixture) { f.claims.set(func(c *hostclaim.Claim) { c.Holder.Session = 14 }) },

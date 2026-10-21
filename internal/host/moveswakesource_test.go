@@ -233,7 +233,7 @@ func TestTheClaimsParkViewIsTheMovesView(t *testing.T) {
 		"the claim's park view":     claimMoveSources.Parks.View,
 		"the wake source's View":    src.View,
 		"the registered parks":      parks.View,
-		"the claim's regional view": productionClaimRegional{Identity: handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7, Region: "ie"}), Parks: claimMoveSources.Parks}.View,
+		"the claim's regional view": productionClaimRegional{Identity: handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7, Binding: "7", Region: "ie"}), Parks: claimMoveSources.Parks}.View,
 	} {
 		got, err := view(t.Context(), obs)
 		if err != nil {

@@ -56,7 +56,7 @@ func newServingLegacyRootSetup(t *testing.T, empty bool, dataRoot ...string) (*s
 	if err != nil {
 		t.Fatal(err)
 	}
-	fx := &servingRootFixture{t: t, f: f, disk: disk, rootDisk: roots, db: in.DBPath, actor: hostbox.Actor{Box: "box-1", Region: "ie", Enrollment: "enrollment", Revision: 7, Eligible: true}}
+	fx := &servingRootFixture{t: t, f: f, disk: disk, rootDisk: roots, db: in.DBPath, actor: hostbox.Actor{Box: "box-1", Region: "ie", Enrollment: "enrollment", Revision: 7, Binding: "7", Eligible: true}}
 	fs := newServingParkFS(f.guard.DataDir, disk)
 	fs.owner = uint32(os.Geteuid())
 	fs.mount = func(string) (bool, error) { return true, nil }
@@ -92,7 +92,7 @@ func newServingLegacyRootFixture(t *testing.T, empty bool, beforeAdmission ...fu
 	f := fx.f
 	o := f.read()
 	h := o.Claim.Holder
-	req := StopRequest{Region: "ie", Host: o.Host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: "box-1", Enrollment: "enrollment", BootID: "boot", ControllerID: "controller", ExpectedClaimETag: o.ETag, ExpectedDirectoryRevision: "7"}
+	req := StopRequest{Region: "ie", Host: o.Host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: "box-1", Enrollment: "enrollment", BootID: "boot", ControllerID: "controller", ExpectedClaimETag: o.ETag, ExpectedDirectoryRevision: "7", RosterRevision: 7}
 	if _, err := coordinator.FenceAndStop(t.Context(), req); err != nil {
 		t.Fatalf("no-process: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestServingLegacyRootAuthority(t *testing.T) {
 }
 
 func TestServingLegacyRootRefusals(t *testing.T) {
-	for _, attack := range []string{"stop-missing", "stop-bytes", "stop-region", "first-creator", "marker", "half-tags", "tags", "peer", "census", "enrollment", "revision", "source", "main-intention", "empty-database", "empty-wal", "empty-remote", "empty-unavailable", "selector"} {
+	for _, attack := range []string{"stop-missing", "stop-bytes", "stop-region", "first-creator", "marker", "half-tags", "tags", "peer", "census", "enrollment", "binding", "source", "main-intention", "empty-database", "empty-wal", "empty-remote", "empty-unavailable", "selector"} {
 		t.Run(attack, func(t *testing.T) {
 			empty := strings.HasPrefix(attack, "empty-")
 			f, _ := newServingLegacyRootFixture(t, empty)
@@ -200,8 +200,8 @@ func TestServingLegacyRootRefusals(t *testing.T) {
 				f.p.root.RequireNewWork = func(context.Context) error { return hostbox.ErrChanged }
 			case "enrollment":
 				f.actor.Enrollment = "changed"
-			case "revision":
-				f.actor.Revision++
+			case "binding":
+				f.actor.Binding = "8"
 			case "source":
 				if err := os.Rename(filepath.Dir(f.db), filepath.Dir(f.db)+".saved"); err != nil {
 					t.Fatal(err)

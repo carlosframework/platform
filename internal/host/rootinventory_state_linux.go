@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -35,7 +34,7 @@ func (a *ClaimRoleAssembly) prepareStateRemote(ctx context.Context, o hostclaim.
 		if err != nil {
 			return err
 		}
-		if !inventory.Complete || inventory.Host != o.Host || inventory.Incarnation != h.Incarnation || inventory.InstallationStamp != h.Stamp || inventory.Box != actor.Box || inventory.Enrollment != actor.Enrollment || inventory.DirectoryRevision != strconv.FormatUint(actor.Revision, 10) {
+		if !inventory.Complete || inventory.Host != o.Host || inventory.Incarnation != h.Incarnation || inventory.InstallationStamp != h.Stamp || inventory.Box != actor.Box || inventory.Enrollment != actor.Enrollment || inventory.DirectoryRevision != actor.Binding {
 			return hostbox.ErrTypedInventory
 		}
 		var expected hostbox.InventoryExpectation

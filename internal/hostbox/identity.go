@@ -22,7 +22,31 @@ type Actor struct {
 	Cloud                     CloudIdentity
 	Eligible                  bool
 	Quarantined               bool
+	// Binding is hostactors.BoxBinding of this box's row in the roster read
+	// that produced the actor: the digest installed state is stamped with and
+	// compared against. Unlike Revision, the roster's write counter, it moves
+	// only when this box's identity or state or the deployment's binding facts
+	// change (a quarantine, a readmission, a re-enrolment, a floor publish),
+	// never on holds, activations or other boxes' rows.
+	Binding string
 }
+
+// Bound returns the actor with the roster write counter cleared: the part of
+// the actor that names one enrollment under one binding. Persist this, not the
+// actor, wherever a later comparison must survive unrelated roster writes.
+func (a Actor) Bound() Actor {
+	a.Revision = 0
+	return a
+}
+
+// SameBinding reports whether two actors are the same enrollment under the
+// same binding. Every field but Revision must match; Binding carries the
+// quarantine revision and every other bound fact, so a box quarantined and
+// readmitted since a is never SameBinding with it.
+func SameBinding(a, b Actor) bool {
+	return a.Bound() == b.Bound()
+}
+
 type CloudIdentity struct{ Provider, Account, Region, InstanceID string }
 type Roster interface {
 	Actor(context.Context, string) (Actor, error)
@@ -79,7 +103,7 @@ func (p IdentityProvider) Verify(ctx context.Context) (Actor, error) {
 }
 
 func (p IdentityProvider) actorMatches(a Actor) bool {
-	return p.AWSRegion != "" && a.Box == p.Box && a.Enrollment != "" && a.Revision > 0 && a.Eligible && !a.Quarantined && a.Region == p.Region && a.Bucket == p.Bucket && a.Namespace == p.Namespace && a.Cloud.Provider == "aws" && a.Cloud.Account == p.Account && a.Cloud.Region == p.AWSRegion && a.Cloud.InstanceID != ""
+	return p.AWSRegion != "" && a.Box == p.Box && a.Enrollment != "" && a.Revision > 0 && a.Binding != "" && a.Eligible && !a.Quarantined && a.Region == p.Region && a.Bucket == p.Bucket && a.Namespace == p.Namespace && a.Cloud.Provider == "aws" && a.Cloud.Account == p.Account && a.Cloud.Region == p.AWSRegion && a.Cloud.InstanceID != ""
 }
 
 // LocalAuthority is Plan 8's nonblocking local-state reader. It checks its own

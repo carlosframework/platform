@@ -107,7 +107,7 @@ func TestMoveParksWakeFailureRemainsWakeRefusal(t *testing.T) {
 
 func TestMoveParksVerifiedIdentityAndRealEngine(t *testing.T) {
 	t.Parallel()
-	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: "enrolled", Region: "region", ControlBucket: "control", Revision: 1})
+	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: "enrolled", Region: "region", ControlBucket: "control", Revision: 1, Binding: "1"})
 	actor, err := identity.Verify(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func TestMoveParksVerifiedIdentityAndRealEngine(t *testing.T) {
 	if names, err := leases(t.Context(), actor.Bucket, "scope"); err != nil || len(names) != 1 || names[0] != "real lease" {
 		t.Fatal("leases replaced")
 	}
-	mutations := map[string]func(*hostbox.Actor){"enrollment": func(a *hostbox.Actor) { a.Enrollment = "new" }, "instance": func(a *hostbox.Actor) { a.Cloud.InstanceID = "new" }, "control bucket": func(a *hostbox.Actor) { a.ControlBucket = "new" }, "data bucket": func(a *hostbox.Actor) { a.Bucket = "new" }, "namespace": func(a *hostbox.Actor) { a.Namespace = "new" }, "revision": func(a *hostbox.Actor) { a.Revision++ }, "account": func(a *hostbox.Actor) { a.Cloud.Account = "new" }}
+	mutations := map[string]func(*hostbox.Actor){"enrollment": func(a *hostbox.Actor) { a.Enrollment = "new" }, "instance": func(a *hostbox.Actor) { a.Cloud.InstanceID = "new" }, "control bucket": func(a *hostbox.Actor) { a.ControlBucket = "new" }, "data bucket": func(a *hostbox.Actor) { a.Bucket = "new" }, "namespace": func(a *hostbox.Actor) { a.Namespace = "new" }, "binding": func(a *hostbox.Actor) { a.Binding += "-changed" }, "account": func(a *hostbox.Actor) { a.Cloud.Account = "new" }}
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
 			changed := actor
@@ -138,6 +138,16 @@ func TestMoveParksVerifiedIdentityAndRealEngine(t *testing.T) {
 			}
 		})
 	}
+	// The roster write counter is not part of the bound identity: holds and
+	// other boxes' rows move it without changing this box's binding.
+	t.Run("revision", func(t *testing.T) {
+		changed := actor
+		changed.Revision++
+		providers.moveParks.check = claimBoundIdentity(func(context.Context) (hostbox.Actor, error) { return changed, nil }, actor)
+		if _, _, _, err := providers.MoveParks(t.Context()); err != nil {
+			t.Fatalf("roster revision bump refused: %v", err)
+		}
+	})
 	if _, _, _, err := (ClaimProviders{}).MoveParks(t.Context()); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatal("unbuilt accessor accepted")
 	}
@@ -160,7 +170,7 @@ func TestMoveParksBuildWithFailedWakeUsesRegionalEngine(t *testing.T) {
 	}
 	defer inventory.Close()
 	store := release.NewDirStore(filepath.Join(base, "store"))
-	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: "enrolled", Region: "region", ControlBucket: "control", Revision: 1})
+	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: "enrolled", Region: "region", ControlBucket: "control", Revision: 1, Binding: "1"})
 	actor, err := identity.Verify(ctx)
 	if err != nil {
 		t.Fatal(err)

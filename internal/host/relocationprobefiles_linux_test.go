@@ -104,7 +104,7 @@ func newReplacedProbeFilesFixture(t *testing.T, opts buildOptions, phase string)
 		t.Fatal(err)
 	}
 	build := f.read().Claim.Holder.Stamp
-	next := hostbox.Actor{Box: "dst2", Enrollment: strings.Repeat("b", 32), Region: "ie", Revision: 4}
+	next := hostbox.Actor{Box: "dst2", Enrollment: strings.Repeat("b", 32), Region: "ie", Revision: 4, Binding: "4"}
 	f.update(func(c *hostclaim.Claim) error {
 		if hostclaim.PreparedOpened(c) {
 			return errors.New("P was opened")
@@ -544,7 +544,7 @@ func TestRelocationReplacementActivationRefuses(t *testing.T) {
 func newReplacedNamedFixture(t *testing.T, opts buildOptions, change func(*hostclaim.Claim)) *probeFilesFixture {
 	t.Helper()
 	f := newProbeFilesInstalled(t, opts)
-	next := hostbox.Actor{Box: "dst2", Enrollment: strings.Repeat("b", 32), Region: "ie", Revision: 4}
+	next := hostbox.Actor{Box: "dst2", Enrollment: strings.Repeat("b", 32), Region: "ie", Revision: 4, Binding: "4"}
 	f.update(func(c *hostclaim.Claim) error {
 		stamp := c.Gen + 1
 		c.Op.Exec, c.Op.Phase = next.Box, hostclaim.PhaseInstalled

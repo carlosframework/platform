@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostguard"
@@ -22,7 +21,7 @@ func recoverRootInventoryStartup(ctx context.Context, store release.Store, r Cla
 	if err != nil {
 		return err
 	}
-	state, err := rootstate.Open(rootMigrationDir, false, false)
+	state, err := openRootMigrationState()
 	if err != nil {
 		return err
 	}
@@ -42,9 +41,11 @@ func recoverRootInventoryStartup(ctx context.Context, store release.Store, r Cla
 	}
 	roots := map[string]string{"data": r.DataDir, "opt": r.OptDir, "units": r.UnitsDir}
 	guard := hostguard.Guard{Root: authority, DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}
-	census := &hostbox.EmptyInstallationCensus{Inventory: journals.Inventory, Registry: r.Registry, Launches: launches, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: strconv.FormatUint(actor.Revision, 10), Roots: roots, SharedPaths: claimGlobalSharedPaths(r)}
+	census := &hostbox.EmptyInstallationCensus{Inventory: journals.Inventory, Registry: r.Registry, Launches: launches, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: actor.Binding, Roots: roots, SharedPaths: claimGlobalSharedPaths(r)}
 	h := ClaimRootHTTP{history: productionCreationHistory, inventoryIdentity: rootstate.ObjectIdentity, Journals: journals, Launches: launches, Roots: roots,
-		InventoryActor: func(ctx context.Context) (hostbox.Actor, error) { return owners.actorForConstruction(ctx, r.Mode) },
+		// Fresh authority (R2): the startup actor above pins only the census.
+		InventoryActor: owners.Identity.Verify,
+		startupBinding: actor.Binding,
 		Reconcile:      hostbox.ReconcileAdapter{Registry: r.Registry, Inventory: journals.Inventory, Census: census, Box: actor.Box, Enrollment: actor.Enrollment},
 		Stop:           ClaimStopHTTP{Coordinator: ClaimStopCoordinator{Guard: guard, Evidence: store}}}
 	if err := h.recoverRootInventory(ctx); err != nil {

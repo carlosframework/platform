@@ -194,6 +194,7 @@ func hostguardCaptured(target FenceTarget) Captured {
 
 func TestBeginFenceResumesAfterUnrelatedClaimCAS(t *testing.T) {
 	f, target, _ := fenceFixture(t)
+	target.RosterRevision = 9
 	if _, err := f.g.BeginFence(t.Context(), target); err != nil {
 		t.Fatal(err)
 	}
@@ -204,9 +205,23 @@ func TestBeginFenceResumesAfterUnrelatedClaimCAS(t *testing.T) {
 	fresh := target
 	fresh.ClaimETag = f.obs.ETag
 	fresh.FenceID = "retry"
+	// Roster binding B2: unrelated roster writes between the request and its
+	// retry move the receipt numeral but not the binding. Retry authority
+	// ignores the numeral, and both lookups return the persisted target with
+	// its ORIGINAL numeral.
+	fresh.RosterRevision = target.RosterRevision + 4
 	got, err := f.g.BeginFence(t.Context(), fresh)
-	if err != nil || got != target {
+	if err != nil || got != target || got.RosterRevision != 9 {
 		t.Fatalf("resume=%+v %v", got, err)
+	}
+	existing, err := f.g.ExistingFence(t.Context(), fresh)
+	if err != nil || existing != target || existing.RosterRevision != 9 {
+		t.Fatalf("existing=%+v %v", existing, err)
+	}
+	// Exact stored-target comparisons stay exact: the retry's numeral names no
+	// persisted fence.
+	if err := f.g.ResumeFence(t.Context(), fresh); !errors.Is(err, ErrFenceTarget) {
+		t.Fatalf("resume with a changed numeral: %v", err)
 	}
 	at := time.Unix(1, 0).UTC()
 	if err := f.g.CompleteFence(t.Context(), got, []byte("original receipt"), at, func(context.Context, FenceTarget, []byte, time.Time) error { return nil }); err != nil {
@@ -216,15 +231,23 @@ func TestBeginFenceResumesAfterUnrelatedClaimCAS(t *testing.T) {
 	if err != nil || string(receipt.Bytes) != "original receipt" || receipt.Target != target {
 		t.Fatalf("receipt=%+v %v", receipt, err)
 	}
-	for _, change := range []func(*FenceTarget){func(v *FenceTarget) { v.Session++ }, func(v *FenceTarget) { v.Op = "another" }, func(v *FenceTarget) { v.ControllerID = "another" }} {
+	if _, err := f.g.FenceReceiptFor(t.Context(), fresh); !errors.Is(err, ErrNoFenceReceipt) {
+		t.Fatalf("receipt for a changed numeral: %v", err)
+	}
+	for _, change := range []func(*FenceTarget){func(v *FenceTarget) { v.Session++ }, func(v *FenceTarget) { v.Op = "another" }, func(v *FenceTarget) { v.ControllerID = "another" }, func(v *FenceTarget) { v.DirectoryRevision = "another-binding" }} {
 		g, old, _ := fenceFixture(t)
+		old.RosterRevision = 9
 		if _, err := g.g.BeginFence(t.Context(), old); err != nil {
 			t.Fatal(err)
 		}
 		fresh := old
 		change(&fresh)
+		fresh.RosterRevision++
 		if _, err := g.g.BeginFence(t.Context(), fresh); err == nil {
 			t.Fatal("changed authority resumed")
+		}
+		if _, err := g.g.ExistingFence(t.Context(), fresh); !errors.Is(err, ErrFenceTarget) {
+			t.Fatalf("changed authority found: %v", err)
 		}
 	}
 }

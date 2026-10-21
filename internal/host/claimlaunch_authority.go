@@ -5,7 +5,6 @@ import (
 	"errors"
 	"github.com/carlosframework/platform/internal/park"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -79,7 +78,7 @@ func (h *ClaimLaunchRoot) authorize(ctx context.Context, peer StopPeer, q hostbo
 	if err != nil {
 		return err
 	}
-	if !actor.Eligible || actor.Quarantined || actor.Box != t.Box || actor.Enrollment != t.Enrollment || actor.Region != t.Region || strconv.FormatUint(actor.Revision, 10) != t.DirectoryRevision {
+	if !actor.Eligible || actor.Quarantined || actor.Box != t.Box || actor.Enrollment != t.Enrollment || actor.Region != t.Region || actor.Binding == "" || actor.Binding != t.DirectoryRevision {
 		return hostbox.ErrChanged
 	}
 	if c == nil || c.Host != t.Host {

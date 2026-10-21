@@ -234,7 +234,7 @@ func TestRelocationCollectRecoversAfterARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Identity = func(context.Context) (RelocationIdentity, error) {
-		return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 4}, BootID: "boot-2", ControllerID: "ctl-2", PID: 200, ProcessStart: "9000"}, nil
+		return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 4, Binding: "4"}, BootID: "boot-2", ControllerID: "ctl-2", PID: 200, ProcessStart: "9000"}, nil
 	}
 	if _, err := e.Release(ctx, obs); err != nil {
 		t.Fatal(err)

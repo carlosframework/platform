@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -27,6 +29,24 @@ type rootMigrationCollector struct {
 	launches      func(context.Context) ([]hostbox.LaunchInventory, error)
 	reservations  func(context.Context) ([]release.GenerationReservation, error)
 	boot          func() (string, error)
+	// routes is the box's registry listing and dataDir its data root. A
+	// legacy route row, an ordinary instance route no claim owns yet, is
+	// reported as the box's route installation of its frozen record, so the
+	// backfill can adopt it to this box. Nil reports none (the census then
+	// refuses the row's files, as before).
+	routes  func() ([]registry.Route, error)
+	dataDir string
+}
+
+// legacyRouteRow is the one route shape the migration census reports as a
+// legacy installation: an ordinary nested-layout instance row, unowned by
+// any claim, of the frozen record's account and app. These are the routes
+// the files seed can serve; every other row refuses the census.
+func legacyRouteRow(row registry.Route, r hostops.Record, dataDir string) bool {
+	return row.Kind == "instance" && r.Holder.Family == "instance" && row.ClaimOwnership == (registry.ClaimOwnership{}) &&
+		!row.Replica && row.Seed == "" && row.SeedSource == "" && row.Backing == "" && row.Unit == "" && !row.IsSidecar() && row.Tunnel == "" &&
+		row.Account == r.Holder.Account && row.App == r.Holder.App && filepath.IsAbs(dataDir) && row.DBPath == provision.NestedDBPath(dataDir, row.Host) &&
+		release.ValidVersion(row.Version)
 }
 
 func (c rootMigrationCollector) collect(ctx context.Context) (rootMigrationSnapshot, error) {
@@ -117,6 +137,9 @@ func (c rootMigrationCollector) collect(ctx context.Context) (rootMigrationSnaps
 	}
 	retained, err := c.installations(ctx)
 	if err != nil {
+		return s, err
+	}
+	if err := refuseSettledInstallations(retained); err != nil {
 		return s, err
 	}
 	if c.retirements != nil {
@@ -213,6 +236,34 @@ func (c rootMigrationCollector) collect(ctx context.Context) (rootMigrationSnaps
 	if len(local) != 0 {
 		return s, errRootMigrationBusy
 	}
+	if c.routes != nil {
+		rows, err := c.routes()
+		if err != nil {
+			return s, err
+		}
+		reported := map[string]int{}
+		for i, in := range s.Report.Installations {
+			reported[in.Host] = i
+		}
+		for _, row := range rows {
+			if _, ok := reported[row.Host]; ok {
+				// A claimed installation of this box: the claim's own
+				// inventory accounts for its row.
+				continue
+			}
+			r, ok := records[row.Host]
+			if !ok || !legacyRouteRow(row, r, c.dataDir) {
+				return s, errRootMigrationBusy
+			}
+			inc, err := r.Incarnation()
+			if err != nil {
+				return s, errRootMigrationBusy
+			}
+			reported[row.Host] = len(s.Report.Installations)
+			s.Report.Installations = append(s.Report.Installations, hostops.CensusInstallation{Host: row.Host, Account: r.Holder.Account, App: r.Holder.App, Family: r.Holder.Family, Key: r.Holder.Key, Incarnation: inc, Route: true})
+		}
+		sort.Slice(s.Report.Installations, func(i, j int) bool { return s.Report.Installations[i].Host < s.Report.Installations[j].Host })
+	}
 	fresh, ftag, err := c.store.Get(ctx, hostops.BackfillKey)
 	if err != nil || ftag != tag || string(fresh) != string(raw) {
 		return s, errRootMigrationBusy
@@ -220,4 +271,19 @@ func (c rootMigrationCollector) collect(ctx context.Context) (rootMigrationSnaps
 	s.Complete = true
 	s.Report.Complete = true
 	return s, nil
+}
+
+// refuseSettledInstallations keeps journal-migrate's collector deciding as
+// it did before roster binding's fix rounds: an installation root resolved
+// terminally (settled: an obsolete-binding or superseded-claim intent,
+// quarantined) refuses the collection with ErrFenced, exactly as
+// MigrationInstallations itself refused every quarantined record. Only
+// startup's verifyRootMigrationStartup inspects settled installations.
+func refuseSettledInstallations(views []hostguard.FenceView) error {
+	for _, v := range views {
+		if v.Settled {
+			return hostguard.ErrFenced
+		}
+	}
+	return nil
 }

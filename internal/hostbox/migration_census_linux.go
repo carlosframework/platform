@@ -2,10 +2,18 @@ package hostbox
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 )
+
+// migrationRefusal names the root and path the migration census could not
+// classify, so the operator sees which entry stopped it. It still wraps the
+// census's own error.
+func migrationRefusal(err error, root, rel string) error {
+	return fmt.Errorf("%w: migration census: %s entry %q is not classified", err, root, rel)
+}
 
 // CheckMigrationRoots accounts for every managed entry under offline exclusion.
 // Only independently retained inventory may classify an installation subtree.
@@ -79,7 +87,11 @@ func CheckMigrationRoots(ctx context.Context, roots map[string]string, shared ma
 				return nil
 			}
 			if rule, ok := rules[rel]; ok {
-				return rule.check(path, d)
+				err := rule.check(path, d)
+				if err != nil && err != filepath.SkipDir {
+					return migrationRefusal(err, name, rel)
+				}
+				return err
 			}
 			if name == "units" && censusVendorUnitLink(root, path) {
 				return nil
@@ -90,7 +102,7 @@ func CheckMigrationRoots(ctx context.Context, roots map[string]string, shared ma
 			if d.IsDir() {
 				return nil
 			}
-			return ErrTypedInventory
+			return migrationRefusal(ErrTypedInventory, name, rel)
 		}); err != nil {
 			return err
 		}

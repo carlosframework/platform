@@ -70,7 +70,7 @@ func TestServingNamespaceParentRequiresIndependentInstallation(t *testing.T) {
 			case "installation":
 				f.actor.Enrollment = "changed"
 			case "inventory":
-				f.actor.Revision++
+				f.actor.Binding = "8"
 			case "receipt":
 				f.mutateRoot(func(m map[string]any) { m["State"].(map[string]any)["fence_journal"] = []any{} })
 			case "source":

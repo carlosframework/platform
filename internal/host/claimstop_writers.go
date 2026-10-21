@@ -37,6 +37,7 @@ type WritersStoppedRequest struct {
 	ControllerID              string                        `json:"controller_id"`
 	ExpectedClaimETag         string                        `json:"expected_claim_etag"`
 	ExpectedDirectoryRevision string                        `json:"expected_directory_revision"`
+	RosterRevision            uint64                        `json:"roster_revision"`
 	Replicator                []stopevidence.DescriptorHint `json:"replicator"`
 }
 
@@ -83,7 +84,7 @@ type stopWritersKernel interface {
 func (c ClaimStopCoordinator) WritersStopped(ctx context.Context, req WritersStoppedRequest) (WritersStoppedEvidence, error) {
 	if ctx == nil || c.CarlosUID == 0 || c.Peers == nil || c.Claims == nil || c.Inventory == nil || c.Kernel == nil || c.Now == nil ||
 		!stopComponent(req.Host) || !stopComponent(req.Box) || !stopComponent(req.Enrollment) || req.Incarnation == "" || req.InstallationStamp == 0 || req.WriterSession == 0 ||
-		req.BootID == "" || req.ControllerID == "" || req.ExpectedClaimETag == "" || req.ExpectedDirectoryRevision == "" {
+		req.BootID == "" || req.ControllerID == "" || req.ExpectedClaimETag == "" || req.ExpectedDirectoryRevision == "" || req.RosterRevision == 0 {
 		return WritersStoppedEvidence{}, ErrClaimStopUnavailable
 	}
 	kernel, ok := c.Kernel.(stopWritersKernel)
@@ -106,7 +107,7 @@ func (c ClaimStopCoordinator) WritersStopped(ctx context.Context, req WritersSto
 	}
 	claim, holder := observed.Claim, observed.Claim.Holder
 	target := hostguard.FenceTarget{Region: req.Region, ClaimGen: claim.Gen, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp, Session: req.WriterSession,
-		Op: claim.Op.ID, Phase: claim.Op.Phase, Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}
+		Op: claim.Op.ID, Phase: claim.Op.Phase, Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision, RosterRevision: req.RosterRevision}
 	// The session is this box's writer: the holder names it, and the claim
 	// gives this box the authority a stop of it would need.
 	if claim.Host != req.Host || holder.WriterBox != req.Box || !hostguard.StopAuthorityMatches(claim, target) {
@@ -238,13 +239,17 @@ func (a ClaimAssembly) writersStopped(ctx context.Context, host string, read fun
 	}
 	revision := t.DirectoryRevision
 	if revision == "" {
-		revision = fmt.Sprint(local.Actor.Revision)
+		revision = local.Actor.Binding
+	}
+	rosterRevision := t.RosterRevision
+	if rosterRevision == 0 {
+		rosterRevision = local.Actor.Revision
 	}
 	att.mu.Lock()
 	hints := slices.Clone(att.replicatorFDs)
 	att.mu.Unlock()
 	req := WritersStoppedRequest{Region: local.Actor.Region, Host: host, Incarnation: t.Incarnation, InstallationStamp: t.Stamp, WriterSession: t.Session, Box: t.Box, Enrollment: t.Enrollment,
-		BootID: t.BootID, ControllerID: t.ControllerID, ExpectedClaimETag: observed.ETag, ExpectedDirectoryRevision: revision, Replicator: hints}
+		BootID: t.BootID, ControllerID: t.ControllerID, ExpectedClaimETag: observed.ETag, ExpectedDirectoryRevision: revision, RosterRevision: rosterRevision, Replicator: hints}
 	ev, err := collect(ctx, req)
 	if err != nil {
 		return ClaimWritersDrained{}, WritersStoppedEvidence{}, err

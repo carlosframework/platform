@@ -237,13 +237,28 @@ func (f *recoveryFixture) retry() hostclaim.WakeRetry {
 
 func recoveryTuple(o hostclaim.Observed, l claimStopLocal) hostguard.FenceTarget {
 	h := o.Claim.Holder
-	return hostguard.FenceTarget{Region: l.Actor.Region, Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Box: l.Actor.Box, Enrollment: l.Actor.Enrollment, BootID: l.BootID, ControllerID: l.ControllerID, ClaimETag: o.ETag, DirectoryRevision: fmt.Sprint(l.Actor.Revision)}
+	// Fixture actors without a binding stamp their numeral (the shorthand of
+	// handoverRecoveryIdentity); a production actor stamps its binding.
+	stamp := l.Actor.Binding
+	if stamp == "" {
+		stamp = fmt.Sprint(l.Actor.Revision)
+	}
+	return hostguard.FenceTarget{Region: l.Actor.Region, Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Box: l.Actor.Box, Enrollment: l.Actor.Enrollment, BootID: l.BootID, ControllerID: l.ControllerID, ClaimETag: o.ETag, DirectoryRevision: stamp, RosterRevision: l.Actor.Revision}
+}
+
+// rosterRevision is root's verified roster read in this fixture: the roster
+// the controllers' actors read, at f.revision (7 when unset).
+func (f *recoveryFixture) rosterRevision(context.Context) (uint64, error) {
+	if f.revision == 0 {
+		return 7, nil
+	}
+	return f.revision, nil
 }
 
 // root is instance-control's coordinator for one request. The live peer is
 // whichever controller process the fixture most recently started.
 func (f *recoveryFixture) root(drain StopDrainer) ClaimStopCoordinator {
-	return ClaimStopCoordinator{EvidenceSigner: f.signer, RequestLimit: hostbox.RequestLimit, Guard: f.guard, Claims: hostguard.StoreReader{Store: f.claims}, CarlosUID: 1001, Evidence: f.evidence, Drainer: drain, Kernel: f.kernel, NewID: f.newID, Now: func() time.Time { return f.now },
+	return ClaimStopCoordinator{VerifiedRosterRevision: f.rosterRevision, EvidenceSigner: f.signer, RequestLimit: hostbox.RequestLimit, Guard: f.guard, Claims: hostguard.StoreReader{Store: f.claims}, CarlosUID: 1001, Evidence: f.evidence, Drainer: drain, Kernel: f.kernel, NewID: f.newID, Now: func() time.Time { return f.now },
 		Peers: stopPeerFunc(func(context.Context) (StopPeer, error) { return f.peer, nil }),
 		Inventory: stopInventoryFunc(func(ctx context.Context, host string) (StopInventory, error) {
 			o, err := hostclaim.Read(ctx, f.claims, host)
@@ -258,6 +273,11 @@ func (f *recoveryFixture) root(drain StopDrainer) ClaimStopCoordinator {
 
 // controller starts one agent process: its own wake assembly, retries and stop
 // path, sharing the durable claim, guard and launch journal of the box.
+// recoveryFixtureBinding is the fixture box's binding (shorthand "7"). A
+// controller started after a roster write (f.revision) keeps it: roster
+// writes move the counter, not the box's binding.
+const recoveryFixtureBinding = "7"
+
 func (f *recoveryFixture) controller(boot, controller string, pid int, start string) *recoveryController {
 	t := f.t
 	revision := f.revision
@@ -265,7 +285,7 @@ func (f *recoveryFixture) controller(boot, controller string, pid int, start str
 		revision = 7
 	}
 	box, enrollment, region, leaseRegion := f.identity()
-	local := claimStopLocal{Actor: hostbox.Actor{Box: box, Enrollment: enrollment, Revision: revision, Region: region, HomeRegion: f.homeRegion, FleetHomeRegion: f.fleetHomeRegion}, BootID: boot, ControllerID: controller, PID: pid, ProcessStart: start}
+	local := claimStopLocal{Actor: hostbox.Actor{Box: box, Enrollment: enrollment, Revision: revision, Binding: recoveryFixtureBinding, Region: region, HomeRegion: f.homeRegion, FleetHomeRegion: f.fleetHomeRegion}, BootID: boot, ControllerID: controller, PID: pid, ProcessStart: start}
 	f.peer = StopPeer{UID: 1001, PID: pid, ProcessStart: start, BootID: boot, ControllerID: controller}
 	producers := &ClaimProducerSet{}
 	w := &ClaimWakeAssembly{LeaseRegion: leaseRegion, Inputs: recoveryInputs{f}, Manager: new(cgroup.Manager)}

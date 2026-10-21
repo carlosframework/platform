@@ -16,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -33,6 +34,7 @@ type Plan struct {
 	Binding          *hostactors.CensusKeyBinding `json:"binding,omitempty"`
 	Proof            []byte                       `json:"proof,omitempty"`
 	Identity         *IdentityInput               `json:"identity,omitempty"`
+	Backfill         *BackfillInput               `json:"backfill,omitempty"`
 }
 
 // IdentityInput is publish-identity's plan: a release tag, its moves
@@ -90,6 +92,9 @@ type Result struct {
 	Release      *release.SystemRelease `json:"release,omitempty"`
 	OutputSHA256 string                 `json:"output_sha256,omitempty"`
 	Output       []byte                 `json:"-"`
+	// The backfill phases only: the signed plan as read
+	// back after the write (on a dry run, the plan that would be written).
+	Backfill *BackfillSummary `json:"backfill,omitempty"`
 }
 type Runner struct {
 	Directory hostactors.Directory
@@ -162,6 +167,8 @@ func (r Runner) Run(ctx context.Context, p Plan, dry bool) (Result, error) {
 		}
 	case "sign-policy":
 		// Writes nothing: the policy goes to the operator's file.
+	case "backfill-collect", "backfill-adopt", "backfill-done":
+		allowed[hostops.BackfillKey] = true
 	}
 	store := &checkedStore{allowed: allowed, Store: d.Store, pub: d.PublicKey, bucket: d.Bucket, expected: o.ETag, dry: dry, overlay: map[string]overlayObject{}, writes: &result.Writes}
 	d.Store = store
@@ -284,6 +291,21 @@ func (r Runner) Run(ctx context.Context, p Plan, dry bool) (Result, error) {
 			return result, ErrActivation
 		}
 		err = r.publishIdentity(ctx, d, *p.Identity, dry, &result)
+	case "backfill-collect":
+		if p.Backfill == nil {
+			return result, ErrActivation
+		}
+		err = r.backfillCollect(ctx, d, o, *p.Backfill, &result)
+	case "backfill-adopt":
+		if p.Backfill == nil {
+			return result, ErrActivation
+		}
+		err = r.backfillAdopt(ctx, d, o, *p.Backfill, &result)
+	case "backfill-done":
+		if p.Backfill == nil {
+			return result, ErrActivation
+		}
+		err = r.backfillDone(ctx, d, o, *p.Backfill, &result)
 	default:
 		return result, ErrActivation
 	}

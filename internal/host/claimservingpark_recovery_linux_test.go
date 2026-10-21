@@ -109,7 +109,7 @@ func TestServingParkStartupResumesRecordedIntent(t *testing.T) {
 }
 
 func TestServingParkStartupRefusesChangedAuthority(t *testing.T) {
-	for _, change := range []string{"enrollment", "revision", "claim", "tags", "directory", "receipt", "launch-intent", "census", "cancel"} {
+	for _, change := range []string{"enrollment", "binding", "claim", "tags", "directory", "receipt", "launch-intent", "census", "cancel"} {
 		t.Run(change, func(t *testing.T) {
 			f := newServingRootFixture(t, true)
 			a, err := f.park()
@@ -122,8 +122,8 @@ func TestServingParkStartupRefusesChangedAuthority(t *testing.T) {
 			switch change {
 			case "enrollment":
 				f.actor.Enrollment = "new-enrollment"
-			case "revision":
-				f.actor.Revision++
+			case "binding":
+				f.actor.Binding = "8"
 			case "claim":
 				_, err = hostclaim.Update(ctx, f.f.claims, f.f.read(), func(c *hostclaim.Claim) error { c.Holder.WriterBox = "other-box"; return nil })
 			case "tags":

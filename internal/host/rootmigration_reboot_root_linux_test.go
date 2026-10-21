@@ -32,7 +32,7 @@ func rebootMigration(t *testing.T) (rootMigration, *hostguard.RootAuthority) {
 	}
 	state, execution, fences := open("migration"), open("execution"), open("fences")
 	root := hostguard.NewRootAuthority(fences)
-	m := rootMigration{guardReady: func(context.Context) error { return nil }, state: state, execution: execution, identity: rootMigrationIdentity{"deploy", "box", "en", 1}, quiesce: func(context.Context) (func(), error) { return func() {}, nil }}
+	m := rootMigration{prepareFloors: func(context.Context) error { return nil }, guardReady: func(context.Context) error { return nil }, state: state, execution: execution, identity: rootMigrationIdentity{"deploy", "box", "en", 1}, quiesce: func(context.Context) (func(), error) { return func() {}, nil }}
 	m.observe = func(context.Context) (rootMigrationSnapshot, error) {
 		raw, e := state.Read("snapshot.json")
 		var s rootMigrationSnapshot

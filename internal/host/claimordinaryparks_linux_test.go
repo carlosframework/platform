@@ -39,7 +39,7 @@ func TestPlan14OrdinaryGenerationParks(t *testing.T) {
 			if ob.ID == "" {
 				t.Fatal("missing publication obligation")
 			}
-			identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment", Revision: 7, Region: "ie", FleetHomeRegion: "ie"})
+			identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment", Revision: 7, Binding: "7", Region: "ie", FleetHomeRegion: "ie"})
 			identity.HomeRegion = "ie"
 			if tc == "foreign-enrollment" {
 				receipt.Target.Enrollment = "another-enrollment"
@@ -195,7 +195,7 @@ func TestPlan14OrdinaryRetirementRequiresProof(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			f, _, _, in := servingRetirementFixture(t)
 			o := servingAdmit(t, f, &in, "G")
-			identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment", Revision: 7, Region: "ie", FleetHomeRegion: "ie"})
+			identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment", Revision: 7, Binding: "7", Region: "ie", FleetHomeRegion: "ie"})
 			identity.HomeRegion = "ie"
 			data := leasetest.NewVersionedBucket()
 			data.AddBucket("data")
@@ -230,7 +230,7 @@ func TestPlan14OrdinaryParkView(t *testing.T) {
 	t.Parallel()
 	f, _, _, in := servingRetirementFixture(t)
 	o := servingAdmit(t, f, &in, "G")
-	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment", Revision: 7, Region: "ie", FleetHomeRegion: "ie"})
+	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment", Revision: 7, Binding: "7", Region: "ie", FleetHomeRegion: "ie"})
 	identity.HomeRegion = "ie"
 	data := leasetest.NewVersionedBucket()
 	data.AddBucket("data")

@@ -26,8 +26,14 @@ type Captured struct {
 }
 
 type record struct {
-	migrationDenies     []MigrationDeny
-	quarantined         bool
+	migrationDenies []MigrationDeny
+	quarantined     bool
+	// settled marks a quarantine whose only cause is root's terminal
+	// resolution of a pending intent: an obsolete binding (roster binding
+	// N3) or a claim proven to have superseded it. It never lifts the
+	// quarantine's execution refusal; the refusal-only migration census
+	// alone may inspect such an installation.
+	settled             bool
 	root                bool
 	installation        RootInstallation
 	rootRetired         []Captured

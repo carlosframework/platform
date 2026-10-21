@@ -37,6 +37,16 @@ type ColdHandover struct {
 	Roots          map[string]string
 	JournalDir     string
 	VerifyReceipt  hostguard.CleanupVerify
+	// Admit, when set, is root's fresh successor admission (roster binding
+	// N5, B1). Run calls it before any other step, for a new handover and
+	// for every replay of a journaled one, startup recovery included, so a
+	// successor is started or resumed only under the binding the roster
+	// gives this box now.
+	Admit func(context.Context, ColdSuccessor) error
+	// Obsolete, when set, reports a journaled successor stamped under a
+	// binding other than root's startup binding (roster binding B3).
+	// Recover never resumes such a handover; it settles it (settleObsolete).
+	Obsolete func(ColdSuccessor) bool
 }
 type coldJournal struct {
 	ServingInstallation *hostguard.RootInstallation `json:",omitempty"`
@@ -65,6 +75,11 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 	}
 	if h.Claims == nil || h.Registry == nil || h.Inventory == nil || h.Launches == nil || h.VerifyReceipt == nil || !filepath.IsAbs(h.JournalDir) || len(h.Roots) == 0 || next.Host != prior.Host || next.Incarnation != prior.Incarnation || next.Stamp <= prior.Stamp || next.Session <= prior.Session || next.Stamp != next.Session || next.Box != prior.Box || next.Enrollment != prior.Enrollment || next.ETag == "" || next.Generation == "" {
 		return ErrUnsupported
+	}
+	if h.Admit != nil {
+		if err := h.Admit(ctx, next); err != nil {
+			return err
+		}
 	}
 	check := func(c *hostclaim.Claim) error {
 		if c == nil || c.Host != next.Host || c.Holder == nil || c.Holder.Family != "instance" || c.Holder.Incarnation != next.Incarnation || c.Holder.Stamp != next.Stamp || c.Holder.Session != next.Session || c.Holder.Generation != next.Generation || c.Holder.WriterBox != next.Box || c.Op.ID != next.Op || c.Op.Phase != next.Phase || c.Op.Exec != next.Box {
@@ -626,6 +641,7 @@ func (h ColdHandover) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var settleErr error
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
@@ -649,14 +665,43 @@ func (h ColdHandover) Recover(ctx context.Context) error {
 				continue
 			}
 		}
+		if j.Phase == "settled" {
+			continue
+		}
+		if h.Obsolete != nil && h.Obsolete(j.Successor) {
+			// A failed settlement leaves the handover as it was, for the
+			// next startup; the other journals are still recovered.
+			settleErr = errors.Join(settleErr, h.settleObsolete(ctx, filepath.Join(h.JournalDir, entry.Name()), j))
+			continue
+		}
 		if err = h.Run(ctx, j.Prior, j.Successor); err != nil {
 			if h.Guard.Root != nil && h.Guard.AbandonColdHandover(ctx, j.Barrier) == nil {
 				continue
 			}
-			return err
+			return errors.Join(settleErr, err)
 		}
 	}
-	return nil
+	return settleErr
+}
+
+// settleObsolete settles a journaled cold handover whose successor binding
+// is obsolete (roster binding B3), whatever phase it reached short of
+// complete. The guard clears the barrier and retires the successor's stamp
+// under the host lock, then the journal is rewritten as "settled": Recover
+// skips it from then on and Run refuses it, so the successor is never
+// resumed or reused. The predecessor is untouched: its receipt and active
+// stamp stay, so its stop and retirement still complete, and a new
+// successor admitted under today's binding can take over from it. If the
+// journal rewrite fails, the next startup settles again; the guard step is
+// idempotent.
+func (h ColdHandover) settleObsolete(ctx context.Context, path string, j coldJournal) error {
+	if j.Phase != "prepared" && j.Phase != "parked" && j.Phase != "complete" {
+		return ErrTypedJournal
+	}
+	return h.Guard.SettleObsoleteColdHandover(ctx, j.Prior, j.Barrier, func() error {
+		j.Phase = "settled"
+		return writeColdJournal(path, j)
+	})
 }
 
 func (h ColdHandover) atCheckpoint(point string) {

@@ -86,7 +86,7 @@ func newInstallFixtureWith(t *testing.T, opts buildOptions) *installFixture {
 	r := claimCensusBox(t)
 	opts.Data = r.DataDir
 	b := newBuildFixtureWith(t, opts)
-	f := &installFixture{buildFixture: b, r: r, actor: hostbox.Actor{Box: "dst", Enrollment: strings.Repeat("a", 32), Region: "ie", Revision: 4}}
+	f := &installFixture{buildFixture: b, r: r, actor: hostbox.Actor{Box: "dst", Enrollment: strings.Repeat("a", 32), Region: "ie", Revision: 4, Binding: "4"}}
 	// The record the claim's holder names: a hibernating instance that
 	// derives its paths.
 	if err := provision.CreateRecord(ctx, b.claims, provision.Record{Schema: 1, Host: buildHost, Slug: "shop", App: "app", Account: "acct", Region: "ie", Channel: "stable", CreatedAt: time.Date(2026, 10, 7, 1, 0, 0, 0, time.UTC)}); err != nil && !errors.Is(err, release.ErrCASConflict) {

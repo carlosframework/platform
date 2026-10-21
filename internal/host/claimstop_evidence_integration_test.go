@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -88,7 +89,22 @@ func TestClaimPendingStopRecoveryProducesPublishableSignedReceipt(t *testing.T) 
 	if err := json.Unmarshal(result.Bytes, &producer); err != nil {
 		t.Fatal(err)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(result.Bytes))
+	// The receipt adds exactly one field the unchanged console does not
+	// declare, binding (roster binding R1; hostops' decoder tolerates it).
+	// Every other field is the console's, with the same values.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(result.Bytes, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["binding"]) != `"`+req.ExpectedDirectoryRevision+`"` || string(fields["directory_revision"]) != `"7"` {
+		t.Fatalf("recovered receipt stamps: numeral %s binding %s", fields["directory_revision"], fields["binding"])
+	}
+	delete(fields, "binding")
+	rest, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(rest))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&consumer); err != nil {
 		t.Fatal(err)
@@ -100,7 +116,9 @@ func TestClaimPendingStopRecoveryProducesPublishableSignedReceipt(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(consumerBytes) != string(result.Bytes) {
+	var got map[string]any
+	var want map[string]any
+	if json.Unmarshal(consumerBytes, &got) != nil || json.Unmarshal(rest, &want) != nil || !reflect.DeepEqual(got, want) {
 		t.Fatal("producer and consumer receipt fields differ")
 	}
 	if _, err := validateTransportStop(req, result); err != nil {

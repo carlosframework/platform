@@ -41,7 +41,7 @@ func plan14InstallRegistration(t *testing.T, kind, phase string) (*recoveryFixtu
 	}
 	guard := f.guard
 	guard.Root = hostguard.NewRootAuthority(&rollbackDisk{dir: t.TempDir()})
-	actor := hostbox.Actor{Box: "box-1", Enrollment: "en", Region: "ie", Revision: 1}
+	actor := hostbox.Actor{Box: "box-1", Enrollment: "en", Region: "ie", Revision: 1, Binding: "1"}
 	roots := map[string]string{"data": guard.DataDir, "opt": t.TempDir(), "units": t.TempDir()}
 	census := &hostbox.EmptyInstallationCensus{Inventory: journals.Inventory, Registry: reg, Launches: f.journal, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: "1", Roots: roots, SharedPaths: map[string][]string{"data": {"hostguard"}}}
 	root := ClaimRootHTTP{Journals: journals, Launches: f.journal, Roots: roots, InventoryActor: func(context.Context) (hostbox.Actor, error) { return actor, nil }, Reconcile: hostbox.ReconcileAdapter{Registry: reg, Inventory: journals.Inventory, Census: census}, Stop: ClaimStopHTTP{Coordinator: ClaimStopCoordinator{Guard: guard, Evidence: f.claims}}}

@@ -28,7 +28,7 @@ func TestPlan14RecoveryInventorySourceGap(t *testing.T) {
 			}
 			h.Guard.FenceView = authority.Root.View
 			plan14PutRecord(t, f.claims, provision.Record{Schema: 1, Host: o.Host, Account: holder.Account, App: holder.App, Channel: "stable", CreatedAt: f.now})
-			actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7}
+			actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7, Binding: "7"}
 			root := ClaimRootHTTP{Stop: ClaimStopHTTP{Coordinator: ClaimStopCoordinator{Guard: authority, Evidence: f.claims}, Authenticate: func(context.Context, net.Conn) (StopPeer, error) { return f.peer, nil }}, InventoryActor: func(context.Context) (hostbox.Actor, error) { return actor, nil }, Roots: map[string]string{"data": f.guard.DataDir}, Reconcile: hostbox.ReconcileAdapter{Inventory: h.Inventory, Registry: h.Registry, Box: actor.Box, Enrollment: actor.Enrollment}}
 			// Inventory reads use the same authenticated Unix endpoint as production.
 			journals, err := hostbox.NewJournalService(f.journal)

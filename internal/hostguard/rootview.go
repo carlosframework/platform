@@ -12,6 +12,9 @@ type FenceView struct {
 	Pending         *FenceTarget
 	Receipts        []FenceReceipt
 	Barrier         *FenceTarget
+	// Settled is set only in the migration census's views: the
+	// installation is quarantined by an obsolete-intent settlement.
+	Settled bool `json:",omitempty"`
 }
 type FenceViewProvider func(context.Context, string, Captured) (FenceView, error)
 
@@ -42,11 +45,20 @@ func (a *RootAuthority) View(ctx context.Context, host string, captured Captured
 }
 
 func (a *RootAuthority) viewLocked(host string, captured Captured) (FenceView, error) {
+	return a.readView(host, captured, false)
+}
+
+// readView is viewLocked's read. A quarantined record is refused, except
+// that the refusal-only migration census (census) inspects a settled one
+// (SettleObsoleteRootInventory): it still names its installation and
+// inventory revision for cleanup and migration startup, and its view says
+// Settled. A pending intent is refused either way.
+func (a *RootAuthority) readView(host string, captured Captured, census bool) (FenceView, error) {
 	r, err := a.read(host)
 	if err != nil {
 		return FenceView{}, err
 	}
-	if r.quarantined || r.pendingInstallation != nil {
+	if r.pendingInstallation != nil || (r.quarantined && !(census && r.settled)) {
 		return FenceView{}, ErrFenced
 	}
 	known := r.Incarnation == captured.Incarnation && r.ActiveStamp == captured.Stamp && captured.Stamp != 0
@@ -58,7 +70,7 @@ func (a *RootAuthority) viewLocked(host string, captured Captured) (FenceView, e
 	if !known {
 		return FenceView{}, ErrStampMismatch
 	}
-	return FenceView{MigrationDenies: r.migrationDenies, Schema: 1, Host: host, Captured: captured, Installation: r.installation, Retired: r.rootRetired, Pending: r.ActiveFence, Receipts: r.FenceJournal, Barrier: r.barrier}, nil
+	return FenceView{MigrationDenies: r.migrationDenies, Schema: 1, Host: host, Captured: captured, Installation: r.installation, Retired: r.rootRetired, Pending: r.ActiveFence, Receipts: r.FenceJournal, Barrier: r.barrier, Settled: r.quarantined && r.settled}, nil
 }
 func (v FenceView) validate(host string, c Captured) error {
 	if v.Schema != 1 || v.Host != host || v.Installation.Host != host || v.Installation.Migration == 0 || v.Captured != c {

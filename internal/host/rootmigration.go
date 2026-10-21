@@ -44,6 +44,7 @@ type rootMigrationRecord struct {
 }
 type rootMigration struct {
 	prepareRecovery  func(context.Context) error
+	prepareFloors    func(context.Context) error
 	guardReady       func(context.Context) error
 	state, execution rootstate.Store
 	identity         rootMigrationIdentity
@@ -137,8 +138,14 @@ func (m rootMigration) run(ctx context.Context) error {
 	if exists && saved.Phase == "complete" {
 		return (rootparticipation.Ledger{State: m.execution}).MigrationCensus(ctx, rootparticipation.Census{Box: m.identity.Box, Enrollment: m.identity.Enrollment, Migration: m.identity.Generation}, true)
 	}
-	if m.guardReady == nil {
+	if m.prepareFloors == nil || m.guardReady == nil {
 		return errRootMigrationBusy
+	}
+	// The floor directories are repaired under the lock and quiesce, before
+	// guardReady's first floor read: a directory an earlier attempt left
+	// 0700 would otherwise refuse that read on every rerun.
+	if err := m.prepareFloors(ctx); err != nil {
+		return err
 	}
 	if err := m.guardReady(ctx); err != nil {
 		return err

@@ -8,7 +8,6 @@ import (
 	"os"
 	"reflect"
 	"slices"
-	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -76,7 +75,7 @@ func (h ClaimRootHTTP) executionAuthority(ctx context.Context, q execlease.Execu
 	if retirement && etag != c.Op.Intent["etag"] {
 		return out, hostbox.ErrChanged
 	}
-	out = execlease.ExecutionAuthority{Box: actor.Box, Enrollment: actor.Enrollment, Account: c.Holder.Account, App: c.Holder.App, ClaimRevision: obs.ETag, RecordRevision: etag, DirectoryRevision: strconv.FormatUint(actor.Revision, 10), Kind: c.Op.Kind, Phase: c.Op.Phase}
+	out = execlease.ExecutionAuthority{Box: actor.Box, Enrollment: actor.Enrollment, Account: c.Holder.Account, App: c.Holder.App, ClaimRevision: obs.ETag, RecordRevision: etag, DirectoryRevision: actor.Binding, Kind: c.Op.Kind, Phase: c.Op.Phase}
 	captured := hostguard.Captured{Incarnation: q.Incarnation, Stamp: q.Stamp}
 	view, err := h.Stop.Coordinator.Guard.Root.View(ctx, q.Host, captured)
 	if retirement && err != nil {

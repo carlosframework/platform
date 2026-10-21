@@ -30,7 +30,7 @@ func servingParkStateDirectory(data string, o hostclaim.Observed, installation h
 		return zero, hostbox.ErrChanged
 	}
 	h := o.Claim.Holder
-	if h.Family != "instance" || installation.Migration == 0 || installation.Empty || installation.Host != current.Host || installation.Incarnation != current.Incarnation || installation.Stamp == 0 || installation.Stamp > current.Stamp || installation.Account != h.Account || installation.App != h.App || installation.Record != h.Key || installation.Box != actor.Box || installation.Enrollment != actor.Enrollment || actor.Enrollment == "" || actor.Revision == 0 || revision == 0 || installation.InventoryRevision != revision {
+	if h.Family != "instance" || installation.Migration == 0 || installation.Empty || installation.Host != current.Host || installation.Incarnation != current.Incarnation || installation.Stamp == 0 || installation.Stamp > current.Stamp || installation.Account != h.Account || installation.App != h.App || installation.Record != h.Key || installation.Box != actor.Box || installation.Enrollment != actor.Enrollment || actor.Enrollment == "" || actor.Revision == 0 || actor.Binding == "" || revision == 0 || installation.InventoryRevision != revision {
 		return zero, hostbox.ErrChanged
 	}
 	if installation.Stamp != current.Stamp {
@@ -38,7 +38,7 @@ func servingParkStateDirectory(data string, o hostclaim.Observed, installation h
 			return zero, err
 		}
 	}
-	if !in.Complete || in.Host != installation.Host || in.Incarnation != installation.Incarnation || in.InstallationStamp != installation.Stamp || in.Box != actor.Box || in.Enrollment != actor.Enrollment || in.DirectoryRevision != fmt.Sprint(actor.Revision) {
+	if !in.Complete || in.Host != installation.Host || in.Incarnation != installation.Incarnation || in.InstallationStamp != installation.Stamp || in.Box != actor.Box || in.Enrollment != actor.Enrollment || in.DirectoryRevision != actor.Binding {
 		return zero, hostbox.ErrTypedInventory
 	}
 	relative := filepath.ToSlash(filepath.Join("instances", provision.InstanceID(current.Host)))

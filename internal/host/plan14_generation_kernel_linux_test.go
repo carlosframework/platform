@@ -335,3 +335,56 @@ func TestPlan14GenerationServiceLookupKeepsStrictRootScan(t *testing.T) {
 		})
 	}
 }
+
+// journal-migrate's own service-user registry child (harness 8.2,
+// 2026-10-20): from an operator shell it sits in no service, so the root-task
+// rule refused it. A direct child of the census's parent passes that rule
+// only; it still shares the namespaces and passes every reference check.
+func TestPlan14GenerationCensusAcceptsOwnChildOnly(t *testing.T) {
+	for _, mode := range []string{"own child", "no parent", "other parent", "exe", "fd", "mapped", "foreign-mount-ns", "target mount"} {
+		t.Run(mode, func(t *testing.T) {
+			f := generationProc(t)
+			b := f.reservation.Binding
+			// The fixture's stat names ppid 1.
+			generationWrite(t, f.task+"/status", "Uid:\t989\t989\t989\t989\nKthread:\t0\n")
+			k := generationKernel{proc: f.proc, parent: 1, service: func(string, []byte) (bool, error) { return false, os.ErrPermission }}
+			switch mode {
+			case "no parent":
+				k.parent = 0
+			case "other parent":
+				k.parent = 2
+			case "exe":
+				generationRelink(t, b.Path, f.task+"/exe")
+			case "fd":
+				generationLink(t, b.Path, f.task+"/fd/3")
+			case "mapped":
+				generationWrite(t, f.task+"/maps", fmt.Sprintf("1000-2000 r-xp 0000 %x:%x %d %s\n", generationMajor(b.Executable.Device), generationMinor(b.Executable.Device), b.Executable.Inode, b.Path))
+			case "foreign-mount-ns":
+				generationRelink(t, "foreign", f.task+"/ns/mnt")
+			case "target mount":
+				generationWrite(t, f.task+"/mountinfo", "2 1 0:1 "+b.Tree+" /bound ro - tmpfs tmpfs ro\n")
+			}
+			_, err := k.absent(t.Context(), f.reservation)
+			if (err == nil) != (mode == "own child") {
+				t.Fatalf("own-child boundary: %v", err)
+			}
+		})
+	}
+}
+
+func TestProcStatParent(t *testing.T) {
+	for raw, want := range map[string]int{
+		"41 (test (child)) S 7 0 0": 7,
+		"41 (a) b) c) R 916 1 1":    916,
+		"41 (x\n) S 3 0":            3,
+	} {
+		if got, err := procStatParent([]byte(raw)); err != nil || got != want {
+			t.Fatalf("%q = %d, %v; want %d", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"", "41 (x", "41 (x) S", "41 (x) S y"} {
+		if _, err := procStatParent([]byte(raw)); err == nil {
+			t.Fatalf("%q accepted", raw)
+		}
+	}
+}

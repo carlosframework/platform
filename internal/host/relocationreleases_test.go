@@ -336,7 +336,7 @@ func (w releaseWorld) releaseEffects(t *testing.T, dir string, pid int, calls *i
 	steps := &[]string{}
 	return &RelocationEffects{
 		Identity: func(context.Context) (RelocationIdentity, error) {
-			return RelocationIdentity{Actor: hostbox.Actor{Box: "box", Enrollment: w.en, Region: "ie", Revision: 1}, BootID: "boot", ControllerID: fmt.Sprint("ctl-", pid), PID: pid, ProcessStart: fmt.Sprint(pid * 10)}, nil
+			return RelocationIdentity{Actor: hostbox.Actor{Box: "box", Enrollment: w.en, Region: "ie", Revision: 1, Binding: "1"}, BootID: "boot", ControllerID: fmt.Sprint("ctl-", pid), PID: pid, ProcessStart: fmt.Sprint(pid * 10)}, nil
 		},
 		Producers: func(context.Context, hostclaim.Observed) (StopDrainer, error) { return recordingDrain{steps}, nil },
 		Collect:   w.rootCollect(t, calls),

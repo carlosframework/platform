@@ -55,7 +55,7 @@ func migrateRootClaimAuthority(ctx context.Context, store release.Store, r Claim
 		collector := rootMigrationCollector{retirements: productionGenerationRetirements, suspects: func(ctx context.Context) ([]string, error) { return rootMigrationLegacySuspects(ctx, r.DataDir) }, store: store, directory: owners.RetirementAuthority.Directory, identity: id, seeds: r.Registry, installations: root.MigrationInstallations, launches: launches.GenerationLaunches, boot: func() (string, error) {
 			raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 			return strings.TrimSpace(string(raw)), err
-		}, reservations: func(ctx context.Context) ([]release.GenerationReservation, error) {
+		}, routes: r.Registry.List, dataDir: r.DataDir, reservations: func(ctx context.Context) ([]release.GenerationReservation, error) {
 			state, err := rootstate.Open(release.RootGenerationsDir, false, false)
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
@@ -85,7 +85,9 @@ func migrateRootClaimAuthority(ctx context.Context, store release.Store, r Claim
 			return timers.adopt(ctx, item, target, canonical)
 		}
 		coordinator := ClaimStopCoordinator{Guard: guard, Claims: hostguard.StoreReader{Store: store}, Inventory: inventory, Kernel: newProductionStopKernel(launches, roots), Evidence: store, EvidenceSigner: owners.EvidenceKey, RequestLimit: hostbox.RequestLimit, Now: time.Now, NewID: func() string { return "migration-" + randomMigrationID() }}
-		m := rootMigration{guardReady: func(context.Context) error {
+		m := rootMigration{prepareFloors: func(context.Context) error {
+			return prepareRootFloorDirs(r.OptDir)
+		}, guardReady: func(context.Context) error {
 			return verifyRootMigrationFloors(r.OptDir, rootFloorIdentity{Deployment: id.Deployment, Box: id.Box, Enrollment: id.Enrollment})
 		}, state: state, execution: execution, identity: id, quiesce: rootMigrationQuiesce, observe: collector.collect, deny: func(ctx context.Context, item rootMigrationItem) error {
 			return root.RetainMigrationDeny(ctx, item.Installation, item.Session)
@@ -153,13 +155,23 @@ func migrateRootClaimAuthority(ctx context.Context, store release.Store, r Claim
 				}
 				all = append(all, in)
 			}
-			if err := hostbox.CheckMigrationRoots(ctx, roots, claimGlobalSharedPaths(r), all); err != nil {
+			masked, err := verifyMigrationWindow(r.MigrationWindow, r)
+			if err != nil {
+				return err
+			}
+			shared, err := claimMigrationSharedPaths(r, masked, s)
+			if err != nil {
+				return err
+			}
+			if err := hostbox.CheckMigrationRoots(ctx, roots, shared, all); err != nil {
 				return err
 			}
 			if err := migrationExecutionEmpty(execution); err != nil {
 				return err
 			}
-			if _, _, err := productionGenerationKernelCensus(ctx); err != nil {
+			// The migration's own service-user registry child is still running;
+			// it is this command's, not a retired generation's.
+			if _, _, err := productionGenerationKernelCensus(context.WithValue(ctx, generationCensusParentKey{}, os.Getpid())); err != nil {
 				return err
 			}
 			generations, err := rootstate.Open(release.RootGenerationsDir, true, false)
@@ -168,6 +180,9 @@ func migrateRootClaimAuthority(ctx context.Context, store release.Store, r Claim
 			}
 			generations.Close()
 			floorID := rootFloorIdentity{Deployment: id.Deployment, Box: id.Box, Enrollment: id.Enrollment}
+			if err := prepareRootFloorDirs(r.OptDir); err != nil {
+				return err
+			}
 			for _, dir := range []string{rootFloorDir(r.OptDir), rootSeedsFloorDir(r.OptDir)} {
 				f, err := openRootProtocolFloors(dir, floorID, true)
 				if err != nil {
@@ -184,6 +199,85 @@ func migrateRootClaimAuthority(ctx context.Context, store release.Store, r Claim
 		}}
 		return m.run(ctx)
 	})
+}
+
+// prepareRootFloorDirs makes the two public floor directories, guard/moves
+// and guard/seeds, 0755 root:root whatever the operator shell's umask
+// (#317's class). rootstate creates a public directory with Mkdirat(0755)
+// and never chmods, so under umask 077 it comes out 0700 and rootstate's
+// public open refuses it; an interrupted earlier attempt (mkdir done, chmod
+// not) leaves the same. The migration runs this under its lock and
+// quiesce, before guardReady's first floor read, so a rerun repairs what an
+// earlier attempt left instead of refusing it forever; ready runs it again
+// before it opens the floors.
+//
+// Nothing is changed until the path to it has been checked: see
+// repairRootFloorDir.
+func prepareRootFloorDirs(opt string) error { return prepareRootFloorDirsOwned("/", opt, 0, 0) }
+
+// prepareRootFloorDirsOwned is prepareRootFloorDirs with the directory the
+// walk starts from and the owner every directory on it must have;
+// production passes / and root. Unprivileged tests pass a scratch directory
+// of their own and their own uid and gid, since the real ancestors of their
+// scratch are not theirs.
+func prepareRootFloorDirsOwned(base, opt string, uid, gid uint32) error {
+	for _, dir := range []string{rootFloorDir(opt), rootSeedsFloorDir(opt)} {
+		if err := repairRootFloorDir(base, dir, uid, gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// repairRootFloorDir walks from base to dir by descriptor (walkNoFollowDir,
+// consoleDir's walk) before it changes anything. Every directory from base
+// to dir's parent must be a real directory, not a symlink, owned by uid and
+// not writable by group or others. Only then is dir made, if it is missing,
+// by Mkdirat beneath that checked parent; it is opened with O_NOFOLLOW, must
+// be a directory owned by uid and gid, and is Fchmodded to 0755. A symlink
+// or a missing directory on the way, an untrusted ancestor, or a dir that is
+// a symlink, a file or another owner's refuses, and nothing is made or
+// changed.
+func repairRootFloorDir(base, dir string, uid, gid uint32) error {
+	refuse := func(err error) error { return &os.PathError{Op: "repair", Path: dir, Err: err} }
+	if !filepath.IsAbs(base) || filepath.Clean(base) != base || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return refuse(os.ErrPermission)
+	}
+	rel, err := filepath.Rel(base, dir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return refuse(os.ErrPermission)
+	}
+	check := func(fd int, last bool) error {
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != uid || !last && st.Mode&0o022 != 0 || last && st.Gid != gid {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	fd, err := walkNoFollowDir(base, strings.Split(rel, "/"), func(last bool) bool { return last }, check)
+	if err != nil {
+		return refuse(err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return refuse(err)
+	}
+	if st.Mode&07777 != 0755 {
+		if err := unix.Fchmod(fd, 0755); err != nil {
+			return refuse(err)
+		}
+		if err := unix.Fstat(fd, &st); err != nil {
+			return refuse(err)
+		}
+	}
+	if st.Mode&07777 != 0755 {
+		return refuse(os.ErrPermission)
+	}
+	return nil
 }
 
 func migrationExecutionEmpty(state rootstate.Store) error {

@@ -58,7 +58,7 @@ func (owners ClaimOwnerBindings) claimEvidenceCoordinator(ctx context.Context, s
 	if mode == "instance-control" {
 		var err error
 		if owners.cleanupEnrollment != nil {
-			if owners.cleanupEnrollment.actor != actor {
+			if !hostbox.SameBinding(owners.cleanupEnrollment.actor, actor) {
 				return nil, ErrClaimStopIdentity
 			}
 			err = owners.cleanupEnrollment.configureSigner(ctx, stop, owners.EvidenceKey)

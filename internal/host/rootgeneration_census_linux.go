@@ -99,7 +99,7 @@ func productionGenerationKernelCensus(ctx context.Context) (boot, digest string,
 	records, _ := ctx.Value(generationCensusReservationsKey{}).([]release.GenerationReservation)
 	return generationCensusRetry(ctx, func(ctx context.Context) (string, string, error) {
 		service, recheck := generationServiceReader(ctx)
-		return (generationKernel{proc: "/proc", cgroups: "/sys/fs/cgroup", contained: records, service: service, recheck: recheck}).census(ctx, tree)
+		return (generationKernel{proc: "/proc", cgroups: "/sys/fs/cgroup", contained: records, service: service, recheck: recheck, parent: generationCensusParent(ctx)}).census(ctx, tree)
 	})
 }
 

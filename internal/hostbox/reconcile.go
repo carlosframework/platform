@@ -332,6 +332,7 @@ func (r Reconciler) installWithWork(ctx context.Context, selected RecordSelectio
 	if err != nil {
 		return err
 	}
+	work = installationWork(work)
 	local := r.Local
 	local.Guard = guard
 	check := func(c *hostclaim.Claim) error {

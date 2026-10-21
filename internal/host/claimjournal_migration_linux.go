@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -300,25 +301,78 @@ func quiesceLegacyClaimJournals(ctx context.Context) (func(), error) {
 		release()
 		return nil, err
 	}
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
+	if err = scanQuiesceProcs("/proc", uid, os.Getpid()); err != nil {
 		release()
 		return nil, err
 	}
+	return release, nil
+}
+
+// scanQuiesceProcs refuses while any process runs as the service uid, except
+// this migration's own direct children: journal-migrate holds the registry
+// through a child it runs as the service user (openServiceRegistry), and
+// counting that child would make the migration refuse itself every time. The
+// refusal names the process it found.
+func scanQuiesceProcs(procDir string, uid, self int) error {
+	entries, err := os.ReadDir(procDir)
+	if err != nil {
+		return err
+	}
 	for _, entry := range entries {
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
 			continue
 		}
 		var st unix.Stat_t
-		if err = unix.Stat("/proc/"+entry.Name(), &st); errors.Is(err, unix.ENOENT) {
+		if err = unix.Stat(filepath.Join(procDir, entry.Name()), &st); errors.Is(err, unix.ENOENT) {
 			continue
 		}
-		if err != nil || int(st.Uid) == uid {
-			release()
-			return nil, errors.Join(err, hostbox.ErrTypedJournal)
+		if err != nil {
+			return errors.Join(err, hostbox.ErrTypedJournal)
 		}
+		if int(st.Uid) != uid {
+			continue
+		}
+		ppid, perr := procParent(filepath.Join(procDir, entry.Name(), "stat"))
+		if errors.Is(perr, os.ErrNotExist) {
+			continue
+		}
+		if perr == nil && ppid == self {
+			continue
+		}
+		return errors.Join(errors.New("service-user process "+strconv.Itoa(pid)+" is still running"), perr, hostbox.ErrTypedJournal)
 	}
-	return release, nil
+	return nil
+}
+
+// procParent reads the parent pid from a /proc/<pid>/stat file. The command
+// name is parenthesised and may contain spaces, so the fields after the last
+// ')' are read: state, then ppid.
+func procParent(statPath string) (int, error) {
+	raw, err := os.ReadFile(statPath)
+	if err != nil {
+		return 0, err
+	}
+	ppid, err := procStatParent(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", statPath, err)
+	}
+	return ppid, nil
+}
+
+// procStatParent parses the ppid from a /proc stat line. The quiesce scan
+// and the generation census share it, so their own-child rule is one rule.
+func procStatParent(raw []byte) (int, error) {
+	s := string(raw)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0, errors.New("malformed stat")
+	}
+	fields := strings.Fields(s[i+1:])
+	if len(fields) < 2 {
+		return 0, errors.New("malformed stat")
+	}
+	return strconv.Atoi(fields[1])
 }
 
 func recoverLegacyClaimEdgeMask(ctx context.Context) error {

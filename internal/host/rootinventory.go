@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -64,7 +63,10 @@ func (h ClaimRootHTTP) commitRootInventoryPending(ctx context.Context, q hostbox
 	}
 	in, t := q.Inventory, q.Target
 	in.Entries = append([]hostbox.StopInventoryEntry(nil), in.Entries...)
-	if q.Op != "inventory-write" || !in.Complete || in.Box != actor.Box || in.Enrollment != actor.Enrollment || in.DirectoryRevision != strconv.FormatUint(actor.Revision, 10) || t.Host != in.Host || t.Incarnation != in.Incarnation || t.Stamp != in.InstallationStamp || t.Box != actor.Box || t.Enrollment != actor.Enrollment || t.ClaimETag == "" || q.RecordKey == "" || q.RecordETag == "" {
+	// The inventory's stamp is validated against the fresh binding; a target
+	// stamp, when the agent sends one, must name that same binding before
+	// any intent is persisted (fix round 1, finding 2).
+	if q.Op != "inventory-write" || !in.Complete || in.Box != actor.Box || in.Enrollment != actor.Enrollment || in.DirectoryRevision != actor.Binding || (t.DirectoryRevision != "" && t.DirectoryRevision != in.DirectoryRevision) || t.Host != in.Host || t.Incarnation != in.Incarnation || t.Stamp != in.InstallationStamp || t.Box != actor.Box || t.Enrollment != actor.Enrollment || t.ClaimETag == "" || q.RecordKey == "" || q.RecordETag == "" {
 		return out, hostbox.ErrChanged
 	}
 	observed, err := hostclaim.Read(ctx, h.Stop.Coordinator.Evidence, in.Host)
@@ -360,6 +362,67 @@ func (h ClaimRootHTTP) verifyNewInventoryIdentities(prior, next hostbox.StopInve
 	return nil
 }
 
+// obsoleteIntent reports whether a pending intent was stamped under a binding
+// other than the startup binding. Its stamp is validated binding evidence
+// only: an inventory's own stamp (checked against the fresh binding before
+// the intent was persisted) or a rebind's successor stamp (likewise). An
+// agent-sent target stamp is never consulted (fix round 1, finding 2).
+// Replaying an obsolete intent would compare the old binding with today's
+// authority; it is settled instead (N3).
+func (h ClaimRootHTTP) obsoleteIntent(stamp string) bool {
+	return h.startupBinding != "" && stamp != h.startupBinding
+}
+
+// settleObsoleteIntent settles an obsolete pending intent through the
+// guard's SettleObsoleteRootInventory (same host lock, exact intent bytes),
+// whatever the claim says now: the binding difference alone supersedes it.
+// The installation is quarantined and marked settled: it stays refused for
+// execution and new work, because every fresh comparison needs the new
+// binding, and the migration census at root's next start still inspects it,
+// so cleanup and migration startup are not blocked (fix round 1, finding 1).
+// applied says whether root's interrupted commit had already landed the
+// intent in the inventory; the guard then records the installation that
+// commit would have recorded, so guard and inventory agree. A settlement
+// failure is logged and leaves the intent pending, as any recovery failure
+// does. It never consults InventoryActor, so a quarantined box settles its
+// own leftovers.
+//
+// Cold-handover barriers (roster binding B3) are not pending installations
+// and are not settled here: RecoverPending's cold handover recovery settles
+// them (hostbox ColdHandover.Obsolete, hostguard
+// SettleObsoleteColdHandover) with the same startup binding.
+func (h ClaimRootHTTP) settleObsoleteIntent(ctx context.Context, host string, raw []byte, kind, stamped string, applied func(context.Context, hostguard.RootInstallation) (bool, error)) {
+	err := h.Stop.Coordinator.Guard.SettleObsoleteRootInventory(ctx, host, raw, applied)
+	log.Printf("instance-control: %s: obsolete pending %s intent: stamped %s current %s", host, kind, stamped, h.startupBinding)
+	if err != nil {
+		log.Printf("instance-control: %s: obsolete pending %s intent not settled: %v", host, kind, err)
+	}
+}
+
+// inventoryIntentApplied reports whether q, an interrupted inventory write,
+// already landed in the inventory: the pending installation's inventory is
+// at q's revision and names q as its last request, the test the pending
+// replay makes (commitRootInventoryPending's applied).
+func (h ClaimRootHTTP) inventoryIntentApplied(q hostbox.JournalRequest) func(context.Context, hostguard.RootInstallation) (bool, error) {
+	return func(ctx context.Context, pending hostguard.RootInstallation) (bool, error) {
+		if h.Journals == nil || h.Journals.Inventory == nil {
+			return false, hostbox.ErrUnsupported
+		}
+		saved, err := h.Journals.Inventory.SnapshotRequest(ctx, hostguard.FenceTarget{Host: pending.Host, Incarnation: pending.Incarnation, Stamp: pending.Stamp})
+		if err != nil {
+			return false, err
+		}
+		return saved.Revision == q.Revision+1 && saved.LastRequest == q.ID && saved.Revision == pending.InventoryRevision, nil
+	}
+}
+
+// rebindIntentUnapplied: a recovery rebind's commit writes only the
+// successor's inventory, so the predecessor the record keeps still agrees
+// with its own inventory; the record keeps it.
+func rebindIntentUnapplied(context.Context, hostguard.RootInstallation) (bool, error) {
+	return false, nil
+}
+
 func (h ClaimRootHTTP) recoverRootInventory(ctx context.Context) error {
 	authority := h.Stop.Coordinator.Guard.Root
 	if authority == nil {
@@ -375,13 +438,17 @@ func (h ClaimRootHTTP) recoverRootInventory(ctx context.Context) error {
 			return err
 		}
 		if recovery.Recovery != nil {
+			if next := recovery.Recovery.Next; h.obsoleteIntent(next.DirectoryRevision) {
+				h.settleObsoleteIntent(ctx, next.Host, raw, "rebind", next.DirectoryRevision, rebindIntentUnapplied)
+				continue
+			}
 			if err = h.rebindRecoveryInventory(ctx, *recovery.Recovery); err != nil {
 				n := recovery.Recovery.Next
 				if errors.Is(err, hostbox.ErrChanged) {
 					err = errors.Join(err, h.Stop.Coordinator.Guard.AbandonRootInventory(ctx, n.Host, raw, func(c *hostclaim.Claim) bool {
 						fresh, e := hostclaim.Read(ctx, h.Stop.Coordinator.Evidence, n.Host)
 						return e == nil && fresh.Claim != nil && reflect.DeepEqual(c, fresh.Claim) && fresh.ETag != n.ETag
-					}))
+					}, rebindIntentUnapplied))
 				}
 				log.Printf("instance-control: %s: %v", n.Host, err)
 			}
@@ -396,6 +463,10 @@ func (h ClaimRootHTTP) recoverRootInventory(ctx context.Context) error {
 		} else if settleErr != nil {
 			return settleErr
 		}
+		if h.obsoleteIntent(q.Inventory.DirectoryRevision) {
+			h.settleObsoleteIntent(ctx, q.Target.Host, raw, "inventory", q.Inventory.DirectoryRevision, h.inventoryIntentApplied(q))
+			continue
+		}
 		if _, err = h.withRootInventoryHistory(ctx, q, true); err != nil {
 			if errors.Is(err, hostbox.ErrChanged) || errors.Is(err, hostbox.ErrJournalUncertain) {
 				err = errors.Join(err, h.Stop.Coordinator.Guard.AbandonRootInventory(ctx, q.Target.Host, raw, func(c *hostclaim.Claim) bool {
@@ -405,7 +476,7 @@ func (h ClaimRootHTTP) recoverRootInventory(ctx context.Context) error {
 					}
 					_, recordETag, recordErr := h.Stop.Coordinator.Evidence.Get(ctx, q.RecordKey)
 					return recordErr == nil && recordETag != q.RecordETag || fresh.ETag != q.Target.ClaimETag || c.Holder == nil || c.Holder.Incarnation != q.Target.Incarnation || c.Holder.Stamp != q.Target.Stamp || c.Holder.Session != q.Target.Session || c.Op.ID != q.Target.Op || c.Op.Phase != q.Target.Phase || errors.Is(err, hostbox.ErrJournalUncertain)
-				}))
+				}, h.inventoryIntentApplied(q)))
 			}
 			log.Printf("instance-control: %s: %v", q.Target.Host, err)
 		}

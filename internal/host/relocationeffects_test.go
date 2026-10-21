@@ -92,7 +92,7 @@ func effectsFixture(t *testing.T) (*RelocationEffects, hostclaim.Observed, *[]st
 			return execctl.State{Binding: execctl.Binding{Host: "shop.example", Incarnation: "inc", Op: "rel-1", Enrollment: "enr", BootID: "boot", ControllerID: "c9"}, LeaseETag: "lease-1", Expires: exp}, nil
 		},
 		Identity: func(context.Context) (RelocationIdentity, error) {
-			return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 4}, BootID: "boot", ControllerID: "ctl", PID: 100, ProcessStart: "5000"}, nil
+			return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 4, Binding: "4"}, BootID: "boot", ControllerID: "ctl", PID: 100, ProcessStart: "5000"}, nil
 		},
 		Producers: func(context.Context, hostclaim.Observed) (StopDrainer, error) { return recordingDrain{calls}, nil },
 		WritersStopped: func(_ context.Context, o hostclaim.Observed) (ClaimWritersDrained, WritersStoppedEvidence, error) {
@@ -234,7 +234,7 @@ func TestRelocationReleaseReplaysOnlyRecordedPositions(t *testing.T) {
 	t.Run("an identity without its process", func(t *testing.T) {
 		e, obs, calls, _ := effectsFixture(t)
 		e.Identity = func(context.Context) (RelocationIdentity, error) {
-			return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 4}, BootID: "boot", ControllerID: "ctl"}, nil
+			return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 4, Binding: "4"}, BootID: "boot", ControllerID: "ctl"}, nil
 		}
 		if _, err := e.Release(context.Background(), obs); !errors.Is(err, ErrClaimStopUnavailable) || len(*calls) != 0 {
 			t.Fatalf("released without a process identity: %v ran %v", err, *calls)
@@ -286,7 +286,7 @@ func TestReleaseNeverReturnsBeforeRootsReceipt(t *testing.T) {
 	// (same boot, same controller); the retry still names the
 	// revision the stop was flushed under.
 	e.Identity = func(context.Context) (RelocationIdentity, error) {
-		return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 5}, BootID: "boot", ControllerID: "ctl", PID: 100, ProcessStart: "5000"}, nil
+		return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 5, Binding: "5"}, BootID: "boot", ControllerID: "ctl", PID: 100, ProcessStart: "5000"}, nil
 	}
 	r, err := e.Release(context.Background(), obs)
 	if err != nil || r.FinalTXID != 41 || r.ManifestSeq != 8 {
@@ -320,7 +320,7 @@ func TestReleaseAfterARestartRecoversTheRecordedOwner(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.Identity = func(context.Context) (RelocationIdentity, error) {
-			return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 5}, BootID: "boot-2", ControllerID: "ctl-2", PID: 200, ProcessStart: "9000"}, nil
+			return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 5, Binding: "5"}, BootID: "boot-2", ControllerID: "ctl-2", PID: 200, ProcessStart: "9000"}, nil
 		}
 		var asked StopRequest
 		recovery := false
@@ -351,7 +351,7 @@ func TestReleaseAfterARestartRecoversTheRecordedOwner(t *testing.T) {
 		}
 		*calls = nil
 		e.Identity = func(context.Context) (RelocationIdentity, error) {
-			return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 4}, BootID: "boot", ControllerID: "ctl", PID: 101, ProcessStart: "6000"}, nil
+			return RelocationIdentity{Actor: hostbox.Actor{Box: "src", Enrollment: "enr", Revision: 4, Binding: "4"}, BootID: "boot", ControllerID: "ctl", PID: 101, ProcessStart: "6000"}, nil
 		}
 		var asked StopRequest
 		recovery := false

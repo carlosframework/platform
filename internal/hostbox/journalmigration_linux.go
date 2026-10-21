@@ -198,6 +198,12 @@ func (s *JournalService) MigrateLegacy(ctx context.Context, legacy, box, enrollm
 	if err != nil {
 		return err
 	}
+	// A box that never ran the legacy claim writer has no legacy directory
+	// at all (leo, 2026-10-19). The copy names each missing file instead of
+	// "absent"; both say there is nothing to import.
+	if files == "absent" && copied == legacyNoJournals {
+		copied = files
+	}
 	// The rows came from exactly the bytes the identity names: the digests
 	// are of the copies themselves, not of a later re-read.
 	if copied != files {
@@ -386,6 +392,10 @@ func legacyJournalFiles(legacy string) (string, int, error) {
 	}
 	return strings.Join(parts, "/"), present, nil
 }
+
+// legacyNoJournals is readLegacyJournals' identity when neither legacy
+// journal nor its write-ahead log exists.
+const legacyNoJournals = "launches.db:-/launches.db-wal:-/inventory.db:-/inventory.db-wal:-"
 
 // legacyRowsDigest is the order-independent digest of the canonical rows.
 func legacyRowsDigest(launches []LaunchInventory, inventories map[string]StopInventory) string {

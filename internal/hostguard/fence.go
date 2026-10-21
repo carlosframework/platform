@@ -35,6 +35,13 @@ type FenceTarget struct {
 	ControllerID      string `json:"controller_id"`
 	ClaimETag         string `json:"claim_etag"`
 	DirectoryRevision string `json:"directory_revision"`
+	// RosterRevision is the roster write counter the stop's requester read,
+	// persisted with the fence before any stop effect. It is the one source of
+	// a stop receipt's directory_revision numeral (roster binding N1); the
+	// installation's binding is DirectoryRevision. It is receipt data only:
+	// retry authority ignores it (sameAuthority) and the journal v1 tuple
+	// never hashes it.
+	RosterRevision uint64 `json:"roster_revision,omitempty"`
 }
 
 func (t FenceTarget) validate(host string) error {
@@ -51,6 +58,10 @@ func (t FenceTarget) sameAuthority(other FenceTarget) bool {
 	// A bookkeeping CAS must not replace the persisted fence or its evidence.
 	t.ClaimETag, other.ClaimETag = "", ""
 	t.ClaimGen, other.ClaimGen = 0, 0
+	// The receipt numeral is the roster write counter at the request, which
+	// unrelated roster writes move between retries of one stop. The persisted
+	// target keeps the original numeral; a retry never replaces it (B2).
+	t.RosterRevision, other.RosterRevision = 0, 0
 	return t == other
 }
 

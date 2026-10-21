@@ -1,0 +1,251 @@
+root	type	owner	mode	size	nlink	path	link_target
+/data	d	carlos:carlos	750	4096	16	.	
+/data	d	carlos:carlos	2770	4096	2	hostguard	
+/data	f	carlos:carlos	644	21	1	stage-requested	
+/data	d	carlos:carlos	755	4096	3	carlos	
+/data	d	carlos:carlos	755	4096	2	carlos/geoip	
+/data	f	carlos:carlos	644	2	1	carlos/geoip/current	
+/data	f	root:root	644	0	1	restart-marks.json.lock	
+/data	d	carlos:carlos	755	4096	2	zdd	
+/data	f	carlos:carlos	644	67	1	zdd/generations.json	
+/data	f	carlos:carlos	644	4	1	zdd/generations.seq	
+/data	f	root:root	644	198	1	restart-marks.json	
+/data	d	root:root	755	4096	2	programs	
+/data	f	root:root	644	37	1	programs/wakecheck.dev.carlosframework.com.json	
+/data	f	root:root	644	37	1	programs/claimtrial.dev.carlosframework.com.json	
+/data	d	carlos:carlos	750	4096	2	relay	
+/data	d	carlos:carlos	750	4096	2	acme	
+/data	f	carlos:carlos	600	5084	1	acme/platform.dev.carlosframework.com	
+/data	f	carlos:carlos	600	7375	1	acme/tunnel.dev.carlosframework.com+rsa	
+/data	f	carlos:carlos	600	5064	1	acme/proof2.dev.oncarlos.com	
+/data	f	carlos:carlos	600	5064	1	acme/website.dev.oncarlos.com	
+/data	f	carlos:carlos	600	5060	1	acme/proof.dev.oncarlos.com	
+/data	f	carlos:carlos	600	7379	1	acme/platform.dev.carlosframework.com+rsa	
+/data	f	carlos:carlos	600	5080	1	acme/tunnel.dev.carlosframework.com	
+/data	f	carlos:carlos	600	7346	1	acme/proof2.dev.oncarlos.com+rsa	
+/data	f	carlos:carlos	600	7379	1	acme/wakecheck.dev.carlosframework.com+rsa	
+/data	f	carlos:carlos	600	5076	1	acme/helloworld.dev.oncarlos.com	
+/data	f	carlos:carlos	600	5100	1	acme/appsdomain-check.bab.dev.oncarlos.com	
+/data	f	carlos:carlos	600	5100	1	acme/rollcheck-0261.dev.carlosframework.com	
+/data	f	carlos:carlos	600	227	1	acme/acme_account+key	
+/data	f	carlos:carlos	600	5092	1	acme/claimtrial.dev.carlosframework.com	
+/data	f	carlos:carlos	600	5088	1	acme/wakecheck.dev.carlosframework.com	
+/data	f	carlos:carlos	600	5076	1	acme/proof.dev.carlosframework.com	
+/data	f	carlos:carlos	600	7367	1	acme/proof.dev.carlosframework.com+rsa	
+/data	f	carlos:carlos	644	4120032	1	registry.db-wal	
+/data	d	carlos:carlos	755	4096	3	system	
+/data	d	carlos:carlos	755	4096	2	system/router	
+/data	f	carlos:carlos	644	132	1	system/router/requested.json	
+/data	d	carlos:carlos	2770	4096	2	.parked	
+/data	d	carlos:carlos	700	4096	5	instances	
+/data	d	carlos:carlos	700	4096	2	instances/_probe	
+/data	d	carlos:carlos	700	4096	3	instances/claimtrial.dev.carlosframework.com	
+/data	f	carlos:carlos	644	24752	1	instances/claimtrial.dev.carlosframework.com/claimtrial.dev.carlosframework.com.db-wal	
+/data	f	carlos:carlos	600	149	1	instances/claimtrial.dev.carlosframework.com/claimtrial.dev.carlosframework.com.env	
+/data	f	carlos:carlos	644	24576	1	instances/claimtrial.dev.carlosframework.com/claimtrial.dev.carlosframework.com.db	
+/data	d	carlos:carlos	700	4096	3	instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream	
+/data	d	carlos:carlos	700	4096	3	instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream/ltx	
+/data	d	carlos:carlos	700	4096	2	instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream/ltx/0	
+/data	f	carlos:carlos	644	206	1	instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream/ltx/0/0000000000000076-0000000000000076.ltx	
+/data	f	carlos:carlos	644	805	1	instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream/ltx/0/0000000000000075-0000000000000075.ltx	
+/data	f	carlos:carlos	644	32768	1	instances/claimtrial.dev.carlosframework.com/claimtrial.dev.carlosframework.com.db-shm	
+/data	d	carlos:carlos	700	4096	3	instances/wakecheck.dev.carlosframework.com	
+/data	f	carlos:carlos	600	1136	1	instances/wakecheck.dev.carlosframework.com/launch.run.json	
+/data	f	carlos:carlos	600	149	1	instances/wakecheck.dev.carlosframework.com/wakecheck.dev.carlosframework.com.env	
+/data	f	carlos:carlos	644	32768	1	instances/wakecheck.dev.carlosframework.com/wakecheck.dev.carlosframework.com.db-shm	
+/data	f	carlos:carlos	644	16384	1	instances/wakecheck.dev.carlosframework.com/wakecheck.dev.carlosframework.com.db	
+/data	f	carlos:carlos	644	12392	1	instances/wakecheck.dev.carlosframework.com/wakecheck.dev.carlosframework.com.db-wal	
+/data	d	carlos:carlos	700	4096	3	instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream	
+/data	d	carlos:carlos	700	4096	3	instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx	
+/data	d	carlos:carlos	700	4096	2	instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx/0	
+/data	f	carlos:carlos	644	2945	1	instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx/0/0000000000000164-0000000000000164.ltx	
+/data	f	carlos:carlos	644	206	1	instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx/0/0000000000000163-0000000000000163.ltx	
+/data	f	carlos:carlos	644	206	1	instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx/0/0000000000000165-0000000000000165.ltx	
+/data	f	carlos:carlos	644	498	1	channel-first-seen.json	
+/data	f	carlos:carlos	644	102400	1	registry.db	
+/data	d	carlos:carlos	700	4096	5	.instances	
+/data	d	carlos:carlos	700	4096	2	.instances/_probe	
+/data	d	carlos:carlos	700	4096	3	.instances/claimtrial.dev.carlosframework.com	
+/data	f	carlos:carlos	644	24752	1	.instances/claimtrial.dev.carlosframework.com/claimtrial.dev.carlosframework.com.db-wal	
+/data	f	carlos:carlos	600	149	1	.instances/claimtrial.dev.carlosframework.com/claimtrial.dev.carlosframework.com.env	
+/data	f	carlos:carlos	644	24576	1	.instances/claimtrial.dev.carlosframework.com/claimtrial.dev.carlosframework.com.db	
+/data	d	carlos:carlos	700	4096	3	.instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream	
+/data	d	carlos:carlos	700	4096	3	.instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream/ltx	
+/data	d	carlos:carlos	700	4096	2	.instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream/ltx/0	
+/data	f	carlos:carlos	644	206	1	.instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream/ltx/0/0000000000000076-0000000000000076.ltx	
+/data	f	carlos:carlos	644	805	1	.instances/claimtrial.dev.carlosframework.com/.activator-claimtrial.dev.carlosframework.com.db-litestream/ltx/0/0000000000000075-0000000000000075.ltx	
+/data	f	carlos:carlos	644	32768	1	.instances/claimtrial.dev.carlosframework.com/claimtrial.dev.carlosframework.com.db-shm	
+/data	d	carlos:carlos	700	4096	3	.instances/wakecheck.dev.carlosframework.com	
+/data	f	carlos:carlos	600	1136	1	.instances/wakecheck.dev.carlosframework.com/launch.run.json	
+/data	f	carlos:carlos	600	149	1	.instances/wakecheck.dev.carlosframework.com/wakecheck.dev.carlosframework.com.env	
+/data	f	carlos:carlos	644	32768	1	.instances/wakecheck.dev.carlosframework.com/wakecheck.dev.carlosframework.com.db-shm	
+/data	f	carlos:carlos	644	16384	1	.instances/wakecheck.dev.carlosframework.com/wakecheck.dev.carlosframework.com.db	
+/data	f	carlos:carlos	644	12392	1	.instances/wakecheck.dev.carlosframework.com/wakecheck.dev.carlosframework.com.db-wal	
+/data	d	carlos:carlos	700	4096	3	.instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream	
+/data	d	carlos:carlos	700	4096	3	.instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx	
+/data	d	carlos:carlos	700	4096	2	.instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx/0	
+/data	f	carlos:carlos	644	2945	1	.instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx/0/0000000000000164-0000000000000164.ltx	
+/data	f	carlos:carlos	644	206	1	.instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx/0/0000000000000163-0000000000000163.ltx	
+/data	f	carlos:carlos	644	206	1	.instances/wakecheck.dev.carlosframework.com/.activator-wakecheck.dev.carlosframework.com.db-litestream/ltx/0/0000000000000165-0000000000000165.ltx	
+/data	f	carlos:carlos	644	31	1	system-update-requested	
+/data	f	carlos:carlos	644	32768	1	registry.db-shm	
+/data	d	carlos:carlos	755	4096	2	monitor	
+/data	f	carlos:carlos	644	102	1	monitor/alerts.json	
+/data	f	root:root	644	0	1	adopt-pass.lock	
+/data	d	carlos:carlos	2770	4096	2	.hostexec	
+/data	d	carlos:carlos	755	4096	2	.moves	
+/data	f	root:root	644	0	1	.moves/floor.lock	
+/data	f	carlos:carlos	644	34	1	.moves/floor.json	
+/data	f	carlos:carlos	644	8	1	.moves/floor.min-release	
+/data	f	carlos:carlos	644	108	1	swap-failures.json	
+/data	d	carlos:carlos	700	4096	2	layout	
+/opt/carlos	d	root:root	755	4096	5	.	
+/opt/carlos	f	root:root	755	49217698	1	carlos	
+/opt/carlos	f	root:root	644	8	1	carlos.prev.allowed	
+/opt/carlos	d	root:root	755	4096	3	versions	
+/opt/carlos	d	root:root	755	4096	2	versions/wc4	
+/opt/carlos	f	root:root	755	9437346	1	versions/wc4/claimtrial	
+/opt/carlos	f	root:root	755	9437346	1	versions/wc4/wakecheck	
+/opt/carlos	f	root:root	644	419	1	versions/wc4/wakecheck.manifest.json	
+/opt/carlos	f	root:root	644	424	1	versions/wc4/claimtrial.manifest.json	
+/opt/carlos	d	root:root	755	4096	4	system	
+/opt/carlos	d	root:root	755	4096	3	system/guard	
+/opt/carlos	f	root:root	755	49217698	1	system/guard/carlos	
+/opt/carlos	f	root:root	644	507	1	system/guard/policy.json	
+/opt/carlos	d	root:root	755	4096	2	system/guard/identities	
+/opt/carlos	f	root:root	644	1076	1	system/guard/identities/v0.28.4.json	
+/opt/carlos	d	root:root	755	4096	2	system/router	
+/opt/carlos	f	root:root	644	156	1	system/router/result.json	
+/opt/carlos	f	root:root	644	92	1	system/router/applied.json	
+/opt/carlos	f	root:root	644	39	1	system/router/seen.json	
+/opt/carlos	f	root:root	600	0	1	system/router/lock	
+/opt/carlos	f	root:root	644	1076	1	system/router/channel-identity.json	
+/opt/carlos	f	root:root	600	0	1	system/router/prev.lock	
+/opt/carlos	f	root:root	644	8	1	carlos.prev.version	
+/opt/carlos	f	root:root	755	49217698	1	carlos.prev	
+/opt/carlos	d	root:root	755	4096	2	live	
+/opt/carlos	l	root:root	777	35	1	live/claimtrial.dev.carlosframework.com	/opt/carlos/versions/wc4/claimtrial
+/opt/carlos	l	root:root	777	34	1	live/wakecheck.dev.carlosframework.com	/opt/carlos/versions/wc4/wakecheck
+/etc/systemd/system	d	root:root	755	4096	21	.	
+/etc/systemd/system	f	root:root	644	873	1	run-carlos-logs.mount	
+/etc/systemd/system	d	root:root	755	4096	2	sshd.service.wants	
+/etc/systemd/system	l	root:root	777	43	1	sshd.service.wants/sshd-keygen.service	/usr/lib/systemd/system/sshd-keygen.service
+/etc/systemd/system	d	root:root	755	4096	2	network-online.target.wants	
+/etc/systemd/system	l	root:root	777	60	1	network-online.target.wants/systemd-networkd-wait-online.service	/usr/lib/systemd/system/systemd-networkd-wait-online.service
+/etc/systemd/system	f	root:root	644	2701	1	carlos-restore-verify.service	
+/etc/systemd/system	d	root:root	755	4096	2	sysinit.target.wants	
+/etc/systemd/system	l	root:root	777	49	1	sysinit.target.wants/systemd-timesyncd.service	/usr/lib/systemd/system/systemd-timesyncd.service
+/etc/systemd/system	l	root:root	777	46	1	sysinit.target.wants/systemd-pstore.service	/usr/lib/systemd/system/systemd-pstore.service
+/etc/systemd/system	l	root:root	777	48	1	sysinit.target.wants/systemd-resolved.service	/usr/lib/systemd/system/systemd-resolved.service
+/etc/systemd/system	l	root:root	777	57	1	sysinit.target.wants/systemd-network-generator.service	/usr/lib/systemd/system/systemd-network-generator.service
+/etc/systemd/system	l	root:root	777	40	1	sysinit.target.wants/apparmor.service	/usr/lib/systemd/system/apparmor.service
+/etc/systemd/system	f	root:root	644	1719	1	data-instances.mount	
+/etc/systemd/system	d	root:root	755	4096	2	getty.target.wants	
+/etc/systemd/system	l	root:root	777	38	1	getty.target.wants/getty@tty1.service	/usr/lib/systemd/system/getty@.service
+/etc/systemd/system	f	root:root	644	3682	1	carlos-system-recover.service	
+/etc/systemd/system	d	root:root	755	4096	2	hybrid-sleep.target.wants	
+/etc/systemd/system	l	root:root	777	43	1	hybrid-sleep.target.wants/grub-common.service	/usr/lib/systemd/system/grub-common.service
+/etc/systemd/system	d	root:root	755	4096	2	suspend.target.wants	
+/etc/systemd/system	l	root:root	777	43	1	suspend.target.wants/grub-common.service	/usr/lib/systemd/system/grub-common.service
+/etc/systemd/system	d	root:root	755	4096	2	sockets.target.wants	
+/etc/systemd/system	l	root:root	777	36	1	sockets.target.wants/uuidd.socket	/usr/lib/systemd/system/uuidd.socket
+/etc/systemd/system	l	root:root	777	47	1	sockets.target.wants/systemd-networkd.socket	/usr/lib/systemd/system/systemd-networkd.socket
+/etc/systemd/system	l	root:root	777	50	1	sockets.target.wants/carlos-instance-control.socket	/etc/systemd/system/carlos-instance-control.socket
+/etc/systemd/system	f	root:root	644	9561	1	carlos-instance@.service	
+/etc/systemd/system	f	root:root	644	7826	1	carlos-instance-gen@.service	
+/etc/systemd/system	l	root:root	777	48	1	dbus-org.freedesktop.network1.service	/usr/lib/systemd/system/systemd-networkd.service
+/etc/systemd/system	l	root:root	777	35	1	sshd.service	/usr/lib/systemd/system/ssh.service
+/etc/systemd/system	d	root:root	755	4096	2	carlos-system-update.service.d	
+/etc/systemd/system	f	root:root	644	87	1	carlos-system-update.service.d/90-host-floor.conf	
+/etc/systemd/system	f	root:root	644	626	1	carlos-system-join.path	
+/etc/systemd/system	f	root:root	644	1924	1	carlos-app@.socket	
+/etc/systemd/system	d	root:root	755	4096	2	timers.target.wants	
+/etc/systemd/system	l	root:root	777	32	1	timers.target.wants/fstrim.timer	/lib/systemd/system/fstrim.timer
+/etc/systemd/system	l	root:root	777	40	1	timers.target.wants/dpkg-db-backup.timer	/lib/systemd/system/dpkg-db-backup.timer
+/etc/systemd/system	l	root:root	777	43	1	timers.target.wants/apt-daily-upgrade.timer	/lib/systemd/system/apt-daily-upgrade.timer
+/etc/systemd/system	l	root:root	777	41	1	timers.target.wants/e2scrub_all.timer	/usr/lib/systemd/system/e2scrub_all.timer
+/etc/systemd/system	l	root:root	777	36	1	timers.target.wants/man-db.timer	/usr/lib/systemd/system/man-db.timer
+/etc/systemd/system	l	root:root	777	38	1	timers.target.wants/carlos-adopt.timer	/etc/systemd/system/carlos-adopt.timer
+/etc/systemd/system	l	root:root	777	35	1	timers.target.wants/apt-daily.timer	/lib/systemd/system/apt-daily.timer
+/etc/systemd/system	f	root:root	644	1930	1	carlos-config-sync.service	
+/etc/systemd/system	f	root:root	644	616	1	carlos-instance-control.socket	
+/etc/systemd/system	f	root:root	644	9020	1	carlos-instance-cmd@.service	
+/etc/systemd/system	f	root:root	644	2849	1	carlos-hibernate-verify.service	
+/etc/systemd/system	f	root:root	644	2310	1	carlos-stage.service	
+/etc/systemd/system	l	root:root	777	49	1	dbus-org.freedesktop.timesync1.service	/usr/lib/systemd/system/systemd-timesyncd.service
+/etc/systemd/system	f	root:root	644	1294	1	carlos-relay.service	
+/etc/systemd/system	f	root:root	644	1295	1	carlos-stage.path	
+/etc/systemd/system	f	root:root	644	1436	1	carlos-system-join.service	
+/etc/systemd/system	f	root:root	644	2275	1	carlos-instance-control.service	
+/etc/systemd/system	f	root:root	644	9611	1	carlos-instance-seed@.service	
+/etc/systemd/system	f	root:root	644	475	1	carlos-hibernate-verify.timer	
+/etc/systemd/system	f	root:root	644	3229	1	carlos-app@.service	
+/etc/systemd/system	d	root:root	755	4096	2	hibernate.target.wants	
+/etc/systemd/system	l	root:root	777	43	1	hibernate.target.wants/grub-common.service	/usr/lib/systemd/system/grub-common.service
+/etc/systemd/system	f	root:root	644	881	1	carlos.slice	
+/etc/systemd/system	d	root:root	755	4096	2	sshd@.service.wants	
+/etc/systemd/system	l	root:root	777	43	1	sshd@.service.wants/sshd-keygen.service	/usr/lib/systemd/system/sshd-keygen.service
+/etc/systemd/system	f	root:root	644	3973	1	carlos-system-update.service	
+/etc/systemd/system	d	root:root	755	4096	2	carlos-system-recover.service.d	
+/etc/systemd/system	f	root:root	644	89	1	carlos-system-recover.service.d/90-host-floor.conf	
+/etc/systemd/system	f	root:root	644	482	1	carlos-instances.slice	
+/etc/systemd/system	d	root:root	755	4096	2	cloud-config.target.wants	
+/etc/systemd/system	l	root:root	777	50	1	cloud-config.target.wants/cloud-init-hotplugd.socket	/usr/lib/systemd/system/cloud-init-hotplugd.socket
+/etc/systemd/system	f	root:root	644	1364	1	carlos-adopt.service	
+/etc/systemd/system	f	root:root	644	7134	1	carlos-instance-probe.service	
+/etc/systemd/system	f	root:root	644	2233	1	carlos-restart.service	
+/etc/systemd/system	f	root:root	644	1339	1	carlos-restart.path	
+/etc/systemd/system	f	root:root	644	9583	1	carlos-instance-sidecar@.service	
+/etc/systemd/system	d	root:root	755	4096	2	cloud-init.target.wants	
+/etc/systemd/system	l	root:root	777	47	1	cloud-init.target.wants/cloud-init-main.service	/usr/lib/systemd/system/cloud-init-main.service
+/etc/systemd/system	l	root:root	777	50	1	cloud-init.target.wants/cloud-init-network.service	/usr/lib/systemd/system/cloud-init-network.service
+/etc/systemd/system	l	root:root	777	44	1	cloud-init.target.wants/cloud-config.service	/usr/lib/systemd/system/cloud-config.service
+/etc/systemd/system	l	root:root	777	48	1	cloud-init.target.wants/cloud-init-local.service	/usr/lib/systemd/system/cloud-init-local.service
+/etc/systemd/system	l	root:root	777	43	1	cloud-init.target.wants/cloud-final.service	/usr/lib/systemd/system/cloud-final.service
+/etc/systemd/system	f	root:root	644	5218	1	carlos-edge.service	
+/etc/systemd/system	f	root:root	644	1323	1	carlos-litestream.service	
+/etc/systemd/system	l	root:root	777	48	1	dbus-org.freedesktop.resolve1.service	/usr/lib/systemd/system/systemd-resolved.service
+/etc/systemd/system	f	root:root	644	419	1	carlos-adopt.timer	
+/etc/systemd/system	d	root:root	755	4096	2	suspend-then-hibernate.target.wants	
+/etc/systemd/system	l	root:root	777	43	1	suspend-then-hibernate.target.wants/grub-common.service	/usr/lib/systemd/system/grub-common.service
+/etc/systemd/system	d	root:root	755	4096	2	multi-user.target.wants	
+/etc/systemd/system	l	root:root	777	41	1	multi-user.target.wants/run-carlos-logs.mount	/etc/systemd/system/run-carlos-logs.mount
+/etc/systemd/system	l	root:root	777	40	1	multi-user.target.wants/data-instances.mount	/etc/systemd/system/data-instances.mount
+/etc/systemd/system	l	root:root	777	49	1	multi-user.target.wants/carlos-system-recover.service	/etc/systemd/system/carlos-system-recover.service
+/etc/systemd/system	l	root:root	777	44	1	multi-user.target.wants/e2scrub_reap.service	/usr/lib/systemd/system/e2scrub_reap.service
+/etc/systemd/system	l	root:root	777	40	1	multi-user.target.wants/remote-fs.target	/usr/lib/systemd/system/remote-fs.target
+/etc/systemd/system	l	root:root	777	43	1	multi-user.target.wants/grub-common.service	/usr/lib/systemd/system/grub-common.service
+/etc/systemd/system	l	root:root	777	43	1	multi-user.target.wants/carlos-system-join.path	/etc/systemd/system/carlos-system-join.path
+/etc/systemd/system	l	root:root	777	48	1	multi-user.target.wants/amazon-ssm-agent.service	/usr/lib/systemd/system/amazon-ssm-agent.service
+/etc/systemd/system	l	root:root	777	48	1	multi-user.target.wants/systemd-networkd.service	/usr/lib/systemd/system/systemd-networkd.service
+/etc/systemd/system	l	root:root	777	40	1	multi-user.target.wants/carlos-relay.service	/etc/systemd/system/carlos-relay.service
+/etc/systemd/system	l	root:root	777	37	1	multi-user.target.wants/carlos-stage.path	/etc/systemd/system/carlos-stage.path
+/etc/systemd/system	l	root:root	777	35	1	multi-user.target.wants/ssh.service	/usr/lib/systemd/system/ssh.service
+/etc/systemd/system	l	root:root	777	51	1	multi-user.target.wants/unattended-upgrades.service	/usr/lib/systemd/system/unattended-upgrades.service
+/etc/systemd/system	l	root:root	777	39	1	multi-user.target.wants/carlos-restart.path	/etc/systemd/system/carlos-restart.path
+/etc/systemd/system	l	root:root	777	39	1	multi-user.target.wants/carlos-edge.service	/etc/systemd/system/carlos-edge.service
+/etc/systemd/system	l	root:root	777	45	1	multi-user.target.wants/carlos-system-update.path	/etc/systemd/system/carlos-system-update.path
+/etc/systemd/system	l	root:root	777	46	1	multi-user.target.wants/run-carlos-instances.mount	/etc/systemd/system/run-carlos-instances.mount
+/etc/systemd/system	l	root:root	777	37	1	multi-user.target.wants/carlos-adopt.path	/etc/systemd/system/carlos-adopt.path
+/etc/systemd/system	f	root:root	644	473	1	carlos-system-update.path	
+/etc/systemd/system	f	root:root	644	881	1	run-carlos-instances.mount	
+/etc/systemd/system	d	root:root	755	4096	2	ssh.socket.wants	
+/etc/systemd/system	l	root:root	777	43	1	ssh.socket.wants/sshd-keygen.service	/usr/lib/systemd/system/sshd-keygen.service
+/etc/systemd/system	f	root:root	644	302	1	carlos-restore-verify.timer	
+/etc/systemd/system	f	root:root	644	941	1	carlos-adopt.path	
+/etc/systemd/system	d	root:root	755	4096	2	ssh.service.wants	
+/etc/systemd/system	l	root:root	777	43	1	ssh.service.wants/sshd-keygen.service	/usr/lib/systemd/system/sshd-keygen.service
+/etc/systemd/system	d	root:root	755	4096	2	carlos-edge.service.d	
+/etc/systemd/system	f	root:root	644	168	1	carlos-edge.service.d/90-host-floor.conf	
+/etc/carlos	d	root:root	755	4096	4	.	
+/etc/carlos	d	root:root	755	4096	2	apps	
+/etc/carlos	f	root:root	600	350	1	host.env	
+/etc/carlos	f	root:root	600	0	1	.claims-activation.lock	
+/etc/carlos	f	root:root	600	329	1	host.env.bak-pool-20261018	
+/etc/carlos	f	root:carlos	640	5	1	<redacted-1>	
+/etc/carlos	f	root:root	644	106	1	<redacted-2>	
+/etc/carlos	d	root:root	700	4096	2	<redacted-3>	
+/etc/carlos	f	root:root	600	219	1	<redacted-3>/<redacted-4>	
+/etc/carlos	f	root:root	600	0	1	<redacted-3>/<redacted-5>	
+/etc/carlos	f	root:root	600	83	1	<redacted-3>/<redacted-6>	
+/etc/carlos	f	root:root	600	45	1	<redacted-7>	

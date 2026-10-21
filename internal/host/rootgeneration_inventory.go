@@ -28,6 +28,16 @@ type generationInventory struct {
 }
 type generationCensusReservationsKey struct{}
 
+// generationCensusParentKey carries the pid whose direct children the
+// generation census accepts as this command's own (see generationKernel's
+// parent). Only journal-migrate sets it.
+type generationCensusParentKey struct{}
+
+func generationCensusParent(ctx context.Context) int {
+	pid, _ := ctx.Value(generationCensusParentKey{}).(int)
+	return pid
+}
+
 type generationReconciler struct {
 	read   func(context.Context) (generationInventory, error)
 	kernel func(context.Context) (string, string, error)

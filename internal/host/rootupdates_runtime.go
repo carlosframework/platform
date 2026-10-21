@@ -283,6 +283,11 @@ func prepareRootRetryUnitDirectory() (bool, error) {
 	if !census.Complete || census.NeverEnrolled {
 		return false, os.ErrPermission
 	}
+	// install-control runs from the window's root shell: make the agent's
+	// read directory 0755 whatever that shell's umask (#317's class).
+	if err := mkdirAllExact(rootRetryProjection, 0755); err != nil {
+		return false, err
+	}
 	state, err := rootstate.Open(rootRetryProjection, true, true)
 	if err != nil {
 		return false, err

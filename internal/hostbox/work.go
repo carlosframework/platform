@@ -22,6 +22,29 @@ type Selection struct {
 	Captured                    hostguard.Captured
 	Kind, Op, Phase, Generation string
 	Session                     uint64
+	// installation marks the work Reconciler.installWithWork selected for
+	// one installation (Installation). Only this package sets it.
+	installation bool
+}
+
+// Installation reports whether the selection is the work an installation
+// selected for itself (Reconciler.installWithWork, the path to the remote
+// route registration and the local row write), not ordinary work on an
+// installed host. A policy may admit what only an installation can need,
+// such as a registry row the installation has not written yet (harness G10,
+// 2026-10-21); no caller outside this package can set it.
+func (s Selection) Installation() bool { return s.installation }
+
+// installationWork marks w, a selection SelectAt made, as installation
+// work. Any other work is returned unmarked, so it is refused whatever an
+// installation-only admission would allow.
+func installationWork(w hostwrite.Work) hostwrite.Work {
+	selected, ok := w.(selectedWork)
+	if !ok {
+		return w
+	}
+	selected.selection.installation = true
+	return selected
 }
 
 type WorkSource struct {

@@ -26,6 +26,10 @@ type servingParkRebootPreparation struct {
 
 type servingParkRebootAuthority struct {
 	ClaimETag string
+	// Actor is the bound actor (hostbox.Actor.Bound): the roster write counter
+	// is cleared, so a preparation persisted before a hold or any other
+	// unrelated roster write still equals one observed after it. Its Binding
+	// still moves on a quarantine, readmission or re-enrolment.
 	Actor     hostbox.Actor
 	Directory servingArtifactDirectory
 	Tags      uint64
@@ -78,7 +82,7 @@ func (p *servingParkRoot) prepareOrCommitServingReboot(ctx context.Context, id s
 		if err := p.validateServingRebootAuthority(ctx, o, view, actor, r); err != nil {
 			return err
 		}
-		if err := prepare(&servingParkRebootAuthority{ClaimETag: o.ETag, Actor: actor, Directory: dir, Tags: tags}); err != nil {
+		if err := prepare(&servingParkRebootAuthority{ClaimETag: o.ETag, Actor: actor.Bound(), Directory: dir, Tags: tags}); err != nil {
 			return err
 		}
 		fresh, err := p.root.Stop.Coordinator.Guard.Claims.Read(ctx, current.Host)
@@ -92,7 +96,7 @@ func (p *servingParkRoot) prepareOrCommitServingReboot(ctx context.Context, id s
 		if err != nil {
 			return err
 		}
-		if nextActor != actor {
+		if !hostbox.SameBinding(nextActor, actor) {
 			return hostbox.ErrChanged
 		}
 		if err := p.root.RequireNewWork(ctx); err != nil {
@@ -105,7 +109,7 @@ func (p *servingParkRoot) prepareOrCommitServingReboot(ctx context.Context, id s
 			return err
 		}
 		if commit {
-			return copyLedger.commitRebootLocked(ctx, r, &servingParkRebootAuthority{ClaimETag: o.ETag, Actor: actor, Directory: dir, Tags: tags})
+			return copyLedger.commitRebootLocked(ctx, r, &servingParkRebootAuthority{ClaimETag: o.ETag, Actor: actor.Bound(), Directory: dir, Tags: tags})
 		}
 		return nil
 	})
@@ -184,7 +188,7 @@ func (l *servingParkLedger) observeRebootPreparation(ctx context.Context, saved 
 	if active != nil {
 		a := r.activeAuthorization()
 		actor := active.Actor
-		if active.ClaimETag == "" || !actor.Eligible || actor.Quarantined || actor.Enrollment == "" || actor.Revision == 0 || actor.Box != a.Successor.Box || actor.Region != a.Successor.Region || active.Directory != observation.Source || (active.Tags != a.TagsFrom && active.Tags != a.Successor.Stamp) {
+		if active.ClaimETag == "" || !actor.Eligible || actor.Quarantined || actor.Enrollment == "" || actor.Binding == "" || actor.Box != a.Successor.Box || actor.Region != a.Successor.Region || active.Directory != observation.Source || (active.Tags != a.TagsFrom && active.Tags != a.Successor.Stamp) {
 			return zero, hostbox.ErrChanged
 		}
 	}

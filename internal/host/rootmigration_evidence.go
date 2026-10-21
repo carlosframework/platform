@@ -37,7 +37,7 @@ func readMigrationStop(ctx context.Context, store release.Store, directory hosta
 	if err != nil {
 		return StopResult{}, err
 	}
-	wanted := StopReceipt{Host: target.Host, Incarnation: target.Incarnation, InstallationStamp: target.Stamp, WriterSession: target.Session, Box: target.Box, Enrollment: target.Enrollment, BootID: target.BootID, ControllerID: target.ControllerID, OperationID: target.Op, Region: target.Region, DirectoryRevision: in.DirectoryRevision, InventorySHA256: digestStop(in), LocalJournalSHA256: digestStop(journal)}
+	wanted := StopReceipt{Host: target.Host, Incarnation: target.Incarnation, InstallationStamp: target.Stamp, WriterSession: target.Session, Box: target.Box, Enrollment: target.Enrollment, BootID: target.BootID, ControllerID: target.ControllerID, OperationID: target.Op, Region: target.Region, Binding: in.DirectoryRevision, InventorySHA256: digestStop(in), LocalJournalSHA256: digestStop(journal)}
 	for _, key := range keys {
 		if !strings.HasPrefix(key, prefix) || !strings.HasSuffix(key, ".json") {
 			continue
@@ -57,7 +57,11 @@ func readMigrationStop(ctx context.Context, store release.Store, directory hosta
 		if json.Unmarshal(raw, &p) != nil || p.V != 1 || p.Kind != "stopped" || p.ID == "" || p.FenceID == "" || p.ClaimGen == 0 || p.ObservedBootID == "" || p.EvidenceAt.IsZero() || len(p.CgroupIdentities) == 0 || p.RequestLimitNS != int64(hostbox.RequestLimit) || key != prefix+p.ID+".json" || legacyJournalProofMatch(p) != legacyJournalProofMatch(wanted) || p.Phase != target.Phase || p.ObligationID != target.ObligationID {
 			continue
 		}
-		target.FenceID, target.ClaimGen, target.ClaimETag = p.FenceID, p.ClaimGen, p.ClaimETag
+		numeral, ok := receiptRosterRevision(p.DirectoryRevision)
+		if !ok {
+			continue
+		}
+		target.FenceID, target.ClaimGen, target.ClaimETag, target.RosterRevision = p.FenceID, p.ClaimGen, p.ClaimETag, numeral
 		return StopResult{Target: target, Key: key, Digest: digestRawStop(raw), Bytes: raw, EvidenceAt: p.EvidenceAt}, nil
 	}
 	return StopResult{}, hostbox.ErrLegacyJournalProof

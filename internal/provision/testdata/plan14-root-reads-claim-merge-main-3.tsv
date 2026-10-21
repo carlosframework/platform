@@ -1,0 +1,3 @@
+# Census overlay claim-merge-main-3 (claim-empty-cohort-done merged with main at 6da1cd0f: console-switcher-filter, scan-demand-revival, run-lifecycle-logs-325, design-plans-and-caps, moves-offline-precopy, ci-speed): envelope only. The internal/host and internal/hostops envelopes are re-pinned over both branches' code; main's overlays load before this branch's, unchanged. No unit, class or read changes; the seal stands at main's.
+@coverage	internal/host	785f573bfdc36ee742dc95fe8c20e694cf2f625985b8ece979fd34b71e46e9ec
+@coverage	internal/hostops	89ead9689a45fb8e444fb4bb279b2e5c3cadad4e34274083f68b7257eae848ea

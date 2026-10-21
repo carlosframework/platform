@@ -2,8 +2,10 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -204,10 +206,33 @@ func (p *productionClaimLocal) Check(ctx context.Context, actor hostbox.Actor, c
 	return client.Check(ctx, executionExpectation(c))
 }
 
+// ackRefreshBefore is how close to its expiry an execution acknowledgement
+// may get before this box refreshes it. The console completes a create,
+// delete or purge only while every participant's acknowledgement is
+// unexpired (hostops FirstPhase: now < Expires - RegistrationSkew), and its
+// only retry is recovery, five minutes after the op started. The participant
+// loop runs every 30 s and the lease (execlease.TTL, 90 s) renews every 20 s,
+// so a just-written acknowledgement has at least 70 s left. Two-thirds of the
+// TTL (60 s) leaves the first pass after a write alone and refreshes on the
+// next one. A refresh is due at most 60 s before expiry and the next pass
+// comes 30 s later, so the acknowledgement stays usable as long as a pass
+// starts within 60 - 30 - 5 = 25 s of its tick.
+const ackRefreshBefore = 2 * execlease.TTL / 3
+
+func (p *productionClaimLocal) wallNow() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
 func (p *productionClaimLocal) acknowledgeOperation(ctx context.Context, actor hostbox.Actor, o hostclaim.Observed) error {
 	c := o.Claim
-	if c == nil || c.Holder == nil || (c.Op.Kind != hostclaim.KindCreating && c.Op.Kind != hostclaim.KindDeleting && c.Op.Kind != hostclaim.KindPurging) || !slices.Contains(c.Op.Participants, actor.Box) || c.Op.Journal["exec_ack."+actor.Box] != "" {
+	if c == nil || c.Holder == nil || (c.Op.Kind != hostclaim.KindCreating && c.Op.Kind != hostclaim.KindDeleting && c.Op.Kind != hostclaim.KindPurging) || !slices.Contains(c.Op.Participants, actor.Box) {
 		return nil
+	}
+	if previous := c.Op.Journal["exec_ack."+actor.Box]; previous != "" {
+		return p.refreshAcknowledgement(ctx, actor, o, previous)
 	}
 	p.mu.Lock()
 	slot := p.slots[o.Host]
@@ -234,6 +259,64 @@ func (p *productionClaimLocal) acknowledgeOperation(ctx context.Context, actor h
 		return execlease.ErrLost
 	}
 	ack := hostclaim.ExecutionAcknowledgement{Op: state.Op, Enrollment: state.Enrollment, BootID: state.BootID, ControllerID: state.ControllerID, LeaseETag: state.LeaseETag, Expires: state.Expires}
+	// Recorded before the write: an uncertain write that landed is still this
+	// controller's acknowledgement on the next pass.
+	p.mu.Lock()
+	slot.AckController = state.ControllerID
+	p.mu.Unlock()
+	_, err = hostclaim.Update(ctx, p.Store, o, hostclaim.AcknowledgeExecution(actor.Box, ack))
+	return err
+}
+
+// refreshAcknowledgement extends this controller's own acknowledgement for
+// the op while it waits on the console, once fewer than ackRefreshBefore
+// remain. It writes only from the controller's current Ready state, under the
+// same checks as the first acknowledgement, and never on behalf of another
+// boot or controller: an acknowledgement this slot did not write is left to
+// expire.
+//
+// The root broker rotates the controller token on every renewal, so the
+// current state's ControllerID changes every 20 s. The slot is what
+// identifies the same controller; the refreshed acknowledgement keeps the
+// ControllerID the first one bound and carries the current lease ETag and
+// expiry.
+func (p *productionClaimLocal) refreshAcknowledgement(ctx context.Context, actor hostbox.Actor, o hostclaim.Observed, previous string) error {
+	c := o.Claim
+	var prior hostclaim.ExecutionAcknowledgement
+	if json.Unmarshal([]byte(previous), &prior) != nil || prior.Op != c.Op.ID || prior.Enrollment != actor.Enrollment || prior.BootID == "" || prior.ControllerID == "" {
+		return nil
+	}
+	if !p.wallNow().Add(ackRefreshBefore).After(prior.Expires) {
+		return nil
+	}
+	p.mu.Lock()
+	slot := p.slots[o.Host]
+	p.mu.Unlock()
+	if slot == nil {
+		return nil
+	}
+	select {
+	case <-slot.Ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	p.mu.Lock()
+	owned := slot.AckController
+	p.mu.Unlock()
+	if slot.Err != nil || slot.Controller == nil || owned == "" || owned != prior.ControllerID {
+		return nil
+	}
+	state, err := slot.Controller.Ready(ctx)
+	if err != nil {
+		return err
+	}
+	if state.State != "active" || state.Host != o.Host || state.Incarnation != c.Holder.Incarnation || state.Op != c.Op.ID || state.Box != actor.Box || state.Enrollment != actor.Enrollment {
+		return execlease.ErrLost
+	}
+	if state.BootID != prior.BootID || state.LeaseETag == "" || !state.Expires.After(prior.Expires) {
+		return nil
+	}
+	ack := hostclaim.ExecutionAcknowledgement{Op: prior.Op, Enrollment: prior.Enrollment, BootID: prior.BootID, ControllerID: prior.ControllerID, LeaseETag: state.LeaseETag, Expires: state.Expires}
 	_, err = hostclaim.Update(ctx, p.Store, o, hostclaim.AcknowledgeExecution(actor.Box, ack))
 	return err
 }

@@ -94,7 +94,8 @@ func refusingClaimMoveWake(box string, store release.Store, reason error) *activ
 }
 
 // claimBoundIdentity pins the entire verified enrollment, including its cloud
-// instance, buckets, namespace and directory revision, for a built assembly.
+// instance, buckets, namespace and binding, for a built assembly. The roster
+// write counter is not pinned: holds and other boxes' rows move it.
 func claimBoundIdentity(verify func(context.Context) (hostbox.Actor, error), expected hostbox.Actor) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if ctx == nil || verify == nil || expected.Enrollment == "" {
@@ -104,7 +105,7 @@ func claimBoundIdentity(verify func(context.Context) (hostbox.Actor, error), exp
 		if err != nil {
 			return err
 		}
-		if current != expected {
+		if !hostbox.SameBinding(current, expected) {
 			return hostbox.ErrChanged
 		}
 		return nil

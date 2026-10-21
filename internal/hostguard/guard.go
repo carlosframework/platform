@@ -82,7 +82,7 @@ func (g Guard) locked(ctx context.Context, host string, fn func(*recordDir) erro
 		if g.Root != nil && errors.Is(err, ErrUnsafeFile) {
 			r, readErr := g.Root.read(host)
 			if readErr == nil {
-				r.quarantined = true
+				r.quarantined, r.settled = true, false
 				return errors.Join(err, g.Root.write(r))
 			}
 			if !errors.Is(readErr, ErrNoRecord) {

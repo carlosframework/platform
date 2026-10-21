@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 
@@ -32,6 +31,7 @@ type claimStopLocal struct {
 type claimLaunchOwner struct {
 	BootID, ControllerID string
 	DirectoryRevision    string
+	RosterRevision       uint64
 	PID                  int
 	ProcessStart         string
 }
@@ -46,7 +46,7 @@ func (o claimLaunchOwner) local(l claimStopLocal) bool {
 }
 
 func ownerOf(in hostbox.LaunchInventory) claimLaunchOwner {
-	return claimLaunchOwner{BootID: in.Target.BootID, ControllerID: in.Target.ControllerID, DirectoryRevision: in.Target.DirectoryRevision, PID: in.ControllerPID, ProcessStart: in.ProcessStart}
+	return claimLaunchOwner{BootID: in.Target.BootID, ControllerID: in.Target.ControllerID, DirectoryRevision: in.Target.DirectoryRevision, RosterRevision: in.Target.RosterRevision, PID: in.ControllerPID, ProcessStart: in.ProcessStart}
 }
 
 // recoveryStopDrain refuses. A recovered controller's producers ended with it,
@@ -308,9 +308,15 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	directoryRevision := owner.DirectoryRevision
 	if directoryRevision == "" {
 		// No record was found. Root still requires exact journal evidence.
-		directoryRevision = fmt.Sprint(actor.Revision)
+		directoryRevision = actor.Binding
 	}
-	req := StopRequest{Region: actor.Region, Recover: recovering, Host: observed.Host, Incarnation: holder.Incarnation, InstallationStamp: holder.Stamp, WriterSession: holder.Session, OperationID: claim.Op.ID, Phase: claim.Op.Phase, ObligationID: obligation, Box: actor.Box, Enrollment: actor.Enrollment, BootID: owner.BootID, ControllerID: owner.ControllerID, ExpectedClaimETag: observed.ETag, ExpectedDirectoryRevision: directoryRevision}
+	// The receipt numeral: the launch record's roster counter, or this
+	// actor's when no record (or a record from before roster binding) names one.
+	rosterRevision := owner.RosterRevision
+	if rosterRevision == 0 {
+		rosterRevision = actor.Revision
+	}
+	req := StopRequest{Region: actor.Region, Recover: recovering, Host: observed.Host, Incarnation: holder.Incarnation, InstallationStamp: holder.Stamp, WriterSession: holder.Session, OperationID: claim.Op.ID, Phase: claim.Op.Phase, ObligationID: obligation, Box: actor.Box, Enrollment: actor.Enrollment, BootID: owner.BootID, ControllerID: owner.ControllerID, ExpectedClaimETag: observed.ETag, ExpectedDirectoryRevision: directoryRevision, RosterRevision: rosterRevision}
 	target := hostguard.FenceTarget{Region: req.Region, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp, Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box}
 	if zero && claim.Op.Kind == hostclaim.KindServing {
 		// A never-admitted holder may be a new creator or an adopted legacy

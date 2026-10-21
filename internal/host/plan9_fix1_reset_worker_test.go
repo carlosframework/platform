@@ -26,7 +26,7 @@ func (s *plan9ResetListingStore) List(ctx context.Context, prefix string) ([]str
 func TestPlan9Fix1ResetWorkerAppliesBackoff(t *testing.T) {
 	t.Parallel()
 	store := &plan9ResetListingStore{Store: release.NewDirStore(t.TempDir()), calls: make(chan time.Time, 4)}
-	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"})
+	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Binding: "1", Region: "ie"})
 	a := &ClaimAssembly{Mode: "agent", Identity: identity, Claims: store, RetirementAuthority: &hostops.ProductionAuthority{Directory: hostactors.Directory{Store: store}}, Wake: &ClaimWakeAssembly{}, Launches: &hostbox.LaunchJournal{}, Close: func(context.Context) error { return nil }}
 	if err := a.startWakeResetWorker(t.Context()); err != nil {
 		t.Fatal(err)

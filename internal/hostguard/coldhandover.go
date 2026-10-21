@@ -177,3 +177,73 @@ func (g Guard) AbandonColdHandover(ctx context.Context, barrier FenceTarget) err
 		return d.write(r)
 	})
 }
+
+// SettleObsoleteColdHandover settles an interrupted cold handover from prior
+// whose journaled successor root found obsolete at startup: stamped under a
+// box binding other than the one in root's startup roster read (roster
+// binding B3). It is fenced: it runs under the host lock every handover step
+// takes, and only for a prior whose completed fence receipt this record
+// holds. It needs no claim session advance, unlike AbandonColdHandover: the
+// trigger is the binding change, decided by root from its own roster read.
+//
+// It undoes BeginColdHandover: the barrier is cleared and the deny slot it
+// took goes back to the prior's completed fence, the state the prior's stop
+// left. It records the successor's stamp as retired so it is never
+// installed or reused, and then runs record, which persists the settlement
+// in the handover's own journal. The prior keeps its historical cleanup
+// authority: its stamp stays the active one, its completed fence and
+// receipt stay, so its cleanup stop and retirement still complete. Settling
+// again, with the barrier already cleared, only re-runs record.
+func (g Guard) SettleObsoleteColdHandover(ctx context.Context, prior, barrier FenceTarget, record func() error) error {
+	if g.Root == nil {
+		return ErrUnsupported
+	}
+	if record == nil || prior.validate(prior.Host) != nil || barrier.validate(prior.Host) != nil || prior.Host != barrier.Host || prior.Incarnation != barrier.Incarnation || barrier.Stamp <= prior.Stamp || barrier.Session <= prior.Session || barrier.Stamp != barrier.Session {
+		return ErrInvalidInput
+	}
+	return g.locked(ctx, prior.Host, func(d *recordDir) error {
+		r, err := d.read(prior.Host)
+		if err != nil {
+			return err
+		}
+		successor := Captured{Incarnation: barrier.Incarnation, Stamp: barrier.Stamp}
+		retired := false
+		for _, old := range r.rootRetired {
+			if old == successor {
+				retired = true
+			}
+		}
+		// Already settled: only the journal's record may be missing. Whatever
+		// happened to the host since (a new successor, a new stop) stands.
+		if retired && r.barrier == nil && (r.ActiveFence == nil || *r.ActiveFence != barrier) {
+			return record()
+		}
+		found := false
+		for _, receipt := range r.FenceJournal {
+			if receipt.Target == prior {
+				found = true
+			}
+		}
+		if !found {
+			return ErrNoFenceReceipt
+		}
+		if r.Incarnation != prior.Incarnation || r.ActiveStamp != prior.Stamp {
+			return ErrStampMismatch
+		}
+		if r.barrier != nil && *r.barrier != barrier || r.ActiveFence != nil && *r.ActiveFence != barrier && *r.ActiveFence != prior {
+			return ErrFenceTarget
+		}
+		if !retired {
+			r.rootRetired = append(r.rootRetired, successor)
+		}
+		r.barrier = nil
+		if r.ActiveFence != nil && *r.ActiveFence == barrier {
+			restored := prior
+			r.ActiveFence = &restored
+		}
+		if err := d.write(r); err != nil {
+			return err
+		}
+		return record()
+	})
+}

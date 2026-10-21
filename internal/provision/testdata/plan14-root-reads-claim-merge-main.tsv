@@ -1,0 +1,2 @@
+# Census overlay claim-merge-main-7af8815 (claim-empty-cohort-done merged with main after moves-offline landed as 7af8815): envelope only. internal/host's envelope is re-pinned over both branches' code; no unit, class or read changes. The duplicate layout.RawInstanceDir in plan.go is dropped in favour of main's in extras.go, so internal/layout matches main's pin.
+@coverage	internal/host	122744fd84d0d0372eb531308086bc9aff456c30b403344d72b64394ad36ea68

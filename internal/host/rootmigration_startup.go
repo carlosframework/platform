@@ -14,6 +14,12 @@ const rootMigrationDir = "/var/lib/carlos-claims/authority/migration"
 
 var openRootMigrationParticipation = rootparticipation.OpenForUpdate
 
+// openRootMigrationState opens the root-owned migration record directory
+// read-only. A variable so tests can stand in for the root-owned directory.
+var openRootMigrationState = func() (rootstate.Store, error) {
+	return rootstate.Open(rootMigrationDir, false, false)
+}
+
 func verifyRootMigrationRetained(ctx context.Context, root *hostguard.RootAuthority, snapshot rootMigrationSnapshot) error {
 	views, err := root.MigrationInstallations(ctx)
 	if err != nil {
@@ -83,7 +89,7 @@ func verifyRootMigrationStartup(ctx context.Context, id rootFloorIdentity, inven
 	if err != nil {
 		return err
 	}
-	state, err := rootstate.Open(rootMigrationDir, false, false)
+	state, err := openRootMigrationState()
 	if err != nil {
 		return err
 	}
@@ -106,12 +112,22 @@ func verifyRootMigrationStartup(ctx context.Context, id rootFloorIdentity, inven
 			return errRootMigrationBusy
 		}
 		in, revision, err := inventory.Snapshot(ctx, v.Host, hostguard.Captured{Incarnation: v.Installation.Incarnation, Stamp: v.Installation.Stamp})
+		// A settled installation whose first inventory write never landed
+		// has no inventory, and root's record says so: nothing to clean.
+		if err == nil && v.Settled && revision == 0 && v.Installation.InventoryRevision == 0 && v.Installation.Box == id.Box && v.Installation.Enrollment == id.Enrollment {
+			continue
+		}
 		if err != nil || !in.Complete || revision == 0 || revision != v.Installation.InventoryRevision || v.Installation.Box != id.Box || v.Installation.Enrollment != id.Enrollment {
 			return errRootMigrationBusy
 		}
 	}
-	return verifyRootMigrationFloors(release.OptDir(), id)
+	return rootMigrationStartupFloors(release.OptDir(), id)
 }
+
+// rootMigrationStartupFloors is the startup's installed-binary floor check.
+// A variable so tests without root-owned floor binaries can stand in for it;
+// the census before it runs unchanged.
+var rootMigrationStartupFloors = verifyRootMigrationFloors
 
 func verifyRootMigrationFloors(opt string, id rootFloorIdentity) error {
 	bound, err := readRootProtocolBound(rootFloorDir(opt), id)

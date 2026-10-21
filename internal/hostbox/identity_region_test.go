@@ -16,7 +16,7 @@ import (
 
 func TestIdentitySeparatesPlacementAndCloudRegion(t *testing.T) {
 	p := IdentityProvider{Account: "123", Box: "box", Region: "ie", AWSRegion: "eu-west-1", Bucket: "data", Namespace: "platform"}
-	a := Actor{Box: "box", Enrollment: "en", Revision: 1, Region: "ie", Bucket: "data", Namespace: "platform", Eligible: true, Cloud: CloudIdentity{Provider: "aws", Account: "123", Region: "eu-west-1", InstanceID: "i-box"}}
+	a := Actor{Box: "box", Enrollment: "en", Revision: 1, Binding: "binding", Region: "ie", Bucket: "data", Namespace: "platform", Eligible: true, Cloud: CloudIdentity{Provider: "aws", Account: "123", Region: "eu-west-1", InstanceID: "i-box"}}
 	if !p.actorMatches(a) {
 		t.Fatal("placement and AWS regions were conflated")
 	}
@@ -40,7 +40,7 @@ func TestIdentityEnrollmentBindsSignedCloudAndPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	cert := &x509.Certificate{PublicKey: &key.PublicKey, PublicKeyAlgorithm: x509.RSA}
-	actor := Actor{Box: "annie-welding", Enrollment: "en", Revision: 1, Region: "ie", Bucket: "data", Namespace: "platform", Eligible: true, Cloud: CloudIdentity{Provider: "aws", Account: "111122223333", Region: "eu-west-1", InstanceID: "i-0abc"}}
+	actor := Actor{Box: "annie-welding", Enrollment: "en", Revision: 1, Binding: "binding", Region: "ie", Bucket: "data", Namespace: "platform", Eligible: true, Cloud: CloudIdentity{Provider: "aws", Account: "111122223333", Region: "eu-west-1", InstanceID: "i-0abc"}}
 	p := IdentityProvider{Account: actor.Cloud.Account, Box: actor.Box, Region: actor.Region, AWSRegion: actor.Cloud.Region, Bucket: actor.Bucket, Namespace: actor.Namespace, Roster: enrollmentRoster{actor}, Certs: map[string]*x509.Certificate{"eu-west-1": cert}}
 	record := func(box, account, region, instance string) []byte {
 		t.Helper()

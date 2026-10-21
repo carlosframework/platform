@@ -176,8 +176,8 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	a.Reconcile.Reconciler.Local = park.Local{Guard: a.Guard, Claims: a.Claims, DataDir: a.Guard.DataDir, Box: actor.Box}
 	a.Reconcile.Box = actor.Box
 	a.Reconcile.Enrollment = actor.Enrollment
-	a.Reconcile.DirectoryRevision = fmt.Sprint(actor.Revision)
-	census := &hostbox.EmptyInstallationCensus{Inventory: a.Reconcile.Inventory, Registry: a.Reconcile.Registry, Launches: a.Launches, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: fmt.Sprint(actor.Revision), Roots: a.ManagedRoots, SharedPaths: a.SharedPaths}
+	a.Reconcile.DirectoryRevision = actor.Binding
+	census := &hostbox.EmptyInstallationCensus{Inventory: a.Reconcile.Inventory, Registry: a.Reconcile.Registry, Launches: a.Launches, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: actor.Binding, Roots: a.ManagedRoots, SharedPaths: a.SharedPaths}
 	a.Reconcile.Census = census
 	a.Reconcile.Reconciler.CheckLocal = census.CheckLocal
 	a.Reconcile.Stop = a.collectRetirementStop
@@ -286,7 +286,7 @@ func (e claimRegionalEnrollment) VerifyRegional(ctx context.Context, region, buc
 	if err != nil {
 		return err
 	}
-	if a != e.actor || !park.SameRegion(a.HomeRegion, park.PlacementRegion(a.Region), region) || a.Bucket != bucket {
+	if !hostbox.SameBinding(a, e.actor) || !park.SameRegion(a.HomeRegion, park.PlacementRegion(a.Region), region) || a.Bucket != bucket {
 		return hostbox.ErrChanged
 	}
 	return nil
@@ -349,13 +349,7 @@ func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
 	if actor.Box == "" || actor.Enrollment == "" {
 		return nil, hostbox.ErrChanged
 	}
-	coordinator := *assembly.Stop
-	coordinator.Guard = assembly.Guard
-	coordinator.Guard.Claims = hostguard.StoreReader{Store: entry.Store}
-	coordinator.Claims = hostguard.StoreReader{Store: entry.Store}
-	coordinator.Inventory = assembly.Reconcile.Inventory
-	coordinator.Evidence = entry.Store
-	handler, err := NewProductionClaimStopHandler(coordinator, assembly.RootJournal, assembly.Controllers, assembly.ManagedRoots)
+	handler, err := NewProductionClaimStopHandler(assembly.rootStopCoordinator(entry.Store), assembly.RootJournal, assembly.Controllers, assembly.ManagedRoots)
 	if err != nil {
 		return nil, err
 	}
@@ -363,10 +357,7 @@ func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
 	if !ok {
 		return nil, ErrClaimStopUnavailable
 	}
-	reconcile := *assembly.Reconcile
-	reconcile.Box, reconcile.Enrollment = actor.Box, actor.Enrollment
-	reconcile.Census = &hostbox.EmptyInstallationCensus{Inventory: assembly.Reconcile.Inventory, Registry: assembly.Reconcile.Registry, Launches: assembly.Launches, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: fmt.Sprint(actor.Revision), Roots: assembly.ManagedRoots, SharedPaths: assembly.SharedPaths}
-	root := ClaimRootHTTP{inventoryIdentity: rootstate.ObjectIdentity, InventoryActor: assembly.actorForRoot, Journals: assembly.Journals, RequireNewWork: func(ctx context.Context) error { _, err := assembly.Identity.Verify(ctx); return err }, Launches: assembly.Launches, Stop: stop, Reconcile: reconcile, Roots: assembly.ManagedRoots}
+	root := assembly.claimRootHTTP(actor, stop)
 	state, err := openClaimExecutionAuthority()
 	if err != nil {
 		return nil, err
@@ -390,6 +381,44 @@ func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
 	runtime.root = &root
 	root.Execution, root.executionRuntime = runtime.broker, runtime
 	return root, nil
+}
+
+// rootStopCoordinator is root's stop coordinator over the assembly and the
+// deployment store, before NewProductionClaimStopHandler binds its peer
+// authentication, kernel and identities. Its numeral bound is the cleanup
+// enrollment's fresh roster read.
+func (assembly *ClaimAssembly) rootStopCoordinator(store release.Store) ClaimStopCoordinator {
+	coordinator := *assembly.Stop
+	coordinator.Guard = assembly.Guard
+	coordinator.Guard.Claims = hostguard.StoreReader{Store: store}
+	coordinator.Claims = hostguard.StoreReader{Store: store}
+	coordinator.Inventory = assembly.Reconcile.Inventory
+	coordinator.Evidence = store
+	// The numeral bound is root's own fresh verified roster read (fix
+	// round 1, finding 3): the cleanup enrollment's, which still reads a
+	// quarantined box's roster. Production instance-control always has one;
+	// without it the bound stays nil and every stop refuses.
+	if assembly.cleanupEnrollment != nil {
+		coordinator.VerifiedRosterRevision = assembly.cleanupEnrollment.rosterRevision
+	}
+	return coordinator
+}
+
+// claimRootHTTP is instance-control's root handler over the assembly. Two
+// identities, kept apart (roster binding R2): actor is the historical
+// cleanup identity of root's startup read, which pins the census and
+// stamps what the cleanup service itself constructs, and keeps stops,
+// retirements and settlements of historical installations working while
+// the box is quarantined. InventoryActor is the fresh verified identity on
+// every call: every comparison that admits new work (an inventory write,
+// a serving handover, a recovery rebind, a reboot preparation) is against
+// the roster as it is now, so a quarantine refuses at once and a
+// readmission admits only the new binding, without a restart.
+func (assembly *ClaimAssembly) claimRootHTTP(actor hostbox.Actor, stop ClaimStopHTTP) ClaimRootHTTP {
+	reconcile := *assembly.Reconcile
+	reconcile.Box, reconcile.Enrollment = actor.Box, actor.Enrollment
+	reconcile.Census = &hostbox.EmptyInstallationCensus{Inventory: assembly.Reconcile.Inventory, Registry: assembly.Reconcile.Registry, Launches: assembly.Launches, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: actor.Binding, Roots: assembly.ManagedRoots, SharedPaths: assembly.SharedPaths}
+	return ClaimRootHTTP{inventoryIdentity: rootstate.ObjectIdentity, InventoryActor: assembly.Identity.Verify, startupBinding: actor.Binding, Journals: assembly.Journals, RequireNewWork: func(ctx context.Context) error { _, err := assembly.Identity.Verify(ctx); return err }, Launches: assembly.Launches, Stop: stop, Reconcile: reconcile, Roots: assembly.ManagedRoots}
 }
 
 func claimMoveLocalAuthorizer(check func(context.Context) error, owner func(context.Context, hostclaim.Observed, hostclaim.Obligation) error) ClaimLocalParkAuthorizer {

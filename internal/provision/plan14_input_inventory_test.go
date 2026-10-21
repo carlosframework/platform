@@ -371,6 +371,10 @@ var inputExemptions = map[string]inputExemption{
 	"internal/hostclaim/relocation.go:StartRelocation":                                       {Ruling: "R-E2a"},
 	"internal/hostrelocate/participant.go:Participant.Sweep":                                 {Ruling: "R-E2a"},
 	"internal/hostrelocate/worker.go:Worker.Start":                                           {Ruling: "R-E2a"},
+	// This inventory stops at activation-tools, so seed's row outlives the
+	// deleted function; the roster-binding overlay removes it from the full
+	// census and declares servingPriorBinding at the same class.
+	"internal/host/claimservinghandover.go:servingPriorRevision": {Ruling: "census-ruling-roster-binding: deleted, renamed servingPriorBinding (equality on the box binding), which takes over all its callers"},
 }
 
 // Update this checkpoint status when merging E's completion report. The 4a

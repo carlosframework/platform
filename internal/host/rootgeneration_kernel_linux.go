@@ -30,6 +30,10 @@ type generationKernel struct {
 	owner                   uint32
 	contained               []release.GenerationReservation
 	service                 func(string, []byte) (bool, error)
+	// parent, when set, is the pid of an offline root command (journal-migrate)
+	// whose own direct children pass the root-task rule. They still share
+	// its namespaces and pass every reference check below.
+	parent int
 	// recheck holds a task service trusted to the image it was trusted for,
 	// at each use of that trust and, final, at the end of its inspection
 	// (generationServiceEnv.recheck). A trusted task needs it.
@@ -380,6 +384,11 @@ func (k generationKernel) task(ctx context.Context, path string, b release.Gener
 		}
 	}
 	kernel, rootErr := generationRootTask(status)
+	if rootErr != nil && !kernel && k.parent != 0 {
+		if ppid, err := procStatParent(raw); err == nil && ppid == k.parent {
+			rootErr = nil
+		}
+	}
 	trusted := false
 	if k.service != nil && !kernel {
 		trusted, err = k.service(path, status)

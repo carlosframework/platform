@@ -72,7 +72,7 @@ func (p *servingParkRoot) withRootInstallation(ctx context.Context, current serv
 			if err != nil {
 				return err
 			}
-			if !actor.Eligible || actor.Quarantined || actor.Enrollment == "" || actor.Revision == 0 {
+			if !actor.Eligible || actor.Quarantined || actor.Enrollment == "" || actor.Revision == 0 || actor.Binding == "" {
 				return hostbox.ErrChanged
 			}
 			actual, err := servingWriterIdentity(o, actor.Box, actor.Region)
@@ -128,7 +128,7 @@ func servingRootStops(ctx context.Context, view hostguard.FenceView, prior servi
 		if t.Host != prior.Host || t.Incarnation != prior.Incarnation || t.Stamp != prior.Stamp || t.Box != prior.Box || t.Op != "" || t.Phase != "" || t.ObligationID != "" {
 			continue
 		}
-		if t.Session != prior.Session || t.Region != prior.Region || t.Enrollment != actor.Enrollment || !servingPriorRevision(t.DirectoryRevision, actor.Revision) || t.FenceID == "" || seen[t.FenceID] || verifyRetirementReceipt(ctx, receipt) != nil {
+		if t.Session != prior.Session || t.Region != prior.Region || t.Enrollment != actor.Enrollment || !servingPriorBinding(t.DirectoryRevision, actor) || t.FenceID == "" || seen[t.FenceID] || verifyRetirementReceipt(ctx, receipt) != nil {
 			return nil, ErrClaimStopReceipt
 		}
 		seen[t.FenceID] = true

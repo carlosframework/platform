@@ -74,7 +74,18 @@ type servingRootFixture struct {
 	trace          []string
 }
 
+// servingFixtureActor is the serving fixtures' root actor. Its binding is the
+// fixture shorthand "7"; newServingRootFixtureFor takes a production actor.
+var servingFixtureActor = hostbox.Actor{Box: "box-1", Region: "ie", Enrollment: "enrollment", Revision: 7, Binding: "7", Eligible: true}
+
 func newServingRootFixture(t *testing.T, launched bool) *servingRootFixture {
+	t.Helper()
+	return newServingRootFixtureFor(t, launched, servingFixtureActor)
+}
+
+// newServingRootFixtureFor stamps the installation, its stop receipt and the
+// root's inventory actor with actor (box-1 in ie).
+func newServingRootFixtureFor(t *testing.T, launched bool, actor hostbox.Actor) *servingRootFixture {
 	t.Helper()
 	f, _, _, in := servingRetirementFixture(t)
 	first := servingAdmit(t, f, &in, "G")
@@ -85,7 +96,7 @@ func newServingRootFixture(t *testing.T, launched bool) *servingRootFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fx := &servingRootFixture{t: t, f: f, disk: disk, rootDisk: roots, db: in.DBPath, actor: hostbox.Actor{Box: "box-1", Region: "ie", Enrollment: "enrollment", Revision: 7, Eligible: true}}
+	fx := &servingRootFixture{t: t, f: f, disk: disk, rootDisk: roots, db: in.DBPath, actor: actor}
 	fx.prior, err = servingWriterIdentity(first, "box-1", "ie")
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +116,7 @@ func newServingRootFixture(t *testing.T, launched bool) *servingRootFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fx.receipt = servingStop(t, f, f.read(), boot)
+	fx.receipt = servingStopFor(t, f, f.read(), fx.actor, boot)
 	target := fx.receipt.Target
 	if err := f.journal.Prelaunch(t.Context(), hostbox.LaunchInventory{Target: target, ControllerPID: 77, ProcessStart: "edge-start", NoState: true, Groups: []hostbox.LaunchGroup{{RelativePath: "carlos/parent", Device: 1, Inode: 2}}}); err != nil {
 		t.Fatal(err)
@@ -156,7 +167,7 @@ func (f *servingRootFixture) install(o hostclaim.Observed) {
 		f.t.Fatal(err)
 	}
 	owner := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", o.Host, h.Incarnation, h.Stamp, f.actor.Box)))
-	in := hostbox.StopInventory{Complete: true, Host: o.Host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: f.actor.Box, Enrollment: f.actor.Enrollment, DirectoryRevision: "7", Entries: []hostbox.StopInventoryEntry{{Kind: "path", ManagedRoot: "data", RelativePath: "instances/" + provision.InstanceID(o.Host), ArtifactID: "state", Ownership: hex.EncodeToString(owner[:]), Materialization: "materialized", Device: id.Device, Inode: id.Inode, Type: unix.S_IFDIR}}}
+	in := hostbox.StopInventory{Complete: true, Host: o.Host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: f.actor.Box, Enrollment: f.actor.Enrollment, DirectoryRevision: f.actor.Binding, Entries: []hostbox.StopInventoryEntry{{Kind: "path", ManagedRoot: "data", RelativePath: "instances/" + provision.InstanceID(o.Host), ArtifactID: "state", Ownership: hex.EncodeToString(owner[:]), Materialization: "materialized", Device: id.Device, Inode: id.Inode, Type: unix.S_IFDIR}}}
 	inventory := f.p.root.Journals.Inventory
 	if err := inventory.WriteStopInventory(f.t.Context(), in); err != nil {
 		f.t.Fatal(err)
@@ -296,7 +307,7 @@ func TestServingParkRootReplaysOriginalSelectorAfterRetag(t *testing.T) {
 	}
 }
 func TestServingParkRootRefusesBeforeEffects(t *testing.T) {
-	for _, attack := range []string{"peer", "peer-root", "census", "roster", "quarantine", "enrollment", "revision", "claim", "prior", "tags", "half-tags", "source", "inventory-revision", "receipt", "pending", "root-quarantine", "root-pending", "barrier", "canceled"} {
+	for _, attack := range []string{"peer", "peer-root", "census", "roster", "quarantine", "enrollment", "binding", "claim", "prior", "tags", "half-tags", "source", "inventory-revision", "receipt", "pending", "root-quarantine", "root-pending", "barrier", "canceled"} {
 		t.Run(attack, func(t *testing.T) {
 			f := newServingRootFixture(t, true)
 			ctx := t.Context()
@@ -315,8 +326,8 @@ func TestServingParkRootRefusesBeforeEffects(t *testing.T) {
 				f.actor.Quarantined = true
 			case "enrollment":
 				f.actor.Enrollment = "other"
-			case "revision":
-				f.actor.Revision++
+			case "binding":
+				f.actor.Binding = "8"
 			case "claim":
 				f.current.Generation = "foreign"
 			case "prior":

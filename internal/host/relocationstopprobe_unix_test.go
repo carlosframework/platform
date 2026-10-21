@@ -106,10 +106,10 @@ func newStopProbeFixture(t *testing.T) *stopProbeFixture {
 		t.Fatal(err)
 	}
 	f.target = hostguard.FenceTarget{FenceID: "fence-1", Region: "ie", Host: host, Incarnation: inc, Stamp: 9, Session: 12, Op: "rel-1", Phase: hostclaim.PhaseRelocatingProbing,
-		ObligationID: hostguard.WriterStopObligation(12), Box: box, Enrollment: "enr", BootID: "boot", ControllerID: "ctl", ClaimETag: "e1", DirectoryRevision: "1"}
+		ObligationID: hostguard.WriterStopObligation(12), Box: box, Enrollment: "enr", BootID: "boot", ControllerID: "ctl", ClaimETag: "e1", DirectoryRevision: "1", RosterRevision: 1}
 	at := created.Add(2 * time.Hour)
 	f.receipt = mustMarshalStopReceipt(StopReceipt{V: 1, ID: "r1", Kind: StopReceiptStopped, Region: "ie", ClaimETag: "e1", ObligationID: f.target.ObligationID, FenceID: "fence-1", Host: host, Incarnation: inc,
-		InstallationStamp: 9, WriterSession: 12, OperationID: "rel-1", Phase: hostclaim.PhaseRelocatingProbing, Box: box, Enrollment: "enr", BootID: "boot", ControllerID: "ctl", DirectoryRevision: "1", EvidenceAt: at})
+		InstallationStamp: 9, WriterSession: 12, OperationID: "rel-1", Phase: hostclaim.PhaseRelocatingProbing, Box: box, Enrollment: "enr", BootID: "boot", ControllerID: "ctl", DirectoryRevision: testReceiptNumeral(f.target), Binding: "1", EvidenceAt: at})
 	wake := &ClaimWakeAssembly{Stop: func(ctx context.Context, o hostclaim.Observed) error {
 		f.order = append(f.order, "wake-stop")
 		// Root's writer-session stop: deterministic, so a repeat meets the
@@ -124,7 +124,7 @@ func newStopProbeFixture(t *testing.T) *stopProbeFixture {
 	}}
 	f.act = newStopProbeActivator(&f.order)
 	f.a = ClaimAssembly{Guard: guard, Wake: wake, stopLocal: func(context.Context) (claimStopLocal, error) {
-		return claimStopLocal{Actor: hostbox.Actor{Box: box, Enrollment: "enr", Region: "ie", Revision: 1}, BootID: "boot", ControllerID: "ctl", PID: 100, ProcessStart: "5000"}, nil
+		return claimStopLocal{Actor: hostbox.Actor{Box: box, Enrollment: "enr", Region: "ie", Revision: 1, Binding: "1"}, BootID: "boot", ControllerID: "ctl", PID: 100, ProcessStart: "5000"}, nil
 	}}
 	f.cfg = RelocationAssemblyConfig{Activator: f.act, DataDir: dataDir}
 	return f
@@ -351,13 +351,13 @@ func TestRelocationStopProbeRefusesTwoCompletedStopsOfTheSession(t *testing.T) {
 	// roster revision, which main's fence target carries, so the guard
 	// journals it beside the first rather than meeting it again.
 	second := f.target
-	second.FenceID, second.DirectoryRevision = "fence-2", "2"
+	second.FenceID, second.DirectoryRevision, second.RosterRevision = "fence-2", "2", 2
 	if _, err := f.a.Guard.BeginFence(ctx, second); err != nil {
 		t.Fatal(err)
 	}
 	at := time.Date(2026, 10, 7, 4, 0, 0, 0, time.UTC)
 	receipt := mustMarshalStopReceipt(StopReceipt{V: 1, ID: "r2", Kind: StopReceiptStopped, Region: "ie", ClaimETag: "e1", ObligationID: second.ObligationID, FenceID: "fence-2", Host: f.obs.Host, Incarnation: second.Incarnation,
-		InstallationStamp: 9, WriterSession: 12, OperationID: "rel-1", Phase: hostclaim.PhaseRelocatingProbing, Box: "dst", Enrollment: "enr", BootID: "boot", ControllerID: "ctl", DirectoryRevision: "2", EvidenceAt: at})
+		InstallationStamp: 9, WriterSession: 12, OperationID: "rel-1", Phase: hostclaim.PhaseRelocatingProbing, Box: "dst", Enrollment: "enr", BootID: "boot", ControllerID: "ctl", DirectoryRevision: testReceiptNumeral(second), Binding: "2", EvidenceAt: at})
 	if err := f.a.Guard.CompleteFence(ctx, second, receipt, at, func(context.Context, hostguard.FenceTarget, []byte, time.Time) error { return nil }); err != nil {
 		t.Fatal(err)
 	}

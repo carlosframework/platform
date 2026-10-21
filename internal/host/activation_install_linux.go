@@ -93,7 +93,7 @@ func activationRead(path string, private bool) ([]byte, error) {
 	return activationReadAt(dir, filepath.Base(path), private)
 }
 func activationLock(dir *os.File) (*os.File, error) {
-	f, err := safefile.OpenFileAt(int(dir.Fd()), ".claims-activation.lock", os.O_CREATE|os.O_RDWR, 0600)
+	f, err := safefile.OpenFileAt(int(dir.Fd()), activationLockName, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}

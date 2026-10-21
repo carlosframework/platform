@@ -57,6 +57,13 @@ func handoverRecoveryIdentity(t *testing.T, actor hostbox.Actor) hostbox.Identit
 		t.Fatal(err)
 	}
 	actor.Bucket, actor.Namespace, actor.Eligible = "data", "platform", true
+	if actor.Binding == "" {
+		// Fixture shorthand: these fixtures stamp installed state with the
+		// actor's numeral, so the opaque binding defaults to that string. The
+		// production roster computes hostactors.BoxBinding; the binding
+		// witnesses (claim_binding_*_test.go) run on it.
+		actor.Binding = fmt.Sprint(actor.Revision)
+	}
 	actor.Cloud = hostbox.CloudIdentity{Provider: "aws", Account: "111122223333", Region: "eu-west-1", InstanceID: "i-0abc"}
 	doc, err := json.Marshal(map[string]string{"accountId": actor.Cloud.Account, "region": actor.Cloud.Region, "instanceId": actor.Cloud.InstanceID})
 	if err != nil {
@@ -212,7 +219,7 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 			hook := coldAdmissionHook(f.guard, handoverRecoveryIdentity(t, restarted.local.Actor), socket)
 			restarted.wake.AfterAdmission = func(ctx context.Context, before, after hostclaim.Observed) error {
 				h := after.Claim.Holder
-				request := coldHandoverRequest{Prior: receipt.Target, Next: hostbox.ColdSuccessor{Host: after.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Generation: h.Generation, Box: "box-1", Enrollment: "enrollment-1", DirectoryRevision: "8", ETag: after.ETag, Op: after.Claim.Op.ID, Phase: after.Claim.Op.Phase}}
+				request := coldHandoverRequest{Prior: receipt.Target, Next: hostbox.ColdSuccessor{Host: after.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Generation: h.Generation, Box: "box-1", Enrollment: "enrollment-1", DirectoryRevision: recoveryFixtureBinding, ETag: after.ETag, Op: after.Claim.Op.ID, Phase: after.Claim.Op.Phase}}
 				if status := postRecoveryHandover(t, refusedSocket, request); status != http.StatusForbidden {
 					t.Fatalf("receipt authenticated an unknown requester: %d", status)
 				}
@@ -272,7 +279,7 @@ func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
 				t.Fatalf("handover rewrote predecessor evidence: %+v %v", replayed, err)
 			}
 			launch, err := f.journal.Read(ctx, recoveryTuple(next, restarted.local))
-			if err != nil || launch.ControllerPID != 4202 || launch.ProcessStart != "start-2" || launch.Target.DirectoryRevision != fmt.Sprint(f.revision) {
+			if err != nil || launch.ControllerPID != 4202 || launch.ProcessStart != "start-2" || launch.Target.DirectoryRevision != recoveryFixtureBinding {
 				t.Fatalf("next wake launch tuple: %+v %v", launch, err)
 			}
 		})

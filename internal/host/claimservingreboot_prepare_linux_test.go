@@ -19,7 +19,12 @@ import (
 
 func servingRebootPreparationFixture(t *testing.T, phase string) (*servingRootFixture, servingParkRecord) {
 	t.Helper()
-	f := newServingRootFixture(t, true)
+	return servingRebootPreparationFixtureFor(t, phase, servingFixtureActor)
+}
+
+func servingRebootPreparationFixtureFor(t *testing.T, phase string, actor hostbox.Actor) (*servingRootFixture, servingParkRecord) {
+	t.Helper()
+	f := newServingRootFixtureFor(t, true, actor)
 	fs := f.p.ledger.fs.(*servingParkFS)
 	fs.volume = func(uint64) string { return "vol0123456789abcdef0" }
 	if phase == "rename-reply" {
@@ -121,7 +126,7 @@ func TestServingParkRebootPreparationPreservesHistory(t *testing.T) {
 }
 
 func TestServingParkRebootPreparationRefusesAuthority(t *testing.T) {
-	for _, fault := range []string{"enrollment", "revision", "claim", "tags", "receipt", "launch-intent", "census", "cancel", "slot-id", "slot-pending", "slot-last", "slot-foreign", "slot-missing", "record-missing"} {
+	for _, fault := range []string{"enrollment", "binding", "claim", "tags", "receipt", "launch-intent", "census", "cancel", "slot-id", "slot-pending", "slot-last", "slot-foreign", "slot-missing", "record-missing"} {
 		t.Run(fault, func(t *testing.T) {
 			f, r := servingRebootPreparationFixture(t, "parked")
 			ctx := t.Context()
@@ -129,8 +134,8 @@ func TestServingParkRebootPreparationRefusesAuthority(t *testing.T) {
 			switch fault {
 			case "enrollment":
 				f.actor.Enrollment = "changed"
-			case "revision":
-				f.actor.Revision++
+			case "binding":
+				f.actor.Binding = "8"
 			case "claim":
 				_, err = hostclaim.Update(ctx, f.f.claims, f.f.read(), func(c *hostclaim.Claim) error { c.Holder.WriterBox = "other"; return nil })
 			case "tags":
@@ -335,7 +340,7 @@ func TestServingParkRebootPreparationDetectsWriteRace(t *testing.T) {
 				case "claim":
 					f.tags(f.current.Stamp)
 				case "actor":
-					f.actor.Revision++
+					f.actor.Binding = "8"
 				case "census":
 					f.p.root.RequireNewWork = func(context.Context) error { return hostbox.ErrChanged }
 				case "slot":

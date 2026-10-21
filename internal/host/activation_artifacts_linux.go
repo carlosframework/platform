@@ -642,13 +642,11 @@ func readConsoleSourceFile(source, sha string) ([]byte, unix.Stat_t, error) {
 // symlink. Every component must be root-owned, not writable by group or
 // others and searchable by others; missing ones are created 0755 when
 // create is set, and the parent is synced. The last must be exactly 0755.
+// The walk is walkNoFollowDir's, shared with the root migration's floor
+// repair.
 func consoleDir(dir string, create bool) (*os.File, error) {
 	if os.Geteuid() != 0 || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
 		return nil, errActivation
-	}
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
 	}
 	check := func(fd int, last bool) error {
 		var st unix.Stat_t
@@ -660,35 +658,9 @@ func consoleDir(dir string, create bool) (*os.File, error) {
 		}
 		return nil
 	}
-	names := strings.Split(strings.TrimPrefix(dir, "/"), "/")
-	for i, name := range names {
-		if err = check(fd, false); err != nil {
-			unix.Close(fd)
-			return nil, err
-		}
-		next, e := unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if e == unix.ENOENT && create {
-			e = unix.Mkdirat(fd, name, 0o755)
-			if e == nil {
-				e = unix.Fchmodat(fd, name, 0o755, 0)
-			}
-			if e == nil || e == unix.EEXIST {
-				if e = unix.Fsync(fd); e == nil {
-					next, e = unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-				}
-			}
-		}
-		unix.Close(fd)
-		if e != nil {
-			return nil, e
-		}
-		fd = next
-		if i == len(names)-1 {
-			if err = check(fd, true); err != nil {
-				unix.Close(fd)
-				return nil, err
-			}
-		}
+	fd, err := walkNoFollowDir("/", strings.Split(strings.TrimPrefix(dir, "/"), "/"), func(bool) bool { return create }, check)
+	if err != nil {
+		return nil, err
 	}
 	return os.NewFile(uintptr(fd), dir), nil
 }

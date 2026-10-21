@@ -16,7 +16,7 @@ import (
 func plan14RebindProcessRoot(t *testing.T, dir string) (ClaimRootHTTP, *rollbackDisk, recoveryRebindRequest) {
 	root, disk := plan14InventoryProcessRoot(t, dir)
 	root.InventoryActor = func(context.Context) (hostbox.Actor, error) {
-		return hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7}, nil
+		return hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 7, Binding: "7"}, nil
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "request.json"))
 	if err != nil {

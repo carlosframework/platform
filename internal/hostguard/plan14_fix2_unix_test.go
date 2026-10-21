@@ -67,10 +67,10 @@ func TestPlan14Fix2PendingIntentCanBeAbandoned(t *testing.T) {
 	if err := f.g.CommitRootInventory(t.Context(), in, intent, allow, nil, func(RootInstallation) error { return failure }); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
-	if err := f.g.AbandonRootInventory(t.Context(), target.Host, intent, func(*hostclaim.Claim) bool { return false }); !errors.Is(err, ErrFenced) {
+	if err := f.g.AbandonRootInventory(t.Context(), target.Host, intent, func(*hostclaim.Claim) bool { return false }, unlanded); !errors.Is(err, ErrFenced) {
 		t.Fatal("abandoned committable intent", err)
 	}
-	if err := f.g.AbandonRootInventory(t.Context(), target.Host, intent, func(*hostclaim.Claim) bool { return true }); err != nil {
+	if err := f.g.AbandonRootInventory(t.Context(), target.Host, intent, func(*hostclaim.Claim) bool { return true }, unlanded); err != nil {
 		t.Fatal(err)
 	}
 	pending, err := f.g.Root.PendingInstallations()

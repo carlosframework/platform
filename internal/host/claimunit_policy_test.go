@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -216,5 +217,156 @@ func TestPlan14BoundRestartShapeRefusal(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A fresh install has no registry row until registerRemote's second
+// work.With writes it, and the unit-shape refusal runs on every work.With
+// before that (harness G10, 2026-10-21). Only the installation's own work
+// (hostbox.Selection.Installation) may go on without a row, and then the
+// refusal checks an empty route for the host: it passes only when the host
+// has no configured shape and no saved unit binding. Any other work refuses
+// a missing row (fix round 2).
+func TestClaimUnitShapePolicyFreshInstall(t *testing.T) {
+	oldOpen, oldShapes := openClaimUnitBindingsRead, productionClaimUnitShapes
+	defer func() { openClaimUnitBindingsRead, productionClaimUnitShapes = oldOpen, oldShapes }()
+	for _, tc := range []struct {
+		name      string
+		row       string // "", "other", "matching", "ordinary"
+		shape     bool
+		binding   bool
+		storeless bool
+		want      error // for the installation's own work
+	}{
+		{name: "no row, no shape, no binding", want: nil},
+		{name: "no row, no binding store", storeless: true, want: nil},
+		{name: "no row, configured shape", shape: true, want: hostbox.ErrUnsupported},
+		{name: "no row, saved binding", shape: true, binding: true, want: hostbox.ErrChanged},
+		{name: "no row, saved binding, shape removed", binding: true, want: hostbox.ErrChanged},
+		{name: "row for another host", row: "other", want: hostbox.ErrChanged},
+		{name: "matching row", row: "matching", shape: true, binding: true, want: nil},
+		{name: "matching ordinary row", row: "ordinary", want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, in, shape := plan14UnitBindingFixture(t, "console.service", "", "")
+			if tc.binding {
+				if _, err := b.establish(t.Context(), in.Host); err != nil {
+					t.Fatal(err)
+				}
+			}
+			openClaimUnitBindingsRead = func() (rootstate.Store, error) {
+				if tc.storeless {
+					return nil, os.ErrNotExist
+				}
+				return b.state, nil
+			}
+			productionClaimUnitShapes = func() (map[string]claimUnitShape, error) {
+				if tc.shape {
+					return map[string]claimUnitShape{in.Host: shape}, nil
+				}
+				return map[string]claimUnitShape{}, nil
+			}
+			var row *registry.Route
+			switch tc.row {
+			case "other":
+				r := registry.Route{Host: "sibling.example", Kind: "instance"}
+				row = &r
+			case "matching":
+				r := shape.route()
+				row = &r
+			case "ordinary":
+				r := registry.Route{Host: in.Host, Account: in.Account, App: in.App, Kind: "instance", DBPath: "/data/instances/shop/data.db", Addr: "127.0.0.1:8090"}
+				row = &r
+			}
+			lookups := 0
+			route := func(host string) (*registry.Route, error) {
+				lookups++
+				if host != in.Host {
+					t.Fatal("looked up", host)
+				}
+				return row, nil
+			}
+			s := hostbox.Selection{Host: in.Host, Box: in.Box, Action: "reconcile", Kind: hostclaim.KindServing, Captured: hostguard.Captured{Incarnation: in.Incarnation, Stamp: in.Stamp}}
+			if s.Installation() {
+				t.Fatal("a selection literal is marked as installation work")
+			}
+			check := func(name string, err, want error) {
+				t.Helper()
+				if want == nil && err != nil {
+					t.Fatalf("%s: refused: %v", name, err)
+				}
+				if want != nil && !errors.Is(err, want) {
+					t.Fatalf("%s: got %v, want %v", name, err, want)
+				}
+			}
+			// Ordinary work, through the production policy: the selection is
+			// not an installation's, so a missing row refuses.
+			ordinary := tc.want
+			if row == nil {
+				ordinary = hostbox.ErrChanged
+			}
+			p := productionClaimUnitShapePolicy("instance-control", route)
+			check("ordinary work", p(t.Context(), &hostclaim.Claim{Host: in.Host, Op: hostclaim.Op{Kind: hostclaim.KindServing}}, s, hostwrite.Identity{}), ordinary)
+			// The installation's own work, with instance-control's reader
+			// (productionClaimUnitShapePolicy's).
+			read := func(ctx context.Context, rt registry.Route, s hostbox.Selection) error {
+				return withClaimUnitShape(ctx, rt, s, func(claimUnitBinding) error { return nil })
+			}
+			check("installation work", claimUnitShapeCheck(t.Context(), route, read, s, true), tc.want)
+			if lookups != 2 {
+				t.Fatal("route lookups", lookups)
+			}
+		})
+	}
+}
+
+// The agent's reader is root's boundInputs (claimunit_policy.go's agent
+// branch, over the role-launch socket). Ordinary work never reaches it
+// without a row; the installation's own work sends it the empty route, which
+// it passes only when root has no binding and no configured shape.
+func TestClaimUnitShapePolicyFreshInstallAgentReader(t *testing.T) {
+	var seen []registry.Route
+	route := func(string) (*registry.Route, error) { return nil, nil }
+	read := func(_ context.Context, rt registry.Route, _ hostbox.Selection) error {
+		seen = append(seen, rt)
+		return nil
+	}
+	s := hostbox.Selection{Host: "shop.example"}
+	if err := claimUnitShapePolicy(route, read)(t.Context(), nil, s, hostwrite.Identity{}); !errors.Is(err, hostbox.ErrChanged) || len(seen) != 0 {
+		t.Fatal("ordinary work without a row:", err, seen)
+	}
+	if err := claimUnitShapeCheck(t.Context(), route, read, s, true); err != nil || len(seen) != 1 || seen[0] != (registry.Route{Host: "shop.example"}) {
+		t.Fatal(err, seen)
+	}
+	for _, tc := range []struct {
+		name           string
+		binding, shape bool
+		want           error
+	}{
+		{"no binding, no shape", false, false, nil},
+		{"configured shape", false, true, os.ErrPermission},
+		{"saved binding", true, true, os.ErrPermission},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, in, shape := plan14UnitBindingFixture(t, "console.service", "", "")
+			if tc.binding {
+				if _, err := b.establish(t.Context(), in.Host); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.shape {
+				b.canonical = func(context.Context, string) (claimUnitShape, error) { return claimUnitShape{}, os.ErrNotExist }
+			} else {
+				b.canonical = func(context.Context, string) (claimUnitShape, error) { return shape, nil }
+			}
+			h := &ClaimLaunchRoot{unitBindings: b, unitProgram: func(claimUnitShape) (claimUnitProgram, error) { return claimUnitProgram{}, nil }}
+			inputs, err := h.boundInputs(t.Context(), registry.Route{Host: in.Host})
+			if tc.want == nil && (err != nil || inputs != nil) {
+				t.Fatal(inputs, err)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

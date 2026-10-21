@@ -155,7 +155,7 @@ func (h ClaimRootHTTP) serveServingPark(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	actor, err := h.InventoryActor(ctx)
-	if err != nil || !actor.Eligible || actor.Quarantined || actor.Box == "" || actor.Enrollment == "" || actor.Revision == 0 || q.ServingPark.Successor.Box != actor.Box || q.ServingPark.Successor.Region != actor.Region {
+	if err != nil || !actor.Eligible || actor.Quarantined || actor.Box == "" || actor.Enrollment == "" || actor.Revision == 0 || actor.Binding == "" || q.ServingPark.Successor.Box != actor.Box || q.ServingPark.Successor.Region != actor.Region {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +60,10 @@ type StopRequest struct {
 	BootID, ControllerID             string
 	ExpectedClaimETag                string
 	ExpectedDirectoryRevision        string
+	// RosterRevision is the roster write counter of the roster the requester
+	// read. Root persists it in the fence target; it becomes the receipt's
+	// directory_revision numeral (roster binding N1).
+	RosterRevision uint64
 }
 
 type StopClaimReader interface {
@@ -90,6 +95,11 @@ type StopKernelVerifier interface {
 	VerifyStopped(context.Context, hostguard.FenceTarget, StopInventory, DrainAcknowledgement) (StopKernelEvidence, error)
 }
 
+// StopReceipt is root's signed stop evidence. DirectoryRevision is the
+// roster write counter, a numeral, taken from the fence target's persisted
+// RosterRevision: the v0.28.4 console bounds it by 0 < n <= roster.Revision.
+// Binding is the installation's binding; box-side receipt comparisons use it
+// (roster binding N1, R1).
 type StopReceipt struct {
 	RequestLimitNS      int64     `json:"request_limit_ns"`
 	Region              string    `json:"region,omitempty"`
@@ -110,6 +120,7 @@ type StopReceipt struct {
 	ControllerID        string    `json:"controller_id"`
 	ClaimGen            uint64    `json:"claim_gen"`
 	DirectoryRevision   string    `json:"directory_revision"`
+	Binding             string    `json:"binding,omitempty"`
 	Kind                string    `json:"kind"`
 	EvidenceAt          time.Time `json:"evidence_at"`
 	FenceID             string    `json:"fence_id"`
@@ -130,18 +141,23 @@ type StopResult struct {
 
 type ClaimStopCoordinator struct {
 	RetainNoProcess func(context.Context, hostclaim.Observed, StopResult) error
-	EvidenceSigner  ed25519.PrivateKey
-	RequestLimit    time.Duration
-	Guard           hostguard.Guard
-	Claims          StopClaimReader
-	Peers           StopPeerProvider
-	Inventory       StopInventoryReader
-	Drainer         StopDrainer
-	Kernel          StopKernelVerifier
-	Evidence        release.Store
-	CarlosUID       uint32
-	NewID           func() string
-	Now             func() time.Time
+	// VerifiedRosterRevision is the write counter of the roster root reads
+	// and verifies itself at the moment of the call, quarantined or not.
+	// It bounds an agent-sent RosterRevision before any fence or receipt
+	// takes it (boundRosterRevision); nil refuses every stop.
+	VerifiedRosterRevision func(context.Context) (uint64, error)
+	EvidenceSigner         ed25519.PrivateKey
+	RequestLimit           time.Duration
+	Guard                  hostguard.Guard
+	Claims                 StopClaimReader
+	Peers                  StopPeerProvider
+	Inventory              StopInventoryReader
+	Drainer                StopDrainer
+	Kernel                 StopKernelVerifier
+	Evidence               release.Store
+	CarlosUID              uint32
+	NewID                  func() string
+	Now                    func() time.Time
 }
 
 func stopComponent(s string) bool {
@@ -172,10 +188,51 @@ func (c ClaimStopCoordinator) validateShape(r StopRequest) error {
 	if c.CarlosUID == 0 || c.Peers == nil || c.Claims == nil || c.Inventory == nil || c.Drainer == nil || c.Kernel == nil || c.Evidence == nil || c.NewID == nil || c.Now == nil ||
 		!stopComponent(r.Host) || !stopOperationTuple(r.OperationID, r.Phase, r.ObligationID) || !stopComponent(r.Box) ||
 		!stopComponent(r.Enrollment) || r.Incarnation == "" || r.InstallationStamp == 0 ||
-		r.BootID == "" || r.ControllerID == "" || r.ExpectedClaimETag == "" || r.ExpectedDirectoryRevision == "" {
+		r.BootID == "" || r.ControllerID == "" || r.ExpectedClaimETag == "" || r.ExpectedDirectoryRevision == "" || r.RosterRevision == 0 {
 		return ErrClaimStopUnavailable
 	}
 	return nil
+}
+
+// boundRosterRevision refuses an agent-sent receipt numeral outside
+// 0 < n <= the revision of the roster root reads and verifies now (fix
+// round 1, finding 3), the bound the v0.28.4 console verifiers apply
+// against the roster they read. Roster revisions only grow, so a numeral
+// inside it now stays inside it for every later verifier. It runs before a
+// fence is begun or a no-process receipt is made; a retry that resumes a
+// fence still keeps the fence's original numeral (B2).
+func (c ClaimStopCoordinator) boundRosterRevision(ctx context.Context, n uint64) error {
+	if c.VerifiedRosterRevision == nil {
+		return ErrClaimStopUnavailable
+	}
+	current, err := c.VerifiedRosterRevision(ctx)
+	if err != nil {
+		return err
+	}
+	if n == 0 || n > current {
+		return ErrClaimStopIdentity
+	}
+	return nil
+}
+
+// stopReceiptNumeral is a receipt's directory_revision, read from the one
+// persisted source: the fence target's RosterRevision. A target without one
+// (written before roster binding) cannot produce a receipt.
+func stopReceiptNumeral(t hostguard.FenceTarget) (string, error) {
+	if t.RosterRevision == 0 {
+		return "", ErrClaimStopReceipt
+	}
+	return strconv.FormatUint(t.RosterRevision, 10), nil
+}
+
+// receiptRosterRevision parses a receipt's directory_revision numeral: a
+// canonical non-zero decimal.
+func receiptRosterRevision(s string) (uint64, bool) {
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || n == 0 || strconv.FormatUint(n, 10) != s {
+		return 0, false
+	}
+	return n, true
 }
 
 // The receipt kinds: a stopped writer session, and the no-process witness
@@ -220,7 +277,7 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 	var observed hostclaim.Observed
 	var cleanupTarget *hostguard.FenceTarget
 	if req.Cleanup {
-		want := hostguard.FenceTarget{Region: req.Region, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp, Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}
+		want := hostguard.FenceTarget{Region: req.Region, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp, Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision, RosterRevision: req.RosterRevision}
 		durable, err := c.Guard.ExistingFence(ctx, want)
 		if err != nil {
 			return StopResult{}, err
@@ -260,13 +317,16 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 	if !stopComponent(fenceID) || !stopComponent(receiptID) {
 		return StopResult{}, ErrClaimStopUnavailable
 	}
+	if err := c.boundRosterRevision(ctx, req.RosterRevision); err != nil {
+		return StopResult{}, err
+	}
 	gen := uint64(0)
 	if observed.Claim != nil {
 		gen = observed.Claim.Gen
 	}
 	target := hostguard.FenceTarget{Region: req.Region, ClaimGen: gen, ObligationID: req.ObligationID, FenceID: fenceID, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp,
 		Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, Box: req.Box, Enrollment: req.Enrollment,
-		BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}
+		BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision, RosterRevision: req.RosterRevision}
 	if cleanupTarget != nil {
 		target = *cleanupTarget
 		err = c.Guard.ResumeFence(ctx, target)
@@ -277,6 +337,14 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 		return StopResult{}, err
 	}
 	fenceID = target.FenceID
+	// The receipt numeral comes from the persisted fence target, never from
+	// this request: a retry after roster writes resumes the original fence
+	// and its original numeral (B2). A fence persisted without one cannot
+	// produce a receipt and is refused before any drain or kill (N1).
+	numeral, err := stopReceiptNumeral(target)
+	if err != nil {
+		return StopResult{}, err
+	}
 	if durable, err := c.Guard.FenceReceiptFor(ctx, target); err == nil {
 		result, err := stopResultFromDurable(req, durable)
 		if err != nil {
@@ -332,7 +400,7 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 		InstallationStamp: req.InstallationStamp, WriterSession: req.WriterSession, OperationID: req.OperationID,
 		Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box, Enrollment: req.Enrollment,
 		BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: target.ClaimGen,
-		DirectoryRevision: req.ExpectedDirectoryRevision, Kind: StopReceiptStopped, EvidenceAt: evidenceAt, FenceID: fenceID,
+		DirectoryRevision: numeral, Binding: target.DirectoryRevision, Kind: StopReceiptStopped, EvidenceAt: evidenceAt, FenceID: fenceID,
 		InventorySHA256: kernel.InventorySHA256, LocalJournalSHA256: kernel.LocalJournalSHA256,
 		ProducerDrainDigest: ack.Digest, CgroupIdentities: append([]string(nil), kernel.CgroupIdentities...),
 		UnitInvocationIDs: append([]string(nil), kernel.UnitInvocationIDs...)}
@@ -396,13 +464,22 @@ func (c ClaimStopCoordinator) witnessNoProcess(ctx context.Context, req StopRequ
 	}
 	target := hostguard.FenceTarget{Region: req.Region, ClaimGen: claim.Gen, ObligationID: req.ObligationID, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp,
 		Op: req.OperationID, Phase: req.Phase, Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID,
-		ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}
+		ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision, RosterRevision: req.RosterRevision}
 	if claim.Op.Kind == hostclaim.KindServing {
 		if req.OperationID != "" || req.Region == "" || claim.Op.Exec != req.Box {
 			return StopResult{}, ErrClaimStopIdentity
 		}
 	} else if !hostguard.StopAuthorityMatches(claim, target) {
 		return StopResult{}, ErrClaimStopIdentity
+	}
+	if err := c.boundRosterRevision(ctx, req.RosterRevision); err != nil {
+		return StopResult{}, err
+	}
+	// No session ran, so there is no fence: the witness's own target is the
+	// receipt's one source, retained with the result.
+	numeral, err := stopReceiptNumeral(target)
+	if err != nil {
+		return StopResult{}, err
 	}
 	inv, err := c.Inventory.ReadStopInventory(ctx, req.Host)
 	if err != nil {
@@ -430,7 +507,7 @@ func (c ClaimStopCoordinator) witnessNoProcess(ctx context.Context, req StopRequ
 	}
 	receipt := StopReceipt{RequestLimitNS: int64(c.RequestLimit), Region: req.Region, ClaimETag: req.ExpectedClaimETag, ObservedBootID: kernelEvidence.ObservedBootID, V: 1, ID: receiptID, Host: req.Host,
 		Incarnation: req.Incarnation, InstallationStamp: req.InstallationStamp, OperationID: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID,
-		Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: claim.Gen, DirectoryRevision: req.ExpectedDirectoryRevision,
+		Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: claim.Gen, DirectoryRevision: numeral, Binding: target.DirectoryRevision,
 		Kind: StopReceiptNoProcess, EvidenceAt: evidenceAt, InventorySHA256: kernelEvidence.InventorySHA256, LocalJournalSHA256: kernelEvidence.LocalJournalSHA256,
 		CgroupIdentities: append([]string(nil), kernelEvidence.CgroupIdentities...), UnitInvocationIDs: append([]string{}, kernelEvidence.UnitInvocationIDs...)}
 	body, err := json.Marshal(receipt)

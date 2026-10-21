@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"reflect"
-	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -26,10 +25,10 @@ func (h ClaimRootHTTP) validateServingHandover(ctx context.Context, c *hostclaim
 	if err != nil {
 		return err
 	}
-	if !actor.Eligible || actor.Quarantined || actor.Revision == 0 || actor.Box != prior.Box || actor.Region != prior.Region || actor.Enrollment != prior.Enrollment || strconv.FormatUint(actor.Revision, 10) != next.DirectoryRevision {
+	if !actor.Eligible || actor.Quarantined || actor.Revision == 0 || actor.Box != prior.Box || actor.Region != prior.Region || actor.Enrollment != prior.Enrollment || !servingPriorBinding(next.DirectoryRevision, actor) {
 		return hostbox.ErrChanged
 	}
-	if !servingPriorRevision(prior.DirectoryRevision, actor.Revision) {
+	if !servingPriorBinding(prior.DirectoryRevision, actor) {
 		return hostbox.ErrChanged
 	}
 	current, err := servingWriterIdentity(hostclaim.Observed{Host: prior.Host, Claim: c}, actor.Box, actor.Region)
@@ -133,7 +132,10 @@ func (h ClaimRootHTTP) servingLegacyHandoverTarget(ctx context.Context, q coldHa
 	return t, ctx.Err()
 }
 
-func servingPriorRevision(recorded string, current uint64) bool {
-	revision, err := strconv.ParseUint(recorded, 10, 64)
-	return err == nil && revision > 0 && revision <= current && strconv.FormatUint(revision, 10) == recorded
+// servingPriorBinding reports whether a recorded installation stamp is the
+// fresh actor's binding. It is equality, not an ordering: a binding is a
+// digest, and an installation stamped under any other binding (before a
+// quarantine and readmission, say) is never served again.
+func servingPriorBinding(recorded string, actor hostbox.Actor) bool {
+	return actor.Binding != "" && recorded == actor.Binding
 }

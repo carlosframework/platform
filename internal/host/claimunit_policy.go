@@ -22,18 +22,43 @@ type claimUnitShapeReader func(context.Context, registry.Route, hostbox.Selectio
 
 func claimUnitShapePolicy(route func(string) (*registry.Route, error), read claimUnitShapeReader) hostbox.PolicyRefusal {
 	return func(ctx context.Context, _ *hostclaim.Claim, s hostbox.Selection, _ hostwrite.Identity) error {
-		if route == nil || read == nil {
-			return os.ErrPermission
-		}
-		rt, err := route(s.Host)
-		if err != nil {
-			return err
-		}
-		if rt == nil || rt.Host != s.Host {
+		return claimUnitShapeCheck(ctx, route, read, s, s.Installation())
+	}
+}
+
+// claimUnitShapeCheck is the unit-shape refusal's decision for selection s.
+// installation is s.Installation(): whether s is the work an installation
+// selected for itself (hostbox's installWithWork), the only work that may
+// go on without a registry row.
+func claimUnitShapeCheck(ctx context.Context, route func(string) (*registry.Route, error), read claimUnitShapeReader, s hostbox.Selection, installation bool) error {
+	if route == nil || read == nil {
+		return os.ErrPermission
+	}
+	rt, err := route(s.Host)
+	if err != nil {
+		return err
+	}
+	if rt == nil {
+		// A fresh install has no row until registerRemote's second
+		// work.With writes it, and every work.With before that runs this
+		// policy (harness G10, 2026-10-21). Only the installation's own work
+		// may go on without a row. Everything else on a host whose row is
+		// absent (a timer delivering to its cached route, a restart, a
+		// retired or deleted host) refuses as before (fix round 2). The
+		// installation checks an empty route for the host, as
+		// rootClaimRestartShape does: a host with a configured shape or a
+		// saved unit binding still refuses through checkClaimUnitShape
+		// (root's boundInputs in agent mode), and registerRemote refuses to
+		// recreate a row its inventory already records as materialized.
+		if !installation {
 			return hostbox.ErrChanged
 		}
-		return read(ctx, *rt, s)
+		rt = &registry.Route{Host: s.Host}
 	}
+	if rt.Host != s.Host {
+		return hostbox.ErrChanged
+	}
+	return read(ctx, *rt, s)
 }
 
 func checkClaimUnitShape(ctx context.Context, b *claimUnitBindings, shapes map[string]claimUnitShape, rt registry.Route, s hostbox.Selection) error {

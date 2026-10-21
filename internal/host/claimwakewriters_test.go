@@ -382,7 +382,7 @@ func TestClaimAssemblyWritersStoppedAsksRootForTheWitnessedSession(t *testing.T)
 	f.wake.pending = map[string]*claimWakeAttempt{f.target.Host: f.attempt}
 	current := f.attempt.observed
 	a := ClaimAssembly{Wake: f.wake, stopLocal: func(context.Context) (claimStopLocal, error) {
-		return claimStopLocal{Actor: hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Region: "eu-west-1", Revision: 9}, BootID: "boot-1", ControllerID: "controller-1", PID: 42, ProcessStart: "start-42"}, nil
+		return claimStopLocal{Actor: hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Region: "eu-west-1", Revision: 9, Binding: "9"}, BootID: "boot-1", ControllerID: "controller-1", PID: 42, ProcessStart: "start-42"}, nil
 	}}
 	read := func(context.Context, string) (hostclaim.Observed, error) { return current, nil }
 	var got WritersStoppedRequest

@@ -103,7 +103,7 @@ func legacyJournalProof(store release.Store, directory hostactors.Directory) fun
 			return err
 		}
 		target := in.Target
-		wanted := StopReceipt{Host: target.Host, Incarnation: target.Incarnation, InstallationStamp: target.Stamp, WriterSession: target.Session, Box: target.Box, Enrollment: target.Enrollment, BootID: target.BootID, ControllerID: target.ControllerID, OperationID: target.Op, Region: target.Region, DirectoryRevision: inventory.DirectoryRevision, InventorySHA256: digestStop(inventory), LocalJournalSHA256: digestStop(journal)}
+		wanted := StopReceipt{Host: target.Host, Incarnation: target.Incarnation, InstallationStamp: target.Stamp, WriterSession: target.Session, Box: target.Box, Enrollment: target.Enrollment, BootID: target.BootID, ControllerID: target.ControllerID, OperationID: target.Op, Region: target.Region, Binding: inventory.DirectoryRevision, InventorySHA256: digestStop(inventory), LocalJournalSHA256: digestStop(journal)}
 		if _, ok := cached.matches[legacyJournalProofMatch(wanted)]; ok {
 			return nil
 		}
@@ -111,7 +111,7 @@ func legacyJournalProof(store release.Store, directory hostactors.Directory) fun
 	}
 }
 func legacyJournalProofMatch(p StopReceipt) string {
-	return digestStop([]any{p.Host, p.Incarnation, p.InstallationStamp, p.WriterSession, p.Box, p.Enrollment, p.BootID, p.ControllerID, p.OperationID, p.Region, p.DirectoryRevision, p.InventorySHA256, p.LocalJournalSHA256})
+	return digestStop([]any{p.Host, p.Incarnation, p.InstallationStamp, p.WriterSession, p.Box, p.Enrollment, p.BootID, p.ControllerID, p.OperationID, p.Region, p.Binding, p.InventorySHA256, p.LocalJournalSHA256})
 }
 
 // A shared batch can cover many rows, but no individual network request may

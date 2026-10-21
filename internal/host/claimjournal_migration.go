@@ -33,6 +33,7 @@ func checkClaimJournalMigration(ctx context.Context, journals *hostbox.JournalSe
 // import, so the edge's runtime mask is lifted on the way out.
 func RunSystemJournalMigrate(args []string) {
 	fs := flag.NewFlagSet("system journal-migrate", flag.ExitOnError)
+	window := fs.String("window", "", journalMigrateWindowFlag)
 	_ = fs.Parse(args)
 	if os.Geteuid() != 0 || fs.NArg() != 0 {
 		log.Fatal(hostwrite.ErrUnavailable)
@@ -55,11 +56,19 @@ func RunSystemJournalMigrate(args []string) {
 	if provider == nil {
 		provider = ProductionClaimOwnerProvider{}
 	}
-	r := ClaimRuntimeResources{Mode: "instance-control", Registry: reg, DataDir: dataDir(), OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system"}
+	r := ClaimRuntimeResources{Mode: "instance-control", Registry: reg, DataDir: dataDir(), OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system", MigrationWindow: *window}
+	// The window is checked before anything is written; the census checks
+	// its masks again when it walks the unit directory.
+	if _, err = verifyJournalMigrateWindow(r); err != nil {
+		log.Fatal(err)
+	}
 	if err = migrateClaimJournalsWith(ctx, claimStore(ctx), r, provider, true); err != nil {
 		log.Fatal(err)
 	}
 }
+
+// journalMigrateWindowFlag is --window's help.
+const journalMigrateWindowFlag = "the attended window's directory: its held directory keeps the original of each window unit the window masked, so the migration census accepts those masks"
 
 func migrateClaimJournalsWith(ctx context.Context, store release.Store, r ClaimRuntimeResources, provider ClaimOwnerProvider, census bool) (resultErr error) {
 	if store == nil || provider == nil || r.Mode != "instance-control" || !filepath.IsAbs(r.DataDir) {

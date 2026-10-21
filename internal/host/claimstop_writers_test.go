@@ -43,7 +43,7 @@ func writersFixtureCoordinator(t *testing.T) (ClaimStopCoordinator, WritersStopp
 	kernel := &writersKernelFake{}
 	c.Kernel = kernel
 	w := WritersStoppedRequest{Region: req.Region, Host: req.Host, Incarnation: req.Incarnation, InstallationStamp: req.InstallationStamp, WriterSession: req.WriterSession,
-		Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ExpectedClaimETag: req.ExpectedClaimETag, ExpectedDirectoryRevision: req.ExpectedDirectoryRevision,
+		Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ExpectedClaimETag: req.ExpectedClaimETag, ExpectedDirectoryRevision: req.ExpectedDirectoryRevision, RosterRevision: req.RosterRevision,
 		Replicator: []stopevidence.DescriptorHint{{FD: 7, Device: 1, Inode: 2}}}
 	return c, w, kernel
 }

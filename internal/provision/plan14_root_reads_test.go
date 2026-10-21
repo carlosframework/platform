@@ -937,8 +937,8 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Census overlay adopt-unit-root-pass-315 (amadan #315: a non-root agent
-	// hands a named unit's routes to the root pass), loaded last. PROPOSED-315,
-	// ruling asked of the census owner on #280: adoptHost re-pinned at its
+	// hands a named unit's routes to the root pass), loaded last. Ruled by the census owner on #280
+	// (census-ruling-315, accepted as proposed): adoptHost re-pinned at its
 	// class, type passConfig gains a bool, and unitServed (new) classified
 	// with processGroup, whose membership it inverts. Both envelopes
 	// re-pinned. It adds no accepted-legacy row, so the seal stands.
@@ -947,12 +947,71 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	}
 	// Census overlay bootstrap-carlos-follows-316 (amadan #316: system status
 	// compares bootstrap/carlos with stable's build), loaded last. Envelope
-	// only, proposed; ruling asked of the census owner on #280. The seal
+	// only, ruled accepted by the census owner on #280. The seal
 	// stands.
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-bootstrap-carlos-follows-316.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "53b3cbb6f46d657ce32f49dad84dae79316c80da949ccf37273833eef5c5b2d7"
+	// Census overlay claim-step8-readiness (dev cohort-1 step 8: the backfill
+	// phases, leo's migration census classes and window masks, the floor and
+	// retry directories' umask, and the absent legacy journal directory),
+	// loaded last. RULED (platform-1e, 2026-10-20): accepted as proposed
+	// (docs/superpowers/notes/census-proposal-claim-step8-readiness.md),
+	// marked rev3=census-ruling-claim-step8-readiness. It adds no accepted-legacy
+	// row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step8-readiness.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-empty-cohort-fix1 (fix round 1 for
+	// claim-empty-cohort-done: Backfill.Done lists the records again before
+	// and after its write; the root migration repairs its floor directories
+	// before the first floor read), loaded last. Ruled by platform-1e, accepted as
+	// proposed (docs/superpowers/notes/census-proposal-claim-step8-readiness.md,
+	// "Fix round 1"). It adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-empty-cohort-fix1.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-empty-cohort-fix2 (fix round 2: the floor repair
+	// walks from / by descriptor and checks every ancestor before it makes
+	// or changes anything, through walkNoFollowDir, consoleDir's walk
+	// factored out unchanged), loaded last. Ruled by platform-1e, accepted as proposed
+	// (docs/superpowers/notes/census-proposal-claim-step8-readiness.md,
+	// "Fix round 2"). It adds no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-empty-cohort-fix2.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-rootaws-sentinel (rootaws's scrub treats its own
+	// inherited disabled-file sentinels as no override, so a guard-armed
+	// box's updater can read a candidate's version), loaded last. Envelope
+	// only, ruled by platform-1e. The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-rootaws-sentinel.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-harness-census (the migration census keeps both
+	// pointer-digest ratchets and install-control's activation lock, the
+	// deployment harness's 8.2 stops), loaded last. Ruled by platform-d8,
+	// accepted as proposed; no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-harness-census.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-own-child (the generation census accepts
+	// journal-migrate's own registry child past the root-task rule, untrusted),
+	// loaded last. Ruled by platform-d8, accepted as proposed; no
+	// accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-own-child.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-ack-refresh (G10: the box refreshes its own
+	// execution acknowledgement while the op waits on the console, and the
+	// regional enrollment check ignores the roster-wide revision but carries
+	// the row's quarantine revision), loaded last.
+	// census-ruling-claim-ack-refresh: Ruled by platform-d8, accepted
+	// (docs/superpowers/notes/census-proposal-claim-step8-readiness.md,
+	// "Ack refresh"); no accepted-legacy row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-ack-refresh.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
@@ -1137,6 +1196,63 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	// with main at 521c6ee9), loaded last: envelope only, internal/host
 	// re-pinned over both branches' code. The seal stands.
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claims-on-gate-recover-merge-main.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-merge-main (claim-empty-cohort-done merged with
+	// main after moves-offline, 7af8815), loaded last: envelope only, the
+	// internal/host re-pin over both branches' code. The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay roster-binding (design-roster-revision-holds.md rev 3
+	// and section 7: installed state binds to hostactors.BoxBinding, not the
+	// roster write counter), loaded last. Ruled by platform-d8
+	// (docs/superpowers/notes/census-proposal-claim-step8-readiness.md,
+	// "Roster binding"), marked rev3=census-ruling-roster-binding (RULED by platform-d8, 2026-10-20, accepted with conditions, all met). Changed units
+	// are re-pinned at their existing classes, new units take their callers'
+	// classes, servingPriorRevision is removed, and claim-ack-refresh's
+	// productionClaimRoster.Actor row is folded in. It adds no accepted-legacy
+	// row, so the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-roster-binding.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-merge-main-2 (claim-empty-cohort-done merged with
+	// main at e0986eab), loaded last: envelope only, internal/host re-pinned
+	// over both branches' code. The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main-2.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-router-cache (the migration census keeps the
+	// agent's router update cache, harness G10 re-run 8.2), loaded last:
+	// envelope only. Ruled by platform-d8, accepted as proposed; the seal
+	// stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-router-cache.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-fresh-install (harness G10, 2026-10-21: the
+	// unit-shape refusal refused every fresh claim install, which has no
+	// registry row until its own row write; fix round 2 after Astra on
+	// 4dd4c436), loaded last. Only the installation's own work
+	// (Reconciler.installWithWork's marked selection) may go on without a
+	// row, checked as an empty route for the host; claimUnitShapePolicy's
+	// reads move to claimUnitShapeCheck at the same class, and
+	// installWithWork is re-pinned at its own. Marked
+	// rev3=PROPOSED-claim-fresh-install; envelopes re-pinned; the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-fresh-install.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-merge-main-3 (claim-empty-cohort-done merged with
+	// main at 6da1cd0f), loaded last: envelope only, internal/host and
+	// internal/hostops re-pinned over both branches' code. The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main-3.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claim-merge-main-4 (claim-empty-cohort-done merged with
+	// main at abcdd577, which carries claims-on-gate-recover), loaded last:
+	// the three generation-census units both branches changed are re-pinned
+	// at E2 over the merged code, carrying both bases; internal/host
+	// re-pinned. The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main-4.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)

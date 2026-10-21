@@ -214,14 +214,16 @@ func (h claimCrossBoxHandover) installRecoveryInventory(ctx context.Context, pri
 	if err != nil {
 		return err
 	}
-	if !inv.Complete || inv.Host != prior.Host || inv.Incarnation != old.Incarnation || inv.InstallationStamp != stamp || inv.Box != actor.Box || inv.Enrollment != actor.Enrollment {
+	// The predecessor is reused only under today's binding (roster binding
+	// R3); one stamped under another binding is refused before any reuse.
+	if !inv.Complete || inv.Host != prior.Host || inv.Incarnation != old.Incarnation || inv.InstallationStamp != stamp || inv.Box != actor.Box || inv.Enrollment != actor.Enrollment || actor.Binding == "" || inv.DirectoryRevision != actor.Binding {
 		return hostbox.ErrTypedInventory
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", prior.Host, next.Incarnation, next.Stamp, actor.Box)))
 	owner := hex.EncodeToString(sum[:])
 	current, err := h.Inventory.ReadInstallation(ctx, prior.Host, next.Incarnation, next.Stamp)
 	if err == nil {
-		if !current.Complete || current.Box != actor.Box || current.Enrollment != actor.Enrollment || current.DirectoryRevision != fmt.Sprint(actor.Revision) {
+		if !current.Complete || current.Box != actor.Box || current.Enrollment != actor.Enrollment || current.DirectoryRevision != actor.Binding {
 			return hostbox.ErrTypedInventory
 		}
 		if h.Registry == nil {
@@ -240,7 +242,7 @@ func (h claimCrossBoxHandover) installRecoveryInventory(ctx context.Context, pri
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	inv.InstallationStamp, inv.DirectoryRevision = next.Stamp, fmt.Sprint(actor.Revision)
+	inv.InstallationStamp, inv.DirectoryRevision = next.Stamp, actor.Binding
 	if err := h.rebindRecoveryRows(ctx, &inv, stamp, owner); err != nil {
 		return err
 	}

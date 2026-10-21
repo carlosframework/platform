@@ -41,6 +41,7 @@ func NewRootAuthority(store rootstate.Store) *RootAuthority { return &RootAuthor
 type rootRecord struct {
 	MigrationDenies     []MigrationDeny `json:",omitempty"`
 	Quarantined         bool            `json:",omitempty"`
+	Settled             bool            `json:",omitempty"`
 	RebindCommit        []byte          `json:",omitempty"`
 	Schema              int
 	Installation        RootInstallation
@@ -91,7 +92,10 @@ func (a *RootAuthority) read(host string) (record, error) {
 			return record{}, ErrMalformedRecord
 		}
 	}
-	r.quarantined = saved.Quarantined
+	if saved.Settled && !saved.Quarantined {
+		return record{}, ErrMalformedRecord
+	}
+	r.quarantined, r.settled = saved.Quarantined, saved.Settled
 	r.root = true
 	r.installation = saved.Installation
 	r.rootRetired = saved.Retired
@@ -115,7 +119,7 @@ func (a *RootAuthority) write(r record) error {
 	if r.ActiveStamp != 0 {
 		r.installation.Stamp = r.ActiveStamp
 	}
-	b, err := json.Marshal(rootRecord{MigrationDenies: r.migrationDenies, Quarantined: r.quarantined, RebindCommit: r.rebindCommit, Schema: 1, Installation: r.installation, Retired: r.rootRetired, Barrier: r.barrier, PendingInventory: r.pendingInventory, PendingInstallation: r.pendingInstallation, State: r})
+	b, err := json.Marshal(rootRecord{MigrationDenies: r.migrationDenies, Quarantined: r.quarantined, Settled: r.settled, RebindCommit: r.rebindCommit, Schema: 1, Installation: r.installation, Retired: r.rootRetired, Barrier: r.barrier, PendingInventory: r.pendingInventory, PendingInstallation: r.pendingInstallation, State: r})
 	if err != nil {
 		return err
 	}
@@ -240,7 +244,7 @@ func (g Guard) CommitRootInventoryArtifacts(ctx context.Context, in RootInstalla
 		}
 		r.pendingInventory, r.pendingInstallation = nil, nil
 		r.Incarnation, r.ActiveStamp, r.installation = in.Incarnation, in.Stamp, in
-		r.quarantined = false
+		r.quarantined, r.settled = false, false
 		return d.write(r)
 	})
 }
@@ -298,8 +302,50 @@ func (a *RootAuthority) PendingInstallation(ctx context.Context, host string) (R
 	return *r.pendingInstallation, append([]byte(nil), r.pendingInventory...), nil
 }
 
-func (g Guard) AbandonRootInventory(ctx context.Context, host string, intent []byte, superseded func(*hostclaim.Claim) bool) error {
-	if g.Root == nil || superseded == nil {
+// AbandonRootInventory resolves a pending root inventory intent that a
+// fresh claim proves superseded: the exact intent bytes, then superseded
+// over the guard's fresh claim read, under the host lock. The installation
+// ends in the same terminal state as an obsolete-intent settlement
+// (resolveRootInventory): quarantined and settled, still refused for every
+// execution and admission, inspectable by the migration census, with a
+// landed commit's revision reconciled first (fix round 2: an abandoned
+// installation no longer blocks cleanup startup on every restart).
+func (g Guard) AbandonRootInventory(ctx context.Context, host string, intent []byte, superseded func(*hostclaim.Claim) bool, applied func(context.Context, RootInstallation) (bool, error)) error {
+	if superseded == nil {
+		return ErrInvalidInput
+	}
+	return g.resolveRootInventory(ctx, host, intent, superseded, applied)
+}
+
+// SettleObsoleteRootInventory settles a pending root inventory intent that
+// root's startup found obsolete: stamped under a roster binding other than
+// the startup binding (roster binding N3). The binding difference alone
+// supersedes it, so no claim is consulted. Under the host lock, with the
+// exact intent bytes, the intent is cleared and the installation is
+// quarantined and marked settled: every execution and admission path still
+// refuses it, and only the refusal-only migration census may inspect it.
+//
+// applied reports whether the pending installation's inventory already
+// holds this intent: root's commit landed and only the final record write
+// was lost. The record then takes the installation that commit would have
+// recorded, exactly as CommitRootInventoryArtifacts records it, so the
+// guard and the inventory agree on the revision. Otherwise the record keeps
+// the installation it had.
+func (g Guard) SettleObsoleteRootInventory(ctx context.Context, host string, intent []byte, applied func(context.Context, RootInstallation) (bool, error)) error {
+	return g.resolveRootInventory(ctx, host, intent, nil, applied)
+}
+
+// resolveRootInventory is the one terminal resolution of a pending root
+// inventory intent, for an obsolete binding (superseded nil: the binding
+// difference alone supersedes it, no claim is read) or a proven superseded
+// claim (superseded over the fresh claim, ErrFenced when it does not hold).
+// The intent must match exactly. applied reconciles a commit that landed
+// before its record write was lost; then the intent is cleared and the
+// record marked quarantined and settled. A settled record is terminal: no
+// pending intent remains to resolve it again, so it must stay inspectable
+// by the census, and the quarantine keeps every execution path refusing.
+func (g Guard) resolveRootInventory(ctx context.Context, host string, intent []byte, superseded func(*hostclaim.Claim) bool, applied func(context.Context, RootInstallation) (bool, error)) error {
+	if g.Root == nil || applied == nil || len(intent) == 0 {
 		return ErrInvalidInput
 	}
 	return g.readLocked(ctx, host, func(d *recordDir) error {
@@ -310,15 +356,29 @@ func (g Guard) AbandonRootInventory(ctx context.Context, host string, intent []b
 		if !bytes.Equal(r.pendingInventory, intent) || r.pendingInstallation == nil {
 			return ErrInvalidInput
 		}
-		c, err := g.fresh(ctx, host)
+		if superseded != nil {
+			c, err := g.fresh(ctx, host)
+			if err != nil {
+				return err
+			}
+			if !superseded(c) {
+				return ErrFenced
+			}
+		}
+		pending := *r.pendingInstallation
+		landed, err := applied(ctx, pending)
 		if err != nil {
 			return err
 		}
-		if !superseded(c) {
-			return ErrFenced
+		if landed {
+			if r.Incarnation != pending.Incarnation || r.ActiveStamp != pending.Stamp {
+				r.retire()
+				r.RetiredStamps = nil
+			}
+			r.Incarnation, r.ActiveStamp, r.installation = pending.Incarnation, pending.Stamp, pending
 		}
 		r.pendingInventory, r.pendingInstallation = nil, nil
-		r.quarantined = true
+		r.quarantined, r.settled = true, true
 		return d.write(r)
 	})
 }

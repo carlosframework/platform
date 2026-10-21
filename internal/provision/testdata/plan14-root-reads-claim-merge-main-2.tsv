@@ -1,0 +1,2 @@
+# Census overlay claim-merge-main-2 (claim-empty-cohort-done merged with main at e0986eab: install-console-upgrade 21850356 and moves-offline-fixes): envelope only. internal/host's envelope is re-pinned over both branches' code; main's overlays load before this branch's, unchanged. No unit, class or read changes; the seal stands at main's.
+@coverage	internal/host	862324002c2d6922dc9d5a2cdd2211efb9fde9c386c89fe0c9019c6ed471815f

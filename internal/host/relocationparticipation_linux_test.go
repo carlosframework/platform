@@ -69,7 +69,7 @@ func newParticipationBox(t *testing.T) *participationBox {
 	if _, err := b.store.Put(ctx, hostactors.Key, raw, ""); err != nil {
 		t.Fatal(err)
 	}
-	b.actor = hostbox.Actor{Box: "dst", Enrollment: enrollment("dst"), Region: "ie", Revision: 4}
+	b.actor = hostbox.Actor{Box: "dst", Enrollment: enrollment("dst"), Region: "ie", Revision: 4, Binding: "4"}
 
 	created := time.Date(2026, 10, 7, 1, 0, 0, 0, time.UTC)
 	nh := hostclaim.NewHolder{Family: "instance", Key: "apps/acct/app/instances/" + participationHost + ".json", Account: "acct", App: "app", Host: participationHost, Region: "ie", RecordRegion: "ie", CreatedAt: created}

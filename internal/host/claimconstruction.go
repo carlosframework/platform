@@ -12,7 +12,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +41,10 @@ type ClaimRuntimeResources struct {
 	Registry                  *registry.Registry
 	Manager                   *cgroup.Manager
 	DataDir, OptDir, UnitsDir string
+	// MigrationWindow is journal-migrate's --window: the attended offline
+	// window's directory, whose held unit files let the migration census
+	// accept that window's own masks. Empty everywhere else.
+	MigrationWindow string
 }
 
 // ClaimOwnerBindings are the provider's typed owners. Serving feeds the
@@ -320,7 +323,7 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 			return nil, hostwrite.ErrUnavailable
 		}
 		h := o.Claim.Holder
-		target := hostguard.FenceTarget{Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Op: o.Claim.Op.ID, Phase: o.Claim.Op.Phase, Box: actor.Box, Region: actor.Region, Enrollment: actor.Enrollment, BootID: strings.TrimSpace(string(boot)), ControllerID: controller, ClaimETag: o.ETag, DirectoryRevision: strconv.FormatUint(actor.Revision, 10)}
+		target := hostguard.FenceTarget{Host: o.Host, Incarnation: h.Incarnation, Stamp: h.Stamp, Session: h.Session, Op: o.Claim.Op.ID, Phase: o.Claim.Op.Phase, Box: actor.Box, Region: actor.Region, Enrollment: actor.Enrollment, BootID: strings.TrimSpace(string(boot)), ControllerID: controller, ClaimETag: o.ETag, DirectoryRevision: actor.Binding, RosterRevision: actor.Revision}
 		return producers.Ensure(target, processStart, launches.RecordProducer, launches.CompleteProducer)
 	}
 	wake.Roles = &ClaimRoleAssembly{Guard: guard, Claims: store, Manager: r.Manager, Journal: launches, Inventory: inventory, ManagedRoots: roots, Identity: owners.Identity, BootID: strings.TrimSpace(string(boot)), ControllerID: controller}
