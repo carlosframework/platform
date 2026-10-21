@@ -11,11 +11,12 @@ GOARCH ?=
 # -count=1 is CLAUDE.md's rule: never satisfy the gate from a cached pass.
 # The 30m timeout is above Go's 10m default because the root package's e2e
 # tests compile the carlos binary many times over.
+#
+# .amadan/test-gate.sh runs launchctx, vet, gofmt and the tests at once,
+# and splits the slowest packages' tests across processes. TEST_SPLIT
+# overrides which packages and how many ways (TEST_SPLIT= runs none split).
 test:
-	cd launchctx && go vet ./... && go test ./... -count=1
-	go vet ./...
-	@fmt_out=$$(gofmt -l .); if [ -n "$$fmt_out" ]; then echo "gofmt needed:"; echo "$$fmt_out"; exit 1; fi; echo "gofmt -l .: clean"
-	go test ./... -count=1 -timeout 30m
+	.amadan/test-gate.sh
 
 build:
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags "$(LDFLAGS)" -o carlos .

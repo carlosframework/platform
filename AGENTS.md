@@ -190,9 +190,15 @@ anything.
   that used to run this gate was deleted on 2026-08-24, once the amadan
   steps covered everything it did and more; `.amadan/README.md` records
   what each step descends from, and `.amadan/ci.d/10-gate`'s header
-  records why the switch was safe. `10-gate` is `go build ./...` then
+  records why the switch was safe. `10-gate` is `go build ./...` beside
   `make test`, so CI and what you run locally are one definition rather
   than two that can drift.
+- **`make test` splits the slowest packages' tests across processes**
+  (`.amadan/test-gate.sh`, `TEST_SPLIT`). Each shard is its own process,
+  so a test must not depend on another top-level test having run first
+  in the same process. Shards are dealt by `.amadan/test-weights.tsv`;
+  refresh it when the gate's shard times in the CI log drift far apart
+  (its header says how). A test missing from it still runs.
 - **CI is triggered by a push to amadan, not by GitHub.** Nothing on
   GitHub runs a build. A branch that exists only on GitHub has been gated
   by exactly nothing. Read a branch's verdict with
