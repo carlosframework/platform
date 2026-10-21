@@ -1101,6 +1101,23 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "3737ebbd0ee87811839624724e552e0af02f63d70baaa0516a024440d848fdae"
+	// Census overlay securelisten-337 (amadan #337: edge.SecureUnixListen
+	// makes its socket owner-only with fchmod before bind instead of setting
+	// the process umask around it), loaded last, after ci-speed-activator,
+	// under census-ruling-securelisten-337 (Paul, as census owner,
+	// 2026-10-21, accepted as proposed). SecureUnixListen in purge_listen_linux.go is new
+	// accepted legacy at J4 root-input (as pendingDirs.appeared and its
+	// caller ListenControl): one Lstat of the socket the agent has just
+	// bound for itself to serve. The internal/edge envelope is re-pinned.
+	// One frozen declaration is added, so the seal moves;
+	// ci-speed-activator's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-securelisten-337.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "33a8ff46dd9fcf85664c42c42eaf01585af6c92806cb7830fa8f30fd0950c430"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {
