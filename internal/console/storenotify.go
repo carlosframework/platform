@@ -71,10 +71,6 @@ func (s *Server) notifyStoreDecided(account string, e *objstore.Entitlement) {
 		log.Printf("console: store decision %s: recipient: %v", account, err)
 		return
 	}
-	if len(run.missing) != 0 {
-		log.Printf("console: store decision %s: no keymail grant for %s — not notified (they must sign in to the console once)", account, address)
-		return
-	}
 	state := "declined"
 	if e.Decision.Approved {
 		state = "approved"
@@ -84,6 +80,15 @@ func (s *Server) notifyStoreDecided(account string, e *objstore.Entitlement) {
 		account, state, s.cfg.Origin, url.PathEscape(account))
 	for _, recipient := range run.to {
 		s.sendStoreNotification(recipient, subject, body, "decision "+account)
+	}
+	// Someone who signed in by email has no grant: the notice goes by
+	// Keymail federation or the console's own email instead.
+	for _, missing := range run.missing {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if _, err := s.deliver(ctx, missing, subject, body, 12*time.Second); err != nil {
+			log.Printf("console: store decision %s: delivery to %s: %v", account, missing, err)
+		}
+		cancel()
 	}
 }
 

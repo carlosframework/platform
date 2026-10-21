@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"time"
 )
 
 var (
@@ -28,6 +29,10 @@ var (
 	// Keymail host, unknown local part, or a mailbox not yet claimed). The
 	// caller should try another channel.
 	ErrNoKeymailMailbox = errors.New("keymail: no mailbox for that address")
+	// ErrKeymailUnreachable: the lookup neither found nor ruled out a mailbox
+	// (timeout, network error, 5xx). Unlike ErrNoKeymailMailbox it is not a
+	// "no": a caller must not treat the address as non-Keymail on this alone.
+	ErrKeymailUnreachable = errors.New("keymail: lookup unreachable")
 	// ErrFederationPriceTooHigh: the mailbox asks more proof of work than
 	// maxFederationPowBits.
 	ErrFederationPriceTooHigh = errors.New("keymail: the recipient's proof-of-work price is above the console's cap")
@@ -61,6 +66,47 @@ func federationReplyBox() (string, error) {
 	return replyBoxPub, replyBoxErr
 }
 
+// lookupFailure classifies a federation lookup error. Only Keymail's definite
+// answers (400 "could not determine target mailbox", 404 "no such mailbox",
+// 409 "inbox not yet claimed") mean there is no mailbox; anything else
+// (timeout, network error, 5xx, a bad body) means we do not know. The cause
+// stays reachable through errors.As.
+func lookupFailure(err error) error {
+	var ke *keymailError
+	if errors.As(err, &ke) {
+		switch ke.Status {
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict:
+			return fmt.Errorf("%w: %w", ErrNoKeymailMailbox, err)
+		}
+	}
+	return fmt.Errorf("%w: %w", ErrKeymailUnreachable, err)
+}
+
+// hasMailboxTimeout bounds one discovery lookup (spec 4.1), inside whatever
+// the caller's context allows.
+const hasMailboxTimeout = 5 * time.Second
+
+// HasMailbox asks Keymail's public federation lookup whether addr is a
+// Keymail mailbox: (true, nil) on 200, (false, nil) on the definite
+// 400/404/409 answers, and (false, an error wrapping ErrKeymailUnreachable)
+// when Keymail could not say.
+func (k *Keymail) HasMailbox(ctx context.Context, addr string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, hasMailboxTimeout)
+	defer cancel()
+	var lr struct {
+		BoxPub string `json:"box_pub"`
+	}
+	_, err := k.do(ctx, http.MethodGet, "/api/federation/lookup?addr="+url.QueryEscape(addr), "", nil, &lr)
+	if err == nil {
+		return true, nil
+	}
+	if lerr := lookupFailure(err); errors.Is(lerr, ErrNoKeymailMailbox) {
+		return false, nil
+	} else {
+		return false, lerr
+	}
+}
+
 // SendFederated delivers one sealed message to any Keymail mailbox as
 // console@<origin host>. It registers the console's key with the mailbox
 // first when Keymail asks for it.
@@ -75,7 +121,7 @@ func (k *Keymail) SendFederated(ctx context.Context, to, subject, body string) (
 	}
 	lu := "/api/federation/lookup?addr=" + url.QueryEscape(to) + "&from=" + url.QueryEscape(from)
 	if _, err := k.do(ctx, http.MethodGet, lu, "", nil, &lr); err != nil {
-		return "", fmt.Errorf("%w: %w", ErrNoKeymailMailbox, err)
+		return "", lookupFailure(err)
 	}
 	if lr.PowBits > maxFederationPowBits {
 		return "", ErrFederationPriceTooHigh

@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -216,8 +215,8 @@ func TestConsoleE2E(t *testing.T) {
 	if status, loc, _ := get(t, c, fx.u("/")); status != http.StatusFound || loc != "/" {
 		t.Fatalf("signed-out /apps = %d -> %q, want 302 -> /", status, loc)
 	}
-	if _, _, body := get(t, c, fx.ts.URL+"/"); !strings.Contains(body, "Sign in with Keymail") {
-		t.Fatal("landing page is missing the sign-in button")
+	if _, _, body := get(t, c, fx.ts.URL+"/"); !strings.Contains(body, `action="/auth/continue"`) {
+		t.Fatal("landing page is missing the sign-in form")
 	}
 
 	signUp(t, fx, c, "code-1")
@@ -323,83 +322,6 @@ func TestHealthzCarriesTheBuild(t *testing.T) {
 	fields := strings.Fields(body)
 	if len(fields) != 2 || fields[1] != version.Build {
 		t.Fatalf("/healthz body = %q, want exactly \"ok %s\" — the watch matches a whitespace-delimited token", body, version.Build)
-	}
-}
-
-var confirmLinkRe = regexp.MustCompile(`https?://[^\s"]+/auth/confirm\?token=[A-Za-z0-9_%.~-]+`)
-
-func TestReturningSignInViaConfirmationLink(t *testing.T) {
-	fx := newConsoleFixture(t)
-	signUp(t, fx, newBrowser(t), "code-1") // the one-time ceremony stores the grant
-
-	// A fresh browser, no session: the console sends a confirmation link
-	// into the Apps inbox using the stored grant.
-	c := newBrowser(t)
-	status, _, body := postForm(t, c, fx.ts.URL+"/auth/continue", url.Values{"address": {"paul@keymail.dev"}})
-	if status != 200 || !strings.Contains(body, "Check your Keymail") {
-		t.Fatalf("continue = %d %q", status, body)
-	}
-	fx.fk.mu.Lock()
-	if len(fx.fk.sends) != 1 {
-		fx.fk.mu.Unlock()
-		t.Fatalf("keymail got %d sends, want 1", len(fx.fk.sends))
-	}
-	sent := fx.fk.sends[0]
-	fx.fk.mu.Unlock()
-	if sent.To != "paul@keymail.dev" || !strings.Contains(sent.Subject, "Sign in") {
-		t.Fatalf("sent = %+v", sent)
-	}
-	link := confirmLinkRe.FindString(sent.Body)
-	if link == "" {
-		t.Fatalf("no confirmation link in sealed body: %q", sent.Body)
-	}
-
-	// The link mints a session — once. Landing prefers the readable segment:
-	// the fixture's only account for paul is named "ops", slug-shaped and
-	// unique for him, so preferredSeg picks the name over fx.sqid ("bab").
-	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != "/a/ops/" {
-		t.Fatalf("confirm = %d -> %q, want 303 -> /a/ops/", status, loc)
-	}
-	_, _, body = get(t, c, fx.u("/"))
-	if !strings.Contains(body, "kass") {
-		t.Fatal("confirmed session doesn't see the user's apps")
-	}
-	if strings.Contains(body, "Account created") {
-		t.Fatal("returning sign-in flashed the account-created banner")
-	}
-	if status, _, body := get(t, newBrowser(t), link); status != http.StatusGone || !strings.Contains(body, "already used") {
-		t.Fatalf("reused link = %d %q, want 410", status, body)
-	}
-}
-
-func TestContinueIndistinguishableAndOAuthFallback(t *testing.T) {
-	fx := newConsoleFixture(t)
-	signUp(t, fx, newBrowser(t), "code-1")
-
-	normalize := func(body, addr string) string { return strings.ReplaceAll(body, addr, "ADDR") }
-
-	sKnown, _, known := postForm(t, newBrowser(t), fx.ts.URL+"/auth/continue", url.Values{"address": {"paul@keymail.dev"}})
-	sUnknown, _, unknown := postForm(t, newBrowser(t), fx.ts.URL+"/auth/continue", url.Values{"address": {"stranger@keymail.dev"}})
-	if sKnown != sUnknown {
-		t.Fatalf("status differs: known %d, unknown %d", sKnown, sUnknown)
-	}
-	if normalize(known, "paul@keymail.dev") != normalize(unknown, "stranger@keymail.dev") {
-		t.Fatal("interstitial reveals whether an address is known")
-	}
-
-	// A revoked grant (send 401) must render the same interstitial — the
-	// OAuth ceremony link on it is the road back, and it must always be there.
-	fx.fk.mu.Lock()
-	fx.fk.send401 = true
-	fx.fk.mu.Unlock()
-	sRevoked, _, revoked := postForm(t, newBrowser(t), fx.ts.URL+"/auth/continue", url.Values{"address": {"paul@keymail.dev"}})
-	if sRevoked != sKnown || normalize(revoked, "paul@keymail.dev") != normalize(unknown, "stranger@keymail.dev") {
-		t.Fatal("revoked-grant interstitial is distinguishable")
-	}
-	for _, body := range []string{known, unknown, revoked} {
-		if !strings.Contains(body, `href="/auth/signin"`) {
-			t.Fatal("interstitial is missing the OAuth fallback link")
-		}
 	}
 }
 
@@ -760,6 +682,7 @@ func TestTeamPage(t *testing.T) {
 	for _, want := range []string{
 		"Team", "people who can see and ship",
 		`action="` + fx.path("/invite") + `"`,
+		esc(copyText("team.confirm_note")),
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("team page missing %q", want)

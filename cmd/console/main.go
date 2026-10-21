@@ -80,6 +80,8 @@
 // until a _carlos-mail.<domain> TXT proof is published (#216). There is no
 // console email while CARLOS_HOST_CLAIM is on, because the console mailer
 // does not yet go through the claim mail gate (#250).
+// CARLOS_CONSOLE_NAME is how the console's emails name it ("Your sign-in link
+// for <name>"); unset, they say "the CARLOS platform".
 //
 // grant/revoke/owners need only CONSOLE_DB.
 package main
@@ -443,6 +445,8 @@ func serve() {
 		// deployment with no From address or no mail Provisioner — invites
 		// then fall through to the hand-off link.
 		ConsoleMail: consoleMail,
+		// ConsoleName is how the console's emails name it (CARLOS_CONSOLE_NAME).
+		ConsoleName: os.Getenv("CARLOS_CONSOLE_NAME"),
 		// The STUN/TURN relay (relay spec §5). The region list is the whole
 		// switch: unset is every deployment until an operator arms one, and
 		// it leaves the relay doors refusing and no background loop running.

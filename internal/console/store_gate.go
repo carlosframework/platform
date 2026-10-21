@@ -218,6 +218,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"step_ups":           {NonApp: "passkey step-up marks, keyed by session hash"},
 	"claim_sql_identity": {NonApp: "private receipt database identity"},
 	"claim_sql_receipts": {NonApp: "private SQL effect receipts and fences"},
+	"email_challenges":   {NonApp: "emailed sign-in and step-up links and codes in flight, keyed by id hash; carries no app column"},
 	"pending_actions":    {NonApp: "replay-by-token actions, keyed by token hash; carries no app column and re-enters the ordinary handlers"},
 }
 

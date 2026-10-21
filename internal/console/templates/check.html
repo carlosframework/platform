@@ -1,6 +1,18 @@
 {{define "check"}}{{template "top" .}}
-<h1>Check your Keymail</h1>
-<p>If <strong>{{.SubmittedAddr}}</strong> has signed up here before, a single-use sign-in link is on its way to its <strong>Apps</strong> inbox. The link works once and expires in 15 minutes.</p>
-<p><a class="btn" href="{{.KeymailURL}}">Open Keymail</a></p>
-<p class="small">Nothing arriving, or first time here? <a href="/auth/signin">Approve the console in Keymail instead</a> — that works whether or not this address has been here before, and refreshes the console's permission if you had revoked it.</p>
+<h1>{{.SigninCopy.CheckTitle}}</h1>
+<p>{{.CheckSent}}</p>
+<form class="signin" method="post" action="/auth/email/code">
+  <input type="hidden" name="address" value="{{.Prefill}}">
+  {{if .Next}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
+  <label for="code">{{.SigninCopy.CodeLabel}}</label>
+  <input id="code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+  <button type="submit">{{.SigninCopy.CodeButton}}</button>
+</form>
+{{if .CodeError}}<p class="error">{{.CodeError}}</p>{{end}}
+<p class="small">{{.SigninCopy.Nothing}}</p>
+<form class="signin" method="post" action="/auth/continue">
+  <input type="hidden" name="address" value="{{.Prefill}}">
+  {{if .Next}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
+  <button type="submit">{{.SigninCopy.AgainButton}}</button>
+</form>
 {{template "bottom" .}}{{end}}

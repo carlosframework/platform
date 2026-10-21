@@ -96,6 +96,10 @@ const stepUpUnavailable = "This action needs you to confirm it's really you with
 	"if this keeps happening, this deployment's Keymail does not support re-authentication " +
 	"and these actions stay blocked until it does."
 
+// stepUpHoldFailed is the message when the console cannot hold on to the
+// action, or (an email session) cannot send the confirmation for it.
+const stepUpHoldFailed = "Could not hold on to that action. Please try again."
+
 // ---- storage ----------------------------------------------------------------
 
 // migrateStepUp adds this feature's two tables. Additive and idempotent, and
@@ -203,6 +207,17 @@ func (s *Store) TakePendingAction(rawToken, rawSession string, now time.Time) (*
 	if rawToken == "" {
 		return nil, false
 	}
+	return s.takePendingActionByHash(hashToken(rawToken), rawSession, now)
+}
+
+// takePendingActionByHash is TakePendingAction for a caller that holds only
+// the token's hash (an email step-up challenge stores the hash, never the
+// token): the same transaction, single-use delete, session binding and expiry
+// check.
+func (s *Store) takePendingActionByHash(hash, rawSession string, now time.Time) (*pendingAction, bool) {
+	if hash == "" {
+		return nil, false
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, false
@@ -212,7 +227,7 @@ func (s *Store) TakePendingAction(rawToken, rawSession string, now time.Time) (*
 	var expires int64
 	var p pendingAction
 	err = tx.QueryRow(`SELECT session_hash, method, path, form, expires_at
-FROM pending_actions WHERE token_hash = ?`, hashToken(rawToken)).
+FROM pending_actions WHERE token_hash = ?`, hash).
 		Scan(&sessionHash, &p.Method, &p.Path, &p.Form, &expires)
 	if err == sql.ErrNoRows {
 		return nil, false
@@ -220,7 +235,7 @@ FROM pending_actions WHERE token_hash = ?`, hashToken(rawToken)).
 	if err != nil {
 		return nil, false
 	}
-	if _, err := tx.Exec(`DELETE FROM pending_actions WHERE token_hash = ?`, hashToken(rawToken)); err != nil {
+	if _, err := tx.Exec(`DELETE FROM pending_actions WHERE token_hash = ?`, hash); err != nil {
 		return nil, false
 	}
 	if err := tx.Commit(); err != nil {
@@ -239,7 +254,8 @@ FROM pending_actions WHERE token_hash = ?`, hashToken(rawToken)).
 
 // requireFreshAuth is the step-up gate. It returns true only when this session
 // has proved presence inside StepUpWindow; otherwise it has ALREADY written the
-// response (a redirect into Keymail's re-authentication, or a fail-closed
+// response (a redirect into Keymail's re-authentication, for an email session
+// the "Confirm it's you" page of an emailed link and code, or a fail-closed
 // message) and the caller must simply return.
 //
 // Call it LAST — after the membership/ownership gate and after the CSRF check.
@@ -250,6 +266,13 @@ func (s *Server) requireFreshAuth(w http.ResponseWriter, r *http.Request, addr, 
 	now := time.Now()
 	if s.store.FreshStepUp(raw, addr, now, StepUpWindow) {
 		return true
+	}
+	// A session that signed in by email re-confirms by email (spec 6). Only
+	// that method does: a Keymail session, or one whose method cannot be
+	// read, takes the passkey path below and never an email instead.
+	if _, method, ok := s.store.SessionInfo(raw, now); ok && method == MethodEmail {
+		s.emailStepUp(w, r, addr, raw, now)
+		return false
 	}
 	// Ask the identity provider whether it can do this at all before sending a
 	// human off to try. Unreachable and "no" are the same answer here — see
@@ -276,18 +299,31 @@ func (s *Server) requireFreshAuth(w http.ResponseWriter, r *http.Request, addr, 
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the confirmation. Please try again.")
 		return false
 	}
+	pending, ok := s.stashRequest(w, r, addr, raw, now)
+	if !ok {
+		return false
+	}
+	s.setCookie(w, stepUpCookie, state+"."+verifier+"."+pending, int(stepUpFlowTTL.Seconds()))
+	http.Redirect(w, r, s.km.StepUpURL(state, ChallengeS256(verifier), StepUpWindow), http.StatusSeeOther)
+	return false
+}
+
+// stashRequest parks the request the gate interrupted (StashPendingAction)
+// and returns the token that redeems it. On false it has already written the
+// response.
+func (s *Server) stashRequest(w http.ResponseWriter, r *http.Request, addr, raw string, now time.Time) (string, bool) {
 	// The handler has already read fields off this request, so PostForm is
 	// parsed and cached; Encode gives back exactly what it will be re-fed.
 	if err := r.ParseForm(); err != nil {
 		s.renderMessage(w, r, http.StatusBadRequest, "Refused", "That request could not be read.")
-		return false
+		return "", false
 	}
 	// The csrf field is deliberately NOT stored. It is the raw session token,
 	// and sessions are kept hashed here precisely so a database read is not a
 	// session; parking a live one in a form blob would quietly undo that. The
 	// resume re-injects it from the cookie the resuming request carries — which
 	// costs nothing in safety, because the cross-site question was already
-	// answered above, before this stash was ever created.
+	// answered before this stash was ever created.
 	form := url.Values{}
 	for k, v := range r.PostForm {
 		if k != "csrf" {
@@ -297,12 +333,10 @@ func (s *Server) requireFreshAuth(w http.ResponseWriter, r *http.Request, addr, 
 	pending, err := s.store.StashPendingAction(raw, addr, r.Method, r.URL.Path, form.Encode(), now)
 	if err != nil {
 		log.Printf("console: stash pending action: %v", err)
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not hold on to that action. Please try again.")
-		return false
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", stepUpHoldFailed)
+		return "", false
 	}
-	s.setCookie(w, stepUpCookie, state+"."+verifier+"."+pending, int(stepUpFlowTTL.Seconds()))
-	http.Redirect(w, r, s.km.StepUpURL(state, ChallengeS256(verifier), StepUpWindow), http.StatusSeeOther)
-	return false
+	return pending, true
 }
 
 // handleStepUpCallback is where a re-authentication lands. It trusts nothing

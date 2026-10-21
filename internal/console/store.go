@@ -64,10 +64,24 @@ type Store struct {
 	mailEventsPruned *atomic.Int64
 	// mailPushPruned is the same stamp for the push queue (mailpush.go).
 	mailPushPruned *atomic.Int64
+
+	// codeKey is the in-memory HMAC key for emailed sign-in codes
+	// (emailsignin_store.go). Minted per process and never written down, so a
+	// database read cannot recover a code. A Store view shares it.
+	codeKey []byte
+	// codeEpoch is a random per-process label stored in front of each
+	// code_mac, so a code minted by an earlier process is recognised as such.
+	codeEpoch string
 }
 
 func newStore(db *sql.DB) *Store {
-	return &Store{db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64)}
+	key := make([]byte, 32)
+	// crypto/rand.Read does not return an error (it aborts the process if the
+	// system source fails), so there is no weaker key to fall back to.
+	_, _ = rand.Read(key)
+	ep := make([]byte, 8)
+	_, _ = rand.Read(ep)
+	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), codeKey: key}
 }
 
 // Open opens (creating if needed) the console DB at path.
@@ -491,6 +505,10 @@ func (s *Store) migrate() error {
 		// predates the feature). No timezone, IP or coordinate is stored.
 		`ALTER TABLE apps ADD COLUMN region TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE apps ADD COLUMN region_source TEXT NOT NULL DEFAULT '';`,
+		// How a session was proved (email sign-in spec §5.4). Every session
+		// that predates the column was made through Keymail, so the default
+		// is the backfill.
+		`ALTER TABLE sessions ADD COLUMN method TEXT NOT NULL DEFAULT 'keymail';`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -516,6 +534,10 @@ func (s *Store) migrate() error {
 	}
 	// Passkey step-up's own tables (stepup.go), for the same reason.
 	if err := s.migrateStepUp(); err != nil {
+		return err
+	}
+	// Email sign-in's challenge table (emailsignin_store.go), for the same reason.
+	if err := s.migrateEmailSignin(); err != nil {
 		return err
 	}
 	// Pending-change quorum's own tables (pending.go), for the same reason.
@@ -1355,6 +1377,20 @@ FROM invites WHERE token = ?`, token).Scan(&i.Token, &i.AccountID, &i.Address, &
 	i.CreatedAt = time.Unix(created, 0).UTC()
 	i.ExpiresAt = time.Unix(expires, 0).UTC()
 	return &i, nil
+}
+
+// PendingInviteAddress is the address an invite was sent to, read without
+// consuming it, and only while the invite is unaccepted and unexpired: the
+// signed-out invite page fills it into the sign-in form.
+func (s *Store) PendingInviteAddress(token string, now time.Time) (string, bool) {
+	var addr string
+	var expires, accepted int64
+	err := s.db.QueryRow(`SELECT address, expires_at, accepted_at FROM invites WHERE token = ?`,
+		token).Scan(&addr, &expires, &accepted)
+	if err != nil || accepted != 0 || now.Unix() > expires {
+		return "", false
+	}
+	return addr, true
 }
 
 // AcceptInvite consumes an invite and creates the membership, in one
@@ -2402,13 +2438,19 @@ func randomToken() (string, error) {
 // CreateSession mints a console session for address, returning the raw
 // token the cookie carries. Only the sha256 of it is stored.
 func (s *Store) CreateSession(address, keymailToken string, now time.Time) (string, error) {
+	return s.CreateSessionMethod(address, keymailToken, MethodKeymail, now)
+}
+
+// CreateSessionMethod is CreateSession with the way the session was proved
+// recorded: MethodKeymail or MethodEmail.
+func (s *Store) CreateSessionMethod(address, keymailToken, method string, now time.Time) (string, error) {
 	raw, err := randomToken()
 	if err != nil {
 		return "", err
 	}
-	_, err = s.db.Exec(`INSERT INTO sessions (token_hash, address, keymail_token, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?)`,
-		hashToken(raw), address, keymailToken, now.Unix(), now.Add(SessionTTL).Unix())
+	_, err = s.db.Exec(`INSERT INTO sessions (token_hash, address, keymail_token, method, created_at, expires_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+		hashToken(raw), address, keymailToken, method, now.Unix(), now.Add(SessionTTL).Unix())
 	if err != nil {
 		return "", err
 	}
@@ -2428,13 +2470,25 @@ func (s *Store) SessionAddress(rawToken string, now time.Time) (string, bool) {
 	return addr, true
 }
 
+// SessionInfo resolves a raw session token to its address and the method that
+// proved it; ok is false for unknown or expired tokens.
+func (s *Store) SessionInfo(rawToken string, now time.Time) (address, method string, ok bool) {
+	var exp int64
+	err := s.db.QueryRow(`SELECT address, method, expires_at FROM sessions WHERE token_hash = ?`,
+		hashToken(rawToken)).Scan(&address, &method, &exp)
+	if err != nil || now.Unix() > exp {
+		return "", "", false
+	}
+	return address, method, true
+}
+
 // DeleteSession removes a session by its raw token.
 func (s *Store) DeleteSession(rawToken string) error {
 	_, err := s.db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hashToken(rawToken))
 	return err
 }
 
-// PurgeExpired drops expired sessions and confirmation tokens — and, on the
+// PurgeExpired drops expired sessions, confirmation tokens and email challenges — and, on the
 // same pass, the CLI login requests and tokens that have aged out (throttled
 // inside PurgeCLIAuth, which is also called from the login path).
 func (s *Store) PurgeExpired(now time.Time) error {
@@ -2442,6 +2496,9 @@ func (s *Store) PurgeExpired(now time.Time) error {
 		return err
 	}
 	if _, err := s.db.Exec(`DELETE FROM confirmations WHERE expires_at < ?`, now.Unix()); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM email_challenges WHERE expires_at < ?`, now.Unix()); err != nil {
 		return err
 	}
 	s.PurgeCLIAuth(now)

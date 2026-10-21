@@ -32,6 +32,9 @@ var ErrConsoleMailNotReady = errors.New("console mail: sending identity not veri
 
 type ConsoleMailer interface {
 	Send(ctx context.Context, to, subject, body string) error
+	// Ready reports whether a Send would go out now: the sending identity is
+	// verified. It makes no SES call, and gives up after two seconds.
+	Ready(ctx context.Context) bool
 }
 
 // ConsoleMailFrom resolves the From address: the operator's explicit choice,
@@ -161,6 +164,20 @@ func (m *sesConsoleMailer) ready(ctx context.Context) (string, error) {
 	}
 	m.verified, m.configSet = true, st.ConfigSet
 	return m.configSet, nil
+}
+
+// Ready is the check a page runs before it promises an email: it shares
+// ready's cache and its pending-recheck window, and returns false rather
+// than waiting on a stalled ensure.
+func (m *sesConsoleMailer) Ready(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		// acquire picks at random when the lock is free and ctx is over.
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err := m.ready(ctx)
+	return err == nil
 }
 
 func (m *sesConsoleMailer) Send(ctx context.Context, to, subject, body string) error {

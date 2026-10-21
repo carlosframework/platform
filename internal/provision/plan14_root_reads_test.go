@@ -1274,6 +1274,29 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "ca73eb766db03c4820076a28e84bbf15b61135a284294feaea78ae14b9b55071"
+	// Census overlay email-signin (the console's email sign-in: an address
+	// with no Keymail mailbox signs in by an emailed link and code, an email
+	// session re-confirms by email, and the Apps-inbox confirmation link is
+	// retired), loaded last, after design-fleet-internal-engines. Proposed; every row
+	// carries rev3=PROPOSED-email-signin and the ruling is asked of the census
+	// owner on #280 (docs/superpowers/notes/census-proposal-email-signin.md).
+	// Every unit runs in the console (cmd/console serve under
+	// console.service, user carlos-console), and the root carlos binary links
+	// neither internal/console nor internal/mail
+	// (TestRootBinaryLinksNoConsoleOrMail). Ten changed legacy units are
+	// re-frozen at their main disposition, eighteen new ones are accepted
+	// legacy at their siblings' class (console SQL on its own database,
+	// crypto/rand for an in-memory key, request URL query reads, embedded
+	// templates), and handleConfirm, TakePendingAction and CreateSession,
+	// which read nothing now, are retired by H3 removals. Frozen declarations
+	// are added, so the seal moves; design-fleet-internal-engines' is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-email-signin.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "b25dfda5a68d2183af759b42398f79bb471749d46e68d267545647d1a2e6046b"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

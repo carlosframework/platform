@@ -44,7 +44,7 @@
      should wrap inside the box rather than force the horizontal scrollbar
      every other <pre> on this page gets for a shell command. */
   .changelog { white-space: pre-wrap; }
-  select, input[type=text], input[type=search] {
+  select, input[type=text], input[type=search], input[type=email] {
     font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--bg);
     border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.3rem 0.5rem;
   }
@@ -418,7 +418,8 @@
   }
   th, td { padding: 0.5rem 1rem 0.5rem 0; border-bottom: 1px solid var(--rule); }
   form.signin { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 1rem; }
-  form.signin input[type=text] { padding: 0.55rem 0.8rem; min-width: 16rem; }
+  form.signin input[type=text], form.signin input[type=email] { padding: 0.55rem 0.8rem; min-width: 16rem; }
+  form.signin label { flex-basis: 100%; font-weight: 600; }
   button, .btn {
     font-size: 0.95rem; font-weight: 600; background: var(--accent);
     color: var(--bg); border: 0; border-radius: 0.4rem;

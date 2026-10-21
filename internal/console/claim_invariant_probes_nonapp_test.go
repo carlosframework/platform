@@ -116,6 +116,8 @@ func claimCallbackProbe() claimProbe {
 }
 
 func claimConfirmProbe() claimProbe {
+	// Retired (spec 11): the old Apps-inbox link only explains itself now,
+	// even for a token the old table still holds.
 	var c *http.Client
 	return claimProbe{
 		setup: func(t *testing.T, cx *claimCase) {
@@ -129,13 +131,82 @@ func claimConfirmProbe() claimProbe {
 			c = newBrowser(t)
 			return cx.pageReplyAs(t, c, "/auth/confirm?token=<confirm>")
 		},
+		body: []string{esc(copyText("link.expired"))},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if cx.signedInAs(c, claimFxOwner) {
+				return "the retired confirmation link opened a session"
+			}
+			return ""
+		},
+	}
+}
+
+// claimEmailChallengeWorld is a sign-in challenge for the case's owner in a
+// browser's sign-in flow, the flow token, link token and code kept in vars.
+func claimEmailChallengeWorld(t *testing.T, cx *claimCase) {
+	t.Helper()
+	flow, err := randomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, code, err := cx.st.CreateEmailChallenge(EmailChallenge{Purpose: ChallengeSignIn, Address: claimFxOwner, FlowHash: hashToken(flow)}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cx.vars["flow"], cx.vars["link"], cx.vars["code"] = flow, link, code
+}
+
+// claimBrowserWithCookie is a fresh browser already holding one console
+// cookie.
+func claimBrowserWithCookie(t *testing.T, cx *claimCase, name, value string) *http.Client {
+	t.Helper()
+	c := newBrowser(t)
+	u, err := url.Parse(cx.ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Jar.SetCookies(u, []*http.Cookie{{Name: name, Value: value, Path: "/"}})
+	return c
+}
+
+func claimEmailLinkPageProbe() claimProbe {
+	var c *http.Client
+	return claimProbe{
+		setup: claimEmailChallengeWorld,
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			c = newBrowser(t)
+			return cx.pageReplyAs(t, c, "/auth/email/link?t=<link>")
+		},
+		body: []string{esc(copyText("link.title", "address", claimFxOwner)), `name="t" value="<link>"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			nonce := cx.cookieOf(c, linkConfirmCookie)
+			if nonce == "" || !strings.Contains(r.Body, `name="nonce" value="`+nonce+`"`) {
+				return "the confirm page set no nonce cookie matching its form"
+			}
+			if _, ok := cx.st.PeekEmailLink(cx.vars["link"], time.Now()); !ok {
+				return "the GET spent the link"
+			}
+			return ""
+		},
+	}
+}
+
+func claimEmailCodeProbe() claimProbe {
+	var c *http.Client
+	return claimProbe{
+		setup: claimEmailChallengeWorld,
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			c = claimBrowserWithCookie(t, cx, flowCookie, cx.vars["flow"])
+			status, loc, body := postForm(t, c, cx.ts.URL+"/auth/email/code", url.Values{"code": {cx.vars["code"]}})
+			return cx.browserReply(c, status, loc, body)
+		},
 		status: http.StatusSeeOther, loc: "/a/",
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
 			if !cx.signedInAs(c, claimFxOwner) {
-				return "the confirmation link opened no session"
+				return "the emailed code opened no session"
 			}
-			if _, ok := cx.st.TakeConfirmation(cx.vars["confirm"], time.Now()); ok {
-				return "the confirmation link is still good after it was used"
+			if _, ok := cx.st.LiveEmailChallenge(ChallengeSignIn, hashToken(cx.vars["flow"]), time.Now()); ok {
+				return "the challenge is still standing after its code was used"
 			}
 			return ""
 		},
@@ -143,15 +214,21 @@ func claimConfirmProbe() claimProbe {
 }
 
 func claimContinueProbe() claimProbe {
+	// An address Keymail's lookup does not know: the email door, which
+	// records a challenge and answers with the check page.
+	const addr = "probe@example.com"
 	return claimProbe{
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.srv.consoleMail = &fakeConsoleMail{ready: true}
+		},
 		do: func(t *testing.T, cx *claimCase) claimReply {
-			status, loc, body := postForm(t, newBrowser(t), cx.ts.URL+"/auth/continue", url.Values{"address": {claimFxOwner}})
+			status, loc, body := postForm(t, newBrowser(t), cx.ts.URL+"/auth/continue", url.Values{"address": {addr}})
 			return claimReply{Status: status, Loc: loc, Body: body}
 		},
-		body: []string{"Check your Keymail"},
+		body: []string{esc(copyText("check.sent", "address", addr))},
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
-			if cx.sqlCount(t, `SELECT COUNT(*) FROM confirmations WHERE address = ?`, claimFxOwner) == 0 {
-				return "no sign-in confirmation was recorded for " + claimFxOwner
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM email_challenges WHERE address = ?`, addr) == 0 {
+				return "no sign-in challenge was recorded for " + addr
 			}
 			return ""
 		},
@@ -262,10 +339,12 @@ var claimNonAppProbes = map[string]claimProbe{
 	},
 
 	// ---- sign-in and session ----
-	"route GET /auth/signin":    claimSigninProbe(),
-	"route GET /auth/callback":  claimCallbackProbe(),
-	"route GET /auth/confirm":   claimConfirmProbe(),
-	"route POST /auth/continue": claimContinueProbe(),
+	"route GET /auth/signin":      claimSigninProbe(),
+	"route GET /auth/callback":    claimCallbackProbe(),
+	"route GET /auth/confirm":     claimConfirmProbe(),
+	"route POST /auth/continue":   claimContinueProbe(),
+	"route GET /auth/email/link":  claimEmailLinkPageProbe(),
+	"route POST /auth/email/code": claimEmailCodeProbe(),
 	"route POST /auth/signout": {
 		do:     claimFormReply("/auth/signout"),
 		status: http.StatusSeeOther, loc: "/",

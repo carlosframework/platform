@@ -5,13 +5,14 @@
   <p class="lede">Your apps, their live routes, and their release channels —
   signed releases in, immutable bytes out.</p>
 </div>
+{{if .Banner}}<p class="banner">{{.Banner}}</p>{{end}}
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
-<form class="signin" method="get" action="/auth/signin">
-  <button type="submit">Sign in with Keymail</button>
+{{if .NoMail}}<p class="error">{{.SigninCopy.NoMail}}</p>{{end}}
+<form class="signin" method="post" action="/auth/continue">
+  <label for="address">{{.SigninCopy.EmailLabel}}</label>
+  <input id="address" type="email" name="address" value="{{.Prefill}}" placeholder="{{.SigninCopy.EmailPlaceholder}}" autocomplete="email" required autofocus>
+  {{if .Next}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
+  <button type="submit">{{.SigninCopy.EmailButton}}</button>
 </form>
-<p class="small">One button, whether it's your first time or your five-hundredth.
-First visits approve the console once in your Keymail — that single approval
-is the whole sign-up. After that, the same button is a one-click sign-in.
-No passwords, ever; revoke the console from Keymail's connected apps at any
-time.</p>
+<p class="small">{{.SigninCopy.Small}}</p>
 {{template "bottom" .}}{{end}}

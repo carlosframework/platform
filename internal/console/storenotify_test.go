@@ -85,6 +85,52 @@ func TestStoreDecisionTellsApplicantWithoutLeakingOperatorFields(t *testing.T) {
 	}
 }
 
+// An applicant with no Keymail grant gets the decision by email; one with a
+// grant still gets it through Keymail and not by email.
+func TestStoreDecisionNoticeByEmail(t *testing.T) {
+	fx := storeNotifyFixture(t)
+	m := &fakeConsoleMail{ready: true}
+	fx.srv.consoleMail = m
+	e := &objstore.Entitlement{
+		Applied:  &objstore.Applied{By: "Owner@Example.test", Note: "secret applicant note"},
+		Decision: &objstore.Decision{Approved: true, By: "decider@example.test", Reason: "secret reason"},
+	}
+
+	fx.srv.notifyStoreEntitlement("bab", e)
+	if len(fx.sent) != 0 {
+		t.Fatalf("keymail sends without a grant: %+v", fx.sent)
+	}
+	sent := m.sentCopy()
+	if len(sent) != 1 {
+		t.Fatalf("console mailer got %d messages, want 1: %q", len(sent), sent)
+	}
+	to, body, _ := strings.Cut(sent[0], "|")
+	if to != "owner@example.test" {
+		t.Fatalf("notice went to %q", to)
+	}
+	for _, want := range []string{"approved", "bab", fx.srv.cfg.Origin + "/a/bab/settings"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("notice missing %q:\n%s", want, body)
+		}
+	}
+	for _, secret := range []string{"secret applicant note", "secret reason", "decider@example.test"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("notice leaked %q:\n%s", secret, body)
+		}
+	}
+
+	if err := fx.st.SetGrantToken("owner@example.test", "owner-token", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.notifyStoreEntitlement("bab", e)
+	if len(fx.sent) != 1 || fx.sent[0].token != "owner-token" {
+		t.Fatalf("grant holder not sent through keymail: %+v", fx.sent)
+	}
+	if got := m.sentCopy(); len(got) != 1 {
+		t.Fatalf("grant holder was also emailed: %q", got)
+	}
+}
+
 func TestStoreNotificationIsBestEffortAndNilSafe(t *testing.T) {
 	fx := storeNotifyFixture(t)
 	fx.srv.cfg.StoreOperators = []string{"ops@keymail.dev"}

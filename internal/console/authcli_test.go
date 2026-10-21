@@ -278,6 +278,47 @@ func TestCLIIssuanceNotifiesTheUser(t *testing.T) {
 	}
 }
 
+// Someone who signs in by email has no Keymail grant. The issuance notice
+// still reaches them, by the console mailer; someone with a grant still gets
+// the sealed Keymail send and no email.
+func TestCLIIssuedNoticeByEmail(t *testing.T) {
+	fx, m := newEmailFixture(t, true)
+	fx.srv.cliNotified = make(chan struct{}, 2)
+	wait := func() {
+		t.Helper()
+		select {
+		case <-fx.srv.cliNotified:
+		case <-time.After(5 * time.Second):
+			t.Fatal("notifyCLIIssued never finished")
+		}
+	}
+
+	fx.srv.notifyCLIIssued("new@example.com", "raw-token")
+	wait()
+	sent := m.sentCopy()
+	if len(sent) != 1 {
+		t.Fatalf("console mailer got %d messages, want 1: %q", len(sent), sent)
+	}
+	to, body, _ := strings.Cut(sent[0], "|")
+	if to != "new@example.com" {
+		t.Fatalf("notice went to %q", to)
+	}
+	for _, want := range []string{"A terminal was just approved to act as new@example.com", "/settings", "revoke"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("notice missing %q:\n%s", want, body)
+		}
+	}
+
+	if err := fx.st.SetGrantToken("granted@example.com", "grant-tok", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.notifyCLIIssued("granted@example.com", "raw-token-2")
+	wait()
+	if got := m.sentCopy(); len(got) != 1 {
+		t.Fatalf("a grant holder was also emailed: %q", got)
+	}
+}
+
 // X-Forwarded-For is only believed from a peer we put there. Otherwise one
 // caller presents a fresh "IP" per request and walks past every per-IP limit.
 func TestClientIPIgnoresUntrustedForwardedFor(t *testing.T) {

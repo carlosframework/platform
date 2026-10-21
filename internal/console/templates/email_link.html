@@ -1,0 +1,8 @@
+{{define "email_link"}}{{template "top" .}}
+<h1>{{.Title}}</h1>
+<form class="signin" method="post" action="/auth/email/link">
+  <input type="hidden" name="t" value="{{.LinkToken}}">
+  <input type="hidden" name="nonce" value="{{.LinkNonce}}">
+  <button type="submit">{{if .StepUpLink}}{{.SigninCopy.StepUpLinkButton}}{{else}}{{.SigninCopy.LinkButton}}{{end}}</button>
+</form>
+{{template "bottom" .}}{{end}}

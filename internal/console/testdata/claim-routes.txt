@@ -98,6 +98,7 @@ route GET /auth/cli
 route GET /auth/cli/tokens
 route GET /auth/cli/whoami
 route GET /auth/confirm
+route GET /auth/email/link
 route GET /auth/signin
 route GET /auth/stepup/callback
 route GET /fleet
@@ -265,6 +266,9 @@ route POST /auth/cli/revoke
 route POST /auth/cli/start
 route POST /auth/cli/tokens/revoke
 route POST /auth/continue
+route POST /auth/email/code
+route POST /auth/email/link
+route POST /auth/email/stepup/code
 route POST /auth/signout
 route POST /fleet/store/{account}/{decision}
 route POST /invite/{token}

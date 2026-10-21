@@ -492,7 +492,7 @@ func TestClaimProbeRejectsWhatIsNotAnAcceptance(t *testing.T) {
 		{"sign-in redirect", redirect, claimReply{Status: 303, Loc: "/auth/signin"}, "auth redirect"},
 		{"unfinished step-up", redirect, claimReply{Status: 303, Loc: keymail + "/oauth/authorize?x=1"}, "auth redirect"},
 		{"a redirect somewhere else", redirect, claimReply{Status: 303, Loc: "/a/bab/settings"}, "redirected to"},
-		{"an error behind a redirect", redirect, claimReply{Status: 303, Loc: "/a/bab/team", Flash: "err", Note: "That doesn't look like a keymail address."}, "flashed an error"},
+		{"an error behind a redirect", redirect, claimReply{Status: 303, Loc: "/a/bab/team", Flash: "err", Note: copyText("team.bad_address")}, "flashed an error"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			problems := claimReplyProblems(c.p, c.r, keymail)

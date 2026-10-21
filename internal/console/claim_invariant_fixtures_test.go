@@ -150,6 +150,60 @@ func claimLegacyAppTokenRevokeDoor(path string) *claimDoor {
 	}
 }
 
+// claimEmailStepUpDoor is the passkey step-up callback's door for a session
+// that signed in by email: the held action is the control-plane clear, which
+// writes titogo's row, and finish completes the step-up through the entry
+// under test with the emailed code or link token, returning the final status.
+// Each run is a fresh email session with a fresh step-up send budget: a
+// completed step-up stays fresh for StepUpWindow, and the per-address send
+// limit would otherwise answer the second run, so this door must be the
+// emailed step-up every time.
+func claimEmailStepUpDoor(finish func(t *testing.T, cx *claimCase, c *http.Client, code, link string) int) *claimDoor {
+	return &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.mustForm(t, "/a/bab/apps/titogo/control-plane/set")
+			cx.srv.consoleMail = &fakeConsoleMail{ready: true}
+			cx.srv.challengeSent = make(chan struct{}, 4)
+		},
+		do: func(t *testing.T, cx *claimCase) int {
+			raw, err := cx.st.CreateSessionMethod(claimFxOwner, "", MethodEmail, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := claimBrowserWithCookie(t, cx, sessionCookie, raw)
+			cx.srv.limits.mu.Lock()
+			cx.srv.limits.stepUps = keyedWindow{}
+			cx.srv.limits.mu.Unlock()
+			m := cx.rec.mark()
+			status, _, body := postForm(t, c, cx.ts.URL+"/a/bab/apps/titogo/control-plane/clear", url.Values{"csrf": {raw}})
+			if status != http.StatusOK || !strings.Contains(body, `action="/auth/email/stepup/code"`) {
+				t.Fatalf("control-plane clear did not ask for an emailed confirmation: %d:\n%s", status, body)
+			}
+			for _, e := range cx.rec.since(m) {
+				if !e.Control && (e.Unscoped || len(e.Scopes) != 0) {
+					t.Fatalf("the held form wrote %s before the emailed step-up", e)
+				}
+			}
+			select {
+			case <-cx.srv.challengeSent:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the step-up email was never sent")
+			}
+			sent := cx.srv.consoleMail.(*fakeConsoleMail).sentCopy()
+			if len(sent) == 0 {
+				t.Fatal("no step-up email reached the console mailer")
+			}
+			_, msg, _ := strings.Cut(sent[len(sent)-1], "|")
+			cm, lm := stepUpCodeRe.FindStringSubmatch(msg), stepUpLinkRe.FindStringSubmatch(msg)
+			if cm == nil || lm == nil {
+				t.Fatalf("the step-up email has no code or link:\n%s", msg)
+			}
+			return finish(t, cx, c, cm[1], lm[1])
+		},
+	}
+}
+
 // legacyAppTokenLive reads the staged token's row from the owner's listing.
 func (cx *claimCase) legacyAppTokenLive(t *testing.T) bool {
 	t.Helper()
@@ -812,7 +866,8 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /auth/cli":                                    claimRead("renders the device-code approval page"),
 	"route GET /auth/cli/tokens":                             claimRead("redirects to /settings"),
 	"route GET /auth/cli/whoami":                             claimRead("names the bearer's principal"),
-	"route GET /auth/confirm":                                claimNonApp("consumes a sign-in confirmation link: confirmations and sessions"),
+	"route GET /auth/confirm":                                claimRead("the retired confirmation link: renders the expired message for any token"),
+	"route GET /auth/email/link":                             claimNonApp("an emailed link's confirm page: sets the login-CSRF nonce cookie; spends nothing"),
 	"route GET /auth/signin":                                 claimNonApp("starts an OAuth flow: the auth cookie and its PKCE state"),
 	"route GET /fleet":                                       claimRead("operator fleet view"),
 	"route GET /fleet/economics":                             claimRead("operator economics view"),
@@ -1215,8 +1270,26 @@ var claimFixtures = map[string]claimFixture{
 	// (TestPersonalSettingsStillRevokesALegacyAppToken), and that DELETE is a
 	// guarded cli_tokens write for the token's app. Person tokens (app '') are
 	// the same handler's other branch; service credentials are refused.
-	"route POST /auth/cli/tokens/revoke":                     {door: claimLegacyAppTokenRevokeDoor("/auth/cli/tokens/revoke")},
-	"route POST /auth/continue":                              claimNonApp("continues sign-in: confirmations and sessions"),
+	"route POST /auth/cli/tokens/revoke": {door: claimLegacyAppTokenRevokeDoor("/auth/cli/tokens/revoke")},
+	"route POST /auth/continue":          claimNonApp("starts sign-in: email challenges"),
+	"route POST /auth/email/code":        claimNonApp("signs in by an emailed code: email challenges, user, session and step-up"),
+	// Not nonApp, for the reason the passkey step-up callback is a door: an
+	// email session's step-up (emailed link or code) replays the held form
+	// through the router, re-entering the ordinary handler, so an app
+	// mutation lands through these entries. The link's sign-in branch writes
+	// only challenges, user, session and step-up.
+	"route POST /auth/email/link": {door: claimEmailStepUpDoor(func(t *testing.T, cx *claimCase, c *http.Client, _, link string) int {
+		status, body, nonce := openLink(t, cx.consoleFixture, c, link)
+		if status != http.StatusOK || nonce == "" {
+			t.Fatalf("the step-up link's confirm page = %d:\n%s", status, body)
+		}
+		status, _, _ = postLink(t, cx.consoleFixture, c, link, nonce)
+		return status
+	})},
+	"route POST /auth/email/stepup/code": {door: claimEmailStepUpDoor(func(t *testing.T, cx *claimCase, c *http.Client, code, _ string) int {
+		status, _, _ := postForm(t, c, cx.ts.URL+"/auth/email/stepup/code", url.Values{"code": {code}})
+		return status
+	})},
 	"route POST /auth/signout":                               claimNonApp("ends the session"),
 	"route POST /fleet/store/{account}/{decision}":           claimNonApp("operator entitlement decision for an account"),
 	"route POST /invite/{token}":                             claimNonApp("accepts an invitation: membership"),

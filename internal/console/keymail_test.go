@@ -71,6 +71,17 @@ type fakeKeymail struct {
 	senders       map[string]string
 	registrations int
 	challenges    map[string]fakeChallenge
+
+	// lookupStatus makes the lookup for one full address answer that HTTP
+	// status (400/404/409/500...) instead of its usual 200; lookupStall makes
+	// it hold the answer for that long (or until the caller gives up).
+	lookupStatus map[string]int
+	lookupStall  map[string]time.Duration
+	// lookups counts every federation lookup the fake answered or was asked.
+	lookups int
+	// deliverStatus, when set, makes /api/federation/deliver answer that
+	// status (an ordinary post-lookup failure) before looking at the envelope.
+	deliverStatus int
 }
 
 // sentBodies is every message body the fake has accepted — how a test proves
@@ -95,10 +106,12 @@ func newFakeKeymail(t *testing.T, address string) *fakeKeymail {
 	// a test that wants the fail-closed path turns it off explicitly.
 	f := &fakeKeymail{
 		t: t, address: address, boxPriv: boxPriv, reauth: true,
-		powBits:   8,
-		noMailbox: map[string]bool{},
-		blocked:   map[string]bool{},
-		senders:   map[string]string{},
+		powBits:      8,
+		noMailbox:    map[string]bool{},
+		blocked:      map[string]bool{},
+		lookupStatus: map[string]int{},
+		lookupStall:  map[string]time.Duration{},
+		senders:      map[string]string{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/keymail", f.handleWellKnown)
@@ -207,17 +220,36 @@ func (f *fakeKeymail) handleRevoke(w http.ResponseWriter, r *http.Request) {
 // unclaimed local part 404s as "no such mailbox" one level up from "no such
 // inbox" — the fake collapses the two hops into one handler.
 func (f *fakeKeymail) handleLookup(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	addr := r.URL.Query().Get("addr")
-	local, host, ok := strings.Cut(addr, "@")
-	if !ok || host != "keymail.dev" {
-		jsonErr(w, http.StatusBadRequest, "could not determine target mailbox")
+	f.mu.Lock()
+	f.lookups++
+	stall, status := f.lookupStall[addr], f.lookupStatus[addr]
+	f.mu.Unlock()
+	if stall > 0 {
+		select {
+		case <-time.After(stall):
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if status != 0 && status != http.StatusOK {
+		jsonErr(w, status, http.StatusText(status))
 		return
 	}
-	if f.noMailbox[local] {
-		jsonErr(w, http.StatusNotFound, "no such mailbox")
-		return
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// A forced 200 resolves whatever the host (a Keymail-served custom
+	// domain), so it skips the keymail.dev-only routing.
+	if status != http.StatusOK {
+		local, host, ok := strings.Cut(addr, "@")
+		if !ok || host != "keymail.dev" {
+			jsonErr(w, http.StatusBadRequest, "could not determine target mailbox")
+			return
+		}
+		if f.noMailbox[local] {
+			jsonErr(w, http.StatusNotFound, "no such mailbox")
+			return
+		}
 	}
 	bits := f.powBits
 	if _, known := f.senders[r.URL.Query().Get("from")]; known {
@@ -326,6 +358,10 @@ func (f *fakeKeymail) handleDeliver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := req.Envelope
+	if f.deliverStatus != 0 {
+		jsonErr(w, f.deliverStatus, http.StatusText(f.deliverStatus))
+		return
+	}
 	if f.blocked[e.From] {
 		jsonErr(w, http.StatusForbidden, "blocked")
 		return

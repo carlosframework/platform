@@ -1294,22 +1294,23 @@ func (s *Server) handleCLIPoll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// notifyCLIIssued tells the human, in their own Keymail inbox, that a terminal
-// now holds their identity — naming it, where it dialled from, and how to kill
-// it.
+// notifyCLIIssued tells the human that a terminal now holds their identity —
+// naming it, where it dialled from, and how to kill it. Someone who signed in
+// with Keymail hears in their own Keymail inbox, through their grant; someone
+// who signed in by email (no grant) hears through deliver: Keymail first if
+// the address turns out to have a mailbox there, else the console's own email.
 //
 // This is the control that makes a phished approval DETECTABLE. Every other
 // defence in this flow is preventive and therefore fallible; a message that
 // arrives whether or not the approval was a good idea is what turns "somebody
 // has been me for two months" into "I revoked that within the hour". Same
-// sealed-envelope channel as sign-in confirmations and invites — the platform
-// still emails nobody.
+// channels as invites.
 //
 // Off the request goroutine on purpose: a slow Keymail must never stall the
 // poll the CLI is waiting on. Issuance has already happened and the request row
 // is burnt, so a CLI that gave up would otherwise leave a token nobody
-// collected. Best-effort throughout — a user who has never completed the OAuth
-// ceremony has no grant to send with, and that is not a reason to fail a login.
+// collected. Best-effort throughout: a notice that cannot be delivered is
+// logged, never a reason to fail a login.
 func (s *Server) notifyCLIIssued(address, rawToken string) {
 	defer func() {
 		if s.cliNotified != nil {
@@ -1317,7 +1318,7 @@ func (s *Server) notifyCLIIssued(address, rawToken string) {
 		}
 	}()
 	grant, err := s.store.GrantToken(address)
-	if err != nil || grant == "" {
+	if err != nil {
 		return
 	}
 	label, from := "", ""
@@ -1334,19 +1335,29 @@ func (s *Server) notifyCLIIssued(address, rawToken string) {
 	if from == "" {
 		from = "an address the console could not determine"
 	}
+	subject := "A command line signed in as you on the CARLOS platform"
+	body := "A terminal was just approved to act as " + address + " on the CARLOS platform.\n\n" +
+		"  terminal: " + label + "\n" +
+		"  from:     " + from + "\n" +
+		"  when:     " + time.Now().UTC().Format("2006-01-02 15:04 UTC") + "\n\n" +
+		"It can do anything you can do from the command line, for the next " +
+		fmt.Sprint(int(CLITokenTTL/(24*time.Hour))) + " days.\n\n" +
+		"If that was you running `carlos auth login`, nothing to do.\n\n" +
+		"If it was NOT you — if you clicked a link somebody sent you — revoke it now:\n\n" +
+		s.cfg.Origin + "/settings\n"
+	if grant == "" {
+		// Signed in by email: no grant to send with. Keymail first if the
+		// address turns out to have a mailbox, then the console's own email.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := s.deliver(ctx, address, subject, body, 12*time.Second); err != nil {
+			log.Printf("console: could not notify %s of a CLI token issue: %v", address, err)
+		}
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if _, err := s.km.SendApp(ctx, grant, address,
-		"A command line signed in as you on the CARLOS platform",
-		"A terminal was just approved to act as "+address+" on the CARLOS platform.\n\n"+
-			"  terminal: "+label+"\n"+
-			"  from:     "+from+"\n"+
-			"  when:     "+time.Now().UTC().Format("2006-01-02 15:04 UTC")+"\n\n"+
-			"It can do anything you can do from the command line, for the next "+
-			fmt.Sprint(int(CLITokenTTL/(24*time.Hour)))+" days.\n\n"+
-			"If that was you running `carlos auth login`, nothing to do.\n\n"+
-			"If it was NOT you — if you clicked a link somebody sent you — revoke it now:\n\n"+
-			s.cfg.Origin+"/settings\n"); err != nil {
+	if _, err := s.km.SendApp(ctx, grant, address, subject, body); err != nil {
 		log.Printf("console: could not notify %s of a CLI token issue: %v", address, err)
 	}
 }
@@ -1383,9 +1394,10 @@ func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cli
 }
 
 // handleCLIApprovePage is where the printed link lands. A signed-out visitor
-// goes to the front page to sign in and re-opens the link — the code is in
-// their terminal, so nothing is lost, and the console never carries a pending
-// approval through an authentication it has not finished.
+// gets the front page, asked to sign in, with next set back here (spec 8). A
+// code-shaped ?code= rides along in next only so it can be shown again for
+// comparison; the console never carries a pending approval through an
+// authentication it has not finished.
 //
 // IT DELIBERATELY DOES NOT ACT ON ?code=. Not to resolve it, not to look it
 // up, and above all not to render an Approve button for it. A prefilled code
@@ -1400,7 +1412,11 @@ func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cli
 func (s *Server) handleCLIApprovePage(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {
-		http.Redirect(w, r, "/", http.StatusFound)
+		next := "/auth/cli"
+		if c := NormalizeUserCode(r.URL.Query().Get("code")); len(c) == userCodeLen+1 {
+			next += "?code=" + url.QueryEscape(c)
+		}
+		s.renderHome(w, r, homeForm{Next: next, Banner: copyText("home.cli_prompt")})
 		return
 	}
 	p := cliPage{page: page{Title: "Approve a terminal", Address: addr, CSRF: raw},

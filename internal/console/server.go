@@ -794,6 +794,9 @@ type Config struct {
 	// ConsoleMail is the console's own email sender (consolemail.go), the
 	// invite fallback when Keymail cannot deliver. nil: no email fallback.
 	ConsoleMail ConsoleMailer
+	// ConsoleName is how this console names itself in the emails it sends
+	// (CARLOS_CONSOLE_NAME). Empty reads "the CARLOS platform".
+	ConsoleName string
 	// RelayRegions are the AWS regions this deployment runs a STUN/TURN
 	// relay in (CARLOS_RELAY_REGIONS, comma-separated), IN THE ORDER an
 	// enabled app's CARLOS_RELAY lists them — the order every browser will
@@ -951,8 +954,19 @@ type Server struct {
 	sendApp func(ctx context.Context, token, to, subject, body string) (string, error)
 	// Invite delivery (handleInvite): Keymail federation first, then the
 	// console's own email. Fields so tests can substitute and shrink them.
-	sendFederated      func(ctx context.Context, to, subject, body string) (string, error)
-	consoleMail        ConsoleMailer
+	sendFederated  func(ctx context.Context, to, subject, body string) (string, error)
+	consoleMail    ConsoleMailer
+	consoleNameCfg string
+	// limits are email sign-in's rate limits (emailsignin_limits.go): in
+	// memory, one console process per deployment.
+	limits emailLimits
+	// flowLocks serialise /auth/continue per sign-in flow (flowLock).
+	flowLocks [256]sync.Mutex
+	// challengeSem bounds the sign-in and step-up sends in flight
+	// (sendChallengeAsync). challengeSent, when non-nil, is signalled after
+	// each one finishes or is dropped. Tests only, as cliNotified.
+	challengeSem       chan struct{}
+	challengeSent      chan struct{}
 	inviteTimeout      time.Duration
 	inviteKeymailShare time.Duration
 	// inviteRate is each account's invites created in the last hour
@@ -1167,6 +1181,15 @@ type edgeFoldCache struct {
 	ips []string
 }
 
+// consoleName is what the console's emails call it: the operator's
+// CARLOS_CONSOLE_NAME, else today's wording.
+func (s *Server) consoleName() string {
+	if n := strings.TrimSpace(s.consoleNameCfg); n != "" {
+		return n
+	}
+	return "the CARLOS platform"
+}
+
 // dnsTargets is what every custom-domain guidance string in this console is
 // built from (view.go's domainGuidance): the deployment's edge addresses and
 // its steering hostname, read from ONE place so the app page, the Settings
@@ -1339,6 +1362,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		lookupTXT:          cfg.LookupTXT,
 		storeWalks:         newStoreWalkLocks(),
 		consoleMail:        cfg.ConsoleMail,
+		consoleNameCfg:     cfg.ConsoleName,
+		challengeSem:       make(chan struct{}, challengeSendSlots),
 		inviteTimeout:      20 * time.Second,
 		inviteKeymailShare: 12 * time.Second,
 		// This process's identity in the relay writer lease. Random rather
@@ -1365,6 +1390,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// test that constructs a Server gets a Server and nothing else.
 	s.registerRoute("GET /{$}", s.handleHome)
 	s.registerRoute("POST /auth/continue", s.handleContinue)
+	s.registerRoute("GET /auth/email/link", s.handleEmailLinkPage)
+	s.registerRoute("POST /auth/email/link", s.handleEmailLink)
+	s.registerRoute("POST /auth/email/code", s.handleEmailCode)
+	s.registerRoute("POST /auth/email/stepup/code", s.handleStepUpEmailCode)
 	s.registerRoute("GET /auth/signin", s.handleSignin)
 	s.registerRoute("GET /auth/callback", s.handleCallback)
 	// Passkey step-up (stepup.go): where a re-authentication lands, on its own
@@ -1760,8 +1789,27 @@ type page struct {
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
 	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
 
-	SubmittedAddr string // interstitial: the address the user typed
-	KeymailURL    string // interstitial: link to that address's keymail host
+	// The signed-out front page and "Check your email" (emailsignin.go).
+	// Prefill is the address the form starts with; Next the safe local path
+	// carried as a hidden field; Banner a note above the form (an invite, a
+	// terminal); NoMail shows home.no_mail; CheckSent is check.sent, filled;
+	// CodeError a refusal of a typed code. SigninCopy is the approved copy,
+	// set by render.
+	Prefill, Next, Banner string
+	NoMail                bool
+	CheckSent, CodeError  string
+	SigninCopy            signinView
+	// The emailed link's confirm page: the token and the login-CSRF nonce
+	// its form POSTs; StepUpLink when the link re-confirms a session
+	// rather than signing in.
+	LinkToken, LinkNonce string
+	StepUpLink           bool
+	// ConfirmNote is the team page's note on actions that ask you to
+	// confirm it's you (team.confirm_note).
+	ConfirmNote string
+	// InvitePlaceholder and InviteNote are the team page's invite form
+	// hints (team.invite_placeholder, team.invite_note).
+	InvitePlaceholder, InviteNote string
 
 	Msg string // generic message page body
 
@@ -2083,6 +2131,7 @@ func (s *Server) render(w http.ResponseWriter, status int, name string, p page) 
 	p.StatusCopy = approvedStatusCopy
 	p.BrowserRestartCopy = approvedBrowserRestartCopy
 	p.MismatchCopy = approvedMismatchCopy
+	p.SigninCopy = approvedSigninView
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -2169,8 +2218,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		s.redirectToCurrentAccount(w, r, addr, http.StatusFound)
 		return
 	}
-	p := page{Title: "Sign in"}
-	s.render(w, http.StatusOK, "home", p)
+	s.renderHome(w, r, homeForm{Next: r.URL.Query().Get("next")})
 }
 
 // redirectToCurrentAccount sends a signed-in user to the account they were
@@ -2463,7 +2511,7 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	// which an email To header reads as two recipients or a display name.
 	// One bare address only.
 	if parsed, err := netmail.ParseAddress(to); !ValidAddress(to) || err != nil || parsed.Address != to {
-		back("err", "That doesn't look like a keymail address.")
+		back("err", copyText("team.bad_address"))
 		return
 	}
 	if role, err := s.store.Role(acct.ID, to); err != nil {
@@ -2496,46 +2544,26 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	link := s.cfg.Origin + "/invite/" + url.PathEscape(tok)
-	subject, body := inviteMessage(addr, acct.Name, to, link)
+	subject, body := inviteMessage(addr, acct.Name, to, link, s.consoleName())
 	ctx, cancel := context.WithTimeout(r.Context(), s.inviteTimeout)
 	defer cancel()
-	kctx, kcancel := context.WithTimeout(ctx, s.inviteKeymailShare)
-	_, err = s.sendFederated(kctx, to, subject, body)
-	kcancel()
-	if err == nil {
-		back("ok", inviteFlashKeymail(to))
-		return
-	}
-	switch {
-	case IsKeymailBlocked(err):
-		// The recipient blocked the console. That is their answer; email
-		// to the same address would go round it.
-		log.Printf("console: invite to %s: the recipient blocked the console on keymail; not emailing", to)
+	switch ch, err := s.deliver(ctx, to, subject, body, s.inviteKeymailShare); {
+	case err != nil:
+		log.Printf("console: invite to %s not delivered: %v", to, err)
 		back("err", inviteFlashFailed(to, link))
-		return
-	case errors.Is(err, ErrNoKeymailMailbox):
-		log.Printf("console: invite to %s: no keymail mailbox, trying email", to)
+	case ch == deliveredKeymail:
+		back("ok", inviteFlashKeymail(to))
 	default:
-		log.Printf("console: invite to %s by keymail: %v", to, err)
+		back("ok", inviteFlashEmail(to))
 	}
-	if s.consoleMail != nil {
-		merr := s.consoleMail.Send(ctx, to, subject, body)
-		if merr == nil {
-			back("ok", inviteFlashEmail(to))
-			return
-		}
-		log.Printf("console: invite to %s by email: %v", to, merr)
-	}
-	back("err", inviteFlashFailed(to, link))
 }
 
 // inviteMessage is the subject and body for an invitation, whichever channel
 // carries it (Keymail federation or the console's own email).
-func inviteMessage(inviter, account, to, link string) (subject, body string) {
-	return "You've been invited to an account on the CARLOS platform",
-		inviter + " invited you to the account \"" + account + "\" on the CARLOS platform.\n\n" +
-			"Open this link while signed in as " + to + " to accept. It works once and expires in 7 days:\n\n" +
-			link + "\n\nIf you weren't expecting this, ignore it. Nothing happens without the link."
+func inviteMessage(inviter, account, to, link, console string) (subject, body string) {
+	return "You've been invited to an account on " + console,
+		copyText("email.invite.body", "inviter", inviter, "account", account,
+			"console", console, "to", to, "link", link)
 }
 
 func inviteFlashKeymail(to string) string {
@@ -2655,16 +2683,27 @@ func (s *Server) invitationGone(w http.ResponseWriter, r *http.Request) {
 // top-level navigation (discussion #219, item 4). Links already sent keep
 // working; they land on this page.
 //
-// It requires a session as the invited address — the link lands in one
-// Keymail inbox and is worthless to anyone else. An address that has never
-// signed in does the OAuth ceremony first and comes back to the link.
+// It requires a session as the invited address: the link reaches one
+// address and is worthless to anyone else. Signed out, it is the front page
+// with the invited address filled in and next set back to this link, so
+// either sign-in door returns here (spec 8). An unknown or spent token gets
+// the plain front page.
 func (s *Server) handleInvitePage(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
 	addr, raw, ok := s.session(r)
 	if !ok {
-		http.Redirect(w, r, "/", http.StatusFound)
+		invited, found := s.store.PendingInviteAddress(token, time.Now())
+		if !found {
+			s.renderHome(w, r, homeForm{})
+			return
+		}
+		s.renderHome(w, r, homeForm{
+			Prefill: invited,
+			Next:    "/invite/" + url.PathEscape(token),
+			Banner:  copyText("home.invite_prompt", "address", invited),
+		})
 		return
 	}
-	token := r.PathValue("token")
 	inv, err := s.store.PendingInviteFor(token, addr, time.Now())
 	if err != nil {
 		s.invitationGone(w, r)
@@ -2722,48 +2761,101 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/a/"+url.PathEscape(a.Sqid)+"/", http.StatusSeeOther)
 }
 
-// handleContinue is the one button: empty address → the OAuth sign-up
-// ceremony; an address → a confirmation link into its Keymail Apps inbox.
-// The interstitial renders identically whether or not the address is known,
-// and whether or not the send succeeded — the console never confirms an
-// account's existence (anti-enumeration).
+// handleContinue is the front page's one form (spec 4): it finds the door
+// from the address alone. A Keymail address goes to Keymail's sign-in; any
+// other gets an emailed link and code. Every email-bound outcome renders the
+// same "Check your email" page and sets the same flow cookie, whether a
+// message was sent or the request was refused, so neither the page nor any
+// later code typed on it reveals an account or a rate limit.
+//
+// The order is load-bearing: the per-IP submission cap is noted first; the
+// Keymail host's own addresses go to Keymail whatever the cap (that costs no
+// lookup); Keymail's lookup is asked only under the cap; an email-bound
+// address with no ready mailer is told so before any send limit (spec 4.2);
+// and a request over the submission cap or the send limits is refused: no
+// email, and no challenge the mailbox could redeem (signinChallenge).
 func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
+	if !s.sameOrigin(r) {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
 	now := time.Now()
 	s.store.PurgeExpired(now) // housekeeping on the write path
-	addr := strings.ToLower(strings.TrimSpace(r.FormValue("address")))
-	if addr == "" {
-		http.Redirect(w, r, "/auth/signin", http.StatusSeeOther)
+	flow := s.requestFlow(r)
+	if flow == "" {
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the sign-in flow. Please try again.")
 		return
 	}
-	if !ValidAddress(addr) {
-		p := page{Title: "Sign in", Error: "That doesn't look like a keymail address — expected something like you@keymail.dev."}
-		s.render(w, http.StatusOK, "home", p)
+	typed := strings.TrimSpace(r.FormValue("address"))
+	next := safeNext(r.FormValue("next"))
+	addr, ok := canonicalAddress(typed)
+	if !ok {
+		s.renderHome(w, r, homeForm{Prefill: typed, Next: next, Error: copyText("home.bad_address"), flow: flow})
 		return
 	}
-	if tok, _ := s.store.GrantToken(addr); tok != "" {
-		if raw, err := s.store.CreateConfirmation(addr, now); err == nil {
-			link := s.cfg.Origin + "/auth/confirm?token=" + url.QueryEscape(raw)
-			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-			defer cancel()
-			_, err := s.km.SendApp(ctx, tok, addr,
-				"Sign in to the CARLOS platform console",
-				"Someone (hopefully you) asked to sign in to the CARLOS platform console as "+addr+".\n\n"+
-					"This link works once and expires in 15 minutes:\n\n"+link+"\n\n"+
-					"If this wasn't you, ignore this message — nothing happens without the link.")
-			if err != nil {
-				// Best-effort by design: the interstitial shows regardless, so a
-				// dead grant (401) or a keymail hiccup reveals nothing here. The
-				// interstitial's OAuth fallback is the road back.
-				log.Printf("console: confirmation send to %s: %v", addr, err)
-			}
+	ip := s.clientIP(r)
+	underCap := s.limits.submit(ip)
+	if !underCap {
+		log.Printf("console: sign-in submissions from %s over the hourly cap; no lookup, no send", ip)
+	}
+	if s.keymailAddress(r.Context(), addr, underCap) {
+		s.setFlow(w, flow)
+		target := "/auth/signin"
+		if next != "" {
+			target += "?next=" + url.QueryEscape(next)
 		}
+		http.Redirect(w, r, target, http.StatusSeeOther)
+		return
 	}
-	p := page{
-		Title:         "Check your Keymail",
-		SubmittedAddr: addr,
-		KeymailURL:    "https://" + addr[strings.LastIndex(addr, "@")+1:] + "/",
+	if !s.mailReady(r.Context()) {
+		s.renderHome(w, r, homeForm{Prefill: addr, Next: next, NoMail: true, flow: flow})
+		return
 	}
-	s.render(w, http.StatusOK, "check", p)
+	link, code, sent, err := s.signinChallenge(flow, addr, next, ip, underCap, now)
+	if err != nil {
+		log.Printf("console: sign-in challenge for %s: %v", addr, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the sign-in flow. Please try again.")
+		return
+	}
+	if sent {
+		console := s.consoleName()
+		s.sendChallengeAsync(addr,
+			copyText("email.signin.subject", "console", console),
+			copyText("email.signin.body", "console", console, "address", addr,
+				"link", s.cfg.Origin+"/auth/email/link?t="+link, "code", code))
+	}
+	s.renderCheck(w, flow, addr, next)
+}
+
+// signinChallenge is the front door's limits and challenge write for one
+// flow, under that flow's lock, so overlapping submissions from one browser
+// take turns. Accepted (under the submission cap and every send limit), it
+// records a new sign-in challenge for the flow, replacing the flow's earlier
+// ones, and returns its link and code to send. Refused, it sends nothing and
+// leaves the flow's live challenge, if any, untouched, so the email already
+// sent keeps working. Over the submission cap it writes nothing at all: that
+// throttle is the requester's own IP and says nothing about anyone else, so
+// the code box may answer "used up" there. Refused by the send limits (which
+// the submission cap bounds to 30 an hour per IP), a flow with no live
+// challenge gets one nobody is ever told the link or code of, so a code
+// typed next answers exactly as it would against a sent one.
+func (s *Server) signinChallenge(flow, addr, next, ip string, underCap bool, now time.Time) (link, code string, sent bool, err error) {
+	mu := s.flowLock(flow)
+	mu.Lock()
+	defer mu.Unlock()
+	if !underCap {
+		return "", "", false, nil
+	}
+	c := EmailChallenge{Purpose: ChallengeSignIn, Address: addr, Next: next, FlowHash: hashToken(flow)}
+	if !s.limits.signinSend(addr, ip) {
+		log.Printf("console: sign-in email to %s from %s refused by its limits; not sent", addr, ip)
+		return "", "", false, s.store.HoldEmailChallenge(c, now)
+	}
+	link, code, err = s.store.CreateEmailChallenge(c, now)
+	if err != nil {
+		return "", "", false, err
+	}
+	return link, code, true, nil
 }
 
 // ValidAddress is the console's one shape check on a keymail address:
@@ -2794,6 +2886,13 @@ func (s *Server) handleSignin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setCookie(w, authCookie, state+"."+verifier, int(authFlowTTL.Seconds()))
+	// Where to land afterwards. Only a safe local path is kept; a stale one
+	// from an earlier attempt must not leak into this one.
+	if n := safeNext(r.URL.Query().Get("next")); n != "" {
+		s.setCookie(w, nextCookie, n, int(authFlowTTL.Seconds()))
+	} else {
+		s.clearCookie(w, nextCookie)
+	}
 	http.Redirect(w, r, s.km.AuthorizeURL(state, ChallengeS256(verifier)), http.StatusSeeOther)
 }
 
@@ -2804,8 +2903,7 @@ func (s *Server) handleSignin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if e := q.Get("error"); e != "" {
-		p := page{Title: "Sign in", Error: "Sign-in was cancelled at Keymail (" + e + ")."}
-		s.render(w, http.StatusOK, "home", p)
+		s.renderHome(w, r, homeForm{Error: "Sign-in was cancelled at Keymail (" + e + ")."})
 		return
 	}
 	c, err := r.Cookie(authCookie)
@@ -2835,49 +2933,23 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 			"Keymail did not accept the sign-in. Please start again.")
 		return
 	}
-	now := time.Now()
-	created, err := s.store.EnsureUser(address, now)
-	if err != nil {
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your account. Please try again.")
-		return
+	var next string
+	if nc, err := r.Cookie(nextCookie); err == nil {
+		next = nc.Value
 	}
-	if err := s.store.SetGrantToken(address, token, now); err != nil {
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not store your sign-in grant. Please try again.")
-		return
-	}
-	raw, err := s.store.CreateSession(address, token, now)
-	if err != nil {
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create your session. Please try again.")
-		return
-	}
-	s.clearCookie(w, authCookie)
-	s.setCookie(w, sessionCookie, raw, int(SessionTTL.Seconds()))
-	if created {
-		s.setCookie(w, welcomeCookie, "1", 300)
-	}
-	s.redirectToCurrentAccount(w, r, address, http.StatusSeeOther)
+	s.clearCookie(w, nextCookie)
+	s.finishSignin(w, r, address, token, MethodKeymail, next)
 }
 
-// handleConfirm consumes a returning-sign-in confirmation link. The token is
-// burned before the expiry verdict (store.TakeConfirmation), so a link works
-// exactly once.
+// handleConfirm is the retired Apps-inbox confirmation link (spec 11):
+// nothing mints those links any more, so every token gets the expired
+// message and nothing is read or spent. The route stays so an old email still
+// lands somewhere that explains itself.
+//
+// It answers 200, not the 410 of an expired email link: the claim census
+// accepts only a success from a read's probe, and this route is now a read.
 func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
-	addr, ok := s.store.TakeConfirmation(r.URL.Query().Get("token"), time.Now())
-	if !ok {
-		s.renderMessage(w, r, http.StatusGone, "Link expired",
-			"That sign-in link has expired or was already used. Ask for a fresh one from the front page.")
-		return
-	}
-	now := time.Now()
-	s.store.EnsureUser(addr, now) // belt and braces; confirmations only exist for known users
-	tok, _ := s.store.GrantToken(addr)
-	raw, err := s.store.CreateSession(addr, tok, now)
-	if err != nil {
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create your session. Please try again.")
-		return
-	}
-	s.setCookie(w, sessionCookie, raw, int(SessionTTL.Seconds()))
-	s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
+	s.renderMessage(w, r, http.StatusOK, "Link expired", copyText("link.expired"))
 }
 
 // handleSignout deletes the console session. The Keymail grant deliberately
@@ -3117,6 +3189,9 @@ func (s *Server) handleTeam(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Team"
 	p.ActiveNav = "team"
+	p.ConfirmNote = copyText("team.confirm_note")
+	p.InvitePlaceholder = copyText("team.invite_placeholder")
+	p.InviteNote = copyText("team.invite_note")
 	if members, err := s.store.Members(acct.ID); err != nil {
 		log.Printf("console: members: %v", err)
 	} else {

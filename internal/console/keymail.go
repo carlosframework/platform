@@ -69,6 +69,17 @@ func NewKeymail(baseURL, origin string) *Keymail {
 	}
 }
 
+// Host is the hostname of the configured Keymail deployment (keymail.dev for
+// https://keymail.dev), lowercased, no port. An address at this host is a
+// Keymail address whatever a lookup says.
+func (k *Keymail) Host() string {
+	u, err := url.Parse(k.base)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
 // SetSigningKey installs the console's long-lived envelope-signing key
 // (ECDSA P-256). With a key set the client asks for scope "identify send"
 // and pins the key into the grant at exchange (keymail requires sign_pub

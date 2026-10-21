@@ -90,6 +90,58 @@ func TestConsoleMailerRefusesUntilVerified(t *testing.T) {
 	}
 }
 
+func TestConsoleMailerReady(t *testing.T) {
+	ctx := context.Background()
+	deployment := testMailDeployment()
+	from := "noreply@console-mail.bab.oncarlos.test"
+
+	// Unverified: false, and nothing goes out through SES.
+	p := mail.NewMemProvisioner("1") // identities stay PENDING
+	ses := &fakeSES{}
+	m := newSESConsoleMailer(from, release.NewDirStore(t.TempDir()), p, dnsrec.NewMemWriter(), deployment, ses)
+	if m.Ready(ctx) {
+		t.Fatal("Ready = true for an unverified identity")
+	}
+	if len(ses.sent) != 0 {
+		t.Fatal("Ready sent mail")
+	}
+
+	// Verified: true, and still nothing sent.
+	p = mail.NewMemProvisioner("1")
+	p.StatusOnEnsure = verifiedStatus
+	ses = &fakeSES{}
+	m = newSESConsoleMailer(from, release.NewDirStore(t.TempDir()), p, dnsrec.NewMemWriter(), deployment, ses)
+	if !m.Ready(ctx) {
+		t.Fatal("Ready = false for a verified identity")
+	}
+	if len(ses.sent) != 0 {
+		t.Fatal("Ready sent mail")
+	}
+
+	// A context that has already ended: false, even though the identity is
+	// verified and cached.
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	for i := 0; i < 20; i++ {
+		if m.Ready(ended) {
+			t.Fatal("Ready = true on an ended context")
+		}
+	}
+}
+
+func TestServerConsoleName(t *testing.T) {
+	for _, c := range []struct{ set, want string }{
+		{"", "the CARLOS platform"},
+		{"   ", "the CARLOS platform"},
+		{" Acme Console ", "Acme Console"},
+	} {
+		s := &Server{consoleNameCfg: c.set}
+		if got := s.consoleName(); got != c.want {
+			t.Errorf("consoleName() with %q = %q, want %q", c.set, got, c.want)
+		}
+	}
+}
+
 func TestConsoleMailerCachesAVerifiedIdentity(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())

@@ -1,0 +1,348 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "home.email_label",
+      "text": "Your email address",
+      "original": "Your email address",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "home.email_placeholder",
+      "text": "you@example.com",
+      "original": "you@example.com",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "home.email_button",
+      "text": "Continue",
+      "original": "Continue",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "home.small",
+      "text": "New here or coming back, it's the same form. Keymail addresses sign in with Keymail. Any other address gets a link and a code by email, and your first sign-in sets up your account. No passwords.",
+      "original": "New here or coming back, it's the same form. Keymail addresses sign in with Keymail. Any other address gets a link and a code by email, and your first sign-in sets up your account. No passwords.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "home.invite_prompt",
+      "text": "Sign in as {address} to accept your invitation.",
+      "original": "Sign in as {address} to accept your invitation.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "home.cli_prompt",
+      "text": "Sign in to approve your terminal.",
+      "original": "Sign in to approve your terminal.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "home.bad_address",
+      "text": "That doesn't look like an email address.",
+      "original": "That doesn't look like an email address.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "home.no_mail",
+      "text": "This console can't send email yet, so it can only sign in Keymail addresses for now.",
+      "original": "This console can't send email yet, so it can only sign in Keymail addresses for now.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.title",
+      "text": "Check your email",
+      "original": "Check your email",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.sent",
+      "text": "A sign-in link and code are on their way to {address}. Both work once, for 15 minutes.",
+      "original": "A sign-in link and code are on their way to {address}. Both work once, for 15 minutes.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.code_label",
+      "text": "Or type the code from the email",
+      "original": "Or type the code from the email",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.code_button",
+      "text": "Sign in",
+      "original": "Sign in",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.code_wrong",
+      "text": "That code doesn't match. Check the email and try again.",
+      "original": "That code doesn't match. Check the email and try again.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.code_used_up",
+      "text": "That code has expired or had too many wrong tries. Ask for a new link below.",
+      "original": "That code has expired or had too many wrong tries. Ask for a new link below.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.code_throttled",
+      "text": "Too many wrong codes for this address. Use the link in the email, or try again later.",
+      "original": "Too many wrong codes for this address. Use the link in the email, or try again later.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.nothing",
+      "text": "Nothing arriving? Check your spam folder, or ask for a new link. You can ask once a minute.",
+      "original": "Nothing arriving? Check your spam folder, or ask for a new link. You can ask once a minute.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "check.again_button",
+      "text": "Send a new link",
+      "original": "Send a new link",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "link.title",
+      "text": "Sign in as {address}?",
+      "original": "Sign in as {address}?",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "link.button",
+      "text": "Sign in",
+      "original": "Sign in",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "link.expired",
+      "text": "That sign-in link has expired or was already used. Ask for a new one from the front page.",
+      "original": "That sign-in link has expired or was already used. Ask for a new one from the front page.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "link.wrong_site",
+      "text": "That sign-in didn't come from this page, so we stopped it. Open the link from your email again.",
+      "original": "That sign-in didn't come from this page, so we stopped it. Open the link from your email again.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "stepup.title",
+      "text": "Confirm it's you",
+      "original": "Confirm it's you",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "stepup.sent",
+      "text": "To finish this, we've sent a link and a code to {address}. They work for 10 minutes, and only in this browser. Nothing has changed yet.",
+      "original": "To finish this, we've sent a link and a code to {address}. They work for 10 minutes, and only in this browser. Nothing has changed yet.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "stepup.code_label",
+      "text": "Type the code from the email",
+      "original": "Type the code from the email",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "stepup.code_button",
+      "text": "Confirm",
+      "original": "Confirm",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "stepup.link_title",
+      "text": "Confirm it's you",
+      "original": "Confirm it's you",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "stepup.link_button",
+      "text": "Confirm and continue",
+      "original": "Confirm and continue",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "stepup.wrong_browser",
+      "text": "Open this link in the browser where you started, or type the code there. Nothing has changed.",
+      "original": "Open this link in the browser where you started, or type the code there. Nothing has changed.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "stepup.expired",
+      "text": "That confirmation has expired or was already used. Nothing has changed. Try the action again.",
+      "original": "That confirmation has expired or was already used. Nothing has changed. Try the action again.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "email.signin.subject",
+      "text": "Your sign-in link for {console}",
+      "original": "Your sign-in link for {console}",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "email.signin.body",
+      "text": "Someone, hopefully you, asked to sign in to {console} as {address}.\n\nOpen this link to sign in:\n\n{link}\n\nOr type this code on the page that's waiting: {code}\n\nThe link and the code work once, for 15 minutes. If this wasn't you, ignore this email. Nothing happens without the link or the code.",
+      "original": "Someone, hopefully you, asked to sign in to {console} as {address}.\n\nOpen this link to sign in:\n\n{link}\n\nOr type this code on the page that's waiting: {code}\n\nThe link and the code work once, for 15 minutes. If this wasn't you, ignore this email. Nothing happens without the link or the code.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "email.stepup.subject",
+      "text": "Confirm it's you on {console}",
+      "original": "Confirm it's you on {console}",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "email.stepup.body",
+      "text": "Someone signed in to {console} as {address} started an action that needs you to confirm it's you.\n\nOpen this link in the same browser to confirm:\n\n{link}\n\nOr type this code there: {code}\n\nThey work once, for 10 minutes. If this wasn't you, don't confirm. Sign in again and check your account's members and command line logins.",
+      "original": "Someone signed in to {console} as {address} started an action that needs you to confirm it's you.\n\nOpen this link in the same browser to confirm:\n\n{link}\n\nOr type this code there: {code}\n\nThey work once, for 10 minutes. If this wasn't you, don't confirm. Sign in again and check your account's members and command line logins.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "email.invite.body",
+      "text": "{inviter} invited you to the account \"{account}\" on {console}.\n\nOpen this link to accept. You'll sign in as {to} first if you aren't already:\n\n{link}\n\nIt works once and expires in 7 days. If you weren't expecting this, ignore it. Nothing happens without the link.",
+      "original": "{inviter} invited you to the account \"{account}\" on {console}.\n\nOpen this link to accept. You'll sign in as {to} first if you aren't already:\n\n{link}\n\nIt works once and expires in 7 days. If you weren't expecting this, ignore it. Nothing happens without the link.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.confirm_note",
+      "text": "Removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
+      "original": "Removing a member, handing over ownership and deleting the account each ask you to confirm it's you. A signed-in browser on its own isn't enough.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.invite_placeholder",
+      "text": "them@example.com",
+      "original": "them@example.com",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.invite_note",
+      "text": "We send the invitation by email, or to Keymail for Keymail addresses. It works once and expires in 7 days.",
+      "original": "We send the invitation by email, or to Keymail for Keymail addresses. It works once and expires in 7 days.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "team.bad_address",
+      "text": "That doesn't look like an email address.",
+      "original": "That doesn't look like an email address.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ]
+}

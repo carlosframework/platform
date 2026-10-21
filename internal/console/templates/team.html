@@ -30,15 +30,14 @@
 </table>
 </div>
 {{if .IsOwner}}
-<p class="small">Removing a member, handing over ownership and deleting the account each ask
-  you to confirm with your passkey — a signed-in browser on its own isn't enough.</p>
+<p class="small">{{.ConfirmNote}}</p>
 <h2>Invite a teammate</h2>
 <form class="signin" method="post" action="{{.Base}}/invite">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <input type="text" name="address" placeholder="them@keymail.dev">
+  <input type="text" name="address" placeholder="{{.InvitePlaceholder}}">
   <button type="submit">Send invitation</button>
 </form>
-<p class="small">The invitation arrives in their Keymail Apps inbox — the platform never emails anyone. It works once and expires in 7 days.</p>
+<p class="small">{{.InviteNote}}</p>
 {{if .Invites}}
 <div class="tablewrap">
 <table>

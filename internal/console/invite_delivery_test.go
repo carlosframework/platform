@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"html"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +20,12 @@ type fakeConsoleMail struct {
 	mu   sync.Mutex
 	err  error
 	sent []string // to|body
+	// ready is what Ready reports. Construct with ready: true wherever the
+	// test expects the console to be able to send.
+	ready bool
 }
+
+func (f *fakeConsoleMail) Ready(context.Context) bool { return f.ready }
 
 func (f *fakeConsoleMail) Send(_ context.Context, to, _, body string) error {
 	f.mu.Lock()
@@ -62,19 +69,28 @@ func TestInviteDelivery(t *testing.T) {
 		wantFed   bool
 		wantMail  bool
 	}{
-		{name: "keymail delivers", to: "sam@keymail.dev", mail: &fakeConsoleMail{},
+		{name: "keymail delivers", to: "sam@keymail.dev", mail: &fakeConsoleMail{ready: true},
 			wantKind: "ok", wantInMsg: "Keymail", wantFed: true},
-		{name: "no mailbox, email delivers", to: "sam@gmail.com", mail: &fakeConsoleMail{},
+		{name: "no mailbox, email delivers", to: "sam@gmail.com", mail: &fakeConsoleMail{ready: true},
 			wantKind: "ok", wantInMsg: "emailed", wantMail: true},
-		{name: "keymail fails, email delivers", to: "sam@keymail.dev", mail: &fakeConsoleMail{},
+		// The address is a Keymail mailbox (the lookup said so); a price above
+		// the cap is not a reason to email it (spec 4.3).
+		{name: "price too high is final", to: "sam@keymail.dev", mail: &fakeConsoleMail{ready: true},
 			keymail:  func(fx *consoleFixture) { fx.fk.powBits = maxFederationPowBits + 1 },
+			wantKind: "err", wantInMsg: "/invite/"},
+		// A Keymail outage for the Keymail host's own address sends nothing.
+		{name: "keymail host lookup 5xx is final", to: "sam@127.0.0.1", mail: &fakeConsoleMail{ready: true},
+			keymail:  func(fx *consoleFixture) { fx.fk.lookupStatus["sam@127.0.0.1"] = 500 },
+			wantKind: "err", wantInMsg: "/invite/"},
+		{name: "other domain lookup 5xx falls to email", to: "sam@example.com", mail: &fakeConsoleMail{ready: true},
+			keymail:  func(fx *consoleFixture) { fx.fk.lookupStatus["sam@example.com"] = 500 },
 			wantKind: "ok", wantInMsg: "emailed", wantMail: true},
 		// A recipient who blocked the console said no; email to the same
 		// address would go round them. Straight to the hand-off.
-		{name: "blocked is final", to: "sam@keymail.dev", mail: &fakeConsoleMail{},
+		{name: "blocked is final", to: "sam@keymail.dev", mail: &fakeConsoleMail{ready: true},
 			keymail:  func(fx *consoleFixture) { fx.fk.blocked["console@"+OriginHost(fx.ts.URL)] = true },
 			wantKind: "err", wantInMsg: "/invite/"},
-		{name: "both fail", to: "sam@gmail.com", mail: &fakeConsoleMail{err: ErrConsoleMailNotReady},
+		{name: "both fail", to: "sam@gmail.com", mail: &fakeConsoleMail{ready: true, err: ErrConsoleMailNotReady},
 			wantKind: "err", wantInMsg: "/invite/"},
 		{name: "no email configured", to: "sam@gmail.com",
 			wantKind: "err", wantInMsg: "/invite/"},
@@ -142,13 +158,13 @@ func TestInviteDeliversWithoutTheInvitersGrant(t *testing.T) {
 // Review Focus 3: a Keymail that never answers must not swallow the email leg.
 func TestInviteFallsBackWhenKeymailHangs(t *testing.T) {
 	fx := newConsoleFixture(t)
-	mailer := &fakeConsoleMail{}
+	mailer := &fakeConsoleMail{ready: true}
 	fx.srv.consoleMail = mailer
 	fx.srv.inviteTimeout = 300 * time.Millisecond
 	fx.srv.inviteKeymailShare = 150 * time.Millisecond
 	fx.srv.sendFederated = func(ctx context.Context, _, _, _ string) (string, error) {
 		<-ctx.Done()
-		return "", ctx.Err()
+		return "", fmt.Errorf("%w: %w", ErrKeymailUnreachable, ctx.Err())
 	}
 	owner := newBrowser(t)
 	signUp(t, fx, owner, "code-owner")
@@ -188,16 +204,27 @@ func TestInviteCopyHelpers(t *testing.T) {
 		t.Errorf("inviteFlashTooManyPerHour = %q, want %q", got, want)
 	}
 	wantSubject := "You've been invited to an account on the CARLOS platform"
-	wantBody := "paul@keymail.dev invited you to the account \"ops\" on the CARLOS platform.\n\n" +
-		"Open this link while signed in as sam@keymail.dev to accept. It works once and expires in 7 days:\n\n" +
-		"https://console.example/invite/tok\n\n" +
-		"If you weren't expecting this, ignore it. Nothing happens without the link."
-	gotSubject, gotBody := inviteMessage("paul@keymail.dev", "ops", "sam@keymail.dev", "https://console.example/invite/tok")
+	wantBody := copyText("email.invite.body", "inviter", "paul@keymail.dev", "account", "ops",
+		"console", "the CARLOS platform", "to", "sam@keymail.dev", "link", "https://console.example/invite/tok")
+	gotSubject, gotBody := inviteMessage("paul@keymail.dev", "ops", "sam@keymail.dev", "https://console.example/invite/tok", "the CARLOS platform")
 	if gotSubject != wantSubject {
 		t.Errorf("inviteMessage subject = %q, want %q", gotSubject, wantSubject)
 	}
 	if gotBody != wantBody {
 		t.Errorf("inviteMessage body = %q, want %q", gotBody, wantBody)
+	}
+	// The approved text itself, so a copy-file edit shows in this diff too.
+	approved := "paul@keymail.dev invited you to the account \"ops\" on the CARLOS platform.\n\n" +
+		"Open this link to accept. You'll sign in as sam@keymail.dev first if you aren't already:\n\n" +
+		"https://console.example/invite/tok\n\n" +
+		"It works once and expires in 7 days. If you weren't expecting this, ignore it. Nothing happens without the link."
+	if gotBody != approved {
+		t.Errorf("inviteMessage body = %q, want the approved text %q", gotBody, approved)
+	}
+	// A named console shows in both the subject and the body.
+	subj, body := inviteMessage("paul@keymail.dev", "ops", "sam@keymail.dev", "https://console.example/invite/tok", "Acme Cloud")
+	if subj != "You've been invited to an account on Acme Cloud" || !strings.Contains(body, "\" on Acme Cloud.\n") {
+		t.Errorf("named console: subject %q body %q", subj, body)
 	}
 }
 
@@ -209,7 +236,7 @@ func inviteAttempts(fx *consoleFixture) (fed *int, mailer *fakeConsoleMail) {
 		n++
 		return "id", nil
 	}
-	mailer = &fakeConsoleMail{}
+	mailer = &fakeConsoleMail{ready: true}
 	fx.srv.consoleMail = mailer
 	return &n, mailer
 }
@@ -337,7 +364,7 @@ func TestInviteRefusesAnythingButOneBareAddress(t *testing.T) {
 			fed, mailer := inviteAttempts(fx)
 			csrf := sessionToken(t, fx, owner)
 			postForm(t, owner, fx.u("/invite"), url.Values{"csrf": {csrf}, "address": {to}})
-			if kind, msg := inviteFlashAfter(t, owner, fx.ts.URL); kind != "err" || msg != "That doesn't look like a keymail address." {
+			if kind, msg := inviteFlashAfter(t, owner, fx.ts.URL); kind != "err" || msg != copyText("team.bad_address") {
 				t.Fatalf("flash = %q %q, want the address refusal", kind, msg)
 			}
 			if pending, _ := fx.st.PendingInvites(OpsAccountID); len(pending) != 0 {
@@ -354,7 +381,7 @@ func TestInviteRefusesAnythingButOneBareAddress(t *testing.T) {
 // as such.
 func TestInviteLogsNoMailboxQuietly(t *testing.T) {
 	fx := newConsoleFixture(t)
-	fx.srv.consoleMail = &fakeConsoleMail{}
+	fx.srv.consoleMail = &fakeConsoleMail{ready: true}
 	owner := newBrowser(t)
 	signUp(t, fx, owner, "code-owner")
 	csrf := sessionToken(t, fx, owner)
@@ -364,10 +391,94 @@ func TestInviteLogsNoMailboxQuietly(t *testing.T) {
 	postForm(t, owner, fx.u("/invite"), url.Values{"csrf": {csrf}, "address": {"sam@gmail.com"}})
 	log.SetOutput(os.Stderr)
 	got := buf.String()
-	if !strings.Contains(got, "console: invite to sam@gmail.com: no keymail mailbox, trying email") {
+	if !strings.Contains(got, "console: delivery to sam@gmail.com: no keymail mailbox, trying email") {
 		t.Fatalf("log = %q, want the quiet no-mailbox line", got)
 	}
 	if strings.Contains(got, "by keymail:") {
 		t.Fatalf("log = %q, still logs a no-mailbox lookup as a keymail failure", got)
+	}
+}
+
+// The whole invite path for someone with only an email address: the owner
+// invites, the link arrives by email, the signed-out invite page asks them to
+// sign in, they sign in with a code, land back on the invite, and accept.
+func TestInviteEmailInviteeAcceptsEndToEnd(t *testing.T) {
+	fx, m := newEmailFixture(t, true)
+	owner := newBrowser(t)
+	signUp(t, fx, owner, "code-owner")
+	lookupAnswers(fx, "new@example.com", http.StatusNotFound)
+	csrf := sessionToken(t, fx, owner)
+	if st, _, _ := postForm(t, owner, fx.u("/invite"), url.Values{"csrf": {csrf}, "address": {"new@example.com"}}); st != http.StatusSeeOther {
+		t.Fatalf("invite = %d", st)
+	}
+	if kind, msg := inviteFlashAfter(t, owner, fx.ts.URL); kind != "ok" || !strings.Contains(msg, "emailed") {
+		t.Fatalf("flash = %q %q, want ok containing %q", kind, msg, "emailed")
+	}
+	pending, _ := fx.st.PendingInvites(OpsAccountID)
+	if len(pending) != 1 {
+		t.Fatalf("pending invites = %+v", pending)
+	}
+	next := "/invite/" + pending[0].Token
+	sent := m.sentCopy()
+	if len(sent) != 1 {
+		t.Fatalf("console mailer got %d messages, want the invitation: %q", len(sent), sent)
+	}
+	to, body, _ := strings.Cut(sent[0], "|")
+	if to != "new@example.com" || !strings.Contains(body, fx.ts.URL+next) || !strings.Contains(body, "You'll sign in as new@example.com first") {
+		t.Fatalf("invitation email to %q:\n%s", to, body)
+	}
+
+	// The link, signed out: the home page with the banner and the prefill.
+	guest := newBrowser(t)
+	status, _, page := get(t, guest, fx.ts.URL+next)
+	for _, want := range []string{esc(copyText("home.invite_prompt", "address", "new@example.com")), `value="new@example.com"`} {
+		if status != http.StatusOK || !strings.Contains(page, want) {
+			t.Fatalf("signed-out invite page = %d, missing %q:\n%s", status, want, page)
+		}
+	}
+	// The form carries the invite back as its hidden next; submit what the
+	// page rendered, not what the test knows.
+	nm := regexp.MustCompile(`name="next" value="([^"]*)"`).FindStringSubmatch(page)
+	if nm == nil {
+		t.Fatalf("signed-out invite page has no hidden next:\n%s", page)
+	}
+	formNext := html.UnescapeString(nm[1])
+	if formNext != next {
+		t.Fatalf("the form's next = %q, want %q", formNext, next)
+	}
+	// Sign in by code; the invite is where it lands.
+	code, _ := askSignin(t, fx, m, guest, "new@example.com", formNext)
+	status, loc, _ := postCode(t, fx, guest, code)
+	if status != http.StatusSeeOther || loc != next {
+		t.Fatalf("code sign-in = %d to %q, want 303 to %q", status, loc, next)
+	}
+	raw := emailSession(t, fx, guest, "new@example.com")
+	status, _, page = get(t, guest, fx.ts.URL+next)
+	if status != http.StatusOK || !strings.Contains(page, "Join ") {
+		t.Fatalf("invite page after sign-in = %d:\n%s", status, page)
+	}
+	if status, _, _ := postForm(t, guest, fx.ts.URL+next, url.Values{"csrf": {raw}}); status != http.StatusSeeOther {
+		t.Fatalf("accept = %d, want 303", status)
+	}
+	if role, err := fx.st.Role(OpsAccountID, "new@example.com"); err != nil || role != RoleMember {
+		t.Fatalf("role = %q, %v, want member", role, err)
+	}
+}
+
+func TestTeamPageInviteCopy(t *testing.T) {
+	fx := newConsoleFixture(t)
+	owner := newBrowser(t)
+	signUp(t, fx, owner, "code-owner")
+	status, _, body := get(t, owner, fx.u("/team"))
+	if status != http.StatusOK {
+		t.Fatalf("team = %d", status)
+	}
+	for _, want := range []string{`placeholder="` + esc(copyText("team.invite_placeholder")) + `"`, esc(copyText("team.invite_note"))} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("team page missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "the platform never emails anyone") {
+		t.Fatal("team page still says the platform never emails anyone")
 	}
 }
