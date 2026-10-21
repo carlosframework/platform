@@ -328,6 +328,7 @@ func TestPlan10J2AdapterOutcomes(t *testing.T) {
 // An unavailable wake entry keeps the recovery at probing without recording
 // inputs. The production binding itself is checked below with both flags.
 func TestPlan10J2MissingWakeKeepsRecoveryAtProbing(t *testing.T) {
+	t.Parallel()
 	cfg := moveCfg{Box: "ie-box", claimRecords: true, Route: func(string) (*registry.Route, error) { return nil, nil }}
 	w := &movesWorker{mirrors: map[string]lease.MirrorStore{}}
 	armRecoveryProbe(&cfg, w, nil, nil)
@@ -419,6 +420,7 @@ func TestPlan10J2AdapterAcceptsALegacySourceGeneration(t *testing.T) {
 }
 
 func TestPlan10J2AdapterDrivesTheRecoveryPass(t *testing.T) {
+	t.Parallel()
 	for _, dirty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dirty=%v", dirty), func(t *testing.T) {
 			h := newRecoverHarness(t, dirty)
@@ -482,6 +484,7 @@ func TestPlan10J2ArmPhase1ConnectsRecoveryOnlyWithClaimFlag(t *testing.T) {
 }
 
 func TestPlan10J2RevertRunUsesProductionAdapter(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopped(t)
 	h.arm(t)
@@ -532,6 +535,7 @@ func TestPlan10J2RevertMissingProviderWaitsWithoutInputsOrWake(t *testing.T) {
 }
 
 func TestPlan10J2NinthFailedStartSticksAndKeepsJournal(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopped(t)
 	h.arm(t)

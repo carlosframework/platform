@@ -28,6 +28,7 @@ func (s *plan9Fix2PhaseStore) Put(ctx context.Context, key string, body []byte, 
 }
 
 func TestPlan9Fix2LandingCatchUpPersistsEachAdjacentStep(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.lw = &movesWorker{cfg: h.landingCfg(t)}

@@ -21,6 +21,7 @@ import (
 )
 
 func TestPlan14FreshInstallRegistration(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"new", "writer", "relocation", "landing", "store-failure", "replay", "deleted-history"} {
 		t.Run(mode, func(t *testing.T) {
 			kind, phase := hostclaim.KindServing, ""
@@ -219,6 +220,7 @@ func TestPlan14InstalledLaunchProgramEvidence(t *testing.T) {
 }
 
 func TestPlan14FreshInstallCanonicalIdentity(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"canonical", "account", "app", "host", "record", "census", "inventory", "service-files"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newRestartConsumptionFixture(t)

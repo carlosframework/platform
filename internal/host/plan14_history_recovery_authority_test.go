@@ -11,6 +11,7 @@ import (
 )
 
 func TestPlan14HistoryUnavailableAfterCaptureCannotBlockRestart(t *testing.T) {
+	t.Parallel()
 	e, rt, u, c, pub := plan14AdoptionFixture(t)
 	h := seedHostRootHistory(t, rt)
 	deps := boundRootHistory(h, c.resolve, e.root.obs)
@@ -34,6 +35,7 @@ func TestPlan14HistoryUnavailableAfterCaptureCannotBlockRestart(t *testing.T) {
 }
 
 func TestPlan14HistoryUnavailableCannotBlockCapturedRollback(t *testing.T) {
+	t.Parallel()
 	for _, fault := range []string{"unavailable", "missing", "malformed", "write failure"} {
 		t.Run(fault, func(t *testing.T) {
 			e, rt, u, c, pub := plan14AdoptionFixture(t)

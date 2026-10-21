@@ -21,6 +21,7 @@ import (
 )
 
 func TestPlan14FenceViewDeadline(t *testing.T) {
+	t.Parallel()
 	for _, lateSuccess := range []bool{false, true} {
 		t.Run(map[bool]string{false: "timeout", true: "late success"}[lateSuccess], func(t *testing.T) {
 			captured := hostguard.Captured{Incarnation: "inc", Stamp: 1}

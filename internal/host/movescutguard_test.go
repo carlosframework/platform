@@ -190,6 +190,7 @@ func TestCutGuardBothArmedCutsAsBefore(t *testing.T) {
 // is ready again, unpinned, with the reason, and nothing stopped. So is a
 // report from an older box, which has no T13 at all.
 func TestCutGuardRefusesAnUnarmedTarget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, spoil := range map[string]func(t *testing.T, h *cutHarness){
 		"its landing is not armed": func(t *testing.T, h *cutHarness) {
@@ -238,6 +239,7 @@ func TestCutGuardRefusesAnUnarmedTarget(t *testing.T) {
 
 // A source that cannot recover a failed cut refuses it the same way.
 func TestCutGuardRefusesAnUnarmedSource(t *testing.T) {
+	t.Parallel()
 	for name, unarm := range map[string]func(*moveCfg){
 		"no recovery open":      func(c *moveCfg) { c.ReleaseHeld = nil },
 		"no hand-over":          func(c *moveCfg) { c.HandHold = nil },
@@ -366,6 +368,7 @@ func TestTargetReportStatesItsArming(t *testing.T) {
 // not carry on with the cut (the source's round and its staging lease at
 // requested, the step to stopping at admitted). The next pass re-reads.
 func TestCutGuardRefusalEndsTheStepOnAConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, phase := range []string{provision.CutRequested, provision.CutAdmitted} {
 		t.Run(phase, func(t *testing.T) {

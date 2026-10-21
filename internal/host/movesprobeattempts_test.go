@@ -442,6 +442,7 @@ func TestRecoveryProbeAttemptsDurableBudget(t *testing.T) {
 }
 
 func TestRecoveryProbeAttemptsOperatorRetryBudget(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{hostclaim.KindRestoring, hostclaim.KindReverting} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()

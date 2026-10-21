@@ -143,6 +143,7 @@ func TestCompletionPassAlertsAnUnreadableRecord(t *testing.T) {
 // keeps the journal it committed. Without the lock the sweep removes the
 // directory as a write's leftover under the write.
 func TestRelocatePassSweepWaitsForAJournalWrite(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := release.NewDirStore(t.TempDir())
 	passClaim(t, store, "a.example", relocatingOp("rel-a"))
@@ -189,6 +190,7 @@ func TestRelocatePassSweepWaitsForAJournalWrite(t *testing.T) {
 // makes outside the pass's own steps holds relocationJournals shared, so
 // it waits while a sweep holds it.
 func TestRelocationJournalWritesWaitForTheSweep(t *testing.T) {
+	t.Parallel()
 	data := t.TempDir()
 	fence, err := relocationProbeFencePath(data, "rel-a")
 	if err != nil {

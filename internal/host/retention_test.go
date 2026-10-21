@@ -42,6 +42,7 @@ func retentionKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey) {
 }
 
 func TestRetentionPassPrunesEligibleAndProtectsBoxPins(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	s := release.NewDirStore(dir)
@@ -150,6 +151,7 @@ func TestRetentionPassResolvesEmptyAccountRoutesViaRouteAccount(t *testing.T) {
 // Task 13, Astra R1 T12). Pruned, the fallback's artifact is gone exactly
 // when a failed release needs it.
 func TestRetentionPassKeepsTheGoodBuild(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	s := release.NewDirStore(dir)

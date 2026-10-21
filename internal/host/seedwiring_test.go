@@ -299,6 +299,7 @@ func TestWireSeedPlacement(t *testing.T) {
 // an aborted seed is finished (its snapshot deleted, the record rolled
 // back); without them it is left alone.
 func TestReconcileSerializedCarriesTheArmedSeedHooks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	deploy, data := release.NewDirStore(t.TempDir()), release.NewDirStore(t.TempDir())
 	rec := seedRecordFixture(t, deploy, seeds.KindReplica, seeds.StateAborted)

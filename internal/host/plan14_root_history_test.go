@@ -40,6 +40,7 @@ func seedHostRootHistory(t *testing.T, rt registry.Route) *release.RootHistory {
 }
 
 func TestPlan14RootHistoryProductionPass(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"positive", "legacy-deleted", "legacy-recovered", "failed-ready", "record-change"} {
 		t.Run(attack, func(t *testing.T) {
 			e, rt, u, c, pub := plan14AdoptionFixture(t)
@@ -94,6 +95,7 @@ func TestPlan14RootHistoryProductionPass(t *testing.T) {
 }
 
 func TestPlan14RootHistoryMintCensus(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"complete", "refused", "unknown", "census-error", "missing-probe", "no-census-complete"} {
 		t.Run(state, func(t *testing.T) {
 			e, rt, _, _ := plan14ProofFixture(t)
@@ -123,6 +125,7 @@ func TestPlan14RootHistoryMintCensus(t *testing.T) {
 }
 
 func TestPlan14ProgramFailureStillRecordsHealth(t *testing.T) {
+	t.Parallel()
 	for _, census := range []bool{false, true} {
 		t.Run(fmt.Sprint(census), func(t *testing.T) {
 			e, _, _, _ := plan14ProofFixture(t)
@@ -144,6 +147,7 @@ func TestPlan14ProgramFailureStillRecordsHealth(t *testing.T) {
 }
 
 func TestPlan14RootHistoryCanonicalBinding(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"unchanged", "account", "app", "unit", "upstream", "readiness"} {
 		t.Run(field, func(t *testing.T) {
 			e, rt, _, source := plan14ProofFixture(t)
@@ -174,6 +178,7 @@ func TestPlan14RootHistoryCanonicalBinding(t *testing.T) {
 }
 
 func TestPlan14RootHistoryInstalledRequiresObservation(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"unchanged", "not-ready", "wrong-version", "changed-record"} {
 		t.Run(attack, func(t *testing.T) {
 			e, rt, _, source := plan14ProofFixture(t)

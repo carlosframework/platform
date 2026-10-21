@@ -181,6 +181,7 @@ func (b *participationBox) closeAll() {
 // the box, main's next Prepare closes the controller, runs its cleanup,
 // clears the record and drops the slot, and the relocation's Ready refuses.
 func TestRelocationAcknowledgesThroughMainsParticipation(t *testing.T) {
+	t.Parallel()
 	for _, first := range []string{"relocation pass", "participation loop"} {
 		t.Run(first+" first", func(t *testing.T) {
 			ctx := t.Context()

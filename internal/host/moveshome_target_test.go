@@ -383,6 +383,7 @@ func TestMoveIntoHomeStagesTheHomeLane(t *testing.T) {
 // bucket, data-ca; T12 refuses inside a quiet window recorded under ie, and
 // again under @home, naming ie.
 func TestMoveIntoHomeTargetChecksPass(t *testing.T) {
+	t.Parallel()
 	newHarness := func(t *testing.T) (*phase1Harness, moveCfg, *[]string) {
 		h := newPhase1Harness(t, intoHome, realLaunchEnv)
 		h.start(t, "manual")

@@ -569,6 +569,7 @@ func TestMovesPassLiftsTheFenceOfARecordAtRestHere(t *testing.T) {
 // call runMovesPass, and a pass that lifted fences from a record list read
 // before another pass's cut would reopen wakes mid-cut.
 func TestMovesPassRunsOneAtATime(t *testing.T) {
+	t.Parallel()
 	h := newMoveHarness(t)
 	w := h.worker()
 	w.pass.Lock()

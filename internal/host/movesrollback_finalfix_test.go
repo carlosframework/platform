@@ -104,6 +104,7 @@ func (h *rollbackHarness) cleanTarget(t *testing.T) *provision.MoveRollback {
 // directory and env file, RollbackFilesOccupied) stay where they are, byte
 // for byte, through the rollback's cleaning, which still completes.
 func TestRollbackCleaningKeepsWhatTheLandingRefused(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	h.sentinels(t)
@@ -145,6 +146,7 @@ func TestRollbackCleaningKeepsWhatTheLandingRefused(t *testing.T) {
 // config (the restored CAS and the render's ack), the config and the
 // database's WAL are the op's and are parked.
 func TestRollbackCleaningParksWhatTheOpCreated(t *testing.T) {
+	t.Parallel()
 	t.Run("placed, not registered", func(t *testing.T) {
 		h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 		h.flip(t)
@@ -256,6 +258,7 @@ func parkedUnder(t *testing.T, dir string) map[string]string {
 // this worker's landing pass or outside it. The same worker then cleans,
 // and its park engine acquires the location's lease.
 func TestRollbackReleasesTheAbandonedBuildLease(t *testing.T) {
+	t.Parallel()
 	failedBuild := func(t *testing.T) *rollbackHarness {
 		t.Helper()
 		h := &rollbackHarness{landingHarness: newLandingHarness(t)}
@@ -405,6 +408,7 @@ func (p *policyProbe) want(t *testing.T, cells ...string) {
 // held-config, held-release, restore and install at configured, whose
 // closing CAS writes restored.
 func TestDirtyReturnWritesPassThePolicy(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, true)
 	p := &policyProbe{t: t, s: h.s, dataDir: h.sdir, box: "ie-box", region: "ie", hold: func() string { return h.srcRoute.HoldOp },
 		phase: func(rec *provision.Record) string { return rec.Move.Rollback.SourcePhase }}
@@ -421,6 +425,7 @@ func TestDirtyReturnWritesPassThePolicy(t *testing.T) {
 // installs inside configured too. Its writes, end to end, pass
 // hostbox.Policy.Check under MovesClaimPolicy with the row held by the move.
 func TestLandingWritesPassThePolicy(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	p := &policyProbe{t: t, s: h.s, dataDir: h.tdir, box: "uk-box", region: "uk", hold: func() string { return h.route.HoldOp },
@@ -465,6 +470,7 @@ func plantSiblings(t *testing.T, dir, body string) []string {
 // byte; ones made after the install are parked; with the journal entry
 // missing (an install that recorded none), they are left.
 func TestRollbackCleaningOwnsDatabaseSiblingsOnlyWhenRecordedAbsent(t *testing.T) {
+	t.Parallel()
 	t.Run("present before the install", func(t *testing.T) {
 		h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 		h.flip(t)
@@ -519,6 +525,7 @@ func TestRollbackCleaningOwnsDatabaseSiblingsOnlyWhenRecordedAbsent(t *testing.T
 // the replay looks again right before its rename, so a sibling that
 // appeared in between is recorded present and survives the cleaning.
 func TestPreInstallReplayLooksAgain(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	h.landAt = "after-" + landStepPreInstall

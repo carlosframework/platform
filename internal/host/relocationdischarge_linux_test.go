@@ -86,6 +86,7 @@ func (b *participationBox) servingCheck(o hostclaim.Observed) error {
 // probe's receipt (no stop asked of root), ClearStale removes the record,
 // the serving Check passes, and N6's handover finds the probe's receipt.
 func TestRelocationCompletionDischargesParticipationWithoutRestart(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	b := newParticipationBox(t)
 	if err := b.p.Prepare(ctx, b.read()); err != nil { // acknowledged at installing
@@ -124,6 +125,7 @@ func TestRelocationCompletionDischargesParticipationWithoutRestart(t *testing.T)
 // ClearStale removes the record, and the first serving wake's handover
 // from the probe's receipt is accepted by the guard.
 func TestRelocationRestartAfterServingCASRecoversParticipation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	b := newParticipationBox(t)
 	if err := b.p.Prepare(ctx, b.read()); err != nil { // acknowledged at installing
@@ -176,6 +178,7 @@ func TestRelocationRestartAfterServingCASRecoversParticipation(t *testing.T) {
 // its fence), never runs, nothing is stopped, and the record stays for
 // the next pass. The probe's receipt is as it was.
 func TestRelocationRestartDischargeRefusesAnUnreadableCompletion(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	b := newParticipationBox(t)
 	if err := b.p.Prepare(ctx, b.read()); err != nil { // acknowledged at installing
@@ -211,6 +214,7 @@ func TestRelocationRestartDischargeRefusesAnUnreadableCompletion(t *testing.T) {
 // refuses: the box's fixture has no root to stop through), so the cleanup
 // never succeeds on its account. The participation's own binding does.
 func TestRelocationDischargeIsKeyedByTheBindingsOpAndIncarnation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	b := newParticipationBox(t)
 	if err := b.p.Prepare(ctx, b.read()); err != nil { // acknowledged at installing

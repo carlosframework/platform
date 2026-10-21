@@ -65,6 +65,7 @@ func (u *plan14RestartUnits) Restart(unit string) error {
 }
 
 func TestPlan14CrashedNamedUnitRollsBack(t *testing.T) {
+	t.Parallel()
 	e, _, units, c, pub := plan14AdoptionFixture(t)
 	units.crashNew = true
 	forward := rootRestartRouteWith(e.root.reg, units, units.opt, func(string) string { return "5s" }, e.root.obs.recordSettled(e.bake), c)
@@ -127,6 +128,7 @@ func plan14AdoptionFixture(t *testing.T) (*proofRootEnv, registry.Route, *plan14
 }
 
 func TestPlan14AdoptionCanonicalReadiness(t *testing.T) {
+	t.Parallel()
 	mutations := map[string]func(*registry.Route){
 		"unchanged":      func(*registry.Route) {},
 		"socket":         func(r *registry.Route) { r.Socket = "/run/forged.sock" },
@@ -190,6 +192,7 @@ func TestPlan14AdoptionCanonicalReadiness(t *testing.T) {
 }
 
 func TestPlan14RollbackCanonicalReadiness(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"missing", "unchanged", "account", "app", "unit", "backing", "socket", "addr", "addrs", "health", "all empty"} {
 		for _, ready := range []bool{false, true} {
 			name := attack + "/" + strconv.FormatBool(ready)
@@ -267,6 +270,7 @@ func TestPlan14RollbackCanonicalReadiness(t *testing.T) {
 }
 
 func TestPlan14BindingChangesDuringRestart(t *testing.T) {
+	t.Parallel()
 	e, _, u, c, pub := plan14AdoptionFixture(t)
 	u.afterRestart = func() {
 		rec, _, err := provision.FindRecordByHost(context.Background(), e.store, observedHost)
@@ -284,6 +288,7 @@ func TestPlan14BindingChangesDuringRestart(t *testing.T) {
 }
 
 func TestPlan14RollbackInvocationChangesInProbe(t *testing.T) {
+	t.Parallel()
 	e, _, u, c, pub := plan14AdoptionFixture(t)
 	u.crashNew = true
 	c.ready = func(registry.Route) func() error { return func() error { u.props.InvocationID += "raced"; return nil } }

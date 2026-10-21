@@ -423,6 +423,7 @@ func TestNamedRestartStoppedUnitIsNotChecked(t *testing.T) {
 }
 
 func TestRollbackRestartResetsThenRestarts(t *testing.T) {
+	t.Parallel()
 	opt := t.TempDir()
 	liveTo(t, opt, "platform.example.com", "old")
 	reg := restartTestRegistry(t)

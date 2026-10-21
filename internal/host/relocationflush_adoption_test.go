@@ -22,6 +22,7 @@ import (
 // does not parse refuses the flush (fix round 1, M9): it may be this
 // writer's, and absence is never evidence.
 func TestReleaseFlushPublishesOnlyTheReleasingWritersAdoption(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const host = "shop.example"
 	writer := instancekey.Binding{Host: host, Incarnation: "inc-1", Session: 6, Generation: "g6"}

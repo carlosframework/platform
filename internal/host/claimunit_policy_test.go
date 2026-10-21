@@ -16,6 +16,7 @@ import (
 )
 
 func TestPlan14UnitShapeAllOperationKinds(t *testing.T) {
+	t.Parallel()
 	for _, unit := range []string{"console.service", "woodstar-socket.service", "carlos-app@shop.example.service"} {
 		t.Run(unit, func(t *testing.T) {
 			b, in, shape := plan14UnitBindingFixture(t, unit, "", "")

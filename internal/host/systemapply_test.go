@@ -1651,6 +1651,7 @@ func TestApplyRefusesAPreLayoutCandidateWhenTheRegistryWillNotOpen(t *testing.T)
 // path shape whatever its flags, fenced by a journal, and a journal whose
 // row is gone. Flat rows are not named.
 func TestLayoutReversalIncompleteNamesEveryRowInTheWay(t *testing.T) {
+	t.Parallel()
 	dd := t.TempDir()
 	reg, err := registry.Open(filepath.Join(dd, "registry.db"))
 	if err != nil {

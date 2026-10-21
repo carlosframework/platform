@@ -16,6 +16,7 @@ import (
 )
 
 func TestPlan14FreshInstallProcessCrash(t *testing.T) {
+	t.Parallel()
 	if boundary := os.Getenv("PLAN14_CREATION_CRASH"); boundary != "" {
 		dir := os.Getenv("PLAN14_CREATION_DIR")
 		root, disk := plan14InventoryProcessRoot(t, dir)

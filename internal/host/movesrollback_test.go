@@ -267,6 +267,7 @@ func (h *rollbackHarness) laneCalls(rb string) []stagingCall {
 // RollBackFlipped over a claim the flip's half never reached, J16), with the
 // target installation's stamp F journalled (J15).
 func TestRollbackDecisionConvertsTheMark(t *testing.T) {
+	t.Parallel()
 	t.Run("the claim at landing", func(t *testing.T) {
 		h := newRollbackHarness(t)
 		g := provision.MoveGuard{ID: p1ID, Incarnation: h.inc}
@@ -323,6 +324,7 @@ func TestRollbackDecisionConvertsTheMark(t *testing.T) {
 // no trace: the record committed with no rollback, the claim and the row as
 // they were. The open is the commit's path (Plan 3 Task 7).
 func TestRollbackCASLosesToCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newRollbackHarness(t)
 	h.step(t, provision.LandProbing, provision.LandProbed)
@@ -369,6 +371,7 @@ func TestRollbackCASLosesToCommit(t *testing.T) {
 // region's whole location is queued for its park with the target's
 // park-local, and the target region's predecessors are covered.
 func TestReleaseIsCleanWhenNothingChanged(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newRollbackHarness(t)
 	rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
@@ -444,6 +447,7 @@ func TestReleaseIsCleanWhenNothingChanged(t *testing.T) {
 // source, whatever its digests: no writer ever ran on it. Nothing is
 // checkpointed.
 func TestReleaseBeforeProbingNeedsNoDigests(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	h.landAt = "after-build"
@@ -464,6 +468,7 @@ func TestReleaseBeforeProbingNeedsNoDigests(t *testing.T) {
 // the source cannot trust its own copy: the release is dirty, and the
 // return lane gets the staged seal's exact versions, as given.
 func TestReleaseIsDirtyWithoutSrcCovered(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newRollbackHarness(t)
 	h.uncover(t)
@@ -574,6 +579,7 @@ func decodeLTXDatabase(t *testing.T, body []byte, path string) ltx.Header {
 // and its timers; the snapshot verifies and restores the target's rows, and
 // the return seal names exactly it.
 func TestDirtyReturnSnapshotsTheStoppedDatabase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newRollbackHarness(t)
 	dbPath := provision.DefaultDBPath(h.tdir, p1Host)
@@ -666,6 +672,7 @@ func TestDirtyReturnSnapshotsTheStoppedDatabase(t *testing.T) {
 // request it signed can still land, and the lane's park acknowledges at
 // LeaseUntil + H, not before.
 func TestReturnLaneWriterIsGuarded(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newRollbackHarness(t)
 	h.uncover(t)
@@ -766,6 +773,7 @@ func TestReturnLaneWriterIsGuarded(t *testing.T) {
 // only once the source has recovered; until then it keeps everything it has,
 // at released (clean) or returned (dirty).
 func TestTargetCleaningWaitsForRecoveredAt(t *testing.T) {
+	t.Parallel()
 	for _, dirty := range []bool{false, true} {
 		t.Run("dirty "+strconv.FormatBool(dirty), func(t *testing.T) {
 			h := newRollbackHarness(t)
@@ -804,6 +812,7 @@ func TestTargetCleaningWaitsForRecoveredAt(t *testing.T) {
 // parked/<inc>/<host>/<retirement>/ (and .parked/ locally), the row and its
 // timers are gone, and the park-local chore is complete.
 func TestTargetCleaningLeavesNoLiveCopy(t *testing.T) {
+	t.Parallel()
 	h := newRollbackHarness(t)
 	db := provision.DefaultDBPath(h.tdir, p1Host)
 	// A WAL the inventory does not list: the moves-owned rename parks it.
@@ -883,6 +892,7 @@ func TestTargetCleaningLeavesNoLiveCopy(t *testing.T) {
 // crash after the return seal's claim write leaves the record at returning,
 // and the next pass finishes without writing the lane again.
 func TestTargetRollbackReplays(t *testing.T) {
+	t.Parallel()
 	t.Run("after-record-released", func(t *testing.T) {
 		h := newRollbackHarness(t)
 		h.rollBack(t)
@@ -917,6 +927,7 @@ func TestTargetRollbackReplays(t *testing.T) {
 // The release waits while the target cannot prove its instance stopped,
 // and touches nothing the evidence would vouch for.
 func TestTargetReleaseWaitsForStopEvidence(t *testing.T) {
+	t.Parallel()
 	h := newRollbackHarness(t)
 	h.rollBack(t)
 	h.ev.stopped = false
@@ -940,6 +951,7 @@ func TestTargetReleaseWaitsForStopEvidence(t *testing.T) {
 // Production wires the hold hand-over and leaves the rollback unarmed with
 // the park engine's hooks (ruling J18), as the landing is.
 func TestTargetRollbackUnarmedInProduction(t *testing.T) {
+	t.Parallel()
 	h := newRollbackHarness(t)
 	c := h.rollbackCfg(t)
 	if !rollbackTargetArmed(c) {
@@ -964,6 +976,7 @@ func TestTargetRollbackUnarmedInProduction(t *testing.T) {
 // observation and the hand-over (here a declared loss took the target) keeps
 // the row held by the move, and nothing after the hand-over runs.
 func TestTargetReleaseRechecksTheRecordAtTheHandOver(t *testing.T) {
+	t.Parallel()
 	h := newRollbackHarness(t)
 	h.rollBack(t)
 	g := provision.MoveGuard{ID: p1ID, Incarnation: h.inc}
@@ -1043,6 +1056,7 @@ func (h *rollbackHarness) retry(t *testing.T) {
 // target holds stops for an operator with a recorded reason, the target at
 // returning with everything kept; a retry runs the return again.
 func TestDirtyReturnGoesStuck(t *testing.T) {
+	t.Parallel()
 	t.Run("the database is missing", func(t *testing.T) {
 		h := newRollbackHarness(t)
 		db := provision.DefaultDBPath(h.tdir, p1Host)
@@ -1134,6 +1148,7 @@ func (h *rollbackHarness) closeRolledBack(t *testing.T) {
 // sweep parks the op's journal (which holds the built files archive) on the
 // close's evidence.
 func TestTargetJournalSweptAfterTheClose(t *testing.T) {
+	t.Parallel()
 	h := newRollbackHarness(t)
 	h.targetChanged(t)
 	h.rollBack(t)
@@ -1183,6 +1198,7 @@ func TestTargetJournalSweptAfterTheClose(t *testing.T) {
 // The journal sweep leaves a rollback journal alone while its record still
 // carries the op without target_parked_at: the cleaning is the pass's.
 func TestJournalSweepWaitsForTheTargetPark(t *testing.T) {
+	t.Parallel()
 	h := newRollbackHarness(t)
 	h.rollBack(t)
 	h.rollbackPass(t)

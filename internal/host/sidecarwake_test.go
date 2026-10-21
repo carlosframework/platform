@@ -333,6 +333,7 @@ func TestDispatchSidecarWakesWakesEveryMovedSidecarEventually(t *testing.T) {
 // show) and never exceeded (which an unbounded one would show) — the same
 // shape TestWorkerBootPassWakesConcurrently pins for Task 8's boot pass.
 func TestDispatchSidecarWakesBoundsConcurrency(t *testing.T) {
+	t.Parallel()
 	n := workerBootConcurrency + 3
 	moved := make([]registry.Route, n)
 	for i := range moved {
@@ -406,6 +407,7 @@ func TestDispatchSidecarWakesWithoutAnActivatorIsANoop(t *testing.T) {
 // arming, sidecarWakeLeg on every serial move), must reach WakeWorker for
 // exactly the sidecar the console asked for.
 func TestSidecarWakeLegActsOnBumpedGeneration(t *testing.T) {
+	t.Parallel()
 	ctx, s := genKit(t)
 	routes := []registry.Route{
 		wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot"),
@@ -448,6 +450,7 @@ func TestSidecarWakeLegActsOnBumpedGeneration(t *testing.T) {
 // agent arms with no sidecars, then one serial move carries BOTH the record
 // (so this tick mints the route) and the wake object. The wake must land.
 func TestSidecarWakeLegCreateThenWakeInOneTickStillWakesIt(t *testing.T) {
+	t.Parallel()
 	ctx, s := genKit(t)
 	reg := restartTestRegistry(t)
 	mem := newSidecarWakeMemory(false)
@@ -485,6 +488,7 @@ func TestSidecarWakeLegCreateThenWakeInOneTickStillWakesIt(t *testing.T) {
 // The other side of the same coin, end to end: an agent RESTART on a box
 // whose sidecars have been woken many times before wakes nothing at all.
 func TestSidecarWakeLegAfterAnAgentRestartReplaysNothing(t *testing.T) {
+	t.Parallel()
 	ctx, s := genKit(t)
 	reg := restartTestRegistry(t)
 	routes := []registry.Route{

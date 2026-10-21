@@ -193,6 +193,7 @@ func TestStartupServesWhileSweepAndRecoveryWait(t *testing.T) {
 }
 
 func TestStartupCancellationAndBoundedJoin(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{})
 	var started atomic.Bool

@@ -255,6 +255,7 @@ func (h *cutHarness) journalArchive(t *testing.T) cutArchiveStep {
 // target report or a failing source sends it back to ready with the pin
 // cleared, and a passing round pins again.
 func TestCutAdmitsOnlyFreshPassingReports(t *testing.T) {
+	t.Parallel()
 	h := newCutHarness(t)
 	h.ready(t)
 	h.ev.stopped = false // stop at stopping, to look at the admission
@@ -300,6 +301,7 @@ func TestCutAdmitsOnlyFreshPassingReports(t *testing.T) {
 // versions, a passing round pins them (MoveGuardedRepin), and the next cut
 // admits: no loop.
 func TestCutGoesBackToReadyWhenInputsMove(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newCutHarness(t)
 	h.ready(t)
@@ -383,6 +385,7 @@ func TestCutResumesStoppingFromEvidenceAlone(t *testing.T) {
 // nothing stops. The refusal stands: a passing round pins again and the
 // next cut is refused the same way.
 func TestCutRefusesAScopedHolder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	check := func(t *testing.T, h *cutHarness, when string) {
 		t.Helper()
@@ -506,6 +509,7 @@ func TestCutCheckpointWaitsForTheActivatorsLease(t *testing.T) {
 // checkpoint leaves execution with the source and no report; a crash after
 // the report leaves one report, which the replay reuses as it is.
 func TestStoppedReportIsCompleteBeforeExecToNone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, point := range []string{"after-checkpoint", "after-report", "after-record-source", "after-exec-none"} {
 		t.Run(point, func(t *testing.T) {
@@ -720,6 +724,7 @@ func snapshotSealed(h *cutHarness) []string {
 // the sealed object landed), and one that finds nothing published cannot,
 // so the cut reverts rather than reseal under a new name.
 func TestCutArchiveIsCreateOnlyAndReused(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"archive-journaled", "archive-sealed-snapshot", "archive-own-put", "archive-first-copy"} {
 		t.Run("crash "+point, func(t *testing.T) {
 			h := newCutHarness(t)
@@ -871,6 +876,7 @@ func TestCutArchiveIsCreateOnlyAndReused(t *testing.T) {
 // completes and the seal names both files/ versions before archived. A
 // record hand-edited to archived whose seal has no files does not flip.
 func TestArchivedNeverPrecedesTheSealedArchive(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"archive-own-put", "archive-first-copy", "archive-second-copy", "after-archive-seal"} {
 		t.Run(point, func(t *testing.T) {
 			h := newCutHarness(t)
@@ -981,6 +987,7 @@ func TestFlipWritesRecordThenClaim(t *testing.T) {
 // which still executes; after execution was given up it reverts with the
 // deadline's reason and the claim follows to reverting.
 func TestCutDeadlinePassedReverts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	g := provision.MoveGuard{ID: p1ID, Incarnation: h0inc(t)}
 
@@ -1198,6 +1205,7 @@ func TestLocalLTXPosition(t *testing.T) {
 // SrcCovered true if the disk is lost afterwards; one still present but
 // behind its replica is not covered.
 func TestMissingDatabaseIsNotCovered(t *testing.T) {
+	t.Parallel()
 	t.Run("lost before the checkpoint", func(t *testing.T) {
 		h := newCutHarness(t)
 		h.ready(t)
@@ -1287,6 +1295,7 @@ func TestRegularFileDistinguishesAbsence(t *testing.T) {
 // nothing reverts. The next replay, listing again, finishes the identity
 // when something was published, and reverts when nothing was.
 func TestArchiveListingFailureIsNotAbsence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, crash string
 		then        string
@@ -1398,6 +1407,7 @@ func TestArchiveSealStopsOnALedgerFailure(t *testing.T) {
 // report, a seal naming the archive at the record's N, and the ledger
 // carrying the seal's bound.
 func TestCutCrashMatrix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	lane := moves.ReplicaPrefix(p1Host, p1ID)
 	for _, point := range []string{"after-evidence", "after-final-round", "after-seal", "archive-sealed-snapshot"} {
@@ -1494,6 +1504,7 @@ func TestCutCrashMatrix(t *testing.T) {
 // loss: the record stays staged, the identity stands, and once the file
 // reads again the replay finishes it.
 func TestArchiveLossIsDeclaredOnlyWhenEstablished(t *testing.T) {
+	t.Parallel()
 	t.Run("only the manifest is gone", func(t *testing.T) {
 		h := newCutHarness(t)
 		h.ready(t)

@@ -585,6 +585,9 @@ func compareRootReads(got rootReadScan, want rootReadInventory) []string {
 }
 
 func TestPlan14RootReadCensus(t *testing.T) {
+	// Reads the source tree and testdata only (go list writes nothing
+	// here but the build cache), so it runs in parallel.
+	t.Parallel()
 	root := censusRoot(t)
 	got, err := rootReadProduction(root)
 	if err != nil {

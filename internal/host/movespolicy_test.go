@@ -545,6 +545,7 @@ func TestMovesClaimPolicyBindsHeldInputsToThePins(t *testing.T) {
 // another host's rows untouched. With the flag on, the write runs inside the
 // selected Work, or not at all.
 func TestHeldTimersReplacerPassesThroughWithTheFlagOff(t *testing.T) {
+	t.Parallel()
 	open := func(t *testing.T) *registry.Registry {
 		t.Helper()
 		reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))

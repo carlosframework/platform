@@ -232,6 +232,7 @@ func (x *flushFixture) refused(t *testing.T, err, want error) {
 // file planted at either refuses the flush, nothing is committed, and the
 // flush never blocks.
 func TestReleaseFlushRefusesWhatTheTenantPlantsAtTheEnvAndAdoptionRecord(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"env", "adoption"} {
 		for _, p := range tenantPlants {
 			if target == "adoption" && p.name == "a symlinked parent directory" {
@@ -255,6 +256,7 @@ func TestReleaseFlushRefusesWhatTheTenantPlantsAtTheEnvAndAdoptionRecord(t *test
 // directory (the tenant's to rename) as a real directory with no link at
 // any component first: a link there would publish the directory it names.
 func TestReleaseFlushRefusesALinkedFilesDirectory(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		plant func(t *testing.T, x *flushFixture)
@@ -299,6 +301,7 @@ func TestReleaseFlushRefusesALinkedFilesDirectory(t *testing.T) {
 // record in a directory that opened stages their deletion as before; a
 // missing directory refuses.
 func TestReleaseFlushReadsAbsenceOnlyFromADirectoryThatOpened(t *testing.T) {
+	t.Parallel()
 	x := newFlushFixture(t)
 	for _, p := range []string{x.envPath, x.recPath} {
 		if err := os.Remove(p); err != nil {
@@ -358,6 +361,7 @@ func TestReleaseFlushPublishesTheDirectoryItOpenedNotALinkSwappedInAfter(t *test
 // readInstanceFile looks is an error or the file, never "absent": a flush
 // must never stage the deletion of an env file that is there.
 func TestReadInstanceFileNeverReadsAVanishingDirectoryAsAbsent(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "inst")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -386,6 +390,7 @@ func TestReadInstanceFileNeverReadsAVanishingDirectoryAsAbsent(t *testing.T) {
 // Opus I1: a files tree past the walk's caps refuses the flush whole;
 // nothing is committed.
 func TestReleaseFlushRefusesATreePastTheWalksCaps(t *testing.T) {
+	t.Parallel()
 	x := newFlushFixture(t)
 	root, err := os.OpenRoot(x.filesDir)
 	if err != nil {

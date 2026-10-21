@@ -13,6 +13,7 @@ import (
 )
 
 func TestServingParkRequiresRootObservedTenantStart(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"prelaunch", "intended", "started", "settled-unobserved", "settled-started", "tombstoned", "cancelled", "missing", "remote"} {
 		for _, database := range []bool{true, false} {
 			t.Run(state+map[bool]string{true: "/database", false: "/no-database"}[database], func(t *testing.T) {

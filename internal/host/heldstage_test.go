@@ -109,6 +109,7 @@ func hsRequest() release.HeldStageRequest {
 // another holder), and the source's report (absent, empty, another
 // release).
 func TestHeldStageAuthority(t *testing.T) {
+	t.Parallel()
 	type fixture struct {
 		reg *registry.Registry
 		s   release.Store
@@ -332,6 +333,7 @@ func shipV7(t *testing.T, s release.Store) {
 // was staging, publication returns ErrStaleHeldStage and live/<host> is
 // never written. Unchanged, the publication happens inside the guard.
 func TestHeldPublicationIsGuardedByTheAuthority(t *testing.T) {
+	t.Parallel()
 	heldRow := registry.Route{Host: hsHost, Kind: "instance", App: "titogo", Account: "bab", Status: "landing", HoldOp: hsOp}
 	for name, tc := range map[string]struct {
 		row    bool
@@ -523,6 +525,7 @@ func TestHeldStagePassDropsAnUnauthorizedBuild(t *testing.T) {
 // build when the release key did not parse (a nil pub), fails T7 with
 // nothing staged and nothing relayed to the root pass.
 func TestHeldReleaseReadyRefusesAnUnauthorizedBuild(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
 		promote bool

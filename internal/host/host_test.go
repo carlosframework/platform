@@ -1816,6 +1816,7 @@ func TestFloorGateHelperProcess(t *testing.T) {
 // verdict names the floor on disk, byte for byte, as carlos.prev's floor
 // gate reads them (the stubs hand the gate verb to the real Go code).
 func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("the floor gate refuses off Linux")
 	}

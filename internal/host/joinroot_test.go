@@ -59,6 +59,7 @@ func newRootJoinWorld(t *testing.T, invite bool) *rootJoinWorld {
 }
 
 func TestRootJoinArmsWithTheInvitationsEnrollment(t *testing.T) {
+	t.Parallel()
 	w := newRootJoinWorld(t, true)
 	got, err := w.j.run(context.Background())
 	if err != nil || got != joinArmed || len(w.armed) != 3 {
@@ -90,6 +91,7 @@ func TestRootJoinArmsWithTheInvitationsEnrollment(t *testing.T) {
 }
 
 func TestRootJoinDoesNothingUntilInvitedOrOnceArmed(t *testing.T) {
+	t.Parallel()
 	w := newRootJoinWorld(t, false)
 	if got, err := w.j.run(context.Background()); err != nil || got != joinNotInvited || w.armed != nil {
 		t.Fatalf("not invited: %s %v %v", got, err, w.armed)
@@ -103,6 +105,7 @@ func TestRootJoinDoesNothingUntilInvitedOrOnceArmed(t *testing.T) {
 }
 
 func TestRootJoinRefusesAnInvitationThatIsNotThisBoxs(t *testing.T) {
+	t.Parallel()
 	for name, spoil := range map[string]func(*rootJoinWorld){
 		"another instance": func(w *rootJoinWorld) { w.j.instance = func() string { return "i-other" } },
 		"another record": func(w *rootJoinWorld) {

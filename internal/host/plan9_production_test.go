@@ -135,6 +135,7 @@ func TestPlan9ParticipationCleanupDoesNotWaitForItsOpeningSlot(t *testing.T) {
 }
 
 func TestPlan9ParticipationFailedOpenCanDischargeAfterPositiveCleanup(t *testing.T) {
+	t.Parallel()
 	f := newRecoveryFixture(t)
 	o := f.read()
 	if err := os.Mkdir(filepath.Join(f.guard.DataDir, ".hostexec"), 0700); err != nil {
@@ -214,6 +215,7 @@ func TestPlan9RootAndAdoptLeaveStaleParticipationForAgent(t *testing.T) {
 }
 
 func TestPlan9ParticipationDoesNotSkipPreviousAgentState(t *testing.T) {
+	t.Parallel()
 	for _, serving := range []bool{true, false} {
 		f := newRecoveryFixture(t)
 		o := f.read()
@@ -256,6 +258,7 @@ func (s *plan9DeadlineStore) Get(ctx context.Context, key string) ([]byte, strin
 	return s.Store.Get(ctx, key)
 }
 func TestPlan9ParticipationBoundsEachClaimReadIndependently(t *testing.T) {
+	t.Parallel()
 	f := newRecoveryFixture(t)
 	actor := hostbox.Actor{Box: "box-1", Enrollment: "enrollment-1", Revision: 1, Region: "ie"}
 	store := &plan9DeadlineStore{Store: f.claims}

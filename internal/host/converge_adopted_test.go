@@ -69,6 +69,7 @@ func TestConvergeAdoptedReadsNoRouteWhenNothingDrifted(t *testing.T) {
 // stamped adoption must not wait behind it. Here the loop keeps calling the
 // leg on its own cadence, and stops when told.
 func TestConvergeLoopRunsTheLegOnItsOwnCadence(t *testing.T) {
+	t.Parallel()
 	calls := make(chan struct{}, 100)
 	stop := make(chan struct{})
 	done := make(chan struct{})

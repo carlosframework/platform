@@ -50,6 +50,7 @@ func installLive(t *testing.T, b *buildStates, ver string) {
 // the new column then decides: a major hold holds on B; an adoption (the head
 // is in major 1) is not held. No consumed file at all holds and asks too.
 func TestAMajorHoldIsNotBypassedBeforeRootDecidesForTheSettings(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	installLive(t, b, "A")
 	setCopy(t, reg, release.BuildStateCopy{Known: true, Replica: true, State: &release.BuildState{LastExecuted: "B"}})
@@ -88,6 +89,7 @@ func TestAMajorHoldIsNotBypassedBeforeRootDecidesForTheSettings(t *testing.T) {
 // writes it now, and with the file left untagged, as a settings-4 build
 // wrote it (ruling R28: an untagged file is read as before task 8).
 func TestAFailedInstalledBuildWithNoBuildStateIsHeldFailed(t *testing.T) {
+	t.Parallel()
 	for _, untagged := range []bool{false, true} {
 		b, _, reg := testBuildStates(t)
 		installLive(t, b, "T")

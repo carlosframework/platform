@@ -18,6 +18,7 @@ import (
 )
 
 func TestPlan14ExecutionBrokerTransport(t *testing.T) {
+	t.Parallel()
 	f, root, iq := plan14InstallRegistration(t, hostclaim.KindLanding, provision.LandChecking)
 	q := execlease.ExecutionRequest{Schema: 1, ID: "request-1", Operation: "executionBegin", Host: iq.Target.Host, Incarnation: iq.Target.Incarnation, Stamp: iq.Target.Stamp, Session: iq.Target.Session, Op: iq.Target.Op}
 	peer := StopPeer{UID: 1001, PID: 42, ProcessStart: "start", BootID: "boot", ControllerID: "controller"}
@@ -98,6 +99,7 @@ func TestPlan14ExecutionBrokerTransport(t *testing.T) {
 }
 
 func TestPlan14ExecutionServingTransport(t *testing.T) {
+	t.Parallel()
 	f, root, iq := plan14InstallRegistration(t, hostclaim.KindServing, "")
 	if _, err := root.commitRootInventory(t.Context(), iq); err != nil {
 		t.Fatal(err)

@@ -49,6 +49,7 @@ func pagedOnce(t *testing.T, pages pagesSeen, box, role, reason string) {
 // hook is nil in the other tests and in production until armMovesPass sets
 // it to PageOperator.
 func TestStuckMarksPageAnOperator(t *testing.T) {
+	t.Parallel()
 	t.Run("the target's return", func(t *testing.T) {
 		h := newRollbackHarness(t)
 		db := provision.DefaultDBPath(h.tdir, p1Host)

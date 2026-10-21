@@ -56,6 +56,7 @@ func retirementsByOp(t *testing.T, dataDir, incarnation, host, op string) (found
 // incarnation lacks a receipt, so F3 finds every local retirement of the
 // move by op with one rule.
 func TestMoveLocalRetirementsAreFindableByOp(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	dd := h.cfg.DataDir
 	for _, d := range []string{"hostguard", ".parked"} {

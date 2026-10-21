@@ -81,6 +81,7 @@ func TestLogshipFlushKeepsRecordsWhenTheBucketRefuses(t *testing.T) {
 // the key-embedded sizes fit the byte cap; the box only touches its own
 // subtree.
 func TestLogshipPrune(t *testing.T) {
+	t.Parallel()
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)

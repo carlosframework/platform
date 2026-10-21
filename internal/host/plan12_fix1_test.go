@@ -19,6 +19,7 @@ import (
 )
 
 func TestPlan12InventoryReplayChecksAllTimers(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"foreign-owner", "stale-incarnation", "route-changed", "ok"} {
 		t.Run(mode, func(t *testing.T) {
 			f, prior, h := plan12Handover(t, hostclaim.KindRestoring, "stop")
@@ -168,6 +169,7 @@ func TestPlan12RetirementRefusalAlertOncePerLocation(t *testing.T) {
 }
 
 func TestPlan12PendingRecoveryRejectsChangedIdentity(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"same", "session", "op", "writer", "incarnation", "stamp", "generation", "kind", "phase", "exec"} {
 		t.Run(field, func(t *testing.T) {
 			f, o, h := plan12Handover(t, hostclaim.KindRestoring, "stop")

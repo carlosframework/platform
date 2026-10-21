@@ -69,6 +69,7 @@ func TestSnapshotPassWritesCurrentSidecarAndGeneration(t *testing.T) {
 }
 
 func TestSnapshotPassSkipsWhenFingerprintUnchanged(t *testing.T) {
+	t.Parallel()
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	reg := snapTestRegistry(t)
@@ -175,6 +176,7 @@ func TestSnapshotSidecarCarriesSnapshotFingerprint(t *testing.T) {
 // different key entirely, unlike the pre-multi-region shared key this
 // guard was written against).
 func TestReadSnapshotMetaReportsPriorWriter(t *testing.T) {
+	t.Parallel()
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	reg := snapTestRegistry(t)
@@ -217,6 +219,7 @@ func TestReadSnapshotMetaReportsPriorWriter(t *testing.T) {
 }
 
 func TestSnapshotPassPrunesGenerationsBeyondKeep(t *testing.T) {
+	t.Parallel()
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	reg := snapTestRegistry(t)
@@ -258,6 +261,7 @@ func TestSnapshotKeysArePerBox(t *testing.T) {
 }
 
 func TestTwoBoxesSnapshotWithoutColliding(t *testing.T) {
+	t.Parallel()
 	s := release.NewDirStore(t.TempDir())
 	regA, regB := snapTestRegistry(t), snapTestRegistry(t)
 	var fpA, fpB string

@@ -12,6 +12,7 @@ import (
 )
 
 func TestPlan13ProductionRemoteHomeView(t *testing.T) {
+	t.Parallel()
 	f := newVwFixture(t)
 	f.rec.Region = ""
 	f.rec.Move = &provision.MoveState{ID: vwMove, Incarnation: f.inc, From: "", To: "uk", State: provision.MoveLanding}

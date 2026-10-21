@@ -144,6 +144,10 @@ func TestStartupLargeBoxEndToEnd(t *testing.T) {
 	if path := os.Getenv(largeBoxAgentEnv); path != "" {
 		os.Exit(runLargeBoxAgent(path))
 	}
+	// The parent stays serial on purpose. awaitListening holds each child
+	// agent to a 3 s startup budget, so running beside the package's
+	// parallel tests would put their load into that measurement. The
+	// scenarios still run beside each other.
 	t.Run("cold instance control", func(t *testing.T) {
 		t.Parallel()
 		testLargeBoxColdControl(t)
@@ -373,6 +377,7 @@ func testLargeBoxShutdownMidStartup(t *testing.T) {
 // one goroutine it runs on is found structurally and its order checked
 // inside it.
 func TestRunAgentStartupWiring(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	decls := map[string]*ast.FuncDecl{} // runAgent, startActivator, recoverLayoutAtStart, activatorStart.Run
 	files, err := filepath.Glob("*.go")

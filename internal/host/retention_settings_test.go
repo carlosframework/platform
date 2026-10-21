@@ -431,6 +431,7 @@ func retentionFixture(t *testing.T) (context.Context, *release.DirStore, *regist
 // obligation 9), the record's pin, and the reported last_executed and
 // resolved T are all kept; only what nothing names is pruned.
 func TestRetentionPassProtectsPinsGoodVersionAndReportedBuilds(t *testing.T) {
+	t.Parallel()
 	ctx, s, reg, present := retentionFixture(t)
 	_, pub := retentionKeys(t)
 	reports := release.NewDirStore(t.TempDir())
@@ -454,6 +455,7 @@ func TestRetentionPassProtectsPinsGoodVersionAndReportedBuilds(t *testing.T) {
 // With no report naming the provisioned instance, or no readable reports at
 // all, the pass prunes nothing for the app.
 func TestRetentionPassPrunesNothingWithoutTheReports(t *testing.T) {
+	t.Parallel()
 	t.Run("no report names the host", func(t *testing.T) {
 		ctx, s, reg, present := retentionFixture(t)
 		_, pub := retentionKeys(t)
@@ -496,6 +498,7 @@ func kassPins(builds ...string) func() (map[string]status.BuildStatePins, error)
 // collector as a fresh report: what it names is protected, and a collector
 // that fails, or that omits a provisioned host, prunes nothing.
 func TestSoleModeReadsThisBoxsOwnReport(t *testing.T) {
+	t.Parallel()
 	t.Run("protects what this box names", func(t *testing.T) {
 		ctx, s, reg, present := retentionFixture(t)
 		_, pub := retentionKeys(t)

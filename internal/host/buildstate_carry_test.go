@@ -131,6 +131,7 @@ func TestThePhase1CutCarriesTheRequestBeforeItsSeal(t *testing.T) {
 // A dirty return carries the target's request record into the state beside
 // the target's lease before its lane copies it back.
 func TestTheReturnLaneCarriesTheRequest(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)

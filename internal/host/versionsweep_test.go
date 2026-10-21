@@ -211,6 +211,7 @@ func TestVersionSweepGrace(t *testing.T) {
 // The pass lock is what makes the sweep safe against a concurrent
 // carlos-stage.service, so it has to actually exclude.
 func TestLockAdoptPassExcludes(t *testing.T) {
+	t.Parallel()
 	dd := t.TempDir()
 	unlock, err := lockAdoptPass(dd)
 	if err != nil {

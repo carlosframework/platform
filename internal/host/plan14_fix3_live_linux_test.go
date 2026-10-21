@@ -375,6 +375,7 @@ func TestR2NamedRestartWithListFailure(t *testing.T) {
 }
 
 func TestR2OrdinaryRestartMatchesMain(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"show error", "exec mismatch", "activating", "inactive", "missing row", "registry error", "try-restart error"} {
 		t.Run(scenario, func(t *testing.T) {
 			e, rt, base, c, _ := plan14AdoptionFixture(t)

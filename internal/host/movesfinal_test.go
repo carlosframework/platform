@@ -366,6 +366,7 @@ func (h *finalHarness) finalized(t *testing.T) string {
 // Review Focus 5: the source finalizes only a committed record whose row
 // this move still holds (or whose journal says the row is deleted).
 func TestSourceParkWaitsForCommit(t *testing.T) {
+	t.Parallel()
 	t.Run("a landing record", func(t *testing.T) {
 		h := newFinalHarness(t)
 		h.advanceToProbed(t)
@@ -422,6 +423,7 @@ func TestSourceParkWaitsForCommit(t *testing.T) {
 // the row and its timers rows are gone; source_parked_at is set; the op
 // journal is parked last; a further pass changes nothing.
 func TestSourceParkRetiresInstallationAndRow(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	h.commit(t)
 	if c := h.claim(t); len(c.Obligations) != 2 {
@@ -446,6 +448,7 @@ func TestSourceParkRetiresInstallationAndRow(t *testing.T) {
 // Past the horizon the engine acknowledges the source's location park in
 // the same run, and the finalization goes on.
 func TestSourceParkPastTheHorizonAcknowledges(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	h.commit(t)
 	h.clock.Advance(park.SignatureAge + cutRequestLimit + time.Minute)
@@ -461,6 +464,7 @@ func TestSourceParkPastTheHorizonAcknowledges(t *testing.T) {
 // The remote half comes first: while the archive is incomplete (a delete
 // the store accepts but does not land) nothing local moves.
 func TestSourceParkWaitsForTheRemoteHalf(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	h.commit(t)
 	stuck := true
@@ -486,6 +490,7 @@ func TestSourceParkWaitsForTheRemoteHalf(t *testing.T) {
 // record back here, and the replay treats the pending delete as done and
 // stamps source_parked_at.
 func TestSourceParkSurvivesACrashAfterTheRowDelete(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"after-row-pending", "after-row-delete"} {
 		t.Run(point, func(t *testing.T) {
 			h := newFinalHarness(t)
@@ -519,6 +524,7 @@ func TestSourceParkSurvivesACrashAfterTheRowDelete(t *testing.T) {
 // converges on the same end state, with each artifact renamed once, the row
 // deleted once and one retirement.
 func TestSourceParkReplayIsIdempotent(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	h.commit(t)
 	h.crashAll = map[string]bool{}
@@ -553,6 +559,7 @@ func TestSourceParkReplayIsIdempotent(t *testing.T) {
 // through park.Local under the guard, which completes the park-local; what
 // the inventory does not list is parked by the moves-owned rename.
 func TestSourceParkRetiresARegisteredInstallation(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	dd := h.cfg.DataDir
 	for _, d := range []string{"hostguard", ".parked"} {
@@ -640,6 +647,7 @@ func (h *finalHarness) parkedJournal(t *testing.T) moves.Journal {
 // appears where the plan found nothing are both left where they are,
 // untouched; everything recorded is parked.
 func TestSourceParkLeavesWhatItDidNotRecord(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	h.commit(t)
 	dd := h.cfg.DataDir
@@ -679,6 +687,7 @@ func TestSourceParkLeavesWhatItDidNotRecord(t *testing.T) {
 // before the flip, is inside it; a park scoped from the stop evidence is
 // refused before the engine runs.
 func TestSourceLocationParkScopeCoversTheFinalCheckpoint(t *testing.T) {
+	t.Parallel()
 	checked := time.Date(2026, 10, 7, 9, 1, 0, 0, time.UTC)
 	flipped := checked.Add(40 * time.Second)
 	signed := checked.Add(30 * time.Second) // the final checkpoint, after CheckedAt
@@ -932,6 +941,7 @@ func sourceTestAuthorizeFor(box, region string) func(context.Context, hostclaim.
 // no record routes here any more), then a fresh source pass: the local
 // sweep parks the journal, because the close proves the stamp landed.
 func TestSourceParkJournalSurvivesTheClose(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	h.commit(t)
 	h.finalAt = "after-source-parked-record"
@@ -969,6 +979,7 @@ func TestSourceParkJournalSurvivesTheClose(t *testing.T) {
 // this op's journal stopped right after it journalled the stamp pending,
 // before the stamp's CAS.
 func TestSourceParkSweepLeavesUnstampedJournals(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	h.commit(t)
 	// Another op's journal that would park cleanly if the sweep took it: a

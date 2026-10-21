@@ -15,6 +15,7 @@ import (
 )
 
 func TestPlan14GenerationInventoryProcessCrash(t *testing.T) {
+	t.Parallel()
 	if dir := os.Getenv("PLAN14_E24_INVENTORY_CHILD"); dir != "" {
 		disk := &rollbackDisk{dir: dir}
 		ledger := &release.RootGenerations{Store: disk}

@@ -315,6 +315,7 @@ func TestAnOlderRefreshFinishingLastDoesNotLowerTheFloor(t *testing.T) {
 // Root's apply and the agent's refresh write the floor under one lock file
 // in .moves, so neither sees the other's half-written pair.
 func TestFloorWritersTakeTheFloorLock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dd, s := t.TempDir(), release.NewDirStore(t.TempDir())
 	armLocalFloor(t, dd, "v0.30.0")

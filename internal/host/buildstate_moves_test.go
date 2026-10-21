@@ -42,6 +42,7 @@ func legacyStaged(h string) string { return activator.MovesPrefix(h) }
 // a replica, so a held instance is held on its last_executed, not given the
 // head as a new instance.
 func TestAStagedMoveIsReadAsTheInstancesState(t *testing.T) {
+	t.Parallel()
 	b, s, _ := testBuildStates(t)
 	b.staged = legacyStaged
 	ctx := context.Background()
@@ -240,6 +241,7 @@ func TestTheCutsFinalRoundCopiesTheBuildState(t *testing.T) {
 // probe: the probe's and the first wake's record merge onto the moved
 // state, and a held instance never reads as new there.
 func TestTheLandingPlacesTheBuildStateBeforeTheProbe(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)
@@ -277,6 +279,7 @@ func TestTheLandingPlacesTheBuildStateBeforeTheProbe(t *testing.T) {
 // signed may land a newer version in the lane until the seal's bound, and
 // that version is never placed (ruling R-SEAL-STATE).
 func TestTheLandingPlacesTheSealedVersionNotALaterOne(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.f.keepHistory = true
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
@@ -302,6 +305,7 @@ func TestTheLandingPlacesTheSealedVersionNotALaterOne(t *testing.T) {
 // A landing whose source had no build state seals none and places none,
 // even if a lane object appears after the seal.
 func TestALandingWithNoBuildStatePlacesNone(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	if st := h.seal(t).State; len(st) != 0 {
@@ -322,6 +326,7 @@ func TestALandingWithNoBuildStatePlacesNone(t *testing.T) {
 // would read as this instance's. The removal runs under the location's
 // lease, like the placement.
 func TestALandingWithNoBuildStateRemovesALeftoverOne(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	key := cutRoot + "/build-state.json"
 	storeState(h.phase1Harness, "data-uk", key, "v2") // an earlier stay's
@@ -344,6 +349,7 @@ func TestALandingWithNoBuildStateRemovesALeftoverOne(t *testing.T) {
 // marker's twin, never an object of no generation that would hold the
 // park-replica open for ever.
 func TestTheSourceLocationParkAcknowledgesWithABuildState(t *testing.T) {
+	t.Parallel()
 	lh := newLandingHarness(t)
 	storeState(lh.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h := newFinalHarnessFrom(t, lh)
@@ -382,6 +388,7 @@ func returnSealState(t *testing.T, h *rollbackHarness, rbID string) (moves.Seale
 // the target's install has run, the state beside its lease is the one that
 // goes back: here the probe recorded v8 over the moved v6.
 func TestTheReturnLaneCarriesTheBuildState(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)
@@ -406,6 +413,7 @@ func TestTheReturnLaneCarriesTheBuildState(t *testing.T) {
 // location holds no state of this move, so the forward lane's sealed state
 // goes back as given (by its exact version, not the lane's latest).
 func TestAReturnBeforeTheInstallCarriesTheSealedState(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.f.keepHistory = true
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
@@ -433,6 +441,7 @@ func TestAReturnBeforeTheInstallCarriesTheSealedState(t *testing.T) {
 // The dirty return's install places the returned build state beside the
 // source's location lease, as the landing does.
 func TestTheReturnInstallPlacesTheBuildState(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, true)
 	h.f.keepHistory = true
 	key := moves.BuildStateKey(p1Host, p1RB)

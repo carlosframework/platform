@@ -82,6 +82,7 @@ func (f restartConsumptionFixture) run(t *testing.T) error {
 }
 
 func TestPlan14RootRestartProductionConsumption(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"none", "delete-marks", "rename-parent", "forge-marks", "delete-row", "forge-selector", "forge-unit"} {
 		t.Run(attack, func(t *testing.T) {
 			f := newRestartConsumptionFixture(t)
@@ -139,6 +140,7 @@ func TestPlan14RootRestartProductionConsumption(t *testing.T) {
 }
 
 func TestPlan14RootRestartProductionHeldRollover(t *testing.T) {
+	t.Parallel()
 	f := newRestartConsumptionFixture(t)
 	if err := f.run(t); err != nil {
 		t.Fatal(err)
@@ -184,6 +186,7 @@ func TestPlan14RootRestartProductionBindingChange(t *testing.T) {
 }
 
 func TestPlan14RootRestartProductionAdmissionAfterIntent(t *testing.T) {
+	t.Parallel()
 	f := newRestartConsumptionFixture(t)
 	if err := f.run(t); err != nil {
 		t.Fatal(err)
@@ -213,6 +216,7 @@ func TestPlan14RootRestartProductionAdmissionAfterIntent(t *testing.T) {
 }
 
 func TestPlan14RootRestartProductionUnknown(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"census-error", "census-incomplete", "root-corrupt", "record-missing", "retired-pending", "flag-off", "foreign-census", "inactive"} {
 		t.Run(attack, func(t *testing.T) {
 			f := newRestartConsumptionFixture(t)
@@ -330,6 +334,7 @@ func (s *restartRequestSyncFault) Write(name string, raw []byte) error {
 }
 
 func TestPlan14RootRestartProductionSyncFailure(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"baseline", "pending", "intent", "completed", "consumed"} {
 		t.Run(stage, func(t *testing.T) {
 			f := newRestartConsumptionFixture(t)
@@ -373,6 +378,7 @@ func TestPlan14RootRestartProductionSyncFailure(t *testing.T) {
 }
 
 func TestPlan14RootRestartProductionCanonicalSelection(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"hibernate", "exec", "sidecar"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newRestartConsumptionFixture(t)
@@ -465,6 +471,7 @@ func (u restartRequestErrorUnits) TryRestart(unit string) error {
 }
 
 func TestPlan14RootRestartProductionDispatchError(t *testing.T) {
+	t.Parallel()
 	for _, after := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no-effect", true: "effect-then-error"}[after], func(t *testing.T) {
 			f := newRestartConsumptionFixture(t)
@@ -497,6 +504,7 @@ func TestPlan14RootRestartProductionDispatchError(t *testing.T) {
 }
 
 func TestPlan14RootRestartProductionDefiniteFailure(t *testing.T) {
+	t.Parallel()
 	f := newRestartConsumptionFixture(t)
 	if err := f.run(t); err != nil {
 		t.Fatal(err)
@@ -529,6 +537,7 @@ func (u restartRequestShowError) Show(unit string) (unitProps, error) {
 }
 
 func TestPlan14RootRestartProductionObservationError(t *testing.T) {
+	t.Parallel()
 	f := newRestartConsumptionFixture(t)
 	if err := f.run(t); err != nil {
 		t.Fatal(err)

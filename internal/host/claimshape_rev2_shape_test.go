@@ -115,6 +115,7 @@ func TestRev2ShapeServingSelectReportsLaunchRoles(t *testing.T) {
 // The production launch source refuses a route that would spawn a seed or a
 // co-spawned sidecar before the admin token is minted.
 func TestRev2ShapeLaunchSourceRefusesSeedAndSidecarBeforeTokenMint(t *testing.T) {
+	t.Parallel()
 	for name, setup := range map[string]func(*adminTokenFixture){
 		"seed": func(f *adminTokenFixture) { f.rt.Seed = `["init"]` },
 		"sidecar": func(f *adminTokenFixture) {

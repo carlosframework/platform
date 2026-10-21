@@ -40,6 +40,7 @@ func rootHoldsFence(t *testing.T, optDir, host string) func() {
 // cut, its row held moving, asks for the carry: it waits for root, then
 // carries the record root published.
 func TestTheCarryWaitsForRootsPublicationAndCarriesIt(t *testing.T) {
+	t.Parallel()
 	b, s, reg := testBuildStates(t)
 	ctx := context.Background()
 	if err := put(t, b, ctx, astraHost, release.BuildState{LastExecuted: "A", Resolved: &release.ResolvedRequest{ID: 1, Target: "T"}}); err != nil {

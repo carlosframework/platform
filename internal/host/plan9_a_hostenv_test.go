@@ -86,6 +86,7 @@ func TestPlan9ABootstrapKeepsEnabledControlUnitOnHostEnvError(t *testing.T) {
 // Flag-off stays main's: an installed unit without the claim environment
 // is rendered from the template exactly as before, whatever host.env holds.
 func TestPlan9AFlagOffControlUnitUnchangedOnHostEnvError(t *testing.T) {
+	t.Parallel()
 	legacy, err := unitsFS.ReadFile("units/" + claimControlUnit)
 	if err != nil {
 		t.Fatal(err)

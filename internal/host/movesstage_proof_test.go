@@ -90,6 +90,7 @@ func shipPinnedV7(t *testing.T, s release.Store) {
 // a proof it goes live; with a policy that lists another app T7 is
 // unchanged.
 func TestHeldReleaseReadyAppliesTheProofGate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("covered and unproven is refused", func(t *testing.T) {
@@ -258,6 +259,7 @@ func (failingClaimStore) Get(context.Context, string) ([]byte, string, error) {
 // policy that no longer accepts them, fail T7 with the not-proven sentence
 // and nothing is restaged or republished.
 func TestT7RechecksAnExistingLink(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newPhase1Harness(t)
 	rec := h.start(t, "manual")

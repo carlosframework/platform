@@ -22,6 +22,7 @@ import (
 )
 
 func TestPlan14RootInventoryEstablishment(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"none", "record etag", "claim etag", "account", "revision", "foreign root"} {
 		t.Run(attack, func(t *testing.T) {
 			f := newRecoveryFixture(t)
@@ -92,10 +93,12 @@ func TestPlan14RootInventoryEstablishment(t *testing.T) {
 }
 
 func TestPlan14InventoryRegistrationCompletesWithoutAgentLock(t *testing.T) {
+	t.Parallel()
 	testInventoryRegistration(t, false)
 }
 func TestPlan14RootInventoryPersistentProducer(t *testing.T) { testInventoryRegistration(t, true) }
 func TestPlan14RootInventoryRejectsOldBootMaterialization(t *testing.T) {
+	t.Parallel()
 	testInventoryRegistration(t, true, true)
 }
 

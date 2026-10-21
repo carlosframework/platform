@@ -42,6 +42,7 @@ func closedButHeld(t *testing.T, rec provision.Record, c *hostclaim.Claim, outco
 }
 
 func TestBoxClosesAreRecordFirst(t *testing.T) {
+	t.Parallel()
 	t.Run("committed close (movesparks.go)", func(t *testing.T) {
 		h := newCloseHarness(t)
 		h.land(t)

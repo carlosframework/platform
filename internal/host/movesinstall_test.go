@@ -427,6 +427,7 @@ func (h *returnHarness) installedReturn(t *testing.T, pinned *provision.MoveInpu
 // list (the WAL, the litestream shadow), and only then is the return's
 // installation extracted and registered at S.
 func TestDirtyReturnInstallsUnderTheSourceStamp(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, true)
 	pinned := h.read(t, p1Host).Move.Inputs
 	if refused, err := h.install(t); err != nil || refused != "" {
@@ -477,6 +478,7 @@ func TestDirtyReturnInstallsUnderTheSourceStamp(t *testing.T) {
 // An unregistered source (Paul's H5(b)): no park-local is owed, and the
 // moves-owned rename parks every pre-move artifact before extraction.
 func TestDirtyReturnParksAnUnregisteredSource(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, false)
 	pinned := h.read(t, p1Host).Move.Inputs
 	if refused, err := h.install(t); err != nil || refused != "" {
@@ -500,6 +502,7 @@ func TestDirtyReturnParksAnUnregisteredSource(t *testing.T) {
 // A crash at each journalled step of the pre-move park and of the install
 // is finished by the next call, from the journal, with nothing parked twice.
 func TestDirtyReturnReplaysFromTheJournal(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"after-retired", "after-" + installStepPreMove + "-plan", "after-" + installStepPreMove, "after-staged", "after-files-rename", "after-record-local", "after-db-rename", "after-record-restored"} {
 		t.Run(point, func(t *testing.T) {
 			h := newReturnHarness(t, false)
@@ -527,6 +530,7 @@ func TestDirtyReturnReplaysFromTheJournal(t *testing.T) {
 // with nothing moved; a marker that names another generation is never
 // replaced.
 func TestDirtyReturnNeverInstallsOverWhatItDidNotPark(t *testing.T) {
+	t.Parallel()
 	t.Run("files", func(t *testing.T) {
 		h := newReturnHarness(t, false)
 		sentinel := filepath.Join(h.sdir, p1Host, "sentinel.txt")
@@ -585,6 +589,7 @@ func TestDirtyReturnNeverInstallsOverWhatItDidNotPark(t *testing.T) {
 // A return build that does not verify stops the install at configured,
 // stuck, with nothing installed.
 func TestDirtyReturnCorruptBuildIsStuck(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, true)
 	h.landFault = func(point string) error {
 		if point == "before-db-verify" {
@@ -619,6 +624,7 @@ func TestDirtyReturnCorruptBuildIsStuck(t *testing.T) {
 // claim with another executor, or at another kind or phase, is refused
 // before anything is written, and a clean rollback has nothing to install.
 func TestDirtyReturnRequiresItsClaimAndRecord(t *testing.T) {
+	t.Parallel()
 	for name, edit := range map[string]func(*hostclaim.Claim){
 		"another executor":  func(c *hostclaim.Claim) { c.Op.Exec = "uk-box" },
 		"another phase":     func(c *hostclaim.Claim) { c.Op.Phase = hostclaim.PhaseProbing },
@@ -701,6 +707,7 @@ func TestStandInViewTakesTheRole(t *testing.T) {
 // (another executor, or the record no longer this return at local) leaves
 // every live path where it is and journals no plan.
 func TestDirtyReturnRetirementIsGuarded(t *testing.T) {
+	t.Parallel()
 	g := provision.MoveGuard{ID: p1ID}
 	for name, change := range map[string]func(t *testing.T, h *returnHarness){
 		"the claim's executor": func(t *testing.T, h *returnHarness) {
@@ -753,6 +760,7 @@ func TestDirtyReturnRetirementIsGuarded(t *testing.T) {
 // installation is registered; the moves-owned rename then finds nothing of
 // it to move.
 func TestDirtyReturnRetiresRetiredStampLeftovers(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, true)
 	wal, shadow := p1Host+".db-wal", ".activator-"+p1Host+".db-litestream"
 	rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
@@ -790,6 +798,7 @@ func TestDirtyReturnRetiresRetiredStampLeftovers(t *testing.T) {
 // anything moves, with a recorded reason; once the operator has dealt with
 // it, move --retry (MoveRetry) goes back to local and the install proceeds.
 func TestDirtyReturnUnknownStampIsStuckUntilRetried(t *testing.T) {
+	t.Parallel()
 	for name, stamp := range map[string]uint64{"unknown": 9, "the live session": 0} {
 		t.Run(name, func(t *testing.T) {
 			h := newReturnHarness(t, true)

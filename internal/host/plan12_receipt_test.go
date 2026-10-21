@@ -15,6 +15,7 @@ import (
 )
 
 func TestPlan12RecoveryRootReceiptAlternative(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{"", "session", "stamp", "enrollment", "signature", "operation", "region", "digest"} {
 		t.Run(bad, func(t *testing.T) {
 			f, o, h := plan12Handover(t, hostclaim.KindRestoring, "stop")

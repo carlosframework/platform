@@ -17,6 +17,7 @@ import (
 )
 
 func TestPlan9CleanupEnrollmentDoesNotGrantExecution(t *testing.T) {
+	t.Parallel()
 	root := ed25519.NewKeyFromSeed(make([]byte, 32))
 	evidence := ed25519.NewKeyFromSeed([]byte(strings.Repeat("e", 32)))
 	actor := hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Revision: 1, Region: "ie"}

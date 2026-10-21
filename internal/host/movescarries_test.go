@@ -55,6 +55,7 @@ func (h *rollbackHarness) cleanAfterRollback(t *testing.T) {
 // landing stopped at local rolls back, is neither retired with F nor taken
 // by the moves-owned rename.
 func TestForeignDatabaseSurvivesRollbackRetirement(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	h.landAt = "after-inventory"
@@ -96,6 +97,7 @@ func TestForeignDatabaseSurvivesRollbackRetirement(t *testing.T) {
 // under F, and a crash between that install and the record's stamp still
 // leaves them the op's by content: the cleaning parks the build.
 func TestInstalledDatabaseIsRegisteredAfterTheInstall(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	h.landAt = "after-db-rename"
@@ -137,6 +139,7 @@ func TestInstalledDatabaseIsRegisteredAfterTheInstall(t *testing.T) {
 // cleaning parks the file; a file whose content is not the render's is
 // left.
 func TestFailedRenderAckIsParkedByCleaning(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		replace []byte // written over the rendered file before the cleaning
@@ -200,6 +203,7 @@ func TestFailedRenderAckIsParkedByCleaning(t *testing.T) {
 // operator is paged once through moveCfg.Page, and once the cause is
 // removed a retry runs the release again.
 func TestReleaseTimeArchiveRefusalGoesStuck(t *testing.T) {
+	t.Parallel()
 	h := newRollbackHarness(t)
 	h.rollBack(t)
 	link := filepath.Join(h.tdir, p1Host, "link")
@@ -245,6 +249,7 @@ func journalledPreRender(t *testing.T, j *moves.Journal) preRender {
 // cleaning parks it by that intended hash; other content at the path is
 // left.
 func TestRenderCrashBeforeItsRecordIsParkedByCleaning(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		replace []byte
@@ -307,6 +312,7 @@ func TestRenderCrashBeforeItsRecordIsParkedByCleaning(t *testing.T) {
 // across the op's attempts, so A's stays recorded and the target's cleaning
 // still parks the file.
 func TestRenderReplayKeepsEveryIntendedHash(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	path := filepath.Join(h.tdir, p1Host+".config.env")
@@ -379,6 +385,7 @@ func renderAttempt(path string, body []byte, write, done bool, held appconfig.He
 // journals it, and dies before writing. The file on disk is B, which the set
 // still names, so the cleaning parks it.
 func TestRenderCrashAfterThePrunedJournal(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	path := filepath.Join(h.tdir, p1Host+".config.env")
@@ -415,6 +422,7 @@ func TestRenderCrashAfterThePrunedJournal(t *testing.T) {
 // succeeds and the return completes with that content kept as the source's
 // config, still named.
 func TestReturnRenderRetriesStayBounded(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, false)
 	path := filepath.Join(h.sdir, p1Host+".config.env")
 	for i := 0; i < 40; i++ {
@@ -457,6 +465,7 @@ func TestReturnRenderRetriesStayBounded(t *testing.T) {
 // <host>.config.env as it was before the render: absent, or an earlier file
 // that is not the render's, kept.
 func TestRenderTempIsRemovedByCleaning(t *testing.T) {
+	t.Parallel()
 	for _, earlier := range [][]byte{nil, []byte("EARLIER=1\n")} {
 		t.Run(fmt.Sprintf("earlier %v", earlier != nil), func(t *testing.T) {
 			h := &rollbackHarness{landingHarness: newLandingHarness(t)}

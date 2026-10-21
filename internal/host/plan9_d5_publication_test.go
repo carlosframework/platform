@@ -240,6 +240,7 @@ func (m plan9D5HeldMarkers) PutMarker(ctx context.Context, bucket, key string, b
 // Root's drain cancels the publisher, waits for its request to return, and
 // the store's check refuses the write.
 func TestPlan9D5PublisherCancelledByRootFenceWritesNoStaleMarker(t *testing.T) {
+	t.Parallel()
 	f, admitted, in := plan9D5Fresh(t)
 	ctx := t.Context()
 	f.bucket.Put("data", plan9D5RootKey("g1"), plan9D5RootBody(t))
@@ -332,6 +333,7 @@ func plan9D5ZeroPosition(t *testing.T) (*plan9D5Serving, hostclaim.Observed, Cla
 // ready. No marker names a generation without a root; the publisher waits
 // in the background and publishes after the first durable root.
 func TestPlan9D5ZeroPositionBootstrapPublishesAfterTheFirstRoot(t *testing.T) {
+	t.Parallel()
 	f, admitted, in := plan9D5ZeroPosition(t)
 	ctx := t.Context()
 	root := plan9D5RootBody(t)

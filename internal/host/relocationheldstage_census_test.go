@@ -14,6 +14,7 @@ import (
 // box: the relay's two directories are census-opaque, and moves'
 // held-stage lock directory a shared tree (fix round 1, I1).
 func TestCensusInitializesWithAHeldStageRequest(t *testing.T) {
+	t.Parallel()
 	censusWithSharedFiles(t, "moves/held-stage", map[string]string{
 		"moves/held-stage/other.example.json": `{"account":"acct","app":"app","host":"other.example","version":"v1","op":"op-1","box":"box"}`,
 	})

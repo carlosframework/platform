@@ -182,6 +182,7 @@ func TestClaimProductionAdminTokenUnderInstalledRecord(t *testing.T) {
 
 // Missing or stale authority refuses the wake before any file is written.
 func TestClaimProductionAdminTokenRefusesWithoutAuthority(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup func(*adminTokenFixture)

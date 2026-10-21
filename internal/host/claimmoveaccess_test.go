@@ -25,6 +25,7 @@ import (
 )
 
 func TestPlan10G2ReadAccess(t *testing.T) {
+	t.Parallel()
 	f := newAdminTokenFixture(t, "box-1")
 	ctx := t.Context()
 	o, err := hostclaim.Read(ctx, f.claims, adminTokenHost)

@@ -84,6 +84,7 @@ type rollbackProcessFixture struct {
 }
 
 func TestPlan14RollbackProcessCrash(t *testing.T) {
+	t.Parallel()
 	if boundary := os.Getenv("PLAN14_CRASH_BOUNDARY"); boundary != "" {
 		dir := os.Getenv("PLAN14_CRASH_DIR")
 		e, rt, u, c, pub := plan14AdoptionFixture(t)

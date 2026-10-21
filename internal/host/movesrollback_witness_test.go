@@ -42,6 +42,7 @@ func sourceGenerationObjects(h *recoverHarness) map[string]fakeMoveObject {
 // cut left it in the ie bucket fake, so the source restores from it. Only
 // Commit covers the record (hostclaim's half of the witness).
 func TestRollbackBaselineSurvivesTheCleanReturn(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newRecoverHarness(t, false)
 	baseline := sourceGenerationObjects(h)
@@ -169,6 +170,7 @@ func loseGuardRecords(t *testing.T, dataDir string, wholeDir bool) {
 // artifact it registers with S. The source ends opened at S with no path
 // tagged F.
 func TestDirtyReturnAfterALostGuardRecord(t *testing.T) {
+	t.Parallel()
 	for _, wholeDir := range []bool{false, true} {
 		for _, registered := range []bool{false, true} {
 			name := map[bool]string{false: "the record file", true: "the whole directory"}[wholeDir] + ", " + map[bool]string{false: "unregistered", true: "registered"}[registered]

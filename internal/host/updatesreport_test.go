@@ -10,6 +10,7 @@ import (
 )
 
 func TestTheReportCarriesRootsDecision(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	if err := release.WriteConsumed(b.optDir, release.Consumed{Schema: 1, Host: "a.example.com", Account: release.OpsAccount, App: "km", Desired: "v1", Reason: "major", Detail: "v1", Completed: 2, Baking: "v4"}); err != nil {
 		t.Fatal(err)
@@ -33,6 +34,7 @@ func TestTheReportCarriesRootsDecision(t *testing.T) {
 // route, as the rollout report does (release.RouteAccount), so the console
 // never needs the rollout report to tell whose report it is.
 func TestTheReportNamesTheTenant(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	if err := reg.Upsert(registry.Route{Host: "b.example.com", Kind: "instance", Account: "bab", App: "shop", Hibernate: true, Socket: "/run/carlos/b.sock"}); err != nil {
 		t.Fatal(err)
@@ -87,6 +89,7 @@ func TestTheProtocolFollowsTheBuildStateService(t *testing.T) {
 }
 
 func TestTheStatusProbesCarryTheProtocolAndTheDecisions(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	if err := release.WriteConsumed(b.optDir, release.Consumed{Schema: 1, Host: "a.example.com", Account: release.OpsAccount, App: "km", Desired: "v1", Reason: "manual"}); err != nil {
 		t.Fatal(err)
@@ -101,6 +104,7 @@ func TestTheStatusProbesCarryTheProtocolAndTheDecisions(t *testing.T) {
 // A newer console may add a Control name this binary does not know; the
 // report must still be made, with the hold it carries (R-SETTINGS-UNREADABLE).
 func TestTheReportSurvivesAnUnknownControlName(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	if err := release.WriteConsumed(b.optDir, release.Consumed{Schema: 1, Host: "a.example.com", Account: release.OpsAccount, App: "km", Desired: "v1", Reason: "manual"}); err != nil {
 		t.Fatal(err)
@@ -124,6 +128,7 @@ func TestTheReportSurvivesAnUnknownControlName(t *testing.T) {
 // A route with the default settings and no decision has nothing to say; the
 // serving build is added to the socket report; the channel fallback stays.
 func TestTheReaderKeepsTheChannelFallbackAndAddsTheServingBuild(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	if got := updatesReport(reg, b.optDir); got != nil {
 		t.Fatalf("report = %+v; want none for a default instance root has not decided", got)
@@ -145,6 +150,7 @@ func TestTheReaderKeepsTheChannelFallbackAndAddsTheServingBuild(t *testing.T) {
 // Consumed.Detail for reason unknown can be a raw parse error; it must not
 // reach a member. A build version is the one detail that may.
 func TestAnUnknownReasonReportsNoRawDetail(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	raw := `update settings: invalid character 'x' looking for beginning of value`
 	for _, c := range []struct{ detail, want string }{{raw, ""}, {"v3", "v3"}} {
@@ -168,6 +174,7 @@ func TestAnUnknownReasonReportsNoRawDetail(t *testing.T) {
 // build-state copy has been read. Unread, the report is the consumed file's
 // alone, and a request is pending only above that.
 func TestAnUnreadBuildStateReportsTheConsumedFileAlone(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	if err := release.WriteConsumed(b.optDir, release.Consumed{Schema: 1, Host: "a.example.com", Account: release.OpsAccount, App: "km", Reason: "request", Completed: 2}); err != nil {
 		t.Fatal(err)
@@ -209,6 +216,7 @@ func TestAnUnreadBuildStateReportsTheConsumedFileAlone(t *testing.T) {
 // until root decides for B; the report labels its entry with B's route, so
 // it must carry none of A's decision. B's own column (its major) stays.
 func TestAMovedHostnameReportsNoPreviousTenantsDecision(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	const host = "a.example.com"
 	three, five := 3, 5
@@ -291,6 +299,7 @@ func TestAMovedHostnameReportsNoPreviousTenantsDecision(t *testing.T) {
 // one: the entry names the route's tenant and carries the route's own major,
 // and nothing that came from the file or the build state.
 func TestAnUnattributedConsumedFileReportsNoDecision(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	const host = "a.example.com"
 	if err := release.WriteConsumed(b.optDir, release.Consumed{Schema: 1, Host: host, Desired: "v1", Reason: "pin", Detail: "v1",
@@ -329,6 +338,7 @@ func TestAnUnattributedConsumedFileReportsNoDecision(t *testing.T) {
 // names the same account and another app, or another account and the same
 // app, is not.
 func TestAConsumedFileIsReportedOnlyForTheTenantItNames(t *testing.T) {
+	t.Parallel()
 	b, _, reg := testBuildStates(t)
 	const host = "a.example.com"
 	if err := reg.SetUpdateSettings(host, release.UpdateSettings{Updates: release.UpdatesAuto, Channel: "stable", InstallRequest: 7}.Column()); err != nil {

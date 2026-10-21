@@ -24,6 +24,7 @@ import (
 // for the session's generation still holds the record, bound to the
 // session's writer, which is what O2' pins.
 func TestAdoptionSurvivesBoxLossWithoutAnotherAdmissionOrRelease(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	data := release.NewDirStore(t.TempDir())

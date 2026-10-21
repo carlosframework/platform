@@ -62,6 +62,7 @@ func plan14PutRecord(t *testing.T, s release.Store, rec provision.Record) {
 }
 
 func TestPlan14ProofObservationRejectsForgedRegistry(t *testing.T) {
+	t.Parallel()
 	mutations := map[string]func(*registry.Route){
 		"account":             func(r *registry.Route) { r.Account = "bap" },
 		"app":                 func(r *registry.Route) { r.App = "other" },
@@ -131,6 +132,7 @@ func TestPlan14ProofObservationRejectsForgedRegistry(t *testing.T) {
 }
 
 func TestPlan14ProofBindingChangesAfterObservation(t *testing.T) {
+	t.Parallel()
 	e, _, rec, _ := plan14ProofFixture(t)
 	obs := e.root.recordLive(context.Background())
 	rec.Health.Path = "/changed"

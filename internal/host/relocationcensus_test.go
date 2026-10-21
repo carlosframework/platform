@@ -21,6 +21,7 @@ import (
 // the directory as the claim classifies its own journals); without the
 // classification the same tree refuses, which is the defect.
 func TestCensusInitializesWithOldRelocationJournals(t *testing.T) {
+	t.Parallel()
 	censusWithSharedFiles(t, "relocate", map[string]string{
 		"relocate/ops/op-old/install.json":     `{"v":1,"host":"old.example","op":"op-old"}`,
 		"relocate/ops/op-old/attempts.json":    `{"v":1,"host":"old.example","op":"op-old"}`,

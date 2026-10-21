@@ -399,6 +399,7 @@ func TestRevertFromStoppingComputesEvidenceFirst(t *testing.T) {
 // the timers change) and the agent restarts: the next pass runs the probe
 // only, never the verification, and the revert is not stuck.
 func TestRevertVerifyThenProbeNeverVerifiesAgain(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopped(t)
 	h.arm(t)
@@ -441,6 +442,7 @@ func TestRevertVerifyThenProbeNeverVerifiesAgain(t *testing.T) {
 // the baseline-mismatch sentence before anything is probed; rev_phase stays
 // verify, the row stays held restoring.
 func TestRevertVerifyMismatchIsStuck(t *testing.T) {
+	t.Parallel()
 	for _, what := range []string{"files", "timers"} {
 		t.Run(what, func(t *testing.T) {
 			h := newRevertHarness(t)
@@ -491,6 +493,7 @@ func (h *revertHarness) retry(t *testing.T) {
 // Stuck at probing after fifteen minutes of failed probes, a retry probes
 // again with a fresh fifteen minutes and never verifies again.
 func TestRetryResumesARevertsRevPhase(t *testing.T) {
+	t.Parallel()
 	t.Run("verify", func(t *testing.T) {
 		h := newRevertHarness(t)
 		h.fromStopped(t)
@@ -875,6 +878,7 @@ func TestRevertProbedRefusesAnUnreplayableAdmission(t *testing.T) {
 // is journalled, the hold only ever restoring under the move id, and the
 // verification never run again once probing is journalled.
 func TestRevertReplays(t *testing.T) {
+	t.Parallel()
 	type entry struct {
 		name   string
 		from   func(*revertHarness, *testing.T)
@@ -944,6 +948,7 @@ func TestRevertReplays(t *testing.T) {
 // leaves it to the sweep, which parks it once no record carries the move; a
 // journal whose revert is still in flight is left.
 func TestRevertJournalSweptAfterTheClose(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopped(t)
 	h.arm(t)
@@ -979,6 +984,7 @@ func TestRevertJournalSweptAfterTheClose(t *testing.T) {
 // recovery and the target's lane park are unarmed there. The claim half
 // still follows the record (Plan 2's revertClaim); nothing else moves.
 func TestRevertUnarmedInProduction(t *testing.T) {
+	t.Parallel()
 	if revertSourceArmed(moveCfg{Box: "ie-box", DataDir: "/d", RestatusHold: func(string, string, string, func() error) (bool, error) { return false, nil },
 		ReleaseHeld: func(string, string) (bool, error) { return false, nil }, Timers: func(string) ([]registry.Timer, error) { return nil, nil },
 		FilesDir: func(string) (string, string) { return "", "" }}) {
@@ -1161,6 +1167,7 @@ func TestRevertFromStoppingWithUnarchivableFiles(t *testing.T) {
 // rev_phase stays probing and the row held. A retry probes again with nine
 // attempts and never verifies again.
 func TestRevertProbeAttemptsExhaustedIsStuck(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopped(t)
 	h.arm(t)
@@ -1206,6 +1213,7 @@ func (f *failStuckStore) Put(ctx context.Context, key string, body []byte, ifMat
 // marks it stuck without probing again and never grants a fresh window. Only
 // a retry (the record back from stuck through MoveRetry) starts one.
 func TestRevertProbeExhaustionSurvivesACrash(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{provision.StuckRecoveryProbeAttempts, provision.StuckRevertProbeBudget} {
 		for _, how := range []string{"crash", "failed record write"} {
 			t.Run(reason+"/"+how, func(t *testing.T) {

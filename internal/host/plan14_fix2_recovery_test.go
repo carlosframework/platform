@@ -8,6 +8,7 @@ import (
 )
 
 func TestPlan14Fix2RecoveryContinuesPastBadAttempt(t *testing.T) {
+	t.Parallel()
 	e, _, u, c, pub := plan14AdoptionFixture(t)
 	u.crashNew = true
 	restart := rootRestartRouteWith(e.root.reg, u, u.opt, func(string) string { return "5s" }, nil, c)

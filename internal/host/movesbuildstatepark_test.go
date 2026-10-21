@@ -23,6 +23,7 @@ import (
 // as it passes the marker over, and completes: the install then places the
 // moved state over it.
 func TestALandingOntoALocationHoldingABuildStateCompletes(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)
@@ -54,6 +55,7 @@ func TestALandingOntoALocationHoldingABuildStateCompletes(t *testing.T) {
 // classifies the location, parks the pre-move generations and installs;
 // the returned state is placed over the pre-move one.
 func TestADirtyReturnOverAPreMoveBuildStateClassifies(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, true)
 	ctx := context.Background()
 	if _, err := h.vs.PutIfAbsent(ctx, "data-ie", cutRoot+"/build-state.json", []byte(p1StateBody("v5"))); err != nil {
@@ -197,6 +199,7 @@ func returnBeforeInstall(t *testing.T, edit func(h *rollbackHarness, s *moves.Se
 // seal's state only at the move's own lane key, and only at the size the
 // seal names, as copyAsGiven reads every other sealed object.
 func TestAReturnBeforeTheInstallReadsOnlyItsOwnSealedState(t *testing.T) {
+	t.Parallel()
 	refused := func(t *testing.T, h *rollbackHarness) {
 		t.Helper()
 		rb := h.rb(t)
@@ -237,6 +240,7 @@ func TestAReturnBeforeTheInstallReadsOnlyItsOwnSealedState(t *testing.T) {
 // install step (installManifest rebuilds it then; the build state is not
 // rebuilt).
 func TestAReturnPastProbingTakesTheTargetsStateWithoutTheInstallStep(t *testing.T) {
+	t.Parallel()
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)

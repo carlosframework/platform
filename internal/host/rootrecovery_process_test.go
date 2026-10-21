@@ -29,6 +29,7 @@ func plan14RebindProcessRoot(t *testing.T, dir string) (ClaimRootHTTP, *rollback
 	return root, disk, q
 }
 func TestPlan14RecoveryRebindProcessCrash(t *testing.T) {
+	t.Parallel()
 	if phase := os.Getenv("PLAN14_REBIND_CRASH"); phase != "" {
 		root, disk, q := plan14RebindProcessRoot(t, os.Getenv("PLAN14_REBIND_DIR"))
 		writes := 0

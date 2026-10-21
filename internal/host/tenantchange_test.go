@@ -38,6 +38,7 @@ func writeConsumedAsIs(t *testing.T, b *buildStates, c release.Consumed) {
 }
 
 func TestBeforeExecIgnoresAnotherTenantsFile(t *testing.T) {
+	t.Parallel()
 	b, _, _ := testBuildStates(t)
 	ctx := context.Background()
 	writeConsumedAsIs(t, b, foreignRecord())

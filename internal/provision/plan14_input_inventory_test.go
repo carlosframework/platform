@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
@@ -130,9 +131,21 @@ func inputTests(root string) (map[string]bool, error) {
 // Type/var declarations use references (not imaginary calls). Tests never enter
 // the graph. Every accepted row records its reachable immediate predecessor.
 func inputCallers(root string) (map[string]string, error) {
+	// Each platform's load type-checks the whole module (most of this
+	// test's time), and the three are independent, so they run side by
+	// side. The merge below still takes them in this fixed order, so a key
+	// reached on several platforms records the same caller as before.
+	platforms := []string{"linux", "darwin", "windows"}
+	loaded := make([]map[string]string, len(platforms))
+	errs := make([]error, len(platforms))
+	var wg sync.WaitGroup
+	for i, platform := range platforms {
+		wg.Go(func() { loaded[i], errs[i] = inputPlatformCallers(root, platform) })
+	}
+	wg.Wait()
 	out := map[string]string{}
-	for _, platform := range []string{"linux", "darwin", "windows"} {
-		callers, err := inputPlatformCallers(root, platform)
+	for i, platform := range platforms {
+		callers, err := loaded[i], errs[i]
 		if err != nil {
 			return nil, err
 		}
@@ -429,6 +442,10 @@ func checkInputRow(e classifiedRootRead, callers map[string]string, tests map[st
 }
 
 func TestPlan14RootInputInventoryCoverage(t *testing.T) {
+	// Reads the source tree and read-only package maps only, and spends
+	// most of its time type-checking the module, so it runs in parallel
+	// rather than holding up the package's serial tests.
+	t.Parallel()
 	root := censusRoot(t)
 	inv := inputInventory(t)
 	tests, err := inputTests(root)

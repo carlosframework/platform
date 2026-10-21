@@ -395,6 +395,7 @@ func TestAbortWaitsForAnUnreachableTargetRegion(t *testing.T) {
 // once (the lane park's scope never changes), one lane park queued, and the
 // source's own state retired.
 func TestAbortReplays(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"after-abort-bound", "after-abort-claim", "after-abort-own-state", "after-abort-journal", "after-release-abort"} {
 		t.Run(point, func(t *testing.T) {
 			h := newAbortHarness(t)

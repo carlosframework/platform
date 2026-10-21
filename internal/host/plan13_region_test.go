@@ -23,6 +23,7 @@ func TestPlan13ClaimRegionBinding(t *testing.T) {
 	}
 }
 func TestPlan13VerifyRegionalHomeNames(t *testing.T) {
+	t.Parallel()
 	for _, home := range []string{"region", ""} {
 		identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: "enrolled", Region: "region", FleetHomeRegion: "region", ControlBucket: "control", Revision: 1})
 		identity.HomeRegion = home
@@ -45,6 +46,7 @@ func TestPlan13VerifyRegionalHomeNames(t *testing.T) {
 }
 
 func TestPlan13UnverifiedAliasRefused(t *testing.T) {
+	t.Parallel()
 	for _, fleet := range []string{"", "ie"} {
 		identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: "enrolled", Region: "ca", FleetHomeRegion: fleet, Revision: 1})
 		identity.HomeRegion = "ca"
@@ -55,6 +57,7 @@ func TestPlan13UnverifiedAliasRefused(t *testing.T) {
 }
 
 func TestPlan13NamedBoxCannotAcknowledgeHomeDelete(t *testing.T) {
+	t.Parallel()
 	if _, _, err := claimRegionBinding("ca", "", "ie"); err == nil {
 		t.Fatal("missing CARLOS_REGION granted alias")
 	}
@@ -78,6 +81,7 @@ func TestPlan13NamedBoxCannotAcknowledgeHomeDelete(t *testing.T) {
 }
 
 func TestPlan13MissingDesignationRunsNamedOnly(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"ie", "ca"} {
 		for _, code := range []string{"", name} {
 			engine, home, err := claimRegionBinding(name, code, "")

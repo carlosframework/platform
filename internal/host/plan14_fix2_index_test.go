@@ -98,6 +98,7 @@ func TestPlan14Fix2OrdinaryInstanceUnchanged(t *testing.T) {
 }
 
 func TestPlan14Fix2OrdinaryAdoptionConfigAndRestartRequests(t *testing.T) {
+	t.Parallel()
 	e, rt, u, c, pub := plan14AdoptionFixture(t)
 	if err := e.store.Delete(t.Context(), provision.RecordKey(rt.Account, rt.App, rt.Host)); err != nil {
 		t.Fatal(err)

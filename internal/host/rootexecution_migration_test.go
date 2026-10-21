@@ -14,6 +14,7 @@ import (
 )
 
 func TestPlan14ExecutionMigrationIsIndependent(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"none", "missing", "legacy marker", "incomplete", "pending", "never enrolled", "enrollment", "box", "generation"} {
 		t.Run(attack, func(t *testing.T) {
 			_, root, iq := plan14InstallRegistration(t, hostclaim.KindLanding, "checking")
@@ -117,6 +118,7 @@ func TestPlan14ExecutionServingBeforeInstallation(t *testing.T) {
 }
 
 func TestPlan14ExecutionRetainedSourceParticipation(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"none", "source", "enrollment", "stamp"} {
 		t.Run(attack, func(t *testing.T) {
 			f, root, iq := plan14InstallRegistration(t, hostclaim.KindServing, "")

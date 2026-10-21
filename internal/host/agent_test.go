@@ -606,6 +606,7 @@ func TestMakeRestartRouteUnknownHostFallsBackToUnit(t *testing.T) {
 // of a stopped or absent unit — a no-op, at most one log line per version
 // change per host, since the callback only fires when the version moves.
 func TestMakeRestartRouteExecFallsThroughWhenNothingBounced(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		bounce func(string) bool
@@ -702,6 +703,7 @@ func TestMakeRestartRouteUnitNameBeatsBacking(t *testing.T) {
 // Everything else about it is unchanged — no activator, so every route it
 // used to try-restart by host still is.
 func TestRootRestartRouteRefusesMissingDeploymentBinding(t *testing.T) {
+	t.Parallel()
 	reg := restartTestRegistry(t)
 	if err := reg.Upsert(registry.Route{Host: "console.carloku.com", Kind: "instance", App: "console", Addr: "127.0.0.1:8090", Status: "ready", Unit: "console.service"}); err != nil {
 		t.Fatal(err)
@@ -2154,6 +2156,7 @@ func TestWorkerBootPassWakesEveryNonHibernatingSidecar(t *testing.T) {
 // actually reached (not stuck at 1, which a serial implementation would
 // show) and never exceeded (which an unbounded implementation would show).
 func TestWorkerBootPassWakesConcurrently(t *testing.T) {
+	t.Parallel()
 	n := workerBootConcurrency + 3 // strictly more than the bound
 	routes := make([]registry.Route, n)
 	for i := range routes {

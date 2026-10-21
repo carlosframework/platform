@@ -57,6 +57,7 @@ func plan14InstallRegistration(t *testing.T, kind, phase string) (*recoveryFixtu
 }
 
 func TestPlan14FirstRegistrationOperations(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{hostclaim.KindServing, hostclaim.KindRelocating, hostclaim.KindLanding} {
 		for _, attack := range []string{"none", "phase", "box", "session", "enrollment", "record", "op", "stamp", "agent row"} {
 			t.Run(kind+"/"+attack, func(t *testing.T) {
@@ -117,6 +118,7 @@ func TestPlan14FirstRegistrationOperations(t *testing.T) {
 }
 
 func TestPlan14FirstRegistrationRefusesLaterPhases(t *testing.T) {
+	t.Parallel()
 	for kind, phases := range map[string][]string{hostclaim.KindLanding: {provision.LandConfigured, provision.LandRestored, provision.LandProbing}, hostclaim.KindRelocating: {hostclaim.PhaseRelocatingProbing, hostclaim.PhaseProbeFailed}, hostclaim.KindRestoring: {provision.LandConfigured}, hostclaim.KindReverting: {provision.LandConfigured}} {
 		for _, phase := range phases {
 			t.Run(kind+"/"+phase, func(t *testing.T) {
@@ -142,6 +144,7 @@ func plan14PreparedInventory(t *testing.T, root ClaimRootHTTP, q hostbox.Journal
 }
 
 func TestPlan14LandingConfiguredAdoptsOnlyRootRow(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"none", "row id", "row missing", "op", "session", "record", "enrollment", "probe session"} {
 		t.Run(attack, func(t *testing.T) {
 			f, root, q := plan14InstallRegistration(t, hostclaim.KindLanding, provision.LandChecking)
@@ -233,6 +236,7 @@ func TestPlan14LandingConfiguredAdoptsOnlyRootRow(t *testing.T) {
 }
 
 func TestPlan14LandingRegistrationOutsideHostLock(t *testing.T) {
+	t.Parallel()
 	for _, stale := range []bool{false, true} {
 		t.Run(fmt.Sprint(stale), func(t *testing.T) {
 			f, root, _ := plan14InstallRegistration(t, hostclaim.KindLanding, provision.LandChecking)
@@ -328,6 +332,7 @@ func TestPlan14LandingRegistrationRecoversRootCommit(t *testing.T) {
 }
 
 func TestPlan14FirstRegistrationUsesExistingInstallAuthority(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"never started", "writer", "missing writer", "foreign writer", "replacement", "existing install"} {
 		t.Run(mode, func(t *testing.T) {
 			kind, phase := hostclaim.KindServing, ""

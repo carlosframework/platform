@@ -387,6 +387,7 @@ func TestEventsCarryTheirEvidence(t *testing.T) {
 // commit, the open, the source's park and the close. A writer whose log
 // call went missing drops out of the list.
 func TestRealWritersLogEveryTransition(t *testing.T) {
+	t.Parallel()
 	t.Run("readiness to installed", func(t *testing.T) {
 		h := newLandingHarness(t)
 		var got []moves.LogEvent

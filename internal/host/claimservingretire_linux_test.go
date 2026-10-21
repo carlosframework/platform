@@ -284,6 +284,7 @@ func TestServingRetirementCrashBetweenTagsAndCompletion(t *testing.T) {
 }
 
 func TestServingRetirementAuthenticatesEveryReceiptField(t *testing.T) {
+	t.Parallel()
 	fields := []string{"Region", "ClaimETag", "ClaimGen", "ObligationID", "FenceID", "Host", "Incarnation", "InstallationStamp", "WriterSession", "OperationID", "Phase", "Box", "Enrollment", "BootID", "ControllerID", "DirectoryRevision", "EvidenceAt"}
 	for _, field := range fields {
 		t.Run(field, func(t *testing.T) {
@@ -324,6 +325,7 @@ func TestServingRetirementAuthenticatesEveryReceiptField(t *testing.T) {
 }
 
 func TestServingRetirementRefusesWrongTagsAndWriter(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"missing-one", "zero", "mixed", "future", "foreign-box", "foreign-generation", "stale-location", "flat", "ancestor", "outside-path", "noncold", "duplicate-admission", "missing-receipt", "wrong-session"} {
 		t.Run(name, func(t *testing.T) {
 			f, r, p, in := servingRetirementFixture(t)

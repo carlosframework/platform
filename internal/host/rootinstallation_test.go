@@ -14,6 +14,7 @@ import (
 )
 
 func TestPlan14RootDispatchRejectsRegistryMutation(t *testing.T) {
+	t.Parallel()
 	t.Run("protected-passes", testPlan14RootProtectedDispatch)
 	for _, attack := range []string{"none", "account", "app", "unit", "backing", "delete", "record owner", "claim owner", "missing installation"} {
 		t.Run(attack, func(t *testing.T) {

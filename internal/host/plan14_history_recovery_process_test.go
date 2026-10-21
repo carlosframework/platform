@@ -18,6 +18,7 @@ import (
 )
 
 func TestPlan14HistoryRecoveryProcessCrash(t *testing.T) {
+	t.Parallel()
 	if boundary := os.Getenv("PLAN14_HISTORY_CRASH"); boundary != "" {
 		dir := os.Getenv("PLAN14_HISTORY_DIR")
 		e, rt, u, c, pub := plan14AdoptionFixture(t)

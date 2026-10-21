@@ -66,6 +66,7 @@ func (h *landingHarness) retireInstallation(t *testing.T) {
 // so any attempt marker the first pass journalled is what the second
 // reads), they are preserved, and the landing records why it stops.
 func TestLandingNeverDeletesFilesItDidNotCreate(t *testing.T) {
+	t.Parallel()
 	t.Run("present before the landing", func(t *testing.T) {
 		h := newLandingHarness(t)
 		h.flip(t)
@@ -191,6 +192,7 @@ func TestLandingNeverDeletesFilesItDidNotCreate(t *testing.T) {
 // A successor that appears between the landing's observation and its
 // install is never replaced.
 func TestLandingInstallRefusesASuccessor(t *testing.T) {
+	t.Parallel()
 	dbPath := func(h *landingHarness) string { return provision.DefaultDBPath(h.tdir, p1Host) }
 	notRestored := func(t *testing.T, h *landingHarness) {
 		t.Helper()
@@ -422,6 +424,7 @@ func TestLandingCutDeadlineMarksRollback(t *testing.T) {
 // earlier seed never survives the landing's database install, so the
 // installed database is never read as that seed's leftover.
 func TestLandingInstallRemovesAStaleSeedMarker(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.route.Replication = ""

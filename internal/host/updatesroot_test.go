@@ -17,6 +17,7 @@ import (
 // of every pass. A build is failed for a host when the book blocks it or
 // holds the host down on it; a served build is exempt from Blocks only.
 func TestUpdatesPassOptionReadsTheBookEveryPass(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	opt, data := t.TempDir(), t.TempDir()
 	store := release.NewDirStore(t.TempDir())

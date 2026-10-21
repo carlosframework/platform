@@ -70,6 +70,7 @@ func committedOpened(t *testing.T, h *landingHarness, p *probeLog) {
 // and only then is the hold released: the row is ready only after the record
 // and the claim both say committed.
 func TestCommitThenOpenInOrder(t *testing.T) {
+	t.Parallel()
 	h, p := probedLanding(t)
 	h.land(t)
 	committedOpened(t, h, p)
@@ -83,6 +84,7 @@ func TestCommitThenOpenInOrder(t *testing.T) {
 // restarted on a record at committed with the claim still landing/probed
 // writes the claim half, opens, and never calls the probe.
 func TestOpenAfterCrashDoesNotReprobe(t *testing.T) {
+	t.Parallel()
 	h, p := probedLanding(t)
 	h.landAt = "after-record-committed"
 	h.crashLand(t)
@@ -97,6 +99,7 @@ func TestOpenAfterCrashDoesNotReprobe(t *testing.T) {
 // The open repeats while the record is committed: a pass that finds the row
 // already open changes nothing, opened_at included.
 func TestCommittedOpenRepeatsConditionally(t *testing.T) {
+	t.Parallel()
 	h, p := probedLanding(t)
 	h.land(t)
 	committedOpened(t, h, p)
@@ -114,6 +117,7 @@ func TestCommittedOpenRepeatsConditionally(t *testing.T) {
 // becomes the commit-deadline rollback, at the one conversion site; the row
 // never opens.
 func TestLateCommitRollsBack(t *testing.T) {
+	t.Parallel()
 	h, _ := probedLanding(t)
 	h.landFault = func(point string) error {
 		if point == "before-commit" {
@@ -136,6 +140,7 @@ func TestLateCommitRollsBack(t *testing.T) {
 // m-2: a claim lagging at probing behind a probed record is walked to probed
 // before the commit, on the admitted session, so Commit (probed only) holds.
 func TestCommitReassertsALaggingProbedClaim(t *testing.T) {
+	t.Parallel()
 	h, p := probedLanding(t)
 	rewriteClaimOp(t, h.s, func(op *hostclaim.Op) { op.Phase = hostclaim.PhaseLandingProbing })
 	h.land(t)
@@ -145,6 +150,7 @@ func TestCommitReassertsALaggingProbedClaim(t *testing.T) {
 // Unarmed: with no release of the hold the committed arm waits; the commit
 // itself is the record's and is made.
 func TestCommittedOpenWaitsUnarmed(t *testing.T) {
+	t.Parallel()
 	h, _ := probedLanding(t)
 	h.noRelease = true
 	h.land(t)
@@ -157,6 +163,7 @@ func TestCommittedOpenWaitsUnarmed(t *testing.T) {
 // The commit's scopes are Plan 5 Task 2's helpers' (H7): the source's
 // location from the flip, the staging lane to the seal's bound.
 func TestCommitScopesAreThePlan5Helpers(t *testing.T) {
+	t.Parallel()
 	h, _ := probedLanding(t)
 	h.land(t)
 	rec := h.read(t, p1Host)
@@ -188,6 +195,7 @@ func TestCommitScopesAreThePlan5Helpers(t *testing.T) {
 // unheld row that is not ready is no replay of the open, and a release that
 // matched nothing is refused: opened_at is not stamped in either case.
 func TestCommittedOpenIsProved(t *testing.T) {
+	t.Parallel()
 	h, _ := probedLanding(t)
 	h.route.HoldOp = ""
 	h.land(t)
@@ -213,6 +221,7 @@ func TestCommittedOpenIsProved(t *testing.T) {
 // proved release. A release that fails confirms nothing and stamps
 // nothing; the retried open that succeeds confirms it.
 func TestCommittedOpenConfirmsOnlyAProvedRelease(t *testing.T) {
+	t.Parallel()
 	h, _ := probedLanding(t)
 	h.releaseErr = errors.New("the registry is busy")
 	h.land(t)

@@ -258,6 +258,7 @@ func (h *recoverHarness) opened(t *testing.T) *provision.MoveRollback {
 // dirty, and the claim's execution holder none. Until then nothing is
 // claimed, held or probed.
 func TestSourceWaitsForTargetEvidence(t *testing.T) {
+	t.Parallel()
 	untouched := func(t *testing.T, h *recoverHarness) {
 		t.Helper()
 		h.sourceAt(t, provision.RbSourceWaiting)
@@ -329,6 +330,7 @@ func TestSourceWaitsForTargetEvidence(t *testing.T) {
 // stopped, then the probe (faked until Task 9), probed, recovered and the
 // open. No install phase runs.
 func TestCleanReturnVerifiesAndOpens(t *testing.T) {
+	t.Parallel()
 	h := newRecoverHarness(t, false)
 	pinned := h.read(t, p1Host).Move.Inputs
 	rb := h.released(t)
@@ -414,6 +416,7 @@ func TestCleanReturnVerifiesAndOpens(t *testing.T) {
 // configured render does not block the probe); then probed, which queues
 // the return lane's park in the source's region, recovered and opened.
 func TestDirtyReturnInstallsFromTheLane(t *testing.T) {
+	t.Parallel()
 	for _, registered := range []bool{false, true} {
 		name := "unregistered"
 		if registered {
@@ -519,6 +522,7 @@ func TestDirtyReturnInstallsFromTheLane(t *testing.T) {
 // verified, before any probe; the row stays held. A retry verifies again,
 // never skips it: unchanged, it stops again; repaired, it recovers.
 func TestVerifyMismatchIsStuck(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name          string
 		breakIt, mend func(h *recoverHarness)
@@ -585,6 +589,7 @@ func TestVerifyMismatchIsStuck(t *testing.T) {
 // files say now. Nine failed attempts stop it for an operator at probing,
 // and a retry probes again.
 func TestSourceRecoveryNeverReverifiesAfterProbing(t *testing.T) {
+	t.Parallel()
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	waiting := true
@@ -647,6 +652,7 @@ func TestSourceRecoveryNeverReverifiesAfterProbing(t *testing.T) {
 // the record's close and the release is the console's to finish
 // (TestBoxClosesAreRecordFirst).
 func TestRolledBackFinalizationReleasesTheClaim(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newRecoverHarness(t, false)
 	h.released(t)
@@ -716,6 +722,7 @@ func TestRolledBackFinalizationReleasesTheClaim(t *testing.T) {
 // unless the generation is the origin; a marker naming another generation
 // is refused, with or without the database.
 func TestCleanReturnWarmDatabaseMarker(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name          string
 		db, marker    bool
@@ -810,6 +817,7 @@ func (h *recoverHarness) closeOut(t *testing.T) {
 // close's evidence (no listed record carries the move). Until the close's
 // preconditions hold, the sweep leaves them.
 func TestSourceJournalsParkedAfterTheClose(t *testing.T) {
+	t.Parallel()
 	for _, dirty := range []bool{false, true} {
 		name := "clean"
 		if dirty {
@@ -936,6 +944,7 @@ func TestSourceRecoveryReplays(t *testing.T) {
 // over at restoring and the open at recovered each refuse, and the record
 // stays where it is.
 func TestSourceRecoveryRefusesARowHeldByAnotherOp(t *testing.T) {
+	t.Parallel()
 	t.Run("at restoring", func(t *testing.T) {
 		h := newRecoverHarness(t, false)
 		h.released(t)

@@ -169,6 +169,7 @@ func TestTheRelayBaselinesAtTheFirstReadableTick(t *testing.T) {
 // The loop runs on its own goroutine, touches on its own interval and stops
 // when the agent's context is cancelled.
 func TestTheRelayLoopTicksAndStopsWithTheContext(t *testing.T) {
+	t.Parallel()
 	var touches atomic.Int32
 	r := &stageRelay{pending: map[string]pendingHead{},
 		get:     func(h string) (*registry.Route, error) { return &registry.Route{Host: h, Version: "v1"}, nil },

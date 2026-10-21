@@ -283,6 +283,7 @@ func TestMovesFloorRefreshArmsTheSeedsFloor(t *testing.T) {
 // too. A seeds floor path that is not a regular file never reads as "no
 // floor" (#267, as for the moves floor).
 func TestSystemUnitsSelectPrevByTheSeedsFloor(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("the floor gate refuses off Linux")
 	}

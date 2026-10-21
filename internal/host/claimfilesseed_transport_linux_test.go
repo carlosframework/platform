@@ -16,6 +16,7 @@ import (
 )
 
 func TestFilesSeedSocketStartupDisconnectAndShutdown(t *testing.T) {
+	t.Parallel()
 	for _, canceled := range []bool{false, true} {
 		t.Run(map[bool]string{true: "canceled", false: "ready"}[canceled], func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -148,6 +149,7 @@ func TestFilesSeedSocketRefusesMalformedAndUntrusted(t *testing.T) {
 }
 
 func TestFilesSeedSocketStaleRecoveryAndBoundedJoin(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	os.Chmod(dir, 0700)
 	path := filepath.Join(dir, "seed.sock")

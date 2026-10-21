@@ -683,6 +683,7 @@ func TestMovesParksRefuseUntilTheWakeSourceRegisters(t *testing.T) {
 // the target's region authoritative and supplies the marker the target's
 // probe published, read by its exact version; the lane is parked.
 func TestCommittedLaneViewNamesTheTargetWithItsMarker(t *testing.T) {
+	t.Parallel()
 	h := newCloseHarness(t)
 	ctx := context.Background()
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/") // the cut's holder, at the bare location
@@ -864,6 +865,7 @@ func TestParkViewRegionIsTheRosters(t *testing.T) {
 // lease through AcquireHeld and LeaseScope, and the landing goes on to
 // restored.
 func TestLandingResidueParkUnderItsOwnLease(t *testing.T) {
+	t.Parallel()
 	location := "data-uk/" + cutRoot
 	t.Run("under RunHeld", func(t *testing.T) {
 		h := newLandingHarness(t)
@@ -930,6 +932,7 @@ func (l *countingLender) AcquireHeld(ctx context.Context, bucket, scope string, 
 // production's own wiring sets none of them until the wake-source gate
 // opens.
 func TestNoArmRunsWithoutTheThreeParkHooks(t *testing.T) {
+	t.Parallel()
 	three := map[string]func(*moveCfg){
 		"no park leases":     func(c *moveCfg) { c.ParkLeases = nil },
 		"no park view":       func(c *moveCfg) { c.ParkView = nil },
@@ -980,6 +983,7 @@ func TestNoArmRunsWithoutTheThreeParkHooks(t *testing.T) {
 // park.Local authorizer an install builds asks its own check and then the
 // claim's: there is no fallback to its own rule alone.
 func TestNoArmRunsParkLocalWithoutTheClaimsLocalAuthorizer(t *testing.T) {
+	t.Parallel()
 	arms := []struct {
 		name  string
 		cfg   func(t *testing.T) moveCfg

@@ -161,6 +161,7 @@ func TestFilesLiveSetIsProtectedOnTheSourceUntilTheCommit(t *testing.T) {
 // refuses the acknowledgement and stays; without that reference the same
 // object is parked.
 func TestLandingResidueParkKeepsTheFilesLiveSet(t *testing.T) {
+	t.Parallel()
 	for _, named := range []bool{true, false} {
 		t.Run(fmt.Sprintf("named %v", named), func(t *testing.T) {
 			ctx := context.Background()
@@ -491,6 +492,7 @@ func admitTarget(t *testing.T, h *landingHarness) {
 // finalization runs that park and the files are retired, archived under
 // parked/.
 func TestSourceCleanupKeepsTheFilesLiveSetUntilTheCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newFinalHarness(t)
 	h.advanceToProbed(t)
@@ -549,6 +551,7 @@ func TestSourceCleanupKeepsTheFilesLiveSetUntilTheCommit(t *testing.T) {
 // is refused, the target's files kept; once the source has taken the host
 // back, the target's cleaning runs it and the files are retired.
 func TestRollbackReturnCleanupKeepsTheFilesLiveSet(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newRollbackHarness(t)
 	admitTarget(t, h.landingHarness)
@@ -623,6 +626,7 @@ func returnPreMove(t *testing.T, h *returnHarness, location string) map[string]s
 // generation is archived under parked/ and retired from the source's
 // location, and the return moves on.
 func TestReturnResidueParkRunsThroughTheInstall(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, false)
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/")
 	pre := returnPreMove(t, h, location)
@@ -654,6 +658,7 @@ func TestReturnResidueParkRunsThroughTheInstall(t *testing.T) {
 // real view and engine the return completes, the pre-move bytes are intact
 // and no residue park is queued.
 func TestDirtyReturnWithoutAdmissionKeepsThePreMoveGeneration(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarnessWith(t, false, false)
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/")
 	pre := returnPreMove(t, h, location)
@@ -688,6 +693,7 @@ func TestDirtyReturnWithoutAdmissionKeepsThePreMoveGeneration(t *testing.T) {
 // the no-op. The return waits at parking with the pre-move bytes intact and
 // no no-op line, and parks once the view answers.
 func TestReturnResidueParkWaitsOnATransientRefusal(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarness(t, false)
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/")
 	pre := returnPreMove(t, h, location)
@@ -731,6 +737,7 @@ func TestReturnResidueParkWaitsOnATransientRefusal(t *testing.T) {
 // holder holding no admission of the move's generation, the return keeps
 // the pre-move generation and completes.
 func TestDirtyReturnAtProbingWithoutAdmissionKeepsTheResidue(t *testing.T) {
+	t.Parallel()
 	h := newReturnHarnessWith(t, false, false)
 	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", p1Host, func(rec *provision.Record) error {
 		rec.Move.LandingPhase = provision.LandProbing

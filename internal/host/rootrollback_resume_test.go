@@ -12,6 +12,7 @@ import (
 )
 
 func TestPlan14RollbackCrashResume(t *testing.T) {
+	t.Parallel()
 	for _, boundary := range []string{"forward restart", "rollback pending", "rollback running", "operator stopped", "changed link"} {
 		t.Run(boundary, func(t *testing.T) {
 			e, rt, u, c, pub := plan14AdoptionFixture(t)

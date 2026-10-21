@@ -10,6 +10,7 @@ import (
 )
 
 func TestPlan14ProductionProofConstructors(t *testing.T) {
+	t.Parallel()
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)

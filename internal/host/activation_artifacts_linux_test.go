@@ -257,6 +257,7 @@ func TestInstallConsoleUpgradeRefusesWithoutRoot(t *testing.T) {
 // (a pipe reports size 0), and an upgrade refuses a source path inside the
 // console directory before reading anything.
 func TestConsoleDigestRefusesOversized(t *testing.T) {
+	t.Parallel()
 	big := filepath.Join(t.TempDir(), "big")
 	if err := os.WriteFile(big, nil, 0o755); err != nil {
 		t.Fatal(err)

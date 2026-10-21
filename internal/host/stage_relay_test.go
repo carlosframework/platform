@@ -151,6 +151,7 @@ func TestStageThrottleLateTimerStillCoalesces(t *testing.T) {
 // has already read, so it is not folded into that write: it waits for it and
 // gets the next window's.
 func TestStageThrottleRequestDuringAWriteGetsTheNextWindow(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	now := time.Unix(1754640000, 0)
 	var writes []string

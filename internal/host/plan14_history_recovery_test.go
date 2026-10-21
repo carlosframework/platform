@@ -15,6 +15,7 @@ import (
 )
 
 func TestPlan14HistoryRollbackLink(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"success", "rollback", "failed rollback", "intent crash", "link crash", "restart crash"} {
 		t.Run(scenario, func(t *testing.T) {
 			e, rt, u, c, pub := plan14AdoptionFixture(t)
@@ -117,6 +118,7 @@ func (s *historyVisibleFailure) Write(k string, raw []byte) error {
 }
 
 func TestPlan14HistorySettlementRetriesVisibleSync(t *testing.T) {
+	t.Parallel()
 	e, rt, u, c, pub := plan14AdoptionFixture(t)
 	h := seedHostRootHistory(t, rt)
 	fault := &historyVisibleFailure{Store: h.Store}
@@ -166,6 +168,7 @@ func TestPlan14HistorySettlementRetriesVisibleSync(t *testing.T) {
 }
 
 func TestPlan14HistoryRecoveryRefusesChanges(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"record", "unit", "attempt", "missing capability", "stopped", "target"} {
 		t.Run(attack, func(t *testing.T) {
 			e, rt, u, c, pub := plan14AdoptionFixture(t)

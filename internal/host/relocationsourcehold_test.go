@@ -274,6 +274,7 @@ func (b *sourceHoldBox) replays(what string, before registry.Route, record []byt
 // completion queues the park-local; the row is left exactly as it was,
 // and the park-local's retirement removes it.
 func TestRelocationSourceHoldEndsWithTheCompletionOrTheParkLocal(t *testing.T) {
+	t.Parallel()
 	t.Run("completion", func(t *testing.T) {
 		b := newSourceHoldBox(t, regionHA(true))
 		b.releasing()
@@ -334,6 +335,7 @@ func TestRelocationSourceHoldEndsWithTheCompletionOrTheParkLocal(t *testing.T) {
 // guard record unchanged, even once the source's fence has closed. With
 // it on, the same box holds the row at the fence's close.
 func TestRelocationSourceHoldFollowsTheFlag(t *testing.T) {
+	t.Parallel()
 	for _, v := range []string{"", "0", "false", "off", "yes please", "1", "true"} {
 		on := v == "1" || v == "true"
 		t.Run("CARLOS_REGION_HA="+v, func(t *testing.T) {
@@ -398,6 +400,7 @@ func TestRelocationSourceHoldFollowsTheFlag(t *testing.T) {
 // decision 3, the failover test above); a completion record that cannot
 // be read is its error, never "no completion", with the row unchanged.
 func TestRelocationSourceCatchUpHoldAfterTheCompletion(t *testing.T) {
+	t.Parallel()
 	t.Run("delayed source reconcile", func(t *testing.T) {
 		b := newSourceHoldBox(t, regionHA(true))
 		minted := *b.row()

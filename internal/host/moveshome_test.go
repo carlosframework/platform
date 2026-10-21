@@ -24,6 +24,7 @@ import (
 // park view seen from home, retiring the pre-move generation from its
 // bucket; and the move closes.
 func TestMoveFromHomeClosesThroughTheSourcePark(t *testing.T) {
+	t.Parallel()
 	h := newCloseHarness(t, fromHome)
 	h.cfg.ParkView = movesParkView(MovesRecordsFrom(h.s), h.vs, "data-ie", park.HomeRegion)
 	h.cfg.ParkAuthorize = allowParkAuthorize

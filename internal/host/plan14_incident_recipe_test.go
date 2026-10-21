@@ -16,6 +16,7 @@ import (
 )
 
 func TestPlan14Incident20261006WithLedger(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"refused", "missing", "malformed", "unwritable"} {
 		t.Run(state, func(t *testing.T) {
 			e, rt, u, c, _ := plan14AdoptionFixture(t)
@@ -109,6 +110,7 @@ func (w namedRecoveryWork) With(_ context.Context, id hostwrite.Identity, fn fun
 }
 
 func TestPlan14SignedNamedRecoveryAuthority(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"positive", "claims on", "ordinary", "active", "missing record", "wrong signature", "unit path", "untrusted live", "foreign live", "record changes", "unit changes", "live changes", "artifact changes", "held claim", "process starts"} {
 		t.Run(attack, func(t *testing.T) {
 			e, rt, u, _, pub := plan14AdoptionFixture(t)

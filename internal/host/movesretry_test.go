@@ -53,6 +53,7 @@ func (h *recoverHarness) retried(t *testing.T, at, cause string) {
 // check, and never runs the hand-over, the claim write or anything before
 // verified a second time.
 func TestRetryResumesTheReturnsVerification(t *testing.T) {
+	t.Parallel()
 	h := newRecoverHarness(t, false)
 	rb := h.released(t)
 	cause := h.read(t, p1Host).Move.Rollback.Reason
@@ -125,6 +126,7 @@ func TestRetryResumesTheReturnsVerification(t *testing.T) {
 // claim step. The probe keeps its own count (Task 9 builds it on claim
 // Plan 10's attempts); the box's journal holds none to reset.
 func TestRetryGivesTheProbeItsWholeBudgetAgain(t *testing.T) {
+	t.Parallel()
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	h.probe = func(recoveryProbeRequest) (recoveryProbeOutcome, error) { return recoveryProbeExhausted, nil }
@@ -182,6 +184,7 @@ func TestRetryGivesTheProbeItsWholeBudgetAgain(t *testing.T) {
 // once, is not run again, and once the operator has cleared the files the
 // recovery reaches opened.
 func TestRetryResumesADirtyInstallAtLocal(t *testing.T) {
+	t.Parallel()
 	h := newRecoverHarness(t, true)
 	h.released(t)
 	sentinel := filepath.Join(h.sdir, p1Host, "sentinel.txt")
@@ -237,6 +240,7 @@ func TestRetryResumesADirtyInstallAtLocal(t *testing.T) {
 // does not touch the host claim or the registry row; the box's next pass
 // does what the phase asks.
 func TestRetryLeavesTheClaimAndTheRowAlone(t *testing.T) {
+	t.Parallel()
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	if err := os.WriteFile(filepath.Join(h.sdir, p1Host, "upload.txt"), []byte("changed"), 0o644); err != nil {
@@ -277,6 +281,7 @@ func countEvent(events []string, event string) int {
 // to the source's recovery or revert before phase1MoveRound; the pass still
 // logs retry-<epoch>, once, however many passes see it.
 func TestRetryEventIsLoggedByThePass(t *testing.T) {
+	t.Parallel()
 	t.Run("a rollback's source recovery", func(t *testing.T) {
 		h := newRecoverHarness(t, false)
 		h.released(t)

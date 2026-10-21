@@ -341,6 +341,7 @@ func TestHeldReleaseRootPublishesForTheDirtyReturnAndTheProbe(t *testing.T) {
 // arrives while the claim grants no held write, is refused before root
 // selects, stages, publishes or writes a receipt.
 func TestHeldReleaseRootRefusesBeforeAnyEffect(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	otherInc := strings.Repeat("c", 64)
 	cases := []struct {

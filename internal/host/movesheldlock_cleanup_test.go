@@ -68,6 +68,7 @@ func heldLockInode(t *testing.T, path string) uint64 {
 }
 
 func TestHeldStageLockIsRemovedWhenTheStageFinishes(t *testing.T) {
+	t.Parallel()
 	data := t.TempDir()
 	path := filepath.Join(data, ".moves", heldStageLockFile(hsHost))
 	if err := heldLockCensus(t, data, hsHost); err != nil {
@@ -196,6 +197,7 @@ func TestHeldStageLockWaiterOnARemovedFileRetries(t *testing.T) {
 // host; region HA's fallback (CensusTree(".moves")) refuses that host only.
 // The next stage of the host locks the file the crash left and removes it.
 func TestHeldStageLockLeftByACrashIsReusedThenRemoved(t *testing.T) {
+	t.Parallel()
 	data := t.TempDir()
 	path := filepath.Join(data, ".moves", heldStageLockFile(hsHost))
 	if err := os.Mkdir(filepath.Dir(path), 0o755); err != nil {

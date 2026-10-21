@@ -11,6 +11,7 @@ import (
 )
 
 func TestPlan14ExecutionPreinstallationSourceGap(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{hostclaim.PhaseStarting, hostclaim.PhaseReleasing, hostclaim.PhasePinning} {
 		t.Run(phase, func(t *testing.T) {
 			b := newParticipationBox(t)

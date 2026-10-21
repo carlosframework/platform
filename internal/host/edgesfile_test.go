@@ -335,6 +335,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 // resolution contract itself (override wins, IMDS otherwise, trimmed) is
 // pinned separately in TestEdgesFileRegionResolution.
 func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
+	t.Parallel()
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 
@@ -914,6 +915,7 @@ func TestEdgesFileBoxNameJoinsTheStatusSnapshotLabel(t *testing.T) {
 // console's armed-placement gate stays dormant on a fleet that never
 // publishes it, which is what makes roll order irrelevant.
 func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
+	t.Parallel()
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 	var last []byte
@@ -957,6 +959,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 // hibernate env pair, absent when unset — the same additive rule as
 // placement.
 func TestEdgesFileRawWireBodyDataBucketFields(t *testing.T) {
+	t.Parallel()
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
 	var last []byte
@@ -1214,6 +1217,7 @@ func TestEdgesFilePublishesNoOwnerForAMixedPathPrefixHostname(t *testing.T) {
 // The two eligibility fields are NOT omitempty: absent means "a writer
 // that predates the field" (unknown), false means "no" (spec §6.1).
 func TestEdgesFileRawWireBodyEligibilityFields(t *testing.T) {
+	t.Parallel()
 	for _, want := range []bool{true, false} {
 		s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 		seedRoute(t, reg, "app.example.com")
@@ -1280,6 +1284,7 @@ func TestEdgesFileEligibilityFollowsTheReconcileConfig(t *testing.T) {
 // R9: the box publishes the fingerprint of its secrets key's public half,
 // never the key; no key, or a key that does not parse, publishes nothing.
 func TestEdgesFileSecretsKeyFingerprint(t *testing.T) {
+	t.Parallel()
 	priv, err := ecdh.P256().NewPrivateKey(bytes.Repeat([]byte{1}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -1486,6 +1491,7 @@ func TestEdgesFileStampIsOmittedWhenZero(t *testing.T) {
 // regions shows the box's armed floor and its verdict on carlos.prev, so
 // the writer publishes them from the box's own files at every write.
 func TestEdgesFilePublishesMovesProtocolFloorAndPrev(t *testing.T) {
+	t.Parallel()
 	type published struct {
 		MovesProtocol *int    `json:"moves_protocol"`
 		Floor         *string `json:"moves_floor_min_release"`

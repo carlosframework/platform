@@ -15,6 +15,7 @@ import (
 )
 
 func TestPlan13RecoveryHomeReceipt(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{"", "session", "stamp", "enrollment", "signature", "operation", "region", "digest", "unbound", "roster-name"} {
 		t.Run(bad, func(t *testing.T) {
 			f, o, h := plan12Handover(t, hostclaim.KindRestoring, "stop")
@@ -81,6 +82,7 @@ func TestPlan13RecoveryHomeReceipt(t *testing.T) {
 }
 
 func TestPlan13HomeRecoveryFenceBinding(t *testing.T) {
+	t.Parallel()
 	for _, home := range []string{"uk", "", "ie"} {
 		_, o, h := plan12Handover(t, hostclaim.KindRestoring, "fence")
 		o.Claim.Op.Intent["to"] = "@home"

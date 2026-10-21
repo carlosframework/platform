@@ -14,6 +14,7 @@ import (
 )
 
 func TestPlan14ExecutionPreinstallationAuthority(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{hostclaim.KindRelocating, hostclaim.KindLanding, hostclaim.KindMoving} {
 		for _, attack := range []string{"none", "wrong phase", "wrong box", "foreign census", "stale session", "record", "enrollment", "stamp", "incarnation"} {
 			t.Run(kind+"/"+attack, func(t *testing.T) {
@@ -91,6 +92,7 @@ func TestPlan14ExecutionPreinstallationAuthority(t *testing.T) {
 }
 
 func TestPlan14ExecutionPendingRegistration(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{hostclaim.KindServing, hostclaim.KindRelocating, hostclaim.KindLanding} {
 		t.Run(kind, func(t *testing.T) {
 			phase := hostclaim.PhaseInstalling
@@ -120,6 +122,7 @@ func TestPlan14ExecutionPendingRegistration(t *testing.T) {
 }
 
 func TestPlan14ExecutionServingNamesLocalWriter(t *testing.T) {
+	t.Parallel()
 	for _, foreign := range []bool{false, true} {
 		t.Run(fmt.Sprint(foreign), func(t *testing.T) {
 			f, root, iq := plan14InstallRegistration(t, hostclaim.KindServing, "")

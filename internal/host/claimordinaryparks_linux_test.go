@@ -190,6 +190,7 @@ func TestPlan14OrdinaryGenerationParks(t *testing.T) {
 }
 
 func TestPlan14OrdinaryRetirementRequiresProof(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"holder", "empty-staging", "staging-residue", "foreign"} {
 		t.Run(target, func(t *testing.T) {
 			f, _, _, in := servingRetirementFixture(t)
@@ -226,6 +227,7 @@ func TestPlan14OrdinaryRetirementRequiresProof(t *testing.T) {
 }
 
 func TestPlan14OrdinaryParkView(t *testing.T) {
+	t.Parallel()
 	f, _, _, in := servingRetirementFixture(t)
 	o := servingAdmit(t, f, &in, "G")
 	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box-1", Enrollment: "enrollment", Revision: 7, Region: "ie", FleetHomeRegion: "ie"})

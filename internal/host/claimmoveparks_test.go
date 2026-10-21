@@ -106,6 +106,7 @@ func TestMoveParksWakeFailureRemainsWakeRefusal(t *testing.T) {
 }
 
 func TestMoveParksVerifiedIdentityAndRealEngine(t *testing.T) {
+	t.Parallel()
 	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: "enrolled", Region: "region", ControlBucket: "control", Revision: 1})
 	actor, err := identity.Verify(t.Context())
 	if err != nil {

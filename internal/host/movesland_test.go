@@ -607,6 +607,7 @@ func (h *landingHarness) installed(t *testing.T) moves.InstallManifest {
 // the carried columns set, the verify entry gone, .files-gen and
 // <dbPath>.gen written, installed_db_sha256 recorded, the lease released.
 func TestLandingBuildsInstallsAndRestores(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newLandingHarness(t)
 	h.timers = []registry.Timer{{Host: p1Host, Name: "nightly", Kind: "cron", Spec: "0 3 * * *", NextAt: 1000, Attempts: 2, Registration: "reg-1"},
@@ -825,6 +826,7 @@ func (h *landingHarness) residue(t *testing.T) []string {
 // stay pending until the horizon; after the probe makes the new generation
 // live here, Engine.Run on them acknowledges rather than refusing.
 func TestLandingParkingWaitsForTheManifest(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newLandingHarness(t)
 	h.flip(t)
@@ -982,6 +984,7 @@ func TestLandingParkingWaitsForTheManifest(t *testing.T) {
 // walks the claim forward and continues. A claim several steps behind is
 // walked step by step, with each transition written separately.
 func TestLandingPhaseCatchUp(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newLandingHarness(t)
 	h.flip(t)
@@ -1049,6 +1052,7 @@ func (h *landingHarness) earlierStay(t *testing.T) {
 // what the real RecordInventory refuses. A park-local is queued at checking
 // only because the inventory has paths at S'.
 func TestLandingInventoryOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newLandingHarness(t)
 	h.flip(t)
@@ -1113,6 +1117,7 @@ func TestLandingInventoryOrder(t *testing.T) {
 // and the first landing on a box completes end to end with the real
 // park.Local and hostguard.Guard.
 func TestLandingFirstStayQueuesNoLocalPark(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.landAt = "after-record-parking"
@@ -1131,6 +1136,7 @@ func TestLandingFirstStayQueuesNoLocalPark(t *testing.T) {
 // before local's final sub-step leaves no .files-gen with everything else
 // durable; the replay finishes local and the landing.
 func TestLandingMarkersAreWrittenLast(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.landAt = "before-files-gen"
@@ -1160,6 +1166,7 @@ func TestLandingMarkersAreWrittenLast(t *testing.T) {
 // "configuration changed during the move" and the landing stops there. The
 // release gate waits.
 func TestLandingConfiguredPinsInputs(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.render = func() (appconfig.HeldRender, error) {
@@ -1196,6 +1203,7 @@ func TestLandingConfiguredPinsInputs(t *testing.T) {
 // landing_deadline passed rolls the landing back (Plan 4's decision, J11),
 // at whatever phase the landing is, restored included.
 func TestLandingDeadlineRollsBack(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.clock.Advance(cutLandingWindow + time.Minute)
@@ -1312,6 +1320,7 @@ func landedPreparedManifest(t *testing.T, h *landingHarness) (preparedManifest, 
 // holder.generation is still the source's. It carries the placed files,
 // <host>.env and the wake state the landing installed.
 func TestLocalBindsThePreparedManifestToTheNewGeneration(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.land(t)
@@ -1393,6 +1402,7 @@ func TestLocalBindsThePreparedManifestToTheNewGeneration(t *testing.T) {
 // counts as not done (ruling Q3 item 2): a replay builds the manifest and
 // the landing goes on with the binding in its journal.
 func TestSkippedManifestStepIsBuiltOnReplay(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.landAt = "after-verify"
@@ -1421,6 +1431,7 @@ func TestSkippedManifestStepIsBuiltOnReplay(t *testing.T) {
 // written under the files prefix and the journal keeps the value for an
 // operator to see.
 func TestLocalRefusesADamagedFilesManifestJournal(t *testing.T) {
+	t.Parallel()
 	good := func(h *landingHarness) preparedManifest {
 		c := h.claim(t)
 		return preparedManifest{Key: hostfiles.ManifestKey(movesFilesPrefix(c.Holder.Location, p1ID)), SHA256: sha([]byte("x")), Version: "v1", Op: p1ID, Stamp: c.Holder.Stamp}
@@ -1475,6 +1486,7 @@ func TestLocalRefusesADamagedFilesManifestJournal(t *testing.T) {
 // stays at local, nothing is written under the files prefix and the step
 // is not journalled.
 func TestLocalRefusesAVanishedTreeBeforeTheManifest(t *testing.T) {
+	t.Parallel()
 	for name, vanish := range map[string]func(h *landingHarness) error{
 		"the files directory": func(h *landingHarness) error { return os.RemoveAll(filepath.Join(h.tdir, p1Host)) },
 		"the env file":        func(h *landingHarness) error { return os.Remove(filepath.Join(h.tdir, p1Host+".env")) },
@@ -1509,6 +1521,7 @@ func TestLocalRefusesAVanishedTreeBeforeTheManifest(t *testing.T) {
 // object lies under the manifest's own prefix in the target's bucket, and
 // nothing is written under the source's files prefix.
 func TestCrossRegionLandingManifestNamesDestinationObjects(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.land(t)
@@ -1542,6 +1555,7 @@ func TestCrossRegionLandingManifestNamesDestinationObjects(t *testing.T) {
 // refuses and the move rolls back (RollbackManifestOccupied), as it does
 // for an occupied files directory.
 func TestLocalRefusesAForeignPreparedManifest(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	c := h.claim(t)
@@ -1589,6 +1603,7 @@ func moveAuthority(t *testing.T, h *landingHarness, exec string) {
 // journalled. Once authority returns, the installer completes, reusing
 // the one object the stale writer left.
 func TestPreparedBuildRechecksAuthorityBeforeEveryWrite(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	c := h.claim(t)
@@ -1651,6 +1666,7 @@ func TestPreparedBuildRechecksAuthorityBeforeEveryWrite(t *testing.T) {
 // files_manifest step: the manifest follows the placed files, the env
 // file, the timers and the columns (the step order of local, §7.6).
 func TestLocalWritesNoFilesManifestBeforeItsStep(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.landAt = "after-verify"
@@ -1724,6 +1740,7 @@ func TestLandingGenerationOf(t *testing.T) {
 
 // The target report pass keeps a landing's refusal and verdict live (G26).
 func TestTargetLiveSetCoversTheCutAndTheLanding(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	w := &movesWorker{cfg: h.landingCfg(t), mirrors: map[string]lease.MirrorStore{}, archives: map[string]verifiedArchive{p1ID: {}, "mv_other": {}}}
@@ -1749,6 +1766,7 @@ func TestTargetLiveSetCoversTheCutAndTheLanding(t *testing.T) {
 // CAS that fails, leaves the claim behind; the next pass (a fresh worker)
 // converges through movesPass alone.
 func TestLandingRestoredCatchesTheClaimUp(t *testing.T) {
+	t.Parallel()
 	t.Run("crash after the record's restored", func(t *testing.T) {
 		h := newLandingHarness(t)
 		h.flip(t)
@@ -1791,6 +1809,7 @@ func TestLandingRestoredCatchesTheClaimUp(t *testing.T) {
 // leaves the phase at configured: no transition to restored, no digest, no
 // database installed, no marker.
 func TestLandingCorruptBuildMarksRollback(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.landFault = func(point string) error {
@@ -1834,6 +1853,7 @@ func TestLandingCorruptBuildMarksRollback(t *testing.T) {
 // has it, writing nothing; a lease lost during the build stops the build
 // at the next generation write, and the replay completes.
 func TestLandingRebuildNeedsTheLease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newLandingHarness(t)
 	h.flip(t)
@@ -1867,6 +1887,7 @@ func TestLandingRebuildNeedsTheLease(t *testing.T) {
 }
 
 func TestLandingBuildStopsWhenTheLeaseIsLost(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	prefix := moves.GenerationPrefix(cutRoot, p1ID)
@@ -1908,6 +1929,7 @@ func TestLandingBuildStopsWhenTheLeaseIsLost(t *testing.T) {
 // and nothing is installed; past it after the install itself, the rollback
 // is marked and restored is never written.
 func TestLandingDeadlineBeforeTheInstallTransition(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"after-release-ready", "after-db-rename"} {
 		t.Run(point, func(t *testing.T) {
 			h := newLandingHarness(t)
@@ -1972,6 +1994,7 @@ func (r *retryingStore) PutIfAbsent(ctx context.Context, bucket, key string, bod
 // the lease's, so a lease lost while a request is in flight cancels it and
 // its retries; nothing is recorded. The replay builds afresh.
 func TestLandingBuildIsCancelledWhenTheLeaseIsLostMidRequest(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	prefix := moves.GenerationPrefix(cutRoot, p1ID)

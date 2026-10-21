@@ -22,6 +22,7 @@ import (
 )
 
 func TestClaimCompletedProducersBoundStopAndRetry(t *testing.T) {
+	t.Parallel()
 	c, req, store := claimStopFixture(t)
 	nextID := 0
 	c.NewID = func() string { nextID++; return fmt.Sprintf("stop-%d", nextID) }
@@ -137,6 +138,7 @@ func TestClaimCompletedProducersBoundStopAndRetry(t *testing.T) {
 }
 
 func TestClaimStopDisconnectedPeerCancelsPipe(t *testing.T) {
+	t.Parallel()
 	c, req, _ := claimStopFixture(t)
 	client, server := net.Pipe()
 	defer client.Close()

@@ -43,6 +43,7 @@ func failing(r *moves.TargetReport) map[string]string {
 // the claim touches uk and the source stages an archive, both pass. Each
 // injectable hook, failing, fails its own check alone.
 func TestTargetReportPassFlagsEachCheck(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newPhase1Harness(t)
 	h.start(t, "manual")
@@ -362,6 +363,7 @@ func TestLaneProbePutsAndDeletesByVersion(t *testing.T) {
 // The disk measurement (O_DIRECT on linux, synced elsewhere) and the
 // per-file sync rate both produce a usable, dated measurement.
 func TestMeasureDiskIn(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("writes and reads 64 MiB")
 	}

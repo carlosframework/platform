@@ -39,6 +39,7 @@ func plan14RecoveryRebind(t *testing.T) (*recoveryFixture, ClaimRootHTTP, *rollb
 	return f, root, disk, q
 }
 func TestPlan14RecoveryRebindAuthority(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"none", "claim etag", "stamp", "session", "generation", "op", "phase", "box", "enrollment", "record etag", "record binding", "revision", "source identity", "missing root", "missing inventory", "plain stopped report", "before commit"} {
 		t.Run(attack, func(t *testing.T) {
 			f, root, disk, q := plan14RecoveryRebind(t)

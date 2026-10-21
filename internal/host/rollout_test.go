@@ -793,6 +793,7 @@ func TestTheWorkerServingWriteIsCheapAndKeepsTheNewest(t *testing.T) {
 
 // armAlways's callback reaches the registry, through the writer.
 func TestArmAlwaysRecordsTheServingVersion(t *testing.T) {
+	t.Parallel()
 	svc, reg, dd := rolloutFixture(t, false)
 	host := "bot.internal"
 	if err := reg.Upsert(registry.Route{Host: host, Kind: "sidecar", App: "blog", Account: "bab", Status: "ready"}); err != nil {

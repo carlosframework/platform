@@ -22,6 +22,7 @@ import (
 // keyless replica is never selected (its helper would mint), a key that is
 // not the home's is refused, and the home's key is selected and named.
 func TestClaimReplicaLaunchIsGated(t *testing.T) {
+	t.Parallel()
 	homeKey := strings.Repeat("H", 43) + "="
 	for _, tc := range []struct {
 		name, config string

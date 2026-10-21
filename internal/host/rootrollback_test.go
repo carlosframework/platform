@@ -38,6 +38,7 @@ func (m *rollbackMemory) Lock(context.Context, string) (func(), error) { return 
 func (m *rollbackMemory) Close() error                                 { return nil }
 
 func TestPlan14RollbackCapability(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"crash", "unit identity", "etag", "missing", "stale", "later process", "settled", "operator stopped", "wrong link", "bad executable", "failed restart result", "missing journal", "different attempt", "capability attempt", "spent", "capture write"} {
 		t.Run(attack, func(t *testing.T) {
 			e, rt, u, c, pub := plan14AdoptionFixture(t)
@@ -166,6 +167,7 @@ func (m *rollbackMemory) Names() ([]string, error) {
 }
 
 func TestPlan14RollbackAttemptSettles(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []bool{false, true} {
 		t.Run(map[bool]string{false: "success", true: "terminal"}[failure], func(t *testing.T) {
 			e, rt, u, c, pub := plan14AdoptionFixture(t)

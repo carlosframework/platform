@@ -26,6 +26,7 @@ type restartRequestProcessFixture struct {
 }
 
 func TestPlan14RootRestartProductionCrash(t *testing.T) {
+	t.Parallel()
 	if boundary := os.Getenv("PLAN14_REQUEST_CRASH"); boundary != "" {
 		dir := os.Getenv("PLAN14_REQUEST_DIR")
 		f := newRestartConsumptionFixture(t)

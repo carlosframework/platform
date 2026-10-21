@@ -135,6 +135,7 @@ func TestSystemLegFetchesVerifiesAndRequestsAfterTheSpread(t *testing.T) {
 }
 
 func TestSystemLegRetouchesUntilRootAnswers(t *testing.T) {
+	t.Parallel()
 	f := newLegFixture(t, "stable", "v1")
 	f.promote("v2", []byte("x"), 0)
 	f.leg.observe(context.Background())

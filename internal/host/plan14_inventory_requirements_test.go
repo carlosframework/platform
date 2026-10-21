@@ -15,6 +15,7 @@ import (
 )
 
 func TestPlan14InventoryRequirementsRegistration(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"stateful", "service"} {
 		t.Run(kind, func(t *testing.T) {
 			f, root, q := plan14InstallRegistration(t, hostclaim.KindServing, "")

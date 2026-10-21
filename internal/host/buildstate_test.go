@@ -151,6 +151,7 @@ func mustEtag(t *testing.T, s release.Store, key string) string {
 }
 
 func TestALockAloneIsNotAReplica(t *testing.T) {
+	t.Parallel()
 	b, s, reg := testBuildStates(t)
 	ctx := context.Background()
 	if _, err := s.Put(ctx, "inst/a.example.com/lock.json", []byte("{}"), ""); err != nil {
@@ -427,6 +428,7 @@ func TestClaimsOnUsesTheHolderLocationInTheActorBucket(t *testing.T) {
 // failure and keeps its last state; it never falls back to the hibernate
 // prefix, even when an object sits there.
 func TestAnUnreadableClaimIsAReadError(t *testing.T) {
+	t.Parallel()
 	for name, read := range map[string]func(context.Context, string) (hostclaim.Observed, error){
 		"unreadable": func(context.Context, string) (hostclaim.Observed, error) {
 			return hostclaim.Observed{}, errors.New("bucket blip")
@@ -1132,6 +1134,7 @@ func (e *budgetEater) Get(ctx context.Context, key string) ([]byte, string, erro
 // starve the same tail every pass. Each refreshAll starts at the first host
 // the last one did not reach, so every host is reached in turn.
 func TestRefreshAllRotatesPastWhereTheLastOneStopped(t *testing.T) {
+	t.Parallel()
 	b, s, reg := testBuildStates(t)
 	for _, h := range []string{"b.example.com", "c.example.com"} {
 		if err := reg.Upsert(registry.Route{Host: h, Kind: "instance", App: "km", Hibernate: true, Socket: "/run/carlos/" + h + ".sock"}); err != nil {

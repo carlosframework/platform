@@ -104,6 +104,7 @@ func TestPlan14OrdinaryDispatchSourceGap(t *testing.T) {
 }
 
 func TestPlan14NamedRecordDispatch(t *testing.T) {
+	t.Parallel()
 	e, rt, u, _, _ := plan14AdoptionFixture(t)
 	source := productionProofBindingSource(e.store, u, u.opt)
 	need, err := source.needsRestart(t.Context(), rt)

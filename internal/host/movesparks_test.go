@@ -140,6 +140,7 @@ func (h *finalHarness) done(t *testing.T) {
 // acknowledged; a restarted worker at T + 17 min + 1 s acknowledges, and
 // the scope it acknowledged is still T's (quiet_after = T + H).
 func TestStagingParkAcknowledgesAtSealBoundPlusH(t *testing.T) {
+	t.Parallel()
 	h := newCloseHarness(t)
 	h.land(t)
 	h.committedAndOpen(t)
@@ -194,6 +195,7 @@ func TestStagingParkAcknowledgesAtSealBoundPlusH(t *testing.T) {
 // location park is owed; once both parks are acknowledged the claim is
 // serving under uk-box and the record at rest in uk.
 func TestCloseWaitsForBothObligations(t *testing.T) {
+	t.Parallel()
 	h := newCloseHarness(t)
 	h.land(t)
 	h.committedAndOpen(t)
@@ -246,6 +248,7 @@ func TestCloseWaitsForBothObligations(t *testing.T) {
 // TestRecordFirstCloseCrashIsFinishedByThePass). Without a crash the same
 // pass releases.
 func TestCloseIsRecordFirst(t *testing.T) {
+	t.Parallel()
 	h := newCloseHarness(t)
 	h.land(t)
 	h.sourcePass(t)
@@ -289,6 +292,7 @@ func TestCloseIsRecordFirst(t *testing.T) {
 // 5): the source's pass that stamps source_parked_at closes too when the
 // target has opened and both parks are already acknowledged.
 func TestTheSourceClosesWhenItFinishesLast(t *testing.T) {
+	t.Parallel()
 	h := newCloseHarness(t)
 	h.landFault = func(point string) error {
 		if point == "after-close-record" {
@@ -315,6 +319,7 @@ func TestTheSourceClosesWhenItFinishesLast(t *testing.T) {
 // of the box and the console commits first writes the same obligations,
 // byte for byte, and the other's replay is no change.
 func TestConsoleCommitMatchesTheBoxs(t *testing.T) {
+	t.Parallel()
 	h, _ := probedLanding(t)
 	var pre *hostclaim.Claim
 	h.landFault = func(point string) error {
@@ -371,6 +376,7 @@ func TestConsoleCommitMatchesTheBoxs(t *testing.T) {
 // record read fresh there, so authority that changes before it renames
 // nothing at the live paths and journals no plan.
 func TestSourceFinalizationRenameIsGuarded(t *testing.T) {
+	t.Parallel()
 	for name, change := range map[string]func(t *testing.T, h *finalHarness){
 		"the claim's executor is this box again": func(t *testing.T, h *finalHarness) {
 			rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) { c.Op.Exec = "ie-box" })

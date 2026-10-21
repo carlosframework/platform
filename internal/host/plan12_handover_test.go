@@ -135,6 +135,7 @@ func plan12Handover(t *testing.T, kind, mode string) (*recoveryFixture, hostclai
 	return f, o, h
 }
 func TestPlan12RecoveryPredecessorEvidence(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{hostclaim.KindRestoring} {
 		for _, mode := range []string{"stop", "loss", "fence", "wrong-session", "wrong-op", "wrong-loss-op", "unverified-fence"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
@@ -205,6 +206,7 @@ func TestPlan12RecoveryLocalRouting(t *testing.T) {
 }
 
 func TestPlan12ConsumedFenceSurvivesRosterChange(t *testing.T) {
+	t.Parallel()
 	f, o, h := plan12Handover(t, hostclaim.KindRestoring, "fence")
 	rb := "rb_abcdefghijklmnopqrstuvwxyz"
 	var ref hostclaim.FenceRef
