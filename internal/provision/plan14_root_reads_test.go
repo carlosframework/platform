@@ -1024,6 +1024,16 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "a42b90d7a5c440ae8d94981fa3d80f46891e676ed0783574e193afc3534fef1a"
+	// Paul approved this scoped inventory update on 2026-10-21. The final
+	// independent branch review remains pending. Preserve the prior freeze
+	// before adding the five console entries and six source envelopes.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-scan-demand-revival.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "a21dba12b0f3cd0811c624ec352d6ff5c46936ef0da1d4ce9d31cdd13cc0f262"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

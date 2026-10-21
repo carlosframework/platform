@@ -190,29 +190,78 @@ func claimRawDeleteScanResults(ctx context.Context, s release.Store, acct, app s
 // ModLister is optional (release/store.go:161), exactly as storagePass treats
 // SizeLister: a store that cannot answer is skipped, not an error — the caller
 // logs once rather than failing a tick over a capability a test fake lacks.
-func claimRawCollectScanResults(ctx context.Context, s release.Store, acct, app string, before time.Time) (int, error) {
+//
+// The listing and the age filter run outside any operation; the app mutation
+// objstore.CollectScanResults is entered only when at least one result is
+// past its TTL. This runs once per visited app per tick and once per app at
+// boot, and an exclusive operation for an app with nothing to delete would
+// be most of them.
+func CollectScanResults(ctx context.Context, s release.Store, acct, app string, before time.Time) (int, error) {
+	expired, err := expiredScanResults(ctx, s, acct, app, before)
+	if err != nil || len(expired) == 0 {
+		return 0, err
+	}
+	revisions := make(map[string]string, len(expired))
+	for _, key := range expired {
+		_, etag, err := s.Get(ctx, key)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		revisions[key] = etag
+	}
+	if len(revisions) == 0 {
+		return 0, nil
+	}
+	n := 0
+	err = release.WithAppMutation(ctx, s, acct, app, "objstore.CollectScanResults", func(ctx context.Context) error {
+		// Recheck age after acquiring authority, and delete only the revision
+		// observed earlier. A replacement also survives with claims disabled.
+		stillExpired, err := expiredScanResults(ctx, s, acct, app, before)
+		if err != nil {
+			return err
+		}
+		for _, k := range stillExpired {
+			etag, observed := revisions[k]
+			if !observed {
+				continue
+			}
+			err := release.DeleteIfMatch(ctx, s, k, etag)
+			if errors.Is(err, release.ErrCASConflict) || errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	return n, err
+}
+
+// expiredScanResults names an app's results modified before the cut-off.
+func expiredScanResults(ctx context.Context, s release.Store, acct, app string, before time.Time) ([]string, error) {
 	ml, ok := s.(release.ModLister)
 	if !ok {
-		return 0, ErrNoModLister
+		return nil, ErrNoModLister
 	}
 	entries, err := ml.ListMod(ctx, ScanResultsPrefix(acct, app))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return nil, nil
 		}
-		return 0, err
+		return nil, err
 	}
-	n := 0
+	var expired []string
 	for _, e := range entries {
-		if !e.Mod.Before(before) {
-			continue
+		if e.Mod.Before(before) {
+			expired = append(expired, e.Key)
 		}
-		if err := s.Delete(ctx, e.Key); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return n, err
-		}
-		n++
 	}
-	return n, nil
+	return expired, nil
 }
 
 // ErrNoModLister is a store that cannot rank by modification time. The caller
@@ -220,13 +269,6 @@ func claimRawCollectScanResults(ctx context.Context, s release.Store, acct, app 
 // capability as a failure.
 var ErrNoModLister = errors.New("objstore: this store cannot list modification times")
 
-func CollectScanResults(ctx context.Context, s release.Store, acct, app string, before time.Time) (claimResult0 int, claimResult1 error) {
-	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.CollectScanResults", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawCollectScanResults(claimContext, s, acct, app, before)
-		return claimResult1
-	})
-	return
-}
 func DeleteScanResult(ctx context.Context, s release.Store, acct, app, objectKey string) (claimResult0 error) {
 	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "objstore.DeleteScanResult", func(claimContext context.Context) error {
 		claimResult0 = claimRawDeleteScanResult(claimContext, s, acct, app, objectKey)

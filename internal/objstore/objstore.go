@@ -113,9 +113,12 @@ type ScanEnabled struct {
 // off` clear a deny on a deployment with no engine built. A bool here would
 // mean unsetting CARLOS_STORE_SCANNER left every enforcing store unrepairable.
 type ScanBlock struct {
-	Requested *ScanRequested `json:"requested,omitempty"`
-	Enabled   *ScanEnabled   `json:"enabled,omitempty"`
-	Enforce   *DenyTag       `json:"enforce,omitempty"`
+	Requested         *ScanRequested `json:"requested,omitempty"`
+	Enabled           *ScanEnabled   `json:"enabled,omitempty"`
+	Enforce           *DenyTag       `json:"enforce,omitempty"`
+	WebhookKeyID      string         `json:"webhook_key_id,omitempty"`
+	WebhookGen        int            `json:"webhook_gen,omitempty"`
+	WebhookConfigHash string         `json:"webhook_config_hash,omitempty"`
 }
 
 // Record is apps/<acct>/<app>/store.json — three blocks for three actors

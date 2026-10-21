@@ -216,6 +216,10 @@ var claimReadProbes = map[string]claimProbe{
 		"/api/cli/apps/bab/titogo/store", `"app":"titogo"`, `"entitlement"`),
 	"route GET /api/cli/apps/{account}/{app}/store/scan": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.scanGranted(t) },
 		"/api/cli/apps/bab/titogo/store/scan", `"app":"titogo"`, `"scanning"`),
+	"route GET /api/cli/apps/{account}/{app}/store/scan/object": claimAPIRead(func(t *testing.T, cx *claimCase) {
+		cx.scanObjectStaged(t)
+		cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/titogo/store/scan/sweep", `{}`, http.StatusOK)
+	}, "/api/cli/apps/bab/titogo/store/scan/object?key=claim-fixture.txt", `"state":"clean"`),
 	"route GET /api/cli/apps/{account}/{app}/tags":           claimAPIRead(claimWorldTag, "/api/cli/apps/bab/kass/tags", `"version":"0.1.0"`),
 	"route GET /api/cli/apps/{account}/{app}/tags/{version}": claimAPIRead(claimWorldTag, "/api/cli/apps/bab/kass/tags/0.1.0", `"version":"0.1.0"`, `"changelog":"census"`),
 	"route GET /api/cli/apps/{account}/{app}/version-target": claimAPIRead(nil, "/api/cli/apps/bab/titogo/version-target", `"target"`),

@@ -136,7 +136,7 @@ func systemUnknownVerbMessage(args, rest []string) string {
 func systemUsage() {
 	fmt.Fprint(os.Stderr, `usage: carlos system <verb> [flags]
        carlos system router <verb> [flags]
-       carlos system antivirus <status|enable|disable> [flags]
+       carlos system antivirus <status|enable|disable|rotate-webhook-key> [flags]
        carlos system geoip <publish|status|off> [flags]
        carlos system seeds-floor publish --min-release <release>
        carlos system legacy-routes assign --name <name> --to <account>/<app>
@@ -190,6 +190,11 @@ Deployment-wide settings (CARLOS_STORE_OPERATORS):
   antivirus disable   turn it off. Takes effect on the next tick — no restart,
                       which is the point of the switch living in a record
                       rather than in the unit file.
+  antivirus rotate-webhook-key
+                      deliver the current master-derived callback secret to
+                      every scanning-enabled app, one bounded batch at a
+                      time. Skips apps already on that key, restarts the
+                      rest, and is safe to run again.
 
 Platform GeoIP (ops account owners and CARLOS_SYSTEM_OPERATORS):
 
@@ -592,7 +597,7 @@ func runSystemAntivirusVerb(rest []string) {
 		os.Exit(2)
 	}
 	switch rest[0] {
-	case "status", "enable", "disable":
+	case "status", "enable", "disable", "rotate-webhook-key":
 		runSystemAntivirus(rest[1:], rest[0])
 	default:
 		fmt.Fprintf(os.Stderr, "system antivirus: unknown verb %q\n\n", rest[0])
@@ -620,6 +625,22 @@ func runSystemAntivirus(args []string, verb string) {
 		res, err = sess.systemAntivirusSet(ctx, true)
 	case "disable":
 		res, err = sess.systemAntivirusSet(ctx, false)
+	case "rotate-webhook-key":
+		warnf(stdout, "this rotation restarts every scanning-enabled app whose callback secret changes")
+		for {
+			rotated, rotateErr := sess.systemWebhookRotate(ctx)
+			if rotateErr != nil {
+				log.Fatalf("system antivirus %s: %v", verb, rotateErr)
+			}
+			fmt.Fprintf(stdout, "rotated callback secrets for %d apps; %d remain\n", rotated.Rotated, rotated.Remaining)
+			if rotated.Remaining == 0 {
+				break
+			}
+			if rotated.Rotated == 0 {
+				time.Sleep(2 * time.Second)
+			}
+		}
+		return
 	}
 	if err != nil {
 		log.Fatalf("system antivirus %s: %v", verb, err)
@@ -634,6 +655,7 @@ func runSystemAntivirus(args []string, verb string) {
 func printSystemAntivirus(w io.Writer, res apiSystemAntivirusReply) {
 	c := colorFor(w)
 	fmt.Fprintf(w, "%s\n", c.head("object scanning, deployment-wide"))
+	fmt.Fprintf(w, "Apps with queued scans: %d\n", res.QueueAppsWithWork)
 
 	if !res.Wired {
 		warnf(w, "no engine is wired on this deployment — an operator sets CARLOS_CLAMD_ADDR")

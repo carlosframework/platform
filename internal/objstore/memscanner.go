@@ -10,6 +10,8 @@ import (
 // MemProvisioner: no network, no clamd, and a failure hook so a test can make
 // any single method fail once and prove the walk survives it.
 type MemScanner struct {
+	// onStatus is OnStatus's hook; see its comment.
+	onStatus func()
 	mu       sync.Mutex
 	enabled  map[string]bool
 	verdicts map[string]scanRecord
@@ -84,10 +86,32 @@ func (s *MemScanner) Unrecordable(key string) {
 	s.unrecordable[key] = true
 }
 
+// OnStatus installs a hook that runs at the top of Status, BEFORE any lock is
+// taken, so a test can make something else happen while a caller is mid-read.
+//
+// It exists for one assertion that has no other seam: the status door
+// registers its long-poll waiter before its first read, and the only way to
+// catch the opposite order is to run a drain inside that read. The hook must
+// not re-enter the scanner (Status will be called again beneath it), so a test
+// uses sync.Once.
+func (s *MemScanner) OnStatus(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onStatus = f
+}
+
 // Status answers about the CURRENT version, and reports what the record SAYS
 // — denied and failed included. The re-issue rule below is Verdict's, and
 // applying it here would make a failed scan read as pending forever.
 func (s *MemScanner) Status(ctx context.Context, bucket, key string) (Verdict, ScanObject, error) {
+	// The hook runs unlocked, or anything it does that touches this scanner
+	// deadlocks against the lock taken below.
+	s.mu.Lock()
+	hook := s.onStatus
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.takeFailure("Status"); err != nil {

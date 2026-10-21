@@ -511,6 +511,7 @@ func storeArmed(t *testing.T, code string) (*consoleFixture, *objstore.MemProvis
 	fx.srv.cfg.SecretsPub = pub
 	fx.srv.cfg.StoreProvisioner = fake
 	fx.srv.cfg.StoreDeployment = objstore.Deployment{Backend: "mem", Region: "eu-west-1", BucketPrefix: "carlos-"}
+	fx.srv.cfg.CallbackSigner = callbackTestSigner(t, "test-current-webhook-master", "")
 	// Spelled with different capitals on purpose: an operator list is typed by
 	// a human into a unit file, and addresses are case-insensitive.
 	fx.srv.cfg.StoreOperators = []string{"Alice@Keymail.dev"}

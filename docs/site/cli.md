@@ -1451,6 +1451,45 @@ Setting `CARLOS_CLAMD_ADDR` without `CARLOS_STORE_BACKEND` is refused at boot. A
 Wiring an engine is not the same as switching scanning on. The deployment-wide
 switch is `carlos system antivirus` — see [carlos system](#carlos-system).
 
+##### Request one object
+
+`carlos store scan request` opts a store into scanning. To request a scan for one uploaded object, your app calls the scan API with an app-scoped `service` credential. The account owner creates that credential:
+
+```sh
+carlos services create --account example --app hello --role service upload-scanner
+```
+
+##### Requesting a scan
+
+Send the credential's bearer token with both requests:
+
+```http
+POST /api/cli/apps/{account}/{app}/store/scan/object
+{"key":"uploads/report.pdf"}
+```
+
+```http
+GET /api/cli/apps/{account}/{app}/store/scan/object?key=uploads/report.pdf&wait=30s
+```
+
+A separate worker checks for requests every 30 seconds, with a work limit per app. Busy queues can take longer. `carlos store scan status` reports bucket-sweep coverage; use the object endpoint for this upload's result. See [Receiving scan results](/docs/scan-callbacks).
+
+##### Before scanning
+
+The API scans the app's default store. It has no environment-store selector. The store must be provisioned, scanning must be enabled for the deployment, and a member's plaintext request must have been granted by an operator.
+
+##### Callback keys
+
+Polling works without callback keys. For callbacks, set `CARLOS_SCAN_WEBHOOK_KEY` to a newly generated 32-byte secret encoded as hex. The per-app callback secret delivered to your app is also hex-encoded; decode it before verifying signatures.
+
+An operator replaces one app's callback secret with:
+
+```sh
+carlos store scan rotate-webhook-key --app hello
+```
+
+This changes only `hello`. A scan grant can also deliver a callback secret. Delivering changed config restarts affected apps.
+
 ### carlos relay
 
 A STUN and TURN relay the platform runs for your app's WebRTC calls, so a
@@ -2194,6 +2233,16 @@ where no scan can run.
 Deployment operators only (`CARLOS_STORE_OPERATORS`). Enabling scans nothing by
 itself — a member still requests scanning for their app and an operator still
 grants it per store.
+
+##### Deployment-wide callback rotation
+
+After configuring a new `CARLOS_SCAN_WEBHOOK_KEY`, keep the old key in `CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS` during rotation and run:
+
+```sh
+carlos system antivirus rotate-webhook-key
+```
+
+The CLI delivers secrets in bounded batches until complete. It does not create or change the master key. Apps whose delivered secret changes restart. The current and previous master keys must differ; a previous key without a current key is refused.
 
 #### Platform GeoIP
 

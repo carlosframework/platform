@@ -102,6 +102,20 @@ func TestSystemAntivirusStatusSeparatesWiringFromPolicy(t *testing.T) {
 	}
 }
 
+func TestSystemAntivirusStatusReportsQueueAppsWithWork(t *testing.T) {
+	fx, token := systemArmed(t, "code-sys-queue-depth")
+	fx.srv.scanQueue.Bump(objstore.AppRef{Account: fixtureAcct, App: fixtureApp})
+	fx.srv.scanQueue.Bump(objstore.AppRef{Account: fixtureAcct, App: "second"})
+
+	status, out := getJSON(t, fx.ts.URL+systemAntivirusURL, token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if got := int(out["queue_apps_with_work"].(float64)); got != 2 {
+		t.Fatalf("queue_apps_with_work = %d, want 2", got)
+	}
+}
+
 // The record is the audit trail: who turned it on, and when.
 func TestSystemAntivirusRecordsWhoAndWhen(t *testing.T) {
 	fx, token := systemArmed(t, "code-sys-audit")

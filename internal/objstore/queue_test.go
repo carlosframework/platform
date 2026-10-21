@@ -491,8 +491,19 @@ func TestDrainAppDropsGoneObjects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a vanished object failed the drain: %v", err)
 	}
-	if len(done) != 0 {
-		t.Fatalf("outcomes for an object that is not there: %+v", done)
+	// IT IS AN OUTCOME, and this test used to assert the opposite. "There is
+	// no such object" is the honest answer to the question the app asked, and
+	// reporting nothing meant a long-poll parked on that key sat out its whole
+	// window for an answer that had already been settled — the drain deleted
+	// the item silently and woke nobody.
+	if len(done) != 1 {
+		t.Fatalf("outcomes = %+v, want the one that says the object is gone", done)
+	}
+	if !done[0].Gone {
+		t.Errorf("outcome %+v is not marked Gone, so a caller cannot tell it from a verdict", done[0])
+	}
+	if done[0].Verdict != "" || done[0].Recorded || done[0].Scanned {
+		t.Errorf("a gone object produced a verdict-shaped outcome: %+v", done[0])
 	}
 	left, _ := s.List(ctx, QueuePrefix("bab", "titogo"))
 	if len(left) != 0 {
@@ -658,7 +669,7 @@ func TestDrainAppKeepsItemOnTransientReadError(t *testing.T) {
 }
 
 // The record itself failing to read is reversible too, and it is the SIBLING
-// of the check above: queuePermitted honours "absence, not error" for the
+// of the check above: QueuePermitted honours "absence, not error" for the
 // record, and an earlier draft honoured it there and nowhere else.
 func TestDrainAppKeepsItemsOnRecordReadError(t *testing.T) {
 	ctx := context.Background()
@@ -839,11 +850,18 @@ func TestResultObjectNotWrittenUnderPurgedPrefix(t *testing.T) {
 	sc.Unrecordable(objectName(0)) // the ten-tag cap, in production
 	enqueueN(t, s, idx, 1)
 
-	// The teardown lands between the drain's own consent check (the first read
-	// of store.json) and drainOne's re-read before writing (the second). The
-	// re-read is the guard; without it the create-only write SUCCEEDS under a
-	// prefix nothing will ever list again.
-	staged := &recordRaceStore{Store: s, key: Key("bab", "titogo"), before: 2, race: func() {
+	// The teardown lands between the PER-OBJECT consent check (the second read
+	// of store.json, added when a review pointed out that one check per page
+	// is not one check per object) and drainOne's re-read before writing (the
+	// third). The re-read is the guard being tested here; without it the
+	// create-only write SUCCEEDS under a prefix nothing will ever list again.
+	//
+	// The count is 3 rather than 2 because there are now three reads of this
+	// key in a drain, not two. If it ever drifts again, the tell is this test
+	// failing with ErrQueueNotPermitted — that means the race moved to an
+	// EARLIER guard, which is the case TestPurgeBeforeTheObjectIsReadIsRefused
+	// below covers on purpose.
+	staged := &recordRaceStore{Store: s, key: Key("bab", "titogo"), before: 3, race: func() {
 		// What PurgeApp leaves behind: the prefix, emptied. Done directly
 		// because PurgeApp itself refuses over a provisioned record, and the
 		// teardown that clears it is not what this test is about.
@@ -859,15 +877,70 @@ func TestResultObjectNotWrittenUnderPurgedPrefix(t *testing.T) {
 		}
 	}}
 
-	if _, _, err := DrainApp(ctx, staged, sc, idx, "bab", "titogo", 10, time.Now()); err != nil {
-		t.Fatalf("drain: %v", err)
+	done, _, err := DrainApp(ctx, staged, sc, idx, "bab", "titogo", 10, time.Now())
+	// REPORTED, not swallowed. The first version returned (out, nil) here, so
+	// the drain read the group as a success: it deleted the items, put an
+	// outcome in done, and carried on scanning the rest of the page knowing
+	// consent was gone. The outcome it produced had Recorded false with no
+	// result object behind it, which task 16 would have turned into a callback
+	// saying "clean" about an object the status door answers "pending" about
+	// forever.
+	if !errors.Is(err, ErrQueueNotPermitted) {
+		t.Fatalf("drain err = %v, want ErrQueueNotPermitted", err)
 	}
-	left, err := s.List(ctx, release.AppPrefix("bab", "titogo"))
-	if err != nil {
-		t.Fatal(err)
+	if len(done) != 0 {
+		t.Errorf("done carries %d outcome(s) for a store that may not be scanned: %+v", len(done), done)
+	}
+	left, lerr := s.List(ctx, release.AppPrefix("bab", "titogo"))
+	if lerr != nil {
+		t.Fatal(lerr)
 	}
 	if len(left) != 0 {
 		t.Fatalf("the purged app's prefix still holds %v — its name can never be claimed again", left)
+	}
+}
+
+// TestPurgeBeforeTheObjectIsReadIsRefused is the guard the per-object consent
+// check adds, and it is the better of the two outcomes: the teardown lands
+// before this object's bytes are read at all, so nothing is fetched, nothing
+// is scanned and no result can be stranded.
+//
+// The page-level check alone could not do this. It runs once and then the loop
+// reads up to fifty objects, so a purge — or a revoked grant, or a member
+// re-attesting the store as client-encrypted — was honoured only from the next
+// tick, and every object still in the page was read under a consent that had
+// already been withdrawn. Found by an external security review.
+func TestPurgeBeforeTheObjectIsReadIsRefused(t *testing.T) {
+	ctx := context.Background()
+	s, sc, idx, _ := queueFixture(t, 1)
+	enqueueN(t, s, idx, 1)
+
+	staged := &recordRaceStore{Store: s, key: Key("bab", "titogo"), before: 2, race: func() {
+		keys, err := s.List(ctx, release.AppPrefix("bab", "titogo"))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		for _, k := range keys {
+			if err := s.Delete(ctx, k); err != nil {
+				t.Error(err)
+			}
+		}
+	}}
+
+	_, _, err := DrainApp(ctx, staged, sc, idx, "bab", "titogo", 10, time.Now())
+	if !errors.Is(err, ErrQueueNotPermitted) {
+		t.Fatalf("err = %v, want ErrQueueNotPermitted — consent was gone before this object was read", err)
+	}
+	if n := sc.Scans(objectName(0)); n != 0 {
+		t.Errorf("scanned %d time(s) after consent was withdrawn mid-page", n)
+	}
+	left, lerr := s.List(ctx, release.AppPrefix("bab", "titogo"))
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(left) != 0 {
+		t.Fatalf("the purged app's prefix still holds %v", left)
 	}
 }
 
@@ -894,4 +967,390 @@ func (r *recordRaceStore) Get(ctx context.Context, key string) ([]byte, string, 
 
 func (r *recordRaceStore) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
 	return r.Store.(release.PageLister).ListPage(ctx, prefix, startAfter, limit)
+}
+
+// THE CONSENT CHAIN IS ONE FUNCTION AND THIS IS THE TABLE THAT SAYS SO.
+//
+// Spec §5.1.1: the enqueue door and the drain must both refuse unless every
+// link holds, and the reason they must not drift is that they have different
+// consequences for the same answer — the door turns it into an HTTP state, the
+// drain turns it into keep-or-delete (§7.5). A bool cannot carry that. It has
+// already been a bool through ten tasks, and every caller reconstructed the
+// reason from the record it was handed back, which is exactly the shape where
+// two callers start disagreeing.
+//
+// So the refusal is named, and the two consequences are read off the name. The
+// split this asserts is §7.5's, verbatim: everything upstream of the
+// deployment switch is permanent, because none of it can change back in a way
+// that makes THIS item useful; the switch itself is reversible, because an
+// operator turns it on again and the item is still worth draining.
+func TestQueueRefusalNamesEachLinkAndItsConsequence(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		// break mutates a fully permitted fixture to snap one link.
+		snap      func(t *testing.T, s release.Store)
+		want      QueueRefusal
+		permanent bool
+	}{
+		{
+			name: "nothing is broken",
+			snap: func(*testing.T, release.Store) {},
+			want: RefusalNone,
+		},
+		{
+			name: "the store was never granted",
+			snap: func(t *testing.T, s release.Store) {
+				mutateRecord(t, s, func(r *Record) { r.Provisioned = nil })
+			},
+			want: RefusalNotGranted, permanent: true,
+		},
+		{
+			name: "the app is in the trash",
+			snap: func(t *testing.T, s release.Store) {
+				if err := release.TrashApp(ctx, s, "bab", "titogo", "op@example.com", time.Now().UTC()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: RefusalTrashed, permanent: true,
+		},
+		{
+			name: "the member never requested scanning",
+			snap: func(t *testing.T, s release.Store) {
+				mutateRecord(t, s, func(r *Record) { r.Scanning.Requested = nil })
+			},
+			want: RefusalNotRequested, permanent: true,
+		},
+		{
+			name: "the member attested the store client-encrypted",
+			snap: func(t *testing.T, s release.Store) {
+				mutateRecord(t, s, func(r *Record) { r.Scanning.Requested.Encrypted = true })
+			},
+			want: RefusalEncrypted, permanent: true,
+		},
+		{
+			name: "the operator never granted scanning",
+			snap: func(t *testing.T, s release.Store) {
+				mutateRecord(t, s, func(r *Record) { r.Scanning.Enabled = nil })
+			},
+			want: RefusalNotEnabled, permanent: true,
+		},
+		{
+			// The one reversible link, and the reason Permanent() exists at
+			// all: an operator runs `carlos system antivirus enable` and every
+			// item still in the queue is worth draining. Delete these and a
+			// deployment that was off for ten minutes loses a tenant's
+			// accepted requests.
+			name: "the deployment switch is off",
+			snap: func(t *testing.T, s release.Store) {
+				disableDeployment(t, s)
+			},
+			want: RefusalDisabled, permanent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, _ := queueFixture(t, 1)
+			tc.snap(t, s)
+
+			rec, refusal, err := QueuePermitted(ctx, s, "bab", "titogo")
+			if err != nil {
+				t.Fatalf("QueuePermitted: %v", err)
+			}
+			if refusal != tc.want {
+				t.Fatalf("refusal = %q, want %q", refusal, tc.want)
+			}
+			if refusal.Permanent() != tc.permanent {
+				t.Fatalf("%q.Permanent() = %v, want %v — this decides whether the drain deletes the item or keeps it (§7.5)",
+					refusal, refusal.Permanent(), tc.permanent)
+			}
+			if tc.want == RefusalNone && rec == nil {
+				t.Fatal("a permitted app came back with no record")
+			}
+		})
+	}
+}
+
+// RefusalNone must never be Permanent: "keep going" is not a deletion reason,
+// and a Permanent() written as `r != RefusalDisabled` would say it was.
+func TestPermittedIsNotAPermanentRefusal(t *testing.T) {
+	if RefusalNone.Permanent() {
+		t.Fatal("RefusalNone.Permanent() is true — the drain would delete every item it was allowed to scan")
+	}
+}
+
+// A READ ERROR IS NOT A REFUSAL. It has no name in the chain because nothing
+// about consent was learned: §7.5's "deletion is driven by absence, never by
+// error". The error comes back as an error, and the refusal stays empty — so a
+// caller that forgets to check err cannot mistake a bad bucket moment for
+// permission, and equally cannot mistake it for a permanent no.
+func TestQueuePermittedReportsAReadErrorAsAnError(t *testing.T) {
+	s, _, _, _ := queueFixture(t, 1)
+	broken := &queueStore{Store: s, failGetKey: "apps/bab/titogo/store.json"}
+
+	rec, refusal, err := QueuePermitted(context.Background(), broken, "bab", "titogo")
+	if err == nil {
+		t.Fatal("a failing store.json read came back as a clean answer")
+	}
+	if refusal != RefusalNone {
+		t.Fatalf("refusal = %q on a read error, want the empty refusal — a named refusal here would be deleted on (§7.5)", refusal)
+	}
+	if rec != nil {
+		t.Fatal("a record came back from a read that failed")
+	}
+}
+
+// mutateRecord reads, edits and writes back one store.json with the real
+// etag, so a test can snap exactly one link of the consent chain and leave
+// every other link intact.
+func mutateRecord(t *testing.T, s release.Store, edit func(*Record)) {
+	t.Helper()
+	ctx := context.Background()
+	rec, etag, err := Get(ctx, s, "bab", "titogo")
+	if err != nil || rec == nil {
+		t.Fatalf("re-read the record: %+v, %v", rec, err)
+	}
+	edit(rec)
+	if _, err := Put(ctx, s, "bab", "titogo", rec, etag); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// disableDeployment turns the deployment switch off the way `carlos system
+// antivirus disable` does — the record, not an env var.
+func disableDeployment(t *testing.T, s release.Store) {
+	t.Helper()
+	ctx := context.Background()
+	av, etag, err := release.GetAntivirus(ctx, s)
+	if err != nil || av == nil {
+		t.Fatalf("antivirus record: %+v, %v", av, err)
+	}
+	av.Enabled = false
+	if _, err := release.PutAntivirus(ctx, s, av, etag); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readErrorStore fails Get for one exact key, and behaves for everything else.
+// A transient bad moment on one object, which is the case §7.5 separates from
+// absence.
+type readErrorStore struct {
+	release.Store
+	key string
+	err error
+}
+
+func (r *readErrorStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == r.key {
+		return nil, "", r.err
+	}
+	return r.Store.Get(ctx, key)
+}
+
+// TestRebuildKeepsAnItemItCouldNotRead pins the claim RebuildQueue's own
+// comment makes and nothing tested: a STORE error is the store having a bad
+// moment, so the item counts as live and the index still points at it.
+//
+// The opposite — treating an unreadable item as gone — silently strands it,
+// because this rebuild is the only thing that would ever have listed that
+// prefix again. §7.5's rule is that deletion is driven by absence, never by
+// error, and this is that rule on the read side.
+func TestRebuildKeepsAnItemItCouldNotRead(t *testing.T) {
+	ctx := context.Background()
+	s, _, idx, _ := queueFixture(t, 1)
+	enqueueN(t, s, idx, 1)
+
+	keys, err := s.List(ctx, QueuePrefix("bab", "titogo"))
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("staging: %v %v", keys, err)
+	}
+	broken := &readErrorStore{Store: s, key: keys[0], err: errors.New("s3 had a moment")}
+
+	fresh := NewQueueIndex()
+	live, err := RebuildQueue(ctx, broken, fresh, "bab", "titogo", time.Now())
+	if err != nil {
+		t.Fatalf("a read error failed the whole rebuild: %v", err)
+	}
+	if live != 1 {
+		t.Errorf("live = %d, want 1 — an item we could not read is not an item we know is gone", live)
+	}
+	if fresh.Len() != 1 {
+		t.Error("the index does not point at the app, so nothing will ever list that prefix again")
+	}
+	left, lerr := s.List(ctx, QueuePrefix("bab", "titogo"))
+	if lerr != nil || len(left) != 1 {
+		t.Errorf("the item was deleted on a store error: %v %v", left, lerr)
+	}
+}
+
+// TestRebuildStillIndexesWhenADeleteFails is the blocker an adversarial review
+// found: the bump used to happen only on the success path, so one failed
+// Delete of an EXPIRED item returned early and left the app's LIVE items with
+// nothing pointing at them — until the next restart, since this pass is the
+// only thing that collects a stranded item.
+func TestRebuildStillIndexesWhenADeleteFails(t *testing.T) {
+	ctx := context.Background()
+	s, _, idx, _ := queueFixture(t, 2)
+
+	// One expired item and one live one.
+	if _, err := Enqueue(ctx, s, idx, "bab", "titogo",
+		&QueueItem{Key: objectName(0), By: "app"}, time.Now().Add(-QueueTTL-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Enqueue(ctx, s, idx, "bab", "titogo",
+		&QueueItem{Key: objectName(1), By: "app"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	broken := &deleteErrorStore{Store: s, err: errors.New("s3 refused the delete")}
+
+	fresh := NewQueueIndex()
+	live, err := RebuildQueue(ctx, broken, fresh, "bab", "titogo", time.Now())
+	if err == nil {
+		t.Fatal("the failed delete was not reported")
+	}
+	_ = live
+	if fresh.Len() != 1 {
+		t.Fatalf("index holds %d app(s) after a failed delete, want 1 — the live item is stranded until the next restart", fresh.Len())
+	}
+}
+
+// deleteErrorStore fails every Delete.
+type deleteErrorStore struct {
+	release.Store
+	err error
+}
+
+func (d *deleteErrorStore) Delete(context.Context, string) error { return d.err }
+
+// TestReusedVerdictCarriesNoProvenance is the one an adversarial review found
+// missing, and the defect it pins was live: the outcome was stamped with the
+// engine and signature database THIS TICK is configured with, before anything
+// knew whether the engine had run.
+//
+// The scenario is ordinary. The hourly sweep tags an object clean under
+// signature database 27100. A week later the app asks for a scan; the drain
+// reads the tag, does not scan, and — before this — reported engine "clamav"
+// and today's database 27412. That outcome becomes a SIGNED callback body,
+// so the platform would have put its name to a claim about which database
+// judged an object when no such judgement happened. The status door already
+// refuses to make that guess, so the two surfaces disagreed and the signed
+// one was the one lying.
+//
+// Empty is the honest answer. A verdict with no provenance is useful; a
+// verdict with invented provenance is the failure the feature exists to stop.
+func TestReusedVerdictCarriesNoProvenance(t *testing.T) {
+	ctx := context.Background()
+	s, sc, idx, bucket := queueFixture(t, 1)
+
+	// Pre-tag the object at its current version, as a sweep would have.
+	obj := ScanObject{Key: objectName(0), ETag: "etag-" + objectName(0), Size: 10}
+	status, seen, err := sc.Status(ctx, bucket, objectName(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = status
+	obj = seen
+	sc.Put(bucket, objectName(0), obj.Version(), VerdictClean)
+	enqueueN(t, s, idx, 1)
+
+	done, _, err := DrainApp(ctx, s, sc, idx, "bab", "titogo", 10, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(done) != 1 {
+		t.Fatalf("outcomes = %+v, want one", done)
+	}
+	got := done[0]
+	if got.Verdict != VerdictClean || !got.Recorded {
+		t.Fatalf("outcome = %+v, want the tag's clean verdict", got)
+	}
+	if got.Scanned {
+		t.Fatal("the engine ran for an object that already carried a verdict")
+	}
+	if got.Engine != "" || got.Signature != "" {
+		t.Errorf("reused verdict claims engine %q signature %q — neither judged this object",
+			got.Engine, got.Signature)
+	}
+}
+
+// TestScannedVerdictCarriesProvenance is the other half, without which the
+// test above passes against a drain that never reports provenance at all.
+func TestScannedVerdictCarriesProvenance(t *testing.T) {
+	ctx := context.Background()
+	s, sc, idx, _ := queueFixture(t, 1)
+	enqueueN(t, s, idx, 1)
+
+	done, _, err := DrainApp(ctx, s, sc, idx, "bab", "titogo", 10, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(done) != 1 || !done[0].Scanned {
+		t.Fatalf("outcomes = %+v, want one that was actually scanned", done)
+	}
+	if done[0].Engine == "" {
+		t.Error("an outcome the engine really produced carries no engine name")
+	}
+}
+
+// TestDrainMetersOnlyBytesTheEngineRead pins Scanned to the bytes reaching
+// the engine, not to the Scan call having been made. A skipped object is one
+// over the size ceiling that was never read, and a denied one is a GET the
+// console was refused; both used to count their full size against the tenant.
+// The meter is unpriced and best-effort, but it must not overstate.
+func TestDrainMetersOnlyBytesTheEngineRead(t *testing.T) {
+	ctx := context.Background()
+	s, sc, idx, _ := queueFixture(t, 4)
+	sc.ScanAs(objectName(1), VerdictSkipped)
+	sc.ScanAs(objectName(2), VerdictDenied)
+	sc.ScanAs(objectName(3), VerdictInfected)
+	enqueueN(t, s, idx, 4)
+
+	done, _, err := DrainApp(ctx, s, sc, idx, "bab", "titogo", 10, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]Drained{}
+	for _, d := range done {
+		byKey[d.Key] = d
+	}
+	if len(byKey) != 4 {
+		t.Fatalf("outcomes = %+v, want four", done)
+	}
+	for _, key := range []string{objectName(1), objectName(2)} {
+		d := byKey[key]
+		if n := sc.Scans(key); n != 1 {
+			t.Fatalf("%s: the engine was asked %d time(s), want once — this test is about an answer the call gave", key, n)
+		}
+		if d.Scanned {
+			t.Errorf("%s answered %q and is metered as scanned: %d bytes nothing read would be charged", key, d.Verdict, d.Size)
+		}
+	}
+	for _, key := range []string{objectName(0), objectName(3)} {
+		d := byKey[key]
+		if !d.Scanned || d.Size != 10 {
+			t.Errorf("%s answered %q with Scanned=%v Size=%d, want a scanned object of 10 bytes", key, d.Verdict, d.Scanned, d.Size)
+		}
+	}
+}
+
+// TestRebuildWithNothingStaleDeletesNothing: the rebuild reads every item and
+// enters its collect only when it found something to collect. Over a store
+// whose every Delete fails, a prefix of live items rebuilds without error,
+// which is only possible if no delete was attempted.
+func TestRebuildWithNothingStaleDeletesNothing(t *testing.T) {
+	ctx := context.Background()
+	s, _, idx, _ := queueFixture(t, 2)
+	enqueueN(t, s, idx, 2)
+	broken := &deleteErrorStore{Store: s, err: errors.New("no delete may happen here")}
+
+	fresh := NewQueueIndex()
+	live, err := RebuildQueue(ctx, broken, fresh, "bab", "titogo", time.Now())
+	if err != nil {
+		t.Fatalf("a rebuild with nothing to collect reached a delete: %v", err)
+	}
+	if live != 2 || fresh.Len() != 1 {
+		t.Fatalf("live = %d, indexed apps = %d, want 2 and 1", live, fresh.Len())
+	}
 }

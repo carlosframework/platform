@@ -579,9 +579,23 @@ into a GET at an internal address. The codebase already knows this
 So, all of:
 
 - POST only to the **platform-assigned host**, `<app>.<sqid>.<AppsDomain>`
-  (`apiinstances.go:566,1250`) — never a custom domain. **An app that has only
-  its own domain gets no callbacks**; it uses long-poll. Said plainly in the
-  docs.
+  (`apiinstances.go:566,1250`) — never a custom domain.
+  **Correction (review 7): an app with only its own domain DOES get
+  callbacks.** The domains loop mints the platform host for any app with a
+  ready route, and `firstReadyUpstream` (`domains/reconcile.go:268`) accepts a
+  custom-domain route as the source it copies an upstream from. The true
+  condition is narrower and duller: an app with **no ready route at all** has
+  no platform host yet, so it has nowhere to be called back and uses long-poll
+  until it does. The docs say that, not the old sentence.
+- **Why the host cannot be moved, with the evidence.** `app` is tenant-chosen
+  but `^[a-z][a-z0-9-]{0,31}$` (`release.go:242`) — no dots, so no escaping the
+  label; `sqid` and `AppsDomain` are the platform's. A tenant cannot attach a
+  custom domain under `AppsDomain` (`apidomains.go:96`). DNS for the name is
+  written by the fleet's domains loop to edge IPs, not by a tenant. **DNS
+  rebinding is closed twice**, and the second reason is the one that matters:
+  TLS name verification against a public CA means a poisoned resolver still
+  cannot present a valid certificate for that name. `InsecureSkipVerify` on the
+  callback transport is therefore a **tested absence**, not a code-review item.
 - **https only**
 - `CheckRedirect` **refuses every redirect**
 - bounded timeout, `LimitReader` on the response
@@ -612,11 +626,18 @@ nothing*: the console must be able to sign later, and a sealed value it cannot
 open is no use to it.
 
 - one boot master, `CARLOS_SCAN_WEBHOOK_KEY`
-- **per-app key derived at sign time**: `HMAC(master, sqid + "/" + app)`.
+- **per-app key derived at sign time**:
+  `HMAC(master, "carlos-scan-webhook-v1" + 0x00 + sqid + "/" + app + "/" + gen)`.
   Nothing extra is stored and per-app isolation falls out — without it a single
   deployment secret lets app A forge callbacks to app B. The delimiter is
   injection-safe: a sqid is `^[a-z]{3,16}$` (`qualified.go:56`) and an app is
-  `^[a-z][a-z0-9-]{0,31}$` (`release.go:242`), so neither can contain `/`.
+  `^[a-z][a-z0-9-]{0,31}$` (`release.go:242`), so neither can contain `/`, and
+  `gen` is an integer.
+  *(Corrected: this bullet said `HMAC(master, sqid + "/" + app)` while the
+  bullets below it added the domain label and the generation, so the section
+  specified two different schemes. The implementer read both, followed the
+  later one, and said so — which is the only reason it was caught before the
+  wire format froze.)*
 - **written by `store scan grant`**, gated by `storeSealKey`
   (`apistore.go:425`) — one config write on an operator verb, never per enqueue
 - header `Carlos-Signature: t=<unix>,v1=<keyid>:<hex>[,v1=<keyid>:<hex>]` over
@@ -648,13 +669,80 @@ unit** on a bundle change (`sync.go:33,42,331`). So:
   unchanged master re-seals the same plaintext and therefore does **not**
   restart anything: Sync restarts only when the rendered bundle changes
   (`sync.go:340+`).
+- **"Paced" needs a mechanism, and it is `scan sweep`'s.** One budget per
+  call: the door re-seals as many apps as it can inside `scanSweepTimeout`,
+  answers with how many remain, and the CLI loops until none do. No background
+  job and no pacing state — idempotence by key id is what makes a re-run safe,
+  so a console that dies mid-rotation simply resumes.
+- **Every console must be restarted with the new pair BEFORE the rotate runs.**
+  With more than one console, a console still holding only the old master will
+  sign only under the old key, while apps another console has already re-sealed
+  hold only the new derived key — and those callbacks fail verification.
+  Order: restart all consoles with `KEY=new, PREVIOUS=old`, then run
+  `rotate-webhook-key`, then drop `_PREVIOUS` once converged.
+- `store scan revoke` **unsets** the app's callback secret. A key outliving the
+  consent it was issued under is the same mistake as a result object outliving
+  it.
 - constant-time compare; skew window 5 minutes
 - the body carries `recorded`, so a callback saying `clean` and a door saying
   `recorded:false` cannot disagree — the disagreement §5.2.1 exists to prevent
-- the body carries account, app, key, the **bare ETag** *and* the opaque
-  version. Draft 2 carried only the version, contradicting §5.2's rule that
-  apps must not interpret it — the app has the ETag from its own PUT response
-  and can match on that.
+- the body carries account, app, key and the **bare ETag** — and **not** the
+  opaque version. Draft 4 carried both, which contradicted §11.7 ("no door or
+  app sees the token") in the same document; a review found the two sentences
+  facing each other. §11.7 wins, because it is the property the version binding
+  exists to protect: an app that holds the token is an app that can compare it
+  wrongly, and that is the laundering bug arriving as a correctness bug. The
+  app has the ETag from its own PUT response and matches on that.
+- **Replay, stated plainly because there is no nonce.** A callback replayed
+  inside the 5-minute skew window verifies and is accepted. That is harmless
+  and it is the design: the body is idempotent on `(account, app, key, etag,
+  verdict)`, which is the tuple an app uses as its idempotency key, and it is
+  named here so two implementers do not choose differently. A nonce is
+  deliberately NOT added — apps have no durable nonce store to check one
+  against, so it would be assurance in name only.
+- **Clock.** `t` is the console's clock. Apps run on platform boxes and do have
+  a clock, so the skew check is expected of them; skipping it only widens the
+  (harmless) replay window above. The verifier must tolerate two `v1=` entries
+  and unknown key ids.
+- **Key id**: `HMAC("carlos-scan-webhook-key-id", master)[:16]` — a *different*
+  label from `scantag.go`'s tag-key id, so the two schemes cannot produce a
+  colliding id from the same bytes. `PREVIOUS == current` is refused, exactly
+  as `NewTagSigner` refuses it: a rotation that rotated to nothing.
+- **Derivation carries a domain label**: `HMAC(master, "carlos-scan-webhook-v1"
+  + 0x00 + sqid + "/" + app)`. The label costs nothing and means no future
+  `HMAC(master, x)` use can collide with a derived per-app key.
+- **Why a delimiter here when `scantag.go` uses length prefixes.** `t + "." +
+  body` is injective because `t` is decimal digits — it cannot contain a `.` —
+  so the first `.` splits it unambiguously. The tag scheme needs length
+  prefixes because an object key can contain any delimiter you pick. Stated
+  because the two schemes now look inconsistent, and the next person to notice
+  should find the reason rather than "fix" it: length-prefixing here would make
+  every non-Go verifier harder for no gain.
+- **Per-app rotation.** `ScanBlock` carries a non-secret `webhook_gen`, and the
+  derivation is over `sqid + "/" + app + "/" + gen`. Without it a tenant that
+  leaks its callback key has no remedy short of an operator rotating the
+  deployment master and restarting every scanning app. The tag key needs no
+  such thing because it never leaves the console; this one is handed to
+  tenants, so it needs an owner-side rotation.
+- **`webhook_gen` IS RANDOM, NOT A COUNTER FROM ZERO**, and the reclaimed-name
+  property depends entirely on that. Draft 5 said a generation stopped a
+  reclaimed app name inheriting the deleted app's key. **It did not.** The
+  implementer pointed out that `PurgeApp` lists the whole app prefix and
+  deletes every key in it (`trash.go:229-241`), `store.json` included — so a
+  counter starting at zero starts at zero again for the next app to claim that
+  name, and derives the identical key. The claim was false as written.
+  A fresh random value at grant makes it true, and makes it true *because* the
+  record is destroyed rather than in spite of it: mint a random positive
+  integer below 2^53 (JSON-number safe, since the console serves this to
+  browsers) at the first grant, and mint a new one on every per-app rotation.
+  Zero remains a legal derivation input, because records written before this
+  ships have no field and their apps already hold a key derived with zero;
+  `rotate-webhook-key` is the backfill that moves them onto a random one.
+- **With no master configured**, the enqueue door refuses a `callback_path`
+  with 503 `callbacks_not_configured` rather than accepting it. A 202 would
+  promise a delivery that cannot happen. Delivery refuses to build a request
+  without a signer, which is a test (`TestNeverPostsUnsigned`) rather than a
+  convention — §6.3 exists because an unsigned callback is the hole.
 
 Considered and rejected: Gotenberg's replay-my-headers trick. Neat, avoids a
 signing scheme, but gives no body integrity, no replay protection, and puts a
@@ -662,12 +750,45 @@ tenant secret in request logs.
 
 ### 6.4 Delivery is best effort
 
-Retries with exponential backoff, a small bounded count, then stop. **No
-dead-letter queue**: the verdict is durably on the object and the status door
-always answers, so a dropped callback costs one poll rather than stranding a
-file. That is the dividend of building pull first.
+**No dead-letter queue**: the verdict is durably on the object and the status
+door always answers, so a dropped callback costs one poll rather than stranding
+a file. That is the dividend of building pull first.
 
-Callbacks are at-least-once; apps must be idempotent.
+**The guarantee is AT-MOST-ONCE, not at-least-once.** Draft 4 said the
+opposite and a review caught it: `DrainApp` deletes the queue items before
+delivery is attempted, so a console that dies between the delete and the POST
+loses that callback and nothing re-sends it — the sweep re-tags the object but
+never delivers. Duplicates are still possible (a retry after an ambiguous
+failure, or two consoles draining the same prefix), so apps must be idempotent
+**and** must not treat the callback as the only way an answer arrives. The
+docs sentence is: *if no callback arrives within your own timeout, poll the
+status door.*
+
+The combination that actually hurts is `infected` + `recorded:false` + a lost
+callback: enforcement is not in effect (§5.2.1), the object is servable, and
+the app is never told unless it polls. That is the case the docs sentence is
+written for.
+
+**Delivery does not run in the drain's goroutine.** Inline delivery would put a
+tenant's hanging endpoint directly in the path of every other tenant's verdict
+— 50 items times a bounded retry schedule, inside a tick that sweeps apps
+sequentially, which is the exact starvation §7.2 and §7.3 exist to prevent and
+a trivial tenant-triggered denial of service. Delivery is a bounded worker pool
+fed from `done` after the waiters are notified, with a bounded in-memory queue
+(overflow drops and logs — it is best effort by construction), a per-app
+in-flight cap, and retries scheduled by the pool rather than by the tick.
+
+**The policy, written down so it is not invented twice:** success is 2xx only;
+3xx is a refusal and is not retried, since redirects are refused by design;
+4xx is not retried; 5xx, 429, timeouts and network errors are retried, three
+attempts at 1s/4s/16s; `http.Client.Timeout` around 10s so it covers connect,
+TLS, headers *and* body; the response body is drained through
+`io.LimitReader(…, 4KiB)` and discarded, because the console needs nothing from
+it; headers are `Content-Type: application/json`, a User-Agent and
+`Carlos-Signature`, and nothing else — no cookies, no credentials. Ordering is
+not guaranteed: retries reorder, and two verdicts for one key can arrive
+newest-first, which is why the body carries the ETag. One delivery per distinct
+callback path per key, which is already what `Drained.CallbackPaths` means.
 
 ---
 
@@ -904,7 +1025,13 @@ Each is a test.
    `//host`, `/\host`, `@`-authority, traversal, CRLF, and encoded variants.
 2. No redirect is followed.
 3. A tampered body fails; app A's signature does not verify for app B; a stale
-   timestamp is refused; both masters verify during rotation.
+   timestamp is refused; both masters verify during rotation. **These are
+   properties of the APP's verifier**, which is tenant code — so the console
+   ships `VerifyCallback(key, header, body, now)` as the reference
+   implementation, the docs reproduce it, and these tests run against it.
+   Without that, the test tests nothing anybody runs. The signature is over the
+   RAW BODY BYTES: an app that re-serialises the JSON before verifying will
+   fail, and the docs say so.
 4. The app policy still has no `s3:PutObjectTagging` (`aws.go:152-165`).
 5. A role-`Service` credential cannot be minted account-scoped (§3.4) and
    cannot act on another app. (Admin reaches these doors by construction,

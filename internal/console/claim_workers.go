@@ -12,6 +12,7 @@ func (s *Server) registerClaimWorkers() {
 		"StartEconomicsPass":        s.StartEconomicsPass,
 		"StartInfraPass":            s.StartInfraPass,
 		"StartScanPass":             s.StartScanPass,
+		"StartScanDrain":            s.StartScanDrain,
 		"StartExpiryPass":           s.StartExpiryPass,
 		"StartRunSweep":             s.StartRunSweep,
 		"StartSeedsPass":            s.StartSeedsPass,

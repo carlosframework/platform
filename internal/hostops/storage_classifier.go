@@ -66,6 +66,10 @@ func deploymentFamily(key string) (string, familyCheck) {
 			}
 			return "usage-storage", func(_ *ControlWriter, t MutationTarget) (string, error) { return checkStorageDay(date, t) }
 		}
+	case len(p) == 3 && p[0] == "usage" && p[1] == "scan":
+		if date, ok := jsonName(p[2]); ok && validDate(date) {
+			return "usage-scan", func(_ *ControlWriter, t MutationTarget) (string, error) { return checkScanDay(date, t) }
+		}
 	case len(p) == 4 && p[0] == "usage" && p[1] == "accounts" && controlname.ValidAccount(p[2]):
 		if month, ok := jsonName(p[3]); ok && validMonth(month) {
 			acct := p[2]
@@ -194,6 +198,21 @@ func checkStorageDay(date string, t MutationTarget) (string, error) {
 		return "", ErrIdentity
 	}
 	return "usage metering: one day's measured storage sizes, create-only; a measurement of apps, not app state", nil
+}
+
+// checkScanDay admits one day's on-demand scan counts. NOT create-only, unlike
+// census and storage days: the drain folds every tick's deltas into the day
+// with a compare-and-swap (usage.UpsertScanDay), so the same key is rewritten
+// all day long. The body is still bound to its key and schema.
+func checkScanDay(date string, t MutationTarget) (string, error) {
+	var d usage.ScanDay
+	if err := strictJSON(t.After, &d); err != nil {
+		return "", err
+	}
+	if d.V != 1 || d.Date != date {
+		return "", ErrIdentity
+	}
+	return "usage metering: one day's per-account on-demand scan counts, folded per drain tick; a measurement of apps, not app state", nil
 }
 
 func checkStatement(acct, month string, t MutationTarget) (string, error) {

@@ -21,12 +21,16 @@ package console
 
 import (
 	"context"
+	"crypto/ecdh"
 	"errors"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -54,6 +58,107 @@ func (s *Server) apiSystemOperator(w http.ResponseWriter, r *http.Request) (stri
 	return p.Address, true
 }
 
+// handleAPISystemWebhookRotate spends one sweep-sized request budget sealing
+// the current master for scanning-enabled apps. Progress needs no cursor: the
+// non-secret key id is the cursor, so a retry skips everything already done.
+func (s *Server) handleAPISystemWebhookRotate(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.apiSystemOperator(w, r); !ok {
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	pub, ok := s.storeSealKey(w)
+	if !ok {
+		return
+	}
+	if s.cfg.CallbackSigner == nil {
+		scanUnavailable(w, http.StatusServiceUnavailable, "callbacks_not_configured", "scan callbacks are not configured for this deployment (CARLOS_SCAN_WEBHOOK_KEY)")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), scanSweepTimeout)
+	defer cancel()
+	remaining, changed, err := s.rotateWebhookBudget(ctx, pub)
+	if err != nil {
+		log.Printf("console: rotate scan webhook key: %v", err)
+		jsonError(w, http.StatusBadGateway, "callback-key rotation stopped — re-run to resume")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"rotated": changed, "remaining": remaining})
+}
+
+func (s *Server) rotateWebhookBudget(ctx context.Context, pub *ecdh.PublicKey) (remaining, changed int, err error) {
+	accounts, err := s.cfg.Releases.ListDirs(ctx, "apps/")
+	if err != nil {
+		return 0, 0, err
+	}
+	type target struct{ acct, app string }
+	var targets []target
+	for _, accountPrefix := range accounts {
+		acct := strings.TrimSuffix(strings.TrimPrefix(accountPrefix, "apps/"), "/")
+		apps, lerr := s.cfg.Releases.ListDirs(ctx, accountPrefix)
+		if lerr != nil {
+			return 0, changed, lerr
+		}
+		for _, appPrefix := range apps {
+			app := strings.TrimSuffix(strings.TrimPrefix(appPrefix, accountPrefix), "/")
+			tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, acct, app)
+			if err != nil {
+				return 0, changed, err
+			}
+			if tomb != nil {
+				continue
+			}
+			rec, _, gerr := objstore.Get(ctx, s.cfg.Releases, acct, app)
+			if gerr != nil {
+				return 0, changed, gerr
+			}
+			if rec != nil && rec.Scanning != nil && rec.Scanning.Enabled != nil {
+				current, err := s.callbackKeyCurrent(ctx, acct, app, rec)
+				if err != nil {
+					return 0, changed, err
+				}
+				if !current {
+					targets = append(targets, target{acct, app})
+				}
+			}
+		}
+	}
+	remaining = len(targets)
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			return remaining, changed, nil
+		}
+		account := &Account{Sqid: target.acct}
+		var delivered bool
+		err := s.appMutation(ctx, account, target.app, "scan-webhook-rotate", func(ctx context.Context) error {
+			var err error
+			delivered, _, err = s.convergeCallbackKey(ctx, pub, account, target.app)
+			if errors.Is(err, objstore.ErrQueueNotPermitted) {
+				delivered = false
+				return nil
+			}
+			return err
+		})
+		if err != nil {
+			if !delivered && errors.Is(err, hostops.ErrPending) {
+				continue
+			}
+			if !delivered && ctx.Err() != nil {
+				return remaining, changed, nil
+			}
+			return remaining, changed, err
+		}
+		remaining--
+		if delivered {
+			changed++
+		}
+	}
+	return remaining, changed, nil
+}
+
 // systemAntivirusReply is the one shape all three doors answer with, so
 // status and the mutating doors cannot describe the deployment differently.
 //
@@ -63,8 +168,9 @@ func (s *Server) apiSystemOperator(w http.ResponseWriter, r *http.Request) (stri
 // how an operator ends up debugging the wrong half.
 func (s *Server) systemAntivirusReply(ctx context.Context) map[string]any {
 	out := map[string]any{
-		"wired":   s.cfg.StoreScanner != nil,
-		"enabled": false,
+		"wired":                s.cfg.StoreScanner != nil,
+		"enabled":              false,
+		"queue_apps_with_work": s.ScanQueueDepth(),
 	}
 	av, _, err := release.GetAntivirus(ctx, s.cfg.Releases)
 	if err != nil {
