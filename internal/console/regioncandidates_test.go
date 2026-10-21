@@ -433,7 +433,11 @@ func TestLiveEdgesSnapshotLoadFailureIsNotFreshAndLoggedOnce(t *testing.T) {
 			t.Fatalf("round %d: snapshots unloadable, uk = %+v, want ineligible", i, c)
 		}
 	}
-	if n := strings.Count(buf.String(), "box snapshots"); n > 1 {
+	// Count the load-failure line itself. "box snapshots" alone also
+	// matches the request-level incomplete-read line, which has its own
+	// once-per-process latch: the test passed only when an earlier test in
+	// the same process had already tripped it.
+	if n := strings.Count(buf.String(), "could not load box snapshots"); n > 1 {
 		t.Fatalf("load failure logged %d times, want at most once: %s", n, buf.String())
 	}
 }

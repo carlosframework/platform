@@ -1,8 +1,8 @@
 # package	test	seconds (.amadan/test-weights.sh, 2026-10-21)
-github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariant	199.7
+github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariant	60.1
+github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariantWitnesses	12.3
 github.com/carlosframework/platform/internal/console	TestRetiringAnInstancePurgesItsMoveLogRows	9.3
 github.com/carlosframework/platform/internal/console	TestDeclaredLostIsLoggedByTheConsole	7.2
-github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariantWitnesses	6.6
 github.com/carlosframework/platform/internal/console	TestClaimMailPushCountsOutboundEffects	6.4
 github.com/carlosframework/platform/internal/console	TestEconomicsPassWritesCensusOnce	5.0
 github.com/carlosframework/platform/internal/console	TestCallbackPostsToSelectedHost	3.8

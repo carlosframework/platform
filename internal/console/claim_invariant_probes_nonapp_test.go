@@ -814,7 +814,8 @@ var claimNonAppProbes = map[string]claimProbe{
 		},
 	},
 	"route PUT /api/cli/system/geoip": {
-		setup: func(t *testing.T, cx *claimCase) { withFixtureProbes(t) },
+		serial: "withFixtureProbes swaps the package variable geoipProbeAddrs",
+		setup:  func(t *testing.T, cx *claimCase) { claimMustRunAlone(t, "geoip probe"); withFixtureProbes(t) },
 		do: func(t *testing.T, cx *claimCase) claimReply {
 			return cx.apiReply(t, http.MethodPut, "/api/cli/system/geoip", string(fixture(t, "GeoIP2-City-Test.mmdb")))
 		},
@@ -834,7 +835,9 @@ var claimNonAppProbes = map[string]claimProbe{
 		},
 	},
 	"route DELETE /api/cli/system/geoip": {
+		serial: "withFixtureProbes swaps the package variable geoipProbeAddrs",
 		setup: func(t *testing.T, cx *claimCase) {
+			claimMustRunAlone(t, "geoip probe")
 			withFixtureProbes(t)
 			if _, err := cx.srv.geoip.Publish(context.Background(), strings.NewReader(string(fixture(t, "GeoIP2-City-Test.mmdb"))), geoipPublishOpts{Origin: "manual"}); err != nil {
 				t.Fatalf("stage a published geoip database: %v", err)

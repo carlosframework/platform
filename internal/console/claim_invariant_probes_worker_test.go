@@ -32,8 +32,10 @@ import (
 // it must have said about a real finding.
 func claimLogWorkerProbe(name string, setup func(*testing.T, *claimCase), want ...string) claimProbe {
 	return claimProbe{
-		setup: setup,
+		serial: "captures the process-wide log output (captureLogTo): another case's log lines would land in its answer",
+		setup:  setup,
 		do: func(t *testing.T, cx *claimCase) claimReply {
+			claimMustRunAlone(t, "log worker probe "+name)
 			var logs strings.Builder
 			restore := captureLogTo(&logs)
 			reply := claimWorkerReply(name)(t, cx)
@@ -155,7 +157,9 @@ var claimWorkerProbes = map[string]claimProbe{
 		},
 	},
 	"worker StartHostReports": {
+		serial: "swaps the package variable hostRunningImage",
 		setup: func(t *testing.T, cx *claimCase) {
+			claimMustRunAlone(t, "worker StartHostReports")
 			// The box's guard files are not here; the seam says what this
 			// process is running, as the guard would.
 			prev := hostRunningImage

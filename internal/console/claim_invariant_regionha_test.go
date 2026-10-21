@@ -158,5 +158,5 @@ func TestClaimRegionHAConsoleRouteCensus(t *testing.T) {
 // TestClaimRegionHAEntriesAreProbed drives every region-HA-only entry's
 // probe on a console built with region HA on.
 func TestClaimRegionHAEntriesAreProbed(t *testing.T) {
-	runClaimProbes(t, claimRegionHAFixtures, claimRegionHAProbes, claimRegionHAOn)
+	runClaimProbes(t, claimRegionHAFixtures, claimRegionHAProbes, 0, claimRegionHAOn)
 }

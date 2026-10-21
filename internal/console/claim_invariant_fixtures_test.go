@@ -1876,6 +1876,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker StartMailEventPush": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) {
+			claimMustRunAlone(t, "worker StartMailEventPush")
 			old := mailPushClient.Transport
 			mailPushClient.Transport = claimOKTransport{rec: cx.rec}
 			t.Cleanup(func() { mailPushClient.Transport = old })

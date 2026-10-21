@@ -80,6 +80,16 @@ type claimProbe struct {
 	// effect proves from the world that the handler did its work, and returns
 	// "" when it did. It is required for every nonApp entry.
 	effect func(t *testing.T, cx *claimCase, r claimReply) string
+	// serial, when set, says why this probe touches process-wide state (the
+	// environment, the log output, a package variable). Such a probe runs
+	// alone, before any parallel probe starts.
+	serial string
+}
+
+// claimSerialProbe marks p serial, with the reason.
+func claimSerialProbe(reason string, p claimProbe) claimProbe {
+	p.serial = reason
+	return p
 }
 
 // claimWatched are the apps whose SQL and bucket state every probe must leave
@@ -417,18 +427,36 @@ func claimProbeKeys(fixtures map[string]claimFixture) []string {
 
 // runClaimProbes runs every read and nonApp probe on its own console, so no
 // probe's world (a closed session, a deleted account) disturbs another's.
-func runClaimProbes(t *testing.T, fixtures map[string]claimFixture, probes map[string]claimProbe, opts ...func(*Config)) {
+// With parallel above zero, at most that many run at once; a serial probe
+// still runs alone, before the parallel ones start (they wait until this
+// function returns). The caller's t.Run returns when all of them are done.
+func runClaimProbes(t *testing.T, fixtures map[string]claimFixture, probes map[string]claimProbe, parallel int, opts ...func(*Config)) {
 	t.Helper()
+	run := func(t *testing.T, key string, p claimProbe) {
+		cx := newClaimCaseWith(t, opts...)
+		for _, problem := range runClaimProbe(t, cx, key, p) {
+			t.Error(problem)
+		}
+	}
+	var deferred []string
 	for _, key := range claimProbeKeys(fixtures) {
 		p, ok := probes[key]
 		if !ok {
 			continue // the census names it
 		}
+		if parallel > 0 && strings.TrimSpace(p.serial) == "" {
+			deferred = append(deferred, key)
+			continue
+		}
+		t.Run(key, func(t *testing.T) { run(t, key, p) })
+	}
+	slots := make(chan struct{}, max(parallel, 1))
+	for _, key := range deferred {
+		p := probes[key]
 		t.Run(key, func(t *testing.T) {
-			cx := newClaimCaseWith(t, opts...)
-			for _, problem := range runClaimProbe(t, cx, key, p) {
-				t.Error(problem)
-			}
+			t.Parallel()
+			claimParallelSlot(t, slots)
+			run(t, key, p)
 		})
 	}
 }

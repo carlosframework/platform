@@ -84,6 +84,7 @@ func claimWorldApply(t *testing.T, cx *claimCase) {
 
 func claimWorldGeoip(t *testing.T, cx *claimCase) {
 	t.Helper()
+	claimMustRunAlone(t, "claimWorldGeoip")
 	withFixtureProbes(t)
 	if _, err := cx.srv.geoip.Publish(context.Background(), bytes.NewReader(fixture(t, "GeoIP2-City-Test.mmdb")), geoipPublishOpts{Origin: "manual"}); err != nil {
 		t.Fatalf("stage a published geoip database: %v", err)
@@ -200,8 +201,9 @@ var claimReadProbes = map[string]claimProbe{
 		"/api/cli/apps/bab/titogo/pending", "<pending>"),
 	"route GET /api/cli/apps/{account}/{app}/pipeline": claimAPIRead(nil, "/api/cli/apps/bab/titogo/pipeline", `"pipeline"`),
 	"route GET /api/cli/apps/{account}/{app}/regions":  claimAPIRead(nil, "/api/cli/apps/bab/titogo/regions", `"regions"`),
-	"route GET /api/cli/apps/{account}/{app}/relay": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.relayEnabled(t) },
-		"/api/cli/apps/bab/titogo/relay", `"app":"titogo"`, `"enabled":true`),
+	"route GET /api/cli/apps/{account}/{app}/relay": claimSerialProbe("relayEnabled stages the region's relay master through t.Setenv: process environment",
+		claimAPIRead(func(t *testing.T, cx *claimCase) { cx.relayEnabled(t) },
+			"/api/cli/apps/bab/titogo/relay", `"app":"titogo"`, `"enabled":true`)),
 	"route GET /api/cli/apps/{account}/{app}/releases": claimAPIRead(nil, "/api/cli/apps/bab/kass/releases", `"version":"v1"`),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize": claimAPIRead(nil,
 		"/api/cli/apps/bab/kass/releases/v1/authorize", `"version":"v1"`, `"manifest_digest":"`),
@@ -232,7 +234,11 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/accounts/{account}/plan": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		"/api/cli/accounts/bab/plan", `"plan":"free"`),
 	"route GET /api/cli/system/antivirus": claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),
-	"route GET /api/cli/system/geoip":     claimAPIRead(claimWorldGeoip, "/api/cli/system/geoip", `"pointer"`, "GeoIP2-City"),
+	"route GET /api/cli/system/geoip": func() claimProbe {
+		p := claimAPIRead(claimWorldGeoip, "/api/cli/system/geoip", `"pointer"`, "GeoIP2-City")
+		p.serial = "claimWorldGeoip swaps the package variable geoipProbeAddrs (withFixtureProbes)"
+		return p
+	}(),
 	"route GET /api/cli/system/jobs/{id}": {
 		setup: func(t *testing.T, cx *claimCase) { cx.vars["job"] = cx.systemRelease(t, "canary", "66587fa") },
 		do:    claimGetAPI("/api/cli/system/jobs/<job>"),

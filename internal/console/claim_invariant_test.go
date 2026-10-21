@@ -53,6 +53,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,6 +180,74 @@ var claimCoordinators = map[string]string{
 		"and the function's own writes reach Put, Delete or DeleteIfMatch)",
 }
 
+// claimCaseParallelism bounds how many door, refusal and probe subtests run
+// at once. Each one builds its own console and measures what a request left
+// behind by waiting for quiet windows (quiesce). Too many at once starve the
+// CPU, and a handler goroutine that misses its window is measured with the
+// wrong request; the bound keeps that contention down.
+const claimCaseParallelism = 8
+
+// claimParallelCases counts the claim cases running under t.Parallel. A
+// fixture that swaps process-wide state (a package variable, the log
+// output, a shared client's transport) calls claimMustRunAlone, which
+// fails the case if any parallel case is running, itself included. A swap
+// added to a fixture that is not listed serial therefore fails loudly
+// instead of leaking into a neighbour's measurement.
+var claimParallelCases atomic.Int32
+
+func claimMustRunAlone(t *testing.T, what string) {
+	t.Helper()
+	if n := claimParallelCases.Load(); n > 0 {
+		t.Fatalf("%s swaps process-wide state but runs beside %d parallel claim case(s): list it serial (claimSerialDoors, or the probe's serial field)", what, n)
+	}
+}
+
+// claimParallelSlot takes a slot for a parallel claim case and counts it
+// as running until its own cleanup is done.
+func claimParallelSlot(t *testing.T, slots chan struct{}) {
+	slots <- struct{}{}
+	// Registered first, so it runs last: the slot is held until the case's
+	// own cleanup (servers, store) is done.
+	t.Cleanup(func() { <-slots })
+	claimParallelCases.Add(1)
+	t.Cleanup(func() { claimParallelCases.Add(-1) })
+}
+
+// claimSerialDoors are the door and refusal fixtures that must not run in
+// parallel, each with the reason. They run first, one at a time, before any
+// parallel door starts. A fixture whose staging touches process-wide state
+// (the environment, the log output, a package variable) belongs here.
+var claimSerialDoors = map[string]string{
+	"route POST /api/cli/relay/rotate": "relayEnabled and relayStageMaster stage the region's relay masters " +
+		"through t.Setenv: process environment, which t.Parallel forbids",
+	"route POST /api/cli/apps/{account}/{app}/relay": "relayArmed stages the region's relay master through t.Setenv: " +
+		"process environment, which t.Parallel forbids",
+	"route POST /api/cli/apps/{account}/{app}/relay/adopted": "relayEnabled stages the region's relay master through t.Setenv: " +
+		"process environment, which t.Parallel forbids",
+	"route POST /api/cli/apps/{account}/{app}/relay/disable": "relayEnabled stages the region's relay master through t.Setenv: " +
+		"process environment, which t.Parallel forbids",
+	"worker StartRelay": "relayEnabled stages the region's relay master through t.Setenv: " +
+		"process environment, which t.Parallel forbids",
+	"worker StartMailEventPush": "swaps mailPushClient.Transport, a package variable, for its recorder",
+}
+
+// claimSerialDoorCensus: every serial entry names a door or refusal fixture
+// and carries its reason.
+func claimSerialDoorCensus(fixtures map[string]claimFixture, serial map[string]string) []string {
+	var problems []string
+	for key, reason := range serial {
+		f, ok := fixtures[key]
+		switch {
+		case !ok || (f.door == nil && f.refused == nil):
+			problems = append(problems, fmt.Sprintf("claimSerialDoors names %s, which is not a door or refusal fixture", key))
+		case strings.TrimSpace(reason) == "":
+			problems = append(problems, fmt.Sprintf("claimSerialDoors names %s with no reason", key))
+		}
+	}
+	sort.Strings(problems)
+	return problems
+}
+
 func TestClaimConsoleMutationInvariant(t *testing.T) {
 	census := newClaimCase(t)
 	if !census.srv.cfg.HostClaim {
@@ -209,30 +279,56 @@ func TestClaimConsoleMutationInvariant(t *testing.T) {
 	}
 	sort.Strings(keys)
 
-	reached := map[string]bool{}
-	for _, key := range keys {
-		f := claimFixtures[key]
-		if f.refused != nil {
-			t.Run(key, func(t *testing.T) {
+	if problems := claimSerialDoorCensus(claimFixtures, claimSerialDoors); len(problems) != 0 {
+		for _, p := range problems {
+			t.Error(p)
+		}
+		t.FailNow()
+	}
+
+	// Doors and refusals, each on its own console. The group returns only
+	// when every one of them has finished, parallel ones included, so the
+	// writer check below sees every door's open run.
+	var (
+		reachedMu sync.Mutex
+		reached   = map[string]bool{}
+	)
+	t.Run("doors", func(t *testing.T) {
+		slots := make(chan struct{}, claimCaseParallelism)
+		run := func(t *testing.T, f claimFixture) {
+			if f.refused != nil {
 				for _, p := range runClaimRefusal(t, f.refused) {
 					t.Error(p)
 				}
-			})
-			continue
-		}
-		if f.door == nil {
-			continue
-		}
-		t.Run(key, func(t *testing.T) {
+				return
+			}
 			problems, writers := runClaimDoor(t, f.door)
 			for _, p := range problems {
 				t.Error(p)
 			}
+			reachedMu.Lock()
 			for _, w := range writers {
 				reached[w] = true
 			}
-		})
-	}
+			reachedMu.Unlock()
+		}
+		// The serial ones first, one at a time, while nothing else runs:
+		// a parallel subtest only starts once this function has returned.
+		for _, key := range keys {
+			if f := claimFixtures[key]; (f.door != nil || f.refused != nil) && claimSerialDoors[key] != "" {
+				t.Run(key, func(t *testing.T) { run(t, f) })
+			}
+		}
+		for _, key := range keys {
+			if f := claimFixtures[key]; (f.door != nil || f.refused != nil) && claimSerialDoors[key] == "" {
+				t.Run(key, func(t *testing.T) {
+					t.Parallel()
+					claimParallelSlot(t, slots)
+					run(t, f)
+				})
+			}
+		}
+	})
 
 	// Lifecycle variants: further actions on an entry above whose only
 	// effect is a host claim written under their own registration grant
@@ -242,9 +338,10 @@ func TestClaimConsoleMutationInvariant(t *testing.T) {
 	// Reads and nonApp entries are probed with their own valid request on
 	// their own console (claim_invariant_probes_test.go): a request the
 	// handler turned away is not coverage, and a mutator proves its effect
-	// from the world.
+	// from the world. They run in parallel too, after every door, except the
+	// probes marked serial (claimProbe.serial), which run alone first.
 	t.Run("probes", func(t *testing.T) {
-		runClaimProbes(t, claimFixtures, claimProbes)
+		runClaimProbes(t, claimFixtures, claimProbes, claimCaseParallelism)
 	})
 
 	var unreached []string
