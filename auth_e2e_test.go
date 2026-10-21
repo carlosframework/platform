@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,19 +28,89 @@ import (
 // buildCarlos builds the real binary, the way TestStatusCLI does, so these
 // tests exercise the actual command line an operator types rather than the
 // functions underneath it.
+//
+// The binary is built once per test process (sharedCarlos), not once per
+// test: linking it takes seconds and about 135 tests wanted it.
 func buildCarlos(t *testing.T) string {
+	t.Helper()
+	return sharedCarlos(t)
+}
+
+// The shared binary's state. moduleRoot, carlosBuildEnv and carlosTmpParent
+// are set by TestMain, after isolateTempRoot and before any test can
+// t.Chdir or t.Setenv, because the build has to run in the module, with the
+// real HOME and Go cache and the isolated temp root, whichever test asks
+// first. carlosDir is made by the build itself, in carlosTmpParent, so a run
+// that never asks for the binary makes nothing (a re-executed test binary,
+// like the child of TestQueryCleansUpWhenStdoutIsClosed, runs TestMain too
+// and exits without cleanup). TestMain removes it when the tests return.
+var (
+	moduleRoot      string
+	carlosBuildEnv  []string
+	carlosTmpParent string
+	carlosDir       string
+
+	carlosBuilds      atomic.Int32
+	sharedCarlosState carlosShared
+)
+
+// carlosShared is the one build for the whole test process: one Once, one
+// path, one error. The external test package (package main_test) reaches it
+// through export_test.go, so there is no second copy to disagree with.
+type carlosShared struct {
+	once sync.Once
+	path string
+	err  error
+}
+
+func (s *carlosShared) get(build func() (string, error)) (string, error) {
+	s.once.Do(func() { s.path, s.err = build() })
+	return s.path, s.err
+}
+
+// sharedCarlos returns the path of the carlos binary, built from the module
+// on the first call and reused by every later one in this test process. The
+// build is lazy so a run that never needs the binary never pays for it.
+//
+// The file is read-only by contract: it is shared by every test, so a test
+// that writes to it, replaces it or moves it breaks the ones that run after.
+// It is mode 0555 to make that fail loudly. A test that needs a binary of
+// its own to modify or swap must copy it to its own directory first. A build
+// failure is kept, and fails every caller with the compiler's output.
+func sharedCarlos(t testing.TB) string {
 	t.Helper()
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("go toolchain not found; skipping CLI subprocess test")
 	}
-	bin := filepath.Join(t.TempDir(), "carlos")
-	build := exec.Command(goBin, "build", "-o", bin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
+	path, err := sharedCarlosState.get(func() (string, error) { return buildSharedCarlos(goBin) })
+	if err != nil {
+		t.Fatalf("build carlos: %v", err)
 	}
-	return bin
+	return path
+}
+
+// buildSharedCarlos is the build itself, run once. The directory goes under
+// GOTMPDIR when that is set, as t.TempDir() does, so the 120 MB file lands
+// wherever the tests' other scratch does.
+func buildSharedCarlos(goBin string) (string, error) {
+	carlosBuilds.Add(1)
+	dir, err := os.MkdirTemp(carlosTmpParent, "carlos-bin-")
+	if err != nil {
+		return "", fmt.Errorf("no directory for the shared binary: %w", err)
+	}
+	carlosDir = dir
+	bin := filepath.Join(dir, "carlos")
+	build := exec.Command(goBin, "build", "-o", bin, ".")
+	build.Dir = moduleRoot
+	build.Env = carlosBuildEnv
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%v\n%s", err, out)
+	}
+	if err := os.Chmod(bin, 0o555); err != nil {
+		return "", err
+	}
+	return bin, nil
 }
 
 // TestAuthCLI drives `carlos auth` as a subprocess against a fake console:

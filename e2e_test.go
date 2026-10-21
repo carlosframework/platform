@@ -29,10 +29,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	platform "github.com/carlosframework/platform"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
@@ -99,6 +101,38 @@ func carlosTestEnv(t *testing.T, extra ...string) []string {
 		"CARLOS_DESTINATION=",
 	)
 	return append(env, extra...)
+}
+
+// sharedCarlos is the one shared carlos build (auth_e2e_test.go), reached
+// through export_test.go: this file is package main_test and cannot see
+// package main's test helpers any other way. The binary is built at most once
+// per test process, whichever package asks first, and is read-only.
+func sharedCarlos(t testing.TB) string {
+	t.Helper()
+	return platform.SharedCarlosForTest(t)
+}
+
+// The external package gets the very file the internal one does: one build
+// for the process, whoever asked first, read-only.
+func TestSharedCarlosFromTheExternalPackage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a binary")
+	}
+	t.Chdir(t.TempDir())
+	first, second := sharedCarlos(t), sharedCarlos(t)
+	if first != second {
+		t.Fatalf("calls gave %s and %s, want one path", first, second)
+	}
+	if n := platform.SharedCarlosBuildsForTest(); n != 1 {
+		t.Errorf("%d builds in this process, want 1", n)
+	}
+	info, err := os.Stat(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o555 {
+		t.Errorf("mode %v, want r-xr-xr-x", info.Mode().Perm())
+	}
 }
 
 func e2eShipSite(t *testing.T, store release.Store, version string, files map[string]string) {
@@ -507,17 +541,8 @@ func TestEndToEndSmoke(t *testing.T) {
 //   - a bare `carlos status` (no -dry-run) must exit non-zero — RunStatus's
 //     own input validation, not the pipeline it wraps.
 func TestStatusCLI(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found; skipping status CLI test")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 
 	dryRunDir := filepath.Join(tmp, "dryrun")
 	if err := os.MkdirAll(dryRunDir, 0o755); err != nil {
@@ -722,17 +747,8 @@ func TestMultiAccountEndToEnd(t *testing.T) {
 // the account-qualified prefix WITHOUT ever deleting the legacy ones —
 // deletion is a separate operator step behind the verification gate.
 func TestAccountsCLI(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	// The subprocess must never see the operator's real ~/.carlos — a genuine
@@ -923,17 +939,8 @@ func TestAccountsCLI(t *testing.T) {
 // RUNTIME does (qualified wins per key), say that it saw both, and verify
 // afterwards that what the destination now serves is what the source served.
 func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	store := release.NewDirStore(storeDir)
@@ -1089,17 +1096,8 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 // (verifyMigratedPointers checks channel pointers, not this). The verb skips
 // it and says so, loudly, because the alternative failure is invisible.
 func TestAccountsMigrateDoesNotCopyTheProductionFlag(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	store := release.NewDirStore(storeDir)
@@ -1193,17 +1191,8 @@ func TestAccountsMigrateDoesNotCopyTheProductionFlag(t *testing.T) {
 // end: the re-run would hit the create-only copy and die at "already exists
 // with different content", so the instruction forbade the only exit.
 func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	store := release.NewDirStore(storeDir)
@@ -1311,17 +1300,8 @@ func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
 // unenforced (still the operator's call), and -db always persists onto the
 // route when given.
 func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", out, err)
-	}
+	carlosBin := sharedCarlos(t)
 
 	regPath := filepath.Join(tmp, "registry.db")
 
@@ -1392,17 +1372,8 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 // discoverable only by correlating 503s with child stderr in the journal
 // (issue #70, vitogo's first deploy).
 func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	regPath := filepath.Join(tmp, "registry.db")
 
 	run := func(args ...string) (string, error) {
@@ -1471,17 +1442,8 @@ func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
 // (accounts_resolve_test.go); the refusal itself is log.Fatal, so only a
 // real subprocess can observe the exit status and the absent row.
 func TestAddAccountIDRefusesAName(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	regPath := filepath.Join(tmp, "registry.db")
 
 	out, err := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
@@ -1545,17 +1507,8 @@ func TestAddAccountIDRefusesAName(t *testing.T) {
 // incident (issue #69) started with `added vito.platform.tito.io` printed
 // over what was actually a rewrite of an existing row.
 func TestAddOnExistingRouteSaysUpdated(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	regPath := filepath.Join(tmp, "registry.db")
 
 	run := func(args ...string) (string, error) {
@@ -1606,17 +1559,8 @@ func TestAddOnExistingRouteSaysUpdated(t *testing.T) {
 // That left every ops app stranded on legacy keys and made the read-fallback
 // impossible to retire.
 func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	store := release.NewDirStore(storeDir)
@@ -1740,17 +1684,8 @@ func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
 }
 
 func TestEnvCLI(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
@@ -1793,17 +1728,8 @@ func TestEnvCLI(t *testing.T) {
 }
 
 func TestSecretsCLI(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	baseEnv := carlosTestEnv(t)
@@ -1874,17 +1800,8 @@ func TestSecretsCLI(t *testing.T) {
 // key, created implicitly on first `set` exactly like the default bundle —
 // and never touched by a write to the other.
 func TestEnvironmentBundlesCLI(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) string {
@@ -2026,17 +1943,8 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 // clearing words refusing each other's ("off" vs "inherit"), following
 // TestEnvCLI's build-a-real-binary pattern.
 func TestExecDeliveryCLI(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) string {
@@ -2173,17 +2081,8 @@ func TestExecDeliveryCLI(t *testing.T) {
 // route bound to that environment would actually receive has the override
 // applied and everything else inherited from default.
 func TestEnvironmentMergeVisibleFromCLI(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) {
@@ -2239,17 +2138,8 @@ func TestEnvironmentMergeVisibleFromCLI(t *testing.T) {
 // that must never happen by accident (the keymail.dev canary/keymail ->
 // stable move this verb was built for).
 func TestRouteCLI(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	store := release.NewDirStore(storeDir)
@@ -2550,17 +2440,8 @@ type routeTestFixture struct {
 
 func newRouteTestFixture(t *testing.T) *routeTestFixture {
 	t.Helper()
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	bin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", bin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	bin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	seed, pubB64, err := release.GenerateKey()
 	if err != nil {
@@ -3550,17 +3431,8 @@ func TestRouteNeitherChannelNorEnvironmentIsUsageError(t *testing.T) {
 // caught only because the next adopt pass printed the downgrade. The verb
 // now keeps a differing qualified pointer and says so.
 func TestAccountsMigrateLegacyKeepsNewerQualifiedPointer(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
 	tmp := t.TempDir()
-	carlosBin := filepath.Join(tmp, "carlos")
-	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build carlos: %v\n%s", err, out)
-	}
+	carlosBin := sharedCarlos(t)
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
 	store := release.NewDirStore(storeDir)

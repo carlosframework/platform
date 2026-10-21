@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -46,7 +47,20 @@ func TestMain(m *testing.M) {
 	if moved != "" {
 		fmt.Fprintln(os.Stderr, moved)
 	}
+	// The shared carlos binary (sharedCarlos) is built lazily and its
+	// directory made by the build. What is fixed here, after isolateTempRoot
+	// and before any test can change directory or HOME: the module to build,
+	// the environment to build in, and where the directory goes. GOTMPDIR
+	// first, because that is where t.TempDir() puts things.
+	moduleRoot, _ = os.Getwd()
+	carlosBuildEnv = os.Environ()
+	if carlosTmpParent = os.Getenv("GOTMPDIR"); carlosTmpParent == "" {
+		carlosTmpParent = os.TempDir()
+	}
 	code := m.Run()
+	if carlosDir != "" {
+		os.RemoveAll(carlosDir)
+	}
 	cleanup()
 	os.Exit(code)
 }
@@ -286,5 +300,115 @@ func TestIsolateTempRoot(t *testing.T) {
 	t.Setenv("GOTMPDIR", otherClear)
 	if said, _, err := isolateTempRoot([]string{filepath.Join(home, "missing")}); err != nil || said != "" || os.TempDir() != clear || os.Getenv("GOTMPDIR") != otherClear {
 		t.Fatalf("clear roots = %s, %s, %q, %v; want them left alone", os.TempDir(), os.Getenv("GOTMPDIR"), said, err)
+	}
+}
+
+// The shared binary is one file, found at one path, that is executable and
+// that nothing can write to, and it lives inside the directory the build
+// made under the temp root. Asked for from a test that has left the module,
+// it still builds, and it is built once for the whole process, whichever
+// package asked (TestSharedCarlosFromTheExternalPackage asks from the other).
+func TestSharedCarlos(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a binary")
+	}
+	t.Chdir(t.TempDir())
+	first, second := sharedCarlos(t), sharedCarlos(t)
+	if first != second {
+		t.Fatalf("two calls gave %s and %s, want one path", first, second)
+	}
+	if n := carlosBuilds.Load(); n != 1 {
+		t.Errorf("%d builds in this process, want 1", n)
+	}
+	info, err := os.Stat(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o555 {
+		t.Errorf("mode %v, want r-xr-xr-x: executable and not writable", info.Mode().Perm())
+	}
+	if first != filepath.Join(carlosDir, "carlos") {
+		t.Errorf("%s is not in the directory the build made, %s", first, carlosDir)
+	}
+	if rel, err := filepath.Rel(carlosTmpParent, first); err != nil || strings.HasPrefix(rel, "..") {
+		t.Errorf("%s is not under %s", first, carlosTmpParent)
+	}
+	if os.Geteuid() != 0 {
+		if f, err := os.OpenFile(first, os.O_WRONLY, 0); err == nil {
+			f.Close()
+			t.Error("the shared binary opened for writing")
+		}
+	}
+}
+
+// A failed build is the answer for every caller, not just the first: the
+// build runs once and its error is kept.
+func TestSharedCarlosKeepsABuildFailure(t *testing.T) {
+	var s carlosShared
+	builds := 0
+	failing := func() (string, error) {
+		builds++
+		return "", errors.New("compile error in the module")
+	}
+	for i := 0; i < 3; i++ {
+		if path, err := s.get(failing); path != "" || err == nil || !strings.Contains(err.Error(), "compile error") {
+			t.Fatalf("call %d = %q, %v; want the build's error", i, path, err)
+		}
+	}
+	if builds != 1 {
+		t.Fatalf("the failing build ran %d times, want 1", builds)
+	}
+}
+
+// Where the directory goes, and when it is made, read from a re-executed test
+// binary with scratch roots of its own. GOTMPDIR wins over TMPDIR, as it does
+// for t.TempDir(), so the binary is not put on a shared RAM disk that TMPDIR
+// names. A process that never asks for the binary makes nothing at all.
+// Either way the roots are empty again once the process has exited.
+func TestSharedCarlosLocation(t *testing.T) {
+	if os.Getenv("CARLOS_SHARED_CHILD") != "" {
+		fmt.Println("SHARED_CARLOS=" + sharedCarlos(t))
+		return
+	}
+	if testing.Short() {
+		t.Skip("builds a binary")
+	}
+	// The child skips without a toolchain and prints no path; say so here
+	// rather than fail on the missing line.
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not on PATH")
+	}
+	run := func(args ...string) (tmp, gotmp, out string) {
+		t.Helper()
+		tmp, gotmp = t.TempDir(), t.TempDir()
+		cmd := exec.Command(os.Args[0], args...)
+		cmd.Dir = moduleRoot
+		cmd.Env = append(os.Environ(), "TMPDIR="+tmp, "GOTMPDIR="+gotmp, "CARLOS_SHARED_CHILD=1")
+		b, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("child %v: %v\n%s", args, err, b)
+		}
+		for _, root := range []string{tmp, gotmp} {
+			if left, _ := os.ReadDir(root); len(left) != 0 {
+				t.Errorf("the child left %v in %s", left, root)
+			}
+		}
+		return tmp, gotmp, string(b)
+	}
+
+	_, _, out := run("-test.run=^$")
+	if strings.Contains(out, "SHARED_CARLOS=") {
+		t.Fatalf("a child that ran no test built the binary:\n%s", out)
+	}
+
+	tmp, gotmp, out := run("-test.run=^TestSharedCarlosLocation$")
+	var path string
+	for _, line := range strings.Split(out, "\n") {
+		if p, ok := strings.CutPrefix(line, "SHARED_CARLOS="); ok {
+			path = p
+		}
+	}
+	if path == "" || !strings.HasPrefix(path, gotmp+string(filepath.Separator)) {
+		t.Errorf("the binary is at %q, want it under GOTMPDIR %s (TMPDIR was %s)", path, gotmp, tmp)
 	}
 }
