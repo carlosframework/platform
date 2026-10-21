@@ -215,6 +215,40 @@ func (l Ledger) EndUpdateWith(ctx context.Context, id string, commit func() erro
 	return l.State.Remove("update.json")
 }
 
+// HoldUpdate is the acquisition barrier recovery leaves when it defers a
+// settlement its census refused: root's update record under id, written
+// under the transaction lock, which refuses every new acquisition. Unlike
+// BeginUpdate it runs no idle check, since it only adds a refusal and
+// starts nothing; EndUpdateWith, with its census, is still the only way
+// the record goes. An existing record is kept as it is, and a census with
+// an acquisition pending already refuses acquisitions, so neither writes.
+func (l Ledger) HoldUpdate(ctx context.Context, id string) error {
+	if l.State == nil || !validID(id) {
+		return ErrUnavailable
+	}
+	unlock, e := l.lockTransaction(ctx)
+	if e != nil {
+		return e
+	}
+	defer unlock()
+	c, e := l.RecoveryCensus()
+	if e != nil {
+		return e
+	}
+	if c.Pending != "" {
+		return nil
+	}
+	if _, e = l.State.Read("update.json"); !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	raw, _ := json.Marshal(struct {
+		Schema   int
+		ID       string
+		Revision uint64
+	}{1, id, c.Revision})
+	return l.State.Write("update.json", raw)
+}
+
 func (l Ledger) UpdateID() (string, error) {
 	if l.State == nil {
 		return "", ErrUnavailable

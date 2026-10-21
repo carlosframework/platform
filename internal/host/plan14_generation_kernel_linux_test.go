@@ -279,7 +279,7 @@ func TestPlan14GenerationServiceReferences(t *testing.T) {
 			case "target mount":
 				generationWrite(t, f.task+"/mountinfo", fmt.Sprintf("1 0 %d:%d / / rw - ext4 disk rw\n2 1 %d:%d %s /bound ro - ext4 disk ro\n", generationMajor(b.Executable.Device), generationMinor(b.Executable.Device), generationMajor(b.Executable.Device), generationMinor(b.Executable.Device), b.Tree))
 			}
-			k := generationKernel{proc: f.proc, service: func(string, []byte) (bool, error) { return mode != "unknown", nil }}
+			k := generationKernel{proc: f.proc, service: func(string, []byte) (bool, error) { return mode != "unknown", nil }, recheck: func(string, bool) error { return nil }}
 			_, err := k.absent(t.Context(), f.reservation)
 			if (err == nil) != (mode == "service") {
 				t.Fatalf("service reference boundary: %v", err)
@@ -291,7 +291,7 @@ func TestPlan14GenerationServiceReferences(t *testing.T) {
 func TestPlan14GenerationCensusRetriesWholeObservation(t *testing.T) {
 	for _, refusal := range []error{os.ErrNotExist, os.ErrPermission} {
 		calls := 0
-		boot, digest, err := generationCensusRetry(t.Context(), func() (string, string, error) {
+		boot, digest, err := generationCensusRetry(t.Context(), func(context.Context) (string, string, error) {
 			calls++
 			if calls == 1 {
 				return "", "", fmt.Errorf("task exited: %w", refusal)
@@ -307,7 +307,7 @@ func TestPlan14GenerationCensusRetriesWholeObservation(t *testing.T) {
 		}
 	}
 	calls := 0
-	_, _, err := generationCensusRetry(t.Context(), func() (string, string, error) { calls++; return "", "", os.ErrNotExist })
+	_, _, err := generationCensusRetry(t.Context(), func(context.Context) (string, string, error) { calls++; return "", "", os.ErrNotExist })
 	if err == nil || calls != 3 {
 		t.Fatal("unbounded or incomplete scan accepted", calls, err)
 	}

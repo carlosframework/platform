@@ -1118,6 +1118,27 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "33a8ff46dd9fcf85664c42c42eaf01585af6c92806cb7830fa8f30fd0950c430"
+	// Census overlay claims-on-gate-recover (a claims-on box's update gate
+	// waits 120 s and fails fast; carlos-system-recover defers a refused
+	// census with no journal open, accepts a service still running the
+	// signed current or previous router build it was renamed over, retries
+	// task-level refusals for at most 20 s and names each refusal's check,
+	// unit, cgroup and exe), loaded last. PROPOSED-claims-on-gate-recover,
+	// to be asked of the census owner on #280
+	// (docs/superpowers/notes/census-proposal-claims-on-gate-recover.md).
+	// Changed authority units re-pinned at their class and task; the
+	// service reader's reads move into three new units at its class (E2);
+	// the deleted-exe image proof is a new root read at F,J4, as the
+	// guard's own image proof. No legacy row; the seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claims-on-gate-recover.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	// Census overlay claims-on-gate-recover-merge-main (the branch merged
+	// with main at 521c6ee9), loaded last: envelope only, internal/host
+	// re-pinned over both branches' code. The seal stands.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claims-on-gate-recover-merge-main.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

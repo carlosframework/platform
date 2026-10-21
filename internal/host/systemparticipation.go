@@ -146,16 +146,31 @@ func (a *systemApplier) clearLegacyUpdateBegun() error {
 // got past its first step. A kept journal (a rollback that could not
 // finish) keeps the marker with it. Run with or without CARLOS_REGION_HA,
 // so a marker left behind after the flag is turned off still goes.
-func (a *systemApplier) settleUpdateBegun(ctx context.Context) {
+//
+// On a census box the settlement goes through settleWithoutJournal (Astra
+// round 3): a legacy marker with no update record and no journal has
+// clearUpdateBegun begin root's update record, and a census refusal there
+// withdrew it and left acquisitions open while the error was only logged.
+// Now a census refusal comes back as errSettlementDeferred with the
+// "recover-legacy" barrier held, and a barrier that could not be written as
+// errAcquisitionBarrier; the caller decides what each means for the run.
+// Every other failure is logged and swallowed, as on main.
+func (a *systemApplier) settleUpdateBegun(ctx context.Context) error {
 	if active, err := a.activeFloor(); err != nil || active {
-		return
+		return nil
 	}
 	if j, err := readSystemJournal(a.optDir); err != nil || j != nil {
-		return
+		return nil
 	}
-	if err := a.clearUpdateBegun(ctx); err != nil {
-		a.ops.logf("system apply: %v", err)
+	err := a.settleWithoutJournal(ctx, "recover-legacy", a.clearUpdateBegun(ctx))
+	if err == nil {
+		return nil
 	}
+	if errors.Is(err, errSettlementDeferred) || errors.Is(err, errAcquisitionBarrier) {
+		return err
+	}
+	a.ops.logf("system apply: %v", err)
+	return nil
 }
 
 // closeGuardRollback is closeGuardJournal for the backward paths: rollback
@@ -225,6 +240,9 @@ func (a *systemApplier) checkUnarmedParticipationRecovery(ctx context.Context) e
 	}
 	if recover {
 		if err := a.controllersRecovered(ctx); err != nil {
+			if j == nil {
+				err = a.settleWithoutJournal(ctx, "recover-system", err)
+			}
 			return err
 		}
 	}

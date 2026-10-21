@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
@@ -52,13 +53,22 @@ const (
 	// design §5). It execs /opt/carlos/carlos and stays up for weeks once
 	// the first wake activated it, so every install that changes the
 	// binary restarts it (restartInstanceControl; discussion #256).
-	systemControlUnit   = "carlos-instance-control.service"
-	systemLockFile      = "lock"
-	systemMaxRequest    = 4 << 10
-	systemGateWait      = 20 * time.Second
-	systemGateSoak      = 15 * time.Second
-	systemVersionWait   = 30 * time.Second
-	systemBootstrapWait = 120 * time.Second
+	systemControlUnit = "carlos-instance-control.service"
+	systemLockFile    = "lock"
+	systemMaxRequest  = 4 << 10
+	systemGateWait    = 20 * time.Second
+	// systemClaimsGateWait is the gate's window on a box running with
+	// CARLOS_HOST_CLAIM on. There the agent finishes its whole claim
+	// startup (assembly, wiring, the inline activator and duties) before
+	// the edge's listener binds, which takes about 22 s on a small
+	// deployment and grows with the deployment's app count. A fixed 20 s
+	// rolled every update back, and its rollback too. The longer window
+	// comes with fail-fast (gateFailFast), so a build that crashes still
+	// rolls back in seconds. Claims-off boxes keep systemGateWait exactly.
+	systemClaimsGateWait = 120 * time.Second
+	systemGateSoak       = 15 * time.Second
+	systemVersionWait    = 30 * time.Second
+	systemBootstrapWait  = 120 * time.Second
 
 	// How long --recover waits for the apply lock, and how often it asks.
 	// See waitForLock.
@@ -116,11 +126,12 @@ func RunSystemApply(args []string) {
 	if invalidChannel != "" {
 		log.Printf("system apply: %s=%q is not a channel; this box follows %s", systemChannelEnv, invalidChannel, channel)
 	}
+	claims, gateWait := systemApplyGate(os.Getenv)
 	a := &systemApplier{
 		rootMoves: rootMovesFloorIdentity, ops: productionSysOps(), openStore: openSystemStore, channel: channel,
 		optDir: release.OptDir(), dataDir: dataDir(), etcDir: "/etc", build: version.Build,
-		platform: runtime.GOOS + "-" + runtime.GOARCH, gateWait: systemGateWait, soak: systemGateSoak,
-		regionHA: regionHAEnabled(os.Getenv),
+		platform: runtime.GOOS + "-" + runtime.GOARCH, gateWait: gateWait, soak: systemGateSoak,
+		regionHA: regionHAEnabled(os.Getenv), claims: claims,
 	}
 	a.floorHook = installFloorHook // decided under the apply lock, in Run
 	runErr := a.runWithRelease(ctx, *recover)
@@ -249,6 +260,12 @@ type systemApplier struct {
 	// refuses an update while this box takes part in a claim operation
 	// (region HA spec 1 §5.10; systemparticipation.go).
 	regionHA bool
+	// claims is CARLOS_HOST_CLAIM, read with hostwrite.Enabled from the
+	// unit's environment (carlos-system-update.service and
+	// carlos-system-recover.service both load host.env). It changes only the
+	// gate: the claims window and fail-fast (systemGateWaitFor,
+	// gateFailFast). Off, the gate is exactly the 20 s one.
+	claims bool
 	// store is the deploy store verifyPointer opened, kept for armFloor.
 	// Nil on --recover, which reads no store.
 	store release.Store
@@ -311,9 +328,15 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 			return err
 		}
 	}
-	// Rejected floor recovery must retain staging and the journal.
+	// Rejected floor recovery must retain staging and the journal. A
+	// settlement deferred with no journal open (errSettlementDeferred) lets
+	// --recover go on and exit 0; it is not tried again at the end.
+	deferred := false
 	if err := a.checkGuardRecovery(ctx); err != nil {
-		return err
+		if !a.deferSettlement(recover, err) {
+			return err
+		}
+		deferred = true
 	}
 	defer func() {
 		active, err := a.activeFloor()
@@ -322,16 +345,20 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 			return
 		}
 		if !active {
-			a.settleUpdateBegun(ctx)
+			if !deferred {
+				a.settleMarker(ctx, recover, &retErr)
+			}
 			_ = os.RemoveAll(a.stagingDir())
 			return
 		}
-		if j, e := readSystemJournal(a.optDir); e == nil && j == nil {
+		if j, e := readSystemJournal(a.optDir); e == nil && j == nil && !deferred {
 			if err := a.checkGuardRecovery(ctx); err != nil {
-				retErr = errors.Join(retErr, err)
+				if !a.deferSettlement(recover, err) {
+					retErr = errors.Join(retErr, err)
+				}
 				return
 			}
-			a.settleUpdateBegun(ctx)
+			a.settleMarker(ctx, recover, &retErr)
 			_ = os.RemoveAll(a.stagingDir())
 		}
 	}()
@@ -342,9 +369,15 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 	// main leaves it, and the triggers wait for the run that gets past it.
 	a.rearmPending()
 
+	// A settlement the census refused after recovery durably removed the
+	// journal is deferred like one with no journal open: --recover exits 0
+	// and does not try it again at the end of the run.
 	recovered, err := a.recoverIfNeeded(ctx)
 	if err != nil {
-		return err
+		if !a.deferSettlement(recover, err) {
+			return err
+		}
+		deferred = true
 	}
 	if recover {
 		return nil
@@ -1479,7 +1512,7 @@ func (a *systemApplier) restartRelay() {
 func (a *systemApplier) gate(ctx context.Context, target string) error {
 	wait, soak := a.gateWait, a.soak
 	if wait <= 0 {
-		wait = systemGateWait
+		wait = systemGateWaitFor(a.claims)
 	}
 	if soak <= 0 {
 		soak = systemGateSoak
@@ -1487,9 +1520,15 @@ func (a *systemApplier) gate(ctx context.Context, target string) error {
 	deadline := a.ops.now().Add(wait)
 	var lastErr error
 	for {
-		lastErr = a.gateOnce(ctx, target)
+		var state string
+		state, lastErr = a.gateCheck(ctx, target)
 		if lastErr == nil {
 			break
+		}
+		if a.claims {
+			if err := a.gateFailFast(state, lastErr); err != nil {
+				return err
+			}
 		}
 		if !a.ops.now().Before(deadline) {
 			return lastErr
@@ -1517,6 +1556,49 @@ func (a *systemApplier) gate(ctx context.Context, target string) error {
 	return a.gateOnce(ctx, target)
 }
 
+// systemApplyGate is how RunSystemApply reads claims mode for the gate: the
+// unit's CARLOS_HOST_CLAIM through hostwrite.Enabled, the test the agent
+// and the claim wiring make, and the window that follows from it.
+func systemApplyGate(getenv func(string) string) (bool, time.Duration) {
+	claims := hostwrite.Enabled(getenv)
+	return claims, systemGateWaitFor(claims)
+}
+
+// systemGateWaitFor is the gate's window: systemClaimsGateWait with
+// CARLOS_HOST_CLAIM on, systemGateWait without. The install's gate and the
+// rollback's gate both use it, so a claims-on box can roll back to a
+// previous build that also needs more than 20 s to listen.
+func systemGateWaitFor(claims bool) time.Duration {
+	if claims {
+		return systemClaimsGateWait
+	}
+	return systemGateWait
+}
+
+// gateFailFast is what makes the claims window "wait while the same process
+// is still starting" rather than "wait 120 s for anything". After a failed
+// check it returns an error, ending the gate before its deadline, when the
+// edge unit reports a failed or inactive state (from the is-active the
+// check just made) or NRestarts above 0 (from the same systemctl show the
+// soak reads). A build that crashes rolls back in seconds; one that is
+// still starting, active with no restart, gets the whole window. A show
+// that cannot be read says nothing either way, so the wait goes on to the
+// deadline. Claims-off boxes never call it.
+func (a *systemApplier) gateFailFast(state string, cause error) error {
+	switch state {
+	case "failed", "inactive":
+		return fmt.Errorf("%w (failing fast: %s is %s)", cause, systemEdgeUnit, state)
+	}
+	rs, err := a.edgeRunState()
+	if err != nil {
+		return nil
+	}
+	if err := rs.steady(); err != nil {
+		return fmt.Errorf("%w (failing fast: %v)", cause, err)
+	}
+	return nil
+}
+
 // edgeRunState is the edge's NRestarts and ActiveEnterTimestampMonotonic,
 // in that order — the order `show -p` is asked for them.
 type edgeRunState struct{ restarts, activeEnter string }
@@ -1542,19 +1624,29 @@ func (a *systemApplier) edgeRunState() (edgeRunState, error) {
 }
 
 func (a *systemApplier) gateOnce(ctx context.Context, target string) error {
-	if out, err := a.ops.systemctl("is-active", systemEdgeUnit); err != nil || strings.TrimSpace(out) != "active" {
+	_, err := a.gateCheck(ctx, target)
+	return err
+}
+
+// gateCheck is gateOnce that also returns what is-active said about the
+// edge, trimmed, for gateFailFast. The checks, their order and their
+// errors are gateOnce's.
+func (a *systemApplier) gateCheck(ctx context.Context, target string) (string, error) {
+	out, err := a.ops.systemctl("is-active", systemEdgeUnit)
+	state := strings.TrimSpace(out)
+	if err != nil || state != "active" {
 		if err != nil {
-			return fmt.Errorf("%s is %s: %w", systemEdgeUnit, strings.TrimSpace(out), err)
+			return state, fmt.Errorf("%s is %s: %w", systemEdgeUnit, state, err)
 		}
-		return fmt.Errorf("%s is %s", systemEdgeUnit, strings.TrimSpace(out))
+		return state, fmt.Errorf("%s is %s", systemEdgeUnit, state)
 	}
 	if err := a.ops.probeEdge(); err != nil {
-		return fmt.Errorf("edge probe: %w", err)
+		return state, fmt.Errorf("edge probe: %w", err)
 	}
 	if got := a.onDiskBuild(ctx); got != target {
-		return fmt.Errorf("installed binary reports %q, not %s", got, target)
+		return state, fmt.Errorf("installed binary reports %q, not %s", got, target)
 	}
-	return nil
+	return state, nil
 }
 
 // arm enables every unit in the plan and starts the ones the plan says to

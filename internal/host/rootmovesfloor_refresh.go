@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -149,6 +150,14 @@ func rootFloorAdvertisementFor(public rootstate.Store, p rootFloorProjection) (r
 // A binary's signed identity, not its mutable version sidecar, supplies its
 // release and protocol. The cache is root-owned; each envelope is reverified.
 func readRootFloorBinary(opt, path string) (rootFloorBinary, error) {
+	return readRootFloorBinaryContext(context.Background(), opt, path)
+}
+
+// readRootFloorBinaryContext is readRootFloorBinary under ctx: the hash of
+// the image stops between reads, and the scan of the identity cache before
+// each identity, once ctx ends. The generation census's service lookup
+// proves signed images with it under the census deadline.
+func readRootFloorBinaryContext(ctx context.Context, opt, path string) (rootFloorBinary, error) {
 	var b rootFloorBinary
 	f, err := rootstate.OpenAuthorityFile(path)
 	if err != nil {
@@ -166,11 +175,13 @@ func readRootFloorBinary(opt, path string) (rootFloorBinary, error) {
 	if st.Size() > 512<<20 || st.Mode()&0111 == 0 {
 		return b, os.ErrPermission
 	}
-	sum := sha256.New()
-	if _, err := io.Copy(sum, f); err != nil {
+	sum, err := rootFloorDigest(ctx, f)
+	if err != nil {
 		return b, err
 	}
-	b.Digest = hex.EncodeToString(sum.Sum(nil))
+	// One single-valued hex write, as before: the moves copy gate derives the
+	// Digest that reaches a seal's Reason from here (approved_moves_copy_test).
+	b.Digest = hex.EncodeToString(sum)
 	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 	if err != nil {
 		return b, err
@@ -184,8 +195,28 @@ func readRootFloorBinary(opt, path string) (rootFloorBinary, error) {
 	if err != nil {
 		return b, err
 	}
+	return rootFloorSignedIdentity(ctx, pub, b, names, identities.Read)
+}
+
+// rootFloorDigest is the sha256 of an image, read through ctx: the raw sum,
+// which the caller hex-encodes in place.
+func rootFloorDigest(ctx context.Context, image io.Reader) ([]byte, error) {
+	sum := sha256.New()
+	if _, err := io.Copy(sum, generationContextReader{ctx: ctx, r: image}); err != nil {
+		return nil, err
+	}
+	return sum.Sum(nil), nil
+}
+
+// rootFloorSignedIdentity finds the cached signed identity whose router
+// artifact for this platform is b's digest, verifying each envelope, and
+// stops before the next identity once ctx ends.
+func rootFloorSignedIdentity(ctx context.Context, pub ed25519.PublicKey, b rootFloorBinary, names []string, read func(string) ([]byte, error)) (rootFloorBinary, error) {
 	for _, name := range names {
-		raw, err := identities.Read(name)
+		if err := ctx.Err(); err != nil {
+			return b, err
+		}
+		raw, err := read(name)
 		if err != nil {
 			return b, err
 		}
@@ -199,6 +230,20 @@ func readRootFloorBinary(opt, path string) (rootFloorBinary, error) {
 		}
 	}
 	return b, errRootFloorHistory
+}
+
+// generationContextReader stops a long read, an image hash, once its
+// context ends.
+type generationContextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c generationContextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 func rootFloorDowngradeIdle(ctx context.Context) error {

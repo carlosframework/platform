@@ -243,7 +243,8 @@ func productionRetiredGenerationKernelCensus(ctx context.Context) (string, strin
 }
 
 func generationRetiredController(ctx context.Context, b release.GenerationBinding) error {
-	k := generationKernel{proc: "/proc", service: generationServiceReader(ctx)}
+	service, recheck := generationServiceReader(ctx)
+	k := generationKernel{proc: "/proc", service: service, recheck: recheck}
 	if k.controllerGone(ctx, b) == nil {
 		return nil
 	}

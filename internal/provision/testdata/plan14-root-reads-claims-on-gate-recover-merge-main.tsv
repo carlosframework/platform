@@ -1,0 +1,2 @@
+# Census overlay claims-on-gate-recover-merge-main (claims-on-gate-recover merged with main at 521c6ee9: changelog-v0.28.7, securelisten-337, console-invariant-parallel and the rest since 3d444a1b): envelope only. internal/host's envelope is re-pinned over both branches' code; main's overlays load before this branch's, unchanged. No unit, class or read changes; the seal stands at main's.
+@coverage	internal/host	fe12f161972b1f74afbb4850717f345cc9bf94ad8244bb6d571d59c2ae70841a

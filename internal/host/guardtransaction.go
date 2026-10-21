@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/carlosframework/platform/internal/hostactors"
 	execlease "github.com/carlosframework/platform/internal/hostexec"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootparticipation"
 	"os"
 	"path/filepath"
 	"slices"
@@ -137,10 +139,14 @@ func (a *systemApplier) settleGuard(ctx context.Context, tx guardTransaction, be
 		return err
 	}
 	if !finished {
-		if err := hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json")); err != nil {
-			return err
-		}
-		return a.floor.EndParticipation(ctx, tx.ID, func() error { return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "activation.json")) })
+		// The marker goes inside the settlement, after root's census, so a
+		// census that refuses leaves it with the rest of the transaction.
+		return a.floor.EndParticipation(ctx, tx.ID, func() error {
+			if err := hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json")); err != nil {
+				return err
+			}
+			return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "activation.json"))
+		})
 	}
 	if beforeCompletion != nil {
 		if err := beforeCompletion(); err != nil {
@@ -248,12 +254,19 @@ func (a *systemApplier) checkGuardRecovery(ctx context.Context) error {
 		}
 		completed, readErr := os.ReadFile(filepath.Join(a.floor.Dir, "completed.json"))
 		if readErr == nil && string(completed) == tx.ID {
-			return a.floor.EndParticipation(ctx, tx.ID, nil)
+			// Completion recorded and root's marker gone. With root's update
+			// record gone too the transaction is settled: a replay has
+			// nothing left to close, and runs no census.
+			open, err := a.updateRecordOpen(ctx)
+			if err != nil || !open {
+				return err
+			}
+			return a.settleWithoutJournal(ctx, tx.ID, a.floor.EndParticipation(ctx, tx.ID, nil))
 		}
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
 		}
-		return a.settleGuard(ctx, tx, func() error { return a.controllersRecovered(ctx) })
+		return a.settleWithoutJournal(ctx, tx.ID, a.settleGuard(ctx, tx, func() error { return a.controllersRecovered(ctx) }))
 	}
 	if err != nil {
 		return err
@@ -269,7 +282,7 @@ func (a *systemApplier) checkGuardRecovery(ctx context.Context) error {
 		return hostfloor.ErrFloor
 	}
 	if j == nil {
-		return a.settleGuard(ctx, tx, func() error { return a.controllersRecovered(ctx) })
+		return a.settleWithoutJournal(ctx, tx.ID, a.settleGuard(ctx, tx, func() error { return a.controllersRecovered(ctx) }))
 	}
 	if err := a.controllersRecovered(ctx); err != nil {
 		return err
@@ -279,6 +292,104 @@ func (a *systemApplier) checkGuardRecovery(ctx context.Context) error {
 	}
 	return a.guardImage(systemPrevPath(a.optDir))
 }
+
+// errSettlementDeferred marks a settlement that root's generation census
+// refused with no journal open. No apply is half done and the files are
+// whole, so there is nothing for recovery to restore and no reason to keep
+// the edge down (its drop-in Requires= the recover unit). The transaction
+// evidence stays as it was: the reservation, root's marker and update
+// record, so every new claim acquisition stays refused, and the next apply,
+// or recover on the next edge start, settles it. Run under --recover logs
+// it and exits 0; the apply returns it as before. beginExecutableChange
+// treats a refused census as a deferral too (systemparticipation.go).
+var errSettlementDeferred = errors.New("participation settlement deferred")
+
+// errAcquisitionBarrier marks a deferral that could not hold claim
+// acquisitions refused (Ledger.HoldUpdate failed). It is never swallowed:
+// recover must not exit 0 with acquisitions open (Astra rounds 2 and 3).
+var errAcquisitionBarrier = errors.New("acquisition barrier")
+
+// settleWithoutJournal is the result of one settlement made with no
+// journal open: the pending-controller recovery, the completion or
+// withdrawal, and the end of root's update record, whose census runs again
+// inside EndParticipation; and, after an apply's journal is durably
+// removed, the settlement that follows it (closeGuardJournal). A result
+// that is only a census refusal, on a box with root participation, is
+// wrapped in errSettlementDeferred, once acquisitions are held refused:
+// root's update record is kept, or, where the refused census was the one
+// that would have begun it, written under barrier's id (Ledger.HoldUpdate).
+// Anything else is returned unchanged: an image that does not verify,
+// malformed state, a live or unreadable controller, a durable write that
+// failed, a barrier that could not be written, and every refusal on a box
+// without a census, which sees exactly main's recovery (ruling 6).
+func (a *systemApplier) settleWithoutJournal(ctx context.Context, barrier string, err error) error {
+	if err == nil || !onlyCensusRefusal(err) || ctx.Err() != nil {
+		return err
+	}
+	required, checkErr := a.participationDisk().ParticipationRequired(ctx)
+	if checkErr != nil {
+		// Whether a barrier is needed could not be established (the store
+		// did not open, a retained census did not read): that is a barrier
+		// failure too, never a plain refusal a caller may log (Astra
+		// round 4). Both errors are kept.
+		return errors.Join(err, fmt.Errorf("%w: participation required: %w", errAcquisitionBarrier, checkErr))
+	}
+	if !required {
+		return err
+	}
+	if holdErr := a.participationDisk().WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
+		return l.HoldUpdate(ctx, barrier)
+	}, func() error { return rootparticipation.ErrUnavailable }); holdErr != nil {
+		return errors.Join(err, fmt.Errorf("%w: %w", errAcquisitionBarrier, holdErr))
+	}
+	return fmt.Errorf("%w: no journal is open, so the files are whole; root's update record holds claim acquisitions refused until the settlement passes: %w", errSettlementDeferred, err)
+}
+
+// updateRecordOpen reports whether root's update record is there, on a box
+// with root participation. Without one it is false: main's legacy path.
+func (a *systemApplier) updateRecordOpen(ctx context.Context) (bool, error) {
+	open := false
+	err := a.participationDisk().WithParticipation(ctx, func(_ context.Context, l rootparticipation.Ledger) error {
+		_, err := l.UpdateID()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		open = err == nil
+		return err
+	}, func() error { open = true; return nil })
+	return open, err
+}
+
+// deferSettlement reports whether Run, under --recover, leaves err's
+// settlement to a later run instead of failing: only an errSettlementDeferred.
+// It logs why.
+func (a *systemApplier) deferSettlement(recover bool, err error) bool {
+	if !recover || !errors.Is(err, errSettlementDeferred) {
+		return false
+	}
+	a.ops.logf("system apply: recover: %v; the edge may start, and the next apply or recover settles it", err)
+	return true
+}
+
+// settleMarker settles the update-begun marker at the end of a run
+// (settleUpdateBegun) and decides what its outcome means for the run: a
+// deferral under --recover is logged and left to a later run; a barrier
+// that could not be written joins the run's error, whatever the mode,
+// because acquisitions would otherwise be open with the settlement
+// unmade; a deferral under the apply is logged, as every marker failure
+// was on main, with acquisitions held refused by the barrier.
+func (a *systemApplier) settleMarker(ctx context.Context, recover bool, retErr *error) {
+	err := a.settleUpdateBegun(ctx)
+	if err == nil || a.deferSettlement(recover, err) {
+		return
+	}
+	if errors.Is(err, errAcquisitionBarrier) {
+		*retErr = errors.Join(*retErr, err)
+		return
+	}
+	a.ops.logf("system apply: %v", err)
+}
+
 func (a *systemApplier) endGuard(ctx context.Context) error {
 	if !a.guarded() {
 		return nil
@@ -352,10 +463,20 @@ func (a *systemApplier) closeGuardJournal(ctx context.Context) error {
 	if err := hostfloor.RemoveDurable(a.file("journal.json")); err != nil {
 		return err
 	}
+	// The journal is gone and the files are whole: from here a settlement
+	// the census refuses is deferred as with no journal open.
 	if !active {
-		return a.clearUpdateBegun(ctx)
+		return a.settleWithoutJournal(ctx, "recover-legacy", a.clearUpdateBegun(ctx))
 	}
-	return a.endGuard(ctx)
+	err = a.endGuard(ctx)
+	if err == nil || !onlyCensusRefusal(err) {
+		return err
+	}
+	tx, txErr := a.guardTransaction()
+	if txErr != nil {
+		return errors.Join(err, txErr)
+	}
+	return a.settleWithoutJournal(ctx, tx.ID, err)
 }
 func (a *systemApplier) guardRun(ctx context.Context, wait time.Duration, name string, args ...string) (string, error) {
 	if id, required, err := a.rootMoves.read(); err != nil {

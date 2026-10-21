@@ -30,6 +30,10 @@ type generationKernel struct {
 	owner                   uint32
 	contained               []release.GenerationReservation
 	service                 func(string, []byte) (bool, error)
+	// recheck holds a task service trusted to the image it was trusted for,
+	// at each use of that trust and, final, at the end of its inspection
+	// (generationServiceEnv.recheck). A trusted task needs it.
+	recheck func(path string, final bool) error
 }
 
 func generationRead(path string) ([]byte, error) {
@@ -366,8 +370,11 @@ func (k generationKernel) task(ctx context.Context, path string, b release.Gener
 				return "", err
 			}
 			end, err := generationStart(again)
-			if err != nil || end != start {
+			if err != nil {
 				return "", os.ErrPermission
+			}
+			if end != start {
+				return "", errGenerationTaskReplaced
 			}
 			return start, nil
 		}
@@ -385,6 +392,24 @@ func (k generationKernel) task(ctx context.Context, path string, b release.Gener
 	}
 	if rootErr != nil && !trusted {
 		return "", rootErr
+	}
+	bound := func(final bool) error {
+		if !trusted {
+			return nil
+		}
+		if k.recheck == nil {
+			return fmt.Errorf("service: no executable binding: %w", os.ErrPermission)
+		}
+		if err := k.recheck(path, final); err != nil {
+			return fmt.Errorf("service: %w", err)
+		}
+		return nil
+	}
+	if trusted && k.recheck != nil {
+		defer k.recheck(path, true)
+	}
+	if err := bound(false); err != nil {
+		return "", err
 	}
 	if !kernel {
 		for name, want := range ns {
@@ -415,6 +440,9 @@ func (k generationKernel) task(ctx context.Context, path string, b release.Gener
 		if err != nil {
 			return "", err
 		}
+		if err := bound(false); err != nil {
+			return "", err
+		}
 		if err := generationMounts(mounts, b, trusted); err != nil {
 			return "", fmt.Errorf("mounts: %w", err)
 		}
@@ -424,8 +452,14 @@ func (k generationKernel) task(ctx context.Context, path string, b release.Gener
 		return "", err
 	}
 	again, err := generationStart(raw)
-	if err != nil || again != start {
+	if err != nil {
 		return "", os.ErrPermission
+	}
+	if again != start {
+		return "", errGenerationTaskReplaced
+	}
+	if err := bound(true); err != nil {
+		return "", err
 	}
 	return start, nil
 }
@@ -471,7 +505,7 @@ func (k generationKernel) absent(ctx context.Context, r release.GenerationReserv
 		}
 		tasks, err := generationNames(filepath.Join(k.proc, name, "task"))
 		if err != nil {
-			return "", err
+			return "", &generationTaskRefusal{task: filepath.Join(k.proc, name), err: err}
 		}
 		if len(tasks) == 0 {
 			return "", os.ErrPermission
@@ -486,7 +520,7 @@ func (k generationKernel) absent(ctx context.Context, r release.GenerationReserv
 			}
 			start, err := k.task(ctx, filepath.Join(k.proc, name, "task", task), r.Binding, ns, refs)
 			if err != nil {
-				return "", fmt.Errorf("%s: %w", filepath.Join(k.proc, name, "task", task), err)
+				return "", &generationTaskRefusal{task: filepath.Join(k.proc, name, "task", task), err: err}
 			}
 			observations[name+"/"+task] = start
 		}
@@ -520,7 +554,8 @@ func productionGenerationAbsence(ctx context.Context, r release.GenerationReserv
 	if err != nil {
 		return "", err
 	}
-	return (generationKernel{proc: "/proc", service: generationServiceReader(ctx)}).absent(ctx, current)
+	service, recheck := generationServiceReader(ctx)
+	return (generationKernel{proc: "/proc", service: service, recheck: recheck}).absent(ctx, current)
 }
 
 func generationRecordedAbsence(ctx context.Context, r release.GenerationReservation) (release.GenerationReservation, error) {
