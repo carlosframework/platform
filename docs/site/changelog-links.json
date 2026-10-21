@@ -1,5 +1,65 @@
 {
   "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "v0.28.7": {
+    "`carlos logs` now shows each run.": [
+      "run-lifecycle-logs-325"
+    ],
+    "An app can ask for one uploaded object to be scanned.": [
+      "scan-demand-revival"
+    ],
+    "The console's account switcher has a search box.": [
+      "console-switcher-filter"
+    ],
+    "An offline move can copy most of its data before the instance goes offline.": [
+      "moves-offline-precopy"
+    ],
+    "Every box in both regions must run this release before `stage` works.": [
+      "moves-offline-precopy"
+    ],
+    "Moves and replica copies now run eight object copies at once.": [
+      "moves-offline-precopy"
+    ],
+    "On-demand scanning needs `CARLOS_SCAN_WEBHOOK_KEY` only for callbacks.": [
+      "scan-demand-revival"
+    ]
+  },
+  "v0.28.6": {
+    "A guard-armed box's protected console can now be replaced.": [
+      "install-console-upgrade"
+    ],
+    "A nested instance's `config.env` is written as soon as its directory appears.": [
+      "moves-offline-fixes"
+    ],
+    "Each offline move step now sees a current box report.": [
+      "moves-offline-fixes"
+    ],
+    "A source box's scheduler leaves a moved instance alone.": [
+      "moves-offline-fixes"
+    ]
+  },
+  "v0.28.5": {
+    "`carlos move offline` moves one instance to another region, with planned downtime.": [
+      "moves-offline"
+    ],
+    "Roll every box in both regions before you start an offline move.": [
+      "moves-offline"
+    ],
+    "A box whose guard is armed on v0.28.4 needs one update by hand.": [
+      "armed-box-updates"
+    ],
+    "The guarded updater reads only what a candidate writes to standard output.": [
+      "armed-box-updates"
+    ],
+    "`carlos system guard-arm` makes its directories readable whatever your umask is.": [
+      "claim-guard-umask"
+    ],
+    "Routes with their own unit now restart on boxes whose agent doesn't run as root.": [
+      "adopt-unit-root-pass-315"
+    ],
+    "`carlos system status` warns when a new box would boot an older build.": [
+      "bootstrap-carlos-follows-316"
+    ]
+  },
   "v0.28.4": {
     "Console invites now arrive.": [
       "design-console-invite-delivery"
