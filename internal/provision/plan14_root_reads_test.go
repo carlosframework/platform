@@ -1255,6 +1255,25 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main-4.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay design-fleet-internal-engines (amadan #335 plan 1: the
+	// test-only internal/sim/engines simulation package), loaded last, after
+	// claim-merge-main-4. RULED as census-ruling-design-fleet-internal-engines
+	// (Paul, as census owner, 2026-10-21), accepted as proposed
+	// (docs/superpowers/notes/census-proposal-design-fleet-internal-engines.md).
+	// No production code changes. Its mutation harness mutate.sh is
+	// classified as internal/sim/hostlife/mutate.sh is: accepted legacy, a
+	// test harness pinned by the conservative external envelope, run by a
+	// developer or CI and never by root. The internal/sim/engines envelope is
+	// pinned. One frozen declaration is added, so the seal moves;
+	// securelisten-337's, which every later overlay left standing, is checked
+	// first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-design-fleet-internal-engines.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "ca73eb766db03c4820076a28e84bbf15b61135a284294feaea78ae14b9b55071"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {
