@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -185,6 +186,20 @@ var claimWorkerProbes = map[string]claimProbe{
 			var inv infraview.Inventory
 			if !cx.bucketJSON(infraview.InventoryKey, &inv) || inv.Provider != "aws" {
 				return "no inventory snapshot was stored"
+			}
+			return ""
+		},
+	},
+	"worker StartPlanLimitsPass": {
+		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
+		do:    claimWorkerReply("StartPlanLimitsPass"),
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			var rec plans.Record
+			if !cx.bucketJSON(plans.LimitsKey("bab"), &rec) {
+				return "no limits record was published for bab"
+			}
+			if rec.Plan != "free" || rec.Limits.RunningThings != 3 {
+				return "the published limits record is not the default plan's"
 			}
 			return ""
 		},

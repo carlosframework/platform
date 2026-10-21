@@ -190,6 +190,11 @@ var closedDoors = []string{
 	"POST /api/cli/accounts/{account}/store/approve",
 	"POST /api/cli/accounts/{account}/store/decline",
 	"GET /api/cli/store/approvals",
+	// An account's plan, packs and sponsored limits are a fleet operator's
+	// decision (plans-caps-packs spec §4, §8.7); no machine credential reads
+	// or sets them.
+	"GET /api/cli/accounts/{account}/plan",
+	"POST /api/cli/accounts/{account}/plan",
 	// Moving a route between channels decides what that route SERVES, which
 	// is release authority wearing a config-shaped hat: a credential the app
 	// itself holds must not be able to walk its own route onto a channel
@@ -998,8 +1003,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 61 {
-		t.Errorf("walked %d closed doors, want all %d (and 61 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and the five run doors)",
+	if seen != len(closedDoors) || seen != 63 {
+		t.Errorf("walked %d closed doors, want all %d (and 63 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and the five run doors)",
 			seen, len(closedDoors))
 	}
 }

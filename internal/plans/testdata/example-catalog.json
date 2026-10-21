@@ -1,0 +1,53 @@
+{
+  "version": "2026-10-20-v1",
+  "default_plan": "free",
+  "free_accounts_per_person": 1,
+  "plans": {
+    "free": {
+      "paid": false,
+      "limits": {
+        "running_things": 3,
+        "sidecars_per_app": 1,
+        "idle_seconds": 90,
+        "memory_tier": "small",
+        "awake_hours_month": 100,
+        "disk_bytes": 1073741824,
+        "storage_bytes": 1073741824,
+        "email_per_day": 50,
+        "bandwidth_bytes_month": 10737418240,
+        "min_schedule_seconds": 900
+      }
+    },
+    "personal": {
+      "paid": true,
+      "limits": {
+        "running_things": 25,
+        "sidecars_per_app": 5,
+        "idle_seconds": 900,
+        "memory_tier": "default",
+        "awake_hours_month": 1500,
+        "disk_bytes": 10737418240,
+        "storage_bytes": 26843545600,
+        "storage_self_serve": true,
+        "email_per_day": 1000,
+        "bandwidth_bytes_month": 214748364800,
+        "custom_domains": true,
+        "fleets": true,
+        "min_schedule_seconds": 60,
+        "history_days": 7
+      },
+      "packs": ["apps", "storage", "email", "bandwidth"]
+    }
+  },
+  "packs": {
+    "apps": {"adds": {"running_things": 5}, "max_quantity": 20},
+    "storage": {"adds": {"disk_bytes": 10737418240, "storage_bytes": 53687091200}, "max_quantity": 20},
+    "email": {"adds": {"email_per_day": 1000}, "max_quantity": 20},
+    "bandwidth": {"adds": {"bandwidth_bytes_month": 214748364800}, "max_quantity": 20}
+  },
+  "ceilings": {
+    "running_things": 200,
+    "email_per_day": 10000,
+    "idle_seconds": 900
+  }
+}

@@ -229,6 +229,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/status/instances": claimAPIRead(nil, "/api/cli/status/instances", `"instances"`),
 	"route GET /api/cli/status/layout":    claimAPIRead(nil, "/api/cli/status/layout", `"boxes"`),
 	"route GET /api/cli/store/approvals":  claimAPIRead(claimWorldApply, "/api/cli/store/approvals", `"applications"`, claimFxOwner),
+	"route GET /api/cli/accounts/{account}/plan": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
+		"/api/cli/accounts/bab/plan", `"plan":"free"`),
 	"route GET /api/cli/system/antivirus": claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),
 	"route GET /api/cli/system/geoip":     claimAPIRead(claimWorldGeoip, "/api/cli/system/geoip", `"pointer"`, "GeoIP2-City"),
 	"route GET /api/cli/system/jobs/{id}": {

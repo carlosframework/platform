@@ -799,6 +799,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/status/instances":                    claimRead("operator live tenancy view"),
 	"route GET /api/cli/status/layout":                       claimRead("operator layout view"),
 	"route GET /api/cli/store/approvals":                     claimRead("operator entitlement queue"),
+	"route GET /api/cli/accounts/{account}/plan":             claimRead("operator view of an account's plan and limits"),
 	"route GET /api/cli/system/antivirus":                    claimRead("reads the deployment scanning setting"),
 	"route GET /api/cli/system/geoip":                        claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
 	"route GET /api/cli/system/jobs/{id}":                    claimRead("reads a system update job"),
@@ -1173,6 +1174,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /accounts/new":                                          claimNonApp("creates an account and its owner membership"),
 	"route POST /api/cli/accounts/{account}/store/apply":                claimNonApp("applies for the account's storage entitlement"),
 	"route POST /api/cli/accounts/{account}/store/approve":              claimNonApp("operator approves an account's storage entitlement"),
+	"route POST /api/cli/accounts/{account}/plan":                       claimNonApp("operator sets an account's plan, packs and sponsored limits; names no app"),
 	"route POST /api/cli/accounts/{account}/store/decline":              claimNonApp("operator declines an account's storage entitlement"),
 	"route POST /api/cli/fleets/{account}/new":                          claimNonApp("creates a customer fleet in the registry"),
 	"route POST /api/cli/fleets/{account}/{fleet}/boxes":                claimNonApp("enrolls a fleet box"),
@@ -1843,6 +1845,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker StartGeoipJobs":            claimNonApp("GeoIP orphan sweep, D1 expiry and feed status under control/geoip/: the platform database, no app"),
 	"worker StartHostReports":          claimNonApp("this console's census report (status/consoles) and roster activation release"),
 	"worker StartInfraPass":            claimNonApp("the deployment's infrastructure inventory snapshot"),
+	"worker StartPlanLimitsPass":       claimNonApp("account plan rows and their limits records under accounts/<sqid>/limits.json; names no app"),
 	"worker StartClaimRecoveryPass": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.crashedRestore(t) },

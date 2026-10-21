@@ -208,6 +208,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"accounts":           {NonApp: "the tenancy primitive itself; names no app"},
 	"memberships":        {NonApp: "account membership, keyed by account and address; names no app"},
 	"invites":            {NonApp: "account invites, keyed by account and address; names no app"},
+	"account_plans":      {NonApp: "an account's plan and packs, keyed by account; names no app"},
 	"alert_seen":         {NonApp: "operator alert memory, keyed by box, rule and address"},
 	"claim_loss_pages":   {NonApp: "claim recovery page attempts per loss record and condition, and scan progress; no app state or lifecycle authority"},
 	"move_pages":         {NonApp: "the move pass's last page attempt per finding (rule names the host and the move); no app column"},

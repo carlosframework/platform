@@ -382,6 +382,23 @@ func (s *Store) migrate() error {
   held        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (host, op, name)
 );`,
+		// Plans (plans-caps-packs spec §4, §7): one row per account naming
+		// its plan and packs. revision moves on every change;
+		// published_revision/published_catalog say which revision, under
+		// which catalog, the bucket's limits record already carries.
+		`CREATE TABLE IF NOT EXISTS account_plans (
+  account_id         INTEGER PRIMARY KEY,
+  plan               TEXT NOT NULL,
+  packs              TEXT NOT NULL DEFAULT '{}',
+  source             TEXT NOT NULL,
+  sponsored          TEXT NOT NULL DEFAULT '',
+  reason             TEXT NOT NULL DEFAULT '',
+  revision           INTEGER NOT NULL,
+  published_revision INTEGER NOT NULL DEFAULT 0,
+  published_catalog  TEXT NOT NULL DEFAULT '',
+  updated_by         TEXT NOT NULL,
+  updated_at         INTEGER NOT NULL
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err

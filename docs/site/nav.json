@@ -12,6 +12,11 @@
           "slug": "scan-callbacks",
           "label": "Receiving scan results",
           "blurb": "Ask for one object to be scanned, read the verdict, and verify the callback that tells you it is done."
+        },
+        {
+          "slug": "plans",
+          "label": "Plans",
+          "blurb": "Give accounts limits, packs and sponsorship. Plans stay off until you configure a catalog."
         }
       ]
     }

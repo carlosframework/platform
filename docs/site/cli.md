@@ -1775,6 +1775,18 @@ logged-in one.
 prefix and re-stamps its routes. Run it with `--dry-run` first; it prints the
 plan and touches nothing.
 
+### carlos accounts plan
+
+Shows or changes an account's plan. It is a deployment-operator command, and it only works where the console has a plan catalog (see [Plans](plans)).
+
+```sh
+carlos accounts plan --account bac
+carlos accounts plan --account bac --set personal --pack apps=2 --reason "needs more apps"
+carlos accounts plan --account bac --set free --sponsored limits.json --reason "existing account, sponsored"
+```
+
+Without `--set` it prints the plan, who set it and why, and every limit the account has. With `--set` it changes the plan and prints the result. `--reason` is required for a change. `--pack` can be repeated. `--sponsored` names a JSON file of limits; each one replaces the plan's limit where it is more generous.
+
 ### carlos fleets
 
 A fleet is a group of remote boxes an account owns, dialing in to this

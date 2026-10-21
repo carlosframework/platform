@@ -47,6 +47,7 @@ import (
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/registry"
@@ -722,6 +723,10 @@ type Config struct {
 	// (handleAPIStoreCreate) — a ceiling only the automatic path respected
 	// would be a ceiling anyone could step over by hand.
 	StoreMaxPerApp int
+	// PlanCatalog is the deployment's plan catalog (CARLOS_PLAN_CATALOG,
+	// plans-caps-packs spec §4.1). nil means plans are off: no account has
+	// limits, no limits record is published, and the plan door answers 409.
+	PlanCatalog *plans.Catalog
 	// TemporaryApps turns on POST /api/cli/apps/{account}/new-temporary
 	// (temporary static sites spec §3). Off by default, and only switched on
 	// after every box runs a binary that carries the tmp- reservation and

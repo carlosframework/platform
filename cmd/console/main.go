@@ -111,6 +111,7 @@ import (
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootaws"
@@ -292,6 +293,11 @@ func serve() {
 	st := openServeDB(hostClaim)
 	storeProvisioner, storeDeployment := storeBackend()
 	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
+	catalog, err := planCatalog()
+	if err != nil {
+		// A broken catalog must never quietly mean "no limits".
+		log.Fatalf("console: CARLOS_PLAN_CATALOG: %v", err)
+	}
 	var callbackSigner *console.CallbackSigner
 	if os.Getenv("CARLOS_SCAN_WEBHOOK_KEY") == "" && os.Getenv("CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS") != "" {
 		log.Fatal("console: CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS is set without CARLOS_SCAN_WEBHOOK_KEY")
@@ -402,6 +408,7 @@ func serve() {
 		StoreDeployment:           storeDeployment,
 		StoreMaxPerApp:            envCount("CARLOS_STORE_MAX_PER_APP", 0),
 		StoreOperators:            storeOperators(),
+		PlanCatalog:               catalog,
 		TemporaryApps:             os.Getenv("CARLOS_TEMPORARY_APPS") == "1",
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
 		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
@@ -516,6 +523,9 @@ func serve() {
 	// The temporary-app expiry pass (internal/console/expirypass.go). Same
 	// placement rule as every pass above: started here, never in NewServer.
 	go srv.RunClaimWorker(context.Background(), "StartExpiryPass")
+	// The plan limits pass (internal/console/planlimits.go): publishes each
+	// account's limits record. A no-op with CARLOS_PLAN_CATALOG unset.
+	go srv.RunClaimWorker(context.Background(), "StartPlanLimitsPass")
 	// The run sweep (internal/console/runsweep.go): expires queued runs,
 	// ends lost ones, deletes a day-old run's objects. Same placement rule.
 	go srv.RunClaimWorker(context.Background(), "StartRunSweep")
@@ -1518,4 +1528,14 @@ func sweepLegacyMail(claims bool, rel release.Store, st *console.Store) {
 func regionHAEnabled(getenv func(string) string) bool {
 	on, err := strconv.ParseBool(strings.TrimSpace(getenv("CARLOS_REGION_HA")))
 	return err == nil && on
+}
+
+// planCatalog loads the plan catalog named by CARLOS_PLAN_CATALOG
+// (plans-caps-packs spec §4.1). Unset means plans are off: nil, nil.
+func planCatalog() (*plans.Catalog, error) {
+	path := strings.TrimSpace(os.Getenv("CARLOS_PLAN_CATALOG"))
+	if path == "" {
+		return nil, nil
+	}
+	return plans.LoadCatalog(path)
 }

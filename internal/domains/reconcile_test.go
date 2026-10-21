@@ -1434,3 +1434,11 @@ func TestReconcileLeavesAnAmbiguousCustomDomainUnstamped(t *testing.T) {
 		t.Errorf("account = %q, want unstamped — ambiguity is not ops's to win", rt.Account)
 	}
 }
+
+// The plans limits record lives beside the manifest, at
+// accounts/<sqid>/limits.json. It must never be mistaken for one.
+func TestAccountManifestSqidIgnoresLimitsRecord(t *testing.T) {
+	if _, ok := domains.AccountManifestSqid("accounts/abc/limits.json"); ok {
+		t.Fatal("accounts/abc/limits.json parsed as an account manifest")
+	}
+}

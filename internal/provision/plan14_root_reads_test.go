@@ -1048,6 +1048,20 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "cf0a526b5f7c913160b1e6a76fa34c34dacd60cbacfd8019e736c2ab852399e3"
+	// Census overlay design-plans-and-caps (plans 1: plan catalog, account
+	// plans, limits record publisher and operator door), loaded last.
+	// PROPOSED-design-plans-and-caps, asked of the census owner on #280.
+	// New console store methods, LoadCatalog and the CLI's --sponsored read
+	// are accepted legacy at their siblings' disposition; serve and
+	// Store.migrate are re-frozen. Frozen declarations are added, so the
+	// seal moves; run-lifecycle-logs-325's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-design-plans-and-caps.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "4f5e0ed6adf7d6bcefdfc9ce50599a21adb06ae3e6d49cab71835e116968df17"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

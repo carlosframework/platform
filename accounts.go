@@ -29,7 +29,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const accountsUsage = `usage: carlos accounts <create|list|migrate>
+const accountsUsage = `usage: carlos accounts <create|list|migrate|plan>
 
   create --name <name>            mint an account: the next free id, its
                                  frozen sqid, and the bucket manifest every
@@ -52,6 +52,15 @@ const accountsUsage = `usage: carlos accounts <create|list|migrate>
          [--from <sqid>]          source account (default: the legacy,
                                  account-less keys)
          [--dry-run]              print the plan and touch nothing
+  plan --account <sqid>           show or change an account's plan (deployment operators)
+       [--set <plan>]             put the account on this plan. needs --reason
+       [--pack <name=quantity>]   add a pack. repeat it for more than one
+       [--sponsored <file.json>]  limits for a sponsored account, used where
+                                 they are more generous than the plan's
+       [--reason <text>]          why the plan is changing
+       [--console <url>]          which logged-in console to use
+
+plan only works where the console has a plan catalog (CARLOS_PLAN_CATALOG).
 
 create always names an owner, one way or the other: log this terminal in with
 "carlos auth login" and you become the owner, or pass --owner. It refuses
@@ -76,6 +85,8 @@ func RunAccounts(args []string) {
 		runAccountsList(args[1:])
 	case "migrate":
 		runAccountsMigrate(args[1:])
+	case "plan":
+		runAccountsPlan(args[1:])
 	default:
 		fmt.Fprint(os.Stderr, accountsUsage)
 		os.Exit(1)

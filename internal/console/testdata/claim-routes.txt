@@ -37,6 +37,7 @@ route GET /a/{sqid}/team
 route GET /a/{sqid}/trash
 route GET /a/{sqid}/{$}
 route GET /accounts/new
+route GET /api/cli/accounts/{account}/plan
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
 route GET /api/cli/apps/{account}/{app}/analytics
@@ -157,6 +158,7 @@ route POST /a/{sqid}/store/apply
 route POST /a/{sqid}/trash/delete
 route POST /a/{sqid}/trash/restore
 route POST /accounts/new
+route POST /api/cli/accounts/{account}/plan
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve
 route POST /api/cli/accounts/{account}/store/decline
@@ -290,6 +292,7 @@ worker StartGeoipJobs
 worker StartHostReports
 worker StartInfraPass
 worker StartMailEventPush
+worker StartPlanLimitsPass
 worker StartRelay
 worker StartRunSweep
 worker StartScanDrain

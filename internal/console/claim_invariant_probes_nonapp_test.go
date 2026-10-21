@@ -19,6 +19,7 @@ import (
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/infraview"
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
 	"github.com/carlosframework/platform/internal/telemetry"
@@ -596,6 +597,18 @@ var claimNonAppProbes = map[string]claimProbe{
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
 			if e := cx.entitlement(t); e == nil || e.Applied == nil || e.Applied.Note != "census" {
 				return "no storage application with the note was recorded"
+			}
+			return ""
+		},
+	},
+	"route POST /api/cli/accounts/{account}/plan": {
+		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
+		do:    claimAPIReply(http.MethodPost, "/api/cli/accounts/bab/plan", `{"plan":"personal","reason":"census"}`),
+		body:  []string{`"plan":"personal"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			var rec plans.Record
+			if !cx.bucketJSON(plans.LimitsKey("bab"), &rec) || rec.Plan != "personal" {
+				return "the personal plan was not published for bab"
 			}
 			return ""
 		},

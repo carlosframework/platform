@@ -141,6 +141,12 @@ func ClassifyMutation(ctx context.Context, raw release.Store, w *ControlWriter, 
 		return c, err
 	case p[0] == "accounts" && len(p) == 3 && p[2] == "account.json" && controlname.ValidAccount(p[1]):
 		return Classification{Family: "account-manifest", NonApp: "account manifest; account deletion cascades are scoped by the SQL boundary"}, nil
+	case p[0] == "accounts" && len(p) == 3 && p[2] == "limits.json" && controlname.ValidAccount(p[1]):
+		// plans-caps-packs spec §7: the console publishes it; nothing deletes it.
+		if t.Method != "Put" {
+			return Classification{}, fmt.Errorf("%w: %s refuses deletes", ErrUnclassified, t.Key)
+		}
+		return Classification{Family: "account-limits", NonApp: "account limits record published from the plan catalog; no app state"}, nil
 	case t.Key == RelayAuthorityKey:
 		return classifyRelayAuthority(t)
 	case t.Key == RelayIssuerKey:

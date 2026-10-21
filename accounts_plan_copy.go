@@ -1,0 +1,43 @@
+// Code generated from the approved copy review of 2026-10-20 (plans 1). Apply
+// later edits through copy review, not by hand.
+
+package main
+
+const (
+	cliPlanCopyFlagAccount     = "account sqid to show or change"
+	cliPlanCopyFlagSet         = "plan to put the account on. leave it out to show the current plan"
+	cliPlanCopyFlagPack        = "a pack and how many, as name=quantity. repeat it for more than one pack"
+	cliPlanCopyFlagSponsored   = "a JSON file of limits for a sponsored account. each one replaces the plan's where it is more generous"
+	cliPlanCopyFlagReason      = "why the plan is changing. it is kept with the change"
+	cliPlanCopyPackFormat      = "--pack %q: write it as name=quantity, for example apps=2"
+	cliPlanCopyReasonRequired  = "--reason is required when you change a plan"
+	cliPlanCopyNeedsSet        = "--pack, --sponsored and --reason change a plan. add --set with the plan to put the account on"
+	cliPlanCopySponsoredFile   = "--sponsored %s: %v"
+	cliPlanCopyHeading         = "account %s is on the %s plan"
+	cliPlanCopyPacks           = "packs: %s"
+	cliPlanCopySourceDefault   = "nobody has assigned a plan, so it is on the default plan"
+	cliPlanCopySourceOperator  = "set by %s: %s"
+	cliPlanCopySourceSponsored = "sponsored by %s: %s"
+	cliPlanCopySourceBilling   = "set by its subscription"
+	cliPlanCopyUnpublished     = "the boxes do not have this change yet. it is retried every minute"
+	cliPlanCopyLimitsHeading   = "limits"
+	cliPlanCopyLimitRunning    = "apps and instances"
+	cliPlanCopyLimitSidecars   = "workers per app"
+	cliPlanCopyLimitIdle       = "sleeps after"
+	cliPlanCopyLimitMemory     = "memory per app"
+	cliPlanCopyLimitAwake      = "awake hours a month"
+	cliPlanCopyLimitDisk       = "disk per app"
+	cliPlanCopyLimitStorage    = "object storage"
+	cliPlanCopyStorageOperator = "if an operator approves it"
+	cliPlanCopyLimitEmail      = "emails a day"
+	cliPlanCopyLimitBandwidth  = "bandwidth a month"
+	cliPlanCopyLimitDomains    = "custom domains"
+	cliPlanCopyLimitFleets     = "own boxes (fleets)"
+	cliPlanCopyLimitSchedule   = "schedules at most every"
+	cliPlanCopyLimitHistory    = "database history"
+	cliPlanCopyLatestOnly      = "latest copy only"
+	cliPlanCopyAllowed         = "allowed"
+	cliPlanCopyNotAllowed      = "not allowed"
+	cliPlanCopyLimitsError     = "these limits cannot be worked out: %s. the boxes keep the last limits they were given until the plan is fixed"
+	cliPlanCopyNeedsConsole    = "carlos accounts plan works through a console, and this shell is in direct bucket mode\n(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). plans are kept by the console.\nunset the store env and run: carlos auth login --console <url>"
+)
