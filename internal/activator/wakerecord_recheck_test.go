@@ -57,6 +57,7 @@ func TestAnExecGateRefusingDuringTheRecordStartsNothing(t *testing.T) {
 // P1, the fence: a maintenance fence raised while a cold wake's record is
 // being written starts nothing, at the seed and at the spawn.
 func TestAFenceRaisedDuringTheRecordStartsNothing(t *testing.T) {
+	t.Parallel()
 	for _, seeded := range []bool{false, true} {
 		name := "spawn"
 		if seeded {

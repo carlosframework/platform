@@ -96,16 +96,10 @@ func stageHelperApp(t *testing.T, b *ExecBackend, host, ver string) string {
 }
 
 // outcomeOf waits up to two seconds for the helper's outcome; "" is no app
-// ran at all.
+// ran at all: none recorded, and no child of this test binary is left
+// running that could (awaitChildFile). Call it once the launch returned.
 func outcomeOf(path string) string {
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if raw, err := os.ReadFile(path); err == nil {
-			return string(raw)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return ""
+	return awaitChildFile(path, 2*time.Second)
 }
 
 // noControlSocket is a socket path too long to bind, so the launch's
@@ -198,7 +192,7 @@ func TestReplicaLaunchWithoutAControlSocket(t *testing.T) {
 			}
 			b.ConfiguredKey = freshConfig(tc)
 			out := stageHelperApp(t, b, rt.Host, "v1")
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := recordedCtx(2*time.Second, out)
 			defer cancel()
 			proc, _, err := b.Start(ctx, rt)
 			if proc != nil {

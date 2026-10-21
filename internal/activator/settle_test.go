@@ -9,6 +9,7 @@ import (
 )
 
 func TestObserveSettle(t *testing.T) {
+	t.Parallel()
 	if r := observeSettle(context.Background(), &fakeProc{}, 20*time.Millisecond); r != settleOK {
 		t.Fatalf("a process that stayed up: %v", r)
 	}

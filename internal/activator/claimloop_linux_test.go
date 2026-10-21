@@ -79,11 +79,16 @@ func driveLoop(t *testing.T, policy startPolicy) (*loopRun, error) {
 // Five starts, then the loop gives up, with the delay between starts
 // doubling: 1, 2, 4 and 8 seconds. The loop's backoff is time.NewTimer
 // inline (claimwake.go), with no clock or sleeper to substitute, so this
-// reads real time and takes 15 s; -short skips it.
+// reads real time. It runs on a quarter of the production base
+// (claimStartBackoff), so 0.25, 0.5, 1 and 2 s, each delay checked to
+// within 200 ms, which keeps every step apart from its neighbours: the
+// doubling is what is proven, on 3.75 s of waiting rather than 15.
 func TestStartAdmittedLoopStopsAfterFiveStartsWithDoublingBackoff(t *testing.T) {
-	if testing.Short() {
-		t.Skip("takes 15 s of real backoff")
+	if claimStartBackoff != time.Second {
+		t.Fatalf("claimStartBackoff = %v: the production schedule is 1, 2, 4, 8 s", claimStartBackoff)
 	}
+	base := 250 * time.Millisecond
+	shrinkClaimStartBackoff(t, base)
 	run, err := driveLoop(t, startPolicy{MaxStarts: 5, Window: 30 * time.Second, Deadline: time.Now().Add(time.Hour), Probe: true})
 	if !errors.Is(err, ErrClaimIsolationUnavailable) || errors.Is(err, ErrAttemptOver) {
 		t.Fatalf("the last start's refusal should end the loop: %v", err)
@@ -92,8 +97,8 @@ func TestStartAdmittedLoopStopsAfterFiveStartsWithDoublingBackoff(t *testing.T) 
 	if len(at) != 5 || run.failed != 5 {
 		t.Fatalf("starts=%d failed=%d, want 5 and 5", len(at), run.failed)
 	}
-	for i, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
-		if gap := at[i+1].Sub(at[i]); gap < want || gap > want+400*time.Millisecond {
+	for i, want := range []time.Duration{base, 2 * base, 4 * base, 8 * base} {
+		if gap := at[i+1].Sub(at[i]); gap < want || gap > want+200*time.Millisecond {
 			t.Errorf("delay before start %d = %v, want %v", i+2, gap, want)
 		}
 	}

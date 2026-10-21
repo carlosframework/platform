@@ -12,6 +12,7 @@ import (
 )
 
 func TestPlan14GenerationWorkerStartBoundary(t *testing.T) {
+	t.Parallel()
 	for _, claimed := range []bool{false, true} {
 		for _, staged := range []bool{false, true} {
 			for _, pinned := range []bool{false, true} {
@@ -64,6 +65,7 @@ func TestPlan14GenerationWorkerStartBoundary(t *testing.T) {
 }
 
 func TestPlan14GenerationWorkerRealBackendRefusal(t *testing.T) {
+	t.Parallel()
 	for _, pinned := range []bool{false, true} {
 		name := "live"
 		if pinned {
@@ -138,6 +140,7 @@ func TestPlan14GenerationWorkerReplacementBoundary(t *testing.T) {
 }
 
 func TestPlan14GenerationWorkerSupervisionBoundary(t *testing.T) {
+	t.Parallel()
 	for _, claimed := range []bool{false, true} {
 		for _, cause := range []string{"crash", "max-run", "converge"} {
 			name := "legacy/" + cause

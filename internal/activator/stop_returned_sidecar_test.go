@@ -173,6 +173,7 @@ func TestANestedStopKeepsTheLeaseOverAReturnedSidecarItCannotProve(t *testing.T)
 // stop cannot prove its exit, is held to the same rule: the lease is kept
 // until it has exited.
 func TestANestedStopKeepsTheLeaseOverItsCoStoppedSidecarUntilItExits(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	h := &hostEmptyFake{fakeBackend: b}
 	a.backend = h

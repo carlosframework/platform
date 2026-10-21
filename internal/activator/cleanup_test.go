@@ -7,6 +7,7 @@ import (
 )
 
 func TestCleanupBudgetSharedAfterCancellation(t *testing.T) {
+	t.Parallel()
 	parent, stop := context.WithCancel(t.Context())
 	ctx, finish := WithCleanupBudget(parent, 80*time.Millisecond)
 	defer finish()

@@ -72,6 +72,7 @@ func breakGenerationsFile(t *testing.T, path string) {
 }
 
 func TestTheGenerationsFileFollowsEveryChange(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good := stagedID(t, dir, "v1")
 	a, _, _ := planActivator(t, WakePlan{Boot: good, Mode: ModeOverlap})
@@ -83,7 +84,7 @@ func TestTheGenerationsFileFollowsEveryChange(t *testing.T) {
 	if err != nil || g == nil || len(g.Hosts) != 0 {
 		t.Fatalf("before any spawn: %+v, %v; want an empty file, written", g, err)
 	}
-	done, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+	done, err := a.beginRequest(context.Background(), genTestRoute(t, "one.example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +109,7 @@ func TestTheGenerationsFileFollowsEveryChange(t *testing.T) {
 }
 
 func TestTheGenerationsFileNamesThePlannedBuildBeforeItSpawns(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, _ := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
@@ -115,7 +117,7 @@ func TestTheGenerationsFileNamesThePlannedBuildBeforeItSpawns(t *testing.T) {
 	b.gate = make(chan struct{})
 	woke := make(chan error, 1)
 	go func() {
-		done, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+		done, err := a.beginRequest(context.Background(), genTestRoute(t, "one.example.com"))
 		if err == nil {
 			done()
 		}
@@ -136,6 +138,7 @@ func TestTheGenerationsFileNamesThePlannedBuildBeforeItSpawns(t *testing.T) {
 // execs; when it cannot be, it is not exec'd, and that is no failure of
 // either build.
 func TestAReplannedBuildIsPublishedBeforeItExecs(t *testing.T) {
+	t.Parallel()
 	for _, broken := range []bool{false, true} {
 		name := "published"
 		if broken {
@@ -162,7 +165,7 @@ func TestAReplannedBuildIsPublishedBeforeItExecs(t *testing.T) {
 				return WakePlan{Boot: v3, Mode: ModeOverlap}
 			}
 			if broken {
-				_, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+				_, err := a.beginRequest(context.Background(), genTestRoute(t, "one.example.com"))
 				if !errors.Is(err, errStagedBuildNotPublished) {
 					t.Fatalf("err = %v, want errStagedBuildNotPublished", err)
 				}
@@ -177,7 +180,7 @@ func TestAReplannedBuildIsPublishedBeforeItExecs(t *testing.T) {
 			b.gate = make(chan struct{})
 			woke := make(chan error, 1)
 			go func() {
-				done, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+				done, err := a.beginRequest(context.Background(), genTestRoute(t, "one.example.com"))
 				if err == nil {
 					done()
 				}
@@ -221,6 +224,7 @@ func TestARetainedFailedWakeStaysPinned(t *testing.T) {
 // Spec §8.5: every generation of the operation set is named, the successor
 // before its exec, and the retiring one until its termination is proven.
 func TestTheGenerationsFileFollowsAnOverlapSwap(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.a.GenerationsFile = release.GenerationsPath(t.TempDir())
 	gate := make(chan struct{})
@@ -244,12 +248,13 @@ func TestTheGenerationsFileFollowsAnOverlapSwap(t *testing.T) {
 // spawn whose build could not be published must not exec it. The refusal is
 // no failure of the build, takes no lease, and is never down.
 func TestAnUnpublishedBuildIsNeverSpawned(t *testing.T) {
+	t.Parallel()
 	t.Run("planned wake", func(t *testing.T) {
 		dir := t.TempDir()
 		good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 		a, b, evs := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
 		a.GenerationsFile = unwritableGenerationsFile(t)
-		_, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+		_, err := a.beginRequest(context.Background(), genTestRoute(t, "one.example.com"))
 		if !errors.Is(err, errStagedBuildNotPublished) {
 			t.Fatalf("err = %v, want errStagedBuildNotPublished", err)
 		}
@@ -369,13 +374,14 @@ func claimedPlanActivator(t *testing.T, plan WakePlan) (*Service, *atomic.Int32,
 // is listed by version and by staged path; an instance, which runs from the
 // live link, adds nothing.
 func TestTheGenerationsFileIsUnchangedWithTheFlagOff(t *testing.T) {
+	t.Parallel()
 	a, _, _, _, _ := stagedActivator(t) // generations off, no planner
 	a.GenerationsFile = release.GenerationsPath(t.TempDir())
 	const bot = "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(bot)); err != nil {
 		t.Fatal(err)
 	}
-	done, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+	done, err := a.beginRequest(context.Background(), genTestRoute(t, "one.example.com"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,6 +444,7 @@ func TestAWorkerAttemptsBuildsArePublished(t *testing.T) {
 // sweeping), so Start replaces it with this incarnation's snapshot, which is
 // empty: nothing has spawned yet.
 func TestStartReplacesAStaleGenerationsFile(t *testing.T) {
+	t.Parallel()
 	stale := func(t *testing.T, path string) {
 		t.Helper()
 		if err := release.WriteGenerations(path, release.Generations{

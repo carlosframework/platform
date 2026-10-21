@@ -13,6 +13,7 @@ import (
 // another owner's at the same generation) refuses with ErrFenceHeld and
 // stays exactly as it was, with nothing stopped.
 func TestFenceAndStopAsMeetsOnlyItsOwnFence(t *testing.T) {
+	t.Parallel()
 	t.Run("own fence, re-collected", func(t *testing.T) {
 		a, e, _, _, _ := maintenanceAwake(t)
 		proof, err := a.FenceAndStopAs(maintenanceContext(t, time.Second), e.host, 12, "owner-1")
@@ -118,6 +119,7 @@ func TestLiftFenceAsLiftsOnlyTheOwnersFence(t *testing.T) {
 // answers ErrStopUnproven and leaves the fence as the other caller left
 // it: still plain and unowned, or still lifted, never the owner's again.
 func TestAnOwnedCallNeverTakesBackAFenceReplacedWhileItWaited(t *testing.T) {
+	t.Parallel()
 	for _, meanwhile := range []string{"a plain fence", "a plain lift"} {
 		t.Run(meanwhile, func(t *testing.T) {
 			a, e, _, _, _ := maintenanceAwake(t)

@@ -69,6 +69,7 @@ func TestSwapOverlapSwitchesAfterHealthAndRetiresTheIncumbent(t *testing.T) {
 // not (512 MiB). Summing one tier twice gives a 1 GiB parent (or 2 GiB),
 // and restoring to the live tier leaves the wrong limit after a failure.
 func TestSwapOverlapUsesEachArtifactsTier(t *testing.T) {
+	t.Parallel()
 	const gib, half = int64(1 << 30), int64(1 << 29)
 	t.Run("switched: restored to the successor's tier", func(t *testing.T) {
 		f := newSwapFixture(t)
@@ -101,6 +102,7 @@ func TestSwapOverlapUsesEachArtifactsTier(t *testing.T) {
 // The "swapped" event carries the retiring generation's drain time (spec
 // §9.4), so the result measures it: from SIGTERM to the proven exit.
 func TestSwapOverlapReportsTheDrainTime(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	gate := make(chan struct{})
 	f.b.lastProc().setStopGate(gate)
@@ -117,6 +119,7 @@ func TestSwapOverlapReportsTheDrainTime(t *testing.T) {
 // A successor that fails its health check, fails to spawn, or exits before
 // the switch leaves the incumbent current and untouched (spec §8.1).
 func TestSwapOverlapFailureKeepsTheIncumbent(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		arrange func(f *swapFixture)
@@ -160,6 +163,7 @@ func TestSwapOverlapFailureKeepsTheIncumbent(t *testing.T) {
 
 // Every refusal spawns nothing. Swaps off is the flag-off test.
 func TestSwapRefusals(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		arrange func(t *testing.T, f *swapFixture, at *Attempt)
@@ -420,6 +424,7 @@ func useClaimSpawn(f *swapFixture) {
 // Claims on: a refused selection or a refused check, before the spawn or
 // at the switch, abandons the attempt and is never retried as claims off.
 func TestSwapClaimsOn(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		sel      func() hostwrite.Selector

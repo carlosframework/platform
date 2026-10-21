@@ -93,6 +93,7 @@ func testUnitActivator(t *testing.T, idle time.Duration) (*Service, *fakeBackend
 // start, health-gated); the idle window stops it (systemctl stop); the next
 // request starts it again. The exec side is never touched.
 func TestUnitTenantWakeIdleSleepCycle(t *testing.T) {
+	t.Parallel()
 	a, eb, sc, clk, _ := testUnitActivator(t, 10*time.Second)
 	route := testUnitRoute("kass.example.com")
 	unit := UnitName(route.Host)
@@ -140,6 +141,7 @@ func TestUnitTenantWakeIdleSleepCycle(t *testing.T) {
 // SplitBackend dispatch, the other direction: an exec-backed route wakes
 // through the fake exec backend and never touches systemctl.
 func TestSplitBackendExecRouteBypassesUnit(t *testing.T) {
+	t.Parallel()
 	a, eb, sc, _, _ := testUnitActivator(t, time.Minute)
 
 	release, err := a.beginRequest(context.Background(), testRoute("plain.example.com"))

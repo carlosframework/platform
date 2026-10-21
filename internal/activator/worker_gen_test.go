@@ -226,6 +226,7 @@ func TestWorkerTerminationProvesItsHostCgroup(t *testing.T) {
 // switch says. A respawn whose lease has been lost execs nothing, with
 // generations on or off.
 func TestWorkerRespawnAsksOwnershipAtItsExec(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{true, false} {
 		a, b, _, _ := testActivator(t, time.Hour)
 		a.gens = on

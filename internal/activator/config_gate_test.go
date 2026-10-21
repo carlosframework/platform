@@ -90,6 +90,7 @@ func TestActivatorConfigRefusal503(t *testing.T) {
 // has to stand the worker down (stop it, release the lease) rather than leave
 // a childless entry holding the lease from a sibling that could run it.
 func TestWorkerRespawnIsRefusedByTheConfigGateAndStandsDown(t *testing.T) {
+	t.Parallel()
 	for _, why := range []string{"crash", "max_run"} {
 		t.Run(why, func(t *testing.T) {
 			a, b, clk, _ := testActivator(t, time.Hour)
@@ -137,6 +138,7 @@ func TestWorkerRespawnIsRefusedByTheConfigGateAndStandsDown(t *testing.T) {
 // worker would be cycled onto the new build. With the gate refusing, it stands
 // down instead of starting the new build without its config.
 func TestWorkerConvergeRespawnIsRefusedByTheConfigGateAndStandsDown(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	host := "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
@@ -170,6 +172,7 @@ func TestWorkerConvergeRespawnIsRefusedByTheConfigGateAndStandsDown(t *testing.T
 // And a gate that allows it changes nothing: the respawn runs in place and
 // keeps its lease, as before.
 func TestWorkerRespawnProceedsWhenTheConfigGateAllows(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)

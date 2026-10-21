@@ -119,6 +119,7 @@ func (f *fakeSink) Event(acct, app, host, level, msg string) {
 // one member-facing event per outcome — the #131 fact, at its source. The
 // route carries app+account context so the sink can key the record.
 func TestWakeOutcomesReachTheSink(t *testing.T) {
+	t.Parallel()
 	// Failure: Start refuses, the event is the member-safe rendering.
 	a, b, _, _ := testActivator(t, time.Hour)
 	sink := &fakeSink{}

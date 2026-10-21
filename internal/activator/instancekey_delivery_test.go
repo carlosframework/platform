@@ -168,7 +168,7 @@ func TestFirstStartWaitsForTheConfiguredKey(t *testing.T) {
 	// The helper exits once it has recorded its outcome, so Start's health
 	// wait never sees a live socket: the outcome is the proof, as in the
 	// replica tests, and the error only must not be the deferral.
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second) // ctx was spent waiting for the first outcome
+	ctx2, cancel2 := recordedCtx(2*time.Second, out) // ctx was spent waiting for the first outcome
 	defer cancel2()
 	proc, _, err = b.Start(ctx2, rt)
 	if proc != nil {

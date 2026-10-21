@@ -464,6 +464,7 @@ func TestReplaceWorkerWithoutOwnershipSpawnsNothing(t *testing.T) {
 
 // A superseded attempt touches nothing.
 func TestReplaceWorkerSupersededSpawnsNothing(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, _ := stagedActivator(t)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatal(err)
@@ -539,6 +540,7 @@ func TestReplaceWorkerAnIntentionalStopDuringTheObservationIsNoVerdict(t *testin
 // manager wrote it, and a flag-off box showed "unknown", or a stale build
 // after the flag was turned off.
 func TestAWorkersServingIdentityIsPublishedWithTheFlagOff(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, _ := stagedActivator(t)
 	var mu sync.Mutex
 	var got []string
@@ -568,6 +570,7 @@ func TestAWorkersServingIdentityIsPublishedWithTheFlagOff(t *testing.T) {
 // replayed after the respawn published incarnation 2: it is dropped. An
 // unconditional write left the older version on display indefinitely.
 func TestAnOlderWorkerPublicationIsDropped(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, _ := stagedActivator(t)
 	var mu sync.Mutex
 	var got []string
@@ -600,6 +603,7 @@ func TestAnOlderWorkerPublicationIsDropped(t *testing.T) {
 // so the row stops naming the build the previous child ran. Skipping empty
 // versions left ServingVersion=v1 on display indefinitely.
 func TestAnUnknownVersionClearsTheServingVersion(t *testing.T) {
+	t.Parallel()
 	a, _, _, _, _ := stagedActivator(t)
 	var mu sync.Mutex
 	var got []string

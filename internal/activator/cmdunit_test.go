@@ -74,7 +74,18 @@ func startTestCmd(t *testing.T) (*ExecBackend, registry.Route, *fakeControl, *fa
 	return b, rt, ctl, unit, u, out, errs
 }
 
+// shrinkCmdAcceptGrace sets how long a cmd stream's Drain waits for a
+// connection that never came, for one test. The fake units here never
+// connect their streams, so every Drain waits the whole grace.
+func shrinkCmdAcceptGrace(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := cmdAcceptGrace
+	cmdAcceptGrace = d
+	t.Cleanup(func() { cmdAcceptGrace = old })
+}
+
 func TestStartCmdWritesTheLaunchFileAndStartsTheUnit(t *testing.T) {
+	shrinkCmdAcceptGrace(t, 50*time.Millisecond) // the cleanup drains two unconnected streams
 	b, rt, ctl, _, u, _, _ := startTestCmd(t)
 	t.Cleanup(func() { u.StopAndSettle(context.Background()) })
 	if u.Invocation() != "inv1" || !strings.Contains(ctl.joined(), "cmd "+rt.Host) {
@@ -205,6 +216,7 @@ func TestCmdStreamDrainTakesAConnectionStillInTheBacklog(t *testing.T) {
 }
 
 func TestCmdStreamDrainOfAnUnconnectedStreamEndsAfterTheGrace(t *testing.T) {
+	shrinkCmdAcceptGrace(t, 100*time.Millisecond)
 	dir, err := os.MkdirTemp("", "cs")
 	if err != nil {
 		t.Fatal(err)

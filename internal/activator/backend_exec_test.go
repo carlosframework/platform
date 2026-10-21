@@ -94,7 +94,7 @@ func TestExecBackendStartChildRegion(t *testing.T) {
 				t.Fatal(err)
 			}
 			rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "instance.sock")}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := recordedCtx(2*time.Second, envPath)
 			defer cancel()
 			proc, _, _ := b.Start(ctx, rt) // fake binary never binds the socket; health-wait error expected
 			if proc != nil {
@@ -126,7 +126,7 @@ func TestExecBackendStartChildHandsTheHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "instance.sock")}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := recordedCtx(2*time.Second, envPath)
 	defer cancel()
 	proc, _, _ := b.Start(ctx, rt) // fake binary never binds the socket; health-wait error expected
 	if proc != nil {
@@ -513,10 +513,12 @@ func TestSpawnUnderAMoveIsStrictOrRefused(t *testing.T) {
 	spawnHealthTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { spawnHealthTimeout = old })
 	host := "strict.example.com"
-	start := func(t *testing.T, b *ExecBackend) error {
+	// argvPath is the recorder's first file: once it exists and the child
+	// has exited, the health wait the recorder never answers is over.
+	start := func(t *testing.T, b *ExecBackend, argvPath string) error {
 		t.Helper()
 		rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "i.sock")}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := recordedCtx(2*time.Second, argvPath)
 		defer cancel()
 		proc, _, err := b.Start(ctx, rt) // the fake binary never binds: a health error is expected
 		if proc != nil {
@@ -526,7 +528,7 @@ func TestSpawnUnderAMoveIsStrictOrRefused(t *testing.T) {
 	}
 	noSpawn := func(t *testing.T, argvPath string) {
 		t.Helper()
-		time.Sleep(200 * time.Millisecond)
+		awaitChildFile(argvPath, 200*time.Millisecond) // until no child is left to write it
 		if _, err := os.Stat(argvPath); !os.IsNotExist(err) {
 			t.Fatalf("the child ran: %v", err)
 		}
@@ -537,7 +539,7 @@ func TestSpawnUnderAMoveIsStrictOrRefused(t *testing.T) {
 		argvPath, _ := stageRecordingLive(t, b, host, "v1")
 		b.Strict = func(h string) bool { return h == host }
 		b.prepareStrict = func(string, cgroup.Limit) (strictProc, error) { return nil, cgroup.ErrStrictRefused }
-		if err := start(t, b); !errors.Is(err, ErrStrictRequired) {
+		if err := start(t, b, argvPath); !errors.Is(err, ErrStrictRequired) {
 			t.Fatalf("Start: %v, want ErrStrictRequired", err)
 		}
 		noSpawn(t, argvPath)
@@ -547,7 +549,7 @@ func TestSpawnUnderAMoveIsStrictOrRefused(t *testing.T) {
 		b := testExecBackend(t) // Cgroups nil
 		argvPath, _ := stageRecordingLive(t, b, host, "v1")
 		b.Strict = func(string) bool { return true }
-		if err := start(t, b); !errors.Is(err, ErrStrictRequired) {
+		if err := start(t, b, argvPath); !errors.Is(err, ErrStrictRequired) {
 			t.Fatalf("Start: %v, want ErrStrictRequired", err)
 		}
 		noSpawn(t, argvPath)
@@ -560,7 +562,7 @@ func TestSpawnUnderAMoveIsStrictOrRefused(t *testing.T) {
 		rec := newRecordingStrict()
 		failing := &failingStrict{recordingStrict: rec}
 		b.prepareStrict = func(string, cgroup.Limit) (strictProc, error) { return failing, nil }
-		if err := start(t, b); !errors.Is(err, ErrStrictRequired) {
+		if err := start(t, b, argvPath); !errors.Is(err, ErrStrictRequired) {
 			t.Fatalf("Start: %v, want ErrStrictRequired", err)
 		}
 		noSpawn(t, argvPath)
@@ -578,7 +580,7 @@ func TestSpawnUnderAMoveIsStrictOrRefused(t *testing.T) {
 		var gotLimit cgroup.Limit
 		b.Tier = func(registry.Route) cgroup.Limit { return cgroup.TierChildren }
 		b.prepareStrict = func(h string, l cgroup.Limit) (strictProc, error) { gotHost, gotLimit = h, l; return rec, nil }
-		_ = start(t, b)
+		_ = start(t, b, argvPath)
 		waitForFile(t, argvPath, time.Second)
 		select {
 		case <-rec.closed:
@@ -609,7 +611,7 @@ func TestSpawnUnderAMoveIsStrictOrRefused(t *testing.T) {
 				asked = true
 				return nil, errors.New("must not be asked")
 			}
-			_ = start(t, b)
+			_ = start(t, b, argvPath)
 			waitForFile(t, argvPath, time.Second)
 			if asked {
 				t.Fatal("the strict seam was asked for a host not in a move")
@@ -761,7 +763,7 @@ func TestStrictCleanupIsRetriedAndRefusesUntilItSucceeds(t *testing.T) {
 			prepared := func() int { mu.Lock(); defer mu.Unlock(); return len(handles) }
 			startOnce := func() error {
 				rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "i.sock")}
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				ctx, cancel := recordedCtx(2*time.Second, argvPath) // the recorder ran and exited
 				defer cancel()
 				proc, _, err := b.Start(ctx, rt)
 				if proc != nil {
@@ -965,7 +967,7 @@ func TestPendingStrictCleanupOwnsTheGroup(t *testing.T) {
 			}
 			startOnce := func() error {
 				rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "i.sock")}
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				ctx, cancel := recordedCtx(2*time.Second, argvPath) // the recorder ran and exited
 				defer cancel()
 				proc, _, err := b.Start(ctx, rt)
 				if proc != nil {
@@ -998,7 +1000,7 @@ func TestPendingStrictCleanupOwnsTheGroup(t *testing.T) {
 			if err := startOnce(); !errors.Is(err, ErrStrictCleanupPending) {
 				t.Fatalf("ordinary spawn during pending cleanup: %v, want ErrStrictCleanupPending", err)
 			}
-			time.Sleep(100 * time.Millisecond)
+			awaitChildFile(argvPath, 100*time.Millisecond) // until no child is left to write it
 			if _, err := os.Stat(argvPath); !os.IsNotExist(err) {
 				t.Fatalf("an ordinary child ran in a group awaiting cleanup: %v", err)
 			}

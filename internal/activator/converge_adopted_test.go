@@ -16,6 +16,7 @@ import (
 // 110-200s per deploy on the flagship). ConvergeAdopted is the agent finishing
 // the half it delegated: no grace, no sweep.
 func TestConvergeAdoptedCyclesAStaleInstanceWithoutTheGrace(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour) // idle far away — only convergence can stop it
 	var ver atomic.Value
 	ver.Store("v1")
@@ -130,6 +131,7 @@ func TestConvergeAdoptedLeavesAnUnknownSpawnVersionAlone(t *testing.T) {
 // the symlink" means something else there. The sweep's own worker converge
 // (one move, behind the grace) still covers it.
 func TestConvergeAdoptedLeavesWorkersToTheSweep(t *testing.T) {
+	t.Parallel()
 	a, _, _, ver := shippingActivator(t, time.Hour)
 	host := "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
@@ -152,6 +154,7 @@ func TestConvergeAdoptedLeavesWorkersToTheSweep(t *testing.T) {
 // else got there first — ConvergeAdopted finishing a root pass's adoption and
 // a request re-waking the instance, while a slower pass was still mid-host.
 func TestBounceAdoptedSparesAChildAlreadyOnTheLiveBuild(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	var ver atomic.Value
 	ver.Store("v2")
@@ -186,6 +189,7 @@ func TestBounceAdoptedSparesAChildAlreadyOnTheLiveBuild(t *testing.T) {
 // that cannot name its build, or a symlink that cannot be read, must not turn
 // an adoption into a silent no-op over a child still on the old binary.
 func TestBounceAdoptedBouncesWhenTheBuildIsUnknown(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	a.liveVer = func(string) (string, error) { return "v2", nil }
 	b.execVerFn = func() string { return "" }
@@ -210,6 +214,7 @@ func TestBounceAdoptedBouncesWhenTheBuildIsUnknown(t *testing.T) {
 // before any waiting request is let through, so every request lands on a
 // child started after the bounce was asked for.
 func TestBounceDuringAWakeIsAppliedWhenTheWakeFinishes(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	b.startGate = make(chan struct{})
 	host := "one.example.com"

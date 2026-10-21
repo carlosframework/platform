@@ -20,6 +20,7 @@ import (
 // the child it made is shed. With generations on or off, on a backend with
 // or without the staged capability.
 func TestWorkerRespawnRechecksOwnershipAtTheExecAndTheInstall(t *testing.T) {
+	t.Parallel()
 	type rig struct {
 		a      *Service
 		b      *fakeBackend

@@ -86,6 +86,20 @@ const (
 	modeAfterWrite  = "after-write"
 )
 
+// workerGraceOverride, set at link time (-ldflags "-X
+// main.workerGraceOverride=8s"), replaces workerGrace. Only the tests set
+// it, to watch the worker leave after seconds rather than a minute; a build
+// that does not set it keeps workerGrace.
+var workerGraceOverride string
+
+// orphanGrace is workerGrace, or the link-time override when one is set.
+func orphanGrace() time.Duration {
+	if d, err := time.ParseDuration(workerGraceOverride); err == nil && d > 0 {
+		return d
+	}
+	return workerGrace
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "worker" {
 		os.Exit(runWorker(os.Args[2:]))
@@ -708,7 +722,7 @@ func (a *app) checkWorker() error {
 }
 
 // runWorker writes a worker row every second. Once its parent has gone it
-// keeps writing for workerGrace and then exits.
+// keeps writing for workerGrace (orphanGrace) and then exits.
 func runWorker(args []string) int {
 	fl := flag.NewFlagSet("moveprobe worker", flag.ContinueOnError)
 	dbPath := fl.String("db", "", "the instance database")
@@ -737,6 +751,7 @@ func runWorker(args []string) int {
 		return 1
 	}
 	defer db.Close()
+	grace := orphanGrace()
 	var orphaned time.Time
 	t := time.NewTicker(workerEvery)
 	defer t.Stop()
@@ -744,7 +759,7 @@ func runWorker(args []string) int {
 		if orphaned.IsZero() && os.Getppid() != *parent {
 			orphaned = time.Now()
 		}
-		if !orphaned.IsZero() && time.Since(orphaned) >= workerGrace {
+		if !orphaned.IsZero() && time.Since(orphaned) >= grace {
 			return 0
 		}
 		report(insertSeq(db, "worker", here))

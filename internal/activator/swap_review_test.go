@@ -19,6 +19,7 @@ import (
 // boots the installed build through the live link, and nothing of the swap
 // survives the restart. This is the witness for mutations M1, M2 and M4.
 func TestSwapWitnessAgentRestartMidSwap(t *testing.T) {
+	t.Parallel()
 	restart := func(t *testing.T, f *swapFixture) {
 		t.Helper()
 		f.b.execVerFn = func() string { return "v2" } // root installed v2

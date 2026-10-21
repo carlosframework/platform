@@ -44,6 +44,7 @@ func waitProbe(t *testing.T, a *Service, predicate func() bool) {
 }
 
 func TestRecoveryProbeSweepRetiresFailedBehindCutFence(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"exit", "lease", "join-exit", "join-lease"} {
 		t.Run(mode, func(t *testing.T) {
 			a, r, e, proc, rep, admitted := sweptProbe(t)
@@ -86,6 +87,7 @@ func TestRecoveryProbeSweepRetiresFailedBehindCutFence(t *testing.T) {
 }
 
 func TestRecoveryProbeSweepOpensOnlyExactSessionAndFence(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{hostclaim.PhaseProbing, hostclaim.PhaseProbed, hostclaim.PhaseOpened, "serving", "new-session", "foreign-executor", "unreadable"} {
 		t.Run(phase, func(t *testing.T) {
 			a, r, e, proc, _, admitted := sweptProbe(t)
@@ -160,6 +162,7 @@ func TestRecoveryProbeSweepOpensOnlyExactSessionAndFence(t *testing.T) {
 }
 
 func TestRecoveryProbeSweepPreservesReplacementFence(t *testing.T) {
+	t.Parallel()
 	for _, afterRead := range []bool{false, true} {
 		t.Run(map[bool]string{false: "before-read", true: "during-read"}[afterRead], func(t *testing.T) {
 			a, r, e, proc, rep, admitted := sweptProbe(t)
@@ -213,6 +216,7 @@ func TestRecoveryProbeRefusesAnotherOperationsFence(t *testing.T) {
 // the slower activator sweep observes opened/serving. The exact session
 // still owns its process; a missing fence alone is not an opening proof.
 func TestRecoveryProbeSweepAcceptsOwnerLiftOnlyWhenOpened(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{hostclaim.PhaseOpened, "serving", hostclaim.PhaseProbing} {
 		for _, duringRead := range []bool{false, true} {
 			t.Run(phase+map[bool]string{false: "/before", true: "/during"}[duringRead], func(t *testing.T) {

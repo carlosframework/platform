@@ -112,6 +112,7 @@ func TestARunStartInFlightRefusesAnOverlapSwap(t *testing.T) {
 // and then runs the successor's build, admitted against the successor's
 // generation (merge ruling M2).
 func TestARunWaitsForAPendingSwitch(t *testing.T) {
+	t.Parallel()
 	f, cb := newCmdSwapFixture(t)
 	f.b.gmu.Lock()
 	f.b.genGate = make(chan struct{})
@@ -164,6 +165,7 @@ func TestARunWaitsForAPendingSwitch(t *testing.T) {
 // restart for a scheduled restart or config change (exit 125, RUN-C75;
 // merge ruling M2).
 func TestARunOnARetiredGenerationIsInterrupted(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		cause Cause
 		why   string
@@ -202,6 +204,7 @@ func TestARunOnARetiredGenerationIsInterrupted(t *testing.T) {
 // restages nor sweeps the bytes the command runs; the settle that proves
 // it releases the pin (merge ruling M2).
 func TestARetiredRunKeepsItsBuildPinnedUntilItSettles(t *testing.T) {
+	t.Parallel()
 	f, cb := newCmdSwapFixture(t)
 	path := release.GenerationsPath(t.TempDir())
 	f.a.GenerationsFile = path
@@ -239,6 +242,7 @@ func TestARetiredRunKeepsItsBuildPinnedUntilItSettles(t *testing.T) {
 // before or after the switch, and returns its context's error. A Recheck
 // that refuses after the wait starts nothing either (re-review 5).
 func TestARunEndedDuringASwitchWaitNeverStarts(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name    string
 		ctx     func() (context.Context, context.CancelFunc)
@@ -322,6 +326,7 @@ func TestARunEndedDuringASwitchWaitNeverStarts(t *testing.T) {
 // next run is admitted. The run's handle and the pin stay until then
 // (re-review 6).
 func TestARetiredRunsFailedStopIsSettledBySweeps(t *testing.T) {
+	t.Parallel()
 	for _, released := range []bool{false, true} {
 		t.Run(map[bool]string{false: "attached", true: "released"}[released], func(t *testing.T) {
 			f, cb := newCmdSwapFixture(t)
@@ -488,6 +493,7 @@ func TestARunRecordsItsServingBuildBeforeItStarts(t *testing.T) {
 // next run are unaffected. A stop, or the run's own cancel, that lands
 // during the write starts nothing either.
 func TestARunWhoseBuildRecordFailsOrIsOvertakenNeverStarts(t *testing.T) {
+	t.Parallel()
 	t.Run("the write fails", func(t *testing.T) {
 		f, cb := newCmdSwapFixture(t)
 		rec := &buildRecorder{err: errors.New("bucket: 503")}

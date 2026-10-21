@@ -22,6 +22,7 @@ import (
 // generation, which execs the attempt's staged build while the live link
 // names something else. This is the witness for mutation M3.
 func TestSwapWitnessHoldExecsTheStagedBuild(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.execVerFn = func() string { return "v3" }
 	gate := make(chan struct{})
@@ -188,6 +189,7 @@ func TestSwapHoldFailureIsDown(t *testing.T) {
 // hold build that executed is held down). Reported down, plan 5 records a
 // failure of a build that never ran and halts its cohort.
 func TestSwapHoldRefusedBeforeTheExecIsAbandoned(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		arrange func(f *swapFixture)
@@ -259,6 +261,7 @@ func (s *lockedSink) errors() []string {
 // pinned build that ran and failed is reported in the wording any failed
 // wake already uses.
 func TestSwapHoldWakeEventsCarryNoSwapText(t *testing.T) {
+	t.Parallel()
 	t.Run("superseded before the exec emits nothing", func(t *testing.T) {
 		f := newSwapFixture(t)
 		sink := &lockedSink{}
@@ -381,6 +384,7 @@ func (k *killingSwapBackend) setFail(f func(uint64) bool) {
 // releases the lease over a surviving descendant and lets a new wake start
 // beside it.
 func TestSwapHoldFailedWakeKeepsTheLeaseUntilItsChildIsEmpty(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	kb := &killingSwapBackend{fakeSwapBackend: f.b}
 	kb.setFail(func(n uint64) bool { return n != f.incumbent.N }) // the hold's new generation only
@@ -406,6 +410,7 @@ func TestSwapHoldFailedWakeKeepsTheLeaseUntilItsChildIsEmpty(t *testing.T) {
 // sweep's retried stop and proof hold. Retaining only when the leader had
 // exited released the lease over a live process.
 func TestSwapHoldFailedWakeWhoseLeaderNeverStopsKeepsTheLease(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.gmu.Lock()
 	f.b.genStuck = true
@@ -428,6 +433,7 @@ func TestSwapHoldFailedWakeWhoseLeaderNeverStopsKeepsTheLease(t *testing.T) {
 // newer attempt or the agent's shutdown abandons the hold, and nothing is
 // spawned.
 func TestSwapHoldRefusedAtTheStop(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		act  func(t *testing.T, f *swapFixture)
@@ -498,6 +504,7 @@ func TestSwapHoldClaimsOnNeedsPins(t *testing.T) {
 // pinned wake failed and the hold answered SwapDown for a build that never
 // ran. Swaps off refuses a hold as it refuses an overlap.
 func TestSwapHoldRefusesARowThatCannotRunAStagedBuild(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		arrange func(f *swapFixture)

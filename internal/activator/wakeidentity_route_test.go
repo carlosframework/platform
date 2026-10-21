@@ -17,6 +17,7 @@ import (
 // reloads. The wake refreshes the row, finds the legacy route, and stops:
 // no lease is taken and nothing is restored. The edge is never reloaded.
 func TestAVerifyOnACachedImportRowAfterItsRollbackWakesNothing(t *testing.T) {
+	t.Parallel()
 	a, b, _, reg := testActivator(t, time.Hour)
 	a.Routes = reg
 	const host = "old.shop.example.com"
@@ -128,6 +129,7 @@ func TestWakeRouteChanged(t *testing.T) {
 // must still wake; a sidecar whose identity changed under the wake is still
 // refused before any lease.
 func TestWakeWorkerWithTheRegistryWired(t *testing.T) {
+	t.Parallel()
 	a, b, _, reg := testActivator(t, 10*time.Second)
 	a.Routes = reg
 	rt := testWorkerRoute("bot.shop.example.com")

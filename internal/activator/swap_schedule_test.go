@@ -22,6 +22,7 @@ import (
 // running. The successor's writes apply throughout, and a hibernating stop
 // after the swap retires nothing.
 func TestRetiredGenNamesOnlyTheRetiringGeneration(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	duringHealth := map[string]bool{}
 	f.a.genHealth = func(_ context.Context, g Gen) error {
@@ -94,6 +95,7 @@ func (a *Service) schedSwitchWaiting(host string) bool {
 // generation is current), and once the switch has happened every write of
 // the retired generation is refused.
 func TestScheduleWriteIsSerializedWithTheSwitch(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	wrote := make(chan bool, 1)

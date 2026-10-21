@@ -46,6 +46,7 @@ func (a *Service) entryServing(host string) release.StagedIdentity {
 
 // Spec §7.9: a crash recycle respawns the serving build, not the installed one.
 func TestWorkerCrashRecyclesTheCapturedServingBuild(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, ver := stagedActivator(t)
 	host := "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
@@ -72,6 +73,7 @@ func TestWorkerCrashRecyclesTheCapturedServingBuild(t *testing.T) {
 
 // Spec §7.9: so does an always-on worker's max_run recycle.
 func TestWorkerMaxRunRecyclesTheCapturedServingBuild(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	host := "bot.x.internal"
 	rt := alwaysOnWorkerRoute(host)
@@ -91,6 +93,7 @@ func TestWorkerMaxRunRecyclesTheCapturedServingBuild(t *testing.T) {
 // Until plan 5 queues it, the drift check is the one path that moves a
 // worker to a different installed build, and it reads the live link.
 func TestWorkerConvergeStillMovesOntoTheInstalledBuild(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	host := "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
@@ -111,6 +114,7 @@ func TestWorkerConvergeStillMovesOntoTheInstalledBuild(t *testing.T) {
 
 // Plan 5's hook: an admissible queued attempt takes the spawn.
 func TestWorkerRecycleDefersToCoalesceRecycle(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, _ := stagedActivator(t)
 	host := "bot.x.internal"
 	var asked []string
@@ -131,6 +135,7 @@ func TestWorkerRecycleDefersToCoalesceRecycle(t *testing.T) {
 // Review Focus 4, and spec §7.9: the report is display metadata; registry
 // Version is root's install stamp.
 func TestNoteWorkerReadyIsDisplayOnly(t *testing.T) {
+	t.Parallel()
 	a, b, _, reg := testActivator(t, time.Hour)
 	host := "bot.x.internal"
 	if err := reg.Upsert(testWorkerRoute(host)); err != nil {
@@ -161,6 +166,7 @@ func TestNoteWorkerReadyIsDisplayOnly(t *testing.T) {
 // Spec §7.9: no spawn path writes registry Version: not a wake, a crash
 // recycle or a converge.
 func TestWorkerSpawnsLeaveTheInstalledStampAlone(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg, ver := shippingActivatorWithRegistry(t, time.Hour)
 	host := "bot.x.internal"
 	rt := alwaysOnWorkerRoute(host)
@@ -197,6 +203,7 @@ func TestWorkerSpawnsLeaveTheInstalledStampAlone(t *testing.T) {
 // Review Focus 4: an app-chosen report changes nothing about what recycles,
 // and a new child's report starts out unknown.
 func TestWorkerReportingAnAppChosenVersionStillRecyclesItsCapturedBuild(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, _ := stagedActivator(t)
 	host := "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
@@ -235,6 +242,7 @@ func waitForSpawnCalls(t *testing.T, a *Service, b *stagedFake, host string, n i
 // for what live/<host> names. Here live/<host> still names v1, so there is
 // no drift that could admit a converge either.
 func TestWorkerRecycleRefusedForAChangedCopyStaysRefused(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, _ := stagedActivator(t)
 	host := "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
@@ -273,6 +281,7 @@ func TestWorkerRecycleRefusedForAChangedCopyStaysRefused(t *testing.T) {
 
 // Any other spawn failure keeps the captured build too.
 func TestWorkerRecycleFailingForAnotherReasonKeepsTheCapturedBuild(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, _ := stagedActivator(t)
 	host := "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
@@ -300,6 +309,7 @@ func TestWorkerRecycleFailingForAnotherReasonKeepsTheCapturedBuild(t *testing.T)
 // converge. Recycles onto the captured build keep the drift clock, and the
 // recycle that falls due past ConvergeGrace converges instead.
 func TestWorkerMaxRunRecyclesConvergeOnceTheGraceHasPassed(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	host := "bot.x.internal"
 	rt := alwaysOnWorkerRoute(host)
@@ -355,6 +365,7 @@ func (a *Service) entryStaleSince(host string) time.Time {
 // converges at most maxConvergeCyclesPerSweep of them, the other recycles its
 // captured build and keeps its drift age, and converges on a later sweep.
 func TestWorkerRecycleConvergesShareTheSweepsConvergeBudget(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	hosts := []string{"bot1.x.internal", "bot2.x.internal"}
 	for _, h := range hosts {
@@ -405,6 +416,7 @@ func TestWorkerRecycleConvergesShareTheSweepsConvergeBudget(t *testing.T) {
 // build changes. A false answer recycles the captured build, and the drift
 // keeps its age.
 func TestWorkerRecycleNeverConvergesWhenTheSchedulerIsPresent(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	host := "bot.x.internal"
 	a.CoalesceRecycle = func(string) bool { return false }
@@ -508,6 +520,7 @@ func TestAnArmedBoxNeverRecyclesAnUncapturedWorkerFromTheLiveLink(t *testing.T) 
 // restart measures the drift itself, and a crash loop converges once the
 // grace has passed.
 func TestWorkerCrashLoopConvergesOnceTheGraceHasPassed(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	host := "bot.x.internal"
 	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {

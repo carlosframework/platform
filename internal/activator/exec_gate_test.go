@@ -439,6 +439,7 @@ func workerGateService(t *testing.T, flip func()) (*Service, *ExecBackend, regis
 // publication dropped. Before the fix the gate rode the before-exec hook,
 // asked once before the cgroup preparation, and the worker started.
 func TestAWorkerStartIsGatedAfterItsCgroupPreparation(t *testing.T) {
+	t.Parallel()
 	var refuse atomic.Bool
 	a, _, rt, out, dir := workerGateService(t, func() { refuse.Store(true) })
 	lost := errors.New("lease renewal failed")
@@ -483,6 +484,7 @@ func TestAWorkerStartIsGatedAfterItsCgroupPreparation(t *testing.T) {
 // this same gate. Before the clone3 start left (amadan #272) this asked
 // twice, at the clone3 start and its retry.
 func TestAWorkerStartFallbackAsksTheGate(t *testing.T) {
+	t.Parallel()
 	a, eb, rt, out, dir := workerGateService(t, nil)
 	var asked atomic.Int32
 	eb.launchHook = func(string) { asked.Add(1) }
@@ -769,6 +771,7 @@ func TestALiveExecGateGatesTheNestedLiveLinkStart(t *testing.T) {
 // refusal publishes and runs nothing. A recycle onto the captured build
 // (onto set) is not a move onto the live link, and is not asked.
 func TestALiveExecGateGatesAWorkerSpawnFromTheLiveLink(t *testing.T) {
+	t.Parallel()
 	b := testExecBackend(t)
 	host := "bot.example.com"
 	out := filepath.Join(t.TempDir(), "argv0")
@@ -812,6 +815,7 @@ func TestALiveExecGateGatesAWorkerSpawnFromTheLiveLink(t *testing.T) {
 // before it retires the old child, so a refusal leaves the worker running
 // its current build instead of stopping it into a refused spawn.
 func TestADeclinedWorkerIsNotConvergedOntoAHeldBuild(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	g := &liveGate{refuse: map[string]bool{"v2": true}}
 	a.SetLiveExecGate(g.gate)
@@ -850,6 +854,7 @@ func TestADeclinedWorkerIsNotConvergedOntoAHeldBuild(t *testing.T) {
 // names a held build respawns its captured build, however long the drift
 // lasts: the recycle's converge is refused before anything is stopped.
 func TestADeclinedWorkerCrashRecyclesItsCapturedBuildWhenTheLiveLinkIsHeld(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	a.SetLiveExecGate((&liveGate{refuse: map[string]bool{"v2": true}}).gate)
 	host := "bot.x.internal"
@@ -878,6 +883,7 @@ func TestADeclinedWorkerCrashRecyclesItsCapturedBuildWhenTheLiveLinkIsHeld(t *te
 // respawned from it: a crashed one stays down until a wake starts it, and
 // one whose max_run falls due keeps running.
 func TestADeclinedUncapturedWorkerIsNotRespawnedOntoAHeldBuild(t *testing.T) {
+	t.Parallel()
 	t.Run("crashed", func(t *testing.T) {
 		a, b, clk, _ := testActivator(t, time.Hour)
 		a.liveVer = func(string) (string, error) { return "v2", nil }
@@ -932,6 +938,7 @@ func TestADeclinedUncapturedWorkerIsNotRespawnedOntoAHeldBuild(t *testing.T) {
 // starts nothing (the supervisor's backoff keeps it down). With the gate nil
 // the sidecar execs the link, as before.
 func TestALiveExecGateGatesTheLegacySidecarStart(t *testing.T) {
+	t.Parallel()
 	sidecarEnv := func(t *testing.T, b *ExecBackend, rt registry.Route) {
 		t.Helper()
 		if err := os.WriteFile(b.pathsFor(rt).sidecarEnv, nil, 0o600); err != nil {
@@ -1008,6 +1015,7 @@ func TestALiveExecGateGatesTheLegacySidecarStart(t *testing.T) {
 // is asked first: a refusal keeps it running and spends no budget. A build
 // the gate allows cycles as before.
 func TestADeclinedSweepDoesNotCycleOntoAHeldBuild(t *testing.T) {
+	t.Parallel()
 	t.Run("instance", func(t *testing.T) {
 		a, b, clk, _ := testActivator(t, time.Hour)
 		var ver atomic.Value

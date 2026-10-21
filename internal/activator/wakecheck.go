@@ -52,8 +52,8 @@ type HeldWake struct {
 }
 
 // heldPoll is how often a held wake re-reads the live link while it waits
-// for root to install its target.
-const heldPoll = 250 * time.Millisecond
+// for root to install its target. A var so tests can shrink it.
+var heldPoll = 250 * time.Millisecond
 
 // wakeCheck is settings spec §4.3 rule 3's wake half, with its own admission
 // rule so it holds with CARLOS_SWAP off and no planner (Astra I3 #2, #5):

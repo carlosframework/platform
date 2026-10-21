@@ -103,6 +103,7 @@ func TestGenerationUnitProcStopsAndWatchesItsOwnUnit(t *testing.T) {
 }
 
 func TestGenerationUnitProcConsumesOnlyItsOwnRecordAndLaunchFile(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)
@@ -295,6 +296,7 @@ func genProcFixture(t *testing.T) (*fakeControl, *fakeUnit, *ExecBackend, regist
 // gone: its launch file here, and the control service's drop-in and exe
 // layout through a stop of the inactive unit. A later Stop sends nothing.
 func TestGenerationNaturalExitFinalisesItsFiles(t *testing.T) {
+	t.Parallel()
 	ctl, unit, b, rt, launch := genProcFixture(t)
 	unit.set("active", "inv7", true, true)
 	up := b.newUnitProcFor(rt, instancectl.RoleRun, 7, b.pathsFor(rt), "inv7", nil, nil)
@@ -318,6 +320,7 @@ func TestGenerationNaturalExitFinalisesItsFiles(t *testing.T) {
 // is proven its files go too. The stop that proved it already removed the
 // control service's files, so it is not asked twice.
 func TestGenerationForeignInvocationExitFinalisesItsFiles(t *testing.T) {
+	t.Parallel()
 	ctl, unit, b, rt, launch := genProcFixture(t)
 	ctl.stopHook = func(string, instancectl.Role) { unit.set("inactive", "", false, false) }
 	unit.set("active", "inv7", true, true)

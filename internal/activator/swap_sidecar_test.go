@@ -58,6 +58,7 @@ func (f *swapFixture) generationSwitched() bool {
 // A generation that names its file runs it whatever the flag (ruling
 // R-EXEC-SIDECAR; TestLegacySidecarOwnershipCheckRunsWithSwapOff).
 func TestLegacySidecarUsesTheLiveLinkWithSwapOff(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.a.gens = false
 	f.b.sidecarStaged = true
@@ -144,6 +145,7 @@ func TestLegacySidecarOwnershipCheckRunsWithSwapOff(t *testing.T) {
 // wake tail all exec the CURRENT generation's captured staged path (spec
 // §7.5). The live link names v3 throughout and is never used.
 func TestLegacySidecarRunsTheServingGeneration(t *testing.T) {
+	t.Parallel()
 	t.Run("late attachment and the supervisor", func(t *testing.T) {
 		f := newSwapFixture(t)
 		f.b.execVerFn = func() string { return "v3" }
@@ -200,6 +202,7 @@ func TestLegacySidecarRunsTheServingGeneration(t *testing.T) {
 // restart that falls due meanwhile cannot start a second sidecar (review
 // focus 4).
 func TestSwapSidecarReplacementHoldsTheSupervisorOff(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	f.a.sweepOnce()
@@ -238,6 +241,7 @@ func TestSwapSidecarReplacementHoldsTheSupervisorOff(t *testing.T) {
 // replaceSidecar) leaves the supervisor's old-build sidecar installed with
 // no replacement pending: the third spawn never comes.
 func TestSwapSidecarReplacementJoinsAnInFlightSupervisor(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	f.a.sweepOnce()
@@ -287,6 +291,7 @@ func TestSwapSidecarReplacementJoinsAnInFlightSupervisor(t *testing.T) {
 // close its join at once, so the replacement started beside a sidecar
 // still draining on the old build.
 func TestSwapSidecarNeverRunsBesideTheRetiredGenerationsSidecar(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	f.a.sweepOnce()
@@ -330,6 +335,7 @@ func TestSwapSidecarNeverRunsBesideTheRetiredGenerationsSidecar(t *testing.T) {
 // close its join at once, so the stop released the lease while the new
 // sidecar was still running.
 func TestSwapStopJoinsTheSidecarAStartLeftBehind(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	f.a.sweepOnce()
@@ -385,6 +391,7 @@ func TestSwapStopJoinsTheSidecarAStartLeftBehind(t *testing.T) {
 // stops it again until it exits. Logging it and moving on let the next wake
 // run a second sidecar beside a live one.
 func TestAStraySidecarIsNeverForgotten(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.a.Bounce(f.host)
 	waitFor(t, "the instance asleep", func() bool { return f.a.entryCount() == 0 })
@@ -439,6 +446,7 @@ func (a *Service) stopPending(host string) bool {
 // gone. Accepting Exited() started the new sidecar beside the descendant
 // and released the lease under it.
 func TestASidecarsDescendantBlocksItsReplacementAndTheLease(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	f.a.sweepOnce()
@@ -485,6 +493,7 @@ func TestASidecarsDescendantBlocksItsReplacementAndTheLease(t *testing.T) {
 // exits but a process it forked is left in the cgroup, so the stop keeps the
 // lease (releasable) until the sweep proves the cgroup empty.
 func TestATerminalStopKeepsTheLeaseOverASidecarsDescendant(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	f.a.sweepOnce()
@@ -514,6 +523,7 @@ func TestATerminalStopKeepsTheLeaseOverASidecarsDescendant(t *testing.T) {
 // too: if something it forked is left in the cgroup, the old one becomes a
 // tracked stray and no new sidecar starts beside it.
 func TestASupervisedRestartWaitsForTheCrashedSidecarsDescendant(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	f.a.sweepOnce()
@@ -540,6 +550,7 @@ func TestASupervisedRestartWaitsForTheCrashedSidecarsDescendant(t *testing.T) {
 // A legacy sidecar left on a retired generation's build (a replacement whose
 // stop of it was unproven) is replaced by the sweep's retry.
 func TestSweepReplacesASidecarLeftOnARetiredGeneration(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	f.a.sweepOnce()
@@ -608,6 +619,7 @@ func TestStartSidecarGenKeepsTheRoleSidecarChild(t *testing.T) {
 // reads the live link to decide, because a repoint can land between that
 // read and the start.
 func TestExecBackendStartSidecarGen(t *testing.T) {
+	t.Parallel()
 	stage := func(t *testing.T, b *ExecBackend, host string) (v2, marker string) {
 		t.Helper()
 		marker = filepath.Join(t.TempDir(), "argv0")

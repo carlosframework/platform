@@ -190,6 +190,7 @@ func TestAnUnwrittenBuildStateIsARefusal(t *testing.T) {
 // #11: a hold swap's pinned wake records the attempt's build before its
 // exec; a refused record abandons the attempt with nothing exec'd.
 func TestBeforeExecRunsBeforeAHoldSwap(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	l := &execLog{spawns: func() int { n, _, _ := f.b.calls(); return n }}
 	f.a.BeforeExec = l.hook
@@ -223,6 +224,7 @@ func TestBeforeExecRunsBeforeAHoldSwap(t *testing.T) {
 // record is SwapAbandoned, never SwapFailed (which the scheduler writes as
 // the build's failure), and the incumbent keeps serving.
 func TestBeforeExecRunsBeforeAnOverlapSuccessor(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	l := &execLog{spawns: func() int { n, _, _ := f.b.calls(); return n }}
 	f.a.BeforeExec = l.hook
@@ -254,6 +256,7 @@ func TestBeforeExecRunsBeforeAnOverlapSuccessor(t *testing.T) {
 // #13: a planned boot records B before its exec; a refused record execs
 // nothing and records nothing against B.
 func TestBeforeExecRunsBeforeAPlannedBoot(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	next := stagedID(t, dir, "v2")
 	a, b, _ := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap})
@@ -289,6 +292,7 @@ func TestBeforeExecRunsBeforeAPlannedBoot(t *testing.T) {
 // again before its own exec. A refused record starts no good build; B's own
 // failure (it did fail) stays its own, and nothing falls back.
 func TestBeforeExecRunsBeforeAPlannedFallback(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
@@ -336,6 +340,7 @@ func TestBeforeExecRunsBeforeAPlannedFallback(t *testing.T) {
 // #5: a worker wake records the identity it is about to exec, after its
 // publication; a refused record execs nothing and fails the wake.
 func TestBeforeExecRunsBeforeAWorkerWake(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, _ := stagedActivator(t)
 	host := "bot.x.internal"
 	l := &execLog{spawns: b.workerStarts}
@@ -365,6 +370,7 @@ func TestBeforeExecRunsBeforeAWorkerWake(t *testing.T) {
 // refused record is a refusal: nothing exec'd, no "failed to respawn"
 // member error event, and the sweep asks again.
 func TestBeforeExecRunsBeforeAWorkerRecycle(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, _ := stagedActivator(t)
 	sink := &lockedSink{}
 	a.Logs = sink

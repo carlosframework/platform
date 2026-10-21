@@ -84,6 +84,7 @@ func (s *stopSignal) Event(_, _, _, _, msg string) {
 // held open by a gate; until it closes, neither the instance's own stop
 // nor the lease release may happen.
 func TestSwapWitnessBarrierJoinsBeforeTheLease(t *testing.T) {
+	t.Parallel()
 	stops := []struct {
 		name   string
 		stop   func(x barrierEnv)
@@ -390,6 +391,7 @@ func TestAStopKeepsTheLeaseWhileItsLeaderLivesOn(t *testing.T) {
 // (spec §7.4): its process may still run against the database. The lease
 // went with the stop before.
 func TestAStopKeepsTheLeaseWhileAStraySidecarRuns(t *testing.T) {
+	t.Parallel()
 	x := awakeForBarrier(t, true)
 	stray := &fakeProc{label: "sidecar", rec: x.b, stuck: true}
 	x.a.mu.Lock()
@@ -473,6 +475,7 @@ func TestAClaimsOnMemberNeedsItsChildEmptied(t *testing.T) {
 // that accepts the leader's exit alone releases the lease over a surviving
 // descendant. This is the witness for mutation M8.
 func TestSwapWitnessStopProvesTheCurrentGenerationEmpty(t *testing.T) {
+	t.Parallel()
 	x := awakeForBarrier(t, true)
 	kb := &killGenBackend{fakeBackend: x.b, err: errors.New("the child still holds a process")}
 	x.a.backend = kb
@@ -513,6 +516,7 @@ func TestSwapWitnessStopProvesTheCurrentGenerationEmpty(t *testing.T) {
 // wake and waits for it. Its child is stopped and its lease given back
 // before Shutdown returns.
 func TestSwapWitnessShutdownJoinsAWakingEntry(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	a.gens = true
 	gate := make(chan struct{})
@@ -558,6 +562,7 @@ func TestSwapWitnessShutdownJoinsAWakingEntry(t *testing.T) {
 // lands while Start is held, so the wake's context is cancelled before it
 // releases. Flag off: the fix is not gated on generations.
 func TestAFencedWakeReleasesUnderALiveContext(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	gate := make(chan struct{})
 	b.startGate = gate
@@ -600,6 +605,7 @@ func TestAFencedWakeReleasesUnderALiveContext(t *testing.T) {
 // cancelled context, so Shutdown must wait it out, stop what it woke and
 // give the lease back under a live context.
 func TestShutdownJoinsAWakingEntryWithSwapOff(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	gate := make(chan struct{})
 	b.startGate = gate
@@ -799,6 +805,7 @@ var (
 // instancectl.ErrGenUnproven exist only under plan 2's GenContainment,
 // which can be on while swaps are off. This is the witness for M9.
 func TestSwapWitnessUnprovenWakeKeepsTheLease(t *testing.T) {
+	t.Parallel()
 	lost := errors.New("the unit exited before it was observed")
 	rows := []struct {
 		name   string
@@ -1066,6 +1073,7 @@ var _ GenBackend = (*fencedStartBackend)(nil)
 // FenceAndStop reports the stop unproven, and the sweep gives the lease back
 // once the leader has exited.
 func TestSwapWitnessAFencedWakeKeepsItsLeaseWhileItsProcessRuns(t *testing.T) {
+	t.Parallel()
 	for _, gens := range []bool{false, true} {
 		t.Run(fmt.Sprintf("generations %v", gens), func(t *testing.T) {
 			a, b, _, _ := testActivator(t, time.Hour)
@@ -1182,6 +1190,7 @@ var _ hostKiller = (*uncontainedStartBackend)(nil)
 // empty the host cgroup: while it cannot, the wake stays retained with its
 // lease, and once it can the lease goes back.
 func TestARetainedFlagOffWakeProvesItsHostCgroupEmpty(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	a.gens = false
 	leader := &sigtermIgnorer{}
@@ -1243,6 +1252,7 @@ func TestARetainedFlagOffWakeProvesItsHostCgroupEmpty(t *testing.T) {
 // a contained generation are as before, and so is a box with no delegated
 // cgroup, where the wake ran unaccounted and nothing could be proven.
 func TestFailedWakeStoppedProvesTheHostCgroupWithoutContainment(t *testing.T) {
+	t.Parallel()
 	exited := &sigtermIgnorer{}
 	exited.exited.Store(true)
 	for _, row := range []struct {
@@ -1404,6 +1414,7 @@ func TestARealFlatHealthFailedWakeProvesItsHostCgroup(t *testing.T) {
 // Ruling c: a nested row and a unit-backed row have their own proof and are
 // never KillHost'd; their failed wake releases as before.
 func TestAFlagOffFailedWakeProvesTheHostCgroupOnlyForAnExecChild(t *testing.T) {
+	t.Parallel()
 	for _, row := range []struct {
 		name     string
 		layout   Layout

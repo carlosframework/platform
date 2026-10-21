@@ -266,6 +266,7 @@ func TestProbeWakeRefusesUnheldRowOrForeignExec(t *testing.T) {
 // RoleLaunch.Start, which main still refuses
 // (TestStartAdmittedLoopWindowAndReadinessAtTheBoundary).
 func TestProbeWakeEndsAtTheCutDeadline(t *testing.T) {
+	t.Parallel()
 	r := &pwRuntime{observed: pwFlip()}
 	a, _ := pwService(t, r)
 	cfg := pwConfig()
@@ -306,6 +307,7 @@ func TestProbeAttemptEndsAtTheWindow(t *testing.T) {
 // probe entry while the registry row is still held by the probe's hold op,
 // and does once it is not (H18).
 func TestRetireExceptKeepsTheHeldProbeEntry(t *testing.T) {
+	t.Parallel()
 	a, _, _, reg := testActivator(t, time.Hour)
 	a.Routes = reg
 	held := registry.Route{Host: "one.example.com", Kind: "instance", Socket: "/tmp/nope.sock", DBPath: "/tmp/one.example.com.db", Hibernate: true}
@@ -464,6 +466,7 @@ func TestOpenProbeEntryMarksTheLiveProbe(t *testing.T) {
 // the open marked: its row is ready, and the next reload manages it. Once
 // the edge manages it, it is an ordinary serving entry.
 func TestRetireExceptKeepsTheOpenedProbeAcrossTheOpen(t *testing.T) {
+	t.Parallel()
 	a, _, _, reg := testActivator(t, time.Hour)
 	a.Routes = reg
 	if err := reg.Upsert(testRoute("one.example.com")); err != nil {
@@ -511,6 +514,7 @@ func TestRetireExceptKeepsTheOpenedProbeAcrossTheOpen(t *testing.T) {
 // Task 7, the idle stop: a held probe entry gets no traffic, so the idle
 // sweep must not stop it before the open; once opened it idles as any entry.
 func TestIdleSweepSparesAHeldProbe(t *testing.T) {
+	t.Parallel()
 	a, _, clk, _ := testActivator(t, time.Minute)
 	e := pwHeldEntry(t, a)
 	a.mu.Lock()
@@ -603,6 +607,7 @@ func TestRetireExceptOverlappingReloadsAcrossTheOpen(t *testing.T) {
 // once the release is confirmed. A failed release leaves the entry
 // protected through an idle sweep; a retried open that succeeds ends it.
 func TestIdleProtectionHoldsUntilTheReleaseIsConfirmed(t *testing.T) {
+	t.Parallel()
 	a, _, clk, _ := testActivator(t, time.Minute)
 	e := pwHeldEntry(t, a)
 	a.mu.Lock()

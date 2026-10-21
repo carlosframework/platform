@@ -261,6 +261,7 @@ func (a *Service) entryGen(host string) (Gen, bool) {
 // --- the wake ---
 
 func TestTheBuildStateIsWrittenBeforeTheWake(t *testing.T) {
+	t.Parallel()
 	a, b := identityActivator(t, "v1")
 	l := &execLog{spawns: b.startCount}
 	a.BeforeExec = l.hook
@@ -287,6 +288,7 @@ func TestTheBuildStateIsWrittenBeforeTheWake(t *testing.T) {
 }
 
 func TestAFailedWriteBlocksTheSpawn(t *testing.T) {
+	t.Parallel()
 	a, b := identityActivator(t, "v1")
 	b.restoreFresh = true
 	a.BeforeExec = (&execLog{fail: failAll}).hook
@@ -347,6 +349,7 @@ func TestTheSeedRunsTheRecordedIdentity(t *testing.T) {
 // that build (never the live link), and startPinnedAt does not write it
 // again.
 func TestAPlannedWakeRecordsBeforeTheSeed(t *testing.T) {
+	t.Parallel()
 	next := stagedID(t, t.TempDir(), "v3")
 	a, b, _ := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap})
 	b.fakeBackend.setIdentity("v1")
@@ -376,6 +379,7 @@ func TestAPlannedWakeRecordsBeforeTheSeed(t *testing.T) {
 // chooses the identity, so a replan lands first and the seed and the boot
 // run one build, recorded once.
 func TestAReplanBeforeTheSeedSeedsAndBootsOneBuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	stale, next := stagedID(t, dir, "v2"), stagedID(t, dir, "v3")
 	a, b, _ := planActivator(t, WakePlan{})
@@ -411,6 +415,7 @@ func TestAReplanBeforeTheSeedSeedsAndBootsOneBuild(t *testing.T) {
 // execs. The first plan's boot never ran, so its pending record is never
 // written (amadan #272).
 func TestAReplanAfterTheRecordRecordsTheNewBuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	stale, next := stagedID(t, dir, "v2"), stagedID(t, dir, "v3")
 	a, b, _ := planActivator(t, WakePlan{})
@@ -468,6 +473,7 @@ func TestANilHookRunsTheCapturedFileAndRecordsNothing(t *testing.T) {
 // live-link seed, start and sidecar, nothing published or recorded. With a
 // hook it is refused.
 func TestAnUnversionedLinkWithNoHookWakesAsToday(t *testing.T) {
+	t.Parallel()
 	a, b := sidecarActivator(t, "")
 	b.fakeBackend.setIdentity("")
 	b.mu.Lock()
@@ -601,6 +607,7 @@ func TestANestedUnversionedLinkWithNoHookWakesAsToday(t *testing.T) {
 // A refused record starts nothing on any wake kind: no seed, no instance,
 // no worker, no planned build, and the member reads the fence's wording.
 func TestARefusingHookStartsNothing(t *testing.T) {
+	t.Parallel()
 	a, b := identityActivator(t, "v1")
 	b.restoreFresh, b.sidecarStaged = true, true
 	a.BeforeExec = (&execLog{fail: failAll}).hook
@@ -735,6 +742,7 @@ func TestAFlagOnUnplannedWakeRunsTheRecordedFileAtGenN(t *testing.T) {
 // before its build state does, so root cannot sweep the file between the
 // capture and the exec. A refused wake's pending build is dropped again.
 func TestTheColdWakePublishesBeforeItRecords(t *testing.T) {
+	t.Parallel()
 	a, b := identityActivator(t, "v1")
 	a.GenerationsFile = filepath.Join(t.TempDir(), "zdd", "generations.json")
 	path := fakeIdentity("v1").StagedPath
@@ -802,6 +810,7 @@ func TestAPinnedWakeSeedsThePin(t *testing.T) {
 // repoint during the record cannot change the worker's build, and its
 // exec-time hook does not write the same build again.
 func TestAWorkerWakeExecsTheIdentityItRecorded(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, _ := stagedActivator(t)
 	b.fakeBackend.setIdentity("v1")
 	l := &execLog{}
@@ -887,6 +896,7 @@ func TestAFlagOffSidecarRunsTheRecordedFile(t *testing.T) {
 // A supervisor restart is a new exec against the instance's data: it
 // records its generation's build first, and runs that file.
 func TestASidecarRestartRecordsItsBuild(t *testing.T) {
+	t.Parallel()
 	a, b := sidecarActivator(t, "v1")
 	l := &execLog{spawns: func() int { return len(b.sidecarsOn()) }}
 	a.BeforeExec = l.hook
@@ -911,6 +921,7 @@ func TestASidecarRestartRecordsItsBuild(t *testing.T) {
 // A refused sidecar record starts no sidecar and is logged as a sidecar
 // start failure; the instance keeps serving, at the wake and at a restart.
 func TestARefusedSidecarRecordStartsNoSidecar(t *testing.T) {
+	t.Parallel()
 	a, b := sidecarActivator(t, "v1")
 	l := &execLog{}
 	a.BeforeExec = l.hook
@@ -967,6 +978,7 @@ func TestARefusedSidecarRecordStartsNoSidecar(t *testing.T) {
 // this binary): its sidecar resolves the live link once, records that
 // build, and runs that file by path.
 func TestASidecarOnAnUnstagedGenerationResolvesRecordsAndRunsByPath(t *testing.T) {
+	t.Parallel()
 	a, b := sidecarActivator(t, "")
 	host := "one.example.com"
 	done, err := a.beginRequest(context.Background(), identityRoute(t, host))
@@ -998,6 +1010,7 @@ func TestASidecarOnAnUnstagedGenerationResolvesRecordsAndRunsByPath(t *testing.T
 // after an overlap switch each record their generation's build before
 // their exec (the replacement runs off any wake's context, so it writes).
 func TestASidecarReplacementRecordsTheNewBuild(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.sidecarStaged = true
 	l := &execLog{spawns: func() int { return len(f.b.sidecarGenPaths()) }}
@@ -1021,6 +1034,7 @@ func TestASidecarReplacementRecordsTheNewBuild(t *testing.T) {
 // A sidecar restart asks ownership again after its record: a lease lost
 // while the build state was written execs nothing.
 func TestASidecarExecsOnlyIfStillOwnedAfterItsRecord(t *testing.T) {
+	t.Parallel()
 	a, b := sidecarActivator(t, "v1")
 	host := "one.example.com"
 	var lose atomic.Bool

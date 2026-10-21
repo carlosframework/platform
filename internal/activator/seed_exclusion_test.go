@@ -11,6 +11,7 @@ import (
 )
 
 func TestSeedExclusionWaitsForExistingPreparation(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"request", "timer", "stop"} {
 		t.Run(kind, func(t *testing.T) {
 			a := &Service{entries: map[string]*actEntry{}}

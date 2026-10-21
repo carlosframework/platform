@@ -66,6 +66,7 @@ func TestStartGenWithGenerationsOffIsStart(t *testing.T) {
 	}()
 	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
 	gotEnv := strings.TrimSpace(waitForFile(t, envPath, time.Second))
+	cancel() // recorded: end the health wait the recorder never answers
 	<-done
 	if proc != nil {
 		defer proc.Stop(context.Background())

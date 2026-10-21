@@ -66,6 +66,7 @@ func joinSignal(f *swapFixture) chan struct{} {
 // old entry's single-generation tier after a later overlap raised the
 // host's parent for two children.
 func TestAParentRestoreRetryIsJoinedByTheEntrysStop(t *testing.T) {
+	t.Parallel()
 	t.Run("a terminal stop joins the retry in flight", func(t *testing.T) {
 		f := newSwapFixture(t)
 		owedRestore(t, f)

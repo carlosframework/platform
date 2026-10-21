@@ -8,6 +8,7 @@ import (
 )
 
 func TestFenceInitialAdmissionTimeoutHasNoFence(t *testing.T) {
+	t.Parallel()
 	a := &Service{}
 	a.mu.Lock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)

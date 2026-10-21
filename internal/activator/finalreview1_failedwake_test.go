@@ -19,6 +19,7 @@ import (
 // nested, keeps its own proof (ruling c). Here the host cgroup stays
 // populated, so a proven wake is retained and its lease kept.
 func TestAFailedWakeIsProvenByTheLayoutItsLaunchUsed(t *testing.T) {
+	t.Parallel()
 	for _, row := range []struct {
 		name             string
 		launch, cleanup  Layout

@@ -23,6 +23,7 @@ import (
 // outcome. These cases cover each mode's refusals before the exec, its
 // abandonments after the exec, and its executed outcomes.
 func TestSwapResultReportsWhetherTheAttemptsBuildExecuted(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		mode     SwapMode

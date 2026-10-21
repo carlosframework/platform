@@ -46,6 +46,7 @@ func claimedObs(host string) hostclaim.Observed {
 // Without a runtime that builds per-generation starts, a claims-on swap is
 // refused before anything is raised, stopped or spawned.
 func TestClaimsOnSwapNeedsGenerations(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []SwapMode{ModeOverlap, ModeHold} {
 		f := newSwapFixture(t)
 		f.a.cfg.HostWrites = hostwrite.Config{Enabled: true, Selector: &swapSelector{work: &swapWork{}}}
@@ -138,6 +139,7 @@ func TestClaimGenAt(t *testing.T) {
 // attempt is abandoned, never SwapFailed: a failure record would halt the
 // cohort for a build that never executed.
 func TestAClaimsRefusalAtTheExecIsNoFailure(t *testing.T) {
+	t.Parallel()
 	for _, refusal := range []error{hostguard.ErrStampMismatch, hostguard.ErrFenced, hostguard.ErrNoClaim} {
 		f := newSwapFixture(t)
 		f.a.cfg.HostWrites = hostwrite.Config{Enabled: true, Selector: &swapSelector{work: &swapWork{}}}
@@ -368,6 +370,7 @@ func TestARetiringClaimedGenerationDrainsBeforeItsKill(t *testing.T) {
 // parent raise, no stop of the incumbent, no spawn. The guard opens only
 // with a working isolated launch, which this base does not have.
 func TestEveryClaimsBackedSwapIsRefusedBeforeItsSideEffects(t *testing.T) {
+	t.Parallel()
 	runtimes := []struct {
 		name string
 		r    *ClaimRuntime
@@ -421,6 +424,7 @@ func TestEveryClaimsBackedSwapIsRefusedBeforeItsSideEffects(t *testing.T) {
 // it: production must always meet claimsSwapRefusal's refusal. No
 // non-test file of the package assigns the field.
 func TestClaimSpawnIsATestSeam(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	pkgs, err := parser.ParseDir(fset, ".", func(fi fs.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
 	if err != nil {

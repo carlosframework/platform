@@ -1083,6 +1083,24 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "940ed1bba8d911e0f57af83ecac253c77ba5e14dad590258e0ee03ec98ccb818"
+	// Census overlay ci-speed-activator (amadan #291: CI speed), loaded last,
+	// after moves-offline-precopy, under census-ruling-ci-speed-activator
+	// (Paul, as census owner, 2026-10-21, accepted as proposed). Four
+	// activator timings become package vars with the same values and
+	// moveprobe gains a link-time grace override; only tests change them.
+	// ExecBackend.waitRoleCgroupEmpty and
+	// Service.startAdmitted run in the agent (user carlos), make no root
+	// decision and are re-frozen at main's class and task with new digests;
+	// their sites are unchanged. The internal/activator and cmd/moveprobe
+	// envelopes are re-pinned. Two frozen declarations are added, so the seal
+	// moves; moves-offline-precopy's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-ci-speed-activator.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "3737ebbd0ee87811839624724e552e0af02f63d70baaa0516a024440d848fdae"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

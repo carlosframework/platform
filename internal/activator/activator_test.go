@@ -1092,11 +1092,15 @@ func requireUnixSockets(t *testing.T) {
 	l.Close()
 }
 
+// tmpSockSeq numbers tmpSock's paths, so tests running in parallel never
+// share one.
+var tmpSockSeq atomic.Uint64
+
 // tmpSock returns a short unix socket path (the sun_path limit is ~104 bytes,
 // so t.TempDir() can be too long) and schedules its removal.
 func tmpSock(t *testing.T) string {
 	t.Helper()
-	s := filepath.Join(os.TempDir(), fmt.Sprintf("carlos-act-%d-%d.sock", os.Getpid(), time.Now().UnixNano()%1_000_000))
+	s := filepath.Join(os.TempDir(), fmt.Sprintf("carlos-act-%d-%d.sock", os.Getpid(), tmpSockSeq.Add(1)))
 	os.Remove(s)
 	t.Cleanup(func() { os.Remove(s) })
 	return s
@@ -1107,6 +1111,7 @@ func tmpSock(t *testing.T) string {
 // Many concurrent requests during a wake coalesce into exactly one wake: one
 // lease claim, one restore, one spawn.
 func TestActivatorWakeCoalesces(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Minute)
 	b.startGate = make(chan struct{})
 
@@ -1478,6 +1483,7 @@ func TestActivatorWakeRefusesFencedRowBeforeAcquire(t *testing.T) {
 // The other two doWake bail-outs release the lease exactly once too — the
 // property the seed step slots into the middle of.
 func TestActivatorWakeFailuresReleaseLeaseOnce(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		inject func(*fakeBackend)
@@ -1517,6 +1523,7 @@ func TestActivatorWakeFailuresReleaseLeaseOnce(t *testing.T) {
 // wakes under -race and contending goroutines and asserts the invariant
 // acquires == requests exactly.
 func TestActivatorFailedWakeIsSingleflight(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Minute)
 	b.restoreErr = errors.New("s3 down")
 	rt := testRoute("singleflight.example.com")
@@ -1583,6 +1590,7 @@ func TestActivatorRestoreFailureSkipsSeed(t *testing.T) {
 // instance: process stopped, replication closed (final checkpoint + lease
 // release), entry forgotten; the next request wakes it afresh.
 func TestActivatorIdleSleep(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, 10*time.Second)
 
 	release, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
@@ -1622,6 +1630,7 @@ func TestActivatorIdleSleep(t *testing.T) {
 // An in-flight request (an open WebSocket, in production) holds the instance
 // awake past the idle window; only after it finishes does the idle clock run.
 func TestActivatorInflightKeepsAwake(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, 10*time.Second)
 
 	release, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
@@ -1652,6 +1661,7 @@ func TestActivatorInflightKeepsAwake(t *testing.T) {
 // rate-limited to one per tick, gracefully cycles the child so its next wake
 // execs the new binary.
 func TestActivatorConvergesOnSymlinkRepoint(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour) // idle far away — isolate the convergence path
 	var ver atomic.Value                        // the live/<host> symlink target; swapped to model a ship
 	ver.Store("v1")
@@ -1712,6 +1722,7 @@ func TestActivatorConvergesOnSymlinkRepoint(t *testing.T) {
 // Two awake children go stale at once (a fleet-wide ship). One sweep cycles at
 // most one — a staggered convergence, never a simultaneous blip of every space.
 func TestActivatorConvergenceRateLimitsPerSweep(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour)
 	var ver atomic.Value
 	ver.Store("v1")
@@ -1745,6 +1756,7 @@ func TestActivatorConvergenceRateLimitsPerSweep(t *testing.T) {
 // idle-hibernate can never touch. Unlike idle-hibernate, convergence fires with
 // a request in flight — the graceful stop drains it exactly as a restart would.
 func TestActivatorConvergesWithRequestInFlight(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour)
 	var ver atomic.Value
 	ver.Store("v1")
@@ -1815,6 +1827,7 @@ func TestConvergeDecision(t *testing.T) {
 // A lost lease (failed renewal) stands the instance down immediately — no
 // waiting for idle: someone else may own the S3 prefix now.
 func TestActivatorLeaseLostStandsDown(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 
 	release, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
@@ -1862,6 +1875,7 @@ func TestActivatorDeadChildRewakesOnRequest(t *testing.T) {
 
 // A request that arrives mid-stop waits for the stop, then wakes fresh.
 func TestActivatorRequestDuringStopRewakes(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, 10*time.Second)
 
 	release, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
@@ -2200,6 +2214,7 @@ func TestSweepKeepsHostAwakeWhenATickIsImminent(t *testing.T) {
 
 // Beyond the window, the sleep is worth taking.
 func TestSweepHibernatesWhenTheNextTickIsFarOff(t *testing.T) {
+	t.Parallel()
 	const host = "faroff.bab.oncarlos.com"
 	a, _, clk, reg := testActivator(t, 15*time.Minute)
 	rt := testRoute(host)
@@ -2221,6 +2236,7 @@ func TestSweepHibernatesWhenTheNextTickIsFarOff(t *testing.T) {
 // A host with no timer rows is untouched by the guard — the overwhelming
 // majority of instances, and the case that must not regress.
 func TestSweepHibernatesAHostWithNoTimers(t *testing.T) {
+	t.Parallel()
 	const host = "untimed.bab.oncarlos.com"
 	a, _, clk, _ := testActivator(t, 15*time.Minute) // no timer rows at all
 	rt := testRoute(host)
@@ -2263,6 +2279,7 @@ func TestSweepKeepsHostAwakeForAnOverdueTick(t *testing.T) {
 // must fall through to the convergence check, not skip it, or a `carlos
 // ship` behind a tick-held host is served stale indefinitely.
 func TestSweepHeldForTickStillConverges(t *testing.T) {
+	t.Parallel()
 	const host = "tickheld.bab.oncarlos.com"
 	a, b, clk, reg := testActivator(t, 15*time.Minute)
 	var ver atomic.Value // the live/<host> symlink target; swapped to model a ship
@@ -2313,6 +2330,7 @@ func TestSweepHeldForTickStillConverges(t *testing.T) {
 // hibernating hosts, so a systemd-managed instance can never be spawned
 // against its own unit.
 func TestActivatorReloadRetiresUnflaggedHost(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, time.Hour)
 	route := testRoute("flip.example.com")
 	if err := reg.Upsert(route); err != nil {
@@ -2357,6 +2375,7 @@ func TestActivatorReloadRetiresUnflaggedHost(t *testing.T) {
 // once the wake resolves, so a flip-off during the small wake window still
 // releases cleanly.
 func TestActivatorRetireDuringWake(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, time.Hour)
 	route := testRoute("mid.example.com")
 	if err := reg.Upsert(route); err != nil {
@@ -2396,6 +2415,7 @@ func TestActivatorRetireDuringWake(t *testing.T) {
 // With hibernation on, sibling services (kind "service") are untouched: the
 // edge proxies them directly, no wake, no activity tracking.
 func TestActivatorServiceRoutesBypass(t *testing.T) {
+	t.Parallel()
 	requireUnixSockets(t)
 	sock := tmpSock(t)
 	ln, err := net.Listen("unix", sock)
@@ -2498,6 +2518,7 @@ func TestBounceStopsAwakeInstanceOnly(t *testing.T) {
 // child, so a host draining its SIGTERM must still read as owned — otherwise
 // the advisory calls the activator's own children strays.
 func TestOwnsCoversEntryLifetimeAnyState(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, 10*time.Second)
 	host := "own.example.com"
 	if a.Owns(host) {
@@ -2574,6 +2595,7 @@ func (a *Service) entryAwake(host string) bool {
 // in the registry; the sweeper wakes the host (no request) when it arrives; the
 // following sleep re-records — and once nothing is scheduled, no more due wakes.
 func TestActivatorDueTimeWakeCycle(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 	route := testRoute("due.example.com")
 	if err := reg.Upsert(route); err != nil {
@@ -2632,6 +2654,7 @@ func TestActivatorDueTimeWakeCycle(t *testing.T) {
 // there is no ping-pong, because a woken instance can't sleep again until a
 // full idle window passes.
 func TestActivatorDuePastWakesOnceNoPingPong(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 	route := testRoute("late.example.com")
 	if err := reg.Upsert(route); err != nil {
@@ -2669,6 +2692,7 @@ func TestActivatorDuePastWakesOnceNoPingPong(t *testing.T) {
 // the sleep proceeds — the instance degrades to "sleeps until a request",
 // never a crash and never a stuck stop.
 func TestActivatorDueProbeFailureRecordsZero(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 	route := testRoute("deaf.example.com")
 	if err := reg.Upsert(route); err != nil {
@@ -2699,6 +2723,7 @@ func TestActivatorDueProbeFailureRecordsZero(t *testing.T) {
 // restart still fires: a brand-new activator over the same registry — no
 // in-memory state carried over — wakes the host when its time arrives.
 func TestActivatorDueSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	a1, b1, clk, reg := testActivator(t, 10*time.Second)
 	route := testRoute("reborn.example.com")
 	if err := reg.Upsert(route); err != nil {
@@ -2768,6 +2793,7 @@ func TestActivatorCoSpawnsSidecarAfterInstance(t *testing.T) {
 // host serves without its sidecar, and the sweeper keeps retrying with backoff
 // until a spawn sticks.
 func TestActivatorSidecarFailureDoesNotFailWake(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour)
 	b.sidecarStaged = true
 	b.setSidecarErr(errors.New("exec: live symlink gone"))
@@ -2815,6 +2841,7 @@ func TestActivatorSidecarFailureDoesNotFailWake(t *testing.T) {
 // next-due probe (so bots can't shift the schedule being recorded) and before
 // the instance's own stop (so the sidecar never outlives its instance).
 func TestActivatorCoStopOrdering(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, 10*time.Second)
 	b.sidecarStaged = true
 
@@ -2843,6 +2870,7 @@ func TestActivatorCoStopOrdering(t *testing.T) {
 // sidecar with it. An orphaned sidecar would reconnect-loop against the edge
 // forever (503s at best; a wake source if the marker rule ever broke).
 func TestActivatorInstanceDeathStopsSidecar(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	b.sidecarStaged = true
 
@@ -2867,6 +2895,7 @@ func TestActivatorInstanceDeathStopsSidecar(t *testing.T) {
 // capped backoff — Restart=always semantics, sweep-driven — and a run that
 // held for sidecarHealthyRun earns a fresh backoff.
 func TestActivatorSidecarRestartBackoff(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour)
 	b.sidecarStaged = true
 
@@ -2953,6 +2982,7 @@ func TestActivatorSidecarRestartBackoff(t *testing.T) {
 // stamps (stamps are per-request), so the marker is not a DoS lever in either
 // direction.
 func TestActivatorSidecarRequestsInvisibleToActivity(t *testing.T) {
+	t.Parallel()
 	requireUnixSockets(t)
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 
@@ -3051,6 +3081,7 @@ func TestActivatorSidecarRequestsInvisibleToActivity(t *testing.T) {
 // DB parking, singleflight).
 
 func TestWorkerWakeUsesStartWorkerAndNoProbe(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, 10*time.Second)
 	rt := testWorkerRoute("bot.x.internal")
 	if err := a.WakeWorker(rt); err != nil {
@@ -3069,6 +3100,7 @@ func TestWorkerWakeUsesStartWorkerAndNoProbe(t *testing.T) {
 // authorize it. WorkerToken must agree with what the child was told, or every
 // call the sidecar makes is a 401.
 func TestWorkerWakeThreadsTokenAndSocketEnv(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -3094,6 +3126,7 @@ func TestWorkerWakeThreadsTokenAndSocketEnv(t *testing.T) {
 }
 
 func TestWorkerSleepsWhenIdleAndRecordsNextDue(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 	rt := testWorkerRoute("bot.x.internal")
 	if err := reg.Upsert(rt); err != nil {
@@ -3129,6 +3162,7 @@ func TestWorkerSleepsWhenIdleAndRecordsNextDue(t *testing.T) {
 }
 
 func TestWorkerContactDefersSleep(t *testing.T) {
+	t.Parallel()
 	a, _, clk, _ := testActivator(t, 10*time.Second)
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -3148,6 +3182,7 @@ func TestWorkerContactDefersSleep(t *testing.T) {
 // on the route (Task 1) precisely so the sweeper never needs a bucket read to
 // decide a worker has sat idle long enough.
 func TestWorkerRouteIdleWindowOverridesPlatformDefault(t *testing.T) {
+	t.Parallel()
 	a, _, clk, _ := testActivator(t, time.Hour) // the platform default would never fire
 	rt := testWorkerRoute("bot.x.internal")
 	rt.IdleSeconds = 30
@@ -3165,6 +3200,7 @@ func TestWorkerRouteIdleWindowOverridesPlatformDefault(t *testing.T) {
 }
 
 func TestWorkerMaxRunStopsALoopingWorker(t *testing.T) {
+	t.Parallel()
 	a, _, clk, _ := testActivator(t, time.Hour) // idle window never fires
 	rt := testWorkerRoute("bot.x.internal")
 	rt.MaxRunSeconds = 60
@@ -3182,6 +3218,7 @@ func TestWorkerMaxRunStopsALoopingWorker(t *testing.T) {
 // No ceiling declared (0) means no ceiling — an always-on worker must not be
 // stopped by a default nobody asked for.
 func TestWorkerWithoutMaxRunKeepsRunning(t *testing.T) {
+	t.Parallel()
 	a, _, clk, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -3197,6 +3234,7 @@ func TestWorkerWithoutMaxRunKeepsRunning(t *testing.T) {
 }
 
 func TestSleepWorkerIsImmediate(t *testing.T) {
+	t.Parallel()
 	a, _, _, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -3206,6 +3244,7 @@ func TestSleepWorkerIsImmediate(t *testing.T) {
 }
 
 func TestWakeWorkerIsIdempotent(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	rt := testWorkerRoute("bot.x.internal")
 	for i := 0; i < 3; i++ {
@@ -3223,6 +3262,7 @@ func TestWakeWorkerIsIdempotent(t *testing.T) {
 // an operator for a worker that cannot write is the one answer that makes a
 // dead sidecar look healthy.
 func TestWakeWorkerStandsDownALostLeaseAndRewakes(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	rt := testWorkerRoute("bot.x.internal")
 	if err := a.WakeWorker(rt); err != nil {
@@ -3247,6 +3287,7 @@ func TestWakeWorkerStandsDownALostLeaseAndRewakes(t *testing.T) {
 // Concurrent wakes coalesce on one entry, the same singleflight the request
 // path gets: three goroutines, one child, one lease.
 func TestWakeWorkerCoalescesConcurrentCallers(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	rt := testWorkerRoute("bot.x.internal")
 
@@ -3311,6 +3352,7 @@ func TestWorkerWakeFailureReleasesLeaseAndClearsEntry(t *testing.T) {
 // A worker is nobody's parent: the legacy co-spawn step must not run for one,
 // even on a box where the staging file happens to exist.
 func TestWorkerNeverCoSpawnsASidecar(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	b.sidecarStaged = true
 
@@ -3328,6 +3370,7 @@ func TestWorkerNeverCoSpawnsASidecar(t *testing.T) {
 // be in `keep`. Without an explicit exemption every edge reload (any route
 // change at all) would stop every running standalone sidecar.
 func TestRetireExceptLeavesWorkersAlone(t *testing.T) {
+	t.Parallel()
 	a, _, _, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -3350,6 +3393,7 @@ func TestRetireExceptLeavesWorkersAlone(t *testing.T) {
 // one), so a due sidecar row must come up through the worker path — StartWorker
 // and no health probe — not the instance one.
 func TestDueSweepWakesASidecarAsAWorker(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, time.Hour)
 	rt := testWorkerRoute("bot.x.internal")
 	if err := reg.Upsert(rt); err != nil {
@@ -3373,6 +3417,7 @@ func TestDueSweepWakesASidecarAsAWorker(t *testing.T) {
 // acquire and one S3 restore/park per cycle, and nothing in the logs that
 // reads as a failure.
 func TestDueFiredWorkerWakeHappensExactlyOnce(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 	rt := testWorkerRoute("bot.x.internal")
 	if err := reg.Upsert(rt); err != nil {
@@ -3414,6 +3459,7 @@ func TestDueFiredWorkerWakeHappensExactlyOnce(t *testing.T) {
 // the wake the timer caused) would delete the feature — a sleeping sidecar's
 // next_due is its only way back up, since nothing can dial one.
 func TestWorkerSleepingBeforeItsDueTimeStillWakesForIt(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 	rt := testWorkerRoute("bot.x.internal")
 	if err := reg.Upsert(rt); err != nil {
@@ -3449,6 +3495,7 @@ func TestWorkerSleepingBeforeItsDueTimeStillWakesForIt(t *testing.T) {
 // whose only way back up has been erased, silently, by a wake that never
 // happened.
 func TestFailedDueFiredWakeConsumesNothing(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 	rt := testWorkerRoute("bot.x.internal")
 	if err := reg.Upsert(rt); err != nil {
@@ -3492,6 +3539,7 @@ func TestFailedDueFiredWakeConsumesNothing(t *testing.T) {
 // the agent socket during the settle window, and an unconditional clear would
 // eat it — a bot that ran once and never again.
 func TestDueFiredWakeKeepsANewNextDuePostedByTheChild(t *testing.T) {
+	t.Parallel()
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 	rt := testWorkerRoute("bot.x.internal")
 	if err := reg.Upsert(rt); err != nil {
@@ -3665,6 +3713,7 @@ func alwaysOnWorkerRoute(host string) registry.Route {
 // in place, keeping its lease and replication — and the backoff GROWS, so a
 // crash-looping bot paces itself instead of hot-looping the box.
 func TestAlwaysOnWorkerCrashRestartsWithGrowingBackoff(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -3721,6 +3770,7 @@ func waitForRestart(t *testing.T, a *Service, b *fakeBackend, host string, want 
 // A run that lasted sidecarHealthyRun earns a fresh backoff — one crash a day
 // must never escalate to the cap (the co-spawn supervisor's rule).
 func TestAlwaysOnWorkerHealthyRunResetsBackoff(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -3740,6 +3790,7 @@ func TestAlwaysOnWorkerHealthyRunResetsBackoff(t *testing.T) {
 // A restart is a new incarnation: a fresh token, so the dead child's
 // credential can never speak for the live one.
 func TestAlwaysOnWorkerRestartMintsANewToken(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -3761,6 +3812,7 @@ func TestAlwaysOnWorkerRestartMintsANewToken(t *testing.T) {
 // A HIBERNATING worker's exit means "I finished my work" — the existing
 // dead-child stand-down is exactly right, and must not become a restart loop.
 func TestHibernatingWorkerExitSleepsRatherThanRestarting(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil { // Hibernate: true
 		t.Fatalf("WakeWorker: %v", err)
@@ -3781,6 +3833,7 @@ func TestHibernatingWorkerExitSleepsRatherThanRestarting(t *testing.T) {
 // something whose record says it must be running, and a stopped one has no
 // wake source at all (no request can reach it, and it has no schedule).
 func TestAlwaysOnWorkerIgnoresTheIdleClock(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, 10*time.Second)
 	rt := alwaysOnWorkerRoute("bot.x.internal")
 	rt.IdleSeconds = 5
@@ -3805,6 +3858,7 @@ func TestAlwaysOnWorkerIgnoresTheIdleClock(t *testing.T) {
 // a crash restarts, unqualified. Read as a finish, it would sleep forever:
 // it fell over before it could set a next-due, and nothing can dial one.
 func TestHibernatingWorkerCrashRestartsInsteadOfSleeping(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil { // Hibernate: true
 		t.Fatalf("WakeWorker: %v", err)
@@ -3825,6 +3879,7 @@ func TestHibernatingWorkerCrashRestartsInsteadOfSleeping(t *testing.T) {
 // exactly the shape that gets wedged. It is spent as a RECYCLE there, not a
 // stop: stopping one leaves nothing to start it again.
 func TestAlwaysOnWorkerMaxRunRecyclesItsChild(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour)
 	rt := alwaysOnWorkerRoute("bot.x.internal")
 	rt.MaxRunSeconds = 30
@@ -3859,6 +3914,7 @@ func TestAlwaysOnWorkerMaxRunRecyclesItsChild(t *testing.T) {
 // sidecar created while the agent was running had nothing at all that would
 // start it.
 func TestSweepStartsAnAlwaysOnWorkerThatAppearedMidFlight(t *testing.T) {
+	t.Parallel()
 	a, b, _, reg := testActivator(t, time.Hour)
 	rt := alwaysOnWorkerRoute("bot.x.internal")
 	if err := reg.Upsert(rt); err != nil { // the reconcile pass mints it, mid-flight
@@ -3904,6 +3960,7 @@ func TestSweepNeverStartsAHibernatingWorker(t *testing.T) {
 // A stranded always-on worker is a bounded batch, not a stampede: each wake
 // claims an S3 lease and restores a database.
 func TestSweepBoundsAlwaysOnStartsPerTick(t *testing.T) {
+	t.Parallel()
 	a, b, _, reg := testActivator(t, time.Hour)
 	for i := 0; i < maxWorkerStartsPerSweep+3; i++ {
 		rt := alwaysOnWorkerRoute(fmt.Sprintf("bot%02d.x.internal", i))
@@ -3958,6 +4015,7 @@ func TestWorkerCrashRestartSpawnsOffTheActivatorLock(t *testing.T) {
 // starting a process that would write the tenant's DB with no single-writer
 // claim behind it — and possibly outlive the agent as an orphan.
 func TestShutdownStopsARespawnFromOutlivingTheLease(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -4005,6 +4063,7 @@ func TestShutdownStopsARespawnFromOutlivingTheLease(t *testing.T) {
 // pointed at the same database. Narrowing that window is not closing it: the
 // shed has to complete first.
 func TestRespawnShedsARacedChildBeforeTheLeaseIsReleased(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -4068,6 +4127,7 @@ func TestRespawnShedsARacedChildBeforeTheLeaseIsReleased(t *testing.T) {
 // goroutine reads the entry second. No invariant is bent to produce it; only
 // the schedule is pinned.
 func TestStopScheduledAfterTheInterlockClearStillWaitsForTheShed(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -4196,6 +4256,7 @@ func TestShutdownCancelsAnInFlightRespawnInsteadOfWaiting(t *testing.T) {
 // Shutdown's announcement does not cover — and, unlike a shutdown, it has no
 // deadline, so here the stop WAITS the spawn out rather than cancelling it.
 func TestStopWaitsOutAnInFlightRespawn(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -4270,6 +4331,7 @@ func shippingActivatorWithRegistry(t *testing.T, idle time.Duration) (*Service, 
 // same entry, same lease — because the ordinary cycle's second half ("a
 // request wakes it onto the new build") does not exist for a worker.
 func TestAlwaysOnWorkerRespawnsOntoANewBuild(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -4316,6 +4378,7 @@ func TestAlwaysOnWorkerRespawnsOntoANewBuild(t *testing.T) {
 // The one-per-sweep budget still applies: a bad ship must not respawn every
 // sidecar on the box at once.
 func TestWorkerConvergeRespawnIsRateLimitedPerSweep(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	for _, host := range []string{"bot-a.x.internal", "bot-b.x.internal"} {
 		if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
@@ -4341,6 +4404,7 @@ func TestWorkerConvergeRespawnIsRateLimitedPerSweep(t *testing.T) {
 // A HIBERNATING worker's convergence is unchanged: it is CYCLED (stopped, DB
 // parked, lease released) and comes back on its schedule, exactly as before.
 func TestHibernatingWorkerStillConvergenceCycles(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	if err := a.WakeWorker(testWorkerRoute("bot.x.internal")); err != nil { // Hibernate: true
 		t.Fatalf("WakeWorker: %v", err)
@@ -4364,6 +4428,7 @@ func TestHibernatingWorkerStillConvergenceCycles(t *testing.T) {
 // NOTHING: read as a crash it would start a second child, and the box would
 // end up running two of a bot that must run once.
 func TestWorkerConvergeRespawnIsNotMistakenForACrash(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -4393,6 +4458,7 @@ func TestWorkerConvergeRespawnIsNotMistakenForACrash(t *testing.T) {
 // place, and the ordinary crash-restart path picks it up on a later tick with
 // its backoff. Convergence degrades into supervision.
 func TestFailedConvergeRespawnFallsBackToCrashRestart(t *testing.T) {
+	t.Parallel()
 	a, b, clk, ver := shippingActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -4425,6 +4491,7 @@ func TestFailedConvergeRespawnFallsBackToCrashRestart(t *testing.T) {
 // the stop would delete its entry, leaving nothing — not even the crash
 // restart — to bring it back before the agent restarts.
 func TestSleepWorkerIgnoresAnAlwaysOnWorker(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
@@ -4893,6 +4960,7 @@ func TestExecBackendStartWorkerEnvWinsOverTenantFile(t *testing.T) {
 // them) — a crash with no event is a status word with no explanation. A
 // nonzero exit must land a warn-level event naming the worker's host.
 func TestExecBackendStartWorkerEmitsExitEvent(t *testing.T) {
+	t.Parallel()
 	b := testExecBackend(t)
 	sink := &fakeSink{}
 	b.Logs = sink
@@ -5055,6 +5123,9 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
 	gotEnv := strings.TrimSpace(waitForFile(t, envPath, time.Second))
 
+	// Everything above was seen while the health wait ran; the fake never
+	// binds, so end the wait rather than sit out its timeout.
+	cancel()
 	<-done
 	if proc != nil {
 		defer proc.Stop(context.Background())
@@ -5128,6 +5199,9 @@ func TestExecBackendStartWithNilCacheStillBindsControlSocket(t *testing.T) {
 		}
 	}
 
+	// Everything above was seen while the health wait ran; the fake never
+	// binds, so end the wait rather than sit out its timeout.
+	cancel()
 	<-done
 	if proc != nil {
 		defer proc.Stop(context.Background())
@@ -5315,7 +5389,7 @@ func TestExecBackendStartMergesConfigEnvUnderOwnEnv(t *testing.T) {
 		Socket: filepath.Join(t.TempDir(), "instance.sock"),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := recordedCtx(2*time.Second, envPath)
 	defer cancel()
 	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
 	if proc != nil {
@@ -5362,7 +5436,7 @@ func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
 		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := recordedCtx(2*time.Second, envPath)
 	defer cancel()
 	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
 	if proc != nil {
@@ -5401,7 +5475,7 @@ func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
 		Socket: filepath.Join(t.TempDir(), "instance.sock"),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := recordedCtx(2*time.Second, envPath)
 	defer cancel()
 	proc, _, _ := b.Start(ctx, rt)
 	if proc != nil {
@@ -5446,7 +5520,7 @@ func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := recordedCtx(2*time.Second, envPath)
 	defer cancel()
 	proc, _, _ := b.Start(ctx, rt)
 	if proc != nil {
@@ -5494,7 +5568,7 @@ func TestExecBackendStartOverridesTenantSuppliedPurgeVars(t *testing.T) {
 		Socket: tmpSock(t),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := recordedCtx(2*time.Second, envPath)
 	defer cancel()
 	proc, _, _ := b.Start(ctx, rt)
 	if proc != nil {
@@ -5535,7 +5609,16 @@ func TestExecBackendStartPurgesHostCacheOnSpawn(t *testing.T) {
 		})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// GetFor is the cache's request-time lookup (the by-VaryValue one is
+	// package-internal); both entries were stored from responses with no Vary,
+	// so any request for the URL reaches them.
+	cached := func(k edge.CacheKey) bool {
+		_, ok := cache.GetFor(k, httptest.NewRequest("GET", "http://"+k.Host+k.Path, nil))
+		return ok
+	}
+	// The purge comes before the health wait, which the fake never answers:
+	// once it has happened that wait has nothing left to show.
+	ctx, cancel := ctxUntil(2*time.Second, func() bool { return !cached(stale) })
 	defer cancel()
 	rt := registry.Route{
 		Host:   "deploy.example.com",
@@ -5547,13 +5630,6 @@ func TestExecBackendStartPurgesHostCacheOnSpawn(t *testing.T) {
 		defer proc.Stop(context.Background())
 	}
 
-	// GetFor is the cache's request-time lookup (the by-VaryValue one is
-	// package-internal); both entries were stored from responses with no Vary,
-	// so any request for the URL reaches them.
-	cached := func(k edge.CacheKey) bool {
-		_, ok := cache.GetFor(k, httptest.NewRequest("GET", "http://"+k.Host+k.Path, nil))
-		return ok
-	}
 	if cached(stale) {
 		t.Fatal("spawning a fresh process for a host must drop that host's cached responses")
 	}
@@ -6029,6 +6105,22 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// Which tests call t.Parallel(). A parallel test runs beside the other
+// parallel tests once every sequential one has finished, so it may not
+// write package state (a shrunk timeout, a hook, the generations switch,
+// the log's output), set the environment or the working directory, depend
+// on time it measures itself (time.Since), or use the /proc child waits in
+// childwait_test.go, which count every child of this binary. Nor may it
+// bind a socket through edge.SecureUnixListen (a control, log or cmd-stream
+// listener: every ExecBackend spawn and nested start binds one), which sets
+// the process's umask to 0177 around the bind, so a directory a parallel
+// test made in that window comes out 0600 and unusable. A test that does
+// any of these stays sequential. The tests marked parallel were checked
+// for all of it, through every test helper they call, and run once each
+// to see that none reaches SecureUnixListen; a test that later starts
+// shrinking a package var or spawning through the backend must drop its
+// t.Parallel().
+
 // fakeAppMain is the app half: bind the --socket, tighten it to 0600 — the
 // exact titogo habit that stranded the sibling router in issue #103 — and
 // serve 200s until killed (500s under ACTIVATOR_FAKE_APP_UNHEALTHY, the
@@ -6363,6 +6455,7 @@ func TestChildEnvKeepsOneEntryPerKeyLastWins(t *testing.T) {
 // released: stop() keeps the entry in stopping and the sweeper finishes it
 // once the proc reports exited (design §6.3, codex R2-5).
 func TestStopDoesNotReleaseTheLeaseOverAnUnprovenStop(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Minute)
 	b.procStuck = true // Start returns a fakeProc whose Stop reports ErrStillRunning until exit()
 	rt := testRoute("h.example.com")
@@ -6396,6 +6489,7 @@ func TestStopDoesNotReleaseTheLeaseOverAnUnprovenStop(t *testing.T) {
 // retries proc.Stop on its cadence until done closes"). Without the retry, a
 // stop whose first Control.Stop call itself failed would never ask again.
 func TestFinishPendingStopsRetriesTheStopWhileStillRunning(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Minute)
 	b.procStuck = true // Stop reports ErrStillRunning until exit(), and this proc never exits here
 	rt := testRoute("stuck.example.com")
@@ -6431,6 +6525,7 @@ func TestFinishPendingStopsRetriesTheStopWhileStillRunning(t *testing.T) {
 // release before Shutdown returns, via the same finishPendingStops pass
 // Shutdown's own drain loop re-runs on its poll ticker.
 func TestShutdownDrainsAPendingStopThatExitsMidShutdown(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Minute)
 	b.procStuck = true
 	rt := testRoute("shutdown-pending.example.com")
@@ -6627,6 +6722,7 @@ func (b *seedCountingBackend) SeedPlaced(_ context.Context, rt registry.Route, r
 }
 
 func TestDoWakeRecordsSeedPlacementAfterReplication(t *testing.T) {
+	t.Parallel()
 	for _, recErr := range []error{nil, errors.New("record unreachable")} {
 		b := &seedCountingBackend{err: recErr}
 		reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
@@ -6751,6 +6847,7 @@ func TestAFlagOffWakeProvesTheHostCgroupBeforeItRestores(t *testing.T) {
 // in carlos-exec@<host> (nested, unit-backed) asks no proof, and neither
 // does a wake with generations on, whose proofs are its own.
 func TestAWakeAsksTheHostProofOnlyFlagOffForAnExecChild(t *testing.T) {
+	t.Parallel()
 	t.Run("no delegation", func(t *testing.T) {
 		a, b, _, _ := testActivator(t, time.Minute)
 		h := &hostEmptyFake{fakeBackend: b}
@@ -6800,6 +6897,7 @@ func (b *fakeBackend) lateSidecarLabel(label string) {
 // lease held; the sweep retries, and the lease goes only after a proof
 // that holds.
 func TestAFlagOffStopKeepsTheLeaseUntilTheHostCgroupIsProvenEmpty(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Minute)
 	h := &hostEmptyFake{fakeBackend: b}
 	a.backend = h
@@ -6834,6 +6932,7 @@ func TestAFlagOffStopKeepsTheLeaseUntilTheHostCgroupIsProvenEmpty(t *testing.T) 
 
 // A passing proof releases the lease in the stop itself, after the proof.
 func TestAFlagOffStopProvesTheHostCgroupBeforeTheLeaseGoes(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Minute)
 	h := &hostEmptyFake{fakeBackend: b}
 	a.backend = h
@@ -6855,6 +6954,7 @@ func TestAFlagOffStopProvesTheHostCgroupBeforeTheLeaseGoes(t *testing.T) {
 // No delegated cgroup (cgroup.ErrNoDelegation): the leader's exit is the
 // only proof there is (ledger 127), and the lease goes at once.
 func TestAFlagOffStopWithNoDelegationReleasesAtOnce(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Minute)
 	h := &hostEmptyFake{fakeBackend: b}
 	h.set(cgroup.ErrNoDelegation)
@@ -6874,6 +6974,7 @@ func TestAFlagOffStopWithNoDelegationReleasesAtOnce(t *testing.T) {
 // carlos-exec@<host>: its stop asks no host proof, decided from the layout
 // the wake launched on (actEntry.launchLayout, set at install).
 func TestAFlagOffStopOfANestedRowAsksNoHostProof(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Minute)
 	b.layoutFn = func(registry.Route) (Layout, string) { return LayoutNested, "" }
 	h := &hostEmptyFake{fakeBackend: b}
@@ -6930,6 +7031,7 @@ func TestEmptyHostWithNoCgroupKillIsTheLeaderOnlyProof(t *testing.T) {
 // The pending-stop path (a leader that was still running when stop() asked)
 // is held to the same proof once the leader exits.
 func TestAPendingFlagOffStopProvesTheHostCgroupBeforeTheLeaseGoes(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Minute)
 	h := &hostEmptyFake{fakeBackend: b}
 	a.backend = h

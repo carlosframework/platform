@@ -91,6 +91,7 @@ func (s startupRoutes) Get(host string) (*registry.Route, error) {
 // wake in progress, so the retry is routed afresh, never sent to the old
 // socket.
 func TestStartupHeldRequestRefusesStaleUpstream(t *testing.T) {
+	t.Parallel()
 	for _, moved := range []bool{false, true} {
 		a := New(Config{}, &fakeBackend{}, nil)
 		ready := make(chan struct{})

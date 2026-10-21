@@ -28,6 +28,7 @@ import (
 // let the job launch a writer nobody holds a lease for. So the abort stops
 // the unit and proves it gone first, and only then gives the lease back.
 func TestShutdownAbortsAWakeAndReleasesItsLease(t *testing.T) {
+	t.Parallel()
 	a, b, reqErr := arrangeQueuedRewake(t, "restart.example.com")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -108,12 +109,15 @@ func arrangeQueuedRewake(t *testing.T, host string) (*Service, *fakeBackend, <-c
 // stopped KEEPS its lease. A lease left to its TTL is a 15-minute stall; a
 // lease given back over a queued start job is two writers.
 func TestAnAbortedStartNotProvenStoppedKeepsItsLease(t *testing.T) {
+	t.Parallel()
 	a, b, _ := arrangeQueuedRewake(t, "unproven.example.com")
 	b.mu.Lock()
 	b.legacyStopErr = errors.New("stop carlos-instance@unproven: instance control socket: connection refused")
 	b.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// An unproven start keeps Shutdown polling until its budget ends, so
+	// the budget is all this test waits: half a second is five of its polls.
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	a.Shutdown(ctx)
 
@@ -140,6 +144,7 @@ func TestAnAbortedStartNotProvenStoppedKeepsItsLease(t *testing.T) {
 // its process exits, and its lease goes back then, not once every wake
 // has joined.
 func TestShutdownFinishesPendingStopsWhileJoiningWakes(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	stuckHost, wakingHost := "stuck.example.com", "waking.example.com"
 	b.procStuck = true
@@ -184,6 +189,7 @@ func TestShutdownFinishesPendingStopsWhileJoiningWakes(t *testing.T) {
 // that fails gives its lease back, the store refuses the DELETE, and
 // Shutdown retries it (conditionally) inside its own budget.
 func TestShutdownRetriesAFailedLeaseRelease(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	b.startErr = errors.New("start failed")
 	b.releaseErrs = []error{errors.New("delete lease: context deadline exceeded")}
@@ -269,6 +275,7 @@ func lockedLog(t *testing.T) *lockedBuf {
 // is closed, as it is on a running agent, and the request is already past
 // the startup gate (queued on a Bounce's stop) when the shutdown begins.
 func TestNoWakeOnceShutdownHasBegun(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	started := make(chan struct{})
 	close(started)
@@ -418,6 +425,7 @@ func TestOwedReleasesAreRetiredOnceTheirRecordsExpire(t *testing.T) {
 // as well as its own 30 s, whichever ends first, so no proof outlives
 // Shutdown. Unproven, the lease is still kept.
 func TestTheLegacyProofEndsWithShutdownsBudget(t *testing.T) {
+	t.Parallel()
 	a, b, _ := arrangeQueuedRewake(t, "slowproof.example.com")
 	b.mu.Lock()
 	b.legacyBlock = true
@@ -442,6 +450,7 @@ func TestTheLegacyProofEndsWithShutdownsBudget(t *testing.T) {
 // ends when Shutdown's budget does. Cut short, it is unproven, and the
 // lease is kept.
 func TestAProofRunningBeforeShutdownEndsWithItsBudget(t *testing.T) {
+	t.Parallel()
 	a, b, _, _ := testActivator(t, time.Hour)
 	b.mu.Lock()
 	b.startLegacyFail, b.legacyBlock = true, true

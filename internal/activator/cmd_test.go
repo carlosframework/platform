@@ -192,6 +192,7 @@ func TestRunCmdRefusesASecondRun(t *testing.T) {
 }
 
 func TestRunCmdHoldsTheIdleTimer(t *testing.T) {
+	t.Parallel()
 	a, _, clk := testCmdActivator(t, Config{})
 	rt := testRoute("c.example.com")
 	h, err := a.RunCmd(context.Background(), rt, CmdSpec{RunID: "run_a"})
@@ -212,6 +213,7 @@ func TestRunCmdHoldsTheIdleTimer(t *testing.T) {
 // Every stop path stops and settles the run before replication closes, and
 // the run learns why (run spec §5.3, codex 1).
 func TestEveryStopPathSettlesTheRunBeforeReplicationCloses(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		why  string
@@ -270,6 +272,7 @@ func TestEveryStopPathSettlesTheRunBeforeReplicationCloses(t *testing.T) {
 // The hold stamps the first stop asked for with the activator's clock, so
 // the run can tell an instance stop that came after its command finished.
 func TestRunCmdInterruptedSaysWhenTheStopWasAsked(t *testing.T) {
+	t.Parallel()
 	a, _, clk := testCmdActivator(t, Config{})
 	rt := testRoute("c.example.com")
 	h, err := a.RunCmd(context.Background(), rt, CmdSpec{RunID: "run_a"})
@@ -306,6 +309,7 @@ func TestRunCmdNeverStartsUnderAStoppingEntry(t *testing.T) {
 }
 
 func TestAStopDuringTheStartWaitsForIt(t *testing.T) {
+	t.Parallel()
 	a, cb, _ := testCmdActivator(t, Config{})
 	cb.gate = make(chan struct{})
 	cb.entered = make(chan struct{})
@@ -345,6 +349,7 @@ func TestAStopDuringTheStartWaitsForIt(t *testing.T) {
 // closes replication and releases the lease (merge ruling M1). That holds
 // with generations off and on.
 func TestAnUnprovenRunStopKeepsReplicationAndTheLease(t *testing.T) {
+	t.Parallel()
 	for _, gens := range []bool{false, true} {
 		t.Run(map[bool]string{false: "generations off", true: "generations on"}[gens], func(t *testing.T) {
 			a, cb, _ := testCmdActivator(t, Config{})
@@ -400,6 +405,7 @@ func TestAnUnprovenRunStopKeepsReplicationAndTheLease(t *testing.T) {
 // before replication closes, and holds replication and the lease until
 // it has.
 func TestAReleasedRunThatNeverSettledStillHoldsTheStop(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name      string
 		stopFirst bool
@@ -469,6 +475,7 @@ func TestRunCmdRefusesAnythingButAnInstance(t *testing.T) {
 // no unit has started, so the stop is prompt and complete, Prepare's
 // context is cancelled, and the run ends interrupted with no unit started.
 func TestAStopDuringASlowPrepareDoesNotWaitForIt(t *testing.T) {
+	t.Parallel()
 	a, cb, _ := testCmdActivator(t, Config{})
 	rt := testRoute("c.example.com")
 	inPrepare, unblock := make(chan struct{}), make(chan struct{})
@@ -506,6 +513,7 @@ func TestAStopDuringASlowPrepareDoesNotWaitForIt(t *testing.T) {
 // the unit running: RunCmd settles it, and a unit that will not settle
 // keeps the instance from another run and makes its next stop uncertain.
 func TestAFailedStartThatMayHaveRunIsSettled(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name      string
 		settleErr error
@@ -556,6 +564,7 @@ func TestALostCmdResponseStopsTheCmdRoleBeforeReplicationCloses(t *testing.T) {
 		cgroupErr error
 	}{{"cgroup empties", nil}, {"cgroup unreadable", errors.New("cgroup.events: permission denied")}} {
 		t.Run(c.name, func(t *testing.T) {
+			shrinkCmdAcceptGrace(t, 50*time.Millisecond) // the stop drains two streams the fake unit never connected
 			a, cb, _ := testCmdActivator(t, Config{})
 			ctl := &fakeControl{cmdErr: errors.New("502 mid-roll")}
 			unit := &fakeUnit{}
@@ -622,6 +631,7 @@ func TestALostCmdResponseStopsTheCmdRoleBeforeReplicationCloses(t *testing.T) {
 // file leaves the run the live link. A caller's own setting never
 // survives: RunCmd decides.
 func TestRunCmdRunsTheServingGenerationsBuild(t *testing.T) {
+	t.Parallel()
 	rt := testRoute("c.example.com")
 	staged := &instancectl.StagedExe{Path: "/opt/carlos/versions/x", Version: "v9", Digest: strings.Repeat("0", 64)}
 	want := instancectl.StagedExe{Path: "/opt/carlos/versions/v2/blog", Version: "v2", Digest: strings.Repeat("a", 64)}

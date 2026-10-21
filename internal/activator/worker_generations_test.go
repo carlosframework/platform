@@ -50,6 +50,7 @@ func stringOf(m map[string][]string) string {
 // naming it across a crash recycle while live/<host> names another build,
 // follows a converge, and drops it once the worker stops.
 func TestWorkerGenerationsFileFollowsTheCapturedBuild(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	path := release.GenerationsPath(t.TempDir())
 	a.GenerationsFile = path
@@ -91,6 +92,7 @@ func TestWorkerGenerationsFileFollowsTheCapturedBuild(t *testing.T) {
 // hold, is not listed by version, which would make the file unwritable; it
 // is listed by its staged path instead (ruling R19 item 2).
 func TestWorkerGenerationsListOnlyVersionStoreBuilds(t *testing.T) {
+	t.Parallel()
 	a, _, _, _, ver := stagedActivator(t)
 	path := release.GenerationsPath(t.TempDir())
 	a.GenerationsFile = path
@@ -344,6 +346,7 @@ func describeGenerations(gs []*release.Generations) string {
 // and for a converge onto a newly installed build. Once the spawn has
 // installed, the captured build replaces the pending one.
 func TestWorkerSpawnPublishesItsBuildBeforeTheExec(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _, ver := stagedActivator(t)
 	path := release.GenerationsPath(t.TempDir())
 	a.GenerationsFile = path
@@ -383,6 +386,7 @@ func TestWorkerSpawnPublishesItsBuildBeforeTheExec(t *testing.T) {
 // can be written again, the sweep's retry publishes the set without the
 // refused build.
 func TestWorkerSpawnRefusedWhenItsBuildCannotBePublished(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, _ := stagedActivator(t)
 	data := filepath.Join(t.TempDir(), "data")
 	if err := os.WriteFile(data, []byte("a file where the data dir should be"), 0o644); err != nil {
@@ -439,6 +443,7 @@ func TestWorkerSpawnRefusedWhenItsBuildCannotBePublished(t *testing.T) {
 // versions/v1/app) has Version "", and is published by its staged path,
 // which root's pin set then holds without any registry row.
 func TestWorkerFromAChainedLinkIsPublishedByPath(t *testing.T) {
+	t.Parallel()
 	eb := testExecBackend(t)
 	fb := &fakeBackend{}
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))

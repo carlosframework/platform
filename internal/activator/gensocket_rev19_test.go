@@ -117,6 +117,7 @@ func TestFlatGenerationLaunchMatchesTheFlagOffLaunch(t *testing.T) {
 		}()
 		argv := strings.Split(strings.TrimSpace(waitForFile(t, argvPath, 3*time.Second)), "\n")
 		env := envMap(t, strings.Split(strings.TrimSpace(waitForFile(t, envPath, 3*time.Second)), "\n"))
+		cancel() // recorded: end the health wait the recorder never answers
 		<-done
 		if proc != nil {
 			_ = proc.Stop(context.Background())
@@ -393,6 +394,7 @@ func TestOverLongFlatHostClearsALeftoverCanonicalLink(t *testing.T) {
 // goes once failedWakeStopped's whole proof holds, the host cgroup's
 // included where the generation had no child of its own, and never before.
 func TestFailedWakeRemovesItsDirectoryOnlyOnceProven(t *testing.T) {
+	t.Parallel()
 	running := &sigtermIgnorer{}
 	exited := &sigtermIgnorer{}
 	exited.exited.Store(true)

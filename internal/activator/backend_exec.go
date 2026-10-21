@@ -1629,7 +1629,7 @@ func (b *ExecBackend) seedUnitFailed(ctx context.Context, rt registry.Route, dbP
 }
 
 // waitSeedCgroupEmpty polls the seed unit's cgroup.events until it reports
-// empty or actStopTimeout elapses, honouring ctx and b.ObservePoll like the
+// empty or roleEmptyBound elapses, honouring ctx and b.ObservePoll like the
 // exit observer (unitproc.go). A timeout or a read error is returned to the
 // caller as a log line, not a failure: it is the deciding result's
 // confidence that is at stake here, not the wake itself.
@@ -1637,8 +1637,12 @@ func (b *ExecBackend) waitSeedCgroupEmpty(ctx context.Context, rt registry.Route
 	return b.waitRoleCgroupEmpty(ctx, rt, instancectl.RoleSeed)
 }
 
+// roleEmptyBound is how long waitRoleCgroupEmpty waits for a role's cgroup
+// to empty: actStopTimeout. A var so tests can shrink it.
+var roleEmptyBound = actStopTimeout
+
 // waitRoleCgroupEmpty polls role's unit's cgroup.events until it reports
-// empty or actStopTimeout elapses, honouring ctx and b.ObservePoll.
+// empty or roleEmptyBound elapses, honouring ctx and b.ObservePoll.
 func (b *ExecBackend) waitRoleCgroupEmpty(ctx context.Context, rt registry.Route, role instancectl.Role) error {
 	events := b.CgroupEvents
 	if events == nil {
@@ -1650,7 +1654,8 @@ func (b *ExecBackend) waitRoleCgroupEmpty(ctx context.Context, rt registry.Route
 	}
 	slice := instancectl.SliceName(rt.Host)
 	unit := instancectl.UnitName(role, rt.Host)
-	deadline := time.Now().Add(actStopTimeout)
+	bound := roleEmptyBound
+	deadline := time.Now().Add(bound)
 	for {
 		exists, populated, err := events(slice, unit)
 		if err != nil {
@@ -1660,7 +1665,7 @@ func (b *ExecBackend) waitRoleCgroupEmpty(ctx context.Context, rt registry.Route
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("processes remained after %s", actStopTimeout)
+			return fmt.Errorf("processes remained after %s", bound)
 		}
 		select {
 		case <-ctx.Done():

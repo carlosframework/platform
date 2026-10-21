@@ -44,7 +44,7 @@ func TestKeylessReplicaWithAControlSocketLeavesTheHelperToRefuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := stageHelperApp(t, b, rt.Host, "v1")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := recordedCtx(2*time.Second, out)
 	defer cancel()
 	proc, _, _ := b.Start(ctx, rt)
 	if proc != nil {

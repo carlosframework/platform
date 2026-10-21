@@ -307,6 +307,7 @@ func TestAPlannedWakeRechecksItsBuildAtTheExec(t *testing.T) {
 // never execs, the wake is abandoned (errPlanStale), and nothing is
 // recorded against the build.
 func TestThePlanCheckAtTheExecRefusesWithoutRecording(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{})
@@ -343,6 +344,7 @@ func TestThePlanCheckAtTheExecRefusesWithoutRecording(t *testing.T) {
 // gate. A renewal that fails after the restore execs nothing: no
 // generation starts, nothing is recorded, nothing falls back.
 func TestAPlannedWakeWhoseLeaseIsLostExecsNothing(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{})
@@ -533,12 +535,24 @@ func TestAClaimedFirstWakeReportsLikeAnUnclaimedOne(t *testing.T) {
 	}
 }
 
+// shrinkClaimStartBackoff sets startAdmitted's backoff base for one test.
+func shrinkClaimStartBackoff(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := claimStartBackoff
+	claimStartBackoff = d
+	t.Cleanup(func() { claimStartBackoff = old })
+}
+
 // PF17: every claims-on launch refuses on this base (RoleLaunch.Start
 // answers ErrClaimIsolationUnavailable before its exec hook). A planned
 // claimed wake carries the plan into the start policy (the pin, the good
 // build, the health cap, the ownership gate and the selection gate), meets
 // the closed launch, and records nothing: no failure event, no fallback.
+// The refused start is retried on startAdmitted's backoff, whose schedule
+// TestStartAdmittedLoopStopsAfterFiveStartsWithDoublingBackoff pins; here
+// it is shrunk so the retries do not take 15 s.
 func TestAPlannedClaimedWakeRefusesAtTheLaunchRecordingNothing(t *testing.T) {
+	shrinkClaimStartBackoff(t, 10*time.Millisecond)
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	const host = "x.example"
@@ -759,6 +773,7 @@ func TestAPlannedFirstWakeOnTheRealExecBackendFallsBackInTime(t *testing.T) {
 // wake fell back, that is the good build, by its staged path, never B's
 // and never the live link.
 func TestAFallenBackFirstWakeBindsItsSidecarToTheGoodBuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
@@ -1040,6 +1055,7 @@ func TestTheWorkerPublicationSentinelKeepsMainsText(t *testing.T) {
 // event, no fallback, so no halted cohort and no hold-down. spawnPlanned
 // that marked every error with a process as a failure recorded one.
 func TestACancelledFirstWakeRecordsNothing(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
@@ -1153,6 +1169,7 @@ func TestWithoutAPlannerTheWakeIsTodays(t *testing.T) {
 }
 
 func TestDriftFeedsTheSchedulerInsteadOfStopping(t *testing.T) {
+	t.Parallel()
 	a, b, clk, _ := testActivator(t, time.Hour)
 	a.liveVer = func(string) (string, error) { return "v2", nil }
 	b.execVerFn = func() string { return "v1" }

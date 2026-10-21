@@ -139,6 +139,7 @@ func probeService(t *testing.T, obs hostclaim.Observed) (*Service, *ClaimRuntime
 }
 
 func TestRecoveryProbeRunsTheClaimRuntimeWithTheProbePolicyAndExactInputs(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{hostclaim.KindRestoring, hostclaim.KindReverting} {
 		t.Run(kind, func(t *testing.T) {
 			obs := probeObserved(probeClaim(kind, hostclaim.PhaseProbing, "box"))
@@ -197,6 +198,7 @@ func TestRecoveryProbeK6StopsForeignBeforeAnyAdmission(t *testing.T) {
 }
 
 func TestRecoveryProbeRefusesWrongKindOrPhaseBeforePrerequisites(t *testing.T) {
+	t.Parallel()
 	for _, c := range []*hostclaim.Claim{
 		probeClaim(hostclaim.KindRestoring, hostclaim.PhaseClaimed, "box"),
 		probeClaim(hostclaim.KindRestoring, hostclaim.PhaseProbed, "box"),
@@ -221,6 +223,7 @@ func TestRecoveryProbeRefusesWrongKindOrPhaseBeforePrerequisites(t *testing.T) {
 }
 
 func TestRecoveryProbeRefusesMissingRuntimeOrPolicyBeforeAnyRead(t *testing.T) {
+	t.Parallel()
 	obs := probeObserved(probeClaim(hostclaim.KindRestoring, hostclaim.PhaseProbing, "box"))
 	in := probeInputs()
 	runtimes := map[string]func(*Service, *ClaimRuntime){
@@ -272,6 +275,7 @@ func TestRecoveryProbeRefusesMissingRuntimeOrPolicyBeforeAnyRead(t *testing.T) {
 }
 
 func TestRecoveryProbeRefusesAnOrdinaryEntryAndShutdown(t *testing.T) {
+	t.Parallel()
 	obs := probeObserved(probeClaim(hostclaim.KindRestoring, hostclaim.PhaseProbing, "box"))
 	for _, state := range []actState{actWaking, actAwake, actStopping} {
 		a, _, run := probeService(t, obs)
@@ -293,6 +297,7 @@ func TestRecoveryProbeRefusesAnOrdinaryEntryAndShutdown(t *testing.T) {
 // One probe per host: an identical second call joins the one in flight and
 // shares its outcome; a different policy is refused; a request never joins.
 func TestRecoveryProbeCoalescesTheSamePolicyAndRefusesOthers(t *testing.T) {
+	t.Parallel()
 	obs := probeObserved(probeClaim(hostclaim.KindRestoring, hostclaim.PhaseProbing, "box"))
 	a, r, run := probeService(t, obs)
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -782,6 +787,7 @@ func TestRecoveryProbeGenerationRoutingAfterOpening(t *testing.T) {
 }
 
 func TestRecoveryHoldSurvivesAdoptionAtProbed(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{hostclaim.KindReverting, hostclaim.KindRestoring} {
 		for _, fenced := range []bool{false, true} {
 			for _, api := range []string{"Bounce", "BounceAdopted", "ConvergeAdopted"} {

@@ -591,6 +591,7 @@ func TestADeclinedLinkOutsideTheStoreAsksRootForNothing(t *testing.T) {
 // the gate answered still seeds with v1. A held build seeds nothing: no
 // process runs and no database is created.
 func TestADeclinedFlatSeedRunsThePinnedFile(t *testing.T) {
+	t.Parallel()
 	b := testExecBackend(t)
 	host := "seedpin.example.com"
 	marker := filepath.Join(t.TempDir(), "argv0")

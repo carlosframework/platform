@@ -105,6 +105,7 @@ func TestARetainedFailedWorkerWakeKeepsItsBuildPinned(t *testing.T) {
 // build pinned while the member is retained, and drops it once the reaper
 // proves the child gone. The serving build stays pinned throughout.
 func TestARetainedShedRespawnKeepsItsBuildPinned(t *testing.T) {
+	t.Parallel()
 	a, b, _, _, ver := stagedActivator(t)
 	a.gens = true
 	hk := &stagedHostKill{stagedFake: b}

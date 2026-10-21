@@ -269,6 +269,7 @@ func mustRoute(t *testing.T, reg *registry.Registry, host string) *registry.Rout
 // the rollback's fence cancels the start, #292's proof stops the unit at
 // once, and the same pass restores the original route.
 func TestImportRollbackAfterAnAbortedStartProvenAtOnce(t *testing.T) {
+	t.Parallel()
 	x := newImportRollback(t)
 	x.queueStart(t)
 	woke := x.wake(t)
@@ -292,6 +293,7 @@ func TestImportRollbackAfterAnAbortedStartProvenAtOnce(t *testing.T) {
 // once the sweep's retry proves the unit gone, the next pass restores the
 // original route, with no agent restart in between.
 func TestImportRollbackAfterAnAbortedStartProvenLater(t *testing.T) {
+	t.Parallel()
 	x := newImportRollback(t)
 	x.b.mu.Lock()
 	x.b.legacyStopErr = errors.New("stop carlos-instance@a.shop.example.com: instance control socket: connection refused")
@@ -324,6 +326,7 @@ func TestImportRollbackAfterAnAbortedStartProvenLater(t *testing.T) {
 // While #292's proof keeps failing, the rollback deletes nothing, however
 // many passes and retries run.
 func TestImportRollbackKeepsEverythingWhileTheStopIsUnproven(t *testing.T) {
+	t.Parallel()
 	x := newImportRollback(t)
 	x.b.mu.Lock()
 	x.b.legacyStopErr = errors.New("stop carlos-instance@a.shop.example.com: unit still active")
@@ -416,6 +419,7 @@ func TestALaunchRefusedBeforeExecIsNotUncertain(t *testing.T) {
 // A retained start's proof discharges only its own uncertainty: one that
 // another source added to stays.
 func TestTheLegacyProofDischargesOnlyItsOwnUncertainty(t *testing.T) {
+	t.Parallel()
 	for _, other := range []bool{false, true} {
 		a, b, _, reg := testActivator(t, time.Hour)
 		host := "own.example.com"
@@ -467,6 +471,7 @@ func TestOnlyAWakeThatStartedNothingIsRecordedNotStarted(t *testing.T) {
 // The sidecar's start (step 6) is the wake's last gate; a replica that
 // opens and then fails is the stage before it.
 func TestALateRefusalMarksNothingHeld(t *testing.T) {
+	t.Parallel()
 	refused := launchRefused{ErrFenced}
 
 	t.Run("the sidecar's gate", func(t *testing.T) {
@@ -523,6 +528,7 @@ func TestALateRefusalMarksNothingHeld(t *testing.T) {
 // it must leave the host's stop history as it was, and the rollback
 // restores the original route in the same pass, with no restart.
 func TestImportRollbackAfterACachedRowWakeRefusedBeforeItsLease(t *testing.T) {
+	t.Parallel()
 	for _, history := range []string{"none", "a clean stop"} {
 		t.Run(history, func(t *testing.T) {
 			x := newImportRollback(t)

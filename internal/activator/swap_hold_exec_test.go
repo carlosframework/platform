@@ -41,6 +41,7 @@ func (b *prepHookBackend) GenTier(rt registry.Route, build string) cgroup.Limit 
 // Restore or the rest of the preparation, or a fence set there, execs
 // nothing, and the attempt is abandoned (NoOwnership).
 func TestSwapHoldChecksItsLeaseAndAttemptAtTheExec(t *testing.T) {
+	t.Parallel()
 	lose := func(f *swapFixture) func() {
 		var once sync.Once
 		return func() {
@@ -93,6 +94,7 @@ func TestSwapHoldChecksItsLeaseAndAttemptAtTheExec(t *testing.T) {
 // unproven-start sentinel, or a process that then fails its health check,
 // executed: the hold is down.
 func TestSwapHoldExecEvidenceIsTheSpawnResult(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		arrange func(f *swapFixture)

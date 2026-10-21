@@ -44,6 +44,7 @@ func TestSwapOverlapRestoresAPartlyRaisedParent(t *testing.T) {
 // admitted onto it (it would raise again under a pending restore), and
 // the sweep retries the restore, outside a.mu, until it lands.
 func TestSwapOverlapRetriesAFailedParentRestore(t *testing.T) {
+	t.Parallel()
 	f := newSwapFixture(t)
 	f.b.gmu.Lock()
 	f.b.restoreFails = 1
@@ -75,6 +76,7 @@ func TestSwapOverlapRetriesAFailedParentRestore(t *testing.T) {
 // delegated manager) changed nothing: no restore is owed, and the next
 // overlap is not held busy by an obligation that could never clear.
 func TestSwapOverlapOwesNoRestoreForARaiseRefusedBeforeAnyWrite(t *testing.T) {
+	t.Parallel()
 	for _, refusal := range []error{errNoGenContainment, cgroup.ErrNoDelegation} {
 		f := newSwapFixture(t)
 		f.b.gmu.Lock()

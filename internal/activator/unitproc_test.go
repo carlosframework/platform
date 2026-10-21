@@ -514,10 +514,16 @@ func TestStopClosesListenersAfterDoneWithNoSecondStopCall(t *testing.T) {
 // TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain
 // covers the ordering rule: Control.Stop for the seed unit runs, and is
 // proven by an empty cgroup, BEFORE any database cleanup, and when the
-// cgroup never reports empty, nothing is removed at all. The
-// wait is bounded by actStopTimeout, a const this package does not let a
-// test shrink, so this test genuinely waits out that bound.
+// cgroup never reports empty, nothing is removed at all. The wait is
+// bounded by roleEmptyBound (actStopTimeout in production), which this test
+// genuinely waits out, shrunk to a fraction of a second.
 func TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain(t *testing.T) {
+	if roleEmptyBound != actStopTimeout {
+		t.Fatalf("roleEmptyBound = %v, want actStopTimeout (%v) outside a test", roleEmptyBound, actStopTimeout)
+	}
+	old := roleEmptyBound
+	roleEmptyBound = 300 * time.Millisecond
+	t.Cleanup(func() { roleEmptyBound = old })
 	ctl := &fakeControl{seed: instancectl.SeedResponse{InvocationID: "s1", Result: "exit-code", Status: "3", Code: "exited"}}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)
@@ -531,7 +537,7 @@ func TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain(t *te
 		}
 	}
 	// The cgroup stays populated for the whole wait: a process from the
-	// seed survived SIGKILL and is still there when actStopTimeout elapses.
+	// seed survived SIGKILL and is still there when the bound elapses.
 	unit.set("active", "s1", true, true)
 	err := b.Seed(context.Background(), rt)
 	if err == nil || !strings.Contains(err.Error(), "processes remain") {

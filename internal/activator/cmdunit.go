@@ -351,8 +351,8 @@ func (s *cmdStream) copy(c net.Conn) {
 }
 
 // cmdAcceptGrace is how long Drain waits for a connection still queued in
-// the listener's backlog.
-const cmdAcceptGrace = time.Second
+// the listener's backlog. A var so tests can shrink it.
+var cmdAcceptGrace = time.Second
 
 // Drain waits up to bound for the stream to reach EOF (its unit has
 // stopped, so every writer has closed), then closes the listener. The unit

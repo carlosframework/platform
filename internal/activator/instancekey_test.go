@@ -646,9 +646,10 @@ func TestEnsureInstanceKeySymlinkErrorNamesThePathOnce(t *testing.T) {
 }
 
 // startRecorded starts host on b with the recording binary and returns the
-// environment the child saw, or nil when no child ran within a second. The
-// route's socket is a temp path, so the row classifies as foreign;
-// startRecordedRoute takes the row as given.
+// environment the child saw, or nil when no child ran (none recorded within a
+// second, or none is left running that could). The route's socket is a temp
+// path, so the row classifies as foreign; startRecordedRoute takes the row as
+// given.
 func startRecorded(t *testing.T, b *ExecBackend, host string) (map[string]string, error) {
 	t.Helper()
 	return startRecordedRoute(t, b, registry.Route{Host: host, Kind: "instance", Socket: tmpSock(t)})
@@ -657,26 +658,23 @@ func startRecorded(t *testing.T, b *ExecBackend, host string) (map[string]string
 func startRecordedRoute(t *testing.T, b *ExecBackend, rt registry.Route) (map[string]string, error) {
 	t.Helper()
 	_, envPath := stageRecordingLiveFullEnv(t, b, rt.Host, "v1")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := recordedCtx(2*time.Second, envPath)
 	defer cancel()
 	proc, _, err := b.Start(ctx, rt) // the fake binary never binds: the health wait fails, as in the sibling tests
 	if proc != nil {
 		defer proc.Stop(context.Background())
 	}
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if raw, rerr := os.ReadFile(envPath); rerr == nil {
-			child := map[string]string{}
-			for _, line := range strings.Split(string(raw), "\n") {
-				if k, v, ok := strings.Cut(line, "="); ok {
-					child[k] = v
-				}
-			}
-			return child, err
-		}
-		time.Sleep(10 * time.Millisecond)
+	raw := awaitChildFile(envPath, time.Second)
+	if raw == "" {
+		return nil, err
 	}
-	return nil, err
+	child := map[string]string{}
+	for _, line := range strings.Split(raw, "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	return child, err
 }
 
 // Start hands the child the key it minted, and a second Start (a restart, a

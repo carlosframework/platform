@@ -77,6 +77,7 @@ func maintenanceAwake(t *testing.T) (*Service, *actEntry, *maintenanceProc, *mai
 	return a, e, main, side, rep
 }
 func TestMaintenanceFenceChecksEveryStopOutcome(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"success", "main-error", "sidecar-error", "replica-error", "main-alive", "sidecar-alive", "missing-main", "missing-replica", "uncertain-sidecar"} {
 		t.Run(scenario, func(t *testing.T) {
 			a, e, main, side, rep := maintenanceAwake(t)
@@ -124,6 +125,7 @@ func TestMaintenanceFenceChecksEveryStopOutcome(t *testing.T) {
 	}
 }
 func TestMaintenanceFenceBlocksEveryAdmissionIncludingStaleRoute(t *testing.T) {
+	t.Parallel()
 	a, _, _, reg := testActivator(t, time.Hour)
 	defer reg.Close()
 	host := "absent.example"
@@ -212,6 +214,7 @@ func TestMaintenanceFenceContextAndGenerationDoNotRestoreAdmission(t *testing.T)
 	}
 }
 func TestMaintenanceOrdinaryStopFailureRemainsObservable(t *testing.T) {
+	t.Parallel()
 	a, e, main, _, _ := maintenanceAwake(t)
 	main.err = errors.New("stop refused")
 	a.mu.Lock()
@@ -225,6 +228,7 @@ func TestMaintenanceOrdinaryStopFailureRemainsObservable(t *testing.T) {
 }
 
 func TestMaintenanceLaterOrdinaryStopCannotEraseUnresolvedCleanup(t *testing.T) {
+	t.Parallel()
 	a, e, main, _, _ := maintenanceAwake(t)
 	main.err = errors.New("earlier process may still run")
 	a.mu.Lock()
@@ -317,6 +321,7 @@ func (l *maintenanceLease) Replicate(context.Context, string, time.Duration) (Re
 	return l.b.rep, l.b.replicateFailure
 }
 func TestMaintenanceFenceDuringWakeOwnsItsCleanup(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"acquire", "replicate"} {
 		t.Run(phase, func(t *testing.T) {
 			a, base, _, reg := testActivator(t, time.Hour)
@@ -368,6 +373,7 @@ func TestMaintenanceFenceDuringWakeOwnsItsCleanup(t *testing.T) {
 	}
 }
 func TestMaintenanceFailedBackendStartRemainsUnproven(t *testing.T) {
+	t.Parallel()
 	a, base, _, reg := testActivator(t, time.Hour)
 	defer reg.Close()
 	a.backend = &maintenanceBackend{fakeBackend: base, startFailure: errors.New("hidden backend cleanup failed")}
@@ -391,6 +397,7 @@ func TestMaintenanceFailedBackendStartRemainsUnproven(t *testing.T) {
 // but a stalled sidecar still keeps a checked stop from completing
 // instantly, which is the property this test exists to cover.
 func TestMaintenanceFenceSerializesSidecarSweepReplacement(t *testing.T) {
+	t.Parallel()
 	a, e, _, side, rep := maintenanceAwake(t)
 	gate, entered := make(chan struct{}), make(chan struct{})
 	base := a.backend.(*fakeBackend)
@@ -435,6 +442,7 @@ func (d *maintenanceDue) DueInstances(int64) ([]registry.Route, error) {
 	return []registry.Route{d.route}, nil
 }
 func TestMaintenanceFenceStopsStaleScheduledWake(t *testing.T) {
+	t.Parallel()
 	a, b, _, reg := testActivator(t, time.Hour)
 	defer reg.Close()
 	rt := testRoute("scheduled.example")
@@ -457,6 +465,7 @@ func TestMaintenanceFenceStopsStaleScheduledWake(t *testing.T) {
 	}
 }
 func TestMaintenanceAwakeFenceSuppressesSidecarAdoption(t *testing.T) {
+	t.Parallel()
 	a, e, _, side, _ := maintenanceAwake(t)
 	base := a.backend.(*fakeBackend)
 	base.sidecarStaged = true
@@ -472,6 +481,7 @@ func TestMaintenanceAwakeFenceSuppressesSidecarAdoption(t *testing.T) {
 }
 
 func TestMaintenanceFailedStartCleansReturnedHandleBeforeRelease(t *testing.T) {
+	t.Parallel()
 	a, base, _, reg := testActivator(t, time.Hour)
 	defer reg.Close()
 	gate, entered := make(chan struct{}), make(chan struct{})
@@ -509,6 +519,7 @@ func TestMaintenanceFailedStartCleansReturnedHandleBeforeRelease(t *testing.T) {
 	}
 }
 func TestMaintenanceFailedSidecarHandlesRemainOwned(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"wake", "sweep"} {
 		t.Run(phase, func(t *testing.T) {
 			a, base, _, reg := testActivator(t, time.Hour)
@@ -556,6 +567,7 @@ func TestMaintenanceFailedSidecarHandlesRemainOwned(t *testing.T) {
 }
 
 func TestMaintenanceFailedReplicationClosesReturnedReplicaWithoutDoubleRelease(t *testing.T) {
+	t.Parallel()
 	for _, closeFails := range []bool{false, true} {
 		t.Run(fmt.Sprint(closeFails), func(t *testing.T) {
 			a, base, _, reg := testActivator(t, time.Hour)
@@ -612,6 +624,7 @@ func TestMaintenanceFailedReplicationClosesReturnedReplicaWithoutDoubleRelease(t
 }
 
 func TestMaintenanceFailedAcquireReleasesReturnedLease(t *testing.T) {
+	t.Parallel()
 	a, base, _, reg := testActivator(t, time.Hour)
 	defer reg.Close()
 	a.backend = &maintenanceBackend{fakeBackend: base, acquireFailure: errors.New("lease returned with acquisition failure")}
@@ -680,6 +693,7 @@ func TestFenceGenerationReportsTheHeldGeneration(t *testing.T) {
 // It must answer false for a host it has never seen at all, since that is
 // not evidence of anything.
 func TestStopUncertainCoversLiveEntriesAndIncompleteHistory(t *testing.T) {
+	t.Parallel()
 	a, e, main, _, _ := maintenanceAwake(t)
 
 	if !a.StopUncertain(e.host) {
@@ -722,6 +736,7 @@ func TestStopUncertainCoversLiveEntriesAndIncompleteHistory(t *testing.T) {
 // lock that installs, so a fence of any generation, lower, equal or
 // higher, refuses it and stays exactly as it was, and nothing is stopped.
 func TestFenceAndStopIfUnfencedRefusesAnyHeldFence(t *testing.T) {
+	t.Parallel()
 	for _, held := range []uint64{5, 10, 20} {
 		t.Run(fmt.Sprint(held), func(t *testing.T) {
 			a, e, main, _, _ := maintenanceAwake(t)
@@ -748,6 +763,7 @@ func TestFenceAndStopIfUnfencedRefusesAnyHeldFence(t *testing.T) {
 // TestFenceAndStopIfUnfencedIsFenceAndStopOnAnUnfencedHost: with no fence
 // held it installs, stops and proves exactly as FenceAndStop does.
 func TestFenceAndStopIfUnfencedIsFenceAndStopOnAnUnfencedHost(t *testing.T) {
+	t.Parallel()
 	a, e, _, _, _ := maintenanceAwake(t)
 	proof, err := a.FenceAndStopIfUnfenced(maintenanceContext(t, time.Second), e.host, 7)
 	if err != nil || !proof.Matches(e.host, 7) {

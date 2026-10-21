@@ -388,6 +388,11 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	return a.claimedPlanResult(e, e.claimResult), nil
 }
 
+// claimStartBackoff is startAdmitted's wait before its second start; the
+// wait doubles before each start after that (1, 2, 4, 8 s). A var so tests
+// can shrink it.
+var claimStartBackoff = time.Second
+
 func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostclaim.Observed, policy startPolicy) (result error) {
 	r := a.cfg.Claims
 	if !a.cfg.HostWrites.Enabled || r == nil || r.Read == nil || r.Prepare == nil || e == nil || admitted.Host != e.host || policy.MaxStarts < 1 || policy.MaxStarts > 5 || policy.Window <= 0 || policy.Window > 30*time.Second {
@@ -695,7 +700,7 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 			if policy.Probe && !budget.opened.IsZero() {
 				waitCtx, cancelWait = context.WithDeadline(ctx, budget.opened.Add(policy.Window))
 			}
-			timer := time.NewTimer(time.Second << attempt)
+			timer := time.NewTimer(claimStartBackoff << attempt)
 			select {
 			case <-waitCtx.Done():
 				timer.Stop()

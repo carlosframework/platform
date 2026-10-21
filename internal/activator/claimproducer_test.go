@@ -61,6 +61,7 @@ func TestClaimProducerCancellationStopsAndJoinsProcess(t *testing.T) {
 }
 
 func TestClaimProducerCancellationRetriesRootSettlement(t *testing.T) {
+	t.Parallel()
 	p := &claimProcess{root: true, done: make(chan struct{})}
 	close(p.done)
 	var attempts int

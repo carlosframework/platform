@@ -25,6 +25,7 @@ import (
 // was established. This pins that shape of startAdmitted: one Prepare,
 // and Materialize before each attempt's start.
 func TestStartAdmittedRetriesReuseTheirInputsAndMaterializeFirst(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		events   []string

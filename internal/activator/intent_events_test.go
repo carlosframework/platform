@@ -71,6 +71,7 @@ func TestAPlannedWakeRefusedAtItsLeaseIsCancelledUnrun(t *testing.T) {
 // A plan refused by its check before the exec, whose replan's check refuses
 // too: both plans are cancelled unrun, each once, by its own token.
 func TestARefusedReplanCancelsBothPlans(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{})
@@ -101,6 +102,7 @@ func TestARefusedReplanCancelsBothPlans(t *testing.T) {
 // A plan replaced by a replan that boots: the replaced plan is cancelled
 // unrun, and the replan's own events follow.
 func TestAReplacedPlanIsCancelledUnrun(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{})
@@ -136,6 +138,7 @@ func TestAReplacedPlanIsCancelledUnrun(t *testing.T) {
 // wokenInstance at all; it still ends with its cancellation. And the flag
 // off (no OnGen) hears nothing, whatever the plan carries.
 func TestAWakeWithNoResultIsStillCancelled(t *testing.T) {
+	t.Parallel()
 	plan := WakePlan{Boot: stagedID(t, t.TempDir(), "v2"), Mode: ModeHold, FirstWake: true, Token: 81}
 	a, _, evs := planActivator(t, plan)
 	e := &actEntry{host: "one.example.com", route: testRoute("one.example.com"), plan: plan}

@@ -75,6 +75,7 @@ func secondPlanner(o *blockedOnGen, first WakePlan, saw chan<- bool) func(contex
 // record in place. Before the fence the second wake planned B again in the
 // gap, before the hold-down existed.
 func TestANewWakeWaitsForAFailedFirstWakesOutcome(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	next := stagedID(t, dir, "v2")
 	a, b, _ := planActivator(t, WakePlan{})

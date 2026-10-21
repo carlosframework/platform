@@ -92,6 +92,7 @@ func TestTheDeclinedGateIsAskedAboutTheCapturedWorkerWake(t *testing.T) {
 // unreadable, the refusal stands: nothing is recorded or started, and the
 // instance keeps serving.
 func TestTheDeclinedGateIsAskedAboutAnUnstagedSidecarsCapture(t *testing.T) {
+	t.Parallel()
 	host := "one.example.com"
 	setup := func(t *testing.T, refuse map[string]bool, ownErr error) (*Service, *planGenBackend, *liveGate, *execLog) {
 		t.Helper()

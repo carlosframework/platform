@@ -145,6 +145,7 @@ func TestExecBackendWorkerExecsTheStagedPathItResolved(t *testing.T) {
 // Spec §7.9: a recycle execs the captured build even after root has
 // repointed the link.
 func TestExecBackendWorkerRecycleExecsTheCapturedBuildAfterARepoint(t *testing.T) {
+	t.Parallel()
 	b := testExecBackend(t)
 	host := "bot.x.internal"
 	out1 := filepath.Join(t.TempDir(), "argv0-v1")
@@ -247,6 +248,7 @@ func TestExecBackendWorkerRunsTheBeforeExecHookFirst(t *testing.T) {
 // Ruling R19 item 3: a before-exec hook that fails means no child, for a
 // wake from the live link and for a recycle onto a captured build.
 func TestExecBackendWorkerDoesNotExecWhenTheHookFails(t *testing.T) {
+	t.Parallel()
 	b := testExecBackend(t)
 	host := "bot.x.internal"
 	out := filepath.Join(t.TempDir(), "argv0")

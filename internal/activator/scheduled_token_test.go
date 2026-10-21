@@ -30,6 +30,7 @@ func TestScheduledTokenFenceRefusesPreparation(t *testing.T) {
 }
 
 func TestScheduledTokenPreparationOrdersFence(t *testing.T) {
+	t.Parallel()
 	const host = "token.example.com"
 	a := &Service{stopHistory: map[string]*stopObservation{host: {
 		mainStop: true, mainExited: true, sidecarStop: true, sidecarExited: true, replicaClosed: true,
