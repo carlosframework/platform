@@ -48,6 +48,9 @@ type runsWorker struct {
 	boot    string
 	now     func() time.Time
 	exec    func(ctx context.Context, rec provision.Record, req runs.Request, rt registry.Route, h *runHandle)
+	// events is where a run's start and end reach `carlos logs`
+	// (runevents.go); nil on a box with no log store.
+	events activator.EventSink
 	// start runs a picked run's exec: on its own goroutine in the agent,
 	// inline in tests that count launches.
 	start func(func())
@@ -311,12 +314,36 @@ func (w *runsWorker) closeInterrupted(ctx context.Context, rec provision.Record)
 		return
 	}
 	res := runs.Result{Interrupted: runs.InterruptedAgentRestart, Box: w.box, Ended: w.now().UTC(), LastSeq: last}
-	if err := runs.WriteResult(ctx, w.store, rec.Account, rec.App, id, res); err != nil {
-		log.Printf("agent: runs: %s %s: result: %v", rec.Host, id, err)
+	// A run's log lines are at most once and best effort (amadan #325), like
+	// the rest of the platform stream; result.json and the audit log are its
+	// record. So the ending is logged only by a pass that wrote the run's
+	// result itself (read before, read back after) AND whose own done CAS
+	// landed. Every pass that still holds a picked snapshot comes back here:
+	// the create-only write answers a second time as if it had landed, a
+	// result already there is the boot's that ran the command (which logged
+	// its own ending), and a stale pass after the run was acknowledged
+	// recreates a result but its CAS fails. A lost answer anywhere loses the
+	// line rather than risk a second one.
+	prior, err := runs.ReadResult(ctx, w.store, rec.Account, rec.App, id)
+	if err != nil {
+		log.Printf("agent: runs: %s %s: read the result: %v", rec.Host, id, err)
 		return
 	}
-	if _, err := provision.SetRecordRun(ctx, w.store, rec.Account, rec.App, rec.Host, provision.RunFinish(id)); err != nil &&
-		!errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
+	ours := false
+	if prior == nil {
+		werr := runs.WriteResult(ctx, w.store, rec.Account, rec.App, id, res)
+		got, err := runs.ReadResult(ctx, w.store, rec.Account, rec.App, id)
+		if err != nil || got == nil {
+			log.Printf("agent: runs: %s %s: result: %v", rec.Host, id, errors.Join(werr, err))
+			return
+		}
+		ours = got.Box == res.Box && got.Ended.Equal(res.Ended) && got.Interrupted == res.Interrupted
+	}
+	if _, err := provision.SetRecordRun(ctx, w.store, rec.Account, rec.App, rec.Host, provision.RunFinish(id)); err == nil {
+		if ours {
+			w.runEvent(rec, runEndedLine(id, res, true))
+		}
+	} else if !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("agent: runs: %s %s: done: %v", rec.Host, id, err)
 	}
 	if err := runs.RemoveRunDir(provision.InstanceDir(w.dataDir, rec.Host), id); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -326,8 +353,10 @@ func (w *runsWorker) closeInterrupted(ctx context.Context, rec provision.Record)
 }
 
 // armRunsPass arms the runs worker on a box with an activator. Thin, like
-// armMovesPass: the behaviour is the worker's, tested there.
-func armRunsPass(svc *activator.Service, reg *registry.Registry, dataDir string) {
+// armMovesPass: the behaviour is the worker's, tested there. events must be
+// a genuinely nil interface when there is no log store, never a nil
+// *applog.Sink (the trap agent.go documents).
+func armRunsPass(svc *activator.Service, reg *registry.Registry, dataDir string, events activator.EventSink) {
 	if svc == nil || reg == nil {
 		return
 	}
@@ -337,6 +366,7 @@ func armRunsPass(svc *activator.Service, reg *registry.Registry, dataDir string)
 		return
 	}
 	w := newRunsWorker(store, reg.Get, svc, dataDir, BoxLabel(), newBootID())
+	w.events = events
 	armedRuns.Store(w)
 	log.Printf("agent: runs armed (box %s, boot %s)", w.box, w.boot)
 }

@@ -208,6 +208,7 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 		return
 	}
 	log.Printf("agent: runs: %s: run %s started (%s)", rec.Host, req.ID, handle.Invocation())
+	w.runEvent(rec, runStartedLine(req))
 	res := runs.Result{Started: w.now().UTC()}
 	status, doneAt := w.follow(ctx, rec, req, handle, h, &res)
 	bound := time.AfterFunc(runOutputGrace, endOutput)
@@ -440,11 +441,20 @@ func (w *runsWorker) finish(ctx context.Context, rec provision.Record, req runs.
 	})
 	if err != nil {
 		log.Printf("agent: runs: %s %s: result: %v", rec.Host, req.ID, err)
-	} else if err := untilLanded(fctx, func(ctx context.Context) error {
-		_, err := provision.SetRecordRun(ctx, w.store, rec.Account, rec.App, rec.Host, runFinishOurs(req.ID, w.box, w.boot))
-		return err
-	}); err != nil && !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("agent: runs: %s %s: done: %v", rec.Host, req.ID, err)
+	} else {
+		// The ending is logged only once the result has landed (amadan
+		// #325: run lines are at most once). A result that never landed
+		// leaves the run picked, and a later agent's closeInterrupted
+		// writes and logs its own ending; logging this one too would put
+		// two contradictory endings in the log. A run with no handle never
+		// had its unit started.
+		w.runEvent(rec, runEndedLine(req.ID, res, handle != nil))
+		if err := untilLanded(fctx, func(ctx context.Context) error {
+			_, err := provision.SetRecordRun(ctx, w.store, rec.Account, rec.App, rec.Host, runFinishOurs(req.ID, w.box, w.boot))
+			return err
+		}); err != nil && !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("agent: runs: %s %s: done: %v", rec.Host, req.ID, err)
+		}
 	}
 	w.cleanUp(rec, req, handle)
 }

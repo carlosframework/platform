@@ -1034,6 +1034,20 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "a21dba12b0f3cd0811c624ec352d6ff5c46936ef0da1d4ce9d31cdd13cc0f262"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	// Census overlay run-lifecycle-logs-325 (amadan #325: the box's carlos
+	// run worker emits run started and run ended as member log events
+	// through the agent's EventSink), loaded last, after scan-demand-revival. Proposed; ruling asked of
+	// the census owner on #280. No root read, file read or record write is
+	// added: runAgent and runsWorker.execute are re-pinned at their class and
+	// task, and the internal/host envelope is re-pinned. The seal moves
+	// because execute's legacy declaration was re-pinned.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-run-lifecycle-logs-325.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "cf0a526b5f7c913160b1e6a76fa34c34dacd60cbacfd8019e736c2ab852399e3"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

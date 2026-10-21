@@ -559,6 +559,8 @@ A hibernating instance is woken first. A live one keeps serving, and the command
 
 carlos run exits with the command's own status, 128 plus the signal number when a signal ended it, 124 when it timed out, 125 when it was interrupted or the instance let go of it without a result, 130 when you cancelled it, 3 when the box refused it or did not pick it up within 60 seconds, and 2 when the console refused it.
 
+carlos logs shows when each run started, who asked for it and how it ended. The command's output is not kept there.
+
 Arguments are kept in the account's audit log, with who ran them. Never put a secret in an argument. Pass it in a --file, or keep it in the instance's environment.
 
 ### carlos schedule

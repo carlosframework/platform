@@ -605,7 +605,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				// latch: no run is picked up before the startup sweep has
 				// stopped a previous agent's leftover units, the cmd units
 				// among them.
-				armRunsPass(svc, reg, dd)
+				armRunsPass(svc, reg, dd, rolloutSink)
 			},
 			Ready: func() {
 				close(started)
