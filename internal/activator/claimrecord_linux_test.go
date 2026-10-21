@@ -130,6 +130,7 @@ func (c *claimedRecord) start(t *testing.T, e *actEntry, maxStarts int) error {
 // claim actor's bucket, before each exec. A start that failed for any other
 // reason is retried, and the retry is a new exec: it records again.
 func TestAClaimedStartRecordsBeforeEachExec(t *testing.T) {
+	t.Parallel()
 	c := newClaimedRecord(t, nil)
 	launches := 0
 	granted := launchedChild(t)
@@ -279,6 +280,7 @@ func TestAClaimedProbeRecords(t *testing.T) {
 // claim's Holder.Location (internal/host buildStates.locate, ruling
 // R-CLAIMPREFIX-2), which is the claimed lease's.
 func TestAClaimedSidecarRestartRecordsTheBuildItsPrimaryRan(t *testing.T) {
+	t.Parallel()
 	claimedSidecarRestart(t, false)
 }
 
@@ -288,6 +290,7 @@ func TestAClaimedSidecarRestartRecordsTheBuildItsPrimaryRan(t *testing.T) {
 // pin's demand. Prepare's start was checked against the pin (s.Version is
 // Pin.Build), and s.Staged is what actually ran.
 func TestAPinnedClaimedSidecarRestartRunsTheClaimedFile(t *testing.T) {
+	t.Parallel()
 	claimedSidecarRestart(t, true)
 }
 

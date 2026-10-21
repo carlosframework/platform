@@ -102,6 +102,7 @@ func TestPlan12LegacyAndMovesHaveIndependentLabels(t *testing.T) {
 }
 
 func TestPlan12HolderResidueInOtherRegion(t *testing.T) {
+	t.Parallel()
 	f := newRecoveryFixture(t)
 	o := f.read()
 	c := o.Claim

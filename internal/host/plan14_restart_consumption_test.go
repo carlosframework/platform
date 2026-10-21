@@ -166,6 +166,7 @@ func TestPlan14RootRestartProductionHeldRollover(t *testing.T) {
 }
 
 func TestPlan14RootRestartProductionBindingChange(t *testing.T) {
+	t.Parallel()
 	f := newRestartConsumptionFixture(t)
 	if err := f.run(t); err != nil {
 		t.Fatal(err)
@@ -433,6 +434,7 @@ func TestPlan14RootRestartProductionCanonicalSelection(t *testing.T) {
 }
 
 func TestPlan14RootRestartProductionReplacedInstallation(t *testing.T) {
+	t.Parallel()
 	f := newRestartConsumptionFixture(t)
 	if err := f.run(t); err != nil {
 		t.Fatal(err)

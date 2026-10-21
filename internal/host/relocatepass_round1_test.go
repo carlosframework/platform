@@ -66,6 +66,7 @@ func passRegistry(t *testing.T, hosts ...string) *registry.Registry {
 // many rows. A pass that finds pending completions asks which box this is
 // once, however many it finds.
 func TestCompletionPassAsksNothingMoreWithNothingPending(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := &countingClaims{Store: release.NewDirStore(t.TempDir())}
 	for _, host := range []string{"a.example", "b.example", "c.example"} {

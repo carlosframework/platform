@@ -348,6 +348,7 @@ func noPlainVerbs(t *testing.T, ctl *fakeControl) {
 // that is the original run unit (generation 0); with them on, generation n.
 // Never a plain Start or StartGen.
 func TestNestedStartExeNamesTheRecordedFile(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		gens bool
@@ -471,6 +472,7 @@ func declinedPinFixture(t *testing.T, ctl *fakeControl, unit *fakeUnit) (*ExecBa
 // the gate answered still runs v1. Never a plain Start or StartGen, which
 // would bind whatever the link names when root lays the unit out.
 func TestADeclinedNestedLiveLinkStartRunsThePinnedFile(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		gens bool
@@ -532,6 +534,7 @@ func TestADeclinedNestedLiveLinkStartRunsThePinnedFile(t *testing.T) {
 // The same for the legacy sidecar's nested live-link start: root is asked
 // to bind the pinned v1 (StartSidecarExe), never a plain sidecar start.
 func TestADeclinedNestedSidecarStartRunsThePinnedFile(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt, x, v2 := declinedPinFixture(t, ctl, unit)

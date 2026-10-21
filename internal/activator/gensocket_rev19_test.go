@@ -94,6 +94,7 @@ func sameLaunch(t *testing.T, offArgv, genArgv []string, offEnv, genEnv map[stri
 // Rule 2, flat: a generation's exec has the flag-off argv and agent-owned
 // environment apart from the socket's directory and the control path.
 func TestFlatGenerationLaunchMatchesTheFlagOffLaunch(t *testing.T) {
+	t.Parallel()
 	requireUnixSockets(t)
 	b := testExecBackend(t)
 	b.RunDirOverride = shortRunDir(t)
@@ -143,6 +144,7 @@ func TestFlatGenerationLaunchMatchesTheFlagOffLaunch(t *testing.T) {
 // agent-owned environment apart from the socket's directory and the control
 // path, and prepare made the generation's own directory before the start.
 func TestNestedGenerationLaunchMatchesTheFlagOffLaunch(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)

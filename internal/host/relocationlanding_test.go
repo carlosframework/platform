@@ -155,6 +155,7 @@ func TestRelocatePassConvertsAFencedCommittedLanding(t *testing.T) {
 // None of them writes the claim, though the move committed and its target
 // is fenced.
 func TestRelocatePassConversionRefusesAnUnauthorizedWorker(t *testing.T) {
+	t.Parallel()
 	type tc struct {
 		name               string
 		change             func(*hostactors.Roster)

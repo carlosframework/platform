@@ -99,6 +99,7 @@ func TestPlan14GenerationBackendControlBoundary(t *testing.T) {
 }
 
 func TestPlan14GenerationBackendAuxiliaryBoundary(t *testing.T) {
+	t.Parallel()
 	for _, claimed := range []bool{false, true} {
 		for _, role := range []string{"seed", "sidecar"} {
 			for _, pinned := range []bool{false, true} {

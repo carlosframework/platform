@@ -80,6 +80,7 @@ func plan9aAbsent(t *testing.T, paths ...string) {
 // completion. Root's marker and transaction go, so the box is not wedged,
 // and the console's reservation stays held for a retry or an operator.
 func TestPlan9AUnchangedTransactionRecordsNoCompletion(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"prepared", "staging-failed", "late-participation", "abandoned-install"} {
 		t.Run(state, func(t *testing.T) {
 			f, id := plan9aTargetFixture(t)

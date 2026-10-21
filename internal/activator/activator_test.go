@@ -6110,16 +6110,11 @@ func TestMain(m *testing.M) {
 // write package state (a shrunk timeout, a hook, the generations switch,
 // the log's output), set the environment or the working directory, depend
 // on time it measures itself (time.Since), or use the /proc child waits in
-// childwait_test.go, which count every child of this binary. Nor may it
-// bind a socket through edge.SecureUnixListen (a control, log or cmd-stream
-// listener: every ExecBackend spawn and nested start binds one), which sets
-// the process's umask to 0177 around the bind, so a directory a parallel
-// test made in that window comes out 0600 and unusable. A test that does
-// any of these stays sequential. The tests marked parallel were checked
-// for all of it, through every test helper they call, and run once each
-// to see that none reaches SecureUnixListen; a test that later starts
-// shrinking a package var or spawning through the backend must drop its
-// t.Parallel().
+// childwait_test.go, which count every child of this binary. A test that
+// does any of these stays sequential. The tests marked parallel were
+// checked for all of it, through every test helper they call; a test that
+// later starts shrinking a package var or setting the environment must
+// drop its t.Parallel().
 
 // fakeAppMain is the app half: bind the --socket, tighten it to 0600 — the
 // exact titogo habit that stranded the sibling router in issue #103 — and
@@ -6236,6 +6231,7 @@ func TestExecBackendFailedWakeDoesNotNormalizeSocketMode(t *testing.T) {
 // socket. The squatter here holds its 200 until the child has verifiably
 // exited, making the race the guard closes deterministic.
 func TestExecBackendDoesNotNormalizeSquatterSocket(t *testing.T) {
+	t.Parallel()
 	requireUnixSockets(t)
 	b := testExecBackend(t)
 	host := "squatted.example.com"
@@ -6313,6 +6309,7 @@ func TestExecBackendDoesNotNormalizeSquatterSocket(t *testing.T) {
 // "child exited". It also pins the other half — that the listener is still
 // closed, on this path, once the child is gone.
 func TestChildProcStopKeepsTheControlSocketUpUntilTheChildExits(t *testing.T) {
+	t.Parallel()
 	requireUnixSockets(t)
 	dir := t.TempDir()
 	ready := filepath.Join(dir, "ready")     // the child's SIGTERM trap is installed

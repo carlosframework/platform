@@ -392,6 +392,7 @@ func TestPlan14Fix4IndexFailureCachedForPass(t *testing.T) {
 }
 
 func TestPlan14Fix4HibernateStartGuard(t *testing.T) {
+	t.Parallel()
 	e, rt, u, c, _ := plan14AdoptionFixture(t)
 	rt.Hibernate = true
 	if err := e.root.reg.Upsert(rt); err != nil {

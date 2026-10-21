@@ -159,6 +159,7 @@ func TestPlan14ExecutionRetainedSourceParticipation(t *testing.T) {
 }
 
 func TestPlan14ExecutionInstalledWithoutLaunchCleanup(t *testing.T) {
+	t.Parallel()
 	for _, positive := range []bool{false, true} {
 		t.Run(fmt.Sprint(positive), func(t *testing.T) {
 			f, root, iq := plan14InstallRegistration(t, hostclaim.KindLanding, "checking")
@@ -230,6 +231,7 @@ func TestPlan14ExecutionRecoveryStartsCanonicalFence(t *testing.T) {
 }
 
 func TestPlan14ExecutionFirstSessionTransition(t *testing.T) {
+	t.Parallel()
 	f, root, iq := plan14InstallRegistration(t, hostclaim.KindLanding, "checking")
 	q := executionExpectation(f.read().Claim)
 	before, err := root.executionAuthority(t.Context(), q, execlease.ControllerProcess{})
@@ -259,6 +261,7 @@ func TestPlan14ExecutionFirstSessionTransition(t *testing.T) {
 }
 
 func TestPlan14ExecutionEstablishedSessionTransitionNeedsCleanup(t *testing.T) {
+	t.Parallel()
 	for _, clean := range []bool{false, true} {
 		t.Run(fmt.Sprint(clean), func(t *testing.T) {
 			f, root, iq := plan14InstallRegistration(t, hostclaim.KindLanding, "checking")

@@ -215,6 +215,7 @@ func wakeFixture(t *testing.T, host string, idle time.Duration, h http.HandlerFu
 // this pins is that the runner's delivery leg drives that machinery correctly
 // from a sleeping start.
 func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
+	t.Parallel()
 	const host = "sleepy.bab.oncarlos.com"
 	// The idle window is short so the test can watch a real hibernation.
 	const idle = 400 * time.Millisecond
@@ -389,6 +390,7 @@ func TestDeliveryReusesTheConnectionForASocket(t *testing.T) {
 // Asserted by firing one: a once-row on a storeless box's registry is
 // delivered to its instance and finishes.
 func TestArmScheduleFiresOnceTimersWithNoDeployStore(t *testing.T) {
+	t.Parallel()
 	const host = "storeless.bab.oncarlos.com"
 	served := make(chan struct{}, 1)
 	reg, _, svc, dd := wakeFixture(t, host, 30*time.Second, func(w http.ResponseWriter, r *http.Request) {
@@ -447,6 +449,7 @@ func TestArmScheduleFiresOnceTimersWithNoDeployStore(t *testing.T) {
 // back for the same path, dropped when its delivery errors, and the whole map
 // reset rather than grown past maxProxyCache.
 func TestProxyCacheIsStableAndBounded(t *testing.T) {
+	t.Parallel()
 	d := &activatorDeliverer{}
 	first := d.proxyFor("/run/carlos/a.sock")
 	if again := d.proxyFor("/run/carlos/a.sock"); again != first {
@@ -550,6 +553,7 @@ func TestUnixProxyKeepsTheShapeCloseIdleNeeds(t *testing.T) {
 // leg alone. The sweep guard (which reads the timers table) would correctly
 // hold a host awake for a tick due this soon, and that is Task 3's test.
 func TestDeliveryDoesNotHoldTheInstanceAwake(t *testing.T) {
+	t.Parallel()
 	const host = "ticky.bab.oncarlos.com"
 	const idle = 300 * time.Millisecond
 	reg, inst, svc, _ := wakeFixture(t, host, idle, func(w http.ResponseWriter, r *http.Request) {

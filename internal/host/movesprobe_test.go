@@ -48,6 +48,7 @@ func wakeThenProxy(w http.ResponseWriter, r *http.Request, _ registry.Route, pro
 // S1 must prove the instance itself answered, in full, with a 2xx, within
 // its deadline (Task 14 review finding 4).
 func TestS1ProbeNeedsTheInstanceItself(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	answer := func(code int) registry.Route {
 		return instanceForTest(t, func(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +217,7 @@ func (b *countingWakeBackend) wakes() int {
 // committed). ServeScheduled does not read the gate, so the probe must:
 // whatever the move's state, S1 fails without a wake.
 func TestS1ProbeNeverWakesAGatedImport(t *testing.T) {
+	t.Parallel()
 	for _, gate := range []string{strings.Repeat("a", 64), registry.ImportGateClosed} {
 		probe, b := armedProbe(t, gate)
 		got := probe(context.Background(), p1Host, "/")

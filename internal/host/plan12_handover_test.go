@@ -153,6 +153,7 @@ func TestPlan12RecoveryPredecessorEvidence(t *testing.T) {
 	}
 }
 func TestPlan12RecoveryAdmissionAfterTargetSession(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{hostclaim.KindRestoring} {
 		t.Run(kind, func(t *testing.T) {
 			f, o, h := plan12Handover(t, kind, "stop")

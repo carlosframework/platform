@@ -313,6 +313,7 @@ func (h *revertHarness) closed(t *testing.T) {
 // and rev_phase steps evidence to probing (no baselines, so no verify), op.phase
 // following (J1).
 func TestRevertFromStoppingComputesEvidenceFirst(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopping(t)
 	h.arm(t)
@@ -583,6 +584,7 @@ func TestRetryResumesARevertsRevPhase(t *testing.T) {
 // record closes with LastMove rolled_back, the offline time counted from the
 // cut to the reopen, and the source's journal parked.
 func TestRevertOpensAndReleases(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopped(t)
 	h.arm(t)
@@ -1139,6 +1141,7 @@ func TestRestatusHoldIsConditional(t *testing.T) {
 // (§7.4 evidence), so giveUpExecution publishes the report without one,
 // records no baselines, and the revert goes on.
 func TestRevertFromStoppingWithUnarchivableFiles(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopping(t)
 	if err := os.Symlink("/etc/passwd", filepath.Join(h.cfg.DataDir, p1Host, "link")); err != nil {

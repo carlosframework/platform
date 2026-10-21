@@ -46,6 +46,7 @@ func mintAskerFixture(t *testing.T, activeFor time.Duration) (*mintAsker, *int, 
 // Review focus 5: the relay can drop a request and a mint write can fail, so
 // the agent asks every 2 minutes until it sees the proof, then stops.
 func TestMintAskerReasksUntilTheProofAppears(t *testing.T) {
+	t.Parallel()
 	a, asked, clock, store, sha := mintAskerFixture(t, 20*time.Minute)
 	ctx := context.Background()
 	t0 := *clock
@@ -115,6 +116,7 @@ func putDevProof(t *testing.T, store release.Store, sha string, at time.Time) {
 // finds no proof for it, and asks root again, rather than answering from the
 // old file's hash and the proof it found for that.
 func TestMintAskerRehashesAReusedVersionPath(t *testing.T) {
+	t.Parallel()
 	a, asked, clock, store, sha := mintAskerFixture(t, 20*time.Minute)
 	ctx := context.Background()
 	t0 := *clock
@@ -144,6 +146,7 @@ func TestMintAskerRehashesAReusedVersionPath(t *testing.T) {
 // The same bytes rewritten in place with a new mtime are hashed again too:
 // size and mtime are part of the file's identity, not only its inode.
 func TestMintAskerRehashesAFileRewrittenInPlace(t *testing.T) {
+	t.Parallel()
 	a, asked, clock, store, sha := mintAskerFixture(t, 20*time.Minute)
 	ctx := context.Background()
 	t0 := *clock
@@ -168,6 +171,7 @@ func TestMintAskerRehashesAFileRewrittenInPlace(t *testing.T) {
 // The proven cache is per proof object: a proof seen for one prover does not
 // answer for another after the policy changes prover.
 func TestMintAskerProvenCacheIsPerProver(t *testing.T) {
+	t.Parallel()
 	a, asked, clock, store, sha := mintAskerFixture(t, 20*time.Minute)
 	ctx := context.Background()
 	t0 := *clock
@@ -187,6 +191,7 @@ func TestMintAskerProvenCacheIsPerProver(t *testing.T) {
 }
 
 func TestMintAskerWaitsOutTheBake(t *testing.T) {
+	t.Parallel()
 	a, asked, _, store, sha := mintAskerFixture(t, 5*time.Minute)
 	a.tick(context.Background())
 	if *asked != 0 {
@@ -201,6 +206,7 @@ func TestMintAskerWaitsOutTheBake(t *testing.T) {
 // nothing until it parses, so the asker has nothing to ask for and stays
 // quiet rather than reading the broken file as "no prove block" and guessing.
 func TestMintAskerAsksNothingOnABrokenPolicy(t *testing.T) {
+	t.Parallel()
 	a, asked, _, store, sha := mintAskerFixture(t, 20*time.Minute)
 	if err := os.WriteFile(a.policyPath, []byte(`{"schema":1,"prove":`), 0o644); err != nil {
 		t.Fatal(err)
@@ -218,6 +224,7 @@ func TestMintAskerAsksNothingOnABrokenPolicy(t *testing.T) {
 // the fast set while it waits (at the gate's 30 s cadence), and leaves once
 // it adopts.
 func TestFastMembersKeepsAWaitingRoute(t *testing.T) {
+	t.Parallel()
 	f := newFastFixture(t)
 	ctx := context.Background()
 	host := "edge.example.com"
@@ -289,6 +296,7 @@ func TestFastMembersKeepsAWaitingRoute(t *testing.T) {
 // whose head is unproven waits like a staged one, and rejoins the sweep each
 // time its 30 s miss runs out. Its unstaged backoff must not stretch that.
 func TestFastMembersKeepsAnUnstagedWaitingRouteAtTheMissCadence(t *testing.T) {
+	t.Parallel()
 	f := newFastFixture(t)
 	ctx := context.Background()
 	host := "new.example.com"
@@ -334,6 +342,7 @@ func TestFastMembersKeepsAnUnstagedWaitingRouteAtTheMissCadence(t *testing.T) {
 // adoptHost returns before the gate) must not keep its host in the sweep
 // every tick. It backs off like an unstaged route.
 func TestFastMembersBacksOffAWaitTheSweepLeftStanding(t *testing.T) {
+	t.Parallel()
 	f := newFastFixture(t)
 	ctx := context.Background()
 	host := "edge.example.com"

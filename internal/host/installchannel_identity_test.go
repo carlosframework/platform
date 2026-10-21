@@ -217,6 +217,7 @@ func TestInstallChannelPolicyIdentityInstallsAFreshBoxOnAnUntaggedPointer(t *tes
 // Every refusal of --identity leaves the box as it was, fetches nothing and
 // keeps no identity.
 func TestInstallChannelPolicyIdentityRefusals(t *testing.T) {
+	t.Parallel()
 	_, otherKey, _ := ed25519.GenerateKey(nil)
 	const notSigned = "the --identity file is not a release identity signed for this deployment, so nothing was installed"
 	const notPublished = "the --identity file is not the identity published for v1.4.0, so nothing was installed"

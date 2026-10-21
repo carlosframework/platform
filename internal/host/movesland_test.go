@@ -1681,6 +1681,7 @@ func TestLocalWritesNoFilesManifestBeforeItsStep(t *testing.T) {
 // Ruling G17: with the park engine's hooks unwired, as armPhase1 leaves
 // them, the landing is not armed: the pass logs and writes nothing.
 func TestLandingWaitsUnarmedInProduction(t *testing.T) {
+	t.Parallel()
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.lw = &movesWorker{mirrors: map[string]lease.MirrorStore{}}

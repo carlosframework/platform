@@ -415,6 +415,7 @@ func TestCutGuardRefusalEndsTheStepOnAConflict(t *testing.T) {
 // staging lease the requested round takes before the holder check is
 // main's order (ruling T5-lease) and is not this refusal's.
 func TestCutHolderRefusalEndsTheStepOnAConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, phase := range []string{provision.CutRequested, provision.CutAdmitted} {
 		t.Run(phase, func(t *testing.T) {

@@ -151,6 +151,7 @@ func (w *finishWorld) done(discharges int) {
 // claim's record on every pass, whatever the row says, and every step
 // resumes after a failure or a crash at any point, through the pass.
 func TestRelocatePassFinishesACompletionFromItsRecord(t *testing.T) {
+	t.Parallel()
 	t.Run("in one pass", func(t *testing.T) {
 		w := newFinishWorld(t)
 		w.pass()

@@ -45,6 +45,7 @@ func TestPlan14Fix2OldInventoryRequestLeavesNoIntent(t *testing.T) {
 	}
 }
 func TestPlan14Fix2CommittedInventoryAfterETagChange(t *testing.T) {
+	t.Parallel()
 	f, root, q := plan14InstallRegistration(t, hostclaim.KindLanding, provision.LandChecking)
 	state := &plan14RegistrationCrash{rollbackDisk: &rollbackDisk{dir: t.TempDir()}}
 	root.Stop.Coordinator.Guard.Root = hostguard.NewRootAuthority(state)

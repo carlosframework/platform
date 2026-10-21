@@ -386,6 +386,7 @@ func TestMeasureDiskIn(t *testing.T) {
 // The regional S3 measurement writes the probe key outside moves/ with
 // this box's own client and deletes it (F11).
 func TestMeasureS3UsesTheProbeKeyAndCleansUp(t *testing.T) {
+	t.Parallel()
 	f := newFakeMoveMirror()
 	m := measureS3(func(context.Context) (lease.MirrorStore, error) { return f, nil }, "data-uk", (&stepClock{now: time.Now()}).Now)
 	r, err := m(context.Background(), moves.ProbeKey(p1Host, p1ID))
@@ -503,6 +504,7 @@ func TestProbeStoreSpeaksS3(t *testing.T) {
 // (Task 14 review finding 1). The source's local database file counts when
 // it is larger; a newest file that is not LTX fails T6 and T11 closed.
 func TestT11PricesTheLogicalDatabaseSize(t *testing.T) {
+	t.Parallel()
 	h := newPhase1Harness(t)
 	h.start(t, "manual")
 	newest := ltxForTest(t, 4096, 1<<18, 3, 3) // a 1 GiB database, one page in this file

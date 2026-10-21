@@ -35,6 +35,7 @@ import (
 // done; a claim that does not serve on this box is left alone and is
 // ErrChanged.
 func TestRelocationReleaseHoldWaitsForDischarge(t *testing.T) {
+	t.Parallel()
 	const host, box = "shop.example", "dst"
 	ctx := t.Context()
 	created := time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC)

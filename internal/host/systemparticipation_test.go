@@ -43,6 +43,7 @@ func assertNotUpdated(t *testing.T, f *applyFixture, why string) {
 
 // Spec §5.10: any controller record, in any state, refuses the update.
 func TestApplyRefusesWhileThisBoxTakesPartInAClaimOperation(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"pending", "active", "lost"} {
 		t.Run(state, func(t *testing.T) {
 			f, _ := applyHappy(t)
@@ -58,6 +59,7 @@ func TestApplyRefusesWhileThisBoxTakesPartInAClaimOperation(t *testing.T) {
 
 // Review Focus 4: what root cannot read is a refusal, never a pass.
 func TestApplyRefusesWhenItCannotTellWhetherThisBoxTakesPart(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(t *testing.T, f *applyFixture){
 		"a temporary file": func(t *testing.T, f *applyFixture) {
 			os.WriteFile(filepath.Join(hostexec(t, f), ".shop.bab.test.json.tmp"), nil, 0o600)

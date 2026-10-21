@@ -169,6 +169,7 @@ func TestReplaceWorkerReportsWhetherTheAttemptsBuildExecuted(t *testing.T) {
 // kill the same way, so an abandoned forced attempt regained an allowance
 // it may have spent.
 func TestASwapWhoseNestedStartIsUncertainReportsExecution(t *testing.T) {
+	t.Parallel()
 	unitFailed := errors.New("the unit failed to start")
 	for _, tc := range []struct {
 		name     string
@@ -219,6 +220,7 @@ func TestASwapWhoseNestedStartIsUncertainReportsExecution(t *testing.T) {
 // abandonment, with nothing executed. Before the fix the kill-proven cases
 // were abandoned with Executed true.
 func TestAHoldWhoseNestedStartIsUncertainIsDown(t *testing.T) {
+	t.Parallel()
 	unitFailed := errors.New("the unit failed to start")
 	exitedUnobserved := func(instancectl.StagedExe) (string, error) { return "", nil }
 	rootFailed := func(instancectl.StagedExe) (string, error) { return "", unitFailed }

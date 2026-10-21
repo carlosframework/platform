@@ -151,6 +151,7 @@ func TestStartCmdRefusesAnUnsafeRunID(t *testing.T) {
 }
 
 func TestStopAndSettleDrainsBothStreams(t *testing.T) {
+	t.Parallel()
 	b, rt, ctl, unit, u, out, errs := startTestCmd(t)
 	unit.set("active", "inv1", true, true)
 	write := func(path, s string) {

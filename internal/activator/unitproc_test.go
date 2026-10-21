@@ -145,6 +145,7 @@ func nestedBackend(t *testing.T, ctl *fakeControl, unit *fakeUnit) (*ExecBackend
 }
 
 func TestStartUnitWritesTheLaunchFileAndReturnsAUnitProc(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)
@@ -210,6 +211,7 @@ func TestStartUnitWritesTheLaunchFileAndReturnsAUnitProc(t *testing.T) {
 }
 
 func TestUnitProcDoesNotExitOnTerminalStateWhileTheCgroupIsPopulated(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)
@@ -240,6 +242,7 @@ func TestUnitProcDoesNotExitOnTerminalStateWhileTheCgroupIsPopulated(t *testing.
 }
 
 func TestUnitProcStopsAForeignInvocation(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)
@@ -346,6 +349,7 @@ func (e *eventCapture) last() (capturedEvent, bool) {
 // member-safe event, and the record must be consumed (removed) exactly
 // once.
 func TestUnitProcExitLineBoundsAForgedExitRecord(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)
@@ -471,6 +475,7 @@ func TestStopKeepsListenersOpenUntilTerminationIsProven(t *testing.T) {
 // Stop a second time once it returns ErrStillRunning. The listeners must
 // still close once termination is proven, with nobody asking again.
 func TestStopClosesListenersAfterDoneWithNoSecondStopCall(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)

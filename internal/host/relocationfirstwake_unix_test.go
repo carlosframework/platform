@@ -37,6 +37,7 @@ import (
 // dials root at the fixed controlsock.Path, chowns its state directory to
 // the carlos uid and needs a cgroup manager. Checklist item 12 is that run.
 func TestCompletionPassThenFirstServingWakeWithRegionHAOff(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := newRecoveryFixture(t)
 	const box, op = "box-1", "rel-1"

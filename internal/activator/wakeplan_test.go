@@ -1372,6 +1372,7 @@ func TestAFirstWakeWithTimeForAVerdictStillExecsB(t *testing.T) {
 // exactly one terminal event. Before the fix both hold cases sent
 // GenCancelled and the proven overlap crash served nothing.
 func TestAPlannedWakeWhoseNestedStartIsUncertain(t *testing.T) {
+	t.Parallel()
 	unitFailed := errors.New("the unit failed to start")
 	// B (v2) is answered as the case says; the good build (v1) starts.
 	bAnswers := func(inv string, err error) func(instancectl.StagedExe) (string, error) {

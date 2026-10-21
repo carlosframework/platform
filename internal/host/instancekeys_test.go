@@ -250,6 +250,7 @@ func TestBackfillInSlotSkipsAFencedHostAndReadsTheRowAgain(t *testing.T) {
 // while a row is being written (the layout pass or a move about to move
 // the host's files) is installed only once the write has returned.
 func TestBackfillInSlotHoldsOffAFenceUntilTheWriteReturns(t *testing.T) {
+	t.Parallel()
 	rt := registry.Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Socket: "/run/carlos/shop.example.com.sock"}
 	svc := &activator.Service{}
 	writing, release := make(chan struct{}), make(chan struct{})

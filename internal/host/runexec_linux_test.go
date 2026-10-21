@@ -238,6 +238,7 @@ func (c ctxStore) Put(ctx context.Context, key string, body []byte, ifMatch stri
 }
 
 func TestRunCancelledAfterLaunch(t *testing.T) {
+	t.Parallel()
 	s := ctxStore{release.NewDirStore(t.TempDir())}
 	rec, req := pickedRun(t, s, 60)
 	done := instancectl.CmdStatus{State: instancectl.CmdDone, InvocationID: "inv1", Result: "exit-code", Status: "143", Code: "1"}
@@ -754,6 +755,7 @@ func (l *rechecksAfterSwitch) RunCmd(ctx context.Context, rt registry.Route, spe
 // the run's own end, cancelled (130) or timed out (124), never "start
 // failed" (re-review 7).
 func TestRunEndedDuringThePostSwitchRecheckGetsItsOwnResult(t *testing.T) {
+	t.Parallel()
 	t.Run("cancelled", func(t *testing.T) {
 		s := &blockOneRead{Store: release.NewDirStore(t.TempDir()), reading: make(chan struct{})}
 		rec, req := pickedRun(t, s, 60)

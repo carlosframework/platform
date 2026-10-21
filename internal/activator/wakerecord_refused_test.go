@@ -67,6 +67,7 @@ func refusedWake(t *testing.T, eb *ExecBackend, rt registry.Route) (error, []str
 }
 
 func TestARefusedLaunchLeavesNoBuildStateRecord(t *testing.T) {
+	t.Parallel()
 	const host = "shop.example.com"
 	route := func(eb *ExecBackend) registry.Route {
 		return registry.Route{Host: host, Kind: "instance", Hibernate: true, App: "app",

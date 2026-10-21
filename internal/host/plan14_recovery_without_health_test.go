@@ -51,6 +51,7 @@ func TestPlan14SignedRestartWithoutHealthHistory(t *testing.T) {
 }
 
 func TestPlan14CapturedRollbackWithoutHealthHistory(t *testing.T) {
+	t.Parallel()
 	e, rt, u, c, _ := plan14AdoptionFixture(t)
 	before, err := c.host(t.Context(), rt.Host)
 	if err != nil {

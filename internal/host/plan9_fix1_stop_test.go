@@ -44,6 +44,7 @@ func plan9Fix1StopAtCommitted(t *testing.T) (*recoveryFixture, *recoveryControll
 // that exact session at committed, the signed receipt verifies, and the
 // pending lease is released so the host's next admission is not refused.
 func TestPlan9Fix1TeardownStopsAProbeThatReachedCommitted(t *testing.T) {
+	t.Parallel()
 	for name, teardown := range map[string]func(context.Context, *recoveryController, hostclaim.Observed, hostclaim.Observed) error{
 		"stop": func(ctx context.Context, c *recoveryController, checkpoint, _ hostclaim.Observed) error {
 			return c.wake.Stop(ctx, checkpoint)

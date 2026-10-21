@@ -174,6 +174,7 @@ func TestUnitGen(t *testing.T) {
 // Flag off: a nested wake starts the original template, with the original
 // launch file, log socket and unit name.
 func TestStartUnitWithContainmentOffKeepsTheOriginalTemplate(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)

@@ -83,6 +83,7 @@ func TestPlan12InventoryReplayChecksAllTimers(t *testing.T) {
 }
 
 func TestPlan12InitialSourceRecoveryRequiresRootStop(t *testing.T) {
+	t.Parallel()
 	for _, session := range []uint64{0, 2} {
 		t.Run(fmt.Sprint(session), func(t *testing.T) {
 			f, o, _ := plan12Handover(t, hostclaim.KindRestoring, "stop")

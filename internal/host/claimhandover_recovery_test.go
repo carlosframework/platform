@@ -106,6 +106,7 @@ func postRecoveryHandover(t *testing.T, socket string, request coldHandoverReque
 // The kernel and lease are fixtures. Recovery, persisted receipts, the Unix
 // root endpoint, cold handover, writer admission and next restore are real.
 func TestClaimColdHandoverAfterControllerRecoveryReachesNextWake(t *testing.T) {
+	t.Parallel()
 	for _, boot := range []string{"boot-1", "boot-2"} {
 		t.Run(boot, func(t *testing.T) {
 			ctx := t.Context()

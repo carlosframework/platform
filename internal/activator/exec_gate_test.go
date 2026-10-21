@@ -688,6 +688,7 @@ func flatLiveFixture(t *testing.T) (b *ExecBackend, rt registry.Route, v1, v2, o
 // exec cannot start a build the gate never saw. A refusal starts nothing.
 // With the gate nil the spawn execs the live link exactly as before.
 func TestALiveExecGateGatesTheFlatLiveLinkSpawn(t *testing.T) {
+	t.Parallel()
 	t.Run("gated build is the exec'd build", func(t *testing.T) {
 		b, rt, v1, v2, out := flatLiveFixture(t)
 		g := &liveGate{refuse: map[string]bool{"v2": true}}

@@ -242,6 +242,7 @@ func TestInstallChannelPolicyArmsAnUpdatedBoxAtTheChannelHead(t *testing.T) {
 // Each refusal of --policy on the updated box, and on a fresh one, leaves
 // the box as it was and fetches nothing.
 func TestInstallChannelPolicyRefusals(t *testing.T) {
+	t.Parallel()
 	_, otherKey, _ := ed25519.GenerateKey(nil)
 	for _, c := range []struct {
 		name  string

@@ -17,6 +17,7 @@ import (
 )
 
 func TestPlan14CreateParticipationBeforeInstallation(t *testing.T) {
+	t.Parallel()
 	f, root, _ := plan14InstallRegistration(t, hostclaim.KindServing, "")
 	before := f.read()
 	h := before.Claim.Holder

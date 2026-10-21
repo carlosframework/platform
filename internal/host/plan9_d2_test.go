@@ -320,6 +320,7 @@ func TestPlan9D2CrossBoxHandoverAuthorizesFromTheSealedCut(t *testing.T) {
 }
 
 func TestPlan9D2CrossBoxHandoverRefusesWithoutExactEvidence(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		claim  func(*hostclaim.Claim)
 		prior  func(*hostclaim.Claim)

@@ -13,6 +13,7 @@ import (
 )
 
 func TestPlan14OrdinaryDeleteParticipation(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"live", "stopped", "parking", "retired", "serving stopped", "pending", "record present", "delete absent", "etag", "key", "enrollment", "foreign home", "session", "stamp", "op", "box", "inventory"} {
 		t.Run(mode, func(t *testing.T) {
 			f, root, iq := plan14InstallRegistration(t, hostclaim.KindServing, "")

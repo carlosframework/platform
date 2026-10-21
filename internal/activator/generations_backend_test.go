@@ -160,6 +160,7 @@ func TestStartGenFlatBindsItsOwnGenerationSocket(t *testing.T) {
 // control env follows it, and prepare removes only that generation's stale
 // file.
 func TestStartGenNestedUsesItsOwnDirectory(t *testing.T) {
+	t.Parallel()
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
 	b, rt := nestedBackend(t, ctl, unit)

@@ -111,6 +111,7 @@ func (e *proofRootEnv) signed(t *testing.T, provenAt time.Time) *release.Proof {
 }
 
 func TestProofRootMintsWhenEveryConditionHolds(t *testing.T) {
+	t.Parallel()
 	e := newProofRootEnv(t, provePolicy)
 	e.root.run(context.Background())
 	p := e.proof(t)
@@ -153,6 +154,7 @@ func TestProofRootMintsPastAMovesHeldRefusal(t *testing.T) {
 }
 
 func TestProofRootNeverOverwritesAProof(t *testing.T) {
+	t.Parallel()
 	e := newProofRootEnv(t, provePolicy)
 	first := e.signed(t, e.now.Add(-time.Minute))
 	if err := release.PutProof(context.Background(), e.store, "bab", first); err != nil {
@@ -300,6 +302,7 @@ func TestProofRootHourlyLineWhenRequirementIsOff(t *testing.T) {
 // hourly passes still leaves its trail. Deleting the whole file (the other
 // break glass) is "off" too.
 func TestProofRootRequireEntryLeavesTheMarker(t *testing.T) {
+	t.Parallel()
 	e := newProofRootEnv(t, nil)
 	if err := os.WriteFile(e.root.policyPath, []byte(fmt.Sprintf(
 		`{"schema":1,"require":[{"app":"console","prover":"dev","key":%q}]}`, e.pubB64)), 0o644); err != nil {

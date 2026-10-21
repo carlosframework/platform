@@ -32,6 +32,7 @@ import (
 )
 
 func TestPlan12RecoveryRestoreSourceDatabase(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{hostclaim.KindRestoring, hostclaim.KindReverting, "clean-return", "never-restoring", "never-reverting", "never-clean-return", "missing-inventory", "wrong-inventory", "missing-registry", "interrupted", "admission-crash", "prejournal-failure", "intent-crash", "evidence-read-failure", "concurrent-update", "prelaunch-update"} {
 		t.Run(name, func(t *testing.T) {
 			kind, clean := name, name == "clean-return" || name == "never-clean-return"

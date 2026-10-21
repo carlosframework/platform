@@ -247,6 +247,7 @@ func TestEdgesClaimsAFailingClaimDoesNotStarveTheRest(t *testing.T) {
 // every claim of a 2,000-host box fresh. Timer passes alone come every
 // five to six minutes and read 256 claims each.
 func TestEdgesLoopRefreshesEveryClaimWithinTheTTL(t *testing.T) {
+	t.Parallel()
 	const n = 2000
 	book := &claimsBook{claims: map[string]*hostclaim.Claim{}}
 	var hosts []string
@@ -290,6 +291,7 @@ func TestEdgesLoopRefreshesEveryClaimWithinTheTTL(t *testing.T) {
 // every write, claim passes wait out the schedule's backoff and their own
 // failures move it; once writes succeed, the 30-second claim passes resume.
 func TestEdgesLoopClaimPassesObeyTheRetryBackoff(t *testing.T) {
+	t.Parallel()
 	book := &claimsBook{claims: map[string]*hostclaim.Claim{}}
 	var hosts []string
 	for i := 0; i < 4000; i++ { // enough that reads stay due throughout

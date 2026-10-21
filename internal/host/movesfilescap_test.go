@@ -115,6 +115,7 @@ func putP1Manifest(t *testing.T, h *phase1Harness, loc, gen string, m hostfiles.
 // target in the claim, the move still preparing. A manifest the readers
 // accept passes, and the round stages as before.
 func TestPreparingRefusesAFilesManifestPastTheCap(t *testing.T) {
+	t.Parallel()
 	for name, c := range capCases {
 		t.Run(name, func(t *testing.T) {
 			h := newPhase1Harness(t)

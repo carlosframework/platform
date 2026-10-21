@@ -710,6 +710,7 @@ func TestStartupRecoveryIntentReadsWithAHoldMarker(t *testing.T) {
 }
 
 func TestFastTickLayoutPrecedesClaimSerialNotify(t *testing.T) {
+	t.Parallel()
 	for _, occupied := range []bool{false, true} {
 		t.Run(map[bool]string{false: "empty", true: "full"}[occupied], func(t *testing.T) {
 			env := newFastFixture(t)
@@ -757,6 +758,7 @@ func TestFastTickLayoutPrecedesClaimSerialNotify(t *testing.T) {
 }
 
 func TestSyncExecSerializedFencedClaimHost(t *testing.T) {
+	t.Parallel()
 	reg := restartTestRegistry(t)
 	store := release.NewDirStore(t.TempDir())
 	dd := t.TempDir()

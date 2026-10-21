@@ -290,6 +290,7 @@ func rewriteP1Claim(t *testing.T, s release.Store, edit func(*hostclaim.Claim)) 
 // And for every point at which the lease turns unsafe, the requests issued
 // are exactly the checks that passed: no class signs without one.
 func TestEveryStagingWriteIsGuarded(t *testing.T) {
+	t.Parallel()
 	h := newPhase1Harness(t)
 	h.start(t, "manual")
 	h.lease.until = h.clock.now.Add(moves.SignatureLife) // inside SignatureLife + skew

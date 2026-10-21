@@ -773,6 +773,7 @@ func TestMovesParticipantRecord(t *testing.T) {
 // Plan 5, ruling G17) but wires the registry's delete; an unarmed pass
 // changes nothing.
 func TestSourceParkWaitsUnarmedInProduction(t *testing.T) {
+	t.Parallel()
 	h := newFinalHarness(t)
 	h.commit(t)
 	for name, unarm := range map[string]func(*moveCfg){

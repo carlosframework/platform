@@ -18,6 +18,7 @@ import (
 )
 
 func TestPlan11ReleaseNeedsExactSignedRootStop(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{"", "unsigned", "wrong-stamp", "retirement", "wrong-enrollment", "wrong-session", "session-zero", "zero-stale", "zero-as-stopped", "positive-as-no-process"} {
 		t.Run(bad, func(t *testing.T) {
 			ctx := context.Background()

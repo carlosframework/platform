@@ -253,6 +253,7 @@ func TestApplyChannelComesFromRootNotTheRequest(t *testing.T) {
 }
 
 func TestApplyStaleTupleIsRefusedAgainstTheRequestsTuple(t *testing.T) {
+	t.Parallel()
 	f := newApplyFixture(t, "stable", "v1")
 	old := f.promote("v2", []byte("x"), false)
 	time.Sleep(1100 * time.Millisecond)
@@ -907,6 +908,7 @@ func TestApplyRollbackRestartsTheRelay(t *testing.T) {
 }
 
 func TestApplyRollbackFailedLeavesPrevAndAppliedAlone(t *testing.T) {
+	t.Parallel()
 	f, req := applyHappy(t)
 	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
 	f.edgeUp = false // never comes up, on either binary
@@ -1104,6 +1106,7 @@ func TestRecoveryAnswersTheJournalsVersionNotALaterRequest(t *testing.T) {
 }
 
 func TestRecoveryAnswersTheInterruptedPromoteNotTheRePromote(t *testing.T) {
+	t.Parallel()
 	// v2 was interrupted; the operator re-promoted the same v2. The
 	// recovery's result must name the promote it recovered, or the retry
 	// arrives at a box that has already recorded it as rolled back.
@@ -1588,6 +1591,7 @@ func TestApplyInstallsAPostLayoutCandidateOverNestedRows(t *testing.T) {
 // This is the box's own line of defence against `carlos system update
 // --file`, which the console's guard does not judge. Flat rows let it in.
 func TestApplyRefusesAMountedButBelowFloorCandidateOverANestedRow(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		rows   []registry.Route
@@ -1839,6 +1843,7 @@ func TestBootRecoveryUsesTheArmedFloorOffline(t *testing.T) {
 // is written. The proof of "before": region HA defers this install at the
 // step just ahead of the journal, and the two files are already there.
 func TestDecidePrevWritesTheSidecarAndVerdictBeforeTheJournal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, running string
 		held, verdict bool
@@ -2258,6 +2263,7 @@ func TestFirstFloorArmedDuringStagingRefusesTheRename(t *testing.T) {
 // even on a box with no floor yet (it creates .moves for it), so the agent's
 // first arming waits until the rename is done and cannot slip in between.
 func TestFirstArmingWaitsForTheActivationLock(t *testing.T) {
+	t.Parallel()
 	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
 	armed := make(chan error, 1)
 	f.a.beforeSwap = func() {

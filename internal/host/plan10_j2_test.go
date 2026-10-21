@@ -261,6 +261,7 @@ func TestPlan10J2TeardownReachesForwardOnlyAlongTheRecoveryRow(t *testing.T) {
 // exactly as a landing's does (before any prelaunch record), and a stop of an
 // attempt with no prelaunch record never runs the local root's stop.
 func TestPlan10J2AdmissionFailureReleasesTheRecoveryLease(t *testing.T) {
+	t.Parallel()
 	probe := activator.StartPolicy{MaxStarts: 5, Window: 30 * time.Second, Probe: true}
 	for _, kind := range []string{hostclaim.KindRestoring, hostclaim.KindReverting} {
 		t.Run(kind, func(t *testing.T) {

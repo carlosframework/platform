@@ -66,6 +66,7 @@ const t3OldReportWant = "the source reported its launch environment in an older 
 // target refuses the source's v1 report at T3, before comparing, named to
 // named and named to home.
 func TestT3RefusesAnOlderSourceReport(t *testing.T) {
+	t.Parallel()
 	for name, opts := range map[string][]p1Option{
 		"named to named": {realLaunchEnv},
 		"named to home":  {intoHome, realLaunchEnv},

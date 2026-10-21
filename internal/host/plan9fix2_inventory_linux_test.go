@@ -18,6 +18,7 @@ import (
 )
 
 func TestR2InventoryNamesForeignArtifact(t *testing.T) {
+	t.Parallel()
 	for _, rootName := range []string{"opt", "units", "data"} {
 		t.Run(rootName, func(t *testing.T) {
 			root, target, reg, base := plan9Fix1RootRetire(t)

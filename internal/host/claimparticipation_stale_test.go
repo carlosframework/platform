@@ -23,6 +23,7 @@ func (f staleClaimReader) Read(ctx context.Context, host string) (hostclaim.Obse
 }
 
 func TestPlan9PreviousAgentRetiredParticipation(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"free", "free-lock-held", "free-without-history", "replacement", "replacement-artifact", "missing-retirement", "artifact", "launch", "fresh-retirement-missing", "fresh-absent", "root", "adopt"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newRecoveryFixture(t)

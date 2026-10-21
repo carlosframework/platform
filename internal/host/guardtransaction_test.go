@@ -205,6 +205,7 @@ func TestGuardRecoveryRetainsMarkerOnInvalidImageOrMarker(t *testing.T) {
 }
 
 func TestGuardRecoveryRefusesControllersAfterBegin(t *testing.T) {
+	t.Parallel()
 	states := []struct {
 		name       string
 		malformed  bool

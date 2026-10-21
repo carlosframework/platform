@@ -229,6 +229,7 @@ func (s *namedRecordSwitchStore) Get(ctx context.Context, key string) ([]byte, s
 }
 
 func TestPlan14SignedNamedRecoveryUsesOneCanonicalRecord(t *testing.T) {
+	t.Parallel()
 	e, rt, u, _, _ := plan14AdoptionFixture(t)
 	if _, err := e.store.Put(t.Context(), "accounts/bac/account.json", []byte(`{"id":2,"sqid":"bac"}`), ""); err != nil {
 		t.Fatal(err)

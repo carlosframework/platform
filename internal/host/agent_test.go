@@ -982,6 +982,7 @@ func TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart(t *testing.T) {
 // release.Pass split on the Hibernate FLAG and handed every flagged route
 // restart=nil, so the dispatch never ran for the routes it was written for.
 func TestAdoptPassBouncesAWarmHibernatingInstance(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	optDir := t.TempDir()
 	s := release.NewDirStore(dir)
@@ -1223,6 +1224,7 @@ func TestReconcileSerializedRunsBothRecordFamilies(t *testing.T) {
 // adoptLoop's 1-minute first pass covers boot). After either seed, a CHANGE
 // runs the full pass set exactly once and an unchanged serial runs nothing.
 func TestFastTickActsOnSerialChangeNotBoot(t *testing.T) {
+	t.Parallel()
 	env := newFastFixture(t)
 	var passes int
 	d := env.deps(func() { passes++ })
@@ -1341,6 +1343,7 @@ func TestFastSweepBackoffDoubles(t *testing.T) {
 // plain.test (Hibernate: false) is only reachable via the positional
 // restart; both must bounce.
 func TestFastSweepBouncesAWarmHibernatingCanary(t *testing.T) {
+	t.Parallel()
 	env := newFastFixture(t)
 	ctx := context.Background()
 	plat := runtime.GOOS + "-" + runtime.GOARCH
@@ -1430,6 +1433,7 @@ func TestRestartHoldGrowsCapsAndResetsOnANewVersion(t *testing.T) {
 // (not one per tick), and a restart that finally succeeds clears the hold at
 // once.
 func TestFastSweepBoundsARestartFlap(t *testing.T) {
+	t.Parallel()
 	env := newFastFixture(t)
 	ctx := context.Background()
 	plat := runtime.GOOS + "-" + runtime.GOARCH

@@ -183,6 +183,7 @@ func TestPlan10J2AdapterRecordsInputsBeforeTheGroupDProbe(t *testing.T) {
 // this rollback's probe at probing by this box stops the attempt before any
 // render or wake.
 func TestPlan10J2AdapterStopsBeforeTheWake(t *testing.T) {
+	t.Parallel()
 	type tc struct {
 		claimPhase, exec, srcGen string
 		in                       provision.MoveInputs
@@ -295,6 +296,7 @@ func TestPlan10J2AdapterRefusesWithoutItsDependencies(t *testing.T) {
 // spent nine-attempt budget stops for an operator, a lapsed window or a
 // changed claim waits for the next pass, anything else is an error.
 func TestPlan10J2AdapterOutcomes(t *testing.T) {
+	t.Parallel()
 	other := errors.New("boom")
 	for name, tc := range map[string]struct {
 		wakeErr error
@@ -515,6 +517,7 @@ func TestPlan10J2RevertRunUsesProductionAdapter(t *testing.T) {
 }
 
 func TestPlan10J2RevertMissingProviderWaitsWithoutInputsOrWake(t *testing.T) {
+	t.Parallel()
 	h := newRevertHarness(t)
 	h.fromStopped(t)
 	h.arm(t)
@@ -589,6 +592,7 @@ func TestPlan10J2NinthFailedStartSticksAndKeepsJournal(t *testing.T) {
 }
 
 func TestPlan10J2RevertAdapterRejectsChangedBinding(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []string{"reopened", "generation", "rev_phase", "kind", "executor"} {
 		t.Run(tc, func(t *testing.T) {
 			f := newRecoveryFixture(t)

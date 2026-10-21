@@ -354,6 +354,7 @@ func TestLandingInstallRefusesASuccessor(t *testing.T) {
 // deadline and landing_deadline (spec §7.4). The cut deadline here falls a
 // minute after the flip; the landing deadline is fifteen minutes away.
 func TestLandingCutDeadlineMarksRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	setCutDeadline := func(t *testing.T, h *landingHarness) time.Time {
 		t.Helper()

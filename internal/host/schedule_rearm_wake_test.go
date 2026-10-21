@@ -15,6 +15,7 @@ import (
 )
 
 func TestSleepingInstanceRearmsItsNextDeliveryBeforeReturning(t *testing.T) {
+	t.Parallel()
 	const host = "rearm.bab.oncarlos.com"
 	const idle = 200 * time.Millisecond
 	entered := make(chan struct{}, 1)

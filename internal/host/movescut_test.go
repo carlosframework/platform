@@ -939,6 +939,7 @@ func TestArchivedNeverPrecedesTheSealedArchive(t *testing.T) {
 // and the claim moving/sealed with nobody executing, which anyone who sees
 // it may finish with the same Flip.
 func TestFlipWritesRecordThenClaim(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newCutHarness(t)
 	h.ready(t)

@@ -102,6 +102,7 @@ func startRetirementRecoveryTransport(t *testing.T, handler ClaimRootHTTP) strin
 }
 
 func TestClaimRetirementRecoversPersistedLaunchOwner(t *testing.T) {
+	t.Parallel()
 	f := newRecoveryFixture(t)
 	former := f.controller("boot-1", "controller-1", 4101, "start-1")
 	admitted := former.admit(t, f)

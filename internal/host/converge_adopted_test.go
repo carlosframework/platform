@@ -278,6 +278,7 @@ func (b *versionedBackend) started() []string {
 // started, so the ONLY thing that can cycle the instance is the leg — a 90s
 // grace cannot rescue this test.
 func TestConvergeLegCyclesARootAdoptedInstanceOnARealActivator(t *testing.T) {
+	t.Parallel()
 	env := newFastFixture(t)
 	ctx := context.Background()
 	plat := runtime.GOOS + "-" + runtime.GOARCH

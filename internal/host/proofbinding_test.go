@@ -171,6 +171,7 @@ func TestPlan14ProofBindingChangesAfterObservation(t *testing.T) {
 }
 
 func TestPlan14OrdinaryInstanceBinding(t *testing.T) {
+	t.Parallel()
 	e, rt, rec, source := plan14ProofFixture(t)
 	rec.Addr, rec.Unit = "", ""
 	plan14PutRecord(t, e.store, rec)
@@ -198,6 +199,7 @@ func TestPlan14OrdinaryInstanceBinding(t *testing.T) {
 }
 
 func TestPlan14RootRestartDispatchFromRecord(t *testing.T) {
+	t.Parallel()
 	e, rt, rec, source := plan14ProofFixture(t)
 	rec.Unit = ""
 	rt.Unit = ""
@@ -219,6 +221,7 @@ func TestPlan14RootRestartDispatchFromRecord(t *testing.T) {
 }
 
 func TestPlan14ProofClaimBinding(t *testing.T) {
+	t.Parallel()
 	e, rt, rec, s := plan14ProofFixture(t)
 	observed := hostclaim.Observed{Host: rec.Host, ETag: "claim-one", Claim: &hostclaim.Claim{Host: rec.Host, Holder: &hostclaim.Holder{Key: provision.RecordKey(rec.Account, rec.App, rec.Host), Account: rec.Account, App: rec.App, Incarnation: "inc", Stamp: 1, Session: 1, WriterBox: "box"}, Op: hostclaim.Op{Kind: hostclaim.KindServing, Exec: "box"}}}
 	s.claim = func(context.Context, string) (hostclaim.Observed, error) { return observed, nil }

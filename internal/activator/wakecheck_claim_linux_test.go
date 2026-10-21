@@ -94,6 +94,7 @@ func newHeldClaimed(t *testing.T, live, hashed string) *heldClaimed {
 // waits for the install; the launch then snapshots the target and runs it,
 // recorded first.
 func TestAClaimedHeldWakeWaitsForRootsInstall(t *testing.T) {
+	t.Parallel()
 	c := newHeldClaimed(t, "v3", "v1")
 	c.a.HeldTarget = heldOn("v1")
 	r := &asks{then: func(string, string) { c.b.fakeBackend.setLive("v1") }}

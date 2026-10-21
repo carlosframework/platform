@@ -61,6 +61,7 @@ func plan9Fix1RootRetire(t *testing.T) (ClaimRootHTTP, hostguard.FenceTarget, *r
 // own stop inventory does not name, even when it decodes strictly and matches
 // the host, incarnation, stamp, ownership, target and stop receipt.
 func TestPlan9Fix1RootRetireRefusesPlantedJournalArtifacts(t *testing.T) {
+	t.Parallel()
 	for _, rootName := range []string{"data", "opt", "units"} {
 		t.Run(rootName, func(t *testing.T) {
 			root, target, reg, base := plan9Fix1RootRetire(t)
@@ -111,6 +112,7 @@ func TestPlan9Fix1RootRetireRefusesPlantedJournalArtifacts(t *testing.T) {
 
 // C-1: a symlinked retirement journal directory is refused before any write.
 func TestPlan9Fix1RootRetireRefusesSymlinkedJournalDir(t *testing.T) {
+	t.Parallel()
 	root, target, reg, base := plan9Fix1RootRetire(t)
 	victim := filepath.Join(base, "victim")
 	if err := os.Mkdir(victim, 0700); err != nil {

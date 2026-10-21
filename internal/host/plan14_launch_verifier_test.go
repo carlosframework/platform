@@ -53,6 +53,7 @@ func TestPlan14LaunchVerifierToken(t *testing.T) {
 }
 
 func TestPlan14LaunchVerifierCallerOrder(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"idle", "begin", "end", "recover", "activation", "floor-begin", "floor-end", "system-begin", "system-clear", "system-recovery", "guard-close", "guard-rollback"} {
 		t.Run(name, func(t *testing.T) {
 			lock := &plan14ReleaseStore{}

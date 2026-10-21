@@ -17,6 +17,7 @@ import (
 )
 
 func TestServingParkSourceUsesRootInventory(t *testing.T) {
+	t.Parallel()
 	for _, attack := range []string{"none", "unmaterialized", "duplicate", "owner", "revision", "enrollment", "record", "stamp", "foreign", "missing", "flat", "symlink", "replacement"} {
 		t.Run(attack, func(t *testing.T) {
 			f, _, _, inputs := servingRetirementFixture(t)
