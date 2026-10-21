@@ -17,7 +17,9 @@ import (
 // the credentials file, $HOME, the working directory, CARLOS_CONSOLE — at
 // scratch space for the length of one test. Config resolution (config.go)
 // consults all four; a developer's real ~/.carlos/config must never change
-// a test's answer.
+// a test's answer. The working directory is only scratch space because
+// TestMain (main_test.go isolateTempRoot) keeps every t.TempDir() clear of
+// a .carlos/config above it: discovery walks up from here.
 func useTempCredentials(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()

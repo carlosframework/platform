@@ -817,7 +817,19 @@ func TestGate_AnchoredLineageThroughStore(t *testing.T) {
 		for _, lvl := range []int{1, 2, 3} {
 			waitFor(t, fmt.Sprintf("a level-%d compaction", lvl), 5*time.Second, func() bool { return len(files(t, gen, lvl)) > 0 })
 		}
-		waitFor(t, "snapshot retention", 5*time.Second, func() bool { return len(files(t, gen, 9)) == 1 })
+		// Retention is awaited at the state that lasts: one snapshot, at the
+		// round's final position. One snapshot alone can be a moment in
+		// passing. The monitor snapshots every interval and keeps the previous
+		// snapshot while it is younger than the retention, so a tick that runs
+		// 100 ms late removes the previous one and leaves a single snapshot
+		// that is behind the position; the next tick adds the final snapshot
+		// beside it, and a round that had stopped waiting closed the store
+		// with two (#266). Once the only snapshot is at the final position a
+		// later tick can only rewrite that same file.
+		waitFor(t, "snapshot retention", 5*time.Second, func() bool {
+			l9 := files(t, gen, 9)
+			return len(l9) == 1 && int(l9[0].MaxTXID) == pos
+		})
 		waitFor(t, "level-0 expiry", 5*time.Second, func() bool { return len(files(t, gen, 0)) < l0Before+8 })
 		if err := store.Close(ctx); err != nil {
 			t.Fatal(err)

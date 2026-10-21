@@ -296,7 +296,20 @@ anything.
   **and set `cmd.Dir` to a scratch dir** — the binary walks cwd ancestors for
   `.carlos/config`. The fallback is the operator's real login and default
   console; a logged-in laptop running `go test ./...` minted 40+ real accounts
-  on the production console before this was isolated.
+  on the production console before this was isolated. A `t.TempDir()` is
+  scratch in that sense only because the root package's `TestMain`
+  (`isolateTempRoot`, main_test.go) checks both temp roots, TMPDIR and
+  GOTMPDIR (`t.TempDir()` uses GOTMPDIR when it is set), and moves whichever
+  has a `.carlos/config` above it, which is the case wherever one is under a
+  logged-in home (#226, #258). The move is to a new
+  `/var/tmp/carlos-test-*` directory, named on stderr and removed when the
+  run ends. A run that is aborted (`log.Fatal`, a panic, a timeout) leaves
+  that one directory behind: remove it by the name that was printed, never
+  by pattern. `/tmp` is never used, and with `/var/tmp` unavailable the
+  binary stops and says which variable to set. `TestMain` also drops an
+  exported `CARLOS_CONFIG` and `CARLOS_DESTINATION`, which no shared helper
+  pins. A test that leaves its cwd at the checkout is not covered by any of
+  that.
 - **A sidecar is a member that nothing can dial.** `Kind == "sidecar"` rows
   carry no socket and no addr, and are refused by the edge ON KIND — not
   merely unmatched by it — before dispatch ever looks at shape. That refusal
