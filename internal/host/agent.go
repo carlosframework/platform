@@ -610,6 +610,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				// stopped a previous agent's leftover units, the cmd units
 				// among them.
 				armRunsPass(svc, reg, dd, rolloutSink)
+				// The db-reads loop (db region forward spec §7.1): armed
+				// only on a box that can serve; it takes nothing until a
+				// console asks.
+				armDBReads(*cfg)
 			},
 			Ready: func() {
 				close(started)
@@ -2818,6 +2822,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		mark("moves")
 		runRunsPass(ctx)
 		mark("runs")
+		// A serial move may be a forwarded db read: list the queue now.
+		nudgeDBReads()
 		// Folded once per pass and handed in, never re-read inside the
 		// loop: this leg runs on every serial bump (a seconds cadence),
 		// and the fold is a LoadBoxes plus a List plus one Get per edges

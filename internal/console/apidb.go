@@ -21,7 +21,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -31,6 +30,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
@@ -235,19 +235,9 @@ func (s *Server) resolveDBSource(ctx context.Context, acct *Account, actor, app,
 // dbClassRefusal is the class rail as a sentence, or "" for an
 // activator-managed exec instance: the only class whose database the
 // platform replicates (spec §1 scope). Same three facts the move doors
-// refuse on; the fleet and pool cases are resolveReplica's.
-func dbClassRefusal(rec provision.Record) string {
-	if k := rec.Kind; k != "" && k != "instance" {
-		return fmt.Sprintf("%s is a %s route. The platform keeps a database copy only for instances.", rec.Host, k)
-	}
-	if rec.Addr != "" || len(rec.Addrs) > 0 {
-		return fmt.Sprintf("%s is served from its own address, so the platform does not manage its database.", rec.Host)
-	}
-	if !rec.HibernateOrDefault() {
-		return fmt.Sprintf("%s does not sleep, so the platform does not keep a copy of its database.", rec.Host)
-	}
-	return ""
-}
+// refuse on; the fleet and pool cases are resolveReplica's. The rule lives
+// in dbreads.ClassRefusal (db region forward spec §8.2).
+func dbClassRefusal(rec provision.Record) string { return dbreads.ClassRefusal(rec) }
 
 // dbResidencyRefusal names where the data is, in the vocabulary the
 // regions door uses (the home region by its CONSOLE_HOME_REGION name).
@@ -327,29 +317,10 @@ func (s *Server) handleAPIDBList(w http.ResponseWriter, r *http.Request) {
 // by MinTXID, with an empty level as an empty list. The db door and the
 // console's own in-process door (replicaDoer, for --from) both list
 // through it, so a seeded copy restores from the listing carlos db pull
-// reads.
+// reads. The body moved to dbdoor.ListLevel so the box's planner lists
+// through it too (db region forward spec §6).
 func listReplicaLevel(ctx context.Context, rd replicaReader, level int) (dbdoor.ListResponse, error) {
-	itr, err := rd.LTXFiles(ctx, level, 0, false)
-	if err != nil {
-		return dbdoor.ListResponse{}, err
-	}
-	out := dbdoor.ListResponse{Files: []dbdoor.LTXFile{}}
-	for itr.Next() {
-		f := itr.Item()
-		out.Files = append(out.Files, dbdoor.LTXFile{
-			Level: level, MinTXID: uint64(f.MinTXID), MaxTXID: uint64(f.MaxTXID),
-			Size: f.Size, CreatedAt: f.CreatedAt,
-		})
-	}
-	err = itr.Err()
-	if cerr := itr.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return dbdoor.ListResponse{}, err
-	}
-	sort.Slice(out.Files, func(i, j int) bool { return out.Files[i].MinTXID < out.Files[j].MinTXID })
-	return out, nil
+	return dbdoor.ListLevel(ctx, rd, level)
 }
 
 // handleAPIDBGet streams one LTX file by coordinate. The bytes pass through

@@ -147,6 +147,14 @@ func TestClaimControlUnitInstallers(t *testing.T) {
 			var calls []string
 			ctl := func(args ...string) (string, error) { calls = append(calls, strings.Join(args, " ")); return "", nil }
 			probe := func(args ...string) (string, error) {
+				// host.env here does not arm db reads, so the db-read socket
+				// is dark (dbReadsSocketWanted), as ensureSystemUnits keeps it.
+				if args[1] == dbReadSocketUnit {
+					if args[0] == "is-active" {
+						return "inactive\n", systemctlExit(3)
+					}
+					return "disabled\n", systemctlExit(1)
+				}
 				if args[0] == "is-active" {
 					return "active\n", nil
 				}

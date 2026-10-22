@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -82,7 +83,7 @@ func TestPlanRestoreTargetPastTheEndPlansTheLatest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("target %d: %v", target, err)
 		}
-		if got != latest {
+		if !reflect.DeepEqual(got, latest) {
 			t.Fatalf("target %d planned %+v, want the latest %+v", target, got, latest)
 		}
 	}
@@ -305,7 +306,7 @@ func TestPlanRestoreRefusesAHeaderThatDoesNotDescribeItsFile(t *testing.T) {
 			if err == nil || errors.Is(err, ErrNothingReplicated) || errors.Is(err, ErrHistoryGone) {
 				t.Fatalf("plan %+v, err = %v; want the header refused as its own error", plan, err)
 			}
-			if plan != (RestorePlan{}) {
+			if !reflect.DeepEqual(plan, RestorePlan{}) {
 				t.Fatalf("a refused header still planned %+v", plan)
 			}
 		})

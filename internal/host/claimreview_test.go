@@ -36,6 +36,14 @@ func TestClaimReviewFlagOffAdoptPreservesDrift(t *testing.T) {
 	calls := 0
 	ctl := func(...string) (string, error) { calls++; return "", nil }
 	probe := func(args ...string) (string, error) {
+		// This box's host.env does not arm db reads, so its db-read socket
+		// is dark (dbReadsSocketWanted), as ensureSystemUnits keeps it.
+		if args[1] == dbReadSocketUnit {
+			if args[0] == "is-active" {
+				return "inactive", systemctlExit(3)
+			}
+			return "disabled", systemctlExit(1)
+		}
 		if args[0] == "is-active" {
 			return "active", nil
 		}

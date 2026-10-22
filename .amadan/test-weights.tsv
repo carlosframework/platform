@@ -11,6 +11,7 @@ github.com/carlosframework/platform/internal/console	TestClaimProbeRunnerDetects
 github.com/carlosframework/platform/internal/console	TestClaimPurgeMailRecordRefusesBeforeEffects	2.5
 github.com/carlosframework/platform/internal/console	TestDestroyedLocalOnlyLogsNoMoveEvent	2.4
 github.com/carlosframework/platform/internal/console	TestSystemOperatorRollsSignedReleases	2.3
+github.com/carlosframework/platform/internal/console	TestDBReadsParityWithTheInRegionDoor	2.3
 github.com/carlosframework/platform/internal/console	TestSystemDoorsRefuseAPreLayoutMoveWhileABoxIsNested	2.2
 github.com/carlosframework/platform/internal/console	TestSystemStatusAndRollback	2.2
 github.com/carlosframework/platform/internal/console	TestTodaysFleetWithNoLayoutFieldKeepsRollbackAndUpdate	2.2

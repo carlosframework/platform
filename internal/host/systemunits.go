@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -19,7 +20,17 @@ const systemRecoverUnit = "carlos-system-recover.service"
 // control channel at all.
 const instanceControlSocket = "carlos-instance-control.socket"
 
-var systemUnitFiles = []string{"carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service"}
+// ensureSystemArmed is what ensureSystemUnits arms (systemctlPlan: enable,
+// and start for the path unit and the sockets); carlos-dbread.socket only
+// where host.env arms db reads (dbReadsSocketWanted). The claim census reads
+// the same list (claimCensusEnabledUnits), so a unit armed here always has
+// its install links classified there.
+var ensureSystemArmed = []string{systemUpdatePathUnit, systemRecoverUnit, instanceControlSocket, dbReadSocketUnit}
+
+// carlos-dbread.socket and its service template are the db-read worker's
+// (db region forward spec §8.3): installed and the socket armed here, the
+// template never started.
+var systemUnitFiles = []string{"carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service", dbReadSocketUnit, "carlos-dbread@.service"}
 
 // ensureSystemUnits is the second belt of spec §7: a box the roll script
 // forgot to arm is armed within the hour by the root adopt pass. It
@@ -77,6 +88,12 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	// path unit's: the same silent-systemctl-vs-unarmed-unit question, one
 	// more unit wide (design §5.2).
 	ctlActiveOut, ctlActiveErr := probe("is-active", instanceControlSocket)
+	// And the db-read worker's socket (db region forward spec §8.3), which
+	// is armed only where host.env arms db reads: elsewhere it must not
+	// listen at all, so its enablement is asked too.
+	dbrActiveOut, dbrActiveErr := probe("is-active", dbReadSocketUnit)
+	dbrEnabledOut, _ := probe("is-enabled", dbReadSocketUnit)
+	dbrWant, dbrWhy := dbReadsSocketWanted(filepath.Join(etcDir, "carlos", "host.env"))
 	// The is-enabled error is dropped on purpose: its cases are the words
 	// parseIsEnabled reads, and "no such unit file" is a perfectly good
 	// "not enabled" on the box we are here to fix.
@@ -87,8 +104,9 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	// binary, or an exec that failed outright.
 	isActive := parseIsActive(active)
 	ctlActive := parseIsActive(ctlActiveOut)
-	if isActive == nil || ctlActive == nil {
-		logf("adopt: system units: systemctl said nothing; not touching the self-update units: %v / %v", activeErr, ctlActiveErr)
+	dbrActive := parseIsActive(dbrActiveOut)
+	if isActive == nil || ctlActive == nil || dbrActive == nil {
+		logf("adopt: system units: systemctl said nothing; not touching the self-update units: %v / %v / %v", activeErr, ctlActiveErr, dbrActiveErr)
 		return
 	}
 	isEnabled := parseIsEnabled(enabled)
@@ -109,7 +127,11 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 		return
 	}
 	controlChanged := settingsErr == nil && (claimSettings.enabled || bytes.Contains(installed, []byte(claimControlEnvironment))) && (err != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, claimSettings)))
-	if !missing && !controlChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive {
+	dbrEnabled := parseIsEnabled(dbrEnabledOut)
+	// Dark: neither listening nor enabled for the next boot.
+	dbrDark := !*dbrActive && (dbrEnabled == nil || !*dbrEnabled)
+	dbrSettled := (dbrWant && *dbrActive) || (!dbrWant && dbrDark)
+	if !missing && !controlChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive && dbrSettled {
 		return
 	}
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
@@ -132,7 +154,18 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 			return
 		}
 	}
-	for _, args := range systemctlPlan([]string{systemUpdatePathUnit, systemRecoverUnit, instanceControlSocket}) {
+	arm := ensureSystemArmed
+	if !dbrWant {
+		arm = slices.DeleteFunc(slices.Clone(arm), func(u string) bool { return u == dbReadSocketUnit })
+		if !dbrDark {
+			logf("adopt: system units: db reads are not armed here (%s); stopping %s", dbrWhy, dbReadSocketUnit)
+			if _, err := systemctl("disable", "--now", dbReadSocketUnit); err != nil {
+				logf("adopt: system units: systemctl disable --now %s: %v", dbReadSocketUnit, err)
+				return
+			}
+		}
+	}
+	for _, args := range systemctlPlan(arm) {
 		if _, err := systemctl(args...); err != nil {
 			logf("adopt: system units: systemctl %s: %v", strings.Join(args, " "), err)
 			return

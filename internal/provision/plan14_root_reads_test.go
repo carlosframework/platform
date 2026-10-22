@@ -1323,6 +1323,25 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "78e18e222a8178bbe16b638c5e3811b8f64c4c2664ffd6649eb4273e72fae24e"
+	// Census overlay db-region-forward-1 (db region forward plan 1: the box
+	// side and the wire, dark), loaded last, after console-brand-name.
+	// census-ruling-db-region-forward-1: accepted in full by the census
+	// owner on #280, 2026-10-22
+	// (docs/superpowers/notes/census-proposal-db-region-forward-1.md).
+	// db.go runQueryContext is retired by an H3 removal; its body is
+	// internal/dbquery RunContext, accepted legacy at the same J4 footing
+	// with both callers named; the agent's db-reads units are accepted
+	// legacy at J1 and J4, the worker's at J4, the probe is diagnostic, and
+	// the two carlos-dbread units join as external units. Frozen
+	// declarations are added, so the seal moves; console-brand-name's is
+	// checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-1.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "fc73854854f9e75d122ebd0eacf330d126201aa9d5c4295c634cc1c204a9168d"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

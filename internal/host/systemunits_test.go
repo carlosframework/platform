@@ -51,9 +51,11 @@ func TestEnsureSystemUnitsInstallsAndArmsWhatIsMissing(t *testing.T) {
 	if strings.Contains(joined, "start carlos-system-recover.service") || strings.Contains(joined, "start carlos-system-update.service") {
 		t.Fatal("a service was started")
 	}
-	// All present and armed: no writes, no systemctl beyond the three checks
-	// (is-active x2 — the self-update path unit and the control socket —
-	// plus is-enabled).
+	// All present and armed: no writes, no systemctl beyond the five checks
+	// (is-active x3: the self-update path unit, the control socket and the
+	// db-read socket; is-enabled x2: the recover service and the db-read
+	// socket). The db-read socket is wanted because host.env arms db reads.
+	dbReadsHostEnv(t, etc)
 	calls = nil
 	probe2 := func(args ...string) (string, error) {
 		calls = append(calls, strings.Join(args, " "))
@@ -66,7 +68,7 @@ func TestEnsureSystemUnitsInstallsAndArmsWhatIsMissing(t *testing.T) {
 		return "", nil
 	}
 	ensureSystemUnits(etc, lockPath, systemctl, probe2, t.Logf)
-	if len(calls) != 3 {
+	if len(calls) != 5 {
 		t.Fatalf("an armed box got %v", calls)
 	}
 }

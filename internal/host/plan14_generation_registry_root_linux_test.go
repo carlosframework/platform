@@ -16,6 +16,24 @@ import (
 
 // The test binary must take the same private registry entrypoint as carlos.
 func TestMain(m *testing.M) {
+	// The installed carlos-dbread@ unit runs this binary as
+	// /opt/carlos/carlos system db-worker (dbreads_rootrunner_linux_test.go).
+	if len(os.Args) == 3 && os.Args[1] == "system" && os.Args[2] == "db-worker" {
+		dbreadsTestWorker()
+		return
+	}
+	// A tenant inside the installed tenant unit, reaching for the worker.
+	if len(os.Args) == 2 && os.Args[1] == "dbread-tenant-witness" {
+		dbreadsTenantWitness()
+		return
+	}
+	// The agent half of the db-read root-runner tests, run as carlos.
+	if os.Getenv("DBREAD_RUNNER_PAYLOAD") != "" {
+		flag.Set("test.run", "^TestRootDBReadPayload$")
+		flag.Set("test.v", "false")
+		flag.Set("test.timeout", "5m")
+		os.Exit(m.Run())
+	}
 	if os.Getenv("PLAN14_LIFECYCLE_GUARD") == "1" && len(os.Args) > 1 {
 		if os.Args[1] == "system" && len(os.Args) > 2 {
 			switch os.Args[2] {

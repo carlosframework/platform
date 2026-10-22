@@ -155,7 +155,7 @@ func claimOptCensus(optDir string) []string {
 // own plan) and ensureSystemUnits' second belt.
 func claimCensusEnabledUnits() []string {
 	units := currentBootstrapPlan().Enabled
-	for _, u := range []string{systemUpdatePathUnit, systemRecoverUnit, instanceControlSocket} {
+	for _, u := range ensureSystemArmed {
 		if !slices.Contains(units, u) {
 			units = append(units, u)
 		}

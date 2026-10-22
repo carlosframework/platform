@@ -28,6 +28,12 @@ type RestorePlan struct {
 	// when the request is at or past the latest transaction, which
 	// litestream would otherwise refuse as not available.
 	Target uint64
+	// Planned is the plan's files in restore order (box side: what the
+	// worker is sent, db region forward spec §8.2).
+	Planned []LTXFile
+	// At is the last planned file's header time: the time of the copy's
+	// newest transaction, as RestoreAsOf's Restored.At reports it.
+	At time.Time
 }
 
 // PlanRestore plans a restore to target (0: latest) through c and reads the
@@ -57,11 +63,19 @@ func PlanRestore(ctx context.Context, c *Client, target uint64) (RestorePlan, er
 	case len(infos) == 0:
 		return RestorePlan{}, ErrNothingReplicated
 	}
-	p := RestorePlan{Target: target}
+	return finishPlan(ctx, c, infos, target)
+}
+
+// finishPlan sums the plan, records its files, and reads and bounds the
+// last planned file's header: the size check's one decode (db region
+// forward spec §8.1). PlanRestore and PlanFrom both end here, so both read
+// and check the last file's header the same way.
+func finishPlan(ctx context.Context, c litestream.ReplicaClient, infos []*ltx.FileInfo, target uint64) (RestorePlan, error) {
+	p := RestorePlan{Target: target, Files: len(infos)}
 	for _, f := range infos {
 		p.LTXBytes += f.Size
+		p.Planned = append(p.Planned, LTXFile{Level: f.Level, MinTXID: uint64(f.MinTXID), MaxTXID: uint64(f.MaxTXID), Size: f.Size, CreatedAt: f.CreatedAt})
 	}
-	p.Files = len(infos)
 	last := infos[len(infos)-1]
 	p.TXID = uint64(last.MaxTXID)
 	rc, err := c.OpenLTXFile(ctx, last.Level, last.MinTXID, last.MaxTXID, 0, ltx.HeaderSize)
@@ -87,5 +101,6 @@ func PlanRestore(ctx context.Context, c *Client, target uint64) (RestorePlan, er
 			last.Level, Span(uint64(last.MinTXID), uint64(last.MaxTXID)), h.PageSize, h.Commit, Span(uint64(h.MinTXID), uint64(h.MaxTXID)))
 	}
 	p.RestoredBytes = int64(h.Commit) * int64(h.PageSize)
+	p.At = time.UnixMilli(h.Timestamp).UTC()
 	return p, nil
 }

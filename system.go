@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/hostenv"
 )
@@ -50,7 +51,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "claims", "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "box", "group", "install-channel", "join", "host-env", "help", "-h", "--help":
+	case "claims", "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "box", "group", "install-channel", "join", "host-env", "db-worker", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -106,6 +107,10 @@ func runSystem(args []string) {
 	case "host-env":
 		// host.env from and into the deployment's parameters (§5 step 2).
 		hostenv.RunSystemHostEnv(rest)
+	case "db-worker":
+		// The db-read worker (db region forward spec §8.3): systemd starts
+		// it per connection to carlos-dbread.socket. Never run by hand.
+		dbreads.RunWorker(rest)
 	case "help", "-h", "--help":
 		systemUsage()
 	default:

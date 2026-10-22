@@ -841,7 +841,11 @@ func edgesFileLoop(reg *registry.Registry) {
 		Capabilities:          edgesFileCapabilities(os.Getenv),
 	}
 	// The flag-derived capabilities; offline-move-1 joins them on each pass
-	// once the moves worker is armed and capable.
+	// once the moves worker is armed and capable, and db-read-1 joins them
+	// on each pass while the armed db-reads loop's last readiness probe
+	// passed (db region forward spec §7.1). The db-reads agent's draining
+	// check reads the draining flag this file publishes, stored on each
+	// pass, so the box and the console's evidence rule read one value.
 	baseCaps := ident.Capabilities
 	dataDir := provisionTickConfig(os.Getenv).DataDir
 	optDir := release.OptDir()
@@ -887,7 +891,8 @@ func edgesFileLoop(reg *registry.Registry) {
 		if state.timed() {
 			eip = readPublicIP()
 		}
-		ident.Capabilities = withOfflineCapability(baseCaps, armedOfflineCapable())
+		ident.Capabilities = withDBReadCapability(withOfflineCapability(baseCaps, armedOfflineCapable()), dbReadsCapable())
+		dbReadsDraining.Store(ident.Draining)
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
 		ident = withSeedsFields(ident, dataDir, optDir)
