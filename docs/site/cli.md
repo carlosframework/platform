@@ -330,6 +330,44 @@ app is served only at its own platform address, so `--host` and
 carlos deploy --temporary --ttl 3d ./dist
 ```
 
+#### Redirects for a static site
+
+Put a file named `_redirects` at the top of the site directory. It uses the
+format Netlify and Cloudflare Pages use: one rule per line, with a source, a
+destination and an optional status.
+
+```text
+# source           destination              status
+/old-page          /new-page                301
+/blog/*            /posts/:splat            301
+/docs/:slug        /guide/:slug             302
+/app/*             /app/index.html          200
+https://www.example.com/*  https://example.com/:splat  301!
+/*                 /404.html                404
+```
+
+- A source is a path, or a URL with a host. A URL source applies only to
+  requests for that host, so the last-but-one rule sends `www` to the apex.
+- `:name` matches one path segment. A `*` at the end matches the rest of the
+  path, and the destination gets it as `:splat`.
+- The status is 301 when you leave it out. 302, 303, 307 and 308 are also
+  redirects. 200 serves the destination's file at the requested URL, which
+  is how a single-page app serves its client-side routes. 404 serves the
+  destination's file as the not-found page.
+- A 200 or 404 rule takes a path in the same site. A redirect can also go to
+  another host.
+- A request's query string is kept unless the destination has one of its
+  own.
+- When a file exists at the requested path, the file wins. Add `!` to the
+  status (`301!`) to make the rule win.
+- Rules apply in order, and the first rule that matches is used. A line
+  starting with `#` is a comment.
+
+`carlos ship` and `carlos deploy` refuse a `_redirects` file with a line they
+cannot use, and name the line. Netlify's conditions, such as `Country=`, and
+proxying to another host are not supported. A file can have up to 2,000
+rules. The edge does not serve the `_redirects` file itself.
+
 #### Two builds at once
 
 When a new build reaches an awake instance, it starts beside the old one,

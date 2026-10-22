@@ -1408,6 +1408,21 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-copy.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
+	// Census overlay static-redirects (static sites honour a _redirects
+	// file), loaded last, after db-region-forward-copy. Proposed; ruling
+	// asked of the census owner on #280. PackDir and staticSite.serveTree are
+	// re-frozen; staticSite.serveFile takes serveTree's Open, and
+	// staticSite.loadRedirects reads the tree's _redirects once per version
+	// swap. Every read stays inside the extracted, verified tree. Frozen
+	// declarations are added, so the seal moves; plans-3a-creation-caps's
+	// (unchanged by db-region-forward-copy) is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-static-redirects.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "65857c29501dc7676f52921bea79d08217542ecb1d775c67d20a3460c851d831"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {
