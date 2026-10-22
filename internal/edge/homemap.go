@@ -287,6 +287,27 @@ type homeMap struct {
 	// nil without region HA: Refresh latches the first loaded map and key
 	// and stamps every attempt it completes.
 	health *lbhealth.State
+
+	// watch and now are certMirror's (#336): the process's change-index
+	// watch, resolved on every poll (nil, or a nil watch, is today's map),
+	// and the poll's clock (nil is time.Now). Only the hosts half is gated
+	// on them; the mesh keys keep their own read on every poll.
+	watch func() *release.ChangeWatch
+	now   func() time.Time
+	// watchTimeout bounds the poll of the watch (0 is
+	// release.ChangeIndexPollTimeout; tests shorten it).
+	watchTimeout time.Duration
+
+	// Guarded by refreshMu: the last hosts rebuild that read every edges
+	// file (lastHosts), the jittered backstop after which the next poll
+	// reads them all again (hostsAge), and the control/edges generation,
+	// captured BEFORE that read, which the fold is known to reflect
+	// (actedOK false = none: the watch could not vouch, or a file went
+	// unread or unparsed and must be retried).
+	lastHosts time.Time
+	hostsAge  time.Duration
+	actedGen  uint64
+	actedOK   bool
 }
 
 func newHomeMap(s release.Store, self string) *homeMap {
@@ -305,6 +326,7 @@ func (e *Edge) newHomeMap() *homeMap {
 	m := newHomeMap(e.staticStore, e.box)
 	m.privateDial = regionHAFromEnv(os.Getenv)
 	m.health = e.lbHealth
+	m.watch = e.changeWatch
 	return m
 }
 
@@ -320,15 +342,72 @@ func (e *Edge) newHomeMap() *homeMap {
 func (m *homeMap) Refresh(ctx context.Context) error {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	hostsErr, keysErr := m.refreshHosts(ctx), m.refreshKeys(ctx)
+	return m.refresh(ctx, true)
+}
+
+// poll is the 30s loop's refresh (#336). Disarmed, it is Refresh. Armed, it
+// polls the change index and skips the hosts half when control/edges has not
+// moved since the generation the fold reflects and the last full hosts read
+// is younger than the jittered backstop; otherwise (moved, the watch unable
+// to vouch, no read yet, or at the backstop) the hosts half runs as today.
+// The mesh keys are read on every poll whatever the index says: their
+// objects (control/edge-mesh-key and .next) bump no scope, so a rotation
+// must not wait on control/edges (codex 8). Poll's moved list is advisory
+// (the watch is shared), so the decision compares generations instead.
+func (m *homeMap) poll(ctx context.Context) error {
+	w := m.changeWatch()
+	if w == nil {
+		return m.Refresh(ctx)
+	}
+	// Bounded on its own (pollWatch): a hung index GET elsewhere in the
+	// process must not stop this poll from stamping RefreshAttempted. Any
+	// error, giving up on the watch's lock included, reads the hosts.
+	_, perr := pollWatch(ctx, w, m.watchTimeout)
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	gen, ok := w.Gen(edgesScope)
+	current := perr == nil && ok && m.actedOK && gen == m.actedGen &&
+		!m.lastHosts.IsZero() && m.clock().Before(m.lastHosts.Add(m.hostsAge))
+	return m.refresh(ctx, !current)
+}
+
+// refresh is Refresh's body, under refreshMu. readHosts false skips the
+// hosts half, which then counts as a success: the fold it keeps is one a
+// clean read landed (poll skips only after one, and that read latched
+// MapLoaded), so the latch below is a no-op and the health answer is what a
+// full read would have given. The attempt is stamped either way, so the
+// five-minute refresh heartbeat holds across skipped polls.
+func (m *homeMap) refresh(ctx context.Context, readHosts bool) error {
+	var hostsErr error
+	if readHosts {
+		hostsErr = m.refreshHosts(ctx)
+	}
+	keysErr := m.refreshKeys(ctx)
 	if hostsErr == nil {
 		m.health.MapLoaded()
 	}
 	if current, _ := m.meshKeys(); keysErr == nil && len(current) > 0 {
 		m.health.KeyLoaded()
 	}
-	m.health.RefreshAttempted(time.Now())
+	m.health.RefreshAttempted(m.clock())
 	return errors.Join(hostsErr, keysErr)
+}
+
+// edgesScope is the change-index scope every write under edgesPrefix bumps.
+const edgesScope = "control/edges"
+
+func (m *homeMap) changeWatch() *release.ChangeWatch {
+	if m.watch == nil {
+		return nil
+	}
+	return m.watch()
+}
+
+func (m *homeMap) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 // refreshHosts rebuilds the whole map from one list plus a get per key — no
@@ -340,6 +419,13 @@ func (m *homeMap) Refresh(ctx context.Context) error {
 // backhaul in the deployment at once, turning a blip into a regional outage
 // for every host homed elsewhere.
 func (m *homeMap) refreshHosts(ctx context.Context) error {
+	// The generation this read will reflect, captured BEFORE the list, so a
+	// write landing during the read leaves control/edges moved past it (#336).
+	var gen uint64
+	var genOK bool
+	if w := m.changeWatch(); w != nil {
+		gen, genOK = w.Gen(edgesScope)
+	}
 	keys, err := m.s.List(ctx, edgesPrefix)
 	if err != nil {
 		return fmt.Errorf("list %s: %w", edgesPrefix, err)
@@ -407,6 +493,10 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	m.snap = snap
 	wake := m.hostsWake
 	m.mu.Unlock()
+	// A partial read reflects no generation: the file it could not read or
+	// parse is retried on the next poll, as it always was.
+	m.lastHosts, m.hostsAge = m.clock(), jitteredBackstop()
+	m.actedGen, m.actedOK = gen, genOK && failed == 0
 	if wake != nil && !samePlatformSet(prev.hosts, snap.hosts) {
 		// The deployment's platform name set moved: a wildcard parent may
 		// have appeared for an account homed elsewhere (#300). Off this
@@ -922,7 +1012,7 @@ func (m *homeMap) run(stop <-chan struct{}) {
 		case <-tick.C:
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), homeMapTimeout)
-		err := m.Refresh(ctx)
+		err := m.poll(ctx)
 		cancel()
 		if err != nil {
 			errs++

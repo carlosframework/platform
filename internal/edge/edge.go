@@ -258,6 +258,10 @@ type Edge struct {
 	// this one and never the reverse. It is what the home map excludes its own
 	// hosts by; "" (bare `carlos edge`) leaves the map offering nothing.
 	box string
+	// changeWatch resolves the process's change-index watch (#336), handed
+	// down through WithChangeWatch. The cert mirror and the home map call it
+	// on every poll. nil, or a nil watch, keeps both on today's full reads.
+	changeWatch func() *release.ChangeWatch
 	// homes, when non-nil, is the mirror of control/edges/ plus the mesh keys
 	// (homemap.go): who homes a host this box does not serve, and what proves
 	// an inbound hop. Atomic because it is armed in RunWithActivatorReady after
@@ -325,6 +329,19 @@ func WithIssuerContender(c func() bool) RunOption { return func(e *Edge) { e.con
 // edge that cannot recognise its own hosts must not hand out dial targets.
 // See homemap.go.
 func WithBoxLabel(label string) RunOption { return func(e *Edge) { e.box = label } }
+
+// WithChangeWatch hands the edge the agent's change-index watch (#336) as a
+// function, called on every cert-mirror and home-map poll. A function and
+// not the watch itself, because the agent may arm its watch after the edge
+// has started (armChangeIndex runs on a goroutine on some boxes), and an
+// edge holding a nil captured at start would stay disarmed for the life of
+// the process. One watch per process, the agent's: the edge never arms one
+// of its own, so CARLOS_CHANGE_INDEX and the fleet-box exclusion stay
+// decided in one place. The function, or the watch it returns, nil keeps
+// both loops on today's full reads.
+func WithChangeWatch(w func() *release.ChangeWatch) RunOption {
+	return func(e *Edge) { e.changeWatch = w }
+}
 
 // WithEdgeDoor asks for the edge-local door (door.go, #175 P7) on the unix
 // socket at path, presenting publicAddr, the box's public address, as the
@@ -3404,13 +3421,15 @@ func enableStaticFromEnv(e *Edge, dataDir string) error {
 	}
 	var store release.Store
 	if bucket != "" {
-		s, err := release.NewS3Store(context.Background(), bucket)
+		s, err := release.NewDeploymentS3Store(context.Background(), bucket)
 		if err != nil {
 			return err
 		}
 		store = s
 	} else {
-		store = release.NewDirStore(dir)
+		ds := release.NewDirStore(dir)
+		ds.EnableChangeIndex()
+		store = ds
 	}
 	e.EnableStatic(store, pub, filepath.Join(dataDir, "static"))
 	// The process's one ratchet for this directory (Task 8): the agent's

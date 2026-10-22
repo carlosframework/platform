@@ -139,6 +139,62 @@ type passConfig struct {
 	// tags is "<acct>/<app>" -> release version -> its newest semver tag, read
 	// once per pass for apps with a route under a major setting.
 	tags map[string]map[string]string
+
+	// pointerGate is WithPointerGate's gate; nil (every caller but the
+	// agent's fast sweep) reads every group's pointer, as before.
+	pointerGate PointerGate
+}
+
+// PointerGate lets a caller skip a channel pointer read that cannot have
+// anything new (S3 change-index design §5). PassFilter asks it once per
+// (account, app, channel) group, with the group's routes this pass would
+// adopt. skip true leaves the whole group out of this pass: no pointer read
+// and no adoption, exactly as if extra had refused its routes. Otherwise
+// read, when non-nil, is called once with the outcome of the group's read:
+// the verified pointer, or the read's error or the ratchet's refusal.
+type PointerGate func(acct, app, channel string, routes []registry.Route) (skip bool, read func(ptr *ChannelPointer, err error))
+
+// WithPointerGate arms g for this pass. The agent's fast sweep passes one
+// that skips settled canary groups whose app scope has not moved.
+func WithPointerGate(g PointerGate) PassOption {
+	return func(c *passConfig) { c.pointerGate = g }
+}
+
+// gatePointers asks cfg.pointerGate about every group adopts admits, and
+// returns adopts narrowed to the groups it did not skip, with each kept
+// group's read callback.
+func (cfg *passConfig) gatePointers(routes []registry.Route, adopts func(registry.Route) bool) (func(registry.Route) bool, map[[3]string]func(*ChannelPointer, error)) {
+	if cfg.pointerGate == nil {
+		return adopts, nil
+	}
+	groupOf := func(rt registry.Route) [3]string { return [3]string{RouteAccount(rt), rt.App, routeChannel(rt)} }
+	groups := map[[3]string][]registry.Route{}
+	var order [][3]string
+	for _, rt := range routes {
+		if !adopts(rt) {
+			continue
+		}
+		k := groupOf(rt)
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], rt)
+	}
+	reads := map[[3]string]func(*ChannelPointer, error){}
+	skipped := map[[3]string]bool{}
+	for _, k := range order {
+		skip, read := cfg.pointerGate(k[0], k[1], k[2], groups[k])
+		switch {
+		case skip:
+			skipped[k] = true
+		case read != nil:
+			reads[k] = read
+		}
+	}
+	if len(skipped) == 0 {
+		return adopts, reads
+	}
+	return func(rt registry.Route) bool { return adopts(rt) && !skipped[groupOf(rt)] }, reads
 }
 
 // WithRunningVersion retains root's verified running build through a repoint.
@@ -584,6 +640,9 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	adopts := func(rt registry.Route) bool {
 		return (Adoptable(rt) || SidecarAdoptable(rt)) && (extra == nil || extra(rt))
 	}
+	// WithPointerGate: a skipped group leaves the pass before anything is
+	// selected for it.
+	adopts, pointerRead := cfg.gatePointers(routes, adopts)
 	selected := make(map[string]hostwrite.Work, len(routes))
 	cfg.historySelected = make(map[string]historySelection)
 	for _, rt := range routes {
@@ -688,7 +747,11 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			continue
 		}
 		ptr, err := Channel(ctx, s, pub, k.acct, k.app, k.channel)
+		read := pointerRead[[3]string{k.acct, k.app, k.channel}]
 		if err != nil {
+			if read != nil {
+				read(nil, err)
+			}
 			pointers[k] = nil // resolved-and-failed: don't retry per host
 			if errors.Is(err, os.ErrNotExist) {
 				// SKIP, never abort: one app with no pointer must not stop
@@ -732,9 +795,15 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		// Any error from Admit refuses the pointer, ErrRatchetUnpersisted
 		// included, not only ErrPointerWithoutDigests.
 		if rerr := cfg.ratchet.Admit(k.acct, ptr); rerr != nil {
+			if read != nil {
+				read(nil, rerr)
+			}
 			pointers[k] = nil // refused: the group keeps what it has
 			fmt.Printf("  %s/%s/%s: channel pointer refused: %v\n", k.acct, k.app, k.channel, rerr)
 			continue
+		}
+		if read != nil {
+			read(ptr, nil)
 		}
 		pointers[k] = ptr
 	}

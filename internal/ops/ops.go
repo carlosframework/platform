@@ -336,10 +336,12 @@ func boxLabel() string {
 // quietly.
 func openDeployStore(ctx context.Context) (release.Store, error) {
 	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
-		return release.NewS3Store(ctx, b)
+		return release.NewDeploymentS3Store(ctx, b)
 	}
 	if d := os.Getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
-		return release.NewDirStore(d), nil
+		ds := release.NewDirStore(d)
+		ds.EnableChangeIndex()
+		return ds, nil
 	}
 	return nil, errors.New("neither CARLOS_DEPLOYMENT_BUCKET nor CARLOS_DEPLOYMENT_DIR is set")
 }

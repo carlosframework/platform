@@ -126,7 +126,10 @@ func steeringPass(ctx context.Context, s release.Store, converge func(context.Co
 	if err != nil {
 		return err
 	}
-	routes, err := steeredRoutesFromRecords(ctx, s)
+	// The records through the record view when the change index is armed
+	// and the view can vouch; the bucket otherwise (viewStore).
+	rs, _, _ := viewStore(ctx, s)
+	routes, err := steeredRoutesFromRecords(ctx, rs)
 	if err != nil {
 		return err
 	}

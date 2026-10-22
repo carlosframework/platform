@@ -663,7 +663,7 @@ func claimWriterInventory(s *Server) map[string]bool {
 			inv[prefix+name] = true
 		}
 	}
-	methods("bucket/", s.cfg.Releases, "Get", "List", "ListDirs", "Open", "ListMod", "ListSizes", "ListPage", "BucketShapedListDirs")
+	methods("bucket/", s.cfg.Releases, "Get", "List", "ListDirs", "Open", "ListMod", "ListSizes", "ListPage", "BucketShapedListDirs", "GetIfChanged", "ListETags")
 	methods("versioned/", s.cfg.DBVersions, "ListVersions", "OpenVersion", "GetVersion", "OpenVersionRange")
 	for _, b := range []struct {
 		surface string

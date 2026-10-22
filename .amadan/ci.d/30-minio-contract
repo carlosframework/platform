@@ -388,4 +388,34 @@ if ! grep -q '^--- PASS: TestT4StorageProbeMinio (' "$out2"; then
 	exit 1
 fi
 
+# The change index (S3 change-index design §3, §6): release.S3Store against
+# the same server. A 304 on a current ETag, an ETag listing that agrees with
+# Get, and the index bump through every mutation path are the server's
+# behaviour; no fake client shows them. Same rule again: the test skips
+# without CARLOS_MINIO_TEST, so its PASS line has to appear.
+out3=$rundir/test-s3store.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MINIO_SCOPED_KEY=scopeduser \
+	MINIO_SCOPED_SECRET=scopedsecret1 \
+	MINIO_BUCKET=contract-bucket \
+	go test ./internal/release/ -run TestS3StoreMinioContract -count=1 -v >"$out3" 2>&1
+test_status=$?
+set -e
+
+cat "$out3"
+
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+
+if ! grep -q '^--- PASS: TestS3StoreMinioContract (' "$out3"; then
+	echo >&2
+	echo "the S3Store contract test did not PASS: it was skipped, filtered out, or renamed." >&2
+	echo "It skips unless CARLOS_MINIO_TEST=1. Check the env block above and that" >&2
+	echo "TestS3StoreMinioContract still exists in internal/release." >&2
+	exit 1
+fi
+
 echo "minio contract: PASS"

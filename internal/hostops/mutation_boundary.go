@@ -50,6 +50,8 @@ var (
 	_ release.ModLister          = (*mutationBoundary)(nil)
 	_ release.SizeLister         = (*mutationBoundary)(nil)
 	_ release.PageLister         = (*mutationBoundary)(nil)
+	_ release.ConditionalGetter  = (*mutationBoundary)(nil)
+	_ release.ETagLister         = (*mutationBoundary)(nil)
 	_ release.BucketListDirs     = (*mutationBoundary)(nil)
 )
 
@@ -133,6 +135,19 @@ func (s *mutationBoundary) ListSizes(ctx context.Context, prefix string) ([]rele
 func (s *mutationBoundary) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
 	if l, ok := s.raw.(release.PageLister); ok {
 		return l.ListPage(ctx, prefix, startAfter, limit)
+	}
+	return nil, ErrContract
+}
+
+func (s *mutationBoundary) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	if g, ok := s.raw.(release.ConditionalGetter); ok {
+		return g.GetIfChanged(ctx, key, etag)
+	}
+	return nil, "", false, ErrContract
+}
+func (s *mutationBoundary) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	if l, ok := s.raw.(release.ETagLister); ok {
+		return l.ListETags(ctx, prefix)
 	}
 	return nil, ErrContract
 }

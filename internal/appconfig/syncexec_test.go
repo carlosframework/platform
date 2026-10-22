@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2644,5 +2645,93 @@ func TestSyncExecAcksDeliveredOnWake(t *testing.T) {
 	}
 	if a := acks[0]; !a.Hibernating || a.Restarted || a.RestartError != "" {
 		t.Fatalf("ack = %+v, want delivered on wake: Hibernating, not restarted, no error", a)
+	}
+}
+
+// keyReadStore records every key and prefix a pass reads through it.
+type keyReadStore struct {
+	release.Store
+	mu   sync.Mutex
+	read []string
+}
+
+func (s *keyReadStore) note(k string) { s.mu.Lock(); s.read = append(s.read, k); s.mu.Unlock() }
+
+func (s *keyReadStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.note(key)
+	return s.Store.Get(ctx, key)
+}
+
+func (s *keyReadStore) List(ctx context.Context, prefix string) ([]string, error) {
+	s.note(prefix)
+	return s.Store.List(ctx, prefix)
+}
+
+func (s *keyReadStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	s.note(prefix)
+	return s.Store.ListDirs(ctx, prefix)
+}
+
+// TestSyncExecWithRouteFilter pins the scoped config pass the agent runs
+// when the change index says one app moved (S3 change-index design §4.5):
+// a route the filter leaves out is not in scope, so nothing is read for it,
+// its file is left exactly as it is (neither rewritten nor reaped), and the
+// routes the filter keeps converge as on a full pass.
+func TestSyncExecWithRouteFilter(t *testing.T) {
+	t.Parallel()
+	ctx, base, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	for _, app := range []string{"shop", "cafe"} {
+		if err := SetEnv(ctx, base, "bab", app, map[string]string{"APP": app}); err != nil {
+			t.Fatalf("SetEnv %s: %v", app, err)
+		}
+	}
+	if err := SetExecDelivery(ctx, base, "bab", "cafe", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "shop.example.com", Kind: "instance", App: "shop", Account: "bab", Status: "ready", Socket: "/run/carlos/shop.sock"},
+		{Host: "cafe.example.com", Kind: "instance", App: "cafe", Account: "bab", Status: "ready", Socket: "/run/carlos/cafe.sock"},
+		// The addr shape: its opt-in is read before the resolution loop.
+		{Host: "cafe-addr.example.com", Kind: "instance", App: "cafe", Account: "bab", Status: "ready", Addr: "127.0.0.1:8444"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	stale := filepath.Join(dd, "cafe.example.com.config.env")
+	if err := os.WriteFile(stale, []byte("OLD=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &keyReadStore{Store: base}
+	keep := WithRouteFilter(func(rt registry.Route) bool { return rt.App != "cafe" })
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error { bounced = append(bounced, h); return nil }, "", nil, keep); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	var shopRead bool
+	for _, k := range s.read {
+		if strings.HasPrefix(k, "apps/bab/cafe/") {
+			t.Errorf("the filtered pass read %s, under an app the filter left out", k)
+		}
+		shopRead = shopRead || strings.HasPrefix(k, "apps/bab/shop/")
+	}
+	if !shopRead {
+		t.Fatalf("the pass read nothing for shop (%v): the witness pinned nothing", s.read)
+	}
+	if got, err := os.ReadFile(filepath.Join(dd, "shop.example.com.config.env")); err != nil || string(got) != "APP=shop\n" {
+		t.Fatalf("shop's file = %q, %v; want APP=shop", got, err)
+	}
+	if got, err := os.ReadFile(stale); err != nil || string(got) != "OLD=1\n" {
+		t.Fatalf("cafe's file = %q, %v; a route the filter leaves out keeps its file as it is", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dd, "cafe-addr.example.com.config.env")); !os.IsNotExist(err) {
+		t.Fatalf("cafe's addr route got a file from a pass that left it out: %v", err)
+	}
+	if !slices.Equal(bounced, []string{"shop.example.com"}) {
+		t.Fatalf("bounced %v, want only shop.example.com", bounced)
 	}
 }

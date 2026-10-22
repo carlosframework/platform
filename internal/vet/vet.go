@@ -223,14 +223,16 @@ func Run(args []string) {
 // set, else a directory store at CARLOS_DEPLOYMENT_DIR.
 func openStore() release.Store {
 	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
-		s, err := release.NewS3Store(context.Background(), b)
+		s, err := release.NewDeploymentS3Store(context.Background(), b)
 		if err != nil {
 			log.Fatal(err)
 		}
 		return s
 	}
 	if d := os.Getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
-		return release.NewDirStore(d)
+		ds := release.NewDirStore(d)
+		ds.EnableChangeIndex()
+		return ds
 	}
 	log.Fatal("set CARLOS_DEPLOYMENT_BUCKET (S3) or CARLOS_DEPLOYMENT_DIR (local)")
 	return nil

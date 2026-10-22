@@ -375,7 +375,13 @@ const refreshBudget = 20 * time.Second
 // call did not reach, wrapping round (ruling R-REFRESH-ROTATE): a box whose
 // budget runs out every pass reaches every host in turn, rather than
 // leaving the same tail unread (and its app unprunable) forever.
-func (b *buildStates) refreshAll(ctx context.Context) int {
+func (b *buildStates) refreshAll(ctx context.Context) int { return b.refreshKept(ctx, nil) }
+
+// refreshKept is refreshAll over the rows keep accepts (nil: every row): the
+// scoped pass refreshes only the hosts of the apps that moved (S3
+// change-index design §4.5). A filtered call neither reads nor moves the
+// rotation point, which stays the full refresh's.
+func (b *buildStates) refreshKept(ctx context.Context, keep func(registry.Route) bool) int {
 	budget := b.budget
 	if budget <= 0 {
 		budget = refreshBudget
@@ -389,23 +395,28 @@ func (b *buildStates) refreshAll(ctx context.Context) int {
 	}
 	var hosts []string
 	for _, rt := range routes {
-		if keepsBuildState(rt, b.claims != nil) {
+		if keepsBuildState(rt, b.claims != nil) && (keep == nil || keep(rt)) {
 			hosts = append(hosts, rt.Host)
 		}
 	}
 	sort.Strings(hosts)
-	b.mu.Lock()
-	start := sort.SearchStrings(hosts, b.resume)
-	b.mu.Unlock()
+	start := 0
+	if keep == nil {
+		b.mu.Lock()
+		start = sort.SearchStrings(hosts, b.resume)
+		b.mu.Unlock()
+	}
 	if start >= len(hosts) {
 		start = 0
 	}
 	hosts = append(hosts[start:len(hosts):len(hosts)], hosts[:start]...)
 	for i, host := range hosts {
 		if ctx.Err() != nil {
-			b.mu.Lock()
-			b.resume = host
-			b.mu.Unlock()
+			if keep == nil {
+				b.mu.Lock()
+				b.resume = host
+				b.mu.Unlock()
+			}
 			skipped := len(hosts) - i
 			log.Printf("agent: build state refresh: the %s budget ran out; %d of %d hosts not reached keep their last copy", budget, skipped, len(hosts))
 			return skipped

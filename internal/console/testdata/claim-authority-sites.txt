@@ -1,6 +1,6 @@
 ../../cmd/console/main.go|openServeDB|console.OpenGated(envOr("CONSOLE_DB", "/data/console/console.db"))
 ../../cmd/console/main.go|openStore|release.NewDirStore(d)
-../../cmd/console/main.go|openStore|release.NewS3Store(context.Background(), b)
+../../cmd/console/main.go|openStore|release.NewDeploymentS3Store(context.Background(), b)
 ../../cmd/console/main.go|serve|lease.NewVersionedS3(context.Background(), buckets)
 ../../cmd/console/main.go|serve|release.NewS3StoreIn(context.Background(), dbBucket, dbRegion)
 ../../cmd/console/main.go|storeBackend|objstore.NewAWSProvisioner(context.Background(), region, endpoint, boundary)

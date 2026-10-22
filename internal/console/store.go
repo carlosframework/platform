@@ -2616,6 +2616,33 @@ FROM audit WHERE account_id = ? AND app = ? ORDER BY id DESC LIMIT ?`, accountID
 	return out, rows.Err()
 }
 
+// AppRef names one app by its account's sqid, as the bucket keys it.
+type AppRef struct{ Sqid, App string }
+
+// AppsWithActionSince answers, once each, every (account, app) with an audit
+// row of action stamped at or after since. The run sweep's orphan
+// housekeeping lists runs/ only for apps with a recent run-start (S3
+// change-index design §4.6). A plain read, like Events.
+func (s *Store) AppsWithActionSince(action string, since time.Time) ([]AppRef, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT accounts.sqid, audit.app
+FROM audit JOIN accounts ON accounts.id = audit.account_id
+WHERE audit.action = ? AND audit.created_at >= ?
+ORDER BY accounts.sqid, audit.app`, action, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AppRef
+	for rows.Next() {
+		var r AppRef
+		if err := rows.Scan(&r.Sqid, &r.App); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // ---- keys -------------------------------------------------------------------
 
 // SigningKey returns the console's long-lived envelope-signing key (ECDSA

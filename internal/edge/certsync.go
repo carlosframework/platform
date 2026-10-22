@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -521,6 +522,33 @@ type certMirror struct {
 	// latches (region HA spec 2 §6); nil without region HA.
 	health *lbhealth.State
 
+	// watch resolves the process's change-index watch (#336), handed down by
+	// the agent through WithChangeWatch and read on every poll: the agent
+	// arms its watch on its own schedule, possibly after the edge starts.
+	// nil, or a nil watch, is today's mirror: every poll a full Refresh.
+	// now is the poll's clock (nil is time.Now; tests inject one).
+	watch func() *release.ChangeWatch
+	now   func() time.Time
+	// watchTimeout bounds the poll of the watch (0 is
+	// release.ChangeIndexPollTimeout; tests shorten it).
+	watchTimeout time.Duration
+
+	// Guarded by refreshMu: what the published snapshot was read at.
+	// etags is each entry's ETag as its Get returned it ("" = unknown, read
+	// it again); lastFull is the last full rebuild that landed and fullAge
+	// the jittered backstop after which the next poll rebuilds in full;
+	// actedGen is the control/certs generation, captured BEFORE the read,
+	// that the snapshot is known to reflect (actedOK false = no such
+	// generation: the watch could not vouch, or some object went unread).
+	etags    map[string]string
+	lastFull time.Time
+	fullAge  time.Duration
+	actedGen uint64
+	actedOK  bool
+	// localPending: the last copy into the local cache left entries it
+	// could not write; an unchanged poll retries it from the snapshot.
+	localPending bool
+
 	// synced remembers, per name, the mirrored bytes last reconciled into the
 	// local cache, so a steady state costs no local I/O at all.
 	syncMu sync.Mutex
@@ -552,6 +580,7 @@ func (e *Edge) newCertMirror(local autocert.Cache) *certMirror {
 	}
 	m := newCertMirror(e.staticStore, local)
 	m.health = e.lbHealth
+	m.watch = e.changeWatch
 	m.gated = func() bool {
 		_, held := e.issuerGate()
 		return !held
@@ -615,10 +644,12 @@ func newCertMirror(s release.Store, local autocert.Cache) *certMirror {
 	}
 }
 
-// Refresh rebuilds the whole map from one list plus a get per key. No delta
-// cleverness: the prefix holds one small object per host and renewals are
-// rare, and a full rebuild is what makes a withdrawn entry (a spent challenge
-// token) actually leave.
+// Refresh rebuilds the whole map from one list plus a get per key. It is the
+// boot read before the listeners bind, every poll while the change index is
+// disarmed, and the armed loop's backstop and "unknown" read (poll, #336).
+// A rebuild from the listing is what makes a withdrawn entry (a spent
+// challenge token) actually leave; poll's changed-only read builds from a
+// listing too, for the same reason.
 //
 // An error leaves the last-good snapshot in place and is returned for the
 // caller to log. That is the edge's standing degrade-not-die posture, and it
@@ -627,14 +658,23 @@ func newCertMirror(s release.Store, local autocert.Cache) *certMirror {
 func (m *certMirror) Refresh(ctx context.Context) error {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
+	return m.refreshFull(ctx)
+}
+
+// refreshFull is Refresh's body, under refreshMu.
+func (m *certMirror) refreshFull(ctx context.Context) error {
+	// The generation this read will reflect, captured BEFORE the list: a
+	// write that lands during the read leaves control/certs moved past it,
+	// so the next poll looks again (#336). Without a usable watch there is
+	// none, and the next poll cannot skip.
+	gen, genOK := m.certsGen()
 	keys, err := m.s.List(ctx, certPrefix)
 	if err != nil {
 		return fmt.Errorf("list %s: %w", certPrefix, err)
 	}
 	prev := m.snapshot()
 	next := make(map[string][]byte, len(keys))
-	var tried, failed int
-	var lastErr error
+	etags := make(map[string]string, len(keys))
 
 	// The eligible names first, then their bodies CONCURRENTLY. The fetch is
 	// one round trip per object and the objects are independent, so doing
@@ -655,10 +695,7 @@ func (m *certMirror) Refresh(ctx context.Context) error {
 	// box pays count x latency, so each new published cert moves every box
 	// closer to the same cliff. us-east-1 at ~75ms is about a third of the
 	// way there at today's count.
-	type fetch struct {
-		key, name string
-	}
-	var items []fetch
+	var items []certFetch
 	for _, key := range keys {
 		name, ok := strings.CutPrefix(key, certPrefix)
 		// publishableCertName is the same filter the publish side applies:
@@ -667,15 +704,144 @@ func (m *certMirror) Refresh(ctx context.Context) error {
 		if !ok || !publishableCertName(name) {
 			continue
 		}
-		items = append(items, fetch{key: key, name: name})
+		items = append(items, certFetch{key: key, name: name})
 	}
-	tried = len(items)
+	tried := len(items)
+	failed, lastErr := applyCertFetches(items, m.fetchCerts(ctx, items), prev, next, etags)
+	if tried > 0 && failed == tried {
+		// Nothing at all could be read: that is a bucket fault, not an object
+		// fault, and it is reported like a failed List — last-good stands.
+		return fmt.Errorf("get %s*: every one of %d object(s) failed, last: %w", certPrefix, tried, lastErr)
+	}
+	if failed > 0 {
+		m.logPartialPoll(failed, tried, lastErr)
+	}
+	m.publish(ctx, prev, next, etags)
+	// A partial rebuild still counts as the full rebuild: the objects it
+	// could not read carry an unknown ETag, so the next poll's changed-only
+	// read fetches exactly those again. It reflects no generation, though,
+	// so that next poll cannot skip.
+	m.lastFull, m.fullAge = m.clock(), jitteredBackstop()
+	m.actedGen, m.actedOK = gen, genOK && failed == 0
+	return nil
+}
 
-	type result struct {
-		body []byte
-		err  error
+// poll is the 30s loop's refresh (#336). Disarmed, it is Refresh. Armed, it
+// polls the change index (a 304 when nothing moved, one GET either way) and
+// then does the least that keeps the snapshot current:
+//
+//   - nothing, when control/certs has not moved since the generation the
+//     snapshot reflects and the last full rebuild is younger than the
+//     jittered backstop;
+//   - a changed-only read (refreshChanged) when it has moved;
+//   - today's full Refresh when the watch cannot vouch for the scope (the
+//     index unreadable: "unknown", never "unchanged"), when no full rebuild
+//     has landed yet, or at the backstop.
+//
+// Poll's moved list is not consulted: the watch is shared with the agent's
+// tick and record view, so whichever polls first consumes it. Generations
+// are compared with the one this mirror last acted on instead.
+func (m *certMirror) poll(ctx context.Context) error {
+	w := m.changeWatch()
+	if w == nil {
+		return m.Refresh(ctx)
 	}
-	results := make([]result, len(items))
+	// Bounded on its own: the watch is shared, and a hung index GET from
+	// another caller holds its poll lock. Any error, giving up on that lock
+	// included, is "unknown": a full read, as before the index.
+	_, perr := pollWatch(ctx, w, m.watchTimeout)
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	gen, ok := w.Gen(certScope)
+	switch {
+	case perr != nil, !ok, m.lastFull.IsZero(), !m.clock().Before(m.lastFull.Add(m.fullAge)):
+		return m.refreshFull(ctx)
+	case m.actedOK && gen == m.actedGen:
+		// Nothing moved in the bucket, but a copy into the local cache
+		// that failed is retried from the snapshot already held: no
+		// bucket read (final review R1, finding 7).
+		if m.localPending {
+			m.localPending = m.syncLocal(ctx, m.snapshot())
+		}
+		return nil
+	}
+	return m.refreshChanged(ctx, gen)
+}
+
+// refreshChanged rebuilds the snapshot from one ETag listing plus a get per
+// new or rewritten object, under refreshMu. gen is the control/certs
+// generation captured before the listing. It keeps every guarantee of the
+// full rebuild:
+//
+//   - a key absent from the listing (a spent challenge token) is absent from
+//     the new snapshot, because the snapshot is built from the listing;
+//   - a failed get of a changed object carries the previous copy forward
+//     with an unknown ETag, so the next poll fetches it again, and is never
+//     a failed poll, even when it is the only object that changed;
+//   - the new snapshot is built whole and swapped in by publish, which also
+//     copies changed material into the local cache and wakes the wildcard
+//     manager, exactly as Refresh does.
+//
+// A store without the ETag listing, or a listing that fails, is "unknown":
+// today's full Refresh runs instead.
+func (m *certMirror) refreshChanged(ctx context.Context, gen uint64) error {
+	lister, ok := m.s.(release.ETagLister)
+	if !ok {
+		return m.refreshFull(ctx)
+	}
+	listed, err := lister.ListETags(ctx, certPrefix)
+	if err != nil {
+		return m.refreshFull(ctx)
+	}
+	prev := m.snapshot()
+	next := make(map[string][]byte, len(listed))
+	etags := make(map[string]string, len(listed))
+	var items []certFetch
+	for _, le := range listed {
+		name, ok := strings.CutPrefix(le.Key, certPrefix)
+		if !ok || !publishableCertName(name) {
+			continue
+		}
+		if was := m.etags[name]; was != "" && was == le.ETag {
+			if body, ok := prev.entries[name]; ok {
+				next[name], etags[name] = body, was
+				continue
+			}
+		}
+		items = append(items, certFetch{key: le.Key, name: name})
+	}
+	tried := len(items)
+	failed, lastErr := applyCertFetches(items, m.fetchCerts(ctx, items), prev, next, etags)
+	// No "every object failed" rule here, unlike Refresh: the listing just
+	// answered, so the bucket is up, and a changed-only read is often ONE
+	// object. Treating that one failure as a bucket fault would turn a single
+	// unreadable key into a failed poll until the backstop, holding back
+	// every deletion in the listing and the loop's backfill with it. The
+	// failed objects carry their previous copies with unknown ETags and the
+	// generation stays unacted, so the next poll reads them again.
+	if failed > 0 {
+		m.logPartialPoll(failed, tried, lastErr)
+	}
+	m.publish(ctx, prev, next, etags)
+	m.actedGen, m.actedOK = gen, failed == 0
+	return nil
+}
+
+// certFetch is one object a refresh reads; certFetchResult its outcome.
+type certFetch struct {
+	key, name string
+}
+
+type certFetchResult struct {
+	body []byte
+	etag string
+	err  error
+}
+
+// fetchCerts gets every item's body, at most certRefreshConcurrency at once,
+// and returns the results in item order.
+func (m *certMirror) fetchCerts(ctx context.Context, items []certFetch) []certFetchResult {
+	results := make([]certFetchResult, len(items))
 	// A fixed pool pulling indices off a channel, NOT a goroutine per object
 	// parked on a semaphore. The distinction only shows up at scale, and it is
 	// the whole point of having a bound: goroutine-per-object costs one stack
@@ -696,8 +862,8 @@ func (m *certMirror) Refresh(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			for i := range idx {
-				body, _, err := m.s.Get(ctx, items[i].key)
-				results[i] = result{body: body, err: err}
+				body, etag, err := m.s.Get(ctx, items[i].key)
+				results[i] = certFetchResult{body: body, etag: etag, err: err}
 			}
 		}()
 	}
@@ -706,58 +872,64 @@ func (m *certMirror) Refresh(ctx context.Context) error {
 		case idx <- i:
 		case <-ctx.Done():
 			// Leaves results[i:] zero — a nil body with a nil error, which
-			// the apply loop below reads as a successful empty get. Set the
+			// the apply loop reads as a successful empty get. Set the
 			// context's error on the rest so they take the failed-get branch
 			// and carry the previous copy forward instead.
 			for j := i; j < len(items); j++ {
-				results[j] = result{err: ctx.Err()}
+				results[j] = certFetchResult{err: ctx.Err()}
 			}
 			close(idx)
 			wg.Wait()
-			goto apply
+			return results
 		}
 	}
 	close(idx)
 	wg.Wait()
-apply:
+	return results
+}
 
+// applyCertFetches folds fetched bodies into next (and their ETags into
+// etags), carrying prev's copy of any object that failed, and returns the
+// failure count and the last failure.
+func applyCertFetches(items []certFetch, results []certFetchResult, prev *certSnapshot, next map[string][]byte, etags map[string]string) (failed int, lastErr error) {
 	// Applied in key order, not completion order, so a partial poll reports
 	// the same lastErr whichever way the fetches happened to interleave.
 	for i, it := range items {
-		body, err := results[i].body, results[i].err
+		r := results[i]
 		switch {
-		case errors.Is(err, os.ErrNotExist):
+		case errors.Is(r.err, os.ErrNotExist):
 			// Raced a delete between the list and the get — a spent token. Not
 			// a fault; the entry is simply gone.
 			continue
-		case err != nil:
+		case r.err != nil:
 			// ONE bad object is not a bad poll. Aborting here would discard the
 			// whole rebuild — every unrelated cert that landed this tick with
 			// it — and skip syncLocal and the wildcard wake; a single
 			// permanently unreadable key would freeze the mirror forever. Carry
-			// the previous copy of this name forward and keep going.
+			// the previous copy of this name forward and keep going, with an
+			// unknown ETag so the next changed-only read fetches it again.
 			failed++
-			lastErr = err
+			lastErr = r.err
 			if body, ok := prev.entries[it.name]; ok {
-				next[it.name] = body
+				next[it.name], etags[it.name] = body, ""
 			}
 			continue
 		}
-		next[it.name] = body
+		next[it.name], etags[it.name] = r.body, r.etag
 	}
-	if tried > 0 && failed == tried {
-		// Nothing at all could be read: that is a bucket fault, not an object
-		// fault, and it is reported like a failed List — last-good stands.
-		return fmt.Errorf("get %s*: every one of %d object(s) failed, last: %w", certPrefix, tried, lastErr)
-	}
-	if failed > 0 {
-		m.logPartialPoll(failed, tried, lastErr)
-	}
+	return failed, lastErr
+}
+
+// publish swaps in the snapshot built from next, whole, and does what every
+// landed refresh does after it: the local cache copy-in, the health latch and
+// the wildcard wake. Under refreshMu.
+func (m *certMirror) publish(ctx context.Context, prev *certSnapshot, next map[string][]byte, etags map[string]string) {
 	snap := buildCertSnapshot(prev, next)
 	m.mu.Lock()
 	m.snap = snap
 	m.mu.Unlock()
-	m.syncLocal(ctx, snap)
+	m.etags = etags
+	m.localPending = m.syncLocal(ctx, snap)
 	// The local cache the handshake reads now holds what the bucket does:
 	// the certificate condition is met for good (§6). A later failed
 	// refresh keeps serving this copy and leaves the latch set.
@@ -767,7 +939,52 @@ apply:
 		// serving path in one poll instead of up to twelve hours.
 		m.wake()
 	}
-	return nil
+}
+
+// pollWatch polls w under a bound of its own (timeout, or
+// release.ChangeIndexPollTimeout when 0) inside ctx. The watch is shared with
+// the agent's tick, whose hung index GET would otherwise hold this loop, and
+// the health heartbeat it stamps, behind the watch's poll lock.
+func pollWatch(ctx context.Context, w *release.ChangeWatch, timeout time.Duration) ([]string, error) {
+	if timeout <= 0 {
+		timeout = release.ChangeIndexPollTimeout
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return w.Poll(pctx)
+}
+
+// certScope is the change-index scope every write under certPrefix bumps.
+const certScope = "control/certs"
+
+func (m *certMirror) changeWatch() *release.ChangeWatch {
+	if m.watch == nil {
+		return nil
+	}
+	return m.watch()
+}
+
+// certsGen is control/certs' generation as the watch last saw it, ok false
+// when there is no usable watch.
+func (m *certMirror) certsGen() (uint64, bool) {
+	if w := m.changeWatch(); w != nil {
+		return w.Gen(certScope)
+	}
+	return 0, false
+}
+
+func (m *certMirror) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+// jitteredBackstop is release.ChangeIndexBackstop jittered by up to 10% either
+// way (R3), drawn per full read so a fleet's rebuilds do not line up.
+func jitteredBackstop() time.Duration {
+	b := release.ChangeIndexBackstop
+	return b - b/10 + time.Duration(rand.Int64N(int64(b/5)+1))
 }
 
 // logPartialPoll reports unreadable objects on the loop's own first-and-every-
@@ -908,7 +1125,7 @@ func (m *certMirror) run(stop <-chan struct{}) {
 		case <-tick.C:
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), certMirrorTimeout)
-		err := m.Refresh(ctx)
+		err := m.poll(ctx)
 		cancel()
 		if err != nil {
 			errs++
@@ -1209,10 +1426,11 @@ func plural(n int, one, many string) string {
 // litter nothing sweeps.
 //
 // Writes are best-effort and loud: a full disk must not stop the mirror from
-// SERVING what it already holds in memory.
-func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) {
+// SERVING what it already holds in memory. It reports whether any entry could
+// not be reconciled, so the armed poll can retry an unchanged snapshot.
+func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) (failedAny bool) {
 	if m.local == nil {
-		return
+		return false
 	}
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
@@ -1252,6 +1470,7 @@ func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) {
 			delete(m.synced, name)
 		}
 	}
+	return failed > 0
 }
 
 // errUnparseableEntry marks the one reconcile failure that is the ENTRY's

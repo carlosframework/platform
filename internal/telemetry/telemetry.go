@@ -107,18 +107,25 @@ type Resolved struct {
 // Resolve reads both levels and folds them over the defaults. A store
 // error fails the resolve; an absent object at either level is fine.
 func Resolve(ctx context.Context, s release.Store, sqid, app string) (Resolved, error) {
-	r := Resolved{LogLevel: LogLevelError, LogLevelFrom: "default", Count: CountOff, CountFrom: "default", Door: DoorOn, DoorFrom: "default"}
 	if s == nil {
-		return r, nil
+		return Fold(Settings{}, Settings{}), nil
 	}
 	acct, _, err := Read(ctx, s, AccountKey(sqid))
 	if err != nil {
-		return r, err
+		return Fold(Settings{}, Settings{}), err
 	}
 	appSt, _, err := Read(ctx, s, AppKey(sqid, app))
 	if err != nil {
-		return r, err
+		return Fold(Settings{}, Settings{}), err
 	}
+	return Fold(acct, appSt), nil
+}
+
+// Fold is Resolve over settings already read: the account level, then the
+// app level, over the built-in defaults. A reader that caches the two
+// objects (the box's switch pass) folds them here.
+func Fold(acct, appSt Settings) Resolved {
+	r := Resolved{LogLevel: LogLevelError, LogLevelFrom: "default", Count: CountOff, CountFrom: "default", Door: DoorOn, DoorFrom: "default"}
 	for _, lvl := range []struct {
 		from string
 		st   Settings
@@ -135,5 +142,5 @@ func Resolve(ctx context.Context, s release.Store, sqid, app string) (Resolved, 
 			}
 		}
 	}
-	return r, nil
+	return r
 }

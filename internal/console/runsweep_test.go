@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -555,5 +558,196 @@ func TestRunSweepReadsPastAnUnreadableRecordButDeletesNoOrphan(t *testing.T) {
 	fx.srv.runSweep(ctx, time.Now().Add(2*time.Minute))
 	if left := fx.left(old.ID); len(left) != 0 {
 		t.Fatalf("the orphan survived a full read: %q", left)
+	}
+}
+
+// listCountingStore is a DirStore with the change index on that records every
+// listing made through it, so a test can say which prefixes a pass walked.
+// Its embedded DirStore keeps every optional extension (conditional reads,
+// ETag listings, ModLister) a record view and the sweeps use.
+type listCountingStore struct {
+	*release.DirStore
+	mu    sync.Mutex
+	lists []string // "op prefix", in call order
+}
+
+func (c *listCountingStore) note(op, prefix string) {
+	c.mu.Lock()
+	c.lists = append(c.lists, op+" "+prefix)
+	c.mu.Unlock()
+}
+
+// taken returns the listings made since the last call and forgets them.
+func (c *listCountingStore) taken() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.lists
+	c.lists = nil
+	return out
+}
+
+func (c *listCountingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	c.note("List", prefix)
+	return c.DirStore.List(ctx, prefix)
+}
+
+func (c *listCountingStore) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
+	c.note("ListPage", prefix)
+	return c.DirStore.ListPage(ctx, prefix, startAfter, limit)
+}
+
+func (c *listCountingStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	c.note("ListDirs", prefix)
+	return c.DirStore.ListDirs(ctx, prefix)
+}
+
+func (c *listCountingStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	c.note("ListETags", prefix)
+	return c.DirStore.ListETags(ctx, prefix)
+}
+
+// indexedDeployment swaps fx's deployment store for a listCountingStore over the
+// same bucket, with the change index on, as the console's opener builds it.
+func indexedDeployment(t *testing.T, fx *consoleFixture) *listCountingStore {
+	t.Helper()
+	d, ok := fx.rel.(*deletableStore)
+	if !ok {
+		t.Fatalf("fixture store is %T", fx.rel)
+	}
+	ds := release.NewDirStore(d.root)
+	ds.EnableChangeIndex()
+	cs := &listCountingStore{DirStore: ds}
+	fx.rel, fx.srv.cfg.Releases = cs, cs
+	return cs
+}
+
+// armRecordView arms srv's record view over live, as cmd/console does with
+// CARLOS_CHANGE_INDEX=read, and runs the backstop's first rebuild.
+func armRecordView(t *testing.T, srv *Server, live release.Store) *provision.RecordView {
+	t.Helper()
+	v := provision.NewRecordView(live, release.NewChangeWatch(live))
+	if err := v.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv.recordView = v
+	return v
+}
+
+// runsListings keeps the listings under a runs/ prefix.
+func runsListings(lists []string) []string {
+	var out []string
+	for _, l := range lists {
+		if strings.Contains(l, "/runs/") {
+			out = append(out, l)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Armed, the run sweep reads its records from the record view: once the
+// view has caught up, a pass with nothing written lists nothing at all.
+// Disarmed, the same pass walks the bucket as before the index.
+func TestRunSweepReadsViewWhenArmed(t *testing.T) {
+	t.Parallel()
+	fx := runFixture(t)
+	cs := indexedDeployment(t, fx.consoleFixture)
+	ctx := context.Background()
+	id := fx.startRun(t)
+
+	cs.taken()
+	fx.srv.runSweepPass(ctx, time.Now(), false)
+	if lists := cs.taken(); len(lists) == 0 {
+		t.Fatal("a disarmed pass listed nothing: the counter does not see the walk")
+	}
+
+	armRecordView(t, fx.srv, cs)
+	// The expiry acts on the run the view holds, and its write bumps the
+	// app's scope, which the next pass's refresh re-reads.
+	fx.srv.runSweepPass(ctx, time.Now().Add(2*time.Minute), false)
+	if r := fx.record(t).ActiveRun; r == nil || r.ID != id || r.State != provision.RunExpired {
+		t.Fatalf("armed pass did not expire the run it read from the view: %+v", r)
+	}
+	fx.srv.runSweepPass(ctx, time.Now().Add(3*time.Minute), false)
+	cs.taken()
+	for i := 0; i < 2; i++ {
+		fx.srv.runSweepPass(ctx, time.Now().Add(4*time.Minute), false)
+	}
+	if lists := cs.taken(); len(lists) != 0 {
+		t.Fatalf("armed passes with nothing written listed the bucket: %q", lists)
+	}
+}
+
+// putAppRecord writes an instance record of app in the operator account.
+func putAppRecord(t *testing.T, s release.Store, app, host string) {
+	t.Helper()
+	rec := provision.Record{Schema: 1, Host: host, Slug: strings.Split(host, ".")[0], App: app, Account: release.OpsAccount,
+		Channel: "stable", CreatedAt: time.Now().UTC()}
+	if err := provision.CreateRecord(context.Background(), s, rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Between daily full sweeps, orphan housekeeping lists runs/ only for apps
+// with a run-start row in the last 48 hours (codex R2-1): shop ran an hour
+// ago, cafe never did, so only shop's runs/ is listed.
+func TestOrphanHousekeepingListsOnlyRecentRunApps(t *testing.T) {
+	t.Parallel()
+	fx := runFixture(t)
+	cs := indexedDeployment(t, fx.consoleFixture)
+	putAppRecord(t, cs, "cafe", "cafe.example.com")
+	now := time.Now()
+	if err := fx.st.RecordActivity(OpsAccountID, "shop", "alice@keymail.dev", Activity{Action: "run-start"}, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	armRecordView(t, fx.srv, cs)
+	fx.srv.lastOrphanFull = now.Add(-time.Hour)
+	cs.taken()
+	fx.srv.runSweepPass(context.Background(), now, true)
+	want := []string{"ListDirs " + runs.RunsPrefix(release.OpsAccount, "shop")}
+	if got := runsListings(cs.taken()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("runs/ listings %q, want %q", got, want)
+	}
+	if !fx.srv.lastOrphanFull.Equal(now.Add(-time.Hour)) {
+		t.Fatalf("a narrowed sweep moved the full sweep's clock to %s", fx.srv.lastOrphanFull)
+	}
+}
+
+// The first housekeeping after start, and then one a day, sweeps every app
+// with records, whatever the activity rows say.
+func TestOrphanHousekeepingFullSweepDaily(t *testing.T) {
+	t.Parallel()
+	fx := runFixture(t)
+	cs := indexedDeployment(t, fx.consoleFixture)
+	putAppRecord(t, cs, "cafe", "cafe.example.com")
+	armRecordView(t, fx.srv, cs)
+	ctx := context.Background()
+	all := []string{
+		"ListDirs " + runs.RunsPrefix(release.OpsAccount, "cafe"),
+		"ListDirs " + runs.RunsPrefix(release.OpsAccount, "shop"),
+	}
+	now := time.Now()
+
+	cs.taken()
+	fx.srv.runSweepPass(ctx, now, true)
+	if got := runsListings(cs.taken()); !reflect.DeepEqual(got, all) {
+		t.Fatalf("first housekeeping listed %q, want every app with records %q", got, all)
+	}
+	if !fx.srv.lastOrphanFull.Equal(now) {
+		t.Fatalf("lastOrphanFull = %s after a full sweep at %s", fx.srv.lastOrphanFull, now)
+	}
+
+	fx.srv.runSweepPass(ctx, now.Add(10*time.Minute), true)
+	if got := runsListings(cs.taken()); len(got) != 0 {
+		t.Fatalf("housekeeping with no recent run listed %q", got)
+	}
+
+	later := now.Add(orphanFullSweepEvery + time.Minute)
+	fx.srv.runSweepPass(ctx, later, true)
+	if got := runsListings(cs.taken()); !reflect.DeepEqual(got, all) {
+		t.Fatalf("a day later housekeeping listed %q, want %q", got, all)
+	}
+	if !fx.srv.lastOrphanFull.Equal(later) {
+		t.Fatalf("lastOrphanFull = %s, want %s", fx.srv.lastOrphanFull, later)
 	}
 }

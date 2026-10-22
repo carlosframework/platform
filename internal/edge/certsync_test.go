@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1949,5 +1950,506 @@ func TestCertMirrorRefreshFetchesConcurrently(t *testing.T) {
 		if _, ok := m.Cert(fmt.Sprintf("host%02d.example.com", i)); !ok {
 			t.Fatalf("host%02d.example.com missing from the mirror", i)
 		}
+	}
+}
+
+// ---- #336: the change index gates the mirror's reads -------------------------
+
+// changeIndexStore is a DirStore with the change index on that records every
+// read by method and key. Embedding the concrete store forwards
+// ConditionalGetter and ETagLister, so the mirror and the watch see the store
+// production hands them, and every write bumps its scope as in production.
+type changeIndexStore struct {
+	*release.DirStore
+	mu      sync.Mutex
+	calls   []string
+	failGet string // Get of exactly this key fails
+	// block, when set, parks every GetIfChanged until it is closed: a hung
+	// index GET holding the shared watch's poll lock. entered says one has.
+	block   chan struct{}
+	entered chan struct{}
+}
+
+// blockIndex makes the next index reads hang; closing the returned channel
+// (done at cleanup too) releases them.
+func (s *changeIndexStore) blockIndex(t *testing.T) (entered <-chan struct{}, release func()) {
+	t.Helper()
+	s.mu.Lock()
+	s.block, s.entered = make(chan struct{}), make(chan struct{}, 16)
+	block, ent := s.block, s.entered
+	s.mu.Unlock()
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.block = nil
+			s.mu.Unlock()
+			close(block)
+		})
+	}
+	t.Cleanup(release)
+	return ent, release
+}
+
+func (s *changeIndexStore) setFailGet(key string) { s.mu.Lock(); s.failGet = key; s.mu.Unlock() }
+
+func newChangeIndexStore(t *testing.T) *changeIndexStore {
+	t.Helper()
+	d := release.NewDirStore(t.TempDir())
+	d.EnableChangeIndex()
+	return &changeIndexStore{DirStore: d}
+}
+
+func (s *changeIndexStore) note(method, key string) {
+	s.mu.Lock()
+	s.calls = append(s.calls, method+" "+key)
+	s.mu.Unlock()
+}
+
+func (s *changeIndexStore) reset() { s.mu.Lock(); s.calls = nil; s.mu.Unlock() }
+
+// count is how many recorded calls of method name a key under prefix.
+func (s *changeIndexStore) count(method, prefix string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, c := range s.calls {
+		if strings.HasPrefix(c, method+" "+prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *changeIndexStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.note("Get", key)
+	s.mu.Lock()
+	fail := s.failGet != "" && s.failGet == key
+	s.mu.Unlock()
+	if fail {
+		return nil, "", errors.New("get refused")
+	}
+	return s.DirStore.Get(ctx, key)
+}
+
+func (s *changeIndexStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	s.note("GetIfChanged", key)
+	s.mu.Lock()
+	block, entered := s.block, s.entered
+	s.mu.Unlock()
+	if block != nil {
+		entered <- struct{}{}
+		<-block
+	}
+	return s.DirStore.GetIfChanged(ctx, key, etag)
+}
+
+func (s *changeIndexStore) List(ctx context.Context, prefix string) ([]string, error) {
+	s.note("List", prefix)
+	return s.DirStore.List(ctx, prefix)
+}
+
+func (s *changeIndexStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	s.note("ListETags", prefix)
+	return s.DirStore.ListETags(ctx, prefix)
+}
+
+// certReads is every bucket read the mirror made under control/certs/.
+func certReads(s *changeIndexStore) (list, listETags, get int) {
+	return s.count("List", certPrefix), s.count("ListETags", certPrefix), s.count("Get", certPrefix)
+}
+
+// armedMirror is a mirror over s with the change index armed: one watch over
+// the same store (the agent's, in production) and an injected clock.
+func armedMirror(t *testing.T, s *changeIndexStore) (*certMirror, *testClock) {
+	t.Helper()
+	w := release.NewChangeWatch(s)
+	clk := &testClock{t: time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)}
+	m := newCertMirror(s, nil)
+	m.watch = func() *release.ChangeWatch { return w }
+	m.now = clk.now
+	return m, clk
+}
+
+func mirrorPoll(t *testing.T, m *certMirror) {
+	t.Helper()
+	if err := m.poll(context.Background()); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+}
+
+// failingPutCache refuses every Put while fail is set, and counts the Puts
+// it lets through.
+type failingPutCache struct {
+	autocert.Cache
+	fail atomic.Bool
+	puts atomic.Int32
+}
+
+func (c *failingPutCache) Put(ctx context.Context, key string, data []byte) error {
+	if c.fail.Load() {
+		return errors.New("disk full")
+	}
+	c.puts.Add(1)
+	return c.Cache.Put(ctx, key, data)
+}
+
+// Final review R1 finding 7 (amadan #336): a copy into the local cert cache
+// that failed is retried on the next poll even when the index says nothing
+// moved, from the snapshot the mirror already holds, with no bucket read.
+// Once it lands, an unchanged poll writes nothing.
+func TestCertMirrorRetriesAFailedLocalCopyOnAnUnchangedPoll(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	pem := hostCertPEM(t, "shop.example.com", time.Now().Add(80*24*time.Hour))
+	putBucket(t, s, "shop.example.com", pem)
+	m, clk := armedMirror(t, s)
+	local := &failingPutCache{Cache: autocert.DirCache(t.TempDir())}
+	m.local = local
+	local.fail.Store(true)
+	mirrorPoll(t, m)
+	if _, err := local.Get(context.Background(), "shop.example.com"); err == nil {
+		t.Fatal("fixture: the local copy landed while Puts fail")
+	}
+
+	local.fail.Store(false)
+	s.reset()
+	clk.advance(time.Second)
+	mirrorPoll(t, m)
+	if body, err := local.Get(context.Background(), "shop.example.com"); err != nil || !bytes.Equal(body, pem) {
+		t.Fatalf("an unchanged poll after a failed local copy left the local cache without it: %v", err)
+	}
+	if list, listETags, get := certReads(s); list+listETags+get != 0 {
+		t.Fatalf("the retry read the bucket: list %d listETags %d get %d", list, listETags, get)
+	}
+	n := local.puts.Load()
+	clk.advance(time.Second)
+	mirrorPoll(t, m)
+	if got := local.puts.Load(); got != n {
+		t.Fatalf("a settled unchanged poll wrote the local cache again (%d puts, want %d)", got, n)
+	}
+}
+
+func TestCertMirrorSkipsWhenUnmoved(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putBucket(t, s, "example.com", []byte("PEM"))
+	putBucket(t, s, "shop.example.com", []byte("PEM2"))
+	m, clk := armedMirror(t, s)
+	mirrorPoll(t, m)
+	if b, ok := m.Cert("example.com"); !ok || string(b) != "PEM" {
+		t.Fatalf("first poll: mirror cert = %q, %v", b, ok)
+	}
+	s.reset()
+	clk.advance(certMirrorInterval)
+	mirrorPoll(t, m)
+	if l, le, g := certReads(s); l+le+g != 0 {
+		t.Fatalf("unmoved poll read the bucket: List %d, ListETags %d, Get %d; want none", l, le, g)
+	}
+	if n := s.count("GetIfChanged", release.ChangeIndexKey); n != 1 {
+		t.Fatalf("unmoved poll: %d index reads, want 1", n)
+	}
+	if b, ok := m.Cert("shop.example.com"); !ok || string(b) != "PEM2" {
+		t.Fatalf("after a skipped poll the mirror = %q, %v — want the same copy", b, ok)
+	}
+}
+
+func TestCertMirrorFetchesOnlyChanged(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	local := newCountingCache(t)
+	pemA := hostCertPEM(t, "a.example.com", time.Now().Add(60*24*time.Hour))
+	pemB := hostCertPEM(t, "b.example.com", time.Now().Add(60*24*time.Hour))
+	putBucket(t, s, "a.example.com", pemA)
+	putBucket(t, s, "b.example.com", pemB)
+	putBucket(t, s, "c.example.com", []byte("PEM-C"))
+	m, clk := armedMirror(t, s)
+	m.local = local
+	mirrorPoll(t, m)
+
+	renewed := hostCertPEM(t, "b.example.com", time.Now().Add(90*24*time.Hour))
+	putBucket(t, s, "b.example.com", renewed)
+	s.reset()
+	clk.advance(certMirrorInterval)
+	mirrorPoll(t, m)
+	l, le, g := certReads(s)
+	if l != 0 || le != 1 || g != 1 {
+		t.Fatalf("one rewritten cert: List %d, ListETags %d, Get %d; want 0, 1, 1", l, le, g)
+	}
+	if n := s.count("Get", certKey("b.example.com")); n != 1 {
+		t.Fatalf("the one Get must be the rewritten cert's, got %d of it", n)
+	}
+	if b, ok := m.Cert("b.example.com"); !ok || !bytes.Equal(b, renewed) {
+		t.Fatal("the rewritten cert must be served from the new snapshot")
+	}
+	for _, name := range []string{"a.example.com", "c.example.com"} {
+		if _, ok := m.Cert(name); !ok {
+			t.Fatalf("%s did not move and must stay in the snapshot", name)
+		}
+	}
+	if got, err := localCert(t, local, "b.example.com"); err != nil || !bytes.Equal(got, renewed) {
+		t.Fatalf("a changed cert must still be copied into the local cache: %v", err)
+	}
+	if m.snapshot().certs["b.example.com"] == nil {
+		t.Fatal("the changed cert must be parsed into the new snapshot")
+	}
+}
+
+func TestCertMirrorDropsRemovedKey(t *testing.T) {
+	t.Parallel()
+	const token = "0123456789abcdefghij0123456789abcdefghijkl"
+	s := newChangeIndexStore(t)
+	putBucket(t, s, "example.com", []byte("PEM"))
+	putBucket(t, s, token+httpTokenSuffix, []byte("resp"))
+	m, clk := armedMirror(t, s)
+	mirrorPoll(t, m)
+	if _, ok := m.Challenge(token); !ok {
+		t.Fatal("precondition: the live token is mirrored")
+	}
+	if err := s.Delete(context.Background(), certKey(token+httpTokenSuffix)); err != nil {
+		t.Fatal(err)
+	}
+	s.reset()
+	clk.advance(certMirrorInterval)
+	mirrorPoll(t, m)
+	if _, ok := m.Challenge(token); ok {
+		t.Fatal("a spent challenge token must leave the snapshot when its key leaves the listing")
+	}
+	if b, ok := m.Cert("example.com"); !ok || string(b) != "PEM" {
+		t.Fatalf("the unmoved cert = %q, %v — want it kept", b, ok)
+	}
+	if l, le, g := certReads(s); l != 0 || le != 1 || g != 0 {
+		t.Fatalf("a deletion: List %d, ListETags %d, Get %d; want 0, 1, 0", l, le, g)
+	}
+}
+
+func TestCertMirrorFullRebuildAtBackstop(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putBucket(t, s, "example.com", []byte("PEM"))
+	putBucket(t, s, "shop.example.com", []byte("PEM2"))
+	m, clk := armedMirror(t, s)
+	mirrorPoll(t, m)
+
+	// Inside the jitter's lower bound (-10%): still trusted.
+	s.reset()
+	clk.advance(release.ChangeIndexBackstop*9/10 - time.Minute)
+	mirrorPoll(t, m)
+	if l, le, g := certReads(s); l+le+g != 0 {
+		t.Fatalf("a young snapshot with the index unmoved: List %d, ListETags %d, Get %d; want none", l, le, g)
+	}
+
+	// Past the jitter's upper bound (+10%): a full rebuild, index unmoved.
+	s.reset()
+	clk.advance(release.ChangeIndexBackstop*2/10 + 2*time.Minute)
+	mirrorPoll(t, m)
+	if l, le, g := certReads(s); l != 1 || le != 0 || g != 2 {
+		t.Fatalf("at the backstop: List %d, ListETags %d, Get %d; want the full rebuild 1, 0, 2", l, le, g)
+	}
+
+	// The rebuild resets the age: the next unmoved poll reads nothing.
+	s.reset()
+	clk.advance(certMirrorInterval)
+	mirrorPoll(t, m)
+	if l, le, g := certReads(s); l+le+g != 0 {
+		t.Fatalf("after the backstop rebuild: List %d, ListETags %d, Get %d; want none", l, le, g)
+	}
+}
+
+func TestCertMirrorBootRefreshUnchanged(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putBucket(t, s, "example.com", []byte("PEM"))
+	putBucket(t, s, "shop.example.com", []byte("PEM2"))
+	m, clk := armedMirror(t, s)
+	// The agent's tick has already polled the shared watch.
+	if _, err := m.watch().Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.reset()
+	// The boot path: a full read, whatever the index says, and twice over.
+	for i := 0; i < 2; i++ {
+		if err := m.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l, le, g := certReads(s); l != 2 || le != 0 || g != 4 {
+		t.Fatalf("two boot refreshes: List %d, ListETags %d, Get %d; want 2, 0, 4", l, le, g)
+	}
+	if n := s.count("GetIfChanged", ""); n != 0 {
+		t.Fatalf("the boot refresh must not poll the index (%d reads): it runs before the listeners bind", n)
+	}
+	// The loop's first poll trusts the boot read.
+	s.reset()
+	clk.advance(certMirrorInterval)
+	mirrorPoll(t, m)
+	if l, le, g := certReads(s); l+le+g != 0 {
+		t.Fatalf("first poll after boot, index unmoved: List %d, ListETags %d, Get %d; want none", l, le, g)
+	}
+}
+
+// Disarmed (no watch handed down, or the agent never armed one), every poll
+// is today's full Refresh.
+func TestCertMirrorDisarmedPollIsAFullRefresh(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putBucket(t, s, "example.com", []byte("PEM"))
+	for _, watch := range []func() *release.ChangeWatch{nil, func() *release.ChangeWatch { return nil }} {
+		m := newCertMirror(s, nil)
+		m.watch = watch
+		for i := 0; i < 2; i++ {
+			s.reset()
+			mirrorPoll(t, m)
+			if l, le, g := certReads(s); l != 1 || le != 0 || g != 1 {
+				t.Fatalf("disarmed poll %d: List %d, ListETags %d, Get %d; want 1, 0, 1", i, l, le, g)
+			}
+			if n := s.count("GetIfChanged", ""); n != 0 {
+				t.Fatalf("disarmed poll read the index %d time(s)", n)
+			}
+		}
+	}
+}
+
+// A changed cert whose Get fails keeps its previous copy (degrade, don't
+// die), and the next poll reads it again with the index unmoved.
+func TestCertMirrorFailedGetOfAChangedCertKeepsThePreviousCopy(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putBucket(t, s, "example.com", []byte("PEM"))
+	putBucket(t, s, "shop.example.com", []byte("PEM2"))
+	m, clk := armedMirror(t, s)
+	mirrorPoll(t, m)
+
+	putBucket(t, s, "example.com", []byte("PEM-RENEWED"))
+	putBucket(t, s, "new.example.com", []byte("PEM3"))
+	s.setFailGet(certKey("example.com"))
+	clk.advance(certMirrorInterval)
+	mirrorPoll(t, m)
+	if b, ok := m.Cert("example.com"); !ok || string(b) != "PEM" {
+		t.Fatalf("a failed Get of a changed cert: mirror = %q, %v — want the previous copy", b, ok)
+	}
+	if b, ok := m.Cert("new.example.com"); !ok || string(b) != "PEM3" {
+		t.Fatalf("the other changed cert = %q, %v — want it landed", b, ok)
+	}
+
+	s.setFailGet("")
+	s.reset()
+	clk.advance(certMirrorInterval)
+	mirrorPoll(t, m)
+	if b, ok := m.Cert("example.com"); !ok || string(b) != "PEM-RENEWED" {
+		t.Fatalf("the retry: mirror = %q, %v — want the renewed copy", b, ok)
+	}
+	if l, le, g := certReads(s); l != 0 || le != 1 || g != 1 {
+		t.Fatalf("the retry: List %d, ListETags %d, Get %d; want 0, 1, 1", l, le, g)
+	}
+	s.reset()
+	clk.advance(certMirrorInterval)
+	mirrorPoll(t, m)
+	if l, le, g := certReads(s); l+le+g != 0 {
+		t.Fatalf("settled: List %d, ListETags %d, Get %d; want none", l, le, g)
+	}
+}
+
+// The scopes the mirror and the home map gate on are the ones their prefixes'
+// writes bump.
+func TestCertMirrorAndHomeMapScopesMatchTheirPrefixes(t *testing.T) {
+	t.Parallel()
+	if got, ok := release.ChangeScope(certKey("example.com")); !ok || got != certScope {
+		t.Fatalf("a cert write bumps %q (%v), the mirror gates on %q", got, ok, certScope)
+	}
+	if got, ok := release.ChangeScope(edgesPrefix + "box.json"); !ok || got != edgesScope {
+		t.Fatalf("an edges-file write bumps %q (%v), the home map gates on %q", got, ok, edgesScope)
+	}
+}
+
+// WithChangeWatch reaches both loops, resolved per poll: a watch the agent
+// arms after the edge started is still seen.
+func TestCertMirrorWithChangeWatchReachesTheMirrorAndHomeMap(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	var armed atomic.Pointer[release.ChangeWatch]
+	e, err := New(openReg(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.probers.Stop)
+	e.staticStore = s
+	WithChangeWatch(armed.Load)(e)
+	m, hm := e.newCertMirror(nil), e.newHomeMap()
+	if m.changeWatch() != nil || hm.changeWatch() != nil {
+		t.Fatal("nothing armed yet: both loops must be disarmed")
+	}
+	w := release.NewChangeWatch(s)
+	armed.Store(w)
+	if m.changeWatch() != w || hm.changeWatch() != w {
+		t.Fatal("a watch armed after the edge started must reach both loops")
+	}
+}
+
+// ONE bad object is not a bad poll, on the changed-only read too: a changed
+// cert that cannot be read keeps its previous copy, a token deleted in the
+// same window still leaves, and the poll succeeds (so the loop's backfill
+// runs), on every poll until the object reads again.
+func TestCertMirrorOneUnreadableChangedKeyIsNotABadPoll(t *testing.T) {
+	t.Parallel()
+	const token = "0123456789abcdefghij0123456789abcdefghijkl"
+	s := newChangeIndexStore(t)
+	putBucket(t, s, "example.com", []byte("PEM"))
+	putBucket(t, s, token+httpTokenSuffix, []byte("resp"))
+	m, clk := armedMirror(t, s)
+	mirrorPoll(t, m)
+
+	putBucket(t, s, "example.com", []byte("PEM-RENEWED"))
+	s.setFailGet(certKey("example.com"))
+	if err := s.Delete(context.Background(), certKey(token+httpTokenSuffix)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		s.reset()
+		clk.advance(certMirrorInterval)
+		if err := m.poll(context.Background()); err != nil {
+			t.Fatalf("poll %d with one unreadable changed object: %v — want a successful partial poll", i, err)
+		}
+		if _, ok := m.Challenge(token); ok {
+			t.Fatalf("poll %d: the deleted token must leave even while another object is unreadable", i)
+		}
+		if b, ok := m.Cert("example.com"); !ok || string(b) != "PEM" {
+			t.Fatalf("poll %d: the unreadable cert = %q, %v — want the previous copy", i, b, ok)
+		}
+		if n := s.count("Get", certKey("example.com")); n != 1 {
+			t.Fatalf("poll %d: %d Get(s) of the unreadable cert, want it retried once", i, n)
+		}
+	}
+}
+
+// A hung index GET elsewhere in the process (the agent's tick holding the
+// shared watch's poll lock) costs the mirror its index read, not its poll:
+// it gives up on the watch and reads in full.
+func TestCertMirrorPollsPastAStuckWatch(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putBucket(t, s, "example.com", []byte("PEM"))
+	m, clk := armedMirror(t, s)
+	m.watchTimeout = 50 * time.Millisecond
+	mirrorPoll(t, m)
+
+	entered, release := s.blockIndex(t)
+	go func() { _, _ = m.watch().Poll(context.Background()) }()
+	<-entered
+	putBucket(t, s, "example.com", []byte("PEM-RENEWED"))
+	clk.advance(certMirrorInterval)
+	done := make(chan error, 1)
+	go func() { done <- m.poll(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("poll: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("the mirror's poll waited on a stuck watch")
+	}
+	if b, ok := m.Cert("example.com"); !ok || string(b) != "PEM-RENEWED" {
+		t.Fatalf("a poll that could not read the index must read in full: mirror = %q, %v", b, ok)
 	}
 }

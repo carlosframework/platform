@@ -1954,14 +1954,16 @@ func deploymentReadSeam() (release.Store, ed25519.PublicKey) {
 		return nil, nil
 	}
 	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
-		s, err := release.NewS3Store(context.Background(), b)
+		s, err := release.NewDeploymentS3Store(context.Background(), b)
 		if err != nil {
 			return nil, pub
 		}
 		return s, pub
 	}
 	if d := os.Getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
-		return release.NewDirStore(d), pub
+		ds := release.NewDirStore(d)
+		ds.EnableChangeIndex()
+		return ds, pub
 	}
 	return nil, pub
 }
@@ -2064,14 +2066,16 @@ func accountFlagsWithRegistry(fs *flag.FlagSet) (raw, rawID, regPath *string, re
 
 func openStore() release.Store {
 	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
-		s, err := release.NewS3Store(context.Background(), b)
+		s, err := release.NewDeploymentS3Store(context.Background(), b)
 		if err != nil {
 			log.Fatal(err)
 		}
 		return s
 	}
 	if d := os.Getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
-		return release.NewDirStore(d)
+		ds := release.NewDirStore(d)
+		ds.EnableChangeIndex()
+		return ds
 	}
 	log.Fatal("set CARLOS_DEPLOYMENT_BUCKET (S3) or CARLOS_DEPLOYMENT_DIR (local)")
 	return nil
@@ -3588,7 +3592,7 @@ func statusLive(w io.Writer) error {
 	if bucket == "" {
 		return fmt.Errorf("set CARLOS_STATUS_BUCKET or CARLOS_DEPLOYMENT_BUCKET")
 	}
-	s, err := release.NewS3Store(ctx, bucket)
+	s, err := release.NewDeploymentS3Store(ctx, bucket)
 	if err != nil {
 		return err
 	}

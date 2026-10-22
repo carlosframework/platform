@@ -124,6 +124,9 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 		if !execSyncable(rt) && !execSidecarCandidate(rt) && !execAddrCandidate(rt) {
 			continue
 		}
+		if !o.kept(rt) {
+			continue
+		}
 		if o.fenced != nil && o.fenced(rt.Host) {
 			continue
 		}
@@ -321,6 +324,11 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 	// `carlos restart -app X` (host/restart.go), which pairs the stop
 	// with an explicit wake; this pass only ever writes the file.
 	inScope := func(rt registry.Route) (ok, addrShape, sidecarShape bool) {
+		// A route WithRouteFilter leaves out is out of scope before
+		// anything is read for it: no bundle, no opt-in, no overlay.
+		if !o.kept(rt) {
+			return false, false, false
+		}
 		if execSyncable(rt) {
 			return true, false, false
 		}
@@ -697,7 +705,7 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 	// the app's own supervisor has stopped reading it) because carlos has
 	// no way to know when that is.
 	for _, rt := range routes {
-		if !execAddrCandidate(rt) {
+		if !execAddrCandidate(rt) || !o.kept(rt) {
 			continue
 		}
 		c := checkOptedIn(release.RouteAccount(rt), rt.App, rt.Environment)
@@ -752,11 +760,24 @@ type SyncOption func(*syncOptions)
 
 type syncOptions struct {
 	fenced         func(host string) bool
+	keep           func(rt registry.Route) bool
 	dirAbsent      func(host, dir string)
 	outcome        func(host string, done bool)
 	hostWrites     hostwrite.Config
 	hostWriteCount int
 }
+
+// WithRouteFilter narrows one SyncExec pass to the routes keep accepts. A
+// route it leaves out is out of scope for the pass: nothing is read for it,
+// and its file is neither written nor removed (reap keys on route existence,
+// not scope). The agent's scoped pass uses it to converge only the apps the
+// change index says moved (S3 change-index design §4.5). Nil keeps every
+// route.
+func WithRouteFilter(keep func(registry.Route) bool) SyncOption {
+	return func(o *syncOptions) { o.keep = keep }
+}
+
+func (o *syncOptions) kept(rt registry.Route) bool { return o.keep == nil || o.keep(rt) }
 
 // WhenInstanceDirAbsent hands SyncExec a callback for every nested row whose
 // bundle it could not write because the row's instance directory does not

@@ -820,127 +820,147 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		cfg.Now = time.Now
 	}
 
-	known, readFailed, err := knownAccounts(ctx, s)
+	// scan is the record-collection phase over st: the in-scope records by
+	// host, the hosts whose record is there but cannot be used (protect),
+	// and whether anything failed to read (readFailed, which disables
+	// removal for the whole pass). The pass scans s; a pass over a record
+	// view snapshot that has a removal to decide scans the bucket too
+	// (freshStore), so both judge every record by exactly these rules (S3
+	// change-index design §4.4).
+	type recordScan struct {
+		recs       map[string]Record
+		protect    map[string]bool
+		readFailed bool
+	}
+	scan := func(st release.Store) (recordScan, error) {
+		known, readFailed, err := knownAccounts(ctx, st)
+		if err != nil {
+			return recordScan{}, err
+		}
+
+		// --- collect in-scope records --------------------------------------------
+		keys, partial, err := listAppSubtree(ctx, st, known, "instances/")
+		if err != nil {
+			return recordScan{}, fmt.Errorf("provision: list apps: %w", err)
+		}
+		if partial {
+			readFailed = true // unseen records must not read as retired
+		}
+		recs := map[string]Record{} // host -> record, in-scope only
+		// protect holds hosts whose record KEY parsed (ParseRecordKey succeeded)
+		// but whose body could not be trusted — unparseable JSON, or a body that
+		// disagrees with its own path. Such a host must NEVER be treated as "the
+		// bucket retired it": a non-additive Record encoding change reaching an
+		// older binary would make EVERY existing record fail exactly this way,
+		// and without this guard one tick would delete every provisioned route
+		// in scope. This is narrower than readFailed (which vetoes removal for
+		// the WHOLE pass): only the specific host with the unusable body is held
+		// back — every other record still converges/removes normally the same
+		// pass.
+		protect := map[string]bool{}
+		var recordKeys []string
+		for _, key := range keys {
+			if _, _, _, ok := ParseRecordKey(key, known); ok {
+				recordKeys = append(recordKeys, key)
+			}
+		}
+		for _, part := range chunks(recordKeys) {
+			bodies := getEach(ctx, st, part)
+			for _, key := range part {
+				acct, app, host, _ := ParseRecordKey(key, known)
+				raw, err := bodies[key].body, bodies[key].err
+				if err != nil {
+					log.Printf("provision: skipping record %s: read failed: %v", key, err)
+					// The record's absence from recs below must not read as "the
+					// bucket retired it" — a transient Get failure disables removal
+					// for the whole pass, same as an unreadable account manifest.
+					readFailed = true
+					continue
+				}
+				rec, err := DecodeRecord(raw)
+				if err != nil {
+					log.Printf("provision: skipping record %s: malformed: %v", key, err)
+					protect[host] = true
+					continue
+				}
+				if rec.Host != host || rec.Account != acct || rec.App != app {
+					log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
+						key, rec.Host, rec.Account, rec.App)
+					protect[host] = true
+					continue
+				}
+				// The record IS the authorization, and this pass turns its host into
+				// a socket path and a database path (DefaultSocket/DefaultDBPath)
+				// and a registry primary key. The console's create door enforces
+				// this same shape — but a door is not a guarantee about what is
+				// already in the bucket: anything with bucket write access, and any
+				// record written by a different (older, or future) writer, arrives
+				// here unexamined. Both doors hold the invariant, neither trusts
+				// the other. Protected like a corrupted body, and for the same
+				// reason: a record that cannot be used is not a record that was
+				// retired.
+				if !ValidHostShape(rec.Host) {
+					log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
+					protect[host] = true
+					continue
+				}
+				// ValidateShape is the console create door's policy check — but a
+				// door is not a guarantee about what is already in the bucket (the
+				// same reasoning as the host-shape check just above). This pass
+				// materializes whatever it finds, so a record whose Kind/Addr/Unit/
+				// Environment combination is malformed must be caught here too, or
+				// a bad value becomes a live route. Protected like a corrupted
+				// body: the record is there, it just cannot be used.
+				if err := ValidateShape(rec); err != nil {
+					log.Printf("provision: skipping record %s: invalid shape: %v", key, err)
+					protect[host] = true
+					continue
+				}
+				// ValidateShape deliberately does not inspect Channel (it validates
+				// shape fields, and Channel is not one), but a channel-less record
+				// must not become — or converge — a route pinned to no channel:
+				// that is issue #130's failure mode arriving through a different
+				// door than the one Task 3 closed. Protected like a corrupted body:
+				// the record is there, it just cannot be used.
+				if rec.Channel == "" {
+					log.Printf("provision: skipping record %s: empty channel", key)
+					protect[host] = true
+					continue
+				}
+				// Scope. For a home-boxed record this is the region/pool test it
+				// always was; for a static or public-addr one the region half widens
+				// to every platform box in the deployment (everywhereClass, above).
+				// A replica record narrows it: it belongs ONLY to the box whose
+				// placement is the record's own Region — the placement the create
+				// door validated as armed — so a replica record minted on the wrong
+				// region would mint a route with no mirror behind it and no lease
+				// speaking to it, a process holding live order data nobody
+				// authorized into that region (the residence rule, #162). Every
+				// other box skips it exactly like any other out-of-scope record;
+				// the replica's own box sees Region == cfg.Region through the
+				// ordinary test above.
+				if !cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) {
+					continue // another agent's jurisdiction, not this pass's business
+				}
+				// Two accounts writing the same host is a collision this pass
+				// cannot arbitrate silently: whichever record this listing reaches
+				// FIRST wins the host, and the loser is skipped loudly rather than
+				// overwriting the winner in the map with no trace of the conflict.
+				if prev, dup := recs[rec.Host]; dup {
+					log.Printf("provision: duplicate host %s: keeping %s, skipping %s", rec.Host,
+						RecordKey(prev.Account, prev.App, prev.Host), RecordKey(rec.Account, rec.App, rec.Host))
+					continue
+				}
+				recs[rec.Host] = rec
+			}
+		}
+		return recordScan{recs: recs, protect: protect, readFailed: readFailed}, nil
+	}
+	sc, err := scan(s)
 	if err != nil {
 		return err
 	}
-
-	// --- collect in-scope records --------------------------------------------
-	keys, partial, err := listAppSubtree(ctx, s, known, "instances/")
-	if err != nil {
-		return fmt.Errorf("provision: list apps: %w", err)
-	}
-	if partial {
-		readFailed = true // unseen records must not read as retired
-	}
-	recs := map[string]Record{} // host -> record, in-scope only
-	// protect holds hosts whose record KEY parsed (ParseRecordKey succeeded)
-	// but whose body could not be trusted — unparseable JSON, or a body that
-	// disagrees with its own path. Such a host must NEVER be treated as "the
-	// bucket retired it": a non-additive Record encoding change reaching an
-	// older binary would make EVERY existing record fail exactly this way,
-	// and without this guard one tick would delete every provisioned route
-	// in scope. This is narrower than readFailed (which vetoes removal for
-	// the WHOLE pass): only the specific host with the unusable body is held
-	// back — every other record still converges/removes normally the same
-	// pass.
-	protect := map[string]bool{}
-	var recordKeys []string
-	for _, key := range keys {
-		if _, _, _, ok := ParseRecordKey(key, known); ok {
-			recordKeys = append(recordKeys, key)
-		}
-	}
-	for _, part := range chunks(recordKeys) {
-		bodies := getEach(ctx, s, part)
-		for _, key := range part {
-			acct, app, host, _ := ParseRecordKey(key, known)
-			raw, err := bodies[key].body, bodies[key].err
-			if err != nil {
-				log.Printf("provision: skipping record %s: read failed: %v", key, err)
-				// The record's absence from recs below must not read as "the
-				// bucket retired it" — a transient Get failure disables removal
-				// for the whole pass, same as an unreadable account manifest.
-				readFailed = true
-				continue
-			}
-			rec, err := DecodeRecord(raw)
-			if err != nil {
-				log.Printf("provision: skipping record %s: malformed: %v", key, err)
-				protect[host] = true
-				continue
-			}
-			if rec.Host != host || rec.Account != acct || rec.App != app {
-				log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
-					key, rec.Host, rec.Account, rec.App)
-				protect[host] = true
-				continue
-			}
-			// The record IS the authorization, and this pass turns its host into
-			// a socket path and a database path (DefaultSocket/DefaultDBPath)
-			// and a registry primary key. The console's create door enforces
-			// this same shape — but a door is not a guarantee about what is
-			// already in the bucket: anything with bucket write access, and any
-			// record written by a different (older, or future) writer, arrives
-			// here unexamined. Both doors hold the invariant, neither trusts
-			// the other. Protected like a corrupted body, and for the same
-			// reason: a record that cannot be used is not a record that was
-			// retired.
-			if !ValidHostShape(rec.Host) {
-				log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
-				protect[host] = true
-				continue
-			}
-			// ValidateShape is the console create door's policy check — but a
-			// door is not a guarantee about what is already in the bucket (the
-			// same reasoning as the host-shape check just above). This pass
-			// materializes whatever it finds, so a record whose Kind/Addr/Unit/
-			// Environment combination is malformed must be caught here too, or
-			// a bad value becomes a live route. Protected like a corrupted
-			// body: the record is there, it just cannot be used.
-			if err := ValidateShape(rec); err != nil {
-				log.Printf("provision: skipping record %s: invalid shape: %v", key, err)
-				protect[host] = true
-				continue
-			}
-			// ValidateShape deliberately does not inspect Channel (it validates
-			// shape fields, and Channel is not one), but a channel-less record
-			// must not become — or converge — a route pinned to no channel:
-			// that is issue #130's failure mode arriving through a different
-			// door than the one Task 3 closed. Protected like a corrupted body:
-			// the record is there, it just cannot be used.
-			if rec.Channel == "" {
-				log.Printf("provision: skipping record %s: empty channel", key)
-				protect[host] = true
-				continue
-			}
-			// Scope. For a home-boxed record this is the region/pool test it
-			// always was; for a static or public-addr one the region half widens
-			// to every platform box in the deployment (everywhereClass, above).
-			// A replica record narrows it: it belongs ONLY to the box whose
-			// placement is the record's own Region — the placement the create
-			// door validated as armed — so a replica record minted on the wrong
-			// region would mint a route with no mirror behind it and no lease
-			// speaking to it, a process holding live order data nobody
-			// authorized into that region (the residence rule, #162). Every
-			// other box skips it exactly like any other out-of-scope record;
-			// the replica's own box sees Region == cfg.Region through the
-			// ordinary test above.
-			if !cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) {
-				continue // another agent's jurisdiction, not this pass's business
-			}
-			// Two accounts writing the same host is a collision this pass
-			// cannot arbitrate silently: whichever record this listing reaches
-			// FIRST wins the host, and the loser is skipped loudly rather than
-			// overwriting the winner in the map with no trace of the conflict.
-			if prev, dup := recs[rec.Host]; dup {
-				log.Printf("provision: duplicate host %s: keeping %s, skipping %s", rec.Host,
-					RecordKey(prev.Account, prev.App, prev.Host), RecordKey(rec.Account, rec.App, rec.Host))
-				continue
-			}
-			recs[rec.Host] = rec
-		}
-	}
+	recs, protect, readFailed := sc.recs, sc.protect, sc.readFailed
 
 	// --- manifest seed cache, per (acct, app), lazily -------------------------
 	// known=false (a genuine read failure, not "no manifest") means the seed
@@ -1093,31 +1113,38 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	//   removable — true ONLY for a marker positively read and present,
 	//     whose app is not flagged production. Removal is not reversible, so
 	//     an unreadable marker (or an unreadable flag) must never reach it.
-	trashCache := map[acctApp]trashState{}
-	trashSeen := map[acctApp]bool{}
-	trashFor := func(acct, app string) trashState {
-		k := acctApp{acct, app}
-		if trashSeen[k] {
+	//
+	// trashOver is that lookup over st, answering from pre where pre holds
+	// the app: the pass's own over s and its prefetch, and the removal
+	// phase's over the bucket when this pass reads a snapshot (below).
+	trashOver := func(st release.Store, pre map[acctApp]tombRead) func(acct, app string) trashState {
+		trashCache := map[acctApp]trashState{}
+		trashSeen := map[acctApp]bool{}
+		return func(acct, app string) trashState {
+			k := acctApp{acct, app}
+			if trashSeen[k] {
+				return trashCache[k]
+			}
+			trashSeen[k] = true
+			var tomb *release.AppTombstone
+			var err error
+			if r, ok := pre[k]; ok {
+				tomb, err = r.tomb, r.err
+			} else {
+				tomb, err = release.ReadAppTombstone(ctx, st, acct, app)
+			}
+			switch {
+			case err != nil:
+				log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
+				trashCache[k] = trashState{declineMint: true}
+			case tomb != nil:
+				log.Printf("provision: %s/%s is in the trash — not minting instance routes for it", acct, app)
+				trashCache[k] = trashState{declineMint: true, removable: productionClear(ctx, st, cfg.ReleasePub, acct, app)}
+			}
 			return trashCache[k]
 		}
-		trashSeen[k] = true
-		var tomb *release.AppTombstone
-		var err error
-		if r, ok := tombs[k]; ok {
-			tomb, err = r.tomb, r.err
-		} else {
-			tomb, err = release.ReadAppTombstone(ctx, s, acct, app)
-		}
-		switch {
-		case err != nil:
-			log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
-			trashCache[k] = trashState{declineMint: true}
-		case tomb != nil:
-			log.Printf("provision: %s/%s is in the trash — not minting instance routes for it", acct, app)
-			trashCache[k] = trashState{declineMint: true, removable: productionClear(ctx, s, cfg.ReleasePub, acct, app)}
-		}
-		return trashCache[k]
 	}
+	trashFor := trashOver(s, tombs)
 	trashedFor := func(acct, app string) bool { return trashFor(acct, app).declineMint }
 
 	// --- mint / converge / conflict -------------------------------------------
@@ -1504,7 +1531,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// trade from the other three: it would strand precisely the hibernating
 	// tenants the ladder was built for, in exchange for guarding an authority
 	// this column does not carry.
-	if !readFailed {
+	//
+	// retire runs that phase over one set of facts: the records, the
+	// protected hosts and the trash lookup. With stopAtFirst it removes
+	// nothing and reports whether any row would go. A record view
+	// snapshot's absence is not the bucket's (a write that missed its bump
+	// is missing from a Complete snapshot until the backstop rebuild), so a
+	// pass over a snapshot that would remove anything decides every removal
+	// again from the bucket's own walk, below (S3 change-index design §4.4).
+	retire := func(recs map[string]Record, protect map[string]bool, trashFor func(acct, app string) trashState, stopAtFirst bool) (wouldRemove bool) {
 		for _, rt := range routes {
 			// Removal authority is scoped to this pass's OWN kind. A sidecar
 			// row is Provisioned too — that flag is what grants a pass removal
@@ -1552,6 +1587,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				log.Printf("provision: not removing %s (%s): participant of a running operation", rt.Host, why)
 				continue
 			}
+			if stopAtFirst {
+				return true
+			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would remove retired %s route %s (%s)", rt.Kind, rt.Host, why)
 				continue
@@ -1562,7 +1600,23 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			}
 			log.Printf("provision: removed retired %s route %s (%s)", rt.Kind, rt.Host, why)
 		}
+		return false
 	}
+	if readFailed || !retire(recs, protect, trashFor, onSnapshot(s)) {
+		return nil
+	}
+	// A snapshot pass with a removal to make: the record walk again, over
+	// the bucket, and the removal phase over what it read, by the walk's
+	// own rules (invalid shapes and empty channels protected before scope,
+	// hosts matched across every key, the bucket's trash marker). Anything
+	// it cannot read keeps every row this pass, as in the walk.
+	live := freshStore(s)
+	lsc, err := scan(live)
+	if err != nil || lsc.readFailed {
+		log.Printf("provision: not removing any route this pass: the record view lacks a record or holds a trash marker, and the bucket's own walk could not be read cleanly%s", walkErrSuffix(err))
+		return nil
+	}
+	retire(lsc.recs, lsc.protect, trashOver(live, nil), false)
 	return nil
 }
 
@@ -1709,7 +1763,8 @@ func holdExisting(ctx context.Context, s release.Store, reg *registry.Registry, 
 		return
 	}
 	WithHostHoldLock(rec.Host, func() {
-		fresh, err := GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+		// From the bucket, not a record view snapshot: the listing may be one.
+		fresh, err := GetRecord(ctx, freshStore(s), rec.Account, rec.App, rec.Host)
 		if err != nil {
 			log.Printf("provision: %s: not holding this pass: re-read the record: %v", rec.Host, err)
 			return

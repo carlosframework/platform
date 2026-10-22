@@ -192,164 +192,190 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 		cfg.Now = time.Now
 	}
 
-	known, readFailed, err := knownAccounts(ctx, s)
+	// scan is the record-collection phase over st: the placeable in-scope
+	// records by host, the hosts whose record is there but cannot be used
+	// (protect), the per-app sidecars manifest lookup the pass goes on using,
+	// and whether anything failed to read (readFailed, which disables removal
+	// for the whole pass; a manifest read that fails later in the pass sets
+	// it too). The pass scans s; a pass over a record view snapshot that has
+	// a removal to decide scans the bucket too (freshStore), so both judge
+	// every record by exactly these rules, placement against the record and
+	// the app's sidecars manifest included (S3 change-index design §4.4).
+	type sidecarScan struct {
+		recs        map[string]SidecarRecord
+		protect     map[string]bool
+		readFailed  bool
+		manifestFor func(acct, app string) (SidecarManifest, bool)
+	}
+	scan := func(st release.Store) (*sidecarScan, error) {
+		sc := &sidecarScan{}
+		known, readFailed, err := knownAccounts(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		sc.readFailed = readFailed
+
+		// --- manifest cache, per (acct, app), lazily ------------------------------
+		// known=false covers BOTH "no manifest" and "the read failed", and in both
+		// cases this pass declines to mint or converge: every manifest-owned
+		// column (argv, the ceilings, hibernation) would otherwise be stamped from
+		// a zero value — an empty argv over a working one, on a blip. This is
+		// seedFor's seedKnown discipline, applied to a family where the manifest
+		// carries the RUN instruction rather than a seed.
+		//
+		// Declared BEFORE the record scan because placement is a scope axis and
+		// placement can be stated app-wide: deciding whether a record is in scope
+		// needs the manifest in hand. An unknown manifest resolves placement from
+		// the record alone (sidecarPlacement over a zero manifest) — and a manifest
+		// whose read FAILED has already disabled the removal phase, so an
+		// unknowable placement can never evacuate anything.
+		manCache := map[acctApp]SidecarManifest{}
+		manKnown := map[acctApp]bool{}
+		manSeen := map[acctApp]bool{}
+		manifestFor := func(acct, app string) (SidecarManifest, bool) {
+			k := acctApp{acct, app}
+			if manSeen[k] {
+				return manCache[k], manKnown[k]
+			}
+			manSeen[k] = true
+			m, err := GetSidecarManifest(ctx, st, acct, app)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					// Absence IS the answer (design §3.1): sidecars are not
+					// enabled for this app. Not a read failure — removal stays
+					// armed for the pass — but the records themselves stay in
+					// recs, so nothing of theirs is retired on it.
+					log.Printf("provision: %s/%s has sidecar records but no sidecars manifest — not minting", acct, app)
+					return SidecarManifest{}, false
+				}
+				log.Printf("provision: sidecar manifest %s/%s: read failed: %v", acct, app, err)
+				sc.readFailed = true
+				return SidecarManifest{}, false
+			}
+			manCache[k], manKnown[k] = *m, true
+			return manCache[k], manKnown[k]
+		}
+
+		// --- collect in-scope records --------------------------------------------
+		keys, partial, err := listAppSubtree(ctx, st, known, "sidecars/")
+		if err != nil {
+			return nil, fmt.Errorf("provision: list apps: %w", err)
+		}
+		if partial {
+			sc.readFailed = true // unseen records must not read as retired
+		}
+		recs := map[string]SidecarRecord{} // host -> record, in-scope only
+		// protect holds hosts whose record KEY parsed but whose body could not be
+		// trusted — unparseable JSON, a body disagreeing with its own path, or a
+		// shape this binary refuses. Such a host must NEVER read as "the bucket
+		// retired it": a non-additive record encoding change reaching an older
+		// binary would make EVERY record fail exactly this way, and one tick would
+		// then delete every sidecar in scope. Narrower than readFailed (which
+		// vetoes removal for the whole pass): only the unusable host is held back.
+		protect := map[string]bool{}
+		var recordKeys []string
+		for _, key := range keys {
+			if _, _, _, ok := ParseSidecarKey(key, known); ok {
+				recordKeys = append(recordKeys, key)
+			}
+		}
+		for _, part := range chunks(recordKeys) {
+			bodies := getEach(ctx, st, part)
+			for _, key := range part {
+				acct, app, name, _ := ParseSidecarKey(key, known)
+				// Derived from the KEY, never from the body: the body is what is
+				// under suspicion in every branch below.
+				host := SidecarHost(name, app, acct)
+				raw, err := bodies[key].body, bodies[key].err
+				if err != nil {
+					log.Printf("provision: skipping sidecar record %s: read failed: %v", key, err)
+					// Its absence from recs below must not read as "the bucket retired
+					// it" — a transient Get failure disables removal for the whole
+					// pass, same as an unreadable account manifest.
+					sc.readFailed = true
+					continue
+				}
+				var rec SidecarRecord
+				if err := json.Unmarshal(raw, &rec); err != nil {
+					log.Printf("provision: skipping sidecar record %s: malformed: %v", key, err)
+					protect[host] = true
+					continue
+				}
+				if rec.Name != name || rec.Account != acct || rec.App != app {
+					log.Printf("provision: skipping sidecar record %s: disagrees with its own path (name=%q account=%q app=%q)",
+						key, rec.Name, rec.Account, rec.App)
+					protect[host] = true
+					continue
+				}
+				// ValidateSidecarShape is the console create door's policy check — but
+				// a door is not a guarantee about what is already in the bucket:
+				// anything with bucket write access, and any record written by a
+				// different (older, or future) writer, arrives here unexamined. Both
+				// doors hold the invariant, neither trusts the other. Protected like a
+				// corrupted body, and for the same reason: a record that cannot be
+				// used is not a record that was retired.
+				if err := ValidateSidecarShape(rec); err != nil {
+					log.Printf("provision: skipping sidecar record %s: invalid shape: %v", key, err)
+					protect[host] = true
+					continue
+				}
+				// The host is DERIVED from the identity, never taken on trust: it
+				// becomes a database path and a registry primary key, and a record
+				// free to state its own host could name any row on the box.
+				if rec.Host != host {
+					log.Printf("provision: skipping sidecar record %s: host %q is not %q", key, rec.Host, host)
+					protect[host] = true
+					continue
+				}
+				// ValidateSidecarShape deliberately does not inspect Channel (it
+				// validates shape fields, and Channel is not one), but a channel-less
+				// record must not become — or converge — a route pinned to no channel:
+				// such a row resolves no release, so it has no build to exec, and the
+				// worker boot pass would try to run it against a symlink that does not
+				// exist. The console stamps a channel at create, so a record without
+				// one is malformed. Protected like a corrupted body: the record is
+				// there, it just cannot be used.
+				if rec.Channel == "" {
+					log.Printf("provision: skipping sidecar record %s: empty channel", key)
+					protect[host] = true
+					continue
+				}
+				if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
+					continue // another agent's jurisdiction, not this pass's business
+				}
+				// Placement is the third scope axis (design §8), and it is applied
+				// HERE, beside region and pool, precisely so it behaves like them: a
+				// record this box may not run never enters recs, and the removal phase
+				// below therefore evacuates any row it left behind. "none" is a
+				// property of the BOX's network; "no-inbound" is a requirement of the
+				// WORKLOAD — the point of the two halves being independent is that a
+				// member gets a mechanical guarantee rather than an operator's promise,
+				// which a row left running on an inbound box would not be.
+				if m, _ := manifestFor(acct, app); !placeable(rec, m, cfg) {
+					log.Printf("provision: sidecar %s is not placeable here: it asks for %q placement and this box accepts inbound work (CARLOS_INBOUND=%q)",
+						rec.Host, sidecarPlacement(rec, m), cfg.Inbound)
+					continue
+				}
+				// Two records claiming one host is a collision this pass cannot
+				// arbitrate silently: whichever this listing reaches FIRST wins, and
+				// the loser is skipped loudly rather than overwriting the winner in
+				// the map with no trace of the conflict.
+				if prev, dup := recs[rec.Host]; dup {
+					log.Printf("provision: duplicate sidecar host %s: keeping %s, skipping %s", rec.Host,
+						SidecarRecordKey(prev.Account, prev.App, prev.Name), key)
+					continue
+				}
+				recs[rec.Host] = rec
+			}
+		}
+		sc.recs, sc.protect, sc.manifestFor = recs, protect, manifestFor
+		return sc, nil
+	}
+	sc, err := scan(s)
 	if err != nil {
 		return err
 	}
-
-	// --- manifest cache, per (acct, app), lazily ------------------------------
-	// known=false covers BOTH "no manifest" and "the read failed", and in both
-	// cases this pass declines to mint or converge: every manifest-owned
-	// column (argv, the ceilings, hibernation) would otherwise be stamped from
-	// a zero value — an empty argv over a working one, on a blip. This is
-	// seedFor's seedKnown discipline, applied to a family where the manifest
-	// carries the RUN instruction rather than a seed.
-	//
-	// Declared BEFORE the record scan because placement is a scope axis and
-	// placement can be stated app-wide: deciding whether a record is in scope
-	// needs the manifest in hand. An unknown manifest resolves placement from
-	// the record alone (sidecarPlacement over a zero manifest) — and a manifest
-	// whose read FAILED has already disabled the removal phase, so an
-	// unknowable placement can never evacuate anything.
-	manCache := map[acctApp]SidecarManifest{}
-	manKnown := map[acctApp]bool{}
-	manSeen := map[acctApp]bool{}
-	manifestFor := func(acct, app string) (SidecarManifest, bool) {
-		k := acctApp{acct, app}
-		if manSeen[k] {
-			return manCache[k], manKnown[k]
-		}
-		manSeen[k] = true
-		m, err := GetSidecarManifest(ctx, s, acct, app)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				// Absence IS the answer (design §3.1): sidecars are not
-				// enabled for this app. Not a read failure — removal stays
-				// armed for the pass — but the records themselves stay in
-				// recs, so nothing of theirs is retired on it.
-				log.Printf("provision: %s/%s has sidecar records but no sidecars manifest — not minting", acct, app)
-				return SidecarManifest{}, false
-			}
-			log.Printf("provision: sidecar manifest %s/%s: read failed: %v", acct, app, err)
-			readFailed = true
-			return SidecarManifest{}, false
-		}
-		manCache[k], manKnown[k] = *m, true
-		return manCache[k], manKnown[k]
-	}
-
-	// --- collect in-scope records --------------------------------------------
-	keys, partial, err := listAppSubtree(ctx, s, known, "sidecars/")
-	if err != nil {
-		return fmt.Errorf("provision: list apps: %w", err)
-	}
-	if partial {
-		readFailed = true // unseen records must not read as retired
-	}
-	recs := map[string]SidecarRecord{} // host -> record, in-scope only
-	// protect holds hosts whose record KEY parsed but whose body could not be
-	// trusted — unparseable JSON, a body disagreeing with its own path, or a
-	// shape this binary refuses. Such a host must NEVER read as "the bucket
-	// retired it": a non-additive record encoding change reaching an older
-	// binary would make EVERY record fail exactly this way, and one tick would
-	// then delete every sidecar in scope. Narrower than readFailed (which
-	// vetoes removal for the whole pass): only the unusable host is held back.
-	protect := map[string]bool{}
-	var recordKeys []string
-	for _, key := range keys {
-		if _, _, _, ok := ParseSidecarKey(key, known); ok {
-			recordKeys = append(recordKeys, key)
-		}
-	}
-	for _, part := range chunks(recordKeys) {
-		bodies := getEach(ctx, s, part)
-		for _, key := range part {
-			acct, app, name, _ := ParseSidecarKey(key, known)
-			// Derived from the KEY, never from the body: the body is what is
-			// under suspicion in every branch below.
-			host := SidecarHost(name, app, acct)
-			raw, err := bodies[key].body, bodies[key].err
-			if err != nil {
-				log.Printf("provision: skipping sidecar record %s: read failed: %v", key, err)
-				// Its absence from recs below must not read as "the bucket retired
-				// it" — a transient Get failure disables removal for the whole
-				// pass, same as an unreadable account manifest.
-				readFailed = true
-				continue
-			}
-			var rec SidecarRecord
-			if err := json.Unmarshal(raw, &rec); err != nil {
-				log.Printf("provision: skipping sidecar record %s: malformed: %v", key, err)
-				protect[host] = true
-				continue
-			}
-			if rec.Name != name || rec.Account != acct || rec.App != app {
-				log.Printf("provision: skipping sidecar record %s: disagrees with its own path (name=%q account=%q app=%q)",
-					key, rec.Name, rec.Account, rec.App)
-				protect[host] = true
-				continue
-			}
-			// ValidateSidecarShape is the console create door's policy check — but
-			// a door is not a guarantee about what is already in the bucket:
-			// anything with bucket write access, and any record written by a
-			// different (older, or future) writer, arrives here unexamined. Both
-			// doors hold the invariant, neither trusts the other. Protected like a
-			// corrupted body, and for the same reason: a record that cannot be
-			// used is not a record that was retired.
-			if err := ValidateSidecarShape(rec); err != nil {
-				log.Printf("provision: skipping sidecar record %s: invalid shape: %v", key, err)
-				protect[host] = true
-				continue
-			}
-			// The host is DERIVED from the identity, never taken on trust: it
-			// becomes a database path and a registry primary key, and a record
-			// free to state its own host could name any row on the box.
-			if rec.Host != host {
-				log.Printf("provision: skipping sidecar record %s: host %q is not %q", key, rec.Host, host)
-				protect[host] = true
-				continue
-			}
-			// ValidateSidecarShape deliberately does not inspect Channel (it
-			// validates shape fields, and Channel is not one), but a channel-less
-			// record must not become — or converge — a route pinned to no channel:
-			// such a row resolves no release, so it has no build to exec, and the
-			// worker boot pass would try to run it against a symlink that does not
-			// exist. The console stamps a channel at create, so a record without
-			// one is malformed. Protected like a corrupted body: the record is
-			// there, it just cannot be used.
-			if rec.Channel == "" {
-				log.Printf("provision: skipping sidecar record %s: empty channel", key)
-				protect[host] = true
-				continue
-			}
-			if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
-				continue // another agent's jurisdiction, not this pass's business
-			}
-			// Placement is the third scope axis (design §8), and it is applied
-			// HERE, beside region and pool, precisely so it behaves like them: a
-			// record this box may not run never enters recs, and the removal phase
-			// below therefore evacuates any row it left behind. "none" is a
-			// property of the BOX's network; "no-inbound" is a requirement of the
-			// WORKLOAD — the point of the two halves being independent is that a
-			// member gets a mechanical guarantee rather than an operator's promise,
-			// which a row left running on an inbound box would not be.
-			if m, _ := manifestFor(acct, app); !placeable(rec, m, cfg) {
-				log.Printf("provision: sidecar %s is not placeable here: it asks for %q placement and this box accepts inbound work (CARLOS_INBOUND=%q)",
-					rec.Host, sidecarPlacement(rec, m), cfg.Inbound)
-				continue
-			}
-			// Two records claiming one host is a collision this pass cannot
-			// arbitrate silently: whichever this listing reaches FIRST wins, and
-			// the loser is skipped loudly rather than overwriting the winner in
-			// the map with no trace of the conflict.
-			if prev, dup := recs[rec.Host]; dup {
-				log.Printf("provision: duplicate sidecar host %s: keeping %s, skipping %s", rec.Host,
-					SidecarRecordKey(prev.Account, prev.App, prev.Name), key)
-				continue
-			}
-			recs[rec.Host] = rec
-		}
-	}
+	recs, protect, manifestFor := sc.recs, sc.protect, sc.manifestFor
 
 	trashed := trashGate(ctx, s, "sidecar")
 
@@ -464,7 +490,13 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 	// authority; a hand-added row never has it), scope (this box's own
 	// region/pool jurisdiction), and absence from the record set this pass just
 	// read (the bucket's own decision to retire the sidecar, not a guess).
-	if !readFailed {
+	//
+	// retire runs that phase over one set of records and protected hosts.
+	// With stopAtFirst it removes nothing and reports whether any row would
+	// go: a record view snapshot's absence is not the bucket's, so a pass
+	// over a snapshot that would remove anything decides every removal again
+	// from the bucket's own walk, below (S3 change-index design §4.4).
+	retire := func(recs map[string]SidecarRecord, protect map[string]bool, stopAtFirst bool) (wouldRemove bool) {
 		for _, rt := range routes {
 			if rt.Kind != SidecarKind || !rt.Provisioned {
 				continue
@@ -479,6 +511,9 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 				log.Printf("provision: not removing sidecar %s: its record exists but could not be read cleanly this pass", rt.Host)
 				continue
 			}
+			if stopAtFirst {
+				return true
+			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would remove retired sidecar route %s (record gone)", rt.Host)
 				continue
@@ -489,7 +524,23 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 			}
 			log.Printf("provision: removed retired sidecar route %s (record gone)", rt.Host)
 		}
+		return false
 	}
+	if sc.readFailed || !retire(recs, protect, onSnapshot(s)) {
+		return nil
+	}
+	// A snapshot pass with a removal to make: the record walk again, over
+	// the bucket, and the removal phase over what it read, by the walk's own
+	// rules (unusable records protected before scope, hosts matched across
+	// every key, placement from the bucket's record and sidecars manifest
+	// against this box's inbound). Anything it cannot read keeps every row
+	// this pass, as in the walk.
+	lsc, err := scan(freshStore(s))
+	if err != nil || lsc.readFailed {
+		log.Printf("provision: not removing any sidecar route this pass: the record view lacks a sidecar this box would run, and the bucket's own walk could not be read cleanly%s", walkErrSuffix(err))
+		return nil
+	}
+	retire(lsc.recs, lsc.protect, false)
 	return nil
 }
 

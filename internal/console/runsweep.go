@@ -19,6 +19,14 @@ const (
 	// pass, because a caller waits on them; retention and orphans have 24
 	// hour thresholds, so they run on every 20th pass (about 10 minutes).
 	runSweepHousekeepingEvery = 20
+	// orphanCandidateWindow: with the record view armed, orphan
+	// housekeeping lists runs/ only for apps with a run-start row this
+	// recent, the window in which a run's objects can still be live or
+	// awaiting cleanup (S3 change-index design §4.6, codex R2-1).
+	orphanCandidateWindow = 48 * time.Hour
+	// orphanFullSweepEvery: and once this often it lists every app with
+	// records, as it always did, as the backstop.
+	orphanFullSweepEvery = 24 * time.Hour
 )
 
 // runSweepTimeout bounds one pass, so a hung list or read cannot stall the
@@ -59,13 +67,17 @@ func (s *Server) runSweep(ctx context.Context, now time.Time) { s.runSweepPass(c
 // each of those acts on a record it read. The orphan phase is the exception:
 // a run directory no record names is deleted, so it runs only on a read that
 // saw every record.
+//
+// With the record view armed the records are read from it (recordWalkStore);
+// every write, and the orphan phase's listing of runs/, stays on the bucket.
 func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping bool) {
 	if s.cfg.Releases == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, runSweepTimeout)
 	defer cancel()
-	recs, complete, err := provision.ListAllRecordsTolerant(ctx, s.cfg.Releases)
+	src, _ := s.recordWalkStore(ctx, s.cfg.Releases)
+	recs, complete, err := provision.ListAllRecordsTolerant(ctx, src)
 	if err != nil {
 		log.Printf("console: run sweep: list records: %v", err)
 		return
@@ -107,13 +119,44 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 	if !housekeeping || !complete {
 		return
 	}
-	for app := range apps {
+	candidates, full := s.orphanCandidates(apps, now)
+	for app := range candidates {
 		if ctx.Err() != nil {
 			log.Printf("console: run sweep: pass cut short: %v", ctx.Err())
 			return
 		}
 		s.sweepOrphanRuns(ctx, app[0], app[1], named, now)
 	}
+	if full && s.recordView != nil {
+		s.lastOrphanFull = now
+	}
+}
+
+// orphanCandidates is the apps whose runs/ the orphan phase lists, out of
+// apps, every app with records, and whether that is all of them. Disarmed it
+// is all of them, as before the index. Armed (S3 change-index design §4.6,
+// codex R2-1) it is only those with a run-start row in the last
+// orphanCandidateWindow, except on the first housekeeping after start and
+// then once every orphanFullSweepEvery, which take every app, as does a
+// failed read of the rows. Orphans are still found by age, not by index
+// movement: runs/ is outside every scope. The narrowed set is always a
+// subset of apps, so it never lists an app the full sweep would not.
+func (s *Server) orphanCandidates(apps map[[2]string]bool, now time.Time) (map[[2]string]bool, bool) {
+	if s.recordView == nil || s.lastOrphanFull.IsZero() || now.Sub(s.lastOrphanFull) >= orphanFullSweepEvery {
+		return apps, true
+	}
+	recent, err := s.store.AppsWithActionSince("run-start", now.Add(-orphanCandidateWindow))
+	if err != nil {
+		log.Printf("console: run sweep: recent runs: %v (every app's runs are swept this pass)", err)
+		return apps, true
+	}
+	out := map[[2]string]bool{}
+	for _, r := range recent {
+		if app := [2]string{r.Sqid, r.App}; apps[app] {
+			out[app] = true
+		}
+	}
+	return out, false
 }
 
 // sweepExpireQueued expires a queued run past its pickup deadline. The

@@ -1342,6 +1342,27 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "fc73854854f9e75d122ebd0eacf330d126201aa9d5c4295c634cc1c204a9168d"
+	// Census overlay s3-change-index (amadan #336: the deployment stores bump
+	// control/changes.json after each mutation; readers armed by
+	// CARLOS_CHANGE_INDEX=read read records through a record view snapshot,
+	// gate unchanged reads up to the backstop's age and run scoped passes),
+	// loaded last, after db-region-forward-1. Proposed; rows carry
+	// rev3=PROPOSED-s3-change-index and the ruling,
+	// census-ruling-s3-change-index, is asked of the census owner on #280.
+	// The units run in the agent (user carlos) or the console, or are store
+	// methods shared as their siblings; root's carlos adopt reaches only
+	// PassFilter's pointer gate, which it never arms. Four frozen units that
+	// now read nothing (DirStore.Put, PutFrom and DeleteIfMatch, whose bodies
+	// moved into raw methods, and telemetrySwitches) are retired by H3
+	// removals. Frozen declarations are added, so the seal moves;
+	// db-region-forward-1's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-s3-change-index.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "e7c6062c0e1d29833edda7bd9953282a52edbb45ddbe3cd00a447ec5d61d9b8a"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

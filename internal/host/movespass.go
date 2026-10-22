@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,6 +111,11 @@ type movesWorker struct {
 	// lost names the hosts whose claim lists this box in Lost, as this pass
 	// read them (lostHere); rebuilt every pass under pass.
 	lost map[string]bool
+	// walkedIdle says the last pass walked the bucket, found no record with
+	// a move (and none it could not decode), and left this worker holding
+	// no move state of its own (localMoveState). Only then may a pass skip
+	// its walk on the record view's word (movesIdle); guarded by pass.
+	walkedIdle bool
 }
 
 // staging is the memoized staging writer for a target bucket region.
@@ -1060,6 +1066,15 @@ func moveReadyDeltaFromEnv(getenv func(string) string) (delta int64, ok bool) {
 func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	w.pass.Lock()
 	defer w.pass.Unlock()
+	// With the change index armed, the record view (refreshed here inside
+	// w.pass; lock order w.pass -> RecordView.mu, a leaf) decides only
+	// whether this pass has any move work at all. Every move step has side
+	// effects in both directions, and a snapshot can be older than a walk a
+	// pass made while the view could not vouch (a bump that failed), so a
+	// pass with work acts only on its own walk of the bucket, below, as
+	// before the index (S3 change-index design §4.3, final review R1
+	// finding 1). A pass with none skips the walk.
+	idle := w.movesIdle(ctx, s)
 	cfg := w.cfg
 	if cfg.claimRecords {
 		ctx = provision.WithRecordSequence(ctx)
@@ -1074,8 +1089,12 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		w.flushPageOutbox(ctx)
 		w.flushLogOutbox(ctx, s)
 	}
+	if idle {
+		return nil
+	}
 	// Strict returns exactly ListAllRecords' records and errors, plus the
 	// hosts whose record did not decode, which the offline keep view keeps.
+	w.walkedIdle = false
 	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, s)
 	if err != nil {
 		return fmt.Errorf("moves: list records: %w", err)
@@ -1274,7 +1293,88 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		w.retirePageTombstones(recs)
 	}
 	w.liftFences(recs)
+	w.walkedIdle = len(unreadable) == 0 && !slices.ContainsFunc(recs, func(r provision.Record) bool { return r.Move != nil }) &&
+		!w.localMoveState()
 	return nil
+}
+
+// movesIdle reports whether this pass may skip its walk: the change index is
+// armed and the record view can vouch, the last pass walked and found
+// nothing (walkedIdle), the view's snapshot has no record with a move and
+// none it cannot decode, and this worker holds no move state of its own. Any
+// doubt is work: the pass walks the bucket. A move started by a write whose
+// bump failed waits for the backstop rebuild (or for any pass that walks).
+func (w *movesWorker) movesIdle(ctx context.Context, s release.Store) bool {
+	vs, _, ok := viewStore(ctx, s)
+	if !ok || !w.walkedIdle {
+		return false
+	}
+	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, vs)
+	if err != nil || len(unreadable) > 0 || slices.ContainsFunc(recs, func(r provision.Record) bool { return r.Move != nil }) {
+		return false
+	}
+	return !w.localMoveState()
+}
+
+// localMoveState reports whether this worker holds anything a moves pass
+// acts on or cleans up from its record walk, whatever the records say: a
+// cut's wake fence, a strict spawn set, the hold or offline keep view
+// unbuilt or naming a host, T5's archive verdicts, a landing's lease, or,
+// on disk, an op journal or a page outbox entry. Under pass.
+func (w *movesWorker) localMoveState() bool {
+	fenced := false
+	w.fenced.Range(func(any, any) bool { fenced = true; return false })
+	if fenced {
+		return true
+	}
+	if m := w.strict.Load(); m != nil && len(*m) > 0 {
+		return true
+	}
+	if w.holds != nil {
+		if snap := w.holds.snap.Load(); snap == nil || len(snap.claims) > 0 || len(snap.unknown) > 0 {
+			return true
+		}
+	}
+	if v := w.cfg.Offline; v != nil {
+		if snap := v.snap.Load(); snap == nil || snap.failed || len(snap.moves) > 0 || len(snap.unreadable) > 0 {
+			return true
+		}
+	}
+	w.mu.Lock()
+	held := len(w.archives) > 0 || len(w.landLeases) > 0
+	w.mu.Unlock()
+	if held {
+		return true
+	}
+	return movesDirHolds(w.cfg.DataDir)
+}
+
+// movesDirHolds reports whether <dataDir>/.moves holds anything below its
+// top level: an op journal (.moves/<host>/<op>/, parked journals leave it)
+// or a page outbox entry (.moves/.page-outbox/...). An unreadable directory
+// holds something, as far as skipping a walk goes.
+func movesDirHolds(dataDir string) bool {
+	if dataDir == "" {
+		return false
+	}
+	root := filepath.Join(dataDir, ".moves")
+	tops, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	for _, top := range tops {
+		if !top.IsDir() {
+			continue
+		}
+		inner, err := os.ReadDir(filepath.Join(root, top.Name()))
+		if err != nil || len(inner) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // legacyMoveSentence is MV-N7, logged (never shown to a user) when the

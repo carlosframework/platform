@@ -3,6 +3,7 @@ package console
 import (
 	"path/filepath"
 	"reflect"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -730,5 +731,47 @@ func TestCreateAppClaimOnce(t *testing.T) {
 	}
 	if has, _ := s.HasOwners("kass"); !has {
 		t.Fatal("HasOwners(kass) = false after grant")
+	}
+}
+
+// AppsWithActionSince answers each (account, app) with a row of the action
+// at or after since, once, by the account's sqid. Older rows and other
+// actions are left out.
+func TestAppsWithActionSince(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t)
+	now := time.Now()
+	one, other := testAccountID(), testAccountID()
+	for id, sqid := range map[int64]string{one: "acct-one", other: "acct-other"} {
+		if err := s.CreateAccount(id, sqid, sqid, "bob@example.com", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range []struct {
+		acct   int64
+		app    string
+		action string
+		at     time.Time
+	}{
+		{one, "shop", "run-start", now.Add(-time.Hour)},
+		{one, "shop", "run-start", now.Add(-2 * time.Hour)}, // the same pair again
+		{one, "cafe", "run-start", now.Add(-49 * time.Hour)},
+		{one, "blog", "run-end", now.Add(-time.Hour)},
+		{one, "edge", "run-start", now.Add(-48 * time.Hour)}, // exactly since: in
+		{other, "shop", "run-start", now.Add(-time.Minute)},
+	} {
+		if err := s.RecordActivity(r.acct, r.app, "bob@example.com", Activity{Action: r.action}, r.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.AppsWithActionSince("run-start", now.Add(-48*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AppRef{{Sqid: "acct-one", App: "edge"}, {Sqid: "acct-one", App: "shop"}, {Sqid: "acct-other", App: "shop"}}
+	sort.Slice(got, func(i, j int) bool { return got[i].Sqid+"/"+got[i].App < got[j].Sqid+"/"+got[j].App })
+	sort.Slice(want, func(i, j int) bool { return want[i].Sqid+"/"+want[i].App < want[j].Sqid+"/"+want[j].App })
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AppsWithActionSince = %+v, want %+v", got, want)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -578,6 +579,67 @@ func TestPassFilterOnlyTouchesRoutesExtraAccepts(t *testing.T) {
 	}
 	if v, _ := LiveVersion(opt, "stable.example.com"); v != "" {
 		t.Errorf("stable.example.com live = %q, want unmoved — PassFilter must not touch a route extra rejects", v)
+	}
+}
+
+// WithPointerGate (S3 change-index design §5): a group the gate skips is out
+// of the pass, its pointer unread; every other group is read as before and
+// its outcome reported once.
+func TestPassFilterPointerGate(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	for _, ch := range []string{"canary/x", "stable"} {
+		if err := Promote(ctx, s, priv, "bab", "myapp", ch, "v1"); err != nil {
+			t.Fatalf("Promote %s: %v", ch, err)
+		}
+	}
+	addRoute(t, reg, "canary.example.com", "myapp", "canary/x", false)
+	addRoute(t, reg, "stable.example.com", "myapp", "stable", false)
+	addRoute(t, reg, "beta.example.com", "myapp", "beta", false) // nothing promoted
+
+	asked := map[string][]string{}
+	read := map[string]string{}
+	gate := func(acct, app, channel string, routes []registry.Route) (bool, func(*ChannelPointer, error)) {
+		for _, rt := range routes {
+			asked[channel] = append(asked[channel], rt.Host)
+		}
+		if channel == "canary/x" {
+			return true, nil
+		}
+		return false, func(ptr *ChannelPointer, err error) {
+			switch {
+			case err != nil:
+				read[channel] += "error;"
+			default:
+				read[channel] += ptr.Version + ";"
+			}
+		}
+	}
+	if err := PassFilter(ctx, reg, s, pub, opt, func(string) error { return nil }, nil, WithPointerGate(gate)); err != nil {
+		t.Fatalf("PassFilter: %v", err)
+	}
+	want := map[string][]string{"canary/x": {"canary.example.com"}, "stable": {"stable.example.com"}, "beta": {"beta.example.com"}}
+	if len(asked) != len(want) {
+		t.Fatalf("the gate was asked about %v, want %v", asked, want)
+	}
+	for ch, hosts := range want {
+		if !slices.Equal(asked[ch], hosts) {
+			t.Fatalf("the gate was asked about %s with %v, want %v", ch, asked[ch], hosts)
+		}
+	}
+	if v, _ := LiveVersion(opt, "canary.example.com"); v != "" {
+		t.Errorf("a skipped group adopted: canary.example.com live = %q", v)
+	}
+	if v, _ := LiveVersion(opt, "stable.example.com"); v != "v1" {
+		t.Errorf("stable.example.com live = %q, want v1", v)
+	}
+	if read["stable"] != "v1;" || read["beta"] != "error;" || read["canary/x"] != "" {
+		t.Errorf("read outcomes %v, want stable v1 once, beta's error once, nothing for the skipped group", read)
 	}
 }
 

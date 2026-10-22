@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edgeproof"
+	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -1782,5 +1783,180 @@ func TestLocalWildcardYieldsToARemoteExactHost(t *testing.T) {
 	}
 	if n := rec.get().n; n != 1 {
 		t.Fatalf("home edge saw %d request(s), want still 1", n)
+	}
+}
+
+// ---- #336: only the hosts half is gated on the change index ------------------
+
+// armedHomeMap is a home map over s with the change index armed (one watch over
+// the same store, the agent's in production) and a clock that starts now, so
+// the health state's real-time reads agree with it.
+func armedHomeMap(t *testing.T, s *changeIndexStore, self string) (*homeMap, *testClock) {
+	t.Helper()
+	w := release.NewChangeWatch(s)
+	clk := &testClock{t: time.Now()}
+	m := newHomeMap(s, self)
+	m.watch = func() *release.ChangeWatch { return w }
+	m.now = clk.now
+	return m, clk
+}
+
+func homePoll(t *testing.T, m *homeMap) {
+	t.Helper()
+	if err := m.poll(context.Background()); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+}
+
+func edgesReads(s *changeIndexStore) int {
+	return s.count("List", edgesPrefix) + s.count("ListETags", edgesPrefix) + s.count("Get", edgesPrefix)
+}
+
+// codex 8: a mesh-key rotation writes control/edge-mesh-key, which bumps no
+// scope, so the keys must not wait on control/edges.
+func TestHomeMapKeysPolledIndependently(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"b.test":{"role":"home"}}}`)
+	putJSON(t, s, meshKeyKey, strings.Repeat("aa", 32))
+	m, clk := armedHomeMap(t, s, "annie")
+	homePoll(t, m)
+	if _, _, ok := m.Home("b.test"); !ok {
+		t.Fatal("precondition: the first poll folds the edges files")
+	}
+
+	putJSON(t, s, meshKeyKey, strings.Repeat("bb", 32))
+	s.reset()
+	clk.advance(homeMapInterval)
+	homePoll(t, m)
+	if cur, _ := m.meshKeys(); string(cur) != strings.Repeat("\xbb", 32) {
+		t.Fatalf("the rotated mesh key must load within one poll, got %x", cur)
+	}
+	if n := edgesReads(s); n != 0 {
+		t.Fatalf("control/edges did not move, yet the poll made %d read(s) under it", n)
+	}
+	if n := s.count("Get", meshKeyKey); n < 1 {
+		t.Fatal("the mesh key must be read on every poll")
+	}
+	if _, _, ok := m.Home("b.test"); !ok {
+		t.Fatal("a skipped hosts read must keep the fold")
+	}
+}
+
+// codex 8: the five-minute refresh heartbeat holds across polls whose hosts
+// read is skipped, and the forwarding latch stays set.
+func TestHomeMapHeartbeatOnUnchangedPoll(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"b.test":{"role":"home"}}}`)
+	putJSON(t, s, meshKeyKey, strings.Repeat("aa", 32))
+	m, clk := armedHomeMap(t, s, "annie")
+	health := &lbhealth.State{}
+	m.health = health
+	homePoll(t, m)
+	for i := 0; i < 4; i++ {
+		s.reset()
+		clk.advance(lbhealth.RefreshWindow - time.Minute)
+		homePoll(t, m)
+		if n := edgesReads(s); n != 0 {
+			t.Fatalf("unchanged poll %d made %d read(s) under control/edges", i, n)
+		}
+		for _, c := range health.Failing(clk.now()) {
+			if c == lbhealth.CondRefresh || c == lbhealth.CondForwarding {
+				t.Fatalf("unchanged poll %d: health fails %q — a skipped hosts read must still beat", i, c)
+			}
+		}
+	}
+}
+
+// The hosts half re-reads when control/edges moves, and at the backstop with
+// the index unmoved.
+func TestHomeMapHostsReadOnMoveAndAtBackstop(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"b.test":{"role":"home"}}}`)
+	m, clk := armedHomeMap(t, s, "annie")
+	homePoll(t, m)
+
+	putJSON(t, s, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"3.3.3.3","hosts":{"c.test":{"role":"home"}}}`)
+	s.reset()
+	clk.advance(homeMapInterval)
+	homePoll(t, m)
+	if _, _, ok := m.Home("c.test"); !ok {
+		t.Fatal("a moved control/edges must be read on the next poll")
+	}
+	if n := s.count("List", edgesPrefix); n != 1 {
+		t.Fatalf("moved: %d list(s) of control/edges, want 1", n)
+	}
+
+	s.reset()
+	clk.advance(release.ChangeIndexBackstop*9/10 - time.Minute)
+	homePoll(t, m)
+	if n := edgesReads(s); n != 0 {
+		t.Fatalf("young and unmoved: %d read(s), want none", n)
+	}
+	s.reset()
+	clk.advance(release.ChangeIndexBackstop*2/10 + 2*time.Minute)
+	homePoll(t, m)
+	if n := s.count("List", edgesPrefix); n != 1 {
+		t.Fatalf("at the backstop: %d list(s) of control/edges, want 1", n)
+	}
+}
+
+// Disarmed, every poll reads the hosts as today.
+func TestHomeMapDisarmedPollReadsHosts(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"b.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "annie")
+	m.watch = func() *release.ChangeWatch { return nil }
+	for i := 0; i < 2; i++ {
+		s.reset()
+		homePoll(t, m)
+		if n := s.count("List", edgesPrefix); n != 1 {
+			t.Fatalf("disarmed poll %d: %d list(s), want 1", i, n)
+		}
+		if n := s.count("GetIfChanged", ""); n != 0 {
+			t.Fatalf("disarmed poll %d read the index", i)
+		}
+	}
+}
+
+// codex 8 again: a hung index GET elsewhere in the process holds the shared
+// watch's poll lock, and the home map must still finish its poll and stamp
+// RefreshAttempted, or the load balancer pulls a working box after five
+// minutes.
+func TestHomeMapStampsRefreshWhileTheWatchIsStuck(t *testing.T) {
+	t.Parallel()
+	s := newChangeIndexStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"b.test":{"role":"home"}}}`)
+	putJSON(t, s, meshKeyKey, strings.Repeat("aa", 32))
+	m, clk := armedHomeMap(t, s, "annie")
+	m.watchTimeout = 50 * time.Millisecond
+	health := &lbhealth.State{}
+	m.health = health
+	homePoll(t, m)
+
+	entered, release := s.blockIndex(t)
+	go func() { _, _ = m.watch().Poll(context.Background()) }()
+	<-entered
+	for i := 0; i < 2; i++ {
+		clk.advance(lbhealth.RefreshWindow - time.Minute)
+		done := make(chan error, 1)
+		go func() { done <- m.poll(context.Background()) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("poll %d: %v", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			release()
+			t.Fatalf("poll %d waited on the stuck watch", i)
+		}
+		for _, c := range health.Failing(clk.now()) {
+			if c == lbhealth.CondRefresh {
+				t.Fatalf("poll %d: the refresh heartbeat lapsed behind a stuck watch", i)
+			}
+		}
 	}
 }

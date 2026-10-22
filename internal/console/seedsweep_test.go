@@ -535,3 +535,67 @@ func TestSweepDeletesARolledBackSeedsSnapshotWhenItsFinishWaits(t *testing.T) {
 		t.Fatalf("the record after a finish that could not complete: %+v, %v; want it kept rolled-back", rec, err)
 	}
 }
+
+// recordWalks keeps the listings a record walk makes (accounts/ and apps/).
+func recordWalks(lists []string) []string {
+	var out []string
+	for _, l := range lists {
+		_, prefix, _ := strings.Cut(l, " ")
+		if strings.HasPrefix(prefix, "accounts/") || strings.HasPrefix(prefix, "apps/") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// Armed, a pass whose snapshot listing is empty has nothing to delete, so
+// it makes no strict walk of the bucket: it reads the records from the
+// record view, and a stale seed is still abandoned from what the view holds.
+func TestSeedSweepSkipsWalkWithoutSnapshots(t *testing.T) {
+	t.Parallel()
+	f := newSweepFixture(t)
+	cs := indexedDeployment(t, f.fx)
+	now := time.Now()
+	f.seeded(t, "stale.shop.example.com", seeds.KindReplica, seeds.StateReserving, now.Add(-2*time.Hour))
+	armRecordView(t, f.fx.srv, cs)
+	cs.taken()
+	f.pass(now)
+	if walks := recordWalks(cs.taken()); len(walks) != 0 {
+		t.Fatalf("a pass with no snapshot walked the records: %q", walks)
+	}
+	if got := f.state(t, "stale.shop.example.com"); got != seeds.StateAborted {
+		t.Fatalf("a stale reservation the view holds = %s, want aborted", got)
+	}
+}
+
+// Armed, a pass that lists a snapshot keeps today's strict walk of the
+// bucket, after the snapshot listing: a record written between the two
+// listings that the view has not seen (here, a write that bumps no scope)
+// still names its snapshot, so the snapshot is kept.
+func TestSeedSweepWalksStrictWithSnapshots(t *testing.T) {
+	f := newSweepFixture(t)
+	bare := release.NewDirStore(f.fx.rel.(*deletableStore).root) // no change index: its writes bump nothing
+	cs := indexedDeployment(t, f.fx)
+	now := time.Now()
+	host := "late.shop.example.com"
+	id := newSeedID(t)
+	key := f.snapshot(t, host, id, 3*time.Hour)
+	armRecordView(t, f.fx.srv, cs)
+	seedsPassBetweenListings = func() {
+		cs.taken()
+		rec := provision.Record{Schema: 1, Host: host, Slug: "late", App: sweepApp, Account: release.OpsAccount,
+			Channel: "stable", CreatedAt: now.UTC(),
+			Seed: &provision.SeedSource{ID: id, Kind: seeds.KindReplica, State: seeds.StateReady, By: "bob@example.com", At: now}}
+		if err := provision.CreateRecord(context.Background(), bare, rec); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { seedsPassBetweenListings = nil })
+	f.pass(now)
+	if walks := recordWalks(cs.taken()); len(walks) == 0 {
+		t.Fatal("a pass with a snapshot made no record walk after the snapshot listing")
+	}
+	if !f.snapshotExists(t, key) {
+		t.Fatal("the snapshot a record names was deleted: the pass read the view, not the bucket")
+	}
+}

@@ -735,3 +735,41 @@ func TestBoxRecordLoopGateIsUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// Box publication reaches the deployment bucket through openDeployStoreEnv
+// and requires the *release.S3Store it returns (boxpublish.go's
+// opened.(*release.S3Store)). The change index must not cost it that type:
+// the opener hands back the same concrete store with the index enabled,
+// against the real S3 wiring, and publication still writes only its own
+// control/boxes/ key (a key outside every change scope, so no index traffic).
+// Not parallel: publishFixture sets the process environment.
+func TestBoxPublishThroughDeploymentOpener(t *testing.T) {
+	b := publishFixture(t)
+	ctx := context.Background()
+	opened, err := openDeployStoreEnv(ctx, os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := opened.(*release.S3Store); !ok {
+		t.Fatalf("openDeployStoreEnv returned %T; box publication needs the *release.S3Store", opened)
+	}
+	// The opener enabled the index: a scoped write bumps its generation.
+	if _, err := opened.Put(ctx, "accounts/shop/manifest.json", []byte("{}"), ""); err != nil {
+		t.Fatal(err)
+	}
+	idx, _, err := release.ReadChangeIndex(ctx, opened)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Entries["accounts/shop"]; got != 1 {
+		t.Fatalf("accounts/shop generation = %d after one scoped Put, want 1 (entries %v)", got, idx.Entries)
+	}
+	// Publication itself is unchanged: one create-only PUT on its own key.
+	before := len(b.requests())
+	if _, err := b.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if puts := assertCreateOnly(t, b.requests()[before:]); puts != 1 {
+		t.Fatalf("%d PUTs, want one", puts)
+	}
+}

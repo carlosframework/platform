@@ -1154,6 +1154,19 @@ type Server struct {
 	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
 	// drive lease expiry with it; nothing in production sets it.
 	relayNow func() time.Time
+
+	// recordView is the record view the run and seed sweeps read through
+	// (recordview.go), set by SetRecordView when CARLOS_CHANGE_INDEX=read
+	// arms it; nil (disarmed) is every sweep walking the bucket as before
+	// the index.
+	recordView *provision.RecordView
+	// viewUse is the last recordWalkStore outcome, so a switch between the
+	// view and the bucket is logged once, not on every pass.
+	viewUse atomic.Int32
+	// lastOrphanFull is when the run sweep's orphan housekeeping last swept
+	// every app with records (runsweep.go); zero until the first, which is
+	// therefore full. Only the run sweep's one goroutine touches it.
+	lastOrphanFull time.Time
 }
 
 // edgeFoldTTL is how long one fold of the deployment's edges files stands

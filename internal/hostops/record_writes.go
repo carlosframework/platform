@@ -33,6 +33,8 @@ var (
 	_ release.ModLister          = conditionalRecordStore{}
 	_ release.SizeLister         = conditionalRecordStore{}
 	_ release.PageLister         = conditionalRecordStore{}
+	_ release.ConditionalGetter  = conditionalRecordStore{}
+	_ release.ETagLister         = conditionalRecordStore{}
 	_ release.BucketListDirs     = conditionalRecordStore{}
 )
 
@@ -79,6 +81,19 @@ func (s conditionalRecordStore) ListSizes(ctx context.Context, prefix string) ([
 func (s conditionalRecordStore) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
 	if l, ok := s.raw.(release.PageLister); ok {
 		return l.ListPage(ctx, prefix, startAfter, limit)
+	}
+	return nil, ErrContract
+}
+
+func (s conditionalRecordStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	if g, ok := s.raw.(release.ConditionalGetter); ok {
+		return g.GetIfChanged(ctx, key, etag)
+	}
+	return nil, "", false, ErrContract
+}
+func (s conditionalRecordStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	if l, ok := s.raw.(release.ETagLister); ok {
+		return l.ListETags(ctx, prefix)
 	}
 	return nil, ErrContract
 }

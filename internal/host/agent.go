@@ -163,6 +163,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -796,6 +797,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 
 		// The relocation pass (stage B Task 10): it says itself what it started.
 		startRelocationPass(agentCtx, claimCtx, claims, reg, svc)
+		// The change index (S3 change-index design §4): armed before the
+		// loops that read through it, with its backstop running from here.
+		// Unset CARLOS_CHANGE_INDEX, or a fleet box: nothing.
+		if v := armChangeIndex(agentCtx, os.Getenv, openDeployStore); v != nil {
+			go recordViewBackstopLoop(agentCtx, v)
+		}
 		go adoptLoop(reg, svc, sd, claims.Writes)
 		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, claims.Providers.Provision)
 		if logSink != nil {
@@ -900,6 +907,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// the two derivations must be one derivation. Without it the edge
 		// would offer nothing (fail-closed), never dial itself.
 		edge.WithBoxLabel(metricsBoxLabel(os.Getenv, readMachineID())),
+		// The change index (#336): the cert mirror and the home map read
+		// through the process's one watch. A loader, not the watch: on a box
+		// without claim writes the index is armed on runDuties' goroutine,
+		// which may not have run yet. Disarmed, it returns nil for good and
+		// both keep today's full reads.
+		edge.WithChangeWatch(armedChangeWatch.Load),
 	},
 		// The edge-local door (#175 P7), only when CARLOS_EDGE_DOOR names a
 		// socket. It presents this box's public address, the one the edges
@@ -1381,6 +1394,14 @@ var configSyncMu sync.Mutex
 // mutex lives in a shared wrapper, not at the call sites, so a future third
 // caller cannot forget it.
 func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
+	return syncExecSerializedFiltered(ctx, nil, reg, store, priv, dd, svc, writes...)
+}
+
+// syncExecSerializedFiltered is syncExecSerialized over the routes keep
+// accepts (nil: every route): the scoped pass's config leg (S3 change-index
+// design §4.5). The filter is applied where SyncExec chooses its routes
+// (appconfig.WithRouteFilter), so a route it leaves out costs no read.
+func syncExecSerializedFiltered(ctx context.Context, keep func(registry.Route) bool, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
 	pending := map[string]string{}
@@ -1389,6 +1410,9 @@ func syncExecSerialized(ctx context.Context, reg *registry.Registry, store relea
 		appconfig.SkipFenced(func(host string) bool { return layout.JournalPresent(dd, host) }),
 		appconfig.WhenInstanceDirAbsent(func(host, dir string) { pending[host] = dir }),
 		appconfig.WithHostOutcome(func(host string, done bool) { outcomes[host] = done }),
+	}
+	if keep != nil {
+		opts = append(opts, appconfig.WithRouteFilter(keep))
 	}
 	for _, cfg := range writes {
 		opts = append(opts, appconfig.WithHostWrite(cfg))
@@ -1402,7 +1426,9 @@ func syncExecSerialized(ctx context.Context, reg *registry.Registry, store relea
 	} else {
 		err = appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"), opts...)
 	}
-	configDirsPending.record(pending, outcomes, err == nil)
+	// A filtered pass names only the routes it kept, so it is never
+	// complete: a host it left out keeps its wait (pendingDirs.record).
+	configDirsPending.record(pending, outcomes, err == nil && keep == nil)
 	return err
 }
 
@@ -1577,6 +1603,13 @@ func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Reg
 func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig, w *movesWorker) error {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
+	// With the change index armed, the record walks below read the record
+	// view's snapshot, refreshed here under reconcileMu so a pass's snapshot
+	// is never older than the previous pass's (S3 change-index design §4.3).
+	// Writes still go to s, and a key written through the snapshot store is
+	// read from s afterwards. Disarmed, or when the view cannot vouch, rs is
+	// s and the pass walks the bucket as before.
+	rs, _, _ := viewStore(ctx, s)
 	// A fresh row is minted at the layout this box's intent names
 	// (ReconcileConfig.Layout): nested on a nested box, so a new tenant
 	// never runs flat there. Set here, the one place both callers pass
@@ -1598,7 +1631,9 @@ func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry
 	// Offline move holds: the hold from the record alone, the keep from the
 	// view, which is read here first if no listing has been read yet or the
 	// last one failed, so keep never fails closed on a box whose listing
-	// reads. Nothing on a box that cannot take part, and nothing where
+	// reads. That listing reads the bucket, never the record view: what a
+	// move keeps is decided on live data (S3 change-index final review R1,
+	// finding 1). Nothing on a box that cannot take part, and nothing where
 	// Phase 1's hooks are set.
 	if w != nil && w.cfg.OfflineCapable && w.cfg.Offline != nil {
 		if !w.cfg.Offline.built() || w.cfg.Offline.failed() {
@@ -1610,8 +1645,8 @@ func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry
 	// every in-scope record with a run, and acts after the pass.
 	cfg = withRunsHook(cfg)
 	return errors.Join(
-		provision.Reconcile(ctx, s, reg, cfg),
-		provision.ReconcileSidecars(ctx, s, reg, cfg),
+		provision.Reconcile(ctx, rs, reg, cfg),
+		provision.ReconcileSidecars(ctx, rs, reg, cfg),
 	)
 }
 
@@ -1663,6 +1698,13 @@ type genCache struct {
 	// tick it appeared.
 	exec, unit string
 	shapeSeen  bool
+
+	// gate skips the read of an app whose scope has not moved since its last
+	// successful read, younger than the backstop (S3 change-index design §5).
+	// nil, or a gate over a nil or unusable watch, reads every app every
+	// tick, as before the index. now is the gate's clock (nil: time.Now).
+	gate *release.ReadGate
+	now  func() time.Time
 }
 
 func newGenCache() *genCache { return &genCache{etags: map[[2]string]string{}} }
@@ -1721,6 +1763,10 @@ func newGenCache() *genCache { return &genCache{etags: map[[2]string]string{}} }
 //     for the caller to aggregate into ONE log line per pass, never one per
 //     app per tick. Clearing the entry instead would turn a recovered blip
 //     into a bogus first sight or a bogus change.
+//   - With the change index armed (cache.gate), an app already in the cache
+//     is read only when its scope moved, its last read failed, or that read
+//     is the backstop's age (S3 change-index design §5). A skipped app keeps
+//     its entry and reports no movement.
 //
 // The cache is mutated in place — it lives across ticks in the loop, which
 // is the whole point (there is nowhere else to remember what "changed"
@@ -1756,10 +1802,29 @@ func genPollPass(ctx context.Context, routes []registry.Route, store release.Sto
 			apps = append(apps, k)
 		}
 	}
+	now := time.Now
+	if cache.now != nil {
+		now = cache.now
+	}
+	at := now()
 	live := make(map[[2]string]bool, len(apps))
 	for _, k := range apps {
 		live[k] = true
-		_, etag, err := store.Get(ctx, appconfig.GenKey(k[0], k[1]))
+		key := appconfig.GenKey(k[0], k[1])
+		// The gate (spec §5): an app already in the cache is read again only
+		// when its scope moved, its last read failed, or that read is the
+		// backstop's age. An app not in the cache is always read: its first
+		// sight is what a later change is compared against. The generation
+		// is taken before the read, so a write landing during it stays due.
+		scope, gated := release.ChangeScope(key)
+		gen, due := cache.gate.Due(scope, at)
+		if _, seen := cache.etags[k]; seen && gated && !due {
+			continue
+		}
+		_, etag, err := store.Get(ctx, key)
+		if gated {
+			cache.gate.Mark(scope, gen, at, err == nil || errors.Is(err, os.ErrNotExist))
+		}
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			etag = genAbsent
@@ -2002,8 +2067,10 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string, wr
 		return
 	}
 	// One cache for the life of the process: what "changed" means is
-	// exactly "differs from the last tick that could read it".
+	// exactly "differs from the last tick that could read it". Its gate is
+	// built here, after RunAgent armed the change index.
 	cache := newGenCache()
+	cache.gate = newChangeGate()
 	log.Printf("agent: config generation loop armed (3s + jitter, exec-config and unit-backed apps)")
 	for {
 		time.Sleep(3*time.Second + rand.N(time.Second))
@@ -2110,6 +2177,35 @@ type fastDeps struct {
 	restartHold  map[string]*restartFailure // hosts held out of the sweep after a failed restart; see noteRestartFailed
 	serialBroken bool                       // last ReadSerial failed and was logged; reset on success
 	serialNotify chan<- struct{}
+
+	// The change index (CARLOS_CHANGE_INDEX=read, S3 change-index design
+	// §4.5); watch nil leaves the tick exactly as before. The watch is shared
+	// with the record view, so Poll's moved list is advisory: the tick diffs
+	// Observed against indexActed, the generations it last acted on, and
+	// moves that map on only once a pass has covered them.
+	watch       *release.ChangeWatch
+	scopedPass  func(ctx context.Context, moved []string) // passLegs.scoped, or a test hook
+	fullDue     *atomic.Bool                              // the backstop's request for a full pass; nil = none
+	indexActed  map[string]uint64                         // nil until the first good observation seeds it
+	indexBroken bool                                      // last Poll failed and was logged; reset on success
+
+	// canaryGate gates the sweep's canary pointer reads (spec §5): a canary
+	// route stays a member of every tick, but its group's pointer is read
+	// only when the app's scope moved, the last read failed or is the
+	// backstop's age, or a route of the group is not live on the head that
+	// read returned (canaryHeads). nil: every pointer is read, as before.
+	canaryGate  *release.ReadGate
+	canaryHeads map[[3]string]canaryRead // (account, app, channel) -> its group's last good read
+}
+
+// canaryRead is one canary group's last good pointer read: the head it
+// returned, the app scope's generation captured before it, and when. The
+// gate's mark is per app scope, so another channel of the same app can mark
+// it; a group is settled only on its own read (final review R1, finding 6).
+type canaryRead struct {
+	head string
+	gen  uint64
+	at   time.Time
 }
 
 // restartFailure is one host's cross-pass memo of a version its restart
@@ -2542,6 +2638,10 @@ func logSlow(what string, start time.Time, detail string) {
 //     proof wait the sweep left standing; other staged members clear their
 //     backoff state.
 func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
+	// The index is observed BEFORE any pass this tick runs, so a pass covers
+	// at least what was observed and indexActed can take it afterwards.
+	obs, indexOK := d.observeIndex(ctx)
+	fullRan := false
 	doc, _, err := release.ReadSerial(ctx, d.store)
 	switch {
 	case err != nil:
@@ -2563,7 +2663,8 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	default:
 		d.serialBroken = false
 		if doc.Serial != d.lastSerial && now.Sub(d.lastFull) >= fastFullClamp {
-			d.fullPass(ctx)
+			d.runFull(ctx)
+			fullRan = true
 			if d.restartLeg != nil {
 				d.restartLeg(ctx)
 			}
@@ -2609,6 +2710,16 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		}
 	}
 
+	// The backstop's full pass (spec §4.4), on this goroutine: requested
+	// after each rebuild, run once, under the same clamp.
+	if !fullRan && d.fullDue != nil && d.fullDue.Load() && now.Sub(d.lastFull) >= fastFullClamp {
+		d.runFull(ctx)
+		fullRan = true
+		d.lastFull = now
+	}
+	// An index-only change runs the scoped pass (spec §4.5).
+	d.indexTick(ctx, now, obs, indexOK, fullRan)
+
 	// The self-update tick, outside the serial switch and before the sweep's
 	// early return: it is what runs a spread deadline down and re-touches an
 	// unanswered request, and neither has anything to do with routes. It
@@ -2633,8 +2744,17 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	for _, h := range members {
 		member[h] = true
 	}
+	opts := d.passOpts
+	// The canary gate only on a tick whose own index observation succeeded:
+	// a tick that could not read the index reads every pointer, as before
+	// the index. (A failed poll also leaves the watch unknown, so the gate
+	// would find every group due anyway; this keeps it off whatever another
+	// caller's poll did in between.)
+	if d.canaryGate != nil && indexOK {
+		opts = append(slices.Clip(opts), release.WithPointerGate(d.canaryPointerGate(now)))
+	}
 	if err := release.PassFilter(ctx, d.reg, d.store, d.pub, d.optDir, d.restart,
-		func(rt registry.Route) bool { return member[rt.Host] }, d.passOpts...); err != nil {
+		func(rt registry.Route) bool { return member[rt.Host] }, opts...); err != nil {
 		log.Printf("agent: fast converge sweep: %v", err)
 	}
 	for _, h := range members {
@@ -2661,6 +2781,127 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			delete(d.step, h)
 		}
 	}
+}
+
+// canaryPointerGate is the sweep's release.PointerGate at now. Only canary
+// groups are gated; every other group is read as before. A canary group is
+// skipped when its app scope has not moved since the group's own last good
+// read (another channel's read of the same app does not count), that read is
+// younger than the backstop, and every route of the group is live on the
+// head it returned: then a read could only repeat what the box already
+// runs. Anything unsettled (an unstaged route, a failed restart rolled back,
+// a proof wait, a build the update settings chose over the head) keeps
+// today's read on every tick.
+func (d *fastDeps) canaryPointerGate(now time.Time) release.PointerGate {
+	return func(acct, app, channel string, routes []registry.Route) (bool, func(*release.ChannelPointer, error)) {
+		if !strings.HasPrefix(channel, "canary/") {
+			return false, nil
+		}
+		scope, gated := release.ChangeScope(release.ChannelKey(acct, app, channel))
+		if !gated {
+			return false, nil
+		}
+		k := [3]string{acct, app, channel}
+		gen, due := d.canaryGate.Due(scope, now)
+		if !due && d.canarySettled(k, routes, gen, now) {
+			return true, nil
+		}
+		return false, func(ptr *release.ChannelPointer, err error) {
+			if d.canaryHeads == nil {
+				d.canaryHeads = map[[3]string]canaryRead{}
+			}
+			if err != nil || ptr == nil {
+				delete(d.canaryHeads, k)
+				d.canaryGate.Mark(scope, gen, now, false)
+				return
+			}
+			d.canaryHeads[k] = canaryRead{head: ptr.Version, gen: gen, at: now}
+			d.canaryGate.Mark(scope, gen, now, true)
+		}
+	}
+}
+
+// canarySettled reports whether group k's own last good read is at gen (the
+// generation Due returned) and younger than the gate's maximum age, and every
+// route of the group is live on the head that read returned.
+func (d *fastDeps) canarySettled(k [3]string, routes []registry.Route, gen uint64, now time.Time) bool {
+	r, ok := d.canaryHeads[k]
+	if !ok || r.head == "" || len(routes) == 0 || r.gen != gen || now.Sub(r.at) >= d.canaryGate.MaxAge() {
+		return false
+	}
+	for _, rt := range routes {
+		if v, err := release.LiveVersion(d.optDir, rt.Host); err != nil || v != r.head {
+			return false
+		}
+	}
+	return true
+}
+
+// runFull runs the full pass set's fullPass, taking any backstop request
+// first: a full pass that starts after the backstop's rebuild satisfies it.
+func (d *fastDeps) runFull(ctx context.Context) {
+	if d.fullDue != nil {
+		d.fullDue.Store(false)
+	}
+	d.fullPass(ctx)
+}
+
+// observeIndex polls the change index and returns its observed generations;
+// ok is false when no watch is armed or the index is unusable (then the
+// serial and the floors carry the tick, as before the index). A failure is
+// logged once per state change, never per tick.
+func (d *fastDeps) observeIndex(ctx context.Context) (map[string]uint64, bool) {
+	if d.watch == nil {
+		return nil, false
+	}
+	// Poll's moved list is advisory (shared watch): only Observed counts.
+	// Bounded: the tick runs on a background context, and a hung index GET
+	// would otherwise stall the tick and hold the watch's poll lock that the
+	// edge's loops share. Running out is "unknown", like any other error.
+	pctx, cancel := context.WithTimeout(ctx, release.ChangeIndexPollTimeout)
+	_, err := d.watch.Poll(pctx)
+	cancel()
+	if err != nil {
+		if !d.indexBroken {
+			log.Printf("agent: fast converge change index: %v (scoped passes wait; the serial and the floors carry on)", err)
+			d.indexBroken = true
+		}
+		return nil, false
+	}
+	obs, ok := d.watch.Observed()
+	if ok && d.indexBroken {
+		log.Printf("agent: fast converge change index readable again")
+		d.indexBroken = false
+	}
+	return obs, ok
+}
+
+// indexTick acts on an index observation: the first one seeds indexActed
+// without a pass (boot must not replay history; the backstop's first full
+// pass and the loops' first passes cover boot), a full pass this tick
+// covers everything observed, and otherwise app and account scopes that
+// moved since indexActed run one scoped pass, clamped like the full pass:
+// a change inside the clamp leaves indexActed as it was, so the next tick
+// past the window acts on it. indexActed moves on only after a pass ran.
+func (d *fastDeps) indexTick(ctx context.Context, now time.Time, obs map[string]uint64, ok, fullRan bool) {
+	if !ok {
+		return
+	}
+	if d.indexActed == nil || fullRan {
+		d.indexActed = obs
+		return
+	}
+	moved := indexScopes(d.indexActed, obs)
+	if len(moved) == 0 {
+		d.indexActed = obs // control/ scopes only: not this loop's business
+		return
+	}
+	if now.Sub(d.lastFull) < fastFullClamp || d.scopedPass == nil {
+		return
+	}
+	d.scopedPass(ctx, moved)
+	d.indexActed = obs
+	d.lastFull = now
 }
 
 // fastConvergeLoop replaces the canary-only fast adopt loop with the
@@ -2792,60 +3033,22 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// a serial bump is an explicit console action, bounded by whoever keeps
 	// making it — and it is what lets a recovery promote through the console
 	// converge immediately even mid-hold.
-	d.fullPass = func(ctx context.Context) {
-		// Each stage's time, logged together when the set is slow, so the
-		// journal says WHICH stage held a promote back.
-		var took []string
-		t := time.Now()
-		mark := func(name string) {
-			took = append(took, fmt.Sprintf("%s %s", name, time.Since(t).Round(100*time.Millisecond)))
-			t = time.Now()
-		}
-		defer func(start time.Time) { logSlow("serial pass stages", start, strings.Join(took, ", ")) }(time.Now())
-
-		if err := reconcileSerialized(ctx, store, reg, configuredClaimProvision(provisionTickConfig(os.Getenv), configure)); err != nil {
-			log.Printf("agent: fast converge reconcile: %v", err)
-		}
-		mark("reconcile")
-		// The registry's build-state copies, refreshed at every reconcile
-		// (settings spec §4.2), before adopt reads them; refreshAll keeps
-		// to its own budget, and the stage is timed apart from reconcile.
-		if bs != nil {
-			bs.refreshAll(ctx)
-			mark("build states")
-		}
-		telemetryPass(ctx, store, reg)
-		mark("telemetry")
-		plansPass(ctx, store, reg, os.Getenv)
-		mark("plans")
-		runMovesPass(ctx, store)
-		mark("moves")
-		runRunsPass(ctx)
-		mark("runs")
-		// A serial move may be a forwarded db read: list the queue now.
-		nudgeDBReads()
-		// Folded once per pass and handed in, never re-read inside the
-		// loop: this leg runs on every serial bump (a seconds cadence),
-		// and the fold is a LoadBoxes plus a List plus one Get per edges
-		// file. On a fleet of under a dozen boxes that is a handful of
-		// Gets per bump, which is accepted here rather than cached — a
-		// cache would need its own staleness rule, and a STALE route set
-		// is the one thing a security guard must not have.
-		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
-		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
-			log.Printf("agent: fast converge alias pass: %v", err)
-		}
-		mark("aliases")
-		if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
-			log.Printf("agent: fast converge adopt pass: %v", err)
-		}
-		mark("adopt")
-		if priv != nil {
-			if err := syncExecSerialized(ctx, reg, store, priv, dd, svc, writes); err != nil {
-				log.Printf("agent: fast converge config sync: %v", err)
-			}
-			mark("config")
-		}
+	legs := &passLegs{store: store, reg: reg, pub: pub, optDir: optDir, restart: restart, opts: opts,
+		priv: priv, dd: dd, svc: svc, writes: writes, bs: bs,
+		cfg: func() provision.ReconcileConfig {
+			return configuredClaimProvision(provisionTickConfig(os.Getenv), configure)
+		}}
+	d.fullPass = legs.full
+	// The change index (S3 change-index design §4.5): an index-only change
+	// runs the scoped pass, and the backstop's request runs the full one,
+	// both on this loop's goroutine. Nil watch: the tick is as before.
+	if watch := armedChangeWatch.Load(); watch != nil {
+		d.watch = watch
+		d.scopedPass = legs.scoped
+		d.fullDue = &backstopFullDue
+		// The sweep's canary pointer reads are gated on the same watch
+		// (spec §5). Built here, after RunAgent armed the index.
+		d.canaryGate = newChangeGate()
 	}
 	// The restart leg: this process's own children bounced here, everything
 	// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
@@ -4378,10 +4581,12 @@ func OpenDeployStore(ctx context.Context) (release.Store, error) { return openDe
 // API; put it back and it is off.
 func openDeployStoreEnv(ctx context.Context, getenv func(string) string) (release.Store, error) {
 	if b := getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
-		return release.NewS3Store(ctx, b)
+		return release.NewDeploymentS3Store(ctx, b)
 	}
 	if d := getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
-		return release.NewDirStore(d), nil
+		ds := release.NewDirStore(d)
+		ds.EnableChangeIndex()
+		return ds, nil
 	}
 	identity, err := resolveFleetIdentity(getenv)
 	switch {
@@ -4472,7 +4677,9 @@ var errNoStatusStore = errors.New("no status store configured")
 // and wraps whichever store this returns.
 func openStatusStore(ctx context.Context, getenv func(string) string) (release.Store, string, error) {
 	if bucket := resolveStatusBucket(getenv); bucket != "" {
-		s, err := release.NewS3Store(ctx, bucket)
+		// The fallback is the deployment bucket, so open it as one; status/ and
+		// metrics/ are not change scopes and bump nothing.
+		s, err := release.NewDeploymentS3Store(ctx, bucket)
 		if err != nil {
 			return nil, "", err
 		}

@@ -60,7 +60,15 @@ func (p prefixStore) DeleteIfMatch(ctx context.Context, key, etag string) error 
 	return DeleteIfMatch(ctx, p.Store, p.full(key), etag)
 }
 
-func (d *DirStore) DeleteIfMatch(_ context.Context, key, etag string) error {
+func (d *DirStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	err := d.deleteIfMatchRaw(ctx, key, etag)
+	if err == nil {
+		d.bump(ctx, key)
+	}
+	return err
+}
+
+func (d *DirStore) deleteIfMatchRaw(_ context.Context, key, etag string) error {
 	if !exactDeleteETag(etag) {
 		return ErrInvalidETag
 	}
@@ -84,6 +92,14 @@ func (d *DirStore) DeleteIfMatch(_ context.Context, key, etag string) error {
 }
 
 func (s *S3Store) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	err := s.deleteIfMatchRaw(ctx, key, etag)
+	if err == nil {
+		s.bump(ctx, key)
+	}
+	return err
+}
+
+func (s *S3Store) deleteIfMatchRaw(ctx context.Context, key, etag string) error {
 	if !exactDeleteETag(etag) {
 		return ErrInvalidETag
 	}

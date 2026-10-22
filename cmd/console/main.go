@@ -92,6 +92,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -488,6 +489,15 @@ func serve() {
 	if os.Getenv("CARLOS_MAIL_LEGACY_SWEEP") == "1" {
 		go sweepLegacyMail(cfg.HostClaim, rel, st)
 	}
+	// The S3 change index's reader (CARLOS_CHANGE_INDEX=read, change-index
+	// design §4.6): the run and seed sweeps read their records through a
+	// view over the deployment store, rebuilt at start and every backstop.
+	// Armed before any worker starts. Unset is nil: every sweep walks the
+	// bucket as before.
+	if v := armChangeIndex(os.Getenv, cfg.HostClaim, rel); v != nil {
+		srv.SetRecordView(v)
+		go recordViewBackstopLoop(context.Background(), v)
+	}
 	// The move pass's pages (moves Plan 5 Task 7): the console's alert sinks,
 	// armed before the claim runtime binds the pass, so no pass runs unarmed.
 	armMovesPaging(context.Background(), cfg, os.Getenv)
@@ -647,14 +657,16 @@ func optionalStore() release.Store {
 // duplicated here because cmd/console cannot import package main.
 func openStore() release.Store {
 	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
-		s, err := release.NewS3Store(context.Background(), b)
+		s, err := release.NewDeploymentS3Store(context.Background(), b)
 		if err != nil {
 			log.Fatal(err)
 		}
 		return s
 	}
 	if d := os.Getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
-		return release.NewDirStore(d)
+		ds := release.NewDirStore(d)
+		ds.EnableChangeIndex()
+		return ds
 	}
 	log.Fatal("set CARLOS_DEPLOYMENT_BUCKET (S3) or CARLOS_DEPLOYMENT_DIR (local)")
 	return nil
@@ -1450,6 +1462,49 @@ func dbDoorWiring() (bucket, region, prefix, placement string) {
 		return "", "", "", placement
 	}
 	return cfg.Bucket, cfg.Region, cfg.Prefix, placement
+}
+
+// recordViewWalkTimeout bounds one backstop rebuild, so a stuck index poll
+// or listing never holds the record view (and with it the sweeps' refresh)
+// for good. It is the run sweep's pass budget, which has always held one
+// full record walk.
+const recordViewWalkTimeout = 5 * time.Minute
+
+// armChangeIndex returns the console's record view over rel when
+// CARLOS_CHANGE_INDEX is exactly "read" (change-index design §7), or nil. A
+// host-claim console stays disarmed: the run and seed sweeps, the view's
+// only readers, are off there, so a view would only cost its backstop walks.
+func armChangeIndex(getenv func(string) string, hostClaim bool, rel release.Store) *provision.RecordView {
+	if getenv("CARLOS_CHANGE_INDEX") != "read" {
+		return nil
+	}
+	if hostClaim {
+		log.Printf("console: change index: CARLOS_CHANGE_INDEX=read is ignored on a host-claim console, whose sweeps are off")
+		return nil
+	}
+	v := provision.NewRecordView(rel, release.NewChangeWatch(rel))
+	log.Printf("console: change index armed: the run and seed sweeps read the record view (backstop %s)", release.ChangeIndexBackstop)
+	return v
+}
+
+// recordViewBackstopLoop is the view's backstop (design §4.4): Rebuild at
+// start and every release.ChangeIndexBackstop, jittered by +-10%, each
+// bounded by recordViewWalkTimeout. A failed rebuild leaves the view unable
+// to vouch, so the sweeps walk the bucket until one succeeds.
+func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView) {
+	for {
+		rctx, cancel := context.WithTimeout(ctx, recordViewWalkTimeout)
+		if err := v.Rebuild(rctx); err != nil {
+			log.Printf("console: record view backstop: %v", err)
+		}
+		cancel()
+		b := release.ChangeIndexBackstop
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(b - b/10 + rand.N(b/5)):
+		}
+	}
 }
 
 // applyMovesSwitch sets console.Config.MovesEnabled from the Phase 1 moves

@@ -206,6 +206,64 @@ var (
 	_ ModLister = (*S3Store)(nil)
 )
 
+// ConditionalGetter is the optional conditional read: GetIfChanged is Get
+// unless the object still carries etag, in which case it returns
+// nil, etag, false, nil without the body (S3 answers 304). An empty etag
+// behaves as Get. An absent object returns an os.ErrNotExist-wrapped error.
+// Optional and type-asserted, like ModLister: a store without it is read the
+// old way.
+type ConditionalGetter interface {
+	GetIfChanged(ctx context.Context, key, etag string) (body []byte, newETag string, changed bool, err error)
+}
+
+// KeyETag pairs a listed key with its ETag.
+type KeyETag struct {
+	Key  string
+	ETag string
+}
+
+// ETagLister is the optional listing that carries each object's ETag, sorted
+// by key, in the same form Get returns it (S3 keeps its quoting, DirStore its
+// content hash), so a listed ETag can be compared with one read earlier.
+type ETagLister interface {
+	ListETags(ctx context.Context, prefix string) ([]KeyETag, error)
+}
+
+// Both real stores and the prefix wrapper answer both; only fakes fall back.
+var (
+	_ ConditionalGetter = (*DirStore)(nil)
+	_ ConditionalGetter = (*S3Store)(nil)
+	_ ConditionalGetter = prefixStore{}
+	_ ETagLister        = (*DirStore)(nil)
+	_ ETagLister        = (*S3Store)(nil)
+	_ ETagLister        = prefixStore{}
+)
+
+// GetIfChanged rebases the key, like Get. A raw store without the extension
+// answers errors.ErrUnsupported, which callers read as "unknown".
+func (p prefixStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	if g, ok := p.Store.(ConditionalGetter); ok {
+		return g.GetIfChanged(ctx, p.full(key), etag)
+	}
+	return nil, "", false, errors.ErrUnsupported
+}
+
+// ListETags rebases the query prefix and strips the base back off, like List.
+func (p prefixStore) ListETags(ctx context.Context, prefix string) ([]KeyETag, error) {
+	l, ok := p.Store.(ETagLister)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	got, err := l.ListETags(ctx, p.full(prefix))
+	if err != nil {
+		return nil, err
+	}
+	for i := range got {
+		got[i].Key = strings.TrimPrefix(got[i].Key, p.base)
+	}
+	return got, nil
+}
+
 // KeySize is one object and its byte size.
 type KeySize struct {
 	Key  string
@@ -340,8 +398,9 @@ var (
 // temp-file + rename writes: single-process fidelity, which is what the
 // tests and a one-box deployment need.
 type DirStore struct {
-	root string
-	mu   sync.Mutex
+	root        string
+	mu          sync.Mutex
+	changeIndex bool // EnableChangeIndex: bump control/changes.json after each mutation
 }
 
 func NewDirStore(root string) *DirStore { return &DirStore{root: root} }
@@ -411,7 +470,24 @@ func (d *DirStore) Open(_ context.Context, key string) (io.ReadCloser, string, e
 	return f, "", nil
 }
 
-func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch string) (string, error) {
+// EnableChangeIndex makes every successful Put, PutFrom, Delete and
+// DeleteIfMatch inside a change scope bump control/changes.json afterwards
+// (design §3.3). Call it before the store is shared; it is not synchronised.
+func (d *DirStore) EnableChangeIndex() { d.changeIndex = true }
+
+func (d *DirStore) bump(ctx context.Context, key string) {
+	bumpAfterMutation(ctx, d.changeIndex, key, d.Get, d.putRaw)
+}
+
+func (d *DirStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	etag, err := d.putRaw(ctx, key, body, ifMatch)
+	if err == nil {
+		d.bump(ctx, key)
+	}
+	return etag, err
+}
+
+func (d *DirStore) putRaw(_ context.Context, key string, body []byte, ifMatch string) (string, error) {
 	p, err := d.path(key)
 	if err != nil {
 		return "", err
@@ -453,7 +529,15 @@ func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch strin
 // PutFrom is Put streamed: the body goes to a temp file (hashed as it
 // goes, so the etag is the same content sha256 Put would give) and is
 // renamed into place under d.mu after the same CAS gate.
-func (d *DirStore) PutFrom(_ context.Context, key string, body io.ReadSeeker, size int64, ifMatch string) (string, error) {
+func (d *DirStore) PutFrom(ctx context.Context, key string, body io.ReadSeeker, size int64, ifMatch string) (string, error) {
+	etag, err := d.putFromRaw(ctx, key, body, size, ifMatch)
+	if err == nil {
+		d.bump(ctx, key)
+	}
+	return etag, err
+}
+
+func (d *DirStore) putFromRaw(_ context.Context, key string, body io.ReadSeeker, size int64, ifMatch string) (string, error) {
 	p, err := d.path(key)
 	if err != nil {
 		return "", err
@@ -576,6 +660,60 @@ func (d *DirStore) ListMod(_ context.Context, prefix string) ([]KeyMod, error) {
 	return out, err
 }
 
+// GetIfChanged is Get, except an object whose content hash is etag is not
+// returned.
+func (d *DirStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	b, e, err := d.Get(ctx, key)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if etag != "" && e == etag {
+		return nil, etag, false, nil
+	}
+	return b, e, true, nil
+}
+
+// ListETags is ListMod's walk with each file's content hash alongside,
+// key-sorted. The hash is the one Get returns.
+func (d *DirStore) ListETags(_ context.Context, prefix string) ([]KeyETag, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []KeyETag
+	err := filepath.WalkDir(d.root, func(p string, de fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil // an empty store lists empty, like an empty bucket
+			}
+			return err
+		}
+		if de.IsDir() && strings.HasPrefix(de.Name(), ".carlos-write-") {
+			return filepath.SkipDir
+		}
+		if de.IsDir() || strings.HasSuffix(p, ".tmp") {
+			return nil
+		}
+		rel, err := filepath.Rel(d.root, p)
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(rel)
+		if !strings.HasPrefix(key, prefix) {
+			return nil
+		}
+		etag, err := hashFile(p)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil // deleted by another process mid-walk: not listed
+			}
+			return err
+		}
+		out = append(out, KeyETag{Key: key, ETag: etag})
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, err
+}
+
 // ListSizes mirrors ListMod's walk, collecting each file's byte size instead
 // of its mtime.
 func (d *DirStore) ListSizes(_ context.Context, prefix string) ([]KeySize, error) {
@@ -657,7 +795,15 @@ func (d *DirStore) ListDirs(_ context.Context, prefix string) ([]string, error) 
 	return out, nil
 }
 
-func (d *DirStore) Delete(_ context.Context, key string) error {
+func (d *DirStore) Delete(ctx context.Context, key string) error {
+	err := d.deleteRaw(ctx, key)
+	if err == nil {
+		d.bump(ctx, key)
+	}
+	return err
+}
+
+func (d *DirStore) deleteRaw(_ context.Context, key string) error {
 	p, err := d.path(key)
 	if err != nil {
 		return err
@@ -681,6 +827,8 @@ func (d *DirStore) Delete(_ context.Context, key string) error {
 type S3Store struct {
 	Client *awss3.Client
 	Bucket string
+
+	changeIndex bool // EnableChangeIndex: bump control/changes.json after each mutation
 }
 
 // NewS3Store uses the standard AWS chain for non-root callers. Root never loads
@@ -784,7 +932,46 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, string, 
 	return out.Body, aws.ToString(out.ETag), nil
 }
 
+// EnableChangeIndex makes every successful Put, PutFrom, Delete and
+// DeleteIfMatch inside a change scope bump control/changes.json afterwards
+// (design §3.3). Call it before the store is shared; it is not synchronised.
+func (s *S3Store) EnableChangeIndex() { s.changeIndex = true }
+
+func (s *S3Store) bump(ctx context.Context, key string) {
+	bumpAfterMutation(ctx, s.changeIndex, key, s.Get, s.putRaw)
+}
+
+// NewDeploymentS3Store is NewS3Store for the deployment bucket: the returned
+// store bumps the change index after each mutation. Stores over any other
+// bucket keep using NewS3Store.
+func NewDeploymentS3Store(ctx context.Context, bucket string) (*S3Store, error) {
+	s, err := NewS3Store(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	s.EnableChangeIndex()
+	return s, nil
+}
+
+// NewDeploymentS3StoreIn is NewS3StoreIn with the change index enabled.
+func NewDeploymentS3StoreIn(ctx context.Context, bucket, region string) (*S3Store, error) {
+	s, err := NewS3StoreIn(ctx, bucket, region)
+	if err != nil {
+		return nil, err
+	}
+	s.EnableChangeIndex()
+	return s, nil
+}
+
 func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	etag, err := s.putRaw(ctx, key, body, ifMatch)
+	if err == nil {
+		s.bump(ctx, key)
+	}
+	return etag, err
+}
+
+func (s *S3Store) putRaw(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	in := &awss3.PutObjectInput{
 		Bucket:        &s.Bucket,
 		Key:           &key,
@@ -818,6 +1005,14 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch stri
 
 // PutFrom is Put with a streamed, seekable body and an explicit length.
 func (s *S3Store) PutFrom(ctx context.Context, key string, body io.ReadSeeker, size int64, ifMatch string) (string, error) {
+	etag, err := s.putFromRaw(ctx, key, body, size, ifMatch)
+	if err == nil {
+		s.bump(ctx, key)
+	}
+	return etag, err
+}
+
+func (s *S3Store) putFromRaw(ctx context.Context, key string, body io.ReadSeeker, size int64, ifMatch string) (string, error) {
 	in := &awss3.PutObjectInput{
 		Bucket:        &s.Bucket,
 		Key:           &key,
@@ -916,6 +1111,69 @@ func (s *S3Store) ListMod(ctx context.Context, prefix string) ([]KeyMod, error) 
 	return out, nil
 }
 
+// s3NotModified recognises the 304 a conditional GET answers with. The SDK
+// surfaces it as an error: by HTTP status, or by the NotModified code an
+// S3-compatible may set instead.
+func s3NotModified(err error) bool {
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == http.StatusNotModified {
+		return true
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NotModified", "304":
+			return true
+		}
+	}
+	return false
+}
+
+// GetIfChanged sends If-None-Match, so an unchanged object costs a 304 and no
+// body.
+func (s *S3Store) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	in := &awss3.GetObjectInput{Bucket: &s.Bucket, Key: &key}
+	if etag != "" {
+		in.IfNoneMatch = &etag
+	}
+	out, err := s.Client.GetObject(ctx, in)
+	if err != nil {
+		if etag != "" && s3NotModified(err) {
+			return nil, etag, false, nil
+		}
+		if s3NotFound(err) {
+			return nil, "", false, fmt.Errorf("s3store: %s: %w", key, os.ErrNotExist)
+		}
+		return nil, "", false, err
+	}
+	defer out.Body.Close()
+	b, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return b, aws.ToString(out.ETag), true, nil
+}
+
+// ListETags pages ListObjectsV2 and keeps each ETag exactly as the listing
+// sends it, which is the form GetObject reports.
+func (s *S3Store) ListETags(ctx context.Context, prefix string) ([]KeyETag, error) {
+	var out []KeyETag
+	p := awss3.NewListObjectsV2Paginator(s.Client, &awss3.ListObjectsV2Input{
+		Bucket: &s.Bucket,
+		Prefix: &prefix,
+	})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range page.Contents {
+			out = append(out, KeyETag{Key: aws.ToString(o.Key), ETag: aws.ToString(o.ETag)})
+		}
+	}
+	return out, nil
+}
+
 // ListSizes mirrors ListMod's paginator loop, collecting each object's byte
 // size instead of its LastModified stamp.
 func (s *S3Store) ListSizes(ctx context.Context, prefix string) ([]KeySize, error) {
@@ -968,6 +1226,14 @@ func (s *S3Store) ListDirs(ctx context.Context, prefix string) ([]string, error)
 }
 
 func (s *S3Store) Delete(ctx context.Context, key string) error {
+	err := s.deleteRaw(ctx, key)
+	if err == nil {
+		s.bump(ctx, key)
+	}
+	return err
+}
+
+func (s *S3Store) deleteRaw(ctx context.Context, key string) error {
 	_, err := s.Client.DeleteObject(ctx, &awss3.DeleteObjectInput{
 		Bucket: aws.String(s.Bucket),
 		Key:    aws.String(key),

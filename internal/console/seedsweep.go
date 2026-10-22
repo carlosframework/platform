@@ -111,11 +111,13 @@ func seedStale(seed *provision.SeedSource, now time.Time) bool {
 //     step 7, §5.1), so a snapshot in this listing whose seed is live has
 //     its record in the next one. A seed begun after this listing has no
 //     snapshot in it, so nothing below can reach it.
-//  2. Every record, strictly. Any listing error, here or in step 1, ends
-//     the pass: nothing is decided on a partial set. A host with a record
-//     that would not decode is unreadable; a host two records hold is
-//     ambiguous. Nothing of either is touched: no snapshot deleted, no seed
-//     abandoned or finished.
+//  2. Every record, strictly: from the bucket, or, with the record view
+//     armed and step 1 empty (so nothing can be deleted), from the view.
+//     Any listing error, here or in step 1, ends the pass: nothing is
+//     decided on a partial set. A host with a record that would not
+//     decode is unreadable; a host two records hold is ambiguous. Nothing
+//     of either is touched: no snapshot deleted, no seed abandoned or
+//     finished.
 //  3. The decisions, one per snapshot, from the two listings alone.
 //  4. Each stale seed abandoned by a CAS from the exact state read
 //     (provision.SeedAbortStale); the box rolls back its part.
@@ -156,7 +158,17 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 	if seedsPassBetweenListings != nil {
 		seedsPassBetweenListings()
 	}
-	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, s.cfg.Releases)
+	// Step 2's source. A snapshot listing with nothing in it gives the pass
+	// nothing to delete, so with the record view armed and able to vouch the
+	// records come from it (S3 change-index design §4.6): abandonments and
+	// finishes each act by a CAS on, or a re-read of, the bucket's record.
+	// With any snapshot listed the walk is the bucket's, strict, after the
+	// snapshot listing, because a delete is proved by a record's absence.
+	src := s.cfg.Releases
+	if len(snaps) == 0 {
+		src, _ = s.recordWalkStore(ctx, s.cfg.Releases)
+	}
+	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, src)
 	if err != nil {
 		log.Printf("console: seeds pass: list records: %v (nothing swept this pass)", err)
 		return

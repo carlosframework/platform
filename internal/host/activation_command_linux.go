@@ -64,7 +64,7 @@ func runSystemClaims(args []string, out io.Writer) error {
 		if err != nil {
 			return errActivation
 		}
-		store, err := release.NewS3StoreIn(ctx, *bucket, *region)
+		store, err := release.NewDeploymentS3StoreIn(ctx, *bucket, *region)
 		if err != nil {
 			return err
 		}
@@ -89,7 +89,7 @@ func runSystemClaims(args []string, out io.Writer) error {
 		if err != nil {
 			return errActivation
 		}
-		store, err := release.NewS3StoreIn(ctx, *bucket, *region)
+		store, err := release.NewDeploymentS3StoreIn(ctx, *bucket, *region)
 		if err != nil {
 			return err
 		}
@@ -203,7 +203,7 @@ func runSystemClaims(args []string, out io.Writer) error {
 		if produces != (*outPath != "") {
 			return errActivation
 		}
-		store, err := release.NewS3StoreIn(ctx, plan.Bucket, *region)
+		store, err := release.NewDeploymentS3StoreIn(ctx, plan.Bucket, *region)
 		if err != nil {
 			return err
 		}
@@ -280,7 +280,7 @@ func runSystemClaims(args []string, out io.Writer) error {
 		if err != nil {
 			return errActivation
 		}
-		store, err := release.NewS3StoreIn(ctx, *bucket, *region)
+		store, err := release.NewDeploymentS3StoreIn(ctx, *bucket, *region)
 		if err != nil {
 			return err
 		}
