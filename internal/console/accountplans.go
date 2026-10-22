@@ -18,6 +18,10 @@ const (
 	PlanSourceBilling   = "billing"
 )
 
+// ErrAccountGone refuses a plan write for an account that does not exist or
+// has been deleted.
+var ErrAccountGone = errors.New("account deleted")
+
 // planDefaultActor is who a default row names as its writer.
 const planDefaultActor = "plans"
 
@@ -93,12 +97,15 @@ func (s *Store) SetAccountPlan(accountID int64, plan string, packs map[string]in
 	var rev int64
 	err = s.db.QueryRow(`INSERT INTO account_plans
  (account_id, plan, packs, source, sponsored, reason, revision, updated_by, updated_at)
- VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+ SELECT ?, ?, ?, ?, ?, ?, 1, ?, ? WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ? AND deleted_at = 0)
  ON CONFLICT(account_id) DO UPDATE SET plan = excluded.plan, packs = excluded.packs,
   source = excluded.source, sponsored = excluded.sponsored, reason = excluded.reason,
   updated_by = excluded.updated_by, updated_at = excluded.updated_at, revision = revision + 1
  RETURNING revision`,
-		accountID, plan, string(pj), source, sj, reason, by, now.Unix()).Scan(&rev)
+		accountID, plan, string(pj), source, sj, reason, by, now.Unix(), accountID).Scan(&rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrAccountGone
+	}
 	return rev, err
 }
 

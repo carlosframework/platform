@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"time"
@@ -1007,5 +1008,18 @@ func TestStoreDoorClaimsAreOwnAccountAndRedacted(t *testing.T) {
 	}
 	if w := doorDo(d, "GET", "/store/dirs?prefix=domains/", "", nil); strings.TrimSpace(w.Body.String()) != "[]" {
 		t.Errorf("dirs under domains/ = %s, want []", w.Body.String())
+	}
+}
+
+// TestFleetBoxCanReadThePlansMarker: a fleet box reads the plans marker
+// (plans 2) to learn whether to read limits at all; the same two-identity
+// guard applies.
+func TestFleetBoxCanReadThePlansMarker(t *testing.T) {
+	key := plans.MarkerKey()
+	if !aclRead(testSqid, testFleet, key) {
+		t.Errorf("aclRead(%q, %q, %q) = false, want true", testSqid, testFleet, key)
+	}
+	if aclRead("", testFleet, key) || aclRead(testSqid, "", key) {
+		t.Error("the plans marker was readable without both identities")
 	}
 }

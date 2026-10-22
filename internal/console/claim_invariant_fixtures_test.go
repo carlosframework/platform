@@ -1926,6 +1926,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker StartHostReports":          claimNonApp("this console's census report (status/consoles) and roster activation release"),
 	"worker StartInfraPass":            claimNonApp("the deployment's infrastructure inventory snapshot"),
 	"worker StartPlanLimitsPass":       claimNonApp("account plan rows and their limits records under accounts/<sqid>/limits.json; names no app"),
+	"worker PublishPlansMarker":        claimNonApp("the plans deployment marker (control/plans.json): whether boxes read limits; names no app"),
 	"worker StartClaimRecoveryPass": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.crashedRestore(t) },

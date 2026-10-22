@@ -1139,6 +1139,11 @@ type Service struct {
 	// edge chose before recovery moved their upstream.
 	startupSeenAt atomic.Int64
 
+	// idleFor is the plans idle hook (plans 2), set through SetIdleFor: given an
+	// entry's route it names the plan's idle window, or 0 for no opinion. It
+	// can only shorten a window. nil means today's behaviour.
+	idleFor atomic.Pointer[func(registry.Route) time.Duration]
+
 	cfg     Config
 	backend Backend
 	due     DueStore
@@ -4647,6 +4652,11 @@ func (a *Service) sweepOnce() {
 		if e.workerIdle > 0 {
 			idleWindow = e.workerIdle
 		}
+		if f := a.idleFor.Load(); f != nil {
+			if d := (*f)(e.route); d > 0 && d < idleWindow {
+				idleWindow = d
+			}
+		}
 		if hibernates && e.inflight == 0 && e.cmd == nil && now.Sub(e.lastActive) >= idleWindow {
 			// Don't sleep into an imminent tick. A wake/sleep pair is a full
 			// checkpoint-and-restore round trip; spending one to be absent
@@ -5445,4 +5455,16 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
 	}
 	return true
+}
+
+// SetIdleFor installs the plans idle hook (plans 2). A plan can only shorten
+// an entry's idle window: the sweep takes the smaller of the entry's own
+// window and the hook's answer, and ignores 0. Always-on workers have no idle
+// clock, so the hook never reaches them. nil removes the hook.
+func (a *Service) SetIdleFor(f func(registry.Route) time.Duration) {
+	if f == nil {
+		a.idleFor.Store(nil)
+		return
+	}
+	a.idleFor.Store(&f)
 }

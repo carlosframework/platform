@@ -1,6 +1,7 @@
 package console
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -119,6 +120,10 @@ func (s *Server) handleAPIAccountPlanSet(w http.ResponseWriter, r *http.Request)
 	}
 	now := time.Now()
 	if _, err := s.store.SetAccountPlan(acct.ID, req.Plan, req.Packs, source, req.Sponsored, reason, addr, now); err != nil {
+		if errors.Is(err, ErrAccountGone) {
+			http.NotFound(w, r)
+			return
+		}
 		log.Printf("console: api account plan %s: save: %v", acct.Sqid, err)
 		jsonError(w, http.StatusInternalServerError, planCopySaveFailed)
 		return

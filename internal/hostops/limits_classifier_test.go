@@ -43,3 +43,23 @@ func TestClassifyAccountLimitsRecordIsExact(t *testing.T) {
 		}
 	}
 }
+
+// TestClassifyPlansMarkerIsExact: the console's deployment marker (plans 2)
+// is a reviewed non-app family, put only.
+func TestClassifyPlansMarkerIsExact(t *testing.T) {
+	ctx := context.Background()
+	key := "control/plans.json"
+	got, err := ClassifyMutation(ctx, nil, nil, MutationTarget{Surface: "bucket", Method: "Put", Key: key, After: []byte(`{}`)})
+	if err != nil || got.NonApp == "" || len(got.Scopes) != 0 {
+		t.Fatalf("put: %+v, %v; want a non-app family", got, err)
+	}
+	for _, c := range []MutationTarget{
+		{Surface: "bucket", Method: "Delete", Key: key},
+		{Surface: "bucket", Method: "Put", Key: "control/plans.json.bak", After: []byte(`{}`)},
+		{Surface: "bucket", Method: "Put", Key: "control/plans", After: []byte(`{}`)},
+	} {
+		if got, err := ClassifyMutation(ctx, nil, nil, c); !errors.Is(err, ErrUnclassified) {
+			t.Errorf("%s %s: classified %+v, err %v; want ErrUnclassified", c.Method, c.Key, got, err)
+		}
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 )
@@ -211,11 +212,15 @@ func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits
 		if qty < 1 || qty > pk.MaxQuantity {
 			return Limits{}, fmt.Errorf("%w: %q has %d, allowed 1 to %d", ErrPackQuantity, name, qty, pk.MaxQuantity)
 		}
-		l.RunningThings += qty * pk.Adds.RunningThings
-		l.DiskBytes += int64(qty) * pk.Adds.DiskBytes
-		l.StorageBytes += int64(qty) * pk.Adds.StorageBytes
-		l.EmailPerDay += qty * pk.Adds.EmailPerDay
-		l.BandwidthBytesMonth += int64(qty) * pk.Adds.BandwidthBytesMonth
+		fits := true
+		l.RunningThings = addPack(l.RunningThings, qty, pk.Adds.RunningThings, &fits)
+		l.DiskBytes = addPack(l.DiskBytes, qty, pk.Adds.DiskBytes, &fits)
+		l.StorageBytes = addPack(l.StorageBytes, qty, pk.Adds.StorageBytes, &fits)
+		l.EmailPerDay = addPack(l.EmailPerDay, qty, pk.Adds.EmailPerDay, &fits)
+		l.BandwidthBytesMonth = addPack(l.BandwidthBytesMonth, qty, pk.Adds.BandwidthBytesMonth, &fits)
+		if !fits {
+			return Limits{}, fmt.Errorf("%w: %q overflows", ErrPackQuantity, name)
+		}
 	}
 	ce := c.Ceilings
 	l.RunningThings = clamp(l.RunningThings, ce.RunningThings)
@@ -260,4 +265,15 @@ func (l Limits) generous(o Limits) Limits {
 		l.MinScheduleSeconds = o.MinScheduleSeconds
 	}
 	return l
+}
+
+// addPack is v + qty*add, refusing (ok = false) anything that would overflow
+// int64. Values are non-negative (validate), so only the upper bound matters;
+// int is 64-bit on every platform this builds for.
+func addPack[T int | int64](v T, qty int, add T, fits *bool) T {
+	if add != 0 && int64(qty) > (math.MaxInt64-int64(v))/int64(add) {
+		*fits = false
+		return v
+	}
+	return v + T(qty)*add
 }

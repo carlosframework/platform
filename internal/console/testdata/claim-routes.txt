@@ -287,6 +287,7 @@ route PUT /api/cli/system/geoip
 route PUT /api/cli/system/upload
 worker LogPlacementDiscrepancies
 worker PublishMovesConsole
+worker PublishPlansMarker
 worker ReportApexSquats
 worker StartAlertWatcher
 worker StartClaimRecoveryPass

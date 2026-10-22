@@ -30,6 +30,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -433,7 +434,7 @@ func aclRead(sqid, fleet, key string) bool {
 		return false
 	}
 	switch key {
-	case "control/serial", "bootstrap/carlos", release.LayoutIntentKey():
+	case "control/serial", "bootstrap/carlos", release.LayoutIntentKey(), plans.MarkerKey():
 		return true
 	}
 	if systemReadKey(key) || promotionRecordRead(sqid, key) {

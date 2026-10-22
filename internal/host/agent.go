@@ -495,6 +495,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// (design §6.8). The registry satisfies RouteLookup with its own
 		// Get, exactly as DueStore above.
 		svc.Routes = reg
+		// Plans 2: an account's plan can shorten its entries' idle window. With
+		// plans off (no marker, CARLOS_PLAN_LIMITS=off, or no record) the hook
+		// answers 0 and every window is the box's own.
+		svc.SetIdleFor(planIdleFor)
 		// Settings spec §4.2: before any process runs a build against an
 		// instance's database, the build state names it, under the lease. A
 		// store that failed to start refuses every spawn (never "run
@@ -2808,6 +2812,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		}
 		telemetryPass(ctx, store, reg)
 		mark("telemetry")
+		plansPass(ctx, store, reg, os.Getenv)
+		mark("plans")
 		runMovesPass(ctx, store)
 		mark("moves")
 		runRunsPass(ctx)
@@ -3393,6 +3399,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 			bs.refreshAll(ctx)
 		}
 		telemetryPass(ctx, store, reg)
+		plansPass(ctx, store, reg, os.Getenv)
 		runMovesPass(ctx, store)
 		runRunsPass(ctx)
 		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())

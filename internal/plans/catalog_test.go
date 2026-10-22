@@ -202,3 +202,17 @@ func TestEffectiveSponsoredZeroIsUnset(t *testing.T) {
 		t.Fatalf("min_schedule_seconds %d, want 60", got.MinScheduleSeconds)
 	}
 }
+
+// Astra plans-1 finding 5: an accepted catalog with a huge pack increment
+// must never wrap to a negative limit that the ceiling cannot correct.
+func TestEffectiveRefusesOverflow(t *testing.T) {
+	c := exampleCatalog(t)
+	pk := c.Packs["storage"]
+	pk.Adds.StorageBytes = 1 << 62
+	c.Packs["storage"] = pk
+	c.Ceilings.StorageBytes = 100
+	got, err := c.Effective("personal", map[string]int{"storage": 2}, nil)
+	if !errors.Is(err, ErrPackQuantity) {
+		t.Fatalf("err %v (limits %+v), want ErrPackQuantity", err, got)
+	}
+}

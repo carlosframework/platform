@@ -1,6 +1,7 @@
 package console
 
 import (
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -163,5 +164,22 @@ func TestMarkPlanPublishedIgnoresAStaleRevision(t *testing.T) {
 	}
 	if row, _ := st.AccountPlan(id); row.PublishedRevision != 2 || row.PublishedCatalog != "c" {
 		t.Fatalf("published %d / %q", row.PublishedRevision, row.PublishedCatalog)
+	}
+}
+
+// Astra plans-1 finding 3: a plan write must not land on a deleted account.
+func TestSetAccountPlanRefusesADeletedAccount(t *testing.T) {
+	st, ids := planStore(t, "gone")
+	if _, err := st.db.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ?`, planNow.Unix(), ids["gone"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetAccountPlan(ids["gone"], "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); !errors.Is(err, ErrAccountGone) {
+		t.Fatalf("err %v, want ErrAccountGone", err)
+	}
+	if row, _ := st.AccountPlan(ids["gone"]); row != nil {
+		t.Fatalf("wrote %+v", row)
+	}
+	if _, err := st.SetAccountPlan(999999, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); !errors.Is(err, ErrAccountGone) {
+		t.Fatalf("unknown account: err %v, want ErrAccountGone", err)
 	}
 }

@@ -200,3 +200,22 @@ func TestAccountPlanSetRefusesUnknownFields(t *testing.T) {
 		t.Fatalf("a refused POST wrote %+v", row)
 	}
 }
+
+// Astra plans-1 finding 3: an account deleted between the door's lookup and
+// its write gets no plan row and no published record.
+func TestAccountPlanSetOnADeletedAccountIs404(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	acct := planAccount(t, fx, 501)
+	token := planOperatorToken(t, fx, "ops@keymail.dev", "code-plan-deleted")
+	if _, err := fx.st.db.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ?`, planNow.Unix(), acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	status, _ := postRaw(t, accountPlanURL(fx, acct.Sqid), map[string]any{"plan": "free", "reason": "r"}, token)
+	if status != http.StatusNotFound {
+		t.Fatalf("POST on a deleted account = %d, want 404", status)
+	}
+	if r, _ := readLimits(t, fx, acct.Sqid); r != nil {
+		t.Fatalf("published %+v for a deleted account", r)
+	}
+}

@@ -1297,6 +1297,19 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "b25dfda5a68d2183af759b42398f79bb471749d46e68d267545647d1a2e6046b"
+	// Census overlay plans-2-box-limits (boxes read account limits behind the
+	// console's plans marker; the activator's idle hook), loaded last, after
+	// email-signin. PROPOSED-plans-2-box-limits, asked of the census owner on
+	// #280. The new agent units read routes and two bucket objects and only
+	// narrow idle windows. Frozen declarations are added, so the seal moves;
+	// email-signin's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-plans-2-box-limits.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "d044224434b0b375599a076e573c7c4164e3777ae6295abf95d9d9b9ed69e482"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

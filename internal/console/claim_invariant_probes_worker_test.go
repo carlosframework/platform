@@ -194,6 +194,17 @@ var claimWorkerProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"worker PublishPlansMarker": {
+		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
+		do:    claimWorkerReply("PublishPlansMarker"),
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			var m plans.Marker
+			if !cx.bucketJSON(plans.MarkerKey(), &m) || !m.Enabled {
+				return "no enabled plans marker was published"
+			}
+			return ""
+		},
+	},
 	"worker StartPlanLimitsPass": {
 		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		do:    claimWorkerReply("StartPlanLimitsPass"),
