@@ -286,11 +286,25 @@ func TestProbeOnTheThirdConnection(t *testing.T) {
 func TestRunPassesOnANudge(t *testing.T) {
 	t.Parallel()
 	fx := newFixture(t, 1)
-	a, _ := fx.agent("uk-1")
+	// The start probe's worker unit lingers as systemd's deactivation (and a
+	// loaded CI box) makes it: main's CI caught the nudge's pass meeting it
+	// as an orphan, refusing admission, and nothing passing again within
+	// the test's bound (ListEvery is 30 s).
+	a, w := fx.agent("uk-1", func(_ *AgentConfig, w *inProcWorkers) { w.linger = 300 * time.Millisecond })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	nudge := make(chan struct{}, 1)
 	go a.Run(ctx, nudge)
+	// A pass that meets that unit refuses admission by design (spec §5.7)
+	// and the read waits for a later pass. This test is about the nudge, so
+	// it nudges once the start probe has run and its unit is gone.
+	ready := time.Now().Add(10 * time.Second)
+	for !(w.dials.Load() >= 1 && w.live.Load() == 0 && a.Capable()) {
+		if time.Now().After(ready) {
+			t.Fatal("the start probe never finished")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	req := fx.request("SELECT count(*) FROM t", "")
 	fx.submit(req)
 	nudge <- struct{}{}
