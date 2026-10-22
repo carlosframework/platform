@@ -1363,6 +1363,25 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "e7c6062c0e1d29833edda7bd9953282a52edbb45ddbe3cd00a447ec5d61d9b8a"
+	// Census overlay db-region-forward-2 (db region forward plan 2: the
+	// console and CLI for carlos db query and query --at), loaded last,
+	// after s3-change-index. census-ruling-db-region-forward-2: accepted in
+	// full by the census owner on #280, 2026-10-22
+	// (docs/superpowers/notes/census-proposal-db-region-forward-2.md). The
+	// CLI's read of a refused reads-route answer (dbforward.go
+	// dbQueryForward) and the console's read of the request body to EOF
+	// (readDBReadBody) are accepted legacy at J4 as main's units are;
+	// cmd/console serve, NewServer, dbdoor doorError and the
+	// deployment-buckets module are re-frozen at main's disposition with
+	// this branch's change appended. Frozen declarations change, so the
+	// seal moves; s3-change-index's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-2.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "bd4cc1909225cd574c2c609f0cd02177076ddb5c1476d9cf5e178be05acccae1"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

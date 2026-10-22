@@ -58,6 +58,10 @@ type DoorError struct {
 	// RetryAfter is the door's Retry-After, in whole seconds, when it sent
 	// one (a 429 from a full stream bound does); zero otherwise.
 	RetryAfter time.Duration
+	// Forward is the list door's forward marker on a 409 (db region
+	// forward spec §5.5): the instance is readable through the forwarded
+	// read in Forward.Region. nil for every other refusal.
+	Forward *Forward
 }
 
 func (e *DoorError) Error() string {
@@ -164,16 +168,23 @@ func (c *Client) DeleteLTXFiles(context.Context, []*ltx.FileInfo) error { return
 
 func (c *Client) DeleteAll(context.Context) error { return errReadOnly }
 
-// doorError reads a refusal's {"error"} sentence. A body that is not that
+// doorError reads a refusal's {"error"} sentence, and the db region
+// forward marker beside it on a 409. A body that is not that
 // shape (the stdlib's 404 text, a proxy's page) keeps only the status.
 func doorError(res *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	var body struct {
-		Error string `json:"error"`
+		Error      string   `json:"error"`
+		Forward    int      `json:"forward"`
+		Region     string   `json:"region"`
+		ForwardOps []string `json:"forward_ops"`
 	}
 	e := &DoorError{Status: res.StatusCode}
 	if json.Unmarshal(raw, &body) == nil {
 		e.Message = strings.TrimSpace(body.Error)
+		if res.StatusCode == http.StatusConflict && body.Forward == 1 && forwardRegion.MatchString(body.Region) {
+			e.Forward = &Forward{Region: body.Region, Ops: body.ForwardOps}
+		}
 	}
 	// Seconds only (the door never sends a date), capped so a hostile or
 	// broken value cannot park a download for hours.

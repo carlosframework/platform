@@ -418,4 +418,54 @@ if ! grep -q '^--- PASS: TestS3StoreMinioContract (' "$out3"; then
 	exit 1
 fi
 
+# The forwarded db read (db region forward plan 2: T1 and T16): one
+# deployment bucket, versioned, and a data bucket per region, on the one
+# server. The console user cannot read uk's data bucket; the uk box user
+# can. Neither may delete: the protocol deletes nothing (J4), so a delete
+# would fail at the server as well as in the tests' store wrappers.
+"$mc" --quiet mb local/dbf-deploy local/dbf-data-ie local/dbf-data-uk
+"$mc" --quiet version enable local/dbf-deploy
+cat >"$rundir/dbf-console.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::dbf-deploy", "arn:aws:s3:::dbf-data-ie"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": ["arn:aws:s3:::dbf-deploy/*"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::dbf-data-ie/*"]}
+]}
+EOF
+cat >"$rundir/dbf-ukbox.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::dbf-deploy", "arn:aws:s3:::dbf-data-uk"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": ["arn:aws:s3:::dbf-deploy/*"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::dbf-data-uk/*"]}
+]}
+EOF
+"$mc" --quiet admin policy create local dbf-console "$rundir/dbf-console.json"
+"$mc" --quiet admin policy create local dbf-ukbox "$rundir/dbf-ukbox.json"
+"$mc" --quiet admin user add local dbfconsole dbfconsolesecret1
+"$mc" --quiet admin user add local dbfukbox dbfukboxsecret1
+"$mc" --quiet admin policy attach local dbf-console --user dbfconsole
+"$mc" --quiet admin policy attach local dbf-ukbox --user dbfukbox
+
+out4=$rundir/test-dbf.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	DBF_ROOT_KEY="$root_user" DBF_ROOT_SECRET="$root_pass" \
+	DBF_CONSOLE_KEY=dbfconsole DBF_CONSOLE_SECRET=dbfconsolesecret1 \
+	DBF_BOX_KEY=dbfukbox DBF_BOX_SECRET=dbfukboxsecret1 \
+	go test ./internal/console/ -run 'TestDBForwardMinio' -count=1 -v >"$out4" 2>&1
+test_status=$?
+set -e
+cat "$out4"
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+if ! grep -q '^--- PASS: TestDBForwardMinio (' "$out4"; then
+	echo >&2
+	echo "the forwarded db read test did not PASS: it was skipped, filtered out, or renamed." >&2
+	echo "It skips unless CARLOS_MINIO_TEST=1. Check the env block above and that" >&2
+	echo "TestDBForwardMinio still exists in internal/console." >&2
+	exit 1
+fi
+
 echo "minio contract: PASS"

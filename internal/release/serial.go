@@ -60,6 +60,13 @@ func BumpSerial(ctx context.Context, s Store, now time.Time) error {
 		if err != nil {
 			return err
 		}
+		// A caller whose context ended stops here, before the write, every
+		// attempt: a store may ignore the context (DirStore does), and a
+		// request that has ended must announce nothing (db region forward,
+		// Astra round 1, P2).
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if _, err = s.Put(ctx, SerialKey, body, etag); err == nil {
 			return nil
 		} else if errors.Is(err, ErrCASConflict) {

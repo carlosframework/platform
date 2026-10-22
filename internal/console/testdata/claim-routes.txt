@@ -168,6 +168,7 @@ route POST /api/cli/apps/{account}/new-temporary
 route POST /api/cli/apps/{account}/{app}/build-probe
 route POST /api/cli/apps/{account}/{app}/channels/resign
 route POST /api/cli/apps/{account}/{app}/config/sync
+route POST /api/cli/apps/{account}/{app}/db/{host}/reads
 route POST /api/cli/apps/{account}/{app}/delete
 route POST /api/cli/apps/{account}/{app}/domains
 route POST /api/cli/apps/{account}/{app}/door-keys

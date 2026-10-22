@@ -749,6 +749,9 @@ func (s *Server) registerCLIRoutes() {
 	// production data). admin is refused with the rest.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}", svcrole.Set{}, s.handleAPIDBList)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}", svcrole.Set{}, s.handleAPIDBGet)
+	// The forwarded read (db region forward spec §9.1): people only, the db
+	// door's whole gate once, then the read inside the same request.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/db/{host}/reads", svcrole.Set{}, s.handleAPIDBRead)
 	// The zero Set, deliberately: a credential may never mint a credential,
 	// including itself. This is the escalation cut (spec §3). It takes no
 	// authority away — handleAPIInstanceToken gates on apiAccountApp, which

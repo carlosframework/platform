@@ -58,6 +58,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/mail"
@@ -114,9 +115,25 @@ var claimUnsupported = map[string]string{
 		"no operation gates both, so every transfer is refused",
 	claimMoveResolveUnavailableMsg: "the operator's door out of a stuck move (CARLOS_MOVES_PHASE1) has only its gate until " +
 		"the Moves resolution body lands; it answers this sentence and writes nothing",
+	claimDBReadResidencyMsg: "a forwarded db read needs the root signer, which a host-claim console never uses for it " +
+		"(db region forward spec §6): the reads route reads the record and answers main's residency sentence, writing nothing",
 	seedClaimConsoleRefusal().Msg: "seeded instances need nested boxes, and the claim-armed path waits for #250 (seeded-instances spec §3.4); " +
 		"every import door refuses before it reads the record, and the legacy route assignment before it reads anything",
 }
+
+// claimDBReadResidencyMsg is main's residency sentence for the claim world's
+// instance (in ie) on a console in the home region: what the forwarded db
+// read answers on a host-claim console. claimDBReadBody is a valid read.
+var (
+	claimDBReadResidencyMsg = claimDBHost + " keeps its data in region ie. This console can only read data kept in the home region."
+	claimDBReadBody         = func() string {
+		key, err := dbreads.NewReplyKey()
+		if err != nil {
+			panic(err)
+		}
+		return `{"op":"query","sql":"SELECT 1","reply_key":"` + dbreads.EncodeReplyKey(key.PublicKey()) + `"}`
+	}()
+)
 
 // claimLifecycleRoot is the classifier's NonApp reason for a lifecycle CAS
 // root (hostops.ClassifyMutation): a host claim moved, which a refusal must

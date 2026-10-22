@@ -47,8 +47,20 @@ func newConsoleFixture(t *testing.T) *consoleFixture {
 // newConsoleFixtureKeyed builds the fixture with or without the channel
 // signing key (withKey=false is the read-only deployment shape).
 func newConsoleFixtureKeyed(t *testing.T, withKey bool) *consoleFixture {
+	return newConsoleFixtureOn(t, withKey, nil)
+}
+
+// newConsoleFixtureOn is newConsoleFixtureKeyed over rel, when rel is not
+// nil, instead of the fixture's seeded DirStore.
+func newConsoleFixtureOn(t *testing.T, withKey bool, rel release.Store) *consoleFixture {
 	t.Helper()
 	regPath, relStore, priv, pub := buildFixtures(t)
+	// A test that needs a real S3 store (TestDBForwardMinio) passes its own;
+	// the fixture's seeded releases are then absent, which those tests do not
+	// read.
+	if rel != nil {
+		relStore = rel
+	}
 	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
 	if err != nil {
 		t.Fatal(err)

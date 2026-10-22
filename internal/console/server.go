@@ -35,6 +35,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
@@ -562,7 +563,11 @@ type Config struct {
 	// box agent beside it reconciles with), compared against an instance
 	// record's Region before any S3 call. Empty on the home region, whose
 	// records keep region "" too (see HomeRegion).
-	Region     string
+	Region string
+	// DBForward is CARLOS_DB_FORWARD=1: a carlos db read of an instance in
+	// another region is forwarded to a capable box there (db region
+	// forward spec). It also needs Key to be the deployment root's.
+	DBForward  bool
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
 	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
 	// nil is a legal deployment: the console runs read-only, the promotion
@@ -921,6 +926,10 @@ type Server struct {
 	// is how long one may go without moving a byte (apidb.go).
 	dbStreams    *dbStreamLimits
 	dbStreamIdle time.Duration
+	// dbReads bounds open forwarded reads per person and per console, held
+	// by each read's request (spec §5.7, J5); dbf is its timing.
+	dbReads *dbStreamLimits
+	dbf     dbForwardTimes
 	// cliRoles is pattern -> allowed roles, recorded by cliRoute as it
 	// registers each /api/cli/ door (authcli.go). Written once, during
 	// registerCLIRoutes, before the server serves anything, and only read
@@ -1472,6 +1481,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.dbReplica = s.cachedReadReplica
 	s.dbStreams = newDBStreamLimits(dbMaxStreams, dbMaxStreamsPerPrincipal)
 	s.dbStreamIdle = dbStreamIdleDefault
+	s.dbReads = newDBStreamLimits(dbreads.OpenPerConsole, dbreads.OpenPerPerson)
+	s.dbf = defaultDBForwardTimes()
 	s.registerCLIRoutes()
 	// The email API's ten doors (apimail.go, tenant-email task 17) —
 	// registered separately from registerCLIRoutes because this task's file

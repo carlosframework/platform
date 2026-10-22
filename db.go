@@ -26,6 +26,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbquery"
+	"github.com/carlosframework/platform/internal/dbreads"
 )
 
 const dbUsage = `usage: carlos db <verb> --app <a> [--instance <host>] [flags]
@@ -183,9 +185,16 @@ func resolveDBInstance(ctx context.Context, sess *apiSession, acct apiAcct, app,
 
 // dbRestore restores the target's replica into a private directory under
 // the system temp dir. The caller removes Restored.Dir.
+//
+// A door refusal carrying the db region forward marker comes back as an
+// *errDBForward, so a verb can switch to the forwarded read (dbforward.go).
 func dbRestore(ctx context.Context, t dbTarget) (*dbdoor.Restored, error) {
 	r, err := dbdoor.RestoreAsOf(ctx, t.sess.dbClient(t.acct, t.app, t.host), "", t.at)
 	if err != nil {
+		var door *dbdoor.DoorError
+		if errors.As(err, &door) && door.Forward != nil {
+			return nil, &errDBForward{door: door}
+		}
 		return nil, dbRestoreError(t.host, err)
 	}
 	return r, nil
@@ -273,6 +282,11 @@ func runDBPull(args []string) {
 // every path. It returns rather than exits so that cleanup always runs.
 func dbPull(ctx context.Context, t dbTarget, out string) error {
 	r, err := dbRestore(ctx, t)
+	var fwd *errDBForward
+	if errors.As(err, &fwd) {
+		// Phase 1 forwards queries only (db region forward spec §6): DBF-8.
+		return fmt.Errorf(dbfNoPull, t.host, fwd.door.Forward.Region)
+	}
 	if err != nil {
 		return err
 	}
@@ -370,6 +384,15 @@ func runDBQuery(args []string) {
 
 func dbQuery(ctx context.Context, t dbTarget, sqlText string) error {
 	r, err := dbRestore(ctx, t)
+	var fwd *errDBForward
+	if errors.As(err, &fwd) {
+		// The instance is read in its own region (db region forward spec
+		// §5.5), when the console forwards queries there.
+		if !slices.Contains(fwd.door.Forward.Ops, dbreads.OpQuery) {
+			return errors.New(fwd.door.Error())
+		}
+		return dbQueryForward(ctx, t, sqlText, *fwd.door.Forward)
+	}
 	if err != nil {
 		return err
 	}

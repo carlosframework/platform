@@ -1467,6 +1467,22 @@ var claimFixtures = map[string]claimFixture{
 		status: http.StatusConflict,
 		msg:    seedClaimConsoleRefusal().Msg,
 	}},
+	// The forwarded db read (db region forward spec §6, §9.1) never signs
+	// on a host-claim console (dbForwardSigner): an instance homed outside
+	// the console's region gets main's residency sentence, after the record
+	// read and before anything is written. The console stays in the home
+	// region and the instance is in ie, so the sentence is the residency one.
+	"route POST /api/cli/apps/{account}/{app}/db/{host}/reads": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.movableInstance(t)
+			cx.srv.cfg.HibernateBucket = claimDBBucket
+			cx.srv.cfg.DBForward = true
+		},
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/db/"+claimDBHost+"/reads", claimDBReadBody),
+		status: http.StatusConflict,
+		msg:    claimDBReadResidencyMsg,
+	}},
 	// carlos run waits for the claim's reservation protocol (#250): every
 	// run route refuses on a host-claim console (claimUnsupported).
 	"route POST /api/cli/apps/{account}/{app}/instances/{host}/runs": {refused: &claimRefusalFixture{

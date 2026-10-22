@@ -28,7 +28,9 @@ resource "aws_s3_bucket_versioning" "deployment" {
 # GeoIP databases (platform geoip spec 2026-10-06 §15 step 0, D1): a deleted
 # or superseded blob under control/geoip/ must not live on as a noncurrent
 # version, because MaxMind's GeoLite EULA requires destroying superseded
-# editions. Scoped to that prefix only; nothing else in this bucket expires.
+# editions. Forwarded db reads (db region forward spec §5.7, J4): every
+# object under db-reads/ expires. Each rule is scoped to its own prefix;
+# nothing else in this bucket expires.
 resource "aws_s3_bucket_lifecycle_configuration" "deployment" {
   bucket = aws_s3_bucket.deployment.id
 
@@ -43,6 +45,42 @@ resource "aws_s3_bucket_lifecycle_configuration" "deployment" {
     }
     abort_incomplete_multipart_upload {
       days_after_initiation = 1
+    }
+  }
+
+  # Forwarded db reads (db region forward spec §5.7, J4): every object under
+  # db-reads/ (requests, queue entries, picked markers, sealed chunks,
+  # results, cancels) expires a day after it is written, each noncurrent
+  # version a day after it becomes noncurrent, and expired delete markers
+  # go. The protocol deletes nothing, so these rules are its only deletion;
+  # a read's ciphertext lives until they act, typically two to four days.
+  rule {
+    id     = "db-reads-expire"
+    status = "Enabled"
+    filter {
+      prefix = "db-reads/"
+    }
+    expiration {
+      days = 1
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
+
+  # S3 refuses an expired-object-delete-marker expiration beside days in one
+  # rule, so the markers have a rule of their own.
+  rule {
+    id     = "db-reads-delete-markers"
+    status = "Enabled"
+    filter {
+      prefix = "db-reads/"
+    }
+    expiration {
+      expired_object_delete_marker = true
     }
   }
 

@@ -94,7 +94,6 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -389,6 +388,7 @@ func serve() {
 		HibernateRegion:           dbRegion,
 		HibernatePrefix:           dbPrefix,
 		Region:                    placement,
+		DBForward:                 dbForward(),
 		ReleasePub:                pub,
 		Key:                       key,
 		EdgeIPs:                   edgeIPs(),
@@ -593,11 +593,7 @@ func serve() {
 	//
 	// No Addr: the listener above is already open and Serve takes it
 	// directly, so Addr would be a field nothing reads.
-	httpSrv := &http.Server{
-		Handler:           srv,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       5 * time.Minute,
-	}
+	httpSrv := console.NewHTTPServer(srv)
 	// AFTER the listener is open and the store has migrated (openConsoleDB
 	// and NewServer both ran above), so readiness means what it says. With
 	// console.service declared Type=notify, a build that dies before this
@@ -1106,6 +1102,22 @@ func secretsEnvelopeV2() bool {
 		log.Fatalf("console: CONSOLE_SECRETS_ENVELOPE_V2 %q is not a boolean (use true or false)", v)
 	}
 	return b
+}
+
+// dbForward parses CARLOS_DB_FORWARD: "1" turns on forwarding a carlos db
+// read to the region that holds the data (db region forward spec §11.1).
+// Unset, every db door answer is byte-identical to main. Anything else stops
+// the boot, as for the other switches.
+func dbForward() bool {
+	switch v := strings.TrimSpace(os.Getenv("CARLOS_DB_FORWARD")); v {
+	case "":
+		return false
+	case "1":
+		return true
+	default:
+		log.Fatalf("console: CARLOS_DB_FORWARD %q is not 1 (or unset)", v)
+		return false
+	}
 }
 
 // reservePlatformDomains parses CONSOLE_RESERVE_PLATFORM_DOMAINS, the opt-in

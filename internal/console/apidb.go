@@ -142,7 +142,9 @@ func (s *Server) dbGate(w http.ResponseWriter, r *http.Request) (dbRequest, bool
 			"%s runs in the pool %s, so its data is on the pool's own server. carlos db cannot read it.", host, src.rec.Pool))
 		return dbRequest{}, false
 	case errors.Is(err, ErrResidency):
-		jsonError(w, http.StatusConflict, s.dbResidencyRefusal(src.rec))
+		// Main's sentence unless this console forwards (db region forward
+		// spec §5.5 step 1): then DBF-1, DBF-2 or the forward marker.
+		s.dbResidency(w, r, src.rec)
 		return dbRequest{}, false
 	case errors.Is(err, errSourceClaim):
 		g := dbRequest{acct: acct, actor: actor, app: app, host: host}

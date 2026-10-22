@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -52,5 +53,58 @@ func TestSerialGarbageObjectStillBumps(t *testing.T) {
 	doc, _, err := ReadSerial(ctx, s)
 	if err != nil || doc.Serial != 1 {
 		t.Fatalf("recovery bump: %+v %v", doc, err)
+	}
+}
+
+// serialCancelStore cancels a context at a chosen point and is otherwise the
+// DirStore beneath it, whose Put ignores its context.
+type serialCancelStore struct {
+	Store
+	onGet, onPut func()
+	puts         int
+}
+
+func (s *serialCancelStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if s.onGet != nil {
+		s.onGet()
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func (s *serialCancelStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	s.puts++
+	if s.onPut != nil {
+		s.onPut()
+		return "", ErrCASConflict // a race lost, so BumpSerial retries
+	}
+	return s.Store.Put(ctx, key, body, ifMatch)
+}
+
+// A caller whose context ended while BumpSerial read the serial gets no
+// write, even from a store that ignores its context (db region forward,
+// Astra round 1, P2).
+func TestSerialBumpDoesNotWriteAfterItsContextEnds(t *testing.T) {
+	dir := NewDirStore(t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &serialCancelStore{Store: dir, onGet: cancel}
+	if err := BumpSerial(ctx, s, time.Now()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v, want the context's", err)
+	}
+	if doc, etag, _ := ReadSerial(context.Background(), dir); doc.Serial != 0 || etag != "" || s.puts != 0 {
+		t.Fatalf("the serial was written after its context ended: %+v, %d puts", doc, s.puts)
+	}
+}
+
+// The same check holds before a retry's write.
+func TestSerialBumpRetryDoesNotWriteAfterItsContextEnds(t *testing.T) {
+	dir := NewDirStore(t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &serialCancelStore{Store: dir}
+	s.onPut = func() { cancel(); s.onPut = nil }
+	if err := BumpSerial(ctx, s, time.Now()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v, want the context's", err)
+	}
+	if doc, _, _ := ReadSerial(context.Background(), dir); doc.Serial != 0 || s.puts != 1 {
+		t.Fatalf("a retry wrote the serial after its context ended: %+v, %d puts", doc, s.puts)
 	}
 }

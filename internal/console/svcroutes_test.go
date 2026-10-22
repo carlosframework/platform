@@ -217,6 +217,10 @@ var closedDoors = []string{
 	// §6, "Who may open it").
 	"GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}",
 	"GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}",
+	// The forwarded `carlos db` read (db region forward spec §9.1) runs the
+	// same door's gate for an instance in another region and relays its
+	// rows: the same cut.
+	"POST /api/cli/apps/{account}/{app}/db/{host}/reads",
 	// `carlos run` (run spec §2 ruling 1): a person who is a member, the same
 	// rule as the db door. A service credential cannot run commands.
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs",
@@ -1004,8 +1008,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 63 {
-		t.Errorf("walked %d closed doors, want all %d (and 63 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and the five run doors)",
+	if seen != len(closedDoors) || seen != 64 {
+		t.Errorf("walked %d closed doors, want all %d (and 64 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and the five run doors)",
 			seen, len(closedDoors))
 	}
 }
