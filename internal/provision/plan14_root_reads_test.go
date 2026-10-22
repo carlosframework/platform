@@ -1299,7 +1299,7 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	seal = "b25dfda5a68d2183af759b42398f79bb471749d46e68d267545647d1a2e6046b"
 	// Census overlay plans-2-box-limits (boxes read account limits behind the
 	// console's plans marker; the activator's idle hook), loaded last, after
-	// email-signin. PROPOSED-plans-2-box-limits, asked of the census owner on
+	// plans-2-box-limits. PROPOSED-plans-2-box-limits, asked of the census owner on
 	// #280. The new agent units read routes and two bucket objects and only
 	// narrow idle windows. Frozen declarations are added, so the seal moves;
 	// email-signin's is checked first.
@@ -1310,6 +1310,19 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "d044224434b0b375599a076e573c7c4164e3777ae6295abf95d9d9b9ed69e482"
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	// Census overlay console-brand-name (the console's chrome and welcome name
+	// the deployment from CARLOS_CONSOLE_NAME), loaded last, after
+	// plans-2-box-limits. Proposed; ruling asked of the census owner on #280. Three
+	// templates change text only; envelopes re-pinned; no read is added. The
+	// seal moves because the three templates' legacy declarations are
+	// re-pinned.
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-console-brand-name.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "78e18e222a8178bbe16b638c5e3811b8f64c4c2664ffd6649eb4273e72fae24e"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

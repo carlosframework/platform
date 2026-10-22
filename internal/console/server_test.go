@@ -2634,3 +2634,34 @@ func TestNormalizeHost(t *testing.T) {
 		}
 	}
 }
+
+// A deployment that sets CARLOS_CONSOLE_NAME reads as itself everywhere a
+// person looks: the front page, the tab title, the header and the new
+// account's welcome. Unset, the CARLOS names stay (TestEmptyStateWelcomesNewUser).
+func TestConsoleNameBrandsThePages(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.consoleNameCfg = "Carloku"
+	_, _, front := get(t, newBrowser(t), fx.ts.URL+"/")
+	for _, want := range []string{"🤖 Carloku", "· Carloku</title>", `<a href="/">Carloku</a>`} {
+		if !strings.Contains(front, want) {
+			t.Fatalf("front page missing %q", want)
+		}
+	}
+	if strings.Contains(front, "CARLOS console") {
+		t.Fatal("front page still says CARLOS console")
+	}
+	fx.setUser("bob@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-b")
+	_, home, _ := get(t, c, fx.ts.URL+"/")
+	_, _, body := get(t, c, fx.ts.URL+home)
+	// Inside an account the header is the account switcher, not the brand.
+	for _, want := range []string{"Welcome to Carloku", "· Carloku</title>"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("account home missing %q", want)
+		}
+	}
+	if strings.Contains(body, "CARLOS platform") || strings.Contains(body, "CARLOS console") {
+		t.Fatal("account home still names CARLOS")
+	}
+}

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}} · CARLOS console</title>
+<title>{{.Title}} · {{.Brand}}</title>
 <style>
   :root {
     --bg: #ffffff; --ink: #201d29; --muted: #6f6480;
@@ -574,7 +574,7 @@
     </div>
   </details>
   {{else}}
-  <div class="brand"><a href="/">CARLOS console</a></div>
+  <div class="brand"><a href="/">{{.Brand}}</a></div>
   {{end}}
   {{if .Address}}<nav>
     {{if .Account}}

@@ -1190,6 +1190,22 @@ func (s *Server) consoleName() string {
 	return "the CARLOS platform"
 }
 
+// brandName is the console's own name in its page chrome (the header, the
+// tab title, the front page): CARLOS_CONSOLE_NAME when the deployment sets
+// one, so carloku.com reads "Carloku" throughout, else "CARLOS console".
+func (s *Server) brandName() string {
+	if n := strings.TrimSpace(s.consoleNameCfg); n != "" {
+		return n
+	}
+	return "CARLOS console"
+}
+
+// chrome fills the deployment's names on any page before it renders.
+func (s *Server) chrome(p *page) {
+	p.Brand = s.brandName()
+	p.ConsoleName = s.consoleName()
+}
+
 // dnsTargets is what every custom-domain guidance string in this console is
 // built from (view.go's domainGuidance): the deployment's edge addresses and
 // its steering hostname, read from ONE place so the app page, the Settings
@@ -1799,6 +1815,10 @@ type page struct {
 	NoMail                bool
 	CheckSent, CodeError  string
 	SigninCopy            signinView
+	// Brand and ConsoleName are the deployment's names (render fills them):
+	// Brand in the page chrome, ConsoleName in prose ("Welcome to ...").
+	Brand       string
+	ConsoleName string
 	// The emailed link's confirm page: the token and the login-CSRF nonce
 	// its form POSTs; StepUpLink when the link re-confirms a session
 	// rather than signing in.
@@ -2132,6 +2152,7 @@ func (s *Server) render(w http.ResponseWriter, status int, name string, p page) 
 	p.BrowserRestartCopy = approvedBrowserRestartCopy
 	p.MismatchCopy = approvedMismatchCopy
 	p.SigninCopy = approvedSigninView
+	s.chrome(&p)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
