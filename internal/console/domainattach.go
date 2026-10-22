@@ -137,6 +137,10 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"that hostname is platform-managed"}
 	}
+	// Plans 3a: custom domains need a plan that includes them.
+	if ref := s.customDomainRefusal(acct, host); ref != nil {
+		return attachResult{}, ref
+	}
 	// The reserved sidecar suffix, refused at the same policy stage and with
 	// the same status as the two checks above: this door must never mint a
 	// claim (let alone a route record) under a name provision.SidecarSuffix
@@ -204,6 +208,15 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	channel, ref := s.attachChannel(ctx, acct.Sqid, app, channelFlag, selfChannel)
 	if ref != nil {
 		return attachResult{}, ref
+	}
+	// Plans 3a: a first route starts a running thing, so it meets the cap,
+	// above heldElsewhere per the ordering rule.
+	defer s.planLock(acct)()
+	if err := s.checkRunningThings(ctx, acct, 1); err != nil {
+		if isPlanCap(err) {
+			return attachResult{}, &doorRefusal{http.StatusConflict, err.Error()}
+		}
+		return attachResult{}, &doorRefusal{http.StatusBadGateway, "could not create the instance — try again"}
 	}
 	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 		return attachResult{}, ref

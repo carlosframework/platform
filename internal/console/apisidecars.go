@@ -311,6 +311,17 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Plans 3a: the plan caps workers per app, under the account lock.
+	defer s.planLock(acct)()
+	if err := s.checkSidecars(r.Context(), acct, app); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: api sidecars create %s/%s: plan cap: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not create the sidecar — try again")
+		return
+	}
 	// The leftover-replica rail (#199, createleftovers.go): a sidecar's host
 	// is derived from its name, so a name reused after a delete lands on the
 	// deleted sidecar's replica. Refused, after every validation above.

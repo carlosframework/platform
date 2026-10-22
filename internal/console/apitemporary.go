@@ -171,6 +171,17 @@ func (s *Server) handleAPICreateTemporaryApp(w http.ResponseWriter, r *http.Requ
 		jsonError(w, http.StatusInternalServerError, "could not count this account's temporary apps. Nothing was created. Try again")
 		return
 	}
+	// A temporary app is a running thing too (plans 3a); the account lock is
+	// already held.
+	if err := s.checkRunningThings(r.Context(), acct, 1); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: temporary create %s: plan cap: %v", acct.Sqid, err)
+		jsonError(w, http.StatusInternalServerError, "could not count this account's temporary apps. Nothing was created. Try again")
+		return
+	}
 	switch wired, err := s.accountAppHasRoutes(acct.Sqid, name); {
 	case err != nil:
 		log.Printf("console: temporary create %s/%s: routes: %v", acct.Sqid, name, err)

@@ -1777,6 +1777,17 @@ func (s *Server) handleCLINewAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// Plans 3a: one free account per person (spec §8.1).
+	defer s.planPersonLock(addr)()
+	if err := s.checkNewFreeAccount(addr); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: cli mint account for %s: plan cap: %v", addr, err)
+		jsonError(w, http.StatusBadGateway, "could not create the account — try again")
+		return
+	}
 	a, err := s.mintAccount(ctx, name, addr)
 	if err != nil {
 		// Logged, not returned: every other failure in this console answers a

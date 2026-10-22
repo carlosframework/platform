@@ -172,6 +172,16 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 			"fleet creation limit reached for today — try again tomorrow")
 		return
 	}
+	// Plans 3a: fleets need a plan that includes them.
+	if err := s.checkFleets(acct); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: fleet create %s: plan: %v", acct.Sqid, err)
+		jsonError(w, http.StatusBadGateway, "could not check this account's plan. Try again")
+		return
+	}
 	var req struct {
 		Name   string `json:"name"`
 		Bucket string `json:"bucket"`

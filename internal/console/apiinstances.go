@@ -1576,6 +1576,18 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	// Plans 3a: an instance is a running thing. Checked once here, so plain,
+	// seeded and imported creates all meet the cap, under the account lock.
+	defer s.planLock(acct)()
+	if err := s.checkRunningThings(r.Context(), acct, 1); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: api instances create %s/%s: plan cap: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not create the instance — try again")
+		return
+	}
 	// Every ordinary check has passed: a seed door takes over from here, and
 	// writes its own record (apiinstanceseed.go).
 	if req.From != nil {

@@ -522,6 +522,12 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	// can refuse first, the two 409s are indistinguishable in status, body
 	// AND reachability. Anything added to this branch later belongs above
 	// this line, not below it.
+	// Plans 3a: custom domains need a plan that includes them (above
+	// heldElsewhere, per the rule).
+	if ref := s.customDomainRefusal(acct, host); ref != nil {
+		writeJSON(w, ref.Status, capOrError(ref))
+		return
+	}
 	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return

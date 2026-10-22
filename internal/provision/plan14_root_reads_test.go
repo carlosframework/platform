@@ -1382,6 +1382,19 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "bd4cc1909225cd574c2c609f0cd02177076ddb5c1476d9cf5e178be05acccae1"
+	// Census overlay plans-3a-creation-caps (the console refuses creates past
+	// an account's plan limits), loaded last, after db-region-forward-2.
+	// PROPOSED-plans-3a-creation-caps, asked of the census owner on #280. Two
+	// new console store counts, handleAPICreateApp re-frozen, the console
+	// envelope re-pinned. Frozen declarations are added, so the seal moves;
+	// db-region-forward-2's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-plans-3a-creation-caps.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "dc7dbb4f562fe31556e7ed1e09fcfb380f551b45a444e94e72662f0b202c605b"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

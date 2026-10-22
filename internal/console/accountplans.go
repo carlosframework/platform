@@ -156,3 +156,29 @@ func (s *Store) MarkPlanPublished(accountID, revision int64, catalogID string) e
  WHERE account_id = ? AND revision = ?`, revision, catalogID, accountID, revision)
 	return err
 }
+
+// LiveAppCount counts the account's running apps for the creation caps:
+// live rows and rows being restored (temporary apps included).
+func (s *Store) LiveAppCount(accountID int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND (deleted_at = 0 OR restoring = 1)`, accountID).Scan(&n)
+	return n, err
+}
+
+// RestoringAppsIn names the account's apps that are mid-restore.
+func (s *Store) RestoringAppsIn(accountID int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT app FROM apps WHERE account_id = ? AND deleted_at != 0 AND restoring = 1 ORDER BY app`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}

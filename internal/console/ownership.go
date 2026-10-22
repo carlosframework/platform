@@ -252,12 +252,16 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 	}
 	// restoreApp (restore.go) is the one restore every door runs: it locks,
 	// settles, checks the temporary cap and orders the row and marker writes.
+	var planCap *planCapError
 	var capErr *temporaryCapError
 	var rf *restoreFailure
 	switch err := s.restoreApp(r.Context(), acct, app, time.Now()); {
 	case err == nil:
 	case errors.Is(err, errNotInTrash):
 		fail("There is nothing called “" + app + "” in this account's trash.")
+		return
+	case errors.As(err, &planCap):
+		fail(planCap.Browser())
 		return
 	case errors.As(err, &capErr):
 		fail(capErr.Error())

@@ -83,6 +83,13 @@ func (s *Server) restoreApp(ctx context.Context, acct *Account, app string, now 
 	if life == nil || !life.Trashed() {
 		return errNotInTrash
 	}
+	// Plans 3a: restoring brings a running thing back, so it meets the cap.
+	if err := s.checkRestore(ctx, acct, app); err != nil {
+		if isPlanCap(err) {
+			return err
+		}
+		return &restoreFailure{Marker: true, Err: err}
+	}
 	if life.Temporary() {
 		if err := s.temporaryCapCheck(acct.ID); err != nil {
 			var capErr *temporaryCapError

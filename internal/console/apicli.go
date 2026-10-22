@@ -451,6 +451,16 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	// account role, and handing a CI credential the power to adopt release
 	// history is exactly the widening svcrole exists to prevent.
 	ownerClaim := p.Kind == PrincipalUser && acct.Role == RoleOwner
+	defer s.planLock(acct)()
+	if err := s.checkCreateApp(r.Context(), acct, name); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: api create %s/%s: plan cap: %v", acct.Sqid, name, err)
+		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
+		return
+	}
 	outcome, placed, held := s.claimApp(r.Context(), acct, name, addr, place, ownerClaim, rq)
 	switch outcome {
 	case claimInvalid:
@@ -1584,12 +1594,16 @@ func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
 	// that comes back and then vanishes again on the next pass.
 	// restoreApp (restore.go) is the one restore every door runs: it locks,
 	// settles, checks the temporary cap and orders the row and marker writes.
+	var planCap *planCapError
 	var capErr *temporaryCapError
 	var rf *restoreFailure
 	switch err := s.restoreApp(ctx, acct, app, time.Now()); {
 	case err == nil:
 	case errors.Is(err, errNotInTrash):
 		http.NotFound(w, r)
+		return
+	case errors.As(err, &planCap):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": planCap.Error(), "code": "cap"})
 		return
 	case errors.As(err, &capErr):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": capErr.Error(), "code": "cap"})

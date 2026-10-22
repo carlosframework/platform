@@ -92,6 +92,10 @@ func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app,
 	if s.catchallParentRefused(parent, acct.Sqid) {
 		return false, &doorRefusal{http.StatusBadRequest, "that hostname is platform-managed"}
 	}
+	// Plans 3a: a catch-all is a custom domain too.
+	if ref := s.customDomainRefusal(acct, parent); ref != nil {
+		return false, ref
+	}
 	created, err := domains.AttachInstanceCatchall(ctx, s.cfg.Releases, parent, acct.Sqid, app,
 		time.Now().UTC().Format(time.RFC3339), principal)
 	switch {

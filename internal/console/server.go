@@ -2523,6 +2523,20 @@ func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/accounts/new", http.StatusSeeOther)
 		return
 	}
+	// Plans 3a: one free account per person, checked at creation only (spec
+	// §8.1). A person's first account, minted on landing, is never refused.
+	defer s.planPersonLock(addr)()
+	if err := s.checkNewFreeAccount(addr); err != nil {
+		var planCap *planCapError
+		if errors.As(err, &planCap) {
+			s.setFlash(w, "err", planCap.Browser())
+			http.Redirect(w, r, "/accounts/new", http.StatusSeeOther)
+			return
+		}
+		log.Printf("console: create account for %s: plan cap: %v", addr, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create the account. Please try again.")
+		return
+	}
 	a, err := s.mintAccount(r.Context(), name, addr)
 	if err != nil {
 		log.Printf("console: create account for %s: %v", addr, err)
@@ -4402,6 +4416,17 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	// The browser door never places at create time, so the second return
 	// (what actually stuck) is always "" here and there is nothing to echo
 	// it to — this form has no placement concept at all.
+	defer s.planLock(acct)()
+	if err := s.checkCreateApp(r.Context(), acct, name); err != nil {
+		var planCap *planCapError
+		if errors.As(err, &planCap) {
+			fail(planCap.Browser())
+			return
+		}
+		log.Printf("console: create %s/%s: plan cap: %v", acct.Sqid, name, err)
+		fail("Could not create the app. Please try again.")
+		return
+	}
 	outcome, _, held := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner, rq)
 	switch outcome {
 	case claimInvalid:
