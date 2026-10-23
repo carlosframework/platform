@@ -10,6 +10,7 @@ github.com/carlosframework/platform/internal/console	TestClaimDeleteRetryWhilePa
 github.com/carlosframework/platform/internal/console	TestClaimProbeRunnerDetectsAHollowRequest	3.2
 github.com/carlosframework/platform/internal/console	TestDBReadEachTenantGetsItsOwnRows	3.2
 github.com/carlosframework/platform/internal/console	TestDBReadSlowRelayEndsAtTheBound	3.0
+github.com/carlosframework/platform/internal/console	TestDBReadPullStreamsTheFiles	2.8
 github.com/carlosframework/platform/internal/console	TestClaimPurgeMailRecordRefusesBeforeEffects	2.5
 github.com/carlosframework/platform/internal/console	TestDBReadStalledStoreKeepsTheStreamAndItsBound	2.5
 github.com/carlosframework/platform/internal/console	TestDBReadEndedDuringAdmissionWritesOnlyTheCancel	2.4
@@ -39,6 +40,9 @@ github.com/carlosframework/platform/internal/console	TestDBReadRequestBoundClamp
 github.com/carlosframework/platform	TestDBForwardPrintsNothingForABadAnswer	67.0
 github.com/carlosframework/platform	TestDBForwardLongRequestThroughTheEdge	44.5
 github.com/carlosframework/platform	TestDBForwardThroughTheBackhaulHop	44.1
+github.com/carlosframework/platform	TestDBForwardPullParityThroughTheCLI	4.8
 github.com/carlosframework/platform	TestDBForwardParityThroughTheCLI	4.6
+github.com/carlosframework/platform	TestDBForwardPullInterruptedLeavesNothing	2.1
 github.com/carlosframework/platform	TestDBForwardMixedVersions	1.9
+github.com/carlosframework/platform	TestDBForwardPullSavesNothingForABadAnswer	1.8
 github.com/carlosframework/platform	TestDBForwardRefusesSQLThatIsNotUTF8	1.0

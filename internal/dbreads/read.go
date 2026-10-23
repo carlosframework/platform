@@ -183,10 +183,21 @@ func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, a
 		a.logf("dbreads: %s: plan: %v", req.ID, err)
 		return fail(CodeInterrupted, Summary{})
 	}
-	if plan.RestoredBytes > a.cfg.MaxRestored {
+	// A pull's cap is on the files it ships, a query's on the copy it
+	// restores (spec §5.7). Both endings are the replica's word, so both wait
+	// for check B (Astra round 1, finding 2).
+	pull := req.Op == OpPull
+	switch {
+	case pull && plan.LTXBytes > a.cfg.MaxPull:
+		return failB(CodeTooLarge, Summary{Restored: plan.LTXBytes, Cap: a.cfg.MaxPull})
+	case !pull && plan.RestoredBytes > a.cfg.MaxRestored:
 		return failB(CodeTooLarge, Summary{Restored: plan.RestoredBytes, Cap: a.cfg.MaxRestored})
 	}
-	if err := a.adm.grow(req.ID, plan.LTXBytes+plan.RestoredBytes); err != nil {
+	need := plan.LTXBytes + plan.RestoredBytes
+	if pull {
+		need = plan.LTXBytes // the worker holds the files and restores nothing
+	}
+	if err := a.adm.grow(req.ID, need); err != nil {
 		return failB(CodeNoRoom, Summary{})
 	}
 	conn, err := a.dial(pctx)
@@ -242,20 +253,37 @@ func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, a
 		}
 		return refuse(code)
 	}
-	stopPlanBound() // the query is bounded by the worker and the owner's deadline
-	// Phase timings, for operators and for plan 3's throughput measurement:
-	// planning and the worker's restore, then the output's sealing and
-	// confirmed creates.
-	a.logf("dbreads: %s: planned %d files (%d bytes) and restored to %d in %s", req.ID, plan.Files, plan.LTXBytes, plan.TXID, time.Since(attemptStart).Round(time.Millisecond))
+	stopPlanBound() // the run is bounded by the worker and the owner's deadline
+	stream, size, max := StreamRows, ChunkBytes, a.cfg.MaxOutput
+	if pull {
+		stream, size, max = StreamLTX, PullChunkBytes, plan.LTXBytes
+	}
+	// Phase timings, for operators and for plan 3's throughput measurement
+	// (plan review finding 26): a query's first phase plans and restores, a
+	// pull's plans and has the worker verify and hold the files; then the
+	// output's sealing and confirmed creates.
+	held := "restored to"
+	if pull {
+		held = "held through"
+	}
+	a.logf("dbreads: %s: planned %d files (%d bytes) and %s %d in %s", req.ID, plan.Files, plan.LTXBytes, held, plan.TXID, time.Since(attemptStart).Round(time.Millisecond))
 	runStart := time.Now()
 	if err := writeJSONFrame(conn, frameRun, runMsg{SQL: req.SQL}); err != nil {
 		return fail(CodeInterrupted, Summary{})
 	}
-	cw := newChunkWriter(ctx, a.cfg.Store, req.ID, pub, StreamRows, a.cfg.ChunkEvery, a.cfg.MaxOutput)
+	cw := newChunkWriter(ctx, a.cfg.Store, req.ID, pub, stream, a.cfg.ChunkEvery, max, size)
 	endCode, sqlErr, rerr := relay(conn, cw)
 	last, n, sum, werr := cw.close()
 	a.logf("dbreads: %s: output %d bytes in %d confirmed chunks in %s", req.ID, n, last, time.Since(runStart).Round(time.Millisecond))
 	s := Summary{TXID: plan.TXID, At: plan.At, Bytes: n, SHA256: sum, Error: sqlErr}
+	if pull {
+		s.Files = plan.Planned
+		// A worker that sends more or less than it held is a check
+		// failure, never an output cap.
+		if werr == nil && rerr == nil && endCode == "" && (cw.capped() || n != plan.LTXBytes) {
+			return a.ended(pub, req.ID, StateFailed, CodeCheckFailed, Summary{}, last), false
+		}
+	}
 	switch {
 	case werr != nil:
 		a.logf("dbreads: %s: write output: %v", req.ID, werr)

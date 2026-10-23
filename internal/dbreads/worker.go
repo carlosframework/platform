@@ -133,7 +133,7 @@ func ServeWorker(conn io.ReadWriter, opt WorkerOptions) error {
 		return errProtocol
 	}
 	var h planHeader
-	if err := json.Unmarshal(f.p, &h); err != nil || h.V != ProtocolVersion || h.Op != OpQuery {
+	if err := json.Unmarshal(f.p, &h); err != nil || h.V != ProtocolVersion || (h.Op != OpQuery && h.Op != OpPull) {
 		return errProtocol
 	}
 	// Every byte this worker writes is bounded before the first is
@@ -157,6 +157,20 @@ func ServeWorker(conn io.ReadWriter, opt WorkerOptions) error {
 			}
 			return end(CodeCheckFailed, err)
 		}
+		// litestream's restore picks files by their names and compacts them
+		// by their headers, so a file whose header is not its plan entry
+		// would be reported at a transaction it does not hold (Astra round 1
+		// on plan 3, finding 1). A pull's files go back unrestored, so each is
+		// decoded whole as well.
+		if err := verifyLTX(path, lf, h.Op == OpPull); err != nil {
+			return end(CodeCheckFailed, err)
+		}
+	}
+	if len(h.Files) == 0 || h.Files[len(h.Files)-1].MaxTXID != h.Target {
+		return end(CodeCheckFailed, errors.New("dbreads: the plan does not end at its target"))
+	}
+	if h.Op == OpPull {
+		return holdAndSend(ctx, conn, next, end, root, h)
 	}
 	db := filepath.Join(dir, "copy.db")
 	if err := opt.Restore(ctx, lsfile.NewReplicaClient(root), db, h.Target); err != nil {
@@ -202,6 +216,77 @@ func ServeWorker(conn io.ReadWriter, opt WorkerOptions) error {
 		return errAgentGone
 	}
 	return end(CodeSQLError, qerr)
+}
+
+// holdAndSend is a pull's whole worker job after the files are received and
+// checked (spec §6: the box never restores for a pull): the files are held
+// in this unit's private scratch, and after the agent's check B they go back
+// in the header's order, whole, as output.
+func holdAndSend(ctx context.Context, conn io.Writer, next func() (frame, error), end func(string, error) error, root string, h planHeader) error {
+	// ServeWorker has checked every file whole against its plan entry, and
+	// the plan's end against its target.
+	paths := make([]string, len(h.Files))
+	for i, lf := range h.Files {
+		paths[i] = litestream.LTXFilePath(root, lf.Level, ltx.TXID(lf.MinTXID), ltx.TXID(lf.MaxTXID))
+	}
+	if err := writeJSONFrame(conn, frameReady, readyMsg{TXID: h.Target}); err != nil {
+		return err
+	}
+	f, err := next()
+	if err != nil {
+		return err
+	}
+	switch f.typ {
+	case frameStop:
+		return nil
+	case frameRun:
+	default:
+		return errProtocol
+	}
+	out := &frameWriter{w: conn}
+	for _, p := range paths {
+		if ctx.Err() != nil {
+			return errAgentGone
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return end(CodeCheckFailed, err)
+		}
+		_, err = io.Copy(out, in)
+		in.Close()
+		if err != nil {
+			return err
+		}
+	}
+	if err := out.flush(); err != nil {
+		return err
+	}
+	return end("", nil)
+}
+
+// verifyLTX checks one received file against its plan entry: its LTX
+// header must name exactly the entry's transactions. With whole, every page
+// and the checksums are decoded too (the decode is the worker's, as every
+// decode of tenant bytes is).
+func verifyLTX(path string, lf dbdoor.LTXFile, whole bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	dec := ltx.NewDecoder(f)
+	if whole {
+		err = dec.Verify()
+	} else {
+		err = dec.DecodeHeader()
+	}
+	if err != nil {
+		return err
+	}
+	if h := dec.Header(); uint64(h.MinTXID) != lf.MinTXID || uint64(h.MaxTXID) != lf.MaxTXID {
+		return fmt.Errorf("dbreads: %s holds transactions %s", filepath.Base(path), dbdoor.Span(uint64(h.MinTXID), uint64(h.MaxTXID)))
+	}
+	return nil
 }
 
 // receiveFile writes exactly size bytes of file frames to path, refusing a

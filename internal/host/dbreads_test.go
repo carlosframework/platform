@@ -252,3 +252,33 @@ func TestEnsureSystemUnitsKeepsTheDBReadSocketDarkWithoutTheGate(t *testing.T) {
 		}
 	}
 }
+
+// Review Focus 5: the pull's cap can only be lowered on a box. Mutation:
+// dbReadsSettings keeps a CARLOS_DB_PULL_MAX_BYTES above the cap (red).
+func TestPullCapOnlyLowers(t *testing.T) {
+	t.Parallel()
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	base := map[string]string{"CARLOS_HIBERNATE_BUCKET": "d", "CARLOS_REGION": "uk", "CARLOS_RELEASE_PUBKEY": base64.StdEncoding.EncodeToString(pub)}
+	get := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "CARLOS_DB_PULL_MAX_BYTES" {
+				return v
+			}
+			return base[k]
+		}
+	}
+	if env, why := dbReadsSettings(get("")); why != "" || env.maxPull != dbreads.MaxPullBytes {
+		t.Fatalf("default %d %q", env.maxPull, why)
+	}
+	if env, why := dbReadsSettings(get("1048576")); why != "" || env.maxPull != 1<<20 {
+		t.Fatalf("lowered %d %q", env.maxPull, why)
+	}
+	if env, why := dbReadsSettings(get("99999999999999")); why != "" || env.maxPull != dbreads.MaxPullBytes {
+		t.Fatalf("raised past the built-in cap: %d %q", env.maxPull, why)
+	}
+	for _, bad := range []string{"0", "-5", "2GB"} {
+		if _, why := dbReadsSettings(get(bad)); why == "" {
+			t.Fatalf("CARLOS_DB_PULL_MAX_BYTES=%s armed the loop", bad)
+		}
+	}
+}

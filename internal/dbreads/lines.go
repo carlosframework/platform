@@ -2,8 +2,9 @@ package dbreads
 
 // The reads route's 200 body is newline-delimited JSON, one Line per line
 // (spec §5.5 step 6). MaxLineBytes bounds one line: a ChunkBytes chunk,
-// sealed and base64-encoded, is about 350 KiB.
-const MaxLineBytes = 1 << 20
+// sealed and base64-encoded, is about 350 KiB, and a pull's PullChunkBytes
+// chunk about 1.4 MB.
+const MaxLineBytes = 2 << 20
 
 // Wait lines name what the console is waiting on; ended lines say why the
 // response ends without a result.

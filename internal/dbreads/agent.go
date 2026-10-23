@@ -43,9 +43,13 @@ type AgentConfig struct {
 	// Free reads the filesystem holding /var/tmp.
 	Free        func() (avail, total uint64, err error)
 	MaxRestored int64 // DefaultMaxRestored when zero
-	Now         func() time.Time
-	Jitter      func() time.Duration // 0 to MaxJitter
-	Logf        func(format string, args ...any)
+	// MaxPull is a pull's cap on its planned LTX files: MaxPullBytes when
+	// zero or larger, so no box ships more than a CLI accepts, and never
+	// more than the worker holds (PlanBytesFactor times MaxRestored).
+	MaxPull int64
+	Now     func() time.Time
+	Jitter  func() time.Duration // 0 to MaxJitter
+	Logf    func(format string, args ...any)
 	// Draining is this box's own published draining flag (its edges file's
 	// draining field); a draining box takes no new read. Never draining
 	// when nil.
@@ -79,6 +83,14 @@ type Agent struct {
 func NewAgent(cfg AgentConfig) *Agent {
 	if cfg.MaxRestored <= 0 {
 		cfg.MaxRestored = DefaultMaxRestored
+	}
+	if cfg.MaxPull <= 0 || cfg.MaxPull > MaxPullBytes {
+		cfg.MaxPull = MaxPullBytes
+	}
+	// The worker refuses a plan whose files total more than this (its
+	// planWithinBounds), so a pull over it ends too-large here instead.
+	if held := PlanBytesFactor * cfg.MaxRestored; cfg.MaxPull > held {
+		cfg.MaxPull = held
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

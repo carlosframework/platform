@@ -26,6 +26,8 @@ const (
 	// (carlos-dbread.socket says why).
 	dbReadSocketPath  = "/run/carlos/dbread/worker.sock"
 	dbReadMaxBytesEnv = "CARLOS_DB_READ_MAX_BYTES"
+	// dbPullMaxBytesEnv can only lower a pull's cap (spec §5.7, rev 7).
+	dbPullMaxBytesEnv = "CARLOS_DB_PULL_MAX_BYTES"
 	dbReadsSwitchEnv  = "CARLOS_DB_READS"
 )
 
@@ -33,6 +35,7 @@ type dbReadsEnv struct {
 	region      string
 	pub         ed25519.PublicKey
 	maxRestored int64
+	maxPull     int64
 }
 
 // dbReadsSettings is the environment half of spec §7.1's conditions:
@@ -57,13 +60,22 @@ func dbReadsSettings(getenv func(string) string) (dbReadsEnv, string) {
 	if err != nil {
 		return dbReadsEnv{}, err.Error()
 	}
-	env := dbReadsEnv{region: region, pub: pub, maxRestored: dbreads.DefaultMaxRestored}
+	env := dbReadsEnv{region: region, pub: pub, maxRestored: dbreads.DefaultMaxRestored, maxPull: dbreads.MaxPullBytes}
 	if raw := strings.TrimSpace(getenv(dbReadMaxBytesEnv)); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || n <= 0 {
 			return dbReadsEnv{}, dbReadMaxBytesEnv + " is not a whole number of bytes"
 		}
 		env.maxRestored = n
+	}
+	if raw := strings.TrimSpace(getenv(dbPullMaxBytesEnv)); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			return dbReadsEnv{}, dbPullMaxBytesEnv + " is not a whole number of bytes"
+		}
+		// Lowering only: no box ships more than a CLI accepts (Review
+		// Focus 5). NewAgent clamps again.
+		env.maxPull = min(n, dbreads.MaxPullBytes)
 	}
 	return env, ""
 }
@@ -143,7 +155,7 @@ func armDBReads(hib activator.Config) {
 			return lease.ReadReplicaClient(ctx, hib.Bucket, prefix, hib.Region)
 		},
 		DialWorker: dialDBReadWorker, Units: dbReadUnits, Free: varTmpFree,
-		MaxRestored: env.maxRestored, Logf: log.Printf, Draining: dbReadsDraining.Load,
+		MaxRestored: env.maxRestored, MaxPull: env.maxPull, Logf: log.Printf, Draining: dbReadsDraining.Load,
 	})
 	armedDBReads.Store(a)
 	go a.Run(ctx, dbReadsNudge)
@@ -151,7 +163,7 @@ func armDBReads(hib activator.Config) {
 }
 
 // dbReadsHostEnvKeys are the host.env settings dbReadsSettings reads.
-var dbReadsHostEnvKeys = []string{"CARLOS_HIBERNATE_BUCKET", "CARLOS_REGION", "CARLOS_RELEASE_PUBKEY", dbReadsSwitchEnv, "CARLOS_HOST_CLAIM", dbReadMaxBytesEnv}
+var dbReadsHostEnvKeys = []string{"CARLOS_HIBERNATE_BUCKET", "CARLOS_REGION", "CARLOS_RELEASE_PUBKEY", dbReadsSwitchEnv, "CARLOS_HOST_CLAIM", dbReadMaxBytesEnv, dbPullMaxBytesEnv}
 
 // dbReadsSocketWanted is root's half of the dark gate (Astra round 1,
 // finding 1): the adopt pass arms carlos-dbread.socket only when the box's

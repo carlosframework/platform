@@ -1423,6 +1423,24 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "65857c29501dc7676f52921bea79d08217542ecb1d775c67d20a3460c851d831"
+	// Census overlay db-region-forward-3 (db region forward plan 3: carlos
+	// db pull and pull --at for an instance in another region), loaded last,
+	// after static-redirects. census-ruling-db-region-forward-3, accepted in
+	// full by the census owner on #280, 2026-10-23
+	// (docs/superpowers/notes/census-proposal-db-region-forward-3.md). The
+	// worker's pull units (holdAndSend, verifyLTX) are accepted legacy at J4
+	// inside its sandbox, the CLI's (dbPullForward, fileSink.chunk,
+	// openDBPull) at J4 as the person, RestoreLocal's context-checked reads
+	// (ctxReadCloser.Read, round 1) at J4 as downloaded.Read is;
+	// ServeWorker and dbQueryForward are re-frozen with the pull appended. Frozen declarations are added, so
+	// the seal moves; static-redirects' is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-3.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "79cb56b4c7d3a8e155d1eff1902715d818fcf4c09b1d8a82921c413b116938a9"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

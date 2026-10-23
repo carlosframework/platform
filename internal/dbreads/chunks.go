@@ -45,7 +45,7 @@ func putCreateOnly(ctx context.Context, s release.Store, key string, body []byte
 }
 
 // chunkWriter seals a read's output into out/<seq> objects: one every
-// ChunkBytes, and whatever is pending every `every`; close seals what is
+// size bytes (ChunkBytes for a query, PullChunkBytes for a pull), and whatever is pending every `every`; close seals what is
 // left, possibly nothing, as the last chunk. Past max nothing more is kept
 // and Write answers errCapped. Each put is create-only and confirmed before
 // the next is sealed, under the lock, so seqs are in order (the run
@@ -57,6 +57,7 @@ type chunkWriter struct {
 	pub    *ecdh.PublicKey
 	stream string
 	max    int64
+	size   int
 
 	mu       sync.Mutex
 	pending  []byte
@@ -70,8 +71,8 @@ type chunkWriter struct {
 	done chan struct{}
 }
 
-func newChunkWriter(ctx context.Context, s release.Store, id string, pub *ecdh.PublicKey, stream string, every time.Duration, max int64) *chunkWriter {
-	c := &chunkWriter{ctx: ctx, store: s, id: id, pub: pub, stream: stream, max: max, sum: sha256.New(),
+func newChunkWriter(ctx context.Context, s release.Store, id string, pub *ecdh.PublicKey, stream string, every time.Duration, max int64, size int) *chunkWriter {
+	c := &chunkWriter{ctx: ctx, store: s, id: id, pub: pub, stream: stream, max: max, size: size, sum: sha256.New(),
 		stop: make(chan struct{}), done: make(chan struct{})}
 	go c.tick(every)
 	return c
@@ -112,12 +113,12 @@ func (c *chunkWriter) Write(p []byte) (int, error) {
 	c.sum.Write(p)
 	c.total += int64(len(p))
 	c.pending = append(c.pending, p...)
-	for len(c.pending) >= ChunkBytes {
-		if err := c.flushLocked(c.pending[:ChunkBytes], false); err != nil {
+	for len(c.pending) >= c.size {
+		if err := c.flushLocked(c.pending[:c.size], false); err != nil {
 			c.err = err
 			return 0, err
 		}
-		c.pending = append([]byte(nil), c.pending[ChunkBytes:]...)
+		c.pending = append([]byte(nil), c.pending[c.size:]...)
 	}
 	if capped {
 		c.isCapped = true

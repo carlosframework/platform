@@ -144,7 +144,7 @@ func (s *Server) dbResidency(w http.ResponseWriter, r *http.Request, rec provisi
 	}
 	writeJSON(w, http.StatusConflict, dbdoor.ForwardBody{
 		Error: fmt.Sprintf(dbfUpdateCarlos, rec.Host, rec.Region), Forward: 1,
-		Region: rec.Region, ForwardOps: []string{dbreads.OpQuery},
+		Region: rec.Region, ForwardOps: []string{dbreads.OpQuery, dbreads.OpPull},
 	})
 }
 
@@ -157,11 +157,25 @@ const (
 	dbfAuditAt = "forwarded a database query to region %s, as of %s. the query was %d bytes, sha256 %s (cli)"
 )
 
+// The pull's audit details (copy record DBF-19, DBF-20), approved by Luna
+// on 2026-10-23.
+const (
+	dbfAuditPull   = "forwarded a database pull to region %s (cli)"
+	dbfAuditPullAt = "forwarded a database pull to region %s, as of %s (cli)"
+)
+
 const dbReadRetryAfter = "30"
 
-// dbForwardAuditDetail is the db-read row's detail (spec §9.3): the SQL's
-// length and the first 16 hex digits of its SHA-256, never its text.
-func dbForwardAuditDetail(region, sqlText string, at time.Time) string {
+// dbForwardAuditDetail is the db-read row's detail (spec §9.3): for a query
+// the SQL's length and the first 16 hex digits of its SHA-256, never its
+// text; a pull carries no SQL.
+func dbForwardAuditDetail(op, region, sqlText string, at time.Time) string {
+	if op == dbreads.OpPull {
+		if at.IsZero() {
+			return fmt.Sprintf(dbfAuditPull, region)
+		}
+		return fmt.Sprintf(dbfAuditPullAt, region, at.UTC().Format(time.RFC3339))
+	}
 	sum := sha256.Sum256([]byte(sqlText))
 	sha := hex.EncodeToString(sum[:])[:16]
 	if at.IsZero() {
@@ -326,7 +340,15 @@ func (s *Server) admitDBRead(w http.ResponseWriter, r *http.Request) (dbReadAdmi
 		jsonError(w, http.StatusConflict, fmt.Sprintf(dbfMoving, host))
 		return none, "", false
 	}
-	if body.Op != dbreads.OpQuery {
+	switch body.Op {
+	case dbreads.OpQuery:
+	case dbreads.OpPull:
+		// A pull runs nothing: SQL in one is a request no CLI builds.
+		if body.SQL != "" {
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return none, "", false
+		}
+	default:
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return none, "", false
 	}
@@ -340,13 +362,15 @@ func (s *Server) admitDBRead(w http.ResponseWriter, r *http.Request) (dbReadAdmi
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return none, "", false
 	}
-	if err := dbquery.CheckSQL(body.SQL); err != nil || body.SQL == "" {
-		msg := http.StatusText(http.StatusBadRequest)
-		if err != nil {
-			msg = err.Error()
+	if body.Op == dbreads.OpQuery {
+		if err := dbquery.CheckSQL(body.SQL); err != nil || body.SQL == "" {
+			msg := http.StatusText(http.StatusBadRequest)
+			if err != nil {
+				msg = err.Error()
+			}
+			jsonError(w, http.StatusBadRequest, msg)
+			return none, "", false
 		}
-		jsonError(w, http.StatusBadRequest, msg)
-		return none, "", false
 	}
 	var at time.Time
 	if body.At != "" {
@@ -430,7 +454,7 @@ func (s *Server) admitDBRead(w http.ResponseWriter, r *http.Request) (dbReadAdmi
 		return none, "", false
 	}
 	if err := s.store.RecordActivityContext(ctx, acct.ID, app, actor, Activity{Action: dbAuditAction,
-		TargetType: "instance", Target: host, Detail: dbForwardAuditDetail(rec.Region, body.SQL, at)}, time.Now()); err != nil {
+		TargetType: "instance", Target: host, Detail: dbForwardAuditDetail(body.Op, rec.Region, body.SQL, at)}, time.Now()); err != nil {
 		return fail("audit", err)
 	}
 	if ended("request", false) {

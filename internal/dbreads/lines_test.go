@@ -39,3 +39,13 @@ func TestLinesAreOneOutcomeEach(t *testing.T) {
 		t.Fatalf("a full chunk line is %d bytes, over MaxLineBytes", len(full))
 	}
 }
+
+// A full pull chunk, sealed and base64-encoded in its line, fits
+// MaxLineBytes (plan 3: a 1 MiB chunk's line is about 1.4 MB).
+func TestAFullPullChunkLineFits(t *testing.T) {
+	t.Parallel()
+	full, _ := json.Marshal(Line{Chunk: 1, Data: bytes.Repeat([]byte{0xff}, PullChunkBytes+SealOverhead)})
+	if len(full)+1 > MaxLineBytes {
+		t.Fatalf("a full pull chunk line is %d bytes", len(full))
+	}
+}

@@ -3,6 +3,8 @@ package console
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -202,6 +204,37 @@ func TestDBForwardMinio(t *testing.T) {
 		if rows, _ := openAnswer(t, key, lines); string(rows) != want {
 			t.Fatalf("%s: %q, want %q", host, rows, want)
 		}
+	}
+
+	// A pull through MinIO (plan 3): the planned files, sealed as the ltx
+	// stream, adding up to the summary, whose file list ends at its copy.
+	pkey, _ := dbreads.NewReplyKey()
+	pres := dfx.openRead(t, shop, member, dbreads.ReadBody{Op: dbreads.OpPull, ReplyKey: dbreads.EncodeReplyKey(pkey.PublicKey())})
+	plines := readLines(t, pres.Body)
+	pres.Body.Close()
+	presult := plines[len(plines)-1].Result
+	if presult == nil || presult.State != dbreads.StateDone {
+		t.Fatalf("pull: %+v", plines[len(plines)-1])
+	}
+	psum, err := dbreads.OpenSummary(pkey, plines[0].Admitted, presult.Sealed)
+	if err != nil || len(psum.Files) == 0 || psum.TXID != psum.Files[len(psum.Files)-1].MaxTXID {
+		t.Fatalf("pull summary %+v %v", psum, err)
+	}
+	ph := sha256.New()
+	var pn int64
+	for _, l := range plines {
+		if l.Chunk == 0 {
+			continue
+		}
+		plain, err := dbreads.OpenChunk(pkey, plines[0].Admitted, l.Chunk, dbreads.StreamLTX, l.Chunk == presult.LastSeq, l.Data)
+		if err != nil {
+			t.Fatalf("pull chunk %d: %v", l.Chunk, err)
+		}
+		ph.Write(plain)
+		pn += int64(len(plain))
+	}
+	if hex.EncodeToString(ph.Sum(nil)) != psum.SHA256 || pn != psum.Bytes {
+		t.Fatal("the pulled bytes do not add up to the summary")
 	}
 
 	// T16 (plan review finding 19): the real box reaches publication and is

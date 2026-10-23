@@ -46,6 +46,30 @@ type inProcWorkers struct {
 	// failStart makes the worker end at once without a word, as a unit
 	// whose service fails to start after the socket accepted does.
 	failStart atomic.Bool
+	// sent is the type of every frame the agent wrote, in order.
+	sent []byte
+}
+
+// frameTap records the first byte of each Write the agent makes: one frame
+// type per frame (writeFrame writes a frame in one Write).
+type frameTap struct {
+	net.Conn
+	w *inProcWorkers
+}
+
+func (f frameTap) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		f.w.mu.Lock()
+		f.w.sent = append(f.w.sent, p[0])
+		f.w.mu.Unlock()
+	}
+	return f.Conn.Write(p)
+}
+
+func (w *inProcWorkers) sentFrames() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.sent...)
 }
 
 func (w *inProcWorkers) dial(context.Context) (net.Conn, error) {
@@ -64,7 +88,7 @@ func (w *inProcWorkers) dial(context.Context) (net.Conn, error) {
 			time.Sleep(w.linger)
 			w.live.Add(-1)
 		}()
-		return agentEnd, nil
+		return frameTap{Conn: agentEnd, w: w}, nil
 	}
 	opt := w.opt
 	if opt.Scratch == "" {
@@ -82,7 +106,7 @@ func (w *inProcWorkers) dial(context.Context) (net.Conn, error) {
 		time.Sleep(w.linger)
 		w.live.Add(-1)
 	}()
-	return agentEnd, nil
+	return frameTap{Conn: agentEnd, w: w}, nil
 }
 
 func (w *inProcWorkers) units(context.Context) (int, error) { return int(w.live.Load()), nil }

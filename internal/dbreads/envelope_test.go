@@ -175,3 +175,22 @@ func TestQueueMatchesNeedsEveryPart(t *testing.T) {
 		}
 	}
 }
+
+// A pull is an op this build signs and serves (plan 3), and carries no SQL.
+func TestEnvelopeCarriesAPull(t *testing.T) {
+	t.Parallel()
+	pub, priv := rootKeys(t)
+	req := testRequest(t)
+	req.Op, req.SQL = OpPull, ""
+	wire, err := Sign(release.RootSigner(priv), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Verify(pub, wire, req.ID, "uk", testNow); err != nil || got.Op != OpPull {
+		t.Fatalf("%+v %v", got, err)
+	}
+	req.SQL = "SELECT 1"
+	if _, err := Sign(release.RootSigner(priv), req); !errors.Is(err, ErrEnvelope) {
+		t.Fatalf("a pull carrying SQL signed: %v", err)
+	}
+}

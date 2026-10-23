@@ -51,6 +51,13 @@ const (
 	MaxOutputBytes        = runs.MaxOutputBytes
 	ChunkBytes            = runs.ChunkBytes
 	ChunkEvery            = runs.ChunkEvery
+	// MaxPullBytes is a pull's cap on its planned LTX files (spec §5.7, rev
+	// 7: measured on dev, 2026-10-23). CARLOS_DB_PULL_MAX_BYTES on a box can
+	// only lower it, so no box ships more than a CLI accepts.
+	MaxPullBytes int64 = 2 << 30
+	// PullChunkBytes is a pull's chunk: larger than a query's, so a full
+	// pull is about two thousand objects, not eight.
+	PullChunkBytes = 1 << 20
 
 	ReadsPerBox    = 2
 	MaxConnections = 3 // two reads and one probe (carlos-dbread.socket)

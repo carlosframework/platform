@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -150,5 +151,70 @@ func TestRestoreLocalRestoresThePlan(t *testing.T) {
 	st, _ := os.Stat(db)
 	if st.Size() != plan.RestoredBytes {
 		t.Fatalf("restored %d bytes, planned %d", st.Size(), plan.RestoredBytes)
+	}
+}
+
+// countingReads is a litestream.ReplicaClient over a file replica that
+// cancels a context on the first byte read and counts every read made after
+// it, so a test can see whether a restore keeps reading once cancelled.
+type countingReads struct {
+	litestream.ReplicaClient
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	reads  int
+	after  int
+}
+
+func (c *countingReads) OpenLTXFile(ctx context.Context, level int, lo, hi ltx.TXID, off, size int64) (io.ReadCloser, error) {
+	rc, err := c.ReplicaClient.OpenLTXFile(ctx, level, lo, hi, off, size)
+	if err != nil {
+		return nil, err
+	}
+	return &countedReader{ReadCloser: rc, c: c}, nil
+}
+
+type countedReader struct {
+	io.ReadCloser
+	c *countingReads
+}
+
+func (r *countedReader) Read(p []byte) (int, error) {
+	r.c.mu.Lock()
+	r.c.reads++
+	if r.c.reads == 1 {
+		r.c.cancel()
+	} else {
+		r.c.after++
+	}
+	r.c.mu.Unlock()
+	return r.ReadCloser.Read(p)
+}
+
+// Astra round 1 on plan 3, finding 2: litestream's local compaction checks
+// no context, so RestoreLocal's replica reads must: once the restore is
+// cancelled (Ctrl-C, or the read's deadline), no further byte is read and
+// nothing is left at out. Mutation: RestoreLocal reads the client without
+// its context wrapper (red: reads continue after the cancel).
+func TestRestoreLocalStopsReadingOnceCancelled(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbdoortest.Replicate(t, dir, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &countingReads{ReplicaClient: lsfile.NewReplicaClient(dir), cancel: cancel}
+	plan, err := PlanFrom(context.Background(), lsfile.NewReplicaClient(dir), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(t.TempDir(), "copy.db")
+	err = RestoreLocal(ctx, c, db, plan.TXID)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled restore answered %v", err)
+	}
+	if c.after != 0 {
+		t.Fatalf("%d replica reads after the cancel", c.after)
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Fatalf("something is at out: %v", err)
 	}
 }

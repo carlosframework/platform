@@ -206,7 +206,7 @@ func TestListDoorMarksACapableRegion(t *testing.T) {
 	var got dbdoor.ForwardBody
 	json.Unmarshal([]byte(body), &got)
 	if status != http.StatusConflict || got.Forward != 1 || got.Region != "uk" ||
-		!slices.Equal(got.ForwardOps, []string{dbreads.OpQuery}) ||
+		!slices.Equal(got.ForwardOps, []string{dbreads.OpQuery, dbreads.OpPull}) ||
 		got.Error != fmt.Sprintf(dbfUpdateCarlos, dbfHost, "uk") {
 		t.Fatalf("%d %s", status, body)
 	}
@@ -297,8 +297,10 @@ func TestDBReadRouteRefusesBeforeAdmitting(t *testing.T) {
 		Move: &provision.MoveState{ID: "mv_x", To: "ie", State: "requested"}})
 	two := good
 	two.SQL = "SELECT 1; SELECT 2"
-	pull := good
-	pull.Op, pull.SQL = dbreads.OpPull, ""
+	shell := good
+	shell.Op = "shell"
+	pullSQL := good
+	pullSQL.Op = dbreads.OpPull
 	badKey := good
 	badKey.ReplyKey = "AAAA"
 	future := good
@@ -313,7 +315,8 @@ func TestDBReadRouteRefusesBeforeAdmitting(t *testing.T) {
 		"no such instance":                    {"nope.example.com", good, http.StatusNotFound, ""},
 		"moving":                              {"moving.example.com", good, http.StatusConflict, fmt.Sprintf(dbfMoving, "moving.example.com")},
 		"two statements":                      {dbfHost, two, http.StatusBadRequest, dbquery.ErrOneStatement.Error()},
-		"an op this console does not forward": {dbfHost, pull, http.StatusBadRequest, ""},
+		"an op this console does not forward": {dbfHost, shell, http.StatusBadRequest, ""},
+		"a pull carrying SQL":                 {dbfHost, pullSQL, http.StatusBadRequest, ""},
 		"a reply key that is not a key":       {dbfHost, badKey, http.StatusBadRequest, ""},
 		"a time in the future":                {dbfHost, future, http.StatusBadRequest, ""},
 	} {
@@ -394,7 +397,7 @@ func TestDBReadQueuesASignedRequestAndAudits(t *testing.T) {
 		t.Fatalf("the serial was not bumped: %v", err)
 	}
 	evs, _ := fx.st.Events(OpsAccountID, "shop", 10)
-	want := dbForwardAuditDetail("uk", body.SQL, time.Time{})
+	want := dbForwardAuditDetail(dbreads.OpQuery, "uk", body.SQL, time.Time{})
 	found := false
 	for _, e := range evs {
 		found = found || (e.Action == "db-read" && e.Target == dbfHost && e.Detail == want)
@@ -647,6 +650,57 @@ func openAnswer(t *testing.T, key *ecdh.PrivateKey, lines []dbreads.Line) ([]byt
 		t.Fatal(err)
 	}
 	return rows.Bytes(), s
+}
+
+// A pull through the console: the route admits it, relays the box's ltx
+// stream and its summary's file list, and audits it with DBF-19; with --at,
+// DBF-20.
+func TestDBReadPullStreamsTheFiles(t *testing.T) {
+	fx := newDBFFixture(t, true)
+	dir := t.TempDir()
+	dbdoortest.Replicate(t, dir, 3)
+	fx.startBox(t, dir)
+	key, _ := dbreads.NewReplyKey()
+	res := fx.openRead(t, dbfHost, fx.member, dbreads.ReadBody{Op: dbreads.OpPull, ReplyKey: dbreads.EncodeReplyKey(key.PublicKey())})
+	lines := readLines(t, res.Body)
+	res.Body.Close()
+	last := lines[len(lines)-1].Result
+	if last == nil || last.State != dbreads.StateDone {
+		t.Fatalf("lines %+v", lines)
+	}
+	s, err := dbreads.OpenSummary(key, lines[0].Admitted, last.Sealed)
+	if err != nil || len(s.Files) == 0 || s.TXID != s.Files[len(s.Files)-1].MaxTXID {
+		t.Fatalf("summary %+v %v", s, err)
+	}
+	h := sha256.New()
+	for _, l := range lines {
+		if l.Chunk == 0 {
+			continue
+		}
+		plain, err := dbreads.OpenChunk(key, lines[0].Admitted, l.Chunk, dbreads.StreamLTX, l.Chunk == last.LastSeq, l.Data)
+		if err != nil {
+			t.Fatalf("chunk %d: %v", l.Chunk, err)
+		}
+		h.Write(plain)
+	}
+	if hex.EncodeToString(h.Sum(nil)) != s.SHA256 {
+		t.Fatal("the pulled bytes do not add up to the summary")
+	}
+	at := time.Now().Add(-time.Second).UTC().Truncate(time.Second)
+	res = fx.openRead(t, dbfHost, fx.member, dbreads.ReadBody{Op: dbreads.OpPull, At: at.Format(time.RFC3339),
+		ReplyKey: dbreads.EncodeReplyKey(key.PublicKey())})
+	readLines(t, res.Body)
+	res.Body.Close()
+	evs, _ := fx.st.Events(OpsAccountID, "shop", 10)
+	for _, want := range []string{fmt.Sprintf(dbfAuditPull, "uk"), fmt.Sprintf(dbfAuditPullAt, "uk", at.Format(time.RFC3339))} {
+		found := false
+		for _, e := range evs {
+			found = found || (e.Action == "db-read" && e.Target == dbfHost && e.Detail == want)
+		}
+		if !found {
+			t.Errorf("no %q audit row in %+v", want, evs)
+		}
+	}
 }
 
 func TestDBReadStreamsAQueryEndToEnd(t *testing.T) {

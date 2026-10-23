@@ -144,7 +144,10 @@ func PlanFrom(ctx context.Context, rd ReplicaReader, at time.Time) (RestorePlan,
 // pull), exactly to target, at out, and proves it with lease.CheckDBContext.
 // On failure nothing is left at out.
 func RestoreLocal(ctx context.Context, c litestream.ReplicaClient, out string, target uint64) error {
-	if err := restoreOnce(ctx, c, out, target, time.Time{}); err != nil {
+	// litestream's compaction checks no context, so every read of the local
+	// files checks it here, as the door path's downloaded.Read does (Astra
+	// round 1 on plan 3, finding 2).
+	if err := restoreOnce(ctx, ctxReplica{ReplicaClient: c, ctx: ctx}, out, target, time.Time{}); err != nil {
 		removeCopy(out)
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -163,4 +166,34 @@ func RestoreLocal(ctx context.Context, c litestream.ReplicaClient, out string, t
 		return err
 	}
 	return nil
+}
+
+// ctxReplica is a local replica client whose file reads stop once ctx is
+// done.
+type ctxReplica struct {
+	litestream.ReplicaClient
+	ctx context.Context
+}
+
+func (c ctxReplica) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	rc, err := c.ReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+	if err != nil {
+		return nil, err
+	}
+	return ctxReadCloser{ReadCloser: rc, ctx: c.ctx}, nil
+}
+
+type ctxReadCloser struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (r ctxReadCloser) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.ReadCloser.Read(p)
 }

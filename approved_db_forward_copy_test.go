@@ -24,11 +24,15 @@ const dbForwardCopyRecordPath = "docs/superpowers/plans/2026-10-22-db-region-for
 
 var dbForwardCopyIDPattern = regexp.MustCompile(`^DBF-[0-9]+$`)
 
-// dbForwardCopyIDs is the record's inventory, pinned: DBF-1 to DBF-16,
-// DBF-21, DBF-22, DBF-30, DBF-31 and DBF-32. Plan 3 adds its pull rows here.
+// dbForwardCopyIDs is the record's inventory, pinned: DBF-1 to DBF-20,
+// DBF-23 and DBF-24 (plan 3's pull rows among them), then DBF-21, DBF-22,
+// DBF-30, DBF-31 and DBF-32.
 var dbForwardCopyIDs = func() []string {
-	ids := make([]string, 0, 21)
-	for i := 1; i <= 16; i++ {
+	ids := make([]string, 0, 27)
+	for i := 1; i <= 24; i++ {
+		if i == 21 || i == 22 {
+			continue // appended below, in the record's order
+		}
 		ids = append(ids, "DBF-"+strconv.Itoa(i))
 	}
 	return append(ids, "DBF-21", "DBF-22", "DBF-30", "DBF-31", "DBF-32")
@@ -40,7 +44,9 @@ var dbForwardCopyIDs = func() []string {
 var dbForwardCopyBuilt = []string{
 	"DBF-1", "DBF-2", "DBF-14", "DBF-9", "DBF-10", "DBF-21", "DBF-22", // the console
 	"DBF-3", "DBF-4", "DBF-5", "DBF-6", "DBF-7", "DBF-8", "DBF-11", "DBF-12", "DBF-13", "DBF-15", "DBF-16", "DBF-32", // the CLI
-	"DBF-30", "DBF-31", // docs/site/cli.md
+	"DBF-19", "DBF-20", // the console's pull audit details (plan 3)
+	"DBF-17", "DBF-18", "DBF-24", // the CLI's pull sentences (plan 3)
+	"DBF-23", "DBF-31", // docs/site/cli.md (DBF-23 replaced DBF-30 there)
 }
 
 // dbForwardCopyWired is every id whose PENDING text the code already
@@ -53,8 +59,8 @@ var dbForwardCopyBuilt = []string{
 // that has not turned forwarding on. The copy review moves each id from here
 // to dbForwardCopyBuilt, applying Paul's edits in the same commit. Docs rows
 // are public the moment the site syncs, so they are never wired. Luna
-// approved every row on 2026-10-23, so the list is empty and every row is
-// built.
+// approved every plan 2 row and every plan 3 pull row on 2026-10-23, so the
+// list is empty and every row is built.
 var dbForwardCopyWired = []string{}
 
 func mustParseDBForwardRecord(t *testing.T) []copyRow {

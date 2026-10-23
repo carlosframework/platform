@@ -9,8 +9,10 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,6 +27,7 @@ import (
 	"time"
 
 	lsfile "github.com/benbjohnson/litestream/file"
+	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
@@ -338,6 +341,51 @@ func TestRootDBReadServesThroughTheInstalledUnits(t *testing.T) {
 	rows, res := r.answer(id, reply, dbreads.StreamRows)
 	if res.State != dbreads.StateDone || string(rows) != "n\n30\n" {
 		t.Fatalf("result %+v rows %q", res, rows)
+	}
+	privateTmpGone(t, 10*time.Second)
+}
+
+// A forwarded pull through the real socket and the real service (plan 3
+// Task 5): the installed worker verifies and holds the planned files and
+// sends them back after check B; the answer, opened as the ltx stream, is
+// the planned files byte for byte in plan order, and adds up to the sealed
+// summary. The worker's private tmp is gone afterwards.
+func TestRootDBReadPullThroughTheInstalledUnits(t *testing.T) {
+	r := newDBReadRunner(t, "40g")
+	id, reply := r.submit(dbreads.OpPull, "")
+	rep, _ := r.payload("serve", true, id)
+	if rep["capable"] != true {
+		t.Fatalf("the installed worker failed its probe: %v", rep)
+	}
+	got, res := r.answer(id, reply, dbreads.StreamLTX)
+	if res.State != dbreads.StateDone || res.Code != "" {
+		t.Fatalf("result %+v", res)
+	}
+	sum, err := dbreads.OpenSummary(reply, id, res.Sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256(got)
+	if hex.EncodeToString(h[:]) != sum.SHA256 || int64(len(got)) != sum.Bytes {
+		t.Fatalf("%d bytes do not add up to the summary %+v", len(got), sum)
+	}
+	rd := lsfile.NewReplicaClient(filepath.Join(r.dir, "replica", "instances", dbreadRunnerHost))
+	plan, err := dbdoor.PlanFrom(context.Background(), rd, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want bytes.Buffer
+	for _, f := range plan.Planned {
+		rc, err := rd.OpenLTXFile(context.Background(), f.Level, ltx.TXID(f.MinTXID), ltx.TXID(f.MaxTXID), 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(&want, rc)
+		rc.Close()
+	}
+	if !bytes.Equal(got, want.Bytes()) || sum.TXID != plan.TXID || len(sum.Files) != len(plan.Planned) {
+		t.Fatalf("pulled %d bytes at %d in %d files; planned %d bytes at %d in %d files",
+			len(got), sum.TXID, len(sum.Files), want.Len(), plan.TXID, len(plan.Planned))
 	}
 	privateTmpGone(t, 10*time.Second)
 }

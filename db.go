@@ -284,8 +284,13 @@ func dbPull(ctx context.Context, t dbTarget, out string) error {
 	r, err := dbRestore(ctx, t)
 	var fwd *errDBForward
 	if errors.As(err, &fwd) {
-		// Phase 1 forwards queries only (db region forward spec §6): DBF-8.
-		return fmt.Errorf(dbfNoPull, t.host, fwd.door.Forward.Region)
+		// The copy's files come from the region that holds them (db region
+		// forward spec §6), when the console forwards pulls there.
+		if !slices.Contains(fwd.door.Forward.Ops, dbreads.OpPull) {
+			// A console that forwards queries and not pulls (plan 2's): DBF-8.
+			return fmt.Errorf(dbfNoPull, t.host, fwd.door.Forward.Region)
+		}
+		r, err = dbPullForward(ctx, t, *fwd.door.Forward)
 	}
 	if err != nil {
 		return err

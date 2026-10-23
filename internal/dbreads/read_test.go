@@ -265,7 +265,7 @@ func TestChunkWriterCapIsExact(t *testing.T) {
 	for _, extra := range []int{0, 1} {
 		fx := newFixture(t, 0)
 		max := int64(3*ChunkBytes + 7)
-		cw := newChunkWriter(context.Background(), fx.store, "dbr_aaaaaaaaaaaaaaaaaaaaaaaaaa", fx.reply.PublicKey(), StreamRows, time.Hour, max)
+		cw := newChunkWriter(context.Background(), fx.store, "dbr_aaaaaaaaaaaaaaaaaaaaaaaaaa", fx.reply.PublicKey(), StreamRows, time.Hour, max, ChunkBytes)
 		big := bytes.Repeat([]byte("x"), 2*ChunkBytes+5)
 		rest := bytes.Repeat([]byte("y"), int(max)-len(big)+extra)
 		cw.Write(big)

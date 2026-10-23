@@ -45,8 +45,8 @@ func (r Request) AtTime() (time.Time, error) {
 	return time.Parse(time.RFC3339, r.At)
 }
 
-// ops are the operations this build serves. Plan 3 adds OpPull.
-var ops = map[string]bool{OpQuery: true}
+// ops are the operations this build serves.
+var ops = map[string]bool{OpQuery: true, OpPull: true}
 
 func (r Request) valid() bool {
 	if r.Purpose != Purpose || r.V != 1 || !ValidID(r.ID) || !ValidRegion(r.Region) ||
@@ -54,8 +54,16 @@ func (r Request) valid() bool {
 		r.Incarnation == "" || !ops[r.Op] || r.By == "" {
 		return false
 	}
-	if r.Op == OpQuery && (r.SQL == "" || len(r.SQL) > MaxSQLBytes || !utf8.ValidString(r.SQL)) {
-		return false
+	switch r.Op {
+	case OpQuery:
+		if r.SQL == "" || len(r.SQL) > MaxSQLBytes || !utf8.ValidString(r.SQL) {
+			return false
+		}
+	case OpPull:
+		// A pull runs nothing: SQL in one is a request nobody built.
+		if r.SQL != "" {
+			return false
+		}
 	}
 	if _, err := r.AtTime(); err != nil {
 		return false
