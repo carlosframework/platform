@@ -661,12 +661,12 @@ func TestDBForwardPrintsNothingForABadAnswer(t *testing.T) {
 			b.picked(time.Now().Add(time.Minute))
 			b.chunk(1, false, "n\n")
 			b.result(1, "n\n")
-		}, "did not check out"},
+		}, "was invalid, so carlos db printed nothing"},
 		"a summary hash mismatch": {func(b *e2eScript) {
 			b.picked(time.Now().Add(time.Minute))
 			b.chunk(1, true, "n\n31\n")
 			b.result(1, "n\n30\n")
-		}, "did not check out"},
+		}, "was invalid, so carlos db printed nothing"},
 		// The console waits the owner's deadline plus its 1-minute grace.
 		"no result": {func(b *e2eScript) {
 			b.picked(time.Now().Add(2 * time.Second))

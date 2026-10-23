@@ -1,0 +1,3 @@
+# Census overlay db-region-forward-copy (the Luna-approved copy for forwarded db reads, 2026-10-23: seven DBF sentences rewritten in dbforward.go and internal/console/apidbforward.go, and the CLI page), loaded LAST in TestPlan14RootReadCensus, after plans-3a-creation-caps, the overlay main loads last at 6e8564ad. Envelope re-pins only: string constants changed, no read was added, removed or changed, and no unit row changes, so the legacy seal does not move. rev3=PROPOSED-db-region-forward-copy, asked of the census owner (docs/superpowers/notes/census-proposal-db-region-forward-copy.md).
+@coverage	.	75498b97f7b25e2271172bb4cefc673c457c5a7f35ef1b5ad42bbd16a619ceef
+@coverage	internal/console	f018180ef9eb83a66b739d6eea2cb26a1c14a6631997a62a0810f71ed4575aa3

@@ -37,7 +37,11 @@ var dbForwardCopyIDs = func() []string {
 // dbForwardCopyBuilt is every id whose text the code or docs carry. The task
 // that writes a row's text adds its id here in the same commit, once Paul has
 // approved the row.
-var dbForwardCopyBuilt = []string{}
+var dbForwardCopyBuilt = []string{
+	"DBF-1", "DBF-2", "DBF-14", "DBF-9", "DBF-10", "DBF-21", "DBF-22", // the console
+	"DBF-3", "DBF-4", "DBF-5", "DBF-6", "DBF-7", "DBF-8", "DBF-11", "DBF-12", "DBF-13", "DBF-15", "DBF-16", "DBF-32", // the CLI
+	"DBF-30", "DBF-31", // docs/site/cli.md
+}
 
 // dbForwardCopyWired is every id whose PENDING text the code already
 // carries, behind the console's CARLOS_DB_FORWARD switch, which is off
@@ -48,11 +52,10 @@ var dbForwardCopyBuilt = []string{}
 // from a console that forwards, so none reaches a person on a deployment
 // that has not turned forwarding on. The copy review moves each id from here
 // to dbForwardCopyBuilt, applying Paul's edits in the same commit. Docs rows
-// are public the moment the site syncs, so they are never wired.
-var dbForwardCopyWired = []string{
-	"DBF-1", "DBF-2", "DBF-14", "DBF-9", "DBF-10", "DBF-21", "DBF-22", // the console
-	"DBF-3", "DBF-4", "DBF-5", "DBF-6", "DBF-7", "DBF-8", "DBF-11", "DBF-12", "DBF-13", "DBF-15", "DBF-16", "DBF-32", // the CLI
-}
+// are public the moment the site syncs, so they are never wired. Luna
+// approved every row on 2026-10-23, so the list is empty and every row is
+// built.
+var dbForwardCopyWired = []string{}
 
 func mustParseDBForwardRecord(t *testing.T) []copyRow {
 	t.Helper()

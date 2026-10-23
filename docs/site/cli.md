@@ -536,10 +536,9 @@ own error, `attempt to write a readonly database`. That is on purpose.
 Changing a copy would change nothing on the instance, and a command that
 seemed to succeed would say otherwise.
 
-If the app has more than one instance, name one with `--instance`. Only
-instances that sleep have a replica. An instance on your own fleet, in
-another region, or in a pool cannot be read this way, and the command says
-which.
+If the app has more than one instance, name one with `--instance`. Only sleeping instances have a database copy. An instance on your own fleet or in a pool cannot be read this way, and the command says which.
+
+When an instance keeps its data in a different region from the console's, `carlos db query` runs in that region. A server there restores the copy, runs your query and sends back only the rows. The rows are encrypted for your terminal on the way, so nothing in between can read them, and nothing is printed until all of them have arrived and been checked. In that region, the copy can be at most 2 GB once restored, the query runs for at most 5 minutes, and the rows can total at most 64 MB. `carlos db pull` cannot fetch a copy from another region yet.
 
 ### carlos run
 
@@ -2204,6 +2203,10 @@ console executable and its `.prev` recovery image in place.
 image before starting `apply`, `recover`, `edge` or `console`. Once armed,
 the local floor remains enforced independently of `CARLOS_HOST_CLAIM`.
 The member command remains `carlos ops host resolve`.
+
+#### carlos system db-worker
+
+`carlos system db-worker` runs on platform boxes only. systemd starts it for each forwarded database query. You never run it yourself.
 
 #### carlos system claims
 

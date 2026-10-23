@@ -106,9 +106,8 @@ func dbForwardEvidence(snap edgesSnapshot, err error, region string) string {
 	return ""
 }
 
-// The console's forwarded-read sentences (copy record DBF-1, DBF-2, DBF-14).
-// PENDING copy review: wired behind CARLOS_DB_FORWARD, which is off unless a
-// deployment sets it (approved_db_forward_copy_test.go, dbForwardCopyWired).
+// The console's forwarded-read sentences (copy record DBF-1, DBF-2, DBF-14),
+// approved by Luna on 2026-10-23.
 const (
 	dbfNoCapable    = "%s keeps its data in region %s. no server in that region can read databases yet, so carlos db cannot read it for now."
 	dbfNoneLive     = "%s keeps its data in region %s. no server in that region is answering right now. try again in a few minutes."
@@ -150,10 +149,9 @@ func (s *Server) dbResidency(w http.ResponseWriter, r *http.Request, rec provisi
 }
 
 // The forwarded read's other console sentences (copy record DBF-9, DBF-10,
-// DBF-21, DBF-22). PENDING copy review, wired behind CARLOS_DB_FORWARD as
-// the three above are.
+// DBF-21, DBF-22), approved by Luna on 2026-10-23.
 const (
-	dbfTooMany = "too many database reads are open. wait a minute and try again."
+	dbfTooMany = "too many database reads are already running. wait a minute and try again."
 	dbfMoving  = "%s is moving between regions. read its database once the move has finished."
 	dbfAudit   = "forwarded a database query to region %s. the query was %d bytes, sha256 %s (cli)"
 	dbfAuditAt = "forwarded a database query to region %s, as of %s. the query was %d bytes, sha256 %s (cli)"

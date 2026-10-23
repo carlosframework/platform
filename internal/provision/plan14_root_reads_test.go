@@ -1395,6 +1395,18 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "dc7dbb4f562fe31556e7ed1e09fcfb380f551b45a444e94e72662f0b202c605b"
+	// Census overlay db-region-forward-copy (Luna's approved copy for the
+	// forwarded db read, 2026-10-23), loaded last, after
+	// plans-3a-creation-caps. Envelope re-pins only (. and internal/console:
+	// changed sentence constants); no read is added, removed or changed, so
+	// the seal does not move. PROPOSED-db-region-forward-copy
+	// (docs/superpowers/notes/census-proposal-db-region-forward-copy.md).
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-copy.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

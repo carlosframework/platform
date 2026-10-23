@@ -29,22 +29,20 @@ import (
 )
 
 // The forwarded read's CLI sentences (copy record DBF-3 to DBF-8, DBF-11 to
-// DBF-13, DBF-15, DBF-16, DBF-32). PENDING copy review: each is reached only
-// after a console with CARLOS_DB_FORWARD=1 answered the forward marker
-// (approved_db_forward_copy_test.go, dbForwardCopyWired).
+// DBF-13, DBF-15, DBF-16, DBF-32), approved by Luna on 2026-10-23.
 const (
-	dbfNotPicked  = "no server in region %s picked up the read within 60 seconds. try again in a few minutes."                                                        // DBF-3
-	dbfTooLarge   = "%s's database is %s once restored. carlos db can query at most %s in region %s."                                                                 // DBF-4
-	dbfNoRoom     = "the server in region %s does not have room to restore %s's database right now. try again later."                                                 // DBF-5
-	dbfOutputCap  = "the result was cut off at 64 MB. narrow the query with WHERE or LIMIT and run it again."                                                         // DBF-6
-	dbfTimeout    = "the query ran for 5 minutes and was stopped. narrow it and run it again."                                                                        // DBF-7
-	dbfNoPull     = "%s keeps its data in region %s. carlos db pull cannot fetch a copy from there yet. carlos db query can read it."                                 // DBF-8
-	dbfReading    = "reading a copy of %s's database in region %s."                                                                                                   // DBF-11
-	dbfUnfinished = "the read of %s's database in region %s did not finish, so nothing was printed. try again."                                                       // DBF-12
-	dbfUnchecked  = "the answer from region %s did not check out, so carlos db showed none of it. try again."                                                         // DBF-13
-	dbfChanged    = "%s changed while the read was waiting. try again."                                                                                               // DBF-15
-	dbfMovingCLI  = "%s is moving between regions. read its database once the move has finished."                                                                     // DBF-16
-	dbfNotUTF8    = "this query cannot be sent to region %s, because it holds bytes that are not UTF-8 text or the character U+FFFD. fix the query and run it again." // DBF-32
+	dbfNotPicked  = "no server in region %s started the read within 60 seconds. try again in a few minutes."                                                         // DBF-3
+	dbfTooLarge   = "the database for %s is %s once restored. carlos db can query at most %s in region %s."                                                          // DBF-4
+	dbfNoRoom     = "the server in region %s does not have room to restore %s's database right now. try again later."                                                // DBF-5
+	dbfOutputCap  = "the result was cut off at 64 MB. narrow the query with WHERE or LIMIT and run it again."                                                        // DBF-6
+	dbfTimeout    = "the query ran for 5 minutes and was stopped. narrow it and run it again."                                                                       // DBF-7
+	dbfNoPull     = "%s keeps its data in region %s. carlos db pull cannot fetch a copy from there yet. carlos db query can read it."                                // DBF-8
+	dbfReading    = "reading a copy of %s's database in region %s."                                                                                                  // DBF-11
+	dbfUnfinished = "the read of %s's database in region %s did not finish, so nothing was printed. try again."                                                      // DBF-12
+	dbfUnchecked  = "the answer from region %s was invalid, so carlos db printed nothing. try again."                                                                // DBF-13
+	dbfChanged    = "%s changed while the read was waiting. try again."                                                                                              // DBF-15
+	dbfMovingCLI  = "%s is moving between regions. read its database once the move has finished."                                                                    // DBF-16
+	dbfNotUTF8    = "this query cannot be sent to region %s, because it contains invalid UTF-8 or the replacement character U+FFFD. fix the query and run it again." // DBF-32
 )
 
 // errDBForward is the db door's forward marker, handed back by dbRestore so
