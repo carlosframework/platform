@@ -28,6 +28,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,14 @@ func PackDir(dir string) ([]byte, error) {
 		if _, err := tw.Write(b); err != nil {
 			return nil, err
 		}
+		if name == redirectsFile {
+			// Refused here rather than skipped at the edge, so a rule the
+			// edge cannot use is an error the shipper sees, not a redirect
+			// that silently never happens.
+			if _, err := parseRedirects(b); err != nil {
+				return nil, fmt.Errorf("pack %s: %s: %w", dir, name, err)
+			}
+		}
 	}
 	if err := tw.Close(); err != nil {
 		return nil, err
@@ -123,10 +132,11 @@ type staticSite struct {
 	recheck time.Duration
 
 	mu        sync.Mutex
-	version   string    // currently served version; "" until first resolve
-	checkedAt time.Time // when the pointer was last read
-	digest    string    // the served tree's manifest digest
-	name      string    // the served tree's directory: siteDirName(version, digest)
+	version   string         // currently served version; "" until first resolve
+	checkedAt time.Time      // when the pointer was last read
+	digest    string         // the served tree's manifest digest
+	name      string         // the served tree's directory: siteDirName(version, digest)
+	redirects *redirectRules // the served tree's _redirects; nil when it has none
 
 	// ratchet is #253's per-box ratchet for this process's pointer reads
 	// (Edge.staticRatchet); nil admits every verified pointer.
@@ -152,7 +162,7 @@ func newStaticHandler(rt registry.Route, store release.Store, pub ed25519.Public
 }
 
 func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	dir, version, err := s.currentDir(r.Context())
+	tree, err := s.currentDir(r.Context())
 	if err != nil {
 		// Nothing has ever resolved here, so there is no version to name:
 		// this 502 stays unstamped rather than claiming a build it isn't
@@ -172,7 +182,7 @@ func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// stamps what is actually served, never the pointer's unreachable head.
 	// Set before any body is written, so it lands on the tree's own 404s too
 	// (the handler serving that tree IS a version).
-	w.Header().Set("X-Carlos-Version", version)
+	w.Header().Set("X-Carlos-Version", tree.version)
 	// A page out of the tree is revalidated before it is reused, and so is
 	// the tree's own 404. With Last-Modified alone a browser GUESSES a
 	// freshness lifetime — typically a tenth of the file's age — and reuses
@@ -185,7 +195,15 @@ func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// from the errors it writes itself, a 416 or a 400: neither is a status a
 	// browser caches on a guess.)
 	w.Header().Set("Cache-Control", "no-cache")
-	s.serveTree(dir, w, r)
+	s.serveTree(tree, w, r)
+}
+
+// servedTree is what one request is answered from: an extracted tree, the
+// version it holds, and the rules its _redirects declared. They travel
+// together so a request never pairs one version's files with another's rules.
+type servedTree struct {
+	dir, version string
+	redirects    *redirectRules
 }
 
 // dir is where the tree named name lives once extracted.
@@ -216,7 +234,8 @@ func (s *staticSite) appDir() string {
 // afterwards so ServeHTTP can stamp X-Carlos-Version without re-taking mu (and
 // without the window in between, where a concurrent resolve could swap
 // s.version and make the header describe a different tree than the one served).
-func (s *staticSite) currentDir(ctx context.Context) (dir, version string, err error) {
+// The tree's redirect rules come back with it for the same reason.
+func (s *staticSite) currentDir(ctx context.Context) (servedTree, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.version != "" && s.recheck > 0 && time.Since(s.checkedAt) < s.recheck {
@@ -224,7 +243,7 @@ func (s *staticSite) currentDir(ctx context.Context) (dir, version string, err e
 		// version, and stamping that version is honest by construction — the
 		// header names what the bytes are, not what the pointer may have
 		// advanced to since the last check.
-		return s.dir(s.name), s.version, nil
+		return s.served(), nil
 	}
 	cp, err := release.Channel(ctx, s.store, s.pub, s.acct, s.app, s.channel)
 	if err != nil {
@@ -242,22 +261,48 @@ func (s *staticSite) currentDir(ctx context.Context) (dir, version string, err e
 			return s.stale(fmt.Errorf("swap current -> %s: %w", name, err))
 		}
 		s.version, s.digest, s.name = cp.Version, digest, name
+		s.redirects = s.loadRedirects(s.dir(name), cp.Version)
 	}
 	s.checkedAt = time.Now()
-	return s.dir(s.name), s.version, nil
+	return s.served(), nil
+}
+
+// served is the tree currently being served. The caller holds mu.
+func (s *staticSite) served() servedTree {
+	return servedTree{dir: s.dir(s.name), version: s.version, redirects: s.redirects}
+}
+
+// loadRedirects parses the _redirects at the root of an extracted tree, once
+// per version swap. A tree without one has no rules. A line that does not
+// parse is logged and skipped: ship refuses such a tree (PackDir), so only a
+// tree packed some other way gets here, and its remaining rules still apply.
+func (s *staticSite) loadRedirects(dir, version string) *redirectRules {
+	data, err := os.ReadFile(filepath.Join(dir, redirectsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		log.Printf("edge: static %s/%s: %s %s: %v — serving without its rules", s.app, s.channel, version, redirectsFile, err)
+		return nil
+	}
+	rules, err := parseRedirects(data)
+	if err != nil {
+		log.Printf("edge: static %s/%s: %s %s: %s", s.app, s.channel, version, redirectsFile, strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
+	return rules
 }
 
 // stale is the degraded path: keep serving the version we already verified
 // and extracted — and name it, so the response header describes the CACHED
 // tree rather than the head this handler could not reach — or fail if there
 // has never been one.
-func (s *staticSite) stale(err error) (string, string, error) {
+func (s *staticSite) stale(err error) (servedTree, error) {
 	if s.version == "" {
-		return "", "", err
+		return servedTree{}, err
 	}
 	log.Printf("edge: static %s/%s: %v — still serving cached %s", s.app, s.channel, err, s.version)
 	s.checkedAt = time.Now() // back off: retry next recheck window, not next request
-	return s.dir(s.name), s.version, nil
+	return s.served(), nil
 }
 
 // ensureExtracted makes the version's verified tree exist and returns its
@@ -398,7 +443,9 @@ func extractSiteTar(data []byte, dst string) error {
 
 // serveTree answers one request from an extracted version dir:
 // http.FileServer semantics with index.html for directories and a clean 404
-// (never a directory listing) when neither the file nor an index exists.
+// (never a directory listing) when neither the file nor an index exists —
+// after the tree's _redirects (redirects.go) has had its say. A rule applies
+// only where no file answers the path, unless it is forced.
 //
 // It serves the file itself rather than through http.ServeFile, because
 // ServeFile offers the file's mtime as Last-Modified and answers
@@ -412,7 +459,7 @@ func extractSiteTar(data []byte, dst string) error {
 // The validator is the file's content (tagCache). What ServeFile did besides
 // is kept by hand: the refusal of a ".." element, and the redirect off a
 // trailing /index.html onto its directory.
-func (s *staticSite) serveTree(dir string, w http.ResponseWriter, r *http.Request) {
+func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.Request) {
 	if containsDotDot(r.URL.Path) {
 		// The Clean below would resolve it harmlessly inside the tree; this
 		// keeps the answer ServeFile always gave such a path.
@@ -421,27 +468,54 @@ func (s *staticSite) serveTree(dir string, w http.ResponseWriter, r *http.Reques
 	}
 	// Clean rooted at "/" so no request path can climb out of the tree.
 	p := path.Clean("/" + r.URL.Path)
-	fp := filepath.Join(dir, filepath.FromSlash(p))
-	fi, err := os.Stat(fp)
-	if err == nil && fi.IsDir() {
-		fp = filepath.Join(fp, "index.html")
-		fi, err = os.Stat(fp)
-	}
-	if err != nil || fi.IsDir() {
-		http.NotFound(w, r)
-		return
-	}
-	if strings.HasSuffix(r.URL.Path, "/index.html") {
-		// Relative, as ServeFile wrote it, so it survives any prefix the
-		// request arrived under.
-		loc := "./"
-		if q := r.URL.RawQuery; q != "" {
-			loc += "?" + q
+	status, rewritten := http.StatusOK, false
+	for {
+		fp := filepath.Join(tree.dir, filepath.FromSlash(p))
+		fi, err := os.Stat(fp)
+		if err == nil && fi.IsDir() {
+			fp = filepath.Join(fp, "index.html")
+			fi, err = os.Stat(fp)
 		}
-		w.Header().Set("Location", loc)
-		w.WriteHeader(http.StatusMovedPermanently)
+		// The _redirects file is configuration and answers nothing.
+		found := err == nil && !fi.IsDir() && p != "/"+redirectsFile
+		if !rewritten {
+			if act, ok := tree.redirects.resolve(requestHost(r.Host), p, r.URL.Path, r.URL.RawQuery, found); ok {
+				if act.location != "" {
+					http.Redirect(w, r, act.location, act.status)
+					return
+				}
+				// A rewrite serves another file of the tree at this URL. It is
+				// looked up once: rules are not consulted a second time, and a
+				// destination with no file is a plain 404.
+				p, status, rewritten = act.file, act.status, true
+				continue
+			}
+		}
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		if !rewritten && strings.HasSuffix(r.URL.Path, "/index.html") {
+			// Relative, as ServeFile wrote it, so it survives any prefix the
+			// request arrived under.
+			loc := "./"
+			if q := r.URL.RawQuery; q != "" {
+				loc += "?" + q
+			}
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+		s.serveFile(fp, p, fi, status, w, r)
 		return
 	}
+}
+
+// serveFile sends the tree file at fp, whose tree path is p (for logs). A 200
+// gets a content tag and net/http's conditional and range handling. Any other
+// status — a _redirects 404 page — is the file's bytes under that status,
+// with no validator: ServeContent knows only how to succeed.
+func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, status int, w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(fp)
 	if err != nil {
 		// ServeFile's mapping, kept: a file that vanished since the Stat is
@@ -459,6 +533,26 @@ func (s *staticSite) serveTree(dir string, w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer f.Close()
+	if status != http.StatusOK {
+		ctype := mime.TypeByExtension(filepath.Ext(fp))
+		if ctype == "" {
+			var head [512]byte
+			n, _ := io.ReadFull(f, head[:])
+			ctype = http.DetectContentType(head[:n])
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				log.Printf("edge: static %s/%s: rewind %s: %v", s.app, s.channel, p, err)
+				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+		w.WriteHeader(status)
+		if r.Method != http.MethodHead {
+			io.Copy(w, f)
+		}
+		return
+	}
 	// Stat the OPEN file: its identity is what a remembered tag is checked
 	// against, and it is the file whose bytes are about to be sent.
 	if ofi, err := f.Stat(); err == nil && !ofi.IsDir() {
