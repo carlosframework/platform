@@ -1,6 +1,8 @@
 # Census: db region forward copy (Luna's approved copy, 2026-10-23)
 
-Status: PROPOSED, for the census owner's ruling on #280.
+Status: ACCEPTED by the census owner on #280, 2026-10-23, as
+`census-ruling-db-region-forward-copy`. The owner's rationale: two envelope
+re-pins from string and doc edits, with no new reads or writes.
 
 Branch `db-region-forward-copy`, cut from main at 6e8564ad. It applies Luna's
 copy verdicts for the forwarded db read (fourteen approved as drafted, seven

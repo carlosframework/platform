@@ -1399,7 +1399,8 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	// forwarded db read, 2026-10-23), loaded last, after
 	// plans-3a-creation-caps. Envelope re-pins only (. and internal/console:
 	// changed sentence constants); no read is added, removed or changed, so
-	// the seal does not move. PROPOSED-db-region-forward-copy
+	// the seal does not move. census-ruling-db-region-forward-copy, accepted
+	// on #280, 2026-10-23
 	// (docs/superpowers/notes/census-proposal-db-region-forward-copy.md).
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
