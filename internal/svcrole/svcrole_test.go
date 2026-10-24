@@ -2,6 +2,7 @@ package svcrole
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +33,109 @@ func TestAdminPermitsEveryNonEmptySet(t *testing.T) {
 			t.Errorf("Allow(%v).Permits(Admin) = false; want true", s.Roles())
 		}
 	}
+	// Admin is the union of every role EXCEPT Run, so an Allow set never
+	// carries Run on Admin's account either.
+	if Allow(Publish).Permits(Run) {
+		t.Error("Allow(Publish).Permits(Run) = true; want false")
+	}
+}
+
+func TestExactlySetsAdmitOnlyTheirRoles(t *testing.T) {
+	// An Exactly set admits only its listed roles, Admin included.
+	for _, s := range []Set{Exactly(Run), Exactly(Run, Publish), Exactly(Publish), Exactly(Admin)} {
+		for _, r := range All() {
+			listed := false
+			for _, l := range s.Roles() {
+				listed = listed || l == r
+			}
+			if s.Permits(r) != listed {
+				t.Errorf("Exactly set %v: Permits(%q) = %v; want %v", s.Roles(), r, s.Permits(r), listed)
+			}
+		}
+	}
+}
+
+func TestExactlyWithNoRolesIsEmptyAndClosed(t *testing.T) {
+	s := Exactly()
+	if !s.Empty() {
+		t.Error("Exactly().Empty() = false; want true")
+	}
+	for _, r := range append(All(), Role("")) {
+		if s.Permits(r) {
+			t.Errorf("Exactly().Permits(%q) = true; want false", r)
+		}
+	}
+}
+
+func TestAllowRefusesRun(t *testing.T) {
+	// Every Allow set carries Admin, so Allow(Run) would hand Admin a run
+	// door. Both the bare and the mixed form must panic, and name Exactly.
+	for _, roles := range [][]Role{{Run}, {Publish, Run}, {Run, Operate}} {
+		func() {
+			defer func() {
+				got := recover()
+				if got == nil {
+					t.Errorf("Allow(%v) did not panic", roles)
+					return
+				}
+				if msg, _ := got.(string); !strings.Contains(msg, "Exactly(Run)") {
+					t.Errorf("Allow(%v) panic = %v; want it to say to use Exactly(Run)", roles, got)
+				}
+			}()
+			Allow(roles...)
+		}()
+	}
+}
+
+func TestRunIsInTheCatalogue(t *testing.T) {
+	got, ok := Parse("run")
+	if !ok || got != Run {
+		t.Fatalf(`Parse("run") = %q, %v; want %q, true`, got, ok, Run)
+	}
+	found := false
+	for _, r := range All() {
+		found = found || r == Run
+	}
+	if !found {
+		t.Errorf("All() = %v; want it to contain run", All())
+	}
+}
+
+func TestExactlyDoesNotAddAdmin(t *testing.T) {
+	s := Exactly(Run)
+	if !s.Permits(Run) {
+		t.Error("Exactly(Run).Permits(Run) = false; want true")
+	}
+	for _, r := range All() {
+		if r != Run && s.Permits(r) {
+			t.Errorf("Exactly(Run).Permits(%q) = true; want false", r)
+		}
+	}
+	if s.Permits(Admin) {
+		t.Error("Exactly(Run).Permits(Admin) = true; want false")
+	}
+	if got := s.Roles(); !reflect.DeepEqual(got, []Role{Run}) {
+		t.Errorf("Exactly(Run).Roles() = %v; want [run]", got)
+	}
+}
+
+func TestExactlyPanicsOnAnUnknownRole(t *testing.T) {
+	for _, bad := range []Role{"", "rnu", "Run"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Exactly(%q) did not panic", bad)
+				}
+			}()
+			Exactly(bad)
+		}()
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("Exactly(Run, invalid) did not panic")
+		}
+	}()
+	Exactly(Run, Role("rnu"))
 }
 
 func TestAllowIsExactForNonAdmin(t *testing.T) {

@@ -147,11 +147,19 @@ type Meta struct {
 	Argv     []string   `json:"argv"`
 	TimeoutS int64      `json:"timeout_s"`
 	Files    []MetaFile `json:"files"`
+	// OnBehalfOf is the person a run service says it is running for. Only
+	// a run service may send it; it is recorded on the service's word and
+	// grants nothing (service runs spec §2).
+	OnBehalfOf string `json:"on_behalf_of,omitempty"`
 }
 
 type MetaFile struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
+	// SHA256 is the file's hex sha256 as the caller declares it. A keyed
+	// create must declare it, and the console checks the uploaded bytes
+	// against it whenever it is declared (service runs spec § 3).
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 // File is one uploaded file as request.json records it.
@@ -175,10 +183,45 @@ type Request struct {
 	Files       []File    `json:"files"`
 	By          string    `json:"by"`
 	RequestedAt time.Time `json:"requested_at"`
+	// A service's run (service runs spec §2): the credential's name, for
+	// display; its stable id, which is what decides whose run it is (a
+	// name is reused after a revoke, an id never); and the person it said
+	// it ran for, unverified. All three are empty for a person's run.
+	ByService    string `json:"by_service,omitempty"`
+	ByCredential string `json:"by_credential,omitempty"`
+	OnBehalfOf   string `json:"on_behalf_of,omitempty"`
+	// IdempotencyKey is a keyed create's key as the record's run_keys holds
+	// it, scoped to its caller and hashed (ScopedKey), never the caller's
+	// own words. It links the run to its key after the record has pruned
+	// the entry (service runs spec §§ 2, 3). Empty for an unkeyed create.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // Timeout is the run's timeout as a duration.
 func (r Request) Timeout() time.Duration { return time.Duration(r.TimeoutS) * time.Second }
+
+// ServiceLine is how every surface names the requester of a service's run,
+// "" for a person's. The person a service names is always shown as that
+// service's statement, never as the one who ran it.
+func (r Request) ServiceLine() string {
+	if by := r.ServiceBy(); by != "" {
+		return "run " + by
+	}
+	return ""
+}
+
+// ServiceBy is ServiceLine without its leading "run ", for a sentence that
+// already says "run" ("run <id> started by service ci (scheduled)"). "" for
+// a person's run.
+func (r Request) ServiceBy() string {
+	switch {
+	case r.ByService == "":
+		return ""
+	case r.OnBehalfOf == "":
+		return "by service " + r.ByService + " (scheduled)"
+	}
+	return "by service " + r.ByService + " for " + r.OnBehalfOf + " (as stated by the service)"
+}
 
 // Result is runs/<id>/result.json (run spec §5.5), written only after the
 // last chunk. Signal is the decimal signal number when a signal ended the
@@ -222,11 +265,20 @@ type Ack struct {
 	LastSeq int64 `json:"last_seq"`
 }
 
-// Created is the 202 to a create.
+// Created is the 202 to a create. State is the record's state for the run,
+// "" when the record no longer names it. Replayed says the run was admitted
+// earlier under the same Idempotency-Key, and this create started nothing.
 type Created struct {
-	ID    string `json:"id"`
-	Host  string `json:"host"`
-	State string `json:"state"`
+	ID       string `json:"id"`
+	Host     string `json:"host"`
+	State    string `json:"state"`
+	Replayed bool   `json:"replayed,omitempty"`
+}
+
+// KeyAnswer is GET …/runs?key=<key>: the run admitted under the caller's
+// key.
+type KeyAnswer struct {
+	RunID string `json:"run_id"`
 }
 
 // StateAnswer is the answer to cancel, expire and ack.

@@ -21,12 +21,14 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/carlosframework/platform/internal/runs"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -57,6 +59,15 @@ type Principal struct {
 	// other role, and never empty for a deploy principal: CLIPrincipal
 	// refuses a deploy row it cannot read a scope from.
 	Rungs []string
+	// CredentialID is the credential's stable identity: its cli_tokens
+	// row's random id, kept by rotation and fresh on every mint, so a
+	// revoked name minted again is a different credential. Set for every
+	// service principal; "" for a person.
+	CredentialID string
+	// Commands is a run credential's granted command prefixes, in the
+	// order minted. nil for every other role, and never empty for a run
+	// principal: CLIPrincipal refuses a run row it cannot read them from.
+	Commands [][]string
 }
 
 // ErrServiceNameTaken is returned by NewServicePrincipal when the account
@@ -80,11 +91,12 @@ func (s *Store) CLIPrincipal(rawToken string, now time.Time) (Principal, bool) {
 		return Principal{}, false
 	}
 	hash := hashToken(rawToken)
-	var storedHash, addr, kind, app, role, name, rungs string
+	var storedHash, addr, kind, app, role, name, rungs, credID, commands string
 	var accountID, expires, revoked int64
-	err := s.db.QueryRow(`SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at, rungs
+	err := s.db.QueryRow(`SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at, rungs,
+credential_id, commands
 FROM cli_tokens WHERE token_hash = ?`, hash).
-		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs)
+		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs, &credID, &commands)
 	if err != nil {
 		return Principal{}, false
 	}
@@ -126,7 +138,8 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 		// The migration guarantee: identical authority to what
 		// apiInstancePrincipal has always granted this row, expressed in the
 		// new vocabulary.
-		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: svcrole.Instance}
+		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: svcrole.Instance,
+			CredentialID: credID}
 	case cliKindService:
 		r, ok := svcrole.Parse(role)
 		if !ok {
@@ -145,7 +158,24 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 			// nothing; a row this console did not write does not resolve.
 			return Principal{}, false
 		}
-		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope}
+		var granted [][]string
+		if r == svcrole.Run {
+			// Fail closed, the deploy rule's twin: a run row whose
+			// commands are missing, unreadable, empty or hold a zero-word
+			// prefix is refused, never read as a credential that may run
+			// anything. So is one with no app, or with no credential id,
+			// which is what its runs are recorded against.
+			granted, ok = parseStoredCommands(commands)
+			if !ok || app == "" || credID == "" {
+				return Principal{}, false
+			}
+		} else if commands != "" {
+			// Commands on any other role would read as a limit and
+			// enforce nothing.
+			return Principal{}, false
+		}
+		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope,
+			CredentialID: credID, Commands: granted}
 	default:
 		return Principal{}, false
 	}
@@ -170,6 +200,53 @@ var ErrDeployNeedsRungs = errors.New("console: a deploy credential needs at leas
 // ErrRungsNeedDeploy is rungs named for any other role, where they would
 // read as a limit and enforce nothing.
 var ErrRungsNeedDeploy = errors.New("console: only a deploy credential takes rungs")
+
+// ErrAccountScopedRun is a run credential minted without an app: the
+// Service rule, for the same reason, with its own sentinel so each door can
+// say which role it is about.
+var ErrAccountScopedRun = errors.New("console: a run credential must be bound to one app")
+
+// ErrRunNeedsCommands is a run credential minted with no command prefixes.
+// There is no default list: the minter says what the credential may run.
+var ErrRunNeedsCommands = errors.New("console: a run credential needs at least one command")
+
+// ErrCommandsNeedRun is commands named for any other role, where they would
+// read as a limit and enforce nothing.
+var ErrCommandsNeedRun = errors.New("console: only a run credential takes commands")
+
+// canonicalCommands is the stored form of a command list: JSON, an array of
+// arrays of strings, in the order given. "" for none.
+func canonicalCommands(prefixes [][]string) (string, error) {
+	if len(prefixes) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(prefixes)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// parseStoredCommands reads the column back. Only a list that passes
+// runs.CheckCommandPrefixes, stored in the exact canonical form this
+// console writes, is accepted: anything else is a row this console did not
+// write, and a run credential with an unreadable list must not resolve.
+func parseStoredCommands(s string) ([][]string, bool) {
+	if s == "" {
+		return nil, false
+	}
+	var out [][]string
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil, false
+	}
+	if runs.CheckCommandPrefixes(out) != nil {
+		return nil, false
+	}
+	if canon, err := canonicalCommands(out); err != nil || canon != s {
+		return nil, false
+	}
+	return out, true
+}
 
 // NewServicePrincipal mints a credential a SERVER holds, scoped to one
 // account and — optionally — one app within it, and carrying exactly one
@@ -198,13 +275,17 @@ var ErrRungsNeedDeploy = errors.New("console: only a deploy credential takes run
 // began exactly when the credential did. RotateServicePrincipal advances it
 // on every later rotation without touching created_at.
 func (s *Store) claimRawNewServicePrincipal(accountID int64, name, app string, role svcrole.Role, mintedBy string, now time.Time) (string, error) {
-	return s.NewServicePrincipalScoped(accountID, name, app, role, nil, mintedBy, now)
+	return s.NewServicePrincipalScoped(accountID, name, app, role, nil, nil, mintedBy, now)
 }
 
 // NewServicePrincipalScoped is NewServicePrincipal with a rung scope, which
-// only a deploy credential takes. The rules live here rather than in a
-// handler for the reason the Service rule does: there are two mint doors.
-func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, mintedBy string, now time.Time) (string, error) {
+// only a deploy credential takes, and a command list, which only a run
+// credential takes. The rules live here rather than in a handler for the
+// reason the Service rule does: there are two mint doors.
+//
+// Every mint draws a fresh credential_id, including one that reuses a
+// revoked credential's name.
+func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, commands [][]string, mintedBy string, now time.Time) (string, error) {
 	if name == "" {
 		return "", errors.New("console: a service credential needs a name")
 	}
@@ -239,6 +320,29 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	} else if canon != "" {
 		return "", ErrRungsNeedDeploy
 	}
+	// The run rules, the deploy rules' twin. Commands and rungs are
+	// separate fields: a run credential takes no rungs (refused above).
+	if role == svcrole.Run {
+		if app == "" {
+			return "", ErrAccountScopedRun
+		}
+		if len(commands) == 0 {
+			return "", ErrRunNeedsCommands
+		}
+		if err := runs.CheckCommandPrefixes(commands); err != nil {
+			return "", err
+		}
+	} else if len(commands) != 0 {
+		return "", ErrCommandsNeedRun
+	}
+	cmds, err := canonicalCommands(commands)
+	if err != nil {
+		return "", err
+	}
+	credID, err := newCredentialID()
+	if err != nil {
+		return "", err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
@@ -257,9 +361,11 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 		return "", err
 	}
 	if _, err := tx.Exec(`INSERT INTO cli_tokens
-(token_hash, address, label, remote_addr, created_at, rotated_at, expires_at, kind, account_id, app, role, name, rungs)
-VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
-		hashToken(raw), mintedBy, now.Unix(), now.Unix(), cliKindService, accountID, app, string(role), name, canon); err != nil {
+(token_hash, address, label, remote_addr, created_at, rotated_at, expires_at, kind, account_id, app, role, name, rungs,
+credential_id, commands)
+VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		hashToken(raw), mintedBy, now.Unix(), now.Unix(), cliKindService, accountID, app, string(role), name, canon,
+		credID, cmds); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -279,7 +385,7 @@ VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
 // stays out of CLITokens.
 func (s *Store) ServicePrincipals(accountID int64) ([]CLIToken, error) {
 	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs
+role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands
 FROM cli_tokens WHERE account_id = ? AND kind IN (?, ?) AND revoked_at = 0
 ORDER BY created_at DESC, token_hash`, accountID, cliKindService, cliKindApp)
 	if err != nil {
@@ -291,7 +397,9 @@ ORDER BY created_at DESC, token_hash`, accountID, cliKindService, cliKindApp)
 // RotateServicePrincipal mints a fresh secret for a live, NAMED credential
 // and retires the old one in the same statement: same row, same name, same
 // role — only the secret moves, rotated_at advances to now, and last_used
-// resets, because a fresh secret has not been used yet. created_at is
+// resets, because a fresh secret has not been used yet. credential_id and
+// commands are not touched: a rotated credential is the same credential,
+// so it keeps its identity and what it may run. created_at is
 // deliberately left alone: overwriting it would make a credential granted a
 // year ago read as newly minted on the very page an owner uses to decide
 // what is stale. rotated_at is the answer to that question instead — "how
@@ -518,12 +626,12 @@ func (s *Store) NewServicePrincipalContext(claimContext context.Context, account
 	})
 	return
 }
-func (s *Store) NewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
-	return s.NewServicePrincipalScopedContext(context.Background(), accountID, name, app, role, rungs, mintedBy, now)
+func (s *Store) NewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, commands [][]string, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
+	return s.NewServicePrincipalScopedContext(context.Background(), accountID, name, app, role, rungs, commands, mintedBy, now)
 }
-func (s *Store) NewServicePrincipalScopedContext(claimContext context.Context, accountID int64, name, app string, role svcrole.Role, rungs []string, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
+func (s *Store) NewServicePrincipalScopedContext(claimContext context.Context, accountID int64, name, app string, role svcrole.Role, rungs []string, commands [][]string, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
 	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.NewServicePrincipalScoped", func(claimView *Store) error {
-		claimResult0, claimResult1 = claimView.claimRawNewServicePrincipalScoped(accountID, name, app, role, rungs, mintedBy, now)
+		claimResult0, claimResult1 = claimView.claimRawNewServicePrincipalScoped(accountID, name, app, role, rungs, commands, mintedBy, now)
 		return claimResult1
 	})
 	return

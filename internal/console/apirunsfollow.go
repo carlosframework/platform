@@ -20,6 +20,7 @@ const runReadFailedMsg = "could not read the run. try again"
 
 // runCall is one follow route's resolved request.
 type runCall struct {
+	p     Principal
 	actor string
 	acct  *Account
 	app   string
@@ -30,10 +31,13 @@ type runCall struct {
 func noRunMsg(host, id string) string { return fmt.Sprintf("%s has no run %s", host, id) }
 
 // runGate is the four follow routes' shared gate, in the create door's
-// order: a person, a member (the byte-identical 404), the host-claim
-// refusal, the runs budget, then a run id of the right shape.
+// order: a person or a run service, a member (the byte-identical 404), the
+// host-claim refusal, the runs budget, then a run id of the right shape. A
+// service then reaches only a run its own credential started: any other is
+// answered exactly as an unknown id is, so a run's existence does not leak.
 func (s *Server) runGate(w http.ResponseWriter, r *http.Request) (runCall, bool) {
-	if p, ok := principalFrom(r.Context()); !ok || p.Kind != PrincipalUser {
+	p, ok := principalFrom(r.Context())
+	if !ok || !runCaller(p) {
 		http.NotFound(w, r)
 		return runCall{}, false
 	}
@@ -42,21 +46,32 @@ func (s *Server) runGate(w http.ResponseWriter, r *http.Request) (runCall, bool)
 		return runCall{}, false
 	}
 	if s.cfg.HostClaim {
-		jsonError(w, http.StatusConflict, claimRunUnsupportedMsg)
+		jsonErrorCode(w, http.StatusConflict, runCodeHostClaim, claimRunUnsupportedMsg)
 		return runCall{}, false
 	}
 	if !s.cli.runs.allow(hashToken(bearer(r)), time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, runTooManyMsg)
+		jsonErrorCode(w, http.StatusTooManyRequests, runCodeRateLimited, runTooManyMsg)
 		return runCall{}, false
 	}
-	c := runCall{actor: actor, acct: acct, app: app, host: r.PathValue("host"), id: r.PathValue("id")}
+	c := runCall{p: p, actor: actor, acct: acct, app: app, host: r.PathValue("host"), id: r.PathValue("id")}
 	if s.cfg.Releases == nil {
-		jsonError(w, http.StatusServiceUnavailable, runReadFailedMsg)
+		jsonErrorCode(w, http.StatusServiceUnavailable, runCodeUnavailable, runReadFailedMsg)
 		return runCall{}, false
 	}
 	if !provision.ValidHostShape(c.host) || !runs.ValidID(c.id) {
-		jsonError(w, http.StatusNotFound, noRunMsg(c.host, c.id))
+		jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, noRunMsg(c.host, c.id))
 		return runCall{}, false
+	}
+	if p.Kind == PrincipalService {
+		req, err := runs.ReadRequest(r.Context(), s.cfg.Releases, acct.Sqid, app, c.id)
+		switch {
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
+			return runCall{}, false
+		case err != nil || !s.runVisibleTo(p, *req):
+			jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, noRunMsg(c.host, c.id))
+			return runCall{}, false
+		}
 	}
 	return c, true
 }
@@ -114,13 +129,13 @@ func (s *Server) handleAPIRunGet(w http.ResponseWriter, r *http.Request) {
 	if q := r.URL.Query().Get("after"); q != "" {
 		var err error
 		if after, err = strconv.ParseInt(q, 10, 64); err != nil || after < 0 {
-			jsonError(w, http.StatusBadRequest, runMalformedMsg)
+			jsonErrorCode(w, http.StatusBadRequest, runCodeMalformed, runMalformedMsg)
 			return
 		}
 	}
 	run, err := s.runOf(ctx, c)
 	if err != nil {
-		jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 		return
 	}
 	if run == nil {
@@ -129,21 +144,21 @@ func (s *Server) handleAPIRunGet(w http.ResponseWriter, r *http.Request) {
 		found, err := s.requestOnHost(ctx, c)
 		switch {
 		case err != nil:
-			jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+			jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 			return
 		case !found:
-			jsonError(w, http.StatusNotFound, noRunMsg(c.host, c.id))
+			jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, noRunMsg(c.host, c.id))
 			return
 		}
 	}
 	res, err := runs.ReadResult(ctx, s.cfg.Releases, c.acct.Sqid, c.app, c.id)
 	if err != nil {
-		jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 		return
 	}
 	keys, err := runs.ListChunks(ctx, s.cfg.Releases, c.acct.Sqid, c.app, c.id, after, runs.PageChunks+1)
 	if err != nil {
-		jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 		return
 	}
 	p := runs.Page{ID: c.id, Result: res, Chunks: []runs.Chunk{}}
@@ -163,7 +178,7 @@ func (s *Server) handleAPIRunGet(w http.ResponseWriter, r *http.Request) {
 		}
 		raw, _, err := s.cfg.Releases.Get(ctx, k)
 		if err != nil {
-			jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+			jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 			return
 		}
 		if size+len(raw) > runs.PageBytes && len(p.Chunks) > 0 {
@@ -198,7 +213,7 @@ func (s *Server) handleAPIRunCancel(w http.ResponseWriter, r *http.Request) {
 	case provision.RunCancelled:
 		if err := s.endUnpicked(ctx, c, provision.RunCancelled); err != nil {
 			log.Printf("console: api run %s/%s/%s %s: end after cancel: %v", c.acct.Sqid, c.app, c.host, c.id, err)
-			jsonError(w, http.StatusBadGateway, runRecordFailedMsg)
+			jsonErrorCode(w, http.StatusBadGateway, runCodeRecordFailed, runRecordFailedMsg)
 			return
 		}
 	case provision.RunCancel:
@@ -227,7 +242,7 @@ func (s *Server) handleAPIRunExpire(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.endUnpicked(ctx, c, provision.RunExpired); err != nil {
 		log.Printf("console: api run %s/%s/%s %s: end after expire: %v", c.acct.Sqid, c.app, c.host, c.id, err)
-		jsonError(w, http.StatusBadGateway, runRecordFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeRecordFailed, runRecordFailedMsg)
 		return
 	}
 	writeJSON(w, http.StatusOK, runs.StateAnswer{State: got.ActiveRun.State})
@@ -261,26 +276,26 @@ func (s *Server) endUnpicked(ctx context.Context, c runCall, state string) error
 func (s *Server) runTransitionRefused(w http.ResponseWriter, ctx context.Context, c runCall, err error) {
 	if !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("console: api run %s/%s/%s %s: %v", c.acct.Sqid, c.app, c.host, c.id, err)
-		jsonError(w, http.StatusBadGateway, runRecordFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeRecordFailed, runRecordFailedMsg)
 		return
 	}
 	run, rerr := s.runOf(ctx, c)
 	switch {
 	case rerr != nil:
-		jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 	case run == nil:
-		jsonError(w, http.StatusNotFound, noRunMsg(c.host, c.id))
+		jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, noRunMsg(c.host, c.id))
 	case run.Open():
-		jsonError(w, http.StatusConflict, fmt.Sprintf("run %s has already started", c.id))
+		jsonErrorCode(w, http.StatusConflict, runCodeRunStarted, fmt.Sprintf("run %s has already started", c.id))
 	default:
 		if run.State == provision.RunCancelled || run.State == provision.RunExpired {
 			if err := s.endUnpicked(ctx, c, run.State); err != nil {
 				log.Printf("console: api run %s/%s/%s %s: end after retry: %v", c.acct.Sqid, c.app, c.host, c.id, err)
-				jsonError(w, http.StatusBadGateway, runRecordFailedMsg)
+				jsonErrorCode(w, http.StatusBadGateway, runCodeRecordFailed, runRecordFailedMsg)
 				return
 			}
 		}
-		jsonError(w, http.StatusConflict, fmt.Sprintf("run %s has already ended", c.id))
+		jsonErrorCode(w, http.StatusConflict, runCodeRunEnded, fmt.Sprintf("run %s has already ended", c.id))
 	}
 }
 
@@ -295,7 +310,7 @@ func (s *Server) handleAPIRunAck(w http.ResponseWriter, r *http.Request) {
 	}
 	var ack runs.Ack
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&ack); err != nil {
-		jsonError(w, http.StatusBadRequest, runMalformedMsg)
+		jsonErrorCode(w, http.StatusBadRequest, runCodeMalformed, runMalformedMsg)
 		return
 	}
 	ctx, cancel := runWriteCtx(r.Context())
@@ -303,33 +318,33 @@ func (s *Server) handleAPIRunAck(w http.ResponseWriter, r *http.Request) {
 	found, err := s.requestOnHost(ctx, c)
 	switch {
 	case err != nil:
-		jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 		return
 	case !found:
-		jsonError(w, http.StatusNotFound, noRunMsg(c.host, c.id))
+		jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, noRunMsg(c.host, c.id))
 		return
 	}
 	res, err := runs.ReadResult(ctx, s.cfg.Releases, c.acct.Sqid, c.app, c.id)
 	switch {
 	case err != nil:
-		jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 		return
 	case res == nil:
-		jsonError(w, http.StatusConflict, fmt.Sprintf("run %s has not finished yet", c.id))
+		jsonErrorCode(w, http.StatusConflict, runCodeRunNotFinished, fmt.Sprintf("run %s has not finished yet", c.id))
 		return
 	case res.LastSeq != ack.LastSeq:
-		jsonError(w, http.StatusConflict, fmt.Sprintf("run %s ended at chunk %d, not %d", c.id, res.LastSeq, ack.LastSeq))
+		jsonErrorCode(w, http.StatusConflict, runCodeLastSeqMismatch, fmt.Sprintf("run %s ended at chunk %d, not %d", c.id, res.LastSeq, ack.LastSeq))
 		return
 	}
 	run, err := s.runOf(ctx, c)
 	switch {
 	case err != nil:
-		jsonError(w, http.StatusBadGateway, runReadFailedMsg)
+		jsonErrorCode(w, http.StatusBadGateway, runCodeReadFailed, runReadFailedMsg)
 		return
 	case run.Open():
 		// The box has written the result and not yet moved the run to done.
 		// Its objects are the box's until it has.
-		jsonError(w, http.StatusConflict, fmt.Sprintf("run %s has not finished yet", c.id))
+		jsonErrorCode(w, http.StatusConflict, runCodeRunNotFinished, fmt.Sprintf("run %s has not finished yet", c.id))
 		return
 	}
 	s.auditRunEnd(ctx, c.acct, c.app, c.host, c.id, runEndOutcome(res), res)
@@ -341,7 +356,7 @@ func (s *Server) handleAPIRunAck(w http.ResponseWriter, r *http.Request) {
 		still, rerr := s.runOf(ctx, c)
 		if rerr != nil || still != nil {
 			log.Printf("console: api run %s/%s/%s %s: clear after ack: %v; record read: %v", c.acct.Sqid, c.app, c.host, c.id, cerr, rerr)
-			jsonError(w, http.StatusBadGateway, runRecordFailedMsg)
+			jsonErrorCode(w, http.StatusBadGateway, runCodeRecordFailed, runRecordFailedMsg)
 			return
 		}
 	}
@@ -385,7 +400,7 @@ func (s *Server) auditRunEnd(ctx context.Context, acct *Account, app, host, id, 
 	// marker Put that succeeds for a run whose request.json is gone therefore
 	// raced a finished ack: the row was written already. Take the marker back
 	// and write nothing.
-	by := ""
+	by, requester := "", ""
 	switch req, err := runs.ReadRequest(ctx, s.cfg.Releases, acct.Sqid, app, id); {
 	case errors.Is(err, os.ErrNotExist):
 		if derr := s.cfg.Releases.Delete(ctx, runs.AuditedKey(acct.Sqid, app, id)); derr != nil {
@@ -393,13 +408,15 @@ func (s *Server) auditRunEnd(ctx context.Context, acct *Account, app, host, id, 
 		}
 		return
 	case err == nil:
-		by = req.By
+		by, requester = req.By, req.ServiceLine()
 	}
 	d := struct {
 		ID      string       `json:"id"`
 		Outcome string       `json:"outcome"`
 		Result  *runs.Result `json:"result,omitempty"`
-	}{id, outcome, res}
+		// Requester is a service's run's line, as on the run-start row.
+		Requester string `json:"requester,omitempty"`
+	}{id, outcome, res, requester}
 	raw, _ := json.Marshal(d)
 	s.auditActivity(acct, app, by, Activity{Action: "run-end", TargetType: "instance", Target: host, Detail: string(raw)})
 }

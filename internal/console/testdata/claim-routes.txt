@@ -59,6 +59,7 @@ route GET /api/cli/apps/{account}/{app}/instances
 route GET /api/cli/apps/{account}/{app}/instances/{host}
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline
+route GET /api/cli/apps/{account}/{app}/instances/{host}/runs
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}
 route GET /api/cli/apps/{account}/{app}/ledgers
 route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1263,5 +1266,199 @@ func TestStartRunFailures(t *testing.T) {
 		if code := startRun(context.Background(), s, f.term(), c.o, "shop"); code != c.code || !strings.Contains(f.err.String(), c.says) || strings.Contains(f.err.String(), "to follow it again") {
 			t.Errorf("%s: exit %d stderr %q", name, code, f.err.String())
 		}
+	}
+}
+
+// A keyed run sends the key as the Idempotency-Key header, and declares each
+// file's sha256 in the meta so the console can tell a retry of the same
+// request from a different one under the same key.
+func TestRunIdempotencyKeyFlag(t *testing.T) {
+	o, err := parseRunArgs([]string{"--instance", "h.example.com", "--idempotency-key", "import-42:a.b_c", "--", "import"}, io.Discard)
+	if err != nil || o.idempotencyKey != "import-42:a.b_c" {
+		t.Fatalf("opts %+v, %v", o, err)
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, "x.csv")
+	os.WriteFile(p, []byte("1,2"), 0o600)
+	sum := sha256.Sum256([]byte("1,2"))
+	want := hex.EncodeToString(sum[:])
+
+	m, err := runMetaFor(runOpts{argv: []string{"import"}, timeout: time.Minute, files: []string{p}, idempotencyKey: "k1"})
+	if err != nil || len(m.Files) != 1 || m.Files[0].SHA256 != want {
+		t.Fatalf("keyed meta %+v, %v, want sha256 %s", m, err, want)
+	}
+	m, err = runMetaFor(runOpts{argv: []string{"import"}, timeout: time.Minute, files: []string{p}})
+	if err != nil || m.Files[0].SHA256 != "" {
+		t.Fatalf("an unkeyed run declares no hash: %+v, %v", m, err)
+	}
+
+	var header, metaJSON string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header = r.Header.Get("Idempotency-Key")
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		for {
+			part, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			raw, _ := io.ReadAll(part)
+			if part.FormName() == "meta" {
+				metaJSON = string(raw)
+			}
+		}
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(runs.Created{ID: "run_a", Host: "h.example.com", State: "queued"})
+	}))
+	defer ts.Close()
+	c := runAPI{s: newTestSession(ts.URL), a: apiAcct{Seg: "acme"}, app: "shop", host: "h.example.com", key: "k1"}
+	meta, err := runMetaFor(runOpts{argv: []string{"import"}, timeout: time.Minute, files: []string{p}, idempotencyKey: "k1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.create(context.Background(), meta, []string{p}); err != nil {
+		t.Fatal(err)
+	}
+	if header != "k1" || !strings.Contains(metaJSON, `"sha256":"`+want+`"`) {
+		t.Fatalf("header %q, meta %s", header, metaJSON)
+	}
+	c.key = ""
+	header = "unset"
+	if _, err := c.create(context.Background(), meta, []string{p}); err != nil || header != "" {
+		t.Fatalf("an unkeyed create sent the header %q, %v", header, err)
+	}
+}
+
+// An invalid key is refused by the CLI, before any network call: runRun
+// parses its arguments before it resolves a console.
+func TestRunIdempotencyKeyIsCheckedBeforeAnyCall(t *testing.T) {
+	for name, key := range map[string]string{
+		"a space":   "two words",
+		"a slash":   "a/b",
+		"too long":  strings.Repeat("k", 129),
+		"non-ascii": "klé",
+	} {
+		_, err := parseRunArgs([]string{"--instance", "h.example.com", "--idempotency-key", key, "--", "x"}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "--idempotency-key") {
+			t.Errorf("%s: %v, want a refusal naming --idempotency-key", name, err)
+		}
+	}
+	// An empty value is the same as not passing the flag.
+	if o, err := parseRunArgs([]string{"--instance", "h.example.com", "--idempotency-key", "", "--", "x"}, io.Discard); err != nil || o.idempotencyKey != "" {
+		t.Errorf("empty key: %+v, %v", o, err)
+	}
+	// A key belongs to starting a run; --follow starts none.
+	if _, err := parseRunArgs([]string{"--instance", "h.example.com", "--follow", "run_x", "--idempotency-key", "k"}, io.Discard); err == nil {
+		t.Error("--follow with a key accepted")
+	}
+}
+
+// keyedConsole is a console that admits a keyed create once: the second
+// create under the same key answers 202 with the same run and replayed.
+type keyedConsole struct {
+	mu       sync.Mutex
+	creates  int // create requests made
+	started  int // runs started
+	admitted map[string]string
+	pages    []string // run ids paged
+}
+
+func (k *keyedConsole) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if r.Method == http.MethodPost && strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		k.creates++
+		key := r.Header.Get("Idempotency-Key")
+		if id, ok := k.admitted[key]; ok {
+			w.WriteHeader(http.StatusAccepted)
+			json.NewEncoder(w).Encode(runs.Created{ID: id, Host: "h.example.com", State: "done", Replayed: true})
+			return
+		}
+		k.started++
+		id := "run_" + strconv.Itoa(k.started)
+		k.admitted[key] = id
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(runs.Created{ID: id, Host: "h.example.com", State: "queued"})
+		return
+	}
+	if r.Method == http.MethodGet {
+		k.pages = append(k.pages, r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
+		json.NewEncoder(w).Encode(runs.Page{State: "done", Result: &runs.Result{Exit: 0}})
+		return
+	}
+	json.NewEncoder(w).Encode(runs.StateAnswer{State: "done"}) // ack
+}
+
+func TestRunCLIRetryFollowsTheReplayedRun(t *testing.T) {
+	k := &keyedConsole{admitted: map[string]string{}}
+	ts := httptest.NewServer(k)
+	defer ts.Close()
+	o := runOpts{instance: "h.example.com", argv: []string{"import"}, timeout: time.Minute, idempotencyKey: "import-42"}
+	c := runAPI{s: newTestSession(ts.URL), a: apiAcct{Seg: "acme"}, app: "shop", host: "h.example.com", key: o.idempotencyKey}
+
+	first := newTermFx()
+	if code := startRun(context.Background(), c, first.term(), o, "shop"); code != 0 {
+		t.Fatalf("first: exit %d, stderr %q", code, first.err.String())
+	}
+	if strings.Contains(first.err.String(), "already started") || !strings.Contains(first.err.String(), "run run_1 on h.example.com. to follow it again") {
+		t.Fatalf("a fresh run says %q", first.err.String())
+	}
+
+	second := newTermFx()
+	if code := startRun(context.Background(), c, second.term(), o, "shop"); code != 0 {
+		t.Fatalf("retry: exit %d, stderr %q", code, second.err.String())
+	}
+	if !strings.Contains(second.err.String(), "already started: run run_1 on h.example.com. to follow it again: carlos run --app shop --instance h.example.com --follow run_1") {
+		t.Fatalf("the retry says %q", second.err.String())
+	}
+	if k.creates != 2 || k.started != 1 {
+		t.Fatalf("%d creates, %d runs started: want 2 and 1", k.creates, k.started)
+	}
+	if want := []string{"run_1", "run_1"}; !slices.Equal(k.pages, want) {
+		t.Fatalf("followed %v, want %v: the retry follows the same run", k.pages, want)
+	}
+}
+
+// replayedRun is a console whose create always answers a replay of run_a
+// with the given state.
+type replayedRun struct {
+	*scriptedRun
+	state string
+}
+
+func (r replayedRun) create(context.Context, runs.Meta, []string) (runs.Created, error) {
+	return runs.Created{ID: "run_a", Host: "shop.example.com", State: r.state, Replayed: true}, nil
+}
+
+// A retry whose key started a run that was since acknowledged or swept has
+// nothing to follow: it says so, rather than the generic "has no run".
+func TestRunCLIRetryOfARunWhoseOutputIsGone(t *testing.T) {
+	o := runOpts{instance: "shop.example.com", argv: []string{"import"}, timeout: time.Minute, idempotencyKey: "k"}
+	f := newTermFx()
+	s := replayedRun{scriptedRun: &scriptedRun{pageErr: &runConsoleError{status: http.StatusNotFound, msg: "no such run"}}}
+	if code := startRun(context.Background(), s, f.term(), o, "shop"); code != 2 {
+		t.Fatalf("exit %d, stderr %q", code, f.err.String())
+	}
+	got := f.err.String()
+	if !strings.Contains(got, "run run_a was already started with this key, and its output is no longer kept") ||
+		strings.Contains(got, "has no run") || strings.Contains(got, "to follow it again") {
+		t.Fatalf("stderr %q", got)
+	}
+
+	// A replay the record still names is followed, with no probe.
+	f = newTermFx()
+	s = replayedRun{scriptedRun: &scriptedRun{pages: []runs.Page{{State: "done", Result: &runs.Result{Exit: 0}}}}, state: "done"}
+	if code := startRun(context.Background(), s, f.term(), o, "shop"); code != 0 || s.pagesRead() != 1 {
+		t.Fatalf("named replay: exit %d, %d pages, stderr %q", code, s.pagesRead(), f.err.String())
+	}
+	// A replay the record no longer names, whose output is still there, is
+	// followed too.
+	f = newTermFx()
+	s = replayedRun{scriptedRun: &scriptedRun{pages: []runs.Page{{State: "done", Result: &runs.Result{Exit: 0}}}}}
+	if code := startRun(context.Background(), s, f.term(), o, "shop"); code != 0 || !strings.Contains(f.err.String(), "already started: run run_a") {
+		t.Fatalf("unnamed replay: exit %d, stderr %q", code, f.err.String())
 	}
 }

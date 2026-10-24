@@ -221,13 +221,10 @@ var closedDoors = []string{
 	// same door's gate for an instance in another region and relays its
 	// rows: the same cut.
 	"POST /api/cli/apps/{account}/{app}/db/{host}/reads",
-	// `carlos run` (run spec §2 ruling 1): a person who is a member, the same
-	// rule as the db door. A service credential cannot run commands.
-	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs",
-	"GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}",
-	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/cancel",
-	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/expire",
-	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack",
+	// The six `carlos run` doors are not here: since the service runs spec
+	// (2026-10-24 §1, amending run spec §2 ruling 1) they take the run role
+	// and no other, Admin included, through svcrole.Exactly. runDoors below
+	// pins that.
 	// The build probe is what `carlos deploy`'s watch TRUSTS in place of the
 	// X-Carlos-Version header — the header being the thing that reports a
 	// release before any process has restarted. A credential that could
@@ -280,6 +277,51 @@ var closedDoors = []string{
 	// pointer-digests read is: a credential has no plan to confirm.
 	"GET /api/cli/apps/{account}/{app}/releases/{version}/authorize",
 	"POST /api/cli/apps/{account}/{app}/releases/{version}/authorize",
+}
+
+// runDoors are the six `carlos run` doors (service runs spec §1, and § 3's
+// key lookup). They are
+// the one family registered with svcrole.Exactly: the run role reaches them
+// and NO other role does, Admin included, so a credential that may provision
+// instances cannot run commands on them unless it was minted for that.
+var runDoors = []string{
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs",
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/runs",
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}",
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/cancel",
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/expire",
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack",
+}
+
+// TestRunDoorsTakeOnlyTheRunRole is the route-role table's row for the run
+// doors, and the only doors the run role reaches.
+func TestRunDoorsTakeOnlyTheRunRole(t *testing.T) {
+	s := newConsoleFixture(t).srv
+	isRunDoor := map[string]bool{}
+	for _, pattern := range runDoors {
+		isRunDoor[pattern] = true
+		set, ok := s.cliRoles[pattern]
+		if !ok {
+			t.Errorf("%s is not registered", pattern)
+			continue
+		}
+		if got := set.Roles(); len(got) != 1 || got[0] != svcrole.Run {
+			t.Errorf("%s takes roles %v, want exactly [run]", pattern, got)
+		}
+		for _, r := range svcrole.All() {
+			if r != svcrole.Run && set.Permits(r) {
+				t.Errorf("%s is reachable by role %q; only run may reach a run door", pattern, r)
+			}
+		}
+		if set.Permits(svcrole.Admin) {
+			t.Errorf("%s admits Admin", pattern)
+		}
+	}
+	for pattern, set := range s.cliRoles {
+		if set.Permits(svcrole.Run) && !isRunDoor[pattern] {
+			t.Errorf("%s is reachable by the run role, which reaches the run doors only", pattern)
+		}
+	}
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -1008,8 +1050,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 64 {
-		t.Errorf("walked %d closed doors, want all %d (and 64 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and the five run doors)",
+	if seen != len(closedDoors) || seen != 59 {
+		t.Errorf("walked %d closed doors, want all %d (and 59 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and two account plan doors)",
 			seen, len(closedDoors))
 	}
 }

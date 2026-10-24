@@ -88,6 +88,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/runs"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -108,7 +109,10 @@ type ServiceSecretView struct {
 	// Rungs is a deploy credential's rungs, "canary, edge"; empty for every
 	// other role.
 	Rungs string
-	Token string
+	// Commands is a run credential's commands, "import classic, import
+	// sync"; empty for every other role.
+	Commands string
+	Token    string
 	// Doors is what the credential may actually reach, read from the SAME
 	// role table the gate consults (doorsFor) — the create response's
 	// `doors`, in a browser. Empty on rotate, which grants nothing new.
@@ -319,6 +323,24 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 		back("err", "Only a deploy credential takes rungs. Nothing was minted.")
 		return
 	}
+	// The run refusals, same reasoning again. The field is the CLI's
+	// --commands text: prefixes separated by commas, words by spaces.
+	commands := runs.ParseCommandList(r.FormValue("commands"))
+	var cerr error
+	switch {
+	case role == svcrole.Run && app == "":
+		cerr = ErrAccountScopedRun
+	case role == svcrole.Run && len(commands) == 0:
+		cerr = ErrRunNeedsCommands
+	case role == svcrole.Run:
+		cerr = runs.CheckCommandPrefixes(commands)
+	case len(commands) != 0:
+		cerr = ErrCommandsNeedRun
+	}
+	if msg, ok := runMintRefusal(cerr); ok {
+		back("err", runMintSentence(msg))
+		return
+	}
 	if app != "" {
 		found, err := s.store.HasAppIn(acct.ID, app)
 		if err != nil {
@@ -334,7 +356,7 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	secret, err := s.store.NewServicePrincipalScopedContext(r.Context(), acct.ID, name, app, role, r.Form["rungs"], addr, time.Now())
+	secret, err := s.store.NewServicePrincipalScopedContext(r.Context(), acct.ID, name, app, role, r.Form["rungs"], commands, addr, time.Now())
 	if err != nil {
 		// The sentinel, not a string match: a name collision is the owner's
 		// to fix and a busy database is not.
@@ -372,6 +394,10 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 			back("err", "Only a deploy credential takes rungs. Nothing was minted.")
 			return
 		}
+		if msg, ok := runMintRefusal(err); ok {
+			back("err", runMintSentence(msg))
+			return
+		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)
 		back("err", "Could not mint the credential — try again.")
 		return
@@ -383,15 +409,25 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	// serviceAuditKey, so an app-scoped credential's grant lands in THAT
 	// app's activity feed — the one place its owner looks (C38).
 	detail := "minted service credential " + name + " with role " + string(role) + " over " + scope + " (console)"
-	if role == svcrole.Deploy {
+	switch role {
+	case svcrole.Deploy:
 		detail = fmt.Sprintf("minted service credential %s with role deploy over app %s, rungs %s (%s)", name, app, canon, "console")
+	case svcrole.Run:
+		detail = fmt.Sprintf("minted service credential %s with role run over app %s, commands %s (%s)", name, app, runs.FormatCommandList(commands), "console")
 	}
 	s.audit(acct, serviceAuditKey(name, app), addr, "service-create", detail)
 	s.renderServiceSecret(w, r, addr, raw, acct, &ServiceSecretView{
 		Name: name, Role: string(role), Scope: scope, App: app,
-		Rungs: strings.ReplaceAll(canon, ",", ", "),
-		Token: secret, Doors: s.doorsFor(role), ScopeKnown: true,
+		Rungs:    strings.ReplaceAll(canon, ",", ", "),
+		Commands: runs.FormatCommandList(commands),
+		Token:    secret, Doors: s.doorsFor(role), ScopeKnown: true,
 	})
+}
+
+// runMintSentence turns a runMintRefusal into the form's sentence: capital
+// first, and the same "Nothing was minted." every refusal here ends with.
+func runMintSentence(msg string) string {
+	return strings.ToUpper(msg[:1]) + msg[1:] + ". Nothing was minted."
 }
 
 // handleServiceRotatePage is the pane's rotate button: a fresh secret for a

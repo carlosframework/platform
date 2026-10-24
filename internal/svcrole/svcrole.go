@@ -55,14 +55,22 @@ const (
 	// TestInstanceRoleMatchesTodaysAppTokenReach pins Instance to exactly the
 	// doors it reaches today, and this role exists so that pin can hold.
 	Service Role = "service"
-	// Admin is the union of the five above plus ledgers, store and place.
-	// It is NOT "everything harmless": store grant mints a path-scoped IAM
-	// user, which is a real handover.
+	// Run is a credential that starts `carlos run` runs: one-off commands on
+	// the platform's own hosts. It is deliberately outside the union Admin
+	// stands for. Allow refuses it (it panics), because every Allow set
+	// carries Admin; a door admits it only by being registered through
+	// Exactly (spec 2026-10-24-service-runs-design.md § 1).
+	Run Role = "run"
+	// Admin is the union of every role except Run, plus ledgers, store and
+	// place. It is NOT "everything harmless": store grant mints a
+	// path-scoped IAM user, which is a real handover. Run is reachable only
+	// through Exactly, so an Admin principal cannot start a run by being
+	// Admin.
 	Admin Role = "admin"
 )
 
 // catalogue is the whole vocabulary, in the order All returns it.
-var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Admin}
+var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Run, Admin}
 
 // All returns the catalogue. The slice is copied so a caller cannot edit the
 // vocabulary by writing through it.
@@ -121,9 +129,36 @@ func Allow(roles ...Role) Set {
 			// compile error, which is why this costs nothing in practice.
 			panic("svcrole: Allow called with an unknown role " + strconv.Quote(string(r)))
 		}
+		if r == Run {
+			// Every Allow set carries Admin, so Allow(Run) would let an
+			// administrator through a run door: the one thing Run exists
+			// to prevent. Fail loud at registration, like a typo.
+			panic("svcrole: Allow called with the run role, which Admin must not reach; use Exactly(Run)")
+		}
 		s.roles[r] = true
 	}
 	s.roles[Admin] = true
+	return s
+}
+
+// Exactly builds the Set for a door that admits ONLY the roles listed. Unlike
+// Allow it does not add Admin: this is how a role outside Admin's union (Run)
+// is granted to a door, and how a door says "no administrator either".
+//
+// Like Allow, it panics on an unparseable role, for the same reason: a
+// dropped role would be a door silently narrowed. Called with no arguments it
+// returns the empty, closed Set.
+func Exactly(roles ...Role) Set {
+	if len(roles) == 0 {
+		return Set{}
+	}
+	s := Set{roles: make(map[Role]bool, len(roles))}
+	for _, r := range roles {
+		if _, ok := Parse(string(r)); !ok {
+			panic("svcrole: Exactly called with an unknown role " + strconv.Quote(string(r)))
+		}
+		s.roles[r] = true
+	}
 	return s
 }
 

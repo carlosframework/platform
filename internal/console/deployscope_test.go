@@ -59,7 +59,7 @@ func TestDeployScopeRefusalsAtTheDoors(t *testing.T) {
 		[]shipPart{metaPart(t, "v1", "binary"), {name: "linux-arm64", body: []byte("not an ELF at all")}}); status != http.StatusCreated {
 		t.Fatalf("person ship = %d %v", status, out)
 	}
-	tok, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "ci", "hello", svcrole.Deploy, []string{"canary", "edge"}, "paul@keymail.dev", time.Now())
+	tok, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "ci", "hello", svcrole.Deploy, []string{"canary", "edge"}, nil, "paul@keymail.dev", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

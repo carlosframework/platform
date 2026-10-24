@@ -52,7 +52,7 @@ func TestMintDeployRules(t *testing.T) {
 	st := newDeployStore(t)
 	now := time.Now()
 	mint := func(app string, role svcrole.Role, rungs []string) error {
-		_, err := st.NewServicePrincipalScoped(1, "ci", app, role, rungs, "paul@example.test", now)
+		_, err := st.NewServicePrincipalScoped(1, "ci", app, role, rungs, nil, "paul@example.test", now)
 		return err
 	}
 	if err := mint("", svcrole.Deploy, []string{"edge"}); !errors.Is(err, ErrAccountScopedDeploy) {
@@ -76,7 +76,7 @@ func TestMintDeployRules(t *testing.T) {
 func TestDeployPrincipalReadsBackItsRungs(t *testing.T) {
 	st := newDeployStore(t)
 	now := time.Now()
-	raw, err := st.NewServicePrincipalScoped(1, "ci", "hello", svcrole.Deploy, []string{"edge", "canary"}, "paul@example.test", now)
+	raw, err := st.NewServicePrincipalScoped(1, "ci", "hello", svcrole.Deploy, []string{"edge", "canary"}, nil, "paul@example.test", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestDeployRowWithBadRungsDoesNotResolve(t *testing.T) {
 	st := newDeployStore(t)
 	now := time.Now()
 	for i, rungs := range []string{"", "edge,canary", "stable", "edge,beta,"} {
-		raw, err := st.NewServicePrincipalScoped(1, "ci"+string(rune('a'+i)), "hello", svcrole.Deploy, []string{"edge"}, "paul@example.test", now)
+		raw, err := st.NewServicePrincipalScoped(1, "ci"+string(rune('a'+i)), "hello", svcrole.Deploy, []string{"edge"}, nil, "paul@example.test", now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -119,7 +119,7 @@ func TestDeployRowWithBadRungsDoesNotResolve(t *testing.T) {
 	}
 	// A deploy row whose app was emptied (rungs still valid) is refused too:
 	// a deploy credential is never account-wide.
-	raw, err := st.NewServicePrincipalScoped(1, "noapp", "hello", svcrole.Deploy, []string{"edge"}, "paul@example.test", now)
+	raw, err := st.NewServicePrincipalScoped(1, "noapp", "hello", svcrole.Deploy, []string{"edge"}, nil, "paul@example.test", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestDeployRowWithBadRungsDoesNotResolve(t *testing.T) {
 		t.Errorf("a deploy row with app '' resolved to %+v; want refused", p)
 	}
 	// A non-deploy row that somehow carries rungs is refused too.
-	raw, err = st.NewServicePrincipalScoped(1, "pub", "hello", svcrole.Publish, nil, "paul@example.test", now)
+	raw, err = st.NewServicePrincipalScoped(1, "pub", "hello", svcrole.Publish, nil, nil, "paul@example.test", now)
 	if err != nil {
 		t.Fatal(err)
 	}

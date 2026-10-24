@@ -25,12 +25,14 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/runs"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -126,10 +128,47 @@ type CLIToken struct {
 	// Rungs is a deploy credential's scope in its stored, canonical form
 	// ("canary,edge"); empty for every other kind and role.
 	Rungs string
+	// Commands is a run credential's granted command prefixes in their
+	// stored form, canonical JSON; empty for every other kind and role.
+	Commands string
 }
 
 // RungList is Rungs for a person to read: "canary, edge".
 func (t CLIToken) RungList() string { return strings.ReplaceAll(t.Rungs, ",", ", ") }
+
+// CommandPrefixes is Commands parsed: nil when there are none, or when the
+// stored form cannot be read (a listing shows nothing rather than guessing;
+// CLIPrincipal refuses such a row outright).
+func (t CLIToken) CommandPrefixes() [][]string {
+	p, ok := parseStoredCommands(t.Commands)
+	if !ok {
+		return nil
+	}
+	return p
+}
+
+// CommandsUnreadable reports a run credential whose stored command list
+// cannot be read. CLIPrincipal refuses such a row, so a listing must say
+// so rather than show it as having no commands.
+func (t CLIToken) CommandsUnreadable() bool {
+	if t.Kind != cliKindService || t.Role != string(svcrole.Run) {
+		return false
+	}
+	_, ok := parseStoredCommands(t.Commands)
+	return !ok
+}
+
+// UnreadableCommands is what a listing shows for CommandsUnreadable.
+const UnreadableCommands = runs.UnreadableCommands
+
+// CommandList is Commands for a person to read: "import classic, import
+// sync", or UnreadableCommands for a run row whose list cannot be read.
+func (t CLIToken) CommandList() string {
+	if t.CommandsUnreadable() {
+		return UnreadableCommands
+	}
+	return runs.FormatCommandList(t.CommandPrefixes())
+}
 
 // NeverExpires reports whether this credential has no expiry — true only
 // for app and service tokens, whose expires_at is 0 by design (spec §8). The
@@ -222,10 +261,27 @@ func (s *Store) migrateCLIAuth() error {
 		`ALTER TABLE cli_tokens ADD COLUMN revoked_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cli_tokens ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cli_tokens ADD COLUMN rungs TEXT NOT NULL DEFAULT ''`,
+		// credential_id is a service credential's stable identity: random,
+		// minted with the row, kept by rotation, never derived from the name
+		// (a revoked name can be minted again and must not inherit what the
+		// old credential started). commands is a run credential's granted
+		// command prefixes, canonical JSON. Both default to '', a person's
+		// token's value; backfillCredentialIDs gives older service rows an id.
+		`ALTER TABLE cli_tokens ADD COLUMN credential_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cli_tokens ADD COLUMN commands TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
+	}
+	// credential_id is unique wherever it is set. It is 128 random bits, so
+	// this never fires on a real mint; it makes "one id, one credential"
+	// structural, which is what a run's ownership check (Task 3) leans on.
+	// A person's token keeps '' and any number of those coexist. Like the
+	// index below, it must follow the ALTER loop that adds the column.
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS cli_tokens_credential_id
+ON cli_tokens (credential_id) WHERE credential_id != '';`); err != nil {
+		return err
 	}
 	// This index needs `name`, which the ALTER loop above just added (or
 	// already had, on a reopened database). It cannot live in the
@@ -250,7 +306,56 @@ ON cli_tokens (account_id, name)
 WHERE kind = 'service' AND revoked_at = 0;`); err != nil {
 		return err
 	}
+	return s.backfillCredentialIDs()
+}
+
+// backfillCredentialIDs gives every service row (kind 'service', and the
+// legacy kind 'app', which reads back as a service principal) that has no
+// credential_id a fresh random one. It runs at every Open and writes only
+// rows whose id is still empty, so a second run changes nothing: an id,
+// once given, is never replaced. A person's row keeps ”.
+//
+// The ids come from crypto/rand here rather than SQLite's randomblob, so
+// the backfill's ids are drawn exactly as a mint's are.
+func (s *Store) backfillCredentialIDs() error {
+	rows, err := s.db.Query(`SELECT token_hash FROM cli_tokens WHERE kind IN (?, ?) AND credential_id = ''`,
+		cliKindService, cliKindApp)
+	if err != nil {
+		return err
+	}
+	var hashes []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return err
+		}
+		hashes = append(hashes, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, h := range hashes {
+		id, err := newCredentialID()
+		if err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`UPDATE cli_tokens SET credential_id = ? WHERE token_hash = ? AND credential_id = ''`, id, h); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// newCredentialID mints a credential's stable id: 128 random bits, hex. It
+// is an identity, not a secret, and it is never derived from the name.
+func newCredentialID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // The three token kinds cli_tokens holds. The user kind is the empty string
@@ -508,10 +613,14 @@ func (s *Store) claimRawNewAppToken(accountID int64, app, mintedBy, label string
 	if err != nil {
 		return "", err
 	}
+	credID, err := newCredentialID()
+	if err != nil {
+		return "", err
+	}
 	if _, err := s.db.Exec(`INSERT INTO cli_tokens
-(token_hash, address, label, remote_addr, created_at, expires_at, kind, account_id, app)
-VALUES (?, ?, ?, '', ?, 0, ?, ?, ?)`,
-		hashToken(raw), mintedBy, label, now.Unix(), cliKindApp, accountID, app); err != nil {
+(token_hash, address, label, remote_addr, created_at, expires_at, kind, account_id, app, credential_id)
+VALUES (?, ?, ?, '', ?, 0, ?, ?, ?, ?)`,
+		hashToken(raw), mintedBy, label, now.Unix(), cliKindApp, accountID, app, credID); err != nil {
 		return "", err
 	}
 	return raw, nil
@@ -558,7 +667,7 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 
 // scanCLITokenRows drains a `cli_tokens` listing query into CLIToken values.
 // CLITokens (by address) and ServicePrincipals (by account) select the same
-// fifteen columns in the same order and need the same legacy-row
+// sixteen columns in the same order and need the same legacy-row
 // normalization — a kind='app' row's `role` column is empty in the database but
 // IS the instance role (spec §5). This is the one place that normalization
 // happens, so neither caller, nor any reader downstream of them, has to
@@ -570,7 +679,7 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 		var t CLIToken
 		var created, expires, used, revoked, rotated int64
 		if err := rows.Scan(&t.ID, &t.Address, &t.Label, &t.RemoteAddr, &t.Kind, &t.AccountID, &t.App,
-			&t.Role, &t.Name, &created, &expires, &used, &revoked, &rotated, &t.Rungs); err != nil {
+			&t.Role, &t.Name, &created, &expires, &used, &revoked, &rotated, &t.Rungs, &t.Commands); err != nil {
 			return nil, err
 		}
 		t.CreatedAt = time.Unix(created, 0).UTC()
@@ -601,7 +710,7 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 // keep that promise.
 func (s *Store) CLITokens(address string) ([]CLIToken, error) {
 	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs
+role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands
 FROM cli_tokens WHERE address = ? AND revoked_at = 0 ORDER BY created_at DESC, token_hash`, address)
 	if err != nil {
 		return nil, err

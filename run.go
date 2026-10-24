@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,7 +31,11 @@ const runUsageRun = "usage: carlos run --app <app> --instance <host> [--file <pa
 
 const runUsageFollow = "carlos run --app <app> --instance <host> --follow <id>"
 
-func runUsageText() string { return runUsageRun + "\n       " + runUsageFollow + "\n" }
+const runUsageKey = "add --idempotency-key <key> to start a run you can safely run again: the same key and request follow the run already started"
+
+func runUsageText() string {
+	return runUsageRun + "\n       " + runUsageFollow + "\n       " + runUsageKey + "\n"
+}
 
 const runDirectModeMsg = "carlos run works through a console, and this shell is in direct bucket mode. unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR, then run carlos auth login --console <url>"
 
@@ -40,6 +46,7 @@ var errRunUsage = errors.New("carlos run: usage")
 // runOpts is `carlos run` parsed.
 type runOpts struct {
 	app, instance, follow, console string
+	idempotencyKey                 string
 	acctRaw, acctIDRaw             *string
 	files                          []string
 	timeout                        time.Duration
@@ -63,6 +70,7 @@ func parseRunArgs(args []string, stderr io.Writer) (runOpts, error) {
 	fs.Var(&files, "file", "a file to upload with the run (repeatable; 64 MB in total)")
 	timeout := fs.Duration("timeout", runs.DefaultTimeout, "how long the command may run (1s to 6h)")
 	follow := fs.String("follow", "", "attach to a run already started, by its id")
+	key := fs.String("idempotency-key", "", "a key of your choosing: run again with the same key and the same request, and you follow the run already started instead of starting a second")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	console := consoleOption(fs, "console to run through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, runUsageText())
@@ -73,7 +81,8 @@ func parseRunArgs(args []string, stderr io.Writer) (runOpts, error) {
 		return runOpts{}, errRunUsage
 	}
 	o := runOpts{app: strings.TrimSpace(*app), instance: strings.TrimSpace(*instance), follow: strings.TrimSpace(*follow),
-		console: *console, acctRaw: acctRaw, acctIDRaw: acctIDRaw, files: files, timeout: *timeout, argv: argv}
+		console: *console, acctRaw: acctRaw, acctIDRaw: acctIDRaw, files: files, timeout: *timeout, argv: argv,
+		idempotencyKey: *key}
 	switch {
 	case o.instance == "":
 		return o, errors.New("--app and --instance name the instance to run against")
@@ -81,9 +90,16 @@ func parseRunArgs(args []string, stderr io.Writer) (runOpts, error) {
 		return o, errors.New("--follow takes a run id and no command after --")
 	case runs.CheckTimeout(o.timeout) != nil:
 		return o, errors.New("--timeout must be between 1s and 6h")
+	case o.idempotencyKey != "" && !runs.ValidKey(o.idempotencyKey):
+		return o, errors.New(runKeyShapeMsg)
+	case o.idempotencyKey != "" && o.follow != "":
+		return o, errors.New("--idempotency-key is for starting a run. --follow starts none")
 	}
 	return o, nil
 }
+
+// runKeyShapeMsg is what the CLI says of a key that the console would refuse.
+const runKeyShapeMsg = "--idempotency-key is 1 to 128 characters: letters, digits, dots, underscores, colons and hyphens"
 
 // errRunNotRegular is a --file that is a directory or a device: only a
 // regular file has a size to promise the console.
@@ -111,7 +127,9 @@ func runReadError(path string, err error) error {
 }
 
 // runMetaFor is the create request's meta: argv, the timeout, and each
-// file's base name and size. The console checks all of it again.
+// file's base name and size. A run with an idempotency key also declares
+// each file's sha256: the console needs it to tell a retry of the same
+// request from a different one. The console checks all of it again.
 func runMetaFor(o runOpts) (runs.Meta, error) {
 	m := runs.Meta{Argv: o.argv, TimeoutS: int64(o.timeout / time.Second)}
 	for _, p := range o.files {
@@ -122,9 +140,29 @@ func runMetaFor(o runOpts) (runs.Meta, error) {
 		if !st.Mode().IsRegular() {
 			return m, runReadError(p, errRunNotRegular)
 		}
-		m.Files = append(m.Files, runs.MetaFile{Name: filepath.Base(p), Size: st.Size()})
+		f := runs.MetaFile{Name: filepath.Base(p), Size: st.Size()}
+		if o.idempotencyKey != "" {
+			if f.SHA256, err = runFileSum(p); err != nil {
+				return m, runReadError(p, err)
+			}
+		}
+		m.Files = append(m.Files, f)
 	}
 	return m, nil
+}
+
+// runFileSum is the hex sha256 of the file at path.
+func runFileSum(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // runClient is the console's five run routes (run spec §5.1, §5.6, §5.7).
@@ -171,6 +209,7 @@ type runAPI struct {
 	a    apiAcct
 	app  string
 	host string
+	key  string // the Idempotency-Key a create carries; "" sends none
 }
 
 func (c runAPI) path(tail string) string {
@@ -188,7 +227,11 @@ func (c runAPI) create(ctx context.Context, meta runs.Meta, paths []string) (run
 	}
 	var mu sync.Mutex
 	var writeErr error
-	status, body, err := c.s.c.doMultipart(ctx, c.path(""), func(mw *multipart.Writer) (err error) {
+	var hdr http.Header
+	if c.key != "" {
+		hdr = http.Header{"Idempotency-Key": {c.key}}
+	}
+	status, body, err := c.s.c.doMultipartHeaders(ctx, http.MethodPost, c.path(""), hdr, func(mw *multipart.Writer) (err error) {
 		defer func() {
 			mu.Lock()
 			writeErr = err
@@ -749,8 +792,35 @@ func startRun(ctx context.Context, c runClient, t runTerm, o runOpts, app string
 		t.say(fmt.Sprintf("carlos run: %s", err))
 		return 1
 	}
-	t.say(fmt.Sprintf("run %s on %s. to follow it again: carlos run --app %s --instance %s --follow %s", created.ID, o.instance, app, o.instance, created.ID))
+	if created.Replayed {
+		// An earlier attempt with this key started the run: this one starts
+		// nothing, and follows it.
+		if created.State == "" && runGone(ctx, c, created.ID) {
+			// The record no longer names the run and its objects are gone: it
+			// was acknowledged or swept. The key proves it started.
+			t.say(runReplayGone(created.ID))
+			return 2
+		}
+		t.say(fmt.Sprintf("already started: run %s on %s. to follow it again: carlos run --app %s --instance %s --follow %s", created.ID, o.instance, app, o.instance, created.ID))
+	} else {
+		t.say(fmt.Sprintf("run %s on %s. to follow it again: carlos run --app %s --instance %s --follow %s", created.ID, o.instance, app, o.instance, created.ID))
+	}
 	return followRun(ctx, c, t, o.instance, created.ID, t.now().Add(runs.PickupWindow))
+}
+
+// runReplayGone is what a retry says when its key started a run that is no
+// longer there to follow.
+func runReplayGone(id string) string {
+	return fmt.Sprintf("run %s was already started with this key, and its output is no longer kept", id)
+}
+
+// runGone reports whether the console says it has no run id (a 404 on the
+// first page). Any other answer, an error included, is not "gone": the
+// follow that comes next meets it again and deals with it.
+func runGone(ctx context.Context, c runClient, id string) bool {
+	_, err := c.page(ctx, id, 0)
+	var ce *runConsoleError
+	return errors.As(err, &ce) && ce.status == http.StatusNotFound
 }
 
 // runRun is `carlos run` (run spec §3).
@@ -779,7 +849,7 @@ func runRun(args []string) {
 	interrupts := make(chan os.Signal, 2)
 	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
 	t := runTerm{stdout: os.Stdout, stderr: os.Stderr, interrupts: interrupts, after: time.After, now: time.Now}
-	c := runAPI{s: sess, a: acct, app: app, host: o.instance}
+	c := runAPI{s: sess, a: acct, app: app, host: o.instance, key: o.idempotencyKey}
 	ctx := context.Background()
 	if o.follow != "" {
 		os.Exit(followRun(ctx, c, t, o.instance, o.follow, time.Time{}))

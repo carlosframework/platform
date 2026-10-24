@@ -4850,6 +4850,12 @@ type apiServiceView struct {
 	// Rungs is a deploy credential's rungs, canonical order; empty for every
 	// other role (the console never sends null).
 	Rungs []string `json:"rungs"`
+	// Commands is a run credential's granted command prefixes, each a list
+	// of words; empty for every other role.
+	Commands [][]string `json:"commands"`
+	// CommandsUnreadable is a run row whose stored list the console cannot
+	// read; it is refused at sign-in.
+	CommandsUnreadable bool `json:"commands_unreadable"`
 }
 
 // createService mints one account-owned service credential, optionally
@@ -4861,24 +4867,26 @@ type apiServiceView struct {
 // (handleAPIServiceCreate's doorsFor) — read at print time, not
 // hand-maintained here, so this client cannot drift from what the
 // credential will actually be admitted to.
-func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string, rungs []string) (token string, doors []string, gotRungs []string, err error) {
+func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string, rungs []string, commands [][]string) (token string, doors []string, gotRungs []string, gotCommands [][]string, err error) {
 	in := struct {
-		Name  string   `json:"name"`
-		Role  string   `json:"role"`
-		App   string   `json:"app"`
-		Rungs []string `json:"rungs,omitempty"`
-	}{name, role, app, rungs}
+		Name     string     `json:"name"`
+		Role     string     `json:"role"`
+		App      string     `json:"app"`
+		Rungs    []string   `json:"rungs,omitempty"`
+		Commands [][]string `json:"commands,omitempty"`
+	}{name, role, app, rungs, commands}
 	status, body, err := s.postJSON(ctx, servicePath(a, ""), in)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	if status != http.StatusCreated {
-		return "", nil, nil, apiErrorFromBody(status, body)
+		return "", nil, nil, nil, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Token string   `json:"token"`
-		Doors []string `json:"doors"`
-		Rungs []string `json:"rungs"`
+		Token    string     `json:"token"`
+		Doors    []string   `json:"doors"`
+		Rungs    []string   `json:"rungs"`
+		Commands [][]string `json:"commands"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		// The 201 already happened: the credential exists server-side and
@@ -4886,11 +4894,11 @@ func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, a
 		// — was in this unreadable body. Silence here would leave the
 		// operator not knowing the mint even landed. Point at the one way
 		// to recover a working secret for it.
-		return "", nil, nil, fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
+		return "", nil, nil, nil, fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
 			"the credential exists and its only plaintext copy is lost; check `carlos services ls` "+
 			"and rotate it", name, err)
 	}
-	return res.Token, res.Doors, res.Rungs, nil
+	return res.Token, res.Doors, res.Rungs, res.Commands, nil
 }
 
 // listServices asks the console for every LIVE credential the caller's

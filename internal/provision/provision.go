@@ -75,6 +75,15 @@ type Record struct {
 	// (run.go) write it. Additive and omitempty.
 	ActiveRun *RunState `json:"run,omitempty"`
 
+	// RunKeys is the instance's recent keyed run admissions (service runs
+	// spec § 3): each Idempotency-Key, scoped to its caller and hashed,
+	// with the run it admitted. RunAdmit writes it in the same
+	// compare-and-swap as the admission, so admission and dedupe are one
+	// write; every other writer carries it through unchanged. Additive and
+	// omitempty. A writer built before it drops it, which is why keyed
+	// creates wait for CARLOS_RUN_KEYS=on.
+	RunKeys []RunKey `json:"run_keys,omitempty"`
+
 	// Seed is where this instance's database started (seeded-instances spec
 	// §3.2): a sibling's replica (--from) or an uploaded snapshot (import).
 	// Additive and omitempty. Like Maintenance, it is preserved by ordinary
