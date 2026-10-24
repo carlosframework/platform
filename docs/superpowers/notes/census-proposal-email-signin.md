@@ -1,7 +1,9 @@
 # Census: console email sign-in
 
-Status: PROPOSED. Every row carries `rev3=PROPOSED-email-signin`. The ruling
-is asked of the census owner on #280.
+Status: APPROVED by Paul (census owner), 2026-10-24, recorded on #280 with
+main at 65ca4aca. The rows keep `rev3=PROPOSED-email-signin`: under the #369
+process nothing is flipped, and later overlays re-froze units at these
+dispositions, so a flip would move their fingerprints.
 
 Branch `email-signin`, cut from main at 4d6f0e6c. Design:
 `docs/superpowers/specs/2026-10-21-console-email-signin-design.md`.
