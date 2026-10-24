@@ -855,6 +855,13 @@ type Config struct {
 	// wherever the two differ by anything but that label; the relay's DNS
 	// names are operator-managed and this console cannot discover them.
 	PlatformDomain string
+	// SidecarAccounts is the operator allowlist of account sqids that may
+	// still enable and create native sidecars (CARLOS_SIDECAR_ACCOUNTS,
+	// normalized by cmd/console: trimmed, lower-cased, each a valid sqid).
+	// Empty is no gate at all, every deployment's shape before the list
+	// existed. Set, every other account meets sidecarsPaused on the two
+	// doors that bring a sidecar into being (sidecarsgate.go).
+	SidecarAccounts []string
 }
 
 // Server is the console's http.Handler.

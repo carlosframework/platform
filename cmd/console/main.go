@@ -51,6 +51,14 @@
 // CARLOS_TEMPORARY_APPS=1 turns on temporary apps (carlos deploy
 // --temporary); off by default, see the temporary static sites rollout.
 //
+// CARLOS_SIDECAR_ACCOUNTS (comma-separated account sqids) pauses native
+// sidecars for every account it does not name: enabling sidecars and
+// creating one answer 403 sidecars-paused, while list, get, wake and delete
+// keep working and existing sidecars keep running. Native sidecars run on
+// the flat tier, outside the nested tenants' isolation, until discussion
+// #370 lands. Unset or empty is no gate. An entry that is not a sqid, or a
+// value that names no sqid at all, stops the console at startup.
+//
 // Tenant email (task 17) reads CARLOS_MAIL_OPERATORS (comma-separated
 // addresses; narrows the fleet-operator bit further for the pause/cap
 // door only — see mailOperators' doc comment), CARLOS_MAIL_REGION,
@@ -107,6 +115,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/lease"
@@ -291,6 +300,12 @@ func serve() {
 	} else {
 		log.Print("console: CARLOS_RELEASE_KEY unset — promotions disabled, running read-only")
 	}
+	// Before anything is opened: a typo in the allowlist must stop the
+	// console rather than quietly pause, or unpause, the wrong accounts.
+	sidecarAccts, err := sidecarAccounts(os.Getenv)
+	if err != nil {
+		log.Fatalf("console: %v", err)
+	}
 	hostClaim := hostClaimEnabled(os.Getenv)
 	st := openServeDB(hostClaim)
 	storeProvisioner, storeDeployment := storeBackend()
@@ -457,6 +472,9 @@ func serve() {
 		// owners (discussion #176). Unset is the owner-only console.
 		SystemOperators: systemOperators(),
 		PlatformDomain:  platformDomain(),
+		// The sidecar pause (internal/console/sidecarsgate.go). Unset is no
+		// gate; set, only these accounts may enable or create a sidecar.
+		SidecarAccounts: sidecarAccts,
 	}
 	// The Phase 1 moves switch (CARLOS_MOVES_PHASE1, off by default, index
 	// D13): applied after the literal so a test can prove it reaches the
@@ -873,6 +891,42 @@ func systemOperators() []string {
 		}
 	}
 	return out
+}
+
+// sidecarAccounts parses CARLOS_SIDECAR_ACCOUNTS (comma-separated account
+// sqids): the accounts that may still enable and create native sidecars
+// while every other account is paused (internal/console/sidecarsgate.go,
+// discussion #370). Each entry is trimmed and lower-cased, and must be a
+// sqid (domains.ValidSqid), never an account name: "ops" is not one, and a
+// name that matched nothing would pause the very account it meant to keep.
+// An invalid entry is an error for serve to stop on.
+//
+// Unset or the empty string is nil, and nil is no gate: every account may
+// enable and create sidecars, exactly as before the list existed. This is
+// the opposite direction to the operator lists above on purpose, so a
+// deployment that never sets it is unaffected. Any other value that names
+// no sqid at all ("," or " , ") is an error too: it reads as a list, and
+// parsing it to nil would quietly turn the gate off.
+func sidecarAccounts(getenv func(string) string) ([]string, error) {
+	raw := getenv("CARLOS_SIDECAR_ACCOUNTS")
+	if raw == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, a := range strings.Split(raw, ",") {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a == "" {
+			continue
+		}
+		if !domains.ValidSqid(a) {
+			return nil, fmt.Errorf("CARLOS_SIDECAR_ACCOUNTS: %q is not an account sqid (the account's id, e.g. bab, never its name)", a)
+		}
+		out = append(out, a)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("CARLOS_SIDECAR_ACCOUNTS: %q names no account sqid; unset it for no gate, or list at least one sqid", raw)
+	}
+	return out, nil
 }
 
 // platformDomain reads CARLOS_PLATFORM_DOMAIN — the domain the relay's own

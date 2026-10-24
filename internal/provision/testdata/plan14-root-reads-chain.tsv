@@ -3,3 +3,4 @@
 # make census-propose appends here; nothing else edits this file.
 plan14-root-reads-sec-host-imdsv2-module.tsv	945934f5978ace14dc5a9bae0ed69dfabf29b994504fc843c03d4a633ecd6c6a
 plan14-root-reads-sec-deps-dos-bumps.tsv	945934f5978ace14dc5a9bae0ed69dfabf29b994504fc843c03d4a633ecd6c6a
+plan14-root-reads-sec-sidecar-create-gate.tsv	0ca3baafa26f59c0b7d8c6d6a39237d074afb71f885b7fbd50debebab5bf89f2

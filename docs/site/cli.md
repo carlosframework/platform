@@ -1016,6 +1016,12 @@ it back from, so `carlos sidecars ls` shows the build its box last started
 for each sidecar, beside the version its channel points at. One that has not
 started on any box reads as unknown rather than as current.
 
+A console operator can pause sidecars for every account not named in
+`CARLOS_SIDECAR_ACCOUNTS`, a comma-separated list of account sqids. A paused
+account gets a 403 with the code `sidecars-paused` from `enable` and
+`create`. Its existing sidecars keep running, and `ls`, `wake` and `rm` still
+work. Unset, nothing is paused.
+
 ### carlos steering
 
 Decides whether one instance's DNS answer varies by where the request comes

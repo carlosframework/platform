@@ -644,6 +644,13 @@ publish an inflated instance count.
   `carlos system geoip publish` instead (docs/site/cli.md, "Platform GeoIP").
   Uploads are staged in `geoip-staging/` next to `CONSOLE_DB`, which the
   console clears at startup.
+- `CARLOS_SIDECAR_ACCOUNTS`: comma-separated account sqids (not names) that
+  may still enable and create native sidecars. Set, every other account gets
+  403 `sidecars-paused` from `carlos sidecars enable` and `carlos sidecars
+  create`. List, get, wake and delete still work, and existing sidecars keep
+  running. Native sidecars run on the flat tier, outside the nested tenants'
+  isolation, until nested sidecars land (discussion #370). **Unset or empty =
+  no gate.** An entry that is not a sqid stops the console at boot.
 
 **Canonical-host caveat**, stated honestly: an app that pins its own host
 (e.g. keymail's `--host keymail.dev`) will redirect or 404 on its platform

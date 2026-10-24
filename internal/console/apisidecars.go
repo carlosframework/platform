@@ -198,7 +198,8 @@ func (s *Server) handleAPISidecarGet(w http.ResponseWriter, r *http.Request) {
 
 // handleAPISidecarCreate is the point of the feature: one create-only write
 // to the bucket, in the family's refusal order — gate, budget, readiness
-// (instanceGate), manifest, name, region, channel, shape, write.
+// (instanceGate), manifest, name, region, channel, shape, pause
+// (sidecarsgate.go), write.
 //
 // Every field policy governs is stamped from the MANIFEST, never from the
 // request. The body has no pool field to lie in, no host field (the host is
@@ -309,6 +310,12 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	// in the bucket. The message is ValidateSidecarShape's own.
 	if err := provision.ValidateSidecarShape(rec); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// The sidecar pause (sidecarsgate.go): after every check above, so a
+	// stranger still meets the 404 and a bad request its 400, and before
+	// the cap's listing, the leftover rail and either write arm.
+	if s.refuseSidecarsPaused(w, acct, app, "create") {
 		return
 	}
 	// Plans 3a: the plan caps workers per app, under the account lock.
@@ -585,6 +592,11 @@ func (s *Server) handleAPISidecarEnable(w http.ResponseWriter, r *http.Request) 
 			jsonError(w, http.StatusBadRequest, d.what+" must be between 0 and 2592000 (30 days); 0 means the default")
 			return
 		}
+	}
+	// The sidecar pause (sidecarsgate.go): after authentication, membership
+	// and validation, before the manifest read and its write.
+	if s.refuseSidecarsPaused(w, acct, app, "enable") {
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
