@@ -190,7 +190,10 @@ func AcquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 	leaser.TTL = ttl
 
 	started := time.Now()
-	lease, err := leaser.AcquireLease(ctx)
+	lease, err := createLease(ctx, client, leaser)
+	if errors.Is(err, errLockPresent) {
+		lease, err = leaser.AcquireLease(ctx)
+	}
 	if err != nil {
 		// A *litestream.LeaseExistsError means someone else holds it —
 		// re-surfaced as *HeldError so callers stay litestream-free.

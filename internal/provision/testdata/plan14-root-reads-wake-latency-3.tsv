@@ -1,0 +1,6 @@
+# Census overlay wake-latency-3, written by census-propose (#369). census-ruling-wake-latency-3, approved by the census owner before the merge; the approval card is docs/superpowers/notes/census-proposal-wake-latency-3.md.
+# 1 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+internal/host/buildstate.go	buildStates.write	authority	E3,J1,J4	root-input;rev3=census-ruling-wake-latency-3;basis=its first try goes on the copy this agent last wrote at that key, conditioned on that copy's etag (one round trip); a conflict, an error, or a merge that refuses or has nothing to write on the copy is decided on a fresh read as before; no read added (the fresh read is the one it always made)	file:ReadAt@2527	0c6620f6c436457c18142203cee157e4d2104c79304d1cfd1f159bd4fea40797
+@coverage	internal/appconfig	d5a8d65a8dce2372d40a0c32c73e57e677adba6a39a2b7f41fdc6bc4a86ad452
+@coverage	internal/host	95ca64c575909995d8a9dd5b5a2f437f96b36017a804e2bf0b8f4b221e2ec660
+@coverage	internal/lease	33f2ca8b19741ca152122dbf93f561d7b70f534206ea3cd7ee3c30123c1c27e5

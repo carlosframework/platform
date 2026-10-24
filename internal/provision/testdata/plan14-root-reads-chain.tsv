@@ -9,3 +9,4 @@ plan14-root-reads-sec-mail-user-boundary.tsv	68ca9635da386f34ef483c790af19e95412
 plan14-root-reads-edge-asset-cache-2.tsv	de15b849fcb93b76caca55be924cde41512f8c470f40b4ebdd77ec65ad7e7069
 plan14-root-reads-pro-6214-service-runs-decisions.tsv	ec2d8daaec385b34b3be9c8c6430427c082ac36cd40150e1c6f520e20e3da72d
 plan14-root-reads-pro-6214-service-runs.tsv	86570d1326baad6d866b4066b6bf65218434b201fb1f2c05ebc6e3c79f9c5a98
+plan14-root-reads-wake-latency-3.tsv	86570d1326baad6d866b4066b6bf65218434b201fb1f2c05ebc6e3c79f9c5a98

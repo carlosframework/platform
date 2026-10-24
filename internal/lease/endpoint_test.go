@@ -132,8 +132,11 @@ func TestAcquire_ReachesEndpointOverride(t *testing.T) {
 			sawPut = true
 		}
 	}
-	if !sawGet || !sawPut {
-		t.Fatalf("lease traffic did not reach the override: got %v, want a GET and a PUT of %s", got, wantKey)
+	// An absent lock is one create-only PUT (createLease); a GET comes
+	// only when a lock is present. Either way the PUT must arrive here.
+	_ = sawGet
+	if !sawPut {
+		t.Fatalf("lease traffic did not reach the override: got %v, want a PUT of %s", got, wantKey)
 	}
 
 	// The PUT body is the lock itself — proof the acquire really happened

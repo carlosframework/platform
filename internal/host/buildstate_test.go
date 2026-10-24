@@ -599,8 +599,11 @@ func TestAPersistentConflictIsAnError(t *testing.T) {
 	if _, err := b.update(ctx, "a.example.com", bump); !errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("err = %v; want a CAS conflict", err)
 	}
-	if n != updateTries {
-		t.Fatalf("tried %d times, want %d", n, updateTries)
+	// The put above left this agent a copy of the object, so the first try
+	// goes on that copy (buildStates.write) and every fresh read still gets
+	// its own: updateTries of them after it.
+	if n != updateTries+1 {
+		t.Fatalf("tried %d times, want %d (the copy's try and %d fresh ones)", n, updateTries+1, updateTries)
 	}
 	if after := copyOf(t, reg); after.Column() != before.Column() {
 		t.Fatalf("a lost update changed the copy: %+v -> %+v", before, after)

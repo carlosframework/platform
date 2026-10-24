@@ -59,6 +59,9 @@ type buildStates struct {
 	// resume is the first host the last refreshAll did not reach; the next
 	// one starts there (ruling R-REFRESH-ROTATE). Guarded by mu.
 	resume string
+	// written is each object write last put, by bucket and key, for the
+	// next write's conditional first try (writtenCopy). Guarded by mu.
+	written map[string]writtenCopy
 }
 
 // newBuildStates is nil, nil on a box with no replica bucket: it runs no
@@ -133,16 +136,23 @@ func cachedStores(regions map[string]string, open func(ctx context.Context, buck
 // holder's Location in the claim bucket (an unreadable claim is an error,
 // never the hibernate prefix); otherwise the hibernate bucket and prefix.
 func (b *buildStates) locate(ctx context.Context, host string) (release.Store, string, error) {
+	_, s, prefix, err := b.locateIn(ctx, host)
+	return s, prefix, err
+}
+
+// locateIn is locate with the bucket it chose, which keys write's copy of
+// the object it last wrote.
+func (b *buildStates) locateIn(ctx context.Context, host string) (string, release.Store, string, error) {
 	bucket, prefix := b.hibBucket, ""
 	if l, ok := activator.BuildStateLocationFrom(ctx); ok {
 		bucket, prefix = l.Bucket, l.Prefix
 	} else if b.claims != nil {
 		obs, err := b.claims(ctx, host)
 		if err != nil {
-			return nil, "", fmt.Errorf("read claim: %w", err)
+			return "", nil, "", fmt.Errorf("read claim: %w", err)
 		}
 		if obs.Absent || obs.Claim == nil || obs.Claim.Holder == nil || obs.Claim.Holder.Location == "" {
-			return nil, "", fmt.Errorf("claim of %s has no holder location", host)
+			return "", nil, "", fmt.Errorf("claim of %s has no holder location", host)
 		}
 		bucket, prefix = b.claimBucket, obs.Claim.Holder.Location
 	} else {
@@ -151,9 +161,9 @@ func (b *buildStates) locate(ctx context.Context, host string) (release.Store, s
 	prefix = strings.TrimSuffix(prefix, "/")
 	s, err := b.storeFor(ctx, bucket)
 	if err != nil {
-		return nil, "", err
+		return "", nil, "", err
 	}
-	return s, prefix, nil
+	return bucket, s, prefix, nil
 }
 
 func (b *buildStates) hostLock(host string) *sync.Mutex {
@@ -452,17 +462,38 @@ func (b *buildStates) write(ctx context.Context, host string, merge func(cur *re
 	m := b.hostLock(host)
 	m.Lock()
 	defer m.Unlock()
-	store, prefix, err := b.locate(ctx, host)
+	bucket, store, prefix, err := b.locateIn(ctx, host)
 	if err != nil {
 		return release.BuildState{}, err
 	}
 	key := release.BuildStateKey(prefix)
-	for try := 0; try < updateTries; try++ {
-		cur, etag, err := getState(ctx, store, key, host)
-		if err != nil {
+	// The first try goes on the copy this agent last wrote, when it has
+	// one: a wake's record is then one conditional write, not a read and a
+	// write. The condition is that copy's etag, so the write lands only on
+	// the very object the merge saw, and the merge decides exactly what it
+	// would on a fresh read. Anything else (the object moved on, the merge
+	// refused or had nothing to write on a copy that may be stale) is
+	// decided again on a fresh read, as before.
+	cached, hasCopy := b.lastWritten(bucket, key)
+	tries := updateTries
+	if hasCopy {
+		tries++ // the copy's try is extra: the fresh reads keep all theirs
+	}
+	for try := 0; try < tries; try++ {
+		var (
+			cur  *release.BuildState
+			etag string
+		)
+		fromCopy := hasCopy && try == 0
+		if fromCopy {
+			cur, etag = cached.state(), cached.etag
+		} else if cur, etag, err = getState(ctx, store, key, host); err != nil {
 			return release.BuildState{}, err
 		}
 		next, put, err := merge(cur)
+		if fromCopy && (err != nil || !put) {
+			continue
+		}
 		if err != nil {
 			return release.BuildState{}, err
 		}
@@ -481,11 +512,15 @@ func (b *buildStates) write(ctx context.Context, host string, merge func(cur *re
 		if b.beforePut != nil {
 			b.beforePut(ctx, store, key)
 		}
-		if _, err := store.Put(ctx, key, raw, etag); errors.Is(err, release.ErrCASConflict) {
+		newEtag, err := store.Put(ctx, key, raw, etag)
+		if errors.Is(err, release.ErrCASConflict) {
+			b.forget(bucket, key)
 			continue
 		} else if err != nil {
+			b.forget(bucket, key)
 			return release.BuildState{}, err
 		}
+		b.remember(bucket, key, raw, newEtag)
 		// A process about to run against the database has (or is about to
 		// have) a replica; any other writer says.
 		hasRep := true
@@ -501,6 +536,49 @@ func (b *buildStates) write(ctx context.Context, host string, merge func(cur *re
 		return next, nil
 	}
 	return release.BuildState{}, fmt.Errorf("build state of %s: %d tries lost the race: %w", host, updateTries, release.ErrCASConflict)
+}
+
+// writtenCopy is the object write last put at a key, and the etag that
+// write returned: the state the next write's conditional first try goes on.
+type writtenCopy struct {
+	raw  []byte
+	etag string
+}
+
+// state decodes a fresh copy each time, so a merge can never change the
+// cached bytes.
+func (c writtenCopy) state() *release.BuildState {
+	var s release.BuildState
+	if json.Unmarshal(c.raw, &s) != nil {
+		return nil
+	}
+	return &s
+}
+
+func (b *buildStates) lastWritten(bucket, key string) (writtenCopy, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c, ok := b.written[bucket+"\x00"+key]
+	return c, ok && c.etag != "" && c.state() != nil
+}
+
+func (b *buildStates) remember(bucket, key string, raw []byte, etag string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if etag == "" {
+		delete(b.written, bucket+"\x00"+key)
+		return
+	}
+	if b.written == nil {
+		b.written = map[string]writtenCopy{}
+	}
+	b.written[bucket+"\x00"+key] = writtenCopy{raw: append([]byte(nil), raw...), etag: etag}
+}
+
+func (b *buildStates) forget(bucket, key string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.written, bucket+"\x00"+key)
 }
 
 // beforeExec is Service.BeforeExec (settings spec §4.2): before build runs

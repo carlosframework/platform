@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -223,13 +224,27 @@ func LoadMergedHostVersions(ctx context.Context, s release.Store, acct, app, env
 	if !ValidInstanceHost(host) {
 		return nil, MergedVersions{}, fmt.Errorf("config: invalid instance host %q", host)
 	}
+	// The host's overlay is read beside the app's layers (loadMergedETags),
+	// not after them; the answers are taken in the old order.
+	var (
+		inst    *Manifest
+		etag    string
+		found   bool
+		instErr error
+		wg      sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		inst, etag, found, instErr = LoadInstanceConfig(ctx, s, acct, app, host)
+	}()
 	base, defETag, envETag, err := loadMergedETags(ctx, s, acct, app, envName)
+	wg.Wait()
 	if err != nil {
 		return nil, MergedVersions{}, err
 	}
 	v := MergedVersions{Default: defETag, Environment: envETag}
-	inst, etag, found, err := LoadInstanceConfig(ctx, s, acct, app, host)
-	if err != nil {
+	if err := instErr; err != nil {
 		return nil, MergedVersions{}, err
 	}
 	if !found {

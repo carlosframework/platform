@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -182,7 +183,27 @@ func loadMergedETags(ctx context.Context, s release.Store, acct, app, envName st
 	if !release.ValidApp(app) {
 		return nil, "", "", fmt.Errorf("config: invalid app %q", app)
 	}
+	// The environment is read beside the default bundle, not after it: two
+	// independent objects, and a wake's config admission waits on both
+	// before its lease (wake latency, pass 2). The answers are taken in the
+	// order the reads used to run, so every error is the one it was.
+	var (
+		env      *Manifest
+		envETag  string
+		envFound bool
+		envErr   error
+		envRead  = envName != "" && ValidEnvironmentName(envName)
+		wg       sync.WaitGroup
+	)
+	if envRead {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			env, envETag, envFound, envErr = getIfExistsAtETag(ctx, s, EnvironmentKey(acct, app, envName))
+		}()
+	}
 	def, defETag, defFound, err := getIfExistsAtETag(ctx, s, Key(acct, app))
+	wg.Wait()
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -192,11 +213,10 @@ func loadMergedETags(ctx context.Context, s release.Store, acct, app, envName st
 		}
 		return def, defETag, "", nil
 	}
-	if !ValidEnvironmentName(envName) {
+	if !envRead {
 		return nil, "", "", fmt.Errorf("config: invalid environment name %q", envName)
 	}
-	env, envETag, envFound, err := getIfExistsAtETag(ctx, s, EnvironmentKey(acct, app, envName))
-	if err != nil {
+	if err := envErr; err != nil {
 		return nil, "", "", err
 	}
 	if !envFound {
