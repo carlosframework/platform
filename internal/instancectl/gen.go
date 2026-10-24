@@ -18,8 +18,8 @@ import (
 // template carlos-instance-gen@<iid>:<n>.service cannot key its slice and
 // data mounts by itself: systemd has no specifier for part of an instance
 // string. So before each start this service writes a runtime drop-in with
-// everything the template leaves out, reloads, checks that systemd took
-// it, and only then starts the unit.
+// everything the template leaves out, checks that systemd took it
+// (reloading first only when it has not), and only then starts the unit.
 
 // ErrGenUnproven is StartGen's answer when the start failed after systemd
 // may have started the unit and the stop that followed did not prove the
@@ -113,6 +113,26 @@ func (s *Server) slicePopulated(host string) bool {
 	return !strings.Contains(string(b), "populated 0")
 }
 
+// genDropInApplied reports whether systemd's view of unit is the drop-in
+// just written (GenDropIn). The unit's name fixes the host and generation,
+// and so every line of the drop-in but the tier's: the slice says systemd
+// read a drop-in at all, and the memory lines say it was this tier's.
+// NeedDaemonReload=no says no file changed since systemd loaded the unit,
+// though only by mtime, which is why the tier is checked as well (Astra
+// review: a reused, still-loaded generation and a clock that went back).
+// Any failure to answer is a no.
+func (s *Server) genDropInApplied(ctx context.Context, host, unit string, tier cgroup.Limit) (slice string, ok bool) {
+	out, err := s.Systemctl(ctx, "show", "-p", "Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax", unit)
+	if err != nil {
+		return "", false
+	}
+	m := parseShow(out)
+	max := strconv.FormatInt(tier.MemoryMax, 10)
+	return m["Slice"], m["Slice"] == SliceName(host) && m["NeedDaemonReload"] == "no" &&
+		m["MemoryMax"] == max && m["MemorySwapMax"] == max &&
+		m["MemoryHigh"] == strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
+}
+
 // startGen is /start with a generation. The host slice is the parent (spec
 // §7.3): a cold start sets it to the tier. A start that finds the slice
 // populated leaves it alone, because a swap raised it with /parent before
@@ -126,6 +146,8 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	}
 	s.markGenStarting(unit, true)
 	defer s.markGenStarting(unit, false)
+	// Timed for the start's log line: a wake waits on all of this.
+	began, reload := time.Now(), "skipped"
 	// A refusal for the disk writes nothing. An exe layout that fails
 	// half-way may have made its directory, so that failure cleans up too.
 	// A staged executable is validated before anything is laid out
@@ -150,13 +172,23 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 		fail(http.StatusBadGateway, "drop-in: "+err.Error())
 		return
 	}
-	if out, err := s.Systemctl(ctx, "daemon-reload"); err != nil {
-		fail(http.StatusBadGateway, "daemon-reload: "+strings.TrimSpace(out+" "+err.Error()))
-		return
-	}
-	if got := s.showValue(ctx, "Slice", unit); got != SliceName(req.host) {
-		fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(got)+")")
-		return
+	// The reload is only for a unit systemd already holds loaded from older
+	// files. A generation's unit is new and an inactive one is unloaded
+	// straight away, so the next reference reads the drop-in fresh: the
+	// common case needs no reload, which on a small box was a third of the
+	// whole wake. The check is the same either way (genDropInApplied).
+	slice, applied := s.genDropInApplied(ctx, req.host, unit, req.tier)
+	if !applied {
+		reloadStart := time.Now()
+		if out, err := s.Systemctl(ctx, "daemon-reload"); err != nil {
+			fail(http.StatusBadGateway, "daemon-reload: "+strings.TrimSpace(out+" "+err.Error()))
+			return
+		}
+		if slice, applied = s.genDropInApplied(ctx, req.host, unit, req.tier); !applied {
+			fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(slice)+")")
+			return
+		}
+		reload = time.Since(reloadStart).Round(time.Millisecond).String()
 	}
 	if !s.slicePopulated(req.host) {
 		if err := s.setTier(ctx, req.host, req.tier); err != nil {
@@ -168,6 +200,7 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	// answer says. A failure past this point kills it and proves it empty
 	// before its files go; one that cannot prove that keeps the files and
 	// says so (statusGenUnproven).
+	startAt := time.Now()
 	if out, err := s.Systemctl(ctx, "start", unit); err != nil {
 		s.abandonGen(ctx, w, req.host, unit, "start: "+strings.TrimSpace(out+" "+err.Error()))
 		return
@@ -177,7 +210,8 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 		s.abandonGen(ctx, w, req.host, unit, "show: "+err.Error())
 		return
 	}
-	s.logf("instance-control: %s: started %s memory.max=%d", req.host, unit, req.tier.MemoryMax)
+	s.logf("instance-control: %s: started %s memory.max=%d (prepared in %s, reload %s, start %s)", req.host, unit, req.tier.MemoryMax,
+		startAt.Sub(began).Round(time.Millisecond), reload, time.Since(startAt).Round(time.Millisecond))
 	writeJSON(w, http.StatusOK, StartResponse{InvocationID: strings.TrimSpace(inv)})
 }
 

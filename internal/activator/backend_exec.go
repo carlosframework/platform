@@ -2547,11 +2547,13 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 // recorded (StartGenExe), which root binds in place of the link. tier is
 // exe's own; zero is the live tier (b.tier).
 func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock string, n uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, string, error) {
+	began := time.Now()
 	p, spawnVer, err := b.spawnUnitFrom(ctx, rt, sock, n, exe, tier)
 	if err != nil {
 		return p, "", err
 	}
 	up := p.(*unitProc)
+	launched := time.Now()
 	if err := waitHealthyCtx(ctx, sock, spawnHealthTimeout); err != nil {
 		// Set before the Stop call below, closing the same race Stop's own
 		// internal set leaves open by a few instructions: observe runs
@@ -2582,6 +2584,10 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 		}
 		return nil, "", err
 	}
+	// The spawn's own split, for the journal: the unit's launch (instance
+	// control's half included) and then the app's boot to its socket.
+	log.Printf("activator: %s: %s launched in %s, healthy %s later", rt.Host, unitName(instancectl.RoleRun, rt.Host, n),
+		launched.Sub(began).Round(time.Millisecond), time.Since(launched).Round(time.Millisecond))
 	b.normalizeSocketMode(rt, sock, up)
 	return up, spawnVer, nil
 }
@@ -3239,6 +3245,7 @@ func waitHealthy(socket string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	client := socketClient(socket)
 	var last error
+	var poll time.Duration
 	for time.Now().Before(deadline) {
 		resp, err := client.Get("http://carlos/")
 		if err == nil {
@@ -3250,9 +3257,25 @@ func waitHealthy(socket string, timeout time.Duration) error {
 		} else {
 			last = err
 		}
-		time.Sleep(150 * time.Millisecond)
+		poll = nextHealthPoll(poll)
+		time.Sleep(poll)
 	}
 	return fmt.Errorf("instance not healthy within %s: %v", timeout, last)
+}
+
+// The wait between health probes. A request is held open for the whole of
+// a wake, and a fixed 150 ms gap cost it 75 ms on average after the app was
+// already listening. A refused dial costs microseconds, so the wait starts
+// short and doubles to a ceiling that keeps a slow boot from being probed
+// in a busy loop.
+const (
+	healthPollMin = 5 * time.Millisecond
+	healthPollMax = 50 * time.Millisecond
+)
+
+// nextHealthPoll is the wait after one of d; zero gives the first.
+func nextHealthPoll(d time.Duration) time.Duration {
+	return min(max(2*d, healthPollMin), healthPollMax)
 }
 
 // waitHealthyCtx is waitHealthy bounded by ctx as well as its own timeout, so

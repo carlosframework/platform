@@ -1441,6 +1441,21 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "79cb56b4c7d3a8e155d1eff1902715d818fcf4c09b1d8a82921c413b116938a9"
+	// Census overlay wake-latency-1 (wake latency pass 1), loaded last,
+	// after db-region-forward-3. census-ruling-wake-latency-1, accepted as
+	// proposed by the census owner on #280, 2026-10-24
+	// (docs/superpowers/notes/census-proposal-wake-latency-1.md). doWake,
+	// wake and startUnitAt are re-frozen with per-step wake timing appended:
+	// clock reads and journal lines, no read added. The internal/activator
+	// and internal/instancectl envelopes are re-pinned. Frozen declarations
+	// are added, so the seal moves; db-region-forward-3's is checked first.
+	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-wake-latency-1.tsv"), &inv, true); err != nil {
+		t.Fatal(err)
+	}
+	seal = "09e20ea4bbc534710334e632e903878656dabfb5817d4d96c6e7c56508172148"
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	errs = append(errs, checkRootReadDeclarations(got, inv)...)
 	if len(errs) > 0 {

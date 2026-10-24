@@ -251,6 +251,7 @@ func waitHealthyAddr(addr string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 3 * time.Second}
 	var last error
+	var poll time.Duration
 	for time.Now().Before(deadline) {
 		resp, err := client.Get("http://" + addr + "/")
 		if err == nil {
@@ -262,7 +263,8 @@ func waitHealthyAddr(addr string, timeout time.Duration) error {
 		} else {
 			last = err
 		}
-		time.Sleep(150 * time.Millisecond)
+		poll = nextHealthPoll(poll)
+		time.Sleep(poll)
 	}
 	return fmt.Errorf("instance not healthy within %s: %v", timeout, last)
 }

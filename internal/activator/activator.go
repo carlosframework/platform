@@ -1799,6 +1799,9 @@ func (a *Service) wake(e *actEntry) {
 		}
 	} else {
 		emitEvent(a.Logs, e.route, "info", wakeEventMessage(w, e.worker))
+		if steps := w.steps.String(); steps != "" {
+			log.Printf("activator: %s: woke in %s: %s", e.host, w.wakeTook.Round(time.Millisecond), steps)
+		}
 	}
 
 	var (
@@ -2063,6 +2066,8 @@ type wokenInstance struct {
 	// `carlos logs` already carries the line.
 	spawnTook time.Duration
 	wakeTook  time.Duration
+	// steps is the operator's breakdown of wakeTook, journal only.
+	steps wakeSteps
 
 	// planned is the generation a planned wake left serving; failed and
 	// failReason name a first wake's build that failed; fellBack says the
@@ -2098,6 +2103,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// it was (seeded pre-land re-review, P2; census ruling 292fix).
 	w := &wokenInstance{stopOutcome: &stopObservation{}}
 	w.stopOutcome.notStarted()
+	w.steps.begin(a.now())
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		return w, ErrFenced
 	}
@@ -2239,6 +2245,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// single writer. Contention is not retried here — on one box it means a
 	// previous incarnation hasn't released; tell the client to come back after
 	// the TTL instead of stalling its request.
+	w.steps.mark(a.now(), "checks")
 	*w.stopOutcome = stopObservation{}
 	lease, err := a.backend.Acquire(ctx, rt)
 	if err != nil {
@@ -2253,6 +2260,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 		return w, err
 	}
+	w.steps.mark(a.now(), "lease")
 
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
@@ -2295,6 +2303,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 		return w, fmt.Errorf("restore %s: %w", host, err)
 	}
+	w.steps.mark(a.now(), "restore")
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
@@ -2354,6 +2363,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			ctx = wctx
 		}
 	}
+	w.steps.mark(a.now(), "identity")
 
 	// 3. First-boot seed, strictly between the restore and the spawn — so it
 	// runs before Start's first health probe, and a brand-new instance is born
@@ -2386,6 +2396,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			return w, fmt.Errorf("seed %s: %w", host, err)
 		}
 		w.stopOutcome.uncertain = false
+		w.steps.mark(a.now(), "seed")
 	}
 
 	// 4. Spawn before replication starts: a fresh instance creates its own DB
@@ -2527,6 +2538,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		spawnVer, w.gen = g.Build, g
 	}
 	spawnTook := a.now().Sub(spawnStart)
+	w.steps.mark(a.now(), "spawn")
 	w.proc = proc
 	if err != nil {
 		// A start whose kill was unproven may have left its generation
@@ -2575,6 +2587,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			a.cleanupFailedWake(ctx, rt, w, lease)
 			return w, fmt.Errorf("start %s: %w", host, serr)
 		}
+		w.steps.mark(a.now(), "settle")
 	}
 
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
@@ -2601,6 +2614,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			log.Printf("activator: %s: seed placement not recorded yet: %v", host, err)
 		}
 	}
+	w.steps.mark(a.now(), "replicate")
 
 	// 6. Co-spawn the sidecar, last — only once the instance is healthy and
 	// replicating, so the sidecar always boots against a live instance (its
@@ -2633,6 +2647,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		} else {
 			w.sidecar = sc
 		}
+		w.steps.mark(a.now(), "sidecar")
 	}
 	return w, nil
 }
