@@ -2394,6 +2394,9 @@ func (b *ExecBackend) normalizeSocketMode(rt registry.Route, sock string, proc P
 // generation-keyed files (unitGen); otherwise it is ignored. A failure
 // whose kill could not prove the unit empty wraps errGenUnproven.
 func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock string, n uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, string, error) {
+	// The launch's own split, for the journal (wake latency, pass 2).
+	var steps wakeSteps
+	steps.begin(time.Now())
 	if err := b.nestedGate(rt); err != nil {
 		return nil, "", err
 	}
@@ -2421,7 +2424,9 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 			return nil, "", err
 		}
 	}
-	p, ctl, logs, fileEnv, keyLayer, err := b.prepareKeyedAt(rt, instancectl.RoleRun, sock, gen)
+	steps.mark(time.Now(), "build")
+	var prep wakeSteps
+	p, ctl, logs, fileEnv, keyLayer, err := b.prepareKeyedAt(rt, instancectl.RoleRun, sock, gen, &prep)
 	if err != nil {
 		return nil, "", err
 	}
@@ -2434,9 +2439,11 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	}
 	childVars := b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil)
 	argv := []string{b.liveLink(rt.Host), "--socket", sock, "--db", p.dbPath}
+	steps.mark(time.Now(), "prepare ("+prep.String()+")")
 	if err := b.writeLaunchFor(p, instancectl.RoleRun, gen, rt.Host, argv, childEnv(childVars)); err != nil {
 		return fail(err)
 	}
+	steps.mark(time.Now(), "launch file")
 	// Read the symlink immediately before the start, same fail-safe
 	// direction as startChild: a concurrent repoint at worst records the
 	// older version (one extra convergence cycle), never the newer. A
@@ -2461,7 +2468,9 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		}
 		return fail(err)
 	}
+	steps.mark(time.Now(), "gate")
 	inv, err := b.startRole(ctx, rt, instancectl.RoleRun, gen, exe, tier)
+	steps.mark(time.Now(), "root start")
 	// Past this call root may have started the unit: every failure below
 	// but ErrStagedExe (root's refusal before it laid out or started
 	// anything) and errNoStagedExeControl (root was never asked: the
@@ -2518,7 +2527,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	if started == (cgroup.Limit{}) {
 		started = b.tier(rt)
 	}
-	log.Printf("activator: %s: started %s memory.max=%d", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), started.MemoryMax)
+	log.Printf("activator: %s: started %s memory.max=%d (%s)", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), started.MemoryMax, steps.String())
 	up := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)
 	// The file environment this generation launched with, kept on its
 	// handle: a run against it composes its environment from this, never

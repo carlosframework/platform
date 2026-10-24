@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -175,10 +176,12 @@ func AcquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 	// and the data it guards must resolve to the same store. The region is
 	// resolved ONCE, here, and carried on the Held: Replicate's replica client
 	// has to sign for whatever this client signed for.
+	began := time.Now()
 	client, region, err := newLeaserClient(ctx, region)
 	if err != nil {
 		return nil, err
 	}
+	built := time.Now()
 
 	leaser := lss3.NewLeaser()
 	leaser.SetClient(client)
@@ -205,6 +208,10 @@ func AcquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 		_ = leaser.ReleaseLease(relCtx, cur)
 		return nil, err
 	}
+	// Journal only: the wake's lease step, split into the client and the
+	// lock's own read and conditional write.
+	log.Printf("lease: %s: acquired in %s (client %s, lock read and write %s)", prefix,
+		time.Since(began).Round(time.Millisecond), built.Sub(began).Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
 	return &Held{leaser: leaser, region: region, rn: rn}, nil
 }
 

@@ -155,6 +155,7 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	if s.refuseStagedExe(w, req, unit) {
 		return
 	}
+	checked := time.Now()
 	if s.refuseStart(w, req.host, unit, func() error {
 		err := s.ensureGenExeAt(req.host, req.gen, req.exe)
 		if err != nil {
@@ -168,10 +169,12 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 		s.removeGenFiles(unit)
 		http.Error(w, msg, status)
 	}
+	laidOut := time.Now()
 	if err := s.writeGenDropIn(req.host, req.gen, req.tier); err != nil {
 		fail(http.StatusBadGateway, "drop-in: "+err.Error())
 		return
 	}
+	written := time.Now()
 	// The reload is only for a unit systemd already holds loaded from older
 	// files. A generation's unit is new and an inactive one is unloaded
 	// straight away, so the next reference reads the drop-in fresh: the
@@ -210,8 +213,9 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 		s.abandonGen(ctx, w, req.host, unit, "show: "+err.Error())
 		return
 	}
-	s.logf("instance-control: %s: started %s memory.max=%d (prepared in %s, reload %s, start %s)", req.host, unit, req.tier.MemoryMax,
-		startAt.Sub(began).Round(time.Millisecond), reload, time.Since(startAt).Round(time.Millisecond))
+	ms := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
+	s.logf("instance-control: %s: started %s memory.max=%d (prepared in %s: staged exe %s, layout %s, drop-in %s, check and tier %s; reload %s, start %s)", req.host, unit, req.tier.MemoryMax,
+		ms(startAt.Sub(began)), ms(checked.Sub(began)), ms(laidOut.Sub(checked)), ms(written.Sub(laidOut)), ms(startAt.Sub(written)), reload, ms(time.Since(startAt)))
 	writeJSON(w, http.StatusOK, StartResponse{InvocationID: strings.TrimSpace(inv)})
 }
 

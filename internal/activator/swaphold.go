@@ -458,13 +458,17 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 	// records again). A refusal returns no process: nothing ran. If the
 	// backend's own exec gate then refuses, the state names a build about to
 	// run that did not, which the spec allows ("or one about to").
+	// Timed for the journal (wake latency, pass 2).
+	began := time.Now()
 	if err := a.recordBuild(ctx, rt.Host, pin.Build); err != nil {
 		return nil, "", pin, err
 	}
+	recorded := time.Now()
 	g, proc, err := gb.StartStaged(withExecGate(ctx, gate), rt, pin)
 	if err != nil {
 		return proc, "", pin, err
 	}
+	started := time.Now()
 	if g.N != pin.N || g.Build != pin.Build || g.StagedPath != pin.StagedPath {
 		return proc, "", pin, fmt.Errorf("%w: generation %d of %s from %q; the hold chose %s from %q", errPinMismatch, g.N, g.Build, g.StagedPath, pin.Build, pin.StagedPath)
 	}
@@ -477,6 +481,8 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 	if err := a.genHealthy(hctx, g); err != nil {
 		return proc, "", g, err
 	}
+	log.Printf("activator: %s: generation %d of %s: record %s, start %s, healthy %s later", rt.Host, g.N, g.Build,
+		recorded.Sub(began).Round(time.Millisecond), started.Sub(recorded).Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
 	gb.GenReady(rt, g, proc)
 	return proc, g.Build, g, nil
 }

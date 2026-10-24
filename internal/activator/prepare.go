@@ -47,7 +47,7 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 // it keys the log socket and the exit records cleared (zero-downtime spec
 // §7.6).
 func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock string, gen uint64) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
-	p, ctl, logs, env, _, err := b.prepareKeyedAt(rt, role, sock, gen)
+	p, ctl, logs, env, _, err := b.prepareKeyedAt(rt, role, sock, gen, nil)
 	return p, ctl, logs, env, err
 }
 
@@ -55,7 +55,13 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 // CARLOS_INSTANCE_KEY came from, decided by the same read (instance-key
 // ruling 29). The nested run spawn keeps both on the generation's handle,
 // for a run's command against that generation (StartCmd).
-func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, sock string, gen uint64) (instancePaths, *edge.ControlListener, *logListener, map[string]string, instancekey.Layer, error) {
+// steps, when not nil, times prepare's parts for the caller's journal line.
+func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, sock string, gen uint64, steps *wakeSteps) (instancePaths, *edge.ControlListener, *logListener, map[string]string, instancekey.Layer, error) {
+	if steps == nil {
+		steps = &wakeSteps{}
+	} else {
+		steps.begin(time.Now())
+	}
 	p := b.pathsFor(rt)
 	if err := os.MkdirAll(p.dataDir, 0o700); err != nil {
 		return p, nil, nil, nil, instancekey.LayerNone, err
@@ -66,6 +72,7 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 	if err := os.MkdirAll(filepath.Dir(b.logSocketFor(rt.Host, role, gen)), 0o700); err != nil {
 		return p, nil, nil, nil, instancekey.LayerNone, err
 	}
+	steps.mark(time.Now(), "dirs")
 	var env map[string]string
 	var keyLayer instancekey.Layer // the layer env's key came from, read with it (ruling 29)
 	switch role {
@@ -76,14 +83,17 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 		if err := EnsureAdminTokenBeneath(p.dataDir, rt.Host+".env"); err != nil {
 			return p, nil, nil, nil, instancekey.LayerNone, fmt.Errorf("admin token for %s: %w", rt.Host, err)
 		}
+		steps.mark(time.Now(), "admin token")
 		if _, err := b.ensureInstanceKeyFor(context.Background(), rt, p); err != nil { // prepareAt has no ctx to bound the mint's bucket read; configReadTimeout does
 			return p, nil, nil, nil, instancekey.LayerNone, fmt.Errorf("instance key for %s: %w", rt.Host, err)
 		}
+		steps.mark(time.Now(), "instance key")
 		var err error
 		env, keyLayer, err = b.instanceEnvLayer(rt)
 		if err != nil {
 			return p, nil, nil, nil, instancekey.LayerNone, err
 		}
+		steps.mark(time.Now(), "env")
 	case instancectl.RoleCmd:
 		// A run's environment is the one its generation launched with
 		// (merge ruling M3), which StartCmd has. The delivered files are
@@ -137,6 +147,7 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 		}
 		_ = os.Remove(sock)
 		ctl = b.listenControl(rt, sock+".control", p.envFile, gen)
+		steps.mark(time.Now(), "control socket")
 	}
 	// A replica's roles are gated like a flat launch (ruling 26): the seed
 	// and the sidecar have no control socket, the run role has the one just
@@ -152,6 +163,7 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 			return p, nil, nil, nil, instancekey.LayerNone, err
 		}
 	}
+	steps.mark(time.Now(), "key gate")
 	// The cmd role's output goes only to its own chunks, never to the
 	// journal or the app log, so it has no app-log listener.
 	var logs *logListener
@@ -165,6 +177,7 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 			return p, nil, nil, nil, instancekey.LayerNone, fmt.Errorf("log listener for %s %s: %w", rt.Host, role, err)
 		}
 	}
+	steps.mark(time.Now(), "logs")
 	return p, ctl, logs, env, keyLayer, nil
 }
 
