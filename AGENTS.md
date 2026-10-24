@@ -222,6 +222,50 @@ anything.
   GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
   system" from the toolchain is the tell).
 
+## The census: an approval, not a decision (Paul, 2026-10-24, #369)
+
+`TestPlan14RootReadCensus` (`internal/provision`) fails when a branch
+changes a unit that reads root-owned state, or a package inside the
+census envelope. Every such change needs the census owner's approval on
+#280 before the merge. Most are approvals: the same reads in an edited
+body, or an envelope fingerprint that moved. Get them approved like this:
+
+1. `make census-card` prints what changed and writes nothing. Each change
+   has a class:
+   - `body`: the digest moved and the reads did not;
+   - `sites`: more or fewer reads of kinds the unit already makes;
+   - `envelope`: a package was re-pinned;
+   - `reads` (a kind of read the unit did not make before), `new`,
+     `removed` or `other` (any census discrepancy none of these explains,
+     shown with the census's own message): a decision.
+2. Write a CLAIMS file with one line per changed unit:
+   `<file>:<unit><TAB><what changed, and that no read was added or which one was>`.
+3. `make census-propose NAME=<branch> CLAIMS=<file>` writes the rest:
+   - the overlay (`testdata/plan14-root-reads-<NAME>.tsv`), each unit
+     re-frozen at its existing disposition with the claim appended;
+   - the `@legacy` fingerprints, the envelope re-pins and the new seal;
+   - its line in `testdata/plan14-root-reads-chain.tsv`;
+   - the approval card, `docs/superpowers/notes/census-proposal-<NAME>.md`.
+
+   It checks that the overlay leaves the census clean, and writes nothing
+   if any step fails. If the code changes again, rerun it with the same
+   NAME: it replaces its own overlay (only one it wrote itself), which must
+   still be the last line of the chain.
+4. Show the card to the census owner and ask for an approval. Ask in the
+   session when they are there (one question: approve or hold); otherwise
+   post the card on #280. Record the approval on #280: who, when, and the
+   tip. Rows carry `rev3=census-ruling-<NAME>` from the start, so there is
+   nothing to flip afterwards and no second CI run.
+
+The tool refuses decisions (`reads`, `new`, `removed`, `other`): a new
+kind of read can make a unit's disposition wrong, so it is the owner's
+call, not an approval. Write those rows by hand, following the overlays in the
+chain, and ask on #280 with the card attached; the census owner decides
+those. Nothing about the census's strength changes: every changed read is
+still named, digested and seen by a person before merge. The record-write
+census (9B8, the `*_census_test.go` inventories) still takes hand-written
+entries.
+
 ## Rules this repo has paid for
 
 - **A rule stated as an absence can only be checked by looking for the absent

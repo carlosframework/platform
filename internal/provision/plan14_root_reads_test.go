@@ -593,6 +593,36 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	inv, seal := rootReadChain(t, root)
+	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
+	errs = append(errs, checkRootReadDeclarations(got, inv)...)
+	if len(errs) > 0 {
+		t.Fatalf("root read census: %d discrepancies\n%s\n\nmake census-card shows what changed; make census-propose NAME=<branch> CLAIMS=<file> writes the overlay and its approval card (AGENTS.md, The census)", len(errs), strings.Join(errs, "\n"))
+	}
+	counts := map[string]int{}
+	sites := 0
+	for _, e := range inv.Entries {
+		counts[e.Class]++
+		sites += len(strings.Split(e.Kinds, ","))
+	}
+	t.Logf("%d units, %d sites, %d source envelopes; classes %v", len(inv.Entries), sites, len(inv.Coverage), counts)
+}
+
+// rootReadChain loads the census inventory: the base file and every overlay
+// in order, each loaded only after its predecessor's seal is checked, then
+// the overlays the chain manifest lists (rootReadManifest). It returns the
+// inventory and the seal the last overlay leaves.
+func rootReadChain(t testing.TB, root string) (rootReadInventory, string) {
+	t.Helper()
+	return rootReadChainBefore(t, root, "")
+}
+
+// rootReadChainBefore is rootReadChain without the manifest's last overlay
+// when that overlay is the file named last (a census-propose re-run
+// proposing against the chain before its own overlay); "" loads it all.
+func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, string) {
+	t.Helper()
+	var err error
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads.tsv"), &inv, false); err != nil {
 		t.Fatal(err)
@@ -1456,18 +1486,7 @@ func TestPlan14RootReadCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	seal = "09e20ea4bbc534710334e632e903878656dabfb5817d4d96c6e7c56508172148"
-	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
-	errs = append(errs, checkRootReadDeclarations(got, inv)...)
-	if len(errs) > 0 {
-		t.Fatalf("root read census: %d discrepancies\n%s", len(errs), strings.Join(errs, "\n"))
-	}
-	counts := map[string]int{}
-	sites := 0
-	for _, e := range inv.Entries {
-		counts[e.Class]++
-		sites += len(strings.Split(e.Kinds, ","))
-	}
-	t.Logf("%d units, %d sites, %d source envelopes; classes %v", len(inv.Entries), sites, len(inv.Coverage), counts)
+	return rootReadManifest(t, root, inv, seal, last)
 }
 
 func TestPlan14RootReadCensusRejectsDrift(t *testing.T) {
@@ -1725,4 +1744,61 @@ func TestPlan14ActivationToolsRemovalRequiresAbsentDeclaration(t *testing.T) {
 	if len(checkRootReadDeclarations(scan, inv)) == 0 {
 		t.Fatal("unruled removal accepted")
 	}
+}
+
+// rootReadChainManifest lists the overlays loaded after the chain written
+// out in rootReadChain, in order, one per line: the overlay's file name
+// under testdata and the seal it leaves. census-propose appends to it
+// (rootReadPropose), so a new overlay needs no edit to this file.
+const rootReadChainManifest = "internal/provision/testdata/plan14-root-reads-chain.tsv"
+
+type rootReadChainLink struct{ File, Seal string }
+
+func readRootReadChainManifest(path string) ([]rootReadChainLink, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var links []rootReadChainLink
+	for i, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		col := strings.Split(line, "\t")
+		if len(col) != 2 || len(col[1]) != 64 || strings.ContainsAny(col[0], "/\\") {
+			return nil, fmt.Errorf("%s:%d: want <overlay file name>\\t<seal>", path, i+1)
+		}
+		if _, err := hex.DecodeString(col[1]); err != nil {
+			return nil, fmt.Errorf("%s:%d: seal: %v", path, i+1, err)
+		}
+		links = append(links, rootReadChainLink{col[0], col[1]})
+	}
+	return links, nil
+}
+
+// rootReadManifest loads the manifest's overlays onto inv, each after the
+// seal before it is checked, exactly as rootReadChain loads its own. A
+// non-empty last leaves that overlay out, and only when it is the last.
+func rootReadManifest(t testing.TB, root string, inv rootReadInventory, seal, last string) (rootReadInventory, string) {
+	t.Helper()
+	links, err := readRootReadChainManifest(filepath.Join(root, rootReadChainManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, l := range links {
+		if last != "" && l.File == last {
+			if i != len(links)-1 {
+				t.Fatalf("%s is not the last overlay in %s: propose under a new name", last, rootReadChainManifest)
+			}
+			break
+		}
+		if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
+			t.Fatalf("before overlay %s: %v", l.File, errs)
+		}
+		if err := loadRootReadInventory(filepath.Join(root, "internal/provision/testdata", l.File), &inv, true); err != nil {
+			t.Fatal(err)
+		}
+		seal = l.Seal
+	}
+	return inv, seal
 }
