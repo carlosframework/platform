@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/sesv2"
@@ -175,4 +177,115 @@ type fakeSESClient struct{}
 
 func (fakeSESClient) SendEmail(context.Context, *sesv2.SendEmailInput, ...func(*sesv2.Options)) (*sesv2.SendEmailOutput, error) {
 	return &sesv2.SendEmailOutput{}, nil
+}
+
+// TestMailUserBoundary is the console's startup check on
+// CARLOS_MAIL_USER_BOUNDARY, the mail twin of storeBackend's
+// CARLOS_STORE_USER_BOUNDARY: with CARLOS_MAIL_REGION set (the mail
+// provisioner on), a missing or malformed boundary is refused, because the
+// provisioner would otherwise create sending users with no ceiling. With no
+// region there is no provisioner, so nothing is required.
+func TestMailUserBoundary(t *testing.T) {
+	const arn = "arn:aws:iam::123456789012:policy/carlos-mail-boundary"
+	for _, tc := range []struct {
+		name, region, raw, want string
+		wantErr                 bool
+	}{
+		{name: "no region, no boundary", region: "", raw: ""},
+		{name: "no region, boundary ignored", region: "", raw: arn},
+		{name: "region, no boundary", region: "eu-west-1", raw: "", wantErr: true},
+		{name: "region, blank boundary", region: "eu-west-1", raw: "  ", wantErr: true},
+		{name: "region, not a policy ARN", region: "eu-west-1", raw: "carlos-mail-boundary", wantErr: true},
+		{name: "region, account not 12 digits", region: "eu-west-1", raw: "arn:aws:iam::not-an-account:policy/example", wantErr: true},
+		{name: "region, tab inside", region: "eu-west-1", raw: "arn:aws:iam::123456789012:policy/exa\tmple", wantErr: true},
+		{name: "region, newline inside", region: "eu-west-1", raw: "arn:aws:iam::123456789012:policy/exa\nmple", wantErr: true},
+		{name: "region, AWS managed policy", region: "eu-west-1", raw: "arn:aws:iam::aws:policy/AdministratorAccess", wantErr: true},
+		{name: "region, boundary", region: "eu-west-1", raw: " " + arn + "\n", want: arn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := mailUserBoundary(tc.region, tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("mailUserBoundary(%q, %q) = %q, want an error", tc.region, tc.raw, got)
+				}
+				if !strings.Contains(err.Error(), "CARLOS_MAIL_USER_BOUNDARY") {
+					t.Fatalf("error %q does not name CARLOS_MAIL_USER_BOUNDARY", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("mailUserBoundary(%q, %q): %v", tc.region, tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("mailUserBoundary(%q, %q) = %q, want %q", tc.region, tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+// fakeBoundarySweeper is a mail.Provisioner that also sweeps, answering
+// with a canned result, so sweepMailBoundaries' reporting can be read.
+type fakeBoundarySweeper struct {
+	*mail.MemProvisioner
+	res   mail.BoundarySweep
+	err   error
+	calls *int
+}
+
+func (f fakeBoundarySweeper) SweepUserBoundaries(context.Context) (mail.BoundarySweep, error) {
+	if f.calls != nil {
+		*f.calls++
+	}
+	return f.res, f.err
+}
+
+// TestSweepMailBoundariesReports: the operator's last line says either
+// that every mail user is bounded or which are not; a failure is never
+// reported as success.
+func TestSweepMailBoundariesReports(t *testing.T) {
+	run := func(p mail.Provisioner) []string {
+		var lines []string
+		sweepMailBoundaries(context.Background(), false, p, func(f string, a ...any) { lines = append(lines, fmt.Sprintf(f, a...)) })
+		return lines
+	}
+	last := func(lines []string) string { return lines[len(lines)-1] }
+	mem := mail.NewMemProvisioner("1")
+
+	ok := run(fakeBoundarySweeper{MemProvisioner: mem, res: mail.BoundarySweep{Total: 3, Bounded: 1, Fixed: []string{"carlos-mail-a-x", "carlos-mail-a-y"}}})
+	if len(ok) != 3 || !strings.Contains(ok[0], "carlos-mail-a-x") || last(ok) != "console: mail boundary sweep: all 3 mail users bounded (1 already, 2 fixed)" {
+		t.Fatalf("success lines = %q", ok)
+	}
+	bad := run(fakeBoundarySweeper{MemProvisioner: mem, res: mail.BoundarySweep{Total: 2, Bounded: 1,
+		Failed: []mail.BoundaryFailure{{User: "carlos-mail-a-z", Err: errors.New("AccessDenied")}}}})
+	if !strings.Contains(last(bad), "1 of 2 mail users NOT bounded: carlos-mail-a-z") {
+		t.Fatalf("failure lines = %q", bad)
+	}
+	stopped := run(fakeBoundarySweeper{MemProvisioner: mem, res: mail.BoundarySweep{Total: 5}, err: errors.New("list failed")})
+	if !strings.Contains(last(stopped), "stopped after 5 mail users") || strings.Contains(strings.Join(stopped, "\n"), "all ") {
+		t.Fatalf("stopped lines = %q", stopped)
+	}
+	none := run(mem)
+	if len(none) != 1 || !strings.Contains(none[0], "skipped") {
+		t.Fatalf("no sweeper lines = %q", none)
+	}
+	if run(nil)[0] != none[0] {
+		t.Fatal("a nil provisioner must skip the same way")
+	}
+}
+
+// TestSweepMailBoundariesRefusesUnderHostClaims: in claim mode the startup
+// sweep must not touch IAM at all (the raw provisioner bypasses the claim
+// mail gate and app permits), and must say why.
+func TestSweepMailBoundariesRefusesUnderHostClaims(t *testing.T) {
+	calls := 0
+	mem := mail.NewMemProvisioner("1")
+	p := fakeBoundarySweeper{MemProvisioner: mem, calls: &calls, res: mail.BoundarySweep{Total: 1, Fixed: []string{"carlos-mail-a-x"}}}
+	var lines []string
+	sweepMailBoundaries(context.Background(), true, p, func(f string, a ...any) { lines = append(lines, fmt.Sprintf(f, a...)) })
+	if calls != 0 {
+		t.Fatalf("the sweep made %d backend calls under host claims, want 0", calls)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "refused while CARLOS_HOST_CLAIM is on") || !strings.Contains(lines[0], mail.ErrClaimMailPending.Error()) {
+		t.Fatalf("lines = %q, want one refusal naming CARLOS_HOST_CLAIM", lines)
+	}
 }

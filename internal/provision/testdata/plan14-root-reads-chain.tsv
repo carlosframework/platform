@@ -5,3 +5,4 @@ plan14-root-reads-sec-host-imdsv2-module.tsv	945934f5978ace14dc5a9bae0ed69dfabf2
 plan14-root-reads-sec-deps-dos-bumps.tsv	945934f5978ace14dc5a9bae0ed69dfabf29b994504fc843c03d4a633ecd6c6a
 plan14-root-reads-sec-sidecar-create-gate.tsv	0ca3baafa26f59c0b7d8c6d6a39237d074afb71f885b7fbd50debebab5bf89f2
 plan14-root-reads-wake-latency-2.tsv	27b020590845320cd37b94fdeddf61b7c6f90e12ba7841850f2e7bbd6836ecd8
+plan14-root-reads-sec-mail-user-boundary.tsv	68ca9635da386f34ef483c790af19e954122c11edc406d64cde8d55d99d12de5

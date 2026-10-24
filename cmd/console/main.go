@@ -62,9 +62,10 @@
 // Tenant email (task 17) reads CARLOS_MAIL_OPERATORS (comma-separated
 // addresses; narrows the fleet-operator bit further for the pause/cap
 // door only — see mailOperators' doc comment), CARLOS_MAIL_REGION,
-// CARLOS_MAIL_PLATFORM_SUFFIX, CARLOS_MAIL_DMARC_RUA and
-// CARLOS_MAIL_SNS_TOPIC_ARN. All five are read regardless of whether a mail
-// Provisioner is wired. CARLOS_MAIL_REGION set turns it on: mailBackends
+// CARLOS_MAIL_PLATFORM_SUFFIX, CARLOS_MAIL_DMARC_RUA,
+// CARLOS_MAIL_SNS_TOPIC_ARN and CARLOS_MAIL_USER_BOUNDARY (below). All six
+// are read regardless of whether a mail Provisioner is wired.
+// CARLOS_MAIL_REGION set turns it on: mailBackends
 // constructs a real AWS SES/IAM Provisioner, and every email door stops
 // 404ing (mailProvisionerGate); unset leaves the Provisioner nil, same
 // "config costs nothing to hold ahead of the backend" reasoning as
@@ -75,6 +76,30 @@
 // region, no AWS credentials, an AWS outage) is logged and leaves the
 // field nil rather than stopping the console from booting — see
 // mailBackends' doc comment.
+//
+// CARLOS_MAIL_USER_BOUNDARY is the one mail setting that IS fatal. With
+// CARLOS_MAIL_REGION set it is required: the ARN of the IAM managed policy
+// every sending user (/carlos-mail/ path) is created under, as
+// CARLOS_STORE_USER_BOUNDARY is for store users (mailUserBoundary). The
+// boundary should allow ses:SendRawEmail (the one action the inline policy,
+// mail.SendPolicyJSON, grants) and nothing else; each user's inline policy
+// narrows it to that app's identities. A user created before the boundary
+// existed is given it the next time EnsureUser or MintKey runs for it
+// (`carlos email enable`, a standalone credential, a domain change
+// refreshing the app's policies, or a key rotation), and
+// CARLOS_MAIL_BOUNDARY_SWEEP=1 sweeps every /carlos-mail/ user once at
+// start (sweepMailBoundaries) for the ones no walk reaches. So the console
+// role needs iam:PutUserPermissionsBoundary on user/carlos-mail/* beside
+// CreateUser, GetUser, PutUserPolicy and the key calls, and iam:ListUsers
+// (account-wide, Resource "*") for the sweep. Condition
+// PutUserPermissionsBoundary on iam:PermissionsBoundary equal to this ARN
+// from the start, or the role can set any boundary at all. Once every
+// console runs a build that sets the boundary and the sweep reports every
+// user bounded, condition CreateUser and PutUserPolicy on it as well.
+// EnsureUser sets the boundary before it writes the policy, so a
+// conditioned PutUserPolicy does not block the backfill. The rollout order
+// is in README.md.
+// Never grant iam:DeleteUserPermissionsBoundary; nothing here calls it.
 //
 // The console's own email (the invite fallback when Keymail cannot deliver)
 // sends From CARLOS_CONSOLE_MAIL_FROM, defaulting to
@@ -97,6 +122,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -326,7 +352,14 @@ func serve() {
 		}
 	}
 	mailDep := mailDeployment()
-	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
+	mailBoundary, err := mailUserBoundary(mailDep.Region, os.Getenv("CARLOS_MAIL_USER_BOUNDARY"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	newMailProvisioner := func(ctx context.Context, region string) (mail.Provisioner, error) {
+		return mail.NewAWSProvisioner(ctx, region, mailBoundary)
+	}
+	mailProvisioner, dnsWriter := mailBackends(mailDep, newMailProvisioner, dnsrec.NewRoute53Writer)
 	// One release.Store, named, because the senders sweep below needs the
 	// same one the server got.
 	rel := openStore()
@@ -506,6 +539,17 @@ func serve() {
 	// it never touches an app that has not been migrated.
 	if os.Getenv("CARLOS_MAIL_LEGACY_SWEEP") == "1" {
 		go sweepLegacyMail(cfg.HostClaim, rel, st)
+	}
+	// The mail user boundary backfill (CARLOS_MAIL_USER_BOUNDARY): an
+	// operator sets CARLOS_MAIL_BOUNDARY_SWEEP=1 and the next start puts the
+	// boundary on every /carlos-mail/ user that lacks it, including users no
+	// walk will reach again, and logs whether all of them now carry it. Off
+	// by default. It only ever sets the configured boundary, never removes
+	// one, and touches no bucket record. Refused under CARLOS_HOST_CLAIM, as
+	// the legacy sweep is: it would act on IAM users outside the claim mail
+	// gate and the apps' permits.
+	if os.Getenv("CARLOS_MAIL_BOUNDARY_SWEEP") == "1" {
+		go sweepMailBoundaries(context.Background(), cfg.HostClaim, mailProvisioner, log.Printf)
 	}
 	// The S3 change index's reader (CARLOS_CHANGE_INDEX=read, change-index
 	// design §4.6): the run and seed sweeps read their records through a
@@ -991,7 +1035,9 @@ func mailOperators() []string {
 // under would repeat the exact class of bug #167 already cost this
 // codebase once, just for a new pair of variables.
 //
-// NOTHING HERE IS FATAL, unlike storeBackend's coordinates, and — unlike
+// NOTHING HERE IS FATAL, unlike storeBackend's coordinates (the user
+// boundary, CARLOS_MAIL_USER_BOUNDARY, is read and checked separately by
+// mailUserBoundary, and that one is fatal), and — unlike
 // the reasoning that used to sit in this comment — that stays true even
 // now that mailBackends actually constructs a Provisioner and DNS writer
 // from Region and PlatformSuffix. A store deployment booted with the wrong
@@ -1018,6 +1064,27 @@ func mailDeployment() mail.Deployment {
 		// account did not create (#216). Read-only DNS, no AWS.
 		Resolver: net.DefaultResolver,
 	}
+}
+
+// mailUserBoundary checks CARLOS_MAIL_USER_BOUNDARY (raw) against the mail
+// region and returns it trimmed. It is the one mail setting that IS fatal,
+// for storeBackend's CARLOS_STORE_USER_BOUNDARY reason: the mail provisioner
+// calls CreateUser and PutUserPolicy, and a role holding those without a
+// boundary can make a user wider than itself, which turns the console's
+// credentials into a route to the whole AWS account. Without a region there
+// is no provisioner, so the boundary is not needed and not checked.
+func mailUserBoundary(region, raw string) (string, error) {
+	if region == "" {
+		return "", nil
+	}
+	boundary := strings.TrimSpace(raw)
+	if boundary == "" {
+		return "", errors.New("console: CARLOS_MAIL_REGION is set, so also set CARLOS_MAIL_USER_BOUNDARY (the ARN of the permissions-boundary policy that email sending users are created under; leave CARLOS_MAIL_REGION unset for a console with no tenant email)")
+	}
+	if err := mail.CheckUserBoundary(boundary); err != nil {
+		return "", fmt.Errorf("console: CARLOS_MAIL_USER_BOUNDARY: %w", err)
+	}
+	return boundary, nil
 }
 
 // mailBackends constructs the tenant-email Provisioner and DNS Writer from
@@ -1648,6 +1715,47 @@ func sweepLegacyMail(claims bool, rel release.Store, st *console.Store) {
 	if err := st.DropLegacyMailCounts(true); err != nil {
 		log.Printf("console: mail legacy sweep: dropping mail_counts -> %v", err)
 	}
+}
+
+// sweepMailBoundaries runs the mail provisioner's user boundary sweep once
+// and logs what it did: each user it set the boundary on, each it could not,
+// and a last line saying either that all N mail users are bounded or which
+// are not. The last line is what an operator reads before requiring the
+// boundary on iam:CreateUser and iam:PutUserPolicy.
+//
+// Under host claims it refuses before any backend call, exactly as
+// sweepLegacyMail does: p here is the raw provisioner, and every IAM change
+// to a sending user in claim mode has to go through the shared mail gate
+// and the owning app's permit (internal/console/claim_backends.go), which
+// a fleet-wide sweep has neither of.
+func sweepMailBoundaries(ctx context.Context, claims bool, p mail.Provisioner, logf func(string, ...any)) {
+	if claims {
+		logf("console: mail boundary sweep: refused while CARLOS_HOST_CLAIM is on: %v", mail.ErrClaimMailPending)
+		return
+	}
+	sw, ok := p.(mail.UserBoundarySweeper)
+	if !ok {
+		logf("console: mail boundary sweep: skipped, no mail provisioner with user boundaries (set CARLOS_MAIL_REGION and CARLOS_MAIL_USER_BOUNDARY)")
+		return
+	}
+	res, err := sw.SweepUserBoundaries(ctx)
+	for _, u := range res.Fixed {
+		logf("console: mail boundary sweep: set the boundary on %s", u)
+	}
+	var failed []string
+	for _, f := range res.Failed {
+		failed = append(failed, f.User)
+		logf("console: mail boundary sweep: %s NOT bounded: %v", f.User, f.Err)
+	}
+	if err != nil {
+		logf("console: mail boundary sweep: stopped after %d mail users (%d fixed, %d failed), the rest were not checked: %v", res.Total, len(res.Fixed), len(res.Failed), err)
+		return
+	}
+	if len(failed) > 0 {
+		logf("console: mail boundary sweep: %d of %d mail users NOT bounded: %s", len(failed), res.Total, strings.Join(failed, ", "))
+		return
+	}
+	logf("console: mail boundary sweep: all %d mail users bounded (%d already, %d fixed)", res.Total, res.Bounded, len(res.Fixed))
 }
 
 // regionHAEnabled is CARLOS_REGION_HA as strconv.ParseBool reads it: on

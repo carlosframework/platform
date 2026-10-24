@@ -31,6 +31,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -72,11 +73,19 @@ type iamAPI interface {
 	CreateUser(context.Context, *iam.CreateUserInput, ...func(*iam.Options)) (*iam.CreateUserOutput, error)
 	GetUser(context.Context, *iam.GetUserInput, ...func(*iam.Options)) (*iam.GetUserOutput, error)
 	PutUserPolicy(context.Context, *iam.PutUserPolicyInput, ...func(*iam.Options)) (*iam.PutUserPolicyOutput, error)
+	// PutUserPermissionsBoundary backfills the boundary onto a user that
+	// already exists without it (EnsureUser). Its inverse,
+	// DeleteUserPermissionsBoundary, is deliberately NOT on this interface:
+	// nothing in this package may ever take a ceiling off.
+	PutUserPermissionsBoundary(context.Context, *iam.PutUserPermissionsBoundaryInput, ...func(*iam.Options)) (*iam.PutUserPermissionsBoundaryOutput, error)
 	DeleteUserPolicy(context.Context, *iam.DeleteUserPolicyInput, ...func(*iam.Options)) (*iam.DeleteUserPolicyOutput, error)
 	CreateAccessKey(context.Context, *iam.CreateAccessKeyInput, ...func(*iam.Options)) (*iam.CreateAccessKeyOutput, error)
 	UpdateAccessKey(context.Context, *iam.UpdateAccessKeyInput, ...func(*iam.Options)) (*iam.UpdateAccessKeyOutput, error)
 	DeleteAccessKey(context.Context, *iam.DeleteAccessKeyInput, ...func(*iam.Options)) (*iam.DeleteAccessKeyOutput, error)
 	ListAccessKeys(context.Context, *iam.ListAccessKeysInput, ...func(*iam.Options)) (*iam.ListAccessKeysOutput, error)
+	// ListUsers is the boundary sweep's listing (SweepUserBoundaries), always
+	// with PathPrefix UserPath.
+	ListUsers(context.Context, *iam.ListUsersInput, ...func(*iam.Options)) (*iam.ListUsersOutput, error)
 	DeleteUser(context.Context, *iam.DeleteUserInput, ...func(*iam.Options)) (*iam.DeleteUserOutput, error)
 }
 
@@ -91,6 +100,9 @@ type awsProvisioner struct {
 	iam     iamAPI
 	region  string
 	account string
+	// boundary is the permissions-boundary policy ARN every sending user
+	// carries. See EnsureUser for why it is not optional.
+	boundary string
 }
 
 var _ Provisioner = (*awsProvisioner)(nil)
@@ -106,7 +118,15 @@ var _ Provisioner = (*awsProvisioner)(nil)
 // SESv2 does not return an identity ARN, so EnsureIdentity must compose one,
 // and composing it needs the account id. Resolving it once at construction
 // keeps every walk free of an extra round trip.
-func NewAWSProvisioner(ctx context.Context, region string) (Provisioner, error) {
+//
+// boundary is the ARN of the IAM managed policy every sending user is created
+// under (cmd/console reads it from CARLOS_MAIL_USER_BOUNDARY). It is required,
+// and checked before any AWS call: a provisioner without one would create
+// users with no ceiling at all (see EnsureUser).
+func NewAWSProvisioner(ctx context.Context, region, boundary string) (Provisioner, error) {
+	if err := checkUserBoundary(boundary); err != nil {
+		return nil, err
+	}
 	cfg, err := rootaws.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("mail: load aws config: %w", err)
@@ -117,11 +137,44 @@ func NewAWSProvisioner(ctx context.Context, region string) (Provisioner, error) 
 		return nil, fmt.Errorf("mail: resolve caller identity: %w", err)
 	}
 	return &awsProvisioner{
-		ses:     sesv2.NewFromConfig(cfg),
-		iam:     iam.NewFromConfig(cfg),
-		region:  region,
-		account: aws.ToString(ident.Account),
+		ses:      sesv2.NewFromConfig(cfg),
+		iam:      iam.NewFromConfig(cfg),
+		region:   region,
+		account:  aws.ToString(ident.Account),
+		boundary: boundary,
 	}, nil
+}
+
+// ErrNoUserBoundary is what NewAWSProvisioner, EnsureUser and
+// CheckUserBoundary wrap when the permissions boundary is missing or is not
+// an IAM policy ARN.
+var ErrNoUserBoundary = errors.New("mail: sending users need a permissions boundary")
+
+// CheckUserBoundary is checkUserBoundary for the console's startup check,
+// so a bad CARLOS_MAIL_USER_BOUNDARY stops the console booting rather than
+// only failing NewAWSProvisioner.
+func CheckUserBoundary(boundary string) error { return checkUserBoundary(boundary) }
+
+// userBoundaryARN is the only shape a boundary may take: a customer managed
+// policy, arn:<partition>:iam::<12-digit account>:policy/<path><name>. The
+// path is IAM's /-separated segments and the name IAM's policy-name
+// characters (letters, digits and + = , . @ _ -, at most 128). Anything else,
+// including wildcards, spaces and control characters, is refused. An AWS
+// managed policy (account "aws") is refused too: none of them is a sensible
+// ceiling for a sending user.
+var userBoundaryARN = regexp.MustCompile(`^arn:aws(-[a-z]+)*:iam::[0-9]{12}:policy/([A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,128}$`)
+
+// checkUserBoundary refuses an empty boundary, and anything not shaped like
+// userBoundaryARN. The shape check is there so a typo fails at boot, not at
+// the first CreateUser against a live account.
+func checkUserBoundary(boundary string) error {
+	if boundary == "" {
+		return fmt.Errorf("%w: none configured", ErrNoUserBoundary)
+	}
+	if len(boundary) > 2048 || !userBoundaryARN.MatchString(boundary) {
+		return fmt.Errorf("%w: %q is not an IAM customer managed policy ARN (arn:aws:iam::<12-digit account>:policy/<name>)", ErrNoUserBoundary, boundary)
+	}
+	return nil
 }
 
 // checkRegion refuses a call naming a region other than the one this
@@ -393,7 +446,31 @@ func (p *awsProvisioner) DeleteIdentity(ctx context.Context, region, domain stri
 
 // ---- IAM --------------------------------------------------------------
 
+// EnsureUser creates the sending user at path if absent, under the
+// permissions boundary, and writes its inline policy either way.
+//
+// THE BOUNDARY IS THE LOAD-BEARING HALF, not a hardening extra. The console's
+// role may call CreateUser, PutUserPolicy and CreateAccessKey on the mail
+// user path. Without a boundary, anyone acting as that role can create a
+// user there, give it an administrator inline policy and mint it a key: the
+// whole AWS account. The path says which user is made, never what it may do.
+// The boundary is a ceiling that holds whatever inline policy is written,
+// including a wrong one from this code. objstore's EnsureUser closed the
+// same gap for store users.
+//
+// A user that already exists (a re-run after a crash, a policy refresh, or a
+// user created before this boundary existed) is read back with GetUser. If
+// it carries no boundary, or a different one, PutUserPermissionsBoundary sets
+// the configured one BEFORE PutUserPolicy runs. That is how users created
+// unbounded get fixed, and the order matters: once the operator conditions
+// PutUserPolicy on iam:PermissionsBoundary, the policy write on a user still
+// unbounded is refused. This never removes a boundary.
 func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path string, identityARNs, configSetARNs, domains []string) (string, error) {
+	// NewAWSProvisioner already refused an empty boundary. Checked again
+	// here because this is the call that would act without one.
+	if err := checkUserBoundary(p.boundary); err != nil {
+		return "", err
+	}
 	// Render the policy FIRST. SendPolicyJSON refuses an empty grant, and
 	// refusing before CreateUser is what stops a principal existing with no
 	// policy at all — an unscoped sending user, briefly, is still one.
@@ -403,7 +480,9 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path string, iden
 	}
 	var arn string
 	out, err := p.iam.CreateUser(ctx, &iam.CreateUserInput{
-		UserName: aws.String(name), Path: aws.String(path),
+		UserName:            aws.String(name),
+		Path:                aws.String(path),
+		PermissionsBoundary: aws.String(p.boundary),
 	})
 	if err != nil {
 		if !isAlreadyExists(err) {
@@ -412,6 +491,12 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path string, iden
 		got, gerr := p.iam.GetUser(ctx, &iam.GetUserInput{UserName: aws.String(name)})
 		if gerr != nil {
 			return "", fmt.Errorf("mail: get existing user %q: %w", name, gerr)
+		}
+		if got.User == nil {
+			return "", fmt.Errorf("mail: get existing user %q: no user in the response", name)
+		}
+		if err := p.backfillBoundary(ctx, name, got.User); err != nil {
+			return "", err
 		}
 		arn = aws.ToString(got.User.Arn)
 	} else {
@@ -427,7 +512,45 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path string, iden
 	return arn, nil
 }
 
+// ensureUserBoundary reads user and backfills the boundary onto it.
+func (p *awsProvisioner) ensureUserBoundary(ctx context.Context, user string) error {
+	if err := checkUserBoundary(p.boundary); err != nil {
+		return err
+	}
+	got, err := p.iam.GetUser(ctx, &iam.GetUserInput{UserName: aws.String(user)})
+	if err != nil {
+		return fmt.Errorf("mail: get user %q: %w", user, err)
+	}
+	if got.User == nil {
+		return fmt.Errorf("mail: get user %q: no user in the response", user)
+	}
+	return p.backfillBoundary(ctx, user, got.User)
+}
+
+// backfillBoundary sets p.boundary on an existing user that lacks it or
+// carries another one. A user already carrying it costs no call.
+func (p *awsProvisioner) backfillBoundary(ctx context.Context, name string, u *iamtypes.User) error {
+	if u.PermissionsBoundary != nil && aws.ToString(u.PermissionsBoundary.PermissionsBoundaryArn) == p.boundary {
+		return nil
+	}
+	if _, err := p.iam.PutUserPermissionsBoundary(ctx, &iam.PutUserPermissionsBoundaryInput{
+		UserName:            aws.String(name),
+		PermissionsBoundary: aws.String(p.boundary),
+	}); err != nil {
+		return fmt.Errorf("mail: set permissions boundary on existing user %q: %w", name, err)
+	}
+	return nil
+}
+
+// MintKey creates a fresh access key for user, after making sure the user
+// carries the boundary. Every walk that mints calls this, and rotation
+// (Rotate) reaches it WITHOUT EnsureUser, so this is the check that no key
+// is ever minted for an unbounded user: one GetUser, and a
+// PutUserPermissionsBoundary only when the boundary is missing or different.
 func (p *awsProvisioner) MintKey(ctx context.Context, user string) (string, string, error) {
+	if err := p.ensureUserBoundary(ctx, user); err != nil {
+		return "", "", err
+	}
 	out, err := p.iam.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String(user)})
 	if err != nil {
 		return "", "", fmt.Errorf("mail: create access key for %q: %w", user, err)
