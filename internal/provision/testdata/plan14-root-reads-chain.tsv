@@ -2,3 +2,4 @@
 # One per line: <overlay file name under testdata>\t<the seal it leaves>.
 # make census-propose appends here; nothing else edits this file.
 plan14-root-reads-sec-host-imdsv2-module.tsv	945934f5978ace14dc5a9bae0ed69dfabf29b994504fc843c03d4a633ecd6c6a
+plan14-root-reads-sec-deps-dos-bumps.tsv	945934f5978ace14dc5a9bae0ed69dfabf29b994504fc843c03d4a633ecd6c6a
