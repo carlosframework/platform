@@ -430,6 +430,7 @@ func serve() {
 		// The carlos db door's data bucket and this box's placement
 		// (dbDoorWiring).
 		HostClaim:                 hostClaim,
+		RunKeysEnabled:            os.Getenv("CARLOS_RUN_KEYS") == "on", // keyed run creates, once every box carries run_keys
 		HostConsoleID:             os.Getenv("CARLOS_CONSOLE_ID"),
 		DBVersions:                dbVersions,
 		HibernateBucket:           dbBucket,

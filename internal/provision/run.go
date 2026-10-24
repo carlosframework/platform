@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/runs"
 )
 
 // RunState is a `carlos run` on the instance record (run spec §5.1). Box
@@ -83,17 +85,107 @@ func SetRecordRun(ctx context.Context, s release.Store, acct, app, host string, 
 	return updateRecord(ctx, s, acct, app, host, mut)
 }
 
-// RunAdmission is what the console decided for a new run.
+// RunAdmission is what the console decided for a new run. Key is the
+// caller's scoped Idempotency-Key (runs.ScopedKey), "" for an unkeyed
+// create; Digest is the request's runs.MetaDigest and Caller the caller's
+// runs.CallerOf, both set with Key.
 type RunAdmission struct {
-	ID, By   string
-	Deadline time.Time // the pickup deadline
+	ID, By              string
+	Deadline            time.Time // the pickup deadline
+	Key, Digest, Caller string
+}
+
+// RunKey is one keyed admission on the record: the scoped key, the run it
+// admitted, the request's digest, the caller (runs.CallerOf, which the
+// per-caller cap counts by) and when.
+type RunKey struct {
+	Key    string    `json:"key"`
+	RunID  string    `json:"run_id"`
+	Digest string    `json:"digest"`
+	Caller string    `json:"caller"`
+	At     time.Time `json:"at"`
+}
+
+// RunKeyReplay is RunAdmit finding its key already admitted with the same
+// digest: RunID is the run that admission made, and this one admitted
+// nothing. It is the caller's own earlier write when RunID is the id it
+// minted (updateRecord's retry after a lost answer), and a twin's otherwise.
+type RunKeyReplay struct{ RunID string }
+
+func (e *RunKeyReplay) Error() string {
+	return "provision: the idempotency key already admitted " + e.RunID
+}
+
+// ErrRunKeyReused: the key was admitted for a different request.
+var ErrRunKeyReused = errors.New("provision: the idempotency key was used for a different request")
+
+// RunKeyFor is the record's entry for the scoped key, when one younger than
+// runs.KeyTTL is there.
+func (r Record) RunKeyFor(key string, now time.Time) (RunKey, bool) {
+	for _, k := range r.RunKeys {
+		if k.Key == key && now.Sub(k.At) < runs.KeyTTL {
+			return k, true
+		}
+	}
+	return RunKey{}, false
+}
+
+// prunedRunKeys is keys without the entries runs.KeyTTL old or older, then
+// with only the newest runs.MaxRunKeysPerCaller of each caller, in age order
+// (oldest first). The cap is per caller so that no caller's admissions can
+// evict another caller's key: a key is honoured for runs.KeyTTL, or until
+// that same caller makes runs.MaxRunKeysPerCaller newer keyed admissions on
+// this instance, whichever comes first.
+func prunedRunKeys(keys []RunKey, now time.Time) []RunKey {
+	var fresh []RunKey
+	for _, k := range keys {
+		if now.Sub(k.At) < runs.KeyTTL {
+			fresh = append(fresh, k)
+		}
+	}
+	sort.SliceStable(fresh, func(i, j int) bool { return fresh[i].At.Before(fresh[j].At) })
+	kept := make([]bool, len(fresh))
+	per := map[string]int{}
+	for i := len(fresh) - 1; i >= 0; i-- {
+		if per[fresh[i].Caller] < runs.MaxRunKeysPerCaller {
+			per[fresh[i].Caller]++
+			kept[i] = true
+		}
+	}
+	var out []RunKey
+	for i, k := range fresh {
+		if kept[i] {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // RunAdmit admits a run: refused while a move is in flight, while a run is
 // open, or while the record is an uncommitted import. A terminal run is
 // replaced.
+//
+// A keyed admission checks its key first, before every refusal, so a retry
+// is answered even while its own run is open: the key already admitted with
+// the same digest is a *RunKeyReplay, with another digest ErrRunKeyReused.
+// A keyed admission that succeeds records its key in the same write.
+// run_keys is pruned by age on every admission and by each caller's count
+// when one is added; nothing else changes it.
 func RunAdmit(p RunAdmission) func(*Record) error {
 	return func(rec *Record) error {
+		now := time.Now().UTC()
+		keys := prunedRunKeys(rec.RunKeys, now)
+		if p.Key != "" {
+			if p.Digest == "" || p.Caller == "" {
+				return fmt.Errorf("%w: malformed admission", ErrRunConflict)
+			}
+			if k, ok := (Record{RunKeys: keys}).RunKeyFor(p.Key, now); ok {
+				if k.Digest != p.Digest {
+					return ErrRunKeyReused
+				}
+				return &RunKeyReplay{RunID: k.RunID}
+			}
+		}
 		switch {
 		case p.ID == "" || p.Deadline.IsZero():
 			return fmt.Errorf("%w: malformed admission", ErrRunConflict)
@@ -110,6 +202,13 @@ func RunAdmit(p RunAdmission) func(*Record) error {
 			return ErrRunImport
 		}
 		rec.ActiveRun = &RunState{ID: p.ID, State: RunQueued, By: p.By, Deadline: p.Deadline.UTC()}
+		if p.Key != "" {
+			keys = prunedRunKeys(append(keys, RunKey{Key: p.Key, RunID: p.ID, Digest: p.Digest, Caller: p.Caller, At: now}), now)
+		}
+		if len(keys) == 0 {
+			keys = nil // an empty list stays absent from the record
+		}
+		rec.RunKeys = keys
 		return nil
 	}
 }

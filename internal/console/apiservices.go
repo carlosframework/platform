@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/runs"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -66,6 +67,14 @@ type serviceView struct {
 	// Rungs is a deploy credential's ladder bound, canonical order. An
 	// empty array, never null, for every other row.
 	Rungs []string `json:"rungs"`
+	// Commands is a run credential's granted command prefixes, each a list
+	// of words, in the order minted. An empty array, never null, for every
+	// other row.
+	Commands [][]string `json:"commands"`
+	// CommandsUnreadable is true for a run row whose stored command list
+	// cannot be read, which CLIPrincipal refuses at sign-in. Omitted
+	// otherwise. Commands is then [].
+	CommandsUnreadable bool `json:"commands_unreadable,omitempty"`
 	// Created is when the credential was GRANTED; Rotated is when its
 	// current secret began. The two answer different questions — how long
 	// has this existed, and how old is the secret in use right now — and a
@@ -177,6 +186,10 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		// Rungs is the deploy credential's ladder bound: the rungs it may
 		// move. Required for role deploy, refused for every other role.
 		Rungs []string `json:"rungs"`
+		// Commands is the run credential's granted command prefixes, each
+		// a list of argv words. Required for role run, refused for every
+		// other role.
+		Commands [][]string `json:"commands"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -223,7 +236,7 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	actor := auditActor(p, acct)
-	secret, err := s.store.NewServicePrincipalScopedContext(r.Context(), acct.ID, name, app, role, req.Rungs, actor, time.Now())
+	secret, err := s.store.NewServicePrincipalScopedContext(r.Context(), acct.ID, name, app, role, req.Rungs, req.Commands, actor, time.Now())
 	if err != nil {
 		// The sentinel, not a string match: a name collision is the
 		// caller's to fix and a busy database is not, and the two must not
@@ -256,6 +269,10 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 			jsonError(w, http.StatusBadRequest, "only a deploy credential takes rungs")
 			return
 		}
+		if msg, ok := runMintRefusal(err); ok {
+			jsonError(w, http.StatusBadRequest, msg+runMintFlagHint(err))
+			return
+		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)
 		jsonError(w, http.StatusInternalServerError, "could not mint the credential — try again")
 		return
@@ -269,20 +286,66 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 	if canon != "" {
 		rungs = strings.Split(canon, ",")
 	}
+	commands := [][]string{}
+	if role == svcrole.Run {
+		commands = req.Commands // already validated by the mint
+	}
 	detail := "minted service credential " + name + " with role " + string(role) + " over " + scope + " (cli)"
-	if role == svcrole.Deploy {
+	switch role {
+	case svcrole.Deploy:
 		detail = fmt.Sprintf("minted service credential %s with role deploy over app %s, rungs %s (%s)", name, app, canon, "cli")
+	case svcrole.Run:
+		detail = fmt.Sprintf("minted service credential %s with role run over app %s, commands %s (%s)", name, app, runs.FormatCommandList(commands), "cli")
 	}
 	s.audit(acct, serviceAuditKey(name, app), actor, "service-create", detail)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"name":    name,
-		"role":    string(role),
-		"app":     app,
-		"rungs":   rungs,
-		"account": acct.Sqid,
-		"token":   secret,
-		"doors":   s.doorsFor(role),
+		"name":     name,
+		"role":     string(role),
+		"app":      app,
+		"rungs":    rungs,
+		"commands": commands,
+		"account":  acct.Sqid,
+		"token":    secret,
+		"doors":    s.doorsFor(role),
 	})
+}
+
+// runMintRefusal is the words for a run credential's mint refusals, shared
+// by both mint doors so they cannot describe one rule two ways. ok is false
+// for an error that is not one of them. The API door adds the flag to fix
+// (runMintFlagHint); the console form says it as a sentence.
+func runMintRefusal(err error) (msg string, ok bool) {
+	switch {
+	case errors.Is(err, ErrAccountScopedRun):
+		return "a run credential must name one app", true
+	case errors.Is(err, ErrRunNeedsCommands), errors.Is(err, runs.ErrNoCommands):
+		return `a run credential must name the commands it may run, for example "import classic"`, true
+	case errors.Is(err, ErrCommandsNeedRun):
+		return "only a run credential takes commands", true
+	case errors.Is(err, runs.ErrTooManyCommands):
+		return fmt.Sprintf("a run credential takes at most %d command prefixes", runs.MaxCommandPrefixes), true
+	case errors.Is(err, runs.ErrEmptyCommand):
+		return "a command prefix has no words", true
+	case errors.Is(err, runs.ErrEmptyCommandWord):
+		return "a command prefix holds an empty word", true
+	case errors.Is(err, runs.ErrCommandWordTooLong):
+		return fmt.Sprintf("a command word is over %d bytes", runs.MaxCommandWordBytes), true
+	case errors.Is(err, runs.ErrCommandWordChars):
+		return "a command word holds a space, a comma or a character that cannot be printed", true
+	}
+	return "", false
+}
+
+// runMintFlagHint names the CLI flag that fixes a run mint refusal, the way
+// the deploy refusals name --app and --rungs.
+func runMintFlagHint(err error) string {
+	switch {
+	case errors.Is(err, ErrAccountScopedRun):
+		return " (--app)"
+	case errors.Is(err, ErrCommandsNeedRun):
+		return ""
+	}
+	return " (--commands)"
 }
 
 // handleAPIServiceList answers `carlos services list`: every live credential
@@ -308,6 +371,10 @@ func (s *Server) handleAPIServiceList(w http.ResponseWriter, r *http.Request) {
 		if t.Rungs != "" {
 			rungs = strings.Split(t.Rungs, ",")
 		}
+		commands := t.CommandPrefixes()
+		if commands == nil {
+			commands = [][]string{}
+		}
 		out = append(out, serviceView{
 			ID:       t.ID,
 			Name:     t.Name,
@@ -315,10 +382,16 @@ func (s *Server) handleAPIServiceList(w http.ResponseWriter, r *http.Request) {
 			Role:     t.Role,
 			App:      t.App,
 			Rungs:    rungs,
-			Created:  serviceStamp(t.CreatedAt),
-			Rotated:  serviceStamp(t.RotatedAt),
-			LastUsed: serviceStamp(t.LastUsed),
-			MintedBy: t.Address,
+			Commands: commands,
+			// Set only for a run row whose stored list cannot be read:
+			// CLIPrincipal refuses it, and an empty list would read as
+			// a credential that may run nothing rather than one that
+			// cannot sign in at all.
+			CommandsUnreadable: t.CommandsUnreadable(),
+			Created:            serviceStamp(t.CreatedAt),
+			Rotated:            serviceStamp(t.RotatedAt),
+			LastUsed:           serviceStamp(t.LastUsed),
+			MintedBy:           t.Address,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"services": out})

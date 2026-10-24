@@ -54,7 +54,7 @@ func TestUnknownStoredRoleIsNotSignedInAtEveryDoor(t *testing.T) {
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "hello", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "ci", "hello", svcrole.Deploy, []string{"edge"}, "paul@keymail.dev", time.Now())
+	raw, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "ci", "hello", svcrole.Deploy, []string{"edge"}, nil, "paul@keymail.dev", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

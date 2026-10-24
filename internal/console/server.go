@@ -484,6 +484,13 @@ type Config struct {
 
 	HostClaim      bool
 	WakeRetryReset *WakeRetryResetDoor
+	// RunKeysEnabled admits keyed run creates (CARLOS_RUN_KEYS=on; service
+	// runs spec § 3). Off, a create that carries an Idempotency-Key is
+	// refused 503 keys_not_ready before anything is written, because a box
+	// binary older than the record's run_keys would drop the key on its
+	// next record write. It is turned on once every box runs a build that
+	// carries run_keys through.
+	RunKeysEnabled bool
 	// SeedScratchDir is <console data>/scratch/seeds: --from restores and
 	// import spools. Start-up removes the pool's own leftovers from it.
 	// Empty: the seed doors answer 507.

@@ -52,7 +52,7 @@ func TestDeployIsBoundToItsApp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tok, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "ci", "hello", svcrole.Deploy, []string{"edge"}, "paul@keymail.dev", time.Now())
+	tok, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "ci", "hello", svcrole.Deploy, []string{"edge"}, nil, "paul@keymail.dev", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

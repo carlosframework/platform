@@ -494,6 +494,13 @@ func (c *consoleClient) doMultipart(ctx context.Context, path string, write func
 // is a 405 rather than an upload. Everything else — the pipe, the client and
 // the raw non-2xx body — is doMultipart's, unchanged and not a second copy.
 func (c *consoleClient) doMultipartMethod(ctx context.Context, method, path string, write func(*multipart.Writer) error) (int, []byte, error) {
+	return c.doMultipartHeaders(ctx, method, path, nil, write)
+}
+
+// doMultipartHeaders is doMultipartMethod with extra request headers, such
+// as a run's Idempotency-Key. They are set before the content type and the
+// bearer, which they cannot override.
+func (c *consoleClient) doMultipartHeaders(ctx context.Context, method, path string, headers http.Header, write func(*multipart.Writer) error) (int, []byte, error) {
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	go func() {
@@ -511,6 +518,9 @@ func (c *consoleClient) doMultipartMethod(ctx context.Context, method, path stri
 		// leaking it.
 		pr.Close()
 		return 0, nil, err
+	}
+	for k, vs := range headers {
+		req.Header[k] = vs
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	if c.token != "" {

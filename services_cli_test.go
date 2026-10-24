@@ -106,7 +106,7 @@ func TestAPISessionServiceCreateAndList(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	token, doors, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil)
+	token, doors, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil)
 	if err != nil {
 		t.Fatalf("createService: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestAPISessionServiceCreateExactAccountID(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	if _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab", Exact: true}, "x", "publish", "", nil); err != nil {
+	if _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab", Exact: true}, "x", "publish", "", nil, nil); err != nil {
 		t.Fatalf("createService: %v", err)
 	}
 	if gotQuery != "exact=sqid" {
@@ -160,7 +160,7 @@ func TestAPISessionServiceCreateDuplicateName(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	if _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil); err == nil ||
+	if _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil); err == nil ||
 		err.Error() != "a credential named amadan-hub already exists in this account" {
 		t.Fatalf("createService duplicate = %v, want the server's sentence", err)
 	}
@@ -225,7 +225,7 @@ func TestAPISessionServiceDoorsSurfaceServerErrors(t *testing.T) {
 	s := newTestSession(ts.URL)
 	acct := apiAcct{Seg: "bab"}
 
-	if _, _, _, err := s.createService(context.Background(), acct, "x", "publish", "", nil); err == nil {
+	if _, _, _, _, err := s.createService(context.Background(), acct, "x", "publish", "", nil, nil); err == nil {
 		t.Fatal("createService against a 403 must error")
 	}
 	if _, err := s.listServices(context.Background(), acct); err == nil {
@@ -253,7 +253,7 @@ func TestAPISessionServiceCreateUnreadableBodyTellsOperatorToRecover(t *testing.
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil)
+	_, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil)
 	if err == nil {
 		t.Fatal("createService with an unreadable 201 body must error")
 	}
@@ -311,6 +311,12 @@ func newFakeServicesConsole(t *testing.T) *fakeServicesConsole {
 				{"id": strings.Repeat("b", 64), "name": "", "role": "instance", "app": "router",
 					"label": "router", "created": "2026-08-01T00:00:00Z", "rotated": "",
 					"last_used": "", "minted_by": "paul@keymail.dev"},
+				{"id": strings.Repeat("c", 64), "name": "importer", "role": "run", "app": "titogo",
+					"commands": [][]string{{"import", "classic"}, {"import", "sync"}},
+					"created":  "2026-10-24T00:00:00Z", "minted_by": "paul@keymail.dev"},
+				{"id": strings.Repeat("d", 64), "name": "mangled", "role": "run", "app": "titogo",
+					"commands": [][]string{}, "commands_unreadable": true,
+					"created": "2026-10-24T00:00:00Z", "minted_by": "paul@keymail.dev"},
 			},
 		})
 	})
@@ -790,6 +796,9 @@ func TestServicesCLIUsageErrors(t *testing.T) {
 		{"services create missing role", []string{"services", "create", "-account", "bab", "amadan-hub"}, "usage: carlos services create"},
 		{"services create bad role", []string{"services", "create", "-role", "wizard", "-account", "bab", "amadan-hub"}, "unknown role"},
 		{"services create bad name", []string{"services", "create", "-role", "publish", "-account", "bab", "Bad Name"}, "not a usable service credential name"},
+		{"services create commands without run", []string{"services", "create", "-role", "publish", "-commands", "import classic", "-account", "bab", "hub"}, "--commands is only for --role run"},
+		{"services create run without commands", []string{"services", "create", "-role", "run", "-app", "hello", "-account", "bab", "importer"}, "--role run needs --commands"},
+		{"services create run with only commas", []string{"services", "create", "-role", "run", "-app", "hello", "-commands", " , ", "-account", "bab", "importer"}, "--role run needs --commands"},
 		{"services rotate no args", []string{"services", "rotate"}, "usage: carlos services rotate"},
 		{"services rotate bad name", []string{"services", "rotate", "-account", "bab", "Bad Name"}, "not a usable service credential name"},
 		{"services revoke no args", []string{"services", "revoke"}, "usage: carlos services revoke"},
@@ -847,7 +856,7 @@ func TestAPISessionServiceCreateCarriesRungs(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, gotRungs, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "ci", "deploy", "hello", []string{"edge", "canary"})
+	_, _, gotRungs, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "ci", "deploy", "hello", []string{"edge", "canary"}, nil)
 	if err != nil {
 		t.Fatalf("createService: %v", err)
 	}
@@ -871,16 +880,97 @@ func TestAPISessionServiceCreateCarriesRungs(t *testing.T) {
 // first line names its rungs; every other role keeps today's line.
 func TestServicesCreatePrintsTheRungsForADeployCredential(t *testing.T) {
 	buf := captureStdout(t)
-	printServiceCreated("bab", "ci", "deploy", "hello", []string{"canary", "edge"}, "tok", nil)
+	printServiceCreated("bab", "ci", "deploy", "hello", []string{"canary", "edge"}, nil, "tok", nil)
 	first, _, _ := strings.Cut(buf.String(), "\n")
 	if want := "minted service:bab/ci (role deploy, app hello, rungs canary, edge)"; first != want {
 		t.Fatalf("first line = %q, want %q", first, want)
 	}
 
 	buf2 := captureStdout(t)
-	printServiceCreated("bab", "hub", "publish", "", nil, "tok", nil)
+	printServiceCreated("bab", "hub", "publish", "", nil, nil, "tok", nil)
 	first, _, _ = strings.Cut(buf2.String(), "\n")
 	if want := "minted service:bab/hub (role publish, account-wide)"; first != want {
 		t.Fatalf("publish first line = %q, want %q", first, want)
+	}
+}
+
+// TestAPISessionServiceCreateCarriesCommands: the request body carries the
+// command prefixes as given, the response's commands come back as the
+// fourth return, and a listing row's commands decode into
+// apiServiceView.Commands.
+func TestAPISessionServiceCreateCarriesCommands(t *testing.T) {
+	var gotRaw []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			gotRaw, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusCreated)
+			w.Write([]byte(`{"token":"t","doors":[],"rungs":[],"commands":[["import","classic"]]}`))
+			return
+		}
+		w.Write([]byte(`{"services":[{"id":"x","name":"imp","role":"run","app":"hello","rungs":[],"commands":[["import","classic"],["import","sync"]]}]}`))
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	_, _, _, gotCommands, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "imp", "run", "hello", nil,
+		[][]string{{"import", "classic"}})
+	if err != nil {
+		t.Fatalf("createService: %v", err)
+	}
+	if !strings.Contains(string(gotRaw), `"commands":[["import","classic"]]`) {
+		t.Fatalf("request body = %s, want it to carry the commands", gotRaw)
+	}
+	if strings.Contains(string(gotRaw), `"rungs"`) {
+		t.Fatalf("request body = %s, want no rungs for a run credential", gotRaw)
+	}
+	if want := [][]string{{"import", "classic"}}; !reflect.DeepEqual(gotCommands, want) {
+		t.Fatalf("gotCommands = %v, want %v", gotCommands, want)
+	}
+	rows, err := s.listServices(context.Background(), apiAcct{Seg: "bab"})
+	if err != nil {
+		t.Fatalf("listServices: %v", err)
+	}
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0].Commands, [][]string{{"import", "classic"}, {"import", "sync"}}) {
+		t.Fatalf("listServices rows = %+v", rows)
+	}
+}
+
+// TestServicesCreatePrintsTheCommandsForARunCredential: a run credential's
+// first line names what it may run.
+func TestServicesCreatePrintsTheCommandsForARunCredential(t *testing.T) {
+	buf := captureStdout(t)
+	printServiceCreated("bab", "imp", "run", "hello", nil, [][]string{{"import", "classic"}, {"import", "sync"}}, "tok", nil)
+	first, _, _ := strings.Cut(buf.String(), "\n")
+	if want := "minted service:bab/imp (role run, app hello, commands import classic, import sync)"; first != want {
+		t.Fatalf("first line = %q, want %q", first, want)
+	}
+}
+
+// TestRunServicesListShowsCommands: a run row's commands print in the
+// --commands form, so they can be copied into another mint, and a run row
+// whose stored list the console cannot read says so instead of "-".
+func TestRunServicesListShowsCommands(t *testing.T) {
+	servicesCLIFixture(t)
+	buf := captureStdout(t)
+	RunServices([]string{"ls", "-account", "bab"})
+	out := buf.String()
+	for _, line := range strings.Split(out, "\n") {
+		switch {
+		case strings.HasPrefix(line, "importer "):
+			if !strings.Contains(line, "import classic,import sync") {
+				t.Errorf("importer row does not show its commands: %q", line)
+			}
+		case strings.HasPrefix(line, "mangled "):
+			if !strings.Contains(line, "(unreadable — refused at sign-in)") {
+				t.Errorf("mangled row does not say its commands are unreadable: %q", line)
+			}
+		case strings.HasPrefix(line, "amadan-hub "):
+			if strings.Contains(line, "unreadable") {
+				t.Errorf("a publish row says unreadable: %q", line)
+			}
+		}
+	}
+	if !strings.Contains(out, "importer ") || !strings.Contains(out, "mangled ") {
+		t.Fatalf("services ls is missing a run row:\n%s", out)
 	}
 }

@@ -1491,6 +1491,12 @@ var claimFixtures = map[string]claimFixture{
 		status: http.StatusConflict,
 		msg:    claimRunUnsupportedMsg,
 	}},
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/runs": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/titogo/instances/acme.example.com/runs?key=k", ""),
+		status: http.StatusConflict,
+		msg:    claimRunUnsupportedMsg,
+	}},
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo"),
 		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/titogo/instances/acme.example.com/runs/run_aaaaaaaaaaaaaaaaaaaaaaaaaa", ""),

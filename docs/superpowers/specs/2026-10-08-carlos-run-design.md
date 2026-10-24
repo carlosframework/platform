@@ -31,6 +31,8 @@ instance".
    `carlos db pull`. Service credentials are refused. A member can already
    read every instance's database and publish to non-stable channels, so
    this grants nothing new.
+   *Amended 2026-10-24: a `run` service credential may, for the commands it
+   was granted. See `2026-10-24-service-runs-design.md`.*
 2. **Output transport:** the run's own chunks in the deployment bucket,
    polled by the CLI through the console. There is no new network path; the
    console still never connects to a box.

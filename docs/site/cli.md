@@ -586,7 +586,7 @@ Runs one command of your app against one instance, as that instance: the same bu
 carlos run --app shop --instance shop.example.com --file orders.csv -- import orders.csv
 ```
 
-Any person who is a member of the account can run a command. A service credential cannot.
+Any person who is a member of the account can run a command. A service credential cannot. The one exception is a `run` credential, which can run the commands it was minted with. [Runs from a service](#runs-from-a-service) says how.
 
 Each --file is uploaded with the request and placed, under its own name, in the directory CARLOS_RUN_DIR names. Together they can come to 64 MB. The directory is deleted when the run ends.
 
@@ -596,9 +596,77 @@ A hibernating instance is woken first. A live one keeps serving, and the command
 
 carlos run exits with the command's own status, 128 plus the signal number when a signal ended it, 124 when it timed out, 125 when it was interrupted or the instance let go of it without a result, 130 when you cancelled it, 3 when the box refused it or did not pick it up within 60 seconds, and 2 when the console refused it.
 
-carlos logs shows when each run started, who asked for it and how it ended. The command's output is not kept there.
+carlos logs shows when each run started, who asked for it and how it ended. The command's output is not kept there. A service's run reads "started by service ci", with the person it named, if any, marked as the service's statement.
+
+If you cannot tell whether a run started (the connection dropped as you sent it), start it with `--idempotency-key <key>`. The key is a string you choose: 1 to 128 characters of letters, digits, dots, underscores, colons and hyphens. Run the same command again with the same key and the same files, and carlos says `already started: run <id>` and follows that run, instead of starting a second. Each `--file` is hashed first, because a key only matches a request that is the same in every byte. The same key with a different command, timeout or file is refused with `idempotency_key_reused`. A key is yours alone: no other person or service can see it or collide with it. It is honoured for 24 hours, or until you have made 32 newer keyed admissions on that instance, whichever comes first. After that the same key starts a new run. If the run has since finished and its output was read, or has been cleared away, carlos says `run <id> was already started with this key, and its output is no longer kept` and exits 2: the run happened, but there is nothing left to follow.
 
 Arguments are kept in the account's audit log, with who ran them. Never put a secret in an argument. Pass it in a --file, or keep it in the instance's environment.
+
+#### Runs from a service
+
+A server that has no person at a terminal, such as a back office that imports an account's data, can start and follow runs with a `run` credential. The account owner mints it:
+
+```sh
+carlos services create --role run --app shop --commands "import classic,import sync" fleet-runs
+```
+
+`--app` and `--commands` are both required. A `run` credential starts, follows, cancels, expires and acknowledges runs of its own app's instances, and does nothing else. No other role can run commands, `admin` included: a credential that can provision instances cannot run commands on them unless it was also minted for that.
+
+`--commands` is a comma-separated list of prefixes, and each prefix is its words separated by spaces. A run is allowed when its arguments start with every word of at least one prefix, compared word for word and exactly. With only `import classic` granted, `import classic --slug acme` runs, and `import classical`, `import` and `import sync` are refused. **A prefix also allows every flag and argument after it**, so grant the shortest prefix that names the work you mean, and do not grant `import` when you mean `import classic`. A prefix of no words is refused. A word is valid UTF-8 of 1 to 128 bytes with no spaces, commas or control characters, and a credential may hold up to 32 prefixes. A refused command answers 403 `command_not_granted` before anything is stored.
+
+The list is fixed at mint. `carlos services ls` shows it, rotating a credential keeps it, and there is no way to edit it: mint a new credential to change what it may run. People are not limited by any list.
+
+A service sees and acts on only the runs its own credential started. Another service's run, a person's run and a run of an earlier credential that had the same name all answer `not_found`, as if there were no such run. Members of the account see every run, a service's included. When a service's run holds an instance, a service that did not start it is told that the instance has a run open and nothing more.
+
+A service may say who a run is for, by sending `on_behalf_of` with an email address of at most 254 bytes. It is recorded on the service's word and checked for nothing but its shape, so it grants nothing. Every place a run is shown reads "run by service ci for ada@example.com (as stated by the service)", or "run by service ci (scheduled)" when it names no one. A person's run cannot send it.
+
+#### The run API
+
+`carlos run` is a client of these routes. A service calls them with its credential as a bearer token, and a person with a signed-in token. Under `/api/cli/apps/<account>/<app>/instances/<host>/runs`:
+
+- `POST` creates a run. The body is multipart: a `meta` part first, as JSON (`argv`, `timeout_s`, `files` as a list of `name`, `size` and `sha256`, and `on_behalf_of`), then one `file` part per file, in the order and under the names `meta` gave. It answers `202` with the run's `id`, `host` and `state`.
+- `GET /<id>?after=<seq>` pages the run's output from after chunk `seq`, and carries the result once the run has one.
+- `POST /<id>/cancel` and `POST /<id>/expire` cancel a run, or give up on one no box has picked up.
+- `POST /<id>/ack` with `{"last_seq": n}` says the output has been read, so the console can delete it.
+- `GET ?key=<key>` answers `{"run_id": "..."}` for the run a key started, or `404`.
+
+Every refusal a run route makes has a `code` beside its `error` sentence, for a caller that has no person to read the sentence. Not being signed in, a credential of the wrong role and an account the caller is not in are answered as they are on every other route, without a code, and tell themselves apart by status.
+
+- `not_found`: no such instance, or no such run. For a service, also a run it did not start.
+- `host_claim`: this console runs with host claims, which cannot yet run commands, so it refuses every run for everyone. The same refusal comes to a `run` credential.
+- `rate_limited`: too many run requests. Wait a minute.
+- `unavailable`: the console's store is not available. Try again.
+- `record_failed`: the console could not record the run or the change. Try again.
+- `read_failed`: the console could not read the run. Try again.
+- `not_runnable`: the instance is of a kind `carlos run` does not work on.
+- `moving`: the instance is moving. Run it once the move has finished.
+- `run_open`: the instance already has a run open. A service that did not start it is not told whose it is.
+- `malformed`: the request is not shaped as above.
+- `invalid_request`: the command, timeout, files or sha256 values in `meta` are not acceptable.
+- `files_too_large`: the files come to more than 64 MB.
+- `import_uncommitted`: the instance is an import that is not committed yet.
+- `command_not_granted`: this credential was not minted for that command.
+- `on_behalf_of_invalid`: `on_behalf_of` is not an email address of at most 254 bytes, or a person sent it.
+- `run_started`: the run has already started, so it cannot be expired.
+- `run_ended`: the run has already ended, so it cannot be cancelled.
+- `run_not_finished`: the run has not finished, so it cannot be acknowledged yet.
+- `last_seq_mismatch`: the acknowledgement named a chunk other than the run's last.
+- `idempotency_key_invalid`: the key is not 1 to 128 characters of letters, digits, dots, underscores, colons and hyphens.
+- `idempotency_key_reused`: the key was used for a different request.
+- `keys_not_ready`: this console does not take keys yet. See below.
+- `file_hash_mismatch`: the bytes of a file are not the sha256 `meta` declared for it. This is a 400.
+
+A create with an `Idempotency-Key` header is admitted at most once. A retry with the same key and the same request answers `202` with the same body and `"replayed": true`, and starts nothing. Keyed creates carry three rules:
+
+- `meta` must declare each file's sha256, in either case. A file whose bytes do not match is refused as `file_hash_mismatch`.
+- A refusal is not remembered, and a key is evaluated afresh on each try. A `run_open` that blocked the first try can succeed on the second, once the other run has finished.
+- A 4xx on a retry means that attempt admitted nothing. An earlier attempt with the same key may have started the run, so confirm with `GET ?key=` before concluding that it never ran. A 5xx, a timeout or a dropped connection means unknown: retry with the same key.
+
+A key is honoured for 24 hours, or until the same caller has made 32 newer keyed admissions on that instance, whichever comes first. The limit is per caller, so another caller can never evict your key. Do not retry a key past that: it starts a fresh run.
+
+Keyed creates are off until the operator of the console turns them on, with `CARLOS_RUN_KEYS=on`, and answer `503 keys_not_ready` until then. The operator does that only once every box runs a build that keeps them. It is a one-way switch: a box rolled back to an older build afterwards forgets the keys silently, and a retry could then start a second run.
+
+Deleting an instance deletes its keys with it. A retry that arrives after the host was deleted and created again starts a fresh run on the new instance.
 
 ### carlos schedule
 
@@ -1873,6 +1941,8 @@ the rungs named with `--rungs` (`canary`, `edge`, `beta`; never `stable`).
 It must name one app and cannot hotfix. If the app has a pipeline, it may
 move `canary/<name>` channels only. CI reads it from
 `CARLOS_SERVICE_TOKEN` with `CARLOS_CONSOLE`.
+
+`run` is for a server that starts commands of an app against its instances, and no other role does that. It is minted with `--app` and `--commands`, and it can run only the commands it names. See [Runs from a service](#runs-from-a-service); it also says what a prefix allows.
 
 One door stays shut to every role: `carlos instances enable`, which writes the
 manifest bounding which domain, pool and regions an instance may be created

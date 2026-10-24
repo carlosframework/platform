@@ -33,7 +33,7 @@ func deployFixture(t *testing.T) (fx *consoleFixture, person, deploy string) {
 			t.Fatalf("ship %s = %d %v", v, status, out)
 		}
 	}
-	tok, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "ci", "hello", svcrole.Deploy, []string{"canary", "edge"}, "paul@keymail.dev", time.Now())
+	tok, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "ci", "hello", svcrole.Deploy, []string{"canary", "edge"}, nil, "paul@keymail.dev", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestDeployRollbackSignerFailureSaysRolledBack(t *testing.T) {
 		}
 	}
 	bad, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "bad name!", "hello", svcrole.Deploy,
-		[]string{"canary", "edge"}, "paul@keymail.dev", time.Now())
+		[]string{"canary", "edge"}, nil, "paul@keymail.dev", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

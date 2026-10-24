@@ -20,8 +20,13 @@ import (
 
 const runEventLevel = applog.LevelInfo
 
-// runStartedLine is the line for a run whose unit has started.
+// runStartedLine is the line for a run whose unit has started. A service's
+// run names the service, and the person it named only as its statement
+// (service runs spec §2).
 func runStartedLine(req runs.Request) string {
+	if by := req.ServiceBy(); by != "" {
+		return fmt.Sprintf("run %s started %s", req.ID, by)
+	}
 	return fmt.Sprintf("run %s started by %s", req.ID, req.By)
 }
 

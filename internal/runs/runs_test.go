@@ -71,22 +71,22 @@ func TestCheckArgvAndTimeout(t *testing.T) {
 }
 
 func TestCheckFiles(t *testing.T) {
-	if err := CheckFiles([]MetaFile{{"a.csv", 1}, {"b.json", 2}}); err != nil {
+	if err := CheckFiles([]MetaFile{{Name: "a.csv", Size: 1}, {Name: "b.json", Size: 2}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckFiles([]MetaFile{{"a", MaxFileBytes}, {"b", 1}}); !errors.Is(err, ErrFilesTooLarge) {
+	if err := CheckFiles([]MetaFile{{Name: "a", Size: MaxFileBytes}, {Name: "b", Size: 1}}); !errors.Is(err, ErrFilesTooLarge) {
 		t.Errorf("over the cap: %v", err)
 	}
 	for _, name := range []string{"", ".", "..", "a/b", "../x", "a\x00b", "a\nb", strings.Repeat("n", 256)} {
 		var fe *FileNameError
-		if err := CheckFiles([]MetaFile{{name, 1}}); !errors.Is(err, ErrFileName) || !errors.As(err, &fe) || fe.Name != name {
+		if err := CheckFiles([]MetaFile{{Name: name, Size: 1}}); !errors.Is(err, ErrFileName) || !errors.As(err, &fe) || fe.Name != name {
 			t.Errorf("name %q: %v", name, err)
 		}
 	}
-	if err := CheckFiles([]MetaFile{{"a", 1}, {"a", 1}}); !errors.Is(err, ErrFileTwice) {
+	if err := CheckFiles([]MetaFile{{Name: "a", Size: 1}, {Name: "a", Size: 1}}); !errors.Is(err, ErrFileTwice) {
 		t.Errorf("twice: %v", err)
 	}
-	if err := CheckFiles([]MetaFile{{"a", -1}}); !errors.Is(err, ErrFilesTooLarge) {
+	if err := CheckFiles([]MetaFile{{Name: "a", Size: -1}}); !errors.Is(err, ErrFilesTooLarge) {
 		t.Errorf("a negative size must be refused: %v", err)
 	}
 }
