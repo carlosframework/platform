@@ -3686,6 +3686,10 @@ func TestWorkerReadyEndsSettleWindowEarly(t *testing.T) {
 	go func() { done <- a.WakeWorker(testWorkerRoute("bot.x.internal")) }()
 
 	waitFor(t, "the waking entry to appear", func() bool { return a.Owns("bot.x.internal") })
+	// The entry appears before the wake has minted the token and spawned the
+	// child; a child cannot report ready before it exists. Waiting only for
+	// the entry raced the spawn under load (main 9c535162's CI).
+	waitFor(t, "the child to be spawned", func() bool { return b.workerStarts() == 1 })
 	noteReadyAsChild(t, a, b, "bot.x.internal", "v9")
 
 	select {
