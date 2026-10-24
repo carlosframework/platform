@@ -490,6 +490,19 @@ resource "aws_instance" "host" {
   iam_instance_profile        = aws_iam_instance_profile.host.name
   user_data                   = var.user_data
   user_data_replace_on_change = false
+  # IMDSv2 only, one hop. With the block absent EC2 leaves IMDSv1 on, and a
+  # plain GET from any request-forgery bug in a tenant app reads this
+  # role's credentials; v2 needs a PUT with a header first, which those
+  # bugs rarely give an attacker. Hop limit 1 keeps the token from leaving
+  # the box. Changing these on a running instance is in place, no restart.
+  # The flagship boxes were switched by hand on 2026-10-23; this keeps a
+  # replaced box from coming back on v1. The scanner host has done the same
+  # since it was written.
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
   root_block_device {
     volume_size = var.root_volume_size
     volume_type = "gp3"
