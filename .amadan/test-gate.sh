@@ -248,6 +248,17 @@ for name in $names; do
 done
 
 if [ -n "$failed" ]; then
+	# The logs above can run to megabytes, and CI keeps only the tail, so
+	# a failing test's name used to scroll out of sight (main bcae2a72,
+	# 2026-10-25). Each failed job's verdict lines are repeated here, last:
+	# the test names, their file:line messages, a panic, and the tests a
+	# timeout reports as still running.
+	echo
+	echo "Failure summary:"
+	for name in $failed; do
+		echo "--- $name"
+		grep -E '^[[:space:]]*--- FAIL|^panic:|^FAIL[[:space:]]|^[[:space:]]+[A-Za-z0-9_./-]+_test\.go:[0-9]+:|^[[:space:]]*running tests:|^[[:space:]]+Test[A-Za-z0-9_/-]* \([0-9.]+[a-z]+\)$' "$out/$name.log" 2>/dev/null | head -60 || true
+	done
 	echo
 	echo "FAILED:$failed"
 	exit 1
