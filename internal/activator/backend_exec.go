@@ -3533,8 +3533,45 @@ func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (ma
 // third listing of a prefix this restore has already walked twice.
 // Best-effort: a leftover staging copy is storage, not a correctness
 // problem.
+//
+// The deletes run side by side (offline-move trim T1), on as many workers
+// as the promotion just before it used (dropWorkers): 270 to 305 staged
+// objects one DeleteObject at a time was 5 to 12 s of the move's pause.
+// What the serial loop did still holds. The same keys, each once, by key.
+// No order: the loop ranged over a map. A failed delete is dropped and
+// cancels nothing, so every other key is still tried, each with the
+// caller's ctx (an ended ctx is handed to every delete, as the loop did).
+// And the call returns only once every delete attempt has returned, so the
+// wake still spawns nothing while a delete is in flight. Best-effort as
+// before: a key whose delete failed stays staged.
 func (b *ExecBackend) dropStagedReplica(ctx context.Context, staged map[string]lease.MirrorObject) {
-	for k := range staged {
-		_ = b.Mirror.Delete(ctx, b.Cfg.Bucket, k)
+	keys := make(chan string)
+	var wg sync.WaitGroup
+	for w := dropWorkers(b.Mirror, len(staged)); w > 0; w-- {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range keys {
+				_ = b.Mirror.Delete(ctx, b.Cfg.Bucket, k)
+			}
+		}()
 	}
+	for k := range staged {
+		keys <- k
+	}
+	close(keys)
+	wg.Wait()
+}
+
+// dropWorkers is how many deletes dropStagedReplica runs at once: the
+// mirror round's own rule (lease.DefaultMirrorWorkers, or the store's
+// lease.MirrorConcurrency answer floored at one), so the drop never puts
+// more requests in flight than the promotion it follows did. Never more
+// workers than keys.
+func dropWorkers(m lease.MirrorStore, n int) int {
+	w := lease.DefaultMirrorWorkers
+	if c, ok := m.(lease.MirrorConcurrency); ok {
+		w = max(c.MirrorWorkers(), 1)
+	}
+	return min(w, n)
 }
