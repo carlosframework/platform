@@ -156,7 +156,10 @@ type Edge struct {
 	staticStore    release.Store
 	staticPub      ed25519.PublicKey
 	staticCacheDir string
-	staticRecheck  time.Duration
+	// staticLock is this process's shared hold on the static cache
+	// (sweepStaticCache): a starting edge sweeps only when it is alone.
+	staticLock    *os.File
+	staticRecheck time.Duration
 	// staticRatchet is #253's ratchet for static pointer reads: marks under
 	// <dataDir>/pointer-digests, root's under /opt read too.
 	staticRatchet *release.DigestRatchet
@@ -452,6 +455,12 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 	e.staticPub = pub
 	e.staticCacheDir = cacheDir
 	e.staticRecheck = staticRecheck
+	// Before any static handler exists: old extracted trees go if this is
+	// the only edge using the cache (static_sweep_unix.go). The lock is
+	// held, shared, for the process's life.
+	if cacheDir != "" && e.staticLock == nil {
+		e.staticLock, _ = sweepStaticCache(cacheDir)
+	}
 	e.armStoreDoor()
 }
 
