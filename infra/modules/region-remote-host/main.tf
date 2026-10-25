@@ -34,6 +34,35 @@ resource "aws_s3_bucket_versioning" "data" {
   versioning_configuration { status = "Enabled" }
 }
 
+# Old versions in the data bucket expire (platform #336). The bucket is
+# versioned and litestream rewrites and compacts its files constantly, so
+# without this every replaced or deleted object lived on as a noncurrent
+# version forever: on 2026-10-24 one flagship data bucket held 14.5 GB of
+# current objects and was billed for 1,657 GB. A noncurrent version expires
+# data_noncurrent_days after it is replaced (7 by default, the restore
+# window), delete markers with nothing behind them go, and abandoned
+# multipart uploads go after 7 days. Current objects never expire.
+resource "aws_s3_bucket_lifecycle_configuration" "data" {
+  bucket = aws_s3_bucket.data.id
+
+  rule {
+    id     = "expire-noncurrent"
+    status = "Enabled"
+    filter {}
+    noncurrent_version_expiration {
+      noncurrent_days = var.data_noncurrent_days
+    }
+    expiration {
+      expired_object_delete_marker = true
+    }
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.data]
+}
+
 resource "aws_s3_bucket_public_access_block" "data" {
   bucket                  = aws_s3_bucket.data.id
   block_public_acls       = true

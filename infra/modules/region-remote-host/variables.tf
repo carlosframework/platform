@@ -19,3 +19,14 @@ variable "sibling_staging_arns" {
   type        = list(string)
   default     = []
 }
+
+variable "data_noncurrent_days" {
+  description = "Days a replaced or deleted object in the data bucket is kept as a noncurrent version before it expires. Defaults to the 7-day restore window. Longer retention for a plan belongs in litestream's per-instance retention, not here."
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.data_noncurrent_days >= 1 && floor(var.data_noncurrent_days) == var.data_noncurrent_days
+    error_message = "data_noncurrent_days must be a whole number of days, at least 1."
+  }
+}
