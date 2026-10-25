@@ -40,3 +40,5 @@ plan14-root-reads-plans-4d-units.tsv	d8040ae2e40478dd1d5d8eac4010f3382cf22b4766e
 plan14-root-reads-plans-4d-lapse.tsv	e44eb0934bbb3c22b2b40d0d923cb33b1d092a8437e694bf733e685fb224ece2
 plan14-root-reads-rootfs-apps-2-new.tsv	b9e0e5339dee58e5851774f049ae6096f5b7617de917efcc2b4bec7b3f71b495
 plan14-root-reads-rootfs-apps-2.tsv	b1b17467ff148c3a0b1dd3312b7a80498db11cc4b455e2331c6b0da2e369e2ee
+plan14-root-reads-edge-protection-2-decisions.tsv	7d90eff62dcb3d2d211b9f0fa37ba1967f1f418884a11c1476cdaa50b187efd5
+plan14-root-reads-edge-protection-2.tsv	a864cf31b6bf2c30b5aa8c2647835efdc456f34f4945eea12751daab2457728e

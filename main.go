@@ -118,6 +118,8 @@ func main() {
 		runAvailability(args)
 	case "geo":
 		runGeo(args)
+	case "explain":
+		runExplain(args)
 	case "analytics":
 		runAnalytics(args)
 	case "channels":
@@ -293,6 +295,7 @@ Your apps — ship and run software on a CARLOS deployment
   analytics       an app's page views and visitors from a terminal, counted at
                    the edge as it serves your app
   geo             what the platform's GeoIP database says about an address
+  explain         what a reference code from a page the edge answered says
   ledger          open ledgers: append | head | list | publish | blob | verify
   vet             check a release against the platform contract
   update          update this carlos binary to the latest release (or name

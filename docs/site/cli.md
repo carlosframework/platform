@@ -1334,6 +1334,10 @@ carlos logs --app hello --since 1h -f
 an RE2 pattern, `--stream app` drops the platform commentary, and `--host`
 narrows to one instance.
 
+### carlos explain
+
+`carlos explain <code> --app <a>` reads a reference code from a page the platform's edge protection answered. It says which rule fired and when, and shows the request while a record of it is kept, for 7 days.
+
 ### carlos errors
 
 One row per distinct error, newest first, with how many times it happened

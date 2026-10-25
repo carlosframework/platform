@@ -207,3 +207,66 @@ func TestEdgeRefRecordUnavailable(t *testing.T) {
 		t.Fatalf("got %+v", resp)
 	}
 }
+
+// TestAPIEdgeRefNamesCatalogueRule: a sealed code for a catalogue rule comes
+// back with the rule's id and group, so the owner reads which rule fired
+// without decoding the hash.
+func TestAPIEdgeRefNamesCatalogueRule(t *testing.T) {
+	fx, token := edgeRefFixture(t, "code-edgeref-catalogue")
+	code := reqrec.NewRef(time.Now().UTC(), reqrec.TierHard, "hard.secrets.env", "box1", edgeRefTestKey)
+
+	resp := getEdgeRef(t, fx, token, code)
+	if resp.Rule != "hard.secrets.env" || resp.Group != "secrets" || !resp.Sealed || !resp.Verified {
+		t.Fatalf("rule/group/sealed/verified: %+v", resp)
+	}
+}
+
+// TestAPIEdgeRefUnknownRule: a rule the catalogue does not hold (a tenant's
+// own rule, or one from a catalogue version this console lacks) is named by
+// its hash alone, and the rule and group fields are left out.
+func TestAPIEdgeRefUnknownRule(t *testing.T) {
+	fx, token := edgeRefFixture(t, "code-edgeref-unknownrule")
+	code := reqrec.NewRef(time.Now().UTC(), reqrec.TierHard, "tenant-x", "box1", edgeRefTestKey)
+
+	status, _, body := rawReq(t, http.MethodGet, edgeRefURL(fx, fx.sqid, "titogo", code), token, "")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d: %s", status, body)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(body), &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"rule", "group"} {
+		if _, ok := fields[k]; ok {
+			t.Errorf("%s present for an unknown rule: %s", k, body)
+		}
+	}
+	if want := fmt.Sprintf("%08x", reqrec.RuleHash("tenant-x")); fields["rule_hash"] != want {
+		t.Fatalf("rule_hash = %v, want %s", fields["rule_hash"], want)
+	}
+}
+
+// TestAPIEdgeRefTierMismatch: a code whose hash matches a catalogue rule but
+// whose tier is not that rule's tier does not name the rule. The hash is only
+// 32 bits, so the tier is the cheap second check against a chance collision.
+func TestAPIEdgeRefTierMismatch(t *testing.T) {
+	fx, token := edgeRefFixture(t, "code-edgeref-tiermismatch")
+	code := reqrec.NewRef(time.Now().UTC(), reqrec.TierProbe, "hard.secrets.env", "box1", edgeRefTestKey)
+
+	resp := getEdgeRef(t, fx, token, code)
+	if resp.Rule != "" || resp.Group != "" {
+		t.Fatalf("named a rule of another tier: %+v", resp)
+	}
+}
+
+// TestAPIEdgeRefUnsealed: a code minted without a key still explains itself,
+// but says it was not sealed and so cannot be verified.
+func TestAPIEdgeRefUnsealed(t *testing.T) {
+	fx, token := edgeRefFixture(t, "code-edgeref-unsealed")
+	code := reqrec.NewRef(time.Now().UTC(), reqrec.TierHard, "hard.secrets.env", "box1", nil)
+
+	resp := getEdgeRef(t, fx, token, code)
+	if resp.Sealed || resp.Verified {
+		t.Fatalf("sealed/verified: %+v", resp)
+	}
+}

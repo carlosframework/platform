@@ -39,6 +39,11 @@ type outcome struct {
 	// (MarkWoke), so a request record can say which request woke the app.
 	// Requests that queued behind the same wake are not marked.
 	woke bool
+	// guard is set when the hard and probe checks run for this request
+	// (guard.go), and holds their verdict once one matched. nil means the
+	// guard is off for it: a door caller, a request a tunnel delivered (the
+	// hub checked it), or CARLOS_EDGE_PROTECT=off.
+	guard *guardState
 }
 
 // causeClientGone is the cause noted when a proxy fails because the CLIENT
@@ -67,11 +72,18 @@ func WithAnswerFlag(r *http.Request) (*http.Request, *bool) {
 	return r, &o.answered
 }
 
+// outcomeFrom returns the outcome r carries, or nil when the edge attached
+// none.
+func outcomeFrom(r *http.Request) *outcome {
+	o, _ := r.Context().Value(answeredKey{}).(*outcome)
+	return o
+}
+
 // MarkAnswered sets the flag when r carries one; a no-op otherwise — so the
 // activator can call it unconditionally, including on the paths (a
 // non-hibernating route, a direct unit test) where the edge attached none.
 func MarkAnswered(r *http.Request) {
-	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
+	if o := outcomeFrom(r); o != nil {
 		o.answered = true
 	}
 }
@@ -83,15 +95,15 @@ func MarkWoke(r *http.Request) {
 	if r == nil {
 		return
 	}
-	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
+	if o := outcomeFrom(r); o != nil {
 		o.woke = true
 	}
 }
 
 // Woke reports whether MarkWoke was called for r.
 func Woke(r *http.Request) bool {
-	o, ok := r.Context().Value(answeredKey{}).(*outcome)
-	return ok && o.woke
+	o := outcomeFrom(r)
+	return o != nil && o.woke
 }
 
 // waited reports how long r has been served for, when the edge attached an

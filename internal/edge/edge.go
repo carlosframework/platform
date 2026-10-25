@@ -51,6 +51,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/carlosframework/platform/internal/apperr"
+	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/edgeproof"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/gate"
@@ -62,6 +63,7 @@ import (
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/reqrec"
 )
 
 // Default cache sizing for EnableCache: 4096 entries is comfortably above a
@@ -253,6 +255,15 @@ type Edge struct {
 	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
 	// byte-for-byte what it was before compression existed (compress.go).
 	gzipOn bool
+	// guard is CARLOS_EDGE_PROTECT, read once in New: what the edge does
+	// with a request matching a hard or probe rule (guard.go). By default
+	// each rule's own mode, and in catalogue version 1 that is only ever to
+	// watch.
+	guard guardMode
+	// guardMint is mintRef, bound once in New: a method value taken per
+	// request would allocate for every guarded request, and most never
+	// mint a code.
+	guardMint func(reqrec.Tier, string) string
 	// issuer, when set, gates certificate ISSUANCE on this box holding the
 	// deployment's housekeeper lease (certsync.go). It arrives through
 	// WithIssuerGate because internal/host imports this package and never the
@@ -433,11 +444,12 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
+	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000)}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
+	e.guardMint = e.mintRef
 	// Generations (zero-downtime spec §7.2), before the startup Reload so
 	// its first table build already proxies through them.
 	if gs, ok := act.(GenSource); ok && gs.GenerationsOn() {
@@ -1738,6 +1750,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var bytes int64
 	ob := &countingWriter{ResponseWriter: w, n: &bytes}
 	w = ob
+	var out *outcome
 	if up.route.Kind != "status" {
 		// The outcome rides the request so the two things only the inner
 		// layers know reach this defer: the activator marks the wake-path
@@ -1745,8 +1758,17 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// member's platform event, so not filed again (spec §3.2, "exactly
 		// once") — and a proxy ErrorHandler notes WHY it answered 502/503
 		// (noteCause), which is what groups Availability by cause.
-		var out *outcome
 		r, out = withOutcome(r)
+		// The hard and probe checks (guard.go) run for every request this
+		// box is the first to see. A door caller is the platform itself,
+		// not a visitor, whether its door is on this box or on the box that
+		// backhauled it here (hopDoorFrom, set only beside a verified hop,
+		// as the rate limit reads it). A request a tunnel delivered was
+		// checked, and is recorded, by the hub that forwarded it, so
+		// checking it again here would answer or count it twice.
+		if e.guard != guardOff && !isDoor && !hopDoorFrom(r.Context()) && !fromTunnel(r.Context()) {
+			out.guard = e.newGuardState()
+		}
 		defer func() {
 			if m := e.usageMeter.Load(); m != nil {
 				m.Record(up.route, 1, bytes, hopped)
@@ -1757,6 +1779,32 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.observeAnalytics(up.route, r, ob, bytes)
 			e.observeRecords(up.route, up.viaTunnel, r, ob, out)
 		}()
+	}
+
+	// The hard and probe checks (internal/edgeguard; edge protection spec
+	// §5.3), once per request. Placed HERE for the gate's reasons below:
+	// after the meter and the observer defer, so a block page bills and is
+	// recorded like any answer; before the gate, so a probe on a gated
+	// route meets the guard rather than the login page; before the upgrade
+	// branch and the cache, so a stored answer is never served to a probe;
+	// and before the activator, so a check never waits on a wake and a
+	// blocked probe never wakes anything. The matcher allocates nothing for
+	// an ordinary path.
+	//
+	// A static route this box serves itself checks only the hard tier here:
+	// whether a probe-tier path is a probe depends on what the site holds,
+	// which only the static handler knows, so it decides that tier itself.
+	if out != nil && out.guard != nil {
+		var hit edgeguard.Hit
+		var matched bool
+		if up.route.Kind == "static" && !up.viaTunnel {
+			hit, matched = edgeguard.CheckTier(r.URL.Path, r.URL.RawQuery, reqrec.TierHard)
+		} else {
+			hit, matched = edgeguard.Check(r.URL.Path, r.URL.RawQuery)
+		}
+		if matched && guardDecide(w, r, hit) {
+			return
+		}
 	}
 
 	// The password gate (internal/gate; spec 2026-09-07-password-gate-design

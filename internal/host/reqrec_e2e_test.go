@@ -35,9 +35,11 @@ func TestRequestRecordsEndToEnd(t *testing.T) {
 	get := func(path string) { t.Helper(); x.serve("GET", path, clientAddr) }
 	// The reset link goes first so it is inside the 60-record sample, which
 	// is the case where the token would leak if masking were not applied.
+	// The missing page is one no protection rule matches: a probe path such
+	// as /wp-login.php is filed as a watch match, not a not-found record.
 	get("/reset/" + token)
 	for i := 0; i < 70; i++ {
-		get("/wp-login.php")
+		get("/old-page.html")
 	}
 
 	x.flush()

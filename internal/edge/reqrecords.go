@@ -31,9 +31,9 @@ func (e *Edge) EnableRequestRecords(rec RequestRecorder) {
 	e.requestRecords.Store(&requestRecorderRef{rec})
 }
 
-// requestResponse is the Response for r on rt, shared by the observer defer
-// and recordMatch so a match and a plain response describe a request the
-// same way. Woke is left for the caller: only the defer knows it. When is
+// requestResponse is the Response for r on rt, shared by the observer
+// defer's plain responses and matches so both describe a request the same
+// way. Woke is left for the caller: only the defer knows it. When is
 // left zero, so the recorder stamps it from its own clock; the environment
 // is the route's as it was when this request was served.
 func requestResponse(rt registry.Route, r *http.Request, status int) reqrec.Response {
@@ -69,32 +69,36 @@ func (e *Edge) observeRecords(rt registry.Route, viaTunnel bool, r *http.Request
 		status = http.StatusOK // nothing written: net/http answers 200
 	}
 	x := requestResponse(rt, r, status)
+	// A request a protection rule matched is filed as one Match in place of
+	// the Response, never both: the Match carries the same response, so a
+	// second record would count the request twice.
+	if out != nil && out.guard != nil && out.guard.verdict != nil {
+		v := out.guard.verdict
+		kind := reqrec.KindWatch
+		if v.block {
+			// A blocked request never reached the activator, so it woke
+			// nothing, and that is known on whichever box answered it.
+			kind = reqrec.KindBlock
+			x.WokeKnown, x.Woke = true, false
+		} else {
+			// A watched one was forwarded like any other request, so what
+			// it woke is known exactly as for a plain response.
+			x.WokeKnown, x.Woke = !viaTunnel, out.woke
+		}
+		ref.Match(reqrec.Match{Response: x, Kind: kind, Tier: v.rule.Tier, RuleID: v.rule.ID, Fragment: v.frag, Ref: v.ref})
+		return
+	}
 	x.WokeKnown = !viaTunnel
 	x.Woke = out != nil && out.woke
 	ref.Response(x)
 }
 
-// recordMatch files a Match for a request a protection rule blocked (kind
-// KindBlock) or only watched (KindWatch), and returns the reference code the
-// block page shows. The code is sealed with the current mesh key when this
-// box has one, and unsealed otherwise, so a box outside the mesh can still
-// show one. It is returned even when recording is off: the visitor's page
-// does not depend on whether anything was written.
-//
-// frag must already have passed through reqrec.Fragment.
-func (e *Edge) recordMatch(rt registry.Route, r *http.Request, kind reqrec.Kind, tier reqrec.Tier, ruleID, frag string, status int) string {
+// mintRef returns the reference code for a block by the rule ruleID of tier.
+// The code is sealed with the current mesh key when this box has one, and
+// unsealed otherwise, so a box outside the mesh can still show one. Minting
+// writes nothing: the visitor's page does not depend on whether recording
+// is on, and the observer defer files the Match that carries the code.
+func (e *Edge) mintRef(tier reqrec.Tier, ruleID string) string {
 	key, _ := e.homes.Load().meshKeys()
-	code := reqrec.NewRef(time.Now(), tier, ruleID, e.box, key)
-	ref := e.requestRecords.Load()
-	if ref == nil {
-		return code
-	}
-	x := requestResponse(rt, r, status)
-	// A blocked request never reaches the activator, so it woke nothing, and
-	// that is known on whichever box answers it. A watched one is forwarded
-	// and may wake the app, which nothing passed in here says, so its record
-	// leaves woke out rather than claim it did not.
-	x.WokeKnown = kind == reqrec.KindBlock
-	ref.Match(reqrec.Match{Response: x, Kind: kind, Tier: tier, RuleID: ruleID, Fragment: frag, Ref: code})
-	return code
+	return reqrec.NewRef(time.Now(), tier, ruleID, e.box, key)
 }

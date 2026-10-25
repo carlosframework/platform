@@ -410,6 +410,35 @@ func (rs *redirectRules) resolve(host, p, rawPath, rawQuery string, exists bool)
 	return redirectAction{}, false
 }
 
+// names reports whether some rule names the cleaned path p outright for
+// host: a rule with no splat and no ":name" segment, whose source segments
+// are p's. Such a rule is the site saying it has a page at p, wherever the
+// file is. A catch-all or a placeholder rule says nothing of the kind, because
+// it answers paths the site never listed. A nil set names nothing.
+func (rs *redirectRules) names(host, p string) bool {
+	if rs == nil {
+		return false
+	}
+	var reqSegs []string
+	if p != "/" {
+		reqSegs = strings.Split(p[1:], "/")
+	}
+rules:
+	for i := range rs.rules {
+		rule := &rs.rules[i]
+		if rule.splat || len(rule.segs) != len(reqSegs) || rule.host != "" && rule.host != host {
+			continue
+		}
+		for j, seg := range rule.segs {
+			if strings.HasPrefix(seg, ":") || seg != reqSegs[j] {
+				continue rules
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // hostOf is the host of a "scheme://host[:port]" prefix, normalized as
 // requestHost normalizes a request's.
 func hostOf(prefix string) string {

@@ -15,13 +15,19 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/reqrec"
 )
 
 // apiEdgeRef is the wire shape of one explained code. The seal's fields
-// (code, verified, at, tier, rule_hash) are always there: they come from the
-// code itself, so they tell the owner which rule fired and when whatever
-// happened to the record. RecordStatus says what happened to it:
+// (code, sealed, verified, at, tier, rule_hash) are always there: they come
+// from the code itself, so they tell the owner which rule fired and when
+// whatever happened to the record. Sealed says whether the edge sealed the
+// code at all; an unsealed code is never verified, so the two together tell
+// "not checkable" from "checked and genuine". Rule and Group name the
+// catalogue rule behind rule_hash, and are left out when the catalogue has
+// no rule of that hash and tier (a tenant's own rule, or a rule from another
+// catalogue version). RecordStatus says what happened to the record:
 //
 //	found        Record is the edge record carrying this code
 //	absent       the logs were read and hold no such record (sampled away,
@@ -30,10 +36,13 @@ import (
 //	             asking again later may find it
 type apiEdgeRef struct {
 	Code         string         `json:"code"`
+	Sealed       bool           `json:"sealed"`
 	Verified     bool           `json:"verified"`
 	At           time.Time      `json:"at"`
 	Tier         string         `json:"tier"`
 	RuleHash     string         `json:"rule_hash"`
+	Rule         string         `json:"rule,omitempty"`
+	Group        string         `json:"group,omitempty"`
 	RecordStatus string         `json:"record_status"`
 	Record       *applog.Record `json:"record"`
 }
@@ -82,11 +91,17 @@ func (s *Server) handleAPIEdgeRef(w http.ResponseWriter, r *http.Request) {
 	}, 1000)
 	resp := apiEdgeRef{
 		Code:         canon,
+		Sealed:       ref.Sealed,
 		Verified:     ref.Verified,
 		At:           ref.At,
 		Tier:         ref.Tier.String(),
 		RuleHash:     fmt.Sprintf("%08x", ref.RuleHash),
 		RecordStatus: "absent",
+	}
+	// The hash is 32 bits, so a rule only counts as the code's when its tier
+	// is the code's tier too; a chance collision across tiers names nothing.
+	if rule, ok := edgeguard.RuleByHash(ref.RuleHash); ok && rule.Tier == ref.Tier {
+		resp.Rule, resp.Group = rule.ID, rule.Group
 	}
 	switch {
 	case err != nil:

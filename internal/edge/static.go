@@ -35,8 +35,10 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/apperr"
+	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/reqrec"
 )
 
 // siteArtifactFile is the one artifact a static release carries: the gzipped
@@ -469,6 +471,13 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 	// Clean rooted at "/" so no request path can climb out of the tree.
 	p := path.Clean("/" + r.URL.Path)
 	status, rewritten := http.StatusOK, false
+	// guard is whether the guard still has this request to decide: it runs
+	// for r, and ServeHTTP's hard check on the request path noted nothing.
+	// probe is the probe tier's hit on the request path, held rather than
+	// decided until the rules have had their say, because a rewrite onto a
+	// hard-tier file must be the verdict instead (one verdict per request).
+	guard := staticGuardPending(r)
+	var probe edgeguard.Hit
 	for {
 		fp := filepath.Join(tree.dir, filepath.FromSlash(p))
 		fi, err := os.Stat(fp)
@@ -479,16 +488,47 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 		// The _redirects file is configuration and answers nothing.
 		found := err == nil && !fi.IsDir() && p != "/"+redirectsFile
 		if !rewritten {
-			if act, ok := tree.redirects.resolve(requestHost(r.Host), p, r.URL.Path, r.URL.RawQuery, found); ok {
-				if act.location != "" {
-					http.Redirect(w, r, act.location, act.status)
-					return
-				}
+			// The probe tier, which ServeHTTP leaves to the tree: a path like
+			// /wp-login.php is a probe only when the site has no such page,
+			// and only the tree knows. A _redirects rule that names the path
+			// outright counts as a page there; a catch-all or placeholder rule
+			// does not, or one "/* /index.html 200" would exempt every probe.
+			// It is decided before the rules act, so a blocked probe is never
+			// redirected or given the fallback page; a rewrite is decided
+			// below, once its target is known.
+			if guard && !found && !tree.redirects.names(requestHost(r.Host), p) {
+				probe, _ = edgeguard.CheckTier(r.URL.Path, r.URL.RawQuery, reqrec.TierProbe)
+			}
+			act, ok := tree.redirects.resolve(requestHost(r.Host), p, r.URL.Path, r.URL.RawQuery, found)
+			if ok && act.location == "" {
 				// A rewrite serves another file of the tree at this URL. It is
 				// looked up once: rules are not consulted a second time, and a
 				// destination with no file is a plain 404.
 				p, status, rewritten = act.file, act.status, true
 				continue
+			}
+			if probe.Rule != nil && guardDecide(w, r, probe) {
+				return
+			}
+			if ok {
+				http.Redirect(w, r, act.location, act.status)
+				return
+			}
+		} else if guard {
+			// A rewrite sends a file the request did not name, so the request's
+			// own path passing the hard tier in ServeHTTP says nothing about
+			// it: /download rewritten onto /.env would serve a leak. A hard
+			// hit on a file that is there wins over the request path's probe
+			// hit, which says only what the visitor asked for: "/* /.env 200"
+			// must not serve the secret as a watched /admin.
+			hit := probe
+			if found {
+				if h, ok := edgeguard.CheckTier(p, "", reqrec.TierHard); ok {
+					hit = h
+				}
+			}
+			if hit.Rule != nil && guardDecide(w, r, hit) {
+				return
 			}
 		}
 		if !found {
@@ -509,6 +549,15 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 		s.serveFile(fp, p, fi, status, w, r)
 		return
 	}
+}
+
+// staticGuardPending reports whether the guard runs for r and has not yet
+// decided it. Otherwise serveTree checks nothing, the matcher and the
+// _redirects lookup included, so a request is decided once however many
+// places could check it.
+func staticGuardPending(r *http.Request) bool {
+	out := outcomeFrom(r)
+	return out != nil && out.guard != nil && out.guard.verdict == nil
 }
 
 // serveFile sends the tree file at fp, whose tree path is p (for logs). A 200

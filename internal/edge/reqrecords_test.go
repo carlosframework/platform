@@ -24,24 +24,35 @@ func TestRecordsSeeAppNotFound(t *testing.T) {
 	e := edgeWithBackend(t, http.NotFoundHandler())
 	rec := &memRecorder{}
 	e.EnableRequestRecords(rec)
-	req := httptest.NewRequest("GET", "http://app.test/wp-login.php?x=1", nil)
+	req := httptest.NewRequest("GET", "http://app.test/old-page.html?x=1", nil)
 	e.ServeHTTP(httptest.NewRecorder(), req)
-	if len(rec.resp) != 1 || rec.resp[0].Status != 404 || rec.resp[0].Path != "/wp-login.php" || rec.resp[0].RawQuery != "x=1" || !rec.resp[0].WokeKnown {
+	if len(rec.resp) != 1 || rec.resp[0].Status != 404 || rec.resp[0].Path != "/old-page.html" || rec.resp[0].RawQuery != "x=1" || !rec.resp[0].WokeKnown {
 		t.Fatalf("got %+v", rec.resp)
 	}
 }
 
-// The edge leaves When unset: the recorder stamps it with its own clock, so
-// one clock decides which minute a request lands in.
+// The edge leaves When unset, on a plain response and on a match alike: the
+// recorder stamps it with its own clock, so one clock decides which minute a
+// request lands in. A match also carries the route's environment as it was
+// when the request was served, as a plain response does.
 func TestRecordsLeaveWhenToTheRecorder(t *testing.T) {
 	e := edgeWithBackend(t, http.NotFoundHandler())
+	if err := e.reg.SetEnvironment("app.test", "staging"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	e.guard = guardBlock
 	rec := &memRecorder{}
 	e.EnableRequestRecords(rec)
 	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://app.test/x", nil))
-	rt := registry.Route{Host: "app.test", App: "shop"}
-	e.recordMatch(rt, httptest.NewRequest("GET", "http://app.test/.env", nil), reqrec.KindBlock, reqrec.TierHard, "dotenv", "", 404)
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://app.test/.env", nil))
 	if len(rec.resp) != 1 || !rec.resp[0].When.IsZero() || len(rec.match) != 1 || !rec.match[0].When.IsZero() {
 		t.Fatalf("resp %+v match %+v", rec.resp, rec.match)
+	}
+	if rec.match[0].Environment != "staging" {
+		t.Fatalf("environment %q, want the route's", rec.match[0].Environment)
 	}
 }
 
@@ -58,33 +69,38 @@ func TestRecordsSkipTunnelDelivered(t *testing.T) {
 	}
 }
 
-// recordMatch seals its reference code with the mesh key, so the code it
-// hands back verifies against that key and is the one the match carries.
-func TestRecordMatchReturnsSealedCode(t *testing.T) {
+// mintRef seals its reference code with the mesh key, so the code verifies
+// against that key and names the tier and rule it was minted for.
+func TestMintRefSealed(t *testing.T) {
 	e, _, key := proofEdge(t, true)
-	rec := &memRecorder{}
-	e.EnableRequestRecords(rec)
-	rt := registry.Route{Host: "app.test", App: "shop"}
-	rt.Environment = "staging"
-	code := e.recordMatch(rt, httptest.NewRequest("GET", "http://app.test/.env", nil), reqrec.KindBlock, reqrec.TierHard, "dotenv", "", 404)
+	code := e.mintRef(reqrec.TierHard, "hard.secrets.env")
 	r, err := reqrec.ParseRef(code, key)
-	if err != nil || !r.Verified || len(rec.match) != 1 || rec.match[0].Ref != code {
-		t.Fatalf("code %q: %+v %v; matches %d", code, r, err, len(rec.match))
-	}
-	if rec.match[0].Environment != "staging" {
-		t.Fatalf("environment %q, want the route's", rec.match[0].Environment)
+	if err != nil || !r.Verified || r.Tier != reqrec.TierHard || r.RuleHash != reqrec.RuleHash("hard.secrets.env") {
+		t.Fatalf("code %q: %+v %v", code, r, err)
 	}
 }
 
-// With recording off, recordMatch still hands back a code: the block page
-// shows it whether or not anything was written. With no home map there is no
-// mesh key, so the code is unsealed rather than missing.
-func TestRecordMatchCodeWithoutRecorder(t *testing.T) {
+// With no home map there is no mesh key, so mintRef hands back an unsealed
+// code rather than none: the block page shows one either way, and whether
+// anything is recorded does not change it.
+func TestMintRefUnsealed(t *testing.T) {
 	e, _, _ := proofEdge(t, false)
-	rt := registry.Route{Host: "app.test", App: "shop"}
-	code := e.recordMatch(rt, httptest.NewRequest("GET", "http://app.test/.env", nil), reqrec.KindBlock, reqrec.TierHard, "dotenv", "", 404)
+	code := e.mintRef(reqrec.TierHard, "hard.secrets.env")
 	if r, err := reqrec.ParseRef(code); err != nil || r.Sealed || r.Tier != reqrec.TierHard {
 		t.Fatalf("code %q: %+v %v", code, r, err)
+	}
+}
+
+// In block mode with recording off, the visitor still gets the block page
+// and its code: the page does not depend on whether anything was written.
+func TestGuardBlockWithoutRecorder(t *testing.T) {
+	e := edgeWithBackend(t, http.NotFoundHandler())
+	e.guard = guardBlock
+	w := httptest.NewRecorder()
+	e.ServeHTTP(w, httptest.NewRequest("GET", "http://app.test/.env", nil))
+	code := w.Header().Get("X-Carlos-Ref")
+	if r, err := reqrec.ParseRef(code); w.Code != 404 || err != nil || r.Tier != reqrec.TierHard {
+		t.Fatalf("%d, code %q: %+v %v", w.Code, code, r, err)
 	}
 }
 
