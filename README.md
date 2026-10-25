@@ -760,6 +760,12 @@ no single reader owns the whole contract:
   Keep it geographically consistent with the region's place name in the
   console's region picker (for example "EU · Ireland" beside
   "Ireland · Dublin"); it may stay coarser.
+- `STATUS_NAME_REGION`: a region code (2 to 8 lowercase letters, `ie`,
+  `uk`) that gives this box a display name such as `seamus-minding-ie` on
+  the status page and in the console. The name is for people to read.
+  Nothing is keyed on it, and the box's label is unchanged. The code is
+  public after it is set. If it is unset, the label appears alone, as
+  before. Fleet boxes never get a display name.
 - `STATUS_HOST` / `STATUS_PUBLIC` — not read by the agent process itself;
   consumed by ops/tofu to decide whether the edge fronts the bucket's
   `status/` prefix with a public hostname. `STATUS_PUBLIC=1` publishes the

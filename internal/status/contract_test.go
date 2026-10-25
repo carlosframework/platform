@@ -79,7 +79,7 @@ var allowedBoxKeys = map[string][]string{
 	// Safe on the identical structural ground: BuildFleet's field-by-field
 	// copy never names "metrics", so no hostname here can reach FleetBox or
 	// fleet.json regardless of what this map holds.
-	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
+	"":                       {"generated_at", "label", "name", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
 	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication":            {"healthy", "lag_seconds"},
 	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates"},
@@ -117,7 +117,7 @@ var allowedBoxKeys = map[string][]string{
 // allowedBoxKeys: every new field is a deliberate publication decision.
 var allowedFleetKeys = map[string][]string{
 	"":               {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication", "adoption_running", "expired_canaries"},
-	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries"},
+	"boxes[]":        {"label", "name", "region", "load", "stale", "routes", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries"},
 	"boxes[].routes": {"static", "resident", "hibernating", "awake", "asleep"},
 	"instances":      {"total", "static", "resident", "hibernating", "awake", "asleep"},
 	"capacity":       {"level"},
@@ -388,6 +388,9 @@ func fixtureProbes() status.Probes {
 // explicitly added to allowedBoxKeys to pass this test — that's the guard.
 func TestBoxSchemaAllowlisted(t *testing.T) {
 	b := status.CollectBox(fixtureRoutes(), fixtureProbes(), time.Now())
+	// The host stamps Name after CollectBox (statusTick); set it here so
+	// the key is exercised, not merely allowed.
+	b.Name = "seamus-minding-ie"
 	j, err := json.Marshal(b)
 	if err != nil {
 		t.Fatalf("marshal Box: %v", err)
@@ -403,8 +406,9 @@ func TestFleetSchemaAllowlisted(t *testing.T) {
 	now := time.Now()
 
 	// Write a box so BuildFleet has something to merge.
-	if err := status.WriteBox(context.Background(), s,
-		status.CollectBox(fixtureRoutes(), fixtureProbes(), now)); err != nil {
+	named := status.CollectBox(fixtureRoutes(), fixtureProbes(), now)
+	named.Name = "seamus-minding-ie"
+	if err := status.WriteBox(context.Background(), s, named); err != nil {
 		t.Fatalf("WriteBox: %v", err)
 	}
 

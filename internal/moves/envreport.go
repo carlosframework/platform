@@ -49,7 +49,7 @@ var (
 		"LISTEN_PID": true, "LISTEN_FDS": true, "LISTEN_FDNAMES": true,
 		"RUNTIME_DIRECTORY": true, "STATE_DIRECTORY": true, "CACHE_DIRECTORY": true, "LOGS_DIRECTORY": true,
 		"CONFIGURATION_DIRECTORY": true, "CREDENTIALS_DIRECTORY": true,
-		"AWS_REGION": true, "STATUS_BOX_REGION": true, "PLATFORM_EDGE_IPS": true, "PLATFORM_APPS_DOMAIN": true,
+		"AWS_REGION": true, "STATUS_BOX_REGION": true, "STATUS_NAME_REGION": true, "PLATFORM_EDGE_IPS": true, "PLATFORM_APPS_DOMAIN": true,
 		"CONSOLE_DENY_DOMAINS": true, "CONSOLE_HOME_REGION": true,
 	}
 	// AgentOwnedVars are the variables the agent sets, overwrites or

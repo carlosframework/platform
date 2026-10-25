@@ -30,6 +30,7 @@ type FleetApp struct {
 // against.
 type FleetBox struct {
 	Label  string      `json:"label"`
+	Name   string      `json:"name,omitempty"` // Box.Name, display only
 	Region string      `json:"region,omitempty"`
 	Load   *string     `json:"load"`
 	Stale  bool        `json:"stale"`
@@ -171,6 +172,7 @@ func BuildFleet(ctx context.Context, s release.Store, routes []registry.Route, n
 		stale[i] = BoxStale(b, now, period)
 		f.Boxes = append(f.Boxes, FleetBox{
 			Label:              b.Label,
+			Name:               b.Name,
 			Region:             b.Region,
 			Load:               b.Load,
 			Stale:              stale[i],

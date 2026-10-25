@@ -2677,3 +2677,46 @@ func TestConsoleNameBrandsThePages(t *testing.T) {
 		t.Fatal("account home still names CARLOS")
 	}
 }
+
+// TestFleetShowsDisplayNames: both tables on /fleet show a named box as its
+// name with the label muted beside it, an unnamed box exactly as before, and
+// a box-written name escaped like every other string a box supplies.
+func TestFleetShowsDisplayNames(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	for _, b := range []status.Box{
+		{GeneratedAt: now, Label: "zed-x", Name: "aoife-herding-ie"},
+		{GeneratedAt: now, Label: "abe-y"},
+		{GeneratedAt: now, Label: "evil-z", Name: "<b>bold</b>"},
+	} {
+		if err := status.WriteBox(ctx, fx.rel, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(ctx, fx.rel, nil, now, status.SnapshotPeriod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(ctx, fx.rel, f); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if code != 200 {
+		t.Fatalf("/fleet = %d: %s", code, body)
+	}
+	named := `<td>aoife-herding-ie <span class="small">zed-x</span></td>`
+	if n := strings.Count(body, named); n != 2 {
+		t.Errorf("named cell %q appears %d times, want 2 (Boxes and Hosts):\n%s", named, n, body)
+	}
+	if n := strings.Count(body, "<td>abe-y</td>"); n != 2 {
+		t.Errorf("unnamed cell appears %d times, want 2:\n%s", n, body)
+	}
+	if strings.Contains(body, "<b>bold</b>") {
+		t.Errorf("a box-written name rendered as markup:\n%s", body)
+	}
+}

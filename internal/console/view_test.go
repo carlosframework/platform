@@ -12,6 +12,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // deletableStore adds the retirement primitive the console needs (Delete) on
@@ -609,5 +610,29 @@ func TestVersionsEmptyApp(t *testing.T) {
 	vs, err := Versions(store, release.OpsAccount, "ghost")
 	if err != nil || len(vs) != 0 {
 		t.Fatalf("Versions(ghost) = %+v %v, want empty nil", vs, err)
+	}
+}
+
+// TestHostRowsCarryName: the display name rides along on the host row, the
+// unnamed (old-shape) report keeps an empty one, and the rows still sort by
+// label, never by name, so a name clash can't reorder or merge them.
+func TestHostRowsCarryName(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := time.Now()
+	for _, b := range []status.Box{
+		{GeneratedAt: now, Label: "zed-x", Name: "aoife-herding-ie"},
+		{GeneratedAt: now, Label: "abe-y"},
+	} {
+		if err := status.WriteBox(ctx, s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := HostRows(ctx, s, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Label != "abe-y" || rows[0].Name != "" || rows[1].Label != "zed-x" || rows[1].Name != "aoife-herding-ie" {
+		t.Fatalf("rows = %+v", rows)
 	}
 }

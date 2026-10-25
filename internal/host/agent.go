@@ -91,6 +91,10 @@
 //     free text chosen by the operator, never derived from cloud metadata —
 //     the public commitment is a human-readable region, not a specific
 //     datacenter.
+//   - STATUS_NAME_REGION — a region code (ie, uk) that themes this box's
+//     display name (status.DisplayName, resolveNameRegion), stamped on the
+//     snapshot after its label is final; "" or an invalid code publishes no
+//     name, and a fleet box never gets one. Display only: nothing keys on it.
 //   - CARLOS_SYSTEM_CHANNEL — platform channel this box follows for
 //     self-update, canary|stable (default stable).
 //   - CARLOS_LAYOUT_DEFAULT — the instance layout this box converges to
@@ -3989,6 +3993,7 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 	prefix := resolveStatusPrefix(os.Getenv)
 	region := os.Getenv("CARLOS_STATUS_REGION")
 	boxRegion := os.Getenv("STATUS_BOX_REGION")
+	nameRegion := resolveNameRegion(os.Getenv, log.Printf)
 	skipElection := shouldSkipPublisherElection(os.Getenv)
 
 	// Fleet boxes heartbeat under the operator-chosen channel label
@@ -4095,6 +4100,7 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			MachineID:  readMachineID(),
 			InstanceID: cachedInstanceID(),
 			Region:     boxRegion,
+			NameRegion: nameRegion,
 			MemFrac:    readMemFrac(),
 			DiskFrac:   readDiskFrac(),
 			Listening:  wrapListeningProbe(unitBackedSockets(routes), statusSocketProbe(routes, svc)),
@@ -4240,6 +4246,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 // fleets/<fleet>/status/boxes/<label>.json under the SAME label the edge
 // dials, not an opaque pseudonym only the public status page ever wanted.
 // "" (every platform box) leaves CollectBox's own label untouched.
+//
+// The display name (p.NameRegion, status.DisplayName) is derived after the
+// override, so it always follows the label the report is published under.
 func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool, labelOverride string) error {
 	routes, err := reg.List()
 	if err != nil {
@@ -4262,6 +4271,9 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	box := status.CollectBox(routes, p, now)
 	if labelOverride != "" {
 		box.Label = labelOverride
+	}
+	if p.NameRegion != "" {
+		box.Name = status.DisplayName(box.Label, p.NameRegion)
 	}
 	if err := status.WriteBox(ctx, s, box); err != nil {
 		return err

@@ -170,7 +170,20 @@
     var body = document.getElementById("boxes-body");
     (f.boxes || []).forEach(function (b) {
       var tr = document.createElement("tr");
-      tr.appendChild(td(asText(b.label)));
+      // A regional display name (b.name) leads, with the box's label
+      // muted beneath it; a box without one shows its label as before.
+      // The name is display only: nothing on this page keys on it.
+      if (b.name) {
+        var cell = document.createElement("td");
+        cell.appendChild(asText(b.name));
+        var sub = document.createElement("span");
+        sub.className = "box-label";
+        sub.appendChild(asText(b.label));
+        cell.appendChild(sub);
+        tr.appendChild(cell);
+      } else {
+        tr.appendChild(td(asText(b.label)));
+      }
       tr.appendChild(td(asText(b.region)));
       tr.appendChild(td(asText(b.load)));
       var routes = b.routes || {};

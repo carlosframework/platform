@@ -44,7 +44,7 @@
   </tr>
   {{range .Fleet.Boxes}}
   <tr>
-    <td>{{.Label}}</td>
+    <td>{{if .Name}}{{.Name}} <span class="small">{{.Label}}</span>{{else}}{{.Label}}{{end}}</td>
     <td>{{emptyOrDash .Region}}</td>
     <td>{{strOrDash .Load}}</td>
     <td>{{.Routes.Static}}</td>
@@ -106,7 +106,7 @@
   </tr>
   {{range .Hosts}}
   <tr>
-    <td>{{.Label}}</td>
+    <td>{{if .Name}}{{.Name}} <span class="small">{{.Label}}</span>{{else}}{{.Label}}{{end}}</td>
     <td>{{emptyOrDash .Region}}</td>
     {{if .Metrics}}
     <td>{{emptyOrDash .Metrics.Release}}</td>

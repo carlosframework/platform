@@ -426,3 +426,12 @@ func TestStatusOverridesAndTheAlertWebhookAreRefusedByNameNotValue(t *testing.T)
 		})
 	}
 }
+
+// TestStatusNameRegionIsAllowed: a group box's host.env can carry its
+// display-name region (regional box names, 2026-10-25). Like
+// STATUS_BOX_REGION it selects no authority; it only themes a name.
+func TestStatusNameRegionIsAllowed(t *testing.T) {
+	if !Allowed("STATUS_NAME_REGION") {
+		t.Fatal("STATUS_NAME_REGION is not allowed in host.env")
+	}
+}

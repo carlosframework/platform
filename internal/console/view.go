@@ -839,7 +839,10 @@ func FleetView(ctx context.Context, s release.Store) (*status.Fleet, error) {
 // {{if}}-rearrangement away from printing a dead box's memory as a current
 // figure.
 type HostRow struct {
-	Label  string
+	Label string
+	// Name is the box's regional display name (status.Box.Name), or "".
+	// Display only: rows sort and key by Label.
+	Name   string
 	Region string
 	// Stale is status.BoxStale — the fleet's one staleness rule, measured
 	// against status.SnapshotPeriod, so this table and the published boxes
@@ -874,6 +877,7 @@ func HostRows(ctx context.Context, s release.Store, now time.Time) ([]HostRow, e
 	for _, b := range boxes {
 		row := HostRow{
 			Label:    b.Label,
+			Name:     b.Name,
 			Region:   b.Region,
 			Stale:    status.BoxStale(b, now, status.SnapshotPeriod),
 			LastSeen: b.GeneratedAt,

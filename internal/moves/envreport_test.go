@@ -430,6 +430,9 @@ func TestBoxVarsCoverTheMeasuredAgentEnvironment(t *testing.T) {
 		"INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE",
 		"AWS_REGION", "STATUS_BOX_REGION", "PLATFORM_EDGE_IPS", "PLATFORM_APPS_DOMAIN",
 		"CONSOLE_DENY_DOMAINS", "CONSOLE_HOME_REGION",
+		// Not measured but the same shape: STATUS_NAME_REGION differs per
+		// region (regional box names, 2026-10-25).
+		"STATUS_NAME_REGION",
 	} {
 		if !BoxOwned(name) {
 			t.Errorf("%s differs per box but is not box-owned", name)

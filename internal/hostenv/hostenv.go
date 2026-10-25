@@ -94,6 +94,7 @@ var Optional = []string{
 	"CARLOS_VERSIONS_GRACE",
 	"CARLOS_WILDCARD_DOMAINS",
 	"STATUS_BOX_REGION",
+	"STATUS_NAME_REGION",
 }
 
 // Allowed reports whether name is a variable host.env may carry from the

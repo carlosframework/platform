@@ -57,7 +57,11 @@ type Probes struct {
 	// or "" for hardware no cloud owns. It is the console architecture
 	// page's join key — see BoxMetrics.InstanceID.
 	InstanceID string
-	Region     string                  // operator-set, coarse; "" omits the field
+	Region     string // operator-set, coarse; "" omits the field
+	// NameRegion is the validated STATUS_NAME_REGION code, or "". Never
+	// serialized, and CollectBox ignores it: the host derives Box.Name from
+	// it after the label is final (fleet and group overrides applied).
+	NameRegion string
 	MemFrac    *float64                // 0..1 memory utilization
 	DiskFrac   *float64                // 0..1 proximity to the disk floor
 	Listening  func(sock string) *bool // kernel socket table read; nil fn = unknown
@@ -721,8 +725,12 @@ type Replication struct {
 // the package doc) and excluded from FleetBox by construction (fleet.go's
 // BuildFleet copies fields one at a time and never names either).
 type Box struct {
-	GeneratedAt time.Time   `json:"generated_at"`
-	Label       string      `json:"label"`
+	GeneratedAt time.Time `json:"generated_at"`
+	Label       string    `json:"label"`
+	// Name is the regional display name (DisplayName), stamped by the
+	// host once Label is final; "" omits the key. Display only: nothing
+	// keys on it.
+	Name        string      `json:"name,omitempty"`
 	Region      string      `json:"region,omitempty"`
 	Routes      RouteCounts `json:"routes"`
 	Load        *string     `json:"load"`     // comfortable|busy|critical
