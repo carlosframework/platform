@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
-	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -100,7 +99,7 @@ func runResultForLaunch(err error) runs.Result {
 // recordIncarnation is the incarnation request.json must carry for rec;
 // "" when it cannot be computed, which matches no request.
 func recordIncarnation(rec provision.Record) string {
-	inc, err := hostclaim.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	inc, err := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
 	if err != nil {
 		return ""
 	}

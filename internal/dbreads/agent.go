@@ -17,7 +17,6 @@ import (
 	mrand "math/rand/v2"
 
 	"github.com/carlosframework/platform/internal/dbdoor"
-	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -215,7 +214,7 @@ func (a *Agent) check(ctx context.Context, req Request) (provision.Record, strin
 	if err != nil {
 		return provision.Record{}, "", err
 	}
-	inc, ierr := hostclaim.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	inc, ierr := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
 	_, fleet := registry.FleetPlacement(rec.Region)
 	switch {
 	case ierr != nil, inc != req.Incarnation, rec.Account != req.Account, rec.App != req.App,

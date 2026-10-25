@@ -26,8 +26,8 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/moves/archive"
-	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionname"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -214,7 +214,7 @@ func (w *movesWorker) offlineTarget(ctx context.Context, s release.Store, m *pro
 	}
 	sort.Strings(codes)
 	for _, code := range codes {
-		if park.PlacementMatches(w.cfg.ParkHomeRegion, m.To, park.PlacementRegion(code)) {
+		if regionname.PlacementMatches(w.cfg.ParkHomeRegion, m.To, regionname.PlacementRegion(code)) {
 			return fleet.targets[code], nil
 		}
 	}

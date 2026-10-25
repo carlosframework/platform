@@ -56,6 +56,7 @@ import (
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionname"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -73,7 +74,7 @@ const movesNoLiveRegion = "@none"
 // for or queues in its own region, and the region its claim's engine must
 // have go through it. An invalid code maps to "", which arms nothing and
 // which every engine entry refuses.
-func (c moveCfg) parkRegion() string { return park.PlacementRegion(c.Region) }
+func (c moveCfg) parkRegion() string { return regionname.PlacementRegion(c.Region) }
 
 // movesBoxRegion refuses a placement that disagrees with the verified roster.
 // productionRosterRegion maps home only after checking the signed designation.

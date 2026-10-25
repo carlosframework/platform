@@ -15,6 +15,7 @@ package instancectl
 import (
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -136,6 +137,15 @@ func UnitName(role Role, host string) string {
 // §4.3): carlos-instances-<Escape(InstanceID(host))>.slice.
 func SliceName(host string) string {
 	return "carlos-instances-" + Escape(provision.InstanceID(host)) + ".slice"
+}
+
+// RunUnitControlGroup is the host's run unit cgroup, relative to the
+// cgroup root: <parentSlices>/<SliceName>/<UnitName(RoleRun)>. The offline
+// move round reads the host's slice from it. It was ClaimUnitControlGroup
+// until claims cleanup R1, which keeps that name as a delegate for the
+// claim code.
+func RunUnitControlGroup(host string) string {
+	return path.Join(parentSlices, SliceName(host), UnitName(RoleRun, host))
 }
 
 // UnitPrefixGen is the generation template (zero-downtime deploys spec

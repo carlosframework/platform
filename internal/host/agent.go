@@ -188,7 +188,6 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
-	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
@@ -4960,7 +4959,7 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		}
 	}
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), hostbox.RequestLimit)
+		ctx, cancel := context.WithTimeout(context.Background(), claimsShutdownLimit)
 		defer cancel()
 		if err := claims.close(ctx); err != nil {
 			log.Printf("adopt: host claims shutdown: %v", err)
@@ -5268,3 +5267,9 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	}
 	return passErr
 }
+
+// claimsShutdownLimit bounds the adopt pass's host-claim shutdown. It is
+// hostbox.RequestLimit's value (two minutes), kept here since claims
+// cleanup R1 so the agent no longer imports hostbox for it
+// (TestClaimsShutdownLimitGolden).
+const claimsShutdownLimit = 120 * time.Second

@@ -2,7 +2,9 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -19,7 +20,7 @@ import (
 )
 
 // A box its region's group launched is referenced by its group reference
-// (census ruling region-ha-2b): hostactors.GroupBoxReference of its account
+// (census ruling region-ha-2b): groupReferenceOf its account
 // and instance, "g-" and 20 hex digits. Its host.env says so:
 // carlos system host-env write adds CARLOS_BOX_REFERENCE=group. Status
 // labels come from 1,600 values and identity records are never deleted, so
@@ -83,8 +84,20 @@ func resolveGroupBoxReference() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	groupRef.ref = hostactors.GroupBoxReference(account, instance)
+	groupRef.ref = groupReferenceOf(account, instance)
 	return groupRef.ref, nil
+}
+
+// groupReferenceOf is the reference of a box its region's group launched:
+// "g-" and the first 20 hex digits of
+// sha256("carlos-box-ref-v1|" + account + "|" + instance). It is
+// hostactors.GroupBoxReference, which the console's claim activation
+// derives again from the instance it proved; it moved here in claims
+// cleanup R1 so the agent no longer imports hostactors, and
+// TestGroupBoxReferenceGolden holds the two to one vector.
+func groupReferenceOf(account, instance string) string {
+	sum := sha256.Sum256([]byte("carlos-box-ref-v1|" + account + "|" + instance))
+	return "g-" + hex.EncodeToString(sum[:])[:20]
 }
 
 // errNoGroupReference is a tick of a group box whose reference has not

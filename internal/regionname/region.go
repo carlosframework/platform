@@ -56,3 +56,11 @@ func SameRegion(home, a, b string) bool {
 	return home != "" && PlacementRegion(home) == home &&
 		((a == home && b == HomeRegion) || (a == HomeRegion && b == home))
 }
+
+// PlacementMatches compares a record's placement code with a nonempty
+// engine identity under the verified home binding: the home's "" and its
+// roster name are one region. The console's doors and the box's offline
+// move round use it (it moved here from park in claims cleanup R1).
+func PlacementMatches(home, code, engine string) bool {
+	return SameRegion(home, PlacementRegion(code), engine)
+}

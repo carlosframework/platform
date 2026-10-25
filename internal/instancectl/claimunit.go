@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -58,11 +57,9 @@ var (
 	ErrClaimUnit = errors.New("instance control: the claim unit did not start as requested")
 )
 
-// ClaimUnitControlGroup is the host's run unit cgroup, relative to the
-// cgroup root.
-func ClaimUnitControlGroup(host string) string {
-	return path.Join(parentSlices, SliceName(host), UnitName(RoleRun, host))
-}
+// ClaimUnitControlGroup is RunUnitControlGroup, under the name the claim
+// code calls it by.
+func ClaimUnitControlGroup(host string) string { return RunUnitControlGroup(host) }
 
 func claimTier(n int64) (cgroup.Limit, bool) {
 	switch n {

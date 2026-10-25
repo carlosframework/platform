@@ -22,8 +22,8 @@ import (
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
-	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionname"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -87,7 +87,7 @@ func offlineFenceOwner(id string) string { return "offline:" + id }
 //     offline-landed. offline-open is the target's to release (Task 5).
 //
 // Placements are compared as movesNamesBox compares them, by
-// park.PlacementMatches under the verified home binding, so the home's ""
+// regionname.PlacementMatches under the verified home binding, so the home's ""
 // and its roster name are one.
 func offlineHold(box moveCfg) func(rec provision.Record) (status, op string, ok bool) {
 	home, here := box.ParkHomeRegion, box.parkRegion()
@@ -98,11 +98,11 @@ func offlineHold(box moveCfg) func(rec provision.Record) (status, op string, ok 
 		}
 		switch m.State {
 		case provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed:
-			if park.PlacementMatches(home, m.From, here) {
+			if regionname.PlacementMatches(home, m.From, here) {
 				return "moving", m.ID, true
 			}
 		case provision.OfflineLanding, provision.OfflineLanded:
-			if rec.Region == m.To && park.PlacementMatches(home, m.To, here) {
+			if rec.Region == m.To && regionname.PlacementMatches(home, m.To, here) {
 				return "landing", m.ID, true
 			}
 		}
@@ -222,10 +222,10 @@ func (v *offlineView) keep(host string) bool {
 	if !ok || v.region == "" {
 		return false
 	}
-	if park.PlacementMatches(v.home, m.To, v.region) {
+	if regionname.PlacementMatches(v.home, m.To, v.region) {
 		return true
 	}
-	if park.PlacementMatches(v.home, m.From, v.region) {
+	if regionname.PlacementMatches(v.home, m.From, v.region) {
 		return m.State != provision.OfflineFinishing
 	}
 	return false
@@ -250,7 +250,7 @@ func (v *offlineView) elsewhere(host string) bool {
 	case provision.OfflineLanding, provision.OfflineLanded, provision.OfflineOpen, provision.OfflineFinishing:
 		region = m.To
 	}
-	return !park.PlacementMatches(v.home, region, v.region)
+	return !regionname.PlacementMatches(v.home, region, v.region)
 }
 
 // refreshOfflineView reads the record list once, outside a moves pass: at
@@ -403,7 +403,7 @@ func fenceAsWith(svc *activator.Service) func(ctx context.Context, host string, 
 // systemd slice under cgroupRoot (the cgroup v2 mount): every role and
 // generation unit of the host runs in it.
 func hostSliceCgroup(cgroupRoot, host string) string {
-	return filepath.Join(cgroupRoot, filepath.FromSlash(path.Dir(instancectl.ClaimUnitControlGroup(host))))
+	return filepath.Join(cgroupRoot, filepath.FromSlash(path.Dir(instancectl.RunUnitControlGroup(host))))
 }
 
 // offlineRound is the moves pass's round for a record with an offline move,
@@ -420,8 +420,8 @@ func (w *movesWorker) offlineRound(ctx context.Context, s release.Store, rec pro
 		return nil
 	}
 	here := cfg.parkRegion()
-	source := here != "" && park.PlacementMatches(cfg.ParkHomeRegion, m.From, here)
-	target := here != "" && park.PlacementMatches(cfg.ParkHomeRegion, m.To, here)
+	source := here != "" && regionname.PlacementMatches(cfg.ParkHomeRegion, m.From, here)
+	target := here != "" && regionname.PlacementMatches(cfg.ParkHomeRegion, m.To, here)
 	sealer := cfg.Box != "" && cfg.Box == m.Sealer
 	if !cfg.OfflineCapable {
 		if source || target || sealer {
@@ -498,7 +498,7 @@ func (w *movesWorker) offlineReassert(ctx context.Context, s release.Store) int 
 	}
 	here := cfg.parkRegion()
 	roles := func(m *provision.MoveState) (bool, bool) {
-		source := here != "" && park.PlacementMatches(cfg.ParkHomeRegion, m.From, here)
+		source := here != "" && regionname.PlacementMatches(cfg.ParkHomeRegion, m.From, here)
 		return offlineReassertRoles(m, source, m.Sealer == cfg.Box)
 	}
 	var hosts []string

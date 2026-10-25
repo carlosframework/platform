@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/carlosframework/platform/internal/park"
+	"github.com/carlosframework/platform/internal/regionname"
 	"log"
 	"net/http"
 	"os"
@@ -316,7 +317,7 @@ func (s *Server) homeRegionIn(region string) string {
 // home named nothing is the home. claimMoveRosterPlaces reads roster
 // regions through it too, so the door and the API translate home one way.
 func homePlacementCode(home, region string) string {
-	return park.HomePlacementCode(home, region)
+	return regionname.HomePlacementCode(home, region)
 }
 
 func (s *Server) homeRegionOut(region string) string {

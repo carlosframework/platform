@@ -22,7 +22,6 @@ import (
 
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
-	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -182,7 +181,7 @@ func (fx *fixture) record() provision.Record {
 func (fx *fixture) request(sqlText, at string) Request {
 	fx.t.Helper()
 	rec := fx.record()
-	inc, err := hostclaim.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	inc, err := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
 	if err != nil {
 		fx.t.Fatal(err)
 	}

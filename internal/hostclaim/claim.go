@@ -7,7 +7,6 @@
 package hostclaim
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,7 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/controlname"
-	"github.com/carlosframework/platform/internal/maintenanceguard"
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 const (
@@ -187,17 +186,15 @@ func Key(host string) (string, error) {
 	return "control/hosts/" + host + ".json", nil
 }
 
-// Incarnation is §2's identity. A record with a zero CreatedAt (written
-// before CreatedAt existed) gets the domain-separated legacy identity.
+// Incarnation is §2's identity: provision.Incarnation, which claims-off
+// code calls directly, with a malformed legacy identity reported as
+// ErrMalformed for the claim code that still calls it here.
 func Incarnation(account, app, host string, created time.Time) (string, error) {
-	if created.IsZero() {
-		if !controlname.ValidAccount(account) || !controlname.ValidApp(app) || !controlname.ValidHostShape(host) {
-			return "", ErrMalformed
-		}
-		sum := sha256.Sum256([]byte("carlos-legacy-incarnation-v1\x00" + account + "\x00" + app + "\x00" + host))
-		return hex.EncodeToString(sum[:]), nil
+	inc, err := provision.Incarnation(account, app, host, created)
+	if errors.Is(err, provision.ErrMalformedIncarnation) {
+		return "", ErrMalformed
 	}
-	return maintenanceguard.RecordIdentity(account, app, host, created)
+	return inc, err
 }
 
 // sidecarSuffix restates provision.SidecarSuffix (no import: avoids a cycle).

@@ -170,7 +170,7 @@ type File struct {
 }
 
 // Request is runs/<id>/request.json (run spec §5.1). Incarnation is the
-// record's (hostclaim.Incarnation of account, app, host and CreatedAt).
+// record's (provision.Incarnation of account, app, host and CreatedAt).
 type Request struct {
 	Schema      int       `json:"schema"`
 	ID          string    `json:"id"`

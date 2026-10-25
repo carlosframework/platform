@@ -25,7 +25,6 @@ import (
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbquery"
 	"github.com/carlosframework/platform/internal/dbreads"
-	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -412,7 +411,7 @@ func (s *Server) admitDBRead(w http.ResponseWriter, r *http.Request) (dbReadAdmi
 	if err != nil {
 		return fail("mint id", err)
 	}
-	inc, err := hostclaim.Incarnation(acct.Sqid, app, host, rec.CreatedAt)
+	inc, err := provision.Incarnation(acct.Sqid, app, host, rec.CreatedAt)
 	if err != nil {
 		return fail("incarnation", err)
 	}

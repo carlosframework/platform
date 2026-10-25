@@ -28,9 +28,10 @@ func (e Engine) OwnsRegion(region string) bool {
 
 func (v View) sameRegion(a, b string) bool { return SameRegion(v.HomeRegion, a, b) }
 
-// PlacementMatches compares a record code with a nonempty engine identity.
+// PlacementMatches compares a record code with a nonempty engine identity
+// (regionname.PlacementMatches).
 func PlacementMatches(home, code, engine string) bool {
-	return SameRegion(home, PlacementRegion(code), engine)
+	return regionname.PlacementMatches(home, code, engine)
 }
 
 // BoundHome joins the verified local binding and the admitted operation's

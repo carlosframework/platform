@@ -18,7 +18,6 @@ import (
 
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/hostclaim"
-	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -438,6 +437,10 @@ func (s *Server) offlineClaimEvidence(ctx context.Context, d offlineDoor) *offli
 	if d.rec.Acquisition != "" {
 		return has
 	}
+	// The claim object is still read through hostclaim: an object that is
+	// present but does not decode and validate as a claim is a 502, and
+	// only the claim schema can say which it is (claims cleanup R1 keeps
+	// this one read where it was).
 	obs, err := hostclaim.Read(ctx, s.cfg.Releases, d.host)
 	if err != nil {
 		log.Printf("console: offline move %s: claim read: %v", d.host, err)
@@ -452,9 +455,9 @@ func (s *Server) offlineClaimEvidence(ctx context.Context, d offlineDoor) *offli
 		log.Printf("console: offline move %s: domains claim read: %v", d.host, err)
 		return unreadable
 	}
-	key, err := hostops.AdmissionKey(d.acct.Sqid, d.app)
-	if err != nil {
-		log.Printf("console: offline move %s: admission key: %v", d.host, err)
+	key, ok := offlineAdmissionKey(d.acct.Sqid, d.app)
+	if !ok {
+		log.Printf("console: offline move %s: admission key: invalid account or app", d.host)
 		return unreadable
 	}
 	if _, _, err := s.cfg.Releases.Get(ctx, key); err == nil {
@@ -465,9 +468,9 @@ func (s *Server) offlineClaimEvidence(ctx context.Context, d offlineDoor) *offli
 	}
 	// A plan at done is allowed; one that has begun, or that cannot be
 	// verified, is not.
-	switch err := hostops.CheckCreateFreeze(ctx, s.cfg.Releases, s.cfg.ReleasePub); {
+	switch err := offlineBackfillFreeze(ctx, s.cfg.Releases, s.cfg.ReleasePub); {
 	case err == nil:
-	case errors.Is(err, hostops.ErrPending), errors.Is(err, hostops.ErrIdentity):
+	case errors.Is(err, errOfflineBackfillBegun):
 		return &offlineRefusal{status: http.StatusConflict, msg: "offline moves are not available while host claims or Phase 1 moves are on"}
 	default:
 		log.Printf("console: offline move %s: backfill plan read: %v", d.host, err)
