@@ -28,6 +28,9 @@ import (
 // are off on this box.
 type planLimitsSnapshot struct {
 	byAccount map[string]plans.Limits
+	// throttle is each account's plan throttle as published (plans 4c);
+	// readers check Active, so an expired one slows nothing.
+	throttle map[string]plans.Throttle
 }
 
 var planLimits atomic.Pointer[planLimitsSnapshot]
@@ -87,7 +90,7 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 		return
 	}
 	prev := planLimits.Load()
-	next := &planLimitsSnapshot{byAccount: map[string]plans.Limits{}}
+	next := &planLimitsSnapshot{byAccount: map[string]plans.Limits{}, throttle: map[string]plans.Throttle{}}
 	seen := map[string]bool{}
 	failed := false
 	for _, rt := range routes {
@@ -108,14 +111,47 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 				if l, ok := prev.byAccount[sqid]; ok {
 					next.byAccount[sqid] = l
 				}
+				if th, ok := prev.throttle[sqid]; ok {
+					next.throttle[sqid] = th
+				}
 			}
 		case rec != nil:
 			next.byAccount[sqid] = rec.Limits
+			if rec.Throttle != nil {
+				next.throttle[sqid] = *rec.Throttle
+			}
 		}
 	}
 	planLimits.Store(next)
 	if !failed {
 		planLimitsFailures.Store(0)
+	}
+	notifyAwakeThrottled(prev, next)
+}
+
+// planAwakeThrottled is told each account that has just become
+// awake-throttled, so the edge can close its open upgrades (plans 4c).
+// Armed by the agent with the edge; nil does nothing.
+var planAwakeThrottled atomic.Pointer[func(sqid string)]
+
+// notifyAwakeThrottled calls planAwakeThrottled for each account whose
+// awake throttle is in force in next and was not in prev.
+func notifyAwakeThrottled(prev, next *planLimitsSnapshot) {
+	f := planAwakeThrottled.Load()
+	if f == nil || next == nil {
+		return
+	}
+	now := time.Now()
+	for sqid, th := range next.throttle {
+		if !th.Awake || !th.Active(now) {
+			continue
+		}
+		if prev != nil {
+			if was, ok := prev.throttle[sqid]; ok && was.Awake && was.Active(now) {
+				continue
+			}
+		}
+		(*f)(sqid)
 	}
 }
 
@@ -146,4 +182,43 @@ func planRateCeilingFor(rt registry.Route) ratelimit.Ceiling {
 		return ratelimit.Ceiling{}
 	}
 	return l.RateCeiling()
+}
+
+// planAwakeCeiling is the continuous-awake ceiling for an awake-throttled
+// account's instances (spec §5.2).
+const planAwakeCeiling = 15 * time.Minute
+
+// planThrottleFor is the route's account's plan throttle when one is in
+// force: an instance route, plans on, a record with a throttle, before its
+// Until. Anything else is (zero, false).
+func planThrottleFor(rt registry.Route) (plans.Throttle, bool) {
+	if rt.Kind != "instance" {
+		return plans.Throttle{}, false
+	}
+	snap := planLimits.Load()
+	if snap == nil {
+		return plans.Throttle{}, false
+	}
+	th, ok := snap.throttle[release.RouteAccount(rt)]
+	if !ok || !th.Active(time.Now()) {
+		return plans.Throttle{}, false
+	}
+	return th, true
+}
+
+// planGoverned is whether plans govern the route's account on this box:
+// plans on and a limits record read. The edge tracks upgrades for closing
+// only then (Astra plans-4c finding 4).
+func planGoverned(rt registry.Route) bool {
+	_, ok := planLimitsFor(release.RouteAccount(rt))
+	return ok
+}
+
+// planMaxRunFor is the activator's continuous-awake hook: 15 minutes for an
+// instance of an awake-throttled account, else 0 (no ceiling).
+func planMaxRunFor(rt registry.Route) time.Duration {
+	if th, ok := planThrottleFor(rt); ok && th.Awake {
+		return planAwakeCeiling
+	}
+	return 0
 }

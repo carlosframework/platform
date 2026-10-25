@@ -29,6 +29,9 @@ type Record struct {
 	Revision  int64     `json:"revision"`
 	Limits    Limits    `json:"limits"`
 	IssuedAt  time.Time `json:"issued_at"`
+	// Throttle, when set, slows the account for the rest of the month
+	// (plans 4c).
+	Throttle *Throttle `json:"throttle,omitempty"`
 }
 
 // LimitsKey is where an account's limits record lives.

@@ -49,4 +49,10 @@ var planNoticeCopy = map[string]string{
 	"cli.email_paused":      "email is paused until midnight utc: this account sent %s",
 	"banner.storage_denied": "New uploads to this account's storage are refused: %s. Downloads and deletes still work.",
 	"cli.storage_denied":    "new uploads to this account's storage are refused: %s. downloads and deletes still work",
+	// Plans 4c: the monthly throttle. Approved by delegation (Luna,
+	// docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4C.md).
+	"banner.bandwidth_throttled": "This account's apps are served more slowly until the month ends or the plan grows: it has used %s.",
+	"cli.bandwidth_throttled":    "this account's apps are served more slowly until the month ends or the plan grows: it has used %s",
+	"banner.awake_throttled":     "This account's apps are served more slowly and put to sleep after 15 minutes awake until the month ends or the plan grows: %s. Open live connections (WebSockets) are closed.",
+	"cli.awake_throttled":        "this account's apps are served more slowly and put to sleep after 15 minutes awake until the month ends or the plan grows: %s. open live connections are closed",
 }

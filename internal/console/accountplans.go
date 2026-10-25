@@ -39,18 +39,26 @@ type AccountPlanRow struct {
 	PublishedCatalog  string
 	UpdatedBy         string
 	UpdatedAt         time.Time
+	// Throttle is the account's plan throttle (plans 4c); nil for none.
+	Throttle *plans.Throttle
 }
 
 const accountPlanColumns = `p.account_id, a.sqid, p.plan, p.packs, p.source, p.sponsored, p.reason,
- p.revision, p.published_revision, p.published_catalog, p.updated_by, p.updated_at`
+ p.revision, p.published_revision, p.published_catalog, p.updated_by, p.updated_at, p.throttle`
 
 func scanAccountPlan(sc interface{ Scan(...any) error }) (*AccountPlanRow, error) {
 	var r AccountPlanRow
-	var packs, sponsored string
+	var packs, sponsored, throttle string
 	var updated int64
 	if err := sc.Scan(&r.AccountID, &r.Sqid, &r.Plan, &packs, &r.Source, &sponsored, &r.Reason,
-		&r.Revision, &r.PublishedRevision, &r.PublishedCatalog, &r.UpdatedBy, &updated); err != nil {
+		&r.Revision, &r.PublishedRevision, &r.PublishedCatalog, &r.UpdatedBy, &updated, &throttle); err != nil {
 		return nil, err
+	}
+	if throttle != "" {
+		r.Throttle = &plans.Throttle{}
+		if err := json.Unmarshal([]byte(throttle), r.Throttle); err != nil {
+			return nil, err
+		}
 	}
 	if err := json.Unmarshal([]byte(packs), &r.Packs); err != nil {
 		return nil, err
@@ -76,6 +84,10 @@ func (s *Store) AccountPlan(accountID int64) (*AccountPlanRow, error) {
 }
 
 // SetAccountPlan writes the account's plan and returns its new revision.
+// It drops the account's throttle (plans 4c, Astra finding 3): a bigger
+// plan's relief must reach the boxes with its limits, and the grace pass
+// sets the throttle again within the hour if the new plan is still
+// exceeded.
 // It validates nothing: callers check the plan against the catalog first.
 func (s *Store) SetAccountPlan(accountID int64, plan string, packs map[string]int, source string,
 	sponsored *plans.Limits, reason, by string, now time.Time) (int64, error) {
@@ -100,7 +112,8 @@ func (s *Store) SetAccountPlan(accountID int64, plan string, packs map[string]in
  SELECT ?, ?, ?, ?, ?, ?, 1, ?, ? WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ? AND deleted_at = 0)
  ON CONFLICT(account_id) DO UPDATE SET plan = excluded.plan, packs = excluded.packs,
   source = excluded.source, sponsored = excluded.sponsored, reason = excluded.reason,
-  updated_by = excluded.updated_by, updated_at = excluded.updated_at, revision = revision + 1
+  updated_by = excluded.updated_by, updated_at = excluded.updated_at, revision = revision + 1,
+  throttle = ''
  RETURNING revision`,
 		accountID, plan, string(pj), source, sj, reason, by, now.Unix(), accountID).Scan(&rev)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -181,4 +194,28 @@ func (s *Store) RestoringAppsIn(accountID int64) ([]string, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// SetAccountThrottle stores the account's throttle (nil clears it) and
+// bumps its revision so the publish pass carries it to the boxes. An
+// unchanged throttle writes nothing. An account with no plan row yet is
+// (false, nil): the default-plan pass gives it one, and the next grace
+// pass sets the throttle then.
+func (s *Store) SetAccountThrottle(accountID int64, t *plans.Throttle, now time.Time) (bool, error) {
+	val := ""
+	if t != nil {
+		t.Until = t.Until.UTC()
+		b, err := json.Marshal(t)
+		if err != nil {
+			return false, err
+		}
+		val = string(b)
+	}
+	res, err := s.db.Exec(`UPDATE account_plans SET throttle = ?, revision = revision + 1, updated_at = ?
+ WHERE account_id = ? AND throttle <> ?`, val, now.Unix(), accountID, val)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }

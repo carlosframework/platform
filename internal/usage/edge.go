@@ -40,6 +40,10 @@ type EdgeRow struct {
 	// added to it. Additive and omitempty, for the hop counters' reason.
 	RateShed    int64 `json:"rate_shed,omitempty"`
 	RateCeiling int64 `json:"rate_ceiling,omitempty"`
+	// PlanThrottled counts requests refused because the account is slowed
+	// down by its plan (plans 4c), apart from the per-instance rate limit's
+	// two reasons. Inside Requests; additive and omitempty.
+	PlanThrottled int64 `json:"plan_throttled,omitempty"`
 }
 
 // SetOwner labels the row with the route's current account and app. When
@@ -51,7 +55,7 @@ type EdgeRow struct {
 // AddDeltas).
 func (r *EdgeRow) SetOwner(account, app string) {
 	if r.Account != account || r.App != app {
-		r.RateShed, r.RateCeiling = 0, 0
+		r.RateShed, r.RateCeiling, r.PlanThrottled = 0, 0, 0
 	}
 	r.Account, r.App = account, app
 }
@@ -102,6 +106,7 @@ func (d *EdgeDay) AddDeltas(hour string, deltas map[string]EdgeRow) {
 		row.HopBytesOut += delta.HopBytesOut
 		row.RateShed += delta.RateShed
 		row.RateCeiling += delta.RateCeiling
+		row.PlanThrottled += delta.PlanThrottled
 		rows[host] = row
 	}
 }

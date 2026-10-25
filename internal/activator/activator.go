@@ -1143,6 +1143,10 @@ type Service struct {
 	// entry's route it names the plan's idle window, or 0 for no opinion. It
 	// can only shorten a window. nil means today's behaviour.
 	idleFor atomic.Pointer[func(registry.Route) time.Duration]
+	// maxRunFor is the plans continuous-awake hook (plans 4c): a ceiling on
+	// how long an instance stays awake, busy or not; 0 is none. Workers
+	// keep their own MaxRunSeconds and are never asked.
+	maxRunFor atomic.Pointer[func(registry.Route) time.Duration]
 
 	cfg     Config
 	backend Backend
@@ -4722,6 +4726,18 @@ func (a *Service) sweepOnce() {
 			a.beginStopLocked(e, StopIdle)
 			continue
 		}
+		// The plans continuous-awake ceiling (plans 4c, spec §5.2): an
+		// awake-throttled account's instance that is never idle (a steady
+		// pinger, a long stream) still sleeps after the ceiling, whatever is
+		// in flight, and wakes on its next request. Never a worker, and
+		// never mid-command.
+		if f := a.maxRunFor.Load(); f != nil && !e.worker && hibernates && e.cmd == nil {
+			if d := (*f)(e.route); d > 0 && now.Sub(e.spawnedAt) >= d {
+				log.Printf("activator: %s awake %s, past its plan's ceiling of %s — stopping", e.host, now.Sub(e.spawnedAt).Truncate(time.Second), d)
+				a.beginStopLocked(e, StopIdle)
+				continue
+			}
+		}
 		// Converge onto a shipped build. A running child never re-reads
 		// live/<host>, so once a ship repoints the symlink this awake child is
 		// serving a stale binary. Idle hosts converge for free on their next
@@ -5488,4 +5504,15 @@ func (a *Service) SetIdleFor(f func(registry.Route) time.Duration) {
 		return
 	}
 	a.idleFor.Store(&f)
+}
+
+// SetMaxRunFor installs the plans continuous-awake hook (plans 4c): an
+// instance awake for that long is put to sleep even while busy, and wakes
+// on its next request. nil, and a return of 0, mean no ceiling.
+func (a *Service) SetMaxRunFor(f func(registry.Route) time.Duration) {
+	if f == nil {
+		a.maxRunFor.Store(nil)
+		return
+	}
+	a.maxRunFor.Store(&f)
 }

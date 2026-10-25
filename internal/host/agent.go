@@ -500,6 +500,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// plans off (no marker, CARLOS_PLAN_LIMITS=off, or no record) the hook
 		// answers 0 and every window is the box's own.
 		svc.SetIdleFor(planIdleFor)
+		svc.SetMaxRunFor(planMaxRunFor) // plans 4c: the continuous-awake ceiling
 		// Settings spec §4.2: before any process runs a build against an
 		// instance's database, the build state names it, under the lease. A
 		// store that failed to start refuses every spawn (never "run
@@ -944,6 +945,17 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// activator's idle hook reads, so a box without a plan catalog gets
 		// the zero Ceiling and no extra reads.
 		e.SetRateCeilingFor(planRateCeilingFor)
+		// The plan throttle (plans 4c), from the same snapshot: a slowed
+		// account's shared bucket, and its open upgrades closed when it
+		// becomes awake-throttled.
+		e.SetPlanThrottleFor(planThrottleFor)
+		e.SetPlanGovernedFor(planGoverned)
+		closeUpgrades := func(sqid string) {
+			if n := e.CloseAccountUpgrades(sqid); n > 0 {
+				log.Printf("agent: plan throttle: closed %d open connection(s) of account %s", n, sqid)
+			}
+		}
+		planAwakeThrottled.Store(&closeUpgrades)
 		// Same arming point as the meter: the edge observes an upstream 5xx
 		// on the serving path and files it here (spec 2026-09-07 §3.2), and
 		// errshipLoop above ships what this fills. Guarded, because a typed

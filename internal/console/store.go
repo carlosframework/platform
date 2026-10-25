@@ -422,6 +422,8 @@ func (s *Store) migrate() error {
 	// re-running is always safe.
 	for _, stmt := range []string{
 		`ALTER TABLE users ADD COLUMN operator INTEGER NOT NULL DEFAULT 0;`,
+		// Plans 4c: the account's throttle, JSON, "" for none.
+		`ALTER TABLE account_plans ADD COLUMN throttle TEXT NOT NULL DEFAULT '';`,
 		// deliveries (tenant-email, ruling 2a): SES already publishes
 		// Delivery to the event destination and the ingest already
 		// verifies and parses it — this stops throwing the answer away.

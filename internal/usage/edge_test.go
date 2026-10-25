@@ -154,3 +154,17 @@ func TestUpsertEdgeDayEmptyDeltasIsNoop(t *testing.T) {
 		t.Fatalf("noop wrote %v", keys)
 	}
 }
+
+func TestPlanThrottledSumsAndResetsWithOwner(t *testing.T) {
+	var d EdgeDay
+	d.AddDeltas("10", map[string]EdgeRow{"h": {Account: "bdk", App: "web", PlanThrottled: 2}})
+	d.AddDeltas("10", map[string]EdgeRow{"h": {Account: "bdk", App: "web", PlanThrottled: 3}})
+	if got := d.Hours["10"]["h"].PlanThrottled; got != 5 {
+		t.Fatalf("summed = %d, want 5", got)
+	}
+	r := d.Hours["10"]["h"]
+	r.SetOwner("bdm", "web")
+	if r.PlanThrottled != 0 {
+		t.Fatal("a new owner sees the old owner's plan-throttle count")
+	}
+}

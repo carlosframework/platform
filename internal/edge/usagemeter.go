@@ -68,6 +68,17 @@ func (u *UsageMeter) RecordRateLimited(rt registry.Route, d ratelimit.Decision) 
 	u.mu.Unlock()
 }
 
+// RecordPlanThrottled counts one request refused because rt's account is
+// slowed down by its plan (plans 4c).
+func (u *UsageMeter) RecordPlanThrottled(rt registry.Route) {
+	u.mu.Lock()
+	row := u.m[rt.Host]
+	row.SetOwner(release.RouteAccount(rt), rt.App)
+	row.PlanThrottled++
+	u.m[rt.Host] = row
+	u.mu.Unlock()
+}
+
 // Drain returns the accumulated rows and resets the meter.
 func (u *UsageMeter) Drain() map[string]usage.EdgeRow {
 	u.mu.Lock()

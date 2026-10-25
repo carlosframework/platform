@@ -99,6 +99,18 @@ func (s *Server) planGraceAccount(ctx context.Context, acct *Account, now time.T
 			}
 		}
 	}
+	byState := map[capID]capState{}
+	measuredCaps, offeredCaps := map[capID]bool{}, map[capID]bool{}
+	for _, st := range states {
+		byState[st.Cap] = st
+	}
+	for _, c := range capOrder {
+		_, m := measures[c]
+		measuredCaps[c], offeredCaps[c] = m, m || errs[c] != nil
+	}
+	if err := s.convergeThrottle(ctx, acct, byState, measuredCaps, offeredCaps, now); err != nil {
+		log.Printf("console: plan grace %s: throttle: %v", acct.Sqid, err)
+	}
 	if _, measured := measures[capStorage]; !measured && errs[capStorage] == nil {
 		// The plan sets no storage limit: nothing can be over it.
 		if err := s.clearStorageDeny(ctx, acct, now); err != nil {
@@ -352,6 +364,10 @@ func (s *Server) planStage(acct *Account, now time.Time) func(capState) string {
 			return "email_paused"
 		case st.Cap == capStorage && storageDenyDue(st, now):
 			return "storage_denied"
+		case st.Cap == capBandwidth && bandwidthThrottleDue(st, now):
+			return "bandwidth_throttled"
+		case st.Cap == capAwakeHours && awakeThrottleDue(st, now):
+			return "awake_throttled"
 		}
 		return ""
 	}

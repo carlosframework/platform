@@ -57,6 +57,7 @@ import (
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/lbhealth"
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
@@ -323,6 +324,14 @@ type Edge struct {
 	rateMode    RateMode
 	rateLimiter *ratelimit.Limiter
 	rateCeiling atomic.Pointer[func(registry.Route) ratelimit.Ceiling]
+	// planThrottle, planLimiter and upgrades are the plan throttle (plans
+	// 4c, planthrottle.go): the hook, the per-account buckets, and each
+	// account's open upgraded connections, closable when it is throttled.
+	planThrottle atomic.Pointer[func(registry.Route) (plans.Throttle, bool)]
+	planGoverned atomic.Pointer[func(registry.Route) bool]
+	planLimiter  *ratelimit.Limiter
+	upgradesMu   sync.Mutex
+	upgrades     map[string]map[*int]context.CancelFunc
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -423,7 +432,8 @@ type upstream struct {
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
 	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
-		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000)}
+		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
+		planLimiter: ratelimit.NewLimiter(time.Now, 100_000)}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
 	// Generations (zero-downtime spec §7.2), before the startup Reload so
@@ -1784,6 +1794,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// proxy's hijack on a 101, so an open WebSocket is not counted, and
 		// it is itself an http.Hijacker (with Unwrap) for the proxy. A
 		// refusal is written to the raw writer.
+		var untrack func()
+		r, untrack = e.trackUpgrade(r, up)
+		defer untrack()
+		if !e.planUpgradeAdmit(w, r, up) {
+			return
+		}
 		release, ok := e.rateAdmit(w, r, up)
 		if !ok {
 			return
@@ -1838,6 +1854,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A gated row's verify request is exempt in both directions too: it must
 	// reach the import rather than a response cached for the legacy route,
 	// and the import's answer must not outlive a rollback.
+	// The plan throttle (planthrottle.go) comes BEFORE the cache: a slowed
+	// account is slowed whoever answers, and a cache hit still spends
+	// bandwidth (Astra plans-4c finding 1). The per-instance rate limit
+	// below stays after it, so it still never limits a hit.
+	if !e.planThrottleAdmit(w, r, up) {
+		return
+	}
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		up.route.Kind != "status" && up.route.ImportGate == ""
 	var key CacheKey

@@ -238,3 +238,68 @@ func TestPlanLimitsPassOrphansDoNotStarveLaterAccounts(t *testing.T) {
 		t.Fatal("orphaned accounts starved a later valid account")
 	}
 }
+
+func TestSetAccountThrottleBumpsRevisionOnChange(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct := planAccount(t, fx, 501)
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := fx.st.AccountPlan(acct.ID)
+	th := &plans.Throttle{Bandwidth: true, Until: time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)}
+	if changed, err := fx.st.SetAccountThrottle(acct.ID, th, planNow); err != nil || !changed {
+		t.Fatalf("set = %v, %v", changed, err)
+	}
+	row, _ := fx.st.AccountPlan(acct.ID)
+	if row.Revision != before.Revision+1 || row.Throttle == nil || !row.Throttle.Bandwidth {
+		t.Fatalf("row after set = %+v", row)
+	}
+	if changed, err := fx.st.SetAccountThrottle(acct.ID, th, planNow); err != nil || changed {
+		t.Fatalf("same throttle again = %v, %v, want unchanged", changed, err)
+	}
+	if again, _ := fx.st.AccountPlan(acct.ID); again.Revision != row.Revision {
+		t.Fatalf("revision moved on an unchanged throttle: %d -> %d", row.Revision, again.Revision)
+	}
+	if changed, err := fx.st.SetAccountThrottle(acct.ID, nil, planNow); err != nil || !changed {
+		t.Fatalf("clear = %v, %v", changed, err)
+	}
+	if cleared, _ := fx.st.AccountPlan(acct.ID); cleared.Throttle != nil {
+		t.Fatalf("cleared row still throttled: %+v", cleared.Throttle)
+	}
+}
+
+func TestPublishCarriesThrottle(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	acct := planAccount(t, fx, 501)
+	fx.srv.planLimitsPass(context.Background(), planNow)
+	th := &plans.Throttle{Awake: true, Until: time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)}
+	if _, err := fx.st.SetAccountThrottle(acct.ID, th, planNow); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.planLimitsPass(context.Background(), planNow.Add(time.Minute))
+	r, _ := readLimits(t, fx, acct.Sqid)
+	if r == nil || r.Throttle == nil || !r.Throttle.Awake || !r.Throttle.Until.Equal(th.Until) {
+		t.Fatalf("published record = %+v", r)
+	}
+}
+
+// Astra plans-4c finding 3: a plan change drops the throttle, so a bigger
+// plan's relief reaches the boxes with its limits; the grace pass sets it
+// again within the hour if the new plan is still exceeded.
+func TestPlanChangeClearsTheThrottle(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct := planAccount(t, fx, 501)
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.SetAccountThrottle(acct.ID, &plans.Throttle{Bandwidth: true, Until: planNow.Add(time.Hour)}, planNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, PlanSourceOperator, nil, "upgrade", "ops@example.com", planNow); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := fx.st.AccountPlan(acct.ID); row.Throttle != nil {
+		t.Fatalf("throttle survived a plan change: %+v", row.Throttle)
+	}
+}

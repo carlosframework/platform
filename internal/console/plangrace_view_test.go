@@ -119,3 +119,18 @@ func TestBannerSaysStorageWritesDenied(t *testing.T) {
 		t.Fatalf("no storage-denied banner:\n%s", body)
 	}
 }
+
+func TestBannerSaysBandwidthThrottled(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	acct, _ := fx.st.AccountBySqid(fx.sqid)
+	st := evaluateCap(nil, capBandwidth, 25_000_000_000, 10_737_418_240, time.Now()) // free: 10 GiB a month, 2x and over
+	st.AccountID = acct.ID
+	if err := fx.st.PutCapState(st); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "This account&#39;s apps are served more slowly until the month ends") {
+		t.Fatalf("no bandwidth-throttled banner:\n%s", body)
+	}
+}
