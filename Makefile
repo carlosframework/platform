@@ -3,7 +3,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build fmt census-card census-propose
+.PHONY: test build build-console fmt census-card census-propose
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -20,6 +20,9 @@ test:
 
 build:
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags "$(LDFLAGS)" -o carlos .
+
+build-console:
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -trimpath -ldflags "$(LDFLAGS)" -o console ./cmd/console
 
 fmt:
 	gofmt -w .
