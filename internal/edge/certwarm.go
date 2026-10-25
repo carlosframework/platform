@@ -55,14 +55,45 @@ const (
 	// limit are what turn a transient limit into a sustained one, and every
 	// host in the deployment shares the one ACME account's budget.
 	warmRateLimitBackoff = 12 * time.Hour
-	// warmOrdersPerPass bounds NEW orders per pass. Renewal re-arms are not
+	// warmOrdersPerPass bounds NEW orders per warmCappedDelay, across every
+	// pass in that window and not merely within one: since passes can be
+	// woken (#386), a per-pass count alone would let back-to-back wakes spend
+	// the shared account as fast as reloads arrive. Renewal re-arms are not
 	// orders and are never capped — they are the reason the pass exists.
 	// When the cap bites, pass() returns a short delay so a backlog drains
 	// in minutes rather than trickling out over days (the wildcard pass()
 	// precedent).
 	warmOrdersPerPass = 10
-	// warmCappedDelay is how soon to come back with capped work remaining.
+	// warmCappedDelay is how soon to come back with capped work remaining,
+	// and the window warmOrdersPerPass is counted over.
 	warmCappedDelay = time.Minute
+	// The DNS-miss schedule for a NEW host (#386). A customer usually
+	// finishes their DNS a few minutes after attaching, so the first ten
+	// minutes of misses are re-checked every minute and the rest of the first
+	// hour every five. The re-checks are DNS-only (probeDNS): they read
+	// nothing from the bucket beyond the edge set's own reuse window, and a
+	// full pass runs only once a pending host points here. After an hour the
+	// host waits for the hourly pass like everything else.
+	warmDNSRetryFast = time.Minute
+	warmDNSFastFor   = 10 * time.Minute
+	warmDNSRetrySlow = 5 * time.Minute
+	warmDNSSlowFor   = time.Hour
+	// warmGateRecheck is how often the loop looks at the issuer gate between
+	// passes (#386). The gate is the housekeeper lease, held in memory, so a
+	// look costs nothing; a box that takes the lease over (or takes it BACK
+	// during its hourly wait, having dropped wakes while it was not the
+	// issuer) runs a pass within a minute instead of at its next hourly one.
+	warmGateRecheck = time.Minute
+	// warmEdgeSetTTL is how long the DNS gate reuses the deployment's edge
+	// set. Reading it lists and fetches every box's snapshot and edges file,
+	// and the gate runs once per new host per pass; without the reuse the
+	// fast DNS-miss schedule would multiply that by every pending host.
+	warmEdgeSetTTL = 5 * time.Minute
+	// warmEdgeSetEmptyTTL is how long an EMPTY edge-set read is reused. Short,
+	// because empty means the read failed and the gate is failing closed; long
+	// enough that one pass over many new hosts reads the bucket once, not once
+	// per host, while the bucket is down.
+	warmEdgeSetEmptyTTL = 30 * time.Second
 )
 
 // certWarm proactively orders and renews per-host certificates.
@@ -113,6 +144,24 @@ type certWarm struct {
 	// so a first order can be told from a renewal re-arm for the order cap
 	// and for logging.
 	warmed map[string]bool
+	// dnsMisses is the DNS-miss schedule: each never-warmed host that has
+	// failed the DNS gate, with when it first did and when to look again.
+	// Cleared when the host's order goes out and pruned with the set.
+	dnsMisses map[string]dnsMiss
+	// recentOrders stamps the new orders placed in the last warmCappedDelay,
+	// the window warmOrdersPerPass is counted over.
+	recentOrders []time.Time
+
+	// wake asks the loop for an early pass (nudge). Buffered one deep: a
+	// wake already pending covers any that arrive behind it.
+	wake chan struct{}
+	// now is the clock; a field so the DNS-miss schedule is testable.
+	now func() time.Time
+	// gateTick is the loop's gate re-check cadence, warmGateRecheck outside
+	// tests.
+	gateTick time.Duration
+	// passDone, when set, runs after every pass the loop runs. Tests only.
+	passDone func()
 
 	lastStandDownLog time.Time
 	// lastSweep and lastExpirySweep pace the cert sweep (certsweep.go).
@@ -133,7 +182,17 @@ func newCertWarm(hosts func() []string, getCert func(*tls.ClientHelloInfo) (*tls
 		store:       store,
 		nextAttempt: map[string]time.Time{},
 		warmed:      map[string]bool{},
+		dnsMisses:   map[string]dnsMiss{},
+		wake:        make(chan struct{}, 1),
+		now:         time.Now,
+		gateTick:    warmGateRecheck,
 	}
+}
+
+// dnsMiss is one host's place on the DNS-miss schedule. A zero next means
+// the host has aged out of the schedule and waits for the hourly pass.
+type dnsMiss struct {
+	first, next time.Time
 }
 
 // issuerGate is this warm's read of the deployment's gate, ungated default
@@ -145,10 +204,223 @@ func (c *certWarm) issuerGate() (context.Context, bool) {
 	return c.issuer()
 }
 
-func (c *certWarm) run() {
+func (c *certWarm) run() { c.loop(nil) }
+
+// loop runs a pass, then waits for whichever comes first: the delay that pass
+// asked for, a wake that brings a host the warm has never seen (#386), a
+// pending host's DNS re-check, or the gate tick.
+//
+// Without the wake a custom domain attached between passes waited up to an
+// hour for its certificate: only the issuer orders, latency steering keeps
+// visitors on the other boxes, so no first handshake ever reached the order
+// path either. A wake carrying nothing new is dropped and leaves the schedule
+// alone, because wakes come from every route reload and every home-map change
+// in the fleet, and a pass costs a records LIST and a re-arm of every host. A
+// wake is also dropped when the next pass is due within warmCappedDelay
+// anyway, which is the backlog case: the capped hosts read as new, and that
+// pass is already coming for them.
+//
+// The gate tick runs a pass when this box has just become the issuer, since
+// a wake that arrived while it was not was dropped. A DNS re-check runs a
+// pass only when a pending host now points here.
+//
+// stop ends the loop; nil runs it for the life of the process.
+func (c *certWarm) loop(stop <-chan struct{}) {
+	passDue := time.Now().Add(c.runPass())
+	issuer := c.isIssuer()
+	// gateDue is absolute, not a fresh wait per iteration: wakes arrive with
+	// every reload in the fleet, and a wait restarted by each of them would
+	// put the gate check off for as long as reloads keep coming.
+	gateDue := time.Now().Add(c.gateTick)
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
 	for {
-		time.Sleep(c.pass())
+		wait := min(time.Until(passDue), time.Until(gateDue))
+		// Only the issuer has DNS re-checks to run: probeDNS stands down
+		// without touching the schedule otherwise, and a due re-check it
+		// cannot advance would spin this loop.
+		if d, ok := c.dnsWait(); ok && issuer {
+			wait = min(wait, d)
+		}
+		timer.Reset(max(wait, 0))
+		full := false
+		select {
+		case <-stop:
+			return
+		case <-c.wake:
+			timer.Stop()
+			if !c.isIssuer() {
+				// Dropped, and remembered: this box is not the issuer
+				// right now, so when the lease comes back the gate check
+				// sees a transition and runs the pass this wake asked for.
+				issuer = false
+				break
+			}
+			full = time.Until(passDue) > warmCappedDelay && c.hasNewHost()
+		case <-timer.C:
+			if !time.Now().Before(gateDue) {
+				now := c.isIssuer()
+				if now && !issuer {
+					full = true
+				}
+				issuer = now
+				gateDue = time.Now().Add(c.gateTick)
+			}
+			if !time.Now().Before(passDue) {
+				full = true
+			}
+			if !full && issuer {
+				// Read the gate here too, not only at gateDue: a lease lost
+				// since the last check would make probeDNS stand down
+				// without moving the schedule, and this loop would come
+				// straight back to the same overdue re-check until gateDue.
+				if c.isIssuer() {
+					full = c.probeDNS()
+				} else {
+					issuer = false
+				}
+			}
+		}
+		if full {
+			passDue = time.Now().Add(c.runPass())
+			issuer = c.isIssuer()
+		}
 	}
+}
+
+func (c *certWarm) runPass() time.Duration {
+	d := c.pass()
+	if c.passDone != nil {
+		c.passDone()
+	}
+	return d
+}
+
+func (c *certWarm) isIssuer() bool {
+	_, ok := c.issuerGate()
+	return ok
+}
+
+// nudge asks for an early pass. It never blocks: it is called from the
+// edge's reload path and the home map's refresh. Safe on a nil warm, which is
+// what a deployment without one has.
+func (c *certWarm) nudge() {
+	if c == nil {
+		return
+	}
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+// hasNewHost reports whether a pass now could place an order nobody has
+// scheduled yet: this box is the issuer, and the set holds a host that has
+// never been warmed, is not backing off, and is not already on the DNS-miss
+// schedule. Everything else in the set has its own next pass already.
+func (c *certWarm) hasNewHost() bool {
+	if !c.isIssuer() {
+		return false
+	}
+	now := c.now()
+	hosts := c.hosts()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, h := range hosts {
+		if c.warmed[h] {
+			continue
+		}
+		if until, ok := c.nextAttempt[h]; ok && now.Before(until) {
+			continue
+		}
+		if _, ok := c.dnsMisses[h]; ok {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// dnsMissed puts host on the DNS-miss schedule, or moves it along: its first
+// miss is kept, and its next check is set by how long it has been missing.
+func (c *certWarm) dnsMissed(host string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m, ok := c.dnsMisses[host]
+	if !ok {
+		m.first = now
+	}
+	m.next = time.Time{}
+	switch missing := now.Sub(m.first); {
+	case missing < warmDNSFastFor:
+		m.next = now.Add(warmDNSRetryFast)
+	case missing < warmDNSSlowFor:
+		m.next = now.Add(warmDNSRetrySlow)
+	}
+	c.dnsMisses[host] = m
+}
+
+// dnsWait is how long until the soonest scheduled DNS re-check, and false
+// when nothing is scheduled.
+func (c *certWarm) dnsWait() (time.Duration, bool) {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var soonest time.Time
+	for _, m := range c.dnsMisses {
+		if !m.next.IsZero() && (soonest.IsZero() || m.next.Before(soonest)) {
+			soonest = m.next
+		}
+	}
+	if soonest.IsZero() {
+		return 0, false
+	}
+	return soonest.Sub(now), true
+}
+
+// probeDNS re-checks the DNS of every pending host whose turn has come, and
+// reports whether any of them now points here, the only case worth a full
+// pass. It reads nothing from the bucket but the edge set, and that only once
+// per reuse window. Every host it checks moves along the schedule whatever
+// the answer, so a host that points but cannot be ordered yet (the order cap)
+// is looked at again on its schedule rather than in a loop.
+func (c *certWarm) probeDNS() bool {
+	if !c.isIssuer() {
+		return false
+	}
+	now := c.now()
+	c.mu.Lock()
+	var due []string
+	for h, m := range c.dnsMisses {
+		if !m.next.IsZero() && !now.Before(m.next) {
+			due = append(due, h)
+		}
+	}
+	c.mu.Unlock()
+	sort.Strings(due)
+	points := false
+	for _, h := range due {
+		if c.pointsHere(h) {
+			points = true
+		}
+		c.dnsMissed(h, now)
+	}
+	return points
+}
+
+// orderBudget is how many new orders the window still allows, after
+// forgetting the stamps that have left it.
+func (c *certWarm) orderBudget(now time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := c.recentOrders[:0]
+	for _, t := range c.recentOrders {
+		if now.Sub(t) < warmCappedDelay {
+			kept = append(kept, t)
+		}
+	}
+	c.recentOrders = kept
+	return warmOrdersPerPass - len(kept)
 }
 
 // pass warms every host in the set once and returns how long to wait.
@@ -166,6 +438,9 @@ func (c *certWarm) pass() time.Duration {
 		return warmInterval
 	}
 	if len(hosts) == 0 {
+		c.mu.Lock()
+		clear(c.dnsMisses)
+		c.mu.Unlock()
 		c.sweep(ctx, time.Now())
 		return warmInterval
 	}
@@ -181,8 +456,9 @@ func (c *certWarm) pass() time.Duration {
 		inSet[h] = true
 	}
 	orders, capped := 0, false
+	budget := c.orderBudget(c.now())
 	for _, h := range hosts {
-		now := time.Now()
+		now := c.now()
 		c.mu.Lock()
 		until, backing := c.nextAttempt[h]
 		seen := c.warmed[h]
@@ -204,13 +480,22 @@ func (c *certWarm) pass() time.Duration {
 		// re-arms the timer that renewal depends on. Gating the re-arm on DNS
 		// would strand exactly the domain whose resolver is briefly sick.
 		if !seen {
-			if orders >= warmOrdersPerPass {
+			if orders >= budget {
 				capped = true
 				continue
 			}
 			if !c.pointsHere(h) {
+				c.dnsMissed(h, now)
 				continue
 			}
+			c.mu.Lock()
+			delete(c.dnsMisses, h)
+			// Stamped now, after the DNS lookup and just before the order,
+			// not with the pass's per-host now: a slow resolver would
+			// otherwise date the order early and let it leave the window
+			// before its time.
+			c.recentOrders = append(c.recentOrders, c.now())
+			c.mu.Unlock()
 			orders++
 		}
 		if err := c.warmOne(h); err != nil {
@@ -235,11 +520,22 @@ func (c *certWarm) pass() time.Duration {
 		}
 	}
 	c.prune(ctx, records, inSet)
+	c.mu.Lock()
+	for h := range c.dnsMisses {
+		if !inSet[h] {
+			delete(c.dnsMisses, h)
+		}
+	}
+	c.mu.Unlock()
 	// Housekeeping last: it is the least urgent thing this pass does, and
 	// running it after the orders means a slow bucket delays litter removal
 	// rather than certificate issuance (certsweep.go).
 	c.sweep(ctx, time.Now())
-	if capped {
+	// Back soon when the window's budget is spent, whether or not this pass
+	// met a host it had to skip: a host attached a moment later must not be
+	// left for the hourly pass because its wake arrived while the budget was
+	// empty.
+	if capped || (orders > 0 && orders >= budget) {
 		return warmCappedDelay
 	}
 	return warmInterval
@@ -417,12 +713,39 @@ func wildcardCoverer(parents func() []string) func(string) bool {
 // domains pass's stand-down: a set we could not read is not evidence about
 // anybody's DNS, and the cost of waiting a pass is one hour of delay against
 // the cost of burning a shared rate limit.
+//
+// The edge set is reused for warmEdgeSetTTL, and an empty read (the
+// fail-closed case above) only for warmEdgeSetEmptyTTL, so a bucket outage
+// costs one read per half minute rather than one per host.
 func dnsGate(resolve func(string) ([]string, error), edgeIPs func() []string) func(string) bool {
-	return func(host string) bool {
-		set := map[string]bool{}
-		for _, ip := range edgeIPs() {
-			set[ip] = true
+	return dnsGateAt(resolve, edgeIPs, time.Now)
+}
+
+func dnsGateAt(resolve func(string) ([]string, error), edgeIPs func() []string, now func() time.Time) func(string) bool {
+	var (
+		mu     sync.Mutex
+		cached map[string]bool
+		readAt time.Time
+	)
+	edgeSet := func() map[string]bool {
+		mu.Lock()
+		defer mu.Unlock()
+		ttl := warmEdgeSetTTL
+		if len(cached) == 0 {
+			ttl = warmEdgeSetEmptyTTL
 		}
+		if cached != nil && now().Sub(readAt) < ttl {
+			return cached
+		}
+		cached = map[string]bool{}
+		for _, ip := range edgeIPs() {
+			cached[ip] = true
+		}
+		readAt = now()
+		return cached
+	}
+	return func(host string) bool {
+		set := edgeSet()
 		if len(set) == 0 {
 			return false
 		}

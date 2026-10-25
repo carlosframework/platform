@@ -231,11 +231,12 @@ type Edge struct {
 	// created under logMu.
 	logMu sync.Mutex
 	logN  map[string]int
-	// reloadHook, when set (OnReload), runs after every successful route
-	// swap — the wildcard manager recomputes its parent set from it. Atomic
+	// reloadHooks (OnReload) run after every successful route swap: the
+	// wildcard manager recomputes its parent set from them and the cert warm
+	// looks for new hosts (#386). Copy-on-write behind an atomic pointer
 	// because registration happens in RunWithActivator after Watch may
 	// already be reloading.
-	reloadHook atomic.Pointer[func()]
+	reloadHooks atomic.Pointer[[]func()]
 	// probers owns the health-probe goroutines for multi-upstream addr routes
 	// (prober.go) and the live set multiProxy picks from. Created in New,
 	// BEFORE the startup Reload — Reload calls Sync on it unconditionally and
@@ -1041,16 +1042,36 @@ func (e *Edge) Reload() error {
 	if e.act != nil {
 		e.act.RetireExcept(managed)
 	}
-	if fn := e.reloadHook.Load(); fn != nil {
-		(*fn)()
-	}
+	e.runReloadHooks()
 	return nil
 }
 
 // OnReload registers fn to run after every successful Reload — after the new
 // route set is swapped in, so fn sees the post-reload table via current().
+// Additive: every registered hook runs, in registration order. It was a
+// single slot until the cert warm needed it beside the wildcard manager
+// (#386), and a second registration silently dropping the first is exactly
+// the failure that would leave one of them deaf.
 func (e *Edge) OnReload(fn func()) {
-	e.reloadHook.Store(&fn)
+	for {
+		old := e.reloadHooks.Load()
+		var next []func()
+		if old != nil {
+			next = append(next, (*old)...)
+		}
+		next = append(next, fn)
+		if e.reloadHooks.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
+func (e *Edge) runReloadHooks() {
+	if hooks := e.reloadHooks.Load(); hooks != nil {
+		for _, fn := range *hooks {
+			fn()
+		}
+	}
 }
 
 // logThrottled logs msg the first time key occurs and every 300th time after
@@ -3495,6 +3516,12 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			e.issuerGate,
 			store,
 		)
+		// Woken when its set may have grown (#386), so a custom domain is
+		// ordered seconds after it reaches this box rather than at the next
+		// hourly pass: a local route reload, or a change in the names other
+		// boxes home. A wake with nothing new in the set is dropped.
+		e.OnReload(warm.nudge)
+		e.homes.Load().setServedWake(warm.nudge)
 		go warm.run()
 		log.Printf("edge: cert warm on (%s pass) — custom domains are ordered and renewed proactively, not on first handshake", warmInterval)
 	}

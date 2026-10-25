@@ -251,6 +251,12 @@ type homeMap struct {
 	snap *homeSnapshot
 	// hostsWake fires after a Refresh that changed the NAME set (setHostsWake).
 	hostsWake func()
+	// servedWake fires after a Refresh that changed the ServedHosts set
+	// (setServedWake): the cert warm's cue that a custom domain was attached
+	// on another box (#386). Separate from hostsWake because their filters
+	// are opposites: hostsWake ignores exactly the unclassed rows a custom
+	// domain arrives as.
+	servedWake func()
 	// partialPolls counts polls that could not read (or parse) every object,
 	// for the first-and-every-tenth log cadence.
 	partialPolls int
@@ -493,6 +499,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	m.mu.Lock()
 	m.snap = snap
 	wake := m.hostsWake
+	served := m.servedWake
 	m.mu.Unlock()
 	// A partial read reflects no generation: the file it could not read or
 	// parse is retried on the next poll, as it always was.
@@ -506,7 +513,37 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// that.
 		go wake()
 	}
+	if served != nil && !sameServedSet(prev.hosts, snap.hosts) {
+		go served()
+	}
 	return nil
+}
+
+// sameServedSet reports whether two folds serve the same exact names, by
+// ServedHosts' filter. Addresses and owners moving change nothing here: the
+// warm's question is only which names exist.
+func sameServedSet(a, b map[string]homeEntry) bool {
+	n := 0
+	for h, e := range a {
+		if !servedInput(h, e) {
+			continue
+		}
+		n++
+		if eb, ok := b[h]; !ok || !servedInput(h, eb) {
+			return false
+		}
+	}
+	for h, e := range b {
+		if servedInput(h, e) {
+			n--
+		}
+	}
+	return n == 0
+}
+
+// servedInput is ServedHosts' filter: a dialable, exact name.
+func servedInput(host string, e homeEntry) bool {
+	return e.dial && !strings.HasPrefix(host, "*.")
 }
 
 // samePlatformSet reports whether two folds name the same PLATFORM hosts —
@@ -626,7 +663,7 @@ func (m *homeMap) ServedHosts() []string {
 	snap := m.snapshot()
 	out := make([]string, 0, len(snap.hosts))
 	for h, e := range snap.hosts {
-		if !e.dial || strings.HasPrefix(h, "*.") {
+		if !servedInput(h, e) {
 			continue
 		}
 		out = append(out, h)
@@ -644,6 +681,17 @@ func (m *homeMap) setHostsWake(fn func()) {
 	}
 	m.mu.Lock()
 	m.hostsWake = fn
+	m.mu.Unlock()
+}
+
+// setServedWake installs the callback a changed ServedHosts set fires
+// (Refresh), on the same terms as setHostsWake.
+func (m *homeMap) setServedWake(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.servedWake = fn
 	m.mu.Unlock()
 }
 
