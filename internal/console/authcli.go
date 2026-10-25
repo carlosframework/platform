@@ -711,6 +711,15 @@ func (s *Server) registerCLIRoutes() {
 	// it shows the app's own records and what their homes published.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/assets/purge", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIAssetsPurge)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/assets", svcrole.Allow(svcrole.Publish, svcrole.Deploy, svcrole.Instance, svcrole.Operate), s.handleAPIAssetsStatus)
+	// The deploy watch's gate pass (discussion #164). Instance, because an
+	// Instance credential can already clear the gate through the PATCH
+	// above, so a pass gives it nothing new. Deploy, because CI runs
+	// `carlos deploy` with it, but per host: the handler refuses a host on a
+	// channel the credential could not promote to. Publish is deliberately
+	// NOT here: a Publish credential cannot always change what a host serves
+	// (a passkey or approval rung turns its promote into a proposal), and it
+	// cannot list instances, so `carlos deploy` never reaches this with one.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass", svcrole.Allow(svcrole.Instance, svcrole.Deploy), s.handleAPIInstanceGatePass)
 	// The residence-move doors (issue #331): requested by the tenant's
 	// ROUTER with the app-held instance token (titogo's residence design —
 	// never by an instance about itself... which the role system cannot yet

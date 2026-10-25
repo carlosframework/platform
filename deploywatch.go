@@ -269,6 +269,10 @@ type rolloutWatch struct {
 	check             func(t watchTarget, n int64) (bool, string)
 	onURL             func()
 	diag              *watchDiagnostics
+	// prep readies a target for the plain URL watch the rollout watch falls
+	// back to (it carries the gate pass, #164); nil leaves targets as they
+	// are. check does its own preparing.
+	prep func(t watchTarget) watchTarget
 }
 
 func (rw rolloutWatch) run(targets []watchTarget) error {
@@ -299,6 +303,13 @@ func (rw rolloutWatch) run(targets []watchTarget) error {
 	if err != nil || legacyOnly(l, targets) {
 		if rw.onURL != nil {
 			rw.onURL()
+		}
+		if rw.prep != nil {
+			prepped := make([]watchTarget, len(targets))
+			for i, t := range targets {
+				prepped[i] = rw.prep(t)
+			}
+			targets = prepped
 		}
 		return watchVersion(rw.w, targets, rw.ver, time.Until(deadline), rw.interval, rw.diag)
 	}
@@ -679,18 +690,25 @@ func (rw rolloutWatch) timedOut(hosts []*watchedHost, boxes map[string][]*watche
 
 // watchDeployed is the watch for an instance (non-static) deploy of ver onto
 // channel.
-func watchDeployed(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel string, hosts []string, probe string, timeout time.Duration) error {
+func watchDeployed(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel string, hosts []string, gated map[string]bool, probe string, timeout time.Duration) error {
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {
 		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe})
 	}
-	return newDeployWatch(ctx, sess, acct, app, ver, channel, probe, timeout).run(targets)
+	return newDeployWatch(ctx, sess, acct, app, ver, channel, probe, timeout, gated).run(targets)
 }
 
 // newDeployWatch is watchDeployed's watch, built apart so a test can read
 // its cadence without a console.
-func newDeployWatch(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel, probe string, timeout time.Duration) rolloutWatch {
+func newDeployWatch(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel, probe string, timeout time.Duration, gated map[string]bool) rolloutWatch {
 	client := &http.Client{Timeout: 10 * time.Second}
+	passes := newGatePasses(gated, func(host string) (string, error) {
+		// Bounded below the console client's own timeout, so a hung console
+		// costs a poll round seconds rather than the watch its deadline.
+		fctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		return sess.instanceGatePass(fctx, acct, app, host)
+	})
 	return rolloutWatch{
 		w: stdout, app: app, ver: ver, channel: channel, timeout: timeout,
 		interval: deployWatchPollEvery, listEvery: deployWatchListEvery,
@@ -699,10 +717,96 @@ func newDeployWatch(ctx context.Context, sess *apiSession, acct apiAcct, app, ve
 			defer cancel()
 			return sess.watchInstanceList(lctx, acct, app)
 		},
-		check: func(t watchTarget, n int64) (bool, string) { return checkTarget(client, t, ver, n) },
+		check: func(t watchTarget, n int64) (bool, string) { return checkTarget(client, passes.apply(t), ver, n) },
+		prep:  passes.apply,
 		onURL: func() { printWatchNote(probe, false, app) },
 		diag:  deployDiagnostics(ctx, sess, acct, app),
 	}
+}
+
+// gatePasses fetches the gate pass for a gated host the first time the
+// rollout watch polls it over HTTP (discussion #164). Lazily, unlike the
+// static watch's passGatedTargets, because here most hosts are followed
+// through their box's report and never requested at all, and a pass nobody
+// uses is still an audit row and a credential in flight. Safe for the
+// watch's concurrent polls.
+//
+// A refusal and a cleared gate are final for the watch. A pass is kept for
+// gatePassReuse, a minute short of the console's 15-minute lifetime, then
+// fetched afresh, so a long --timeout never polls with an expired one. Any
+// other failure is asked again, but no more often than gatePassRetry, so a
+// console that is shedding load is not polled at the watch's own cadence.
+// Each host has its own lock, so one host's slow fetch never holds up
+// another's.
+type gatePasses struct {
+	gated map[string]bool
+	fetch func(host string) (string, error)
+	now   func() time.Time
+	mu    sync.Mutex
+	hosts map[string]*gatePassHost
+}
+
+type gatePassHost struct {
+	mu   sync.Mutex
+	seen bool
+	st   gatePassState
+}
+
+type gatePassState struct {
+	cookie, err string
+	open, final bool
+	tried       time.Time
+}
+
+const (
+	gatePassRetry = 15 * time.Second
+	gatePassReuse = 14 * time.Minute
+)
+
+func newGatePasses(gated map[string]bool, fetch func(host string) (string, error)) *gatePasses {
+	return &gatePasses{gated: gated, fetch: fetch, now: time.Now, hosts: map[string]*gatePassHost{}}
+}
+
+// apply returns t carrying the host's pass, or the reason it has none.
+func (g *gatePasses) apply(t watchTarget) watchTarget {
+	if !g.gated[t.Host] {
+		return t
+	}
+	g.mu.Lock()
+	h := g.hosts[t.Host]
+	if h == nil {
+		h = &gatePassHost{}
+		g.hosts[t.Host] = h
+	}
+	g.mu.Unlock()
+
+	h.mu.Lock()
+	st := h.st
+	stale := !h.seen ||
+		(!st.final && g.now().Sub(st.tried) >= gatePassRetry) ||
+		(st.cookie != "" && g.now().Sub(st.tried) >= gatePassReuse)
+	if stale {
+		cookie, err := g.fetch(t.Host)
+		var refused *gatePassRefused
+		st = gatePassState{tried: g.now(), final: true}
+		switch {
+		case err == nil:
+			st.cookie = cookie
+		case errors.Is(err, errGateOpen):
+			st.open = true
+		case errors.As(err, &refused):
+			st.err = err.Error()
+		default:
+			st.err, st.final = err.Error(), false
+		}
+		h.st, h.seen = st, true
+	}
+	h.mu.Unlock()
+	if st.open {
+		return t
+	}
+	t.Gated, t.Cookie, t.PassErr = true, st.cookie, st.err
+	return t
 }
 
 // deployDiagnostics is the timeout report's help, moved out of runDeploy

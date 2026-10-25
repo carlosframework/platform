@@ -649,11 +649,17 @@ func runCanaryDeploy(args []string) {
 	}
 	fmt.Fprintf(stdout, "%s %s to %s\n", pal.ok("promoted"), *ver, channel)
 
-	targets := []watchTarget{{Host: host, Origin: watchOrigin(host)}}
-	if err = watchVersion(stdout, targets, *ver, *timeout, canaryWatchEvery, nil); err != nil {
-		log.Fatalf("canary: %v", err)
+	targets := passGatedTargets(stdout, []watchTarget{{Host: host, Origin: watchOrigin(host)}}, gatedHosts(recs), *ver, channel,
+		func(h string) (string, error) { return sess.instanceGatePass(ctx, acct, app2, h) })
+	// Empty only when the host is gated and the console gave no pass, which
+	// passGatedTargets has already said. "canary live at" would be a claim
+	// nothing checked.
+	if len(targets) > 0 {
+		if err = watchVersion(stdout, targets, *ver, *timeout, canaryWatchEvery, nil); err != nil {
+			log.Fatalf("canary: %v", err)
+		}
+		fmt.Fprintf(stdout, "\n%s https://%s\n", pal.ok("canary live at"), host)
 	}
-	fmt.Fprintf(stdout, "\n%s https://%s\n", pal.ok("canary live at"), host)
 	mutedf(stdout, "promote it onward when you're happy — it costs no rung: carlos promote --app %s %s <channel>\n", app2, *ver)
 }
 

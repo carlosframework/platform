@@ -563,6 +563,14 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // records, split off 2026-09-24. Before the split an instance credential
 // read these very rows through GET .../errors, so granting it here widens
 // nothing — refusing it would be the change.
+//
+// POST .../instances/{host}/gate-pass stands on the same footing
+// (discussion #164). It
+// did not exist before service principals, so listing it in `want` would
+// make the legacy map lie. The instance role reaches it DELIBERATELY: the
+// pass is fifteen minutes' read past one host's password gate, and an
+// instance credential can already clear that gate outright through the
+// PATCH door pinned in `want`. TestAPIInstanceGatePassRoles pins who gets in.
 var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps":                                      true,
 	"GET /api/cli/apps/{account}/{app}/errors":               true,
@@ -581,6 +589,8 @@ var exemptFromLegacyPin = map[string]bool{
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":     true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": true,
 	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/move":   true,
+	// The gate pass, on the footing set out above the map.
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass": true,
 	// The rate-limit read (#358) stands on the instance GET's footing: the
 	// record it reads is one the instance role already reads and PATCHes,
 	// and the counts are that host's own refusals. It did not exist before

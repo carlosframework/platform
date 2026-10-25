@@ -3749,6 +3749,52 @@ func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app, match, he
 	return res.Instances, res.Truncated, res.Total, nil
 }
 
+// errGateOpen is instanceGatePass's answer for a host with no gate left on it.
+var errGateOpen = errors.New("no password gate is set on this host")
+
+// gatePassRefused is instanceGatePass's answer when the console will not
+// issue a pass at all, as distinct from failing to.
+type gatePassRefused struct{ err error }
+
+func (e *gatePassRefused) Error() string { return e.err.Error() }
+func (e *gatePassRefused) Unwrap() error { return e.err }
+
+// instanceGatePass asks the console for a short-lived gate cookie for one
+// gated host (handleAPIInstanceGatePass), so the deploy watch can read the
+// version through the password page instead of timing out on it
+// (discussion #164). The answer is the whole Cookie header value,
+// name=value, ready to send.
+//
+// Two answers are typed, because the watch treats them differently from a
+// failure: a 409 is errGateOpen (the gate was cleared after the deploy
+// listed its hosts, so the host needs no pass), and a 404 or 403 is a
+// *gatePassRefused (a console that predates the door, or a credential it
+// will not give one to). Anything else, a 429 or a 502 or a network error,
+// is returned as it came.
+func (s *apiSession) instanceGatePass(ctx context.Context, a apiAcct, app, host string) (string, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)+"/gate-pass"), struct{}{})
+	if err != nil {
+		return "", err
+	}
+	switch status {
+	case http.StatusOK:
+	case http.StatusConflict:
+		return "", errGateOpen
+	case http.StatusNotFound, http.StatusForbidden:
+		return "", &gatePassRefused{apiErrorFromBody(status, body)}
+	default:
+		return "", apiErrorFromBody(status, body)
+	}
+	var pass struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(body, &pass); err != nil || pass.Name == "" || pass.Value == "" {
+		return "", fmt.Errorf("gate pass: unreadable response")
+	}
+	return (&http.Cookie{Name: pass.Name, Value: pass.Value}).String(), nil
+}
+
 // apiRouteRow is one row of the console's routes answer
 // (internal/console/apiroutes.go). Every field is additive on the wire: a
 // console that predates one sends nothing and it decodes as the zero

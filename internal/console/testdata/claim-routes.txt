@@ -64,6 +64,7 @@ route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline
 route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}
+route GET /api/cli/apps/{account}/{app}/instances/{host}/updates
 route GET /api/cli/apps/{account}/{app}/ledgers
 route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head
 route GET /api/cli/apps/{account}/{app}/logs
@@ -190,11 +191,10 @@ route POST /api/cli/apps/{account}/{app}/features
 route POST /api/cli/apps/{account}/{app}/instance-token
 route POST /api/cli/apps/{account}/{app}/instances
 route POST /api/cli/apps/{account}/{app}/instances/{host}/channel
+route POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/stopped
-route GET /api/cli/apps/{account}/{app}/instances/{host}/updates
-route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline
@@ -284,6 +284,7 @@ route PUT /api/cli/apps/{account}/{app}/domains/{host}/paths
 route PUT /api/cli/apps/{account}/{app}/email/events/push
 route PUT /api/cli/apps/{account}/{app}/instances-manifest
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/import
+route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route PUT /api/cli/apps/{account}/{app}/pipeline
 route PUT /api/cli/apps/{account}/{app}/sidecars-manifest
 route PUT /api/cli/apps/{account}/{app}/swap

@@ -554,7 +554,7 @@ func TestWatchRolloutListsOnItsOwnCadence(t *testing.T) {
 }
 
 func TestDeployWatchCadence(t *testing.T) {
-	rw := newDeployWatch(nil, nil, apiAcct{Seg: "acme"}, "shop", B, "edge", "", time.Minute)
+	rw := newDeployWatch(nil, nil, apiAcct{Seg: "acme"}, "shop", B, "edge", "", time.Minute, nil)
 	if rw.listEvery != 5*time.Second || rw.interval != 2*time.Second {
 		t.Fatalf("list every %s, poll every %s: want 5s and 2s", rw.listEvery, rw.interval)
 	}
@@ -859,7 +859,7 @@ func TestDeployWatchReadsTheConsolesList(t *testing.T) {
 		}))
 		origin, hits := hitServer(t)
 		sess := &apiSession{c: newConsoleClient(console.URL, "tok"), console: console.URL}
-		rw := newDeployWatch(context.Background(), sess, apiAcct{Seg: "acme"}, "shop", B, "edge", "", 300*time.Millisecond)
+		rw := newDeployWatch(context.Background(), sess, apiAcct{Seg: "acme"}, "shop", B, "edge", "", 300*time.Millisecond, nil)
 		rw.w, rw.onURL, rw.diag = io.Discard, nil, nil
 		start := time.Now()
 		err := rw.run([]watchTarget{{Host: "x.test", Origin: origin}})

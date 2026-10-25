@@ -30,6 +30,9 @@ var deployDoors = []string{
 	// and read where the purge has reached.
 	"POST /api/cli/apps/{account}/{app}/assets/purge",
 	"GET /api/cli/apps/{account}/{app}/assets",
+	// #164: carlos deploy's watch through a password gate, refused per host
+	// outside the credential's rungs (TestAPIInstanceGatePassDeployScope).
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass",
 }
 
 func TestDeployReachesExactlyItsDoors(t *testing.T) {

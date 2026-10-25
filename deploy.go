@@ -520,6 +520,8 @@ func runDeploy(args []string) {
 		for _, h := range hosts {
 			targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe})
 		}
+		targets = passGatedTargets(stdout, targets, gatedHosts(recs), *ver, channel,
+			func(host string) (string, error) { return sess.instanceGatePass(ctx, acct, *app, host) })
 		if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, deployDiagnostics(ctx, sess, acct, *app)); err != nil {
 			if *hostFlag != "" && isConnectionClassFailure(err) {
 				failDeployDNSGuidance(ctx, sess, acct, *app, *hostFlag)
@@ -530,7 +532,7 @@ func runDeploy(args []string) {
 	}
 	// An instance deploy follows each box's rollout of the build (spec §9.1,
 	// deploywatch.go), and is today's URL watch when no box reports one.
-	if err := watchDeployed(ctx, sess, acct, *app, *ver, channel, hosts, probe, *timeout); err != nil {
+	if err := watchDeployed(ctx, sess, acct, *app, *ver, channel, hosts, gatedHosts(recs), probe, *timeout); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
 }
@@ -1509,9 +1511,75 @@ func filterChannelHosts(recs []apiInstanceRecord, channel, hostFlag string) ([]s
 // criterion at all: it goes green while the old binary is still serving. A
 // probe path is answered by the app's OWN process, so its body is the only
 // honest answer to "which build is running here".
+//
+// Cookie is a gate pass (name=value) for a host behind a password gate, sent
+// on every poll so the edge lets the watch through to the version it is
+// looking for; Gated says the host was gated when the deploy looked, so a
+// 401 from it can be named for what it is. PassErr is why a gated host has
+// no pass, when the console would not or could not give one. All three are
+// empty for an open host.
 type watchTarget struct {
 	Host, Origin string
 	Probe        string
+	Cookie       string
+	Gated        bool
+	PassErr      string
+}
+
+// gatedHosts is the set of instance hosts the console says carry a password
+// gate. A console that predates gates says nothing (Gated nil), which reads
+// as open here: such a console has no way to have set one.
+func gatedHosts(recs []apiInstanceRecord) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range recs {
+		if r.Gated != nil && *r.Gated {
+			out[r.Host] = true
+		}
+	}
+	return out
+}
+
+// passGatedTargets fetches a gate pass for each target behind a password
+// gate (discussion #164). Without one, the gate answers every poll with its
+// login page, and the watch used to time out on a deploy that had landed and
+// blame a wake or a route for it.
+//
+// What happens without a pass depends on why. A console that REFUSES one
+// (a *gatePassRefused: too old for the door, or a credential it will not
+// serve) drops the host from the watch with a line saying so: the ship and
+// the promote have landed, and nothing from outside the gate can say more.
+// A host whose gate has since been cleared (errGateOpen) is watched like any
+// open host. Any other failure, a busy or unreachable console, keeps the
+// host in the watch without a pass, so the deploy fails on the gate's 401
+// rather than going green on a check it never made.
+func passGatedTargets(w io.Writer, targets []watchTarget, gated map[string]bool, ver, channel string, pass func(host string) (string, error)) []watchTarget {
+	out := make([]watchTarget, 0, len(targets))
+	for _, t := range targets {
+		if !gated[t.Host] {
+			out = append(out, t)
+			continue
+		}
+		cookie, err := pass(t.Host)
+		var refused *gatePassRefused
+		switch {
+		case errors.Is(err, errGateOpen):
+			out = append(out, t)
+			continue
+		case errors.As(err, &refused):
+			mutedf(w, "%s has a password gate and the console could not give the watch a pass: %v\n  %s is on %s. its version can't be checked from outside, so this host is not watched\n",
+				t.Host, err, ver, channel)
+			continue
+		case err != nil:
+			mutedf(w, "%s has a password gate and the console could not give the watch a pass: %v\n  watching it anyway. the gate will answer until the pass comes through, so this is likely to time out\n",
+				t.Host, err)
+			out = append(out, t)
+			continue
+		}
+		mutedf(w, "%s has a password gate. the watch checks the version with a 15-minute pass from the console\n", t.Host)
+		t.Cookie, t.Gated = cookie, true
+		out = append(out, t)
+	}
+	return out
 }
 
 // watchOrigin maps an instance host to the origin the watch dials. In
@@ -1647,9 +1715,32 @@ func checkTarget(client *http.Client, t watchTarget, ver string, n int64) (live 
 		path = t.Probe
 	}
 	url := fmt.Sprintf("%s%s?carlos-deploy-probe=%d", t.Origin, path, n)
-	resp, err := client.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return false, "unreachable: " + err.Error()
+	}
+	if t.Cookie != "" {
+		req.Header.Set("Cookie", t.Cookie)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, "unreachable: " + err.Error()
+	}
+	// A 401 with no version header is the password gate's login page, on
+	// either leg: the edge stamps X-Carlos-Version before it proxies, so an
+	// app's own 401 carries the header, and only a response the edge wrote
+	// itself, ahead of the app, lacks it.
+	if resp.StatusCode == http.StatusUnauthorized && resp.Header.Get("X-Carlos-Version") == "" {
+		io.CopyN(io.Discard, resp.Body, 4096)
+		resp.Body.Close()
+		switch {
+		case t.Cookie != "":
+			return false, "the password gate refused the watch's pass (HTTP 401). the password may have changed during the deploy, or the pass expired"
+		case t.PassErr != "":
+			return false, "a password gate is set on this host and the console could not give the watch a pass: " + t.PassErr
+		default:
+			return false, "HTTP 401 with no version header. a password gate may be set on this host. run `carlos gate list` to check"
+		}
 	}
 	if t.Probe != "" {
 		// The app's own process answers here, so the body IS the

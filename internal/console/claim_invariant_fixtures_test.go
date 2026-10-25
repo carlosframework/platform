@@ -960,6 +960,29 @@ var claimFixtures = map[string]claimFixture{
 		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/assets/purge", `{}`),
 	}},
 
+	// The deploy watch's gate pass (#164): mints a cookie and writes nothing
+	// to the store, but audits every pass as an activity row of the app, an
+	// app-scoped SQL write that needs admission like the db download's.
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.instanceWorld(t)
+			cx.instance(t, `{"host":"gp.go.tito.io","region":"ie"}`)
+			cx.mustAPI(t, http.MethodPatch, "/api/cli/apps/bab/titogo/instances/gp.go.tito.io", `{"gate":"correct horse"}`, http.StatusOK)
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/gp.go.tito.io/gate-pass", `{}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			n := cx.sqlCount(t, `SELECT COUNT(*) FROM audit WHERE action = ? AND app = ?`, "gate-pass", "titogo")
+			switch {
+			case open && n == 0:
+				return "the pass wrote no gate-pass activity row: the handler never reached its audit"
+			case !open && n != 0:
+				return "a gate-pass activity row was written while the app was closed under a foreign exclusive operation"
+			}
+			return ""
+		},
+	}},
+
 	// ---- POST: browser, account level ----
 	"route POST /a/{sqid}/analytics/setting": claimNonApp("the account-level analytics default (telemetry account record); each app's own setting is its own door"),
 	"route POST /a/{sqid}/apps/new": {door: &claimDoor{

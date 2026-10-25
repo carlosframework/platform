@@ -281,6 +281,8 @@ binary, and it says so while it waits. Set one with
 [carlos apps build-probe](/docs/cli#carlos-apps); it is a single command per
 app.
 
+A host behind a password gate ([carlos gate](/docs/cli#carlos-gate)) is watched like any other. Deploy asks the console for a pass that lasts 15 minutes and checks the version through the gate with it. The console only hands one to someone who could already remove the gate, or to a deploy credential for a host on a channel it can deploy its own build to. Each one is recorded in the app's activity log. If the console refuses a pass for a static site, the host is left unchecked and the deploy still succeeds. Otherwise a deploy without a pass keeps waiting and will likely time out.
+
 ```sh
 carlos deploy --app hello ./hello
 ```
