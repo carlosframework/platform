@@ -5,9 +5,16 @@ package host
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -68,4 +75,100 @@ func lifecycleArmGuard(t *testing.T, store release.Store, key ed25519.PrivateKey
 	if os.SameFile(guard, current) {
 		t.Fatal("guard must be an independent copy")
 	}
+}
+
+// activationS3Fixture serves s as a minimal S3 endpoint for the real
+// carlos binary. Moved here from the deleted activation root-runner test.
+func activationS3Fixture(t *testing.T, s release.Store) string {
+	t.Helper()
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		fail := func(code int, name string) {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(code)
+			fmt.Fprintf(w, "<Error><Code>%s</Code></Error>", name)
+		}
+		switch r.Method {
+		case "GET", "HEAD":
+			if key == "" {
+				prefix := r.URL.Query().Get("prefix")
+				keys, e := s.List(r.Context(), prefix)
+				if e != nil {
+					fail(500, "InternalError")
+					return
+				}
+				type item struct{ Key string }
+				type common struct{ Prefix string }
+				result := struct {
+					XMLName        xml.Name `xml:"ListBucketResult"`
+					IsTruncated    bool
+					Contents       []item
+					CommonPrefixes []common
+				}{}
+				seen := map[string]bool{}
+				for _, k := range keys {
+					if delim := r.URL.Query().Get("delimiter"); delim != "" {
+						rest := strings.TrimPrefix(k, prefix)
+						if at := strings.Index(rest, delim); at >= 0 {
+							p := prefix + rest[:at+len(delim)]
+							if !seen[p] {
+								result.CommonPrefixes = append(result.CommonPrefixes, common{p})
+								seen[p] = true
+							}
+							continue
+						}
+					}
+					result.Contents = append(result.Contents, item{k})
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				xml.NewEncoder(w).Encode(result)
+				return
+			}
+			raw, tag, e := s.Get(r.Context(), key)
+			if e != nil {
+				fail(404, "NoSuchKey")
+				return
+			}
+			w.Header().Set("ETag", `"`+tag+`"`)
+			w.Header().Set("Content-Length", fmt.Sprint(len(raw)))
+			if r.Method == "GET" {
+				w.Write(raw)
+			}
+		case "PUT":
+			raw, e := io.ReadAll(r.Body)
+			if e != nil {
+				fail(400, "IncompleteBody")
+				return
+			}
+			_, old, e := s.Get(r.Context(), key)
+			if e != nil && !errors.Is(e, os.ErrNotExist) {
+				fail(500, "InternalError")
+				return
+			}
+			before := strings.Trim(r.Header.Get("If-Match"), `"`)
+			if r.Header.Get("If-None-Match") == "*" && old != "" || before != "" && before != old {
+				fail(412, "PreconditionFailed")
+				return
+			}
+			tag, e := s.Put(r.Context(), key, raw, old)
+			if e != nil {
+				fail(412, "PreconditionFailed")
+				return
+			}
+			w.Header().Set("ETag", `"`+tag+`"`)
+		case "DELETE":
+			if e := s.Delete(r.Context(), key); e != nil && !errors.Is(e, os.ErrNotExist) {
+				fail(500, "InternalError")
+				return
+			}
+			w.WriteHeader(204)
+		default:
+			fail(400, "InvalidRequest")
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
 }

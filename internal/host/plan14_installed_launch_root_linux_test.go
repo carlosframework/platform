@@ -120,22 +120,6 @@ func TestPlan14ConsoleLibraryRootRunner(t *testing.T) {
 	plan14InstalledClaimLaunch(t, "console:materialized:tcp")
 }
 
-var plan14ConsoleExecutable, plan14WoodstarExecutable []byte
-
-func TestPlan14RealConsoleRootRunnerPayload(t *testing.T) {
-	if len(plan14ConsoleExecutable) == 0 {
-		t.Fatal("build the real executable with scripts/plan14-console-root-runner.sh")
-	}
-	plan14InstalledClaimLaunch(t, "binary:console:materialized:tcp")
-}
-
-func TestPlan14RealWoodstarRootRunnerPayload(t *testing.T) {
-	if len(plan14WoodstarExecutable) == 0 {
-		t.Fatal("set PLAN14_WOODSTAR_SOURCE when running scripts/plan14-console-root-runner.sh")
-	}
-	plan14InstalledClaimLaunch(t, "woodstar:materialized:tcp")
-}
-
 func TestPlan14NamedStartupDefersReplacementRootRunner(t *testing.T) {
 	for _, mode := range []string{"tcp", "socket-program", "backing-program"} {
 		t.Run(mode, func(t *testing.T) { plan14InstalledClaimLaunch(t, "defer:migrated:materialized:"+mode) })
@@ -151,12 +135,8 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 	if verifiedOrdinary {
 		boundUnit = ""
 	}
-	woodstar := strings.HasPrefix(boundUnit, "woodstar:")
-	boundUnit = strings.TrimPrefix(boundUnit, "woodstar:")
 	deferReplacement := strings.HasPrefix(boundUnit, "defer:")
 	boundUnit = strings.TrimPrefix(boundUnit, "defer:")
-	consoleBinary := strings.HasPrefix(boundUnit, "binary:")
-	boundUnit = strings.TrimPrefix(boundUnit, "binary:")
 	realConsole := strings.HasPrefix(boundUnit, "console:")
 	boundUnit = strings.TrimPrefix(boundUnit, "console:")
 	isolation := strings.HasPrefix(boundUnit, "isolation:")
@@ -239,23 +219,8 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 	var checkService func(*http.Client)
 	if realConsole {
 		program, checkService = plan14ConsoleProgram(t, host, endpoint)
-		if consoleBinary {
-			if len(plan14ConsoleExecutable) == 0 {
-				t.Fatal("real console executable missing")
-			}
-			program = plan14ConsoleBinaryProgram(t, program)
-		}
-	}
-	if woodstar {
-		if len(plan14WoodstarExecutable) == 0 {
-			t.Fatal("real Woodstar executable missing")
-		}
-		program, checkService = plan14WoodstarProgram(t, host, endpoint)
 	}
 	healthURL := "http://tenant/"
-	if woodstar {
-		healthURL += "healthz"
-	}
 	programRaw, _ := json.Marshal(program)
 	programSum := sha256.Sum256(programRaw)
 	if boundUnit == "backing" {
@@ -606,12 +571,6 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 		t.Fatal(err)
 	}
 	runnerBody := body
-	if consoleBinary {
-		body = plan14ConsoleExecutable
-	}
-	if woodstar {
-		body = plan14WoodstarExecutable
-	}
 	for _, v := range []string{"v1", "v3"} {
 		if err := release.StageArtifact("/opt/carlos", rec.Account, v, rec.App, body); err != nil {
 			t.Fatal(err)
@@ -743,7 +702,7 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 	if checkService != nil {
 		checkService(client)
 	}
-	if isolation || realConsole || woodstar {
+	if isolation || realConsole {
 		if tcpMode {
 			siblingTransport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(provision.InstanceRunDir("sibling.example"), "app.sock"))
@@ -760,7 +719,7 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 			}
 		}
 		for _, name := range func() []string {
-			if realConsole || woodstar {
+			if realConsole {
 				return nil
 			}
 			return []string{"console", "sibling"}
@@ -831,12 +790,6 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 		t.Fatal(records, err)
 	}
 	v1 := records[0]
-	if consoleBinary || woodstar {
-		running, err := os.ReadFile(fmt.Sprintf("/proc/%d/exe", v1.Process.TenantPID))
-		if err != nil || sha256.Sum256(running) != sha256.Sum256(body) {
-			t.Fatal("running service is not the built executable", err)
-		}
-	}
 	if v1.Process.PID != response.Grant.PID || v1.Process.Containment != 1 || v1.Process.TenantPID == 0 {
 		t.Fatal("missing production process evidence", v1)
 	}

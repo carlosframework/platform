@@ -70,12 +70,12 @@ func TestStep8CensusChangesReachOnlyClaimMode(t *testing.T) {
 		"prepareRootFloorDirs":          {"migrateRootClaimAuthority"},
 		"prepareRootFloorDirsOwned":     {"prepareRootFloorDirs"},
 		"repairRootFloorDir":            {"prepareRootFloorDirsOwned"},
-		"walkNoFollowDir":               {"consoleDir", "repairRootFloorDir"},
+		"walkNoFollowDir":               {"repairRootFloorDir"},
 		"claimBoxDataCensus":            {"claimDataCensus"},
 		"claimDataCensus":               {"claimGlobalSharedPaths"},
 		"claimGlobalSharedPaths":        {"OpenProductionClaimAssembly", "claimMigrationSharedPaths", "recoverRootInventoryStartup"},
 		"migrateRootClaimAuthority":     {"migrateClaimJournalsWith"},
-		"prepareRootRetryUnitDirectory": {"installActivationControl", "readClaimUnitSettings"},
+		"prepareRootRetryUnitDirectory": {"readClaimUnitSettings"},
 		"collector.routes":              {"migrateRootClaimAuthority"},
 	}
 	for name, w := range want {
@@ -233,9 +233,10 @@ func checkRosterBindingCallers(t *testing.T) {
 	}
 }
 
-// Ruling 6 for backfill-done (claim trial Option B): the new signer phase is
-// reached only through carlos system claims run on the trusted signer, and
-// its copy of the census's report check is reached only by Done.
+// Ruling 6 for backfill-done (claim trial Option B): the signer phase that
+// reached Done went with carlos system claims (claims cleanup R2), so Done
+// and backfillDone have no caller at all, and the census's report check is
+// still reached only by Done.
 // The whole module's non-test sources are scanned, so a call from a box,
 // console or agent path fails here first. Backfill.Done is matched as a
 // three-argument Done call (ctx, signer, etag): context's Done takes none.
@@ -293,8 +294,8 @@ func checkBackfillDoneCallers(t *testing.T) {
 		}
 	}
 	want := map[string][]string{
-		"Done":               {"internal/claimactivation backfillDone"},
-		"backfillDone":       {"internal/claimactivation Run"},
+		"Done":               nil,
+		"backfillDone":       nil,
 		"verifyCensusReport": {"internal/hostops Done"},
 	}
 	for name, w := range want {

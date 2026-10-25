@@ -1,0 +1,51 @@
+# Census overlay claims-cleanup-r2, written by census-propose (#369). census-ruling-claims-cleanup-r2, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-claims-cleanup-r2.md.
+# 2 body, 0 sites, 4 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+# 41 removed: each unit's declaration, or each envelope's directory, is absent from the scanned tree, so its row goes, a frozen declaration is retired as absent, and an envelope is retired.
+system.go	runSystem	authority	B,C,D,F,G,J4	rev3=census-ruling-self-serve-moves-1;identity=explicit operator CLI uid 0;basis=adds the lifetimes family to the system dispatch (carlos system lifetimes cutover, a console door call as the operator); every existing command branch unchanged;rev3=census-ruling-claims-cleanup-r2;basis=claims cleanup R2: drops the claims case (host.RunSystemClaims, deleted); every other branch unchanged; no read added		a47de59ce41c9b6dbac6a94b52ba08b3e304cf03d4773bfb8a94296a59448587
+system.go	systemVerb	authority	B,C,D,F,G,J4	rev3=census-ruling-self-serve-moves-1;identity=explicit operator CLI uid 0;basis=adds the lifetimes family to the system dispatch (carlos system lifetimes cutover, a console door call as the operator); every existing command branch unchanged;rev3=census-ruling-claims-cleanup-r2;basis=claims cleanup R2: drops "claims" from the verb list, so it now falls to the unknown-verb message; no read added		cc3f962f89b4e026b46f87cb2a985be3187bd25fc3b16aa64cd1fa7815204781
+@remove	internal/claimactivation/artifacts.go	Runner.signPolicy
+@remove	internal/claimactivation/artifacts.go	readConsole
+@remove	internal/claimactivation/backfill.go	backfillReady
+@remove	internal/claimactivation/runner.go	Runner.Run
+@remove	internal/claimactivation/runner.go	checkedStore.Delete
+@remove	internal/claimactivation/runner.go	checkedStore.Get
+@remove	internal/claimactivation/runner.go	checkedStore.Put
+@remove	internal/host/activation_artifacts_linux.go	activationOutput.finish
+@remove	internal/host/activation_artifacts_linux.go	activationOutput.ours
+@remove	internal/host/activation_artifacts_linux.go	consoleCounter.Read
+@remove	internal/host/activation_artifacts_linux.go	consoleDigest
+@remove	internal/host/activation_artifacts_linux.go	consoleDir
+@remove	internal/host/activation_artifacts_linux.go	consoleSlotSHA
+@remove	internal/host/activation_artifacts_linux.go	installProtectedConsole
+@remove	internal/host/activation_artifacts_linux.go	readConsoleSourceFile
+@remove	internal/host/activation_artifacts_linux.go	reserveOutput
+@remove	internal/host/activation_artifacts_linux.go	upgradeProtectedConsole
+@remove	internal/host/activation_artifacts_linux.go	writeConsoleTemp
+@remove	internal/host/activation_command.go	RunSystemClaims
+@remove	internal/host/activation_command_linux.go	runSystemClaims
+@remove	internal/host/activation_command_other.go	runSystemClaims
+@remove	internal/host/activation_console.go	activationConsoleEnvironment
+@remove	internal/host/activation_console_report_linux.go	activationConsolePID
+@remove	internal/host/activation_console_report_linux.go	activationConsoleProcess
+@remove	internal/host/activation_console_report_linux.go	publishActivationConsoleReport
+@remove	internal/host/activation_install.go	activationEnvironment
+@remove	internal/host/activation_install.go	activationUnitSettings
+@remove	internal/host/activation_install_linux.go	activationDir
+@remove	internal/host/activation_install_linux.go	activationLock
+@remove	internal/host/activation_install_linux.go	activationRead
+@remove	internal/host/activation_install_linux.go	activationReadAt
+@remove	internal/host/activation_install_linux.go	installActivationConsole
+@remove	internal/host/activation_install_linux.go	installActivationControl
+@remove	internal/host/activation_install_linux.go	installActivationEvidenceKey
+@remove	internal/host/activation_install_linux.go	installActivationFenceCredentials
+@remove	internal/hostfence/activation_credentials.go	ValidateActivationCredentials
+@remove	internal/sim/hostlife/mutate.sh	external
+@removed	internal/sim/hostlife/mutate.sh	external	H3	census-ruling-claims-cleanup-r2;absent;basis=deleted: declaration and sites absent from the tree
+@remove	scripts/activation-tools-root-runner.sh	external
+@remove	scripts/plan14-console-root-runner.sh	external
+@coverage	.	2a19cafd46f2ba060d15af8e20cc27a65f84aca9c97a81c777f023b0b298c8b3
+@coverage	internal/host	f94dcfad238a2874479570cde7cdd428479172bb2f6cf079fac28783bc588082
+@coverage	internal/hostfence	7645ac211dd1471c70485a34c9f5693b9fdc268f60224d3eb23ac257b1b74476
+@coverage	scripts	4eee7ef65e826234f20d23d0f7bce0402ad5cf7e3811e44d139306bd5b61cf75
+@coverage	internal/claimactivation	-
+@coverage	internal/sim/hostlife	-

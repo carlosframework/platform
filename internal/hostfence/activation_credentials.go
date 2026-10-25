@@ -9,17 +9,6 @@ import (
 	"path/filepath"
 )
 
-func ValidateActivationCredentials(raw []byte, bucket, region, role string) error {
-	c, err := decodeFenceCredentials(bytes.NewReader(raw), bucket)
-	if err != nil {
-		return err
-	}
-	if region == "" || role == "" || c.Region != region || c.Role != role {
-		return os.ErrPermission
-	}
-	return nil
-}
-
 func ActivationCredentialReceipt(raw []byte) []byte {
 	receipt, _ := json.Marshal(struct {
 		V      int    `json:"v"`

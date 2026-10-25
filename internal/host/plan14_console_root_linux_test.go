@@ -3,8 +3,6 @@
 package host
 
 import (
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -121,16 +118,4 @@ func plan14ConsoleProgram(t *testing.T, host, endpoint string) (claimUnitProgram
 			t.Fatal("control did not reach upstream")
 		}
 	}
-}
-
-func plan14ConsoleBinaryProgram(t *testing.T, p claimUnitProgram) claimUnitProgram {
-	t.Helper()
-	pub, _, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.Args = []string{"serve"}
-	p.Env = p.Env[1:]
-	p.Env = append(p.Env, "CONSOLE_ORIGIN=http://tenant", "CARLOS_RELEASE_PUBKEY="+base64.StdEncoding.EncodeToString(pub), "CARLOS_DEPLOYMENT_DIR="+filepath.Join(provision.InstanceDir("/data", p.Host), "deployment"), "AWS_EC2_METADATA_DISABLED=true")
-	return p
 }

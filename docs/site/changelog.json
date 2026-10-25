@@ -42,10 +42,7 @@
             "title": "For operators",
             "bullets": [
               {
-                "md": "**Roll the boxes first, then the console.** Coming from v0.28.4, read the [v0.28.5 operator notes](https://github.com/carlosframework/releases/releases/tag/v0.28.5) first. Coming from v0.28.5, upgrade the console with `carlos system claims install-console --upgrade` as the [v0.28.6 notes](https://github.com/carlosframework/releases/releases/tag/v0.28.6) describe.",
-                "docs": [
-                  "/docs/cli#carlos-system-claims"
-                ]
+                "md": "**Roll the boxes first, then the console.** Coming from v0.28.4, read the [v0.28.5 operator notes](https://github.com/carlosframework/releases/releases/tag/v0.28.5) first. Coming from v0.28.5, upgrade the console with `carlos system claims install-console --upgrade` as the [v0.28.6 notes](https://github.com/carlosframework/releases/releases/tag/v0.28.6) describe."
               },
               {
                 "md": "**An offline move can copy most of its data before the instance goes offline.** Run `carlos move offline stage --host <host> --to <region>` while the instance keeps serving. It copies the instance's replica to the target region, and running it again copies only what is new. `start` then takes the instance offline as before, and the seal copies only what changed since the last stage. Until `start`, `abort` removes the staged copy and the instance is never offline. While a move is staged, the instance refuses `carlos run` and deletion, and no other instance can move offline.",
@@ -310,7 +307,6 @@
                   "install-console-upgrade"
                 ],
                 "docs": [
-                  "/docs/cli#carlos-system-claims",
                   "/docs/cli#carlos-system"
                 ]
               },
@@ -366,9 +362,6 @@
           "branch": "install-console-upgrade",
           "branch_url": "https://amadan.net/carlos/platform/-/branch/install-console-upgrade",
           "commits": 4,
-          "docs": [
-            "/docs/cli#carlos-system-claims"
-          ],
           "credit": [
             {
               "person": "Paul Campbell",
@@ -827,7 +820,6 @@
                   "claim-step6-artifacts"
                 ],
                 "docs": [
-                  "/docs/cli#carlos-system-claims",
                   "/docs/cli#carlos-system"
                 ]
               },
@@ -849,9 +841,6 @@
           "branch": "claim-step6-artifacts",
           "branch_url": "https://amadan.net/carlos/platform/-/branch/claim-step6-artifacts",
           "commits": 9,
-          "docs": [
-            "/docs/cli#carlos-system-claims"
-          ],
           "credit": [
             {
               "person": "Paul Campbell",
@@ -1064,9 +1053,6 @@
                 "branches": [
                   "feat/claim-root-trusted-state-p3",
                   "feat/claim-files-backfill"
-                ],
-                "docs": [
-                  "/docs/cli#carlos-system-claims"
                 ]
               },
               {
@@ -1088,8 +1074,7 @@
           "branch_url": "https://amadan.net/carlos/platform/-/branch/feat%2Fclaim-root-trusted-state-p3",
           "commits": 102,
           "docs": [
-            "/docs/cli#carlos-proof-history",
-            "/docs/cli#carlos-system-claims"
+            "/docs/cli#carlos-proof-history"
           ],
           "credit": [
             {
