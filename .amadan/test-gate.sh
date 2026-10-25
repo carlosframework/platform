@@ -33,7 +33,7 @@
 # next) can surface here. That is a bug in the test, not in the split.
 set -eu
 
-: "${TEST_SPLIT=./internal/console=8 .=3}"
+: "${TEST_SPLIT=./internal/console=8 ./internal/host=4 .=5}"
 weights=$(pwd)/.amadan/test-weights.tsv
 
 # A shard count that is not a whole number of at least 1 would take a
@@ -192,10 +192,10 @@ for spec in $TEST_SPLIT; do
 	fi
 
 	# Longest-processing-time first: heaviest test onto the least-loaded
-	# shard. Unweighted tests count as 0.2 s.
+	# shard. Unweighted tests count as 0.05 s (see test-weights.sh).
 	awk -v pkg="$pkg" -v n="$shards" -F '\t' '
 		FILENAME == ARGV[1] { if ($1 == pkg) w[$2] = $3; next }
-		{ print (($0 in w) ? w[$0] : 0.2) "\t" $0 }
+		{ print (($0 in w) ? w[$0] : 0.05) "\t" $0 }
 	' "$weights" "$out/list-$tag" | sort -t "$(printf '\t')" -k1,1gr -k2,2 |
 		awk -v n="$shards" -F '\t' '
 			{
