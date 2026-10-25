@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
@@ -1703,10 +1704,26 @@ const (
 // apiShipMaxBytes, which bounds the whole request (meta plus every
 // artifact). release.MaxNotesLen is the biggest single field meta carries;
 // the extra 8KiB is headroom for everything else in the same object
-// (version, kind, label, and a capability block). Still tiny next to
+// (version, kind, label, and a capability block). A rootfs release's
+// processes object adds up to release.MaxProcessesBytes. Still tiny next to
 // apiShipMaxBytes, and still read inside the same semaphore-bounded
 // handler, so this is a decode-shape bound, not a new resource exposure.
-const apiShipMetaMaxBytes = release.MaxNotesLen + 8<<10
+const apiShipMetaMaxBytes = release.MaxNotesLen + release.MaxProcessesBytes + 8<<10
+
+// The ship door's answers that its rootfs half (apiship_rootfs.go) gives
+// too. shipKindUnchecked is a kind check that could not be made
+// (RFS-1-C79): a store error, or an app whose releases cannot be read.
+const (
+	shipFlagsUnreadable = "could not check this app's control-plane status — nothing was shipped"
+	shipStoreFailed     = "could not store the release — try again"
+	shipKindUnchecked   = "could not check this app's releases. nothing was shipped. try again"
+)
+
+// shipContentConflict is the 409 for a version already shipped with other
+// artifacts.
+func shipContentConflict(ver string) string {
+	return "version " + ver + " was already shipped with different content — versions are immutable; ship under a new version"
+}
 
 // targetRe validates a binary artifact's part NAME before it is used to
 // build a bucket key: release.ArtifactKey joins it straight into the object
@@ -1825,6 +1842,44 @@ func shipCapabilitiesMatch(a, b *caps.Set) bool {
 	return bytes.Equal(ja, jb)
 }
 
+// shipMeta is a ship request's "meta" part.
+type shipMeta struct {
+	Version string `json:"version"`
+	Kind    string `json:"kind"`
+	// Label and Notes are the human half of a manifest (release
+	// versioning spec): a table-cell summary and a changelog fragment,
+	// both optional and both metadata rather than content — a re-ship of
+	// the same bytes tolerates a different value for either, the same
+	// way it already tolerates a different BuiltAt.
+	Label   string `json:"label,omitempty"`
+	Notes   string `json:"notes,omitempty"`
+	Message string `json:"message,omitempty"`
+	// Capabilities is the app's declaration (internal/caps), ADDITIVE:
+	// absent from every request a CLI shipped before this field existed,
+	// and absent from every request that does not pass -capabilities. It
+	// is held raw so the refusal below carries caps's own message rather
+	// than "malformed meta part" — an unknown capability name is a
+	// specific, actionable thing to be told.
+	Capabilities json.RawMessage `json:"capabilities,omitempty"`
+	// ProgramChange is `carlos ship --program-change`: the operator's
+	// statement that this release's Go main package really differs from
+	// the app's previous release. Absent from every request a CLI shipped
+	// before the flag existed, which then meets the refusal below.
+	ProgramChange bool `json:"program_change,omitempty"`
+	// Swap is the release's own demand (zero-downtime spec §4.2): "hold"
+	// or absent. ADDITIVE: absent from every request without --swap.
+	Swap string `json:"swap,omitempty"`
+	// Processes, Hibernate, JIT and RootfsSize belong to a rootfs release
+	// (rootfs apps Plan 1) and to no other kind. Processes is held raw so
+	// a refusal is release.DecodeProcesses' own sentence; RootfsSize is the
+	// image's length, declared so the door can refuse an image too large
+	// before reading it, and bound the body to it.
+	Processes  json.RawMessage `json:"processes,omitempty"`
+	Hibernate  bool            `json:"hibernate,omitempty"`
+	JIT        bool            `json:"jit,omitempty"`
+	RootfsSize int64           `json:"rootfs_size,omitempty"`
+}
+
 // handleAPIShip answers `carlos ship`: a multipart upload of one release's
 // artifacts. Hashes and sizes are computed HERE, from the bytes that
 // actually arrived on the wire, and handed to release.Ship as
@@ -1844,6 +1899,11 @@ func shipCapabilitiesMatch(a, b *caps.Set) bool {
 // no smaller option — the same buffering the CLI's own direct-ship path
 // already does with os.ReadFile — but the MaxBytesReader wrapped around the
 // whole request body below is what actually caps the total.
+//
+// A rootfs release is the exception (rootfs apps Plan 1): its image, up to
+// 2 GiB, is spooled to the seed scratch disk instead of memory, and its
+// meta part declares the image's size so the body's limit can drop to fit
+// it (apiship_rootfs.go).
 func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -1882,7 +1942,6 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// queues indefinitely behind someone else's slow upload.
 	select {
 	case s.shipSem <- struct{}{}:
-		defer func() { <-s.shipSem }()
 	default:
 		// Seconds, not the budget window: this refusal clears as soon as an
 		// upload in flight finishes, which is a different and much shorter
@@ -1892,6 +1951,12 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusTooManyRequests, "another ship is in progress — try again shortly")
 		return
 	}
+	// The slot is given back once, whichever comes first: the handler's
+	// return, or a rootfs ship that holds its scratch reservation, which
+	// bounds rootfs uploads by itself (one per app, two in all) and may
+	// then run for over an hour (shipRootfsParts).
+	releaseShip := sync.OnceFunc(func() { <-s.shipSem })
+	defer releaseShip()
 	if s.shipStarted != nil {
 		s.shipStarted <- struct{}{}
 	}
@@ -1913,7 +1978,17 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	r.Body = http.MaxBytesReader(w, r.Body, apiShipMaxBytes)
+	// The body's ceiling is the largest request any kind can make: a rootfs
+	// image with its meta and framing. Once the meta part says the kind,
+	// the limit drops to what that kind may carry (below), so a binary or
+	// static ship is still bounded by apiShipMaxBytes.
+	ceiling := apiShipMaxBytesRootfs + apiShipMetaMaxBytes + apiShipFramingBytes
+	raw := r.Body
+	if s.shipBodyWrap != nil {
+		raw = s.shipBodyWrap(raw)
+	}
+	upload := newShipBody(http.MaxBytesReader(w, raw, ceiling), ceiling)
+	r.Body = upload
 	mr, err := r.MultipartReader()
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, "expected a multipart/form-data body")
@@ -1932,33 +2007,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, `the first part must be named "meta"`)
 		return
 	}
-	var meta struct {
-		Version string `json:"version"`
-		Kind    string `json:"kind"`
-		// Label and Notes are the human half of a manifest (release
-		// versioning spec): a table-cell summary and a changelog fragment,
-		// both optional and both metadata rather than content — a re-ship of
-		// the same bytes tolerates a different value for either, the same
-		// way it already tolerates a different BuiltAt.
-		Label   string `json:"label,omitempty"`
-		Notes   string `json:"notes,omitempty"`
-		Message string `json:"message,omitempty"`
-		// Capabilities is the app's declaration (internal/caps), ADDITIVE:
-		// absent from every request a CLI shipped before this field existed,
-		// and absent from every request that does not pass -capabilities. It
-		// is held raw so the refusal below carries caps's own message rather
-		// than "malformed meta part" — an unknown capability name is a
-		// specific, actionable thing to be told.
-		Capabilities json.RawMessage `json:"capabilities,omitempty"`
-		// ProgramChange is `carlos ship --program-change`: the operator's
-		// statement that this release's Go main package really differs from
-		// the app's previous release. Absent from every request a CLI shipped
-		// before the flag existed, which then meets the refusal below.
-		ProgramChange bool `json:"program_change,omitempty"`
-		// Swap is the release's own demand (zero-downtime spec §4.2): "hold"
-		// or absent. ADDITIVE: absent from every request without --swap.
-		Swap string `json:"swap,omitempty"`
-	}
+	var meta shipMeta
 	// The budget is release.MaxNotesLen — the biggest single field the meta
 	// part now carries — plus 8KiB of headroom for everything else in it:
 	// version, kind, label, and a capability block (a few hundred bytes, the
@@ -1975,12 +2024,22 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if meta.Kind != "binary" && meta.Kind != "static" {
-		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
+	switch meta.Kind {
+	case "binary", "static", release.KindRootfs:
+	default:
+		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary", "static" or "rootfs")`)
 		return
 	}
-	if meta.Kind != "static" && s.refuseTemporary(w, acct, app, "ship a binary release to it") {
-		return
+	rootfs := meta.Kind == release.KindRootfs
+	switch {
+	case rootfs:
+		if s.refuseTemporary(w, acct, app, "ship a rootfs release to it") {
+			return
+		}
+	case meta.Kind != "static":
+		if s.refuseTemporary(w, acct, app, "ship a binary release to it") {
+			return
+		}
 	}
 	// Checked before the version is minted or validated: NextIteration below
 	// lists the app's whole releases prefix, and a label/notes refusal should
@@ -2058,6 +2117,45 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if refuseBadSwap(w, meta.Swap) {
+		return
+	}
+	// What the rest of the body may hold, now that the meta says the kind.
+	var procs map[string]release.Process
+	if rootfs {
+		var ref *doorRefusal
+		if procs, ref = rootfsMetaRefusal(meta); ref != nil {
+			refuseUnread(w, ref.Status, ref.Msg)
+			return
+		}
+		upload.lower(apiShipMetaMaxBytes + meta.RootfsSize + apiShipFramingBytes)
+	} else {
+		if len(meta.Processes) > 0 || meta.Hibernate || meta.JIT || meta.RootfsSize != 0 {
+			jsonError(w, http.StatusBadRequest, release.ErrRootfsFieldsOnly.Error())
+			return
+		}
+		upload.lower(apiShipMaxBytes)
+	}
+	// An app's kind and hibernation are fixed by its first ship, so a
+	// release of another kind, or a rootfs release with the other
+	// hibernation, is refused here, before any part is read. The check is
+	// advisory: release.Ship and release.ShipSpooled repeat it at
+	// publication, which is what decides a race between two first ships.
+	kctx, kcancel := context.WithTimeout(r.Context(), 20*time.Second)
+	stub := release.Manifest{App: app, Version: ver, Kind: meta.Kind, Hibernate: meta.Hibernate}
+	kerr := release.CheckShipKind(kctx, s.cfg.Releases, acct.Sqid, &stub)
+	kcancel()
+	if kerr != nil {
+		if msg, ok := shipKindConflict(kerr); ok {
+			refuseUnread(w, http.StatusConflict, msg)
+			return
+		}
+		log.Printf("console: api ship %s/%s %s: kind check: %v", acct.Sqid, app, ver, kerr)
+		refuseUnread(w, http.StatusServiceUnavailable, shipKindUnchecked)
+		return
+	}
+	if rootfs {
+		s.shipRootfsParts(w, r, mr, shipRootfsReq{addr: addr, acct: acct, app: app, ver: ver,
+			message: message, meta: meta, procs: procs, releaseShip: releaseShip})
 		return
 	}
 	maxParts := apiShipMaxPartsBinary
@@ -2176,8 +2274,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	cp, probe, err := s.store.AppFlags(acct.ID, app)
 	if err != nil {
 		log.Printf("console: api ship %s/%s: read app flags: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusServiceUnavailable,
-			"could not check this app's control-plane status — nothing was shipped")
+		jsonError(w, http.StatusServiceUnavailable, shipFlagsUnreadable)
 		return
 	}
 	// Read the bytes that actually arrived, before a single one is written.
@@ -2249,8 +2346,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// is written on this path, so a later ship can never rewrite them.
 	if existing, gerr := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, ver); gerr == nil {
 		if !shipArtifactsMatch(existing.Artifacts, artifacts) {
-			jsonError(w, http.StatusConflict,
-				"version "+ver+" was already shipped with different content — versions are immutable; ship under a new version")
+			jsonError(w, http.StatusConflict, shipContentConflict(ver))
 			return
 		}
 		// Artifacts alone are not the whole of what a version means any more.
@@ -2311,6 +2407,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := release.Ship(ctx, s.cfg.Releases, acct.Sqid, m, files); err != nil {
 		log.Printf("console: api ship %s %s: %v", app, ver, err)
+		// Publication repeats the kind check, so a lost race between two
+		// first ships is refused here, as it would have been at the door.
+		if shipKindRefusedAtPublication(w, err) {
+			return
+		}
 		if shipImmutableConflict(err) {
 			// A permanent conflict, not a transient one: reachable when this
 			// raced against another ship of the same version (the
@@ -2318,14 +2419,13 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			// below), not through the common path above. Retrying this
 			// exact request will never succeed, so it gets its own status
 			// rather than the retry-flavored 502 below.
-			jsonError(w, http.StatusConflict,
-				"version "+ver+" was already shipped with different content — versions are immutable; ship under a new version")
+			jsonError(w, http.StatusConflict, shipContentConflict(ver))
 			return
 		}
 		// Anything else is the store failing, not the caller: a 502,
 		// matching the other doors' convention that a bucket-side error is
 		// never described to the caller in bucket-side terms.
-		jsonError(w, http.StatusBadGateway, "could not store the release — try again")
+		jsonError(w, http.StatusBadGateway, shipStoreFailed)
 		return
 	}
 	s.auditActivity(acct, app, addr, Activity{

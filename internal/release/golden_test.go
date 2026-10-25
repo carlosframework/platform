@@ -214,6 +214,40 @@ func TestAManifestWithFutureTopLevelKeysStillParses(t *testing.T) {
 	}
 }
 
+// Yesterday's binary manifest has no processes, hibernate or jit keys. It must
+// keep parsing with all three at their zero values, and marshalling it back
+// must not grow them: a binary or static manifest stays byte for byte as it
+// was (rootfs apps Plan 1, additive wire shape).
+func TestYesterdaysManifestParsesWithNoProcesses(t *testing.T) {
+	yesterday := `{
+  "schema": 1,
+  "app": "kass",
+  "version": "9f3c1ad",
+  "kind": "binary",
+  "commit": "9f3c1ad",
+  "artifacts": { "linux-arm64": { "file": "linux-arm64", "sha256": "` + strings.Repeat("ab", 32) + `", "size": 12 } }
+}`
+	var m Manifest
+	if err := json.Unmarshal([]byte(yesterday), &m); err != nil {
+		t.Fatalf("a manifest written before rootfs apps no longer parses: %v", err)
+	}
+	if m.Processes != nil || m.Hibernate || m.JIT {
+		t.Fatalf("absent keys decoded as processes=%v hibernate=%v jit=%v", m.Processes, m.Hibernate, m.JIT)
+	}
+	if err := validateManifest(&m); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	out, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"processes"`, `"hibernate"`, `"jit"`} {
+		if bytes.Contains(out, []byte(key)) {
+			t.Errorf("an empty %s leaked into the marshal:\n%s", key, out)
+		}
+	}
+}
+
 // A manifest from BEFORE the release versioning spec (2026-08-08): no
 // "label" or "notes" keys at all, same as every manifest already sitting in
 // a production bucket today. It has to keep parsing, and Label/Notes have to

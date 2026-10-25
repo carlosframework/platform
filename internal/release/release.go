@@ -48,7 +48,7 @@ type Manifest struct {
 	Schema  int    `json:"schema"` // 1
 	App     string `json:"app"`
 	Version string `json:"version"` // git short sha
-	Kind    string `json:"kind"`    // "binary" | "static"
+	Kind    string `json:"kind"`    // "binary" | "static" | "rootfs"
 	Commit  string `json:"commit,omitempty"`
 	BuiltBy string `json:"built_by,omitempty"`
 	BuiltAt string `json:"built_at,omitempty"`
@@ -104,6 +104,18 @@ type Manifest struct {
 	// rides the same trust chain as the bytes (signed pointer -> immutable
 	// manifest -> sha256). Spec §3a.
 	Capabilities *caps.Set `json:"capabilities,omitempty"`
+
+	// Processes, Hibernate and JIT are the rootfs kind's fields (rootfs apps
+	// Plan 1, spec §5): valid only when Kind is "rootfs" and absent from every
+	// binary and static manifest, which marshal byte for byte as before
+	// (omitempty). Processes names what the release runs (web, workers,
+	// release, console). Hibernate is the app's opt-in to sleeping when idle
+	// (default always on). JIT lifts MemoryDenyWriteExecute for every process
+	// of the release, for runtimes that compile at run time; Plan 2 reads it
+	// from the root-staged manifest.
+	Processes map[string]Process `json:"processes,omitempty"`
+	Hibernate bool               `json:"hibernate,omitempty"`
+	JIT       bool               `json:"jit,omitempty"`
 }
 
 // Artifact is one file of a release: its bucket file name and the sha256
@@ -329,8 +341,13 @@ func validateManifest(m *Manifest) error {
 	if !ValidVersion(m.Version) || m.Version == "dev" {
 		return fmt.Errorf("invalid version %q", m.Version)
 	}
-	if m.Kind != "binary" && m.Kind != "static" {
-		return fmt.Errorf("invalid kind %q (binary | static)", m.Kind)
+	switch m.Kind {
+	case "binary", "static", KindRootfs:
+	default:
+		return fmt.Errorf("invalid kind %q (binary | static | rootfs)", m.Kind)
+	}
+	if err := validateRootfsShape(m); err != nil {
+		return err
 	}
 	if len(m.Artifacts) == 0 {
 		return fmt.Errorf("manifest has no artifacts")
@@ -663,6 +680,12 @@ func claimRawShip(ctx context.Context, s Store, acct string, m Manifest, files m
 	}
 	if err := validateManifest(&m); err != nil {
 		return fmt.Errorf("ship: %w", err)
+	}
+	// The kind is checked, and for the app's first ship fixed, before the
+	// first artifact byte, so a ship that loses the first-kind race writes
+	// nothing (rootfs_ship.go).
+	if err := establishShipKind(ctx, s, acct, &m); err != nil {
+		return err
 	}
 	for k, a := range m.Artifacts {
 		if err := putImmutable(ctx, s, ArtifactKey(acct, m.App, m.Version, a.File), files[k]); err != nil {

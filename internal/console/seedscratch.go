@@ -12,23 +12,25 @@ import (
 )
 
 // seedScratch is the console's one scratch reservation pool, shared by
-// --from restores and import spools (seeded-instances spec §4 step 5,
-// §5.2): an in-process counter over <console data>/scratch/seeds/, and the
-// per-app and deployment limits on how many run at once.
+// --from restores, import spools (seeded-instances spec §4 step 5, §5.2)
+// and rootfs uploads (rootfs apps Plan 1): an in-process counter over
+// <console data>/scratch/seeds/, and the per-app, per-account and
+// deployment limits on how many run at once.
 type seedScratch struct {
 	root string
 	free func(string) (int64, error)
 
-	mu       sync.Mutex
-	capacity int64
-	used     int64
-	running  int
-	perApp   map[string]bool
+	mu         sync.Mutex
+	capacity   int64
+	used       int64
+	running    int
+	perApp     map[string]bool
+	perAccount map[string]bool // an account with a reservation
 }
 
 const (
 	seedScratchSlack   = 1 << 30 // capacity is free space less this
-	seedScratchAllApps = 2       // reservations across the deployment; one per app
+	seedScratchAllApps = 2       // reservations across the deployment; one per app, one per account
 
 	// seedScratchPrefix starts the name of every entry the pool's users
 	// create directly inside the scratch directory. Start-up cleanup removes
@@ -37,7 +39,7 @@ const (
 )
 
 func newSeedScratch(root string, free func(string) (int64, error)) *seedScratch {
-	p := &seedScratch{root: root, free: free, perApp: map[string]bool{}}
+	p := &seedScratch{root: root, free: free, perApp: map[string]bool{}, perAccount: map[string]bool{}}
 	p.readCapacity()
 	return p
 }
@@ -73,14 +75,23 @@ func (p *seedScratch) readCapacity() {
 	p.capacity = max(n-seedScratchSlack, 0)
 }
 
-// reserve takes bytes for appKey (account/app), or answers why not. The
-// returned release is safe to call more than once.
+// reserve takes bytes for appKey (account/app), or answers why not: the
+// app already has a reservation, the account already holds one (for
+// another app: the pool has two slots, and one account holding both would
+// turn every other account away for as long as its uploads run), the
+// deployment's slots are taken, or there is no room. The per-account
+// refusal names no app: an app-scoped credential must not learn that a
+// sibling app exists (see apiAccountAppSaying).
+// The returned release is safe to call more than once.
 func (p *seedScratch) reserve(appKey string, bytes int64) (func(), *doorRefusal) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	acct, app, _ := strings.Cut(appKey, "/")
 	if p.perApp[appKey] {
-		app := appKey[strings.LastIndex(appKey, "/")+1:]
 		return nil, &doorRefusal{http.StatusTooManyRequests, fmt.Sprintf("another copy or upload is running for %s. Try again when it finishes.", app)}
+	}
+	if p.perAccount[acct] {
+		return nil, &doorRefusal{http.StatusTooManyRequests, "another copy or upload is running in this account. try again when it finishes"}
 	}
 	if p.running >= seedScratchAllApps {
 		return nil, &doorRefusal{http.StatusTooManyRequests, "the console is already running two copies or uploads. Try again in a few minutes."}
@@ -94,6 +105,7 @@ func (p *seedScratch) reserve(appKey string, bytes int64) (func(), *doorRefusal)
 	p.used += bytes
 	p.running++
 	p.perApp[appKey] = true
+	p.perAccount[acct] = true
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -102,6 +114,7 @@ func (p *seedScratch) reserve(appKey string, bytes int64) (func(), *doorRefusal)
 			p.used -= bytes
 			p.running--
 			delete(p.perApp, appKey)
+			delete(p.perAccount, acct)
 		})
 	}, nil
 }

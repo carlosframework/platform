@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -145,8 +146,14 @@ func parseMovesCopyTable(src, name string) ([]copyRow, error) {
 
 // parseCopyTable reads a copy record's tables: the moves record, the run
 // deck and the seeded deck share the format. ids is the record's id pattern
-// and idKind names it in the refusal.
+// and idKind names it in the refusal. A row's status is pending or approved.
 func parseCopyTable(src, name string, ids *regexp.Regexp, idKind string) ([]copyRow, error) {
+	return parseCopyTableStatuses(src, name, ids, idKind, "pending", "approved")
+}
+
+// parseCopyTableStatuses is parseCopyTable for a deck with its own statuses
+// (the rootfs deck adds struck).
+func parseCopyTableStatuses(src, name string, ids *regexp.Regexp, idKind string, statuses ...string) ([]copyRow, error) {
 	var rows []copyRow
 	seen := map[string]int{}
 	inTable := false
@@ -194,8 +201,11 @@ func parseCopyTable(src, name string, ids *regexp.Regexp, idKind string) ([]copy
 		if r.File == "" || r.Text == "" {
 			return nil, fmt.Errorf("%s: %s has an empty file or text cell", at, r.ID)
 		}
-		if r.Status != "pending" && r.Status != "approved" {
-			return nil, fmt.Errorf("%s: %s has status %q, which is neither pending nor approved", at, r.ID, r.Status)
+		if !slices.Contains(statuses, r.Status) {
+			if slices.Equal(statuses, []string{"pending", "approved"}) {
+				return nil, fmt.Errorf("%s: %s has status %q, which is neither pending nor approved", at, r.ID, r.Status)
+			}
+			return nil, fmt.Errorf("%s: %s has status %q, which is not one of %s", at, r.ID, r.Status, strings.Join(statuses, ", "))
 		}
 		if first, dup := seen[r.ID]; dup {
 			return nil, fmt.Errorf("%s: %s is already a row at line %d", at, r.ID, first)
@@ -1880,13 +1890,68 @@ func TestMovesScanFilesCoverTheDiff(t *testing.T) {
 	}
 }
 
+// movesExemptionHolds reports whether a sentence under a legacy exemption
+// may stay exempt: main already had it (inBase), or it is the text of an
+// approved, built row of another deck (approvedElsewhere), as the rootfs
+// series' rewrite of a sentence in an exempt file is (controller ruling,
+// rootfs Plan 1 Task 12).
+func movesExemptionHolds(pattern string, inBase, approvedElsewhere map[string]bool) bool {
+	return inBase[pattern] || approvedElsewhere[pattern]
+}
+
+// rootfsBuiltTexts is the text of every approved row in rootfsCopyBuilt, as
+// the code prints it (rootfsAppliedText, as TestRootfsBuiltCopyIsApplied
+// reads it).
+func rootfsBuiltTexts(rows []copyRow) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range builtRows(rows, rootfsCopyBuilt) {
+		if r.Status == "approved" {
+			out[rootfsAppliedText(r.Text)] = true
+		}
+	}
+	return out
+}
+
+func TestMovesExemptionHolds(t *testing.T) {
+	inBase := map[string]bool{"a sentence main had": true}
+	elsewhere := rootfsBuiltTexts(mustParseRootfsRecord(t))
+	rootfs := `invalid kind (want "binary", "static" or "rootfs")`
+	if !elsewhere[rootfs] {
+		t.Fatalf("the rootfs deck has no approved, built row %q", rootfs)
+	}
+	for _, tc := range []struct {
+		pattern string
+		want    bool
+	}{
+		{"a sentence main had", true},
+		{rootfs, true},
+		{"a sentence in neither deck", false},
+		{`invalid kind (want "binary" or "static" or "rootfs")`, false},
+	} {
+		if got := movesExemptionHolds(tc.pattern, inBase, elsewhere); got != tc.want {
+			t.Errorf("movesExemptionHolds(%q) = %v, want %v", tc.pattern, got, tc.want)
+		}
+	}
+	// A row that is not built, or not approved, is not approved copy.
+	rows := []copyRow{
+		{ID: "RFS-1-C22", Text: "built and approved", Status: "approved"},
+		{ID: "RFS-1-C23", Text: "built but pending", Status: "pending"},
+		{ID: "RFS-9-C01", Text: "approved but not built", Status: "approved"},
+	}
+	got := rootfsBuiltTexts(rows)
+	if !got["built and approved"] || got["built but pending"] || got["approved but not built"] {
+		t.Errorf("rootfsBuiltTexts = %v, want only the built, approved row", got)
+	}
+}
+
 // The exemptions in movesLegacyFiles and movesLegacyFuncs are only for
-// sentences main already had. Where git can say, every exempt emission's text
+// sentences main already had, or approved copy of another deck. Where git can say, every exempt emission's text
 // is already a string literal of the file at the base commit; a sentence the
 // series writes into one of these files must get a row, so this fails and
 // the sentence moves out of the exemption.
 func TestMovesLegacyExemptionsAreLegacy(t *testing.T) {
 	base := movesScanBaseRef(t)
+	approvedElsewhere := rootfsBuiltTexts(mustParseRootfsRecord(t))
 	files := map[string]bool{}
 	for f := range movesLegacyFiles {
 		files[f] = true
@@ -1932,7 +1997,7 @@ func TestMovesLegacyExemptionsAreLegacy(t *testing.T) {
 				continue
 			}
 			exempt++
-			if !inBase[e.pattern] {
+			if !movesExemptionHolds(e.pattern, inBase, approvedElsewhere) {
 				t.Errorf("%s is exempt as main's own sentence, but %s at %s did not say it", e, f, base)
 			}
 		}

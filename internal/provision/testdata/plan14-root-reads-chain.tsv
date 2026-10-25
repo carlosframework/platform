@@ -14,3 +14,5 @@ plan14-root-reads-wake-latency-4-new.tsv	86570d1326baad6d866b4066b6bf65218434b20
 plan14-root-reads-wake-latency-4.tsv	86570d1326baad6d866b4066b6bf65218434b201fb1f2c05ebc6e3c79f9c5a98
 plan14-root-reads-plans-3b-fleet-owner.tsv	74ff021155e1f12ea81cac07f183b528bf5748d6fc06ae7903ed0f91842458f2
 plan14-root-reads-plans-3b-never-sleep.tsv	d62eabd30c03e73ec1348d8e64912678ff8523ac07252c9283ef9f445ca4e944
+plan14-root-reads-rootfs-apps-1-new.tsv	bd1e86c9dc0a0d33ea9b9b66483c58f79d71cfec62b45841d616124ae75d402f
+plan14-root-reads-rootfs-apps-1.tsv	9cf49b684449c9b4c8b2356afa1ec0a7bb6403011de005f12e4877101bb74ddc

@@ -2170,8 +2170,30 @@ func runShip(args []string) {
 	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with --notes)")
 	swap := fs.String("swap", "", shipSwapFlagHelp)
 	programChange := fs.Bool("program-change", false, "accept that this release's Go main package differs from the app's previous release (recorded in the manifest)")
+	rootfs := fs.String("rootfs", "", "an OCI image (a layout directory, a docker save archive or a local image name) or a directory, shipped as a rootfs release")
+	processes := fs.String("processes", "", "JSON file holding the rootfs release's processes: web, any workers, release and console")
+	hibernate := fs.Bool("hibernate", false, "let this rootfs app hibernate when idle. rootfs apps are always on unless their first release opts in")
+	jit := fs.Bool("jit", false, "let this rootfs release's processes run a JIT compiler, as Node, Bun, Deno, the JVM and Ruby's YJIT need. without it a box never lets memory be writable and executable at once")
+	check := fs.Bool("check", false, "run the rootfs image here with Docker or Podman, the way a box would, and ship nothing")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
+	// A rootfs release is its own body (ship_rootfs.go): its flags are
+	// refused anywhere else, and the binary and static path below never
+	// sees one.
+	if *rootfs == "" {
+		if err := shipRootfsOnlyRefusal(fs); err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		runShipRootfs(fs, rootfsShipOpts{
+			src: *rootfs, processesFile: *processes,
+			hibernate: *hibernate, jit: *jit, check: *check,
+			app: *app, ver: *ver, label: *label, notes: *notes, notesFile: *notesFile, swap: *swap,
+			console: *consoleFlag, acctRaw: acctRaw, acctIDRaw: acctIDRaw, acctOf: acctOf,
+			messageFlags: messageFlags,
+		})
+		return
+	}
 	// --version is no longer required: with a version target set, the next
 	// iteration under it is inferable, and inferring it is the whole point of
 	// the target (release versioning spec, 2026-08-08). Everything else about
@@ -2182,18 +2204,9 @@ func runShip(args []string) {
 		log.Fatal(usage)
 	}
 
-	// --notes and --notes-file are two spellings of ONE manifest field, so both
-	// together is a refusal rather than a precedence rule nobody remembers.
-	if *notes != "" && *notesFile != "" {
-		log.Fatal("pass --notes or --notes-file, not both")
-	}
-	noteText := *notes
-	if *notesFile != "" {
-		b, err := os.ReadFile(*notesFile)
-		if err != nil {
-			log.Fatal(err)
-		}
-		noteText = string(b)
+	noteText, err := shipNoteText(*notes, *notesFile)
+	if err != nil {
+		log.Fatal(err)
 	}
 	// Bounded HERE, before the mode split, for the same reason the capability
 	// block is: both doors must refuse the same bytes with the same message
@@ -2221,7 +2234,6 @@ func runShip(args []string) {
 	// bytes with the same message; an omitted --app just moves the moment.
 	var capsSet *caps.Set
 	if *app != "" {
-		var err error
 		capsSet, err = readCapabilities(*capsFile, *app)
 		if err != nil {
 			log.Fatal(err)
@@ -2310,28 +2322,7 @@ func runShip(args []string) {
 	// drift from them), and release.Ship writes through the same handle.
 	st := openStore()
 	acct := acctOf()
-	shipVersion := *ver
-	if shipVersion == "" {
-		vt, _, err := release.GetTarget(context.Background(), st, acct, *app)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if vt == nil {
-			log.Fatal("no --version and no version target set — set one with `carlos version target --app " + *app + " <semver>`, or pass --version")
-		}
-		t, ok := release.ParseSemVer(vt.Target)
-		if !ok {
-			// GetTarget already refuses a stored target that isn't a bare
-			// semver, so this is unreachable through that door — kept because
-			// the alternative to a named refusal here is a silent zero SemVer
-			// minting "0.0.0-1" against an app nobody meant to touch.
-			log.Fatalf("stored version target %q is not a semver — set it again", vt.Target)
-		}
-		shipVersion, err = release.NextIteration(context.Background(), st, acct, *app, t)
-		if err != nil {
-			log.Fatal(err)
-		}
-	}
+	shipVersion := mintDirectVersion(st, acct, *app, *ver)
 	m := release.Manifest{
 		Schema: 1, App: *app, Version: shipVersion, Kind: *kind,
 		BuiltBy: "carlos " + version.Build, BuiltAt: shipNow().UTC().Format(time.RFC3339),
@@ -2369,6 +2360,54 @@ func runShip(args []string) {
 	if *swap == release.DemandHold {
 		mutedf(stdout, shipHoldNote)
 	}
+}
+
+// shipNoteText is the changelog fragment --notes or --notes-file gives.
+// --notes and --notes-file are two spellings of ONE manifest field, so both
+// together is a refusal rather than a precedence rule nobody remembers.
+func shipNoteText(notes, notesFile string) (string, error) {
+	if notes != "" && notesFile != "" {
+		return "", errors.New("pass --notes or --notes-file, not both")
+	}
+	if notesFile == "" {
+		return notes, nil
+	}
+	b, err := os.ReadFile(notesFile)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// mintDirectVersion is the version a direct-mode ship writes: ver when the
+// operator gave one, else the next iteration under the app's version
+// target. The release dirs are the iteration counter (there is no side
+// counter to drift from them), so it reads st. It exits on a refusal, so a
+// caller holding anything to clean up calls it first.
+func mintDirectVersion(st release.Store, acct, app, ver string) string {
+	if ver != "" {
+		return ver
+	}
+	vt, _, err := release.GetTarget(context.Background(), st, acct, app)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if vt == nil {
+		log.Fatal("no --version and no version target set — set one with `carlos version target --app " + app + " <semver>`, or pass --version")
+	}
+	t, ok := release.ParseSemVer(vt.Target)
+	if !ok {
+		// GetTarget already refuses a stored target that isn't a bare
+		// semver, so this is unreachable through that door — kept because
+		// the alternative to a named refusal here is a silent zero SemVer
+		// minting "0.0.0-1" against an app nobody meant to touch.
+		log.Fatalf("stored version target %q is not a semver — set it again", vt.Target)
+	}
+	next, err := release.NextIteration(context.Background(), st, acct, app, t)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return next
 }
 
 // readCapabilities is the ship-time declaration surface: a file holding
@@ -2504,10 +2543,23 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	if err != nil {
 		return apiShipResult{}, err
 	}
-	// res.Version, never ver: when the caller passed no --version the CONSOLE
-	// minted one from the app's target, and the response is the only place
-	// that name exists. It echoes the sent version verbatim otherwise, so
-	// this is the right thing to print on both paths rather than two.
+	printAPIShipped(sess, app, res)
+	// res carries more than the print above needs: BuildProbe is the app's
+	// build-report path, which `carlos deploy` turns into its watch's exit
+	// criterion. Returned rather than acted on here — ship itself has no
+	// watch.
+	return res, nil
+}
+
+// printAPIShipped is the one account of what an API-mode ship did, for
+// every kind (runShipAPI, and ship_rootfs.go's rootfs body).
+//
+// res.Version, never the version sent: when the caller passed no --version
+// the CONSOLE minted one from the app's target, and the response is the
+// only place that name exists. It echoes the sent version verbatim
+// otherwise, so this is the right thing to print on both paths rather than
+// two.
+func printAPIShipped(sess *apiSession, app string, res apiShipResult) {
 	if res.NoOp {
 		mutedf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, res.Version)
 	} else {
@@ -2516,11 +2568,6 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	if sess.shipSwap == release.DemandHold {
 		mutedf(stdout, shipHoldNote)
 	}
-	// res carries more than the print above needs: BuildProbe is the app's
-	// build-report path, which `carlos deploy` turns into its watch's exit
-	// criterion. Returned rather than acted on here — ship itself has no
-	// watch.
-	return res, nil
 }
 
 // runPromote points a channel at a shipped version, with the ladder enforced:

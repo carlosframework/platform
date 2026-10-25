@@ -1,0 +1,17 @@
+1. **What proves that every pool served by a box belongs to the same customer?** (§5.7)  
+   The proposed check accepts `CARLOS_POOLS` whenever it excludes the shared pool. Existing reconciliation checks pool membership, not common customer ownership; a box can serve several named pools. Is that configuration itself the operator’s declaration of exclusive ownership, or must the platform verify an ownership binding? The answer determines the admission checks needed to enforce R1.
+
+2. **Is rootfs execution fixed when an instance is created, or selected by its current release—and are binary↔rootfs transitions supported?** (§§4, 5.1–5.2, 5.6)  
+   Releases may contain both artifacts, but the design does not specify which an instance selects. Promotion or rollback could also cross execution types or change the manifest’s hibernation choice. The answer changes the persistent instance model, placement validation, transition protocol and mixed-version compatibility tests.
+
+3. **Which activation and recovery requirements from the always-awake design are prerequisites for rootfs v1?** (§5.6)  
+   [That document](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-rootfs-apps/implementation/always-awake-exec.md:160) requires enforced platform-version floors and describes maintenance-mediated activation for existing initialized instances, with additional runtime-contract requirements. Rootfs needs creation of new always-on instances. “Reuse its conclusions where they apply” leaves unclear whether those mechanisms must precede rootfs or whether a separate creation and recovery contract is intended. That substantially changes the dependency plan.
+
+4. **For an app using only MySQL or another external database, should CARLOS retain an unused SQLite replication path, or explicitly support no local database?** (§§5.2, 5.6, 6 step 3)  
+   The app may ignore `CARLOS_DB`, but the current [wake path always starts replication](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-rootfs-apps/internal/activator/activator.go:2589), and an empty database path falls back to the default. Explicitly supporting no local database requires separating lease ownership from replication, restore and checkpoint handling. The design does not specify that contract or how an app declares it.
+
+5. **Must rootfs v1 support overlapping deployments, or should every update stop the old web process and workers before starting the new release?** (§§5.3–5.6)  
+   The existing [deployment policy defaults to overlap](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-rootfs-apps/internal/rollout/policy.go:23). The design specifies instance and sidecar variants but does not settle generation overlap or worker replacement during deployment. This determines whether the plan needs concurrent image generations and worker handover, and whether boot-time `db:prepare` may run while the previous release still uses the database.
+
+6. **Does the Kubernetes migration require several serving boxes from its first launch, or is minutes-scale failover acceptable?** (§13 Q1)  
+   This remains explicitly unanswered at `a0b1a551`. It determines whether the separate stateless-replicas design must be implemented before step 3.

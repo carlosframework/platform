@@ -40,6 +40,11 @@ func main() {
 		}
 		return
 	}
+	// carlos ship --check's health probe, run inside the web container
+	// (ship_check_probe.go): plumbing, not a command anyone types.
+	if cmd == "__rootfs-check-probe" {
+		os.Exit(runRootfsCheckProbe(args))
+	}
 	switch cmd {
 	// Asking for help is not an error: it prints on stdout and exits 0, so
 	// `carlos help | less` works. A bare `carlos` still fails (stderr, 2).

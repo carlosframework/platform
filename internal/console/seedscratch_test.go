@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -18,23 +19,56 @@ func TestScratchLimitsPerAppAndDeployment(t *testing.T) {
 	} else if want := "another copy or upload is running for shop. Try again when it finishes."; ref.Msg != want {
 		t.Fatalf("per-app message %q, want %q", ref.Msg, want)
 	}
-	rel2, ref := p.reserve("acct/kass", 1<<30)
+	rel2, ref := p.reserve("other/kass", 1<<30)
 	if ref != nil {
-		t.Fatalf("another app: %+v", ref)
+		t.Fatalf("another account's app: %+v", ref)
 	}
-	if _, ref := p.reserve("acct/blog", 1<<30); ref == nil || ref.Status != http.StatusTooManyRequests {
+	if _, ref := p.reserve("third/blog", 1<<30); ref == nil || ref.Status != http.StatusTooManyRequests {
 		t.Fatalf("a third across the deployment: %+v, want 429", ref)
 	} else if want := "the console is already running two copies or uploads. Try again in a few minutes."; ref.Msg != want {
 		t.Fatalf("deployment message %q, want %q", ref.Msg, want)
 	}
 	rel1()
 	rel1() // releasing twice is harmless
-	if rel3, ref := p.reserve("acct/blog", 1<<30); ref != nil {
+	if rel3, ref := p.reserve("third/blog", 1<<30); ref != nil {
 		t.Fatalf("after a release: %+v", ref)
 	} else {
 		rel3()
 	}
 	rel2()
+}
+
+// Final review finding 6: one account holds at most one of the pool's
+// slots, so a tenant with slow uploads to two apps cannot occupy the whole
+// pool and turn every other account's ship and seed away. The refusal
+// names no app: it must not tell a caller that a sibling app exists.
+func TestScratchLimitsPerAccount(t *testing.T) {
+	p := newSeedScratch(t.TempDir(), func(string) (int64, error) { return 100 << 30, nil })
+	relShop, ref := p.reserve("acct/shop", 1<<30)
+	if ref != nil {
+		t.Fatalf("first: %+v", ref)
+	}
+	if _, ref := p.reserve("acct/blog", 1<<30); ref == nil || ref.Status != http.StatusTooManyRequests {
+		t.Fatalf("a second app of the same account: %+v, want 429", ref)
+	} else if want := "another copy or upload is running in this account. try again when it finishes"; ref.Msg != want {
+		t.Fatalf("per-account message %q, want %q", ref.Msg, want)
+	} else if strings.Contains(ref.Msg, "shop") {
+		t.Fatalf("per-account message %q names the running app", ref.Msg)
+	}
+	relKass, ref := p.reserve("other/kass", 1<<30)
+	if ref != nil {
+		t.Fatalf("another account beside the refused one: %+v, want admitted", ref)
+	}
+	relShop()
+	relBlog, ref := p.reserve("acct/blog", 1<<30)
+	if ref != nil {
+		t.Fatalf("the account's next app after its release: %+v, want admitted", ref)
+	}
+	relBlog()
+	relKass()
+	if p.running != 0 || len(p.perApp) != 0 || len(p.perAccount) != 0 {
+		t.Fatalf("after every release: running %d, perApp %v, perAccount %v", p.running, p.perApp, p.perAccount)
+	}
 }
 
 func TestScratchCapacityIsFreeSpaceLessAGiB(t *testing.T) {
@@ -51,7 +85,7 @@ func TestScratchCapacityIsFreeSpaceLessAGiB(t *testing.T) {
 		t.Fatalf("at capacity: %+v", ref)
 	}
 	heldReads := reads
-	if _, ref := p.reserve("a/y", 1); ref == nil || ref.Status != http.StatusInsufficientStorage {
+	if _, ref := p.reserve("b/y", 1); ref == nil || ref.Status != http.StatusInsufficientStorage {
 		t.Fatalf("a full pool: %+v, want 507", ref)
 	}
 	if reads != heldReads {
@@ -71,13 +105,13 @@ func TestScratchCapacityIsFreeSpaceLessAGiB(t *testing.T) {
 func TestSeedScratchReleaseIsExactlyOnce(t *testing.T) {
 	p := newSeedScratch(t.TempDir(), func(string) (int64, error) { return 10 << 30, nil })
 	relA, _ := p.reserve("acct/shop", 1<<30)
-	relB, _ := p.reserve("acct/blog", 1<<30)
+	relB, _ := p.reserve("other/blog", 1<<30)
 	relA()
 	relA() // must not give back a second reservation's bytes or slot
-	if _, ref := p.reserve("acct/kass", 1<<30); ref != nil {
+	if _, ref := p.reserve("third/kass", 1<<30); ref != nil {
 		t.Fatalf("one slot is free: %+v", ref)
 	}
-	if _, ref := p.reserve("acct/more", 1<<30); ref == nil || ref.Status != http.StatusTooManyRequests {
+	if _, ref := p.reserve("fourth/more", 1<<30); ref == nil || ref.Status != http.StatusTooManyRequests {
 		t.Fatalf("a double release freed a second slot: %+v", ref)
 	}
 	relB()

@@ -3484,6 +3484,11 @@ func TestAccountsMigrateLegacyKeepsNewerQualifiedPointer(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, k := range qualified {
+		// No legacy-era ship wrote a kind marker (rootfs apps Plan 1), and the
+		// qualified ship of v2 below writes its own, so the legacy copy has none.
+		if k == release.AppKindMarkerKey(release.OpsAccount, "consoleish") {
+			continue
+		}
 		body, _, err := scratch.Get(ctx, k)
 		if err != nil {
 			t.Fatal(err)

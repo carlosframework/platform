@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"math"
 	mrand "math/rand/v2"
@@ -1085,6 +1086,10 @@ type Server struct {
 	// cliNotified: without this a test racing to fill shipSem would have no
 	// way to know the earlier requests actually hold it yet.
 	shipStarted chan struct{}
+	// shipBodyWrap, when non-nil, wraps a ship request's body before the
+	// door reads any of it. Tests only: it counts what the door read
+	// before it answered (rootfs Plan 1 preflight 3.2).
+	shipBodyWrap func(io.ReadCloser) io.ReadCloser
 	// delegationZone and lookupCNAME are the wildcard-capability door's two
 	// seams (apidomains.go). delegationZone is cfg.DelegationZone, shape-
 	// validated and normalized once here (normalizeDelegationZone);

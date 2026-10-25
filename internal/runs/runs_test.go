@@ -325,3 +325,9 @@ func (f *failDelete) Delete(ctx context.Context, key string) error {
 	}
 	return f.Store.Delete(ctx, key)
 }
+
+func TestReleaseTimeoutMaxIsTheRunMax(t *testing.T) {
+	if got := time.Duration(release.MaxReleaseTimeoutSec) * time.Second; got != MaxTimeout {
+		t.Fatalf("release.MaxReleaseTimeoutSec = %v, runs.MaxTimeout = %v: spec §5.2.1 caps release at the carlos run maximum", got, MaxTimeout)
+	}
+}
