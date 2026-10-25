@@ -400,6 +400,9 @@ func runInstances(args []string) {
 		case "set-environment":
 			runInstancesSetEnvironment(args[1:])
 			return
+		case "set-assets":
+			runInstancesSetAssets(args[1:])
+			return
 		case "retry":
 			runInstancesRetry(args[1:])
 			return
@@ -2146,6 +2149,51 @@ const (
 	shipHoldNote     = "  this release swaps in hold mode: each instance stops before the new build starts"
 )
 
+// The --assets flag's help (copy row EAC-1, shared by ship and deploy) and
+// its refusal on a static release (EAC-8), both approved text verbatim
+// (docs/superpowers/plans/2026-10-24-edge-asset-cache-copy.md).
+const (
+	shipAssetsFlagHelp = "a folder your build writes files to, for example /assets/. repeat the flag for up to 8 folders. servers near your visitors may keep copies of the files in them"
+	shipAssetsStatic   = "a static site is already served from every region, so it has no asset folders to declare. leave --assets off."
+)
+
+// assetPathsFlag is --assets: repeatable, kept in the order given. Set does
+// not validate; checkShipAssets runs the grammar once over the whole list, so
+// a nested pair is refused as a pair. nil when the flag was never given.
+type assetPathsFlag []string
+
+func (f *assetPathsFlag) String() string { return strings.Join(*f, ",") }
+
+func (f *assetPathsFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+// checkShipAssets is --assets' client-side gate on ship (edge asset cache
+// spec): any folder on a static release is refused, and the folders meet
+// release.ValidAssetPaths, the grammar the console's ship door and the
+// manifest gate run again. Checked before the mode split, so both doors
+// refuse before a byte is uploaded.
+func checkShipAssets(kind string, paths []string) error {
+	if paths == nil {
+		return nil
+	}
+	if kind == "static" {
+		return errors.New(shipAssetsStatic)
+	}
+	return release.ValidAssetPaths(paths)
+}
+
+// shipAssetsBlock is the manifest's assets block for the folders given: nil
+// when --assets was not given, so the manifest's bytes are what they were
+// before the flag existed.
+func shipAssetsBlock(paths []string) *release.Assets {
+	if paths == nil {
+		return nil
+	}
+	return &release.Assets{Paths: paths}
+}
+
 // validSwapFlag is --swap's client-side gate on ship and deploy (spec §4.2):
 // a release may demand hold, or nothing.
 func validSwapFlag(s string) error {
@@ -2169,6 +2217,8 @@ func runShip(args []string) {
 	notes := fs.String("notes", "", "changelog fragment for this release")
 	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with --notes)")
 	swap := fs.String("swap", "", shipSwapFlagHelp)
+	var assets assetPathsFlag
+	fs.Var(&assets, "assets", shipAssetsFlagHelp)
 	programChange := fs.Bool("program-change", false, "accept that this release's Go main package differs from the app's previous release (recorded in the manifest)")
 	rootfs := fs.String("rootfs", "", "an OCI image (a layout directory, a docker save archive or a local image name) or a directory, shipped as a rootfs release")
 	processes := fs.String("processes", "", "JSON file holding the rootfs release's processes: web, any workers, release and console")
@@ -2189,6 +2239,7 @@ func runShip(args []string) {
 			src: *rootfs, processesFile: *processes,
 			hibernate: *hibernate, jit: *jit, check: *check,
 			app: *app, ver: *ver, label: *label, notes: *notes, notesFile: *notesFile, swap: *swap,
+			assets:  assets,
 			console: *consoleFlag, acctRaw: acctRaw, acctIDRaw: acctIDRaw, acctOf: acctOf,
 			messageFlags: messageFlags,
 		})
@@ -2199,7 +2250,7 @@ func runShip(args []string) {
 	// the target (release versioning spec, 2026-08-08). Everything else about
 	// this check is unchanged — an app and at least one file are still the
 	// minimum a ship can mean.
-	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] [--swap hold] <files-or-site-dir>"
+	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] [--swap hold] [--assets <folder>]... <files-or-site-dir>"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
@@ -2218,6 +2269,9 @@ func runShip(args []string) {
 		log.Fatal(err)
 	}
 	if err := validSwapFlag(*swap); err != nil {
+		log.Fatal(err)
+	}
+	if err := checkShipAssets(*kind, assets); err != nil {
 		log.Fatal(err)
 	}
 
@@ -2271,6 +2325,7 @@ func runShip(args []string) {
 			}
 		}
 		sess.shipSwap = *swap
+		sess.shipAssets = assets
 		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false, *programChange, message); err != nil {
 			log.Fatal(err)
 		}
@@ -2337,6 +2392,8 @@ func runShip(args []string) {
 		Capabilities: capsSet,
 		// "" when --swap was not given: omitempty keeps the bytes as before.
 		Swap: *swap,
+		// nil when --assets was not given: omitempty keeps the bytes as before.
+		Assets: shipAssetsBlock(assets),
 	}
 	// The wrong-program rule, shared with the console's API door: refuse a
 	// release whose Go main package differs from the app's previous release
@@ -2360,6 +2417,29 @@ func runShip(args []string) {
 	if *swap == release.DemandHold {
 		mutedf(stdout, shipHoldNote)
 	}
+	if err := directShipAssetGens(context.Background(), st, acct, *app, m.Assets); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// directShipAssetGens is direct-mode ship's half of the console ship door's
+// backfill (mintShippedAssets, internal/console/apiship_assets.go): once a
+// release declaring asset folders is stored, every instance record of the
+// app without an asset generation is given one (edge asset cache design §6),
+// through the same provision.MintMissingAssetGens, so a generation already
+// drawn is kept. It runs after the manifest is stored and the ship has said
+// so; a record it could not mint is an error naming it, and any later ship
+// with --assets runs the backfill again and finishes it. A release declaring
+// no folders mints nothing. Direct mode bumps no serial for its other writes
+// either: the boxes' next records pass picks the generations up.
+func directShipAssetGens(ctx context.Context, st release.Store, acct, app string, a *release.Assets) error {
+	if a == nil || len(a.Paths) == 0 {
+		return nil
+	}
+	if _, err := provision.MintMissingAssetGens(ctx, st, acct, app); err != nil {
+		return fmt.Errorf("ship: the release is stored, but %v. ship again with --assets to finish", err)
+	}
+	return nil
 }
 
 // shipNoteText is the changelog fragment --notes or --notes-file gives.

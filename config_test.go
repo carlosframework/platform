@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -460,5 +461,74 @@ func TestConfigRewritesPreserveUnknownFields(t *testing.T) {
 	// The console is still validated on write, account or not.
 	if err := saveConfigAccount(path, "ftp://nope", "x", 0o755); err == nil {
 		t.Fatal("saving an invalid console must fail")
+	}
+}
+
+// TestConfigLoadsAssetsList: "assets" is the first list-valued key. Entries
+// are trimmed and empties dropped, a destination's list replaces the top
+// level's (an empty list included), and a destination the file does not define
+// carries none.
+func TestConfigLoadsAssetsList(t *testing.T) {
+	useTempCredentials(t)
+	write := func(body string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "config")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cfg, err := loadConfig(write(`{"console":"https://console.example.com","assets":[" /assets/ ","","/img/"]}`))
+	if err != nil || !reflect.DeepEqual(cfg.Assets, []string{"/assets/", "/img/"}) {
+		t.Fatalf("flat = %#v, %v", cfg.Assets, err)
+	}
+
+	blocks := write(`{"console":"https://console.example.com","assets":["/top/"],"destinations":{` +
+		`"prod":{"assets":["/prod/"]},"plain":{"app":"shop"},"none":{"assets":[]}}}`)
+	for dest, want := range map[string][]string{"prod": {"/prod/"}, "plain": {"/top/"}, "none": nil} {
+		t.Setenv("CARLOS_DESTINATION", dest)
+		cfg, err := loadConfig(blocks)
+		if err != nil || len(cfg.Assets) != len(want) || (len(want) > 0 && !reflect.DeepEqual(cfg.Assets, want)) {
+			t.Fatalf("destination %s = %#v, %v, want %#v", dest, cfg.Assets, err, want)
+		}
+	}
+	t.Setenv("CARLOS_DESTINATION", "elsewhere")
+	if cfg, err := loadConfig(blocks); err != nil || len(cfg.Assets) != 0 {
+		t.Fatalf("an undefined destination = %#v, %v, want none", cfg.Assets, err)
+	}
+	t.Setenv("CARLOS_DESTINATION", "")
+
+	if _, err := loadConfig(write(`{"assets":"/assets/"}`)); err == nil {
+		t.Fatal("a string where the list belongs was accepted")
+	}
+}
+
+// TestConfigRewritesPreserveAssets: the other rewrites keep a saved list, and
+// writeConfigKeys writes one that loadConfig reads back.
+func TestConfigRewritesPreserveAssets(t *testing.T) {
+	useTempCredentials(t)
+	path := filepath.Join(t.TempDir(), ".carlos", "config")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"console":"https://console.example.com","assets":["/assets/","/img/"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveConfigAccount(path, "https://console.example.com", "abc", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeConfigKeys(path, map[string]any{"app": "shop"}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil || !reflect.DeepEqual(cfg.Assets, []string{"/assets/", "/img/"}) || cfg.App != "shop" || cfg.Account != "abc" {
+		t.Fatalf("after rewrites = %+v, %v", cfg, err)
+	}
+	if err := writeConfigKeys(path, map[string]any{"assets": []string{"/static/"}}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadConfig(path)
+	if err != nil || !reflect.DeepEqual(cfg.Assets, []string{"/static/"}) || cfg.App != "shop" {
+		t.Fatalf("after writing assets = %+v, %v", cfg, err)
 	}
 }

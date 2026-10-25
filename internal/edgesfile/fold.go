@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -123,14 +124,34 @@ func EdgeIPs(ctx context.Context, s release.Store, env []string, now time.Time) 
 // layers; this one is the only one that can act across boxes, but it must not
 // be able to break ordinary attach when the bucket is unavailable.
 func DeploymentRoutes(ctx context.Context, s release.Store, now time.Time) map[string]bool {
+	out, _ := DeploymentRoutesComplete(ctx, s, now)
+	return out
+}
+
+// DeploymentRoutesComplete is DeploymentRoutes plus whether the answer is
+// WHOLE. complete is false when the route set is nil (nothing could be read)
+// and also when the set is partial: an edges file of a live box that could be
+// listed but not read or not parsed. DeploymentRoutes skips such a file and
+// still returns a non-nil map, which is right for its best-effort callers (a
+// bucket blip must not break attach) but is not something a caller that
+// vouches for its decisions (the alias pass's completeness report) can treat
+// as the full set: the skipped file may be the one that names the conflicting
+// route. A file that fails for a box with no fresh snapshot is not counted:
+// the fold would have discarded it anyway. The status side counts the same
+// way: a box snapshot that could not be read, was corrupt or oversized, or
+// fell past the listing cap is a box of UNKNOWN liveness whose routes are
+// silently missing, so status.LoadBoxesComplete's report is carried into
+// complete. The boxes it returns are LoadBoxes' own, so DeploymentRoutes'
+// answer is unchanged.
+func DeploymentRoutesComplete(ctx context.Context, s release.Store, now time.Time) (routes map[string]bool, complete bool) {
 	if s == nil {
-		return nil
+		return nil, false
 	}
 	live := map[string]bool{}
-	boxes, err := status.LoadBoxes(ctx, s)
+	boxes, boxesWhole, err := status.LoadBoxesComplete(ctx, s)
 	if err != nil {
 		log.Printf("edgesfile: could not load box snapshots (%v) — deployment route set unknown this pass", err)
-		return nil
+		return nil, false
 	}
 	for _, b := range boxes {
 		if !status.BoxStale(b, now, status.SnapshotPeriod) {
@@ -140,19 +161,29 @@ func DeploymentRoutes(ctx context.Context, s release.Store, now time.Time) map[s
 	keys, err := s.List(ctx, Prefix)
 	if err != nil {
 		log.Printf("edgesfile: could not list %s (%v) — deployment route set unknown this pass", Prefix, err)
-		return nil
+		return nil, false
 	}
 	out := map[string]bool{}
+	complete = boxesWhole
 	joined := 0
 	for _, key := range keys {
+		// The box a key names (Key's inverse), for deciding whether an
+		// unreadable file matters: only a live box's file does.
+		keyBox := strings.TrimSuffix(strings.TrimPrefix(key, Prefix), ".json")
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
 			log.Printf("edgesfile: %s: %v", key, err)
+			if live[keyBox] {
+				complete = false
+			}
 			continue
 		}
 		f, err := Parse(body)
 		if err != nil {
 			log.Printf("edgesfile: %s: %v", key, err)
+			if live[keyBox] {
+				complete = false
+			}
 			continue
 		}
 		if !live[f.Box] {
@@ -177,5 +208,5 @@ func DeploymentRoutes(ctx context.Context, s release.Store, now time.Time) map[s
 	if len(keys) > 0 && joined == 0 {
 		log.Printf("edgesfile: %d edges file(s) under %s but no fresh box snapshot matched any of them — the deployment route set is EMPTY this pass, so hostname claims are unchecked against other boxes' routes (are edges and status in different buckets? see CARLOS_STATUS_BUCKET/CARLOS_STATUS_PREFIX)", len(keys), Prefix)
 	}
-	return out
+	return out, complete
 }

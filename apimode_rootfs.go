@@ -45,7 +45,8 @@ func (s *apiSession) shipRootfs(ctx context.Context, a apiAcct, app, version str
 			Hibernate  bool                       `json:"hibernate,omitempty"`
 			JIT        bool                       `json:"jit,omitempty"`
 			RootfsSize int64                      `json:"rootfs_size"`
-		}{version, release.KindRootfs, label, notes, message, s.shipSwap, b.procs, hibernate, b.jit, b.size})
+			Assets     *release.Assets            `json:"assets,omitempty"`
+		}{version, release.KindRootfs, label, notes, message, s.shipSwap, b.procs, hibernate, b.jit, b.size, shipAssetsBlock(s.shipAssets)})
 		if err != nil {
 			return err
 		}
@@ -67,11 +68,15 @@ func (s *apiSession) shipRootfs(ctx context.Context, a apiAcct, app, version str
 			return apiShipResult{}, err
 		}
 		var out struct {
-			Version    string `json:"version"`
-			BuildProbe string `json:"build_probe"`
+			Version    string          `json:"version"`
+			BuildProbe string          `json:"build_probe"`
+			Assets     *release.Assets `json:"assets"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil {
 			return apiShipResult{}, fmt.Errorf("ship: malformed response: %w", err)
+		}
+		if err := checkAssetsEcho(s.shipAssets, out.Assets); err != nil {
+			return apiShipResult{}, err
 		}
 		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version, BuildProbe: out.BuildProbe}, nil
 	default:

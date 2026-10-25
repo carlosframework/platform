@@ -196,6 +196,19 @@ type edgesHostView struct {
 	App     string `json:"app,omitempty"`
 	// Stamp orders two boxes' claims on one host: see foldHomes.
 	Stamp int64 `json:"stamp,omitempty"`
+	// Assets is the host's asset-cache block (edge asset cache design §4.1),
+	// in the shape internal/host writes and internal/edgesfile reads, pinned
+	// by edgesfile/testdata/assets-host.golden.json. Absent on a file from an
+	// unarmed box or a publisher that predates it, which reads as no block.
+	Assets *edgesAssetsView `json:"assets,omitempty"`
+}
+
+// edgesAssetsView is the wire shape of the assets block: path prefixes, the
+// instance's asset generation, and the host's authority time in Unix seconds.
+type edgesAssetsView struct {
+	Paths []string `json:"paths,omitempty"`
+	Gen   string   `json:"gen,omitempty"`
+	At    int64    `json:"at,omitempty"`
 }
 
 // homeEntry is one folded answer: where to dial, and which box that is.
@@ -218,6 +231,11 @@ type homeEntry struct {
 	account, app string
 	// stamp is the dial winner's installation stamp, 0 when unstamped.
 	stamp int64
+	// assets is the dial winner's asset block, nil when it published none.
+	// Like account and app it travels whole with the winner and is never
+	// merged across entries; it points into the parsed file and is never
+	// written after the fold.
+	assets *edgesAssetsView
 }
 
 // homeSnapshot is one poll's result, swapped in whole and immutable once
@@ -230,6 +248,9 @@ type homeSnapshot struct {
 	files map[string]edgesFileView
 	// hosts is the fold: host → home, own box already excluded.
 	hosts map[string]homeEntry
+	// read is set once the snapshot comes from a successful hosts refresh:
+	// the empty snapshot a restart starts from is not an answer (AssetsFor).
+	read bool
 }
 
 var emptyHomeSnapshot = &homeSnapshot{files: map[string]edgesFileView{}, hosts: map[string]homeEntry{}}
@@ -495,7 +516,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// deterministic; say so once a refresh.
 		log.Printf("edge: home map: %d host(s) published by two boxes at the same installation stamp, e.g. %s", len(tied), tied[0])
 	}
-	snap := &homeSnapshot{files: next, hosts: hosts}
+	snap := &homeSnapshot{files: next, hosts: hosts, read: true}
 	m.mu.Lock()
 	m.snap = snap
 	wake := m.hostsWake
@@ -798,7 +819,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 				continue
 			}
 			in := homeEntry{eip: addr, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome,
-				account: h.Account, app: h.App, stamp: h.Stamp}
+				account: h.Account, app: h.App, stamp: h.Stamp, assets: h.Assets}
 			prev, dup := hosts[host]
 			if !dup {
 				hosts[host] = in
@@ -819,6 +840,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 			if dialBeats(in, prev) {
 				merged.eip, merged.box, merged.alias, merged.dial = in.eip, in.box, in.alias, true
 				merged.account, merged.app, merged.stamp = in.account, in.app, in.stamp
+				merged.assets = in.assets
 			}
 			hosts[host] = merged
 		}
@@ -973,6 +995,63 @@ func (m *homeMap) Owner(host string) (account, app, eip, box string, ok bool) {
 		return "", "", "", "", false
 	}
 	return h.account, h.app, h.eip, h.box, true
+}
+
+// assetsFreshFor is how old a host's authority time may be and still be
+// served against (design §4.2). A constant, not a knob.
+const assetsFreshFor = time.Hour
+
+// assetsFutureSkew is how far ahead of the reader's clock a block's at may
+// be and still count: ordinary drift between boxes must not switch catching
+// off, but an at hours ahead would stay eligible for that lead plus the hour
+// after the publisher stopped confirming, so it is refused.
+const assetsFutureSkew = 5 * time.Minute
+
+// AssetsFor answers the asset-cache declaration another box published for
+// host, for the far-edge cache (plan 3) to consult before it serves or fills
+// anything. It is the winning home entry's block, from one snapshot read, and
+// it answers only when every condition of design §4.2 and §7 holds:
+//
+//   - the home map has completed one successful hosts read since this process
+//     started, so an entry is never served against a generation or owner the
+//     edge has not checked;
+//   - host is an EXACT key. Unlike Home there is no one-label wildcard
+//     fallback: a catch-all key never carries a declaration, and an invented
+//     subdomain must not borrow one;
+//   - the entry is a dial target that published an owner (account and app)
+//     and a block;
+//   - the block is well formed (a generation and at least one path) and its
+//     at is within the reader's last hour, or at most assetsFutureSkew ahead
+//     of the reader's clock. A file that cannot be read
+//     keeps its previous parse (refreshHosts), and that parse's at ages out
+//     like any other.
+//
+// This box's own hosts are not in the fold; the host package's LocalAssets
+// answers for those. A nil map, or one with no self label, answers nothing,
+// as Home does. The returned Paths are the caller's to keep.
+func (m *homeMap) AssetsFor(host string, now time.Time) (HostAssets, bool) {
+	if m == nil || m.self == "" {
+		return HostAssets{}, false
+	}
+	snap := m.snapshot()
+	if !snap.read {
+		return HostAssets{}, false
+	}
+	h, ok := snap.hosts[host]
+	if !ok || !h.dial || h.account == "" || h.app == "" || h.assets == nil {
+		return HostAssets{}, false
+	}
+	if h.assets.Gen == "" || len(h.assets.Paths) == 0 {
+		return HostAssets{}, false
+	}
+	at := time.Unix(h.assets.At, 0)
+	if age := now.Sub(at); age > assetsFreshFor || age < -assetsFutureSkew {
+		return HostAssets{}, false
+	}
+	return HostAssets{
+		Account: h.account, App: h.app,
+		Paths: slices.Clone(h.assets.Paths), Gen: h.assets.Gen, At: at,
+	}, true
 }
 
 // KnownHost reports whether host is an EXACT key in the mirrored home map — a

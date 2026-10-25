@@ -311,23 +311,26 @@ func TestReplicaCreateNamesItsPlace(t *testing.T) {
 }
 
 // persistedRecord is the record's bytes as the bucket holds them, with the
-// create time blanked (the one field a golden cannot pin).
+// create time and the asset generation blanked (the two fields a golden
+// cannot pin: the generation is 16 random lowercase hex, drawn at create).
 func persistedRecord(t *testing.T, fx *consoleFixture, host string) string {
 	t.Helper()
 	raw, _, err := fx.rel.Get(t.Context(), provision.RecordKey("bab", "titogo", host))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return regexp.MustCompile(`"created_at":"[^"]*"`).ReplaceAllString(string(raw), `"created_at":"T"`)
+	out := regexp.MustCompile(`"created_at":"[^"]*"`).ReplaceAllString(string(raw), `"created_at":"T"`)
+	return regexp.MustCompile(`"asset_gen":"[0-9a-f]{16}"`).ReplaceAllString(out, `"asset_gen":"G"`)
 }
 
 // codex plan-R3 5, spec §16: the persisted record, byte for byte. A legacy
 // home create writes exactly what the unmodified door wrote (the golden was
-// taken from the base tree), and an app-defaulted non-home create differs
+// taken from the base tree) plus the asset generation every create now draws
+// (edge asset cache design section 6), and an app-defaulted non-home create differs
 // only by its region: no steering stamp, nothing else (R8).
 func TestPersistedRecordsMatchTheirGoldens(t *testing.T) {
-	const legacy = `{"schema":1,"host":"a.go.tito.io","slug":"a","app":"titogo","account":"bab","channel":"stable","created_at":"T","created_by":"alice@keymail.dev"}`
-	const appUK = `{"schema":1,"host":"a.go.tito.io","slug":"a","app":"titogo","account":"bab","region":"uk","channel":"stable","created_at":"T","created_by":"alice@keymail.dev"}`
+	const legacy = `{"schema":1,"host":"a.go.tito.io","slug":"a","app":"titogo","account":"bab","channel":"stable","created_at":"T","created_by":"alice@keymail.dev","asset_gen":"G"}`
+	const appUK = `{"schema":1,"host":"a.go.tito.io","slug":"a","app":"titogo","account":"bab","region":"uk","channel":"stable","created_at":"T","created_by":"alice@keymail.dev","asset_gen":"G"}`
 	for _, c := range []struct{ appRegion, want string }{{"", legacy}, {"uk", appUK}} {
 		fx, token, u := fillFixture(t, c.appRegion)
 		rec := mustCreate(t, u, token, `{"host":"a.go.tito.io"}`)

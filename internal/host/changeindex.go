@@ -20,8 +20,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
-	"github.com/carlosframework/platform/internal/domains"
-	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -303,7 +301,8 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 	// scoped pass leaves them out: the serial-triggered full pass, the
 	// instances floor and the backstop's full pass run them.
 	if keep == nil {
-		// Folded once per pass and handed in, never re-read inside the
+		// The deployment's routes are folded once per pass
+		// (aliasPassReporting) and handed in, never re-read inside the
 		// loop: this leg runs on every serial bump (a seconds cadence),
 		// and the fold is a LoadBoxes plus a List plus one Get per edges
 		// file. On a fleet of under a dozen boxes that is a handful of
@@ -311,9 +310,9 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 		// cache would need its own staleness rule, and a STALE route set
 		// is the one thing a security guard must not have. Aliases read
 		// the domain claims, not the record families, so they read the
-		// bucket.
-		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, l.store, time.Now())
-		if err := domains.ReconcileAliases(ctx, l.store, l.reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
+		// bucket. The pass's report feeds the box's domain confirmed time
+		// (edge asset cache design §4.2).
+		if err := aliasPassReporting(ctx, l.store, l.reg, &aliasClaimCache, boxAssetAuthority); err != nil {
 			log.Printf("agent: fast converge alias pass: %v", err)
 		}
 		mark("aliases")

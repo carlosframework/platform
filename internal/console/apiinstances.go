@@ -1443,6 +1443,14 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// everything else before this point.
 	rec.Role = probeRec.Role
 	rec.Replicas = probeRec.Replicas
+	// Every instance record draws its own asset generation at create (edge
+	// asset cache design §6). Drawn here, once, so the seed and import doors
+	// below and the claim path's buildClaim all write this same token.
+	if err := provision.EnsureAssetGen(&rec); err != nil {
+		log.Printf("console: api instances create %s/%s/%s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not create the instance — try again")
+		return
+	}
 	// A static platform host is HA by default. Static is the one serving
 	// class every platform box materializes unconditionally
 	// (provision.everywhereClass): no unit, no process, content read from
@@ -2000,6 +2008,14 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		// here, never stored or echoed (spec §5.2). The plaintext crosses
 		// the wire once, over TLS, the same as a sign-in.
 		Gate *string `json:"gate"`
+		// Assets is the instance's asset-cache opt-out (edge asset cache
+		// design §3.2): "on" follows the release, "off" catches nothing.
+		// Absent leaves the record alone. assetsSwitch (apiassets.go) reads
+		// it and holds the refusal for anything else.
+		Assets *string `json:"assets"`
+		// Message is the caller's optional reason for the change, recorded on
+		// the audit row (checkedActivityMessage owns its refusal).
+		Message string `json:"message"`
 		// RateLimit is the instance's rate-limit settings, replaced whole:
 		// absent (or null) leaves them alone, {} clears them back to the
 		// platform defaults, anything else is the new set (spec §5.2).
@@ -2009,9 +2025,13 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil && req.Gate == nil &&
-		req.RateLimit == nil {
+		req.RateLimit == nil && req.Assets == nil {
 		jsonError(w, http.StatusBadRequest,
 			"nothing to update — send addrs, probe, steering, environment, gate, or a combination")
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
 		return
 	}
 	var probe *provision.Health
@@ -2021,6 +2041,12 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 				`invalid probe — want an object like {"path":"/healthz","status":200} or null to stop probing`)
 			return
 		}
+	}
+	// Before the record is read: a value that is neither on nor off is
+	// refused with nothing read or written.
+	assets, ok := assetsSwitch(w, req.Assets)
+	if !ok {
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
@@ -2081,6 +2107,9 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 			}
 			rec.Gate = h
 		}
+	}
+	if req.Assets != nil {
+		rec.Assets = assets
 	}
 	// Checked here rather than left to ValidateShape so that a value above
 	// the account's plan ceiling is refused in the plan's terms (approved
@@ -2209,11 +2238,16 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	if req.Gate != nil {
 		changed = append(changed, "gate")
 	}
+	if req.Assets != nil {
+		changed = append(changed, "assets")
+	}
 	if req.RateLimit != nil {
 		changed = append(changed, "rate_limit")
 	}
-	s.audit(acct, app, principal, "instance-update",
-		"updated instance "+host+" ("+strings.Join(changed, ", ")+") (cli)")
+	s.auditActivity(acct, app, principal, Activity{
+		Action: "instance-update", TargetType: "instance", Target: host, Message: message,
+		Detail: "updated instance " + host + " (" + strings.Join(changed, ", ") + ") (cli)",
+	})
 	// Strictly after the write landed, and exactly once: the record is what a
 	// box's reconcile leg converges upstreams from (provision.convergeOwned),
 	// so this announcement is what makes the new set live in seconds instead

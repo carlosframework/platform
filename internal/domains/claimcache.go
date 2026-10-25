@@ -78,7 +78,7 @@ const modSettle = 2 * time.Second
 // Claim is a value type with no reference fields, so cached entries cannot
 // be mutated through it.
 func (c *ClaimCache) List(ctx context.Context, s release.Store) ([]Claim, error) {
-	claims, _, err := c.listWithHosts(ctx, s)
+	claims, _, _, err := c.listWithHosts(ctx, s)
 	return claims, err
 }
 
@@ -93,28 +93,38 @@ func claimHostFromKey(key string) string {
 // listing: a body whose GET failed (a transient store error) is missing from
 // the claims, and deciding from those would let a default take the name for
 // that pass — failing open on exactly the blip it should ride out.
-func (c *ClaimCache) listWithHosts(ctx context.Context, s release.Store) ([]Claim, map[string]bool, error) {
+//
+// dropped names the listed keys that produced no claim this pass, for any
+// reason: the GET failed, the object was not there (the fleet door's 404 for
+// a body it will not show, or a claim detached since the listing), the body
+// was unparseable, or its schema is newer than this binary. A claim the pass
+// could not read is a claim it did not decide on; a caller that reports
+// completeness (ReconcileAliasesReport) decides which of them matter. It
+// includes carried-forward entries: a cached skip is still a claim nobody
+// read.
+func (c *ClaimCache) listWithHosts(ctx context.Context, s release.Store) (claims []Claim, hosts map[string]bool, dropped []droppedClaim, err error) {
 	lister, ok := s.(release.ModLister)
 	if c == nil || !ok {
 		keys, err := s.List(ctx, ClaimsPrefix)
 		if err != nil {
-			return nil, nil, fmt.Errorf("domains: list claims: %w", err)
+			return nil, nil, nil, fmt.Errorf("domains: list claims: %w", err)
 		}
-		hosts := make(map[string]bool, len(keys))
-		var claims []Claim
+		hosts = make(map[string]bool, len(keys))
 		for _, key := range keys {
 			hosts[claimHostFromKey(key)] = true
-			if cl, ok, _ := readClaim(ctx, s, key); ok {
+			if cl, ok, _, notFound := readClaimDetail(ctx, s, key); ok {
 				claims = append(claims, cl)
+			} else {
+				dropped = append(dropped, droppedClaim{host: claimHostFromKey(key), notFound: notFound})
 			}
 		}
-		return claims, hosts, nil
+		return claims, hosts, dropped, nil
 	}
 	listed, err := lister.ListMod(ctx, ClaimsPrefix)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	hosts := make(map[string]bool, len(listed))
+	hosts = make(map[string]bool, len(listed))
 	for _, km := range listed {
 		hosts[claimHostFromKey(km.Key)] = true
 	}
@@ -122,7 +132,7 @@ func (c *ClaimCache) listWithHosts(ctx context.Context, s release.Store) ([]Clai
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	next := make(map[string]cachedClaim, len(listed))
-	claims := make([]Claim, 0, len(listed))
+	claims = make([]Claim, 0, len(listed))
 	for _, km := range listed {
 		if hit, ok := c.entries[km.Key]; ok && hit.mod.Equal(km.Mod) {
 			// Carried forward WITHOUT re-checking modSettle: the bound
@@ -131,12 +141,22 @@ func (c *ClaimCache) listWithHosts(ctx context.Context, s release.Store) ([]Clai
 			next[km.Key] = hit
 			if !hit.skipped {
 				claims = append(claims, hit.claim)
+			} else {
+				dropped = append(dropped, droppedClaim{host: claimHostFromKey(km.Key)})
 			}
 			continue
 		}
-		claim, ok, firm := readClaim(ctx, s, km.Key)
+		claim, ok, firm, notFound := readClaimDetail(ctx, s, km.Key)
 		if ok {
 			claims = append(claims, claim)
+		} else {
+			d := droppedClaim{host: claimHostFromKey(km.Key), notFound: notFound}
+			// What an earlier read of this key said, if one was cached: the
+			// only way to know whose claim an unreadable body is.
+			if prev, had := c.entries[km.Key]; had && !prev.skipped {
+				d.account = prev.claim.Account
+			}
+			dropped = append(dropped, d)
 		}
 		if !firm {
 			// The read itself failed. Remembering that would hide a good
@@ -154,7 +174,17 @@ func (c *ClaimCache) listWithHosts(ctx context.Context, s release.Store) ([]Clai
 	// IS the eviction, so a detached claim leaves the cache on the same pass
 	// it leaves the listing, with no separate invalidation to forget.
 	c.entries = next
-	return claims, hosts, nil
+	return claims, hosts, dropped, nil
+}
+
+// droppedClaim is a listed claim key that produced no claim this pass.
+type droppedClaim struct {
+	host string
+	// notFound: the GET answered "does not exist". Every other reason (a
+	// store error, an unparseable body, a newer schema) leaves notFound false.
+	notFound bool
+	// account is the claim's account when an earlier cached read knew it.
+	account string
 }
 
 // Reset drops everything. Nothing in this package needs it; it exists so a

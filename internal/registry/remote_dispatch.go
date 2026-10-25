@@ -55,6 +55,8 @@ type remoteRequest struct {
 	Addrs          string
 	Health         string
 	Steering       string
+	AssetsOff      bool
+	AssetGen       string
 	UpdateSettings string
 	BuildState     string
 	Replicas       string
@@ -242,6 +244,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetUpstreams(q.Host, q.Addr, q.Addrs, q.Health)
 	case "SetSteering":
 		err = r.SetSteering(q.Host, q.Steering)
+	case "SetAssets":
+		err = r.SetAssets(q.Host, q.AssetsOff, q.AssetGen)
 	case "SetUpdateSettings":
 		err = r.SetUpdateSettings(q.Host, q.UpdateSettings)
 	case "SetBuildState":

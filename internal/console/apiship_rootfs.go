@@ -255,6 +255,7 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		Label:     meta.Label,
 		Notes:     meta.Notes,
 		Swap:      meta.Swap,
+		Assets:    meta.Assets, // nil when the meta part carried no key
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), apiShipRootfsStoreTimeout)
 	defer cancel()
@@ -275,7 +276,16 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		if refuseSwapConflict(w, existing.Swap, meta.Swap, ver) {
 			return
 		}
-		writeJSON(w, http.StatusOK, rootfsShipAnswer(ver, existing.Artifacts, existing.Swap, probe))
+		if refuseAssetsConflict(w, existing.Assets, meta.Assets, ver) {
+			return
+		}
+		// The binary path's re-ship short-circuit: the stored folders are
+		// echoed and the backfill runs again, so a re-ship finishes one that
+		// failed part way.
+		if !s.mintShippedAssets(ctx, w, acct.Sqid, app, existing.Assets) {
+			return
+		}
+		writeJSON(w, http.StatusOK, rootfsShipAnswer(ver, existing.Artifacts, existing.Swap, existing.Assets, probe))
 		return
 	}
 	// The first-ship slot. Plan 4 Task 5 puts its first-rootfs-ship
@@ -299,7 +309,10 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		Action: "ship", TargetType: "release", Target: ver, Message: req.message,
 		Detail: "shipped " + ver + " (cli, rootfs)",
 	})
-	writeJSON(w, http.StatusCreated, rootfsShipAnswer(ver, m.Artifacts, m.Swap, probe))
+	if !s.mintShippedAssets(ctx, w, acct.Sqid, app, m.Assets) {
+		return
+	}
+	writeJSON(w, http.StatusCreated, rootfsShipAnswer(ver, m.Artifacts, m.Swap, m.Assets, probe))
 }
 
 // spoolRootfsPart copies the image part to spool, hashing as it writes and
@@ -352,14 +365,16 @@ func (s spoolFile) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// rootfsShipAnswer is a rootfs ship's answer, in the binary path's shape.
-func rootfsShipAnswer(ver string, artifacts map[string]release.Artifact, swap, probe string) map[string]any {
+// rootfsShipAnswer is a rootfs ship's answer, in the binary path's shape,
+// echoing the stored asset folders as that path does.
+func rootfsShipAnswer(ver string, artifacts map[string]release.Artifact, swap string, assets *release.Assets, probe string) map[string]any {
 	out := make(map[string]any, len(artifacts))
 	for name, a := range artifacts {
 		out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 	}
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
 	addSwapEcho(body, swap)
+	addAssetsEcho(body, assets)
 	addBuildProbe(body, probe)
 	return body
 }

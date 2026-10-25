@@ -166,6 +166,13 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 	rec := c.rec
 	rec.Seed = &provision.SeedSource{ID: id, Kind: seeds.KindImport, SHA256: imp.SHA256, Bytes: imp.Bytes,
 		State: seeds.StateAwaitingUpload, By: c.principal, At: time.Now().UTC(), Replaces: imp.Replaces, VerifyHash: hash}
+	// The create door drew the record's asset generation; this keeps it, and
+	// draws one only for a record that reached here without.
+	if err := provision.EnsureAssetGen(&rec); err != nil {
+		log.Printf("console: import %s: asset generation: %v", host, err)
+		jsonError(w, http.StatusBadGateway, importFailed)
+		return
+	}
 	// Not the request's cancellation: a client leaving now must not turn a
 	// write that landed into an error.
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)

@@ -88,6 +88,12 @@ type edgeHost struct {
 	// that predates it. Two files claiming one host are settled by the
 	// higher stamp on the edge (homemap.go foldHomes).
 	Stamp int64 `json:"stamp,omitempty"`
+	// Assets is the host's asset-cache block (edge asset cache design §4.1):
+	// the path prefixes its serving builds declare, the instance's asset
+	// generation and the host's authority time. Published only by an armed
+	// box (CARLOS_ASSET_CACHE=1) for a host assetPolicy says catches.
+	// Additive (omitempty): a file without it parses byte-identically.
+	Assets *edgeAssets `json:"assets,omitempty"`
 }
 
 // hostOwner folds the owners of every route served under one hostname. Any
@@ -407,7 +413,7 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 // period stale. On every other pass a headroom change alone is not a
 // reason to write.
 func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool) error {
-	return edgesFileWriteClaims(ctx, s, reg, ident, eip, last, refresh, nil)
+	return edgesFileWriteClaims(ctx, s, reg, ident, eip, last, refresh, nil, nil)
 }
 
 // errBoxAddressesUnknown fails an edges file pass whose address source could
@@ -417,8 +423,19 @@ var errBoxAddressesUnknown = errors.New("edges file: the box's addresses could n
 // edgesFileWriteClaims is edgesFileWrite with the claim reader region HA
 // adds (edgesclaims.go). claims is nil unless CARLOS_REGION_HA is on, and
 // nil publishes exactly what edgesFileWrite always has.
-func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims) error {
+//
+// assets is the box's asset-cache policy, nil unless CARLOS_ASSET_CACHE=1;
+// nil publishes no assets blocks and reads no manifests (edge asset cache
+// design §4.1).
+func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims, assets *assetPolicy) error {
 	box := ident.Box
+	// The authority clocks are copied before any registry read (see
+	// assetClocks): the rows read below are then at least as new as the
+	// times published with them.
+	var clocks assetClocks
+	if assets != nil {
+		clocks = assets.auth.snapshot()
+	}
 	routes, err := reg.List()
 	if err != nil {
 		return fmt.Errorf("edges: list: %w", err)
@@ -481,6 +498,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	paths, err := reg.ListPaths()
 	if err != nil {
 		return fmt.Errorf("edges: list paths: %w", err)
+	}
+	if assets != nil && assets.betweenReads != nil {
+		assets.betweenReads()
 	}
 	owners := servedOwners(routes, hosts, paths)
 	for host, h := range hosts {
@@ -632,6 +652,43 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app, Stamp: stamp}
 	}
 
+	// Asset-cache blocks (edge asset cache design §3.3, §4.1), last, over the
+	// finished map: a host the claims withheld, an alias not yet pointing and
+	// a catch-all key are not in it, or are refused by the rule. An alias
+	// takes its primary's block and at. The manifest cache keeps only the
+	// builds the local routes reference, pruned whatever this pass decides.
+	//
+	// The rows above came from separate reads. If a records or alias pass
+	// was running, or started or finished, between the clocks copy and the
+	// last read (settled), they may join one table's state from before the
+	// pass with another's from after it, which neither allowed; such a pass
+	// decides nothing and republishes the blocks this process last wrote,
+	// with their old at, and the loop tries again on the next tick.
+	settled := false
+	if assets != nil {
+		settled = assets.auth.settled(clocks)
+		in := newAssetInputs(routes, hosts, paths, aliases, owners)
+		for host, h := range hosts {
+			if !settled {
+				if b, ok := assets.withheld(host, h); ok {
+					h.Assets = b
+					hosts[host] = h
+				}
+				continue
+			}
+			if a, ok := assets.decide(ctx, in, clocks, host, false); ok {
+				h.Assets = &edgeAssets{Paths: a.Paths, Gen: a.Gen, At: a.At.Unix()}
+				hosts[host] = h
+			}
+		}
+		assets.manifests.prune(assets.keepBuilds(routes))
+		// The home's own catch (For, Declared) answers from the last
+		// settled decision; only a settled pass replaces it.
+		if settled {
+			assets.publishSnapshot(ctx, routes, paths, aliases, clocks)
+		}
+	}
+
 	var private BoxAddresses
 	if claims != nil && claims.addrs != nil {
 		// Region HA spec 2 §6 (A1-12): publish only what the box's address
@@ -663,7 +720,22 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	if err != nil {
 		return fmt.Errorf("edges: marshal: %w", err)
 	}
-	if bytes.Equal(gate, *last) && !(refresh && f.Headroom != nil) {
+	// An at that advanced by less than assetRewriteAfter is not, by itself,
+	// a reason to write (design §4.2: about three extra PUTs an hour). The
+	// comparison holds such an at at its last written value; a write carries
+	// the current one.
+	cmp := gate
+	if assets != nil {
+		held := gateCopy
+		held.Hosts = heldAssetAts(gateCopy.Hosts, *last)
+		if cmp, err = json.Marshal(held); err != nil {
+			return fmt.Errorf("edges: marshal: %w", err)
+		}
+	}
+	if bytes.Equal(cmp, *last) && !(refresh && f.Headroom != nil) {
+		if assets != nil {
+			assets.passDone(clocks, settled, false, nil)
+		}
 		return nil
 	}
 
@@ -676,6 +748,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		return err
 	}
 	*last = gate
+	if assets != nil {
+		assets.passDone(clocks, settled, true, f.Hosts)
+	}
 	return nil
 }
 
@@ -799,7 +874,14 @@ func edgesFileSecretsFP(getenv func(string) string) string {
 // Platform-box job, retentionLoop's rules: skipped on fleet boxes, disabled
 // with a log line when there is no deployment bucket. Single-box deployments:
 // the file is published and nothing reads it yet.
-func edgesFileLoop(reg *registry.Registry) {
+//
+// With CARLOS_ASSET_CACHE=1 the file carries each catching host's assets
+// block (edge asset cache design §4.1), and two more things make a pass due:
+// a change in any local route's serving build (sb, the activator's
+// ServingGen; a generation switch changes no registry row), and an assets
+// rewrite coming due (assetPolicy.rewriteDue: a published at would advance
+// by 20 minutes or more, or the authority clocks first became known).
+func edgesFileLoop(reg *registry.Registry, sb servingBuild) {
 	ctx := context.Background()
 	if shouldSkipPublisherElection(os.Getenv) {
 		log.Printf("agent: edges file loop is a platform-box job — skipped on a fleet box")
@@ -860,6 +942,13 @@ func edgesFileLoop(reg *registry.Registry) {
 			return hostclaim.Read(ctx, store, host)
 		})
 	}
+	// The asset cache's publication (design §4.1): nil, and so nothing at
+	// all, unless the box is armed. The manifests are read from this loop's
+	// store handle, the deployment bucket.
+	assets := armAssetPolicy(os.Getenv, reg, boxAssetAuthority, newAssetManifestCache(store), sb)
+	if assets != nil {
+		log.Printf("agent: edges file publishes asset-cache blocks (CARLOS_ASSET_CACHE=1)")
+	}
 	log.Printf("agent: edges file loop armed (5min + jitter, and %s after a registry change, %s)", edgesFileWatchInterval, edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)
 	sched := newEdgesFileSchedule(time.Now(), func() time.Duration {
@@ -885,7 +974,11 @@ func edgesFileLoop(reg *registry.Registry) {
 		} else {
 			fpErrs = 0
 		}
-		if !state.due(now, fp, err == nil) {
+		key := fp
+		if assets != nil && err == nil {
+			key = edgesChangeKey(fp, assets.servingDigest())
+		}
+		if !state.dueWith(now, key, err == nil, assets.rewriteDue()) {
 			continue
 		}
 		if state.timed() {
@@ -896,7 +989,7 @@ func edgesFileLoop(reg *registry.Registry) {
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
 		ident = withSeedsFields(ident, dataDir, optDir)
-		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims)
+		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims, assets)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an
 			// outage) is retried on a backoff, and each retry must not be a

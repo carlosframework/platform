@@ -583,6 +583,16 @@ func ListClaims(ctx context.Context, s release.Store) ([]Claim, error) {
 // of what counts as a claim — which would show up as a hostname that appears
 // on a cached read and vanishes on an uncached one.
 func readClaim(ctx context.Context, s release.Store, key string) (c Claim, ok, firm bool) {
+	c, ok, firm, _ = readClaimDetail(ctx, s, key)
+	return c, ok, firm
+}
+
+// readClaimDetail is readClaim plus notFound: the GET said the object does
+// not exist. That is the one failure the fleet store door uses on purpose (a
+// foreign account's or a pending claim's body is a 404 behind a listing that
+// shows its name), so a caller that reports completeness needs it apart from
+// a store error, an unparseable body or a schema this binary cannot read.
+func readClaimDetail(ctx context.Context, s release.Store, key string) (c Claim, ok, firm, notFound bool) {
 	raw, _, err := s.Get(ctx, key)
 	if err != nil {
 		// Not-found is quiet: a claim detached between the listing and this
@@ -592,17 +602,17 @@ func readClaim(ctx context.Context, s release.Store, key string) (c Claim, ok, f
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("domains: claim %s: %v", key, err)
 		}
-		return Claim{}, false, false
+		return Claim{}, false, false, errors.Is(err, os.ErrNotExist)
 	}
 	if err := json.Unmarshal(raw, &c); err != nil {
 		log.Printf("domains: claim %s: unparseable: %v", key, err)
-		return Claim{}, false, true
+		return Claim{}, false, true, false
 	}
 	if c.Schema > 1 {
 		log.Printf("domains: claim %s: schema %d is newer than this binary understands, skipping", key, c.Schema)
-		return Claim{}, false, true
+		return Claim{}, false, true, false
 	}
-	return c, true, true
+	return c, true, true, false
 }
 
 // hostLabelRe mirrors provision.labelRe (which itself mirrors

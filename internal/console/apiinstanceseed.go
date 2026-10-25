@@ -333,6 +333,13 @@ func (s *Server) beginFrom(w http.ResponseWriter, r *http.Request, c seedCreate,
 	rec := c.rec
 	rec.Seed = &provision.SeedSource{ID: id, Kind: seeds.KindReplica, From: source, State: seeds.StateReserving,
 		By: c.principal, At: time.Now().UTC()}
+	// The create door drew the record's asset generation; this keeps it, and
+	// draws one only for a record that reached here without.
+	if err := provision.EnsureAssetGen(&rec); err != nil {
+		log.Printf("console: from %s: reserve %s: %v", source, host, err)
+		jsonError(w, http.StatusBadGateway, failed)
+		return nil
+	}
 	// Not the request's cancellation: a client leaving now must not turn a
 	// write that landed into an error, which would answer 502 and start no
 	// copy while the reserving record held the host.

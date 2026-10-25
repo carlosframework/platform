@@ -224,6 +224,8 @@ off is the point of having one: ship mints the next iteration under it. Use
 is one line for humans and shows up in `carlos releases` and in the console,
 so write it for the person doing a rollback at 2am.
 
+`--assets` names a folder your build writes its files to, for example `/assets/`. Repeat it for up to 8 folders. Each must start and end with `/`, be at most 128 bytes, and contain none of `%`, `?`, `#`, `*` or `..`. `/` alone is refused, because it would keep copies of every page. No folder may sit inside another. A static site cannot use it, because a static site is already served from every region. The folders belong to the release, so a rollback to an older build uses the folders that build declared.
+
 ### carlos promote
 
 Points a channel at a version you have already shipped.
@@ -318,6 +320,8 @@ When `carlos deploy` creates your first app, it sends your timezone so the
 console can pick the region nearest you, and prints the choice. `--region
 <code>` chooses instead. On an app that already exists, `--region` must
 match the app's region, or deploy stops before shipping anything.
+
+`carlos deploy` takes the same repeatable `--assets` flag and passes it to the ship. Save the list as `"assets": ["/assets/"]` in `.carlos/config` and a bare `carlos deploy` declares it on every release. A flag on the command line replaces the saved list for that run, and `--no-assets` ships with none. A release that declares no folders gets no copies, so deploying a build without them turns copying off for that build. `--assets` and `--no-assets` cannot be given together.
 
 `--temporary` creates a new app for a static site that cleans up after
 itself. It is named `tmp-` plus six random letters and digits, or
@@ -1035,6 +1039,14 @@ Asks the instance's box to install the newest build it considers ready, even wit
 carlos instances update a.shop.example.com
 ```
 
+### carlos instances set-assets
+
+Turns asset copying on or off for one instance. `off` means requests for its asset files always reach the app, which helps while you are debugging. `on` goes back to following the folders its release declares. An instance follows its release until you set it.
+
+```sh
+carlos instances set-assets --app shop a.shop.example.com off
+```
+
 ### carlos sidecars
 
 A sidecar is a member that nothing can dial: a process the platform runs for
@@ -1243,6 +1255,17 @@ fetches beside `managed_domains`, so a change lands on its next poll — no
 restart, no environment edit, no root-owned file on an edge box. Setting is
 an admin-role write and every change is audited under the app's Activity;
 the app's own instance credential can read the flags but never set them.
+
+### carlos assets
+
+Throws away or inspects the copies that servers keep of an app's asset files. `carlos assets purge --app shop` makes every instance of the app forget what it has saved, so the next request for each file goes to the app. If it stops part way it names the instances that did not change, and running it again finishes the job. `carlos assets status --app shop` lists each instance with the folders its release declares, whether asset copying is on, and the generation the purge has reached. Copies are only kept for folders the release declares with `--assets`.
+
+A purge reaches every server that can read the platform's storage within a minute. A server that cannot stops serving the app's saved asset files within an hour.
+
+```sh
+carlos assets purge --app shop
+carlos assets status --app shop
+```
 
 ### carlos gate
 

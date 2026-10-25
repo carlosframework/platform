@@ -80,6 +80,8 @@ func main() {
 		runDomains(args)
 	case "features":
 		runFeatures(args)
+	case "assets":
+		runAssets(args)
 	case "gate":
 		runGate(args)
 	case "ratelimit":
@@ -267,8 +269,8 @@ Your apps — ship and run software on a CARLOS deployment
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete |
-                   set-upstreams | set-channel — set-channel is the only
-                   door onto which channel a route follows
+                   set-upstreams | set-channel | set-assets — set-channel is
+                   the only door onto which channel a route follows
   sidecars        a process nothing dials, one per enrolled member: enable |
                    create | ls | wake | rm | logs
   steering        opt an instance into DNS latency steering, or back off —
@@ -279,6 +281,7 @@ Your apps — ship and run software on a CARLOS deployment
                    attach | detach | list
   features        an app's own feature flags, stored and served by the
                    platform, never interpreted: set | list
+  assets          the copies servers keep of an app's asset files: purge | status
   gate            a shared password in front of an app's hostnames
   ratelimit       per-client limits on an app's instances
   logs            an app's merged log timeline: its own output plus platform

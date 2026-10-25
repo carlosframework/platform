@@ -27,3 +27,5 @@ plan14-root-reads-plans-4b-after-grace.tsv	0c4eabfe38e12b098285bdeb5ceb0b16e5333
 plan14-root-reads-certwarm-wake.tsv	91204fcbc484343c03bd5ae69e3084055bc519a5b317e2ae3dc49880080764e2
 plan14-root-reads-static-sweep-new.tsv	5f9f8435788e8bdaa965e1dc68cfccd5264b2b2121366ec73004b9ca3cb48ecb
 plan14-root-reads-static-sweep.tsv	5f9f8435788e8bdaa965e1dc68cfccd5264b2b2121366ec73004b9ca3cb48ecb
+plan14-root-reads-edge-asset-cache-1-decisions.tsv	018230518ae9b9b3e8df2f651354f3955076046c15197838ae6a8a6903ab0250
+plan14-root-reads-edge-asset-cache-1.tsv	1199c91ebbfb03869e89d06798176598526e818d28c3032da070b1d4a4532b84

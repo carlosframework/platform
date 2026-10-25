@@ -832,7 +832,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		}
 		go retentionLoop(reg, collectBuildStates)
 		go registrySnapshotLoop(reg)
-		go edgesFileLoop(reg)
+		go edgesFileLoop(reg, servingBuildOf(svc))
 		// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
 		// with CARLOS_REGION_HA on. See boxrecord.go.
 		go boxRecordLoop()
@@ -1015,6 +1015,51 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if stopHousekeeper != nil {
 		stopHousekeeper()
 	}
+}
+
+// servingBuildOf is the edges file writer's view of the activator (edge asset
+// cache design §4.1): the build host's current generation runs, from
+// ServingGen, on a box with generations on; always false otherwise, and false
+// for a host with no live generation (asleep or waking), which then
+// publishes its installed build's paths alone.
+func servingBuildOf(svc *activator.Service) servingBuild {
+	if svc == nil || !svc.GenerationsOn() {
+		return noServingBuild
+	}
+	return func(host string) (string, bool) {
+		g, ok := svc.ServingGen(host)
+		if !ok || g.Build == "" {
+			return "", false
+		}
+		return g.Build, true
+	}
+}
+
+// aliasPassMu serializes the two alias legs (the fast converge pass and the
+// five-minute instances pass). They read and rewrite the same three tables,
+// and the domain confirmed time assumes passes finish in the order they
+// started: an older pass finishing after a newer one could write rows older
+// than the time the newer one recorded.
+var aliasPassMu sync.Mutex
+
+// aliasPassReporting is one ReconcileAliases pass, the way both alias legs
+// run it, reporting to auth (edge asset cache design §4.2). The deployment
+// route set is folded once per pass and a partial fold is carried into the
+// report; the pass's start time, taken before either read, becomes the
+// domain confirmed time when the report says complete. The pass is marked
+// running for its whole length (passBegin, passEnd), so an asset decision
+// that overlaps it withholds rather than mixing its writes. The error is the
+// pass's own, for the caller to log as before.
+func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority) error {
+	aliasPassMu.Lock()
+	defer aliasPassMu.Unlock()
+	start := auth.passBegin()
+	defer auth.passEnd()
+	deploymentRoutes, routesWhole := edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
+	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole}
+	err := domains.ReconcileAliasesReport(ctx, store, reg, time.Now, deploymentRoutes, cache, &rep)
+	auth.aliasPass(start, rep)
+	return err
 }
 
 // statusSocketProbe is the kernel-table probe the status loop hands
@@ -1615,8 +1660,21 @@ func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Reg
 // agent, a box's own worker in a test. A nil worker, or one on a box that
 // cannot take part in an offline move, adds nothing.
 func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig, w *movesWorker) error {
+	return reconcileSerializedAuth(ctx, s, reg, cfg, w, boxAssetAuthority)
+}
+
+// reconcileSerializedAuth is reconcileSerializedWith reporting to auth, the
+// box's asset authority (edge asset cache design §4.2): every app the
+// instance pass read completely and applied gets the pass's START time as its
+// records confirmed time, taken before the pass refreshes the record view or
+// reads anything, because a record written while the pass ran may not have
+// been seen. The report is fresh per pass (ReconcileReport is overwritten).
+// Sidecar records decide no host's catch: sidecars are never published.
+func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig, w *movesWorker, auth *assetAuthority) error {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
+	start := auth.passBegin()
+	defer auth.passEnd() // after the sidecar pass's writes too
 	// With the change index armed, the record walks below read the record
 	// view's snapshot, refreshed here under reconcileMu so a pass's snapshot
 	// is never older than the previous pass's (S3 change-index design §4.3).
@@ -1658,10 +1716,12 @@ func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry
 	// Runs ride this pass's record reads (run spec §5.2): the worker notes
 	// every in-scope record with a run, and acts after the pass.
 	cfg = withRunsHook(cfg)
-	return errors.Join(
-		provision.Reconcile(ctx, rs, reg, cfg),
-		provision.ReconcileSidecars(ctx, rs, reg, cfg),
-	)
+	var rep provision.ReconcileReport
+	instances := cfg
+	instances.Report = &rep
+	err := provision.Reconcile(ctx, rs, reg, instances)
+	auth.recordsPass(start, rep)
+	return errors.Join(err, provision.ReconcileSidecars(ctx, rs, reg, cfg))
 }
 
 // bounce builds the restart callback SyncExec calls for a route whose
@@ -3625,8 +3685,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 		plansPass(ctx, store, reg, os.Getenv)
 		runMovesPass(ctx, store)
 		runRunsPass(ctx)
-		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
-		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
+		if err := aliasPassReporting(ctx, store, reg, &aliasClaimCache, boxAssetAuthority); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
 		}
 		if !isFleetBox {

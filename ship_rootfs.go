@@ -37,7 +37,7 @@ var shipRootfsExcludedFlags = []string{"kind", "target", "capabilities", "progra
 // refuses rather than ignores (RFS-1-C89): a check ships nothing, and a flag
 // that seems to take effect but does not would say otherwise.
 var shipCheckExcludedFlags = []string{
-	"app", "version", "label", "notes", "notes-file", "swap",
+	"app", "version", "label", "notes", "notes-file", "swap", "assets",
 	"console", "destination", "account", "account-id", "registry",
 	"message", "no-prompt",
 }
@@ -67,6 +67,7 @@ type rootfsShipOpts struct {
 	hibernate, jit, check        bool
 	app, ver, label, notes, swap string
 	notesFile, console           string
+	assets                       []string // --assets; nil when not given
 	acctRaw, acctIDRaw           *string
 	acctOf                       func() string
 	messageFlags                 mutationMessageFlags
@@ -173,6 +174,10 @@ func runShipRootfs(fs *flag.FlagSet, o rootfsShipOpts) {
 		if err := validSwapFlag(o.swap); err != nil {
 			log.Fatal(err)
 		}
+		// The binary path's gate, before anything is built or sent.
+		if err := checkShipAssets(release.KindRootfs, o.assets); err != nil {
+			log.Fatal(err)
+		}
 		if sess != nil {
 			if o.message, err = resolveMutationMessage(fs, o.messageFlags); err != nil {
 				log.Fatal(err)
@@ -182,6 +187,7 @@ func runShipRootfs(fs *flag.FlagSet, o rootfsShipOpts) {
 			o.acct = resolvedAccount(sess, o.acctRaw, o.acctIDRaw)
 			o.app = resolvedApp(sess, o.acct, o.app, shipRootfsUsage)
 			sess.shipSwap = o.swap
+			sess.shipAssets = o.assets
 			o.sess = sess
 		} else {
 			// Minted now, not after the build: a mint refusal exits.
@@ -267,6 +273,8 @@ func shipRootfsRun(ctx context.Context, o rootfsShipOpts) error {
 		Label:     o.label,
 		Notes:     o.notes,
 		Swap:      o.swap,
+		// nil when --assets was not given: omitempty keeps the bytes as before.
+		Assets: shipAssetsBlock(o.assets),
 	}
 	// Refused before a byte is written; ShipSpooled checks again at
 	// publication, which is the check that counts.
@@ -280,7 +288,7 @@ func shipRootfsRun(ctx context.Context, o rootfsShipOpts) error {
 	if o.swap == release.DemandHold {
 		mutedf(stdout, shipHoldNote)
 	}
-	return nil
+	return directShipAssetGens(ctx, o.st, o.acctName, o.app, m.Assets)
 }
 
 // shipRootfsStopSignals end a rootfs ship early: Ctrl-C, a supervisor's

@@ -26,6 +26,10 @@ var deployDoors = []string{
 	"GET /api/cli/apps/{account}/{app}/pending",
 	"GET /api/cli/apps/{account}/{app}/instances", // R6: carlos deploy
 	"GET /api/cli/apps/{account}/{app}/regions",   // R6: carlos deploy --region
+	// Edge asset cache §6: a pipeline that ships may purge what it shipped
+	// and read where the purge has reached.
+	"POST /api/cli/apps/{account}/{app}/assets/purge",
+	"GET /api/cli/apps/{account}/{app}/assets",
 }
 
 func TestDeployReachesExactlyItsDoors(t *testing.T) {

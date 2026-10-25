@@ -1,6 +1,45 @@
 package edgesfile
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+// TestParseKeepsAssets reads the golden host entry the real writer produced
+// (internal/host TestPublishesAssetsForAnArmedHome pins the same bytes), so
+// the writer and this reader share one shape. A file without the block, which
+// is every file an unarmed box writes, parses with a nil Assets.
+//
+// Not acceptance: the golden bytes are the real writer's, but the file around
+// them is assembled here; internal/host's TestPublishesAssetsForAnArmedHome
+// drives the production writer.
+func TestParseKeepsAssets(t *testing.T) {
+	golden, err := os.ReadFile(filepath.Join("testdata", "assets-host.golden.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"shop.example.com":` + string(golden) +
+		`,"plain.example.com":{"role":"home","platform":false}}}`
+	f, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	a := f.Hosts["shop.example.com"].Assets
+	if a == nil {
+		t.Fatal("shop.example.com lost its assets block")
+	}
+	if want := []string{"/_app/immutable/", "/assets/"}; !slices.Equal(a.Paths, want) {
+		t.Fatalf("paths = %v, want %v", a.Paths, want)
+	}
+	if a.Gen != "0123456789abcdef" || a.At != 1792832400 {
+		t.Fatalf("assets = %+v", *a)
+	}
+	if p := f.Hosts["plain.example.com"].Assets; p != nil {
+		t.Fatalf("a host without the block parsed %+v", *p)
+	}
+}
 
 func TestParseReadsTheWireShape(t *testing.T) {
 	f, err := Parse([]byte(`{"v":1,"box":"annie","eip":"1.1.1.1","region":"eu-west-1",` +

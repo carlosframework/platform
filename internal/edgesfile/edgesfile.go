@@ -62,6 +62,21 @@ type Host struct {
 	// #305): the key is "*.<parent>". With Role RoleHome the box also serves
 	// the catch-all; with any other role it is the cert half alone.
 	Wildcard bool `json:"wildcard"`
+	// Assets is the host's asset-cache block (edge asset cache design §4.1),
+	// in the shape internal/host's edgeAssets writes, pinned by
+	// testdata/assets-host.golden.json. Additive: nil on a file without it,
+	// which includes every file an unarmed box writes.
+	Assets *HostAssets `json:"assets,omitempty"`
+}
+
+// HostAssets is the decoded assets block: the path prefixes the host's
+// serving builds declare, the instance's asset generation, and the host's
+// authority time in Unix seconds. A reader serves nothing for a host whose
+// At is over an hour old (design §4.2).
+type HostAssets struct {
+	Paths []string `json:"paths"`
+	Gen   string   `json:"gen"`
+	At    int64    `json:"at"`
 }
 
 // File is one box's published file.

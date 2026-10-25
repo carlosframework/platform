@@ -103,12 +103,17 @@ func TestAPIInstanceEnableChain(t *testing.T) {
 	if got == nil {
 		t.Fatalf("the enabled app's record never materialized as a route")
 	}
+	if !assetGenRE.MatchString(got.AssetGen) {
+		t.Fatalf("minted route AssetGen = %q, want the record's 16 lowercase hex generation", got.AssetGen)
+	}
 	want := registry.Route{
 		Host: host, Slug: "hub", Kind: "instance",
 		Socket: provision.DefaultSocket(host), DBPath: provision.DefaultDBPath(dataDir, host),
 		App: "hub", Account: sqid, Channel: "beta",
 		Hibernate: true, Provisioned: true, Status: "ready",
 		CreatedAt: got.CreatedAt,
+		// The record's asset generation, drawn at create, reaches the route.
+		AssetGen: got.AssetGen,
 	}
 	if *got != want {
 		t.Fatalf("minted route =\n %+v\nwant\n %+v", *got, want)

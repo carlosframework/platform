@@ -87,6 +87,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		BuildState:     `{"known":true,"state":{"schema":1,"last_executed":"bs345"}}`,
 		SeedSource:     `{"id":"sd_aaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"replica","state":"ready"}`,
 		ImportGate:     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		AssetsOff:      true,
+		AssetGen:       "0123456789abcdef",
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)
@@ -2947,5 +2949,197 @@ func TestGoodBuildMovesTheSnapshotFingerprint(t *testing.T) {
 	}
 	if before == after {
 		t.Fatal("a new good build did not move the snapshot fingerprint")
+	}
+}
+
+func TestSetAssetsRoundTrips(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetAssets("shop.example.com", true, "0123456789abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("shop.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.AssetsOff || got.AssetGen != "0123456789abcdef" {
+		t.Fatalf("AssetsOff = %v, AssetGen = %q, want true and the token", got.AssetsOff, got.AssetGen)
+	}
+	// Both columns move together and clear together.
+	if err := reg.SetAssets("shop.example.com", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = reg.Get("shop.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got.AssetsOff || got.AssetGen != "" {
+		t.Fatalf("AssetsOff = %v, AssetGen = %q after clearing, want false and empty", got.AssetsOff, got.AssetGen)
+	}
+	if err := reg.SetAssets("nope.example.com", true, "x"); err == nil {
+		t.Fatal("SetAssets on an unmatched host: want error, got nil")
+	}
+}
+
+// TestUpsertKeepsAssetColumnsWhenIncomingNamesNone: an Upsert whose literal
+// carries no asset generation (a bare `carlos add` over an existing host)
+// must not clear the opt-out or the generation.
+func TestUpsertKeepsAssetColumnsWhenIncomingNamesNone(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready", AssetsOff: true, AssetGen: "0123456789abcdef"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("shop.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.AssetsOff || got.AssetGen != "0123456789abcdef" {
+		t.Fatalf("AssetsOff = %v, AssetGen = %q, want the stored values kept", got.AssetsOff, got.AssetGen)
+	}
+	// A literal that does name a generation replaces both.
+	if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready", AssetGen: "fedcba9876543210"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = reg.Get("shop.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got.AssetsOff || got.AssetGen != "fedcba9876543210" {
+		t.Fatalf("AssetsOff = %v, AssetGen = %q, want false and the new token", got.AssetsOff, got.AssetGen)
+	}
+}
+
+// TestFingerprintSeesAssetColumns: unlike steering, the asset opt-out and
+// generation change what the edge publishes and serves, so each moves the
+// reload fingerprint. A registry that never set either digests exactly as it
+// did before the columns existed.
+func TestFingerprintSeesAssetColumns(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp := func() string {
+		t.Helper()
+		v, err := reg.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	base := fp()
+	if err := reg.SetAssets("shop.example.com", false, "0123456789abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	withGen := fp()
+	if withGen == base {
+		t.Fatal("Fingerprint did not move on an asset generation change")
+	}
+	if err := reg.SetAssets("shop.example.com", false, "fedcba9876543210"); err != nil {
+		t.Fatal(err)
+	}
+	withOther := fp()
+	if withOther == withGen {
+		t.Fatal("Fingerprint did not move on a changed asset generation")
+	}
+	if err := reg.SetAssets("shop.example.com", true, "fedcba9876543210"); err != nil {
+		t.Fatal(err)
+	}
+	if fp() == withOther {
+		t.Fatal("Fingerprint did not move on an opt-out change")
+	}
+	if err := reg.SetAssets("shop.example.com", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := fp(); got != base {
+		t.Fatalf("Fingerprint after clearing = %s, want the original %s: unset columns must not change the digest", got, base)
+	}
+}
+
+// TestSnapshotFingerprintSeesAssetColumns: the restore surface reproduces the
+// asset columns, and a registry that never set them digests as before.
+func TestSnapshotFingerprintSeesAssetColumns(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	base, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetAssets("shop.example.com", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	off, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off == base {
+		t.Fatal("SnapshotFingerprint did not move on an opt-out")
+	}
+	if err := reg.SetAssets("shop.example.com", false, "0123456789abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen == base || gen == off {
+		t.Fatal("SnapshotFingerprint did not move on an asset generation")
+	}
+	if err := reg.SetAssets("shop.example.com", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.SnapshotFingerprint(); got != base {
+		t.Fatal("SnapshotFingerprint after clearing differs from the original")
+	}
+}
+
+// TestUpsertAssetColumnsDoNotSurviveTenantChange: the keep-when-omitted rule
+// holds only for the same tenant. A literal that moves the hostname to
+// another account or another app takes the incoming asset columns, empty
+// included, so the new tenant starts with an empty generation (which
+// publishes nothing) and no opt-out.
+func TestUpsertAssetColumnsDoNotSurviveTenantChange(t *testing.T) {
+	for name, next := range map[string]Route{
+		"another account": {Host: "shop.example.com", Kind: "instance", Status: "ready", Account: "xyz", App: "shop"},
+		"another app":     {Host: "shop.example.com", Kind: "instance", Status: "ready", Account: "abc", App: "blog"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reg := openTestRegistry(t)
+			if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Account: "abc", App: "shop", AssetsOff: true, AssetGen: "0123456789abcdef"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.Upsert(next); err != nil {
+				t.Fatal(err)
+			}
+			got, err := reg.Get("shop.example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.AssetsOff || got.AssetGen != "" {
+				t.Fatalf("AssetsOff = %v, AssetGen = %q, want false and empty: the replacement tenant must not inherit them", got.AssetsOff, got.AssetGen)
+			}
+		})
+	}
+	// The same tenant re-upserting with no generation still keeps both.
+	reg := openTestRegistry(t)
+	base := Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Account: "abc", App: "shop", AssetsOff: true, AssetGen: "0123456789abcdef"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	same := base
+	same.AssetsOff, same.AssetGen = false, ""
+	if err := reg.Upsert(same); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("shop.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.AssetsOff || got.AssetGen != "0123456789abcdef" {
+		t.Fatalf("AssetsOff = %v, AssetGen = %q, want the same tenant's values kept", got.AssetsOff, got.AssetGen)
 	}
 }

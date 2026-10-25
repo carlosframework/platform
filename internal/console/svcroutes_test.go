@@ -624,6 +624,12 @@ var exemptFromLegacyPin = map[string]bool{
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/import/stopped": true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit":  true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort":   true,
+	// The asset status read (edge asset cache design §6) is new access for
+	// every app role: it did not exist before service principals, and it
+	// discloses only the app's own instance records and what their homes
+	// published, which the instance list and GET .../instances/{host} the
+	// role already reaches carry most of.
+	"GET /api/cli/apps/{account}/{app}/assets": true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec

@@ -1,0 +1,34 @@
+package edge
+
+import "time"
+
+// HostAssets is one hostname's asset-cache answer (edge asset cache design
+// §4.1, §4.2): the one app that owns everything served under the name, the
+// URL path prefixes its serving builds declare, the instance's asset
+// generation, and the host's authority time. At is the last moment the home
+// box knew every input of the catch decision for the host was complete and
+// applied; a reader serves nothing for a host whose At is over an hour old.
+//
+// A far edge builds these from the edges files it folds; the home box builds
+// them from its own registry through LocalAssets.
+type HostAssets struct {
+	Account, App string
+	Paths        []string
+	Gen          string
+	At           time.Time
+}
+
+// LocalAssets is the home box's own view (design §4.2: "a box serves and
+// fills its own routes' caught paths under the same rule, against its own
+// confirmed time"). It is declared here for the reason Activator is:
+// internal/host implements it and imports this package, never the reverse.
+//
+// For answers for a hostname this box serves, with the one-hour freshness
+// rule already applied, so false means "catch nothing for this host now".
+// Declared reports whether build's declared paths hold a prefix of path for
+// the app host belongs to; it never reads the bucket, and a build whose
+// declaration the box has not read answers false.
+type LocalAssets interface {
+	For(host string) (HostAssets, bool)
+	Declared(host, build, path string) bool
+}

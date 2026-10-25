@@ -160,13 +160,13 @@ func TestEdgesFilePublishesOnlyWhatTheSourceReports(t *testing.T) {
 	var last []byte
 	ident := edgesFile{Box: "annie", BoxID: "annie"}
 	// The loop's own reading (the eip argument) is not what is published.
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "198.51.100.1", &last, false, claims); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "198.51.100.1", &last, false, claims, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f := readEdgesFile(t, s, "annie"); f.EIP != "203.0.113.9" || f.PrivateIP != "10.0.1.5" || f.PrivateCIDR != "10.0.0.0/16" {
 		t.Fatalf("first publication: %+v", f)
 	}
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, false, claims); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, false, claims, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f := readEdgesFile(t, s, "annie"); f.EIP != "" || f.PrivateIP != "10.0.1.5" {
@@ -184,10 +184,10 @@ func TestEdgesFileWithRegionHAOffKeepsTheEIPHold(t *testing.T) {
 	seedRoute(t, reg, "app.example.com")
 	var last []byte
 	ident := edgesFile{Box: "annie"}
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "203.0.113.9", &last, false, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "203.0.113.9", &last, false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f := readEdgesFile(t, s, "annie"); f.EIP != "203.0.113.9" || f.PrivateIP != "" || f.PrivateCIDR != "" {
@@ -277,7 +277,7 @@ func TestEdgesFileUnknownAddressesLeaveThePublishedFileStanding(t *testing.T) {
 	claims.addrs = src
 	var last []byte
 	ident := edgesFile{Box: "annie", BoxID: "annie"}
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, false, claims); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, false, claims, nil); err != nil {
 		t.Fatal(err)
 	}
 	before, _, err := s.Get(context.Background(), edgesFileKey("annie"))
@@ -286,7 +286,7 @@ func TestEdgesFileUnknownAddressesLeaveThePublishedFileStanding(t *testing.T) {
 	}
 	lastBefore := string(last)
 	// A forced timed pass, which would rewrite an unchanged body.
-	err = edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, claims)
+	err = edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, claims, nil)
 	if !errors.Is(err, errBoxAddressesUnknown) {
 		t.Fatalf("unknown read: err %v, want errBoxAddressesUnknown", err)
 	}
@@ -301,7 +301,7 @@ func TestEdgesFileUnknownAddressesLeaveThePublishedFileStanding(t *testing.T) {
 		t.Fatalf("published file lost its addresses: %+v", f)
 	}
 	// The retry reads again and publishes what it now reports.
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, claims); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, claims, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f := readEdgesFile(t, s, "annie"); f.PrivateIP != "10.0.1.6" {

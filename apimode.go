@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -84,6 +85,9 @@ type apiSession struct {
 	// set from --swap by runShip and runDeploy. A field for deferSaves'
 	// reason: ship has many callers and only those two take the flag.
 	shipSwap string
+	// shipAssets is the release's asset folders for ship (--assets), set by
+	// runShip, carried exactly as shipSwap is. nil sends no assets key.
+	shipAssets []string
 }
 
 // resolveMode decides which mode the CLI is in. (nil, nil) means direct mode
@@ -4558,7 +4562,8 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			Capabilities  json.RawMessage `json:"capabilities,omitempty"`
 			ProgramChange bool            `json:"program_change,omitempty"`
 			Swap          string          `json:"swap,omitempty"`
-		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap})
+			Assets        *release.Assets `json:"assets,omitempty"`
+		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap, shipAssetsBlock(s.shipAssets)})
 		if err != nil {
 			return err
 		}
@@ -4595,11 +4600,15 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 		// call sent: a minted ship (empty version in) has no other way to
 		// learn what the console actually shipped it as.
 		var out struct {
-			Version    string `json:"version"`
-			BuildProbe string `json:"build_probe"`
+			Version    string          `json:"version"`
+			BuildProbe string          `json:"build_probe"`
+			Assets     *release.Assets `json:"assets"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil {
 			return apiShipResult{}, fmt.Errorf("ship: malformed response: %w", err)
+		}
+		if err := checkAssetsEcho(s.shipAssets, out.Assets); err != nil {
+			return apiShipResult{}, err
 		}
 		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version, BuildProbe: out.BuildProbe}, nil
 	default:
@@ -4675,6 +4684,34 @@ func checkSwapEcho(sent string, body []byte) error {
 		return errors.New(shipSwapNoEcho)
 	}
 	return nil
+}
+
+// checkAssetsEcho is checkSwapEcho's twin for the asset folders (copy row
+// EAC-22): a console from before the field accepts the ship and stores a
+// release that declares none, so nothing would be kept near visitors. Checked
+// only when folders were sent; dropping an empty list loses nothing. The
+// echo is the stored block, so the folders are compared as a set: a re-ship
+// that named them in another order is answered with the first ship's order.
+func checkAssetsEcho(sent []string, echoed *release.Assets) error {
+	if len(sent) == 0 {
+		return nil
+	}
+	if echoed == nil || !sameAssetPaths(sent, echoed.Paths) {
+		return errors.New("this console is older than --assets and stored the release without your asset folders, so nothing would be kept near your visitors. nothing was promoted. update the console, then ship again under a new version.")
+	}
+	return nil
+}
+
+// sameAssetPaths reports whether two folder lists name the same folders,
+// in any order. The grammar refuses duplicates, so a sorted compare is exact.
+func sameAssetPaths(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
 }
 
 // writeFilePart streams one local file into a multipart part named name, so
@@ -5095,4 +5132,111 @@ func (s *apiSession) authorizeSign(ctx context.Context, a apiAcct, app, version,
 	}
 	_ = json.Unmarshal(body, &res)
 	return res.Result == "already", nil
+}
+
+// instanceSetAssets turns one instance's asset copying on or off through the
+// console (edge asset cache design §3.2): "on" follows the release's
+// declaration, "off" catches nothing. The word is always sent, since the verb
+// has no leave-it-alone spelling. A console older than the field answers 400
+// "nothing to update" to a body of only this key, reported as exactly that.
+func (s *apiSession) instanceSetAssets(ctx context.Context, a apiAcct, app, host string, on bool, messages ...string) (apiInstanceRecord, error) {
+	word := "off"
+	if on {
+		word = "on"
+	}
+	in := struct {
+		Assets  string `json:"assets"`
+		Message string `json:"message,omitempty"`
+	}{word, firstMutationMessage(messages)}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusBadRequest && strings.Contains(string(body), "nothing to update") {
+			return apiInstanceRecord{}, fmt.Errorf("this console predates `carlos instances set-assets` (deploy a console built from current main)")
+		}
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("set-assets: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// apiAssetsPurgeResult mirrors the purge door's reply (internal/console
+// handleAPIAssetsPurge): one line per instance, and Complete true only when
+// every write landed.
+type apiAssetsPurgeResult struct {
+	Instances []struct {
+		Host  string `json:"host"`
+		Gen   string `json:"gen"`
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	} `json:"instances"`
+	Complete bool `json:"complete"`
+}
+
+// apiAssetsStatus mirrors the status door's reply (assetStatusView).
+type apiAssetsStatus struct {
+	Instances []struct {
+		Host         string   `json:"host"`
+		Paths        []string `json:"paths"`
+		Assets       string   `json:"assets"`
+		Gen          string   `json:"gen"`
+		PublishedGen string   `json:"published_gen"`
+		PublishedAt  string   `json:"published_at"`
+	} `json:"instances"`
+	Truncated bool `json:"truncated"`
+}
+
+// assetsOlderConsole widens the byte-identical 404 of a console with no assets
+// door the way restart does: the mux answers an old console, an unknown
+// account and an app that is not there with the same bytes, so the message
+// names all three, shortest fix first.
+func assetsOlderConsole(status int, body []byte) error {
+	if status == http.StatusNotFound {
+		return fmt.Errorf("%w, or this console predates `carlos assets` "+
+			"(deploy a console built from current main)", apiErrorFromBody(status, body))
+	}
+	return apiErrorFromBody(status, body)
+}
+
+// assetsPurge asks the console to draw a fresh asset generation for every
+// instance of the app. The reply says per instance whether its write landed;
+// a purge that stopped part way is a 200 with complete false, not an error.
+func (s *apiSession) assetsPurge(ctx context.Context, a apiAcct, app string, messages ...string) (apiAssetsPurgeResult, error) {
+	in := struct {
+		Message string `json:"message,omitempty"`
+	}{firstMutationMessage(messages)}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/assets/purge"), in)
+	if err != nil {
+		return apiAssetsPurgeResult{}, err
+	}
+	if status != http.StatusOK {
+		return apiAssetsPurgeResult{}, assetsOlderConsole(status, body)
+	}
+	var res apiAssetsPurgeResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiAssetsPurgeResult{}, fmt.Errorf("assets purge: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// assetsStatus reads each instance's folders, opt-out, generation and the
+// generation its home published.
+func (s *apiSession) assetsStatus(ctx context.Context, a apiAcct, app string) (apiAssetsStatus, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/assets"))
+	if err != nil {
+		return apiAssetsStatus{}, err
+	}
+	if status != http.StatusOK {
+		return apiAssetsStatus{}, assetsOlderConsole(status, body)
+	}
+	var res apiAssetsStatus
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiAssetsStatus{}, fmt.Errorf("assets status: unreadable response: %w", err)
+	}
+	return res, nil
 }

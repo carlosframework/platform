@@ -255,13 +255,23 @@ type edgesLoopState struct {
 	claimsNext time.Time
 	schedDue   bool
 	claimDue   bool
+	assetDue   bool
 }
 
 // due reports whether to run a pass on this tick.
 func (s *edgesLoopState) due(now time.Time, fp string, fpOK bool) bool {
+	return s.dueWith(now, fp, fpOK, false)
+}
+
+// dueWith is due with the asset cache's own reason to publish: assetsDue is
+// assetPolicy.rewriteDue. Like a claim pass, an assets pass waits out the
+// schedule's retry backoff after a failed write and moves it with its own
+// outcome, and is never the timer's.
+func (s *edgesLoopState) dueWith(now time.Time, fp string, fpOK, assetsDue bool) bool {
 	s.schedDue = s.sched.due(now, fp, fpOK)
 	s.claimDue = s.claims != nil && !now.Before(s.claimsNext) && !now.Before(s.sched.retryAt) && s.claims.backlog(now)
-	return s.schedDue || s.claimDue
+	s.assetDue = assetsDue && !now.Before(s.sched.retryAt)
+	return s.schedDue || s.claimDue || s.assetDue
 }
 
 // timed reports whether the pass due just allowed is the timer's.
@@ -272,7 +282,7 @@ func (s *edgesLoopState) timed() bool { return s.schedDue && s.sched.timed }
 // clears it and records the fingerprint the pass published. A claim pass
 // is never the timer's (due cleared timed), so the timer does not move.
 func (s *edgesLoopState) done(now time.Time, ok bool) {
-	if s.schedDue || s.claimDue {
+	if s.schedDue || s.claimDue || s.assetDue {
 		s.sched.done(now, ok)
 	}
 	if s.claims != nil {

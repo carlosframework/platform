@@ -105,6 +105,21 @@ type Manifest struct {
 	// manifest -> sha256). Spec §3a.
 	Capabilities *caps.Set `json:"capabilities,omitempty"`
 
+	// Assets declares which URL path prefixes of this release hold
+	// cacheable static assets. ADDITIVE to schema 1, exactly as
+	// Capabilities was: a manifest written before this field existed has no
+	// "assets" key and parses with a nil pointer, which means nothing is
+	// declared. A POINTER with omitempty, so an asset-free manifest also
+	// MARSHALS byte-identically to before. An OLD binary ignores the key,
+	// because encoding/json drops unknown top-level keys and the manifest
+	// read path does not use DisallowUnknownFields.
+	//
+	// It lives in the release manifest for the same reason Capabilities
+	// does: it changes with the code, so a rollback rolls the declaration
+	// back with the binary, and it rides the same trust chain as the bytes
+	// (signed pointer -> immutable manifest -> sha256).
+	Assets *Assets `json:"assets,omitempty"`
+
 	// Processes, Hibernate and JIT are the rootfs kind's fields (rootfs apps
 	// Plan 1, spec §5): valid only when Kind is "rootfs" and absent from every
 	// binary and static manifest, which marshal byte for byte as before
@@ -381,6 +396,19 @@ func validateManifest(m *Manifest) error {
 	// string is the point of these messages, so the prefix is stated once.
 	if err := caps.ValidCapabilities(m.App, m.Capabilities); err != nil {
 		return err
+	}
+	// The assets block follows the same two-sided rule as capabilities, and
+	// its refusals are the approved copy rows EAC-3 to EAC-8, returned
+	// unwrapped so the operator reads the sentence Paul approved. A static
+	// site is served from every region already, so it declares none; any
+	// non-nil block is refused, even an empty one.
+	if m.Assets != nil {
+		if m.Kind == "static" {
+			return errors.New("a static site is already served from every region, so it has no asset folders to declare. leave --assets off.")
+		}
+		if err := ValidAssetPaths(m.Assets.Paths); err != nil {
+			return err
+		}
 	}
 	return nil
 }

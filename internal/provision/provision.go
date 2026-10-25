@@ -8,6 +8,7 @@ package provision
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -165,6 +166,20 @@ type Record struct {
 	// converger (Tasks 4-6) are what give a non-empty value any effect, and
 	// even then only once a deployment arms CARLOS_STEERING_ZONE_ID.
 	Steering string `json:"steering,omitempty"`
+
+	// --- asset cache fields (2026-10-24, edge asset cache design 3.2, 6) ---
+
+	// Assets is the instance's asset-cache opt-out: absent means "follow
+	// the release", false means "catch nothing for this instance". A
+	// POINTER for Hibernate's reason: this column is CONVERGED, and absent
+	// must not read as an explicit false. AssetsOn is the accessor.
+	Assets *bool `json:"assets,omitempty"`
+	// AssetGen is the instance's asset generation: 16 lowercase hex from
+	// NewAssetGen, drawn at create and redrawn by a purge. Every edge cache
+	// key carries it, so a new one orphans the old entries at once. Empty
+	// (a record from before the field) publishes nothing. Converged onto
+	// the route row beside Assets.
+	AssetGen string `json:"asset_gen,omitempty"`
 
 	// Replica is NOT a separate record field: Role carries the role
 	// vocabulary alone (ValidRole's door), and every reader derives the
@@ -489,6 +504,24 @@ func (r Record) StatusNamedOrDefault() bool {
 		return *r.StatusNamed
 	}
 	return false
+}
+
+// AssetsOn reports whether this instance follows the release's asset
+// declaration: true unless Assets is present and false.
+func (r Record) AssetsOn() bool {
+	return r.Assets == nil || *r.Assets
+}
+
+// NewAssetGen draws an asset generation: 64 random bits as 16 lowercase hex.
+// Random rather than a counter, so a hostname deleted and recreated can never
+// land back on a generation an edge still holds entries for (design section
+// 6).
+func NewAssetGen() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("draw asset generation: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // ValidKind pins the record's route-class vocabulary to the set `carlos

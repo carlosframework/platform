@@ -87,6 +87,23 @@ type Route struct {
 	// In Fingerprint (the edge must reload on a change), folded only when
 	// non-empty.
 	ImportGate string
+	// AssetsOff is the instance's asset-cache opt-out (edge asset cache
+	// design section 3.2): true means the home box publishes no asset
+	// prefixes for this host. Inverted from the record's Assets *bool so
+	// the zero value is the default, "follow the release". Converged from
+	// provision.Record.Assets by RouteFor and convergeOwned, together with
+	// AssetGen through SetAssets. IN Fingerprint (unlike Steering): it
+	// changes what the home box publishes, so the edge must reload on it,
+	// folded in only when set so a registry that never used it digests as
+	// it did before the column existed.
+	AssetsOff bool
+	// AssetGen is the instance's asset generation, 16 lowercase hex
+	// (provision.NewAssetGen), "" for a record from before the field. A
+	// purge draws a fresh one; every cache key under the old one stops
+	// matching. Empty publishes nothing. Converged from
+	// provision.Record.AssetGen. IN Fingerprint, folded in only when set,
+	// for AssetsOff's reason.
+	AssetGen string
 
 	LastError   string
 	DBPath      string
@@ -621,6 +638,8 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN seed_source TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN import_gate TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN rate_limit TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN assets_off INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE routes ADD COLUMN asset_gen TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -909,10 +928,10 @@ dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
-seed_source, import_gate, rate_limit`
+seed_source, import_gate, rate_limit, assets_off, asset_gen`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 56
+const routeColCount = 58
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -921,7 +940,7 @@ func placeholders(n int) string {
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
-	var hib, can, sn, plat, prov, rep int
+	var hib, can, sn, plat, prov, rep, assetsOff int
 	err := scan(&t.Host, &t.Slug, &t.Kind, &t.Socket, &t.Addr, &t.Status,
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
@@ -930,7 +949,8 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
-		&t.SeedSource, &t.ImportGate, &t.RateLimit)
+		&t.SeedSource, &t.ImportGate, &t.RateLimit, &assetsOff, &t.AssetGen)
+	t.AssetsOff = assetsOff != 0
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -1130,6 +1150,13 @@ func (r *Registry) Delete(host string) error {
 // steering housekeeper duty (Task 6) is armed would silently clear a route's
 // Route53 latency records — a real incident this repo caught in review before
 // it shipped, not a hypothetical.
+// `assets_off` and `asset_gen` travel as one pair: an incoming literal that
+// names a generation replaces both, one that names none (a bare re-add that
+// knows nothing of assets) keeps both, so it cannot silently switch an
+// opted-out instance back on. SetAssets is the door that can clear them. Like
+// update_settings below, they are kept only while the row's tenant (account,
+// app) stays the same: a replacement tenant takes the incoming values, empty
+// included, and never inherits the previous tenant's generation or opt-out.
 // `update_settings` and `build_state` keep an existing value only while the
 // row's tenant (effective account, app) stays the same. An Upsert that moves
 // the hostname to another tenant takes the incoming values, empty included:
@@ -1221,7 +1248,11 @@ ON CONFLICT(host) DO UPDATE SET
     WHEN excluded.update_settings = '' THEN routes.update_settings ELSE excluded.update_settings END,
   build_state=CASE WHEN `+tenantChangedSQL+` THEN excluded.build_state
     WHEN excluded.build_state = '' THEN routes.build_state ELSE excluded.build_state END,
-  seed_source=CASE WHEN excluded.seed_source = '' THEN routes.seed_source ELSE excluded.seed_source END
+  seed_source=CASE WHEN excluded.seed_source = '' THEN routes.seed_source ELSE excluded.seed_source END,
+  assets_off=CASE WHEN `+tenantChangedSQL+` THEN excluded.assets_off
+    WHEN excluded.asset_gen = '' THEN routes.assets_off ELSE excluded.assets_off END,
+  asset_gen=CASE WHEN `+tenantChangedSQL+` THEN excluded.asset_gen
+    WHEN excluded.asset_gen = '' THEN routes.asset_gen ELSE excluded.asset_gen END
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
 		routeArgs(normalizeRoute(t))...)
@@ -1282,7 +1313,7 @@ func routeArgs(t Route) []any {
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
-		t.SeedSource, t.ImportGate, t.RateLimit,
+		t.SeedSource, t.ImportGate, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen,
 	}
 }
 
@@ -1969,6 +2000,32 @@ func (r *Registry) SetSteering(host, steering string) error {
 	}
 
 	res, err := r.sql.Exec(`UPDATE routes SET steering = ? WHERE host = ?`, steering, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetAssets converges a route's asset-cache columns as one narrow UPDATE:
+// off is the instance opt-out (true = publish no prefixes), gen the asset
+// generation ("" for none). They are one fact from one record, so they move
+// together, in both directions, including down to false and "". Value
+// validation lives at the provision door (NewAssetGen mints the only shape).
+// Errors on an unmatched host, like SetSteering.
+func (r *Registry) SetAssets(host string, off bool, gen string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetAssets", Host: host, AssetsOff: off, AssetGen: gen}, nil)
+		return err
+	}
+
+	res, err := r.sql.Exec(`UPDATE routes SET assets_off = ?, asset_gen = ? WHERE host = ?`, b2iDB(off), gen, host)
 	if err != nil {
 		return err
 	}
@@ -3047,6 +3104,11 @@ func (r *Registry) DeletePath(host, prefix string) error {
 // "box-a"/"box-b"), which is precisely the blind spot hashing the values
 // closes.
 //
+// `assets_off` and `asset_gen` (edge asset cache design sections 3.2 and 6)
+// ARE hashed, folded in only when set: unlike steering they change what the
+// home box publishes to the edge, and an unset registry's digest is
+// byte-identical to the one before the columns existed.
+//
 // `steering` (multi-region ingress design Part 4) is deliberately NOT hashed
 // here — see Route.Steering's own doc comment for the exclusion, stated in
 // the same place `unit`'s exclusion is (registry.go:93's rule, restated):
@@ -3107,7 +3169,8 @@ func (r *Registry) Fingerprint() (string, error) {
 	rows, err := db.Query(`
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
-       claim_incarnation, claim_stamp, claim_owner, claim_row_id
+       claim_incarnation, claim_stamp, claim_owner, claim_row_id,
+       assets_off, asset_gen
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -3116,12 +3179,14 @@ FROM routes ORDER BY rowid`)
 	h := sha256.New()
 	n := 0
 	for rows.Next() {
-		var rowid, hibernate int64
+		var rowid, hibernate, assetsOff int64
 		var claim ClaimOwnership
+		var assetGen string
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
-			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID); err != nil {
+			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
+			&assetsOff, &assetGen); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -3145,6 +3210,15 @@ FROM routes ORDER BY rowid`)
 		// column existed.
 		if rateLimit != "" {
 			fmt.Fprintf(h, "\x1frate_limit=%q", rateLimit)
+		}
+		// The asset columns follow the same rule: the edge must reload when
+		// the opt-out or the generation changes, and a registry that never
+		// set either digests as it did before the columns existed.
+		if assetsOff != 0 {
+			fmt.Fprint(h, "\x1fassets_off=1")
+		}
+		if assetGen != "" {
+			fmt.Fprintf(h, "\x1fasset_gen=%q", assetGen)
 		}
 		// Ownership follows the same rule: the all-default value is omitted,
 		// and each non-default field is tagged and quoted so a partial value
@@ -3416,6 +3490,21 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 			if cols[i] == "import_gate" {
 				if v.Valid && v.String != "" {
 					fmt.Fprintf(h, "import_gate=%s\x1f", v.String)
+				}
+				continue
+			}
+			// assets_off and asset_gen follow the same rule: a registry that
+			// never set either digests exactly as it did before the columns
+			// existed, so upgrading does not force a snapshot on every box.
+			if cols[i] == "assets_off" {
+				if v.Valid && v.String != "" && v.String != "0" {
+					fmt.Fprintf(h, "assets_off=%s\x1f", v.String)
+				}
+				continue
+			}
+			if cols[i] == "asset_gen" {
+				if v.Valid && v.String != "" {
+					fmt.Fprintf(h, "asset_gen=%q\x1f", v.String)
 				}
 				continue
 			}

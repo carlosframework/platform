@@ -92,12 +92,17 @@ func TestAPIInstanceReconcileSeam(t *testing.T) {
 	if got == nil {
 		t.Fatalf("the console's record never materialized as a route — the sqid or key shapes disagree")
 	}
+	if !assetGenRE.MatchString(got.AssetGen) {
+		t.Fatalf("minted route AssetGen = %q, want the record's 16 lowercase hex generation", got.AssetGen)
+	}
 	want := registry.Route{
 		Host: host, Slug: "acme", Kind: "instance",
 		Socket: provision.DefaultSocket(host), DBPath: provision.DefaultDBPath(dataDir, host),
 		App: "titogo", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
 		Hibernate: true, Provisioned: true, Seed: `["seed"]`, Status: "ready",
 		CreatedAt: got.CreatedAt,
+		// The record's asset generation, drawn at create, reaches the route.
+		AssetGen: got.AssetGen,
 	}
 	if *got != want {
 		t.Fatalf("minted route =\n %+v\nwant\n %+v", *got, want)

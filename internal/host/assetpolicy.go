@@ -1,0 +1,502 @@
+package host
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// The home box's publication rule for the edge asset cache (design §3.3,
+// §4.1, §4.2).
+
+// edgeAssets is a host's "assets" block in the edges file:
+//
+//	"assets": {"paths": ["/assets/"], "gen": "9f2c41d07a3be516", "at": 1792828800}
+//
+// At is the host's authority time in Unix seconds (assetAuthority.hostAt).
+type edgeAssets struct {
+	Paths []string `json:"paths"`
+	Gen   string   `json:"gen"`
+	At    int64    `json:"at"`
+}
+
+const (
+	// assetFreshFor: a host whose authority time is older than this catches
+	// nothing, on any edge, the home included (design §4.2).
+	assetFreshFor = time.Hour
+	// assetRewriteAfter: the edges file is rewritten when a published at
+	// would advance by this much, so a healthy host's published at stays
+	// well inside assetFreshFor without a write on every pass.
+	assetRewriteAfter = 20 * time.Minute
+)
+
+// assetCacheArmed is the arming switch: CARLOS_ASSET_CACHE=1 exactly. Only an
+// armed box publishes assets blocks, so far edges catch a host only when its
+// home is armed (design §4.1, astra B3).
+func assetCacheArmed(getenv func(string) string) bool {
+	return getenv("CARLOS_ASSET_CACHE") == "1"
+}
+
+// servingBuild answers the build host's current generation runs, when the
+// box has generations and the host has one: the activator's
+// ServingGen(host).Build. False otherwise, which includes a sleeping
+// instance. The edges file writer has no activator handle, so the agent hands
+// it this.
+type servingBuild func(host string) (build string, ok bool)
+
+// noServingBuild is servingBuild on a box without generations.
+func noServingBuild(string) (string, bool) { return "", false }
+
+// servingBuildsDigest hashes every local route's serving build. The edges file
+// loop folds it into its change key beside the registry Fingerprint, so a
+// generation switch, which changes no registry row, republishes within one
+// watch interval (astra P1-13).
+func servingBuildsDigest(routes []registry.Route, sb servingBuild) string {
+	if sb == nil {
+		sb = noServingBuild
+	}
+	h := sha256.New()
+	hosts := make([]string, 0, len(routes))
+	for _, r := range routes {
+		hosts = append(hosts, r.Host)
+	}
+	slices.Sort(hosts)
+	for _, host := range hosts {
+		if b, ok := sb(host); ok {
+			fmt.Fprintf(h, "%s\x1f%s\x1e", host, b)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// edgesChangeKey is the edges file loop's change key on an armed box: the
+// registry fingerprint and the serving-build digest together.
+func edgesChangeKey(fp, servingDigest string) string {
+	return fp + "\x1dserving\x1e" + servingDigest
+}
+
+// assetPolicy decides, for each hostname this box serves, whether it catches
+// assets and with what block. It holds the registry, the authority clocks,
+// the manifest cache and the serving-build function. Publish is the edges
+// file's rule; For and Declared are what plan 3's edge consumes through
+// edge.LocalAssets. The writer's own state (written, knownAt) is touched only
+// by the edges file loop's goroutine.
+type assetPolicy struct {
+	reg       *registry.Registry
+	auth      *assetAuthority
+	manifests *assetManifestCache
+	serving   servingBuild
+
+	// written is the block this process last wrote for each host, with the
+	// owner it was decided for: rewriteDue's input, and what a pass that
+	// overlapped a records or alias pass publishes instead of deciding.
+	written map[string]writtenAssets
+	// knownAt is auth.known as of the last settled pass.
+	knownAt uint64
+	// torn is set when the last writer pass overlapped a records or alias
+	// pass and so decided nothing; the loop runs another pass on the next
+	// tick (rewriteDue).
+	torn bool
+	// lastDigest is the serving-build digest of the last read that worked.
+	lastDigest string
+
+	// betweenReads, when set, runs between a decision's path-rows read and
+	// its aliases read, the window a concurrent pass can tear. Tests only.
+	betweenReads func()
+
+	// snap is the last settled decision For and Declared answer from, stored
+	// only by the edges file writer.
+	snap atomic.Pointer[assetSnapshot]
+}
+
+type writtenAssets struct {
+	account, app string
+	block        edgeAssets
+}
+
+var _ edge.LocalAssets = (*assetPolicy)(nil)
+
+// armAssetPolicy builds the box's policy, or nil when the box is not armed:
+// the writer then publishes no assets blocks and reads no manifests.
+func armAssetPolicy(getenv func(string) string, reg *registry.Registry, auth *assetAuthority, manifests *assetManifestCache, sb servingBuild) *assetPolicy {
+	if !assetCacheArmed(getenv) {
+		return nil
+	}
+	if sb == nil {
+		sb = noServingBuild
+	}
+	return &assetPolicy{reg: reg, auth: auth, manifests: manifests, serving: sb, written: map[string]writtenAssets{}}
+}
+
+// assetInputs is the registry state one decision reads.
+type assetInputs struct {
+	byHost map[string]registry.Route
+	// aliasOf maps each exact alias name (never "*.") to its primary.
+	aliasOf map[string]string
+	// pathHosts holds every hostname with a route_paths row.
+	pathHosts map[string]bool
+	// owners is servedOwners over the served rows.
+	owners map[string]*hostOwner
+}
+
+func newAssetInputs(routes []registry.Route, served map[string]edgeHost, paths []registry.RoutePath, aliases []registry.RouteAlias, owners map[string]*hostOwner) assetInputs {
+	in := assetInputs{byHost: make(map[string]registry.Route, len(routes)), aliasOf: map[string]string{},
+		pathHosts: map[string]bool{}, owners: owners}
+	for _, r := range routes {
+		in.byHost[r.Host] = r
+	}
+	for _, p := range paths {
+		in.pathHosts[p.Host] = true
+	}
+	for _, a := range aliases {
+		if a.Alias == "" || strings.HasPrefix(a.Alias, "*.") {
+			continue
+		}
+		in.aliasOf[a.Alias] = a.Host
+	}
+	if in.owners == nil {
+		in.owners = servedOwners(routes, served, paths)
+	}
+	return in
+}
+
+// readAssetInputs reads the inputs fresh from the registry, with the served
+// set the writer would start from (ready, never a sidecar).
+func (p *assetPolicy) readAssetInputs() (assetInputs, error) {
+	routes, err := p.reg.List()
+	if err != nil {
+		return assetInputs{}, err
+	}
+	paths, err := p.reg.ListPaths()
+	if err != nil {
+		return assetInputs{}, err
+	}
+	if p.betweenReads != nil {
+		p.betweenReads()
+	}
+	aliases, err := p.reg.ListAliases()
+	if err != nil {
+		return assetInputs{}, err
+	}
+	served := make(map[string]edgeHost, len(routes))
+	for _, r := range routes {
+		if r.Status == "ready" && !r.IsSidecar() {
+			served[r.Host] = edgeHost{}
+		}
+	}
+	return newAssetInputs(routes, served, paths, aliases, nil), nil
+}
+
+// primary resolves host to the route the edge serves it with: its own row,
+// or for an exact alias its primary's (a real route beats an alias).
+func (in assetInputs) primary(host string) (registry.Route, bool) {
+	if r, ok := in.byHost[host]; ok {
+		return r, true
+	}
+	if ph, ok := in.aliasOf[host]; ok {
+		r, ok := in.byHost[ph]
+		return r, ok
+	}
+	return registry.Route{}, false
+}
+
+// decide is the publication rule for one hostname. pooledOK drops the pooled
+// exclusion (For: a pooled route still catches on the boxes that serve it).
+// It reads a build's manifest from the bucket the first time it needs it, so
+// it runs on the writer's schedule (and in Publish), never per request.
+func (p *assetPolicy) decide(ctx context.Context, in assetInputs, clocks assetClocks, host string, pooledOK bool) (edge.HostAssets, bool) {
+	if p == nil || host == "" || strings.HasPrefix(host, "*.") {
+		return edge.HostAssets{}, false
+	}
+	r, ok := in.primary(host)
+	if !ok || r.Status != "ready" || r.IsSidecar() {
+		return edge.HostAssets{}, false
+	}
+	// The record's opt-out and generation, the password gate, and the import
+	// gate of the row the hostname resolves to (an alias resolves to its
+	// primary's row, and a hostname with path rows is refused below).
+	if r.AssetsOff || r.AssetGen == "" || r.Gate != "" || r.ImportGate != "" {
+		return edge.HostAssets{}, false
+	}
+	// Any path-prefix row at all, on the name or on the primary it is served
+	// with: one hostname-wide declaration cannot describe what different
+	// targets serve.
+	if in.pathHosts[host] || in.pathHosts[r.Host] {
+		return edge.HostAssets{}, false
+	}
+	o := in.owners[r.Host]
+	if o == nil {
+		return edge.HostAssets{}, false
+	}
+	acct, app := o.owner()
+	if acct == "" || app == "" {
+		return edge.HostAssets{}, false
+	}
+	at, ok := clocks.hostAt(acct, app)
+	if !ok {
+		return edge.HostAssets{}, false
+	}
+	builds := []string{r.Version}
+	if b, ok := p.serving(r.Host); ok && b != "" {
+		builds = append(builds, b)
+	}
+	var paths []string
+	for _, b := range builds {
+		bp, ok := p.manifests.paths(ctx, acct, app, b)
+		if !ok {
+			continue // that build publishes no paths until it can be read
+		}
+		paths = append(paths, bp...)
+	}
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	if len(paths) == 0 {
+		return edge.HostAssets{}, false
+	}
+	// Pooled last, after the manifests are read: the writer's pass is what
+	// fills the cache For answers from, and a pooled route still catches on
+	// the boxes that serve it.
+	if r.Pool != "" && !pooledOK {
+		return edge.HostAssets{}, false
+	}
+	return edge.HostAssets{Account: acct, App: app, Paths: paths, Gen: r.AssetGen, At: at}, true
+}
+
+// Publish is the edges file's rule for host, over the registry as it is now.
+// The writer applies the same rule to the rows it has already read.
+func (p *assetPolicy) Publish(host string) (edgeAssets, bool) {
+	if p == nil {
+		return edgeAssets{}, false
+	}
+	clocks := p.auth.snapshot() // before the registry reads: see assetClocks
+	in, err := p.readAssetInputs()
+	if err != nil || !p.auth.settled(clocks) {
+		return edgeAssets{}, false
+	}
+	a, ok := p.decide(context.Background(), in, clocks, host, false)
+	if !ok {
+		return edgeAssets{}, false
+	}
+	return edgeAssets{Paths: a.Paths, Gen: a.Gen, At: a.At.Unix()}, true
+}
+
+// For is the home's own catch for host (edge.LocalAssets): the rule without
+// the pooled exclusion, answered only while the authority time is within
+// assetFreshFor.
+//
+// It answers from the last settled decision (assetSnapshot), never by
+// reading the registry or the bucket, and false until the writer has stored
+// the first one: while a records or alias pass
+// runs, the previous snapshot keeps answering with its own at, so the home
+// keeps serving cached assets and never wakes a hibernating instance for a
+// hit (design G4). The freshness rule applies to that at, so a box whose
+// passes never settle stops catching within the hour. Safe for concurrent
+// calls.
+func (p *assetPolicy) For(host string) (edge.HostAssets, bool) {
+	s := p.current()
+	if s == nil {
+		return edge.HostAssets{}, false
+	}
+	a, ok := s.hosts[host]
+	if !ok || p.auth.now().Sub(a.At) > assetFreshFor {
+		return edge.HostAssets{}, false
+	}
+	a.Paths = slices.Clone(a.Paths)
+	return a, true
+}
+
+// Declared reports whether build, of the app host catches for, declares a
+// prefix of path (edge.LocalAssets). It answers from the same snapshot as
+// For: a host the snapshot does not catch, or a build whose manifest had not
+// been read when the snapshot was taken, declares nothing.
+func (p *assetPolicy) Declared(host, build, path string) bool {
+	if build == "" {
+		return false
+	}
+	s := p.current()
+	if s == nil {
+		return false
+	}
+	a, ok := s.hosts[host]
+	if !ok {
+		return false
+	}
+	paths := s.builds[assetManifestKey(a.Account, a.App, build)]
+	return slices.ContainsFunc(paths, func(prefix string) bool { return strings.HasPrefix(path, prefix) })
+}
+
+// assetSnapshot is one settled decision for every hostname this box could
+// catch for itself: For's answers (pooled routes included, aliases whatever
+// their DNS) and the declared paths of every build the manifest cache held.
+// It is immutable once published.
+type assetSnapshot struct {
+	hosts  map[string]edge.HostAssets
+	builds map[string][]string
+}
+
+// current is the snapshot For and Declared answer from: the writer's last
+// settled decision. Nil until the edges file writer has stored its first one,
+// and until then the home catches nothing (design §4.2, "after a restart";
+// §7: no entry is served before the first read). Nothing here reads the
+// registry or the bucket.
+func (p *assetPolicy) current() *assetSnapshot {
+	if p == nil {
+		return nil
+	}
+	return p.snap.Load()
+}
+
+// buildSnapshot decides every route host and exact alias in in, on the
+// writer's schedule. The caller has checked that in was read settled against
+// clocks.
+func (p *assetPolicy) buildSnapshot(ctx context.Context, in assetInputs, clocks assetClocks) *assetSnapshot {
+	s := &assetSnapshot{hosts: map[string]edge.HostAssets{}}
+	consider := func(host string) {
+		if _, done := s.hosts[host]; done {
+			return
+		}
+		if a, ok := p.decide(ctx, in, clocks, host, true); ok {
+			s.hosts[host] = a
+		}
+	}
+	for host := range in.byHost {
+		consider(host)
+	}
+	for alias := range in.aliasOf {
+		consider(alias)
+	}
+	s.builds = p.manifests.all()
+	return s
+}
+
+// publishSnapshot replaces the snapshot with one decided by the writer from
+// reads that did not overlap a pass. routes, paths and aliases are the
+// writer's own reads; the owners are recomputed over every served row,
+// because the home serves a host the claims withhold from the file.
+func (p *assetPolicy) publishSnapshot(ctx context.Context, routes []registry.Route, paths []registry.RoutePath, aliases []registry.RouteAlias, clocks assetClocks) {
+	served := make(map[string]edgeHost, len(routes))
+	for _, r := range routes {
+		if r.Status == "ready" && !r.IsSidecar() {
+			served[r.Host] = edgeHost{}
+		}
+	}
+	p.snap.Store(p.buildSnapshot(ctx, newAssetInputs(routes, served, paths, aliases, nil), clocks))
+}
+
+// keepBuilds is the manifest cache's keep set: the installed and serving
+// builds of every local route (design §4.1, R5-1).
+func (p *assetPolicy) keepBuilds(routes []registry.Route) map[string]bool {
+	keep := make(map[string]bool, 2*len(routes))
+	for _, r := range routes {
+		acct := release.RouteAccount(r)
+		if r.Version != "" {
+			keep[assetManifestKey(acct, r.App, r.Version)] = true
+		}
+		if b, ok := p.serving(r.Host); ok && b != "" {
+			keep[assetManifestKey(acct, r.App, b)] = true
+		}
+	}
+	return keep
+}
+
+// servingDigest is servingBuildsDigest over the registry's routes now; a
+// failed read answers the last digest, so a read error never looks like a
+// change.
+func (p *assetPolicy) servingDigest() string {
+	routes, err := p.reg.List()
+	if err != nil {
+		return p.lastDigest
+	}
+	p.lastDigest = servingBuildsDigest(routes, p.serving)
+	return p.lastDigest
+}
+
+// rewriteDue reports whether the edges file loop should run a pass for the
+// assets alone: a clock has become known since the last pass (the first
+// complete convergence after a restart), or some published at would advance
+// by assetRewriteAfter or more.
+func (p *assetPolicy) rewriteDue() bool {
+	if p == nil {
+		return false
+	}
+	if p.torn || p.auth.knownCount() != p.knownAt {
+		return true
+	}
+	for _, w := range p.written {
+		if at, ok := p.auth.hostAt(w.account, w.app); ok && at.Unix()-w.block.At >= int64(assetRewriteAfter/time.Second) {
+			return true
+		}
+	}
+	return false
+}
+
+// withheld is what a writer pass that overlapped a records or alias pass
+// publishes for host: the block this process last wrote for it, byte for
+// byte with its old at, when the host's entry still names the owner it was
+// decided for. Nothing otherwise. The old at only ages; the next settled
+// pass decides afresh.
+func (p *assetPolicy) withheld(host string, h edgeHost) (*edgeAssets, bool) {
+	w, ok := p.written[host]
+	if !ok || w.account != h.Account || w.app != h.App {
+		return nil, false
+	}
+	b := w.block
+	b.Paths = slices.Clone(b.Paths)
+	return &b, true
+}
+
+// passDone records a successful writer pass: whether it was settled, the
+// clocks it used, and, when it wrote, what it published.
+func (p *assetPolicy) passDone(clocks assetClocks, settled, wrote bool, hosts map[string]edgeHost) {
+	p.torn = !settled
+	if settled {
+		p.knownAt = clocks.known
+	}
+	if !wrote {
+		return
+	}
+	p.written = map[string]writtenAssets{}
+	for host, h := range hosts {
+		if h.Assets != nil {
+			b := *h.Assets
+			b.Paths = slices.Clone(b.Paths)
+			p.written[host] = writtenAssets{account: h.Account, app: h.App, block: b}
+		}
+	}
+}
+
+// heldAssetAts is hosts as the change gate compares them: a host whose
+// published at would advance by less than assetRewriteAfter over the at in
+// the last written file (last, the gate body) is compared with that older at,
+// so the advance alone is not a reason to write. Any other change to the
+// block, or an at that went back, still differs. hosts is not modified.
+func heldAssetAts(hosts map[string]edgeHost, last []byte) map[string]edgeHost {
+	var prior struct {
+		Hosts map[string]edgeHost `json:"hosts"`
+	}
+	if len(last) == 0 || json.Unmarshal(last, &prior) != nil {
+		return hosts
+	}
+	out := make(map[string]edgeHost, len(hosts))
+	for host, h := range hosts {
+		if was, ok := prior.Hosts[host]; ok && h.Assets != nil && was.Assets != nil {
+			if d := h.Assets.At - was.Assets.At; d >= 0 && d < int64(assetRewriteAfter/time.Second) {
+				held := *h.Assets
+				held.At = was.Assets.At
+				h.Assets = &held
+			}
+		}
+		out[host] = h
+	}
+	return out
+}

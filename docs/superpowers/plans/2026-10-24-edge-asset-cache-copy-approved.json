@@ -1,0 +1,204 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "EAC-1",
+      "text": "a folder your build writes files to, for example /assets/. repeat the flag for up to 8 folders. servers near your visitors may keep copies of the files in them",
+      "original": "a folder your build writes files to, for example /assets/. repeat the flag for up to 8 folders. servers near your visitors may keep copies of the files in them",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-2",
+      "text": "ship with no asset folders, ignoring any saved in .carlos/config",
+      "original": "ship with no asset folders, ignoring any saved in .carlos/config",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-20",
+      "text": "--assets and --no-assets cannot be used together. pick one.",
+      "original": "--assets and --no-assets cannot be used together. pick one.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-3",
+      "text": "asset path <path> must start and end with /. name the folder your build writes to, for example /assets/.",
+      "original": "asset path <path> must start and end with /. name the folder your build writes to, for example /assets/.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-4",
+      "text": "asset path / would cache every page on the site. name the folder your build writes to, for example /assets/.",
+      "original": "asset path / would cache every page on the site. name the folder your build writes to, for example /assets/.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-5",
+      "text": "asset path <path> cannot contain %, ?, #, * or \"..\". write a plain folder path such as /assets/.",
+      "original": "asset path <path> cannot contain %, ?, #, * or \"..\". write a plain folder path such as /assets/.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-6",
+      "text": "asset path <path> must be at most 128 bytes, with no doubled slashes and no . parts. write it the way a clean folder path reads, for example /_app/immutable/.",
+      "original": "asset path <path> must be at most 128 bytes, with no doubled slashes and no . parts. write it the way a clean folder path reads, for example /_app/immutable/.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-7",
+      "text": "declare at most 8 asset paths, and none inside another, such as /a/ and /a/b/. drop the extras and try again.",
+      "original": "declare at most 8 asset paths, and none inside another, such as /a/ and /a/b/. drop the extras and try again.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-8",
+      "text": "a static site is already served from every region, so it has no asset folders to declare. leave --assets off.",
+      "original": "a static site is already served from every region, so it has no asset folders to declare. leave --assets off.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-9",
+      "text": "ignoring the asset folders saved in .carlos/config, because a static site is already served from every region.",
+      "original": "ignoring the asset folders saved in .carlos/config, because a static site is already served from every region.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-21",
+      "text": "version <version> was already shipped with different asset folders. ship a new version to change them.",
+      "original": "version <version> was already shipped with different asset folders. ship a new version to change them.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-22",
+      "text": "this console is older than --assets and stored the release without your asset folders, so nothing would be kept near your visitors. nothing was promoted. update the console, then ship again under a new version.",
+      "original": "this console is older than --assets and stored the release without your asset folders, so nothing would be kept near your visitors. nothing was promoted. update the console, then ship again under a new version.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-10",
+      "text": "<host> will keep copies of the asset folders its release declares. servers pick this up within a minute.",
+      "original": "<host> will keep copies of the asset folders its release declares. servers pick this up within a minute.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-11",
+      "text": "<host> will keep no copies of its asset files, so every request for them reaches the app. servers pick this up within a minute.",
+      "original": "<host> will keep no copies of its asset files, so every request for them reaches the app. servers pick this up within a minute.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-15",
+      "text": "assets must be on or off.",
+      "original": "assets must be on or off.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-12",
+      "text": "purged the saved asset files of <app> on <n> instances. servers drop the old copies within a minute.",
+      "original": "purged the saved asset files of <app> on <n> instances. servers drop the old copies within a minute.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-13",
+      "text": "the purge of <app> changed <done> of <total> instances and left these unchanged: <hosts>. run carlos assets purge --app <app> again to finish it.",
+      "original": "the purge of <app> changed <done> of <total> instances and left these unchanged: <hosts>. run carlos assets purge --app <app> again to finish it.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-14",
+      "text": "HOST\tFOLDERS\tASSETS\tGENERATION\tPUBLISHED GENERATION\tPUBLISHED AT\n\na purge is done once the published generation matches the generation. servers that can reach the platform pick up a new generation within a minute. a server that cannot stops serving the app's saved asset files within an hour.",
+      "original": "HOST\tFOLDERS\tASSETS\tGENERATION\tPUBLISHED GENERATION\tPUBLISHED AT\n\na purge is done once the published generation matches the generation. servers that can reach the platform pick up a new generation within a minute. a server that cannot stops serving the app's saved asset files within an hour.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-16",
+      "text": "Throws away or inspects the copies that servers keep of an app's asset files. `carlos assets purge --app shop` makes every instance of the app forget what it has saved, so the next request for each file goes to the app. If it stops part way it names the instances that did not change, and running it again finishes the job. `carlos assets status --app shop` lists each instance with the folders its release declares, whether asset copying is on, and the generation the purge has reached. Copies are only kept for folders the release declares with `--assets`.\n\nA purge reaches every server that can read the platform's storage within a minute. A server that cannot stops serving the app's saved asset files within an hour.",
+      "original": "Throws away or inspects the copies that servers keep of an app's asset files. `carlos assets purge --app shop` makes every instance of the app forget what it has saved, so the next request for each file goes to the app. If it stops part way it names the instances that did not change, and running it again finishes the job. `carlos assets status --app shop` lists each instance with the folders its release declares, whether asset copying is on, and the generation the purge has reached. Copies are only kept for folders the release declares with `--assets`.\n\nA purge reaches every server that can read the platform's storage within a minute. A server that cannot stops serving the app's saved asset files within an hour.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-17",
+      "text": "Turns asset copying on or off for one instance. `off` means requests for its asset files always reach the app, which helps while you are debugging. `on` goes back to following the folders its release declares. An instance follows its release until you set it.",
+      "original": "Turns asset copying on or off for one instance. `off` means requests for its asset files always reach the app, which helps while you are debugging. `on` goes back to following the folders its release declares. An instance follows its release until you set it.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-18",
+      "text": "`--assets` names a folder your build writes its files to, for example `/assets/`. Repeat it for up to 8 folders. Each must start and end with `/`, be at most 128 bytes, and contain none of `%`, `?`, `#`, `*` or `..`. `/` alone is refused, because it would keep copies of every page. No folder may sit inside another. A static site cannot use it, because a static site is already served from every region. The folders belong to the release, so a rollback to an older build uses the folders that build declared.",
+      "original": "`--assets` names a folder your build writes its files to, for example `/assets/`. Repeat it for up to 8 folders. Each must start and end with `/`, be at most 128 bytes, and contain none of `%`, `?`, `#`, `*` or `..`. `/` alone is refused, because it would keep copies of every page. No folder may sit inside another. A static site cannot use it, because a static site is already served from every region. The folders belong to the release, so a rollback to an older build uses the folders that build declared.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "EAC-19",
+      "text": "`carlos deploy` takes the same repeatable `--assets` flag and passes it to the ship. Save the list as `\"assets\": [\"/assets/\"]` in `.carlos/config` and a bare `carlos deploy` declares it on every release. A flag on the command line replaces the saved list for that run, and `--no-assets` ships with none. A release that declares no folders gets no copies, so deploying a build without them turns copying off for that build. `--assets` and `--no-assets` cannot be given together.",
+      "original": "`carlos deploy` takes the same repeatable `--assets` flag and passes it to the ship. Save the list as `\"assets\": [\"/assets/\"]` in `.carlos/config` and a bare `carlos deploy` declares it on every release. A flag on the command line replaces the saved list for that run, and `--no-assets` ships with none. A release that declares no folders gets no copies, so deploying a build without them turns copying off for that build. `--assets` and `--no-assets` cannot be given together.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ]
+}

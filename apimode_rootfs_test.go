@@ -149,3 +149,55 @@ func TestAPISessionShipRootfsNamesAnOldConsole(t *testing.T) {
 		t.Fatalf("shipRootfs: %v, want the console's refusal", err)
 	}
 }
+
+// TestAPISessionShipRootfsCarriesAssets: ship --rootfs sends its --assets
+// folders in the meta part the way the binary path does, refuses an answer
+// that does not echo them (EAC-22, checkAssetsEcho), and sends no assets key
+// when none were given.
+func TestAPISessionShipRootfsCarriesAssets(t *testing.T) {
+	image := []byte("squashfs image bytes")
+	answer := map[string]any{"result": "shipped", "version": "0.1.0-1", "artifacts": map[string]any{},
+		"assets": map[string]any{"paths": []string{"/img/", "/assets/"}}}
+	ship := func(t *testing.T, answer map[string]any, assets []string) ([]rootfsTestPart, error) {
+		ts, parts := rootfsTestConsole(t, http.StatusCreated, answer)
+		s := newTestSession(ts.URL)
+		s.shipAssets = assets
+		_, err := s.shipRootfs(context.Background(), apiAcct{Seg: "acct"}, "shop", "0.1.0-1", rootfsTestBuilt(t, image, false), false, "", "")
+		return *parts, err
+	}
+	metaAssets := func(t *testing.T, parts []rootfsTestPart) *release.Assets {
+		t.Helper()
+		if len(parts) == 0 || parts[0].name != "meta" {
+			t.Fatalf("parts %+v, want meta first", parts)
+		}
+		var m struct {
+			Assets *release.Assets `json:"assets"`
+		}
+		if err := json.Unmarshal(parts[0].body, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m.Assets
+	}
+
+	parts, err := ship(t, answer, []string{"/assets/", "/img/"})
+	if err != nil {
+		t.Fatalf("shipRootfs with an echo: %v", err)
+	}
+	if got := metaAssets(t, parts); got == nil || !slices.Equal(got.Paths, []string{"/assets/", "/img/"}) {
+		t.Fatalf("meta assets %+v, want [/assets/ /img/] in the order given", got)
+	}
+
+	noEcho := maps.Clone(answer)
+	delete(noEcho, "assets")
+	if _, err := ship(t, noEcho, []string{"/assets/", "/img/"}); err == nil || err.Error() != eac22Text {
+		t.Fatalf("an answer without the echo: %v, want EAC-22", err)
+	}
+
+	parts, err = ship(t, noEcho, nil)
+	if err != nil {
+		t.Fatalf("a ship with no folders needs no echo: %v", err)
+	}
+	if got := metaAssets(t, parts); got != nil || bytes.Contains(parts[0].body, []byte("assets")) {
+		t.Fatalf("a ship with no folders sent %s", parts[0].body)
+	}
+}

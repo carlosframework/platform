@@ -41,6 +41,7 @@ route GET /api/cli/accounts/{account}/plan
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
 route GET /api/cli/apps/{account}/{app}/analytics
+route GET /api/cli/apps/{account}/{app}/assets
 route GET /api/cli/apps/{account}/{app}/availability
 route GET /api/cli/apps/{account}/{app}/channels
 route GET /api/cli/apps/{account}/{app}/config
@@ -169,6 +170,7 @@ route POST /api/cli/accounts/{account}/store/approve
 route POST /api/cli/accounts/{account}/store/decline
 route POST /api/cli/apps/{account}/new
 route POST /api/cli/apps/{account}/new-temporary
+route POST /api/cli/apps/{account}/{app}/assets/purge
 route POST /api/cli/apps/{account}/{app}/build-probe
 route POST /api/cli/apps/{account}/{app}/channels/resign
 route POST /api/cli/apps/{account}/{app}/config/sync

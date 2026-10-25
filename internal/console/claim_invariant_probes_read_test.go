@@ -161,6 +161,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/apps":                              claimAPIRead(nil, "/api/cli/apps", `"sqid":"bab"`, `"kass"`),
 	"route GET /api/cli/apps/{account}/list":               claimAPIRead(nil, "/api/cli/apps/bab/list", `"kass"`),
 	"route GET /api/cli/apps/{account}/{app}/analytics":    claimAPIRead(nil, "/api/cli/apps/bab/titogo/analytics", `"pv"`),
+	"route GET /api/cli/apps/{account}/{app}/assets":       claimAPIRead(claimWorldInstance, "/api/cli/apps/bab/titogo/assets", `"host":"acme.go.tito.io"`),
 	"route GET /api/cli/apps/{account}/{app}/availability": claimAPIRead(nil, "/api/cli/apps/bab/titogo/availability", `"groups"`),
 	"route GET /api/cli/apps/{account}/{app}/channels":     claimAPIRead(nil, "/api/cli/apps/bab/kass/channels", `"stable"`),
 	"route GET /api/cli/apps/{account}/{app}/config":       claimAPIRead(nil, "/api/cli/apps/bab/titogo/config", `"bundle"`),

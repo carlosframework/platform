@@ -116,7 +116,11 @@ func sayInstanceCatchallOnce(host, reason string) {
 // instance it could name. If it fails, the catch-all's existing rows are
 // kept as they are for this pass rather than dropped: a listing blip must
 // not take every team's name down.
-func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, error), reg *registry.Registry, now func() time.Time) {
+//
+// The result is true when the pass was INCOMPLETE here: the label count
+// failed (the names were kept, not decided), or an alias write failed. The
+// caller folds it into the pass's report.
+func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, error), reg *registry.Registry, now func() time.Time) (incomplete bool) {
 	claimed := make(map[string]Claim, len(claims))
 	for _, c := range claims {
 		claimed[c.Host] = c
@@ -162,6 +166,7 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 				counts, err := labelHosts(c.Account, c.App)
 				if err != nil {
 					log.Printf("domains: instance catch-all %s: list the app's instances: %v — keeping its names as they are this pass", c.Host, err)
+					incomplete = true
 					for _, a := range existing {
 						if a.Account == c.Account && a.App == c.App && strings.HasSuffix(a.Alias, "."+parent) &&
 							!strings.Contains(strings.TrimSuffix(a.Alias, "."+parent), ".") {
@@ -202,9 +207,11 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 				CreatedAt: now().Unix(),
 			}); err != nil {
 				log.Printf("domains: upsert instance alias %s: %v", name, err)
+				incomplete = true
 			}
 		}
 	}
+	return incomplete
 }
 
 // ReconcileAliases derives route_aliases, wildcard_domains and route_paths
@@ -230,7 +237,111 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 // call against one plus a GET per claim in the deployment, every few
 // seconds, on every box. nil is legal and means today's uncached fold.
 func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time, deploymentRoutes map[string]bool, cache *ClaimCache) error {
-	claims, listed, err := cache.listWithHosts(ctx, s)
+	return ReconcileAliasesReport(ctx, s, reg, now, deploymentRoutes, cache, nil)
+}
+
+// AliasReport is what a ReconcileAliasesReport pass says about itself.
+//
+// Complete is true only when every input the pass decided from was read and
+// every write it made landed. The box advances its domain confirmed time
+// (the bound on how stale a path or alias decision may be when the edge asset
+// cache acts on it) only after a complete pass, so a pass that logged a
+// failure and carried on must say so here, or a stale decision would keep
+// being published as current.
+//
+// The pass can be incomplete and still return nil: the callers' error
+// behaviour is unchanged (a failed claim listing is still an error, and an
+// errored pass is never complete).
+type AliasReport struct {
+	// Complete is the pass's answer; written by ReconcileAliasesReport.
+	Complete bool
+	// DeploymentRoutesPartial is an INPUT, set by the caller before the pass:
+	// the deploymentRoutes it passes came from a read that skipped an
+	// unusable edges file (edgesfile.DeploymentRoutesComplete said so). The
+	// map is non-nil and still used, but it may be missing the very route a
+	// claim conflicts with, so the pass cannot vouch for it.
+	DeploymentRoutesPartial bool
+}
+
+// relevantDropped returns the hosts of the listed-but-unread claims that the
+// pass cannot afford to have missed. A claim whose GET failed, or whose body
+// is unparseable or from a newer schema, always counts: nothing says it is
+// not ours. A claim whose GET said "does not exist" is the shape of the fleet
+// store door withholding a foreign account's (or a pending) body behind a
+// listing that still shows its name; that reaches this box's tables only
+// through an account with a route here, since every derivation requires the
+// claim's tenancy to match a local route's. So a not-found claim counts only
+// if some account it is tied to owns a route in this registry. The account is
+// found from what the pass already holds: a local route on the claim's own
+// host, an alias row for the host (plain, catch-all star, or an instance name
+// under a catch-all parent), or an earlier cached read of the claim. A
+// not-found claim tied to no account is not counted. The name reservation
+// from the listing is separate and unchanged.
+func relevantDropped(dropped []droppedClaim, routes []registry.Route, aliases []registry.RouteAlias) []string {
+	var out []string
+	var owns map[string]bool
+	for _, d := range dropped {
+		if !d.notFound {
+			out = append(out, d.host)
+			continue
+		}
+		if owns == nil {
+			owns = make(map[string]bool, len(routes))
+			for _, rt := range routes {
+				owns[release.RouteAccount(rt)] = true
+			}
+		}
+		parent, isCatchall := ParseInstanceCatchallHost(d.host)
+		isCatchall = isCatchall && InstanceCatchallHost(parent) == d.host
+		matters := d.account != "" && owns[d.account]
+		for _, rt := range routes {
+			if rt.Host == d.host && owns[release.RouteAccount(rt)] {
+				matters = true
+			}
+		}
+		for _, a := range aliases {
+			tied := a.Alias == d.host || a.Alias == "*."+d.host
+			if isCatchall && strings.HasSuffix(a.Alias, "."+parent) &&
+				!strings.Contains(strings.TrimSuffix(a.Alias, "."+parent), ".") {
+				tied = true
+			}
+			if tied && owns[a.Account] {
+				matters = true
+			}
+		}
+		if matters {
+			out = append(out, d.host)
+		}
+	}
+	return out
+}
+
+// ReconcileAliasesReport is ReconcileAliases plus a completeness report. A
+// nil rep is legal (ReconcileAliases passes one). rep.Complete is false on
+// every error return, and is otherwise written once, at the end, true only if
+// none of these happened:
+//
+//   - the label count for an instance catch-all failed
+//   - an alias, instance alias, catch-all alias, wildcard or path upsert failed
+//   - an alias, wildcard or path delete failed
+//   - a listed claim yielded no claim and the pass cannot rule it out
+//     (relevantDropped: any read error, unparseable body or newer schema; a
+//     not-found body only when its account owns a route on this box)
+//   - deploymentRoutes is nil (its read failed, so the "another box serves
+//     this as a route" guard was off for the pass) or rep.DeploymentRoutesPartial
+//     says the read skipped an unusable edges file
+//
+// Refusals that are decisions on bytes the pass did read (a reserved suffix, a
+// tenancy mismatch, a cap) are not incomplete: the same input refuses the same
+// way every pass.
+func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time, deploymentRoutes map[string]bool, cache *ClaimCache, rep *AliasReport) error {
+	if rep != nil {
+		rep.Complete = false // any early error return leaves it so
+	}
+	// incomplete is set at every point that logs a failure and carries on;
+	// the report is written once, at the end.
+	incomplete := deploymentRoutes == nil || (rep != nil && rep.DeploymentRoutesPartial)
+	claims, listed, dropped, err := cache.listWithHosts(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -245,6 +356,10 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 	existing, err := reg.ListAliases()
 	if err != nil {
 		return err
+	}
+	if h := relevantDropped(dropped, routes, existing); len(h) > 0 {
+		log.Printf("domains: %d claim(s) listed but unreadable this pass (e.g. %s) — the pass is incomplete", len(h), h[0])
+		incomplete = true
 	}
 	desired := map[string]bool{}
 	desiredWild := map[string]registry.WildcardDomain{}
@@ -308,6 +423,7 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 					CreatedAt: now().Unix(),
 				}); err != nil {
 					log.Printf("domains: upsert alias %s: %v", c.Host, err)
+					incomplete = true
 				}
 			}
 		}
@@ -529,16 +645,20 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 					CreatedAt: now().Unix(),
 				}); err != nil {
 					log.Printf("domains: upsert catch-all %s: %v", star, err)
+					incomplete = true
 				}
 			}
 		}
 	}
-	deriveInstanceAliases(claims, listed, routes, byHost, existing, deploymentRoutes, desired,
-		func(account, app string) (map[string]int, error) { return InstanceLabelCounts(ctx, s, account, app) }, reg, now)
+	if deriveInstanceAliases(claims, listed, routes, byHost, existing, deploymentRoutes, desired,
+		func(account, app string) (map[string]int, error) { return InstanceLabelCounts(ctx, s, account, app) }, reg, now) {
+		incomplete = true
+	}
 	for _, a := range existing {
 		if !desired[a.Alias] {
 			if err := reg.DeleteAlias(a.Alias); err != nil {
 				log.Printf("domains: remove alias %s: %v", a.Alias, err)
+				incomplete = true
 			}
 		}
 	}
@@ -559,6 +679,7 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 		if !cur {
 			if err := reg.UpsertWildcardDomain(w); err != nil {
 				log.Printf("domains: upsert wildcard %s: %v", h, err)
+				incomplete = true
 			}
 		}
 	}
@@ -566,6 +687,7 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 		if _, ok := desiredWild[e.Host]; !ok {
 			if err := reg.DeleteWildcardDomain(e.Host); err != nil {
 				log.Printf("domains: remove wildcard %s: %v", e.Host, err)
+				incomplete = true
 			}
 		}
 	}
@@ -582,14 +704,19 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 	for _, p := range desiredPaths {
 		if err := reg.UpsertPath(p); err != nil {
 			log.Printf("domains: upsert path %s/%s: %v", p.Host, p.Prefix, err)
+			incomplete = true
 		}
 	}
 	for _, p := range existingPaths {
 		if _, ok := desiredPaths[p.Host+"\x00"+p.Prefix]; !ok {
 			if err := reg.DeletePath(p.Host, p.Prefix); err != nil {
 				log.Printf("domains: remove path %s/%s: %v", p.Host, p.Prefix, err)
+				incomplete = true
 			}
 		}
+	}
+	if rep != nil {
+		rep.Complete = !incomplete
 	}
 	return nil
 }

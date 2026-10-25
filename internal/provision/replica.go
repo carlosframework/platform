@@ -81,7 +81,14 @@ type ReplicaRecord struct {
 // the proof ValidateShape's replica rails have already run, and this writer
 // re-checks nothing.
 func CreateRecordReplica(ctx context.Context, s release.Store, rec ReplicaRecord) error {
-	return CreateRecord(ctx, s, rec.Record)
+	// A replica is an instance record like any other, so it draws its own
+	// asset generation at create (edge asset cache design §6). The
+	// generation is not one of the replica rails ValidateShape checked.
+	r := rec.Record
+	if err := EnsureAssetGen(&r); err != nil {
+		return err
+	}
+	return CreateRecord(ctx, s, r)
 }
 
 // ListRecordReplicas returns an app's records that ARE replicas — the

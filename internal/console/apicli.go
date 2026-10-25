@@ -1885,6 +1885,9 @@ type shipMeta struct {
 	Hibernate  bool            `json:"hibernate,omitempty"`
 	JIT        bool            `json:"jit,omitempty"`
 	RootfsSize int64           `json:"rootfs_size,omitempty"`
+	// Assets is the release's asset folders (`carlos ship --assets`,
+	// edge asset cache spec). ADDITIVE: absent without the flag.
+	Assets *release.Assets `json:"assets,omitempty"`
 }
 
 // handleAPIShip answers `carlos ship`: a multipart upload of one release's
@@ -2126,6 +2129,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	if refuseBadSwap(w, meta.Swap) {
 		return
 	}
+	if meta.Assets != nil && refuseBadAssets(w, meta.Assets.Paths, meta.Kind) {
+		return
+	}
 	// What the rest of the body may hold, now that the meta says the kind.
 	var procs map[string]release.Process
 	if rootfs {
@@ -2327,6 +2333,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		Label:        meta.Label,
 		Notes:        meta.Notes,
 		Swap:         meta.Swap,
+		Assets:       meta.Assets, // nil when the meta part carried no key
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -2372,6 +2379,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		if refuseSwapConflict(w, existing.Swap, meta.Swap, ver) {
 			return
 		}
+		if refuseAssetsConflict(w, existing.Assets, meta.Assets, ver) {
+			return
+		}
 		// Identical content already shipped: answer success without
 		// writing anything — calling release.Ship again would only
 		// rediscover this the slow way, and would in fact trip its OWN
@@ -2388,7 +2398,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// did this version end up declaring".
 		addCapabilitiesEcho(body, existing.Capabilities)
 		addSwapEcho(body, existing.Swap)
+		addAssetsEcho(body, existing.Assets)
 		addBuildProbe(body, probe)
+		if !s.mintShippedAssets(ctx, w, acct.Sqid, app, existing.Assets) {
+			return
+		}
 		writeJSON(w, http.StatusOK, body)
 		return
 	}
@@ -2447,7 +2461,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
 	addCapabilitiesEcho(body, m.Capabilities)
 	addSwapEcho(body, m.Swap)
+	addAssetsEcho(body, m.Assets)
 	addBuildProbe(body, probe)
+	if !s.mintShippedAssets(ctx, w, acct.Sqid, app, m.Assets) {
+		return
+	}
 	writeJSON(w, http.StatusCreated, body)
 }
 

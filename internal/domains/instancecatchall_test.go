@@ -513,11 +513,22 @@ func TestInstanceCatchallKeepsNamesWhenTheListingFails(t *testing.T) {
 		t.Fatal("precondition: the name derives")
 	}
 	failing := listFailStore{dir, instanceRecordsPrefix("bad", "dev-managed-jelly")}
-	if err := ReconcileAliases(context.Background(), failing, reg, aliasNow(), nil, nil); err != nil {
+	// Complete starts true so the assertion below is the pass's doing.
+	rep := AliasReport{Complete: true}
+	if err := ReconcileAliasesReport(context.Background(), failing, reg, aliasNow(), map[string]bool{}, nil, &rep); err != nil {
 		t.Fatal(err)
 	}
 	if a, ok := aliasMap(t, reg)["acme.letsjelly.dev"]; !ok || a.Host != "acme.bad.carlos.exciting.io" {
 		t.Fatalf("the name was dropped on a listing failure: %+v", aliasMap(t, reg))
+	}
+	// The pass is still nil-error, but it did not see the app's instances,
+	// so the box must not advance its domain confirmed time on it.
+	if rep.Complete {
+		t.Fatal("a pass that could not list the app's instances reported complete")
+	}
+	// ReconcileAliases keeps its signature and its nil result.
+	if err := ReconcileAliases(context.Background(), failing, reg, aliasNow(), nil, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 

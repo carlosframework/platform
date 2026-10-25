@@ -247,6 +247,12 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		Channel: channel, Kind: "static",
 		CreatedAt: time.Now().UTC(), CreatedBy: principal,
 	}
+	// The primary record draws its asset generation at create, like every
+	// instance record (edge asset cache design §6).
+	if err := provision.EnsureAssetGen(&rec); err != nil {
+		log.Printf("console: attach %s/%s %s: %v", acct.Sqid, app, host, err)
+		return attachResult{}, &doorRefusal{http.StatusBadGateway, "could not create the instance — try again"}
+	}
 	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
 		// A record already at this key is NOT a failure to undo. The key is
 		// account+app scoped, so a create that lost the race lost it to this

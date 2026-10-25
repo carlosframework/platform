@@ -122,6 +122,10 @@ func TestShipRootfsFlagRefusals(t *testing.T) {
 		{"rootfs with positional arguments", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "extra"}, "--rootfs takes the image or directory as its value, so leave the other arguments off"},
 		{"rootfs without processes", []string{"-app", "shop", "--rootfs", dir}, "--rootfs needs --processes, a JSON file holding the release's processes"},
 		{"rootfs without an app", []string{"--rootfs", dir, "--processes", procs}, "usage: carlos ship --app <a> --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit]"},
+		// --assets meets the binary path's grammar before anything is built,
+		// and --check, which ships nothing, refuses it rather than ignore it.
+		{"rootfs with a bad asset folder", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "--assets", "/"}, eac4Text},
+		{"check with assets", []string{"--rootfs", dir, "--processes", procs, "--check", "--assets", "/assets/"}, "--check ships nothing, so it cannot be combined with --assets"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -347,5 +351,40 @@ func TestShipRootfsRemovesItsScratch(t *testing.T) {
 	}
 	if left := rootfsScratchLeft(t, tmp); len(left) != 0 {
 		t.Errorf("a refused ship left its scratch: %v", left)
+	}
+}
+
+// TestShipRootfsDirectCarriesAssetsAndBackfills: direct-mode ship --rootfs
+// --assets writes the folders into the stored manifest and, as the binary
+// path does, gives every instance record of the app without an asset
+// generation one, keeping a generation already drawn (edge asset cache
+// design §6). Real binary, real bucket.
+func TestShipRootfsDirectCarriesAssetsAndBackfills(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the carlos binary")
+	}
+	run, bucket := versioningCLI(t)
+	dir, procs := rootfsRailsDir(t)
+	st := release.NewDirStore(bucket)
+	ctx := context.Background()
+	putDirectAssetRecord(t, st, release.OpsAccount, "shop.example.com", "")
+	putDirectAssetRecord(t, st, release.OpsAccount, "shop-2.example.com", "0123456789abcdef")
+
+	out, err := run("ship", "-app", "shop", "-version", "0.1.0-1", "--rootfs", dir, "--processes", procs, "--assets", "/assets/")
+	if err != nil {
+		t.Fatalf("ship --rootfs --assets: %v\n%s", err, out)
+	}
+	m, err := release.GetManifest(ctx, st, release.OpsAccount, "shop", "0.1.0-1")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	if m.Assets == nil || len(m.Assets.Paths) != 1 || m.Assets.Paths[0] != "/assets/" {
+		t.Fatalf("stored assets %+v, want [/assets/]", m.Assets)
+	}
+	if got := directAssetGen(t, st, release.OpsAccount, "shop.example.com"); !directAssetGenRE.MatchString(got) {
+		t.Fatalf("the record without a generation holds %q after the ship", got)
+	}
+	if got := directAssetGen(t, st, release.OpsAccount, "shop-2.example.com"); got != "0123456789abcdef" {
+		t.Fatalf("a record with a generation was given %q", got)
 	}
 }

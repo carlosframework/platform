@@ -704,6 +704,13 @@ func (s *Server) registerCLIRoutes() {
 	// keeps serving. Same {host} wildcard, same gate, same byte-identical
 	// 404 as its GET and DELETE siblings.
 	s.cliRoute("PATCH /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceUpdate)
+	// The edge asset cache's purge and status (design §6, apiassets.go).
+	// The purge draws a fresh asset generation for every instance of the
+	// app: the deploy loop's and a deploy pipeline's act, beside the ship
+	// that declared the folders. The status read is open to every app role:
+	// it shows the app's own records and what their homes published.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/assets/purge", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIAssetsPurge)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/assets", svcrole.Allow(svcrole.Publish, svcrole.Deploy, svcrole.Instance, svcrole.Operate), s.handleAPIAssetsStatus)
 	// The residence-move doors (issue #331): requested by the tenant's
 	// ROUTER with the app-held instance token (titogo's residence design —
 	// never by an instance about itself... which the role system cannot yet

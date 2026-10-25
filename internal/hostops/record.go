@@ -161,6 +161,12 @@ func PrepareInstance(r provision.Record, now time.Time, region string) (Record, 
 		return Record{}, ErrIdentity
 	}
 	r.CreatedAt = now.UTC()
+	// The claim path's create writes this body, so the record draws its
+	// asset generation here unless its creator already did (edge asset
+	// cache design §6).
+	if err := provision.EnsureAssetGen(&r); err != nil {
+		return Record{}, err
+	}
 	body, err := json.Marshal(r)
 	if err != nil {
 		return Record{}, err

@@ -63,6 +63,11 @@ type cliConfig struct {
 	Kind     string `json:"kind"`
 	Artifact string `json:"artifact"`
 	Target   string `json:"target"`
+	// Assets is the saved asset folders a zero-arg deploy declares on every
+	// release (edge asset cache spec): the first list-valued key. loadConfig
+	// trims each entry and drops empties; the grammar is checked at deploy,
+	// where a bad entry can be refused. Absent means declare nothing.
+	Assets []string `json:"assets,omitempty"`
 	// UpdateCheck: "off" disables the once-a-day newer-release hint
 	// (update.go). Any other value — including absent — leaves it on.
 	UpdateCheck string `json:"update_check"`
@@ -217,6 +222,19 @@ func configDestination(console string) string {
 	return cfg.Destination
 }
 
+// configAssets resolves the saved asset folders: the nearest file that sets
+// the assets key (an empty list is an opinion: it declares nothing), with that
+// same file's console for the pairing rule, configApp's contract for the
+// sibling key. Independent of the deploy block, so a deploy that names its
+// artifact on the command line still finds the project's list.
+func configAssets() (assets []string, source, fileConsole string, err error) {
+	cfg, src, err := walkConfig(func(c cliConfig) bool { return c.Assets != nil })
+	if err != nil || src == "" {
+		return nil, "", "", err
+	}
+	return cfg.Assets, src, cfg.Console, nil
+}
+
 // configDeploy resolves the project's deploy block: the nearest file that
 // names an artifact, whole — kind/artifact/target travel together, and
 // mixing halves of two files would ship one project's bytes with
@@ -290,6 +308,15 @@ func loadConfig(path string) (cliConfig, error) {
 	cfg.Kind = strings.TrimSpace(cfg.Kind)
 	cfg.Artifact = strings.TrimSpace(cfg.Artifact)
 	cfg.Target = strings.TrimSpace(cfg.Target)
+	if cfg.Assets != nil {
+		trimmed := make([]string, 0, len(cfg.Assets))
+		for _, a := range cfg.Assets {
+			if a = strings.TrimSpace(a); a != "" {
+				trimmed = append(trimmed, a)
+			}
+		}
+		cfg.Assets = trimmed
+	}
 	return cfg, nil
 }
 
@@ -311,6 +338,12 @@ func overlayDestination(top, block cliConfig) cliConfig {
 		if strings.TrimSpace(kv.v) != "" {
 			*kv.dst = kv.v
 		}
+	}
+	// The list is the one key that is not a string. A block that names it,
+	// even as [], replaces the top level's: an empty list is how a
+	// destination says it declares nothing.
+	if block.Assets != nil {
+		top.Assets = block.Assets
 	}
 	return top
 }

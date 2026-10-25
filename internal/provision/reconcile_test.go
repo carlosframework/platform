@@ -3680,3 +3680,101 @@ func TestListAllRecordsStrictKeepsFailingClosed(t *testing.T) {
 		t.Fatalf("a record that will not Get = %+v, %v, %v; want an error and nothing else", recs, unreadable, err)
 	}
 }
+
+// TestRouteForCarriesAssets: the mint renders the record's opt-out and
+// generation onto the route. An absent Assets follows the release (AssetsOff
+// false); only an explicit false switches the route off.
+func TestRouteForCarriesAssets(t *testing.T) {
+	off := false
+	on := true
+	rec := Record{Host: "shop.example.com", App: "shop", Account: "abc", Channel: "stable", Assets: &off, AssetGen: "0123456789abcdef"}
+	got := RouteFor(rec, "/data", "seed", false, nil)
+	if !got.AssetsOff || got.AssetGen != "0123456789abcdef" {
+		t.Fatalf("AssetsOff = %v, AssetGen = %q, want true and the record's token", got.AssetsOff, got.AssetGen)
+	}
+	for name, a := range map[string]*bool{"absent": nil, "true": &on} {
+		rec := Record{Host: "shop.example.com", App: "shop", Account: "abc", Channel: "stable", Assets: a}
+		got := RouteFor(rec, "/data", "seed", false, nil)
+		if got.AssetsOff || got.AssetGen != "" {
+			t.Errorf("%s: AssetsOff = %v, AssetGen = %q, want false and empty", name, got.AssetsOff, got.AssetGen)
+		}
+	}
+}
+
+// TestReconcileConvergesAssets: a record whose AssetGen or opt-out changes
+// after mint converges onto the owned row within one pass through
+// convergeOwned, touching only the two asset columns, in both directions.
+func TestReconcileConvergesAssets(t *testing.T) {
+	s, sqid := shopSetup(t)
+	rec := shopRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "a.shop.example.com")
+	if before.AssetsOff || before.AssetGen != "" {
+		t.Fatalf("minted AssetsOff = %v, AssetGen = %q, want false and empty", before.AssetsOff, before.AssetGen)
+	}
+
+	rec.AssetGen = "0123456789abcdef"
+	putReplace(t, s, RecordKey(sqid, "shop", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "a.shop.example.com")
+	if after.AssetGen != "0123456789abcdef" || after.AssetsOff {
+		t.Errorf("AssetGen = %q, AssetsOff = %v, want the new token and false", after.AssetGen, after.AssetsOff)
+	}
+	after.AssetGen = before.AssetGen
+	if after != before {
+		t.Errorf("converging the asset generation touched another column:\n before %+v\n after  %+v", before, after)
+	}
+
+	// A purge: a fresh token replaces the old one.
+	rec.AssetGen = "fedcba9876543210"
+	putReplace(t, s, RecordKey(sqid, "shop", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "a.shop.example.com").AssetGen; got != "fedcba9876543210" {
+		t.Errorf("AssetGen = %q after a purge, want the fresh token", got)
+	}
+
+	// The opt-out reaches the row, and clearing it reaches the row too.
+	off := false
+	rec.Assets = &off
+	putReplace(t, s, RecordKey(sqid, "shop", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "a.shop.example.com"); !got.AssetsOff || got.AssetGen != "fedcba9876543210" {
+		t.Errorf("AssetsOff = %v, AssetGen = %q, want true and the token kept", got.AssetsOff, got.AssetGen)
+	}
+	rec.Assets = nil
+	rec.AssetGen = ""
+	putReplace(t, s, RecordKey(sqid, "shop", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "a.shop.example.com"); got.AssetsOff || got.AssetGen != "" {
+		t.Errorf("AssetsOff = %v, AssetGen = %q, want both cleared", got.AssetsOff, got.AssetGen)
+	}
+}
+
+// TestShapeMismatchIgnoresAssets: the asset columns are record-owned, so a
+// hand-added route that disagrees on them is still adopted, and
+// convergeOwned stamps the record's values on afterwards.
+func TestShapeMismatchIgnoresAssets(t *testing.T) {
+	a := registry.Route{Kind: "instance", AssetsOff: true, AssetGen: "0123456789abcdef"}
+	b := registry.Route{Kind: "instance"}
+	if shapeMismatch(a, b) != "" {
+		t.Fatalf("differing asset columns blocked adoption: %q, want a match", shapeMismatch(a, b))
+	}
+	if shapeMismatch(b, a) != "" {
+		t.Fatalf("differing asset columns blocked adoption: %q, want a match", shapeMismatch(b, a))
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -55,6 +56,75 @@ func deployRegionPreflight(res apiRegionsResult, readErr error, app, asked strin
 	return errors.New(deployRegionMismatch(app, res.AppDefault.Name))
 }
 
+// The deploy-only asset sentences (edge asset cache copy record). The --assets
+// help (EAC-1) and the static refusal (EAC-8) are cli.go's shared constants.
+const (
+	deployNoAssetsFlagHelp  = "ship with no asset folders, ignoring any saved in .carlos/config"                                               // EAC-2
+	deployAssetsSavedStatic = "ignoring the asset folders saved in .carlos/config, because a static site is already served from every region." // EAC-9
+	deployAssetsBoth        = "--assets and --no-assets cannot be used together. pick one."                                                    // EAC-20
+)
+
+// deployAssets resolves the asset folders a deploy declares. flagSet says
+// --assets was given (flag holds its values); noAssets is --no-assets; saved
+// is the project's saved list; kind is the release kind, final by now.
+//
+//   - both flags together are refused (EAC-20), whatever the kind;
+//   - --no-assets declares none, and a saved list is not even looked at;
+//   - --assets replaces the saved list for the run, and is refused on a static
+//     release (EAC-8);
+//   - otherwise the saved list answers, except on a static release, where it is
+//     dropped with a notice (EAC-9) rather than refused: the person typed
+//     nothing wrong.
+//
+// Every list that will be declared meets release.ValidAssetPaths. The result
+// is nil, never empty, when nothing is declared, so the ship meta carries no
+// assets key.
+func deployAssets(flagSet bool, flag []string, noAssets bool, saved []string, kind string) (paths []string, notice string, err error) {
+	if flagSet && noAssets {
+		return nil, "", errors.New(deployAssetsBoth)
+	}
+	if noAssets {
+		return nil, "", nil
+	}
+	if flagSet {
+		if err := checkShipAssets(kind, flag); err != nil {
+			return nil, "", err
+		}
+		return flag, "", nil
+	}
+	if len(saved) == 0 {
+		return nil, "", nil
+	}
+	if kind == "static" {
+		return nil, deployAssetsSavedStatic, nil
+	}
+	if err := release.ValidAssetPaths(saved); err != nil {
+		return nil, "", err
+	}
+	return saved, "", nil
+}
+
+// savedAssetsFor is the project's saved asset folders for a session on
+// console: nil unless the file that sets them names that same console, the
+// pairing every project default follows (a file's defaults mean its stack).
+func savedAssetsFor(console string) ([]string, error) {
+	assets, src, fileConsole, err := configAssets()
+	if err != nil || src == "" || fileConsole != console {
+		return nil, err
+	}
+	return assets, nil
+}
+
+// deployAssetsToSave says whether this run's --assets is worth offering to
+// save, and the list to save: the run used --assets, declares something, and
+// it is not what the project already has saved.
+func deployAssetsToSave(flagSet bool, paths, saved []string) ([]string, bool) {
+	if !flagSet || len(paths) == 0 || slices.Equal(paths, saved) {
+		return nil, false
+	}
+	return paths, true
+}
+
 // runDeploy is `carlos deploy`. API-mode only (spec §6): direct-bucket
 // operators keep ship + promote as separate acts; deploy is the member path
 // that ships, promotes to the channel the app's instances already follow,
@@ -87,11 +157,14 @@ func runDeploy(args []string) {
 	ttlFlag := fs.String("ttl", "", "how long a temporary app lives, 1h to 30d (default 7d); implies --temporary")                                                           // C11.22
 	regionFlag := fs.String("region", "", flagRegionDeploy)
 	swap := fs.String("swap", "", shipSwapFlagHelp)
+	var assets assetPathsFlag
+	fs.Var(&assets, "assets", shipAssetsFlagHelp)
+	noAssets := fs.Bool("no-assets", false, deployNoAssetsFlagHelp)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
 		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
-		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" + // C11.23
+		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--assets <folder>]... [--no-assets] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" + // C11.23
 		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
 	temp, ttl, terr := temporaryDeployFlags(*temporary, flagWasSet(fs, "ttl"), *ttlFlag, *hostFlag, flagWasSet(fs, "kind"), *kind, fs.NArg())
 	if terr != nil {
@@ -99,6 +172,14 @@ func runDeploy(args []string) {
 	}
 	if temp {
 		*kind = "static"
+	}
+	// The two asset flags are refused together, and a bad folder or any
+	// folder on a static release is refused, before the console is asked
+	// anything. The saved list is only known (and the kind only final) in the
+	// zero-arg branch below, which resolves again.
+	flagAssets := flagWasSet(fs, "assets")
+	if _, _, aerr := deployAssets(flagAssets, assets, *noAssets, nil, *kind); aerr != nil {
+		log.Fatalf("deploy: %v", aerr)
 	}
 	if *ver == "" {
 		*ver = gitShortHead()
@@ -261,6 +342,28 @@ func runDeploy(args []string) {
 		// flag: without it a config value like "--kind=static" would mutate
 		// the deploy's shape instead of being shipped (or refused).
 		fs.Parse([]string{"--", artifact})
+	}
+	// The saved list answers for every deploy in the project, whether the
+	// artifact came from the config, the wizard or the command line. The kind
+	// is final here, so this is where a static release drops it (EAC-9).
+	savedAssets, serr := savedAssetsFor(sess.console)
+	if serr != nil {
+		log.Fatalf("deploy: %v", serr)
+	}
+	assetPaths, assetsNotice, aerr := deployAssets(flagAssets, assets, *noAssets, savedAssets, *kind)
+	if aerr != nil {
+		log.Fatalf("deploy: %v", aerr)
+	}
+	if assetsNotice != "" {
+		mutedf(stdout, "%s", assetsNotice)
+	}
+	sess.shipAssets = assetPaths
+	// --assets is a choice made on the command line, but it is the one flag
+	// worth keeping: a later deploy that forgot it would turn the cache off
+	// for the release. Offered on any deploy, when it differs from what is
+	// saved.
+	if list, ok := deployAssetsToSave(flagAssets, assetPaths, savedAssets); ok {
+		newly["assets"] = list
 	}
 
 	if len(newly) > 0 && interactiveTerminal() {

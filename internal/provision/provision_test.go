@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +50,34 @@ func TestRecordWireShapeIsAdditive(t *testing.T) {
 	if rec.Hibernate != nil {
 		t.Errorf("Hibernate = %v, want nil — absent and false are different facts here", rec.Hibernate)
 	}
+	if rec.Assets != nil {
+		t.Errorf("Assets = %v, want nil — absent and false are different facts here", rec.Assets)
+	}
+	if rec.AssetGen != "" {
+		t.Errorf("AssetGen = %q, want empty — a record from before the field names no generation", rec.AssetGen)
+	}
+	if !rec.AssetsOn() {
+		t.Error("AssetsOn() = false, want true — absent means follow the release")
+	}
+	off := false
+	if (Record{Assets: &off}).AssetsOn() {
+		t.Error("AssetsOn() = true for an explicit false, want false")
+	}
+	on := true
+	if !(Record{Assets: &on}).AssetsOn() {
+		t.Error("AssetsOn() = false for an explicit true, want true")
+	}
+	// A legacy record round-tripped through the new struct marshals without
+	// either new key.
+	body, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"assets", "asset_gen"} {
+		if strings.Contains(string(body), `"`+key+`"`) {
+			t.Errorf("legacy record marshals %q when it was never set: %s", key, body)
+		}
+	}
 	if got := rec.KindOrDefault(); got != "instance" {
 		t.Errorf("KindOrDefault() = %q, want instance", got)
 	}
@@ -72,7 +101,7 @@ func TestRecordMarshalOmitsAbsentShapeFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"kind", "addr", "unit", "hibernate", "environment", "status_named", "steering"} {
+	for _, key := range []string{"kind", "addr", "unit", "hibernate", "environment", "status_named", "steering", "assets", "asset_gen"} {
 		if strings.Contains(string(body), `"`+key+`"`) {
 			t.Errorf("marshalled record carries %q when it was never set: %s", key, body)
 		}
@@ -1418,5 +1447,27 @@ func TestListRecordsStrictFailsOnAnyReadFailure(t *testing.T) {
 	ls := &bucketShaped{Store: inner, failList: RecordsPrefix(sqid, "shop")}
 	if recs, unreadable, err := ListRecordsStrict(ctx, ls, sqid, "shop", 10); err == nil || recs != nil || unreadable != nil {
 		t.Fatalf("ListRecordsStrict over a failed listing = %+v, %v, %v; want an error", recs, unreadable, err)
+	}
+}
+
+// TestNewAssetGenShape pins the asset generation token (edge asset cache
+// design section 6): 64 random bits as 16 lowercase hex, a fresh one per call.
+func TestNewAssetGenShape(t *testing.T) {
+	re := regexp.MustCompile(`^[0-9a-f]{16}$`)
+	a, err := NewAssetGen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewAssetGen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []string{a, b} {
+		if !re.MatchString(g) {
+			t.Errorf("NewAssetGen() = %q, want 16 lowercase hex", g)
+		}
+	}
+	if a == b {
+		t.Errorf("two NewAssetGen() calls returned %q", a)
 	}
 }

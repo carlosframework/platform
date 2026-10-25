@@ -810,6 +810,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps":                                       claimRead("lists the caller's apps"),
 	"route GET /api/cli/apps/{account}/list":                        claimRead("lists an account's apps with lifecycle times"),
 	"route GET /api/cli/apps/{account}/{app}/analytics":             claimRead("reads analytics"),
+	"route GET /api/cli/apps/{account}/{app}/assets":                claimRead("reads instance records, the channel heads' manifests and the edges files"),
 	"route GET /api/cli/apps/{account}/{app}/availability":          claimRead("reads availability counts"),
 	"route GET /api/cli/apps/{account}/{app}/channels":              claimRead("reads channel pointers"),
 	"route GET /api/cli/apps/{account}/{app}/config":                claimRead("reads app config metadata (never secret values)"),
@@ -946,6 +947,17 @@ var claimFixtures = map[string]claimFixture{
 			cx.instance(t, `{"host":"ha.go.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:7001"]}`)
 		},
 		do: claimAPI(http.MethodPatch, "/api/cli/apps/bab/titogo/instances/ha.go.tito.io", `{"addrs":["127.0.0.1:7002","127.0.0.1:7001"]}`),
+	}},
+
+	// The asset purge (edge asset cache design §6): a fresh generation on
+	// every instance record of the app.
+	"route POST /api/cli/apps/{account}/{app}/assets/purge": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.instanceWorld(t)
+			cx.instance(t, `{"host":"assets.go.tito.io","region":"ie"}`)
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/assets/purge", `{}`),
 	}},
 
 	// ---- POST: browser, account level ----

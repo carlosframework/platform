@@ -1,0 +1,15 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "EAC-25",
+      "text": "the list stops at <n> instances, so it may not show every instance of <app>. a purge is only known to be done once every instance is listed.",
+      "original": "the list stops at <n> instances, so it may not show every instance of <app>. a purge is only known to be done once every instance is listed.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ]
+}

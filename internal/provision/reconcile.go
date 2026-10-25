@@ -136,11 +136,30 @@ type ReconcileConfig struct {
 	// Seeds is the seeded-instances wiring (seedreconcile.go). Nil: every
 	// seeded record is left alone.
 	Seeds *SeedHooks
+	// Report, when set, is filled before Reconcile returns with the apps
+	// this pass read completely and applied (edge asset cache design §4.2,
+	// ReconcileReport). Nil: nobody asks, and the pass is exactly as before.
+	Report *ReconcileReport
 
 	// beforeHoldWrite is the tests' pause under the host's hold lock, just
 	// before holdExisting's conditional write (TestReconcileHoldWrite...).
 	// Nil in the agent.
 	beforeHoldWrite func(host string)
+}
+
+// ReconcileReport is what one Reconcile pass says about each app's records
+// (edge asset cache design §4.2): Complete holds "<acct>/<app>" for every
+// app that has an in-scope record this pass and whose records the pass read
+// completely and applied to the registry without error. The box takes the
+// pass's start time as such an app's records confirmed time; an app left
+// out keeps its previous one. A wrong "complete" lets a stale asset
+// generation stay published, so every doubt leaves the app out: a partial
+// listing, a record that would not read or could not be used, a record the
+// pass skipped or did not converge in full, an unreadable account manifest,
+// a retirement that did not happen. A pass that returns an error, and a dry
+// run, leave Complete empty.
+type ReconcileReport struct {
+	Complete map[string]bool
 }
 
 // InboundAny and InboundNone are the closed vocabulary ReconcileConfig.Inbound
@@ -440,6 +459,8 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
 		Steering:    rec.Steering,
+		AssetsOff:   !rec.AssetsOn(),
+		AssetGen:    rec.AssetGen,
 		Replicas:    replicaSet(rec.Replicas),
 		Replica:     rec.Role == "replica",
 		Gate:        rec.Gate,
@@ -704,12 +725,21 @@ func shapeMismatch(existing, want registry.Route) string {
 // one of the two callers is exactly the single-unguarded-write failure mode
 // the pass exists to prevent (design §4.3). Guarding here means both call
 // sites are safe by construction, not by each one remembering to check.
-func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, policy *UpdatePolicy, policyKnown bool, dryRun bool) {
+//
+// A failed write is logged where it happens and the remaining columns still
+// converge; the failures come back joined (astra P7-1), so the caller can
+// tell a row it applied from one it did not (ReconcileReport). Nil means
+// every write it needed landed, including when none was needed; with
+// policyKnown false the update settings were not judged at all, which the
+// caller has to count for itself. A dry run writes nothing and returns nil.
+func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, policy *UpdatePolicy, policyKnown bool, dryRun bool) error {
+	var errs []error
 	if rec.Channel != "" && existing.Channel != rec.Channel {
 		if dryRun {
 			log.Printf("provision: dry-run: would converge %s channel %s -> %s", rec.Host, existing.Channel, rec.Channel)
 		} else if err := reg.SetChannel(rec.Host, rec.Channel); err != nil {
 			log.Printf("provision: converge channel on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge channel on %s: %w", rec.Host, err))
 		} else {
 			log.Printf("provision: converged %s channel %s -> %s", rec.Host, existing.Channel, rec.Channel)
 		}
@@ -719,6 +749,7 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: dry-run: would converge %s environment %q -> %q", rec.Host, existing.Environment, rec.Environment)
 		} else if err := reg.SetEnvironment(rec.Host, rec.Environment); err != nil {
 			log.Printf("provision: converge environment on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge environment on %s: %w", rec.Host, err))
 		} else {
 			log.Printf("provision: converged %s environment %q -> %q", rec.Host, existing.Environment, rec.Environment)
 		}
@@ -728,6 +759,7 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: dry-run: would converge %s status-named %v -> %v", rec.Host, existing.StatusNamed, *rec.StatusNamed)
 		} else if err := reg.SetStatusNamed(rec.Host, *rec.StatusNamed); err != nil {
 			log.Printf("provision: converge status-named on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge status-named on %s: %w", rec.Host, err))
 		} else {
 			log.Printf("provision: converged %s status-named %v -> %v", rec.Host, existing.StatusNamed, *rec.StatusNamed)
 		}
@@ -747,6 +779,7 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
 		} else if err := reg.SetUpstreams(rec.Host, addr, addrs, health); err != nil {
 			log.Printf("provision: converge upstreams on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge upstreams on %s: %w", rec.Host, err))
 		} else {
 			log.Printf("provision: converged %s upstreams addr %q -> %q, addrs %q -> %q (probe %q -> %q)",
 				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
@@ -757,8 +790,24 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: dry-run: would converge %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
 		} else if err := reg.SetSteering(rec.Host, rec.Steering); err != nil {
 			log.Printf("provision: converge steering on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge steering on %s: %w", rec.Host, err))
 		} else {
 			log.Printf("provision: converged %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
+		}
+	}
+	// The asset opt-out and generation converge as one pair, both ways,
+	// from the record: SetAssets writes the two columns in one UPDATE, so
+	// the row never carries a new generation under the old opt-out.
+	if want := !rec.AssetsOn(); existing.AssetsOff != want || existing.AssetGen != rec.AssetGen {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s assets off %v -> %v, generation %q -> %q",
+				rec.Host, existing.AssetsOff, want, existing.AssetGen, rec.AssetGen)
+		} else if err := reg.SetAssets(rec.Host, want, rec.AssetGen); err != nil {
+			log.Printf("provision: converge assets on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge assets on %s: %w", rec.Host, err))
+		} else {
+			log.Printf("provision: converged %s assets off %v -> %v, generation %q -> %q",
+				rec.Host, existing.AssetsOff, want, existing.AssetGen, rec.AssetGen)
 		}
 	}
 	// Replicas CONVERGES, where steering merely repoints: the bucket's value
@@ -773,6 +822,7 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: dry-run: would converge %s replicas %q -> %q", rec.Host, existing.Replicas, want)
 		} else if err := reg.SetReplicas(rec.Host, want); err != nil {
 			log.Printf("provision: converge replicas on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge replicas on %s: %w", rec.Host, err))
 		} else {
 			log.Printf("provision: converged %s replicas %q -> %q", rec.Host, existing.Replicas, want)
 		}
@@ -787,6 +837,7 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: dry-run: would converge %s replica mark %v -> %v", rec.Host, existing.Replica, want)
 		} else if err := reg.SetReplica(rec.Host, want); err != nil {
 			log.Printf("provision: converge replica mark on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge replica mark on %s: %w", rec.Host, err))
 		} else {
 			log.Printf("provision: converged %s replica mark %v -> %v", rec.Host, existing.Replica, want)
 		}
@@ -800,11 +851,13 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 				log.Printf("provision: dry-run: would converge %s update settings %q -> %q", rec.Host, existing.UpdateSettings, want)
 			} else if err := reg.SetUpdateSettings(rec.Host, want); err != nil {
 				log.Printf("provision: converge update settings on %s: %v", rec.Host, err)
+				errs = append(errs, fmt.Errorf("converge update settings on %s: %w", rec.Host, err))
 			} else {
 				log.Printf("provision: converged %s update settings %q -> %q", rec.Host, existing.UpdateSettings, want)
 			}
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // Reconcile materializes bucket instance records into registry routes for
@@ -820,6 +873,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	// Emptied first, so a pass that returns an error reports nothing.
+	if cfg.Report != nil {
+		cfg.Report.Complete = map[string]bool{}
+	}
 
 	// scan is the record-collection phase over st: the in-scope records by
 	// host, the hosts whose record is there but cannot be used (protect),
@@ -828,16 +885,27 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// view snapshot that has a removal to decide scans the bucket too
 	// (freshStore), so both judge every record by exactly these rules (S3
 	// change-index design §4.4).
+	//
+	// For the report (ReconcileReport) it also names what it could not
+	// vouch for: unread holds every "<acct>/<app>" with a record that would
+	// not read, could not be used, or collided with another's host;
+	// failedAccts the accounts whose manifest would not read; partial a
+	// listing that came back incomplete, which could hide any app's record.
 	type recordScan struct {
-		recs       map[string]Record
-		protect    map[string]bool
-		readFailed bool
+		recs        map[string]Record
+		protect     map[string]bool
+		readFailed  bool
+		unread      map[string]bool
+		failedAccts map[string]bool
+		partial     bool
 	}
 	scan := func(st release.Store) (recordScan, error) {
-		known, readFailed, err := knownAccounts(ctx, st)
+		known, failedAccts, err := knownAccountsNaming(ctx, st)
 		if err != nil {
 			return recordScan{}, err
 		}
+		readFailed := len(failedAccts) > 0
+		unread := map[string]bool{}
 
 		// --- collect in-scope records --------------------------------------------
 		keys, partial, err := listAppSubtree(ctx, st, known, "instances/")
@@ -876,18 +944,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					// bucket retired it" — a transient Get failure disables removal
 					// for the whole pass, same as an unreadable account manifest.
 					readFailed = true
+					unread[acct+"/"+app] = true
 					continue
 				}
 				rec, err := DecodeRecord(raw)
 				if err != nil {
 					log.Printf("provision: skipping record %s: malformed: %v", key, err)
 					protect[host] = true
+					unread[acct+"/"+app] = true
 					continue
 				}
 				if rec.Host != host || rec.Account != acct || rec.App != app {
 					log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
 						key, rec.Host, rec.Account, rec.App)
 					protect[host] = true
+					unread[acct+"/"+app] = true
 					continue
 				}
 				// The record IS the authorization, and this pass turns its host into
@@ -903,6 +974,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				if !ValidHostShape(rec.Host) {
 					log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
 					protect[host] = true
+					unread[acct+"/"+app] = true
 					continue
 				}
 				// ValidateShape is the console create door's policy check — but a
@@ -915,6 +987,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				if err := ValidateShape(rec); err != nil {
 					log.Printf("provision: skipping record %s: invalid shape: %v", key, err)
 					protect[host] = true
+					unread[acct+"/"+app] = true
 					continue
 				}
 				// ValidateShape deliberately does not inspect Channel (it validates
@@ -926,6 +999,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				if rec.Channel == "" {
 					log.Printf("provision: skipping record %s: empty channel", key)
 					protect[host] = true
+					unread[acct+"/"+app] = true
 					continue
 				}
 				// Scope. For a home-boxed record this is the region/pool test it
@@ -950,18 +1024,26 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				if prev, dup := recs[rec.Host]; dup {
 					log.Printf("provision: duplicate host %s: keeping %s, skipping %s", rec.Host,
 						RecordKey(prev.Account, prev.App, prev.Host), RecordKey(rec.Account, rec.App, rec.Host))
+					// The host's owner is in dispute: neither app vouches for it.
+					unread[prev.Account+"/"+prev.App] = true
+					unread[rec.Account+"/"+rec.App] = true
 					continue
 				}
 				recs[rec.Host] = rec
 			}
 		}
-		return recordScan{recs: recs, protect: protect, readFailed: readFailed}, nil
+		return recordScan{recs: recs, protect: protect, readFailed: readFailed,
+			unread: unread, failedAccts: failedAccts, partial: partial}, nil
 	}
 	sc, err := scan(s)
 	if err != nil {
 		return err
 	}
 	recs, protect, readFailed := sc.recs, sc.protect, sc.readFailed
+	// What the report will say (ReconcileReport): every app starts out
+	// unvouched-for, and a host counts only once its record is positively
+	// applied below. A dry run applies nothing.
+	pr := &passReport{whole: sc.partial || cfg.DryRun, apps: sc.unread, accts: sc.failedAccts, applied: map[string]bool{}}
 
 	// --- manifest seed cache, per (acct, app), lazily -------------------------
 	// known=false (a genuine read failure, not "no manifest") means the seed
@@ -1054,6 +1136,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// feature from a transient blip, so it treats it as the latter.
 			log.Printf("provision: manifest %s/%s: read failed: %v", acct, app, err)
 			readFailed = true
+			pr.fail(acct, app)
 			return "", false
 		}
 		seedCache[k], seedKnown[k] = rendered, true
@@ -1166,6 +1249,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	journalHandled, journaled, journalOK := journalPass(ctx, s, reg, cfg, recs, readFailed, protect)
 	if !journalOK {
 		readFailed = true
+		pr.whole = true // an unread journal could be holding any host's import gate
 	}
 
 	for _, rec := range recs {
@@ -1226,8 +1310,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// place with a narrow status write, outside the claim hook as the
 		// other status writers are, and then converged as usual: the owned
 		// branch's narrow setters never touch status or hold_op.
+		// held: a running move owns this row this pass, so the record is not
+		// counted as applied even when every write below lands.
+		held := false
 		if cfg.Hold != nil {
-			if status, op, held := cfg.Hold(rec); held {
+			if status, op, h := cfg.Hold(rec); h {
+				held = true
 				if !ok {
 					p, known := policyFor(rec.Account, rec.App)
 					mintHeld(ctx, reg, cfg, rec, seed, status, op, p, known)
@@ -1321,13 +1409,20 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					return nil
 				}
 				log.Printf("provision: minted %s route %s (app %q acct %q)", nr.Kind, rec.Host, rec.App, rec.Account)
+				// Minted with a known seed: the row is the record's own. A
+				// mint-only fallback seed is converged by a later pass.
+				pr.applied[rec.Host] = seedIsKnown && !held
 			case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
 				// The columns this record owns (design §4.1, issue #130). Narrow
 				// UPDATEs, never a re-Upsert: a read-modify-write racing a
 				// deploy's SetVersions or the activator's SetNextDue would
 				// clobber those, and Upsert cannot express "clear Environment"
 				// at all (it preserves a non-empty value by design).
-				convergeOwned(reg, existing, rec, p, pKnown, cfg.DryRun)
+				//
+				// applied counts this record toward its app's report: every
+				// step below has to land, including those with nothing to
+				// write, and an unread policy or seed is a step not taken.
+				applied := convergeOwned(reg, existing, rec, p, pKnown, cfg.DryRun) == nil && pKnown && seedIsKnown && !held
 				// Absent means "this record does not speak to hibernation" —
 				// never a derivation stamped over an operator's own setting.
 				//
@@ -1351,6 +1446,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate && !*rec.Hibernate &&
 					(NestedPaths(cfg.DataDir, existing) || LayoutJournalExists(cfg.DataDir, rec.Host)) {
 					log.Printf("provision: %s: record asks to clear hibernate but the row's paths are nested; revert the layout first", rec.Host)
+					applied = false
 				} else if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
 					dropped := ""
 					if !*rec.Hibernate && existing.Replication != "" {
@@ -1360,6 +1456,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						log.Printf("provision: dry-run: would converge %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
 					} else if err := reg.SetHibernate(rec.Host, *rec.Hibernate); err != nil {
 						log.Printf("provision: converge hibernate on %s: %v", rec.Host, err)
+						applied = false
 					} else {
 						log.Printf("provision: converged %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
 					}
@@ -1369,6 +1466,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						log.Printf("provision: dry-run: would converge %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
 					} else if err := reg.SetGate(rec.Host, rec.Gate); err != nil {
 						log.Printf("provision: converge gate on %s: %v", rec.Host, err)
+						applied = false
 					} else {
 						log.Printf("provision: converged %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
 					}
@@ -1396,6 +1494,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					} else if err := reg.SetSeedSource(rec.Host, col); err != nil {
 						log.Printf("provision: converge seed source on %s: %v", rec.Host, err)
 						sourceConverged = false
+						applied = false
 					}
 				}
 				// seedIsKnown guards against stamping a transient manifest-read
@@ -1405,6 +1504,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						log.Printf("provision: dry-run: would converge %s seed", rec.Host)
 					} else if err := reg.SetSeed(rec.Host, seed); err != nil {
 						log.Printf("provision: converge seed on %s: %v", rec.Host, err)
+						applied = false
 					}
 				}
 				// Unit is compared only when the RECORD states one: `carlos
@@ -1434,6 +1534,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						log.Printf("provision: %s: row is on the nested layout (db %q socket %q); the record's shared paths are not drift",
 							rec.Host, existing.DBPath, existing.Socket)
 					} else {
+						applied = false // the row is not the route this record describes
 						log.Printf("provision: %s: record describes a different route SHAPE than the row "+
 							"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
 							"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
@@ -1442,6 +1543,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 							want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
 					}
 				}
+				pr.applied[rec.Host] = applied
 			default:
 				// A route exists that this pass did not mint. If it is the same
 				// route the record describes, adopt it — that is what makes
@@ -1470,7 +1572,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					// already on the record's channel. Every write inside
 					// convergeOwned is dry-run guarded there, so this call
 					// writes nothing.
-					convergeOwned(reg, existing, rec, p, pKnown, true)
+					_ = convergeOwned(reg, existing, rec, p, pKnown, true)
 					return nil
 				}
 				if err := reg.SetProvisioned(rec.Host, true); err != nil {
@@ -1485,11 +1587,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// live process is allowed to sleep. It converges on the next
 				// pass through the owned branch above, by which point the
 				// adoption is already visible in the log.
-				convergeOwned(reg, existing, rec, p, pKnown, cfg.DryRun)
+				//
+				// Nor are the gate and the seed, so the record is not counted
+				// as applied on the adopting pass whatever convergeOwned
+				// returns; the next pass, through the owned branch, counts it.
+				// convergeOwned has logged any failure itself.
+				_ = convergeOwned(reg, existing, rec, p, pKnown, cfg.DryRun)
 			}
 			return nil
 		}); err != nil {
 			log.Printf("provision: claim install %s: %v", rec.Host, err)
+			delete(pr.applied, rec.Host)
 		}
 	}
 
@@ -1543,50 +1651,69 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// this column does not carry.
 	//
 	// retire runs that phase over one set of facts: the records, the
-	// protected hosts and the trash lookup. With stopAtFirst it removes
-	// nothing and reports whether any row would go. A record view
+	// protected hosts and the trash lookup, and returns the hosts it
+	// removed. With remove false it removes nothing and reports whether any
+	// row would go, stopping at the first, so the probe reads exactly what
+	// it always has. A record view
 	// snapshot's absence is not the bucket's (a write that missed its bump
 	// is missing from a Complete snapshot until the backstop rebuild), so a
 	// pass over a snapshot that would remove anything decides every removal
 	// again from the bucket's own walk, below (S3 change-index design §4.4).
-	retire := func(recs map[string]Record, protect map[string]bool, trashFor func(acct, app string) trashState, stopAtFirst bool) (wouldRemove bool) {
+	//
+	// For the report, a retired row this pass keeps, for whatever reason,
+	// leaves its app out (astra P3-3, P4-R3-3): a deleted hostname whose row
+	// survives must not ride a sibling's healthy convergence into a fresh
+	// records confirmed time. retire marks the rows it keeps itself; the
+	// caller marks those a withheld removal keeps, from recordGone, which
+	// asks no trash marker and so reads nothing: a row a trash marker would
+	// retire belongs to an app whose records the loop above already skipped.
+	retiredWhy := func(recs map[string]Record, trashFor func(acct, app string) trashState, rt registry.Route) (string, bool) {
+		// Removal authority is scoped to this pass's OWN kind. A sidecar
+		// row is Provisioned too — that flag is what grants a pass removal
+		// authority — and it can never appear in the INSTANCE record set,
+		// so without this guard the two passes would delete each other's
+		// rows on every tick, forever, with no error anywhere and nothing
+		// in the logs that reads as a failure. ReconcileSidecars carries
+		// the mirror of this guard; both directions are asserted
+		// (TestInstanceReconcileNeverRemovesSidecarRows).
+		if rt.Kind == SidecarKind {
+			return "", false
+		}
+		if !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) {
+			return "", false
+		}
+		// Two triggers, asked in this order because the first is the
+		// cheap one: the bucket retired the instance (its record is
+		// gone), or the bucket retired the whole APP (a trash marker,
+		// while the record stays put). Both name the bucket's own
+		// decision; neither is a guess this pass made.
+		//
+		// The trash lookup needs both halves of the app's identity off
+		// the row. A Provisioned row always carries them — routeFor
+		// copies them from the record — so a row missing either is a
+		// shape this pass did not mint, and not one it will retire.
+		if _, ok := recs[rt.Host]; ok {
+			if rt.Account == "" || rt.App == "" || !trashFor(rt.Account, rt.App).removable {
+				return "", false
+			}
+			return "app in the trash", true
+		}
+		return "record gone", true
+	}
+	retire := func(recs map[string]Record, protect map[string]bool, trashFor func(acct, app string) trashState, remove bool) (wouldRemove bool, removed map[string]bool) {
+		removed = map[string]bool{}
 		for _, rt := range routes {
-			// Removal authority is scoped to this pass's OWN kind. A sidecar
-			// row is Provisioned too — that flag is what grants a pass removal
-			// authority — and it can never appear in the INSTANCE record set,
-			// so without this guard the two passes would delete each other's
-			// rows on every tick, forever, with no error anywhere and nothing
-			// in the logs that reads as a failure. ReconcileSidecars carries
-			// the mirror of this guard; both directions are asserted
-			// (TestInstanceReconcileNeverRemovesSidecarRows).
-			if rt.Kind == SidecarKind {
+			why, ok := retiredWhy(recs, trashFor, rt)
+			if !ok {
 				continue
-			}
-			if !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) {
-				continue
-			}
-			// Two triggers, asked in this order because the first is the
-			// cheap one: the bucket retired the instance (its record is
-			// gone), or the bucket retired the whole APP (a trash marker,
-			// while the record stays put). Both name the bucket's own
-			// decision; neither is a guess this pass made.
-			//
-			// The trash lookup needs both halves of the app's identity off
-			// the row. A Provisioned row always carries them — routeFor
-			// copies them from the record — so a row missing either is a
-			// shape this pass did not mint, and not one it will retire.
-			why := "record gone"
-			if _, ok := recs[rt.Host]; ok {
-				if rt.Account == "" || rt.App == "" || !trashFor(rt.Account, rt.App).removable {
-					continue
-				}
-				why = "app in the trash"
 			}
 			if journaled[rt.Host] {
+				pr.fail(rt.Account, rt.App)
 				continue // the import journal owns the row (seedreconcile.go)
 			}
 			if protect[rt.Host] {
 				log.Printf("provision: not removing %s: its record exists but could not be read cleanly this pass", rt.Host)
+				pr.fail(rt.Account, rt.App)
 				continue
 			}
 			// A participant of a running operation keeps its row whatever
@@ -1595,10 +1722,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// The operation deletes the row at its own finalization.
 			if cfg.KeepParticipant != nil && cfg.KeepParticipant(rt.Host) {
 				log.Printf("provision: not removing %s (%s): participant of a running operation", rt.Host, why)
+				pr.fail(rt.Account, rt.App)
 				continue
 			}
-			if stopAtFirst {
-				return true
+			if !remove {
+				return true, removed
 			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would remove retired %s route %s (%s)", rt.Kind, rt.Host, why)
@@ -1606,14 +1734,34 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			}
 			if err := cfg.claimRetire(ctx, reg, rt); err != nil {
 				log.Printf("provision: remove retired %s route %s: %v", rt.Kind, rt.Host, err)
+				pr.fail(rt.Account, rt.App)
 				continue
 			}
+			removed[rt.Host] = true
 			log.Printf("provision: removed retired %s route %s (%s)", rt.Kind, rt.Host, why)
 		}
-		return false
+		return false, removed
 	}
-	if readFailed || !retire(recs, protect, trashFor, onSnapshot(s)) {
-		return nil
+	// keep marks the apps of every row whose record recs lacks and that
+	// removed does not name: rows a withheld removal leaves standing.
+	noTrash := func(string, string) trashState { return trashState{} }
+	keep := func(recs map[string]Record, removed map[string]bool) {
+		for _, rt := range routes {
+			if _, ok := retiredWhy(recs, noTrash, rt); ok && !removed[rt.Host] {
+				pr.fail(rt.Account, rt.App)
+			}
+		}
+	}
+	if readFailed {
+		keep(recs, nil) // no removal this pass
+		return pr.fill(cfg.Report, recs)
+	}
+	if !onSnapshot(s) {
+		retire(recs, protect, trashFor, true)
+		return pr.fill(cfg.Report, recs)
+	}
+	if would, _ := retire(recs, protect, trashFor, false); !would {
+		return pr.fill(cfg.Report, recs)
 	}
 	// A snapshot pass with a removal to make: the record walk again, over
 	// the bucket, and the removal phase over what it read, by the walk's
@@ -1624,9 +1772,56 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	lsc, err := scan(live)
 	if err != nil || lsc.readFailed {
 		log.Printf("provision: not removing any route this pass: the record view lacks a record or holds a trash marker, and the bucket's own walk could not be read cleanly%s", walkErrSuffix(err))
+		keep(recs, nil)
+		return pr.fill(cfg.Report, recs)
+	}
+	for id := range lsc.unread {
+		pr.apps[id] = true
+	}
+	// A row the snapshot would retire and the bucket keeps is a record the
+	// snapshot did not have: its app was not read completely either.
+	_, removed := retire(lsc.recs, lsc.protect, trashOver(live, nil), true)
+	keep(recs, removed)
+	return pr.fill(cfg.Report, recs)
+}
+
+// passReport is Reconcile's bookkeeping for ReconcileReport. Nothing is
+// complete by default: a host counts only once its record is positively
+// applied, and an app only when every in-scope record of it was.
+type passReport struct {
+	whole   bool            // nothing is complete this pass
+	apps    map[string]bool // "<acct>/<app>" that cannot be complete
+	accts   map[string]bool // accounts whose manifest did not read cleanly
+	applied map[string]bool // hosts whose record this pass applied in full
+}
+
+func (p *passReport) fail(acct, app string) { p.apps[acct+"/"+app] = true }
+
+// fill writes the report for the in-scope records recs and returns nil, the
+// pass's own result, so each successful return reads "return pr.fill(...)".
+func (p *passReport) fill(rep *ReconcileReport, recs map[string]Record) error {
+	if rep == nil {
 		return nil
 	}
-	retire(lsc.recs, lsc.protect, trashOver(live, nil), false)
+	rep.Complete = map[string]bool{}
+	if p.whole {
+		return nil
+	}
+	ok := map[string]bool{}
+	for _, rec := range recs {
+		id := rec.Account + "/" + rec.App
+		if _, seen := ok[id]; !seen {
+			ok[id] = true
+		}
+		if !p.applied[rec.Host] || p.apps[id] || p.accts[rec.Account] {
+			ok[id] = false
+		}
+	}
+	for id, c := range ok {
+		if c {
+			rep.Complete[id] = true
+		}
+	}
 	return nil
 }
 
@@ -1832,10 +2027,20 @@ func rateLimitWord(col string) string {
 // otherwise skipped — never fatal to the pass, but disabling enough that the
 // removal phase in Reconcile refuses to run on it.
 func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool, readFailed bool, err error) {
+	known, failed, err := knownAccountsNaming(ctx, s)
+	return known, len(failed) > 0, err
+}
+
+// knownAccountsNaming is knownAccounts naming the accounts whose manifest
+// did not read cleanly, so Reconcile can leave every app of theirs out of
+// its report (ReconcileReport). The ops account is known whatever its
+// manifest says, so its failure has to be named to count at all.
+func knownAccountsNaming(ctx context.Context, s release.Store) (known, failed map[string]bool, err error) {
 	known = map[string]bool{domains.OpsSqid: true}
+	failed = map[string]bool{}
 	keys, err := s.List(ctx, "accounts/")
 	if err != nil {
-		return nil, false, fmt.Errorf("provision: list accounts: %w", err)
+		return nil, nil, fmt.Errorf("provision: list accounts: %w", err)
 	}
 	var manifestKeys []string
 	for _, key := range keys {
@@ -1850,18 +2055,18 @@ func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool,
 			body, err := bodies[key].body, bodies[key].err
 			if err != nil {
 				log.Printf("provision: skipping %s: read failed: %v", key, err)
-				readFailed = true
+				failed[sqid] = true
 				continue
 			}
 			var m domains.AccountManifest
 			if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
 				log.Printf("provision: skipping %s: malformed account manifest: %v", key, err)
-				readFailed = true
+				failed[sqid] = true
 				continue
 			}
 			if m.Sqid != sqid || domains.Sqid(m.ID) != sqid {
 				log.Printf("provision: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, domains.Sqid(m.ID))
-				readFailed = true
+				failed[sqid] = true
 				continue
 			}
 			if m.Deleted() {
@@ -1870,7 +2075,7 @@ func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool,
 			known[sqid] = true
 		}
 	}
-	return known, readFailed, nil
+	return known, failed, nil
 }
 
 // trashGate builds the per-(acct, app) "is this app in the trash" predicate
