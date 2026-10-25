@@ -28,6 +28,53 @@ type rootReadScan struct {
 	Entries      []rootReadEntry
 	Coverage     map[string]string
 	Fields       []string
+	// Dirs is every directory the scan walked, holding scanned source or
+	// not, and Files every file it read. Root is the tree scanned, for the
+	// Lstat proof in absent; an in-memory fixture leaves it empty.
+	Dirs  map[string]bool
+	Files map[string]bool
+	Root  string
+}
+
+// absent reports whether the scan proves a path (slash-relative) gone: not
+// a walked directory or a read file, and, for a real tree, absent by Lstat
+// with no symlinked ancestor (rootReadPathAbsent). WalkDir does not follow
+// a directory symlink, so a walk alone cannot see a retired directory
+// brought back as one (Astra review of R0, P1). A scan with no directory
+// list proves nothing.
+func (s rootReadScan) absent(rel string) bool {
+	if s.Dirs == nil || s.Dirs[rel] || s.Files[rel] {
+		return false
+	}
+	return s.Root == "" || rootReadPathAbsent(s.Root, rel)
+}
+
+// rootReadPathAbsent walks rel's components below root by Lstat: absent
+// once a component does not exist, provided every component before it is
+// a real directory. A symlink, a file where a directory should be, an
+// Lstat error or a malformed path is not proof of absence.
+func rootReadPathAbsent(root, rel string) bool {
+	if rel == "" || strings.HasPrefix(rel, "/") {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	p := root
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	for _, part := range parts {
+		p = filepath.Join(p, part)
+		fi, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			return true
+		}
+		if err != nil || fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir() {
+			return false
+		}
+	}
+	return false
 }
 
 // Match names conservatively, including method values, aliases and writes.
@@ -159,7 +206,7 @@ func rootReadTyped(root string) (map[string]string, map[string]bool, error) {
 }
 
 func rootReadProduction(root string) (rootReadScan, error) {
-	out := rootReadScan{Coverage: map[string]string{}, Declarations: map[string]string{}}
+	out := rootReadScan{Coverage: map[string]string{}, Declarations: map[string]string{}, Dirs: map[string]bool{}, Files: map[string]bool{}, Root: root}
 	typed, active, err := rootReadTyped(root)
 	if err != nil {
 		return out, err
@@ -188,6 +235,11 @@ func rootReadProduction(root string) (rootReadScan, error) {
 			if p != root && (strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_") || d.Name() == "testdata") {
 				return filepath.SkipDir
 			}
+			rel, e := filepath.Rel(root, p)
+			if e != nil {
+				return e
+			}
+			out.Dirs[filepath.ToSlash(rel)] = true
 			return nil
 		}
 		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
@@ -233,6 +285,10 @@ func rootReadProduction(root string) (rootReadScan, error) {
 	paths := make([]string, 0, len(files))
 	for p := range files {
 		paths = append(paths, p)
+		out.Files[p] = true
+	}
+	for p := range extra {
+		out.Files[p] = true
 	}
 	sort.Strings(paths)
 	fields := map[string]bool{}
@@ -284,29 +340,8 @@ func rootReadProduction(root string) (rootReadScan, error) {
 		}
 		grouped := map[string]int{}
 		for _, decl := range f.Decls {
-			var name string
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				name = d.Name.Name
-				if d.Recv != nil {
-					name = censusRecvName(d.Recv.List[0].Type) + "." + name
-				}
-			case *ast.GenDecl:
-				if d.Tok == token.IMPORT {
-					continue
-				}
-				if d.Lparen.IsValid() {
-					grouped[d.Tok.String()]++
-					name = fmt.Sprintf("%s#%d", d.Tok, grouped[d.Tok.String()])
-				} else {
-					switch s := d.Specs[0].(type) {
-					case *ast.ValueSpec:
-						name = d.Tok.String() + " " + s.Names[0].Name
-					case *ast.TypeSpec:
-						name = "type " + s.Name.Name
-					}
-				}
-			default:
+			name, ok := rootReadDeclName(decl, grouped)
+			if !ok {
 				continue
 			}
 			start, end := fset.Position(decl.Pos()).Offset, fset.Position(decl.End()).Offset
@@ -382,6 +417,39 @@ func rootReadProduction(root string) (rootReadScan, error) {
 	return out, nil
 }
 
+// rootReadDeclName names a top-level declaration as the census keys it:
+// a func or method ("T.M"), "type T", "var x" or "const x", or "var#N" for
+// the Nth grouped declaration of its token in the file (grouped counts
+// them). Imports and anything else are not units.
+func rootReadDeclName(decl ast.Decl, grouped map[string]int) (string, bool) {
+	var name string
+	switch d := decl.(type) {
+	case *ast.FuncDecl:
+		name = d.Name.Name
+		if d.Recv != nil {
+			name = censusRecvName(d.Recv.List[0].Type) + "." + name
+		}
+	case *ast.GenDecl:
+		if d.Tok == token.IMPORT {
+			return "", false
+		}
+		if d.Lparen.IsValid() {
+			grouped[d.Tok.String()]++
+			name = fmt.Sprintf("%s#%d", d.Tok, grouped[d.Tok.String()])
+		} else {
+			switch s := d.Specs[0].(type) {
+			case *ast.ValueSpec:
+				name = d.Tok.String() + " " + s.Names[0].Name
+			case *ast.TypeSpec:
+				name = "type " + s.Name.Name
+			}
+		}
+	default:
+		return "", false
+	}
+	return name, true
+}
+
 type classifiedRootRead struct {
 	rootReadEntry
 	Class, Task, Basis string
@@ -392,8 +460,11 @@ type rootReadInventory struct {
 	Removed  map[string]string
 	Entries  map[string]classifiedRootRead
 	Coverage map[string]string
-	Fields   string
-	Legacy   map[string]bool
+	// Retired is every envelope a "@coverage <dir> -" retired: its
+	// directory must stay out of the tree.
+	Retired map[string]bool
+	Fields  string
+	Legacy  map[string]bool
 }
 
 func loadRootReadInventory(path string, inv *rootReadInventory, delta bool) error {
@@ -461,7 +532,24 @@ func loadRootReadInventory(path string, inv *rootReadInventory, delta bool) erro
 				return fmt.Errorf("%s:%d: coverage", path, i+1)
 			}
 			key = "@coverage:" + col[1]
+			if col[2] == "-" {
+				// A retired envelope (claims cleanup R0): the directory is
+				// gone, which compareRootReads checks against the scan.
+				if !delta {
+					return fmt.Errorf("%s:%d: an envelope is retired only by an overlay", path, i+1)
+				}
+				if _, ok := inv.Coverage[col[1]]; !ok {
+					return fmt.Errorf("%s:%d: retirement of unknown envelope %s", path, i+1, col[1])
+				}
+				delete(inv.Coverage, col[1])
+				if inv.Retired == nil {
+					inv.Retired = map[string]bool{}
+				}
+				inv.Retired[col[1]] = true
+				break
+			}
 			inv.Coverage[col[1]] = col[2]
+			delete(inv.Retired, col[1])
 		case "@remove":
 			if !delta || len(col) != 3 {
 				return fmt.Errorf("%s:%d: removal", path, i+1)
@@ -575,6 +663,12 @@ func compareRootReads(got rootReadScan, want rootReadInventory) []string {
 	for dir := range want.Coverage {
 		if _, ok := got.Coverage[dir]; !ok {
 			errs = append(errs, "stale root source envelope "+dir)
+		}
+	}
+	// The directory must stay absent by Lstat, symlinks included.
+	for dir := range want.Retired {
+		if !got.absent(dir) {
+			errs = append(errs, "retired root source envelope still present "+dir)
 		}
 	}
 	if strings.Join(got.Fields, ",") != want.Fields {
@@ -1658,7 +1752,9 @@ func checkRootReadDeclarations(scan rootReadScan, inv rootReadInventory) []strin
 			// Census ruling zddr3: an H3 census-ruling removal may retire a
 			// unit that is still declared only when this scan finds no read in
 			// it. The basis text is never evidence; the scan is.
-			retired := exists && strings.HasPrefix(removal, "H3;census-ruling-") && !rootReadScanned(scan, key)
+			// A removal census-propose wrote for a deleted unit holds only
+			// while the declaration stays gone (claims cleanup R0).
+			retired := exists && strings.HasPrefix(removal, "H3;census-ruling-") && !rootReadScanned(scan, key) && !rootReadAbsentRemoval(removal)
 			if (exists && !retired) || classified {
 				errs = append(errs, "removed legacy declaration still present "+key)
 			}

@@ -24,6 +24,7 @@ func proposeFixture(t *testing.T) (rootReadScan, rootReadInventory, string) {
 		Entries:      []rootReadEntry{legacy.rootReadEntry, auth.rootReadEntry},
 		Declarations: map[string]string{"internal/a/a.go:Wake": legacy.Digest, "internal/a/b.go:Route": auth.Digest},
 		Coverage:     map[string]string{"internal/a": strings.Repeat("c", 64)},
+		Dirs:         map[string]bool{".": true, "internal": true, "internal/a": true},
 	}
 	return got, inv, rootReadLegacySeal(inv)
 }

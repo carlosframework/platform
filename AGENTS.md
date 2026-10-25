@@ -237,15 +237,33 @@ approved like this:
    - `body`: the digest moved and the reads did not;
    - `sites`: more or fewer reads of kinds the unit already makes;
    - `envelope`: a package was re-pinned;
+   - `removed`: the scan finds neither the unit's declaration nor any of
+     its sites, or an envelope's directory is gone. A path counts as gone
+     only if it is absent by Lstat: no file, directory or symlink there,
+     and no symlink above it;
    - `reads` (a kind of read the unit did not make before), `new`,
-     `removed` or `other` (any census discrepancy none of these explains,
-     shown with the census's own message): a decision.
+     `quiet` (a unit still declared that reads nothing now, a directory
+     still there with no source the census scans, or a path replaced by a
+     symlink) or `other` (any census
+     discrepancy none of these explains, shown with the census's own
+     message): a decision.
 2. Write a CLAIMS file with one line per changed unit:
    `<file>:<unit><TAB><what changed, and that no read was added or which one was>`.
+   A claim for a removed unit is optional. A branch that only deletes
+   code can pass an empty file.
 3. `make census-propose NAME=<branch> CLAIMS=<file>` writes the rest:
    - the overlay (`testdata/plan14-root-reads-<NAME>.tsv`), each unit
      re-frozen at its existing disposition with the claim appended;
-   - the `@legacy` fingerprints, the envelope re-pins and the new seal;
+   - for each removed unit, `@remove` for its row and, if its declaration
+     was frozen, `@removed` with the basis
+     `census-ruling-<NAME>;absent;basis=<claim>`. That removal holds only
+     while the declaration stays out of the tree, even one that reads
+     nothing;
+   - for each deleted directory, `@coverage <dir> -`, which retires its
+     envelope. The census fails while anything is at that path, even a
+     directory of tests or a symlink;
+   - the `@legacy` fingerprints, the envelope re-pins and the new seal (a
+     deletion alone leaves the seal as it was);
    - its line in `testdata/plan14-root-reads-chain.tsv`;
    - the approval card, `docs/superpowers/notes/census-proposal-<NAME>.md`.
 
@@ -263,7 +281,10 @@ approved like this:
      the card lists;
    - an envelope means every changed function in that package and what
      it reaches, since an envelope re-pin is how the census sees reads its
-     scanner cannot attribute to a unit.
+     scanner cannot attribute to a unit;
+   - a removed unit or a retired envelope means confirming the code is
+     deleted, not moved, and that no check root relies on goes with it
+     unless its callers' changes on the card account for that.
 
    It escalates if the change lets root open, run, query or follow
    anything it did not before from a path or input a tenant, an app or a
@@ -280,7 +301,29 @@ read, not where a read points, so a `body` change can aim an existing
 `Open` at a tenant-writable path. Someone other than the author has to
 read the diff, but it need not be the owner.
 
-The tool refuses decisions (`reads`, `new`, `removed`, `other`): a new
+A deletion is an approval, not a decision (Paul, 2026-10-25, ruling 1 on
+#280): a deletion cannot add a read, and the scan, not the claim, proves
+the unit absent. Code that moved is not a deletion. A unit moved whole
+shows as `new`, and a read that moved shows as a change to the unit that
+took it.
+
+J4 (`TestPlan14RootInputInventoryCoverage`) checks its own inventory,
+the 27 overlays up to `activation-tools`, and its caller check covers
+those rows only. A row a later overlay added is never caller-checked. A
+row of J4's inventory is retired when the full chain no longer carries
+it and the tree no longer declares its unit. J4 skips a retired row. A
+row the chain removed whose unit is still declared is still checked. A
+family's witness tests stay required while any authority row in the full
+chain names the family and its unit is still declared. That includes a
+row only a later overlay added. Rows outside J4's scope do not count:
+those tagged only E4 or J1 to J4, and the relocation and activator
+worker files. Once no such
+row names the family, its witnesses may go in the same change. A
+surviving row of J4's inventory with no production caller still fails,
+so a deleting branch removes the row or keeps the caller. An exemption
+for a retired unit fails until it is deleted with the unit.
+
+The tool refuses decisions (`reads`, `new`, `quiet`, `other`): a new
 kind of read can make a unit's disposition wrong, so it is the owner's
 call, not an approval. Write those rows by hand, following the overlays in the
 chain, and ask on #280 with the card attached; the census owner decides

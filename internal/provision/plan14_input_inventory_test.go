@@ -371,10 +371,11 @@ var inputExemptions = map[string]inputExemption{
 	"internal/hostclaim/relocation.go:StartRelocation":                                       {Ruling: "R-E2a"},
 	"internal/hostrelocate/participant.go:Participant.Sweep":                                 {Ruling: "R-E2a"},
 	"internal/hostrelocate/worker.go:Worker.Start":                                           {Ruling: "R-E2a"},
-	// This inventory stops at activation-tools, so seed's row outlives the
-	// deleted function; the roster-binding overlay removes it from the full
-	// census and declares servingPriorBinding at the same class.
-	"internal/host/claimservinghandover.go:servingPriorRevision": {Ruling: "census-ruling-roster-binding: deleted, renamed servingPriorBinding (equality on the box binding), which takes over all its callers"},
+	// internal/host/claimservinghandover.go:servingPriorRevision was
+	// exempt here (census-ruling-roster-binding: deleted, renamed
+	// servingPriorBinding) because this inventory stops at activation-tools.
+	// It is now retired (inputRetired): the full chain removed its row and
+	// the tree no longer declares it.
 }
 
 // Update this checkpoint status when merging E's completion report. The 4a
@@ -445,6 +446,127 @@ func checkInputRow(e classifiedRootRead, callers map[string]string, tests map[st
 	return failures
 }
 
+// inputRetired reports whether a row in J4's view has been retired since
+// (claims cleanup R0): the full census chain no longer carries it and the
+// tree no longer declares the unit. A row the chain removed whose unit is
+// still declared is not retired, so J4 keeps checking it. A retired row is
+// not caller-checked (its unit is gone); its family's witnesses stay
+// required while inputLiveFamilies still names the family.
+func inputRetired(full rootReadInventory, declared bool, key string) bool {
+	_, carried := full.Entries[key]
+	return !carried && !declared
+}
+
+// inputLiveFamilies is every family named by an authority row of the full
+// chain, after every overlay, that J4's scope covers (inputActivationEnabled)
+// and whose unit the tree still declares. A family's witnesses may go only
+// once it is not here (Astra review of R0, P1): a row only a later overlay
+// added keeps them required, though J4's caller check covers only its own
+// inventory, up to activation-tools. A row whose task list J4 cannot
+// parse is a failure, never a skip, and still keeps every family it does
+// name (Astra review of R0, round 2): the census accepts an authority row
+// with one recognized owner beside an unknown tag.
+func inputLiveFamilies(full rootReadInventory, declared func(key string) bool) (map[string]bool, []string) {
+	live := map[string]bool{}
+	var failures []string
+	for key, e := range full.Entries {
+		if e.Class != "authority" || !inputActivationEnabled(e) || !declared(key) {
+			continue
+		}
+		families, err := inputFamilyFor(e)
+		if err != nil {
+			failures = append(failures, key+": "+err.Error())
+			for _, owner := range strings.Split(e.Task, ",") {
+				if _, ok := inputFamilies[owner]; ok {
+					live[owner] = true
+				}
+			}
+			continue
+		}
+		for _, f := range families {
+			live[f] = true
+		}
+	}
+	return live, failures
+}
+
+// checkInputLiveWitnesses fails a live family with a witness slot that is
+// empty or names no test in the tree, as checkInputRow does for a row.
+func checkInputLiveWitnesses(live, tests map[string]bool) []string {
+	var failures []string
+	for name := range live {
+		f := inputFamilies[name]
+		for slot, test := range []string{f.Hostile, f.Rename, f.Erasure, f.Retry, f.Positive} {
+			if test == "" || !tests[test] {
+				failures = append(failures, "family "+name+" missing "+[]string{"hostile", "rename", "erasure", "retry", "positive"}[slot]+" fixture "+test)
+			}
+		}
+	}
+	return failures
+}
+
+// inputSurviving is the rows J4 checks: neither removed within its own
+// overlays nor retired since.
+func inputSurviving(inv rootReadInventory, retired func(key string) bool) map[string]classifiedRootRead {
+	out := map[string]classifiedRootRead{}
+	for key, e := range inv.Entries {
+		if inv.Removed[key] != "" || retired(key) {
+			continue
+		}
+		out[key] = e
+	}
+	return out
+}
+
+// checkInputRetiredExemptions fails an exemption whose unit is retired: it
+// goes with the unit, so it cannot waive a unit that later comes back.
+func checkInputRetiredExemptions(exemptions map[string]inputExemption, retired func(key string) bool) []string {
+	var failures []string
+	for key := range exemptions {
+		if retired(key) {
+			failures = append(failures, key+": exemption for a retired unit; delete it with the unit")
+		}
+	}
+	return failures
+}
+
+// inputDeclared reports whether the tree still declares a census unit,
+// named as rootReadProduction names it: an external is its file; a Go unit
+// is a top-level declaration of its file (rootReadDeclName). Each file is
+// parsed once.
+func inputDeclared(root string) func(key string) (bool, error) {
+	names := map[string]map[string]bool{}
+	return func(key string) (bool, error) {
+		file, unit, ok := strings.Cut(key, ":")
+		if !ok {
+			return false, fmt.Errorf("census key %q has no unit", key)
+		}
+		path := filepath.Join(root, filepath.FromSlash(file))
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return false, nil
+		} else if err != nil {
+			return false, err
+		}
+		if unit == "external" {
+			return true, nil
+		}
+		if names[file] == nil {
+			f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+			if err != nil {
+				return false, err
+			}
+			names[file] = map[string]bool{}
+			grouped := map[string]int{}
+			for _, decl := range f.Decls {
+				if name, ok := rootReadDeclName(decl, grouped); ok {
+					names[file][name] = true
+				}
+			}
+		}
+		return names[file][unit], nil
+	}
+}
+
 func TestPlan14RootInputInventoryCoverage(t *testing.T) {
 	// Reads the source tree and read-only package maps only, and spends
 	// most of its time type-checking the module, so it runs in parallel
@@ -460,12 +582,35 @@ func TestPlan14RootInputInventoryCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	failures := checkInputExemptions(inv, callers, inputExemptions, inputTrackEComplete)
-	var report []string
-	for key, e := range inv.Entries {
-		if inv.Removed[key] != "" {
-			continue
+	// This inventory stops at activation-tools; a unit deleted since, whose
+	// row the full chain has removed, is retired (inputRetired).
+	full, _ := rootReadChain(t, root)
+	declared := inputDeclared(root)
+	var declaredErr error
+	retired := func(key string) bool {
+		if _, carried := full.Entries[key]; carried {
+			return false
 		}
+		d, err := declared(key)
+		if err != nil {
+			declaredErr = err
+			return false
+		}
+		return inputRetired(full, d, key)
+	}
+	failures := checkInputExemptions(inv, callers, inputExemptions, inputTrackEComplete)
+	failures = append(failures, checkInputRetiredExemptions(inputExemptions, retired)...)
+	live, liveErrs := inputLiveFamilies(full, func(key string) bool {
+		d, err := declared(key)
+		if err != nil {
+			declaredErr = err
+		}
+		return d || err != nil
+	})
+	failures = append(failures, liveErrs...)
+	failures = append(failures, checkInputLiveWitnesses(live, tests)...)
+	var report []string
+	for _, e := range inputSurviving(inv, retired) {
 		failures = append(failures, checkInputRow(e, callers, tests)...)
 		if e.Class == "authority" {
 			family, familyErr := inputFamilyFor(e)
@@ -478,6 +623,9 @@ func TestPlan14RootInputInventoryCoverage(t *testing.T) {
 			}
 			report = append(report, fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s", mode, e.File, e.Unit, strings.Join(family, "+"), callers[e.File+":"+e.Unit], e.Basis))
 		}
+	}
+	if declaredErr != nil {
+		t.Fatal(declaredErr)
 	}
 	sort.Strings(report)
 	for _, row := range report {
