@@ -1,0 +1,100 @@
+package console
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/svcrole"
+)
+
+// cliWarnings GETs an account-scoped CLI door and returns its plan warning
+// header values.
+func cliWarnings(t *testing.T, fx *consoleFixture, token string, accept bool) []string {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, fx.ts.URL+"/api/cli/apps/bab/list", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if accept {
+		req.Header.Set(planWarningsAccept, "1")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET list = %d", resp.StatusCode)
+	}
+	return resp.Header.Values(planWarningHeader)
+}
+
+func TestCLIWarningHeaderUnderAPlan(t *testing.T) {
+	fx := newConsoleFixture(t)
+	overRow(t, fx)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cli-warn")
+	got := cliWarnings(t, fx, token, true)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "this account is over its plan: 2 GB of 1 GB object storage") {
+		t.Fatalf("warning header = %q", got)
+	}
+}
+
+func TestCLIWarningNoticeNeedsTheDeclaration(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct := overRow(t, fx)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cli-decl")
+	if got := cliWarnings(t, fx, token, false); len(got) != 0 {
+		t.Fatalf("warning sent to a CLI that does not print it: %q", got)
+	}
+	if st, _ := capRow(t, fx, acct, capStorage); !st.NoticeAt.IsZero() {
+		t.Fatal("notice recorded for a CLI that does not print warnings")
+	}
+	cliWarnings(t, fx, token, true)
+	if st, _ := capRow(t, fx, acct, capStorage); st.NoticeAt.IsZero() {
+		t.Fatal("an owner's declaring CLI recorded no notice")
+	}
+}
+
+func TestCLIWarningServiceEarnsNoNotice(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct := overRow(t, fx)
+	token := serviceToken(t, fx.st, acct.ID, "ci", "", svcrole.Publish)
+	if got := cliWarnings(t, fx, token, true); len(got) != 1 {
+		t.Fatalf("service saw %q, want the warning", got)
+	}
+	if st, _ := capRow(t, fx, acct, capStorage); !st.NoticeAt.IsZero() {
+		t.Fatal("a service credential recorded notice")
+	}
+}
+
+func TestCLIWarningWithoutACatalogUnchanged(t *testing.T) {
+	fx := newConsoleFixture(t)
+	overRow(t, fx)
+	fx.srv.cfg.PlanCatalog = nil
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cli-off")
+	if got := cliWarnings(t, fx, token, true); len(got) != 0 {
+		t.Fatalf("warning with plans off: %q", got)
+	}
+}
+
+// App-scoped doors carry the warnings too: they resolve through
+// apiAccountAppSaying, not apiPrincipalAccount.
+func TestCLIWarningOnAppScopedDoors(t *testing.T) {
+	fx := newConsoleFixture(t)
+	overRow(t, fx)
+	shipVersion(t, fx, "kass", "v9")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cli-app")
+	req, _ := http.NewRequest(http.MethodGet, fx.ts.URL+"/api/cli/apps/bab/kass/channels", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set(planWarningsAccept, "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Values(planWarningHeader); resp.StatusCode != http.StatusOK || len(got) != 1 {
+		t.Fatalf("app door = %d, warnings %q", resp.StatusCode, got)
+	}
+}

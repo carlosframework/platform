@@ -1948,6 +1948,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker StartGeoipJobs":            claimNonApp("GeoIP orphan sweep, D1 expiry and feed status under control/geoip/: the platform database, no app"),
 	"worker StartHostReports":          claimNonApp("this console's census report (status/consoles) and roster activation release"),
 	"worker StartInfraPass":            claimNonApp("the deployment's infrastructure inventory snapshot"),
+	"worker StartPlanGracePass":        claimNonApp("an account's plan cap warnings and grace clocks in plan_cap_state, keyed by account; names no app"),
 	"worker StartPlanLimitsPass":       claimNonApp("account plan rows and their limits records under accounts/<sqid>/limits.json; names no app"),
 	"worker PublishPlansMarker":        claimNonApp("the plans deployment marker (control/plans.json): whether boxes read limits; names no app"),
 	"worker StartClaimRecoveryPass": {door: &claimDoor{

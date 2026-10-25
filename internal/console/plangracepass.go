@@ -1,0 +1,311 @@
+package console
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// planGracePassInterval is how often the grace pass measures. The figures
+// it reads move hourly (the economics pass) or daily (the storage sweep).
+const planGracePassInterval = time.Hour
+
+// planNoticeDeliveryTimeout bounds one owner email.
+const planNoticeDeliveryTimeout = 15 * time.Second
+
+// StartPlanGracePass measures every plan-governed account against its
+// effective limits, keeps each cap's grace clock and warns owners (plans
+// 4a, spec §6): now, then hourly. With no catalog it does nothing at all.
+func (s *Server) StartPlanGracePass(ctx context.Context) {
+	if s.cfg.Releases == nil || s.cfg.PlanCatalog == nil {
+		return
+	}
+	t := time.NewTicker(planGracePassInterval)
+	defer t.Stop()
+	for {
+		s.planGracePass(ctx, time.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// planGracePass is one pass at the given clock. One account's failure
+// never stops the others; a cap that cannot be measured keeps its row.
+func (s *Server) planGracePass(ctx context.Context, now time.Time) {
+	if s.cfg.Releases == nil || s.cfg.PlanCatalog == nil {
+		return
+	}
+	accts, err := s.store.Accounts()
+	if err != nil {
+		log.Printf("console: plan grace: accounts: %v", err)
+		return
+	}
+	for i := range accts {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.planGraceAccount(ctx, &accts[i], now); err != nil {
+			log.Printf("console: plan grace %s: %v", accts[i].Sqid, err)
+		}
+	}
+}
+
+func (s *Server) planGraceAccount(ctx context.Context, acct *Account, now time.Time) error {
+	l, err := s.EffectiveLimits(acct)
+	if err != nil || l == nil {
+		return err
+	}
+	prev, err := s.store.CapStates(acct.ID)
+	if err != nil {
+		return err
+	}
+	byCap := map[capID]*capState{}
+	for i := range prev {
+		byCap[prev[i].Cap] = &prev[i]
+	}
+	measures, errs := s.measureCaps(ctx, acct, l, now)
+	var states []capState
+	for _, c := range capOrder {
+		m, measured := measures[c]
+		switch {
+		case measured:
+			st := evaluateCap(byCap[c], c, m.Used, m.Limit, now)
+			st.AccountID = acct.ID
+			if err := s.store.PutCapState(st); err != nil {
+				return err
+			}
+			states = append(states, st)
+		case errs[c] != nil:
+			log.Printf("console: plan grace %s: %s: %v (row kept)", acct.Sqid, c, errs[c])
+			if p := byCap[c]; p != nil {
+				states = append(states, *p)
+			}
+		case byCap[c] != nil:
+			if err := s.store.DeleteCapState(acct.ID, c); err != nil {
+				return err
+			}
+		}
+	}
+	return s.notifyPlanOwners(ctx, acct, states, now)
+}
+
+// noticeDue is whether st should go out in this pass's email: the first
+// 80% warning of the period, the first over, then a reminder a day.
+func noticeDue(st capState, now time.Time) bool {
+	switch {
+	case st.Level == levelWarn:
+		return st.WarnedAt.IsZero()
+	case st.Level.over():
+		return st.RemindedAt.IsZero() || st.RemindedAt.Before(st.FirstOver) || !now.Before(st.RemindedAt.Add(24*time.Hour))
+	}
+	return false
+}
+
+// notifyPlanOwners sends one email per owner listing every cap that is
+// due. Marks are set, and notice recorded, only when at least one owner's
+// delivery was accepted; otherwise the next pass tries again.
+func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []capState, now time.Time) error {
+	var due []capState
+	for _, st := range states {
+		if noticeDue(st, now) {
+			due = append(due, st)
+		}
+	}
+	if len(due) == 0 || (s.consoleMail == nil && s.sendFederated == nil) {
+		return nil
+	}
+	members, err := s.store.Members(acct.ID)
+	if err != nil {
+		return err
+	}
+	subject, body := s.planNoticeEmail(acct, due)
+	delivered := false
+	for _, m := range members {
+		if m.Role != RoleOwner {
+			continue
+		}
+		dctx, cancel := context.WithTimeout(ctx, planNoticeDeliveryTimeout)
+		_, err := s.deliver(dctx, m.Name, subject, body, planNoticeDeliveryTimeout*4/5)
+		cancel()
+		if err != nil {
+			log.Printf("console: plan grace %s: notice to %s: %v", acct.Sqid, m.Name, err)
+			continue
+		}
+		delivered = true
+	}
+	if !delivered {
+		return nil
+	}
+	for _, st := range due {
+		if st.WarnedAt.IsZero() {
+			st.WarnedAt = now
+		}
+		if st.Level.over() {
+			st.RemindedAt = now
+		}
+		if err := s.store.PutCapState(st); err != nil {
+			return err
+		}
+	}
+	return s.store.RecordCapNotice(acct.ID, due, now)
+}
+
+func (s *Server) planNoticeEmail(acct *Account, due []capState) (string, string) {
+	lines := []string{fmt.Sprintf(planNoticeCopy["email.intro"], acct.Sqid), ""}
+	for _, n := range planNoticesOf(due, time.Now()) {
+		lines = append(lines, planNoticeText(n, "email"))
+	}
+	settings := s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/settings"
+	lines = append(lines, "", fmt.Sprintf(planNoticeCopy["email.ways_out"], settings))
+	return fmt.Sprintf(planNoticeCopy["email.subject"], acct.Sqid), strings.Join(lines, "\n") + "\n"
+}
+
+// planNotice is one cap worth telling someone about.
+type planNotice struct {
+	Cap         capID
+	Level       capLevel
+	Used, Limit int64
+	GraceEnds   time.Time
+}
+
+// planNoticesOf is the caps at warn or over in the current period, in
+// capOrder. A row left from an ended day or month is not shown.
+func planNoticesOf(states []capState, now time.Time) []planNotice {
+	var out []planNotice
+	for _, c := range capOrder {
+		for _, st := range states {
+			if st.Cap == c && st.Period == capPeriod(c, now) && (st.Level == levelWarn || st.Level.over()) {
+				out = append(out, planNotice{Cap: st.Cap, Level: st.Level, Used: st.Used, Limit: st.Limit, GraceEnds: st.GraceEnds})
+			}
+		}
+	}
+	return out
+}
+
+// planNoticeText renders one notice for a surface: "banner", "cli" or
+// "email".
+func planNoticeText(n planNotice, surface string) string {
+	use := usagePhrase(n)
+	if n.Level.over() {
+		return fmt.Sprintf(planNoticeCopy[surface+".over"], use, n.GraceEnds.UTC().Format("2 January 2006"))
+	}
+	return fmt.Sprintf(planNoticeCopy[surface+".warn"], use)
+}
+
+func usagePhrase(n planNotice) string {
+	f := planNoticeCopy["usage."+string(n.Cap)]
+	switch n.Cap {
+	case capStorage, capBandwidth:
+		return fmt.Sprintf(f, humanGB(n.Used), humanGB(n.Limit))
+	}
+	return fmt.Sprintf(f, n.Used, n.Limit)
+}
+
+// humanGB is bytes as gigabytes (1e9) to one decimal place, without a
+// trailing ".0".
+func humanGB(b int64) string {
+	s := strconv.FormatFloat(float64(b)/1e9, 'f', 1, 64)
+	return strings.TrimSuffix(s, ".0") + " GB"
+}
+
+// planBanner is the account page's plan warnings, one line per cap at warn
+// or over, and the rows behind them when the viewer is an owner. It records
+// nothing: notice is the banner actually served, so render records it once
+// the page is written (Astra plans-4a finding 3). A store error shows no
+// banner and never fails the page.
+func (s *Server) planBanner(acct *Account, role string, now time.Time) ([]string, []capState) {
+	if s.cfg.PlanCatalog == nil {
+		return nil, nil
+	}
+	states, err := s.store.CapStates(acct.ID)
+	if err != nil {
+		log.Printf("console: plan banner %s: %v", acct.Sqid, err)
+		return nil, nil
+	}
+	var lines []string
+	for _, n := range planNoticesOf(states, now) {
+		lines = append(lines, planNoticeText(n, "banner"))
+	}
+	if role != RoleOwner || len(lines) == 0 {
+		return lines, nil
+	}
+	return lines, shownStates(states, now)
+}
+
+// shownStates is the rows planNoticesOf shows, for recording notice.
+func shownStates(states []capState, now time.Time) []capState {
+	var out []capState
+	for _, st := range states {
+		if st.Period == capPeriod(st.Cap, now) && st.Level.over() {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// recordBannerNotice records notice for a page whose banner was served to
+// an owner.
+func (s *Server) recordBannerNotice(accountID int64, seen []capState, now time.Time) {
+	if len(seen) == 0 {
+		return
+	}
+	if err := s.store.RecordCapNotice(accountID, seen, now); err != nil {
+		log.Printf("console: plan banner %d: notice: %v", accountID, err)
+	}
+}
+
+// planWarningsAccept is the request header by which a CLI says it prints
+// plan warnings; planWarningHeader carries one warning per value back.
+const (
+	planWarningsAccept = "X-Carlos-Plan-Warnings"
+	planWarningHeader  = "X-Carlos-Plan-Warning"
+)
+
+// writePlanWarnings adds the account's plan warnings to a CLI reply, but
+// only for a CLI that declared it prints them: an older one would drop the
+// header, and must earn no notice. A person who owns the account receiving
+// a cap that is over is notice received (spec §6); a service is not.
+func (s *Server) writePlanWarnings(w http.ResponseWriter, r *http.Request, p Principal, acct *Account) {
+	if s.cfg.PlanCatalog == nil || r.Header.Get(planWarningsAccept) != "1" {
+		return
+	}
+	states, err := s.store.CapStates(acct.ID)
+	if err != nil {
+		log.Printf("console: plan warnings %s: %v", acct.Sqid, err)
+		return
+	}
+	now := time.Now()
+	for _, n := range planNoticesOf(states, now) {
+		w.Header().Add(planWarningHeader, planNoticeText(n, "cli"))
+	}
+	seen := shownStates(states, now)
+	if len(seen) == 0 || p.Kind != PrincipalUser || !s.isOwner(acct, p.Address) {
+		return
+	}
+	if err := s.store.RecordCapNotice(acct.ID, seen, now); err != nil {
+		log.Printf("console: plan warnings %s: notice: %v", acct.Sqid, err)
+	}
+}
+
+// isOwner is whether addr owns acct. A lookup failure is "no".
+func (s *Server) isOwner(acct *Account, addr string) bool {
+	members, err := s.store.Members(acct.ID)
+	if err != nil {
+		log.Printf("console: plan warnings %s: members: %v", acct.Sqid, err)
+		return false
+	}
+	for _, m := range members {
+		if m.Role == RoleOwner && strings.EqualFold(m.Name, addr) {
+			return true
+		}
+	}
+	return false
+}

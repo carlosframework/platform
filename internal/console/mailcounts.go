@@ -319,3 +319,12 @@ func mailAuditSubject(app, sender string) string {
 // comment used to state without exception): it is computed from PER-DAY
 // counts, so "never auto-resumes" turned an ordinary tier limit into a
 // permanent one — see the day-roll check above.
+
+// AccountSends is the account's sends for one UTC day over every app and
+// sender: the account-wide figure a plan's email cap reads (spec §5.6).
+func (s *Store) AccountSends(ctx context.Context, account, day string) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(sends), 0) FROM mail_sender_counts
+ WHERE account = ? AND day = ?`, account, day).Scan(&n)
+	return n, err
+}

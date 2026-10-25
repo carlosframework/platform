@@ -86,6 +86,7 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
+	s.writePlanWarnings(w, r, p, acct) // plans 4a, as apiPrincipalAccount
 	return auditActor(p, acct), acct, app, true
 }
 
@@ -181,7 +182,13 @@ func (s *Server) serviceBinding(p Principal) (*Account, bool) {
 // settle an ambiguity can never itself be ambiguous. It never widens access
 // — a non-member's probe meets the same 404 either way.
 func (s *Server) apiPrincipalAccount(w http.ResponseWriter, r *http.Request) (Principal, *Account, bool) {
-	return s.apiPrincipalAccountSaying(w, r, mainGateCopy())
+	p, acct, ok := s.apiPrincipalAccountSaying(w, r, mainGateCopy())
+	if ok {
+		// Every reply the main gate admits carries the account's plan
+		// warnings (plans 4a), for a CLI that prints them.
+		s.writePlanWarnings(w, r, p, acct)
+	}
+	return p, acct, ok
 }
 
 // gateCopy is what the shared CLI gates say when they refuse in a sentence

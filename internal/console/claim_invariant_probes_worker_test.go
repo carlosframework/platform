@@ -205,6 +205,20 @@ var claimWorkerProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"worker StartPlanGracePass": {
+		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
+		do:    claimWorkerReply("StartPlanGracePass"),
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			acct, err := cx.srv.store.AccountBySqid("bab")
+			if err != nil || acct == nil {
+				return "no bab account"
+			}
+			if states, err := cx.srv.store.CapStates(acct.ID); err != nil || len(states) == 0 {
+				return "no plan cap state was written for bab"
+			}
+			return ""
+		},
+	},
 	"worker StartPlanLimitsPass": {
 		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		do:    claimWorkerReply("StartPlanLimitsPass"),

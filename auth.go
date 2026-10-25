@@ -392,6 +392,9 @@ type consoleClient struct {
 	base  string
 	token string
 	httpc *http.Client
+	// warn is the one plan-warning transport every request of this client
+	// goes through, JSON, upload or stream, so a warning prints once.
+	warn *planWarningTransport
 }
 
 func newConsoleClient(base, token string) *consoleClient {
@@ -400,9 +403,11 @@ func newConsoleClient(base, token string) *consoleClient {
 	// new host) and surfaces unreplayable POSTs as raw 3xx — both wrong.
 	// Refusing uniformly lets every method see the 3xx + Location, which
 	// consoleMoved (apimode.go) turns into an explanation and an offer.
-	return &consoleClient{base: base, token: token, httpc: &http.Client{
+	warn := &planWarningTransport{out: os.Stderr}
+	return &consoleClient{base: base, token: token, warn: warn, httpc: &http.Client{
 		Timeout:       30 * time.Second,
 		CheckRedirect: neverFollow,
+		Transport:     warn,
 	}}
 }
 
@@ -529,7 +534,7 @@ func (c *consoleClient) doMultipartHeaders(ctx context.Context, method, path str
 	// A client of its own — see shipHTTPClientTimeout above — never c.httpc,
 	// whose 30s absolute Timeout is sized for the JSON verbs, not a large
 	// upload. Same no-redirect rule as c.httpc, same reason.
-	client := &http.Client{Timeout: shipHTTPClientTimeout, CheckRedirect: neverFollow}
+	client := &http.Client{Timeout: shipHTTPClientTimeout, CheckRedirect: neverFollow, Transport: c.transport()}
 	res, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -571,7 +576,7 @@ func (c *consoleClient) doStream(ctx context.Context, method, path string, body 
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	client := &http.Client{Timeout: shipHTTPClientTimeout, CheckRedirect: neverFollow}
+	client := &http.Client{Timeout: shipHTTPClientTimeout, CheckRedirect: neverFollow, Transport: c.transport()}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -581,6 +586,15 @@ func (c *consoleClient) doStream(ctx context.Context, method, path string, body 
 		return nil, offerConsoleMoved(merr)
 	}
 	return res, nil
+}
+
+// transport is the client's plan-warning transport, or the default one
+// for a consoleClient built without newConsoleClient.
+func (c *consoleClient) transport() http.RoundTripper {
+	if c.warn == nil {
+		return http.DefaultTransport
+	}
+	return c.warn
 }
 
 // neverFollow is the one redirect policy every console client uses.

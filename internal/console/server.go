@@ -1876,8 +1876,15 @@ type page struct {
 
 	Msg string // generic message page body
 
-	Flash    string // one-shot success notice (cookie-carried across a redirect)
-	FlashErr string // one-shot error notice
+	Flash string // one-shot success notice (cookie-carried across a redirect)
+	// PlanNotices are the account's plan warnings (plans 4a), one banner
+	// line each; nil when plans are off or nothing is near a limit.
+	PlanNotices []string
+	// planSeen are the over rows behind PlanNotices when the viewer owns
+	// the account; render records them as notice once the page is written.
+	planSeen   []capState
+	planAcctID int64
+	FlashErr   string // one-shot error notice
 
 	Apps          []appRow      // account home
 	Detail        *AppView      // /a/{sqid}/apps/{app}
@@ -2200,7 +2207,9 @@ func (s *Server) render(w http.ResponseWriter, status int, name string, p page) 
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
 		log.Printf("console: render %s: %v", name, err)
+		return
 	}
+	s.recordBannerNotice(p.planAcctID, p.planSeen, time.Now()) // plans 4a: the banner was served
 }
 
 func (s *Server) renderMessage(w http.ResponseWriter, r *http.Request, status int, title, msg string) {
@@ -3355,6 +3364,8 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 		p.Accounts[i].Seg = preferredSeg(p.Accounts, &p.Accounts[i])
 	}
 	p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, acct))
+	p.PlanNotices, p.planSeen = s.planBanner(acct, role, time.Now())
+	p.planAcctID = acct.ID
 	return p
 }
 

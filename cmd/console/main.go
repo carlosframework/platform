@@ -603,6 +603,7 @@ func serve() {
 	// The plan limits pass (internal/console/planlimits.go): publishes each
 	// account's limits record. A no-op with CARLOS_PLAN_CATALOG unset.
 	go srv.RunClaimWorker(context.Background(), "StartPlanLimitsPass")
+	go srv.RunClaimWorker(context.Background(), "StartPlanGracePass")
 	// The plans deployment marker (internal/console/plansmarker.go): once per
 	// start. Writes nothing on a deployment that never set a catalog.
 	go srv.RunClaimWorker(context.Background(), "PublishPlansMarker")

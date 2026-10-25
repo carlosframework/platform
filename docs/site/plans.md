@@ -53,3 +53,26 @@ carlos accounts plan --account bac --set free --sponsored limits.json --reason "
 ```
 
 `limits.json` holds any of the limit names from the catalog. A sponsored limit can go above a ceiling: that is a decision you made for that account.
+
+## Warnings and grace
+
+Once an hour the console compares each account's usage with its limits, for five caps:
+
+- apps and instances running;
+- object storage;
+- emails sent today;
+- bandwidth this month;
+- awake hours this month.
+
+The figures come from what the console already records: its own app list, the monthly usage statements, the daily storage sweep and the mail counts. A cap whose limit is 0 is skipped.
+
+At 80% of a limit, the account's owners get an email, and a banner appears on every account page. A `carlos` command run against the account prints a line starting `warning:`, from a CLI new enough to print it.
+
+Going over the limit starts a grace period:
+- 7 days for apps and instances, and for storage;
+- the rest of the UTC day for email;
+- the rest of the UTC month for bandwidth and awake hours.
+
+While an account is over, its owners get one reminder a day, saying when grace ends and how to get back under: buy a pack, move to a bigger plan, or clean up.
+
+Nothing is refused, slowed or stopped yet. The console only warns and keeps the clock. It also records when an owner actually received notice: an email that was accepted for delivery, an owner viewing an account page with the banner, or an owner's CLI printing the warning. Whatever acts after grace starts only once grace has ended and an owner received notice at least 3 days earlier, so an account nobody has heard from is never cut off.

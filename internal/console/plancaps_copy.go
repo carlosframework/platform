@@ -24,3 +24,23 @@ var capCopy = map[string]string{
 // planCheckFailedCopy is the approved answer when an account's plan could
 // not be read (copy review 2026-10-22, cli.err.plan_check_failed).
 const planCheckFailedCopy = "could not check this account's plan. Try again"
+
+// planNoticeCopy holds the plan warning and grace notices (plans 4a),
+// approved by delegation: a Luna pass on the house rules (Paul, 2026-10-25;
+// docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4A.md).
+var planNoticeCopy = map[string]string{
+	"usage.running_things": "%d of %d apps and instances",
+	"usage.storage":        "%s of %s object storage",
+	"usage.email":          "%d of %d emails today",
+	"usage.bandwidth":      "%s of %s bandwidth this month",
+	"usage.awake_hours":    "%d of %d awake hours this month",
+	"banner.warn":          "This account has used %s. If it goes over, nothing changes during the grace period.",
+	"banner.over":          "This account is over its plan: %s. Nothing changes until %s. To stay within the plan, buy a pack, move to a bigger plan, or clean up.",
+	"cli.warn":             "this account has used %s",
+	"cli.over":             "this account is over its plan: %s. nothing changes until %s. buy a pack, move to a bigger plan, or clean up",
+	"email.subject":        "[carlos] Account %s: plan usage",
+	"email.intro":          "Account %s is near or over its plan limits:",
+	"email.warn":           "- %s.",
+	"email.over":           "- %s, over the limit. Nothing changes until %s.",
+	"email.ways_out":       "To stay within the plan, buy a pack, move to a bigger plan, or clean up.\n\nAccount settings:\n%s",
+}

@@ -76,3 +76,18 @@ func CreateDayObject(ctx context.Context, s release.Store, key string, v any) (b
 	}
 	return true, nil
 }
+
+// GetStatement reads an account's month statement. A month with none yet
+// is os.ErrNotExist, passed through for the caller to read as "nothing
+// used yet".
+func GetStatement(ctx context.Context, s release.Store, acct, month string) (*Statement, error) {
+	raw, _, err := s.Get(ctx, StatementKey(acct, month))
+	if err != nil {
+		return nil, err
+	}
+	var st Statement
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("usage: %s: %w", StatementKey(acct, month), err)
+	}
+	return &st, nil
+}

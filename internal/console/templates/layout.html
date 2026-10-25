@@ -591,7 +591,8 @@
   </nav>{{end}}
 </header>
 <main>
-{{end}}
+{{range .PlanNotices}}<p class="banner">{{.}}</p>
+{{end}}{{end}}
 
 {{define "bottom"}}
 </main>

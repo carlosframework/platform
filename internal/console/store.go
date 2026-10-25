@@ -545,7 +545,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Door keys' own tables (doorkeys_store.go), for the same reason.
-	return s.migrateDoorKeys()
+	if err := s.migrateDoorKeys(); err != nil {
+		return err
+	}
+	// Plans 4a's cap state (plangrace_store.go), for the same reason.
+	return s.migratePlanGrace()
 }
 
 // mailCountsBackfillVersion is the user_version this migration stamps. The

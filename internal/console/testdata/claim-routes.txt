@@ -301,6 +301,7 @@ worker StartGeoipJobs
 worker StartHostReports
 worker StartInfraPass
 worker StartMailEventPush
+worker StartPlanGracePass
 worker StartPlanLimitsPass
 worker StartRelay
 worker StartRunSweep

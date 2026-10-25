@@ -1,0 +1,45 @@
+# Census approval: plans-4-notices-grace
+
+Ruling `census-ruling-plans-4-notices-grace`. Every change below keeps the disposition it already has, so it needs an approval, not a decision.
+
+| unit | change | read sites | what changed |
+|---|---|---|---|
+| `auth.go` `consoleClient.doMultipartHeaders` | body | unchanged (1) | the upload client uses the console client's plan-warning transport (adds a request header, prints response warnings to stderr), the same timeout and no-redirect policy (Astra plans-4a finding 5). No read added. |
+| `cmd/console/main.go` `serve` | body | unchanged (3) | starts one more claim worker, StartPlanGracePass (plans 4a), beside StartPlanLimitsPass; it returns at once with no plan catalog. No read added. |
+| `internal/console/plangrace_store.go` `Store.PutCapState` | body | unchanged (1) | the upsert keeps notice already recorded for the same episode (same period and first over) instead of overwriting it (Astra plans-4a finding 1). Same table, same one statement; no read added. |
+| `internal/console/plangrace_store.go` `Store.RecordCapNotice` | body | unchanged (1) | takes the rows as shown and updates only the matching episode (period and first over), never before the first over (Astra plans-4a finding 2). One parameterised UPDATE per shown row on the same table; no read added. |
+| `internal/console/store.go` `Store.migrate` | body | unchanged (2) | calls migratePlanGrace last, which creates the console's own plan_cap_state table (plans 4a). No read added here; the new store units are the plans-4a-store decision. |
+| `internal/console/templates/layout.html` `external` | body | unchanged (1) | the account layout renders .PlanNotices as banner lines above main content (plans 4a). No read added. |
+
+Envelopes re-pinned: `.`, `cmd/console`, `internal/console`, `internal/console/templates`, `internal/usage`.
+
+Review: a model from the other family than the author reads the branch's diff against main on the amadan.net remote (`origin` or `amadan`, whichever points at amadan.net) and gives a verdict for every unit and every re-pinned envelope above. For a unit, compare the change with its recorded disposition and basis below; for an envelope, read every changed function in the package and what it reaches. Escalate if the change lets root open, run, query or follow anything it did not before from a path or input a tenant, an app or a box agent can create, write or name; if it weakens a check, refusal, validation, argument or environment the basis relies on; or if the diff cannot settle either. Otherwise approve. Record each verdict on #280 with the tip. An escalation goes to the census owner as a decision.
+
+Recorded dispositions, which each change must still satisfy:
+
+- `auth.go` `consoleClient.doMultipartHeaders`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=census-ruling-pro-6214-service-runs;identity=the carlos CLI on the caller's own machine, as that caller: a person, or a server holding a run credential as CARLOS_SERVICE_TOKEN; no box unit runs carlos run;basis=new: consoleClient.doMultipartMethod's body moved here unchanged, plus caller-supplied request headers (a run's Idempotency-Key), set before the content type and the bearer, which they cannot override; its one site, io.ReadAll of the console's response body, is doMultipartMethod's, J4 root-input as that row was
+- `cmd/console/main.go` `serve`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=PROPOSED-scan-demand-revival;basis=Console service wires the optional callback signer and starts the claim-guarded queue worker. The same three data path literals move; it does not add a privileged reader.;rev3=PROPOSED-email-signin;identity=the console (cmd/console serve under console.service, user carlos-console);basis=passes CARLOS_CONSOLE_NAME to NewServer as Config.ConsoleName, the name the console's emails use; the same three /data literals at the same offsets; no read added;rev3=PROPOSED-s3-change-index;identity=the console (cmd/console serve under console.service, user carlos-console);basis=arms the record view when CARLOS_CHANGE_INDEX=read (armChangeIndex) for the run and seed sweeps and starts its backstop loop; the same three /data literals at the same offsets; no read added;rev3=census-ruling-db-region-forward-2;identity=the console (cmd/console serve under console.service, user carlos-console);basis=parses CARLOS_DB_FORWARD (dbForward) into Config.DBForward and builds its http.Server with console.NewHTTPServer, the same two timeouts; the same three /data literals at the same offsets; no read added;rev3=census-ruling-sec-sidecar-create-gate;basis=serve now parses CARLOS_SIDECAR_ACCOUNTS (sidecarAccounts, a pure env parse with log.Fatalf on a bad or empty-list value) before opening anything and passes it into console.Config.SidecarAccounts. No read was added: the same 3 root read sites.;rev3=census-ruling-sec-mail-user-boundary;basis=reads CARLOS_MAIL_USER_BOUNDARY and passes it to mail.NewAWSProvisioner; runs the one-shot boundary sweep behind CARLOS_MAIL_BOUNDARY_SWEEP=1, refused under CARLOS_HOST_CLAIM;rev3=census-ruling-pro-6214-service-runs;basis=the console (cmd/console serve, user carlos-console): reads CARLOS_RUN_KEYS, an environment variable, into Config.RunKeysEnabled; keyed run creates are refused 503 keys_not_ready unless it is on; the same three /data literals; no read added
+- `internal/console/plangrace_store.go` `Store.PutCapState`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=census-ruling-plans-4a-store;basis=root-input; console SQL on its own plan_cap_state table, as its store siblings (J4); plans 4a warnings and grace, which refuse nothing
+- `internal/console/plangrace_store.go` `Store.RecordCapNotice`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=census-ruling-plans-4a-store;basis=root-input; console SQL on its own plan_cap_state table, as its store siblings (J4); plans 4a warnings and grace, which refuse nothing
+- `internal/console/store.go` `Store.migrate`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=J4;basis=root-input;rev3=PROPOSED-email-signin;identity=the console (cmd/console serve under console.service, user carlos-console);basis=adds the sessions.method column (default keymail, the backfill) and calls migrateEmailSignin; SQLite DDL on CONSOLE_DB; the existing site moves
+- `internal/console/templates/layout.html` `external`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=PROPOSED-console-switcher-filter;basis=Account switcher adds a client-side filter box and a scrolling list; whole embedded template remains frozen as legacy UI input.;rev3=PROPOSED-email-signin;identity=the console (cmd/console serve under console.service, user carlos-console);basis=CSS only: email inputs styled as text inputs and sign-in form labels; whole embedded template remains frozen as legacy UI input;rev3=PROPOSED-console-brand-name;identity=the console (cmd/console serve under console.service, user carlos-console);basis=the tab title and header brand name the deployment ({{.Brand}}, CARLOS_CONSOLE_NAME); no new input.
+
+Seal: `72dc835c04caf5b2b49cc6ecbfd865bb3123b997ee932e8ab7c0df239935a26b` → `43e430a3b3edf9333bfe2c64f24ca9e4c04475dc45ae4983d4e8bcab6a9c0bc4`.
+
+Overlay: `internal/provision/testdata/plan14-root-reads-plans-4-notices-grace.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.
+## Decision (hand-written, census-ruling-plans-4a-store)
+
+There are six new console store units. The scanner counts SQL as a root read, so each is a new unit, and a new unit is a decision. They have their own overlay, `internal/provision/testdata/plan14-root-reads-plans-4a-store.tsv`, chained just before this one (seal `539ae875…` → `72dc835c…`). Each is classed `legacy`/`accepted-legacy` as "console SQL on its own table, as its store siblings (J4)", the same disposition Plan 1 gave `Store.AccountPlan` and `Store.SetAccountPlan`.
+
+| unit | reads | what it does |
+|---|---|---|
+| `internal/console/plangrace_store.go` `Store.migratePlanGrace` | `file:Exec` | creates the console's own `plan_cap_state` table |
+| `Store.CapStates` | `file:Query` | reads an account's cap rows |
+| `Store.PutCapState` | `file:Exec` | upserts one row |
+| `Store.DeleteCapState` | `file:Exec` | deletes a row for a cap the plan no longer has |
+| `Store.RecordCapNotice` | `file:Exec` | sets notice_at on the account's over rows that have none |
+| `internal/console/mailcounts.go` `Store.AccountSends` | `file:QueryRowContext` | sums the account's sends for one UTC day from `mail_sender_counts` |
+
+None of them takes a path or a value a tenant controls beyond the account id the console already resolved, and nothing they read grants anything. Plan 4a only warns.
+
+Also reachable now, with no census site: the grace pass reads the account's monthly usage statement and the daily storage sweep from the bucket (`usage.GetStatement`, `accountStoreBytes`). Both are objects the console's own economics pass writes. The CLI gates (`apiPrincipalAccount`, `apiAccountAppSaying`) add a response header from the account's own rows.
