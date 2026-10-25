@@ -176,9 +176,17 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 	// Not the request's cancellation: a client leaving now must not turn a
 	// write that landed into an error.
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)
-	err = provision.CreateRecord(writeCtx, s.cfg.Releases, rec)
+	err = s.createSeedRecord(writeCtx, c, rec)
 	writeCancel()
 	if err != nil {
+		// A lifetime create refused, or left pending, wrote nothing this
+		// door may undo: a pending one's record, once recovery writes it,
+		// is an import awaiting its upload, which the seeds sweep owns.
+		if ref, ok := lifetimeCreateRefusal(host, err, msgLifetimeUploadPending); ok {
+			log.Printf("console: import %s: write the record: %v", host, err)
+			writeDoorRefusalJSON(w, r, ref)
+			return
+		}
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict, "instance "+host+" already exists")
 			return
@@ -308,7 +316,7 @@ func (s *Server) importGate(w http.ResponseWriter, r *http.Request) (principal s
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		jsonError(w, http.StatusNotFound, notInstance)
 		return "", nil, "", "", nil, false
@@ -350,6 +358,10 @@ type importUpload struct {
 	id            string
 	dir, spool    string
 	release       func()
+	// unit is the request's admitted unit, handed over before the
+	// goroutine starts: the job ends it after its last write
+	// (lifetimes_cutover.go).
+	unit *admittedUnit
 }
 
 // handleAPIImportUpload is spec §5.2, in two halves (preflight M6, a
@@ -443,14 +455,15 @@ func (s *Server) handleAPIImportUpload(w http.ResponseWriter, r *http.Request) {
 	handedOver = true
 	s.seedCopies.Add(1)
 	go s.runImportUpload(&importUpload{ctx: context.WithoutCancel(ctx), acct: acct, app: app, host: host, by: principal,
-		id: seed.ID, dir: dir, spool: spool, release: releaseScratch})
+		id: seed.ID, dir: dir, spool: spool, release: releaseScratch, unit: detachUnit(ctx)})
 }
 
 // readImportRecord reads host's record under instanceStoreTimeout.
 func (s *Server) readImportRecord(ctx context.Context, sqid, app, host string) (*provision.Record, error) {
 	ctx, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
 	defer cancel()
-	return provision.GetRecord(ctx, s.cfg.Releases, sqid, app, host)
+	rec, _, err := s.readRecord(ctx, sqid, app, host)
+	return rec, err
 }
 
 // awaitingUpload reports whether rec's seed is the import id, still
@@ -536,6 +549,9 @@ func (s *Server) spoolImport(w http.ResponseWriter, r *http.Request, spool strin
 // the sweep aborts it (Plan 8).
 func (s *Server) runImportUpload(j *importUpload) {
 	defer s.seedCopies.Done()
+	// Registered second, so it runs after every other deferred step: the
+	// abort, the spool's removal and the reservation's release.
+	defer j.unit.done()
 	defer j.release()
 	ctx := j.ctx
 	sqid, app, host := j.acct.Sqid, j.app, j.host
@@ -801,28 +817,33 @@ func (s *Server) finishImport(r *http.Request, sqid, app, host, id string) error
 	return s.finishSeed(ctx, sqid, app, host, id)
 }
 
-// readDeletedRecord is the delete door's read of host's record for its
-// import rule, with the etag the ordinary delete is then bound to. Only
-// the store read can fail it (preflight M15, review I1): a body that will
-// not decode, or that disagrees with its own path, is no import this
-// console can finish, so it answers nil and the ordinary delete removes
-// it as it always has.
-func (s *Server) readDeletedRecord(ctx context.Context, sqid, app, host string) (*provision.Record, string, error) {
+// readDeletedRecord is the delete door's observation of host's record for
+// its import rule, with the etag the ordinary delete is then bound to.
+// Admitted on it is the judge's (s.judge.Observe: the record and its slot);
+// before the cutover the same read with no judge, which reads no slot. Only
+// an unreadable observation fails it (preflight M15, review I1): a body that
+// will not decode, or that disagrees with its own path, is no import this
+// console can finish, so it comes back corrupt and the ordinary delete
+// removes it as it always has.
+func (s *Server) readDeletedRecord(ctx context.Context, sqid, app, host string) (provision.Observation, error) {
 	ctx, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
 	defer cancel()
-	raw, etag, err := s.cfg.Releases.Get(ctx, provision.RecordKey(sqid, app, host))
-	if err != nil {
-		return nil, "", err
+	var j *provision.LifetimeJudge
+	if lifetimesUnit(ctx) {
+		j = s.judge
 	}
-	rec, err := provision.DecodeRecord(raw)
-	if err == nil && (rec.Account != sqid || rec.App != app || rec.Host != host) {
-		err = errors.New("the record disagrees with its own path")
+	obs := j.Observe(ctx, s.cfg.Releases, sqid, app, host)
+	switch obs.Verdict {
+	case provision.LifetimeUnreadable:
+		err := obs.Err
+		if err == nil {
+			err = provision.ErrLifetimeUnreadable
+		}
+		return obs, err
+	case provision.LifetimeCorrupt:
+		log.Printf("console: api instances delete %s/%s/%s: the record could not be read as an import (%v), so it is deleted the ordinary way", sqid, app, host, obs.Err)
 	}
-	if err != nil {
-		log.Printf("console: api instances delete %s/%s/%s: the record could not be read as an import (%v), so it is deleted the ordinary way", sqid, app, host, err)
-		return nil, etag, nil
-	}
-	return &rec, etag, nil
+	return obs, nil
 }
 
 // handleAPIImportAbort abandons an import before it is committed (spec
@@ -934,20 +955,38 @@ func (s *Server) refuseImportDelete(w http.ResponseWriter, r *http.Request, acct
 // only while it is the one the rule read (deleteRead).
 func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, again bool) (answered, finished bool) {
 	sqid := acct.Sqid
-	rec, etag, err := s.readDeletedRecord(r.Context(), sqid, app, host)
-	if errors.Is(err, os.ErrNotExist) {
+	obs, err := s.readDeletedRecord(r.Context(), sqid, app, host)
+	if err != nil {
+		log.Printf("console: api instances delete %s/%s/%s: read the record: %v", sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, importDeleteFailed)
+		return true, false
+	}
+	if !obs.Present {
 		// With host claims on, a record can be gone while its retirement
 		// is not (parking, with obligations left): the claim's own flow
 		// answers that, pending or done (re-review finding 10).
 		if s.cfg.HostClaim {
 			return false, false
 		}
+		// Admitted on, absence still retires the key's own live slot (an
+		// orphan); a record created since the read is someone else's and
+		// is left (lifetimes_retire.go).
+		if lifetimesUnit(r.Context()) {
+			ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+			err := s.retireRecordWithLifetime(ctx, sqid, app, host, retireExpectAbsent)
+			cancel()
+			if err != nil {
+				return s.deleteRefused(w, sqid, app, host, err)
+			}
+		}
 		return true, true
 	}
-	if err != nil {
-		log.Printf("console: api instances delete %s/%s/%s: read the record: %v", sqid, app, host, err)
-		jsonError(w, http.StatusBadGateway, importDeleteFailed)
-		return true, false
+	etag := obs.ETag
+	rec := obs.Rec
+	if obs.Verdict != provision.LifetimeValid {
+		// Stale under its slot, or corrupt: no import this console can
+		// finish; the ordinary delete, bound to this read.
+		rec = nil
 	}
 	if rec == nil || !rec.Seed.Import() || rec.Seed.State == seeds.StateCommitted {
 		return s.deleteRead(w, r, acct, app, host, etag, again)
@@ -1001,11 +1040,29 @@ func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *
 		return true, false
 	}
 	if err := s.finishImport(r, sqid, app, host, id); err != nil {
-		log.Printf("console: api instances delete %s/%s/%s: finish import seed %s: %v", sqid, app, host, id, err)
-		jsonError(w, http.StatusBadGateway, importDeleteFailed)
-		return true, false
+		return s.deleteRefused(w, sqid, app, host, fmt.Errorf("finish import seed %s: %w", id, err))
 	}
 	return true, true
+}
+
+// deleteRefused answers a delete whose removal failed: a lifetime's own
+// refusal (settling, refused, pending) as itself, anything else main's
+// delete sentence.
+func (s *Server) deleteRefused(w http.ResponseWriter, sqid, app, host string, err error) (answered, finished bool) {
+	if ref, ok := lifetimeRetireRefusal(err, msgLifetimeSettling, msgLifetimeDeletePending, http.StatusBadGateway); ok {
+		if !errors.Is(err, errLifetimeSettling) {
+			log.Printf("console: api instances delete %s/%s/%s: %v", sqid, app, host, err)
+		}
+		jsonError(w, ref.Status, ref.Msg)
+		return true, false
+	}
+	log.Printf("console: api instances delete %s/%s/%s: %v", sqid, app, host, err)
+	status := http.StatusBadGateway
+	if errors.Is(err, errRetireExpectation) {
+		status = http.StatusInternalServerError // a programming error, not the bucket
+	}
+	jsonError(w, status, importDeleteFailed)
+	return true, false
 }
 
 // deleteRead is the ordinary delete of host's record, conditional on the
@@ -1023,14 +1080,19 @@ func (s *Server) deleteRead(w http.ResponseWriter, r *http.Request, acct *Accoun
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	err := release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(acct.Sqid, app, host), etag)
+	var err error
+	if lifetimesUnit(ctx) {
+		// Admitted on: a retirement through the tombstone, bound to this
+		// read (lifetimes_retire.go).
+		err = s.retireRecordWithLifetime(ctx, acct.Sqid, app, host, retireExpectETag(etag))
+	} else {
+		err = release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(acct.Sqid, app, host), etag)
+	}
 	switch {
 	case err == nil:
 		return true, true
 	case errors.Is(err, release.ErrCASConflict) && again:
 		return s.importDeleteRule(w, r, acct, app, host, false)
 	}
-	log.Printf("console: api instances delete %s/%s/%s: %v", acct.Sqid, app, host, err)
-	jsonError(w, http.StatusBadGateway, importDeleteFailed)
-	return true, false
+	return s.deleteRefused(w, acct.Sqid, app, host, err)
 }

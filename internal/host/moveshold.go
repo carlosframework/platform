@@ -263,7 +263,7 @@ func refreshMovesHolds(ctx context.Context, s release.Store) {
 	if v == nil || s == nil {
 		return
 	}
-	recs, err := provision.ListAllRecords(ctx, s)
+	recs, _, err := provision.ListAllRecordsStrictJudged(ctx, s, provision.JudgeFrom(ctx))
 	if err != nil {
 		log.Printf("moves: hold view: list records: %v; rows are kept and timers frozen until a moves pass lists them", err)
 		return

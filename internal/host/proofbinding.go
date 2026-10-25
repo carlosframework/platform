@@ -66,6 +66,11 @@ type proofBindingSource struct {
 	openFile       func(string) (*os.File, error)
 	unitDirs       []string
 	healthy        func(string, string, string, string) *release.HealthyBuild
+	// judge is the process's lifetime judge, set by the production
+	// constructor from the host-claim switch: findRecord arms whatever
+	// context it is handed with it, so a record its slot no longer vouches
+	// for yields no proof evidence. Nil on a claims-on box.
+	judge *provision.LifetimeJudge
 }
 
 func proofRouteReady(rt registry.Route, timeout time.Duration) func() error {
@@ -113,6 +118,9 @@ func productionProofBindingSource(store release.Store, sys unitSystem, optDir st
 		source.persistent = rootstate.PersistentIdentity
 		source.signedRecovery = true
 	}
+	// The agent and root construct the source here, so both judge the
+	// records they read for proof (the retained census included).
+	source.judge = newBoxJudge(os.Getenv)
 	if hostwrite.Enabled(os.Getenv) {
 		source.claim = func(ctx context.Context, host string) (hostclaim.Observed, error) {
 			return hostclaim.Read(ctx, store, host)

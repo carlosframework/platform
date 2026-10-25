@@ -53,7 +53,7 @@ func (s *rootGenerationSource) resolve(ctx context.Context, h *ClaimLaunchRoot, 
 	if in.Host != t.Host || in.Incarnation != t.Incarnation || in.Stamp != t.Stamp || in.Box != t.Box || in.Enrollment != t.Enrollment || in.InventoryRevision == 0 || in.Record != provision.RecordKey(in.Account, in.App, in.Host) {
 		return b, os.ErrPermission
 	}
-	rec, etag, err := provision.GetRecordETag(ctx, s.store, in.Account, in.App, in.Host)
+	rec, etag, err := provision.ReadRecordJudged(ctx, s.store, provision.JudgeFrom(ctx), in.Account, in.App, in.Host)
 	if err != nil {
 		return b, err
 	}

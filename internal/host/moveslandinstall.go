@@ -89,7 +89,7 @@ func (ir *installRun) guardedWith(ctx context.Context, captured hostguard.Captur
 		if c.Holder == nil || c.Holder.Stamp != captured.Stamp {
 			return fmt.Errorf("%w: the claim's holder is not at the installation stamp %d", errLandingChanged, captured.Stamp)
 		}
-		rec, err := provision.GetRecord(ctx, ir.s, ir.rec.Account, ir.rec.App, ir.rec.Host)
+		rec, err := judgedRecord(ctx, ir.s, ir.w.cfg.Judge, ir.rec.Account, ir.rec.App, ir.rec.Host)
 		if err != nil {
 			return fmt.Errorf("re-read the record: %w", err)
 		}

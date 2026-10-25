@@ -6,16 +6,23 @@ import (
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1342,14 +1349,45 @@ func TestEdgesFileCapabilityFollowsTheFlag(t *testing.T) {
 			return ""
 		}
 	}
-	if got := edgesFileCapabilities(env("")); len(got) != 0 {
+	// lifetimes-1 is the lifetimes cutover's box floor, published always.
+	if got := edgesFileCapabilities(env("")); !slices.Equal(got, []string{"lifetimes-1"}) {
 		t.Fatalf("unset: %v", got)
 	}
-	if got := edgesFileCapabilities(env("1")); len(got) != 1 || got[0] != "region-ha-1" {
+	if got := edgesFileCapabilities(env("1")); !slices.Equal(got, []string{"lifetimes-1", "region-ha-1"}) {
 		t.Fatalf("set: %v", got)
 	}
-	if got := edgesFileCapabilities(env("0")); len(got) != 0 {
+	if got := edgesFileCapabilities(env("0")); !slices.Equal(got, []string{"lifetimes-1"}) {
 		t.Fatalf("\"0\" is off: %v", got)
+	}
+}
+
+// The lifetimes cutover's box floor through the real publisher (self-serve
+// moves plan 1, Task 4): with region HA off and nothing changing, the edges
+// file carries lifetimes-1 and is written once, so its generation stands
+// while the box stays healthy (the console takes liveness from the status
+// report instead).
+func TestEdgesFilePublishesTheLifetimesFloor(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	none := func(string) string { return "" }
+	ident := edgesFile{Box: "annie", BoxID: "annie", Capabilities: edgesFileCapabilities(none)}
+	var last []byte
+	if err := edgesFileWrite(context.Background(), s, reg, ident, "203.0.113.10", &last, false); err != nil {
+		t.Fatal(err)
+	}
+	b1, e1, err := s.Get(context.Background(), edgesFileKey("annie"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesfile.PlacementView
+	if err := json.Unmarshal(b1, &f); err != nil || !slices.Equal(f.Capabilities, []string{capLifetimes1}) {
+		t.Fatalf("capabilities = %v (%v), want [lifetimes-1]", f.Capabilities, err)
+	}
+	if err := edgesFileWrite(context.Background(), s, reg, ident, "203.0.113.10", &last, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, e2, _ := s.Get(context.Background(), edgesFileKey("annie")); e2 != e1 {
+		t.Fatal("an unchanged edges file was rewritten")
 	}
 }
 
@@ -1586,4 +1624,393 @@ func TestEdgesFileQuietBoxStaysFreshOnTimedPassesOnlyWithRegionHA(t *testing.T) 
 	if untimed, timed := run(edgesFile{Box: "annie"}); untimed != 1 || timed != 1 {
 		t.Fatalf("region HA off: puts = %d untimed, %d after a timed pass; want 1, 1", untimed, timed)
 	}
+}
+
+// ---- the lifetime pair (self-serve moves plan 1, Task 8) -------------------
+
+// lifetimeRow upserts a ready relocatable instance at the lifetime pair
+// (inc, seq). A fresh insert writes the pair (registry.Upsert).
+func lifetimeRow(t *testing.T, reg *registry.Registry, host string, inc, seq uint64) {
+	t.Helper()
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Socket: "/run/carlos/" + host + ".sock",
+		Provisioned: true, Account: "bab", App: "shop", Status: "ready", Incarnation: inc, ServingSeq: seq}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// publishLifetimes runs the real writer once as box and returns the raw
+// body and its hosts. claims nil is region HA off; lifetimes is the
+// box-side lifetimes switch.
+func publishLifetimes(t *testing.T, reg *registry.Registry, box string, claims *edgesClaims, lifetimes bool) ([]byte, map[string]edgeHost) {
+	t.Helper()
+	if claims != nil {
+		claims.addrs = staticAddresses{Public: "1.2.3.4"}
+	}
+	st := release.NewDirStore(t.TempDir())
+	var last []byte
+	if err := edgesFileWriteClaims(context.Background(), st, reg, edgesFile{Box: box, BoxID: box}, "1.2.3.4", &last, false, claims, lifetimes, nil); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := st.Get(context.Background(), edgesFileKey(box))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesFile
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	return body, f.Hosts
+}
+
+// pairRegistry is a box serving shop.example.com at (2, 3), its pointing
+// alias, a served catch-all whose parent (shop.example.net) is not its
+// primary, and a certificate-only wildcard parent.
+func pairRegistry(t *testing.T) *registry.Registry {
+	t.Helper()
+	withheldAliasSaid = sync.Map{}
+	reg := edgesTestRegistry(t)
+	lifetimeRow(t, reg, "shop.example.com", 2, 3)
+	for _, a := range []registry.RouteAlias{
+		{Alias: "www.shop.example.net", Host: "shop.example.com", Account: "bab", App: "shop", DNSStatus: "pointing"},
+		{Alias: "*.shop.example.net", Host: "shop.example.com", Account: "bab", App: "shop"},
+	} {
+		if err := reg.UpsertAlias(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, w := range []registry.WildcardDomain{
+		{Host: "shop.example.net", Account: "bab", App: "shop"},
+		{Host: "certonly.example.net", Account: "bab", App: "shop"},
+	} {
+		if err := reg.UpsertWildcardDomain(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return reg
+}
+
+func wantEntry(t *testing.T, why string, hosts map[string]edgeHost, key string, inc, seq uint64, target string) edgeHost {
+	t.Helper()
+	h, ok := hosts[key]
+	if !ok {
+		t.Fatalf("%s: %s not published: %+v", why, key, hosts)
+	}
+	if h.Incarnation != inc || h.ServingSeq != seq || h.TargetHost != target {
+		t.Errorf("%s: %s = (%d, %d) target %q, want (%d, %d) target %q", why, key, h.Incarnation, h.ServingSeq, h.TargetHost, inc, seq, target)
+	}
+	return h
+}
+
+func TestEdgesFilePublishesThePairAndTargetHost(t *testing.T) {
+	reg := pairRegistry(t)
+	body, hosts := publishLifetimes(t, reg, "annie", nil, true)
+	wantEntry(t, "the row", hosts, "shop.example.com", 2, 3, "")
+	if h := wantEntry(t, "the alias", hosts, "www.shop.example.net", 2, 3, "shop.example.com"); !h.Alias {
+		t.Errorf("alias entry = %+v, want marked alias", h)
+	}
+	if h := wantEntry(t, "the served catch-all", hosts, "*.shop.example.net", 2, 3, "shop.example.com"); h.Role != "home" || !h.Wildcard || !h.Alias {
+		t.Errorf("catch-all entry = %+v, want home, wildcard, alias", h)
+	}
+	if h := wantEntry(t, "the cert-only parent", hosts, "*.certonly.example.net", 0, 0, ""); h.Role != "wildcard" {
+		t.Errorf("cert-only entry = %+v, want role wildcard", h)
+	}
+	for _, s := range []string{`"incarnation":2,"serving_seq":3}`, `"incarnation":2,"serving_seq":3,"target_host":"shop.example.com"}`} {
+		if !bytes.Contains(body, []byte(s)) {
+			t.Errorf("raw body lacks %s:\n%s", s, body)
+		}
+	}
+}
+
+func TestLifetimesOffWriterPublishesNoPair(t *testing.T) {
+	reg := pairRegistry(t)
+	for _, ha := range []bool{false, true} {
+		var claims *edgesClaims
+		var stamp int64
+		if ha {
+			book := &claimsBook{claims: map[string]*hostclaim.Claim{"shop.example.com": serving("annie", 41)}}
+			claims, stamp = newEdgesClaims("annie", book.read), 41
+		}
+		why := fmt.Sprintf("region HA %v", ha)
+		body, hosts := publishLifetimes(t, reg, "annie", claims, false)
+		for _, key := range []string{"shop.example.com", "www.shop.example.net", "*.shop.example.net"} {
+			if h := hosts[key]; h.Stamp != stamp {
+				t.Errorf("%s: %s stamp %d, want %d", why, key, h.Stamp, stamp)
+			}
+		}
+		wantEntry(t, why, hosts, "shop.example.com", 0, 0, "")
+		wantEntry(t, why, hosts, "www.shop.example.net", 0, 0, "shop.example.com")
+		wantEntry(t, why, hosts, "*.shop.example.net", 0, 0, "shop.example.com")
+		wantEntry(t, why, hosts, "*.certonly.example.net", 0, 0, "")
+		for _, s := range []string{"incarnation", "serving_seq"} {
+			if bytes.Contains(body, []byte(s)) {
+				t.Errorf("%s: a lifetimes-off body carries %s:\n%s", why, s, body)
+			}
+		}
+		if !bytes.Contains(body, []byte(`"target_host":"shop.example.com"`)) {
+			t.Errorf("%s: a lifetimes-off body lacks target_host:\n%s", why, body)
+		}
+	}
+}
+
+// claimRead is how one pass's claim read for the host went.
+type claimRead int
+
+const (
+	readHAOff     claimRead = iota // region HA off: no claim reader at all
+	readPositive                   // the claim names this box: stamped
+	readAbsent                     // no claim object
+	readFailed                     // the read errored, and never succeeded before
+	readUndecided                  // the pass's deadline came before the read
+)
+
+func (r claimRead) String() string {
+	return [...]string{"ha-off", "positive", "absent", "failed", "undecided"}[r]
+}
+
+// claimsFor builds the region HA claim reader for one claim state, with
+// box as this box and stamp as its claim's holder stamp.
+func claimsFor(r claimRead, box, host string, stamp uint64) (*edgesClaims, *claimsBook) {
+	book := &claimsBook{claims: map[string]*hostclaim.Claim{}}
+	switch r {
+	case readHAOff:
+		return nil, book
+	case readPositive, readUndecided:
+		book.claims[host] = serving(box, stamp)
+	case readFailed:
+		book.errs = map[string]bool{host: true}
+	}
+	c := newEdgesClaims(box, book.read)
+	c.logf = func(string, ...any) {} // a failed read logs; not this test's business
+	if r == readUndecided {
+		c.passDeadline = 0 // expired before the first read: no decision
+	}
+	return c, book
+}
+
+// publication is one writer configuration and the stamp and pair it must
+// publish for the host.
+type publication struct {
+	lifetimes bool
+	read      claimRead
+	row       registry.Pair
+	// claimStamp is the holder stamp of the claim this box would read
+	// (positive and undecided reads); stamp is what it must publish.
+	claimStamp uint64
+	stamp      int64
+	pair       registry.Pair
+}
+
+func (p publication) String() string {
+	return fmt.Sprintf("lifetimes=%v read=%s row=(%d, %d) claim stamp %d", p.lifetimes, p.read, p.row.Incarnation, p.row.ServingSeq, p.claimStamp)
+}
+
+func pairLess(a, b registry.Pair) bool {
+	if a.Incarnation != b.Incarnation {
+		return a.Incarnation < b.Incarnation
+	}
+	return a.ServingSeq < b.ServingSeq
+}
+
+// mixedHistory is the brief's mixed-history statement: whether the
+// earlier file's publication keeps the dial, and the clause that says so.
+func mixedHistory(first, second publication) (bool, string) {
+	switch {
+	case first.stamp > 0 && second.stamp > 0:
+		return first.stamp >= second.stamp, "two stamped publications fold as today"
+	case first.stamp > 0 || second.stamp > 0:
+		return first.stamp > 0, "a stamped publication beats any unstamped entry whatever its pair"
+	case first.pair == second.pair:
+		return true, "equal pairs (two unstamped claims-on (0, 0) among them) fold as today"
+	case first.pair == (registry.Pair{}) || second.pair == (registry.Pair{}):
+		return second.pair == (registry.Pair{}), "an unstamped (0, 0) loses to a retained publication carrying a pair"
+	default:
+		return pairLess(second.pair, first.pair), "the higher pair wins (the design's moves)"
+	}
+}
+
+func TestPublicationUnderEveryClaimState(t *testing.T) {
+	const host = "shop.example.com"
+	reads := []claimRead{readHAOff, readPositive, readAbsent, readFailed, readUndecided}
+	regs := map[registry.Pair]*registry.Registry{}
+	regFor := func(p registry.Pair) *registry.Registry {
+		if regs[p] == nil {
+			regs[p] = edgesTestRegistry(t)
+			lifetimeRow(t, regs[p], host, p.Incarnation, p.ServingSeq)
+		}
+		return regs[p]
+	}
+	// publish runs the real writer as box under p and checks what it
+	// published against p's stamp and pair.
+	publish := func(p publication, box string) []byte {
+		t.Helper()
+		claims, book := claimsFor(p.read, box, host, p.claimStamp)
+		body, hosts := publishLifetimes(t, regFor(p.row), box, claims, p.lifetimes)
+		h, ok := hosts[host]
+		if !ok {
+			t.Fatalf("%s as %s: host not published", p, box)
+		}
+		if h.Stamp != p.stamp || h.Incarnation != p.pair.Incarnation || h.ServingSeq != p.pair.ServingSeq {
+			t.Errorf("%s as %s: published stamp %d pair (%d, %d), want stamp %d pair (%d, %d)",
+				p, box, h.Stamp, h.Incarnation, h.ServingSeq, p.stamp, p.pair.Incarnation, p.pair.ServingSeq)
+		}
+		if p.read == readUndecided && len(book.reads) != 0 {
+			t.Errorf("%s: an undecided pass read the claim", p)
+		}
+		return body
+	}
+	states := func(row registry.Pair, stamp int64) []publication {
+		var out []publication
+		for _, lifetimes := range []bool{false, true} {
+			for _, r := range reads {
+				p := publication{lifetimes: lifetimes, read: r, row: row, claimStamp: uint64(stamp)}
+				if r == readPositive {
+					p.stamp = stamp // the stamp only with a positive claim
+				}
+				if lifetimes {
+					p.pair = row // the pair only with lifetimes
+				}
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	retained := states(registry.Pair{Incarnation: 1, ServingSeq: 3}, 41)
+	var fresh []publication
+	for _, seq := range []uint64{2, 3, 4} {
+		fresh = append(fresh, states(registry.Pair{Incarnation: 1, ServingSeq: seq}, 57)...)
+	}
+	bodies := map[string][]byte{} // publication and box -> body
+	bodyOf := func(p publication, box string) []byte {
+		k := p.String() + " " + box
+		if bodies[k] == nil {
+			bodies[k] = publish(p, box)
+		}
+		return bodies[k]
+	}
+	clauses := map[string]int{}
+	for _, r := range retained {
+		for _, f := range fresh {
+			for _, order := range [][2]publication{{r, f}, {f, r}} {
+				files := map[string][]byte{
+					edgesFileKey("annie"): bodyOf(order[0], "annie"),
+					edgesFileKey("betty"): bodyOf(order[1], "betty"),
+				}
+				box, ok, err := edge.FoldedHome(files, "carol", host)
+				if err != nil || !ok {
+					t.Fatalf("fold %s | %s: %q %v %v", order[0], order[1], box, ok, err)
+				}
+				firstWins, clause := mixedHistory(order[0], order[1])
+				clauses[clause]++
+				want := "betty"
+				if firstWins {
+					want = "annie"
+				}
+				if box != want {
+					t.Errorf("annie %s | betty %s: fold chose %s, want %s (%s)", order[0], order[1], box, want, clause)
+				}
+			}
+		}
+	}
+	// Every clause of the statement was exercised, in both orders.
+	for _, clause := range []string{
+		"two stamped publications fold as today",
+		"a stamped publication beats any unstamped entry whatever its pair",
+		"equal pairs (two unstamped claims-on (0, 0) among them) fold as today",
+		"an unstamped (0, 0) loses to a retained publication carrying a pair",
+		"the higher pair wins (the design's moves)",
+	} {
+		if clauses[clause] == 0 {
+			t.Errorf("no fold exercised %q", clause)
+		}
+	}
+	// The statement's named case, spelled out: an unstamped claims-on
+	// publication against a retained claims-off one carrying (1, 3) loses
+	// to it in both orders, whatever its claim read was.
+	for _, rr := range []claimRead{readHAOff, readAbsent, readFailed, readUndecided} {
+		for _, fr := range []claimRead{readHAOff, readAbsent, readFailed, readUndecided} {
+			ret := publication{lifetimes: true, read: rr, row: registry.Pair{Incarnation: 1, ServingSeq: 3}, claimStamp: 41, pair: registry.Pair{Incarnation: 1, ServingSeq: 3}}
+			on := publication{lifetimes: false, read: fr, row: registry.Pair{Incarnation: 1, ServingSeq: 4}, claimStamp: 57}
+			for _, boxes := range [][2]string{{"annie", "betty"}, {"betty", "annie"}} {
+				files := map[string][]byte{edgesFileKey(boxes[0]): bodyOf(ret, boxes[0]), edgesFileKey(boxes[1]): bodyOf(on, boxes[1])}
+				if box, _, _ := edge.FoldedHome(files, "carol", host); box != boxes[0] {
+					t.Errorf("retained %s on %s against unstamped claims-on %s: fold chose %s", ret, boxes[0], on, box)
+				}
+			}
+		}
+	}
+}
+
+// The box-side lifetimes switch is the one the box judge is built from
+// (controller ruling 1): runAgent derives it from boxJudge, once, and hands
+// it to the edges file loop, which hands it to the writer.
+func TestEdgesFileLoopTakesTheJudgesLifetimesSwitch(t *testing.T) {
+	assigns, derived, handed := 0, false, false
+	inspectFunc(t, "agent.go", "runAgent", func(n ast.Node) {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for i, l := range n.Lhs {
+				if id, ok := l.(*ast.Ident); !ok || id.Name != "lifetimes" {
+					continue
+				}
+				assigns++
+				if len(n.Rhs) != len(n.Lhs) {
+					continue
+				}
+				be, ok := n.Rhs[i].(*ast.BinaryExpr)
+				if !ok || be.Op != token.NEQ {
+					continue
+				}
+				x, xok := be.X.(*ast.Ident)
+				y, yok := be.Y.(*ast.Ident)
+				derived = xok && yok && x.Name == "boxJudge" && y.Name == "nil"
+			}
+		case *ast.CallExpr:
+			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "edgesFileLoop" {
+				for _, a := range n.Args {
+					if ai, ok := a.(*ast.Ident); ok && ai.Name == "lifetimes" {
+						handed = true
+					}
+				}
+			}
+		}
+	})
+	if assigns != 1 || !derived {
+		t.Errorf("runAgent assigns lifetimes %d times (derived from boxJudge != nil: %v), want once, from it", assigns, derived)
+	}
+	if !handed {
+		t.Error("runAgent's edgesFileLoop call does not pass lifetimes")
+	}
+	passed := false
+	inspectFunc(t, "edgesfile.go", "edgesFileLoop", func(n ast.Node) {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return
+		}
+		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "edgesFileWriteClaims" || len(call.Args) < 2 {
+			return
+		}
+		// The lifetimes argument comes just before the asset policy.
+		if a, ok := call.Args[len(call.Args)-2].(*ast.Ident); ok && a.Name == "lifetimes" {
+			passed = true
+		}
+	})
+	if !passed {
+		t.Error("edgesFileLoop does not hand its lifetimes to edgesFileWriteClaims")
+	}
+}
+
+// inspectFunc walks the body of fn, declared in file of this package.
+func inspectFunc(t *testing.T, file, fn string, visit func(ast.Node)) {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == fn {
+			ast.Inspect(fd.Body, func(n ast.Node) bool { visit(n); return true })
+			return
+		}
+	}
+	t.Fatalf("%s: no func %s", file, fn)
 }

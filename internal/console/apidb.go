@@ -204,7 +204,7 @@ func (s *Server) resolveDBSource(ctx context.Context, acct *Account, actor, app,
 	if !provision.ValidHostShape(host) {
 		return dbSource{}, fmt.Errorf("%w: %q", ErrBadHost, host)
 	}
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if err != nil {
 		return dbSource{}, err // os.ErrNotExist passes through as itself
 	}

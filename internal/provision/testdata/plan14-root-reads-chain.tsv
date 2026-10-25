@@ -34,3 +34,5 @@ plan14-root-reads-plans-4c-units.tsv	f6c05461d95d00fb468c5f580487de16370049b9196
 plan14-root-reads-plans-4c-box-throttle.tsv	c71b2974cd929122afc730f22cb53c63f3fdefdb4b26f7ca60db76fface906de
 plan14-root-reads-gated-deploy-watch-164.tsv	c5d8767f883f4a8677330039f54aa556124f6dde888e0b4a36095a49b634e634
 plan14-root-reads-regional-box-names.tsv	7dfb5801f9809eb3d01254f918bb3cb785c9471501256f7060bc8eb30d3faa2f
+# self-serve-moves-1 (self-serve moves plan 1) was a chain block in rootReadChainBefore on its branch; the merge with main moved it here, last. See docs/superpowers/notes/census-proposal-self-serve-moves-1.md.
+plan14-root-reads-self-serve-moves-1.tsv	b865c26264fd56346211c65b65c64495b583fb518912c3340b015fb630c133f9

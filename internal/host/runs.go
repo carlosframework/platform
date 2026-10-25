@@ -59,6 +59,11 @@ type runsWorker struct {
 	// it launched would have its directory swept from under it.
 	booted atomic.Bool
 
+	// judge is the box's lifetime judge (newBoxJudge): every pass and every
+	// run's execution runs under provision.WithLifetimes of it, and every
+	// record read is judged. Nil on a claims-on box.
+	judge *provision.LifetimeJudge
+
 	mu     sync.Mutex
 	noted  map[string]provision.Record // host -> the record reconcile read
 	active map[string]*runHandle       // run id -> the run this agent is executing
@@ -99,6 +104,7 @@ func (w *runsWorker) pass(ctx context.Context) {
 	if !w.booted.Load() {
 		return
 	}
+	ctx = provision.WithLifetimes(ctx, w.judge)
 	w.mu.Lock()
 	noted := w.noted
 	w.noted = map[string]provision.Record{}
@@ -119,7 +125,8 @@ func (w *runsWorker) bootPass(ctx context.Context) {
 	if err := runs.SweepRunDirs(w.dataDir); err != nil {
 		log.Printf("agent: runs: boot sweep of .carlos-run: %v", err)
 	}
-	recs, err := provision.ListAllRecords(ctx, w.store)
+	ctx = provision.WithLifetimes(ctx, w.judge)
+	recs, _, err := provision.ListAllRecordsStrictJudged(ctx, w.store, w.judge)
 	if err != nil {
 		log.Printf("agent: runs: boot pass: %v", err)
 		return
@@ -236,7 +243,9 @@ func (w *runsWorker) pickup(ctx context.Context, rec provision.Record, rt regist
 		log.Printf("agent: runs: %s %s: pickup answered %v, but the record names the run as this box's", rec.Host, id, err)
 	}
 	log.Printf("agent: runs: %s: picked run %s", rec.Host, id)
-	w.start(func() { w.exec(context.Background(), *got, *req, rt, h) })
+	// Detached from the pass, and judged like it: execute's SetRecordRun
+	// calls refuse a record its slot no longer vouches for.
+	w.start(func() { w.exec(provision.WithLifetimes(context.Background(), w.judge), *got, *req, rt, h) })
 }
 
 // unfitLogMax caps the ids firstUnfit remembers; past it the set starts
@@ -275,7 +284,7 @@ func requestFits(rec provision.Record, id string, req runs.Request) error {
 func (w *runsWorker) pickedAnyway(ctx context.Context, rec provision.Record, id string) *provision.Record {
 	for range 3 {
 		rctx, cancel := context.WithTimeout(ctx, runReadBound)
-		cur, err := provision.GetRecord(rctx, w.store, rec.Account, rec.App, rec.Host)
+		cur, err := judgedRecord(rctx, w.store, w.judge, rec.Account, rec.App, rec.Host)
 		cancel()
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -356,7 +365,7 @@ func (w *runsWorker) closeInterrupted(ctx context.Context, rec provision.Record)
 // armMovesPass: the behaviour is the worker's, tested there. events must be
 // a genuinely nil interface when there is no log store, never a nil
 // *applog.Sink (the trap agent.go documents).
-func armRunsPass(svc *activator.Service, reg *registry.Registry, dataDir string, events activator.EventSink) {
+func armRunsPass(svc *activator.Service, reg *registry.Registry, dataDir string, events activator.EventSink, judge *provision.LifetimeJudge) {
 	if svc == nil || reg == nil {
 		return
 	}
@@ -367,6 +376,7 @@ func armRunsPass(svc *activator.Service, reg *registry.Registry, dataDir string,
 	}
 	w := newRunsWorker(store, reg.Get, svc, dataDir, BoxLabel(), newBootID())
 	w.events = events
+	w.judge = judge
 	armedRuns.Store(w)
 	log.Printf("agent: runs armed (box %s, boot %s)", w.box, w.boot)
 }

@@ -72,7 +72,7 @@ func (w *movesWorker) offlineStageStep(ctx context.Context, s release.Store, rec
 	// The record again, now, under this box's pass lock: the pass's listing
 	// may predate the start, and once the move has left staging no round
 	// ever starts (Astra round 2, finding 1).
-	cur, err := provision.GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+	cur, err := judgedRecord(ctx, s, w.cfg.Judge, rec.Account, rec.App, rec.Host)
 	if err != nil {
 		return fmt.Errorf("offline move %s: read the record before a stage round: %w", m.ID, err)
 	}
@@ -159,7 +159,7 @@ func (w *movesWorker) offlineStageRound(ctx context.Context, s release.Store, re
 		return stageProgress{}, err
 	}
 	gated := &stageDeleteGate{MirrorStore: mirror, check: func(ctx context.Context) error {
-		cur, err := provision.GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+		cur, err := judgedRecord(ctx, s, w.cfg.Judge, rec.Account, rec.App, rec.Host)
 		if err != nil {
 			return fmt.Errorf("read the record before the delete phase: %w", err)
 		}

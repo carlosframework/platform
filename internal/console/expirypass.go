@@ -28,16 +28,11 @@ func (s *Server) StartExpiryPass(ctx context.Context) {
 	if s.cfg.Releases == nil {
 		return
 	}
-	t := time.NewTicker(expiryPassInterval)
-	defer t.Stop()
-	for {
-		s.expiryPass(ctx, time.Now())
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
+	// Each pass is a unit of record work (lifetimes_cutover.go): its purges
+	// remove instance records, so it is admitted as a writer.
+	lifetimesWorker(ctx, expiryPassInterval, func(ctx context.Context) {
+		s.lifetimesIteration(ctx, "expiry pass", true, false, func(ctx context.Context) { s.expiryPass(ctx, time.Now()) })
+	})
 }
 
 // expiryPass is one pass at the given clock.
@@ -48,6 +43,11 @@ func (s *Server) StartExpiryPass(ctx context.Context) {
 // retries early purges: PurgeAppIfTrashedAt acts only on a marker whose clock
 // matches the row, and a wrong, empty bucket has no such marker.
 func (s *Server) expiryPass(ctx context.Context, now time.Time) {
+	// The hourly store sweep runs after the pass's own work, whether or not
+	// the pass has rows: on a claims-off deployment it is the only purge of
+	// an app past its trash cooloff, headless ones included, now that boxes
+	// purge nothing (lifetimes_purge.go).
+	defer s.trashSweep(ctx, now)
 	rows, err := s.store.TemporaryAppRows()
 	if err != nil {
 		log.Printf("console: expiry pass: list temporary apps: %v", err)
@@ -211,7 +211,13 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 		s.audit(acct, r.App, expiryActor, "purge-refused", "did not delete "+r.App+": it has email set up. Delete it from the Trash page")
 		return
 	}
-	err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
+	if lifetimesUnit(ctx) {
+		// Every lifetime of the app retired first, under the lock this
+		// pass holds (lifetimes_purge.go).
+		err = s.purgeAppWithLifetimes(ctx, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
+	} else {
+		err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
+	}
 	switch {
 	case err == nil:
 		if err := s.store.PurgeAppRow(r.AccountID, r.App); err != nil {

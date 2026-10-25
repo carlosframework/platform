@@ -56,4 +56,16 @@ func (s *Server) lockAccount(sqid string) func() { return s.acctLocks.lock(sqid)
 
 // lockApp is the per-app mutex every lifecycle transition takes: keep, ttl,
 // restore, trash, the purge door and each step of the expiry pass (spec §5).
-func (s *Server) lockApp(sqid, app string) func() { return s.appLocks.lock(sqid + "/" + app) }
+//
+// LOCK ORDER: the account lock, then this one, then withHostname
+// (lifetimes.go's lock table). Never the other way round.
+func (s *Server) lockApp(sqid, app string) func() {
+	key := sqid + "/" + app
+	lockEvent("app", key, lockWaiting)
+	unlock := s.appLocks.lock(key)
+	lockEvent("app", key, lockHeld)
+	return func() {
+		lockEvent("app", key, lockReleased)
+		unlock()
+	}
+}

@@ -251,29 +251,23 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- 1d. auto-purge ------------------------------------------------------
-	// Trashed longer than TrashCooloff → destroy. The marker's own deleted_at
-	// is the clock (bucket-side; restore deletes the marker, so there is
-	// nothing to replay). PurgeApp RE-READS the marker immediately before
-	// destroying — this listing is only a hint — and re-checks the production
-	// flag; both guards fail toward keeping data. Idempotent and race-proof:
-	// concurrent boxes converge because every step tolerates already-gone and
-	// the marker goes last.
-	for k, tomb := range trashed {
-		if cfg.Now().Sub(tomb.DeletedAt) < release.TrashCooloff {
-			continue
-		}
-		if cfg.HostClaim {
+	// A host-claim box asks for the purge of an app trashed longer than
+	// TrashCooloff (the marker's own deleted_at is the clock); the claim's
+	// purge operation does the destroying. A claims-off box purges nothing
+	// from this release on (self-serve moves plan 1, Task 4): a box's
+	// check-then-delete can always pause between the check and the delete,
+	// so nothing on a box can fence its sweep against a successor of the
+	// app's name, and the console's expiry pass owns the store-driven trash
+	// sweep instead (console/lifetimes_purge.go).
+	if cfg.HostClaim {
+		for k, tomb := range trashed {
+			if cfg.Now().Sub(tomb.DeletedAt) < release.TrashCooloff {
+				continue
+			}
 			if err := release.RequestClaimAutoPurge(ctx, s, k.acct, k.app, cfg.Now()); err != nil {
 				log.Printf("domains: request auto-purge %s/%s: %v", k.acct, k.app, err)
 			}
-			continue
 		}
-		if err := release.PurgeApp(ctx, s, cfg.ReleasePub, k.acct, k.app, cfg.Now()); err != nil {
-			log.Printf("domains: auto-purge %s/%s: %v", k.acct, k.app, err)
-			continue
-		}
-		log.Printf("domains: purged %s/%s — trashed %s, past the %s cooloff",
-			k.acct, k.app, tomb.DeletedAt.Format(time.RFC3339), release.TrashCooloff)
 	}
 
 	// --- 2. platform-domain minting ------------------------------------------

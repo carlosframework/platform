@@ -224,6 +224,9 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if s.cfg.HostClaim {
 		return s.attachClaimFirstRoute(ctx, acct, app, host, channel, principal)
 	}
+	if lifetimesUnit(ctx) {
+		return s.attachFirstRouteWithLifetime(ctx, acct, app, host, channel, principal, message, claim, prove, verify)
+	}
 	created, changed, pending, err := s.attachDomainClaim(ctx, acct, app, claim, time.Now(), prove)
 	if err != nil {
 		return attachResult{}, claimRefusal(host, err)
@@ -268,7 +271,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		// re-attach (claim untouched, record standing) stores nothing and
 		// announces nothing.
 		if errors.Is(err, release.ErrCASConflict) {
-			existing, gerr := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+			existing, _, gerr := s.readRecord(ctx, acct.Sqid, app, host)
 			if gerr == nil && attachWrote(*existing) {
 				if changed {
 					s.auditActivity(acct, app, principal, Activity{
@@ -349,6 +352,12 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	if s.domainHostPolicy(host, acct.Sqid) == hostPlatform && !s.platformOperator(principal) {
 		return &doorRefusal{http.StatusForbidden, platformOperatorMsg}
 	}
+	if lifetimesUnit(ctx) {
+		// Admitted on: the claim read, the record and the claim release
+		// run inside the app lock and the hostname exclusion, the same two
+		// every attach of the hostname holds from its claim to its record.
+		defer s.lockAppHost(acct.Sqid, app, host)()
+	}
 	claim, err := domains.GetClaim(ctx, s.cfg.Releases, host)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -361,11 +370,23 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	if claim.Account != acct.Sqid || claim.App != app {
 		return notAttached
 	}
-	if claim.Route == "" {
+	if claim.Route == "" && lifetimesUnit(ctx) {
+		// First-route, admitted on: the record retires through its
+		// tombstone inside the two locks held above, before the claim.
+		ref, err := s.detachRetireLocked(ctx, acct.Sqid, app, host)
+		if err != nil {
+			log.Printf("console: detach %s: record delete: %v", host, err)
+			return &doorRefusal{http.StatusInternalServerError,
+				"could not remove this domain's route — it is still attached, try again"}
+		}
+		if ref != nil {
+			return ref
+		}
+	} else if claim.Route == "" {
 		// First-route: the record goes before the claim, the mirror of
 		// attach. A record left behind by a released claim would keep a
 		// route alive for a host anyone may now claim.
-		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "domain-detach", claim.RecordIncarnation); err != nil {
+		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "domain-detach", claim.RecordIncarnation, retireAny); err != nil {
 			// The record's delete operation is durable and still running
 			// (or another operation holds the app): the hostname stays
 			// claimed until a later detach finds the record gone.
@@ -403,6 +424,27 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 		s.bumpSerial(ctx)
 	}
 	return nil
+}
+
+// detachRetireLocked is a claims-off detach's record removal admitted on:
+// retireRecordWithLifetimeLocked(..., retireAny) inside the app lock and the
+// hostname exclusion the caller holds. (nil, nil) means the record is gone
+// and the claim may be released. A refusal is the lifetime's answer (the
+// claim stays); an ordinary error each door answers with its own sentence.
+func (s *Server) detachRetireLocked(ctx context.Context, sqid, app, host string) (*doorRefusal, error) {
+	err := s.retireRecordWithLifetimeLocked(ctx, sqid, app, host, retireAny)
+	if err == nil {
+		return nil, nil
+	}
+	// Settling and pending both leave the route's removal to finish first:
+	// a later detach finds the record gone and releases the claim.
+	if ref, ok := lifetimeRetireRefusal(err, claimDetachInProgressMsg, claimDetachInProgressMsg, http.StatusConflict); ok {
+		if !errors.Is(err, errLifetimeSettling) {
+			log.Printf("console: detach %s: record retirement: %v", host, err)
+		}
+		return ref, nil
+	}
+	return nil, err
 }
 
 // readyRouteHost answers "does this app already have a route to alias?" with
@@ -573,11 +615,128 @@ func (s *Server) rollbackAttach(ctx context.Context, acct *Account, app, host st
 		return
 	}
 	if dropRecord {
-		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "attach-rollback", ""); err != nil {
+		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "attach-rollback", "", retireAny); err != nil {
 			log.Printf("console: attach %s: record rollback: %v", host, err)
 		}
 	}
 	if !dropClaim {
+		return
+	}
+	if _, err := s.detachDomainClaim(ctx, host, acct.Sqid, app); err != nil {
+		log.Printf("console: attach %s: claim rollback: %v (claim is stranded — detach clears it)", host, err)
+	}
+}
+
+// attachFirstRouteWithLifetime is the claims-off first-route attach admitted
+// with lifetimes on: from the claim to the record it runs inside
+// s.lockApp(acct, app) and then the hostname exclusion (the app lock taken
+// outside the exclusion, never inside it). Every competing attach's claim
+// write or reuse and lifetime create, every rollback and every detach of
+// the hostname run under the same exclusion, so no attach reuses a claim
+// another is about to release, and no release happens while another attach
+// is between its claim and its record. lifetime is the apps.lifetime read
+// here, before any lock.
+func (s *Server) attachFirstRouteWithLifetime(ctx context.Context, acct *Account, app, host, channel, principal, message string, claim domains.Claim, prove func() bool, verify dnsRecord) (attachResult, *doorRefusal) {
+	life, err := s.store.AppLife(acct.ID, app)
+	if err != nil {
+		log.Printf("console: attach %s: read the app: %v", host, err)
+		return attachResult{}, &doorRefusal{http.StatusBadGateway, msgLifetimeAppUnreadable}
+	}
+	lifetime := ""
+	if life != nil {
+		lifetime = life.Lifetime
+	}
+	defer s.lockAppHost(acct.Sqid, app, host)()
+	return s.attachFirstRouteLocked(ctx, acct, app, host, channel, principal, message, lifetime, claim, prove, verify)
+}
+
+// attachFirstRouteLocked is the first-route attach under both locks, which
+// the caller holds: the claim written or reused, then the record through
+// createRecordWithLifetimeLocked. It never retires a record: a failed
+// lifetime create is answered with its sentence and rollbackAttachLocked,
+// which can only release the claim.
+func (s *Server) attachFirstRouteLocked(ctx context.Context, acct *Account, app, host, channel, principal, message, lifetime string, claim domains.Claim, prove func() bool, verify dnsRecord) (attachResult, *doorRefusal) {
+	created, changed, pending, err := s.attachDomainClaim(ctx, acct, app, claim, time.Now(), prove)
+	if err != nil {
+		return attachResult{}, claimRefusal(host, err)
+	}
+	if pending {
+		// No record until the claim is proven, as on the legacy path.
+		if changed {
+			s.auditActivity(acct, app, principal, Activity{
+				Action: "domain-attach", TargetType: "instance", Target: host, Message: message,
+				Detail: host + " (first route, " + channel + ")" + pendingNote(true),
+			})
+		}
+		return attachResult{Claim: claim, Created: created, Channel: channel, Pending: true, Verify: verify}, nil
+	}
+	rec := provision.Record{
+		Schema: 1, Host: host, App: app, Account: acct.Sqid,
+		Channel: channel, Kind: "static",
+		CreatedAt: time.Now().UTC(), CreatedBy: principal,
+	}
+	ambiguous := &doorRefusal{http.StatusInternalServerError,
+		"could not declare the route for this domain — nothing was attached, try again"}
+	_, err = s.createRecordWithLifetimeLocked(ctx, rec, lifetime)
+	switch {
+	case err == nil:
+		s.auditActivity(acct, app, principal, Activity{
+			Action: "domain-attach", TargetType: "instance", Target: host, Message: message,
+			Detail: host + " (first route, " + channel + ")",
+		})
+		s.bumpSerial(ctx)
+		return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: channel, Verify: verify}, nil
+	case errors.Is(err, release.ErrCASConflict):
+		// A record of this lifetime is already at the key: adopt it as the
+		// legacy path does when this door could have written it.
+		existing, _, gerr := provision.ReadRecordJudged(ctx, s.cfg.Releases, s.judge, acct.Sqid, app, host)
+		if gerr == nil && attachWrote(*existing) {
+			if changed {
+				s.auditActivity(acct, app, principal, Activity{
+					Action: "domain-attach", TargetType: "instance", Target: host, Message: message,
+					Detail: host + " (first route, " + existing.Channel + ", record already present)",
+				})
+				s.bumpSerial(ctx)
+			}
+			return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: existing.Channel, Verify: verify}, nil
+		}
+		log.Printf("console: attach %s: existing record is not this door's to adopt (read: %v)", host, gerr)
+		s.rollbackAttachLocked(ctx, acct, app, host, created)
+		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
+			"a route record already exists for this host — detach it or pick another hostname"}
+	}
+	log.Printf("console: attach %s: record write: %v", host, err)
+	s.rollbackAttachLocked(ctx, acct, app, host, created)
+	if errors.As(err, new(*hostHeldError)) {
+		// Neutral, as claimRefusal is: never the holder's app or account.
+		return attachResult{}, claimRefusal(host, domains.ErrHostUnavailable)
+	}
+	if ref, ok := lifetimeCreateRefusal(host, err, msgLifetimeAttachPending); ok {
+		return attachResult{}, ref
+	}
+	return attachResult{}, ambiguous
+}
+
+// rollbackAttachLocked is a failed lifetime attach's unwind, under both
+// locks. It never retires a record, and it releases the claim only when
+// this call minted it, no operation of the hostname is pending, and no
+// valid record stands under this key: a pending allocation keeps its claim,
+// so the record recovery writes is never left without one.
+func (s *Server) rollbackAttachLocked(ctx context.Context, acct *Account, app, host string, minted bool) {
+	if !minted {
+		return
+	}
+	if err := s.admit(host, ""); err != nil {
+		log.Printf("console: attach %s: the claim stays: %v", host, err)
+		return
+	}
+	obs, err := s.classifyLocked(ctx, acct.Sqid, app, host)
+	if err != nil {
+		log.Printf("console: attach %s: the claim stays: %v", host, err)
+		return
+	}
+	if validRecord(obs) {
+		log.Printf("console: attach %s: the claim stays: a record of this lifetime stands", host)
 		return
 	}
 	if _, err := s.detachDomainClaim(ctx, host, acct.Sqid, app); err != nil {

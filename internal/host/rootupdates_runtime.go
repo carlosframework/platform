@@ -196,7 +196,7 @@ func beginRootGenerationUpdate(ctx context.Context, s *rootGenerationSource, b r
 	if err != nil {
 		return nil, nil, err
 	}
-	in, err := productionRootUpdatesHeld(dataDir(), &b)(ctx, s.store, pub)
+	in, err := productionRootUpdatesHeld(dataDir(), &b, newBoxJudge(os.Getenv))(ctx, s.store, pub)
 	if err != nil {
 		return nil, nil, err
 	}

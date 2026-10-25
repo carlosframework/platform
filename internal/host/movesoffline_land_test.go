@@ -83,6 +83,16 @@ type landOpts struct {
 	configKey string
 	noFiles   bool
 	nested    bool
+	// judged arms every box with a lifetime judge, as a claims-off agent
+	// arms newBoxJudge's (the end-to-end test's claims-off variant).
+	judged bool
+	// lifetime is judged with the record created through its lifetime: the
+	// host's incarnation slot at 1, live, then the record at incarnation 1
+	// (the create protocol's order, self-serve moves plan 1 Task 3).
+	lifetime bool
+	// incarnation creates the record at that incarnation with no slot, as
+	// a claims-on box (no judge) sees one; only without judged or lifetime.
+	incarnation uint64
 }
 
 // landWorld is offHost at home (ie-a, data-ie) moving to uk (uk-box,
@@ -196,7 +206,7 @@ func newLandWorldWith(t *testing.T, opts landOpts) *landWorld {
 func (lw *landWorld) arm(b *offBox) {
 	bucket, region := b.getenv("CARLOS_HIBERNATE_BUCKET"), b.getenv("CARLOS_HIBERNATE_REGION")
 	b.svc = activator.New(activator.Config{Bucket: bucket, Idle: time.Hour}, &fakeWakeBackend{}, b.reg)
-	cfg := moveCfg{Region: b.region, Box: b.name, DataDir: b.dd, OptDir: b.opt, Quiesced: b.svc.Quiesced, Route: b.reg.Get, Now: b.wd.clock,
+	cfg := moveCfg{Judge: b.wd.judge, Region: b.region, Box: b.name, DataDir: b.dd, OptDir: b.opt, Quiesced: b.svc.Quiesced, Route: b.reg.Get, Now: b.wd.clock,
 		OwnBucket: bucket, OwnBucketRegion: region, OwnPrefix: sealPrefix,
 		Mirror: func(ctx context.Context, dst string) (lease.MirrorStore, error) {
 			return lease.NewS3Mirror(ctx, region, dst)
@@ -204,6 +214,7 @@ func (lw *landWorld) arm(b *offBox) {
 	armOffline(&cfg, b.dd, b.reg, b.svc, nil, hostwrite.Config{}, b.getenv)
 	cfg.Offline = newOfflineView(cfg, nil)
 	cfg.ReleaseHold = releaseHeld(b.reg, nil)
+	cfg.ReleaseHoldSeq = releaseHeldSeq(b.reg, nil)
 	cfg.Procs = func(host string) (int, error) { return cgroup.HostProcs(b.cg, host, "") }
 	cfg.LaunchLayers = lw.ukEB.LaunchLayers
 	b.w = newMovesWorker(cfg)

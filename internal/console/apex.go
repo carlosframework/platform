@@ -20,7 +20,6 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/domains"
-	"github.com/carlosframework/platform/internal/provision"
 )
 
 // apexHost is the platform apex app would have in the account with this
@@ -147,7 +146,10 @@ func (s *Server) hostHolder(ctx context.Context, acct *Account, host, own string
 		if c.app == name {
 			continue
 		}
-		rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, c.app, host)
+		// Judged when the request was admitted with lifetimes on (a nil
+		// judge is GetRecord): a body its slot no longer vouches for holds
+		// nothing.
+		rec, _, err := s.readRecord(ctx, acct.Sqid, c.app, host)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

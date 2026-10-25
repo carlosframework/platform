@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -193,7 +194,7 @@ func cleanUpImport(ctx context.Context, s release.Store, reg *registry.Registry,
 
 	// The replica is keyed by host, not by seed, so the record is read
 	// again right before it: the pass's copy may be stale.
-	rec, err := journalRecordByKey(ctx, s, j)
+	rec, err := journalRecordByKey(ctx, s, j, cfg.Judge)
 	if err != nil {
 		log.Printf("provision: %s: import %s cleanup deferred: its record cannot be read: %v", j.Host, j.SeedID, err)
 		return
@@ -324,7 +325,16 @@ func replicaIsTheImports(ctx context.Context, s release.Store, j registry.Import
 // journalRecordByKey reads the record under the journal's own key: nil when
 // it is gone, an error when it cannot be read, does not decode, or is not
 // the journal's (another host or key in its body).
-func journalRecordByKey(ctx context.Context, s release.Store, j registry.ImportJournal) (*Record, error) {
+//
+// Under a judge (a claims-off box) the key is observed: a record its slot no
+// longer vouches for is gone, nil with no error, which the journal's own
+// rules already handle; a corrupt body is its decode error as today, and an
+// observation that cannot be judged is its error. A nil judge reads the key
+// exactly as before.
+func journalRecordByKey(ctx context.Context, s release.Store, j registry.ImportJournal, judge *LifetimeJudge) (*Record, error) {
+	if judge != nil {
+		return journalRecordJudged(ctx, s, j, judge)
+	}
 	raw, _, err := s.Get(ctx, j.RecordKey)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -340,4 +350,29 @@ func journalRecordByKey(ctx context.Context, s release.Store, j registry.ImportJ
 		return nil, fmt.Errorf("the record under %s is %s's", j.RecordKey, RecordKey(r.Account, r.App, r.Host))
 	}
 	return &r, nil
+}
+
+// journalRecordJudged is journalRecordByKey under a judge. The observation,
+// its retry rounds included, reads the bucket even when s is a record view
+// snapshot store (freshStore): a record migrated after the snapshot was
+// taken reads stale beside the bucket's newer slot, and the journal must not
+// roll back, or clean up after, an import whose record the bucket still
+// holds.
+func journalRecordJudged(ctx context.Context, s release.Store, j registry.ImportJournal, judge *LifetimeJudge) (*Record, error) {
+	acct, _, _ := strings.Cut(strings.TrimPrefix(j.RecordKey, "apps/"), "/")
+	acct, app, host, ok := ParseRecordKey(j.RecordKey, map[string]bool{acct: true})
+	if !ok {
+		return nil, fmt.Errorf("the journal's record key %q is not an instance record key", j.RecordKey)
+	}
+	if host != j.Host {
+		return nil, fmt.Errorf("the record under %s is not %s's", j.RecordKey, j.Host)
+	}
+	obs := judge.Observe(ctx, freshStore(s), acct, app, host)
+	switch {
+	case obs.Verdict == LifetimeUnreadable || obs.Verdict == LifetimeCorrupt:
+		return nil, obs.Err
+	case !obs.Present || obs.Verdict == LifetimeStale:
+		return nil, nil
+	}
+	return obs.Rec, nil
 }

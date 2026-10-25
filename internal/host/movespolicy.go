@@ -143,7 +143,7 @@ func MovesRecordsFrom(s release.Store) MovesRecordReader {
 		if s == nil {
 			return nil, hostwrite.ErrUnavailable
 		}
-		return provision.GetRecord(ctx, s, acct, app, host)
+		return judgedRecord(ctx, s, provision.JudgeFrom(ctx), acct, app, host)
 	}
 }
 

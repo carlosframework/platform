@@ -413,6 +413,48 @@ func (s *Store) migrate() error {
   updated_by         TEXT NOT NULL,
   updated_at         INTEGER NOT NULL
 );`,
+		// Pending lifetimes (lifetimes_store.go): the console's intents on a
+		// claims-off host's incarnation slot, written before the bucket step
+		// they describe so a restart can finish or cancel each one. account
+		// is the sqid. Incarnations are INTEGER (int64); the store refuses a
+		// larger value before writing.
+		`CREATE TABLE IF NOT EXISTS host_allocations (
+  op_id            TEXT PRIMARY KEY,
+  account          TEXT,
+  app              TEXT,
+  host             TEXT,
+  incarnation      INTEGER,
+  state            TEXT,
+  body             BLOB,
+  predecessor_etag TEXT,
+  stale_etag       TEXT,
+  app_lifetime     TEXT,
+  created_at       INTEGER
+);`,
+		`CREATE TABLE IF NOT EXISTS record_retirements (
+  op_id       TEXT PRIMARY KEY,
+  kind        TEXT,
+  account     TEXT,
+  app         TEXT,
+  host        TEXT,
+  incarnation INTEGER,
+  record_etag TEXT,
+  slot_etag   TEXT,
+  slot_intent TEXT,
+  cancels     TEXT,
+  state       TEXT,
+  created_at  INTEGER
+);`,
+		`CREATE TABLE IF NOT EXISTS record_migrations (
+  op_id       TEXT PRIMARY KEY,
+  account     TEXT,
+  app         TEXT,
+  host        TEXT,
+  expect_etag TEXT,
+  marked_etag TEXT,
+  state       TEXT,
+  created_at  INTEGER
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -422,6 +464,11 @@ func (s *Store) migrate() error {
 	// re-running is always safe.
 	for _, stmt := range []string{
 		`ALTER TABLE users ADD COLUMN operator INTEGER NOT NULL DEFAULT 0;`,
+		// Pending lifetimes (lifetimes_store.go, merge review 5): the record
+		// key of a stale body under the replaced slot's previous owner, which
+		// the create removes and recovery removes if the create could not.
+		// "" for none.
+		`ALTER TABLE host_allocations ADD COLUMN prev_owner_key TEXT NOT NULL DEFAULT '';`,
 		// Plans 4c: the account's throttle, JSON, "" for none.
 		`ALTER TABLE account_plans ADD COLUMN throttle TEXT NOT NULL DEFAULT '';`,
 		// deliveries (tenant-email, ruling 2a): SES already publishes
@@ -433,6 +480,9 @@ func (s *Store) migrate() error {
 		// else from what SES reviews on is a limiter that trips at the
 		// wrong time.
 		`ALTER TABLE mail_counts ADD COLUMN deliveries INTEGER NOT NULL DEFAULT 0;`,
+		// An app row's lifetime id (lifetimes_store.go insertAppRow): equal
+		// values mean the same app lifetime; a purge and recreate mints anew.
+		`ALTER TABLE apps ADD COLUMN lifetime TEXT NOT NULL DEFAULT '';`,
 		// Where a returning user lands: the account they were last in.
 		`ALTER TABLE users ADD COLUMN last_account INTEGER NOT NULL DEFAULT 0;`,
 		// Apps belong to an account. The column lands with default 1 (ops), so
@@ -527,6 +577,10 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.migrateAppsKey(); err != nil {
+		return err
+	}
+	// Rows from before the column, or from a raw fixture, still read ''.
+	if err := s.backfillAppLifetimes(); err != nil {
 		return err
 	}
 	// CLI identity's own tables (authstore.go), kept out of the list above so
@@ -634,6 +688,7 @@ func (s *Store) migrateAppsKey() error {
   restoring     INTEGER NOT NULL DEFAULT 0,
   purge_after   INTEGER NOT NULL DEFAULT 0,
   purge_for     INTEGER NOT NULL DEFAULT 0,
+  lifetime      TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account_id, app)
 );`,
 		// The ALTERs above run before migrateAppsKey in migrate(), so
@@ -644,8 +699,12 @@ func (s *Store) migrateAppsKey() error {
 		// carrying a build probe or an app region, or already temporary,
 		// when the rebuild runs must not have that state silently dropped
 		// (nearest-region spec §5.2, temporary static sites spec §2).
-		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, expires_at, restoring, purge_after, purge_for)
-   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, expires_at, restoring, purge_after, purge_for FROM apps;`,
+		// lifetime is carried across, and minted for a row that has none (the
+		// ALTER above adds it empty); randomblob(8) is 16 hex digits, the
+		// same form insertAppRow mints.
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, expires_at, restoring, purge_after, purge_for, lifetime)
+   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, expires_at, restoring, purge_after, purge_for,
+          CASE WHEN lifetime = '' THEN lower(hex(randomblob(8))) ELSE lifetime END FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,
 	} {
@@ -808,11 +867,33 @@ SELECT ?, address, ?, ? FROM users WHERE operator != 0`,
 	// which is what the backfill actually means: take the names nothing has
 	// placed yet. An app that already has a row somewhere has been placed, and
 	// the row that placed it is the authority — never this sweep.
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO apps (app, account_id, created_by, created_at)
-SELECT o.app, ?, MIN(o.address), ? FROM owners o
+	//
+	// The candidates are read first and each goes through insertAppRow, which
+	// repeats the unclaimed-everywhere guard in its own statement, so every
+	// row gets its own lifetime and the guard still decides atomically.
+	unclaimed, err := tx.Query(`SELECT o.app, MIN(o.address) FROM owners o
 WHERE o.app NOT IN (SELECT app FROM apps) AND o.app NOT LIKE 'tmp-%'
-GROUP BY o.app`, OpsAccountID, now.Unix()); err != nil {
+GROUP BY o.app ORDER BY o.app`)
+	if err != nil {
 		return nil, err
+	}
+	var claims []newAppRow
+	for unclaimed.Next() {
+		r := newAppRow{AccountID: OpsAccountID, CreatedAt: now.Unix(), UnclaimedEverywhere: true}
+		if err := unclaimed.Scan(&r.App, &r.CreatedBy); err != nil {
+			unclaimed.Close()
+			return nil, err
+		}
+		claims = append(claims, r)
+	}
+	unclaimed.Close()
+	if err := unclaimed.Err(); err != nil {
+		return nil, err
+	}
+	for _, r := range claims {
+		if _, err := insertAppRow(tx, r); err != nil {
+			return nil, err
+		}
 	}
 	// A tmp- grant never becomes a row: the namespace is reserved for
 	// temporary apps, and only /new-temporary may create one (spec §3,
@@ -1569,14 +1650,8 @@ func (s *Store) CreateAppIn(accountID int64, app, createdBy string, now time.Tim
 // an app region has no repair verb, so a separate best-effort write that
 // failed would leave the app at the home for good, silently (spec §5.3).
 func (s *Store) CreateAppInRegion(accountID int64, app, createdBy, region, source string, now time.Time) (created bool, err error) {
-	res, err := s.db.Exec(`INSERT INTO apps (app, account_id, created_by, created_at, region, region_source)
-VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account_id, app) DO NOTHING`,
-		app, accountID, createdBy, now.Unix(), region, source)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	return insertAppRow(s.db, newAppRow{AccountID: accountID, App: app, CreatedBy: createdBy, CreatedAt: now.Unix(),
+		Region: region, RegionSource: source})
 }
 
 // AppRegion reads an app's region and its source label. A missing row

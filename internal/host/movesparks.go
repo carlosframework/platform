@@ -59,7 +59,7 @@ import (
 // stamps and the claim owes nothing under the op.
 func (w *movesWorker) closeMove(ctx context.Context, s release.Store, rec provision.Record, fault func(string) error) error {
 	host, id, inc := rec.Host, rec.Move.ID, rec.Move.Incarnation
-	fresh, err := provision.GetRecord(ctx, s, rec.Account, rec.App, host)
+	fresh, err := judgedRecord(ctx, s, w.cfg.Judge, rec.Account, rec.App, host)
 	if err != nil {
 		return fmt.Errorf("re-read the record: %w", err)
 	}

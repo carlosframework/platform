@@ -791,7 +791,7 @@ func (s *Server) declareMoveLossLogged(ctx context.Context, account, app, host s
 		t      moves.Transition
 		logged bool
 	)
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, account, app, host)
+	rec, _, err := s.readRecord(ctx, account, app, host)
 	if err != nil {
 		// Fail closed (final re-review 1, I4): a declaration whose entry
 		// cannot be queued is not made.

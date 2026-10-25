@@ -87,6 +87,27 @@ func TestRecordWireShapeIsAdditive(t *testing.T) {
 	if !rec.HibernateOrDefault() {
 		t.Error("HibernateOrDefault() = false, want true — reconcile mints Hibernate:true for these today")
 	}
+	// The lifetime fields: a legacy record is fieldless, and a record that
+	// carries none of them marshals none of them.
+	if rec.Incarnation != 0 || rec.IncarnationMigrating != "" || rec.MoveSeq != 0 || rec.Retired {
+		t.Errorf("lifetime fields = %d %q %d %v, want all zero", rec.Incarnation, rec.IncarnationMigrating, rec.MoveSeq, rec.Retired)
+	}
+	body, err = json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"incarnation", "incarnation_migrating", "move_seq", "retired"} {
+		if strings.Contains(string(body), `"`+key+`"`) {
+			t.Errorf("marshalled legacy record carries %q: %s", key, body)
+		}
+	}
+	var with Record
+	if err := json.Unmarshal([]byte(`{"incarnation":18446744073709551615,"incarnation_migrating":"m1","move_seq":4,"retired":true}`), &with); err != nil {
+		t.Fatal(err)
+	}
+	if with.Incarnation != ^uint64(0) || with.IncarnationMigrating != "m1" || with.MoveSeq != 4 || !with.Retired {
+		t.Errorf("lifetime fields did not round trip: %+v", with)
+	}
 }
 
 // The console rewrites records (plan 2's PUT). A rewrite must not sprout

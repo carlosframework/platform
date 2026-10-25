@@ -97,7 +97,9 @@ func loadEdgesFileBodies(ctx context.Context, s release.Store) ([][]byte, error)
 // untouched so the fold's own loud, documented refusals still fire. This
 // loader must not become a second, quieter policy gate.
 func steeredRoutesFromRecords(ctx context.Context, s release.Store) ([]registry.Route, error) {
-	recs, err := provision.ListAllRecords(ctx, s)
+	// Judged by the pass context's judge (steeringLoop): a record its slot
+	// no longer vouches for steers nothing. Nil on a claims-on box.
+	recs, _, err := provision.ListAllRecordsStrictJudged(ctx, s, provision.JudgeFrom(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -204,8 +206,9 @@ func steeringDuty(zoneID string, pass func(context.Context) error) housekeeperDu
 // plus one Route53 health check per EIP, which is what adds rung-2
 // withdrawal for steered hosts even single-box. Nothing about it needs a
 // second region to be correct.
-func steeringLoop() {
-	ctx := context.Background()
+func steeringLoop(judge *provision.LifetimeJudge) {
+	// The box's judge rides every pass's context (steeredRoutesFromRecords).
+	ctx := provision.WithLifetimes(context.Background(), judge)
 	if shouldSkipPublisherElection(os.Getenv) {
 		log.Printf("agent: steering loop is a platform-box job — skipped on a fleet box")
 		return
@@ -232,7 +235,7 @@ func steeringLoop() {
 		}
 		appsDomain := strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN"))
 		pass = func(ctx context.Context) error {
-			return steeringPass(ctx, store, func(ctx context.Context, routes []registry.Route, edges [][]byte) error {
+			return steeringPass(provision.WithLifetimes(ctx, judge), store, func(ctx context.Context, routes []registry.Route, edges [][]byte) error {
 				return steering.ConvergeDeployment(ctx, client, zoneID, routes, edges, appsDomain)
 			})
 		}

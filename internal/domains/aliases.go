@@ -117,10 +117,16 @@ func sayInstanceCatchallOnce(host, reason string) {
 // kept as they are for this pass rather than dropped: a listing blip must
 // not take every team's name down.
 //
+// With lifetimes on (a judge in the pass's context), labelHosts counts only
+// the records their lifetimes vouch for, so a stale body left beside a
+// retired lifetime does not make a label shared. A label with a record that
+// could not be judged (unknown) keeps its existing row as it is and derives
+// no new one, unless the judged records alone already share it.
+//
 // The result is true when the pass was INCOMPLETE here: the label count
-// failed (the names were kept, not decided), or an alias write failed. The
-// caller folds it into the pass's report.
-func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, error), reg *registry.Registry, now func() time.Time) (incomplete bool) {
+// failed (the names were kept, not decided), a label's count was unknown,
+// or an alias write failed. The caller folds it into the pass's report.
+func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, map[string]bool, error), reg *registry.Registry, now func() time.Time) (incomplete bool) {
 	claimed := make(map[string]Claim, len(claims))
 	for _, c := range claims {
 		claimed[c.Host] = c
@@ -154,6 +160,7 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 			continue
 		}
 		var hostsOf map[string]int
+		var unknownOf map[string]bool
 		for _, rt := range routes {
 			if !rt.Provisioned || rt.IsSidecar() || rt.Replica || rt.App != c.App || release.RouteAccount(rt) != c.Account {
 				continue
@@ -163,7 +170,7 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 				continue
 			}
 			if hostsOf == nil {
-				counts, err := labelHosts(c.Account, c.App)
+				counts, unknown, err := labelHosts(c.Account, c.App)
 				if err != nil {
 					log.Printf("domains: instance catch-all %s: list the app's instances: %v — keeping its names as they are this pass", c.Host, err)
 					incomplete = true
@@ -175,7 +182,7 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 					}
 					break
 				}
-				hostsOf = counts
+				hostsOf, unknownOf = counts, unknown
 			}
 			if hostsOf[label] > 1 {
 				sayInstanceCatchallOnce(c.Host, "label "+label+" is shared by "+strconv.Itoa(hostsOf[label])+" instances of "+c.App+" (its instance domain was changed); "+label+"."+parent+" serves none of them until one is deleted")
@@ -191,6 +198,24 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 				continue
 			}
 			if _, taken := byHost[name]; taken || deploymentRoutes[name] || desired[name] {
+				continue
+			}
+			if unknownOf[label] {
+				// A record under this label could not be judged: whether
+				// the label is shared is unknown, so its existing row is
+				// kept as it is this pass and no new one is derived. Only
+				// the count is uncertain: the name, an exact claim and the
+				// routes above outrank it as they outrank any derived name.
+				if a, ok := have[name]; ok && a.Account == c.Account && a.App == c.App {
+					if derived >= maxInstanceAliases {
+						sayInstanceCatchallOnce(c.Host, "this box is at its cap of "+strconv.Itoa(maxInstanceAliases)+" derived names; the rest of the app's instances here serve on their own hosts only")
+						break
+					}
+					derived++
+					desired[name] = true
+				}
+				sayInstanceCatchallOnce(c.Host, "a record of label "+label+" could not be judged; its name is kept as it is until it can be")
+				incomplete = true
 				continue
 			}
 			if derived >= maxInstanceAliases {
@@ -651,7 +676,11 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 		}
 	}
 	if deriveInstanceAliases(claims, listed, routes, byHost, existing, deploymentRoutes, desired,
-		func(account, app string) (map[string]int, error) { return InstanceLabelCounts(ctx, s, account, app) }, reg, now) {
+		func(account, app string) (map[string]int, map[string]bool, error) {
+			// The judge rides in the pass's context (provision.WithLifetimes
+			// records it here too); none is today's key count.
+			return InstanceLabelCountsJudged(ctx, s, InstanceObserverFrom(ctx), account, app, 2)
+		}, reg, now) {
 		incomplete = true
 	}
 	for _, a := range existing {

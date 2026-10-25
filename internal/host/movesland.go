@@ -185,7 +185,7 @@ func (w *movesWorker) landingPass(ctx context.Context, s release.Store, rec prov
 		if err != nil || !advanced {
 			return err
 		}
-		fresh, err := provision.GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+		fresh, err := judgedRecord(ctx, s, w.cfg.Judge, rec.Account, rec.App, rec.Host)
 		if err != nil {
 			return fmt.Errorf("re-read the record: %w", err)
 		}

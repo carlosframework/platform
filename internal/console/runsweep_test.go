@@ -751,3 +751,65 @@ func TestOrphanHousekeepingFullSweepDaily(t *testing.T) {
 		t.Fatalf("lastOrphanFull = %s, want %s", fx.srv.lastOrphanFull, later)
 	}
 }
+
+// A record migrated after the record view's snapshot was taken, by a write
+// whose index bump never landed: the snapshot still holds the fieldless body
+// and the bucket's slot says incarnation 1, so the judged listing over the
+// snapshot omits it while the pass stays complete. Another instance keeps
+// the app in the orphan phase. The run the bucket's record names is not an
+// orphan: the phase confirms that against the bucket before it deletes, so
+// a run requested 25 hours ago and finished since keeps its objects.
+func TestRunSweepKeepsTheRunOfARecordMigratedAfterTheSnapshot(t *testing.T) {
+	t.Parallel()
+	fx := runFixture(t)
+	root := fx.rel.(*deletableStore).root
+	cs := indexedDeployment(t, fx.consoleFixture)
+	ctx := context.Background()
+	putAppRecord(t, cs, "shop", "other.example.com")
+	id := fx.finishedRun(t)
+	req, err := runs.ReadRequest(ctx, cs, release.OpsAccount, "shop", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.RequestedAt = time.Now().Add(-25 * time.Hour)
+	reqKey := runs.RequestKey(release.OpsAccount, "shop", id)
+	_, reqETag, err := cs.Get(ctx, reqKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqRaw, _ := json.Marshal(req)
+	if _, err := cs.Put(ctx, reqKey, reqRaw, reqETag); err != nil {
+		t.Fatal(err)
+	}
+	armRecordView(t, fx.srv, cs)
+
+	// The migration, written past the change index (a bump that failed).
+	plain := release.NewDirStore(root)
+	key := provision.RecordKey(release.OpsAccount, "shop", runTestHost)
+	raw, etag, err := plain.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	body["incarnation"] = 1
+	migrated, _ := json.Marshal(body)
+	if _, err := plain.Put(ctx, key, migrated, etag); err != nil {
+		t.Fatal(err)
+	}
+	slot, _ := json.Marshal(provision.HostIncarnation{Incarnation: 1, State: provision.SlotLive, Account: release.OpsAccount, App: "shop"})
+	if _, err := plain.Put(ctx, provision.HostIncarnationKey(runTestHost), slot, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	jctx := provision.WithJudge(ctx, provision.NewLifetimeJudge())
+	fx.srv.runSweepPass(jctx, time.Now(), true)
+	if left := fx.left(id); len(left) == 0 {
+		t.Fatal("the migrated record's run was deleted as an orphan")
+	}
+	if r := fx.record(t).ActiveRun; r == nil || r.ID != id {
+		t.Fatalf("record's run = %+v, want %s", r, id)
+	}
+}

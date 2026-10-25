@@ -77,10 +77,10 @@ func rootFailureLegacy(data string) ([]byte, error) {
 }
 
 func productionRootUpdates(dd string, probes ...func() (rootparticipation.Ledger, bool, error)) release.RootUpdateOpener {
-	return productionRootUpdatesHeld(dd, nil, probes...)
+	return productionRootUpdatesHeld(dd, nil, newBoxJudge(os.Getenv), probes...)
 }
 
-func productionRootUpdatesHeld(dd string, held *release.GenerationBinding, probes ...func() (rootparticipation.Ledger, bool, error)) release.RootUpdateOpener {
+func productionRootUpdatesHeld(dd string, held *release.GenerationBinding, judge *provision.LifetimeJudge, probes ...func() (rootparticipation.Ledger, bool, error)) release.RootUpdateOpener {
 	return func(ctx context.Context, store release.Store, pub ed25519.PublicKey) (*release.RootUpdateInputs, error) {
 		probe := rootparticipation.OpenForUpdate
 		if len(probes) > 1 || len(probes) == 1 && probes[0] == nil {
@@ -128,7 +128,7 @@ func productionRootUpdatesHeld(dd string, held *release.GenerationBinding, probe
 		binding.box = func(context.Context) (string, error) { return c.Box, nil }
 		observer := productionProofObserver(release.OptDir())
 		observer.resolve = binding.resolve
-		p := rootUpdateSource{legacy: legacy, ready: func(rt registry.Route) error { return rootUpdateReady(ctx, rt) }, publish: publishRootRetry, source: rootRestartRequestSource{state: fences, store: store, census: func() (rootparticipation.Census, error) { return c, nil }}, binding: binding, state: state, book: book, store: store, pub: pub, data: dd, observe: func(rt registry.Route) (liveBuild, error) { return observer.observe(rt, 0) }}
+		p := rootUpdateSource{legacy: legacy, ready: func(rt registry.Route) error { return rootUpdateReady(ctx, rt) }, publish: publishRootRetry, source: rootRestartRequestSource{state: fences, store: store, census: func() (rootparticipation.Census, error) { return c, nil }, judge: judge}, binding: binding, state: state, book: book, store: store, pub: pub, data: dd, observe: func(rt registry.Route) (liveBuild, error) { return observer.observe(rt, 0) }}
 		p.heldGeneration = held
 		return &release.RootUpdateInputs{Resolve: p.resolve, Close: func() error { return errors.Join(fences.Close(), state.Close()) }}, nil
 	}
@@ -149,7 +149,8 @@ func (p rootUpdateSource) resolve(ctx context.Context, host string) (release.Roo
 	if in.Empty || in.Record != provision.RecordKey(in.Account, in.App, host) {
 		return out, os.ErrPermission
 	}
-	rec, etag, err := provision.GetRecordETag(ctx, p.store, in.Account, in.App, host)
+	ctx = provision.WithLifetimes(ctx, p.source.judge)
+	rec, etag, err := provision.ReadRecordJudged(ctx, p.store, p.source.judge, in.Account, in.App, host)
 	if err != nil {
 		return out, err
 	}

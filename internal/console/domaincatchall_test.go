@@ -372,3 +372,71 @@ func TestInstanceCatchallGuardReservations(t *testing.T) {
 		t.Fatalf("proof naming another account = %d %s, want 200", code, out)
 	}
 }
+
+// An unproved catch-all reserves a label only for an instance its lifetime
+// vouches for (final review F3): a stale body beside a retired lifetime
+// reserves nothing once lifetimes are on, a body that cannot be judged keeps
+// the reservation, and with no judge (before the cutover) it is today's key
+// count.
+func TestInstanceCatchallReservationIsJudged(t *testing.T) {
+	ctx := context.Background()
+	put := func(t *testing.T, l ltOn, key string, v any) {
+		t.Helper()
+		body, ok := v.([]byte)
+		if !ok {
+			var err error
+			if body, err = json.Marshal(v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := l.fx.rel.Put(ctx, key, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	world := func(t *testing.T) ltOn {
+		t.Helper()
+		l := newLtOn(t)
+		noCatchallProof(l.fx)
+		put(t, l, domains.ClaimKey("shop.example.com"), domains.Claim{Schema: 1, Host: "shop.example.com", Account: "bab", App: "site"})
+		put(t, l, domains.ClaimKey("*.shop.example.com"), domains.Claim{Schema: 1, Host: "*.shop.example.com", Account: "bab", App: ltApp, Instances: true})
+		return l
+	}
+	record := func(host string, inc uint64) provision.Record {
+		return provision.Record{Schema: 1, Host: host, Slug: "team", App: ltApp, Account: "bab", Channel: "stable", Incarnation: inc, CreatedAt: time.Now().UTC()}
+	}
+	reserved := func(t *testing.T, l ltOn, c context.Context) bool {
+		t.Helper()
+		held, err := l.fx.srv.catchallInstanceName(c, "team.shop.example.com", "cdef", "widgets")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return held
+	}
+
+	t.Run("a stale body reserves nothing", func(t *testing.T) {
+		l := world(t)
+		writeSlot(t, l.fx.rel, "team.old.example.net", provision.HostIncarnation{Incarnation: 1, State: provision.SlotRetired, Account: "bab", App: ltApp})
+		put(t, l, recKey(ltApp, "team.old.example.net"), record("team.old.example.net", 1))
+		if reserved(t, l, onCtx(t, l.fx.srv)) {
+			t.Fatal("judged, a stale body reserved the label")
+		}
+		if !reserved(t, l, ctx) {
+			t.Fatal("with no judge the key reserves the label, as today")
+		}
+	})
+	t.Run("a live instance reserves its label", func(t *testing.T) {
+		l := world(t)
+		writeSlot(t, l.fx.rel, "team.new.example.net", provision.HostIncarnation{Incarnation: 1, State: provision.SlotLive, Account: "bab", App: ltApp})
+		put(t, l, recKey(ltApp, "team.new.example.net"), record("team.new.example.net", 1))
+		if !reserved(t, l, onCtx(t, l.fx.srv)) {
+			t.Fatal("judged, a live instance did not reserve its label")
+		}
+	})
+	t.Run("a body that cannot be judged keeps the reservation", func(t *testing.T) {
+		l := world(t)
+		put(t, l, recKey(ltApp, "team.bad.example.net"), []byte("{not a record"))
+		if !reserved(t, l, onCtx(t, l.fx.srv)) {
+			t.Fatal("judged, a corrupt body released the reservation")
+		}
+	})
+}

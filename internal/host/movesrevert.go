@@ -241,7 +241,7 @@ func (w *movesWorker) revertSource(ctx context.Context, s release.Store, rec pro
 		if err != nil || !advanced {
 			return err
 		}
-		fresh, err := provision.GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+		fresh, err := judgedRecord(ctx, s, w.cfg.Judge, rec.Account, rec.App, rec.Host)
 		if err != nil {
 			return fmt.Errorf("re-read the record: %w", err)
 		}
@@ -273,7 +273,7 @@ func (r *revertRun) fault(point string) error {
 // stillReverting is the record check run under the host's hold lock before
 // a row write: the record, read fresh, must still be this move reverting.
 func (r *revertRun) stillReverting(ctx context.Context) error {
-	fresh, err := provision.GetRecord(ctx, r.s, r.rec.Account, r.rec.App, r.rec.Host)
+	fresh, err := judgedRecord(ctx, r.s, r.cfg().Judge, r.rec.Account, r.rec.App, r.rec.Host)
 	if err != nil {
 		return fmt.Errorf("re-read the record: %w", err)
 	}
@@ -632,7 +632,7 @@ func (r *revertRun) probing(ctx context.Context, obs hostclaim.Observed) (bool, 
 	}
 	// The window's end first, against the record as it stands now (the
 	// probe may have recorded its inputs this pass), then the stuck mark.
-	fresh, err := provision.GetRecord(ctx, r.s, r.rec.Account, r.rec.App, host)
+	fresh, err := judgedRecord(ctx, r.s, r.cfg().Judge, r.rec.Account, r.rec.App, host)
 	if err != nil {
 		return false, fmt.Errorf("re-read the record: %w", err)
 	}

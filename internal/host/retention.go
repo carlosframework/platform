@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -305,11 +306,26 @@ func appRecords(ctx context.Context, store release.Store, acct, app string) ([]p
 		if !ok || host == "" {
 			continue
 		}
-		rec, err := provision.GetRecord(ctx, store, acct, app, host)
+		// Observed under the pass context's judge (retentionLoop): a record
+		// its slot no longer vouches for pins nothing and is omitted; one
+		// that cannot be judged is an error, as every read failure is. A
+		// nil judge reads as GetRecord did.
+		obs := provision.JudgeFrom(ctx).Observe(ctx, store, acct, app, host)
+		var err error
+		switch {
+		case obs.Present && obs.Verdict == provision.LifetimeStale:
+			continue
+		case obs.Verdict == provision.LifetimeUnreadable || obs.Verdict == provision.LifetimeCorrupt:
+			err = obs.Err
+		case !obs.Present:
+			err = os.ErrNotExist
+		case obs.Rec.Retired:
+			err = fmt.Errorf("retired: %w", os.ErrNotExist)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("reading the record of %s: %w", host, err)
 		}
-		recs = append(recs, *rec)
+		recs = append(recs, *obs.Rec)
 	}
 	return recs, nil
 }

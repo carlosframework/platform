@@ -1508,6 +1508,16 @@ var claimFixtures = map[string]claimFixture{
 	// app may import routes filed under the operator account. It waits for
 	// #250 with the import doors, and refuses before it reads anything; the
 	// app it names is the one whose imports it would widen.
+	// The lifetimes cutover (lifetimes_cutover.go) is for consoles without
+	// host claims: a claim console answers its 409 after the operator check
+	// and before it reads or writes anything. It names no app; the app here
+	// is the world's, whose foreign run proves nothing app-scoped moved.
+	"route POST /api/cli/system/lifetimes/cutover": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/system/lifetimes/cutover", ""),
+		status: http.StatusConflict,
+		msg:    msgLifetimesClaimsOn,
+	}},
 	"route POST /api/cli/system/legacy-routes": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/kass"),
 		do:     claimRefusedAPI(http.MethodPost, "/api/cli/system/legacy-routes", `{"name":"kass","to":"bab/kass"}`),
@@ -1984,19 +1994,22 @@ var claimFixtures = map[string]claimFixture{
 	}},
 
 	// ---- workers ----
-	"worker LogPlacementDiscrepancies": claimRead("logs region drift between the registry and instance records; writes nothing"),
-	"worker PublishMovesConsole":       claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off"),
-	"worker ReportApexSquats":          claimRead("logs apex squats found in the registry; writes nothing"),
-	"worker StartRunSweep":             claimRead("off on a host-claim console, where every run route refuses: it logs that and writes nothing"),
-	"worker StartSeedsPass":            claimRead("off on a host-claim console, where every seed door and finishSeed refuse: it logs that and writes nothing"),
-	"worker StartAlertWatcher":         claimNonApp("box alert state under alerts/boxes and operator mail"),
-	"worker StartEconomicsPass":        claimNonApp("daily usage census, statements and bills: deployment and account economics"),
-	"worker StartGeoipJobs":            claimNonApp("GeoIP orphan sweep, D1 expiry and feed status under control/geoip/: the platform database, no app"),
-	"worker StartHostReports":          claimNonApp("this console's census report (status/consoles) and roster activation release"),
-	"worker StartInfraPass":            claimNonApp("the deployment's infrastructure inventory snapshot"),
-	"worker StartPlanGracePass":        claimNonApp("an account's plan cap warnings and grace clocks in plan_cap_state, keyed by account; names no app"),
-	"worker StartPlanLimitsPass":       claimNonApp("account plan rows and their limits records under accounts/<sqid>/limits.json; names no app"),
-	"worker PublishPlansMarker":        claimNonApp("the plans deployment marker (control/plans.json): whether boxes read limits; names no app"),
+	"worker LogPlacementDiscrepancies":     claimRead("logs region drift between the registry and instance records; writes nothing"),
+	"worker PublishMovesConsole":           claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off"),
+	"worker ReportApexSquats":              claimRead("logs apex squats found in the registry; writes nothing"),
+	"worker StartRunSweep":                 claimRead("off on a host-claim console, where every run route refuses: it logs that and writes nothing"),
+	"worker StartSeedsPass":                claimRead("off on a host-claim console, where every seed door and finishSeed refuse: it logs that and writes nothing"),
+	"worker StartLifetimesCutoverWatch":    claimRead("off on a host-claim console, where lifetimes are not for it: it logs that and reads nothing"),
+	"worker StartLifetimeRecoveryPass":     claimRead("off on a host-claim console, where lifetimes are not for it: it logs that and reads nothing"),
+	"worker StartIncarnationMigrationPass": claimRead("off on a host-claim console, where lifetimes are not for it: it logs that and reads nothing"),
+	"worker StartAlertWatcher":             claimNonApp("box alert state under alerts/boxes and operator mail"),
+	"worker StartEconomicsPass":            claimNonApp("daily usage census, statements and bills: deployment and account economics"),
+	"worker StartGeoipJobs":                claimNonApp("GeoIP orphan sweep, D1 expiry and feed status under control/geoip/: the platform database, no app"),
+	"worker StartHostReports":              claimNonApp("this console's census report (status/consoles) and roster activation release"),
+	"worker StartInfraPass":                claimNonApp("the deployment's infrastructure inventory snapshot"),
+	"worker StartPlanGracePass":            claimNonApp("an account's plan cap warnings and grace clocks in plan_cap_state, keyed by account; names no app"),
+	"worker StartPlanLimitsPass":           claimNonApp("account plan rows and their limits records under accounts/<sqid>/limits.json; names no app"),
+	"worker PublishPlansMarker":            claimNonApp("the plans deployment marker (control/plans.json): whether boxes read limits; names no app"),
 	"worker StartClaimRecoveryPass": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.crashedRestore(t) },

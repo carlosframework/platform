@@ -737,6 +737,27 @@ func TestClaimSQLTableCensus(t *testing.T) {
 	}
 }
 
+// The pending-lifetime tables carry an app_lifetime column, which the census
+// reads as an app-referencing column: it must open, classified by the same
+// (account sqid, app) scope as the mail tables, with no unenforced app column.
+func TestClaimStoreOpensWithLifetimeTables(t *testing.T) {
+	s := openGatedStore(t)
+	present, err := claimSQLCensus(s.bootDB(), claimSQLTables)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"host_allocations", "record_retirements", "record_migrations"} {
+		sp, ok := present[name]
+		if !ok {
+			t.Errorf("%s is missing from the claim store", name)
+			continue
+		}
+		if sp.NonApp != "" || sp.Sqid != "account" || sp.App != "app" || sp.Account != "" || sp.AppID != "" {
+			t.Errorf("%s classified as %+v, want {Sqid: account, App: app}", name, sp)
+		}
+	}
+}
+
 func TestClaimSQLCensusRefusesNewAppTable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.db")
 	_, err := openGated(path, path, claimSQLTables, func(s *Store) error {
@@ -780,6 +801,15 @@ func TestClaimSQLCensusRefusals(t *testing.T) {
 		{"app column hidden in a NonApp table", ``, func(m map[string]claimSQLTable) { m["owners"] = claimSQLTable{NonApp: "claimed harmless"} }, "app column"},
 		{"app_id not enforced", ``, func(m map[string]claimSQLTable) { m["apps"] = claimSQLTable{Account: "account_id", App: "app"} }, "app_id"},
 		{"missing column", ``, func(m map[string]claimSQLTable) { m["audit"] = claimSQLTable{Account: "no_such", App: "app"} }, "no_such"},
+		{"app_lifetime in a NonApp table", `CREATE TABLE lifetime_label (x TEXT, app_lifetime TEXT)`, func(m map[string]claimSQLTable) {
+			m["lifetime_label"] = claimSQLTable{NonApp: "claimed harmless", Labels: []string{"app_lifetime"}}
+		}, "app column"},
+		{"app_lifetime in a gated table that does not list it", `CREATE TABLE lifetime_label (account TEXT, app TEXT, app_lifetime TEXT)`, func(m map[string]claimSQLTable) {
+			m["lifetime_label"] = claimSQLTable{Sqid: "account", App: "app"}
+		}, "app_lifetime"},
+		{"label column that does not exist", ``, func(m map[string]claimSQLTable) {
+			m["host_allocations"] = claimSQLTable{Sqid: "account", App: "app", Labels: []string{"app_lifetime", "no_such_label"}}
+		}, "no_such_label"},
 		{"empty spec", ``, func(m map[string]claimSQLTable) { m["users"] = claimSQLTable{} }, "no App column"},
 	}
 	for _, c := range cases {

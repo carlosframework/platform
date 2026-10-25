@@ -26,6 +26,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -196,6 +197,23 @@ type Record struct {
 	// host. Converged into routes.gate by Reconcile's owned-converge arm
 	// (reconcile.go) and read by the edge on every request. Spec docs/superpowers/specs/2026-09-07-password-gate-design.md.
 	Gate string `json:"gate,omitempty"`
+
+	// --- lifetime fields (self-serve moves, lifetime.go) ---
+
+	// Incarnation names which lifetime of this hostname the record belongs
+	// to; the owned slot control/host-incarnations/<host>.json carries the
+	// same number while the lifetime is live. Zero with no marker is a
+	// fieldless legacy record. A counter, never reused.
+	Incarnation uint64 `json:"incarnation,omitempty"`
+	// IncarnationMigrating is the marker a record carries while it is being
+	// moved into a slot-governed lifetime; LifetimeOf checks it against the
+	// migration slot's intent.
+	IncarnationMigrating string `json:"incarnation_migrating,omitempty"`
+	// MoveSeq counts completed moves of the hostname inside one lifetime.
+	MoveSeq uint64 `json:"move_seq,omitempty"`
+	// Retired marks a tombstone: the lifetime is over and the record keeps
+	// only its identity, incarnation and record_seq. GetRecord hides it; GetRecordRaw sees it.
+	Retired bool `json:"retired,omitempty"`
 
 	// RateLimit is the owner's rate-limit settings for the host (spec
 	// docs/superpowers/specs/2026-10-24-edge-rate-limit-design.md). Nil means
@@ -1000,21 +1018,62 @@ func updateRecord(ctx context.Context, s release.Store, acct, app, host string, 
 	return updateRecordSeeding(ctx, s, acct, app, host, mut, false)
 }
 
+type lifetimeJudgeKey struct{}
+
+// WithJudge returns a context whose record updates act on the judge's
+// observation instead of a bare read. A nil judge is recorded as none. The
+// same judge is recorded for domains.InstanceObserverFrom, so the catch-all
+// label counts (internal/domains, which cannot import this package) judge
+// exactly when this context's record reads do.
+func WithJudge(ctx context.Context, j *LifetimeJudge) context.Context {
+	ctx = domains.WithInstanceObserver(ctx, InstanceObserver(j))
+	return context.WithValue(ctx, lifetimeJudgeKey{}, j)
+}
+
+// JudgeFrom returns the judge WithJudge stored in ctx, or nil.
+func JudgeFrom(ctx context.Context) *LifetimeJudge {
+	j, _ := ctx.Value(lifetimeJudgeKey{}).(*LifetimeJudge)
+	return j
+}
+
+// WithLifetimes arms a claims-off context: the judge for record reads and
+// updates, and the record sequence for writes. A nil judge returns ctx
+// unchanged.
+func WithLifetimes(ctx context.Context, j *LifetimeJudge) context.Context {
+	if j == nil {
+		return ctx
+	}
+	return WithRecordSequence(WithJudge(ctx, j))
+}
+
 // updateRecordSeeding is updateRecord's scaffold. seedWrite is true only for
 // the seed transitions: every other caller is refused a change to Seed.
 func updateRecordSeeding(ctx context.Context, s release.Store, acct, app, host string, mut func(*Record) error, seedWrite bool) (*Record, error) {
 	key := RecordKey(acct, app, host)
 	update := func() (*Record, error) {
-		raw, etag, err := s.Get(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		rec, err := DecodeRecord(raw)
-		if err != nil {
-			return nil, fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
-		}
-		if rec.Account != acct || rec.App != app || rec.Host != host {
-			return nil, ErrMaintenanceProjection
+		var raw []byte
+		var etag string
+		var rec Record
+		if j := JudgeFrom(ctx); j != nil {
+			obs := j.Observe(ctx, s, acct, app, host)
+			current, _, err := observationRecord(obs)
+			if err != nil {
+				return nil, err
+			}
+			raw, etag, rec = obs.Raw, obs.ETag, *current
+		} else {
+			var err error
+			raw, etag, err = s.Get(ctx, key)
+			if err != nil {
+				return nil, err
+			}
+			rec, err = DecodeRecord(raw)
+			if err != nil {
+				return nil, fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
+			}
+			if rec.Account != acct || rec.App != app || rec.Host != host {
+				return nil, ErrMaintenanceProjection
+			}
 		}
 		before := rec
 		before.Maintenance = append(MaintenanceProjection(nil), rec.Maintenance...)
@@ -1042,11 +1101,33 @@ func updateRecordSeeding(ctx context.Context, s release.Store, acct, app, host s
 		rec.RecordSeq = seq
 		return &rec, nil
 	}
+	// One retry on a lost race; a second loss surfaces. A record a migration
+	// has marked refuses the write until the migration's final write: it is
+	// read again every poll, up to the wait, without spending that retry.
+	wait, poll := migrationWait()
+	deadline := time.Now().Add(wait)
+	retried := false
 	rec, err := update()
-	if errors.Is(err, release.ErrCASConflict) {
-		return update() // one retry on a lost race; a second loss surfaces
+	for {
+		switch {
+		case errors.Is(err, ErrRecordMigrating):
+			if !time.Now().Before(deadline) {
+				return rec, err
+			}
+			t := time.NewTimer(poll)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return nil, fmt.Errorf("provision: record %s: waiting for its migration: %w: %w", key, ctx.Err(), err)
+			case <-t.C:
+			}
+		case errors.Is(err, release.ErrCASConflict) && !retried:
+			retried = true
+		default:
+			return rec, err
+		}
+		rec, err = update()
 	}
-	return rec, err
 }
 
 // MoveState is the record's move journal (move-any-app design §7.2). The
@@ -1153,6 +1234,13 @@ type MoveState struct {
 	// Additive and omitempty.
 	StageBucket string `json:"stage_bucket,omitempty"`
 	StageRegion string `json:"stage_region,omitempty"`
+	// Seq is the record's move_seq as the transition that produced this
+	// state left it (self-serve moves plan 1 Task 7, offline_move.go): the
+	// hold's for a held row, open's for the target, the abort's for the
+	// reopened source. A box writes it on the row with the status, as the
+	// row's serving_seq. Additive and omitempty; 0 on a move whose
+	// transitions so far change nobody's serving (a staged move).
+	Seq uint64 `json:"seq,omitempty"`
 }
 
 // MoveInputs (what the target was checked against, §7.3 T3) is NOT
@@ -2803,16 +2891,32 @@ func claimRawUpdateRecord(ctx context.Context, s release.Store, rec Record, etag
 		return fmt.Errorf("provision: update %s/%s/%s: no etag — an update must be guarded by the read it was decided from",
 			rec.Account, rec.App, rec.Host)
 	}
-	prior, currentETag, err := s.Get(ctx, RecordKey(rec.Account, rec.App, rec.Host))
-	if err != nil {
-		return err
-	}
-	if currentETag != etag {
-		return release.ErrCASConflict
-	}
-	before, err := DecodeRecord(prior)
-	if err != nil {
-		return fmt.Errorf("provision: record %s/%s/%s: %w", rec.Account, rec.App, rec.Host, err)
+	var prior []byte
+	var currentETag string
+	var before Record
+	if j := JudgeFrom(ctx); j != nil {
+		obs := j.Observe(ctx, s, rec.Account, rec.App, rec.Host)
+		current, _, err := observationRecord(obs)
+		if err != nil {
+			return err
+		}
+		prior, currentETag, before = obs.Raw, obs.ETag, *current
+		if currentETag != etag {
+			return release.ErrCASConflict
+		}
+	} else {
+		var err error
+		prior, currentETag, err = s.Get(ctx, RecordKey(rec.Account, rec.App, rec.Host))
+		if err != nil {
+			return err
+		}
+		if currentETag != etag {
+			return release.ErrCASConflict
+		}
+		before, err = DecodeRecord(prior)
+		if err != nil {
+			return fmt.Errorf("provision: record %s/%s/%s: %w", rec.Account, rec.App, rec.Host, err)
+		}
 	}
 	if !protectedFieldsEqual(before, rec) {
 		return ErrMaintenanceProjection
@@ -2842,18 +2946,14 @@ func GetRecord(ctx context.Context, s release.Store, acct, app, host string) (*R
 // (UpdateRecord), not against whatever is there at write time. Same seam,
 // same reason, as GetManifestETag beside PutManifestIfMatch.
 func GetRecordETag(ctx context.Context, s release.Store, acct, app, host string) (*Record, string, error) {
-	raw, etag, err := s.Get(ctx, RecordKey(acct, app, host))
+	rec, _, etag, err := GetRecordRaw(ctx, s, acct, app, host)
 	if err != nil {
 		return nil, "", err
 	}
-	rec, err := DecodeRecord(raw)
-	if err != nil {
-		return nil, "", fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
+	if rec.Retired {
+		return nil, "", fmt.Errorf("provision: record %s/%s/%s: retired: %w", acct, app, host, os.ErrNotExist)
 	}
-	if rec.Account != acct || rec.App != app || rec.Host != host {
-		return nil, "", fmt.Errorf("provision: record %s/%s/%s: record disagrees with its own path", acct, app, host)
-	}
-	return &rec, etag, nil
+	return rec, etag, nil
 }
 
 // recordHosts picks the record hosts out of a listing of RecordsPrefix:

@@ -71,6 +71,20 @@ type seedCreate struct {
 	rec                     provision.Record
 	placed, regionFrom      string
 	siblingLabel            string
+	// lifetime is the apps.lifetime the create door read before any lock,
+	// for a create admitted with lifetimes on (doorLifetime).
+	lifetime string
+}
+
+// createSeedRecord writes a seed door's first record: the lifetime create
+// when the request was admitted with lifetimes on (dispatch by the unit),
+// today's create-only write otherwise.
+func (s *Server) createSeedRecord(ctx context.Context, c seedCreate, rec provision.Record) error {
+	if lifetimesUnit(ctx) {
+		_, err := s.createRecordWithLifetime(ctx, rec, c.lifetime)
+		return err
+	}
+	return provision.CreateRecord(ctx, s.cfg.Releases, rec)
 }
 
 // seedCommonRefusal is both seed doors' shape rule: an ordinary instance.
@@ -143,7 +157,7 @@ var errSeedEnvironmentUnread = errors.New("console: the instances naming the env
 // records, or a record that will not decode is an error, since any of them
 // may name env.
 func (s *Server) seedEnvironmentUser(ctx context.Context, sqid, app, env, seedID string) (string, error) {
-	recs, unreadable, err := provision.ListRecordsStrict(ctx, s.cfg.Releases, sqid, app, instanceListMax)
+	recs, unreadable, err := s.listRecordsStrict(ctx, sqid, app, instanceListMax)
 	if err != nil {
 		return "", err
 	}
@@ -204,6 +218,10 @@ type fromCopy struct {
 	plan    dbdoor.RestorePlan
 	client  *dbdoor.Client
 	release func()
+	// unit is the request's admitted unit, handed over before the
+	// goroutine starts: runFrom ends it after its last write
+	// (lifetimes_cutover.go).
+	unit *admittedUnit
 }
 
 // createFrom is --from (spec §4). Every refusal up to the record's
@@ -219,6 +237,7 @@ func (s *Server) createFrom(w http.ResponseWriter, r *http.Request, c seedCreate
 	held := &heldResponse{header: w.Header()}
 	job := s.beginFrom(held, r, c, from)
 	if job != nil {
+		job.unit = detachUnit(r.Context())
 		s.seedCopies.Add(1)
 		go s.runFrom(job)
 	}
@@ -345,7 +364,16 @@ func (s *Server) beginFrom(w http.ResponseWriter, r *http.Request, c seedCreate,
 	// copy while the reserving record held the host.
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)
 	defer writeCancel()
-	if err := provision.CreateRecord(writeCtx, s.cfg.Releases, rec); err != nil {
+	if err := s.createSeedRecord(writeCtx, c, rec); err != nil {
+		// A pending lifetime create writes nothing further and starts no
+		// copy: the record recovery completes carries this reserving seed,
+		// which holds the host until the seeds sweep abandons it (up to
+		// seedReserveTTL).
+		if ref, ok := lifetimeCreateRefusal(host, err, msgLifetimeCopyPending); ok {
+			log.Printf("console: from %s: reserve %s: %v", source, host, err)
+			writeDoorRefusalJSON(w, r, ref)
+			return nil
+		}
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict, "instance "+host+" already exists")
 			return nil
@@ -375,6 +403,9 @@ func (s *Server) beginFrom(w http.ResponseWriter, r *http.Request, c seedCreate,
 // sweep aborts it (Plan 8).
 func (s *Server) runFrom(j *fromCopy) {
 	defer s.seedCopies.Done()
+	// Registered second, so it runs after every other deferred step: the
+	// abort, the scratch's removal and the reservation's release.
+	defer j.unit.done()
 	defer j.release()
 	ctx := j.ctx
 	c := j.c

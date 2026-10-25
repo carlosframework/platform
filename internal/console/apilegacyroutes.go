@@ -156,7 +156,7 @@ func assignLegacyRoute(ctx context.Context, rs release.Store, name string, want 
 		if cur == want {
 			return false, seeds.LegacyOwner{}, nil
 		}
-		busy, err := importInFlight(ctx, rs, cur)
+		busy, err := importInFlight(ctx, rs, provision.JudgeFrom(ctx), cur)
 		if err != nil {
 			return false, seeds.LegacyOwner{}, fmt.Errorf("%w: in-flight check of %s/%s: %w", errLegacyRoutesUnread, cur.Account, cur.App, err)
 		}
@@ -178,16 +178,17 @@ func assignLegacyRoute(ctx context.Context, rs release.Store, name string, want 
 
 // importInFlight reports whether any record of o's account and app holds an
 // import between ready and committed (ready, swapped or placed; spec §6.4).
-// It reads strictly (provision.ListRecordsStrict, preflight M7): a listing
+// It reads strictly (provision.ListRecordsStrictJudged under judge, which
+// leaves out a record its slot no longer vouches for; preflight M7): a listing
 // it cannot complete, or one past instanceListMax, is an error, and a record
 // that reads but will not decode counts as busy, since it could be such an
 // import. An entry the strict reader let through with a name no record path
 // can hold is an error too: no listing of it means anything.
-func importInFlight(ctx context.Context, rs release.Store, o seeds.LegacyOwner) (bool, error) {
+func importInFlight(ctx context.Context, rs release.Store, judge *provision.LifetimeJudge, o seeds.LegacyOwner) (bool, error) {
 	if !controlname.ValidAccount(o.Account) || !release.ValidApp(o.App) {
 		return false, fmt.Errorf("the assignment names %q/%q, which is not an account and app", o.Account, o.App)
 	}
-	recs, unreadable, err := provision.ListRecordsStrict(ctx, rs, o.Account, o.App, instanceListMax)
+	recs, unreadable, err := provision.ListRecordsStrictJudged(ctx, rs, judge, o.Account, o.App, instanceListMax)
 	if err != nil {
 		return false, err
 	}

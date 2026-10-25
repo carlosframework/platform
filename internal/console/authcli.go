@@ -1048,6 +1048,10 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/system/seeds-floor", svcrole.Set{}, s.handleAPISystemSeedsFloor)
 	// Legacy route assignments (seeded-instances spec §6.4): apiSystemRoller.
 	s.cliRoute("POST /api/cli/system/legacy-routes", svcrole.Set{}, s.handleAPISystemLegacyRoutes)
+	// The lifetimes cutover (lifetimes_cutover.go): an operator's own CLI
+	// token, else the move family's 404; closed to every service
+	// credential. A host-claim console answers its 409.
+	s.cliRoute("POST /api/cli/system/lifetimes/cutover", svcrole.Set{}, s.handleAPILifetimesCutover)
 	// Pointer digests (#253, spec §4.6): each account's emission marker and
 	// the channels still without digests. apiSystemRoller, like the update
 	// doors.

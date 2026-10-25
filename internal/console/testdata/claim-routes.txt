@@ -261,6 +261,7 @@ route POST /api/cli/system/antivirus
 route POST /api/cli/system/antivirus/rotate-webhook-key
 route POST /api/cli/system/layout
 route POST /api/cli/system/legacy-routes
+route POST /api/cli/system/lifetimes/cutover
 route POST /api/cli/system/pointer-digests
 route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
@@ -304,7 +305,10 @@ worker StartEconomicsPass
 worker StartExpiryPass
 worker StartGeoipJobs
 worker StartHostReports
+worker StartIncarnationMigrationPass
 worker StartInfraPass
+worker StartLifetimeRecoveryPass
+worker StartLifetimesCutoverWatch
 worker StartMailEventPush
 worker StartPlanGracePass
 worker StartPlanLimitsPass

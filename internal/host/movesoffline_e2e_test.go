@@ -27,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
@@ -302,6 +303,9 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 	// The deployment: the ops account, app's manifest and the instance's
 	// record at home.
 	wd := &offWorld{t: t, s: rs, acct: release.OpsAccount, now: now}
+	if opts.judged || opts.lifetime {
+		wd.judge = provision.NewLifetimeJudge()
+	}
 	if _, _, err := rs.Get(ctx, domains.AccountManifestKey(wd.acct)); errors.Is(err, os.ErrNotExist) {
 		manifest, _ := json.Marshal(map[string]any{"id": console.OpsAccountID, "sqid": wd.acct, "name": "ops", "created_at": now})
 		if _, err := rs.Put(ctx, domains.AccountManifestKey(wd.acct), manifest, ""); err != nil {
@@ -311,7 +315,14 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 	if err := provision.PutManifest(ctx, rs, wd.acct, "app", provision.Manifest{Schema: 1, App: "app", Domain: "example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	wd.create(offHost)
+	switch {
+	case opts.lifetime:
+		wd.createLifetime(offHost, 1)
+	case opts.incarnation > 0:
+		wd.createAt(offHost, opts.incarnation)
+	default:
+		wd.create(offHost)
+	}
 
 	// The boxes. ie-box is the home's one box; uk-box is uk's.
 	sw := &sealWorld{offWorld: wd, fake: fake, keyB64: keyB64, priv: priv}
@@ -381,7 +392,9 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 
 // publish is one pass of edgesFileLoop on b: the identity it builds at arm
 // from the box's own environment, the capability from the box's armed
-// worker, through the production writer.
+// worker, through the production writer, with the box's lifetimes switch
+// read as runAgent reads it (lifetimes := boxJudge != nil): a box judging
+// lifetimes publishes each row's (incarnation, serving_seq).
 func (w *e2eWorld) publish(b *offBox) {
 	w.t.Helper()
 	sharedPool, inbound := edgesFileEligibility(b.getenv)
@@ -399,7 +412,7 @@ func (w *e2eWorld) publish(b *offBox) {
 		SecretsKeyFP:          edgesFileSecretsFP(b.getenv),
 		Capabilities:          withOfflineCapability(edgesFileCapabilities(b.getenv), b.w.cfg.OfflineCapable && b.w.cfg.Offline != nil),
 	}
-	if err := edgesFileWrite(context.Background(), w.wd.s, b.reg, ident, "192.0.2.1", &b.last, false); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), w.wd.s, b.reg, ident, "192.0.2.1", &b.last, false, nil, b.w.cfg.Judge != nil, nil); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -542,7 +555,7 @@ func asJSONMap(t *testing.T, raw []byte) map[string]any {
 func (w *e2eWorld) requireRecordDiff(when string) map[string]any {
 	w.t.Helper()
 	after := asJSONMap(w.t, w.recordRaw())
-	allowed := map[string]bool{"region": true, "move": true, "last_move": true, "record_seq": true}
+	allowed := map[string]bool{"region": true, "move": true, "last_move": true, "record_seq": true, "move_seq": true}
 	keys := map[string]bool{}
 	for k := range w.recBefore {
 		keys[k] = true
@@ -1064,9 +1077,25 @@ func (wd *offWorld) reportFor(op, role, box string) moves.OfflineReport {
 // the console's doors and both boxes' production passes.
 func TestOfflineMoveE2E(t *testing.T) {
 	t.Run("done", func(t *testing.T) { offlineMoveDone(t, landOpts{}) })
+	// The same move with every box judging lifetimes, as a claims-off agent
+	// does (newBoxJudge): a record with no slot is valid, so every step and
+	// every finishing assertion is the unjudged run's.
+	t.Run("done, judged", func(t *testing.T) { offlineMoveDone(t, landOpts{judged: true}) })
 	t.Run("nested source with launch files", func(t *testing.T) { offlineMoveDone(t, landOpts{nested: true}) })
 	t.Run("no files directory", func(t *testing.T) { offlineMoveDone(t, landOpts{noFiles: true}) })
 	t.Run("rollback after a tampered archive", offlineMoveRollback)
+	// Self-serve moves plan 1 Task 7: the records are created through
+	// their lifetime with the judge on, and every row the move holds or
+	// opens carries (incarnation, serving_seq) from the transition that
+	// produced it.
+	t.Run("done, through a lifetime", func(t *testing.T) { offlineMoveDone(t, landOpts{lifetime: true}) })
+	t.Run("aborted from landed, through a lifetime", offlineMoveAbortedFromLanded)
+	t.Run("a release skips a record that moved on", offlineReleaseSkipsAMovedRecord)
+	// Task 7 fix round 1: a claims-on box (no judge) releases through
+	// today's ReleaseHold, whatever incarnation its held rows carry.
+	t.Run("claims on, open over a row of an older incarnation", func(t *testing.T) { offlineClaimsOnOlderRow(t, false) })
+	t.Run("claims on, revert over a row of an older incarnation", func(t *testing.T) { offlineClaimsOnOlderRow(t, true) })
+	t.Run("armOffline's releaser", offlineArmedReleaser)
 	// Harness Run 9, finding 7: the doors driven with nothing between them
 	// but what production runs (each door's serial bump, the boxes' own
 	// nudges and the offline re-assert loop), first back to back, then with
@@ -1257,13 +1286,23 @@ func offlineMoveDone(t *testing.T, opts landOpts) {
 	}
 
 	w.begin()
+	if opts.lifetime {
+		w.requirePair(w.ie, registry.Pair{Incarnation: 1, ServingSeq: 1}, w.id, "after start")
+	}
 	w.seal()
 	w.flipAndLand()
+	if opts.lifetime {
+		w.requirePair(w.uk, registry.Pair{Incarnation: 1, ServingSeq: 1}, w.id, "after the landing")
+	}
 	if r := w.wd.reportFor(w.id, moves.OfflineRoleTarget, "uk-box"); !r.Items["env-pin"].OK {
 		t.Fatalf("env-pin across the two agent environments: %+v", r.Items["env-pin"])
 	}
 	w.requireStopped("after the landing")
 	w.open()
+	if opts.lifetime {
+		w.requirePair(w.uk, registry.Pair{Incarnation: 1, ServingSeq: 2}, "", "after open")
+		w.requirePair(w.ie, registry.Pair{Incarnation: 1, ServingSeq: 1}, w.id, "after open")
+	}
 
 	w.requireTarget()
 	retired := w.requireRetired()
@@ -1289,6 +1328,13 @@ func offlineMoveDone(t *testing.T, opts landOpts) {
 		t.Fatalf("after finish: ie lists %v, uk lists %v", w.ie.lists(offHost), w.uk.lists(offHost))
 	}
 	w.requireRetiredAfterFinish(retired)
+	if opts.lifetime {
+		// The target's row keeps open's sequence through finish.
+		w.requirePair(w.uk, registry.Pair{Incarnation: 1, ServingSeq: 2}, "", "after finish")
+		if rec := w.wd.record(); rec.Incarnation != 1 || rec.MoveSeq != 3 {
+			t.Fatalf("after finish the record is at (%d, %d), want (1, 3)", rec.Incarnation, rec.MoveSeq)
+		}
+	}
 
 	after := w.requireRecordDiff("after finish")
 	if after["region"] != "uk" {
@@ -1518,4 +1564,210 @@ func (w *e2eWorld) parkedTarget() map[string]bool {
 		}
 	}
 	return out
+}
+
+// createLifetime creates host's record through its lifetime, in the create
+// protocol's order: the host incarnation slot at inc, live, then the record
+// carrying incarnation inc.
+func (wd *offWorld) createLifetime(host string, inc uint64) {
+	wd.t.Helper()
+	ctx := context.Background()
+	if _, err := provision.WriteHostIncarnation(ctx, wd.s, host,
+		provision.HostIncarnation{Account: wd.acct, App: "app", Incarnation: inc, State: provision.SlotLive, Intent: "create-e2e"}, ""); err != nil {
+		wd.t.Fatal(err)
+	}
+	wd.createAt(host, inc)
+}
+
+// createAt creates host's record carrying incarnation inc, with no slot.
+func (wd *offWorld) createAt(host string, inc uint64) {
+	wd.t.Helper()
+	rec := provision.Record{Schema: 1, Host: host, Slug: strings.SplitN(host, ".", 2)[0], Account: wd.acct, App: "app", Region: "", Channel: "stable", CreatedAt: wd.now, Incarnation: inc}
+	if err := provision.CreateRecord(context.Background(), wd.s, rec); err != nil {
+		wd.t.Fatal(err)
+	}
+}
+
+// reincarnate rewrites the record at incarnation inc, the move and every
+// other field kept, through the record writer: the record a claims-on box
+// reads after its hostname was recreated under rows it already holds.
+func (wd *offWorld) reincarnate(inc uint64) {
+	wd.t.Helper()
+	ctx := context.Background()
+	rec, etag, err := provision.GetRecordETag(ctx, wd.s, wd.acct, "app", offHost)
+	if err != nil {
+		wd.t.Fatal(err)
+	}
+	rec.Incarnation = inc
+	if err := provision.UpdateRecord(ctx, wd.s, *rec, etag); err != nil {
+		wd.t.Fatal(err)
+	}
+}
+
+// requirePair: b's row for the host is at want, held by op ("" is ready).
+func (w *e2eWorld) requirePair(b *offBox, want registry.Pair, op, when string) {
+	w.t.Helper()
+	rt := b.row(offHost)
+	if rt == nil {
+		w.t.Fatalf("%s: %s has no row", when, b.name)
+	}
+	got := registry.Pair{Incarnation: rt.Incarnation, ServingSeq: rt.ServingSeq}
+	held := op != ""
+	if got != want || rt.HoldOp != op || registry.IsHold(rt.Status) != held || (!held && rt.Status != "ready") {
+		w.t.Fatalf("%s: %s's row is %s %q at %+v, want %q at %+v", when, b.name, rt.Status, rt.HoldOp, got, op, want)
+	}
+}
+
+// An abort from landed: the source reopens at the abort's sequence, the
+// target's row is gone, and finish leaves the source's row where the abort
+// put it.
+func offlineMoveAbortedFromLanded(t *testing.T) {
+	w := newE2EWorld(t, landOpts{lifetime: true})
+	w.begin()
+	w.requirePair(w.ie, registry.Pair{Incarnation: 1, ServingSeq: 1}, w.id, "after start")
+	w.seal()
+	w.flipAndLand()
+	if st := w.wd.record().Move.State; st != provision.OfflineLanded {
+		t.Fatalf("fixture: state %s, want landed", st)
+	}
+	w.requirePair(w.uk, registry.Pair{Incarnation: 1, ServingSeq: 1}, w.id, "after the landing")
+
+	w.accept("abort", "", provision.OfflineReverting)
+	w.until("the revert", nextIs("finish"))
+	w.requirePair(w.ie, registry.Pair{Incarnation: 1, ServingSeq: 2}, "", "after the revert")
+	w.finish("aborted")
+	w.requireRecordDiff("after the abort")
+	w.tickAll()
+	w.requirePair(w.ie, registry.Pair{Incarnation: 1, ServingSeq: 2}, "", "after finish")
+	if rt := w.uk.row(offHost); rt != nil {
+		t.Fatalf("uk-box has a row after the abort: %+v", rt)
+	}
+	if !w.ie.lists(offHost) || w.uk.lists(offHost) {
+		t.Fatalf("after the abort: ie lists %v, uk lists %v", w.ie.lists(offHost), w.uk.lists(offHost))
+	}
+	if rec := w.wd.record(); rec.MoveSeq != 3 || rec.Move != nil {
+		t.Fatalf("after finish the record is at move_seq %d, move %+v", rec.MoveSeq, rec.Move)
+	}
+}
+
+// The target's open releases from the record it observes under the locks,
+// through armOffline's releaser: a record that moved on between the pass's
+// listing and the release is not released for, and the row stays held.
+func offlineReleaseSkipsAMovedRecord(t *testing.T) {
+	w := newE2EWorld(t, landOpts{lifetime: true})
+	probe := moveCfg{}
+	armOffline(&probe, t.TempDir(), w.uk.reg, nil, nil, hostwrite.Config{}, w.uk.getenv)
+	if probe.ReleaseHoldSeq == nil {
+		t.Fatal("armOffline wires no ReleaseHoldSeq")
+	}
+	w.begin()
+	w.seal()
+	w.flipAndLand()
+	w.accept("open", "", provision.OfflineOpen)
+	moved := 0
+	w.uk.w.cfg.beforeOfflineRelease = func(host string) {
+		if moved > 0 {
+			return
+		}
+		moved++
+		w.wd.move(provision.OfflineFinishingTransition(w.id))
+	}
+	w.tick(w.uk)
+	if moved != 1 {
+		t.Fatal("fixture: the target's open never reached its release")
+	}
+	w.requirePair(w.uk, registry.Pair{Incarnation: 1, ServingSeq: 1}, w.id, "after a release over a moved record")
+	if st := w.wd.record().Move.State; st != provision.OfflineFinishing {
+		t.Fatalf("fixture: state %s", st)
+	}
+}
+
+// requireRowAt: b's row is held by op at incarnation inc ("" is ready).
+func (w *e2eWorld) requireRowAt(b *offBox, inc uint64, op, when string) registry.Route {
+	w.t.Helper()
+	rt := b.row(offHost)
+	if rt == nil || rt.Incarnation != inc || rt.HoldOp != op || (op != "" && !registry.IsHold(rt.Status)) || (op == "" && rt.Status != "ready") {
+		w.t.Fatalf("%s: %s's row %+v, want %q at incarnation %d", when, b.name, rt, op, inc)
+	}
+	return *rt
+}
+
+// A claims-on box reads no slot and holds through SetHoldIf, so its rows
+// can carry an incarnation the record has since left (a hostname recreated
+// under rows the box still holds). The open and the revert release through
+// today's ReleaseHold, so such a row is released, never wedged.
+func offlineClaimsOnOlderRow(t *testing.T, revert bool) {
+	w := newE2EWorld(t, landOpts{incarnation: 1})
+	if w.ie.w.cfg.Judge != nil || w.uk.w.cfg.Judge != nil {
+		t.Fatal("fixture: a box has a judge")
+	}
+	w.begin()
+	w.requireRowAt(w.ie, 1, w.id, "after start")
+	w.seal()
+	w.flipAndLand()
+	w.requireRowAt(w.uk, 1, w.id, "after the landing")
+	w.wd.reincarnate(2)
+	if !revert {
+		w.accept("open", "", provision.OfflineOpen)
+		w.until("the open", nextIs("finish"))
+		w.requireRowAt(w.uk, 1, "", "after open")
+		return
+	}
+	w.accept("abort", "", provision.OfflineReverting)
+	w.until("the revert", nextIs("finish"))
+	w.requireRowAt(w.ie, 1, "", "after the revert")
+	if rt := w.uk.row(offHost); rt != nil {
+		t.Fatalf("uk-box has a row after the revert: %+v", rt)
+	}
+}
+
+// The releaser armOffline installs, not a test override: it opens a held
+// row with the release's pair and touches the stage-requested marker.
+func offlineArmedReleaser(t *testing.T) {
+	dd := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dd, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	const op = "mv_abcdefghijklmnopqrstuvwxyz"
+	if err := reg.Upsert(registry.Route{Host: offHost, Kind: "instance", Socket: "/s", Status: "landing", HoldOp: op, Incarnation: 1, ServingSeq: 1}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := moveCfg{}
+	armOffline(&cfg, dd, reg, nil, nil, hostwrite.Config{}, func(string) string { return "" })
+	if cfg.ReleaseHoldSeq == nil || cfg.ReleaseHold == nil {
+		t.Fatal("armOffline wires no releaser")
+	}
+	marker := filepath.Join(dd, stageRequestMarker)
+	if lexists(marker) {
+		t.Fatal("fixture: the stage marker exists before the release")
+	}
+	ok, err := cfg.ReleaseHoldSeq(offHost, op, registry.Pair{Incarnation: 1, ServingSeq: 2})
+	if err != nil || !ok {
+		t.Fatalf("release: %v %v", ok, err)
+	}
+	rt, err := reg.Get(offHost)
+	if err != nil || rt == nil || rt.Status != "ready" || rt.HoldOp != "" || rt.Incarnation != 1 || rt.ServingSeq != 2 {
+		t.Fatalf("after the release: %+v %v", rt, err)
+	}
+	if !lexists(marker) { // the first request writes at once (stageThrottle)
+		t.Fatal("the release did not touch the stage-requested marker")
+	}
+	// A release that changes nothing touches nothing. The first release
+	// advanced cfg's stage throttle, so a request through it now would be
+	// deferred and the marker's absence would prove nothing: the second
+	// release goes through a freshly armed releaser, whose first request
+	// writes at once (final review F6).
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	fresh := moveCfg{}
+	armOffline(&fresh, dd, reg, nil, nil, hostwrite.Config{}, func(string) string { return "" })
+	if ok, err := fresh.ReleaseHoldSeq(offHost, op, registry.Pair{Incarnation: 1, ServingSeq: 2}); err != nil || ok {
+		t.Fatalf("a second release: %v %v", ok, err)
+	}
+	if lexists(marker) {
+		t.Fatal("a release that changed nothing touched the marker")
+	}
 }

@@ -84,3 +84,60 @@ func TestPurgeAppIfTrashedAtKeepsPurgeAppsGuards(t *testing.T) {
 		t.Fatal("a refused purge destroyed objects")
 	}
 }
+
+// The guards alone, and the sweep that keeps the keys a caller retired its
+// own way (self-serve moves plan 1, Task 4).
+func TestPurgeAppGuardsAndTheSweepThatKeepsKeys(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	_, pub := testKeys(t)
+	seedApp(t, s, "bab", "shop")
+	keep := "apps/bab/shop/instances/one.shop.example.com.json"
+	if _, err := s.Put(ctx, keep, []byte(`{}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeAppGuards(ctx, s, pub, "bab", "shop", time.Time{}, time.Now()); !errors.Is(err, ErrNotTrashed) {
+		t.Fatalf("guards on a live app = %v, want ErrNotTrashed", err)
+	}
+	trashedAt := time.Date(2026, 9, 26, 10, 0, 0, 0, time.UTC)
+	if err := TrashApp(ctx, s, "bab", "shop", "paul@keymail.dev", trashedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeAppGuards(ctx, s, pub, "bab", "shop", trashedAt.Add(time.Hour), time.Now()); !errors.Is(err, ErrTrashClockMismatch) {
+		t.Fatalf("guards on another trash = %v, want ErrTrashClockMismatch", err)
+	}
+	if err := PurgeAppGuards(ctx, s, nil, "bab", "shop", time.Time{}, time.Now()); err == nil {
+		t.Fatal("guards with no release key passed")
+	}
+	before := listUnder(t, s, "apps/bab/shop/")
+	if err := PurgeAppGuards(ctx, s, pub, "bab", "shop", trashedAt, time.Now()); err != nil {
+		t.Fatalf("guards = %v", err)
+	}
+	if got := listUnder(t, s, "apps/bab/shop/"); len(got) != len(before) {
+		t.Fatal("the guards destroyed something")
+	}
+	if err := PurgeAppExcept(ctx, s, pub, "bab", "shop", trashedAt, time.Now(), func(k string) bool { return k == keep }); err != nil {
+		t.Fatalf("purge = %v", err)
+	}
+	if got := listUnder(t, s, "apps/bab/shop/"); len(got) != 1 || got[0] != keep {
+		t.Fatalf("after the purge = %v, want only the kept key", got)
+	}
+}
+
+func TestExpiredTrashAppsListsMarkersPastTheCooloff(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	now := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	for app, at := range map[string]time.Time{"old": now.Add(-31 * 24 * time.Hour), "new": now.Add(-time.Hour)} {
+		seedApp(t, s, "bab", app)
+		if err := TrashApp(ctx, s, "bab", app, "paul@keymail.dev", at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedApp(t, s, "bab", "live")
+	if _, err := s.Put(ctx, AppTombstoneKey("bab", "broken"), []byte("{"), ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ExpiredTrashApps(ctx, s, now)
+	if err != nil || len(got) != 1 || got[0].Account != "bab" || got[0].App != "old" {
+		t.Fatalf("expired = %+v %v, want bab/old alone", got, err)
+	}
+}

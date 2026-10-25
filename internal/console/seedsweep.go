@@ -73,16 +73,14 @@ func (s *Server) StartSeedsPass(ctx context.Context) {
 	if _, ok := s.cfg.SeedData.(release.ModLister); !ok {
 		log.Printf("console: seeds pass: the data bucket cannot list last-modified times, so this sweep deletes no unreferenced snapshot")
 	}
-	t := time.NewTicker(seedsPassInterval)
-	defer t.Stop()
-	for {
-		s.seedsPass(ctx, time.Now())
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
+	lifetimesWorker(ctx, seedsPassInterval, s.seedsIteration)
+}
+
+// seedsIteration is one sweep as a unit of record work (lifetimes_cutover.go):
+// admitted as a writer, skipped while the gate refuses it, and run in the
+// mode it was admitted in.
+func (s *Server) seedsIteration(ctx context.Context) {
+	s.lifetimesIteration(ctx, "seeds pass", true, false, func(ctx context.Context) { s.seedsPass(ctx, time.Now()) })
 }
 
 // seedStale reports a seed stuck where no box moves it: a --from seed
@@ -168,7 +166,7 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 	if len(snaps) == 0 {
 		src, _ = s.recordWalkStore(ctx, s.cfg.Releases)
 	}
-	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, src)
+	recs, unreadable, err := provision.ListAllRecordsStrictJudged(ctx, src, provision.JudgeFrom(ctx))
 	if err != nil {
 		log.Printf("console: seeds pass: list records: %v (nothing swept this pass)", err)
 		return

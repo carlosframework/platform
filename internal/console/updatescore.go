@@ -39,7 +39,7 @@ func answerUpdates(w http.ResponseWriter, r *http.Request, status int, msg strin
 // readUpdatesTarget reads the record and the app policy for a settings door.
 // status is 0 on success; a host with no record is 404 with no message.
 func (s *Server) readUpdatesTarget(ctx context.Context, acct *Account, app, host string) (*provision.Record, string, *provision.UpdatePolicy, int, string) {
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, etag, err := s.readRecord(ctx, acct.Sqid, app, host)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil, "", nil, http.StatusNotFound, ""

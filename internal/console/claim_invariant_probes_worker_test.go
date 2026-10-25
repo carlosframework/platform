@@ -77,8 +77,11 @@ var claimWorkerProbes = map[string]claimProbe{
 		cx.addRoute(t, registry.Route{Host: "titogo.bab.oncarlos.com", Kind: "instance", Status: "ready",
 			App: "kass", Account: "bab", Addr: "127.0.0.1:9301"})
 	}, "apex squat", "titogo.bab.oncarlos.com"),
-	"worker StartRunSweep":  claimLogWorkerProbe("StartRunSweep", nil, "run sweep", "host-claim console"),
-	"worker StartSeedsPass": claimLogWorkerProbe("StartSeedsPass", nil, "seeds pass", "host-claim console"),
+	"worker StartRunSweep":                 claimLogWorkerProbe("StartRunSweep", nil, "run sweep", "host-claim console"),
+	"worker StartSeedsPass":                claimLogWorkerProbe("StartSeedsPass", nil, "seeds pass", "host-claim console"),
+	"worker StartLifetimesCutoverWatch":    claimLogWorkerProbe("StartLifetimesCutoverWatch", nil, "lifetimes cutover watch", "host-claim console"),
+	"worker StartLifetimeRecoveryPass":     claimLogWorkerProbe("StartLifetimeRecoveryPass", nil, "lifetime recovery pass", "host-claim console"),
+	"worker StartIncarnationMigrationPass": claimLogWorkerProbe("StartIncarnationMigrationPass", nil, "incarnation migration pass", "host-claim console"),
 	"worker LogPlacementDiscrepancies": claimLogWorkerProbe("LogPlacementDiscrepancies", claimRegionalApp,
 		msgPlacementDiscrepancy("drift.go.tito.io", "blog", "uk")),
 

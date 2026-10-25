@@ -9,7 +9,7 @@ import (
 )
 
 type RecordIndex struct {
-	keys map[string][2]string
+	keys map[string][][2]string
 }
 
 func IndexRecords(ctx context.Context, s release.Store) (*RecordIndex, error) {
@@ -27,17 +27,13 @@ func IndexRecords(ctx context.Context, s release.Store) (*RecordIndex, error) {
 	if partial {
 		return nil, ErrRecordIndexRetry
 	}
-	out := &RecordIndex{keys: make(map[string][2]string)}
+	out := &RecordIndex{keys: make(map[string][][2]string)}
 	for _, key := range keys {
 		a, p, h, ok := ParseRecordKey(key, known)
 		if !ok {
 			continue
 		}
-		if _, duplicate := out.keys[h]; duplicate {
-			out.keys[h] = [2]string{}
-		} else {
-			out.keys[h] = [2]string{a, p}
-		}
+		out.keys[h] = append(out.keys[h], [2]string{a, p})
 	}
 	return out, nil
 }
@@ -54,14 +50,31 @@ func (i *RecordIndex) Find(ctx context.Context, s release.Store, host string) (*
 	if !ok {
 		return nil, "", os.ErrNotExist
 	}
-	account, app := names[0], names[1]
-	if account == "" {
+	j := JudgeFrom(ctx)
+	if j == nil && len(names) > 1 {
 		return nil, "", os.ErrPermission
 	}
-	rec, etag, err := GetRecordETag(ctx, s, account, app, host)
-	if err != nil {
-		return nil, "", err
+	var rec *Record
+	var etag string
+	valid := 0
+	for _, candidate := range names {
+		obs := j.Observe(ctx, s, candidate[0], candidate[1], host)
+		if obs.Verdict == LifetimeCorrupt || obs.Verdict == LifetimeUnreadable {
+			return nil, "", obs.Err
+		}
+		if !obs.Present || obs.Verdict == LifetimeStale || obs.Rec.Retired {
+			continue
+		}
+		valid++
+		rec, etag = obs.Rec, obs.ETag
 	}
+	if valid == 0 {
+		return nil, "", os.ErrNotExist
+	}
+	if valid > 1 {
+		return nil, "", os.ErrPermission
+	}
+	account, app := rec.Account, rec.App
 	if etag == "" || rec.Schema != 1 || !release.ValidAccount(account) || !release.ValidApp(app) {
 		return nil, "", os.ErrPermission
 	}

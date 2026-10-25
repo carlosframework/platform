@@ -114,12 +114,18 @@ type preparedRecord struct {
 // If-Match read ({} for create). body preserves that read's counter. Never
 // call it with a synthesized before to reset a live record's sequence.
 // Legacy absent counters and no claim context retain the exact body bytes.
+// A before marked by a migration (incarnation_migrating) is refused with
+// ErrRecordMigrating unless ctx carries WithMigration of that marker; a
+// create-only write reads no before and is unaffected.
 func WriteRecord(ctx context.Context, s release.Store, key string, before, body []byte, etag string) (string, uint64, error) {
 	if !IsRecordKey(key) {
 		return "", 0, ErrRecordSequence
 	}
 	fields, base, err := RecordSequence(before)
 	if err != nil {
+		return "", 0, err
+	}
+	if err := checkRecordMarker(ctx, before); err != nil {
 		return "", 0, err
 	}
 	_, candidate, err := RecordSequence(body)

@@ -414,7 +414,7 @@ func (s *Server) handleAPIRunCreate(w http.ResponseWriter, r *http.Request) {
 		jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, notInstance)
 		return
 	}
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, notInstance)
 		return
@@ -576,7 +576,7 @@ func (s *Server) handleAPIRunCreate(w http.ResponseWriter, r *http.Request) {
 	if errors.As(err, &replay) {
 		// admitRun answered a replay of this request's own id as its
 		// admission, so this one names a twin.
-		cur, _ := provision.GetRecord(wctx, s.cfg.Releases, acct.Sqid, app, host)
+		cur, _, _ := s.readRecord(wctx, acct.Sqid, app, host)
 		twinWon(cur, replay.RunID)
 		return
 	}
@@ -584,7 +584,7 @@ func (s *Server) handleAPIRunCreate(w http.ResponseWriter, r *http.Request) {
 		// The outcome is unknown (a lost response, a cancelled request, a
 		// transport error after the write, or both CAS attempts lost): ask
 		// the record whose run it holds.
-		cur, rerr := provision.GetRecord(wctx, s.cfg.Releases, acct.Sqid, app, host)
+		cur, _, rerr := s.readRecord(wctx, acct.Sqid, app, host)
 		switch {
 		case rerr != nil:
 			// Still unknown. Keep the objects: if the run was admitted a box
@@ -669,7 +669,7 @@ func (s *Server) admitRun(ctx context.Context, sqid, app, host, id, by, key, dig
 		// This request's own admission committed; delete nothing. The state
 		// is the record's, "" if it cannot be read now.
 		state := ""
-		if cur, rerr := provision.GetRecord(ctx, s.cfg.Releases, sqid, app, host); rerr == nil && cur.ActiveRun != nil && cur.ActiveRun.ID == id {
+		if cur, _, rerr := s.readRecord(ctx, sqid, app, host); rerr == nil && cur.ActiveRun != nil && cur.ActiveRun.ID == id {
 			state = cur.ActiveRun.State
 		}
 		return state, nil
@@ -724,7 +724,7 @@ func (s *Server) handleAPIRunKeyLookup(w http.ResponseWriter, r *http.Request) {
 		jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, fmt.Sprintf("%s is not an instance of %s", host, app))
 		return
 	}
-	rec, err := provision.GetRecord(r.Context(), s.cfg.Releases, acct.Sqid, app, host)
+	rec, _, err := s.readRecord(r.Context(), acct.Sqid, app, host)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		jsonErrorCode(w, http.StatusNotFound, runCodeNotFound, fmt.Sprintf("%s is not an instance of %s", host, app))

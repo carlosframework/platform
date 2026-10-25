@@ -3,6 +3,7 @@ package registry
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,6 +90,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		ImportGate:     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		AssetsOff:      true,
 		AssetGen:       "0123456789abcdef",
+		Incarnation:    31, ServingSeq: 32,
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)
@@ -2949,6 +2951,327 @@ func TestGoodBuildMovesTheSnapshotFingerprint(t *testing.T) {
 	}
 	if before == after {
 		t.Fatal("a new good build did not move the snapshot fingerprint")
+	}
+}
+
+// The lifetime pair (self-serve moves plan 1 Task 7): every row carries
+// (incarnation, serving_seq), written by a fresh insert and by the pair
+// setters, never by an Upsert over an existing row.
+
+const pairOp, pairOther = "mv_abcdefghijklmnopqrstuvwxyz", "mv_other0000000000000000000000"
+
+// pairRow inserts host at the pair, held by op when op is set.
+func pairRow(t *testing.T, r *Registry, host string, p Pair, op string) {
+	t.Helper()
+	rt := Route{Host: host, Kind: "instance", Socket: "/s", App: "shop", Account: "bab", Incarnation: p.Incarnation, ServingSeq: p.ServingSeq}
+	if op != "" {
+		rt.Status, rt.HoldOp = "moving", op
+	}
+	if err := r.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pairOf(t *testing.T, r *Registry, host string) (Pair, Route) {
+	t.Helper()
+	rt, err := r.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("Get(%s) = %+v, %v", host, rt, err)
+	}
+	return Pair{Incarnation: rt.Incarnation, ServingSeq: rt.ServingSeq}, *rt
+}
+
+// writeLog arms a trigger that logs every insert and update of a routes row,
+// so a test can count the writes a setter made and see each row state.
+func writeLog(t *testing.T, r *Registry) func() []string {
+	t.Helper()
+	for _, stmt := range []string{
+		`CREATE TABLE route_writes (n INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, status TEXT, hold_op TEXT, incarnation INTEGER, serving_seq INTEGER)`,
+		`CREATE TRIGGER route_writes_u AFTER UPDATE ON routes BEGIN INSERT INTO route_writes (host, status, hold_op, incarnation, serving_seq) VALUES (new.host, new.status, new.hold_op, new.incarnation, new.serving_seq); END`,
+		`CREATE TRIGGER route_writes_i AFTER INSERT ON routes BEGIN INSERT INTO route_writes (host, status, hold_op, incarnation, serving_seq) VALUES (new.host, new.status, new.hold_op, new.incarnation, new.serving_seq); END`,
+	} {
+		if _, err := r.sql.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return func() []string {
+		rows, err := r.sql.Query(`SELECT host, status, hold_op, incarnation, serving_seq FROM route_writes ORDER BY n`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var host, status, op string
+			var inc, seq int64
+			if err := rows.Scan(&host, &status, &op, &inc, &seq); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, fmt.Sprintf("%s %s %q (%d, %d)", host, status, op, inc, seq))
+		}
+		if _, err := r.sql.Exec(`DELETE FROM route_writes`); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+}
+
+func TestRegistryPairColumns(t *testing.T) {
+	r := openTestRegistry(t)
+	pairRow(t, r, "h", Pair{2, 3}, "")
+	if p, _ := pairOf(t, r, "h"); p != (Pair{2, 3}) {
+		t.Fatalf("a fresh insert wrote %+v, want (2, 3)", p)
+	}
+	// An Upsert over the row keeps the stored pair, whatever it carries.
+	if err := r.Upsert(Route{Host: "h", Kind: "instance", Socket: "/s2", App: "shop", Incarnation: 9, ServingSeq: 9}); err != nil {
+		t.Fatal(err)
+	}
+	if p, rt := pairOf(t, r, "h"); p != (Pair{2, 3}) || rt.Socket != "/s2" {
+		t.Fatalf("an Upsert over the row: pair %+v socket %q, want (2, 3) and the new socket", p, rt.Socket)
+	}
+
+	// Both fingerprints see every pair change, and a row at (0, 0) digests
+	// exactly as it did before the columns existed: the default is left
+	// out (TestFingerprintsUnchangedForUnheldRows holds the goldens).
+	fp := func() (string, string) {
+		f, err := r.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := r.SnapshotFingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, s
+	}
+	if ok, err := r.InstallLifetimeIf("h", Pair{2, 3}, Pair{}); err != nil || !ok {
+		t.Fatalf("install (0, 0): %v %v", ok, err)
+	}
+	f0, s0 := fp()
+	f1, s1 := f0, s0
+	for _, next := range []Pair{{0, 4}, {3, 4}, {3, 0}} {
+		if ok, err := r.InstallLifetimeIf("h", mustPair(t, r, "h"), next); err != nil || !ok {
+			t.Fatalf("install %+v: %v %v", next, ok, err)
+		}
+		f2, s2 := fp()
+		if f2 == f1 || s2 == s1 {
+			t.Fatalf("the pair moved to %+v and a fingerprint did not (%v %v)", next, f2 == f1, s2 == s1)
+		}
+		f1, s1 = f2, s2
+	}
+	if ok, err := r.InstallLifetimeIf("h", Pair{3, 0}, Pair{}); err != nil || !ok {
+		t.Fatalf("install back to (0, 0): %v %v", ok, err)
+	}
+	if f, s := fp(); f != f0 || s != s0 {
+		t.Fatal("a row back at (0, 0) digests differently")
+	}
+}
+
+func mustPair(t *testing.T, r *Registry, host string) Pair {
+	t.Helper()
+	p, _ := pairOf(t, r, host)
+	return p
+}
+
+// A registry written by today's schema (no pair columns) opens with every
+// row at (0, 0), and opening it again changes nothing.
+func TestPairMigrationIdempotentOnLegacyDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Upsert(Route{Host: "h", Kind: "instance", Socket: "/s", Status: "moving", HoldOp: pairOp}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"incarnation", "serving_seq"} {
+		if _, err := r.sql.Exec(`ALTER TABLE routes DROP COLUMN ` + c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.Close()
+	// The first open adds the columns at (0, 0) and the setters work on
+	// the migrated row; the second open finds them and keeps what the
+	// first left.
+	for i, want := range []Pair{{0, 0}, {1, 3}} {
+		r, err = Open(path)
+		if err != nil {
+			t.Fatalf("open %d: %v", i, err)
+		}
+		rt, err := r.Get("h")
+		if err != nil || rt == nil || rt.Incarnation != want.Incarnation || rt.ServingSeq != want.ServingSeq || rt.HoldOp != pairOp || rt.Status != "moving" {
+			t.Fatalf("open %d: %+v %v, want held at %+v", i, rt, err, want)
+		}
+		if ok, err := r.ReleaseHoldSeq("h", pairOp, Pair{1, 2}); err != nil || !ok {
+			t.Fatalf("open %d: release: %v %v", i, ok, err)
+		}
+		if ok, err := r.SetHoldIfSeq("h", "moving", pairOp, "", Pair{1, 3}); err != nil || !ok {
+			t.Fatalf("open %d: hold again: %v %v", i, ok, err)
+		}
+		r.Close()
+	}
+}
+
+// A hold of a lifetime takes an unheld row of the same or an older lifetime
+// with the status, the op and the pair in one write, and leaves a newer
+// lifetime's row and a row held by another op alone.
+func TestSetHoldIfSeqInstallsOnOlderUnheldRows(t *testing.T) {
+	r := openTestRegistry(t)
+	pairRow(t, r, "h0", Pair{0, 7}, "")
+	pairRow(t, r, "h1", Pair{1, 9}, "")
+	pairRow(t, r, "h2", Pair{2, 0}, "")
+	pairRow(t, r, "h3", Pair{3, 0}, "")
+	pairRow(t, r, "held", Pair{1, 1}, pairOther)
+	log := writeLog(t, r)
+	hold := Pair{2, 1}
+	for _, host := range []string{"h0", "h1", "h2"} {
+		ok, err := r.SetHoldIfSeq(host, "moving", pairOp, "", hold)
+		if err != nil || !ok {
+			t.Fatalf("%s: %v %v", host, ok, err)
+		}
+		p, rt := pairOf(t, r, host)
+		if p != hold || rt.Status != "moving" || rt.HoldOp != pairOp {
+			t.Fatalf("%s: %+v at %+v", host, rt, p)
+		}
+		if w := log(); len(w) != 1 || w[0] != fmt.Sprintf("%s moving %q (2, 1)", host, pairOp) {
+			t.Fatalf("%s: writes %v, want one held write at (2, 1)", host, w)
+		}
+	}
+	for _, c := range []struct {
+		host string
+		want Pair
+		op   string
+	}{{"h3", Pair{3, 0}, ""}, {"held", Pair{1, 1}, pairOther}} {
+		ok, err := r.SetHoldIfSeq(c.host, "moving", pairOp, "", hold)
+		if err != nil || ok {
+			t.Fatalf("%s: %v %v, want no match", c.host, ok, err)
+		}
+		if p, rt := pairOf(t, r, c.host); p != c.want || rt.HoldOp != c.op {
+			t.Fatalf("%s changed: %+v at %+v", c.host, rt, p)
+		}
+	}
+	if w := log(); len(w) != 0 {
+		t.Fatalf("refused holds wrote %v", w)
+	}
+	// An op changes the status of its own hold, with its pair.
+	if ok, err := r.SetHoldIfSeq("h2", "landing", pairOp, pairOp, Pair{2, 2}); err != nil || !ok {
+		t.Fatalf("own hold: %v %v", ok, err)
+	}
+	if p, rt := pairOf(t, r, "h2"); p != (Pair{2, 2}) || rt.Status != "landing" {
+		t.Fatalf("own hold: %+v at %+v", rt, p)
+	}
+	// SetHoldIf's validation, verbatim.
+	for _, c := range []struct{ status, op, expect string }{
+		{"ready", pairOp, ""}, {"moving", "", ""}, {"moving", pairOp, pairOther},
+	} {
+		if ok, err := r.SetHoldIfSeq("h0", c.status, c.op, c.expect, hold); err == nil || ok {
+			t.Fatalf("SetHoldIfSeq(%q, %q, %q) = %v %v, want SetHoldIf's refusal", c.status, c.op, c.expect, ok, err)
+		}
+		_, want := r.SetHoldIf("h0", c.status, c.op, c.expect)
+		_, got := r.SetHoldIfSeq("h0", c.status, c.op, c.expect, hold)
+		if want == nil || got == nil || want.Error() != got.Error() {
+			t.Fatalf("refusal %v, want SetHoldIf's %v", got, want)
+		}
+	}
+	if ok, err := r.SetHoldIfSeq("absent", "moving", pairOp, "", hold); err != nil || ok {
+		t.Fatalf("no row: %v %v", ok, err)
+	}
+}
+
+// A release names its lifetime: it opens a row of that lifetime or a legacy
+// row at 0, and never a successor's.
+func TestReleaseHoldSeqNamesItsLifetime(t *testing.T) {
+	r := openTestRegistry(t)
+	pairRow(t, r, "same", Pair{1, 1}, pairOp)
+	pairRow(t, r, "legacy", Pair{0, 1}, pairOp)
+	pairRow(t, r, "successor", Pair{2, 1}, pairOp)
+	pairRow(t, r, "other", Pair{1, 1}, pairOther)
+	log := writeLog(t, r)
+	rel := Pair{1, 2}
+	for _, host := range []string{"same", "legacy"} {
+		ok, err := r.ReleaseHoldSeq(host, pairOp, rel)
+		if err != nil || !ok {
+			t.Fatalf("%s: %v %v", host, ok, err)
+		}
+		if p, rt := pairOf(t, r, host); p != rel || rt.Status != "ready" || rt.HoldOp != "" {
+			t.Fatalf("%s: %+v at %+v", host, rt, p)
+		}
+		if w := log(); len(w) != 1 || w[0] != host+` ready "" (1, 2)` {
+			t.Fatalf("%s: writes %v, want one ready write at (1, 2)", host, w)
+		}
+	}
+	for _, c := range []struct {
+		host, op string
+		want     Pair
+	}{{"successor", pairOp, Pair{2, 1}}, {"other", pairOther, Pair{1, 1}}} {
+		ok, err := r.ReleaseHoldSeq(c.host, pairOp, rel)
+		if err != nil || ok {
+			t.Fatalf("%s: %v %v, want no match", c.host, ok, err)
+		}
+		if p, rt := pairOf(t, r, c.host); p != c.want || rt.HoldOp != c.op || rt.Status != "moving" {
+			t.Fatalf("%s changed: %+v at %+v", c.host, rt, p)
+		}
+	}
+	if ok, err := r.ReleaseHoldSeq("successor", "", rel); err != nil || ok {
+		t.Fatalf("empty op: %v %v", ok, err)
+	}
+	if w := log(); len(w) != 0 {
+		t.Fatalf("refused releases wrote %v", w)
+	}
+}
+
+// InstallLifetimeIf moves an unheld row from one pair to the next only while
+// the row is still at the expected pair.
+func TestInstallLifetimeIfIsGuarded(t *testing.T) {
+	r := openTestRegistry(t)
+	pairRow(t, r, "h", Pair{0, 5}, "")
+	pairRow(t, r, "held", Pair{0, 5}, pairOp)
+	if ok, err := r.InstallLifetimeIf("h", Pair{0, 5}, Pair{1, 5}); err != nil || !ok {
+		t.Fatalf("install: %v %v", ok, err)
+	}
+	if p, rt := pairOf(t, r, "h"); p != (Pair{1, 5}) || rt.Status != "ready" || rt.HoldOp != "" {
+		t.Fatalf("install: %+v at %+v", rt, p)
+	}
+	for _, c := range []struct {
+		host         string
+		expect, next Pair
+	}{
+		{"h", Pair{0, 5}, Pair{1, 5}},    // the row moved on: the old expectation misses
+		{"h", Pair{1, 4}, Pair{2, 0}},    // the sequence is part of the expectation
+		{"held", Pair{0, 5}, Pair{1, 5}}, // a held row is the hold's
+		{"absent", Pair{}, Pair{1, 0}},
+	} {
+		if ok, err := r.InstallLifetimeIf(c.host, c.expect, c.next); err != nil || ok {
+			t.Fatalf("%s %+v -> %+v: %v %v, want no match", c.host, c.expect, c.next, ok, err)
+		}
+	}
+	if p, _ := pairOf(t, r, "h"); p != (Pair{1, 5}) {
+		t.Fatalf("h at %+v after refused installs", p)
+	}
+	if p, rt := pairOf(t, r, "held"); p != (Pair{0, 5}) || rt.HoldOp != pairOp {
+		t.Fatalf("held row changed: %+v at %+v", rt, p)
+	}
+}
+
+// The three pair setters go through the service-user child like every other
+// registry write.
+func TestRemotePairSetters(t *testing.T) {
+	r, _ := remoteTestRegistry(t)
+	pairRow(t, r, "h", Pair{0, 0}, "")
+	if ok, err := r.SetHoldIfSeq("h", "moving", pairOp, "", Pair{1, 1}); err != nil || !ok {
+		t.Fatalf("hold: %v %v", ok, err)
+	}
+	if ok, err := r.ReleaseHoldSeq("h", pairOp, Pair{1, 2}); err != nil || !ok {
+		t.Fatalf("release: %v %v", ok, err)
+	}
+	if ok, err := r.InstallLifetimeIf("h", Pair{1, 2}, Pair{2, 0}); err != nil || !ok {
+		t.Fatalf("install: %v %v", ok, err)
+	}
+	if _, err := r.SetHoldIfSeq("h", "ready", pairOp, "", Pair{}); err == nil {
+		t.Fatal("a refusal did not cross the transport")
+	}
+	if p, rt := pairOf(t, r, "h"); p != (Pair{2, 0}) || rt.Status != "ready" {
+		t.Fatalf("after the remote setters: %+v at %+v", rt, p)
 	}
 }
 

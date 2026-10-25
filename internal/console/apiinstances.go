@@ -752,7 +752,9 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	recs, truncated, skipped, err := provision.ListRecordsComplete(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
+	// Judged when the request was admitted with lifetimes on: a record its
+	// slot no longer vouches for is not listed. Unjudged (nil) as main.
+	recs, truncated, skipped, err := s.listRecordsComplete(ctx, acct.Sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: api instances list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not list instances")
@@ -874,7 +876,9 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	// Judged when the request was admitted with lifetimes on: a stale body
+	// reads as absent. Unjudged (nil) as main.
+	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
 		return
@@ -1005,6 +1009,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// started, so it is already present.
 	p, _ := principalFrom(r.Context())
 	if s.refuseServiceControlPlane(w, p, acct.ID, app, "create its instance records") {
+		return
+	}
+	// A create admitted with lifetimes on is bound to the app lifetime it
+	// was admitted for: the protocol compares it under the app lock, so a
+	// purge and a recreate under the same name meanwhile is refused.
+	lifetime, ok := s.doorLifetime(w, r, acct, app)
+	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
@@ -1570,7 +1581,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		logTag: "api instances create " + acct.Sqid + "/" + app,
 		host:   host, region: region, pool: rec.Pool,
 		exists: func(ctx context.Context) (bool, error) {
-			_, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+			// Judged when admitted on (a nil judge is GetRecord): a stale
+			// body is no record, and the create replaces it.
+			_, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 			if errors.Is(err, os.ErrNotExist) {
 				return false, nil
 			}
@@ -1601,12 +1614,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// writes its own record (apiinstanceseed.go).
 	if req.From != nil {
 		s.createFrom(w, r, seedCreate{acct: acct, app: app, principal: principal, message: message, m: m,
-			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel}, *req.From)
+			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel, lifetime: lifetime}, *req.From)
 		return
 	}
 	if req.Import != nil {
 		s.createImport(w, r, seedCreate{acct: acct, app: app, principal: principal, message: message, m: m,
-			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel}, *req.Import)
+			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel, lifetime: lifetime}, *req.Import)
 		return
 	}
 	// A fresh budget for the write and its rollback: validation and the
@@ -1677,14 +1690,29 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		defer recancel()
 	}
 	var recordWriteErr error
-	if claimRequest != nil {
+	switch {
+	case claimRequest != nil:
 		if !s.finishClaimCreate(w, claimRequest) {
 			return
 		}
-	} else {
+	case lifetimesUnit(ctx):
+		// Dispatch by the admitted unit (lifetimes.go): the lifetime
+		// create, which answers the record as written.
+		var created *provision.Record
+		if created, recordWriteErr = s.createRecordWithLifetime(ctx, rec, lifetime); recordWriteErr == nil {
+			rec = *created
+		}
+	default:
 		recordWriteErr = provision.CreateRecord(ctx, s.cfg.Releases, rec)
 	}
 	if err := recordWriteErr; err != nil {
+		if ref, ok := lifetimeCreateRefusal(host, err, msgLifetimeCreatePending); ok {
+			if !errors.Is(err, errLifetimeSettling) && !errors.As(err, new(*hostHeldError)) {
+				log.Printf("console: api instances create %s/%s/%s: %v", acct.Sqid, app, host, err)
+			}
+			writeDoorRefusalJSON(w, r, ref)
+			return
+		}
 		if errors.Is(err, release.ErrCASConflict) {
 			// A lost race against a second signup for the same host, or a
 			// plain duplicate. Either way the winner's record stands.
@@ -1702,7 +1730,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// re-check a rename makes (appsettings.go).
 	if siblingLabel != "" {
 		if live, trashed, err := s.store.AppNameState(acct.ID, siblingLabel); err == nil && (live || trashed) {
-			if derr := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, mustCreateIncarnation(acct.Sqid, app, host, rec.CreatedAt)); derr != nil {
+			// Admitted on, the undo retires only the lifetime this create
+			// made: a successor of the hostname since is left untouched.
+			undo := retireAny
+			if lifetimesUnit(ctx) {
+				undo = retireExpectIncarnation(rec.Incarnation)
+			}
+			if derr := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, mustCreateIncarnation(acct.Sqid, app, host, rec.CreatedAt), undo); derr != nil {
 				log.Printf("console: api instances create %s/%s/%s: %s was claimed mid-create and UNDO FAILED: %v", acct.Sqid, app, host, siblingLabel, derr)
 			}
 			if privateBucket != "" {
@@ -1783,7 +1817,7 @@ func (s *Server) instanceChannel(ctx context.Context, sqid, app string, m *provi
 	if m.Channel != "" {
 		return m.Channel, nil
 	}
-	recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, sqid, app, instanceListMax)
+	recs, _, err := s.listRecords(ctx, sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: api instances create %s/%s: list siblings: %v", sqid, app, err)
 		return "", &doorRefusal{http.StatusBadGateway,
@@ -2050,7 +2084,7 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, etag, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
 		return
@@ -2303,6 +2337,21 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, "invalid host")
 		return
 	}
+	// Admitted on, a hostname whose create, retirement or migration is
+	// still settling is refused up front (lifetimes.go); the delete itself
+	// is a retirement (importDeleteRule, lifetimes_retire.go), which admits
+	// again under the locks.
+	if lifetimesUnit(ctx) {
+		switch err := s.hostSettling(acct.Sqid, app, host); {
+		case errors.Is(err, errLifetimeSettling):
+			jsonError(w, http.StatusConflict, msgLifetimeSettling)
+			return
+		case err != nil:
+			log.Printf("console: api instances delete %s/%s/%s: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusBadGateway, "could not delete the instance — try again")
+			return
+		}
+	}
 	// With CARLOS_MOVES_PHASE1 on, a host being moved is not deleted
 	// (M-C19, apiinstancemove.go); with it off this is main's door.
 	if s.refuseDeleteDuringMove(ctx, w, acct.Sqid, app, host) {
@@ -2319,7 +2368,13 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, ""); err != nil {
+	// Reached on a claim console only: importDeleteRule answers every
+	// claims-off delete.
+	if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, "", retireAny); err != nil {
+		if ref, ok := lifetimeRetireRefusal(err, msgLifetimeSettling, msgLifetimeDeletePending, http.StatusBadGateway); ok {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
 		// An accepted delete is this principal's durable request: audit it
 		// and announce it before answering 202 with the operation.
 		if accepted, ok := claimRetireAcceptedOf(err); ok {

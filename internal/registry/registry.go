@@ -73,6 +73,20 @@ type Route struct {
 	// folded in only when non-empty so an unheld registry hashes exactly as it
 	// did before the column existed.
 	HoldOp string
+	// Incarnation and ServingSeq are the row's lifetime pair (self-serve
+	// moves plan 1 Task 7, design §6.4): the lifetime of the hostname the row
+	// serves, and the record's move_seq as the transition that produced the
+	// row's current state left it (the hold's for a held row, open's for a
+	// landed target, the abort's for a reopened source; the record's
+	// move_seq for a row minted outside a move). (0, 0) on every row written
+	// before the columns existed. A fresh insert writes them; an Upsert over
+	// an existing row never changes them; only SetHoldIfSeq, ReleaseHoldSeq
+	// and InstallLifetimeIf move them, each in the same statement as the
+	// status they belong with. IN Fingerprint() and SnapshotFingerprint,
+	// folded in only when non-zero, so a registry with no pair hashes as it
+	// did before the columns existed.
+	Incarnation uint64
+	ServingSeq  uint64
 	// SeedSource is the record's seed as this row needs it
 	// (seeds.RowSeed's JSON, "" for none), written by the provision pass
 	// (seeded-instances spec §3.4): the activator's restore fallback reads
@@ -640,6 +654,8 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN rate_limit TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN assets_off INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN asset_gen TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN incarnation INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE routes ADD COLUMN serving_seq INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -928,10 +944,10 @@ dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
-seed_source, import_gate, rate_limit, assets_off, asset_gen`
+seed_source, import_gate, rate_limit, assets_off, asset_gen, incarnation, serving_seq`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 58
+const routeColCount = 60
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -949,7 +965,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
-		&t.SeedSource, &t.ImportGate, &t.RateLimit, &assetsOff, &t.AssetGen)
+		&t.SeedSource, &t.ImportGate, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq)
 	t.AssetsOff = assetsOff != 0
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
@@ -1172,6 +1188,12 @@ func (r *Registry) Delete(host string) error {
 // purpose: an existing row keeps them whatever the incoming Route carries.
 // They have one writer each (SetGoodBuild, SetServingVersion), and no
 // full-row caller knows what an instance last served.
+// `incarnation` and `serving_seq` (self-serve moves plan 1 Task 7) are
+// named in the clause only to say so: an existing row keeps its pair. A
+// fresh INSERT writes the incoming pair (the mint's, provision.RouteFor);
+// after that only SetHoldIfSeq, ReleaseHoldSeq and InstallLifetimeIf move
+// it, each with the status it belongs with, so a stale full-row write can
+// never put a row back into an older lifetime.
 // opsAccount is the ops account's sqid: account #1, pinned by migrate. It is
 // release.OpsAccount (release cannot be imported here; a test in release
 // pins the two together through EffectiveAccount).
@@ -1252,7 +1274,8 @@ ON CONFLICT(host) DO UPDATE SET
   assets_off=CASE WHEN `+tenantChangedSQL+` THEN excluded.assets_off
     WHEN excluded.asset_gen = '' THEN routes.assets_off ELSE excluded.assets_off END,
   asset_gen=CASE WHEN `+tenantChangedSQL+` THEN excluded.asset_gen
-    WHEN excluded.asset_gen = '' THEN routes.asset_gen ELSE excluded.asset_gen END
+    WHEN excluded.asset_gen = '' THEN routes.asset_gen ELSE excluded.asset_gen END,
+  incarnation=routes.incarnation, serving_seq=routes.serving_seq
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
 		routeArgs(normalizeRoute(t))...)
@@ -1313,7 +1336,7 @@ func routeArgs(t Route) []any {
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
-		t.SeedSource, t.ImportGate, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen,
+		t.SeedSource, t.ImportGate, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
 	}
 }
 
@@ -1507,6 +1530,92 @@ func (r *Registry) DeleteIfHoldWithTimers(host, op string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// Pair is a row's lifetime pair (Route.Incarnation, Route.ServingSeq):
+// which lifetime of the hostname the row serves and the move_seq of the
+// transition that produced its state. Edges order publications of one
+// hostname by it (design §6.4).
+type Pair struct {
+	Incarnation, ServingSeq uint64
+}
+
+// SetHoldIfSeq is SetHoldIf that writes the hold's lifetime pair in the same
+// statement as the status and the op (self-serve moves plan 1 Task 7). The
+// validation is SetHoldIf's, verbatim. The row is held only while its
+// hold_op is still expectOp and its incarnation is pair's or older: a hold of
+// a lifetime takes an unheld row of the same lifetime, a legacy row at 0, or
+// a predecessor's row left by a recreation, with the status, op and pair
+// together, so no ready row ever carries a hold's pair; a row of a newer
+// lifetime changes nothing. false with no error means nothing matched.
+//
+// As with SetHold, every caller touches the stage-requested marker after a
+// write that landed.
+func (r *Registry) SetHoldIfSeq(host, status, op, expectOp string, pair Pair) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "SetHoldIfSeq", Host: host, Status: status, Op: op, ExpectOp: expectOp, Pair: pair}, nil)
+		return out.Changed, err
+	}
+
+	if !IsHold(status) || op == "" {
+		return false, fmt.Errorf("registry: %q with op %q is not a hold", status, op)
+	}
+	if expectOp != "" && expectOp != op {
+		return false, fmt.Errorf("registry: hold %s by %q expecting %q: another op's hold is released by that op, not taken over", host, op, expectOp)
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ?, incarnation = ?, serving_seq = ? WHERE host = ? AND hold_op = ? AND incarnation <= ?`,
+		status, op, pair.Incarnation, pair.ServingSeq, host, expectOp, pair.Incarnation)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ReleaseHoldSeq is ReleaseHold that writes the releasing transition's pair
+// with the ready status (self-serve moves plan 1 Task 7): an empty op is
+// ReleaseHold's no-op, and the row leaves the hold only under the op that
+// holds it and only while its incarnation is pair's or 0 (a legacy row held
+// before its record took a lifetime). A release names its lifetime, so a
+// stale release of a predecessor never moves a successor's row. false means
+// nothing matched.
+func (r *Registry) ReleaseHoldSeq(host, op string, pair Pair) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ReleaseHoldSeq", Host: host, Op: op, Pair: pair}, nil)
+		return out.Changed, err
+	}
+
+	if op == "" {
+		return false, nil
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET status = 'ready', hold_op = '', incarnation = ?, serving_seq = ? WHERE host = ? AND hold_op = ? AND (incarnation = ? OR incarnation = 0)`,
+		pair.Incarnation, pair.ServingSeq, host, op, pair.Incarnation)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// InstallLifetimeIf moves an unheld row from the pair expect to next in one
+// statement (self-serve moves plan 1 Task 7): reconcile's migration (a legacy
+// row takes its record's lifetime, keeping its own sequence) and recreation
+// (a predecessor's row takes the successor's lifetime and sequence). The
+// row changes only while it is still at expect and unheld; a held row is its
+// hold's. false with no error means nothing matched.
+func (r *Registry) InstallLifetimeIf(host string, expect, next Pair) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "InstallLifetimeIf", Host: host, ExpectPair: expect, Pair: next}, nil)
+		return out.Changed, err
+	}
+
+	res, err := r.sql.Exec(`UPDATE routes SET incarnation = ?, serving_seq = ? WHERE host = ? AND incarnation = ? AND serving_seq = ? AND hold_op = ''`,
+		next.Incarnation, next.ServingSeq, host, expect.Incarnation, expect.ServingSeq)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // HoldRows returns every row held by an operation (a non-empty hold_op), ordered by
@@ -3170,7 +3279,7 @@ func (r *Registry) Fingerprint() (string, error) {
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
-       assets_off, asset_gen
+       assets_off, asset_gen, incarnation, serving_seq
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -3180,13 +3289,14 @@ FROM routes ORDER BY rowid`)
 	n := 0
 	for rows.Next() {
 		var rowid, hibernate, assetsOff int64
+		var pair Pair
 		var claim ClaimOwnership
 		var assetGen string
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
-			&assetsOff, &assetGen); err != nil {
+			&assetsOff, &assetGen, &pair.Incarnation, &pair.ServingSeq); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -3234,6 +3344,15 @@ FROM routes ORDER BY rowid`)
 		}
 		if claim.ClaimRowID != "" {
 			fmt.Fprintf(h, "\x1fclaim_row_id=%q", claim.ClaimRowID)
+		}
+		// The lifetime pair follows the same rule: (0, 0) is omitted, so a
+		// registry with no pair digests as it did before the columns
+		// existed, and the edge reloads when a row's pair moves.
+		if pair.Incarnation != 0 {
+			fmt.Fprintf(h, "\x1fincarnation=%d", pair.Incarnation)
+		}
+		if pair.ServingSeq != 0 {
+			fmt.Fprintf(h, "\x1fserving_seq=%d", pair.ServingSeq)
 		}
 		fmt.Fprint(h, "\x1e")
 		n++
@@ -3430,6 +3549,14 @@ var snapshotWhenSetCols = map[string]bool{
 	"rate_limit":      true,
 }
 
+// snapshotPairCols are the lifetime pair's columns (self-serve moves plan 1
+// Task 7), restore state hashed only when non-zero, so a registry whose rows
+// are all at (0, 0) digests as it did before the columns existed.
+var snapshotPairCols = map[string]bool{
+	"incarnation": true,
+	"serving_seq": true,
+}
+
 func (r *Registry) SnapshotFingerprint() (string, error) {
 	if r.remote != nil {
 		out, err := r.remote.call(nil, remoteRequest{Method: "SnapshotFingerprint"}, nil)
@@ -3518,6 +3645,13 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 			}
 			if snapshotWhenSetCols[cols[i]] {
 				if v.Valid && v.String != "" {
+					fmt.Fprintf(h, "%s=%q\x1f", cols[i], v.String)
+				}
+				continue
+			}
+			// The lifetime pair: hashed only when non-zero, tagged.
+			if snapshotPairCols[cols[i]] {
+				if v.Valid && v.String != "" && v.String != "0" {
 					fmt.Fprintf(h, "%s=%q\x1f", cols[i], v.String)
 				}
 				continue

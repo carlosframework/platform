@@ -162,6 +162,9 @@ func proofExecPath(b proofBinding, opt string) string {
 }
 
 func (s *proofBindingSource) findRecord(ctx context.Context, host string) (*provision.Record, string, error) {
+	// FindRecordByHost and RecordIndex.Find judge through the context's
+	// judge; proofObserver.observe hands this context.Background().
+	ctx = provision.WithLifetimes(ctx, s.judge)
 	if !s.cacheIndex {
 		return provision.FindRecordByHost(ctx, s.store, host)
 	}

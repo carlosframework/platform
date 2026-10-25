@@ -47,7 +47,7 @@ func rootHistoryInstallation(in hostguard.RootInstallation) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func rootHistoryCreation(store release.Store) func(context.Context, registry.Route) (string, error) {
+func rootHistoryCreation(store release.Store, judge *provision.LifetimeJudge) func(context.Context, registry.Route) (string, error) {
 	return func(ctx context.Context, rt registry.Route) (string, error) {
 		census, err := rootparticipation.Open()
 		if err != nil {
@@ -59,7 +59,7 @@ func rootHistoryCreation(store release.Store) func(context.Context, registry.Rou
 			return "", err
 		}
 		defer state.Close()
-		return (rootRestartRequestSource{state: state, store: store, census: census.Census}).creation(ctx, rt)
+		return (rootRestartRequestSource{state: state, store: store, census: census.Census, judge: judge}).creation(ctx, rt)
 	}
 }
 
@@ -71,7 +71,8 @@ func (s rootRestartRequestSource) creation(ctx context.Context, rt registry.Rout
 	if in.Host != rt.Host || in.Account != rt.Account || in.App != rt.App || in.Record != provision.RecordKey(in.Account, in.App, in.Host) {
 		return "", os.ErrPermission
 	}
-	rec, _, err := provision.GetRecordETag(ctx, s.store, in.Account, in.App, in.Host)
+	ctx = provision.WithLifetimes(ctx, s.judge)
+	rec, _, err := provision.ReadRecordJudged(ctx, s.store, s.judge, in.Account, in.App, in.Host)
 	if err != nil {
 		return "", err
 	}

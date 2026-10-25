@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -47,5 +48,44 @@ func PurgeAppIfTrashedAt(ctx context.Context, s Store, pub ed25519.PublicKey, ac
 				t.DeletedAt.UTC().Format(time.RFC3339), wantDeletedAt.UTC().Format(time.RFC3339), ErrTrashClockMismatch)
 		}
 		return nil
-	})
+	}, nil)
+}
+
+// TrashedApp is one app ExpiredTrashApps found.
+type TrashedApp struct {
+	Account, App string
+	DeletedAt    time.Time
+}
+
+// ExpiredTrashApps lists every app whose valid trash marker is older than
+// TrashCooloff at now: the store-driven half of the trash sweep, which the
+// console's expiry pass owns on a claims-off deployment now that boxes purge
+// nothing (self-serve moves plan 1, Task 4). It reads the apps/ listing and
+// each marker; a marker that will not validate is logged and skipped, never
+// acted on. The list is a hint: the purge re-reads the marker under the app
+// lock before it acts.
+func ExpiredTrashApps(ctx context.Context, s Store, now time.Time) ([]TrashedApp, error) {
+	keys, err := s.List(ctx, "apps/")
+	if err != nil {
+		return nil, err
+	}
+	var out []TrashedApp
+	for _, key := range keys {
+		parts := strings.Split(key, "/")
+		if len(parts) != 4 || parts[0] != "apps" || key != AppTombstoneKey(parts[1], parts[2]) {
+			continue
+		}
+		tomb, err := ReadAppTombstone(ctx, s, parts[1], parts[2])
+		if err != nil || tomb == nil {
+			if err != nil {
+				log.Printf("release: the trash sweep skips %s: %v", key, err)
+			}
+			continue
+		}
+		if now.Sub(tomb.DeletedAt) < TrashCooloff {
+			continue
+		}
+		out = append(out, TrashedApp{Account: parts[1], App: parts[2], DeletedAt: tomb.DeletedAt})
+	}
+	return out, nil
 }

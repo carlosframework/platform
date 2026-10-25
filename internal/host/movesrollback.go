@@ -255,7 +255,7 @@ func (w *movesWorker) rollbackTarget(ctx context.Context, s release.Store, rec p
 		if err != nil || !advanced {
 			return err
 		}
-		fresh, err := provision.GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+		fresh, err := judgedRecord(ctx, s, w.cfg.Judge, rec.Account, rec.App, rec.Host)
 		if err != nil {
 			return fmt.Errorf("re-read the record: %w", err)
 		}
@@ -374,7 +374,7 @@ func (r *rollbackRun) stillReleasing(ctx context.Context) error {
 // rollback, with the target releasing. It reads the record only: the lock is
 // the wrapper's, and nothing here takes it again.
 func (r *rollbackRun) stillReleasingRecord(ctx context.Context) error {
-	fresh, err := provision.GetRecord(ctx, r.s, r.rec.Account, r.rec.App, r.rec.Host)
+	fresh, err := judgedRecord(ctx, r.s, r.cfg().Judge, r.rec.Account, r.rec.App, r.rec.Host)
 	if err != nil {
 		return fmt.Errorf("re-read the record: %w", err)
 	}
@@ -1668,7 +1668,7 @@ func (r *rollbackRun) deleteRow(ctx context.Context, j *moves.Journal, mark func
 	host, id := r.rec.Host, r.g.ID
 	var err error
 	provision.WithHostHoldLock(host, func() {
-		fresh, e := provision.GetRecord(ctx, r.s, r.rec.Account, r.rec.App, host)
+		fresh, e := judgedRecord(ctx, r.s, r.cfg().Judge, r.rec.Account, r.rec.App, host)
 		if e != nil {
 			err = fmt.Errorf("re-read the record: %w", e)
 			return

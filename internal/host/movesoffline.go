@@ -110,6 +110,20 @@ func offlineHold(box moveCfg) func(rec provision.Record) (status, op string, ok 
 	}
 }
 
+// releaseHeldSeq is the offline release in production: registry.
+// ReleaseHoldSeq, then written(host) only when the release changed a row, as
+// releaseHeld does, so root re-judges the now-ready row (registry.SetHold's
+// contract, G10). The caller holds provision.WithHostHoldLock.
+func releaseHeldSeq(reg *registry.Registry, written func(host string)) func(host, op string, pair registry.Pair) (bool, error) {
+	return func(host, op string, pair registry.Pair) (bool, error) {
+		released, err := reg.ReleaseHoldSeq(host, op, pair)
+		if err == nil && released && written != nil {
+			written(host)
+		}
+		return released, err
+	}
+}
+
 // offlineView is what reconcile's KeepParticipant asks about offline moves:
 // the offline moves in flight, as the last listing read them. Only keep
 // reads it; the hold never does (offlineHold).
@@ -129,6 +143,10 @@ func offlineHold(box moveCfg) func(rec provision.Record) (status, op string, ok 
 // always have.
 type offlineView struct {
 	home, region string
+	// judge is the box's lifetime judge (moveCfg.Judge): a listing read
+	// outside a moves pass (refreshOfflineView) is judged by it, so a record
+	// its slot no longer vouches for keeps no row. Nil: unjudged.
+	judge *provision.LifetimeJudge
 	// written is reconcile's HoldWritten for the offline hooks: the
 	// stage-requested marker after a hold write (registry.SetHold's
 	// contract, G10). Nil writes nothing.
@@ -150,7 +168,7 @@ type offlineSnapshot struct {
 // newOfflineView builds the view for the box cfg describes. Unbuilt until
 // its first refresh.
 func newOfflineView(cfg moveCfg, written func(host string)) *offlineView {
-	return &offlineView{home: cfg.ParkHomeRegion, region: cfg.parkRegion(), written: written}
+	return &offlineView{home: cfg.ParkHomeRegion, region: cfg.parkRegion(), written: written, judge: cfg.Judge}
 }
 
 // refresh rebuilds the view from a record list that was read, with the
@@ -242,7 +260,7 @@ func refreshOfflineView(ctx context.Context, s release.Store, v *offlineView) {
 	if v == nil || s == nil {
 		return
 	}
-	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, s)
+	recs, unreadable, err := provision.ListAllRecordsStrictJudged(provision.WithLifetimes(ctx, v.judge), s, v.judge)
 	if err != nil {
 		log.Printf("moves: offline view: list records: %v; every row is kept until a listing reads", err)
 		v.fail()
@@ -269,6 +287,10 @@ func armedOfflineCapable() bool { return armedOfflineView() != nil }
 // withOfflineHolds gives a reconcile pass the offline hooks, only when the
 // caller and Phase 1's view set none (withMovesHolds runs first): the two
 // are never armed together, since a box with Phase 1 on is not capable.
+// Under a judge (claims off) the hold also writes its lifetime pair
+// (self-serve moves plan 1 Task 7): the record's incarnation and the move's
+// seq, the move_seq of the transition that asked for the hold. Claims on
+// (no judge), PairOf stays nil and the hold is SetHoldIf, the pair untouched.
 func withOfflineHolds(cfg provision.ReconcileConfig, hold func(provision.Record) (string, string, bool), v *offlineView) provision.ReconcileConfig {
 	if hold == nil || v == nil || cfg.Hold != nil || cfg.KeepParticipant != nil {
 		return cfg
@@ -277,7 +299,84 @@ func withOfflineHolds(cfg provision.ReconcileConfig, hold func(provision.Record)
 	if cfg.HoldWritten == nil && v.written != nil {
 		cfg.HoldWritten = v.written
 	}
+	if cfg.PairOf == nil && cfg.Judge != nil {
+		cfg.PairOf = offlinePair
+	}
 	return cfg
+}
+
+// offlinePair is the lifetime pair an offline hold or release names: the
+// record's incarnation and its move's seq (0 with no move). Nil-safe.
+func offlinePair(rec provision.Record) registry.Pair {
+	p := registry.Pair{Incarnation: rec.Incarnation}
+	if rec.Move != nil {
+		p.ServingSeq = rec.Move.Seq
+	}
+	return p
+}
+
+// errNoOfflineRelease is an offline release on a box with no registry to
+// release through.
+var errNoOfflineRelease = errors.New("offline move: no registry to release the hold through")
+
+// offlineRelease is the offline open's and revert's release, under
+// reconcileMu and the host's hold lock (the caller holds both). With no
+// judge (claims on) it is today's release exactly: moveCfg.ReleaseHold under
+// the move's op, the row's pair untouched, so a row at an incarnation the
+// record has since left is released rather than wedged. With a judge it is
+// releaseObserved. true means the release ran (the caller re-reads the row);
+// false with no error means this pass skips it.
+func (w *movesWorker) offlineRelease(ctx context.Context, s release.Store, rec provision.Record, want string) (bool, error) {
+	cfg := w.cfg
+	if cfg.Judge == nil {
+		if cfg.ReleaseHold == nil {
+			return false, errNoOfflineRelease
+		}
+		if _, err := cfg.ReleaseHold(rec.Host, rec.Move.ID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if cfg.ReleaseHoldSeq == nil {
+		return false, errNoOfflineRelease
+	}
+	return w.releaseObserved(ctx, s, rec, want)
+}
+
+// releaseObserved is an offline release under a judge, under reconcileMu and
+// the host's hold lock (the caller holds both): the record is observed
+// afresh through the box's judge, and the row is released for the move only while that
+// record still carries this move in state want, with the observed record's
+// pair (the source's revert: the abort's; the target's open: open's). A
+// record that moved on, or that is absent, stale or retired, is not
+// released for this pass (logged; false, nil); a record that cannot be
+// judged is an error the pass reports. true means the release ran (its own
+// answer is the row's to tell: the caller re-reads it).
+func (w *movesWorker) releaseObserved(ctx context.Context, s release.Store, rec provision.Record, want string) (bool, error) {
+	cfg, host, id := w.cfg, rec.Host, rec.Move.ID
+	if cfg.beforeOfflineRelease != nil {
+		cfg.beforeOfflineRelease(host)
+	}
+	obs := cfg.Judge.Observe(ctx, s, rec.Account, rec.App, host)
+	switch {
+	case obs.Verdict == provision.LifetimeUnreadable || obs.Verdict == provision.LifetimeCorrupt:
+		return false, fmt.Errorf("offline move %s: %s: read the record before the release: %w", id, host, obs.Err)
+	case !obs.Present || obs.Verdict != provision.LifetimeValid || obs.Rec == nil || obs.Rec.Retired:
+		log.Printf("moves: %s: offline move %s: not releasing the hold this pass: the record is gone or its lifetime is retired", host, id)
+		return false, nil
+	}
+	if m := obs.Rec.Move; m == nil || m.ID != id || m.State != want {
+		state := "at rest"
+		if m != nil {
+			state = m.ID + " " + m.State
+		}
+		log.Printf("moves: %s: offline move %s: not releasing the hold this pass: the record is %s, not %s", host, id, state, want)
+		return false, nil
+	}
+	if _, err := cfg.ReleaseHoldSeq(host, id, offlinePair(*obs.Rec)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // newMovesWorker is the worker for cfg: armMovesPass's, and each test box's.
@@ -414,10 +513,11 @@ func (w *movesWorker) offlineReassert(ctx context.Context, s release.Store) int 
 	sort.Strings(hosts)
 	w.pass.Lock()
 	defer w.pass.Unlock()
+	ctx = provision.WithLifetimes(ctx, cfg.Judge)
 	acted := 0
 	for _, host := range hosts {
 		owner := snap.owners[host]
-		rec, err := provision.GetRecord(ctx, s, owner[0], owner[1], host)
+		rec, err := judgedRecord(ctx, s, cfg.Judge, owner[0], owner[1], host)
 		if err != nil {
 			w.logTrouble(host, fmt.Errorf("offline move: read the record to report again: %w", err))
 			continue
@@ -1066,19 +1166,23 @@ func (w *movesWorker) offlineSourceGone(ctx context.Context, s release.Store, re
 // has finished is never released. A pass that starts after the release
 // lists the record at offline-reverting, which holds nothing.
 func (w *movesWorker) offlineSourceRevert(ctx context.Context, s release.Store, rec provision.Record) error {
-	cfg := w.cfg
 	m, host := rec.Move, rec.Host
-	if cfg.ReleaseHold == nil {
-		return errors.New("offline move: no registry to release the hold through")
-	}
+	// Under a judge the release names the abort's pair, from the record
+	// observed under the locks: a record no longer reverting this move
+	// releases nothing this pass. Claims on, today's release
+	// (offlineRelease).
+	var released bool
 	var relErr error
 	reconcileMu.Lock()
 	provision.WithHostHoldLock(host, func() {
-		_, relErr = cfg.ReleaseHold(host, m.ID)
+		released, relErr = w.offlineRelease(ctx, s, rec, provision.OfflineReverting)
 	})
 	reconcileMu.Unlock()
 	if relErr != nil {
 		return relErr
+	}
+	if !released {
+		return nil
 	}
 	w.offlineLiftFence(host, m)
 	rt, err := w.offlineRow(host)

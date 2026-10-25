@@ -32,17 +32,18 @@ type AppLife struct {
 	PurgeAfter   int64 // 0 = no early purge
 	PurgeFor     int64 // the marker deleted_at purge_after was computed from
 	ControlPlane bool
+	Lifetime     string // the row's lifetime id; equal values mean the same app lifetime
 }
 
 func (l *AppLife) Temporary() bool { return l.ExpiresAt > 0 }
 func (l *AppLife) Trashed() bool   { return l.DeletedAt != 0 }
 
-const appLifeCols = `account_id, app, created_at, deleted_at, expires_at, restoring, purge_after, purge_for, control_plane`
+const appLifeCols = `account_id, app, created_at, deleted_at, expires_at, restoring, purge_after, purge_for, control_plane, lifetime`
 
 func scanAppLife(sc interface{ Scan(...any) error }) (AppLife, error) {
 	var l AppLife
 	err := sc.Scan(&l.AccountID, &l.App, &l.CreatedAt, &l.DeletedAt, &l.ExpiresAt, &l.Restoring,
-		&l.PurgeAfter, &l.PurgeFor, &l.ControlPlane)
+		&l.PurgeAfter, &l.PurgeFor, &l.ControlPlane, &l.Lifetime)
 	return l, err
 }
 
@@ -105,14 +106,8 @@ func (s *Store) CreateTemporaryAppInRegion(accountID int64, app, createdBy, regi
 	if expiresAt.Unix() <= 0 {
 		return false, errors.New("console: a temporary app needs an expiry")
 	}
-	res, err := s.db.Exec(`INSERT INTO apps (app, account_id, created_by, created_at, region, region_source, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_id, app) DO NOTHING`,
-		app, accountID, createdBy, now.Unix(), region, source, expiresAt.Unix())
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	return insertAppRow(s.db, newAppRow{AccountID: accountID, App: app, CreatedBy: createdBy, CreatedAt: now.Unix(),
+		Region: region, RegionSource: source, ExpiresAt: expiresAt.Unix()})
 }
 
 // changed runs one conditional UPDATE and reports whether it won. Every

@@ -53,7 +53,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
-	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/relay"
 	"github.com/carlosframework/platform/internal/release"
@@ -802,7 +801,7 @@ type relayRoute struct {
 // Records first, registry second, deduped on host: a route that exists in
 // both is one route, and the record is the authority on its shape.
 func (s *Server) relayAppRoutes(ctx context.Context, acct, app string) ([]relayRoute, error) {
-	recs, truncated, err := provision.ListRecords(ctx, s.cfg.Releases, acct, app, relayRouteMax)
+	recs, truncated, err := s.listRecords(ctx, acct, app, relayRouteMax)
 	if err != nil {
 		return nil, err
 	}

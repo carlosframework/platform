@@ -33,19 +33,20 @@ const placeSeedReadFailed = "could not update this app's instances. Try again."
 
 // placeSeedBlock is carlos apps place's seed rule (preflight M8(a)): a
 // place re-homes every record of the app, so it is a move of each. It reads
-// the app's records strictly and returns the first record's MoveBlock, ""
+// the app's records strictly, under judge (a record its slot no longer
+// vouches for is not one of them; nil reads as today), and returns the first record's MoveBlock, ""
 // when none blocks. A record it cannot read could be anything, so it is an
 // error and the place is refused. A record deleted between the listing and
 // its read (the race the place's own walk skips) is read again once.
 //
 // No cap: the place walks every record of the app, and a cap would refuse
 // a large app's place for good.
-func placeSeedBlock(ctx context.Context, st release.Store, acct, app string) (string, error) {
+func placeSeedBlock(ctx context.Context, st release.Store, judge *provision.LifetimeJudge, acct, app string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
 	defer cancel()
-	recs, unreadable, err := provision.ListRecordsStrict(ctx, st, acct, app, math.MaxInt)
+	recs, unreadable, err := provision.ListRecordsStrictJudged(ctx, st, judge, acct, app, math.MaxInt)
 	if errors.Is(err, os.ErrNotExist) {
-		recs, unreadable, err = provision.ListRecordsStrict(ctx, st, acct, app, math.MaxInt)
+		recs, unreadable, err = provision.ListRecordsStrictJudged(ctx, st, judge, acct, app, math.MaxInt)
 	}
 	if err != nil {
 		return "", err

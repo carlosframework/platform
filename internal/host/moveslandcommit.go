@@ -70,7 +70,7 @@ func (l *landingRun) probed(ctx context.Context) (bool, error) {
 		return l.markRollback(ctx, provision.RollbackCommitDeadline)
 	case errors.Is(err, provision.ErrMoveConflict):
 		// A replay finds committed; anything else is another writer's.
-		if fresh, err = provision.GetRecord(ctx, l.s, l.rec.Account, l.rec.App, l.rec.Host); err != nil {
+		if fresh, err = judgedRecord(ctx, l.s, l.cfg().Judge, l.rec.Account, l.rec.App, l.rec.Host); err != nil {
 			return false, fmt.Errorf("re-read the record: %w", err)
 		}
 		if fresh == nil || fresh.Move == nil || fresh.Move.ID != l.g.ID || fresh.Move.State != provision.MoveCommitted {
@@ -194,7 +194,7 @@ func (l *landingRun) open(ctx context.Context) (stamped bool, err error) {
 	host, id := l.rec.Host, l.g.ID
 	provision.WithHostHoldLock(host, func() {
 		var fresh *provision.Record
-		if fresh, err = provision.GetRecord(ctx, l.s, l.rec.Account, l.rec.App, host); err != nil {
+		if fresh, err = judgedRecord(ctx, l.s, cfg.Judge, l.rec.Account, l.rec.App, host); err != nil {
 			return
 		}
 		if fresh == nil || fresh.Move == nil || fresh.Move.ID != id || fresh.Move.Incarnation != l.g.Incarnation || fresh.Move.State != provision.MoveCommitted {

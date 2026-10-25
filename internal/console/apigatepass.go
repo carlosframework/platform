@@ -66,7 +66,7 @@ func (s *Server) handleAPIInstanceGatePass(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
 		return

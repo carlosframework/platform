@@ -123,7 +123,7 @@ func (s *Server) handleAPIInstanceChannel(w http.ResponseWriter, r *http.Request
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, etag, err := s.readRecord(ctx, acct.Sqid, app, host)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		// The family's byte-identical 404: a record's existence is not a
@@ -208,7 +208,7 @@ func (s *Server) executePendingRouteChannel(ctx context.Context, acct *Account, 
 	if err := json.Unmarshal(pc.Payload, &p); err != nil {
 		return "", errors.New("this proposal's payload cannot be read — reject it and propose again")
 	}
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, p.Host)
+	rec, etag, err := s.readRecord(ctx, acct.Sqid, app, p.Host)
 	if err != nil {
 		log.Printf("console: execute route-channel %s/%s/%s: %v", acct.Sqid, app, p.Host, err)
 		return "", errors.New("could not read the instance")

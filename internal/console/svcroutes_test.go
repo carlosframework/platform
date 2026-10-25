@@ -112,6 +112,9 @@ var closedDoors = []string{
 	// An assignment lets an import take over routes filed under the
 	// operator account.
 	"POST /api/cli/system/legacy-routes",
+	// The lifetimes cutover (self-serve moves plan 1): deployment-wide and
+	// operator-only. It closes the console to legacy record work.
+	"POST /api/cli/system/lifetimes/cutover",
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3.
 	"POST /api/cli/apps/{account}/{app}/instance-token",
@@ -1078,8 +1081,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 59 {
-		t.Errorf("walked %d closed doors, want all %d (and 59 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, nine system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and two account plan doors)",
+	if seen != len(closedDoors) || seen != 60 {
+		t.Errorf("walked %d closed doors, want all %d (and 60 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and two account plan doors)",
 			seen, len(closedDoors))
 	}
 }

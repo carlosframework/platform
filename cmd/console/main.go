@@ -51,6 +51,10 @@
 // CARLOS_TEMPORARY_APPS=1 turns on temporary apps (carlos deploy
 // --temporary); off by default, see the temporary static sites rollout.
 //
+// CARLOS_LIFETIMES_MIGRATE=1 turns on the incarnation migration pass, which
+// moves fieldless instance records into slot-governed lifetimes; off by
+// default until every box of the deployment runs this release.
+//
 // CARLOS_SIDECAR_ACCOUNTS (comma-separated account sqids) pauses native
 // sidecars for every account it does not name: enabling sidecars and
 // creating one answer 403 sidecars-paused, while list, get, wake and delete
@@ -462,6 +466,7 @@ func serve() {
 		StoreOperators:            storeOperators(),
 		PlanCatalog:               catalog,
 		TemporaryApps:             os.Getenv("CARLOS_TEMPORARY_APPS") == "1",
+		LifetimesMigrate:          os.Getenv("CARLOS_LIFETIMES_MIGRATE") == "1",
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
 		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
 		// delegated-ACME story; NewServer normalizes it (lowercase, trim).
@@ -615,6 +620,23 @@ func serve() {
 	// rolled-back seeds, deletes snapshots no live seed needs. Same
 	// placement rule as every pass above.
 	go srv.RunClaimWorker(context.Background(), "StartSeedsPass")
+	// The lifetimes cutover watch (internal/console/lifetimes_cutover.go):
+	// reads control/lifetimes-cutover.json every 10 seconds, turns instance
+	// lifetimes on once the work admitted before it has drained, and runs the
+	// claims-off app materialisation as its first admitted iteration. Off on
+	// a host-claim console.
+	go srv.RunClaimWorker(context.Background(), "StartLifetimesCutoverWatch")
+	// The lifetime recovery pass (internal/console/lifetimes_recovery.go):
+	// every 60 seconds, finishes or ends each create and orphan retirement
+	// a crash or a failed write left pending. It does work only once
+	// lifetimes are on, and is off on a host-claim console.
+	go srv.RunClaimWorker(context.Background(), "StartLifetimeRecoveryPass")
+	// The incarnation migration pass (internal/console/lifetimes_migrate.go):
+	// every 60 seconds, moves up to 50 fieldless instance records into
+	// slot-governed lifetimes, oldest first. Off unless
+	// CARLOS_LIFETIMES_MIGRATE=1, it does work only once lifetimes are on,
+	// and is off on a host-claim console.
+	go srv.RunClaimWorker(context.Background(), "StartIncarnationMigrationPass")
 	// The relay's writer lease and its converging reconcile
 	// (internal/console/relayops.go). Same placement rule as every pass
 	// above, and it returns immediately when CARLOS_RELAY_REGIONS is empty —

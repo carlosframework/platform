@@ -16,6 +16,11 @@ func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) 
 	if s.cfg.HostClaim {
 		return s.retireClaimHostRecord(ctx, ref)
 	}
+	if ref.Family == "instance" && lifetimesUnit(ctx) {
+		// Claims-off, admitted on: a retirement through a tombstone, bound to
+		// the caller's own expectation (lifetimes_retire.go).
+		return s.retireRecordWithLifetime(ctx, ref.Account, ref.App, ref.Host, ref.Expect)
+	}
 	var claims provision.ClaimRetirer
 	if s.cfg.HostClaimOps != nil {
 		claims = s.cfg.HostClaimOps

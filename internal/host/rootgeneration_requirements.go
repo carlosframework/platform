@@ -52,7 +52,7 @@ func generationRequiredInventory(ctx context.Context, store release.Store, snaps
 			}
 			continue
 		}
-		rec, etag, err := provision.GetRecordETag(ctx, store, in.Account, in.App, in.Host)
+		rec, etag, err := provision.ReadRecordJudged(ctx, store, provision.JudgeFrom(ctx), in.Account, in.App, in.Host)
 		if err != nil {
 			return zero, err
 		}

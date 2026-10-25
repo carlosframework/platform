@@ -1,0 +1,242 @@
+package console
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// The lifetime recovery pass (self-serve moves plan 1, Task 3): every intent
+// a crash, a failed write or an ambiguous answer left pending is finished
+// or ended here, from the console's SQLite rows and fresh reads alone. It
+// never relies on memory of the operation that wrote the row. Each row is
+// recovered under s.lockApp then withHostname, admitted against every other
+// pending operation of its hostname, after a fresh classification; a re-read
+// that fails leaves the row pending and selects no terminal branch.
+
+const lifetimeRecoveryInterval = 60 * time.Second
+
+// StartLifetimeRecoveryPass runs the recovery pass now and every 60 seconds
+// for the life of the process. Each iteration is a unit of record work
+// admitted as a writer, and it does work only when admitted on. A host-claim
+// console has no lifetimes: it logs that and returns.
+func (s *Server) StartLifetimeRecoveryPass(ctx context.Context) {
+	if s.cfg.HostClaim {
+		log.Printf("console: lifetime recovery pass: off on a host-claim console, where lifetimes are not for it")
+		return
+	}
+	if !s.lifetimesGoverned() {
+		return
+	}
+	lifetimesWorker(ctx, lifetimeRecoveryInterval, func(ctx context.Context) { s.lifetimeRecoveryIteration(ctx) })
+}
+
+// lifetimeRecoveryIteration is one pass as a unit: skipped unless admitted on.
+// It reports whether the pass ran.
+func (s *Server) lifetimeRecoveryIteration(ctx context.Context) bool {
+	return s.lifetimesIteration(ctx, "lifetime recovery", true, true, func(ctx context.Context) {
+		if err := s.recoverLifetimes(ctx); err != nil {
+			log.Printf("console: lifetime recovery pass: %v", err)
+		}
+	})
+}
+
+// recoverLifetimes is one pass: the retirements of every kind (those
+// cancelling an allocation first), then the allocations, then the
+// migrations. An error is a listing that failed; a row that could not be
+// settled stays pending for the next pass.
+func (s *Server) recoverLifetimes(ctx context.Context) error {
+	ctx = provision.WithLifetimes(ctx, s.judge)
+	rets, err := s.store.PendingRetirementsCancellingFirst()
+	if err != nil {
+		return fmt.Errorf("pending retirements: %w", err)
+	}
+	for _, r := range rets {
+		r := r
+		_ = s.withAppHost(r.Account, r.App, r.Host, func() error {
+			switch r.Kind {
+			case retireOrphan:
+				s.recoverOrphanLocked(ctx, r)
+			case retireNormal, retireCleanup:
+				s.recoverRetirementLocked(ctx, r) // lifetimes_retire.go
+			default:
+				s.lifetimeLogHourly("retirement-kind "+r.OpID, "console: lifetime recovery: retirement %s of %s is of kind %s, which this console does not know; it stays pending", r.OpID, r.Host, r.Kind)
+			}
+			return nil
+		})
+	}
+	allocs, err := s.store.PendingAllocations()
+	if err != nil {
+		return fmt.Errorf("pending allocations: %w", err)
+	}
+	for _, a := range allocs {
+		a := a
+		_ = s.withAppHost(a.Account, a.App, a.Host, func() error {
+			s.recoverAllocationLocked(ctx, a)
+			return nil
+		})
+	}
+	migs, err := s.store.PendingMigrations()
+	if err != nil {
+		return fmt.Errorf("pending migrations: %w", err)
+	}
+	for _, m := range migs {
+		m := m
+		_ = s.withAppHost(m.Account, m.App, m.Host, func() error {
+			s.recoverMigrationLocked(ctx, m)
+			return nil
+		})
+	}
+	return nil
+}
+
+// recoverOrphanLocked is the orphan branch of the retirement table: a
+// successor slot voids it; the slot already retired by it commits it once
+// any body under the key is gone; the captured live slot (pred) runs O1;
+// anything else stays pending.
+func (s *Server) recoverOrphanLocked(ctx context.Context, r Retirement) {
+	if err := s.admit(r.Host, r.OpID); err != nil {
+		s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s waits: %v", r.OpID, r.Host, err)
+		return
+	}
+	obs, err := s.classifyLocked(ctx, r.Account, r.App, r.Host)
+	if err != nil {
+		s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s stays pending: %v", r.OpID, r.Host, err)
+		return
+	}
+	slot := obs.Slot
+	owned := slotOwnedBy(slot, r.Account, r.App)
+	succ := slot != nil && (slot.Incarnation > r.Incarnation || !owned)
+	pred := owned && slot.Incarnation == r.Incarnation && slot.State == provision.SlotLive && slot.Intent == r.SlotIntent
+	retired := owned && slot.Incarnation == r.Incarnation && slot.State == provision.SlotRetired
+	switch {
+	case succ:
+		_ = s.settleRetirement(r, lifetimeVoid, nil)
+	case retired:
+		if err := s.deleteUnderRetiredSlot(ctx, r, true); err != nil {
+			s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s: remove the body under the retired slot: %v (pending)", r.OpID, r.Host, err)
+			return
+		}
+		_ = s.settleRetirement(r, lifetimeCommitted, nil)
+	case pred:
+		_ = s.orphanStepsLocked(ctx, r)
+	default:
+		s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s: the slot is neither its own nor a successor (%+v); it stays pending", r.OpID, r.Host, slot)
+	}
+}
+
+// recoverAllocationLocked is the allocation table, first matching branch:
+//
+//   - unreadable: pending;
+//   - a successor slot (a later incarnation, or N held by another key or
+//     another intent): superseded;
+//   - the app lifetime that authorised the allocation is gone (no apps row,
+//     another lifetime, trashed, or the store's trash marker): the
+//     allocation's own slot is retired as an orphan cancelling it, in one
+//     transaction; with no slot of its own it is void;
+//   - its slot and a record at N under this key: committed;
+//   - its slot and a stale or corrupt body: step 5 on the current ETag, then
+//     6 and 7;
+//   - its slot and no record: 6 and 7;
+//   - in the three branches above, first the previous owner's stale body
+//     the create planned to remove (Allocation.PrevOwnerKey), observed
+//     afresh: pending until it is gone;
+//   - no slot and no predecessor, or the predecessor still there: step 4
+//     onward;
+//   - anything else: pending, logged once an hour.
+//
+// A branch that wrote a step classifies again (bounded), so the next step is
+// chosen from what is there now, never from memory.
+func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
+	logKey := "allocation " + a.OpID
+	if err := s.admit(a.Host, a.OpID); err != nil {
+		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s waits: %v", a.OpID, a.Host, err)
+		return
+	}
+	for round := 0; round < 3; round++ {
+		obs, err := s.classifyLocked(ctx, a.Account, a.App, a.Host)
+		if err != nil {
+			s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s stays pending: %v", a.OpID, a.Host, err)
+			return
+		}
+		slot := obs.Slot
+		if allocationSuperseded(slot, a) {
+			_ = s.settleAllocation(a, lifetimeSuperseded, nil)
+			return
+		}
+		alive, err := s.allocationAppAlive(ctx, a)
+		if err != nil {
+			s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: read the app: %v (pending)", a.OpID, a.Host, err)
+			return
+		}
+		ours := allocationOwnsSlot(slot, a)
+		if !alive {
+			if ours {
+				if err := s.retireSlotOrphanLocked(ctx, a.Host, slot, obs.SlotETag, a.OpID); err != nil && !errors.Is(err, errLifetimeSettling) {
+					s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: cancel it: %v", a.OpID, a.Host, err)
+				}
+				return
+			}
+			_ = s.settleAllocation(a, lifetimeVoid, nil)
+			return
+		}
+		switch {
+		case ours && obs.Present && obs.Rec != nil && !obs.Rec.Retired && obs.Rec.Incarnation == a.Incarnation:
+			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
+				return
+			}
+			_ = s.settleAllocation(a, lifetimeCommitted, nil)
+			return
+		case ours && obs.Present:
+			if err := s.allocCleanLocked(ctx, a, obs.ETag, createPlan{}); err != nil {
+				return
+			}
+			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
+				return
+			}
+			_, _ = s.allocRecordLocked(ctx, a)
+			return
+		case ours:
+			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
+				return
+			}
+			_, _ = s.allocRecordLocked(ctx, a)
+			return
+		case (slot == nil && a.PredecessorETag == "") || (slot != nil && obs.SlotETag == a.PredecessorETag):
+			if err := s.allocSlotLocked(ctx, a); err != nil {
+				return
+			}
+			continue // the slot is ours now: on from what is there
+		}
+		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: the slot is %+v and the record %v; it stays pending", a.OpID, a.Host, slot, obs.Present)
+		return
+	}
+}
+
+// allocationAppAlive reports whether the app lifetime that authorised a is
+// still the app's: its apps row exists under the same lifetime, untrashed,
+// and the store has no trash marker for it. A read that fails is an error,
+// never an answer.
+func (s *Server) allocationAppAlive(ctx context.Context, a Allocation) (bool, error) {
+	acct, err := s.store.AccountBySqid(a.Account)
+	if err != nil {
+		return false, err
+	}
+	if acct == nil {
+		return false, nil
+	}
+	life, err := s.store.AppLife(acct.ID, a.App)
+	if err != nil {
+		return false, err
+	}
+	marker, err := release.ReadAppTombstone(ctx, s.cfg.Releases, a.Account, a.App)
+	if err != nil {
+		return false, err
+	}
+	return life != nil && life.Lifetime == a.AppLifetime && !life.Trashed() && marker == nil, nil
+}

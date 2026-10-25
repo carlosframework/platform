@@ -464,5 +464,8 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request, p *pendingAction
 	}
 	req.Host = r.Host
 	req.RemoteAddr = r.RemoteAddr
-	s.mux.ServeHTTP(w, req)
+	// Admitted as the held POST's own unit of record work (the callback
+	// path is exempt from the gate; the action it resumes is not), so a
+	// resumed purge or teardown dispatches by the unit like any other.
+	s.serveAdmitted(w, req)
 }

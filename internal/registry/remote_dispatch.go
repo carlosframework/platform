@@ -38,6 +38,8 @@ type remoteRequest struct {
 	TValue         Route
 	Op             string
 	ExpectOp       string
+	Pair           Pair
+	ExpectPair     Pair
 	ToOp           string
 	FromOp         string
 	Account        string
@@ -214,6 +216,12 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		out.Changed, err = r.HandHold(q.Host, q.Status, q.ToOp, q.FromOp)
 	case "ReleaseHold":
 		out.Changed, err = r.ReleaseHold(q.Host, q.Op)
+	case "SetHoldIfSeq":
+		out.Changed, err = r.SetHoldIfSeq(q.Host, q.Status, q.Op, q.ExpectOp, q.Pair)
+	case "ReleaseHoldSeq":
+		out.Changed, err = r.ReleaseHoldSeq(q.Host, q.Op, q.Pair)
+	case "InstallLifetimeIf":
+		out.Changed, err = r.InstallLifetimeIf(q.Host, q.ExpectPair, q.Pair)
 	case "DeleteIfHold":
 		out.Changed, err = r.DeleteIfHold(q.Host, q.Op)
 	case "DeleteIfHoldWithTimers":

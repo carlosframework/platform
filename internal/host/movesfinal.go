@@ -559,7 +559,7 @@ func (f *sourceFinal) parkLocal(ctx context.Context, holder hostclaim.Holder, c 
 				return fmt.Errorf("%w: the inventory claims %s", errFinalChanged, p)
 			}
 		}
-		rec, err := provision.GetRecord(ctx, f.s, f.rec.Account, f.rec.App, host)
+		rec, err := judgedRecord(ctx, f.s, cfg.Judge, f.rec.Account, f.rec.App, host)
 		if err != nil {
 			return fmt.Errorf("re-read the record: %w", err)
 		}
@@ -619,7 +619,7 @@ func (f *sourceFinal) deleteRow(ctx context.Context) error {
 	host, id := f.rec.Host, f.g.ID
 	var err error
 	provision.WithHostHoldLock(host, func() {
-		fresh, e := provision.GetRecord(ctx, f.s, f.rec.Account, f.rec.App, host)
+		fresh, e := judgedRecord(ctx, f.s, cfg.Judge, f.rec.Account, f.rec.App, host)
 		if e != nil {
 			err = fmt.Errorf("re-read the record: %w", e)
 			return
@@ -706,7 +706,7 @@ func (f *sourceFinal) stampParked(ctx context.Context) error {
 		f.w.logTransition(ctx, f.s, pre, *after)
 	}
 	if errors.Is(err, provision.ErrMoveConflict) {
-		fresh, gerr := provision.GetRecord(ctx, f.s, f.rec.Account, f.rec.App, host)
+		fresh, gerr := judgedRecord(ctx, f.s, f.w.cfg.Judge, f.rec.Account, f.rec.App, host)
 		if gerr != nil {
 			return fmt.Errorf("re-read the record: %w", gerr)
 		}

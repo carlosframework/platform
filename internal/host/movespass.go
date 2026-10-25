@@ -274,13 +274,14 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // this runs, in the same agent start. events is the agent's
 // rollout sink, which the move log tells the app's members through (Plan 6
 // Task 3).
-func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink, carry func(ctx context.Context, host, bucket, prefix string) error) {
+func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink, carry func(ctx context.Context, host, bucket, prefix string) error, judge *provision.LifetimeJudge) {
 	dataDir = movesDataDir(dataDir)
 	readyDelta, ok := moveReadyDeltaFromEnv(os.Getenv)
 	if !ok {
 		log.Printf("agent: %s=%q ignored: want a whole number of bytes, 0 or more — keeping the built-in default of %d", moveReadyDeltaEnv, os.Getenv(moveReadyDeltaEnv), defaultMoveReadyDelta)
 	}
 	cfg := moveCfg{
+		Judge:           judge,
 		registerLanding: providers.registerLanding,
 		Region:          strings.TrimSpace(os.Getenv("CARLOS_REGION")),
 		OwnBucket:       hib.Bucket,
@@ -375,6 +376,9 @@ func armOffline(cfg *moveCfg, dataDir string, reg *registry.Registry, svc *activ
 		// landed touches the stage-requested marker, so root re-judges the
 		// now-ready row (registry.SetHold's contract, G10).
 		cfg.ReleaseHold = releaseHeld(reg, holdStageRequester(dataDir))
+		// The offline open and revert release with the pair of the record
+		// they observe (releaseObserved), touching the marker the same way.
+		cfg.ReleaseHoldSeq = releaseHeldSeq(reg, holdStageRequester(dataDir))
 		// The row and the timers the move landed on it, in one
 		// transaction, only while op holds the row.
 		cfg.DeleteIfHold = reg.DeleteIfHoldWithTimers
@@ -703,6 +707,10 @@ func runMovesPass(ctx context.Context, s release.Store) {
 
 // moveCfg carries what the worker needs, injectable for tests.
 type moveCfg struct {
+	// Judge is the box's lifetime judge (newBoxJudge): nil on a claims-on
+	// box. Every pass of the worker runs under provision.WithLifetimes of
+	// it, and every record the worker reads is judged by it.
+	Judge           *provision.LifetimeJudge
 	registerLanding func(context.Context, hostclaim.Observed) error
 	claimRecords    bool   // Captured CARLOS_HOST_CLAIM, independent of the moves switch.
 	Region          string // this box's placement code, "" included (the home)
@@ -913,7 +921,11 @@ type moveCfg struct {
 	// landFault and parkFault are test seams: the landing's crash points
 	// and the park engine's (park.Engine.After). Nil in production.
 	landFault func(point string) error
-	parkFault func(step string) error
+	// beforeOfflineRelease is the tests' pause under reconcileMu and the
+	// host's hold lock, just before an offline release observes the record
+	// (releaseObserved). Nil in production.
+	beforeOfflineRelease func(host string)
+	parkFault            func(step string) error
 
 	// The source's finalization (§7.9 step 3, movesfinal.go). DeleteHeld
 	// deletes this box's row and its timers rows in one transaction, only
@@ -1008,6 +1020,13 @@ type moveCfg struct {
 	// hold the row. The caller holds provision.WithHostHoldLock.
 	ReleaseHold  func(host, op string) (bool, error)
 	DeleteIfHold func(host, op string) (bool, error)
+	// ReleaseHoldSeq opens a row held by op and writes the releasing
+	// transition's lifetime pair with the ready status
+	// (registry.ReleaseHoldSeq through releaseHeldSeq, touching the
+	// stage-requested marker when it landed): the offline open and revert
+	// release through it from the record they observe (self-serve moves
+	// plan 1 Task 7). The caller holds provision.WithHostHoldLock.
+	ReleaseHoldSeq func(host, op string, pair registry.Pair) (bool, error)
 	// Registry is this box's registry: TimersFor, ReplaceTimers,
 	// SetNextDue, SetReplication and Get.
 	Registry *registry.Registry
@@ -1074,11 +1093,14 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	// pass with work acts only on its own walk of the bucket, below, as
 	// before the index (S3 change-index design §4.3, final review R1
 	// finding 1). A pass with none skips the walk.
-	idle := w.movesIdle(ctx, s)
+	idle := w.movesIdle(ctx, s, w.cfg.Judge)
 	cfg := w.cfg
 	if cfg.claimRecords {
 		ctx = provision.WithRecordSequence(ctx)
 	}
+	// Claims off, the pass reads and updates records under the box's
+	// judge, sequenced (nil on a claims-on box: unchanged).
+	ctx = provision.WithLifetimes(ctx, cfg.Judge)
 	if cfg.Enabled {
 		// The pages the outbox and the index keep undelivered are sent again
 		// first, before any record or fleet read (movespaging.go, fix round
@@ -1094,8 +1116,9 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	}
 	// Strict returns exactly ListAllRecords' records and errors, plus the
 	// hosts whose record did not decode, which the offline keep view keeps.
+	// Judged, a record its slot no longer vouches for is not listed.
 	w.walkedIdle = false
-	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, s)
+	recs, unreadable, err := provision.ListAllRecordsStrictJudged(ctx, s, cfg.Judge)
 	if err != nil {
 		return fmt.Errorf("moves: list records: %w", err)
 	}
@@ -1304,12 +1327,13 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 // none it cannot decode, and this worker holds no move state of its own. Any
 // doubt is work: the pass walks the bucket. A move started by a write whose
 // bump failed waits for the backstop rebuild (or for any pass that walks).
-func (w *movesWorker) movesIdle(ctx context.Context, s release.Store) bool {
+// The snapshot is listed under the pass's judge, as the walk is.
+func (w *movesWorker) movesIdle(ctx context.Context, s release.Store, judge *provision.LifetimeJudge) bool {
 	vs, _, ok := viewStore(ctx, s)
 	if !ok || !w.walkedIdle {
 		return false
 	}
-	recs, unreadable, err := provision.ListAllRecordsStrict(ctx, vs)
+	recs, unreadable, err := provision.ListAllRecordsStrictJudged(ctx, vs, judge)
 	if err != nil || len(unreadable) > 0 || slices.ContainsFunc(recs, func(r provision.Record) bool { return r.Move != nil }) {
 		return false
 	}

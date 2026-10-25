@@ -242,6 +242,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if err != nil {
 		log.Fatalf("agent: host claims: %v", err)
 	}
+	// The box's lifetime judge, built once and shared by every consumer of
+	// instance records below (newBoxJudge): nil with host claims on.
+	boxJudge := newBoxJudge(claimEntryEnv(claimCtx))
+	// The lifetimes switch the edges file publishes the pair under is the
+	// judge's own reading of the host-claim switch (!hostwrite.Enabled),
+	// taken from the judge so the two can never disagree.
+	lifetimes := boxJudge != nil
 	dd := dataDir()
 	regPath := peekRegistryPath(args, dd)
 	// A second handle on the same registry file the edge opens — the registry
@@ -606,8 +613,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				// comes before the latch).
 				wireSeedPlacement(eb, claims.Writes.Enabled, seedDataOpener(cfg.Bucket, cfg.Region),
 					func() (release.Store, error) { return openDeployStore(context.Background()) },
-					seedBox{Fence: svc, Prefix: cfg.Prefix, Swept: seedSweptAtStart.Load, NextFenceGen: fenceGenerations(reg)})
-				armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr))
+					seedBox{Fence: svc, Prefix: cfg.Prefix, Swept: seedSweptAtStart.Load, NextFenceGen: fenceGenerations(reg), Judge: boxJudge})
+				armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr), boxJudge)
 				// carlos run's worker, armed with the moves pass as it was
 				// before the startup moved to the background (#281). Its
 				// passes ride the converge and instances loops, which the
@@ -615,7 +622,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				// latch: no run is picked up before the startup sweep has
 				// stopped a previous agent's leftover units, the cmd units
 				// among them.
-				armRunsPass(svc, reg, dd, rolloutSink)
+				armRunsPass(svc, reg, dd, rolloutSink, boxJudge)
 				// The db-reads loop (db region forward spec §7.1): armed
 				// only on a box that can serve; it takes nothing until a
 				// console asks.
@@ -809,7 +816,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			go recordViewBackstopLoop(agentCtx, v)
 		}
 		go adoptLoop(reg, svc, sd, claims.Writes)
-		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, claims.Providers.Provision)
+		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, claims.Providers.Provision)
 		if logSink != nil {
 			go logshipLoop(logSink, status.Label(readMachineID()))
 		}
@@ -821,12 +828,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// sees them (cfg.HostWrites.Enabled, set by configureWakeClaims).
 		buildStateClaims := cfg != nil && cfg.HostWrites.Enabled
 		collectBuildStates := func() (map[string]status.BuildStatePins, error) { return buildStatePins(reg, buildStateClaims) }
-		go statusLoop(reg, svc, collectBuildStates)
+		go statusLoop(reg, svc, collectBuildStates, boxJudge)
 		// The memory early-warning (memory-pressure spec §2.4): per box, gated
 		// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 		go memwatchLoop()
 		go domainsLoop(reg, peekAcmeCache(args), claims.Writes.Enabled)
-		go instancesLoop(reg, claims.Writes, bs, claims.Providers.Provision)
+		go instancesLoop(reg, claims.Writes, bs, boxJudge, claims.Providers.Provision)
 		// The deployment-global election, armed BEFORE the loops it gates so a
 		// single-box deployment is holding well before their first tick (a
 		// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
@@ -835,9 +842,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if claims.Writes.Enabled {
 			stopHousekeeper = startHousekeeper()
 		}
-		go retentionLoop(reg, collectBuildStates)
+		go retentionLoop(reg, collectBuildStates, boxJudge)
 		go registrySnapshotLoop(reg)
-		go edgesFileLoop(reg, servingBuildOf(svc))
+		go edgesFileLoop(reg, lifetimes, servingBuildOf(svc))
 		// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
 		// with CARLOS_REGION_HA on. See boxrecord.go.
 		go boxRecordLoop()
@@ -852,7 +859,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// own loop for mintMeshKeyLoop's exact reason, and dormant on every box
 		// today: CARLOS_STEERING_ZONE_ID unset means one log line at arm and
 		// nothing else, ever. See steering_loop.go.
-		go steeringLoop()
+		go steeringLoop(boxJudge)
 		// The sweep reads the registry only through this closure — the stamped
 		// bespoke units to sample beside the carlos- ones, re-read each tick.
 		go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) }, alerts)
@@ -1691,6 +1698,14 @@ func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry
 	defer reconcileMu.Unlock()
 	start := auth.passBegin()
 	defer auth.passEnd() // after the sidecar pass's writes too
+	// Claims off, the pass judges every record by the box's judge and its
+	// record writes run judged and sequenced (nil claims on: unchanged). A
+	// held row whose own record is gone is deleted only while its op holds
+	// it, with the move's timers.
+	ctx = provision.WithLifetimes(ctx, cfg.Judge)
+	if cfg.DeleteIfHold == nil && reg != nil {
+		cfg.DeleteIfHold = reg.DeleteIfHoldWithTimers
+	}
 	// With the change index armed, the record walks below read the record
 	// view's snapshot, refreshed here under reconcileMu so a pass's snapshot
 	// is never older than the previous pass's (S3 change-index design §4.3).
@@ -3013,8 +3028,9 @@ func (d *fastDeps) indexTick(ctx context.Context, now time.Time, obs map[string]
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in fastTick/fastMembers, which are tested.
-func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config, serialNotify chan<- struct{}, bs *buildStates, configure ...func(*provision.ReconcileConfig)) {
-	ctx := context.Background()
+func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config, serialNotify chan<- struct{}, bs *buildStates, judge *provision.LifetimeJudge, configure ...func(*provision.ReconcileConfig)) {
+	// Every pass this loop runs carries the box's judge (newBoxJudge).
+	ctx := provision.WithLifetimes(context.Background(), judge)
 	store, err := openDeployStore(ctx)
 	if err != nil {
 		declinedHoldsStay("no deploy store")
@@ -3126,7 +3142,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	legs := &passLegs{store: store, reg: reg, pub: pub, optDir: optDir, restart: restart, opts: opts,
 		priv: priv, dd: dd, svc: svc, writes: writes, bs: bs,
 		cfg: func() provision.ReconcileConfig {
-			return configuredClaimProvision(provisionTickConfig(os.Getenv), configure)
+			return boxProvisionConfig(judge, configure)
 		}}
 	d.fullPass = legs.full
 	// The change index (S3 change-index design §4.5): an index-only change
@@ -3415,6 +3431,15 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	return cfg
 }
 
+// boxProvisionConfig is one reconcile pass's Config on this box:
+// provisionTickConfig from the environment, the claim configuration, and the
+// box's lifetime judge (newBoxJudge; nil with host claims on).
+func boxProvisionConfig(judge *provision.LifetimeJudge, configure []func(*provision.ReconcileConfig)) provision.ReconcileConfig {
+	cfg := configuredClaimProvision(provisionTickConfig(os.Getenv), configure)
+	cfg.Judge = judge
+	return cfg
+}
+
 // resolveHost is the production DNS seam: the default resolver with a hard
 // 3s timeout, so one dead nameserver can't stall a whole reconcile pass.
 func resolveHost(host string) ([]string, error) {
@@ -3660,14 +3685,15 @@ func domainsDuty(pass func(context.Context) error) housekeeperDuty {
 // already had a store+reg in scope) — that coupled binding materialization
 // to PLATFORM_APPS_DOMAIN being set, which has nothing to do with fleets;
 // this loop has no such gate and shares the same store already opened above.
-func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildStates, configure ...func(*provision.ReconcileConfig)) {
-	ctx := context.Background()
+func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildStates, judge *provision.LifetimeJudge, configure ...func(*provision.ReconcileConfig)) {
+	// Every pass this loop runs carries the box's judge (newBoxJudge).
+	ctx := provision.WithLifetimes(context.Background(), judge)
 	store, err := openDeployStore(ctx)
 	if err != nil {
 		log.Printf("agent: instances loop disabled: %v", err)
 		return
 	}
-	cfg := configuredClaimProvision(provisionTickConfig(os.Getenv), configure)
+	cfg := boxProvisionConfig(judge, configure)
 	backfill := newClaimBackfill(writes, store, cfg.ReleasePub, os.Getenv("CARLOS_DEPLOYMENT_BUCKET"))
 	log.Printf("agent: instances loop armed (5min + jitter), region %q pools %v", cfg.Region, cfg.Pools)
 	// Platform-only: a fleet box (CARLOS_FLEET set) never reads other
@@ -3748,7 +3774,7 @@ func offlineReassertLoop(ctx context.Context, s release.Store) {
 // silently, until the day it wins the lease (housekeeper.go). On a
 // single-box deployment the holder is always this box, so the behaviour is
 // unchanged.
-func retentionLoop(reg *registry.Registry, buildStates func() (map[string]status.BuildStatePins, error)) {
+func retentionLoop(reg *registry.Registry, buildStates func() (map[string]status.BuildStatePins, error), judge *provision.LifetimeJudge) {
 	ctx := context.Background()
 	// Platform boxes only (spec F6). Retention prunes the PLATFORM's release
 	// objects — a customer's box scheduling deletes of them was already wrong
@@ -3796,7 +3822,9 @@ func retentionLoop(reg *registry.Registry, buildStates func() (map[string]status
 	// that is halfway through its deletes when renewal fails must stop, not
 	// finish against a lock another box now owns (housekeeper.go).
 	prune := housekeeperDuty{"retention pass", func(ctx context.Context) error {
-		return retentionPass(ctx, store, reports, pub, reg)
+		// The box's judge: a record its slot no longer vouches for pins
+		// no build (appRecords).
+		return retentionPass(provision.WithLifetimes(ctx, judge), store, reports, pub, reg)
 	}}
 	delay := time.Minute
 	for {
@@ -3982,8 +4010,9 @@ func upstreamStates() map[string][]status.UpstreamState {
 // logging that every 5 minutes forever would bury the log in noise. Any
 // OTHER acquire error (a real S3/credential problem) is logged, same as any
 // other tick failure.
-func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func() (map[string]status.BuildStatePins, error)) {
-	ctx := context.Background()
+func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func() (map[string]status.BuildStatePins, error), judge *provision.LifetimeJudge) {
+	// The status tick runs under the box's judge like every other pass.
+	ctx := provision.WithLifetimes(context.Background(), judge)
 	// bucket is read for the lease key alone (lease.Acquire below), which a
 	// fleet box never reaches: shouldSkipPublisherElection short-circuits the
 	// election before it, and a fleet box is the only shape that gets a store
@@ -4864,6 +4893,8 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		log.Fatalf("adopt: host claims: %v", err)
 	}
 	claimsEnabled := hostwrite.Enabled(claimEntryEnv(claimCtx))
+	// Root's lifetime judge (newBoxJudge), for its restart readers.
+	rootJudge := newBoxJudge(claimEntryEnv(claimCtx))
 	var claims *ClaimWiring
 	if !claimsEnabled {
 		// Keep the flag-off startup effects in their old order:
@@ -5018,7 +5049,7 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// parsed below and is fatal when unusable. A restart request must not fail
 	// on a key it never needs.
 	if *restartOnly {
-		logRestartRequestError(productionRestartRequestPass(ctx, store, claims.Writes, func() error {
+		logRestartRequestError(productionRestartRequestPass(ctx, store, claims.Writes, rootJudge, func() error {
 			routes, err := reg.List()
 			if err != nil {
 				log.Fatalf("adopt: list routes: %v", err)
@@ -5071,7 +5102,7 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// with an unstageable release would otherwise never reach this line — and
 	// a wedged instance is most worth cycling precisely on a box where
 	// something else is already wrong.
-	logRestartRequestError(productionRestartRequestPass(ctx, store, claims.Writes, func() error {
+	logRestartRequestError(productionRestartRequestPass(ctx, store, claims.Writes, rootJudge, func() error {
 		if routes, err := reg.List(); err != nil {
 			log.Printf("adopt: list routes for the restart pass: %v", err)
 		} else {

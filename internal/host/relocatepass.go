@@ -167,7 +167,7 @@ func channelRelease(store release.Store, pub ed25519.PublicKey) func(context.Con
 		if err != nil || obs.Absent || obs.Claim.Holder == nil {
 			return "", errors.Join(err, hostrelocate.ErrRefused)
 		}
-		rec, err := provision.GetRecord(ctx, store, obs.Claim.Holder.Account, obs.Claim.Holder.App, host)
+		rec, err := judgedRecord(ctx, store, provision.JudgeFrom(ctx), obs.Claim.Holder.Account, obs.Claim.Holder.App, host)
 		if err != nil {
 			return "", err
 		}

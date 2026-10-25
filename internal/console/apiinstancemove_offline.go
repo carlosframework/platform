@@ -731,7 +731,7 @@ func (s *Server) offlineBegin(w http.ResponseWriter, r *http.Request, d offlineD
 		// lock goes stale and frees itself.
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer rcancel()
-		if cur, rerr := provision.GetRecord(rctx, s.cfg.Releases, d.acct.Sqid, d.app, host); rerr == nil && cur.Move.Offline() && cur.Move.ID == id {
+		if cur, _, rerr := s.readRecord(rctx, d.acct.Sqid, d.app, host); rerr == nil && cur.Move.Offline() && cur.Move.ID == id {
 			got, err = cur, nil
 		}
 	}
@@ -823,7 +823,7 @@ func (s *Server) offlineTakeLock(ctx context.Context, d offlineDoor, id string) 
 	if time.Since(held.At) < offlineLockGrace {
 		return busy
 	}
-	other, err := provision.GetRecord(ctx, s.cfg.Releases, held.Account, held.App, held.Host)
+	other, _, err := s.readRecord(ctx, held.Account, held.App, held.Host)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:

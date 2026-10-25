@@ -79,7 +79,7 @@ func (s *Server) runGate(w http.ResponseWriter, r *http.Request) (runCall, bool)
 // runOf is the record's run when it is c.id, nil otherwise (the record is
 // gone, or names another run). A read failure is an error.
 func (s *Server) runOf(ctx context.Context, c runCall) (*provision.RunState, error) {
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, c.acct.Sqid, c.app, c.host)
+	rec, _, err := s.readRecord(ctx, c.acct.Sqid, c.app, c.host)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

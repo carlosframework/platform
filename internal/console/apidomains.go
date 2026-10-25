@@ -212,7 +212,7 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 		}
 		return route, true
 	}
-	recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
+	recs, _, err := s.listRecords(ctx, acct.Sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: api domains route default %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read this app's instances")
@@ -453,7 +453,9 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		res, ref := s.attachDomainAs(ctx, acct, app, host, in.Kind, in.Channel, principal, in.Platform, message)
 		if ref != nil {
 			setNoCapacityRetryAfter(w, ref)
-			jsonError(w, ref.Status, ref.Msg)
+			// The app gone under the lifetime create's lock is the
+			// family's byte-identical 404.
+			writeDoorRefusalJSON(w, r, ref)
 			return
 		}
 		route := res.Claim.Route
@@ -982,6 +984,12 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// Admitted on, the claim read, the record and the claim release run
+	// inside the app lock and the hostname exclusion that every attach of
+	// the hostname holds from its claim to its record (lifetimes.go).
+	if lifetimesUnit(ctx) {
+		defer s.lockAppHost(acct.Sqid, app, host)()
+	}
 	// The first-route half (#82): a claim with an empty Route minted the
 	// app's own primary route via a declared provision record, and that
 	// record must go BEFORE the claim — the mirror of attach's claim-then-
@@ -991,8 +999,21 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	// another owner's, an alias) skips it silently and DetachClaim's own
 	// neutrality answers as before.
 	if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
-		cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
-		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, cur.RecordIncarnation); err != nil {
+		cur.Account == acct.Sqid && cur.App == app && cur.Route == "" && lifetimesUnit(ctx) {
+		// Admitted on: the record retires through its tombstone inside the
+		// two locks held above (domainattach.go detachRetireLocked).
+		ref, err := s.detachRetireLocked(ctx, acct.Sqid, app, host)
+		if err != nil {
+			log.Printf("console: api domains detach %s/%s %s: record delete: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
+			return
+		}
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+	} else if err == nil && cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
+		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, cur.RecordIncarnation, retireAny); err != nil {
 			if accepted, ok := claimRetireAcceptedOf(err); ok {
 				s.audit(acct, app, principal, "domain-detach", "detach of hostname "+host+" accepted, operation "+accepted.operation+" (cli)")
 				s.bumpSerial(ctx)

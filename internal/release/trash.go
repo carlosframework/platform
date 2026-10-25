@@ -193,12 +193,49 @@ func purgeReady(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app s
 // and no future guard added inside this function has to reach for
 // time.Now() behind the tests' backs.
 func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, now time.Time) error {
-	return purgeApp(ctx, s, pub, acct, app, nil)
+	return purgeApp(ctx, s, pub, acct, app, nil, nil)
+}
+
+// PurgeAppGuards is every guard PurgeAppIfTrashedAt applies, and nothing
+// else: the marker (and, when wantDeletedAt is not zero, its clock), the
+// release key, the production flag and the store-estate guard (self-serve
+// moves plan 1, Task 4). The console's lifetime purge asks it before any
+// lifetime step, so a purge these guards refuse retires nothing. now is the
+// caller's clock seam, as for PurgeApp.
+func PurgeAppGuards(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, wantDeletedAt, now time.Time) error {
+	if err := purgeReady(ctx, s, pub, acct, app, trashedAtCheck(acct, app, wantDeletedAt)); err != nil {
+		return err
+	}
+	return purgeStoreGuard(ctx, s, acct, app)
+}
+
+// PurgeAppExcept is PurgeAppIfTrashedAt (a zero wantDeletedAt checks no
+// clock) whose sweep leaves every key keep reports: the console's lifetime
+// purge has already retired the instance records through their own protocol
+// and keeps the sweep off those keys. The guards run again first, and the
+// marker still goes last.
+func PurgeAppExcept(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, wantDeletedAt, now time.Time, keep func(key string) bool) error {
+	return purgeApp(ctx, s, pub, acct, app, trashedAtCheck(acct, app, wantDeletedAt), keep)
+}
+
+// trashedAtCheck is PurgeAppIfTrashedAt's clock check, or nil for a zero
+// wantDeletedAt.
+func trashedAtCheck(acct, app string, wantDeletedAt time.Time) func(*AppTombstone) error {
+	if wantDeletedAt.IsZero() {
+		return nil
+	}
+	return func(t *AppTombstone) error {
+		if t.DeletedAt.Unix() != wantDeletedAt.Unix() {
+			return fmt.Errorf("release: %s/%s was trashed at %s, not %s: %w", acct, app,
+				t.DeletedAt.UTC().Format(time.RFC3339), wantDeletedAt.UTC().Format(time.RFC3339), ErrTrashClockMismatch)
+		}
+		return nil
+	}
 }
 
 // purgeApp is PurgeApp's body with purgeReady's optional check threaded
-// through. Everything below the precondition call is PurgeApp as it was.
-func purgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, check func(*AppTombstone) error) error {
+// through, and keep (nil keeps nothing) naming keys the sweep leaves.
+func purgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, check func(*AppTombstone) error, keep func(string) bool) error {
 	// The preconditions live in purgeReady so that the console's purge door,
 	// which must satisfy them BEFORE it tears an object store down, checks the
 	// same list this function does. One list, one place: a guard added there is
@@ -206,6 +243,14 @@ func purgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 	if err := purgeReady(ctx, s, pub, acct, app, check); err != nil {
 		return err
 	}
+	if err := purgeStoreGuard(ctx, s, acct, app); err != nil {
+		return err
+	}
+	return purgeSweep(ctx, s, acct, app, keep)
+}
+
+// purgeStoreGuard is the store-estate guard of purgeApp.
+func purgeStoreGuard(ctx context.Context, s Store, acct, app string) error {
 	prefix := appPrefix(acct, app)
 	// An object store with backend estate refuses the purge outright (objstore
 	// spec §9): auto-purge runs on BOXES, boxes hold no backend authority, and
@@ -268,6 +313,13 @@ func purgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 			return fmt.Errorf("%s/%s: %w", acct, app, ErrStoreProvisioned)
 		}
 	}
+	return nil
+}
+
+// purgeSweep is purgeApp's destruction: every key of the app but those keep
+// reports, the trash marker last.
+func purgeSweep(ctx context.Context, s Store, acct, app string, keep func(string) bool) error {
+	prefix := appPrefix(acct, app)
 	marker := AppTombstoneKey(acct, app)
 	keys, err := s.List(ctx, prefix)
 	if err != nil {
@@ -297,6 +349,9 @@ func purgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 	for _, key := range keys {
 		if key == marker {
 			continue // last, below
+		}
+		if keep != nil && keep(key) {
+			continue // the caller retired it its own way
 		}
 		if err := s.Delete(ctx, key); err != nil {
 			return fmt.Errorf("release: purge %s: %w", key, err)

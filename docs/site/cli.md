@@ -2498,6 +2498,44 @@ carlos system legacy-routes assign says which account and app the routes an oper
 carlos system legacy-routes assign --name shop --to bac/shop
 ```
 
+#### Instance lifetimes
+
+carlos system lifetimes cutover switches a console without host claims onto instance lifetimes. It is done once per deployment, and it cannot be undone. Every box must run a release that knows about lifetimes first.
+
+Roll the boxes before the console. Until the console rolls, an older console may rewrite an instance record without its sequence field, record_seq. That is the exposure the deployment has today, and it ends when the console rolls.
+
+An older box, one whose release does not publish lifetimes-1, must never be started, restarted or rolled back into the fleet once control/lifetimes-cutover.json exists.
+
+Run it in this order:
+
+1. Stop the old console. An older console must never run beside this one, and must never be started again once the cutover has begun.
+2. Start the new console.
+3. Run the command, and read its output until it says on.
+
+```sh
+carlos system lifetimes cutover
+```
+
+The console writes control/lifetimes-cutover.json and at once stops taking changes of every kind. While it switches on instance lifetimes, every change made through the console answers 503 "the console is switching on instance lifetimes. try again in a minute". That covers changes to instances, deploys and promotions, invites and account actions, from the CLI and from the browser. Reads keep working. The refusal lasts at least a minute. It lasts longer while changes the console took before the marker are still finishing, and the command prints how many are left:
+
+```text
+instance lifetimes: switching on; 2 unit(s) of earlier work still finishing
+```
+
+A minute after the last of that work ends, lifetimes are on:
+
+```text
+instance lifetimes: on since 2026-10-22T12:01:30Z
+```
+
+The command asks again every 5 seconds until lifetimes are on. Running it again is safe: it only reports how far the console has got. With --no-wait it prints the state once and returns.
+
+While the console starts, until it has read the marker, every page answers 503 "the console is starting. try again in a minute". This is usually over in a moment.
+
+A console that restarts after the cutover waits a minute after its own start before it turns lifetimes on again. A marker written by hand closes the console to changes within 10 seconds. If the marker exists but cannot be read, the command says so; repair control/lifetimes-cutover.json by hand. A console with host claims has no lifetimes, and refuses the command.
+
+Operators only.
+
 #### Box and group roles
 
 carlos system box role says whether new instances may be placed on a box. A box with the default role can take them. A legacy or platform box keeps the instances it has and takes no new ones: no new instance, relocation or move lands on it. carlos system group role sets the role of every box a region's group has enrolled, and of every box it enrolls later. Both work only on a console with region HA on.

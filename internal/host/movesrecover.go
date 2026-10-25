@@ -211,7 +211,7 @@ func (w *movesWorker) recoverSource(ctx context.Context, s release.Store, rec pr
 		if err != nil || !advanced {
 			return err
 		}
-		fresh, err := provision.GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+		fresh, err := judgedRecord(ctx, s, w.cfg.Judge, rec.Account, rec.App, rec.Host)
 		if err != nil {
 			return fmt.Errorf("re-read the record: %w", err)
 		}
@@ -379,7 +379,7 @@ func sourceStamp(c *hostclaim.Claim) (uint64, error) {
 // write: the record, read fresh, must still be this rollback with the
 // source at phase. It reads the record only.
 func (r *recoverRun) stillAt(ctx context.Context, phase string) error {
-	fresh, err := provision.GetRecord(ctx, r.s, r.rec.Account, r.rec.App, r.rec.Host)
+	fresh, err := judgedRecord(ctx, r.s, r.cfg().Judge, r.rec.Account, r.rec.App, r.rec.Host)
 	if err != nil {
 		return fmt.Errorf("re-read the record: %w", err)
 	}

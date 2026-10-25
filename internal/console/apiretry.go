@@ -80,7 +80,7 @@ var (
 // book owes a save, and no grant clears anything until it lands
 // (errRetryUnsaved).
 func (s *Server) retryHostBuild(ctx context.Context, acct *Account, app, host string) (heldRestriction, error) {
-	if _, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+	if _, _, err := s.readRecord(ctx, acct.Sqid, app, host); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return heldRestriction{}, errRetryNoRecord
 		}

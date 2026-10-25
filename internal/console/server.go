@@ -746,6 +746,12 @@ type Config struct {
 	// every registry has been scanned clean (the rollout steps). The expiry
 	// pass runs either way, so apps created while it was on still expire.
 	TemporaryApps bool
+	// LifetimesMigrate turns on the incarnation migration pass
+	// (CARLOS_LIFETIMES_MIGRATE=1, lifetimes_migrate.go): fieldless records
+	// move into slot-governed lifetimes. Off by default, and switched on
+	// only once every box of the deployment runs a binary that refuses to
+	// write over a migration's marker (boxes roll before the console).
+	LifetimesMigrate bool
 	// StoreOperators are the addresses allowed to drive the GRANT door, and
 	// only that one (CARLOS_STORE_OPERATORS). Its own list rather than
 	// console ownership on purpose: granting CREATES backend estate and
@@ -887,6 +893,13 @@ type Server struct {
 	claimBackendObserver   func(backendEvent)          // fixture recorder only
 	claimEntries           claimInventory
 	claimWorkers           map[string]func(context.Context)
+	// The lifetimes cutover (lifetimes_cutover.go): the judge a claims-off
+	// unit admitted on runs under (nil on a host-claim console), the
+	// admission gate, and whether the claims-off app materialisation has run
+	// in its first admitted iteration.
+	judge            *provision.LifetimeJudge
+	cutover          *cutoverGate
+	appsMaterialized atomic.Bool
 	// The console's move pass (movesrecovery.go): its clock (nil is
 	// time.Now; a TEST SEAM) and when each close was first seen due.
 	movesClock    func() time.Time
@@ -1179,6 +1192,15 @@ type Server struct {
 	// (applocks.go). Zero values are ready.
 	appLocks  keyedLocks
 	acctLocks keyedLocks
+	// hostLocks is withHostname's refcounted mutex per hostname
+	// (lifetimes.go), and lifetimeLogged the last time each hourly lifetime
+	// log line was written, pruned past two hours. Zero values are ready.
+	hostLocks      keyedLocks
+	lifetimeLogged sync.Map
+	// The trash sweep's clock (lifetimes_purge.go) and the box floor
+	// watch's memory (lifetimes_floor.go).
+	trashSweepState
+	lifetimesFloorState
 	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
 	// drive lease expiry with it; nothing in production sets it.
 	relayNow func() time.Time
@@ -1668,7 +1690,25 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 			return nil, err
 		}
 	}
-	materializeQuietly(context.Background(), cfg.Releases, st, cfg.HostClaim)
+	// A host-claim console converges its app rows here, as it always has. A
+	// claims-off console converges accounts here and its app rows in the
+	// first admitted iteration of the lifetimes cutover watch, so no listing
+	// runs before the admission gate has a state (lifetimes_cutover.go).
+	if cfg.HostClaim {
+		materializeQuietly(context.Background(), cfg.Releases, st, cfg.HostClaim)
+	} else {
+		if _, err := MaterializeAccounts(context.Background(), cfg.Releases, st); err != nil {
+			log.Printf("console: could not materialize accounts from the bucket: %v", err)
+		}
+		s.judge = provision.NewLifetimeJudge()
+	}
+	// The admission gate starts unknown; the first marker read happens here,
+	// so a console that can read its bucket starts in before or draining.
+	// The watcher repeats it every 10 seconds.
+	s.cutover = newCutoverGate(lifetimesNow)
+	if s.lifetimesGoverned() {
+		s.readCutoverAtStart(context.Background())
+	}
 	// The pre-accounts backfill: operators become owners of ops, every granted
 	// app name is claimed there, and non-operator grant holders are left out
 	// and REPORTED — a per-app grant was never authority over ops. Additive and
@@ -1779,7 +1819,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, s.cfg.Origin+redirectTarget(r.URL), code)
 		return
 	}
-	s.mux.ServeHTTP(w, r)
+	// Every claims-off request is a unit of record work, admitted by the
+	// lifetimes cutover gate before the mux sees it (lifetimes_cutover.go).
+	s.serveAdmitted(w, r)
 }
 
 // redirectTarget is the path and query to hang off Origin: the request's own
@@ -3792,7 +3834,7 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.Releases != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
-		recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, p.AppName, instanceListMax)
+		recs, _, err := s.listRecords(ctx, acct.Sqid, p.AppName, instanceListMax)
 		cancel()
 		if err == nil {
 			for _, rec := range recs {

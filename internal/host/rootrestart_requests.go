@@ -11,6 +11,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootparticipation"
 	"github.com/carlosframework/platform/internal/rootstate"
@@ -27,7 +28,7 @@ type rootRestartRequests struct {
 }
 
 // runAdoptUnderRootRelease owns release exclusion for both call sites.
-func productionRestartRequestPass(ctx context.Context, store release.Store, writes hostwrite.Config, oldPass func() error) error {
+func productionRestartRequestPass(ctx context.Context, store release.Store, writes hostwrite.Config, judge *provision.LifetimeJudge, oldPass func() error) error {
 	return restartRequestPass(legacyRootRestart, oldPass, func() error {
 		census, err := rootparticipation.Open()
 		if err != nil {
@@ -49,7 +50,7 @@ func productionRestartRequestPass(ctx context.Context, store release.Store, writ
 		source.cacheIndex = false
 		checks := productionRootRestartChecks(sys, release.OptDir())
 		checks.host = source.forHost
-		p := rootRestartRequests{journal: &release.RootRestarts{Store: journal}, source: rootRestartRequestSource{state: state, store: store, census: census.Census}, writes: writes, sys: sys, checks: checks, getenv: os.Getenv, optDir: release.OptDir()}
+		p := rootRestartRequests{journal: &release.RootRestarts{Store: journal}, source: rootRestartRequestSource{state: state, store: store, census: census.Census, judge: judge}, writes: writes, sys: sys, checks: checks, getenv: os.Getenv, optDir: release.OptDir()}
 		return p.run(ctx)
 	})
 }

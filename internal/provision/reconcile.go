@@ -136,6 +136,29 @@ type ReconcileConfig struct {
 	// Seeds is the seeded-instances wiring (seedreconcile.go). Nil: every
 	// seeded record is left alone.
 	Seeds *SeedHooks
+	// Judge is the box's lifetime judge (self-serve moves plan 1, Task 6):
+	// set on a claims-off box, nil on a claims-on one. With a judge every
+	// listed record is observed, the record then its host incarnation
+	// slot, and only a record the slot vouches for is acted on; the removal
+	// phase observes a row's own record key when the pass holds no record
+	// for the row under that key. Nil reads no slot: today's pass exactly.
+	Judge *LifetimeJudge
+	// DeleteIfHold deletes a row only while op holds it, with the move's
+	// timers (registry.DeleteIfHoldWithTimers). The removal phase uses it,
+	// under a judge, for a held row whose own record is established gone
+	// or stale: the record carries no op, so the hold cannot be its own.
+	// Nil: such a row is removed as any other (claimRetire). The existing-
+	// row rules (Task 7, retireHeldPredecessor) use it for a predecessor's
+	// row held by an op the current record does not carry; nil there logs
+	// and leaves the row for a later pass.
+	DeleteIfHold func(host, op string) (bool, error)
+	// PairOf is the lifetime pair (registry.Pair) a hold for rec writes in
+	// the same statement as its status and op (self-serve moves plan 1 Task
+	// 7): holdExisting writes through SetHoldIfSeq and mintHeld mints the
+	// row at it. The host sets it on a claims-off box's offline hooks, as
+	// (rec.Incarnation, rec.Move.Seq). Nil: SetHoldIf, the pair untouched
+	// (Phase 1 exactly).
+	PairOf func(rec Record) registry.Pair
 	// Report, when set, is filled before Reconcile returns with the apps
 	// this pass read completely and applied (edge asset cache design §4.2,
 	// ReconcileReport). Nil: nobody asks, and the pass is exactly as before.
@@ -471,6 +494,13 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		// row it always did.
 		UpdateSettings: EffectiveUpdates(rec, policy).Column(),
 		SeedSource:     SeedColumn(rec),
+		// The lifetime pair (design §6.4, "rows minted outside a move"): a
+		// row minted from the record takes its lifetime and its move_seq,
+		// the last finished or aborted move's; (0, 0) for a fieldless
+		// record with no move history. A held mint takes the hold's pair
+		// instead (mintHeld, ReconcileConfig.PairOf).
+		Incarnation: rec.Incarnation,
+		ServingSeq:  rec.MoveSeq,
 	}
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
@@ -873,6 +903,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	// A pass with a judge reads and writes records judged and sequenced,
+	// whoever called it; a nil judge leaves ctx as it is.
+	ctx = WithLifetimes(ctx, cfg.Judge)
 	// Emptied first, so a pass that returns an error reports nothing.
 	if cfg.Report != nil {
 		cfg.Report.Complete = map[string]bool{}
@@ -898,6 +931,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		unread      map[string]bool
 		failedAccts map[string]bool
 		partial     bool
+		// known is the scan's account set and stale the hosts whose listed
+		// record the judge found its slot no longer vouches for; the
+		// removal phase reads both for the scan it judges.
+		known map[string]bool
+		stale map[string]bool
 	}
 	scan := func(st release.Store) (recordScan, error) {
 		known, failedAccts, err := knownAccountsNaming(ctx, st)
@@ -933,34 +971,92 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				recordKeys = append(recordKeys, key)
 			}
 		}
+		// stale holds hosts whose listed record the judge found its slot no
+		// longer vouches for (a fieldless record beside a slot, a lifetime
+		// behind its slot, a tombstone). Such a record is not in recs and not
+		// protected: to this pass it is gone. The removal phase observes a
+		// row's own key afresh before it acts on that.
+		stale := map[string]bool{}
 		for _, part := range chunks(recordKeys) {
 			bodies := getEach(ctx, st, part)
+			// One sequence per key: the prefetched read, then the judge's
+			// observation of it (the slot read after the record, in bounded
+			// rounds), then the checks below on the observation's record. A nil
+			// judge decodes and path-checks the prefetched body only. The slot
+			// reads run as the prefetch does, a handful at a time.
+			observations := make(map[string]Observation, len(part))
+			var obsMu sync.Mutex
+			observe := func(key string) {
+				acct, app, host, _ := ParseRecordKey(key, known)
+				b := bodies[key]
+				obs := cfg.Judge.ObserveWith(ctx, st, acct, app, host, b.body, b.etag, b.err)
+				obsMu.Lock()
+				observations[key] = obs
+				obsMu.Unlock()
+			}
+			if cfg.Judge == nil {
+				for _, key := range part {
+					observe(key)
+				}
+			} else {
+				forEach(part, observe)
+			}
 			for _, key := range part {
 				acct, app, host, _ := ParseRecordKey(key, known)
-				raw, err := bodies[key].body, bodies[key].err
-				if err != nil {
+				obs := observations[key]
+				if !obs.Present {
+					err := bodies[key].err
+					if err == nil {
+						err = obs.Err
+					}
+					if err == nil {
+						err = os.ErrNotExist
+					}
 					log.Printf("provision: skipping record %s: read failed: %v", key, err)
 					// The record's absence from recs below must not read as "the
 					// bucket retired it" — a transient Get failure disables removal
 					// for the whole pass, same as an unreadable account manifest.
+					// A listed key whose body is gone by the time it is read is
+					// the same failure, judge or no judge: absence is not
+					// staleness.
 					readFailed = true
 					unread[acct+"/"+app] = true
 					continue
 				}
-				rec, err := DecodeRecord(raw)
-				if err != nil {
-					log.Printf("provision: skipping record %s: malformed: %v", key, err)
+				if obs.Verdict == LifetimeCorrupt {
+					log.Printf("provision: skipping record %s: malformed: %v", key, obs.Err)
 					protect[host] = true
 					unread[acct+"/"+app] = true
 					continue
 				}
-				if rec.Host != host || rec.Account != acct || rec.App != app {
-					log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
-						key, rec.Host, rec.Account, rec.App)
+				if obs.Verdict == LifetimeUnreadable {
+					// The record read, but its lifetime could not be judged this
+					// pass (the slot would not read or is malformed, the rounds
+					// ran out, a counter is out of range): protected like a
+					// corrupt body, never taken for retired.
+					log.Printf("provision: skipping record %s: its lifetime could not be judged: %v", key, obs.Err)
 					protect[host] = true
 					unread[acct+"/"+app] = true
 					continue
 				}
+				if obs.Verdict == LifetimeStale {
+					log.Printf("provision: skipping record %s: its host incarnation slot no longer vouches for it", key)
+					stale[host] = true
+					// Over a record view snapshot the body may be older than
+					// the bucket's slot (a record migrated after the snapshot
+					// was taken), so the bucket's own observation decides the
+					// report: a body still stale there, or gone, is a
+					// confirmed retirement and leaves the app vouched for; a
+					// valid, corrupt or unjudgeable one is a record this pass
+					// did not apply, so the app is not.
+					// The confirmation is cached per snapshot under an
+					// unchanged retired slot (reportRetirementConfirmed).
+					if onSnapshot(st) && !reportRetirementConfirmed(ctx, cfg.Judge, st, obs, acct, app, host) {
+						unread[acct+"/"+app] = true
+					}
+					continue
+				}
+				rec := *obs.Rec
 				// The record IS the authorization, and this pass turns its host into
 				// a socket path and a database path (DefaultSocket/DefaultDBPath)
 				// and a registry primary key. The console's create door enforces
@@ -1032,7 +1128,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				recs[rec.Host] = rec
 			}
 		}
-		return recordScan{recs: recs, protect: protect, readFailed: readFailed,
+		return recordScan{recs: recs, protect: protect, readFailed: readFailed, known: known, stale: stale,
 			unread: unread, failedAccts: failedAccts, partial: partial}, nil
 	}
 	sc, err := scan(s)
@@ -1303,13 +1399,25 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			}
 			seed, seedIsKnown = "", true
 		}
+		// Existing rows across lifetimes (self-serve moves plan 1 Task 7),
+		// rule (0): a predecessor's row held by an op this record does not
+		// carry is retired by that op first, whatever the record asks; the
+		// record is then minted on this pass as a missing row is.
+		if ok && heldByVanishedPredecessor(cfg, rec, existing) {
+			if !retireHeldPredecessor(cfg, rec, existing) {
+				continue
+			}
+			ok, existing = false, registry.Route{}
+		}
 		// A move's hold is judged first (moves spec §9.6). A missing row is
 		// minted held by mintHeld, which has a ready mint's refusals and
 		// the same claim hook (below) around its write, so the hold and the
 		// claim both have to allow the mint. An existing row is held in
 		// place with a narrow status write, outside the claim hook as the
 		// other status writers are, and then converged as usual: the owned
-		// branch's narrow setters never touch status or hold_op.
+		// branch's narrow setters never touch status or hold_op. With
+		// cfg.PairOf the hold writes the lifetime pair in the same statement
+		// (rule (i)).
 		// held: a running move owns this row this pass, so the record is not
 		// counted as applied even when every write below lands.
 		held := false
@@ -1323,6 +1431,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				}
 				holdExisting(ctx, s, reg, cfg, rec, existing, status, op)
 			}
+		}
+		// Rules (ii) and (iii): an unheld row of an older lifetime that no
+		// hold is asked of takes this record's lifetime.
+		if ok && !held {
+			installRowLifetime(reg, cfg, rec, existing)
 		}
 
 		// Refusals that need no claim are decided BEFORE cfg.claimInstall: the
@@ -1667,7 +1780,8 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// caller marks those a withheld removal keeps, from recordGone, which
 	// asks no trash marker and so reads nothing: a row a trash marker would
 	// retire belongs to an app whose records the loop above already skipped.
-	retiredWhy := func(recs map[string]Record, trashFor func(acct, app string) trashState, rt registry.Route) (string, bool) {
+	// retirable is retiredWhy's guards: the rows this pass may retire at all.
+	retirable := func(rt registry.Route) bool {
 		// Removal authority is scoped to this pass's OWN kind. A sidecar
 		// row is Provisioned too — that flag is what grants a pass removal
 		// authority — and it can never appear in the INSTANCE record set,
@@ -1676,10 +1790,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// in the logs that reads as a failure. ReconcileSidecars carries
 		// the mirror of this guard; both directions are asserted
 		// (TestInstanceReconcileNeverRemovesSidecarRows).
-		if rt.Kind == SidecarKind {
-			return "", false
-		}
-		if !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) {
+		return rt.Kind != SidecarKind && rt.Provisioned && cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt))
+	}
+	retiredWhy := func(recs map[string]Record, trashFor func(acct, app string) trashState, rt registry.Route) (string, bool) {
+		if !retirable(rt) {
 			return "", false
 		}
 		// Two triggers, asked in this order because the first is the
@@ -1700,16 +1814,89 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		return "record gone", true
 	}
-	retire := func(recs map[string]Record, protect map[string]bool, trashFor func(acct, app string) trashState, remove bool) (wouldRemove bool, removed map[string]bool) {
+	retire := func(sc recordScan, trashFor func(acct, app string) trashState, remove bool) (wouldRemove bool, removed map[string]bool) {
+		recs, protect, known, stale := sc.recs, sc.protect, sc.known, sc.stale
 		removed = map[string]bool{}
 		for _, rt := range routes {
-			why, ok := retiredWhy(recs, trashFor, rt)
-			if !ok {
-				continue
-			}
-			if journaled[rt.Host] {
-				pr.fail(rt.Account, rt.App)
-				continue // the import journal owns the row (seedreconcile.go)
+			// gone is the judge's evidence that the row's OWN record is
+			// absent or stale (claims-off only, below): it also outranks a
+			// keep view, which keys by hostname and cannot vouch for a row
+			// whose own record is gone.
+			gone := false
+			var why string
+			if cfg.Judge == nil {
+				var ok bool
+				if why, ok = retiredWhy(recs, trashFor, rt); !ok {
+					continue
+				}
+				if journaled[rt.Host] {
+					pr.fail(rt.Account, rt.App)
+					continue // the import journal owns the row (seedreconcile.go)
+				}
+			} else {
+				// Claims off (self-serve moves plan 1): the row's own record
+				// key decides, not the hostname alone. retiredWhy's guards
+				// first, then the journal, before any observation.
+				if !retirable(rt) {
+					continue
+				}
+				if journaled[rt.Host] {
+					pr.fail(rt.Account, rt.App)
+					continue // the import journal owns the row (seedreconcile.go)
+				}
+				why = "record gone"
+				rec, have := recs[rt.Host]
+				ownKey := have && RecordKey(rec.Account, rec.App, rec.Host) == RecordKey(rt.Account, rt.App, rt.Host)
+				switch {
+				case ownKey:
+					if rt.Account == "" || rt.App == "" || !trashFor(rt.Account, rt.App).removable {
+						continue
+					}
+					why = "app in the trash"
+				case rt.Account != "" && rt.App != "" && known[rt.Account]:
+					// The pass holds no record for this row under the row's own
+					// key: none for the host, or another owner's (a legacy
+					// collision, or a successor lifetime minted after this row's
+					// owner retired). Validity and placement are separate
+					// questions, so the row's own key is observed afresh. Only
+					// under an account the listing trusts (known, this pass's
+					// set): a retired or unmaterialised account owns no record
+					// in scope, so its rows keep today's rules, record gone.
+					// From the bucket, not a record view snapshot: the scan may be one.
+					obs := cfg.Judge.Observe(ctx, freshStore(s), rt.Account, rt.App, rt.Host)
+					switch {
+					case obs.Verdict == LifetimeUnreadable || obs.Verdict == LifetimeCorrupt:
+						log.Printf("provision: not removing %s: its record's lifetime could not be judged this pass: %v", rt.Host, obs.Err)
+						pr.fail(rt.Account, rt.App)
+						continue
+					case obs.Present && obs.Verdict == LifetimeValid && !obs.Rec.Retired:
+						if cfg.inScope(obs.Rec.Region, obs.Rec.Pool, everywhereClass(*obs.Rec)) {
+							// A valid record in this pass's scope defeats the
+							// record-gone reason only: the row still meets the
+							// app-trash rule and every exemption below. A row
+							// kept here was not converged from that record this
+							// pass (the pass holds none under its key), so its
+							// app is not fully applied.
+							if !trashFor(rt.Account, rt.App).removable {
+								pr.fail(rt.Account, rt.App)
+								continue
+							}
+							why = "app in the trash"
+						}
+						// Out of scope (another region after a flip, another
+						// pool): today's rules exactly, the keep view included.
+					default:
+						gone = true
+						if stale[rt.Host] || obs.Present {
+							why = "record gone (its lifetime is retired)"
+						}
+					}
+				case have:
+					if rt.Account == "" || rt.App == "" || !trashFor(rt.Account, rt.App).removable {
+						continue
+					}
+					why = "app in the trash"
+				}
 			}
 			if protect[rt.Host] {
 				log.Printf("provision: not removing %s: its record exists but could not be read cleanly this pass", rt.Host)
@@ -1720,7 +1907,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// the record's region says (moves spec §9.6, claim spec §8): a
 			// move's source after the flip, its target during a rollback.
 			// The operation deletes the row at its own finalization.
-			if cfg.KeepParticipant != nil && cfg.KeepParticipant(rt.Host) {
+			if !gone && cfg.KeepParticipant != nil && cfg.KeepParticipant(rt.Host) {
 				log.Printf("provision: not removing %s (%s): participant of a running operation", rt.Host, why)
 				pr.fail(rt.Account, rt.App)
 				continue
@@ -1730,6 +1917,25 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would remove retired %s route %s (%s)", rt.Kind, rt.Host, why)
+				continue
+			}
+			// A held row whose own record is gone is held by an op that
+			// record does not carry: it is deleted only while that op still
+			// holds it, with the move's timers, so a row a new hold took
+			// since the listing is left to the next pass.
+			if gone && rt.HoldOp != "" && cfg.DeleteIfHold != nil {
+				deleted, err := cfg.DeleteIfHold(rt.Host, rt.HoldOp)
+				switch {
+				case err != nil:
+					log.Printf("provision: remove retired %s route %s held by %s: %v", rt.Kind, rt.Host, rt.HoldOp, err)
+					pr.fail(rt.Account, rt.App)
+				case !deleted:
+					log.Printf("provision: not removing %s (%s): its hold changed since this pass listed it; the next pass judges it afresh", rt.Host, why)
+					pr.fail(rt.Account, rt.App)
+				default:
+					removed[rt.Host] = true
+					log.Printf("provision: removed retired %s route %s held by %s (%s)", rt.Kind, rt.Host, rt.HoldOp, why)
+				}
 				continue
 			}
 			if err := cfg.claimRetire(ctx, reg, rt); err != nil {
@@ -1756,11 +1962,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		keep(recs, nil) // no removal this pass
 		return pr.fill(cfg.Report, recs)
 	}
+	cur := recordScan{recs: recs, protect: protect, known: sc.known, stale: sc.stale}
 	if !onSnapshot(s) {
-		retire(recs, protect, trashFor, true)
+		retire(cur, trashFor, true)
 		return pr.fill(cfg.Report, recs)
 	}
-	if would, _ := retire(recs, protect, trashFor, false); !would {
+	if would, _ := retire(cur, trashFor, false); !would {
 		return pr.fill(cfg.Report, recs)
 	}
 	// A snapshot pass with a removal to make: the record walk again, over
@@ -1780,7 +1987,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 	// A row the snapshot would retire and the bucket keeps is a record the
 	// snapshot did not have: its app was not read completely either.
-	_, removed := retire(lsc.recs, lsc.protect, trashOver(live, nil), true)
+	_, removed := retire(lsc, trashOver(live, nil), true)
 	keep(recs, removed)
 	return pr.fill(cfg.Report, recs)
 }
@@ -1854,6 +2061,11 @@ func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, 
 	}
 	nr := RouteFor(rec, cfg.DataDir, seed, false, policy)
 	nr.Status, nr.HoldOp = status, op
+	// The hold's lifetime pair lands with the hold, in the INSERT.
+	if cfg.PairOf != nil {
+		pair := cfg.PairOf(rec)
+		nr.Incarnation, nr.ServingSeq = pair.Incarnation, pair.ServingSeq
+	}
 	if cfg.ConfigGate != nil {
 		if err := cfg.ConfigGate(ctx, nr); err != nil {
 			return
@@ -1946,6 +2158,12 @@ func WithHostHoldLock(host string, fn func()) {
 //     never overwritten; the row is left to it and the next pass judges
 //     it afresh.
 //
+// With cfg.PairOf (self-serve moves plan 1 Task 7, rule (i)) the write is
+// SetHoldIfSeq with the fresh record's pair: a legacy row at 0, a row of the
+// same lifetime and an unheld predecessor's row take the lifetime, the
+// status, the op and the pair together, so no ready row ever carries a
+// hold's pair, and a row of a newer lifetime is left alone.
+//
 // SetHoldIf can wait out root's activation guard and fail (G30): logged,
 // and the next pass tries again.
 func holdExisting(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig, rec Record, existing registry.Route, status, op string) {
@@ -1968,8 +2186,18 @@ func holdExisting(ctx context.Context, s release.Store, reg *registry.Registry, 
 		return
 	}
 	WithHostHoldLock(rec.Host, func() {
-		// From the bucket, not a record view snapshot: the listing may be one.
-		fresh, err := GetRecord(ctx, freshStore(s), rec.Account, rec.App, rec.Host)
+		// Observed, so under a judge a record its slot no longer vouches for
+		// asks for no hold; a nil judge reads it as GetRecord does. From the
+		// bucket, not a record view snapshot: the listing may be one.
+		obs := cfg.Judge.Observe(ctx, freshStore(s), rec.Account, rec.App, rec.Host)
+		fresh, err := obs.Rec, obs.Err
+		switch {
+		case err != nil:
+		case !obs.Present:
+			err = os.ErrNotExist
+		case obs.Verdict == LifetimeStale || fresh.Retired:
+			err = fmt.Errorf("provision: record %s/%s/%s: its lifetime is retired: %w", rec.Account, rec.App, rec.Host, os.ErrNotExist)
+		}
 		if err != nil {
 			log.Printf("provision: %s: not holding this pass: re-read the record: %v", rec.Host, err)
 			return
@@ -1980,18 +2208,125 @@ func holdExisting(ctx context.Context, s release.Store, reg *registry.Registry, 
 		if cfg.beforeHoldWrite != nil {
 			cfg.beforeHoldWrite(rec.Host)
 		}
-		held, err := reg.SetHoldIf(rec.Host, status, op, "")
+		var held bool
+		if cfg.PairOf != nil {
+			held, err = reg.SetHoldIfSeq(rec.Host, status, op, "", cfg.PairOf(*fresh))
+		} else {
+			held, err = reg.SetHoldIf(rec.Host, status, op, "")
+		}
 		if err != nil {
 			log.Printf("provision: hold %s %s by %s: %v", rec.Host, status, op, err)
 			return
 		}
 		if !held {
-			log.Printf("provision: %s: not held %s by %s: the row's hold changed under this pass; the next pass judges it afresh", rec.Host, status, op)
+			log.Printf("provision: %s: not held %s by %s: the row's hold changed under this pass, or the row belongs to a later lifetime; the next pass judges it afresh", rec.Host, status, op)
 			return
 		}
 		log.Printf("provision: held %s %s by %s (was %s)", rec.Host, status, op, existing.Status)
 		if cfg.HoldWritten != nil {
 			cfg.HoldWritten(rec.Host)
+		}
+	})
+}
+
+// The existing-row rules across lifetimes (self-serve moves plan 1 Task 7).
+// They apply under a judge (claims off) to a provisioned row of the record's
+// own app and account, in this order, each a separate write under the
+// host's hold lock:
+//
+//	(0)/(iv) a predecessor's row held by an op the record does not carry:
+//	         DeleteIfHold under that op, then the record is minted on the
+//	         same pass (held if it asks for a hold, ready otherwise);
+//	(i)      the record asks for a hold: holdExisting, with the pair;
+//	(ii)     migration, unheld, no hold asked: the row takes the record's
+//	         lifetime and keeps its own sequence;
+//	(iii)    recreation, unheld, no hold asked: the row takes the record's
+//	         lifetime and move_seq;
+//	(v)      the same lifetime: nothing. A row held by the record's own
+//	         move is the move's.
+//
+// A row of another record key is not this pass's: the removal phase retires
+// it before the successor is minted.
+
+// ownsRowLifetime reports whether the existing-row rules apply to existing
+// for rec: a judged pass, and a row this pass minted for the record's own
+// app and account.
+func ownsRowLifetime(cfg ReconcileConfig, rec Record, existing registry.Route) bool {
+	return cfg.Judge != nil && existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account
+}
+
+// heldByVanishedPredecessor is rule (iv)'s condition: the row belongs to an
+// older lifetime and is held by an op the record does not carry.
+func heldByVanishedPredecessor(cfg ReconcileConfig, rec Record, existing registry.Route) bool {
+	return ownsRowLifetime(cfg, rec, existing) && existing.Incarnation < rec.Incarnation && existing.HoldOp != "" &&
+		(rec.Move == nil || rec.Move.ID != existing.HoldOp)
+}
+
+// retireHeldPredecessor is rule (iv): the predecessor's row is deleted
+// only while the vanished op still holds it, with the move's timers. true
+// means the row is gone and the record is minted on this pass; anything
+// else (no callback, a dry run, a refusal, an error) is logged and the
+// record is skipped until a later pass.
+func retireHeldPredecessor(cfg ReconcileConfig, rec Record, existing registry.Route) bool {
+	switch {
+	case cfg.DryRun:
+		log.Printf("provision: dry-run: would remove %s's row of lifetime %d held by %s, then mint lifetime %d",
+			rec.Host, existing.Incarnation, existing.HoldOp, rec.Incarnation)
+		return false
+	case cfg.DeleteIfHold == nil:
+		log.Printf("provision: %s: the row of lifetime %d is held by %s, which lifetime %d does not carry; nothing here can remove it, leaving it",
+			rec.Host, existing.Incarnation, existing.HoldOp, rec.Incarnation)
+		return false
+	}
+	var deleted bool
+	var err error
+	WithHostHoldLock(rec.Host, func() {
+		deleted, err = cfg.DeleteIfHold(rec.Host, existing.HoldOp)
+	})
+	switch {
+	case err != nil:
+		log.Printf("provision: remove %s's row of lifetime %d held by %s: %v", rec.Host, existing.Incarnation, existing.HoldOp, err)
+		return false
+	case !deleted:
+		log.Printf("provision: %s: not removing the row of lifetime %d: its hold by %s changed since this pass listed it; the next pass judges it afresh",
+			rec.Host, existing.Incarnation, existing.HoldOp)
+		return false
+	}
+	log.Printf("provision: removed %s's row of lifetime %d held by %s (lifetime %d carries no such move)",
+		rec.Host, existing.Incarnation, existing.HoldOp, rec.Incarnation)
+	return true
+}
+
+// installRowLifetime is rules (ii) and (iii): an unheld row of an older
+// lifetime takes the record's, by InstallLifetimeIf from the pair this pass
+// listed, so a row a hold or another install changed since is left alone.
+// A migrated legacy row (at 0) keeps its own sequence; a predecessor's row
+// takes the record's move_seq.
+func installRowLifetime(reg *registry.Registry, cfg ReconcileConfig, rec Record, existing registry.Route) {
+	if !ownsRowLifetime(cfg, rec, existing) || existing.HoldOp != "" || existing.Incarnation >= rec.Incarnation {
+		return
+	}
+	expect := registry.Pair{Incarnation: existing.Incarnation, ServingSeq: existing.ServingSeq}
+	next := registry.Pair{Incarnation: rec.Incarnation, ServingSeq: rec.MoveSeq}
+	why := "recreation"
+	if existing.Incarnation == 0 {
+		next.ServingSeq, why = existing.ServingSeq, "migration"
+	}
+	if cfg.DryRun {
+		log.Printf("provision: dry-run: would install lifetime (%d, %d) on %s (%s, was (%d, %d))",
+			next.Incarnation, next.ServingSeq, rec.Host, why, expect.Incarnation, expect.ServingSeq)
+		return
+	}
+	WithHostHoldLock(rec.Host, func() {
+		installed, err := reg.InstallLifetimeIf(rec.Host, expect, next)
+		switch {
+		case err != nil:
+			log.Printf("provision: install lifetime %d on %s: %v", next.Incarnation, rec.Host, err)
+		case !installed:
+			log.Printf("provision: %s: lifetime %d not installed: the row changed since this pass listed it; the next pass judges it afresh", rec.Host, next.Incarnation)
+		default:
+			log.Printf("provision: installed lifetime (%d, %d) on %s (%s, was (%d, %d))",
+				next.Incarnation, next.ServingSeq, rec.Host, why, expect.Incarnation, expect.ServingSeq)
 		}
 	})
 }
@@ -2371,9 +2706,11 @@ func chunks(keys []string) [][]string {
 	return out
 }
 
-// fetched is one prefetched object: its body, or why it could not be read.
+// fetched is one prefetched object: its body and version, or why it could
+// not be read.
 type fetched struct {
 	body []byte
+	etag string
 	err  error
 }
 
@@ -2401,9 +2738,9 @@ func getEach(ctx context.Context, s release.Store, keys []string) map[string]fet
 	}
 	var mu sync.Mutex
 	forEach(keys, func(k string) {
-		body, _, err := s.Get(ctx, k)
+		body, etag, err := s.Get(ctx, k)
 		mu.Lock()
-		out[k] = fetched{body: body, err: err}
+		out[k] = fetched{body: body, etag: etag, err: err}
 		mu.Unlock()
 	})
 	return out

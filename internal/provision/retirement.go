@@ -12,7 +12,45 @@ type RetireRef struct {
 	Family, Account, App, Host, Name, By string
 	// Required by rollbacks: never retire a successor to the failed attempt.
 	Incarnation string
+	// Expect is what a claims-off retirement admitted with lifetimes on
+	// requires of the record before it acts (self-serve moves plan 1, Task
+	// 4). The claims-on branch and the legacy delete ignore it.
+	Expect RetireExpectation
 }
+
+// RetireExpectation is a claims-off caller's statement of which record it
+// means to retire. At most one field is set; the zero value is "whatever is
+// current" (a detach).
+//
+//   - Absent: the caller saw no record. A record present now is someone
+//     else's and is left untouched; an absent key still has its owned live
+//     slot retired.
+//   - ETag: the caller read the record under this ETag. Any other body, or
+//     none, is a CAS conflict.
+//   - Incarnation: the caller made this lifetime. A record of any other
+//     lifetime, or none, is left untouched.
+type RetireExpectation struct {
+	Absent      bool
+	ETag        string
+	Incarnation uint64
+}
+
+// Set reports how many of the expectation's fields are set; more than one
+// is a programming error.
+func (e RetireExpectation) Set() int {
+	n := 0
+	if e.Absent {
+		n++
+	}
+	if e.ETag != "" {
+		n++
+	}
+	if e.Incarnation != 0 {
+		n++
+	}
+	return n
+}
+
 type ClaimRetirer interface {
 	RetireRecord(context.Context, RetireRef) error
 }

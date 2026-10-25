@@ -84,7 +84,7 @@ func TestSeedPlacedHookCASesThenDeletesOnlyThisSeed(t *testing.T) {
 	other, _ := seeds.NewID()
 	mine, theirs := putSnapshot(t, data, rec.Host, id), putSnapshot(t, data, rec.Host, other)
 
-	hook := seedPlacedHook(deploy, data)
+	hook := seedPlacedHook(deploy, data, nil)
 	if err := hook(ctx, rec.Account, rec.App, rec.Host, id); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestSeedPlacedHookIsIdempotent(t *testing.T) {
 	rec := seedRecordFixture(t, deploy, seeds.KindReplica, seeds.StateReady)
 	key := putSnapshot(t, data, rec.Host, rec.Seed.ID)
 
-	boxA, boxB := seedPlacedHook(deploy, data), seedPlacedHook(deploy, data)
+	boxA, boxB := seedPlacedHook(deploy, data, nil), seedPlacedHook(deploy, data, nil)
 	if err := boxA(ctx, rec.Account, rec.App, rec.Host, rec.Seed.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestSeedPlacedHookIsIdempotent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = seedPlacedHook(deploy2, data2)(ctx, rec2.Account, rec2.App, rec2.Host, rec2.Seed.ID)
+			errs[i] = seedPlacedHook(deploy2, data2, nil)(ctx, rec2.Account, rec2.App, rec2.Host, rec2.Seed.ID)
 		}()
 	}
 	wg.Wait()
@@ -185,7 +185,7 @@ func TestSeedPlacedHookRefusedDeletesNothing(t *testing.T) {
 			deploy, data := release.NewDirStore(t.TempDir()), release.NewDirStore(t.TempDir())
 			rec := seedRecordFixture(t, deploy, tc.kind, tc.state)
 			key := putSnapshot(t, data, rec.Host, rec.Seed.ID)
-			if err := seedPlacedHook(deploy, data)(ctx, rec.Account, rec.App, rec.Host, rec.Seed.ID); !errors.Is(err, provision.ErrSeedConflict) {
+			if err := seedPlacedHook(deploy, data, nil)(ctx, rec.Account, rec.App, rec.Host, rec.Seed.ID); !errors.Is(err, provision.ErrSeedConflict) {
 				t.Fatalf("err = %v, want ErrSeedConflict", err)
 			}
 			if !snapshotPresent(t, data, key) {
@@ -200,14 +200,14 @@ func TestSeedPlacedHookRefusedDeletesNothing(t *testing.T) {
 	deploy, data := release.NewDirStore(t.TempDir()), release.NewDirStore(t.TempDir())
 	id, _ := seeds.NewID()
 	key := putSnapshot(t, data, "shop-9.example.com", id)
-	if err := seedPlacedHook(deploy, data)(ctx, domains.Sqid(2), "shop", "shop-9.example.com", id); err == nil {
+	if err := seedPlacedHook(deploy, data, nil)(ctx, domains.Sqid(2), "shop", "shop-9.example.com", id); err == nil {
 		t.Fatal("placing a seed with no record succeeded")
 	}
 	if !snapshotPresent(t, data, key) {
 		t.Fatal("a placement with no record deleted the snapshot")
 	}
 	// A box that has not wired the stores records nothing.
-	if err := seedPlacedHook(nil, data)(ctx, domains.Sqid(2), "shop", "shop-9.example.com", id); err == nil {
+	if err := seedPlacedHook(nil, data, nil)(ctx, domains.Sqid(2), "shop", "shop-9.example.com", id); err == nil {
 		t.Fatal("an unwired hook reported the seed placed")
 	}
 }

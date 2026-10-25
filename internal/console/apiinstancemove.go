@@ -61,7 +61,7 @@ func (s *Server) moveGate(w http.ResponseWriter, r *http.Request) (acct *Account
 		return nil, "", "", nil, false
 	}
 	ctx := r.Context()
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
 		return nil, "", "", nil, false
@@ -975,7 +975,7 @@ func (s *Server) settleFailedMoveWrite(w http.ResponseWriter, r *http.Request, c
 		log.Printf("console: api instance move %s/%s/%s: move %s: %s: %v; the claim is left moving", acct.Sqid, app, host, id, why, err)
 		jsonError(w, http.StatusBadGateway, "could not confirm whether the move was recorded. read its state before trying again")
 	}
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if err != nil {
 		unknown("record reread", err)
 		return nil
@@ -1207,7 +1207,7 @@ func (s *Server) claimMoveLoss(w http.ResponseWriter, r *http.Request, acct *Acc
 		return
 	}
 	s.bumpSerial(ctx)
-	got, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	got, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if err != nil {
 		log.Printf("console: api instance move %s/%s/%s: declared loss: record reread: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
@@ -1710,7 +1710,7 @@ func (s *Server) refuseDeleteDuringMove(ctx context.Context, w http.ResponseWrit
 	if !s.cfg.MovesEnabled {
 		return false
 	}
-	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct, app, host)
+	rec, _, err := s.readRecord(ctx, acct, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		return false
 	}

@@ -196,6 +196,17 @@ type edgesHostView struct {
 	App     string `json:"app,omitempty"`
 	// Stamp orders two boxes' claims on one host: see foldHomes.
 	Stamp int64 `json:"stamp,omitempty"`
+	// Incarnation and ServingSeq are the publishing row's lifetime pair
+	// (self-serve moves plan 1, design §6.4): a claims-off box publishes
+	// them, a claims-on box and every older writer do not, and an entry
+	// without them is (0, 0). They order two unstamped entries in
+	// dialBeats.
+	Incarnation uint64 `json:"incarnation,omitempty"`
+	ServingSeq  uint64 `json:"serving_seq,omitempty"`
+	// TargetHost is the host an alias or a served catch-all is served by
+	// (its primary). Two aliases compare pairs only when they name the
+	// same target: a pair is a fact about one host's lifetime.
+	TargetHost string `json:"target_host,omitempty"`
 	// Assets is the host's asset-cache block (edge asset cache design §4.1),
 	// in the shape internal/host writes and internal/edgesfile reads, pinned
 	// by edgesfile/testdata/assets-host.golden.json. Absent on a file from an
@@ -231,6 +242,10 @@ type homeEntry struct {
 	account, app string
 	// stamp is the dial winner's installation stamp, 0 when unstamped.
 	stamp int64
+	// incarnation, servingSeq and targetHost are the dial winner's pair
+	// and target (edgesHostView), (0, 0) and "" when it published none.
+	incarnation, servingSeq uint64
+	targetHost              string
 	// assets is the dial winner's asset block, nil when it published none.
 	// Like account and app it travels whole with the winner and is never
 	// merged across entries; it points into the parsed file and is never
@@ -819,7 +834,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 				continue
 			}
 			in := homeEntry{eip: addr, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome,
-				account: h.Account, app: h.App, stamp: h.Stamp, assets: h.Assets}
+				account: h.Account, app: h.App, stamp: h.Stamp, incarnation: h.Incarnation, servingSeq: h.ServingSeq, targetHost: h.TargetHost, assets: h.Assets}
 			prev, dup := hosts[host]
 			if !dup {
 				hosts[host] = in
@@ -830,22 +845,49 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 			// must load everywhere even if some other box also routes the
 			// key), the dial target is a choice. First box in sorted order
 			// wins the dial — except that a ROUTE beats an ALIAS whatever
-			// the order (#287), and any dial target beats none. The owner
-			// is part of the dial choice, not a class: it comes whole from
-			// the winner, so a route that replaces an alias never inherits
-			// the alias's owner, even when it publishes none of its own.
+			// the order (#287), any dial target beats none, and stamps and
+			// then lifetime pairs order the rest (dialBeats). The owner, the
+			// stamp, the pair and the target are part of the dial choice,
+			// not classes: they come whole from the winner, so a route that
+			// replaces an alias never inherits the alias's owner or pair,
+			// even when it publishes none of its own.
 			merged := prev
 			merged.platform = prev.platform || in.platform
 			merged.wildcard = prev.wildcard || in.wildcard
 			if dialBeats(in, prev) {
 				merged.eip, merged.box, merged.alias, merged.dial = in.eip, in.box, in.alias, true
 				merged.account, merged.app, merged.stamp = in.account, in.app, in.stamp
+				merged.incarnation, merged.servingSeq, merged.targetHost = in.incarnation, in.servingSeq, in.targetHost
 				merged.assets = in.assets
 			}
 			hosts[host] = merged
 		}
 	}
 	return hosts, tiedStamps(files)
+}
+
+// FoldedHome folds raw edges-file bodies, keyed by bucket key, as
+// refreshHosts folds one poll (parseEdgesFile, then foldHomes with the
+// private dial off) and answers the box whose entry won host's dial, as an
+// edge labelled self sees it. It is the real fold for witnesses outside
+// this package: internal/host's publication tests drive its real writer
+// into it. A body that does not parse is an error; ok is false when host
+// has no dial target.
+func FoldedHome(bodies map[string][]byte, self, host string) (box string, ok bool, err error) {
+	files := make(map[string]edgesFileView, len(bodies))
+	for key, body := range bodies {
+		f, err := parseEdgesFile(key, body)
+		if err != nil {
+			return "", false, err
+		}
+		files[key] = f
+	}
+	hosts, _ := foldHomes(files, self, false)
+	h, found := hosts[host]
+	if !found || !h.dial {
+		return "", false, nil
+	}
+	return h.box, true, nil
 }
 
 // tiedStamps lists, sorted, the hosts that two boxes publish as home at
@@ -900,8 +942,19 @@ func tiedStamps(files map[string]edgesFileView) []string {
 //     (region HA spec 1 HA4). A dead box's file lingers; its successor's
 //     stamp is always higher, so the stale one loses without any liveness
 //     rule;
-//   - otherwise the earlier file keeps it, which is the first box in
-//     sorted order, as before.
+//   - between two unstamped entries, the higher lifetime pair
+//     (incarnation, serving_seq) wins (self-serve moves plan 1, design
+//     §6.4), an entry without the pair counting as (0, 0): two real routes
+//     always compare, two aliases only when they name the same non-empty
+//     target, since a pair is a fact about one host's lifetime. A stamp
+//     still outranks any pair, so a claims-on publication stamped by its
+//     claim beats every unstamped one; an unstamped claims-on publication
+//     (0, 0) loses to a retained claims-off file carrying a pair, until
+//     that file refreshes;
+//   - otherwise, equal pairs included, the earlier file keeps it, which is
+//     the first box in sorted order, as before.
+//
+// Everything after the two dial checks is edgesfile.DialBeats.
 func dialBeats(in, prev homeEntry) bool {
 	if !in.dial {
 		return false
@@ -909,10 +962,13 @@ func dialBeats(in, prev homeEntry) bool {
 	if !prev.dial {
 		return true
 	}
-	if prev.alias != in.alias {
-		return prev.alias && !in.alias
-	}
-	return in.stamp > prev.stamp
+	return edgesfile.DialBeats(in.dialOrder(), prev.dialOrder())
+}
+
+// dialOrder is the entry's ordering facts for edgesfile.DialBeats, the
+// election the console's asset status door shares.
+func (e homeEntry) dialOrder() edgesfile.DialOrder {
+	return edgesfile.DialOrder{Alias: e.alias, Stamp: e.stamp, Incarnation: e.incarnation, ServingSeq: e.servingSeq, TargetHost: e.targetHost}
 }
 
 func (m *homeMap) snapshot() *homeSnapshot {

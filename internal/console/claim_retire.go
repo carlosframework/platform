@@ -297,8 +297,11 @@ func (s *Server) releaseClaimRetireMarkers(ctx context.Context, h *hostops.Opera
 	return err
 }
 
-func (s *Server) retireInstanceRecord(ctx context.Context, account, app, host, by, incarnation string) error {
-	return s.retireHostRecord(ctx, provision.RetireRef{Family: "instance", Account: account, App: app, Host: host, By: by, Incarnation: incarnation})
+// retireInstanceRecord retires an instance record. expect is the claims-off
+// lifetime retirement's expectation (lifetimes_retire.go); the claims-on
+// chain and the legacy delete ignore it.
+func (s *Server) retireInstanceRecord(ctx context.Context, account, app, host, by, incarnation string, expect provision.RetireExpectation) error {
+	return s.retireHostRecord(ctx, provision.RetireRef{Family: "instance", Account: account, App: app, Host: host, By: by, Incarnation: incarnation, Expect: expect})
 }
 
 func mustCreateIncarnation(account, app, host string, created time.Time) string {

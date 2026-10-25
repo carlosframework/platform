@@ -619,7 +619,7 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	// yet (spec §5.8) refuses it, before any write. A record that cannot be
 	// read refuses it too. SetRecordRegion refuses such a seed again under
 	// its CAS, for a record created after this read.
-	switch block, err := placeSeedBlock(ctx, s.cfg.Releases, acct.Sqid, app); {
+	switch block, err := placeSeedBlock(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app); {
 	case err != nil:
 		log.Printf("console: place %s/%s: read instances: %v", acct.Sqid, app, err)
 		return http.StatusBadGateway, placeSeedReadFailed

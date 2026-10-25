@@ -74,7 +74,7 @@ func (s *Server) finishSeed(ctx context.Context, sqid, app, host, seedID string)
 }
 
 func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID string) error {
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, sqid, app, host)
+	rec, etag, err := s.readRecord(ctx, sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -105,7 +105,14 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 			return nil // another finish deleted the record
 		}
 	}
-	if err := release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(sqid, app, host), etag); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if lifetimesUnit(ctx) {
+		// Admitted on: the record retires through its tombstone, bound to
+		// the last read that saw this seed (lifetimes_retire.go). A CAS
+		// conflict is finishSeed's one re-read.
+		if err := s.retireRecordWithLifetime(ctx, sqid, app, host, retireExpectETag(etag)); err != nil {
+			return fmt.Errorf("retire the record of %s: %w", host, err)
+		}
+	} else if err := release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(sqid, app, host), etag); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete the record of %s: %w", host, err)
 	}
 	log.Printf("console: finished seed %s of %s/%s/%s", seedID, sqid, app, host)
@@ -188,7 +195,7 @@ func (s *Server) seedStoreToTear(ctx context.Context, sqid, app, host, seedID, e
 // or disagrees with its path, counts as sharing: it is named, with unread
 // true, since what it says about env is not known.
 func (s *Server) otherInstanceInEnvironment(ctx context.Context, sqid, app, host, env string) (other string, unread bool, err error) {
-	recs, unreadable, err := provision.ListRecordsStrict(ctx, s.cfg.Releases, sqid, app, instanceListMax)
+	recs, unreadable, err := s.listRecordsStrict(ctx, sqid, app, instanceListMax)
 	if errors.Is(err, provision.ErrRecordsTruncated) {
 		return "", false, fmt.Errorf("list the instances of %s/%s: more than %d, so the finish cannot tell who uses environment %q", sqid, app, instanceListMax, env)
 	}
@@ -285,7 +292,7 @@ func (s *Server) deleteSeedReplica(ctx context.Context, rec *provision.Record, e
 // record that names anything else is an error, not "done": the finish only
 // says done when the seed's own record is gone.
 func (s *Server) seedRecordETag(ctx context.Context, sqid, app, host, seedID string) (etag string, gone bool, err error) {
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, sqid, app, host)
+	rec, etag, err := s.readRecord(ctx, sqid, app, host)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return "", true, nil

@@ -196,12 +196,17 @@ func (s *Server) catchallInstanceName(ctx context.Context, host, sqid, app strin
 	if s.catchallProven(ctx, parent, c.Account) {
 		return true, nil
 	}
-	counts, err := domains.InstanceLabelCounts(ctx, s.cfg.Releases, c.Account, c.App)
+	// Judged under a unit admitted on (recordCtx): a stale body beside a
+	// retired lifetime is no instance, and a record that cannot be judged
+	// keeps the reservation. Before the cutover, or claims on, the judge is
+	// nil and this is the key count.
+	counts, unknown, err := domains.InstanceLabelCountsJudged(ctx, s.cfg.Releases,
+		provision.InstanceObserver(provision.JudgeFrom(ctx)), c.Account, c.App, 1)
 	if err != nil {
 		return false, err
 	}
 	label, _, _ := strings.Cut(host, ".")
-	return counts[label] > 0, nil
+	return counts[label] > 0 || unknown[label], nil
 }
 
 // catchallProven reports whether parent's DNS carries account's catch-all

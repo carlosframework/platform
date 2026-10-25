@@ -20,7 +20,7 @@ import (
 func seedReadyBox(t *testing.T, fx *consoleFixture, label, placement string, protocol int, floor, prevAllowed, mode string, claim bool) {
 	t.Helper()
 	putSeedEdges(t, fx, label, `{"v":1,"box":"`+label+`","eip":"1.2.3.4","placement":"`+placement+
-		`","hibernation_configured":true,"hosts":{},"seeds_protocol":`+strconv.Itoa(protocol)+
+		`","hibernation_configured":true,"capabilities":["lifetimes-1"],"hosts":{},"seeds_protocol":`+strconv.Itoa(protocol)+
 		`,"seeds_floor_min_release":"`+floor+`","prev_release":"v0.27.1","prev_seeds_allowed_for":"`+prevAllowed+`"}`)
 	putSeedHeartbeat(t, fx, label, mode, claim, time.Now())
 }

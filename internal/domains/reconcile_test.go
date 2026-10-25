@@ -1029,41 +1029,55 @@ func appKeysLeft(t *testing.T, s release.Store, acct, app string) []string {
 	return keys
 }
 
-// Past the cooloff, the pass DESTROYS: the app's objects and, last, its
-// marker. The neighbour app in the same account is untouched, and the pass
-// converges — a second run over an empty prefix changes nothing and does not
-// error.
-func TestReconcilePurgesAppsPastTheCooloff(t *testing.T) {
+// A claims-off box purges nothing from this release on (self-serve moves
+// plan 1, Task 4): past the cooloff the app stays hidden and every object and
+// the marker stay, for the console's expiry pass to purge. A host-claim box
+// still requests its auto-purge.
+func TestBoxesNoLongerPurge(t *testing.T) {
 	_, pub := releaseKeys(t)
-	s, reg := dirStore(t), regWith(t,
-		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
-			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
-	)
-	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
-	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
-	putKey(t, s, "apps/"+sqid+"/derp/releases/1.0.0/manifest.json")
-	putKey(t, s, "apps/"+sqid+"/keep/channels/stable.json")
-	// Trashed 31 days before the config's clock.
-	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
-	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
-		t.Fatal(err)
-	}
-
-	c := cfg(t)
-	c.ReleasePub = pub
-	for pass := 1; pass <= 2; pass++ {
-		if err := domains.Reconcile(ctx, s, reg, c); err != nil {
-			t.Fatalf("pass %d: %v", pass, err)
-		}
-		if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 0 {
-			t.Fatalf("pass %d: purge left objects behind: %v", pass, got)
-		}
-		if got := routesFor(t, reg, "derp"); len(got) != 0 {
-			t.Errorf("pass %d: purged app still routed: %+v", pass, got)
-		}
-		if got := appKeysLeft(t, s, sqid, "keep"); len(got) != 1 {
-			t.Fatalf("pass %d: the purge reached the neighbour app: %v", pass, got)
-		}
+	for _, hostClaim := range []bool{false, true} {
+		t.Run(map[bool]string{false: "claims off", true: "claims on"}[hostClaim], func(t *testing.T) {
+			s, reg := dirStore(t), regWith(t,
+				registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+					Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+			)
+			sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+			putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+			putKey(t, s, "apps/"+sqid+"/keep/channels/stable.json")
+			if hostClaim {
+				if _, err := s.Put(ctx, "apps/"+sqid+"/derp/admission.json", []byte(`{"v":1,"app_id":"app-derp","state":"open","op":null}`), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Trashed 31 days before the config's clock.
+			deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+			if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+				t.Fatal(err)
+			}
+			before := appKeysLeft(t, s, sqid, "derp")
+			c := cfg(t)
+			c.ReleasePub = pub
+			c.HostClaim = hostClaim
+			if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+				t.Fatal(err)
+			}
+			got := appKeysLeft(t, s, sqid, "derp")
+			if !hostClaim {
+				if !reflect.DeepEqual(got, before) {
+					t.Fatalf("a claims-off box changed the trashed app: %v, want %v", got, before)
+				}
+				if routes := routesFor(t, reg, "derp"); len(routes) != 0 {
+					t.Errorf("the trashed app is still routed: %+v", routes)
+				}
+				return
+			}
+			if !slices.Contains(got, "apps/"+sqid+"/derp/purge-request.json") {
+				t.Fatalf("a claims-on box made no purge request: %v", got)
+			}
+			if !slices.Contains(got, release.AppTombstoneKey(sqid, "derp")) {
+				t.Fatal("the claims-on box destroyed the marker itself")
+			}
+		})
 	}
 }
 

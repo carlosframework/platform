@@ -30,6 +30,11 @@ type ViewSnapshot struct {
 	apps     map[string]map[string]*appEntry // acct -> app -> apps/<acct>/<app>/
 	dirErrs  map[string]error                // acct -> why the last walk could not list apps/<acct>/
 	walkErr  error                           // the last walk failed at the top: accounts/ and apps/ answer it
+
+	// retired is the report's retirement confirmations for this snapshot
+	// (lifetime_report_cache.go): never copied by clone, so a new snapshot
+	// starts it empty.
+	retired retiredConfirmations
 }
 
 // acctEntry is one account scope: its complete key listing and account.json,
@@ -369,6 +374,7 @@ func (s *snapStore) mark(key string) {
 	s.mu.Lock()
 	s.wrote = append(s.wrote, key)
 	s.mu.Unlock()
+	s.sn.retired.forget(key)
 }
 
 // wroteUnder reports a write through this store to a key under prefix (or,

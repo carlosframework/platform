@@ -315,7 +315,7 @@ func (w *runsWorker) launchable(ctx context.Context, req runs.Request, h *runHan
 	}
 	rctx, cancel := context.WithTimeout(ctx, runReadBound)
 	defer cancel()
-	cur, err := provision.GetRecord(rctx, w.store, req.Account, req.App, req.Host)
+	cur, err := judgedRecord(rctx, w.store, w.judge, req.Account, req.App, req.Host)
 	if errors.Is(err, os.ErrNotExist) {
 		return errRunNotOurs
 	}
@@ -418,7 +418,7 @@ func (w *runsWorker) follow(ctx context.Context, rec provision.Record, req runs.
 			return nil, time.Time{}
 		case <-recheck.C:
 			rctx, cancel := context.WithTimeout(ctx, runReadBound)
-			cur, err := provision.GetRecord(rctx, w.store, rec.Account, rec.App, rec.Host)
+			cur, err := judgedRecord(rctx, w.store, w.judge, rec.Account, rec.App, rec.Host)
 			cancel()
 			if err == nil && cur.ActiveRun != nil && cur.ActiveRun.ID == req.ID && cur.ActiveRun.State == provision.RunCancel {
 				h.requestCancel()

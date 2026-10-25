@@ -22,7 +22,7 @@ func openRootHistory(store release.Store, optDir string) (*release.RootHistoryPa
 	}
 	source := productionProofBindingSource(store, systemdUnits{}, optDir)
 	h := boundRootHistory(&release.RootHistory{Store: s}, source.resolve, productionProofObserver(optDir))
-	h.Creation = rootHistoryCreation(store)
+	h.Creation = rootHistoryCreation(store, newBoxJudge(os.Getenv))
 	m := rootHistoryMaintenance{history: h.History, store: store, source: source,
 		checks: productionRootRestartChecks(systemdUnits{}, optDir), now: time.Now,
 		readback: func(ctx context.Context, b release.HistoryBinding, snapshot func(context.Context) (release.HistoryMigrationStatus, error)) error {

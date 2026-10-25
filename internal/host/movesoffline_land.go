@@ -123,7 +123,9 @@ func (w *movesWorker) landCrash(point string) error {
 // still held by the move, every landing item is ensured and verified against
 // the seal once more, and the verified report is written; only when every
 // item is OK is the hold released (under reconcileMu and the host's hold
-// lock, as the source's revert releases its own). The row then reads ready:
+// lock, as the source's revert releases its own): under a judge with open's
+// lifetime pair from the record observed there, claims on through today's
+// ReleaseHold (offlineRelease). The row then reads ready:
 // ordinary adoption stages the channel's build, and the first request
 // promotes moves/<host>/. Then the move's archive prefix is deleted from this
 // box's bucket and the box reports opened. A pass after the release finds the
@@ -156,17 +158,22 @@ func (w *movesWorker) offlineTargetOpen(ctx context.Context, s release.Store, re
 			return fmt.Errorf("offline move %s: %s: not opening: %s not OK on this box", m.ID, host, strings.Join(bad, ", "))
 		}
 		items = r.Items
-		if cfg.ReleaseHold == nil {
-			return errors.New("offline move: no registry to release the hold through")
-		}
+		// Under a judge the release names open's pair, from the record
+		// observed under the locks: a record no longer open for this move
+		// releases nothing this pass. Claims on, today's release
+		// (offlineRelease).
+		var released bool
 		var relErr error
 		reconcileMu.Lock()
 		provision.WithHostHoldLock(host, func() {
-			_, relErr = cfg.ReleaseHold(host, m.ID)
+			released, relErr = w.offlineRelease(ctx, s, rec, provision.OfflineOpen)
 		})
 		reconcileMu.Unlock()
 		if relErr != nil {
 			return relErr
+		}
+		if !released {
+			return nil
 		}
 		if rt, err = w.offlineRow(host); err != nil {
 			return err

@@ -467,7 +467,7 @@ func TestJournalRecordFailsClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			got, pass, known := journalRecord(ctx, c.store, c.j, c.recs, c.readFailed, c.protect)
+			got, pass, known := journalRecord(ctx, c.store, c.j, c.recs, c.readFailed, c.protect, nil)
 			if known != c.known || pass != c.pass || (known && (got == nil) != c.gone) {
 				t.Fatalf("record %v, in pass %v, known %v; want known %v, gone %v, in pass %v", got, pass, known, c.known, c.gone, c.pass)
 			}

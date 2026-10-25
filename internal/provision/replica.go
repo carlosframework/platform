@@ -98,7 +98,14 @@ func CreateRecordReplica(ctx context.Context, s release.Store, rec ReplicaRecord
 // role=replica, so a home instance can never mistake a sibling home for its
 // own replica even before it checks the role on the wire view.
 func ListRecordReplicas(ctx context.Context, s release.Store, acct, app string, max int) ([]Record, error) {
-	recs, _, err := ListRecords(ctx, s, acct, app, max)
+	return ListRecordReplicasJudged(ctx, s, nil, acct, app, max)
+}
+
+// ListRecordReplicasJudged is ListRecordReplicas under a lifetime judge: the
+// listing is ListRecordsJudged, so a replica record its slot no longer
+// vouches for is left out. A nil judge is ListRecordReplicas.
+func ListRecordReplicasJudged(ctx context.Context, s release.Store, j *LifetimeJudge, acct, app string, max int) ([]Record, error) {
+	recs, _, err := ListRecordsJudged(ctx, s, j, acct, app, max)
 	if err != nil {
 		return nil, err
 	}

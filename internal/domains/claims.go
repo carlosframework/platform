@@ -144,23 +144,117 @@ func instanceRecordsPrefix(account, app string) string {
 // deployment-wide view of which labels the app's instances use, whatever
 // box serves them and whatever instance domain each was created under.
 // Replica records are counted too; they have labels of their own, so they
-// never inflate another instance's count.
+// never inflate another instance's count. It reads no lifetime: every
+// consumer counts through InstanceLabelCountsJudged, which is this count
+// when no judge is armed.
 func InstanceLabelCounts(ctx context.Context, s release.Store, account, app string) (map[string]int, error) {
+	hosts, err := instanceHosts(ctx, s, account, app)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	for _, host := range hosts {
+		counts[hostLabel(host)]++
+	}
+	return counts, nil
+}
+
+// instanceHosts is the hosts of the app's instance record keys, from one
+// listing.
+func instanceHosts(ctx context.Context, s release.Store, account, app string) ([]string, error) {
 	prefix := instanceRecordsPrefix(account, app)
 	keys, err := s.List(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
-	counts := map[string]int{}
+	var hosts []string
 	for _, key := range keys {
 		host, ok := strings.CutSuffix(strings.TrimPrefix(key, prefix), ".json")
 		if !ok || host == "" || strings.Contains(host, "/") {
 			continue
 		}
-		label, _, _ := strings.Cut(host, ".")
-		counts[label]++
+		hosts = append(hosts, host)
 	}
-	return counts, nil
+	return hosts, nil
+}
+
+func hostLabel(host string) string {
+	label, _, _ := strings.Cut(host, ".")
+	return label
+}
+
+// InstanceVerdict is how an InstanceObserver judges one listed instance
+// record key.
+type InstanceVerdict int
+
+const (
+	// InstanceLive is a record its lifetime vouches for: it is counted.
+	InstanceLive InstanceVerdict = iota
+	// InstanceGone is a key absent by the time it is read, a stale body
+	// beside a later lifetime, or a tombstone: it is not counted.
+	InstanceGone
+	// InstanceUnknown is a record that could not be read or judged, or a
+	// corrupt body: its label's count is unknown.
+	InstanceUnknown
+)
+
+// InstanceObserver judges an instance record against its lifetime. It is
+// provision's lifetime judge seen through an interface, because
+// internal/provision imports this package.
+type InstanceObserver interface {
+	ObserveInstance(ctx context.Context, s release.Store, account, app, host string) InstanceVerdict
+}
+
+type instanceObserverKey struct{}
+
+// WithInstanceObserver records o for InstanceObserverFrom. provision.WithJudge
+// calls it with the same judge it records, so a context armed for lifetimes
+// carries both, and a nil judge records none.
+func WithInstanceObserver(ctx context.Context, o InstanceObserver) context.Context {
+	return context.WithValue(ctx, instanceObserverKey{}, o)
+}
+
+// InstanceObserverFrom is the observer WithInstanceObserver recorded in ctx,
+// or nil.
+func InstanceObserverFrom(ctx context.Context) InstanceObserver {
+	o, _ := ctx.Value(instanceObserverKey{}).(InstanceObserver)
+	return o
+}
+
+// InstanceLabelCountsJudged is InstanceLabelCounts with each key's lifetime
+// observed through o: a key o judges gone is not counted, and a label with a
+// key o cannot judge is in unknown (its count is then only a lower bound).
+// A label listed fewer than minListed times is counted from the listing
+// without a read: ReconcileAliases passes 2, since one key can never make a
+// label shared. A nil o is InstanceLabelCounts exactly, with no unknowns.
+func InstanceLabelCountsJudged(ctx context.Context, s release.Store, o InstanceObserver, account, app string, minListed int) (counts map[string]int, unknown map[string]bool, err error) {
+	if o == nil {
+		counts, err = InstanceLabelCounts(ctx, s, account, app)
+		return counts, nil, err
+	}
+	hosts, err := instanceHosts(ctx, s, account, app)
+	if err != nil {
+		return nil, nil, err
+	}
+	listed := map[string]int{}
+	for _, host := range hosts {
+		listed[hostLabel(host)]++
+	}
+	counts, unknown = map[string]int{}, map[string]bool{}
+	for _, host := range hosts {
+		label := hostLabel(host)
+		if listed[label] < minListed {
+			counts[label]++
+			continue
+		}
+		switch o.ObserveInstance(ctx, s, account, app, host) {
+		case InstanceLive:
+			counts[label]++
+		case InstanceUnknown:
+			unknown[label] = true
+		}
+	}
+	return counts, unknown, nil
 }
 
 // CatchallProofName and CatchallProofValue are the TXT record that proves an

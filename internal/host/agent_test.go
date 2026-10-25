@@ -1862,7 +1862,7 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 		t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 		t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
 
-		retentionLoop(testRegistry(t), noBuildStates) // must return; a fleet box never reaches the loop
+		retentionLoop(testRegistry(t), noBuildStates, nil) // must return; a fleet box never reaches the loop
 
 		if got := logs(); !strings.Contains(got, skipLine) {
 			t.Fatalf("log = %q, want the F6 skip line verbatim", got)
@@ -1905,7 +1905,7 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 		// runs retentionPass a minute from now, which lists routes — nil
 		// would panic the whole test binary long after the test that started
 		// it has passed.
-		go retentionLoop(testRegistry(t), noBuildStates)
+		go retentionLoop(testRegistry(t), noBuildStates, nil)
 
 		deadline := time.Now().Add(5 * time.Second)
 		for {

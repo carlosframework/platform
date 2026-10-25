@@ -369,7 +369,7 @@ func journalPass(ctx context.Context, s release.Store, reg *registry.Registry, c
 			log.Printf("provision: %s: import %s is journaled at %s and claim control is on for this box; its row is protected and nothing else is done", j.Host, j.SeedID, j.State)
 			continue
 		}
-		rec, inPass, known := journalRecord(ctx, s, j, recs, readFailed, protect)
+		rec, inPass, known := journalRecord(ctx, s, j, recs, readFailed, protect, cfg.Judge)
 		if !known {
 			log.Printf("provision: %s: import %s left alone this pass: its record could not be read", j.Host, j.SeedID)
 			continue
@@ -448,7 +448,7 @@ func startRollback(ctx context.Context, s release.Store, reg *registry.Registry,
 // key all decide nothing this pass: a committed import must never be
 // rolled back on a guess.
 func journalRecord(ctx context.Context, s release.Store, j registry.ImportJournal, recs map[string]Record,
-	readFailed bool, protect map[string]bool) (rec *Record, inPass, known bool) {
+	readFailed bool, protect map[string]bool, judge *LifetimeJudge) (rec *Record, inPass, known bool) {
 	if protect[j.Host] || j.RecordKey == "" {
 		return nil, false, false
 	}
@@ -458,7 +458,10 @@ func journalRecord(ctx context.Context, s release.Store, j registry.ImportJourna
 	if readFailed {
 		return nil, false, false
 	}
-	r, err := journalRecordByKey(ctx, s, j)
+	// Under a judge a stale record is gone (nil, known): the journal's rules
+	// for an absent record decide it. An observation that cannot be judged
+	// leaves known false, as a failed read does.
+	r, err := journalRecordByKey(ctx, s, j, judge)
 	if err != nil {
 		log.Printf("provision: %s: the import's record %s is not one this pass can use (%v)", j.Host, j.RecordKey, err)
 		return nil, false, false

@@ -20,6 +20,11 @@ type rootRestartRequestSource struct {
 	state  rootstate.Store
 	store  release.Store
 	census func() (rootparticipation.Census, error)
+	// judge is the root process's lifetime judge (newBoxJudge), given by
+	// every production construction: the target, creation and update
+	// readers judge the record and run under provision.WithLifetimes of it.
+	// Nil on a claims-on box.
+	judge *provision.LifetimeJudge
 }
 
 func (s rootRestartRequestSource) installation(ctx context.Context, host string) (hostguard.RootInstallation, error) {
@@ -67,7 +72,8 @@ func (s rootRestartRequestSource) target(ctx context.Context, in hostguard.RootI
 	if in.Record != provision.RecordKey(in.Account, in.App, in.Host) {
 		return release.RestartTarget{}, os.ErrPermission
 	}
-	rec, revision, err := provision.GetRecordETag(ctx, s.store, in.Account, in.App, in.Host)
+	ctx = provision.WithLifetimes(ctx, s.judge)
+	rec, revision, err := provision.ReadRecordJudged(ctx, s.store, s.judge, in.Account, in.App, in.Host)
 	if err != nil {
 		return release.RestartTarget{}, err
 	}

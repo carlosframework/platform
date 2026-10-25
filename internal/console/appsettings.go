@@ -406,7 +406,7 @@ func (s *Server) settingsGates(ctx context.Context, acct *Account, app string) (
 	if s.cfg.Releases == nil {
 		return nil, "No deployment bucket on this host, so instance records cannot be read."
 	}
-	recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
+	recs, _, err := s.listRecords(ctx, acct.Sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: settings gates %s/%s: %v", acct.Sqid, app, err)
 		return nil, "Instance records could not be read just now."
@@ -1008,7 +1008,7 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, etag, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
 		return
@@ -1114,7 +1114,7 @@ func (s *Server) handleAppRateLimit(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	rec, etag, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
 		return

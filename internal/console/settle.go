@@ -107,7 +107,18 @@ func (s *Server) settleApp(ctx context.Context, accountID int64, sqid, app strin
 	if err != nil {
 		return err
 	}
-	if len(keys) > 0 {
+	// Admitted on, instance-record keys are judged three ways and every
+	// other object keeps its value (lifetimes_purge.go restoreEvidence).
+	lives, unknown, err := s.restoreEvidence(ctx, sqid, app, keys)
+	if err != nil {
+		return err
+	}
+	if unknown {
+		s.lifetimeLogHourly("restore-evidence "+sqid+"/"+app, "console: %s/%s has no trash marker and an instance record that could not be judged; "+
+			"leaving the row trashed until it can", sqid, app)
+		return nil
+	}
+	if lives {
 		if err := s.store.FinishRestoreRow(accountID, app, now); err != nil {
 			return err
 		}

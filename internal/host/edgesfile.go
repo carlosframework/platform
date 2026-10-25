@@ -88,6 +88,19 @@ type edgeHost struct {
 	// that predates it. Two files claiming one host are settled by the
 	// higher stamp on the edge (homemap.go foldHomes).
 	Stamp int64 `json:"stamp,omitempty"`
+	// Incarnation and ServingSeq are the serving row's lifetime pair
+	// (registry.Route.Incarnation and ServingSeq; self-serve moves plan 1,
+	// design §6.4), published only by a box with lifetimes on (host claims
+	// off): an alias and a served catch-all carry their primary's. The
+	// edge orders two unstamped entries by the pair, an entry without it
+	// counting as (0, 0) (homemap.go dialBeats). Additive (omitempty).
+	Incarnation uint64 `json:"incarnation,omitempty"`
+	ServingSeq  uint64 `json:"serving_seq,omitempty"`
+	// TargetHost is the primary an alias or a served catch-all is served
+	// by, published whatever the lifetimes switch: the edge compares two
+	// aliases' pairs only when they name one target. A route and a
+	// certificate-only entry publish none. Additive (omitempty).
+	TargetHost string `json:"target_host,omitempty"`
 	// Assets is the host's asset-cache block (edge asset cache design §4.1):
 	// the path prefixes its serving builds declare, the instance's asset
 	// generation and the host's authority time. Published only by an armed
@@ -168,14 +181,21 @@ type edgeHeadroom struct {
 
 const capRegionHA1 = "region-ha-1"
 
-// edgesFileCapabilities publishes region-ha-1 only when CARLOS_REGION_HA is
-// set to something other than "" or "0". offline-move-1 is added per pass
-// by withOfflineCapability.
+// capLifetimes1 is the box floor of the console's lifetimes cutover
+// (self-serve moves plan 1, Task 4): a box running this release purges
+// nothing on a claims-off deployment and leaves every instance lifetime to
+// the console. Always published from this release on; the cutover door
+// refuses while any edges file lacks it.
+const capLifetimes1 = "lifetimes-1"
+
+// edgesFileCapabilities publishes lifetimes-1 always, and region-ha-1 only
+// when CARLOS_REGION_HA is set to something other than "" or "0".
+// offline-move-1 is added per pass by withOfflineCapability.
 func edgesFileCapabilities(getenv func(string) string) []string {
 	if !regionHAEnabled(getenv) {
-		return nil
+		return []string{capLifetimes1}
 	}
-	return []string{capRegionHA1}
+	return []string{capLifetimes1, capRegionHA1}
 }
 
 // withOfflineCapability is caps with offline-move-1 and offline-stage-1 when
@@ -413,7 +433,7 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 // period stale. On every other pass a headroom change alone is not a
 // reason to write.
 func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool) error {
-	return edgesFileWriteClaims(ctx, s, reg, ident, eip, last, refresh, nil, nil)
+	return edgesFileWriteClaims(ctx, s, reg, ident, eip, last, refresh, nil, false, nil)
 }
 
 // errBoxAddressesUnknown fails an edges file pass whose address source could
@@ -421,13 +441,18 @@ func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry
 var errBoxAddressesUnknown = errors.New("edges file: the box's addresses could not be read")
 
 // edgesFileWriteClaims is edgesFileWrite with the claim reader region HA
-// adds (edgesclaims.go). claims is nil unless CARLOS_REGION_HA is on, and
-// nil publishes exactly what edgesFileWrite always has.
+// adds (edgesclaims.go), the lifetimes switch and the asset-cache policy.
+// claims is nil unless CARLOS_REGION_HA is on, and nil publishes exactly what
+// edgesFileWrite always has. lifetimes is the box's own lifetimes switch
+// (host claims off, the same reading that builds the box judge,
+// newBoxJudge): on, every served row publishes its lifetime pair and every
+// alias and served catch-all its primary's; off, no entry carries a pair.
+// target_host is published either way.
 //
 // assets is the box's asset-cache policy, nil unless CARLOS_ASSET_CACHE=1;
 // nil publishes no assets blocks and reads no manifests (edge asset cache
 // design §4.1).
-func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims, assets *assetPolicy) error {
+func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims, lifetimes bool, assets *assetPolicy) error {
 	box := ident.Box
 	// The authority clocks are copied before any registry read (see
 	// assetClocks): the rows read below are then at least as new as the
@@ -487,7 +512,13 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// host appears, so every reader of the file can tell the account's
 		// homes from its checkout replicas. See the replica loop below for
 		// the account apex that rides along.
-		hosts[r.Host] = edgeHost{Role: "home", Platform: r.Platform || r.Provisioned, Replica: r.Replica}
+		h := edgeHost{Role: "home", Platform: r.Platform || r.Provisioned, Replica: r.Replica}
+		if lifetimes {
+			// The row's lifetime pair (self-serve moves plan 1, design
+			// §6.4): the edge orders two unstamped entries by it.
+			h.Incarnation, h.ServingSeq = r.Incarnation, r.ServingSeq
+		}
+		hosts[r.Host] = h
 	}
 	// Region HA (spec 1 §5.4): a relocatable host is home only on the box
 	// its claim names, stamped with the installation. Before owners and
@@ -563,7 +594,12 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// the primary's stamp (region HA HA4): an unstamped alias would tie
 		// with a dead predecessor's and the edge would keep the first box
 		// by name.
-		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app, Stamp: hosts[a.Host].Stamp}
+		// So it carries the primary's lifetime pair too (none with lifetimes
+		// off), and names the primary as its target: the edge compares two
+		// aliases' pairs only for one target.
+		p := hosts[a.Host]
+		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app, Stamp: p.Stamp,
+			Incarnation: p.Incarnation, ServingSeq: p.ServingSeq, TargetHost: a.Host}
 	}
 
 	// Replica placements (#162): a row minted from a role=replica record —
@@ -637,11 +673,15 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// A catch-all we serve IS a materialized claim, which is what the
 		// mark means, so say so.
 		role, alias := "wildcard", false
-		var acct, app string
+		var acct, app, target string
 		var stamp int64
+		var inc, seq uint64
 		if primary, served := catchallServed[wd.Host]; served {
 			role, alias = "home", true
 			stamp = hosts[primary].Stamp // the dial half is the primary's installation
+			// and the primary's lifetime: its pair, and the primary as the
+			// target. The cert half dials nothing and carries neither.
+			inc, seq, target = hosts[primary].Incarnation, hosts[primary].ServingSeq, primary
 			// The owner is the wildcard claim's, and only when the primary
 			// the catch-all is served by (with its prefixes) agrees with it:
 			// every route behind the name has to have one owner.
@@ -649,7 +689,8 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 			o.add(wd.Account, wd.App)
 			acct, app = o.owner()
 		}
-		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app, Stamp: stamp}
+		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app, Stamp: stamp,
+			Incarnation: inc, ServingSeq: seq, TargetHost: target}
 	}
 
 	// Asset-cache blocks (edge asset cache design §3.3, §4.1), last, over the
@@ -875,13 +916,16 @@ func edgesFileSecretsFP(getenv func(string) string) string {
 // with a log line when there is no deployment bucket. Single-box deployments:
 // the file is published and nothing reads it yet.
 //
+// lifetimes is the box's lifetimes switch, runAgent's boxJudge != nil: the
+// writer publishes the lifetime pair exactly when the box judges lifetimes.
+//
 // With CARLOS_ASSET_CACHE=1 the file carries each catching host's assets
 // block (edge asset cache design §4.1), and two more things make a pass due:
 // a change in any local route's serving build (sb, the activator's
 // ServingGen; a generation switch changes no registry row), and an assets
 // rewrite coming due (assetPolicy.rewriteDue: a published at would advance
 // by 20 minutes or more, or the authority clocks first became known).
-func edgesFileLoop(reg *registry.Registry, sb servingBuild) {
+func edgesFileLoop(reg *registry.Registry, lifetimes bool, sb servingBuild) {
 	ctx := context.Background()
 	if shouldSkipPublisherElection(os.Getenv) {
 		log.Printf("agent: edges file loop is a platform-box job — skipped on a fleet box")
@@ -989,7 +1033,7 @@ func edgesFileLoop(reg *registry.Registry, sb servingBuild) {
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
 		ident = withSeedsFields(ident, dataDir, optDir)
-		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims, assets)
+		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims, lifetimes, assets)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an
 			// outage) is retried on a backoff, and each retry must not be a

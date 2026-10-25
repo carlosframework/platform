@@ -1,7 +1,6 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,6 +45,10 @@ type offWorld struct {
 	acct string
 	mu   sync.Mutex
 	now  time.Time
+	// judge, when set, is every box's lifetime judge, wired as the agent
+	// wires newBoxJudge's (the moves worker, its offline view and the
+	// reconcile pass). Nil: the boxes judge nothing, as before.
+	judge *provision.LifetimeJudge
 }
 
 func (wd *offWorld) clock() time.Time {
@@ -199,19 +202,20 @@ func (b *offBox) getenv(k string) string {
 // worker over the same registry and data directory.
 func (b *offBox) restart() {
 	b.svc = activator.New(activator.Config{Bucket: "data", Idle: time.Hour}, &fakeWakeBackend{}, b.reg)
-	cfg := moveCfg{Region: b.region, Box: b.name, DataDir: b.dd, OptDir: b.opt, Quiesced: b.svc.Quiesced, Route: b.reg.Get, Now: b.wd.clock}
+	cfg := moveCfg{Judge: b.wd.judge, Region: b.region, Box: b.name, DataDir: b.dd, OptDir: b.opt, Quiesced: b.svc.Quiesced, Route: b.reg.Get, Now: b.wd.clock}
 	armOffline(&cfg, b.dd, b.reg, b.svc, nil, hostwrite.Config{}, b.getenv)
 	// The stage-requested marker is root's business, and its throttled
 	// timer would outlive the test's directories.
 	cfg.Offline = newOfflineView(cfg, nil)
 	cfg.ReleaseHold = releaseHeld(b.reg, nil)
+	cfg.ReleaseHoldSeq = releaseHeldSeq(b.reg, nil)
 	cfg.Procs = func(host string) (int, error) { return cgroup.HostProcs(b.cg, host, "") }
 	b.w = newMovesWorker(cfg)
 }
 
 func (b *offBox) reconcile() {
 	b.wd.t.Helper()
-	cfg := provision.ReconcileConfig{Region: b.region, DataDir: b.dd}
+	cfg := provision.ReconcileConfig{Region: b.region, DataDir: b.dd, Judge: b.wd.judge}
 	if b.nested {
 		cfg.Layout = func(context.Context, release.Store) (string, error) { return release.LayoutModeNested, nil }
 	} else {
@@ -924,7 +928,7 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 	if armedOfflineCapable() {
 		t.Fatal("capable with no worker armed")
 	}
-	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); len(got) != 0 {
+	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1}) {
 		t.Fatalf("no worker armed: %v", got)
 	}
 	wdCap := newOffWorld(t)
@@ -933,11 +937,11 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 	if !armedOfflineCapable() {
 		t.Fatal("a capable armed worker does not publish")
 	}
-	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capOfflineMove1, capOfflineStage1}) {
+	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, capOfflineMove1, capOfflineStage1}) {
 		t.Fatalf("capable box: %v", got)
 	}
 	base := edgesFileCapabilities(env("CARLOS_REGION_HA", "1"))
-	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capRegionHA1, capOfflineMove1, capOfflineStage1}) || !slices.Equal(base, []string{capRegionHA1}) {
+	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capLifetimes1, capRegionHA1, capOfflineMove1, capOfflineStage1}) || !slices.Equal(base, []string{capLifetimes1, capRegionHA1}) {
 		t.Fatalf("region HA too: %v (base %v)", got, base)
 	}
 	for _, kv := range [][]string{
@@ -1128,18 +1132,21 @@ func TestOfflineDormantIsMain(t *testing.T) {
 	if json.Unmarshal(b1, &m1) != nil || json.Unmarshal(b2, &m2) != nil {
 		t.Fatal("edges files do not parse")
 	}
-	if caps, _ := m2["capabilities"].([]any); len(caps) != 2 || caps[0] != capOfflineMove1 || caps[1] != capOfflineStage1 {
+	if caps, _ := m2["capabilities"].([]any); len(caps) != 3 || caps[0] != capLifetimes1 || caps[1] != capOfflineMove1 || caps[2] != capOfflineStage1 {
 		t.Fatalf("capabilities: %v", m2["capabilities"])
 	}
+	// The plain file carries the lifetimes floor alone.
+	if caps, _ := m1["capabilities"].([]any); len(caps) != 1 || caps[0] != capLifetimes1 {
+		t.Fatalf("fixture: the plain file's capabilities are %v", m1["capabilities"])
+	}
+	delete(m1, "capabilities")
 	delete(m2, "capabilities")
 	delete(m1, "generation")
 	delete(m2, "generation")
 	if !reflect.DeepEqual(m1, m2) {
 		t.Fatalf("the edges file differs beyond the capability:\n %s\n %s", b1, b2)
 	}
-	if bytes.Contains(b1, []byte("capabilities")) {
-		t.Fatal("fixture: the plain file has capabilities")
-	}
+
 }
 
 // M1: a failed startup listing keeps every row only until the next

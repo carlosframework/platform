@@ -41,16 +41,16 @@ func (s *Server) StartRunSweep(ctx context.Context) {
 		log.Printf("console: run sweep: off on a host-claim console, where carlos run is refused")
 		return
 	}
-	t := time.NewTicker(runSweepInterval)
-	defer t.Stop()
-	for pass := 0; ; pass++ {
-		s.runSweepPass(ctx, time.Now(), pass%runSweepHousekeepingEvery == 0)
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
+	pass := 0
+	lifetimesWorker(ctx, runSweepInterval, func(ctx context.Context) {
+		// Each pass is a unit of record work (lifetimes_cutover.go). The
+		// housekeeping count advances only on a pass that ran.
+		if s.lifetimesIteration(ctx, "run sweep", true, false, func(ctx context.Context) {
+			s.runSweepPass(ctx, time.Now(), pass%runSweepHousekeepingEvery == 0)
+		}) {
+			pass++
 		}
-	}
+	})
 }
 
 // runSweep is one full pass: every phase.
@@ -69,15 +69,17 @@ func (s *Server) runSweep(ctx context.Context, now time.Time) { s.runSweepPass(c
 // saw every record.
 //
 // With the record view armed the records are read from it (recordWalkStore);
-// every write, and the orphan phase's listing of runs/, stays on the bucket.
+// every write, and the orphan phase's listing of runs/, stays on the bucket,
+// and so does the re-read of an orphan's owning record before it is deleted
+// (orphanConfirmed).
 func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping bool) {
 	if s.cfg.Releases == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, runSweepTimeout)
 	defer cancel()
-	src, _ := s.recordWalkStore(ctx, s.cfg.Releases)
-	recs, complete, err := provision.ListAllRecordsTolerant(ctx, src)
+	src, viewed := s.recordWalkStore(ctx, s.cfg.Releases)
+	recs, complete, err := provision.ListAllRecordsTolerantJudged(ctx, src, provision.JudgeFrom(ctx))
 	if err != nil {
 		log.Printf("console: run sweep: list records: %v", err)
 		return
@@ -125,7 +127,7 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 			log.Printf("console: run sweep: pass cut short: %v", ctx.Err())
 			return
 		}
-		s.sweepOrphanRuns(ctx, app[0], app[1], named, now)
+		s.sweepOrphanRuns(ctx, app[0], app[1], named, now, viewed)
 	}
 	if full && s.recordView != nil {
 		s.lastOrphanFull = now
@@ -270,7 +272,7 @@ func (s *Server) sweepTerminalRun(ctx context.Context, c runCall, r *provision.R
 // marker, so it is neither a create in flight nor a run anyone can read): it
 // goes once its newest object is a day old, and stays when the store cannot
 // say.
-func (s *Server) sweepOrphanRuns(ctx context.Context, acct, app string, named map[string]bool, now time.Time) {
+func (s *Server) sweepOrphanRuns(ctx context.Context, acct, app string, named map[string]bool, now time.Time, confirm bool) {
 	rel := s.cfg.Releases
 	dirs, err := rel.ListDirs(ctx, runs.RunsPrefix(acct, app))
 	if err != nil {
@@ -290,6 +292,9 @@ func (s *Server) sweepOrphanRuns(ctx context.Context, acct, app string, named ma
 		switch {
 		case err == nil:
 			if now.Sub(req.RequestedAt) <= runs.KeepFor {
+				continue
+			}
+			if confirm && !s.orphanConfirmed(ctx, acct, app, req.Host, id) {
 				continue
 			}
 			if !accountRead {
@@ -313,6 +318,25 @@ func (s *Server) sweepOrphanRuns(ctx context.Context, acct, app string, named ma
 			log.Printf("console: run sweep: %s/%s %s: delete orphan: %v", acct, app, id, err)
 		}
 	}
+}
+
+// orphanConfirmed reads the run's owning record from the bucket, judged,
+// before an orphan the record view's walk found is deleted. The judged walk
+// over a snapshot omits a record migrated after the snapshot was taken (its
+// old body beside the bucket's newer slot reads stale), so the walk's
+// absence is not the bucket's. The run is an orphan only when the bucket has
+// no valid record for its host or that record names another run; a read
+// that fails keeps it for a later pass.
+func (s *Server) orphanConfirmed(ctx context.Context, acct, app, host, id string) bool {
+	rec, _, err := s.readRecord(ctx, acct, app, host)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return true
+	case err != nil:
+		log.Printf("console: run sweep: %s/%s %s: re-read the owning record %s: %v (kept this pass)", acct, app, id, host, err)
+		return false
+	}
+	return rec.ActiveRun == nil || rec.ActiveRun.ID != id
 }
 
 // orphanRunEnd writes an orphan run's run-end row before its objects go

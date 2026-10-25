@@ -115,6 +115,8 @@ var claimUnsupported = map[string]string{
 		"no operation gates both, so every transfer is refused",
 	claimMoveResolveUnavailableMsg: "the operator's door out of a stuck move (CARLOS_MOVES_PHASE1) has only its gate until " +
 		"the Moves resolution body lands; it answers this sentence and writes nothing",
+	msgLifetimesClaimsOn: "instance lifetimes are the claims-off console's protocol (self-serve moves plan 1); " +
+		"the cutover door refuses after its operator check and before it reads or writes anything",
 	claimDBReadResidencyMsg: "a forwarded db read needs the root signer, which a host-claim console never uses for it " +
 		"(db region forward spec §6): the reads route reads the record and answers main's residency sentence, writing nothing",
 	seedClaimConsoleRefusal().Msg: "seeded instances need nested boxes, and the claim-armed path waits for #250 (seeded-instances spec §3.4); " +
@@ -184,6 +186,12 @@ var claimWriterReasons = map[string]string{
 		"(Store.GrantAt and Revoke); enabled operator DBs are guarded too and refuse these unbound legacy grants; no route or worker writes them",
 	"sql/mail_counts": "retired by the senders migration: nothing writes it, the one-shot backfill only reads it, " +
 		"and DropLegacyMailCounts drops it",
+	"sql/host_allocations": "written only by the claims-off instance-lifetime protocol's persisted intents (BeginAllocation, BeginRetirement and BeginMigration in lifetimes_store.go), " +
+		"which no door reaches until plan 1 Task 3 adds the create door; an armed (claims-on) store refuses these writes without a permit, which Task 2's tests pin",
+	"sql/record_migrations": "written only by the claims-off instance-lifetime protocol's persisted intents (BeginAllocation, BeginRetirement and BeginMigration in lifetimes_store.go), " +
+		"which no door reaches until plan 1 Task 3 adds the create door; an armed (claims-on) store refuses these writes without a permit, which Task 2's tests pin",
+	"sql/record_retirements": "written only by the claims-off instance-lifetime protocol's persisted intents (BeginAllocation, BeginRetirement and BeginMigration in lifetimes_store.go), " +
+		"which no door reaches until plan 1 Task 3 adds the create door; an armed (claims-on) store refuses these writes without a permit, which Task 2's tests pin",
 }
 
 // claimCoordinators are boundary methods that hold the gate for a caller and

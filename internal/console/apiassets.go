@@ -167,7 +167,7 @@ func (s *Server) handleAPIAssetsStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	recs, truncated, skipped, err := provision.ListRecordsComplete(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
+	recs, truncated, skipped, err := s.listRecordsComplete(ctx, acct.Sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: api assets status %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not list instances")
@@ -197,20 +197,26 @@ func (s *Server) handleAPIAssetsStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // homeAssetsEntry is one host entry as the status door elects it: the
-// reader's Host plus the installation stamp the edge's home map orders
-// claims by (internal/edge homemap.go's edgesFileView.Stamp).
+// reader's Host plus what the edge's home map orders claims by
+// (internal/edge homemap.go's edgesHostView): the installation stamp, and
+// the lifetime pair and target a claims-off box publishes.
 type homeAssetsEntry struct {
 	edgesfile.Host
-	Stamp int64 `json:"stamp"`
+	Stamp       int64  `json:"stamp"`
+	Incarnation uint64 `json:"incarnation"`
+	ServingSeq  uint64 `json:"serving_seq"`
+	TargetHost  string `json:"target_host"`
 }
 
 // homeAssets folds the edges files into host -> the assets block of the
 // entry an edge dials for it, nil when that entry publishes none. The
 // election is the edge's own (internal/edge homemap.go foldHomes and
 // dialBeats), rule for rule: only a home-role entry is a candidate; files
-// are taken in object-key order; a later entry takes the host when it is a
-// route and the holder an alias, or, being of the same kind, when its stamp
-// is higher; otherwise the first keeps it. The winner's block is taken
+// are taken in object-key order; a later entry takes the host when
+// edgesfile.DialBeats says so, the precedence the edge itself calls (a
+// route over an alias, then the stamp, then between unstamped entries the
+// lifetime pair, aliases only for one target); otherwise the first keeps
+// it. The winner's block is taken
 // whole, its absence included, so a losing box's newer block is never
 // reported as the home's. Left out on purpose are the parts of the fold
 // that depend on which edge is reading (its own box, and whether it has an
@@ -242,12 +248,12 @@ func homeAssets(files []edgesFilePlacementView) map[string]*edgesfile.HostAssets
 	return out
 }
 
-// homeAssetsBeats is the edge's dialBeats over two home-role entries: a
-// route beats an alias, then the higher installation stamp wins (a stamped
-// entry beats an unstamped one).
+// homeAssetsBeats is the edge's dialBeats over two home-role entries:
+// edgesfile.DialBeats, the edge's own precedence.
 func homeAssetsBeats(in, prev homeAssetsEntry) bool {
-	if prev.Alias != in.Alias {
-		return prev.Alias && !in.Alias
-	}
-	return in.Stamp > prev.Stamp
+	return edgesfile.DialBeats(in.dialOrder(), prev.dialOrder())
+}
+
+func (e homeAssetsEntry) dialOrder() edgesfile.DialOrder {
+	return edgesfile.DialOrder{Alias: e.Alias, Stamp: e.Stamp, Incarnation: e.Incarnation, ServingSeq: e.ServingSeq, TargetHost: e.TargetHost}
 }

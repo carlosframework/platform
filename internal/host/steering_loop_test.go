@@ -466,7 +466,7 @@ func TestSteeringLoopIsAPlatformBoxJob(t *testing.T) {
 	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 	t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
 
-	steeringLoop() // must return; a fleet box never reaches the loop
+	steeringLoop(nil) // must return; a fleet box never reaches the loop
 
 	if got := logs(); !strings.Contains(got, skipLine) {
 		t.Fatalf("log = %q, want the skip line verbatim", got)
@@ -488,7 +488,7 @@ func TestSteeringLoopArmsWithoutReleasePubkey(t *testing.T) {
 	t.Setenv("CARLOS_STEERING_ZONE_ID", "")
 
 	buf := captureRacyLog(t)
-	go steeringLoop()
+	go steeringLoop(nil)
 
 	waitFor(t, "the steering loop to arm despite no CARLOS_RELEASE_PUBKEY", func() bool {
 		return strings.Contains(buf.String(), "agent: steering loop armed")
@@ -505,7 +505,7 @@ func TestSteeringLoopDormantWhenZoneUnset(t *testing.T) {
 	t.Setenv("CARLOS_STEERING_ZONE_ID", "")
 
 	buf := captureRacyLog(t)
-	go steeringLoop()
+	go steeringLoop(nil)
 
 	waitFor(t, "the dormant line", func() bool {
 		return strings.Contains(buf.String(), "steering: zone unset — dormant")
@@ -524,7 +524,7 @@ func TestSteeringLoopDormantWhenZoneMalformed(t *testing.T) {
 	t.Setenv("CARLOS_STEERING_ZONE_ID", "/hostedzone/Z0ABCDEF1234")
 
 	buf := captureRacyLog(t)
-	go steeringLoop()
+	go steeringLoop(nil)
 
 	waitFor(t, "the dormant line for a malformed zone id", func() bool {
 		return strings.Contains(buf.String(), "steering: zone unset — dormant")

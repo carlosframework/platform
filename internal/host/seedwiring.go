@@ -47,8 +47,14 @@ func (o storeSeedObjects) Open(ctx context.Context, host, id string) (io.ReadClo
 // placed (or committed) with this id is that case: a success, and the
 // delete still runs, because the earlier call's delete may be the one that
 // failed. A CAS refused for any other reason deletes nothing.
-func seedPlacedHook(deploy, data release.Store) func(ctx context.Context, acct, app, host, id string) error {
+//
+// judge is the box's lifetime judge: the callback's context is armed with it
+// first, whatever context the activator hands it, so on a claims-off box
+// SetRecordSeed refuses a record its slot no longer vouches for
+// (os.ErrNotExist, returned) and the snapshot is not deleted.
+func seedPlacedHook(deploy, data release.Store, judge *provision.LifetimeJudge) func(ctx context.Context, acct, app, host, id string) error {
 	return func(ctx context.Context, acct, app, host, id string) error {
+		ctx = provision.WithLifetimes(ctx, judge)
 		if deploy == nil || data == nil {
 			return errors.New("seed recording is not wired on this box")
 		}
@@ -57,7 +63,7 @@ func seedPlacedHook(deploy, data release.Store) func(ctx context.Context, acct, 
 		}
 		_, err := provision.SetRecordSeed(ctx, deploy, acct, app, host, provision.SeedPlace(id))
 		if errors.Is(err, provision.ErrSeedConflict) {
-			rec, gerr := provision.GetRecord(ctx, deploy, acct, app, host)
+			rec, gerr := judgedRecord(ctx, deploy, judge, acct, app, host)
 			if gerr != nil {
 				return gerr
 			}
@@ -116,6 +122,9 @@ type seedBox struct {
 	Prefix       string
 	Swept        func() bool
 	NextFenceGen func() (uint64, error)
+	// Judge is the box's lifetime judge, for the placed callback
+	// (seedPlacedHook). Nil on a claims-on box.
+	Judge *provision.LifetimeJudge
 }
 
 // wireSeedPlacement arms seeded instances on this box (seeded-instances
@@ -150,7 +159,7 @@ func wireSeedPlacement(eb *activator.ExecBackend, claimArmed bool, openData, ope
 		return
 	}
 	eb.Seeds = storeSeedObjects{data}
-	eb.OnSeedPlaced = seedPlacedHook(deploy, data)
+	eb.OnSeedPlaced = seedPlacedHook(deploy, data, box.Judge)
 	h := &provision.SeedHooks{Data: data}
 	if !claimArmed {
 		h.NestedOK = eb.NestedOK

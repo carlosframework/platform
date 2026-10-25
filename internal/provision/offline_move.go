@@ -3,6 +3,7 @@ package provision
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 )
@@ -23,7 +24,15 @@ import (
 // No code in this file Puts a record. Each transition is a mut for
 // SetRecordMove, so the write is provision's own read-CAS-write, which
 // advances record_seq. Across a whole move the record changes only in
-// region, move, last_move, record_seq and move.updated_at.
+// region, move, last_move, record_seq, move_seq and move.updated_at.
+//
+// move_seq (self-serve moves plan 1 Task 7) advances on exactly the
+// transitions that change who serves the host: the hold (OfflineStart,
+// OfflineStartStaged), the target's open (OfflineOpenTransition), the
+// source's reopening (OfflineAbort from stopping through landed) and the
+// finish of a move that went offline (OfflineFinish). Each sets move.seq to
+// the new value in the same write, so a box writes the row's serving_seq from
+// the transition it applies. Every other transition leaves both alone.
 
 // MoveKindOffline is MoveState.Kind for an offline operator move. Every other
 // move leaves Kind empty.
@@ -87,6 +96,22 @@ const (
 // error, so a transition that can return it is called only through
 // SetRecordMove.
 var errRecordUnchanged = errors.New("provision: the record already says this")
+
+// advanceMoveSeq is one move_seq advance, inside a transition's mutation:
+// move_seq + 1, and move.seq set to it while the record carries a move. A
+// count already at the largest value the console's int64 counters hold is
+// refused with ErrLifetimeExhausted, so the transition fails and writes
+// nothing. Called after the transition's own checks.
+func advanceMoveSeq(rec *Record) error {
+	if rec.MoveSeq >= math.MaxInt64 {
+		return fmt.Errorf("%s: move_seq %d: %w", rec.Host, rec.MoveSeq, ErrLifetimeExhausted)
+	}
+	rec.MoveSeq++
+	if rec.Move != nil {
+		rec.Move.Seq = rec.MoveSeq
+	}
+	return nil
+}
 
 // Offline reports whether this is an offline operator move. Nil-safe, so a
 // record at rest answers false.
@@ -187,8 +212,9 @@ func offlineBegin(id, from, to, by string, now time.Time, state string) func(*Re
 		if state == OfflineStaging {
 			t := now.UTC()
 			rec.Move.StagedAt = &t
+			return nil // a stage holds nothing
 		}
-		return nil
+		return advanceMoveSeq(rec) // the direct start is the hold
 	}
 }
 
@@ -207,6 +233,10 @@ func OfflineStartStaged(id, by string, now time.Time) func(*Record) error {
 		}
 		if now.IsZero() {
 			return fmt.Errorf("%w: %s", ErrMoveConflict, refusedMalformedStart)
+		}
+		// The staged start is the hold.
+		if err := advanceMoveSeq(rec); err != nil {
+			return err
 		}
 		t := now.UTC()
 		if s := rec.Move.StagedAt; s != nil && !t.After(*s) {
@@ -346,6 +376,10 @@ func OfflineOpenTransition(id string, now time.Time) func(*Record) error {
 		if rec.Region != rec.Move.To {
 			return fmt.Errorf("%w: %s", ErrMoveConflict, offlineRegionMoved(rec.Region))
 		}
+		// The target serves.
+		if err := advanceMoveSeq(rec); err != nil {
+			return err
+		}
 		t := now.UTC()
 		rec.Move.State, rec.Move.OpenedAt = OfflineOpen, &t
 		return nil
@@ -380,11 +414,18 @@ func OfflineAbort(id string) func(*Record) error {
 		switch rec.Move.State {
 		case OfflineReverting:
 			return errRecordUnchanged
-		case OfflineStaging, OfflineStopping, OfflineSealing, OfflineSealed:
-		case OfflineLanding, OfflineLanded:
-			rec.Region = rec.Move.From
+		case OfflineStaging:
+			// Never offline: nothing reopens, move_seq stays.
+		case OfflineStopping, OfflineSealing, OfflineSealed, OfflineLanding, OfflineLanded:
+			// The source reopens.
+			if err := advanceMoveSeq(rec); err != nil {
+				return err
+			}
 		default:
 			return fmt.Errorf("%w: %s", ErrMoveConflict, offlineAfterOpen(rec.Move.State))
+		}
+		if rec.Move.State == OfflineLanding || rec.Move.State == OfflineLanded {
+			rec.Region = rec.Move.From
 		}
 		rec.Move.State = OfflineReverting
 		return nil
@@ -421,6 +462,11 @@ func OfflineFinish(id string, now time.Time) func(*Record) error {
 			out.Outcome = OfflineOutcomeAborted
 		default:
 			return fmt.Errorf("%w: %s", ErrMoveConflict, offlineFinishState(m.State))
+		}
+		if m.StartedOffline() {
+			if err := advanceMoveSeq(rec); err != nil {
+				return err
+			}
 		}
 		if s := end.Sub(m.RequestedAt).Seconds(); s > 0 && m.StartedOffline() {
 			out.OfflineS = s

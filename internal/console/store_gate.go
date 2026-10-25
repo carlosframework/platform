@@ -161,6 +161,13 @@ type claimSQLTable struct {
 	// in an UPDATE of the retired incarnation's rows; "" means none.
 	PurgeMonotone string
 
+	// Labels lists columns whose names look like app references but are not
+	// one: a label the table's own rows carry, never a scope. The census skips
+	// them for this table only, and honours the field on a gated table only
+	// (a NonApp table may not excuse an app-looking column). Each label must
+	// exist.
+	Labels []string
+
 	// cols is the table's column list, filled in by claimSQLCensus.
 	cols []string
 }
@@ -198,6 +205,13 @@ var claimSQLTables = map[string]claimSQLTable{
 	"mail_events":           {Sqid: "account", App: "app"},
 	"mail_event_hooks":      {Sqid: "account", App: "app"},
 	"mail_event_deliveries": {Sqid: "account", App: "app"},
+	// Pending lifetimes (lifetimes_store.go): intents on a claims-off host's
+	// incarnation slot, keyed by the account sqid and app name.
+	// app_lifetime is the apps row's lifetime id at allocation time: a label
+	// for one lifetime of the app, not a second scope, and only here.
+	"host_allocations":   {Sqid: "account", App: "app", Labels: []string{"app_lifetime"}},
+	"record_retirements": {Sqid: "account", App: "app"},
+	"record_migrations":  {Sqid: "account", App: "app"},
 
 	// ---- not app-scoped: each with its reason ----
 	"sessions":           {NonApp: "browser sessions, keyed by token hash and address"},
@@ -372,8 +386,17 @@ func claimSQLCensus(db *sql.DB, tables map[string]claimSQLTable) (map[string]cla
 		sort.Strings(spec.cols)
 		present[name] = spec
 		var appCols []string
+		labels := map[string]bool{}
+		if spec.NonApp == "" {
+			for _, c := range spec.Labels {
+				labels[c] = true
+				if !cols[name][c] {
+					bad("table %q: label column %q is missing", name, c)
+				}
+			}
+		}
 		for c := range cols[name] {
-			if claimAppish(c) {
+			if claimAppish(c) && !labels[c] {
 				appCols = append(appCols, c)
 			}
 		}

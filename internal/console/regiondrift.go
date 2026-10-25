@@ -3,8 +3,7 @@ package console
 import (
 	"context"
 	"log"
-
-	"github.com/carlosframework/platform/internal/provision"
+	"time"
 )
 
 // discrepancyScanCap bounds one app's record listing. ListRecords treats
@@ -20,8 +19,20 @@ const discrepancyScanCap = 10000
 // provenance, so each line is a CANDIDATE for review, worded as one (C29).
 // It only logs: an error is reported and skipped, never returned, so the
 // check can neither block nor fail console start.
+//
+// It reads instance records, so it runs as a unit of record work
+// (lifetimes_cutover.go): admitted as a read, and retried every
+// lifetimesWatchInterval while the console is still starting.
 func (s *Server) LogPlacementDiscrepancies(ctx context.Context) {
-	s.logPlacementDiscrepancies(ctx, discrepancyScanCap)
+	for !s.lifetimesIteration(ctx, "placement check", false, false, func(ctx context.Context) {
+		s.logPlacementDiscrepancies(ctx, discrepancyScanCap)
+	}) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(lifetimesWatchInterval):
+		}
+	}
 }
 
 func (s *Server) logPlacementDiscrepancies(ctx context.Context, scanCap int) {
@@ -34,7 +45,7 @@ func (s *Server) logPlacementDiscrepancies(ctx context.Context, scanCap int) {
 		return
 	}
 	for _, a := range apps {
-		recs, truncated, err := provision.ListRecords(ctx, s.cfg.Releases, a.Sqid, a.App, scanCap)
+		recs, truncated, err := s.listRecords(ctx, a.Sqid, a.App, scanCap)
 		if err != nil {
 			log.Printf("console: placement discrepancy check %s/%s: %v", a.Sqid, a.App, err)
 			continue
