@@ -49,6 +49,7 @@ route GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}
 route GET /api/cli/apps/{account}/{app}/domains
 route GET /api/cli/apps/{account}/{app}/domains/{host}
 route GET /api/cli/apps/{account}/{app}/door-keys
+route GET /api/cli/apps/{account}/{app}/edge-refs/{code}
 route GET /api/cli/apps/{account}/{app}/email
 route GET /api/cli/apps/{account}/{app}/email/events
 route GET /api/cli/apps/{account}/{app}/email/events/push

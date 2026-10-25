@@ -1146,6 +1146,50 @@ func TestActivatorWakeCoalesces(t *testing.T) {
 	}
 }
 
+// The request that starts a wake is marked as the one that woke the app
+// (edge.MarkWoke, read back by the edge's request records); a request that
+// queues behind the same wake is not, though it waited just as long.
+func TestActivatorMarksOnlyTheWakingRequestWoke(t *testing.T) {
+	t.Parallel()
+	a, b, _, _ := testActivator(t, time.Minute)
+	b.startGate = make(chan struct{})
+	rt := testRoute("woke.example.com")
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+
+	serve := func(req *http.Request) <-chan int {
+		done := make(chan int, 1)
+		go func() {
+			out := httptest.NewRecorder()
+			if !a.ServeHTTP(out, req, rt, proxy) {
+				t.Error("activator did not handle a hibernating route")
+			}
+			done <- out.Code
+		}()
+		return done
+	}
+	first, _ := edge.WithAnswerFlag(httptest.NewRequest("GET", "https://woke.example.com/", nil))
+	firstDone := serve(first)
+	// The first request holds the gated wake before the second arrives, so
+	// the second can only join it.
+	waitFor(t, "the wake to begin", func() bool { _, _, s := b.counts(); return s == 1 })
+	second, _ := edge.WithAnswerFlag(httptest.NewRequest("GET", "https://woke.example.com/", nil))
+	secondDone := serve(second)
+	time.Sleep(50 * time.Millisecond)
+	close(b.startGate)
+	if c1, c2 := <-firstDone, <-secondDone; c1 != http.StatusOK || c2 != http.StatusOK {
+		t.Fatalf("statuses %d, %d; want 200, 200", c1, c2)
+	}
+	if !edge.Woke(first) {
+		t.Fatal("the request that started the wake is not marked woke")
+	}
+	if edge.Woke(second) {
+		t.Fatal("a request that joined the wake is marked woke")
+	}
+	if _, _, starts := b.counts(); starts != 1 {
+		t.Fatalf("starts = %d, want one wake", starts)
+	}
+}
+
 // OnWake (customer-fleets plan, Task 6: a fleet box's binding publish) must
 // fire after a successful wake, named with the right host, and — the whole
 // point of running it via `go a.OnWake(host)` rather than calling it inline —

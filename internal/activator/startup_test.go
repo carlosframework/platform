@@ -45,7 +45,7 @@ func TestStartupBlocksWorkerAndSidecarAdmission(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := a.begin(ctx, rt, true); !errors.Is(err, context.Canceled) {
+	if _, err := a.begin(ctx, rt, true, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled request: %v", err)
 	}
 	if a.Owns(rt.Host) {

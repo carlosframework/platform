@@ -35,6 +35,10 @@ type outcome struct {
 	// generations on. The cache tags what it stores with them (spec §7.2).
 	genHost string
 	gen     uint64
+	// woke is set by the activator on the one request that started a wake
+	// (MarkWoke), so a request record can say which request woke the app.
+	// Requests that queued behind the same wake are not marked.
+	woke bool
 }
 
 // causeClientGone is the cause noted when a proxy fails because the CLIENT
@@ -70,6 +74,24 @@ func MarkAnswered(r *http.Request) {
 	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
 		o.answered = true
 	}
+}
+
+// MarkWoke records that r started a wake of its instance; a no-op when r is
+// nil or carries no outcome, like MarkAnswered, so the activator can call it
+// for its platform callers (a carlos run, a test) that have no request.
+func MarkWoke(r *http.Request) {
+	if r == nil {
+		return
+	}
+	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
+		o.woke = true
+	}
+}
+
+// Woke reports whether MarkWoke was called for r.
+func Woke(r *http.Request) bool {
+	o, ok := r.Context().Value(answeredKey{}).(*outcome)
+	return ok && o.woke
 }
 
 // waited reports how long r has been served for, when the edge attached an

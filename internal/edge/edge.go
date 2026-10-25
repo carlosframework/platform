@@ -178,6 +178,12 @@ type Edge struct {
 	// every app nobody has switched on.
 	analyticsMeter atomic.Pointer[analyticsMeterRef]
 	analyticsOn    atomic.Pointer[map[string]bool]
+	// requestRecords, when set, receives every response the observer defer
+	// sees and every protection-rule match (reqrecords.go). Atomic like
+	// analyticsMeter, so it can be wired after construction while serving
+	// is underway. Nil = no request records, which is every box until it is
+	// wired.
+	requestRecords atomic.Pointer[requestRecorderRef]
 	// geo is the GeoIP reader every request's lookup goes through (geoip
 	// spec §5.4); never nil after New, empty until a database is installed.
 	// geoLookup is what decideGeo calls: geo.Lookup in production, a spy in
@@ -1682,6 +1688,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)
 			}
 			e.observeAnalytics(up.route, r, ob, bytes)
+			e.observeRecords(up.route, up.viaTunnel, r, ob, out)
 		}()
 	}
 

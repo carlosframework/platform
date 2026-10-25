@@ -1468,7 +1468,12 @@ func (a *Service) awaitStartup(ctx context.Context, deadline <-chan time.Time) e
 // scheduled tick that stamped would reset the idle window on every fire, so
 // any schedule tighter than that window would pin its instance awake forever
 // for however little work the handler does.
-func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (release func(), err error) {
+//
+// req is the member request being served, nil for a caller with none (a
+// carlos run, beginRequest). Only the edge's request records read it: the
+// request that starts a wake is marked (edge.MarkWoke) so its record can say
+// it woke the app.
+func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req *http.Request) (release func(), err error) {
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
 	arrival := time.Now()
@@ -1510,6 +1515,7 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
 			a.entries[rt.Host] = e
 			go a.wake(e)
+			edge.MarkWoke(req)
 		}
 		// A held recovery probe serves nothing until the source opens.
 		if e.probeHeld {
@@ -1573,7 +1579,7 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 
 // beginRequest is begin for member traffic: activity counts.
 func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release func(), err error) {
-	return a.begin(ctx, rt, true)
+	return a.begin(ctx, rt, true, nil)
 }
 
 // awaitWake is a waiter's wait on one wake: begin's and WakeWorker's. It
@@ -5426,7 +5432,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 	// entry stayed local — placement converges at the next sleep boundary,
 	// since its state is already in S3. Single-box v1 always wakes locally.
 
-	release, err := a.begin(r.Context(), rt, stamp)
+	release, err := a.begin(r.Context(), rt, stamp, r)
 	if err != nil {
 		return a.serveWakeError(w, r, rt, err)
 	}

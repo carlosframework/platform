@@ -955,6 +955,16 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		e.EnableAnalytics(am)
 		setAnalyticsSink(e.SetAnalyticsOn)
 		go usageLoop(m.Drain, am)
+		// Edge request records (spec 2026-10-24-edge-request-protection-design):
+		// sampled 404 and rule-match records plus per-minute counts, filed
+		// into the log sink and shipped by logshipLoop. The same data dir as
+		// the analytics meter, so the record salt is the analytics day salt.
+		// The nil check is on the concrete recorder: a nil *Recorder passed
+		// as the edge's interface would not be nil to it.
+		if rec := newRequestRecorder(logSink, dataDir(), os.Getenv, time.Now); rec != nil {
+			e.EnableRequestRecords(rec)
+			go reqrecLoop(rec, time.NewTicker(time.Minute).C)
+		}
 	}, edgeOpts...)
 
 	var seedErr error

@@ -817,6 +817,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/domains":               claimRead("lists domain claims"),
 	"route GET /api/cli/apps/{account}/{app}/domains/{host}":        claimRead("reads one domain claim and its DNS status"),
 	"route GET /api/cli/apps/{account}/{app}/door-keys":             claimRead("lists door keys"),
+	"route GET /api/cli/apps/{account}/{app}/edge-refs/{code}":      claimRead("reads one edge record and the mesh key to verify the code"),
 	"route GET /api/cli/apps/{account}/{app}/email":                 claimRead("reads the email record"),
 	"route GET /api/cli/apps/{account}/{app}/email/events":          claimRead("reads mail events"),
 	"route GET /api/cli/apps/{account}/{app}/email/events/push":     claimRead("reads the push hook status"),

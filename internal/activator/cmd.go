@@ -466,7 +466,7 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 	defer cancel()
 	var release func()
 	for {
-		r, err := a.begin(wctx, rt, true)
+		r, err := a.begin(wctx, rt, true, nil)
 		if err == nil {
 			release = r
 			break

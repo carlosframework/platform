@@ -17,6 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/reqrec"
 )
 
 // claimPageRead is a browser GET of a page, the owner signed in.
@@ -174,6 +175,10 @@ var claimReadProbes = map[string]claimProbe{
 		"/api/cli/apps/bab/titogo/email/events", `"events"`),
 	"route GET /api/cli/apps/{account}/{app}/email/events/push": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailPush(t) },
 		"/api/cli/apps/bab/titogo/email/events/push", "/mail/events"),
+	// An unsealed code needs no mesh key to decode, so the probe answers 200
+	// without seeding one; the record is simply not found.
+	"route GET /api/cli/apps/{account}/{app}/edge-refs/{code}": claimAPIRead(nil,
+		"/api/cli/apps/bab/titogo/edge-refs/"+reqrec.NewRef(time.Now(), reqrec.TierProbe, "probe-paths", "box1", nil), `"tier":"probe"`),
 	"route GET /api/cli/apps/{account}/{app}/errors":   claimAPIRead(nil, "/api/cli/apps/bab/titogo/errors", `"log_level"`),
 	"route GET /api/cli/apps/{account}/{app}/features": claimAPIRead(nil, "/api/cli/apps/bab/titogo/features", `"features"`),
 	"route GET /api/cli/apps/{account}/{app}/geo": claimAPIRead(func(t *testing.T, cx *claimCase) {

@@ -604,6 +604,13 @@ var exemptFromLegacyPin = map[string]bool{
 	// nothing about the account; only what the deployment's database says
 	// about an address the caller chose.
 	"GET /api/cli/apps/{account}/{app}/geo": true,
+	// The edge reference code read (apiedgeref.go) is new access on the logs
+	// read's footing: an authenticated, app-scoped read of the same app's
+	// edge records, behind the same instance gate and roles. An unsealed
+	// code, or a sealed one the console has no mesh key to check, decodes
+	// and is answered with verified:false; a forged or malformed code gets
+	// the gate's own 404. It did not exist before service principals.
+	"GET /api/cli/apps/{account}/{app}/edge-refs/{code}": true,
 	// The import door (seeded-instances spec §6.1) is new access on the
 	// create door's footing: every import call takes the instance role, as
 	// the create that begins the import does. It did not exist before

@@ -673,6 +673,10 @@ func (s *Server) registerCLIRoutes() {
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/logs", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPILogs)
+	// The edge reference code read (apiedgeref.go): what the owner asks when
+	// a visitor reads out the code from a block page. It reads the app's own
+	// edge records, so it takes the logs door's gate and roles.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/edge-refs/{code}", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIEdgeRef)
 	// The errors read (`carlos errors`, apierrors.go) — the logs door's twin,
 	// over the same window from the other end: the same gate, the same roles,
 	// and an app token may read its own app's errors for the same reason it
