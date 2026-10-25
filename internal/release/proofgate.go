@@ -306,8 +306,9 @@ func (g *ProofGate) admit(ctx context.Context, s Store, optDir string, rt regist
 	return v, false
 }
 
-// manifestSHA is the manifest's sha256 for this platform, from the staged
-// sibling when there is one and the bucket otherwise, cached per promotion.
+// manifestSHA is the manifest's sha256 for this platform (its binary, or its
+// rootfs image: Manifest.BoxArtifact), from the staged sibling when there is
+// one and the bucket otherwise, cached per promotion.
 func (g *ProofGate) manifestSHA(ctx context.Context, s Store, optDir, acct, app string, ptr *ChannelPointer) (string, error) {
 	k := promotionKey{acct, app, ptr.Version, ptr.PromotedAt.Unix()}
 	g.mu.Lock()
@@ -323,7 +324,8 @@ func (g *ProofGate) manifestSHA(ctx context.Context, s Store, optDir, acct, app 
 			return "", err
 		}
 	}
-	sha = m.Artifacts[adoptPlatform].SHA256
+	art, _ := m.BoxArtifact(adoptPlatform)
+	sha = art.SHA256
 	g.mu.Lock()
 	g.shas[k] = sha
 	g.mu.Unlock()

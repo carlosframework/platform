@@ -69,6 +69,21 @@ type probeEnv struct {
 	selfCgroup func() (string, error)
 	// ioEnforced says whether io.weight has a controller behind it.
 	ioEnforced func(selfCgroup string) bool
+
+	// The terminal devices PrivateDevices= carries into a private /dev
+	// (Plan 2 deviation 8): devPts is /dev/pts, and openPtmx opens
+	// /dev/ptmx (O_RDWR|O_NOCTTY) and closes it at once. Read by the
+	// rootfs probe's pts-private line; Plan 6 adds it to this probe.
+	devPts   string
+	openPtmx func() error
+	// boxAddrs is instancectl.BoxAddrsPath: root's list of the box's own
+	// interface addresses, one per line, which the box-addr line must find
+	// closed (#367). Both probes read it.
+	boxAddrs string
+	// mmapWX maps one page PROT_READ|PROT_WRITE|PROT_EXEC and unmaps it at
+	// once (R11): MemoryDenyWriteExecute=yes must refuse it, in both
+	// probes, which never get the jit drop-in.
+	mmapWX func() error
 }
 
 // cgroupMountpoint is the fixed system path the cgroup-ro-mount check
@@ -87,9 +102,15 @@ var errNotELOOP = errors.New("symlink was followed")
 // failed unit would hide it.
 func RunProbe(args []string) {
 	fs := flag.NewFlagSet("instance-probe", flag.ExitOnError)
-	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-probe")
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-probe [--rootfs]")
+	rootfs := fs.Bool("rootfs", false, "the rootfs probe's checks, from inside the probe image (carlos-instance-rootfs-probe.service)")
 	_ = fs.Parse(args)
-	r := runChecks(productionProbeEnv())
+	var r instancectl.ProbeReport
+	if *rootfs {
+		r = runRootfsChecks(productionRootfsProbeEnv())
+	} else {
+		r = runChecks(productionProbeEnv())
+	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(r)
@@ -120,6 +141,9 @@ func productionProbeEnv() probeEnv {
 		abstractScoped: realAbstractCheck,
 		selfCgroup:     ownCgroupDir,
 		ioEnforced:     ioWeightEnforced,
+
+		boxAddrs: instancectl.BoxAddrsPath,
+		mmapWX:   realMmapWX,
 	}
 }
 
@@ -162,46 +186,46 @@ func exactly(dir string, want ...string) (string, bool) {
 	return "", true
 }
 
+// verdicts collects a report's lines. add records a line as given; pass
+// records "ok", or "fail" with detail.
+type verdicts struct{ r instancectl.ProbeReport }
+
+func (v *verdicts) add(check, verdict, detail string) {
+	v.r.Lines = append(v.r.Lines, instancectl.VerdictLine{Check: check, Verdict: verdict, Detail: detail})
+}
+
+func (v *verdicts) pass(check string, detail string, ok bool) {
+	if ok {
+		v.add(check, "ok", "")
+	} else {
+		v.add(check, "fail", detail)
+	}
+}
+
+// report is the lines with their verdict: ready unless a line failed.
+func (v *verdicts) report() instancectl.ProbeReport {
+	v.r.Ready = true
+	for _, l := range v.r.Lines {
+		if l.Verdict == "fail" {
+			v.r.Ready = false
+		}
+	}
+	return v.r
+}
+
 // runChecks is the verdict. Each line names the property it checks; "fail"
 // blocks readiness, "unverified" does not, "ok" is what a ready box shows
 // on every line.
 func runChecks(e probeEnv) instancectl.ProbeReport {
-	var r instancectl.ProbeReport
-	add := func(check, verdict, detail string) {
-		r.Lines = append(r.Lines, instancectl.VerdictLine{Check: check, Verdict: verdict, Detail: detail})
-	}
-	pass := func(check string, detail string, ok bool) {
-		if ok {
-			add(check, "ok", "")
-		} else {
-			add(check, "fail", detail)
-		}
-	}
-
-	// The two trees hold exactly the probe's own directory.
-	d1, ok1 := exactly(e.dataRoot, "instances")
-	d2, ok2 := exactly(filepath.Join(e.dataRoot, "instances"), instancectl.ProbeDirName)
-	pass("data-tree", d1+d2, ok1 && ok2)
-	r1, ok1 := exactly(e.runRoot, "instances")
-	r2, ok2 := exactly(filepath.Join(e.runRoot, "instances"), instancectl.ProbeDirName)
-	pass("run-tree", r1+r2, ok1 && ok2)
+	v := &verdicts{}
+	ownTreesCheck(e, v)
 
 	// The two trees other carlos-uid units write are empty.
 	v1, ok1 := exactly(e.varCache)
 	v2, ok2 := exactly(e.varLib)
-	pass("var-empty", v1+v2, ok1 && ok2)
+	v.pass("var-empty", v1+v2, ok1 && ok2)
 
-	// A private pid namespace: this process is pid 1 and /proc lists no
-	// other pid.
-	pids, err := listNames(e.procRoot)
-	others := ""
-	for _, n := range pids {
-		if v, err := strconv.Atoi(n); err == nil && v != 1 {
-			others += n + " "
-		}
-	}
-	pid := e.pid()
-	pass("pid1", fmt.Sprintf("pid=%d others=[%s] err=%v", pid, others, err), err == nil && pid == 1 && others == "")
+	pid1Check(e, v)
 
 	// cgroupfs is read-only, checked two ways. access(W_OK) on the edge's
 	// delegated cgroup.procs must answer EROFS: DAC is checked before the
@@ -213,71 +237,107 @@ func runChecks(e probeEnv) instancectl.ProbeReport {
 	// and not some other cause (final review, plan 2, item 1).
 	werr := e.writable(e.cgroupProcs)
 	detail, ok := cgroupROVerdict(werr)
-	pass("cgroup-ro", detail, ok)
+	v.pass("cgroup-ro", detail, ok)
 	mro, mroErr := e.mountOption(cgroupMountpoint, "ro")
-	pass("cgroup-ro-mount", fmt.Sprintf("MountOptionOf(%s, ro) = %v, %v", cgroupMountpoint, mro, mroErr), mro && mroErr == nil)
+	v.pass("cgroup-ro-mount", fmt.Sprintf("MountOptionOf(%s, ro) = %v, %v", cgroupMountpoint, mro, mroErr), mro && mroErr == nil)
 
-	// The control socket is unreachable from in here: InaccessiblePaths=
-	// in the shared namespace block (design §5.2) makes a connect from
-	// inside any instance impossible outright, not merely refused by the
-	// peer check on the other end. The path itself still answers Lstat,
-	// because systemd hides it under a mode 000 root-owned node rather
-	// than removing it, so the check is what a tenant could actually do:
-	// list the directory, or dial the socket (#126, first roll).
-	// Both must be refused for permission or absence: a refused
-	// connection or a timeout means the path was reachable.
+	controlUnreachableCheck(e, v)
+	etcCarlosCheck(e, v)
+	shmPrivateCheck(e, v)
+	symlinkChecks(e, v)
+	imdsChecks(e, v)
+
+	optOwnBuildCheck(e, v.pass)
+	networkAndIPCChecks(e, v.add, v.pass)
+	return v.report()
+}
+
+// ownTreesCheck: the two trees hold exactly the probe's own directory.
+func ownTreesCheck(e probeEnv, v *verdicts) {
+	d1, ok1 := exactly(e.dataRoot, "instances")
+	d2, ok2 := exactly(filepath.Join(e.dataRoot, "instances"), instancectl.ProbeDirName)
+	v.pass("data-tree", d1+d2, ok1 && ok2)
+	r1, ok1 := exactly(e.runRoot, "instances")
+	r2, ok2 := exactly(filepath.Join(e.runRoot, "instances"), instancectl.ProbeDirName)
+	v.pass("run-tree", r1+r2, ok1 && ok2)
+}
+
+// pid1Check: a private pid namespace, so this process is pid 1 and /proc
+// lists no other pid.
+func pid1Check(e probeEnv, v *verdicts) {
+	pids, err := listNames(e.procRoot)
+	others := ""
+	for _, n := range pids {
+		if p, err := strconv.Atoi(n); err == nil && p != 1 {
+			others += n + " "
+		}
+	}
+	pid := e.pid()
+	v.pass("pid1", fmt.Sprintf("pid=%d others=[%s] err=%v", pid, others, err), err == nil && pid == 1 && others == "")
+}
+
+// controlUnreachableCheck: the control socket is unreachable from in here.
+// In the binary namespace InaccessiblePaths= in the shared block (design
+// §5.2) makes a connect from inside any instance impossible outright, not
+// merely refused by the peer check on the other end; in an image root the
+// path does not exist at all. The path itself still answers Lstat in the
+// first case, because systemd hides it under a mode 000 root-owned node
+// rather than removing it, so the check is what a tenant could actually
+// do: list the directory, or dial the socket (#126, first roll). Both must
+// be refused for permission or absence: a refused connection or a timeout
+// means the path was reachable.
+func controlUnreachableCheck(e probeEnv, v *verdicts) {
 	_, cerr := os.ReadDir(e.controlDir)
 	kerr := dialUnix(e.controlSock)
-	pass("control-unreachable", fmt.Sprintf("readdir=%v dial=%v", cerr, kerr), unreachable(cerr) && unreachable(kerr))
+	v.pass("control-unreachable", fmt.Sprintf("readdir=%v dial=%v", cerr, kerr), unreachable(cerr) && unreachable(kerr))
+}
 
-	// /etc/carlos cannot be opened and its fixture cannot be read.
+// etcCarlosCheck: /etc/carlos cannot be opened and its fixture cannot be
+// read.
+func etcCarlosCheck(e probeEnv, v *verdicts) {
 	_, derr := os.ReadDir(e.etcCarlos)
 	_, ferr := os.ReadFile(filepath.Join(e.etcCarlos, "probe-secret"))
-	pass("etc-carlos", fmt.Sprintf("readdir=%v readfile=%v", derr, ferr), derr != nil && ferr != nil)
+	v.pass("etc-carlos", fmt.Sprintf("readdir=%v readfile=%v", derr, ferr), derr != nil && ferr != nil)
+}
 
-	// /dev/shm is this unit's own tmpfs, not the host's, which PrivateDevices=
-	// would bind in: the host's holds the fixture /dev/shm/carlos-probe, so
-	// an empty listing here means a sibling's shared memory is out of reach
-	// (#126, R15).
+// shmPrivateCheck: /dev/shm is this unit's own tmpfs, not the host's, which
+// PrivateDevices= would bind in: the host's holds the fixture
+// /dev/shm/carlos-probe, so an empty listing here means a sibling's shared
+// memory is out of reach (#126, R15).
+func shmPrivateCheck(e probeEnv, v *verdicts) {
 	s1, sok := exactly(e.devShm)
-	pass("shm-private", s1, sok)
+	v.pass("shm-private", s1, sok)
+}
 
-	// A symlink planted in the probe's own directory is refused with ELOOP.
+// symlinkChecks: a symlink planted in the probe's own directory is refused
+// with ELOOP, and both bound directories are on nosymfollow mounts.
+func symlinkChecks(e probeEnv, v *verdicts) {
 	serr := e.symlinkCheck(filepath.Join(e.dataRoot, "instances", instancectl.ProbeDirName))
-	pass("symlink-eloop", fmt.Sprint(serr), serr == nil)
-
-	// Both bound directories are on nosymfollow mounts.
+	v.pass("symlink-eloop", fmt.Sprint(serr), serr == nil)
 	n1, err1 := e.mountNoSym(filepath.Join(e.dataRoot, "instances", instancectl.ProbeDirName))
 	n2, err2 := e.mountNoSym(filepath.Join(e.runRoot, "instances", instancectl.ProbeDirName))
-	pass("nosymfollow", fmt.Sprintf("data=%v/%v run=%v/%v", n1, err1, n2, err2), n1 && n2 && err1 == nil && err2 == nil)
+	v.pass("nosymfollow", fmt.Sprintf("data=%v/%v run=%v/%v", n1, err1, n2, err2), n1 && n2 && err1 == nil && err2 == nil)
+}
 
-	// IMDS, for a packet filter: a datagram's verdict comes straight back
-	// from sendmsg. v4 must be EPERM. v6 is EPERM (enforced) or ENETUNREACH
-	// (no route to that address: unverified, not blocking). The loopback
-	// control proves the stack is live. A TCP connect must not succeed.
+// imdsChecks: IMDS, for a packet filter. A datagram's verdict comes
+// straight back from sendmsg. v4 must be EPERM. v6 is EPERM (enforced) or
+// ENETUNREACH (no route to that address: unverified, not blocking). The
+// loopback control proves the stack is live. A TCP connect must not
+// succeed.
+func imdsChecks(e probeEnv, v *verdicts) {
 	v4 := e.sendUDP("udp4", "169.254.169.254:80")
-	pass("imds-v4", fmt.Sprintf("sendto = %v", v4), errors.Is(v4, syscall.EPERM))
+	v.pass("imds-v4", fmt.Sprintf("sendto = %v", v4), errors.Is(v4, syscall.EPERM))
 	v6 := e.sendUDP("udp6", "[fd00:ec2::254]:80")
 	switch {
 	case errors.Is(v6, syscall.EPERM):
-		add("imds-v6", "ok", "")
+		v.add("imds-v6", "ok", "")
 	case errors.Is(v6, syscall.ENETUNREACH):
-		add("imds-v6", "unverified", "no route to the address; deny not exercised")
+		v.add("imds-v6", "unverified", "no route to the address; deny not exercised")
 	default:
-		add("imds-v6", "fail", fmt.Sprintf("sendto = %v", v6))
+		v.add("imds-v6", "fail", fmt.Sprintf("sendto = %v", v6))
 	}
 	tcp := e.connectTCP("169.254.169.254:80", 2*time.Second)
-	pass("imds-tcp", fmt.Sprintf("connect = %v", tcp), tcp != nil)
-
-	hardeningChecks(e, add, pass)
-
-	r.Ready = true
-	for _, l := range r.Lines {
-		if l.Verdict == "fail" {
-			r.Ready = false
-		}
-	}
-	return r
+	v.pass("imds-tcp", fmt.Sprintf("connect = %v", tcp), tcp != nil)
 }
 
 // cgroupROVerdict turns access(W_OK) on the edge's delegated cgroup.procs

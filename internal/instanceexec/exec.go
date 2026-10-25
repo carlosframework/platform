@@ -38,32 +38,70 @@ func dataDir() string {
 	return "/data"
 }
 
-// RunExec is `carlos instance-exec <role> <iid>`.
+// RunExec is `carlos instance-exec [--rootfs] <role> <iid>`.
 func RunExec(args []string) {
-	fs := flag.NewFlagSet("instance-exec", flag.ExitOnError)
-	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec <run|seed|sidecar|cmd> <instance-id>")
-	claimSnapshot := fs.String("claim-reservation", "", "root launch reservation")
-	_ = fs.Parse(args)
-	if fs.NArg() != 2 {
-		fs.Usage()
+	c, err := parseExecArgs(args)
+	if errors.Is(err, errUsage) {
 		os.Exit(2)
 	}
-	role, ok := instancectl.ParseRole(fs.Arg(0))
-	if !ok {
-		log.Fatalf("instance-exec: role %q is not run, seed, sidecar or cmd", fs.Arg(0))
+	if err != nil {
+		log.Fatal(err)
 	}
 	// The tenant is scoped (#178, see ScopeAbstractUnix) and runs under
 	// the trampoline as its init (#126, see init_linux.go).
-	launch := scopedInit
-	if *claimSnapshot != "" {
-		if *claimSnapshot != instancectl.ClaimExecSnapshot || role != instancectl.RoleRun || strings.Contains(fs.Arg(1), ":") {
-			log.Fatal("instance-exec: claim boundary refused")
+	if c.rootfs {
+		err = execRootfsLaunch(dataDir(), instancectl.RootfsLaunchPath, c.role, c.inst, scopedInit)
+	} else {
+		launch := scopedInit
+		if c.claim != "" {
+			launch = func(argv0 string, argv, env []string) error { return scopedClaimInit(argv0, argv, env, c.claim) }
 		}
-		launch = func(argv0 string, argv, env []string) error { return scopedClaimInit(argv0, argv, env, *claimSnapshot) }
+		err = execLaunch(dataDir(), c.role, c.inst, launch)
 	}
-	if err := execLaunch(dataDir(), role, fs.Arg(1), launch); err != nil {
+	if err != nil {
 		log.Fatalf("instance-exec: %v", err)
 	}
+}
+
+// errUsage is a command line of the wrong shape; the usage is printed.
+var errUsage = errors.New("usage")
+
+// execCommand is instance-exec's command line.
+type execCommand struct {
+	role   instancectl.Role
+	inst   string
+	rootfs bool   // --rootfs: a rootfs template, the two-file launch
+	claim  string // --claim-reservation: the binary run's claim launch
+}
+
+// parseExecArgs is RunExec's flag and role parsing; its refusals carry
+// the program's name. worker is taken only with --rootfs (rootfs apps
+// preflight 1.1), and --rootfs never with --claim-reservation: a rootfs
+// unit's command is root's launch file and nothing else.
+func parseExecArgs(args []string) (execCommand, error) {
+	fs := flag.NewFlagSet("instance-exec", flag.ExitOnError)
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec [--rootfs] <run|seed|sidecar|cmd|worker> <instance-id>")
+	claim := fs.String("claim-reservation", "", "root launch reservation")
+	rootfs := fs.Bool("rootfs", false, "rootfs launch: root's launch file names the command")
+	_ = fs.Parse(args)
+	if fs.NArg() != 2 {
+		fs.Usage()
+		return execCommand{}, errUsage
+	}
+	role, ok := instancectl.ParseRole(fs.Arg(0))
+	switch {
+	case !ok:
+		return execCommand{}, fmt.Errorf("instance-exec: role %q is not run, seed, sidecar or cmd", fs.Arg(0))
+	case role == instancectl.RoleWorker && !*rootfs:
+		return execCommand{}, fmt.Errorf("instance-exec: role %q is not run, seed, sidecar or cmd (worker needs --rootfs)", fs.Arg(0))
+	}
+	c := execCommand{role: role, inst: fs.Arg(1), rootfs: *rootfs, claim: *claim}
+	if c.claim != "" {
+		if c.rootfs || c.claim != instancectl.ClaimExecSnapshot || role != instancectl.RoleRun || strings.Contains(c.inst, ":") {
+			return execCommand{}, errors.New("instance-exec: claim boundary refused")
+		}
+	}
+	return c, nil
 }
 
 // execLaunch reads launch.<role>.json from the instance directory through
@@ -123,9 +161,18 @@ func execLaunch(dataDir string, role instancectl.Role, inst string, execFn func(
 
 // launchTarget is the trampoline's split of the unit's instance string
 // (zero-downtime spec §7.6): "<iid>" for the three original templates,
-// "<iid>:<n>" for the generation template, whose launch file is keyed by
-// generation. Only a run unit has generations.
+// "<iid>:<n>" for the generation templates (binary and rootfs), whose
+// launch file is keyed by generation, and "<iid>:<name>" for a rootfs
+// worker, keyed by its name. Only a run unit has generations and only a
+// worker unit has a name.
 func launchTarget(role instancectl.Role, inst string) (iid, name string, err error) {
+	if role == instancectl.RoleWorker {
+		iid, w, err := splitWorker(inst)
+		if err != nil {
+			return "", "", err
+		}
+		return iid, instancectl.WorkerLaunchFileName(w), nil
+	}
 	if !strings.Contains(inst, ":") {
 		return inst, instancectl.LaunchFileName(role), nil
 	}
@@ -138,6 +185,13 @@ func launchTarget(role instancectl.Role, inst string) (iid, name string, err err
 
 // recordTarget is launchTarget for the exit record.
 func recordTarget(role instancectl.Role, inst, invocation string) (iid, name string, err error) {
+	if role == instancectl.RoleWorker {
+		iid, w, err := splitWorker(inst)
+		if err != nil {
+			return "", "", err
+		}
+		return iid, instancectl.WorkerExitRecordName(w, invocation), nil
+	}
 	if !strings.Contains(inst, ":") {
 		return inst, instancectl.ExitRecordName(role, invocation), nil
 	}
@@ -157,4 +211,14 @@ func splitGeneration(role instancectl.Role, inst string) (string, uint64, error)
 		return "", 0, fmt.Errorf("instance %q is not <instance-id>:<generation>", inst)
 	}
 	return iid, n, nil
+}
+
+// splitWorker is a worker unit's "<iid>:<name>"; a worker has no other
+// instance string.
+func splitWorker(inst string) (string, string, error) {
+	iid, name, ok := instancectl.ParseWorkerInstance(inst)
+	if !ok {
+		return "", "", fmt.Errorf("instance %q is not <instance-id>:<worker>", inst)
+	}
+	return iid, name, nil
 }

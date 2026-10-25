@@ -95,38 +95,89 @@ type launchKeyLayerProc interface {
 // LaunchKeyLayer is the layer LaunchEnv's CARLOS_INSTANCE_KEY came from.
 func (p *unitProc) LaunchKeyLayer() instancekey.Layer { return p.launchKeyLayer }
 
-func (b *ExecBackend) newUnitProc(rt registry.Route, role instancectl.Role, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) *unitProc {
+func (b *ExecBackend) newUnitProc(rt registry.Route, role instancectl.Role, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) (*unitProc, error) {
 	return b.newUnitProcFor(rt, role, 0, p, inv, ctl, logs)
 }
 
-func (b *ExecBackend) newUnitProcFor(rt registry.Route, role instancectl.Role, gen uint64, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) *unitProc {
-	up := &unitProc{b: b, rt: rt, role: role, gen: gen, unit: unitName(role, rt.Host, gen), slice: instancectl.SliceName(rt.Host),
+// newUnitProcFor starts observing the unit a role of rt runs as
+// (unitNameFor: a rootfs row's is the rootfs template's). A role with no
+// unit of the row's kind (a worker, rootfs apps plan 2) is refused before
+// anything watches "".
+func (b *ExecBackend) newUnitProcFor(rt registry.Route, role instancectl.Role, gen uint64, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) (*unitProc, error) {
+	unit := unitNameFor(rt, role, gen)
+	if unit == "" {
+		return nil, fmt.Errorf("%s: role %s has no unit to observe", rt.Host, role)
+	}
+	up := &unitProc{b: b, rt: rt, role: role, gen: gen, unit: unit, slice: instancectl.SliceName(rt.Host),
 		invocation: inv, runDir: p.runDir, dataDir: p.dataDir, ctl: ctl, logs: logs, done: make(chan struct{})}
 	go b.observe(up)
-	return up
+	return up, nil
 }
 
 // unitName is the unit a role of host runs as: the original template's, or
-// generation gen's (zero-downtime spec §7.6).
-func unitName(role instancectl.Role, host string, gen uint64) string {
-	if gen == 0 {
-		return instancectl.UnitName(role, host)
+// generation gen's (zero-downtime spec §7.6). A role with no binary unit
+// (RoleWorker) is an error, never "".
+func unitName(role instancectl.Role, host string, gen uint64) (string, error) {
+	if gen != 0 {
+		// The role first (task 11 fix F4): only the run role has
+		// generations.
+		if role != instancectl.RoleRun {
+			return "", fmt.Errorf("%s: role %s has no generations", host, role)
+		}
+		return instancectl.GenUnitName(host, gen), nil
 	}
-	return instancectl.GenUnitName(host, gen)
+	if unit := instancectl.UnitName(role, host); unit != "" {
+		return unit, nil
+	}
+	return "", fmt.Errorf("%s: role %s has no binary unit", host, role)
 }
 
-// stopRole stops one role's unit: the original template's through Control,
-// a generation's through GenControl. A generation stop never touches a
-// sibling generation.
-func (b *ExecBackend) stopRole(ctx context.Context, host string, role instancectl.Role, gen uint64) error {
+// runUnitName is unitName for the run role, which always has a unit.
+func runUnitName(host string, gen uint64) string {
+	unit, _ := unitName(instancectl.RoleRun, host, gen)
+	return unit
+}
+
+// unitNameFor is unitName with the runtime: a rootfs row's units are the
+// rootfs templates' (carlos-instance-rootfs@, -rootfs-gen@, -rootfs-cmd@).
+// "" for a role with no unit of the row's kind: a worker (its unit is
+// named by the worker), a rootfs row's seed or sidecar, and a generation
+// of any role but run, on either kind of row (the role is checked first).
+func unitNameFor(rt registry.Route, role instancectl.Role, gen uint64) string {
+	if rt.Runtime != registry.RuntimeRootfsV1 {
+		unit, _ := unitName(role, rt.Host, gen)
+		return unit
+	}
+	if gen != 0 {
+		// Only the run role has generations.
+		if role != instancectl.RoleRun {
+			return ""
+		}
+		return instancectl.RootfsGenUnitName(rt.Host, gen)
+	}
+	return instancectl.RootfsUnitName(role, rt.Host)
+}
+
+// stopRole stops one role's unit: a rootfs row's through RootfsControl, a
+// binary row's original template through Control and its generation
+// through GenControl. A generation stop never touches a sibling
+// generation.
+func (b *ExecBackend) stopRole(ctx context.Context, rt registry.Route, role instancectl.Role, gen uint64) error {
+	if rt.Runtime == registry.RuntimeRootfsV1 {
+		rc, err := b.rootfsControl()
+		if err != nil {
+			return fmt.Errorf("%s: %w", rt.Host, err)
+		}
+		return rc.StopRootfs(ctx, rt.Host, role, gen, "", false)
+	}
 	if gen == 0 {
-		return b.Control.Stop(ctx, host, role)
+		return b.Control.Stop(ctx, rt.Host, role)
 	}
 	gc, err := b.genControl()
 	if err != nil {
 		return err
 	}
-	return gc.StopGen(ctx, host, gen, false)
+	return gc.StopGen(ctx, rt.Host, gen, false)
 }
 
 func (p *unitProc) Exited() bool { return p.exited.Load() }
@@ -173,7 +224,7 @@ func (p *unitProc) Stop(ctx context.Context) error {
 // stopUnit asks the control service to stop this proc's unit. For a
 // generation, a stop that succeeded also removed the unit's files there.
 func (p *unitProc) stopUnit(ctx context.Context) error {
-	err := p.b.stopRole(ctx, p.rt.Host, p.role, p.gen)
+	err := p.b.stopRole(ctx, p.rt, p.role, p.gen)
 	if err == nil && p.gen != 0 {
 		p.genFilesGone.Store(true)
 	}
@@ -231,6 +282,21 @@ func (b *ExecBackend) observe(p *unitProc) {
 	foreignStopped := false
 	lastRemain := time.Time{}
 	lastEventsErr := time.Time{}
+	lastStopErr := time.Time{}
+	// evidence is the cgroup proof for this handle: the host slice's
+	// cgroup.events for a binary unit, as ever; for a rootfs unit also the
+	// group systemd reports when that is elsewhere (unitEvents, final
+	// review I3), so a foreign invocation root placed outside the slice
+	// and could not stop is never read as gone from the absent expected
+	// path.
+	evidence := func() (exists, populated bool, err error) {
+		if p.rt.Runtime == registry.RuntimeRootfsV1 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return b.unitEvents(ctx, p.rt, p.unit)
+		}
+		return events(p.slice, p.unit)
+	}
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		active, inv, err := state(ctx, p.unit)
@@ -265,7 +331,27 @@ func (b *ExecBackend) observe(p *unitProc) {
 			return
 		}
 
-		if foreign && !foreignStopped && !p.stopRequested.Load() {
+		if foreign && !foreignStopped && !p.stopRequested.Load() && p.rt.Runtime == registry.RuntimeRootfsV1 {
+			// A rootfs handle (final review I3, merge prep N1): a foreign
+			// invocation root may have placed outside the slice. Not
+			// stopped means it may still run, so completion stays pending
+			// and the stop is asked again next poll; rate-limited like the
+			// lines below.
+			sctx, scancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
+			err := p.stopUnit(sctx)
+			scancel()
+			if err != nil {
+				if time.Since(lastStopErr) > 2*time.Second {
+					log.Printf("activator: %s: unit restarted outside the activator (invocation %s, ours %s); stop failed, trying again: %v", p.rt.Host, inv, p.invocation, err)
+					lastStopErr = time.Now()
+				}
+			} else {
+				log.Printf("activator: %s: unit restarted outside the activator (invocation %s, ours %s); stopped it", p.rt.Host, inv, p.invocation)
+				foreignStopped = true
+			}
+		} else if foreign && !foreignStopped && !p.stopRequested.Load() {
+			// A binary handle, exactly as main: one stop attempt, then the
+			// host slice's cgroup evidence decides.
 			log.Printf("activator: %s: unit restarted outside the activator (invocation %s, ours %s); stopping it", p.rt.Host, inv, p.invocation)
 			sctx, scancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
 			if err := p.stopUnit(sctx); err != nil {
@@ -275,7 +361,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 			foreignStopped = true
 		}
 		if terminal || (foreign && foreignStopped) {
-			exists, populated, eerr := events(p.slice, p.unit)
+			exists, populated, eerr := evidence()
 			if eerr != nil {
 				// A read error is not evidence of anything. Not exited,
 				// not still running, just unknown. Treating it as "cgroup

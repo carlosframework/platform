@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -265,12 +266,175 @@ func (s *Server) allowResolvers(ctx context.Context) (refused []string, err erro
 	return refused, nil
 }
 
+// denyLocalAddrs closes the box's own addresses to every nested unit
+// (#367). The templates' IPAddressDeny= names loopback and the private and
+// link-local ranges, but not an address of the box's that is globally
+// routable (a public IPv4 on an interface, a global IPv6), and traffic to a
+// local address never leaves the box: through one, an instance reaches
+// every listener bound to all addresses, past any inbound firewall. So
+// every prefix localPrefixes reads (the same set EgressAsserter.LocalAddrs
+// reads for #328) is set as IPAddressDeny= on carlos-instances.slice, whose
+// lists systemd merges into every unit below it, binary and rootfs alike.
+//
+// It is its own set-property call, after allowResolvers' (two calls, never
+// one; preflight 2.21): the empty assignment resets the deny, the second
+// sets it, sorted and deduplicated so the runtime drop-in does not churn.
+// It names only IPAddressDeny=: the allow is allowResolvers' here and
+// #328's on the per-host slices, and systemd keeps the two lists apart.
+// Allow beats deny in the merged lists, so this holds only while no allow
+// names a box address: resolverAllow refuses them, and #328 drops them from
+// its own.
+//
+// When the addresses cannot be read, or read as none, it changes nothing
+// (the last deny stands) and returns the error. What it applied is
+// remembered in lastDeny, for denyLoop. denyMu runs one call at a time, so
+// an older read can never be applied over a newer one.
+func (s *Server) denyLocalAddrs(ctx context.Context) error {
+	s.denyMu.Lock()
+	defer s.denyMu.Unlock()
+	local, err := s.localPrefixes()
+	if err != nil {
+		return fmt.Errorf("this box's addresses: %v; the last deny stands", err)
+	}
+	deny := denySet(local)
+	if len(deny) == 0 {
+		return errors.New("this box's addresses: none read; the last deny stands")
+	}
+	rendered := make([]string, len(deny))
+	for i, p := range deny {
+		rendered[i] = p.String()
+	}
+	out, err := s.Systemctl(ctx, "set-property", "--runtime", InstancesSlice, "IPAddressDeny=", "IPAddressDeny="+strings.Join(rendered, " "))
+	if err != nil {
+		return fmt.Errorf("%s: %s", strings.TrimSpace(out), err)
+	}
+	s.mu.Lock()
+	s.lastDeny = deny
+	s.mu.Unlock()
+	return nil
+}
+
+// denySet is local sorted by its string form, each prefix once: the deny
+// as denyLocalAddrs renders it, and what denyLoop compares.
+func denySet(local []netip.Prefix) []netip.Prefix {
+	seen := map[netip.Prefix]bool{}
+	var out []netip.Prefix
+	for _, p := range local {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
+}
+
+// denyLoop is denyLoopWith on a ticker of DenyEvery. probeLoop starts it,
+// and the same context stops both. A DenyEvery of 0 runs nothing.
+func (s *Server) denyLoop(ctx context.Context) {
+	if s.DenyEvery <= 0 {
+		return
+	}
+	t := time.NewTicker(s.DenyEvery)
+	defer t.Stop()
+	s.denyLoopWith(ctx, t.C, nil)
+}
+
+// denyLoopWith re-reads the box's addresses on every tick and, when they
+// differ from the deny last applied, applies them again, so an address
+// that comes up (an IPv6 address, a new interface) is closed within one
+// tick rather than at the next probe. A deny systemctl refuses is not
+// remembered as applied, so the next tick tries again. A read error is
+// logged once per change of its text and otherwise left to RunProbe,
+// which fails the report on it at the probe's cadence. done, when set, is
+// called after each tick is handled: the tests count ticks with it rather
+// than sleeping (preflight 2.24).
+func (s *Server) denyLoopWith(ctx context.Context, ticks <-chan time.Time, done func()) {
+	var lastErr string
+	logErr := func(err error) {
+		if err == nil {
+			lastErr = ""
+			return
+		}
+		if err.Error() != lastErr {
+			lastErr = err.Error()
+			s.logf("instance-control: box addresses: %v", err)
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+		}
+		local, err := s.localPrefixes()
+		logErr(err)
+		if err == nil {
+			s.mu.Lock()
+			unchanged := slices.Equal(denySet(local), s.lastDeny)
+			s.mu.Unlock()
+			if !unchanged {
+				err := s.denyLocalAddrs(ctx)
+				logErr(err)
+				if err == nil {
+					s.mu.Lock()
+					n := len(s.lastDeny)
+					s.mu.Unlock()
+					s.logf("instance-control: box addresses changed: %d prefixes", n)
+				}
+				// #328: s.Egress.Sweep(ctx) here (nil-safe)
+			}
+		}
+		if done != nil {
+			done()
+		}
+	}
+}
+
 // localPrefixes is LocalAddrs, refusing when there is none.
 func (s *Server) localPrefixes() ([]netip.Prefix, error) {
 	if s.LocalAddrs == nil {
 		return nil, errors.New("no way to list them")
 	}
 	return s.LocalAddrs()
+}
+
+// probeBoxAddrs is what a probe must find closed (#367): the address of
+// every single-address local prefix (/32, /128) that is not loopback,
+// link-local or unspecified, each once, sorted as strings. A wider local
+// range (127.0.0.0/8) is the loopback lines' job. Link-local is dropped
+// because the templates' IPAddressDeny= already names fe80::/10 and
+// 169.254.0.0/16; #328's host-side boxAddrs keeps fe80 on purpose, since
+// it filters what an allow may name rather than what a probe sends to.
+func probeBoxAddrs(local []netip.Prefix) []netip.Addr {
+	seen := map[netip.Addr]bool{}
+	var out []netip.Addr
+	for _, p := range local {
+		a := p.Addr()
+		if !p.IsSingleIP() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified() || seen[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
+}
+
+// writeProbeBoxAddrs writes probeBoxAddrs of the box's addresses to
+// dir/ProbeBoxAddrsName, one address a line, 0644, through a temp file
+// renamed into place (root's file; the probe binds it read-only). When
+// the addresses cannot be read it writes nothing and returns the error.
+func (s *Server) writeProbeBoxAddrs(dir string) error {
+	local, err := s.localPrefixes()
+	if err != nil {
+		return fmt.Errorf("this box's addresses: %w", err)
+	}
+	var b strings.Builder
+	for _, a := range probeBoxAddrs(local) {
+		b.WriteString(a.String() + "\n")
+	}
+	return writeFileExcl(filepath.Join(dir, ProbeBoxAddrsName), []byte(b.String()), 0o644)
 }
 
 // resolverLocalLine is the verdict on allowResolvers' refusals, folded

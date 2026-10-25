@@ -140,19 +140,28 @@ func ResolveLiveLink(optDir, host string) (StagedIdentity, error) {
 	return StagedIdentity{Version: versionOfTarget(optDir, raw), StagedPath: hops[len(hops)-1]}, nil
 }
 
-// RetainedStaged is ver's staged executable of app on this box, when its
-// bytes still hash to this platform's artifact digest in its staged manifest
-// sibling: the manifest the copy was verified against when it was staged
-// (settings spec §4.1's recovery check; root's stageAuthorized and the held
-// wake check both use it). nil when the sibling is absent or unreadable,
-// names no artifact for this platform, or the bytes differ. Demand is left
+// RetainedStaged is ver's staged build of app on this box (a binary, or a
+// rootfs image), when its bytes still hash to this platform's artifact
+// digest in its staged manifest sibling (Manifest.BoxArtifact): the manifest
+// the copy was verified against when it was staged (settings spec §4.1's
+// recovery check; root's stageAuthorized and the held wake check both use
+// it). nil when the sibling is absent or unreadable, names no artifact for
+// this platform, or the bytes differ. The manifest's kind is the caller's to
+// check against the row (adoptHost's runtimeMatches). Demand is left
 // empty, as ResolveLive leaves it: only CanonicalDemand can vouch for it.
 func RetainedStaged(optDir, acct, app, ver string) (*StagedIdentity, *Manifest) {
+	return RetainedStagedOn(adoptPlatform, optDir, acct, app, ver)
+}
+
+// RetainedStagedOn is RetainedStaged for a box of platform: the seam a
+// caller outside this package tests a rootfs image through on a box of
+// another platform (the image's key names linux-arm64 only).
+func RetainedStagedOn(platform, optDir, acct, app, ver string) (*StagedIdentity, *Manifest) {
 	m, err := ReadStagedManifest(optDir, acct, ver, app)
 	if err != nil || m == nil {
 		return nil, nil
 	}
-	a, ok := m.Artifacts[adoptPlatform]
+	a, ok := m.BoxArtifact(platform)
 	if !ok {
 		return nil, nil
 	}

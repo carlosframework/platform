@@ -1,7 +1,6 @@
 package host
 
 import (
-	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/rootstate"
 	"github.com/carlosframework/platform/internal/safefile"
 	"golang.org/x/sys/unix"
@@ -9,8 +8,7 @@ import (
 )
 
 func openClaimUnitDropin(unit string) (*os.File, error) {
-	role, _, ordinary := instancectl.ParseUnitName(unit)
-	if !instancectl.ValidBoundClaimUnit(unit) && !(ordinary && role == instancectl.RoleRun) {
+	if !claimDropinUnit(unit) {
 		return nil, os.ErrPermission
 	}
 	const base = "/run/systemd/system"

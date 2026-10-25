@@ -33,7 +33,7 @@ func RunInstanceControl(args []string) {
 		log.Fatal(err)
 	}
 	if !hostwrite.Enabled(claimEntryEnv(ctx)) {
-		instancectl.RunWithRegistry(args, instanceRegistryHostApp(nil))
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime})
 		return
 	}
 	reg, err := openServiceRegistry(filepath.Join(dataDir(), "registry.db"))
@@ -138,6 +138,25 @@ func instanceRegistryHostApp(shared *registry.Registry) func(string) (string, st
 		}
 		return row.Account, row.App, nil
 	}
+}
+
+// instanceRegistryHostRuntime reads a host's Route.Runtime from the
+// registry for the control service's rootfs starts (rootfs apps plan 2):
+// only a rootfs row is ever started from an image.
+func instanceRegistryHostRuntime(host string) (string, error) {
+	reg, err := openServiceRegistryReadOnly(filepath.Join(dataDir(), "registry.db"))
+	if err != nil {
+		return "", err
+	}
+	defer reg.Close()
+	row, err := reg.Get(host)
+	if err != nil {
+		return "", err
+	}
+	if row == nil {
+		return "", os.ErrNotExist
+	}
+	return row.Runtime, nil
 }
 
 func claimActivationReady(ctx context.Context, open func() (rootparticipation.Ledger, bool, error)) error {

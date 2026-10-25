@@ -277,9 +277,11 @@ func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen)
 }
 
 // GenTier is build's own tier: TierOf when it is wired (the agent reads
-// the build's staged manifest), the live tier otherwise.
+// the build's staged manifest), the live tier otherwise. A rootfs row's is
+// rootfsTier whatever its build (R9), through b.tier, the one place it is
+// answered.
 func (b *ExecBackend) GenTier(rt registry.Route, build string) cgroup.Limit {
-	if b.TierOf != nil && build != "" {
+	if b.TierOf != nil && build != "" && rt.Runtime != registry.RuntimeRootfsV1 {
 		return b.TierOf(rt, build)
 	}
 	return b.tier(rt)

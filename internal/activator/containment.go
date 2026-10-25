@@ -386,8 +386,27 @@ func (b *ExecBackend) ParentLimit(ctx context.Context, rt registry.Route, l cgro
 }
 
 // KillGen kills generation n outright and returns once its child is empty
-// (spec §7.3, §8.2 step 1). It acts on that generation's child only.
+// (spec §7.3, §8.2 step 1). It acts on that generation's child only. A
+// rootfs row's generation is the rootfs gen unit, not the binary one
+// (task 11 fix K2): the kill and the proof name it, through the rootfs
+// stop verb and the unit's own cgroup evidence (killFailedRootfsGen), so
+// the reaper never proves a running rootfs generation gone through the
+// binary unit's absence.
 func (b *ExecBackend) KillGen(ctx context.Context, rt registry.Route, n uint64) error {
+	if rt.Runtime == registry.RuntimeRootfsV1 && n != 0 {
+		// The runtime first (final review M2): a rootfs generation is the
+		// rootfs gen unit whatever the layout says, and one not on the
+		// nested layout is refused outright, never proven gone by the
+		// absence of a binary child it never had.
+		if p := b.pathsFor(rt); p.layout != LayoutNested {
+			reason := p.reason
+			if reason == "" {
+				reason = rootfsNotNestedText
+			}
+			return fmt.Errorf("%s: refusing to kill rootfs generation %d: %s", rt.Host, n, reason)
+		}
+		return b.killFailedRootfsGen(ctx, rt, n)
+	}
 	if !b.GenContainment || n == 0 {
 		return errNoGenContainment
 	}

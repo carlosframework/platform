@@ -29,6 +29,11 @@ ReadWritePaths=/data/instances/_probe /run/carlos/instances/_probe
 # platform binary standing in for a build. The control service writes
 # both sources before every probe run.
 BindReadOnlyPaths=/run/carlos-control/exe/_probe/app:/opt/carlos/app /run/carlos-control/exe/_probe/live:/opt/carlos/live
+# The box's own addresses, which the probe's box-addr line must find
+# closed (#367): root's list, written before every probe run beside the two
+# sources above. No instance template binds it; an instance has no
+# business knowing them.
+BindReadOnlyPaths=/run/carlos-control/exe/_probe/box-addrs:/opt/carlos/box-addrs
 
 # --- the namespace (titogo@.service, 2026-07-31 design, on systemd 257) ---
 ProtectSystem=strict

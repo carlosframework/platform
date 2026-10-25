@@ -1,6 +1,7 @@
 package instancectl
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -98,15 +99,27 @@ func (c *Client) httpClient() *http.Client {
 // message; a dial failure names the socket so a forgotten enable reads as
 // what it is from carlos logs.
 func (c *Client) do(ctx context.Context, deadline time.Duration, method, path string, q url.Values, out any) (int, http.Header, error) {
+	return c.doBody(ctx, deadline, method, path, q, nil, out)
+}
+
+// doBody is do with a request body (a rootfs cmd's argv).
+func (c *Client) doBody(ctx context.Context, deadline time.Duration, method, path string, q url.Values, payload []byte, out any) (int, http.Header, error) {
 	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	u := "http://control" + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u, nil)
+	var rd io.Reader
+	if payload != nil {
+		rd = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, rd)
 	if err != nil {
 		return 0, nil, err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
@@ -114,7 +127,7 @@ func (c *Client) do(ctx context.Context, deadline time.Duration, method, path st
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode == http.StatusServiceUnavailable && path == "/ready" {
+	if resp.StatusCode == http.StatusServiceUnavailable && (path == "/ready" || path == RootfsReadyPath) {
 		var r ProbeReport
 		_ = json.Unmarshal(body, &r)
 		return resp.StatusCode, resp.Header, &NotReadyError{Report: r}
@@ -336,8 +349,15 @@ func (c *Client) Sweep(ctx context.Context) (SweepResponse, error) {
 // *NotReadyError on 503, and a *StaleBuildError on a 204 whose BuildHeader
 // is missing or names another build (#256). The verdict is asked first:
 // a service that is both stale and not ready says why it is not ready.
-func (c *Client) Ready(ctx context.Context) error {
-	_, hdr, err := c.do(ctx, DeadlineReady, http.MethodGet, "/ready", nil, nil)
+func (c *Client) Ready(ctx context.Context) error { return c.ready(ctx, "/ready") }
+
+// ReadyRootfs is Ready for the rootfs verdict (GET /ready/rootfs): both
+// probes passed on this boot, or a *NotReadyError carrying the rootfs
+// report (rootfs apps plan 2).
+func (c *Client) ReadyRootfs(ctx context.Context) error { return c.ready(ctx, RootfsReadyPath) }
+
+func (c *Client) ready(ctx context.Context, path string) error {
+	_, hdr, err := c.do(ctx, DeadlineReady, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -345,4 +365,149 @@ func (c *Client) Ready(ctx context.Context) error {
 		return &StaleBuildError{Running: got, Want: c.Build}
 	}
 	return nil
+}
+
+// The rootfs verbs (rootfs apps plan 2). Every one carries runtime=rootfs;
+// the launch verbs name the staged image and root resolves the command from
+// its own staged manifest. A 403 is root's refusal before anything was laid
+// out, reported as ErrStagedImage (preflight 1.8), so the agent can tell it
+// from a start that failed.
+
+// setStagedImage puts img on a rootfs launch query.
+func setStagedImage(q url.Values, img StagedImage) {
+	q.Set("runtime", runtimeRootfs)
+	q.Set("image", img.Path)
+	q.Set("version", img.Version)
+	q.Set("digest", img.Digest)
+	if img.Process != "" {
+		q.Set("process", img.Process)
+	}
+}
+
+// rootfsStopValues is the query of a rootfs termination verb: the role, the
+// generation of a run role, the name of a worker, kill=1 for a generation
+// killed outright, and runtime=rootfs.
+func rootfsStopValues(host string, role Role, gen uint64, worker string, kill bool) url.Values {
+	q := hostRole(host, role)
+	q.Set("runtime", runtimeRootfs)
+	if gen != 0 {
+		q.Set("gen", strconv.FormatUint(gen, 10))
+	}
+	if worker != "" {
+		q.Set("worker", worker)
+	}
+	if kill {
+		q.Set("kill", "1")
+	}
+	return q
+}
+
+// StartRootfs starts the rootfs run unit of host (gen 0) or its generation
+// gen from the staged image, whose Process is web.
+func (c *Client) StartRootfs(ctx context.Context, host string, gen uint64, memoryMax int64, img StagedImage) (string, error) {
+	q := hostRole(host, RoleRun)
+	if gen != 0 {
+		q.Set("gen", strconv.FormatUint(gen, 10))
+	}
+	return c.startRootfsQuery(ctx, q, memoryMax, img)
+}
+
+// StartRootfsWorker starts the named worker of host from the staged image,
+// whose Process is the worker's name.
+func (c *Client) StartRootfsWorker(ctx context.Context, host, name string, memoryMax int64, img StagedImage) (string, error) {
+	q := hostRole(host, RoleWorker)
+	q.Set("worker", name)
+	return c.startRootfsQuery(ctx, q, memoryMax, img)
+}
+
+// ErrStartRefused marks root's answers to a rootfs start that guarantee the
+// unit was never started (final review I1): the request's shape (400), a
+// box not ready for rootfs units or under claim control (503), a service
+// without the rootfs units configured (501), no room on the disk (507), and
+// the conflicts that end a start before systemctl start (409: a stop's
+// fence, a request that ended while waiting for the unit's lock, or
+// cancelled before the start was submitted). Root laid out nothing it kept
+// and asked systemd nothing, so the agent treats such an answer as a
+// refusal, never a failure of the build. A 403 is ErrStagedImage, the same
+// kind with its own name; a 502 and a transport failure may follow a start
+// and stay conservative.
+var ErrStartRefused = errors.New("instance control refused the start before anything ran")
+
+// startRefused reports whether an HTTP status is one root answers only
+// before systemctl start.
+func startRefused(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusConflict, http.StatusNotImplemented, http.StatusServiceUnavailable, http.StatusInsufficientStorage:
+		return true
+	}
+	return false
+}
+
+func (c *Client) startRootfsQuery(ctx context.Context, q url.Values, memoryMax int64, img StagedImage) (string, error) {
+	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
+	setStagedImage(q, img)
+	var out StartResponse
+	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/start", q, &out)
+	if err != nil {
+		switch {
+		case status == http.StatusForbidden:
+			return "", fmt.Errorf("%w: %v", ErrStagedImage, err)
+		case startRefused(status):
+			return "", fmt.Errorf("%w: %v", ErrStartRefused, err)
+		case status == statusGenUnproven && (q.Has("gen") || q.Has("worker")):
+			// A generation or worker whose refused start could not be proven
+			// stopped: its files are kept and the unit may live.
+			return "", fmt.Errorf("%w: %w", ErrGenUnproven, err)
+		}
+		return "", err
+	}
+	return out.InvocationID, nil
+}
+
+// StopRootfs stops one rootfs unit of host: the run unit (gen 0), a
+// generation, the named worker, or the cmd unit. kill (a generation only)
+// kills the generation outright, as StopGen's does. A generation or worker
+// whose stop root could not prove (its cgroup still populated) keeps its
+// files and answers ErrGenUnproven.
+func (c *Client) StopRootfs(ctx context.Context, host string, role Role, gen uint64, worker string, kill bool) error {
+	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/stop", rootfsStopValues(host, role, gen, worker, kill), nil)
+	if err != nil && status == statusGenUnproven && (gen != 0 || worker != "") {
+		return fmt.Errorf("%w: %w", ErrGenUnproven, err)
+	}
+	return err
+}
+
+// CmdRootfs starts host's rootfs cmd unit (run spec §5.4 for a rootfs
+// row): img.Process names a declared process (release, or a worker for a
+// one-off run), or img.Argv is an operator's command. It returns the new
+// invocation.
+func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, img StagedImage) (string, error) {
+	q := hostRole(host, "")
+	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
+	setStagedImage(q, img)
+	var body []byte
+	if len(img.Argv) > 0 {
+		var err error
+		if body, err = json.Marshal(struct {
+			Argv []string `json:"argv"`
+		}{img.Argv}); err != nil {
+			return "", err
+		}
+	}
+	var out StartResponse
+	status, _, err := c.doBody(ctx, DeadlineControl, http.MethodPost, "/cmd", q, body, &out)
+	if err != nil {
+		if status == http.StatusForbidden {
+			return "", fmt.Errorf("%w: %v", ErrStagedImage, err)
+		}
+		return "", err
+	}
+	return out.InvocationID, nil
+}
+
+// CmdStatusRootfs is CmdStatus for the rootfs cmd unit.
+func (c *Client) CmdStatusRootfs(ctx context.Context, host, invocation string) (CmdStatus, error) {
+	var out CmdStatus
+	_, _, err := c.do(ctx, DeadlineCmdPoll, http.MethodGet, "/cmd/"+url.PathEscape(host), url.Values{"invocation": {invocation}, "runtime": {runtimeRootfs}}, &out)
+	return out, err
 }

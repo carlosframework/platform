@@ -253,12 +253,24 @@ type cmdUnit struct {
 
 func (u *cmdUnit) Invocation() string { return u.inv }
 
+// Poll long-polls the unit the command runs as: a rootfs row's rootfs cmd
+// unit, a binary row's cmd unit. A rootfs row whose control channel has no
+// rootfs half cannot have started a command, and gets that error, never a
+// poll of the binary unit.
 func (u *cmdUnit) Poll(ctx context.Context) (instancectl.CmdStatus, error) {
+	if u.rt.Runtime == registry.RuntimeRootfsV1 {
+		rc, err := u.b.rootfsControl()
+		if err != nil {
+			return instancectl.CmdStatus{}, fmt.Errorf("%s: %w", u.rt.Host, err)
+		}
+		return rc.CmdStatusRootfs(ctx, u.rt.Host, u.inv)
+	}
 	return u.b.Control.CmdStatus(ctx, u.rt.Host, u.inv)
 }
 
-// StopAndSettle is one attempt at the proof: the cmd role stopped, then
-// its cgroup waited empty, then both streams read to their end. The
+// StopAndSettle is one attempt at the proof: the cmd role stopped (through
+// the rootfs verb for a rootfs row, stopRole), then the cgroup of the unit
+// that ran waited empty, then both streams read to their end. The
 // streams are drained only once the unit is proven gone, so a unit that
 // outlives a failed attempt keeps its output flowing to the next one.
 func (u *cmdUnit) StopAndSettle(ctx context.Context) error {
@@ -268,7 +280,7 @@ func (u *cmdUnit) StopAndSettle(ctx context.Context) error {
 		return nil
 	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
-	stopErr := u.b.Control.Stop(sctx, u.rt.Host, instancectl.RoleCmd)
+	stopErr := u.b.stopRole(sctx, u.rt, instancectl.RoleCmd, 0)
 	cancel()
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
 	emptyErr := u.b.waitRoleCgroupEmpty(wctx, u.rt, instancectl.RoleCmd)

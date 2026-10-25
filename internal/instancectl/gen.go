@@ -3,11 +3,14 @@ package instancectl
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
@@ -39,18 +42,39 @@ const DropInName = "50-carlos-generation.conf"
 // The memory lines are the generation's own tier (spec §7.3). The
 // template's OOMPolicy=kill gives the unit's cgroup memory.oom.group=1.
 func GenDropIn(host string, n uint64, tier cgroup.Limit) string {
-	iid := provision.InstanceID(host)
 	key := GenKey(host, n)
-	max := strconv.FormatInt(tier.MemoryMax, 10)
+	return genDropInHeader(host) +
+		"BindReadOnlyPaths=" + exeRoot + key + "/app:/opt/carlos/app " + exeRoot + key + "/live:/opt/carlos/live\n" +
+		"StandardOutput=file:" + GenLogSocket(host, n) + "\n" +
+		tierLines(tier)
+}
+
+// exeRoot is the control service's exe root as the templates and drop-ins
+// name it, literally.
+const exeRoot = "/run/carlos-control/exe/"
+
+// genDropInHeader is the part of a generation drop-in that follows from the
+// host alone: its slice and the instance's own two directories. The binary
+// and rootfs generation drop-ins share it, so the two cannot drift.
+func genDropInHeader(host string) string {
 	return "# Written by carlos instance-control for one generation; removed when it stops (zero-downtime plan 2).\n" +
-		"[Service]\n" +
-		"Slice=" + SliceName(host) + "\n" +
+		"[Service]\n" + hostMountLines(host)
+}
+
+// hostMountLines are the Slice=, BindPaths=, ReadWritePaths= and
+// WorkingDirectory= lines every per-start drop-in carries for host.
+func hostMountLines(host string) string {
+	iid := provision.InstanceID(host)
+	return "Slice=" + SliceName(host) + "\n" +
 		"BindPaths=/data/instances/" + iid + " /run/carlos/instances/" + iid + "\n" +
 		"ReadWritePaths=/data/instances/" + iid + " /run/carlos/instances/" + iid + "\n" +
-		"WorkingDirectory=/data/instances/" + iid + "\n" +
-		"BindReadOnlyPaths=/run/carlos-control/exe/" + key + "/app:/opt/carlos/app /run/carlos-control/exe/" + key + "/live:/opt/carlos/live\n" +
-		"StandardOutput=file:" + GenLogSocket(host, n) + "\n" +
-		"MemoryMax=" + max + "\n" +
+		"WorkingDirectory=/data/instances/" + iid + "\n"
+}
+
+// tierLines are a generation's own memory lines (spec §7.3).
+func tierLines(tier cgroup.Limit) string {
+	max := strconv.FormatInt(tier.MemoryMax, 10)
+	return "MemoryMax=" + max + "\n" +
 		"MemoryHigh=" + strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10) + "\n" +
 		"MemorySwapMax=" + max + "\n"
 }
@@ -58,15 +82,32 @@ func GenDropIn(host string, n uint64, tier cgroup.Limit) string {
 // writeGenDropIn writes the drop-in atomically: a temp file systemd never
 // reads (only *.conf is read), renamed into place.
 func (s *Server) writeGenDropIn(host string, n uint64, tier cgroup.Limit) error {
-	dir := filepath.Join(s.DropInDir, GenUnitName(host, n)+".d")
+	return s.writeDropIn(GenUnitName(host, n), DropInName, GenDropIn(host, n, tier))
+}
+
+// writeDropIn writes <DropInDir>/<unit>.d/<name> atomically: a temp file
+// systemd never reads (only *.conf is read), renamed into place.
+func (s *Server) writeDropIn(unit, name, body string) error {
+	dir := filepath.Join(s.DropInDir, unit+".d")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, "."+DropInName+".tmp")
-	if err := os.WriteFile(tmp, []byte(GenDropIn(host, n, tier)), 0o644); err != nil {
+	tmp := filepath.Join(dir, "."+name+".tmp")
+	if err := os.WriteFile(tmp, []byte(body), 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, DropInName))
+	return os.Rename(tmp, filepath.Join(dir, name))
+}
+
+// writeDropInIfChanged is writeDropIn unless the file already holds body:
+// rewriting identical bytes moves the mtime, and systemd then reports
+// NeedDaemonReload=yes for a loaded unit whose name is reused (a worker's).
+// It reports whether it wrote.
+func (s *Server) writeDropInIfChanged(unit, name, body string) (bool, error) {
+	if cur, err := os.ReadFile(filepath.Join(s.DropInDir, unit+".d", name)); err == nil && string(cur) == body {
+		return false, nil
+	}
+	return true, s.writeDropIn(unit, name, body)
 }
 
 // ensureGenExe lays out generation n's view of its build under ExeRoot,
@@ -77,27 +118,126 @@ func (s *Server) ensureGenExe(host string, n uint64) error {
 	return ensureExe(s.ExeRoot, GenKey(host, n), filepath.Join(LiveDir, host), host)
 }
 
-// removeGenFiles removes a generation unit's drop-in and executable layout,
-// by the unit's name as systemd reports it. Best-effort: a leftover is a
-// few bytes in /run, never a running unit, so most callers drop the error.
-// The sweep logs it, so a leftover it cannot remove says why (Task 15).
-func (s *Server) removeGenFiles(unit string) error {
+// A binary and a rootfs generation of one host and one number share
+// <ExeRoot>/<GenKey(host, n)> (task 11 fixes E2a and E2a-reverse). Each
+// remover takes only its own entries and the key's directory only when
+// nothing else is left in it, so neither runtime's cleanup can take the
+// other's layout:
+//
+//   - binary (removeGenFiles): the binary unit's drop-in directory; under
+//     the key, the app link, its replaceLink temp (app.tmp) and the live
+//     directory; a rootfs unit name is refused;
+//   - rootfs (removeRootfsGenFiles): the rootfs unit's drop-in directory
+//     (its own drop-in and the jit one); under the key, the rootfs/
+//     layout; called only behind the proof (removeRootfsUnitFiles).
+//
+// Both report whether anything was there to remove, so the sweep logs a
+// removal only when it removed something (fix K1), and both are
+// best-effort: a leftover is a few bytes in /run, never a running unit.
+
+// removeGenFiles removes a BINARY generation unit's files, by the unit's
+// name as systemd reports it (the rule above). The sweep logs its error,
+// so a leftover it cannot remove says why (Task 15).
+func (s *Server) removeGenFiles(unit string) (removed bool, err error) {
 	esc, n, ok := ParseGenUnitName(unit)
 	if !ok {
-		return nil
+		if _, _, rootfs := ParseRootfsGenUnitName(unit); rootfs {
+			return false, fmt.Errorf("%s is a rootfs generation: its files go through the rootfs proof", unit)
+		}
+		return false, nil
 	}
 	var errs []error
 	if s.DropInDir != "" {
-		errs = append(errs, os.RemoveAll(filepath.Join(s.DropInDir, unit+".d")))
+		took, err := removeTree(filepath.Join(s.DropInDir, unit+".d"))
+		removed, errs = removed || took, append(errs, err)
 	}
 	iid, ok := Unescape(esc)
 	if !ok || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {
-		return errors.Join(errs...)
+		return removed, errors.Join(errs...)
 	}
 	if s.ExeRoot != "" {
-		errs = append(errs, os.RemoveAll(filepath.Join(s.ExeRoot, GenKeyOf(iid, n))))
+		dir := filepath.Join(s.ExeRoot, GenKeyOf(iid, n))
+		for _, name := range []string{"app", "app.tmp"} {
+			took, err := removeEntry(filepath.Join(dir, name))
+			removed, errs = removed || took, append(errs, err)
+		}
+		took, err := removeTree(filepath.Join(dir, "live"))
+		removed, errs = removed || took, append(errs, err)
+		took, err = removeSharedKeyDir(dir)
+		removed, errs = removed || took, append(errs, err)
 	}
-	return errors.Join(errs...)
+	return removed, errors.Join(errs...)
+}
+
+// removeRootfsGenFiles removes a rootfs generation unit's files, by the
+// unit's name (the rule above). Called only once removeRootfsUnitFiles has
+// proven the unit gone (task 11 fix E2).
+func (s *Server) removeRootfsGenFiles(unit string) (removed bool, err error) {
+	esc, n, ok := ParseRootfsGenUnitName(unit)
+	if !ok {
+		return false, nil
+	}
+	// The .d directory holds the jit drop-in too (R11): its removal is
+	// counted, so the next rootfs start reloads.
+	removed = s.removeJITDropIn(unit)
+	var errs []error
+	if s.DropInDir != "" {
+		took, err := removeTree(filepath.Join(s.DropInDir, unit+".d"))
+		removed, errs = removed || took, append(errs, err)
+	}
+	iid, ok := Unescape(esc)
+	if !ok || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {
+		return removed, errors.Join(errs...)
+	}
+	if s.ExeRoot != "" {
+		dir := filepath.Join(s.ExeRoot, GenKeyOf(iid, n))
+		took, err := removeTree(filepath.Join(dir, RootfsExeDirName))
+		removed, errs = removed || took, append(errs, err)
+		took, err = removeSharedKeyDir(dir)
+		removed, errs = removed || took, append(errs, err)
+	}
+	return removed, errors.Join(errs...)
+}
+
+// removeSharedKeyDir removes a generation key's directory only when it is
+// empty: the other runtime's entries, if any, keep it.
+func removeSharedKeyDir(dir string) (removed bool, err error) {
+	removed, err = removeEntry(dir)
+	if isNotEmpty(err) {
+		return false, nil
+	}
+	return removed, err
+}
+
+// removeEntry removes one file, link or empty directory and reports whether
+// it was there; absent is not an error. The guard
+// (rootfs_removal_guard_test.go) counts a call as a raw removal.
+func removeEntry(p string) (removed bool, err error) {
+	if err := os.Remove(p); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// removeTree removes a directory tree, or a file, and reports whether it
+// was there; absent is not an error. No read: a non-empty directory shows
+// as the refusal of its plain removal. The guard counts a call as a raw
+// removal.
+func removeTree(p string) (removed bool, err error) {
+	removed, err = removeEntry(p)
+	if !isNotEmpty(err) {
+		return removed, err
+	}
+	return true, os.RemoveAll(p)
+}
+
+// isNotEmpty reports a directory removal refused because the directory
+// still holds something.
+func isNotEmpty(err error) bool {
+	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)
 }
 
 // slicePopulated reports whether anything runs in host's slice. Absent is
@@ -136,13 +276,20 @@ func (s *Server) genView(ctx context.Context, host, unit string, tier cgroup.Lim
 	applied = m["Slice"] == SliceName(host) && m["NeedDaemonReload"] == "no" &&
 		m["MemoryMax"] == max && m["MemorySwapMax"] == max && m["MemoryHigh"] == high
 	if len(blocks) == 2 {
-		sl := parseShow(blocks[1])
-		sh := cgroup.SharesOf(tier)
-		tierSet = sl["MemoryMax"] == max && sl["MemorySwapMax"] == max && sl["MemoryHigh"] == high &&
-			sl["CPUWeight"] == strconv.Itoa(sh.CPUWeight) && sl["IOWeight"] == strconv.Itoa(sh.IOWeight) &&
-			sl["CPUQuotaPerSecUSec"] == cpuQuotaShown(sh.CPUQuotaPercent)
+		tierSet = sliceAtTier(parseShow(blocks[1]), tier)
 	}
 	return m["Slice"], applied, tierSet
+}
+
+// sliceAtTier reports whether a slice's shown properties already carry
+// every value setTier would give it.
+func sliceAtTier(sl map[string]string, tier cgroup.Limit) bool {
+	max := strconv.FormatInt(tier.MemoryMax, 10)
+	high := strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
+	sh := cgroup.SharesOf(tier)
+	return sl["MemoryMax"] == max && sl["MemorySwapMax"] == max && sl["MemoryHigh"] == high &&
+		sl["CPUWeight"] == strconv.Itoa(sh.CPUWeight) && sl["IOWeight"] == strconv.Itoa(sh.IOWeight) &&
+		sl["CPUQuotaPerSecUSec"] == cpuQuotaShown(sh.CPUQuotaPercent)
 }
 
 // cpuQuotaShown is CPUQuota=<pct>% as systemctl show prints its
@@ -252,6 +399,18 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 // unit's cgroup empty removes its files; otherwise they stay, and the
 // answer is statusGenUnproven so the client knows the generation may live.
 func (s *Server) abandonGen(ctx context.Context, w http.ResponseWriter, host, unit, msg string) {
+	s.abandonUnit(ctx, w, host, unit, msg, func(...string) error { _, _ = s.removeGenFiles(unit); return nil })
+}
+
+// abandonUnit is abandonGen for any per-start unit: remove is what takes
+// its files once killGen has stopped it. For a rootfs unit remove is the
+// start's proof call (removeRootfsUnitFiles under the start's hold, task
+// 11 fixes E2 and E6), whose own proof (inactive or failed, and the
+// reported group empty too) can still refuse: then the files stay and the
+// answer is statusGenUnproven, as for a failed kill. A binary generation's
+// remove (abandonGen) is unchanged. remove's extra groups are the
+// misplaced end's; abandon names none.
+func (s *Server) abandonUnit(ctx context.Context, w http.ResponseWriter, host, unit, msg string, remove func(extra ...string) error) {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DeadlineControl+s.waitBudget())
 	defer cancel()
 	if err := s.killGen(dctx, host, unit); err != nil {
@@ -260,7 +419,10 @@ func (s *Server) abandonGen(ctx context.Context, w http.ResponseWriter, host, un
 		return
 	}
 	s.resetGenFailed(dctx, unit)
-	s.removeGenFiles(unit)
+	if err := remove(); err != nil {
+		http.Error(w, msg+"; termination unproven: "+err.Error(), statusGenUnproven)
+		return
+	}
 	http.Error(w, msg, http.StatusBadGateway)
 }
 
@@ -312,7 +474,7 @@ func (s *Server) stopGen(w http.ResponseWriter, r *http.Request, req request) {
 		return
 	}
 	s.resetGenFailed(ctx, unit)
-	s.removeGenFiles(unit)
+	_, _ = s.removeGenFiles(unit)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -320,13 +482,15 @@ func (s *Server) markGenStarting(unit string, on bool) {
 	s.genMu.Lock()
 	defer s.genMu.Unlock()
 	if !on {
-		delete(s.genStarting, unit)
+		if s.genStarting[unit]--; s.genStarting[unit] <= 0 {
+			delete(s.genStarting, unit)
+		}
 		return
 	}
 	if s.genStarting == nil {
-		s.genStarting = map[string]bool{}
+		s.genStarting = map[string]int{}
 	}
-	s.genStarting[unit] = true
+	s.genStarting[unit]++
 }
 
 // sweepGenLeftovers is the sweep's recovery for generation units that are
@@ -346,6 +510,11 @@ func (s *Server) markGenStarting(unit string, on bool) {
 // own directory (<iid>, no '@') is never a generation key and is never
 // touched. On a box that never ran generations, ExeRoot holds only host
 // directories and this finds nothing.
+//
+// Rootfs generations and workers (rootfs apps plan 2) are swept the same
+// way: a rootfs generation's exe directory is judged by the rootfs gen unit
+// (genUnitOfExeKey, preflight 1.2), so one whose stop failed keeps its
+// files, and a worker's directory (<iid>@<name>) by its worker unit.
 func (s *Server) sweepGenLeftovers(ctx context.Context, failed map[string]string) {
 	var units []string
 	seen := map[string]bool{}
@@ -361,16 +530,27 @@ func (s *Server) sweepGenLeftovers(ctx context.Context, failed map[string]string
 		if !ok || !e.IsDir() {
 			continue
 		}
-		if _, _, ok := ParseGenUnitName(unit); !ok {
+		if _, _, ok := ParseGenUnitName(unit); ok {
+			add(unit)
 			continue
 		}
-		add(unit)
+		if _, _, ok := ParseRootfsGenUnitName(unit); ok {
+			add(unit)
+			continue
+		}
+		if _, _, ok := ParseWorkerUnitName(unit); ok {
+			add(unit)
+		}
 	}
 	for _, e := range s.readSweepDir(s.ExeRoot) {
 		if !e.IsDir() {
 			continue
 		}
-		if unit, ok := genUnitOfExeKey(e.Name()); ok {
+		if unit, ok := s.genUnitOfExeKey(e.Name()); ok {
+			add(unit)
+			continue
+		}
+		if unit, ok := workerUnitOfExeKey(e.Name()); ok {
 			add(unit)
 		}
 	}
@@ -393,15 +573,23 @@ func (s *Server) readSweepDir(dir string) []os.DirEntry {
 }
 
 // genUnitOfExeKey names the generation unit whose executable directory is
-// key. It answers only when removeGenFiles, given that unit, removes
-// exactly key, so the sweep can never remove some other directory.
-func genUnitOfExeKey(key string) (string, bool) {
+// key: the rootfs generation unit when the directory holds a rootfs layout
+// (<key>/rootfs/), the binary one otherwise (preflight 1.2), so the sweep
+// judges the directory by the unit that ran from it, and that unit's
+// remover (removeGenFiles for the binary name, removeRootfsGenFiles behind
+// the proof for the rootfs one) takes only its own entries under key. It
+// answers only when the unit's name maps back to exactly key, so the sweep
+// can never remove under some other directory.
+func (s *Server) genUnitOfExeKey(key string) (string, bool) {
 	iid, n, ok := ParseGenKey(key)
 	if !ok {
 		return "", false
 	}
-	unit := GenUnitNameOf(iid, n)
-	esc, m, ok := ParseGenUnitName(unit)
+	unit, parse := GenUnitNameOf(iid, n), ParseGenUnitName
+	if fi, err := os.Lstat(filepath.Join(s.ExeRoot, key, RootfsExeDirName)); err == nil && fi.IsDir() {
+		unit, parse = RootfsGenUnitNameOf(iid, n), ParseRootfsGenUnitName
+	}
+	esc, m, ok := parse(unit)
 	if !ok || m != n {
 		return "", false
 	}
@@ -411,13 +599,42 @@ func genUnitOfExeKey(key string) (string, bool) {
 	return unit, true
 }
 
+// workerUnitOfExeKey is genUnitOfExeKey for a worker's directory
+// (<iid>@<name>): the worker unit whose files removeWorkerFiles removes.
+func workerUnitOfExeKey(key string) (string, bool) {
+	iid, name, ok := ParseWorkerKey(key)
+	if !ok {
+		return "", false
+	}
+	unit := WorkerUnitNameOf(iid, name)
+	esc, back, ok := ParseWorkerUnitName(unit)
+	if !ok || back != name {
+		return "", false
+	}
+	if raw, ok := Unescape(esc); !ok || WorkerKeyOf(raw, name) != key {
+		return "", false
+	}
+	return unit, true
+}
+
 func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
-	// Held across the check and the removal, so a start of the same unit
-	// cannot write fresh files in between.
+	// Held across the check and the removal, so a binary generation start
+	// of the same unit cannot write fresh files in between. A rootfs unit's
+	// lock does the same for it below.
 	s.genMu.Lock()
 	defer s.genMu.Unlock()
-	if s.genStarting[unit] {
+	if s.genStarting[unit] > 0 {
 		return
+	}
+	// A rootfs unit's files go only under the unit's lock (task 11 fix
+	// E6): a start in flight holds it, and the sweep leaves the files.
+	var hold *rootfsUnitHold
+	if IsRootfsUnit(unit) {
+		var ok bool
+		if hold, ok = s.tryHoldRootfsUnit(unit); !ok {
+			return
+		}
+		defer hold.release()
 	}
 	if state := s.showValue(ctx, "ActiveState", unit); state != "inactive" && state != "failed" {
 		return
@@ -426,14 +643,36 @@ func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
 	// One look at the cgroup, no wait: a populated one is not swept.
 	wctx, cancel := context.WithTimeout(ctx, time.Millisecond)
 	defer cancel()
-	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, "carlos-instances-"+esc+".slice", unit, time.Millisecond); err != nil {
+	slice := "carlos-instances-" + esc + ".slice"
+	var removed bool
+	var rerr error
+	if IsRootfsUnit(unit) {
+		// And only through the one proof (task 11 fix E2), looked at once.
+		sctx, scancel := context.WithTimeout(ctx, DeadlineControl)
+		err := s.removeRootfsUnitFilesWith(sctx, wctx, hold, slice, unit, time.Millisecond, func() {
+			if strings.HasPrefix(unit, UnitPrefixRootfsWorker) {
+				removed, rerr = s.removeWorkerFiles(unit)
+			} else {
+				removed, rerr = s.removeRootfsGenFiles(unit)
+			}
+		})
+		scancel()
+		if err != nil {
+			return
+		}
+	} else {
+		if err := WaitCgroupEmpty(wctx, s.CgroupRoot, slice, unit, time.Millisecond); err != nil {
+			return
+		}
+		removed, rerr = s.removeGenFiles(unit)
+	}
+	if rerr != nil {
+		s.logf("instance-control: sweep: could not remove the files of %s: %v", unit, rerr)
 		return
 	}
-	if err := s.removeGenFiles(unit); err != nil {
-		s.logf("instance-control: sweep: could not remove the files of %s: %v", unit, err)
-		return
+	if removed {
+		s.logf("instance-control: sweep: removed the files of %s", unit)
 	}
-	s.logf("instance-control: sweep: removed the files of %s", unit)
 }
 
 // handleParent sets the host slice's memory: the generation parent's

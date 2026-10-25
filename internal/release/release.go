@@ -141,6 +141,49 @@ type Artifact struct {
 	Size   int64  `json:"size"`
 }
 
+// rootfsArtifactKeyFor is the MANIFEST artifact key a rootfs release's image
+// sits under for a box of platform: "rootfs-" + platform. On linux-arm64 it
+// is Plan 1's RootfsArtifactKey; on any other platform it names a key no
+// rootfs manifest Plan 1 accepts carries, so such a box finds no image.
+// Distinct from IsRootfsArtifactKey (rootfs_ship.go), which tests a BUCKET
+// key.
+func rootfsArtifactKeyFor(platform string) string { return "rootfs-" + platform }
+
+// IsRootfs reports whether m is a rootfs release.
+func (m *Manifest) IsRootfs() bool { return m.Kind == KindRootfs }
+
+// boxArtifactKey is the artifact key a box of platform stages from m: the
+// platform itself for a binary or static release, rootfsArtifactKeyFor for
+// a rootfs one. Never the other kind's key.
+func boxArtifactKey(m *Manifest, platform string) string {
+	if m.IsRootfs() {
+		return rootfsArtifactKeyFor(platform)
+	}
+	return platform
+}
+
+// BoxArtifact is the one artifact a box of platform stages from m:
+// Artifacts[platform] for a binary, Artifacts[rootfsArtifactKeyFor(platform)]
+// for a rootfs release. Never the other key, so a rootfs release that also
+// carried a binary entry (Plan 1 refuses one) would still stage its image.
+func (m *Manifest) BoxArtifact(platform string) (Artifact, bool) {
+	a, ok := m.Artifacts[boxArtifactKey(m, platform)]
+	return a, ok
+}
+
+// FleetOwnerKey is the bucket key of the record naming the account that owns
+// fleet (contract deviation 2; Plan 4 writes it).
+func FleetOwnerKey(acct, fleet string) string {
+	return "accounts/" + acct + "/fleets/" + fleet + ".json"
+}
+
+// FleetOwner is the record at FleetOwnerKey.
+type FleetOwner struct {
+	Fleet     string `json:"fleet"`
+	Account   string `json:"account"`
+	CreatedAt int64  `json:"created_at,omitempty"`
+}
+
 // ChannelPointer says which version a channel currently serves. This is the
 // document the fleet trusts, so it ships wrapped in signedWrapper and only
 // moves via CAS.

@@ -22,30 +22,55 @@ import (
 // name a path.
 var invocationShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// RunExit is `carlos instance-exit <role> <iid>`, the ExecStopPost= of every
-// template unit. It runs inside the namespace as carlos with systemd's
-// $INVOCATION_ID, $SERVICE_RESULT, $EXIT_CODE and $EXIT_STATUS, and leaves
-// the advisory exit record in the instance's own run directory (design
-// §6.5). It never fails the unit: a stop that could not be recorded is
-// still a stop, and the agent proves termination from unit state and the
-// cgroup, not from this file.
+// RunExit is `carlos instance-exit [--rootfs] <role> <iid>`, the
+// ExecStopPost= of every template unit. It runs inside the namespace as
+// carlos with systemd's $INVOCATION_ID, $SERVICE_RESULT, $EXIT_CODE and
+// $EXIT_STATUS, and leaves the advisory exit record in the instance's own
+// run directory (design §6.5). It never fails the unit: a stop that could
+// not be recorded is still a stop, and the agent proves termination from
+// unit state and the cgroup, not from this file.
 func RunExit(args []string) {
+	c, err := parseExitArgs(args)
+	if errors.Is(err, errUsage) {
+		os.Exit(2)
+	}
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	if err := writeExitRecord(c.runDir, c.role, c.inst, os.Getenv, time.Now()); err != nil {
+		log.Printf("instance-exit: %v", err)
+	}
+}
+
+// exitCommand is instance-exit's command line.
+type exitCommand struct {
+	role   instancectl.Role
+	inst   string
+	runDir string
+}
+
+// parseExitArgs is RunExit's flag and role parsing; its refusals carry
+// the program's name. worker only with --rootfs, as instance-exec takes
+// it.
+func parseExitArgs(args []string) (exitCommand, error) {
 	fs := flag.NewFlagSet("instance-exit", flag.ExitOnError)
 	runDir := fs.String("run-dir", provision.SocketDir, "run directory holding instances/<id>")
-	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exit <run|seed|sidecar|cmd> <instance-id>")
+	rootfs := fs.Bool("rootfs", false, "the unit is a rootfs template")
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exit [--rootfs] <run|seed|sidecar|cmd|worker> <instance-id>")
 	_ = fs.Parse(args)
 	if fs.NArg() != 2 {
 		fs.Usage()
-		os.Exit(2)
+		return exitCommand{}, errUsage
 	}
 	role, ok := instancectl.ParseRole(fs.Arg(0))
-	if !ok {
-		log.Printf("instance-exit: role %q is not run, seed, sidecar or cmd", fs.Arg(0))
-		return
+	switch {
+	case !ok:
+		return exitCommand{}, fmt.Errorf("instance-exit: role %q is not run, seed, sidecar or cmd", fs.Arg(0))
+	case role == instancectl.RoleWorker && !*rootfs:
+		return exitCommand{}, fmt.Errorf("instance-exit: role %q is not run, seed, sidecar or cmd (worker needs --rootfs)", fs.Arg(0))
 	}
-	if err := writeExitRecord(*runDir, role, fs.Arg(1), os.Getenv, time.Now()); err != nil {
-		log.Printf("instance-exit: %v", err)
-	}
+	return exitCommand{role: role, inst: fs.Arg(1), runDir: *runDir}, nil
 }
 
 // writeExitRecord writes exit.<role>.<invocation>.json with O_EXCL into

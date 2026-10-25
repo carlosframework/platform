@@ -77,7 +77,7 @@ func TestGenerationUnitProcStopsAndWatchesItsOwnUnit(t *testing.T) {
 	}
 	unit.set("active", "inv7", true, true)
 	ctl.stopHook = func(string, instancectl.Role) { unit.set("inactive", "inv7", false, false) }
-	up := b.newUnitProcFor(rt, instancectl.RoleRun, 7, b.pathsFor(rt), "inv7", nil, nil)
+	up := mustUnitProc(t)(b.newUnitProcFor(rt, instancectl.RoleRun, 7, b.pathsFor(rt), "inv7", nil, nil))
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := up.Stop(ctx); err != nil {
@@ -127,7 +127,7 @@ func TestGenerationUnitProcConsumesOnlyItsOwnRecordAndLaunchFile(t *testing.T) {
 		}
 	}
 	unit.set("active", "inv7", true, true)
-	up := b.newUnitProcFor(rt, instancectl.RoleRun, 7, p, "inv7", nil, nil)
+	up := mustUnitProc(t)(b.newUnitProcFor(rt, instancectl.RoleRun, 7, p, "inv7", nil, nil))
 	unit.set("inactive", "inv7", false, false)
 	waitFor(t, "the generation to exit", up.Exited)
 	for path, want := range map[string]bool{
@@ -300,7 +300,7 @@ func TestGenerationNaturalExitFinalisesItsFiles(t *testing.T) {
 	t.Parallel()
 	ctl, unit, b, rt, launch := genProcFixture(t)
 	unit.set("active", "inv7", true, true)
-	up := b.newUnitProcFor(rt, instancectl.RoleRun, 7, b.pathsFor(rt), "inv7", nil, nil)
+	up := mustUnitProc(t)(b.newUnitProcFor(rt, instancectl.RoleRun, 7, b.pathsFor(rt), "inv7", nil, nil))
 	unit.set("inactive", "inv7", false, false)
 	waitFor(t, "the generation to exit", up.Exited)
 	if want := "stopgen h.example.com 7 kill=false"; ctl.joined() != want {
@@ -325,7 +325,7 @@ func TestGenerationForeignInvocationExitFinalisesItsFiles(t *testing.T) {
 	ctl, unit, b, rt, launch := genProcFixture(t)
 	ctl.stopHook = func(string, instancectl.Role) { unit.set("inactive", "", false, false) }
 	unit.set("active", "inv7", true, true)
-	up := b.newUnitProcFor(rt, instancectl.RoleRun, 7, b.pathsFor(rt), "inv7", nil, nil)
+	up := mustUnitProc(t)(b.newUnitProcFor(rt, instancectl.RoleRun, 7, b.pathsFor(rt), "inv7", nil, nil))
 	unit.set("active", "someone-else", true, true)
 	waitFor(t, "the generation to exit", up.Exited)
 	if want := "stopgen h.example.com 7 kill=false"; ctl.joined() != want {

@@ -342,7 +342,8 @@ func TestControlUnitsShape(t *testing.T) {
 	if !have["carlos-instance-control.socket"] {
 		t.Error("enabledUnits lacks the control socket")
 	}
-	if have["carlos-instance-control.service"] || have["carlos-instance-probe.service"] || have["carlos-instance@.service"] || have["carlos-instance-gen@.service"] {
+	if have["carlos-instance-control.service"] || have["carlos-instance-probe.service"] || have["carlos-instance@.service"] || have["carlos-instance-gen@.service"] ||
+		have["carlos-instance-rootfs-probe.service"] || have["carlos-instance-rootfs@.service"] {
 		t.Error("a template, the probe or the socket-activated service must not be enabled")
 	}
 	for _, want := range []string{"d /data/.instances/_probe 0700 carlos carlos -", "d /run/carlos/.instances/_probe 2750 carlos carlos-sockets -"} {

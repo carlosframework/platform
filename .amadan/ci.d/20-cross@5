@@ -69,7 +69,10 @@ GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build ./...
 #
 # The ceiling is the measured size after that fix (45,678,754 bytes, 45.7 MB)
 # plus 6 MB of headroom for ordinary growth, rounded up to a whole MB:
-# 52 MB (decimal, 52000000 bytes). It is a ceiling and not an equality on
+# 52 MB (decimal, 52000000 bytes). Raised to 53 MB on 2026-10-25 for rootfs
+# apps Plan 2 (#366): main had grown to about 51.5 MB through ordinary
+# features, Plan 2 adds about 460 KB of box code, and its interface
+# conversions add no SDK client. It is a ceiling and not an equality on
 # purpose. If you are here because it fired, look for an SDK client stored in
 # an interface, which html/template's method retention then drags in whole:
 #
@@ -81,7 +84,7 @@ GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build ./...
 # and STS stay whole whatever this repo does. Raise the number only for
 # growth you meant, and say why in the commit.
 if [ "$GOOS/$GOARCH" = "linux/arm64" ]; then
-	max_bytes=52000000
+	max_bytes=53000000
 	size_dir=$(mktemp -d)
 	trap 'rm -rf "$size_dir"' EXIT
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags "-s -w" -o "$size_dir/carlos" .

@@ -498,6 +498,29 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		swapOn := swapArming(os.Getenv, eb)
 		activator.SetGenerations(swapOn)
 		eb.GenContainment = swapOn
+		// The box facts a rootfs row is placed by (rootfs apps spec §5.7):
+		// read live at each wake and each status tick. overlap is
+		// swapArming's answer above, never asked twice. A fleet box whose
+		// deploy store did not open has no owner check, and refuses every
+		// rootfs row (RFS-2-C04) until it does: fail closed.
+		rf := &agentRootfs{
+			nested:  eb.NestedOK,
+			single:  singleTenant(os.Getenv),
+			pools:   boxPools(os.Getenv),
+			claim:   eb.Cfg.HostWrites.Enabled,
+			overlap: swapOn,
+		}
+		if c, ok := eb.Control.(rootfsReadiness); ok {
+			rf.control = c
+		}
+		if identErr == nil {
+			rf.fleet = identity.Fleet
+			if fleetStore != nil {
+				rf.owner = fleetOwnerCheck(fleetStore, identity.Fleet, time.Now)
+			}
+		}
+		rf.arm(eb)
+		armedRootfs.Store(rf)
 		rolloutMaterialize = eb.Materialize
 		svc = activator.New(*cfg, &activator.SplitBackend{
 			Exec: eb,
@@ -4210,6 +4233,10 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		p.Rollout = rolloutStatusProbe()
 		// Hosts held for a dev proof (D3): private Metrics only.
 		p.ProofWaits = proofWaitProbe()
+		// rootfs_ready and rootfs_blocked (rootfs apps Plan 2 Task 8): the
+		// box-local rules only, read from local checks and the control
+		// socket, never the store. Zero on a box with no activator.
+		armedRootfs.Load().probe(&p)
 		// The build-state builds of the instances this box hosts (settings
 		// spec rev 11 §4.4), for the housekeeper's retention. A failed
 		// collection is reported as such: the housekeeper prunes nothing

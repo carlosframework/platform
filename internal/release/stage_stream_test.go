@@ -84,7 +84,7 @@ func TestStageArtifactFromKeepsMemoryFlat(t *testing.T) {
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	err := stageArtifactFrom(opt, "bab", "v1", "big", want, func() (io.ReadCloser, error) {
+	err := stageArtifactFrom(opt, "bab", "v1", "big", want, 0o755, func() (io.ReadCloser, error) {
 		return io.NopCloser(&patternReader{n: size}), nil
 	})
 	runtime.ReadMemStats(&after)
@@ -131,7 +131,7 @@ func TestStageArtifactFromLeavesTheStagedCopyOnFailure(t *testing.T) {
 			if err := StageArtifact(opt, "bab", "v1", "km", []byte("old build")); err != nil {
 				t.Fatal(err)
 			}
-			err := stageArtifactFrom(opt, "bab", "v1", "km", tc.want, func() (io.ReadCloser, error) {
+			err := stageArtifactFrom(opt, "bab", "v1", "km", tc.want, 0o755, func() (io.ReadCloser, error) {
 				return io.NopCloser(tc.r()), nil
 			})
 			if err == nil || !strings.Contains(err.Error(), "download v1") {
@@ -159,7 +159,7 @@ func TestStageArtifactFromChecksTheStoreBeforeOpening(t *testing.T) {
 	if err := os.WriteFile(opt, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := stageArtifactFrom(opt, "bab", "v1", "km", "", func() (io.ReadCloser, error) {
+	err := stageArtifactFrom(opt, "bab", "v1", "km", "", 0o755, func() (io.ReadCloser, error) {
 		t.Error("the build was opened though the version store cannot be written")
 		return io.NopCloser(strings.NewReader("")), nil
 	})
@@ -182,13 +182,13 @@ func TestStageArtifactFromOverlappingWriters(t *testing.T) {
 	bWrote, release, bDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	a := &overlapReader{body: good, atEOF: func() {
 		go func() {
-			bDone <- stageArtifactFrom(opt, "bab", "v1", "km", want, func() (io.ReadCloser, error) {
+			bDone <- stageArtifactFrom(opt, "bab", "v1", "km", want, 0o755, func() (io.ReadCloser, error) {
 				return io.NopCloser(&stallingReader{wrote: bWrote, release: release}), nil
 			})
 		}()
 		<-bWrote
 	}}
-	if err := stageArtifactFrom(opt, "bab", "v1", "km", want, func() (io.ReadCloser, error) {
+	if err := stageArtifactFrom(opt, "bab", "v1", "km", want, 0o755, func() (io.ReadCloser, error) {
 		return io.NopCloser(a), nil
 	}); err != nil {
 		t.Fatalf("writer A: %v", err)

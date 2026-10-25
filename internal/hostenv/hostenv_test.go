@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -424,6 +425,15 @@ func TestStatusOverridesAndTheAlertWebhookAreRefusedByNameNotValue(t *testing.T)
 				t.Fatalf("Seed wrote %v", p.sets)
 			}
 		})
+	}
+}
+
+func TestSingleTenantIsAnAllowedHostEnvVariable(t *testing.T) {
+	if !Allowed("CARLOS_DEPLOYMENT_SINGLE_TENANT") {
+		t.Fatal("CARLOS_DEPLOYMENT_SINGLE_TENANT is not in the host.env allowlist")
+	}
+	if !sort.StringsAreSorted(Optional) {
+		t.Error("Optional is no longer sorted")
 	}
 }
 

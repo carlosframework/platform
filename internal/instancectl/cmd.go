@@ -39,9 +39,13 @@ func (s *Server) cmdStartWait() time.Duration {
 // is refused, never restarted. A failed one is reset first, or start would
 // keep its old result.
 func (s *Server) handleCmd(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{tier: true, exe: true, cmd: true})
+	req, err := parseRequest(r, verbShape{tier: true, exe: true, cmd: true, rootfs: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.rootfs() {
+		s.startRootfsCmd(w, r, req)
 		return
 	}
 	// One start per host at a time: a second request waits here, then reads
@@ -125,8 +129,26 @@ func (s *Server) handleCmdStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invocation is required", http.StatusBadRequest)
 		return
 	}
+	// The poll follows the termination verbs' rule (Astra R1 finding 6):
+	// runtime=rootfs alone picks the rootfs cmd unit, an image field is a
+	// 400, and role=worker or worker= without it is refused as everywhere.
+	req, err := parseQuery(host, r.URL.Query(), verbShape{rootfsStop: true})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// The poll is the cmd role's alone (task 11 fix F2): a role field naming
+	// any other role is a 400 on either runtime, so no request is read as a
+	// poll of a unit it does not name.
+	if q := r.URL.Query(); q.Has("role") && q.Get("role") != string(RoleCmd) {
+		http.Error(w, fmt.Sprintf("role %q is not cmd: the cmd poll is the cmd role's", q.Get("role")), http.StatusBadRequest)
+		return
+	}
 	ctx := r.Context()
 	unit := UnitName(RoleCmd, host)
+	if req.rootfs() {
+		unit = RootfsUnitName(RoleCmd, host)
+	}
 	deadline := time.Now().Add(s.cmdWait())
 	for {
 		out, err := s.Systemctl(ctx, "show", "-p", "InvocationID,ActiveState,SubState,Result,ExecMainStatus,ExecMainCode", unit)
@@ -163,15 +185,39 @@ func cmdStatusOf(m map[string]string, want string) CmdStatus {
 }
 
 // cleanCmdExe removes host's cmd executable sources after its cmd unit has
-// stopped. It holds the host's cmd lock, so a start cannot be laying them
-// out meanwhile, and leaves them for a unit that is not inactive or failed
-// (a start that has since begun).
-func (s *Server) cleanCmdExe(ctx context.Context, host string) {
+// stopped: the binary cmd unit's two links, or with rootfs the rootfs cmd
+// unit's layout (<iid>/rootfs/cmd) and its jit drop-in. It holds the host's
+// cmd lock, so a start cannot be laying them out meanwhile. The binary
+// links stay for a unit that is not inactive or failed (a start that has
+// since begun). The rootfs layout goes only through removeRootfsUnitFiles's
+// proof (task 11 fixes E2 and E2c), whose refusal, a failed state query
+// included, is returned.
+func (s *Server) cleanCmdExe(ctx context.Context, host string, rootfs bool) error {
 	lock, _ := s.cmdLocks.LoadOrStore(host, new(sync.Mutex))
 	lock.(*sync.Mutex).Lock()
 	defer lock.(*sync.Mutex).Unlock()
-	switch s.showValue(ctx, "ActiveState", UnitName(RoleCmd, host)) {
+	unit := UnitName(RoleCmd, host)
+	if rootfs {
+		unit = RootfsUnitName(RoleCmd, host)
+	}
+	if rootfs {
+		// The rootfs layout goes only through the proof, which keeps a
+		// failed state query or a state other than inactive or failed as
+		// an error (task 11 fix E2c), and only under the unit's lock (fix
+		// E6). A cmd start takes that lock after its preflight and holds
+		// it through its layout, systemctl start and its own cleanup, all
+		// under this same cmd lock, so here the unit's lock is free unless
+		// a sweep has it: stopRootfs answers 502, files kept.
+		hold, ok := s.tryHoldRootfsUnit(unit)
+		if !ok {
+			return errRootfsUnitInFlight(unit)
+		}
+		defer hold.release()
+		return s.removeRootfsUnitFiles(ctx, hold, host, unit, func() { s.removeRootfsFiles(unit) })
+	}
+	switch s.showValue(ctx, "ActiveState", unit) {
 	case "inactive", "failed":
 		s.removeCmdExe(provision.InstanceID(host))
 	}
+	return nil
 }

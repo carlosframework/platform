@@ -62,6 +62,29 @@ arrives with Plan 6 Task 16 (R7). Plan 4 Task 5a (the fleet owner record)
 must merge before any rootfs instance can start on a fleet box: until then
 every fleet box refuses, which is the fail-closed direction.
 
+## Coordination with #328/#329 (agreed 2026-10-25 on amadan #328)
+
+- **Plan 5 is withdrawn.** #328 (branch `instance-egress-sizes-328-329`) is the
+  only egress mechanism: a signed operator policy object
+  `control/app-policy/<sqid>/<app>.json`, no build declaration. Rootfs apps
+  get egress through it like any nested instance; RFS-1-C15 (no
+  `capabilities` on rootfs releases) stays.
+- **R8** (fleet owners grant for their own apps, owners only) becomes a
+  follow-up owner door writing #328's object, pending Paul. #328 v1 is
+  operator-only.
+- **Slices and IP properties:** #328 writes only `IPAddressAllow=`, only on
+  per-host slices `carlos-instances-<host>.slice`, and drops any allow that
+  is a box-own address (re-checked every 30 s). Plan 2 Task 7a writes only
+  `IPAddressDeny=` (the box's own addresses, #367) on `carlos-instances.slice`.
+  The resolver allow stays where it is. Every rootfs unit sits in its
+  instance's per-host slice.
+- **Nested classification:** a rootfs row is an ordinary exec-backed
+  instance row (`Kind == "instance"`, no `Backing` override, nested); #328's
+  `boxWhollyNested` must count it and must not key on `Runtime == ""`.
+- **Sizes:** once #329 plan 3 lands, a rootfs build's build tier is `large`
+  (equal to `cgroup.TierChildren`, 1 GiB/200%); until then Plan 2 uses
+  `TierChildren` (R9 unchanged in effect).
+
 ## The shared contract
 
 Every plan uses these names. A plan that finds one cannot work against the

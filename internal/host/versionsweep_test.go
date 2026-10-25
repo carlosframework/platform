@@ -394,3 +394,35 @@ func TestSweepStagedVersionsDeletesNothingWhenSettingsPinsAreUnknown(t *testing.
 		})
 	}
 }
+
+// Spec §5.1: a superseded image is swept after the grace, a referenced one
+// never. The image sits at the version path (contract deviation 3), so the
+// pin set that keeps a binary keeps it; this test is the proof that the
+// path choice holds, not a second mechanism.
+func TestSweepStagedVersionsTreatsRootfsImagesAsVersions(t *testing.T) {
+	t.Parallel()
+	optDir := t.TempDir()
+	stage := func(ver string, age time.Duration) {
+		p := release.VersionPath(optDir, "acct1", ver, "shop")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("squashfs"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage("img-old", 48*time.Hour)
+	stage("img-live", 48*time.Hour)
+	reg := fakeLister{routes: []registry.Route{{Host: "shop.example.com", Kind: "instance", Version: "img-live", Runtime: registry.RuntimeRootfsV1}}}
+	sweepStagedVersions(reg, optDir, noGenerations(t), release.DefaultSweepGrace, time.Now())
+	if staged(t, optDir, "img-old") {
+		t.Error("the superseded image survived the sweep")
+	}
+	if !staged(t, optDir, "img-live") {
+		t.Error("the image a route runs was swept")
+	}
+}

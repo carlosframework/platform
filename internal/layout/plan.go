@@ -100,6 +100,12 @@ var artifactNames = []string{
 	"litestream-shadow", "corrupt",
 }
 
+// RawInstancesDir is the raw instances directory, which the bind mounts
+// expose as instances (design §3.2). Only this package names it; a reader
+// elsewhere that must recognise the raw path (the rootfs probe, refusing a
+// mount that reaches a sibling through it) takes the name from here.
+const RawInstancesDir = ".instances"
+
 // rawInstanceDir and rawRunDir are the ONLY places the platform names the
 // raw directories behind the two bind mounts, so a grep test can pin that
 // and catch any new hand-built path that starts reading or writing through

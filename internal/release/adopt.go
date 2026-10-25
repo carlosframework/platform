@@ -30,6 +30,11 @@ import (
 // tests can exercise resolution without faking runtime.GOOS/GOARCH.
 var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
 
+// BoxPlatform is the platform this box stages builds for (adoptPlatform):
+// a binary release's artifact key, and the suffix of a rootfs release's
+// (Manifest.BoxArtifact). For the control service.
+func BoxPlatform() string { return adoptPlatform }
+
 // PassOption configures one call to Pass or PassFilter beyond their required
 // arguments — NagExpiredCanaries and WithCapabilities today. The type exists
 // so a call site opts in explicitly and a future option composes the same
@@ -1608,6 +1613,10 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// has no pointer digest, and staging it unbound on a digested channel is
 	// the #253 replay (invariant 3).
 	var m *Manifest
+	// The row's runtime rides with the stage check (a copy: verified stays
+	// the pass's shared map), so this row stages only the kind it runs.
+	chk := cfg.stage
+	chk.runtime = rt.Runtime
 	switch {
 	case !settings || dec.Evidence == EvidencePointer:
 		if ptr == nil || ver != ptr.Version {
@@ -1615,9 +1624,9 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			cfg.proof.clear(rt.Host)
 			return
 		}
-		m, err = ensureStagedDigest(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host, ptr.DigestOf(ver), cfg.stage)
+		m, err = ensureStagedDigest(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host, ptr.DigestOf(ver), chk)
 	case dec.Evidence == EvidenceRecord:
-		m, err = stageAuthorized(ctx, s, cfg.pub, optDir, RouteAccount(rt), rt.App, ver, rt.Host, cfg.stage)
+		m, err = stageAuthorized(ctx, s, cfg.pub, optDir, RouteAccount(rt), rt.App, ver, rt.Host, chk)
 	default:
 		fmt.Printf("  %s: %s: no evidence this pass can check; not staged\n", rt.Host, ver)
 		cfg.proof.clear(rt.Host)
@@ -1635,6 +1644,13 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 				cfg.stageBlocked(rt.Host, ver, err)
 			}
 		}
+		return
+	}
+	// Again on the manifest this pass ends up holding: stageAuthorized's
+	// retained-copy recovery (RetainedStaged) answers one that never passed
+	// stageFrom's check (Astra R2 finding 6).
+	if err := runtimeMatches(m, rt.Runtime); err != nil {
+		fmt.Printf("  %s: %s: %v; not staged for this row\n", rt.Host, ver, err)
 		return
 	}
 	id, err := releaseIdentity(m)
@@ -1693,7 +1709,8 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		if (len(hist) > 0 || cfg.requireRootHistory && !fresh) && !slices.Contains(hist, newProg) && !programChange {
 			fmt.Printf("  %s: %s is %s, but this route has only run %s. not pointed live (ship a new version with carlos ship --program-change and promote it, if the change is intended)\n",
 				rt.Host, ver, newProg, strings.Join(hist, ", "))
-			sha := m.Artifacts[adoptPlatform].SHA256
+			art, _ := m.BoxArtifact(adoptPlatform)
+			sha := art.SHA256
 			// Nothing was restarted, so the box is still on its old build.
 			if err := cfg.recordRefusal(ctx, rt, Refusal{Host: rt.Host, App: rt.App, Version: ver, SHA256: sha,
 				Platform: adoptPlatform, PointerPromotedAt: sel.PromotedAt, RefusedAt: now.UTC(),
@@ -1713,7 +1730,11 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	}
 	var historyAttempt string
 	if cfg.requireRootHistory {
-		if m == nil || m.Artifacts[adoptPlatform].SHA256 == "" {
+		var art Artifact
+		if m != nil {
+			art, _ = m.BoxArtifact(adoptPlatform)
+		}
+		if art.SHA256 == "" {
 			cfg.historyError(os.ErrPermission)
 			return
 		}
@@ -1721,7 +1742,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		if !cfg.hostWrites.Enabled {
 			historyIdentity = hostwrite.Identity{}
 		}
-		historyAttempt, err = cfg.rootHistory.begin(ctx, rt, cfg.historySelected[rt.Host], sel, strings.ToLower(m.Artifacts[adoptPlatform].SHA256), now, historyIdentity)
+		historyAttempt, err = cfg.rootHistory.begin(ctx, rt, cfg.historySelected[rt.Host], sel, strings.ToLower(art.SHA256), now, historyIdentity)
 		if err != nil {
 			cfg.historyError(err)
 			return
@@ -2104,7 +2125,8 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 				}
 				sha := ""
 				if m != nil {
-					sha = m.Artifacts[adoptPlatform].SHA256
+					art, _ := m.BoxArtifact(adoptPlatform)
+					sha = art.SHA256
 				}
 				writeGroupRefusals(cfg, group, rt.App, sel, ver, sha, adoptPlatform, notUp, rec, now)
 			}
@@ -2217,6 +2239,38 @@ type stageCheck struct {
 	// only for the sha its own checked manifest names (stageFrom). nil
 	// remembers nothing.
 	verified map[string]string
+	// runtime is the Route.Runtime of the row this staging is for: "" a
+	// binary row, registry.RuntimeRootfsV1 a rootfs row. A row stages only
+	// the kind it runs (runtimeMatches), so the zero value, a binary row,
+	// never stages a rootfs image (Astra R2 finding 6).
+	runtime string
+}
+
+// RuntimeMatches is runtimeMatches for callers outside this package that
+// hold a manifest and a row: the held wake's retained copy
+// (host.buildStates.retained) must refuse an image for a binary row, and a
+// binary for a rootfs row, exactly as staging does.
+func RuntimeMatches(m *Manifest, runtime string) error { return runtimeMatches(m, runtime) }
+
+// errRuntimeMismatch is a release of one kind meeting a row that runs the
+// other: a rootfs image for a binary row, or a binary for a rootfs row.
+var errRuntimeMismatch = errors.New("release: the release's kind does not match the row's runtime")
+
+// runtimeMatches is nil when m is a release the row whose Route.Runtime is
+// runtime can run: a rootfs manifest for a rootfs row, a binary or static
+// one for a binary row. Anything else, a runtime this binary does not know
+// included, is errRuntimeMismatch. A nil m (a staged copy
+// whose manifest neither disk nor bucket answered, ensureStagedChecked) is
+// a binary row's today's answer and a refusal for a rootfs row, which never
+// runs without its manifest.
+func runtimeMatches(m *Manifest, runtime string) error {
+	switch {
+	case runtime == "" && (m == nil || !m.IsRootfs()):
+		return nil
+	case runtime == registry.RuntimeRootfsV1 && m != nil && m.IsRootfs():
+		return nil
+	}
+	return errRuntimeMismatch
 }
 
 // ensureStaged makes ver's build of app available in the version store,
@@ -2298,6 +2352,14 @@ func ensureStagedChecked(ctx context.Context, s Store, optDir, acct, app, ver, h
 		// check existed. Without one, a fetch failure is only worth a line;
 		// backfillManifest retries on every pass.
 		sib, serr := ReadStagedManifest(optDir, acct, ver, app)
+		if serr == nil && sib != nil && sib.IsRootfs() {
+			// A rootfs version is never handed back from the sibling on disk
+			// (controller ruling R-a, task 11 fix E5): root takes its
+			// processes and jit from that file, so staging one needs the
+			// authorised bytes (stageFrom) or the record-based retained
+			// recovery. A binary keeps this fallback.
+			return nil, fmt.Errorf("manifest for %s/%s: %w; a rootfs release is not taken from the staged copy without its manifest", app, ver, err)
+		}
 		if serr == nil && sib != nil {
 			return sib, nil
 		}
@@ -2319,16 +2381,56 @@ func ensureStagedChecked(ctx context.Context, s Store, optDir, acct, app, ver, h
 // and the sibling is made exactly raw (syncSibling) rather than repaired only
 // when it does not read. Unbound, it is ensureStagedChecked as zdd-4 wrote it.
 func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string, chk stageCheck, staged bool, m *Manifest, raw []byte, bound bool) (*Manifest, error) {
+	// Before the staged-copy check and before any download: a row stages
+	// only the kind it runs (Astra R2 finding 6).
+	if err := runtimeMatches(m, chk.runtime); err != nil {
+		return nil, fmt.Errorf("%s/%s: %w", app, ver, err)
+	}
 	path := VersionPath(optDir, acct, ver, app)
 	sibling := repairSibling
 	if bound {
 		sibling = syncSibling
 	}
-	art, hasBuild := m.Artifacts[adoptPlatform]
-	if staged {
-		if v := chk.verified[path]; v != "" && (!bound || hasBuild && strings.EqualFold(v, art.SHA256)) {
+	art, hasBuild := m.BoxArtifact(adoptPlatform)
+	// A rootfs start is validated against the staged sibling (root refuses
+	// one without it), so for a rootfs release a sibling that is not there,
+	// or is not this image's manifest, fails the stage and nothing is
+	// pointed live; a binary's stays best-effort (preflight 1.6). An image's
+	// sibling is always made exactly raw (syncSibling), bound or not: an
+	// older same-name sibling naming another digest is replaced, never kept
+	// beside bytes it does not describe.
+	reused := func() (*Manifest, error) {
+		if !m.IsRootfs() {
 			sibling(optDir, acct, app, ver, host, raw, chk)
 			return m, nil
+		}
+		// Root takes the processes and jit from the sibling, not only the
+		// digest, so it must be exactly the authorised manifest's bytes: a
+		// sibling naming the same image with another process declaration or
+		// jit is stale too, and a write that fails fails the stage.
+		sibPath := StagedManifestPath(optDir, acct, ver, app)
+		var werr error
+		if cur, err := safefile.ReadFile(sibPath); err != nil || !bytes.Equal(cur, raw) {
+			werr = stageGenerationSibling(optDir, acct, app, ver, raw, []stageCheck{chk})
+		}
+		cur, err := safefile.ReadFile(sibPath)
+		switch {
+		case err != nil:
+			// The write's error first, when there was one.
+			err = errors.Join(werr, err)
+		case !bytes.Equal(cur, raw):
+			err = errors.Join(errArtifactMismatch, werr)
+		case werr != nil:
+			err = werr
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s/%s: stage manifest sibling: %w", app, ver, err)
+		}
+		return m, nil
+	}
+	if staged {
+		if v := chk.verified[path]; v != "" && (!bound || hasBuild && strings.EqualFold(v, art.SHA256)) {
+			return reused()
 		}
 		sum, herr := FileSHA256(path)
 		if herr != nil {
@@ -2338,8 +2440,7 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 			if chk.verified != nil {
 				chk.verified[path] = art.SHA256
 			}
-			sibling(optDir, acct, app, ver, host, raw, chk)
-			return m, nil
+			return reused()
 		}
 		// Different bytes under the same name. Overwrite only a copy nothing
 		// refers to: overwriting a referenced one would change the bytes under
@@ -2372,7 +2473,7 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 		// A box facing a release with no build for its platform: skip, never
 		// install the wrong arch. The next release ships it and the box
 		// catches up.
-		return nil, fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
+		return nil, fmt.Errorf("release %s has no %s build — skipping", ver, boxArtifactKey(m, adoptPlatform))
 	}
 	// Streamed to disk and hashed on the way (#269): a build read whole
 	// outgrew the stage pass's memory cap.
@@ -2381,9 +2482,25 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 			return nil, err
 		}
 	}
-	err := stageArtifactFrom(optDir, acct, ver, app, art.SHA256, func() (io.ReadCloser, error) {
+	mode := os.FileMode(0o755)
+	if m.IsRootfs() {
+		mode = 0o644 // an image is mounted, never executed
+	}
+	// The stream is bounded by the size the manifest names (one byte over,
+	// so an oversized object fails its hash after at most that much is
+	// written, never after filling the version store). An image is bounded
+	// by MaxRootfsBytes too. A binary manifest from before sizes were
+	// filled in (size 0) is read unbounded, as before.
+	limit := art.Size
+	if m.IsRootfs() {
+		limit = min(limit, MaxRootfsBytes)
+	}
+	err := stageArtifactFrom(optDir, acct, ver, app, art.SHA256, mode, func() (io.ReadCloser, error) {
 		rc, _, err := OpenQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
-		return rc, err
+		if err != nil || (limit <= 0 && !m.IsRootfs()) {
+			return rc, err
+		}
+		return limitedReadCloser{io.LimitReader(rc, limit+1), rc}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -2392,13 +2509,34 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 		chk.verified[path] = art.SHA256
 	}
 	// The sibling is the CANONICAL bytes (spec §4.2), and a restage replaces
-	// whatever sibling the stale copy had. Best-effort: a failure here is not
-	// fatal to staging the binary, and backfillManifest gets another chance
-	// at it on every later pass.
+	// whatever sibling the stale copy had. Best-effort for a binary: a
+	// failure here is not fatal to staging it, and backfillManifest gets
+	// another chance at it on every later pass. Fatal for a rootfs image,
+	// which root never starts without it (preflight 1.6).
 	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+		if m.IsRootfs() {
+			return nil, fmt.Errorf("%s/%s: stage manifest sibling: %w", app, ver, err)
+		}
 		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
+	// A fresh image's sibling is read back too: every path that hands back
+	// a rootfs identity leaves the authorised manifest's bytes (fix E1).
+	if m.IsRootfs() {
+		cur, err := safefile.ReadFile(StagedManifestPath(optDir, acct, ver, app))
+		if err == nil && !bytes.Equal(cur, raw) {
+			err = errArtifactMismatch
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s/%s: stage manifest sibling: %w", app, ver, err)
+		}
+	}
 	return m, nil
+}
+
+// limitedReadCloser is a bounded reader that closes what it bounds.
+type limitedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 // ensureStagedDigest is adoptHost's staging entry: ensureStagedChecked bound
@@ -2646,10 +2784,14 @@ func orDetail(d string) string {
 func stageAuthorized(ctx context.Context, s Store, pub ed25519.PublicKey, optDir, acct, app, ver, host string, chk stageCheck) (*Manifest, error) {
 	rec, err := ReadPromotionRecord(ctx, s, pub, acct, app, ver)
 	var refused error
+	// authorised is the manifest digest a readable record names: what a
+	// retained rootfs copy's sibling must hash to (task 11 fix E1).
+	authorised := ""
 	switch {
 	case err == nil && rec.ManifestDigest == "":
 		refused = fmt.Errorf("%s: promotion record carries no manifest digest", ver)
 	case err == nil:
+		authorised = rec.ManifestDigest
 		m, serr := ensureStagedDigest(ctx, s, optDir, acct, app, ver, host, rec.ManifestDigest, chk)
 		if serr == nil {
 			return m, nil
@@ -2661,8 +2803,33 @@ func stageAuthorized(ctx context.Context, s Store, pub ed25519.PublicKey, optDir
 		refused = fmt.Errorf("%s: promotion record: %w", ver, err)
 	}
 	if id, m := RetainedStaged(optDir, acct, app, ver); id != nil {
+		if err := retainedRootfsAuthorised(optDir, acct, app, ver, m, authorised); err != nil {
+			return nil, fmt.Errorf("%w; not recovered from this box's staged copy: %w", refused, err)
+		}
 		fmt.Printf("  %s: %s recovered from this box's verified staged copy (%v)\n", host, ver, refused)
 		return m, nil
 	}
 	return nil, refused
+}
+
+// retainedRootfsAuthorised is the rootfs rule of retained-copy recovery
+// (task 11 fix E1): root takes a rootfs release's processes and jit from
+// the sibling, so a retained image is recovered only when its sibling's
+// bytes hash to the manifest digest a readable promotion record names. A
+// sibling the record contradicts (the same image digest, another
+// declaration or jit) is refused, never recovered. With no record readable
+// (authorised ""), nothing contradicts the copy root itself verified, and
+// it is recovered as a binary is. A binary's recovery is unchanged.
+func retainedRootfsAuthorised(optDir, acct, app, ver string, m *Manifest, authorised string) error {
+	if m == nil || !m.IsRootfs() || authorised == "" {
+		return nil
+	}
+	raw, err := safefile.ReadFile(StagedManifestPath(optDir, acct, ver, app))
+	if err != nil {
+		return fmt.Errorf("stage manifest sibling: %w", err)
+	}
+	if ManifestDigest(raw) != authorised {
+		return fmt.Errorf("stage manifest sibling: %w: it is not the manifest the promotion record authorises", errArtifactMismatch)
+	}
+	return nil
 }

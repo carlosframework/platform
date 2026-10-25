@@ -147,18 +147,20 @@ From the plan: Human-readable text this plan introduces, for the series copy dec
 
 | id | file | text | status |
 |---|---|---|---|
-| RFS-2-C01 | `RootfsPlacementAllowed`, flat or not nested-ready; the activator's flat-row refusal | rootfs instances need nested isolation, and this box does not have it yet | approved |
-| RFS-2-C02 | `RootfsPlacementAllowed`, probe not passed; the control service's 503 | this box has not passed the rootfs isolation probe on this boot (<check>) | approved |
-| RFS-2-C03 | `RootfsPlacementAllowed`, platform box | rootfs instances run only on a customer's own boxes. this box is shared: it is not a fleet box and the deployment is not single-tenant | approved |
-| RFS-2-C04 | `RootfsPlacementAllowed`, fleet owner unknown or unreadable | this fleet box cannot confirm which account owns its fleet, so it will not start a rootfs instance | approved |
-| RFS-2-C05 | `RootfsPlacementAllowed`, another account | this instance belongs to an account that does not own this fleet | approved |
-| RFS-2-C06 | `RootfsPlacementAllowed`, claim armed | rootfs instances are not started under host lifecycle claim control yet, and this box has it armed | approved |
-| RFS-2-C07 | control service, manifest not rootfs; agent form for a binary staged under a rootfs row | the staged release for this instance is a binary, not a rootfs image | approved |
-| RFS-2-C08 | control service, undeclared process | <process> is not a process this release declares | approved |
-| RFS-2-C09 | activator, health bound | the web process did not answer on its socket within 120 s | approved |
-| RFS-2-C10 | control service, mount setup failed | the image has no <path>, which the instance needs; rebuild it with carlos ship | approved |
-| RFS-2-C11 | `RootfsBoxReady`, overlap swaps not configured | rootfs instances need overlap deploys, and this box does not run them: set CARLOS_SWAP=overlap in its host.env | approved |
-| RFS-2-C12 | `RootfsPlacementAllowed`, platform box serving a pool | rootfs instances run only on a customer's own boxes. a dedicated pool (<pool>) does not make this box one customer's | approved |
+| RFS-2-C01 | internal/host/rootfsplacement.go (RootfsPlacementAllowed, flat or not nested-ready; the activator's flat-row refusal in internal/activator/rootfs.go carries the same text) | rootfs instances need nested isolation, and this box does not have it yet | approved |
+| RFS-2-C02 | internal/host/rootfsplacement.go (RootfsPlacementAllowed, probe not passed; the control service's 503 in internal/instancectl/rootfs.go carries the same text) | this box has not passed the rootfs isolation probe on this boot (<check>) | approved |
+| RFS-2-C03 | internal/host/rootfsplacement.go (RootfsPlacementAllowed, platform box) | rootfs instances run only on a customer's own boxes. this box is shared: it is not a fleet box and the deployment is not single-tenant | approved |
+| RFS-2-C04 | internal/host/rootfsplacement.go (RootfsPlacementAllowed, fleet owner unknown or unreadable) | this fleet box cannot confirm which account owns its fleet, so it will not start a rootfs instance | approved |
+| RFS-2-C05 | internal/host/rootfsplacement.go (RootfsPlacementAllowed, another account) | this instance belongs to an account that does not own this fleet | approved |
+| RFS-2-C06 | internal/host/rootfsplacement.go (RootfsPlacementAllowed, claim armed) | rootfs instances are not started under host lifecycle claim control yet, and this box has it armed | approved |
+| RFS-2-C07 | internal/instancectl/rootfs.go (control service, manifest not rootfs; the agent's form for a binary staged under a rootfs row in internal/activator/rootfs.go carries the same text) | the staged release for this instance is a binary, not a rootfs image | approved |
+| RFS-2-C08 | internal/instancectl/rootfs.go (control service, undeclared process) | <process> is not a process this release declares | approved |
+| RFS-2-C09 | internal/activator/rootfs.go (activator, health bound) | the web process did not answer on its socket within 120 s | approved |
+| RFS-2-C10 | internal/instancectl/rootfs.go (control service, mount setup failed) | the image has no <path>, which the instance needs; rebuild it with carlos ship | approved |
+| RFS-2-C11 | internal/host/rootfsplacement.go (RootfsBoxReady, overlap swaps not configured) | rootfs instances need overlap deploys, and this box does not run them: set CARLOS_SWAP=overlap in its host.env | approved |
+| RFS-2-C12 | internal/host/rootfsplacement.go (RootfsPlacementAllowed, platform box serving a pool) | rootfs instances run only on a customer's own boxes. a dedicated pool (<pool>) does not make this box one customer's | approved |
+
+Plan 2's file cells were set on 2026-10-25 (Plan 2 pre-flight, row 3.6) to the one Go file that holds each literal, with the old where-it-appears text kept as the note, so the gate's applied-text check can read them. C01, C02 and C07 appear in a second file too, named in the note. The texts are unchanged.
 
 ## Plan 3: lifecycle (`2026-10-24-rootfs-apps-3-lifecycle.md`)
 

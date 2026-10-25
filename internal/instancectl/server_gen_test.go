@@ -528,7 +528,9 @@ func TestSweepRemovesAnExeOnlyGenerationLeftover(t *testing.T) {
 	if err := s.ensureHostExe(genHost); err != nil {
 		t.Fatal(err)
 	}
-	odd := []string{genHost + "@0", genHost + "@x", "@7", genHost + "@07"}
+	// Neither generation keys nor worker keys ("@x" would be a worker's,
+	// rootfs apps plan 2, so the letter is one no worker name takes).
+	odd := []string{genHost + "@0", genHost + "@X", "@7", genHost + "@07"}
 	for _, name := range odd {
 		if err := os.Mkdir(filepath.Join(s.ExeRoot, name), 0o755); err != nil {
 			t.Fatal(err)
@@ -597,6 +599,63 @@ func TestSweepLogsAnExeLeftoverItCouldNotRemove(t *testing.T) {
 	}
 	if !strings.Contains(all, "could not remove the files of "+genUnit) || !strings.Contains(all, "permission denied") {
 		t.Errorf("the sweep did not log the failed removal and its error:\n%s", all)
+	}
+}
+
+// Task 11 fix K1: the binary remover no longer takes the whole key, so a
+// stray entry would keep the key's directory on every sweep. The known
+// temp name (app.tmp, replaceLink's, left by a crash between its symlink
+// and its rename) is removed with the rest; an unknown stray keeps the
+// directory, and the sweep then logs no removal, since it removed nothing.
+func TestSweepTakesTheBinaryTempLinkAndLogsOnlyWhatItRemoved(t *testing.T) {
+	for _, c := range []struct {
+		name, stray string
+		gone        bool
+	}{
+		{"app.tmp", "app.tmp", true},
+		{"unknown stray", "stray", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var (
+				mu     sync.Mutex
+				logged []string
+			)
+			s, _ := serveOnSocket(t, genCtl(), func(s *Server) {
+				s.DropInDir, s.ExeRoot = t.TempDir(), t.TempDir()
+				s.Logf = func(f string, a ...any) {
+					mu.Lock()
+					logged = append(logged, fmt.Sprintf(f, a...))
+					mu.Unlock()
+				}
+			})
+			dir := filepath.Join(s.ExeRoot, GenKey(genHost, 7))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/opt/carlos/versions/x", filepath.Join(dir, c.stray)); err != nil {
+				t.Fatal(err)
+			}
+			for pass := 1; pass <= 2; pass++ {
+				s.sweepGenLeftovers(context.Background(), nil)
+			}
+			_, err := os.Lstat(dir)
+			if c.gone && err == nil {
+				t.Errorf("the key directory with only %s survived the sweep", c.stray)
+			}
+			if !c.gone && err != nil {
+				t.Errorf("the key directory with an unknown stray went: %v", err)
+			}
+			mu.Lock()
+			all := strings.Join(logged, "\n")
+			mu.Unlock()
+			removedLines := strings.Count(all, "removed the files of "+genUnit)
+			if c.gone && removedLines != 1 {
+				t.Errorf("want one removal logged over two passes, got %d:\n%s", removedLines, all)
+			}
+			if !c.gone && (removedLines != 0 || strings.Contains(all, "could not remove the files of "+genUnit)) {
+				t.Errorf("the sweep logged over a directory it left alone:\n%s", all)
+			}
+		})
 	}
 }
 

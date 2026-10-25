@@ -182,7 +182,7 @@ const (
 // verdictOf types an attempt-gate error. An error that is not the gate's
 // (a failure of the build) is gateProceed: the gate did not refuse.
 //
-// Besides the gate's own refusals, eight kinds of refusal that stop a spawn
+// Besides the gate's own refusals, nine kinds of refusal that stop a spawn
 // before anything of the build runs are NoOwnership, so the one classifier
 // reads them as abandonment, never as a failed build:
 //   - plan 2's strict-host gate on placed spawns (index P2-8):
@@ -208,6 +208,11 @@ const (
 //     so nothing ran, and the condition is the box's;
 //   - root refusing the nested staged executable (instancectl.ErrStagedExe,
 //     Task 9): it validates before it mounts or starts anything;
+//   - a rootfs row's start refused before anything of its build ran or
+//     was asked of root (rootfs apps plan 2): root's ErrStagedImage (its
+//     403, as ErrStagedExe), and the agent's own refusals, marked
+//     errRootfsRefused (the gates, RFS-2-C07, a binary launch path asked
+//     for a rootfs row), errRootfsBinaryLaunch and errNoRootfsControl;
 //   - a build state that could not be written before the exec
 //     (errBuildStateUnwritten, settings spec §4.2). Unlike
 //     ErrBuildNotPublished it is a new sentinel, so naming it here changes
@@ -239,6 +244,8 @@ func verdictOf(err error) gateVerdict {
 		errors.Is(err, ErrClaimIsolationUnavailable), errors.Is(err, cgroup.ErrLegacyParentPopulated),
 		errors.Is(err, cgroup.ErrKilledCgroupKept), errors.Is(err, cgroup.ErrLimitNotApplied),
 		errors.Is(err, errUnitNoGens), errors.Is(err, errSwapNoGens), errors.Is(err, instancectl.ErrStagedExe),
+		errors.Is(err, instancectl.ErrStagedImage), errors.Is(err, errRootfsRefused),
+		errors.Is(err, errRootfsBinaryLaunch), errors.Is(err, errNoRootfsControl),
 		errors.Is(err, errBuildStateUnwritten):
 		return gateNoOwnership
 	}

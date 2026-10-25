@@ -115,10 +115,13 @@ var errArtifactMismatch = errors.New("sha256 mismatch")
 // leaves whatever was staged under the name untouched, exactly as verifying
 // in memory first did.
 //
+// mode is the staged file's mode: 0o755 for a binary, 0o644 for a rootfs
+// image, which is mounted and never executed.
+//
 // open is called only once the version dir is writable, so a sandboxed
 // agent fails on the mkdir (stageBlocked relays that to root) without
 // opening the build at all.
-func stageArtifactFrom(optDir, acct, ver, app, wantSHA string, open func() (io.ReadCloser, error)) error {
+func stageArtifactFrom(optDir, acct, ver, app, wantSHA string, mode os.FileMode, open func() (io.ReadCloser, error)) error {
 	dst, err := stagePath(optDir, acct, ver, app)
 	if err != nil {
 		return err
@@ -128,7 +131,7 @@ func stageArtifactFrom(optDir, acct, ver, app, wantSHA string, open func() (io.R
 		return fmt.Errorf("download %s: %w", ver, err)
 	}
 	defer in.Close()
-	return safefile.Write(dst, 0o755, func(out io.Writer) error {
+	return safefile.Write(dst, mode, func(out io.Writer) error {
 		h := sha256.New()
 		if _, err := io.Copy(io.MultiWriter(out, h), in); err != nil {
 			return fmt.Errorf("download %s: %w", ver, err)

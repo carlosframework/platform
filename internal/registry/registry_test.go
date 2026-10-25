@@ -88,6 +88,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		BuildState:     `{"known":true,"state":{"schema":1,"last_executed":"bs345"}}`,
 		SeedSource:     `{"id":"sd_aaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"replica","state":"ready"}`,
 		ImportGate:     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Runtime:        RuntimeRootfsV1,
 		AssetsOff:      true,
 		AssetGen:       "0123456789abcdef",
 		Incarnation:    31, ServingSeq: 32,
@@ -2951,6 +2952,208 @@ func TestGoodBuildMovesTheSnapshotFingerprint(t *testing.T) {
 	}
 	if before == after {
 		t.Fatal("a new good build did not move the snapshot fingerprint")
+	}
+}
+
+func TestUpsertNeverChangesRuntime(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := Route{Host: "shop.example.com", Kind: "instance", Socket: "/run/carlos/instances/shop.example.com/app.sock", Hibernate: true, Runtime: RuntimeRootfsV1}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	rt.Runtime = ""
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("shop.example.com")
+	if err != nil || got == nil || got.Runtime != RuntimeRootfsV1 {
+		t.Fatalf("Get after an empty Upsert = %+v, %v", got, err) // never got.Runtime here: got may be nil
+	}
+	// And the other direction: a binary row never becomes rootfs by Upsert.
+	bin := Route{Host: "blog.example.com", Kind: "instance", Socket: "/run/carlos/instances/blog.example.com/app.sock", Hibernate: true}
+	if err := reg.Upsert(bin); err != nil {
+		t.Fatal(err)
+	}
+	bin.Runtime = RuntimeRootfsV1
+	if err := reg.Upsert(bin); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reg.Get("blog.example.com"); err != nil || got == nil || got.Runtime != "" {
+		t.Fatalf("a binary row after a rootfs Upsert = %+v, %v", got, err)
+	}
+}
+
+// Preflight 2.2: a host re-tenanted to another account or app is a new row
+// life (tenantChangedSQL: the effective account or the app differs), so it
+// takes the incoming runtime, as update_settings and build_state do in the
+// same arm.
+func TestUpsertTakesTheRuntimeOfARetenantedHost(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "shop.example.com"
+	runtimeIs := func(step, want string) {
+		t.Helper()
+		got, err := reg.Get(host)
+		if err != nil || got == nil {
+			t.Fatalf("%s: Get = %+v, %v", step, got, err)
+		}
+		if got.Runtime != want {
+			t.Errorf("%s: Runtime = %q, want %q", step, got.Runtime, want)
+		}
+	}
+	up := func(account, app, runtime string) {
+		t.Helper()
+		if err := reg.Upsert(Route{Host: host, Kind: "instance", Account: account, App: app, Runtime: runtime}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	up("acctone", "shop", "")
+	runtimeIs("first mint", "")
+	up("accttwo", "shop", RuntimeRootfsV1)
+	runtimeIs("another account takes the host", RuntimeRootfsV1)
+	up("accttwo", "shop", "")
+	runtimeIs("same tenant, empty runtime (fixed for this life)", RuntimeRootfsV1)
+	up("accttwo", "blog", "")
+	runtimeIs("another app takes the host (a new life)", "")
+}
+
+// A registry file created with the pre-column schema opens, lists its rows
+// with Runtime "", and accepts a rootfs Upsert.
+func TestMigrateAddsRuntimeToAnOldRegistry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	ddl, err := os.ReadFile(filepath.Join("testdata", "routes-before-runtime.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(string(ddl)); err != nil {
+		t.Fatalf("build the old schema: %v", err)
+	}
+	if _, err := old.Exec(`INSERT INTO routes (host, kind, created_at) VALUES ('shop.example.com', 'instance', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open on the old schema: %v", err)
+	}
+	got, err := reg.Get("shop.example.com")
+	if err != nil || got == nil {
+		t.Fatalf("Get on the old row = %+v, %v", got, err)
+	}
+	if got.Runtime != "" {
+		t.Errorf("an old row's Runtime = %q, want empty", got.Runtime)
+	}
+	if !routesHasColumn(t, reg, "runtime") {
+		t.Errorf("PRAGMA table_info(routes) has no runtime column after Open")
+	}
+	if err := reg.Upsert(Route{Host: "blog.example.com", Kind: "instance", Runtime: RuntimeRootfsV1}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reg.Get("blog.example.com"); err != nil || got == nil || got.Runtime != RuntimeRootfsV1 {
+		t.Errorf("a rootfs Upsert on a migrated registry reads back %+v, %v", got, err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reg, err = Open(path)
+	if err != nil {
+		t.Errorf("a second Open of the migrated file: %v", err)
+		return
+	}
+	defer reg.Close()
+	if got, err := reg.Get("blog.example.com"); err != nil || got == nil || got.Runtime != RuntimeRootfsV1 {
+		t.Errorf("after the second Open, blog = %+v, %v", got, err)
+	}
+}
+
+// The registry the previous release left: every column but runtime. It is
+// the shape a real box upgrades from, so the ALTER must also add the column
+// to a table that already has the rest and keep the rows in it.
+func TestMigrateAddsRuntimeToTheImmediatelyPreviousSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", App: "shop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`ALTER TABLE routes DROP COLUMN runtime`); err != nil {
+		t.Fatalf("simulate a pre-runtime registry: %v", err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reg, err = Open(path)
+	if err != nil {
+		t.Fatalf("Open on the previous schema: %v", err)
+	}
+	defer reg.Close()
+	got, err := reg.Get("shop.example.com")
+	if err != nil || got == nil || got.Runtime != "" || got.App != "shop" {
+		t.Errorf("the old row after migration = %+v, %v", got, err)
+	}
+	if !routesHasColumn(t, reg, "runtime") {
+		t.Errorf("no runtime column after Open")
+	}
+}
+
+func routesHasColumn(t *testing.T, reg *Registry, name string) bool {
+	t.Helper()
+	rows, err := reg.sql.Query(`PRAGMA table_info(routes)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var col, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &col, &typ, &notnull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		if col == name {
+			return true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return false
+}
+
+// Preflight 2.3: runtime is set once at insert, so a snapshot fingerprint
+// taken before the column must not move when the column arrives empty.
+func TestRuntimeIsASnapshotWhenSetColumn(t *testing.T) {
+	if !snapshotWhenSetCols["runtime"] {
+		t.Fatal("runtime is not in snapshotWhenSetCols; every box's SnapshotFingerprint moves at upgrade")
+	}
+}
+
+func TestValidRuntime(t *testing.T) {
+	for s, want := range map[string]bool{"": true, RuntimeRootfsV1: true, "rootfs": false, "rootfs-v2": false, "binary": false} {
+		if got := ValidRuntime(s); got != want {
+			t.Errorf("ValidRuntime(%q) = %v", s, got)
+		}
 	}
 }
 

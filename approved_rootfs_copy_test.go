@@ -173,6 +173,12 @@ var rootfsCopyBuilt = []string{
 	"RFS-1-C90", "RFS-1-C91", "RFS-1-C92", "RFS-1-C93", "RFS-1-C94", "RFS-1-C95", "RFS-1-C96", "RFS-1-C97", "RFS-1-C98",
 	// Final review: the scratch pool's per-account refusal names no app (internal/console/seedscratch.go)
 	"RFS-1-C99",
+	// Plan 2 Task 5: the control service's rootfs start (internal/instancectl/rootfs.go)
+	"RFS-2-C07", "RFS-2-C08", "RFS-2-C10",
+	// Plan 2 Task 8: the box-side placement refusal (internal/host/rootfsplacement.go)
+	"RFS-2-C01", "RFS-2-C02", "RFS-2-C03", "RFS-2-C04", "RFS-2-C05", "RFS-2-C06", "RFS-2-C11", "RFS-2-C12",
+	// Plan 2 Task 9: the agent's rootfs start (internal/activator/rootfs.go)
+	"RFS-2-C09",
 }
 
 func mustParseRootfsRecord(t *testing.T) []copyRow {

@@ -198,11 +198,25 @@ type ExecBackend struct {
 	// CgroupRoot overrides where cgroup v2 is mounted, for the default
 	// CgroupEvents reader. Nil (empty): /sys/fs/cgroup.
 	CgroupRoot string
+	// ControlGroup answers the cgroup systemd reports for a unit, read by
+	// a rootfs unit's termination proof (unitEvents): root refuses a
+	// rootfs unit it finds outside the host slice, and that unit's
+	// processes are in the group systemd reports, not under the host
+	// slice. Nil: systemctlControlGroup.
+	ControlGroup ControlGroupOf
 	// NestedOK gates a nested wake on the box facts a unit test can't see:
 	// the isolation mounts, the control service's own /ready. Nil: no
 	// gate (every unit test and any box that predates the check). Wired in
 	// production by Task 6.
 	NestedOK func() error
+	// RootfsOK reports whether the control service's rootfs probe passed
+	// on this boot (GET /ready/rootfs). RootfsPlacement is
+	// host.RootfsPlacementAllowed with the box's facts: every rule a
+	// rootfs row must meet before this box starts it (spec §5.7). Nil,
+	// either one: no rootfs row starts here (rootfs apps plan 2; wired by
+	// Task 8, read by Task 9's start path).
+	RootfsOK        func() error
+	RootfsPlacement func(rt registry.Route) error
 	// Seeds reads a seed's snapshot from this region's data bucket
 	// (seeded-instances spec §3.4). Nil: no seed can be placed here, and a
 	// seeded row's wake fails rather than starting empty.
@@ -414,8 +428,13 @@ func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
 
 var _ Backend = (*ExecBackend)(nil)
 
-// tier is Tier with the nil default applied.
+// tier is Tier with the nil default applied. It is the base tier: a
+// rootfs row's is rootfsTier (R9), answered here and nowhere else, before
+// Tier is consulted.
 func (b *ExecBackend) tier(rt registry.Route) cgroup.Limit {
+	if rt.Runtime == registry.RuntimeRootfsV1 {
+		return rootfsTier
+	}
 	if b.Tier == nil {
 		return cgroup.TierDefault
 	}
@@ -455,6 +474,11 @@ func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (
 func (b *ExecBackend) spawnInCgroupGated(rt registry.Route, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
 	if b.Cfg.HostWrites.Enabled {
 		return nil, nil, ErrClaimIsolationUnavailable
+	}
+	if rt.Runtime == registry.RuntimeRootfsV1 {
+		// The one seam every flat child starts through: a rootfs row never
+		// runs as a flat child (spec anti-goal "a rootfs app running flat").
+		return nil, nil, refuseRootfs(fmt.Errorf("%s: %s", rt.Host, rootfsNotNestedText))
 	}
 	if tier == (cgroup.Limit{}) {
 		tier = b.tier(rt)
@@ -1644,20 +1668,29 @@ var roleEmptyBound = actStopTimeout
 // waitRoleCgroupEmpty polls role's unit's cgroup.events until it reports
 // empty or roleEmptyBound elapses, honouring ctx and b.ObservePoll.
 func (b *ExecBackend) waitRoleCgroupEmpty(ctx context.Context, rt registry.Route, role instancectl.Role) error {
-	events := b.CgroupEvents
-	if events == nil {
-		events = cgroupEventsUnder(b.cgroupRoot())
+	// The unit that ran: a rootfs row's role runs as the rootfs
+	// template's unit, so the proof is of that unit's cgroup.
+	unit := unitNameFor(rt, role, 0)
+	if unit == "" {
+		// A worker has no unit of this kind (rootfs apps plan 2): "" would
+		// name the slice's own cgroup.events and read every unit as this
+		// one.
+		return fmt.Errorf("%s: role %s has no unit to prove empty", rt.Host, role)
 	}
+	return b.waitUnitCgroupEmpty(ctx, rt, unit)
+}
+
+// waitUnitCgroupEmpty is waitRoleCgroupEmpty for a named unit of rt
+// (unitEvents): until it reports empty or roleEmptyBound elapses.
+func (b *ExecBackend) waitUnitCgroupEmpty(ctx context.Context, rt registry.Route, unit string) error {
 	poll := b.ObservePoll
 	if poll <= 0 {
 		poll = time.Second
 	}
-	slice := instancectl.SliceName(rt.Host)
-	unit := instancectl.UnitName(role, rt.Host)
 	bound := roleEmptyBound
 	deadline := time.Now().Add(bound)
 	for {
-		exists, populated, err := events(slice, unit)
+		exists, populated, err := b.unitEvents(ctx, rt, unit)
 		if err != nil {
 			return err
 		}
@@ -1831,7 +1864,17 @@ func (b *ExecBackend) BuildIdentity(rt registry.Route, build string) (release.St
 // Start dispatches a wake by layout (design §8.1): a nested row starts as a
 // unit through the root instance-control channel, a fenced or conflicting
 // row refuses outright, and a flat or foreign row runs today's exec child.
+//
+// A rootfs row starts from its image through root (startRootfsFromLive),
+// after every refusal of rootfsGates, and never through the layout switch:
+// it is nested or it does not start.
 func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	if rt.Runtime == registry.RuntimeRootfsV1 {
+		if err := b.rootfsGates(rt); err != nil {
+			return nil, "", err
+		}
+		return b.startRootfsFromLive(ctx, rt, rt.Socket, 0)
+	}
 	p := b.pathsFor(rt)
 	switch p.layout {
 	case LayoutNested:
@@ -1859,6 +1902,9 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 // (left there by an earlier agent process, whose counter started at 1 like
 // this one's). A sibling generation's path is never touched.
 func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	if rt.Runtime == registry.RuntimeRootfsV1 {
+		return b.startRootfsGen(ctx, rt, n, perGen, nil)
+	}
 	return b.startGenFrom(ctx, rt, n, perGen, nil, cgroup.Limit{})
 }
 
@@ -1877,6 +1923,9 @@ func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64,
 // asked, and root may have repointed the link since the record, which
 // would run A's bytes under B's limits.
 func (b *ExecBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint64, perGen bool, id release.StagedIdentity) (Proc, Gen, error) {
+	if rt.Runtime == registry.RuntimeRootfsV1 {
+		return b.startRootfsGen(ctx, rt, n, perGen, &id)
+	}
 	if err := release.VerifyStaged(id); err != nil {
 		return nil, Gen{}, fmt.Errorf("%s: not started on %s: %w", rt.Host, id.Version, err)
 	}
@@ -2501,7 +2550,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		if err == nil {
 			// The unit ran and exited before root observed it: the build
 			// crashed at its start (errStartedThenExited, ruling 206).
-			err = exitedUnobserved{unit: unitName(instancectl.RoleRun, rt.Host, gen)}
+			err = exitedUnobserved{unit: runUnitName(rt.Host, gen)}
 		}
 		if kerr := b.killFailedGen(ctx, rt, gen); kerr != nil {
 			// Nothing is released: the generation may still be running.
@@ -2521,14 +2570,18 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		// The server read the invocation after the start and found none:
 		// the unit already exited (plan 2 final review). Nothing is
 		// running, so there is nothing to stop; the wake failed.
-		return fail(markStartUncertain(fmt.Errorf("%s: %w", rt.Host, exitedUnobserved{unit: unitName(instancectl.RoleRun, rt.Host, gen)})))
+		return fail(markStartUncertain(fmt.Errorf("%s: %w", rt.Host, exitedUnobserved{unit: runUnitName(rt.Host, gen)})))
 	}
 	started := tier
 	if started == (cgroup.Limit{}) {
 		started = b.tier(rt)
 	}
-	log.Printf("activator: %s: started %s memory.max=%d (%s)", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), started.MemoryMax, steps.String())
-	up := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)
+	log.Printf("activator: %s: started %s memory.max=%d (%s)", rt.Host, runUnitName(rt.Host, gen), started.MemoryMax, steps.String())
+	up, err := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)
+	if err != nil {
+		// Root has started the unit by now, so the build may have run.
+		return fail(markStartUncertain(err))
+	}
 	// The file environment this generation launched with, kept on its
 	// handle: a run against it composes its environment from this, never
 	// from the files config sync has delivered since (merge ruling M3).
@@ -2595,7 +2648,7 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 	}
 	// The spawn's own split, for the journal: the unit's launch (instance
 	// control's half included) and then the app's boot to its socket.
-	log.Printf("activator: %s: %s launched in %s, healthy %s later", rt.Host, unitName(instancectl.RoleRun, rt.Host, n),
+	log.Printf("activator: %s: %s launched in %s, healthy %s later", rt.Host, runUnitName(rt.Host, n),
 		launched.Sub(began).Round(time.Millisecond), time.Since(launched).Round(time.Millisecond))
 	b.normalizeSocketMode(rt, sock, up)
 	return up, spawnVer, nil
@@ -2616,23 +2669,21 @@ func (b *ExecBackend) LegacyRunGone(ctx context.Context, rt registry.Route) erro
 	if b.Control == nil {
 		return fmt.Errorf("%s: instance control channel not configured", rt.Host)
 	}
-	unit := unitName(instancectl.RoleRun, rt.Host, 0)
-	if err := b.Control.Stop(ctx, rt.Host, instancectl.RoleRun); err != nil {
+	// A rootfs row's original run unit is the rootfs template's, stopped
+	// through the rootfs verb (stopRole) and proven by its own cgroup,
+	// wherever systemd reports it (unitEvents).
+	unit := unitNameFor(rt, instancectl.RoleRun, 0)
+	if err := b.stopRole(ctx, rt, instancectl.RoleRun, 0); err != nil {
 		return fmt.Errorf("stop %s: %w", unit, err)
 	}
 	state := b.UnitState
 	if state == nil {
 		state = systemctlUnitState
 	}
-	events := b.CgroupEvents
-	if events == nil {
-		events = cgroupEventsUnder(b.cgroupRoot())
-	}
 	poll := b.ObservePoll
 	if poll <= 0 {
 		poll = time.Second
 	}
-	slice := instancectl.SliceName(rt.Host)
 	var last error
 	for {
 		active, _, err := state(ctx, unit)
@@ -2642,7 +2693,7 @@ func (b *ExecBackend) LegacyRunGone(ctx context.Context, rt registry.Route) erro
 		case active != "inactive" && active != "failed":
 			last = fmt.Errorf("unit is %s", active)
 		default:
-			exists, populated, eerr := events(slice, unit)
+			exists, populated, eerr := b.unitEvents(ctx, rt, unit)
 			switch {
 			case eerr != nil:
 				last = fmt.Errorf("cgroup.events: %w", eerr)
@@ -2673,7 +2724,7 @@ func (b *ExecBackend) killFailedGen(ctx context.Context, rt registry.Route, gen 
 	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
 	defer cancel()
 	if err := gc.StopGen(kctx, rt.Host, gen, true); err != nil {
-		log.Printf("activator: %s: kill %s after a failed start: %v", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), err)
+		log.Printf("activator: %s: kill %s after a failed start: %v", rt.Host, runUnitName(rt.Host, gen), err)
 		return err
 	}
 	return nil
@@ -2683,8 +2734,19 @@ func (b *ExecBackend) killFailedGen(ctx context.Context, rt registry.Route, gen 
 // root instance-control channel configured, or the box itself is not fit
 // to run an isolated instance (NestedOK's own mounts and /ready check),
 // refuses before anything else runs. Shared so seedUnit and
-// startSidecarUnit gate on NestedOK exactly like startUnit does.
+// startSidecarUnit gate on NestedOK exactly like startUnit does. Every
+// caller is a binary unit's start, so a rootfs row is refused here: its
+// processes start only through the rootfs verbs (rootfs.go).
 func (b *ExecBackend) nestedGate(rt registry.Route) error {
+	if rt.Runtime == registry.RuntimeRootfsV1 {
+		return refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errRootfsBinaryLaunch))
+	}
+	return b.nestedReady(rt)
+}
+
+// nestedReady is nestedGate's box half, which a rootfs start asks too
+// (rootfsGates).
+func (b *ExecBackend) nestedReady(rt registry.Route) error {
 	if b.Control == nil {
 		return fmt.Errorf("%s: instance control channel not configured", rt.Host)
 	}
@@ -3230,7 +3292,12 @@ func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Rout
 		logs.Close()
 		return nil, fmt.Errorf("%s: %s exited before it was observed", rt.Host, instancectl.UnitName(instancectl.RoleSidecar, rt.Host))
 	}
-	return b.newUnitProc(rt, instancectl.RoleSidecar, p, inv, nil, logs), nil
+	up, err := b.newUnitProc(rt, instancectl.RoleSidecar, p, inv, nil, logs)
+	if err != nil {
+		logs.Close()
+		return nil, err
+	}
+	return up, nil
 }
 
 // socketClient returns an HTTP client that dials an instance's unix socket

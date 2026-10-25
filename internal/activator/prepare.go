@@ -273,7 +273,22 @@ func (b *ExecBackend) writeLaunch(p instancePaths, role instancectl.Role, host s
 // generation (zero-downtime spec §7.6). The env is childEnv's deduplicated
 // list; the trampoline execs it as is.
 func (b *ExecBackend) writeLaunchFor(p instancePaths, role instancectl.Role, gen uint64, host string, argv, env []string) error {
-	raw, err := json.MarshalIndent(instancectl.Launch{Schema: instancectl.LaunchSchema, Host: host, Argv: argv, Env: env}, "", "  ")
+	return writeLaunchFile(p, role, gen, instancectl.Launch{Schema: instancectl.LaunchSchema, Host: host, Argv: argv, Env: env})
+}
+
+// writeRootfsLaunchFor is writeLaunchFor's rootfs shape (spec §5.2, C4):
+// LaunchSchemaRootfs, the runtime and the manifest process this launch is,
+// the environment, and no argv. What runs is root's launch file's alone;
+// the trampoline refuses a rootfs launch file that names a command.
+func (b *ExecBackend) writeRootfsLaunchFor(p instancePaths, role instancectl.Role, gen uint64, host, process string, env []string) error {
+	return writeLaunchFile(p, role, gen, instancectl.Launch{Schema: instancectl.LaunchSchemaRootfs, Host: host,
+		Runtime: registry.RuntimeRootfsV1, Process: process, Env: env})
+}
+
+// writeLaunchFile is both shapes' atomic write, under the role's or the
+// generation's launch file name.
+func writeLaunchFile(p instancePaths, role instancectl.Role, gen uint64, l instancectl.Launch) error {
+	raw, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err
 	}

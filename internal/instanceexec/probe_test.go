@@ -53,6 +53,13 @@ func goodEnv(t *testing.T) probeEnv {
 	if err := os.WriteFile(resolv, []byte("# fixture\nnameserver 10.0.0.2\nsearch eu-west-1.compute.internal\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Root's list of the box's own addresses (#367), bound at
+	// /opt/carlos/box-addrs: a private v4 and a global v6, both closed by
+	// the fence below.
+	boxAddrs := filepath.Join(opt, "box-addrs")
+	if err := os.WriteFile(boxAddrs, []byte("10.0.3.17\n2001:db8::7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	mqueue := mk("dev/mqueue")
 	cg := mk("cgroup/self")
 	for name, v := range map[string]string{"cpu.max": "50000 100000\n", "cpu.weight": "50\n", "io.weight": "default 50\n"} {
@@ -84,7 +91,22 @@ func goodEnv(t *testing.T) probeEnv {
 		abstractScoped: func() error { return nil },
 		selfCgroup:     func() (string, error) { return cg, nil },
 		ioEnforced:     func(string) bool { return true },
+
+		boxAddrs: boxAddrs,
+		// MemoryDenyWriteExecute=yes as systemd 257 sets it on a 6.3+
+		// kernel (PR_SET_MDWE).
+		mmapWX: func() error { return syscall.EACCES },
 	}
+}
+
+// detail is the named line's detail, or "<missing>".
+func detail(r instancectl.ProbeReport, check string) string {
+	for _, l := range r.Lines {
+		if l.Check == check {
+			return l.Detail
+		}
+	}
+	return "<missing>"
 }
 
 func verdict(r instancectl.ProbeReport, check string) string {
@@ -102,7 +124,7 @@ func TestProbePassesOnAnIsolatedNamespace(t *testing.T) {
 		t.Fatalf("not ready: %+v", r.Lines)
 	}
 	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "shm-private", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "imds-tcp",
-		"opt-own-build", "dns", "resolver-ports", "loopback-v4", "loopback-v6", "private-v4", "private-v6", "ipc-private", "abstract-unix", "cpu-limits", "io-weight"} {
+		"opt-own-build", "dns", "resolver-ports", "loopback-v4", "loopback-v6", "private-v4", "private-v6", "box-addr", "mdwe", "ipc-private", "abstract-unix", "cpu-limits", "io-weight"} {
 		if v := verdict(r, c); v != "ok" {
 			t.Errorf("%s = %s", c, v)
 		}

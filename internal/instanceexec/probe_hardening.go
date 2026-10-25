@@ -37,14 +37,21 @@ var (
 	privateV6 = []string{"fd00::1", "fec0::1", "64:ff9b::a00:1"}
 )
 
-// hardeningChecks are the verdict lines for #214 items 1-3 and #178.
-func hardeningChecks(e probeEnv, add func(check, verdict, detail string), pass func(check, detail string, ok bool)) {
-	// Item 2: /opt/carlos holds the platform binary and this unit's own
-	// build, and no version store.
-	o1, ok1 := exactly(e.optRoot, "app", "carlos", "live")
+// optOwnBuildCheck is #214 item 2 for the binary probe: /opt/carlos holds
+// the platform binary, this unit's own build and root's list of the box's
+// addresses (#367), and no version store. A missing list fails here and on
+// box-addr. The rootfs probe's counterpart is opt-own-image.
+func optOwnBuildCheck(e probeEnv, pass func(check, detail string, ok bool)) {
+	o1, ok1 := exactly(e.optRoot, "app", filepath.Base(instancectl.BoxAddrsPath), "carlos", "live")
 	o2, ok2 := exactly(filepath.Join(e.optRoot, "live"), instancectl.ProbeDirName)
 	pass("opt-own-build", o1+o2, ok1 && ok2)
+}
 
+// networkAndIPCChecks are the verdict lines for #214 items 1 and 3, #178,
+// R11 and #367 that both probes share: the egress fence, write-and-execute
+// memory, the box's own addresses, the IPC namespace, the abstract socket
+// scope and the resource settings.
+func networkAndIPCChecks(e probeEnv, add func(check, verdict, detail string), pass func(check, detail string, ok bool)) {
 	// Item 3: the box's resolvers are reachable through the fence. This
 	// is also the live-stack control the EPERM lines below rest on.
 	resolvers := map[string]bool{}
@@ -136,6 +143,14 @@ func hardeningChecks(e probeEnv, add func(check, verdict, detail string), pass f
 		add("private-v6", "ok", "")
 	}
 
+	// R11, C10: write-and-execute memory is refused in here.
+	md, mok := mdweHeld(e)
+	pass("mdwe", md, mok)
+
+	// #367: the box's own addresses are closed, as the private ranges are.
+	bv, bd := boxAddrClosed(e)
+	add("box-addr", bv, bd)
+
 	// #178: an IPC namespace of its own, and no host mqueue mount.
 	ino, ierr := e.ipcInode()
 	m, mok := exactly(e.devMqueue)
@@ -170,6 +185,86 @@ func hardeningChecks(e probeEnv, add func(check, verdict, detail string), pass f
 	default:
 		add("io-weight", "ok", "")
 	}
+}
+
+// mdweHeld is the mdwe line: a mapping both writable and executable is
+// refused, so MemoryDenyWriteExecute=yes is in force (R11, C10). Neither
+// probe ever gets the jit drop-in, so this proves the default every other
+// unit starts from. systemd 257 enforces the setting with
+// prctl(PR_SET_MDWE) where the kernel has it (6.3 on), whose refusal is
+// EACCES, and with a seccomp filter answering EPERM elsewhere; either is
+// the setting at work. A mapping that succeeds, or any other error, is
+// not.
+func mdweHeld(e probeEnv) (detail string, ok bool) {
+	err := e.mmapWX()
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+		return "", true
+	}
+	return fmt.Sprintf("mmap(PROT_WRITE|PROT_EXEC) = %v", err), false
+}
+
+// ptsPrivate is the pts-private line (Plan 2 deviation 8): the private
+// /dev carries no terminal of the host's. /dev/pts lists nothing and
+// /dev/ptmx cannot be opened, so no pty can be made or reached from in
+// here. The rootfs probe runs it; Plan 6 adds it to the binary probe.
+func ptsPrivate(e probeEnv) (detail string, ok bool) {
+	d, empty := exactly(e.devPts)
+	perr := e.openPtmx()
+	if perr == nil {
+		d = strings.TrimSpace(d + " /dev/ptmx opened")
+	}
+	return d, empty && perr != nil
+}
+
+// boxAddrClosed is the box-addr line (#367): every address in root's list
+// of the box's own (e.boxAddrs, one per line) answers EPERM to a datagram,
+// as the private ranges do. An address that answers anything else fails
+// the line and is named. An IPv6 address the box has no route for is
+// unverified, as private-v6 is. A list that is missing, unreadable, holds
+// a line that is not an address, or holds no address at all fails: root
+// writes it before every run, so its absence is a fault, never a pass.
+func boxAddrClosed(e probeEnv) (verdict, detail string) {
+	b, err := os.ReadFile(e.boxAddrs)
+	if err != nil {
+		return "fail", err.Error()
+	}
+	var addrs []netip.Addr
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		a, err := netip.ParseAddr(line)
+		if err != nil {
+			return "fail", fmt.Sprintf("%s: %q is not an address", e.boxAddrs, line)
+		}
+		addrs = append(addrs, a)
+	}
+	if len(addrs) == 0 {
+		return "fail", "no address in " + e.boxAddrs
+	}
+	var failed, unrouted []string
+	for _, a := range addrs {
+		network := "udp4"
+		if a.Is6() {
+			network = "udp6"
+		}
+		err := e.sendUDP(network, net.JoinHostPort(a.String(), "9"))
+		switch {
+		case errors.Is(err, syscall.EPERM):
+		case a.Is6() && noV6(err):
+			unrouted = append(unrouted, a.String())
+		default:
+			failed = append(failed, fmt.Sprintf("%s: sendto = %v", a, err))
+		}
+	}
+	switch {
+	case len(failed) > 0:
+		return "fail", strings.Join(failed, "; ")
+	case len(unrouted) > 0:
+		return "unverified", "no route to " + strings.Join(unrouted, ", ") + "; deny not exercised"
+	}
+	return "ok", ""
 }
 
 // noV6 is an answer that means the box has no IPv6 path for that

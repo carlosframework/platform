@@ -202,6 +202,17 @@ type Route struct {
 	Caps string
 
 	Hibernate bool
+	// Runtime is how the row's process is launched: "" is a binary (the
+	// existing launch), RuntimeRootfsV1 is a rootfs image under a mount
+	// namespace. Materialized from the record at mint, read by the
+	// activator and the control service. Fixed for the row's life: Upsert
+	// inserts it and a conflict keeps the stored value, except on a
+	// re-tenanted host (another account or app now owns it), which is a new
+	// life and takes the incoming value. There is no setter. A rootfs row is
+	// an ordinary exec instance row; nothing treats Runtime != "" as
+	// non-nested or non-instance. Not in Fingerprint (it never changes on a
+	// row, and an insert already moves the fingerprint).
+	Runtime string
 	// Gate is the bcrypt hash of the host's shared password ("" = open),
 	// converged from provision.Record.Gate by SetGate and read by the edge
 	// on every request to the host (internal/gate). Validated at the
@@ -524,6 +535,16 @@ func ValidReplication(class string) bool {
 	return false
 }
 
+// RuntimeRootfsV1 is the one non-empty Route.Runtime this release knows.
+// "" is a binary.
+const RuntimeRootfsV1 = "rootfs-v1"
+
+// ValidRuntime reports whether s is a value Route.Runtime may hold: "" or
+// RuntimeRootfsV1.
+func ValidRuntime(s string) bool {
+	return s == "" || s == RuntimeRootfsV1
+}
+
 // registryPragmas run on every connection the pool opens, not once on the
 // first. busy_timeout FIRST: two processes open this DB concurrently (the
 // edge starting while `carlos add` runs), and journal_mode=WAL takes a lock —
@@ -651,6 +672,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN build_state TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN seed_source TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN import_gate TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN runtime TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN rate_limit TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN assets_off INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN asset_gen TEXT NOT NULL DEFAULT ''`,
@@ -944,10 +966,10 @@ dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
-seed_source, import_gate, rate_limit, assets_off, asset_gen, incarnation, serving_seq`
+seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 60
+const routeColCount = 61
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -965,7 +987,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
-		&t.SeedSource, &t.ImportGate, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq)
+		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq)
 	t.AssetsOff = assetsOff != 0
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
@@ -1166,6 +1188,9 @@ func (r *Registry) Delete(host string) error {
 // steering housekeeper duty (Task 6) is armed would silently clear a route's
 // Route53 latency records — a real incident this repo caught in review before
 // it shipped, not a hypothetical.
+// `runtime` is fixed for the row's life and follows the same tenant rule: a
+// conflict keeps the stored runtime, a re-tenanted host takes the incoming one
+// (a new life), and nothing else ever changes it.
 // `assets_off` and `asset_gen` travel as one pair: an incoming literal that
 // names a generation replaces both, one that names none (a bare re-add that
 // knows nothing of assets) keeps both, so it cannot silently switch an
@@ -1271,6 +1296,7 @@ ON CONFLICT(host) DO UPDATE SET
   build_state=CASE WHEN `+tenantChangedSQL+` THEN excluded.build_state
     WHEN excluded.build_state = '' THEN routes.build_state ELSE excluded.build_state END,
   seed_source=CASE WHEN excluded.seed_source = '' THEN routes.seed_source ELSE excluded.seed_source END,
+  runtime=CASE WHEN `+tenantChangedSQL+` THEN excluded.runtime ELSE routes.runtime END,
   assets_off=CASE WHEN `+tenantChangedSQL+` THEN excluded.assets_off
     WHEN excluded.asset_gen = '' THEN routes.assets_off ELSE excluded.assets_off END,
   asset_gen=CASE WHEN `+tenantChangedSQL+` THEN excluded.asset_gen
@@ -1336,7 +1362,7 @@ func routeArgs(t Route) []any {
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
-		t.SeedSource, t.ImportGate, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
+		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
 	}
 }
 
@@ -3535,17 +3561,19 @@ var snapshotClaimCols = map[string]bool{
 	"claim_row_id":      true,
 }
 
-// snapshotWhenSetCols are the good-build columns (zero-downtime spec §8.5)
-// and the update-settings column. A restore has to reproduce them, so they
-// are hashed, but only when set and tagged, on the hold_op rule: a registry
-// that has never recorded a good build or set update settings digests exactly
-// as it did before the columns existed, so upgrading does not force a snapshot
-// on every box.
+// snapshotWhenSetCols are the good-build columns (zero-downtime spec §8.5),
+// the update-settings column, the runtime column and the rate-limit column.
+// A restore has to reproduce them, so they are hashed, but only when set and
+// tagged, on the hold_op rule: a registry that has never recorded a good
+// build, set update settings, minted a rootfs row or set a custom rate limit
+// digests exactly as it did before the columns existed, so upgrading does not
+// force a snapshot on every box.
 var snapshotWhenSetCols = map[string]bool{
 	"good_version":    true,
 	"good_digest":     true,
 	"good_demand":     true,
 	"update_settings": true,
+	"runtime":         true,
 	"rate_limit":      true,
 }
 

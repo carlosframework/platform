@@ -1,0 +1,245 @@
+# One generation of a rootfs instance (zero-downtime deploys design §7.6;
+# rootfs apps design §5.3): carlos-instance-gen@.service for an app
+# shipped as an image. The instance string is "<instance-id>:<generation>"
+# (%I), and the trampoline and the exit writer split it. systemd has no
+# specifier for part of an instance string, and ':' is BindPaths='s field
+# separator, so everything keyed by the host ID alone (the slice, the data
+# mounts) or by the generation (the image, root's launch file and resolver
+# copy, the log socket) comes from a runtime drop-in the control service
+# writes before each start. Without that drop-in this unit has no
+# RootImage=, an empty /data and no launch file, so its trampoline
+# refuses, and the control service will not start it unless systemd
+# reports the drop-in's slice. carlos-instance-rootfs@.service is the
+# same unit keyed by the host alone.
+[Unit]
+Description=carlos rootfs instance generation %I
+# Stop-only coupling, as carlos-instance@.service (codex R1-7).
+BindsTo=carlos-edge.service
+Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+
+[Service]
+Type=simple
+# --rootfs before the role, in ExecStart= and ExecStopPost= alike, as in
+# carlos-instance-rootfs@.service.
+ExecStart=/opt/carlos/carlos instance-exec --rootfs run %I
+# The tenant runs in its own data directory (#256 D). %I here is
+# <id>:<n>, not the host's id, so the real directory comes from the
+# generation's runtime drop-in, which overrides this line. This one only
+# applies if the drop-in did not, and then the start is already refused
+# (the control service checks the drop-in's slice first), and /data is an
+# empty tmpfs, so the chdir fails closed.
+WorkingDirectory=/data/instances
+ExecStopPost=/opt/carlos/carlos instance-exit --rootfs run %I
+User=carlos
+Group=carlos
+# The activator owns recycling; systemd must not race it.
+Restart=no
+KillMode=mixed
+TimeoutStopSec=20
+# The main process is the trampoline, which stays as the namespace's init
+# and runs the app as its child (#126): it forwards the SIGTERM and exits
+# 128+n when the app dies by signal n. These are SIGHUP, SIGINT, SIGPIPE
+# and SIGTERM, the deaths systemd counts as clean for a main process, so a
+# stop still leaves the unit inactive rather than failed.
+SuccessExitStatus=129 130 141 143
+StandardError=inherit
+
+# --- the rootfs namespace (restated from carlos-instance@.service for an image root; rootfs apps design §5.3) ---
+# Every line of the binary block (carlos-instance@.service) is restated
+# here for a root that is the instance's image, not the host: a line that
+# still binds is kept with its comment; a line that would be a no-op, or
+# would fail on a path the image lacks, is replaced by one that proves the
+# same property, and the rootfs probe (instance-probe --rootfs) proves
+# each replacement from inside. The five rootfs units carry this block
+# byte for byte (TestRootfsTemplatesShareOneNamespace), so what the probe
+# proves is what a tenant gets.
+#
+# New, with no binary line to stand in for: the root itself. The image is
+# mounted read-only, no set-id bit in it is honoured and no device node in
+# it is usable, and /proc, /sys, /dev and /run are fresh API mounts of
+# this namespace, not the image's directories. RootImage= itself sits
+# outside the block because it is per instance (a drop-in for the
+# generation and worker templates). The probe's root-image check: the root
+# is a squashfs on a loop device carrying the probe marker.
+RootImageOptions=ro,nosuid,nodev
+MountAPIVFS=yes
+# Kept: on an image root this makes the root and the image's /etc
+# read-only (squashfs already is). systemd 257 exempts only the API file
+# systems /dev, /proc and /sys; /run, a fresh tmpfs under MountAPIVFS=, is
+# read-only too, and the unit's only writable paths are its two binds
+# (ReadWritePaths=, outside this block). The probe's root-read-only check:
+# a create at / and at /etc answers EROFS.
+ProtectSystem=strict
+# Kept: the image's /data mount point (ship adds it) becomes an empty
+# read-only tmpfs, and the bind outside this block reveals exactly one
+# directory in it (probe data-tree).
+TemporaryFileSystem=/data:ro
+# Kept: /run is a fresh tmpfs under MountAPIVFS=, so this is created,
+# never missing (probe run-tree).
+TemporaryFileSystem=/run/carlos:ro
+# Dropped: TemporaryFileSystem=/var/cache:ro and /var/lib:ro. The binary
+# block hides those HOST trees because other carlos-uid units write them
+# (codex R9-2); the host's /var is not in an image root at all, and the
+# image's own /var/lib is the app's (Debian's /var/lib/gems). What stands
+# in for them is the root being the image, proven by the probe's
+# root-image check, and its mounts-allowlisted check: no mount in the
+# namespace comes from the host's /var, /opt/carlos/versions,
+# /opt/carlos/live or another instance's directory.
+#
+# Kept: the version store holds every app's build on the box, world-
+# readable so a unit can exec its own (#214 item 2). A rootfs instance
+# sees none of it, and nothing of its image's own /opt/carlos either (ship
+# adds the mount point): an empty /opt/carlos with the platform binary
+# that ExecStart= and ExecStopPost= run put back, and, outside this block
+# because it is per instance, root's launch file at
+# /opt/carlos/launch.json. The probe's opt-own-image check lists exactly
+# what this line and the per-unit binds put back.
+TemporaryFileSystem=/opt/carlos:ro
+BindReadOnlyPaths=/opt/carlos/carlos
+# Dropped: InaccessiblePaths=/etc/carlos /run/carlos-control. The binary
+# block hides root-written credentials a carlos-GROUP process may read
+# (/etc/carlos/relay-masters is root:carlos 0640, codex R10-1) and the
+# root control service's socket directory (isolated-exec design §5.2).
+# Neither path exists in an image root; systemd fails a unit on a missing
+# InaccessiblePaths= target, and "-" would make the line a silent no-op.
+# The probe's etc-carlos and control-unreachable checks: both answer
+# ENOENT from inside.
+#
+# Kept: hides the image's /home, /root and /run/user; systemd ignores a
+# missing one. A unit-file pin only: the property is the image's, not the
+# host's.
+ProtectHome=yes
+# Replaces PrivateTmp=yes, which would bind host directories under
+# /var/tmp/systemd-private-* and need /var/tmp in the image. A private
+# tmpfs instead (rootfs apps design §5.3): empty, writable, charged to
+# this cgroup, and nothing of the host's /tmp in it. The probe's
+# tmp-private check: empty, writable, and the host's fixture
+# /tmp/carlos-probe absent.
+TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev
+# Kept: a private /dev on the image's mount point (ship adds it). Probe
+# shm-private and the mount allowlist.
+PrivateDevices=yes
+# Kept: PrivateDevices= bind-mounts the HOST's /dev/shm into the private
+# /dev, and every instance is uid carlos, so a sibling's shared memory
+# would be one open away. Each unit gets its own, charged to its own
+# cgroup (probe shm-private).
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+# Kept: POSIX message queues and SysV IPC belong to an IPC namespace, and
+# every instance is uid carlos, so a sibling's queue would be one mq_open
+# away (#178). PrivateIPC= gives each unit its own namespace, and
+# mq_open() goes through that namespace's own internal mount.
+# PrivateDevices= carries the host's /dev/mqueue into the private /dev the
+# way it carries /dev/shm, and that mount would still list and open the
+# host namespace's queues, so it is replaced the same way (probe
+# ipc-private covers both).
+PrivateIPC=yes
+TemporaryFileSystem=/dev/mqueue:ro
+# New (Plan 2 deviation 8; Plan 6 adds it to the binary block):
+# PrivateDevices= carries the host's /dev/pts and /dev/ptmx into the
+# private /dev the same way, and a tenant's terminal is what Plan 6 makes
+# of them. Hidden here from the start, so Plan 6 never edits a security
+# block it did not review. The probe's pts-private check: /dev/pts lists
+# nothing and open(/dev/ptmx) fails.
+TemporaryFileSystem=/dev/pts:ro
+# Replaces ProtectControlGroups=yes. The binary block mounts /sys/fs/cgroup
+# read-only so the edge's delegated subtree, carlos-owned, is not one
+# write away for a same-uid tenant (codex R9-1); with a fresh API /sys,
+# whether cgroup2 is mounted read-only under it is not something the
+# binary probe's check (a write to the edge's delegated cgroup.procs) can
+# see from an image. strict (systemd 257) is a cgroup namespace with a
+# private read-only /sys/fs/cgroup showing only this unit's own subtree.
+# The probe's cgroup-strict check: /proc/self/cgroup is 0::/, the mount
+# carries ro, access(W_OK) on its own cgroup.procs is refused (EACCES:
+# the file is root's and DAC is checked before the mount's ro flag; EROFS
+# would do as well), and the listing names no carlos.slice or
+# system.slice; a systemd that ignores the value leaves the listing
+# populated and fails the line.
+ProtectControlGroups=strict
+# Kept: these apply to the fresh /proc (probe pid1).
+ProtectProc=invisible
+ProcSubset=pid
+PrivatePIDs=yes
+# Kept, unchanged meaning; a unit-file pin. NoNewPrivileges= also voids
+# any set-id file in the image.
+RestrictNamespaces=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+# Kept, unchanged; a unit-file pin.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Abstract unix sockets live in the network namespace, which instances
+# share with the box because they need outbound TCP, and the line above
+# cannot tell them from path sockets (#178). The trampoline scopes them
+# with Landlock before it execs the app (instanceexec.ScopeAbstractUnix):
+# an instance can connect only to abstract sockets its own processes
+# bound. A sibling can still bind a name first; that is a refusal of
+# service, never a connection.
+#
+# Egress (#214 item 3): the internet, and nothing on the box or private.
+# Loopback is where the console and other tenants' addr upstreams listen;
+# RFC 1918, ULA, link-local and CGNAT are the VPC, other boxes and the
+# cloud's internal services. IMDS stays named so the property is
+# greppable. A cgroup filter: it drops in both directions for every
+# socket the unit opens. The one thing an instance needs from these
+# ranges is the box's DNS resolver, so the control service re-opens
+# exactly the nameservers the instance sees with IPAddressAllow= on
+# carlos-instances.slice (an allow wins, and a slice's lists reach every
+# unit below it). The probe checks both halves.
+#
+# Kept byte for byte (the test pins it to the binary block's). The box's
+# own addresses are not in this list (#367): the control service denies
+# them on carlos-instances.slice, whose list every unit below it is merged
+# with, and the probe's box-addr check finds them closed from inside.
+IPAddressDeny=localhost multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 169.254.169.254/32 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 240.0.0.0/4 64:ff9b::/96 fc00::/7 fd00:ec2::254/128 fe80::/10 fec0::/10
+# Replaced, outside this block because it is per instance:
+# BindReadOnlyPaths=-/run/systemd/resolve/resolv.conf:/etc/resolv.conf.
+# Its "-" skips a box without resolved, and inside an image that would
+# leave the image's own (empty) resolv.conf in place: no DNS. Each rootfs
+# unit binds root's copy of exactly the file the control service opened on
+# the slice (instancectl resolverFile) over /etc/resolv.conf instead. The
+# reason the binary line never binds resolved's stub still holds: an allow
+# opens an address both ways and on every port, so a loopback resolver can
+# never be opened; a tenant could bind systemd-resolved's 127.0.0.53
+# itself and reach every listener bound to all addresses through it.
+# Where resolved runs, instances resolve through its upstreams, and the
+# control service opens those. The probe's dns and resolver-ports checks
+# read /etc/resolv.conf from inside and compare it with the allow.
+#
+# Kept, unchanged; unit-file pins.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RemoveIPC=yes
+LockPersonality=yes
+RestrictRealtime=yes
+# No RestrictSUIDSGID=: systemd cannot read the mode inside openat2's
+# open_how, so it refuses openat2 outright (ENOSYS), and every instancefs
+# open in here is an openat2 (#126, first roll; systemd 257). What it
+# guarded is covered: with no capabilities an instance can only make a
+# set-id file owned by carlos, which gains nothing for another carlos
+# process, NoNewPrivileges= voids it in here, and no other uid can reach
+# one (the image is nosuid by RootImageOptions=, the tenant trees are
+# nosuid, and /tmp is a nosuid tmpfs of this unit's own).
+#
+# Kept in the block for every template, the probe included (R11, rootfs
+# apps design §5.11). A release whose root-staged manifest declares jit
+# runs without it through a per-start drop-in that root writes and checks
+# the effective property of (C10), never through a unit file. The probe's
+# mdwe check: an mmap(PROT_WRITE|PROT_EXEC) is refused inside the probe,
+# which never gets the drop-in (EACCES from the kernel's PR_SET_MDWE,
+# which systemd 257 uses where the kernel has it, or EPERM from its
+# seccomp fallback).
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# --- per-service resources; the tier lives on the host slice (§4.3) ---
+TasksMax=256
+# The kernel picks a tenant before it picks anything else in carlos.slice.
+OOMScoreAdjust=500
+# One OOM kill takes every process of THIS service (systemd sets
+# memory.oom.group on the service cgroup for OOMPolicy=kill). A worker is
+# a sibling service with its own family rule (isolated-exec design §4.3;
+# rootfs apps design §5.4).
+OOMPolicy=kill

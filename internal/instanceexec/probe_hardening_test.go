@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/instancectl"
 )
 
 // The probe refuses readiness for each property the hardening adds (#214
@@ -212,4 +215,62 @@ func TestProbeRefusesTheResolvedStub(t *testing.T) {
 	if r := runChecks(e); r.Ready || verdict(r, "dns") != "fail" {
 		t.Errorf("stub resolver yet ready=%v", r.Ready)
 	}
+}
+
+// #367, binary probe half: the same rule as TestRootfsBoxAddrClosed (Task 7),
+// now in the binary probe's report through networkAndIPCChecks.
+func TestBinaryProbeBoxAddrClosed(t *testing.T) {
+	e := goodEnv(t) // lists 10.0.3.17 and 2001:db8::7; sendUDP answers EPERM
+	if r := runChecks(e); verdict(r, "box-addr") != "ok" {
+		t.Fatalf("box-addr = %s: %s", verdict(r, "box-addr"), detail(r, "box-addr"))
+	}
+	e = goodEnv(t)
+	inner := e.sendUDP
+	e.sendUDP = func(network, addr string) error {
+		if strings.HasPrefix(addr, "[2001:db8::7]") {
+			return nil // reachable
+		}
+		return inner(network, addr)
+	}
+	if r := runChecks(e); r.Ready || verdict(r, "box-addr") != "fail" || !strings.Contains(detail(r, "box-addr"), "2001:db8::7") {
+		t.Errorf("a reachable box address passed: %s %s", verdict(r, "box-addr"), detail(r, "box-addr"))
+	}
+	e = goodEnv(t)
+	os.Remove(e.boxAddrs)
+	if r := runChecks(e); r.Ready || verdict(r, "box-addr") != "fail" {
+		t.Error("a missing box-addrs list passed")
+	}
+	// Both probes report it once: the rootfs probe no longer calls it itself.
+	if n := countLines(runChecks(goodEnv(t)), "box-addr"); n != 1 {
+		t.Errorf("the binary report has %d box-addr lines, want 1", n)
+	}
+	if n := countLines(runRootfsChecks(goodRootfsEnv(t)), "box-addr"); n != 1 {
+		t.Errorf("the rootfs report has %d box-addr lines, want 1", n)
+	}
+}
+
+// The binary probe's /opt/carlos holds root's box-addrs beside the binary
+// and the unit's own build, and nothing else.
+func TestBinaryProbeOptListsTheBoxAddrs(t *testing.T) {
+	if r := runChecks(goodEnv(t)); verdict(r, "opt-own-build") != "ok" {
+		t.Fatalf("opt-own-build = %s: %s", verdict(r, "opt-own-build"), detail(r, "opt-own-build"))
+	}
+	e := goodEnv(t)
+	if err := os.WriteFile(filepath.Join(e.optRoot, "versions"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := runChecks(e); r.Ready || verdict(r, "opt-own-build") != "fail" {
+		t.Errorf("a stray entry beside box-addrs passed: %s", verdict(r, "opt-own-build"))
+	}
+}
+
+// countLines is how many lines of r name check.
+func countLines(r instancectl.ProbeReport, check string) int {
+	n := 0
+	for _, l := range r.Lines {
+		if l.Check == check {
+			n++
+		}
+	}
+	return n
 }

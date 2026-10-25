@@ -49,6 +49,8 @@ type Probes struct {
 	BootID                  string
 	FloorSHA256             string
 	FloorGuardReady         bool
+	RootfsReady             bool   // host.RootfsBoxReady == nil: every box-local rule a rootfs row needs holds (rootfs apps Plan 2 Task 8)
+	RootfsBlocked           string // the check word of the first box-local rule that does not hold; "" when RootfsReady
 	HostClaimEnabled        bool
 	RetirementReceiptSHA256 string
 
@@ -602,6 +604,13 @@ type BoxMetrics struct {
 	// never reach the public fleet.json. nil (the field absent) means the
 	// box has no layout pass armed, not "every route reports flat".
 	Layout *LayoutReport `json:"layout,omitempty"`
+	// RootfsReady and RootfsBlocked are Probes' fields carried straight
+	// through: whether every box-local rule a rootfs row needs holds, and
+	// the check word of the first that does not. Private like Layout; a
+	// check word names no host. The console places a rootfs row only where
+	// rootfs_ready is true and checks ownership itself.
+	RootfsReady   bool   `json:"rootfs_ready,omitempty"`
+	RootfsBlocked string `json:"rootfs_blocked,omitempty"`
 	// ConfigRefusals is the hosts this box is refusing to take because it
 	// cannot provide their config (amadan #213). It is how an operator sees
 	// that a box is keyless, or holds the wrong key, without reading its
@@ -1064,6 +1073,8 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			BootID:                  p.BootID,
 			FloorSHA256:             p.FloorSHA256,
 			FloorGuardReady:         p.FloorGuardReady,
+			RootfsReady:             p.RootfsReady,
+			RootfsBlocked:           p.RootfsBlocked,
 			HostClaimEnabled:        p.HostClaimEnabled,
 			RetirementReceiptSHA256: p.RetirementReceiptSHA256,
 

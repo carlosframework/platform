@@ -134,7 +134,8 @@ func TestParseGenKeyInvertsGenKey(t *testing.T) {
 		if got := GenUnitNameOf(iid, n); got != GenUnitName(host, 7) {
 			t.Errorf("GenUnitNameOf = %q, want %q", got, GenUnitName(host, 7))
 		}
-		if unit, ok := genUnitOfExeKey(GenKey(host, 7)); !ok || unit != GenUnitName(host, 7) {
+		// No rootfs layout under the key: the binary generation's unit.
+		if unit, ok := (&Server{ExeRoot: t.TempDir()}).genUnitOfExeKey(GenKey(host, 7)); !ok || unit != GenUnitName(host, 7) {
 			t.Errorf("genUnitOfExeKey(GenKey(%q, 7)) = %q, %v", host, unit, ok)
 		}
 	}

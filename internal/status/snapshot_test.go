@@ -101,6 +101,42 @@ func TestCollectBoxCarriesTheLayoutReport(t *testing.T) {
 	}
 }
 
+// TestRootfsReadyIsPrivateMetrics pins rootfs apps Plan 2 Task 8: the box's
+// rootfs_ready and rootfs_blocked reach the private metrics block under
+// their json names, are absent when unset, and never reach the public
+// fleet feed (BuildFleet copies Box's fields by name and never Metrics).
+func TestRootfsReadyIsPrivateMetrics(t *testing.T) {
+	at := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
+	ready := CollectBox(nil, Probes{MachineID: "machine-1", Release: "v1", RootfsReady: true, RootfsBlocked: ""}, at)
+	if ready.Metrics == nil || !ready.Metrics.RootfsReady || ready.Metrics.RootfsBlocked != "" {
+		t.Fatalf("metrics = %+v", ready.Metrics)
+	}
+	out, _ := json.Marshal(ready)
+	if !strings.Contains(string(out), `"rootfs_ready":true`) || strings.Contains(string(out), `"rootfs_blocked"`) {
+		t.Errorf("json = %s", out)
+	}
+	blocked := CollectBox(nil, Probes{MachineID: "machine-2", Release: "v1", RootfsBlocked: "cgroup-strict"}, at)
+	out, _ = json.Marshal(blocked)
+	if strings.Contains(string(out), `"rootfs_ready"`) || !strings.Contains(string(out), `"rootfs_blocked":"cgroup-strict"`) {
+		t.Errorf("json = %s", out)
+	}
+
+	s := release.NewDirStore(t.TempDir())
+	for _, b := range []Box{ready, blocked} {
+		if err := WriteBox(context.Background(), s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := BuildFleet(context.Background(), s, nil, at, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := json.Marshal(f)
+	if strings.Contains(string(fb), "rootfs") || strings.Contains(string(fb), "cgroup-strict") {
+		t.Fatalf("fleet.json leaked the private rootfs facts: %s", fb)
+	}
+}
+
 // TestBoxMetricsCarryAlertDelivery pins discussion #192's visibility ask: a
 // box says whether its own alert rules have anywhere to deliver, an
 // all-off answer is published (it is the answer that matters), the field

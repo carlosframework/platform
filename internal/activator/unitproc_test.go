@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -29,8 +30,11 @@ type fakeControl struct {
 	startErr error
 	// stopGenErr is what fakeGenControl.StopGen answers.
 	stopGenErr error
-	stopHook   func(host string, role instancectl.Role)
-	readyErr   error
+	// stopRootfsErr, when set, is what StopRootfs answers for every unit;
+	// stopErr the same for the binary Stop.
+	stopRootfsErr, stopErr error
+	stopHook               func(host string, role instancectl.Role)
+	readyErr               error
 	// onStart runs inside Start, in the fake control's own goroutine, the
 	// same place the real control service's trampoline would exec the app
 	// and the app would bind its socket: prepare's stale-socket removal
@@ -45,6 +49,12 @@ type fakeControl struct {
 	cmdInv    string
 	cmdErr    error
 	cmdStatus instancectl.CmdStatus
+
+	// The rootfs verbs (RootfsControl): what CmdStatusRootfs and
+	// ReadyRootfs answer, and every image a rootfs start named.
+	cmdStatusRootfs instancectl.CmdStatus
+	readyRootfsErr  error
+	rootfsImages    []instancectl.StagedImage
 }
 
 func (f *fakeControl) rec(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
@@ -72,6 +82,12 @@ func (f *fakeControl) CmdStatus(_ context.Context, host, inv string) (instancect
 }
 func (f *fakeControl) Stop(_ context.Context, host string, role instancectl.Role) error {
 	f.rec("stop " + host + " " + string(role))
+	f.mu.Lock()
+	stopErr := f.stopErr
+	f.mu.Unlock()
+	if stopErr != nil {
+		return stopErr
+	}
 	if f.stopHook != nil {
 		f.stopHook(host, role)
 	}
@@ -86,6 +102,89 @@ func (f *fakeControl) Sweep(context.Context) (instancectl.SweepResponse, error) 
 	return instancectl.SweepResponse{}, nil
 }
 func (f *fakeControl) Ready(context.Context) error { f.rec("ready"); return f.readyErr }
+
+func (f *fakeControl) recImage(img instancectl.StagedImage) {
+	f.mu.Lock()
+	f.rootfsImages = append(f.rootfsImages, img)
+	f.mu.Unlock()
+}
+func (f *fakeControl) StartRootfs(_ context.Context, host string, gen uint64, max int64, img instancectl.StagedImage) (string, error) {
+	f.rec(fmt.Sprintf("start-rootfs %s gen=%d memory_max=%d process=%s version=%s", host, gen, max, img.Process, img.Version))
+	f.recImage(img)
+	if f.onStart != nil {
+		f.onStart()
+	}
+	return f.inv, f.startErr
+}
+func (f *fakeControl) StartRootfsWorker(_ context.Context, host, name string, max int64, img instancectl.StagedImage) (string, error) {
+	f.rec(fmt.Sprintf("start-rootfs-worker %s %s memory_max=%d process=%s version=%s", host, name, max, img.Process, img.Version))
+	f.recImage(img)
+	return f.inv, f.startErr
+}
+func (f *fakeControl) StopRootfs(_ context.Context, host string, role instancectl.Role, gen uint64, worker string, kill bool) error {
+	f.rec(fmt.Sprintf("stop-rootfs %s role=%s gen=%d worker=%s kill=%v", host, role, gen, worker, kill))
+	f.mu.Lock()
+	stopErr := f.stopRootfsErr
+	f.mu.Unlock()
+	if stopErr != nil {
+		return stopErr
+	}
+	if f.stopHook != nil {
+		f.stopHook(host, role)
+	}
+	if gen != 0 {
+		return f.stopGenErr
+	}
+	return nil
+}
+
+// setStopRootfsErr sets what StopRootfs answers from now on.
+func (f *fakeControl) setStopRootfsErr(err error) {
+	f.mu.Lock()
+	f.stopRootfsErr = err
+	f.mu.Unlock()
+}
+func (f *fakeControl) CmdRootfs(_ context.Context, host string, max int64, img instancectl.StagedImage) (string, error) {
+	f.rec(fmt.Sprintf("cmd-rootfs %s memory_max=%d process=%s version=%s", host, max, img.Process, img.Version))
+	f.recImage(img)
+	return f.cmdInv, f.cmdErr
+}
+func (f *fakeControl) CmdStatusRootfs(_ context.Context, host, inv string) (instancectl.CmdStatus, error) {
+	f.rec("cmdstatus-rootfs " + host + " " + inv)
+	return f.cmdStatusRootfs, nil
+}
+func (f *fakeControl) ReadyRootfs(context.Context) error {
+	f.rec("ready-rootfs")
+	return f.readyRootfsErr
+}
+
+// callList is a copy of the calls so far.
+func (f *fakeControl) callList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// lastRootfsImage is the image the latest rootfs start named.
+func (f *fakeControl) lastRootfsImage() instancectl.StagedImage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.rootfsImages) == 0 {
+		return instancectl.StagedImage{}
+	}
+	return f.rootfsImages[len(f.rootfsImages)-1]
+}
+
+// mustHaveCallPrefix fails t unless some call so far starts with prefix.
+func (f *fakeControl) mustHaveCallPrefix(t *testing.T, prefix string) {
+	t.Helper()
+	for _, c := range f.callList() {
+		if strings.HasPrefix(c, prefix) {
+			return
+		}
+	}
+	t.Errorf("no call starts with %q; calls:\n%s", prefix, f.joined())
+}
 func (f *fakeControl) joined() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

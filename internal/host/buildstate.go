@@ -53,6 +53,9 @@ type buildStates struct {
 	// beforePut, when set (tests only), runs in update between its read and
 	// its conditional Put.
 	beforePut func(ctx context.Context, store release.Store, key string)
+	// platform, when set (tests only), is the box platform retained looks a
+	// staged copy up for; "" is release.BoxPlatform().
+	platform string
 
 	mu    sync.Mutex
 	hosts map[string]*sync.Mutex // per-host: a read or update and its column write are one step
@@ -786,11 +789,22 @@ func (b *buildStates) heldWakeInput(rt registry.Route, state *release.BuildState
 // never makes.
 func settingsApply(rt registry.Route) bool { return rt.Kind == "instance" && rt.Unit == "" }
 
-// retained is v's staged executable on this box when its bytes match its
-// staged manifest's sha256 for this platform (release.RetainedStaged, the
-// check stageAuthorized's recovery uses), else nil (Astra I3 #5).
+// retained is v's staged build on this box when its bytes match its staged
+// manifest's sha256 for this platform (release.RetainedStaged, the check
+// stageAuthorized's recovery uses), else nil (Astra I3 #5). A copy of the
+// other kind than rt runs is nil too: the wake would record it as the
+// row's build and exec it, a 0644 squashfs as a binary row's executable or
+// a binary as a rootfs row's image (release.RuntimeMatches, the rule
+// staging applies).
 func (b *buildStates) retained(rt registry.Route, v string) *release.StagedIdentity {
-	id, _ := release.RetainedStaged(b.optDir, release.RouteAccount(rt), rt.App, v)
+	platform := b.platform
+	if platform == "" {
+		platform = release.BoxPlatform()
+	}
+	id, m := release.RetainedStagedOn(platform, b.optDir, release.RouteAccount(rt), rt.App, v)
+	if id == nil || release.RuntimeMatches(m, rt.Runtime) != nil {
+		return nil
+	}
 	return id
 }
 

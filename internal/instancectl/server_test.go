@@ -35,6 +35,11 @@ type fakeCtl struct {
 	// (#292): its systemctl calls run although the request's context is
 	// done, the race exec.CommandContext cannot close on its own.
 	unseenCancel bool
+	// dynamic, if set, is consulted after fail and before answers: a model
+	// of systemd's state that changes with the calls it sees (the rootfs
+	// fixture's invocations and loaded units). It answers (out, true) or
+	// defers with false.
+	dynamic func(args []string) (string, bool)
 }
 
 func (f *fakeCtl) run(ctx context.Context, args ...string) (string, error) {
@@ -68,19 +73,57 @@ func (f *fakeCtl) run(ctx context.Context, args ...string) (string, error) {
 	if ctx.Err() != nil && !unseen {
 		return "", ctx.Err()
 	}
+	// The longest matching key wins in both maps (preflight 2.12): a test
+	// may set "show -p InvocationID" beside "show -p InvocationID,Slice,...",
+	// and Go's map order must not pick between them. A failing call still
+	// returns the matching answer as its output, as systemctl prints its
+	// reason beside a non-zero exit.
+	f.mu.Lock()
+	failKey, failed := longestPrefix(f.fail, line)
+	answerKey, answered := longestPrefix(f.answers, line)
+	var out string
+	if answered {
+		out = f.answers[answerKey]
+	}
+	var err error
+	if failed {
+		err = f.fail[failKey]
+	}
+	dynamic := f.dynamic
+	f.mu.Unlock()
+	if failed {
+		return out, err
+	}
+	if dynamic != nil {
+		if dyn, ok := dynamic(args); ok {
+			return dyn, nil
+		}
+	}
+	return out, nil
+}
+
+// longestPrefix returns the longest key of m that is a prefix of line.
+func longestPrefix[V any](m map[string]V, line string) (string, bool) {
+	var best string
+	var found bool
+	for k := range m {
+		if strings.HasPrefix(line, k) && (!found || len(k) > len(best)) {
+			best, found = k, true
+		}
+	}
+	return best, found
+}
+
+// hasAnswer reports whether an explicit answer is set for line.
+func (f *fakeCtl) hasAnswer(line string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for k, err := range f.fail {
+	for k := range f.answers {
 		if strings.HasPrefix(line, k) {
-			return "", err
+			return true
 		}
 	}
-	for k, out := range f.answers {
-		if strings.HasPrefix(line, k) {
-			return out, nil
-		}
-	}
-	return "", nil
+	return false
 }
 
 func (f *fakeCtl) joined() string {

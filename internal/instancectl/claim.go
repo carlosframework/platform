@@ -20,5 +20,7 @@ func requestConnContext(ctx context.Context, c net.Conn) context.Context {
 // heldRelease is not nil, the moves held-release route through it (the
 // host passes it only with both flags on; nil leaves the route absent).
 func RunWithClaim(args []string, handler, heldRelease http.Handler, hostApp func(string) (string, string, error)) {
-	runWithClaim(args, handler, heldRelease, hostApp)
+	// The claim root reads account and app only: under claim control no
+	// rootfs unit starts (RFS-2-C06), so the service needs no runtime view.
+	runWithClaim(args, handler, heldRelease, RegistryView{HostApp: hostApp})
 }

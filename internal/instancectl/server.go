@@ -7,10 +7,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -70,6 +73,18 @@ type Server struct {
 	// (validateStagedExe). Either one unset refuses every staged start.
 	OptDir  string
 	HostApp func(host string) (acct, app string, err error)
+	// HostRuntime reads a host's runtime from the registry (Route.Runtime).
+	// Only a row whose runtime is registry.RuntimeRootfsV1 is ever started
+	// from an image; nil refuses every rootfs start (rootfs apps plan 2).
+	HostRuntime func(host string) (string, error)
+	// ProbeImage writes the rootfs probe's squashfs at dst (BuildProbeImage
+	// in production), once per service start, at ProbeImageFile
+	// (ProbeImagePath); nil skips the rootfs probe, which leaves the box
+	// not rootfs-ready. RootfsProbeOut is where the rootfs probe unit's
+	// output lands.
+	ProbeImage     func(dst string) error
+	ProbeImageFile string
+	RootfsProbeOut string
 	// DropInDir is where generation units' runtime drop-ins go
 	// (/run/systemd/system). Empty refuses every generation start: the
 	// template alone runs nothing (zero-downtime plan 2 D1).
@@ -84,6 +99,10 @@ type Server struct {
 	// inside it is never opened (#126). Production reads procfs
 	// (localPrefixes); nil closes every resolver.
 	LocalAddrs func() ([]netip.Prefix, error)
+	// DenyEvery is denyLoop's cadence: how often the box's addresses are
+	// re-read for a change, so a new one is denied to every nested unit
+	// (#367; 10 s in production). Zero runs no loop.
+	DenyEvery time.Duration
 	// DataRoot is the instance data tree, and Statfs reports its free and
 	// total bytes; a nil Statfs skips the disk floors (#214 item 1).
 	DataRoot  string
@@ -123,10 +142,26 @@ type Server struct {
 	// cgroupWaitBudget bounds a wait for an empty cgroup; tests shorten it.
 	cgroupWaitBudget time.Duration
 
-	// genMu guards genStarting, the generation units a start is preparing
-	// now. The sweep never removes the files of one of them.
-	genMu       sync.Mutex
-	genStarting map[string]bool
+	// genMu guards genStarting, the BINARY generation units a start is
+	// preparing now. The leftover sweep never removes the files of one of
+	// them. A rootfs unit has its own lock instead (rootfsUnitLocks).
+	genMu sync.Mutex
+	// genStarting counts the binary generation starts of each unit in
+	// flight.
+	genStarting map[string]int
+	// rootfsLocks holds one lock entry per rootfs unit name being started
+	// or removed right now (rootfs_unitlock.go, task 11 fix E6): a start
+	// holds it from its layout through systemctl start and its own
+	// cleanup; a removal holds it from the proof through the raw removal,
+	// or refuses when it is taken. An entry goes with its last holder or
+	// waiter. rootfsLocksMu guards the map and the entries' reference
+	// counts.
+	rootfsLocksMu sync.Mutex
+	rootfsLocks   map[string]*rootfsUnitLock
+	// rootfsProvenHook, if set, runs between a rootfs unit's termination
+	// proof and its raw removal, with the unit's name: tests interleave a
+	// start there.
+	rootfsProvenHook func(unit string)
 
 	// Legacy run start attempts per host (legacystart.go, #292): the
 	// starts in flight, the stops in progress, and each host's barrier,
@@ -143,11 +178,37 @@ type Server struct {
 	mu     sync.Mutex
 	report ProbeReport
 	probed bool
+	// lastDeny is the box-address deny denyLocalAddrs last applied, sorted
+	// and deduplicated (denySet); denyLoop compares a fresh read with it.
+	lastDeny []netip.Prefix
+	// denyMu runs one denyLocalAddrs at a time (RunProbe's and denyLoop's),
+	// so an older read of the addresses is never applied over a newer one.
+	denyMu sync.Mutex
 	// startLines is inspectMountpoints' verdict, taken once at start and
 	// folded into every report RunProbe stores. A failing line keeps the
 	// box not ready whatever the probe says, until an operator clears the
 	// files and restarts the service.
 	startLines []VerdictLine
+	// The rootfs probe's verdict (rootfs apps plan 2), beside the binary
+	// one; ReadyRootfs needs both.
+	rootfsReport ProbeReport
+	rootfsProbed bool
+	// rootfsProbeMu serialises rootfs probe runs, which share one exe
+	// layout and one output file; probeImageBuilt, under it, is whether
+	// this service has built the probe image yet.
+	rootfsProbeMu   sync.Mutex
+	probeImageBuilt bool
+	// The jit drop-in's owed-reload state (R11, rootfs.go): jitRemovals
+	// counts removals that deleted a file and post-start mismatches,
+	// jitReloadedThrough is the count a successful daemon-reload began
+	// after, and jitReloadedOnce is false until this service's first
+	// successful reload, because a restarted service cannot know what
+	// systemd has loaded.
+	jitRemovals, jitReloadedThrough uint64
+	jitReloadedOnce                 bool
+
+	// imageDigests caches validateStagedImage's hashes by file identity.
+	imageDigests imageDigests
 }
 
 const (
@@ -157,13 +218,21 @@ const (
 )
 
 // Run is `carlos instance-control`.
-func Run(args []string) { runWithClaim(args, nil, nil, nil) }
+func Run(args []string) { runWithClaim(args, nil, nil, RegistryView{}) }
 
+// RunWithRegistry is RunWithRegistryView with the account-and-app read only:
+// such a service refuses every rootfs start.
 func RunWithRegistry(args []string, hostApp func(string) (string, string, error)) {
-	runWithClaim(args, nil, nil, hostApp)
+	RunWithRegistryView(args, RegistryView{HostApp: hostApp})
 }
 
-func runWithClaim(args []string, claim, heldRelease http.Handler, hostApp func(string) (string, string, error)) {
+// RunWithRegistryView serves with view as the service's reads of the
+// registry.
+func RunWithRegistryView(args []string, view RegistryView) {
+	runWithClaim(args, nil, nil, view)
+}
+
+func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryView) {
 	fs := flag.NewFlagSet("instance-control", flag.ExitOnError)
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-control (socket-activated by carlos-instance-control.socket)")
 	_ = fs.Parse(args)
@@ -181,24 +250,29 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, hostApp func(s
 			out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 			return string(out), err
 		},
-		PeerOK:       productionPeerOK(),
-		CgroupRoot:   "/sys/fs/cgroup",
-		ProbeOut:     filepath.Join(controlsock.Dir, "probe.out"),
-		FixtureOK:    probeFixturesOK,
-		ProbeEvery:   5 * time.Minute,
-		Logf:         log.Printf,
-		ExeRoot:      filepath.Join(controlsock.Dir, "exe"),
-		OptDir:       "/opt/carlos",
-		HostApp:      hostApp,
-		DropInDir:    "/run/systemd/system",
-		ResolvConf:   "/etc/resolv.conf",
-		ResolvedConf: ResolvedConf,
-		LocalAddrs:   func() ([]netip.Prefix, error) { return localPrefixes(fibTriePath, ifInet6Path) },
-		DataRoot:     "/data/instances",
-		Statfs:       statfsBytes,
-		DiskEvery:    30 * time.Second,
-		Build:        version.Build,
-		ExeCurrent:   installedBinaryCurrent,
+		PeerOK:         productionPeerOK(),
+		CgroupRoot:     "/sys/fs/cgroup",
+		ProbeOut:       filepath.Join(controlsock.Dir, "probe.out"),
+		FixtureOK:      probeFixturesOK,
+		ProbeEvery:     5 * time.Minute,
+		Logf:           log.Printf,
+		ExeRoot:        filepath.Join(controlsock.Dir, "exe"),
+		OptDir:         "/opt/carlos",
+		HostApp:        view.HostApp,
+		HostRuntime:    view.HostRuntime,
+		ProbeImage:     BuildProbeImage,
+		ProbeImageFile: ProbeImagePath,
+		RootfsProbeOut: filepath.Join(controlsock.Dir, "rootfs-probe.out"),
+		DropInDir:      "/run/systemd/system",
+		ResolvConf:     "/etc/resolv.conf",
+		ResolvedConf:   ResolvedConf,
+		LocalAddrs:     func() ([]netip.Prefix, error) { return localPrefixes(fibTriePath, ifInet6Path) },
+		DenyEvery:      10 * time.Second,
+		DataRoot:       "/data/instances",
+		Statfs:         statfsBytes,
+		DiskEvery:      30 * time.Second,
+		Build:          version.Build,
+		ExeCurrent:     installedBinaryCurrent,
 	}
 	ln, activated, err := activatedListener()
 	if err != nil {
@@ -329,6 +403,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /cmd", s.claimAwareLegacy(s.handleCmd))
 	mux.HandleFunc("GET /cmd/{host}", s.claimAwareLegacy(s.handleCmdStatus))
 	mux.HandleFunc("GET /ready", s.handleReady)
+	mux.HandleFunc("GET "+RootfsReadyPath, s.handleReadyRootfs)
 	return mux
 }
 
@@ -341,7 +416,19 @@ type request struct {
 	gen  uint64 // a generation of the run role (zero-downtime spec §7.6); 0 is none
 	kill bool
 	exe  StagedExe // a staged build to mount (zero-downtime plan 3); Path "" is none
+	// runtime is "rootfs" when the verb is about a rootfs unit (rootfs apps
+	// plan 2), "" otherwise; image is the staged image a rootfs launch
+	// names, and worker the worker name a RoleWorker request carries.
+	runtime string
+	worker  string
+	image   StagedImage
 }
+
+// rootfs reports whether the request is about a rootfs unit.
+func (req request) rootfs() bool { return req.runtime == runtimeRootfs }
+
+// runtimeRootfs is the one value the runtime query field takes.
+const runtimeRootfs = "rootfs"
 
 // verbShape is what a verb's query may carry.
 type verbShape struct {
@@ -356,7 +443,18 @@ type verbShape struct {
 	// cmd is /cmd, whose staged build is the serving generation's, as the
 	// legacy sidecar's is (run spec §5.4 under zero-downtime spec §7.5).
 	cmd bool
+	// rootfs is a launch verb (/start, /cmd): runtime=rootfs and the image
+	// fields come together or not at all. rootfsStop is a termination verb
+	// or the status poll (/stop, /reset, GET /cmd/{host}): runtime=rootfs
+	// alone, and any image field is a 400 (Astra R1 finding 6). worker
+	// admits worker=<name> beside role=worker.
+	rootfs     bool
+	rootfsStop bool
+	worker     bool
 }
+
+// maxCmdBody bounds the JSON body of a rootfs /cmd ({"argv": [...]}).
+const maxCmdBody = 64 << 10
 
 func parseRequest(r *http.Request, v verbShape) (request, error) {
 	q := r.URL.Query()
@@ -364,11 +462,61 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 	if !provision.ValidHostShape(host) {
 		return request{}, fmt.Errorf("host %q is not a host", host)
 	}
+	req, err := parseQuery(host, q, v)
+	if err != nil {
+		return request{}, err
+	}
+	if v.cmd && req.rootfs() && r.Body != nil {
+		// An operator's argv rides in the body, bounded; the query names
+		// the process instead, never both (Astra R1 finding 7).
+		raw, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxCmdBody))
+		if err != nil {
+			return request{}, fmt.Errorf("cmd body: %v", err)
+		}
+		if len(raw) > 0 {
+			var body struct {
+				Argv []string `json:"argv"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				return request{}, fmt.Errorf("cmd body: %v", err)
+			}
+			req.image.Argv = body.Argv
+		}
+		if (req.image.Process == "") == (len(req.image.Argv) == 0) {
+			return request{}, errors.New("a rootfs cmd names a process or carries an argv, one of the two")
+		}
+		for _, w := range req.image.Argv {
+			if w == "" || strings.ContainsRune(w, 0) {
+				return request{}, errors.New("argv holds an empty word or a NUL byte")
+			}
+		}
+	}
+	return req, nil
+}
+
+// parseQuery is parseRequest over the query alone, for a verb whose host
+// is in its path (GET /cmd/{host}).
+func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 	req := request{host: host}
+	// role=worker is a rootfs role only (preflight 1.1): without
+	// runtime=rootfs it is refused on every verb before any handler runs, or
+	// POST /stop?role=worker would name the host's binary run unit.
+	if (q.Get("role") == string(RoleWorker) || q.Has("worker")) && q.Get("runtime") != runtimeRootfs {
+		return request{}, errors.New("role worker is a rootfs role: it needs runtime=rootfs")
+	}
+	if q.Has("runtime") {
+		if q.Get("runtime") != runtimeRootfs {
+			return request{}, fmt.Errorf("runtime %q is not rootfs", q.Get("runtime"))
+		}
+		if !v.rootfs && !v.rootfsStop {
+			return request{}, errors.New("this verb takes no runtime")
+		}
+		req.runtime = runtimeRootfs
+	}
 	if len(v.roles) > 0 {
 		role, ok := ParseRole(q.Get("role"))
 		if !ok {
-			return request{}, fmt.Errorf("role %q is not run, seed, sidecar or cmd", q.Get("role"))
+			return request{}, fmt.Errorf("role %q is not run, seed, sidecar, cmd or worker", q.Get("role"))
 		}
 		allowed := false
 		for _, r := range v.roles {
@@ -378,6 +526,42 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 			return request{}, fmt.Errorf("role %s is not valid for this verb", role)
 		}
 		req.role = role
+	}
+	if q.Has("worker") {
+		name := q.Get("worker")
+		if !v.worker || req.role != RoleWorker {
+			return request{}, errors.New("worker=<name> belongs to role=worker on a rootfs verb")
+		}
+		if !release.ValidWorkerName(name) {
+			return request{}, fmt.Errorf("worker %q is not a worker name", name)
+		}
+		req.worker = name
+	}
+	if req.role == RoleWorker && req.worker == "" {
+		return request{}, errors.New("role worker needs worker=<name>")
+	}
+	if q.Has("image") || q.Has("process") {
+		if !v.rootfs {
+			return request{}, errors.New("this verb takes no image, version, digest or process")
+		}
+		if !req.rootfs() {
+			return request{}, errors.New("an image needs runtime=rootfs")
+		}
+	}
+	if req.rootfs() && v.rootfsStop && (q.Has("version") || q.Has("digest")) {
+		return request{}, errors.New("this verb takes no image, version, digest or process")
+	}
+	if req.rootfs() && v.rootfs {
+		if !q.Has("image") || q.Get("image") == "" {
+			return request{}, errors.New("runtime=rootfs needs an image, its version and its digest")
+		}
+		if q.Has("exe") {
+			return request{}, errors.New("a rootfs launch names an image, never an exe")
+		}
+		if !release.ValidVersion(q.Get("version")) {
+			return request{}, fmt.Errorf("version %q is not a version", q.Get("version"))
+		}
+		req.image = StagedImage{Path: q.Get("image"), Version: q.Get("version"), Digest: q.Get("digest"), Process: q.Get("process")}
 	}
 	if v.tier {
 		n, err := strconv.ParseInt(q.Get("memory_max"), 10, 64)
@@ -411,7 +595,9 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 		}
 		req.kill = true
 	}
-	if q.Has("exe") || q.Has("version") || q.Has("digest") {
+	// A rootfs launch's version and digest are its image's (above); every
+	// other verb's are a staged executable's.
+	if q.Has("exe") || (!req.rootfs() && (q.Has("version") || q.Has("digest"))) {
 		if !v.exe {
 			return request{}, errors.New("this verb takes no staged executable")
 		}
@@ -459,9 +645,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSidecar}, tier: true, gen: true, exe: true})
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSidecar, RoleWorker}, tier: true, gen: true, exe: true, rootfs: true, worker: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.rootfs() {
+		s.startRootfs(w, r, req)
 		return
 	}
 	if req.gen != 0 {
@@ -469,6 +659,13 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	unit := UnitName(req.role, req.host)
+	if unit == "" {
+		// Only a worker has no binary unit, and parseRequest refused it
+		// above; this stands so no later role can reach systemctl as "".
+		http.Error(w, "role "+string(req.role)+" has no binary unit", http.StatusBadRequest)
+		return
+	}
 	if req.role == RoleRun {
 		// An attempt a /stop of this host can cancel and join, and that a
 		// stop which has already run refuses (legacystart.go, #292).
@@ -480,7 +677,6 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		defer finish()
 		ctx = attempt
 	}
-	unit := UnitName(req.role, req.host)
 	// A sidecar naming its generation's staged build, or a run unit naming
 	// the build its cold wake recorded, is validated before anything is
 	// laid out, under the generation rule (validateStagedExe).
@@ -658,13 +854,22 @@ func (s *Server) stopUnit(ctx context.Context, unit string) {
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd}, gen: true, kill: true})
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker}, gen: true, kill: true, rootfsStop: true, worker: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if req.rootfs() {
+		s.stopRootfs(w, r, req)
+		return
+	}
 	if req.gen != 0 {
 		s.stopGen(w, r, req)
+		return
+	}
+	unit := UnitName(req.role, req.host)
+	if unit == "" {
+		http.Error(w, "role "+string(req.role)+" has no binary unit", http.StatusBadRequest)
 		return
 	}
 	if req.role == RoleRun {
@@ -677,12 +882,12 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 		defer release()
 		if err != nil {
 			// Stopped anyway, but not proven final: a start may follow.
-			_, _ = s.Systemctl(r.Context(), "stop", UnitName(req.role, req.host))
+			_, _ = s.Systemctl(r.Context(), "stop", unit)
 			http.Error(w, "stop: "+err.Error(), http.StatusBadGateway)
 			return
 		}
 	}
-	if out, err := s.Systemctl(r.Context(), "stop", UnitName(req.role, req.host)); err != nil {
+	if out, err := s.Systemctl(r.Context(), "stop", unit); err != nil {
 		http.Error(w, "stop: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
 		return
 	}
@@ -693,13 +898,13 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.role == RoleCmd {
-		s.cleanCmdExe(r.Context(), req.host)
+		_ = s.cleanCmdExe(r.Context(), req.host, false)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd}, gen: true})
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker}, gen: true, rootfsStop: true, worker: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -707,6 +912,13 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	unit := UnitName(req.role, req.host)
 	if req.gen != 0 {
 		unit = GenUnitName(req.host, req.gen)
+	}
+	if req.rootfs() {
+		unit = rootfsUnitOf(req)
+	}
+	if unit == "" {
+		http.Error(w, "role "+string(req.role)+" has no binary unit", http.StatusBadRequest)
+		return
 	}
 	if out, err := s.Systemctl(r.Context(), "reset-failed", unit); err != nil && !strings.Contains(out+err.Error(), "not loaded") {
 		http.Error(w, "reset-failed: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
@@ -723,7 +935,8 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	targets := map[string]bool{}
 	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager",
-		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixCmd+"*.service", UnitPrefixGen+"*.service")
+		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixCmd+"*.service", UnitPrefixGen+"*.service",
+		UnitPrefixRootfs+"*.service", UnitPrefixRootfsGen+"*.service", UnitPrefixRootfsWorker+"*.service", UnitPrefixRootfsCmd+"*.service")
 	if err != nil {
 		http.Error(w, "list-units: "+err.Error(), http.StatusBadGateway)
 		return
@@ -768,6 +981,27 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			continue
 		}
+		_, esc, _ := ParseUnitName(unit)
+		slice := "carlos-instances-" + esc + ".slice"
+		if IsRootfsUnit(unit) {
+			// A rootfs unit's files go only through the one proof (task 11
+			// fix E2): inactive or failed, both groups empty; and only under
+			// the unit's lock (fix E6), so a start in flight keeps them.
+			err := errRootfsUnitInFlight(unit)
+			if hold, ok := s.tryHoldRootfsUnit(unit); ok {
+				err = func() error {
+					defer hold.release() // on every path, a panic's included (fix L1)
+					return s.removeRootfsUnitFilesWith(ctx, wctx, hold, slice, unit, 50*time.Millisecond, func() { s.removeRootfsFiles(unit) })
+				}()
+			}
+			cancel()
+			if err != nil {
+				failed[unit] = err.Error()
+				continue
+			}
+			stopped = append(stopped, unit)
+			continue
+		}
 		// A unit that is still activating has no cgroup yet; wait for
 		// systemd to settle it to inactive or failed before trusting an
 		// absent cgroup as "swept" (codex review fix round 2 item 4).
@@ -776,8 +1010,7 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			continue
 		}
-		_, esc, _ := ParseUnitName(unit)
-		err := WaitCgroupEmpty(wctx, s.CgroupRoot, "carlos-instances-"+esc+".slice", unit, 50*time.Millisecond)
+		err := WaitCgroupEmpty(wctx, s.CgroupRoot, slice, unit, 50*time.Millisecond)
 		cancel()
 		if err != nil {
 			failed[unit] = err.Error()
@@ -888,7 +1121,12 @@ func (s *Server) waitBudget() time.Duration {
 // absent or reports "populated 0" in cgroup.events, polling every `every`,
 // bounded by ctx and the caller's budget (design §6.5, codex R2-5).
 func WaitCgroupEmpty(ctx context.Context, root, slice, unit string, every time.Duration) error {
-	events := filepath.Join(root, parentSlices, slice, unit, "cgroup.events")
+	return waitCgroupFileEmpty(ctx, filepath.Join(root, parentSlices, slice, unit, "cgroup.events"), unit, every)
+}
+
+// waitCgroupFileEmpty is WaitCgroupEmpty on one cgroup.events file, for a
+// cgroup that is not under the host slice (a misplaced unit's).
+func waitCgroupFileEmpty(ctx context.Context, events, unit string, every time.Duration) error {
 	for {
 		b, err := os.ReadFile(events)
 		switch {
@@ -907,8 +1145,10 @@ func WaitCgroupEmpty(ctx context.Context, root, slice, unit string, every time.D
 	}
 }
 
-// probeLoop runs the probe at start and every ProbeEvery.
+// probeLoop runs the probe at start and every ProbeEvery, and beside it
+// denyLoop, which keeps the box-address deny current between probes.
 func (s *Server) probeLoop(ctx context.Context) {
+	go s.denyLoop(ctx)
 	s.RunProbe(ctx)
 	t := time.NewTicker(s.ProbeEvery)
 	defer t.Stop()
@@ -946,14 +1186,36 @@ func (s *Server) RunProbe(ctx context.Context) {
 			return
 		}
 	}
+	// The instances slice's fence: the resolver allow, then the deny on the
+	// box's own addresses (#367), so both are in place before the first
+	// nested start (/ready waits on this probe) and the probe tests what
+	// was just set. Both are tried whatever the other did, so each failure
+	// is named on its own line, and either one keeps the probe from
+	// running. ResolvConf unset (tests of other verbs) skips the fence.
 	var resolverLines []VerdictLine
 	if s.ResolvConf != "" {
+		var fenceFail []VerdictLine
 		refused, err := s.allowResolvers(ctx)
 		if err != nil {
-			set(ProbeReport{Lines: []VerdictLine{{Check: "resolver-allow", Verdict: "fail", Detail: err.Error()}}})
+			fenceFail = append(fenceFail, VerdictLine{Check: "resolver-allow", Verdict: "fail", Detail: err.Error()})
+		} else {
+			resolverLines = append(resolverLines, resolverLocalLine(refused))
+		}
+		if err := s.denyLocalAddrs(ctx); err != nil {
+			fenceFail = append(fenceFail, VerdictLine{Check: "box-addr-deny", Verdict: "fail", Detail: err.Error()})
+		}
+		if len(fenceFail) > 0 {
+			set(ProbeReport{Lines: fenceFail})
 			return
 		}
-		resolverLines = append(resolverLines, resolverLocalLine(refused))
+	}
+	// The probe unit binds this list; without it the namespace cannot be
+	// set up, so the unit is not started at all.
+	if s.ExeRoot != "" {
+		if err := s.writeProbeBoxAddrs(filepath.Join(s.ExeRoot, ProbeDirName)); err != nil {
+			set(ProbeReport{Lines: []VerdictLine{{Check: "box-addrs", Verdict: "fail", Detail: err.Error()}}})
+			return
+		}
 	}
 	if out, err := s.Systemctl(ctx, "start", probeUnit); err != nil {
 		set(ProbeReport{Lines: []VerdictLine{{Check: "probe-unit", Verdict: "fail", Detail: strings.TrimSpace(out + " " + err.Error())}}})
@@ -981,6 +1243,7 @@ func (s *Server) RunProbe(ctx context.Context) {
 		}
 	}
 	set(s.withStartLines(r))
+	s.runRootfsProbe(ctx)
 }
 
 // mountpoints are the two bind mounts whose underlying directories

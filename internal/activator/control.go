@@ -46,6 +46,25 @@ type GenControl interface {
 
 var _ GenControl = (*instancectl.Client)(nil)
 
+// RootfsControl is the rootfs half of the instance-control channel (rootfs
+// apps plan 2): every verb names the staged image, and root resolves what
+// runs from the image's own staged manifest. A Control without it refuses
+// every rootfs start (errNoRootfsControl), never a binary start instead.
+type RootfsControl interface {
+	StartRootfs(ctx context.Context, host string, gen uint64, memoryMax int64, img instancectl.StagedImage) (string, error)
+	StartRootfsWorker(ctx context.Context, host, name string, memoryMax int64, img instancectl.StagedImage) (string, error)
+	// StopRootfs stops one rootfs unit; kill (a generation only) kills it
+	// outright, as GenControl.StopGen's does.
+	StopRootfs(ctx context.Context, host string, role instancectl.Role, gen uint64, worker string, kill bool) error
+	CmdRootfs(ctx context.Context, host string, memoryMax int64, img instancectl.StagedImage) (string, error)
+	// CmdStatusRootfs long-polls the rootfs cmd unit, as CmdStatus does the
+	// binary one.
+	CmdStatusRootfs(ctx context.Context, host, invocation string) (instancectl.CmdStatus, error)
+	ReadyRootfs(ctx context.Context) error
+}
+
+var _ RootfsControl = (*instancectl.Client)(nil)
+
 // StagedExeControl is the original templates' half of naming an
 // executable (settings spec §4.2): the run unit at generation 0 and the
 // seed unit, started on a staged build root validates and binds in place
@@ -90,15 +109,34 @@ func systemctlUnitState(ctx context.Context, unit string) (string, string, error
 // sampler does. An absent directory is the unit's cgroup already removed.
 type CgroupEvents func(slice, unit string) (exists, populated bool, err error)
 
+// ControlGroupOf answers `systemctl show -p ControlGroup --value <unit>`,
+// which needs no privilege: the cgroup systemd holds for the unit, "" once
+// it has released it (the group was empty and removed).
+type ControlGroupOf func(ctx context.Context, unit string) (string, error)
+
+func systemctlControlGroup(ctx context.Context, unit string) (string, error) {
+	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "ControlGroup", "--value", unit).Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 func cgroupEventsUnder(root string) CgroupEvents {
 	return func(slice, unit string) (bool, bool, error) {
-		b, err := os.ReadFile(filepath.Join(root, "carlos.slice", "carlos-instances.slice", slice, unit, "cgroup.events"))
-		if errors.Is(err, os.ErrNotExist) {
-			return false, false, nil
-		}
-		if err != nil {
-			return true, true, err
-		}
-		return true, !strings.Contains(string(b), "populated 0"), nil
+		return readCgroupEvents(filepath.Join(root, "carlos.slice", "carlos-instances.slice", slice, unit, "cgroup.events"))
 	}
+}
+
+// readCgroupEvents reads one cgroup.events file: absent is the cgroup
+// removed, and a read error is unknown (reported as populated).
+func readCgroupEvents(path string) (exists, populated bool, err error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return true, true, err
+	}
+	return true, !strings.Contains(string(b), "populated 0"), nil
 }
