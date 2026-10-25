@@ -222,13 +222,15 @@ anything.
   GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
   system" from the toolchain is the tell).
 
-## The census: an approval, not a decision (Paul, 2026-10-24, #369)
+## The census: an approval, not a decision (Paul, 2026-10-24, #369; reviewer, 2026-10-25)
 
 `TestPlan14RootReadCensus` (`internal/provision`) fails when a branch
 changes a unit that reads root-owned state, or a package inside the
-census envelope. Every such change needs the census owner's approval on
-#280 before the merge. Most are approvals: the same reads in an edited
-body, or an envelope fingerprint that moved. Get them approved like this:
+census envelope. Every such change needs an approval on #280 before the
+merge. Most are approvals: the same reads in an edited body, or an
+envelope fingerprint that moved. An independent reviewer gives those;
+the census owner (Paul) sees only decisions and escalations. Get them
+approved like this:
 
 1. `make census-card` prints what changed and writes nothing. Each change
    has a class:
@@ -251,18 +253,40 @@ body, or an envelope fingerprint that moved. Get them approved like this:
    if any step fails. If the code changes again, rerun it with the same
    NAME: it replaces its own overlay (only one it wrote itself), which must
    still be the last line of the chain.
-4. Show the card to the census owner and ask for an approval. Ask in the
-   session when they are there (one question: approve or hold); otherwise
-   post the card on #280. Record the approval on #280: who, when, and the
-   tip. Rows carry `rev3=census-ruling-<NAME>` from the start, so there is
+4. Get the approval from an independent reviewer: a model from the other
+   family than the one that wrote the change (Astra for a Claude author,
+   Opus or Fable for a Codex one), never the author itself. Give it the
+   card and the branch's diff against main on the amadan.net remote
+   (`origin` or `amadan`, as in the steps above). It gives a verdict for
+   every unit and every re-pinned envelope, citing the lines it read:
+   - a unit is compared with its recorded disposition and basis, which
+     the card lists;
+   - an envelope means every changed function in that package and what
+     it reaches, since an envelope re-pin is how the census sees reads its
+     scanner cannot attribute to a unit.
+
+   It escalates if the change lets root open, run, query or follow
+   anything it did not before from a path or input a tenant, an app or a
+   box agent can create, write or name; if it weakens a check, refusal,
+   validation, argument or environment the basis relies on; or if the
+   diff cannot settle either. Otherwise it approves. Record each verdict
+   on #280 with the reviewer and the tip. An escalation goes to the
+   census owner as a decision.
+   Rows carry `rev3=census-ruling-<NAME>` from the start, so there is
    nothing to flip afterwards and no second CI run.
+
+Why a reviewer and not an automatic pass: the classes count kinds of
+read, not where a read points, so a `body` change can aim an existing
+`Open` at a tenant-writable path. Someone other than the author has to
+read the diff, but it need not be the owner.
 
 The tool refuses decisions (`reads`, `new`, `removed`, `other`): a new
 kind of read can make a unit's disposition wrong, so it is the owner's
 call, not an approval. Write those rows by hand, following the overlays in the
 chain, and ask on #280 with the card attached; the census owner decides
 those. Nothing about the census's strength changes: every changed read is
-still named, digested and seen by a person before merge. The record-write
+still named, digested and read by someone other than its author before
+merge. The record-write
 census (9B8, the `*_census_test.go` inventories) still takes hand-written
 entries.
 

@@ -168,7 +168,7 @@ func TestCensusProposalClosesEveryApprovableChange(t *testing.T) {
 			t.Errorf("row does not name the ruling: %s", line)
 		}
 	}
-	for _, want := range []string{"census-ruling-wake-timing", "internal/a/a.go", "body", "sites", "+registry:Host", "internal/a", seal, p.Seal, "logs the wake's timing"} {
+	for _, want := range []string{"census-ruling-wake-timing", "internal/a/a.go", "body", "sites", "+registry:Host", "internal/a", seal, p.Seal, "logs the wake's timing", censusReviewQuestion, "Recorded dispositions"} {
 		if !strings.Contains(p.Card, want) {
 			t.Errorf("card lacks %q:\n%s", want, p.Card)
 		}
@@ -369,5 +369,16 @@ func TestCensusClassifiesAKeyWithASpace(t *testing.T) {
 	cs := classifyRootReads(got, inv, seal)
 	if len(cs) != 1 || cs[0].Class != censusBody || cs[0].Key != key {
 		t.Fatalf("changes = %+v, want one body for %q", cs, key)
+	}
+}
+
+// An envelope-only card still asks the reviewer for a verdict: a re-pin
+// is how the census sees reads it cannot attribute to a unit (Astra
+// review, census-astra-approvals P1).
+func TestCensusCardReviewsAnEnvelopeAlone(t *testing.T) {
+	cs := []censusChange{{Key: "internal/a", Class: censusEnvelope, OldHash: strings.Repeat("1", 64), NewHash: strings.Repeat("2", 64)}}
+	card := rootReadCard("x", cs, nil, strings.Repeat("3", 64), "")
+	if !strings.Contains(card, censusReviewQuestion) || !strings.Contains(card, "`internal/a`") {
+		t.Errorf("card:\n%s", card)
 	}
 }

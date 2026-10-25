@@ -6,8 +6,8 @@ package provision
 // the same reads in an edited body, or an envelope fingerprint that moved.
 // This file classifies each discrepancy, writes the overlay that closes the
 // approvable ones (rows, @legacy fingerprints, envelope re-pins, the seal,
-// the chain manifest line), and the approval card a person reads to
-// approve it. Changes that need a disposition (a new unit, a removed one,
+// the chain manifest line), and the approval card an independent reviewer
+// reads to approve it. Changes that need a disposition (a new unit, a removed one,
 // the scanner's field list) are decisions: it names them and writes
 // nothing.
 //
@@ -291,7 +291,7 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 		plain = append(plain, row)
 	}
 	header := []string{
-		fmt.Sprintf("# Census overlay %s, "+censusProposeMark+". %s, approved by the census owner before the merge; the approval card is docs/superpowers/notes/census-proposal-%s.md.", name, ruling, name),
+		fmt.Sprintf("# Census overlay %s, "+censusProposeMark+". %s, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-%s.md.", name, ruling, name),
 		fmt.Sprintf("# %d body, %d sites, %d envelope: each changed unit re-frozen at its existing disposition with its claim appended.", counts[censusBody], counts[censusSites], counts[censusEnvelope]),
 	}
 	overlay := strings.Join(append(append(append(header, frozen...), plain...), cover...), "\n") + "\n"
@@ -324,8 +324,10 @@ func censusDiscrepancies(got rootReadScan, inv rootReadInventory, seal string) [
 	return append(errs, checkRootReadDeclarations(got, inv)...)
 }
 
-// rootReadCard is what a person reads to approve the change. newSeal is
-// empty for a dry run (make census-card).
+// rootReadCard is what the reviewer reads to approve the change (AGENTS.md,
+// The census): someone other than the author, because the classes count
+// kinds of read, not where a read points. newSeal is empty for a dry run
+// (make census-card).
 func rootReadCard(name string, cs []censusChange, claims map[string]string, seal, newSeal string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Census approval: %s\n\n", name)
@@ -365,6 +367,16 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 	if len(envelopes) > 0 {
 		fmt.Fprintf(&b, "Envelopes re-pinned: %s.\n\n", strings.Join(envelopes, ", "))
 	}
+	if len(units) > 0 || len(envelopes) > 0 {
+		b.WriteString(censusReviewQuestion)
+	}
+	if len(units) > 0 {
+		b.WriteString("Recorded dispositions, which each change must still satisfy:\n\n")
+		for _, c := range units {
+			fmt.Fprintf(&b, "- `%s` `%s`: %s, task %s. Basis: %s\n", c.Before.File, c.Before.Unit, c.Before.Class, c.Before.Task, c.Before.Basis)
+		}
+		b.WriteString("\n")
+	}
 	if len(decisions) > 0 {
 		b.WriteString("Decisions (write their rows by hand and ask on #280):\n\n")
 		for _, c := range decisions {
@@ -386,6 +398,10 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 	}
 	return b.String()
 }
+
+// censusReviewQuestion is what the independent reviewer answers for the
+// approvals on a card (AGENTS.md, The census).
+const censusReviewQuestion = "Review: a model from the other family than the author reads the branch's diff against main on the amadan.net remote (`origin` or `amadan`, whichever points at amadan.net) and gives a verdict for every unit and every re-pinned envelope above. For a unit, compare the change with its recorded disposition and basis below; for an envelope, read every changed function in the package and what it reaches. Escalate if the change lets root open, run, query or follow anything it did not before from a path or input a tenant, an app or a box agent can create, write or name; if it weakens a check, refusal, validation, argument or environment the basis relies on; or if the diff cannot settle either. Otherwise approve. Record each verdict on #280 with the tip. An escalation goes to the census owner as a decision.\n\n"
 
 // censusProposeMark is in the first line of every overlay census-propose
 // writes: a re-run replaces only a file that carries it.
