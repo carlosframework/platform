@@ -19,6 +19,14 @@ const genHost = "bill-2.example.com"
 
 var genUnit = GenUnitName(genHost, 7)
 
+// genShow is startGen's one look at systemd: the unit's drop-in lines and
+// its host slice's tier, in one call.
+var genShow = "show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight " + genUnit + " " + SliceName(genHost)
+
+// genSliceAtTier is that call's second block for a slice already at the
+// default tier.
+const genSliceAtTier = "\nSlice=carlos.slice\nNeedDaemonReload=no\nMemoryMax=536870912\nMemoryHigh=483183819\nMemorySwapMax=536870912\nCPUWeight=100\nCPUQuotaPerSecUSec=1s\nIOWeight=100\n"
+
 // genTierShow is systemd's answer for the default tier's memory lines.
 const genTierShow = "MemoryMax=536870912\nMemoryHigh=483183819\nMemorySwapMax=536870912\n"
 
@@ -74,7 +82,7 @@ func TestGenStartWritesTheDropInChecksItThenStartsWithoutAReload(t *testing.T) {
 		t.Fatalf("exe app link = %q, %v", target, err)
 	}
 	want := strings.Join([]string{
-		"show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax " + genUnit,
+		genShow,
 		`set-property --runtime carlos-instances-bill\x2d2.example.com.slice MemoryMax=536870912 MemoryHigh=483183819 MemorySwapMax=536870912 CPUWeight=100 CPUQuota=100% IOWeight=100`,
 		"start " + genUnit,
 		"show -p InvocationID --value " + genUnit,
@@ -112,9 +120,9 @@ func TestGenStartReloadsWhenSystemdHoldsAStaleCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := strings.Join([]string{
-				"show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax " + genUnit,
+				genShow,
 				"daemon-reload",
-				"show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax " + genUnit,
+				genShow,
 			}, "\n")
 			if got := ctl.joined(); !strings.HasPrefix(got, want+"\n") || !strings.Contains(got, "\nstart "+genUnit) {
 				t.Errorf("calls =\n%s\nwant them to begin\n%s\nand then start", got, want)
@@ -775,5 +783,51 @@ func TestAbandonedGenStartResetsFailedOnlyAfterAProvenKill(t *testing.T) {
 	}
 	if strings.Contains(ctl.joined(), "reset-failed") {
 		t.Errorf("reset-failed after a failed kill:\n%s", ctl.joined())
+	}
+}
+
+// A cold start whose slice already carries the tier (it kept it from the
+// last generation: set-property --runtime lasts until a reboot) skips the
+// set-property: one systemctl call fewer on a wake. The same show read it.
+func TestGenStartSkipsTheTierWhenTheSliceAlreadyHasIt(t *testing.T) {
+	ctl := genCtl()
+	ctl.answers["show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax"] = "Slice=" + SliceName(genHost) + "\nNeedDaemonReload=no\n" + genTierShow + genSliceAtTier
+	_, sock, _ := genServer(t, ctl)
+	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err != nil {
+		t.Fatal(err)
+	}
+	if got := ctl.joined(); strings.Contains(got, "set-property") {
+		t.Errorf("the slice already had the tier but was set again:\n%s", got)
+	}
+}
+
+// Any one value off, or the slice missing from the answer, and the tier is
+// set as before.
+func TestGenStartSetsTheTierWhenTheSliceDiffers(t *testing.T) {
+	for name, block := range map[string]string{
+		"memory":         strings.Replace(genSliceAtTier, "MemoryMax=536870912", "MemoryMax=1073741824", 1),
+		"cpu quota":      strings.Replace(genSliceAtTier, "CPUQuotaPerSecUSec=1s", "CPUQuotaPerSecUSec=2s", 1),
+		"io weight":      strings.Replace(genSliceAtTier, "IOWeight=100", "IOWeight=[not set]", 1),
+		"no slice block": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctl := genCtl()
+			ctl.answers["show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax"] = "Slice=" + SliceName(genHost) + "\nNeedDaemonReload=no\n" + genTierShow + block
+			_, sock, _ := genServer(t, ctl)
+			if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err != nil {
+				t.Fatal(err)
+			}
+			if got := ctl.joined(); !strings.Contains(got, "set-property --runtime "+SliceName(genHost)) {
+				t.Errorf("the slice differs (%s) but the tier was not set:\n%s", name, got)
+			}
+		})
+	}
+}
+
+func TestCPUQuotaShowsAsSystemdShowsIt(t *testing.T) {
+	for pct, want := range map[int]string{50: "500ms", 100: "1s", 150: "1.500000s", 200: "2s", 250: "2.500000s"} {
+		if got := cpuQuotaShown(pct); got != want {
+			t.Errorf("cpuQuotaShown(%d) = %q, want %q (systemd 257)", pct, got, want)
+		}
 	}
 }

@@ -113,24 +113,51 @@ func (s *Server) slicePopulated(host string) bool {
 	return !strings.Contains(string(b), "populated 0")
 }
 
-// genDropInApplied reports whether systemd's view of unit is the drop-in
-// just written (GenDropIn). The unit's name fixes the host and generation,
-// and so every line of the drop-in but the tier's: the slice says systemd
-// read a drop-in at all, and the memory lines say it was this tier's.
-// NeedDaemonReload=no says no file changed since systemd loaded the unit,
-// though only by mtime, which is why the tier is checked as well (Astra
-// review: a reused, still-loaded generation and a clock that went back).
-// Any failure to answer is a no.
-func (s *Server) genDropInApplied(ctx context.Context, host, unit string, tier cgroup.Limit) (slice string, ok bool) {
-	out, err := s.Systemctl(ctx, "show", "-p", "Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax", unit)
+// genView is startGen's one look at systemd, a single show of the unit and
+// its host slice. applied reports whether systemd's view of unit is the
+// drop-in just written (GenDropIn). The unit's name fixes the host and
+// generation, and so every line of the drop-in but the tier's: the slice
+// says systemd read a drop-in at all, and the memory lines say it was this
+// tier's. NeedDaemonReload=no says no file changed since systemd loaded
+// the unit, though only by mtime, which is why the tier is checked as well
+// (Astra review: a reused, still-loaded generation and a clock that went
+// back). tierSet reports whether the slice already carries every value
+// setTier would give it, so a cold start can skip that call (wake latency,
+// pass 2c). Any failure to answer is a no to both.
+func (s *Server) genView(ctx context.Context, host, unit string, tier cgroup.Limit) (slice string, applied, tierSet bool) {
+	out, err := s.Systemctl(ctx, "show", "-p", "Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight", unit, SliceName(host))
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
-	m := parseShow(out)
+	blocks := strings.SplitN(strings.TrimLeft(out, "\n"), "\n\n", 2)
+	m := parseShow(blocks[0])
 	max := strconv.FormatInt(tier.MemoryMax, 10)
-	return m["Slice"], m["Slice"] == SliceName(host) && m["NeedDaemonReload"] == "no" &&
-		m["MemoryMax"] == max && m["MemorySwapMax"] == max &&
-		m["MemoryHigh"] == strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
+	high := strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
+	applied = m["Slice"] == SliceName(host) && m["NeedDaemonReload"] == "no" &&
+		m["MemoryMax"] == max && m["MemorySwapMax"] == max && m["MemoryHigh"] == high
+	if len(blocks) == 2 {
+		sl := parseShow(blocks[1])
+		sh := cgroup.SharesOf(tier)
+		tierSet = sl["MemoryMax"] == max && sl["MemorySwapMax"] == max && sl["MemoryHigh"] == high &&
+			sl["CPUWeight"] == strconv.Itoa(sh.CPUWeight) && sl["IOWeight"] == strconv.Itoa(sh.IOWeight) &&
+			sl["CPUQuotaPerSecUSec"] == cpuQuotaShown(sh.CPUQuotaPercent)
+	}
+	return m["Slice"], applied, tierSet
+}
+
+// cpuQuotaShown is CPUQuota=<pct>% as systemctl show prints its
+// CPUQuotaPerSecUSec (systemd 257): 500ms, 1s, 1.500000s. A format this
+// gets wrong only costs the set-property call it would have saved.
+func cpuQuotaShown(pct int) string {
+	usec := int64(pct) * 10000
+	switch {
+	case usec%1_000_000 == 0:
+		return strconv.FormatInt(usec/1_000_000, 10) + "s"
+	case usec < 1_000_000:
+		return strconv.FormatInt(usec/1000, 10) + "ms"
+	default:
+		return strconv.FormatFloat(float64(usec)/1e6, 'f', 6, 64) + "s"
+	}
 }
 
 // startGen is /start with a generation. The host slice is the parent (spec
@@ -180,20 +207,20 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	// straight away, so the next reference reads the drop-in fresh: the
 	// common case needs no reload, which on a small box was a third of the
 	// whole wake. The check is the same either way (genDropInApplied).
-	slice, applied := s.genDropInApplied(ctx, req.host, unit, req.tier)
+	slice, applied, tierSet := s.genView(ctx, req.host, unit, req.tier)
 	if !applied {
 		reloadStart := time.Now()
 		if out, err := s.Systemctl(ctx, "daemon-reload"); err != nil {
 			fail(http.StatusBadGateway, "daemon-reload: "+strings.TrimSpace(out+" "+err.Error()))
 			return
 		}
-		if slice, applied = s.genDropInApplied(ctx, req.host, unit, req.tier); !applied {
+		if slice, applied, tierSet = s.genView(ctx, req.host, unit, req.tier); !applied {
 			fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(slice)+")")
 			return
 		}
 		reload = time.Since(reloadStart).Round(time.Millisecond).String()
 	}
-	if !s.slicePopulated(req.host) {
+	if !s.slicePopulated(req.host) && !tierSet {
 		if err := s.setTier(ctx, req.host, req.tier); err != nil {
 			fail(http.StatusBadGateway, "set-property: "+err.Error())
 			return

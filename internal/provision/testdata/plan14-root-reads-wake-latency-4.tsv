@@ -1,0 +1,4 @@
+# Census overlay wake-latency-4, written by census-propose (#369). census-ruling-wake-latency-4, approved by the census owner before the merge; the approval card is docs/superpowers/notes/census-proposal-wake-latency-4.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/instancectl	c9d70004f78997724526ab2acdc80f4bdd1a6fe4621f911440ba1c2eb547c3a0
+@coverage	internal/release	e52b41652b566af823ceb76758edce99b7055eb6bed7df5945bf1d814e5acc73

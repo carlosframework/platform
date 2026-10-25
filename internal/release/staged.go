@@ -180,7 +180,7 @@ func VerifyStaged(id StagedIdentity) error {
 	if id.StagedPath == "" || id.Digest == "" {
 		return fmt.Errorf("%w: no retained path and digest for %q", ErrStagedCopyChanged, id.Version)
 	}
-	sum, err := FileSHA256(id.StagedPath)
+	sum, err := FileSHA256Cached(id.StagedPath)
 	if err != nil {
 		return fmt.Errorf("%w: %s: %v", ErrStagedCopyChanged, id.StagedPath, err)
 	}
