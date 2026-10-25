@@ -219,6 +219,16 @@ func (s *Server) handleAPIScheduleSet(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Plans 3b: a schedule may not run more often than the plan allows.
+	if err := s.checkSchedule(acct, app, sc); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: api schedule set %s/%s: plan: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	// ReadDeclaration already folds a genuine not-found into an empty,

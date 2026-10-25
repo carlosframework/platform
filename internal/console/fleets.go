@@ -179,7 +179,7 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("console: fleet create %s: plan: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not check this account's plan. Try again")
+		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
 		return
 	}
 	var req struct {

@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/schedule"
 )
 
 // Creation caps (plans-caps-packs spec §5.1, §8.1, §8.4; plans 3a). Every
@@ -233,7 +237,7 @@ func (s *Server) customDomainRefusal(acct *Account, host string) *doorRefusal {
 		if isPlanCap(err) {
 			return &doorRefusal{http.StatusConflict, err.Error()}
 		}
-		return &doorRefusal{http.StatusBadGateway, "could not check this account's plan. Try again"}
+		return &doorRefusal{http.StatusBadGateway, planCheckFailedCopy}
 	}
 	return nil
 }
@@ -287,4 +291,228 @@ func (s *Server) planPersonLock(addr string) func() {
 		return func() {}
 	}
 	return s.acctLocks.lock("person:" + addr)
+}
+
+// checkDaemon refuses a release that declares the daemon capability, which
+// keeps an app running all the time (plans 3b; spec §5.2).
+func (s *Server) checkDaemon(acct *Account, app string) error {
+	l, err := s.EffectiveLimits(acct)
+	if err != nil || l == nil {
+		return err
+	}
+	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
+		return err
+	}
+	return &planCapError{msg: capMessage("cli.cap.daemon")}
+}
+
+// checkDaemonRelease is checkDaemon for a release already shipped: a
+// daemon release shipped before plans were on must not be promoted onto
+// shared boxes under one (Astra plans-3b finding 2). A release without the
+// capability passes.
+func (s *Server) checkDaemonRelease(acct *Account, app string, m *release.Manifest) error {
+	if m == nil || m.Capabilities == nil || !m.Capabilities.Daemon {
+		return nil
+	}
+	return s.checkDaemon(acct, app)
+}
+
+// checkDaemonVersion is checkDaemonRelease for a version named by its
+// channel history, as a rollback target is (Astra plans-3b round 2
+// finding 2). It reads the manifest only when a plan applies to an app on
+// shared boxes, so with plans off a rollback depends on nothing it did not
+// before (round 3 finding 1).
+func (s *Server) checkDaemonVersion(ctx context.Context, acct *Account, app, version string) error {
+	l, err := s.EffectiveLimits(acct)
+	if err != nil || l == nil {
+		return err
+	}
+	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
+		return err
+	}
+	m, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version)
+	if err != nil {
+		return err
+	}
+	if m.Capabilities == nil || !m.Capabilities.Daemon {
+		return nil
+	}
+	return &planCapError{msg: capMessage("cli.cap.daemon")}
+}
+
+// planGuardError is a rollback guard that could not read what it checks.
+// Rollback wraps every hook failure in an AuthorizationError, so the doors
+// tell this apart from a deploy-scope refusal and answer it as a failed
+// plan check (round 3 finding 2).
+type planGuardError struct{ err error }
+
+func (e *planGuardError) Error() string { return e.err.Error() }
+func (e *planGuardError) Unwrap() error { return e.err }
+
+// rollbackDaemonGuard is the authorize hook a rollback door passes so the
+// daemon rule holds for the version the rollback actually writes. The door
+// checked the target it read, but the pointer can move before the write.
+// The hook runs after Rollback's own pointer read and before its
+// conditional write, so a pointer that moved in between fails that write,
+// and one that did not has the History[0] this re-read sees. nil when plans
+// are off or the app is on its own fleet.
+func (s *Server) rollbackDaemonGuard(ctx context.Context, acct *Account, app, channel string) (func(*release.Pipeline) error, error) {
+	l, err := s.EffectiveLimits(acct)
+	if err != nil || l == nil {
+		return nil, err
+	}
+	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
+		return nil, err
+	}
+	return func(*release.Pipeline) error {
+		cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
+		if err != nil {
+			return &planGuardError{err}
+		}
+		if len(cur.History) == 0 {
+			return nil // Rollback refuses this itself
+		}
+		m, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, cur.History[0])
+		if err != nil {
+			return &planGuardError{err}
+		}
+		if m.Capabilities == nil || !m.Capabilities.Daemon {
+			return nil
+		}
+		return &planCapError{msg: capMessage("cli.cap.daemon")}
+	}, nil
+}
+
+// bothAuthorize runs a then b, either of which may be nil.
+func bothAuthorize(a, b func(*release.Pipeline) error) func(*release.Pipeline) error {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	}
+	return func(p *release.Pipeline) error {
+		if err := a(p); err != nil {
+			return err
+		}
+		return b(p)
+	}
+}
+
+// checkAlwaysOnCreate refuses a new sidecar that would never sleep (its
+// app's manifest says hibernate:false) on shared boxes (plans 3b; Astra
+// plans-3b finding 3). A new sidecar of an app on its own fleet lands there.
+func (s *Server) checkAlwaysOnCreate(acct *Account, app string) error {
+	l, err := s.EffectiveLimits(acct)
+	if err != nil || l == nil {
+		return err
+	}
+	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
+		return err
+	}
+	return &planCapError{msg: capMessage("cli.cap.always_on")}
+}
+
+// checkAlwaysOn refuses settings that would keep an app's sidecars awake
+// for good (plans 3b; spec §5.2). On its own fleet an app may, but only once
+// every existing sidecar runs there too: placing an app does not move its
+// sidecar records (Astra plans-3b finding 4).
+func (s *Server) checkAlwaysOn(ctx context.Context, acct *Account, app string) error {
+	if err := s.checkAlwaysOnCreate(acct, app); !isPlanCap(err) {
+		if err != nil {
+			return err
+		}
+		if s.cfg.Releases == nil {
+			return nil
+		}
+		l, _ := s.EffectiveLimits(acct)
+		if l == nil {
+			return nil
+		}
+		recs, err := provision.ListSidecarRecordsStrict(ctx, s.cfg.Releases, acct.Sqid, app)
+		if err != nil {
+			return err
+		}
+		if len(recs) == 0 {
+			return nil
+		}
+		reg, err := openRegistry(s.cfg.Registry)
+		if err != nil {
+			return err
+		}
+		for _, rec := range recs {
+			own, err := ownsFleet(reg, acct, rec.Region)
+			if err != nil {
+				return err
+			}
+			if !own {
+				return &planCapError{msg: capMessage("cli.cap.always_on")}
+			}
+		}
+		return nil
+	}
+	return &planCapError{msg: capMessage("cli.cap.always_on")}
+}
+
+// checkSchedule refuses a schedule that would run more often than the
+// plan's minimum interval (plans 3b; spec §5.2). Cron lines are held to
+// their shortest gap between firings.
+func (s *Server) checkSchedule(acct *Account, app string, sc schedule.Schedule) error {
+	l, err := s.EffectiveLimits(acct)
+	if err != nil || l == nil || l.MinScheduleSeconds <= 0 {
+		return err
+	}
+	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
+		return err
+	}
+	shortest, err := sc.ShortestInterval()
+	if err != nil {
+		return err
+	}
+	if shortest < time.Duration(l.MinScheduleSeconds)*time.Second {
+		return &planCapError{msg: capMessage("cli.cap.schedule", l.MinScheduleSeconds/60)}
+	}
+	return nil
+}
+
+// onOwnBoxes reports whether app is placed on one of the account's own
+// fleets. Always-on work there costs the deployment nothing, so the
+// never-sleep and schedule checks pass for it (Paul, 2026-10-24: always-on
+// on your own boxes). New sidecars of a placed app inherit its fleet region;
+// existing ones keep theirs, which checkAlwaysOn reads. A console with no
+// registry has no fleets, so nothing it serves is on own boxes.
+func (s *Server) onOwnBoxes(acct *Account, app string) (bool, error) {
+	placement, err := s.store.AppPlacement(acct.ID, app)
+	if err != nil {
+		return false, err
+	}
+	if s.cfg.Registry == "" {
+		return false, nil
+	}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		return false, err
+	}
+	if placement == "" {
+		if placement, err = s.appPlacement(reg, acct, app); err != nil {
+			return false, err
+		}
+	}
+	return ownsFleet(reg, acct, placement)
+}
+
+// ownsFleet reports whether placement names a fleet acct itself owns. The
+// "fleet/<name>" shape alone proves nothing: fleet names are one namespace
+// across accounts, so an unknown or foreign fleet is shared boxes as far as
+// a plan is concerned (Astra plans-3b finding 5).
+func ownsFleet(reg consoleRegistry, acct *Account, placement string) (bool, error) {
+	name, ok := registry.FleetPlacement(placement)
+	if !ok {
+		return false, nil
+	}
+	f, err := reg.GetFleet(name)
+	if err != nil {
+		return false, err
+	}
+	return f != nil && f.Account == acct.Sqid, nil
 }

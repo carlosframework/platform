@@ -4532,8 +4532,19 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Invalid version.")
 		return
 	}
-	if _, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version); err != nil {
+	man, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version)
+	if err != nil {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
+		return
+	}
+	if err := s.checkDaemonRelease(acct, app, man); err != nil {
+		var planCap *planCapError
+		if errors.As(err, &planCap) {
+			back("err", planCap.Browser())
+			return
+		}
+		log.Printf("console: promote %s/%s: plan: %v", acct.Sqid, app, err)
+		back("err", planCheckFailedCopy)
 		return
 	}
 	// Which gate this promotion meets is the pipeline's answer (release
@@ -4798,6 +4809,16 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	if err := s.checkDaemonVersion(ctx, acct, app, target); err != nil {
+		var planCap *planCapError
+		if errors.As(err, &planCap) {
+			back("err", planCap.Browser())
+			return
+		}
+		log.Printf("console: rollback %s/%s: plan: %v", acct.Sqid, app, err)
+		back("err", planCheckFailedCopy)
+		return
+	}
 	if !confirmed(r) {
 		s.confirmRollback(w, r, addr, raw, acct, role, app, channel, cur.Version, target)
 		return
@@ -4854,7 +4875,24 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
+	guard, gerr := s.rollbackDaemonGuard(ctx, acct, app, channel)
+	if gerr != nil {
+		log.Printf("console: rollback %s/%s: plan: %v", acct.Sqid, app, gerr)
+		back("err", planCheckFailedCopy)
+		return
+	}
+	if err := release.RootSigner(s.cfg.Key).RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, guard); err != nil {
+		var planCap *planCapError
+		if errors.As(err, &planCap) {
+			back("err", planCap.Browser())
+			return
+		}
+		var ge *planGuardError
+		if errors.As(err, &ge) {
+			log.Printf("console: rollback %s/%s: plan: %v", acct.Sqid, app, ge.err)
+			back("err", planCheckFailedCopy)
+			return
+		}
 		log.Printf("console: rollback %s %s: %v", app, channel, err)
 		back("err", "Rollback failed: "+err.Error())
 		return
@@ -5122,8 +5160,19 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if _, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version); err != nil {
+	man, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version)
+	if err != nil {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
+		return
+	}
+	if err := s.checkDaemonRelease(acct, app, man); err != nil {
+		var planCap *planCapError
+		if errors.As(err, &planCap) {
+			back("err", planCap.Browser())
+			return
+		}
+		log.Printf("console: canary %s/%s: plan: %v", acct.Sqid, app, err)
+		back("err", planCheckFailedCopy)
 		return
 	}
 	// New means new: an existing canary is promoted to (releases table) or

@@ -329,6 +329,17 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusBadGateway, "could not create the sidecar — try again")
 		return
 	}
+	if m.Hibernate != nil && !*m.Hibernate {
+		if err := s.checkAlwaysOnCreate(acct, app); err != nil {
+			if isPlanCap(err) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+				return
+			}
+			log.Printf("console: api sidecars create %s/%s: plan: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
+			return
+		}
+	}
 	// The leftover-replica rail (#199, createleftovers.go): a sidecar's host
 	// is derived from its name, so a name reused after a delete lands on the
 	// deleted sidecar's replica. Refused, after every validation above.
@@ -605,6 +616,20 @@ func (s *Server) handleAPISidecarEnable(w http.ResponseWriter, r *http.Request) 
 	// swallow an operator's store-mode write landing in the same window,
 	// which is exactly the pool/regions policy this door promises not to
 	// touch.
+	// Plans 3b: no plan offers workers that never sleep. Only a request that
+	// asks for hibernate:false is refused; one that omits the field leaves an
+	// existing manifest as it was.
+	if req.Hibernate != nil && !*req.Hibernate {
+		if err := s.checkAlwaysOn(ctx, acct, app); err != nil {
+			if isPlanCap(err) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+				return
+			}
+			log.Printf("console: api sidecars enable %s/%s: plan: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
+			return
+		}
+	}
 	m, etag, err := provision.GetSidecarManifestETag(ctx, s.cfg.Releases, acct.Sqid, app)
 	switch {
 	case errors.Is(err, os.ErrNotExist):

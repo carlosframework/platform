@@ -395,6 +395,40 @@ func ListSidecarRecords(ctx context.Context, s release.Store, acct, app string, 
 	return recs, truncated, nil
 }
 
+// ListSidecarRecordsStrict lists every one of an app's sidecar records,
+// with no cap, and fails on any record it cannot read or parse. A record
+// deleted between the list and its read is skipped. It is for decisions
+// that must see every worker: plans 3b grants always-on on an app's own
+// fleet only once each sidecar is there, and a skipped record would be a
+// worker nobody checked (Astra plans-3b round 2 finding 1).
+func ListSidecarRecordsStrict(ctx context.Context, s release.Store, acct, app string) ([]SidecarRecord, error) {
+	prefix := SidecarsPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	var recs []SidecarRecord
+	for _, key := range keys {
+		rest, ok := strings.CutPrefix(key, prefix)
+		if !ok || rest == "" || strings.Contains(rest, "/") {
+			continue
+		}
+		name, ok := strings.CutSuffix(rest, ".json")
+		if !ok || name == "" {
+			continue
+		}
+		rec, err := GetSidecarRecord(ctx, s, acct, app, name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		recs = append(recs, *rec)
+	}
+	return recs, nil
+}
+
 // DeleteSidecarRecord retires a sidecar's provisioning authorization. Object
 // deletion only; Store's Delete is idempotent, so retiring an already-gone
 // record is not an error.

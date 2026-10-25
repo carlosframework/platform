@@ -843,8 +843,18 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if _, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version); err != nil {
+	man, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version)
+	if err != nil {
 		jsonError(w, http.StatusNotFound, "Version "+version+" is not a shipped release of "+app+".")
+		return
+	}
+	if err := s.checkDaemonRelease(acct, app, man); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: api promote %s/%s: plan: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
 		return
 	}
 	// The pipeline is read ONCE, for the gate below and for the held answer
@@ -1174,6 +1184,15 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	if err := s.checkDaemonVersion(ctx, acct, app, target); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		log.Printf("console: api rollback %s/%s: plan: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
+		return
+	}
 	// Rollback moves the same pointer promote moves, so it wears the same
 	// service refusal — a credential barred from promoting the control plane
 	// must not reach the identical effect through the other verb.
@@ -1225,7 +1244,23 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		signer = sg
 		authorize = deployScopeAuthorize(p, channel)
 	}
-	if err := signer.RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, authorize); err != nil {
+	guard, gerr := s.rollbackDaemonGuard(ctx, acct, app, channel)
+	if gerr != nil {
+		log.Printf("console: api rollback %s/%s: plan: %v", acct.Sqid, app, gerr)
+		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
+		return
+	}
+	if err := signer.RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, bothAuthorize(authorize, guard)); err != nil {
+		if isPlanCap(err) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+			return
+		}
+		var ge *planGuardError
+		if errors.As(err, &ge) {
+			log.Printf("console: api rollback %s/%s: plan: %v", acct.Sqid, app, ge.err)
+			jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
+			return
+		}
 		var ae *release.AuthorizationError
 		if errors.As(err, &ae) {
 			s.writeDeployRefusal(w, ae.Err)
@@ -2007,6 +2042,19 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		if err := caps.ValidCapabilities(app, declared); err != nil {
 			jsonError(w, http.StatusBadRequest, capsRefusal(err))
 			return
+		}
+		// Plans 3b: a daemon never sleeps, and every plan's apps do. Before
+		// the identical-reship short-circuit, so a re-ship cannot slip past.
+		if declared.Daemon {
+			if err := s.checkDaemon(acct, app); err != nil {
+				if isPlanCap(err) {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
+					return
+				}
+				log.Printf("console: api ship %s/%s: plan: %v", acct.Sqid, app, err)
+				jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
+				return
+			}
 		}
 	}
 	if refuseBadSwap(w, meta.Swap) {

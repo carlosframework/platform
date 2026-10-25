@@ -542,6 +542,21 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 			return "", staleProposal(aerr.Error())
 		}
 	}
+	// A daemon release waiting in a proposal meets the plan as it stands at
+	// execution, not at propose time (Astra plans-3b finding 2). Rollbacks
+	// too: the target need be on no channel now (round 2 finding 2). A retry
+	// only renews the version the channel already serves.
+	// With plans off this reads nothing (checkDaemonVersion).
+	if !p.Retry {
+		if cerr := s.checkDaemonVersion(ctx, acct, app, p.Version); cerr != nil {
+			var planCap *planCapError
+			if errors.As(cerr, &planCap) {
+				return "", errors.New(planCap.Browser())
+			}
+			log.Printf("console: execute promote %s/%s: plan: %v", acct.Sqid, app, cerr)
+			return "", errors.New(planCheckFailedCopy)
+		}
+	}
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, p.Version,
 		release.PromoteOptions{Actor: actor, Hotfix: p.Hotfix, Retry: p.Retry})
 	if err != nil {
