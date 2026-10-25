@@ -31,6 +31,9 @@ type planLimitsSnapshot struct {
 	// throttle is each account's plan throttle as published (plans 4c);
 	// readers check Active, so an expired one slows nothing.
 	throttle map[string]plans.Throttle
+	// disabled is each account's turned-off hosts as published (plans 4d),
+	// lower case.
+	disabled map[string]map[string]bool
 }
 
 var planLimits atomic.Pointer[planLimitsSnapshot]
@@ -90,7 +93,8 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 		return
 	}
 	prev := planLimits.Load()
-	next := &planLimitsSnapshot{byAccount: map[string]plans.Limits{}, throttle: map[string]plans.Throttle{}}
+	next := &planLimitsSnapshot{byAccount: map[string]plans.Limits{}, throttle: map[string]plans.Throttle{},
+		disabled: map[string]map[string]bool{}}
 	seen := map[string]bool{}
 	failed := false
 	for _, rt := range routes {
@@ -114,11 +118,21 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 				if th, ok := prev.throttle[sqid]; ok {
 					next.throttle[sqid] = th
 				}
+				if d, ok := prev.disabled[sqid]; ok {
+					next.disabled[sqid] = d
+				}
 			}
 		case rec != nil:
 			next.byAccount[sqid] = rec.Limits
 			if rec.Throttle != nil {
 				next.throttle[sqid] = *rec.Throttle
+			}
+			if len(rec.Disabled) > 0 {
+				set := make(map[string]bool, len(rec.Disabled))
+				for _, h := range rec.Disabled {
+					set[strings.ToLower(h)] = true
+				}
+				next.disabled[sqid] = set
 			}
 		}
 	}
@@ -222,3 +236,37 @@ func planMaxRunFor(rt registry.Route) time.Duration {
 	}
 	return 0
 }
+
+// planDisabledFor is whether a lapse turned off what a request reaches
+// (plans 4d): plans on, the route's account has a record, and the route's
+// own host or the request host is on its turned-off list, exactly or by
+// "*."+parent(host) for a catch-all. Only the route's own account's list
+// counts. Anything else is false: a box that cannot tell serves (spec §7).
+func planDisabledFor(rt registry.Route, host string) bool {
+	snap := planLimits.Load()
+	if snap == nil {
+		return false
+	}
+	set := snap.disabled[release.RouteAccount(rt)]
+	if len(set) == 0 {
+		return false
+	}
+	if set[strings.ToLower(rt.Host)] {
+		return true
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return false
+	}
+	if set[host] {
+		return true
+	}
+	if _, parent, ok := strings.Cut(host, "."); ok && strings.Contains(parent, ".") {
+		return set["*."+parent]
+	}
+	return false
+}
+
+// planDisabledRoute is the activator's turned-off hook (plans 4d):
+// planDisabledFor asked about the route's own host.
+func planDisabledRoute(rt registry.Route) bool { return planDisabledFor(rt, rt.Host) }

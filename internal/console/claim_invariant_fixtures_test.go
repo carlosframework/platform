@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -803,6 +804,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /a/{sqid}/fleet/byo":                                 claimRead("renders bring-your-own-box instructions"),
 	"route GET /a/{sqid}/fleets/{fleet}":                            claimRead("renders one fleet's boxes and placements"),
 	"route GET /a/{sqid}/settings":                                  claimRead("renders account settings"),
+	"route GET /a/{sqid}/plan/keep":                                 claimRead("renders the keep page (plans 4d) from the plan row, lapse items and an inventory read; writes nothing"),
 	"route GET /a/{sqid}/team":                                      claimRead("renders members and invites"),
 	"route GET /a/{sqid}/trash":                                     claimRead("lists trashed apps; purge is the trash/delete door"),
 	"route GET /a/{sqid}/{$}":                                       claimRead("renders the account home"),
@@ -1028,6 +1030,27 @@ var claimFixtures = map[string]claimFixture{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.trash(t, "titogo") },
 		do:    claimForm("/a/bab/trash/restore", "app", "titogo"),
+	}},
+
+	// Plans 4d: an owner's keep choice is a lapse item on each chosen app.
+	"route POST /a/{sqid}/plan/keep": {door: &claimDoor{
+		apps:  claimRefs("bab/kass"),
+		setup: claimWorldLapse,
+		do:    claimKeepKass,
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			items, err := cx.st.LapseItems(OpsAccountID)
+			if err != nil {
+				return err.Error()
+			}
+			kept := false
+			for _, it := range items {
+				kept = kept || (it.App == "kass" && it.Kind == lapseApp && it.Keep)
+			}
+			if kept != open {
+				return fmt.Sprintf("kass kept = %v, want %v", kept, open)
+			}
+			return ""
+		},
 	}},
 
 	// ---- POST: browser, app level ----
@@ -2117,4 +2140,14 @@ func (cx *claimCase) readyClaims(t *testing.T) {
 		}
 		cx.settleRegistrations(t, record.Holder.Account, record.Holder.App)
 	}
+}
+
+// claimKeepKass posts the keep page with kass ticked, naming the
+// incarnation the page showed (Astra plans-4d finding 7).
+func claimKeepKass(t *testing.T, cx *claimCase) int {
+	created, err := cx.st.LiveAppsCreated(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cx.form(t, "/a/bab/plan/keep", "keep", "app:kass@"+strconv.FormatInt(created["kass"].Unix(), 10))
 }

@@ -238,3 +238,25 @@ func TestExpiredPeriodIsNotDueOrShown(t *testing.T) {
 		t.Errorf("current row not shown: %v", got)
 	}
 }
+
+func TestLeftoverLevels(t *testing.T) {
+	for _, c := range []struct {
+		cap         capID
+		used, limit int64
+		want        capLevel
+	}{
+		{capSidecars, 0, 1, levelOK}, {capSidecars, 1, 1, levelOver}, {capSidecars, 4, 5, levelOver},
+		{capSidecars, 400, 1, levelOver}, {capCustomDomains, 0, 0, levelOK}, {capCustomDomains, 2, 0, levelOver},
+	} {
+		st := evaluateCap(nil, c.cap, c.used, c.limit, planNow)
+		if st.Level != c.want {
+			t.Errorf("%s used %d limit %d = %s, want %s", c.cap, c.used, c.limit, st.Level, c.want)
+		}
+		if st.Level.over() && (!st.GraceEnds.Equal(planNow.Add(7*24*time.Hour)) || st.Period != "") {
+			t.Errorf("%s: grace ends %v period %q, want planNow+7d and no period", c.cap, st.GraceEnds, st.Period)
+		}
+	}
+	if !leftoverCap(capSidecars) || !leftoverCap(capCustomDomains) || leftoverCap(capRunningThings) {
+		t.Fatal("leftoverCap classifies wrongly")
+	}
+}

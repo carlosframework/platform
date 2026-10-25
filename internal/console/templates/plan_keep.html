@@ -1,0 +1,26 @@
+{{define "plan_keep"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+<h1>{{.PlanKeep.Title}}</h1>
+{{with .PlanKeep}}
+{{if .Nothing}}<p>{{.Nothing}}</p>{{else}}
+<p>{{.Intro}}</p>
+<form method="post" action="{{$.Base}}/plan/keep">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <div class="tablewrap">
+  <table>
+    {{range .Rows}}
+    <tr>
+      <td><input type="checkbox" id="keep-{{.Value}}" name="keep" value="{{.Value}}"{{if .Keep}} checked{{end}}></td>
+      <td><label for="keep-{{.Value}}">{{if .Indent}}&nbsp;&nbsp;{{end}}{{.Name}}</label></td>
+      <td>{{.Created}}</td>
+      <td>{{.State}}</td>
+    </tr>
+    {{end}}
+  </table>
+  </div>
+  <button type="submit">{{.Save}}</button>
+</form>
+{{end}}
+{{end}}
+{{template "bottom" .}}{{end}}

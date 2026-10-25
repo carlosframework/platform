@@ -93,6 +93,7 @@ func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, n
 		Limits:    limits,
 		IssuedAt:  now.UTC().Truncate(time.Second),
 		Throttle:  row.Throttle,
+		Disabled:  row.Disabled,
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		cur, etag, err := plans.GetLimits(ctx, s.cfg.Releases, row.Sqid)

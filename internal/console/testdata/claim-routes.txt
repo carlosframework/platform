@@ -32,6 +32,7 @@ route GET /a/{sqid}/apps/{app}/settings/{section}
 route GET /a/{sqid}/fleet
 route GET /a/{sqid}/fleet/byo
 route GET /a/{sqid}/fleets/{fleet}
+route GET /a/{sqid}/plan/keep
 route GET /a/{sqid}/settings
 route GET /a/{sqid}/team
 route GET /a/{sqid}/trash
@@ -158,6 +159,7 @@ route POST /a/{sqid}/invite
 route POST /a/{sqid}/invite/revoke
 route POST /a/{sqid}/members/remove
 route POST /a/{sqid}/members/transfer
+route POST /a/{sqid}/plan/keep
 route POST /a/{sqid}/services/new
 route POST /a/{sqid}/services/revoke
 route POST /a/{sqid}/services/rotate

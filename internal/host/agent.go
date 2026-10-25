@@ -512,6 +512,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// answers 0 and every window is the box's own.
 		svc.SetIdleFor(planIdleFor)
 		svc.SetMaxRunFor(planMaxRunFor) // plans 4c: the continuous-awake ceiling
+		// Plans 4d: what a lapse turned off is never woken, and stops.
+		svc.SetDisabledFor(planDisabledRoute)
 		// Settings spec §4.2: before any process runs a build against an
 		// instance's database, the build state names it, under the lease. A
 		// store that failed to start refuses every spawn (never "run
@@ -961,6 +963,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// becomes awake-throttled.
 		e.SetPlanThrottleFor(planThrottleFor)
 		e.SetPlanGovernedFor(planGoverned)
+		// What a lapse turned off (plans 4d), from the same snapshot: those
+		// hosts get the disabled page.
+		e.SetPlanDisabledFor(planDisabledFor)
 		closeUpgrades := func(sqid string) {
 			if n := e.CloseAccountUpgrades(sqid); n > 0 {
 				log.Printf("agent: plan throttle: closed %d open connection(s) of account %s", n, sqid)

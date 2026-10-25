@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -301,5 +302,55 @@ func TestPlanChangeClearsTheThrottle(t *testing.T) {
 	}
 	if row, _ := fx.st.AccountPlan(acct.ID); row.Throttle != nil {
 		t.Fatalf("throttle survived a plan change: %+v", row.Throttle)
+	}
+}
+
+func TestSetAccountDisabledBumpsRevisionOnChange(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct := planAccount(t, fx, 501)
+	if changed, err := fx.st.SetAccountDisabled(acct.ID, []string{"b.example.com"}, planNow); err != nil || changed {
+		t.Fatalf("no row yet = %v, %v, want (false, nil)", changed, err)
+	}
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := fx.st.AccountPlan(acct.ID)
+	if changed, err := fx.st.SetAccountDisabled(acct.ID, []string{"b.example.com", "A.example.com", "b.example.com"}, planNow); err != nil || !changed {
+		t.Fatalf("set = %v, %v", changed, err)
+	}
+	row, _ := fx.st.AccountPlan(acct.ID)
+	if row.Revision != before.Revision+1 || !reflect.DeepEqual(row.Disabled, []string{"a.example.com", "b.example.com"}) {
+		t.Fatalf("row after set = rev %d disabled %v", row.Revision, row.Disabled)
+	}
+	if changed, err := fx.st.SetAccountDisabled(acct.ID, []string{"a.example.com", "b.example.com"}, planNow); err != nil || changed {
+		t.Fatalf("same set again = %v, %v, want unchanged", changed, err)
+	}
+	if again, _ := fx.st.AccountPlan(acct.ID); again.Revision != row.Revision {
+		t.Fatalf("revision moved on an unchanged set: %d -> %d", row.Revision, again.Revision)
+	}
+	if changed, err := fx.st.SetAccountDisabled(acct.ID, nil, planNow); err != nil || !changed {
+		t.Fatalf("clear = %v, %v", changed, err)
+	}
+	var raw string
+	if err := fx.st.db.QueryRow(`SELECT disabled FROM account_plans WHERE account_id = ?`, acct.ID).Scan(&raw); err != nil || raw != "" {
+		t.Fatalf("cleared column = %q, %v, want \"\"", raw, err)
+	}
+	if cleared, _ := fx.st.AccountPlan(acct.ID); cleared.Disabled != nil {
+		t.Fatalf("cleared row = %v", cleared.Disabled)
+	}
+}
+
+func TestPublishCarriesDisabled(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	acct := planAccount(t, fx, 501)
+	fx.srv.planLimitsPass(context.Background(), planNow)
+	if _, err := fx.st.SetAccountDisabled(acct.ID, []string{"shop.example.com"}, planNow); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.planLimitsPass(context.Background(), planNow.Add(time.Minute))
+	r, _ := readLimits(t, fx, acct.Sqid)
+	if r == nil || !reflect.DeepEqual(r.Disabled, []string{"shop.example.com"}) {
+		t.Fatalf("published record = %+v", r)
 	}
 }

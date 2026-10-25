@@ -92,3 +92,32 @@ The slowdown is a plan stage, not abuse protection, so it applies whatever `CARL
 The account banner and the CLI warning line say which stage is in force.
 
 The console also records when an owner actually received notice: an email that was accepted for delivery, an owner viewing an account page with the banner, or an owner's CLI printing the warning. Apart from the ceilings above (email, storage and bandwidth at twice their limits), whatever acts after grace starts only once grace has ended and an owner received notice at least 3 days earlier. So an account nobody has heard from is never cut off for anything short of a ceiling.
+
+## When a plan lapses
+
+When a paid account's limits fall, what the smaller plan no longer covers is turned off after a grace period. This happens when a plan change moves an account from a paid plan, or from any pack, to limits that are lower for apps and instances running, workers per app, custom domains, fleets or the shortest schedule. A downgrade, a lapsed subscription and a pack taken away all count. Two things never start it:
+
+- an account that never paid, even if it is over its limits. It gets the warnings above and new apps are refused, and nothing is turned off;
+- a sponsored account. Making an account sponsored turns back on anything a lapse turned off.
+
+Editing the catalog so a plan gets smaller does not start a lapse either. Change the accounts you mean one at a time.
+
+Each fall starts 7 days of grace, with the same notice rule as above: nothing is turned off until grace has ended and an owner received notice at least 3 days earlier. During grace everything keeps working. After it, these are turned off:
+
+- apps and instances beyond the plan's count, newest first, unless an owner chose which stay. Turning an app off turns off all its instances and workers;
+- workers beyond the per-app count, newest first within each app;
+- every custom domain, on a plan without custom domains. The platform address of an instance that is still covered keeps working.
+
+Turned-off apps and instances still count toward the plan's limit, so new ones stay refused until the account deletes something or the plan grows. Deleting something brings the next turned-off thing back on within the hour.
+
+A visitor to a turned-off site gets a plain page with a 503 status, marked not to be indexed. It says the site is not available and that the owner can sign in to find out why. It says nothing about plans or payment. A turned-off instance or worker is never woken: not by a request, a schedule or a scheduled run. One that was running stops at the next check. A move between regions still works.
+
+Settings and data are kept. A custom domain stays attached, so nobody else can claim it, and its certificate keeps renewing. `carlos db pull` and `carlos db query` still work on a turned-off instance, because they read the copy the platform keeps, not the instance itself. The copy is as recent as the instance's last sync before it stopped.
+
+Owners choose which apps, instances and workers stay on the account's keep page, `/a/<account>/plan/keep`, linked from the banner. Keeping an instance keeps its app, and the choice can be changed at any time. A change takes effect at once: whatever it turns back on, and whatever it now turns off if grace is over.
+
+The account's owners get one email when something is turned off and then one a week, listing what is off and linking the keep page. The banner and the CLI warning line say the same.
+
+Paying again turns everything back on straight away. The console records the change in the same request, and each box picks it up on its next check, within about five minutes. A further fall while things are off keeps what is already off and gives anything new its own 7 days.
+
+`CARLOS_PLAN_LIMITS=off` on a box turns this off there, with every other plan limit: that box serves everything it hosts. So does a box that has never read the account's limits.

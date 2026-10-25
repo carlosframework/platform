@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/plans"
@@ -41,18 +43,33 @@ type AccountPlanRow struct {
 	UpdatedAt         time.Time
 	// Throttle is the account's plan throttle (plans 4c); nil for none.
 	Throttle *plans.Throttle
+	// LapseSince is when the account's limits last fell from a paid
+	// assignment (plans 4d); zero for no lapse.
+	LapseSince time.Time
+	// Disabled lists the hosts a lapse turned off, sorted; nil for none.
+	Disabled []string
 }
 
 const accountPlanColumns = `p.account_id, a.sqid, p.plan, p.packs, p.source, p.sponsored, p.reason,
- p.revision, p.published_revision, p.published_catalog, p.updated_by, p.updated_at, p.throttle`
+ p.revision, p.published_revision, p.published_catalog, p.updated_by, p.updated_at, p.throttle,
+ p.lapse_since, p.disabled`
 
 func scanAccountPlan(sc interface{ Scan(...any) error }) (*AccountPlanRow, error) {
 	var r AccountPlanRow
-	var packs, sponsored, throttle string
-	var updated int64
+	var packs, sponsored, throttle, disabled string
+	var updated, lapse int64
 	if err := sc.Scan(&r.AccountID, &r.Sqid, &r.Plan, &packs, &r.Source, &sponsored, &r.Reason,
-		&r.Revision, &r.PublishedRevision, &r.PublishedCatalog, &r.UpdatedBy, &updated, &throttle); err != nil {
+		&r.Revision, &r.PublishedRevision, &r.PublishedCatalog, &r.UpdatedBy, &updated, &throttle,
+		&lapse, &disabled); err != nil {
 		return nil, err
+	}
+	if lapse != 0 {
+		r.LapseSince = time.Unix(lapse, 0)
+	}
+	if disabled != "" {
+		if err := json.Unmarshal([]byte(disabled), &r.Disabled); err != nil {
+			return nil, err
+		}
 	}
 	if throttle != "" {
 		r.Throttle = &plans.Throttle{}
@@ -218,4 +235,53 @@ func (s *Store) SetAccountThrottle(accountID int64, t *plans.Throttle, now time.
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// MarkLapse records that the account's limits fell from a paid assignment
+// at now (plans 4d). Each fall moves it.
+func (s *Store) MarkLapse(accountID int64, now time.Time) error {
+	_, err := s.db.Exec(`UPDATE account_plans SET lapse_since = ? WHERE account_id = ?`, now.Unix(), accountID)
+	return err
+}
+
+// ClearLapse ends the account's lapse: nothing is turned off and nothing
+// it runs is beyond its limits any more.
+func (s *Store) ClearLapse(accountID int64) error {
+	_, err := s.db.Exec(`UPDATE account_plans SET lapse_since = 0 WHERE account_id = ? AND lapse_since <> 0`, accountID)
+	return err
+}
+
+// SetAccountDisabled stores the hosts a lapse turned off (lower case,
+// sorted, deduped; none clears it) and bumps the revision so the publish
+// pass carries them to the boxes. An unchanged list writes nothing. An
+// account with no plan row is (false, nil).
+func (s *Store) SetAccountDisabled(accountID int64, hosts []string, now time.Time) (bool, error) {
+	val, err := disabledColumn(hosts)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.db.Exec(`UPDATE account_plans SET disabled = ?, revision = revision + 1, updated_at = ?
+ WHERE account_id = ? AND disabled <> ?`, val, now.Unix(), accountID, val)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// disabledColumn is hosts as the disabled column stores them.
+func disabledColumn(hosts []string) (string, error) {
+	set := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			set = append(set, h)
+		}
+	}
+	slices.Sort(set)
+	set = slices.Compact(set)
+	if len(set) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(set)
+	return string(b), err
 }

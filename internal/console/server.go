@@ -880,6 +880,13 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	// lapseBeforeConverge, when set (tests only), runs inside the account's
+	// grace pass just before the lapse converges (plans 4d, Astra finding 1).
+	lapseBeforeConverge func()
+	// lapseLocks serialises, per account, everything that changes what a
+	// lapse turns off (plans 4d, Astra finding 1): a plan change, the grace
+	// pass's convergence and a keep save. Account id to *sync.Mutex.
+	lapseLocks        sync.Map
 	claimLossPageMu   sync.Mutex
 	claimLossPageDone chan struct{}
 
@@ -1538,6 +1545,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /a/{sqid}/settings", s.handleAccountSettings)
 	s.registerRoute("POST /a/{sqid}/errors/level", s.handleAccountErrorLevel)
 	s.registerRoute("POST /a/{sqid}/analytics/setting", s.handleAccountAnalyticsSetting)
+	// Plans 4d: owners choose what stays after a lapse (planlapse_keep.go).
+	s.registerRoute("GET /a/{sqid}/plan/keep", s.handlePlanKeep)
+	s.registerRoute("POST /a/{sqid}/plan/keep", s.handlePlanKeepSave)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
@@ -1924,6 +1934,11 @@ type page struct {
 	// PlanNotices are the account's plan warnings (plans 4a), one banner
 	// line each; nil when plans are off or nothing is near a limit.
 	PlanNotices []string
+	// PlanKeepURL links an owner of a lapsed account to the keep page
+	// (plans 4d), with PlanKeepLink as its words; "" for none.
+	PlanKeepURL, PlanKeepLink string
+	// PlanKeep is the keep page's body (plans 4d).
+	PlanKeep *planKeepView
 	// planSeen are the over rows behind PlanNotices when the viewer owns
 	// the account; render records them as notice once the page is written.
 	planSeen   []capState
@@ -3410,6 +3425,10 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 	p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, acct))
 	p.PlanNotices, p.planSeen = s.planBanner(acct, role, time.Now())
 	p.planAcctID = acct.ID
+	if role == RoleOwner && s.planKeepOffered(acct) {
+		p.PlanKeepURL = "/a/" + url.PathEscape(acct.Sqid) + "/plan/keep"
+		p.PlanKeepLink = planKeepCopy["keep.link"]
+	}
 	return p
 }
 

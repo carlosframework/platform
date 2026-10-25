@@ -55,4 +55,40 @@ var planNoticeCopy = map[string]string{
 	"cli.bandwidth_throttled":    "this account's apps are served more slowly until the month ends or the plan grows: it has used %s",
 	"banner.awake_throttled":     "This account's apps are served more slowly and put to sleep after 15 minutes awake until the month ends or the plan grows: %s. Open live connections (WebSockets) are closed.",
 	"cli.awake_throttled":        "this account's apps are served more slowly and put to sleep after 15 minutes awake until the month ends or the plan grows: %s. open live connections are closed",
+	// Plans 4d: what a lapse turned off and back on, for the audit log.
+	// Approved by delegation (Luna,
+	// docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4D1.md), as are the
+	// plans 4d strings below and planKeepCopy.
+	"audit.turned_off":            "plan: %s turned off because %s",
+	"audit.turned_on":             "plan: %s turned back on",
+	"audit.reason.running_things": "the plan covers %d apps and instances",
+	"audit.reason.sidecars":       "the plan covers %d workers per app",
+	"audit.reason.custom_domains": "the plan does not include custom domains",
+	// Plans 4d: a lapse in grace, and what it turned off.
+	"usage.sidecars":       "%d above the per-app worker limit of %d",
+	"usage.custom_domains": "%d custom domains, all of which this plan does not include",
+	"banner.lapse_grace":   "This account's plan no longer covers %s. On %s, anything not covered is turned off. For apps, instances and workers, the newest go first unless you choose what stays. Custom domains are all turned off when the plan does not include them. Settings and data are kept, and covered things come back within a few minutes. Only owners can choose.",
+	"cli.lapse_grace":      "this account's plan no longer covers %s. on %s, anything not covered is turned off. apps, instances and workers go newest first unless you choose what stays. custom domains are all turned off when the plan does not include them. settings and data are kept. covered things come back within a few minutes. only owners can choose",
+	"email.lapse_grace":    "- %s. On %s, anything not covered is turned off. Apps, instances and workers go newest first unless you choose what stays. Custom domains are all turned off when the plan does not include them. Settings and data are kept.",
+	"banner.lapse_off":     "Turned off because this account's plan no longer covers them: %s. Settings and data are kept. Covered things come back within a few minutes. Only owners can choose what stays.",
+	"cli.lapse_off":        "turned off because this account's plan no longer covers them: %s. settings and data are kept. covered things come back within a few minutes. only owners can choose what stays",
+	"email.lapse_off":      "- Turned off: %s. Settings and data are kept. Covered things come back within a few minutes.",
+	"email.lapse_off_list": "Turned off: %s.\n\nChoose what stays for apps, instances and workers:\n%s",
+}
+
+// planKeepCopy holds the keep page's words (plans 4d): where an owner of a
+// lapsed account chooses which running things stay. Approved by delegation
+// (Luna, docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4D1.md).
+var planKeepCopy = map[string]string{
+	"keep.title":    "Choose what stays",
+	"keep.intro":    "This account's plan covers %d apps and instances, with a per-app limit of %d workers. Choose what stays. Anything else is turned off. For apps, instances and workers, the newest go first. Custom domains are all turned off when the plan does not include them. Settings and data are kept either way.",
+	"keep.save":     "Save",
+	"keep.too_many": "You chose %d, but the plan covers %d. Choose fewer and save again.",
+	"keep.stale":    "Something you chose is no longer there. Look at the list again and save.",
+	"keep.saved":    "Saved. The change reaches your apps within a few minutes.",
+	"keep.nothing":  "Nothing to choose. This account's plan covers everything it runs.",
+	"keep.link":     "Choose what stays",
+	"keep.failed":   "Could not read what this account runs. Try again in a moment.",
+	"keep.on":       "On",
+	"keep.off":      "Turned off",
 }

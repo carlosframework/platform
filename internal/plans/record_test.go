@@ -3,6 +3,7 @@ package plans
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -45,8 +46,30 @@ func TestRecordRoundTrip(t *testing.T) {
 		t.Fatalf("etag %q, schema %d", getEtag, got.Schema)
 	}
 	want.Schema = RecordSchema
-	if *got != *want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestRecordRoundTripsDisabled(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	sqid := domains.Sqid(42)
+	want := sampleRecord(sqid)
+	want.Disabled = []string{"*.example.com", "shop.example.com"}
+	if _, err := PutLimits(ctx, s, want, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := GetLimits(ctx, s, sqid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Disabled, want.Disabled) {
+		t.Fatalf("Disabled = %v, want %v", got.Disabled, want.Disabled)
+	}
+	r, err := ParseLimits([]byte(`{"schema": 1, "account": "abc", "plan": "free"}`), "abc")
+	if err != nil || r.Disabled != nil {
+		t.Fatalf("record without disabled: %+v, %v", r, err)
 	}
 }
 

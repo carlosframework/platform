@@ -118,8 +118,7 @@ func (s *Server) handleAPIAccountPlanSet(w http.ResponseWriter, r *http.Request)
 	if req.Sponsored != nil {
 		source = PlanSourceSponsored
 	}
-	now := time.Now()
-	if _, err := s.store.SetAccountPlan(acct.ID, req.Plan, req.Packs, source, req.Sponsored, reason, addr, now); err != nil {
+	if err := s.applyAccountPlan(r.Context(), acct, req.Plan, req.Packs, source, req.Sponsored, reason, addr, time.Now()); err != nil {
 		if errors.Is(err, ErrAccountGone) {
 			http.NotFound(w, r)
 			return
@@ -127,14 +126,6 @@ func (s *Server) handleAPIAccountPlanSet(w http.ResponseWriter, r *http.Request)
 		log.Printf("console: api account plan %s: save: %v", acct.Sqid, err)
 		jsonError(w, http.StatusInternalServerError, planCopySaveFailed)
 		return
-	}
-	if row, err := s.store.AccountPlan(acct.ID); err != nil {
-		log.Printf("console: api account plan %s: reread: %v", acct.Sqid, err)
-	} else if row != nil && s.cfg.Releases != nil {
-		// Best effort: the pass retries anything this misses.
-		if err := s.publishAccountLimits(r.Context(), *row, now); err != nil {
-			log.Printf("console: api account plan %s: publish: %v", acct.Sqid, err)
-		}
 	}
 	reply, err := s.accountPlanReplyFor(acct)
 	if err != nil {

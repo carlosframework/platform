@@ -115,3 +115,14 @@ func TestCLIWarningSaysStorageWritesDenied(t *testing.T) {
 		t.Fatalf("warning = %q", got)
 	}
 }
+
+func TestCLIWarningSaysLapseOff(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct, _ := lapsedOps(t, fx)
+	turnOffOne(t, fx, acct, "blog", "blog-1.example.com")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cli-lapse")
+	got := cliWarnings(t, fx, token, true)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "turned off because this account's plan no longer covers them: 5 of 3 apps and instances") {
+		t.Fatalf("warning = %q", got)
+	}
+}

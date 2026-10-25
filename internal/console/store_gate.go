@@ -198,6 +198,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"cli_tokens":            {Account: "account_id", App: "app", FreeWhenNoApp: true}, // user tokens carry app ''
 	"door_keys":             {Account: "account_id", App: "app", PurgeMonotone: "revoked_at"},
 	"door_key_revisions":    {Account: "account_id", App: "app", PurgeMonotone: "revision"},
+	"plan_lapse_items":      {Account: "account_id", App: "app"},
 	"pending_changes":       {Account: "account_id", App: "app"},
 	"pending_confirms":      {Account: "account_id", App: "app", Via: &claimSQLVia{Parent: "pending_changes", ChildCol: "change_id", ParentCol: "id"}},
 	"mail_counts":           {Sqid: "account", App: "app"},

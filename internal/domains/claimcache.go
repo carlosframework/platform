@@ -82,6 +82,30 @@ func (c *ClaimCache) List(ctx context.Context, s release.Store) ([]Claim, error)
 	return claims, err
 }
 
+// UnreadClaim is a listed claim that produced no claim this pass for a
+// reason other than not existing: a failed read, an unparseable body, a
+// newer schema. Account is its account when an earlier read knew it, else
+// "".
+type UnreadClaim struct{ Host, Account string }
+
+// ListWithUnread is List plus the claims it could not read, so a caller
+// that must not read "unreadable" as "gone" can tell the two apart (plans
+// 4d). A claim that vanished between the listing and its read is gone, not
+// unread.
+func (c *ClaimCache) ListWithUnread(ctx context.Context, s release.Store) ([]Claim, []UnreadClaim, error) {
+	claims, _, dropped, err := c.listWithHosts(ctx, s)
+	if err != nil {
+		return nil, nil, err
+	}
+	var unread []UnreadClaim
+	for _, d := range dropped {
+		if !d.notFound {
+			unread = append(unread, UnreadClaim{Host: d.host, Account: d.account})
+		}
+	}
+	return claims, unread, nil
+}
+
 // claimHostFromKey is the hostname a claim key names (ClaimKey's inverse).
 func claimHostFromKey(key string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(key, ClaimsPrefix), ".json")

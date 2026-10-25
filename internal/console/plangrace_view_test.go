@@ -134,3 +134,64 @@ func TestBannerSaysBandwidthThrottled(t *testing.T) {
 		t.Fatalf("no bandwidth-throttled banner:\n%s", body)
 	}
 }
+
+// lapsedOps puts the ops account on a lapse: free from a paid plan, over
+// its running-things cap in grace on the real clock.
+func lapsedOps(t *testing.T, fx *consoleFixture) (*Account, capState) {
+	t.Helper()
+	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	acct, _ := fx.st.AccountBySqid(fx.sqid)
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.MarkLapse(acct.ID, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	st := evaluateCap(nil, capRunningThings, 5, 3, time.Now().Add(-time.Hour))
+	st.AccountID = acct.ID
+	if err := fx.st.PutCapState(st); err != nil {
+		t.Fatal(err)
+	}
+	return acct, st
+}
+
+func turnOffOne(t *testing.T, fx *consoleFixture, acct *Account, app, host string) {
+	t.Helper()
+	if err := fx.st.PutLapseItem(t.Context(), lapseItem{AccountID: acct.ID, App: app, Kind: lapseInstance, Ref: host,
+		ThingCreated: planNow, DisabledAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBannerSaysLapseGrace(t *testing.T) {
+	fx := newConsoleFixture(t)
+	_, st := lapsedOps(t, fx)
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/"))
+	if !strings.Contains(body, "plan no longer covers 5 of 3 apps and instances") || !strings.Contains(body, st.GraceEnds.UTC().Format("2 January 2006")) {
+		t.Fatalf("no lapse-grace banner with the date:\n%s", body)
+	}
+}
+
+func TestBannerSaysLapseOff(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct, _ := lapsedOps(t, fx)
+	turnOffOne(t, fx, acct, "blog", "blog-1.example.com")
+	c := signInPaul(t, fx)
+	if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "Turned off because this account&#39;s plan no longer covers them") {
+		t.Fatalf("no lapse-off banner:\n%s", body)
+	}
+}
+
+func TestNonEligibleBannerUnchanged(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct, _ := lapsedOps(t, fx)
+	if err := fx.st.ClearLapse(acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/"))
+	if !strings.Contains(body, "This account is over its plan: 5 of 3 apps and instances") || strings.Contains(body, "no longer covers") {
+		t.Fatalf("never-lapsed account's banner changed:\n%s", body)
+	}
+}

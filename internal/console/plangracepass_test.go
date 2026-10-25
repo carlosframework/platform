@@ -144,3 +144,47 @@ func TestGracePassMembersGetNoEmail(t *testing.T) {
 		}
 	}
 }
+
+func TestLapseOffRemindsWeekly(t *testing.T) {
+	fx, acct, mailer := lapseFixture(t)
+	sent := func() int {
+		mailer.mu.Lock()
+		defer mailer.mu.Unlock()
+		return len(mailer.sent)
+	}
+	applyPlan(t, fx, acct, "free", nil, nil, planNow)
+	if sent() != 1 {
+		t.Fatalf("on the fall: %d emails, want 1", sent())
+	}
+	fx.srv.planGracePass(context.Background(), planNow.Add(week))
+	if sent() != 2 {
+		t.Fatalf("on turning off: %d emails, want 2", sent())
+	}
+	fx.srv.planGracePass(context.Background(), planNow.Add(week+24*time.Hour))
+	if sent() != 2 {
+		t.Fatalf("a day later: %d emails, want still 2", sent())
+	}
+	fx.srv.planGracePass(context.Background(), planNow.Add(2*week))
+	if sent() != 3 {
+		t.Fatalf("a week later: %d emails, want 3", sent())
+	}
+	lapseInstanceRec(t, fx, acct, "blog", "blog-2.example.com", at(10))
+	fx.srv.planGracePass(context.Background(), planNow.Add(2*week+time.Hour))
+	if sent() != 4 {
+		t.Fatalf("another thing off: %d emails, want 4", sent())
+	}
+}
+
+func TestLapseEmailNamesWhatIsOff(t *testing.T) {
+	fx, acct, mailer := lapseFixture(t)
+	fx.srv.cfg.Origin = "https://console.example.com"
+	lapseAndTurnOff(t, fx, acct)
+	mailer.mu.Lock()
+	last := mailer.sent[len(mailer.sent)-1]
+	mailer.mu.Unlock()
+	for _, want := range []string{"blog-1.example.com", "shop-2.example.com", "https://console.example.com/a/" + acct.Sqid + "/plan/keep", "Turned off"} {
+		if !strings.Contains(last, want) {
+			t.Fatalf("email lacks %q:\n%s", want, last)
+		}
+	}
+}

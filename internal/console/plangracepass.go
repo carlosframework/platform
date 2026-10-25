@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -58,9 +59,30 @@ func (s *Server) planGracePass(ctx context.Context, now time.Time) {
 	}
 }
 
+// planGraceAccount is one account's grace pass, under the account's lapse
+// lock so it cannot interleave with a plan change or a keep save.
 func (s *Server) planGraceAccount(ctx context.Context, acct *Account, now time.Time) error {
+	defer s.lapseLock(acct.ID)()
+	return s.planGraceAccountLocked(ctx, acct, now)
+}
+
+// lapseLock takes the account's lapse lock and returns its unlock.
+func (s *Server) lapseLock(accountID int64) func() {
+	m, _ := s.lapseLocks.LoadOrStore(accountID, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// planGraceAccountLocked is planGraceAccount for a caller holding the
+// account's lapse lock.
+func (s *Server) planGraceAccountLocked(ctx context.Context, acct *Account, now time.Time) error {
 	l, err := s.EffectiveLimits(acct)
 	if err != nil || l == nil {
+		return err
+	}
+	row, err := s.store.AccountPlan(acct.ID)
+	if err != nil {
 		return err
 	}
 	prev, err := s.store.CapStates(acct.ID)
@@ -72,6 +94,22 @@ func (s *Server) planGraceAccount(ctx context.Context, acct *Account, now time.T
 		byCap[prev[i].Cap] = &prev[i]
 	}
 	measures, errs := s.measureCaps(ctx, acct, l, now)
+	// Plans 4d: an eligible account's leftovers. An inventory that cannot
+	// be read keeps both leftover rows and changes nothing turned off.
+	eligible := lapseEligible(row)
+	var inv *lapseInventory
+	if eligible {
+		var invErr error
+		if inv, invErr = s.lapseInventory(ctx, acct); invErr != nil {
+			for c := range measureLeftovers(&lapseInventory{}, l) {
+				errs[c] = invErr
+			}
+		} else {
+			for c, m := range measureLeftovers(inv, l) {
+				measures[c] = m
+			}
+		}
+	}
 	var states []capState
 	for _, c := range capOrder {
 		m, measured := measures[c]
@@ -117,6 +155,19 @@ func (s *Server) planGraceAccount(ctx context.Context, acct *Account, now time.T
 			log.Printf("console: plan grace %s: storage clear: %v", acct.Sqid, err)
 		}
 	}
+	if s.lapseBeforeConverge != nil {
+		s.lapseBeforeConverge()
+	}
+	switch {
+	case eligible && inv != nil:
+		if err := s.convergeLapse(ctx, acct, row, l, byState, inv, now); err != nil {
+			log.Printf("console: plan grace %s: lapse: %v", acct.Sqid, err)
+		}
+	case !eligible:
+		if err := s.clearLapseOff(ctx, acct, row, now); err != nil {
+			log.Printf("console: plan grace %s: lapse clear: %v", acct.Sqid, err)
+		}
+	}
 	if s.cfg.MailProvisioner != nil {
 		if err := s.resumePlanMail(ctx, acct, now); err != nil {
 			log.Printf("console: plan grace %s: mail resume: %v", acct.Sqid, err)
@@ -126,8 +177,14 @@ func (s *Server) planGraceAccount(ctx context.Context, acct *Account, now time.T
 }
 
 // noticeDue is whether st should go out in this pass's email: the first
-// 80% warning of the period, the first over, then a reminder a day.
-func noticeDue(st capState, now time.Time) bool {
+// 80% warning of the period, the first over, then a reminder a day. Once a
+// lapse has turned things off (stage "lapse_off", plans 4d) the reminder
+// is weekly instead, and goes at once when something more is turned off
+// (lastOff, the newest turned off of the cap's kind).
+func noticeDue(st capState, now time.Time, stage string, lastOff time.Time) bool {
+	if stage == "lapse_off" && st.Level.over() {
+		return st.RemindedAt.IsZero() || st.RemindedAt.Before(lastOff) || !now.Before(st.RemindedAt.Add(7*24*time.Hour))
+	}
 	switch {
 	case st.Level == levelWarn:
 		return st.WarnedAt.IsZero()
@@ -141,9 +198,15 @@ func noticeDue(st capState, now time.Time) bool {
 // due. Marks are set, and notice recorded, only when at least one owner's
 // delivery was accepted; otherwise the next pass tries again.
 func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []capState, now time.Time) error {
+	stage := s.planStage(acct, now)
+	lastOff := s.lapseLastOff(acct)
 	var due []capState
 	for _, st := range states {
-		if noticeDue(st, now) {
+		stg := ""
+		if stage != nil {
+			stg = stage(st)
+		}
+		if noticeDue(st, now, stg, lastOff[st.Cap]) {
 			due = append(due, st)
 		}
 	}
@@ -154,7 +217,7 @@ func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []c
 	if err != nil {
 		return err
 	}
-	subject, body := s.planNoticeEmail(acct, due)
+	subject, body := s.planNoticeEmail(acct, due, stage)
 	delivered := false
 	for _, m := range members {
 		if m.Role != RoleOwner {
@@ -186,10 +249,16 @@ func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []c
 	return s.store.RecordCapNotice(acct.ID, due, now)
 }
 
-func (s *Server) planNoticeEmail(acct *Account, due []capState) (string, string) {
+func (s *Server) planNoticeEmail(acct *Account, due []capState, stage func(capState) string) (string, string) {
 	lines := []string{fmt.Sprintf(planNoticeCopy["email.intro"], acct.Sqid), ""}
-	for _, n := range planNoticesOf(due, time.Now(), nil) {
+	lapsed := false
+	for _, n := range planNoticesOf(due, time.Now(), stage) {
 		lines = append(lines, planNoticeText(n, "email"))
+		lapsed = lapsed || n.Stage == "lapse_off"
+	}
+	if names := s.lapseOffNames(acct); lapsed && len(names) > 0 {
+		keep := s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/plan/keep"
+		lines = append(lines, "", fmt.Sprintf(planNoticeCopy["email.lapse_off_list"], strings.Join(names, ", "), keep))
 	}
 	settings := s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/settings"
 	lines = append(lines, "", fmt.Sprintf(planNoticeCopy["email.ways_out"], settings))
@@ -230,6 +299,9 @@ func planNoticesOf(states []capState, now time.Time, stage func(capState) string
 // "email".
 func planNoticeText(n planNotice, surface string) string {
 	use := usagePhrase(n)
+	if n.Stage == "lapse_grace" {
+		return fmt.Sprintf(planNoticeCopy[surface+".lapse_grace"], use, n.GraceEnds.UTC().Format("2 January 2006"))
+	}
 	if f, ok := planNoticeCopy[surface+"."+n.Stage]; ok && n.Stage != "" {
 		return fmt.Sprintf(f, use)
 	}
@@ -244,6 +316,8 @@ func usagePhrase(n planNotice) string {
 	switch n.Cap {
 	case capStorage, capBandwidth:
 		return fmt.Sprintf(f, humanGB(n.Used), humanGB(n.Limit))
+	case capCustomDomains:
+		return fmt.Sprintf(f, n.Used)
 	}
 	return fmt.Sprintf(f, n.Used, n.Limit)
 }
@@ -351,6 +425,9 @@ func (s *Server) isOwner(acct *Account, addr string) bool {
 
 // planStage names the after-grace stage in force for a cap row, for the
 // banner and CLI line (plans 4b): the same predicates enforcement uses.
+// For an account on the lapse path (plans 4d) a lapse cap's row is
+// "lapse_off" while something of its kind is turned off, otherwise
+// "lapse_grace" while it is over.
 // nil when the account's limits cannot be read.
 func (s *Server) planStage(acct *Account, now time.Time) func(capState) string {
 	l, err := s.EffectiveLimits(acct)
@@ -358,7 +435,11 @@ func (s *Server) planStage(acct *Account, now time.Time) func(capState) string {
 		return nil
 	}
 	pauseAt := planMailPauseAt(l, s.cfg.PlanCatalog.Ceilings)
+	lapse := s.lapseStages(acct)
 	return func(st capState) string {
+		if stage := lapse(st); stage != "" {
+			return stage
+		}
 		switch {
 		case st.Cap == capEmail && pauseAt > 0 && st.Used >= pauseAt:
 			return "email_paused"

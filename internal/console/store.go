@@ -471,6 +471,11 @@ func (s *Store) migrate() error {
 		`ALTER TABLE host_allocations ADD COLUMN prev_owner_key TEXT NOT NULL DEFAULT '';`,
 		// Plans 4c: the account's throttle, JSON, "" for none.
 		`ALTER TABLE account_plans ADD COLUMN throttle TEXT NOT NULL DEFAULT '';`,
+		// Plans 4d: when the account's limits last fell from a paid
+		// assignment (0 for no lapse), and the hosts a lapse turned off,
+		// JSON, "" for none.
+		`ALTER TABLE account_plans ADD COLUMN lapse_since INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE account_plans ADD COLUMN disabled TEXT NOT NULL DEFAULT '';`,
 		// deliveries (tenant-email, ruling 2a): SES already publishes
 		// Delivery to the event destination and the ingest already
 		// verifies and parses it — this stops throwing the answer away.
@@ -605,7 +610,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Plans 4a's cap state (plangrace_store.go), for the same reason.
-	return s.migratePlanGrace()
+	if err := s.migratePlanGrace(); err != nil {
+		return err
+	}
+	// Plans 4d's lapse items (planlapse_store.go), for the same reason.
+	return s.migratePlanLapse()
 }
 
 // mailCountsBackfillVersion is the user_version this migration stamps. The
@@ -1880,6 +1889,11 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 			return err
 		}
 		if err := revokeAllDoorKeys(tx, accountID, app); err != nil {
+			return err
+		}
+		// Plans 4d: the app's lapse bookkeeping goes with its identity
+		// (Astra finding 6); nothing could admit a delete of it later.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id = ? AND app = ?`, accountID, app); err != nil {
 			return err
 		}
 	}

@@ -592,6 +592,7 @@
 </header>
 <main>
 {{range .PlanNotices}}<p class="banner">{{.}}</p>
+{{end}}{{if .PlanKeepURL}}<p class="banner"><a href="{{.PlanKeepURL}}">{{.PlanKeepLink}}</a></p>
 {{end}}{{end}}
 
 {{define "bottom"}}

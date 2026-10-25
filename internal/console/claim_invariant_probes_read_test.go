@@ -45,6 +45,18 @@ func claimWorldInstance(t *testing.T, cx *claimCase) {
 
 func claimWorldFleet(t *testing.T, cx *claimCase) { t.Helper(); cx.fleet(t) }
 
+// claimWorldLapse turns plans on and puts account bab on a lapse (plans 4d).
+func claimWorldLapse(t *testing.T, cx *claimCase) {
+	t.Helper()
+	cx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	if _, err := cx.st.SetAccountPlan(OpsAccountID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cx.st.MarkLapse(OpsAccountID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func claimWorldMove(t *testing.T, cx *claimCase) { t.Helper(); cx.movableInstance(t) }
 
 func claimWorldAlias(t *testing.T, cx *claimCase) {
@@ -136,6 +148,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /a/{sqid}/fleet/byo":      claimPageRead(nil, "/a/bab/fleet/byo", "<h1>Bring your own fleet</h1>"),
 	"route GET /a/{sqid}/fleets/{fleet}": claimPageRead(claimWorldFleet, "/a/bab/fleets/pi", "<h1>pi</h1>"),
 	"route GET /a/{sqid}/settings":       claimPageRead(nil, "/a/bab/settings", "<h1>Account settings</h1>"),
+	"route GET /a/{sqid}/plan/keep":      claimPageRead(claimWorldLapse, "/a/bab/plan/keep", "<h1>Choose what stays</h1>"),
 	"route GET /a/{sqid}/team":           claimPageRead(nil, "/a/bab/team", "<h1>Team</h1>", claimFxOwner),
 	"route GET /a/{sqid}/trash": claimPageRead(func(t *testing.T, cx *claimCase) { cx.trash(t, "titogo") },
 		"/a/bab/trash", "<h1>Trash</h1>", "titogo"),

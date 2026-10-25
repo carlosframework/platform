@@ -16,10 +16,18 @@ const (
 	capEmail         capID = "email"          // sends, per UTC day
 	capBandwidth     capID = "bandwidth"      // bytes, per UTC month
 	capAwakeHours    capID = "awake_hours"    // hours, per UTC month
+	capSidecars      capID = "sidecars"       // workers beyond the per-app cap, summed; lapse only
+	capCustomDomains capID = "custom_domains" // custom domains on a plan without them; lapse only
 )
 
 // capOrder is the order caps are listed in, everywhere.
-var capOrder = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capAwakeHours}
+var capOrder = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capAwakeHours, capSidecars, capCustomDomains}
+
+// leftoverCap names the caps only a lapse measures (plans 4d): what an
+// account kept from a plan it no longer has. Their level is ok (nothing
+// left over) or over (anything left over), never warn or ceiling; grace is
+// 7 days and they have no period.
+func leftoverCap(c capID) bool { return c == capSidecars || c == capCustomDomains }
 
 // capLevel is how close to its limit an account is on one cap.
 type capLevel string
@@ -81,6 +89,12 @@ func graceEnd(c capID, first time.Time) time.Time {
 }
 
 func levelOf(c capID, used, limit int64) capLevel {
+	if leftoverCap(c) {
+		if used > 0 {
+			return levelOver
+		}
+		return levelOK
+	}
 	switch {
 	case hasCeiling(c) && used >= 2*limit:
 		return levelCeiling

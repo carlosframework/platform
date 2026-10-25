@@ -185,6 +185,11 @@ func (s *Store) PurgeClaimAppRow(ctx context.Context, accountID int64, app, appI
 	if err = revokeClaimDoorKeys(tx, accountID, app); err != nil {
 		return err
 	}
+	// Plans 4d: the app's lapse bookkeeping goes with its identity (Astra
+	// finding 6).
+	if _, err = tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id=? AND app=?`, accountID, app); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

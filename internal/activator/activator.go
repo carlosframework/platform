@@ -1147,6 +1147,10 @@ type Service struct {
 	// how long an instance stays awake, busy or not; 0 is none. Workers
 	// keep their own MaxRunSeconds and are never asked.
 	maxRunFor atomic.Pointer[func(registry.Route) time.Duration]
+	// disabledFor is the plans turned-off hook (plans 4d): true for a route
+	// a lapse turned off, which is never woken and does not stay running.
+	// A move's probe wake is never asked.
+	disabledFor atomic.Pointer[func(registry.Route) bool]
 
 	cfg     Config
 	backend Backend
@@ -1773,6 +1777,11 @@ func (a *Service) wake(e *actEntry) {
 	// lease, whatever CARLOS_SWAP says (#292): with swaps off it used to run
 	// on, and take a lease the exiting agent never gave back.
 	if a.fences[e.host] != 0 || a.shuttingDown {
+		cancel()
+	}
+	// A route a lapse turned off is refused like a fence (plans 4d); a
+	// move's probe wake still runs, so moves keep working.
+	if !activeProbe(e) && a.disabled(e.route) {
 		cancel()
 	}
 	a.mu.Unlock()
@@ -4632,6 +4641,14 @@ func (a *Service) sweepOnce() {
 			// bound and is filed as a follow-up: it is a design decision about
 			// when the platform gives up on a member's bot, not a detail of
 			// this arm.
+			// A worker a lapse turned off (plans 4d) is not restarted: it
+			// stands down, as a finished one does. Never mid-command, never a
+			// move's active probe.
+			if e.worker && e.cmd == nil && !activeProbe(e) && a.disabled(e.route) {
+				log.Printf("activator: sidecar %s exited and was turned off by its plan — not restarting", e.host)
+				a.beginStopLocked(e, StopExited)
+				continue
+			}
 			if e.worker && (!e.route.Hibernate || procCrashed(e.proc)) {
 				a.restartWorkerLocked(e, now)
 				continue
@@ -4666,6 +4683,13 @@ func (a *Service) sweepOnce() {
 		// below) — a stopped always-on worker has no wake source of its own.
 		// An instance is never in this arm: unflagged instances don't enter
 		// the activator.
+		// A route a lapse turned off (plans 4d) stops, worker or instance,
+		// whatever is in flight; never mid-command, and never a move's probe.
+		if !activeProbe(e) && e.cmd == nil && a.disabled(e.route) {
+			log.Printf("activator: %s was turned off by its plan — stopping", e.host)
+			a.beginStopLocked(e, StopIdle)
+			continue
+		}
 		hibernates := !e.worker || e.route.Hibernate
 		// A held probe entry (ProbeWake) gets no traffic: the edge routes no
 		// held row. It is not idle until the target's open marks it open
@@ -4995,6 +5019,9 @@ func (a *Service) sweepOnce() {
 		if _, live := a.entries[rt.Host]; live {
 			continue
 		}
+		if a.disabled(rt) {
+			continue // turned off by its plan (plans 4d): its schedule waits
+		}
 		// mesh seam: in the multi-box mesh only the HRW owner due-wakes a host —
 		// otherwise every box sweeping a due entry would race a wake per tick
 		// (the lease would let exactly one win, but loudly, forever). Eleven:
@@ -5045,6 +5072,9 @@ func (a *Service) sweepOnce() {
 		}
 		if _, live := a.entries[rt.Host]; live {
 			continue // awake, waking, or draining a stop — none of those is stranded
+		}
+		if a.disabled(rt) {
+			continue // turned off by its plan (plans 4d); starts again when it is back on
 		}
 		log.Printf("activator: always-on sidecar %s is not running — starting it", rt.Host)
 		e := a.newWorkerEntry(rt)
@@ -5366,6 +5396,10 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 		maintenanceResponse(w, r)
 		return true
 	}
+	if a.disabled(rt) {
+		maintenanceResponse(w, r) // turned off by its plan (plans 4d)
+		return true
+	}
 	return a.serve(w, r, rt, proxy, false)
 }
 
@@ -5504,6 +5538,30 @@ func (a *Service) SetIdleFor(f func(registry.Route) time.Duration) {
 		return
 	}
 	a.idleFor.Store(&f)
+}
+
+// SetDisabledFor installs the plans turned-off hook (plans 4d): a route it
+// answers true for is never woken (a request, a due time, the always-on
+// arm, a scheduled run) and a live entry for it stops at the next sweep,
+// unless mid-command. A move's probe wake is never refused. nil, or a hook
+// answering false, changes nothing.
+func (a *Service) SetDisabledFor(f func(registry.Route) bool) {
+	if f == nil {
+		a.disabledFor.Store(nil)
+		return
+	}
+	a.disabledFor.Store(&f)
+}
+
+// activeProbe is whether e is a move's probe still in its move: held, not
+// yet managed by the edge. A finished move's entry keeps its probe metadata
+// once RetireExcept marks it managed, and is an ordinary instance then.
+func activeProbe(e *actEntry) bool { return e.probe != nil && !e.probe.managed }
+
+// disabled asks the turned-off hook about rt; false without one.
+func (a *Service) disabled(rt registry.Route) bool {
+	f := a.disabledFor.Load()
+	return f != nil && (*f)(rt)
 }
 
 // SetMaxRunFor installs the plans continuous-awake hook (plans 4c): an

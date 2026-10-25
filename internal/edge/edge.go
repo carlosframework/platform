@@ -329,6 +329,8 @@ type Edge struct {
 	// account's open upgraded connections, closable when it is throttled.
 	planThrottle atomic.Pointer[func(registry.Route) (plans.Throttle, bool)]
 	planGoverned atomic.Pointer[func(registry.Route) bool]
+	// planDisabled is the turned-off hook (plans 4d, plandisabled.go).
+	planDisabled atomic.Pointer[func(registry.Route, string) bool]
 	planLimiter  *ratelimit.Limiter
 	upgradesMu   sync.Mutex
 	upgrades     map[string]map[*int]context.CancelFunc
@@ -1699,6 +1701,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The import gate (importgate.go): after the door's scope, before the
 	// meter, the password gate, the cache and the activator.
 	if !e.importGateAdmit(w, r, host, up.route) {
+		return
+	}
+	// A route or host a lapse turned off (plandisabled.go): the same place,
+	// so it is not metered, gated, cached or woken either.
+	if !e.planDisabledAdmit(w, r, host, up.route) {
 		return
 	}
 

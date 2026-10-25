@@ -32,6 +32,10 @@ type Record struct {
 	// Throttle, when set, slows the account for the rest of the month
 	// (plans 4c).
 	Throttle *Throttle `json:"throttle,omitempty"`
+	// Disabled lists hosts turned off after a lapse (plans 4d): instance and
+	// sidecar hosts, custom domains, and "*.<parent>" for a catch-all. Sorted,
+	// lower case. Boxes answer them with the disabled page and never wake them.
+	Disabled []string `json:"disabled,omitempty"`
 }
 
 // LimitsKey is where an account's limits record lives.
