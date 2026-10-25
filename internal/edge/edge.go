@@ -58,6 +58,7 @@ import (
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -287,6 +288,10 @@ type Edge struct {
 	// subdomain a backhaul target, so a per-host key would let a stranger
 	// grow this map without limit. Bounded by the deployment's box count.
 	backhaulInflight sync.Map // box → *atomic.Int64
+	// backhaulShares counts, per destination box, the slots each client
+	// holds, for the fair share in backhaulAcquire. Keyed by box for the
+	// reason backhaulInflight is; each Shares bounds its own client keys.
+	backhaulShares sync.Map // box → *ratelimit.Shares
 	// The edge-local door (door.go, #175 P7). doorPath and doorAddr come from
 	// WithEdgeDoor: the socket to listen on ("" = no door, the default) and
 	// the box's public address, which every door request presents as its
@@ -305,6 +310,15 @@ type Edge struct {
 	// routes get unixProxy(t.Socket) and the row's version, as before.
 	gens     GenSource
 	genPools *GenPools
+	// The per-instance rate limit (ratelimit.go, #358). rateMode is
+	// CARLOS_RATE_LIMIT, read once in New. rateLimiter holds every
+	// instance's buckets and in-flight slots, keyed by route host, in memory
+	// only: a restart refills them, which both do within seconds anyway.
+	// rateCeiling is the plan ceiling hook (SetRateCeilingFor), atomic
+	// because the agent arms it after construction; nil is no ceiling.
+	rateMode    RateMode
+	rateLimiter *ratelimit.Limiter
+	rateCeiling atomic.Pointer[func(registry.Route) ratelimit.Ceiling]
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -395,13 +409,17 @@ type upstream struct {
 	// appSocketProxy (generations on). Its cacheable responses are stored
 	// only when tagged with the generation that served them (cache.go).
 	genManaged bool
+	// rate is the instance owner's rate-limit settings from the row's
+	// rate_limit column, parsed once per reload (parseRateSettings). An alias
+	// copies it with the rest of the primary's entry.
+	rate ratelimit.Settings
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
 	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
-		lbHealth: lbHealthFromEnv(os.Getenv, act)}
+		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000)}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
 	// Generations (zero-downtime spec §7.2), before the startup Reload so
@@ -909,7 +927,8 @@ func (e *Edge) Reload() error {
 				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))
 		}
-		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged}
+		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged,
+			rate: e.parseRateSettings(t)}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
 	// hostname inherits its map along with everything else it copies — an
@@ -1456,7 +1475,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// door caller never reaches the steering probe, the tunnel hub or the
 	// store door: those names are unknown hosts to it in any spelling, and
 	// the two branches below are skipped for it outright. Only serveDoor on
-	// this box sets the mark; nothing carries it across a hop.
+	// this box sets the mark. A hop carries only the fact of a door call, for
+	// the rate limit (hopDoorFrom), never this mark.
 	door, isDoor := doorCallerFrom(r.Context())
 	if isDoor && e.doorReservedHost(host) {
 		e.unknownHost(w, r)
@@ -1716,16 +1736,32 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
-	// must reach the activator/proxy with the real ResponseWriter, completely
-	// untouched by caching: the stdlib reverse proxy's upgrade path type-
-	// asserts the ResponseWriter to http.Hijacker to take over the raw
-	// connection, and once upgraded, the open WebSocket is also what keeps a
-	// hibernating instance's idle clock from firing (the activator's inflight
-	// counting — see internal/activator/activator.go's actEntry.inflight doc
-	// comment). So this path skips caching entirely and stays byte-for-byte
-	// identical to pre-cache behavior, rather than relying on
-	// recordingResponseWriter's Hijack forwarding below.
+	// must reach the activator/proxy with a hijackable ResponseWriter,
+	// completely untouched by caching: the stdlib reverse proxy's upgrade
+	// path hijacks the ResponseWriter (through http.ResponseController) to
+	// take over the raw connection, and once upgraded, the open WebSocket is
+	// also what keeps a hibernating instance's idle clock from firing (the
+	// activator's inflight counting — see internal/activator/activator.go's
+	// actEntry.inflight doc comment). So this path skips caching and
+	// compression entirely, rather than relying on recordingResponseWriter's
+	// Hijack forwarding below; the only wrapper it gets is the rate limit's
+	// slotWriter, which forwards Hijack and Unwrap.
 	if isUpgradeRequest(r) {
+		// The rate limit holds a slot until the instance answers the
+		// handshake, as for any request (§4.2): the header is the client's
+		// to send, so it must not buy a slow request out of the busy count.
+		// slotWriter gives the slot back at the first final answer or at the
+		// proxy's hijack on a 101, so an open WebSocket is not counted, and
+		// it is itself an http.Hijacker (with Unwrap) for the proxy. A
+		// refusal is written to the raw writer.
+		release, ok := e.rateAdmit(w, r, up)
+		if !ok {
+			return
+		}
+		if release != nil {
+			defer release()
+			w = &slotWriter{ResponseWriter: w, release: release}
+		}
 		if up.hibernating {
 			if e.act.ServeHTTP(w, r, up.route, up.proxy) {
 				return
@@ -1786,6 +1822,23 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeCached(w, resp)
 			return
 		}
+	}
+
+	// The rate limit (ratelimit.go): after the cache, so a hit is never
+	// limited, and before the activator and the proxy, so a refusal never
+	// wakes an instance. The 429 is written here, beneath no recorder, so it
+	// is never stored. An admitted request holds a slot until the instance
+	// starts its answer (slotWriter), including while it waits on a wake;
+	// the defer covers an answer that never wrote anything. A request that
+	// holds no slot (off, exempt, not an instance) keeps its writer as it
+	// was.
+	release, admitted := e.rateAdmit(w, r, up)
+	if !admitted {
+		return
+	}
+	if release != nil {
+		defer release()
+		w = &slotWriter{ResponseWriter: w, release: release}
 	}
 
 	if up.hibernating {
@@ -2785,11 +2838,45 @@ func backhaulInflightFromEnv() int {
 	return n
 }
 
-// backhaulAcquire reserves one in-flight slot toward box, or reports
-// saturation. releaseSlot must be called exactly once when the hop's
-// ServeHTTP returns — a streaming or upgraded response holds its slot for the
-// life of the stream, deliberately: a long-lived stream IS sustained
-// cross-region egress, which is the thing being bounded.
+// backhaulClientShare is the most slots one client may hold toward a
+// destination box while the box is at least half full. A fixed number, not a
+// setting: the sending edge has no route row to read one from (#358).
+const backhaulClientShare = 8
+
+// backhaulSharesMaxKeys bounds the clients tracked per destination box.
+const backhaulSharesMaxKeys = 10_000
+
+// backhaulClientKey is the fair-share key of the client behind r, or "" when
+// r is not shared out: the limiter is off, a door caller (the box's own
+// traffic), a request that came over a fleet tunnel (its address is the hub's,
+// so every client would be one key), or an address with no usable prefix.
+func (e *Edge) backhaulClientKey(r *http.Request) string {
+	if e.rateMode == RateOff {
+		return ""
+	}
+	if _, door := doorCallerFrom(r.Context()); door || fromTunnel(r.Context()) {
+		return ""
+	}
+	p, ok := ratelimit.ClientKey(clientIP(r))
+	if !ok {
+		return ""
+	}
+	return p.String()
+}
+
+// backhaulAcquire reserves one in-flight slot toward box, or reports why it
+// cannot: saturation (ok and shed both false, the box's cap is spent) or a
+// fair-share refusal (shed true). releaseSlot must be called exactly once
+// when the hop's ServeHTTP returns — a streaming or upgraded response holds
+// its slot for the life of the stream, deliberately: a long-lived stream IS
+// sustained cross-region egress, which is the thing being bounded.
+//
+// The fair share is the home edge's rule over the sending edge's slots: while
+// the box's slots are at least half taken, a client that already holds
+// backhaulClientShare of them is refused, so one client cannot fill the hop
+// and push everyone else to 503 while the instance is quiet. clientKey ""
+// takes no part in it. In observe mode the refusal is logged and the request
+// takes its slot and share anyway.
 //
 // The counter is per home BOX and the map is never keyed by anything a
 // stranger controls (backhaulInflight's own doc). The count is incremented
@@ -2798,8 +2885,9 @@ func backhaulInflightFromEnv() int {
 // request arriving inside another's rollback window can be refused while a
 // slot is in fact free. Both errors are in the safe direction — a refusal is
 // a 503 the client retries in two seconds, where an over-admission would be
-// cross-region bytes the cap exists to prevent.
-func (e *Edge) backhaulAcquire(box string) (releaseSlot func(), ok bool) {
+// cross-region bytes the cap exists to prevent. A fair-share refusal rolls
+// the count back the same way.
+func (e *Edge) backhaulAcquire(box, clientKey string) (releaseSlot func(), ok bool, shed bool) {
 	// Load first, like backhaulTransport: LoadOrStore would allocate a
 	// counter per backhauled request just to throw it away on the hit path.
 	v, hit := e.backhaulInflight.Load(box)
@@ -2807,15 +2895,50 @@ func (e *Edge) backhaulAcquire(box string) (releaseSlot func(), ok bool) {
 		v, _ = e.backhaulInflight.LoadOrStore(box, new(atomic.Int64))
 	}
 	n := v.(*atomic.Int64)
-	if n.Add(1) > backhaulMaxInflight.Load() {
+	limit := backhaulMaxInflight.Load()
+	held := n.Add(1)
+	if held > limit {
 		n.Add(-1)
-		return nil, false
+		return nil, false, false
 	}
 	// Once-guarded because a slot released twice would let the cap drift
 	// upwards for the life of the process — the one failure mode of a
 	// hand-released semaphore, and cheaper to make impossible than to audit.
 	var once sync.Once
-	return func() { once.Do(func() { n.Add(-1) }) }, true
+	var releaseShare func()
+	if clientKey != "" && e.rateMode != RateOff {
+		sv, hit := e.backhaulShares.Load(box)
+		if !hit {
+			sv, _ = e.backhaulShares.LoadOrStore(box, ratelimit.NewShares(backhaulSharesMaxKeys))
+		}
+		shares := sv.(*ratelimit.Shares)
+		// Busy is the slots already taken, not counting this request.
+		busy := held-1 >= limit/2
+		rel, admitted := shares.Acquire(clientKey, busy, backhaulClientShare)
+		if !admitted {
+			verb := "refused"
+			if e.rateMode == RateObserve {
+				verb = "would refuse"
+			}
+			e.logThrottled("backhaul-share "+box, fmt.Sprintf(
+				"backhaul to %s is at least half full (%d of %d slots) and client %s holds %d of them — %s the request (fair share %d)",
+				box, held-1, limit, clientKey, shares.Held(clientKey), verb, backhaulClientShare))
+			if e.rateMode == RateEnforce {
+				n.Add(-1)
+				return nil, false, true
+			}
+			rel, _ = shares.Acquire(clientKey, false, backhaulClientShare)
+		}
+		releaseShare = rel
+	}
+	return func() {
+		once.Do(func() {
+			if releaseShare != nil {
+				releaseShare()
+			}
+			n.Add(-1)
+		})
+	}, true, false
 }
 
 // backhaulPort is the port a home edge answers on. Always 443 in production —
@@ -2907,7 +3030,13 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 	// edge, which would lie to a legitimate client about where its app lives.
 	// The log key is per home BOX, like "backhaul-error "+box below and for
 	// the same bounded-key reason.
-	releaseSlot, ok := e.backhaulAcquire(box)
+	releaseSlot, ok, shed := e.backhaulAcquire(box, e.backhaulClientKey(r))
+	if shed {
+		// The fair share, not saturation: this client holds its share of a
+		// busy hop. The same 429 the home edge gives (writeRateLimited).
+		writeRateLimited(w, time.Second)
+		return true
+	}
 	if !ok {
 		e.logThrottled("backhaul-saturated "+box,
 			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d) — answering 503 + Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
@@ -2921,8 +3050,15 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 	// The MAC is over the CONCRETE request host — never the wildcard map key
 	// that may have matched it — because the home edge verifies against its own
 	// literal request host (hopMAC canonicalizes both, mesh.go).
-	auth := signHop(key, host, time.Now())
-	backhaulProxy(host, eip, box, auth, e.backhaulTransport(eip), e.logThrottled).ServeHTTP(w, r)
+	now := time.Now()
+	auth := signHop(key, host, now)
+	// A door call keeps its exemption from the home box's rate limit
+	// (hopDoorKey, homemap.go). Only the fact crosses, never the caller.
+	var doorAuth string
+	if _, ok := doorCallerFrom(r.Context()); ok {
+		doorAuth = signHopDoor(key, host, now)
+	}
+	backhaulProxy(host, eip, box, auth, doorAuth, e.backhaulTransport(eip), e.logThrottled).ServeHTTP(w, r)
 	return true
 }
 
@@ -3034,7 +3170,7 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 // failed request for the whole outage. Keyed "backhaul-error "+box (per home
 // box, not per host — a wildcard home behind one unreachable box would
 // otherwise mint a fresh throttle bucket per invented hostname).
-func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper, logThrottled func(key, msg string)) *httputil.ReverseProxy {
+func backhaulProxy(host, eip, box, auth, doorAuth string, tr http.RoundTripper, logThrottled func(key, msg string)) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
@@ -3051,6 +3187,11 @@ func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper, logThrottl
 			pr.Out.Host = pr.In.Host // the home edge routes on the real hostname
 			pr.Out.Header.Set(hopHeader, "1")
 			pr.Out.Header.Set(hopAuthHeader, auth)
+			if doorAuth != "" {
+				pr.Out.Header.Set(hopDoorHeader, doorAuth)
+			} else {
+				pr.Out.Header.Del(hopDoorHeader)
+			}
 			// The same discipline every other Rewrite here keeps, and needed for
 			// the same reason one hop further along: the home edge scrubs it
 			// again before the app, but a header this edge forwards is a header

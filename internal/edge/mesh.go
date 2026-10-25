@@ -187,7 +187,7 @@ func signingKey(current, next []byte) []byte {
 // is not a request host under any canonicalization.
 func signHop(key []byte, host string, now time.Time) string {
 	ts := strconv.FormatInt(now.Unix(), 10)
-	return ts + ":" + hex.EncodeToString(hopMAC(key, host, ts))
+	return ts + ":" + hex.EncodeToString(hopMAC(key, "", host, ts))
 }
 
 // verifyHop checks an X-Carlos-Hop-Auth header against a single key: the
@@ -197,6 +197,12 @@ func signHop(key []byte, host string, now time.Time) string {
 // so no byte-wise or string-equality shortcut is taken anywhere in this
 // path.
 func verifyHop(key []byte, host, header string, now time.Time) bool {
+	return verifyHopMAC(key, "", host, header, now)
+}
+
+// verifyHopMAC is verifyHop for either MAC domain: "" for the hop itself,
+// hopDoorDomain for the door mark.
+func verifyHopMAC(key []byte, domain, host, header string, now time.Time) bool {
 	ts, sig, ok := strings.Cut(header, ":")
 	if !ok || ts == "" || sig == "" {
 		return false
@@ -216,7 +222,7 @@ func verifyHop(key []byte, host, header string, now time.Time) bool {
 	if err != nil {
 		return false
 	}
-	return hmac.Equal(got, hopMAC(key, host, ts))
+	return hmac.Equal(got, hopMAC(key, domain, host, ts))
 }
 
 // verifyHopEitherKey is the dual-accept read side of a rotation: it accepts
@@ -235,11 +241,38 @@ func verifyHopEitherKey(current, next []byte, host, header string, now time.Time
 	return false
 }
 
+// hopDoorDomain separates the door mark's MAC from the hop's. A request host
+// can never contain a NUL (net/http refuses one), so no host the hop MAC
+// covers can begin with this prefix, and neither value verifies as the other
+// under the shared key.
+const hopDoorDomain = "door\x00"
+
+// signHopDoor produces the value of the X-Carlos-Hop-Door header, which a
+// sending edge adds to a hop when the request came through its door
+// (door.go). Same key, host and timestamp format as signHop, in its own MAC
+// domain. It says only that the request is a door call: the caller's account
+// and app stay on the sending box.
+func signHopDoor(key []byte, host string, now time.Time) string {
+	ts := strconv.FormatInt(now.Unix(), 10)
+	return ts + ":" + hex.EncodeToString(hopMAC(key, hopDoorDomain, host, ts))
+}
+
+// verifyHopDoorEitherKey is verifyHopEitherKey for the door mark. acceptHop
+// consults it only once the hop itself has verified.
+func verifyHopDoorEitherKey(current, next []byte, host, header string, now time.Time) bool {
+	if len(next) > 0 && verifyHopMAC(next, hopDoorDomain, host, header, now) {
+		return true
+	}
+	return len(current) > 0 && verifyHopMAC(current, hopDoorDomain, host, header, now)
+}
+
 // hopMAC is the MAC signHop and verifyHop both compute — one place so the
 // two can never drift out of sync on what bytes are actually signed, and
 // the one choke point that canonicalizes host before it enters the MAC.
-func hopMAC(key []byte, host, ts string) []byte {
+// domain comes first: "" for the hop, hopDoorDomain for the door mark.
+func hopMAC(key []byte, domain, host, ts string) []byte {
 	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(domain))
 	mac.Write([]byte(canonicalizeHopHost(host)))
 	mac.Write([]byte("\n"))
 	mac.Write([]byte(ts))

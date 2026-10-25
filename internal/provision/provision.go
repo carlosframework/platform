@@ -25,6 +25,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"golang.org/x/crypto/bcrypt"
@@ -180,6 +181,15 @@ type Record struct {
 	// host. Converged into routes.gate by Reconcile's owned-converge arm
 	// (reconcile.go) and read by the edge on every request. Spec docs/superpowers/specs/2026-09-07-password-gate-design.md.
 	Gate string `json:"gate,omitempty"`
+
+	// RateLimit is the owner's rate-limit settings for the host (spec
+	// docs/superpowers/specs/2026-10-24-edge-rate-limit-design.md). Nil means
+	// the defaults, and so does a pointer to the zero Settings: both give an
+	// empty column. A pointer so a record that never set it marshals without
+	// the key and keeps its bytes. Converged into routes.rate_limit by
+	// Reconcile's owned-converge arm, beside Gate, and read by the edge at
+	// reload.
+	RateLimit *ratelimit.Settings `json:"rate_limit,omitempty"`
 
 	// --- replica fields (carlos/platform discussion #162, edge checkout) ---
 
@@ -445,6 +455,16 @@ func (r Record) HealthOrDefault() *Health {
 	return nil
 }
 
+// RateLimitColumn is the record's rate-limit settings as the routes column
+// stores them: the canonical JSON, or "" for the defaults. A nil RateLimit and
+// a pointer to the zero Settings are the same fact, so both give "".
+func (rec Record) RateLimitColumn() string {
+	if rec.RateLimit == nil {
+		return ""
+	}
+	return rec.RateLimit.Canonical()
+}
+
 // HibernateOrDefault resolves the tri-state. An explicit value wins. Absent
 // derives: a socket-backed instance hibernates (the activator model, and
 // what reconcile minted unconditionally before this field existed, so every
@@ -600,6 +620,11 @@ func ValidateShape(rec Record) error {
 	if rec.Gate != "" {
 		if _, err := bcrypt.Cost([]byte(rec.Gate)); err != nil {
 			return errors.New("gate: want a bcrypt hash — the console hashes the password; a record never carries it in clear")
+		}
+	}
+	if rec.RateLimit != nil {
+		if err := rec.RateLimit.Validate(); err != nil {
+			return err // Validate's messages already lead with the rate_limit field path
 		}
 	}
 	if rec.Addr != "" {

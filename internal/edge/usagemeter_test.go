@@ -6,8 +6,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/usage"
 )
 
 func TestUsageMeterRecordAndDrain(t *testing.T) {
@@ -114,5 +116,24 @@ func TestCountingWriterObservesStatusAndType(t *testing.T) {
 	w3 := &countingWriter{ResponseWriter: httptest.NewRecorder(), n: &n}
 	if w3.status != 0 {
 		t.Fatal("untouched writer must report 0")
+	}
+}
+
+// A route that changes hands between flushes starts its refusal counts
+// afresh under the new owner; requests and bytes fold as before.
+func TestUsageMeterOwnerChangeResetsRateCounters(t *testing.T) {
+	m := NewUsageMeter()
+	before := registry.Route{Host: "shop.example.com", App: "shop", Account: "bac"}
+	after := registry.Route{Host: "shop.example.com", App: "shop", Account: "bab"}
+	m.RecordRateLimited(before, ratelimit.Shed)
+	m.RecordRateLimited(before, ratelimit.OverCeiling)
+	m.Record(before, 2, 20, false)
+	m.RecordRateLimited(after, ratelimit.Shed)
+	m.Record(after, 1, 10, false)
+
+	got := m.Drain()["shop.example.com"]
+	want := usage.EdgeRow{Account: "bab", App: "shop", Requests: 3, BytesOut: 30, RateShed: 1}
+	if got != want {
+		t.Fatalf("row = %+v, want %+v", got, want)
 	}
 }

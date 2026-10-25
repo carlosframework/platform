@@ -31,6 +31,29 @@ type EdgeRow struct {
 	// stay byte-identical to what it wrote yesterday.
 	HopRequests int64 `json:"hop_requests,omitempty"`
 	HopBytesOut int64 `json:"hop_bytes_out,omitempty"`
+	// RateShed and RateCeiling count the requests the per-instance rate
+	// limit refused (or, in observe mode, would have refused): RateShed by
+	// fair share while the instance was busy, RateCeiling by the per-client
+	// backstop. Two counters because they mean different things: shedding is
+	// the limit working under load, while backstop refusals of a real
+	// customer mean the defaults are wrong. Both are inside Requests, never
+	// added to it. Additive and omitempty, for the hop counters' reason.
+	RateShed    int64 `json:"rate_shed,omitempty"`
+	RateCeiling int64 `json:"rate_ceiling,omitempty"`
+}
+
+// SetOwner labels the row with the route's current account and app. When
+// that changes who owns a row, the rate-limit refusal counters start again
+// from zero first: the owner reads them back (the console's rate-limit GET
+// filters rows by account and app), and the previous owner's refusals are
+// not the new owner's to see. Requests, BytesOut and the hop subset carry on
+// summing under the new label as they always have (modelling grade, see
+// AddDeltas).
+func (r *EdgeRow) SetOwner(account, app string) {
+	if r.Account != account || r.App != app {
+		r.RateShed, r.RateCeiling = 0, 0
+	}
+	r.Account, r.App = account, app
 }
 
 // EdgeDay is usage/edge/<box>/days/<date>.json — a box's edge traffic for
@@ -58,7 +81,9 @@ const EdgeBoxesPrefix = "usage/edge/"
 
 // AddDeltas folds drained per-host deltas into the day's hour bucket,
 // summing counters and refreshing the route identity (a host re-pointed to
-// a new app mid-hour lands on the later identity — modelling grade).
+// a new app mid-hour lands on the later identity — modelling grade). The
+// rate-limit counters are the exception: a new identity starts them afresh
+// (SetOwner).
 func (d *EdgeDay) AddDeltas(hour string, deltas map[string]EdgeRow) {
 	if d.Hours == nil {
 		d.Hours = map[string]map[string]EdgeRow{}
@@ -70,11 +95,13 @@ func (d *EdgeDay) AddDeltas(hour string, deltas map[string]EdgeRow) {
 	}
 	for host, delta := range deltas {
 		row := rows[host]
-		row.Account, row.App = delta.Account, delta.App
+		row.SetOwner(delta.Account, delta.App)
 		row.Requests += delta.Requests
 		row.BytesOut += delta.BytesOut
 		row.HopRequests += delta.HopRequests
 		row.HopBytesOut += delta.HopBytesOut
+		row.RateShed += delta.RateShed
+		row.RateCeiling += delta.RateCeiling
 		rows[host] = row
 	}
 }

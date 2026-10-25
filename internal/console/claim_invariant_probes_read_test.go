@@ -196,6 +196,8 @@ var claimReadProbes = map[string]claimProbe{
 		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io", "acme.go.tito.io"),
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/move": claimAPIRead(claimWorldMove,
 		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move", `"state":"none"`),
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit": claimAPIRead(claimWorldInstance,
+		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io/rate-limit", `"host":"acme.go.tito.io"`, `"counts":{`),
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/updates": claimAPIRead(claimWorldInstance,
 		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io/updates", `"host":"acme.go.tito.io"`, `"updates":"auto"`),
 	"route GET /api/cli/apps/{account}/{app}/ledgers": claimAPIRead(claimWorldLedger, "/api/cli/apps/bab/titogo/ledgers", `"carbon"`),

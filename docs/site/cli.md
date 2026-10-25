@@ -1265,6 +1265,36 @@ attached to the app are gated along with the platform hostname. This is a
 curtain in front of the whole hostname, not accounts for the app's own
 users; an app with real sign-in keeps doing that itself.
 
+### carlos ratelimit
+
+```text
+usage: carlos ratelimit <show|set|clear> [flags]
+
+  show  -app <a> [-host <h>]
+                  the limits on the app's instances (or one host), the
+                  plan's ceiling if there is one, and the last day's refusals
+  set   -app <a> [-host <h>] [-busy-at N] [-share N] [-rate N] [-burst N]
+        [-path /prefix:share=N,rate=N,burst=N]... [-remove-path /prefix]...
+                  change only the values you name; the rest stay as they are
+  clear -app <a> [-host <h>]
+                  go back to the platform's defaults
+
+  -busy-at N      the app counts as busy at N requests in flight (default 64)
+  -share N        while busy, each address may have N in flight (default 16)
+  -rate N         backstop: N requests a second from one address (default 300)
+  -burst N        backstop: bursts of up to N on top of the rate (default 1000)
+  -path           different numbers for one path prefix, such as /api/
+
+  -account    <a>       account (sqid or name; default "ops")
+  -account-id <id>      account sqid, matched as a sqid ONLY
+  -console    <origin>  console to act through (default: the only logged-in one)
+
+Signed-in only (carlos auth login). A quiet app is never limited except by
+the backstop, which only a flood from one address reaches. When the app is
+busy, the addresses with the most requests in flight are turned away first.
+The box picks a change up within seconds of the next converge tick.
+```
+
 ### carlos logs
 
 The app's own stdout and stderr, merged with the platform's events about it:

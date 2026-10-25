@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/plans"
+	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -134,4 +135,15 @@ func planIdleFor(rt registry.Route) time.Duration {
 		return 0
 	}
 	return time.Duration(l.IdleSeconds) * time.Second
+}
+
+// planRateCeilingFor is the edge's rate-limit ceiling hook: the most the
+// route's account's plan lets an instance owner set, or the zero Ceiling (no
+// ceiling) when plans are off or the account has no record.
+func planRateCeilingFor(rt registry.Route) ratelimit.Ceiling {
+	l, ok := planLimitsFor(release.RouteAccount(rt))
+	if !ok {
+		return ratelimit.Ceiling{}
+	}
+	return l.RateCeiling()
 }

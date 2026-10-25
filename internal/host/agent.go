@@ -940,6 +940,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		layoutReload.Store(&reload)
 		m := edge.NewUsageMeter()
 		e.EnableUsage(m)
+		// The plan rate ceiling (#358): the same plans snapshot the
+		// activator's idle hook reads, so a box without a plan catalog gets
+		// the zero Ceiling and no extra reads.
+		e.SetRateCeilingFor(planRateCeilingFor)
 		// Same arming point as the meter: the edge observes an upstream 5xx
 		// on the serving path and files it here (spec 2026-09-07 §3.2), and
 		// errshipLoop above ships what this fills. Guarded, because a typed

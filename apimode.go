@@ -40,6 +40,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
 	"github.com/carlosframework/platform/internal/updatewords"
@@ -3618,6 +3619,90 @@ func (s *apiSession) instanceSetGate(ctx context.Context, a apiAcct, app, host, 
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("gate: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// apiRateLimit is the console's answer for one instance's rate limit
+// (internal/console/apiinstances_ratelimit.go): what the owner set, the
+// defaults and plan ceiling those resolve against, the result the edge
+// enforces, and the last day's refusals. Ceiling is nil when the plan
+// has none.
+type apiRateLimit struct {
+	Host      string              `json:"host"`
+	Settings  ratelimit.Settings  `json:"settings"`
+	Defaults  ratelimit.Settings  `json:"defaults"`
+	Ceiling   *ratelimit.Rule     `json:"ceiling"`
+	Effective ratelimit.Effective `json:"effective"`
+	Counts    struct {
+		Shed    int64  `json:"shed"`
+		Ceiling int64  `json:"ceiling"`
+		Since   string `json:"since"`
+	} `json:"counts"`
+}
+
+// instanceRateLimit reads one instance's rate limit through the console.
+func (s *apiSession) instanceRateLimit(ctx context.Context, a apiAcct, app, host string) (apiRateLimit, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)+"/rate-limit"))
+	if err != nil {
+		return apiRateLimit{}, err
+	}
+	if status != http.StatusOK {
+		return apiRateLimit{}, apiErrorFromBody(status, body)
+	}
+	var out apiRateLimit
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiRateLimit{}, fmt.Errorf("rate limit: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceRateLimitSettings reads one instance's own rate-limit settings
+// from its record (GET …/instances/{host}), which carries rate_limit as
+// stored. It is what set overlays, so a change never waits on the counts
+// the rate-limit GET sums over every box's usage objects: an unreadable one
+// there must not block a settings change here. A record without the field
+// is the defaults.
+func (s *apiSession) instanceRateLimitSettings(ctx context.Context, a apiAcct, app, host string) (ratelimit.Settings, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)))
+	if err != nil {
+		return ratelimit.Settings{}, err
+	}
+	if status != http.StatusOK {
+		return ratelimit.Settings{}, apiErrorFromBody(status, body)
+	}
+	var out struct {
+		RateLimit *ratelimit.Settings `json:"rate_limit"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return ratelimit.Settings{}, fmt.Errorf("rate limit: unreadable response: %w", err)
+	}
+	if out.RateLimit == nil {
+		return ratelimit.Settings{}, nil
+	}
+	return *out.RateLimit, nil
+}
+
+// instanceSetRateLimit replaces one instance's rate-limit settings whole;
+// the zero Settings clears them. A console older than the field answers 400
+// "nothing to update", which is reported as the approved older-console text.
+func (s *apiSession) instanceSetRateLimit(ctx context.Context, a apiAcct, app, host string, set ratelimit.Settings) (apiInstanceRecord, error) {
+	in := struct {
+		RateLimit ratelimit.Settings `json:"rate_limit"`
+	}{set}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusBadRequest && strings.Contains(string(body), "nothing to update") {
+			return apiInstanceRecord{}, errors.New(ratelimitConsoleOld)
+		}
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("rate limit: unreadable response: %w", err)
 	}
 	return out, nil
 }

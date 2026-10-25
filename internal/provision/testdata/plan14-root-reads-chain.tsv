@@ -21,3 +21,5 @@ plan14-root-reads-edge-request-records.tsv	84cb1e17c2f9cabddcc1e6ed5b39b00ffa703
 plan14-root-reads-data-lifecycle-336.tsv	539ae875b4a089bc6512ae2e047fa9e353e8b760c18312b81ec3400e5e1f6d48
 plan14-root-reads-plans-4a-store.tsv	72dc835c04caf5b2b49cc6ecbfd865bb3123b997ee932e8ab7c0df239935a26b
 plan14-root-reads-plans-4-notices-grace.tsv	43e430a3b3edf9333bfe2c64f24ca9e4c04475dc45ae4983d4e8bcab6a9c0bc4
+plan14-root-reads-design-edge-rate-limit-358-decisions.tsv	a067dcd9e32e6be2b7dd9c6a8256d1252ac4c737fd058c430823e382add340c4
+plan14-root-reads-design-edge-rate-limit-358.tsv	0c4eabfe38e12b098285bdeb5ceb0b16e5333928f5b02e160a6b16b5fd9ce1e0

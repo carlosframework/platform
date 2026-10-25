@@ -41,6 +41,7 @@ import (
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -1999,11 +2000,16 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		// here, never stored or echoed (spec §5.2). The plaintext crosses
 		// the wire once, over TLS, the same as a sign-in.
 		Gate *string `json:"gate"`
+		// RateLimit is the instance's rate-limit settings, replaced whole:
+		// absent (or null) leaves them alone, {} clears them back to the
+		// platform defaults, anything else is the new set (spec §5.2).
+		RateLimit *ratelimit.Settings `json:"rate_limit"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil && req.Gate == nil {
+	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil && req.Gate == nil &&
+		req.RateLimit == nil {
 		jsonError(w, http.StatusBadRequest,
 			"nothing to update — send addrs, probe, steering, environment, gate, or a combination")
 		return
@@ -2074,6 +2080,28 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			rec.Gate = h
+		}
+	}
+	// Checked here rather than left to ValidateShape so that a value above
+	// the account's plan ceiling is refused in the plan's terms (approved
+	// copy), and a failure to read the plan is the console's fault, not a
+	// 400. The zero Settings is stored as no settings at all, so a record
+	// cleared to the defaults reads exactly like one never set.
+	if req.RateLimit != nil {
+		if err := s.checkRateLimit(acct, *req.RateLimit); err != nil {
+			if isRateLimitRefusal(err) {
+				jsonError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			log.Printf("console: api instances update %s/%s/%s: rate limit: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusBadGateway, "could not update the instance — try again")
+			return
+		}
+		if req.RateLimit.Canonical() == "" {
+			rec.RateLimit = nil
+		} else {
+			set := *req.RateLimit
+			rec.RateLimit = &set
 		}
 	}
 	// The same door the create path and the box's reconcile pass check
@@ -2180,6 +2208,9 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// last week?" without becoming a place a password can be read.
 	if req.Gate != nil {
 		changed = append(changed, "gate")
+	}
+	if req.RateLimit != nil {
+		changed = append(changed, "rate_limit")
 	}
 	s.audit(acct, app, principal, "instance-update",
 		"updated instance "+host+" ("+strings.Join(changed, ", ")+") (cli)")

@@ -60,6 +60,7 @@ route GET /api/cli/apps/{account}/{app}/instances
 route GET /api/cli/apps/{account}/{app}/instances/{host}
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline
+route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs
 route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}
 route GET /api/cli/apps/{account}/{app}/ledgers
@@ -139,6 +140,7 @@ route POST /a/{sqid}/apps/{app}/pipeline
 route POST /a/{sqid}/apps/{app}/place
 route POST /a/{sqid}/apps/{app}/production
 route POST /a/{sqid}/apps/{app}/promote
+route POST /a/{sqid}/apps/{app}/ratelimit
 route POST /a/{sqid}/apps/{app}/rename
 route POST /a/{sqid}/apps/{app}/restart
 route POST /a/{sqid}/apps/{app}/rollback

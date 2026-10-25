@@ -54,6 +54,10 @@ carlos accounts plan --account bac --set free --sponsored limits.json --reason "
 
 `limits.json` holds any of the limit names from the catalog. A sponsored limit can go above a ceiling: that is a decision you made for that account.
 
+## Rate limit ceilings
+
+A plan can cap how far an account may raise an instance's rate limits, with `rate_client_share`, `rate_per_second` and `rate_burst` in its limits or in `ceilings`. Leave one out and that number has no ceiling. Packs cannot raise them. A `rate_per_second` below 300 or a `rate_burst` below 1000 is refused when the catalog loads, because a plan may never make limits stricter than the platform's defaults. See [Rate limits](rate-limits.md).
+
 ## Warnings and grace
 
 Once an hour the console compares each account's usage with its limits, for five caps:

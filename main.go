@@ -82,6 +82,8 @@ func main() {
 		runFeatures(args)
 	case "gate":
 		runGate(args)
+	case "ratelimit":
+		runRatelimit(args)
 	case "ship":
 		runShip(args)
 	case "promote":
@@ -278,6 +280,7 @@ Your apps — ship and run software on a CARLOS deployment
   features        an app's own feature flags, stored and served by the
                    platform, never interpreted: set | list
   gate            a shared password in front of an app's hostnames
+  ratelimit       per-client limits on an app's instances
   logs            an app's merged log timeline: its own output plus platform
                    events (wakes, restarts, failures); -f follows live
   errors          error groups for an app: log lines at the set level plus

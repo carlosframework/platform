@@ -52,6 +52,10 @@ is the operator's call, and --domain is required.
 
 `
 
+// instancesTruncatedNote is the line that says an instance list stopped at
+// the console's 500-record cap. `carlos ratelimit` ends a cut fan-out with it too.
+const instancesTruncatedNote = "(truncated at 500 records)"
+
 func runInstancesEnable(args []string) {
 	fs := flag.NewFlagSet("instances enable", flag.ExitOnError)
 	app := appFlag(fs, "app whose instances this enables")
@@ -591,7 +595,7 @@ func runInstancesList(args []string) {
 		mutedf(stdout, instancesListRetryHint, app2, app2)
 	}
 	if truncated {
-		mutedf(stdout, "(truncated at 500 records)")
+		mutedf(stdout, "%s", instancesTruncatedNote)
 	}
 	// total is the server's count of every record matching --match/--health, not
 	// just the page returned above — worth a line only when a filter is

@@ -443,6 +443,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		Replicas:    replicaSet(rec.Replicas),
 		Replica:     rec.Role == "replica",
 		Gate:        rec.Gate,
+		RateLimit:   rec.RateLimitColumn(),
 		Provisioned: true, Seed: seed, Status: "ready",
 		// The record's own settings over the app's policy (settings spec
 		// §3.2); "" for default settings, so an untouched fleet mints the
@@ -1372,6 +1373,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						log.Printf("provision: converged %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
 					}
 				}
+				if col := rec.RateLimitColumn(); existing.RateLimit != col {
+					if cfg.DryRun {
+						log.Printf("provision: dry-run: would converge %s rate limit %s -> %s", rec.Host, rateLimitWord(existing.RateLimit), rateLimitWord(col))
+					} else if err := reg.SetRateLimit(rec.Host, col); err != nil {
+						log.Printf("provision: converge rate limit on %s: %v", rec.Host, err)
+					} else {
+						log.Printf("provision: converged %s rate limit %s -> %s", rec.Host, rateLimitWord(existing.RateLimit), rateLimitWord(col))
+					}
+				}
 				// The seed source goes first, and the seed command follows only
 				// once it has landed (seeded-instances preflight M10). A row
 				// whose record has a seed gets its seed column before its seed
@@ -1798,6 +1808,15 @@ func gateWord(hash string) string {
 		return "open"
 	}
 	return "set"
+}
+
+// rateLimitWord renders a rate_limit column for a log line: "default" or
+// "custom", never the settings themselves.
+func rateLimitWord(col string) string {
+	if col == "" {
+		return "default"
+	}
+	return "custom"
 }
 
 // knownAccounts lists accounts/ and materializes the sqid set this pass

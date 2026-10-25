@@ -1360,7 +1360,7 @@ func TestBackhaulInflightCapIsPerHomeBox(t *testing.T) {
 	// would hang for the whole 5s budget and be visible as a failure.)
 	homedOn(t, m, "betty", "192.0.2.5", "saturated.test")
 
-	release, ok := e.backhaulAcquire("betty")
+	release, ok, _ := e.backhaulAcquire("betty", "")
 	if !ok {
 		t.Fatal("the first slot toward a box must always be available")
 	}
@@ -1390,10 +1390,13 @@ func TestBackhaulSlotHeldForStreamLife(t *testing.T) {
 	backhaulCap(t, 1)
 
 	streaming, finish := make(chan struct{}), make(chan struct{})
+	// Every admitted request runs this handler, the last one too, so the
+	// signal is one-shot: a second close would panic that request's handler.
+	var streamingOnce sync.Once
 	_, eip := fakeHomeEdge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "first ")
 		w.(http.Flusher).Flush() // headers and a first chunk are on the wire
-		close(streaming)
+		streamingOnce.Do(func() { close(streaming) })
 		<-finish
 		fmt.Fprint(w, "last")
 	}))
@@ -1443,6 +1446,12 @@ func TestBackhaulSlotHeldForStreamLife(t *testing.T) {
 	if after.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d after the stream ended, want 200 — the slot must have been released", after.StatusCode)
 	}
+	// Headers are flushed before the handler goes on, so a status alone
+	// would pass over a handler that died mid-answer: the body must finish.
+	body, err = io.ReadAll(after.Body)
+	if err != nil || string(body) != "first last" {
+		t.Fatalf("third body = %q (%v), want the whole answer", body, err)
+	}
 }
 
 // Saturation is one throttled journal line per home box, never silence and
@@ -1457,7 +1466,7 @@ func TestBackhaulSaturationLogsThrottledPerBox(t *testing.T) {
 	homedOn(t, m, "betty", "192.0.2.5", "betty.test")
 	homedOn(t, m, "carol", "192.0.2.6", "carol.test")
 	for _, box := range []string{"betty", "carol"} {
-		release, ok := e.backhaulAcquire(box)
+		release, ok, _ := e.backhaulAcquire(box, "")
 		if !ok {
 			t.Fatalf("%s: the first slot toward a box must always be available", box)
 		}

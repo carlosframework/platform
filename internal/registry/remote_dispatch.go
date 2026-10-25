@@ -60,6 +60,7 @@ type remoteRequest struct {
 	Replicas       string
 	Replica        bool
 	Hash           string
+	RateLimit      string
 	Hosts          []string
 	Env            string
 	Tunnel         string
@@ -251,6 +252,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetReplica(q.Host, q.Replica)
 	case "SetGate":
 		err = r.SetGate(q.Host, q.Hash)
+	case "SetRateLimit":
+		err = r.SetRateLimit(q.Host, q.RateLimit)
 	case "SetChannels":
 		err = r.SetChannels(q.Hosts, q.Channel)
 	case "SetEnvironment":

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
@@ -36,13 +37,32 @@ func NewUsageMeter() *UsageMeter {
 func (u *UsageMeter) Record(rt registry.Route, requests, bytes int64, hopped bool) {
 	u.mu.Lock()
 	row := u.m[rt.Host]
-	row.Account = release.RouteAccount(rt)
-	row.App = rt.App
+	row.SetOwner(release.RouteAccount(rt), rt.App)
 	row.Requests += requests
 	row.BytesOut += bytes
 	if hopped {
 		row.HopRequests += requests
 		row.HopBytesOut += bytes
+	}
+	u.m[rt.Host] = row
+	u.mu.Unlock()
+}
+
+// RecordRateLimited counts one request the rate limit refused, or in
+// observe mode would have refused, against rt. The request itself is
+// counted by Record like any other answer; these counters say why it was
+// (or would have been) a 429.
+func (u *UsageMeter) RecordRateLimited(rt registry.Route, d ratelimit.Decision) {
+	if d == ratelimit.Allow {
+		return
+	}
+	u.mu.Lock()
+	row := u.m[rt.Host]
+	row.SetOwner(release.RouteAccount(rt), rt.App)
+	if d == ratelimit.Shed {
+		row.RateShed++
+	} else {
+		row.RateCeiling++
 	}
 	u.m[rt.Host] = row
 	u.mu.Unlock()

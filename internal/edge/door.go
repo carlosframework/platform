@@ -25,8 +25,9 @@ package edge
 //     the gate's login re-resolution, before the gate, the cache and the
 //     dispatch.
 //
-// Nothing carries the mark across a hop. A backhauled door request is an
-// ordinary hop, and acceptHop is unchanged.
+// The mark itself never crosses a hop. A backhauled door request carries
+// only a signed X-Carlos-Hop-Door saying it is a door call (signHopDoor,
+// mesh.go), which keeps it out of the home box's rate limit and nothing more.
 
 import (
 	"context"
@@ -106,6 +107,7 @@ func (e *Edge) doorRequest(r *http.Request) (*http.Request, bool) {
 	// The mesh's vocabulary is never a door caller's to speak.
 	r.Header.Del(hopHeader)
 	r.Header.Del(hopAuthHeader)
+	r.Header.Del(hopDoorHeader)
 	tok, err := doorkey.ParseToken(raw)
 	if err != nil {
 		return nil, false

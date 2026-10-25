@@ -135,6 +135,48 @@ page asking for it and stay signed in for a week. It is set per instance.</p>
 </div>
 {{else}}<p class="small">No instances yet. A password gate is set per instance.</p>{{end}}
 
+<h2>Rate limit</h2>
+<p class="small">Turns away the addresses sending the most at once, and only while the instance is busy. The backstop is the exception: it stops a flood from one address at any time.</p>
+{{if .Settings.GatesUnavailable}}<p class="small">{{.Settings.GatesUnavailable}}</p>
+{{else if .Settings.Gates}}
+<div class="tablewrap">
+<table>
+  {{range $i, $g := .Settings.Gates}}
+  <tr>
+    <td><code>{{$g.Host}}</code></td>
+    <td>
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/ratelimit" class="settings-row">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="host" value="{{$g.Host}}">
+        <input type="hidden" name="action" value="set">
+        <label for="rl-busy-{{$i}}">Busy at (requests in flight)<span class="visually-hidden"> {{$g.Host}}</span></label>
+        <input type="number" id="rl-busy-{{$i}}" name="busy_at" min="0" max="1000000" value="{{$g.BusyAt}}" placeholder="64">
+        <label for="rl-share-{{$i}}">Per address while busy (requests in flight)<span class="visually-hidden"> {{$g.Host}}</span></label>
+        <input type="number" id="rl-share-{{$i}}" name="client_share" min="0" max="1000000" value="{{$g.Share}}" placeholder="16">
+        <label for="rl-rate-{{$i}}">Backstop (requests a second per address)<span class="visually-hidden"> {{$g.Host}}</span></label>
+        <input type="number" id="rl-rate-{{$i}}" name="rate" min="0" max="1000000" value="{{$g.Rate}}" placeholder="300">
+        <label for="rl-burst-{{$i}}">Backstop burst<span class="visually-hidden"> {{$g.Host}}</span></label>
+        <input type="number" id="rl-burst-{{$i}}" name="burst" min="0" max="1000000" value="{{$g.Burst}}" placeholder="1000">
+        <button type="submit" class="btn-sm">Save</button>
+      </form>
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/ratelimit" class="settings-row">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="host" value="{{$g.Host}}">
+        <input type="hidden" name="action" value="clear">
+        <button type="submit" class="btn-sm btn-danger">Reset to defaults</button>
+      </form>
+      {{if $g.Paths}}
+      <p class="small">Path rules, such as different numbers for /api/, are set with carlos ratelimit.</p>
+      <ul class="small">{{range $g.Paths}}<li>{{.}}</li>{{end}}</ul>
+      {{end}}
+    </td>
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Path rules, such as different numbers for /api/, are set with carlos ratelimit.</p>
+{{end}}
+
 {{end}}
 {{if eq .SettingsSection "general"}}
 {{if and .Settings .Settings.MismatchTarget}}

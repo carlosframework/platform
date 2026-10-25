@@ -1578,6 +1578,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// The password-gate form (appsettings.go's handleAppGate): member-gated,
 	// unlike the owner-only writes above it.
 	s.registerRoute("POST /a/{sqid}/apps/{app}/gate", s.handleAppGate)
+	// The rate-limit form beside it (handleAppRateLimit): member-gated too.
+	s.registerRoute("POST /a/{sqid}/apps/{app}/ratelimit", s.handleAppRateLimit)
 	// The Deploys card's form (appswap.go): member-gated, like the gate.
 	s.registerRoute("POST /a/{sqid}/apps/{app}/swap", s.handleAppSwap)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)

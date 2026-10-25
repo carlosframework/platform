@@ -36,6 +36,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +46,7 @@ import (
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -180,6 +182,22 @@ type SettingsView struct {
 type GateRow struct {
 	Host  string
 	Gated bool
+
+	// The rate-limit section's view of the same record. The four numbers
+	// are the owner's own settings as text, "" when unset, so an input's
+	// value is empty and its placeholder shows the default. Paths are the
+	// record's path rules, read-only here (the CLI edits them), each as one
+	// line of the CLI's own approved wording with every number resolved.
+	BusyAt, Share, Rate, Burst string
+	Paths                      []string
+}
+
+// rateLimitField is a setting as an input's value: "" for unset.
+func rateLimitField(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
 }
 
 // StoreCard is the Settings tab's view of apps/<acct>/<app>/store.json (issue
@@ -393,9 +411,30 @@ func (s *Server) settingsGates(ctx context.Context, acct *Account, app string) (
 		log.Printf("console: settings gates %s/%s: %v", acct.Sqid, app, err)
 		return nil, "Instance records could not be read just now."
 	}
+	// The path lines show what the edge applies, so a rule that sets only
+	// its rate still reads with its share and burst. No plan catalog, or a
+	// failed lookup, means no ceiling to clamp to.
+	var ceiling ratelimit.Ceiling
+	if l, err := s.EffectiveLimits(acct); err != nil {
+		log.Printf("console: settings rate limit ceiling %s/%s: %v", acct.Sqid, app, err)
+	} else if l != nil {
+		ceiling = l.RateCeiling()
+	}
 	rows := make([]GateRow, 0, len(recs))
 	for _, rec := range recs {
-		rows = append(rows, GateRow{Host: rec.Host, Gated: rec.Gate != ""})
+		row := GateRow{Host: rec.Host, Gated: rec.Gate != ""}
+		if rl := rec.RateLimit; rl != nil {
+			row.BusyAt, row.Share = rateLimitField(rl.BusyAt), rateLimitField(rl.ClientShare)
+			row.Rate, row.Burst = rateLimitField(rl.Rate), rateLimitField(rl.Burst)
+			for _, p := range ratelimit.Resolve(*rl, ceiling).Paths {
+				row.Paths = append(row.Paths, strings.NewReplacer(
+					"{prefix}", p.Prefix,
+					"{share}", strconv.Itoa(p.ClientShare),
+					"{rate}", strconv.Itoa(p.Rate),
+					"{burst}", strconv.Itoa(p.Burst)).Replace(rateLimitPathCopy))
+			}
+		}
+		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
 	return rows, ""
@@ -1002,6 +1041,129 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 	s.audit(acct, app, addr, "gate", "set password gate on "+host+" (console)")
 	s.bumpSerial(ctx)
 	back("ok", "Password set on "+host+".")
+}
+
+// The rate-limit form's flash lines, approved copy (ids ui.ratelimit.saved,
+// .cleared and .failed in the copy review of 2026-10-24, #358), with {host}
+// where the instance goes. A refusal over the plan's ceiling is not here: it
+// is checkRateLimit's own sentence, shown as it is.
+const (
+	rateLimitSavedCopy   = "Rate limit saved on {host}."
+	rateLimitClearedCopy = "Rate limit back to defaults on {host}."
+	rateLimitFailedCopy  = "Could not save the rate limit. Try again."
+
+	// rateLimitPathCopy is the CLI's path line, cli.ratelimit.show.path,
+	// reused unedited for the page's read-only path rules.
+	rateLimitPathCopy = "{prefix}  {share} in flight per address when busy, backstop {rate} a second, bursts of {burst}"
+)
+
+// handleAppRateLimit is the Settings page's rate-limit form: set the four
+// numbers on one instance host, or reset them. Member-gated like the gate and
+// the API PATCH it mirrors, with the gate's CSRF check, read-mutate-write
+// sequence and audit row. The numbers are checked by checkRateLimit, the
+// PATCH's own check, so both doors refuse the same values in the same
+// words. Path rules are not on the form and survive a set untouched; reset
+// drops them with the rest.
+func (s *Server) handleAppRateLimit(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, _, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"),
+			http.StatusSeeOther)
+	}
+	if s.cfg.Releases == nil {
+		back("err", rateLimitFailedCopy)
+		return
+	}
+	host := strings.TrimSpace(r.FormValue("host"))
+	if !provision.ValidHostShape(host) {
+		http.NotFound(w, r)
+		return
+	}
+	var nums ratelimit.Settings
+	clearing := false
+	switch r.FormValue("action") {
+	case "clear":
+		clearing = true
+	case "set":
+		// An empty input is unset, which is 0: the default applies.
+		var vals [4]int
+		for i, name := range []string{"busy_at", "client_share", "rate", "burst"} {
+			v := strings.TrimSpace(r.FormValue(name))
+			if v == "" {
+				continue
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				back("err", rateLimitFailedCopy)
+				return
+			}
+			vals[i] = n
+		}
+		nums = ratelimit.Settings{BusyAt: vals[0], Rule: ratelimit.Rule{ClientShare: vals[1], Rate: vals[2], Burst: vals[3]}}
+	default:
+		back("err", rateLimitFailedCopy)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	if errors.Is(err, os.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("console: rate limit read %s/%s/%s: %v", acct.Sqid, app, host, err)
+		back("err", rateLimitFailedCopy)
+		return
+	}
+	if clearing {
+		rec.RateLimit = nil
+	} else {
+		if rec.RateLimit != nil {
+			nums.Paths = rec.RateLimit.Paths
+		}
+		if err := s.checkRateLimit(acct, nums); err != nil {
+			if isRateLimitRefusal(err) {
+				back("err", err.Error())
+				return
+			}
+			log.Printf("console: rate limit check %s/%s/%s: %v", acct.Sqid, app, host, err)
+			back("err", rateLimitFailedCopy)
+			return
+		}
+		if nums.Canonical() == "" {
+			rec.RateLimit = nil
+		} else {
+			rec.RateLimit = &nums
+		}
+	}
+	if err := provision.ValidateShape(*rec); err != nil {
+		log.Printf("console: rate limit shape %s/%s/%s: %v", acct.Sqid, app, host, err)
+		back("err", rateLimitFailedCopy)
+		return
+	}
+	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
+		log.Printf("console: rate limit write %s/%s/%s: %v", acct.Sqid, app, host, err)
+		back("err", rateLimitFailedCopy)
+		return
+	}
+	if clearing {
+		s.audit(acct, app, addr, "rate-limit", "rate limit cleared on "+host+" (console)")
+		s.bumpSerial(ctx)
+		back("ok", strings.ReplaceAll(rateLimitClearedCopy, "{host}", host))
+		return
+	}
+	s.audit(acct, app, addr, "rate-limit", "rate limit set on "+host+" (console)")
+	s.bumpSerial(ctx)
+	back("ok", strings.ReplaceAll(rateLimitSavedCopy, "{host}", host))
 }
 
 // handleAppDelete puts the app in the trash: the deletion-policy marker in

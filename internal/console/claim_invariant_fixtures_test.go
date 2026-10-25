@@ -827,6 +827,8 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/instances":             claimRead("lists instance records"),
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}":      claimRead("reads one instance record"),
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/move": claimRead("reads one instance's move state"),
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit": claimRead(
+		"reads one instance's rate-limit settings, plan ceiling and usage counts"),
 	"route GET /api/cli/apps/{account}/{app}/ledgers":               claimRead("lists ledgers"),
 	"route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head": claimRead("reads a ledger head"),
 	"route GET /api/cli/apps/{account}/{app}/logs":                  claimRead("reads log chunks"),
@@ -1173,6 +1175,15 @@ var claimFixtures = map[string]claimFixture{
 	}},
 	// Rename is refused for every app on an enabled console
 	// (claimUnsupported), recordless titogo included.
+	"route POST /a/{sqid}/apps/{app}/ratelimit": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			// The rate limit lives on an instance record, like the gate.
+			cx.instanceWorld(t)
+			cx.instance(t, `{"host":"acme.go.tito.io","region":"ie"}`)
+		},
+		do: claimForm("/a/bab/apps/titogo/ratelimit", "host", "acme.go.tito.io", "action", "set", "rate", "500"),
+	}},
 	"route POST /a/{sqid}/apps/{app}/rename": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo", "+bab/titogo-renamed"),
 		do:     claimRefusedForm("/a/bab/apps/titogo/rename", "to", "titogo-renamed", "confirmed", "1"),

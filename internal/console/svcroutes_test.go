@@ -581,6 +581,11 @@ var exemptFromLegacyPin = map[string]bool{
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":     true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": true,
 	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/move":   true,
+	// The rate-limit read (#358) stands on the instance GET's footing: the
+	// record it reads is one the instance role already reads and PATCHes,
+	// and the counts are that host's own refusals. It did not exist before
+	// service principals.
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit": true,
 	// The offline operator move's doors: each is operator-only behind
 	// moveOperatorGate (a service token meets the family's 404), and
 	// refuses with MV-O20 on a console with host claims or Phase 1 on.

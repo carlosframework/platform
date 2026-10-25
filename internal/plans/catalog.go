@@ -17,6 +17,8 @@ import (
 	"math"
 	"os"
 	"slices"
+
+	"github.com/carlosframework/platform/internal/ratelimit"
 )
 
 // Limits is one set of caps. In a plan it is the plan's caps; in a pack it
@@ -38,6 +40,20 @@ type Limits struct {
 	Fleets              bool   `json:"fleets,omitempty"`
 	MinScheduleSeconds  int    `json:"min_schedule_seconds,omitempty"`
 	HistoryDays         int    `json:"history_days,omitempty"`
+
+	// What an instance owner may set for the edge rate limit (spec
+	// 2026-10-24-edge-rate-limit-design.md §5.3). Zero is no ceiling. The
+	// per-second rate and the burst may not sit below the platform default:
+	// a plan that went lower would throttle an instance that never asked for
+	// a limit. The client share has no such floor.
+	RateClientShare int `json:"rate_client_share,omitempty"`
+	RatePerSecond   int `json:"rate_per_second,omitempty"`
+	RateBurst       int `json:"rate_burst,omitempty"`
+}
+
+// RateCeiling is these limits' rate fields as the edge's ceiling.
+func (l Limits) RateCeiling() ratelimit.Ceiling {
+	return ratelimit.Ceiling{ClientShare: l.RateClientShare, Rate: l.RatePerSecond, Burst: l.RateBurst}
 }
 
 // The memory tiers a plan may name. The numbers behind them belong to the
@@ -135,8 +151,14 @@ func (c *Catalog) validate() error {
 	if err := c.Ceilings.nonNegative(); err != nil {
 		return fmt.Errorf("ceilings: %w", err)
 	}
+	if err := c.Ceilings.rateAboveDefault(); err != nil {
+		return fmt.Errorf("ceilings: %w", err)
+	}
 	for name, p := range c.Plans {
 		if err := p.Limits.nonNegative(); err != nil {
+			return fmt.Errorf("plan %q: %w", name, err)
+		}
+		if err := p.Limits.rateAboveDefault(); err != nil {
 			return fmt.Errorf("plan %q: %w", name, err)
 		}
 		switch p.Limits.MemoryTier {
@@ -167,8 +189,21 @@ func (c *Catalog) validate() error {
 func (l Limits) nonNegative() error {
 	if l.RunningThings < 0 || l.SidecarsPerApp < 0 || l.IdleSeconds < 0 || l.AwakeHoursMonth < 0 ||
 		l.DiskBytes < 0 || l.StorageBytes < 0 || l.EmailPerDay < 0 || l.BandwidthBytesMonth < 0 ||
-		l.MinScheduleSeconds < 0 || l.HistoryDays < 0 {
+		l.MinScheduleSeconds < 0 || l.HistoryDays < 0 ||
+		l.RateClientShare < 0 || l.RatePerSecond < 0 || l.RateBurst < 0 {
 		return errors.New("limits may not be negative")
+	}
+	return nil
+}
+
+// rateAboveDefault refuses a rate or burst set below the platform default.
+// Zero is unset and passes.
+func (l Limits) rateAboveDefault() error {
+	if l.RatePerSecond != 0 && l.RatePerSecond < ratelimit.Defaults.Rule.Rate {
+		return fmt.Errorf("rate_per_second %d is below the platform default %d", l.RatePerSecond, ratelimit.Defaults.Rule.Rate)
+	}
+	if l.RateBurst != 0 && l.RateBurst < ratelimit.Defaults.Rule.Burst {
+		return fmt.Errorf("rate_burst %d is below the platform default %d", l.RateBurst, ratelimit.Defaults.Rule.Burst)
 	}
 	return nil
 }
@@ -229,6 +264,9 @@ func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits
 	l.EmailPerDay = clamp(l.EmailPerDay, ce.EmailPerDay)
 	l.BandwidthBytesMonth = clamp(l.BandwidthBytesMonth, ce.BandwidthBytesMonth)
 	l.IdleSeconds = clamp(l.IdleSeconds, ce.IdleSeconds)
+	l.RateClientShare = clampRate(l.RateClientShare, ce.RateClientShare)
+	l.RatePerSecond = clampRate(l.RatePerSecond, ce.RatePerSecond)
+	l.RateBurst = clampRate(l.RateBurst, ce.RateBurst)
 	if sponsored != nil {
 		l = l.generous(*sponsored)
 	}
@@ -240,6 +278,16 @@ func clamp[T int | int64](v, ceiling T) T {
 		return ceiling
 	}
 	return v
+}
+
+// clampRate is clamp for the rate fields, where zero on the plan side means
+// no ceiling of its own, not a small value. Under a catalog ceiling that
+// would leave the instance owner unbounded, so a zero becomes the ceiling.
+func clampRate(v, ceiling int) int {
+	if v == 0 {
+		return ceiling
+	}
+	return clamp(v, ceiling)
 }
 
 // generous merges o into l field by field, keeping the more generous value.
@@ -254,6 +302,9 @@ func (l Limits) generous(o Limits) Limits {
 	l.EmailPerDay = max(l.EmailPerDay, o.EmailPerDay)
 	l.BandwidthBytesMonth = max(l.BandwidthBytesMonth, o.BandwidthBytesMonth)
 	l.HistoryDays = max(l.HistoryDays, o.HistoryDays)
+	l.RateClientShare = generousRate(l.RateClientShare, o.RateClientShare)
+	l.RatePerSecond = generousRate(l.RatePerSecond, o.RatePerSecond)
+	l.RateBurst = generousRate(l.RateBurst, o.RateBurst)
 	l.StorageSelfServe = l.StorageSelfServe || o.StorageSelfServe
 	l.CustomDomains = l.CustomDomains || o.CustomDomains
 	l.Fleets = l.Fleets || o.Fleets
@@ -265,6 +316,17 @@ func (l Limits) generous(o Limits) Limits {
 		l.MinScheduleSeconds = o.MinScheduleSeconds
 	}
 	return l
+}
+
+// generousRate is generous for a rate field. On the plan side zero is no
+// ceiling, the most generous value there is, so it stays zero whatever is
+// sponsored; plain max would turn an unlimited plan and a sponsored 1 into
+// 1. A sponsored zero is unset, as for every other field.
+func generousRate(plan, sponsored int) int {
+	if plan == 0 || sponsored == 0 {
+		return plan
+	}
+	return max(plan, sponsored)
 }
 
 // addPack is v + qty*add, refusing (ok = false) anything that would overflow

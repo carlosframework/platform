@@ -181,6 +181,17 @@ type Route struct {
 	// column can never silently open a gated host.
 	Gate string
 
+	// RateLimit is the instance owner's rate-limit settings in canonical
+	// JSON (internal/ratelimit.Settings.Canonical), converged from
+	// provision.Record.RateLimit by SetRateLimit. "" is the defaults, the
+	// value every row written before the column existed carries. The edge
+	// parses it at reload, so it is IN Fingerprint(): a change must reach a
+	// running edge. Validated at the console door, never here (SetCaps's
+	// rule). Upsert preserves a non-empty value against an empty one, the
+	// gate's idiom, so a full-row writer that predates the column cannot
+	// quietly reset an owner's limits.
+	RateLimit string
+
 	Canary bool
 	// Replication is the route's litestream sync class — the rung of the
 	// replication ladder its database is replicated on. The vocabulary is
@@ -609,6 +620,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN build_state TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN seed_source TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN import_gate TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN rate_limit TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -897,10 +909,10 @@ dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
-seed_source, import_gate`
+seed_source, import_gate, rate_limit`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 55
+const routeColCount = 56
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -918,7 +930,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
-		&t.SeedSource, &t.ImportGate)
+		&t.SeedSource, &t.ImportGate, &t.RateLimit)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -1201,6 +1213,7 @@ ON CONFLICT(host) DO UPDATE SET
   addrs=excluded.addrs, health=excluded.health, steering=excluded.steering,
   replicas=excluded.replicas,
   gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END,
+  rate_limit=CASE WHEN excluded.rate_limit = '' THEN routes.rate_limit ELSE excluded.rate_limit END,
   args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
   idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
   max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END,
@@ -1269,7 +1282,7 @@ func routeArgs(t Route) []any {
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
-		t.SeedSource, t.ImportGate,
+		t.SeedSource, t.ImportGate, t.RateLimit,
 	}
 }
 
@@ -2094,6 +2107,31 @@ func (r *Registry) SetGate(host, hash string) error {
 	}
 
 	res, err := r.sql.Exec(`UPDATE routes SET gate = ? WHERE host = ?`, hash, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetRateLimit stamps or clears a route's rate-limit settings — the narrow
+// UPDATE the provision converge uses, for the same reason as SetGate: Upsert
+// preserves a set value and so could not clear one. canonical is
+// ratelimit.Settings.Canonical's output, "" for the defaults. Errors on an
+// unmatched host, SetBacking's contract.
+func (r *Registry) SetRateLimit(host, canonical string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetRateLimit", Host: host, RateLimit: canonical}, nil)
+		return err
+	}
+
+	res, err := r.sql.Exec(`UPDATE routes SET rate_limit = ? WHERE host = ?`, canonical, host)
 	if err != nil {
 		return err
 	}
@@ -3068,7 +3106,7 @@ func (r *Registry) Fingerprint() (string, error) {
 	}
 	rows, err := db.Query(`
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-       db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate,
+       db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -3080,9 +3118,9 @@ FROM routes ORDER BY rowid`)
 	for rows.Next() {
 		var rowid, hibernate int64
 		var claim ClaimOwnership
-		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate string
+		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
-			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate,
+			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID); err != nil {
 			return "", err
 		}
@@ -3101,6 +3139,12 @@ FROM routes ORDER BY rowid`)
 		// it did before the column existed.
 		if importGate != "" {
 			fmt.Fprintf(h, "\x1fimport_gate=%q", importGate)
+		}
+		// So does the rate limit: the edge parses it at reload, and a registry
+		// where no instance has custom limits digests as it did before the
+		// column existed.
+		if rateLimit != "" {
+			fmt.Fprintf(h, "\x1frate_limit=%q", rateLimit)
 		}
 		// Ownership follows the same rule: the all-default value is omitted,
 		// and each non-default field is tagged and quoted so a partial value
@@ -3309,6 +3353,7 @@ var snapshotWhenSetCols = map[string]bool{
 	"good_digest":     true,
 	"good_demand":     true,
 	"update_settings": true,
+	"rate_limit":      true,
 }
 
 func (r *Registry) SnapshotFingerprint() (string, error) {

@@ -100,6 +100,7 @@ const edgesPrefix = "control/edges/"
 const (
 	hopHeader     = "X-Carlos-Hop"
 	hopAuthHeader = "X-Carlos-Hop-Auth"
+	hopDoorHeader = "X-Carlos-Hop-Door"
 )
 
 // edgeRoleHome is the only role v1 writes, and the only one that routes.
@@ -1045,15 +1046,29 @@ func hopVerified(ctx context.Context) bool {
 	return v
 }
 
+// hopDoorKey marks a verified hop whose sender vouched, with
+// X-Carlos-Hop-Door, that the request came through its door. It never stands
+// alone: acceptHop sets it only beside hopVerifiedKey. It carries no caller,
+// so it exempts the request from the rate limit (ratelimit.go) and grants
+// nothing the door's own checks decide.
+type hopDoorKey struct{}
+
+func hopDoorFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(hopDoorKey{}).(bool)
+	return v
+}
+
 // acceptHop is the whole of hop handling on the request path, and it runs
 // before the route lookup so that BOTH of its outcomes are decided ahead of
 // anything that serves:
 //
-//	no hop header      → nothing happens at all (the overwhelming case: one
-//	                     Header.Get on a request that is not a hop).
+//	no hop header      → nothing happens beyond deleting the door mark (the
+//	                     overwhelming case: a few header lookups on a request
+//	                     that is not a hop).
 //	verified hop       → the mark goes on the context, the inbound
 //	                     X-Forwarded-For is believed, and the caller serves
-//	                     the route locally or refuses (staleHopRefusal).
+//	                     the route locally or refuses (staleHopRefusal). A
+//	                     door mark that verifies adds hopDoorKey.
 //	unverified hop     → every forwarded header is stripped and the sender is
 //	                     an ordinary client from here on.
 //
@@ -1067,6 +1082,12 @@ func hopVerified(ctx context.Context) bool {
 // into the exact bytes the MAC covers is hopMAC's job, in one place, so a
 // signer and a verifier can never disagree (mesh.go).
 func (e *Edge) acceptHop(r *http.Request, host string) (*http.Request, bool) {
+	// The door mark goes from every inbound request, unguarded: a Del behind
+	// a Get would miss an empty value, or an empty first value with a
+	// client's second behind it. Only a verified hop reads what was here,
+	// and only when it is a single value.
+	door := r.Header.Values(hopDoorHeader)
+	r.Header.Del(hopDoorHeader)
 	if r.Header.Get(hopHeader) == "" {
 		// A signature with no marker beside it is not a hop — but it is still
 		// this edge's vocabulary, and the invariant above is "deleted in ALL
@@ -1092,11 +1113,18 @@ func (e *Edge) acceptHop(r *http.Request, host string) (*http.Request, bool) {
 	// refusing hops would hurt. Keys come from the mirror's cache — a hop must
 	// never cost a bucket read.
 	current, next := e.homes.Load().meshKeys()
-	if auth == "" || !verifyHopEitherKey(current, next, host, auth, time.Now()) {
+	now := time.Now()
+	if auth == "" || !verifyHopEitherKey(current, next, host, auth, now) {
 		stripForwardedHeaders(r)
 		return r, false
 	}
-	return r.WithContext(context.WithValue(r.Context(), hopVerifiedKey{}, true)), true
+	ctx := context.WithValue(r.Context(), hopVerifiedKey{}, true)
+	// The door mark is read only here, after the hop verified: on any other
+	// request it is a header a client made up.
+	if len(door) == 1 && verifyHopDoorEitherKey(current, next, host, door[0], now) {
+		ctx = context.WithValue(ctx, hopDoorKey{}, true)
+	}
+	return r.WithContext(ctx), true
 }
 
 // stripForwardedHeaders discards every claim a request makes about who sent
