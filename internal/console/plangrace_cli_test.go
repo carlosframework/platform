@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/svcrole"
 )
@@ -36,7 +37,7 @@ func TestCLIWarningHeaderUnderAPlan(t *testing.T) {
 	overRow(t, fx)
 	token := cliToken(t, fx, "paul@keymail.dev", "code-cli-warn")
 	got := cliWarnings(t, fx, token, true)
-	if len(got) != 1 || !strings.HasPrefix(got[0], "this account is over its plan: 2 GB of 1 GB object storage") {
+	if len(got) != 1 || !strings.HasPrefix(got[0], "this account is over its plan: 1.5 GB of 1 GB object storage") {
 		t.Fatalf("warning header = %q", got)
 	}
 }
@@ -96,5 +97,21 @@ func TestCLIWarningOnAppScopedDoors(t *testing.T) {
 	resp.Body.Close()
 	if got := resp.Header.Values(planWarningHeader); resp.StatusCode != http.StatusOK || len(got) != 1 {
 		t.Fatalf("app door = %d, warnings %q", resp.StatusCode, got)
+	}
+}
+
+func TestCLIWarningSaysStorageWritesDenied(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	acct, _ := fx.st.AccountBySqid(fx.sqid)
+	st := evaluateCap(nil, capStorage, 3_000_000_000, 1_000_000_000, time.Now().Add(-time.Hour))
+	st.AccountID = acct.ID
+	if err := fx.st.PutCapState(st); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-cli-stage")
+	got := cliWarnings(t, fx, token, true)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "new uploads to this account's storage are refused") {
+		t.Fatalf("warning = %q", got)
 	}
 }

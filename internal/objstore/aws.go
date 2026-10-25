@@ -177,7 +177,7 @@ type policyDocument struct {
 // stay readable. That is the right trade when the goal is evidence rather
 // than enforcement, but anyone quoting it in a compliance answer needs to
 // know which of the two they have.
-func storePolicyJSON(bucketARN string, deny *DenyTag) string {
+func storePolicyJSON(bucketARN string, deny *DenyTag, denyWrites bool) string {
 	doc := policyDocument{
 		Version: "2012-10-17",
 		Statement: []policyStatement{
@@ -221,6 +221,16 @@ func storePolicyJSON(bucketARN string, deny *DenyTag) string {
 			Condition: map[string]map[string]any{
 				"StringEquals": {"s3:ExistingObjectTag/" + deny.Key: deny.Value},
 			},
+		})
+	}
+	if denyWrites {
+		// Plans 4b: a store past its plan's storage grace refuses new
+		// uploads. Unconditional, and on PutObject only: reads, lists and
+		// deletes stay allowed so the customer can clean up.
+		doc.Statement = append(doc.Statement, policyStatement{
+			Effect:   "Deny",
+			Action:   []string{"s3:PutObject"},
+			Resource: bucketARN + "/*",
 		})
 	}
 	b, err := json.Marshal(doc)
@@ -388,7 +398,7 @@ func (p *awsProvisioner) DeleteBucket(ctx context.Context, name string) error {
 // An empty boundary is legal here only because MemProvisioner and the
 // contract tests construct provisioners with no IAM at all. Every real
 // console refuses to boot without one (cmd/console/main.go, storeBackend).
-func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag) (string, error) {
+func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag, denyWrites bool) (string, error) {
 	var arn string
 	in := &iam.CreateUserInput{
 		UserName: aws.String(name),
@@ -415,7 +425,7 @@ func (p *awsProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN s
 	_, err = p.iam.PutUserPolicy(ctx, &iam.PutUserPolicyInput{
 		UserName:       aws.String(name),
 		PolicyName:     aws.String(policyName),
-		PolicyDocument: aws.String(storePolicyJSON(bucketARN, deny)),
+		PolicyDocument: aws.String(storePolicyJSON(bucketARN, deny, denyWrites)),
 	})
 	if err != nil {
 		return "", fmt.Errorf("objstore: put policy for user %q: %w", name, err)

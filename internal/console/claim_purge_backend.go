@@ -42,7 +42,7 @@ var _ objstore.Provisioner = claimPurgeStore{}
 func (p claimPurgeStore) EnsureBucket(context.Context, string) (string, error) {
 	return "", hostops.ErrContract
 }
-func (p claimPurgeStore) EnsureUser(context.Context, string, string, string, *objstore.DenyTag) (string, error) {
+func (p claimPurgeStore) EnsureUser(context.Context, string, string, string, *objstore.DenyTag, bool) (string, error) {
 	return "", hostops.ErrContract
 }
 func (p claimPurgeStore) MintKey(context.Context, string) (string, string, error) {

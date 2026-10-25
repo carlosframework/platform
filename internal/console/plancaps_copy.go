@@ -43,4 +43,10 @@ var planNoticeCopy = map[string]string{
 	"email.warn":           "- %s.",
 	"email.over":           "- %s, over the limit. Nothing changes until %s.",
 	"email.ways_out":       "To stay within the plan, buy a pack, move to a bigger plan, or clean up.\n\nAccount settings:\n%s",
+	// Plans 4b: an after-grace stage in force. Approved by delegation (Luna,
+	// docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4B.md).
+	"banner.email_paused":   "Email is paused until midnight UTC: this account sent %s.",
+	"cli.email_paused":      "email is paused until midnight utc: this account sent %s",
+	"banner.storage_denied": "New uploads to this account's storage are refused: %s. Downloads and deletes still work.",
+	"cli.storage_denied":    "new uploads to this account's storage are refused: %s. downloads and deletes still work",
 }

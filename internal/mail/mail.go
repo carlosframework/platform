@@ -83,6 +83,9 @@ type Provisioned struct {
 const (
 	PauseKindCap  = "cap"
 	PauseKindRate = "rate"
+	// PauseKindPlan is the account-wide pause at twice the plan's daily
+	// email limit (plans 4b). Like a cap pause it lifts on the UTC day roll.
+	PauseKindPlan = "plan"
 )
 
 // Standalone is a displayed credential for something not running on CARLOS.

@@ -294,7 +294,7 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	if rec.Scanning != nil {
 		deny = rec.Scanning.Enforce
 	}
-	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny)
+	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny, rec.WritesDenied != nil)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}

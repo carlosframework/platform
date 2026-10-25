@@ -16,7 +16,7 @@ func overRow(t *testing.T, fx *consoleFixture) *Account {
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	// The real clock: page views and CLI requests record notice at
 	// time.Now(), which must not fall before the first over.
-	st := evaluateCap(nil, capStorage, 2_000_000_000, 1_000_000_000, time.Now().Add(-time.Hour))
+	st := evaluateCap(nil, capStorage, 1_500_000_000, 1_000_000_000, time.Now().Add(-time.Hour))
 	st.AccountID = acct.ID
 	if err := fx.st.PutCapState(st); err != nil {
 		t.Fatal(err)
@@ -29,7 +29,7 @@ func TestBannerShowsPlanNotices(t *testing.T) {
 	overRow(t, fx)
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/"))
-	if !strings.Contains(body, "This account is over its plan: 2 GB of 1 GB object storage") {
+	if !strings.Contains(body, "This account is over its plan: 1.5 GB of 1 GB object storage") {
 		t.Fatalf("account page has no plan banner:\n%s", body)
 	}
 }
@@ -86,5 +86,36 @@ func TestBannerNoticeOnlyWhenRendered(t *testing.T) {
 	fx.srv.render(httptest.NewRecorder(), http.StatusOK, "message", p)
 	if st, _ := capRow(t, fx, acct, capStorage); st.NoticeAt.IsZero() {
 		t.Fatal("a rendered banner recorded no notice")
+	}
+}
+
+// Plans 4b: while a stage is active the banner says what is refused.
+func TestBannerSaysEmailPaused(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	acct, _ := fx.st.AccountBySqid(fx.sqid)
+	st := evaluateCap(nil, capEmail, 100, 50, time.Now()) // free: 50 a day, paused at 100
+	st.AccountID = acct.ID
+	if err := fx.st.PutCapState(st); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "Email is paused until midnight UTC") {
+		t.Fatalf("no email-paused banner:\n%s", body)
+	}
+}
+
+func TestBannerSaysStorageWritesDenied(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	acct, _ := fx.st.AccountBySqid(fx.sqid)
+	st := evaluateCap(nil, capStorage, 3_000_000_000, 1_000_000_000, time.Now().Add(-time.Hour)) // 3x: the hard ceiling
+	st.AccountID = acct.ID
+	if err := fx.st.PutCapState(st); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "New uploads to this account&#39;s storage are refused") {
+		t.Fatalf("no storage-denied banner:\n%s", body)
 	}
 }

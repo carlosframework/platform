@@ -1118,7 +1118,7 @@ func claimUnserializedSetPaused(ctx context.Context, s release.Store, p Provisio
 // hold this credential, and re-arming it is exactly what per-instance mode
 // exists to prevent. A pause is always allowed.
 func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
-	acct, app, sender string, paused bool, kind string, now time.Time) (*Sender, error) {
+	acct, app, sender string, paused bool, kind string, now time.Time, eligible func(*Sender) bool) (*Sender, error) {
 
 	sn, etag, err := GetSender(ctx, s, acct, app, sender)
 	if err != nil {
@@ -1126,6 +1126,13 @@ func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Pr
 	}
 	if sn == nil || sn.Provisioned == nil {
 		return nil, ErrNotProvisioned
+	}
+	// The caller's condition is asked of the sender as read HERE, inside
+	// the mutation, not of an earlier listing: a pause taken in between
+	// must never be overwritten by an automatic one (Astra plans-4b
+	// finding 2). The PutSender below is conditional on this read.
+	if eligible != nil && !eligible(sn) {
+		return nil, ErrNotEligible
 	}
 	if !paused && sn.PerInstance {
 		return nil, fmt.Errorf("mail: %s/%s: resume its instance senders instead: %w", acct, app, ErrPerInstance)
@@ -2005,8 +2012,22 @@ func SetPaused(ctx context.Context, s release.Store, p Provisioner,
 
 func SetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
 	acct, app, sender string, paused bool, kind string, now time.Time) (*Sender, error) {
+	return SetSenderPausedIf(ctx, s, p, acct, app, sender, paused, kind, now, nil)
+}
+
+// ErrNotEligible is SetSenderPausedIf's answer when the sender, as read
+// inside the mutation, no longer meets the caller's condition. Nothing was
+// changed.
+var ErrNotEligible = errors.New("mail: sender no longer eligible for this change")
+
+// SetSenderPausedIf is SetSenderPaused that first asks eligible of the
+// sender as read inside the mutation (nil: always). Automatic pauses and
+// resumes use it so that their decision rests on current state, not on a
+// listing taken earlier.
+func SetSenderPausedIf(ctx context.Context, s release.Store, p Provisioner,
+	acct, app, sender string, paused bool, kind string, now time.Time, eligible func(*Sender) bool) (*Sender, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
-		return claimUnserializedSetSenderPaused(ctx, s, p, acct, app, sender, paused, kind, now)
+		return claimUnserializedSetSenderPaused(ctx, s, p, acct, app, sender, paused, kind, now, eligible)
 	}
 	var claimResult0 *Sender
 	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
@@ -2015,7 +2036,7 @@ func SetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
 				p = claimMarkedProvisioner{raw: p}
 			}
 			var err error
-			claimResult0, err = claimUnserializedSetSenderPaused(ctx, s, p, acct, app, sender, paused, kind, now)
+			claimResult0, err = claimUnserializedSetSenderPaused(ctx, s, p, acct, app, sender, paused, kind, now, eligible)
 			return err
 		})
 	})

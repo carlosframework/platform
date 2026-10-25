@@ -42,7 +42,7 @@ func TestClaimAppMutationGate(t *testing.T) {
 	base := func() hostops.AppAdmission {
 		return hostops.AppAdmission{V: 1, AppID: "app", Revision: 1, Epoch: 1, State: "open", Registrations: map[string]hostops.Registration{}, Effects: map[string]hostops.Effect{}}
 	}
-	for _, door := range []string{"restore", "protection", "store-grant", "store-provision", "store-rotate", "store-rotate-finish", "store-destroy", "scan-regrant", "store-declare"} {
+	for _, door := range []string{"restore", "protection", "store-grant", "store-provision", "store-rotate", "store-rotate-finish", "store-destroy", "scan-regrant", "store-declare", "plan-storage-regrant"} {
 		t.Run(door, func(t *testing.T) {
 			ctx := context.Background()
 			begin := func(a hostops.AppAdmission, id string) (*hostops.OperationHandle, error, *hostops.ControlWriter) {

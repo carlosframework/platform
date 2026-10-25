@@ -202,11 +202,11 @@ func (p claimStoreProvisioner) EnsureBucket(ctx context.Context, name string) (s
 	}
 	return p.raw.EnsureBucket(ctx, name)
 }
-func (p claimStoreProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *objstore.DenyTag) (string, error) {
+func (p claimStoreProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *objstore.DenyTag, denyWrites bool) (string, error) {
 	if err := p.userPolicy(ctx, name, bucketARN); err != nil {
 		return "", err
 	}
-	return p.raw.EnsureUser(ctx, name, path, bucketARN, deny)
+	return p.raw.EnsureUser(ctx, name, path, bucketARN, deny, denyWrites)
 }
 func (p claimStoreProvisioner) MintKey(ctx context.Context, user string) (string, string, error) {
 	if err := p.user(ctx, "MintKey", user); err != nil {

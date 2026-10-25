@@ -1,0 +1,5 @@
+# Census overlay plans-4b-after-grace, written by census-propose (#369). census-ruling-plans-4b-after-grace, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-plans-4b-after-grace.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/console	8a40b10ae28da7dc179120d2642ceb2f5b4b11af56d2f63fbeac72564ac04f40
+@coverage	internal/mail	05a47dcae9895be45f129a564dd4749920ffda2bbec6cf733689c17a8c130f15
+@coverage	internal/objstore	00ab61b5784339ab8ab911ecfabc006a64275676c48138903f5d68fafd225305

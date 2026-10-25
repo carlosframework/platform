@@ -479,7 +479,7 @@ func TestEnsureUserAlreadyExists(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil)
+	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +512,7 @@ func TestEnsureUserFresh(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil)
+	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +607,7 @@ func TestEnsureUserStampsThePermissionsBoundary(t *testing.T) {
 		},
 	}
 	p := &awsProvisioner{iam: iamStub, region: "eu-west-1", boundary: boundary}
-	if _, err := p.EnsureUser(context.Background(), "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-bab-titogo", nil); err != nil {
+	if _, err := p.EnsureUser(context.Background(), "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-bab-titogo", nil, false); err != nil {
 		t.Fatalf("EnsureUser: %v", err)
 	}
 	if seen == nil {
@@ -634,7 +634,7 @@ func TestEnsureUserOmitsAnEmptyBoundary(t *testing.T) {
 		},
 	}
 	p := &awsProvisioner{iam: iamStub, region: "eu-west-1"}
-	if _, err := p.EnsureUser(context.Background(), "u", UserPath, "arn:aws:s3:::b", nil); err != nil {
+	if _, err := p.EnsureUser(context.Background(), "u", UserPath, "arn:aws:s3:::b", nil, false); err != nil {
 		t.Fatalf("EnsureUser: %v", err)
 	}
 	if sent {

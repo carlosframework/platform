@@ -83,6 +83,11 @@ func (s *Server) planGraceAccount(ctx context.Context, acct *Account, now time.T
 				return err
 			}
 			states = append(states, st)
+			if c == capStorage {
+				if err := s.convergeStorageDeny(ctx, acct, st, true, now); err != nil {
+					log.Printf("console: plan grace %s: storage stage: %v", acct.Sqid, err)
+				}
+			}
 		case errs[c] != nil:
 			log.Printf("console: plan grace %s: %s: %v (row kept)", acct.Sqid, c, errs[c])
 			if p := byCap[c]; p != nil {
@@ -92,6 +97,17 @@ func (s *Server) planGraceAccount(ctx context.Context, acct *Account, now time.T
 			if err := s.store.DeleteCapState(acct.ID, c); err != nil {
 				return err
 			}
+		}
+	}
+	if _, measured := measures[capStorage]; !measured && errs[capStorage] == nil {
+		// The plan sets no storage limit: nothing can be over it.
+		if err := s.clearStorageDeny(ctx, acct, now); err != nil {
+			log.Printf("console: plan grace %s: storage clear: %v", acct.Sqid, err)
+		}
+	}
+	if s.cfg.MailProvisioner != nil {
+		if err := s.resumePlanMail(ctx, acct, now); err != nil {
+			log.Printf("console: plan grace %s: mail resume: %v", acct.Sqid, err)
 		}
 	}
 	return s.notifyPlanOwners(ctx, acct, states, now)
@@ -160,7 +176,7 @@ func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []c
 
 func (s *Server) planNoticeEmail(acct *Account, due []capState) (string, string) {
 	lines := []string{fmt.Sprintf(planNoticeCopy["email.intro"], acct.Sqid), ""}
-	for _, n := range planNoticesOf(due, time.Now()) {
+	for _, n := range planNoticesOf(due, time.Now(), nil) {
 		lines = append(lines, planNoticeText(n, "email"))
 	}
 	settings := s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/settings"
@@ -174,16 +190,24 @@ type planNotice struct {
 	Level       capLevel
 	Used, Limit int64
 	GraceEnds   time.Time
+	// Stage names an after-grace stage in force (plans 4b): "email_paused"
+	// or "storage_denied"; "" when none.
+	Stage string
 }
 
 // planNoticesOf is the caps at warn or over in the current period, in
 // capOrder. A row left from an ended day or month is not shown.
-func planNoticesOf(states []capState, now time.Time) []planNotice {
+// stage, when not nil, names the after-grace stage in force for a row.
+func planNoticesOf(states []capState, now time.Time, stage func(capState) string) []planNotice {
 	var out []planNotice
 	for _, c := range capOrder {
 		for _, st := range states {
 			if st.Cap == c && st.Period == capPeriod(c, now) && (st.Level == levelWarn || st.Level.over()) {
-				out = append(out, planNotice{Cap: st.Cap, Level: st.Level, Used: st.Used, Limit: st.Limit, GraceEnds: st.GraceEnds})
+				n := planNotice{Cap: st.Cap, Level: st.Level, Used: st.Used, Limit: st.Limit, GraceEnds: st.GraceEnds}
+				if stage != nil {
+					n.Stage = stage(st)
+				}
+				out = append(out, n)
 			}
 		}
 	}
@@ -194,6 +218,9 @@ func planNoticesOf(states []capState, now time.Time) []planNotice {
 // "email".
 func planNoticeText(n planNotice, surface string) string {
 	use := usagePhrase(n)
+	if f, ok := planNoticeCopy[surface+"."+n.Stage]; ok && n.Stage != "" {
+		return fmt.Sprintf(f, use)
+	}
 	if n.Level.over() {
 		return fmt.Sprintf(planNoticeCopy[surface+".over"], use, n.GraceEnds.UTC().Format("2 January 2006"))
 	}
@@ -231,7 +258,7 @@ func (s *Server) planBanner(acct *Account, role string, now time.Time) ([]string
 		return nil, nil
 	}
 	var lines []string
-	for _, n := range planNoticesOf(states, now) {
+	for _, n := range planNoticesOf(states, now, s.planStage(acct, now)) {
 		lines = append(lines, planNoticeText(n, "banner"))
 	}
 	if role != RoleOwner || len(lines) == 0 {
@@ -283,7 +310,7 @@ func (s *Server) writePlanWarnings(w http.ResponseWriter, r *http.Request, p Pri
 		return
 	}
 	now := time.Now()
-	for _, n := range planNoticesOf(states, now) {
+	for _, n := range planNoticesOf(states, now, s.planStage(acct, now)) {
 		w.Header().Add(planWarningHeader, planNoticeText(n, "cli"))
 	}
 	seen := shownStates(states, now)
@@ -308,4 +335,24 @@ func (s *Server) isOwner(acct *Account, addr string) bool {
 		}
 	}
 	return false
+}
+
+// planStage names the after-grace stage in force for a cap row, for the
+// banner and CLI line (plans 4b): the same predicates enforcement uses.
+// nil when the account's limits cannot be read.
+func (s *Server) planStage(acct *Account, now time.Time) func(capState) string {
+	l, err := s.EffectiveLimits(acct)
+	if err != nil || l == nil {
+		return nil
+	}
+	pauseAt := planMailPauseAt(l, s.cfg.PlanCatalog.Ceilings)
+	return func(st capState) string {
+		switch {
+		case st.Cap == capEmail && pauseAt > 0 && st.Used >= pauseAt:
+			return "email_paused"
+		case st.Cap == capStorage && storageDenyDue(st, now):
+			return "storage_denied"
+		}
+		return ""
+	}
 }

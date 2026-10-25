@@ -153,6 +153,21 @@ type Record struct {
 	Grant       *GrantBlock  `json:"grant,omitempty"`
 	Provisioned *Provisioned `json:"provisioned,omitempty"`
 	Scanning    *ScanBlock   `json:"scanning,omitempty"`
+	// WritesDenied, when set, makes the store's policy refuse new uploads
+	// (plans 4b): the account is past its plan's storage grace. The grant
+	// walk reads it on every run, as it reads Scanning.Enforce.
+	WritesDenied *WritesDenied `json:"writes_denied,omitempty"`
+	// WritesDenyApplied is what the last successful grant wrote into the
+	// policy for WritesDenied (nil: never written, the same as false). It
+	// lets a regrant that failed after the record changed be retried
+	// (Astra plans-4b finding 1).
+	WritesDenyApplied *bool `json:"writes_deny_applied,omitempty"`
+}
+
+// WritesDenied says why a store refuses uploads, and since when.
+type WritesDenied struct {
+	Reason string    `json:"reason"`
+	At     time.Time `json:"at"`
 }
 
 // Key is the app's own store — KeyIn(acct, app, "") by another name, kept

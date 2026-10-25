@@ -11,6 +11,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -181,7 +182,7 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 	// untouched. The first two never auto-resume by design; the third must
 	// not, because resuming reactivates every key including the standalones
 	// and the app credential every instance still holds.
-	if sn.Provisioned.PauseKind != mail.PauseKindCap || sn.PerInstance {
+	if (sn.Provisioned.PauseKind != mail.PauseKindCap && sn.Provisioned.PauseKind != mail.PauseKindPlan) || sn.PerInstance {
 		return sn, false, nil
 	}
 	pausedDay := sn.Provisioned.At.UTC().Format("2006-01-02")
@@ -191,7 +192,18 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 		// future) — not a day roll yet.
 		return sn, false, nil
 	}
-	if _, err := mail.SetSenderPaused(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, false, "", now); err != nil {
+	// Asked again of the sender as read inside the mutation: sn may be a
+	// stale listing, and a pause taken since (manual, rate) must stay
+	// (Astra plans-4b finding 2).
+	stillStale := func(cur *mail.Sender) bool {
+		return cur.Provisioned != nil && !cur.Provisioned.Active && !cur.PerInstance &&
+			(cur.Provisioned.PauseKind == mail.PauseKindCap || cur.Provisioned.PauseKind == mail.PauseKindPlan) &&
+			cur.Provisioned.At.UTC().Format("2006-01-02") < today
+	}
+	if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, false, "", now, stillStale); err != nil {
+		if errors.Is(err, mail.ErrNotEligible) {
+			return sn, false, nil
+		}
 		return nil, false, err
 	}
 	if a, err := s.store.AccountBySqid(acct); err != nil {
@@ -220,6 +232,17 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 // presents to the member as "email stopped working", which is the failure
 // this whole mechanism is supposed to prevent someone else's tenant causing.
 func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string, now time.Time) (bool, string, error) {
+	// The account-wide plan pause (plans 4b) runs after the sender's own
+	// checks, whatever they decided: one sender's event can carry the
+	// account past twice its daily limit.
+	// It measures TODAY, not the event's day: a delayed event for an
+	// earlier day must not pause an account that has since resumed (Astra
+	// plans-4b finding 3). The sender's own counters keep the event's day.
+	defer func() {
+		if _, err := s.enforceAccountMail(ctx, acct, time.Now()); err != nil {
+			log.Printf("console: plan mail %s: %v", acct, err)
+		}
+	}()
 	sn, _, err := mail.GetSender(ctx, s.cfg.Releases, acct, app, sender)
 	if err != nil {
 		return false, "", err

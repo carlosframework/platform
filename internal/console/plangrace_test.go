@@ -231,10 +231,10 @@ func TestExpiredPeriodIsNotDueOrShown(t *testing.T) {
 	if afterGraceDue(st, nov) {
 		t.Error("October's bandwidth row is due in November")
 	}
-	if got := planNoticesOf([]capState{st}, nov); len(got) != 0 {
+	if got := planNoticesOf([]capState{st}, nov, nil); len(got) != 0 {
 		t.Errorf("October's row shown in November: %v", got)
 	}
-	if got := planNoticesOf([]capState{st}, oct.Add(time.Hour)); len(got) != 1 {
+	if got := planNoticesOf([]capState{st}, oct.Add(time.Hour), nil); len(got) != 1 {
 		t.Errorf("current row not shown: %v", got)
 	}
 }
