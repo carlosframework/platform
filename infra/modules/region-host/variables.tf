@@ -116,6 +116,30 @@ variable "scope_ssm_parameter_reads" {
   default     = true
 }
 
+variable "deny_release_key_reads" {
+  description = <<-EOT
+    Add an explicit Deny on this role reading /carlos/release-key from SSM,
+    regardless of how wide ssm_parameter_arn is (hunt finding H1-M2).
+
+    scope_ssm_parameter_reads only protects the key when ssm_parameter_arn is
+    narrow. A deployment that sets ssm_parameter_arn to `.../parameter/carlos/*`
+    — the common case — puts /carlos/release-key INSIDE the allowed pattern,
+    and the managed AmazonSSMManagedInstanceCore Allow then lets an
+    internet-facing box read the root release-signing key. This deny names the
+    key path (and its ancestor GetParametersByPath list paths) by Resource, so
+    an explicit Deny wins over that Allow for the key alone, leaving every
+    other /carlos/* read the box needs untouched.
+
+    On (the default) because no host this module builds signs releases: the
+    console reads CARLOS_RELEASE_KEY from its service env/drop-in and the
+    promote scripts fetch the key with an operator profile, never the box
+    role. Set it to false only if a host on this deployment is proven to read
+    /carlos/release-key through its instance role at runtime.
+  EOT
+  type        = bool
+  default     = true
+}
+
 variable "extra_ingress" {
   description = "Additional ingress rules beyond the standard 80/443 (e.g. tcp/25 for a host running an inbound MX). The SG uses in-line rules, so extra rules MUST come through here — a standalone aws_vpc_security_group_ingress_rule in the root would fight the in-line set and be stripped on every apply."
   type = list(object({

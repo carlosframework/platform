@@ -474,6 +474,60 @@ resource "aws_iam_role_policy" "host_ssm_parameter_scope" {
   })
 }
 
+# The release-signing key, named and denied on its own.
+#
+# host_ssm_parameter_scope above only bites when ssm_parameter_arn is tight.
+# A deployment whose hosts legitimately read a swathe of /carlos/* (the usual
+# shape — pepper, smtp creds, per-app config) sets ssm_parameter_arn to
+# `.../parameter/carlos/*`, and /carlos/release-key sits INSIDE that pattern:
+# the NotResource deny does not cover it, and the managed Allow does. So an
+# internet-facing box can read the root release-signing key — the exact hole
+# found standing up a fleet (discussion #7), and re-found in the H1 hunt
+# (H1-M2) on the IE/region role.
+#
+# This deny names the key path by Resource, so it wins no matter how wide
+# ssm_parameter_arn is. The console does NOT depend on the host-role grant
+# for the key: it reads CARLOS_RELEASE_KEY from its service env/drop-in
+# (cmd/console/main.go reads os.Getenv), and the promote/ship scripts fetch
+# /carlos/release-key with an operator AWS_PROFILE, never the box role.
+#
+# The GetParametersByPath ancestor-path deny blocks the recursive-list route
+# to the key (listing /carlos or the account root returns it too) WITHOUT
+# denying a by-path read of a deeper prefix like /carlos/<app>/*, so the
+# box keeps the /carlos/* reads it needs. Two explicit Deny statements never
+# conflict with the NotResource deny above — adding deny only subtracts.
+resource "aws_iam_role_policy" "host_release_key_deny" {
+  count = var.deny_release_key_reads ? 1 : 0
+  name  = "${var.iam_name}-release-key-deny"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "DenyReleaseKeyReads"
+        Effect = "Deny"
+        Action = [
+          "ssm:GetParameter",
+          "ssm:GetParameters",
+          "ssm:GetParameterHistory",
+        ]
+        Resource = "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos/release-key"
+      },
+      {
+        Sid    = "DenyReleaseKeyAncestorPathReads"
+        Effect = "Deny"
+        Action = "ssm:GetParametersByPath"
+        Resource = [
+          "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos",
+          "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos/",
+          "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter",
+          "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/",
+        ]
+      },
+    ]
+  })
+}
+
 resource "aws_iam_instance_profile" "host" {
   name = var.iam_name
   role = aws_iam_role.host.name

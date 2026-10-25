@@ -171,6 +171,71 @@ func fakeStart(t *testing.T, fail func(cmd *exec.Cmd) error) *[]*exec.Cmd {
 
 func buildTrue() *exec.Cmd { return exec.Command("/bin/true") }
 
+// TestHunt_H1_M4_FenceFailsClosedOutsideSupervise pins the fail-closed
+// invariant for the flat start's PID-move fallback. When the agent runs in a
+// cgroup the flat-tier IMDS fence exempts (fencedSpawn — the `supervise` leaf,
+// per fence-flat-imds.sh), a flat start the shim could not place before exec
+// must NOT fall back to start-and-move: that fallback starts the tenant in the
+// agent's own (exempt) cgroup and only then moves it, so for the window the
+// tenant runs where IMDS is reachable and can leave a grandchild behind that
+// stays there after the move (hunt H1-M4). The start fails closed: nothing
+// runs, the host dir is removed, and the caller gets ErrIMDSFenceFailClosed.
+// The child is never the mover — it never runs through the exempt leaf at all.
+//
+// The control half shows the fallback is unchanged on an un-fenced box
+// (fencedSpawn false): the window exposes no exempt leaf there, so Ruling 2's
+// PID-move fallback still runs. The full end-to-end proof (a real tenant held
+// out of IMDS) needs a box with the fence and a delegated cgroup subtree; this
+// asserts the pure start-path decision a unit binary can reach.
+func TestHunt_H1_M4_FenceFailsClosedOutsideSupervise(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quietOOM(t)
+	// The shim placed the child and before agreed, then the shim died before
+	// exec: the real flat start would reach its PID-move fallback here.
+	placementFailed := &placementError{errors.New("the shim exited before exec")}
+	stubPlacement(t, func(_ *Manager, _ string, _ *exec.Cmd, before func() error) (bool, error) {
+		if before != nil {
+			if err := before(); err != nil {
+				return true, err
+			}
+		}
+		return false, placementFailed
+	})
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+
+	// Fenced: the fallback would run the tenant in the exempt leaf, so the
+	// start fails closed and nothing runs.
+	m.fencedSpawn = true
+	cmd, err := m.Start("fenced.example.com", Limit{}, buildTrue)
+	if cmd != nil || !errors.Is(err, ErrIMDSFenceFailClosed) {
+		t.Fatalf("fenced Start = %v, %v; want no command and ErrIMDSFenceFailClosed", cmd, err)
+	}
+	if errors.Is(err, placementFailed) || isPlacementError(err) {
+		t.Fatalf("the fenced refusal %v leaks the placement failure", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("fenced start ran the command %d times; a fenced fallback must run nothing", len(*calls))
+	}
+	if _, statErr := os.Stat(m.hostDir("fenced.example.com")); !os.IsNotExist(statErr) {
+		t.Fatalf("host dir after a fenced refusal: %v, want it removed (no ghost host)", statErr)
+	}
+
+	// Un-fenced control: the same placement failure still falls back to the
+	// PID-move start (Ruling 2), so an un-fenced box is not regressed.
+	m.fencedSpawn = false
+	cmd, err = m.Start("open.example.com", Limit{}, buildTrue)
+	if cmd == nil || err != nil {
+		t.Fatalf("un-fenced Start = %v, %v; want the PID-move fallback to start the command", cmd, err)
+	}
+	if got := readFixture(t, filepath.Join(m.hostDir("open.example.com"), "cgroup.procs")); got != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("un-fenced cgroup.procs = %q, want the child's PID moved in", got)
+	}
+}
+
 // TestStartNilManagerSpawnsPlainly: the nil manager is the no-delegation
 // state — one plain start, no SysProcAttr, no filesystem writes.
 func TestStartNilManagerSpawnsPlainly(t *testing.T) {

@@ -174,6 +174,22 @@ func ParseSelfCgroup(data string) (string, bool) {
 type Manager struct {
 	root string
 	logf func(string, ...any)
+	// fencedSpawn is true when the agent runs in a cgroup the flat-tier IMDS
+	// fence (carloku-infrastructure scripts/fence-flat-imds.sh) exempts from
+	// its IMDS drop — the `supervise` leaf setupAt moves us into. When it is,
+	// the flat start's PID-move fallback (startAndMoveIn) must NOT run: it
+	// starts the tenant in the agent's own cgroup and only then moves it, so
+	// for the start-to-move window the tenant runs in the exempt leaf, reaches
+	// IMDS, and can fork a grandchild that STAYS there after the move — a
+	// persistent escape (hunt H1-M4 / the start-and-move race). With the fence
+	// active there is no race-free way to keep an unplaced tenant out of the
+	// exempt leaf, so such a start fails closed. The shim, which places the
+	// child before any of its code runs, stays the only path a flat tenant
+	// starts through. Set in the production setup() from CARLOS_IMDS_FLAT_FENCE
+	// (the box sets it when the fence is deployed); false on an un-fenced box
+	// and in tests, where the window exposes no exempt leaf and the fallback
+	// keeps its Ruling 2 behaviour.
+	fencedSpawn bool
 	// locks holds each host's start lock (hostLock), made on first use.
 	locksMu sync.Mutex
 	locks   map[string]*sync.Mutex
@@ -239,6 +255,16 @@ func setup(logf func(string, ...any), retain bool) *Manager {
 	if err != nil {
 		logf("agent: exec-child accounting disabled (no delegated subtree — unit file without Delegate=?): %v", err)
 		return nil
+	}
+	// When the box has the flat-tier IMDS fence deployed (fence-flat-imds.sh),
+	// it sets CARLOS_IMDS_FLAT_FENCE on carlos-edge.service so the agent knows
+	// its own `supervise` leaf is IMDS-exempt. A flat start that cannot be
+	// placed by the shim then fails closed rather than running a tenant in that
+	// exempt leaf through the PID-move fallback (H1-M4). Un-fenced boxes leave
+	// it unset and keep the fallback's Ruling 2 behaviour.
+	if os.Getenv("CARLOS_IMDS_FLAT_FENCE") != "" {
+		m.fencedSpawn = true
+		logf("agent: flat-tier IMDS fence active — a flat start the shim cannot place fails closed (H1-M4)")
 	}
 	logf("agent: exec-child accounting armed (delegated subtree %s)", m.Root())
 	return m
@@ -332,6 +358,14 @@ func (m *Manager) sweepStale() {
 // (amadan #272). Spawning into it anyway would have the kernel SIGKILL the
 // child at once, so nothing is started.
 var ErrKilledCgroupKept = errors.New("cgroup: a cgroup that took cgroup.kill could not be made fresh before a spawn")
+
+// ErrIMDSFenceFailClosed is a flat start refused because the shim could not
+// place the child in its own (IMDS-dropped) cgroup before exec and the agent
+// runs in a cgroup the IMDS fence exempts (fencedSpawn): the PID-move fallback
+// would run the tenant in that exempt `supervise` leaf for the start-to-move
+// window, where it reaches IMDS and can leave a grandchild behind (H1-M4). The
+// start is refused rather than run through the exempt leaf: fail closed.
+var ErrIMDSFenceFailClosed = errors.New("cgroup: flat start refused: the IMDS fence is active and the child could not be placed before exec, so the start-and-move fallback would run it in the agent's IMDS-exempt cgroup (H1-M4)")
 
 // startCmd is the package's one spawn seam: every exec.Cmd.Start, the
 // shim's own included, goes through it, so a test can fake a start without
@@ -511,6 +545,9 @@ func (m *Manager) startIn(host, dir string, limit Limit, required bool, build fu
 		return nil, fmt.Errorf("%w: %s: %w", ErrLimitNotApplied, filepath.Base(dir), err)
 	}
 	if !required && !shimAvailable() {
+		if m.fencedSpawn {
+			return nil, m.refuseFencedFlatStart(host, dir, nil)
+		}
 		cmd, _, err := m.startAndMoveIn(host, dir, build, before)
 		return cmd, err
 	}
@@ -546,7 +583,14 @@ func (m *Manager) startIn(host, dir string, limit Limit, required bool, build fu
 		return nil, fmt.Errorf("%w: %s: %w", ErrLimitNotApplied, host, err)
 	}
 	// The flat start alone, after a placement failure the shim proved
-	// happened before exec.
+	// happened before exec. With the IMDS fence active the PID-move fallback
+	// would run the tenant in the agent's exempt `supervise` leaf for the
+	// start-to-move window, so it fails closed instead (H1-M4): the shim is
+	// the only path a flat tenant runs through, and it never runs tenant code
+	// outside the IMDS-dropped target cgroup.
+	if m.fencedSpawn {
+		return nil, m.refuseFencedFlatStart(host, dir, err)
+	}
 	m.logf("cgroup: %s: placement before exec failed (%v) — using the PID-move fallback for this spawn", host, err)
 	cmd, _, err = m.startAndMoveIn(host, dir, build, before)
 	return cmd, err
@@ -679,6 +723,23 @@ func (m *Manager) applyLimit(host, dir string, limit Limit, required bool) error
 	}
 	m.logf("cgroup: %s: memory.max=%dM memory.high=%dM", host, limit.MemoryMax>>20, HighOf(limit.MemoryMax)>>20)
 	return first
+}
+
+// refuseFencedFlatStart answers a flat start the shim could not place while
+// the IMDS fence is active (fencedSpawn): the PID-move fallback is not run, so
+// no tenant runs in the agent's exempt `supervise` leaf (H1-M4). The dir this
+// spawn made is removed, as every other refused start removes its own, so the
+// sampler never reports a ghost host. cause, when non-nil, is the placement
+// failure that would have triggered the fallback; it is logged, not wrapped
+// into the returned error, so a member reads one stable condition.
+func (m *Manager) refuseFencedFlatStart(host, dir string, cause error) error {
+	_ = os.Remove(dir)
+	if cause != nil {
+		m.logf("cgroup: %s: placement before exec failed (%v) and the IMDS fence is active — flat start refused, not run through the exempt leaf (H1-M4)", host, cause)
+	} else {
+		m.logf("cgroup: %s: no placement shim in this process and the IMDS fence is active — flat start refused, not run through the exempt leaf (H1-M4)", host)
+	}
+	return fmt.Errorf("%w: %s", ErrIMDSFenceFailClosed, host)
 }
 
 func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, error) {
