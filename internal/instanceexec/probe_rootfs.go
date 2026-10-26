@@ -75,8 +75,8 @@ func runRootfsChecks(e rootfsProbeEnv) instancectl.ProbeReport {
 	v := &verdicts{}
 	entries, merr := readMountinfo(e.mountinfo)
 
-	// The root is the probe image: a squashfs on a loop device, carrying
-	// the marker root wrote into it.
+	// The root is the probe image: a read-only squashfs on a loop device,
+	// carrying the marker root wrote into it.
 	if merr != nil {
 		v.add("root-image", "fail", merr.Error())
 	} else {
@@ -123,8 +123,13 @@ func runRootfsChecks(e rootfsProbeEnv) instancectl.ProbeReport {
 
 // mountEntry is one line of /proc/self/mountinfo: the mount point, the
 // root of the mount within its file system, the file system type, the
-// source and the per-mount options.
-type mountEntry struct{ Point, Root, FSType, Source, Options string }
+// source, the per-mount options, and the device (field 3, MAJ:MIN), which
+// is st_dev of the mount's files and so names the block device whatever
+// the source field reads.
+type mountEntry struct {
+	Point, Root, FSType, Source, Options string
+	Major, Minor                         uint32
+}
 
 func readMountinfo(path string) ([]mountEntry, error) {
 	b, err := os.ReadFile(path)
@@ -137,7 +142,9 @@ func readMountinfo(path string) ([]mountEntry, error) {
 // parseMountinfo reads proc_pid_mountinfo(5): six fields, optional fields
 // up to a lone "-", then the type, the source and the super options.
 // Paths carry octal escapes for space, tab, newline and backslash, which
-// are decoded. A line of another shape is an error, never skipped.
+// are decoded. A line of another shape, a device field among them that is
+// not two decimal numbers either side of one colon, is an error, never
+// skipped.
 func parseMountinfo(b []byte) ([]mountEntry, error) {
 	var out []mountEntry
 	for i, line := range strings.Split(string(b), "\n") {
@@ -152,18 +159,51 @@ func parseMountinfo(b []byte) ([]mountEntry, error) {
 				break
 			}
 		}
-		if sep < 0 || len(f) < sep+3 {
+		if sep < 0 || len(f) < sep+4 {
 			return nil, fmt.Errorf("mountinfo line %d: %q is not a mount", i+1, line)
+		}
+		major, minor, ok := parseDevice(f[2])
+		if !ok {
+			return nil, fmt.Errorf("mountinfo line %d: device %q is not MAJ:MIN", i+1, f[2])
 		}
 		out = append(out, mountEntry{
 			Root: unescapeMountinfo(f[3]), Point: unescapeMountinfo(f[4]), Options: f[5],
 			FSType: f[sep+1], Source: unescapeMountinfo(f[sep+2]),
+			Major: major, Minor: minor,
 		})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("mountinfo lists no mount")
 	}
 	return out, nil
+}
+
+// parseDevice reads mountinfo's MAJ:MIN field: decimal numbers, each
+// fitting the kernel's 32-bit dev_t halves.
+func parseDevice(s string) (major, minor uint32, ok bool) {
+	a, b, found := strings.Cut(s, ":")
+	if !found || !allDigits(a) || !allDigits(b) {
+		return 0, 0, false
+	}
+	ma, err1 := strconv.ParseUint(a, 10, 32)
+	mi, err2 := strconv.ParseUint(b, 10, 32)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return uint32(ma), uint32(mi), true
+}
+
+// allDigits reports whether s is one or more ASCII decimal digits.
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // unescapeMountinfo decodes the kernel's \ooo escapes.
@@ -185,8 +225,23 @@ func unescapeMountinfo(s string) string {
 	return b.String()
 }
 
-// rootIsImage: the mount on top at / is a squashfs on a loop device, and
-// the probe image's marker is a regular file at its root.
+// loopMajor is the loop block device's major number (LOOP_MAJOR,
+// include/uapi/linux/major.h). Every loop device has it, whatever its
+// minor; device-mapper (dm-verity among it) and disks have others.
+const loopMajor = 7
+
+// rootIsImage: the mount on top at / is the probe image, a read-only
+// squashfs on a loop device, and the image's marker is a regular file at
+// its root. The device is judged, not the source string: mountinfo's
+// MAJ:MIN is the mount's st_dev, so it must be the loop major, while the
+// source only says how the device was named at mount time. systemd 257
+// mounts RootImage= through the loop device's fd, so its source reads
+// /proc/self/fd/N (the v0.28.17 dev roll, 2026-10-26), where a mount by
+// path reads /dev/loopN; the source must be one of those two shapes and
+// nothing else. A dm-verity root is refused: the spec (C3) asks for the
+// image on a loop device and does not ask for verity. The per-mount "ro"
+// is the mount's own read-only flag; root-read-only (rootReadOnly) proves
+// the same from the other side, by a create answering EROFS.
 func rootIsImage(entries []mountEntry, marker string) (string, bool) {
 	var root *mountEntry
 	for i := range entries {
@@ -198,8 +253,11 @@ func rootIsImage(entries []mountEntry, marker string) (string, bool) {
 		return "no mount at /", false
 	}
 	var bad []string
-	if root.FSType != "squashfs" || !strings.HasPrefix(root.Source, "/dev/loop") {
-		bad = append(bad, fmt.Sprintf("/ is %s on %s, not a squashfs on a loop device", root.FSType, root.Source))
+	if root.FSType != "squashfs" || root.Major != loopMajor || !loopSource(root.Source) {
+		bad = append(bad, fmt.Sprintf("/ is %s on %s (device %d:%d), not a squashfs on a loop device", root.FSType, root.Source, root.Major, root.Minor))
+	}
+	if !slices.Contains(strings.Split(root.Options, ","), "ro") {
+		bad = append(bad, fmt.Sprintf("/ is mounted %s, not ro", root.Options))
 	}
 	if fi, err := os.Lstat(marker); err != nil {
 		bad = append(bad, err.Error())
@@ -207,6 +265,19 @@ func rootIsImage(entries []mountEntry, marker string) (string, bool) {
 		bad = append(bad, marker+" is not a regular file")
 	}
 	return strings.Join(bad, "; "), len(bad) == 0
+}
+
+// loopSource reports whether a mount source is one of the two shapes a
+// loop mount shows: /dev/loopN, or /proc/self/fd/N (a mount through the
+// loop device's fd). Nothing else passes: not /dev/loop-control, not
+// /dev/loopfoo, not a host path.
+func loopSource(s string) bool {
+	for _, prefix := range []string{"/dev/loop", "/proc/self/fd/"} {
+		if n, ok := strings.CutPrefix(s, prefix); ok && allDigits(n) {
+			return true
+		}
+	}
+	return false
 }
 
 // mountsAllowlisted is C3's probe form: every mount point is / or one of
