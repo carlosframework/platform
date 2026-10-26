@@ -234,6 +234,7 @@ var claimReadProbes = map[string]claimProbe{
 		"/api/cli/apps/bab/titogo/pending", "<pending>"),
 	"route GET /api/cli/apps/{account}/{app}/pipeline": claimAPIRead(nil, "/api/cli/apps/bab/titogo/pipeline", `"pipeline"`),
 	"route GET /api/cli/apps/{account}/{app}/regions":  claimAPIRead(nil, "/api/cli/apps/bab/titogo/regions", `"regions"`),
+	"route GET /api/cli/apps/{account}/{app}/region":   claimAPIRead(nil, "/api/cli/apps/bab/titogo/region", `"app":"titogo"`),
 	"route GET /api/cli/apps/{account}/{app}/relay": claimSerialProbe("relayEnabled stages the region's relay master through t.Setenv: process environment",
 		claimAPIRead(func(t *testing.T, cx *claimCase) { cx.relayEnabled(t) },
 			"/api/cli/apps/bab/titogo/relay", `"app":"titogo"`, `"enabled":true`)),

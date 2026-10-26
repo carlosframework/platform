@@ -6,6 +6,7 @@
 package regionlabel
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/edgesfile"
@@ -73,6 +74,17 @@ func NamesFrom(snap edgesfile.Snapshot, home string) Names {
 		n.aws[display] = best
 	}
 	return n
+}
+
+// Codes is every display code an edges file names with an AWS region,
+// sorted: the places the map can label.
+func (n Names) Codes() []string {
+	out := make([]string, 0, len(n.aws))
+	for c := range n.aws {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // BoxPlacement is a box's placement code in the record vocabulary. known

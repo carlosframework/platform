@@ -101,6 +101,8 @@ func (f appRegionFacts) SourceSentence() string {
 		return regionLabelCopy.SourceIP
 	case "default":
 		return regionLabelCopy.SourceDefault
+	case "changed":
+		return appRegionSetCopy.SourceChanged
 	}
 	return ""
 }

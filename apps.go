@@ -73,6 +73,11 @@ const appsUsage = `usage: carlos apps <create|place|build-probe|set|show|delete|
                   silent clear (a fleet box retires an app's routes on its
                   next reconcile the moment placement reads empty).
 
+  region --app <name> [--set <region>]   show the region where the app's new
+                  instances start, or change it with --set. existing
+                  instances stay where they are. changing it is for account
+                  owners and deployment operators.
+
   build-probe --app <name> </path|->   set (or clear, with "-") the path whose
                   response body names the RUNNING build, on an app that
                   already exists. "carlos deploy" polls it instead of the
@@ -151,6 +156,8 @@ func RunApps(args []string) {
 		runAppsCreate(args[1:])
 	case "place":
 		runAppsPlace(args[1:])
+	case "region":
+		runAppsRegion(args[1:])
 	case "build-probe":
 		runAppsBuildProbe(args[1:])
 	case "set":

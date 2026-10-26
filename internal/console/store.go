@@ -566,6 +566,12 @@ func (s *Store) migrate() error {
 		// predates the feature). No timezone, IP or coordinate is stored.
 		`ALTER TABLE apps ADD COLUMN region TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE apps ADD COLUMN region_source TEXT NOT NULL DEFAULT '';`,
+		// When the app's region was last changed after its create (carlos
+		// apps region --set), Unix seconds; 0 = never. The placement
+		// discrepancy log reads a record created before it as made under the
+		// old region (regiondrift.go). Member moves' region write uses the
+		// same column (member-moves design §6.6).
+		`ALTER TABLE apps ADD COLUMN region_set_at INTEGER NOT NULL DEFAULT 0;`,
 		// How a session was proved (email sign-in spec §5.4). Every session
 		// that predates the column was made through Keymail, so the default
 		// is the backfill.
@@ -706,6 +712,7 @@ func (s *Store) migrateAppsKey() error {
   build_probe   TEXT NOT NULL DEFAULT '',
   region        TEXT NOT NULL DEFAULT '',
   region_source TEXT NOT NULL DEFAULT '',
+  region_set_at INTEGER NOT NULL DEFAULT 0,
   expires_at    INTEGER NOT NULL DEFAULT 0,
   restoring     INTEGER NOT NULL DEFAULT 0,
   purge_after   INTEGER NOT NULL DEFAULT 0,
@@ -715,7 +722,7 @@ func (s *Store) migrateAppsKey() error {
 );`,
 		// The ALTERs above run before migrateAppsKey in migrate(), so
 		// deleted_at, placement, control_plane, build_probe, region,
-		// region_source and the temporary columns already exist on the old
+		// region_source, region_set_at and the temporary columns already exist on the old
 		// table by the time this rebuild copies them — a row already
 		// trashed, already placed, already the control plane, already
 		// carrying a build probe or an app region, or already temporary,
@@ -724,8 +731,8 @@ func (s *Store) migrateAppsKey() error {
 		// lifetime is carried across, and minted for a row that has none (the
 		// ALTER above adds it empty); randomblob(8) is 16 hex digits, the
 		// same form insertAppRow mints.
-		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, expires_at, restoring, purge_after, purge_for, lifetime)
-   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, expires_at, restoring, purge_after, purge_for,
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, expires_at, restoring, purge_after, purge_for, lifetime)
+   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, expires_at, restoring, purge_after, purge_for,
           CASE WHEN lifetime = '' THEN lower(hex(randomblob(8))) ELSE lifetime END FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,
@@ -1687,15 +1694,50 @@ func (s *Store) AppRegion(accountID int64, app string) (region, source string, e
 	return region, source, err
 }
 
+// SetAppRegion changes a live app's stored region, the default for its NEW
+// instances (carlos apps region --set). The update is pinned to the
+// incarnation and the region the caller read (inc, from), so a delete, a
+// rename that freed the name, a create that took it again, or another
+// change in between writes nothing: ok is false. So does a fleet placement
+// committed since the caller checked: the write is for an unplaced app. region is in the record
+// vocabulary ("" is the home). The source becomes "changed" and
+// region_set_at the time of the change. Nothing else reads the row's region
+// to place an existing instance, so no instance moves.
+//
+// It holds the name's lock (apppolicy_names.go), which a purge and a
+// rename hold while they free the name, and compares the whole incarnation
+// under it, so a same-second replacement cannot pass for the app it
+// replaced.
+func (s *Store) SetAppRegion(ctx context.Context, accountID int64, app string, inc AppIncarnation, from, to string, now time.Time) (ok bool, err error) {
+	defer s.lockAppNames(appNameKey{accountID, app})()
+	cur, live, err := s.AppIncarnationContext(ctx, accountID, app)
+	if err != nil || !live || cur != inc {
+		return false, err
+	}
+	// placement = '': the door refused a fleet-placed app, and a placement
+	// committed since must not let the write through (fleets.go writes the
+	// column without the app lock).
+	res, err := s.db.ExecContext(ctx, `UPDATE apps SET region = ?, region_source = 'changed', region_set_at = ?
+WHERE account_id = ? AND app = ? AND deleted_at = 0 AND created_at = ? AND region = ? AND placement = ''`,
+		to, now.Unix(), accountID, app, inc.createdAt, from)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // nonHomeAppRegion is one live app holding a non-home region, for the
-// roll-forward discrepancy log (spec §5.7).
+// roll-forward discrepancy log (spec §5.7). CreatedAt is the later of the
+// app's create and its last region change: a record from before either was
+// made under another default.
 type nonHomeAppRegion struct {
 	Sqid, App, Region string
 	CreatedAt         time.Time
 }
 
 func (s *Store) NonHomeAppRegions() ([]nonHomeAppRegion, error) {
-	rows, err := s.db.Query(`SELECT a.sqid, p.app, p.region, p.created_at FROM apps p
+	rows, err := s.db.Query(`SELECT a.sqid, p.app, p.region, max(p.created_at, p.region_set_at) FROM apps p
 JOIN accounts a ON a.id = p.account_id
 WHERE p.region != '' AND p.deleted_at = 0 ORDER BY a.sqid, p.app`)
 	if err != nil {

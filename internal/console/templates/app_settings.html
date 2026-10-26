@@ -22,6 +22,17 @@ release moves through, and what each one takes to promote onto.</p>
 {{if .StoredRegion.Known}}
 <p>{{.StoredRegion.Sentence}}{{with .StoredRegion.SourceSentence}} {{.}}{{end}}</p>
 <p class="small"><a href="{{.Nav}}/apps/{{.Detail.App}}/instances#app-region-line">{{.RegionLabelCopy.SeeRunning}}</a></p>
+{{if and .CanSetRegion .RegionOptions}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/region" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label for="app-region">{{.AppRegionSetCopy.ControlLabel}}</label>
+  <select id="app-region" name="region">
+    {{range .RegionOptions}}<option value="{{.Value}}"{{if eq .Value $.StoredRegion.Code}} selected{{end}}>{{.Label}}</option>{{end}}
+  </select>
+  <button type="submit" class="btn-sm">{{.AppRegionSetCopy.ControlButton}}</button>
+</form>
+<p class="small">{{.AppRegionSetCopy.ControlNote}}</p>
+{{end}}
 {{else}}
 <p class="small">Could not read where this app runs.</p>
 {{end}}

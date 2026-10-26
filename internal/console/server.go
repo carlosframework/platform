@@ -1735,6 +1735,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// The Deploys card's form (appswap.go): member-gated, like the gate.
 	s.registerRoute("POST /a/{sqid}/apps/{app}/swap", s.handleAppSwap)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/region", s.handleAppRegionSet)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/keep", s.handleAppKeep)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
@@ -2021,6 +2022,11 @@ type page struct {
 	// counts from the rows the page holds.
 	StoredRegion    appRegionFacts
 	StoredElsewhere []regionCount
+	// CanSetRegion shows Settings > General's Region control (an owner or a
+	// deployment operator, appregionset.go); RegionOptions are its choices,
+	// from the region name map in memory.
+	CanSetRegion  bool
+	RegionOptions []regionOption
 
 	InstanceDetail         *instanceDetail
 	InstanceGroups         []instanceGroup
@@ -4430,6 +4436,9 @@ func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account, se
 	}
 	if reads.swap {
 		s.loadSwapPolicy(r.Context(), p, acct)
+	}
+	if section == "general" && p.StoredRegion.Known && p.StoredRegion.Fleet == "" && s.canSetAppRegion(p.Address, p.Role) {
+		p.CanSetRegion, p.RegionOptions = true, s.appRegionPageChoices()
 	}
 	if !reads.telemetry {
 		return

@@ -255,6 +255,10 @@ var closedDoors = []string{
 	// no service role is the right holder of an operator's decision.
 	"GET /api/cli/apps/{account}/{app}/policy",
 	"PUT /api/cli/apps/{account}/{app}/policy",
+	// An app's region (appregionset.go): an account owner or a deployment
+	// operator changes it, a person in either case.
+	"GET /api/cli/apps/{account}/{app}/region",
+	"PUT /api/cli/apps/{account}/{app}/region",
 	// The sidecar manifest, shut for the instances manifest's reason and one
 	// of its own. It is standing policy — which domain, pool, regions and
 	// channel a sidecar may ever come up on — and it also carries `args`,
@@ -1096,8 +1100,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 64 {
-		t.Errorf("walked %d closed doors, want all %d (and 64 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and two billing problem doors)",
+	if seen != len(closedDoors) || seen != 66 {
+		t.Errorf("walked %d closed doors, want all %d (and 66 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and two billing problem doors)",
 			seen, len(closedDoors))
 	}
 }

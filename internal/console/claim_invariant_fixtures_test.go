@@ -848,6 +848,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/pending":               claimRead("lists pending proposals"),
 	"route GET /api/cli/apps/{account}/{app}/pipeline":              claimRead("reads the pipeline"),
 	"route GET /api/cli/apps/{account}/{app}/regions":               claimRead("reads armed regions"),
+	"route GET /api/cli/apps/{account}/{app}/region":                claimRead("reads the app's stored region and placement from SQLite and the registry; writes nothing"),
 	"route GET /api/cli/apps/{account}/{app}/relay":                 claimRead("reads relay status and heartbeats"),
 	"route GET /api/cli/apps/{account}/{app}/releases":              claimRead("lists releases"),
 	"route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize": claimRead(
@@ -1252,6 +1253,20 @@ var claimFixtures = map[string]claimFixture{
 			cx.instance(t, `{"host":"acme.go.tito.io","region":"ie"}`)
 		},
 		do: claimForm("/a/bab/apps/titogo/ratelimit", "host", "acme.go.tito.io", "action", "set", "rate", "500"),
+	}},
+	// Changing an app's region (appregionset.go) has no claim operation:
+	// a host-claim console refuses it before reading anything.
+	"route POST /a/{sqid}/apps/{app}/region": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedForm("/a/bab/apps/titogo/region", "region", "ie"),
+		status: http.StatusConflict,
+		msg:    appRegionSetCopy.ClaimOff,
+	}},
+	"route PUT /api/cli/apps/{account}/{app}/region": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPut, "/api/cli/apps/bab/titogo/region", `{"region":"ie"}`),
+		status: http.StatusConflict,
+		msg:    appRegionSetCopy.ClaimOff,
 	}},
 	"route POST /a/{sqid}/apps/{app}/rename": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo", "+bab/titogo-renamed"),
