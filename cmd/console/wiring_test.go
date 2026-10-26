@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/console"
+)
 
 // The wiring resolver, whose refusals are otherwise a fatal path nobody can
 // exercise.
@@ -94,5 +99,26 @@ func TestDBDoorWiringIsOffWithoutABucket(t *testing.T) {
 	t.Setenv("CARLOS_HIBERNATE_BUCKET", "")
 	if bucket, _, _, _ := dbDoorWiring(); bucket != "" {
 		t.Fatalf("bucket = %q, want the door off", bucket)
+	}
+}
+
+// The policy writer lease (ruling 10) follows the deployment bucket: a
+// bucket deployment gets the production leaser, a CARLOS_DEPLOYMENT_DIR one
+// none (its console is the sole writer by construction). In this file rather
+// than main_test.go because that file is package main_test and cannot reach
+// policyLeaseFor.
+func TestPolicyLeaseForFollowsTheDeploymentBucket(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	got := policyLeaseFor(env(map[string]string{"CARLOS_DEPLOYMENT_BUCKET": "deploy"}))
+	if got == nil {
+		t.Fatal("a bucket deployment has no policy leaser")
+	}
+	if reflect.ValueOf(got).Pointer() != reflect.ValueOf(console.ProductionPolicyLeaser).Pointer() {
+		t.Fatal("a bucket deployment's policy leaser is not console.ProductionPolicyLeaser")
+	}
+	if got := policyLeaseFor(env(map[string]string{"CARLOS_DEPLOYMENT_DIR": "/srv/deploy"})); got != nil {
+		t.Fatal("a directory deployment has a policy leaser")
 	}
 }

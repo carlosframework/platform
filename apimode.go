@@ -869,13 +869,26 @@ func (s *apiSession) getJSONHeader(ctx context.Context, path string) (int, http.
 // which is why this returns the raw body rather than pre-deciding what
 // counts as an error.
 func (s *apiSession) sendJSON(ctx context.Context, method, path string, in any) (int, []byte, error) {
+	status, _, body, err := s.sendJSONHeader(ctx, method, path, in, nil)
+	return status, body, err
+}
+
+// sendJSONHeader is sendJSON with request headers added (hdr, which may be
+// nil) and the response headers handed back, for the door that compares and
+// swaps on an ETag (the app policy door's If-Match).
+func (s *apiSession) sendJSONHeader(ctx context.Context, method, path string, in any, hdr http.Header) (int, http.Header, []byte, error) {
 	raw, err := json.Marshal(in)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, method, s.c.base+path, bytes.NewReader(raw))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
+	}
+	for k, vs := range hdr {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if s.c.token != "" {
@@ -883,17 +896,17 @@ func (s *apiSession) sendJSON(ctx context.Context, method, path string, in any) 
 	}
 	res, err := s.c.httpc.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer res.Body.Close()
 	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
-		return res.StatusCode, nil, offerConsoleMoved(merr)
+		return res.StatusCode, res.Header, nil, offerConsoleMoved(merr)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
-		return res.StatusCode, nil, err
+		return res.StatusCode, res.Header, nil, err
 	}
-	return res.StatusCode, body, nil
+	return res.StatusCode, res.Header, body, nil
 }
 
 // postJSON is sendJSON pinned to POST — the console door shape a create or
@@ -3357,6 +3370,11 @@ type apiInstanceRecord struct {
 	Updates         *apiUpdatesJoin `json:"update_report"`
 	UpdatesSetting  string          `json:"updates"`
 	SettingsDefault bool            `json:"settings_default"`
+	// Egress is the instance's egress read-back from its box (#328). The
+	// console sends no conflicts on this member-visible list. nil from an
+	// older console and for a host no fresh box reports: the EGRESS column
+	// prints a dash.
+	Egress *apiEgress `json:"egress,omitempty"`
 }
 
 // apiUpdatesJoin mirrors the console's updatesJoinView

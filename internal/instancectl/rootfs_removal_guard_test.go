@@ -89,13 +89,16 @@ var (
 	// and the claim launch path's owners of its own files (prepareExecGate:
 	// the old exec socket once the old unit is proven stopped; clearLaunch:
 	// the claim launch drop-in, launch.json, permit.json and exec.sock once
-	// the unit is proven empty), which the safefile rule reaches.
+	// the unit is proven empty), which the safefile rule reaches, and the
+	// egress policy's owner of its own files (#328: persistDueLocked, a host
+	// slice's egress due file and its empty directory).
 	rawRemovalOwners = map[string]bool{
 		"removeRootfsExe": true, "removeWorkerFiles": true, "removeRootfsGenFiles": true, "removeJITDropIn": true,
 		"removeGenFiles": true, "removeSharedKeyDir": true, "removeEntry": true, "removeTree": true,
 		"removeCmdExe": true, "ensureExeAs": true, "replaceLink": true,
 		"writeFileExcl": true, "BuildProbeImage": true, "bindControlSocket": true,
 		"prepareExecGate": true, "clearLaunch": true,
+		"persistDueLocked": true,
 	}
 	// rawRemovals: import path -> the functions of that package that remove.
 	rawRemovals = map[string]map[string]bool{

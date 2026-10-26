@@ -12,5 +12,5 @@ func productionPeerOK() func(net.Conn) error {
 }
 func activatedListener() (net.Listener, bool, error) { return nil, false, errors.ErrUnsupported }
 func bindControlSocket(string) (net.Listener, error) { return nil, errors.ErrUnsupported }
-func probeFixturesOK() error                         { return errors.ErrUnsupported }
+func ProbeFixturesOK() error                         { return errors.ErrUnsupported }
 func statfsBytes(string) (uint64, uint64, error)     { return 0, 0, errors.ErrUnsupported }

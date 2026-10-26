@@ -59,16 +59,16 @@ func OverlapLimit(incumbent, successor Limit) Limit {
 }
 
 // ValidParentLimit reports whether l is a limit a generation parent may
-// carry: one tier, or the sum of two. Strict containment and the root
-// control service accept nothing else.
+// carry: one size, or the sum of any two (an overlap across a size
+// change). Strict containment and the root control service accept nothing
+// else.
 func ValidParentLimit(l Limit) bool {
-	tiers := []int64{TierDefault.MemoryMax, TierChildren.MemoryMax}
-	for _, a := range tiers {
-		if l.MemoryMax == a {
+	for _, a := range Sizes {
+		if l == a.Limit {
 			return true
 		}
-		for _, b := range tiers {
-			if l.MemoryMax == a+b {
+		for _, b := range Sizes {
+			if l.MemoryMax == a.Limit.MemoryMax+b.Limit.MemoryMax {
 				return true
 			}
 		}

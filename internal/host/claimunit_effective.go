@@ -33,6 +33,24 @@ type claimEffectiveRefusal struct {
 func (e claimEffectiveRefusal) Error() string { return e.cause.Error() }
 func (e claimEffectiveRefusal) Unwrap() error { return e.cause }
 
+// claimInstanceTemplate is the installed template every ordinary run unit
+// loads; systemd reports it as the unit's FragmentPath.
+const claimInstanceTemplate = "/etc/systemd/system/carlos-instance@.service"
+
+// readClaimInstanceTemplate reads the installed template at path through
+// rootstate.OpenTrustedFile (root-owned, not group- or world-writable, one
+// link). It is a variable only so a test can hand the effective-unit check
+// a copy of the embedded template, which a file the test writes cannot
+// pass the trust check with.
+var readClaimInstanceTemplate = func(path string) ([]byte, error) {
+	f, err := rootstate.OpenTrustedFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, rootstate.MaxRecord+1))
+}
+
 func claimEffectiveUnit(ctx context.Context, s claimUnitShape, ctl func(context.Context, ...string) (string, error)) error {
 	if ctl == nil {
 		return claimEffectiveRefusal{"unknown", os.ErrPermission}
@@ -41,18 +59,13 @@ func claimEffectiveUnit(ctx context.Context, s claimUnitShape, ctl func(context.
 	fragment := "/etc/systemd/system/" + s.Unit
 	var definition []byte
 	if ordinary {
-		fragment = "/etc/systemd/system/carlos-instance@.service"
+		fragment = claimInstanceTemplate
 		var err error
 		definition, err = unitsFS.ReadFile("units/carlos-instance@.service")
 		if err != nil {
 			return err
 		}
-		f, err := rootstate.OpenTrustedFile(fragment)
-		if err != nil {
-			return err
-		}
-		body, err := io.ReadAll(io.LimitReader(f, rootstate.MaxRecord+1))
-		f.Close()
+		body, err := readClaimInstanceTemplate(fragment)
 		if err != nil {
 			return err
 		}
@@ -117,9 +130,15 @@ func claimEffectiveUnit(ctx context.Context, s claimUnitShape, ctl func(context.
 	if ordinary {
 		executable = instancectl.SystemBinary
 	}
-	if props["DropInPaths"] != "" {
+	// Root's egress nudge leaves one drop-in on a unit it ran on: accepted
+	// exactly, and only that one (claimDropinsBesidesNudge).
+	dropins, err := claimDropinsBesidesNudge(s.Unit, props["DropInPaths"])
+	if err != nil {
+		return err
+	}
+	if len(dropins) > 0 {
 		path := filepath.Join("/run/systemd/system", s.Unit+".d", "60-claim-launch.conf")
-		if props["DropInPaths"] != path {
+		if len(dropins) != 1 || dropins[0] != path {
 			return claimEffectiveRefusal{"dropins", os.ErrPermission}
 		}
 		f, err := openClaimUnitDropin(s.Unit)
@@ -192,4 +211,81 @@ func claimIPSet(raw string) ([]string, error) {
 		}
 	}
 	return kept, nil
+}
+
+// claimNudgeDropinPath is the drop-in systemd writes for root's egress
+// nudge on unit: instancectl's nudgeRunning runs `systemctl set-property
+// --runtime <unit> IPAddressAllow=` on every service running in a host
+// slice after a change to the slice's allow (run 20261025T173953-8a3366),
+// and systemd keeps it under /run/systemd/system.control until reboot.
+func claimNudgeDropinPath(unit string) string {
+	return filepath.Join(instancectl.RuntimeControlDir, unit+".d", "50-IPAddressAllow.conf")
+}
+
+// readClaimNudgeDropin reads a nudge drop-in through
+// instancectl.TrustedDropinReader, root's egress start check's reader: no
+// symlink at any step, root-owned, not group- or world-writable, one link.
+// Not rootstate.OpenTrustedFile, whose component rule refuses the `\` in
+// a unit name systemd escaped (carlos-instance@shop\x2da.example.com.service:
+// every host with a dash), so the claim checks refused every such unit
+// once root had nudged it (Task 15 review). A variable only so a test can
+// answer for a path it cannot make trusted.
+var readClaimNudgeDropin = func(path string) ([]byte, error) {
+	return claimNudgeReader.ReadPath(path)
+}
+
+// claimNudgeReader is readClaimNudgeDropin's reader: systemd's runtime
+// control directory, root's files. A variable only so a test can point it
+// at another root-owned directory.
+var claimNudgeReader = instancectl.TrustedDropinReader{}
+
+// claimNudgeDropinBody is true when a nudge drop-in sets nothing but the
+// empty IPAddressAllow= reset in the [Service] section: comments and
+// blank lines aside, exactly those two lines. An empty reset of the
+// unit's own allow cannot widen anything; any other content is refused.
+func claimNudgeDropinBody(b []byte) bool {
+	if len(b) > rootstate.MaxRecord {
+		return false
+	}
+	var lines []string
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return slices.Equal(lines, []string{"[Service]", "IPAddressAllow="})
+}
+
+// claimDropinsBesidesNudge splits a unit's DropInPaths as systemctl show
+// prints it (systemdShowList: a path under a unit name systemd escaped is
+// quoted) and returns every drop-in but root's egress nudge, which it
+// accepts only once, only at claimNudgeDropinPath and only with
+// claimNudgeDropinBody's content (Task 14 review finding 1). The claim
+// checks refuse whatever it returns, as they refused every extra drop-in
+// before, and refuse a list systemd would not have printed.
+func claimDropinsBesidesNudge(unit, dropins string) ([]string, error) {
+	paths, err := systemdShowList(dropins)
+	if err != nil {
+		return nil, claimEffectiveRefusal{"dropins", os.ErrPermission}
+	}
+	nudge := claimNudgeDropinPath(unit)
+	var rest []string
+	seen := false
+	for _, path := range paths {
+		if path != nudge || seen {
+			rest = append(rest, path)
+			continue
+		}
+		seen = true
+		body, err := readClaimNudgeDropin(path)
+		if err != nil {
+			return nil, claimEffectiveRefusal{"nudge-dropin", err}
+		}
+		if !claimNudgeDropinBody(body) {
+			return nil, claimEffectiveRefusal{"nudge-dropin", os.ErrPermission}
+		}
+	}
+	return rest, nil
 }

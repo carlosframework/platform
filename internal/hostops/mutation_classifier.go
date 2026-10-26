@@ -111,6 +111,8 @@ func ClassifyMutation(ctx context.Context, raw release.Store, w *ControlWriter, 
 		return Classification{Family: p[0], Scopes: []AppScope{{p[1], p[2]}}}, nil
 	case strings.HasPrefix(t.Key, "control/door-keys/") && len(p) == 4 && strings.HasSuffix(p[3], ".json"):
 		return appScoped("door-keys", p[2], strings.TrimSuffix(p[3], ".json"))
+	case strings.HasPrefix(t.Key, release.AppPolicyPrefix):
+		return classifyAppPolicy(t, p)
 	case strings.HasPrefix(t.Key, "control/maintenance/apps/") && len(p) >= 6:
 		return appScoped("maintenance-app", p[3], p[4])
 	case strings.HasPrefix(t.Key, "domains/") && len(p) == 2 && strings.HasSuffix(p[1], ".json"):
@@ -201,6 +203,19 @@ func classifyPromotionRecord(t MutationTarget, p []string) (Classification, erro
 		return Classification{}, fmt.Errorf("%w: %s", ErrUnclassified, t.Key)
 	}
 	return appScoped("promotion-record", p[1], p[2])
+}
+
+// classifyAppPolicy admits an app's signed operator policy,
+// control/app-policy/<acct>/<app>.json (#328, #329, spec §3), written by the
+// console's policy door and re-sign pass and deleted when the app is
+// created or purged. It is app state, scoped to exactly that app. Anything
+// else under control/app-policy/ stays unreviewed.
+func classifyAppPolicy(t MutationTarget, p []string) (Classification, error) {
+	if len(p) != 4 || !strings.HasSuffix(p[3], ".json") || (t.Method != "Put" && t.Method != "Delete") ||
+		t.Key != release.AppPolicyKey(p[2], strings.TrimSuffix(p[3], ".json")) {
+		return Classification{}, fmt.Errorf("%w: %s", ErrUnclassified, t.Key)
+	}
+	return appScoped("app-policy", p[2], strings.TrimSuffix(p[3], ".json"))
 }
 
 func appScoped(family, account, app string) (Classification, error) {

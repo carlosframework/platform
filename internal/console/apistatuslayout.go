@@ -29,6 +29,42 @@ type apiStatusLayoutRow struct {
 	// Note is the pass's last non-refusal event for the host (what a move
 	// quarantined or kept aside). Additive; an old CLI ignores it.
 	Note string `json:"note,omitempty"`
+	// Egress is the host's egress read-back as its box last sent it
+	// (status.BoxMetrics.Egress, #328), nil when the box reports none.
+	// Additive; an old CLI ignores it.
+	Egress *apiEgress `json:"egress,omitempty"`
+	// Size is the host's size cell as its box last sent it
+	// (status.RowLayout.Size, #329): a size name, "in>want", or a word
+	// (swap, ?, -). Empty from a box that predates sizes. Additive; an old
+	// CLI ignores it.
+	Size string `json:"size,omitempty"`
+}
+
+// apiEgress is one host's egress allow as root read it back from its slice
+// (status.HostEgress), plus Conflicts: the held addresses the fleet-address
+// report (egressReportPass) last found on a fleet box.
+type apiEgress struct {
+	Allowed   []string `json:"allowed,omitempty"`
+	Conflicts []string `json:"conflicts,omitempty"` // allowed addresses a fleet box now holds
+	Refused   []string `json:"refused,omitempty"`
+	State     string   `json:"state,omitempty"`
+	Detail    string   `json:"detail,omitempty"`
+}
+
+// egressView is h on the wire, nil when the box reported nothing for the
+// host. conflicts is egressConflicts' map, keyed by address: an address the
+// slice holds is a conflict whichever app's allow put it on the report.
+func egressView(h status.HostEgress, ok bool, conflicts map[string]string) *apiEgress {
+	if !ok {
+		return nil
+	}
+	e := &apiEgress{Allowed: h.Allowed, Refused: h.Refused, State: h.State, Detail: h.Detail}
+	for _, a := range h.Allowed {
+		if _, hit := conflicts[a]; hit {
+			e.Conflicts = append(e.Conflicts, a)
+		}
+	}
+	return e
 }
 
 // apiStatusLayoutBox is one box's layout report: the mode it last converged
@@ -101,6 +137,7 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	conflicts := s.egressConflicts()
 	out := make([]apiStatusLayoutBox, 0, len(boxes))
 	for _, b := range boxes {
 		if b.Metrics == nil || b.Metrics.Layout == nil {
@@ -110,7 +147,9 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 		}
 		rows := make([]apiStatusLayoutRow, 0, len(b.Metrics.Layout.Rows))
 		for host, rl := range b.Metrics.Layout.Rows {
-			rows = append(rows, apiStatusLayoutRow{Host: host, Layout: rl.Layout, Reason: rl.Reason, Note: rl.Note})
+			eg, ok := b.Metrics.Egress[host]
+			rows = append(rows, apiStatusLayoutRow{Host: host, Layout: rl.Layout, Reason: rl.Reason, Note: rl.Note,
+				Egress: egressView(eg, ok, conflicts), Size: rl.Size})
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
 		out = append(out, apiStatusLayoutBox{

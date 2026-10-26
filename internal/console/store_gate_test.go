@@ -717,7 +717,7 @@ func TestClaimSQLTableCensus(t *testing.T) {
 			t.Errorf("NonApp table %q has app column %q", x.table, x.col)
 		}
 	}
-	for _, name := range []string{"apps", "owners", "audit", "cli_tokens", "door_keys", "door_key_revisions", "pending_changes", "pending_confirms",
+	for _, name := range []string{"apps", "owners", "audit", "cli_tokens", "door_keys", "door_key_revisions", "app_policy_revisions", "pending_changes", "pending_confirms",
 		"mail_counts", "mail_sender_counts", "mail_events", "mail_event_hooks", "mail_event_deliveries"} {
 		if sp, ok := present[name]; !ok || sp.NonApp != "" {
 			t.Errorf("%s must be present and gated", name)

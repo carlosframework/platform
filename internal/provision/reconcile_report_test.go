@@ -282,7 +282,7 @@ WHEN NEW.host = '`+host+`' BEGIN SELECT RAISE(FAIL, 'injected'); END`)
 	}
 	rec.Steering, rec.AssetGen, rec.Updates = "latency", "fedcba9876543210", "manual"
 	existing := *mustGet(t, x.reg, host)
-	err = convergeOwned(x.reg, existing, *rec, nil, true, false)
+	_, err = convergeOwned(x.reg, existing, *rec, nil, true, appPolicyCols{}, false)
 	if err == nil || !strings.Contains(err.Error(), "injected") {
 		t.Fatalf("convergeOwned = %v, want the injected SetAssets failure", err)
 	}
@@ -293,7 +293,7 @@ WHEN NEW.host = '`+host+`' BEGIN SELECT RAISE(FAIL, 'injected'); END`)
 	if row.Steering != "latency" || row.UpdateSettings != EffectiveUpdates(*rec, nil).Column() {
 		t.Fatalf("the columns around the failure did not converge: steering %q update settings %q", row.Steering, row.UpdateSettings)
 	}
-	if err := convergeOwned(x.reg, *row, *rec, nil, true, true); err != nil {
+	if _, err := convergeOwned(x.reg, *row, *rec, nil, true, appPolicyCols{}, true); err != nil {
 		t.Fatalf("a dry run wrote nothing yet failed: %v", err)
 	}
 

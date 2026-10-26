@@ -195,6 +195,31 @@ type Probes struct {
 	// host. Private Metrics only: Updates names hosts and builds.
 	UpdateSettings int
 	Updates        map[string]HostUpdates
+	// Egress is root's read-back of each instance's egress allow (#328),
+	// with the agent's own policy state where root has none. nil or empty
+	// means no host reported. Private Metrics only: it names hosts.
+	Egress map[string]HostEgress
+	// SizeCommittedMiB is the sum, in MiB, of the sizes this box's awake
+	// instances run at (#329, spec §5.5), or nil with no activator armed.
+	SizeCommittedMiB *int64
+}
+
+// HostEgress is one instance's egress read-back (#328, spec §4.4): the
+// addresses its slice holds, the entries refused and why, and a state word
+// with its detail when the allow is not simply in force. Everything is
+// omitempty: a field with nothing to say is absent.
+type HostEgress struct {
+	Allowed []string `json:"allowed,omitempty"`
+	Refused []string `json:"refused,omitempty"`
+	State   string   `json:"state,omitempty"`
+	Detail  string   `json:"detail,omitempty"`
+	// Account and App are the tenant this entry is about: the host's row,
+	// stamped by the agent only when root's report was asserted from a row
+	// of that same tenant, or when the entry is the agent's own word about
+	// the row (final review F3). Both "" means it could not be attributed:
+	// operator views show it, a member never sees it.
+	Account string `json:"account,omitempty"`
+	App     string `json:"app,omitempty"`
 }
 
 // HostUpdates is root's last update decision for one instance, for the
@@ -240,6 +265,12 @@ type RowLayout struct {
 	// a refusal: what a move quarantined out of the instance directory or
 	// kept aside, and when. Paths, so private like Reason.
 	Note string `json:"note,omitempty"`
+	// Size is the row's size cell (#329, spec §5.6): the size its cgroup
+	// holds ("large"), the size in force and the one wanted when they differ
+	// ("standard>xlarge"), "swap" while a swap holds the parent, "?" when
+	// the cgroup could not be read, and "-" for a row that is not awake,
+	// not nested, or a worker. Absent on a box with no activator armed.
+	Size string `json:"size,omitempty"`
 }
 
 // LayoutReport is one box's whole layout picture: Mode is the intent the
@@ -639,6 +670,17 @@ type BoxMetrics struct {
 	// operator scanning snapshots sees only the boxes that are exposed. A
 	// fixed phrase, never a value from the environment.
 	ConfigGuard string `json:"config_guard,omitempty"`
+	// Egress is, per instance this box hosts that has something to say,
+	// root's read-back of its slice's egress allow (#328), or the agent's
+	// policy state where root has none. Host-keyed and private like
+	// RouteVersions. Omitted when empty, so a box with no egress policy
+	// publishes exactly what it did before the field existed.
+	Egress map[string]HostEgress `json:"egress,omitempty"`
+	// SizeCommittedMiB is the sum, in MiB, of the memory limits of the sizes
+	// this box's awake instances run at (#329, spec §5.5): what the box has
+	// promised, beside MemTotalBytes and MemAvailBytes. Information for the
+	// console's size door, never a gate. Omitted with no activator armed.
+	SizeCommittedMiB *int64 `json:"size_committed_mib,omitempty"`
 }
 
 // UpdateSettingsProtocol is the BoxMetrics.UpdateSettings a binary reports
@@ -1062,7 +1104,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
-		p.UpdateSettings != 0 || len(p.Updates) > 0 {
+		p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil {
 		box.Metrics = &BoxMetrics{
 			ConsoleProcesses: p.ConsoleProcesses,
 			ActivationID:     p.ActivationID, ActivationComplete: p.ActivationComplete,
@@ -1107,6 +1149,9 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			BuildStatesErr: p.BuildStatesErr,
 			UpdateSettings: p.UpdateSettings,
 			Updates:        p.Updates,
+			Egress:         p.Egress,
+
+			SizeCommittedMiB: p.SizeCommittedMiB,
 		}
 	}
 

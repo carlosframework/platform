@@ -52,7 +52,9 @@ type servingPeerReply struct {
 	Authorization servingParkAuthorization
 	Launch        hostbox.LaunchInventory
 	Stopped       StopResult
-	Error         string
+	// Egress is GET /egress's answer after the "egress" action's POST.
+	Egress instancectl.EgressStatus
+	Error  string
 }
 
 // Invoked only by the disposable edge unit, or its same-UID sibling control.
@@ -115,6 +117,14 @@ func TestRootServingParkPeerPayload(t *testing.T) {
 		var reply servingPeerReply
 		var callErr error
 		switch q.Action {
+		case "egress":
+			// POST /egress for one host, then GET /egress, as the agent's
+			// nudge and status probe do, through the control socket's
+			// production peer check (#328).
+			control := &instancectl.Client{Path: socket}
+			if callErr = control.Egress(t.Context(), q.ID); callErr == nil {
+				reply.Egress, callErr = control.EgressStatus(t.Context())
+			}
 		case "control-request":
 			transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -405,8 +415,17 @@ func runServingParkPeerNamespace(t *testing.T, handover, writer bool, namespace 
 		capability.SeedController = verifyFilesSeedDelegation
 		handler = ClaimRootWithLaunch{Root: h, Launch: capability}
 	}
-	if namespace == "seed-construction" {
-		filesSeedInstanceControlChild(t, installed, root, listener.(*net.UnixListener))
+	// seed-construction-egress is seed-construction with an egress witness
+	// (#328): a populated host slice holding an allow, and a registry row
+	// carrying one, before RunInstanceControl's claims branch constructs.
+	var underClaims *egressUnderClaimsWitness
+	var prepareChild func(*testing.T)
+	if namespace == "seed-construction-egress" {
+		underClaims = &egressUnderClaimsWitness{}
+		prepareChild = underClaims.prepare
+	}
+	if namespace == "seed-construction" || underClaims != nil {
+		filesSeedInstanceControlChild(t, installed, root, listener.(*net.UnixListener), prepareChild)
 	} else {
 		server := &instancectl.Server{ClaimStop: handler, PeerOK: func(net.Conn) error { return nil }, Logf: t.Logf}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -528,10 +547,15 @@ func runServingParkPeerNamespace(t *testing.T, handover, writer bool, namespace 
 		}
 		return reply
 	}
-	if namespace == "seed-construction" {
+	if namespace == "seed-construction" || underClaims != nil {
 		command(servingPeerCommand{Action: "control-request"}, false)
 		command(servingPeerCommand{Action: "seed-manager"}, false)
 		command(servingPeerCommand{Action: "seed-capability"}, false)
+		if underClaims != nil {
+			underClaims.check(t, func(host string) servingPeerReply {
+				return command(servingPeerCommand{Action: "egress", ID: host}, false)
+			})
+		}
 		return
 	}
 	if strings.HasPrefix(namespace, "seed-") {

@@ -8,9 +8,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/provision"
@@ -94,6 +98,97 @@ func TestUpstreamsCell(t *testing.T) {
 		if got := upstreamsCell(c.ups); got != c.want {
 			t.Errorf("upstreamsCell(%q) = %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// TestEgressCellTable pins the EGRESS cell (#328): what the instance's slice
+// holds, a fleet box's address marked, and the state word when the allow is
+// not simply in force.
+func TestEgressCellTable(t *testing.T) {
+	two := []string{"10.0.5.20", "fd00:5::20"}
+	cases := []struct {
+		name string
+		e    *apiEgress
+		want string
+	}{
+		{"nil: an old console, or nothing reported", nil, "-"},
+		{"none", &apiEgress{}, "-"},
+		{"two allowed", &apiEgress{Allowed: two}, "10.0.5.20,fd00:5::20"},
+		{"one conflict", &apiEgress{Allowed: two, Conflicts: []string{"fd00:5::20"}}, "10.0.5.20,!fd00:5::20"},
+		{"a conflict not held is not shown", &apiEgress{Allowed: []string{"10.0.5.20"}, Conflicts: []string{"10.0.5.30"}}, "10.0.5.20"},
+		{"failing", &apiEgress{Allowed: two, State: "failing"}, "10.0.5.20,fd00:5::20 !failing"},
+		{"unreadable", &apiEgress{State: "unreadable"}, "- !policy unreadable"},
+		{"unverifiable", &apiEgress{State: "unverifiable"}, "- !policy unverifiable"},
+		{"expired", &apiEgress{State: "expired"}, "- !policy expired"},
+		{"not nested", &apiEgress{State: "not_nested", Detail: "flat row shop-b.example.com"}, "- !box not wholly nested"},
+		{"under claims", &apiEgress{State: "under_claims", Detail: "host claims are on, so this box did not apply the allow"}, "- !not yet supported under claims"},
+		{"an unknown state shows as sent", &apiEgress{State: "later"}, "- !later"},
+		{"refused only", &apiEgress{Allowed: []string{"10.0.5.20"}, Refused: []string{"10.0.5.1: an address of this box"}}, "10.0.5.20 !refused"},
+		{"a state outranks refused", &apiEgress{Refused: []string{"x"}, State: "failing"}, "- !failing"},
+		{"member: pending", &apiEgress{Allowed: []string{"10.0.5.20"}, State: "pending", Reason: "r"}, "10.0.5.20 !pending"},
+		{"member: not available", &apiEgress{State: "not_available", Reason: "r"}, "- !not available"},
+	}
+	for _, c := range cases {
+		if got := egressCell(c.e); got != c.want {
+			t.Errorf("%s: egressCell = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestInstancesListShowsEgress: the list's EGRESS column sits right after DB
+// and before CREATED (plan 3 puts SIZE between DB and EGRESS), and an old
+// console's record, which has no egress key, reads "-". The records are the
+// console's member projection: no conflicts, a member state word, and its
+// fixed reason in REASON.
+func TestInstancesListShowsEgress(t *testing.T) {
+	var recs []apiInstanceRecord
+	body := `[
+	  {"host":"shop-a.example.com","channel":"stable","health":"running","db_bytes":2048,
+	   "egress":{"allowed":["10.0.5.20","fd00:5::20"]}},
+	  {"host":"shop-b.example.com","channel":"stable","health":"running",
+	   "egress":{"state":"not_available","reason":"the allow is not in force on this box"}},
+	  {"host":"shop-c.example.com","channel":"stable","health":"running"}
+	]`
+	if err := json.Unmarshal([]byte(body), &recs); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	printInstancesList(&buf, recs)
+	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	head := strings.Fields(lines[0])
+	db := slices.Index(head, "DB")
+	if db < 0 || db+2 >= len(head) || head[db+1] != "EGRESS" || head[db+2] != "CREATED" {
+		t.Fatalf("heading = %q, want EGRESS between DB and CREATED", lines[0])
+	}
+	// cell is the row's text under a heading: the table pads every column
+	// to one width, so a heading's offset is its column's on every line.
+	cell := func(host, col, next string) string {
+		from, to := strings.Index(lines[0], col), strings.Index(lines[0], next)
+		for _, l := range lines[1:] {
+			if strings.HasPrefix(l, host+" ") {
+				return strings.TrimSpace(l[from:to])
+			}
+		}
+		t.Fatalf("no row for %s:\n%s", host, buf.String())
+		return ""
+	}
+	for _, c := range []struct{ host, db, egress string }{
+		{"shop-a.example.com", "2.0KB", "10.0.5.20,fd00:5::20"},
+		{"shop-b.example.com", "-", "- !not available"},
+		{"shop-c.example.com", "-", "-"},
+	} {
+		if got := cell(c.host, "DB", "EGRESS"); got != c.db {
+			t.Errorf("%s DB = %q, want %q", c.host, got, c.db)
+		}
+		if got := cell(c.host, "EGRESS", "CREATED"); got != c.egress {
+			t.Errorf("%s EGRESS = %q, want %q\n%s", c.host, got, c.egress, buf.String())
+		}
+	}
+	if got := cell("shop-b.example.com", "REASON", "SEED"); got != "egress: the allow is not in force on this box" {
+		t.Errorf("shop-b REASON = %q", got)
+	}
+	if got := cell("shop-a.example.com", "REASON", "SEED"); got != "" {
+		t.Errorf("shop-a REASON = %q, want empty", got)
 	}
 }
 

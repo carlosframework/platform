@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -64,7 +65,7 @@ func TestPrintStatusLayoutRendersSortedAndMarksStale(t *testing.T) {
 	printStatusLayout(&buf, boxes)
 	out := buf.String()
 
-	if !strings.Contains(out, "BOX  HOST  LAYOUT  REASON") {
+	if !strings.Contains(out, "BOX  HOST  LAYOUT  SIZE  EGRESS  REASON") {
 		t.Fatalf("missing the approved heading:\n%s", out)
 	}
 	if !strings.Contains(out, "alpha (stale)") {
@@ -154,6 +155,38 @@ func TestStatusLayoutListDecodesBoxes(t *testing.T) {
 	}
 }
 
+// TestStatusLayoutShowsEgress (#328): the EGRESS column sits between SIZE
+// and REASON, shows what each slice
+// holds with a fleet box's address marked, and the REASON cell carries the
+// refusal or detail after the layout's own reason. An old console's row,
+// which has no egress key, reads "-".
+func TestStatusLayoutShowsEgress(t *testing.T) {
+	var boxes []statusLayoutBox
+	body := `[{"box":"ie-1","mode":"nested","rows":[
+	  {"host":"shop-a.example.com","layout":"nested","egress":{"allowed":["10.0.5.20","fd00:5::20"],"conflicts":["10.0.5.20"]}},
+	  {"host":"shop-b.example.com","layout":"foreign","reason":"db and socket are neither default",
+	   "egress":{"allowed":["10.0.5.20"],"refused":["10.0.5.1: an address of this box"]}},
+	  {"host":"shop-c.example.com","layout":"nested","egress":{"state":"not_nested","detail":"flat row shop-d.example.com"}},
+	  {"host":"shop-d.example.com","layout":"flat"}]}]`
+	if err := json.Unmarshal([]byte(body), &boxes); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	printStatusLayout(&buf, boxes)
+	out := buf.String()
+	for _, want := range []string{
+		"BOX  HOST  LAYOUT  SIZE  EGRESS  REASON\n",
+		"ie-1  shop-a.example.com  nested  -  !10.0.5.20,fd00:5::20  -\n",
+		"ie-1  shop-b.example.com  foreign  -  10.0.5.20 !refused  db and socket are neither default; egress: 10.0.5.1: an address of this box\n",
+		"ie-1  shop-c.example.com  nested  -  - !box not wholly nested  egress: flat row shop-d.example.com\n",
+		"ie-1  shop-d.example.com  flat  -  -  -\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
 // Boxes that disagree about their mode get one warning naming both
 // sides; a stale box is left out of it, and agreement gets none.
 func TestPrintStatusLayoutWarnsWhenBoxesDisagreeAboutTheMode(t *testing.T) {
@@ -199,5 +232,56 @@ func TestPrintStatusLayoutSaysNestedByDefaultAndWhyNot(t *testing.T) {
 	}
 	if strings.Contains(out, "kass-3 is not nested by default") {
 		t.Errorf("a stale box's reason was repeated:\n%s", out)
+	}
+}
+
+// TestStatusLayoutShowsSize (#329): the SIZE column sits between LAYOUT and
+// EGRESS and shows each row's size cell as its box sent it: a size, an
+// in-force size and the pending one joined by ">", or a word. A row from an
+// older box, which has no size key, reads "-". One footnote explains ">",
+// and only when some cell holds one.
+func TestStatusLayoutShowsSize(t *testing.T) {
+	var boxes []statusLayoutBox
+	body := `[{"box":"ie-1","mode":"nested","rows":[
+	  {"host":"shop-a.example.com","layout":"nested","size":"large"},
+	  {"host":"shop-b.example.com","layout":"nested","size":"large>small"},
+	  {"host":"shop-c.example.com","layout":"nested","size":"swap"},
+	  {"host":"shop-d.example.com","layout":"flat"}]},
+	 {"box":"ie-2","mode":"nested","rows":[
+	  {"host":"shop-e.example.com","layout":"nested","size":"standard>xlarge"}]}]`
+	if err := json.Unmarshal([]byte(body), &boxes); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	printStatusLayout(&buf, boxes)
+	out := buf.String()
+	if !strings.HasPrefix(out, "BOX  HOST  LAYOUT  SIZE  EGRESS  REASON\n") {
+		t.Fatalf("heading is not the draft, byte for byte:\n%s", out)
+	}
+	for _, want := range []string{
+		"ie-1  shop-a.example.com  nested  large  -  ",
+		"ie-1  shop-b.example.com  nested  large>small  -  ",
+		"ie-1  shop-c.example.com  nested  swap  -  ",
+		"ie-1  shop-d.example.com  flat  -  -  ",
+		"ie-2  shop-e.example.com  nested  standard>xlarge  -  ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	footnote := "A size after > is the wanted size. A larger size takes effect at the instance's next start or deploy; a smaller size waits for a cold start. Restart the instance to apply the new memory size now.\n"
+	if n := strings.Count(out, footnote); n != 1 {
+		t.Errorf("the > footnote printed %d times, want once:\n%s", n, out)
+	}
+
+	// No ">" anywhere: no footnote.
+	buf.Reset()
+	printStatusLayout(&buf, []statusLayoutBox{{Box: "ie-1", Mode: "nested", Rows: []statusLayoutRow{
+		{Host: "shop-a.example.com", Layout: "nested", Size: "large"},
+		{Host: "shop-b.example.com", Layout: "nested", Size: "?"},
+		{Host: "shop-c.example.com", Layout: "flat"},
+	}}})
+	if strings.Contains(buf.String(), "takes effect") {
+		t.Errorf("a footnote with no > cell:\n%s", buf.String())
 	}
 }

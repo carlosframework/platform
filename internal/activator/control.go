@@ -46,6 +46,18 @@ type GenControl interface {
 
 var _ GenControl = (*instancectl.Client)(nil)
 
+// SizeControl is root's live size verb (#329, spec §5.4 rev 10): POST
+// /size sets host's slice to a size's CPU and IO shares and reads the
+// slice back; it never changes memory. It is separate from GenControl, as
+// StagedExeControl is, so a channel without it (a fake, an older client)
+// still satisfies GenControl, and no call through genControl() can reach a
+// size verb (Astra plan R8-2).
+type SizeControl interface {
+	Size(ctx context.Context, host, size string) (instancectl.SizeReadBack, error)
+}
+
+var _ SizeControl = (*instancectl.Client)(nil)
+
 // RootfsControl is the rootfs half of the instance-control channel (rootfs
 // apps plan 2): every verb names the staged image, and root resolves what
 // runs from the image's own staged manifest. A Control without it refuses

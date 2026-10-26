@@ -940,6 +940,15 @@ func (s *Server) registerCLIRoutes() {
 	// §11 says only app members change it, and a credential the app holds
 	// must not choose what its own migrations run beside.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/swap", svcrole.Set{}, s.handleAPISwapPut)
+	// The app policy (instance sizes and egress spec §6, apipolicy.go): the
+	// private addresses an app's instances may reach and the sizes they run
+	// at. The ZERO Set at the mux, so no service credential reaches either
+	// door, an app's own included: a credential must not widen what its own
+	// instances may reach. The operator gate (apiSystemRoller: an ops account
+	// owner or CARLOS_SYSTEM_OPERATORS) is in the handlers, because a person
+	// always passes cliRoute's Set.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/policy", svcrole.Set{}, s.handleAPIPolicyGet)
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/policy", svcrole.Set{}, s.handleAPIPolicyPut)
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
 	// what became of it, and drive the walks that make it real. Beside the
 	// config routes on purpose: a store's credentials are DELIVERED as config,

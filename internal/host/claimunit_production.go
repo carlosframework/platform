@@ -40,6 +40,10 @@ func bindProductionClaimUnits(ctx context.Context, h *ClaimRootWithLaunch, a *Cl
 	if !ok {
 		return os.ErrPermission
 	}
+	// Egress under claims (#328): the asserter from the runtime resources,
+	// set before base is copied into the dispatch, the materializer and the
+	// stop kernel.
+	base.Egress = claimRuntimeEgress(ctx)
 	shapes, configErr := productionClaimUnitShapes()
 	if configErr != nil {
 		log.Print(configErr)

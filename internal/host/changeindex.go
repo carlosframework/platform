@@ -198,17 +198,27 @@ func indexScopes(acted, obs map[string]uint64) []string {
 	return moved
 }
 
-// movedRoutes keeps the routes whose (account, app) has an app scope in
-// moved. Account scopes keep nothing here: their effect on a box (an
-// account soft-deleted) is Reconcile's, which runs whole.
-func movedRoutes(moved []string) func(registry.Route) bool {
-	apps := map[[2]string]bool{}
+// movedAppSet is the (account, app) pairs of a scoped pass's moved app
+// scopes: the one set both the route legs (route) and the policy reads
+// (policy, ReconcileConfig.PolicyScope) are restricted to, so they cannot
+// drift apart.
+type movedAppSet map[[2]string]bool
+
+func (m movedAppSet) route(rt registry.Route) bool {
+	return m[[2]string{release.RouteAccount(rt), rt.App}]
+}
+
+func (m movedAppSet) policy(acct, app string) bool { return m[[2]string{acct, app}] }
+
+// movedApps is the moved app set of moved's app scopes.
+func movedApps(moved []string) movedAppSet {
+	apps := movedAppSet{}
 	for _, scope := range moved {
 		if a, b, ok := provision.ScopeApp(scope); ok {
 			apps[[2]string{a, b}] = true
 		}
 	}
-	return func(rt registry.Route) bool { return apps[[2]string{release.RouteAccount(rt), rt.App}] }
+	return apps
 }
 
 // passLegs is the serial-triggered pass set's inputs (fastConvergeLoop),
@@ -236,7 +246,7 @@ var passAfterReconcileHook func()
 // full is the serial-triggered pass set, in spec order: mint routes
 // (reconcile), then reconcile aliases, then stage them (adopt), then deliver
 // their config, over every hosted route.
-func (l *passLegs) full(ctx context.Context) { l.run(ctx, "serial pass stages", nil) }
+func (l *passLegs) full(ctx context.Context) { l.run(ctx, "serial pass stages", nil, nil) }
 
 // scoped is the pass an index-only change runs (spec §4.5, codex 10): the
 // same legs, with build states, adopt and config sync restricted to the
@@ -244,14 +254,20 @@ func (l *passLegs) full(ctx context.Context) { l.run(ctx, "serial pass stages", 
 // plans legs, so changing one app re-reads that app only. Reconcile and the moves pass
 // run whole, over the record view. Telemetry resolves every hosted app (its
 // sink takes a whole map), but its reads are gated on their own scopes
-// (telemetryReads), so only the moved apps' files are read.
+// (telemetryReads), so only the moved apps' files are read. Reconcile's
+// app policy reads are scoped too (ReconcileConfig.PolicyScope): only the
+// moved apps' policies, and never the policy backstop's listing of every
+// app's, which the next full pass runs.
 func (l *passLegs) scoped(ctx context.Context, moved []string) {
-	l.run(ctx, "scoped pass stages", movedRoutes(moved))
+	apps := movedApps(moved)
+	l.run(ctx, "scoped pass stages", apps.route, apps.policy)
 }
 
-// run is one pass set; keep nil is the unrestricted full pass. Each error is
-// one log line, never fatal: the hourly floors stand underneath every leg.
-func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Route) bool) {
+// run is one pass set; keep nil is the unrestricted full pass, and
+// policyScope is the scoped pass's ReconcileConfig.PolicyScope (nil on a
+// full pass). Each error is one log line, never fatal: the hourly floors
+// stand underneath every leg.
+func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Route) bool, policyScope func(acct, app string) bool) {
 	// Each stage's time, logged together when the set is slow, so the
 	// journal says WHICH stage held a promote back.
 	var took []string
@@ -262,7 +278,9 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 	}
 	defer func(start time.Time) { logSlow(what, start, strings.Join(took, ", ")) }(time.Now())
 
-	if err := reconcileSerialized(ctx, l.store, l.reg, l.cfg()); err != nil {
+	cfg := l.cfg()
+	cfg.PolicyScope = policyScope
+	if err := reconcileSerialized(ctx, l.store, l.reg, cfg); err != nil {
 		log.Printf("agent: fast converge reconcile: %v", err)
 	}
 	mark("reconcile")

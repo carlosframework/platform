@@ -211,6 +211,68 @@ type instanceListRecord struct {
 	// CLI can tell an instance on a box that ignores settings from one that
 	// never asked for any.
 	SettingsDefault bool `json:"settings_default"`
+	// Egress is this host's egress read-back (status.BoxMetrics.Egress,
+	// #328), joined under DBBytes' rules, as a member may see it
+	// (memberEgressView). Absent when no fresh box reports one, which is
+	// most hosts: a host with no allow and nothing to say is not reported.
+	Egress *memberEgress `json:"egress,omitempty"`
+}
+
+// memberEgress is a host's egress read-back as a member sees it on the
+// instance list: the addresses its slice holds, and when the allow is not
+// simply in force a member state word with a fixed reason. A box's own
+// Detail and Refused entries are operator diagnostics and are never copied:
+// they can name another tenant's host and unit, or the box's own addresses
+// and prefixes. Nor does it carry the fleet-address report's conflicts:
+// that an address belongs to a fleet box is fleet topology. The operator
+// view (status --layout) carries all of it.
+type memberEgress struct {
+	Allowed []string `json:"allowed,omitempty"`
+	State   string   `json:"state,omitempty"`
+	Reason  string   `json:"reason,omitempty"`
+}
+
+// The member states and their fixed reasons. Copy: approved by delegation, Luna pass 2026-10-26.
+const (
+	memberEgressPending      = "pending"
+	memberEgressFailing      = "failing"
+	memberEgressNotAvailable = "not_available"
+
+	memberEgressPendingReason      = "the allow takes effect when the instance next starts"
+	memberEgressFailingReason      = "the box could not apply the allow, and tries again"
+	memberEgressNotAvailableReason = "the allow is not in force on this box"
+)
+
+// memberEgressView projects a box's read-back for host onto memberEgress,
+// nil when no fresh box reported one. Root's "failing" and "pending" keep
+// their word; every other state (the policy unreadable, unverifiable or
+// expired, the box not wholly nested, claims on, or one this console does
+// not know) and a refusal with no state are "not_available".
+//
+// The held addresses are shown only on a clean report: no state, which
+// root records only when the slice reads back exactly the desired list
+// (final review F3 residual). With any state the slice may still hold what
+// it held before the change: after a host name passes to another tenant
+// and the reset fails, that is the previous tenant's allow, reported under
+// the new tenant's name. Then a member sees the state word and its fixed
+// reason only. The operator view shows the held list whatever the state.
+func memberEgressView(h status.HostEgress, ok bool) *memberEgress {
+	if !ok {
+		return nil
+	}
+	e := &memberEgress{}
+	if h.State == "" {
+		e.Allowed = h.Allowed
+	}
+	switch {
+	case h.State == memberEgressFailing:
+		e.State, e.Reason = memberEgressFailing, memberEgressFailingReason
+	case h.State == memberEgressPending:
+		e.State, e.Reason = memberEgressPending, memberEgressPendingReason
+	case h.State != "" || len(h.Refused) > 0:
+		e.State, e.Reason = memberEgressNotAvailable, memberEgressNotAvailableReason
+	}
+	return e
 }
 
 // instanceHealth computes each record host's health word the same way the
@@ -404,6 +466,7 @@ type boxJoin struct {
 	serving   map[string]string
 	upstreams map[string][]status.UpstreamState
 	dbBytes   map[string]int64
+	egress    map[string]status.HostEgress
 	rollouts  map[string]rolloutView
 	updates   map[string]updatesJoinView
 }
@@ -516,6 +579,21 @@ func (j boxJoin) dbSize(host string) *int64 {
 		return nil
 	}
 	return &n
+}
+
+// egressFor is the join's member view of host's egress, nil when no fresh
+// box reported one (memberEgressView), or when the entry is not this
+// account's and this app's (final review F3): a host name can pass to
+// another tenant while a box still reports the last one's allow, so an
+// entry is shown only for the tenant the box stamped on it, and one it
+// could not attribute (no tenant) is never shown to a member. The
+// rollout join's rule (rollout), without its refused-box exception.
+func (j boxJoin) egressFor(host, acct, app string) *memberEgress {
+	h, ok := j.egress[host]
+	if !ok || h.Account == "" || h.Account != acct || h.App != app {
+		return nil
+	}
+	return memberEgressView(h, ok)
 }
 
 // loadBoxJoin builds boxJoin from every NON-STALE box's own
@@ -651,7 +729,7 @@ func recordFleets(recs []provision.Record) map[string]bool {
 // has its boxes reads them once.
 func joinBoxes(boxes []status.Box, now time.Time) boxJoin {
 	j := boxJoin{versions: map[string]string{}, serving: map[string]string{}, upstreams: map[string][]status.UpstreamState{},
-		dbBytes: map[string]int64{}, rollouts: map[string]rolloutView{}}
+		dbBytes: map[string]int64{}, egress: map[string]status.HostEgress{}, rollouts: map[string]rolloutView{}}
 	for _, b := range boxes {
 		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
 			continue
@@ -667,6 +745,9 @@ func joinBoxes(boxes []status.Box, now time.Time) boxJoin {
 		}
 		for host, n := range b.Metrics.RouteDBBytes {
 			j.dbBytes[host] = n
+		}
+		for host, e := range b.Metrics.Egress {
+			j.egress[host] = e
 		}
 		j.foldRollout(b, true)
 		j.foldUpdates(b, true)
@@ -866,7 +947,8 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			ServedBy: served[rec.Host], Gated: rec.Gate != "", DBBytes: join.dbSize(rec.Host),
 			Rollout:         join.rollout(rec.Host, acct.Sqid, app),
 			UpdateReport:    join.update(rec.Host, acct.Sqid, app),
-			SettingsDefault: provision.EffectiveUpdates(rec, policy).Default()})
+			SettingsDefault: provision.EffectiveUpdates(rec, policy).Default(),
+			Egress:          join.egressFor(rec.Host, acct.Sqid, app)})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above

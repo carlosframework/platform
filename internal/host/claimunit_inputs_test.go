@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"github.com/carlosframework/platform/internal/provision"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/registry"
@@ -105,5 +108,48 @@ func TestPlan14BoundColdSelection(t *testing.T) {
 	}
 	if _, err = os.Stat(f.envPath()); !os.IsNotExist(err) {
 		t.Fatal("bound selection minted ordinary environment", err)
+	}
+}
+
+// The bound unit's snapshot carries the size column (#329) when it names a
+// row; an empty column keeps TierDefault, byte-identical to main, not the
+// build's tier.
+func TestClaimBoundSnapshotCarriesTheSizeColumn(t *testing.T) {
+	t.Parallel()
+	const host = "bound-size.example.com"
+	opt := t.TempDir()
+	dir := filepath.Join(opt, "versions", "v1", "bab")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "jam"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(opt, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "jam"), filepath.Join(opt, "live", host)); err != nil {
+		t.Fatal(err)
+	}
+	unit := &hostbox.UnitLaunchInputs{Unit: "console.service", Addr: "127.0.0.1:9000", DBPath: filepath.Join(provision.InstanceDir("/data", host), "app.db"), Program: strings.Repeat("ab", 32)}
+	read := func(context.Context, registry.Route) (*hostbox.UnitLaunchInputs, error) { return unit, nil }
+	backend := &activator.ExecBackend{OptDir: opt, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
+	xlarge, _ := cgroup.SizeByName("xlarge")
+	for _, c := range []struct {
+		size string
+		want cgroup.Limit
+	}{
+		{"xlarge", xlarge.Limit},
+		{"", cgroup.TierDefault},
+		{"xxlarge", cgroup.TierDefault},
+	} {
+		rt := registry.Route{Host: host, Unit: "console.service", Size: c.size}
+		out, err := claimBoundSnapshot(t.Context(), backend, rt, read)
+		if err != nil {
+			t.Fatalf("size %q: %v", c.size, err)
+		}
+		if out.Limit != c.want {
+			t.Fatalf("size %q: bound Limit %+v, want %+v", c.size, out.Limit, c.want)
+		}
 	}
 }

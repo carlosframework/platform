@@ -69,6 +69,17 @@ func claimWorldDoorKey(t *testing.T, cx *claimCase) {
 	cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/titogo/door-keys", `{"label":"router"}`, http.StatusCreated)
 }
 
+// claimWorldPolicy stages an app policy for bab/titogo through its door,
+// with the fake writer lease the claim case's Bucket needs.
+func claimWorldPolicy(t *testing.T, cx *claimCase) {
+	t.Helper()
+	claimPolicyLease(cx)
+	if st, _, out := rawReqHeader(t, http.MethodPut, cx.ts.URL+"/api/cli/apps/bab/titogo/policy", cx.bearer,
+		`{"default_size":"small"}`, map[string]string{"If-None-Match": "*"}); st != http.StatusOK {
+		t.Fatalf("stage the app policy = %d %s", st, out)
+	}
+}
+
 func claimWorldLedger(t *testing.T, cx *claimCase) {
 	t.Helper()
 	cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/titogo/ledgers/carbon/append", `{"payload":{"kg_central":1}}`, http.StatusOK)
@@ -183,6 +194,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/apps/{account}/{app}/domains":        claimAPIRead(claimWorldAlias, "/api/cli/apps/bab/titogo/domains", "tickets.example.com"),
 	"route GET /api/cli/apps/{account}/{app}/domains/{host}": claimAPIRead(claimWorldAlias, "/api/cli/apps/bab/titogo/domains/tickets.example.com", "tickets.example.com"),
 	"route GET /api/cli/apps/{account}/{app}/door-keys":      claimAPIRead(claimWorldDoorKey, "/api/cli/apps/bab/titogo/door-keys", `"label":"router"`),
+	"route GET /api/cli/apps/{account}/{app}/policy":         claimAPIRead(claimWorldPolicy, "/api/cli/apps/bab/titogo/policy", `"default_size":"small"`),
 	"route GET /api/cli/apps/{account}/{app}/email": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailDeclared(t) },
 		"/api/cli/apps/bab/titogo/email", claimMailDomain),
 	"route GET /api/cli/apps/{account}/{app}/email/events": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailProvisioned(t) },

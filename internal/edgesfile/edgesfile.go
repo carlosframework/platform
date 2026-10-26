@@ -87,6 +87,11 @@ type File struct {
 	Region     string          `json:"region,omitempty"`
 	Generation string          `json:"generation,omitempty"`
 	Hosts      map[string]Host `json:"hosts"`
+	// Addrs is every non-loopback address the box holds, each a bare
+	// address or a prefix (#328). nil is absent or null: a writer that
+	// predates the field, or a box whose read failed. Empty is a box with
+	// nothing to publish. ReadAddrs is its reader.
+	Addrs []string `json:"addrs"`
 }
 
 // Parse decodes one box's body. Pure — no store I/O. V < 1 (no version field

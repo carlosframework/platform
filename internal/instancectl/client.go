@@ -333,6 +333,34 @@ func (c *Client) Parent(ctx context.Context, host string, memoryMax int64) error
 	return err
 }
 
+// Size applies a size's CPU and IO shares to host's slice and returns
+// root's read-back (#329, spec §5.4 rev 10). It never changes memory: a
+// new size's memory lands at the host's next start. A refusal before any
+// write (400, or 503 with host claims on, where there is no live change)
+// wraps ErrSizeRefused; any other failure may have written the slice.
+func (c *Client) Size(ctx context.Context, host, size string) (SizeReadBack, error) {
+	return c.size(ctx, http.MethodPost, url.Values{"host": {host}, "size": {size}})
+}
+
+// ReadSize reads what host's slice holds now. Refusals wrap
+// ErrSizeRefused, as Size's do.
+func (c *Client) ReadSize(ctx context.Context, host string) (SizeReadBack, error) {
+	return c.size(ctx, http.MethodGet, url.Values{"host": {host}})
+}
+
+func (c *Client) size(ctx context.Context, method string, q url.Values) (SizeReadBack, error) {
+	var out SizeReadBack
+	status, _, err := c.do(ctx, DeadlineControl, method, "/size", q, &out)
+	if err != nil {
+		switch status {
+		case http.StatusBadRequest, http.StatusConflict, http.StatusServiceUnavailable:
+			return SizeReadBack{}, fmt.Errorf("%w: %w", ErrSizeRefused, err)
+		}
+		return SizeReadBack{}, err
+	}
+	return out, nil
+}
+
 // Sweep stops every instance unit on the box (design §6.7). A 502 carries
 // the units that were stopped and the ones that would not; both are
 // returned with the error.
@@ -365,6 +393,22 @@ func (c *Client) ready(ctx context.Context, path string) error {
 		return &StaleBuildError{Running: got, Want: c.Build}
 	}
 	return nil
+}
+
+// Egress asks root to re-assert host's egress allow now (#328), after
+// the agent changed the host's registry column. The request names only
+// the host: root reads the addresses from its own source. A 502 carries
+// root's error.
+func (c *Client) Egress(ctx context.Context, host string) error {
+	_, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/egress", url.Values{"host": {host}}, nil)
+	return err
+}
+
+// EgressStatus reads every host's last egress report from root.
+func (c *Client) EgressStatus(ctx context.Context) (EgressStatus, error) {
+	var out EgressStatus
+	_, _, err := c.do(ctx, DeadlineReady, http.MethodGet, "/egress", nil, &out)
+	return out, err
 }
 
 // The rootfs verbs (rootfs apps plan 2). Every one carries runtime=rootfs;

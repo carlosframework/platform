@@ -462,6 +462,89 @@ func TestTiers(t *testing.T) {
 	}
 }
 
+// TestSizeTableIsTheSpecsBytes pins the size table to spec §5.1's numbers,
+// byte for byte: each row's MemoryMax, the memory.high HighOf derives from
+// it, its shares, and what SharesOf and SizeOf answer for its limit.
+func TestSizeTableIsTheSpecsBytes(t *testing.T) {
+	want := map[string]struct {
+		max, high int64
+		sh        Shares
+	}{
+		"small":    {268435456, 241591905, Shares{CPUWeight: 50, CPUQuotaPercent: 50, IOWeight: 50}},
+		"standard": {536870912, 483183819, Shares{CPUWeight: 100, CPUQuotaPercent: 100, IOWeight: 100}},
+		"large":    {1073741824, 966367638, Shares{CPUWeight: 100, CPUQuotaPercent: 200, IOWeight: 100}},
+		"xlarge":   {2147483648, 1932735276, Shares{CPUWeight: 200, CPUQuotaPercent: 400, IOWeight: 200}},
+	}
+	order := []string{"small", "standard", "large", "xlarge"}
+	if len(Sizes) != len(order) {
+		t.Fatalf("Sizes has %d rows, want %d", len(Sizes), len(order))
+	}
+	for i, row := range Sizes {
+		if row.Name != order[i] {
+			t.Errorf("Sizes[%d].Name = %q, want %q", i, row.Name, order[i])
+			continue
+		}
+		w := want[row.Name]
+		if row.Limit.MemoryMax != w.max {
+			t.Errorf("%s: MemoryMax = %d, want %d", row.Name, row.Limit.MemoryMax, w.max)
+		}
+		if got := HighOf(row.Limit.MemoryMax); got != w.high {
+			t.Errorf("%s: HighOf = %d, want %d", row.Name, got, w.high)
+		}
+		if row.Shares != w.sh {
+			t.Errorf("%s: Shares = %+v, want %+v", row.Name, row.Shares, w.sh)
+		}
+		if got := SharesOf(row.Limit); got != w.sh {
+			t.Errorf("%s: SharesOf = %+v, want %+v", row.Name, got, w.sh)
+		}
+		if got, ok := SizeOf(row.Limit); !ok || got != row {
+			t.Errorf("%s: SizeOf = %+v, %v; want the row", row.Name, got, ok)
+		}
+	}
+}
+
+// TestTiersAreTheirSizesByteForByte: the two tier names existing callers
+// use are the standard and large rows, shares included.
+func TestTiersAreTheirSizesByteForByte(t *testing.T) {
+	standard, _ := SizeByName("standard")
+	large, _ := SizeByName("large")
+	if TierDefault != standard.Limit {
+		t.Errorf("TierDefault = %+v, want standard %+v", TierDefault, standard.Limit)
+	}
+	if TierChildren != large.Limit {
+		t.Errorf("TierChildren = %+v, want large %+v", TierChildren, large.Limit)
+	}
+	if got, want := SharesOf(TierChildren), (Shares{CPUWeight: 100, CPUQuotaPercent: 200, IOWeight: 100}); got != want {
+		t.Errorf("SharesOf(TierChildren) = %+v, want %+v", got, want)
+	}
+	if got, want := SharesOf(TierDefault), (Shares{CPUWeight: 100, CPUQuotaPercent: 100, IOWeight: 100}); got != want {
+		t.Errorf("SharesOf(TierDefault) = %+v, want %+v", got, want)
+	}
+}
+
+// TestSharesOfANonSizeIsStandards: a limit that is no size gets standard's
+// shares, the safe direction it always got.
+func TestSharesOfANonSizeIsStandards(t *testing.T) {
+	standard, _ := SizeByName("standard")
+	for _, l := range []Limit{{}, {MemoryMax: 7}, {MemoryMax: 768 << 20}} {
+		if got := SharesOf(l); got != standard.Shares {
+			t.Errorf("SharesOf(%+v) = %+v, want standard's %+v", l, got, standard.Shares)
+		}
+	}
+}
+
+func TestMaxLimit(t *testing.T) {
+	if got := MaxLimit(TierDefault, TierChildren); got != TierChildren {
+		t.Errorf("MaxLimit(TierDefault, TierChildren) = %+v, want %+v", got, TierChildren)
+	}
+	if got := MaxLimit(TierChildren, TierDefault); got != TierChildren {
+		t.Errorf("MaxLimit(TierChildren, TierDefault) = %+v, want %+v", got, TierChildren)
+	}
+	if got := MaxLimit(TierDefault, TierDefault); got != TierDefault {
+		t.Errorf("MaxLimit(TierDefault, TierDefault) = %+v, want %+v", got, TierDefault)
+	}
+}
+
 func TestSetupAtRetainingPreservesClaimEvidence(t *testing.T) {
 	root := newDelegatedRoot(t)
 	retained := filepath.Join(root, "carlos-exec@claim-old.local")

@@ -48,7 +48,12 @@ func (k claimPredecessorKernel) capture(ctx context.Context, b claimUnitBinding)
 		return p, err
 	}
 	group := strings.TrimPrefix(props["ControlGroup"], "/")
-	if props["ActiveState"] != "active" || props["InvocationID"] == "" || !claimPredecessorPlacement(b.Shape.Unit, group) || props["ControlGroup"] != "/"+group || props["FragmentPath"] != "/etc/systemd/system/"+b.Shape.Unit || props["DropInPaths"] != "" {
+	// No drop-in but root's egress nudge, exactly (claimDropinsBesidesNudge).
+	dropins, err := claimDropinsBesidesNudge(b.Shape.Unit, props["DropInPaths"])
+	if err != nil {
+		return p, err
+	}
+	if props["ActiveState"] != "active" || props["InvocationID"] == "" || !claimPredecessorPlacement(b.Shape.Unit, group) || props["ControlGroup"] != "/"+group || props["FragmentPath"] != "/etc/systemd/system/"+b.Shape.Unit || len(dropins) != 0 {
 		return p, os.ErrPermission
 	}
 	id, populated, err := k.group(group)

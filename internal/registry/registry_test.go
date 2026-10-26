@@ -92,6 +92,9 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		AssetsOff:      true,
 		AssetGen:       "0123456789abcdef",
 		Incarnation:    31, ServingSeq: 32,
+		EgressAllow:     "10.0.5.20 fd00:5::20",
+		Size:            "large",
+		PolicyExpiresAt: "1900000000",
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)

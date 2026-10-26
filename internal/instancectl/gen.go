@@ -344,6 +344,15 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 		http.Error(w, msg, status)
 	}
 	laidOut := time.Now()
+	// Root does not touch the generation unit's own directory under
+	// systemd's control directory (/run/systemd/system.control/<unit>.d):
+	// carlos-instance-control.service cannot write there (ProtectSystem=
+	// strict; its ReadWritePaths are /run/carlos-control and
+	// /run/systemd/system), so a removal failed every start with EROFS once
+	// the directory existed. Nothing needs it gone: since ruling 12 root
+	// writes no unit-level memory property, and the only drop-in left there
+	// is plan 2's nudge (an empty IPAddressAllow= on the unit), harmless
+	// when stale because the slice carries the allow.
 	if err := s.writeGenDropIn(req.host, req.gen, req.tier); err != nil {
 		fail(http.StatusBadGateway, "drop-in: "+err.Error())
 		return
@@ -372,6 +381,11 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 			fail(http.StatusBadGateway, "set-property: "+err.Error())
 			return
 		}
+	}
+	// The egress allow is asserted on a populated slice too (#328).
+	if err := s.Egress.AssertStart(ctx, req.host); err != nil {
+		fail(http.StatusBadGateway, "egress: "+err.Error())
+		return
 	}
 	// From the start on, systemd may have started the unit, whatever the
 	// answer says. A failure past this point kills it and proves it empty
@@ -692,6 +706,7 @@ func (s *Server) handleParent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	max := strconv.FormatInt(n, 10)
+	defer s.lockSliceWrites(host)()
 	if out, err := s.Systemctl(r.Context(), "set-property", "--runtime", SliceName(host),
 		"MemoryMax="+max, "MemoryHigh="+strconv.FormatInt(cgroup.HighOf(n), 10), "MemorySwapMax="+max); err != nil {
 		http.Error(w, "set-property: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)

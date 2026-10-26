@@ -192,6 +192,20 @@ func (f *launchFixture) noReservation(t *testing.T, name string) {
 	}
 }
 
+// TestClaimLaunchTierTakesEverySize: a claim launch's MemoryMax is exactly
+// one size's; a sum of two sizes is not a size (#329).
+func TestClaimLaunchTierTakesEverySize(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int64{268435456, 536870912, 1073741824, 2147483648} {
+		if !claimLaunchTier(n) {
+			t.Errorf("claimLaunchTier(%d) = false, want true", n)
+		}
+	}
+	if claimLaunchTier(805306368) {
+		t.Error("claimLaunchTier(805306368) took a sum of two sizes")
+	}
+}
+
 func TestClaimLaunchRootStartsExactlyTheReservedRole(t *testing.T) {
 	f := newLaunchFixture(t, servingOp())
 	resp, err := f.root.Serve(t.Context(), f.peer, f.req)

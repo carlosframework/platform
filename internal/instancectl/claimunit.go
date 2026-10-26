@@ -33,6 +33,10 @@ type ClaimUnits struct {
 	Room       func() error
 	WaitBudget time.Duration
 	Poll       time.Duration
+	// Egress asserts the host slice's egress allow after the tier and
+	// before systemctl start (#328); an assert error refuses the start.
+	// Nil is off.
+	Egress *EgressAsserter
 }
 
 // ClaimUnit is one start: the host, the verified build and the slice tier.
@@ -62,11 +66,10 @@ var (
 func ClaimUnitControlGroup(host string) string { return RunUnitControlGroup(host) }
 
 func claimTier(n int64) (cgroup.Limit, bool) {
-	switch n {
-	case cgroup.TierDefault.MemoryMax, cgroup.TierChildren.MemoryMax:
-		return cgroup.Limit{MemoryMax: n}, true
+	if _, ok := cgroup.SizeOf(cgroup.Limit{MemoryMax: n}); !ok {
+		return cgroup.Limit{}, false
 	}
-	return cgroup.Limit{}, false
+	return cgroup.Limit{MemoryMax: n}, true
 }
 
 func (u ClaimUnits) budget() time.Duration {
@@ -163,6 +166,9 @@ func (u ClaimUnits) start(ctx context.Context, in ClaimUnit, launch *Launch, che
 	}
 	if err := sliceTier(ctx, u.Systemctl, in.Host, tier); err != nil {
 		return ClaimUnitStarted{}, err
+	}
+	if err := u.Egress.AssertStart(ctx, in.Host); err != nil {
+		return ClaimUnitStarted{}, fmt.Errorf("egress: %w", err)
 	}
 	var invocation string
 	refuse := func(cause error) (ClaimUnitStarted, error) {

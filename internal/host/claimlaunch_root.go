@@ -161,7 +161,8 @@ func claimLaunchAuthority(c *hostclaim.Claim, t hostguard.FenceTarget, box strin
 }
 
 func claimLaunchTier(n int64) bool {
-	return n == cgroup.TierDefault.MemoryMax || n == cgroup.TierChildren.MemoryMax
+	_, ok := cgroup.SizeOf(cgroup.Limit{MemoryMax: n})
+	return ok
 }
 
 // launchRecord is the prelaunch record of exactly t, written for the live

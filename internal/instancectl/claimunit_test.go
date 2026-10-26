@@ -116,6 +116,19 @@ func populate(t *testing.T, events string, on bool) {
 	}
 }
 
+// TestClaimTierTakesEverySize: a claim unit's memory_max is exactly one
+// size's MemoryMax; a sum of two sizes is not a size (#329).
+func TestClaimTierTakesEverySize(t *testing.T) {
+	for _, n := range []int64{268435456, 536870912, 1073741824, 2147483648} {
+		if got, ok := claimTier(n); !ok || got != (cgroup.Limit{MemoryMax: n}) {
+			t.Errorf("claimTier(%d) = %+v, %v; want the limit, true", n, got, ok)
+		}
+	}
+	if _, ok := claimTier(805306368); ok {
+		t.Error("claimTier(805306368) took a sum of two sizes")
+	}
+}
+
 func TestClaimUnitStartsMainsIsolatedRunUnitOnThePinnedBuild(t *testing.T) {
 	u, ctl, in, _ := claimUnitFixture(t)
 	got, err := u.Start(context.Background(), in)

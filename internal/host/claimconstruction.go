@@ -25,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/registry"
@@ -45,6 +46,18 @@ type ClaimRuntimeResources struct {
 	// window's directory, whose held unit files let the migration census
 	// accept that window's own masks. Empty everywhere else.
 	MigrationWindow string
+	// Egress is instance-control's egress asserter under claims (#328,
+	// ruling 9: claimsEgressAsserter). It is set before the assembly is
+	// opened, and the same asserter goes into the launch's ClaimUnits
+	// (bindProductionClaimUnits) and to RunWithClaim. Nil in other modes.
+	Egress *instancectl.EgressAsserter
+}
+
+// claimRuntimeEgress is the egress asserter in ctx's claim runtime
+// resources, or nil.
+func claimRuntimeEgress(ctx context.Context) *instancectl.EgressAsserter {
+	entry, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	return entry.Resources.Egress
 }
 
 // ClaimOwnerBindings are the provider's typed owners. Serving feeds the

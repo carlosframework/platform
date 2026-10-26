@@ -26,6 +26,7 @@ func (s *Server) registerClaimWorkers() {
 		"StartRelay":                    s.StartRelay,
 		"StartMailEventPush":            s.StartMailEventPush,
 		"StartDoorKeyResign":            s.StartDoorKeyResign,
+		"StartEgressReport":             s.StartEgressReport,
 		"ReportApexSquats":              s.ReportApexSquats,
 		"LogPlacementDiscrepancies":     s.LogPlacementDiscrepancies,
 		"PublishMovesConsole":           s.publishMovesConsoleWorker,

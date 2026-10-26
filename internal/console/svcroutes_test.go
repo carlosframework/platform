@@ -51,6 +51,10 @@ import (
 // /{app}/updates is the same manifest's update policy (settings spec §3.2),
 // including which settings an instance may change itself: the bound on the
 // instance credential, which that credential must never widen.
+// /{app}/policy is the operator's app policy (instance sizes and egress spec
+// §6): the private addresses an app's instances may reach and the sizes they
+// run at. The same fact about its subject: an app's credential must never
+// widen what its own instances may reach.
 //
 // The email family adds one entry to each list, and both are facts about the
 // door's subject rather than about any role:
@@ -78,7 +82,7 @@ import (
 var (
 	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/build-probe", "/{app}/swap"}
+	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/build-probe", "/{app}/swap", "/{app}/policy"}
 	systemDoors = []string{"/api/cli/system/"}
 )
 
@@ -245,6 +249,12 @@ var closedDoors = []string{
 	// app members": a credential the app holds must not choose what its own
 	// migrations run beside.
 	"PUT /api/cli/apps/{account}/{app}/swap",
+	// The app policy (instance sizes and egress spec §6): operator-only, both
+	// the read and the write. Its egress allow opens private addresses to an
+	// app's instances, so a credential the app holds must never widen it, and
+	// no service role is the right holder of an operator's decision.
+	"GET /api/cli/apps/{account}/{app}/policy",
+	"PUT /api/cli/apps/{account}/{app}/policy",
 	// The sidecar manifest, shut for the instances manifest's reason and one
 	// of its own. It is standing policy — which domain, pool, regions and
 	// channel a sidecar may ever come up on — and it also carries `args`,
@@ -1086,8 +1096,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 62 {
-		t.Errorf("walked %d closed doors, want all %d (and 62 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and two billing problem doors)",
+	if seen != len(closedDoors) || seen != 64 {
+		t.Errorf("walked %d closed doors, want all %d (and 64 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and two billing problem doors)",
 			seen, len(closedDoors))
 	}
 }

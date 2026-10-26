@@ -209,11 +209,19 @@ func TestClaimRoleIsolatedPathsBindTheNestedInstance(t *testing.T) {
 	if got.LaunchDir != "/data/instances/"+iidOf(host) || got.RunDir != "/run/carlos/instances/"+iidOf(host) || !strings.HasSuffix(got.LogSocket, ".run.sock") || got.MemoryMax != cgroup.TierDefault.MemoryMax {
 		t.Fatalf("paths=%+v", got)
 	}
+	for _, name := range []string{"small", "xlarge"} {
+		size, _ := cgroup.SizeByName(name)
+		got, err := claimIsolatedPaths(roots, host, ClaimLaunchInputs{DBPath: "/data/instances/" + iidOf(host) + "/shop.db", Limit: size.Limit})
+		if err != nil || got.MemoryMax != size.Limit.MemoryMax {
+			t.Fatalf("%s: MemoryMax=%d, %v; want %d", name, got.MemoryMax, err, size.Limit.MemoryMax)
+		}
+	}
 	for name, in := range map[string]ClaimLaunchInputs{
 		"flat database":    {DBPath: "/data/shop.example.db", Limit: cgroup.TierDefault},
 		"other instance":   {DBPath: "/data/instances/other/shop.db", Limit: cgroup.TierDefault},
 		"nested deeper":    {DBPath: "/data/instances/" + iidOf(host) + "/x/shop.db", Limit: cgroup.TierDefault},
 		"not a tier":       {DBPath: "/data/instances/" + iidOf(host) + "/shop.db", Limit: cgroup.Limit{MemoryMax: 7}},
+		"a sum":            {DBPath: "/data/instances/" + iidOf(host) + "/shop.db", Limit: cgroup.Limit{MemoryMax: 805306368}},
 		"relative":         {DBPath: "instances/shop.db", Limit: cgroup.TierDefault},
 		"unescaped parent": {DBPath: "/data/instances/" + iidOf(host) + "/../x/shop.db", Limit: cgroup.TierDefault},
 	} {

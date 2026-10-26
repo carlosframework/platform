@@ -72,6 +72,7 @@ route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head
 route GET /api/cli/apps/{account}/{app}/logs
 route GET /api/cli/apps/{account}/{app}/pending
 route GET /api/cli/apps/{account}/{app}/pipeline
+route GET /api/cli/apps/{account}/{app}/policy
 route GET /api/cli/apps/{account}/{app}/regions
 route GET /api/cli/apps/{account}/{app}/relay
 route GET /api/cli/apps/{account}/{app}/releases
@@ -292,6 +293,7 @@ route PUT /api/cli/apps/{account}/{app}/instances-manifest
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/import
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route PUT /api/cli/apps/{account}/{app}/pipeline
+route PUT /api/cli/apps/{account}/{app}/policy
 route PUT /api/cli/apps/{account}/{app}/sidecars-manifest
 route PUT /api/cli/apps/{account}/{app}/swap
 route PUT /api/cli/apps/{account}/{app}/telemetry
@@ -308,6 +310,7 @@ worker StartBillingSyncPass
 worker StartClaimRecoveryPass
 worker StartDoorKeyResign
 worker StartEconomicsPass
+worker StartEgressReport
 worker StartExpiryPass
 worker StartGeoipJobs
 worker StartHostReports

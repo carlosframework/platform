@@ -159,10 +159,11 @@ func bindControlSocket(path string) (net.Listener, error) {
 	return ln, nil
 }
 
-// probeFixturesOK checks the two probe fixtures tmpfiles stages: the
+// ProbeFixturesOK checks the two probe fixtures tmpfiles stages (the
+// control service's FixtureOK, and the root-runner witnesses'): the
 // secret the probe must not read, and the host /dev/shm file it must not
 // see. Either one missing would make its check pass vacuously.
-func probeFixturesOK() error {
+func ProbeFixturesOK() error {
 	shm, err := os.Lstat("/dev/shm/carlos-probe")
 	if err != nil {
 		return fmt.Errorf("probe shm fixture absent: %v", err)

@@ -3,6 +3,7 @@ package edgesfile
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"os"
@@ -133,4 +134,49 @@ func (f failingStatusList) List(ctx context.Context, prefix string) ([]string, e
 		return nil, errors.New("status bucket unreachable")
 	}
 	return f.Store.List(ctx, prefix)
+}
+
+// Instance sizes plan 3, Task 8: the top-level box_mem_total_mib is read
+// as BoxMemTotalMiB; absent is 0 (a writer that predates it, or a box whose
+// read failed).
+func TestPlacementViewReadsBoxMemTotal(t *testing.T) {
+	for body, want := range map[string]int64{
+		`{"v":1,"box":"box-a","box_mem_total_mib":3884,"hosts":{}}`: 3884,
+		`{"v":1,"box":"box-a","hosts":{}}`:                          0,
+	} {
+		var f PlacementView
+		if err := json.Unmarshal([]byte(body), &f); err != nil {
+			t.Fatal(err)
+		}
+		if f.BoxMemTotalMiB != want {
+			t.Errorf("%s: BoxMemTotalMiB = %d, want %d", body, f.BoxMemTotalMiB, want)
+		}
+	}
+}
+
+// Ruling C3: the nested headroom mem_total_mib (region HA only) and the
+// top-level box_mem_total_mib are two fields, each decoded on its own.
+func TestPlacementViewDecodesBothMemTotalsIndependently(t *testing.T) {
+	var f PlacementView
+	body := `{"v":1,"box":"box-a","box_mem_total_mib":3884,"headroom":{"mem_free_mib":512,"mem_total_mib":4096},"hosts":{}}`
+	if err := json.Unmarshal([]byte(body), &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.BoxMemTotalMiB != 3884 || f.Headroom == nil || f.Headroom.MemTotalMiB != 4096 {
+		t.Fatalf("top-level %d, headroom %+v; want 3884 and 4096", f.BoxMemTotalMiB, f.Headroom)
+	}
+	var top PlacementView
+	if err := json.Unmarshal([]byte(`{"v":1,"box":"box-a","box_mem_total_mib":3884,"hosts":{}}`), &top); err != nil {
+		t.Fatal(err)
+	}
+	if top.BoxMemTotalMiB != 3884 || top.Headroom != nil {
+		t.Fatalf("top-level only: %d, headroom %+v", top.BoxMemTotalMiB, top.Headroom)
+	}
+	var nested PlacementView
+	if err := json.Unmarshal([]byte(`{"v":1,"box":"box-a","headroom":{"mem_total_mib":4096},"hosts":{}}`), &nested); err != nil {
+		t.Fatal(err)
+	}
+	if nested.BoxMemTotalMiB != 0 || nested.Headroom == nil || nested.Headroom.MemTotalMiB != 4096 {
+		t.Fatalf("headroom only: %d, headroom %+v", nested.BoxMemTotalMiB, nested.Headroom)
+	}
 }

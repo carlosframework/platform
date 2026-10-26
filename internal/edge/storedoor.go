@@ -15,7 +15,9 @@
 // token, static (non-fleet) name, another tenant's key, a key that does not
 // exist, a key shaped like a traversal. The keyspace must never be an
 // oracle, so no response distinguishes them, and no refusal ever costs more
-// than one constant-time verify.
+// than one constant-time verify. The one exception is an absent app policy
+// the caller may read, whose 404 says so (aclRead, storeAbsentHeader): that
+// tells the caller nothing about a key it is not entitled to.
 package edge
 
 import (
@@ -41,6 +43,13 @@ const (
 	storeObjectPrefix = "/store/o/"
 	storeListPath     = "/store/list"
 	storeDirsPath     = "/store/dirs"
+	// storeETagsPath is the policy ETag listing (serveETagListing).
+	storeETagsPath = "/store/etags"
+
+	// storeAbsentHeader marks the one 404 that means "absent" rather than
+	// "refused": a GET of a key appPolicyRead grants that the store does not
+	// have. internal/fleetapi reads it under the same name.
+	storeAbsentHeader = "Carlos-Store-Absent"
 
 	// maxStoreKeyBytes is the pre-ACL key ceiling (spec: keys >1024 bytes are
 	// refused before the ACL runs). S3's own limit.
@@ -131,6 +140,8 @@ func (d *storeDoor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.serveListing(w, r, sqid, fleet, false)
 	case r.URL.Path == storeDirsPath:
 		d.serveListing(w, r, sqid, fleet, true)
+	case r.URL.Path == storeETagsPath:
+		d.serveETagListing(w, r, sqid, fleet)
 	default:
 		http.NotFound(w, r)
 	}
@@ -159,7 +170,13 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 		body, etag, err := d.store.Get(ctx, key)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				http.NotFound(w, r) // byte-identical to every refusal above
+				// Byte-identical to every refusal above, except for a policy
+				// key the box may read: there the store's "absent" is marked,
+				// so the box can tell "no policy" from a refusal (aclRead).
+				if appPolicyRead(sqid, key) {
+					w.Header().Set(storeAbsentHeader, "1")
+				}
+				http.NotFound(w, r)
 				return
 			}
 			d.storeFailed(w, r, "get", key, err)
@@ -283,6 +300,71 @@ func (d *storeDoor) serveListing(w http.ResponseWriter, r *http.Request, sqid, f
 	_ = json.NewEncoder(w).Encode(out)
 }
 
+// keyETag is one /store/etags entry on the wire. internal/fleetapi decodes
+// the same two fields.
+type keyETag struct {
+	Key  string `json:"key"`
+	ETag string `json:"etag"`
+}
+
+// serveETagListing is GET /store/etags?prefix=<p>: the box's own account's
+// operator policies with their ETags, sorted by key, [] when there are none.
+//
+// It exists for the request budget (instance sizes and egress spec §3a,
+// Astra plan R3-4): a fleet box's policy backstop is one LIST, and it GETs
+// only the policies whose ETag changed, so with nothing written a box costs
+// one listing per pass and no GETs. A plain /store/list cannot serve that:
+// it carries no ETags, and it refuses every control/ prefix.
+//
+// It is the one listing under control/, so it is narrow on purpose. It is
+// policy-only: aclETagListScope maps exactly the policy root or the box's
+// own account's policy directory, and every returned entry is re-checked per
+// key with appPolicyRead, as serveListing re-checks with aclRead, so the
+// answer is in scope even if the mapping were ever wrong. It is read-only:
+// anything but GET is the bare 404, and nothing here writes. ETags pass
+// through exactly as the backing store produced them, as Get's do, so a
+// listed ETag compares equal to one a GET returned.
+//
+// A backing store that cannot list ETags gets the bare 404, the answer an
+// older door gives, and a store failure is storeFailed's 502, never an empty
+// listing a box would read as "no policies". The listing is account-scoped,
+// so fleet plays no part in it.
+func (d *storeDoor) serveETagListing(w http.ResponseWriter, r *http.Request, sqid, fleet string) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	prefix, ok := canonicalPrefix(r.URL.Query().Get("prefix"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	scope, ok := aclETagListScope(sqid, prefix)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	lister, ok := d.store.(release.ETagLister)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	got, err := lister.ListETags(r.Context(), scope)
+	if err != nil {
+		d.storeFailed(w, r, "listetags", scope, err)
+		return
+	}
+	out := []keyETag{} // never null on the wire: an empty listing is []
+	for _, ke := range got {
+		if appPolicyRead(sqid, ke.Key) {
+			out = append(out, keyETag{Key: ke.Key, ETag: ke.ETag})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
 // storeFailed answers a genuine backing-store failure. It is deliberately NOT
 // folded into the 404 shape: a bucket outage that looked like "the object is
 // gone" would make a box act on absence (a missing channel pointer, an empty
@@ -384,6 +466,9 @@ func canonicalPrefix(raw string) (string, bool) {
 //	releases/<sqid>/<app>/promoted/<version>
 //	                      a promotion record of its owning account's
 //	                      build — see promotionRecordRead
+//	control/app-policy/<sqid>/<app>.json
+//	                      its owning account's operator policy for one
+//	                      app — see appPolicyRead
 //
 // domains/ is NOT here, and is served by its own two paths instead
 // (serveClaim, serveClaimListing): a box can list every claimed hostname,
@@ -429,6 +514,19 @@ func canonicalPrefix(raw string) (string, bool) {
 // marker, which a box has no use for. Listing is not granted (aclDir and
 // aclListScope are unchanged), and write stays console-only: aclWrite never
 // answers true for a releases/ key.
+//
+// An app's operator policy (instance sizes and egress spec §4.3,
+// release.AppPolicyKey) is granted because the box converges from it: the
+// private addresses the app's instances may reach and the sizes they run at.
+// It is signed by the console and holds nothing about any other account. The
+// grant is one object shape, the box's own account only (appPolicyRead),
+// never the control/app-policy/ prefix. Plain listing is not granted (aclDir
+// and aclListScope are unchanged); the one listing is serveETagListing's,
+// policy-only. Write stays console-only: aclWrite never answers true for a
+// policy key. A GET of a granted policy key that the store does not have is
+// the one 404 carrying storeAbsentHeader: a box that read a refusal as
+// absence would drop the app's policy, so it must be able to tell the two
+// apart, and it may already read the key, so the mark is no oracle.
 func aclRead(sqid, fleet, key string) bool {
 	if sqid == "" || fleet == "" {
 		return false
@@ -437,7 +535,7 @@ func aclRead(sqid, fleet, key string) bool {
 	case "control/serial", "bootstrap/carlos", release.LayoutIntentKey(), plans.MarkerKey():
 		return true
 	}
-	if systemReadKey(key) || promotionRecordRead(sqid, key) {
+	if systemReadKey(key) || promotionRecordRead(sqid, key) || appPolicyRead(sqid, key) {
 		return true
 	}
 	return strings.HasPrefix(key, "accounts/"+sqid+"/") ||
@@ -453,6 +551,22 @@ func promotionRecordRead(sqid, key string) bool {
 	seg := strings.Split(key, "/")
 	return len(seg) == 5 && seg[0] == "releases" && seg[1] == sqid &&
 		release.ValidApp(seg[2]) && seg[3] == "promoted" && release.ValidVersion(seg[4])
+}
+
+// appPolicyRead is the one control/app-policy/ shape aclRead grants:
+// exactly release.AppPolicyKey(sqid, app), three segments under the prefix,
+// the box's own account, and a valid app name. canonicalKey has already
+// refused any "." or ".." segment.
+func appPolicyRead(sqid, key string) bool {
+	if sqid == "" {
+		return false
+	}
+	file, ok := strings.CutPrefix(key, release.AppPolicyPrefix+sqid+"/")
+	if !ok {
+		return false
+	}
+	app, ok := strings.CutSuffix(file, ".json")
+	return ok && release.ValidApp(app) && key == release.AppPolicyKey(sqid, app)
 }
 
 // systemReadKey is the two shapes the system-update spec (§3) grants every
@@ -613,6 +727,23 @@ func aclListScope(sqid, fleet, prefix string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// aclETagListScope maps a requested ETag-listing prefix onto the box's own
+// account's policy directory, or refuses. It accepts exactly two prefixes:
+// the policy root (what apppolicy.ListETags asks for, unmodified, the way
+// "apps/" maps for List) and the box's own policy directory. Every other
+// prefix is refused rather than narrowed: another account's directory, a
+// sqid that only prefix-matches, control/, apps/, or empty.
+func aclETagListScope(sqid, prefix string) (string, bool) {
+	if sqid == "" {
+		return "", false
+	}
+	own := release.AppPolicyPrefix + sqid + "/"
+	if prefix == release.AppPolicyPrefix || prefix == own {
+		return own, true
+	}
+	return "", false
 }
 
 // serveClaim answers a GET of one hostname claim. A box gets a claim only

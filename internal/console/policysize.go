@@ -1,0 +1,367 @@
+// The console's size check (instance sizes and egress spec §5.5, #329,
+// plan 3 Task 9): a size may not exceed a quarter of the memory of the
+// smallest box the app or instance can be placed on, and a size above
+// standard needs every such box's memory total to be known.
+//
+// The boxes come from the box listings, not from edges files (Astra plan
+// R2-5): the platform's status reports and the account's fleet rosters.
+// The totals come from the edges files, joined on the file's box, and
+// otherwise from the box's own fresh status report. Fleet boxes publish no
+// edges file, so theirs come from their fleet's status reports; a box with
+// neither is unknown, and only small and standard can be set while it can
+// take the app.
+//
+// Request budget (spec §3a, ruling 11): everything here is read only by a
+// policy PUT that changes a size, never on an egress-only change and never
+// on a timer.
+package console
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/apppolicy"
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
+)
+
+// Door copy (approved by delegation, Luna pass 2026-10-26; deck copy-instance-policy-plan3.md IP3-01 to IP3-03).
+const (
+	sizeQuarterMsg = "%s is more than a quarter of the memory on %s (%d MiB). choose a smaller size"
+	sizeNoTotalMsg = "%s does not publish its memory total, so only small and standard can be set. upgrade the box, then try again"
+	sizeUnreadMsg  = "could not read every box's memory total, so only small and standard can be set. try again in a minute"
+)
+
+// sizeBox is one box a size may land on. TotalMiB 0 is unknown. fleet is
+// the fleet a fleet box belongs to ("" for a platform box); report is the
+// box's own status report as sizeBoxes read it (status/boxes/<box>.json, or
+// fleets/<fleet>/status/boxes/<box>.json for a fleet box), nil when it has
+// none or it could not be read.
+type sizeBox struct {
+	Box, Region string
+	TotalMiB    int64
+	fleet       string
+	report      *status.Box
+}
+
+// sizeCommittedBox is one box's committed figure for the door's reply:
+// information, never a gate.
+type sizeCommittedBox struct {
+	Box          string `json:"box"`
+	CommittedMiB int64  `json:"committed_mib"`
+	TotalMiB     int64  `json:"total_mib"`
+	FreeMiB      int64  `json:"free_mib"`
+}
+
+// sizeBoxes is the boxes recs can be placed on, sorted by label, with each
+// one's memory total.
+//
+// Eligible are the platform boxes of status.LoadBoxesComplete and the
+// active roster rows of every fleet the account owns. With records, a
+// platform box counts when it is not stale and in the region of one of
+// them (homeRegionIn on both sides), or when its edges file lists one of
+// their hosts, stale or not; a fleet box of the account always counts.
+// With no records (an app default before any instance), every non-stale
+// platform box and every active fleet box of the account.
+//
+// A box's total is, in order: its edges file's box_mem_total_mib; region
+// HA's headroom mem_total_mib (ruling C3); its own status report's
+// mem_total_bytes, when that report is not stale. None of them is 0.
+//
+// complete is false when a status report could not be read, the registry
+// or a fleet's roster could not be read, or an edges file could not be read
+// or parsed. A failed listing of the status reports or of control/edges/ is
+// the error, and no boxes.
+func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.Record) (boxes []sizeBox, complete bool, err error) {
+	if s.cfg.Releases == nil {
+		return nil, false, errors.New("no deployment bucket")
+	}
+	reports, complete, err := status.LoadBoxesComplete(ctx, s.cfg.Releases)
+	if err != nil {
+		return nil, false, fmt.Errorf("status reports: %w", err)
+	}
+	snap, err := readEdgesSnapshot(ctx, s.cfg.Releases)
+	if err != nil {
+		return nil, false, fmt.Errorf("list %s: %w", edgesfile.Prefix, err)
+	}
+	complete = complete && snap.Complete
+
+	files := map[string]sizeEdges{}
+	for _, f := range snap.Files {
+		files[f.Box] = files[f.Box].join(f)
+	}
+	hosts, regions := map[string]bool{}, map[string]bool{}
+	for _, r := range recs {
+		hosts[r.Host] = true
+		regions[s.homeRegionIn(r.Region)] = true
+	}
+	now := time.Now()
+	seen := map[string]bool{}
+	for i, b := range reports {
+		if b.Label == "" || seen[b.Label] {
+			continue
+		}
+		stale := status.BoxStale(b, now, status.SnapshotPeriod)
+		f := files[b.Label]
+		if len(recs) == 0 {
+			if stale {
+				continue
+			}
+		} else if !(!stale && regions[s.homeRegionIn(b.Region)]) && !f.servesAny(hosts) {
+			continue
+		}
+		seen[b.Label] = true
+		boxes = append(boxes, sizeBox{Box: b.Label, Region: b.Region, TotalMiB: f.total, report: &reports[i]})
+	}
+
+	reg, fleets, err := s.systemFleets()
+	if err != nil {
+		s.policyLogf("console: size check: fleets: %v", err)
+		complete = false
+	}
+	for _, f := range fleets {
+		if f.Account != acct.Sqid {
+			continue
+		}
+		roster, err := reg.ListFleetBoxes(f.Name)
+		if err != nil {
+			s.policyLogf("console: size check: fleet %s roster: %v", f.Name, err)
+			complete = false
+			continue
+		}
+		// The fleet's own status reports, the prefix systemBoxes reads.
+		// Read only when the fleet has an active box.
+		active := slices.IndexFunc(roster, func(fb registry.FleetBox) bool { return fb.Status == "active" }) >= 0
+		var fleetReports map[string]*status.Box
+		if active {
+			fr, frComplete, err := status.LoadBoxesComplete(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"))
+			if err != nil || !frComplete {
+				s.policyLogf("console: size check: fleet %s status reports (complete %t): %v", f.Name, frComplete, err)
+				complete = false
+			}
+			fleetReports = make(map[string]*status.Box, len(fr))
+			for i := range fr {
+				if _, dup := fleetReports[fr[i].Label]; !dup {
+					fleetReports[fr[i].Label] = &fr[i]
+				}
+			}
+		}
+		for _, fb := range roster {
+			if fb.Status != "active" {
+				continue
+			}
+			sb := sizeBox{Box: fb.Label, fleet: f.Name, report: fleetReports[fb.Label]}
+			if sb.report != nil {
+				sb.Region = sb.report.Region
+			}
+			boxes = append(boxes, sb)
+		}
+	}
+	// A box with no total in an edges file falls back to its own status
+	// report's memory total, when the report is fresh (ruling, Task 9
+	// review): fleet boxes publish no edges file, so this is their total.
+	for i := range boxes {
+		b := &boxes[i]
+		if b.TotalMiB > 0 || b.report == nil || status.BoxStale(*b.report, now, status.SnapshotPeriod) {
+			continue
+		}
+		if m := b.report.Metrics; m != nil && m.MemTotalBytes != nil && *m.MemTotalBytes > 0 {
+			b.TotalMiB = *m.MemTotalBytes >> 20
+		}
+	}
+	slices.SortStableFunc(boxes, func(a, b sizeBox) int { return strings.Compare(a.Box, b.Box) })
+	return boxes, complete, nil
+}
+
+// sizeEdges is what the size check takes from a box's edges files: its
+// total and the hosts it serves. Two files naming one box (a stray copy)
+// join conservatively: an unknown total, or the smaller one.
+type sizeEdges struct {
+	listed bool
+	total  int64
+	hosts  map[string]bool
+}
+
+func (e sizeEdges) join(f edgesfile.PlacementView) sizeEdges {
+	t := f.BoxMemTotalMiB
+	if t <= 0 && f.Headroom != nil {
+		t = f.Headroom.MemTotalMiB
+	}
+	t = max(t, 0)
+	switch {
+	case !e.listed:
+		e.total = t
+	case e.total == 0 || t == 0:
+		e.total = 0
+	default:
+		e.total = min(e.total, t)
+	}
+	e.listed = true
+	if e.hosts == nil {
+		e.hosts = map[string]bool{}
+	}
+	for h := range f.Hosts {
+		e.hosts[h] = true
+	}
+	return e
+}
+
+func (e sizeEdges) servesAny(hosts map[string]bool) bool {
+	for h := range e.hosts {
+		if hosts[h] {
+			return true
+		}
+	}
+	return false
+}
+
+// sizeCapacityCheck refuses size for recs's boxes (sizeBoxes), and returns
+// the boxes it checked. Above standard: 503 (string 3) when the read is not
+// complete, as plan 2's egressFleetBoxesMsg path does (ruling C7), then 409
+// (string 2) naming the first box, by label, whose total is unknown. For
+// any size: 409 (string 1) when the size's MemoryMax is more than a quarter
+// of the smallest known total, naming that box. small and standard are
+// never refused for an unknown total or an incomplete read.
+func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []provision.Record, size cgroup.Size) ([]sizeBox, *doorRefusal) {
+	boxes, complete, err := s.sizeBoxes(ctx, acct, recs)
+	if err != nil {
+		s.policyLogf("console: size check: %v", err)
+		complete = false
+	}
+	return boxes, sizeRefusal(boxes, complete, size)
+}
+
+// sizeRefusal is sizeCapacityCheck's rule over one read; boxes are sorted
+// by label.
+func sizeRefusal(boxes []sizeBox, complete bool, size cgroup.Size) *doorRefusal {
+	if sizeAboveStandard(size) {
+		if !complete {
+			return &doorRefusal{http.StatusServiceUnavailable, sizeUnreadMsg}
+		}
+		for _, b := range boxes {
+			if b.TotalMiB == 0 {
+				return &doorRefusal{http.StatusConflict, fmt.Sprintf(sizeNoTotalMsg, b.Box)}
+			}
+		}
+	}
+	var smallest *sizeBox
+	for i := range boxes {
+		if b := &boxes[i]; b.TotalMiB > 0 && (smallest == nil || b.TotalMiB < smallest.TotalMiB) {
+			smallest = b
+		}
+	}
+	if smallest != nil && size.Limit.MemoryMax>>20 > smallest.TotalMiB/4 {
+		return &doorRefusal{http.StatusConflict, fmt.Sprintf(sizeQuarterMsg, size.Name, smallest.Box, smallest.TotalMiB)}
+	}
+	return nil
+}
+
+func sizeAboveStandard(size cgroup.Size) bool {
+	std, _ := cgroup.SizeByName("standard")
+	return size.Limit.MemoryMax > std.Limit.MemoryMax
+}
+
+// sizeCommitted is each box's committed figure from the status report
+// sizeBoxes read for it (a fleet box's under its fleet's prefix): the sum
+// of its awake instances' sizes, its memory total and its available memory,
+// in MiB. A box with no report, or a report lacking one of the three, is
+// left out. It reads nothing: the reports are the size check's own.
+func sizeCommitted(boxes []sizeBox) []sizeCommittedBox {
+	var out []sizeCommittedBox
+	for _, b := range boxes {
+		if b.report == nil {
+			continue
+		}
+		m := b.report.Metrics
+		if m == nil || m.SizeCommittedMiB == nil || m.MemTotalBytes == nil || m.MemAvailBytes == nil {
+			continue
+		}
+		out = append(out, sizeCommittedBox{Box: b.Box, CommittedMiB: *m.SizeCommittedMiB,
+			TotalMiB: *m.MemTotalBytes >> 20, FreeMiB: *m.MemAvailBytes >> 20})
+	}
+	return out
+}
+
+// policySizeCheck is the door's size check (handleAPIPolicyPut, after
+// applyPolicyChange and before checkEgressGrant and the audit). It runs only
+// for a PUT that changes a size: a default_size set to a size other than
+// the stored one, checked against every record of the app; a size override
+// set or replaced on a host, checked against that host's record. Clearing a
+// size, re-sending the one in force and an egress-only change read nothing.
+// On success it answers each checked box's committed figure.
+func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string, old, next apppolicy.Policy, req policyPutReq) ([]sizeCommittedBox, *doorRefusal) {
+	type check struct {
+		size cgroup.Size
+		host string // "" is the whole app
+	}
+	var checks []check
+	if req.DefaultSize != nil && next.DefaultSize != "" && next.DefaultSize != old.DefaultSize {
+		if sz, ok := cgroup.SizeByName(next.DefaultSize); ok {
+			checks = append(checks, check{size: sz})
+		}
+	}
+	if req.Size != nil && req.Size.Value != policySizeValueDefault {
+		host := strings.ToLower(req.Size.Host)
+		o, had := old.Sizes[host]
+		n, has := next.Sizes[host]
+		if has && (!had || o.Size != n.Size || !o.CreatedAt.Equal(n.CreatedAt)) {
+			if sz, ok := cgroup.SizeByName(n.Size); ok {
+				checks = append(checks, check{size: sz, host: host})
+			}
+		}
+	}
+	if len(checks) == 0 {
+		return nil, nil
+	}
+	var checked []sizeBox
+	seen := map[[2]string]bool{}
+	for _, c := range checks {
+		recs, ok := s.policySizeRecords(ctx, acct, app, c.host)
+		if !ok && sizeAboveStandard(c.size) {
+			return nil, &doorRefusal{http.StatusServiceUnavailable, sizeUnreadMsg}
+		}
+		// An unread record set is checked against every box (recs nil):
+		// more boxes, never fewer.
+		boxes, ref := s.sizeCapacityCheck(ctx, acct, recs, c.size)
+		if ref != nil {
+			return nil, ref
+		}
+		for _, b := range boxes {
+			if k := [2]string{b.fleet, b.Box}; !seen[k] {
+				seen[k] = true
+				checked = append(checked, b)
+			}
+		}
+	}
+	slices.SortStableFunc(checked, func(a, b sizeBox) int { return strings.Compare(a.Box, b.Box) })
+	return sizeCommitted(checked), nil
+}
+
+// policySizeRecords is the records a size check covers: host's own, or
+// every record of the app for host "". ok is false when they could not all
+// be read (a failed read, too many, or one that does not decode).
+func (s *Server) policySizeRecords(ctx context.Context, acct *Account, app, host string) ([]provision.Record, bool) {
+	if host != "" {
+		rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
+		if err != nil {
+			s.policyLogf("console: size check %s/%s: record %s: %v", acct.Sqid, app, host, err)
+			return nil, false
+		}
+		return []provision.Record{*rec}, true
+	}
+	recs, unreadable, err := s.listRecordsStrict(ctx, acct.Sqid, app, instanceListMax)
+	if err != nil || len(unreadable) > 0 {
+		s.policyLogf("console: size check %s/%s: records (%d unreadable): %v", acct.Sqid, app, len(unreadable), err)
+		return nil, false
+	}
+	return recs, true
+}

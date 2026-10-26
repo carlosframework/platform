@@ -33,7 +33,9 @@ func RunInstanceControl(args []string) {
 		log.Fatal(err)
 	}
 	if !hostwrite.Enabled(claimEntryEnv(ctx)) {
-		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime})
+		// Pre-claim egress (#328): the agent-written registry's columns,
+		// read-only, behind the wholly-nested rail.
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime}, newEgressAsserter(registryEgressSource(dataDir(), time.Now), registryEgressHosts(dataDir())))
 		return
 	}
 	reg, err := openServiceRegistry(filepath.Join(dataDir(), "registry.db"))
@@ -41,7 +43,9 @@ func RunInstanceControl(args []string) {
 		log.Fatal(err)
 	}
 	defer reg.Close()
-	ctx = withClaimRuntimeResources(ctx, ClaimRuntimeResources{Mode: "instance-control", Registry: reg, DataDir: dataDir(), OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system"})
+	// The egress asserter is in the resources before the assembly exists
+	// (Astra plan R1-5); RunWithClaim and the launch's units get the same one.
+	ctx = withClaimRuntimeResources(ctx, instanceControlClaimResources(reg, dataDir()))
 	ctx, err = ensureProductionClaimAssembly(ctx)
 	if err != nil {
 		log.Fatal(err)
@@ -84,7 +88,28 @@ func RunInstanceControl(args []string) {
 	fenceDone := make(chan struct{})
 	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
 	defer func() { cancel(); <-fenceDone }()
-	instancectl.RunWithClaim(args, handler, heldReleaseRouteHandler(handler, claimEntryEnv(ctx)), rootInstallationHostApp(entry.Assembly.Guard, entry.Assembly.Claims))
+	runClaimControl(ctx, args, handler, instancectl.RunWithClaim)
+}
+
+// claimControlRunner is instancectl.RunWithClaim's shape.
+type claimControlRunner func(args []string, handler, heldRelease http.Handler, hostApp func(string) (string, string, error), egress *instancectl.EgressAsserter)
+
+// runClaimControl serves the claim root through run (RunWithClaim in
+// production) with the arguments the claims branch builds from ctx's
+// claim entry: the held-release route only with both flags on, the root
+// installation's host lookup, and the egress asserter from the runtime
+// resources (#328, ruling 9), the one the launch's units assert through.
+func runClaimControl(ctx context.Context, args []string, handler http.Handler, run claimControlRunner) {
+	entry, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	run(args, handler, heldReleaseRouteHandler(handler, claimEntryEnv(ctx)), rootInstallationHostApp(entry.Assembly.Guard, entry.Assembly.Claims), claimRuntimeEgress(ctx))
+}
+
+// instanceControlClaimResources is RunInstanceControl's runtime resources
+// under host claims. Egress is the claims asserter (ruling 9): it writes
+// no allow, and reads the registry, read-only, only to name slices.
+func instanceControlClaimResources(reg *registry.Registry, data string) ClaimRuntimeResources {
+	return ClaimRuntimeResources{Mode: "instance-control", Registry: reg, DataDir: data, OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system",
+		Egress: claimsEgressAsserter(registryEgressHosts(data))}
 }
 
 func activateClaimRoot(ctx, startup context.Context, handler http.Handler) error {

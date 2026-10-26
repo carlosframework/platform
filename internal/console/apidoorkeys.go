@@ -343,7 +343,8 @@ func (s *Server) resignDoorKeys(ctx context.Context) {
 	}
 }
 
-// StartDoorKeyResign re-signs every door-key record now and then every 12
+// StartDoorKeyResign re-signs every door-key record (resignDoorKeys) and then
+// every app policy (resignAppPolicies, apipolicy.go) now and then every 12
 // hours until ctx is done. Started from cmd/console beside the other passes,
 // and only on a console that holds the signing key: a read-only console has
 // nothing to sign with.
@@ -355,6 +356,7 @@ func (s *Server) StartDoorKeyResign(ctx context.Context) {
 	defer t.Stop()
 	for {
 		s.resignDoorKeys(ctx)
+		s.resignAppPolicies(ctx)
 		select {
 		case <-ctx.Done():
 			return

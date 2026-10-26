@@ -64,6 +64,15 @@ func claimAPI(method, path, body string) func(*testing.T, *claimCase) int {
 	return func(t *testing.T, cx *claimCase) int { return cx.api(t, method, path, body) }
 }
 
+// claimAPIWith is claimAPI with request headers, for a door whose request
+// carries a precondition (the app policy door's If-None-Match).
+func claimAPIWith(method, path, body string, header map[string]string) func(*testing.T, *claimCase) int {
+	return func(t *testing.T, cx *claimCase) int {
+		status, _, _ := rawReqHeader(t, method, cx.ts.URL+cx.expand(path), cx.bearer, cx.expand(body), header)
+		return status
+	}
+}
+
 // claimAPIVar is claimAPI with "<var>" in path or body replaced from cx.vars,
 // for names a setup only learns at runtime (a door key id, a proposal id).
 func claimAPIVar(method, path, body string) func(*testing.T, *claimCase) int {
@@ -833,6 +842,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit": claimRead(
 		"reads one instance's rate-limit settings, plan ceiling and usage counts"),
 	"route GET /api/cli/apps/{account}/{app}/ledgers":               claimRead("lists ledgers"),
+	"route GET /api/cli/apps/{account}/{app}/policy":                claimRead("reads the app policy object and the console's recorded revision; records nothing and takes no lease"),
 	"route GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head": claimRead("reads a ledger head"),
 	"route GET /api/cli/apps/{account}/{app}/logs":                  claimRead("reads log chunks"),
 	"route GET /api/cli/apps/{account}/{app}/pending":               claimRead("lists pending proposals"),
@@ -1991,6 +2001,21 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/swap", `{"swap":"hold"}`),
 	}},
+	// The app policy door (apipolicy.go). The claim case carries a Bucket, so
+	// its console takes the writer lease: the setup gives it Task 8's fake
+	// leaser, the server's own field and not process-wide state, so the door
+	// runs in parallel. A real lease's lock object would be written by
+	// internal/lease's own client, outside the boundary observed here, as the
+	// housekeeper's is.
+	"route PUT /api/cli/apps/{account}/{app}/policy": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			t.Helper()
+			claimPolicyLease(cx)
+		},
+		do: claimAPIWith(http.MethodPut, "/api/cli/apps/bab/titogo/policy", `{"default_size":"small"}`,
+			map[string]string{"If-None-Match": "*"}),
+	}},
 	"route PUT /api/cli/apps/{account}/{app}/telemetry": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/telemetry", `{"errors":{"log_level":"warn"}}`),
@@ -2040,6 +2065,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker StartBillingSyncPass":          claimNonApp("checks the billing provider, then re-reads live subscriptions and writes account plan rows and billing state; names no app"),
 	"worker StartPlanLimitsPass":           claimNonApp("account plan rows and their limits records under accounts/<sqid>/limits.json; names no app"),
 	"worker PublishPlansMarker":            claimNonApp("the plans deployment marker (control/plans.json): whether boxes read limits; names no app"),
+	"worker StartEgressReport":             claimNonApp("operator alert mail; writes no store object"),
 	"worker StartClaimRecoveryPass": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.crashedRestore(t) },
@@ -2049,6 +2075,10 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) {
 			cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/titogo/door-keys", `{"label":"router"}`, http.StatusCreated)
+			// The pass also re-signs app policies (apipolicy.go): one staged
+			// through its door, with Task 8's fake writer lease set on the
+			// server's own field, so the case stays parallel.
+			claimWorldPolicy(t, cx)
 		},
 		do: claimWorker("StartDoorKeyResign"),
 	}},

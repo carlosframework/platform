@@ -28,7 +28,7 @@ func init() {
 			Context: "Two entries added to the list of verbs printed by carlos instances with no verb, after retry."},
 		Draft{ID: "settings.cli.instances-usage-para", Text: "set changes how one instance takes new builds: --updates auto or manual,\n--channel (the app's pipeline rules apply), --major to stay on one major\nversion of stable, and --pin to run exactly one build. An empty value clears\na setting, so the app's default applies again. update asks the instance's\nbox to install the newest build it considers ready, even with manual\nupdates; --fast-track skips the safety delay and needs an account owner.",
 			Context: "Paragraph added to the carlos instances usage text, after the paragraph about retry."},
-		Draft{ID: "settings.cli.set-usage", Text: "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>]   (an empty value clears)",
+		Draft{ID: "settings.cli.set-usage", Text: "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>] [--size small|standard|large|xlarge|default] (an empty value clears an update setting)",
 			Context: "Usage line for carlos instances set."},
 		Draft{ID: "settings.cli.set-done", Text: "%s: updates %s, channel %s, major %s, pin %s",
 			Context: "Printed after a change. Host, then each setting as it now stands (none where unset)."},
@@ -71,7 +71,7 @@ func init() {
 		Draft{ID: "settings.cli.update-flag-fast-track", Text: "skip the safety delay (account owners only)", Context: "Help text for carlos instances update --fast-track."},
 		Draft{ID: "settings.cli.flag-account-id", Text: "account sqid, matched as a sqid ONLY; supersedes --account", Context: "Help text for --account-id on carlos instances set and carlos instances update."},
 		// docs
-		Draft{ID: "settings.cli.docs-instances-set", Text: "Sets how one instance takes new builds: auto or manual updates, the channel, a major version to stay on (stable only), or an exact build to pin. An empty value clears a setting, so the app's default applies again.", Context: "The CLI docs page's carlos instances set section."},
+		Draft{ID: "settings.cli.docs-instances-set", Text: "Sets how one instance takes new builds: auto or manual updates, the channel, a major version to stay on (stable only), or an exact build to pin. An empty value clears an update setting, so the app's default applies again. System operators can also give the instance its own size with `--size`; `--size default` clears it.", Context: "The CLI docs page's carlos instances set section."},
 		Draft{ID: "settings.cli.docs-instances-update", Text: "Asks the instance's box to install the newest build it considers ready, even with manual updates. The box chooses the build, and it runs on the next start. --fast-track skips the safety delay; only account owners can use it.", Context: "The CLI docs page's carlos instances update section."},
 		Draft{ID: "settings.cli.docs-apps-set-lead", Text: "`carlos apps set` also controls the update settings an instance may change:", Context: "Lead-in sentence before the carlos apps set update-policy example on the CLI docs page."},
 		Draft{ID: "settings.cli.docs-apps-set", Text: "--instance-control names the settings an instance may change itself once instances can act for themselves. --default-updates and --default-major apply wherever an instance has not chosen; --default-channel is the channel new instances are created on.", Context: "Added to the CLI docs page's carlos apps set section."},

@@ -1,0 +1,9 @@
+R6-1 — RESOLVED: the refusal arm updates `e.route.Size`, preserving the captured tier and unsettled state.
+R6-2 — RESOLVED: a failed policy deletion retains the purge marker for retry.
+R6-3 — RESOLVED: the cleanup helper reads through `apppolicy.Key`.
+
+1. **P1 — Plan 1, Task 3: the change-index test introduces an import cycle.** [Foundation:355](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/instance-egress-sizes-328-329/docs/superpowers/plans/2026-10-21-instance-policy-1-foundation.md:355) places a test calling `apppolicy.PutIfMatch` and `apppolicy.Delete` in `internal/release/changeindex_store_test.go`. That file declares [package release:1](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/instance-egress-sizes-328-329/internal/release/changeindex_store_test.go:1), while the planned `apppolicy` package imports `release`. Implementing this creates `release → apppolicy → release`, preventing the release tests from compiling. **Smallest fix:** place this integration test in `internal/apppolicy`, or a new external `package release_test` file, and update its run command.
+
+2. **P2 — Plan 1, Task 1: the fence test names a nonexistent template constant.** [Foundation:148](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/instance-egress-sizes-328-329/docs/superpowers/plans/2026-10-21-instance-policy-1-foundation.md:148) requires checking `claimUnitTemplate`, but the constant is [claimBoundTemplate:3](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/instance-egress-sizes-328-329/internal/host/claimunit_template.go:3); `claimUnitTemplate` does not exist. **Smallest fix:** name `claimBoundTemplate` in the test instructions.
+
+REJECT

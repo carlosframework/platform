@@ -21,7 +21,7 @@ import (
 // placementCheckName is the scratch child of the delegated root that
 // VerifyPlacement places its probe in. It is no carlos-exec@ name, so no
 // host's cleanup or the stale sweep ever takes it for a host's cgroup.
-const placementCheckName = "carlos-placement-check"
+const placementCheckName = PlacementCheckName
 
 // placementProbeArgs is the probe tenant's argv after shimExe. Only tests
 // change it, to stand in a probe that misreports or never exits.

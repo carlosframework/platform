@@ -428,17 +428,19 @@ func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
 
 var _ Backend = (*ExecBackend)(nil)
 
-// tier is Tier with the nil default applied. It is the base tier: a
-// rootfs row's is rootfsTier (R9), answered here and nowhere else, before
-// Tier is consulted.
+// tier is the limit rt's live build runs at: the size column when it names
+// a row (#329), else the base tier. The base is Tier with the nil default
+// applied; a rootfs row's base is rootfsTier (R9), answered here and
+// nowhere else, before Tier is consulted. An operator size wraps either
+// base (SizedLimit(rt, base)).
 func (b *ExecBackend) tier(rt registry.Route) cgroup.Limit {
 	if rt.Runtime == registry.RuntimeRootfsV1 {
-		return rootfsTier
+		return SizedLimit(rt, rootfsTier)
 	}
 	if b.Tier == nil {
-		return cgroup.TierDefault
+		return SizedLimit(rt, cgroup.TierDefault)
 	}
-	return b.Tier(rt)
+	return SizedLimit(rt, b.Tier(rt))
 }
 
 // spawnInCgroup is the ONE seam all three child shapes — seed, instance,

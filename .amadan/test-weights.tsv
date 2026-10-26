@@ -1,4 +1,4 @@
-# package	test	seconds (.amadan/test-weights.sh, 2026-10-24)
+# package	test	seconds (.amadan/test-weights.sh, 2026-10-25)
 github.com/carlosframework/platform	TestDBForwardPrintsNothingForABadAnswer	67.13
 github.com/carlosframework/platform	TestDBForwardThroughTheBackhaulHop	55.06
 github.com/carlosframework/platform	TestDBForwardLongRequestThroughTheEdge	42.79
@@ -68,7 +68,9 @@ github.com/carlosframework/platform	TestRouteUnitStampsAnExistingRoute	0.26
 github.com/carlosframework/platform	TestFollowRunCtrlCWhileARequestIsInFlight	0.25
 github.com/carlosframework/platform	TestScopedKeysCLI	0.25
 github.com/carlosframework/platform	TestSeededWiredCopyIsApplied	0.25
+github.com/carlosframework/platform/internal/console	TestALapsedWriterCannotOverwriteTheNextWritersRevoke	60.5
 github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariant	60.1
+github.com/carlosframework/platform/internal/console	TestPolicyWriterLeaseIsOneConsolePerBucket	30.4
 github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariantWitnesses	12.3
 github.com/carlosframework/platform/internal/console	TestConsoleScreensMeetTheBudget	4.2
 github.com/carlosframework/platform/internal/console	TestRetiringAnInstancePurgesItsMoveLogRows	9.3
@@ -81,8 +83,8 @@ github.com/carlosframework/platform/internal/console	TestClaimDeleteRetryWhilePa
 github.com/carlosframework/platform/internal/console	TestClaimProbeRunnerDetectsAHollowRequest	3.2
 github.com/carlosframework/platform/internal/console	TestDBReadEachTenantGetsItsOwnRows	3.2
 github.com/carlosframework/platform/internal/console	TestDBReadSlowRelayEndsAtTheBound	3.0
-github.com/carlosframework/platform/internal/console	TestDBReadPullStreamsTheFiles	2.8
 github.com/carlosframework/platform/internal/console	TestAssetsStatusReportsTheWinningHomesBlock	2.8
+github.com/carlosframework/platform/internal/console	TestDBReadPullStreamsTheFiles	2.8
 github.com/carlosframework/platform/internal/console	TestClaimPurgeMailRecordRefusesBeforeEffects	2.5
 github.com/carlosframework/platform/internal/console	TestDBReadStalledStoreKeepsTheStreamAndItsBound	2.5
 github.com/carlosframework/platform/internal/console	TestDBReadEndedDuringAdmissionWritesOnlyTheCancel	2.4
@@ -99,14 +101,14 @@ github.com/carlosframework/platform/internal/console	TestInstanceCreateMintsAsse
 github.com/carlosframework/platform/internal/console	TestDBReadSetsBothReadDeadlines	1.7
 github.com/carlosframework/platform/internal/console	TestSelectMoveBoxesComposesTheCreateDoorsInputs	1.7
 github.com/carlosframework/platform/internal/console	TestClaimPurgeStoreInventoryRefusesBeforeEffects	1.6
-github.com/carlosframework/platform/internal/console	TestDBReadResultAfterTheDeadlineIsNotRelayed	1.4
 github.com/carlosframework/platform/internal/console	TestAssetsStatusIsIncompleteWhenARecordIsSkipped	1.4
+github.com/carlosframework/platform/internal/console	TestDBReadResultAfterTheDeadlineIsNotRelayed	1.4
 github.com/carlosframework/platform/internal/console	TestAPIShipRefusesReassetingAReship	1.3
 github.com/carlosframework/platform/internal/console	TestOverBudgetPageIsLogged	1.3
+github.com/carlosframework/platform/internal/console	TestAPIShipRefusesAssetsOnStatic	1.2
 github.com/carlosframework/platform/internal/console	TestJ4HostDoorRoutesOnlyMoveKinds	1.2
 github.com/carlosframework/platform/internal/console	TestJ4MoveDoorInspectsThenDeclares	1.2
 github.com/carlosframework/platform/internal/console	TestJ4MoveDoorStaleSubmission	1.2
-github.com/carlosframework/platform/internal/console	TestAPIShipRefusesAssetsOnStatic	1.2
 github.com/carlosframework/platform/internal/console	TestAPIPromoteRetryResignsThePointer	1.1
 github.com/carlosframework/platform/internal/console	TestMoveDoorRefusesAnIneligibleSource	1.1
 github.com/carlosframework/platform/internal/console	TestPlan9RollbackCASConflictIsAConflictAndNotRetried	1.1

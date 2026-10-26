@@ -412,7 +412,7 @@ func (w *e2eWorld) publish(b *offBox) {
 		SecretsKeyFP:          edgesFileSecretsFP(b.getenv),
 		Capabilities:          withOfflineCapability(edgesFileCapabilities(b.getenv), b.w.cfg.OfflineCapable && b.w.cfg.Offline != nil),
 	}
-	if err := edgesFileWriteClaims(context.Background(), w.wd.s, b.reg, ident, "192.0.2.1", &b.last, false, nil, b.w.cfg.Judge != nil, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), w.wd.s, b.reg, ident, "192.0.2.1", &b.last, false, nil, b.w.cfg.Judge != nil, nil, nil); err != nil {
 		w.t.Fatal(err)
 	}
 }

@@ -189,6 +189,7 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 		mode = "none"
 	}
 	def := lastLayoutDefault()
+	sizes := armedSizeSource.Load()
 	rows := map[string]status.RowLayout{}
 	for _, rt := range routes {
 		// Only instance-kind rows: a sidecar (Kind "sidecar") is outside
@@ -206,7 +207,10 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 			if why, held := pass.Held(rt.Host); held && word == activator.LayoutFlat {
 				word, reason = activator.LayoutFenced, "held down after a refused move to nested: "+why
 			}
-			rows[rt.Host] = status.RowLayout{Layout: string(word), Reason: reason, Note: pass.Note(rt.Host)}
+			// The size cell (#329, spec §5.6): the agent's own cgroupfs
+			// read against the activator's state, no root call.
+			rows[rt.Host] = status.RowLayout{Layout: string(word), Reason: reason, Note: pass.Note(rt.Host),
+				Size: rowSizeCell(sizes, rt.Host, word)}
 		case rt.Socket != "" && !rt.Hibernate:
 			// ActivatorManaged's own doc: an unflagged socket route is run
 			// by another supervisor, nobody's to migrate or isolate.

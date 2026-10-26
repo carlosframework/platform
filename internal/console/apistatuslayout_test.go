@@ -208,3 +208,124 @@ func TestLayoutMixedNeedsANestedAndAFlatRow(t *testing.T) {
 		}
 	}
 }
+
+// setEgressConflicts stands in for a fleet-address report pass's findings
+// (egressReportPass): address -> the box that holds it.
+func setEgressConflicts(s *Server, m map[string]string) {
+	s.egressReport.mu.Lock()
+	defer s.egressReport.mu.Unlock()
+	s.egressReport.conflicts = m
+}
+
+// TestAPIStatusLayoutCarriesEgressAndConflicts (#328): each row carries its
+// box's egress read-back for the host as the box sent it, plus Conflicts,
+// the held addresses the fleet-address report found on a box. A host with no
+// read-back has no egress key.
+func TestAPIStatusLayoutCarriesEgressAndConflicts(t *testing.T) {
+	t.Parallel()
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-apistatuslayoutegress")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	b := status.CollectBox(nil, status.Probes{Release: "v1",
+		Layout: &status.LayoutReport{Mode: "nested", Rows: map[string]status.RowLayout{
+			"shop-a.example.com": {Layout: "nested"},
+			"shop-b.example.com": {Layout: "nested"},
+			"shop-c.example.com": {Layout: "nested"},
+		}},
+		Egress: map[string]status.HostEgress{
+			"shop-a.example.com": {Allowed: []string{"10.0.5.20", "fd00:5::20"}},
+			"shop-b.example.com": {Allowed: []string{"10.0.5.21"}, Refused: []string{"10.0.5.1: an address of this box"},
+				State: "failing", Detail: "restarted to close 10.0.5.22"},
+		},
+	}, time.Now())
+	b.Label = "box-a"
+	if err := status.WriteBox(context.Background(), fx.rel, b); err != nil {
+		t.Fatal(err)
+	}
+	setEgressConflicts(fx.srv, map[string]string{"fd00:5::20": "box-b", "10.0.5.99": "box-c"})
+
+	code, body := getBearer(t, fx.ts.URL+"/api/cli/status/layout", token)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/cli/status/layout = %d %q", code, body)
+	}
+	var out struct {
+		Boxes []struct {
+			Box  string `json:"box"`
+			Rows []struct {
+				Host   string          `json:"host"`
+				Egress json.RawMessage `json:"egress"`
+			} `json:"rows"`
+		} `json:"boxes"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("unreadable: %v: %s", err, body)
+	}
+	if len(out.Boxes) != 1 || len(out.Boxes[0].Rows) != 3 {
+		t.Fatalf("boxes = %s", body)
+	}
+	want := map[string]string{
+		"shop-a.example.com": `{"allowed":["10.0.5.20","fd00:5::20"],"conflicts":["fd00:5::20"]}`,
+		"shop-b.example.com": `{"allowed":["10.0.5.21"],"refused":["10.0.5.1: an address of this box"],"state":"failing","detail":"restarted to close 10.0.5.22"}`,
+		"shop-c.example.com": ``,
+	}
+	for _, r := range out.Boxes[0].Rows {
+		if string(r.Egress) != want[r.Host] {
+			t.Errorf("%s egress = %s, want %s", r.Host, r.Egress, want[r.Host])
+		}
+	}
+}
+
+// TestStatusLayoutDoorCarriesSize (#329): each row carries its size cell as
+// the box's layout report sent it; a row with no size (an older box, or no
+// size source armed) has no size key.
+func TestStatusLayoutDoorCarriesSize(t *testing.T) {
+	t.Parallel()
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-apistatuslayoutsize")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	seedLayoutBox(t, fx.rel, "box-a", time.Now(), &status.LayoutReport{Mode: "nested", Rows: map[string]status.RowLayout{
+		"shop-a.example.com": {Layout: "nested", Size: "xlarge"},
+		"shop-b.example.com": {Layout: "nested", Size: "large>small"},
+		"shop-c.example.com": {Layout: "nested"},
+	}})
+
+	code, body := getBearer(t, fx.ts.URL+"/api/cli/status/layout", token)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/cli/status/layout = %d %q", code, body)
+	}
+	var out struct {
+		Boxes []struct {
+			Rows []map[string]json.RawMessage `json:"rows"`
+		} `json:"boxes"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("unreadable: %v: %s", err, body)
+	}
+	if len(out.Boxes) != 1 || len(out.Boxes[0].Rows) != 3 {
+		t.Fatalf("boxes = %s", body)
+	}
+	// "" is no size key at all, not an empty one.
+	want := map[string]string{
+		"shop-a.example.com": "xlarge",
+		"shop-b.example.com": "large>small",
+		"shop-c.example.com": "",
+	}
+	for _, r := range out.Boxes[0].Rows {
+		var host, size string
+		if err := json.Unmarshal(r["host"], &host); err != nil {
+			t.Fatal(err)
+		}
+		if raw, ok := r["size"]; ok {
+			if err := json.Unmarshal(raw, &size); err != nil || size == "" {
+				t.Fatalf("%s size = %s (%v), want a non-empty string or no key", host, raw, err)
+			}
+		}
+		if size != want[host] {
+			t.Errorf("%s size = %q, want %q", host, size, want[host])
+		}
+	}
+}

@@ -27,10 +27,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -456,8 +458,94 @@ func upstreamsCell(ups []apiUpstreamState) string {
 	return fmt.Sprintf("%d/%d", up, len(ups))
 }
 
+// apiEgress mirrors the console's apiEgress (internal/console/apistatuslayout.go):
+// one host's egress allow as root read it back from its slice, plus the held
+// addresses the console's fleet-address report found on a fleet box. The
+// instance list sends the member projection instead (the console's
+// memberEgress): Allowed, a member State and its fixed Reason, nothing else.
+type apiEgress struct {
+	Allowed   []string `json:"allowed,omitempty"`
+	Conflicts []string `json:"conflicts,omitempty"` // allowed addresses a fleet box now holds
+	Refused   []string `json:"refused,omitempty"`
+	State     string   `json:"state,omitempty"`
+	Detail    string   `json:"detail,omitempty"`
+	Reason    string   `json:"reason,omitempty"` // the member projection's fixed reason
+}
+
+// Copy (approved by delegation, Luna pass 2026-10-26; #328). egressStateWords maps a
+// box's state code (status.HostEgress.State) to the word the EGRESS cell
+// shows after "!"; a code missing here shows as sent.
+var egressStateWords = map[string]string{
+	"failing":      "failing",
+	"unreadable":   "policy unreadable",
+	"unverifiable": "policy unverifiable",
+	"expired":      "policy expired",
+	"not_nested":   "box not wholly nested",
+	"under_claims": "not yet supported under claims",
+	// The member projection's words (instances list).
+	"pending":       "pending",
+	"not_available": "not available",
+}
+
 const (
-	instancesListHeader    = "HOST\tREGION\tCHANNEL\tPOOL\tINSTALLED\tSERVING\tHEALTH\tUPSTREAMS\tDB\tCREATED\tBY\tREASON"
+	egressRefusedWord = "refused"
+	egressReasonLabel = "egress: "
+)
+
+// egressCell is the EGRESS column (#328): the addresses the instance's slice
+// holds, comma-joined, each one a fleet box holds marked "!", or "-" for
+// none; then " !<word>" when the allow is not simply in force: the state
+// word, else "refused" when the box dropped an entry. nil (an old console,
+// or a box that reported nothing for the host) is "-".
+func egressCell(e *apiEgress) string {
+	if e == nil {
+		return "-"
+	}
+	cell := "-"
+	if len(e.Allowed) > 0 {
+		held := make([]string, len(e.Allowed))
+		for i, a := range e.Allowed {
+			held[i] = a
+			if slices.Contains(e.Conflicts, a) {
+				held[i] = "!" + a
+			}
+		}
+		cell = strings.Join(held, ",")
+	}
+	switch {
+	case e.State != "":
+		word, ok := egressStateWords[e.State]
+		if !ok {
+			word = e.State
+		}
+		cell += " !" + word
+	case len(e.Refused) > 0:
+		cell += " !" + egressRefusedWord
+	}
+	return cell
+}
+
+// egressReason is what a REASON cell adds for the host's egress: "egress: "
+// and the entries the box refused, then its detail (status --layout), or the
+// member projection's fixed reason (instances list); "" when there are none.
+func egressReason(e *apiEgress) string {
+	if e == nil {
+		return ""
+	}
+	parts := slices.Clone(e.Refused)
+	for _, p := range []string{e.Detail, e.Reason} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return egressReasonLabel + strings.Join(parts, "; ")
+}
+
+const (
+	instancesListHeader    = "HOST\tREGION\tCHANNEL\tPOOL\tINSTALLED\tSERVING\tHEALTH\tUPSTREAMS\tDB\tEGRESS\tCREATED\tBY\tREASON"
 	instancesListRetryHint = "a build that failed is tried again on every box with carlos promote --app %s --retry <version> <channel>, or on one instance with carlos instances retry --app %s <host>"
 )
 
@@ -560,6 +648,29 @@ func anyHeld(recs []apiInstanceRecord) bool {
 	return false
 }
 
+// printInstancesList is `carlos instances list`'s table.
+func printInstancesList(out io.Writer, recs []apiInstanceRecord) {
+	w := newTable(out)
+	fmt.Fprintln(w, instancesListHeader+"\t"+"SEED")
+	for _, r := range recs {
+		rowHealth := r.Health
+		if rowHealth == "" {
+			rowHealth = "—" // an old console: the field predates it, not "unhealthy"
+		}
+		reason := reasonCell(r)
+		if er := egressReason(r.Egress); er != "" {
+			if reason != "" {
+				reason += "; "
+			}
+			reason += er
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool,
+			installedCell(r), servingCell(r), rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes),
+			egressCell(r.Egress), r.CreatedAt, r.CreatedBy, reason, seedCell(r))
+	}
+	w.Flush()
+}
+
 func runInstancesList(args []string) {
 	fs := flag.NewFlagSet("instances list", flag.ExitOnError)
 	app := appFlag(fs, "app whose instance records to list")
@@ -577,18 +688,7 @@ func runInstancesList(args []string) {
 	if err != nil {
 		log.Fatalf("instances list: %v", err)
 	}
-	w := newTable(stdout)
-	fmt.Fprintln(w, instancesListHeader+"\t"+"SEED")
-	for _, r := range recs {
-		rowHealth := r.Health
-		if rowHealth == "" {
-			rowHealth = "—" // an old console: the field predates it, not "unhealthy"
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool,
-			installedCell(r), servingCell(r), rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes),
-			r.CreatedAt, r.CreatedBy, reasonCell(r), seedCell(r))
-	}
-	w.Flush()
+	printInstancesList(stdout, recs)
 	// Spec §8.4: a held build is retried everywhere by `promote --retry`, or
 	// on one instance by `instances retry`. Said once, under the table, only
 	// when something is held.

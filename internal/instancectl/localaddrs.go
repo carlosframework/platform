@@ -125,3 +125,10 @@ func isLocal(a netip.Addr, local []netip.Prefix) (netip.Prefix, bool) {
 	}
 	return netip.Prefix{}, false
 }
+
+// LocalAddresses is everything that routes to this box, read from
+// procfs as the resolver allow reads it: the egress asserter's
+// LocalAddrs, and the agent's list of the box's addresses.
+func LocalAddresses() ([]netip.Prefix, error) {
+	return localPrefixes(fibTriePath, ifInet6Path)
+}

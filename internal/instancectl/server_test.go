@@ -211,6 +211,28 @@ func TestStartSetsTheTierThenStartsThenReadsTheInvocation(t *testing.T) {
 	}
 }
 
+// TestStartTakesEverySize: /start accepts each size's MemoryMax and writes
+// that size's whole row onto the host slice (#329, spec §5.1).
+func TestStartTakesEverySize(t *testing.T) {
+	for _, tc := range []struct{ max, line string }{
+		{"268435456", "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=268435456 MemoryHigh=241591905 MemorySwapMax=268435456 CPUWeight=50 CPUQuota=50% IOWeight=50"},
+		{"536870912", "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=536870912 MemoryHigh=483183819 MemorySwapMax=536870912 CPUWeight=100 CPUQuota=100% IOWeight=100"},
+		{"1073741824", "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=1073741824 MemoryHigh=966367638 MemorySwapMax=1073741824 CPUWeight=100 CPUQuota=200% IOWeight=100"},
+		{"2147483648", "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=2147483648 MemoryHigh=1932735276 MemorySwapMax=2147483648 CPUWeight=200 CPUQuota=400% IOWeight=200"},
+	} {
+		ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "abc123\n"}}
+		_, c := newServer(t, ctl)
+		resp := post(t, c, "/start?host=bill-2.example.com&role=run&memory_max="+tc.max)
+		if resp.StatusCode != 200 {
+			t.Errorf("memory_max=%s: status %d, want 200", tc.max, resp.StatusCode)
+			continue
+		}
+		if first, _, _ := strings.Cut(ctl.joined(), "\n"); first != tc.line {
+			t.Errorf("memory_max=%s: first systemctl line\n%s\nwant\n%s", tc.max, first, tc.line)
+		}
+	}
+}
+
 func TestStartRefusesBadInputsWithoutCallingSystemctl(t *testing.T) {
 	ctl := &fakeCtl{}
 	_, c := newServer(t, ctl)
@@ -218,6 +240,7 @@ func TestStartRefusesBadInputsWithoutCallingSystemctl(t *testing.T) {
 		"host=Bad_Host&role=run&memory_max=536870912",
 		"host=h.example.com&role=exec&memory_max=536870912",
 		"host=h.example.com&role=run&memory_max=1",
+		"host=h.example.com&role=run&memory_max=805306368",  // 768 MiB: a sum of two sizes, not a size
 		"host=h.example.com&role=seed&memory_max=536870912", // seed is not a /start role
 		"role=run&memory_max=536870912",
 	} {

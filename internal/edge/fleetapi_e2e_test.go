@@ -30,17 +30,21 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/fleetapi"
@@ -100,6 +104,14 @@ type fleetDoorWorld struct {
 // their store clients authenticate with, which is F1/F2 stated as a fixture.
 func newFleetDoorWorld(t *testing.T) *fleetDoorWorld {
 	t.Helper()
+	return newFleetDoorWorldWith(t, nil)
+}
+
+// newFleetDoorWorldWith is newFleetDoorWorld with the door's store handle
+// wrapped by doorStore (nil: the DirStore itself), so a test can count what
+// the door asks of the bucket.
+func newFleetDoorWorldWith(t *testing.T, doorStore func(*release.DirStore) release.Store) *fleetDoorWorld {
+	t.Helper()
 	w := &fleetDoorWorld{
 		sqid:  domains.Sqid(fapiAcctID),
 		other: domains.Sqid(fapiOtherID),
@@ -151,7 +163,11 @@ func newFleetDoorWorld(t *testing.T) *fleetDoorWorld {
 	// reserved hostname (here the listener's own, as in production
 	// CARLOS_TUNNEL_HOST).
 	w.hub = edge.NewTunnelHub(u.Hostname(), nil)
-	e.EnableStatic(w.store, w.pub, filepath.Join(t.TempDir(), "cache"))
+	var door release.Store = w.store
+	if doorStore != nil {
+		door = doorStore(w.store)
+	}
+	e.EnableStatic(door, w.pub, filepath.Join(t.TempDir(), "cache"))
 	e.EnableTunnels(w.hub)
 	if err := e.Reload(); err != nil {
 		t.Fatalf("Reload: %v", err)
@@ -551,6 +567,201 @@ func TestFleetBoxConvergesWithoutBucketCredentials(t *testing.T) {
 		}
 	}
 	t.Log("(g) log chunks ship, list and prune through the door; neighbouring keys stay refused")
+}
+
+// doorCountingStore is the bucket as the store door reaches it, counting
+// what spec §3a's budget is stated in: listings that reach
+// control/app-policy/ (List, ListETags) and reads of keys under it (Get,
+// GetIfChanged, Open). Everything else passes uncounted; every other method
+// is the DirStore's own.
+type doorCountingStore struct {
+	*release.DirStore
+
+	mu        sync.Mutex
+	lists     int
+	listETags int
+	gets      map[string]int
+}
+
+func doorPolicyPrefix(prefix string) bool {
+	return strings.HasPrefix(prefix, apppolicy.Prefix) || strings.HasPrefix(apppolicy.Prefix, prefix)
+}
+
+func (c *doorCountingStore) countGet(key string) {
+	if strings.HasPrefix(key, apppolicy.Prefix) {
+		c.mu.Lock()
+		c.gets[key]++
+		c.mu.Unlock()
+	}
+}
+
+func (c *doorCountingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if doorPolicyPrefix(prefix) {
+		c.mu.Lock()
+		c.lists++
+		c.mu.Unlock()
+	}
+	return c.DirStore.List(ctx, prefix)
+}
+
+func (c *doorCountingStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	if doorPolicyPrefix(prefix) {
+		c.mu.Lock()
+		c.listETags++
+		c.mu.Unlock()
+	}
+	return c.DirStore.ListETags(ctx, prefix)
+}
+
+func (c *doorCountingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	c.countGet(key)
+	return c.DirStore.Get(ctx, key)
+}
+
+func (c *doorCountingStore) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	c.countGet(key)
+	return c.DirStore.GetIfChanged(ctx, key, etag)
+}
+
+func (c *doorCountingStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	c.countGet(key)
+	return c.DirStore.Open(ctx, key)
+}
+
+// take returns the counts since the last take and resets them.
+func (c *doorCountingStore) take() (lists, listETags int, gets map[string]int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lists, listETags, gets = c.lists, c.listETags, c.gets
+	c.lists, c.listETags, c.gets = 0, 0, map[string]int{}
+	return lists, listETags, gets
+}
+
+func sumGets(gets map[string]int) int {
+	n := 0
+	for _, v := range gets {
+		n += v
+	}
+	return n
+}
+
+// TestFleetBoxPolicyReadsKeepTheRequestBudget is the §3a box budget
+// (ruling 11) through the store door (Astra plan R3-4): a fleet box has no
+// change index, so its policy reads are the backstop's ETag listing through
+// the door and GETs only for policies that changed, counted where the door
+// reaches the bucket. Fails on any increase.
+func TestFleetBoxPolicyReadsKeepTheRequestBudget(t *testing.T) {
+	ctx := context.Background()
+	var cs *doorCountingStore
+	w := newFleetDoorWorldWith(t, func(d *release.DirStore) release.Store {
+		cs = &doorCountingStore{DirStore: d, gets: map[string]int{}}
+		return cs
+	})
+	now := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
+	w.put(t, "accounts/"+w.sqid+"/account.json", fapiAccountManifest(fapiAcctID, w.sqid, "Orchard"))
+	host := func(app string) string { return "a." + app + "." + fapiDomain }
+	for _, app := range []string{"shop", "cart", "blog"} {
+		if err := provision.PutManifest(ctx, w.store, w.sqid, app, provision.Manifest{
+			Schema: 1, App: app, Domain: app + "." + fapiDomain, Regions: []string{fapiRegion},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := provision.CreateRecord(ctx, w.store, provision.Record{
+			Schema: 1, Host: host(app), Slug: "a", App: app, Account: w.sqid,
+			Region: fapiRegion, Channel: fapiChannel, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The console's write and its re-sign: the same revision, signed now.
+	sign := func(app string) {
+		t.Helper()
+		_, etag, err := w.store.Get(ctx, apppolicy.Key(w.sqid, app))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		p := apppolicy.Policy{V: 1, Account: w.sqid, App: app, Revision: 1, SignedAt: now,
+			EgressAllow: []string{"10.0.5.20"}, DefaultSize: "large"}
+		if err := apppolicy.PutIfMatch(ctx, w.store, w.priv, p, etag); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sign("shop")
+	sign("cart")
+
+	boxReg, err := registry.Open(filepath.Join(t.TempDir(), "box-registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := provision.ReconcileConfig{Region: fapiRegion, DataDir: t.TempDir(), ReleasePub: w.pub,
+		Now: func() time.Time { return now }, Policies: provision.NewPolicyCache(nil)}
+	pass := func() {
+		t.Helper()
+		if err := provision.Reconcile(ctx, w.boxA, boxReg, cfg); err != nil {
+			t.Fatalf("provision.Reconcile through the door: %v", err)
+		}
+	}
+	wantRow := func(app, egress, size string, signed time.Time) {
+		t.Helper()
+		rt, err := boxReg.Get(host(app))
+		if err != nil || rt == nil {
+			t.Fatalf("route %s = %+v, %v", host(app), rt, err)
+		}
+		exp := ""
+		if egress != "" {
+			exp = strconv.FormatInt(signed.Add(apppolicy.Lifetime).Unix(), 10)
+		}
+		if rt.EgressAllow != egress || rt.Size != size || rt.PolicyExpiresAt != exp {
+			t.Fatalf("%s: egress %q size %q expires %q, want %q %q %q", app, rt.EgressAllow, rt.Size, rt.PolicyExpiresAt, egress, size, exp)
+		}
+	}
+	blogKey := apppolicy.Key(w.sqid, "blog")
+
+	// Pass 1, the first backstop.
+	signed := now
+	pass()
+	lists, listETags, gets := cs.take()
+	if listETags != 1 || lists != 0 || sumGets(gets) != 2 || gets[blogKey] != 0 {
+		t.Fatalf("first pass: %d ETag listings, %d LISTs, GETs %v; want 1, 0, one per policy", listETags, lists, gets)
+	}
+	wantRow("shop", "10.0.5.20", "large", signed)
+	wantRow("cart", "10.0.5.20", "large", signed)
+	wantRow("blog", "", "", signed)
+
+	// A quiet day, passes 5 minutes apart.
+	for i := 0; i < 288; i++ {
+		now = now.Add(5 * time.Minute)
+		pass()
+	}
+	lists, listETags, gets = cs.take()
+	if listETags > 48 || sumGets(gets) != 0 || lists != 0 {
+		t.Fatalf("a quiet day: %d ETag listings (at most 48), GETs %v (want none), %d LISTs (want none)", listETags, gets, lists)
+	}
+	if listETags < 36 {
+		t.Fatalf("a quiet day: %d ETag listings; the 30 to 33 minute backstop should have run about 41 times", listETags)
+	}
+
+	// A day with the console's two re-signs, at hours 6 and 18.
+	start := now
+	resigned := map[time.Duration]bool{}
+	for i := 0; i < 288; i++ {
+		now = now.Add(5 * time.Minute)
+		for _, at := range []time.Duration{6 * time.Hour, 18 * time.Hour} {
+			if !resigned[at] && !now.Before(start.Add(at)) {
+				resigned[at] = true
+				sign("shop")
+				sign("cart")
+				signed = now
+			}
+		}
+		pass()
+	}
+	lists, listETags, gets = cs.take()
+	if listETags > 48 || sumGets(gets) != 4 || gets[blogKey] != 0 || lists != 0 {
+		t.Fatalf("a day with two re-signs: %d ETag listings (at most 48), GETs %v (want 2 per live policy), %d LISTs (want none)", listETags, gets, lists)
+	}
+	wantRow("shop", "10.0.5.20", "large", signed)
+	wantRow("cart", "10.0.5.20", "large", signed)
 }
 
 // TestFleetBoxCatchallYieldsToAnotherTenantsClaim (#215 review): the store

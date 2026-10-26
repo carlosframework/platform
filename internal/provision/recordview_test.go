@@ -1350,3 +1350,19 @@ func TestRemovalOverTheBucketWalksOnce(t *testing.T) {
 		t.Fatalf("a walking pass listed accounts/ %d time(s), want 1: %v", n, w.live.got())
 	}
 }
+
+// Watch is the watch the view was built over, so another reader can follow
+// the generations the view's refreshes observe without polling the index
+// itself; a nil view has none.
+func TestRecordViewWatch(t *testing.T) {
+	t.Parallel()
+	live := release.NewDirStore(t.TempDir())
+	w := release.NewChangeWatch(live)
+	if got := NewRecordView(live, w).Watch(); got != w {
+		t.Fatalf("Watch() = %p, want the view's own watch %p", got, w)
+	}
+	var v *RecordView
+	if got := v.Watch(); got != nil {
+		t.Fatalf("a nil view's Watch() = %p, want nil", got)
+	}
+}

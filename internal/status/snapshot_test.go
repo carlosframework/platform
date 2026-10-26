@@ -225,3 +225,104 @@ func TestCollectBoxCarriesTheServingBuild(t *testing.T) {
 		t.Error("a platform alias carries a serving build")
 	}
 }
+
+// TestCollectBoxCarriesEgress pins Probes.Egress (#328): root's per-host
+// read-back reaches the private Metrics block under "egress", hostname
+// keyed, and counts on its own toward "something is known". The public
+// fleet feed never carries it.
+func TestCollectBoxCarriesEgress(t *testing.T) {
+	at := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
+	eg := map[string]HostEgress{
+		"shop-a.example.com": {Allowed: []string{"10.0.5.20"}, Refused: []string{"10.0.0.0/8: too wide"}},
+		"shop-b.example.com": {State: "under_claims", Detail: "host claims are on, so this box did not apply the allow"},
+	}
+	b := CollectBox(nil, Probes{Egress: eg}, at)
+	if b.Metrics == nil {
+		t.Fatal("egress alone must produce a metrics block")
+	}
+	if got := b.Metrics.Egress["shop-a.example.com"]; len(got.Allowed) != 1 || got.Allowed[0] != "10.0.5.20" || len(got.Refused) != 1 {
+		t.Fatalf("metrics.egress = %+v", b.Metrics.Egress)
+	}
+	out, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"egress":{"shop-a.example.com":{"allowed":["10.0.5.20"],"refused":["10.0.0.0/8: too wide"]}`,
+		`"shop-b.example.com":{"state":"under_claims","detail":"host claims are on, so this box did not apply the allow"}`,
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("json lacks %s: %s", want, out)
+		}
+	}
+	s := release.NewDirStore(t.TempDir())
+	if err := WriteBox(context.Background(), s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := BuildFleet(context.Background(), s, nil, at, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := json.Marshal(f)
+	if strings.Contains(string(fb), "egress") || strings.Contains(string(fb), "shop-a.example.com") {
+		t.Fatalf("fleet.json leaked the egress read-back: %s", fb)
+	}
+}
+
+// TestCollectBoxOmitsEmptyEgress: a box with no host reported (nil or an
+// empty map) publishes byte-identically to one built before the field
+// existed: no "egress" key, and no Metrics block on its account.
+func TestCollectBoxOmitsEmptyEgress(t *testing.T) {
+	at := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
+	routes := []registry.Route{{Host: "shop-a.example.com", Kind: "instance", Version: "v1"}}
+	base := Probes{MachineID: "m", Release: "v1"}
+	want, err := json.Marshal(CollectBox(routes, base, at))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, eg := range map[string]map[string]HostEgress{"nil": nil, "empty": {}} {
+		p := base
+		p.Egress = eg
+		got, err := json.Marshal(CollectBox(routes, p, at))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("%s: snapshot changed:\n got %s\nwant %s", name, got, want)
+		}
+		if strings.Contains(string(got), "egress") {
+			t.Errorf("%s: snapshot carries an egress key: %s", name, got)
+		}
+		if b := CollectBox(nil, Probes{Egress: eg}, at); b.Metrics != nil {
+			t.Errorf("%s: no egress and nothing else known must mean no metrics block", name)
+		}
+	}
+}
+
+// TestCollectBoxCarriesSizeCommitted pins Probes.SizeCommittedMiB (#329):
+// the sum of the awake instances' sizes reaches the private Metrics block
+// as size_committed_mib and counts on its own toward "something is known";
+// with no figure (nil) the snapshot is what it was before the field.
+func TestCollectBoxCarriesSizeCommitted(t *testing.T) {
+	at := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
+	mib := int64(2304)
+	b := CollectBox(nil, Probes{SizeCommittedMiB: &mib}, at)
+	if b.Metrics == nil || b.Metrics.SizeCommittedMiB == nil || *b.Metrics.SizeCommittedMiB != 2304 {
+		t.Fatalf("metrics = %+v, want size_committed_mib 2304", b.Metrics)
+	}
+	out, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"size_committed_mib":2304`) {
+		t.Fatalf("json lacks size_committed_mib: %s", out)
+	}
+	if b := CollectBox(nil, Probes{}, at); b.Metrics != nil {
+		t.Fatalf("no figure and nothing else known must mean no metrics block: %+v", b.Metrics)
+	}
+	routes := []registry.Route{{Host: "shop-a.example.com", Kind: "instance", Version: "v1"}}
+	got, _ := json.Marshal(CollectBox(routes, Probes{MachineID: "m", Release: "v1"}, at))
+	if strings.Contains(string(got), "size_committed") {
+		t.Fatalf("snapshot with no figure carries the key: %s", got)
+	}
+}

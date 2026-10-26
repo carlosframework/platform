@@ -1,8 +1,11 @@
 package host
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/egressaddr"
 )
 
 // directives returns every "Key=value" line of a unit, comments and
@@ -98,6 +101,62 @@ func TestInstanceDenyCoversTheDocEngineFence(t *testing.T) {
 	}
 	if !have["localhost"] {
 		t.Error("instance fence leaves loopback open")
+	}
+}
+
+// The fence the templates write and the table an allow must fall inside
+// (egressaddr.FenceDeny) are one list.
+func TestInstanceFenceIsEgressaddrFenceDeny(t *testing.T) {
+	t.Parallel()
+	want := map[netip.Prefix]bool{}
+	for _, p := range egressaddr.FenceDeny {
+		want[p] = true
+	}
+	if len(want) != len(egressaddr.FenceDeny) {
+		t.Errorf("egressaddr.FenceDeny repeats a prefix: %v", egressaddr.FenceDeny)
+	}
+	// systemd's names, expanded the way it does.
+	named := map[string][]string{"localhost": {"127.0.0.0/8", "::1/128"}, "multicast": {"224.0.0.0/4", "ff00::/8"}}
+	units := map[string]string{"claimBoundTemplate": claimBoundTemplate}
+	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-probe.service"} {
+		units[name] = readUnit(t, name)
+	}
+	for name, u := range units {
+		var lines []string
+		for _, d := range directives(u) {
+			if strings.HasPrefix(d, "IPAddressDeny=") {
+				lines = append(lines, d)
+			}
+		}
+		if len(lines) != 1 {
+			t.Errorf("%s has %d IPAddressDeny= lines, want 1", name, len(lines))
+			continue
+		}
+		have := map[netip.Prefix]bool{}
+		for _, f := range strings.Fields(strings.TrimPrefix(lines[0], "IPAddressDeny=")) {
+			fs, ok := named[f]
+			if !ok {
+				fs = []string{f}
+			}
+			for _, s := range fs {
+				p, err := netip.ParsePrefix(s)
+				if err != nil {
+					t.Errorf("%s: IPAddressDeny= entry %q: %v", name, s, err)
+					continue
+				}
+				have[p] = true
+			}
+		}
+		for p := range have {
+			if !want[p] {
+				t.Errorf("%s denies %s, which egressaddr.FenceDeny lacks", name, p)
+			}
+		}
+		for p := range want {
+			if !have[p] {
+				t.Errorf("%s does not deny %s, which egressaddr.FenceDeny lists", name, p)
+			}
+		}
 	}
 }
 

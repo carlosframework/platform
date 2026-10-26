@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -194,7 +195,7 @@ func (s *Server) handleAPICreateTemporaryApp(w http.ResponseWriter, r *http.Requ
 		})
 		return
 	}
-	outcome, _, held := s.claimAppWith(r.Context(), acct, name, addr, "", false, rq, now.Add(ttl))
+	outcome, msg, held := s.claimAppWith(r.Context(), acct, name, addr, "", false, rq, now.Add(ttl))
 	switch outcome {
 	case claimOK:
 	case claimInvalid:
@@ -215,6 +216,13 @@ func (s *Server) handleAPICreateTemporaryApp(w http.ResponseWriter, r *http.Requ
 		return
 	case claimStoreFailed:
 		jsonError(w, http.StatusBadGateway, "could not check the release store. Nothing was created. Try again")
+		return
+	case claimPolicyClearFailed:
+		jsonError(w, http.StatusServiceUnavailable, fmt.Sprintf(appCreatePolicyClearMsg, apppolicy.Key(acct.Sqid, name)))
+		return
+	case claimPolicyWriterRefused:
+		// msg is the lease refusal's message for this outcome.
+		jsonError(w, http.StatusServiceUnavailable, msg)
 		return
 	default:
 		jsonError(w, http.StatusInternalServerError, "could not create the app. Try again")

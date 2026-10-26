@@ -192,6 +192,7 @@ var (
 	_ release.ModLister          = (*claimRawStore)(nil)
 	_ release.SizeLister         = (*claimRawStore)(nil)
 	_ release.PageLister         = (*claimRawStore)(nil)
+	_ release.ETagLister         = (*claimRawStore)(nil)
 )
 
 func (s *claimRawStore) Get(ctx context.Context, key string) ([]byte, string, error) {
@@ -214,6 +215,12 @@ func (s *claimRawStore) ListSizes(ctx context.Context, prefix string) ([]release
 }
 func (s *claimRawStore) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
 	return s.dir.ListPage(ctx, prefix, startAfter, limit)
+}
+
+// ListETags is the S3 store's ETag listing, which the egress report's
+// cached read of control/edges/ takes (edgesfile.ReadAddrsCached).
+func (s *claimRawStore) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	return s.dir.ListETags(ctx, prefix)
 }
 func (s *claimRawStore) Put(ctx context.Context, key string, body []byte, tag string) (string, error) {
 	e := s.rec.classifyBucket(ctx, "bucket", "Put", key, tag, body)
@@ -514,6 +521,7 @@ func newClaimCaseWith(t *testing.T, opts ...func(*Config)) *claimCase {
 		HostClaim:         true,
 		HostConsoleID:     claimFxConsole,
 		Bucket:            claimFxBucket,
+		PolicyLease:       (&fakePolicyLeaser{}).leaser, // Task 8's fake: an app create takes the writer holding
 		DBVersions:        rawVersions,
 		Origin:            ts.URL,
 		Keymail:           fk.srv.URL,

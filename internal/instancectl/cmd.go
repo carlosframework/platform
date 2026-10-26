@@ -91,6 +91,11 @@ func (s *Server) handleCmd(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	// The egress allow is asserted on a populated slice too (#328).
+	if err := s.Egress.AssertStart(ctx, req.host); err != nil {
+		http.Error(w, "egress: "+err.Error(), http.StatusBadGateway)
+		return
+	}
 	before := s.showValue(ctx, "InvocationID", unit)
 	if out, err := s.Systemctl(ctx, "start", "--no-block", unit); err != nil {
 		http.Error(w, "start: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)

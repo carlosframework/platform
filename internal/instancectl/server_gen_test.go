@@ -293,6 +293,21 @@ func TestParentSetsOnlyTheSliceMemory(t *testing.T) {
 	}
 }
 
+// TestParentTakesASumWithSmall: a parent limit may be the sum of any two
+// sizes, small included (small plus standard is 768 MiB).
+func TestParentTakesASumWithSmall(t *testing.T) {
+	ctl := genCtl()
+	_, c := newServer(t, ctl)
+	resp := post(t, c, "/parent?host="+genHost+"&memory_max=805306368")
+	if resp.StatusCode != 204 {
+		t.Fatalf("status %d, want 204", resp.StatusCode)
+	}
+	want := `set-property --runtime carlos-instances-bill\x2d2.example.com.slice MemoryMax=805306368 MemoryHigh=724775724 MemorySwapMax=805306368`
+	if ctl.joined() != want {
+		t.Errorf("calls =\n%s\nwant\n%s", ctl.joined(), want)
+	}
+}
+
 func TestSweepStopsGenerationUnitsAndRemovesTheirFiles(t *testing.T) {
 	ctl := genCtl()
 	ctl.answers["list-units"] = genUnit + " loaded active running carlos exec-backed instance generation\n"
@@ -366,6 +381,7 @@ func TestGenAndParentInputsAreValidated(t *testing.T) {
 		"/parent?host=" + genHost,
 		"/parent?host=" + genHost + "&memory_max=-536870912",
 		"/parent?host=" + genHost + "&memory_max=0",
+		"/parent?host=" + genHost + "&memory_max=402653184", // 384 MiB: no size and no sum of two
 	} {
 		if resp := post(t, c, path); resp.StatusCode != 400 {
 			t.Errorf("%s: status %d, want 400", path, resp.StatusCode)

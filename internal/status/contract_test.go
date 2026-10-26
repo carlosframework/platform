@@ -82,13 +82,13 @@ var allowedBoxKeys = map[string][]string{
 	"":                       {"generated_at", "label", "name", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
 	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication":            {"healthy", "lag_seconds"},
-	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates"},
+	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
 	"metrics.layout":         {"mode", "rows", "default", "default_blocked"},
 	"metrics.layout.rows":    {wildcardAnyKey},
-	"metrics.layout.rows.*":  {"layout", "reason", "note"},
+	"metrics.layout.rows.*":  {"layout", "reason", "note", "size"},
 	// config_refusals (amadan #213) names hosts and a closed reason word, in
 	// the private block only. Pinned to the field level so a future field on
 	// the refusal is a publication decision too.
@@ -111,6 +111,10 @@ var allowedBoxKeys = map[string][]string{
 	// carries it.
 	"metrics.updates":   {wildcardAnyKey},
 	"metrics.updates.*": {"desired", "reason", "detail", "baking", "major", "pending", "completed", "completed_failed", "account", "app"},
+	// egress (#328) is host -> root's read-back of that host's slice allow,
+	// in the private block only; the values are pinned to the field level.
+	"metrics.egress":   {wildcardAnyKey},
+	"metrics.egress.*": {"allowed", "refused", "state", "detail"},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
@@ -299,6 +303,7 @@ func fixtureProbes() status.Probes {
 	memAvail := int64(3123456789) // distinct from dryrun.go's 4242424241
 	diskFree := int64(1123456789) // distinct from dryrun.go's 4242424240
 	load1 := 1.23                 // distinct from dryrun.go's 42.42
+	sizeCommitted := int64(2304)
 
 	// Listening function returns true for hibernating routes, false otherwise.
 	listening := func(sock string) *bool {
@@ -329,6 +334,8 @@ func fixtureProbes() status.Probes {
 		Mode: "flat",
 		Rows: map[string]status.RowLayout{
 			"contract-layout.internal": {Layout: "flat"},
+			// A size cell, so the row's "size" key is exercised too (#329).
+			"contract-sized.internal": {Layout: "nested", Size: "standard>xlarge"},
 			"contract-foreign.internal": {Layout: "foreign",
 				Reason: `db "x" socket "y" are neither the flat nor the nested defaults`},
 		},
@@ -368,6 +375,15 @@ func fixtureProbes() status.Probes {
 		Updates: map[string]status.HostUpdates{
 			"contract-decided.internal": {Desired: "v2", Reason: "major", Detail: "v2", Baking: "v3", Major: &contractMajor, Pending: 4, Completed: 3, CompletedFailed: true, Account: "bab", App: "km"},
 		},
+		// One host's egress read-back, so metrics.egress is exercised by the
+		// allowlist walk too.
+		Egress: map[string]status.HostEgress{
+			"contract-egress.internal": {Allowed: []string{"10.0.5.20"}, Refused: []string{"10.0.0.0/8: too wide"}, State: "failing", Detail: "set-property failed"},
+		},
+		// The committed figure, so metrics.size_committed_mib is exercised
+		// by the allowlist walk too (#329).
+		SizeCommittedMiB: &sizeCommitted,
+
 		ConfigGuard:   "bypassed (CARLOS_NO_SEALED_CONFIG)",
 		MemFrac:       &memFrac,
 		DiskFrac:      &diskFrac,

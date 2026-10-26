@@ -34,7 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const appsUsage = `usage: carlos apps <create|place|build-probe|set|delete|restore|ttl|keep|list> [flags] <app>
+const appsUsage = `usage: carlos apps <create|place|build-probe|set|show|delete|restore|ttl|keep|list> [flags] <app>
 
   create --app <name> [flags]   claim a new app name in an account, through
                   the console API — the same claim the console's New app
@@ -85,6 +85,8 @@ const appsUsage = `usage: carlos apps <create|place|build-probe|set|delete|resto
 
   set <app> [--swap overlap|hold] [--swap-concurrency <n>]   how the app's
                   running instances take a new build: see carlos apps set -h.
+
+  show <app>      the app's egress allow and sizes. system operators only
 
   delete [flags] <app>    move an app to the Trash: every route drops
                   (custom domains included), its name stays reserved, and it
@@ -153,6 +155,8 @@ func RunApps(args []string) {
 		runAppsBuildProbe(args[1:])
 	case "set":
 		runAppsSet(args[1:])
+	case "show":
+		runAppsShow(args[1:])
 	case "delete":
 		runAppsDelete(args[1:])
 	case "restore":

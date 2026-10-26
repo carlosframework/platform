@@ -67,6 +67,11 @@ func TestRemoteReadOnlyWALRegistry(t *testing.T) {
 	if err != nil || row == nil || row.Account != "acct" || row.App != "app" {
 		t.Fatalf("readonly WAL read: %+v %v", row, err)
 	}
+	// Root's egress source lists every row through this worker (#328).
+	routes, err := reader.List()
+	if err != nil || len(routes) != 1 || routes[0].Host != "readonly" || routes[0].Account != "acct" {
+		t.Fatalf("readonly WAL list: %+v %v", routes, err)
+	}
 	timers, err := reader.TimersFor("readonly")
 	if err != nil || len(timers) != 1 || timers[0].Registration != timer.Registration || timers[0].ClaimOwnership != timer.ClaimOwnership || timers[0].ClaimOwner != owner.ClaimOwner || timers[0].ClaimStamp != owner.ClaimStamp {
 		t.Fatalf("readonly timer identity: %+v %v", timers, err)

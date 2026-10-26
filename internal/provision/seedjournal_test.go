@@ -689,7 +689,7 @@ func TestReconcileLeavesAnUngatedRowOfAnUncommittedImport(t *testing.T) {
 // redoes the record CAS, even with no journal pass ahead of it.
 func TestSwapImportBackstopRedoesOnlyTheCAS(t *testing.T) {
 	x := journaledImport(t, seeds.StateReady)
-	swapImport(ctx, x.s, x.reg, x.cfg, x.rec, &x.row, func() (bool, error) { return true, nil }, nil)
+	swapImport(ctx, x.s, x.reg, x.cfg, x.rec, &x.row, func() (bool, error) { return true, nil }, nil, appPolicyCols{})
 	if st := seedState(t, x.s, x.rec); st.State != seeds.StateSwapped || st.Reason != "" {
 		t.Fatalf("record = %s %q, want swapped", st.State, st.Reason)
 	}

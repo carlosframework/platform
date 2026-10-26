@@ -43,7 +43,9 @@ func TestRootFilesSeedInstanceControlConstruction(t *testing.T) {
 	runServingParkPeerNamespace(t, false, false, "seed-construction")
 }
 
-func filesSeedInstanceControlChild(t *testing.T, binary, root string, listener *net.UnixListener) {
+// prepare, when non-nil, runs once /data exists and before the child
+// constructs (the egress witness's registry row and slice, #328).
+func filesSeedInstanceControlChild(t *testing.T, binary, root string, listener *net.UnixListener, prepare func(t *testing.T)) {
 	t.Helper()
 	for _, path := range []string{"/data", "/var/lib/carlos-claims"} {
 		if err := os.Mkdir(path, 0755); err != nil {
@@ -59,6 +61,9 @@ func filesSeedInstanceControlChild(t *testing.T, binary, root string, listener *
 	gid, _ := strconv.Atoi(account.Gid)
 	if err := os.Chown("/data", uid, gid); err != nil {
 		t.Fatal(err)
+	}
+	if prepare != nil {
+		prepare(t)
 	}
 	file, err := listener.File()
 	if err != nil {

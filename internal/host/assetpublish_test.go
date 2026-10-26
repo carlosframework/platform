@@ -204,7 +204,7 @@ func (w *assetWorld) confirm() {
 
 func (w *assetWorld) pass() {
 	w.t.Helper()
-	if err := edgesFileWriteClaims(context.Background(), w.writes, w.reg, edgesFile{Box: "annie"}, "1.2.3.4", &w.last, false, nil, false, w.policy); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), w.writes, w.reg, edgesFile{Box: "annie"}, "1.2.3.4", &w.last, false, nil, false, w.policy, nil); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -1155,7 +1155,7 @@ func (b *authorityBox) cycle() {
 	if err := aliasPassReporting(ctx, b.doms, b.reg, nil, b.auth); err != nil {
 		b.t.Logf("alias pass: %v", err)
 	}
-	if err := edgesFileWriteClaims(ctx, b.base, b.reg, edgesFile{Box: "annie"}, "1.2.3.4", &b.last, false, nil, false, b.policy); err != nil {
+	if err := edgesFileWriteClaims(ctx, b.base, b.reg, edgesFile{Box: "annie"}, "1.2.3.4", &b.last, false, nil, false, b.policy, nil); err != nil {
 		b.t.Fatalf("edges file write: %v", err)
 	}
 }
@@ -1457,7 +1457,7 @@ func (b *authorityBox) once(fn func()) {
 
 func (b *authorityBox) write() {
 	b.t.Helper()
-	if err := edgesFileWriteClaims(context.Background(), b.base, b.reg, edgesFile{Box: "annie"}, "1.2.3.4", &b.last, false, nil, false, b.policy); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), b.base, b.reg, edgesFile{Box: "annie"}, "1.2.3.4", &b.last, false, nil, false, b.policy, nil); err != nil {
 		b.t.Fatal(err)
 	}
 }

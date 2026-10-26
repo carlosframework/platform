@@ -131,6 +131,13 @@ func TestPlan14OrdinaryUnitAuthorizationRootRunner(t *testing.T) {
 }
 
 func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ...bool) {
+	// egress: is ordinary-verified (the production dispatch, so
+	// claimEffectiveUnit runs before the start) with the claims egress
+	// asserter in the runtime resources (#328, ruling 9).
+	egress := boundUnit == "egress:"
+	if egress {
+		boundUnit = "ordinary-verified"
+	}
 	verifiedOrdinary := boundUnit == "ordinary-verified"
 	if verifiedOrdinary {
 		boundUnit = ""
@@ -195,10 +202,29 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 	if err := os.WriteFile(instancectl.SystemBinary, body, 0755); err != nil {
 		t.Fatal(err)
 	}
-	f, _, rec := generationLaunchFixture(t)
+	// The egress witness's host has a dash, so every unit and slice name
+	// carries systemd's \x2d escape: the claim checks must read root's
+	// nudge drop-in under such a name (Task 15 review; rootstate's trusted
+	// open refused it).
+	launchHost := "shop.example" // generationLaunchFixture's
+	if egress {
+		launchHost = "shop-a.example"
+	}
+	f, _, rec := generationLaunchFixtureHost(t, launchHost)
+	if egress && !strings.Contains(instancectl.UnitName(instancectl.RoleRun, f.target.Host), `\x2d`) {
+		t.Fatalf("fixture: %s does not escape to a \\x2d unit name", f.target.Host)
+	}
 	t.Setenv("CARLOS_DATA_DIR", "/data")
 	t.Setenv("CARLOS_OPT_DIR", "/opt/carlos")
 	host := f.target.Host
+	var egressTargets map[string]string
+	var egressReg *registry.Registry
+	var egressData string
+	var egressAsserter *instancectl.EgressAsserter
+	var closeEgressTargets func()
+	if egress {
+		egressTargets, egressReg, egressData, closeEgressTargets = plan14EgressClaimSetup(t, host, dir, uid, gid)
+	}
 	var endpoint string
 	if tcpMode {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -469,11 +495,22 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 		wrapped := ClaimRootWithLaunch{Launch: f.root}
 		wrapped.Root.Stop.Coordinator.Kernel = claimUnitStopKernel{Units: f.root.Units}
 		assembly := &ClaimAssembly{}
-		if err := bindProductionClaimUnits(t.Context(), &wrapped, assembly); err != nil {
+		bindCtx := t.Context()
+		if egress {
+			// RunInstanceControl's claims-branch resources, egress included,
+			// as the production construction puts them in ctx before the
+			// launch's units are bound.
+			bindCtx = withClaimRuntimeResources(bindCtx, instanceControlClaimResources(egressReg, egressData))
+			egressAsserter = claimRuntimeEgress(bindCtx)
+		}
+		if err := bindProductionClaimUnits(bindCtx, &wrapped, assembly); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { assembly.Close(context.Background()) })
 		dispatch := f.root.Units.(claimUnitDispatch)
+		if egress && (egressAsserter == nil || dispatch.base.Egress != egressAsserter) {
+			t.Fatalf("the bound units assert through %p, want the runtime resources' claims asserter %p", dispatch.base.Egress, egressAsserter)
+		}
 		plan14BoundOverrideRefusals(t, dispatch, host, unit, ctl)
 		if _, err := dispatch.forStart(t.Context(), host); err != nil {
 			t.Fatalf("ordinary authorized configuration: %#v", err)
@@ -570,6 +607,9 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 	if err != nil {
 		t.Fatal(err)
 	}
+	if egress {
+		plan14EgressClaimPolicy(t, store, priv, rec.Account, rec.App)
+	}
 	runnerBody := body
 	for _, v := range []string{"v1", "v3"} {
 		if err := release.StageArtifact("/opt/carlos", rec.Account, v, rec.App, body); err != nil {
@@ -662,6 +702,12 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 	if err := f.root.Kernel.Verify(f.req.Executable, f.req.Reservation.Executable); err != nil {
 		t.Fatal("kernel build", err)
 	}
+	if egress {
+		if got, _ := ctl(t.Context(), "show", "-p", "IPAddressAllow", "--value", instancectl.SliceName(host)); got != "10.0.5.20/32" {
+			t.Fatalf("before the claim launch the slice holds %q, want the hand grant 10.0.5.20/32", got)
+		}
+		plan14EgressNudgeBeforeClaims(t, unit, ctl)
+	}
 	var response hostbox.RoleLaunchResponse
 	err = lock.With(t.Context(), func(ctx context.Context) error {
 		var err error
@@ -701,6 +747,9 @@ func plan14InstalledClaimLaunch(t *testing.T, boundUnit string, runtimeUpdate ..
 	}
 	if checkService != nil {
 		checkService(client)
+	}
+	if egress {
+		plan14EgressClaimChecks(t, host, client, egressTargets, closeEgressTargets, egressAsserter, egressReg, "/opt/carlos")
 	}
 	if isolation || realConsole {
 		if tcpMode {

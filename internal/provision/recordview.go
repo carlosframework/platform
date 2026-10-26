@@ -62,6 +62,17 @@ func NewRecordView(live release.Store, watch *release.ChangeWatch) *RecordView {
 	return &RecordView{live: live, watch: watch, pollTimeout: release.ChangeIndexPollTimeout, applied: map[string]uint64{}, pending: map[string]bool{}}
 }
 
+// Watch is the watch the view was built over, kept current by the view's
+// refreshes, or nil for a nil view. A reader of a scope the view does not
+// keep (the console's egress report, control/edges) reads its generation
+// here instead of polling the index itself.
+func (v *RecordView) Watch() *release.ChangeWatch {
+	if v == nil {
+		return nil
+	}
+	return v.watch
+}
+
 // Snapshot is the latest publication, or nil before the first. It never
 // blocks on a refresh in progress.
 func (v *RecordView) Snapshot() *ViewSnapshot { return v.snap.Load() }

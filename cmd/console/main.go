@@ -133,10 +133,12 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -433,6 +435,10 @@ func serve() {
 		Bucket:     os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
 		HomeRegion: strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
 		RegionHA:   regionHAEnabled(os.Getenv),
+		// The app policy writer lease (ruling 10), in the deployment bucket. A
+		// CARLOS_DEPLOYMENT_DIR deployment has none: its console is the sole
+		// writer.
+		PolicyLease: policyLeaseFor(os.Getenv),
 		// The deployment's AWS account id, the trust anchor of the Phase 1
 		// move door's box identity check (unset: no box verifies).
 		AWSAccount: strings.TrimSpace(os.Getenv("CARLOS_AWS_ACCOUNT")),
@@ -550,6 +556,17 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// A graceful stop releases the app policy writer lease, so a rolled
+	// console's successor need not wait out its TTL (the housekeeper's
+	// "graceful stand-down must be reachable"). Nothing else here shuts down
+	// gracefully, so the handler exits straight after the release.
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, os.Interrupt)
+		<-sig
+		srv.ReleasePolicyWriter(context.Background())
+		os.Exit(0)
+	}()
 	// The console mailer's identity ensure (consoleMailer above) — makes or
 	// re-reads the sending domain's SES/DKIM identity. Started here, not in
 	// NewServer, same reasoning as the alert watcher below: constructing a
@@ -677,6 +694,11 @@ func serve() {
 	// expiry, once at startup and then every 12 hours. Inert without a
 	// signing key or a deployment bucket.
 	go srv.RunClaimWorker(context.Background(), "StartDoorKeyResign")
+	// The fleet-address report (internal/console/egressfleet.go, #328):
+	// re-checks every live egress allow against the boxes' published
+	// addresses on an edges change and the 30-minute backstop, and alerts.
+	// Read-only, on every console; idle with no allow.
+	go srv.RunClaimWorker(context.Background(), "StartEgressReport")
 	// Once, at boot: log any route already sitting at another app's platform
 	// apex (internal/console/apex.go). Reports; repairs nothing.
 	go srv.RunClaimWorker(context.Background(), "ReportApexSquats")
@@ -1810,6 +1832,16 @@ func sweepMailBoundaries(ctx context.Context, claims bool, p mail.Provisioner, l
 		return
 	}
 	logf("console: mail boundary sweep: all %d mail users bounded (%d already, %d fixed)", res.Total, res.Bounded, len(res.Fixed))
+}
+
+// policyLeaseFor is the app policy writer's leaser: the production one on a
+// deployment with a bucket (CARLOS_DEPLOYMENT_BUCKET), nil on a
+// CARLOS_DEPLOYMENT_DIR deployment, whose console is the sole writer.
+func policyLeaseFor(getenv func(string) string) console.PolicyLeaser {
+	if getenv("CARLOS_DEPLOYMENT_BUCKET") == "" {
+		return nil
+	}
+	return console.ProductionPolicyLeaser
 }
 
 // regionHAEnabled is CARLOS_REGION_HA as strconv.ParseBool reads it: on

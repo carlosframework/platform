@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"time"
 )
@@ -346,6 +347,25 @@ func purgeSweep(ctx context.Context, s Store, acct, app string, keep func(string
 		return fmt.Errorf("release: list %s: %w", PromotedPrefix(acct, app), err)
 	}
 	keys = append(keys, promoted...)
+	// The app's policy (#328, #329, spec §3) lives outside its prefix too,
+	// at control/app-policy/<acct>/<app>.json, and a new app of this name
+	// must not run with the purged app's egress allow or sizes. Read first,
+	// deleted only when present: deployments built from
+	// infra/modules/region-host deny s3:DeleteObject across the bucket, and
+	// a delete is sent even for an absent key, so an unconditional one would
+	// fail the purge of every app that never had a policy. A present policy
+	// that cannot be deleted fails the purge before the marker, so the next
+	// pass retries until permissions allow.
+	policyKey := AppPolicyKey(acct, app)
+	if _, _, err := s.Get(ctx, policyKey); err == nil {
+		if err := s.Delete(ctx, policyKey); err != nil {
+			log.Printf("release: purge %s/%s: policy object %s not deleted (%v); the purge retries until it can be removed",
+				acct, app, policyKey, err)
+			return fmt.Errorf("release: purge %s: %w", policyKey, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("release: read %s: %w", policyKey, err)
+	}
 	for _, key := range keys {
 		if key == marker {
 			continue // last, below

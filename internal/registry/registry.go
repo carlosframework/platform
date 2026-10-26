@@ -30,6 +30,9 @@ type Registry struct {
 	remote *remoteClient
 	sql    *sql.DB
 	path   string
+	// readOnly is OpenReadOnly's registry: every read goes through its own
+	// mode=ro, query_only connection, never a fresh read-write one.
+	readOnly bool
 }
 
 // Route is one host a deployment serves: an app instance the platform
@@ -368,6 +371,20 @@ type Route struct {
 	// changes what root installs, not what the edge serves.
 	UpdateSettings string
 
+	// EgressAllow, Size and PolicyExpiresAt are the agent's converge of the
+	// app's signed operator policy (control/app-policy/, #328, #329):
+	// space-separated normalized egress addresses, a size name, and the
+	// verified record's expiry as decimal unix seconds. "" in each = none
+	// (ruling PF-1: the expiry is a string so an unset row reads '' and
+	// digests exactly as before the columns existed). Root reads them
+	// (plans 2, 3) and treats an allow with no expiry, or a past one, as no
+	// allow. The registry validates nothing: the rails are at the door and
+	// in root. Written by SetPolicy. Deliberately NOT in Fingerprint(): they
+	// change what root writes, not what the edge serves.
+	EgressAllow     string
+	Size            string
+	PolicyExpiresAt string
+
 	// BuildState is the agent's copy of the build-state object (JSON of
 	// release.BuildStateCopy; "" = never read), refreshed at reconcile and
 	// before every wake. Root reads it. Deliberately NOT in Fingerprint():
@@ -678,6 +695,10 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN asset_gen TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN incarnation INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN serving_seq INTEGER NOT NULL DEFAULT 0`,
+		// The app policy's converge (#328, #329; Route.EgressAllow): '' = none.
+		`ALTER TABLE routes ADD COLUMN egress_allow TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN size TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN policy_expires_at TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -966,10 +987,11 @@ dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
-seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq`
+seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq,
+egress_allow, size, policy_expires_at`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 61
+const routeColCount = 64
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -987,7 +1009,8 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
-		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq)
+		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq,
+		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt)
 	t.AssetsOff = assetsOff != 0
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
@@ -1010,14 +1033,18 @@ func (r *Registry) List() ([]Route, error) {
 		return out.Routes, err
 	}
 
-	db, err := sql.Open("sqlite", r.path)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	// busy_timeout only: the DB is already WAL, and this connection only reads.
-	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
-		return nil, err
+	db := r.sql
+	if !r.readOnly {
+		fresh, err := sql.Open("sqlite", r.path)
+		if err != nil {
+			return nil, err
+		}
+		defer fresh.Close()
+		// busy_timeout only: the DB is already WAL, and this connection only reads.
+		if _, err := fresh.Exec("PRAGMA busy_timeout=5000"); err != nil {
+			return nil, err
+		}
+		db = fresh
 	}
 	rows, err := db.Query(`SELECT ` + routeCols + ` FROM routes ORDER BY host`)
 	if err != nil {
@@ -1199,8 +1226,10 @@ func (r *Registry) Delete(host string) error {
 // app) stays the same: a replacement tenant takes the incoming values, empty
 // included, and never inherits the previous tenant's generation or opt-out.
 // `update_settings` and `build_state` keep an existing value only while the
-// row's tenant (effective account, app) stays the same. An Upsert that moves
-// the hostname to another tenant takes the incoming values, empty included:
+// row's tenant (effective account, app) stays the same; so do `egress_allow`,
+// `size` and `policy_expires_at` (#328, #329: one tenant's allow is never
+// another's). An Upsert that moves the hostname to another tenant takes the
+// incoming values, empty included:
 // one tenant's manual or major hold, or its build state, is never another
 // tenant's (settings-5 task 8). The account compared is the effective one
 // (EffectiveAccount, as release.RouteAccount reads it), so a legacy row's
@@ -1301,7 +1330,13 @@ ON CONFLICT(host) DO UPDATE SET
     WHEN excluded.asset_gen = '' THEN routes.assets_off ELSE excluded.assets_off END,
   asset_gen=CASE WHEN `+tenantChangedSQL+` THEN excluded.asset_gen
     WHEN excluded.asset_gen = '' THEN routes.asset_gen ELSE excluded.asset_gen END,
-  incarnation=routes.incarnation, serving_seq=routes.serving_seq
+  incarnation=routes.incarnation, serving_seq=routes.serving_seq,
+  egress_allow=CASE WHEN `+tenantChangedSQL+` THEN excluded.egress_allow
+    WHEN excluded.egress_allow = '' THEN routes.egress_allow ELSE excluded.egress_allow END,
+  size=CASE WHEN `+tenantChangedSQL+` THEN excluded.size
+    WHEN excluded.size = '' THEN routes.size ELSE excluded.size END,
+  policy_expires_at=CASE WHEN `+tenantChangedSQL+` THEN excluded.policy_expires_at
+    WHEN excluded.policy_expires_at = '' THEN routes.policy_expires_at ELSE excluded.policy_expires_at END
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
 		routeArgs(normalizeRoute(t))...)
@@ -1363,6 +1398,7 @@ func routeArgs(t Route) []any {
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
+		t.EgressAllow, t.Size, t.PolicyExpiresAt,
 	}
 }
 
@@ -2185,6 +2221,32 @@ func (r *Registry) SetUpdateSettings(host, col string) error {
 	}
 
 	res, err := r.sql.Exec(`UPDATE routes SET update_settings = ? WHERE host = ?`, col, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetPolicy converges a route's app policy columns (Route.EgressAllow, Size,
+// PolicyExpiresAt) as one narrow UPDATE: the agent's converge of
+// control/app-policy/ writes all three every pass, in both directions,
+// including down to "". It validates nothing (the rails are at the door and
+// in root). Errors on an unmatched host, like SetUpdateSettings.
+func (r *Registry) SetPolicy(host, egressAllow, size, expiresAt string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetPolicy", Host: host, EgressAllow: egressAllow, Size: size, PolicyExpiresAt: expiresAt}, nil)
+		return err
+	}
+
+	res, err := r.sql.Exec(`UPDATE routes SET egress_allow = ?, size = ?, policy_expires_at = ? WHERE host = ?`,
+		egressAllow, size, expiresAt, host)
 	if err != nil {
 		return err
 	}
@@ -3562,19 +3624,23 @@ var snapshotClaimCols = map[string]bool{
 }
 
 // snapshotWhenSetCols are the good-build columns (zero-downtime spec §8.5),
-// the update-settings column, the runtime column and the rate-limit column.
-// A restore has to reproduce them, so they are hashed, but only when set and
-// tagged, on the hold_op rule: a registry that has never recorded a good
-// build, set update settings, minted a rootfs row or set a custom rate limit
-// digests exactly as it did before the columns existed, so upgrading does not
-// force a snapshot on every box.
+// the update-settings column, the runtime column, the rate-limit column and
+// the app policy columns (#328, #329). A restore has to reproduce them, so
+// they are hashed, but only when set and tagged, on the hold_op rule: a
+// registry that has never recorded a good build, set update settings,
+// minted a rootfs row, set a custom rate limit or converged a policy
+// digests exactly as it did before the columns existed, so upgrading does
+// not force a snapshot on every box.
 var snapshotWhenSetCols = map[string]bool{
-	"good_version":    true,
-	"good_digest":     true,
-	"good_demand":     true,
-	"update_settings": true,
-	"runtime":         true,
-	"rate_limit":      true,
+	"good_version":      true,
+	"good_digest":       true,
+	"good_demand":       true,
+	"update_settings":   true,
+	"runtime":           true,
+	"rate_limit":        true,
+	"egress_allow":      true,
+	"size":              true,
+	"policy_expires_at": true,
 }
 
 // snapshotPairCols are the lifetime pair's columns (self-serve moves plan 1

@@ -157,8 +157,9 @@ func importRow(rec Record, dataDir string, policy *UpdatePolicy) registry.Route 
 // swapped. Transient failures defer to the next pass and write nothing; a
 // failed predicate is a durable refusal. policy is the app's update policy,
 // known (Reconcile defers the swap, as it defers a mint, while it cannot be
-// read).
-func swapImport(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig, rec Record, existing *registry.Route, nested func() (bool, error), policy *UpdatePolicy) {
+// read). ap is the app policy's columns for the import's row: the verified
+// policy's, or none while it cannot be read, as for any mint.
+func swapImport(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig, rec Record, existing *registry.Route, nested func() (bool, error), policy *UpdatePolicy, ap appPolicyCols) {
 	if cfg.DryRun {
 		log.Printf("provision: dry-run: would consider swapping %s for import %s", rec.Host, rec.Seed.ID)
 		return
@@ -188,6 +189,7 @@ func swapImport(ctx context.Context, s release.Store, reg *registry.Registry, cf
 	}
 
 	next := importRow(rec, cfg.DataDir, policy)
+	next.EgressAllow, next.Size, next.PolicyExpiresAt = ap.EgressAllow, ap.Size, ap.expiresCol()
 	if why := importUngateable(rec, next, cfg.DataDir); why != "" {
 		log.Printf("provision: %s: not swapping for import %s: %s", rec.Host, rec.Seed.ID, why)
 		return

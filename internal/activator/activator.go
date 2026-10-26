@@ -615,6 +615,30 @@ type actEntry struct {
 	// exited, so an intentional stop is never read as a crash (spec §6.4).
 	// Written under a.mu.
 	settleCancel context.CancelFunc
+	// The live size change's view of the size column (#329, size.go), all
+	// written under a.mu. sizeSeen is the column this entry last acted on:
+	// the wake's row, then each pass's. sizeDirty is NoteSize's hint that
+	// the column may have moved. sizeOwed is a CPU and IO write that failed
+	// and is sent again on the next sweep. sizeChecking marks a pass in
+	// flight, from its registry compare to its end; unlike ops.resizing it
+	// holds nothing back (no swap, stop or lease waits on it).
+	// sizeCheckedAt paces the slow backstop compare.
+	// pendingSize, when pendingSizeSet, is the size column the size pass
+	// last read: the size the next swap's successor starts from
+	// (sizedRouteLocked). It never changes e.route: an awake entry's route
+	// is the one it woke with, so a sidecar start or any other spawn on the
+	// running host sizes memory as the instance started (spec §5.4 rev 10),
+	// and readers that copy e.route off a.mu (afterWake) see a fixed value.
+	// The entry is dropped when the host sleeps; the next wake reads the
+	// registry afresh.
+	sizeSeen       string
+	sizeSeenSet    bool
+	pendingSize    string
+	pendingSizeSet bool
+	sizeDirty      bool
+	sizeOwed       bool
+	sizeChecking   bool
+	sizeCheckedAt  time.Time
 	// genReaping is true while reapCurrentGen is running for this pending
 	// stop, so finishPendingStops does not start a second one. Written
 	// under a.mu.
@@ -4242,6 +4266,9 @@ func (a *Service) finishPendingStops() {
 		// A parent restore that failed when the last member left keeps its
 		// obligation and is retried here (final review F11).
 		a.retryParentRestoreLocked(e)
+		// An operator size change goes out live once nothing else holds the
+		// host's parent (#329); retrySizeLocked skips everything else.
+		a.retrySizeLocked(e)
 		// A run whose stop was asked for and is not proven, pending stop
 		// or not (re-review 6).
 		a.retryCmdSettlesLocked(e)

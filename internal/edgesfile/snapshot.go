@@ -67,7 +67,12 @@ type PlacementView struct {
 		DiskTotalMiB int64 `json:"disk_total_mib"`
 		Awake        int   `json:"awake"`
 	} `json:"headroom"`
-	Hosts map[string]json.RawMessage `json:"hosts"`
+	// BoxMemTotalMiB is the box's memory total, published at the top level
+	// with region HA on or off (instance sizes plan 3, #329). 0 is missing
+	// or unreadable. Not Headroom.MemTotalMiB, which only a region HA box
+	// publishes (ruling C3); a reader falls back to that one at 0.
+	BoxMemTotalMiB int64                      `json:"box_mem_total_mib"`
+	Hosts          map[string]json.RawMessage `json:"hosts"`
 
 	// Generation is when the box last wrote the file (RFC 3339), which
 	// region HA spec 2's placement policy reads as headroom's age.

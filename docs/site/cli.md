@@ -207,6 +207,25 @@ carlos apps set shop --instance-control updates,pin --default-updates manual
 
 --instance-control names the settings an instance may change itself once instances can act for themselves. --default-updates and --default-major apply wherever an instance has not chosen; --default-channel is the channel new instances are created on.
 
+System operators can also set an app's instance policy: which private addresses its instances may reach and the size each instance runs at. `carlos apps show` reads it back.
+
+```sh
+carlos apps set shop --egress-allow 10.0.5.20,fd00:5::20
+carlos apps set shop --size large
+carlos instances set shop-a.example.com --app shop --size xlarge
+carlos apps show shop
+```
+
+An instance cannot reach a private address unless its app allows it. `--egress-allow` takes the app's whole list, comma-separated, and replaces the list before it. To drop one address, pass the list without it; `--egress-allow ""` removes them all. Each entry is a single IP address, with no range, port or zone. Public addresses are refused because instances can reach them already, and so are loopback, link-local, multicast and reserved addresses, the cloud metadata service and the NAT64 prefix. An app may allow at most 8.
+
+A change that adds an address is checked against the deployment's boxes. An address that belongs to one of them is refused, and so is any new address while a box does not publish its address list yet. Boxes that publish none at all are named after the change. An allow takes effect only on a box where every instance runs nested (see `carlos status --layout`). It does not take effect while host claims are on. If a box later takes an allowed address, the console sends an alert.
+
+The sizes are `small` (256 MiB of memory), `standard` (512 MiB), `large` (1 GiB) and `xlarge` (2 GiB), with CPU and IO to match. `carlos apps set --size` sets the app's size, and `--size default` goes back to the build's size. `carlos instances set --size` gives one instance a size of its own, and `--size default` makes it follow the app's size again. A size above `standard` is refused when it is more than a quarter of the memory on the smallest box the app can run on, or when one of those boxes reports no memory total.
+
+After a size change, the command prints each box's memory committed to awake instances, out of its total. CPU and IO change at once. A larger size's memory applies when an instance next starts or is deployed. A smaller size applies only when the instance starts cold. Restart it to apply the new memory now. `carlos status --layout` shows the size each instance runs at.
+
+The console records a change, and the app's boxes apply it. A box that follows the deployment's change index does so within seconds; any other box within about 33 minutes. `carlos apps show` prints the egress allow, the app's size, and every instance with a size of its own. A `!` before an address means one of the deployment's boxes now holds it.
+
 ### carlos ship
 
 Publishes a release. The artifact is hashed, stored under its content
@@ -867,6 +886,8 @@ every few minutes, and asleep instances are measured too. A dash means no box
 has measured it: the instance is not running anywhere yet, it has not created
 its database, or it keeps its data somewhere CARLOS does not manage.
 
+The `EGRESS` column lists the private addresses the instance may reach, or `-` for none. A word after `!` means the allow is not in force yet: `pending` until the instance next starts, `failing` while its box retries, or `not available` on a box that cannot apply it. The `REASON` column says why, after `egress:`.
+
 `carlos instances list` shows two builds for each instance: the one installed
 on its box, and the one serving its requests. They differ while a new build
 rolls out, while an asleep instance waits for its next request, and after a
@@ -1027,7 +1048,7 @@ question through the console.
 
 ### carlos instances set
 
-Sets how one instance takes new builds: auto or manual updates, the channel, a major version to stay on (stable only), or an exact build to pin. An empty value clears a setting, so the app's default applies again.
+Sets how one instance takes new builds: auto or manual updates, the channel, a major version to stay on (stable only), or an exact build to pin. An empty value clears an update setting, so the app's default applies again. System operators can also give the instance its own size with `--size`; `--size default` clears it. See [carlos apps](/docs/cli#carlos-apps).
 
 ```sh
 carlos instances set a.shop.example.com --updates manual
@@ -2276,6 +2297,8 @@ claim the same directory; neither wakes until that is resolved. `foreign`
 rows have paths the layout pass does not recognise and leaves alone, and
 `external` rows are run by another supervisor. Like `--instances`, it goes
 through the console and is operator only.
+
+The `SIZE` column is the size an awake nested instance runs at: `swap` while a deploy is swapping it, `?` when its box could not read it, and `-` for anything else. `standard>large` means it runs at standard and its policy asks for large; a note under the table says when that takes effect. The `EGRESS` column is the instance's egress allow as its box applies it. A `!` before an address means one of the deployment's boxes now holds it. A word after `!` means the allow is not in force: `failing`, `policy unreadable`, `policy unverifiable`, `policy expired`, `box not wholly nested`, `not yet supported under claims`, or `refused` when the box dropped an entry. `REASON` gives the detail after `egress:`.
 
 A box that runs `nested` instances beside `flat`, `foreign` or `external`
 ones gets a warning after the table. Each of those still shares the agent's

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -205,8 +206,20 @@ func disarmView(t *testing.T) {
 	armedRecordView.Store(nil)
 }
 
+// ciReconcileConfig is a pass config as the box's provisioning loops build
+// it, with the process's one app policy cache (#328, #329): armPolicyCache
+// over the watch armView or disarmView just left, as RunAgent arms it after
+// armChangeIndex, and the same cache in every pass that reuses the config.
+// Without it each pass would build a throwaway cache, whose backstop is due
+// every pass (one ListETags of control/app-policy/), which no box does
+// (spec §3a). Call it after armView or disarmView; the previous cache is
+// restored after t.
 func ciReconcileConfig(t *testing.T) provision.ReconcileConfig {
-	return provision.ReconcileConfig{DataDir: t.TempDir(), Layout: flatLayout}
+	t.Helper()
+	prev := armedPolicyCache.Load()
+	t.Cleanup(func() { armedPolicyCache.Store(prev) })
+	armPolicyCache()
+	return provision.ReconcileConfig{DataDir: t.TempDir(), Layout: flatLayout, Policies: armedPolicyCache.Load()}
 }
 
 // recordFamilyLists counts listings under the record families.
@@ -739,10 +752,18 @@ func TestBackstopEveryIsJitteredAroundTheBackstop(t *testing.T) {
 // runs a scoped pass that reads only shop's keys (its app prefix and its
 // build state), plus the change index, while shop's new config is
 // delivered. Nothing under cafe's prefix, nothing for cafe's build state,
-// and nothing box-wide (edges files, domain claims) is read.
+// and nothing box-wide (edges files, domain claims, the app policy
+// backstop's listing of control/app-policy/) is read. The passes share the
+// process's policy cache as boxProvisionConfig hands it, and the scoped
+// pass runs after the policy backstop fell due (#328, #329): the listing
+// waits for the next full pass.
 func TestScopedPassTouchesOnlyMovedApp(t *testing.T) {
 	w := newCIWorld(t)
 	armView(t, w.live)
+	prevPolicies := armedPolicyCache.Load()
+	t.Cleanup(func() { armedPolicyCache.Store(prevPolicies) })
+	armPolicyCache()
+	passNow := time.Now()
 	armedMovesWorker.Store(newMovesWorker(moveCfg{}))
 	t.Cleanup(func() { armedMovesWorker.Store(nil) })
 	// A sink, so the telemetry leg runs (telemetryPass returns early without
@@ -764,11 +785,14 @@ func TestScopedPassTouchesOnlyMovedApp(t *testing.T) {
 	bs := &buildStates{hibBucket: "hib", prefix: func(h string) string { return "inst/" + h },
 		storeFor: storesOf(map[string]release.Store{"hib": w.live}), reg: reg, optDir: t.TempDir(), bakeDir: t.TempDir(), now: time.Now}
 	legs := &passLegs{store: w.live, reg: reg, optDir: t.TempDir(), priv: pk, dd: dd, bs: bs,
-		cfg: func() provision.ReconcileConfig { return provision.ReconcileConfig{DataDir: dd, Layout: flatLayout} }}
+		cfg: func() provision.ReconcileConfig {
+			return provision.ReconcileConfig{DataDir: dd, Layout: flatLayout, Policies: armedPolicyCache.Load(),
+				Now: func() time.Time { return passNow }}
+		}}
 	w.live.reset()
 	legs.full(context.Background())
 	// The fixture exercises every box-wide leg on the full pass.
-	for _, want := range []string{"inst/cafe.example.com/", "domains/", "control/edges",
+	for _, want := range []string{"inst/cafe.example.com/", "domains/", "control/edges", apppolicy.Prefix,
 		telemetry.AccountKey(w.acct), telemetry.AppKey(w.acct, "cafe")} {
 		if !slices.ContainsFunc(w.live.got(), func(c string) bool { _, k, _ := strings.Cut(c, " "); return strings.HasPrefix(k, want) }) {
 			t.Fatalf("fixture: the full pass read nothing under %s: %v", want, w.live.got())
@@ -787,6 +811,8 @@ func TestScopedPassTouchesOnlyMovedApp(t *testing.T) {
 	if err := appconfig.SetEnv(context.Background(), w.live, w.acct, "shop", map[string]string{"APP": "shop2"}); err != nil {
 		t.Fatal(err)
 	}
+	// Past the policy backstop's 30 to 33 minutes: a full pass would list.
+	passNow = passNow.Add(2 * release.ChangeIndexBackstop)
 	w.live.reset()
 	legs.scoped(context.Background(), []string{w.scope("shop")})
 
@@ -794,7 +820,7 @@ func TestScopedPassTouchesOnlyMovedApp(t *testing.T) {
 		t.Fatalf("switch maps pushed %v, want one per pass, both all off", pushed)
 	}
 	shop := "apps/" + w.acct + "/shop/"
-	var shopReads int
+	var shopReads, shopPolicyReads int
 	for _, c := range w.live.got() {
 		_, key, _ := strings.Cut(c, " ")
 		switch {
@@ -803,12 +829,19 @@ func TestScopedPassTouchesOnlyMovedApp(t *testing.T) {
 		case key == release.ChangeIndexKey, strings.HasPrefix(key, "inst/shop.example.com/"):
 		case strings.HasPrefix(key, "control/config-ack/") && strings.HasSuffix(key, "/shop.example.com.json"):
 			// shop's config acknowledgement, written for the delivery
+		case key == apppolicy.Key(w.acct, "shop"):
+			// shop's own policy: its generation moved (the policy cache's
+			// rule 2), so one read
+			shopPolicyReads++
 		default:
 			t.Errorf("the scoped pass for shop read %s, which is not shop's", c)
 		}
 	}
 	if shopReads == 0 {
 		t.Fatalf("the scoped pass read nothing under shop: %v", w.live.got())
+	}
+	if shopPolicyReads > 1 {
+		t.Fatalf("the scoped pass read shop's policy %d times, want at most once: %v", shopPolicyReads, w.live.got())
 	}
 	rt, _ := reg.Get("shop.example.com")
 	if got := readConfigEnv(t, dd, *rt); !strings.Contains(got, "APP=shop2") {

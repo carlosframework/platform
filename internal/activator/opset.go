@@ -79,11 +79,20 @@ type straySidecar struct {
 // flight, and restoreDone closes when it has finished: the retry is a
 // lifecycle operation of the entry, joined by the barrier like a member
 // (final review R2-2).
+//
+// resizing marks a live size change in flight (#329, retrySizeLocked), and
+// resizeDone closes when it has finished. It writes the host's slice (CPU
+// and IO only, spec §5.4 rev 10), which a later instance of the host would
+// share, so it is joined like a restore: the barrier waits for it, a
+// pending stop keeps the lease until it returns, and no swap is admitted
+// while it runs.
 type opSet struct {
 	members     map[uint64]*genMember
 	raised      bool
 	restoring   bool
 	restoreDone chan struct{}
+	resizing    bool
+	resizeDone  chan struct{}
 }
 
 // opJoinBound bounds the barrier's wait. A member's owner needs at most a
@@ -110,7 +119,8 @@ func (a *Service) isMember(e *actEntry, m *genMember) bool {
 // an attempt (spawning or successor) and waits, bounded by opJoinBound, for
 // every member to leave the set, and for a parent restore retry in flight
 // to finish (final review R2-2): its write is keyed by host, so once the
-// entry is gone it could lower a later entry's raised parent. It reports
+// entry is gone it could lower a later entry's raised parent. A live size
+// change in flight is joined the same way (#329). It reports
 // false when a member's termination was not proven, or the retry did not
 // finish, in time. stop() then keeps the lease, exactly as it does for
 // ErrStillRunning. An empty set returns true at once.
@@ -125,6 +135,11 @@ func (a *Service) joinOps(e *actEntry) bool {
 	}
 	if e.ops.restoreDone != nil {
 		waits = append(waits, e.ops.restoreDone)
+	}
+	if e.ops.resizeDone != nil {
+		// A live size change writes the host's slice (#329): like a
+		// restore, it must not outlive the entry's lease.
+		waits = append(waits, e.ops.resizeDone)
 	}
 	hook := a.joinWaiting
 	a.mu.Unlock()
@@ -669,8 +684,8 @@ func (a *Service) reapExited(e *actEntry, m *genMember) {
 
 // releasable is THE retain-until-proven rule for an entry's lease (spec
 // §7.4): a stop finishes, and its lease is released, only when every
-// member has left the operation set, no parent restore retry is in flight
-// (final review R2-2), no stray sidecar of the host is tracked (Task 7),
+// member has left the operation set, no parent restore retry and no live
+// size change is in flight (final review R2-2, #329), no stray sidecar of the host is tracked (Task 7),
 // the current generation has passed genTerminated (its leader exited and
 // its child, or a worker's host cgroup, empty), and every run of the
 // instance is proven stopped, its unit stopped and its cgroup empty
@@ -681,12 +696,22 @@ func (a *Service) reapExited(e *actEntry, m *genMember) {
 func (a *Service) releasable(e *actEntry) bool {
 	a.mu.Lock()
 	members, strays, restoring := len(e.ops.members), len(a.straySidecars[e.host]), e.ops.restoring
+	resizing := e.ops.resizing
 	rt, g, p := e.route, e.gen, e.proc
 	a.mu.Unlock()
-	if members > 0 || strays > 0 || restoring {
+	if members > 0 || strays > 0 || restoring || resizing {
 		return false
 	}
 	return a.genTerminated(rt, g, p) && a.settleCmds(e)
+}
+
+// resizeInFlight reports whether a live size change of e is in flight
+// (#329). Its write is to the host's slice, so a stop keeps the lease until
+// it returns.
+func (a *Service) resizeInFlight(e *actEntry) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return e.ops.resizing
 }
 
 // keepPendingLocked leaves a stop pending with its lease held: the entry
@@ -701,14 +726,17 @@ func (a *Service) keepPendingLocked(e *actEntry, outcome *stopObservation) {
 
 // reapCurrentGen finishes a pending stop whose main process has exited
 // (finishPendingStops), once its termination proof holds: with generations
-// on, the retain-until-proven rule (releasable); with them off, every
+// on, the retain-until-proven rule (releasable); with them off, no live
+// size change in flight (resizeInFlight, #329), every
 // sidecar the stop kept unproven re-stopped and exited (sidecarsExited, fix
 // wave 1, item 1), then the host cgroup proven empty (stopHostProven, Task
 // 8, F6). A failed proof leaves the stop pending, and the next sweep tries
 // again. The caller set e.genReaping; this clears it. Never called with
 // a.mu held.
 func (a *Service) reapCurrentGen(e *actEntry) {
-	proven := func(e *actEntry) bool { return a.sidecarsExited(e, true) && a.stopHostProven(e) }
+	proven := func(e *actEntry) bool {
+		return !a.resizeInFlight(e) && a.sidecarsExited(e, true) && a.stopHostProven(e)
+	}
 	if a.gens {
 		proven = a.releasable
 	}

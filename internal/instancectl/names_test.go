@@ -96,6 +96,12 @@ func TestFileNames(t *testing.T) {
 	}
 }
 
+func TestSliceControlGroupIsTheSlicesCgroupPath(t *testing.T) {
+	if got, want := SliceControlGroup("shop-a.example.com"), `carlos.slice/carlos-instances.slice/carlos-instances-shop\x2da.example.com.slice`; got != want {
+		t.Errorf("SliceControlGroup = %q, want %q", got, want)
+	}
+}
+
 func TestWorkerInstanceRoundTripsAndNeverParsesAsAGeneration(t *testing.T) {
 	iid := provision.InstanceID("shop.example.com")
 	s := WorkerInstance(iid, "jobs")

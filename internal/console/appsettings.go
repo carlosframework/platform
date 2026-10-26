@@ -31,6 +31,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -883,6 +884,12 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		back("err", "Cannot rename to "+to+": "+apexHeldSentence(s.apexHost(acct.Sqid, to), hold)+".")
 		return
 	}
+	// Neither name may carry an app policy (#328, #329), checked here as
+	// advice and again under both names' policy locks below.
+	if msg := s.renamePolicyRefusal(ctx, acct, app, to); msg != "" {
+		back("err", msg)
+		return
+	}
 	if !confirmed(r) {
 		cv := &ConfirmView{
 			Title: "Rename " + app + " to " + to + "?",
@@ -898,6 +905,15 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 			CancelTab: "settings",
 		}
 		s.renderConfirm(w, r, addr, raw, acct, role, app, cv)
+		return
+	}
+	// Both names' policy locks, held through the rename and any undo: no
+	// policy write lands on either name between the check and the rename,
+	// and the rename counts both names as changed for a write already in
+	// flight (apppolicy_names.go, policyStillTheApp).
+	defer s.store.lockAppNames(appNameKey{acct.ID, app}, appNameKey{acct.ID, to})()
+	if msg := s.renamePolicyRefusal(ctx, acct, app, to); msg != "" {
+		back("err", msg)
 		return
 	}
 	if err := s.store.RenameAppIn(acct.ID, app, to); err != nil {
@@ -936,6 +952,85 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	s.audit(acct, to, addr, "rename", "renamed "+app+" to "+to)
 	s.setFlash(w, "ok", "Renamed "+app+" to "+to+".")
 	http.Redirect(w, r, appSettingsURL(acct.Sqid, to, "general"), http.StatusSeeOther)
+}
+
+// Rename refusals over an app policy (#328, #329; final review finding 3).
+const (
+	renamePolicyFromMsg  = "This app has had an instance policy set by an operator, so it cannot be renamed. Create a new app instead."
+	renamePolicyToMsg    = "The name %s has had an instance policy set by an operator, so no app can be renamed to it. Choose another name."
+	renamePolicyCheckMsg = "Could not check the instance policies, so nothing was renamed. Try again."
+)
+
+// Move refusals over an app policy (#328, #329; the controller's ruling on
+// the final fix wave's MoveApp concern).
+const (
+	movePolicyFromMsg  = "This app has had an instance policy set by an operator, so its record cannot be moved to another account. Ask an operator to move it."
+	movePolicyToMsg    = "An earlier app named %s in %s had an instance policy set by an operator, so this app cannot be moved there. Ask an operator to move it."
+	movePolicyCheckMsg = "Could not check the instance policies, so nothing was moved. Try again."
+)
+
+// movePolicyRefused carries a move refusal out of MoveAppChecked's check.
+type movePolicyRefused string
+
+func (e movePolicyRefused) Error() string { return string(e) }
+
+// appPolicyState reports whether the name has policy state: a policy object
+// at its key, or a revision row in this console's table.
+func (s *Server) appPolicyState(ctx context.Context, acct *Account, name string) (bool, error) {
+	var present bool
+	var err error
+	if s.cfg.Releases != nil { // no bucket holds no policy object
+		present, err = s.appPolicyPresent(ctx, acct, name)
+	}
+	if err == nil && !present {
+		present, err = s.store.HasAppPolicyRevisionContext(ctx, acct.ID, name)
+	}
+	return present, err
+}
+
+// movePolicyRefusal is the move's refusal when the app's name has policy
+// state in either account, for the reason renamePolicyRefusal gives: a
+// policy stays at its account's key, so the move would leave the app's
+// behind, and the moved app, which no create clears for, would take up an
+// earlier app's at the destination. "" means the move may go ahead.
+func (s *Server) movePolicyRefusal(ctx context.Context, from, to *Account, app string) string {
+	for _, acct := range []*Account{from, to} {
+		present, err := s.appPolicyState(ctx, acct, app)
+		switch {
+		case err != nil:
+			log.Printf("console: move %s/%s -> %s: policy state in %s: %v", from.Sqid, app, to.Sqid, acct.Sqid, err)
+			return movePolicyCheckMsg
+		case present && acct == from:
+			return movePolicyFromMsg
+		case present:
+			return fmt.Sprintf(movePolicyToMsg, app, to.Name)
+		}
+	}
+	return ""
+}
+
+// renamePolicyRefusal is the rename's refusal when either name has policy
+// state: a policy object at its key, or a revision row in this console's
+// table. A policy lives at its name's key, signed for that name, and its
+// revisions are recorded under the name, so a rename would leave both
+// behind: the renamed app would lose its settings, and the next app to take
+// the old name by a rename (which, unlike a create, clears nothing) would
+// inherit them. Moving a policy to another name is out of scope; an operator
+// handles it. A failed check refuses ("" means the rename may go ahead).
+func (s *Server) renamePolicyRefusal(ctx context.Context, acct *Account, from, to string) string {
+	for _, name := range []string{from, to} {
+		present, err := s.appPolicyState(ctx, acct, name)
+		switch {
+		case err != nil:
+			log.Printf("console: rename %s/%s -> %s: policy state of %s: %v", acct.Sqid, from, to, name, err)
+			return renamePolicyCheckMsg
+		case present && name == from:
+			return renamePolicyFromMsg
+		case present:
+			return fmt.Sprintf(renamePolicyToMsg, to)
+		}
+	}
+	return ""
 }
 
 // renameAdvice maps RenameAppIn's refusals onto the sentence a person can
@@ -1551,6 +1646,12 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		back("err", "Cannot move "+app+" to "+dest.Name+": "+apexHeldSentence(s.apexHost(dest.Sqid, app), hold)+".")
 		return
 	}
+	// Neither name may carry an app policy (#328, #329), checked here as
+	// advice and again under both names' policy locks in the move itself.
+	if msg := s.movePolicyRefusal(r.Context(), acct, dest, app); msg != "" {
+		back("err", msg)
+		return
+	}
 	if drole, err := s.store.Role(dest.ID, addr); err != nil || drole == "" {
 		back("err", "You are not a member of "+dest.Name+" ("+target+"), so moving the record there would strand the app for you. Ask an owner of that account, or an operator, to finish the move.")
 		return
@@ -1586,7 +1687,16 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	if err := s.store.MoveApp(app, acct.ID, dest.ID); err != nil {
+	var policyRefused movePolicyRefused
+	if err := s.store.MoveAppChecked(app, acct.ID, dest.ID, func() error {
+		if msg := s.movePolicyRefusal(r.Context(), acct, dest, app); msg != "" {
+			return movePolicyRefused(msg)
+		}
+		return nil
+	}); errors.As(err, &policyRefused) {
+		back("err", string(policyRefused))
+		return
+	} else if err != nil {
 		log.Printf("console: move %s %s -> %s: %v", app, acct.Sqid, target, err)
 		back("err", "Could not move the record — nothing changed. "+moveAdvice(err, dest.Name))
 		return

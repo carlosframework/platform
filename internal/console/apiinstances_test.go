@@ -2632,6 +2632,149 @@ func TestAPIInstanceListDBBytes(t *testing.T) {
 	}
 }
 
+// TestAPIInstancesJoinsEgress (#328): egress joins from a FRESH box's
+// Metrics.Egress under db_bytes' rules: absent for a host no box reports,
+// and dropped for a host whose only reporting box has gone stale. The list
+// is a member's, so it carries the member projection only: the held
+// addresses and a member state word with its fixed reason. The box's own
+// detail (which can name another tenant's host and unit), its refusals
+// (which can name the box's addresses and prefixes) and the fleet-address
+// report's conflicts never reach it.
+//
+// An entry is shown only for the tenant the box stamped on it (final
+// review F3): shop-f's entry is another account's, shop-g's this account's
+// other app's, both left from an earlier holder of the host name, and
+// shop-h's could not be attributed; none reaches the member.
+func TestAPIInstancesJoinsEgress(t *testing.T) {
+	t.Parallel()
+	fx, token := instanceFixture(t, "code-inst-egress")
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "shop", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	enableInstances(t, fx, "shop", provision.Manifest{Schema: 1, App: "shop", Domain: "example.com",
+		Channel: "stable", Regions: []string{"ie"}, Seed: []string{"seed"}})
+	u := instancesURL(fx, "bab", "shop")
+	hosts := []string{"shop-a.example.com", "shop-b.example.com", "shop-c.example.com", "shop-d.example.com", "shop-e.example.com",
+		"shop-f.example.com", "shop-g.example.com", "shop-h.example.com"}
+	for _, h := range hosts {
+		if code, _, out := rawReq(t, http.MethodPost, u, token,
+			fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+	// What the producers put in Detail and Refused: another tenant's host
+	// and unit (internal/host/egress_source.go's boxWhollyNested reason)
+	// and the box's own address with its prefix (instancectl's isLocal
+	// refusal).
+	const otherTenant = "blog-z.example.org runs as carlos-named@blog-z.service, which runs as the agent's user"
+	const localRefusal = "10.0.9.7: an address of this box (10.0.9.0/24)"
+	fresh := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	fresh.Metrics = &status.BoxMetrics{Egress: map[string]status.HostEgress{
+		// shop-a's host name came to this tenant from another, and the reset
+		// of the previous tenant's allow failed: root reports what the slice
+		// still holds under this tenant's name (final review F3 residual).
+		"shop-a.example.com": {Allowed: []string{"10.0.6.1", "fd00:6::1"}, State: "failing",
+			Detail: "restarted to close 10.0.5.21", Refused: []string{localRefusal}, Account: "bab", App: "shop"},
+		"shop-b.example.com": {State: "not_nested", Detail: otherTenant, Refused: []string{localRefusal}, Account: "bab", App: "shop"},
+		"shop-d.example.com": {Allowed: []string{"10.0.5.20"}, Refused: []string{localRefusal}, Account: "bab", App: "shop"},
+		"shop-e.example.com": {Allowed: []string{"10.0.5.20"}, Account: "bab", App: "shop"},
+		// Hostname reuse: what an earlier holder's slice was allowed.
+		"shop-f.example.com": {Allowed: []string{"10.0.7.1"}, Account: "zzz", App: "shop"},
+		"shop-g.example.com": {Allowed: []string{"10.0.7.2"}, Account: "bab", App: "blog"},
+		"shop-h.example.com": {Allowed: []string{"10.0.7.3"}, State: "under_claims"},
+	}}
+	if err := status.WriteBox(context.Background(), fx.rel, fresh); err != nil {
+		t.Fatal(err)
+	}
+	stale := status.CollectBox(nil, status.Probes{MachineID: "box2"}, time.Now().Add(-time.Hour))
+	stale.Metrics = &status.BoxMetrics{Egress: map[string]status.HostEgress{
+		"shop-c.example.com": {Allowed: []string{"10.0.5.20"}, Account: "bab", App: "shop"},
+	}}
+	if err := status.WriteBox(context.Background(), fx.rel, stale); err != nil {
+		t.Fatal(err)
+	}
+	setEgressConflicts(fx.srv, map[string]string{"10.0.5.20": "box-b"})
+
+	code, _, out := rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s", code, out)
+	}
+	for _, leak := range []string{"blog-z", "carlos-named", "10.0.9.", "10.0.5.21", "conflicts", "box-b", "refused", "detail", "10.0.7.", "zzz", "10.0.6.", "fd00:6:"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("a member's list carries %q: %s", leak, out)
+		}
+	}
+	var list struct {
+		Instances []struct {
+			Host   string          `json:"host"`
+			Egress json.RawMessage `json:"egress"`
+		} `json:"instances"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatalf("list body %s: %v", out, err)
+	}
+	notAvailable := fmt.Sprintf(`"state":%q,"reason":%q}`, memberEgressNotAvailable, memberEgressNotAvailableReason)
+	want := map[string]string{
+		"shop-a.example.com": fmt.Sprintf(`{"state":%q,"reason":%q}`, memberEgressFailing, memberEgressFailingReason),
+		"shop-b.example.com": `{` + notAvailable,
+		"shop-c.example.com": ``,
+		"shop-d.example.com": `{"allowed":["10.0.5.20"],` + notAvailable,
+		"shop-e.example.com": `{"allowed":["10.0.5.20"]}`,
+		"shop-f.example.com": ``,
+		"shop-g.example.com": ``,
+		"shop-h.example.com": ``,
+	}
+	if len(list.Instances) != len(want) {
+		t.Fatalf("instances = %s", out)
+	}
+	for _, r := range list.Instances {
+		if string(r.Egress) != want[r.Host] {
+			t.Errorf("%s egress = %s, want %s", r.Host, r.Egress, want[r.Host])
+		}
+	}
+}
+
+// TestMemberEgressViewStates pins the member projection's state words: root's
+// failing and pending keep theirs, every other state and a refusal alone
+// are not_available, and nothing but the held addresses is copied.
+func TestMemberEgressViewStates(t *testing.T) {
+	t.Parallel()
+	if memberEgressView(status.HostEgress{Allowed: []string{"10.0.5.20"}}, false) != nil {
+		t.Fatal("no report, yet a view")
+	}
+	for _, c := range []struct {
+		in    status.HostEgress
+		state string
+	}{
+		{status.HostEgress{Allowed: []string{"10.0.5.20"}}, ""},
+		{status.HostEgress{State: "failing", Detail: "restarted to close 10.0.5.21"}, memberEgressFailing},
+		// A failing reset holds what the slice held before: never shown.
+		{status.HostEgress{Allowed: []string{"10.0.6.1"}, State: "failing"}, memberEgressFailing},
+		{status.HostEgress{State: "pending"}, memberEgressPending},
+		{status.HostEgress{Allowed: []string{"10.0.6.1"}, State: "pending"}, memberEgressPending},
+		{status.HostEgress{Allowed: []string{"10.0.6.1"}, State: "not_nested"}, memberEgressNotAvailable},
+		{status.HostEgress{State: "unreadable"}, memberEgressNotAvailable},
+		{status.HostEgress{State: "unverifiable"}, memberEgressNotAvailable},
+		{status.HostEgress{State: "expired"}, memberEgressNotAvailable},
+		{status.HostEgress{State: "not_nested", Detail: "x"}, memberEgressNotAvailable},
+		{status.HostEgress{State: "under_claims", Detail: "host claims are on, so this box did not apply the allow"}, memberEgressNotAvailable},
+		{status.HostEgress{State: "something_new"}, memberEgressNotAvailable},
+		{status.HostEgress{Refused: []string{"10.0.9.7: an address of this box (10.0.9.0/24)"}}, memberEgressNotAvailable},
+	} {
+		got := memberEgressView(c.in, true)
+		var wantAllowed []string
+		if c.in.State == "" {
+			wantAllowed = c.in.Allowed // a clean report only
+		}
+		if got.State != c.state || !slices.Equal(got.Allowed, wantAllowed) {
+			t.Errorf("%+v: view %+v, want state %q", c.in, got, c.state)
+		}
+		if (got.State == "") != (got.Reason == "") {
+			t.Errorf("%+v: state %q with reason %q", c.in, got.State, got.Reason)
+		}
+	}
+}
+
 // TestAPIInstanceCreateReplicaFields pins the create door's replica rails
 // (#162): role and placement travel together or not at all; a valid replica
 // create lands role on the record, in the bucket, canonicalized; the home's

@@ -344,7 +344,7 @@ func TestSwapSkipsARecordItCannotGate(t *testing.T) {
 			row := mustGet(t, reg, stored.Host)
 			cfg := importCfg(t, nil)
 			got, _ := reg.Get(stored.Host)
-			swapImport(ctx, s, reg, cfg, rec, got, mintLayoutReader(ctx, s, cfg), nil)
+			swapImport(ctx, s, reg, cfg, rec, got, mintLayoutReader(ctx, s, cfg), nil, appPolicyCols{})
 			wantUntouched(t, s, reg, stored, row)
 		})
 	}
@@ -578,7 +578,7 @@ func TestSwapLeavesAnotherSeedsJournalAlone(t *testing.T) {
 	}
 	row := mustGet(t, reg, rec.Host)
 	j, _ := reg.ImportJournal(rec.Host)
-	swapImport(ctx, s, reg, importCfg(t, nil), rec, row, func() (bool, error) { return true, nil }, nil)
+	swapImport(ctx, s, reg, importCfg(t, nil), rec, row, func() (bool, error) { return true, nil }, nil, appPolicyCols{})
 	if st := seedState(t, s, rec); st.State != seeds.StateReady || st.Reason != "" {
 		t.Fatalf("record = %s %q, want ready", st.State, st.Reason)
 	}

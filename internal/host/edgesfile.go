@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 
@@ -380,6 +382,26 @@ type edgesFile struct {
 	SeedsFloorMinRelease string `json:"seeds_floor_min_release,omitempty"`
 	PrevSeedsAllowedFor  string `json:"prev_seeds_allowed_for,omitempty"`
 
+	// Facts this box reads about itself on every pass, inside the change
+	// gate: a change rewrites the file on the next pass, an unchanged
+	// reading writes nothing (spec §3a), with region HA on or off.
+	//
+	// Addrs is every non-loopback address this box holds (boxAddrs), read
+	// by the console's egress grant check and report (#328, spec §4.2): an
+	// allow must not open a fleet box. NOT omitempty, and the two empty
+	// forms differ: [] is a box with nothing to publish, null a box whose
+	// read failed, which the console treats as lacking, like a file
+	// written before the field existed.
+	Addrs []string `json:"addrs"`
+	// BoxMemTotalMiB is this box's MemTotal in MiB, read once at loop arm
+	// (capacityMiB's memory half), for the console's size door and its
+	// committed figure (instance sizes spec §5.3, #329). Published with
+	// region HA on or off; Headroom's nested mem_total_mib is a different
+	// field that rides headroom only (ruling C3). Inside the change gate,
+	// so a changed total writes once and an unchanged one never does (spec
+	// §3a). Omitempty: 0 is a failed read, which a reader takes as missing.
+	BoxMemTotalMiB int64 `json:"box_mem_total_mib,omitempty"`
+
 	Generation string              `json:"generation"`
 	Hosts      map[string]edgeHost `json:"hosts"`
 }
@@ -432,8 +454,49 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 // its headroom reading changed, so headroom is never more than one timer
 // period stale. On every other pass a headroom change alone is not a
 // reason to write.
+//
+// It reads no box addresses, so it publishes "addrs":null; the loop passes
+// its reader to edgesFileWriteClaims.
 func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool) error {
-	return edgesFileWriteClaims(ctx, s, reg, ident, eip, last, refresh, nil, false, nil)
+	return edgesFileWriteClaims(ctx, s, reg, ident, eip, last, refresh, nil, false, nil, nil)
+}
+
+// boxAddrs is what Addrs publishes from read (instancectl.LocalAddresses
+// in production): every non-loopback LOCAL entry, a /32 or /128 as the
+// bare address and a wider range as its prefix, once each, ordered by
+// address (IPv4 first). Nothing left is an empty list; a failed read, or
+// no reader, is nil, which marshals as null.
+func boxAddrs(read func() ([]netip.Prefix, error)) []string {
+	if read == nil {
+		return nil
+	}
+	local, err := read()
+	if err != nil {
+		return nil
+	}
+	var keep []netip.Prefix
+	for _, p := range local {
+		p = p.Masked()
+		if !p.IsValid() || p.Addr().IsLoopback() || slices.Contains(keep, p) {
+			continue
+		}
+		keep = append(keep, p)
+	}
+	slices.SortFunc(keep, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	out := make([]string, 0, len(keep))
+	for _, p := range keep {
+		if p.IsSingleIP() {
+			out = append(out, p.Addr().String())
+		} else {
+			out = append(out, p.String())
+		}
+	}
+	return out
 }
 
 // errBoxAddressesUnknown fails an edges file pass whose address source could
@@ -441,18 +504,21 @@ func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry
 var errBoxAddressesUnknown = errors.New("edges file: the box's addresses could not be read")
 
 // edgesFileWriteClaims is edgesFileWrite with the claim reader region HA
-// adds (edgesclaims.go), the lifetimes switch and the asset-cache policy.
-// claims is nil unless CARLOS_REGION_HA is on, and nil publishes exactly what
-// edgesFileWrite always has. lifetimes is the box's own lifetimes switch
-// (host claims off, the same reading that builds the box judge,
-// newBoxJudge): on, every served row publishes its lifetime pair and every
-// alias and served catch-all its primary's; off, no entry carries a pair.
-// target_host is published either way.
+// adds (edgesclaims.go), the lifetimes switch, the asset-cache policy and
+// the box-address reader. claims is nil unless CARLOS_REGION_HA is on, and
+// nil publishes exactly what edgesFileWrite always has. lifetimes is the
+// box's own lifetimes switch (host claims off, the same reading that builds
+// the box judge, newBoxJudge): on, every served row publishes its lifetime
+// pair and every alias and served catch-all its primary's; off, no entry
+// carries a pair. target_host is published either way.
 //
 // assets is the box's asset-cache policy, nil unless CARLOS_ASSET_CACHE=1;
 // nil publishes no assets blocks and reads no manifests (edge asset cache
 // design §4.1).
-func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims, lifetimes bool, assets *assetPolicy) error {
+//
+// localAddrs is read on every pass for Addrs (boxAddrs); the loop passes
+// instancectl.LocalAddresses, and tests their own.
+func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims, lifetimes bool, assets *assetPolicy, localAddrs func() ([]netip.Prefix, error)) error {
 	box := ident.Box
 	// The authority clocks are copied before any registry read (see
 	// assetClocks): the rows read below are then at least as new as the
@@ -755,6 +821,8 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	f := ident
 	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
 	f.PrivateIP, f.PrivateCIDR = private.Private, private.PrivateCIDR
+	// Before the gate copy, so an address change is a reason to write.
+	f.Addrs = boxAddrs(localAddrs)
 	gateCopy := f
 	gateCopy.Headroom = nil // a changing reading is not, by itself, a reason to write
 	gate, err := json.Marshal(gateCopy)
@@ -966,6 +1034,9 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, sb servingBuild) {
 		BoxID:                 box,
 		Capabilities:          edgesFileCapabilities(os.Getenv),
 	}
+	// The box's memory does not change under a running agent, so the
+	// total is read once here; the disk half is not wanted.
+	ident.BoxMemTotalMiB, _ = capacityMiB(readMemBytes, func() (uint64, uint64, error) { return 0, 0, errors.ErrUnsupported })
 	// The flag-derived capabilities; offline-move-1 joins them on each pass
 	// once the moves worker is armed and capable, and db-read-1 joins them
 	// on each pass while the armed db-reads loop's last readiness probe
@@ -1033,7 +1104,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, sb servingBuild) {
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
 		ident = withSeedsFields(ident, dataDir, optDir)
-		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims, lifetimes, assets)
+		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims, lifetimes, assets, instancectl.LocalAddresses)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an
 			// outage) is retried on a backoff, and each retry must not be a

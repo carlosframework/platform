@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -156,5 +158,106 @@ func TestClientReadyRefusesAControlServiceOfAnotherBuild(t *testing.T) {
 	// NewClient judges with this process's own build.
 	if NewClient(c.Path).Build == "" {
 		t.Fatal("NewClient left Build empty; production would never check")
+	}
+}
+
+func TestClientEgressVerbs(t *testing.T) {
+	ectl := newEgressCtl()
+	e := newEgressAsserter(ectl, staticSource(EgressPolicy{Allow: []string{"10.0.5.20"}}, nil))
+	_, c := newClient(t, &fakeCtl{}, func(s *Server) { s.Egress = e })
+	ctx := context.Background()
+
+	st, err := c.EgressStatus(ctx)
+	if err != nil || st.Hosts == nil || len(st.Hosts) != 0 {
+		t.Fatalf("EgressStatus before any assert = %+v, %v", st, err)
+	}
+	if err := c.Egress(ctx, "shop-a.example.com"); err != nil {
+		t.Fatalf("Egress: %v", err)
+	}
+	if got := ectl.sets(); len(got) != 1 || !strings.HasSuffix(got[0], "IPAddressAllow=10.0.5.20/32") {
+		t.Fatalf("set-property calls = %q", got)
+	}
+	st, err = c.EgressStatus(ctx)
+	if err != nil {
+		t.Fatalf("EgressStatus: %v", err)
+	}
+	if got := st.Hosts["shop-a.example.com"]; len(got.Allowed) != 1 || got.Allowed[0] != "10.0.5.20" || got.State != "" {
+		t.Fatalf("EgressStatus = %+v", st)
+	}
+
+	if err := c.Egress(ctx, "../x"); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("Egress(bad host) = %v, want a 400", err)
+	}
+	ectl.ignore = true
+	ectl.setHeld(SliceName("shop-a.example.com"), "")
+	if err := c.Egress(ctx, "shop-a.example.com"); err == nil || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("Egress(write does not hold) = %v, want a 502", err)
+	}
+	st, err = c.EgressStatus(ctx)
+	if err != nil || st.Hosts["shop-a.example.com"].State != EgressFailing {
+		t.Fatalf("EgressStatus after a failed write = %+v, %v", st, err)
+	}
+}
+
+// Size and ReadSize: a refusal before any write (400 shape, 409, 503 with
+// host claims on) wraps ErrSizeRefused; a 502 (systemd failed, the slice may
+// be written) does not.
+func TestClientSizeMapsRefusalsToErrSizeRefused(t *testing.T) {
+	ctx := context.Background()
+	ok := sizeCtl("MemoryMax=536870912\nCPUQuotaPerSecUSec=2s\nCPUWeight=100\nIOWeight=100\n")
+	_, c := newClient(t, ok)
+	rb, err := c.Size(ctx, sizeHost, "large")
+	if want := (SizeReadBack{SliceMemoryMax: 536870912, CPUQuotaPercent: 200, CPUWeight: 100, IOWeight: 100}); err != nil || rb != want {
+		t.Fatalf("Size = %+v, %v; want %+v", rb, err, want)
+	}
+	if want := "set-property --runtime " + sizeSlice + " CPUWeight=100 CPUQuota=200% IOWeight=100\n" + sizeReadBack; ok.joined() != want {
+		t.Errorf("Size calls =\n%s\nwant\n%s", ok.joined(), want)
+	}
+	if rb, err := c.ReadSize(ctx, sizeHost); err != nil || rb.CPUQuotaPercent != 200 {
+		t.Fatalf("ReadSize = %+v, %v", rb, err)
+	}
+
+	// No root handler answers /size with 409 today, but the client's
+	// contract keeps it a refusal: a synthetic socket answers 409.
+	conflict := filepath.Join(t.TempDir(), "c.sock")
+	ln, err := net.Listen("unix", conflict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "conflict", http.StatusConflict)
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	c409 := NewClient(conflict)
+
+	_, claimed := newClient(t, sizeCtl(""), func(s *Server) {
+		s.ClaimStop = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	})
+	failing := sizeCtl("")
+	failing.fail = map[string]error{"set-property": errSizeWrite, "show -p MemoryMax -p": errSizeWrite}
+	_, cf := newClient(t, failing)
+
+	for name, tc := range map[string]struct {
+		err     func() error
+		refused bool
+	}{
+		"Size 400":     {func() error { _, err := c.Size(ctx, sizeHost, "huge"); return err }, true},
+		"ReadSize 400": {func() error { _, err := c.ReadSize(ctx, "../etc"); return err }, true},
+		"Size 409":     {func() error { _, err := c409.Size(ctx, sizeHost, "large"); return err }, true},
+		"ReadSize 409": {func() error { _, err := c409.ReadSize(ctx, sizeHost); return err }, true},
+		"Size 503":     {func() error { _, err := claimed.Size(ctx, sizeHost, "large"); return err }, true},
+		"ReadSize 503": {func() error { _, err := claimed.ReadSize(ctx, sizeHost); return err }, true},
+		"Size 502":     {func() error { _, err := cf.Size(ctx, sizeHost, "large"); return err }, false},
+		"ReadSize 502": {func() error { _, err := cf.ReadSize(ctx, sizeHost); return err }, false},
+	} {
+		err := tc.err()
+		if err == nil {
+			t.Errorf("%s: no error", name)
+			continue
+		}
+		if errors.Is(err, ErrSizeRefused) != tc.refused {
+			t.Errorf("%s: %v; errors.Is(ErrSizeRefused) = %v, want %v", name, err, !tc.refused, tc.refused)
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,39 @@ type deletableStore struct {
 	// afterPut, when set, runs after each Put the store accepted: a
 	// test's writer that lands just after another's write.
 	afterPut func(ctx context.Context, key string)
+	// deleteHook, when set, runs before each Delete and DeleteIfMatch
+	// reaches the store; an error it returns fails the delete there (an
+	// s3:DeleteObject Deny). Set with setDeleteHook, safely while the server
+	// runs.
+	deleteHook atomic.Pointer[func(ctx context.Context, key string) error]
+	// getHook, when set, runs before each Get reaches the store; an error it
+	// returns fails the read there. Set with setGetHook, safely while the
+	// server runs.
+	getHook atomic.Pointer[func(ctx context.Context, key string) error]
+}
+
+func (d *deletableStore) setGetHook(h func(ctx context.Context, key string) error) {
+	d.getHook.Store(&h)
+}
+
+func (d *deletableStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if h := d.getHook.Load(); h != nil && *h != nil {
+		if err := (*h)(ctx, key); err != nil {
+			return nil, "", err
+		}
+	}
+	return d.Store.Get(ctx, key)
+}
+
+func (d *deletableStore) setDeleteHook(h func(ctx context.Context, key string) error) {
+	d.deleteHook.Store(&h)
+}
+
+func (d *deletableStore) runDeleteHook(ctx context.Context, key string) error {
+	if h := d.deleteHook.Load(); h != nil && *h != nil {
+		return (*h)(ctx, key)
+	}
+	return nil
 }
 
 func (d *deletableStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
@@ -47,10 +81,16 @@ func (d *deletableStore) Put(ctx context.Context, key string, body []byte, ifMat
 // an unconditional delete (domains.DetachClaim on an instance catch-all)
 // would then refuse every time.
 func (d *deletableStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	if err := d.runDeleteHook(ctx, key); err != nil {
+		return err
+	}
 	return release.DeleteIfMatch(ctx, d.Store, key, etag)
 }
 
-func (d *deletableStore) Delete(_ context.Context, key string) error {
+func (d *deletableStore) Delete(ctx context.Context, key string) error {
+	if err := d.runDeleteHook(ctx, key); err != nil {
+		return err
+	}
 	if key == "" || strings.HasPrefix(key, "/") {
 		return fmt.Errorf("deletablestore: invalid key %q", key)
 	}

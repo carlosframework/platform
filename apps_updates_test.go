@@ -164,7 +164,7 @@ func TestAppsSetRunPolicyFlagsOnlyCallOnlyTheUpdatesDoor(t *testing.T) {
 	out := captureStdout(t)
 	var d doorLog
 	policy := updatePolicyReq{"default_updates": "manual"}
-	if err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop", nil, policy); err != nil {
+	if err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop", nil, policy, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"PUT /api/cli/apps/bab/shop/updates"}; !reflect.DeepEqual(d.got(), want) {
@@ -180,7 +180,7 @@ func TestAppsSetRunSwapFlagsOnlyCallOnlyTheSwapDoor(t *testing.T) {
 	out := captureStdout(t)
 	var d doorLog
 	hold := "hold"
-	if err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop", &swapPolicyReq{Swap: &hold}, nil); err != nil {
+	if err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop", &swapPolicyReq{Swap: &hold}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"PUT /api/cli/apps/bab/shop/swap"}; !reflect.DeepEqual(d.got(), want) {
@@ -196,7 +196,7 @@ func TestAppsSetRunBothCallSwapThenUpdates(t *testing.T) {
 	var d doorLog
 	hold := "hold"
 	if err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop",
-		&swapPolicyReq{Swap: &hold}, updatePolicyReq{"default_major": 3}); err != nil {
+		&swapPolicyReq{Swap: &hold}, updatePolicyReq{"default_major": 3}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"PUT /api/cli/apps/bab/shop/swap", "PUT /api/cli/apps/bab/shop/updates"}; !reflect.DeepEqual(d.got(), want) {
@@ -220,7 +220,7 @@ func TestAppsSetRunSwapFailureSkipsPolicy(t *testing.T) {
 	defer ts.Close()
 	hold := "hold"
 	err := appsSetRun(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop",
-		&swapPolicyReq{Swap: &hold}, updatePolicyReq{"default_major": 3})
+		&swapPolicyReq{Swap: &hold}, updatePolicyReq{"default_major": 3}, nil)
 	if err == nil || err.Error() != fmt.Sprintf(appsSetError, errors.New("no")) {
 		t.Fatalf("err = %v", err)
 	}
@@ -235,7 +235,7 @@ func TestAppsSetRunPolicyFailureCarriesTheConsoleWords(t *testing.T) {
 		io.WriteString(w, `{"error":"the console says no"}`)
 	}))
 	defer ts.Close()
-	err := appsSetRun(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop", nil, updatePolicyReq{"default_channel": ""})
+	err := appsSetRun(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop", nil, updatePolicyReq{"default_channel": ""}, nil)
 	if err == nil || err.Error() != "apps set: the console says no" {
 		t.Fatalf("err = %v", err)
 	}
@@ -243,7 +243,7 @@ func TestAppsSetRunPolicyFailureCarriesTheConsoleWords(t *testing.T) {
 
 func TestAppsSetRunNothingToSet(t *testing.T) {
 	var d doorLog
-	err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop", nil, nil)
+	err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop", nil, nil, nil)
 	if err == nil || err.Error() != appsSetNothing {
 		t.Fatalf("err = %v", err)
 	}
@@ -262,7 +262,7 @@ func TestAppsSetPolicyDoneSaysAutoForUnsetDefaultUpdates(t *testing.T) {
 	}))
 	t.Cleanup(ts.Close)
 	out := captureStdout(t)
-	if err := appsSetRun(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop", nil, updatePolicyReq{"default_updates": ""}); err != nil {
+	if err := appsSetRun(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop", nil, updatePolicyReq{"default_updates": ""}, nil); err != nil {
 		t.Fatal(err)
 	}
 	none := updatewords.Text("settings.cli.none")

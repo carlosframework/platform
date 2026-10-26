@@ -236,6 +236,38 @@ func TestExecBackendStartStagedClearsALeftoverCanonicalLink(t *testing.T) {
 	}
 }
 
+// The size column (#329) overrides a generation's build tier; an empty
+// column leaves the build's own tier (TierOf), as before. With no TierOf
+// the column still wins over the live tier.
+func TestGenTierPrefersTheSizeColumnOverTheBuild(t *testing.T) {
+	t.Parallel()
+	b := &ExecBackend{
+		Tier:   func(registry.Route) cgroup.Limit { return cgroup.TierChildren },
+		TierOf: func(registry.Route, string) cgroup.Limit { return cgroup.TierDefault },
+	}
+	rt := registry.Route{Host: "gentier-size.example.com"}
+	if got := b.GenTier(rt, "v2"); got != cgroup.TierDefault {
+		t.Fatalf("empty size: GenTier(v2) = %+v, want the build's TierDefault", got)
+	}
+	rt.Size = "large"
+	if got := b.GenTier(rt, "v2"); got != cgroup.TierChildren {
+		t.Fatalf("size large: GenTier(v2) = %+v, want TierChildren", got)
+	}
+	rt.Size = "small"
+	if got := b.GenTier(rt, ""); got.MemoryMax != 256<<20 {
+		t.Fatalf("size small, no build: GenTier = %+v, want 256 MiB", got)
+	}
+	rt.Size = "xxlarge"
+	if got := b.GenTier(rt, "v2"); got != cgroup.TierDefault {
+		t.Fatalf("unknown size: GenTier(v2) = %+v, want the build's TierDefault", got)
+	}
+	// SplitBackend delegates an exec row unchanged.
+	rt.Size = "xlarge"
+	if got := (&SplitBackend{Exec: b}).GenTier(rt, "v2"); got.MemoryMax != 2<<30 {
+		t.Fatalf("split, size xlarge: GenTier = %+v, want 2 GiB", got)
+	}
+}
+
 // Each artifact's own tier (spec §7.3): a staged child gets g.Tier, not the
 // live link's tier, and the overlap parent is the incumbent's tier plus the
 // successor's. Here the live link (b.Tier) says 512 MiB throughout, while

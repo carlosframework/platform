@@ -48,7 +48,8 @@ var dataPrefixes = map[string]bool{
 }
 
 // ChangeScope maps a bucket key to the scope whose generation a write to it
-// bumps. The scopes are apps/<a>/<b> (except the data prefixes), accounts/<a>,
+// bumps. The scopes are apps/<a>/<b> (except the data prefixes, and also
+// bumped by that app's policy, control/app-policy/<a>/<b>.json), accounts/<a>,
 // control/certs and control/edges; every other key reports ok=false.
 func ChangeScope(key string) (scope string, ok bool) {
 	parts := strings.Split(key, "/")
@@ -70,6 +71,15 @@ func ChangeScope(key string) (scope string, ok bool) {
 		}
 		if parts[1] == "certs" || parts[1] == "edges" {
 			return "control/" + parts[1], true
+		}
+		// control/app-policy/<a>/<b>.json is that app's operator policy
+		// (spec §3a): a write moves the app's own generation, so the agent
+		// re-reads only that app's policy. Shape only, like the rows above;
+		// the readers validate the names.
+		if parts[1] == "app-policy" && len(parts) == 4 && parts[2] != "" {
+			if b, ok := strings.CutSuffix(parts[3], ".json"); ok && b != "" {
+				return "apps/" + parts[2] + "/" + b, true
+			}
 		}
 	}
 	return "", false

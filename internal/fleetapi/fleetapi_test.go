@@ -13,17 +13,22 @@ package fleetapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/fleetapi"
 	"github.com/carlosframework/platform/internal/registry"
@@ -31,7 +36,8 @@ import (
 )
 
 const (
-	testSqid  = "ab12"
+	// A valid account (release.ValidAccount): the policy tests sign for it.
+	testSqid  = "abc"
 	testFleet = "pi"
 	testLabel = "box-a"
 	testToken = "box-a-bearer-token-abc123"
@@ -389,5 +395,172 @@ func TestOpenStreamsThroughTheDoor(t *testing.T) {
 	}
 	if _, _, err := op.Open(context.Background(), "bootstrap/nothing"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing: %v", err)
+	}
+}
+
+// ---- the app policy: refusal is not absence (#328) -------------------------
+
+// seedPolicy signs a policy for sqid/app and writes it straight into the
+// backing store, as the console would. It returns the stored ETag.
+func seedPolicy(t *testing.T, s *release.DirStore, priv ed25519.PrivateKey, sqid, app string, now time.Time) string {
+	t.Helper()
+	etag, err := apppolicy.PutIfMatchETag(context.Background(), s, priv, apppolicy.Policy{
+		V: 1, Account: sqid, App: app, Revision: 1, SignedAt: now,
+		EgressAllow: []string{"10.0.5.20"}, DefaultSize: "large",
+	}, "")
+	if err != nil {
+		t.Fatalf("seed policy %s/%s: %v", sqid, app, err)
+	}
+	return etag
+}
+
+func TestPolicyThroughTheDoor(t *testing.T) {
+	ctx := context.Background()
+	d := newTestDoor(t)
+	box := d.box(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+
+	if p, _, err := apppolicy.Get(ctx, box, pub, testSqid, "web", now); p != nil || !errors.Is(err, os.ErrNotExist) || errors.Is(err, release.ErrRefused) {
+		t.Fatalf("own absent policy: %v, %v; want os.ErrNotExist", p, err)
+	}
+
+	etag := seedPolicy(t, d.store, priv, testSqid, "web", now)
+	p, gotETag, err := apppolicy.Get(ctx, box, pub, testSqid, "web", now)
+	if err != nil || p == nil || gotETag != etag {
+		t.Fatalf("own policy: %v, %q, %v; want the policy at etag %q", p, gotETag, err, etag)
+	}
+	if p.Account != testSqid || p.App != "web" || p.DefaultSize != "large" || len(p.EgressAllow) != 1 || p.EgressAllow[0] != "10.0.5.20" {
+		t.Errorf("own policy = %+v", *p)
+	}
+
+	seedPolicy(t, d.store, priv, "zzz", "web", now)
+	for _, sqid := range []string{"zzz", "bab"} { // seeded, and absent
+		if _, _, err := apppolicy.Get(ctx, box, pub, sqid, "web", now); !errors.Is(err, release.ErrRefused) || errors.Is(err, os.ErrNotExist) {
+			t.Errorf("another account's policy (%s): %v; want ErrRefused, not os.ErrNotExist", sqid, err)
+		}
+	}
+
+	key := release.AppPolicyKey(testSqid, "web")
+	before, _, err := d.store.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := box.Put(ctx, key, []byte("{}"), etag); err == nil {
+		t.Error("Put of the own policy through the door succeeded")
+	}
+	if _, err := box.Put(ctx, release.AppPolicyKey(testSqid, "api"), []byte("{}"), ""); err == nil {
+		t.Error("create of an own policy through the door succeeded")
+	}
+	if err := box.Delete(ctx, key); err == nil {
+		t.Error("Delete of the own policy through the door succeeded")
+	}
+	after, afterETag, err := d.store.Get(ctx, key)
+	if err != nil || !bytes.Equal(after, before) || afterETag != etag {
+		t.Errorf("the seeded policy changed: %v, etag %q (want %q)", err, afterETag, etag)
+	}
+	if _, _, err := d.store.Get(ctx, release.AppPolicyKey(testSqid, "api")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a policy was created through the door: %v", err)
+	}
+}
+
+// TestPolicyRefusalFromAnOldDoorIsNotAbsence: an edge that predates the
+// grant answers a policy read with its bare 404. That is a refusal, and a
+// box that read it as "no policy" would drop the operator's allow and sizes.
+func TestPolicyRefusalFromAnOldDoorIsNotAbsence(t *testing.T) {
+	ctx := context.Background()
+	old := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	t.Cleanup(old.Close)
+	s, err := fleetapi.New(old.URL, testFleet+"/"+testLabel, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyKey := release.AppPolicyKey(testSqid, "web")
+
+	if _, _, err := s.Get(ctx, policyKey); !errors.Is(err, release.ErrRefused) || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Get %s: %v; want ErrRefused, not os.ErrNotExist", policyKey, err)
+	}
+	if _, _, err := s.Get(ctx, "apps/"+testSqid+"/web/x.json"); !errors.Is(err, os.ErrNotExist) || errors.Is(err, release.ErrRefused) {
+		t.Errorf("Get of an app key: %v; want os.ErrNotExist as before", err)
+	}
+	op := s.(release.Opener)
+	if _, _, err := op.Open(ctx, policyKey); !errors.Is(err, release.ErrRefused) || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Open %s: %v; want ErrRefused, not os.ErrNotExist", policyKey, err)
+	}
+	if _, _, err := op.Open(ctx, "apps/"+testSqid+"/web/x.json"); !errors.Is(err, os.ErrNotExist) || errors.Is(err, release.ErrRefused) {
+		t.Errorf("Open of an app key: %v; want os.ErrNotExist as before", err)
+	}
+	l, ok := s.(release.ETagLister)
+	if !ok {
+		t.Fatal("fleetapi store is not an ETagLister")
+	}
+	if got, err := l.ListETags(ctx, apppolicy.Prefix); !errors.Is(err, release.ErrRefused) || got != nil {
+		t.Errorf("ListETags from an old door: %v, %v; want ErrRefused", got, err)
+	}
+	if _, err := apppolicy.ListETags(ctx, s); !errors.Is(err, release.ErrRefused) || errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("apppolicy.ListETags from an old door: %v; want ErrRefused", err)
+	}
+}
+
+// TestPolicyOpenThroughTheDoor: Open maps the door's answers as Get does.
+func TestPolicyOpenThroughTheDoor(t *testing.T) {
+	ctx := context.Background()
+	d := newTestDoor(t)
+	op := d.box(t).(release.Opener)
+	if _, _, err := op.Open(ctx, release.AppPolicyKey(testSqid, "web")); !errors.Is(err, os.ErrNotExist) || errors.Is(err, release.ErrRefused) {
+		t.Errorf("Open own absent policy: %v; want os.ErrNotExist", err)
+	}
+	if _, _, err := op.Open(ctx, release.AppPolicyKey("zzz", "web")); !errors.Is(err, release.ErrRefused) || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Open another account's policy: %v; want ErrRefused", err)
+	}
+}
+
+func TestPolicyETagsThroughTheDoor(t *testing.T) {
+	ctx := context.Background()
+	d := newTestDoor(t)
+	box := d.box(t)
+	if _, ok := box.(release.ETagLister); !ok {
+		t.Fatal("fleetapi store is not an ETagLister: apppolicy.ListETags would take no listing at all")
+	}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+
+	empty, err := apppolicy.ListETags(ctx, box)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("ListETags with nothing written = %v, %v; want empty", empty, err)
+	}
+
+	seedPolicy(t, d.store, priv, testSqid, "web", now)
+	seedPolicy(t, d.store, priv, testSqid, "api", now)
+	seedPolicy(t, d.store, priv, "zzz", "web", now)
+
+	got, err := apppolicy.ListETags(ctx, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{}
+	for _, app := range []string{"web", "api"} {
+		_, etag, err := apppolicy.Get(ctx, box, pub, testSqid, app, now)
+		if err != nil || etag == "" {
+			t.Fatalf("Get %s: %q, %v", app, etag, err)
+		}
+		want[testSqid+"/"+app] = etag
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("ListETags through the door = %v, want %v", got, want)
+	}
+
+	// A prefix outside the own account's policies is refused, not empty.
+	l := box.(release.ETagLister)
+	for _, prefix := range []string{"control/app-policy/zzz/", "apps/" + testSqid + "/", "control/"} {
+		if got, err := l.ListETags(ctx, prefix); !errors.Is(err, release.ErrRefused) {
+			t.Errorf("ListETags(%q) = %v, %v; want ErrRefused", prefix, got, err)
+		}
 	}
 }

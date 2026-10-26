@@ -87,9 +87,10 @@ func (s *apiSession) setUpdatePolicy(ctx context.Context, a apiAcct, app string,
 
 // appsSetRun is `carlos apps set` once its flags are checked and its session
 // resolved: the swap door when a swap flag was given, then the update policy
-// door when a policy flag was, one line for each. The first failure stops it.
-func appsSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app string, swap *swapPolicyReq, policy updatePolicyReq) error {
-	if swap == nil && policy == nil {
+// door when a policy flag was, then the app policy door when --egress-allow
+// or --size was, with lines for each. The first failure stops it.
+func appsSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app string, swap *swapPolicyReq, policy updatePolicyReq, change *policyChange) error {
+	if swap == nil && policy == nil && change == nil {
 		return errors.New(appsSetNothing)
 	}
 	if swap != nil {
@@ -130,6 +131,9 @@ func appsSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app string,
 		}
 		fmt.Fprintf(stdout, updatewords.Text("settings.cli.apps-set-policy-done")+"\n", app,
 			or(strings.Join(got.InstanceControl, ", ")), updates, or(got.DefaultChannel), major)
+	}
+	if change != nil {
+		return appsSetPolicyRun(ctx, sess, acct, app, *change)
 	}
 	return nil
 }

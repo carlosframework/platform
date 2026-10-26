@@ -101,7 +101,7 @@ const (
 func setRun(t *testing.T, c *updatesConsole, req map[string]any, channel *string) (string, error) {
 	t.Helper()
 	out := captureStdout(t)
-	err := instancesSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", testHost, req, channel)
+	err := instancesSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", testHost, req, channel, nil)
 	return out.String(), err
 }
 

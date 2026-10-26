@@ -2,7 +2,8 @@
 // 2026-08-11-fleet-api-surface-design.md, F5; Task 2's server is
 // internal/edge/storedoor.go). It implements release.Store over the five
 // HTTPS operations the door serves on the edge's reserved tunnel hostname —
-// GET/PUT/DELETE /store/o/<key>, GET /store/list, GET /store/dirs — using the
+// GET/PUT/DELETE /store/o/<key>, GET /store/list, GET /store/dirs — and
+// release.ETagLister over GET /store/etags, using the
 // same two headers a tunnel dial already carries: "Authorization: Bearer
 // <token>" and "Carlos-Tunnel-Name: <fleet>/<label>". A box that builds one
 // of these needs no AWS credentials on the platform's deployment bucket at
@@ -127,9 +128,9 @@ func (s *store) newRequest(ctx context.Context, method, rawURL string, body io.R
 // Get fetches key and its etag. A 404 — which the door hands back
 // byte-identically whether the key never existed, belongs to another
 // tenant, or the caller's credential is bad (spec: no response distinguishes
-// them) — is mapped uniformly onto release.Store's os.ErrNotExist contract:
-// this client cannot tell those apart either, by design, and must not
-// pretend otherwise.
+// them) — is mapped onto release.Store's os.ErrNotExist contract: this
+// client cannot tell those apart either, by design, and must not pretend
+// otherwise. The one exception is an app policy key (notFound).
 func (s *store) Get(ctx context.Context, key string) ([]byte, string, error) {
 	req, err := s.newRequest(ctx, http.MethodGet, s.objectURL(key), nil)
 	if err != nil {
@@ -148,7 +149,7 @@ func (s *store) Get(ctx context.Context, key string) ([]byte, string, error) {
 	case http.StatusOK:
 		return body, resp.Header.Get("ETag"), nil
 	case http.StatusNotFound:
-		return nil, "", fmt.Errorf("fleetapi: %s: %w", key, os.ErrNotExist)
+		return nil, "", notFound(key, resp.Header)
 	default:
 		return nil, "", errorf("get %s: unexpected status %d", key, resp.StatusCode)
 	}
@@ -156,7 +157,7 @@ func (s *store) Get(ctx context.Context, key string) ([]byte, string, error) {
 
 // Open streams one object. Unlike Get it does not buffer the body, which
 // is what a 25 MiB platform binary on a Pi needs; the 404 mapping is the
-// same as Get's so callers can errors.Is(err, os.ErrNotExist).
+// same as Get's (notFound) so callers can errors.Is(err, os.ErrNotExist).
 func (s *store) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	req, err := s.newRequest(ctx, http.MethodGet, s.objectURL(key), nil)
 	if err != nil {
@@ -171,7 +172,7 @@ func (s *store) Open(ctx context.Context, key string) (io.ReadCloser, string, er
 		return resp.Body, resp.Header.Get("ETag"), nil
 	case http.StatusNotFound:
 		resp.Body.Close()
-		return nil, "", fmt.Errorf("fleetapi: %s: %w", key, os.ErrNotExist)
+		return nil, "", notFound(key, resp.Header)
 	default:
 		resp.Body.Close()
 		return nil, "", errorf("open %s: unexpected status %d", key, resp.StatusCode)
@@ -179,6 +180,25 @@ func (s *store) Open(ctx context.Context, key string) (io.ReadCloser, string, er
 }
 
 var _ release.Opener = (*store)(nil)
+
+// absentHeader is the door's mark on a 404 that means "absent" rather than
+// "refused" (internal/edge/storedoor.go, storeAbsentHeader). The door sets it
+// only on a GET of an app policy key it would have served.
+const absentHeader = "Carlos-Store-Absent"
+
+// notFound maps a 404 for key onto the Store contract. Every key reads it as
+// os.ErrNotExist, as it always has, except a key under
+// release.AppPolicyPrefix: there a 404 is absent only when the door marked
+// it so, and otherwise wraps release.ErrRefused. A refusal read as absence
+// is "this app has no policy", which drops the operator's egress allow and
+// sizes (Astra R3-3), and the bare 404 is exactly what an older edge
+// without the grant, or a bad token, answers. Unknown is not absent.
+func notFound(key string, h http.Header) error {
+	if strings.HasPrefix(key, release.AppPolicyPrefix) && h.Get(absentHeader) != "1" {
+		return fmt.Errorf("fleetapi: %s: %w", key, release.ErrRefused)
+	}
+	return fmt.Errorf("fleetapi: %s: %w", key, os.ErrNotExist)
+}
 
 // No release.PutStreamer here, deliberately: the console never writes
 // through a fleet's store door, and streaming would need a server side in
@@ -253,6 +273,46 @@ func (s *store) Delete(ctx context.Context, key string) error {
 // its bucket policy refuses.
 func (s *store) List(ctx context.Context, prefix string) ([]string, error) {
 	return s.listDecode(ctx, "/store/list", prefix)
+}
+
+var _ release.ETagLister = (*store)(nil)
+
+// ListETags is the door's /store/etags: the box's own account's app policies
+// under prefix, each with its ETag, sorted by key. A listing has no
+// "absent", so a 404 wraps release.ErrRefused: the door refused the prefix,
+// the credential is bad, or the edge is older and has no such path. Callers
+// treat it as unknown, never as "no policies".
+func (s *store) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	req, err := s.newRequest(ctx, http.MethodGet, s.listURL("/store/etags", prefix), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, errorf("list etags %s: %w", prefix, err)
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return nil, fmt.Errorf("fleetapi: list etags %s: %w", prefix, release.ErrRefused)
+	default:
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, errorf("list etags %s: unexpected status %d: %s", prefix, resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	// The door's wire shape (storedoor.go, keyETag).
+	var wire []struct {
+		Key  string `json:"key"`
+		ETag string `json:"etag"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&wire); err != nil {
+		return nil, errorf("list etags %s: decode response: %w", prefix, err)
+	}
+	out := make([]release.KeyETag, 0, len(wire))
+	for _, e := range wire {
+		out = append(out, release.KeyETag{Key: e.Key, ETag: e.ETag})
+	}
+	return out, nil
 }
 
 // ListDirs is the door's /store/dirs (the delimiter-aware listing).

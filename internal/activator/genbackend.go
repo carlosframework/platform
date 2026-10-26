@@ -276,13 +276,14 @@ func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen)
 	return g, nil, errSwapLayout
 }
 
-// GenTier is build's own tier: TierOf when it is wired (the agent reads
-// the build's staged manifest), the live tier otherwise. A rootfs row's is
-// rootfsTier whatever its build (R9), through b.tier, the one place it is
-// answered.
+// GenTier is the limit a generation of build runs at: the size column when
+// it names a row (#329), else build's own tier, TierOf when it is wired
+// (the agent reads the build's staged manifest), the live tier otherwise.
+// A rootfs row's base is rootfsTier whatever its build (R9), through
+// b.tier, the one place it is answered.
 func (b *ExecBackend) GenTier(rt registry.Route, build string) cgroup.Limit {
 	if b.TierOf != nil && build != "" && rt.Runtime != registry.RuntimeRootfsV1 {
-		return b.TierOf(rt, build)
+		return SizedLimit(rt, b.TierOf(rt, build))
 	}
 	return b.tier(rt)
 }
@@ -360,6 +361,28 @@ func (b *SplitBackend) GenTier(rt registry.Route, build string) cgroup.Limit {
 		return cgroup.TierDefault
 	}
 	return gb.GenTier(rt, build)
+}
+
+// sizeExec picks the exec half for a live size change (#329). A unit-backed
+// row has no size, and an exec half without the seam has no live change:
+// both are errSizeNotLive.
+func (b *SplitBackend) sizeExec(rt registry.Route) (SizeBackend, error) {
+	if rt.Backing == registry.BackingUnit {
+		return nil, fmt.Errorf("%s: %w (unit-backed)", rt.Host, errSizeNotLive)
+	}
+	sb, ok := b.Exec.(SizeBackend)
+	if !ok {
+		return nil, errSizeNotLive
+	}
+	return sb, nil
+}
+
+func (b *SplitBackend) ResizeLive(ctx context.Context, rt registry.Route, size cgroup.Size) (instancectl.SizeReadBack, error) {
+	sb, err := b.sizeExec(rt)
+	if err != nil {
+		return instancectl.SizeReadBack{}, err
+	}
+	return sb.ResizeLive(ctx, rt, size)
 }
 
 func (b *SplitBackend) GenReady(rt registry.Route, g Gen, p Proc) {

@@ -57,7 +57,7 @@ func publishWithClaims(t *testing.T, reg *registry.Registry, claims *edgesClaims
 	}
 	st := release.NewDirStore(t.TempDir())
 	var last []byte
-	if err := edgesFileWriteClaims(context.Background(), st, reg, edgesFile{Box: "annie", BoxID: "annie"}, "1.2.3.4", &last, false, claims, false, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), st, reg, edgesFile{Box: "annie", BoxID: "annie"}, "1.2.3.4", &last, false, claims, false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	body, _, err := st.Get(context.Background(), edgesFileKey("annie"))

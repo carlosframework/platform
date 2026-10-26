@@ -14,6 +14,11 @@ import (
 var (
 	errNoGenContainment = errors.New("activator: generation containment is off")
 	errNoGenControl     = errors.New("activator: the instance control channel cannot run generation units")
+	// errSizeNotLive refuses a live size change (#329) where this box has
+	// none: a layout other than nested, a channel without root's /size
+	// verbs, or a unit-backed row. Nothing is written; the size takes
+	// effect at the host's next start.
+	errSizeNotLive = errors.New("activator: no live size change for this host")
 	// errGenUnproven is a generation start that failed and whose kill did
 	// not prove the generation gone. It may still be running: its listeners
 	// and launch file are kept, and a caller must keep whatever it owns for
@@ -285,6 +290,18 @@ func (b *ExecBackend) genControl() (GenControl, error) {
 	return gc, nil
 }
 
+// sizeControl is Control's live size half, or errSizeNotLive.
+func (b *ExecBackend) sizeControl() (SizeControl, error) {
+	if b.Control == nil {
+		return nil, errSizeNotLive
+	}
+	sc, ok := b.Control.(SizeControl)
+	if !ok {
+		return nil, errSizeNotLive
+	}
+	return sc, nil
+}
+
 // errNoStagedExeControl refuses a start or seed of an original template
 // that names a staged build when the control channel cannot name one.
 // Binding the live link instead would run a build nobody recorded.
@@ -383,6 +400,28 @@ func (b *ExecBackend) ParentLimit(ctx context.Context, rt registry.Route, l cgro
 		return cgroup.ErrNoDelegation
 	}
 	return b.Cgroups.SetParentLimit(rt.Host, l)
+}
+
+// liveSizeControl is the size channel for rt, which only a nested host has:
+// root owns its slice. Every other layout, and a channel without the size
+// verb, is errSizeNotLive. Unlike ParentLimit it does not need
+// GenContainment: the call names the slice alone.
+func (b *ExecBackend) liveSizeControl(rt registry.Route) (SizeControl, error) {
+	if p := b.pathsFor(rt); p.layout != LayoutNested {
+		return nil, fmt.Errorf("%s: %w (layout %q)", rt.Host, errSizeNotLive, p.layout)
+	}
+	return b.sizeControl()
+}
+
+// ResizeLive asks root to set rt's slice to size's CPU and IO shares
+// (#329, spec §5.4 rev 10). Memory is never changed live. It answers
+// root's read-back of the slice.
+func (b *ExecBackend) ResizeLive(ctx context.Context, rt registry.Route, size cgroup.Size) (instancectl.SizeReadBack, error) {
+	sc, err := b.liveSizeControl(rt)
+	if err != nil {
+		return instancectl.SizeReadBack{}, err
+	}
+	return sc.Size(ctx, rt.Host, size.Name)
 }
 
 // KillGen kills generation n outright and returns once its child is empty

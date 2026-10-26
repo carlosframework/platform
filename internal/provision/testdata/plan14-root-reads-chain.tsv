@@ -53,3 +53,5 @@ plan14-root-reads-console-perf-1.tsv	da85f1ae6035c36915225c78195aac28ca6f7263d21
 plan14-root-reads-console-remote-instances.tsv	129e42ead28394976233059b786097bbd42654afee5caa54f24ed17621181fe3
 plan14-root-reads-console-ux-nav-decisions.tsv	8f541d91481d535b6cc3e4da4d3461daa234049e7a2e21e367f75273d5b0e83c
 plan14-root-reads-console-ux-nav.tsv	68cff99dd9dce5f2b895cbe8a786509b9aa653d340b88715030d0aa9e47d736d
+plan14-root-reads-instance-egress-sizes-328-329-new.tsv	aa6c6832fe50f05ab771ebe2a8fafb8c3723215f0df4917d30ffbb2e3e353474
+plan14-root-reads-instance-egress-sizes-328-329.tsv	c1ab16d1d7eaccb3928a4fd5f74f8fc931221cbd67d5d751a63354984c7b249f

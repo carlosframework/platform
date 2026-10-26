@@ -159,7 +159,7 @@ func (m *Manager) PrepareStrictParent(host string, tier Limit) (*Prepared, error
 // and memory.oom.group=1 (spec §7.3). tier is this generation's own and may
 // differ from the incumbent's when a release changes tier.
 func (p *Prepared) PrepareGen(n uint64, tier Limit) (out *Prepared, err error) {
-	if p == nil || p.strictPreparedState == nil || n == 0 || (tier != TierDefault && tier != TierChildren) {
+	if _, ok := SizeOf(tier); p == nil || p.strictPreparedState == nil || n == 0 || !ok {
 		return nil, ErrStrictRefused
 	}
 	p.mu.Lock()

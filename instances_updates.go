@@ -92,7 +92,7 @@ func instancesDirectMode(verb, consoleFlag string) *apiSession {
 }
 
 // runInstancesSet is `carlos instances set <host> [--updates …] [--channel …]
-// [--major …] [--pin …]`. The host may come first or after the flags.
+// [--major …] [--pin …] [--size …]`. The host may come first or after the flags.
 func runInstancesSet(args []string) {
 	host, args := leadingArg(args)
 	fs := flag.NewFlagSet("instances set", flag.ExitOnError)
@@ -101,6 +101,7 @@ func runInstancesSet(args []string) {
 	channel := channelFlag(fs, updatewords.Text("settings.cli.set-flag-channel"))
 	major := fs.String("major", "", updatewords.Text("settings.cli.set-flag-major"))
 	pin := fs.String("pin", "", updatewords.Text("settings.cli.set-flag-pin"))
+	size := fs.String("size", "", instancesSetFlagSize)
 	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", updatewords.Text("settings.cli.flag-account-id"))
@@ -131,24 +132,33 @@ func runInstancesSet(args []string) {
 		}
 		channelTo = &c
 	}
-	if len(req) == 0 && channelTo == nil {
+	var sizeTo *string
+	if flagWasSet(fs, "size") {
+		v, err := instancesSizeFrom(*size)
+		if err != nil {
+			log.Fatal(err)
+		}
+		sizeTo = &v
+	}
+	if len(req) == 0 && channelTo == nil && sizeTo == nil {
 		log.Fatal(usage)
 	}
 	sess := instancesDirectMode("set", *consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, usage)
-	if err := instancesSetRun(context.Background(), sess, acct, app2, host, req, channelTo); err != nil {
+	if err := instancesSetRun(context.Background(), sess, acct, app2, host, req, channelTo, sizeTo); err != nil {
 		log.Fatal(err)
 	}
 }
 
 // instancesSetRun is `carlos instances set` once its flags are checked and
 // its session resolved: the settings door first, when settings were given,
-// then the channel door. The first refusal stops it, so a channel is never
-// tried after refused settings. A gated channel move is not a refusal: it
-// leaves the settings applied and the run successful.
-func instancesSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app, host string, req map[string]any, channel *string) error {
+// then the app policy door for a size, then the channel door. The first
+// refusal stops it, so a channel is never tried after refused settings or a
+// refused size. A gated channel move is not a refusal: it leaves the
+// settings applied and the run successful.
+func instancesSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app, host string, req map[string]any, channel *string, size *string) error {
 	if len(req) > 0 {
 		before, err := sess.getUpdates(ctx, acct, app, host)
 		if err != nil {
@@ -165,6 +175,11 @@ func instancesSetRun(ctx context.Context, sess *apiSession, acct apiAcct, app, h
 		}
 		if !view.Enforced && needsEnforcing(view.Settings) {
 			mutedf(stdout, updatewords.Text("settings.cli.set-not-enforced"), host)
+		}
+	}
+	if size != nil {
+		if err := instancesSetSizeRun(ctx, sess, acct, app, host, *size); err != nil {
+			return err
 		}
 	}
 	if channel != nil {

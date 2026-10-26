@@ -136,6 +136,31 @@ type ReconcileConfig struct {
 	// Seeds is the seeded-instances wiring (seedreconcile.go). Nil: every
 	// seeded record is left alone.
 	Seeds *SeedHooks
+	// Policies is the agent's cache of the apps' signed operator policies
+	// (control/app-policy/, #328, #329; apppolicy_cache.go), which keeps the
+	// policy reads inside spec §3a's budget: no read per pass when nothing
+	// changed. Production builds one per process and hands the same pointer
+	// to every pass (the host's boxProvisionConfig). Nil (tests, tools)
+	// never lists control/app-policy/: the backstop listing belongs to the
+	// agent's one cache, so a pass with none reads each of its apps' policy
+	// with one GET instead, every pass: correct, never cheap.
+	// Each policy is verified with ReleasePub; a nil ReleasePub makes every
+	// present policy unverifiable (no allow, sizes at the build's tier).
+	Policies *PolicyCache
+	// PolicyScope marks a scoped pass (S3 change-index design §4.5: the
+	// index moved only some apps' scopes; the host's passLegs.scoped). Its
+	// policy reads never run the backstop listing, which belongs to full
+	// passes (spec §3a: at most 48 a day from those), and read only the
+	// apps it answers true for, under the cache's rules 2 to 4: a GET only
+	// for an app new to the cache, whose last read failed, or whose
+	// generation moved. Any other app keeps its cached read, or is unknown
+	// this pass when it has none (its rows keep their columns, forRow).
+	// Nil: a full pass.
+	PolicyScope func(acct, app string) bool
+	// PolicyChanged is called with a host after this pass changed its row's
+	// egress allow or size (never for an expiry-only change, which the
+	// console's 12-hour re-sign causes). Nil: nobody is told.
+	PolicyChanged func(host string)
 	// Judge is the box's lifetime judge (self-serve moves plan 1, Task 6):
 	// set on a claims-off box, nil on a claims-on one. With a judge every
 	// listed record is observed, the record then its host incarnation
@@ -756,13 +781,17 @@ func shapeMismatch(existing, want registry.Route) string {
 // the pass exists to prevent (design §4.3). Guarding here means both call
 // sites are safe by construction, not by each one remembering to check.
 //
+// ap is the row's app policy columns (apppolicy_reconcile.go), converged in
+// one SetPolicy when Known. policyMoved reports whether the egress allow or
+// size moved, so the caller can tell cfg.PolicyChanged.
+//
 // A failed write is logged where it happens and the remaining columns still
 // converge; the failures come back joined (astra P7-1), so the caller can
 // tell a row it applied from one it did not (ReconcileReport). Nil means
 // every write it needed landed, including when none was needed; with
 // policyKnown false the update settings were not judged at all, which the
 // caller has to count for itself. A dry run writes nothing and returns nil.
-func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, policy *UpdatePolicy, policyKnown bool, dryRun bool) error {
+func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, policy *UpdatePolicy, policyKnown bool, ap appPolicyCols, dryRun bool) (policyMoved bool, err error) {
 	var errs []error
 	if rec.Channel != "" && existing.Channel != rec.Channel {
 		if dryRun {
@@ -887,7 +916,31 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			}
 		}
 	}
-	return errors.Join(errs...)
+	// The app's signed operator policy (#328, #329): all three columns in
+	// one write, both directions, including down to "". Left alone when the
+	// policy is unknown this pass (Known false, which Reconcile has already
+	// turned into a clear for a row past its own expiry). An expiry-only
+	// change, which every re-sign causes, writes silently.
+	if ap.Known {
+		exp := ap.expiresCol()
+		moved := existing.EgressAllow != ap.EgressAllow || existing.Size != ap.Size
+		if moved || existing.PolicyExpiresAt != exp {
+			if dryRun {
+				if moved {
+					log.Printf("provision: dry-run: would converge %s policy egress %q -> %q, size %q -> %q",
+						rec.Host, existing.EgressAllow, ap.EgressAllow, existing.Size, ap.Size)
+				}
+			} else if err := reg.SetPolicy(rec.Host, ap.EgressAllow, ap.Size, exp); err != nil {
+				log.Printf("provision: converge policy on %s: %v", rec.Host, err)
+				errs = append(errs, fmt.Errorf("converge policy on %s: %w", rec.Host, err))
+			} else if moved {
+				log.Printf("provision: converged %s policy egress %q -> %q, size %q -> %q",
+					rec.Host, existing.EgressAllow, ap.EgressAllow, existing.Size, ap.Size)
+				policyMoved = true
+			}
+		}
+	}
+	return policyMoved, errors.Join(errs...)
 }
 
 // Reconcile materializes bucket instance records into registry routes for
@@ -1201,6 +1254,30 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		manifests[k] = r
 		prefetchMu.Unlock()
 	})
+	// The apps' signed operator policies (#328, #329), for the apps this
+	// pass mints or keeps rows for: those with an in-scope record and a
+	// trash marker read and absent. Read through the cache, so a pass reads
+	// the store only for what may have changed (spec §3a, ruling 11), eight
+	// at a time, from the bucket itself, never a record view snapshot.
+	var policyApps [][2]string
+	for _, id := range recApps {
+		k := appOf[id]
+		if t := tombs[k]; t.tomb == nil && t.err == nil {
+			policyApps = append(policyApps, [2]string{k.acct, k.app})
+		}
+	}
+	policyCache := cfg.Policies
+	policyScope := readScope{backstop: policyCache != nil && cfg.PolicyScope == nil}
+	if policyCache == nil {
+		// No agent cache: an empty one for this pass alone, which never
+		// lists (backstop false), so each app is read with one GET.
+		policyCache = NewPolicyCache(nil)
+	}
+	if in := cfg.PolicyScope; in != nil {
+		policyScope.only = func(a [2]string) bool { return in(a[0], a[1]) }
+	}
+	policyNow := cfg.Now()
+	policies := newPolicyPass(policyCache.read(ctx, freshStore(s), cfg.ReleasePub, policyApps, policyNow, policyScope), policyNow)
 
 	seedCache := map[acctApp]string{}
 	seedKnown := map[acctApp]bool{}
@@ -1384,7 +1461,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					policyUnread(rec.Host)
 					continue
 				}
-				swapImport(ctx, s, reg, cfg, rec, row, mintLayout, p)
+				swapImport(ctx, s, reg, cfg, rec, row, mintLayout, p, policies.cols(rec))
 				continue
 			case seedFinishAbort:
 				// A --from seed this box minted is still running: its row
@@ -1426,7 +1503,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				held = true
 				if !ok {
 					p, known := policyFor(rec.Account, rec.App)
-					mintHeld(ctx, reg, cfg, rec, seed, status, op, p, known)
+					mintHeld(ctx, reg, cfg, rec, seed, status, op, p, known, policies.cols(rec))
 					continue
 				}
 				holdExisting(ctx, s, reg, cfg, rec, existing, status, op)
@@ -1485,6 +1562,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		nr := RouteFor(rec, cfg.DataDir, seed, nested, p)
+		// The app policy's columns (#328, #329): a fresh row carries the
+		// verified policy from its first pass, or none while it cannot be
+		// read (a mint never waits for it). An existing row's are converged
+		// below; set here only so the claim hook sees the row it would mint.
+		var ap appPolicyCols
+		if ok {
+			ap = policies.forRow(rec, existing)
+		} else {
+			ap = policies.cols(rec)
+			nr.EgressAllow, nr.Size, nr.PolicyExpiresAt = ap.EgressAllow, ap.Size, ap.expiresCol()
+		}
 		// A box that cannot provide this instance's config must not
 		// admit it: it would start without its secrets, and a keyed
 		// sibling would be left with a route that lost the race to one
@@ -1535,7 +1623,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// applied counts this record toward its app's report: every
 				// step below has to land, including those with nothing to
 				// write, and an unread policy or seed is a step not taken.
-				applied := convergeOwned(reg, existing, rec, p, pKnown, cfg.DryRun) == nil && pKnown && seedIsKnown && !held
+				moved, convErr := convergeOwned(reg, existing, rec, p, pKnown, ap, cfg.DryRun)
+				if moved && cfg.PolicyChanged != nil {
+					cfg.PolicyChanged(rec.Host)
+				}
+				applied := convErr == nil && pKnown && seedIsKnown && !held
 				// Absent means "this record does not speak to hibernation" —
 				// never a derivation stamped over an operator's own setting.
 				//
@@ -1685,7 +1777,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					// already on the record's channel. Every write inside
 					// convergeOwned is dry-run guarded there, so this call
 					// writes nothing.
-					_ = convergeOwned(reg, existing, rec, p, pKnown, true)
+					_, _ = convergeOwned(reg, existing, rec, p, pKnown, ap, true)
 					return nil
 				}
 				if err := reg.SetProvisioned(rec.Host, true); err != nil {
@@ -1705,7 +1797,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// as applied on the adopting pass whatever convergeOwned
 				// returns; the next pass, through the owned branch, counts it.
 				// convergeOwned has logged any failure itself.
-				_ = convergeOwned(reg, existing, rec, p, pKnown, cfg.DryRun)
+				if moved, _ := convergeOwned(reg, existing, rec, p, pKnown, ap, cfg.DryRun); moved && cfg.PolicyChanged != nil {
+					cfg.PolicyChanged(rec.Host)
+				}
 			}
 			return nil
 		}); err != nil {
@@ -1713,6 +1807,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			delete(pr.applied, rec.Host)
 		}
 	}
+	policies.publish()
 
 	// --- removal, only when nothing failed to read this pass ------------------
 	// Three conditions, each load-bearing: Provisioned (the flag — not the
@@ -2043,7 +2138,10 @@ func (p *passReport) fill(rep *ReconcileReport, recs map[string]Record) error {
 // a mint that is going to land. With claims off the hook is a pass-through.
 // A status that is not a hold, or an empty op, mints nothing: a
 // participant's row is never minted ready.
-func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, rec Record, seed, status, op string, policy *UpdatePolicy, policyKnown bool) {
+//
+// ap is the app policy's columns for the row (apppolicy_reconcile.go): the
+// verified policy's, or none while it cannot be read.
+func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, rec Record, seed, status, op string, policy *UpdatePolicy, policyKnown bool, ap appPolicyCols) {
 	if !registry.IsHold(status) || op == "" {
 		log.Printf("provision: %s: not minting: the move's hold %q by %q is not a hold", rec.Host, status, op)
 		return
@@ -2061,6 +2159,7 @@ func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, 
 	}
 	nr := RouteFor(rec, cfg.DataDir, seed, false, policy)
 	nr.Status, nr.HoldOp = status, op
+	nr.EgressAllow, nr.Size, nr.PolicyExpiresAt = ap.EgressAllow, ap.Size, ap.expiresCol()
 	// The hold's lifetime pair lands with the hold, in the INSERT.
 	if cfg.PairOf != nil {
 		pair := cfg.PairOf(rec)

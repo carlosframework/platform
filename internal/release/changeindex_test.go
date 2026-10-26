@@ -18,6 +18,7 @@ func TestChangeScope(t *testing.T) {
 		"accounts/bab/telemetry.json":                "accounts/bab",
 		"control/certs/example.com":                  "control/certs",
 		"control/edges/box-a.json":                   "control/edges",
+		"control/app-policy/bab/shop.json":           "apps/bab/shop",
 	}
 	for k, want := range cases {
 		got, ok := ChangeScope(k)
@@ -33,6 +34,8 @@ func TestChangeScope(t *testing.T) {
 		ChangeIndexKey, "control/serial", "control/edge-mesh-key",
 		"control/edge-mesh-key.next", "releases/x", "status/boxes/a.json",
 		"fleets/f/apps/bab/shop/config.json",
+		"control/app-policy/bab/shop.json/x", "control/app-policy/bab", "control/app-policy/bab/.json",
+		"control/app-policy/bab/shop.txt", "control/app-policy//shop.json", "control/app-policy-lease/lock.json",
 	} {
 		if s, ok := ChangeScope(k); ok {
 			t.Errorf("ChangeScope(%q) = %q, want none", k, s)

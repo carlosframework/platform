@@ -31,6 +31,17 @@ import (
 	"testing"
 )
 
+// SuperviseLeaf is the agent's own leaf in its delegated subtree: setupAt
+// moves the agent's process there before it enables controllers, and every
+// child the agent places goes elsewhere (a carlos-exec@ cgroup).
+// PlacementCheckName is VerifyPlacement's scratch cgroup beside them, which
+// holds the agent's own probe for at most its 4 s budget. Root's egress
+// rail (internal/host) reads the subtree by these names.
+const (
+	SuperviseLeaf      = "supervise"
+	PlacementCheckName = "carlos-placement-check"
+)
+
 // execPrefix is the ONE definition of the per-host exec cgroup naming —
 // activator.ExecName and the sampler's directory match both come through
 // this package.
@@ -87,11 +98,24 @@ type Limit struct {
 // The tiers are PLATFORM-chosen (memory-pressure spec §2.3), mirroring
 // what caps/render.go already writes for unit-backed apps: the carlos-app@
 // template's 512M, and the 1G a forking family gets when its manifest
-// declares `children`. No number comes from a manifest.
+// declares `children`. No number comes from a manifest. Both are rows of
+// the size table (#329, spec §5.1): the default tier is standard, the
+// children tier large. The names stay for the callers that use them.
 var (
-	TierDefault  = Limit{MemoryMax: 512 << 20}
-	TierChildren = Limit{MemoryMax: 1 << 30}
+	TierDefault  = mustSize("standard").Limit
+	TierChildren = mustSize("large").Limit
 )
+
+// mustSize is the size table's row called name. A missing row is a broken
+// build, so it panics at package initialization rather than handing a
+// caller a zero limit (which writes nothing).
+func mustSize(name string) Size {
+	s, ok := SizeByName(name)
+	if !ok {
+		panic("cgroup: no size " + name + " in the size table")
+	}
+	return s
+}
 
 // Shares is the CPU and IO half of a tier (#214 item 1). Memory alone let
 // one tenant take every core, or the disk's whole queue, from every other
@@ -112,14 +136,23 @@ type Shares struct {
 	IOWeight        int
 }
 
-// SharesOf is the tier's shares. A forking family gets two CPUs' worth of
-// quota, as it gets twice the memory; anything else, including a limit
-// that is not a tier, gets one: the smaller, and so the safe direction.
+// SharesOf is the shares of the size whose limit is l (the size table,
+// spec §5.1): a forking family's large gets two CPUs' worth of quota, as it
+// gets twice the memory. A limit that is no size gets standard's shares,
+// one CPU, as anything that was not a tier always did.
 func SharesOf(l Limit) Shares {
-	if l == TierChildren {
-		return Shares{CPUWeight: 100, CPUQuotaPercent: 200, IOWeight: 100}
+	if s, ok := SizeOf(l); ok {
+		return s.Shares
 	}
-	return Shares{CPUWeight: 100, CPUQuotaPercent: 100, IOWeight: 100}
+	return mustSize("standard").Shares
+}
+
+// MaxLimit is whichever of a and b has the larger MemoryMax.
+func MaxLimit(a, b Limit) Limit {
+	if b.MemoryMax > a.MemoryMax {
+		return b
+	}
+	return a
 }
 
 // HighOf is the memory.high for a memory.max: 90 percent, computed as the
@@ -293,7 +326,7 @@ func setupAt(root string, logf func(string, ...any), retain bool) (*Manager, err
 		f.Close()
 	}
 	// 2. Move ourselves into a supervise/ leaf, making step 3 legal.
-	sup := filepath.Join(root, "supervise")
+	sup := filepath.Join(root, SuperviseLeaf)
 	if err := os.MkdirAll(sup, 0o755); err != nil {
 		return nil, fmt.Errorf("create supervise leaf: %w", err)
 	}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/publicrelease"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -271,22 +272,7 @@ func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bo
 	if err != nil {
 		return nil, false, err
 	}
-	if s.cfg.Registry == "" {
-		return boxes, false, nil // this console serves no route registry: no fleets
-	}
-	// openPassRegistry reports the not-yet-created case by wrapping os.Stat's
-	// error, so errors.Is reaches it; the unconfigured case is the guard
-	// above, since that one is a plain message. Distinguished here rather
-	// than in openPassRegistry so its other callers keep the answers they
-	// already expect.
-	reg, err := s.openPassRegistry()
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return boxes, false, nil // no registry file yet: no fleets
-	case err != nil:
-		return s.systemFleetsUnreadable(boxes, strict, err)
-	}
-	fleets, err := reg.ListFleets()
+	_, fleets, err := s.systemFleets()
 	if err != nil {
 		return s.systemFleetsUnreadable(boxes, strict, err)
 	}
@@ -304,6 +290,33 @@ func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bo
 		boxes = append(boxes, fb...)
 	}
 	return boxes, partial, nil
+}
+
+// systemFleets is systemBoxes' fleet rule, shared with the size check
+// (policysize.go): no registry configured, or no registry file yet, is no
+// fleets (nil, nil, nil); a registry that exists and cannot be opened, or
+// whose fleets cannot be listed, is the error.
+func (s *Server) systemFleets() (consoleRegistry, []registry.Fleet, error) {
+	if s.cfg.Registry == "" {
+		return nil, nil, nil // this console serves no route registry: no fleets
+	}
+	// openPassRegistry reports the not-yet-created case by wrapping os.Stat's
+	// error, so errors.Is reaches it; the unconfigured case is the guard
+	// above, since that one is a plain message. Distinguished here rather
+	// than in openPassRegistry so its other callers keep the answers they
+	// already expect.
+	reg, err := s.openPassRegistry()
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil, nil // no registry file yet: no fleets
+	case err != nil:
+		return nil, nil, err
+	}
+	fleets, err := reg.ListFleets()
+	if err != nil {
+		return nil, nil, err
+	}
+	return reg, fleets, nil
 }
 
 // systemFleetsUnreadable is the shared answer to "this console cannot say

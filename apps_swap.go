@@ -1,8 +1,10 @@
 package main
 
-// `carlos apps set`: the app's swap policy (zero-downtime spec §4.1, §9.1).
-// Console-only, like build-probe: the door is person-only (apiswap.go), and
-// there is no direct-bucket form.
+// `carlos apps set`: the app's swap policy (zero-downtime spec §4.1, §9.1),
+// its update policy (apps_updates.go) and, for system operators, its egress
+// allow and default size (apps_policy.go). Console-only, like build-probe:
+// the doors are person-only (apiswap.go, apipolicy.go), and there is no
+// direct-bucket form.
 
 import (
 	"context"
@@ -17,7 +19,7 @@ import (
 	"github.com/carlosframework/platform/internal/updatewords"
 )
 
-const appsSetUsage = `usage: carlos apps set <app> [--swap overlap|hold] [--swap-concurrency <n>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>]
+const appsSetUsage = `usage: carlos apps set <app> [--swap overlap|hold] [--swap-concurrency <n>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip,...>] [--size small|standard|large|xlarge|default]
 
   --swap overlap|hold     how a running instance takes a new build. overlap
                           starts the new build beside the old one and switches
@@ -33,10 +35,10 @@ Any member of the app may change these. They reach the app's boxes with its
 config, within seconds.`
 
 const (
-	appsSetFlagApp         = "app whose swap policy to set"
+	appsSetFlagApp         = "app whose swap or instance policy to set"
 	appsSetFlagSwap        = "overlap or hold: how a running instance takes a new build"
 	appsSetFlagConcurrency = "how many instances of the app may swap at once on one box (1 or more)"
-	appsSetNothing         = "apps set: nothing to set. Pass --swap, --swap-concurrency, or both"
+	appsSetNothing         = "apps set: nothing to set. Pass --swap, --swap-concurrency, --egress-allow or --size"
 	appsSetBadSwap         = "apps set: --swap is overlap or hold, not %q"
 	appsSetBadConcurrency  = "apps set: --swap-concurrency must be 1 or more"
 	appsSetTwoApps         = "apps set: name the app once, either first or with --app"
@@ -135,8 +137,10 @@ func runAppsSet(args []string) {
 	defUpdates := fs.String("default-updates", "", updatewords.Text("settings.cli.apps-set-flag-updates"))
 	defChannel := fs.String("default-channel", "", updatewords.Text("settings.cli.apps-set-flag-channel"))
 	defMajor := fs.String("default-major", "", updatewords.Text("settings.cli.apps-set-flag-major"))
+	egress := fs.String("egress-allow", "", appsSetFlagEgress)
+	size := fs.String("size", "", appsSetFlagSize)
 	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
-	fs.Usage = flagUsage(fs, appsSetUsage+"\n\n"+updatewords.Text("settings.cli.apps-set-usage"))
+	fs.Usage = flagUsage(fs, appsSetUsage+"\n\n"+updatewords.Text("settings.cli.apps-set-usage")+"\n\n"+appsSetPolicyUsage)
 	fs.Parse(args)
 	app, err := appsSetApp(lead, *appF, fs.Args())
 	if err != nil {
@@ -157,7 +161,11 @@ func runAppsSet(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if swapReq == nil && policy == nil {
+	change, err := appsPolicyChangeFrom(fs, *egress, *size)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if swapReq == nil && policy == nil && change == nil {
 		log.Fatal(appsSetNothing)
 	}
 	sess, err := resolveMode(*consoleFlag)
@@ -168,7 +176,7 @@ func runAppsSet(args []string) {
 		log.Fatal(appsSetDirectMode)
 	}
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	if err := appsSetRun(context.Background(), sess, acct, app, swapReq, policy); err != nil {
+	if err := appsSetRun(context.Background(), sess, acct, app, swapReq, policy, change); err != nil {
 		log.Fatal(err)
 	}
 }

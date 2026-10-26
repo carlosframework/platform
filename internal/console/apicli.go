@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -489,6 +490,11 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		// A bucket error, like handleCLINewAccount's: the detail stays on
 		// the box (key names and endpoints don't belong in API bodies).
 		jsonError(w, http.StatusBadGateway, "could not check the release store — try again")
+	case claimPolicyClearFailed:
+		jsonError(w, http.StatusServiceUnavailable, fmt.Sprintf(appCreatePolicyClearMsg, apppolicy.Key(acct.Sqid, name)))
+	case claimPolicyWriterRefused:
+		// placed is the lease refusal's message for this outcome.
+		jsonError(w, http.StatusServiceUnavailable, placed)
 	case claimOK:
 		s.audit(acct, name, addr, "create", "created app "+name+" (cli)")
 		// Stamped in the SAME call that claims the name, after the claim has

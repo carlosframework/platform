@@ -197,6 +197,22 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"releases/ab12/web/promoted/v1.2.3", opDelete, false, "nor deletes one"},
 		{"releases/ab12/web/promoted/../../zz99/web/promoted/v1", opRead, false, "traversal out of own account"},
 
+		// --- own account's operator policy (instance sizes and egress spec
+		// §4.3): exactly control/app-policy/<own sqid>/<valid app>.json, read
+		// only. Console-only write: aclWrite never answers true for it ---
+		{"control/app-policy/" + testSqid + "/web.json", opRead, true, "the box's own app's operator policy (spec §4.3)"},
+		{"control/app-policy/" + testSqid + "/web.json", opWrite, false, "operator-only: a box never writes it"},
+		{"control/app-policy/" + testSqid + "/web.json", opDelete, false, "nor deletes it"},
+		{"control/app-policy/zzz/web.json", opRead, false, "another account's policy"},
+		{"control/app-policy/zzz/web.json", opWrite, false, "nor writes another account's"},
+		{"control/app-policy/" + testSqid + "/web.json/x", opRead, false, "exact shape only"},
+		{"control/app-policy/" + testSqid + "/Web!.json", opRead, false, "a valid app name only"},
+		{"control/app-policy/" + testSqid + "/web.txt", opRead, false, "a .json object only"},
+		{"control/app-policy/" + testSqid + "/.json", opRead, false, "an empty app name"},
+		{"control/app-policy/" + testSqid, opRead, false, "the account directory is not an object"},
+		{"control/app-policy/" + testSqid + "x/web.json", opRead, false, "sqid must not prefix-match"},
+		{"control/app-policy/" + testSqid + "/../zzz/web.json", opRead, false, "traversal out of own account"},
+
 		// --- other tenants ---
 		{"apps/zz99/web/channels/stable.json", opRead, false, "another account's app"},
 		{"apps/ab12x/web/channels/stable.json", opRead, false, "sqid prefix must not match a longer sqid"},
@@ -1021,5 +1037,165 @@ func TestFleetBoxCanReadThePlansMarker(t *testing.T) {
 	}
 	if aclRead("", testFleet, key) || aclRead(testSqid, "", key) {
 		t.Error("the plans marker was readable without both identities")
+	}
+}
+
+// doorShape is everything a caller can observe of one door response: the
+// status, every header and the body. Two refusals must be equal on all
+// three (TestStoreDoorRefusalsAreByteIdentical).
+type doorShape struct {
+	code   int
+	header string
+	body   string
+}
+
+func shapeOf(w *httptest.ResponseRecorder) doorShape {
+	return doorShape{w.Code, fmt.Sprintf("%v", w.Header()), w.Body.String()}
+}
+
+// missingInScopeShape is TestStoreDoorRefusalsAreByteIdentical's "missing
+// in-scope key" refusal, the shape every other refusal must equal.
+func missingInScopeShape(t *testing.T, d *storeDoor) doorShape {
+	t.Helper()
+	w := doorDo(d, "GET", "/store/o/apps/"+testSqid+"/web/nope.json", "", nil)
+	if w.Code != http.StatusNotFound || w.Header().Get("Carlos-Store-Absent") != "" {
+		t.Fatalf("missing in-scope key = %d %v, want a bare 404", w.Code, w.Header())
+	}
+	return shapeOf(w)
+}
+
+// TestStoreDoorMarksOnlyAGrantedAbsentPolicy: the one 404 that says "absent"
+// is a policy key the door would have served. A box that read a refusal as
+// absence would drop its app's policy (spec §3a, Astra R3-3); a box that
+// could tell another account's absent key from a refused one would have a
+// keyspace oracle. Both are pinned here.
+func TestStoreDoorMarksOnlyAGrantedAbsentPolicy(t *testing.T) {
+	d, store := newTestDoor(t)
+	seedObject(t, store, release.AppPolicyKey("zzz", "web"), `{"v":1}`)
+
+	w := doorDo(d, "GET", "/store/o/"+release.AppPolicyKey(testSqid, "web"), "", nil)
+	if w.Code != http.StatusNotFound || w.Header().Get("Carlos-Store-Absent") != "1" {
+		t.Fatalf("own absent policy = %d, Carlos-Store-Absent %q; want 404 with 1", w.Code, w.Header().Get("Carlos-Store-Absent"))
+	}
+
+	want := missingInScopeShape(t, d)
+	for _, key := range []string{
+		release.AppPolicyKey("zzz", "web"), // seeded
+		release.AppPolicyKey("zzz", "api"), // absent
+		"control/app-policy/" + testSqid + "x/web.json",
+		"control/app-policy/" + testSqid + "/web.txt",
+	} {
+		if got := shapeOf(doorDo(d, "GET", "/store/o/"+key, "", nil)); got != want {
+			t.Errorf("GET %s = %+v, want the bare refusal %+v", key, got, want)
+		}
+	}
+}
+
+// etagCounter is a DirStore that counts ListETags calls and can fail them.
+type etagCounter struct {
+	*release.DirStore
+	listETags int
+	fail      error
+}
+
+func (c *etagCounter) ListETags(ctx context.Context, prefix string) ([]release.KeyETag, error) {
+	c.listETags++
+	if c.fail != nil {
+		return nil, c.fail
+	}
+	return c.DirStore.ListETags(ctx, prefix)
+}
+
+// TestStoreDoorListsOnlyItsOwnPolicyETags: /store/etags is the one listing a
+// box gets of control/, and it is its own account's policies only, read only.
+func TestStoreDoorListsOnlyItsOwnPolicyETags(t *testing.T) {
+	d, dir := newTestDoor(t)
+	store := &etagCounter{DirStore: dir}
+	d.store = store
+	ownWeb := release.AppPolicyKey(testSqid, "web")
+	ownAPI := release.AppPolicyKey(testSqid, "api")
+	seedObject(t, dir, ownWeb, `{"v":1,"app":"web"}`)
+	seedObject(t, dir, ownAPI, `{"v":1,"app":"api"}`)
+	seedObject(t, dir, release.AppPolicyKey("zzz", "web"), `{"v":1}`)
+	seedObject(t, dir, "control/app-policy/"+testSqid+"/x.txt", "not a policy")
+
+	etagOf := func(key string) string {
+		t.Helper()
+		w := doorDo(d, "GET", "/store/o/"+key, "", nil)
+		if w.Code != http.StatusOK || w.Header().Get("ETag") == "" {
+			t.Fatalf("GET %s = %d, ETag %q", key, w.Code, w.Header().Get("ETag"))
+		}
+		return w.Header().Get("ETag")
+	}
+	want := []map[string]string{
+		{"key": ownAPI, "etag": etagOf(ownAPI)},
+		{"key": ownWeb, "etag": etagOf(ownWeb)},
+	}
+	for _, prefix := range []string{"control/app-policy/", "control/app-policy/" + testSqid + "/"} {
+		store.listETags = 0
+		w := doorDo(d, "GET", "/store/etags?prefix="+prefix, "", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("etags %q = %d %q, want 200", prefix, w.Code, w.Body.String())
+		}
+		var got []map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatalf("etags %q: decode %q: %v", prefix, w.Body.String(), err)
+		}
+		if !slices.EqualFunc(got, want, func(a, b map[string]string) bool { return fmt.Sprint(a) == fmt.Sprint(b) }) {
+			t.Errorf("etags %q = %v, want %v", prefix, got, want)
+		}
+		if store.listETags != 1 {
+			t.Errorf("etags %q: backing store saw %d ListETags, want 1", prefix, store.listETags)
+		}
+	}
+
+	refusal := missingInScopeShape(t, d)
+	store.listETags = 0
+	refused := map[string]*http.Request{
+		"another account":    doorReq("GET", "/store/etags?prefix=control/app-policy/zzz/", testChannel, testToken, ""),
+		"prefix-match sqid":  doorReq("GET", "/store/etags?prefix=control/app-policy/"+testSqid+"x/", testChannel, testToken, ""),
+		"own sqid no slash":  doorReq("GET", "/store/etags?prefix=control/app-policy/"+testSqid, testChannel, testToken, ""),
+		"control/":           doorReq("GET", "/store/etags?prefix=control/", testChannel, testToken, ""),
+		"own apps":           doorReq("GET", "/store/etags?prefix=apps/"+testSqid+"/", testChannel, testToken, ""),
+		"empty prefix":       doorReq("GET", "/store/etags?prefix=", testChannel, testToken, ""),
+		"no prefix":          doorReq("GET", "/store/etags", testChannel, testToken, ""),
+		"PUT":                doorReq("PUT", "/store/etags?prefix=control/app-policy/", testChannel, testToken, "[]"),
+		"DELETE":             doorReq("DELETE", "/store/etags?prefix=control/app-policy/", testChannel, testToken, ""),
+		"unauthenticated":    doorReq("GET", "/store/etags?prefix=control/app-policy/", testChannel, "not-the-token", ""),
+		"plain list of it":   doorReq("GET", "/store/list?prefix=control/app-policy/", testChannel, testToken, ""),
+		"plain list of own":  doorReq("GET", "/store/list?prefix=control/app-policy/"+testSqid+"/", testChannel, testToken, ""),
+		"dirs of the policy": doorReq("GET", "/store/dirs?prefix=control/app-policy/", testChannel, testToken, ""),
+	}
+	for name, r := range refused {
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, r)
+		if got := shapeOf(w); got != refusal {
+			t.Errorf("%s: %+v, want the bare refusal %+v", name, got, refusal)
+		}
+	}
+	if store.listETags != 0 {
+		t.Errorf("refused requests reached ListETags %d time(s), want 0", store.listETags)
+	}
+
+	// A backing store failure is a 502, never an empty listing a box would
+	// read as "no policies".
+	store.fail = errors.New("bucket unavailable")
+	w := doorDo(d, "GET", "/store/etags?prefix=control/app-policy/", "", nil)
+	if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "[]") {
+		t.Errorf("failing ListETags = %d %q, want 502 and no listing", w.Code, w.Body.String())
+	}
+
+	// A backing store without ETagLister answers as an older door does.
+	d.store = &doorOpCounter{Store: dir}
+	if got := shapeOf(doorDo(d, "GET", "/store/etags?prefix=control/app-policy/", "", nil)); got != refusal {
+		t.Errorf("store without ETagLister: %+v, want the bare refusal %+v", got, refusal)
+	}
+
+	// Nothing to list is [], never null.
+	empty, emptyStore := newTestDoor(t)
+	seedObject(t, emptyStore, release.AppPolicyKey("zzz", "web"), `{"v":1}`)
+	w = doorDo(empty, "GET", "/store/etags?prefix=control/app-policy/", "", nil)
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Errorf("empty etag listing = %d %q, want 200 []", w.Code, w.Body.String())
 	}
 }

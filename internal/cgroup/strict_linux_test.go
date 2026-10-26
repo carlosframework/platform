@@ -108,6 +108,33 @@ func TestStrictRejectsUnavailableManagerHostAndTier(t *testing.T) {
 		}
 	}
 }
+
+// TestPrepareStrictTakesEverySize: the strict validators take exactly one
+// size, any of the four, and never a sum (spec §5.3 rev 8). A size passes
+// the limit check and reaches the runtime checks; a placement with no v2
+// line stops it there as ErrStrictUnsupported before anything on disk is
+// touched, which tells "passed the size check" apart from ErrStrictRefused.
+func TestPrepareStrictTakesEverySize(t *testing.T) {
+	fakeSelfCgroup(t, "1:name=systemd:/")
+	m := &Manager{root: "/sys/fs/cgroup"}
+	prepares := map[string]func(Limit) (*Prepared, error){
+		"PrepareStrict":       func(l Limit) (*Prepared, error) { return m.PrepareStrict("x.example", l) },
+		"PrepareStrictParent": func(l Limit) (*Prepared, error) { return m.PrepareStrictParent("x.example", l) },
+	}
+	for name, prepare := range prepares {
+		for _, size := range Sizes {
+			p, e := prepare(size.Limit)
+			if p != nil || errors.Is(e, ErrStrictRefused) || !errors.Is(e, ErrStrictUnsupported) {
+				t.Errorf("%s(%s) = %v, %v; want the runtime check's ErrStrictUnsupported", name, size.Name, p, e)
+			}
+		}
+		for _, l := range []Limit{{MemoryMax: 7}, {MemoryMax: 805306368}} {
+			if p, e := prepare(l); p != nil || !errors.Is(e, ErrStrictRefused) {
+				t.Errorf("%s(%d) = %v, %v; want ErrStrictRefused", name, l.MemoryMax, p, e)
+			}
+		}
+	}
+}
 func TestStrictStartConsumesOneAttemptWithoutFallback(t *testing.T) {
 	p := strictFixture(t)
 	var calls atomic.Int32

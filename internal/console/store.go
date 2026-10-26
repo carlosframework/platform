@@ -72,6 +72,10 @@ type Store struct {
 	// codeEpoch is a random per-process label stored in front of each
 	// code_mac, so a code minted by an earlier process is recognised as such.
 	codeEpoch string
+
+	// names is each app name's policy lock and freed count
+	// (apppolicy_names.go). A pointer, so a Store view shares it.
+	names *appNameLocks
 }
 
 func newStore(db *sql.DB) *Store {
@@ -81,7 +85,7 @@ func newStore(db *sql.DB) *Store {
 	_, _ = rand.Read(key)
 	ep := make([]byte, 8)
 	_, _ = rand.Read(ep)
-	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), codeKey: key}
+	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), codeKey: key, names: &appNameLocks{}}
 }
 
 // Open opens (creating if needed) the console DB at path.
@@ -611,6 +615,11 @@ func (s *Store) migrate() error {
 	}
 	// Plans 4a's cap state (plangrace_store.go), for the same reason.
 	if err := s.migratePlanGrace(); err != nil {
+		return err
+	}
+	// The app policy's revision and recorded content (apppolicy_store.go),
+	// for the same reason.
+	if err := s.migrateAppPolicy(); err != nil {
 		return err
 	}
 	// Plans 4d's lapse items (planlapse_store.go), for the same reason.
@@ -1858,7 +1867,12 @@ WHERE account_id = ? AND app = ?`, accountID, app)
 // the row back while a marker delete failed elsewhere, or raced it) and the
 // auto-purge pass this feeds must never be the thing that frees a serving
 // app's name out from under it.
+//
+// It holds the name's policy lock (apppolicy_names.go), so it waits for a
+// policy write in flight for the app and counts the freed name before any
+// later write can start (#328, #329).
 func (s *Store) PurgeAppRow(accountID int64, app string) error {
+	defer s.lockAppNames(appNameKey{accountID, app})()
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1869,7 +1883,8 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	n, _ := res.RowsAffected()
+	if n > 0 {
 		// The name is free from here, so nothing keyed by it may outlive the
 		// row (mailevents.go): a later app of the same name starts clean.
 		var sqid string
@@ -1901,7 +1916,13 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if n > 0 {
+		s.appNameFreed(accountID, app)
+	}
+	return nil
 }
 
 // TrashedApp is one app in an account's Trash: past-tense on purpose, since a
@@ -2044,7 +2065,33 @@ func (s *Store) AppAccounts(app string) ([]int64, error) {
 // do, so an operator who is unsure whether the move landed can simply run it
 // again. Moving onto a name the destination already claims is REFUSED rather
 // than merged — those are two different apps, and one of them would vanish.
+//
+// It holds the policy locks of the name in both accounts
+// (apppolicy_names.go) and counts both as freed: the source's name no longer
+// names the app, and the destination's names a different one (#328, #329).
 func (s *Store) MoveApp(app string, from, to int64) error {
+	return s.MoveAppChecked(app, from, to, nil)
+}
+
+// MoveAppChecked is MoveApp with check run first, under both names' policy
+// locks: a check error refuses the move with nothing written. The move door
+// refuses there when either name has policy state (#328, #329).
+func (s *Store) MoveAppChecked(app string, from, to int64, check func() error) error {
+	defer s.lockAppNames(appNameKey{from, app}, appNameKey{to, app})()
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	if err := s.moveApp(app, from, to); err != nil {
+		return err
+	}
+	s.appNameFreed(from, app)
+	s.appNameFreed(to, app)
+	return nil
+}
+
+func (s *Store) moveApp(app string, from, to int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -2183,6 +2230,11 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 // tokens (both kinds), which are bound (account, name) and would otherwise
 // 404 the running app while retaining authority over the freed name. The
 // rename itself is the caller's audit line.
+//
+// The caller also holds both names' policy locks (Store.lockAppNames) and
+// has refused a name with policy state (#328, #329; handleAppRename): a
+// policy stays at its name's key, so a rename would leave it behind for the
+// next app to take the name.
 func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 	return s.renameAppIn(accountID, from, to, false)
 }
@@ -2257,7 +2309,14 @@ func (s *Store) renameAppIn(accountID int64, from, to string, undo bool) error {
 	if err := carryMailApp(context.Background(), tx, sqid, from, sqid, to, createdAt); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// Both names changed what they name (apppolicy_names.go); the rename
+	// door holds both names' policy locks around this call.
+	s.appNameFreed(accountID, from)
+	s.appNameFreed(accountID, to)
+	return nil
 }
 
 // HasApp reports whether an app name is claimed in the apps table.

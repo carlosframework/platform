@@ -62,6 +62,31 @@ func TestPrepareGenWritesTheFullTier(t *testing.T) {
 	}
 }
 
+// TestPrepareGenWritesEverySize: each of the four sizes is a generation's
+// own limit, written in full; a sum of two (768 MiB) is a parent's limit
+// only, never a generation's.
+func TestPrepareGenWritesEverySize(t *testing.T) {
+	for _, size := range Sizes {
+		p := genParentFixture(t)
+		d := makeGenFixture(t, p, 1, "populated 0\n")
+		child, err := p.PrepareGen(1, size.Limit)
+		if err != nil {
+			t.Fatalf("%s: %v", size.Name, err)
+		}
+		for name, value := range tierExpected(size.Limit, "1") {
+			if got := readFixture(t, filepath.Join(d, name)); got != value {
+				t.Errorf("%s: g1/%s = %q, want %q", size.Name, name, got, value)
+			}
+		}
+		child.Close()
+	}
+	p := genParentFixture(t)
+	makeGenFixture(t, p, 1, "populated 0\n")
+	if child, err := p.PrepareGen(1, Limit{MemoryMax: 805306368}); child != nil || !errors.Is(err, ErrStrictRefused) {
+		t.Fatalf("PrepareGen(768 MiB) = %v, %v; want ErrStrictRefused", child, err)
+	}
+}
+
 func TestPrepareGenReservesPerChild(t *testing.T) {
 	p := genParentFixture(t)
 	makeGenFixture(t, p, 1, "populated 0\n")

@@ -200,8 +200,9 @@ func (m *Manager) StrictPreflight() error {
 	return root.Close()
 }
 
-// PrepareStrict never uses accounting's fallback. Only the two existing tiers
-// are accepted; a zero or missing limit cannot create an uncapped command.
+// PrepareStrict never uses accounting's fallback. Only a size's own limit is
+// accepted (one row of the size table, never a sum); a zero or missing limit
+// cannot create an uncapped command.
 func (m *Manager) PrepareStrict(host string, limit Limit) (*Prepared, error) {
 	return m.prepareStrict(host, limit, false)
 }
@@ -213,7 +214,7 @@ func (m *Manager) prepareStrict(host string, limit Limit, genParent bool) (out *
 	if m == nil || m.root == "" {
 		return nil, ErrStrictUnsupported
 	}
-	if !controlname.ValidHostShape(host) || (limit != TierDefault && limit != TierChildren) {
+	if _, ok := SizeOf(limit); !controlname.ValidHostShape(host) || !ok {
 		return nil, ErrStrictRefused
 	}
 	root, e := m.strictRoot()

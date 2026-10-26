@@ -406,6 +406,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 
 	var act edge.Activator
 	var svc *activator.Service
+	// egressStatus is root's GET /egress for the status tick (#328): set
+	// with the control channel below, and left nil on a box without one.
+	var egressStatus egressStatusReader
 	started := make(chan struct{})
 	var startupDone <-chan struct{}
 	if cfg != nil {
@@ -463,7 +466,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// journal check and the peer list both read this SAME registry
 		// handle, so a nested row's classification here always agrees with
 		// what the rest of this process already knows about the box.
-		eb.Control = instancectl.NewClient(controlsock.Path)
+		ctl := instancectl.NewClient(controlsock.Path)
+		eb.Control = ctl
+		egressStatus = ctl
+		// A grant or revoke the agent converged into the registry reaches
+		// root on the next 2 s beat rather than root's 30 s loop (#328).
+		go egressNudgeLoop(agentCtx, reg, ctl)
 		eb.LayoutFacts = activator.LayoutInputs{
 			DataDir: dd,
 			// A journal that cannot be read is not proof there isn't one: an
@@ -525,6 +533,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
+		// Sizes (#329): the provisioning passes' PolicyChanged tells this
+		// Service a row's size column moved, and the status tick reads each
+		// awake instance's size through it and the box's cgroupfs.
+		armSizeSource(svc, "/sys/fs/cgroup")
 		// doWake's own re-read of the committed row before it spawns
 		// (design §6.8). The registry satisfies RouteLookup with its own
 		// Get, exactly as DueStore above.
@@ -839,6 +851,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if v := armChangeIndex(agentCtx, os.Getenv, openDeployStore); v != nil {
 			go recordViewBackstopLoop(agentCtx, v)
 		}
+		// The app policy cache (#328, #329), built once the index is armed
+		// so it follows the watch just armed (nil on a fleet or disarmed
+		// box), before any loop that reconciles.
+		armPolicyCache()
 		go adoptLoop(reg, svc, sd, claims.Writes)
 		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, claims.Providers.Provision)
 		if logSink != nil {
@@ -852,7 +868,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// sees them (cfg.HostWrites.Enabled, set by configureWakeClaims).
 		buildStateClaims := cfg != nil && cfg.HostWrites.Enabled
 		collectBuildStates := func() (map[string]status.BuildStatePins, error) { return buildStatePins(reg, buildStateClaims) }
-		go statusLoop(reg, svc, collectBuildStates, boxJudge)
+		go statusLoop(reg, svc, collectBuildStates, egressStatus, boxJudge)
 		// The memory early-warning (memory-pressure spec §2.4): per box, gated
 		// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 		go memwatchLoop()
@@ -1683,6 +1699,22 @@ func configAckWriter(store release.Store, logPrefix string) func(context.Context
 // Serializing in-process closes the race outright; the root adopt path runs
 // no Reconcile and is not this mutex's problem.
 var reconcileMu sync.Mutex
+
+// armedPolicyCache is the process's one app policy cache (#328, #329),
+// handed to every instances reconcile pass (ReconcileConfig.Policies), from
+// both provisioning loops, so the policy reads stay inside spec §3a's
+// budget: one backstop listing every 30 to 33 minutes, and a GET only for a
+// policy that may have changed. Two caches, or one per pass, would read
+// more. RunAgent builds it after arming the change index; until then
+// (tests) it is nil, and a pass with no cache never lists the policies: it
+// reads each app's with one GET (ReconcileConfig.Policies).
+var armedPolicyCache atomic.Pointer[provision.PolicyCache]
+
+// armPolicyCache builds the process's policy cache over the armed change
+// watch. RunAgent calls it once, after armChangeIndex.
+func armPolicyCache() {
+	armedPolicyCache.Store(provision.NewPolicyCache(armedChangeWatch.Load()))
+}
 
 // reconcileSerialized is the one way any agent loop runs the record-family
 // reconcile passes — the mutex lives in a shared wrapper, not at the call
@@ -3458,12 +3490,21 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	return cfg
 }
 
-// boxProvisionConfig is one reconcile pass's Config on this box:
-// provisionTickConfig from the environment, the claim configuration, and the
-// box's lifetime judge (newBoxJudge; nil with host claims on).
+// boxProvisionConfig is one reconcile pass's Config on this box, from
+// either provisioning loop (fastConvergeLoop's full pass, instancesLoop):
+// provisionTickConfig from the environment, the claim configuration, the
+// box's lifetime judge (newBoxJudge; nil with host claims on), the
+// process's one app policy cache (armPolicyCache) and the size nudge
+// (noteSizeChanged). Pinned by TestProvisioningLoopsShareThePolicyCache
+// and TestPolicyChangedNotesTheSize.
 func boxProvisionConfig(judge *provision.LifetimeJudge, configure []func(*provision.ReconcileConfig)) provision.ReconcileConfig {
 	cfg := configuredClaimProvision(provisionTickConfig(os.Getenv), configure)
 	cfg.Judge = judge
+	cfg.Policies = armedPolicyCache.Load()
+	// A converge that moved a row's policy columns tells the activator, so
+	// a new size applies live on the next sweep (#329); nil-safe before
+	// the activator is armed.
+	cfg.PolicyChanged = noteSizeChanged
 	return cfg
 }
 
@@ -4037,7 +4078,7 @@ func upstreamStates() map[string][]status.UpstreamState {
 // logging that every 5 minutes forever would bury the log in noise. Any
 // OTHER acquire error (a real S3/credential problem) is logged, same as any
 // other tick failure.
-func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func() (map[string]status.BuildStatePins, error), judge *provision.LifetimeJudge) {
+func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func() (map[string]status.BuildStatePins, error), egressStatus egressStatusReader, judge *provision.LifetimeJudge) {
 	// The status tick runs under the box's judge like every other pass.
 	ctx := provision.WithLifetimes(context.Background(), judge)
 	// bucket is read for the lease key alone (lease.Acquire below), which a
@@ -4249,6 +4290,15 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// The update-settings protocol this box enforces, and root's last
 		// decision per instance (settings spec §4.3). Private Metrics only.
 		fillUpdateProbes(&p, reg, release.OptDir())
+		// Each instance's egress read-back as root last asserted it, with
+		// the agent's own policy state where root has none (#328). Root's
+		// local socket and an in-memory map: no store request. Private
+		// Metrics only: hosts.
+		p.Egress = egressStatusProbe(egressStatus, routes, provision.PolicyReadStates())
+		// The sum of the awake instances' sizes (#329, spec §5.5), from the
+		// activator's memory: no store request, no root call. nil with no
+		// activator. Private Metrics only.
+		p.SizeCommittedMiB = sizeCommittedMiB(armedSizeSource.Load(), routes)
 
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
 		// self-reports only, never attempting the election at all — no

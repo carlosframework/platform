@@ -275,7 +275,9 @@ func serveRemote(path string, input io.Reader, output io.Writer, readOnly bool) 
 		}
 	}()
 	for q := range requests {
-		if readOnly && q.Method != "Get" && q.Method != "TimersFor" && q.Method != "ArtifactHosts" {
+		// The read-only worker answers reads only. List is root's egress
+		// source and slice naming (#328), served from the mode=ro connection.
+		if readOnly && q.Method != "Get" && q.Method != "List" && q.Method != "TimersFor" && q.Method != "ArtifactHosts" {
 			out := remoteResponse{}
 			setResponseError(&out, errRemoteMethod)
 			if err := enc.Encode(out); err != nil {

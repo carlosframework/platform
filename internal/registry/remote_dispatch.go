@@ -97,6 +97,11 @@ type remoteRequest struct {
 	Keep           map[string]bool
 	ExpectGood     GoodBuild
 	NextGood       GoodBuild
+
+	// SetPolicy's three columns (#328, #329).
+	EgressAllow     string
+	Size            string
+	PolicyExpiresAt string
 }
 
 type remoteResponse struct {
@@ -256,6 +261,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetAssets(q.Host, q.AssetsOff, q.AssetGen)
 	case "SetUpdateSettings":
 		err = r.SetUpdateSettings(q.Host, q.UpdateSettings)
+	case "SetPolicy":
+		err = r.SetPolicy(q.Host, q.EgressAllow, q.Size, q.PolicyExpiresAt)
 	case "SetBuildState":
 		err = r.SetBuildState(q.Host, q.BuildState)
 	case "SetReplicas":

@@ -71,7 +71,7 @@ func claimBoundSnapshot(ctx context.Context, backend *activator.ExecBackend, rt 
 	if id.Version == "" || !claimHexDigest(id.Digest) {
 		return out, hostbox.ErrChanged
 	}
-	out = ClaimServingLaunch{Unit: unit, Identity: hostwrite.Identity{Config: unit.Program, Release: id.Digest}, Executable: release.LiveLink(backend.OptDir, rt.Host), ExecutableSHA256: id.Digest, Args: unit.Args, Env: unit.Env, Version: id.Version, Staged: id, Limit: cgroup.TierDefault, Roles: []string{"main"}}
+	out = ClaimServingLaunch{Unit: unit, Identity: hostwrite.Identity{Config: unit.Program, Release: id.Digest}, Executable: release.LiveLink(backend.OptDir, rt.Host), ExecutableSHA256: id.Digest, Args: unit.Args, Env: unit.Env, Version: id.Version, Staged: id, Limit: activator.SizedLimit(rt, cgroup.TierDefault), Roles: []string{"main"}}
 	return out, nil
 }
 

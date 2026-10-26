@@ -26,6 +26,7 @@ func bp(b bool) *bool { return &b }
 type edgeOpts struct {
 	hib, shared, inbound *bool // nil = the writer predates the field
 	fp                   string
+	addrs                []string // nil = the writer predates addrs (#328)
 }
 
 var eligibleBox = edgeOpts{hib: bp(true), shared: bp(true), inbound: bp(true), fp: testKeyFP}
@@ -47,6 +48,9 @@ func edgeJSON(box, eip, awsRegion, placement string, o edgeOpts) string {
 	}
 	if o.fp != "" {
 		m["secrets_key_fp"] = o.fp
+	}
+	if o.addrs != nil {
+		m["addrs"] = o.addrs
 	}
 	b, _ := json.Marshal(m)
 	return string(b)

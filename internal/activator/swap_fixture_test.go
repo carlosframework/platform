@@ -15,14 +15,15 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// fakeSwapBackend is fakeBackend plus the swap seam (SwapBackend). Every call is recorded in
-// the shared order log: raise:<incumbent>+<successor>, startGen:<path>,
-// switch:<n>, restore:<tier>,
-// startSidecarGen:<path>. Generation children are fakeProcs labelled
-// gen:<n>.
+// fakeSwapBackend is fakeBackend plus the swap seam (SwapBackend) and the
+// live size seam (SizeBackend). Every call is recorded in the shared order
+// log: raise:<incumbent>+<successor>, startGen:<path>, switch:<n>,
+// restore:<tier>, startSidecarGen:<path>, size:<name>. Generation
+// children are fakeProcs labelled gen:<n>.
 type fakeSwapBackend struct {
 	*fakeBackend
 	gmu      sync.Mutex
@@ -73,6 +74,43 @@ type fakeSwapBackend struct {
 	// and recorded only once it writes.
 	restoreGate    chan struct{}
 	restoreEntered chan struct{}
+	// The live size seam (Task 6, ruling 12). sizeWrite, when set, answers
+	// ResizeLive after the call is recorded; otherwise the fake slice takes
+	// the size's CPU and IO shares and reads them back with sliceMem, the
+	// memory it holds (512 MiB until set), which no size call changes.
+	// Recorded as size:<name>.
+	sizeWrite func(size cgroup.Size) (instancectl.SizeReadBack, error)
+	sliceMem  int64
+}
+
+func (g *fakeSwapBackend) ResizeLive(_ context.Context, _ registry.Route, size cgroup.Size) (instancectl.SizeReadBack, error) {
+	g.record("size:" + size.Name)
+	g.gmu.Lock()
+	hook := g.sizeWrite
+	g.gmu.Unlock()
+	if hook != nil {
+		return hook(size)
+	}
+	g.gmu.Lock()
+	defer g.gmu.Unlock()
+	if g.sliceMem == 0 {
+		g.sliceMem = cgroup.TierDefault.MemoryMax
+	}
+	return sizeApplied(size, g.sliceMem), nil
+}
+
+// sizeApplied is root's read-back of a slice that took size's CPU and IO
+// shares and holds mem.
+func sizeApplied(size cgroup.Size, mem int64) instancectl.SizeReadBack {
+	return instancectl.SizeReadBack{SliceMemoryMax: mem, CPUQuotaPercent: size.Shares.CPUQuotaPercent,
+		CPUWeight: size.Shares.CPUWeight, IOWeight: size.Shares.IOWeight}
+}
+
+// setSizeHook sets the scripted ResizeLive answer.
+func (g *fakeSwapBackend) setSizeHook(write func(cgroup.Size) (instancectl.SizeReadBack, error)) {
+	g.gmu.Lock()
+	g.sizeWrite = write
+	g.gmu.Unlock()
 }
 
 func (g *fakeSwapBackend) StartStaged(ctx context.Context, _ registry.Route, gen Gen) (Gen, Proc, error) {
@@ -122,14 +160,15 @@ func (g *fakeSwapBackend) StartStaged(ctx context.Context, _ registry.Route, gen
 	return gen, proc, nil
 }
 
-// GenTier answers from tiers (by build), and the default tier otherwise.
-func (g *fakeSwapBackend) GenTier(_ registry.Route, build string) cgroup.Limit {
+// GenTier answers from tiers (by build), and the default tier otherwise,
+// with the route's size column first, as ExecBackend.GenTier does.
+func (g *fakeSwapBackend) GenTier(rt registry.Route, build string) cgroup.Limit {
 	g.gmu.Lock()
 	defer g.gmu.Unlock()
 	if t, ok := g.tiers[build]; ok {
-		return t
+		return SizedLimit(rt, t)
 	}
-	return cgroup.TierDefault
+	return SizedLimit(rt, cgroup.TierDefault)
 }
 
 func (g *fakeSwapBackend) GenReady(registry.Route, Gen, Proc) {}

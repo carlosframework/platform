@@ -78,7 +78,8 @@ func newEnabledRestoreConsole(t *testing.T, raw release.Store, key ed25519.Priva
 	versions.AddBucket(crBucket)
 	srv, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: true,
 		HostConsoleID: name, Bucket: crBucket, Releases: raw, DBVersions: versions,
-		Key: key, ReleasePub: key.Public().(ed25519.PublicKey)}, st)
+		PolicyLease: (&fakePolicyLeaser{}).leaser, // a create takes the policy writer holding
+		Key:         key, ReleasePub: key.Public().(ed25519.PublicKey)}, st)
 	if err != nil {
 		t.Fatal(err)
 	}

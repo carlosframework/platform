@@ -22,5 +22,5 @@ func OpenReadOnly(path string) (*Registry, error) {
 		d.Close()
 		return nil, err
 	}
-	return &Registry{sql: d, path: path}, nil
+	return &Registry{sql: d, path: path, readOnly: true}, nil
 }

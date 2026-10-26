@@ -324,8 +324,9 @@ func ChannelsPrefix(acct, app string) string { return appPrefix(acct, app) + "ch
 func ReleasesPrefix(acct, app string) string { return appPrefix(acct, app) + "releases/" }
 
 // AppPrefix is everything an app owns in the bucket, under its account,
-// except its open ledgers (LedgerAppPrefix) and its door-key record
-// (internal/doorkey), which live outside it.
+// except its open ledgers (LedgerAppPrefix), its door-key record
+// (internal/doorkey) and its operator policy (AppPolicyKey), which live
+// outside it.
 func AppPrefix(acct, app string) string { return appPrefix(acct, app) }
 
 // LedgerAppPrefix is where an app's open ledgers live. internal/ledger builds
@@ -333,6 +334,16 @@ func AppPrefix(acct, app string) string { return appPrefix(acct, app) }
 // (internal/edge/status.go). It is defined here, not in internal/ledger,
 // because PurgeApp sweeps it and ledger imports release.
 func LedgerAppPrefix(acct, app string) string { return "ledgers/" + acct + "/" + app + "/" }
+
+// AppPolicyPrefix is where the signed operator policies live, one object per
+// app (internal/apppolicy). It sits under control/, outside AppPrefix, so no
+// app-scoped writer (a member's door, an older console) can rewrite it.
+// It is defined here, not in internal/apppolicy, because ChangeScope maps it
+// and apppolicy imports release.
+const AppPolicyPrefix = "control/app-policy/"
+
+// AppPolicyKey is one app's operator policy.
+func AppPolicyKey(acct, app string) string { return AppPolicyPrefix + acct + "/" + app + ".json" }
 
 func appPrefix(acct, app string) string { return "apps/" + acct + "/" + app + "/" }
 

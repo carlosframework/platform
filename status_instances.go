@@ -144,7 +144,20 @@ type statusLayoutRow struct {
 	Layout string `json:"layout"`
 	Reason string `json:"reason"`
 	Note   string `json:"note"`
+	// Egress is the host's egress read-back (#328); nil from an older
+	// console or when the box reports none.
+	Egress *apiEgress `json:"egress"`
+	// Size is the host's size cell (#329): a size name, "in>want" while a
+	// new size waits for a cold start, or swap, ? or -. Empty from an older
+	// console or box, which prints "-".
+	Size string `json:"size"`
 }
+
+// Copy for `carlos status --layout` (plan 3 IP3-04 and IP3-09, approved by delegation, Luna pass 2026-10-26).
+const (
+	statusLayoutHeading     = "BOX  HOST  LAYOUT  SIZE  EGRESS  REASON"
+	statusLayoutSizePending = "A size after > is the wanted size. A larger size takes effect at the instance's next start or deploy; a smaller size waits for a cold start. Restart the instance to apply the new memory size now."
+)
 
 // statusLayoutBox is one box's layout report.
 type statusLayoutBox struct {
@@ -210,7 +223,8 @@ func statusLayout(w io.Writer, consoleFlag string) error {
 // column widths would drift the heading away from what was reviewed the
 // moment any cell is wider than its header word.
 func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
-	type line struct{ box, host, layout, reason string }
+	type line struct{ box, host, layout, size, egress, reason string }
+	pending := false
 	var lines []line
 	for _, b := range boxes {
 		name := b.Box
@@ -227,13 +241,23 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 			// A note is an event, not a refusal; it shares the column so
 			// the heading stays the approved one.
 			reason := r.Reason
-			if r.Note != "" {
+			for _, more := range []string{r.Note, egressReason(r.Egress)} {
+				if more == "" {
+					continue
+				}
 				if reason != "" {
 					reason += "; "
 				}
-				reason += r.Note
+				reason += more
 			}
-			lines = append(lines, line{name, r.Host, r.Layout, reason})
+			size := r.Size
+			if size == "" {
+				size = "-"
+			}
+			if strings.Contains(size, ">") {
+				pending = true
+			}
+			lines = append(lines, line{name, r.Host, r.Layout, size, egressCell(r.Egress), reason})
 		}
 	}
 	if len(lines) == 0 {
@@ -246,9 +270,19 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 		}
 		return lines[i].host < lines[j].host
 	})
-	fmt.Fprintln(w, "BOX  HOST  LAYOUT  REASON")
+	fmt.Fprintln(w, statusLayoutHeading)
 	for _, l := range lines {
-		fmt.Fprintf(w, "%s  %s  %s  %s\n", l.box, l.host, l.layout, dashIfEmpty(l.reason))
+		reason := l.reason
+		if reason == "" {
+			reason = "-"
+		}
+		fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s\n", l.box, l.host, l.layout, l.size, l.egress, reason)
+	}
+	// A size cell "in>want" is a new size waiting for a cold start (a
+	// populated slice is not shrunk live, and under host claims no size
+	// changes live). Said once, whatever the number of such rows.
+	if pending {
+		fmt.Fprintf(w, "\n%s\n", statusLayoutSizePending)
 	}
 	// A box with flat, foreign or external rows beside nested ones, or
 	// under a nested intent, is the loud case: each of those still shares

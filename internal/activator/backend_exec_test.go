@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,126 @@ func TestExecBackendTierSeam(t *testing.T) {
 		t.Fatalf("set Tier: %v, want TierChildren", got)
 	}
 }
+
+// The size column (#329) is the tier source: a named size wins over the
+// build's tier from the Tier seam, an empty column is the build's tier as
+// before, and a name this box does not know falls back to the build's tier.
+func TestTierSeamPrefersTheSizeColumn(t *testing.T) {
+	t.Parallel()
+	b := &ExecBackend{Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
+	for _, c := range []struct {
+		size string
+		want int64
+	}{
+		{"", cgroup.TierChildren.MemoryMax},
+		{"small", 256 << 20},
+		{"xlarge", 2 << 30},
+		{"xxlarge", cgroup.TierChildren.MemoryMax},
+	} {
+		rt := registry.Route{Host: "tierseam-size.example.com", Size: c.size}
+		got := b.tier(rt)
+		if got.MemoryMax != c.want {
+			t.Fatalf("size %q: tier MemoryMax %d, want %d", c.size, got.MemoryMax, c.want)
+		}
+		if _, ok := cgroup.SizeOf(got); !ok {
+			t.Fatalf("size %q: tier %+v is not a row of the size table", c.size, got)
+		}
+	}
+	// With no Tier seam the fallback is the default tier.
+	if got := (&ExecBackend{}).tier(registry.Route{Host: "tierseam-size.example.com", Size: "large"}); got != cgroup.TierChildren {
+		t.Fatalf("nil Tier, size large: %+v, want large", got)
+	}
+}
+
+// An unknown size name logs once per host and value, not on every spawn.
+// Not parallel: it captures the package log output.
+func TestSizedLimitLogsAnUnknownSizeOnce(t *testing.T) {
+	rt := registry.Route{Host: "sizedlimit-once.example.com", Size: "huge"}
+	// unknownSizes is process-global (a sync.Map, its own lock): clear this
+	// test's keys before and after, so -count=2 logs afresh each run.
+	forget := func() {
+		unknownSizes.Delete(rt.Host + "\x00huge")
+		unknownSizes.Delete(rt.Host + "\x00giant")
+	}
+	forget()
+	var buf strings.Builder
+	var mu sync.Mutex
+	prev := log.Writer()
+	log.SetOutput(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	}))
+	t.Cleanup(func() { log.SetOutput(prev); forget() })
+	for range 3 {
+		if got := SizedLimit(rt, cgroup.TierDefault); got != cgroup.TierDefault {
+			t.Fatalf("unknown size: %+v, want the fallback", got)
+		}
+	}
+	other := rt
+	other.Size = "giant"
+	SizedLimit(other, cgroup.TierDefault)
+	mu.Lock()
+	out := buf.String()
+	mu.Unlock()
+	line := `activator: sizedlimit-once.example.com: size "huge" is not one this box knows; using the build's tier`
+	if n := strings.Count(out, line); n != 1 {
+		t.Fatalf("log has %d copies of %q, want 1:\n%s", n, line, out)
+	}
+	if !strings.Contains(out, `size "giant" is not one`) {
+		t.Fatalf("a second unknown value was not logged:\n%s", out)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// EffectiveSize is the size row the box spawns rt at (ruling C1): through
+// an *ExecBackend, and through a *SplitBackend, production's backend, which
+// delegates an exec row and answers TierDefault for a unit-backed row.
+func TestEffectiveSizeThroughExecAndSplitBackends(t *testing.T) {
+	t.Parallel()
+	eb := &ExecBackend{
+		Tier:   func(registry.Route) cgroup.Limit { return cgroup.TierDefault },
+		TierOf: func(registry.Route, string) cgroup.Limit { return cgroup.TierChildren },
+	}
+	split := &SplitBackend{Exec: eb}
+	for _, c := range []struct {
+		name string
+		gb   interface {
+			GenTier(registry.Route, string) cgroup.Limit
+		}
+		size  string
+		build string
+		want  string
+	}{
+		{"exec, size column", eb, "small", "v1", "small"},
+		{"exec, build's tier", eb, "", "v1", "large"},
+		{"exec, live tier", eb, "", "", "standard"},
+		{"exec, unknown size", eb, "xxlarge", "v1", "large"},
+		{"split, size column", split, "xlarge", "v1", "xlarge"},
+		{"split, build's tier", split, "", "v1", "large"},
+	} {
+		rt := registry.Route{Host: "effsize.example.com", Size: c.size}
+		if got := EffectiveSize(c.gb, rt, c.build); got.Name != c.want {
+			t.Fatalf("%s: EffectiveSize = %q, want %q", c.name, got.Name, c.want)
+		}
+	}
+	unit := registry.Route{Host: "effsize-unit.example.com", Backing: registry.BackingUnit}
+	if got := EffectiveSize(split, unit, "v1"); got.Name != "standard" {
+		t.Fatalf("unit row: EffectiveSize = %q, want standard", got.Name)
+	}
+	// A tier that is no row of the table reads as standard.
+	odd := genTierFunc(func(registry.Route, string) cgroup.Limit { return cgroup.Limit{MemoryMax: 7} })
+	if got := EffectiveSize(odd, registry.Route{Host: "effsize.example.com"}, ""); got.Name != "standard" {
+		t.Fatalf("non-size tier: EffectiveSize = %q, want standard", got.Name)
+	}
+}
+
+type genTierFunc func(registry.Route, string) cgroup.Limit
+
+func (f genTierFunc) GenTier(rt registry.Route, build string) cgroup.Limit { return f(rt, build) }
 
 // TestSpawnInCgroupAppliesTheTier: the seam every spawn site uses really
 // writes the route's tier into the host cgroup — a regression that swapped

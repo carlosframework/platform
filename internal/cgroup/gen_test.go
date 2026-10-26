@@ -92,10 +92,25 @@ func TestOverlapAndValidParentLimits(t *testing.T) {
 	}
 	for max, want := range map[int64]bool{
 		512 << 20: true, 1 << 30: true, 1536 << 20: true, 2 << 30: true,
-		0: false, 64 << 20: false, 3 << 30: false,
+		0: false, 64 << 20: false, 6 << 30: false,
 	} {
 		if got := ValidParentLimit(Limit{MemoryMax: max}); got != want {
 			t.Errorf("ValidParentLimit(%d) = %v, want %v", max, got, want)
+		}
+	}
+}
+
+// TestValidParentLimitIsOneSizeOrTwo: a generation parent carries one size
+// or the sum of any two (an overlap across a size change), nothing else.
+func TestValidParentLimitIsOneSizeOrTwo(t *testing.T) {
+	for _, mib := range []int64{256, 512, 768, 1024, 1280, 1536, 2048, 2304, 2560, 3072, 4096} {
+		if !ValidParentLimit(Limit{MemoryMax: mib << 20}) {
+			t.Errorf("ValidParentLimit(%d MiB) = false, want true", mib)
+		}
+	}
+	for _, max := range []int64{0, 7, 384 << 20, 3584 << 20, 6144 << 20} {
+		if ValidParentLimit(Limit{MemoryMax: max}) {
+			t.Errorf("ValidParentLimit(%d) = true, want false", max)
 		}
 	}
 }

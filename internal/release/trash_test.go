@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"log"
 	"os"
 	"slices"
 	"strings"
@@ -357,6 +358,164 @@ func TestPurgeAppSweepsTheAppsLedgers(t *testing.T) {
 	}
 	if marker := AppTombstoneKey("bab", "derp"); deletes[len(deletes)-1] != marker {
 		t.Fatalf("delete order %v — the marker must go LAST", deletes)
+	}
+}
+
+// policyDeleteStore fails Delete of one key while deny is set, with the
+// error an S3 DeleteObject Deny answers, and records every Delete it is
+// asked for. Deny is read and set by one goroutine, the test's.
+type policyDeleteStore struct {
+	Store
+	denyKey string
+	deny    bool
+	failKey string // a second key whose Delete always fails, "" for none
+	deletes []string
+}
+
+func (s *policyDeleteStore) Delete(ctx context.Context, key string) error {
+	s.deletes = append(s.deletes, key)
+	if (s.deny && key == s.denyKey) || (s.failKey != "" && key == s.failKey) {
+		return errors.New("AccessDenied: s3:DeleteObject denied by an explicit deny")
+	}
+	return s.Store.Delete(ctx, key)
+}
+
+// putPolicyObject lays down bytes at an app's policy key. The purge does not
+// read them, so they need not verify.
+func putPolicyObject(t *testing.T, s Store, acct, app string) {
+	t.Helper()
+	if _, err := s.Put(ctx, AppPolicyKey(acct, app), []byte(`{"payload":"x","sig":"y"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func objectExists(t *testing.T, s Store, key string) bool {
+	t.Helper()
+	_, _, err := s.Get(ctx, key)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// Contract 4c (#328, #329): the app's policy object goes too, before the
+// marker. It lives at control/app-policy/<acct>/<app>.json, outside the
+// app's prefix, and a purge that left it handed the next app of the name its
+// egress allow and sizes.
+func TestPurgeAppSweepsThePolicyBeforeTheMarker(t *testing.T) {
+	s := &policyDeleteStore{Store: NewDirStore(t.TempDir())}
+	_, pub := testKeys(t)
+	seedApp(t, s, "bab", "derp")
+	seedApp(t, s, "bab", "derpy")
+	putPolicyObject(t, s, "bab", "derp")
+	putPolicyObject(t, s, "bab", "derpy")
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+		t.Fatalf("PurgeApp: %v", err)
+	}
+	if objectExists(t, s, AppPolicyKey("bab", "derp")) {
+		t.Fatal("purge left the app's policy behind")
+	}
+	if !objectExists(t, s, AppPolicyKey("bab", "derpy")) {
+		t.Fatal("purge reached the neighbouring app's policy")
+	}
+	marker := AppTombstoneKey("bab", "derp")
+	if !slices.Contains(s.deletes, AppPolicyKey("bab", "derp")) || s.deletes[len(s.deletes)-1] != marker {
+		t.Fatalf("delete order %v — the policy before the marker, the marker LAST", s.deletes)
+	}
+
+	// The marker's delete fails: the purge errors with the policy already
+	// gone, and the next pass completes.
+	s = &policyDeleteStore{Store: NewDirStore(t.TempDir()), failKey: marker}
+	seedApp(t, s, "bab", "derp")
+	putPolicyObject(t, s, "bab", "derp")
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err == nil {
+		t.Fatal("PurgeApp succeeded with the marker's delete failing")
+	}
+	if objectExists(t, s, AppPolicyKey("bab", "derp")) {
+		t.Fatal("the policy outlived a purge that died at the marker")
+	}
+	if !objectExists(t, s, marker) {
+		t.Fatal("the marker is gone after its delete failed")
+	}
+	s.failKey = ""
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+		t.Fatalf("second PurgeApp: %v", err)
+	}
+	if objectExists(t, s, marker) {
+		t.Fatal("the second pass left the marker")
+	}
+}
+
+// Astra plan R6-2: a policy whose delete is denied (deployments built from
+// infra/modules/region-host deny s3:DeleteObject) fails the purge and keeps
+// the marker, so the next pass retries once permissions allow.
+func TestPurgeKeepsTheMarkerWhenThePolicyDeleteIsDenied(t *testing.T) {
+	var logs strings.Builder
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	key := AppPolicyKey("bab", "derp")
+	s := &policyDeleteStore{Store: NewDirStore(t.TempDir()), denyKey: key, deny: true}
+	_, pub := testKeys(t)
+	seedApp(t, s, "bab", "derp")
+	putPolicyObject(t, s, "bab", "derp")
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	marker := AppTombstoneKey("bab", "derp")
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err == nil {
+		t.Fatal("PurgeApp succeeded with the policy's delete denied")
+	}
+	if !objectExists(t, s, marker) {
+		t.Fatal("the marker is gone after the policy's delete was denied")
+	}
+	if !objectExists(t, s, key) {
+		t.Fatal("the policy is gone after its delete was denied")
+	}
+	if slices.Contains(s.deletes, marker) {
+		t.Fatalf("deletes %v reached the marker", s.deletes)
+	}
+	want := "release: purge bab/derp: policy object " + key + " not deleted (AccessDenied: s3:DeleteObject denied by an explicit deny); the purge retries until it can be removed"
+	if !strings.Contains(logs.String(), want) {
+		t.Fatalf("log %q, want a line %q", logs.String(), want)
+	}
+
+	// Permissions restored: the next pass deletes the policy, then the marker.
+	s.deny, s.deletes = false, nil
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+		t.Fatalf("PurgeApp after the deny was lifted: %v", err)
+	}
+	if objectExists(t, s, key) || objectExists(t, s, marker) {
+		t.Fatal("the retried purge left the policy or the marker")
+	}
+	if i := slices.Index(s.deletes, key); i < 0 || s.deletes[len(s.deletes)-1] != marker {
+		t.Fatalf("delete order %v — the policy, then the marker last", s.deletes)
+	}
+}
+
+// Astra plan R5-1: confirmed absence sends no delete, so a purge of an app
+// that never had a policy is unaffected by the s3:DeleteObject Deny.
+func TestPurgeOfAnAppWithNoPolicySendsNoPolicyDelete(t *testing.T) {
+	key := AppPolicyKey("bab", "derp")
+	s := &policyDeleteStore{Store: NewDirStore(t.TempDir()), denyKey: key, deny: true}
+	_, pub := testKeys(t)
+	seedApp(t, s, "bab", "derp")
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+		t.Fatalf("PurgeApp of an app with no policy: %v", err)
+	}
+	if slices.Contains(s.deletes, key) {
+		t.Fatalf("deletes %v include the absent policy key", s.deletes)
+	}
+	if objectExists(t, s, AppTombstoneKey("bab", "derp")) {
+		t.Fatal("the purge left the marker")
 	}
 }
 

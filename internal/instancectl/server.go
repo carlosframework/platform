@@ -32,10 +32,11 @@ import (
 
 // Server is the root instance-control service (design §5). It does four
 // things and nothing else: starts, stops and sweeps the four templates'
-// instances, sets a host slice's memory tier before a start, runs the
-// readiness probe, and answers /ready. Every systemctl argument it passes
-// is built from a validated host by UnitName/SliceName; nothing from a
-// request reaches systemctl as a string.
+// instances, sets a host slice's memory tier and egress allow (#328)
+// before a start, runs the readiness probe, and answers /ready. Every
+// systemctl argument it passes is built from a validated host by
+// UnitName/SliceName, and every allowed address comes from the egress
+// source; nothing from a request reaches systemctl as a string.
 type Server struct {
 	ClaimStop http.Handler
 	// ClaimHeldRelease is the moves held-release route's handler (moves
@@ -119,6 +120,11 @@ type Server struct {
 	// ActiveState read to its answer, so two starts for one host cannot both
 	// pass the check.
 	cmdLocks sync.Map
+	// sliceLocks holds one *sync.Mutex per host slice, keyed by
+	// SliceName: /size and /parent, the two verbs that write a running
+	// slice's properties, take it (lockSliceWrites), so neither runs, nor
+	// is read back, in the middle of the other (#329).
+	sliceLocks sync.Map
 
 	// Run executes one command as root and returns its combined output;
 	// production is exec.CommandContext, tests record. Only
@@ -138,6 +144,11 @@ type Server struct {
 	// time, because the binary can change at any moment after the probe
 	// ran: that is exactly the stale-service case of #256.
 	ExeCurrent func() error
+
+	// Egress asserts the host slice's egress allow on every start path,
+	// after the tier step (or its skip) and before systemctl start (#328);
+	// an assert error refuses the start. Nil is off.
+	Egress *EgressAsserter
 
 	// cgroupWaitBudget bounds a wait for an empty cgroup; tests shorten it.
 	cgroupWaitBudget time.Duration
@@ -218,21 +229,24 @@ const (
 )
 
 // Run is `carlos instance-control`.
-func Run(args []string) { runWithClaim(args, nil, nil, RegistryView{}) }
+func Run(args []string) { runWithClaim(args, nil, nil, RegistryView{}, nil) }
 
 // RunWithRegistry is RunWithRegistryView with the account-and-app read only:
-// such a service refuses every rootfs start.
-func RunWithRegistry(args []string, hostApp func(string) (string, string, error)) {
-	RunWithRegistryView(args, RegistryView{HostApp: hostApp})
+// such a service refuses every rootfs start. egress is as for
+// RunWithRegistryView.
+func RunWithRegistry(args []string, hostApp func(string) (string, string, error), egress *EgressAsserter) {
+	RunWithRegistryView(args, RegistryView{HostApp: hostApp}, egress)
 }
 
 // RunWithRegistryView serves with view as the service's reads of the
-// registry.
-func RunWithRegistryView(args []string, view RegistryView) {
-	runWithClaim(args, nil, nil, view)
+// registry, and with the egress asserter (#328): the start paths and POST
+// /egress assert through it, and its Loop re-asserts every populated host
+// slice every 30 s. A nil egress is off.
+func RunWithRegistryView(args []string, view RegistryView, egress *EgressAsserter) {
+	runWithClaim(args, nil, nil, view, egress)
 }
 
-func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryView) {
+func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryView, egress *EgressAsserter) {
 	fs := flag.NewFlagSet("instance-control", flag.ExitOnError)
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-control (socket-activated by carlos-instance-control.socket)")
 	_ = fs.Parse(args)
@@ -253,7 +267,7 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		PeerOK:         productionPeerOK(),
 		CgroupRoot:     "/sys/fs/cgroup",
 		ProbeOut:       filepath.Join(controlsock.Dir, "probe.out"),
-		FixtureOK:      probeFixturesOK,
+		FixtureOK:      ProbeFixturesOK,
 		ProbeEvery:     5 * time.Minute,
 		Logf:           log.Printf,
 		ExeRoot:        filepath.Join(controlsock.Dir, "exe"),
@@ -273,6 +287,7 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		DiskEvery:      30 * time.Second,
 		Build:          version.Build,
 		ExeCurrent:     installedBinaryCurrent,
+		Egress:         egress,
 	}
 	ln, activated, err := activatedListener()
 	if err != nil {
@@ -291,6 +306,7 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	s.InspectMountpoints(ctx)
 	go s.probeLoop(ctx)
 	go s.diskLoop(ctx)
+	go s.Egress.Loop(ctx, s.DiskEvery)
 	if err := s.Serve(ctx, ln); err != nil {
 		log.Fatalf("instance-control: %v", err)
 	}
@@ -402,9 +418,42 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /parent", s.claimAwareLegacy(s.handleParent))
 	mux.HandleFunc("POST /cmd", s.claimAwareLegacy(s.handleCmd))
 	mux.HandleFunc("GET /cmd/{host}", s.claimAwareLegacy(s.handleCmdStatus))
+	// A live size is a legacy verb: with host claims on there is no live
+	// change, and a new size waits for the next start (#329, spec §5.4).
+	mux.HandleFunc("POST /size", s.claimAwareLegacy(s.handleSize))
+	mux.HandleFunc("GET /size", s.claimAwareLegacy(s.handleSizeReadBack))
 	mux.HandleFunc("GET /ready", s.handleReady)
+	// Egress is root's own state, not a legacy unit verb: served with
+	// host claims on too, where the asserter writes no allow (ruling 9).
+	mux.HandleFunc("POST /egress", s.handleEgress)
+	mux.HandleFunc("GET /egress", s.handleEgressStatus)
 	mux.HandleFunc("GET "+RootfsReadyPath, s.handleReadyRootfs)
 	return mux
+}
+
+// handleEgress re-asserts one host's slice now (the agent's nudge after
+// its registry column changed). The request carries only a host; every
+// address written comes from the egress source.
+func (s *Server) handleEgress(w http.ResponseWriter, r *http.Request) {
+	req, err := parseRequest(r, verbShape{})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := s.Egress.Assert(r.Context(), req.host); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleEgressStatus answers every host's last egress report.
+func (s *Server) handleEgressStatus(w http.ResponseWriter, _ *http.Request) {
+	st := EgressStatus{Hosts: s.Egress.Reports()}
+	if st.Hosts == nil {
+		st.Hosts = map[string]EgressReport{}
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 // request is the validated form of a verb's query: nothing else reaches a
@@ -568,12 +617,10 @@ func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 		if err != nil {
 			return request{}, fmt.Errorf("memory_max %q is not a number", q.Get("memory_max"))
 		}
-		switch n {
-		case cgroup.TierDefault.MemoryMax, cgroup.TierChildren.MemoryMax:
-			req.tier = cgroup.Limit{MemoryMax: n}
-		default:
+		if _, ok := cgroup.SizeOf(cgroup.Limit{MemoryMax: n}); !ok {
 			return request{}, fmt.Errorf("memory_max %d is not a platform tier", n)
 		}
+		req.tier = cgroup.Limit{MemoryMax: n}
 	}
 	if q.Has("gen") {
 		raw := q.Get("gen")
@@ -624,6 +671,18 @@ func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 // (#214 item 1). Seed, instance and sidecar share all of it.
 func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) error {
 	return sliceTier(ctx, s.Systemctl, host, tier)
+}
+
+// lockSliceWrites takes host's slice lock and returns its unlock. It is
+// held for one host at a time and never across a unit start or a wait:
+// /size holds it across its write and read-back, /parent across its one
+// set-property. Nothing takes cmdLocks, legacyMu, genMu or the egress
+// asserter's lock while holding it.
+func (s *Server) lockSliceWrites(host string) func() {
+	m, _ := s.sliceLocks.LoadOrStore(SliceName(host), new(sync.Mutex))
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // sliceTier is setTier's one systemctl call, shared with the claim launch.
@@ -710,6 +769,12 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	// The egress allow is asserted whether or not the tier was left to
+	// the generation owner (#328).
+	if err := s.Egress.AssertStart(ctx, req.host); err != nil {
+		http.Error(w, "egress: "+err.Error(), http.StatusBadGateway)
+		return
+	}
 	// Never submitted once cancelled (#292): a /stop of this host cancels
 	// the attempt before it joins it, and the client may have gone.
 	if err := ctx.Err(); err != nil {
@@ -783,6 +848,10 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.setTier(ctx, req.host, req.tier); err != nil {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if err := s.Egress.AssertStart(ctx, req.host); err != nil {
+		http.Error(w, "egress: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/svcrole"
@@ -203,6 +204,49 @@ func TestClaimLostAfterResolutionWritesNothing(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "app region bab/racy") {
 		t.Fatalf("a lost claim logged a region line: %s", logs.String())
+	}
+
+	// Astra plan R4-1: the create-time clear rechecks inside the policy
+	// lock. A paused create (A, past its HasAppIn check) must not clear the
+	// policy an operator granted the app that took the name meanwhile (B).
+	// Fails if the clear runs on the stale existence check.
+	//
+	// B's grant passes the door's fleet check (ruling 8) only where every
+	// box publishes its addresses, as a current box does; the region
+	// fixture's files predate addrs, and an older box refuses every grant.
+	current := eligibleBox
+	current.addrs = []string{"5.6.7.8"}
+	ie := edgeJSON("ie-box", "5.6.7.8", "eu-west-1", "", current)
+	current.addrs = []string{"1.2.3.4"}
+	setEdges(t, fx, map[string]string{"ie-box": ie, "uk-box": edgeJSON("uk-box", "1.2.3.4", "eu-west-2", "uk", current)})
+	var (
+		entered bool
+		wB      []byte
+	)
+	fx.srv.beforeClaimInsert = func() {
+		if entered {
+			return // B's own create passing the same seam
+		}
+		entered = true
+		if st, out := postJSON(t, newAppURL(fx), map[string]string{"name": "racy2", "region": "uk"}, token); st != http.StatusOK {
+			t.Errorf("B's create = %d %v", st, out)
+			return
+		}
+		if st, _, out := policyReq(t, fx, http.MethodPut, "racy2", token, `{"egress_allow":["10.0.5.20"]}`, policyCreate); st != http.StatusOK {
+			t.Errorf("B's policy PUT = %d %s", st, out)
+			return
+		}
+		wB = policyObject(t, fx, "racy2")
+	}
+	if st, _ := postJSON(t, newAppURL(fx), map[string]string{"name": "racy2", "region": "uk"}, token); st != http.StatusConflict {
+		t.Fatalf("A's create of racy2 = %d, want 409", st)
+	}
+	if got := policyObject(t, fx, "racy2"); wB == nil || !bytes.Equal(got, wB) {
+		t.Fatalf("the policy at %s = %s, want B's %s", apppolicy.Key(fx.sqid, "racy2"), got, wB)
+	}
+	var rows int
+	if err := fx.st.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ?`, OpsAccountID, "racy2").Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("racy2 rows = %d %v, want exactly one", rows, err)
 	}
 }
 

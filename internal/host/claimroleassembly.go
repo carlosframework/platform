@@ -119,8 +119,8 @@ type claimIsolatedLaunch struct {
 // the host's instance directory, and a platform tier.
 func claimIsolatedPaths(roots map[string]string, host string, in ClaimLaunchInputs) (claimIsolatedLaunch, error) {
 	data := roots["data"]
-	if !filepath.IsAbs(data) || !provision.ValidHostShape(host) || !filepath.IsAbs(in.DBPath) || filepath.Clean(in.DBPath) != in.DBPath ||
-		(in.Limit.MemoryMax != cgroup.TierDefault.MemoryMax && in.Limit.MemoryMax != cgroup.TierChildren.MemoryMax) {
+	_, sized := cgroup.SizeOf(cgroup.Limit{MemoryMax: in.Limit.MemoryMax})
+	if !filepath.IsAbs(data) || !provision.ValidHostShape(host) || !filepath.IsAbs(in.DBPath) || filepath.Clean(in.DBPath) != in.DBPath || !sized {
 		return claimIsolatedLaunch{}, hostbox.ErrRoleLaunchShape
 	}
 	dir := provision.InstanceDir(data, host)

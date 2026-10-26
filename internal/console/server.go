@@ -37,6 +37,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/dnsrec"
@@ -524,6 +525,13 @@ type Config struct {
 	// struct. "" is legal — a local CARLOS_DEPLOYMENT_DIR deployment has no
 	// bucket name to draw — and simply draws no bucket node.
 	Bucket string
+	// PolicyLease acquires the app policy writer lease in Bucket
+	// (policylease.go, ruling 10): ProductionPolicyLeaser when Bucket is set.
+	// With Bucket set and this nil, every policy write refuses 503; with
+	// Bucket "" the console is the sole writer and this is never called.
+	PolicyLease PolicyLeaser
+	// PolicyLeaseTTL is the writer lease's TTL; 0 is lease.LeaseTTL.
+	PolicyLeaseTTL time.Duration
 	// RegionHA is CARLOS_REGION_HA as strconv.ParseBool reads it (region HA
 	// spec 1 §8 step 2): with it off the console chooses no executor at
 	// create and relocation has no console half. A deployment fact, on
@@ -1009,6 +1017,44 @@ type Server struct {
 	// under doorPublishMu, so the zero Server needs no setup.
 	doorPublishMu sync.Mutex
 	doorPublish   map[string]*sync.Mutex
+	// The app policy writer lease (policylease.go). policyLeaseMu serializes
+	// acquisition and is held across it. policyStateMu guards the rest and is
+	// never held across I/O, so policyHeld, policyAttempt and
+	// ReleasePolicyWriter never wait on an acquisition: policyN is the last
+	// holding's number, policyCur the current holding (nil when none),
+	// policyAcquiring the acquisition in flight, policyStopping set for good
+	// by ReleasePolicyWriter. policyLog is a test seam (nil: log.Printf), and
+	// so is policyAttemptEnding, run inside an attempt's cancel between its
+	// two steps (nil in production). The zero Server needs no setup.
+	policyLeaseMu       sync.Mutex
+	policyStateMu       sync.Mutex
+	policyN             uint64
+	policyCur           *policyHold
+	policyAcquiring     *policyAcquisition
+	policyStopping      bool
+	policyLog           func(format string, args ...any)
+	policyAttemptEnding func()
+	// The app policy door (apipolicy.go). Each app's policy mutex is the
+	// store's (Store.AppPolicyLock, apppolicy_names.go), so the paths that
+	// free a name share it with the door and the re-sign pass. policySynced
+	// is, per app, the number of the last writer holding that chose a base
+	// for it, under policySyncedMu: an app not yet touched in the current
+	// holding builds on the bucket's record when another console may have
+	// written it (ruling 10). policyAfterBase is a TEST SEAM (nil in
+	// production), called right after policyBase returns in a write or a
+	// re-sign, so a test can pause a writer that has read its base.
+	// policyBeforeLock is a TEST SEAM too (nil in production), called by
+	// the PUT door after it found the app and before it takes the lock.
+	// policyListedN, under policyStateMu, is the holding the re-sign pass
+	// last listed control/app-policy/ in (0: not holding, never counted);
+	// policyDiscovered, also under policyStateMu, is every listed
+	// {sqid, app} with no row that no pass has processed yet.
+	policySyncedMu   sync.Mutex
+	policySynced     map[string]uint64
+	policyAfterBase  func(sqid, app string)
+	policyBeforeLock func(sqid, app string)
+	policyListedN    uint64
+	policyDiscovered map[[2]string]bool
 	// sendApp is how the alert watcher (alertwatch.go) delivers keymail:
 	// km.SendApp in production, a capture in tests. A field rather than a
 	// direct call so an alertPass assertion needs no keymail server.
@@ -1176,6 +1222,15 @@ type Server struct {
 	// plus one Get per edges file behind every row of every listing. Zero
 	// value is ready to use.
 	edgeFold edgeFoldCache
+	// egressAddrs is the box addresses read from control/edges/, each file
+	// kept under its ETag (edgesfile.AddrCache): the egress grant check
+	// (egressfleet.go) re-reads only a file that changed. Zero value is
+	// ready to use.
+	egressAddrs edgesfile.AddrCache
+	// egressReport is the fleet-address report's memory (egressfleet.go):
+	// its schedule, its last findings and its alert slots. Zero value is
+	// ready to use.
+	egressReport egressReportState
 	// edgeProof is the mesh-key cache and the seen latch behind clientIP's
 	// loopback check (edgeproof.go). Zero value is ready to use.
 	edgeProof edgeProofState
@@ -4410,15 +4465,24 @@ func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
 type claimOutcome int
 
 const (
-	claimOK                claimOutcome = iota
-	claimInvalid                        // not a ValidApp name
-	claimReserved                       // the literal name the console's own routes shadow (e.g. "new")
-	claimTaken                          // any flavour of "not free" — table row, grant, bucket objects, lost race
-	claimCheckFailed                    // a database lookup failed
-	claimStoreFailed                    // the release-store listing failed
-	claimCreateFailed                   // the insert itself failed
-	claimApexHeld                       // another app already holds the name's platform apex (apex.go)
-	claimTemporaryReserved              // a tmp- name at a permanent door (temporary static sites spec ruling 7)
+	claimOK                  claimOutcome = iota
+	claimInvalid                          // not a ValidApp name
+	claimReserved                         // the literal name the console's own routes shadow (e.g. "new")
+	claimTaken                            // any flavour of "not free" — table row, grant, bucket objects, lost race
+	claimCheckFailed                      // a database lookup failed
+	claimStoreFailed                      // the release-store listing failed
+	claimCreateFailed                     // the insert itself failed
+	claimApexHeld                         // another app already holds the name's platform apex (apex.go)
+	claimTemporaryReserved                // a tmp- name at a permanent door (temporary static sites spec ruling 7)
+	claimPolicyClearFailed                // an earlier app's policy at the name's key could not be cleared (#328, #329)
+	claimPolicyWriterRefused              // the create could not take the policy writer holding (another console holds it)
+)
+
+// Create door copy (collected for review in plan Task 15): the create-time
+// clear of an earlier app's policy failed, so nothing was created.
+const (
+	appCreatePolicyClearMsg   = "an earlier app's instance policy under this name could not be cleared, so nothing was created. try again, or ask an operator to delete %s from the deployment bucket"
+	appCreatePolicyClearFlash = "Could not clear an earlier app's instance policy under this name, so nothing was created. Please try again."
 )
 
 // normalizeAppName is the one normalization both claim doors apply before
@@ -4538,6 +4602,13 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 //
 // held is set only with claimApexHeld: who holds the name's platform apex, so
 // a door can say so without asking again.
+//
+// Before the row is inserted, createClaimAppRow clears an earlier app's policy
+// at the name's key (#328, #329). A clear that failed (an unreadable key
+// included) is claimPolicyClearFailed; a create over a policy object that
+// could not take the policy writer holding is claimPolicyWriterRefused, and
+// for that outcome alone the second value is the refusal's message, not a
+// placement. A name with no policy object takes no holding at all.
 //
 // A zero expiresAt is the permanent claim every existing door makes, and it
 // refuses a tmp- name: nothing permanent may be created in that namespace
@@ -4660,6 +4731,14 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 		return st.CreateAppInRegion(acct.ID, name, addr, region, source, time.Now())
 	})
 	if err != nil {
+		var refused policyWriterRefused
+		switch {
+		case errors.As(err, &refused):
+			return claimPolicyWriterRefused, refused.ref.Msg, nil
+		case errors.Is(err, errAppPolicyClear):
+			log.Printf("console: claim %s/%s: %v", acct.Sqid, name, err)
+			return claimPolicyClearFailed, "", nil
+		}
 		return claimCreateFailed, "", nil
 	}
 	if !created { // lost a claim race after the checks
@@ -4693,6 +4772,45 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 		}
 	}
 	return claimOK, placed, nil
+}
+
+// errAppPolicyClear is a create-time clear that failed: an earlier app's
+// policy object at the name's key is still there (or may be), so the create
+// inserts no row (spec §3 "before the name is usable").
+var errAppPolicyClear = errors.New("console: an earlier app's policy could not be cleared")
+
+// appPolicyPresent reads the name's policy key. Only confirmed absence is
+// false; an error reading the key is errAppPolicyClear, so a create that
+// cannot tell fails closed as a failed clear.
+func (s *Server) appPolicyPresent(ctx context.Context, acct *Account, app string) (bool, error) {
+	key := apppolicy.Key(acct.Sqid, app)
+	if _, _, err := s.cfg.Releases.Get(ctx, key); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("%w: read %s: %w", errAppPolicyClear, key, err)
+	}
+	return true, nil
+}
+
+// clearAppPolicy deletes an earlier app's policy at the name's key. It reads
+// first: deployments built from infra/modules/region-host deny
+// s3:DeleteObject across the deployment bucket, and a delete is sent even for
+// an absent key, so confirmed absence sends no delete (Astra plan R5-1). A
+// present object is deleted as the app's "app-policy-clear" mutation; any
+// failure, an access-denied delete included, is errAppPolicyClear. Under
+// claims a failed delete is an issued effect: it settles uncertain and leaves
+// the name's admission closed, so later creates of the name fail closed until
+// claim recovery covers it (a follow-up for claim activation).
+func (s *Server) clearAppPolicy(ctx context.Context, acct *Account, app string) error {
+	if present, err := s.appPolicyPresent(ctx, acct, app); err != nil || !present {
+		return err
+	}
+	if err := s.appMutation(ctx, acct, app, "app-policy-clear", func(ctx context.Context) error {
+		return apppolicy.Delete(ctx, s.cfg.Releases, acct.Sqid, app)
+	}); err != nil {
+		return fmt.Errorf("%w: %w", errAppPolicyClear, err)
+	}
+	return nil
 }
 
 // handleNewAppForm is the create-app page; the claim itself stays on
@@ -4743,8 +4861,9 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The browser door never places at create time, so the second return
-	// (what actually stuck) is always "" here and there is nothing to echo
-	// it to — this form has no placement concept at all.
+	// (what actually stuck) is "" here and there is nothing to echo it to —
+	// this form has no placement concept at all. With
+	// claimPolicyWriterRefused it is the refusal's message instead.
 	defer s.planLock(acct)()
 	if err := s.checkCreateApp(r.Context(), acct, name); err != nil {
 		var planCap *planCapError
@@ -4756,7 +4875,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("Could not create the app. Please try again.")
 		return
 	}
-	outcome, _, held := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner, rq)
+	outcome, msg, held := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner, rq)
 	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
@@ -4774,6 +4893,10 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("Could not check the release store. Please try again.")
 	case claimCreateFailed:
 		fail("Could not create the app. Please try again.")
+	case claimPolicyClearFailed:
+		fail(appCreatePolicyClearFlash)
+	case claimPolicyWriterRefused:
+		fail(msg)
 	case claimOK:
 		detail := "created app " + name
 		if s.appRegionsOn() {

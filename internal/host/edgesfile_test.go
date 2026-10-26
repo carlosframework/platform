@@ -6,11 +6,13 @@ import (
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -324,7 +326,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 		t.Fatalf("generation %q is not RFC3339: %v", probe.Generation, err)
 	}
 
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
@@ -367,7 +369,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
@@ -386,7 +388,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
@@ -940,7 +942,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 	if err := json.Unmarshal(got, &probe); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body (placement set) =\n%s\nwant\n%s", got, want)
@@ -1626,6 +1628,221 @@ func TestEdgesFileQuietBoxStaysFreshOnTimedPassesOnlyWithRegionHA(t *testing.T) 
 	}
 }
 
+// addrsReader is a box-address reader that answers what it holds now.
+type addrsReader struct {
+	mu  sync.Mutex
+	out []netip.Prefix
+	err error
+}
+
+func (a *addrsReader) set(err error, prefixes ...string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.out, a.err = nil, err
+	for _, p := range prefixes {
+		a.out = append(a.out, netip.MustParsePrefix(p))
+	}
+}
+
+func (a *addrsReader) read() ([]netip.Prefix, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.out), a.err
+}
+
+// What procfs answers on a box (instancectl.LocalAddresses over a
+// fib_trie and if_inet6 like hardening_test.go's): loopback's range and
+// address, the interface address once from each routing table, and the v6
+// loopback and link-local addresses.
+var fibTrieBox = []string{"127.0.0.0/8", "127.0.0.1/32", "10.0.1.5/32", "10.0.1.5/32", "::1/128", "fe80::1/128"}
+
+func TestBoxAddrsDropsLoopback(t *testing.T) {
+	t.Parallel()
+	r := &addrsReader{}
+	r.set(nil, fibTrieBox...)
+	if got := boxAddrs(r.read); !slices.Equal(got, []string{"10.0.1.5", "fe80::1"}) {
+		t.Errorf("boxAddrs = %q", got)
+	}
+	// A wider LOCAL range is published as a prefix; the order is by address.
+	r.set(nil, "fd00:5::20/128", "10.0.9.0/24", "127.0.0.1/32", "10.0.1.5/32")
+	if got := boxAddrs(r.read); !slices.Equal(got, []string{"10.0.1.5", "10.0.9.0/24", "fd00:5::20"}) {
+		t.Errorf("boxAddrs = %q", got)
+	}
+	// Loopback alone is nothing to publish, which is not a failed read.
+	r.set(nil, "127.0.0.0/8", "127.0.0.1/32", "::1/128")
+	if got := boxAddrs(r.read); got == nil || len(got) != 0 {
+		t.Errorf("loopback only: boxAddrs = %#v, want an empty list", got)
+	}
+	r.set(errors.New("no fib_trie"))
+	if got := boxAddrs(r.read); got != nil {
+		t.Errorf("failed read: boxAddrs = %#v, want nil", got)
+	}
+	if got := boxAddrs(nil); got != nil {
+		t.Errorf("no reader: boxAddrs = %#v, want nil", got)
+	}
+}
+
+// addrs is part of the change gate: the same routes with a different
+// address list write the file again, the same list writes nothing, and a
+// restart's seeded gate carries the list through.
+func TestEdgesFileAddrsInTheGate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := &putCountingStore{Store: release.NewDirStore(t.TempDir())}
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	r := &addrsReader{}
+	r.set(nil, fibTrieBox...)
+	ident := edgesFile{Box: "annie"}
+	var last []byte
+	for i := 0; i < 2; i++ {
+		if err := edgesFileWriteClaims(ctx, st, reg, ident, "1.2.3.4", &last, true, nil, false, nil, r.read); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st.puts != 1 {
+		t.Fatalf("puts = %d, want 1: an unchanged address list is not a reason to write", st.puts)
+	}
+	r.set(nil, "10.0.1.6/32")
+	if err := edgesFileWriteClaims(ctx, st, reg, ident, "1.2.3.4", &last, false, nil, false, nil, r.read); err != nil {
+		t.Fatal(err)
+	}
+	if st.puts != 2 {
+		t.Fatalf("puts = %d, want 2: a changed address list must be published", st.puts)
+	}
+	if f := readEdgesFile(t, st, "annie"); !slices.Equal(f.Addrs, []string{"10.0.1.6"}) {
+		t.Fatalf("published addrs = %q", f.Addrs)
+	}
+	// A restart with the same addresses writes nothing, an empty list
+	// included.
+	for _, addrs := range [][]string{{"10.0.1.6/32"}, {"127.0.0.1/32"}} {
+		r.set(nil, addrs...)
+		if err := edgesFileWriteClaims(ctx, st, reg, ident, "1.2.3.4", &last, false, nil, false, nil, r.read); err != nil {
+			t.Fatal(err)
+		}
+		puts := st.puts
+		seeded := seedEdgesFileGate(ctx, st, "annie")
+		if err := edgesFileWriteClaims(ctx, st, reg, ident, "1.2.3.4", &seeded, false, nil, false, nil, r.read); err != nil {
+			t.Fatal(err)
+		}
+		if st.puts != puts {
+			t.Fatalf("%v: a restart rewrote an unchanged file", addrs)
+		}
+	}
+}
+
+// Review Focus 5: a box with no non-loopback address publishes "addrs":[],
+// and a box whose procfs read fails publishes "addrs":null, which the
+// console's reader takes as lacking.
+func TestEdgesFileAddrsEmptyAndUnreadable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	s := release.NewDirStore(t.TempDir())
+	write := func(box string, r *addrsReader) string {
+		t.Helper()
+		var last []byte
+		if err := edgesFileWriteClaims(ctx, s, reg, edgesFile{Box: box}, "203.0.113.10", &last, false, nil, false, nil, r.read); err != nil {
+			t.Fatal(err)
+		}
+		body, _, err := s.Get(ctx, edgesFileKey(box))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var probe struct {
+			Generation string `json:"generation"`
+		}
+		if err := json.Unmarshal(body, &probe); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Replace(string(body), probe.Generation, "GEN", 1)
+	}
+	const head = `{"v":1,"box":"%s","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"seeds_protocol":0,`
+	const tail = `,"generation":"GEN","hosts":{"app.example.com":{"role":"home","platform":false}}}`
+
+	r := &addrsReader{}
+	r.set(nil, "127.0.0.0/8", "127.0.0.1/32", "::1/128")
+	if got, want := write("annie", r), strings.Replace(head, "%s", "annie", 1)+`"addrs":[]`+tail; got != want {
+		t.Errorf("no non-loopback address:\n%s\nwant\n%s", got, want)
+	}
+	r.set(errors.New("open /proc/net/fib_trie: permission denied"))
+	if got, want := write("betty", r), strings.Replace(head, "%s", "betty", 1)+`"addrs":null`+tail; got != want {
+		t.Errorf("failed read:\n%s\nwant\n%s", got, want)
+	}
+	r.set(nil, fibTrieBox...)
+	if got, want := write("carla", r), strings.Replace(head, "%s", "carla", 1)+`"addrs":["10.0.1.5","fe80::1"]`+tail; got != want {
+		t.Errorf("addresses:\n%s\nwant\n%s", got, want)
+	}
+
+	// The console's reader: an empty list is a box with nothing to
+	// publish, null is a box lacking.
+	inv, err := edgesfile.ReadAddrs(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := inv.Boxes["annie"]; !ok || len(got) != 0 {
+		t.Errorf("annie = %v, %v; want present and empty", got, ok)
+	}
+	if !slices.Equal(inv.Missing, []string{"betty"}) || len(inv.Unreadable) != 0 {
+		t.Errorf("Missing = %v, Unreadable = %v", inv.Missing, inv.Unreadable)
+	}
+	if h, ok := inv.Holder(netip.MustParseAddr("fe80::1")); !ok || h != "carla" {
+		t.Errorf("Holder(fe80::1) = %q, %v", h, ok)
+	}
+}
+
+// The box-side request budget (spec §3a): a day of the loop's passes
+// (288, one per five minutes) with the routes and the addresses unchanged
+// makes exactly the requests the same passes make with no addresses
+// published at all, with or without headroom. A changed address adds one
+// write: putReplacing's read of the ETag and its Put.
+func TestEdgesFileAddrsAddNoRequests(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	day := func(ident edgesFile, read func() ([]netip.Prefix, error)) []string {
+		st := &egressCountingStore{Store: release.NewDirStore(t.TempDir())}
+		var last []byte
+		for i := 0; i < 288; i++ {
+			if err := edgesFileWriteClaims(ctx, st, reg, ident, "1.2.3.4", &last, i%2 == 0, nil, false, nil, read); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return slices.Clone(st.seen)
+	}
+	r := &addrsReader{}
+	r.set(nil, fibTrieBox...)
+	for _, ident := range []edgesFile{
+		{Box: "annie"},
+		{Box: "annie", Capabilities: []string{capRegionHA1}, Headroom: &edgeHeadroom{MemFreeMiB: 100, MemTotalMiB: 1000}},
+	} {
+		without, with := day(ident, nil), day(ident, r.read)
+		if !slices.Equal(with, without) {
+			t.Errorf("headroom %v: with addrs %d requests %v, without %d %v", ident.Headroom != nil, len(with), with, len(without), without)
+		}
+	}
+
+	st := &egressCountingStore{Store: release.NewDirStore(t.TempDir())}
+	var last []byte
+	pass := func() {
+		t.Helper()
+		if err := edgesFileWriteClaims(ctx, st, reg, edgesFile{Box: "annie"}, "1.2.3.4", &last, false, nil, false, nil, r.read); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass()
+	before := st.total()
+	pass()
+	r.set(nil, "10.0.1.6/32")
+	pass()
+	pass()
+	if got, want := st.seen[before:], []string{"GET " + edgesFileKey("annie"), "PUT " + edgesFileKey("annie")}; !slices.Equal(got, want) {
+		t.Errorf("a changed address made %v, want %v", got, want)
+	}
+}
+
 // ---- the lifetime pair (self-serve moves plan 1, Task 8) -------------------
 
 // lifetimeRow upserts a ready relocatable instance at the lifetime pair
@@ -1648,7 +1865,7 @@ func publishLifetimes(t *testing.T, reg *registry.Registry, box string, claims *
 	}
 	st := release.NewDirStore(t.TempDir())
 	var last []byte
-	if err := edgesFileWriteClaims(context.Background(), st, reg, edgesFile{Box: box, BoxID: box}, "1.2.3.4", &last, false, claims, lifetimes, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), st, reg, edgesFile{Box: box, BoxID: box}, "1.2.3.4", &last, false, claims, lifetimes, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	body, _, err := st.Get(context.Background(), edgesFileKey(box))
@@ -1986,11 +2203,12 @@ func TestEdgesFileLoopTakesTheJudgesLifetimesSwitch(t *testing.T) {
 		if !ok {
 			return
 		}
-		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "edgesFileWriteClaims" || len(call.Args) < 2 {
+		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "edgesFileWriteClaims" || len(call.Args) < 3 {
 			return
 		}
-		// The lifetimes argument comes just before the asset policy.
-		if a, ok := call.Args[len(call.Args)-2].(*ast.Ident); ok && a.Name == "lifetimes" {
+		// The lifetimes argument comes just before the asset policy and the
+		// box-address reader.
+		if a, ok := call.Args[len(call.Args)-3].(*ast.Ident); ok && a.Name == "lifetimes" {
 			passed = true
 		}
 	})
@@ -2013,4 +2231,139 @@ func inspectFunc(t *testing.T, file, fn string, visit func(ast.Node)) {
 		}
 	}
 	t.Fatalf("%s: no func %s", file, fn)
+}
+
+// ---- the box's memory total (instance sizes plan 3, Task 8) ----------------
+
+// box_mem_total_mib is published at the top level with region HA off (no
+// headroom), so the console's size door can judge a size against the box
+// without waiting on region HA (ruling C3: the nested headroom total is a
+// different field, published only with headroom).
+func TestEdgesFilePublishesBoxMemTotal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := release.NewDirStore(t.TempDir())
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	if err := edgesFileWriteClaims(ctx, st, reg, edgesFile{Box: "annie", BoxMemTotalMiB: 3884}, "1.2.3.4", &last, false, nil, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := st.Get(ctx, edgesFileKey("annie"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(top["box_mem_total_mib"]); got != "3884" {
+		t.Errorf("top-level box_mem_total_mib = %q, want 3884 in %s", got, body)
+	}
+	if _, ok := top["headroom"]; ok {
+		t.Errorf("region HA off published headroom: %s", body)
+	}
+
+	// An unreadable total (0) publishes no key at all.
+	var last0 []byte
+	if err := edgesFileWriteClaims(ctx, st, reg, edgesFile{Box: "betty"}, "1.2.3.4", &last0, false, nil, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err = st.Get(ctx, edgesFileKey("betty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(body, []byte("box_mem_total_mib")) {
+		t.Errorf("a 0 total was published: %s", body)
+	}
+}
+
+// The total is inside the change gate: a changed total writes again, an
+// unchanged one writes nothing, and a restart's seeded gate carries it.
+func TestEdgesFileBoxMemTotalIsInTheGate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := &putCountingStore{Store: release.NewDirStore(t.TempDir())}
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	pass := func(total int64) {
+		t.Helper()
+		if err := edgesFileWriteClaims(ctx, st, reg, edgesFile{Box: "annie", BoxMemTotalMiB: total}, "1.2.3.4", &last, false, nil, false, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass(3884)
+	pass(3884)
+	if st.puts != 1 {
+		t.Fatalf("puts = %d, want 1: an unchanged total is not a reason to write", st.puts)
+	}
+	pass(7820)
+	if st.puts != 2 {
+		t.Fatalf("puts = %d, want 2: a changed total must be published", st.puts)
+	}
+	if f := readEdgesFile(t, st, "annie"); f.BoxMemTotalMiB != 7820 {
+		t.Fatalf("published total = %d, want 7820", f.BoxMemTotalMiB)
+	}
+	pass(7820)
+	if st.puts != 2 {
+		t.Fatalf("puts = %d, want 2: an unchanged total is not a reason to write", st.puts)
+	}
+	last = seedEdgesFileGate(ctx, st, "annie")
+	pass(7820)
+	if st.puts != 2 {
+		t.Fatalf("puts = %d, want 2: a restart rewrote an unchanged total", st.puts)
+	}
+}
+
+// The box-side request budget for sizes (spec §3a, ruling 11), pinned: a
+// day of the loop's passes (288, one per five minutes) with the routes and
+// the total unchanged makes exactly the requests the same passes make with
+// no total published, with or without headroom. A changed total adds one
+// write: putReplacing's read of the ETag and its Put. (The activator's
+// live-size loop takes no store at all: Task 6's retrySizeLocked reads
+// a.Routes, the local registry.)
+func TestSizesAddNoBoxStoreRequests(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	day := func(ident edgesFile) []string {
+		st := &egressCountingStore{Store: release.NewDirStore(t.TempDir())}
+		var last []byte
+		for i := 0; i < 288; i++ {
+			if err := edgesFileWriteClaims(ctx, st, reg, ident, "1.2.3.4", &last, i%2 == 0, nil, false, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return slices.Clone(st.seen)
+	}
+	for _, without := range []edgesFile{
+		{Box: "annie"},
+		{Box: "annie", Capabilities: []string{capRegionHA1}, Headroom: &edgeHeadroom{MemFreeMiB: 100, MemTotalMiB: 1000}},
+	} {
+		with := without
+		with.BoxMemTotalMiB = 3884
+		w, wo := day(with), day(without)
+		if !slices.Equal(w, wo) {
+			t.Errorf("headroom %v: with the total %d requests %v, without %d %v", without.Headroom != nil, len(w), w, len(wo), wo)
+		}
+	}
+
+	st := &egressCountingStore{Store: release.NewDirStore(t.TempDir())}
+	var last []byte
+	pass := func(total int64) {
+		t.Helper()
+		if err := edgesFileWriteClaims(ctx, st, reg, edgesFile{Box: "annie", BoxMemTotalMiB: total}, "1.2.3.4", &last, false, nil, false, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass(3884)
+	before := st.total()
+	pass(3884)
+	pass(7820)
+	pass(7820)
+	if got, want := st.seen[before:], []string{"GET " + edgesFileKey("annie"), "PUT " + edgesFileKey("annie")}; !slices.Equal(got, want) {
+		t.Errorf("a changed total made %v, want %v", got, want)
+	}
 }

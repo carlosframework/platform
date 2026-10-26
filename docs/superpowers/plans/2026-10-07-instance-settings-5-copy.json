@@ -55,7 +55,7 @@
     {
       "id": "settings.cli.docs-instances-set",
       "file": "internal/updatewords/words_surfaces.go",
-      "text": "Sets how one instance takes new builds: auto or manual updates, the channel, a major version to stay on (stable only), or an exact build to pin. An empty value clears a setting, so the app's default applies again."
+      "text": "Sets how one instance takes new builds: auto or manual updates, the channel, a major version to stay on (stable only), or an exact build to pin. An empty value clears an update setting, so the app's default applies again. System operators can also give the instance its own size with `--size`; `--size default` clears it."
     },
     {
       "id": "settings.cli.docs-instances-update",
@@ -130,7 +130,7 @@
     {
       "id": "settings.cli.set-usage",
       "file": "internal/updatewords/words_surfaces.go",
-      "text": "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>]   (an empty value clears)"
+      "text": "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>] [--size small|standard|large|xlarge|default] (an empty value clears an update setting)"
     },
     {
       "id": "settings.cli.update-done",

@@ -139,6 +139,12 @@ func SliceName(host string) string {
 	return "carlos-instances-" + Escape(provision.InstanceID(host)) + ".slice"
 }
 
+// SliceControlGroup is host's slice as a path under the cgroup root
+// (carlos.slice/carlos-instances.slice/<slice>), for a cgroupfs read.
+func SliceControlGroup(host string) string {
+	return path.Join(parentSlices, SliceName(host))
+}
+
 // RunUnitControlGroup is the host's run unit cgroup, relative to the
 // cgroup root: <parentSlices>/<SliceName>/<UnitName(RoleRun)>. The offline
 // move round reads the host's slice from it. It was ClaimUnitControlGroup

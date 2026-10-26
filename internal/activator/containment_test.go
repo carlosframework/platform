@@ -14,6 +14,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -48,6 +49,85 @@ func (f fakeGenControl) ResetGen(_ context.Context, host string, n uint64) error
 func (f fakeGenControl) Parent(_ context.Context, host string, max int64) error {
 	f.rec(fmt.Sprintf("parent %s %d", host, max))
 	return nil
+}
+
+// fakeSizeControl is fakeGenControl plus root's /size verb (Task 6, Astra
+// plan R8-2): a separate interface, as GenControl's method set has none.
+type fakeSizeControl struct {
+	fakeGenControl
+	rb  instancectl.SizeReadBack
+	err error
+}
+
+func (f fakeSizeControl) Size(_ context.Context, host, size string) (instancectl.SizeReadBack, error) {
+	f.rec(fmt.Sprintf("size %s %s", host, size))
+	return f.rb, f.err
+}
+
+// The exec backend sizes a nested host only through SizeControl, never
+// GenControl, naming the host and the size alone (no memory, no
+// generation: ruling 12), and refuses every other layout and a channel
+// without the verb before any call (Astra plan R8-2).
+func TestExecBackendSizesThroughSizeControl(t *testing.T) {
+	t.Parallel()
+	large, _ := cgroup.SizeByName("large")
+	rb := instancectl.SizeReadBack{SliceMemoryMax: 1 << 29, CPUQuotaPercent: 200, CPUWeight: 100, IOWeight: 100}
+	ctx := context.Background()
+
+	ctl := &fakeControl{}
+	b, rt := nestedBackend(t, ctl, &fakeUnit{})
+	b.Control = fakeSizeControl{fakeGenControl: fakeGenControl{ctl}, rb: rb}
+	got, err := b.ResizeLive(ctx, rt, large)
+	if err != nil || got != rb {
+		t.Fatalf("ResizeLive = %+v, %v; want %+v", got, err, rb)
+	}
+	if calls, want := strings.Join(ctl.calls, "\n"), "size h.example.com large"; calls != want {
+		t.Fatalf("calls:\n%s\nwant:\n%s", calls, want)
+	}
+
+	refused := func(name string, b *ExecBackend, rt registry.Route, ctl *fakeControl) {
+		t.Helper()
+		before := len(ctl.calls)
+		if _, err := b.ResizeLive(ctx, rt, large); !errors.Is(err, errSizeNotLive) {
+			t.Errorf("%s: ResizeLive = %v, want errSizeNotLive", name, err)
+		}
+		if len(ctl.calls) != before {
+			t.Errorf("%s: calls %v, want none", name, ctl.calls[before:])
+		}
+	}
+
+	// A channel with the generation verbs but no size verb.
+	ctl2 := &fakeControl{}
+	b2, rt2 := nestedBackend(t, ctl2, &fakeUnit{})
+	b2.Control = fakeGenControl{ctl2}
+	refused("no size verbs", b2, rt2, ctl2)
+
+	// A fenced row (a layout migration in flight).
+	ctl3 := &fakeControl{}
+	b3, rt3 := nestedBackend(t, ctl3, &fakeUnit{})
+	b3.Control = fakeSizeControl{fakeGenControl: fakeGenControl{ctl3}, rb: rb}
+	b3.LayoutFacts.Journal = func(string) bool { return true }
+	if l, _ := Classify(rt3, b3.layoutInputs()); l != LayoutFenced {
+		t.Fatalf("the fenced fixture classifies as %q", l)
+	}
+	refused("fenced", b3, rt3, ctl3)
+
+	// A flat row: no root slice to size.
+	ctl4 := &fakeControl{}
+	b4 := testExecBackend(t)
+	b4.Control = fakeSizeControl{fakeGenControl: fakeGenControl{ctl4}, rb: rb}
+	flatSock, _ := b4.layoutInputs().sockets("flat.example.com")
+	rt4 := registry.Route{Host: "flat.example.com", Kind: "instance", Hibernate: true, Socket: flatSock,
+		DBPath: provision.DefaultDBPath(b4.DataDir, "flat.example.com")}
+	if l, _ := Classify(rt4, b4.layoutInputs()); l != LayoutFlat {
+		t.Fatalf("the flat fixture classifies as %q", l)
+	}
+	refused("flat", b4, rt4, ctl4)
+
+	// No control channel at all.
+	b5, rt5 := nestedBackend(t, &fakeControl{}, &fakeUnit{})
+	b5.Control = nil
+	refused("no channel", b5, rt5, &fakeControl{})
 }
 
 func TestPlaceForIsSingleLevelWithContainmentOff(t *testing.T) {

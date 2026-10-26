@@ -36,6 +36,12 @@ import (
 // re-read and retry; they never overwrite blind.
 var ErrCASConflict = errors.New("store: compare-and-swap conflict")
 
+// ErrRefused is a store that would not answer for a key, told apart from
+// the key being absent: a door that refuses the read, or an older edge that
+// has no such path. A store that cannot tell the two apart never returns it.
+// Callers treat it as unknown, never as "no object".
+var ErrRefused = errors.New("store: refused")
+
 // Store is the deployment bucket. Get's not-found is os.ErrNotExist-wrapped
 // so callers use errors.Is; Put with ifMatch "" is create-only
 // (If-None-Match: *), non-empty is replace-only (If-Match: <etag>), and a

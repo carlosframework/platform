@@ -444,8 +444,9 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	}
 	var (
 		e         *actEntry
-		rt        registry.Route
-		incumbent Gen // the current generation at admission, for its tier
+		rt        registry.Route // the successor's: the size column the size pass last read
+		wakeRt    registry.Route // the entry's own, as it woke
+		incumbent Gen            // the current generation at admission, for its tier
 	)
 	// Step 1: the checks and joining the set, inside the selected work. Only
 	// the registration runs there. A claims-on spawn re-enters the work
@@ -473,7 +474,10 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		// failed and awaits the sweep's retry (final review F11): an overlap
 		// raising it again now could have that retry lower it under the
 		// successor.
-		if len(e.ops.members) > 0 || e.ops.raised {
+		// A live size change in flight (#329) is refused too: it and the
+		// swap's raise and restore both write the host's slice, and the
+		// activator keeps them apart per host (spec §5.4).
+		if len(e.ops.members) > 0 || e.ops.raised || e.ops.resizing {
 			return errSwapBusy
 		}
 		// A run's unit may be starting against the incumbent right now
@@ -486,7 +490,10 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 			return errSwapBusy
 		}
 		a.addMemberLocked(e, m)
-		rt, incumbent = e.route, e.gen
+		// The successor starts from the size column the size pass last
+		// read (sizedRouteLocked), so a deploy lands a new size's memory.
+		// The entry's own route is never changed while it is awake.
+		rt, wakeRt, incumbent = a.sizedRouteLocked(e), e.route, e.gen
 		return nil
 	})
 	if err != nil {
@@ -503,9 +510,23 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	// the overlap parent, the successor's child, and the restore (leaveSet
 	// restores to the current generation's Tier).
 	if incumbent.Tier == (cgroup.Limit{}) {
-		incumbent.Tier = gb.GenTier(rt, incumbent.Build)
+		incumbent.Tier = gb.GenTier(wakeRt, incumbent.Build)
 	}
 	succTier := gb.GenTier(rt, at.Build)
+	// With an operator size the successor starts at the larger of its own
+	// effective size and the incumbent's captured tier (spec §5.4 rev 8,
+	// R1-3). That applies when the route has a size now, or when the
+	// incumbent runs at a tier other than its build's own (a size was in
+	// force at its start and has since been cleared). Memory never changes
+	// live (spec §5.4 rev 10), so the captured tier is what the incumbent
+	// runs at, and a swap is how a growth lands.
+	// The raise and the restore then never lower memory: a shrink waits for
+	// a cold start. It is conditional so that a host with no operator size
+	// keeps each artifact's own tier, byte-identical to main: a release that
+	// drops children still restores to 512 MiB at the swap.
+	if rt.Size != "" || incumbent.Tier != gb.GenTier(rt, incumbent.Build) {
+		succTier = cgroup.MaxLimit(succTier, incumbent.Tier)
+	}
 	a.mu.Lock()
 	if e.gen.N == incumbent.N {
 		e.gen.Tier = incumbent.Tier

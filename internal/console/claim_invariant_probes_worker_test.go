@@ -9,6 +9,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -204,6 +205,26 @@ var claimWorkerProbes = map[string]claimProbe{
 			var m plans.Marker
 			if !cx.bucketJSON(plans.MarkerKey(), &m) || !m.Enabled {
 				return "no enabled plans marker was published"
+			}
+			return ""
+		},
+	},
+	"worker StartEgressReport": {
+		setup: func(t *testing.T, cx *claimCase) {
+			// titogo allows 10.0.5.20, which box annie then publishes; the
+			// alert goes to the server's own sink, not process-wide state.
+			claimPolicyLease(cx)
+			if st, _, out := rawReqHeader(t, http.MethodPut, cx.ts.URL+"/api/cli/apps/bab/titogo/policy", cx.bearer,
+				`{"egress_allow":["10.0.5.20"]}`, map[string]string{"If-None-Match": "*"}); st != http.StatusOK {
+				t.Fatalf("stage the egress allow = %d %s", st, out)
+			}
+			putEdgesAddrs(t, cx.rel, "annie", []string{"10.0.5.20"})
+			cx.srv.egressReport.page = func(context.Context, string, string, string) error { return nil }
+		},
+		do: claimWorkerReply("StartEgressReport"),
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if got := cx.srv.egressConflicts()["10.0.5.20"]; got != "annie" {
+				return "the report did not find titogo's allowed 10.0.5.20 on box annie"
 			}
 			return ""
 		},

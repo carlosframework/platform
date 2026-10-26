@@ -1952,6 +1952,11 @@ func TestMovesExemptionHolds(t *testing.T) {
 func TestMovesLegacyExemptionsAreLegacy(t *testing.T) {
 	base := movesScanBaseRef(t)
 	approvedElsewhere := rootfsBuiltTexts(mustParseRootfsRecord(t))
+	// The instance policy deck's approved texts (Luna pass, 2026-10-26):
+	// IP1-40 answers main's create door in apicli.go.
+	for p := range instancePolicyApprovedPatterns(t) {
+		approvedElsewhere[p] = true
+	}
 	files := map[string]bool{}
 	for f := range movesLegacyFiles {
 		files[f] = true
