@@ -1217,9 +1217,20 @@ func TestBounceForNamesTheCause(t *testing.T) {
 	}
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
+	// BounceFor words its event before it starts the stop, so the bounce
+	// line is always first. The stop runs on its own goroutine and may log
+	// "instance stopping" before this check reads the sink (#427), so later
+	// events are allowed, but none may be a second bounce line.
 	want := fmt.Sprintf(rolloutwords.EventBounceInstance, rolloutwords.Cause(string(CauseConfig)))
-	if len(sink.msgs) != 1 || sink.msgs[0] != want {
-		t.Fatalf("events = %v, want %q", sink.msgs, want)
+	if len(sink.msgs) == 0 || sink.msgs[0] != want {
+		t.Fatalf("events = %v, want %q first", sink.msgs, want)
+	}
+	for _, msg := range sink.msgs[1:] {
+		for _, cause := range []Cause{CauseRelease, CauseInstall, CauseRetry, CauseConfig, CauseRestart} {
+			if msg == bounceText(false, cause) || msg == bounceText(true, cause) {
+				t.Fatalf("events = %v: a second bounce line %q", sink.msgs, msg)
+			}
+		}
 	}
 }
 
