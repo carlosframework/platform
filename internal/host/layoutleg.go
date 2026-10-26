@@ -9,7 +9,9 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/user"
@@ -376,13 +378,54 @@ func newLayoutPass(reg *registry.Registry, svc *activator.Service, dd string, ne
 	return p
 }
 
+// startupSweepBackoff is the wait before each retry of a failed startup
+// sweep: five tries over 15 s of waiting. startupSweepWindow bounds them
+// from the first try, so a sweep that hangs to its own deadline is not
+// tried again. Variables only so tests can shorten them.
+var (
+	startupSweepBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+	startupSweepWindow  = 20 * time.Second
+)
+
 // startActivator is the order the activator comes up in. The startup unit
 // sweep first, so nothing an earlier agent left is running. Then layout
 // recovery, which runs even when the sweep failed (completing a journal
 // is exact) and is told whether it succeeded. Then Start, so no host is
 // woken while a journal says its files are between two directories.
+//
+// A failed sweep is retried (#433): root refused the new agent's first
+// call while its view of the edge's main pid lagged the restart, and a box
+// whose sweep failed can never retake an HA host on its own (same-box
+// recovery needs the sweep). The retries all run here, before Start, so
+// no wake can begin while one is pending: a sweep stops every instance
+// unit, and it must never run after wakes may have started. They wait
+// startupSweepBackoff between tries and stop once the next try would
+// begin past startupSweepWindow from the first, or when ctx ends; then
+// the box carries on unswept, as before, and same-box recovery stays
+// refused (and alarmed by the activator) until the agent restarts. A box
+// with no control socket at all is not retried: that is not a refusal
+// that can clear.
 func startActivator(ctx context.Context, sweep func(context.Context) error, recoverLayout func(ctx context.Context, swept bool), start func()) {
+	deadline := time.Now().Add(startupSweepWindow)
 	err := sweep(ctx)
+	tries := 1
+retry:
+	for _, wait := range startupSweepBackoff {
+		if err == nil || ctx.Err() != nil || errors.Is(err, fs.ErrNotExist) || time.Now().Add(wait).After(deadline) {
+			break
+		}
+		log.Printf("agent: startup sweep try %d failed: %v; trying again in %s", tries, err, wait)
+		select {
+		case <-ctx.Done():
+			break retry
+		case <-time.After(wait):
+		}
+		err = sweep(ctx)
+		tries++
+	}
+	if err != nil && tries > 1 {
+		log.Printf("agent: startup sweep failed %d times, last: %v; serving unswept, so same-box recovery of HA hosts stays refused until the agent restarts", tries, err)
+	}
 	recoverLayout(ctx, err == nil)
 	start()
 }

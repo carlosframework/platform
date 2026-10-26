@@ -638,6 +638,98 @@ func (r *Registry) Close() error {
 	return r.sql.Close()
 }
 
+// addedColumn is one column a migration adds to an existing table: a
+// name, a type (TEXT or INTEGER) and its NOT NULL DEFAULT as SQL (the
+// empty string literal or 0). Claim marks the claim ownership columns,
+// which migrateClaimOwnership adds to routes and timers; migrate adds the
+// rest to routes.
+type addedColumn struct {
+	Name, Type, Default string
+	Claim               bool
+}
+
+// spec is the column's ADD COLUMN text: "<name> <type> NOT NULL DEFAULT <default>".
+func (c addedColumn) spec() string {
+	return c.Name + " " + c.Type + " NOT NULL DEFAULT " + c.Default
+}
+
+// routeAddedColumns is the one definition of every column a migration adds
+// to routes after the first CREATE, in the order each migration adds them:
+// migrate and migrateClaimOwnership both range over it, and a read-only
+// reader stands each one's default in for a column the agent has not
+// added yet (readCols, #433).
+var routeAddedColumns = []addedColumn{
+	{Name: "slug", Type: "TEXT", Default: "''"},
+	{Name: "addr", Type: "TEXT", Default: "''"},
+	{Name: "app", Type: "TEXT", Default: "''"},
+	{Name: "pool", Type: "TEXT", Default: "''"},
+	{Name: "region", Type: "TEXT", Default: "''"},
+	{Name: "channel", Type: "TEXT", Default: "''"},
+	{Name: "hibernate", Type: "INTEGER", Default: "0"},
+	{Name: "canary", Type: "INTEGER", Default: "0"},
+	{Name: "replication", Type: "TEXT", Default: "''"},
+	{Name: "next_due", Type: "INTEGER", Default: "0"},
+	{Name: "backing", Type: "TEXT", Default: "''"},
+	{Name: "status_named", Type: "INTEGER", Default: "0"},
+	{Name: "platform", Type: "INTEGER", Default: "0"},
+	{Name: "dns_status", Type: "TEXT", Default: "''"},
+	{Name: "dns_checked_at", Type: "INTEGER", Default: "0"},
+	{Name: "cert_expires_at", Type: "INTEGER", Default: "0"},
+	{Name: "account", Type: "TEXT", Default: "''"},
+	{Name: "environment", Type: "TEXT", Default: "''"},
+	{Name: "caps", Type: "TEXT", Default: "''"},
+	{Name: "tunnel", Type: "TEXT", Default: "''"},
+	{Name: "provisioned", Type: "INTEGER", Default: "0"},
+	{Name: "seed", Type: "TEXT", Default: "''"},
+	{Name: "unit", Type: "TEXT", Default: "''"},
+	{Name: "fleet_box", Type: "TEXT", Default: "''"},
+	{Name: "addrs", Type: "TEXT", Default: "''"},
+	{Name: "health", Type: "TEXT", Default: "''"},
+	{Name: "steering", Type: "TEXT", Default: "''"},
+	{Name: "gate", Type: "TEXT", Default: "''"},
+	{Name: "args", Type: "TEXT", Default: "''"},
+	{Name: "idle_seconds", Type: "INTEGER", Default: "0"},
+	{Name: "max_run_seconds", Type: "INTEGER", Default: "0"},
+	{Name: "replicas", Type: "TEXT", Default: "''"},
+	{Name: "replica", Type: "INTEGER", Default: "0"},
+	{Name: "hold_op", Type: "TEXT", Default: "''"},
+	{Name: "good_version", Type: "TEXT", Default: "''"},
+	{Name: "good_digest", Type: "TEXT", Default: "''"},
+	{Name: "good_demand", Type: "TEXT", Default: "''"},
+	{Name: "serving_version", Type: "TEXT", Default: "''"},
+	{Name: "update_settings", Type: "TEXT", Default: "''"},
+	{Name: "build_state", Type: "TEXT", Default: "''"},
+	{Name: "seed_source", Type: "TEXT", Default: "''"},
+	{Name: "import_gate", Type: "TEXT", Default: "''"},
+	{Name: "runtime", Type: "TEXT", Default: "''"},
+	{Name: "rate_limit", Type: "TEXT", Default: "''"},
+	{Name: "assets_off", Type: "INTEGER", Default: "0"},
+	{Name: "asset_gen", Type: "TEXT", Default: "''"},
+	{Name: "incarnation", Type: "INTEGER", Default: "0"},
+	{Name: "serving_seq", Type: "INTEGER", Default: "0"},
+	// The app policy's converge (#328, #329; Route.EgressAllow): '' = none.
+	{Name: "egress_allow", Type: "TEXT", Default: "''"},
+	{Name: "size", Type: "TEXT", Default: "''"},
+	{Name: "policy_expires_at", Type: "TEXT", Default: "''"},
+	// Region HA P1a: the born-HA mark (Route.HA), sticky.
+	{Name: "ha", Type: "INTEGER", Default: "0"},
+	// Host claims' ownership (migrateClaimOwnership, routes and timers).
+	{Name: "claim_incarnation", Type: "TEXT", Default: "''", Claim: true},
+	{Name: "claim_stamp", Type: "INTEGER", Default: "0", Claim: true},
+	{Name: "claim_owner", Type: "TEXT", Default: "''", Claim: true},
+	{Name: "claim_row_id", Type: "TEXT", Default: "''", Claim: true},
+}
+
+// addedRouteColumnDefaults maps each column routeAddedColumns adds to its
+// DEFAULT as SQL: the empty string literal or 0.
+func addedRouteColumnDefaults() map[string]string {
+	out := map[string]string{}
+	for _, c := range routeAddedColumns {
+		out[c.Name] = c.Default
+	}
+	return out
+}
+
 // migrate is additive (CREATE TABLE IF NOT EXISTS), so deploying new code
 // over an existing registry is always safe. New columns go in the ALTER list —
 // the "duplicate column" error is swallowed so the list stays idempotent.
@@ -656,63 +748,11 @@ CREATE TABLE IF NOT EXISTS routes (
 );`); err != nil {
 		return err
 	}
-	for _, stmt := range []string{
-		`ALTER TABLE routes ADD COLUMN slug TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN addr TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN app TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN pool TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN region TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN channel TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN hibernate INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN canary INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN replication TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN next_due INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN backing TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN status_named INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN platform INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN dns_status TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN dns_checked_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN cert_expires_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN account TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN environment TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN caps TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN tunnel TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN provisioned INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN seed TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN unit TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN fleet_box TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN addrs TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN health TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN steering TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN gate TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN args TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN idle_seconds INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN max_run_seconds INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN replicas TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN replica INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN hold_op TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN good_version TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN good_digest TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN good_demand TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN serving_version TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN update_settings TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN build_state TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN seed_source TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN import_gate TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN runtime TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN rate_limit TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN assets_off INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN asset_gen TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN incarnation INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE routes ADD COLUMN serving_seq INTEGER NOT NULL DEFAULT 0`,
-		// The app policy's converge (#328, #329; Route.EgressAllow): '' = none.
-		`ALTER TABLE routes ADD COLUMN egress_allow TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN size TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE routes ADD COLUMN policy_expires_at TEXT NOT NULL DEFAULT ''`,
-		// Region HA P1a: the born-HA mark (Route.HA), sticky.
-		`ALTER TABLE routes ADD COLUMN ha INTEGER NOT NULL DEFAULT 0`,
-	} {
-		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+	for _, c := range routeAddedColumns {
+		if c.Claim {
+			continue // migrateClaimOwnership's, below
+		}
+		if _, err := r.sql.Exec("ALTER TABLE routes ADD COLUMN " + c.spec()); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
 	}
@@ -1059,7 +1099,11 @@ func (r *Registry) List() ([]Route, error) {
 		}
 		db = fresh
 	}
-	rows, err := db.Query(`SELECT ` + routeCols + ` FROM routes ORDER BY host`)
+	cols, err := r.readCols(db)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.Query(`SELECT ` + cols + ` FROM routes ORDER BY host`)
 	if err != nil {
 		return nil, err
 	}
@@ -1075,6 +1119,54 @@ func (r *Registry) List() ([]Route, error) {
 	return out, rows.Err()
 }
 
+// readCols is the select list List and Get read routes with over db. A
+// read-write registry has migrated, so it is routeCols. A read-only one is
+// root's, which can open a table an older agent left before its
+// successor's migrate adds the newest columns (#433: "no such column: ha"
+// at the upgrade to region HA P1a). So each routeCols column the table
+// lacks that routeAddedColumns adds is read as the default the migration
+// will give it ("0 AS ha"). A column of the first CREATE is never stood
+// in for: without it the read fails, as it always has.
+func (r *Registry) readCols(db *sql.DB) (string, error) {
+	if !r.readOnly {
+		return routeCols, nil
+	}
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('routes')`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return "", err
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(have) == 0 {
+		return routeCols, nil // no routes table: the read fails as before
+	}
+	defaults := addedRouteColumnDefaults()
+	cols := strings.Split(routeCols, ",")
+	stood := false
+	for i, c := range cols {
+		c = strings.TrimSpace(c)
+		cols[i] = c
+		if def, ok := defaults[c]; ok && !have[c] {
+			cols[i] = def + " AS " + c
+			stood = true
+		}
+	}
+	if !stood {
+		return routeCols, nil
+	}
+	return strings.Join(cols, ", "), nil
+}
+
 // Get returns the route for host, or (nil, nil) if there is none.
 func (r *Registry) Get(host string) (*Route, error) {
 	if r.remote != nil {
@@ -1082,7 +1174,11 @@ func (r *Registry) Get(host string) (*Route, error) {
 		return out.Route, err
 	}
 
-	row := r.sql.QueryRow(`SELECT `+routeCols+` FROM routes WHERE host = ?`, host)
+	cols, err := r.readCols(r.sql)
+	if err != nil {
+		return nil, err
+	}
+	row := r.sql.QueryRow(`SELECT `+cols+` FROM routes WHERE host = ?`, host)
 	t, err := scanRoute(row.Scan)
 	if err == sql.ErrNoRows {
 		return nil, nil

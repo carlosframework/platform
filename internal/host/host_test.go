@@ -896,6 +896,18 @@ func TestProvisionTickConfig(t *testing.T) {
 		t.Errorf("Pools = %v, want empties dropped and whitespace trimmed", got.Pools)
 	}
 
+	// The shared pool's token (provision.SharedPoolToken) is the "" pool,
+	// beside a named one: one parser for the tick and for boxPools.
+	got = provisionTickConfig(env(map[string]string{"CARLOS_POOLS": "@shared, hapair"}))
+	if !reflect.DeepEqual(got.Pools, []string{"", "hapair"}) {
+		t.Errorf("Pools = %#v, want the shared pool and hapair", got.Pools)
+	}
+	for raw, want := range map[string]string{"": "", "@shared": "", "@shared,hapair": "hapair", "cohort1, hapair": "cohort1,hapair"} {
+		if got := boxPools(env(map[string]string{"CARLOS_POOLS": raw})); got != want {
+			t.Errorf("boxPools(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
 	got = provisionTickConfig(env(map[string]string{"CARLOS_DATA_DIR": "/custom"}))
 	if got.DataDir != "/custom" {
 		t.Errorf("DataDir = %q, want /custom", got.DataDir)

@@ -13,6 +13,8 @@ func TestSharedInstanceEligibilityIsTheMintPredicate(t *testing.T) {
 		{nil, "", true, true},
 		{[]string{"tito"}, "", false, true},
 		{[]string{"", "tito"}, "", true, true},
+		{ParseBoxPools("@shared,hapair"), "", true, true},
+		{ParseBoxPools("cohort1,hapair"), "", false, true},
 		{nil, InboundNone, true, false},
 		{[]string{"tito"}, InboundNone, false, false},
 	}

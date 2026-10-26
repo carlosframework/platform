@@ -2891,6 +2891,47 @@ func forEach(items []string, f func(string)) {
 	wg.Wait()
 }
 
+// SharedPoolToken is the CARLOS_POOLS token for the shared "" pool, so a
+// box can serve it beside a named pool ("@shared,hapair"). A pool name is
+// [a-z0-9-]{0,16} (ValidPool), so no pool can be called this.
+const SharedPoolToken = "@shared"
+
+// ParseBoxPools parses CARLOS_POOLS, the pools this box serves, into
+// ReconcileConfig.Pools. It is the one parser: the provision tick, the
+// edges file's serves_shared_pool (through the same config) and the rootfs
+// placement refusal all read the variable through it.
+//
+// Elements are comma-separated and trimmed; an empty one is dropped, never
+// read as the shared pool (",tito" serves tito alone). SharedPoolToken is
+// the shared pool, "" in the result. Every other token is taken literally,
+// as before this token existed: one that is not a pool name (another "@"
+// word, "@Shared", upper case) matches no record a door mints and never
+// the shared pool, and is logged once. A repeat is dropped. No element at
+// all is nil, which poolServed reads as the shared pool alone.
+func ParseBoxPools(raw string) []string {
+	var pools []string
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.TrimSpace(p)
+		switch {
+		case p == "":
+			continue
+		case p == SharedPoolToken:
+			p = ""
+		case !ValidPool(p):
+			if _, seen := oddBoxPools.LoadOrStore(p, true); !seen {
+				log.Printf("provision: CARLOS_POOLS names %q, which is not a pool name (want [a-z0-9-]{0,16}, or %s for the shared pool); it serves no pool a door creates", p, SharedPoolToken)
+			}
+		}
+		if !slices.Contains(pools, p) {
+			pools = append(pools, p)
+		}
+	}
+	return pools
+}
+
+// oddBoxPools is the CARLOS_POOLS tokens ParseBoxPools has logged.
+var oddBoxPools sync.Map
+
 // poolServed reports whether pool is one this box serves. An empty
 // cfg.Pools means the shared "" pool ONLY, never "every pool" — the same
 // convention domains.Config's AppsDomain=="" carries: unconfigured means the

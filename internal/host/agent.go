@@ -3489,12 +3489,7 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 // record's own "no-inbound" placement request — see ReconcileConfig.Inbound.
 func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	region := strings.TrimSpace(getenv("CARLOS_REGION"))
-	var pools []string
-	for _, p := range strings.Split(getenv("CARLOS_POOLS"), ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			pools = append(pools, p)
-		}
-	}
+	pools := provision.ParseBoxPools(getenv("CARLOS_POOLS"))
 	dd := getenv("CARLOS_DATA_DIR")
 	if dd == "" {
 		dd = "/data"

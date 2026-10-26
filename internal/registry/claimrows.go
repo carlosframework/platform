@@ -38,8 +38,11 @@ type ClaimRowArchive struct {
 
 func (r *Registry) migrateClaimOwnership() error {
 	for _, table := range []string{"routes", "timers"} {
-		for _, column := range []string{"claim_incarnation TEXT NOT NULL DEFAULT ''", "claim_stamp INTEGER NOT NULL DEFAULT 0", "claim_owner TEXT NOT NULL DEFAULT ''", "claim_row_id TEXT NOT NULL DEFAULT ''"} {
-			if _, err := r.sql.Exec("ALTER TABLE " + table + " ADD COLUMN " + column); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		for _, c := range routeAddedColumns {
+			if !c.Claim {
+				continue
+			}
+			if _, err := r.sql.Exec("ALTER TABLE " + table + " ADD COLUMN " + c.spec()); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 				return err
 			}
 		}

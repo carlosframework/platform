@@ -23,6 +23,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -305,16 +306,18 @@ func singleTenant(getenv func(string) string) bool {
 	}
 }
 
-// boxPools is CARLOS_POOLS as the provision tick reads it: the non-empty
-// trimmed names, joined by commas.
+// boxPools is the dedicated pools this box serves, as the provision tick
+// reads CARLOS_POOLS (provision.ParseBoxPools), joined by commas: "" when
+// it serves the shared pool alone. The shared pool is no dedicated pool,
+// so it is left out.
 func boxPools(getenv func(string) string) string {
-	var pools []string
-	for _, p := range strings.Split(getenv("CARLOS_POOLS"), ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			pools = append(pools, p)
+	var named []string
+	for _, p := range provision.ParseBoxPools(getenv("CARLOS_POOLS")) {
+		if p != "" {
+			named = append(named, p)
 		}
 	}
-	return strings.Join(pools, ",")
+	return strings.Join(named, ",")
 }
 
 // rootfsReadiness is the control client's /ready/rootfs.

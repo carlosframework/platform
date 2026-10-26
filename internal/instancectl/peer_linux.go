@@ -13,7 +13,6 @@ import (
 	"os/user"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -43,8 +42,8 @@ func peerCred(conn net.Conn) (*unix.Ucred, error) {
 // productionPeerOK requires the peer to be uid carlos AND the main process
 // of carlos-edge.service as systemd reports it (design §5.4): a flat tenant
 // is a child of that pid, never the pid itself, and a nested tenant cannot
-// reach the socket at all. MainPID is asked of systemctl and cached for one
-// second, because the agent restarts and the pid changes.
+// reach the socket at all. The decision is edgePeer's; MainPID is asked of
+// systemctl.
 func productionPeerOK() func(net.Conn) error {
 	// A missing carlos user or an unparsable uid is fatal at startup, not a
 	// permanent refusal cached into the returned closure: socket activation
@@ -60,59 +59,30 @@ func productionPeerOK() func(net.Conn) error {
 	if err != nil {
 		log.Fatalf("instance-control: carlos uid %q: %v", u.Uid, err)
 	}
-	var mu sync.Mutex
-	var mainPID int
-	var lastErr error
-	var at time.Time
-	edgePID := func() (int, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		// Cache both a success and a failure for one second: while the
-		// edge has no MainPID yet (a restart window), every refused
-		// connect would otherwise re-exec systemctl under this mutex —
-		// the negative case needs the same cache the positive one always
-		// had (codex review fix round 2 item 5).
-		if time.Since(at) < time.Second {
-			if mainPID > 0 {
-				return mainPID, nil
-			}
-			if lastErr != nil {
-				return 0, lastErr
-			}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "MainPID", "--value", edgeUnit).Output()
-		if err != nil {
-			mainPID, lastErr, at = 0, err, time.Now()
-			return 0, err
-		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
-		if err != nil || pid <= 0 {
-			err = fmt.Errorf("carlos-edge.service has no MainPID")
-			mainPID, lastErr, at = 0, err, time.Now()
-			return 0, err
-		}
-		mainPID, lastErr, at = pid, nil, time.Now()
-		return pid, nil
-	}
+	peer := &edgePeer{carlosUID: carlosUID, mainPID: systemdEdgeMainPID, now: time.Now}
 	return func(conn net.Conn) error {
 		cred, err := peerCred(conn)
 		if err != nil {
 			return err
 		}
-		if int(cred.Uid) != carlosUID {
-			return fmt.Errorf("peer uid %d is not carlos", cred.Uid)
-		}
-		pid, err := edgePID()
-		if err != nil {
-			return err
-		}
-		if int(cred.Pid) != pid {
-			return fmt.Errorf("peer pid %d is not the edge's main pid %d", cred.Pid, pid)
-		}
-		return nil
+		return peer.check(cred.Uid, cred.Pid)
 	}
+}
+
+// systemdEdgeMainPID is carlos-edge.service's MainPID as systemd reports
+// it now; 0 when the unit has none.
+func systemdEdgeMainPID() (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "MainPID", "--value", edgeUnit).Output()
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return 0, nil
+	}
+	return pid, nil
 }
 
 // activatedListener returns the socket-activated listener when systemd

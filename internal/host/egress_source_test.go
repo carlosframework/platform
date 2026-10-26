@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -887,4 +888,33 @@ func TestRegistryEgressSourceCarriesTheRowTenant(t *testing.T) {
 	}
 	tenant("not nested", p, "abc", "shop")
 	tenant("under claims", readPolicy(t, claimsEgressSource(), "shop-a.example.com"), "", "")
+}
+
+// #433: at the upgrade to region HA P1a root named slices from the
+// registry before the new agent's migration added routes.ha, and logged
+// "egress: naming slices: ... no such column: ha". Root's reads (the
+// slice names and the allow source) work on a registry the old agent
+// left, without the column.
+func TestRootEgressReadsARegistryWithoutTheHAColumn(t *testing.T) {
+	reg, dd := egressRegistry(t)
+	clock := &testClock{now: time.Date(2026, 10, 26, 21, 30, 0, 0, time.UTC)}
+	upsertRows(t, reg, nestedRow(dd, "shop-a.example.com"), nestedRow(dd, "shop-b.example.com"))
+	setAllow(t, reg, "shop-a.example.com", "10.0.5.20", unixText(clock.Now().Add(time.Hour)))
+	db, err := sql.Open("sqlite", reg.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`ALTER TABLE routes DROP COLUMN ha`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	hosts, err := registryEgressHosts(dd)()
+	if err != nil {
+		t.Fatalf("naming slices without routes.ha: %v", err)
+	}
+	if want := []string{"shop-a.example.com", "shop-b.example.com"}; !reflect.DeepEqual(hosts, want) {
+		t.Fatalf("hosts = %v, want %v", hosts, want)
+	}
+	wantPolicy(t, readPolicy(t, testEgressSource(t, dd, clock.Now), "shop-a.example.com"), instancectl.EgressPolicy{Allow: []string{"10.0.5.20"}})
 }

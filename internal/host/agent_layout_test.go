@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -244,16 +245,33 @@ func TestLayoutLegNeverLosesAKick(t *testing.T) {
 	}
 }
 
+// fastSweepRetries makes startActivator's retry waits a millisecond each
+// for one test, and puts them back after it.
+func fastSweepRetries(t *testing.T) {
+	t.Helper()
+	backoff, window := startupSweepBackoff, startupSweepWindow
+	startupSweepBackoff = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
+	startupSweepWindow = time.Minute
+	t.Cleanup(func() { startupSweepBackoff, startupSweepWindow = backoff, window })
+}
+
 // Recovery runs after the startup unit sweep and before the activator
-// starts, and it runs even when the sweep failed, told so.
+// starts, and it runs even when the sweep failed, told so. A sweep that
+// keeps failing is tried once and retried len(startupSweepBackoff) times
+// first (#433).
 func TestStartActivatorRecoversAfterTheSweepAndBeforeStart(t *testing.T) {
+	fastSweepRetries(t)
 	for _, tc := range []struct {
 		name     string
 		sweepErr error
 		swept    bool
+		sweeps   int
 	}{
-		{"sweep ok", nil, true},
-		{"sweep failed", errors.New("channel down"), false},
+		{"sweep ok", nil, true, 1},
+		{"sweep failed", errors.New("channel down"), false, 5},
+		// No control socket at all: a box without the channel, not a
+		// refusal that may clear, so it is not retried.
+		{"no socket", fmt.Errorf("instance control socket /run/x.sock: %w", os.ErrNotExist), false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var events []string
@@ -262,13 +280,78 @@ func TestStartActivatorRecoversAfterTheSweepAndBeforeStart(t *testing.T) {
 				func(context.Context) error { events = append(events, "sweep"); return tc.sweepErr },
 				func(_ context.Context, swept bool) { events = append(events, "recover"); gotSwept = swept },
 				func() { events = append(events, "start") })
-			if want := []string{"sweep", "recover", "start"}; !reflect.DeepEqual(events, want) {
+			var want []string
+			for range tc.sweeps {
+				want = append(want, "sweep")
+			}
+			if want = append(want, "recover", "start"); !reflect.DeepEqual(events, want) {
 				t.Fatalf("order = %v, want %v", events, want)
 			}
 			if gotSwept != tc.swept {
 				t.Fatalf("swept = %v, want %v", gotSwept, tc.swept)
 			}
 		})
+	}
+}
+
+// #433: root refused the new agent's first call, the startup sweep,
+// because its view of the edge's main pid lagged the restart. The sweep is
+// retried before anything can wake, so the box counts as swept
+// (seedSweptAtStart, which same-box recovery of an HA host needs) and the
+// activator starts only after the sweep that succeeded.
+func TestStartupSweepRetriesARefusalBeforeAnyWake(t *testing.T) {
+	fastSweepRetries(t)
+	prev := seedSweptAtStart.Load()
+	t.Cleanup(func() { seedSweptAtStart.Store(prev) })
+	seedSweptAtStart.Store(false)
+	var events []string
+	sweeps := 0
+	done := activatorStart{
+		Sweep: func(context.Context) error {
+			sweeps++
+			events = append(events, "sweep")
+			if sweeps == 1 {
+				return errors.New("instance control socket /run/carlos/control.sock: EOF")
+			}
+			return nil
+		},
+		Recover: func(_ context.Context, swept bool) *layout.Pass {
+			seedSweptAtStart.Store(swept)
+			events = append(events, "recover")
+			return nil
+		},
+		Publish: func(*layout.Pass) {},
+		Start: func() {
+			if !seedSweptAtStart.Load() {
+				t.Error("the activator started with the box unswept")
+			}
+			events = append(events, "start")
+		},
+		Ready:  func() { events = append(events, "ready") },
+		Routes: func() ([]registry.Route, error) { return nil, nil },
+	}.Run(t.Context())
+	<-done
+	if want := []string{"sweep", "sweep", "recover", "start", "ready"}; !reflect.DeepEqual(events, want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	if !seedSweptAtStart.Load() {
+		t.Fatal("seedSweptAtStart false after the retried sweep succeeded")
+	}
+}
+
+// The retries stop at the window: a sweep that hangs to its own deadline
+// is not tried again, so the box never waits minutes before it serves.
+func TestStartupSweepRetriesStopAtTheWindow(t *testing.T) {
+	fastSweepRetries(t)
+	startupSweepWindow = 0
+	sweeps := 0
+	var gotSwept = true
+	startActivator(context.Background(),
+		func(context.Context) error { sweeps++; return errors.New("refused") },
+		func(_ context.Context, swept bool) { gotSwept = swept },
+		func() {})
+	if sweeps != 1 || gotSwept {
+		t.Fatalf("sweeps = %d, swept = %v; want one sweep, unswept", sweeps, gotSwept)
 	}
 }
 

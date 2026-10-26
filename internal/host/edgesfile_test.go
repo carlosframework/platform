@@ -1264,6 +1264,9 @@ func TestEdgesFileEligibilityFollowsTheReconcileConfig(t *testing.T) {
 		{"", "", true, true},
 		{"tito", "", false, true},
 		{",tito", "", false, true},
+		{"@shared,hapair", "", true, true},
+		{"@shared", "", true, true},
+		{"cohort1,hapair", "", false, true},
 		{"", "none", true, false},
 		{"tito", "NONE", false, false},
 	}
