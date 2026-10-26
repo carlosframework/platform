@@ -63,6 +63,7 @@ type sampler struct {
 	prevCPU      *metrics.CPUCounters
 	prevUnit     map[string]*int64         // unit -> cpu usec at previous tick
 	prevOwner    map[string]*metrics.Owner // unit -> owner vouched at previous tick (nil: none)
+	prevMembers  map[string]string         // unit -> the cgroups its previous reading summed (unitRaw.members)
 	prevAt       time.Time
 	buf          []metrics.Sample
 	writtenHours map[string]bool // hour -> this process has written/merged it at least once
@@ -97,12 +98,14 @@ func (sm *sampler) tick(p sampleProbes) {
 
 	var unitSamples map[string]metrics.UnitSample
 	var newPrevUnit map[string]*int64
+	var newPrevMembers map[string]string
 	if units != nil {
 		unitSamples = make(map[string]metrics.UnitSample, len(units))
 		newPrevUnit = make(map[string]*int64, len(units))
+		newPrevMembers = make(map[string]string, len(units))
 		for name, u := range units {
 			var prevUsec *int64
-			if sm.prevUnit != nil {
+			if sm.prevUnit != nil && sm.prevMembers[name] == u.members {
 				prevUsec = sm.prevUnit[name]
 			}
 			unitSamples[name] = metrics.UnitSample{
@@ -113,8 +116,18 @@ func (sm *sampler) tick(p sampleProbes) {
 				WriteBytes:   u.writeBytes,
 			}
 			newPrevUnit[name] = u.cpuUsec
+			newPrevMembers[name] = u.members
 		}
 		metrics.TagUnits(unitSamples, before, after)
+		// A nested reading that includes a unit this agent did not start
+		// is not vouched, whoever the activator says holds the host now.
+		for name, u := range units {
+			if u.leftover {
+				s := unitSamples[name]
+				s.Owner = nil
+				unitSamples[name] = s
+			}
+		}
 	}
 	// The CPU fraction above is a delta from the previous tick's counter:
 	// a reading keeps its tag only if that tick vouched the same tenant.
@@ -141,6 +154,7 @@ func (sm *sampler) tick(p sampleProbes) {
 
 	sm.prevCPU = curCPU
 	sm.prevUnit = newPrevUnit
+	sm.prevMembers = newPrevMembers
 	sm.prevAt = now
 }
 
@@ -619,18 +633,32 @@ func httpPostWebhook(url string, body []byte) error { return alerting.PostJSON(u
 // start, and a route stamped this afternoon would go unsampled until the next
 // restart. A nil func means "no stamped units" — the darwin/dev shape, and
 // what every test double passes.
-func realSampleProbes(execRoot string, stampedUnits func() []string, owners func() map[string]metrics.Vouch) sampleProbes {
+// unitSources is the sampler's registry and layout inputs: the bespoke
+// units stamped on routes, the hosts whose nested slices to read, and what
+// the nested layout held when the agent started (nestedStart). nil funcs
+// are none.
+type unitSources struct {
+	stamped       func() []string
+	nestedHosts   func() []string
+	nestedRoot    string
+	nestedAtStart nestedStart
+}
+
+func realSampleProbes(execRoot string, src unitSources, owners func() map[string]metrics.Vouch) sampleProbes {
 	return sampleProbes{
 		procStat: readProcStat,
 		loadavg:  readLoadAvg,
 		memFrac:  readMemFrac,
 		diskFrac: readDiskFrac,
 		units: func() map[string]unitRaw {
-			var stamped []string
-			if stampedUnits != nil {
-				stamped = stampedUnits()
+			var stamped, nested []string
+			if src.stamped != nil {
+				stamped = src.stamped()
 			}
-			return realUnitReadings(execRoot, stamped)
+			if src.nestedHosts != nil {
+				nested = src.nestedHosts()
+			}
+			return mergeNested(realUnitReadings(execRoot, stamped), nestedUnitReadings(src.nestedRoot, nested, src.nestedAtStart))
 		},
 		owners: owners,
 		now:    time.Now,
@@ -761,11 +789,12 @@ func BoxLabel() string { return metricsBoxLabel(os.Getenv, readMachineID()) }
 // at the 60s tick cadence); alertTick runs every tick, since a threshold
 // breach deserves faster detection than a metrics flush does.
 //
-// stampedUnits is the sweep's one registry seam (agent.go's
-// stampedUnitNames): the bespoke units to sample alongside the carlos- ones,
-// re-read once per tick so a freshly stamped route is picked up within a
-// minute. It is a func, not the registry handle, so this loop keeps its "no
-// state but a bucket and /proc" shape; nil = none.
+// src is the sweep's registry seams (agent.go): the bespoke units to sample
+// alongside the carlos- ones (stampedUnitNames) and the hosts whose nested
+// slices to read (routeHostNames), re-read once per tick so a freshly
+// stamped or minted route is picked up within a minute, plus the nested
+// layout as it was at agent start. Funcs, not the registry handle, so this
+// loop keeps its "no state but a bucket and /proc" shape; nil = none.
 //
 // owners tags each exec cgroup's reading with the tenant the box vouches
 // for (metricsOwners, agent.go's wiring); nil tags nothing.
@@ -773,7 +802,7 @@ func BoxLabel() string { return metricsBoxLabel(os.Getenv, readMachineID()) }
 // sinks are the agent's alert sinks, built and armed for paging by runAgent
 // at startup (armAgentAlerts); the loop delivers its alerts on them and
 // never builds or arms its own. nil delivers nowhere.
-func metricsLoop(execRoot string, stampedUnits func() []string, owners func() map[string]metrics.Vouch, sinks *alertSinks) {
+func metricsLoop(execRoot string, src unitSources, owners func() map[string]metrics.Vouch, sinks *alertSinks) {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
 	// nil no one expected — must not take the box down with it. Monitoring
@@ -821,7 +850,7 @@ func metricsLoop(execRoot string, stampedUnits func() []string, owners func() ma
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to %s", target)
 
 	sm := &sampler{}
-	probes := realSampleProbes(execRoot, stampedUnits, owners)
+	probes := realSampleProbes(execRoot, src, owners)
 	tick := 0
 	// One watch for the life of the loop: its memory of what it has already
 	// alerted is what keeps a standing refusal from paging every minute.
@@ -846,4 +875,27 @@ func metricsLoop(execRoot string, stampedUnits func() []string, owners func() ma
 			}
 		}
 	}
+}
+
+// mergeNested adds nested hosts' readings to the flat scan's. A host
+// with both in one tick (a layout change in flight) gets no reading that
+// tick: summing two layouts' counters made CPU deltas across unit sets
+// that come and go (Astra, nested branch rounds 1 and 2), so the overlap
+// is cut rather than reconciled. It is transient: the next tick reads
+// whichever layout is left.
+func mergeNested(flat, nested map[string]unitRaw) map[string]unitRaw {
+	if len(nested) == 0 {
+		return flat
+	}
+	if flat == nil {
+		flat = make(map[string]unitRaw, len(nested))
+	}
+	for name, n := range nested {
+		if _, both := flat[name]; both {
+			delete(flat, name)
+			continue
+		}
+		flat[name] = n
+	}
+	return flat
 }

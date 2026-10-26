@@ -205,6 +205,14 @@ type unitRaw struct {
 	memPeakBytes *int64
 	readBytes    *int64
 	writeBytes   *int64
+	// leftover marks a nested host's reading that includes a unit this
+	// agent did not start (nestedUnitReadings): never vouched.
+	leftover bool
+	// members names the cgroups a summed nested reading was read from
+	// (unit and cgroup id each), "" for a single cgroup. The sampler takes
+	// no CPU delta across two readings of different members: a unit that
+	// went or came would make the difference of two sums wrong.
+	members string
 }
 
 // readUnitRaw reads a unit's resource usage from the cgroup v2 files in

@@ -280,6 +280,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	} else {
 		cgm = cgroup.Setup(log.Printf)
 	}
+	// What the nested layout holds before this agent can start anything:
+	// the metrics sampler never vouches a reading that includes one of
+	// these units (remote instance metrics, nested follow-up).
+	nestedAtStart := snapshotNestedUnits(cgroupInstancesSliceDir)
 
 	// Alert sinks and the operator paging hook (moves spec §13), built from
 	// the sink env alone and armed here, before armMovesPass and before any
@@ -917,7 +921,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if svc != nil {
 			owners = func() map[string]metrics.Vouch { return metricsOwners(reg, svc, cgm.Leftover) }
 		}
-		go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) }, owners, alerts)
+		go metricsLoop(cgm.Root(), unitSources{
+			stamped:       func() []string { return stampedUnitNames(reg) },
+			nestedHosts:   func() []string { return routeHostNames(reg) },
+			nestedRoot:    cgroupInstancesSliceDir,
+			nestedAtStart: nestedAtStart,
+		}, owners, alerts)
 		go configSyncLoop(reg, svc, dd, claims.Writes)
 		go configGenLoop(reg, svc, dd, claims.Writes)
 		go socketAdvisoryLoop(reg, svc)
@@ -3937,6 +3946,22 @@ func retentionLoop(reg *registry.Registry, buildStates func() (map[string]status
 // and the agent are not. The names are returned sorted so the slice handed
 // down each tick is stable (nothing below depends on the order; a stable one
 // just makes a log or a test diff mean something).
+// routeHostNames is every host the registry has a route for: the sampler
+// reads each one's nested slice, if it has one (nestedUnitReadings). A read
+// failure returns nil: this tick's nested readings are lost, nothing else.
+func routeHostNames(reg *registry.Registry) []string {
+	routes, err := reg.List()
+	if err != nil {
+		log.Printf("agent: metrics: read route hosts: %v", err)
+		return nil
+	}
+	out := make([]string, 0, len(routes))
+	for _, rt := range routes {
+		out = append(out, rt.Host)
+	}
+	return out
+}
+
 func stampedUnitNames(reg *registry.Registry) []string {
 	routes, err := reg.List()
 	if err != nil {

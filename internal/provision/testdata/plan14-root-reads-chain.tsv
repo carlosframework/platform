@@ -4,3 +4,4 @@ plan14-root-reads-c2-root-exec-inputs.tsv	0ef813eebfb1a2e2812d897c4f0b5fd7f75e3e
 plan14-root-reads-label-case-running-tile.tsv	0ef813eebfb1a2e2812d897c4f0b5fd7f75e3e39c7602cf64d1634e8374327af
 plan14-root-reads-remote-instance-metrics.tsv	ed0d770a827bdb37a87d21e5c8efb259ca0de88457b0cb3202ebb006fc0cd032
 plan14-root-reads-edge-asset-cache-3.tsv	f723ddc14e3c03c0d55b6f0c949567a2c9325e0b5d491e0649fe548b2c0c282d
+plan14-root-reads-remote-metrics-nested.tsv	e923841657499fc729713abdd750cbd2d6019fc4db677b540be0fab4d2a160e4

@@ -47,7 +47,7 @@ func TestStuckMarkBeforeMetricsReachesTheSink(t *testing.T) {
 				if _, _, err := openStatusStore(context.Background(), os.Getenv); err == nil {
 					t.Fatal("fixture: the metrics store opened")
 				}
-				metricsLoop(t.TempDir(), nil, nil, sinks)
+				metricsLoop(t.TempDir(), unitSources{}, nil, sinks)
 			}
 
 			h := newRevertHarness(t)

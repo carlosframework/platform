@@ -295,3 +295,86 @@ instances are all on other boxes, because remote readings were cut; with
 untagged samples it now reads the existing "no recent data" (the sweep
 was read and nothing in it is this tenant's), and the test says so.
 `ResourcesUnavailable` means a failed sweep or no instance at all.
+
+## Follow-up: nested instances (branch remote-metrics-nested)
+
+The release agent found that 4dc5902d gave no readings to nested
+(isolated exec) instances, and a box running only nested instances
+(every instance on it) showed only its platform services in its chunks.
+
+**Root cause.** The sampler read `carlos-*.service` cgroups directly under
+`system.slice` and `carlos.slice`, plus the children of `system-*.slice`.
+A nested host's units (`carlos-instance@`, `-gen@`, `-sidecar@`, `-seed@`,
+`-cmd@`, the rootfs templates) run two slices deeper, at
+`carlos.slice/carlos-instances.slice/carlos-instances-<id>.slice/<unit>`
+(`instancectl.SliceName`). Nothing read there, so nested instances had no
+readings on any box, the console's own box (local rows) included.
+
+**Now.** Each tick reads, for every host the registry has a route for,
+the unit cgroups in its nested slice (`nestedUnitReadings`), sums them
+(a field only when every unit has it; peaks are not summed) and
+publishes the sum as `carlos-exec@<host>`, the name a flat host reports
+under, so the console's per-host match and tenant filter need no change.
+A host read in both layouts in one tick (a layout change in flight) has
+no reading that tick. The reading names the cgroups it summed (unit and cgroup id), and
+the sampler takes no CPU delta between two readings of different sets: a
+unit that went or came makes the difference of two sums wrong. Unit
+cgroups, never the slice: systemd makes a unit's cgroup new
+at each start, while the slice keeps the charges of units that stopped,
+an earlier tenant's included.
+
+Tags follow the rule above unchanged: the activator's entries
+(`putEntryLocked`, `Tenancies`: one tenant ever for the host in this
+agent's life), the registry row agreeing, the reads before and after the
+cgroup read, and the previous tick (`CarryTags`). The nested layout's
+leftover is per unit: before the activator can start anything, the agent
+records the cgroup ids (inodes, never reused while the box is up) of
+every unit then in the layout (`snapshotNestedUnits`). Nested units are
+`BindsTo=carlos-edge.service`, so a previous agent's units stop with it,
+but a stop can still be in flight; a reading that includes one of those
+units, or a unit whose id cannot be read, or any reading after a layout
+that could not be listed, is never vouched. Once that unit goes, the
+first reading is still untagged (its CPU delta starts from the leftover's
+counter) and the next is tagged.
+
+**Request budget.** No new request: the same chunk, one more entry per
+nested instance. On the box, two more registry listings and one directory
+listing per route host per minute, all local.
+
+**Tests.** `internal/host/metrics_nested_test.go`: a real activator waking
+and stopping through a stand-in backend, a real registry, the nested
+cgroup tree laid out as systemd does, the sampler's tick and flush: a
+nested instance is sampled, summed and tagged; a reused hostname under the
+nested layout is never tagged; an agent restart with a unit still there
+is untagged until it goes; an unlistable layout vouches nothing.
+`TestRootRunnerNestedUnitsAreSampled` (root runner, real systemd units in
+the real slice tree via systemd-run): readings have CPU and memory, a unit
+the snapshot held is a leftover, and the same unit started again is a new
+id. Passed in run 20261026T194200-02064e. Mutations: 8, all killed.
+
+**Still not sampled.** Unit-backed `carlos-app@` tenants (systemd starts
+them, including by socket activation, and they can outlive the agent) and
+instances that never sleep (no activator entry vouches for them).
+
+### Nested branch review rounds
+
+Round 1 (Astra, 139e04ca): NOT READY.
+
+- P1 (platform-specific test expectations, not the tenant family): the
+  nested tests needed Linux cgroup ids and would fail on a Mac. They are
+  now `metrics_nested_linux_test.go`; the pure sum test stays everywhere.
+- P2 (CPU counter continuity): a CPU delta between two sums over
+  different unit sets was wrong (a command unit that went made the run
+  unit's 50% read 17%). Fixed: readings name their cgroups and no delta is
+  taken across a change (`TestNestedCPUDeltaOverTheSameUnits`, exact
+  values; mutant killed).
+- Census: the reviewer approved all six units and the `internal/host`
+  envelope.
+
+Round 2 (Astra, 67934c7d): READY AFTER FIXES. Round 1's P1 resolved; its
+P2 partly: summing a host's flat and nested readings during a layout
+overlap still mixed cgroup sets. That is the second round in the CPU
+continuity family, so under stopping rule 2 the overlap summing was cut
+rather than patched again: a host read in both layouts in one tick has no
+reading that tick (`TestMergeNestedCutsAnOverlap`). Census: the changed
+units and envelope approved. The branch review stops here.
