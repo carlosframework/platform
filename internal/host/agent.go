@@ -3798,6 +3798,10 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 			if err := domains.StampHealth(ctx, reg, cfg, nil); err != nil {
 				log.Printf("agent: domains health: %v", err)
 			}
+			// Per-box as well: a platform alias minted on this box and left
+			// naming a socket that no longer exists (#338, #392) is pointed
+			// back at its source's live socket. See aliassocket.go.
+			repairPlatformAliases(reg, liveSocket)
 		}
 	}
 }

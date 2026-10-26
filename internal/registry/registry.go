@@ -1302,8 +1302,37 @@ func (r *Registry) Upsert(t Route) error {
 		_, err := r.remote.call(nil, remoteRequest{Method: "Upsert", TValue: t}, nil)
 		return err
 	}
+	if !carriesAliases(t) {
+		return upsertRoute(r.sql, t)
+	}
+	// A row that can carry platform aliases (#338) is written in one
+	// transaction with them: the same tenant's aliases that named its
+	// previous socket, or its socket in the other layout (a move or a
+	// re-mint landing nested over an alias left flat), follow it.
+	return r.inImmediateTx(func(tx txer) error {
+		prior, err := getRouteTx(tx, t.Host)
+		if err != nil {
+			return err
+		}
+		if err := upsertRoute(tx, t); err != nil {
+			return err
+		}
+		cur, err := getRouteTx(tx, t.Host)
+		if err != nil || cur == nil {
+			return err
+		}
+		olds := []string{LayoutSibling(cur.Host, cur.Socket)}
+		if prior != nil && !prior.Platform && sameTenant(*prior, *cur) {
+			olds = append(olds, prior.Socket)
+		}
+		return carryAliasesTx(tx, *cur, olds...)
+	})
+}
 
-	res, err := r.sql.Exec(`
+// upsertRoute is Upsert's statement, on the database or inside a
+// transaction.
+func upsertRoute(db txer, t Route) error {
+	res, err := db.Exec(`
 INSERT INTO routes (`+routeCols+`)
 VALUES (`+placeholders(routeColCount)+`)
 ON CONFLICT(host) DO UPDATE SET
@@ -1957,32 +1986,42 @@ var ErrPathsChanged = errors.New("registry: instance paths changed underneath th
 // learns what it holds now. It is SetDBPath's sibling; the two columns are
 // swapped together because a row with one flat path and one nested path is
 // neither layout, and every consumer would refuse it.
+//
+// The same transaction carries the row's platform aliases (#338): every
+// platform row of the same tenant that named fromSock names toSock after
+// it (carryAliasesTx). A missed compare-and-swap carries nothing.
 func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string) error {
 	if r.remote != nil {
 		_, err := r.remote.call(nil, remoteRequest{Method: "SetInstancePaths", Host: host, FromDB: fromDB, FromSock: fromSock, ToDB: toDB, ToSock: toSock}, nil)
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET db_path = ?, socket = ? WHERE host = ? AND db_path = ? AND socket = ?`, toDB, toSock, host, fromDB, fromSock)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		var curDB, curSock string
-		serr := r.sql.QueryRow(`SELECT db_path, socket FROM routes WHERE host = ?`, host).Scan(&curDB, &curSock)
-		if serr == sql.ErrNoRows {
-			return fmt.Errorf("no route for host %q", host)
+	return r.inImmediateTx(func(tx txer) error {
+		res, err := tx.Exec(`UPDATE routes SET db_path = ?, socket = ? WHERE host = ? AND db_path = ? AND socket = ?`, toDB, toSock, host, fromDB, fromSock)
+		if err != nil {
+			return err
 		}
-		if serr != nil {
-			return serr
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("%w: %s now holds db %q socket %q", ErrPathsChanged, host, curDB, curSock)
-	}
-	return nil
+		if n == 0 {
+			var curDB, curSock string
+			serr := tx.QueryRow(`SELECT db_path, socket FROM routes WHERE host = ?`, host).Scan(&curDB, &curSock)
+			if serr == sql.ErrNoRows {
+				return fmt.Errorf("no route for host %q", host)
+			}
+			if serr != nil {
+				return serr
+			}
+			return fmt.Errorf("%w: %s now holds db %q socket %q", ErrPathsChanged, host, curDB, curSock)
+		}
+		rt, err := getRouteTx(tx, host)
+		if err != nil || rt == nil {
+			return err
+		}
+		return carryAliasesTx(tx, *rt, fromSock)
+	})
 }
 
 // SetBacking stamps who owns a route's process: "" (an exec child of the

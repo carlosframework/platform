@@ -184,6 +184,9 @@ func TestLayoutMixedNeedsANestedAndAFlatRow(t *testing.T) {
 		{[]string{"nested", "foreign"}, true},
 		{[]string{"nested", "external"}, true},
 		{[]string{"nested", "fenced", "conflict"}, false},
+		// A platform alias (#338) is another route's socket under a second
+		// name, no process of its own: it counts for neither side.
+		{[]string{"nested", "alias"}, false},
 		{[]string{"foreign", "external", "flat"}, false},
 		{nil, false},
 	} {
@@ -201,6 +204,7 @@ func TestLayoutMixedNeedsANestedAndAFlatRow(t *testing.T) {
 		{[]string{"flat"}, true},
 		{[]string{"nested", "nested"}, false},
 		{[]string{"fenced"}, false},
+		{[]string{"alias", "nested"}, false},
 		{nil, false},
 	} {
 		if got := layoutMixed("nested", rows(tc.layouts...)); got != tc.want {

@@ -2317,8 +2317,10 @@ directory, where it cannot see its neighbours. `fenced` means a move between
 the two is in progress or stopped part way, and `conflict` means two routes
 claim the same directory; neither wakes until that is resolved. `foreign`
 rows have paths the layout pass does not recognise and leaves alone, and
-`external` rows are run by another supervisor. Like `--instances`, it goes
-through the console and is operator only.
+`external` rows are run by another supervisor. `alias` rows are platform
+addresses that use another instance's process. `REASON` says when the alias
+socket does not exist. Requests to that address then fail. Like
+`--instances`, it goes through the console and is operator only.
 
 The REGION column names where each route or box runs, such as London (UK).
 

@@ -211,6 +211,8 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 			// read against the activator's state, no root call.
 			rows[rt.Host] = status.RowLayout{Layout: string(word), Reason: reason, Note: pass.Note(rt.Host),
 				Size: rowSizeCell(sizes, rt.Host, word)}
+		case rt.Platform && rt.Socket != "" && !rt.Hibernate:
+			rows[rt.Host] = aliasLayout(rt, liveSocket)
 		case rt.Socket != "" && !rt.Hibernate:
 			// ActivatorManaged's own doc: an unflagged socket route is run
 			// by another supervisor, nobody's to migrate or isolate.
@@ -218,6 +220,26 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 		}
 	}
 	return &status.LayoutReport{Mode: mode, Rows: rows, Default: def.Applied, DefaultBlocked: def.Blocked}
+}
+
+// Copy for a platform alias's row in `carlos status --layout` (#338,
+// approved by delegation, Luna pass 2026-10-26).
+const (
+	layoutAlias            = "alias"
+	layoutAliasNoSocketFmt = "its socket %s does not exist. requests to this address fail"
+)
+
+// aliasLayout is a platform alias's row (the domains pass's apex mint): not
+// an instance of its own but another route's socket under a second name, so
+// it is neither external nor a process to isolate, and the console's mixed
+// warning does not count it. An alias whose socket does not exist answers
+// 502, and says so (#338).
+func aliasLayout(rt registry.Route, live func(string) bool) status.RowLayout {
+	row := status.RowLayout{Layout: layoutAlias}
+	if !live(rt.Socket) {
+		row.Reason = fmt.Sprintf(layoutAliasNoSocketFmt, rt.Socket)
+	}
+	return row
 }
 
 // LayoutModeUnmanaged is the report Mode of a box with no activator armed:
@@ -245,6 +267,10 @@ func unmanagedLayoutReport(routes []registry.Route) *status.LayoutReport {
 			rows[rt.Host] = status.RowLayout{Layout: string(activator.LayoutFenced), Reason: "layout migration in flight; see " + provision.LayoutJournalPath(dd, rt.Host) + " (no activator on this box to recover it)"}
 		case layout.HoldMarkerPresent(dd, rt.Host):
 			rows[rt.Host] = status.RowLayout{Layout: string(activator.LayoutFenced), Reason: "held down after a refused move to nested (no activator on this box to retry it)"}
+		case rt.Platform && rt.Socket != "" && !rt.Hibernate:
+			// Before the path shape: a repaired alias names a nested
+			// socket, and is still no instance of its own.
+			rows[rt.Host] = aliasLayout(rt, liveSocket)
 		case provision.NestedPaths(dd, rt):
 			rows[rt.Host] = status.RowLayout{Layout: string(activator.LayoutNested), Reason: "no activator on this box; judged by path shape"}
 		case rt.Socket != "" && !rt.Hibernate:
