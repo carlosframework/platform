@@ -131,3 +131,48 @@ func TestUpsertRollupTwoHoursSameDay(t *testing.T) {
 		t.Fatalf("Hours[11] = %+v, want cpu avg 0.2", got.Hours["11"])
 	}
 }
+
+// TestRollupHourOwned: an hour's tagged readings are aggregated per tenant
+// over exactly the samples carrying that tenant's tag; untagged samples
+// join no owner but stay in Units; a unit never tagged has no entry.
+func TestRollupHourOwned(t *testing.T) {
+	shop := &Owner{Account: "bdn", App: "shop"}
+	rival := &Owner{Account: "rvl", App: "shop"}
+	at := time.Date(2026, 10, 26, 10, 0, 0, 0, time.UTC)
+	f := func(v float64) *float64 { return &v }
+	i := func(v int64) *int64 { return &v }
+	var samples []Sample
+	add := func(o *Owner, cpu float64) {
+		samples = append(samples, Sample{At: at.Add(time.Duration(len(samples)) * time.Minute), Units: map[string]UnitSample{
+			"carlos-exec@a.example.com": {CPUFrac: f(cpu), MemBytes: i(100), Owner: o},
+			"carlos-exec@b.example.com": {CPUFrac: f(cpu)},
+		}})
+	}
+	add(shop, 0.2)
+	add(shop, 0.4)
+	add(nil, 0.9)
+	add(rival, 0.6)
+	agg := RollupHour(samples)
+	if n := agg.Units["carlos-exec@a.example.com"]["cpu"].N; n != 4 {
+		t.Fatalf("Units cpu N = %d, want every sample (4)", n)
+	}
+	owned := agg.Owned["carlos-exec@a.example.com"]
+	if len(owned) != 2 || owned[0].Owner != *shop || owned[1].Owner != *rival {
+		t.Fatalf("owned = %+v, want bdn/shop then rvl/shop", owned)
+	}
+	if c := owned[0].Metrics["cpu"]; c.N != 2 || c.Avg < 0.2999 || c.Avg > 0.3001 {
+		t.Fatalf("bdn/shop cpu = %+v, want N 2 avg 0.3", c)
+	}
+	if c := owned[1].Metrics["cpu"]; c.N != 1 || c.Avg != 0.6 {
+		t.Fatalf("rvl/shop cpu = %+v", c)
+	}
+	if m := owned[0].Metrics["mem_bytes"]; m.N != 2 {
+		t.Fatalf("bdn/shop mem = %+v", m)
+	}
+	if _, ok := agg.Owned["carlos-exec@b.example.com"]; ok {
+		t.Fatal("a unit never tagged has owned readings")
+	}
+	if RollupHour([]Sample{{At: at, Units: map[string]UnitSample{"u": {CPUFrac: f(1)}}}}).Owned != nil {
+		t.Fatal("an hour with no tag has an Owned map (it must stay absent on the wire)")
+	}
+}

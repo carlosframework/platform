@@ -378,3 +378,44 @@ continuity family, so under stopping rule 2 the overlap summing was cut
 rather than patched again: a host read in both layouts in one tick has no
 reading that tick (`TestMergeNestedCutsAnOverlap`). Census: the changed
 units and envelope approved. The branch review stops here.
+
+## Follow-up: tags in the hourly rollups (branch rollup-tenant-tags)
+
+Usage attribution (#390, 70930b64) counts a reading for an account by
+the box's tag (live readings) or by a host in that account's namespace.
+The statements read hourly rollups, which carried no tag, so instances
+on custom domains counted against no account.
+
+Each rolled-up hour now carries, per unit, `owned`: one entry per tenant
+the box tagged any of that unit's samples with, holding the same `cpu`
+and `mem_bytes` aggregates over exactly those samples
+(`metrics.HourAgg.Owned`, `rollupOwned`). Untagged samples join no
+owner and stay only in the whole-unit aggregate. The tag rule is the
+sample's, unchanged: the rollup only groups what the box already
+vouched, sample by sample. Additive and omitted when empty.
+
+The usage sweep (`sweepUsage`, so the statements) charges a unit whose
+hostname names its account, or a platform unit, as before. A unit no
+hostname attributes is charged to each owner for its owned aggregate
+only (through the same `attribute` rule as a live tagged reading), and
+the rest of its hour is counted against no account and logged.
+
+No new request: the same day objects, a little larger. Old boxes'
+rollups have no `owned`; their custom-domain hours count nowhere, as
+now. Rides the next box release.
+
+Tests (`internal/console/usageattrib_tags_test.go`, samples tagged by the
+box's rule over box B's real registry, rolled up and stored by the box's
+own functions, the real sweep and statements pass): a custom-domain
+instance on box B counted for its owner for exactly its tagged samples
+(whole, part and untagged hours); a reused custom hostname charged to
+the predecessor for the hours its tag is on and never to the new owner,
+and to no one while B's row and activator disagree. `TestRollupHourOwned`
+in `internal/metrics`. Mutations: 6, all killed.
+
+Review (Astra, billing, 5fe6b58b): READY AFTER FIXES. One P2: the
+uncounted remainder subtracted CPU-else-memory counts, so a tagged
+memory-only sample could cancel an untagged CPU one in the log. Fixed:
+`unchargedSamples` subtracts CPU and memory counts separately and then
+applies the CPU-else-memory rule. Census: `internal/metrics` envelope
+approved. The review stops here.

@@ -424,45 +424,49 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usa
 			sweep.BoxDays[box]++
 			bl := boxLoad(box)
 			bl.Hours += float64(len(roll.Hours))
+			// charge adds one unit's aggregates for an hour to acct.
+			charge := func(acct string, um map[string]metrics.Agg) {
+				cpuCoreHours, memGBHours, instN, hasCPU, hasMem := unitHourUsage(um)
+				mm := touch(acct)
+				if hasCPU {
+					mm[usage.MeterCPUCoreHours] += cpuCoreHours
+				}
+				if hasMem {
+					mm[usage.MeterMemGBHours] += memGBHours
+				}
+				mm[usage.MeterInstanceHours] += float64(instN) / 60
+				al := bl.ByAccount[acct]
+				al.CPUCoreHours += cpuCoreHours
+				al.MemGBHours += memGBHours
+				bl.ByAccount[acct] = al
+			}
 			for _, hour := range roll.Hours {
 				for unit, um := range hour.Units {
-					var instN int
-					var cpuCoreHours, memGBHours float64
-					cpu, hasCPU := um["cpu"]
-					if hasCPU {
-						cpuCoreHours = cpu.Avg * float64(cpu.N) / 60
-						instN = cpu.N
-					}
-					mem, hasMem := um["mem_bytes"]
-					if hasMem {
-						memGBHours = mem.Avg * float64(mem.N) / 60 / 1e9
-						if instN == 0 {
-							instN = mem.N
-						}
-					}
 					who := attrib.attribute(unit, nil)
-					var acct string
 					switch who.class {
 					case unitTenant:
-						acct = who.owner.Account
+						charge(who.owner.Account, um)
 					case unitPlatform:
-						acct = release.OpsAccount
+						charge(release.OpsAccount, um)
 					default:
-						unattributed.add(box, unit, float64(instN)/60)
-						continue
+						// No hostname names this unit's account. The part
+						// of the hour its box tagged with a tenant is that
+						// tenant's, as a live tagged reading is (the box's
+						// rollup aggregates each tenant's tagged samples
+						// alone, metrics.HourAgg.Owned); the rest counts
+						// against no account.
+						var charged []map[string]metrics.Agg
+						for _, oa := range hour.Owned[unit] {
+							tag := oa.Owner
+							if w := attrib.attribute(unit, &tag); w.class == unitTenant {
+								charge(w.owner.Account, oa.Metrics)
+								charged = append(charged, oa.Metrics)
+							}
+						}
+						if n := unchargedSamples(um, charged); n > 0 {
+							unattributed.add(box, unit, float64(n)/60)
+						}
 					}
-					mm := touch(acct)
-					if hasCPU {
-						mm[usage.MeterCPUCoreHours] += cpuCoreHours
-					}
-					if hasMem {
-						mm[usage.MeterMemGBHours] += memGBHours
-					}
-					mm[usage.MeterInstanceHours] += float64(instN) / 60
-					al := bl.ByAccount[acct]
-					al.CPUCoreHours += cpuCoreHours
-					al.MemGBHours += memGBHours
-					bl.ByAccount[acct] = al
 				}
 			}
 			sweep.PerBox[box] = bl
@@ -611,6 +615,43 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, d
 		}
 	}
 	return nil
+}
+
+// unitHourUsage is one unit's hour of usage from its "cpu" and "mem_bytes"
+// aggregates: core-hours, GB-hours and the sample count that makes its
+// instance-minutes (the CPU count, else the memory count).
+func unitHourUsage(um map[string]metrics.Agg) (cpuCoreHours, memGBHours float64, instN int, hasCPU, hasMem bool) {
+	cpu, hasCPU := um["cpu"]
+	if hasCPU {
+		cpuCoreHours = cpu.Avg * float64(cpu.N) / 60
+		instN = cpu.N
+	}
+	mem, hasMem := um["mem_bytes"]
+	if hasMem {
+		memGBHours = mem.Avg * float64(mem.N) / 60 / 1e9
+		if instN == 0 {
+			instN = mem.N
+		}
+	}
+	return cpuCoreHours, memGBHours, instN, hasCPU, hasMem
+}
+
+// unchargedSamples is the instance-minutes of a unit's hour left over once
+// the charged owners' parts are taken out: CPU and memory counts are
+// subtracted separately, then the hour's own rule (the CPU count, else the
+// memory count) applies to what remains, so a tagged sample that carried
+// only memory never cancels an untagged one that carried CPU (Astra,
+// rollup-tenant-tags round 1).
+func unchargedSamples(um map[string]metrics.Agg, charged []map[string]metrics.Agg) int {
+	cpuN, memN := um["cpu"].N, um["mem_bytes"].N
+	for _, m := range charged {
+		cpuN -= m["cpu"].N
+		memN -= m["mem_bytes"].N
+	}
+	if cpuN > 0 {
+		return cpuN
+	}
+	return max(memN, 0)
 }
 
 // rollupPresenceHours converts one box's day rollup into billable box-hours

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -27,6 +28,21 @@ type Agg struct {
 type HourAgg struct {
 	Host  map[string]Agg            `json:"host"`  // "cpu","mem","disk","load1"
 	Units map[string]map[string]Agg `json:"units"` // unit -> "cpu","mem_bytes" -> Agg
+	// Owned is, per unit, the hour's readings the box tagged with a tenant
+	// (UnitSample.Owner, owner.go), aggregated per tenant over exactly the
+	// samples that carried that tag. Untagged samples are in Units only.
+	// Usage billing charges a reading no hostname attributes to these owners
+	// alone (docs/superpowers/notes/remote-instance-metrics.md). Additive:
+	// absent on every hour a box built before it rolled up.
+	Owned map[string][]OwnedAgg `json:"owned,omitempty"`
+}
+
+// OwnedAgg is the part of one unit's hour tagged with one tenant: the same
+// "cpu" and "mem_bytes" aggregates as HourAgg.Units, over only the samples
+// the box vouched were Owner's.
+type OwnedAgg struct {
+	Owner   Owner          `json:"owner"`
+	Metrics map[string]Agg `json:"metrics"`
 }
 
 // DayRollup is a box's rolled-up day, keyed by UTC hour ("00".."23") —
@@ -119,7 +135,65 @@ func RollupHour(samples []Sample) HourAgg {
 		}
 	}
 
-	return HourAgg{Host: host, Units: units}
+	return HourAgg{Host: host, Units: units, Owned: rollupOwned(samples)}
+}
+
+// rollupOwned is RollupHour's Owned: per unit and per tenant, the
+// aggregates of the samples tagged with that tenant. A sample with no tag
+// joins none. Owners are listed in account then app order, so the same
+// samples always roll up to the same bytes; nil when no sample is tagged.
+func rollupOwned(samples []Sample) map[string][]OwnedAgg {
+	type key struct {
+		unit  string
+		owner Owner
+	}
+	cpu := map[key][]float64{}
+	mem := map[key][]float64{}
+	seen := map[key]bool{}
+	for _, s := range samples {
+		for name, u := range s.Units {
+			if u.Owner == nil {
+				continue
+			}
+			k := key{name, *u.Owner}
+			seen[k] = true
+			if u.CPUFrac != nil {
+				cpu[k] = append(cpu[k], *u.CPUFrac)
+			}
+			if u.MemBytes != nil {
+				mem[k] = append(mem[k], float64(*u.MemBytes))
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := map[string][]OwnedAgg{}
+	for k := range seen {
+		m := map[string]Agg{}
+		if agg, ok := aggOf(cpu[k]); ok {
+			m["cpu"] = agg
+		}
+		if agg, ok := aggOf(mem[k]); ok {
+			m["mem_bytes"] = agg
+		}
+		if len(m) > 0 {
+			out[k.unit] = append(out[k.unit], OwnedAgg{Owner: k.owner, Metrics: m})
+		}
+	}
+	for unit := range out {
+		sort.Slice(out[unit], func(i, j int) bool {
+			a, b := out[unit][i].Owner, out[unit][j].Owner
+			if a.Account != b.Account {
+				return a.Account < b.Account
+			}
+			return a.App < b.App
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // UpsertRollup reads box's day object for hour's UTC date (a missing

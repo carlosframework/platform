@@ -14,8 +14,10 @@ package console
 //
 //  1. The box's own tag on the reading (metrics.UnitSample.Owner,
 //     docs/superpowers/notes/remote-instance-metrics.md): the box vouches
-//     that everything the reading measured was that tenant's. Day rollups
-//     carry no tag, so this applies to live readings only.
+//     that everything the reading measured was that tenant's. A day
+//     rollup's hour carries, per unit, each tenant's tagged samples
+//     aggregated alone (metrics.HourAgg.Owned), so the statements count the
+//     tagged part of an hour for its tenant and the untagged part for none.
 //  2. A hostname that names its account by construction: <...>.<sqid>.<apps
 //     domain>, the account's own platform namespace (the console pins a
 //     self-serve app's domain to it, handleAPIInstanceEnable), or a
@@ -147,7 +149,8 @@ func instanceHost(unit string) (string, bool) {
 }
 
 // attribute is the owner of a reading of unit. tag is the tenant the box
-// tagged the reading with, nil for none (and always nil for a rollup).
+// tagged the reading with, nil for none (a rollup hour's whole-unit
+// aggregate; its tagged parts come with their owner, HourAgg.Owned).
 func (a *usageAttribution) attribute(unit string, tag *metrics.Owner) unitOwnership {
 	host, ok := instanceHost(unit)
 	if !ok {
