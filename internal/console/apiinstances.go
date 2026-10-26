@@ -40,6 +40,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/regionlabel"
@@ -352,14 +353,23 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 	// A record whose route is on another box has no row here. Its health
 	// comes from the box that reports it, the same join the app pages make
 	// (remoteinstances.go): only a report whose rollout names this record's
-	// own account and app. It takes no metrics readings at all: the word
-	// comes from the rollout's awake, down and transient alone. A record no
-	// box reports stays "Setting up" when every box was read; when the read
-	// was incomplete, the record is placed on a customer fleet, or the only
-	// report names no tenant, its state is unknown and says so.
+	// own account and app. Its word comes from the rollout's awake, down
+	// and transient, and, as on the Running tab, a reading its box tagged
+	// with this record's own account and app counts as awake
+	// (ownerAppMetricsFrom's tenant rule). A record no box reports stays
+	// "Setting up" when every box was read; when the read was incomplete,
+	// the record is placed on a customer fleet, or the only report names no
+	// tenant, its state is unknown and says so.
 	if s.cfg.Releases != nil {
 		var facts appFacts
 		loaded := false
+		type remoteWord struct {
+			rec    provision.Record
+			kind   string
+			status string
+			awake  bool
+		}
+		var pending []remoteWord
 		for _, rec := range recs {
 			if _, local := byHost[rec.Host]; local {
 				continue
@@ -389,7 +399,30 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 				// page says.
 				status = "failed"
 			}
-			out[rec.Host] = healthWord(kind, status, rec.HibernateOrDefault(), rep.awake, true)
+			pending = append(pending, remoteWord{rec: rec, kind: kind, status: status, awake: rep.awake})
+		}
+		if len(pending) > 0 {
+			hosts := make([]string, 0, len(pending))
+			since := make(map[string]time.Time, len(pending))
+			tenants := make(map[string]metrics.Owner, len(pending))
+			for _, p := range pending {
+				hosts = append(hosts, p.rec.Host)
+				since[p.rec.Host] = p.rec.CreatedAt
+				tenants[p.rec.Host] = metrics.Owner{Account: p.rec.Account, App: p.rec.App}
+			}
+			reporting := map[string]bool{}
+			am, err := s.ownerAppMetricsFrom(ctx, hosts, nil, since, tenants)
+			if err != nil {
+				log.Printf("console: api instances health: remote metrics: %v", err)
+			}
+			for _, m := range am {
+				if m.Reporting() {
+					reporting[m.Host] = true
+				}
+			}
+			for _, p := range pending {
+				out[p.rec.Host] = healthWord(p.kind, p.status, p.rec.HibernateOrDefault(), p.awake || reporting[p.rec.Host], true)
+			}
 		}
 	}
 	// Readings start with each record's created_at, as on the app pages: a
@@ -431,7 +464,7 @@ func (s *Server) healthByHost(ctx context.Context, routeFor map[string]registry.
 			unitByHost[h] = rt.Unit
 		}
 	}
-	am, err := s.ownerAppMetricsFrom(ctx, hosts, unitByHost, sinceByHost)
+	am, err := s.ownerAppMetricsFrom(ctx, hosts, unitByHost, sinceByHost, nil)
 	if err != nil {
 		// An unreadable sweep is not knowledge that these instances are
 		// down: every host reads as not-reporting below, which healthWord

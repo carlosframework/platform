@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
@@ -360,18 +361,22 @@ type RouteView struct {
 	aliases  []string
 	boxAwake bool
 	// unknown says the row's process state is not known (remoteRoute):
-	// its health reads "Can't tell right now". A remote row takes no
-	// metrics readings at all (appResourceMetrics skips it).
+	// its health reads "Can't tell right now".
 	unknown bool
-	// since is when this local row's owner came to have the host: its
-	// instance record's created_at (addRemoteRows). Metrics samples before
-	// it are not this owner's (ownerAppMetricsFrom).
+	// tenant is a remote row's record's account and app: the only tag its
+	// metrics samples may carry (ownerAppMetricsFrom,
+	// docs/superpowers/notes/remote-instance-metrics.md). Zero on a local
+	// row, whose readings are not filtered by tag.
+	tenant metrics.Owner
+	// since is when this row's owner came to have the host: its instance
+	// record's created_at (addRemoteRows, remoteRoute). Metrics samples
+	// before it are not this owner's (ownerAppMetricsFrom).
 	since time.Time
-	// bounded says since applies to this local row's readings, zero
-	// meaning no readings at all: every local row that is provisioned or
-	// has a record. A provisioned local row whose record could not be read
-	// has an unknown start, so it shows nothing rather than the whole
-	// window. Only a hand route with no record is unbounded.
+	// bounded says since applies to this row's readings, zero meaning no
+	// readings at all: every remote row, and every local row that is
+	// provisioned or has a record. A provisioned local row whose record
+	// could not be read has an unknown start, so it shows nothing rather
+	// than the whole window. Only a hand route with no record is unbounded.
 	bounded bool
 }
 

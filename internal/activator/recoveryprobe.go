@@ -87,7 +87,7 @@ func (a *Service) RecoveryProbe(ctx context.Context, rt registry.Route, p StartP
 	if a.entries == nil {
 		a.entries = make(map[string]*actEntry)
 	}
-	a.entries[rt.Host] = e
+	a.putEntryLocked(rt.Host, e)
 	fence := a.fences[rt.Host]
 	a.mu.Unlock()
 	if a.lifeCtx != nil {

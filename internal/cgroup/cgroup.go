@@ -223,6 +223,14 @@ type Manager struct {
 	// and in tests, where the window exposes no exempt leaf and the fallback
 	// keeps its Ruling 2 behaviour.
 	fencedSpawn bool
+	// leftover is the hosts whose per-host dir sweepStale could not remove
+	// at setup: something a previous agent started may still be alive in
+	// it. unswept says setup did not sweep at all (a retaining setup) or
+	// could not list the root, so no host's dir is known clean. Both are
+	// written once, during setup, before the manager is shared; read only
+	// after (Leftover).
+	leftover map[string]bool
+	unswept  bool
 	// locks holds each host's start lock (hostLock), made on first use.
 	locksMu sync.Mutex
 	locks   map[string]*sync.Mutex
@@ -351,6 +359,7 @@ func setupAt(root string, logf func(string, ...any), retain bool) (*Manager, err
 		m.sweepStale()
 	} else {
 		m.seedKilled()
+		m.unswept = true // kept dirs may hold an earlier agent's processes
 	}
 	return m, nil
 }
@@ -361,6 +370,9 @@ func setupAt(root string, logf func(string, ...any), retain bool) (*Manager, err
 func (m *Manager) sweepStale() {
 	entries, err := os.ReadDir(m.root)
 	if err != nil {
+		// Nothing was swept, so nothing is known clean (Leftover).
+		m.logf("cgroup: stale exec dirs not swept: %v", err)
+		m.unswept = true
 		return
 	}
 	for _, e := range entries {
@@ -382,8 +394,22 @@ func (m *Manager) sweepStale() {
 		}
 		if err := os.Remove(dir); err != nil {
 			m.logf("cgroup: stale %s not removed: %v", e.Name(), err)
+			if m.leftover == nil {
+				m.leftover = map[string]bool{}
+			}
+			m.leftover[strings.TrimPrefix(e.Name(), execPrefix)] = true
 		}
 	}
+}
+
+// Leftover reports whether host's dir may hold what a previous agent left:
+// setup's sweep could not remove it, or setup swept nothing (a retaining
+// setup, or a root it could not list), so no dir is known clean. The
+// metrics sampler never vouches for such a host's tenant in this agent's
+// life (docs/superpowers/notes/remote-instance-metrics.md). Nil-safe: no
+// manager, no exec cgroups, no leftovers.
+func (m *Manager) Leftover(host string) bool {
+	return m != nil && (m.unswept || m.leftover[host])
 }
 
 // ErrKilledCgroupKept is a start refused because the cgroup it would spawn

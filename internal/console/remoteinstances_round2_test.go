@@ -75,7 +75,7 @@ func TestOwnerMetricsSinceRules(t *testing.T) {
 	twoSamples(t, fx.rel, "box-x", "carlos-exec@"+host, time.Now().Add(-3*time.Hour), time.Now().Add(-90*time.Second))
 	for name, since := range map[string]time.Time{"unknown start": {}, "start after the newest sample": time.Now().Add(-time.Minute)} {
 		fx.srv.metricsCache = metricsCache{}
-		am, err := fx.srv.ownerAppMetricsFrom(context.Background(), []string{host}, nil, map[string]time.Time{host: since})
+		am, err := fx.srv.ownerAppMetricsFrom(context.Background(), []string{host}, nil, map[string]time.Time{host: since}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

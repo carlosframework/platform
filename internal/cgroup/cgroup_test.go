@@ -567,3 +567,73 @@ func TestPlansTierMemoryAgrees(t *testing.T) {
 		t.Errorf("plans.TierMemoryMB[default] = %d, cgroup TierDefault = %d MB", got, want)
 	}
 }
+
+// TestLeftoverNamesHostsTheSweepCouldNotRemove: a host whose dir a previous
+// agent left populated may still hold that agent's processes, so the
+// metrics sampler never vouches for it in this agent's life (remote
+// instance metrics note). Swept and never-seen hosts are not leftovers,
+// and a nil manager reports none. (A retaining setup reports every host:
+// TestLeftoverAfterAnUnreadableSweep.)
+func TestLeftoverNamesHostsTheSweepCouldNotRemove(t *testing.T) {
+	root := newDelegatedRoot(t)
+	if err := os.Mkdir(filepath.Join(root, "carlos-exec@old.example.com"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "carlos-exec@busy.example.com", "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Leftover("busy.example.com") {
+		t.Error("a dir the sweep could not remove is not a leftover")
+	}
+	for _, h := range []string{"old.example.com", "new.example.com"} {
+		if m.Leftover(h) {
+			t.Errorf("%s reported as a leftover", h)
+		}
+	}
+	var none *Manager
+	if none.Leftover("busy.example.com") {
+		t.Error("a nil manager reported a leftover")
+	}
+}
+
+// TestLeftoverAfterAnUnreadableSweep (Astra, branch round 1, P1): when
+// setup cannot list the delegated root, it cannot know which per-host dirs
+// a previous agent left, so every host is a leftover for this agent's
+// life, even after the root reads again. A retaining setup removes
+// nothing, so the same holds there.
+func TestLeftoverAfterAnUnreadableSweep(t *testing.T) {
+	root := newDelegatedRoot(t)
+	if err := os.MkdirAll(filepath.Join(root, "carlos-exec@busy.example.com"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0o300); err != nil { // writable, not listable
+		t.Fatal(err)
+	}
+	if _, err := os.ReadDir(root); err == nil {
+		t.Skip("the root is listable without read permission here (running as root?)")
+	}
+	m, err := SetupAt(root, t.Logf)
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"busy.example.com", "new.example.com"} {
+		if !m.Leftover(h) {
+			t.Errorf("%s is not a leftover after a sweep that could not list the root", h)
+		}
+	}
+
+	retained, err := SetupAtRetaining(newDelegatedRoot(t), t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !retained.Leftover("new.example.com") {
+		t.Error("a retaining setup reported a host as known clean")
+	}
+}

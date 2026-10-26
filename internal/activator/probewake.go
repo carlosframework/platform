@@ -213,7 +213,7 @@ func (a *Service) ProbeWake(ctx context.Context, cfg ProbeConfig) (ProbeResult, 
 		a.mu.Unlock()
 		return ProbeResult{}, errors.Join(ErrProbeRefused, errProbeLive)
 	}
-	a.entries[cfg.Host] = e
+	a.putEntryLocked(cfg.Host, e)
 	a.mu.Unlock()
 	if probeWakePublished != nil {
 		probeWakePublished()

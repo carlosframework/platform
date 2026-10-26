@@ -24,6 +24,10 @@ type UnitSample struct {
 	MemPeakBytes *int64   `json:"mem_peak_bytes"`
 	ReadBytes    *int64   `json:"read_bytes"`  // cumulative
 	WriteBytes   *int64   `json:"write_bytes"` // cumulative
+	// Owner is the tenant the box vouches this reading measured (owner.go),
+	// nil when it vouches none. Additive: omitted when unset, so a chunk
+	// from a box built before it reads exactly as it did.
+	Owner *Owner `json:"owner,omitempty"`
 }
 
 // Sample is one point-in-time reading of a box: the host as a whole plus

@@ -492,6 +492,9 @@ type actEntry struct {
 	host            string
 	route           registry.Route
 	state           actState
+	// tenancyNo is this entry's number in Tenancies (tenancies.go), 0 until
+	// it is first vouched. Under a.mu.
+	tenancyNo uint64
 
 	ready       chan struct{} // waking: closed when the wake resolves; then check err
 	err         error         // waking: the wake's outcome
@@ -1210,6 +1213,13 @@ type Service struct {
 
 	mu      sync.Mutex
 	entries map[string]*actEntry
+	// tenancySeq numbers the entries Tenancies vouches for; hostTenants is
+	// the first tenant each host's entries named in this agent's life, and
+	// hostMixed the hosts whose entries have named two (putEntryLocked).
+	// Under a.mu.
+	tenancySeq  uint64
+	hostTenants map[string]tenantKey
+	hostMixed   map[string]bool
 	// shuttingDown is set by Shutdown before it stops anything, and read by
 	// the supervised-respawn goroutines: the agent is going away, so nothing
 	// new may be spawned against a DB whose lease is about to be released.
@@ -1545,7 +1555,7 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			// and two restore attempts per request (#184, seen only as a
 			// loaded-suite test flake because the window is that narrow).
 			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
-			a.entries[rt.Host] = e
+			a.putEntryLocked(rt.Host, e)
 			go a.wake(e)
 			edge.MarkWoke(req)
 		}
@@ -3281,7 +3291,7 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 			// fails deletes its entry, so the initiator would find nothing and
 			// start a second one.
 			e = a.newWorkerEntry(rt)
-			a.entries[rt.Host] = e
+			a.putEntryLocked(rt.Host, e)
 			go a.wake(e)
 		} else if !e.worker {
 			// A live entry for this host that is NOT a worker means the route
@@ -5072,7 +5082,7 @@ func (a *Service) sweepOnce() {
 		} else {
 			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
 		}
-		a.entries[rt.Host] = e
+		a.putEntryLocked(rt.Host, e)
 		go a.wake(e)
 	}
 
@@ -5105,7 +5115,7 @@ func (a *Service) sweepOnce() {
 		}
 		log.Printf("activator: always-on sidecar %s is not running — starting it", rt.Host)
 		e := a.newWorkerEntry(rt)
-		a.entries[rt.Host] = e
+		a.putEntryLocked(rt.Host, e)
 		go a.wake(e)
 		started++
 	}

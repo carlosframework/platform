@@ -36,6 +36,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
@@ -391,9 +392,10 @@ type remoteRows struct {
 // Asleep, Not responding or Serving. That includes static sites and
 // instances that never sleep, which the rollout report does not cover.
 //
-// No metrics: a remote row takes no CPU or memory readings and no graphs
-// (appResourceMetrics skips it), since no sample on any box is proven to
-// be this owner's. Unit and Caps are deliberately empty. Restartable is false: the browser restart door acts on the console box's
+// Metrics: a remote row reads only samples its box tagged with the
+// record's own account and app, from the record's created_at on
+// (RouteView.tenant and since; ownerAppMetricsFrom). The hostname alone is
+// never enough. Unit and Caps are deliberately empty. Restartable is false: the browser restart door acts on the console box's
 // registry only.
 func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string, dns DNSTargets) (RouteView, DomainView) {
 	kind := rec.Kind
@@ -412,6 +414,9 @@ func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string,
 		Environment: rec.Environment,
 		Provisioned: true,
 		remote:      true,
+		tenant:      metrics.Owner{Account: rec.Account, App: rec.App},
+		since:       rec.CreatedAt,
+		bounded:     true,
 	}
 	typ := "custom"
 	if strings.HasPrefix(ch, "canary/") {

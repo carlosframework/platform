@@ -81,7 +81,7 @@ func TestRunningTileCountsInstancesOnOtherBoxes(t *testing.T) {
 	if strings.Contains(ov, "Can&#39;t tell right now") {
 		t.Fatalf("overview says it can't tell with every remote state known:\n%s", ov)
 	}
-	// Still no remote metrics: the Resources tile is as it was.
+	// The samples are untagged (remote-instance-metrics): no remote reading.
 	for _, bad := range []string{"27%", "3.0 MB", "v8", "70.0 MB"} {
 		if strings.Contains(ov, bad) {
 			t.Fatalf("overview shows %q, a remote reading or another account's report:\n%s", bad, ov)
@@ -91,7 +91,10 @@ func TestRunningTileCountsInstancesOnOtherBoxes(t *testing.T) {
 	if !strings.Contains(ov, "8.0 KB") {
 		t.Fatalf("Database tile is not B's two sizes:\n%s", ov)
 	}
-	if i := strings.Index(ov, "<h2>Resources</h2>"); i < 0 || !strings.Contains(ov[i:], "— · —</p>\n    <p class=\"tile-detail\">no data right now</p>") {
+	// The sweep was read (remote rows read it too since
+	// remote-instance-metrics) and none of its samples is tagged with this
+	// tenant: no readings, "no recent data", not a failed sweep.
+	if i := strings.Index(ov, "<h2>Resources</h2>"); i < 0 || !strings.Contains(ov[i:], "— · —</p>\n    <p class=\"tile-detail\">no recent data</p>") {
 		t.Fatalf("Resources tile changed:\n%s", ov)
 	}
 }

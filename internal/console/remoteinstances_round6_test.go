@@ -12,12 +12,15 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 )
 
-// Astra round 6, P1 #1: remote rows take no metrics. Every box that could
-// hold a sample of the remote host's unit has a fresh one (its own box, the
-// console's box, a third box), and its own box's rollout says it is asleep.
-// No remote row on any page, nor `carlos instances list`, may carry a
-// reading, a graph or a Running word drawn from a sample. The local row on
-// the console's box keeps its readings.
+// Astra round 6, P1 #1: remote rows took no metrics. Since
+// remote-instance-metrics they take only samples their box tagged with the
+// record's tenant, so this is now the untagged case (a box built before
+// tagging): every box that could hold a sample of the remote host's unit
+// has a fresh, untagged one (its own box, the console's box, a third box),
+// and its own box's rollout says it is asleep. No remote row on any page,
+// nor `carlos instances list`, may carry a reading, a graph or a Running
+// word drawn from a sample. The local row on the console's box keeps its
+// readings.
 func TestRemoteRowsNeverCarrySamples(t *testing.T) {
 	tb := newTwoBoxes(t)
 	tb.setUp(t, true)
@@ -47,8 +50,10 @@ func TestRemoteRowsNeverCarrySamples(t *testing.T) {
 	}
 	local := false
 	for _, m := range tb.fx.srv.appResourceMetrics(context.Background(), &views[0], tb.account(t)) {
-		if remote[m.Host] {
-			t.Fatalf("a remote row carries a metrics row: %+v", m)
+		// Since remote-instance-metrics a remote row has a metrics row, but
+		// an untagged sample is never its reading.
+		if remote[m.Host] && (m.Reporting() || m.CPUFrac != nil || m.MemBytes != nil || m.SparkCPU != "") {
+			t.Fatalf("a remote row carries an untagged reading: %+v", m)
 		}
 		if m.Host == localHost && m.Reporting() && m.CPUFrac != nil {
 			local = true

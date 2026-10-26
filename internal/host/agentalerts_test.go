@@ -47,7 +47,7 @@ func TestStuckMarkBeforeMetricsReachesTheSink(t *testing.T) {
 				if _, _, err := openStatusStore(context.Background(), os.Getenv); err == nil {
 					t.Fatal("fixture: the metrics store opened")
 				}
-				metricsLoop(t.TempDir(), nil, sinks)
+				metricsLoop(t.TempDir(), nil, nil, sinks)
 			}
 
 			h := newRevertHarness(t)
@@ -130,8 +130,8 @@ func TestAgentArmsPagingBeforeMovesConsumers(t *testing.T) {
 			if _, ok := at[name]; !ok {
 				at[name] = n.Pos()
 			}
-			if name == "metricsLoop" && len(n.Args) == 3 {
-				metricsArg = n.Args[2]
+			if name == "metricsLoop" && len(n.Args) == 4 {
+				metricsArg = n.Args[3]
 			}
 		}
 		return true

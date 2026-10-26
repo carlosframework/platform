@@ -33,7 +33,11 @@ type sampleProbes struct {
 	memFrac  func() *float64
 	diskFrac func() *float64
 	units    func() map[string]unitRaw
-	now      func() time.Time
+	// owners is the box's word on whose processes each exec cgroup holds
+	// (metricsOwners), read before and after units so a reading is tagged
+	// only when nothing changed during it. nil tags nothing.
+	owners func() map[string]metrics.Vouch
+	now    func() time.Time
 }
 
 // samplerMaxBuf hard-caps sm.buf at ~2h of 60s ticks. metricsFlush only
@@ -57,7 +61,8 @@ const samplerMaxBuf = 120
 // process for the first time in the same call.
 type sampler struct {
 	prevCPU      *metrics.CPUCounters
-	prevUnit     map[string]*int64 // unit -> cpu usec at previous tick
+	prevUnit     map[string]*int64         // unit -> cpu usec at previous tick
+	prevOwner    map[string]*metrics.Owner // unit -> owner vouched at previous tick (nil: none)
 	prevAt       time.Time
 	buf          []metrics.Sample
 	writtenHours map[string]bool // hour -> this process has written/merged it at least once
@@ -74,7 +79,14 @@ func (sm *sampler) tick(p sampleProbes) {
 	l1, l5, l15 := p.loadavg()
 	mem := p.memFrac()
 	disk := p.diskFrac()
+	var before, after map[string]metrics.Vouch
+	if p.owners != nil {
+		before = p.owners()
+	}
 	units := p.units()
+	if p.owners != nil {
+		after = p.owners()
+	}
 
 	var elapsed time.Duration
 	if !sm.prevAt.IsZero() {
@@ -102,7 +114,11 @@ func (sm *sampler) tick(p sampleProbes) {
 			}
 			newPrevUnit[name] = u.cpuUsec
 		}
+		metrics.TagUnits(unitSamples, before, after)
 	}
+	// The CPU fraction above is a delta from the previous tick's counter:
+	// a reading keeps its tag only if that tick vouched the same tenant.
+	sm.prevOwner = metrics.CarryTags(unitSamples, sm.prevOwner)
 
 	sm.buf = append(sm.buf, metrics.Sample{
 		At: now,
@@ -603,7 +619,7 @@ func httpPostWebhook(url string, body []byte) error { return alerting.PostJSON(u
 // start, and a route stamped this afternoon would go unsampled until the next
 // restart. A nil func means "no stamped units" — the darwin/dev shape, and
 // what every test double passes.
-func realSampleProbes(execRoot string, stampedUnits func() []string) sampleProbes {
+func realSampleProbes(execRoot string, stampedUnits func() []string, owners func() map[string]metrics.Vouch) sampleProbes {
 	return sampleProbes{
 		procStat: readProcStat,
 		loadavg:  readLoadAvg,
@@ -616,7 +632,8 @@ func realSampleProbes(execRoot string, stampedUnits func() []string) sampleProbe
 			}
 			return realUnitReadings(execRoot, stamped)
 		},
-		now: time.Now,
+		owners: owners,
+		now:    time.Now,
 	}
 }
 
@@ -750,10 +767,13 @@ func BoxLabel() string { return metricsBoxLabel(os.Getenv, readMachineID()) }
 // minute. It is a func, not the registry handle, so this loop keeps its "no
 // state but a bucket and /proc" shape; nil = none.
 //
+// owners tags each exec cgroup's reading with the tenant the box vouches
+// for (metricsOwners, agent.go's wiring); nil tags nothing.
+//
 // sinks are the agent's alert sinks, built and armed for paging by runAgent
 // at startup (armAgentAlerts); the loop delivers its alerts on them and
 // never builds or arms its own. nil delivers nowhere.
-func metricsLoop(execRoot string, stampedUnits func() []string, sinks *alertSinks) {
+func metricsLoop(execRoot string, stampedUnits func() []string, owners func() map[string]metrics.Vouch, sinks *alertSinks) {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
 	// nil no one expected — must not take the box down with it. Monitoring
@@ -801,7 +821,7 @@ func metricsLoop(execRoot string, stampedUnits func() []string, sinks *alertSink
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to %s", target)
 
 	sm := &sampler{}
-	probes := realSampleProbes(execRoot, stampedUnits)
+	probes := realSampleProbes(execRoot, stampedUnits, owners)
 	tick := 0
 	// One watch for the life of the loop: its memory of what it has already
 	// alerted is what keeps a standing refusal from paging every minute.

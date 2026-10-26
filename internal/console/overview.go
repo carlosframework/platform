@@ -56,14 +56,15 @@ type OverviewStats struct {
 	// MetricsUnavailable: the sweep itself failed (nil metrics) while an
 	// instance on the console's own box needed it, which is "readings
 	// unavailable", not "zero instances reporting". The Running tile and
-	// the verdict read it. An instance on another box takes no readings
-	// (appResourceMetrics), so an app with none on this box has nothing the
-	// sweep could fail at: its tile counts the box reports' awake state.
+	// the verdict read it. An instance on another box has its state from
+	// its box report even when the sweep fails, so an app with none on
+	// this box keeps counting the reports' awake state; its readings, only
+	// samples tagged with its own tenant (remote-instance-metrics), are
+	// extra evidence it is running.
 	MetricsUnavailable bool
-	// ResourcesUnavailable: no readings were taken at all (nil metrics),
-	// whether the sweep failed or every instance is on another box. The
-	// Resources tile's "no data right now" reads it; remote CPU and memory
-	// are not shown.
+	// ResourcesUnavailable: no readings were taken at all (nil metrics):
+	// the sweep failed, or the app has no instance. The Resources tile's
+	// "no data right now" reads it.
 	ResourcesUnavailable bool
 
 	// InstanceExpected is how many of this account's routes are lifecycle-
@@ -122,9 +123,9 @@ type OverviewStats struct {
 func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, versions []VersionView, dbJoin boxJoin) OverviewStats {
 	st := OverviewStats{ResourcesUnavailable: metrics == nil}
 	unknownInstances := 0
-	// localInstances is how many of the account's instances the sweep was
-	// asked for: only those on the console's own box (appResourceMetrics).
-	// With none, a nil read is no sweep, not a failed one.
+	// localInstances is how many of the account's instances are on the
+	// console's own box, whose state rests on the sweep alone. With none,
+	// a failed sweep leaves every state to the box reports.
 	localInstances := 0
 	st.Deployment = observedDeployment(view.Routes, acct)
 	reporting := make(map[string]bool, len(metrics))

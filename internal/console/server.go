@@ -50,6 +50,7 @@ import (
 	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/perf"
@@ -3849,21 +3850,24 @@ func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Ac
 	hib := make(map[string]bool, len(view.Routes))
 	unitByHost := make(map[string]string, len(view.Routes))
 	sinceByHost := map[string]time.Time{}
+	tenantByHost := map[string]metrics.Owner{}
 	for _, rt := range view.Routes {
 		if rt.Account != acct.Sqid {
 			continue
 		}
-		// An instance on another box takes no readings at all: its host
-		// name alone is not this tenant's, since another box may serve it
-		// for someone else, and no sample on any box is proven theirs. Its
-		// row shows the no-data state (remoteinstances.go).
+		// An instance on another box reads only samples its box tagged
+		// with this record's account and app: its host name alone is not
+		// this tenant's, since the name changes hands and another box may
+		// serve it for someone else (remoteinstances.go,
+		// docs/superpowers/notes/remote-instance-metrics.md).
 		if rt.remote {
-			continue
+			tenantByHost[rt.Host] = rt.tenant
 		}
 		// History starts when this owner came to have the host: samples
 		// from a previous tenant of the same hostname are not theirs. A
-		// local row that is provisioned or has a record is bounded
-		// (RouteView.bounded); only a hand route with no record is not.
+		// remote row, and a local row that is provisioned or has a record,
+		// is bounded (RouteView.bounded); only a hand route with no record
+		// is not.
 		if rt.bounded {
 			sinceByHost[rt.Host] = rt.since
 		}
@@ -3873,7 +3877,7 @@ func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Ac
 			unitByHost[rt.Host] = rt.Unit
 		}
 	}
-	am, err := s.ownerAppMetricsFrom(ctx, hosts, unitByHost, sinceByHost)
+	am, err := s.ownerAppMetricsFrom(ctx, hosts, unitByHost, sinceByHost, tenantByHost)
 	if err != nil {
 		log.Printf("console: app metrics %s: %v", view.App, err)
 		return nil

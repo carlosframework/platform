@@ -51,6 +51,11 @@ type UnitRow struct {
 	// float32 and one int64 per sample per running unit.
 	cpu []float32
 	mem []int64
+	// owner is the tenant the box tagged the unit's reading with at each
+	// swept sample, as an index into BoxMetricsView.owners, -1 where it
+	// tagged none (metrics.UnitSample.Owner). A remote row reads only the
+	// samples tagged with its record's tenant (ownerAppMetricsFrom).
+	owner []int32
 }
 
 // BoxMetricsView is one box's assembled dashboard row: latest host readings
@@ -65,6 +70,19 @@ type BoxMetricsView struct {
 	// times is each swept sample's time, oldest first: the x axis of every
 	// unit's cpu and mem series.
 	times []time.Time
+	// owners is the distinct tenants the box's samples were tagged with,
+	// indexed by UnitRow.owner.
+	owners []metrics.Owner
+}
+
+// ownerIndex is tenant's index in v.owners, -1 when no sample carries it.
+func (v BoxMetricsView) ownerIndex(tenant metrics.Owner) int32 {
+	for i, o := range v.owners {
+		if o == tenant {
+			return int32(i)
+		}
+	}
+	return -1
 }
 
 // AlertRow is one currently-firing rule on one box. LoadMetrics only ever
@@ -593,6 +611,26 @@ func buildBoxView(box string, samples []metrics.Sample) BoxMetricsView {
 	for i, sm := range samples {
 		view.times[i] = sm.At
 	}
+	index := map[metrics.Owner]int32{}
+	for r := range view.Units {
+		name := view.Units[r].Unit
+		series := make([]int32, len(samples))
+		for i, sm := range samples {
+			series[i] = -1
+			u, ok := sm.Units[name]
+			if !ok || u.Owner == nil {
+				continue
+			}
+			k, seen := index[*u.Owner]
+			if !seen {
+				k = int32(len(view.owners))
+				index[*u.Owner] = k
+				view.owners = append(view.owners, *u.Owner)
+			}
+			series[i] = k
+		}
+		view.Units[r].owner = series
+	}
 	return view
 }
 
@@ -666,20 +704,33 @@ func unitRawMem(samples []metrics.Sample, unit string) []int64 {
 // since, the memory one scaled to the peak within them. ok is false when
 // the unit has no sample there at all.
 func sparksSince(times []time.Time, u UnitRow, since time.Time) (cpu, mem string, ok bool) {
+	return sparksWhere(times, u, since, nil)
+}
+
+// sparksWhere is sparksSince drawn from only the samples keep accepts (all
+// of them when keep is nil): a remote row's graph is redrawn from the
+// samples tagged with its tenant alone, the memory one scaled to the peak
+// within those. ok is false when no sample qualifies.
+func sparksWhere(times []time.Time, u UnitRow, since time.Time, keep func(i int) bool) (cpu, mem string, ok bool) {
 	if len(times) != len(u.cpu) || len(times) != len(u.mem) {
 		return "", "", false
 	}
 	k := sort.Search(len(times), func(i int) bool { return !times[i].Before(since) })
-	if k >= len(times) {
+	var idx []int
+	for i := k; i < len(times); i++ {
+		if keep == nil || keep(i) {
+			idx = append(idx, i)
+		}
+	}
+	if len(idx) == 0 {
 		return "", "", false
 	}
-	n := len(times) - k
-	cs := make([]*float64, n)
+	cs := make([]*float64, len(idx))
 	var peak int64
-	for i := k; i < len(times); i++ {
+	for j, i := range idx {
 		if c := u.cpu[i]; !math.IsNaN(float64(c)) {
 			f := float64(c)
-			cs[i-k] = &f
+			cs[j] = &f
 		}
 		if u.mem[i] > peak {
 			peak = u.mem[i]
@@ -687,11 +738,11 @@ func sparksSince(times []time.Time, u UnitRow, since time.Time) (cpu, mem string
 	}
 	var ms []*float64
 	if peak > 0 {
-		ms = make([]*float64, n)
-		for i := k; i < len(times); i++ {
+		ms = make([]*float64, len(idx))
+		for j, i := range idx {
 			if u.mem[i] >= 0 {
 				f := float64(u.mem[i]) / float64(peak)
-				ms[i-k] = &f
+				ms[j] = &f
 			}
 		}
 	}
@@ -791,16 +842,23 @@ func (m InstanceMetrics) Reporting() bool { return m.Box != "" }
 // readings, Reporting false), never zeros and never silently dropped — an
 // owner whose instance is asleep must still see it listed.
 func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string, unitByHost map[string]string) ([]InstanceMetrics, error) {
-	return s.ownerAppMetricsFrom(ctx, hosts, unitByHost, nil)
+	return s.ownerAppMetricsFrom(ctx, hosts, unitByHost, nil, nil)
 }
 
 // ownerAppMetricsFrom is OwnerAppMetrics where sinceByHost bounds a host's
 // readings by when its current owner's route or record came to exist
 // (graphs redrawn from later samples only; a zero time is no readings). A
-// host not named there reads as before: the freshest box's sample. Only
-// instances on the console's own box are ever asked for: an instance on
-// another box takes no readings (remoteinstances.go).
-func (s *Server) ownerAppMetricsFrom(ctx context.Context, hosts []string, unitByHost map[string]string, sinceByHost map[string]time.Time) ([]InstanceMetrics, error) {
+// host not named there reads as before: the freshest box's sample.
+//
+// tenantByHost names the hosts that live on another box (remote rows) and
+// the tenant their record names. Such a host reads ONLY samples the box
+// tagged with exactly that tenant (docs/superpowers/notes/remote-instance-metrics.md):
+// a box counts only when the unit's newest sample carries the tag, and the
+// graphs are drawn from tagged samples alone. No tag (a box built before
+// tagging, or a reading the box would not vouch for), another tenant's tag
+// or no start in sinceByHost means nothing from that box. The hostname is
+// never enough: it changes hands. This is the one place the rule lives.
+func (s *Server) ownerAppMetricsFrom(ctx context.Context, hosts []string, unitByHost map[string]string, sinceByHost map[string]time.Time, tenantByHost map[string]metrics.Owner) ([]InstanceMetrics, error) {
 	// The allowlist, keyed by the unit names each host can legally match.
 	// Matching is exact-string on this map: a unit the caller did not ask
 	// for cannot be reached by any path below.
@@ -856,8 +914,21 @@ func (s *Server) ownerAppMetricsFrom(ctx context.Context, hosts []string, unitBy
 			// readings at all; with a newest sample older than the start,
 			// not even the current one.
 			since, bounded := sinceByHost[host]
+			tenant, strict := tenantByHost[host]
+			if strict && !bounded {
+				continue // a remote row with no known start reads nothing
+			}
 			if bounded && (since.IsZero() || box.At.Before(since)) {
 				continue
+			}
+			var tagged func(i int) bool
+			if strict {
+				k := box.ownerIndex(tenant)
+				n := len(u.owner)
+				if k < 0 || n == 0 || n != len(box.times) || u.owner[n-1] != k {
+					continue // the newest reading is not this tenant's
+				}
+				tagged = func(i int) bool { return u.owner[i] == k }
 			}
 			// A host that reports on two boxes at once (a move in flight)
 			// shows the freshest box's reading, not whichever sorted first.
@@ -874,7 +945,10 @@ func (s *Server) ownerAppMetricsFrom(ctx context.Context, hosts []string, unitBy
 				SparkCPU:   u.SparkCPU,
 				SparkMem:   u.SparkMem,
 			}
-			if bounded && (len(box.times) == 0 || box.times[0].Before(since)) {
+			if strict {
+				// Only this tenant's tagged samples since its record.
+				row.SparkCPU, row.SparkMem, _ = sparksWhere(box.times, u, since, tagged)
+			} else if bounded && (len(box.times) == 0 || box.times[0].Before(since)) {
 				// Part of the window predates the owner: redraw from only
 				// their samples, or draw nothing when that cannot be done.
 				row.SparkCPU, row.SparkMem, _ = sparksSince(box.times, u, since)

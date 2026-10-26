@@ -327,7 +327,7 @@ func (a *Service) holdWakeLocked(e *actEntry, h *holdSpec) (*actEntry, error) {
 	// The same gate here, at the stop's end, and again at the pinned wake's
 	// exec (spec §6.3, §7.4): the lease and the restore come between.
 	next.pinCheck = func() error { return a.attemptCurrentLocked(next, h.at, h.newest, true) }
-	a.entries[e.host] = next
+	a.putEntryLocked(e.host, next)
 	if err := next.pinCheck(); err != nil {
 		delete(a.entries, e.host)
 		return nil, err

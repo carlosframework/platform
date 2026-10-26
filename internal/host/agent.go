@@ -193,6 +193,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -902,7 +903,14 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		go steeringLoop(boxJudge)
 		// The sweep reads the registry only through this closure — the stamped
 		// bespoke units to sample beside the carlos- ones, re-read each tick.
-		go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) }, alerts)
+		// owners is the sweep's word on whose processes each exec cgroup
+		// holds: the activator's live entries joined to the registry
+		// (metricsOwners). With no activator it tags nothing.
+		var owners func() map[string]metrics.Vouch
+		if svc != nil {
+			owners = func() map[string]metrics.Vouch { return metricsOwners(reg, svc, cgm.Leftover) }
+		}
+		go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) }, owners, alerts)
 		go configSyncLoop(reg, svc, dd, claims.Writes)
 		go configGenLoop(reg, svc, dd, claims.Writes)
 		go socketAdvisoryLoop(reg, svc)
