@@ -162,6 +162,7 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	if _, err := st.CreateAppIn(OpsAccountID, "kass", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	witnessDeletionEvidence(t, srv, relStore)
 	return &consoleFixture{ts: ts, srv: srv, st: st, fk: fk, rel: relStore, regPath: regPath,
 		priv: priv, pub: pub, sqid: release.OpsAccount}
 }

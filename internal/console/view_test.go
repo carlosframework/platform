@@ -38,6 +38,9 @@ type deletableStore struct {
 	// returns fails the read there. Set with setGetHook, safely while the
 	// server runs.
 	getHook atomic.Pointer[func(ctx context.Context, key string) error]
+	// witness, when set, sees each Delete and DeleteIfMatch before the hook
+	// above: newConsoleFixtureWith's deletion-evidence check (#415).
+	witness atomic.Pointer[func(key string)]
 }
 
 func (d *deletableStore) setGetHook(h func(ctx context.Context, key string) error) {
@@ -58,6 +61,9 @@ func (d *deletableStore) setDeleteHook(h func(ctx context.Context, key string) e
 }
 
 func (d *deletableStore) runDeleteHook(ctx context.Context, key string) error {
+	if w := d.witness.Load(); w != nil && *w != nil {
+		(*w)(key)
+	}
 	if h := d.deleteHook.Load(); h != nil && *h != nil {
 		return (*h)(ctx, key)
 	}

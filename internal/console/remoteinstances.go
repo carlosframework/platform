@@ -563,9 +563,11 @@ var errRetireUnsettled = errors.New("the app's instances have not settled")
 //     every console path that deletes a record notes the app in memory
 //     before deleting (noteRecordDeletion: retireHostRecord,
 //     retireClaimHostRecord, deleteRead, finishSeedOnce, the owner's purge,
-//     the claim purge and the expiry purge),
-//     and the console refuses for channelSettle after it starts; the audit
-//     log is read too;
+//     the claim purge, the expiry purge, every lifetime retirement step
+//     (retirementStepsLocked, which detach and recovery reach too) and
+//     every lifetime delete of a stale body, the previous owner's included
+//     (deleteRecordIfMatch)), and the console refuses for channelSettle
+//     after it starts; the audit log is read too;
 //   - the box reports cannot all be read; or
 //   - a fresh box report names this account and app (its rollout entry) for
 //     a host no record names: a route still up after its record was
@@ -696,6 +698,16 @@ func (s *Server) noteRecordDeletion(acct, app string, at time.Time) {
 	s.boxReports.invalidate()
 }
 
+// deleteRecordIfMatch is the conditional delete of an instance record
+// (key, a record key of acct/app) for every path that removes one: the
+// deletion is noted for the canary-retire guard first (noteRecordDeletion),
+// then the key is deleted on its ETag. A note for a delete that then fails
+// costs at most one refused retire for channelSettle.
+func (s *Server) deleteRecordIfMatch(ctx context.Context, acct, app, key, etag string) error {
+	s.noteRecordDeletion(acct, app, time.Now())
+	return release.DeleteIfMatch(ctx, s.cfg.Releases, key, etag)
+}
+
 // recentlyDeleted reports whether the console began deleting a record of
 // acct/app within channelSettle.
 func (s *Server) recentlyDeleted(acct, app string, now time.Time) bool {
@@ -737,7 +749,10 @@ func (s *Server) recentRecordDeletion(acct, app string, now time.Time) error {
 		if now.Sub(e.CreatedAt) >= channelSettle {
 			return nil // newest first: nothing older can be recent
 		}
-		if e.Action == "instance-delete" || e.Action == "sidecar-delete" {
+		// domain-detach: a detach of a first-route domain retires that
+		// route's record (#415). Not every detach does, so this can hold a
+		// retire that had nothing to wait for; it never lets one through.
+		if e.Action == "instance-delete" || e.Action == "sidecar-delete" || e.Action == "domain-detach" {
 			return fmt.Errorf("%w: %s deleted %s ago", errRetireUnsettled, e.Target, now.Sub(e.CreatedAt).Round(time.Second))
 		}
 	}

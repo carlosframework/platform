@@ -221,7 +221,7 @@ func (s *Server) migrationStepsLocked(ctx context.Context, m Migration) (*provis
 				logf("quarantine the corrupt body: %v (pending)", err)
 				return migrationPending()
 			}
-			err := release.DeleteIfMatch(ctx, s.cfg.Releases, key, obs.ETag)
+			err := s.deleteRecordIfMatch(ctx, m.Account, m.App, key, obs.ETag)
 			if errors.Is(err, release.ErrCASConflict) {
 				continue
 			}

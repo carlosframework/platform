@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -322,15 +321,14 @@ func (s *Server) allocSlotLocked(ctx context.Context, a Allocation) error {
 // Any failure, a conflict included, leaves the allocation pending.
 func (s *Server) allocCleanLocked(ctx context.Context, a Allocation, staleETag string, plan createPlan) error {
 	if staleETag != "" {
-		s.noteRecordDeletion(a.Account, a.App, time.Now()) // the canary-retire guard's evidence, first
-		if err := release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(a.Account, a.App, a.Host), staleETag); err != nil {
+		if err := s.deleteRecordIfMatch(ctx, a.Account, a.App, provision.RecordKey(a.Account, a.App, a.Host), staleETag); err != nil {
 			log.Printf("console: lifetimes: allocation %s of %s: remove the stale record: %v (pending)", a.OpID, a.Host, err)
 			return errLifetimePending
 		}
 	}
 	if plan.ownerStaleETag != "" {
 		key := provision.RecordKey(plan.ownerAccount, plan.ownerApp, a.Host)
-		if err := release.DeleteIfMatch(ctx, s.cfg.Releases, key, plan.ownerStaleETag); err != nil {
+		if err := s.deleteRecordIfMatch(ctx, plan.ownerAccount, plan.ownerApp, key, plan.ownerStaleETag); err != nil {
 			log.Printf("console: lifetimes: allocation %s of %s: remove the stale record under %s/%s: %v (pending)",
 				a.OpID, a.Host, plan.ownerAccount, plan.ownerApp, err)
 			return errLifetimePending
@@ -369,7 +367,7 @@ func (s *Server) allocPrevOwnerCleanLocked(ctx context.Context, a Allocation) er
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: the slot moved while removing the previous owner's record (pending)", a.OpID, a.Host)
 		return errLifetimePending
 	}
-	if err := release.DeleteIfMatch(ctx, s.cfg.Releases, a.PrevOwnerKey, prev.ETag); err != nil {
+	if err := s.deleteRecordIfMatch(ctx, acct, app, a.PrevOwnerKey, prev.ETag); err != nil {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: remove the stale record %s: %v (pending)", a.OpID, a.Host, a.PrevOwnerKey, err)
 		return errLifetimePending
 	}
@@ -546,7 +544,7 @@ func (s *Server) deleteUnderRetiredSlot(ctx context.Context, r Retirement, again
 			log.Printf("console: lifetimes: retirement %s of %s: the slot moved on (%+v); the body under %s is not this retirement's to remove", r.OpID, r.Host, slot, key)
 			return nil
 		}
-		err = release.DeleteIfMatch(ctx, s.cfg.Releases, key, obs.ETag)
+		err = s.deleteRecordIfMatch(ctx, r.Account, r.App, key, obs.ETag)
 		switch {
 		case err == nil, !errors.Is(err, release.ErrCASConflict):
 			return err

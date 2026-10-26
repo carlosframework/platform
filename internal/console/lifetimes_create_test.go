@@ -235,6 +235,7 @@ func (l ltOn) restart(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	witnessServer(t, l.fx.rel, srv) // its deletion notes count too (#415)
 	ctx := context.Background()
 	srv.lifetimesWatchOnce(ctx)
 	l.clock.Advance(lifetimeSettle)

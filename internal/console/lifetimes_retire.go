@@ -199,7 +199,7 @@ func (s *Server) retireStaleLocked(ctx context.Context, acct, app, host string, 
 		}
 		return s.retirementStepsLocked(ctx, r)
 	}
-	switch err := release.DeleteIfMatch(ctx, s.cfg.Releases, key, obs.ETag); {
+	switch err := s.deleteRecordIfMatch(ctx, acct, app, key, obs.ETag); {
 	case err == nil:
 		return nil
 	case errors.Is(err, release.ErrCASConflict):
@@ -227,6 +227,10 @@ func (s *Server) retireStaleLocked(ctx context.Context, acct, app, host string, 
 //
 // A failed write or re-read is pending, never a terminal branch.
 func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error {
+	// The canary-retire guard's evidence, first: N1 turns the record into
+	// its tombstone, which every reader takes as gone, and recovery enters
+	// here with no wrapper of its own (#415).
+	s.noteRecordDeletion(r.Account, r.App, time.Now())
 	key := provision.RecordKey(r.Account, r.App, r.Host)
 	logf := func(format string, args ...any) {
 		log.Printf("console: lifetimes: retirement %s (%s) of %s: "+format, append([]any{r.OpID, r.Kind, r.Host}, args...)...)

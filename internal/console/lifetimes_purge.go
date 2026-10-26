@@ -228,6 +228,7 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 	if lifetimesUnit(ctx) {
 		err = s.purgeAppWithLifetimes(ctx, a.Account, a.App, tomb.DeletedAt, now)
 	} else {
+		s.noteRecordDeletion(a.Account, a.App, time.Now()) // the canary-retire guard's evidence, first (#415)
 		err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Account, a.App, tomb.DeletedAt, now)
 	}
 	if err != nil {
