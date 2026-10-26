@@ -860,6 +860,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/status/layout":                       claimRead("operator layout view"),
 	"route GET /api/cli/store/approvals":                     claimRead("operator entitlement queue"),
 	"route GET /api/cli/accounts/{account}/plan":             claimRead("operator view of an account's plan and limits"),
+	"route GET /api/cli/billing/problems":                    claimRead("operator view of billing problems; names no app"),
 	"route GET /api/cli/system/antivirus":                    claimRead("reads the deployment scanning setting"),
 	"route GET /api/cli/system/geoip":                        claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
 	"route GET /api/cli/system/jobs/{id}":                    claimRead("reads a system update job"),
@@ -1295,11 +1296,16 @@ var claimFixtures = map[string]claimFixture{
 		},
 	}},
 
+	// The billing webhook re-reads a subscription and writes the account's
+	// plan row and billing state (plans 6a).
+	"route POST /billing/webhook": claimNonApp("re-reads a billing subscription and writes the account's plan row, billing state and billing problems; names no app"),
+
 	// ---- POST: CLI, account and deployment level ----
 	"route POST /accounts/new":                                          claimNonApp("creates an account and its owner membership"),
 	"route POST /api/cli/accounts/{account}/store/apply":                claimNonApp("applies for the account's storage entitlement"),
 	"route POST /api/cli/accounts/{account}/store/approve":              claimNonApp("operator approves an account's storage entitlement"),
 	"route POST /api/cli/accounts/{account}/plan":                       claimNonApp("operator sets an account's plan, packs and sponsored limits; names no app"),
+	"route POST /api/cli/billing/problems/{id}/close":                   claimNonApp("operator closes a billing problem with a note after a fresh provider read; names no app"),
 	"route POST /api/cli/accounts/{account}/store/decline":              claimNonApp("operator declines an account's storage entitlement"),
 	"route POST /api/cli/fleets/{account}/new":                          claimNonApp("creates a customer fleet in the registry"),
 	"route POST /api/cli/fleets/{account}/{fleet}/boxes":                claimNonApp("enrolls a fleet box"),
@@ -2031,6 +2037,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker StartHostReports":              claimNonApp("this console's census report (status/consoles) and roster activation release"),
 	"worker StartInfraPass":                claimNonApp("the deployment's infrastructure inventory snapshot"),
 	"worker StartPlanGracePass":            claimNonApp("an account's plan cap warnings and grace clocks in plan_cap_state, keyed by account; names no app"),
+	"worker StartBillingSyncPass":          claimNonApp("checks the billing provider, then re-reads live subscriptions and writes account plan rows and billing state; names no app"),
 	"worker StartPlanLimitsPass":           claimNonApp("account plan rows and their limits records under accounts/<sqid>/limits.json; names no app"),
 	"worker PublishPlansMarker":            claimNonApp("the plans deployment marker (control/plans.json): whether boxes read limits; names no app"),
 	"worker StartClaimRecoveryPass": {door: &claimDoor{

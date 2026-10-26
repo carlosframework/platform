@@ -198,6 +198,11 @@ var closedDoors = []string{
 	// or sets them.
 	"GET /api/cli/accounts/{account}/plan",
 	"POST /api/cli/accounts/{account}/plan",
+	// Billing problems are settled by a fleet operator in the provider's
+	// dashboard (plans 6a, Calls 1 and 2); no machine credential lists or
+	// closes them.
+	"GET /api/cli/billing/problems",
+	"POST /api/cli/billing/problems/{id}/close",
 	// Moving a route between channels decides what that route SERVES, which
 	// is release authority wearing a config-shaped hat: a credential the app
 	// itself holds must not be able to walk its own route onto a channel
@@ -1081,8 +1086,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 60 {
-		t.Errorf("walked %d closed doors, want all %d (and 60 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, and two account plan doors)",
+	if seen != len(closedDoors) || seen != 62 {
+		t.Errorf("walked %d closed doors, want all %d (and 62 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and two billing problem doors)",
 			seen, len(closedDoors))
 	}
 }

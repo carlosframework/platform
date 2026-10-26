@@ -39,6 +39,7 @@ route GET /a/{sqid}/trash
 route GET /a/{sqid}/{$}
 route GET /accounts/new
 route GET /api/cli/accounts/{account}/plan
+route GET /api/cli/billing/problems
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
 route GET /api/cli/apps/{account}/{app}/analytics
@@ -168,6 +169,7 @@ route POST /a/{sqid}/trash/delete
 route POST /a/{sqid}/trash/restore
 route POST /accounts/new
 route POST /api/cli/accounts/{account}/plan
+route POST /api/cli/billing/problems/{id}/close
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve
 route POST /api/cli/accounts/{account}/store/decline
@@ -269,6 +271,7 @@ route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
 route POST /api/cli/system/update
 route POST /api/ses/events
+route POST /billing/webhook
 route POST /auth/cli/accounts
 route POST /auth/cli/approve
 route POST /auth/cli/poll
@@ -301,6 +304,7 @@ worker PublishMovesConsole
 worker PublishPlansMarker
 worker ReportApexSquats
 worker StartAlertWatcher
+worker StartBillingSyncPass
 worker StartClaimRecoveryPass
 worker StartDoorKeyResign
 worker StartEconomicsPass

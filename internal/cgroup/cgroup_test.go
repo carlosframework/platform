@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/plans"
 )
 
 func TestExecNameAndIsExecName(t *testing.T) {
@@ -471,5 +473,14 @@ func TestSetupAtRetainingPreservesClaimEvidence(t *testing.T) {
 	}
 	if _, err := os.Stat(retained); err != nil {
 		t.Fatalf("retained claim tree removed: %v", err)
+	}
+}
+
+// The plans catalog names memory tiers; the numbers behind them are the
+// host's. The public price export quotes the default tier's memory, so the
+// two must agree.
+func TestPlansTierMemoryAgrees(t *testing.T) {
+	if got, want := plans.TierMemoryMB[plans.MemoryDefault], int(TierDefault.MemoryMax>>20); got != want {
+		t.Errorf("plans.TierMemoryMB[default] = %d, cgroup TierDefault = %d MB", got, want)
 	}
 }

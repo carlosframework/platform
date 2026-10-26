@@ -108,35 +108,126 @@ func (s *Store) AccountPlan(accountID int64) (*AccountPlanRow, error) {
 // It validates nothing: callers check the plan against the catalog first.
 func (s *Store) SetAccountPlan(accountID int64, plan string, packs map[string]int, source string,
 	sponsored *plans.Limits, reason, by string, now time.Time) (int64, error) {
-	if packs == nil {
-		packs = map[string]int{}
-	}
-	pj, err := json.Marshal(packs)
+	args, err := accountPlanUpsertArgs(accountID, plan, packs, source, sponsored, reason, by, now)
 	if err != nil {
 		return 0, err
 	}
-	sj := ""
-	if sponsored != nil {
-		b, err := json.Marshal(sponsored)
-		if err != nil {
-			return 0, err
-		}
-		sj = string(b)
-	}
 	var rev int64
-	err = s.db.QueryRow(`INSERT INTO account_plans
+	err = s.db.QueryRow(accountPlanUpsertSQL, args...).Scan(&rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrAccountGone
+	}
+	return rev, err
+}
+
+// accountPlanUpsertSQL is SetAccountPlan's write, shared with billing's
+// guarded write (billingSetPlan) so both change a plan row the same way:
+// a deleted account writes nothing, and every change bumps the revision
+// and drops the throttle.
+const accountPlanUpsertSQL = `INSERT INTO account_plans
  (account_id, plan, packs, source, sponsored, reason, revision, updated_by, updated_at)
  SELECT ?, ?, ?, ?, ?, ?, 1, ?, ? WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ? AND deleted_at = 0)
  ON CONFLICT(account_id) DO UPDATE SET plan = excluded.plan, packs = excluded.packs,
   source = excluded.source, sponsored = excluded.sponsored, reason = excluded.reason,
   updated_by = excluded.updated_by, updated_at = excluded.updated_at, revision = revision + 1,
   throttle = ''
- RETURNING revision`,
-		accountID, plan, string(pj), source, sj, reason, by, now.Unix(), accountID).Scan(&rev)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrAccountGone
+ RETURNING revision`
+
+// accountPlanUpsertArgs are accountPlanUpsertSQL's arguments.
+func accountPlanUpsertArgs(accountID int64, plan string, packs map[string]int, source string,
+	sponsored *plans.Limits, reason, by string, now time.Time) ([]any, error) {
+	pj, err := canonicalPacks(packs)
+	if err != nil {
+		return nil, err
 	}
-	return rev, err
+	sj := ""
+	if sponsored != nil {
+		b, err := json.Marshal(sponsored)
+		if err != nil {
+			return nil, err
+		}
+		sj = string(b)
+	}
+	return []any{accountID, plan, pj, source, sj, reason, by, now.Unix(), accountID}, nil
+}
+
+// canonicalPacks is the stored form of a pack map: JSON with sorted keys,
+// "{}" for none.
+func canonicalPacks(packs map[string]int) (string, error) {
+	if packs == nil {
+		packs = map[string]int{}
+	}
+	b, err := json.Marshal(packs) // map keys marshal sorted
+	return string(b), err
+}
+
+// planBilling is who billing's plan writes name as their writer.
+const planBilling = "billing"
+
+// setBillingPlanTx is billing's guarded plan write (plans 6a), inside the
+// caller's transaction (Store.SaveBillingSync): it writes only a missing
+// row or one whose source is default or billing, and only when the plan,
+// canonical packs or source would change, so an unchanged subscription
+// never bumps the revision or clears the 4c throttle. An operator or
+// sponsored row is never touched (not written, not owned). A deleted
+// account is ErrAccountGone. The writer named is always "billing". It
+// never commits.
+func setBillingPlanTx(tx *sql.Tx, accountID int64, plan string, packs map[string]int, reason string, now time.Time) (written, owned bool, err error) {
+	want, err := canonicalPacks(packs)
+	if err != nil {
+		return false, false, err
+	}
+	var live int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM accounts WHERE id = ? AND deleted_at = 0`, accountID).Scan(&live); err != nil {
+		return false, false, err
+	}
+	if live == 0 {
+		return false, false, ErrAccountGone
+	}
+	var curPlan, curPacks, curSource string
+	err = tx.QueryRow(`SELECT plan, packs, source FROM account_plans WHERE account_id = ?`, accountID).Scan(&curPlan, &curPacks, &curSource)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return false, false, err
+	case curSource != PlanSourceDefault && curSource != PlanSourceBilling:
+		return false, false, nil
+	default:
+		var cur map[string]int
+		if err := json.Unmarshal([]byte(curPacks), &cur); err != nil {
+			return false, true, err
+		}
+		have, err := canonicalPacks(cur)
+		if err != nil {
+			return false, true, err
+		}
+		if curPlan == plan && have == want && curSource == PlanSourceBilling {
+			return false, true, nil
+		}
+	}
+	if err := billingSetPlan(tx, accountID, plan, packs, reason, now); err != nil {
+		return false, true, err
+	}
+	return true, true, nil
+}
+
+// billingSetPlan is the one place billing writes a plan row: the same
+// statement as Store.SetAccountPlan (accountPlanUpsertSQL), run inside
+// setBillingPlanTx's transaction so the ownership guard and the write
+// cannot be split by another write. Billing reaches it only through
+// Server.applyBillingPlan, Plan 4d's shared plan transition (lapse lock,
+// lapse mark, re-converge, publish).
+func billingSetPlan(tx *sql.Tx, accountID int64, plan string, packs map[string]int, reason string, now time.Time) error {
+	args, err := accountPlanUpsertArgs(accountID, plan, packs, PlanSourceBilling, nil, reason, planBilling, now)
+	if err != nil {
+		return err
+	}
+	var rev int64
+	err = tx.QueryRow(accountPlanUpsertSQL, args...).Scan(&rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrAccountGone
+	}
+	return err
 }
 
 // EnsureDefaultPlans gives every live account without a plan row the
@@ -240,9 +331,14 @@ func (s *Store) SetAccountThrottle(accountID int64, t *plans.Throttle, now time.
 // MarkLapse records that the account's limits fell from a paid assignment
 // at now (plans 4d). Each fall moves it.
 func (s *Store) MarkLapse(accountID int64, now time.Time) error {
-	_, err := s.db.Exec(`UPDATE account_plans SET lapse_since = ? WHERE account_id = ?`, now.Unix(), accountID)
+	_, err := s.db.Exec(markLapseSQL, now.Unix(), accountID)
 	return err
 }
+
+// markLapseSQL is MarkLapse's statement, shared with billing's
+// transaction (SaveBillingSync) so a billing fall marks the lapse the same
+// way, in the same commit as the plan write.
+const markLapseSQL = `UPDATE account_plans SET lapse_since = ? WHERE account_id = ?`
 
 // ClearLapse ends the account's lapse: nothing is turned off and nothing
 // it runs is beyond its limits any more.

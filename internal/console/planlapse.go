@@ -62,38 +62,72 @@ func (s *Server) lapseStarted(old *AccountPlanRow, plan string, packs map[string
 	return plans.LimitsFell(was, next)
 }
 
-// applyAccountPlan is the one way an account's plan changes. The operator
-// door uses it, and billing (Plan 6, Checkout) calls it for every
-// subscription change, so a paid account whose limits fall always starts a
-// lapse (plans 4d). It writes the plan, marks the lapse when one starts
-// (restarting the lapse caps' grace), runs the account's grace pass at once
-// so a raise turns things back on in the same call, and publishes the
-// account's limits record best-effort (the publish pass retries anything
-// this misses). ErrAccountGone comes back unchanged. With
-// no catalog it writes exactly what Store.SetAccountPlan writes.
+// applyAccountPlan is the one way an operator changes an account's plan.
+// The operator door uses it; billing uses applyBillingPlan, which shares
+// its transition (transitionAccountPlan), so a paid account whose limits
+// fall always starts a lapse (plans 4d). It writes the plan, marks the
+// lapse when one starts (restarting the lapse caps' grace), runs the
+// account's grace pass at once so a raise turns things back on in the same
+// call, and publishes the account's limits record best-effort (the publish
+// pass retries anything this misses). ErrAccountGone comes back unchanged.
+// With no catalog it writes exactly what Store.SetAccountPlan writes.
 func (s *Server) applyAccountPlan(ctx context.Context, acct *Account, plan string, packs map[string]int, source string,
 	sponsored *plans.Limits, reason, by string, now time.Time) error {
-	// The plan write, the lapse mark, the grace reset and the re-converge
-	// happen under the account's lapse lock, so a grace pass that read the
-	// old plan cannot converge after them (Astra finding 1).
+	return s.transitionAccountPlan(ctx, acct, now, func(old *AccountPlanRow) (bool, error) {
+		if _, err := s.store.SetAccountPlan(acct.ID, plan, packs, source, sponsored, reason, by, now); err != nil {
+			return false, err
+		}
+		if s.lapseStarted(old, plan, packs, sponsored) {
+			if err := s.store.MarkLapse(acct.ID, now); err != nil {
+				return true, err
+			}
+			// Each fall gets its own grace: the lapse caps' clocks start afresh.
+			for _, c := range lapseCaps {
+				if err := s.store.DeleteCapState(acct.ID, c); err != nil {
+					return true, err
+				}
+			}
+		}
+		return true, nil
+	})
+}
+
+// applyBillingPlan is billing's plan change (plans 6a, Astra finding 5),
+// through the same transition as applyAccountPlan: under the account's
+// lapse lock it commits, in one store transaction (SaveBillingSync), the
+// billing row, billing's guarded plan write (only a default or billing
+// row, and nothing when plan, packs and source are unchanged, so the
+// revision and the 4c throttle survive), and, when the write is a fall
+// from a paid assignment, the lapse mark and the lapse caps' grace reset.
+// A write then re-converges the account at once (repayment turns things
+// back on in the same call) and publishes its limits record. Lock order:
+// the caller holds the billing account lock; this takes the lapse lock,
+// then the store transaction. Nothing takes them the other way round.
+func (s *Server) applyBillingPlan(ctx context.Context, acct *Account, next *billingAccount, plan *planChange, now time.Time) (written, owned bool, err error) {
+	err = s.transitionAccountPlan(ctx, acct, now, func(old *AccountPlanRow) (bool, error) {
+		lapse := plan != nil && s.lapseStarted(old, plan.Plan, plan.Packs, nil)
+		written, owned, err = s.store.SaveBillingSync(next, acct.ID, plan, lapse, lapseCaps, now)
+		return written, err
+	})
+	return written, owned, err
+}
+
+// transitionAccountPlan is every plan change's shared lifecycle. Under the
+// account's lapse lock (so a grace pass that read the old plan cannot
+// converge after it, Astra plans-4d finding 1) it reads the old row and
+// runs write, which reports whether it changed the row. When it did, and
+// plans are on with a bucket, the account's grace pass re-converges at
+// once and the limits record is published best-effort.
+func (s *Server) transitionAccountPlan(ctx context.Context, acct *Account, now time.Time,
+	write func(old *AccountPlanRow) (bool, error)) error {
 	defer s.lapseLock(acct.ID)()
 	old, err := s.store.AccountPlan(acct.ID)
 	if err != nil {
 		return err
 	}
-	if _, err := s.store.SetAccountPlan(acct.ID, plan, packs, source, sponsored, reason, by, now); err != nil {
+	wrote, err := write(old)
+	if err != nil || !wrote {
 		return err
-	}
-	if s.lapseStarted(old, plan, packs, sponsored) {
-		if err := s.store.MarkLapse(acct.ID, now); err != nil {
-			return err
-		}
-		// Each fall gets its own grace: the lapse caps' clocks start afresh.
-		for _, c := range lapseCaps {
-			if err := s.store.DeleteCapState(acct.ID, c); err != nil {
-				return err
-			}
-		}
 	}
 	if s.cfg.Releases == nil || s.cfg.PlanCatalog == nil {
 		return nil

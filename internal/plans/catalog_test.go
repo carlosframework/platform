@@ -42,7 +42,7 @@ func TestParseCatalogRefuses(t *testing.T) {
 	cases := map[string]string{
 		"empty version":             strings.Replace(base, `"version": "2026-10-20-v1"`, `"version": ""`, 1),
 		"default plan missing":      strings.Replace(base, `"default_plan": "free"`, `"default_plan": "gold"`, 1),
-		"pack offered not defined":  strings.Replace(base, `["apps", "storage", "email", "bandwidth"]`, `["apps", "seats"]`, 1),
+		"pack offered not defined":  strings.Replace(base, `["apps", "disk", "storage", "email", "bandwidth"]`, `["apps", "seats"]`, 1),
 		"pack adds idle":            strings.Replace(base, `{"running_things": 5}`, `{"running_things": 5, "idle_seconds": 60}`, 1),
 		"pack adds memory tier":     strings.Replace(base, `{"running_things": 5}`, `{"memory_tier": "default"}`, 1),
 		"pack adds a bool":          strings.Replace(base, `{"running_things": 5}`, `{"custom_domains": true}`, 1),

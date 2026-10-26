@@ -183,3 +183,109 @@ func TestSetAccountPlanRefusesADeletedAccount(t *testing.T) {
 		t.Fatalf("unknown account: err %v, want ErrAccountGone", err)
 	}
 }
+
+func TestSetBillingPlanWritesOnlyChanges(t *testing.T) {
+	st, ids := planStore(t, "bab")
+	id := ids["bab"]
+	written, owned, err := st.SaveBillingSync(nil, id, &planChange{Plan: "personal", Packs: nil, Reason: "subscription sub_1 active"}, false, nil, planNow)
+	if err != nil || !written || !owned {
+		t.Fatalf("no row: written %v owned %v err %v", written, owned, err)
+	}
+	row, _ := st.AccountPlan(id)
+	if row.Revision != 1 || row.Source != PlanSourceBilling || row.Plan != "personal" || row.UpdatedBy != "billing" || len(row.Packs) != 0 {
+		t.Fatalf("row = %+v", row)
+	}
+	written, owned, err = st.SaveBillingSync(nil, id, &planChange{Plan: "personal", Packs: map[string]int{}, Reason: "subscription sub_1 active"}, false, nil, planNow.Add(time.Hour))
+	if err != nil || written || !owned {
+		t.Fatalf("same again: written %v owned %v err %v", written, owned, err)
+	}
+	if row, _ := st.AccountPlan(id); row.Revision != 1 {
+		t.Fatalf("unchanged write bumped the revision: %+v", row)
+	}
+	written, _, err = st.SaveBillingSync(nil, id, &planChange{Plan: "personal", Packs: map[string]int{"apps": 1}, Reason: "subscription sub_1 active"}, false, nil, planNow)
+	if err != nil || !written {
+		t.Fatalf("packs changed: written %v err %v", written, err)
+	}
+	if row, _ := st.AccountPlan(id); row.Revision != 2 || row.Packs["apps"] != 1 {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+func TestSetBillingPlanTakesDefaultRows(t *testing.T) {
+	st, ids := planStore(t, "bab")
+	if _, err := st.EnsureDefaultPlans("free", planNow); err != nil {
+		t.Fatal(err)
+	}
+	written, owned, err := st.SaveBillingSync(nil, ids["bab"], &planChange{Plan: "personal", Packs: nil, Reason: "subscription sub_1 active"}, false, nil, planNow)
+	if err != nil || !written || !owned {
+		t.Fatalf("written %v owned %v err %v", written, owned, err)
+	}
+	if row, _ := st.AccountPlan(ids["bab"]); row.Source != PlanSourceBilling || row.Plan != "personal" || row.Revision != 2 {
+		t.Fatalf("row = %+v", row)
+	}
+	// A default row that already says the default plan, written by
+	// billing as the default plan: the source still becomes billing.
+	st2, ids2 := planStore(t, "bdk")
+	if _, err := st2.EnsureDefaultPlans("free", planNow); err != nil {
+		t.Fatal(err)
+	}
+	if written, _, err := st2.SaveBillingSync(nil, ids2["bdk"], &planChange{Plan: "free", Packs: nil, Reason: "subscription sub_1 ended"}, false, nil, planNow); err != nil || !written {
+		t.Fatalf("default to billing-owned free: written %v err %v", written, err)
+	}
+}
+
+func TestSetBillingPlanLeavesSponsoredAndOperatorRows(t *testing.T) {
+	for _, source := range []string{PlanSourceSponsored, PlanSourceOperator} {
+		st, ids := planStore(t, "bab")
+		var sponsored *plans.Limits
+		if source == PlanSourceSponsored {
+			sponsored = &plans.Limits{RunningThings: 50}
+		}
+		if _, err := st.SetAccountPlan(ids["bab"], "free", nil, source, sponsored, "by hand", "op@example.com", planNow); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := st.AccountPlan(ids["bab"])
+		written, owned, err := st.SaveBillingSync(nil, ids["bab"], &planChange{Plan: "personal", Packs: map[string]int{"apps": 2}, Reason: "subscription sub_1 active"}, false, nil, planNow.Add(time.Hour))
+		if err != nil || written || owned {
+			t.Fatalf("%s: written %v owned %v err %v", source, written, owned, err)
+		}
+		after, _ := st.AccountPlan(ids["bab"])
+		if !reflect.DeepEqual(before, after) {
+			t.Fatalf("%s row changed:\n%+v\n%+v", source, before, after)
+		}
+	}
+}
+
+func TestSetBillingPlanKeepsThrottleWhenUnchanged(t *testing.T) {
+	st, ids := planStore(t, "bab")
+	if _, _, err := st.SaveBillingSync(nil, ids["bab"], &planChange{Plan: "personal", Packs: nil, Reason: "subscription sub_1 active"}, false, nil, planNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetAccountThrottle(ids["bab"], &plans.Throttle{Bandwidth: true, Until: planNow.Add(24 * time.Hour)}, planNow); err != nil {
+		t.Fatal(err)
+	}
+	if written, _, err := st.SaveBillingSync(nil, ids["bab"], &planChange{Plan: "personal", Packs: nil, Reason: "subscription sub_1 active"}, false, nil, planNow.Add(time.Hour)); err != nil || written {
+		t.Fatalf("written %v err %v", written, err)
+	}
+	if row, _ := st.AccountPlan(ids["bab"]); row.Throttle == nil || !row.Throttle.Bandwidth {
+		t.Fatalf("throttle lost: %+v", row)
+	}
+}
+
+func TestSetBillingPlanRefusesADeletedAccount(t *testing.T) {
+	st, ids := planStore(t, "bab")
+	if _, err := st.db.Exec(`UPDATE accounts SET deleted_at = 1 WHERE id = ?`, ids["bab"]); err != nil {
+		t.Fatal(err)
+	}
+	// A deleted or missing account writes nothing, and the sync treats it
+	// as done rather than retrying for ever.
+	for _, id := range []int64{ids["bab"], 99999} {
+		written, owned, err := st.SaveBillingSync(nil, id, &planChange{Plan: "personal", Reason: "x"}, true, lapseCaps, planNow)
+		if err != nil || written || owned {
+			t.Fatalf("account %d: written %v owned %v err %v", id, written, owned, err)
+		}
+		if row, _ := st.AccountPlan(id); row != nil {
+			t.Fatalf("account %d: plan row written: %+v", id, row)
+		}
+	}
+}

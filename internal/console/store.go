@@ -614,7 +614,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Plans 4d's lapse items (planlapse_store.go), for the same reason.
-	return s.migratePlanLapse()
+	if err := s.migratePlanLapse(); err != nil {
+		return err
+	}
+	// Plans 6a's billing state (billingstore.go), for the same reason.
+	return s.migrateBilling()
 }
 
 // mailCountsBackfillVersion is the user_version this migration stamps. The

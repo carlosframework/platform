@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"net/http"
 	"net/url"
@@ -16,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/billing"
+	"github.com/carlosframework/platform/internal/billing/billingtest"
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/infraview"
@@ -680,6 +683,31 @@ var claimNonAppProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"route POST /billing/webhook": {
+		setup:  claimBillingWorld,
+		do:     claimBillingWebhookReply,
+		status: http.StatusNoContent,
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			return claimBillingPlanIs(t, cx, "personal")
+		},
+	},
+	"route POST /api/cli/billing/problems/{id}/close": {
+		setup: claimBillingProblemWorld,
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			open, err := cx.srv.store.BillingProblems(false)
+			if err != nil || len(open) != 1 {
+				t.Fatalf("open problems: %v %v", open, err)
+			}
+			return cx.apiReply(t, http.MethodPost, fmt.Sprintf("/api/cli/billing/problems/%d/close", open[0].ID), `{"note":"census"}`)
+		},
+		body: []string{`"note":"census"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if open, err := cx.srv.store.BillingProblems(false); err != nil || len(open) != 0 {
+				return "the billing problem is still open"
+			}
+			return ""
+		},
+	},
 	"route POST /api/cli/accounts/{account}/plan": {
 		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		do:    claimAPIReply(http.MethodPost, "/api/cli/accounts/bab/plan", `{"plan":"personal","reason":"census"}`),
@@ -943,4 +971,71 @@ var claimNonAppProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+}
+
+// claimBillingWorld switches billing on with a Fake provider, binds bab to
+// customer cus_claim, gives it an active Personal subscription the sync
+// pass will find, and marks billing ready.
+func claimBillingWorld(t *testing.T, cx *claimCase) {
+	t.Helper()
+	fake := enableBilling(t, cx.srv)
+	acct, err := cx.srv.store.AccountBySqid("bab")
+	if err != nil || acct == nil {
+		t.Fatalf("bab: %v", err)
+	}
+	if err := cx.srv.store.SetBillingCustomer(acct.ID, "cus_claim", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cx.srv.store.PutBillingState(billingAccount{AccountID: acct.ID, Subscription: "sub_claim", State: billing.StatePending, PaidPacks: map[string]int{}}); err != nil {
+		t.Fatal(err)
+	}
+	fake.Subs["sub_claim"] = testPersonalSub("sub_claim", "cus_claim", "bab", "active", nil)
+	cx.srv.billing.ready.Store(true)
+}
+
+// claimBillingWebhookReply delivers a signed Fake event for sub_claim.
+func claimBillingWebhookReply(t *testing.T, cx *claimCase) claimReply {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, cx.ts.URL+"/billing/webhook",
+		strings.NewReader(`{"id":"evt_claim","kind":"subscription","object":"sub_claim","live":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Fake-Signature", "ok")
+	resp, err := cx.ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return claimReply{Status: resp.StatusCode}
+}
+
+// claimBillingPlanIs reports "" when bab's plan row says plan, written by
+// billing.
+func claimBillingPlanIs(t *testing.T, cx *claimCase, plan string) string {
+	acct, err := cx.srv.store.AccountBySqid("bab")
+	if err != nil || acct == nil {
+		return "no bab account"
+	}
+	row, err := cx.srv.store.AccountPlan(acct.ID)
+	if err != nil || row == nil || row.Plan != plan || row.Source != PlanSourceBilling {
+		return fmt.Sprintf("bab's plan row is not %s from billing: %+v", plan, row)
+	}
+	return ""
+}
+
+// claimBillingProblemWorld is claimBillingWorld with an open problem on a
+// subscription the provider says has ended, so it can be closed.
+func claimBillingProblemWorld(t *testing.T, cx *claimCase) {
+	t.Helper()
+	claimBillingWorld(t, cx)
+	acct, err := cx.srv.store.AccountBySqid("bab")
+	if err != nil || acct == nil {
+		t.Fatalf("bab: %v", err)
+	}
+	fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+	fake.Subs["sub_old"] = testPersonalSub("sub_old", "cus_claim", "bab", "canceled", nil)
+	if _, err := cx.srv.store.OpenBillingProblem(acct.ID, "sub_old", problemUnrecognised, "census", time.Now()); err != nil {
+		t.Fatal(err)
+	}
 }

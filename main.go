@@ -162,6 +162,8 @@ func main() {
 		RunConfig(args)
 	case "accounts":
 		RunAccounts(args)
+	case "billing":
+		runBilling(args)
 	case "apps":
 		RunApps(args)
 	case "fleets":
@@ -307,6 +309,7 @@ Your apps — ship and run software on a CARLOS deployment
 Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user
   accounts        the tenancy primitive: create | list | migrate
+  billing         billing problems the console left open: problems | close
   fleets          account-owned groups of remote boxes that dial this
                    console: create | add-box | rotate-token | tag-box |
                    detach-box | ls — box tokens print exactly once, at mint

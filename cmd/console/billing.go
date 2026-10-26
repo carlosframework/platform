@@ -1,0 +1,86 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/billing"
+	"github.com/carlosframework/platform/internal/billingstripe"
+	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/plans"
+)
+
+// billingConfigError names the variable at fault and never its value: the
+// values are secrets, or carry them.
+func billingConfigError(variable string) error {
+	return fmt.Errorf("console: invalid billing configuration: %s", variable) // copy: Luna, 2026-10-25
+}
+
+// billingConfig reads the billing configuration from the console's
+// environment (plans-caps-packs spec §3, §9). CARLOS_BILLING unset or "off"
+// is nil, nil: billing is dormant and nothing else is read. The keys come
+// from the console's EnvironmentFile only, never a flag, a file path or the
+// bucket. A live console refuses a draft price book.
+func billingConfig(getenv func(string) string, cat *plans.Catalog) (*console.BillingConfig, error) {
+	mode := strings.TrimSpace(getenv("CARLOS_BILLING"))
+	if mode == "" || mode == "off" {
+		return nil, nil
+	}
+	if mode != "test" && mode != "live" {
+		return nil, billingConfigError("CARLOS_BILLING")
+	}
+	live := mode == "live"
+	if cat == nil {
+		return nil, billingConfigError("CARLOS_PLAN_CATALOG")
+	}
+	key := strings.TrimSpace(getenv("CARLOS_STRIPE_SECRET_KEY"))
+	prefix := "rk_test_"
+	if live {
+		prefix = "rk_live_"
+	}
+	if !strings.HasPrefix(key, prefix) || len(key) <= len(prefix) {
+		return nil, billingConfigError("CARLOS_STRIPE_SECRET_KEY")
+	}
+	account := strings.TrimSpace(getenv("CARLOS_STRIPE_ACCOUNT"))
+	if !strings.HasPrefix(account, "acct_") || len(account) <= len("acct_") {
+		return nil, billingConfigError("CARLOS_STRIPE_ACCOUNT")
+	}
+	primary := strings.TrimSpace(getenv("CARLOS_STRIPE_WEBHOOK_SECRET"))
+	if !strings.HasPrefix(primary, "whsec_") || len(primary) <= len("whsec_") {
+		return nil, billingConfigError("CARLOS_STRIPE_WEBHOOK_SECRET")
+	}
+	secrets := []string{primary}
+	if rotation := strings.TrimSpace(getenv("CARLOS_STRIPE_PREVIOUS_WEBHOOK_SECRETS")); rotation != "" {
+		seen := map[string]bool{primary: true}
+		for _, v := range strings.Split(rotation, ",") {
+			s := strings.TrimSpace(v)
+			if !strings.HasPrefix(s, "whsec_") || len(s) <= len("whsec_") || seen[s] {
+				return nil, billingConfigError("CARLOS_STRIPE_PREVIOUS_WEBHOOK_SECRETS")
+			}
+			seen[s] = true
+			secrets = append(secrets, s)
+		}
+		if len(secrets) > 3 {
+			return nil, billingConfigError("CARLOS_STRIPE_PREVIOUS_WEBHOOK_SECRETS")
+		}
+	}
+	bookPath := strings.TrimSpace(getenv("CARLOS_PRICE_BOOK"))
+	if bookPath == "" {
+		return nil, billingConfigError("CARLOS_PRICE_BOOK")
+	}
+	book, err := plans.LoadPriceBook(bookPath, cat)
+	if err != nil || (live && !book.Approved()) {
+		return nil, billingConfigError("CARLOS_PRICE_BOOK")
+	}
+	prices, err := billing.ParsePriceMap(getenv("CARLOS_BILLING_PRICES"), book)
+	if err != nil {
+		return nil, billingConfigError("CARLOS_BILLING_PRICES")
+	}
+	provider, err := billingstripe.NewProvider(billingstripe.ProviderConfig{
+		SecretKey: key, Account: account, WebhookSecrets: secrets, LiveMode: live,
+	})
+	if err != nil {
+		return nil, billingConfigError("CARLOS_STRIPE_SECRET_KEY")
+	}
+	return &console.BillingConfig{LiveMode: live, Book: book, Prices: prices, Provider: provider}, nil
+}

@@ -345,6 +345,23 @@ func serve() {
 		// A broken catalog must never quietly mean "no limits".
 		log.Fatalf("console: CARLOS_PLAN_CATALOG: %v", err)
 	}
+	// Billing (plans 6a): dormant unless CARLOS_BILLING is test or live.
+	// Every failure names the variable, never its value.
+	billingCfg, err := billingConfig(os.Getenv, catalog)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if billingCfg != nil {
+		// A book edited under a version the console has started with
+		// refuses to start: approval is a new version (spec §3).
+		err := st.NotePriceBook(billingCfg.Book.Version, billingCfg.Book.Digest(), billingCfg.Book.Status, time.Now())
+		if errors.Is(err, console.ErrPriceBookEdited) {
+			log.Fatalf("console: price book %s changed without a new version", billingCfg.Book.Version)
+		}
+		if err != nil {
+			log.Fatalf("console: recording price book %s: %v", billingCfg.Book.Version, err)
+		}
+	}
 	var callbackSigner *console.CallbackSigner
 	if os.Getenv("CARLOS_SCAN_WEBHOOK_KEY") == "" && os.Getenv("CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS") != "" {
 		log.Fatal("console: CARLOS_SCAN_WEBHOOK_KEY_PREVIOUS is set without CARLOS_SCAN_WEBHOOK_KEY")
@@ -465,6 +482,7 @@ func serve() {
 		StoreMaxPerApp:            envCount("CARLOS_STORE_MAX_PER_APP", 0),
 		StoreOperators:            storeOperators(),
 		PlanCatalog:               catalog,
+		Billing:                   billingCfg,
 		TemporaryApps:             os.Getenv("CARLOS_TEMPORARY_APPS") == "1",
 		LifetimesMigrate:          os.Getenv("CARLOS_LIFETIMES_MIGRATE") == "1",
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
@@ -609,6 +627,9 @@ func serve() {
 	// account's limits record. A no-op with CARLOS_PLAN_CATALOG unset.
 	go srv.RunClaimWorker(context.Background(), "StartPlanLimitsPass")
 	go srv.RunClaimWorker(context.Background(), "StartPlanGracePass")
+	// The billing sync (internal/console/billingpass.go, plans 6a): returns
+	// at once with CARLOS_BILLING off.
+	go srv.RunClaimWorker(context.Background(), "StartBillingSyncPass")
 	// The plans deployment marker (internal/console/plansmarker.go): once per
 	// start. Writes nothing on a deployment that never set a catalog.
 	go srv.RunClaimWorker(context.Background(), "PublishPlansMarker")

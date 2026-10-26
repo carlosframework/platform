@@ -222,6 +222,13 @@ var claimWorkerProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"worker StartBillingSyncPass": {
+		setup: claimBillingWorld,
+		do:    claimWorkerReply("StartBillingSyncPass"),
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			return claimBillingPlanIs(t, cx, "personal")
+		},
+	},
 	"worker StartPlanLimitsPass": {
 		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		do:    claimWorkerReply("StartPlanLimitsPass"),

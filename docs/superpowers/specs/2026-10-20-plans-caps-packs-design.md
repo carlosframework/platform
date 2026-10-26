@@ -145,14 +145,18 @@ them as configuration, not constants.
 | Sidecar workers per app | 1 | 5 | none in v1 | 5 |
 | Object storage (per account) | operator-approved only, 1 GB if approved | 25 GB self-serve | +50 GB | 2x cap |
 | Email per day (account) | 50 | 1,000 | +1,000 | 10,000 without an operator |
-| Bandwidth per month (account) | 10 GB | 200 GB | +200 GB | 2x cap, then throttled |
+| Bandwidth per month (account) | 10 GB | 50 GB (Paul, 2026-10-25) | +50 GB (Paul, 2026-10-25) | 2x cap, then throttled |
 | Free accounts per person | 1 | n/a | n/a | n/a |
 | Custom domains | none | allowed | n/a | n/a |
 | Point-in-time database history | latest copy only | 7 days | none | n/a |
 
-Prices: Personal at the draft book's annual bases (usd 28, eur 24, gbp 22).
-Pack prices are Paul's to set; the book needs one price per pack per
-currency.
+Prices (Paul, 2026-10-25), yearly, usd / eur / gbp: Personal 28 / 24 / 22.
+Five packs, each one unit for a year: `apps` (+5 running things)
+12 / 10 / 9; `disk` (+10 GB to every running thing) 36 / 31 / 28;
+`storage` (+50 GB object storage) 12 / 10 / 9; `email` (+1,000 a day)
+24 / 21 / 19; `bandwidth` (+50 GB a month) 48 / 41 / 38. The disk and
+object storage effects are separate packs. The book holding these stays a
+draft until it is approved as a new version.
 
 ## 5. The caps
 

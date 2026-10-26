@@ -121,3 +121,58 @@ The account's owners get one email when something is turned off and then one a w
 Paying again turns everything back on straight away. The console records the change in the same request, and each box picks it up on its next check, within about five minutes. A further fall while things are off keeps what is already off and gives anything new its own 7 days.
 
 `CARLOS_PLAN_LIMITS=off` on a box turns this off there, with every other plan limit: that box serves everything it hosts. So does a box that has never read the account's limits.
+
+## Billing (operators)
+
+Billing keeps each paying account's plan in step with its subscription at Stripe. When a subscription is paid, the account is on the plan and packs it bought. When the subscription ends, the account goes back to the default plan, and a fall from a paid plan or pack starts a lapse exactly as described above. Nobody can buy anything through the console yet: checkout, pack changes and the billing page come later. Until then, this section is for operators setting billing up in test mode.
+
+Billing is off unless you turn it on, and it needs plans: `CARLOS_BILLING` without `CARLOS_PLAN_CATALOG` stops the console at start. Nothing switches billing on by itself.
+
+### Turning it on
+
+Every billing setting lives in the console's EnvironmentFile. None of them is a flag, a file in the bucket or a `carlos secrets` value, and the console never logs the key.
+
+| Variable | What it holds |
+| --- | --- |
+| `CARLOS_BILLING` | `off`, `test` or `live`. Unset is `off`. |
+| `CARLOS_PRICE_BOOK` | The path to the price book file. |
+| `CARLOS_BILLING_PRICES` | A JSON object from each price key to its Stripe price id. |
+| `CARLOS_STRIPE_SECRET_KEY` | A restricted key: `rk_test_` in test mode, `rk_live_` in live mode. |
+| `CARLOS_STRIPE_ACCOUNT` | The Stripe account the key belongs to (`acct_`). |
+| `CARLOS_STRIPE_WEBHOOK_SECRET` | The webhook signing secret (`whsec_`). |
+| `CARLOS_STRIPE_PREVIOUS_WEBHOOK_SECRETS` | Optional. Up to two older signing secrets, comma separated, while you rotate. |
+
+If any of them is wrong, the console refuses to start and names the variable, never its value.
+
+Point Stripe's webhook at `https://<console>/billing/webhook`. When the console starts, it checks the account and every price in the book against Stripe before it accepts a webhook. Until that check passes, the webhook answers 503 and Stripe tries again later, so a console that starts while Stripe is unreachable catches up by itself.
+
+### The price book
+
+The price book is a file beside the catalog. It gives one yearly price for each paid plan and each pack, in each currency you sell (`usd`, `eur` and `gbp`), and names the catalog version it prices. Its status is `draft` or `approved`. Test mode accepts a draft. Live mode refuses one.
+
+The price keys in `CARLOS_BILLING_PRICES` are `<book>/<plan>/<currency>` for a plan and `<book>/pack/<pack>/<currency>` for a pack, for example `2026-11-01-v1/personal/usd`. Give each Stripe price the same key in its `price_key` metadata. The start-up check compares them, so two prices can't be swapped by mistake. Stripe price ids never go in the book.
+
+A book is never edited. To change a price, or to approve a draft, write a new book with a new version. The console remembers each version it has started with, and refuses to start if a version's content has changed.
+
+### Billing problems
+
+When the console sees something about a subscription it can't settle on its own, it leaves the plan alone and opens a billing problem. List them, and close one once you've dealt with it in the Stripe Dashboard:
+
+```sh
+carlos billing problems          # open problems
+carlos billing problems -all     # closed ones too
+carlos billing close -id 12 -note "refunded and cancelled in the dashboard"
+```
+
+The console can't close a problem while Stripe can still charge the subscription, an unpaid one included, and it can't see refunds, so your note is the record of what you did.
+
+| Reason | What it means | What to do in Stripe |
+| --- | --- | --- |
+| `unrecognised` | A paid subscription whose prices aren't a purchase the console sells: an unknown price, mixed currencies, a second plan. | Refund the payment and cancel the subscription. |
+| `second_subscription` | The account already has a live subscription and another one appeared. | Refund and cancel the newer one. |
+| `not_billing_owned` | A paid subscription on an account whose plan an operator set or sponsored. Billing never overwrites those. | Refund and cancel, or move the account back to the default plan first if it should be billed. |
+| `unknown_customer` | A subscription on a Stripe customer the console never created. | Find out where it came from, then refund and cancel. |
+| `account_mismatch` | The subscription's metadata names a different account from its customer's. | Check both accounts, then refund and cancel. |
+| `mode_mismatch` | A test-mode subscription reached a live console, or the other way round. | Check the webhook endpoints in each mode. |
+| `discovery_failing` | For a day, the console has failed to read the subscriptions of a customer whose purchase it may have missed. It keeps trying every hour, and closes the problem itself once a read succeeds. | Check the customer in Stripe. If a subscription is paid, find out why the console can't read it. |
+| `subscription_missing` | Stripe has no record of the account's current subscription. The account keeps its paid limits while the problem is open. | Find out what happened to it. Closing the problem while Stripe still has no such subscription ends it in the console and moves the account to the default plan. |

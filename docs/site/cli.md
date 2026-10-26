@@ -1957,6 +1957,18 @@ carlos accounts plan --account bac --set free --sponsored limits.json --reason "
 
 Without `--set` it prints the plan, who set it and why, and every limit the account has. With `--set` it changes the plan and prints the result. `--reason` is required for a change. `--pack` can be repeated. `--sponsored` names a JSON file of limits; each one replaces the plan's limit where it is more generous.
 
+### carlos billing
+
+Lists the billing problems the console could not settle on its own, and closes one once you have dealt with it in the Stripe Dashboard. It is a deployment-operator command, and it only works where the console has billing turned on (see [Plans](plans#billing-operators)).
+
+```sh
+carlos billing problems
+carlos billing problems -all
+carlos billing close -id 12 -note "refunded and cancelled in the dashboard"
+```
+
+`problems` prints one line per open problem: its number, the account, the reason, the subscription, when it opened (UTC) and what the console saw. `-all` adds closed problems. `close` needs `-note`. The console refuses to close a problem while Stripe still shows the subscription as live.
+
 ### carlos fleets
 
 A fleet is a group of remote boxes an account owns, dialing in to this

@@ -1,0 +1,175 @@
+{
+  "schema": 2,
+  "price_book": "example-v1",
+  "price_book_id": "example-v1@3be7730d025a",
+  "status": "draft",
+  "catalog_version": "2026-10-20-v1",
+  "catalog_id": "2026-10-20-v1@57355d1ce09d",
+  "default_currency": "usd",
+  "currencies": [
+    {
+      "code": "usd",
+      "symbol": "$",
+      "minor_per_major": 100
+    },
+    {
+      "code": "eur",
+      "symbol": "€",
+      "minor_per_major": 100
+    },
+    {
+      "code": "gbp",
+      "symbol": "£",
+      "minor_per_major": 100
+    }
+  ],
+  "country_currency": {
+    "AT": "eur",
+    "BE": "eur",
+    "BG": "eur",
+    "CY": "eur",
+    "CZ": "eur",
+    "DE": "eur",
+    "DK": "eur",
+    "EE": "eur",
+    "ES": "eur",
+    "FI": "eur",
+    "FR": "eur",
+    "GB": "gbp",
+    "GR": "eur",
+    "HR": "eur",
+    "HU": "eur",
+    "IE": "eur",
+    "IT": "eur",
+    "LT": "eur",
+    "LU": "eur",
+    "LV": "eur",
+    "MT": "eur",
+    "NL": "eur",
+    "PL": "eur",
+    "PT": "eur",
+    "RO": "eur",
+    "SE": "eur",
+    "SI": "eur",
+    "SK": "eur"
+  },
+  "free_accounts_per_person": 1,
+  "plans": [
+    {
+      "key": "free",
+      "paid": false,
+      "default": true,
+      "annual_minor": {},
+      "memory_mb": 0,
+      "limits": {
+        "running_things": 3,
+        "sidecars_per_app": 1,
+        "idle_seconds": 90,
+        "memory_tier": "small",
+        "awake_hours_month": 90,
+        "disk_bytes": 1073741824,
+        "storage_bytes": 1073741824,
+        "email_per_day": 50,
+        "bandwidth_bytes_month": 10737418240,
+        "min_schedule_seconds": 900
+      },
+      "packs": []
+    },
+    {
+      "key": "personal",
+      "paid": true,
+      "default": false,
+      "annual_minor": {
+        "eur": 2400,
+        "gbp": 2200,
+        "usd": 2800
+      },
+      "memory_mb": 512,
+      "limits": {
+        "running_things": 25,
+        "sidecars_per_app": 5,
+        "idle_seconds": 900,
+        "memory_tier": "default",
+        "awake_hours_month": 1500,
+        "disk_bytes": 10737418240,
+        "storage_bytes": 26843545600,
+        "storage_self_serve": true,
+        "email_per_day": 1000,
+        "bandwidth_bytes_month": 53687091200,
+        "custom_domains": true,
+        "fleets": true,
+        "min_schedule_seconds": 60,
+        "history_days": 7
+      },
+      "packs": [
+        "apps",
+        "bandwidth",
+        "disk",
+        "email",
+        "storage"
+      ]
+    }
+  ],
+  "packs": [
+    {
+      "key": "apps",
+      "adds": {
+        "running_things": 5
+      },
+      "max_quantity": 20,
+      "annual_minor": {
+        "eur": 1000,
+        "gbp": 900,
+        "usd": 1200
+      }
+    },
+    {
+      "key": "bandwidth",
+      "adds": {
+        "bandwidth_bytes_month": 53687091200
+      },
+      "max_quantity": 20,
+      "annual_minor": {
+        "eur": 4100,
+        "gbp": 3800,
+        "usd": 4800
+      }
+    },
+    {
+      "key": "disk",
+      "adds": {
+        "disk_bytes": 10737418240
+      },
+      "max_quantity": 20,
+      "annual_minor": {
+        "eur": 3100,
+        "gbp": 2800,
+        "usd": 3600
+      }
+    },
+    {
+      "key": "email",
+      "adds": {
+        "email_per_day": 1000
+      },
+      "max_quantity": 20,
+      "annual_minor": {
+        "eur": 2100,
+        "gbp": 1900,
+        "usd": 2400
+      }
+    },
+    {
+      "key": "storage",
+      "adds": {
+        "storage_bytes": 53687091200
+      },
+      "max_quantity": 20,
+      "annual_minor": {
+        "eur": 1000,
+        "gbp": 900,
+        "usd": 1200
+      }
+    }
+  ]
+}

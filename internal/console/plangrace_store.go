@@ -93,9 +93,13 @@ func (s *Store) PutCapState(st capState) error {
 
 // DeleteCapState drops the account's row for a cap it no longer has.
 func (s *Store) DeleteCapState(accountID int64, c capID) error {
-	_, err := s.db.Exec(`DELETE FROM plan_cap_state WHERE account_id = ? AND cap = ?`, accountID, string(c))
+	_, err := s.db.Exec(deleteCapStateSQL, accountID, string(c))
 	return err
 }
+
+// deleteCapStateSQL is DeleteCapState's statement, shared with billing's
+// transaction (SaveBillingSync) for the lapse caps' grace reset.
+const deleteCapStateSQL = `DELETE FROM plan_cap_state WHERE account_id = ? AND cap = ?`
 
 // RecordCapNotice records that an owner received notice, at `at`, of the
 // caps in seen: the rows as the owner was shown them. Notice counts only

@@ -740,6 +740,9 @@ type Config struct {
 	// plans-caps-packs spec §4.1). nil means plans are off: no account has
 	// limits, no limits record is published, and the plan door answers 409.
 	PlanCatalog *plans.Catalog
+	// Billing is the deployment's billing configuration (CARLOS_BILLING,
+	// plans 6a). nil means billing is off. It needs PlanCatalog.
+	Billing *BillingConfig
 	// TemporaryApps turns on POST /api/cli/apps/{account}/new-temporary
 	// (temporary static sites spec §3). Off by default, and only switched on
 	// after every box runs a binary that carries the tmp- reservation and
@@ -880,6 +883,9 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	// billing is nil when billing is off (Config.Billing, plans 6a).
+	billing *billingRuntime
+
 	// lapseBeforeConverge, when set (tests only), runs inside the account's
 	// grace pass just before the lapse converges (plans 4d, Astra finding 1).
 	lapseBeforeConverge func()
@@ -1388,6 +1394,9 @@ func normalizeDelegationZone(raw string) string {
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
+	if cfg.Billing != nil && cfg.PlanCatalog == nil {
+		return nil, errors.New("billing needs a plan catalog (CARLOS_PLAN_CATALOG)")
+	}
 	if cfg.HostClaim && !st.claimGated() {
 		return nil, fmt.Errorf("CARLOS_HOST_CLAIM: %s", "the console database must be opened gated (console.OpenGated)")
 	}
@@ -1458,6 +1467,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// each other apart (relayops.go).
 		relayHolder: relayHolderID(),
 		scanQueue:   objstore.NewQueueIndex(),
+		billing:     newBillingRuntime(cfg.Billing),
 	}
 	s.seedScratch = startSeedScratch(cfg.SeedScratchDir)
 	if s.lookupTXT == nil {
@@ -1688,6 +1698,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// label-aware SigningCertURL host check, and a verified signature,
 	// all run before any field of the message is trusted.
 	s.registerRoute("POST /api/ses/events", s.handleSESEvents)
+	// Billing webhook (billingwebhook.go, plans 6a): UNAUTHENTICATED for
+	// the same reason; the provider's signature is checked before anything
+	// in the body is used, and the body only names what to re-read. Always
+	// registered: with billing off it answers 404.
+	s.registerRoute("POST /billing/webhook", s.handleBillingWebhook)
 	// Catch up on accounts minted outside this database — `carlos accounts
 	// create` writes the bucket manifest and the registry row and never opens
 	// console state. Startup is the natural place: the account switcher, the
