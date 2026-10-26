@@ -144,6 +144,9 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	}
 	// Fixture route hosts don't resolve; keep the not-reporting verdict quick.
 	srv.instances.timeout = 100 * time.Millisecond
+	// A console that has been up a while: the canary-retire guard does not
+	// vouch for the window before a console started (recentRecordDeletion).
+	srv.startedAt = time.Now().Add(-24 * time.Hour)
 	// paul owns the built-in ops account (created by NewServer's backfill),
 	// which claims kass — the shape a deployment is in once the pre-accounts
 	// grants have been mapped onto memberships.

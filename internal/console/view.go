@@ -365,6 +365,32 @@ type RouteView struct {
 	// Provisioned mirrors registry.Route.Provisioned: minted from a bucket
 	// instance record, so the activator runs its process by construction.
 	Provisioned bool
+
+	// remote marks a row built from a bucket instance record whose route is
+	// on another box (remoteinstances.go), not from the console box's own
+	// registry. The rest are that row's live state from the box report it
+	// joined: which box, its database size, the custom domains it routes to
+	// the host, and whether its rollout report says the process is awake.
+	// All zero on a local row.
+	remote   bool
+	box      string
+	dbBytes  *int64
+	aliases  []string
+	boxAwake bool
+	// unknown says the row's process state is not known (remoteRoute):
+	// its health reads "Can't tell right now". A remote row takes no
+	// metrics readings at all (appResourceMetrics skips it).
+	unknown bool
+	// since is when this local row's owner came to have the host: its
+	// instance record's created_at (addRemoteRows). Metrics samples before
+	// it are not this owner's (ownerAppMetricsFrom).
+	since time.Time
+	// bounded says since applies to this local row's readings, zero
+	// meaning no readings at all: every local row that is provisioned or
+	// has a record. A provisioned local row whose record could not be read
+	// has an unknown start, so it shows nothing rather than the whole
+	// window. Only a hand route with no record is unbounded.
+	bounded bool
 }
 
 // humanizeCaps renders a registry.Route.Caps column for a person: the
@@ -550,7 +576,17 @@ func openRegistry(path string) (consoleRegistry, error) {
 // edge addresses nor a steering hostname known). Every app in apps gets an
 // AppView, even an empty one; per-channel failures degrade to
 // ChannelView.Err.
-func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, dns DNSTargets) ([]AppView, error) {
+//
+// remote, when not nil, adds a row for every instance record of the
+// account's apps whose host has no row in the console box's registry
+// (remoteinstances.go; page views pass Server.remoteSource). A host the
+// registry has, under ANY account, gets no remote row: the local row is
+// authoritative for its host (Status, Unit, Backing, Caps, the mismatch
+// review), and a local row stamped to another account is the account
+// review's business, not a reason to show a second row. A record that
+// cannot be read costs that app its remote rows and nothing else. nil is
+// the console box's registry alone.
+func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, dns DNSTargets, remote *remoteRows) ([]AppView, error) {
 	reg, err := openRegistry(regPath)
 	if err != nil {
 		return nil, err
@@ -568,7 +604,9 @@ func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.
 	// the server, after it knows the viewer's memberships.
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
+	localHosts := make(map[string]bool, len(routes))
 	for _, rt := range routes {
+		localHosts[rt.Host] = true
 		rtAcct := release.RouteAccount(rt)
 		if rtAcct != acct {
 			continue
@@ -612,6 +650,9 @@ func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.
 			continue
 		}
 		seen[app] = true
+		if remote != nil {
+			byApp[app], domainsByApp[app] = addRemoteRows(remote, acct, app, localHosts, byApp[app], domainsByApp[app], dns)
+		}
 		channels := assembleChannels(ctx, s, pub, acct, app, now)
 		pv := assembleProduction(ctx, s, pub, acct, app, channels, byApp[app], now)
 		if pv.Err == "" && !pv.On {
@@ -642,6 +683,65 @@ func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.
 		})
 	}
 	return out, nil
+}
+
+// addRemoteRows appends a row for each of acct/app's records whose host the
+// console box's registry does not have, keeping Routes and Domains parallel
+// and in host order (assembleOverview joins them by index).
+//
+// The account check on each record is the tenant boundary and is made here
+// again, not trusted to the reader: a record is acct's only when it sits
+// under apps/<acct>/<app>/ AND says so (provision.GetRecord refuses one that
+// disagrees with its own path; this refuses one a reader handed over from
+// anywhere else).
+func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]bool, routes []RouteView, domains []DomainView, dns DNSTargets) ([]RouteView, []DomainView) {
+	ownLocal := make(map[string]int, len(routes))
+	for i, rt := range routes {
+		ownLocal[rt.Host] = i
+		// A provisioned row has a record by construction: until it is
+		// read, its ownership start is unknown.
+		routes[i].bounded = rt.Provisioned
+	}
+	facts := remote.facts(app)
+	recs, err := remote.records(app)
+	if err != nil {
+		log.Printf("console: instance records %s/%s: %v", acct, app, err)
+		return routes, domains
+	}
+	added := false
+	for _, rec := range recs {
+		if rec.Account != acct || rec.App != app || rec.Host == "" {
+			continue
+		}
+		if localHosts[rec.Host] {
+			// The host's row is the console box's own. Its record still
+			// says when this owner came to have the hostname, which bounds
+			// the row's metrics history: an earlier tenant of the same
+			// hostname left samples under the same unit name.
+			if i, ok := ownLocal[rec.Host]; ok {
+				routes[i].since, routes[i].bounded = rec.CreatedAt, true
+			}
+			continue
+		}
+		rv, dv := remoteRoute(rec, facts.host(rec), facts, acct, dns)
+		routes = append(routes, rv)
+		domains = append(domains, dv)
+		added = true
+	}
+	if added {
+		idx := make([]int, len(routes))
+		for i := range idx {
+			idx[i] = i
+		}
+		sort.SliceStable(idx, func(a, b int) bool { return routes[idx[a]].Host < routes[idx[b]].Host })
+		r2 := make([]RouteView, len(routes))
+		d2 := make([]DomainView, len(domains))
+		for i, j := range idx {
+			r2[i], d2[i] = routes[j], domains[j]
+		}
+		routes, domains = r2, d2
+	}
+	return routes, domains
 }
 
 // assembleCanaries derives the canary list: every canary/* channel, with the

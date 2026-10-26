@@ -18,6 +18,7 @@ import (
 	"html/template"
 	"io"
 	"log"
+	"maps"
 	"math"
 	mrand "math/rand/v2"
 	"net"
@@ -1233,6 +1234,22 @@ type Server struct {
 	// arms it; nil (disarmed) is every sweep walking the bucket as before
 	// the index.
 	recordView *provision.RecordView
+	// boxReports is the page views' shared read of every box's status report
+	// (remoteinstances.go), held for boxReportTTL so the app pages ask the
+	// bucket at most once a minute however many people browse.
+	boxReports boxReportCache
+	// retireBeforeDeleteHook, when set, runs in the canary retire between
+	// the follower check and the final record comparison. Tests only.
+	retireBeforeDeleteHook func()
+	// startedAt overrides when this console started (zero: the process
+	// start, processStart; tests set it), and deletions is when it last
+	// began deleting an instance or sidecar record of each app (acct + "/"
+	// + app): the canary-retire guard's deletion evidence
+	// (recentRecordDeletion). Memory, so it cannot fail to be written; the
+	// guard does not vouch for the channelSettle before the start.
+	startedAt   time.Time
+	deletionsMu sync.Mutex
+	deletions   map[string]time.Time
 	// viewUse is the last recordWalkStore outcome, so a switch between the
 	// view and the bucket is logged once, not on every pass.
 	viewUse atomic.Int32
@@ -3415,7 +3432,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(apps) > 0 {
-		views, err := Assemble(r.Context(), s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, apps, s.dnsTargets(r.Context()))
+		views, err := s.assembleApps(r.Context(), acct.Sqid, apps)
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -3582,7 +3599,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	// bucket hiccup there is deliberately non-fatal, and this is where it gets
 	// another chance. Best-effort — a page view never fails on it.
 	s.ensureAccountManifest(r.Context(), acct)
-	views, err := Assemble(r.Context(), s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, []string{app}, s.dnsTargets(r.Context()))
+	views, err := s.assembleApps(r.Context(), acct.Sqid, []string{app})
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -3605,8 +3622,20 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	if review, all, err := s.appAccountReview(addr, acct, app); err != nil {
 		log.Printf("console: account review %s/%s: %v", acct.Sqid, app, err)
 	} else {
+		// The review itself reads the console box's registry: it is about
+		// local rows stamped with another account. Its two claims about the
+		// app as a whole ("no instances", "not deploying") must also count
+		// the account's instances on other boxes, or an app whose instances
+		// all moved away would be told it has none.
+		remoteOwned := 0
+		for _, rt := range p.Detail.Routes {
+			if rt.remote && rt.Account == acct.Sqid {
+				remoteOwned++
+			}
+		}
+		all = all && remoteOwned == 0
 		p.AccountReview = review
-		p.AccountReview.NoInstances = review.Owned == 0 && hasPublishedChannel(p.Detail.Channels)
+		p.AccountReview.NoInstances = review.Owned == 0 && remoteOwned == 0 && hasPublishedChannel(p.Detail.Channels)
 		for _, group := range review.Groups {
 			for _, host := range group.Hosts {
 				p.Detail.Mismatched = append(p.Detail.Mismatched, MismatchedRoute{Host: host, Account: group.Account.Sqid})
@@ -3691,9 +3720,24 @@ func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Ac
 	hosts := make([]string, 0, len(view.Routes))
 	hib := make(map[string]bool, len(view.Routes))
 	unitByHost := make(map[string]string, len(view.Routes))
+	sinceByHost := map[string]time.Time{}
 	for _, rt := range view.Routes {
 		if rt.Account != acct.Sqid {
 			continue
+		}
+		// An instance on another box takes no readings at all: its host
+		// name alone is not this tenant's, since another box may serve it
+		// for someone else, and no sample on any box is proven theirs. Its
+		// row shows the no-data state (remoteinstances.go).
+		if rt.remote {
+			continue
+		}
+		// History starts when this owner came to have the host: samples
+		// from a previous tenant of the same hostname are not theirs. A
+		// local row that is provisioned or has a record is bounded
+		// (RouteView.bounded); only a hand route with no record is not.
+		if rt.bounded {
+			sinceByHost[rt.Host] = rt.since
 		}
 		hosts = append(hosts, rt.Host)
 		hib[rt.Host] = rt.Hibernate
@@ -3701,7 +3745,7 @@ func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Ac
 			unitByHost[rt.Host] = rt.Unit
 		}
 	}
-	am, err := s.OwnerAppMetrics(ctx, hosts, unitByHost)
+	am, err := s.ownerAppMetricsFrom(ctx, hosts, unitByHost, sinceByHost)
 	if err != nil {
 		log.Printf("console: app metrics %s: %v", view.App, err)
 		return nil
@@ -3730,9 +3774,10 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	metrics := s.appResourceMetrics(r.Context(), p.Detail, acct)
 	// The Database tile's sizes are best-effort: a slow status read costs the
 	// tile its number (the em-dash), never the page.
-	joinCtx, cancelJoin := context.WithTimeout(r.Context(), instanceStoreTimeout)
-	dbJoin := loadBoxJoin(joinCtx, s.cfg.Releases, time.Now())
-	cancelJoin()
+	// The box reports are the page views' shared, minute-old read
+	// (pageBoxReports), the same one Assemble joined remote rows from.
+	boxes, _ := s.pageBoxReports(r.Context())
+	dbJoin := joinBoxes(boxes, time.Now())
 	p.Overview = assembleOverview(p.Detail, acct.Sqid, metrics, versions, dbJoin)
 	// The diagram is drawn from the SAME tenant-filtered rows the Running tab
 	// renders, so the two can never disagree about which addresses exist or
@@ -5308,14 +5353,36 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 // name becomes a channel path segment and an on-box state file name.
 var canaryNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
-// channelHosts lists the registry hosts whose routes follow app's channel,
-// and reports whether the registry could be read at all. The two call sites
-// deliberately treat that error differently: handleNewCanary's use is
+// channelSettle is how long after any instance or sidecar record of an app
+// was created, changed or deleted the canary-retire guard refuses to call
+// a channel unfollowed (retireUnsettled). Boxes converge record changes
+// within seconds of the serial bump; a box that has not done so in three
+// status snapshot periods is one the fleet's own staleness rule
+// (status.BoxStale) already treats as dark. Paul accepted the wait.
+const channelSettle = 15 * time.Minute
+
+// channelHosts lists the hosts that follow app's channel, and reports
+// whether that could be checked at all. The followers are every route in
+// the console box's registry of an app by this NAME (any account:
+// over-counting here only ever refuses a retire) and every instance and
+// sidecar record of acct/app that names the channel, read strictly and live
+// (not through the record view: a record written without its change-index
+// bump is missing from a snapshot until the backstop, and this is the one
+// reader whose "nobody" deletes something). A follower whose route is on
+// another box is in no registry this console can see, so without the
+// records a canary followed only from another region would read as
+// unfollowed.
+//
+// With no follower, the answer is still only "nobody" when the app has
+// settled (retireUnsettled): a box may still be running a host on the
+// channel after its record moved off it or was deleted, and box reports do
+// not carry a host's channel. Otherwise the error is errRetireUnsettled.
+//
+// The two call sites treat errors differently: handleNewCanary's use is
 // cosmetic (which URL to show in a success flash) and downgrades an error to
-// "no hosts", but handleRetireCanary's use is load-bearing — a canary with
-// followers must never be deleted — so it must fail CLOSED on a registry
-// hiccup rather than silently reading the error as "safe to retire".
-func (s *Server) channelHosts(app, channel string) ([]string, error) {
+// "no hosts", but handleRetireCanary's use is load-bearing, a canary with
+// followers must never be deleted, so it fails CLOSED on every error.
+func (s *Server) channelHosts(ctx context.Context, acct, app, channel string) ([]string, error) {
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
 		return nil, err
@@ -5325,12 +5392,78 @@ func (s *Server) channelHosts(app, channel string) ([]string, error) {
 		return nil, err
 	}
 	var out []string
-	for _, rt := range routes {
-		if rt.App == app && rt.Channel == channel {
-			out = append(out, rt.Host)
+	seen := map[string]bool{}
+	add := func(host string) {
+		if !seen[host] {
+			seen[host] = true
+			out = append(out, host)
 		}
 	}
-	return out, nil
+	for _, rt := range routes {
+		if rt.App == app && rt.Channel == channel {
+			add(rt.Host)
+		}
+	}
+	if s.cfg.Releases == nil {
+		return out, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
+	defer cancel()
+	recs, unreadable, err := s.listRecordsStrict(ctx, acct, app, instanceListMax)
+	if err != nil {
+		return nil, fmt.Errorf("instance records of %s/%s: %w", acct, app, err)
+	}
+	if len(unreadable) > 0 {
+		return nil, fmt.Errorf("instance records of %s/%s: %d will not read", acct, app, len(unreadable))
+	}
+	// keys is every record this app has now, instance and sidecar, by its
+	// bucket key, and hosts every host they name: retireUnsettled weighs
+	// both against the modification times and the box reports.
+	keys := map[string]bool{}
+	hosts := map[string]bool{}
+	for _, rec := range recs {
+		keys[provision.RecordKey(acct, app, rec.Host)] = true
+		hosts[rec.Host] = true
+		if rec.Channel == channel {
+			add(rec.Host)
+		}
+	}
+	// Sidecar records are read here rather than through
+	// provision.ListSidecarRecordsStrict, which skips a record that vanishes
+	// between its listing and its read. A sidecar whose record is going is
+	// still running until its box converges, so a listed record that will
+	// not read, for any reason, refuses the retire too.
+	prefix := provision.SidecarsPrefix(acct, app)
+	sideKeys, err := s.cfg.Releases.List(ctx, prefix)
+	if err != nil {
+		return nil, fmt.Errorf("sidecar records of %s/%s: %w", acct, app, err)
+	}
+	for _, key := range sideKeys {
+		rest, ok := strings.CutPrefix(key, prefix)
+		if !ok || rest == "" || strings.Contains(rest, "/") {
+			continue
+		}
+		name, ok := strings.CutSuffix(rest, ".json")
+		if !ok || name == "" {
+			continue
+		}
+		rec, err := provision.GetSidecarRecord(ctx, s.cfg.Releases, acct, app, name)
+		if err != nil {
+			return nil, fmt.Errorf("sidecar record %s: %w", key, err)
+		}
+		keys[key] = true
+		hosts[rec.Host] = true
+		if rec.Channel == channel {
+			add(rec.Host)
+		}
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+	if err := s.retireUnsettled(ctx, acct, app, keys, hosts); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 // handleNewCanary creates a canary: a brand-new canary/<name> channel
@@ -5417,7 +5550,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	// Best-effort here: which URL to show in the success flash is cosmetic,
 	// so a registry hiccup just falls back to the generic "attach one" copy
 	// rather than failing the create that already succeeded.
-	if hosts, _ := s.channelHosts(app, channel); len(hosts) > 0 {
+	if hosts, _ := s.channelHosts(ctx, acct.Sqid, app, channel); len(hosts) > 0 {
 		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (test versions have no safety delay).")
 		return
 	}
@@ -5518,7 +5651,24 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	// A canary with followers is load-bearing: retiring its pointer would
 	// strand every host on it. Fail CLOSED on a registry error — an "I
 	// couldn't check" must never be read as "nobody follows this channel".
-	hosts, err := s.channelHosts(app, channel)
+	checkCtx, cancelCheck := context.WithTimeout(r.Context(), 15*time.Second)
+	// The app's records as they stand before the check, compared again just
+	// before the delete: no lock covers record writes, so a record created,
+	// changed or deleted in between refuses the retire (recordStamps).
+	before, err := s.recordStamps(checkCtx, acct.Sqid, app)
+	var hosts []string
+	if err == nil {
+		hosts, err = s.channelHosts(checkCtx, acct.Sqid, app, channel)
+	}
+	cancelCheck()
+	if errors.Is(err, errRetireUnsettled) {
+		// Nobody follows the channel by any record, but the app changed too
+		// recently (or a box still serves a host with no record) for that
+		// to be the whole story yet.
+		log.Printf("console: retire %s %s: %v", app, channel, err)
+		back("err", "Could not verify no hosts follow this channel — try again.")
+		return
+	}
 	if err != nil {
 		log.Printf("console: retire %s %s: check followers: %v", app, channel, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error",
@@ -5532,7 +5682,8 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	key := release.ChannelKey(acct.Sqid, app, channel)
-	if _, _, err := s.cfg.Releases.Get(ctx, key); errors.Is(err, os.ErrNotExist) {
+	_, pointerETag, err := s.cfg.Releases.Get(ctx, key)
+	if errors.Is(err, os.ErrNotExist) {
 		back("err", "No canary named "+name+" here.")
 		return
 	} else if err != nil {
@@ -5543,9 +5694,49 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		s.confirmRetireCanary(w, r, addr, raw, acct, role, app, name)
 		return
 	}
-	if err := s.appMutation(ctx, acct, app, "canary-retire", func(ctx context.Context) error {
-		return s.cfg.Releases.Delete(ctx, key)
-	}); err != nil {
+	err = s.appMutation(ctx, acct, app, "canary-retire", func(ctx context.Context) error {
+		if h := s.retireBeforeDeleteHook; h != nil {
+			h()
+		}
+		after, err := s.recordStamps(ctx, acct.Sqid, app)
+		if err != nil {
+			return err
+		}
+		if !maps.Equal(before, after) {
+			return fmt.Errorf("%w: the app's records changed during the check", errRetireUnsettled)
+		}
+		// The pointer must still be the one read above: a promotion or a
+		// removal meanwhile refuses.
+		if _, cur, gerr := s.cfg.Releases.Get(ctx, key); gerr != nil || cur != pointerETag {
+			if gerr != nil && !errors.Is(gerr, os.ErrNotExist) {
+				return gerr
+			}
+			return fmt.Errorf("%w: the canary's pointer changed during the check", errRetireUnsettled)
+		}
+		// Delete exactly the pointer read above: a promotion since then
+		// conflicts, and the retire is refused rather than deleting bytes
+		// this check never saw.
+		if err := release.DeleteIfMatch(ctx, s.cfg.Releases, key, pointerETag); err != nil {
+			if errors.Is(err, release.ErrCASConflict) {
+				return fmt.Errorf("%w: the canary's pointer changed during the check", errRetireUnsettled)
+			}
+			return err
+		}
+		// A record written after the comparison above and before this delete
+		// reaches its box only after the serial bump, by which time the
+		// pointer is gone: the same as creating an instance on a channel
+		// nobody has promoted, which the create door allows. No restore is
+		// attempted: the store cannot tell "deleted the revision read" from
+		// "already gone", so putting bytes back could resurrect a pointer
+		// someone else removed.
+		return nil
+	})
+	if errors.Is(err, errRetireUnsettled) {
+		log.Printf("console: retire %s %s: %v", app, channel, err)
+		back("err", "Could not verify no hosts follow this channel — try again.")
+		return
+	}
+	if err != nil {
 		log.Printf("console: retire %s %s: %v", app, channel, err)
 		back("err", "Retiring the canary failed: "+err.Error())
 		return
@@ -5611,11 +5802,14 @@ func summarize(v AppView, acct string) appRow {
 	}
 	deployment := observedDeployment(v.Routes, acct)
 	row := appRow{App: v.App, URL: apexHost(mine), Deployment: deployment}
-	attention := false
+	attention, unknown := false, false
 	for _, rt := range mine {
 		if !rt.Platform && rt.Status == "failed" {
 			attention = true
 		}
+		// An instance on another box whose state no report vouches for
+		// (remoteinstances.go): the row can't tell, not "Deployed".
+		unknown = unknown || rt.unknown
 	}
 	for _, ch := range v.Channels {
 		if ch.Err == "" && strings.HasPrefix(ch.Name, "canary/") {
@@ -5627,6 +5821,8 @@ func summarize(v AppView, acct string) appRow {
 		row.Verdict, row.VerdictLabel = "notdeployed", "Not deployed yet"
 	case attention:
 		row.Verdict, row.VerdictLabel = "attention", "Needs attention"
+	case unknown:
+		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
 	case deployment.ReportableCount == 0:
 		row.Verdict, row.VerdictLabel = "ok", "Deployed"
 	case !deployment.HasReportedVersion():

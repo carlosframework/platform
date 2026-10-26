@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -83,6 +84,7 @@ func (s *Server) retireRecordWithLifetime(ctx context.Context, acct, app, host s
 	if expect.Set() > 1 {
 		return errRetireExpectation
 	}
+	s.noteRecordDeletion(acct, app, time.Now()) // the canary-retire guard's evidence, first
 	return s.withAppHost(acct, app, host, func() error {
 		return s.retireRecordWithLifetimeLocked(ctx, acct, app, host, expect)
 	})

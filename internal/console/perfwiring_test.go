@@ -213,7 +213,7 @@ func TestAssembleTimesTheRegistryRead(t *testing.T) {
 	var rec perf.Recorder
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /assemble", func(w http.ResponseWriter, r *http.Request) {
-		if _, err := Assemble(r.Context(), fx.srv.cfg.Registry, fx.srv.cfg.Releases, fx.srv.cfg.ReleasePub, release.OpsAccount, []string{"kass"}, DNSTargets{}); err != nil {
+		if _, err := Assemble(r.Context(), fx.srv.cfg.Registry, fx.srv.cfg.Releases, fx.srv.cfg.ReleasePub, release.OpsAccount, []string{"kass"}, DNSTargets{}, nil); err != nil {
 			t.Errorf("Assemble: %v", err)
 		}
 	})

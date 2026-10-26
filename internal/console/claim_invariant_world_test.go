@@ -563,6 +563,9 @@ func newClaimCaseWith(t *testing.T, opts ...func(*Config)) *claimCase {
 	if err != nil {
 		t.Fatalf("NewServer with HostClaim: %v", err)
 	}
+	// A console that has been up a while: the canary-retire guard does not
+	// vouch for the window before a console started (recentRecordDeletion).
+	srv.startedAt = time.Now().Add(-24 * time.Hour)
 	if err := srv.ConfigureClaimRuntime(ctx); err != nil {
 		t.Fatalf("ConfigureClaimRuntime: %v", err)
 	}

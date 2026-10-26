@@ -22,7 +22,12 @@ const instancePageSize = 50
 // slugs, filters and links all derive from here. Waking/Crashed/Never
 // started are sidecarHealthWord's own vocabulary (overview.go); Running and
 // Asleep are shared with the instance family, not duplicated here.
-var healthWords = []string{"Running", "Serving", "Setting up", "Asleep", "No readings", "Not responding", "Failed", "Waking", "Crashed", "Never started"}
+var healthWords = []string{"Running", "Serving", "Setting up", "Asleep", "No readings", "Not responding", "Failed", "Waking", "Crashed", "Never started", healthUnknown}
+
+// healthUnknown is the health of an instance on another box whose state no
+// box report vouches for (RouteView.unknown). It is the console's existing
+// "can't tell" wording, not a new phrase.
+const healthUnknown = "Can't tell right now"
 
 // instanceQuery is one request's list controls. Zero value = everything,
 // first page.
@@ -48,7 +53,7 @@ func parseInstanceQuery(v url.Values) instanceQuery {
 // healthSlug is a health word's URL form: "Not responding" ↔
 // "not-responding".
 func healthSlug(word string) string {
-	return strings.ReplaceAll(strings.ToLower(word), " ", "-")
+	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(word), "'", ""), " ", "-")
 }
 
 func healthTone(word string) string {

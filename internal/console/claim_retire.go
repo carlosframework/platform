@@ -31,6 +31,9 @@ import (
 // operation: a step that is only waiting (parking, a box acknowledgement)
 // answers claimRetireAccepted, and recovery or a retry carries it on.
 func (s *Server) retireClaimHostRecord(ctx context.Context, ref provision.RetireRef) error {
+	// The canary-retire guard's evidence, before anything is deleted: this
+	// door is also where claim recovery finishes a delayed deletion.
+	s.noteRecordDeletion(ref.Account, ref.App, time.Now())
 	c := s.cfg.HostClaimOps
 	if c == nil || c.Control == nil || s.claimOwner == (hostops.RegistrationOwner{}) {
 		return provision.ErrClaimRetirer

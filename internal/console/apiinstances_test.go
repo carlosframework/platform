@@ -726,7 +726,7 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 	// rather than every word coming from the registry alone.
 	fx.addRoute(t, registry.Route{Host: "run.go.tito.io", Kind: "instance", Status: "ready",
 		App: "titogo", Account: fx.sqid, Channel: "stable", Provisioned: true})
-	at := time.Now().UTC().Add(-time.Minute)
+	at := time.Now().UTC() // after the records: earlier samples are a previous owner's
 	if err := metrics.WriteRaw(context.Background(), fx.rel, metrics.RawChunk{
 		V: 1, Box: "box-health", Hour: metrics.HourOf(at),
 		Samples: []metrics.Sample{{At: at, Units: map[string]metrics.UnitSample{

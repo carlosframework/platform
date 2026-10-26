@@ -281,7 +281,14 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 	// error both leave the approved unknown text already set above, the
 	// same soft-degrade the alias lookup just below gives a broken registry.
 	detail.App, detail.Channel = p.AppName, selected.Channel
-	if s.cfg.Releases != nil {
+	if selected.remote {
+		// An instance on another box: everything the page shows about it
+		// came through remoteFacts when its row was built. The box joins
+		// below (layout, rollout, updates) read reports by hostname with
+		// their own, weaker tenant rules, so none of them runs for it; the
+		// page shows the unknown layout and no rollout or updates section.
+		detail.Aliases = append(detail.Aliases, selected.aliases...)
+	} else if s.cfg.Releases != nil {
 		if boxes, _, err := s.systemBoxes(r.Context(), false); err == nil {
 			detail.Layout = layoutWordFor(boxes, host)
 		}
@@ -294,7 +301,7 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 		// the Installed and Serving facts above come from one reading.
 		detail.Updates = s.updatesPage(r.Context(), acct, p.AppName, host, detail, join.update(host, acct.Sqid, p.AppName), p.Role == RoleOwner)
 	}
-	if reg, err := openRegistry(s.cfg.Registry); err == nil {
+	if reg, err := openRegistry(s.cfg.Registry); err == nil && !selected.remote {
 		if aliases, err := reg.ListAliases(); err == nil {
 			for _, alias := range aliases {
 				if alias.Host == host && alias.Account == acct.Sqid && alias.App == p.AppName {

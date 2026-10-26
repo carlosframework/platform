@@ -144,9 +144,44 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card 
 				platformApps[rt.App] = true
 			}
 		}
+		// The console box's registry holds only the routes on this box. An
+		// app whose instances run on the shared fleet's other boxes is
+		// counted from its instance records, the same rule: a record not
+		// placed on a customer fleet runs on the shared fleet. Records are
+		// read per app of THIS account, under its own prefix, so nothing of
+		// another account's can be counted.
+		known := true
+		if apps, err := s.store.AppsIn(acct.ID); err != nil {
+			log.Printf("console: account fleet %s: apps: %v", acct.Sqid, err)
+			known = false
+		} else {
+			for _, app := range apps {
+				if platformApps[app] {
+					continue
+				}
+				recs, err := s.pageRecords(ctx, acct.Sqid, app)
+				if err != nil {
+					log.Printf("console: account fleet %s: records of %s: %v", acct.Sqid, app, err)
+					known = false
+					continue
+				}
+				for _, rec := range recs {
+					if rec.Account != acct.Sqid || rec.App != app {
+						continue
+					}
+					if _, placed := registry.FleetPlacement(rec.Region); !placed {
+						platformApps[app] = true
+						break
+					}
+				}
+			}
+		}
+		if !known && warn == "" {
+			warn = "Could not read where your apps are running."
+		}
 		card.PlatformApps = len(platformApps)
 		card.Active = card.PlatformApps > 0
-		card.PlacementKnown = true
+		card.PlacementKnown = known
 	}
 
 	rows, err := reg.ListFleets()

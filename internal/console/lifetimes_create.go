@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -312,6 +313,7 @@ func (s *Server) allocSlotLocked(ctx context.Context, a Allocation) error {
 // Any failure, a conflict included, leaves the allocation pending.
 func (s *Server) allocCleanLocked(ctx context.Context, a Allocation, staleETag string, plan createPlan) error {
 	if staleETag != "" {
+		s.noteRecordDeletion(a.Account, a.App, time.Now()) // the canary-retire guard's evidence, first
 		if err := release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(a.Account, a.App, a.Host), staleETag); err != nil {
 			log.Printf("console: lifetimes: allocation %s of %s: remove the stale record: %v (pending)", a.OpID, a.Host, err)
 			return errLifetimePending

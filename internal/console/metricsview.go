@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -42,6 +43,14 @@ type UnitRow struct {
 	MemBytes              *int64
 	ReadBytes, WriteBytes *int64
 	SparkCPU, SparkMem    string // SVG polyline points, "" when no data
+
+	// cpu and mem are the unit's raw readings at each of the box's swept
+	// samples (BoxMetricsView.times), NaN and -1 where absent, kept so an
+	// owner's graph can be redrawn from only the samples that are theirs
+	// (ownerAppMetricsFrom's ownership start). Compact on purpose: one
+	// float32 and one int64 per sample per running unit.
+	cpu []float32
+	mem []int64
 }
 
 // BoxMetricsView is one box's assembled dashboard row: latest host readings
@@ -52,6 +61,10 @@ type BoxMetricsView struct {
 	CPU, Mem, Disk                *float64
 	SparkCPU, SparkMem, SparkDisk string    // SVG polyline points, "" when no data
 	Units                         []UnitRow // sorted by CPUFrac desc, nil-CPU rows last
+
+	// times is each swept sample's time, oldest first: the x axis of every
+	// unit's cpu and mem series.
+	times []time.Time
 }
 
 // AlertRow is one currently-firing rule on one box. LoadMetrics only ever
@@ -576,6 +589,10 @@ func buildBoxView(box string, samples []metrics.Sample) BoxMetricsView {
 	view.SparkDisk = sparkPoints(disk, 240, 40)
 
 	view.Units = buildUnitRows(samples)
+	view.times = make([]time.Time, len(samples))
+	for i, sm := range samples {
+		view.times[i] = sm.At
+	}
 	return view
 }
 
@@ -601,6 +618,8 @@ func buildUnitRows(samples []metrics.Sample) []UnitRow {
 			WriteBytes: u.WriteBytes,
 			SparkCPU:   sparkPoints(unitCPUSeries(samples, name), 240, 40),
 			SparkMem:   sparkPoints(unitMemSeries(samples, name), 240, 40),
+			cpu:        unitRawCPU(samples, name),
+			mem:        unitRawMem(samples, name),
 		})
 	}
 	// Name order first so the CPU-desc sort below, being stable, ties out
@@ -617,6 +636,66 @@ func buildUnitRows(samples []metrics.Sample) []UnitRow {
 		return *a > *b
 	})
 	return rows
+}
+
+// unitRawCPU and unitRawMem are one unit's raw readings at each swept
+// sample, NaN and -1 where the unit or the reading is absent.
+func unitRawCPU(samples []metrics.Sample, unit string) []float32 {
+	out := make([]float32, len(samples))
+	for i, sm := range samples {
+		out[i] = float32(math.NaN())
+		if u, ok := sm.Units[unit]; ok && u.CPUFrac != nil {
+			out[i] = float32(*u.CPUFrac)
+		}
+	}
+	return out
+}
+
+func unitRawMem(samples []metrics.Sample, unit string) []int64 {
+	out := make([]int64, len(samples))
+	for i, sm := range samples {
+		out[i] = -1
+		if u, ok := sm.Units[unit]; ok && u.MemBytes != nil {
+			out[i] = *u.MemBytes
+		}
+	}
+	return out
+}
+
+// sparksSince redraws a unit's two graphs from only the samples at or after
+// since, the memory one scaled to the peak within them. ok is false when
+// the unit has no sample there at all.
+func sparksSince(times []time.Time, u UnitRow, since time.Time) (cpu, mem string, ok bool) {
+	if len(times) != len(u.cpu) || len(times) != len(u.mem) {
+		return "", "", false
+	}
+	k := sort.Search(len(times), func(i int) bool { return !times[i].Before(since) })
+	if k >= len(times) {
+		return "", "", false
+	}
+	n := len(times) - k
+	cs := make([]*float64, n)
+	var peak int64
+	for i := k; i < len(times); i++ {
+		if c := u.cpu[i]; !math.IsNaN(float64(c)) {
+			f := float64(c)
+			cs[i-k] = &f
+		}
+		if u.mem[i] > peak {
+			peak = u.mem[i]
+		}
+	}
+	var ms []*float64
+	if peak > 0 {
+		ms = make([]*float64, n)
+		for i := k; i < len(times); i++ {
+			if u.mem[i] >= 0 {
+				f := float64(u.mem[i]) / float64(peak)
+				ms[i-k] = &f
+			}
+		}
+	}
+	return sparkPoints(cs, 240, 40), sparkPoints(ms, 240, 40), true
 }
 
 // unitCPUSeries is one unit's CPU fraction at each swept sample index. A
@@ -712,6 +791,16 @@ func (m InstanceMetrics) Reporting() bool { return m.Box != "" }
 // readings, Reporting false), never zeros and never silently dropped — an
 // owner whose instance is asleep must still see it listed.
 func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string, unitByHost map[string]string) ([]InstanceMetrics, error) {
+	return s.ownerAppMetricsFrom(ctx, hosts, unitByHost, nil)
+}
+
+// ownerAppMetricsFrom is OwnerAppMetrics where sinceByHost bounds a host's
+// readings by when its current owner's route or record came to exist
+// (graphs redrawn from later samples only; a zero time is no readings). A
+// host not named there reads as before: the freshest box's sample. Only
+// instances on the console's own box are ever asked for: an instance on
+// another box takes no readings (remoteinstances.go).
+func (s *Server) ownerAppMetricsFrom(ctx context.Context, hosts []string, unitByHost map[string]string, sinceByHost map[string]time.Time) ([]InstanceMetrics, error) {
 	// The allowlist, keyed by the unit names each host can legally match.
 	// Matching is exact-string on this map: a unit the caller did not ask
 	// for cannot be reached by any path below.
@@ -761,13 +850,22 @@ func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string, unitByHost
 			if !ok {
 				continue // not this app's — the whole boundary is this line
 			}
+			// Ownership start: a unit name derives from the hostname, and a
+			// hostname can have had another owner earlier in the window.
+			// Nothing before since is this owner's: with no start known, no
+			// readings at all; with a newest sample older than the start,
+			// not even the current one.
+			since, bounded := sinceByHost[host]
+			if bounded && (since.IsZero() || box.At.Before(since)) {
+				continue
+			}
 			// A host that reports on two boxes at once (a move in flight)
 			// shows the freshest box's reading, not whichever sorted first.
 			if prev, taken := at[host]; taken && !box.At.After(prev) {
 				continue
 			}
 			at[host] = box.At
-			found[host] = InstanceMetrics{
+			row := InstanceMetrics{
 				Host:       host,
 				ObservedAt: box.At,
 				Box:        box.Box,
@@ -776,6 +874,12 @@ func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string, unitByHost
 				SparkCPU:   u.SparkCPU,
 				SparkMem:   u.SparkMem,
 			}
+			if bounded && (len(box.times) == 0 || box.times[0].Before(since)) {
+				// Part of the window predates the owner: redraw from only
+				// their samples, or draw nothing when that cannot be done.
+				row.SparkCPU, row.SparkMem, _ = sparksSince(box.times, u, since)
+			}
+			found[host] = row
 		}
 	}
 

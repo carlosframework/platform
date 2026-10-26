@@ -282,7 +282,58 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 			unitByHost[rec.Host] = rt.Unit
 		}
 	}
-	for h, word := range s.healthByHost(ctx, routeFor) {
+	// A record whose route is on another box has no row here. Its health
+	// comes from the box that reports it, the same join the app pages make
+	// (remoteinstances.go): only a report whose rollout names this record's
+	// own account and app. It takes no metrics readings at all: the word
+	// comes from the rollout's awake, down and transient alone. A record no
+	// box reports stays "Setting up" when every box was read; when the read
+	// was incomplete, the record is placed on a customer fleet, or the only
+	// report names no tenant, its state is unknown and says so.
+	if s.cfg.Releases != nil {
+		var facts appFacts
+		loaded := false
+		for _, rec := range recs {
+			if _, local := byHost[rec.Host]; local {
+				continue
+			}
+			if !loaded {
+				facts, loaded = s.remoteFacts(ctx, rec.Account, rec.App), true
+			}
+			rep := facts.host(rec)
+			if rep == nil {
+				if _, fleetPlaced := registry.FleetPlacement(rec.Region); facts.seen(rec.Host) || !facts.complete() || fleetPlaced {
+					out[rec.Host] = healthUnknown
+				}
+				continue
+			}
+			if rep.transient {
+				// Starting or stopping on its box: not asleep, not up.
+				out[rec.Host] = healthUnknown
+				continue
+			}
+			kind := rec.Kind
+			if kind == "" {
+				kind = "instance"
+			}
+			status := "ready"
+			if rep.down {
+				// Held down after a failed hold-mode build: "Failed", as the
+				// page says.
+				status = "failed"
+			}
+			out[rec.Host] = healthWord(kind, status, rec.HibernateOrDefault(), rep.awake, true)
+		}
+	}
+	// Readings start with each record's created_at, as on the app pages: a
+	// previous tenant's samples of the same hostname are not this one's.
+	sinceByHost := make(map[string]time.Time, len(routeFor))
+	for _, rec := range recs {
+		if _, ok := routeFor[rec.Host]; ok {
+			sinceByHost[rec.Host] = rec.CreatedAt
+		}
+	}
+	for h, word := range s.healthByHost(ctx, routeFor, sinceByHost) {
 		out[h] = word
 	}
 	return out
@@ -300,7 +351,10 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 // reaching unitByHost below would widen the metrics view past the caller's
 // own app. The scoping lives in each caller, beside the reason that
 // caller's rows are the caller's to see.
-func (s *Server) healthByHost(ctx context.Context, routeFor map[string]registry.Route) map[string]string {
+//
+// sinceByHost bounds a host's readings by when its owner came to have it
+// (ownerAppMetricsFrom); nil for routes the caller has no record for.
+func (s *Server) healthByHost(ctx context.Context, routeFor map[string]registry.Route, sinceByHost map[string]time.Time) map[string]string {
 	out := make(map[string]string, len(routeFor))
 	hosts := make([]string, 0, len(routeFor))
 	unitByHost := map[string]string{}
@@ -310,7 +364,7 @@ func (s *Server) healthByHost(ctx context.Context, routeFor map[string]registry.
 			unitByHost[h] = rt.Unit
 		}
 	}
-	am, err := s.OwnerAppMetrics(ctx, hosts, unitByHost)
+	am, err := s.ownerAppMetricsFrom(ctx, hosts, unitByHost, sinceByHost)
 	if err != nil {
 		// An unreadable sweep is not knowledge that these instances are
 		// down: every host reads as not-reporting below, which healthWord

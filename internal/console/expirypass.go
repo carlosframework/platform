@@ -211,6 +211,7 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 		s.audit(acct, r.App, expiryActor, "purge-refused", "did not delete "+r.App+": it has email set up. Delete it from the Trash page")
 		return
 	}
+	s.noteRecordDeletion(r.Sqid, r.App, time.Now()) // the canary-retire guard's evidence, first
 	if lifetimesUnit(ctx) {
 		// Every lifetime of the app retired first, under the lock this
 		// pass holds (lifetimes_purge.go).

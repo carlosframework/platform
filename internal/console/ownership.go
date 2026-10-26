@@ -515,6 +515,7 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 			s.audit(acct, app, addr, "email-teardown", "tore down the email estate (credentials, IAM principal, domain claims) during permanent deletion")
 		}
 	}
+	s.noteRecordDeletion(acct.Sqid, app, time.Now()) // the canary-retire guard's evidence, first
 	var purgeErr error
 	if lifetimesUnit(r.Context()) {
 		// Admitted on: every lifetime of the app is retired first, under

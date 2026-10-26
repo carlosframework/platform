@@ -38,6 +38,7 @@ import (
 // error leaves the marker: errLifetimePending and errLifetimeSettling stop
 // the purge for a later run, and every step is idempotent.
 func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, want, now time.Time) error {
+	s.noteRecordDeletion(sqid, app, time.Now()) // the canary-retire guard's evidence, first
 	if err := release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, want, now); err != nil {
 		return err
 	}

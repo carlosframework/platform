@@ -31,6 +31,11 @@ type OverviewStats struct {
 	// unknowns — the tile names them separately and the verdict must not
 	// treat them as down (the 2026-08-10 tito false alarm).
 	InstanceNoReadings int
+	// InstanceUnknown counts routes on other boxes, of any kind, whose state
+	// no box report vouches for (RouteView.unknown). The instance-kind ones
+	// are left out of the denominator like InstanceNoReadings; the verdict
+	// says it can't tell, and the tile does not claim "Served".
+	InstanceUnknown int
 	// InstanceCounted is the Running tile's denominator: InstanceExpected
 	// minus the unknowable. Templates render facts, never compute them.
 	InstanceCounted int
@@ -84,6 +89,10 @@ type OverviewStats struct {
 	// pointing here yet, or a cert that is not ready.
 	DomainTotal     int
 	DomainAttention int
+	// DomainUnknown counts domains of instances on other boxes that no
+	// accepted box report has a DNS or certificate reading for: the tile
+	// must not call those OK.
+	DomainUnknown int
 
 	// Shipped releases. The versions list is capped (versionsCap), so
 	// ReleasesCapped says "20+" rather than lying with "20".
@@ -103,6 +112,7 @@ type OverviewStats struct {
 // wave its failed cert on it.
 func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, versions []VersionView, dbJoin boxJoin) OverviewStats {
 	st := OverviewStats{MetricsUnavailable: metrics == nil}
+	unknownInstances := 0
 	st.Deployment = observedDeployment(view.Routes, acct)
 	reporting := make(map[string]bool, len(metrics))
 	for _, m := range metrics {
@@ -127,7 +137,14 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 		if rt.Account != acct || rt.Platform {
 			continue
 		}
-		if n := dbJoin.dbSize(rt.Host); n != nil {
+		// A remote row carries the size from the one box report it joined
+		// (remoteinstances.go: never a report naming another tenant); the
+		// host-keyed join has no tenant to check.
+		n := dbJoin.dbSize(rt.Host)
+		if rt.remote {
+			n = rt.dbBytes
+		}
+		if n != nil {
 			if st.DBSizeSum == nil {
 				st.DBSizeSum = new(int64)
 			}
@@ -138,18 +155,32 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 			continue
 		}
 		st.InstanceTotal++
+		if rt.unknown {
+			// A route on another box whose state no report vouches for,
+			// whatever its kind: neither up, down nor asleep, and a static
+			// one is not "served" on no evidence (remoteinstances.go).
+			st.InstanceUnknown++
+		}
 		if rt.Kind == "instance" {
 			st.InstanceExpected++
-			if reporting[rt.Host] {
+			if rt.unknown {
+				unknownInstances++
+			} else if rt.Status == "failed" {
+				// Failed (an instance held down after a failed build) wins
+				// over a reading: a sample from before the failure is not
+				// health. Counted, and neither reporting nor asleep.
+			} else if reporting[rt.Host] || rt.boxAwake {
 				st.InstanceReporting++
-			} else if rt.Hibernate {
+			} else if rt.Hibernate && rt.Status != "failed" {
+				// A failed instance (one held down after a failed build) is
+				// not sleeping: it will not wake, so it is not counted here.
 				st.InstanceAsleep++
 			} else if !expectsReadings(rt.Provisioned, rt.Unit, rt.Backing) {
 				st.InstanceNoReadings++
 			}
 		}
 	}
-	st.InstanceCounted = st.InstanceExpected - st.InstanceNoReadings
+	st.InstanceCounted = st.InstanceExpected - st.InstanceNoReadings - unknownInstances
 	// Routes and Domains are parallel slices — Assemble appends one of each
 	// per registry route, in the same loop — which is what lets the domain
 	// rows be account-filtered here at all (DomainView carries no account of
@@ -164,6 +195,8 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 			st.DomainTotal++
 			if domainNeedsAttention(view.Domains[i]) {
 				st.DomainAttention++
+			} else if rt.remote && view.Domains[i].DNS == "" && view.Domains[i].TLS == "" {
+				st.DomainUnknown++
 			}
 		}
 	}
@@ -189,6 +222,8 @@ func healthVerdict(st OverviewStats) (string, string) {
 		return "attention", "Needs attention"
 	case st.InstanceReporting+st.InstanceAsleep < st.InstanceCounted:
 		return "attention", "Needs attention"
+	case st.InstanceUnknown > 0:
+		return "unknown", "Can't tell right now"
 	case st.Deployment.ReportableCount == 0:
 		return "ok", "All good"
 	case !st.Deployment.HasReportedVersion():
@@ -252,6 +287,11 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 		if status == "" {
 			status = "ready" // registry contract: empty status means ready
 		}
+		health := healthWord(rt.Kind, status, rt.Hibernate, byHost[rt.Host].Reporting() || rt.boxAwake,
+			expectsReadings(rt.Provisioned, rt.Unit, rt.Backing))
+		if rt.unknown {
+			health = healthUnknown
+		}
 		rows = append(rows, InstanceRow{
 			Host:        rt.Host,
 			Channel:     rt.Channel,
@@ -261,8 +301,7 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 			Hibernate:   rt.Hibernate,
 			Metrics:     byHost[rt.Host],
 			Restartable: rt.Restartable,
-			HealthWord: healthWord(rt.Kind, status, rt.Hibernate, byHost[rt.Host].Reporting(),
-				expectsReadings(rt.Provisioned, rt.Unit, rt.Backing)),
+			HealthWord:  health,
 		})
 	}
 	return rows

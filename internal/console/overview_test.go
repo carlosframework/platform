@@ -753,6 +753,9 @@ func TestAppOverviewDatabaseTileRenders(t *testing.T) {
 	if err := status.WriteBox(context.Background(), fx.rel, box); err != nil {
 		t.Fatal(err)
 	}
+	// The pages share a minute-old read of the box reports
+	// (pageBoxReports); a new report shows once that read ages out.
+	fx.srv.boxReports.expire()
 	_, _, body = get(t, c, fx.u("/apps/kass"))
 	if !strings.Contains(body, "3.0 MB") || !strings.Contains(body, "on disk, including copies that are asleep") {
 		t.Fatalf("sized app: want 3.0 MB on the Database tile in:\n%s", body)

@@ -153,7 +153,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), routeListTimeout)
 	defer cancel()
-	health := s.healthByHost(ctx, routeFor)
+	health := s.healthByHost(ctx, routeFor, nil)
 	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
 	rows := make([]apiRoute, 0, len(routeFor))
 	for _, rt := range routeFor {

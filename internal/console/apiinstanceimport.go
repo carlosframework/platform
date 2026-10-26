@@ -1080,6 +1080,7 @@ func (s *Server) deleteRead(w http.ResponseWriter, r *http.Request, acct *Accoun
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	s.noteRecordDeletion(acct.Sqid, app, time.Now()) // the canary-retire guard's evidence, first
 	var err error
 	if lifetimesUnit(ctx) {
 		// Admitted on: a retirement through the tombstone, bound to this

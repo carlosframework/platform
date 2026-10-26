@@ -13,6 +13,12 @@ import (
 )
 
 func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) error {
+	// Before anything is deleted, and in memory, where it cannot fail: the
+	// canary-retire guard's evidence that this app lost a record just now
+	// (recentRecordDeletion). A delete that then fails costs at most a
+	// retire held back for channelSettle. Every other console path that
+	// deletes a record does the same.
+	s.noteRecordDeletion(ref.Account, ref.App, time.Now())
 	if s.cfg.HostClaim {
 		return s.retireClaimHostRecord(ctx, ref)
 	}
