@@ -251,6 +251,13 @@ type Edge struct {
 	// quietly 503s. Never stopped in production (the edge lives as long as the
 	// process); tests Stop it so probe goroutines don't outlive them.
 	probers *proberSet
+	// assets, when non-nil, is the armed edge asset cache (assetcatch.go):
+	// the disk store, the home's own catch and the fill coalescer. Nil (a box
+	// without CARLOS_ASSET_CACHE=1) keeps every request on today's path.
+	// Stored by EnableAssetCache (assetarm.go) from the agent's ready hook,
+	// which runs while the tunnel loop may already be serving, hence the
+	// atomic. Once armed it is never set back to nil.
+	assets atomic.Pointer[assetState]
 	// gzipOn is the CARLOS_EDGE_GZIP kill switch, read once in New. When
 	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
 	// byte-for-byte what it was before compression existed (compress.go).
@@ -900,6 +907,16 @@ func (e *Edge) Reload() error {
 		// A genManaged route is excluded too: its header comes from the
 		// generation that served the request (genRoundTripper, spec §7.2),
 		// and the registry's Version names only what is installed.
+		// The asset cache's vocabulary never reaches a client from an app
+		// (design §5.3). responseModifier strips it from a final response;
+		// an informational one (103) is written from the proxy's trace
+		// callback, past ModifyResponse, so every reverse proxy built above
+		// writes through assetInformationalScrub, which strips it there.
+		// Wrapping the handler covers each way the proxy is reached: the
+		// ordinary path, the upgrade branch, the activator and a fill.
+		if p, ok := proxy.(*httputil.ReverseProxy); ok {
+			proxy = assetScrubbedProxy{p}
+		}
 		if t.Version != "" && t.Kind != "static" && t.Kind != "status" && !genManaged {
 			proxy = versionHeader(t.Version, proxy)
 		}
@@ -1581,6 +1598,17 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// On a request carrying no X-Carlos-Hop this is one Header.Get and
 	// nothing else.
 	r, hopped := e.acceptHop(r, host)
+	// The asset cache's fill vocabulary (assetcatch.go, design §5.3) is this
+	// edge's to send, never a client's: a far edge's assertion is honoured
+	// only on a verified hop, where the home's fill hook consumes it, and no
+	// inbound request may carry an acknowledgement or an expiry. Deleted here,
+	// before every branch below, so neither an app nor a home box is ever
+	// handed a value a client made up.
+	r.Header.Del(assetAckHeader)
+	r.Header.Del(assetExpiresHeader)
+	if !hopped {
+		r.Header.Del(assetFillHeader)
+	}
 	// GeoIP steps 3-4 (geoip spec §8.1, §8.2): decide once, keep it on the
 	// context for setGeo and analytics, and expose the app-visible headers on
 	// r.Header so the cache's Vary matching sees exactly what the app will
@@ -1603,9 +1631,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// elsewhere — for every request that landed here. An arrived hop and a
 	// door call keep the local answer: neither may start a backhaul of its
 	// own here.
+	//
+	// The far asset catch (assetcatch.go, design §5.1) runs on this path too,
+	// just before the dial: the name is homed elsewhere, so its declared asset
+	// paths are answered from this box's store or filled from that home.
 	if ok && !hopped && !isDoor && !e.servesExactly(host) {
-		if eip, box, remote := e.homes.Load().ExactHome(host); remote && e.backhaulTo(w, r, host, eip, box) {
-			return
+		if eip, box, remote := e.homes.Load().ExactHome(host); remote {
+			if e.serveAssetFar(w, r, host) || e.backhaulTo(w, r, host, eip, box) {
+				return
+			}
 		}
 	}
 	if !ok {
@@ -1638,7 +1672,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// may (backhaul, below). It answers false when no box homes the host,
 		// or when nothing could prove the hop, and today's unknown-host answer
 		// then follows exactly as it always has.
-		if e.backhaul(w, r, host) {
+		//
+		// First the far asset catch (assetcatch.go, design §5.1): a declared
+		// asset path of a host another box homes is answered from this box's
+		// store, or filled from the home by a signed backhaul. Below the two
+		// returns above, so a verified hop and a door caller never reach it;
+		// it excludes upgrades itself, since the upgrade branch is further on.
+		if e.serveAssetFar(w, r, host) || e.backhaul(w, r, host) {
 			return
 		}
 		e.unknownHost(w, r)
@@ -1770,7 +1810,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.guard = e.newGuardState()
 		}
 		defer func() {
-			if m := e.usageMeter.Load(); m != nil {
+			// An acknowledged home fill is billed by the far edge that
+			// delivers it (assetcatch.go); every other observer below
+			// still sees it.
+			if m := e.usageMeter.Load(); m != nil && !out.unbilled {
 				m.Record(up.route, 1, bytes, hopped)
 			}
 			if ob.status >= 500 && !out.answered {
@@ -1805,6 +1848,18 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if matched && guardDecide(w, r, hit) {
 			return
 		}
+	}
+
+	// The home side of a far edge's asset fill (assetcatch.go, design
+	// §5.3): a verified hop carrying a valid fill assertion is answered from
+	// this box's asset cache or filled from the app, acknowledged, and left
+	// unbilled. After the observer defer, so only billing is skipped (plan 3
+	// drift D9), and after the hard and probe checks above, so a probe meets
+	// the guard before any stored answer; before the password gate, the
+	// shared cache and the activator, none of which it touches (it never
+	// answers a gated route).
+	if hopped && e.serveAssetFillForHop(w, r, host, up) {
+		return
 	}
 
 	// The password gate (internal/gate; spec 2026-09-07-password-gate-design
@@ -1869,6 +1924,18 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		up.proxy.ServeHTTP(w, r)
+		return
+	}
+
+	// The local asset catch (assetcatch.go, design §5.1): a declared asset
+	// path on a route this box holds is answered from the disk store or
+	// filled from the app. After the upgrade branch, so an upgrade under a
+	// prefix keeps its writer stack; before the gzip wrapper, because a
+	// caught response writes its own representation, and before the shared
+	// cache, which caught requests never read or fill. It passes the plan
+	// throttle itself (a hit still spends bandwidth) and the rate limit for
+	// what reaches the app.
+	if e.serveAssetLocal(w, r, host, up) {
 		return
 	}
 
@@ -2239,17 +2306,17 @@ func parseMaxAge(cc string) (time.Duration, bool) {
 		case "no-store", "no-cache", "private":
 			return 0, false
 		case "max-age":
-			secs, err := strconv.Atoi(strings.TrimSpace(arg))
-			if err != nil {
+			d, ok := parseDeltaSeconds(strings.TrimSpace(arg))
+			if !ok {
 				return 0, false
 			}
-			ttl, found = time.Duration(secs)*time.Second, true
+			ttl, found = d, true
 		case "s-maxage":
-			secs, err := strconv.Atoi(strings.TrimSpace(arg))
-			if err != nil {
+			d, ok := parseDeltaSeconds(strings.TrimSpace(arg))
+			if !ok {
 				return 0, false
 			}
-			shared, sharedFound = time.Duration(secs)*time.Second, true
+			shared, sharedFound = d, true
 		}
 	}
 	if sharedFound {
@@ -2259,6 +2326,43 @@ func parseMaxAge(cc string) (time.Duration, bool) {
 		return 0, false
 	}
 	return ttl, true
+}
+
+// maxDeltaSeconds is the ceiling parseDeltaSeconds saturates to: a hundred
+// years, far past any cap a caller applies (five minutes in the shared cache,
+// 365 days for the asset cache) and far short of overflowing a Duration.
+const maxDeltaSeconds = 100 * 365 * 24 * time.Hour
+
+// parseDeltaSeconds reads a max-age or s-maxage argument. RFC 9111 1.2.2
+// defines delta-seconds as 1*DIGIT: ASCII digits only, so no sign, no spaces,
+// no suffix, no hex. Anything else is malformed and refuses the response.
+// Syntax is checked before the number is, because strconv reports overflow
+// without looking at the characters after it, so "99999999999999999999oops"
+// must not reach the saturation below. A well-formed number too large for a
+// Duration saturates to maxDeltaSeconds before it is multiplied, so a value
+// like 18446744074 cannot wrap into a few hundred milliseconds; the caller's
+// own cap then applies to the ceiling.
+//
+// parseMaxAge trims the argument first, because the edge has always tolerated
+// whitespace around the "=" ("s-maxage = 120") and a test pins it; the number
+// itself is strict.
+func parseDeltaSeconds(arg string) (time.Duration, bool) {
+	if arg == "" {
+		return 0, false
+	}
+	for i := 0; i < len(arg); i++ {
+		if arg[i] < '0' || arg[i] > '9' {
+			return 0, false
+		}
+	}
+	secs, err := strconv.ParseUint(arg, 10, 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0, false
+	}
+	if err != nil || secs > uint64(maxDeltaSeconds/time.Second) {
+		return maxDeltaSeconds, true
+	}
+	return time.Duration(secs) * time.Second, true
 }
 
 // hasCCDirective reports whether cc carries the named directive.
@@ -3131,25 +3235,9 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 		return false
 	}
 	// Containment (the egress ruling, 2026-08-24), between the last guard and
-	// the dial: a saturated home box is answered here, with no dial and no
-	// bytes crossing a region. 503 + Retry-After: 2 is this package's
-	// established "come back shortly" (staleHopRefusal, fleetProxy) and is
-	// deliberately NOT the unknown-host answer — that is a 302 on a fallback
-	// edge, which would lie to a legitimate client about where its app lives.
-	// The log key is per home BOX, like "backhaul-error "+box below and for
-	// the same bounded-key reason.
-	releaseSlot, ok, shed := e.backhaulAcquire(box, e.backhaulClientKey(r))
-	if shed {
-		// The fair share, not saturation: this client holds its share of a
-		// busy hop. The same 429 the home edge gives (writeRateLimited).
-		writeRateLimited(w, time.Second)
-		return true
-	}
+	// the dial: backhaulAdmit answers a refused hop itself.
+	releaseSlot, ok := e.backhaulAdmit(w, r, eip, box)
 	if !ok {
-		e.logThrottled("backhaul-saturated "+box,
-			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d) — answering 503 + Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
-		w.Header().Set("Retry-After", "2")
-		http.Error(w, "temporarily busy", http.StatusServiceUnavailable)
 		return true
 	}
 	// Held until the hop's ServeHTTP returns, which for a stream or an
@@ -3166,8 +3254,44 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 	if _, ok := doorCallerFrom(r.Context()); ok {
 		doorAuth = signHopDoor(key, host, now)
 	}
-	backhaulProxy(host, eip, box, auth, doorAuth, e.backhaulTransport(eip), e.logThrottled).ServeHTTP(w, r)
+	// The client boundary for informational responses: a 1xx from the home
+	// reaches w through the proxy's trace hook, past ModifyResponse, so the
+	// asset vocabulary comes off it here (assetInformationalScrub).
+	backhaulProxy(host, eip, box, auth, doorAuth, false, e.backhaulTransport(eip), e.logThrottled).ServeHTTP(assetInformationalScrub{w}, r)
 	return true
+}
+
+// backhaulAdmit takes one backhaul slot toward box for r's client
+// (backhaulAcquire with backhaulClientKey), or answers the refusal on w and
+// reports false. It is the one place both refusals are written, for an
+// ordinary hop (backhaulTo) and for a far asset fill (serveAssetFar).
+//
+// A saturated home box is answered here, with no dial and no bytes crossing
+// a region. 503 + Retry-After: 2 is this package's established "come back
+// shortly" (staleHopRefusal, fleetProxy) and is deliberately NOT the
+// unknown-host answer — that is a 302 on a fallback edge, which would lie to
+// a legitimate client about where its app lives. The log key is per home
+// BOX, like "backhaul-error "+box in backhaulProxy and for the same
+// bounded-key reason. A fair-share refusal is the 429 the home edge gives.
+//
+// The caller releases the slot exactly once, when its exchange with the home
+// is over (backhaulAcquire).
+func (e *Edge) backhaulAdmit(w http.ResponseWriter, r *http.Request, eip, box string) (releaseSlot func(), ok bool) {
+	releaseSlot, ok, shed := e.backhaulAcquire(box, e.backhaulClientKey(r))
+	if shed {
+		// The fair share, not saturation: this client holds its share of a
+		// busy hop. The same 429 the home edge gives (writeRateLimited).
+		writeRateLimited(w, time.Second)
+		return nil, false
+	}
+	if !ok {
+		e.logThrottled("backhaul-saturated "+box,
+			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d) — answering 503 + Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "temporarily busy", http.StatusServiceUnavailable)
+		return nil, false
+	}
+	return releaseSlot, true
 }
 
 // backhaulTransport is the cached outbound transport for one home box. The
@@ -3278,7 +3402,11 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 // failed request for the whole outage. Keyed "backhaul-error "+box (per home
 // box, not per host — a wildcard home behind one unreachable box would
 // otherwise mint a fresh throttle bucket per invented hostname).
-func backhaulProxy(host, eip, box, auth, doorAuth string, tr http.RoundTripper, logThrottled func(key, msg string)) *httputil.ReverseProxy {
+//
+// assetFill is true only for a far edge's own asset fill (fillFromHome),
+// whose response is read by this edge before any client sees it; every
+// other hop passes false.
+func backhaulProxy(host, eip, box, auth, doorAuth string, assetFill bool, tr http.RoundTripper, logThrottled func(key, msg string)) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
@@ -3307,6 +3435,14 @@ func backhaulProxy(host, eip, box, auth, doorAuth string, tr http.RoundTripper, 
 			scrubInboundPurgeHeader(pr)
 		},
 		Transport: tr,
+		// The asset cache's vocabulary never reaches a client from a home box,
+		// whatever the home's version (scrubBackhaulResponse). A far edge's
+		// own fill (assetFill) keeps the home's acknowledgement and expiry for
+		// fillFromHome to verify, which deletes them before the client.
+		ModifyResponse: func(resp *http.Response) error {
+			scrubBackhaulResponse(resp, assetFill)
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			// 502, not the 503 + Retry-After that multiProxy and fleetProxy
 			// answer with: those two KNOW nobody is home (an empty live set, no

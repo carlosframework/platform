@@ -9,6 +9,14 @@ import "time"
 // box knew every input of the catch decision for the host was complete and
 // applied; a reader serves nothing for a host whose At is over an hour old.
 //
+// Primary is the primary route hostname the decision was made for: the host
+// itself for a route's own name, the alias's target for an alias. The home
+// box compares it with the route its own route snapshot serves the request
+// with, so a policy snapshot and a route snapshot that disagree about which
+// route a name belongs to fill nothing (design §5.3, plan 3 drift D4). It is
+// published as the block's additive "primary" field; a block from an older
+// publisher leaves it empty.
+//
 // A far edge builds these from the edges files it folds; the home box builds
 // them from its own registry through LocalAssets.
 type HostAssets struct {
@@ -16,6 +24,7 @@ type HostAssets struct {
 	Paths        []string
 	Gen          string
 	At           time.Time
+	Primary      string
 }
 
 // LocalAssets is the home box's own view (design §4.2: "a box serves and

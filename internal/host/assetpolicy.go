@@ -21,13 +21,17 @@ import (
 
 // edgeAssets is a host's "assets" block in the edges file:
 //
-//	"assets": {"paths": ["/assets/"], "gen": "9f2c41d07a3be516", "at": 1792828800}
+//	"assets": {"paths": ["/assets/"], "gen": "9f2c41d07a3be516", "at": 1792828800, "primary": "shop.example.com"}
 //
 // At is the host's authority time in Unix seconds (assetAuthority.hostAt).
+// Primary is the route hostname the block was decided for: the host itself,
+// or an alias's target (plan 3 drift D4). Additive: a reader that predates it
+// ignores it.
 type edgeAssets struct {
-	Paths []string `json:"paths"`
-	Gen   string   `json:"gen"`
-	At    int64    `json:"at"`
+	Paths   []string `json:"paths"`
+	Gen     string   `json:"gen"`
+	At      int64    `json:"at"`
+	Primary string   `json:"primary,omitempty"`
 }
 
 const (
@@ -117,6 +121,13 @@ type assetPolicy struct {
 	// snap is the last settled decision For and Declared answer from, stored
 	// only by the edges file writer.
 	snap atomic.Pointer[assetSnapshot]
+
+	// publishing gates the whole policy for the writer (active): false until
+	// the ready hook has opened this box's asset store and armed its edge
+	// (armEdgeAssetCache), so an edges file never advertises a home that
+	// cannot answer or acknowledge a fill. Set by the ready hook, read by
+	// the writer's goroutine.
+	publishing atomic.Bool
 }
 
 type writtenAssets struct {
@@ -137,6 +148,46 @@ func armAssetPolicy(getenv func(string) string, reg *registry.Registry, auth *as
 	}
 	return &assetPolicy{reg: reg, auth: auth, manifests: manifests, serving: sb, written: map[string]writtenAssets{}}
 }
+
+// allowPublication opens the writer's gate (active): the box's asset store
+// is open and its edge armed, so the edges file may carry assets blocks.
+func (p *assetPolicy) allowPublication() {
+	if p != nil {
+		p.publishing.Store(true)
+	}
+}
+
+// active is the policy the edges file writer works with: p once publication
+// is allowed, else nil, which the writer treats exactly as an unarmed box
+// (no assets blocks, no manifest reads, no snapshot, no rewrite due). An
+// armed box whose store failed to open, and every armed box in the moment
+// before its ready hook runs, so publishes nothing (Task 7 review fix 1).
+func (p *assetPolicy) active() *assetPolicy {
+	if p == nil || !p.publishing.Load() {
+		return nil
+	}
+	return p
+}
+
+// bindManifests gives a policy built without a manifest cache the one the
+// edges file loop reads through its own store handle. The agent builds the
+// one policy before that loop has opened the store, and hands it to both the
+// loop and the edge (drift D12); the loop binds it once, before its first
+// pass. Like written and knownAt, manifests is the writer's alone: For,
+// Declared and AssetsReady never touch it, so the edge may already be
+// calling them. A policy that already has a cache keeps it.
+func (p *assetPolicy) bindManifests(c *assetManifestCache) {
+	if p != nil && p.manifests == nil {
+		p.manifests = c
+	}
+}
+
+// AssetsReady reports whether the writer has stored its first settled
+// snapshot. Until it has, For answers false for every host because nothing
+// has been decided yet, not because a host stopped catching, and the edge's
+// sweep keeps the entries it would otherwise judge (§7). Safe for concurrent
+// calls.
+func (p *assetPolicy) AssetsReady() bool { return p.current() != nil }
 
 // assetInputs is the registry state one decision reads.
 type assetInputs struct {
@@ -228,6 +279,15 @@ func (p *assetPolicy) decide(ctx context.Context, in assetInputs, clocks assetCl
 	if r.AssetsOff || r.AssetGen == "" || r.Gate != "" || r.ImportGate != "" {
 		return edge.HostAssets{}, false
 	}
+	// A plan throttle in force on the row's account, or a lapse that turned
+	// off the hostname or the primary it resolves to (plans 4c, 4d), as the
+	// plans snapshot this box already holds says (plansPass; no read of its
+	// own). Nothing is published or caught for it, so a far edge forwards an
+	// ordinary hop and this box throttles it or answers the disabled page
+	// (final review F2, F3).
+	if _, throttled := planThrottleFor(r); throttled || planDisabledFor(r, host) {
+		return edge.HostAssets{}, false
+	}
 	// Any path-prefix row at all, on the name or on the primary it is served
 	// with: one hostname-wide declaration cannot describe what different
 	// targets serve.
@@ -269,7 +329,7 @@ func (p *assetPolicy) decide(ctx context.Context, in assetInputs, clocks assetCl
 	if r.Pool != "" && !pooledOK {
 		return edge.HostAssets{}, false
 	}
-	return edge.HostAssets{Account: acct, App: app, Paths: paths, Gen: r.AssetGen, At: at}, true
+	return edge.HostAssets{Account: acct, App: app, Paths: paths, Gen: r.AssetGen, At: at, Primary: r.Host}, true
 }
 
 // Publish is the edges file's rule for host, over the registry as it is now.
@@ -287,7 +347,7 @@ func (p *assetPolicy) Publish(host string) (edgeAssets, bool) {
 	if !ok {
 		return edgeAssets{}, false
 	}
-	return edgeAssets{Paths: a.Paths, Gen: a.Gen, At: a.At.Unix()}, true
+	return edgeAssets{Paths: a.Paths, Gen: a.Gen, At: a.At.Unix(), Primary: a.Primary}, true
 }
 
 // For is the home's own catch for host (edge.LocalAssets): the rule without

@@ -71,14 +71,19 @@ func appsDomainFromEnv() string {
 }
 
 // responseModifier is the ModifyResponse hook for a tenant route's reverse
-// proxy: the Carlos-Purge channel (purgeModifier) and the cookie scoping
-// above, in that order. Neither depends on the other.
+// proxy: the Carlos-Purge channel (purgeModifier), the removal of any asset
+// cache header or trailer the app set (stripAssetResponseHeaders,
+// stripAssetTrailers: the edge's own are set after this, never inherited
+// from the app) and the cookie scoping above, in that order. None depends on
+// another.
 func (e *Edge) responseModifier(rt registry.Route) func(*http.Response) error {
 	purge := e.purgeModifier(rt)
 	return func(resp *http.Response) error {
 		if err := purge(resp); err != nil {
 			return err
 		}
+		stripAssetResponseHeaders(resp.Header)
+		stripAssetTrailers(resp)
 		e.scopeCookies(rt, resp)
 		return nil
 	}

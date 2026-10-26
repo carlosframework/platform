@@ -28,8 +28,15 @@ The rules:
   `\n\n`. In `docs/site/cli.md` each paragraph of a row is one line.
 - No em dashes. A full stop and a new sentence instead, continuing in lower
   case. Docs prose keeps the CLI page's sentence case.
-- Ids are not renumbered. EAC-23 and EAC-24 are plan 3's docs rows and stay
-  free here.
+- Ids are not renumbered. EAC-23 and EAC-24 are plan 3's docs rows, added
+  by plan 3 Task 10 under `carlos ship --assets` in `docs/site/cli.md`.
+  Paul approved both on 2026-10-25
+  (`2026-10-24-edge-asset-cache-copy-approved-plan3.json`).
+- Plan 3 Task 12 (discussion #396) added EAC-26, the status table's word
+  for published columns the console could not read, and revised EAC-16 to
+  say status lists the folders the home server is publishing. Paul
+  approved both on 2026-10-25
+  (`2026-10-24-edge-asset-cache-copy-approved-plan3.json`).
 
 Placeholders: `<path>` an asset path as the person typed it; `<version>` a
 release version; `<host>` an instance's hostname; `<hosts>` a comma-separated
@@ -72,6 +79,7 @@ none a prefix of another.
 | EAC-13 | assets_cli.go | the purge of <app> changed <done> of <total> instances and left these unchanged: <hosts>. run carlos assets purge --app <app> again to finish it. | approved |
 | EAC-14 | assets_cli.go | HOST\tFOLDERS\tASSETS\tGENERATION\tPUBLISHED GENERATION\tPUBLISHED AT\n\na purge is done once the published generation matches the generation. servers that can reach the platform pick up a new generation within a minute. a server that cannot stops serving the app's saved asset files within an hour. | approved |
 | EAC-25 | assets_cli.go | the list stops at <n> instances, so it may not show every instance of <app>. a purge is only known to be done once every instance is listed. | approved |
+| EAC-26 | assets_cli.go | unknown | approved |
 
 ## Console (plan 1, task 5)
 
@@ -83,7 +91,14 @@ none a prefix of another.
 
 | id | file | text | status |
 |---|---|---|---|
-| EAC-16 | docs/site/cli.md | Throws away or inspects the copies that servers keep of an app's asset files. `carlos assets purge --app shop` makes every instance of the app forget what it has saved, so the next request for each file goes to the app. If it stops part way it names the instances that did not change, and running it again finishes the job. `carlos assets status --app shop` lists each instance with the folders its release declares, whether asset copying is on, and the generation the purge has reached. Copies are only kept for folders the release declares with `--assets`.\n\nA purge reaches every server that can read the platform's storage within a minute. A server that cannot stops serving the app's saved asset files within an hour. | approved |
+| EAC-16 | docs/site/cli.md | Throws away or inspects the copies that servers keep of an app's asset files. `carlos assets purge --app shop` makes every instance of the app forget what it has saved, so the next request for each file goes to the app. If it stops part way it names the instances that did not change, and running it again finishes the job. `carlos assets status --app shop` lists each instance with the folders its home server is publishing, whether asset copying is on, and the generation the purge has reached. Copies are only kept for folders the release declares with `--assets`.\n\nA purge reaches every server that can read the platform's storage within a minute. A server that cannot stops serving the app's saved asset files within an hour. | approved |
 | EAC-17 | docs/site/cli.md | Turns asset copying on or off for one instance. `off` means requests for its asset files always reach the app, which helps while you are debugging. `on` goes back to following the folders its release declares. An instance follows its release until you set it. | approved |
 | EAC-18 | docs/site/cli.md | `--assets` names a folder your build writes its files to, for example `/assets/`. Repeat it for up to 8 folders. Each must start and end with `/`, be at most 128 bytes, and contain none of `%`, `?`, `#`, `*` or `..`. `/` alone is refused, because it would keep copies of every page. No folder may sit inside another. A static site cannot use it, because a static site is already served from every region. The folders belong to the release, so a rollback to an older build uses the folders that build declared. | approved |
 | EAC-19 | docs/site/cli.md | `carlos deploy` takes the same repeatable `--assets` flag and passes it to the ship. Save the list as `"assets": ["/assets/"]` in `.carlos/config` and a bare `carlos deploy` declares it on every release. A flag on the command line replaces the saved list for that run, and `--no-assets` ships with none. A release that declares no folders gets no copies, so deploying a build without them turns copying off for that build. `--assets` and `--no-assets` cannot be given together. | approved |
+
+## Docs (plan 3, task 10)
+
+| id | file | text | status |
+|---|---|---|---|
+| EAC-23 | docs/site/cli.md | Files under an asset folder are fetched without the visitor's cookies or login, so put only public files there. Anything that needs to know who is asking belongs outside those folders. | approved |
+| EAC-24 | docs/site/cli.md | Servers keep a copy only when your app answers with status 200, a `Cache-Control` that allows it (for example `public, max-age=31536000, immutable`), a `Content-Type` that is not HTML, and no `Set-Cookie`. Each response says what happened in a `Carlos-Cache` header: `hit` came from a saved copy, `miss` had no saved copy yet, so the server fetched it and tried to keep one, and `bypass` was fetched without keeping a copy. | approved |

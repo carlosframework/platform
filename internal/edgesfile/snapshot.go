@@ -31,6 +31,15 @@ type PlacementView struct {
 	EIP       string `json:"eip"`
 	Region    string `json:"region"`
 	Placement string `json:"placement"`
+	// PrivateIP and PrivateCIDR are the box's private address and its
+	// region network (region HA spec 2 §6), absent from a writer that
+	// predates them. Read only by the home election (ElectHomes), which
+	// needs to know whether any edge can dial the box.
+	PrivateIP   string `json:"private_ip"`
+	PrivateCIDR string `json:"private_cidr"`
+	// Key is not on the wire: ReadSnapshot sets it to the bucket key the
+	// file was read from, the order the home election takes files in.
+	Key string `json:"-"`
 	// DataBucket is the box's CARLOS_HIBERNATE_BUCKET, verbatim
 	// (internal/host/edgesfile.go writes it from that env and omits the key
 	// entirely when it is unset). It carries the move lane's actual
@@ -250,6 +259,7 @@ func ReadSnapshot(ctx context.Context, s release.Store) (Snapshot, error) {
 			snap.Complete = false
 			continue
 		}
+		f.Key = key
 		snap.Files = append(snap.Files, f)
 	}
 	return snap, nil

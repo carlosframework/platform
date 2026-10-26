@@ -35,6 +35,27 @@ Every task's requirements include this section.
 
 Astra reviewed the three plans together over eight rounds (`docs/superpowers/specs/CODEX-FINDINGS-ASSET-CACHE-PLANS.md`, then `-PLANS-R2.md` to `-PLANS-R8.md`; brief `CODEX-REVIEW-BRIEF-ASSET-CACHE-PLANS.md`) and accepted them at `4cca5784`. Findings were 16, 6, 6, 3, 1, 1, 2, then none. Every finding was accepted after its citation was checked; none was declined. Findings that changed a task are marked **(astra Pn-m)** where they landed.
 
+## Drift corrections (2026-10-25, before building)
+
+Plans 1 and 2 changed in review after this plan was accepted. Astra's drift review (`docs/superpowers/specs/CODEX-FINDINGS-ASSET-CACHE-PLAN3-DRIFT.md`, 16 items) checked every consumed interface against main at `e16095cc`. Where this section and a task disagree, this section wins. Line numbers in the tasks are stale; find constructs by name, using the current anchors in the drift file.
+
+- **D1 (copy).** The inventory is EAC-1 to EAC-26 once this plan's rows land: EAC-23 and EAC-24 (docs, Task 10), EAC-26 (Task 12) and the revised EAC-16 (Task 12) were approved by Paul on 2026-10-25 (`docs/superpowers/plans/2026-10-24-edge-asset-cache-copy-approved-plan3.json`). EAC-25 already exists. Each task adds its rows to the record and gate when it writes them.
+- **D2 (freshness).** `homeMap.AssetsFor` enforces `-5m <= now-At <= 1h` and the first-read rule; consume it as is and test the future bound at the far edge. `assetPolicy.For` checks only the upper bound; do not add the future bound there.
+- **D3 (policy snapshot).** `LocalAssets.For` and `Declared` answer from the writer's last settled snapshot and never read the registry per call; they answer false until the first snapshot. The race to guard is policy snapshot against the edge's route snapshot (`Edge.Reload`). Tests advance the policy through a settled writer pass while withholding `Edge.Reload`.
+- **D4 (primary).** `HostAssets` gains `Primary string` (the primary route host the decision was made for; equal to the host for a primary, the alias's target for an alias), filled by the policy's snapshot and the edges-file block (additive `omitempty` wire field `primary`, written by the home box's publisher and parsed by `AssetsFor`; update the golden). The upstream rule compares it with `up.route.Host`.
+- **D5 (commit errors).** A `Commit` error does not always mean nothing was stored: a failed directory sync after the meta rename returns an error with the entry published. Treat any `Commit` error as "this fill cannot be acknowledged as stored by me" (serve the response, no ack expiry beyond what `Get` then shows), never as rollback. (Clarified 2026-10-25 during Task 5's review: the home's acknowledged `X-Carlos-Asset-Expires` is the header-time storability verdict, signed before its own commit; a home commit failure affects only the home's cache, and the far edge stores under its own checks.)
+- **D6 (abort accounting).** `Abort` keeps reserved bytes for temporaries it cannot delete; zero-reservation assertions apply only when cleanup succeeds. `Stats.Retired` includes failed unlinks and bodies kept after an uncertain meta rename.
+- **D7 (rate limit).** Every upstream fill and every uncached fallback goes through the existing per-instance rate admission (`rateAdmit` and its first-final-response slot release); hits stay exempt.
+- **D8 (account throttle).** Caught deliveries, hits included, pass `planThrottleAdmit` and its refusal metering exactly as uncached deliveries do: the local catch hook runs after it. A far hit is throttled by the owner's account with a synthetic `registry.Route{Host, Account, App, Kind: "instance"}`; if the throttle needs more than that, the far edge forwards instead of serving from disk while the account is throttled.
+- **D9 (anchors).** ServeHTTP anchors moved (import gate, meter, observer defer, upgrade branch, gzip, Watch); suppress only billing for an acknowledged home fill, not the other observers (`observeRecords`).
+- **D10 (backhaul).** `backhaulAcquire(box, clientKey string) (release func(), ok, shed bool)`; pass `e.backhaulClientKey(r)` from the initiating request and keep both refusal answers (429 for `shed`, 503 with `Retry-After: 2` for saturation).
+- **D11 (far anchors).** Updated anchors for the door caller, `acceptHop`, the exact-remote branch and the lookup-miss backhaul; keep both hop and door exclusions.
+- **D12 (policy sharing).** The edge must use the edges-file loop's own `assetPolicy` (its snapshot is filled by that loop's writer). Share it explicitly and concurrency-safely from `edgesFileLoop` to the ready hook (for example the agent creates the policy and hands it to both); never construct a second policy.
+- **D13 (first read).** Before the home map's first successful hosts read, a far request gets no disk response and today's unresolved-host behaviour; test forwarding and catching after that read.
+- **D14 (golden clock).** The golden has a fixed `at`; e2e tests rebase only the fixture's `at` to the test clock after reading the golden, keep hop-auth clocks coherent, and embed the owner fields through the edge's `edgesHostView` shape (`edgesfile.Host` has no owner).
+- **D15 (generation anchor).** Generation routing is selected at the socket arm (`e.gens != nil && Kind == "instance" && Hibernate`).
+- **D16 (census).** Use the #369 process: `make census-card`, CLAIMS, `make census-propose NAME=edge-asset-cache-3`, rows `rev3=census-ruling-edge-asset-cache-3`; new units and new read kinds are decisions for Paul; approvals go to Astra.
+
 ## Census impact
 
 - Changed frozen units, re-fingerprinted `@legacy` with the same class: `internal/edge/edge.go` `Edge.ServeHTTP`, `Edge.backhaulTo` (if Task 6 shares its preamble), `RunWithActivatorReady` (arming), `internal/edge/usagemeter.go` `UsageMeter.Record` only if its body changes (it should not).
@@ -281,6 +302,20 @@ The authority table itself runs in plan 1 Task 8 (`internal/host`, the real `ass
 - [ ] **Step 2:** `git fetch origin && git merge origin/main`; census test FAILs naming the units and envelopes above; write the overlay and notes file; post on #280; census PASS.
 - [ ] **Step 3:** Provider boundary (spec §9): `TestAssetCodeImportsNoAWSSDK` in `internal/edge` runs `go list -deps github.com/carlosframework/platform/internal/assetcache` (the full import path, since the test runs in the package directory) and checks no `github.com/aws/` package appears, and parses the imports of `asset*.go` in its own directory (package-local names, excluding `_test.go`) with `go/parser` and checks the same (astra P3-2). It does not check `internal/edge` as a whole, which imports the AWS SDK for its Route 53 adapter (`route53dns.go:25`) (astra P1-4). Task 9's e2e is the no-AWS-configuration run.
 - [ ] **Step 4:** Cross-compiles and `gofmt -l .` clean; weights for any new test over a second; commit, push, CI green on the tip, merge per plan 1's Global Constraints.
+
+### Task 12: Status follow-ups (#396)
+
+**Files:**
+- Modify: `internal/console/apiassets.go`, `assets_cli.go`, `docs/site/cli.md`, the copy record and gate; the election code shared between `internal/edge` (homemap) and the console's status door (a small exported function in `internal/edgesfile` or the narrowest existing shared package).
+
+**Interfaces:**
+- Produces: one home-election function used by both the edge's home map and the status door, including dial eligibility; the status door's per-instance result gains an `unknown` state, distinct from "publishes nothing".
+
+- [ ] **Step 1: Write the failing tests.** `TestStatusElectsTheSameHomeAsTheEdge` (a table of edges files with conflicting stamps, an undialable higher-stamped box, a winning entry without assets: the status door and the home map agree on every row); `TestStatusShowsUnknownWhenTheEdgesFileCannotBeRead` (FOLDERS and the published columns show EAC-26 `unknown`; a host whose winning entry publishes nothing still shows `-`); the docs gate for the revised EAC-16.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Move the election into the shared function, call it from both sides, add the unknown state, write EAC-26 and the revised EAC-16 (the approved JSON is `docs/superpowers/plans/2026-10-24-edge-asset-cache-copy-approved-plan3.json`), and update the record and gate.
+- [ ] **Step 4:** Run them, the existing home-map and status tests, and the copy gate. Expected: PASS.
+- [ ] **Step 5:** Commit.
 
 ### Task 11: Acceptance on dev (needs Paul's go-ahead to roll)
 

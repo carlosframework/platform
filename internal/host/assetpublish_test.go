@@ -156,6 +156,7 @@ func newAssetWorld(t *testing.T) *assetWorld {
 	if w.policy == nil {
 		t.Fatal("an armed environment built no policy")
 	}
+	w.policy.allowPublication() // the store opened (armEdgeAssetCache)
 	return w
 }
 
@@ -621,6 +622,7 @@ func TestPublishesNothingUnderAnExclusion(t *testing.T) {
 		{"no authority yet", func(w *assetWorld) {
 			w.auth = newAssetAuthority(w.clock.now)
 			w.policy = armAssetPolicy(armedAssetEnv, w.reg, w.auth, w.cache, w.servingBuild)
+			w.policy.allowPublication()
 			w.auth.recordsPass(assetT0, provision.ReconcileReport{Complete: map[string]bool{"abc/shop": true}})
 		}},
 		{"a build that declares nothing", func(w *assetWorld) {
@@ -754,10 +756,17 @@ func TestAliasPublishesItsPrimarysBlock(t *testing.T) {
 	if _, ok := hosts["pending.shop.example.com"]; ok {
 		t.Fatal("an alias whose DNS is not pointing was published")
 	}
-	for _, h := range []string{"www.shop.example.com", "pending.shop.example.com"} {
+	for _, h := range []string{"shop.example.com", "www.shop.example.com", "pending.shop.example.com"} {
 		got, ok := w.policy.For(h)
-		if !ok || got.Gen != assetGen1 || got.App != "shop" {
-			t.Fatalf("For(%s) = %+v %v, want the primary's block", h, got, ok)
+		if !ok || got.Gen != assetGen1 || got.App != "shop" || got.Primary != "shop.example.com" {
+			t.Fatalf("For(%s) = %+v %v, want the primary's block, decided for shop.example.com", h, got, ok)
+		}
+	}
+	// The published block names the primary route too (drift D4): the
+	// alias's is its target's, the primary's its own.
+	for _, h := range []string{"shop.example.com", "www.shop.example.com"} {
+		if got := hosts[h].Assets.Primary; got != "shop.example.com" {
+			t.Fatalf("%s published primary %q, want shop.example.com", h, got)
 		}
 	}
 	// The primary gated: its aliases stop with it.
@@ -1046,6 +1055,7 @@ func newAuthorityBox(t *testing.T) *authorityBox {
 		reg: reg, regPath: regPath, dataDir: t.TempDir(), clock: &assetClock{t: assetT0}}
 	b.auth = newAssetAuthority(b.clock.now)
 	b.policy = armAssetPolicy(armedAssetEnv, reg, b.auth, newAssetManifestCache(base), noServingBuild)
+	b.policy.allowPublication()
 	manifest, err := json.Marshal(map[string]any{"id": 2, "sqid": acct, "name": "fixture", "created_at": assetT0})
 	if err != nil {
 		t.Fatal(err)

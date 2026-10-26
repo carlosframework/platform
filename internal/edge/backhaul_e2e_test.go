@@ -55,7 +55,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -245,6 +247,10 @@ type backhaulEdge struct {
 	// included: "exactly one dial" and "never dialled at all" are both this
 	// number moving, or not, on the OTHER box.
 	calls atomic.Int64
+	// served counts the requests counted in calls whose ServeHTTP has
+	// returned, so a test can wait for the server's own defers (the usage
+	// meter's Record among them) and not only for the client's last byte.
+	served atomic.Int64
 	// plainCalls is the same for :80.
 	plainCalls atomic.Int64
 	// peerAs, when set to an address, is what this box's 443 door reports as
@@ -253,79 +259,199 @@ type backhaulEdge struct {
 	// 127.0.0.1, so a test that needs the peer to be that address says so
 	// here. Unset, the peer is the real one.
 	peerAs atomic.Value // string
+	// tap, when set, sees every request at this box's 443 door as it
+	// arrived (before ServeHTTP strips anything) and the final response
+	// headers this box wrote for it. The asset e2e tests read the wire
+	// between the two edges from it; nil, the door is exactly as before.
+	tap atomic.Pointer[e2eTap]
+
+	// What a restart (boot) needs again: the box's registry database, its
+	// activator, its label and the bucket handle it opened.
+	reg *registry.Registry
+	act Activator
+	box string
+	// live is the edge process the listeners hand requests and handshakes
+	// to. The listeners are the box's addresses and outlive a restart; the
+	// process behind them does not.
+	live atomic.Pointer[backhaulLive]
 
 	client *http.Client
 }
 
-// newBackhaulEdge builds one box. routes are host → upstream address; anything
-// not listed is a host this box genuinely does not serve.
+// backhaulLive is one boot of a box's edge process: the Edge, the handshake
+// chain (mirror over autocert) and the composed :80 chain.
+type backhaulLive struct {
+	edge    *Edge
+	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	plain   http.Handler
+}
+
+// e2eTap records one box's 443 door: each request's headers as they arrived
+// and the final response headers written for it, in arrival order.
+type e2eTap struct {
+	mu    sync.Mutex
+	reqs  []http.Header
+	resps []http.Header
+}
+
+// last returns the most recent request's inbound and response headers.
+func (t *e2eTap) last() (req, resp http.Header) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n := len(t.reqs); n > 0 {
+		req = t.reqs[n-1]
+	}
+	if n := len(t.resps); n > 0 {
+		resp = t.resps[n-1]
+	}
+	return req, resp
+}
+
+// e2eTapWriter snapshots the final response headers at the first final
+// status. Unwrap keeps flushing and hijacking working through it.
+type e2eTapWriter struct {
+	http.ResponseWriter
+	tap   *e2eTap
+	wrote bool
+}
+
+func (w *e2eTapWriter) WriteHeader(code int) {
+	if code >= 200 && !w.wrote {
+		w.wrote = true
+		w.tap.mu.Lock()
+		w.tap.resps = append(w.tap.resps, w.Header().Clone())
+		w.tap.mu.Unlock()
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *e2eTapWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *e2eTapWriter) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+
+func (w *e2eTapWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// newBackhaulEdge builds one box. routes are host → upstream address, each a
+// TCP service route; anything not listed is a host this box genuinely does
+// not serve.
 func newBackhaulEdge(t *testing.T, bucketDir, box string, ca *e2eCA, from *net.TCPAddr, routes map[string]string) *backhaulEdge {
 	t.Helper()
-	be := &backhaulEdge{store: release.NewDirStore(bucketDir)}
-	reg := openReg(t)
+	rts := make([]registry.Route, 0, len(routes))
 	for host, addr := range routes {
-		if err := reg.Upsert(registry.Route{Host: host, Kind: "service", Addr: addr, Status: "ready"}); err != nil {
-			t.Fatalf("upsert %s: %v", host, err)
+		rts = append(rts, registry.Route{Host: host, Kind: "service", Addr: addr, Status: "ready"})
+	}
+	return newBackhaulEdgeWith(t, bucketDir, box, ca, from, nil, rts)
+}
+
+// newBackhaulEdgeWith is newBackhaulEdge with whole route rows (so a test
+// can give a route its Account, App, AssetGen, or make it an activator-
+// managed instance on a unix socket) and the activator New is handed (nil
+// for none, as for `carlos edge`).
+func newBackhaulEdgeWith(t *testing.T, bucketDir, box string, ca *e2eCA, from *net.TCPAddr, act Activator, routes []registry.Route) *backhaulEdge {
+	t.Helper()
+	be := &backhaulEdge{store: release.NewDirStore(bucketDir), reg: openReg(t), act: act, box: box}
+	for _, rt := range routes {
+		if err := be.reg.Upsert(rt); err != nil {
+			t.Fatalf("upsert %s: %v", rt.Host, err)
 		}
 	}
-	e, err := New(reg, nil)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(e.probers.Stop)
-	be.edge = e
-	e.staticStore = be.store
-	WithBoxLabel(box)(e)
-	// Not the issuer, and never able to become one: the gate is shut and the
-	// manager below points at a dead directory. Everything this box serves on
-	// 443 therefore came out of the bucket.
-	WithIssuerGate(func() (context.Context, bool) { return nil, false })(e)
-
-	// The RAW cache, kept before the publishing wrapper goes on (edge.go).
+	// The RAW cache — this box's own disk, which starts empty, is only ever
+	// written by the mirror, and is kept across a restart.
 	be.local = autocert.DirCache(t.TempDir())
-	cache := e.armCertIssuance(be.local)
-	be.mirror = e.newCertMirror(be.local)
-	if be.mirror == nil {
-		t.Fatal("a store-backed edge must have a mirror to serve from")
-	}
-	be.mgr = offlineManager(t, cache, e.issuerHostPolicy())
-	tlsCfg := be.mgr.TLSConfig()
-	tlsCfg.GetCertificate = be.mirror.wrapGetCertificate(tlsCfg.GetCertificate)
-
-	be.homes = e.newHomeMap()
-	if be.homes == nil {
-		t.Fatal("a store-backed edge must have a home map")
-	}
-	e.homes.Store(be.homes)
+	tlsCfg := be.boot(t)
 
 	// 443: the edge itself, counted.
 	https := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		be.calls.Add(1)
+		defer be.served.Add(1)
 		if p, _ := be.peerAs.Load().(string); p != "" {
 			_, port, _ := net.SplitHostPort(r.RemoteAddr)
 			r.RemoteAddr = net.JoinHostPort(p, port)
 		}
-		e.ServeHTTP(w, r)
+		if tap := be.tap.Load(); tap != nil {
+			tap.mu.Lock()
+			tap.reqs = append(tap.reqs, r.Header.Clone())
+			tap.mu.Unlock()
+			w = &e2eTapWriter{ResponseWriter: w, tap: tap}
+		}
+		be.live.Load().edge.ServeHTTP(w, r)
 	}))
 	https.TLS = tlsCfg
 	https.StartTLS()
 	t.Cleanup(https.Close)
 	be.tlsAddr = https.Listener.Addr().String()
 
-	// :80, outermost first, exactly as RunWithActivatorReady composes it: the
-	// mirror's challenge handler, then autocert's, then the redirect fallback.
-	// Composed ONCE, before anything listens, for the reason edge.go composes
-	// it there — HTTPHandler is what arms autocert's HTTP-01 path.
-	acmeAndFallback := be.mirror.challengeHandler(be.mgr.HTTPHandler(e.httpFallbackHandler()))
+	// :80, the live boot's composed chain (boot).
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		be.plainCalls.Add(1)
-		acmeAndFallback.ServeHTTP(w, r)
+		be.live.Load().plain.ServeHTTP(w, r)
 	}))
 	t.Cleanup(plain.Close)
 	be.plainAddr = plain.Listener.Addr().String()
 
 	be.client = e2eClientFor(be, ca, from)
 	return be
+}
+
+// boot starts the box's edge process over its registry, bucket and raw
+// certificate cache: a new Edge, its cert mirror and autocert manager, its
+// home map, none of which has read anything yet. It returns the TLS config
+// the 443 listener is given on the first boot; that config's GetCertificate
+// reaches whichever boot is live, so a restart keeps the listener.
+func (be *backhaulEdge) boot(t *testing.T) *tls.Config {
+	t.Helper()
+	e, err := New(be.reg, be.act)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(e.probers.Stop)
+	e.staticStore = be.store
+	WithBoxLabel(be.box)(e)
+	// Not the issuer, and never able to become one: the gate is shut and the
+	// manager below points at a dead directory. Everything this box serves on
+	// 443 therefore came out of the bucket.
+	WithIssuerGate(func() (context.Context, bool) { return nil, false })(e)
+
+	// The RAW cache was kept aside before the publishing wrapper goes on
+	// (edge.go).
+	cache := e.armCertIssuance(be.local)
+	mirror := e.newCertMirror(be.local)
+	if mirror == nil {
+		t.Fatal("a store-backed edge must have a mirror to serve from")
+	}
+	mgr := offlineManager(t, cache, e.issuerHostPolicy())
+	tlsCfg := mgr.TLSConfig()
+	live := &backhaulLive{edge: e, getCert: mirror.wrapGetCertificate(tlsCfg.GetCertificate)}
+	tlsCfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return be.live.Load().getCert(hello)
+	}
+	// :80, outermost first, exactly as RunWithActivatorReady composes it: the
+	// mirror's challenge handler, then autocert's, then the redirect fallback.
+	// Composed ONCE per boot, before it is live, for the reason edge.go
+	// composes it there — HTTPHandler is what arms autocert's HTTP-01 path.
+	live.plain = mirror.challengeHandler(mgr.HTTPHandler(e.httpFallbackHandler()))
+
+	homes := e.newHomeMap()
+	if homes == nil {
+		t.Fatal("a store-backed edge must have a home map")
+	}
+	e.homes.Store(homes)
+	be.edge, be.mirror, be.mgr, be.homes = e, mirror, mgr, homes
+	be.live.Store(live)
+	return tlsCfg
+}
+
+// restart is the box's edge process restarting: a fresh boot on the same
+// registry, bucket, raw certificate cache and listeners. The caller re-arms
+// whatever the process arms after New (cache, meters, asset cache).
+func (be *backhaulEdge) restart(t *testing.T) {
+	t.Helper()
+	be.boot(t)
 }
 
 // e2eClientFor is a client that resolves every hostname to ONE box's two
@@ -375,9 +501,29 @@ type backhaulScene struct {
 	// platform would not give us a second loopback address.
 	clientIP string
 	deadEIP  string
+	// aEIP and bEIP are the two edges' addresses as their edges files
+	// publish them.
+	aEIP, bEIP string
+}
+
+// backhaulSceneExtra is what a scene adds to the standard two edges: more
+// route rows on either edge, the home edge's activator, more certificates in
+// the bucket, and more entries in the home edge's edges file (host → the
+// JSON of its entry, edgesHostView's shape). The zero value is the standard
+// scene.
+type backhaulSceneExtra struct {
+	homeRoutes, farRoutes []registry.Route
+	homeAct               Activator
+	certs                 []string
+	homeEntries           map[string]string
 }
 
 func newBackhaulScene(t *testing.T) *backhaulScene {
+	t.Helper()
+	return newBackhaulSceneWith(t, backhaulSceneExtra{})
+}
+
+func newBackhaulSceneWith(t *testing.T, x backhaulSceneExtra) *backhaulScene {
 	t.Helper()
 	e2eQuietLogs(t)
 	bucket := t.TempDir()
@@ -393,7 +539,7 @@ func newBackhaulScene(t *testing.T) *backhaulScene {
 	if err := MintMeshKey(context.Background(), s.seed); err != nil {
 		t.Fatalf("mint mesh key: %v", err)
 	}
-	for _, host := range []string{e2eHomedHost, e2eMovedHost, e2eDeadHost, e2eUnhomedHost, e2eSenderHost} {
+	for _, host := range append([]string{e2eHomedHost, e2eMovedHost, e2eDeadHost, e2eUnhomedHost, e2eSenderHost}, x.certs...) {
 		s.leaf[host] = s.ca.publish(t, s.seed, host)
 	}
 
@@ -401,12 +547,12 @@ func newBackhaulScene(t *testing.T) *backhaulScene {
 	if from != nil {
 		s.clientIP = from.IP.String()
 	}
-	s.a = newBackhaulEdge(t, bucket, "annie", s.ca, from, map[string]string{
-		e2eHomedHost: e2eApp(t, e2eHomeMarker).Listener.Addr().String(),
-	})
-	s.b = newBackhaulEdge(t, bucket, "betty", s.ca, from, map[string]string{
-		e2eSenderHost: e2eApp(t, e2eSenderMarker).Listener.Addr().String(),
-	})
+	s.a = newBackhaulEdgeWith(t, bucket, "annie", s.ca, from, x.homeAct, append([]registry.Route{{
+		Host: e2eHomedHost, Kind: "service", Addr: e2eApp(t, e2eHomeMarker).Listener.Addr().String(), Status: "ready",
+	}}, x.homeRoutes...))
+	s.b = newBackhaulEdgeWith(t, bucket, "betty", s.ca, from, nil, append([]registry.Route{{
+		Host: e2eSenderHost, Kind: "service", Addr: e2eApp(t, e2eSenderMarker).Listener.Addr().String(), Status: "ready",
+	}}, x.farRoutes...))
 
 	// The dial seams, armed for the test's lifetime: 443 is an ephemeral port
 	// here, and the home edge's certificate is signed by the test CA rather
@@ -431,10 +577,23 @@ func newBackhaulScene(t *testing.T) *backhaulScene {
 	if err != nil {
 		t.Fatalf("split sending edge address: %v", err)
 	}
-	s.publishEdgesFile(t, "annie", eip, e2eHomedHost, e2eMovedHost)
+	s.aEIP, s.bEIP = eip, bEIP
+	s.publishHomeEdgesFile(t, x.homeEntries)
 	s.publishEdgesFile(t, "betty", bEIP, e2eSenderHost)
 	s.publishEdgesFile(t, "carol", s.deadEIP, e2eDeadHost)
 	return s
+}
+
+// publishHomeEdgesFile (re)writes the home edge's file: the standard homed
+// and moved hosts, plus extra (host → entry JSON), such as an asset host's
+// entry read from the writer-pinned golden.
+func (s *backhaulScene) publishHomeEdgesFile(t *testing.T, extra map[string]string) {
+	t.Helper()
+	entries := map[string]string{e2eHomedHost: `{"role":"home"}`, e2eMovedHost: `{"role":"home"}`}
+	for h, entry := range extra {
+		entries[h] = entry
+	}
+	s.publishEdgesEntries(t, "annie", s.aEIP, entries)
 }
 
 // publishEdgesFile writes one box's control/edges/<box>.json — homedOn's shape,
@@ -443,12 +602,25 @@ func newBackhaulScene(t *testing.T) *backhaulScene {
 // writes it, and every edge only ever READS the prefix).
 func (s *backhaulScene) publishEdgesFile(t *testing.T, box, eip string, hosts ...string) {
 	t.Helper()
-	entries := make([]string, 0, len(hosts))
+	entries := make(map[string]string, len(hosts))
 	for _, h := range hosts {
-		entries = append(entries, fmt.Sprintf("%q:{\"role\":\"home\"}", h))
+		entries[h] = `{"role":"home"}`
 	}
+	s.publishEdgesEntries(t, box, eip, entries)
+}
+
+// publishEdgesEntries is publishEdgesFile with each host's whole entry given
+// as JSON in edgesHostView's shape, so an entry can carry an owner and an
+// assets block.
+func (s *backhaulScene) publishEdgesEntries(t *testing.T, box, eip string, entries map[string]string) {
+	t.Helper()
+	parts := make([]string, 0, len(entries))
+	for h, entry := range entries {
+		parts = append(parts, fmt.Sprintf("%q:%s", h, entry))
+	}
+	sort.Strings(parts)
 	putJSON(t, s.seed, "control/edges/"+box+".json", fmt.Sprintf(
-		`{"v":1,"box":%q,"eip":%q,"hosts":{%s}}`, box, eip, strings.Join(entries, ",")))
+		`{"v":1,"box":%q,"eip":%q,"hosts":{%s}}`, box, eip, strings.Join(parts, ",")))
 }
 
 // converge drives every mirror and every map ONE poll forward. Explicit, never

@@ -6,6 +6,7 @@
   "assets": {
     "paths": ["/_app/immutable/", "/assets/"],
     "gen": "0123456789abcdef",
-    "at": 1792832400
+    "at": 1792832400,
+    "primary": "shop.example.com"
   }
 }

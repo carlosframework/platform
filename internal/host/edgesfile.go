@@ -513,12 +513,15 @@ var errBoxAddressesUnknown = errors.New("edges file: the box's addresses could n
 // carries a pair. target_host is published either way.
 //
 // assets is the box's asset-cache policy, nil unless CARLOS_ASSET_CACHE=1;
-// nil publishes no assets blocks and reads no manifests (edge asset cache
-// design §4.1).
+// nil, or a policy whose store has not opened (assetPolicy.active),
+// publishes no assets blocks and reads no manifests (edge asset cache design
+// §4.1).
 //
 // localAddrs is read on every pass for Addrs (boxAddrs); the loop passes
 // instancectl.LocalAddresses, and tests their own.
 func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims, lifetimes bool, assets *assetPolicy, localAddrs func() ([]netip.Prefix, error)) error {
+	// A policy whose box has not opened its asset store publishes nothing.
+	assets = assets.active()
 	box := ident.Box
 	// The authority clocks are copied before any registry read (see
 	// assetClocks): the rows read below are then at least as new as the
@@ -784,7 +787,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 				continue
 			}
 			if a, ok := assets.decide(ctx, in, clocks, host, false); ok {
-				h.Assets = &edgeAssets{Paths: a.Paths, Gen: a.Gen, At: a.At.Unix()}
+				h.Assets = &edgeAssets{Paths: a.Paths, Gen: a.Gen, At: a.At.Unix(), Primary: a.Primary}
 				hosts[host] = h
 			}
 		}
@@ -987,13 +990,16 @@ func edgesFileSecretsFP(getenv func(string) string) string {
 // lifetimes is the box's lifetimes switch, runAgent's boxJudge != nil: the
 // writer publishes the lifetime pair exactly when the box judges lifetimes.
 //
-// With CARLOS_ASSET_CACHE=1 the file carries each catching host's assets
-// block (edge asset cache design §4.1), and two more things make a pass due:
-// a change in any local route's serving build (sb, the activator's
-// ServingGen; a generation switch changes no registry row), and an assets
-// rewrite coming due (assetPolicy.rewriteDue: a published at would advance
-// by 20 minutes or more, or the authority clocks first became known).
-func edgesFileLoop(reg *registry.Registry, lifetimes bool, sb servingBuild) {
+// With CARLOS_ASSET_CACHE=1 the agent hands it the box's asset policy
+// (assets; nil on an unarmed box), and the file carries each catching host's
+// assets block (edge asset cache design §4.1). Two more things then make a
+// pass due: a change in any local route's serving build (the policy's
+// servingBuild, the activator's ServingGen; a generation switch changes no
+// registry row), and an assets rewrite coming due (assetPolicy.rewriteDue: a
+// published at would advance by 20 minutes or more, or the authority clocks
+// first became known). The policy is the edge's too: its settled snapshots,
+// stored by this loop's passes, are what the box's own catch answers from.
+func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) {
 	ctx := context.Background()
 	if shouldSkipPublisherElection(os.Getenv) {
 		log.Printf("agent: edges file loop is a platform-box job — skipped on a fleet box")
@@ -1058,11 +1064,13 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, sb servingBuild) {
 		})
 	}
 	// The asset cache's publication (design §4.1): nil, and so nothing at
-	// all, unless the box is armed. The manifests are read from this loop's
-	// store handle, the deployment bucket.
-	assets := armAssetPolicy(os.Getenv, reg, boxAssetAuthority, newAssetManifestCache(store), sb)
+	// all, unless the box is armed. The agent built the policy and hands the
+	// same one to the edge (drift D12); its manifests are read from this
+	// loop's store handle, the deployment bucket, bound here before the
+	// first pass.
+	assets.bindManifests(newAssetManifestCache(store))
 	if assets != nil {
-		log.Printf("agent: edges file publishes asset-cache blocks (CARLOS_ASSET_CACHE=1)")
+		log.Printf("agent: edges file publishes asset-cache blocks once the asset store is open (CARLOS_ASSET_CACHE=1)")
 	}
 	log.Printf("agent: edges file loop armed (5min + jitter, and %s after a registry change, %s)", edgesFileWatchInterval, edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)
@@ -1089,11 +1097,15 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, sb servingBuild) {
 		} else {
 			fpErrs = 0
 		}
+		// The policy as the writer sees it this tick: nil until the ready
+		// hook has opened the store (assetPolicy.active). Opening it changes
+		// the key and makes a rewrite due, so the first blocks follow at once.
+		pub := assets.active()
 		key := fp
-		if assets != nil && err == nil {
-			key = edgesChangeKey(fp, assets.servingDigest())
+		if pub != nil && err == nil {
+			key = edgesChangeKey(fp, pub.servingDigest())
 		}
-		if !state.dueWith(now, key, err == nil, assets.rewriteDue()) {
+		if !state.dueWith(now, key, err == nil, pub.rewriteDue()) {
 			continue
 		}
 		if state.timed() {
@@ -1104,7 +1116,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, sb servingBuild) {
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
 		ident = withSeedsFields(ident, dataDir, optDir)
-		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims, lifetimes, assets, instancectl.LocalAddresses)
+		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims, lifetimes, pub, instancectl.LocalAddresses)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an
 			// outage) is retried on a backoff, and each retry must not be a

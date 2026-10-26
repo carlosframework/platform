@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -33,7 +34,11 @@ const assetsApp = "shop"
 // example.com, and that person's CLI token.
 func assetsFixture(t *testing.T, code string) (*consoleFixture, string) {
 	t.Helper()
-	fx := newConsoleFixture(t)
+	// A secrets key, so NewServer's startup line about a missing one
+	// (logRegionConfig) does not run in every asset test's output.
+	fx := newConsoleFixtureWith(t, consoleFixtureOptions{WithKey: true, Tweak: func(cfg *Config) {
+		cfg.SecretsPub, _ = mustTestSecretsKey()
+	}})
 	liftShipBudget(fx)
 	now := time.Now()
 	if err := fx.st.CreateAccount(shipAssetsAccountID, shipAssetsAccount, "Shop", "paul@keymail.dev", now); err != nil {
@@ -591,12 +596,13 @@ func TestAssetsStatusJoinsPublishedGeneration(t *testing.T) {
 // assetStatusReply is the status door's answer, decoded.
 type assetStatusReply struct {
 	Instances []struct {
-		Host         string   `json:"host"`
-		Paths        []string `json:"paths"`
-		Assets       string   `json:"assets"`
-		Gen          string   `json:"gen"`
-		PublishedGen string   `json:"published_gen"`
-		PublishedAt  string   `json:"published_at"`
+		Host             string   `json:"host"`
+		Paths            []string `json:"paths"`
+		Assets           string   `json:"assets"`
+		Gen              string   `json:"gen"`
+		PublishedGen     string   `json:"published_gen"`
+		PublishedAt      string   `json:"published_at"`
+		PublishedUnknown bool     `json:"published_unknown"`
 	} `json:"instances"`
 	Truncated bool `json:"truncated"`
 }
@@ -676,6 +682,194 @@ func TestAssetsStatusReportsTheWinningHomesBlock(t *testing.T) {
 			in := reply.Instances[0]
 			if in.PublishedGen != c.wantGen || in.PublishedAt != c.wantAt || !samePathList(in.Paths, c.wantPaths) {
 				t.Fatalf("%s = %+v, want gen %q at %q folders %v", host, in, c.wantGen, c.wantAt, c.wantPaths)
+			}
+		})
+	}
+}
+
+// TestAssetsStatusSkipsAHomeNoEdgeCanDial: a box that publishes the host
+// at a higher stamp but has neither a public nor a usable private address
+// is no dial target, so the edges use the lower-stamped reachable
+// publisher, and status reports that publisher's block (#396). The
+// election is the edge's own (edgesfile.ElectHomesForEveryReader;
+// internal/edge TestStatusElectsTheSameHomeAsTheEdge holds the two
+// together). Not acceptance: the edges files are built by hand.
+func TestAssetsStatusSkipsAHomeNoEdgeCanDial(t *testing.T) {
+	const host = "shop.example.com"
+	at := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
+	fx, token := assetsFixture(t, "code-assets-status-undialable")
+	putAssetRecord(t, fx, host, "aaaaaaaaaaaaaaaa")
+	putStatusEdges(t, fx, "box-a", map[string]any{host: map[string]any{
+		"role": "home", "stamp": 1, "assets": statusBlock([]string{"/assets/"}, "aaaaaaaaaaaaaaaa", at)}})
+	raw, err := json.Marshal(map[string]any{"v": 1, "box": "box-b", "eip": "", "region": "ie", "hosts": map[string]any{host: map[string]any{
+		"role": "home", "stamp": 9, "assets": statusBlock([]string{"/new/"}, "bbbbbbbbbbbbbbbb", at.Add(time.Hour))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), "control/edges/box-b.json", raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	reply := getAssetStatus(t, fx, token)
+	if len(reply.Instances) != 1 {
+		t.Fatalf("status = %+v, want one instance", reply)
+	}
+	in := reply.Instances[0]
+	if in.PublishedUnknown || in.PublishedGen != "aaaaaaaaaaaaaaaa" || in.PublishedAt != at.Format(time.RFC3339) ||
+		!samePathList(in.Paths, []string{"/assets/"}) {
+		t.Fatalf("%s = %+v, want box-a's block: box-b has nothing an edge can dial", host, in)
+	}
+}
+
+// TestAssetsStatusIsUnknownWhereEdgesWouldDisagree: a higher-stamped box
+// with only a private address is the home for the edges of its own region
+// with region HA on, and no target for every other edge, which dials the
+// lower-stamped public box. The console is no edge, so it has no single
+// home to report for that host and its published columns are unknown; a
+// host every edge agrees on, in the same files, is still reported. Not
+// acceptance: the edges files are built by hand.
+func TestAssetsStatusIsUnknownWhereEdgesWouldDisagree(t *testing.T) {
+	at := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
+	fx, token := assetsFixture(t, "code-assets-status-split")
+	putAssetRecord(t, fx, "shop.example.com", "aaaaaaaaaaaaaaaa")
+	putAssetRecord(t, fx, "shop-2.example.com", "cccccccccccccccc")
+	putStatusEdges(t, fx, "box-a", map[string]any{
+		"shop.example.com":   map[string]any{"role": "home", "stamp": 1, "assets": statusBlock([]string{"/assets/"}, "aaaaaaaaaaaaaaaa", at)},
+		"shop-2.example.com": map[string]any{"role": "home", "stamp": 1, "assets": statusBlock([]string{"/img/"}, "cccccccccccccccc", at)},
+	})
+	raw, err := json.Marshal(map[string]any{"v": 1, "box": "box-b", "eip": "", "private_ip": "10.0.1.2", "private_cidr": "10.0.0.0/16",
+		"region": "eu-west-1", "placement": "ie", "hosts": map[string]any{"shop.example.com": map[string]any{
+			"role": "home", "stamp": 9, "assets": statusBlock([]string{"/new/"}, "bbbbbbbbbbbbbbbb", at.Add(time.Hour))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), "control/edges/box-b.json", raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	reply := getAssetStatus(t, fx, token)
+	if len(reply.Instances) != 2 {
+		t.Fatalf("status = %+v, want two instances", reply)
+	}
+	for _, in := range reply.Instances {
+		switch in.Host {
+		case "shop.example.com":
+			if !in.PublishedUnknown || in.PublishedGen != "" || in.PublishedAt != "" || len(in.Paths) != 0 || in.Gen != "aaaaaaaaaaaaaaaa" {
+				t.Errorf("%s = %+v, want unknown published columns and the record's gen", in.Host, in)
+			}
+		case "shop-2.example.com":
+			if in.PublishedUnknown || in.PublishedGen != "cccccccccccccccc" || !samePathList(in.Paths, []string{"/img/"}) {
+				t.Errorf("%s = %+v, want box-a's block, which every edge elects", in.Host, in)
+			}
+		default:
+			t.Errorf("unexpected instance %+v", in)
+		}
+	}
+}
+
+// assetEdgesFailStore fails the edges files' read: the listing of the
+// prefix when key is "", otherwise every Get of key.
+type assetEdgesFailStore struct {
+	release.Store
+	key string
+}
+
+func (f assetEdgesFailStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if f.key == "" && prefix == edgesfile.Prefix {
+		return nil, errors.New("assetEdgesFailStore: listing unavailable")
+	}
+	return f.Store.List(ctx, prefix)
+}
+
+func (f assetEdgesFailStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if f.key != "" && key == f.key {
+		return nil, "", errors.New("assetEdgesFailStore: bucket unavailable")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// TestStatusShowsUnknownWhenTheEdgesFileCannotBeRead: when the door cannot
+// read every edges file, it cannot say which entry wins for any host (an
+// unread file may hold the winner), so every instance's published columns
+// are unknown (published_unknown, which the CLI prints as EAC-26), never
+// "publishes nothing". Each failure separately: an edges file whose GET
+// fails, a malformed one, a well-formed one with a host entry that does not
+// decode (another host's, which an edge would lose the whole file over),
+// and a listing that fails. The control read shows
+// the other state: a host whose winning entry publishes no block is known
+// and empty ("-" in the CLI), not unknown. The records are still read and
+// shown. Not acceptance: the edges files are built by hand.
+func TestStatusShowsUnknownWhenTheEdgesFileCannotBeRead(t *testing.T) {
+	at := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
+	const broken = "control/edges/box-b.json"
+	cases := []struct {
+		name   string
+		inject func(t *testing.T, fx *consoleFixture)
+	}{
+		{"an edges file whose GET fails", func(t *testing.T, fx *consoleFixture) {
+			putStatusEdges(t, fx, "box-b", map[string]any{})
+			fx.srv.cfg.Releases = assetEdgesFailStore{Store: fx.rel, key: broken}
+		}},
+		{"a malformed edges file", func(t *testing.T, fx *consoleFixture) {
+			if _, err := fx.rel.Put(context.Background(), broken, []byte(`{"v":1,"box":`), ""); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a host entry that does not decode", func(t *testing.T, fx *consoleFixture) {
+			// Valid JSON and a versioned file, so the snapshot is complete;
+			// the edge's typed decoder refuses the whole file for the
+			// string stamp, and so does the door's election.
+			raw := []byte(`{"v":1,"box":"box-b","eip":"192.0.2.2","region":"ie","hosts":{"other.example.com":{"role":"home","stamp":"bad"}}}`)
+			if _, err := fx.rel.Put(context.Background(), broken, raw, ""); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a listing that fails", func(t *testing.T, fx *consoleFixture) {
+			fx.srv.cfg.Releases = assetEdgesFailStore{Store: fx.rel}
+		}},
+	}
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fx, token := assetsFixture(t, fmt.Sprintf("code-assets-status-unknown-%d", i))
+			putAssetRecord(t, fx, "shop.example.com", "0123456789abcdef")
+			putAssetRecord(t, fx, "shop-2.example.com", "fedcba9876543210")
+			putStatusEdges(t, fx, "box-a", map[string]any{
+				"shop.example.com":   map[string]any{"role": "home", "assets": statusBlock([]string{"/assets/"}, "0123456789abcdef", at)},
+				"shop-2.example.com": map[string]any{"role": "home"},
+			})
+			byHost := func(reply assetStatusReply) map[string]int {
+				m := map[string]int{}
+				for i, in := range reply.Instances {
+					m[in.Host] = i
+				}
+				return m
+			}
+
+			control := getAssetStatus(t, fx, token)
+			idx := byHost(control)
+			one, two := control.Instances[idx["shop.example.com"]], control.Instances[idx["shop-2.example.com"]]
+			if len(control.Instances) != 2 || one.PublishedUnknown || one.PublishedGen != "0123456789abcdef" ||
+				!samePathList(one.Paths, []string{"/assets/"}) {
+				t.Fatalf("control: shop.example.com = %+v, want its published block", one)
+			}
+			if two.PublishedUnknown || two.PublishedGen != "" || two.PublishedAt != "" || len(two.Paths) != 0 {
+				t.Fatalf("control: shop-2.example.com = %+v, want known and publishing nothing", two)
+			}
+
+			c.inject(t, fx)
+			reply := getAssetStatus(t, fx, token)
+			if len(reply.Instances) != 2 {
+				t.Fatalf("status = %+v, want both instances listed", reply)
+			}
+			for _, in := range reply.Instances {
+				if !in.PublishedUnknown || in.PublishedGen != "" || in.PublishedAt != "" || len(in.Paths) != 0 {
+					t.Errorf("%s = %+v, want unknown published columns and nothing reported as published", in.Host, in)
+				}
+			}
+			idx = byHost(reply)
+			if g := reply.Instances[idx["shop.example.com"]].Gen; g != "0123456789abcdef" {
+				t.Errorf("shop.example.com record gen = %q, want the record's", g)
+			}
+			if g := reply.Instances[idx["shop-2.example.com"]].Gen; g != "fedcba9876543210" {
+				t.Errorf("shop-2.example.com record gen = %q, want the record's", g)
 			}
 		})
 	}

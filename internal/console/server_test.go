@@ -87,6 +87,9 @@ type consoleFixtureOptions struct {
 	// listener: the perf walk's in-flight counter, which must see each
 	// handler return before the next request is timed.
 	Wrap func(http.Handler) http.Handler
+	// Tweak, when set, edits the server's Config before NewServer reads
+	// it.
+	Tweak func(*Config)
 }
 
 // newConsoleFixtureWith builds the fixture o describes.
@@ -137,6 +140,9 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	}
 	if o.WithKey {
 		cfg.Key = priv
+	}
+	if o.Tweak != nil {
+		o.Tweak(&cfg)
 	}
 	srv, err = NewServer(cfg, st)
 	if err != nil {

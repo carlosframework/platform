@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -281,5 +282,44 @@ func TestAssetsStatusTruncatedSaysSo(t *testing.T) {
 		if !strings.Contains(out, h) {
 			t.Errorf("output lacks %q:\n%s", h, out)
 		}
+	}
+}
+
+// TestAssetsStatusPrintsUnknownApartFromNothing: an instance the door marks
+// published_unknown (it could not read the edges files) shows EAC-26 in the
+// FOLDERS, PUBLISHED GENERATION and PUBLISHED AT columns, while its own
+// columns (ASSETS, GENERATION) still come from the record; an instance whose
+// home publishes nothing still shows "-". The bound sentence is unchanged.
+//
+// Not acceptance: the console is a stand-in that returns canned JSON; the real
+// door's unknown state is tested in internal/console
+// (TestStatusShowsUnknownWhenTheEdgesFileCannotBeRead).
+func TestAssetsStatusPrintsUnknownApartFromNothing(t *testing.T) {
+	const reply = `{"instances":[` +
+		`{"host":"a.shop.example.com","paths":[],"assets":"on","gen":"0123456789abcdef","published_unknown":true},` +
+		`{"host":"b.shop.example.com","paths":[],"assets":"off","gen":"fedcba9876543210"}` +
+		`],"truncated":false}`
+	sess, _ := assetsDoor(t, http.StatusOK, reply)
+	st, err := sess.assetsStatus(context.Background(), apiAcct{Seg: "abc"}, "shop")
+	if err != nil {
+		t.Fatalf("assetsStatus: %v", err)
+	}
+	var b bytes.Buffer
+	printAssetsStatus(&b, "shop", st)
+	out := b.String()
+	rows := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) > 0 && strings.HasSuffix(f[0], ".shop.example.com") {
+			rows[f[0]] = f[1:]
+		}
+	}
+	if got, want := rows["a.shop.example.com"], []string{"unknown", "on", "0123456789abcdef", "unknown", "unknown"}; !slices.Equal(got, want) {
+		t.Errorf("a.shop.example.com row = %q, want %q\n%s", got, want, out)
+	}
+	if got, want := rows["b.shop.example.com"], []string{"-", "off", "fedcba9876543210", "-", "-"}; !slices.Equal(got, want) {
+		t.Errorf("b.shop.example.com row = %q, want %q\n%s", got, want, out)
+	}
+	if !strings.HasSuffix(out, "a server that cannot stops serving the app's saved asset files within an hour.\n") {
+		t.Errorf("status output does not end with the bound sentence:\n%s", out)
 	}
 }

@@ -582,6 +582,10 @@ sha256, identical on every edge.
   no `X-Carlos-Version`: an entry can outlive many deploys, so a version on
   it would be a false "verified" for the deploy watch (`edge.go:813-847`
   explains the header's freshness contract).
+  A streamed response says `Carlos-Cache: miss` once an admitted fill is
+  attempted. A later trailer veto or size abandonment cannot change a
+  header already sent, so `miss` means fetched with a fill attempted, not
+  necessarily stored **(controller ruling, plan 3 Task 9)**.
 - `Age` on hits: the lifetime minus the time left to the entry's expiry.
 
 An entry past its lifetime is not revalidated in v1; it is dropped and

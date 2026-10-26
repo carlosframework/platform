@@ -139,9 +139,23 @@ func TestAwakeThrottleClosesAndRefusesUpgrades(t *testing.T) {
 	if n := s.e.CloseAccountUpgrades("bdk"); n != 1 {
 		t.Fatalf("CloseAccountUpgrades = %d, want 1", n)
 	}
-	fmt.Fprint(c, "two\n")
-	if _, err := br.ReadString('\n'); err == nil {
-		t.Fatal("the socket stayed open after the account was awake-throttled")
+	// The close is asynchronous: the proxy's copy loops end when the
+	// cancelled context reaches them, so a line written at once can still be
+	// echoed. Wait (bounded) for the socket to close rather than race it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.SetDeadline(time.Now().Add(time.Second))
+		fmt.Fprint(c, "two\n")
+		if _, err := br.ReadString('\n'); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatal("the socket neither echoed nor closed after the account was awake-throttled")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the socket stayed open after the account was awake-throttled")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if _, _, status := openSocket(t, s, ptHost); status != http.StatusTooManyRequests {
 		t.Fatalf("new upgrade while awake-throttled = %d, want 429", status)

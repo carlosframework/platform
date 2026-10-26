@@ -2324,3 +2324,79 @@ func TestSidecarRouteIsNeverServable(t *testing.T) {
 		t.Fatalf("GET %s = %d, want 404 — a sidecar must be unreachable", host, code)
 	}
 }
+
+// parseMaxAge multiplies seconds into a Duration; a number that does not fit
+// must neither wrap into a positive lifetime (negative input) nor into a few
+// hundred milliseconds (huge input). Both directives, either order.
+func TestParseMaxAgeOverflow(t *testing.T) {
+	tests := []struct {
+		cc   string
+		want time.Duration
+		ok   bool
+	}{
+		{"max-age=600", 600 * time.Second, true},
+		{"max-age=-9223372037", 0, false},
+		{"s-maxage=-9223372037", 0, false},
+		{"max-age=60, s-maxage=-9223372037", 0, false},
+		{"s-maxage=-9223372037, max-age=60", 0, false},
+		{"max-age=-1", 0, false},
+		{"max-age=-99999999999999999999", 0, false},
+		{"max-age=18446744074", maxDeltaSeconds, true},
+		{"s-maxage=18446744074", maxDeltaSeconds, true},
+		{"max-age=60, s-maxage=18446744074", maxDeltaSeconds, true},
+		{"max-age=18446744074, s-maxage=60", 60 * time.Second, true},
+		{"max-age=9223372036854775807", maxDeltaSeconds, true},
+		{"max-age=99999999999999999999", maxDeltaSeconds, true},
+		{"s-maxage=99999999999999999999", maxDeltaSeconds, true},
+		{"max-age=soon", 0, false},
+		{"max-age=", 0, false},
+		{"max-age= 5", 5 * time.Second, true}, // whitespace around "=" is tolerated, as it always was
+	}
+	// Malformed arguments that Go's number parser would accept or part-read:
+	// the argument must be 1*DIGIT, nothing else, on either directive.
+	type row = struct {
+		cc   string
+		want time.Duration
+		ok   bool
+	}
+	for _, bad := range []string{"999999999999999999999oops", "18446744074oops", "+5", "0x10", "5s", "1e3", "5.0", `"5"`} {
+		for _, dir := range []string{"max-age", "s-maxage"} {
+			tests = append(tests, row{dir + "=" + bad, 0, false}, row{"max-age=60, " + dir + "=" + bad, 0, false})
+		}
+	}
+	for _, tc := range tests {
+		got, ok := parseMaxAge(tc.cc)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("parseMaxAge(%q) = %v, %v; want %v, %v", tc.cc, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// The shared response cache applies its own ceiling on top of the saturated
+// value, so a huge max-age is held for the ceiling and a wrapping one is not
+// held at all.
+func TestParseMaxAgeOverflowThroughTheSharedCacheCeiling(t *testing.T) {
+	huge, ok := parseMaxAge("max-age=18446744074")
+	if !ok || min(huge, DefaultCacheMaxTTL) != DefaultCacheMaxTTL {
+		t.Fatalf("huge max-age = %v, %v; want it to reach the cache ceiling %v", huge, ok, DefaultCacheMaxTTL)
+	}
+	if ttl, ok := parseMaxAge("max-age=-9223372037"); ok || ttl > 0 {
+		t.Fatalf("wrapping negative max-age = %v, %v; want refused", ttl, ok)
+	}
+}
+
+func TestParseDeltaSecondsIsOneOrMoreDigits(t *testing.T) {
+	for _, bad := range []string{"", "999999999999999999999oops", "+5", " 5", "5 ", "0x10", "-0", "-1", "5s", "\u0665"} {
+		if d, ok := parseDeltaSeconds(bad); ok || d != 0 {
+			t.Errorf("parseDeltaSeconds(%q) = %v, %v; want refused", bad, d, ok)
+		}
+	}
+	for arg, want := range map[string]time.Duration{
+		"0": 0, "5": 5 * time.Second, "007": 7 * time.Second,
+		"99999999999999999999999": maxDeltaSeconds,
+	} {
+		if d, ok := parseDeltaSeconds(arg); !ok || d != want {
+			t.Errorf("parseDeltaSeconds(%q) = %v, %v; want %v, true", arg, d, ok, want)
+		}
+	}
+}

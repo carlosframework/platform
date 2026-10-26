@@ -137,7 +137,7 @@ type edgesFileView struct {
 	EIP   string                   `json:"eip"`
 	Hosts map[string]edgesHostView `json:"hosts"`
 	// PrivateIP, PrivateCIDR, Region and Placement choose the dial address
-	// (region HA spec 2 §6, dialAddress). All are absent from a writer that
+	// (region HA spec 2 §6, edgesfile.Reader.Dial). All are absent from a writer that
 	// predates them, and the dial is then EIP, as before.
 	PrivateIP   string `json:"private_ip"`
 	PrivateCIDR string `json:"private_cidr"`
@@ -145,25 +145,9 @@ type edgesFileView struct {
 	Placement   string `json:"placement"`
 }
 
-// dialAddress is where this edge dials f's box (region HA spec 2 §6). With
-// privateDial (this edge's own region HA switch) on, a box that publishes
-// the same AWS region and placement as this one is dialled at its private
-// address, so the dial stays inside the region's network, but only when
-// that address passes edgesfile.PrivateAddress against the network this
-// box's own file publishes (census ruling region-ha-2a). The home's
-// placement code is "", so two home boxes share a placement as two boxes
-// of one named region do; a home box and a named one never do (Astra 2a
-// final review, P2). Every other box, and every box with privateDial off,
-// is dialled at its public address, as before. self is this box's own
-// file, which selfKnown says was found. "" is nothing to dial.
-func dialAddress(f, self edgesFileView, selfKnown, privateDial bool) string {
-	if privateDial && selfKnown && f.Region != "" &&
-		f.Region == self.Region && f.Placement == self.Placement {
-		if addr, _ := edgesfile.PrivateAddress(f.PrivateIP, []string{self.PrivateCIDR}); addr != "" {
-			return addr
-		}
-	}
-	return f.EIP
+// dialPoint is f's dial fields, as edgesfile reads them.
+func (f edgesFileView) dialPoint() edgesfile.DialPoint {
+	return edgesfile.DialPoint{EIP: f.EIP, PrivateIP: f.PrivateIP, PrivateCIDR: f.PrivateCIDR, Region: f.Region, Placement: f.Placement}
 }
 
 // regionHAFromEnv is CARLOS_REGION_HA as strconv.ParseBool reads it, the
@@ -217,14 +201,15 @@ type edgesHostView struct {
 // edgesAssetsView is the wire shape of the assets block: path prefixes, the
 // instance's asset generation, and the host's authority time in Unix seconds.
 type edgesAssetsView struct {
-	Paths []string `json:"paths,omitempty"`
-	Gen   string   `json:"gen,omitempty"`
-	At    int64    `json:"at,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
+	Gen     string   `json:"gen,omitempty"`
+	At      int64    `json:"at,omitempty"`
+	Primary string   `json:"primary,omitempty"`
 }
 
 // homeEntry is one folded answer: where to dial, and which box that is.
 type homeEntry struct {
-	// eip is the address to dial: dialAddress's answer, the home box's
+	// eip is the address to dial: edgesfile.Reader.Dial's answer, the home box's
 	// private address within its region and its EIP from anywhere else.
 	eip string
 	box string
@@ -323,7 +308,7 @@ type homeMap struct {
 	keyNext    []byte
 
 	// privateDial is this edge's region HA switch: only with it on does
-	// the fold dial a same-region box's private address (dialAddress).
+	// the fold dial a same-region box's private address (edgesfile.Reader.Dial).
 	privateDial bool
 
 	// health is the load balancer health state (region HA spec 2 §6),
@@ -774,7 +759,7 @@ func (m *homeMap) logPartialPoll(failed, tried int, err error) {
 //     publisher stamps and what self is derived to match.
 //   - NO DIAL ADDRESS. Task 1 publishes a box with no discoverable public IP
 //     as eip:"" so the DR runbook still gets its hosts list. There is
-//     nothing to dial, so it is not a target. The address is dialAddress's:
+//     nothing to dial, so it is not a target. The address is edgesfile.Reader.Dial's:
 //     a box in this box's own region is dialled at its private address when
 //     it publishes one (region HA spec 2 §6), every other at its EIP.
 //   - A ROLE THIS BUILD DOES NOT KNOW. Only "home" routes. The role field
@@ -788,6 +773,13 @@ func (m *homeMap) logPartialPoll(failed, tried int, err error) {
 // split-and-wrong: the whole fleet aiming at one box is a condition that heals
 // on the next publish, where half the fleet aiming at each is a condition that
 // looks fine from any single box.
+//
+// The dial rule and the order are shared with the console's status door
+// (#396): this fold dials through edgesfile.Reader.Dial with this edge's
+// own reader context (its box, its own file's network, its region HA
+// switch) and orders claims by edgesfile.HomeBeats; the door elects
+// through edgesfile.ElectHomesForEveryReader, the same election for every
+// kind of reader.
 func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (map[string]homeEntry, []string) {
 	keys := make([]string, 0, len(files))
 	for k := range files {
@@ -801,13 +793,14 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 			own, ownKnown = f, true
 		}
 	}
+	reader := edgesfile.Reader{Box: self, Self: own.dialPoint(), SelfKnown: ownKnown, PrivateDial: privateDial}
 	hosts := make(map[string]homeEntry)
 	for _, k := range keys {
 		f := files[k]
 		if f.Box == "" || f.Box == self {
 			continue
 		}
-		addr := dialAddress(f, own, ownKnown, privateDial)
+		addr := reader.Dial(f.dialPoint())
 		for host, h := range f.Hosts {
 			if host == "" {
 				continue
@@ -933,7 +926,8 @@ func tiedStamps(files map[string]edgesFileView) []string {
 }
 
 // dialBeats reports whether a later file's entry takes the dial from the
-// one already folded. In order:
+// one already folded: edgesfile.HomeBeats, the election the console's
+// status door makes too (#396). In order:
 //
 //   - only a dial target can take it, and any dial target beats none;
 //   - a ROUTE beats an ALIAS whatever else is true (#287);
@@ -956,19 +950,13 @@ func tiedStamps(files map[string]edgesFileView) []string {
 //
 // Everything after the two dial checks is edgesfile.DialBeats.
 func dialBeats(in, prev homeEntry) bool {
-	if !in.dial {
-		return false
-	}
-	if !prev.dial {
-		return true
-	}
-	return edgesfile.DialBeats(in.dialOrder(), prev.dialOrder())
+	return edgesfile.HomeBeats(in.claim(), prev.claim())
 }
 
-// dialOrder is the entry's ordering facts for edgesfile.DialBeats, the
-// election the console's asset status door shares.
-func (e homeEntry) dialOrder() edgesfile.DialOrder {
-	return edgesfile.DialOrder{Alias: e.alias, Stamp: e.stamp, Incarnation: e.incarnation, ServingSeq: e.servingSeq, TargetHost: e.targetHost}
+// claim is e as the home election orders it.
+func (e homeEntry) claim() edgesfile.HomeClaim {
+	return edgesfile.HomeClaim{Dial: e.dial, Alias: e.alias, Stamp: e.stamp,
+		Incarnation: e.incarnation, ServingSeq: e.servingSeq, TargetHost: e.targetHost}
 }
 
 func (m *homeMap) snapshot() *homeSnapshot {
@@ -1107,6 +1095,7 @@ func (m *homeMap) AssetsFor(host string, now time.Time) (HostAssets, bool) {
 	return HostAssets{
 		Account: h.account, App: h.app,
 		Paths: slices.Clone(h.assets.Paths), Gen: h.assets.Gen, At: at,
+		Primary: h.assets.Primary,
 	}, true
 }
 

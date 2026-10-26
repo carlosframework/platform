@@ -19,7 +19,9 @@
 // polling and staleness machinery) and internal/steering (which reads no
 // role values — since #162 it does read the per-host replica mark, but its
 // decode stays its own for the same isolation reason). Both are named here
-// so the consumer list stays complete rather than merely short.
+// so the consumer list stays complete rather than merely short. The home
+// map does share the home election with the console's status door
+// (homeelect.go): the rule and the dial address, not the decoder.
 package edgesfile
 
 import (
@@ -70,13 +72,16 @@ type Host struct {
 }
 
 // HostAssets is the decoded assets block: the path prefixes the host's
-// serving builds declare, the instance's asset generation, and the host's
-// authority time in Unix seconds. A reader serves nothing for a host whose
-// At is over an hour old (design §4.2).
+// serving builds declare, the instance's asset generation, the host's
+// authority time in Unix seconds, and the primary route hostname the block
+// was decided for (the host itself, or an alias's target; empty from a
+// publisher that predates it). A reader serves nothing for a host whose At
+// is over an hour old (design §4.2).
 type HostAssets struct {
-	Paths []string `json:"paths"`
-	Gen   string   `json:"gen"`
-	At    int64    `json:"at"`
+	Paths   []string `json:"paths"`
+	Gen     string   `json:"gen"`
+	At      int64    `json:"at"`
+	Primary string   `json:"primary,omitempty"`
 }
 
 // File is one box's published file.

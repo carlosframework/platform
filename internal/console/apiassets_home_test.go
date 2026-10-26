@@ -9,8 +9,8 @@ import (
 	"github.com/carlosframework/platform/internal/edgesfile"
 )
 
-// The status door elects the home an edge dials (homeAssets), lifetime pairs
-// included: two unstamped home entries for one host order by (incarnation,
+// The status door elects the home an edge dials (homeAssets, through
+// edgesfile.ElectHomesForEveryReader), lifetime pairs included: two unstamped home entries for one host order by (incarnation,
 // serving_seq), and the door reports the block of the box the edge's own
 // fold picks (edge.FoldedHome).
 func TestHomeAssetsElectsTheEdgesHomeByLifetimePair(t *testing.T) {
@@ -47,7 +47,7 @@ func TestHomeAssetsElectsTheEdgesHomeByLifetimePair(t *testing.T) {
 			if edgeBox != c.want {
 				t.Fatalf("fixture: the edge dials %s, want %s", edgeBox, c.want)
 			}
-			got := homeAssets(files)[host]
+			got := electedBlock(t, files, host)
 			if got == nil || got.Gen != "gen-of-"+edgeBox {
 				t.Fatalf("status reports %+v, want the block of %s, the box the edge dials", got, edgeBox)
 			}
@@ -85,9 +85,28 @@ func TestHomeAssetsAliasTargetsAndStampsAsTheEdge(t *testing.T) {
 			if err != nil || !ok || edgeBox != c.want {
 				t.Fatalf("fixture: the edge dials %q (%v %v), want %s", edgeBox, ok, err, c.want)
 			}
-			if got := homeAssets(files)[host]; got == nil || got.Gen != "gen-of-"+edgeBox {
+			if got := electedBlock(t, files, host); got == nil || got.Gen != "gen-of-"+edgeBox {
 				t.Fatalf("status reports %+v, want the block of %s", got, edgeBox)
 			}
 		})
 	}
+}
+
+// electedBlock is the block the status door reports for host over files:
+// homeAssets' election (edgesfile.ElectHomesForEveryReader) without the
+// store read. A split or unelected host is nil.
+func electedBlock(t *testing.T, files []edgesFilePlacementView, host string) *edgesfile.HostAssets {
+	t.Helper()
+	won, split, err := edgesfile.ElectHomesForEveryReader(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if split[host] {
+		return nil
+	}
+	e, ok := won[host]
+	if !ok {
+		return nil
+	}
+	return e.Assets
 }

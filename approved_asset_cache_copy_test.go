@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,16 +27,21 @@ const assetCacheCopyRecordPath = "docs/superpowers/plans/2026-10-24-edge-asset-c
 
 var assetCacheCopyIDPattern = regexp.MustCompile(`^EAC-[0-9]+$`)
 
-// assetCacheCopyIDs is the record's inventory, pinned: EAC-1 to EAC-22, and
-// EAC-25 (the status list cut short, added in task 10's review). Plan 3 Task 0
-// adds EAC-23 and EAC-24 (its two docs rows).
+// assetCacheCopyIDs is the record's inventory, pinned: EAC-1 to EAC-26.
+// EAC-23 and EAC-24 are plan 3 Task 10's two docs rows, EAC-25 the status
+// list cut short (added in plan 1 task 10's review) and EAC-26 the status
+// table's unknown (plan 3 Task 12).
 var assetCacheCopyIDs = func() []string {
-	ids := make([]string, 0, 23)
-	for i := 1; i <= 22; i++ {
+	ids := make([]string, 0, 26)
+	for i := 1; i <= 26; i++ {
 		ids = append(ids, "EAC-"+strconv.Itoa(i))
 	}
-	return append(ids, "EAC-25")
+	return ids
 }()
+
+// assetCachePlan3ApprovalPath is Paul's plan 3 copy review (2026-10-25): the
+// texts of EAC-23, EAC-24, EAC-26 and the revised EAC-16.
+const assetCachePlan3ApprovalPath = "docs/superpowers/plans/2026-10-24-edge-asset-cache-copy-approved-plan3.json"
 
 // assetCacheCopyBuilt is every row whose text the code or docs carry. The task
 // that writes a row's text adds its entry here in the same commit, once Paul
@@ -53,6 +59,8 @@ var assetCacheCopyBuilt = []string{
 	"EAC-10", "EAC-11", "EAC-12", "EAC-13", "EAC-14",
 	"EAC-16", "EAC-17", "EAC-18", "EAC-19",
 	"EAC-25",
+	"EAC-26",
+	"EAC-23", "EAC-24",
 }
 
 // assetCacheBuiltRows is entryBuiltRows for assetCacheCopyBuilt.
@@ -128,6 +136,50 @@ func TestAssetCacheCopyInventory(t *testing.T) {
 
 func TestAssetCacheCopyBuiltRowsAreApprovedAndPresent(t *testing.T) {
 	reportAll(t, checkAssetCacheBuilt(mustParseAssetCacheCopyRecord(t), assetCacheCopyBuilt, "."))
+}
+
+// TestAssetCacheCopyRecordsThePlan3Approval: every id Paul approved in the
+// plan 3 review that the record already carries has the approved text,
+// verbatim, so the revised EAC-16 cannot drift back to the plan 1 wording
+// (and, through TestAssetCacheCopyBuiltRowsAreApprovedAndPresent, neither
+// can docs/site/cli.md). An approved id the record does not carry is not
+// checked here; the inventory pins when it arrives.
+func TestAssetCacheCopyRecordsThePlan3Approval(t *testing.T) {
+	raw, err := os.ReadFile(assetCachePlan3ApprovalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var approval struct {
+		Action  string `json:"action"`
+		Strings []struct {
+			ID   string `json:"id"`
+			Text string `json:"text"`
+		} `json:"strings"`
+	}
+	if err := json.Unmarshal(raw, &approval); err != nil {
+		t.Fatal(err)
+	}
+	if approval.Action != "approve" {
+		t.Fatalf("%s: action %q, want approve", assetCachePlan3ApprovalPath, approval.Action)
+	}
+	byID := map[string]string{}
+	for _, r := range mustParseAssetCacheCopyRecord(t) {
+		byID[r.ID] = strings.ReplaceAll(r.Text, `\n`, "\n")
+	}
+	for _, id := range []string{"EAC-16", "EAC-23", "EAC-24", "EAC-26"} {
+		if _, ok := byID[id]; !ok {
+			t.Errorf("the record has no %s row", id)
+		}
+	}
+	for _, s := range approval.Strings {
+		got, ok := byID[s.ID]
+		if !ok {
+			continue
+		}
+		if got != s.Text {
+			t.Errorf("%s: the record says %q, Paul approved %q", s.ID, got, s.Text)
+		}
+	}
 }
 
 // The gate itself: an "@path" entry is checked in that file, and the record's

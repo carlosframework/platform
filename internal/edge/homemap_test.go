@@ -679,6 +679,13 @@ type homeEdgeSeen struct {
 	sni, host, hop, auth string
 	proof                string
 	xff                  []string
+	// For the asset cache's far fill (asset_far_test.go): the last request's
+	// method, its X-Carlos-Asset-Fill and all of its headers, and the Accept
+	// of every request in arrival order.
+	method  string
+	fill    string
+	header  http.Header
+	accepts []string
 }
 
 type homeEdgeRecord struct {
@@ -689,7 +696,10 @@ type homeEdgeRecord struct {
 func (h *homeEdgeRecord) get() homeEdgeSeen {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.seen
+	seen := h.seen
+	seen.header = h.seen.header.Clone()
+	seen.accepts = append([]string(nil), h.seen.accepts...)
+	return seen
 }
 
 const homeEdgeBody = "served by the home edge"
@@ -720,6 +730,10 @@ func fakeHomeEdge(t *testing.T, h http.Handler) (*homeEdgeRecord, string) {
 		rec.seen.auth = r.Header.Get(hopAuthHeader)
 		rec.seen.xff = r.Header.Values("X-Forwarded-For")
 		rec.seen.proof = r.Header.Get(edgeproof.Header)
+		rec.seen.method = r.Method
+		rec.seen.fill = r.Header.Get(assetFillHeader)
+		rec.seen.header = r.Header.Clone()
+		rec.seen.accepts = append(rec.seen.accepts, r.Header.Get("Accept"))
 		rec.mu.Unlock()
 		h.ServeHTTP(w, r)
 	}))

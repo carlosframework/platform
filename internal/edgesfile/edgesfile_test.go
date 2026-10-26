@@ -33,7 +33,7 @@ func TestParseKeepsAssets(t *testing.T) {
 	if want := []string{"/_app/immutable/", "/assets/"}; !slices.Equal(a.Paths, want) {
 		t.Fatalf("paths = %v, want %v", a.Paths, want)
 	}
-	if a.Gen != "0123456789abcdef" || a.At != 1792832400 {
+	if a.Gen != "0123456789abcdef" || a.At != 1792832400 || a.Primary != "shop.example.com" {
 		t.Fatalf("assets = %+v", *a)
 	}
 	if p := f.Hosts["plain.example.com"].Assets; p != nil {

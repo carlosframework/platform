@@ -181,6 +181,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/assetcache"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/controlsock"
@@ -769,6 +770,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// Certificate issuance must not wait for instance recovery.
 		stopHousekeeper = startHousekeeper()
 	}
+	// The box's one asset policy (edge asset cache design §4.1, §10; drift
+	// D12): nil unless CARLOS_ASSET_CACHE=1. The edges file loop fills its
+	// snapshots and publishes from it; the edge's own catch and sweep answer
+	// from the same snapshots, armed in the ready hook below. Built here,
+	// before either goroutine starts, so both are handed the one pointer.
+	boxAssets := armAssetPolicy(os.Getenv, reg, boxAssetAuthority, nil, servingBuildOf(svc))
 	dutiesDone := make(chan struct{})
 	runDuties := func() {
 		defer close(dutiesDone)
@@ -885,7 +892,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		}
 		go retentionLoop(reg, collectBuildStates, boxJudge)
 		go registrySnapshotLoop(reg)
-		go edgesFileLoop(reg, lifetimes, servingBuildOf(svc))
+		go edgesFileLoop(reg, lifetimes, boxAssets)
 		// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
 		// with CARLOS_REGION_HA on. See boxrecord.go.
 		go boxRecordLoop()
@@ -1043,6 +1050,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			e.EnableRequestRecords(rec)
 			go reqrecLoop(rec, time.NewTicker(time.Minute).C)
 		}
+		// The edge asset cache (design §7, §10), last, so the meter, the rate
+		// ceiling and the plan throttle are in place before it answers
+		// anything: with CARLOS_ASSET_CACHE=1, the disk store under the data
+		// dir and the policy the edges file loop fills. Unarmed, or when the
+		// store will not open, the edge forwards as today.
+		armEdgeAssetCache(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e.EnableAssetCache)
 	}, edgeOpts...)
 
 	var seedErr error

@@ -47,8 +47,8 @@ func TestHomeMapParsesAssets(t *testing.T) {
 	if !ok {
 		t.Fatal("AssetsFor = false for a fresh published block")
 	}
-	want := HostAssets{Account: "abc", App: "shop", Paths: []string{"/_app/immutable/", "/assets/"}, Gen: "0123456789abcdef", At: goldenAt}
-	if got.Account != want.Account || got.App != want.App || got.Gen != want.Gen ||
+	want := HostAssets{Account: "abc", App: "shop", Paths: []string{"/_app/immutable/", "/assets/"}, Gen: "0123456789abcdef", At: goldenAt, Primary: "shop.example.com"}
+	if got.Account != want.Account || got.App != want.App || got.Gen != want.Gen || got.Primary != want.Primary ||
 		!got.At.Equal(want.At) || !slices.Equal(got.Paths, want.Paths) {
 		t.Fatalf("AssetsFor = %+v, want %+v", got, want)
 	}

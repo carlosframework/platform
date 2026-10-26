@@ -2,12 +2,10 @@ package console
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -136,26 +134,43 @@ func listOrNone(hosts []string) string {
 }
 
 // assetStatusView is one instance in the status reply (design §6): the
-// folders its channel's build declares, the opt-out, the generation in the
-// record, and the generation and at its home published in its edges file.
-// A purge is complete at the home when PublishedGen matches Gen.
+// folders its home publishes, the opt-out, the generation in the record,
+// and the generation and at its home published in its edges file. A purge
+// is complete at the home when PublishedGen matches Gen.
+//
+// PublishedUnknown says the console cannot tell what the instance's home
+// publishes: the edges files could not all be read or decoded, or edges
+// in different places would elect different homes for it. The CLI prints
+// EAC-26 in place of the folders and published columns.
+// It is not "publishes nothing": that is a readable winner with no block,
+// and leaves PublishedUnknown false and the columns empty. A console that
+// predates the field leaves it out, and a CLI that predates it prints the
+// empty columns it always printed.
 type assetStatusView struct {
-	Host         string   `json:"host"`
-	Paths        []string `json:"paths"`
-	Assets       string   `json:"assets"`
-	Gen          string   `json:"gen"`
-	PublishedGen string   `json:"published_gen,omitempty"`
-	PublishedAt  string   `json:"published_at,omitempty"`
+	Host             string   `json:"host"`
+	Paths            []string `json:"paths"`
+	Assets           string   `json:"assets"`
+	Gen              string   `json:"gen"`
+	PublishedGen     string   `json:"published_gen,omitempty"`
+	PublishedAt      string   `json:"published_at,omitempty"`
+	PublishedUnknown bool     `json:"published_unknown,omitempty"`
 }
 
 // handleAPIAssetsStatus answers per instance what `carlos assets status`
 // prints. Reads only: the records (the instance list's capped read) and the
-// edges files through readEdgesFiles. Every published column comes from one
-// place, the assets block of the host's WINNING home entry, chosen the way
-// an edge's home map chooses it (homeAssets): the folders, generation and at
-// an edge would use, or none when that entry publishes no block. The channel
-// head's declaration is not consulted: it says what a release asks for, not
-// what the home is serving (design §6).
+// edges files through readEdgesSnapshot. Every published column comes from
+// one place, the assets block of the host's WINNING home entry, elected the
+// way an edge's home map elects it (homeAssets): the
+// folders, generation and at an edge would use, or none when that entry
+// publishes no block. The channel head's declaration is not consulted: it
+// says what a release asks for, not what the home is serving (design §6).
+//
+// When the edges files cannot all be read or decoded, nobody can say which
+// entry wins for any host: an unread file may hold a higher stamp. Every
+// instance's published columns are then unknown (PublishedUnknown), never
+// "none". A host whose winner depends on where the edge stands (a box with
+// only a private address, which only its own region's edges can dial) is
+// unknown on its own.
 //
 // truncated is set when the listing stopped at the cap and also when it
 // skipped a record it could not read: either way an instance is missing
@@ -177,10 +192,11 @@ func (s *Server) handleAPIAssetsStatus(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: api assets status %s/%s: %d record(s) unreadable %v", acct.Sqid, app, len(skipped), skipped)
 		truncated = true
 	}
-	published := homeAssets(readEdgesFiles(ctx, s.cfg.Releases))
+	published, split, known := s.homeAssets(ctx, acct.Sqid, app)
 	out := make([]assetStatusView, 0, len(recs))
 	for _, rec := range recs {
-		v := assetStatusView{Host: rec.Host, Paths: []string{}, Assets: "on", Gen: rec.AssetGen}
+		v := assetStatusView{Host: rec.Host, Paths: []string{}, Assets: "on", Gen: rec.AssetGen,
+			PublishedUnknown: !known || split[rec.Host]}
 		if !rec.AssetsOn() {
 			v.Assets = "off"
 		}
@@ -196,64 +212,46 @@ func (s *Server) handleAPIAssetsStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"instances": out, "truncated": truncated})
 }
 
-// homeAssetsEntry is one host entry as the status door elects it: the
-// reader's Host plus what the edge's home map orders claims by
-// (internal/edge homemap.go's edgesHostView): the installation stamp, and
-// the lifetime pair and target a claims-off box publishes.
-type homeAssetsEntry struct {
-	edgesfile.Host
-	Stamp       int64  `json:"stamp"`
-	Incarnation uint64 `json:"incarnation"`
-	ServingSeq  uint64 `json:"serving_seq"`
-	TargetHost  string `json:"target_host"`
-}
-
-// homeAssets folds the edges files into host -> the assets block of the
-// entry an edge dials for it, nil when that entry publishes none. The
-// election is the edge's own (internal/edge homemap.go foldHomes and
-// dialBeats), rule for rule: only a home-role entry is a candidate; files
-// are taken in object-key order; a later entry takes the host when
-// edgesfile.DialBeats says so, the precedence the edge itself calls (a
-// route over an alias, then the stamp, then between unstamped entries the
-// lifetime pair, aliases only for one target); otherwise the first keeps
-// it. The winner's block is taken
-// whole, its absence included, so a losing box's newer block is never
-// reported as the home's. Left out on purpose are the parts of the fold
-// that depend on which edge is reading (its own box, and whether it has an
-// address to dial). A host entry that does not decode is skipped, as
-// readEdgesFiles skips a file.
-func homeAssets(files []edgesFilePlacementView) map[string]*edgesfile.HostAssets {
-	sorted := slices.Clone(files)
-	slices.SortStableFunc(sorted, func(a, b edgesFilePlacementView) int {
-		return strings.Compare(edgesfile.Key(a.Box), edgesfile.Key(b.Box))
-	})
-	won := map[string]homeAssetsEntry{}
-	for _, f := range sorted {
-		for host, raw := range f.Hosts {
-			var in homeAssetsEntry
-			if host == "" || json.Unmarshal(raw, &in) != nil || in.Role != edgesfile.RoleHome {
-				continue
-			}
-			prev, held := won[host]
-			if held && !homeAssetsBeats(in, prev) {
-				continue
-			}
-			won[host] = in
-		}
+// homeAssets reads the edges files and answers host -> the assets block of
+// the entry an edge dials for it, nil when that entry publishes none. The
+// election is edgesfile.ElectHomesForEveryReader: the edge's own election
+// (its HomeBeats and its Reader.Dial), made for an edge that dials public
+// addresses only and for an edge on each region network the files publish,
+// with region HA on. The console is no edge and has no reader context of
+// its own, so a host those readers disagree on is split: it has no single
+// home to report, and its published columns are unknown. A box no edge can
+// dial never wins, however high its stamp (#396). The winner's block is
+// taken whole, its absence included, so a losing box's newer block is
+// never reported as the home's.
+//
+// known is false when the answer cannot be trusted for any host: no store,
+// a listing that failed, a file under the prefix that could not be read or
+// parsed (the snapshot is not Complete), or a host entry that does not
+// decode. An edge decodes each file whole, so one bad entry costs it the
+// whole file, whose previous parse it carries forward; the console has
+// none to carry, and the unread file may hold the winning entry for any
+// host.
+func (s *Server) homeAssets(ctx context.Context, acct, app string) (blocks map[string]*edgesfile.HostAssets, split map[string]bool, known bool) {
+	if s.cfg.Releases == nil {
+		return nil, nil, false
 	}
-	out := make(map[string]*edgesfile.HostAssets, len(won))
+	snap, err := readEdgesSnapshot(ctx, s.cfg.Releases)
+	if err != nil {
+		log.Printf("console: api assets status %s/%s: could not list %s: %v", acct, app, edgesfile.Prefix, err)
+		return nil, nil, false
+	}
+	if !snap.Complete {
+		log.Printf("console: api assets status %s/%s: an edges file under %s could not be read, so every published column is unknown", acct, app, edgesfile.Prefix)
+		return nil, nil, false
+	}
+	won, split, err := edgesfile.ElectHomesForEveryReader(snap.Files)
+	if err != nil {
+		log.Printf("console: api assets status %s/%s: %v, so every published column is unknown", acct, app, err)
+		return nil, nil, false
+	}
+	blocks = make(map[string]*edgesfile.HostAssets, len(won))
 	for host, e := range won {
-		out[host] = e.Assets
+		blocks[host] = e.Assets
 	}
-	return out
-}
-
-// homeAssetsBeats is the edge's dialBeats over two home-role entries:
-// edgesfile.DialBeats, the edge's own precedence.
-func homeAssetsBeats(in, prev homeAssetsEntry) bool {
-	return edgesfile.DialBeats(in.dialOrder(), prev.dialOrder())
-}
-
-func (e homeAssetsEntry) dialOrder() edgesfile.DialOrder {
-	return edgesfile.DialOrder{Alias: e.Alias, Stamp: e.Stamp, Incarnation: e.Incarnation, ServingSeq: e.ServingSeq, TargetHost: e.TargetHost}
+	return blocks, split, true
 }

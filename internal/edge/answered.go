@@ -39,6 +39,10 @@ type outcome struct {
 	// (MarkWoke), so a request record can say which request woke the app.
 	// Requests that queued behind the same wake are not marked.
 	woke bool
+	// unbilled is set on an acknowledged home fill (assetcatch.go,
+	// markUnbilled): the far edge meters what it delivers, so the observer
+	// defer skips the usage meter for it and only for it.
+	unbilled bool
 	// guard is set when the hard and probe checks run for this request
 	// (guard.go), and holds their verdict once one matched. nil means the
 	// guard is off for it: a door caller, a request a tunnel delivered (the

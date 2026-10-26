@@ -5287,6 +5287,10 @@ type apiAssetsStatus struct {
 		Gen          string   `json:"gen"`
 		PublishedGen string   `json:"published_gen"`
 		PublishedAt  string   `json:"published_at"`
+		// PublishedUnknown: the console could not read the edges files, so
+		// the published columns are unknown, not empty. Absent from a
+		// console that predates it.
+		PublishedUnknown bool `json:"published_unknown"`
 	} `json:"instances"`
 	Truncated bool `json:"truncated"`
 }
