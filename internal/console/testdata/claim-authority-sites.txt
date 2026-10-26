@@ -147,6 +147,3 @@ claim_loss_pages.go|pageClaimLossesAt|s.store.db.ExecContext(ctx, `INSERT INTO c
 claim_loss_pages.go|pageClaimLossesAt|s.store.db.QueryRowContext(ctx, `SELECT last_key FROM claim_loss_pages WHERE rule = 'scan'`)
 store_gate.go|OpenGated|s.db.Exec(`ALTER TABLE claim_loss_pages ADD COLUMN last_key TEXT NOT NULL DEFAULT ''`)
 awsregionmetric.go|capacityPublisherFromEnv|cloudwatch.NewFromConfig(cfg, func(o *cloudwatch.Options) { o.Region = awsRegion })
-enrollpass.go|startEnrollPass|newAutoEnroller(s.cfg.ClaimAuthority, members)
-enrollpass.go|startEnrollPass|runEnrollPass(ctx, e, enrollPassInterval, log.Printf)
-enrollpass.go|runEnrollPass|e.EnrollPass(ctx)

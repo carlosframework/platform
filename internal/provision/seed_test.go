@@ -623,3 +623,27 @@ func TestSeedUnfinished(t *testing.T) {
 		}
 	}
 }
+
+// Final review F3: SetRecordRegion refuses to move an HA record, under its
+// CAS (region HA P1a: no offline move into or out of an HA host yet). A
+// write that leaves the region as it is moves nothing and is let through.
+func TestSetRecordRegionRefusesAnHARecord(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	rec := Record{Schema: 1, Host: "canary.example.com", Slug: "canary", App: "shop", Account: "bae",
+		Region: "ie", Channel: "stable", CreatedAt: time.Date(2026, 10, 26, 9, 0, 0, 0, time.UTC), HA: true}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	err := SetRecordRegion(ctx, s, rec.Account, rec.App, rec.Host, "fleet/pi")
+	var ha *HAMoveError
+	if !errors.Is(err, ErrMoveConflict) || !errors.As(err, &ha) || ha.Region != "ie" {
+		t.Fatalf("err = %v, want an HA move conflict naming ie", err)
+	}
+	if got, err := GetRecord(ctx, s, rec.Account, rec.App, rec.Host); err != nil || got.Region != "ie" || !got.HA {
+		t.Fatalf("a refused re-home wrote: %+v, %v", got, err)
+	}
+	if err := SetRecordRegion(ctx, s, rec.Account, rec.App, rec.Host, rec.Region); err != nil {
+		t.Fatalf("a write that keeps the region: %v", err)
+	}
+}

@@ -47,9 +47,9 @@ var otherBucketOpeners = map[string]openerEntry{
 	"internal/host/seedwiring.go:seedDataOpener":                      {"this region's data bucket, where seeds/ lives", 1},
 	"internal/host/relocatepass.go:productionRelocationRuntimeInputs": {"relocation files store: the data bucket, manifests under moves/ prefixes", 1},
 	"internal/host/relocatepass.go:registerRelocationSource":          {"relocation files store: the data bucket, manifests under moves/ prefixes", 1},
-	"internal/host/claimfiles.go:newProductionFilesStore":             {"claim files manifests: the data bucket, moves/ prefixes", 1},
 	"internal/hostfence/writer.go:OpenRootFenceStore":                 {"fence writer: the fence bucket, written under its own scoped role", 1},
 	"internal/lease/execution_store.go:ExecutionStore":                {"execution/build state: the hibernate and claim data bucket, keyed by host prefix", 1},
+	"internal/lease/endpoint.go:NewFilesStore":                        {"per-instance files store: the data/hibernate bucket, a host's published files under its hibernate prefix (files/0/), not the deployment bucket", 1},
 	"internal/status/dryrun.go:DryRun":                                {"status dry run: a throwaway scratch directory, not a deployment", 1},
 }
 

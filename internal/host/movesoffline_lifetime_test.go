@@ -103,7 +103,7 @@ func syntheticReadyPublication(t *testing.T, box string, pair registry.Pair) []b
 	t.Helper()
 	reg := edgesTestRegistry(t)
 	lifetimeRow(t, reg, offHost, pair.Incarnation, pair.ServingSeq)
-	body, _ := publishLifetimes(t, reg, box, nil, true)
+	body, _ := publishLifetimes(t, reg, box, true)
 	requirePublished(t, "the synthetic publication", body, pair)
 	return body
 }

@@ -1,0 +1,190 @@
+package lease
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	lss3 "github.com/benbjohnson/litestream/s3"
+
+	"github.com/carlosframework/platform/internal/hafresh"
+)
+
+// RefusedError is an HA acquire's refusal (hafresh.DecideAcquire's
+// reasons, or "leftover data" for a first wake over a non-empty prefix).
+// Nothing was written.
+type RefusedError struct{ Reason string }
+
+func (e *RefusedError) Error() string { return "lease: HA acquire refused: " + e.Reason }
+
+// ReasonLeftoverData refuses the first wake of an HA host (no lock) whose
+// prefix already holds something.
+const ReasonLeftoverData = "leftover data"
+
+// ErrNoSelf refuses an HA acquire before SetSelf: an HA lock's owner must
+// name the box.
+var ErrNoSelf = errors.New("lease: no box identity set; HA acquire refused")
+
+// AcquireHA is the acquire for HA hosts, and the only one: it never falls
+// back to litestream's AcquireLease or to the legacy path.
+//
+//  0. A pending obligation for this key is retried first (one PUT). If it
+//     fails, that *ObligationError is returned and nothing is read.
+//  1. The lock is read with its ETag and classified (hafresh.DecideAcquire).
+//  2. Absent: the prefix must be empty (PrefixEmpty), else *RefusedError
+//     "leftover data"; then a create, If-None-Match: *.
+//  3. A marker, or this box's expired lock with Proofs.SameBoxEmpty: a
+//     take, If-Match the ETag classified, generation+1, the HA owner.
+//  4. Held: *HeldError. Refused: *RefusedError. Nothing written.
+//  5. A lost condition re-reads and reclassifies, at most three rounds.
+//
+// The renewer starts from the write's own send time. If the safe deadline
+// has passed by the time the write is acknowledged, the lease is released
+// at once through the unclean marker, never a DELETE. base (box, instance
+// id, lifetime) is kept for the handle's unclean releases; an empty box or
+// instance id is this box's own.
+//
+// The budget: a marker or same-box wake is 1 GET and 1 PUT; a first wake
+// 1 GET, 1 LIST (max-keys 1) and 1 PUT.
+func AcquireHA(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs) (*Held, error) {
+	return acquireHATTL(ctx, bucket, prefix, region, base, p, LeaseTTL)
+}
+
+func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration) (*Held, error) {
+	if !obligationStoreSet() {
+		return nil, ErrNoObligationStore
+	}
+	s := self.Load()
+	if s == nil || s.Ref == "" {
+		return nil, ErrNoSelf
+	}
+	me := *s
+	key, err := lockKey(bucket, prefix)
+	if err != nil {
+		return nil, err
+	}
+	loc := strings.TrimSuffix(prefix, "/")
+	began := time.Now()
+	client, region, err := newLeaserClient(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+	if e := pendingFor(bucket, key); e != nil {
+		if err := settle(ctx, e); err != nil {
+			return nil, fmt.Errorf("acquire HA lease: settle the owed release first: %w", err)
+		}
+	}
+
+	leaser := lss3.NewLeaser()
+	leaser.SetClient(client)
+	leaser.Bucket = bucket
+	leaser.Path = loc
+	leaser.TTL = ttl
+	leaser.Owner = hafresh.OwnerFor(me, os.Getpid(), true) // renewals keep it
+	lease, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, func(v hafresh.View) error {
+		d := hafresh.DecideAcquire(v, me, time.Now(), p)
+		switch d.Action {
+		case hafresh.ActCreate:
+			empty, err := prefixEmpty(ctx, client, bucket, loc)
+			if err != nil {
+				return err
+			}
+			if !empty {
+				return &RefusedError{Reason: ReasonLeftoverData}
+			}
+			return nil
+		case hafresh.ActTake:
+			return nil
+		case hafresh.ActHeld:
+			return &HeldError{Owner: v.Lock.Owner, ExpiresAt: v.Lock.ExpiresAt}
+		default:
+			return &RefusedError{Reason: d.Reason}
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("acquire HA lease: %w", err)
+	}
+	if base.Box == "" {
+		base.Box = me.Ref
+	}
+	if base.IID == "" {
+		base.IID = me.IID
+	}
+	base.V = 1
+	rn := startRenewer(leaser, lease, started, marginForTTL(ttl))
+	if err := rn.Err(); err != nil {
+		// A late acknowledgement: the lock is ours, the deadline is not.
+		// Let it go through the marker, on its own budget.
+		cur := rn.stop()
+		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return nil, errors.Join(fmt.Errorf("acquire HA lease: %w", err), releaseWithMarker(relCtx, leaser, region, cur, uncleanMarker(base, 0)))
+	}
+	log.Printf("lease: %s: HA lease acquired in %s (%s)", prefix, time.Since(began).Round(time.Millisecond), viewWord(view))
+	return &Held{leaser: leaser, region: region, rn: rn, ha: true, view: view, base: base}, nil
+}
+
+func viewWord(v hafresh.View) string {
+	switch {
+	case v.Absent:
+		return "first wake"
+	case v.Lock.Release != nil && v.Lock.Release.Clean:
+		return "clean marker"
+	case v.Lock.Release != nil:
+		return "unclean marker"
+	}
+	return "same-box takeover"
+}
+
+// HA reports whether the handle holds an HA lease (AcquireHA).
+func (h *Held) HA() bool { return h.ha }
+
+// View is the lock exactly as AcquireHA classified it before its take:
+// the release marker it took over, or Absent on a first wake. It is never
+// re-read, and never the lock the take wrote. Zero for a legacy handle.
+func (h *Held) View() hafresh.View { return h.view }
+
+// ReadLock reads s3://bucket/<prefix>/lock.json with its ETag, through the
+// client Acquire builds. Only S3's NoSuchKey is Absent.
+func ReadLock(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+	key, err := lockKey(bucket, prefix)
+	if err != nil {
+		return hafresh.View{}, err
+	}
+	client, _, err := newLeaserClient(ctx, region)
+	if err != nil {
+		return hafresh.View{}, err
+	}
+	return readView(ctx, client, bucket, key)
+}
+
+// PrefixEmpty reports whether nothing at all is stored under prefix/: one
+// ListObjectsV2, max-keys 1.
+func PrefixEmpty(ctx context.Context, bucket, prefix, region string) (bool, error) {
+	if _, err := lockKey(bucket, prefix); err != nil {
+		return false, err
+	}
+	client, _, err := newLeaserClient(ctx, region)
+	if err != nil {
+		return false, err
+	}
+	return prefixEmpty(ctx, client, bucket, strings.TrimSuffix(prefix, "/"))
+}
+
+type lister interface {
+	ListObjectsV2(ctx context.Context, params *awss3.ListObjectsV2Input, optFns ...func(*awss3.Options)) (*awss3.ListObjectsV2Output, error)
+}
+
+func prefixEmpty(ctx context.Context, client lister, bucket, loc string) (bool, error) {
+	out, err := client.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(loc + "/"), MaxKeys: aws.Int32(1)})
+	if err != nil {
+		return false, fmt.Errorf("lease: list %s/: %w", loc, err)
+	}
+	return len(out.Contents) == 0 && aws.ToInt32(out.KeyCount) == 0 && !aws.ToBool(out.IsTruncated), nil
+}

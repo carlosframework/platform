@@ -1,0 +1,10 @@
+# rule outcome reason. Read by mutate.sh: a rule listed `missed` is not
+# expected to be caught alone, by the random sweep or by its witness
+# (witness_test.go), and is reported EXPECTED-MISS; the sweep fails if it
+# is caught (the expectation is stale). A rule listed `rare N` is reached
+# by the random sweep only at N seeds or more; below N its miss is
+# expected.
+#
+# No rule is listed: every rule in rules_test.go is caught alone, by the
+# random sweep and by its own witness (TestWitnessRulesKnown requires one
+# witness per rule).

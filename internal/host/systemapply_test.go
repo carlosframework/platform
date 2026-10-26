@@ -1840,8 +1840,9 @@ func TestBootRecoveryUsesTheArmedFloorOffline(t *testing.T) {
 }
 
 // decidePrev learns carlos.prev's version and judges it before the journal
-// is written. The proof of "before": region HA defers this install at the
-// step just ahead of the journal, and the two files are already there.
+// is written. The proof of "before": a pending root participation record
+// defers this install at the step just ahead of the journal (the ledger
+// refuses the update begun there), and the two files are already there.
 func TestDecidePrevWritesTheSidecarAndVerdictBeforeTheJournal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1860,8 +1861,10 @@ func TestDecidePrevWritesTheSidecarAndVerdictBeforeTheJournal(t *testing.T) {
 			}
 			// A verdict from an earlier judgement must not outlive this one.
 			writeFileDurable(filepath.Join(f.a.optDir, moves.PrevAllowedFile), []byte("v0.30.0\n"), 0o644)
-			f.a.regionHA = true
-			os.MkdirAll(filepath.Join(f.a.dataDir, hostexecDir, "op-9"), 0o755)
+			f.a.participation = updateParticipationFixture(t)
+			if err := f.a.participation.State.Write("shop.example.json", []byte("{\"Schema\":1,\"Status\":\"pending\"}")); err != nil {
+				t.Fatal(err)
+			}
 			if err := f.a.Run(context.Background(), false); err != nil {
 				t.Fatal(err)
 			}

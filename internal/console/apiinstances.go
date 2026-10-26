@@ -1808,6 +1808,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel, lifetime: lifetime}, *req.Import)
 		return
 	}
+	// Born HA (region HA P1a): only here, after the seed doors above have
+	// taken their records, so a seed or an import is never stamped.
+	rec.HA = s.shouldStampHA(rec)
 	// A fresh budget for the write and its rollback: validation and the
 	// rail's listings may have spent most of the original one.
 	cancel()

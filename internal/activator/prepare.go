@@ -77,19 +77,29 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 	var keyLayer instancekey.Layer // the layer env's key came from, read with it (ruling 29)
 	switch role {
 	case instancectl.RoleRun, instancectl.RoleSeed:
+		// An HA host's secrets: the mint decision inside both producers,
+		// and the launch's env captured once, published and acknowledged,
+		// and handed to the launch as captured (hasecrets.go). prepareAt
+		// has no ctx of its own: haSecretsBudget bounds the manifest read
+		// and the publish, and configReadTimeout the key's bucket read.
+		hctx, cancel := context.WithTimeout(context.Background(), haSecretsBudget)
+		defer cancel()
+		if haLaunchHooks.afterGate != nil {
+			haLaunchHooks.afterGate()
+		}
 		// p.dataDir is the instance directory here, tenant-writable ground
 		// (design §3.2), so the token file is minted and read through
 		// instancefs rather than a plain path-based open.
-		if err := EnsureAdminTokenBeneath(p.dataDir, rt.Host+".env"); err != nil {
+		if err := b.ensureAdminTokenFor(hctx, rt, p); err != nil {
 			return p, nil, nil, nil, instancekey.LayerNone, fmt.Errorf("admin token for %s: %w", rt.Host, err)
 		}
 		steps.mark(time.Now(), "admin token")
-		if _, err := b.ensureInstanceKeyFor(context.Background(), rt, p); err != nil { // prepareAt has no ctx to bound the mint's bucket read; configReadTimeout does
+		if _, err := b.ensureInstanceKeyFor(hctx, rt, p); err != nil {
 			return p, nil, nil, nil, instancekey.LayerNone, fmt.Errorf("instance key for %s: %w", rt.Host, err)
 		}
 		steps.mark(time.Now(), "instance key")
 		var err error
-		env, keyLayer, err = b.instanceEnvLayer(rt)
+		env, keyLayer, err = b.launchEnvLayer(hctx, rt)
 		if err != nil {
 			return p, nil, nil, nil, instancekey.LayerNone, err
 		}

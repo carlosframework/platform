@@ -30,13 +30,12 @@ func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 		{[]string{"layout", "migrate", "--box", "x"}, "layout", "router", 3},
 		{[]string{"layout", "revert", "--force", "--yes"}, "layout", "router", 3},
 		{[]string{"layout", "status"}, "layout", "router", 1},
-		// Region HA joining (spec 2 §5): host-env is a family; join and
-		// install-channel take no arguments.
+		// Region HA (spec 2 §5): host-env is a family; install-channel
+		// takes no arguments.
 		{[]string{"host-env", "write", "--deployment", "flagship", "--region", "ie"}, "host-env", "router", 5},
 		{[]string{"install-channel"}, "install-channel", "router", 0},
 		// lifetimes is a family: cutover and its flag stay in rest.
 		{[]string{"lifetimes", "cutover", "--no-wait"}, "lifetimes", "router", 2},
-		{[]string{"join"}, "join", "router", 0},
 		{[]string{}, "", "router", 0},
 		{[]string{"router"}, "", "router", 0},
 	}
@@ -330,5 +329,12 @@ func TestPrintSystemStatusSaysWhenBootstrapLags(t *testing.T) {
 				t.Fatalf("output lacks %q:\n%s", tc.want, out)
 			}
 		})
+	}
+}
+
+// Region HA P1a Task 2: carlos system join is gone with joining mode.
+func TestSystemJoinVerbGone(t *testing.T) {
+	if v, _, _ := systemVerb([]string{"join"}); v != "" {
+		t.Fatalf("join still a verb: %q", v)
 	}
 }

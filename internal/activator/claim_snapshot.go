@@ -104,13 +104,15 @@ func (b *ExecBackend) EnsureClaimAdminToken(ctx context.Context, rt registry.Rou
 	if authorize == nil {
 		return hostwrite.ErrUnavailable
 	}
+	// An HA host's mint decision is inside both producers below
+	// (haMintGuard, hasecrets.go).
 	paths := b.pathsFor(rt)
 	return authorize(ctx, func() error {
 		// Only a missing token is minted: one the rendered configuration
 		// supplies is the one the launch delivers, and a second one in the
 		// own file would shadow it.
 		if vars["CARLOS_ADMIN_TOKEN"] == "" {
-			if err := ensureAdminTokenAt(paths, rt.Host+".env"); err != nil {
+			if err := b.ensureAdminTokenFor(ctx, rt, paths); err != nil {
 				return err
 			}
 		}

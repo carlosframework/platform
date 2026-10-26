@@ -1,0 +1,376 @@
+// Package locktest is an in-process S3 endpoint for lease tests: one
+// bucket of plain (unversioned) objects, served path-style over HTTP on
+// 127.0.0.1, with ETags, conditional PUT and DELETE (If-Match,
+// If-None-Match: *), ListObjectsV2, a request log, fault injection and a
+// hook before each write.
+//
+// It imports nothing from the platform, so package lease's own tests, as
+// well as anyone else's, can use it without an import cycle (leasetest
+// imports lease, so lease's in-package tests cannot import leasetest).
+package locktest
+
+import (
+	"crypto/md5"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// FixtureBucket is the one bucket a LockFixture serves.
+const FixtureBucket = "locks"
+
+type object struct {
+	body     []byte
+	etag     string // quoted, as S3 sends it
+	modified time.Time
+}
+
+// LockFixture is the endpoint and its state. Its methods are safe to call
+// from any goroutine, hooks included.
+type LockFixture struct {
+	Bucket string // the bucket to pass to lease.Acquire
+	URL    string // the endpoint, also in CARLOS_S3_ENDPOINT
+
+	mu          sync.Mutex
+	objects     map[string]object
+	log         []string
+	seen        map[string]int         // verb -> requests served so far
+	failAt      map[string]map[int]int // verb -> request number -> status
+	failWhen    []matchFault
+	beforeWrite func(method, key string)
+	afterWrite  func(method, key string)
+}
+
+// matchFault fails the next request of verb whose key and body match.
+type matchFault struct {
+	verb   string
+	status int
+	match  func(key string, body []byte) bool
+}
+
+// NewLockFixture starts the endpoint for the test's life and points the
+// AWS SDK and the lease package at it: static test credentials, no shared
+// config or IMDS, and CARLOS_S3_ENDPOINT. It uses t.Setenv, so the test
+// cannot run in parallel.
+func NewLockFixture(t testing.TB) *LockFixture {
+	t.Helper()
+	f := &LockFixture{Bucket: FixtureBucket, objects: map[string]object{}, seen: map[string]int{}, failAt: map[string]map[int]int{}}
+	srv := httptest.NewServer(http.HandlerFunc(f.serve)) // 127.0.0.1 only
+	t.Cleanup(srv.Close)
+	f.URL = srv.URL
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "test-key", "AWS_SECRET_ACCESS_KEY": "test-secret", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_EC2_METADATA_DISABLED": "true", "AWS_CONFIG_FILE": "/nonexistent", "AWS_SHARED_CREDENTIALS_FILE": "/nonexistent",
+		"CARLOS_S3_ENDPOINT": srv.URL,
+	} {
+		t.Setenv(k, v)
+	}
+	return f
+}
+
+// lockKey is where lease keeps a prefix's lock.
+func lockKey(prefix string) string {
+	if prefix == "" {
+		return "lock.json"
+	}
+	return prefix + "/lock.json"
+}
+
+// PutLock stores body as prefix's lock.json, unconditionally and without
+// a log entry: the test's own setup, not a request.
+func (f *LockFixture) PutLock(prefix string, body []byte) { f.PutObject(lockKey(prefix), body) }
+
+// PutObject stores body at key, as PutLock does.
+func (f *LockFixture) PutObject(key string, body []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.storeLocked(key, body)
+}
+
+// LockBody is prefix's lock.json as stored now, nil when there is none.
+func (f *LockFixture) LockBody(prefix string) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.objects[lockKey(prefix)]
+	if !ok {
+		return nil
+	}
+	return append([]byte(nil), o.body...)
+}
+
+// LockOwner is the "owner" field of prefix's lock.json, "" when there is
+// no lock or it is not JSON.
+func (f *LockFixture) LockOwner(prefix string) string {
+	var l struct {
+		Owner string `json:"owner"`
+	}
+	_ = json.Unmarshal(f.LockBody(prefix), &l)
+	return l.Owner
+}
+
+// Requests is every request served, in order: "GET key", "HEAD key",
+// "PUT key", "DELETE key" or "LIST prefix". A request a fault failed is
+// listed too. The SDK retries 5xx answers by itself, so a retried request
+// appears once per attempt.
+func (f *LockFixture) Requests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.log...)
+}
+
+// FailNext fails the next request of verb ("GET", "HEAD", "PUT", "DELETE"
+// or "LIST") with status, before it touches any object.
+func (f *LockFixture) FailNext(verb string, status int) { f.FailNth(verb, 1, status) }
+
+// FailNth fails the n-th request of verb from now (n from 1) with status.
+func (f *LockFixture) FailNth(verb string, n int, status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failAt[verb] == nil {
+		f.failAt[verb] = map[int]int{}
+	}
+	f.failAt[verb][f.seen[verb]+n] = status
+}
+
+// BeforeWrite runs hook before each PUT or DELETE is applied, after it is
+// logged and before its condition is checked, with no lock held: a hook
+// may change the store (PutLock) to stage a race.
+func (f *LockFixture) BeforeWrite(hook func(method, key string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeWrite = hook
+}
+
+// FailNextMatching fails the next request of verb whose key and body
+// match with status, before it touches any object. Unlike FailNext it
+// does not count requests, so a request it does not match (a lease
+// renewal, say) cannot use it up.
+func (f *LockFixture) FailNextMatching(verb string, status int, match func(key string, body []byte) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failWhen = append(f.failWhen, matchFault{verb: verb, status: status, match: match})
+}
+
+// AfterWrite runs hook after each PUT or DELETE has been decided (applied,
+// or refused by its condition) and before its answer is sent, with no
+// lock held: a hook that sleeps makes a write land on time and its
+// acknowledgement arrive late. A request a fault failed does not run it.
+func (f *LockFixture) AfterWrite(hook func(method, key string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.afterWrite = hook
+}
+
+func (f *LockFixture) storeLocked(key string, body []byte) object {
+	sum := md5.Sum(body)
+	o := object{body: append([]byte(nil), body...), etag: `"` + hex.EncodeToString(sum[:]) + `"`, modified: time.Now().UTC()}
+	f.objects[key] = o
+	return o
+}
+
+func s3error(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	io.WriteString(w, "<Error><Code>"+code+"</Code><Message>"+code+"</Message></Error>")
+}
+
+func codeFor(status int) string {
+	switch status {
+	case http.StatusPreconditionFailed:
+		return "PreconditionFailed"
+	case http.StatusNotFound:
+		return "NoSuchKey"
+	case http.StatusForbidden:
+		return "AccessDenied"
+	case http.StatusConflict:
+		return "ConditionalRequestConflict"
+	case http.StatusServiceUnavailable:
+		return "SlowDown"
+	default:
+		return "InternalError"
+	}
+}
+
+func etagMatches(o object, header string) bool {
+	return strings.Trim(o.etag, `"`) == strings.Trim(header, `"`)
+}
+
+func (f *LockFixture) serve(w http.ResponseWriter, r *http.Request) {
+	bucket, rawKey, _ := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
+	key, err := url.PathUnescape(rawKey)
+	if err != nil {
+		s3error(w, http.StatusBadRequest, "InvalidURI")
+		return
+	}
+	q := r.URL.Query()
+	verb, subject := r.Method, key
+	if r.Method == http.MethodGet && key == "" {
+		verb, subject = "LIST", q.Get("prefix")
+	}
+	var body []byte
+	if r.Method == http.MethodPut {
+		if body, err = io.ReadAll(r.Body); err != nil {
+			s3error(w, http.StatusBadRequest, "IncompleteBody")
+			return
+		}
+	}
+
+	f.mu.Lock()
+	f.log = append(f.log, verb+" "+subject)
+	f.seen[verb]++
+	status, failing := f.failAt[verb][f.seen[verb]]
+	delete(f.failAt[verb], f.seen[verb])
+	if !failing {
+		for i, m := range f.failWhen {
+			if m.verb == verb && m.match(key, body) {
+				status, failing = m.status, true
+				f.failWhen = append(f.failWhen[:i:i], f.failWhen[i+1:]...)
+				break
+			}
+		}
+	}
+	hook, after := f.beforeWrite, f.afterWrite
+	f.mu.Unlock()
+	if failing {
+		s3error(w, status, codeFor(status))
+		return
+	}
+	if bucket != f.Bucket {
+		s3error(w, http.StatusNotFound, "NoSuchBucket")
+		return
+	}
+	write := r.Method == http.MethodPut || r.Method == http.MethodDelete
+	if hook != nil && write {
+		hook(r.Method, key)
+	}
+	if after != nil && write {
+		// Deferred before the unlock, so it runs after it: the write is
+		// applied and visible, and the answer waits for the hook.
+		defer after(r.Method, key)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, exists := f.objects[key]
+	switch {
+	case verb == "LIST":
+		f.listLocked(w, q)
+	case (r.Method == http.MethodGet || r.Method == http.MethodHead) && key != "":
+		if !exists {
+			s3error(w, http.StatusNotFound, "NoSuchKey")
+			return
+		}
+		w.Header().Set("ETag", cur.etag)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Last-Modified", cur.modified.Format(http.TimeFormat))
+		w.Header().Set("Content-Length", strconv.Itoa(len(cur.body)))
+		if r.Method == http.MethodGet {
+			w.Write(cur.body)
+		}
+	case r.Method == http.MethodPut && key != "":
+		// S3's conditional writes: If-None-Match: * refuses a present
+		// key with 412; If-Match answers 404 for an absent key and 412
+		// for another ETag.
+		if r.Header.Get("If-None-Match") == "*" && exists {
+			s3error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+			return
+		}
+		if m := r.Header.Get("If-Match"); m != "" {
+			if !exists {
+				s3error(w, http.StatusNotFound, "NoSuchKey")
+				return
+			}
+			if !etagMatches(cur, m) {
+				s3error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+				return
+			}
+		}
+		o := f.storeLocked(key, body)
+		w.Header().Set("ETag", o.etag)
+	case r.Method == http.MethodDelete && key != "":
+		if m := r.Header.Get("If-Match"); m != "" {
+			if !exists {
+				s3error(w, http.StatusNotFound, "NoSuchKey")
+				return
+			}
+			if !etagMatches(cur, m) {
+				s3error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+				return
+			}
+		}
+		delete(f.objects, key)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		s3error(w, http.StatusNotImplemented, "NotImplemented")
+	}
+}
+
+type listContents struct {
+	Key          string
+	LastModified string
+	ETag         string
+	Size         int
+}
+
+type listResult struct {
+	XMLName               xml.Name `xml:"ListBucketResult"`
+	Name                  string
+	Prefix                string
+	MaxKeys               int
+	KeyCount              int
+	IsTruncated           bool
+	NextContinuationToken string `xml:",omitempty"`
+	Contents              []listContents
+}
+
+// listLocked is ListObjectsV2: keys under prefix in order, at most
+// max-keys (default 1000), resuming after continuation-token or
+// start-after.
+func (f *LockFixture) listLocked(w http.ResponseWriter, q url.Values) {
+	prefix := q.Get("prefix")
+	max := 1000
+	if s := q.Get("max-keys"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			s3error(w, http.StatusBadRequest, "InvalidArgument")
+			return
+		}
+		max = n
+	}
+	after := q.Get("start-after")
+	if c := q.Get("continuation-token"); c != "" {
+		after = c
+	}
+	var keys []string
+	for k := range f.objects {
+		if strings.HasPrefix(k, prefix) && k > after {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	res := listResult{Name: f.Bucket, Prefix: prefix, MaxKeys: max}
+	if len(keys) > max {
+		keys, res.IsTruncated = keys[:max], true
+		if max > 0 {
+			res.NextContinuationToken = keys[max-1]
+		}
+	}
+	for _, k := range keys {
+		o := f.objects[k]
+		res.Contents = append(res.Contents, listContents{Key: k, LastModified: o.modified.Format(time.RFC3339), ETag: o.etag, Size: len(o.body)})
+	}
+	res.KeyCount = len(res.Contents)
+	w.Header().Set("Content-Type", "application/xml")
+	io.WriteString(w, xml.Header)
+	xml.NewEncoder(w).Encode(res)
+}

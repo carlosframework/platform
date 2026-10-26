@@ -413,7 +413,7 @@ func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
-	if s.refuseSeedMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseHAMove(w, rec) {
 		return
 	}
 	// A replica is refused at the request only (G14): moveGate also fronts
@@ -569,7 +569,7 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	if s.refuseSeedMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseHAMove(w, rec) {
 		return
 	}
 	// Host-claim consoles start the move under the app's admission: the

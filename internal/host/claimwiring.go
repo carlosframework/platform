@@ -10,7 +10,6 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
-	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/schedule"
 )
@@ -94,16 +93,8 @@ func (w *ClaimWiring) startRegional(ctx context.Context, serial <-chan struct{},
 	workerCtx, cancel := context.WithCancel(ctx)
 	w.cancel = cancel
 	w.joined = make(chan struct{})
-	// The load balancer's hosting condition (region HA spec 2 §5, §6) is
-	// this process's mode, as RunAgent's gate chose it (agentHosting):
-	// the claim agent of an enrolled box with an armed guard. It is set
-	// before the worker starts and cleared when the worker ends, so a box
-	// whose claim worker has stopped never answers healthy.
-	hosting := agentHosting.Load()
-	lbhealth.Default.SetHosting(hosting)
 	go func() {
 		defer close(w.joined)
-		defer lbhealth.Default.SetHosting(false)
 		w.Providers.Regional.Loop(workerCtx, serial, report)
 	}()
 	return nil

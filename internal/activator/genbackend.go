@@ -228,6 +228,9 @@ func (a *Service) SetLiveExecGate(gate func(rt registry.Route, build string) err
 // whose generation path would not fit a unix socket path is handled the
 // same way (genLayout, rev 19 rule 4).
 func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error) {
+	if err := b.haSpawnGate(rt); err != nil {
+		return g, nil, err
+	}
 	if g.Tier == (cgroup.Limit{}) {
 		g.Tier = b.GenTier(rt, g.Build)
 	}
@@ -432,6 +435,9 @@ type SidecarGenStarter interface {
 // the start, and after a fallback the live link names a build the instance
 // is not serving. The supervisor retries with its backoff.
 func (b *ExecBackend) StartSidecarGen(ctx context.Context, rt registry.Route, g Gen) (Proc, error) {
+	if err := b.haSpawnGate(rt); err != nil {
+		return nil, err
+	}
 	p := b.pathsFor(rt)
 	switch p.layout {
 	case LayoutNested:

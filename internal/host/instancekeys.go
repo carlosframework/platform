@@ -82,7 +82,17 @@ func (g keyBackfillInSlot) BackfillInstanceKey(ctx context.Context, rt registry.
 		case fresh == nil || !instanceKeyRoute(*fresh):
 			err = fmt.Errorf("%w: its row changed after the backfill listed it", errInstanceKeyRowSkipped)
 		default:
-			got, err = g.keys.BackfillInstanceKey(ctx, *fresh)
+			// An HA host's secrets are minted only on its launch, behind the
+			// mint gate, and published before it starts (region HA P1a).
+			ha, herr := haRoute(ctx, g.keys, *fresh)
+			switch {
+			case herr != nil:
+				err = fmt.Errorf("classify it: %w", herr)
+			case ha:
+				err = fmt.Errorf("%w: a high availability host's key is minted at its launch", errInstanceKeyRowSkipped)
+			default:
+				got, err = g.keys.BackfillInstanceKey(ctx, *fresh)
+			}
 		}
 		return "", nil
 	})
@@ -90,6 +100,17 @@ func (g keyBackfillInSlot) BackfillInstanceKey(ctx context.Context, rt registry.
 		return activator.InstanceKeyFailed, fmt.Errorf("%w: an operation holds it (%v)", errInstanceKeyRowSkipped, serr)
 	}
 	return got, err
+}
+
+// haRoute is the box's one HA classification of rt (activator's IsHA),
+// asked of c when it can answer, else the row's sticky mark.
+func haRoute(ctx context.Context, c any, rt registry.Route) (bool, error) {
+	if h, ok := c.(interface {
+		IsHA(context.Context, registry.Route) (bool, error)
+	}); ok {
+		return h.IsHA(ctx, rt)
+	}
+	return rt.HA, nil
 }
 
 // instanceKeyRoute selects the rows the backfill writes for: ready,

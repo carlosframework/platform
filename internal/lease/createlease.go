@@ -16,18 +16,18 @@ import (
 )
 
 // errLockPresent is createLease's answer when a lock object exists, live or
-// expired: litestream's AcquireLease decides it, as it always has.
+// expired: takeLegacy (legacytake.go) classifies it.
 var errLockPresent = errors.New("lease: a lock is present")
 
 // createLease is litestream's AcquireLease for the common case, the lock
 // absent (a release deletes it), in one round trip instead of two. It
 // writes what AcquireLease writes for an absent lock: generation 1, the
-// leaser's owner, now plus its TTL, the same JSON and content type, and the
+// leaser's owner (currentOwner, which AcquireTTL set), now plus its TTL, the same JSON and content type, and the
 // same create-only condition (If-None-Match: *). So the lock it leaves, and
 // what a reader of it decides, are AcquireLease's. A 412 means a lock is
-// there, and errLockPresent hands the decision back to AcquireLease (the
-// takeover of an expired lock, the refusal of a live one). Any other error
-// is the acquire's, as AcquireLease's own write failing would be.
+// there, and errLockPresent hands the decision to takeLegacy (the
+// takeover of an expired lock, the refusal of a live or HA-format one).
+// Any other error is the acquire's.
 func createLease(ctx context.Context, client *awss3.Client, l *lss3.Leaser) (*litestream.Lease, error) {
 	lease := &litestream.Lease{Generation: 1, ExpiresAt: time.Now().Add(l.TTL), Owner: l.Owner}
 	data, err := json.Marshal(lease)

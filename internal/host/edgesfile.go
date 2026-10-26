@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
-	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -503,10 +502,11 @@ func boxAddrs(read func() ([]netip.Prefix, error)) []string {
 // not tell what this box holds (region HA on). Nothing has been written.
 var errBoxAddressesUnknown = errors.New("edges file: the box's addresses could not be read")
 
-// edgesFileWriteClaims is edgesFileWrite with the claim reader region HA
-// adds (edgesclaims.go), the lifetimes switch, the asset-cache policy and
-// the box-address reader. claims is nil unless CARLOS_REGION_HA is on, and
-// nil publishes exactly what edgesFileWrite always has. lifetimes is the
+// edgesFileWriteClaims is edgesFileWrite with the box's address source
+// region HA adds, the lifetimes switch, the asset-cache policy and the
+// local-address reader. addrs is nil unless CARLOS_REGION_HA is on, and nil
+// publishes exactly what edgesFileWrite always has. No host claim is read:
+// every served row publishes as it would with region HA off. lifetimes is the
 // box's own lifetimes switch (host claims off, the same reading that builds
 // the box judge, newBoxJudge): on, every served row publishes its lifetime
 // pair and every alias and served catch-all its primary's; off, no entry
@@ -519,7 +519,7 @@ var errBoxAddressesUnknown = errors.New("edges file: the box's addresses could n
 //
 // localAddrs is read on every pass for Addrs (boxAddrs); the loop passes
 // instancectl.LocalAddresses, and tests their own.
-func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims, lifetimes bool, assets *assetPolicy, localAddrs func() ([]netip.Prefix, error)) error {
+func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, addrs AddressSource, lifetimes bool, assets *assetPolicy, localAddrs func() ([]netip.Prefix, error)) error {
 	// A policy whose box has not opened its asset store publishes nothing.
 	assets = assets.active()
 	box := ident.Box
@@ -589,10 +589,6 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		}
 		hosts[r.Host] = h
 	}
-	// Region HA (spec 1 §5.4): a relocatable host is home only on the box
-	// its claim names, stamped with the installation. Before owners and
-	// aliases, so an alias of a withheld host is withheld with it.
-	applyEdgesClaims(ctx, claims, routes, hosts)
 	// Owners (#175 P7): computed over the served rows alone, before any alias
 	// or catch-all joins the map, so an alias can only ever inherit a route's.
 	paths, err := reg.ListPaths()
@@ -763,7 +759,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	}
 
 	// Asset-cache blocks (edge asset cache design §3.3, §4.1), last, over the
-	// finished map: a host the claims withheld, an alias not yet pointing and
+	// finished map: an alias not yet pointing and
 	// a catch-all key are not in it, or are refused by the rule. An alias
 	// takes its primary's block and at. The manifest cache keeps only the
 	// builds the local routes reference, pruned whatever this pass decides.
@@ -800,7 +796,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	}
 
 	var private BoxAddresses
-	if claims != nil && claims.addrs != nil {
+	if addrs != nil {
 		// Region HA spec 2 §6 (A1-12): publish only what the box's address
 		// source reports now. An authoritative blank publishes no address,
 		// never the last one: that may be the region's EIP, which the load
@@ -808,7 +804,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// writes nothing: the previous file stands and the loop retries,
 		// so one failed request does not hide a healthy box from its
 		// readers.
-		read, ok := claims.addrs.BoxAddresses()
+		read, ok := addrs.BoxAddresses()
 		if !ok {
 			return errBoxAddressesUnknown
 		}
@@ -1055,13 +1051,12 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 	// The local floor files this file publishes are refreshed hourly by
 	// their own loop, on this loop's store handle (moves spec §11).
 	go movesFloorLoop(ctx, store, dataDir)
-	// Region HA reads each relocatable host's claim (spec 1 §5.4); off, the
-	// file is exactly what it always was.
-	var claims *edgesClaims
+	// Region HA publishes the box's own addresses, read afresh before every
+	// publication (region HA spec 2 §6); off, the file is exactly what it
+	// always was.
+	var addrs AddressSource
 	if regionHAEnabled(os.Getenv) {
-		claims = newEdgesClaims(box, func(ctx context.Context, host string) (hostclaim.Observed, error) {
-			return hostclaim.Read(ctx, store, host)
-		})
+		addrs = boxAddressSource(os.Getenv)
 	}
 	// The asset cache's publication (design §4.1): nil, and so nothing at
 	// all, unless the box is armed. The agent built the policy and hands the
@@ -1077,7 +1072,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 	sched := newEdgesFileSchedule(time.Now(), func() time.Duration {
 		return 5*time.Minute + rand.N(time.Minute)
 	})
-	state := &edgesLoopState{sched: sched, claims: claims}
+	state := &edgesLoopState{sched: sched}
 	tick := time.NewTicker(edgesFileWatchInterval)
 	defer tick.Stop()
 	fpErrs, passErrs := 0, 0
@@ -1116,7 +1111,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
 		ident = withSeedsFields(ident, dataDir, optDir)
-		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims, lifetimes, pub, instancectl.LocalAddresses)
+		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), addrs, lifetimes, pub, instancectl.LocalAddresses)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an
 			// outage) is retried on a backoff, and each retry must not be a

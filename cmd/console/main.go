@@ -443,6 +443,8 @@ func serve() {
 		// move door's box identity check (unset: no box verifies).
 		AWSAccount: strings.TrimSpace(os.Getenv("CARLOS_AWS_ACCOUNT")),
 		AppRegions: appRegionsSwitch(os.Getenv("CONSOLE_APP_REGIONS")),
+		// Region HA P1a: hosts created in these regions are born HA.
+		HARegions: haRegionsList(os.Getenv("CONSOLE_HA_REGIONS")),
 		// GeoIP (geoip spec §11.3): the CONSOLE_GEOIP_DB override when set,
 		// otherwise the follower of this box's own edge mirror.
 		GeoIP:       geoLocator(geoReader),
@@ -1550,6 +1552,19 @@ func envBytes(k string, def int64) int64 {
 // appRegionsSwitch reads CONSOLE_APP_REGIONS: exactly "on" (any case,
 // trimmed) turns app regions on.
 func appRegionsSwitch(v string) bool { return strings.EqualFold(strings.TrimSpace(v), "on") }
+
+// haRegionsList reads CONSOLE_HA_REGIONS: comma-separated region codes, the
+// regions whose new hosts are born HA (region HA P1a). Blanks are dropped;
+// unset is none.
+func haRegionsList(v string) []string {
+	var out []string
+	for _, r := range strings.Split(v, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
 
 // openGeoIP opens the optional CONSOLE_GEOIP_DB. Unset, unopenable or not
 // an mmdb means the IP step is off, logged once and never fatal. Returns an

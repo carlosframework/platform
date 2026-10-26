@@ -57,6 +57,8 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -299,6 +301,18 @@ func (b *SplitBackend) pick(rt registry.Route) Backend {
 }
 
 func (b *SplitBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
+	// A unit-backed row never reaches ExecBackend.Acquire, where the region
+	// HA classification lives: a born-HA host there is refused (it is not
+	// contained), asked of the exec half before the unit's own acquire.
+	if rt.Backing == registry.BackingUnit {
+		if g, ok := b.Exec.(interface {
+			refuseHAUnit(context.Context, registry.Route) error
+		}); ok {
+			if err := g.refuseHAUnit(ctx, rt); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return b.pick(rt).Acquire(ctx, rt)
 }
 
@@ -322,6 +336,50 @@ func (b *SplitBackend) SeedPlaced(ctx context.Context, rt registry.Route, rep Re
 func (b *SplitBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	return b.pick(rt).Restore(ctx, rt)
 }
+
+// restoredReplication dispatches like Restore (hawake.go).
+func (b *SplitBackend) restoredReplication(rt registry.Route) (string, bool) {
+	if r, ok := b.pick(rt).(restoredReplicator); ok {
+		return r.restoredReplication(rt)
+	}
+	return "", false
+}
+
+// openHostFiles, hostSliceEmpty, haReleaseBase and writeHARecord dispatch
+// like Restore (region HA P1a, hafiles.go and harelease.go). A half that
+// cannot answer refuses: a unit row is never HA.
+func (b *SplitBackend) openHostFiles(ctx context.Context, rt registry.Route) (*hostFiles, error) {
+	if o, ok := b.pick(rt).(haFilesOpener); ok {
+		return o.openHostFiles(ctx, rt)
+	}
+	return nil, errors.New("this row's backend cannot publish an HA host's files")
+}
+func (b *SplitBackend) hostSliceEmpty(rt registry.Route) (bool, error) {
+	if r, ok := b.pick(rt).(haReleaser); ok {
+		return r.hostSliceEmpty(rt)
+	}
+	return false, errors.New("this row's backend has no host slice to read")
+}
+func (b *SplitBackend) haReleaseBase(rt registry.Route) hafresh.Marker {
+	if r, ok := b.pick(rt).(haReleaser); ok {
+		return r.haReleaseBase(rt)
+	}
+	return hafresh.Marker{V: 1}
+}
+func (b *SplitBackend) writeHARecord(rt registry.Route, m hafresh.Marker, files hostfiles.Baseline) error {
+	if r, ok := b.pick(rt).(haReleaser); ok {
+		return r.writeHARecord(rt, m, files)
+	}
+	return errors.New("this row's backend keeps no release record")
+}
+
+var (
+	_ haFilesOpener = (*SplitBackend)(nil)
+	_ haReleaser    = (*SplitBackend)(nil)
+	_ haFilesOpener = (*ExecBackend)(nil)
+	_ haReleaser    = (*ExecBackend)(nil)
+)
+
 func (b *SplitBackend) Seed(ctx context.Context, rt registry.Route) error {
 	return b.pick(rt).Seed(ctx, rt)
 }

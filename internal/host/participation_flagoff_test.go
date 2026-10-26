@@ -9,42 +9,37 @@ import (
 
 func TestPlan14ParticipationFlagOffUpdate(t *testing.T) {
 	t.Setenv("CARLOS_HOST_CLAIM", "")
-	for _, region := range []bool{false, true} {
-		for _, mirror := range []string{"absent", "empty", "pending", "symlink"} {
-			t.Run(map[bool]string{false: "region-off", true: "region-on"}[region]+"/"+mirror, func(t *testing.T) {
-				f, _ := applyHappy(t)
-				f.a.regionHA = region
-				if err := f.a.participation.State.Remove("census.json"); err != nil {
+	for _, mirror := range []string{"absent", "empty", "pending", "symlink"} {
+		t.Run(mirror, func(t *testing.T) {
+			f, _ := applyHappy(t)
+			if err := f.a.participation.State.Remove("census.json"); err != nil {
+				t.Fatal(err)
+			}
+			f.a.participation.VerifyLaunches = nil
+			switch mirror {
+			case "empty":
+				hostexec(t, f)
+			case "pending":
+				if err := os.WriteFile(filepath.Join(hostexec(t, f), "pending.json"), []byte(`{}`), 0600); err != nil {
 					t.Fatal(err)
 				}
-				f.a.participation.VerifyLaunches = nil
-				switch mirror {
-				case "empty":
-					hostexec(t, f)
-				case "pending":
-					if err := os.WriteFile(filepath.Join(hostexec(t, f), "pending.json"), []byte(`{}`), 0600); err != nil {
-						t.Fatal(err)
-					}
-				case "symlink":
-					if err := os.Symlink(t.TempDir(), filepath.Join(f.a.dataDir, hostexecDir)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if err := f.a.Run(t.Context(), false); err != nil {
+			case "symlink":
+				if err := os.Symlink(t.TempDir(), filepath.Join(f.a.dataDir, hostexecDir)); err != nil {
 					t.Fatal(err)
 				}
-				want := systemOutcomeApplied
-				if region && (mirror == "pending" || mirror == "symlink") {
-					want = systemOutcomeDeferred
-				}
-				if got := f.result(); got == nil || got.Outcome != want {
-					t.Fatalf("result=%+v want=%s", got, want)
-				}
-				if _, err := f.a.participation.UpdateID(); !os.IsNotExist(err) {
-					t.Fatalf("legacy update created root reservation: %v", err)
-				}
-			})
-		}
+			}
+			if err := f.a.Run(t.Context(), false); err != nil {
+				t.Fatal(err)
+			}
+			// Region HA P1a: no .hostexec mirror defers an update.
+			want := systemOutcomeApplied
+			if got := f.result(); got == nil || got.Outcome != want {
+				t.Fatalf("result=%+v want=%s", got, want)
+			}
+			if _, err := f.a.participation.UpdateID(); !os.IsNotExist(err) {
+				t.Fatalf("legacy update created root reservation: %v", err)
+			}
+		})
 	}
 }
 

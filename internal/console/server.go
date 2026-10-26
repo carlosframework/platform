@@ -547,6 +547,12 @@ type Config struct {
 	// and nothing about placement changes when it is set. "" is legal: the
 	// regions endpoint then reports no home row and an empty default.
 	HomeRegion string
+	// HARegions is CONSOLE_HA_REGIONS (region HA P1a): the region codes whose
+	// new instance records are born HA (provision.Record.HA). The home
+	// region matches by its code (HomeRegion), as records for it keep "".
+	// Seeds, imports and sidecars are never stamped, and an HA host's moves
+	// and places, and imports into an HA region, are refused up front.
+	HARegions []string
 	// AppRegions is CONSOLE_APP_REGIONS=on (nearest-region spec §5.6). Off
 	// never stops the create door's fill for rows already holding a region.
 	AppRegions bool

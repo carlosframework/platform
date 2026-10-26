@@ -129,19 +129,25 @@ func Load(ctx context.Context, s release.Store, prefix string) (Manifest, bool, 
 }
 
 func load(ctx context.Context, s release.Store, prefix string) (Manifest, string, bool, error) {
+	m, _, etag, found, err := loadRaw(ctx, s, prefix)
+	return m, etag, found, err
+}
+
+// loadRaw is load with the manifest's exact bytes, nil when there is none.
+func loadRaw(ctx context.Context, s release.Store, prefix string) (Manifest, []byte, string, bool, error) {
 	empty := Manifest{V: ManifestVersion, Entries: map[string]Entry{}, Platform: map[string]Entry{}}
 	raw, etag, err := s.Get(ctx, ManifestKey(prefix))
 	if errors.Is(err, os.ErrNotExist) {
-		return empty, "", false, nil
+		return empty, nil, "", false, nil
 	}
 	if err != nil {
-		return Manifest{}, "", false, err
+		return Manifest{}, nil, "", false, err
 	}
 	m, err := decode(prefix, raw)
 	if err != nil {
-		return Manifest{}, "", false, err
+		return Manifest{}, nil, "", false, err
 	}
-	return m, etag, true, nil
+	return m, raw, etag, true, nil
 }
 
 // decode is a manifest from its exact bytes.

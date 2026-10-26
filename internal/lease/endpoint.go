@@ -24,6 +24,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	lss3 "github.com/benbjohnson/litestream/s3"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootaws"
 
 	"github.com/carlosframework/platform/internal/s3compat"
@@ -167,4 +168,30 @@ func ReadReplicaClient(ctx context.Context, bucket, prefix, region string) (*lss
 		return nil, err
 	}
 	return newReplicaClient(bucket, prefix, region)
+}
+
+// NewFilesStore is the hibernate bucket as a release.Store for a host's
+// published files (<hibernate prefix>/files/0/): the one builder every
+// files reader and writer uses, so the files sit beside lock.json and the
+// LTX files on the same store. It resolves the region by the lease's own
+// rule (regionFor: the explicit region, else the default chain, else,
+// under a CARLOS_S3_ENDPOINT override, litestream's non-AWS default) and
+// applies s3compat's options, so a compatible store gets the endpoint,
+// path-style addressing and every quirk. Checksums are when-required on
+// every client, as release.NewS3Store sets them.
+func NewFilesStore(ctx context.Context, bucket, region string) (release.Store, error) {
+	var opts []func(*awsconfig.LoadOptions) error
+	if region != "" {
+		opts = append(opts, awsconfig.WithRegion(region))
+	}
+	cfg, err := rootaws.LoadDefaultConfig(ctx, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("files store: load aws config: %w", err)
+	}
+	cfg.Region = regionFor(region, cfg.Region)
+	client := awss3.NewFromConfig(cfg, s3compat.Options(), func(o *awss3.Options) {
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+	return &release.S3Store{Client: client, Bucket: bucket}, nil
 }

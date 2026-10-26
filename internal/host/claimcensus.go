@@ -195,6 +195,18 @@ func claimUnitCensus(unitsDir string) []string {
 			entries = append(entries, hostbox.CensusLink(link, target))
 		}
 	}
+	// Units an earlier build installed and this one no longer ships
+	// (retiredUnits): a box bootstrapped by that build, leo among them,
+	// keeps each file and its enablement link until a live bootstrap
+	// retires them (retireUnits). They are box-wide leftovers, never a
+	// host's, so they are classified exactly: the file and the link its
+	// [Install] section made, nothing else.
+	for _, unit := range retiredUnits {
+		entries = append(entries, hostbox.CensusFile(unit))
+		for _, link := range retiredUnitLinks[unit] {
+			entries = append(entries, hostbox.CensusLink(link, filepath.Join(unitsDir, unit)))
+		}
+	}
 	if hostwrite.Enabled(os.Getenv) && slices.Contains(names, claimControlUnit) {
 		// Claim rollout uses add-wants to start the static root service at
 		// boot. Its unit has no [Install] metadata to derive this link from.

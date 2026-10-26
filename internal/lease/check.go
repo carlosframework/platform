@@ -189,3 +189,32 @@ func hasReplicaIn(ctx context.Context, client ltxLister) (bool, error) {
 	}
 	return false, nil
 }
+
+// TruncateWAL checkpoints path's WAL into the database and truncates it
+// (PRAGMA wal_checkpoint(TRUNCATE)), so it is empty, or gone once this,
+// the last connection, closes. Region HA's clean release calls it after
+// the replica's final sync and close, with every writer proven stopped:
+// the local record can then show the WAL empty, which the keep decision
+// requires (spec §5.2). The database's content is unchanged; litestream
+// resumes over a WAL truncated after a sync to its end incrementally.
+// A checkpoint that could not complete (a reader or writer still busy) is
+// an error.
+func TruncateWAL(ctx context.Context, path string) error {
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
+		return fmt.Errorf("open: %w", err)
+	}
+	var busy, logFrames, checkpointed int
+	if err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("wal_checkpoint: %w", err)
+	}
+	if busy != 0 {
+		return errors.New("wal_checkpoint: the database is busy")
+	}
+	return db.Close()
+}

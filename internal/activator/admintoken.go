@@ -66,17 +66,6 @@ var adminTokenLogMu sync.Mutex
 // deduplicated before it is said again.
 const adminTokenLogRepeat = time.Hour
 
-// ensureAdminTokenAt is EnsureAdminToken on p's layout: through instancefs
-// for a nested row's tenant-writable directory, by path otherwise. The
-// legacy launch bodies each know their layout and call one or the other;
-// the claim path, which serves both, calls this.
-func ensureAdminTokenAt(p instancePaths, name string) error {
-	if p.layout == LayoutNested {
-		return EnsureAdminTokenBeneath(p.dataDir, name)
-	}
-	return EnsureAdminToken(filepath.Join(p.dataDir, name))
-}
-
 // logPerFile emits msg unless this (kind, path) pair has already said it
 // within adminTokenLogRepeat. Keyed by kind as well as path so a file that
 // is both un-tightenable AND holding a malformed token still reports both —
@@ -130,7 +119,7 @@ func wellFormedAdminToken(tok string) bool {
 // shape-checked, and a value that isn't the shape this mints is reported and
 // left exactly as it is.
 func EnsureAdminToken(path string) error {
-	return ensureAdminToken(filepath.Dir(path), filepath.Base(path), false)
+	return ensureAdminToken(filepath.Dir(path), filepath.Base(path), false, nil)
 }
 
 // EnsureAdminTokenBeneath is EnsureAdminToken for a nested row's own env
@@ -149,14 +138,17 @@ func EnsureAdminToken(path string) error {
 // ordinary regular file. Splitting path into dir/name here, once, is what
 // lets both callers share every line after the read.
 func EnsureAdminTokenBeneath(dir, name string) error {
-	return ensureAdminToken(dir, name, true)
+	return ensureAdminToken(dir, name, true, nil)
 }
 
 // ensureAdminToken is EnsureAdminToken's and EnsureAdminTokenBeneath's
-// shared body. beneath selects which pair of I/O primitives the read and
-// the append use; everything else, the parse, the mode check, the shape
-// check, the mint, is one piece of logic so the two callers cannot drift.
-func ensureAdminToken(dir, name string, beneath bool) error {
+// shared body (and ensureAdminTokenFor's). beneath selects which pair of
+// I/O primitives the read and the append use; everything else, the parse,
+// the mode check, the shape check, the mint, is one piece of logic so the
+// callers cannot drift. guard, when not nil, is asked once this read has
+// found no token, before anything is minted (an HA host's haMintGuard);
+// its refusal is returned and nothing is written.
+func ensureAdminToken(dir, name string, beneath bool, guard mintGuard) error {
 	path := filepath.Join(dir, name)
 	adminTokenMu.Lock()
 	defer adminTokenMu.Unlock()
@@ -218,6 +210,14 @@ func ensureAdminToken(dir, name string, beneath bool) error {
 			logPerFile("shape", path, fmt.Sprintf("activator: CARLOS_ADMIN_TOKEN in %s is not the shape the platform mints (64 hex characters) — left in place, because the running instance holds this same value and rotating it would lock the platform out of a live instance; if it is corrupt, stop the instance, delete the line and restart it to have one minted", path))
 		}
 		return nil
+	}
+	// The token is missing on this read, the one the mint decides from:
+	// an HA host's mint decision is asked here, never on an earlier read
+	// (final review F2).
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
 	}
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {

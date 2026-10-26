@@ -19,11 +19,10 @@ func sharedGuardFixture(t *testing.T) (*applyFixture, string) {
 		t.Fatal(err)
 	}
 	f.a.floor.Dir = dir
-	f.a.regionHA = true
 	return f, id
 }
 
-func TestSystemGuardRegionHAPreservesReservationThroughRecovery(t *testing.T) {
+func TestSystemGuardParticipationPreservesReservationThroughRecovery(t *testing.T) {
 	f, id := sharedGuardFixture(t)
 	a := f.a
 	if err := a.floor.Begin(t.Context(), id, a.dataDir); err != nil {
@@ -39,7 +38,7 @@ func TestSystemGuardRegionHAPreservesReservationThroughRecovery(t *testing.T) {
 	a.settleUpdateBegun(t.Context())
 	after, err := os.ReadFile(updateBegunPath(a.optDir))
 	if err != nil || string(after) != string(before) {
-		t.Fatalf("region HA changed the floor reservation: %s, %v", after, err)
+		t.Fatalf("participation changed the floor reservation: %s, %v", after, err)
 	}
 	if err := a.journal(systemJournal{Phase: systemPhaseBackingUp, Target: "new-build", PrevBuild: "old-build", StartedAt: f.now}); err != nil {
 		t.Fatal(err)
@@ -56,7 +55,7 @@ func TestSystemGuardRegionHAPreservesReservationThroughRecovery(t *testing.T) {
 	}
 }
 
-func TestSystemGuardRegionHAKeepsFailedCompletionEvidence(t *testing.T) {
+func TestSystemGuardParticipationKeepsFailedCompletionEvidence(t *testing.T) {
 	for _, failure := range []string{"completion", "controller", "marker"} {
 		t.Run(failure, func(t *testing.T) {
 			f, id := sharedGuardFixture(t)
@@ -104,10 +103,12 @@ func TestSystemGuardRegionHAKeepsFailedCompletionEvidence(t *testing.T) {
 	}
 }
 
-func TestSystemGuardUnpublishedKeepsRegionHAParticipation(t *testing.T) {
+// An unpublished floor is not armed, so root participation decides alone:
+// a pending ledger record defers, and with it gone the update begins.
+// Region HA P1a: no legacy update-begun marker is written either way.
+func TestSystemGuardUnpublishedKeepsParticipation(t *testing.T) {
 	f, _ := applyHappy(t)
 	a := f.a
-	a.regionHA = true
 	a.floor = &hostfloor.Disk{Dir: systemGuardDir(a.optDir), Bucket: "bucket", PublicKey: f.pub, Participation: a.participation}
 	if err := os.MkdirAll(a.floor.Dir, 0755); err != nil {
 		t.Fatal(err)
@@ -116,29 +117,30 @@ func TestSystemGuardUnpublishedKeepsRegionHAParticipation(t *testing.T) {
 	if err := hostfloor.Durable(filepath.Join(a.floor.Dir, "policy.json"), raw, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(hostexec(t, f), "pending.json"), []byte(`{}`), 0600); err != nil {
+	if err := a.participation.State.Write("shop.example.json", []byte(`{"Schema":1,"Status":"pending"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.beginExecutableChange(t.Context(), "v2", f.now); !errors.Is(err, errSystemDeferred) {
-		t.Fatalf("unpublished floor bypassed participation: %v", err)
+	if err := a.beginExecutableChange(t.Context(), "v2", f.now); err == nil {
+		t.Fatal("unpublished floor bypassed participation")
 	}
 	if _, err := os.Stat(updateBegunPath(a.optDir)); !os.IsNotExist(err) {
-		t.Fatalf("refused unarmed update retained marker: %v", err)
+		t.Fatalf("refused unarmed update wrote a marker: %v", err)
 	}
-	if err := os.Remove(filepath.Join(a.dataDir, hostexecDir, "pending.json")); err != nil {
+	if err := a.participation.State.Remove("shop.example.json"); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.beginExecutableChange(t.Context(), "v2", f.now); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(updateBegunPath(a.optDir))
-	var begun updateBegun
-	if err != nil || json.Unmarshal(raw, &begun) != nil || begun.Target != "v2" {
-		t.Fatalf("unpublished marker = %s, %v", raw, err)
+	if _, err := a.participation.UpdateID(); err != nil {
+		t.Fatalf("unarmed update began no root reservation: %v", err)
+	}
+	if _, err := os.Stat(updateBegunPath(a.optDir)); !os.IsNotExist(err) {
+		t.Fatalf("unarmed update wrote a legacy marker: %v", err)
 	}
 	a.settleUpdateBegun(t.Context())
-	if _, err := os.Stat(updateBegunPath(a.optDir)); !os.IsNotExist(err) {
-		t.Fatalf("completed unarmed update retained marker: %v", err)
+	if _, err := a.participation.UpdateID(); !os.IsNotExist(err) {
+		t.Fatalf("completed unarmed update retained its reservation: %v", err)
 	}
 	if err := os.MkdirAll(a.stagingDir(), 0755); err != nil {
 		t.Fatal(err)

@@ -23,7 +23,6 @@ func TestPlan14ExecutionSystemUpdateExclusion(t *testing.T) {
 	for _, pending := range []bool{false, true} {
 		t.Run(map[bool]string{true: "participating", false: "empty"}[pending], func(t *testing.T) {
 			f := newApplyFixture(t, "stable", "old")
-			f.a.regionHA = true
 			f.a.participation = updateParticipationFixture(t)
 			if pending {
 				if err := f.a.participation.State.Write("shop.example.json", []byte("{\"Schema\":1,\"Status\":\"pending\"}")); err != nil {

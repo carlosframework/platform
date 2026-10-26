@@ -30,6 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/safefile"
@@ -318,6 +319,32 @@ type ExecBackend struct {
 	// supersession after the preparation and before the launch (final
 	// review F1).
 	launchHook func(host string)
+
+	// Registry is the box's registry, which an HA host's restore imports its
+	// published wake state into (hostfiles.ImportWake). Nil: an HA restore
+	// whose manifest carries wake state fails.
+	Registry *registry.Registry
+	// FilesStore is the hibernate bucket as a release.Store, where an HA
+	// host's files are published (<hibernate prefix>/files/0/). Nil: an HA
+	// restore that needs the files fails.
+	FilesStore release.Store
+	// Lifetimes is the box's lifetime index (provision.LifetimeIndex),
+	// filled by the reconcile pass and read by the HA classification
+	// before every wake. Nil: every provisioned instance reads its record.
+	Lifetimes *provision.LifetimeIndex
+	// StartupSwept reports whether this agent's startup sweep proved every
+	// instance unit stopped (the same-box recovery proof, hasamebox.go).
+	// Nil: never proven, and every same-box takeover of an expired HA lock
+	// is refused.
+	StartupSwept func() bool
+	// sameBox is the same-box recovery's state (hasamebox.go): the hosts
+	// this process has acquired (acquiredHere).
+	sameBox sameBoxState
+	// haWakes is each host's last Acquire classification (hawake.go).
+	haWakes haWakes
+	// entryFiles is the Service's lookup of an awake entry's files
+	// publisher (hasecrets.go), installed by New. Nil: none.
+	entryFiles func(host string) *hostFiles
 }
 
 // hostGate serialises everything that touches one host's group once Strict
@@ -716,7 +743,6 @@ func (b *ExecBackend) LiveVersion(host string) (string, error) {
 // *HeldError is this package's only view of it) so the edge can 503 with a
 // Retry-After that tracks the holder's expiry.
 func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
-	host := rt.Host
 	// Admission before the lease: the instance's config has to be
 	// providable from THIS box, or it must not be the one that starts it.
 	// Here, not in doWake, because this is the only place an instance or
@@ -724,19 +750,16 @@ func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, er
 	if err := b.AdmitConfig(ctx, rt); err != nil {
 		return nil, err
 	}
-	held, err := lease.Acquire(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
-	if err != nil {
-		var he *lease.HeldError
-		if errors.As(err, &he) {
-			retry := time.Until(he.ExpiresAt)
-			if retry < time.Second {
-				retry = time.Second
-			}
-			return nil, &errLeaseHeld{holder: he.Owner, retryAfter: retry}
-		}
-		return nil, err
+	// Then the region HA classification (hawake.go): a legacy route, a
+	// host that is not HA, or an HA one, each to its own acquire. Every
+	// acquire that succeeds puts the host in acquiredHere for the life of
+	// this process: its lock is never taken back on the startup sweep's
+	// proof (hasamebox.go).
+	l, err := b.acquireClassified(ctx, rt)
+	if err == nil {
+		markAcquiredHere(b, rt.Host)
 	}
-	return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath}, nil
+	return l, err
 }
 
 // AdmitConfig asks the config gate whether this box can provide rt's config:
@@ -799,6 +822,11 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 		return false, err
 	}
 	if seedRestores(src) {
+		// A born-HA host is never seeded (P1a): the seed fallback is the
+		// legacy restore, so an HA host with a seed refuses.
+		if _, ok := b.haAcquired(rt.Host); ok {
+			return false, fmt.Errorf("%s: refusing to restore: a high availability host with a seed", rt.Host)
+		}
 		return b.seededRestore(ctx, rt, src)
 	}
 	return b.restorePlain(ctx, rt)
@@ -808,6 +836,13 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 // then the staging fallback, then the host's own replica, and fresh only
 // when there is none of the three.
 func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool, error) {
+	// An HA host restores by the HA rules (hawake.go), never through the
+	// warm cache or the staging fallback below.
+	if s, ha, err := b.haRestore(ctx, rt); err != nil {
+		return false, err
+	} else if ha {
+		return b.restoreHA(ctx, rt, s.view, s.view.Absent)
+	}
 	host, dbPath := rt.Host, b.pathsFor(rt).dbPath
 	// A failed seed whose processes were not proven gone left its database
 	// and an obligation (Task 8): it is answered before the database can
@@ -929,6 +964,9 @@ var restoreReplica = lease.Restore
 // through its own launch file and unit, a fenced or conflicting row
 // refuses, and a flat or foreign row seeds through today's exec child.
 func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
+	if err := b.haSpawnGate(rt); err != nil {
+		return err
+	}
 	p := b.pathsFor(rt)
 	switch p.layout {
 	case LayoutNested:
@@ -1033,7 +1071,7 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route, exe stri
 	// thing a fresh instance runs, so this is usually where the token comes
 	// into existence, and instanceEnv's contract is that a seed sees the same
 	// environment the instance will.
-	if err := EnsureAdminToken(paths.envFile); err != nil {
+	if err := b.ensureAdminTokenFor(ctx, rt, paths); err != nil {
 		return fmt.Errorf("admin token for %s: %w", host, err)
 	}
 	// The instance key, before the env is read for the same reason: a seed
@@ -1041,7 +1079,9 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route, exe stri
 	if _, err := b.ensureInstanceKeyFor(ctx, rt, paths); err != nil {
 		return fmt.Errorf("instance key for %s: %w", host, err)
 	}
-	fileEnv, keyLayer, err := b.instanceEnvLayer(rt)
+	// An HA host's env is captured once, acknowledged, and handed on as
+	// captured (launchEnvLayer); any other host's is instanceEnvLayer.
+	fileEnv, keyLayer, err := b.launchEnvLayer(ctx, rt)
 	if err != nil {
 		return err
 	}
@@ -1871,6 +1911,9 @@ func (b *ExecBackend) BuildIdentity(rt registry.Route, build string) (release.St
 // after every refusal of rootfsGates, and never through the layout switch:
 // it is nested or it does not start.
 func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	if err := b.haSpawnGate(rt); err != nil {
+		return nil, "", err
+	}
 	if rt.Runtime == registry.RuntimeRootfsV1 {
 		if err := b.rootfsGates(rt); err != nil {
 			return nil, "", err
@@ -1904,6 +1947,9 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 // (left there by an earlier agent process, whose counter started at 1 like
 // this one's). A sibling generation's path is never touched.
 func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	if err := b.haSpawnGate(rt); err != nil {
+		return nil, Gen{}, err
+	}
 	if rt.Runtime == registry.RuntimeRootfsV1 {
 		return b.startRootfsGen(ctx, rt, n, perGen, nil)
 	}
@@ -1925,6 +1971,9 @@ func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64,
 // asked, and root may have repointed the link since the record, which
 // would run A's bytes under B's limits.
 func (b *ExecBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint64, perGen bool, id release.StagedIdentity) (Proc, Gen, error) {
+	if err := b.haSpawnGate(rt); err != nil {
+		return nil, Gen{}, err
+	}
 	if rt.Runtime == registry.RuntimeRootfsV1 {
 		return b.startRootfsGen(ctx, rt, n, perGen, &id)
 	}
@@ -2129,7 +2178,7 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// instance with no token can neither answer /api/next-due nor accept a
 	// tick, and a wake that quietly skipped it would report a healthy instance
 	// that silently never runs its scheduled work — the #110 kind of lie.
-	if err := EnsureAdminToken(paths.envFile); err != nil {
+	if err := b.ensureAdminTokenFor(ctx, rt, paths); err != nil {
 		return nil, "", fmt.Errorf("admin token for %s: %w", host, err)
 	}
 	// The instance key is minted here for the same reason and fails the
@@ -2139,10 +2188,11 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	if _, err := b.ensureInstanceKeyFor(ctx, rt, paths); err != nil {
 		return nil, "", fmt.Errorf("instance key for %s: %w", host, err)
 	}
-
 	// One read gives the env and the layer its CARLOS_INSTANCE_KEY came
-	// from, for the replica gate below (ruling 29).
-	fileEnv, keyLayer, err := b.instanceEnvLayer(rt)
+	// from, for the replica gate below (ruling 29). An HA host's is
+	// captured once, acknowledged, and handed on as captured
+	// (launchEnvLayer).
+	fileEnv, keyLayer, err := b.launchEnvLayer(ctx, rt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -2991,6 +3041,9 @@ func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
 
 // StartSidecar dispatches by layout, the same way Start does.
 func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc, error) {
+	if err := b.haSpawnGate(rt); err != nil {
+		return nil, err
+	}
 	p := b.pathsFor(rt)
 	switch p.layout {
 	case LayoutNested:

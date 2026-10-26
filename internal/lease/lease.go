@@ -23,6 +23,8 @@ import (
 
 	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
+
+	"github.com/carlosframework/platform/internal/hafresh"
 )
 
 // LeaseTTL is deliberately long — 30× litestream's 30s default. Renewal runs
@@ -146,8 +148,18 @@ type Held struct {
 	// owed is the lease record a failed Release could not delete (#292).
 	// Release spends the handle either way; RetryRelease re-issues the
 	// same conditional delete until it lands or the lease is no longer
-	// ours. Guarded by mu.
+	// ours. Guarded by mu. An HA handle never owes a delete: its failed
+	// releases are obligations in the package's store (owed.go).
 	owed *litestream.Lease
+	// ha, view and base are an HA handle's (AcquireHA): the lock as it was
+	// classified before the take, and the box, instance id and lifetime its
+	// unclean releases name.
+	ha   bool
+	view hafresh.View
+	base hafresh.Marker
+	// monitor is the DB monitor interval Replicate's store runs at; 0
+	// keeps dbMonitorInterval. Guarded by mu.
+	monitor time.Duration
 }
 
 // Acquire claims the single-writer lease at s3://bucket/prefix/lock.json
@@ -188,19 +200,18 @@ func AcquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 	leaser.Bucket = bucket
 	leaser.Path = prefix // lock lives at <prefix>/lock.json, colocated with the replica
 	leaser.TTL = ttl
+	leaser.Owner = currentOwner(false) // the box, once agentEntry named it (self.go)
 
 	started := time.Now()
 	lease, err := createLease(ctx, client, leaser)
 	if errors.Is(err, errLockPresent) {
-		lease, err = leaser.AcquireLease(ctx)
+		// A lock is there. takeLegacy classifies it, as every acquire
+		// does (legacytake.go): an HA-format lock is *HALockError and a
+		// live one *HeldError, both with nothing written; an expired one
+		// is taken conditional on the ETag it was read at.
+		lease, err = takeLegacy(ctx, client, leaser)
 	}
 	if err != nil {
-		// A *litestream.LeaseExistsError means someone else holds it —
-		// re-surfaced as *HeldError so callers stay litestream-free.
-		var lexists *litestream.LeaseExistsError
-		if errors.As(err, &lexists) {
-			return nil, fmt.Errorf("acquire lease: %w", &HeldError{Owner: lexists.Owner, ExpiresAt: lexists.ExpiresAt})
-		}
 		return nil, fmt.Errorf("acquire lease: %w", err)
 	}
 	rn := startRenewer(leaser, lease, started, marginForTTL(ttl))
@@ -282,6 +293,9 @@ func (h *Held) finish(spent bool, poison error) {
 
 // Release is the only operation allowed after a failed checkpoint. A failed
 // remote release still spends this handle; it cannot authorize more work.
+//
+// An HA handle is never deleted: Release writes the unclean marker
+// (releaseWithMarker), and a failure is a persisted *ObligationError.
 func (h *Held) Release(ctx context.Context) error {
 	if err := h.begin(true); err != nil {
 		return err
@@ -290,6 +304,9 @@ func (h *Held) Release(ctx context.Context) error {
 	lease := h.rn.stop()
 	if lease == nil {
 		return nil
+	}
+	if h.ha {
+		return releaseWithMarker(ctx, h.leaser, h.region, lease, uncleanMarker(h.base, 0))
 	}
 	err := h.leaser.ReleaseLease(ctx, lease)
 	if err != nil && !releaseSettled(err) {
@@ -395,7 +412,7 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 		return nil, errors.Join(err, closeErr)
 	}
 	transferred = true
-	return &Replicator{leaser: h.leaser, store: store, db: db, rn: h.rn}, nil
+	return &Replicator{leaser: h.leaser, store: store, db: db, rn: h.rn, ha: h.ha, base: h.base, region: h.region}, nil
 }
 
 func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.Store, *litestream.DB, error) {
@@ -404,6 +421,11 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 	// with another replicator corrupts shadow state even across sequential runs.
 	db.SetMetaPath(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
 	db.MonitorInterval = dbMonitorInterval
+	h.mu.Lock()
+	if h.monitor > 0 {
+		db.MonitorInterval = h.monitor
+	}
+	h.mu.Unlock()
 	client := h.replicaClient
 	if client == nil {
 		var err error
@@ -442,6 +464,19 @@ type Replicator struct {
 	spent         bool
 	poison        error
 	replicaClient litestream.ReplicaClient // private local-replica test seam
+	// An HA replicator's (Held.Replicate carries them over): it releases
+	// through the marker only. released is set by the first release
+	// (guarded by mu). finMu serializes the one finalization (finalize)
+	// and guards its cached answer.
+	ha         bool
+	base       hafresh.Marker
+	region     string
+	released   bool
+	finMu      sync.Mutex
+	finalized  bool
+	finishTXID uint64
+	finishErr  error
+	closeErr   error
 }
 
 // ReplicateWithLease acquires the single-writer lease at
@@ -465,8 +500,16 @@ func ReplicateWithLease(ctx context.Context, dbPath, bucket, prefix, region stri
 
 // SyncAndWait forces a full sync of the database to the replica and blocks
 // until the remote position catches up — used by tests to make replication
-// observable without waiting on monitor intervals.
+// observable without waiting on monitor intervals. On an HA replicator it
+// is serialized with the finalization and refused once that has run.
 func (r *Replicator) SyncAndWait(ctx context.Context) error {
+	if r.ha {
+		r.finMu.Lock()
+		defer r.finMu.Unlock()
+		if r.finalized {
+			return ErrSpent
+		}
+	}
 	return r.db.SyncAndWait(ctx)
 }
 
@@ -489,12 +532,20 @@ func (r *Replicator) Abandon(ctx context.Context) {
 	// litestream's only teardown is Close, which includes a sync a real crash
 	// would skip; it ships nothing as long as the caller killed the writer
 	// first, and reclaims the replication goroutines either way.
+	if r.ha {
+		_, _ = r.finalize(ctx, false) // the one teardown; a later release never syncs
+		return
+	}
 	_ = r.store.Close(ctx)
 }
 
 // Close stops replication (final sync included via litestream's DB.Close)
-// and releases the lease so the next claimant can acquire immediately.
+// and releases the lease so the next claimant can acquire immediately. An
+// HA replicator releases through the unclean marker instead (closeHA).
 func (r *Replicator) Close(ctx context.Context) error {
+	if r.ha {
+		return r.closeHA(ctx)
+	}
 	// Force one full sync before teardown. litestream's DB.Close only
 	// final-syncs an *initialized* DB, and initialization happens on the
 	// monitor's first pass — so a checkpoint within ~a second of Replicate

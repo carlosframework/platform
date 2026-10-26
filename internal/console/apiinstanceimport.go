@@ -115,6 +115,10 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	// RHA-P1a-C2: no import into an HA region, before any write.
+	if s.refuseHAImport(w, c.rec.Region) {
+		return
+	}
 	if s.cfg.SeedData == nil || s.cfg.HibernateBucket == "" {
 		ref := seedNoDataRefusal()
 		jsonError(w, ref.Status, ref.Msg)
@@ -384,6 +388,9 @@ func (s *Server) handleAPIImportUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	seed := rec.Seed
+	if s.refuseHAImport(w, rec.Region) {
+		return
+	}
 	if ref := staleUploadRefusal(host, rec, seed.ID); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
@@ -706,6 +713,9 @@ func (s *Server) importTransitionFailure(w http.ResponseWriter, app, host string
 func (s *Server) handleAPIImportStopped(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, host, rec, ok := s.importGate(w, r)
 	if !ok {
+		return
+	}
+	if s.refuseHAImport(w, rec.Region) {
 		return
 	}
 	if rec.Seed.State != seeds.StateUploaded {

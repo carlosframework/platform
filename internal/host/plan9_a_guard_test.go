@@ -94,9 +94,9 @@ func TestPlan9AUnchangedTransactionRecordsNoCompletion(t *testing.T) {
 			}
 			switch state {
 			case "late-participation":
-				// The late re-check before the first destructive step runs
-				// under CARLOS_REGION_HA (systemparticipation.go).
-				a.regionHA = true
+				// The late re-check before the first destructive step:
+				// root participation is required (the fixture's census),
+				// so the armed floor checks controllers are idle.
 				if err := os.WriteFile(record, []byte(`{"state":"pending"}`), 0600); err != nil {
 					t.Fatal(err)
 				}

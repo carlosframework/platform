@@ -205,6 +205,16 @@ type Route struct {
 	Caps string
 
 	Hibernate bool
+	// HA marks a born high-availability host (region HA P1a): the
+	// instance record's ha flag, converged by the provision pass (RouteFor
+	// at mint, SetHA after). It is sticky: once true, nothing on the box
+	// clears it. Upsert keeps a stored true whatever the incoming row
+	// says, and SetHA only sets it. The activator's classification
+	// (activator.ExecBackend.IsHA) reads it beside the record facts; it is
+	// never the whole answer, since a row minted before the field, or a
+	// lock that is HA-format, says nothing here. Not in Fingerprint: it
+	// changes how a wake runs, not what the edge serves.
+	HA bool
 	// Runtime is how the row's process is launched: "" is a binary (the
 	// existing launch), RuntimeRootfsV1 is a rootfs image under a mount
 	// namespace. Materialized from the record at mint, read by the
@@ -699,6 +709,8 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN egress_allow TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN size TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN policy_expires_at TEXT NOT NULL DEFAULT ''`,
+		// Region HA P1a: the born-HA mark (Route.HA), sticky.
+		`ALTER TABLE routes ADD COLUMN ha INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -988,10 +1000,10 @@ provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
 seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq,
-egress_allow, size, policy_expires_at`
+egress_allow, size, policy_expires_at, ha`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 64
+const routeColCount = 65
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1000,7 +1012,7 @@ func placeholders(n int) string {
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
-	var hib, can, sn, plat, prov, rep, assetsOff int
+	var hib, can, sn, plat, prov, rep, assetsOff, ha int
 	err := scan(&t.Host, &t.Slug, &t.Kind, &t.Socket, &t.Addr, &t.Status,
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
@@ -1010,7 +1022,8 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
 		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq,
-		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt)
+		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha)
+	t.HA = ha != 0
 	t.AssetsOff = assetsOff != 0
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
@@ -1248,6 +1261,8 @@ func (r *Registry) Delete(host string) error {
 // after that only SetHoldIfSeq, ReleaseHoldSeq and InstallLifetimeIf move
 // it, each with the status it belongs with, so a stale full-row write can
 // never put a row back into an older lifetime.
+// `ha` (region HA P1a) is sticky: the stored mark or the incoming one,
+// whichever is set, so no full-row write ever clears a born-HA row.
 // opsAccount is the ops account's sqid: account #1, pinned by migrate. It is
 // release.OpsAccount (release cannot be imported here; a test in release
 // pins the two together through EffectiveAccount).
@@ -1336,7 +1351,8 @@ ON CONFLICT(host) DO UPDATE SET
   size=CASE WHEN `+tenantChangedSQL+` THEN excluded.size
     WHEN excluded.size = '' THEN routes.size ELSE excluded.size END,
   policy_expires_at=CASE WHEN `+tenantChangedSQL+` THEN excluded.policy_expires_at
-    WHEN excluded.policy_expires_at = '' THEN routes.policy_expires_at ELSE excluded.policy_expires_at END
+    WHEN excluded.policy_expires_at = '' THEN routes.policy_expires_at ELSE excluded.policy_expires_at END,
+  ha=MAX(routes.ha, excluded.ha)
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
 		routeArgs(normalizeRoute(t))...)
@@ -1398,7 +1414,7 @@ func routeArgs(t Route) []any {
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
-		t.EgressAllow, t.Size, t.PolicyExpiresAt,
+		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA),
 	}
 }
 
@@ -2328,6 +2344,28 @@ func (r *Registry) SetReplica(host string, replica bool) error {
 	}
 
 	res, err := r.sql.Exec(`UPDATE routes SET replica = ? WHERE host = ?`, b2iDB(replica), host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetHA marks a route born HA (Route.HA), converged by the provision pass
+// from the instance record's ha flag. It only ever sets the mark: nothing
+// clears it (region HA P1a).
+func (r *Registry) SetHA(host string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetHA", Host: host}, nil)
+		return err
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET ha = 1 WHERE host = ?`, host)
 	if err != nil {
 		return err
 	}
@@ -3720,6 +3758,13 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 			if cols[i] == "assets_off" {
 				if v.Valid && v.String != "" && v.String != "0" {
 					fmt.Fprintf(h, "assets_off=%s\x1f", v.String)
+				}
+				continue
+			}
+			// ha too (region HA P1a): only a born-HA row hashes it.
+			if cols[i] == "ha" {
+				if v.Valid && v.String != "" && v.String != "0" {
+					fmt.Fprintf(h, "ha=%s\x1f", v.String)
 				}
 				continue
 			}

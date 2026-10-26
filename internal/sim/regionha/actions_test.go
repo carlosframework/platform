@@ -1,0 +1,976 @@
+package regionha
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/hafresh"
+)
+
+// ---- the acquire (lease.AcquireHA, classifyAndTake; Tasks 6 and 9) ----
+
+// sameBoxEmpty is the same-box emptiness proof (activator, Task 12): the
+// row is contained (every box here is nested), this agent's startup sweep
+// proved every unit stopped, this agent process never took the host, and
+// the host's slice reads empty. No S3 request.
+func (w *world) sameBoxEmpty(b *box, h string) bool {
+	return (b.Swept || !on("recover-without-sweep")) && !b.AcquiredHere[h] && w.sliceEmpty(b, h)
+}
+
+// sliceEmpty reads the host slice's cgroup.events on b: populated while
+// any unit of the host runs there.
+func (w *world) sliceEmpty(b *box, h string) bool {
+	for _, u := range b.Units[h] {
+		if u.Running {
+			return false
+		}
+	}
+	return true
+}
+
+// decideAcquire is hafresh.DecideAcquire with this box's proofs.
+func (w *world) decideAcquire(b *box, h string, v hafresh.View) hafresh.Decision {
+	proof := func() (bool, error) { return w.sameBoxEmpty(b, h), nil }
+	if !on("same-box-no-proof") {
+		proof = func() (bool, error) { return true, nil }
+	}
+	d := hafresh.DecideAcquire(v, b.Self, w.now(), hafresh.Proofs{SameBoxEmpty: proof})
+	if !on("expiry-authorizes") && d.Action == hafresh.ActRefuse && d.Reason == hafresh.ReasonOtherExpired {
+		d = hafresh.Decision{Action: hafresh.ActTake, Reason: "expired"}
+	}
+	return d
+}
+
+// classify is one round's decision on v (AcquireHA's decide func): ""
+// takes; anything else is the refusal, and nothing is written.
+func (w *world) classify(b *box, h string, v hafresh.View) string {
+	d := w.decideAcquire(b, h, v)
+	switch d.Action {
+	case hafresh.ActCreate:
+		if on("first-wake-ignores-leftovers") && !w.s3[h].empty() {
+			return "leftover data"
+		}
+		return ""
+	case hafresh.ActTake:
+		return ""
+	case hafresh.ActHeld:
+		return "held by " + d.Reason
+	}
+	return d.Reason
+}
+
+// take writes the next lease over v, conditional on it, owned by b's agent
+// process: generation 1 over an absent lock, v's plus one otherwise.
+func (w *world) take(b *box, h string, v hafresh.View, ha bool) *entry {
+	gen := int64(1)
+	if !v.Absent {
+		gen = v.Lock.Generation + 1
+	}
+	expires := w.now().Add(ttlTicks * tick)
+	if !w.putLock(h, w.leaseBody(gen, hafresh.OwnerFor(b.Self, b.PID, ha), expires), v) {
+		return nil
+	}
+	return &entry{Host: h, HA: ha, ETag: w.s3[h].ETag, Gen: gen, Expires: expires, View: v}
+}
+
+// acquireHA is the classify-and-take loop, at most three rounds. pre is a
+// round 0 already read and classified (an acquire whose PUT comes a step
+// after its GET); nil reads now.
+func (w *world) acquireHA(b *box, h string, pre *pending) (*entry, string) {
+	for round := 0; round < 3; round++ {
+		var v hafresh.View
+		if round == 0 && pre != nil {
+			v = pre.View
+		} else {
+			if round > 0 && !on("legacy-fallback-on-ha") {
+				return w.acquireLeaseLitestream(b, h)
+			}
+			v = w.view(h)
+			if why := w.classify(b, h, v); why != "" {
+				return nil, why
+			}
+		}
+		if e := w.take(b, h, v, true); e != nil {
+			return e, ""
+		}
+		w.event("reclassified")
+		w.logf("box%d: %s: the lock changed since it was read; read and classify again", b.ID, h)
+	}
+	return nil, "contended"
+}
+
+// acquireLeaseLitestream is litestream's AcquireLease, which the HA
+// acquire must never fall back to (r2.6): any lock that is absent or
+// expired is free.
+func (w *world) acquireLeaseLitestream(b *box, h string) (*entry, string) {
+	v := w.view(h)
+	if !v.Absent && !w.now().After(v.Lock.ExpiresAt) {
+		return nil, "held by " + v.Lock.Owner
+	}
+	if e := w.take(b, h, v, true); e != nil {
+		return e, ""
+	}
+	return nil, "contended"
+}
+
+// ---- the wake (activator.acquireClassified, restoreHA; Task 9) ----
+
+// wakeOpts are a wake's faults.
+type wakeOpts struct {
+	LateAck       bool // the take is acknowledged after its safe deadline
+	RestoreFails  bool // the restore fails after the copy was set aside
+	FailAfterRepl bool // the wake fails after replication has started
+	SettleFails   bool // the owed marker's retry before the acquire fails
+	MarkerFails   bool // the unclean release's marker PUT fails
+
+	// Straggler: with FailAfterRepl, a unit of the host the failed wake's
+	// stop missed (a replacement invocation the observer counts as the
+	// tracked one's exit), exiting in this many ticks.
+	Straggler int
+
+	// CrashBeforeRestore: the agent dies after the acquire's PUT landed
+	// and before the restore read or touched the local copy. The lock is
+	// left as this box's lease, with no release marker.
+	CrashBeforeRestore bool
+}
+
+// wake is a request's wake of h at b, which has no entry for it. pre is a
+// round 0 the box already read (wake-begin). It reports what happened.
+func (w *world) wake(b *box, h string, o wakeOpts, pre *pending) string {
+	if pre == nil && w.consultsStaleIndex(b, h) {
+		// The box's index says legacy: the legacy acquire classifies the
+		// lock first (takeLegacy over a present lock, createLease over an
+		// absent one, which writes a legacy lease).
+		w.event("legacy-path")
+		v := w.view(h)
+		if v.HAOn() && on("legacy-takes-ha-lock") {
+			w.event("ha-lock-on-legacy-path")
+			b.StaleNeg[h] = false // MarkHA: the host is HA on this box from now on
+			w.logf("box%d: %s: the lock is HA-format; the host is HA from now on", b.ID, h)
+		} else {
+			if !v.Absent && !w.now().After(v.Lock.ExpiresAt) {
+				w.event("refused-held")
+				return "legacy: held"
+			}
+			e := w.take(b, h, v, false)
+			if e == nil {
+				return "legacy: lost"
+			}
+			return w.legacyWake(b, h, e)
+		}
+	}
+	if pre == nil {
+		if ob := b.Owed[h]; ob != nil && !w.retryObligation(b, ob, o.SettleFails) {
+			w.event("refused-settle")
+			return "refused: the owed marker could not be settled"
+		}
+	}
+	e, why := w.acquireHA(b, h, pre)
+	if e == nil {
+		switch {
+		case strings.HasPrefix(why, "held"):
+			w.event("refused-held")
+		case why == hafresh.ReasonOtherExpired:
+			w.event("refused-other-expired")
+		case strings.HasPrefix(why, hafresh.ReasonSameBoxUnsure):
+			w.event("refused-same-box")
+		case why == "leftover data":
+			w.event("refused-leftover-data")
+		default:
+			w.event("refused-other")
+		}
+		w.logf("box%d: %s: wake refused: %s (lock %s)", b.ID, h, why, w.lockString(h))
+		return "refused: " + why
+	}
+	b.AcquiredHere[h] = true
+	if !e.View.Absent && e.View.Lock.Release == nil {
+		w.event("same-box-retake")
+	}
+	w.logf("box%d: %s: acquired over %s", b.ID, h, viewWord(e.View))
+	if o.CrashBeforeRestore {
+		w.event("crash-before-restore")
+		w.crash(b)
+		return "crashed before restore"
+	}
+	if o.LateAck {
+		// The acquire's own cleanup: the lock is ours, the deadline is not.
+		w.event("late-ack")
+		w.releaseUnclean(b, h, e, 0, o.MarkerFails)
+		return "late ack"
+	}
+	l := w.local(b, h)
+	if e.View.Absent {
+		// A first wake: the prefix was proven empty, so boot fresh.
+		w.setAside(l)
+		w.fresh(l)
+		w.event("fresh")
+	} else {
+		keep, reason := w.decideKeep(b, h, e.View, l.now())
+		if keep {
+			w.event("kept")
+		} else {
+			w.setAside(l)
+			if o.RestoreFails {
+				w.event("failed-restore")
+				w.releaseUnclean(b, h, e, 0, o.MarkerFails)
+				return "failed restore"
+			}
+			w.restore(l, h)
+			w.event("restored")
+		}
+		w.logf("box%d: %s: keep=%v (%s)", b.ID, h, keep, reason)
+	}
+	w.startWake(b, h, e, l)
+	if o.FailAfterRepl {
+		w.event("failed-after-replication")
+		w.tenantWrite(b, h, false)
+		w.sync(b, h, false)
+		w.closeHA(b, h, o.MarkerFails, o.Straggler)
+		return "failed after replication"
+	}
+	return "served"
+}
+
+func viewWord(v hafresh.View) string {
+	switch {
+	case v.Absent:
+		return "an absent lock"
+	case v.Lock.Release != nil && v.Lock.Release.Clean:
+		return "a clean marker of " + v.Lock.Release.Box
+	case v.Lock.Release != nil:
+		return "an unclean marker of " + v.Lock.Release.Box
+	}
+	return "an expired lease of " + v.Lock.Owner
+}
+
+// consultsStaleIndex reports whether b's wake of h goes through its stale
+// negative index entry, the legacy acquire (activator.acquireClassified,
+// step 3). With hostnames reused, always. With hostnames never reused (the
+// default, #199), a name with no lock.json has never been woken under any
+// lifetime, so no box can hold an entry for it: the entry is consulted only
+// once the host's HA lock exists. The absent-lock case is the known gap
+// TestKnownGapReusedHostnameLegacyWake documents.
+func (w *world) consultsStaleIndex(b *box, h string) bool {
+	return b.StaleNeg[h] && (w.ReuseHostnames || w.s3[h].ETag != "")
+}
+
+// decideKeep is hafresh.DecideKeep over the view the acquire classified.
+func (w *world) decideKeep(b *box, h string, v hafresh.View, now hafresh.LocalNow) (bool, string) {
+	if !on("keep-without-marker") && !v.Absent && v.Lock.Release == nil && now.HaveRecord {
+		// Markerless reuse: with no release marker in the lock (this box's
+		// own lease, re-taken after a crash), the box's own release record
+		// stands in for the marker.
+		m := now.Record.Marker
+		v = hafresh.View{Lock: hafresh.Lock{Owner: hafresh.MarkerOwner(m), Release: &m}}
+	}
+	if !on("keep-unclean") && !v.Absent && v.Lock.Release != nil {
+		m := *v.Lock.Release
+		m.Clean = true
+		v.Lock.Release = &m
+	}
+	return hafresh.DecideKeep(v, b.Self, w.lifetime(h), now)
+}
+
+// startWake starts the host's main unit and its entry: the replicator from
+// the local position, the publisher from the manifest the copy matches.
+// The box serves from here on, so I2 is checked now.
+func (w *world) startWake(b *box, h string, e *entry, l *localCopy) {
+	p := w.s3[h]
+	b.Units[h] = append(b.Units[h], &unit{Running: true})
+	e.Uploaded = l.TXID
+	pub := &publisher{Box: b.ID, PID: b.PID, Host: h, Gen: p.Gen, Last: p.Files}
+	if l.Record != nil {
+		// A keep: a restore or a fresh boot removed the record. The
+		// publisher continues from the manifest the record names.
+		pub.Gen, pub.Last = genSeq(l.Record.Marker.FilesGen), l.Files
+	}
+	e.Pub = pub
+	b.Entries[h] = e
+	w.event("served")
+	w.checkServe(b, h)
+}
+
+func genSeq(gen string) int {
+	seq, _, _ := strings.Cut(gen, ":")
+	n, _ := strconv.Atoi(seq)
+	return n
+}
+
+func (w *world) local(b *box, h string) *localCopy {
+	l := b.Local[h]
+	if l == nil {
+		l = &localCopy{WALEmpty: true}
+		b.Local[h] = l
+	}
+	return l
+}
+
+// setAside moves the database and files aside and removes the release
+// record and litestream's local state.
+func (w *world) setAside(l *localCopy) {
+	*l = localCopy{WALEmpty: true}
+}
+
+// restore restores the database from the replica chain's head and the
+// files from the manifest, into a clean tree.
+func (w *world) restore(l *localCopy, h string) {
+	p := w.s3[h]
+	t := w.newClock()
+	*l = localCopy{
+		DBExists: true, DB: hafresh.FileID{Inode: w.newInode(), Size: 4096, MtimeNs: t, CtimeNs: t}, WALEmpty: true,
+		TXID: p.MaxTXID, Ver: p.HeadVer, Tree: true, Files: p.Files, TreeMeta: w.newClock(),
+	}
+}
+
+// fresh is a first wake's empty database and empty files tree.
+func (w *world) fresh(l *localCopy) {
+	t := w.newClock()
+	*l = localCopy{
+		DBExists: true, DB: hafresh.FileID{Inode: w.newInode(), Size: 4096, MtimeNs: t, CtimeNs: t}, WALEmpty: true,
+		Tree: true, TreeMeta: w.newClock(),
+	}
+}
+
+// legacyWake is the legacy path's wake (restorePlain): it keeps any local
+// database file, and restores only when there is none. Only a mutation
+// reaches it for a born-HA host.
+func (w *world) legacyWake(b *box, h string, e *entry) string {
+	w.event("legacy-wake")
+	l := w.local(b, h)
+	if !l.DBExists {
+		w.restore(l, h)
+	}
+	b.Units[h] = append(b.Units[h], &unit{Running: true})
+	e.Uploaded = l.TXID
+	b.Entries[h] = e
+	w.logf("box%d: %s: woken by the legacy path over %s", b.ID, h, viewWord(e.View))
+	w.event("served")
+	w.checkServe(b, h)
+	return "legacy served"
+}
+
+// ---- tenant writes, replication, files ----
+
+// tenantWrite is a request's write: one transaction into the WAL, and
+// maybe a change to the files tree.
+func (w *world) tenantWrite(b *box, h string, filesToo bool) {
+	l := b.Local[h]
+	l.TXID++
+	l.Ver = w.newVer()
+	l.WALEmpty = false
+	if filesToo {
+		l.Files = files{Ver: w.newVer()}
+		l.TreeMeta = w.newClock()
+	}
+}
+
+// checkpoint copies the WAL into the database file: the file changes.
+func (w *world) checkpoint(l *localCopy) {
+	t := w.newClock()
+	l.WALEmpty = true
+	l.DB.MtimeNs, l.DB.CtimeNs = t, t
+	l.DB.Size += 4096
+}
+
+// sync is one replicator sync: an upload of everything past the uploaded
+// position, then maybe a checkpoint.
+func (w *world) sync(b *box, h string, ckpt bool) {
+	e, l := b.Entries[h], b.Local[h]
+	if l.TXID > e.Uploaded {
+		w.replicaWrite(b, b.PID, h, l.TXID, l.Ver)
+		e.Uploaded = l.TXID
+	}
+	if ckpt && !l.WALEmpty {
+		w.checkpoint(l)
+	}
+}
+
+// replicaWrite is one LTX upload. I1: from the lock's holder, at a TXID
+// the chain does not hold.
+func (w *world) replicaWrite(b *box, pid int, h string, txid uint64, ver int) {
+	p := w.s3[h]
+	w.checkHolder(b, pid, h, fmt.Sprintf("replica write txid %d", txid))
+	if txid <= p.MaxTXID {
+		w.fail("I1", "box%d (pid %d) uploaded txid %d for %s, which the replica already holds (head %d)", b.ID, pid, txid, h, p.MaxTXID)
+	}
+	p.Chain = append(p.Chain, ltx{TXID: txid, Ver: ver, Box: b.ID, PID: pid})
+	if txid > p.MaxTXID {
+		p.MaxTXID = txid
+	}
+	p.HeadVer = ver
+	w.logf("box%d: %s: uploaded txid %d", b.ID, h, txid)
+}
+
+// manifestWrite is a files manifest commit, conditional on the
+// publisher's generation. I1: from the lock's holder.
+func (w *world) manifestWrite(b *box, pub *publisher, f files) bool {
+	p := w.s3[pub.Host]
+	if p.Gen != pub.Gen {
+		pub.Broken = true
+		w.logf("box%d: %s: the manifest was superseded; the publisher stops", b.ID, pub.Host)
+		return false
+	}
+	w.checkHolder(b, pub.PID, pub.Host, fmt.Sprintf("manifest commit gen %d", p.Gen+1))
+	p.Gen++
+	p.Files = f
+	pub.Gen, pub.Last = p.Gen, f
+	w.event("manifest-committed")
+	w.logf("box%d: %s: committed manifest gen %d", b.ID, pub.Host, p.Gen)
+	return true
+}
+
+// publishTick is the publisher's cadence: an in-flight snapshot commits
+// when it is done; a changed tree starts one.
+func (w *world) publishTick(b *box, h string, e *entry) {
+	pub := e.Pub
+	if pub.Broken {
+		return
+	}
+	if s := pub.Inflight; s != nil {
+		if w.step >= s.DoneAt {
+			pub.Inflight = nil
+			w.manifestWrite(b, pub, s.Files)
+		}
+		return
+	}
+	if !w.scripted && b.Local[h].Files != pub.Last && w.pct(30) {
+		w.startSnapshot(b, h, 1+w.rng.Intn(3))
+	}
+}
+
+// startSnapshot starts a snapshot of the tree as it is now, done in d ticks.
+func (w *world) startSnapshot(b *box, h string, d int) {
+	pub := b.Entries[h].Pub
+	pub.Inflight = &snapshot{Files: b.Local[h].Files, DoneAt: w.step + d}
+	w.logf("box%d: %s: a snapshot starts", b.ID, h)
+}
+
+// strayTick runs publishers that outlived their release (a mutation only).
+func (w *world) strayTick(b *box) {
+	var keep []*publisher
+	for _, pub := range b.Strays {
+		s := pub.Inflight
+		if s == nil || pub.Broken {
+			continue
+		}
+		if w.step < s.DoneAt {
+			keep = append(keep, pub)
+			continue
+		}
+		pub.Inflight = nil
+		w.logf("box%d: %s: a publisher that outlived its release commits", b.ID, pub.Host)
+		w.manifestWrite(b, pub, s.Files)
+	}
+	b.Strays = keep
+}
+
+// renew is the renewer: once fewer than renewWithin ticks remain, a
+// conditional PUT of the same lease with a new expiry. A lock that changed
+// under it means the lease is lost: the host is stopped.
+func (w *world) renew(b *box, h string) {
+	e := b.Entries[h]
+	if e.Expires.Sub(w.now()) > renewWithin*tick {
+		return
+	}
+	expires := w.now().Add(ttlTicks * tick)
+	if !w.putLock(h, w.leaseBody(e.Gen, hafresh.OwnerFor(b.Self, b.PID, e.HA), expires), hafresh.View{ETag: e.ETag}) {
+		w.event("lease-lost")
+		w.logf("box%d: %s: the renewal lost its condition; the lease is lost and the host stops", b.ID, h)
+		w.stopMain(b, h)
+		delete(b.Entries, h)
+		return
+	}
+	e.ETag, e.Expires = w.s3[h].ETag, expires
+}
+
+func (w *world) stopMain(b *box, h string) {
+	us := b.Units[h][:0]
+	for _, u := range b.Units[h] {
+		if u.Straggler || u.Orphan {
+			us = append(us, u)
+		}
+	}
+	b.Units[h] = us
+}
+
+// ---- releases (lease.releaseWithMarker, activator.releaseHAClean) ----
+
+// sleepOpts are a graceful sleep's faults.
+type sleepOpts struct {
+	Straggler       int  // a unit of the host the stop missed, exiting in this many ticks
+	FinalIncomplete bool // the final files publish skips an entry
+	SyncFails       bool // the final database sync fails
+	MarkerFails     bool // the marker PUT fails
+
+	// Failed: a failed wake's release held by its host slice
+	// (cleanupFailedWake, the reaper): unclean, at the replica's position.
+	Failed bool
+}
+
+// sleep is the graceful sleep: the stop (proven for the main unit), then
+// the release, which waits while the host's slice is populated.
+func (w *world) sleep(b *box, h string, o sleepOpts) {
+	e := b.Entries[h]
+	if !e.HA {
+		w.legacySleep(b, h)
+		return
+	}
+	w.stopMain(b, h)
+	if o.Straggler > 0 {
+		b.Units[h] = append(b.Units[h], &unit{Running: true, Straggler: true, ExitAt: w.step + o.Straggler})
+	}
+	e.Releasing = &o
+	w.tryRelease(b, h)
+}
+
+// tryRelease is releaseHAClean once the stop has been proven: the host's
+// slice read empty, stopFiles and Final, Finish, the local release record,
+// then the marker; nothing after it.
+func (w *world) tryRelease(b *box, h string) {
+	e := b.Entries[h]
+	o := *e.Releasing
+	if o.Failed {
+		if on("failed-wake-before-slice-empty") && !w.sliceEmpty(b, h) {
+			return
+		}
+		w.sync(b, h, false)
+		w.releaseUnclean(b, h, e, e.Uploaded, o.MarkerFails)
+		return
+	}
+	if on("marker-before-slice-empty") && !w.sliceEmpty(b, h) {
+		w.event("release-held")
+		w.logf("box%d: %s: the host's slice is not proven empty; the release waits", b.ID, h)
+		return
+	}
+	l := b.Local[h]
+	base := hafresh.Marker{V: 1, Box: b.Self.Ref, IID: b.Self.IID, Lifetime: w.lifetime(h), At: w.now()}
+	if !on("marker-before-final") {
+		m := base
+		m.TXID, m.FilesGen, m.Clean = e.Uploaded, w.gen(e.Pub.Gen), true
+		w.putMarker(b, h, e, m, o.MarkerFails)
+		w.stopAndFinal(b, h, e, o.FinalIncomplete)
+		w.finish(b, h, e, o.SyncFails)
+		w.writeRecord(l, m)
+		delete(b.Entries, h)
+		return
+	}
+	gen, complete := w.stopAndFinal(b, h, e, o.FinalIncomplete)
+	txid, synced := w.finish(b, h, e, o.SyncFails)
+	m := base
+	m.TXID, m.FilesGen, m.Clean = txid, gen, complete && synced
+	w.writeRecord(l, m)
+	w.putMarker(b, h, e, m, o.MarkerFails)
+	delete(b.Entries, h)
+}
+
+// stopAndFinal is stopFiles (joining the publisher: its in-flight snapshot
+// commits or fails) and then Final: one last full publish. complete is
+// SyncStats.Complete and a landed commit.
+func (w *world) stopAndFinal(b *box, h string, e *entry, incomplete bool) (string, bool) {
+	pub := e.Pub
+	if pub.Inflight != nil {
+		if on("publisher-outlives-release") {
+			s := pub.Inflight
+			pub.Inflight = nil
+			w.manifestWrite(b, pub, s.Files)
+		} else {
+			b.Strays = append(b.Strays, pub)
+		}
+	}
+	if pub.Broken {
+		return w.gen(pub.Gen), false
+	}
+	f := b.Local[h].Files
+	if incomplete {
+		f.Partial = true
+	}
+	if f != pub.Last && !w.manifestWrite(b, pub, f) {
+		return w.gen(pub.Gen), false
+	}
+	return w.gen(pub.Gen), !incomplete
+}
+
+// finish is the replicator's finalization: the final sync. txid is the
+// replica's position after it.
+func (w *world) finish(b *box, h string, e *entry, fails bool) (uint64, bool) {
+	if fails {
+		w.logf("box%d: %s: the final sync fails", b.ID, h)
+		return e.Uploaded, false
+	}
+	w.sync(b, h, false)
+	return e.Uploaded, true
+}
+
+// writeRecord is writeHARecord: a clean release truncates the WAL first,
+// then the record captures the marker, the database's identity, the WAL
+// and the tree digest.
+func (w *world) writeRecord(l *localCopy, m hafresh.Marker) {
+	if m.Clean && !l.WALEmpty {
+		w.checkpoint(l)
+	}
+	l.Record = &hafresh.LocalRecord{Marker: m, DB: l.DB, WALEmpty: l.WALEmpty, TreeDigest: l.digest()}
+}
+
+// putMarker is releaseWithMarker: MarkerBody at the lease's generation,
+// If-Match its ETag. A failure is an obligation, persisted before the
+// error returns; a 412 means the lease is no longer ours.
+func (w *world) putMarker(b *box, h string, e *entry, m hafresh.Marker, fails bool) {
+	body, err := hafresh.MarkerBody(e.Gen, m)
+	if err != nil {
+		w.fail("MODEL", "MarkerBody: %v", err)
+		return
+	}
+	if fails {
+		ob := &obligation{Host: h, ETag: e.ETag, Body: body}
+		b.Owed[h] = ob
+		if on("obligation-in-memory-only") {
+			b.Disk[h] = ob
+		}
+		w.owed[h][e.ETag] = true
+		w.event("marker-owed")
+		w.logf("box%d: %s: the marker PUT fails; owed (If-Match %s)", b.ID, h, e.ETag)
+		return
+	}
+	if !w.putLock(h, body, hafresh.View{ETag: e.ETag}) {
+		w.event("marker-void")
+		return
+	}
+	if m.Clean {
+		w.event("marker-clean")
+	} else {
+		w.event("marker-unclean")
+	}
+	w.logf("box%d: %s: released with a marker (clean %v, txid %d, files %s)", b.ID, h, m.Clean, m.TXID, m.FilesGen)
+}
+
+// releaseUnclean is every release but the clean one: the acquire's cleanup
+// after a late acknowledgement, a failed restore, and Close. The marker is
+// unclean, at txid.
+func (w *world) releaseUnclean(b *box, h string, e *entry, txid uint64, markerFails bool) {
+	delete(b.Entries, h)
+	if !on("cleanup-deletes-lock") {
+		w.deleteLock(h, e.ETag)
+		w.logf("box%d: %s: released by deleting the lock", b.ID, h)
+		return
+	}
+	m := hafresh.Marker{V: 1, Box: b.Self.Ref, IID: b.Self.IID, Lifetime: w.lifetime(h), TXID: txid, At: w.now()}
+	w.putMarker(b, h, e, m, markerFails)
+}
+
+// closeHA is a failed wake's Close after replication started: the unit is
+// stopped, the replicator finalizes (its final sync), then the unclean
+// marker at the replica's position. straggler is a unit of the host the
+// stop missed: while the host's slice holds it, the release is held
+// (haHostEmpty, final review F1) with the lease held and renewing, the
+// files publisher stopped, and the sweep retries it (tryRelease).
+func (w *world) closeHA(b *box, h string, markerFails bool, straggler int) {
+	e := b.Entries[h]
+	w.stopMain(b, h)
+	if straggler > 0 {
+		b.Units[h] = append(b.Units[h], &unit{Running: true, Straggler: true, ExitAt: w.step + straggler})
+	}
+	if on("failed-wake-before-slice-empty") && !w.sliceEmpty(b, h) {
+		e.Pub = nil // stopFiles ran first, and joined it
+		e.Releasing = &sleepOpts{Failed: true, MarkerFails: markerFails}
+		w.event("failed-wake-held")
+		w.logf("box%d: %s: the failed wake's host slice is not proven empty; the lease is kept", b.ID, h)
+		return
+	}
+	w.sync(b, h, false)
+	w.releaseUnclean(b, h, e, e.Uploaded, markerFails)
+}
+
+// legacySleep is the legacy Close: the final sync, then a DELETE of the
+// lock, If-Match.
+func (w *world) legacySleep(b *box, h string) {
+	e := b.Entries[h]
+	w.stopMain(b, h)
+	w.sync(b, h, false)
+	delete(b.Entries, h)
+	w.deleteLock(h, e.ETag)
+	w.logf("box%d: %s: legacy release deleted the lock", b.ID, h)
+}
+
+// retryObligation is one retry of an owed marker: one PUT, If-Match the
+// owed ETag. Success or a 412 ends it; anything else keeps it. false only
+// when the PUT failed.
+func (w *world) retryObligation(b *box, ob *obligation, fails bool) bool {
+	if fails {
+		w.logf("box%d: %s: the owed marker's retry fails", b.ID, ob.Host)
+		return false
+	}
+	delete(b.Owed, ob.Host)
+	delete(b.Disk, ob.Host)
+	if w.putLock(ob.Host, ob.Body, hafresh.View{ETag: ob.ETag}) {
+		w.event("obligation-discharged")
+		w.logf("box%d: %s: the owed marker is written", b.ID, ob.Host)
+	} else {
+		w.event("obligation-void")
+	}
+	return true
+}
+
+// ---- agents ----
+
+// crash kills b's agent: its memory goes (entries, pending acquires, owed
+// markers not on disk, publishers); the host units outlive it as orphans.
+func (w *world) crash(b *box) {
+	b.Agent = agentDown
+	for _, h := range w.hosts {
+		for _, u := range b.Units[h] {
+			if !u.Straggler {
+				u.Orphan = true
+			}
+		}
+	}
+	b.Entries = map[string]*entry{}
+	b.Pending = map[string]*pending{}
+	b.Owed = map[string]*obligation{}
+	b.Strays = nil
+	b.AcquiredHere = map[string]bool{}
+	b.Swept = false
+	w.event("crash")
+	w.logf("box%d: the agent crashes", b.ID)
+}
+
+// restart starts a new agent process: its startup sweep (which, when it
+// succeeds, proves every unit on the box stopped) and the obligations on
+// disk.
+func (w *world) restart(b *box, sweepOK bool) {
+	b.Agent = agentUp
+	b.PID = w.newPID()
+	b.Swept = sweepOK
+	if sweepOK {
+		b.Units = map[string][]*unit{}
+	}
+	for h, ob := range b.Disk {
+		b.Owed[h] = ob
+	}
+	w.event("restart")
+	w.logf("box%d: the agent restarts as pid %d (sweep ok %v)", b.ID, b.PID, sweepOK)
+}
+
+func (w *world) hang(b *box, d int) {
+	b.Agent = agentHung
+	b.HungTill = w.step + d
+	w.event("hang")
+	w.logf("box%d: the agent hangs for %d ticks", b.ID, d)
+}
+
+// plant writes objects under a host's prefix whose lock is absent: what an
+// earlier life of the name, or a hand, left behind.
+func (w *world) plant(h string) {
+	p := w.s3[h]
+	ver := w.newVer()
+	for i := uint64(1); i <= 3; i++ {
+		p.Chain = append(p.Chain, ltx{TXID: i, Ver: ver, Box: -1})
+	}
+	p.MaxTXID, p.HeadVer = 3, ver
+	p.Gen, p.Files = 1, files{Ver: w.newVer()}
+	p.Planted = true
+	w.event("leftovers-planted")
+	w.logf("%s: leftover objects planted under an absent lock", h)
+}
+
+// ---- the random walk ----
+
+func (w *world) randomBox() *box    { return w.boxes[w.rng.Intn(len(w.boxes))] }
+func (w *world) randomHost() string { return w.hosts[w.rng.Intn(len(w.hosts))] }
+
+func (w *world) randomWakeOpts() wakeOpts {
+	var o wakeOpts
+	n := w.rng.Intn(100)
+	if !w.calm() {
+		o.LateAck = n < 5
+		o.RestoreFails = n >= 5 && n < 10
+		o.FailAfterRepl = n >= 10 && n < 15
+		if o.FailAfterRepl && w.pct(50) {
+			o.Straggler = 1 + w.rng.Intn(3)
+		}
+		o.CrashBeforeRestore = n >= 15 && n < 18
+	}
+	o.SettleFails = w.fault(30)
+	o.MarkerFails = w.fault(15)
+	return o
+}
+
+func (w *world) randomSleepOpts() sleepOpts {
+	var o sleepOpts
+	if w.fault(20) {
+		o.Straggler = 1 + w.rng.Intn(3)
+	}
+	o.FinalIncomplete = w.fault(10)
+	o.SyncFails = w.fault(10)
+	o.MarkerFails = w.fault(15)
+	return o
+}
+
+// idle reports whether b's agent has nothing in flight for h.
+func idle(b *box, h string) bool { return b.Entries[h] == nil && b.Pending[h] == nil }
+
+func init() {
+	actions = append(actions,
+		// A request at a random box: a write where the host is awake there,
+		// else a wake.
+		action{"request", 30, func(w *world) bool {
+			b, h := w.randomBox(), w.randomHost()
+			o := w.randomWakeOpts()
+			if b.Agent != agentUp || b.Pending[h] != nil {
+				return false
+			}
+			if e := b.Entries[h]; e != nil {
+				if e.Releasing != nil {
+					return false
+				}
+				w.tenantWrite(b, h, w.pct(40))
+				return true
+			}
+			w.logf("box%d: %s: wake: %s", b.ID, h, w.wake(b, h, o, nil))
+			return true
+		}},
+		// A wake's GET and classification, whose PUT comes later
+		// (wake-finish): concurrent cold wakes, a lock changing between
+		// GET and PUT.
+		action{"wake-begin", 5, func(w *world) bool {
+			b, h := w.randomBox(), w.randomHost()
+			settle := w.fault(30)
+			if b.Agent != agentUp || !idle(b, h) || w.consultsStaleIndex(b, h) {
+				return false
+			}
+			if ob := b.Owed[h]; ob != nil && !w.retryObligation(b, ob, settle) {
+				w.event("refused-settle")
+				return true
+			}
+			v := w.view(h)
+			if why := w.classify(b, h, v); why != "" {
+				w.logf("box%d: %s: wake refused at its read: %s", b.ID, h, why)
+				return true
+			}
+			b.Pending[h] = &pending{View: v, At: w.step}
+			w.logf("box%d: %s: read %s and classified it; the PUT is pending", b.ID, h, viewWord(v))
+			return true
+		}},
+		action{"wake-finish", 5, func(w *world) bool {
+			type bh struct {
+				b *box
+				h string
+			}
+			var ps []bh
+			for _, b := range w.boxes {
+				for _, h := range w.hosts {
+					if b.Agent == agentUp && b.Pending[h] != nil {
+						ps = append(ps, bh{b, h})
+					}
+				}
+			}
+			if len(ps) == 0 {
+				return false
+			}
+			x := ps[w.rng.Intn(len(ps))]
+			pd := x.b.Pending[x.h]
+			delete(x.b.Pending, x.h)
+			w.logf("box%d: %s: the pending PUT (read at step %d): %s", x.b.ID, x.h, pd.At, w.wake(x.b, x.h, wakeOpts{MarkerFails: w.fault(15)}, pd))
+			return true
+		}},
+		action{"sleep", 10, func(w *world) bool {
+			b, h := w.randomBox(), w.randomHost()
+			o := w.randomSleepOpts()
+			e := b.Entries[h]
+			if b.Agent != agentUp || e == nil || e.Releasing != nil {
+				return false
+			}
+			w.sleep(b, h, o)
+			return true
+		}},
+		// A write to a box's local copy while the host sleeps there: the
+		// database (into the WAL, maybe checkpointed) or the files tree.
+		action{"tenant-write-asleep", 3, func(w *world) bool {
+			b, h := w.randomBox(), w.randomHost()
+			dbWrite, ckpt := w.pct(50), w.pct(50)
+			l := b.Local[h]
+			if w.calm() || l == nil || !l.DBExists || b.Entries[h] != nil || len(b.Units[h]) > 0 {
+				return false
+			}
+			if dbWrite {
+				l.TXID++
+				l.Ver = w.newVer()
+				l.WALEmpty = false
+				if ckpt {
+					w.checkpoint(l)
+				}
+			} else {
+				l.Files = files{Ver: w.newVer()}
+				l.TreeMeta = w.newClock()
+			}
+			w.logf("box%d: %s: the local copy changes while the host sleeps (db %v)", b.ID, h, dbWrite)
+			return true
+		}},
+		action{"agent-crash", 2, func(w *world) bool {
+			b := w.randomBox()
+			if w.calm() || b.Agent == agentDown {
+				return false
+			}
+			w.crash(b)
+			return true
+		}},
+		action{"agent-restart", 6, func(w *world) bool {
+			b := w.randomBox()
+			sweepOK := !w.fault(30)
+			if b.Agent != agentDown {
+				return false
+			}
+			w.restart(b, sweepOK)
+			return true
+		}},
+		// A hang, mostly past the TTL, then the agent resumes by itself.
+		action{"agent-hang", 2, func(w *world) bool {
+			b := w.randomBox()
+			d := 1 + w.rng.Intn(ttlTicks)
+			if w.pct(70) {
+				d = ttlTicks + 1 + w.rng.Intn(6)
+			}
+			if w.calm() || b.Agent != agentUp {
+				return false
+			}
+			w.hang(b, d)
+			return true
+		}},
+		action{"plant-leftovers", 1, func(w *world) bool {
+			h := w.randomHost()
+			p := w.s3[h]
+			if w.calm() || p.ETag != "" || !p.empty() {
+				return false
+			}
+			for _, b := range w.boxes {
+				if b.Pending[h] != nil {
+					return false
+				}
+			}
+			w.plant(h)
+			return true
+		}},
+		// A request at a box whose lifetime index holds a stale negative
+		// entry for the host: the legacy acquire classifies the lock first.
+		action{"legacy-wake", 3, func(w *world) bool {
+			type bh struct {
+				b *box
+				h string
+			}
+			var ps []bh
+			for _, b := range w.boxes {
+				for _, h := range w.hosts {
+					if b.Agent == agentUp && idle(b, h) && w.consultsStaleIndex(b, h) {
+						ps = append(ps, bh{b, h})
+					}
+				}
+			}
+			if len(ps) == 0 {
+				return false
+			}
+			x := ps[w.rng.Intn(len(ps))]
+			w.logf("box%d: %s: wake by a stale index: %s", x.b.ID, x.h, w.wake(x.b, x.h, wakeOpts{}, nil))
+			return true
+		}},
+	)
+}

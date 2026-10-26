@@ -56,6 +56,13 @@ type Record struct {
 	CreatedAt   time.Time             `json:"created_at"`
 	CreatedBy   string                `json:"created_by,omitempty"`
 
+	// HA marks a host born high-availability (region HA P1a): the console's
+	// create door stamps it when the record's region is one of
+	// CONSOLE_HA_REGIONS. Every box honours it, whatever its own
+	// CARLOS_REGION_HA, and nothing ever clears it. Additive and
+	// omitempty: every record written before it reads as not HA.
+	HA bool `json:"ha,omitempty"`
+
 	// Move is an in-flight residence move (issue #331, instance-move spec):
 	// present only between move-prepare and the cut's terminal flip, absent
 	// on every record at rest. Additive + omitempty — pre-move records parse
@@ -997,11 +1004,18 @@ func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
 // a key list that has gone stale between listing and this call should see
 // the record is gone, not a manufactured success for a write that touched
 // nothing.
+//
+// An HA record is never re-homed (region HA P1a, final review F3): the
+// refusal is *HAMoveError, decided under the CAS, so a record created HA
+// after a caller's own preflight read is refused too.
 func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, region string) error {
 	_, err := updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
 		if rec.Region != region {
 			if err := seedMoveRefusal(rec); err != nil {
 				return err
+			}
+			if rec.HA {
+				return &HAMoveError{Region: rec.Region}
 			}
 		}
 		rec.Region = region
@@ -1009,6 +1023,19 @@ func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, regi
 	})
 	return err
 }
+
+// HAMoveError is a region change refused because the record is HA (region
+// HA P1a: no offline move into or out of an HA host yet): an
+// ErrMoveConflict. Region is the record's. It is typed so a door that meets
+// it under the CAS (carlos apps place) answers the same refusal its
+// preflight does (the console's RHA-P1a-C1).
+type HAMoveError struct{ Region string }
+
+func (e *HAMoveError) Error() string {
+	return ErrMoveConflict.Error() + ": the record is HA, and its region does not change"
+}
+
+func (e *HAMoveError) Unwrap() error { return ErrMoveConflict }
 
 // updateRecord is the one read-CAS-put-one-retry scaffold under both
 // in-place record writers (SetRecordRegion, SetRecordMove): re-reading and

@@ -189,6 +189,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
@@ -219,18 +220,20 @@ func dataDir() string {
 // edge.RunWithActivator, which owns the serving loop and blocks until
 // SIGTERM/SIGINT.
 //
-// With CARLOS_HOST_CLAIM and CARLOS_REGION_HA on, a box that is not yet
-// enrolled with its guard armed runs region HA's joining mode instead, and
-// RunAgent returns once it can host, so systemd starts it again as the
-// claim agent (hostingGate, joining.go).
-//
-// Before either, a box its region's group launched resolves its group
+// Before it starts, a box its region's group launched resolves its group
 // reference, whatever the switches say: the loops runAgent starts read
-// the box's label once and keep it (agentEntry, joining.go).
+// the box's label once and keep it (agentEntry, agententry.go). Then it
+// names the box as the owner of the lease locks it writes; an instance id
+// IMDS did not answer within 2 seconds is asked for again every minute.
 func RunAgent(args []string) {
-	agentEntry(os.Getenv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf,
-		func() bool { return hostingGate(args) },
-		func() { runAgent(args, productionClaimFactory) })
+	var self hafresh.Self
+	identity := func() hafresh.Self { self = haSelfNow(os.Getenv, haIMDSClient); return self }
+	agentEntry(os.Getenv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf, identity, func() {
+		if self.IID == "" {
+			go haSelfRetry(context.Background(), os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
+		}
+		runAgent(args, productionClaimFactory)
+	})
 }
 
 func runAgent(args []string, buildClaims ClaimFactory) {
@@ -418,6 +421,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	started := make(chan struct{})
 	var startupDone <-chan struct{}
 	if cfg != nil {
+		// Region HA P1a: the record facts the HA classification reads on a
+		// lifetime index miss, and the box identity the keep decision
+		// compares, set before the backend copies cfg.
+		cfg.Record = haRecordFacts(openDeployStore, boxJudge)
+		cfg.Self = lease.CurrentSelf
 		// Exec children and carlos-app@ unit tenants share one state machine;
 		// the split backend dispatches per route on Backing. Note the arming
 		// gate is still the hibernate bucket env even though unit tenants
@@ -456,6 +464,23 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		}
 		if claims.Writes.Enabled {
 			eb.Timers = schedule.ClaimTimers{TimerStore: reg, Writes: claims.Writes, Context: agentCtx}
+		}
+		// Region HA P1a: the lifetime index the reconcile passes fill, the
+		// registry and files store an HA restore reads, the startup sweep's
+		// proof, and the obligation store, opened before the Service
+		// starts. A store that does not open is logged here and refuses
+		// every HA acquire on the box (lease.ErrNoObligationStore), which
+		// each refused wake reports: an obligation is never dropped.
+		eb.Lifetimes = boxLifetimes
+		eb.Registry = reg
+		eb.StartupSwept = seedSweptAtStart.Load
+		if fs, err := newProductionFilesStore(agentCtx, cfg.Bucket, cfg.Region); err != nil {
+			log.Printf("agent: region HA: files store: %v (every HA restore that needs it fails)", err)
+		} else {
+			eb.FilesStore = fs
+		}
+		if err := lease.SetObligationDir(filepath.Join(dd, ".ha-owed")); err != nil {
+			log.Printf("agent: region HA: obligation store: %v (every HA wake on this box refuses until it opens)", err)
 		}
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
@@ -3535,7 +3560,44 @@ func boxProvisionConfig(judge *provision.LifetimeJudge, configure []func(*provis
 	// a new size applies live on the next sweep (#329); nil-safe before
 	// the activator is armed.
 	cfg.PolicyChanged = noteSizeChanged
+	// The process's one lifetime index, which the activator reads before
+	// every wake of a provisioned instance (region HA P1a).
+	cfg.Lifetimes = boxLifetimes
 	return cfg
+}
+
+// boxLifetimes is the box's lifetime index (provision.LifetimeIndex): every
+// reconcile pass fills it, the activator's HA classification reads it.
+var boxLifetimes = &provision.LifetimeIndex{}
+
+// haRecordFacts is activator.Config.Record on this box: the host's record
+// read from the deployment store under the box's judge (judgedRecord, under
+// the route's effective account) and made a lifetime entry. A record its
+// host incarnation slot no longer vouches for reads as os.ErrNotExist, so
+// a stale lifetime never classifies a wake; a nil judge (host claims on) is
+// provision.GetRecord exactly. The store is opened on first use and kept; a
+// store that does not open is the read's error, and the wake fails closed.
+func haRecordFacts(open func(context.Context) (release.Store, error), judge *provision.LifetimeJudge) func(context.Context, registry.Route) (provision.LifetimeEntry, error) {
+	var mu sync.Mutex
+	var store release.Store
+	return func(ctx context.Context, rt registry.Route) (provision.LifetimeEntry, error) {
+		mu.Lock()
+		s := store
+		if s == nil {
+			var err error
+			if s, err = open(ctx); err != nil {
+				mu.Unlock()
+				return provision.LifetimeEntry{}, fmt.Errorf("deployment store: %w", err)
+			}
+			store = s
+		}
+		mu.Unlock()
+		rec, err := judgedRecord(ctx, s, judge, release.RouteAccount(rt), rt.App, rt.Host)
+		if err != nil {
+			return provision.LifetimeEntry{}, err
+		}
+		return provision.LifetimeEntryOf(*rec)
+	}
 }
 
 // resolveHost is the production DNS seam: the default resolver with a hard

@@ -39,6 +39,18 @@ type SyncStats struct {
 	Retry, Torn                      []string
 }
 
+// Complete reports a pass that published the whole tree as it stood: no
+// file over the cap (TooLarge), nothing that is not a regular file
+// (NotRegular), nothing that could not be read (Unreadable), replaced
+// mid-look (Retry) or changed while it was read (Torn). Only a complete
+// final pass lets a region HA release marker say clean (r2.8): every
+// other one leaves something on this box that the manifest does not
+// faithfully hold.
+func (s SyncStats) Complete() bool {
+	return len(s.TooLarge) == 0 && len(s.NotRegular) == 0 && len(s.Unreadable) == 0 &&
+		len(s.Retry) == 0 && len(s.Torn) == 0
+}
+
 // skipped reports whether rel, or any directory above it, is excluded.
 func skipped(skip func(string, bool) bool, rel string, isDir bool) bool {
 	if skip == nil {

@@ -37,13 +37,18 @@ type Publisher struct {
 	// carried. Every one of those Puts named the same etag, so at most one
 	// of them can be in storage.
 	inflight map[string]int64
+	// committed is the sha256 of the manifest body last committed, or read
+	// at Open: the body behind man.Seq. "" while there is none.
+	// committedBody is that body itself, nil while there is none.
+	committed     string
+	committedBody []byte
 }
 
 func Open(ctx context.Context, s release.Store, prefix string) (*Publisher, error) {
 	if err := checkPrefix(prefix); err != nil {
 		return nil, err
 	}
-	m, etag, _, err := load(ctx, s, prefix)
+	m, raw, etag, found, err := loadRaw(ctx, s, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +59,11 @@ func Open(ctx context.Context, s release.Store, prefix string) (*Publisher, erro
 	if err := manifestWithinCap(m); err != nil {
 		return nil, fmt.Errorf("hostfiles: open %s: the manifest cannot be continued, an operator must replace it: %w", prefix, err)
 	}
-	return &Publisher{s: s, prefix: prefix, man: m, etag: etag, next: m.Seq}, nil
+	p := &Publisher{s: s, prefix: prefix, man: m, etag: etag, next: m.Seq}
+	if found {
+		p.committed, p.committedBody = sum(raw), raw
+	}
+	return p, nil
 }
 
 // RestorableWithinCap is the check a caller makes before it starts work
@@ -102,7 +111,46 @@ func OpenAt(s release.Store, prefix string, body []byte, etag string) (*Publishe
 	if err := manifestWithinCap(m); err != nil {
 		return nil, fmt.Errorf("hostfiles: open %s: the manifest cannot be continued, an operator must replace it: %w", prefix, err)
 	}
-	return &Publisher{s: s, prefix: prefix, man: m, etag: etag, next: m.Seq}, nil
+	return &Publisher{s: s, prefix: prefix, man: m, etag: etag, next: m.Seq, committed: sum(body), committedBody: append([]byte(nil), body...)}, nil
+}
+
+// Baseline is a manifest as a publisher continues from it: its exact
+// bytes and the token the store answered for them, or Found false for a
+// prefix known to hold no manifest. A caller that already holds one (it
+// read the manifest to restore from it, or kept it from its own last
+// commit) opens a publisher on it with OpenBaseline, with no read.
+type Baseline struct {
+	Found bool
+	Body  []byte
+	ETag  string
+}
+
+// OpenBaseline is a publisher continuing from b with no read: OpenAt over
+// b's bytes and token, or, for a prefix known to hold no manifest, an
+// empty one whose first commit is a create (it fails ErrSuperseded if a
+// manifest appeared meanwhile, as Open's would).
+func OpenBaseline(s release.Store, prefix string, b Baseline) (*Publisher, error) {
+	if b.Found {
+		return OpenAt(s, prefix, b.Body, b.ETag)
+	}
+	if s == nil {
+		return nil, errors.New("hostfiles: open: no store")
+	}
+	if err := checkPrefix(prefix); err != nil {
+		return nil, err
+	}
+	return &Publisher{s: s, prefix: prefix, man: Manifest{V: ManifestVersion, Entries: map[string]Entry{}, Platform: map[string]Entry{}}}, nil
+}
+
+// Baseline is the manifest last committed (or opened on), as OpenBaseline
+// takes it: Found false while there is none.
+func (p *Publisher) Baseline() Baseline {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.committedBody == nil {
+		return Baseline{}
+	}
+	return Baseline{Found: true, Body: append([]byte(nil), p.committedBody...), ETag: p.etag}
 }
 
 func sum(body []byte) string {
@@ -129,6 +177,14 @@ func (p *Publisher) put(ctx context.Context, body []byte, mode uint32, torn bool
 
 // Stage records path's content. Content identical to what is already
 // staged or committed takes no sequence number and writes nothing.
+//
+// Stated limit (region HA P1a): Stage holds the publisher's lock across
+// its object PUT, so every other call on the publisher (a platform item's
+// stage, a commit) waits behind an upload already in flight. A region HA
+// host's one-second platform publication can therefore be late by at
+// most one app object upload. The final publish at release still makes a
+// complete pass, so a clean marker is unaffected. A follow-up separates
+// the uploads from the lock.
 func (p *Publisher) Stage(ctx context.Context, path string, body []byte, mode uint32, torn bool) error {
 	clean, err := CleanPath(path)
 	if err != nil {
@@ -249,7 +305,7 @@ func (p *Publisher) Commit(ctx context.Context) (int64, error) {
 		} else if seq, ok := p.inflight[sum(cur)]; ok {
 			// An earlier attempt landed and later stages changed the body.
 			// Adopt it, then write the current body once on top of it.
-			p.man.Seq, p.etag, p.inflight = seq, curEtag, nil
+			p.man.Seq, p.etag, p.inflight, p.committed, p.committedBody = seq, curEtag, nil, sum(cur), cur
 			etag, err = p.s.Put(ctx, ManifestKey(p.prefix), body, p.etag)
 			if errors.Is(err, release.ErrCASConflict) {
 				return 0, fmt.Errorf("%w: %s", ErrSuperseded, p.prefix)
@@ -268,7 +324,18 @@ func (p *Publisher) Commit(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	p.man.Seq, p.etag, p.dirty, p.inflight = out.Seq, etag, false, nil
+	p.committed, p.committedBody = sum(body), body
 	return out.Seq, nil
+}
+
+// Gen names the manifest revision last committed (or read at Open):
+// "<seq>:<sha256 hex of its exact body>". A region HA release marker
+// carries it as files_gen, and the keep decision compares it with the
+// local record's. With no manifest committed yet it is "0:".
+func (p *Publisher) Gen() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return fmt.Sprintf("%d:%s", p.man.Seq, p.committed)
 }
 
 // SetOrigins sets the manifest's carried origin set (Manifest.Origins),

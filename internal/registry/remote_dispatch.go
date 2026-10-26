@@ -269,6 +269,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetReplicas(q.Host, q.Replicas)
 	case "SetReplica":
 		err = r.SetReplica(q.Host, q.Replica)
+	case "SetHA":
+		err = r.SetHA(q.Host)
 	case "SetGate":
 		err = r.SetGate(q.Host, q.Hash)
 	case "SetRateLimit":

@@ -126,13 +126,12 @@ func RunSystemApply(args []string) {
 	if invalidChannel != "" {
 		log.Printf("system apply: %s=%q is not a channel; this box follows %s", systemChannelEnv, invalidChannel, channel)
 	}
-	claims, gateWait := systemApplyGate(os.Getenv)
 	a := &systemApplier{
 		rootMoves: rootMovesFloorIdentity, ops: productionSysOps(), openStore: openSystemStore, channel: channel,
 		optDir: release.OptDir(), dataDir: dataDir(), etcDir: "/etc", build: version.Build,
-		platform: runtime.GOOS + "-" + runtime.GOARCH, gateWait: gateWait, soak: systemGateSoak,
-		regionHA: regionHAEnabled(os.Getenv), claims: claims,
+		platform: runtime.GOOS + "-" + runtime.GOARCH, soak: systemGateSoak,
 	}
+	a.readEnvironment(os.Getenv)
 	a.floorHook = installFloorHook // decided under the apply lock, in Run
 	runErr := a.runWithRelease(ctx, *recover)
 	if runErr != nil {
@@ -256,10 +255,6 @@ type systemApplier struct {
 	build          string // version.Build of THIS process
 	platform       string // "<goos>-<goarch>"; the caller sets it from runtime
 	gateWait, soak time.Duration
-	// regionHA is CARLOS_REGION_HA: root writes its update-begun marker and
-	// refuses an update while this box takes part in a claim operation
-	// (region HA spec 1 §5.10; systemparticipation.go).
-	regionHA bool
 	// claims is CARLOS_HOST_CLAIM, read with hostwrite.Enabled from the
 	// unit's environment (carlos-system-update.service and
 	// carlos-system-recover.service both load host.env). It changes only the
@@ -534,12 +529,12 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	if err != nil {
 		return a.record(req, fmt.Errorf("%w: carlos.prev bootstrap: %v", errSystemRefused, err))
 	}
-	// Region HA (spec 1 §5.10): the marker, then the participation check,
-	// before the first step that changes the box. Either failing defers the
-	// update, which the agent retries; the box is left exactly as it was.
+	// Root participation, before the first step that changes the box. A
+	// refusal defers the update, which the agent retries; the box is left
+	// exactly as it was.
 	if err := a.beginExecutableChange(ctx, target, req.PromotedAt); err != nil {
 		if !errors.Is(err, errSystemDeferred) {
-			err = fmt.Errorf("%w: update-begun marker: %v", errSystemDeferred, err)
+			err = fmt.Errorf("%w: update not begun: %v", errSystemDeferred, err)
 		}
 		return a.record(req, err)
 	}
@@ -958,15 +953,14 @@ func (a *systemApplier) armFloor(ctx context.Context) error {
 // put in place, so the step that puts it there runs under activationGuard,
 // which applies the same rule again with its inputs held still.
 //
-// How the hold half relates to systemparticipation.go (region HA H14): that
-// guard defers any executable change, up or down, while this box takes
-// part in a claim operation (.hostexec), and only under CARLOS_REGION_HA,
-// and only on the install path. This one refuses only a downgrade, while a
-// moves hold_op row exists, once a floor is armed, and on every activating
-// path, rollback and recovery included. They overlap on a downgrade
-// install during a move that also runs a claim operation; there both run
-// (this check before staging, H14's marker just before the journal) and
-// either refusal stands. Neither reads or relaxes the other.
+// How the hold half relates to systemparticipation.go: that guard defers
+// any executable change, up or down, while root participation refuses the
+// update, and only on the install path. This one refuses only a downgrade,
+// while a moves hold_op row exists, once a floor is armed, and on every
+// activating path, rollback and recovery included. They overlap on a
+// downgrade install while root participation also refuses; there both run
+// (this check before staging, the participation check just before the
+// journal) and either refusal stands. Neither reads or relaxes the other.
 func (a *systemApplier) activationAllowed(ctx context.Context, version string) error {
 	return a.activationRule(version, func() string { return a.onDiskBuild(ctx) })
 }
@@ -1562,6 +1556,14 @@ func (a *systemApplier) gate(ctx context.Context, target string) error {
 func systemApplyGate(getenv func(string) string) (bool, time.Duration) {
 	claims := hostwrite.Enabled(getenv)
 	return claims, systemGateWaitFor(claims)
+}
+
+// readEnvironment sets what the unit's environment decides about this run.
+// RunSystemApply calls it with os.Getenv; tests call it to build an applier
+// the way production does. CARLOS_REGION_HA is not read here (region HA
+// P1a): it no longer changes how an update begins.
+func (a *systemApplier) readEnvironment(getenv func(string) string) {
+	a.claims, a.gateWait = systemApplyGate(getenv)
 }
 
 // systemGateWaitFor is the gate's window: systemClaimsGateWait with

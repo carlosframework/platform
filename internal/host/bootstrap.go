@@ -166,9 +166,6 @@ const relayUnitName = "carlos-relay.service"
 
 var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
 	"carlos-system-update.path", "carlos-system-recover.service",
-	// Region HA joining (spec 2 §5 step 5.3): root's half, on the agent's
-	// request. Idle on every box that is not joining.
-	"carlos-system-join.path",
 	// The isolated-exec mounts (design §3.2): the edge Requires= them.
 	"data-instances.mount", "run-carlos-instances.mount", "run-carlos-logs.mount",
 	// The root instance-control channel (design §5.2); socket-activated, so
@@ -526,6 +523,12 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 			return fmt.Errorf("write %s: %v", path, err)
 		}
 		fmt.Fprintf(out, "  wrote %s\n", path)
+	}
+	// Units an earlier build installed and this one no longer ships
+	// (retiredunits.go): disabled, stopped and removed, so they are not
+	// left armed behind the units above.
+	if err := retireUnits(root, retiredUnits); err != nil {
+		return err
 	}
 
 	// On a live root the privileged plan runs BEFORE the tmpfiles conf is

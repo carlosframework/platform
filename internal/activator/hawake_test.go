@@ -1,0 +1,897 @@
+package activator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/hostfiles"
+	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/lease/locktest"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// haFix is one HA backend's test state: the lock fixture behind lease,
+// the deployment store's records the Record seam reads, and the counters
+// the witnesses assert on.
+type haFix struct {
+	fx       *locktest.LockFixture
+	ctl      *fakeControl
+	mu       sync.Mutex
+	records  map[string]provision.Record // host -> the record in the deployment store
+	gets     int
+	failRead bool
+	restores int
+	lifetime string // the HA record's lifetime (L1)
+	// applied counts, by key, the writes that changed an object (a refused
+	// conditional write is logged by the fixture but changes nothing).
+	applied map[string]int
+	before  map[string][]byte
+}
+
+var haFixtures sync.Map // *ExecBackend -> *haFix
+
+func haFixOf(b *ExecBackend) *haFix {
+	f, ok := haFixtures.Load(b)
+	if !ok {
+		panic("not an HA test backend")
+	}
+	return f.(*haFix)
+}
+
+func haRecord(host string, ha bool) provision.Record {
+	return provision.Record{Schema: 1, Host: host, App: "shop", Account: domains.Sqid(2), Channel: "stable",
+		CreatedAt: time.Date(2026, 10, 26, 9, 0, 0, 0, time.UTC), HA: ha}
+}
+
+// haBackendEmptyIndex is a production-shaped ExecBackend for a provisioned
+// instance on the nested layout: the real lease against the lock fixture
+// (this box is Self{a, i-a}, an obligation store set), NestedOK nil with a
+// control channel, StartupSwept true, a files store, a registry holding
+// the route, the restoreReplica seam counting calls, and a record in the
+// deployment store saying the host is HA. Its lifetime index is empty.
+func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Route) {
+	t.Helper()
+	fx := locktest.NewLockFixture(t)
+	// The lease process globals this fixture sets (the box, the
+	// obligation store) go back as they were after the test (final review
+	// F5).
+	t.Cleanup(lease.ProcessStateForTest())
+	if err := lease.SetObligationDir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a"})
+	root := t.TempDir()
+	b := testExecBackend(t)
+	b.Cfg.Bucket = fx.Bucket
+	b.DataDir = filepath.Join(root, "data")
+	b.RunDirOverride = filepath.Join(root, "run")
+	ctl := &fakeControl{}
+	b.Control = ctl
+	b.StartupSwept = func() bool { return true }
+	b.FilesStore = release.NewDirStore(t.TempDir())
+	b.Lifetimes = &provision.LifetimeIndex{}
+	if err := os.MkdirAll(b.DataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rt := nestedRoute(b, host)
+	rt.Provisioned, rt.App, rt.Account, rt.Status = true, "shop", domains.Sqid(2), "ready"
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	b.Registry = reg
+	rec := haRecord(host, true)
+	e, err := provision.LifetimeEntryOf(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &haFix{fx: fx, ctl: ctl, records: map[string]provision.Record{host: rec}, lifetime: e.ID,
+		applied: map[string]int{}, before: map[string][]byte{}}
+	body := func(key string) []byte {
+		prefix, _ := strings.CutSuffix(key, "/lock.json")
+		return fx.LockBody(prefix)
+	}
+	fx.BeforeWrite(func(_, key string) {
+		b := body(key)
+		h.mu.Lock()
+		h.before[key] = b
+		h.mu.Unlock()
+	})
+	fx.AfterWrite(func(_, key string) {
+		after := body(key)
+		h.mu.Lock()
+		if string(after) != string(h.before[key]) {
+			h.applied[key]++
+		}
+		h.mu.Unlock()
+	})
+	b.Cfg.Record = func(_ context.Context, rt registry.Route) (provision.LifetimeEntry, error) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.gets++
+		if h.failRead {
+			return provision.LifetimeEntry{}, errors.New("deployment store unavailable")
+		}
+		rec, ok := h.records[rt.Host]
+		if !ok {
+			return provision.LifetimeEntry{}, os.ErrNotExist
+		}
+		return provision.LifetimeEntryOf(rec)
+	}
+	old := restoreReplica
+	restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
+		h.mu.Lock()
+		h.restores++
+		h.mu.Unlock()
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+			return false, err
+		}
+		return true, writeMinimalSQLite(dbPath)
+	}
+	t.Cleanup(func() { restoreReplica = old })
+	haFixtures.Store(b, h)
+	t.Cleanup(func() { haFixtures.Delete(b) })
+	return b, rt
+}
+
+// haBackend is haBackendEmptyIndex with the record in the index too.
+func haBackend(t *testing.T, host string) (*ExecBackend, registry.Route) {
+	t.Helper()
+	b, rt := haBackendEmptyIndex(t, host)
+	b.Lifetimes.Merge(map[string]provision.Record{host: haFixOf(b).records[host]})
+	return b, rt
+}
+
+// haBackendIndexed is haBackendEmptyIndex whose index holds a non-HA
+// record of host (a stale negative entry).
+func haBackendIndexed(t *testing.T, host string) (*ExecBackend, registry.Route) {
+	t.Helper()
+	b, rt := haBackendEmptyIndex(t, host)
+	b.Lifetimes.Merge(map[string]provision.Record{host: haRecord(host, false)})
+	return b, rt
+}
+
+func recordGets(b *ExecBackend) int {
+	h := haFixOf(b)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.gets
+}
+
+func restoreCalls(b *ExecBackend) int {
+	h := haFixOf(b)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.restores
+}
+
+func failRecordReads(b *ExecBackend) {
+	h := haFixOf(b)
+	h.mu.Lock()
+	h.failRead = true
+	h.mu.Unlock()
+}
+
+func lockKeyOf(b *ExecBackend, rt registry.Route) string {
+	return b.Cfg.hibernatePrefix(rt.Host) + "/lock.json"
+}
+
+// lockRequests counts every request about rt's lock: its reads and writes,
+// and the prefix listing a first wake makes.
+func lockRequests(t *testing.T, b *ExecBackend, rt registry.Route) int {
+	t.Helper()
+	n := 0
+	for _, r := range haFixOf(b).fx.Requests() {
+		if strings.HasSuffix(r, " "+lockKeyOf(b, rt)) || strings.HasPrefix(r, "LIST "+b.Cfg.hibernatePrefix(rt.Host)) {
+			n++
+		}
+	}
+	return n
+}
+
+// lockWrites counts the writes that changed rt's lock (a conditional
+// create refused because a lock is there writes nothing).
+func lockWrites(t *testing.T, b *ExecBackend, rt registry.Route) int {
+	t.Helper()
+	h := haFixOf(b)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.applied[lockKeyOf(b, rt)]
+}
+
+func lockIsHA(t *testing.T, b *ExecBackend, rt registry.Route) bool {
+	t.Helper()
+	body := haFixOf(b).fx.LockBody(b.Cfg.hibernatePrefix(rt.Host))
+	if body == nil {
+		return false
+	}
+	v, err := hafresh.DecodeLock(body, "x")
+	return err == nil && v.HAOn()
+}
+
+func putLockFor(t *testing.T, b *ExecBackend, rt registry.Route, body []byte) {
+	t.Helper()
+	haFixOf(b).fx.PutLock(b.Cfg.hibernatePrefix(rt.Host), body)
+}
+
+func markerBody(t *testing.T, box, iid, lifetime string, txid uint64, clean bool) []byte {
+	t.Helper()
+	body, err := hafresh.MarkerBody(6, hafresh.Marker{V: 1, Box: box, IID: iid, Lifetime: lifetime, TXID: txid, Clean: clean})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func leaseBody(t *testing.T, owner string, expires time.Time) []byte {
+	t.Helper()
+	body, err := json.Marshal(hafresh.Lock{Generation: 9, ExpiresAt: expires.UTC(), Owner: owner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func markerView(box, iid, lifetime string, txid uint64, clean bool) hafresh.View {
+	return hafresh.View{ETag: `"x"`, Lock: hafresh.Lock{Generation: 6, ExpiresAt: time.Unix(0, 0).UTC(),
+		Owner:   hafresh.MarkerOwner(hafresh.Marker{Box: box, IID: iid}),
+		Release: &hafresh.Marker{V: 1, Box: box, IID: iid, Lifetime: lifetime, TXID: txid, Clean: clean}}}
+}
+
+func spawns(b *ExecBackend) int {
+	c := haFixOf(b).ctl
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.calls)
+}
+
+// flattenRoute moves rt to the flat layout's paths.
+func flattenRoute(t *testing.T, b *ExecBackend, rt *registry.Route) {
+	t.Helper()
+	rt.DBPath = provision.DefaultDBPath(b.DataDir, rt.Host)
+	rt.Socket = filepath.Join(b.RunDirOverride, rt.Host+".sock")
+	if l, _ := b.Layout(*rt); l != LayoutFlat {
+		t.Fatalf("fixture: the route classifies %s, not flat", l)
+	}
+}
+
+func dbPathOf(b *ExecBackend, rt registry.Route) string { return b.pathsFor(rt).dbPath }
+
+func filesDirOf(b *ExecBackend, rt registry.Route) string {
+	return hostFilesDir(b.pathsFor(rt), rt.Host)
+}
+
+func exists(path string) bool { _, err := os.Lstat(path); return err == nil }
+
+func writeFiles(t *testing.T, b *ExecBackend, rt registry.Route, files map[string]string) {
+	t.Helper()
+	dir := filesDirOf(b, rt)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func readFile(t *testing.T, b *ExecBackend, rt registry.Route, name string) string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(filesDirOf(b, rt), name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// writeDBAndRecord puts a local copy in place (a database, a files tree,
+// an env file) and the release record this box would have written when it
+// released the host with m.
+func writeDBAndRecord(t *testing.T, b *ExecBackend, rt registry.Route, m hafresh.Marker) {
+	t.Helper()
+	p := b.pathsFor(rt)
+	if err := os.MkdirAll(p.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMinimalSQLite(p.dbPath); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, b, rt, map[string]string{"local.txt": "mine"})
+	if err := os.WriteFile(p.envFile, []byte("CARLOS_ADMIN_TOKEN=local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now, err := readLocalNow(p, rt.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReleaseRecord(p, rt.Host, hafresh.LocalRecord{Marker: m, DB: now.DB, WALEmpty: now.WALEmpty, TreeDigest: now.TreeDigest}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// publishManifest publishes files (and the env item, when env is not
+// empty) as the host's files manifest.
+func publishManifest(t *testing.T, b *ExecBackend, rt registry.Route, files map[string]string, env string) {
+	t.Helper()
+	ctx := context.Background()
+	p, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := p.Stage(ctx, name, []byte(body), 0o644, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if env != "" {
+		if err := p.StagePlatform(ctx, hostfiles.EnvItem, []byte(env)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := p.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func releaseHALease(t *testing.T, l Lease) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = l.Release(ctx)
+	})
+}
+
+func TestRestoreHAKeepsOnlyOnProof(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	l1 := haFixOf(b).lifetime
+	writeDBAndRecord(t, b, rt, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: l1, TXID: 5, Clean: true})
+	if fresh, err := b.restoreHA(ctx, rt, markerView("a", "i-a", l1, 5, true), false); err != nil || fresh || restoreCalls(b) != 0 {
+		t.Fatalf("own clean marker: fresh %v, err %v, %d restores", fresh, err, restoreCalls(b))
+	}
+	if readFile(t, b, rt, "local.txt") != "mine" {
+		t.Fatal("the kept copy's files were touched")
+	}
+	if fresh, err := b.restoreHA(ctx, rt, markerView("b", "i-b", l1, 5, true), false); err != nil || fresh {
+		t.Fatalf("another box's marker: fresh %v, err %v", fresh, err)
+	}
+	if restoreCalls(b) != 1 || !exists(dbPathOf(b, rt)+".stale") {
+		t.Fatal("not set aside and restored")
+	}
+	if exists(recordPath(b.pathsFor(rt), rt.Host)) {
+		t.Fatal("the release record of the set-aside copy is still beside the restored database")
+	}
+}
+
+// Every reason that does not keep restores: a lifetime that is not the
+// record's, an unclean marker, a txid the record does not carry, a
+// changed tree.
+func TestRestoreHARestoresOnEveryOtherReason(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		view  func(l1 string) hafresh.View
+		local func(t *testing.T, b *ExecBackend, rt registry.Route)
+	}{
+		"lifetime": {view: func(string) hafresh.View { return markerView("a", "i-a", "L0", 5, true) }},
+		"unclean":  {view: func(l1 string) hafresh.View { return markerView("a", "i-a", l1, 5, false) }},
+		"txid":     {view: func(l1 string) hafresh.View { return markerView("a", "i-a", l1, 6, true) }},
+		"tree": {
+			view: func(l1 string) hafresh.View { return markerView("a", "i-a", l1, 5, true) },
+			local: func(t *testing.T, b *ExecBackend, rt registry.Route) {
+				writeFiles(t, b, rt, map[string]string{"new.txt": "x"})
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, rt := haBackend(t, "shop.example.com")
+			l1 := haFixOf(b).lifetime
+			writeDBAndRecord(t, b, rt, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: l1, TXID: 5, Clean: true})
+			if tc.local != nil {
+				tc.local(t, b, rt)
+			}
+			if _, err := b.restoreHA(ctx, rt, tc.view(l1), false); err != nil {
+				t.Fatal(err)
+			}
+			if restoreCalls(b) != 1 || !exists(dbPathOf(b, rt)+".stale") || exists(filepath.Join(filesDirOf(b, rt), "local.txt")) {
+				t.Fatalf("%s: kept a copy without proof", name)
+			}
+		})
+	}
+}
+
+func TestRestoreHAFilesIntoCleanTree(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	l1 := haFixOf(b).lifetime
+	publishManifest(t, b, rt, map[string]string{"a.txt": "s3"}, "CARLOS_INSTANCE_KEY=k1\n")
+	writeFiles(t, b, rt, map[string]string{"a.txt": "local", "stray.txt": "x"})
+	if err := os.WriteFile(b.pathsFor(rt).envFile, []byte("CARLOS_INSTANCE_KEY=stale\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.restoreHA(ctx, rt, markerView("b", "i-b", l1, 5, true), false); err != nil {
+		t.Fatal(err)
+	}
+	if readFile(t, b, rt, "a.txt") != "s3" || exists(filepath.Join(filesDirOf(b, rt), "stray.txt")) {
+		t.Fatal("tree not clean")
+	}
+	if env, _ := os.ReadFile(b.pathsFor(rt).envFile); string(env) != "CARLOS_INSTANCE_KEY=k1\n" {
+		t.Fatalf("env file %q, want the manifest's", env)
+	}
+	if exists(filesDirOf(b, rt) + restoreSuffix) {
+		t.Fatal("the restore directory was left behind")
+	}
+}
+
+// A no-marker restore (r P15): the stale <host>.env goes with the tree, and
+// with no manifest nothing replaces it, so the next launch mints afresh.
+func TestRestoreHANoMarkerRemovesStaleEnv(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	writeDBAndRecord(t, b, rt, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: haFixOf(b).lifetime, TXID: 5, Clean: true})
+	own := hafresh.View{ETag: `"x"`, Lock: hafresh.Lock{Generation: 3, ExpiresAt: time.Now().Add(-time.Hour), Owner: hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a"}, 7, true)}}
+	if _, err := b.restoreHA(ctx, rt, own, false); err != nil {
+		t.Fatal(err)
+	}
+	if exists(b.pathsFor(rt).envFile) {
+		t.Fatal("the stale env file survived a no-marker restore")
+	}
+	if restoreCalls(b) != 1 {
+		t.Fatal("no restore")
+	}
+}
+
+func TestRestoreHANestedRenameFailureFailsWake(t *testing.T) { // Review Focus 3
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	if l, _ := b.Layout(rt); l != LayoutNested {
+		t.Fatalf("fixture: %s, not nested", l)
+	}
+	writeDBAndRecord(t, b, rt, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: haFixOf(b).lifetime, TXID: 5, Clean: true})
+	// The stale name is a non-empty directory: neither removed nor renamed
+	// over, by any user.
+	if err := os.MkdirAll(filepath.Join(dbPathOf(b, rt)+".stale", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.restoreHA(ctx, rt, markerView("b", "i-b", haFixOf(b).lifetime, 5, true), false); err == nil {
+		t.Fatal("wake proceeded over an old tree")
+	}
+	if restoreCalls(b) != 0 {
+		t.Fatal("restored over a copy that was not set aside")
+	}
+}
+
+func TestHAHostRulesHoldWithSwitchOff(t *testing.T) { // Review Focus 5
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	t.Setenv("CARLOS_REGION_HA", "")
+	l1 := haFixOf(b).lifetime
+	writeDBAndRecord(t, b, rt, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: l1, TXID: 5, Clean: true})
+	putLockFor(t, b, rt, markerBody(t, "b", "i-b", l1, 6, true))
+	l, err := b.Acquire(ctx, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseHALease(t, l)
+	if hl, ok := l.(haLease); !ok || !hl.HA() || hl.View().Lock.Release == nil {
+		t.Fatalf("not an HA lease over the marker: %+v", l)
+	}
+	if fresh, err := b.Restore(ctx, rt); err != nil || fresh || restoreCalls(b) != 1 {
+		t.Fatalf("stale copy reused with the switch off: fresh %v, err %v, %d restores", fresh, err, restoreCalls(b))
+	}
+}
+
+func TestIndexMissReadsRecordBeforeAcquire(t *testing.T) { // Review Focus 1
+	ctx := context.Background()
+	b, rt := haBackendEmptyIndex(t, "shop.example.com") // the record in the deployment store says HA
+	l, err := b.Acquire(ctx, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseHALease(t, l)
+	if !lockIsHA(t, b, rt) || recordGets(b) != 1 {
+		t.Fatalf("an HA host was treated as legacy after a restart (HA lock %v, %d record reads)", lockIsHA(t, b, rt), recordGets(b))
+	}
+	// The first wake: fresh, with an empty tree, and the leftover local
+	// copy set aside.
+	if err := os.MkdirAll(b.pathsFor(rt).dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMinimalSQLite(dbPathOf(b, rt)); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := b.Restore(ctx, rt); err != nil || !fresh || exists(dbPathOf(b, rt)) || restoreCalls(b) != 0 {
+		t.Fatalf("first wake: fresh %v, err %v", fresh, err)
+	}
+}
+
+func TestHAFirstWakeRefusesLeftoverFiles(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	haFixOf(b).fx.PutObject(b.filesPrefix(rt.Host)+"manifest.json", []byte("{}"))
+	_, err := b.Acquire(ctx, rt)
+	var refused *errLeaseRefused
+	if !errors.As(err, &refused) || !strings.Contains(refused.reason, lease.ReasonLeftoverData) || lockWrites(t, b, rt) != 0 {
+		t.Fatalf("first wake over a files tree: %v", err)
+	}
+}
+
+type countingMirror struct {
+	*fakeMirrorStore
+	mu    sync.Mutex
+	calls int
+}
+
+func (m *countingMirror) List(ctx context.Context, bucket, prefix string) (map[string]lease.MirrorObject, error) {
+	m.mu.Lock()
+	m.calls++
+	m.mu.Unlock()
+	return m.fakeMirrorStore.List(ctx, bucket, prefix)
+}
+
+func TestHAWakeSkipsStagingFallback(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	fm := &countingMirror{fakeMirrorStore: newFakeMirrorStore()}
+	fm.put(b.Cfg.Bucket, MovesPrefix(rt.Host)+"generations/x", `"e"`)
+	b.Mirror = fm
+	if _, err := b.restoreHA(ctx, rt, markerView("b", "i-b", haFixOf(b).lifetime, 5, true), false); err != nil {
+		t.Fatal(err)
+	}
+	// Through Restore too, after an HA acquire.
+	putLockFor(t, b, rt, markerBody(t, "b", "i-b", haFixOf(b).lifetime, 6, true))
+	l, err := b.Acquire(ctx, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseHALease(t, l)
+	if _, err := b.Restore(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	if fm.calls != 0 {
+		t.Fatal("staging promoted for an HA host")
+	}
+}
+
+func TestStaleNegativeIndexTakesHAPath(t *testing.T) { // r3.1: the index says legacy; the host was re-created born HA and B holds it
+	ctx := context.Background()
+	b, rt := haBackendIndexed(t, "shop.example.com")
+	putLockFor(t, b, rt, leaseBody(t, hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: "i-b"}, 9, true), time.Now().Add(-time.Hour))) // B hung past expiry
+	_, err := b.Acquire(ctx, rt)
+	var refused *errLeaseRefused
+	if !errors.As(err, &refused) || !strings.Contains(refused.reason, "another box") || lockWrites(t, b, rt) != 0 {
+		t.Fatalf("legacy took B's lock: %v", err)
+	}
+	if e, _ := b.Lifetimes.Lookup(rt.Host); !e.HA {
+		t.Fatal("not marked HA")
+	}
+	if recordGets(b) != 0 {
+		t.Fatal("an index hit read the record")
+	}
+}
+
+func TestSidecarKeepsLegacyAcquireWithoutRecordRead(t *testing.T) { // r3.4
+	ctx := context.Background()
+	b, rt := haBackendEmptyIndex(t, "worker.shop.example.com")
+	rt.Kind = "sidecar"
+	failRecordReads(b)
+	l, err := b.Acquire(ctx, rt)
+	if err != nil || recordGets(b) != 0 {
+		t.Fatalf("sidecar wake: %v, %d record reads", err, recordGets(b))
+	}
+	releaseHALease(t, l)
+	if lockIsHA(t, b, rt) {
+		t.Fatal("a sidecar took an HA lock")
+	}
+}
+
+func TestUnprovisionedRouteKeepsLegacyAcquire(t *testing.T) { // r3.4: a hand-added hibernating route
+	ctx := context.Background()
+	b, rt := haBackendEmptyIndex(t, "hand.example.com")
+	rt.Provisioned = false
+	failRecordReads(b)
+	l, err := b.Acquire(ctx, rt)
+	if err != nil || recordGets(b) != 0 {
+		t.Fatal(err)
+	}
+	releaseHALease(t, l)
+	if lockIsHA(t, b, rt) {
+		t.Fatal("a hand-added route took an HA lock")
+	}
+	// Its restore stays the legacy one: the warm copy is used as it is.
+	p := b.pathsFor(rt)
+	if err := os.MkdirAll(p.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMinimalSQLite(p.dbPath); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := b.Restore(ctx, rt); err != nil || fresh || restoreCalls(b) != 0 || exists(p.dbPath+".stale") {
+		t.Fatalf("legacy restore changed: fresh %v, err %v", fresh, err)
+	}
+}
+
+// An HA-format lock under a route with no instance record refuses the
+// wake, and nothing is written.
+func TestLegacyRouteRefusesHALock(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackendEmptyIndex(t, "hand.example.com")
+	rt.Provisioned = false
+	putLockFor(t, b, rt, markerBody(t, "b", "i-b", "L1", 6, true))
+	_, err := b.Acquire(ctx, rt)
+	var refused *errLeaseRefused
+	if !errors.As(err, &refused) || refused.reason != "ha lock on a route with no instance record" || lockWrites(t, b, rt) != 0 {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestProvisionedInstanceFailsClosedOnRecordRead(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackendEmptyIndex(t, "shop.example.com")
+	failRecordReads(b)
+	if _, err := b.Acquire(ctx, rt); err == nil || lockRequests(t, b, rt) != 0 {
+		t.Fatal("wake went on without its record")
+	}
+}
+
+func TestHAWakeRefusedOutsideNested(t *testing.T) { // r3.2, through the production Acquire
+	ctx := context.Background()
+	for name, mod := range map[string]func(*testing.T, *ExecBackend, *registry.Route){
+		"flat": func(t *testing.T, b *ExecBackend, rt *registry.Route) { flattenRoute(t, b, rt) },
+		"unit": func(_ *testing.T, _ *ExecBackend, rt *registry.Route) { rt.Backing = registry.BackingUnit },
+		"no nested gate": func(_ *testing.T, b *ExecBackend, _ *registry.Route) {
+			b.NestedOK = func() error { return errors.New("mounts") }
+		},
+		"no control": func(_ *testing.T, b *ExecBackend, _ *registry.Route) { b.Control = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, rt := haBackend(t, "shop.example.com")
+			mod(t, b, &rt)
+			_, err := b.Acquire(ctx, rt)
+			var refused *errLeaseRefused
+			if !errors.As(err, &refused) || !strings.HasPrefix(refused.reason, "high availability needs the nested layout") || lockRequests(t, b, rt) != 0 || spawns(b) != 0 {
+				t.Errorf("%s: %v", name, err)
+			}
+		})
+	}
+}
+
+// A unit-backed row reaches the unit backend, never ExecBackend.Acquire:
+// the split backend asks the exec half first.
+func TestSplitBackendRefusesHAUnitRow(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	rt.Backing = registry.BackingUnit
+	s := &SplitBackend{Exec: b, Unit: &UnitBackend{OptDir: b.OptDir}}
+	_, err := s.Acquire(ctx, rt)
+	var refused *errLeaseRefused
+	if !errors.As(err, &refused) {
+		t.Fatalf("an HA unit row was acquired: %v", err)
+	}
+	// A legacy unit row is untouched and reads nothing.
+	rt.Provisioned = false
+	failRecordReads(b)
+	if _, err := s.Acquire(ctx, rt); err != nil || recordGets(b) != 0 {
+		t.Fatalf("legacy unit row: %v", err)
+	}
+}
+
+// The admission is asked again before every spawn of a host acquired HA:
+// a row converted out of the nested layout mid-life refuses the next one.
+func TestHASpawnRefusedAfterLayoutChange(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	l, err := b.Acquire(ctx, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseHALease(t, l)
+	flattenRoute(t, b, &rt)
+	var refused *errLeaseRefused
+	if _, _, err := b.Start(ctx, rt); !errors.As(err, &refused) {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, _, err := b.StartGen(ctx, rt, 1, true); !errors.As(err, &refused) {
+		t.Fatalf("StartGen: %v", err)
+	}
+	if _, err := b.StartSidecar(ctx, rt); !errors.As(err, &refused) {
+		t.Fatalf("StartSidecar: %v", err)
+	}
+	if err := b.Seed(ctx, rt); !errors.As(err, &refused) {
+		t.Fatalf("Seed: %v", err)
+	}
+	// The staged starts that planned wakes, pinned starts and swaps use
+	// (fix round 1, I1): refused before any preparation or dispatch.
+	staged := Gen{N: 2, StagedPath: filepath.Join(b.OptDir, "versions", "v1", "app"), Build: "v1"}
+	if _, proc, err := b.StartStaged(ctx, rt, staged); !errors.As(err, &refused) || proc != nil {
+		t.Fatalf("StartStaged: %v, proc %v", err, proc)
+	}
+	if exists(b.flatGenSocket(rt.Host, staged.N)) || exists(filepath.Dir(b.flatGenSocket(rt.Host, staged.N))) {
+		t.Fatal("StartStaged prepared a generation socket")
+	}
+	if _, err := b.StartSidecarGen(ctx, rt, staged); !errors.As(err, &refused) {
+		t.Fatalf("StartSidecarGen: %v", err)
+	}
+	if spawns(b) != 0 {
+		t.Fatal("something was started")
+	}
+}
+
+// litestream's local state for the copy being set aside must go, checked
+// (fix round 1, I2): state that survived would let replication resume from
+// the discarded history. A metadata directory that cannot be removed fails
+// the wake before anything is moved, restored or replicated.
+func TestSetAsideFailsWhenLitestreamStateCannotBeRemoved(t *testing.T) {
+	ctx := context.Background()
+	for _, meta := range []func(db string) string{
+		func(db string) string {
+			return filepath.Join(filepath.Dir(db), ".activator-"+filepath.Base(db)+"-litestream")
+		},
+		func(db string) string { return db + "-litestream" },
+	} {
+		b, rt := haBackend(t, "shop.example.com")
+		l1 := haFixOf(b).lifetime
+		writeDBAndRecord(t, b, rt, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: l1, TXID: 5, Clean: true})
+		dir := meta(dbPathOf(b, rt))
+		// Deeper than the checked removal descends (64): it refuses, as
+		// a directory it cannot write would, for any user, root included.
+		deep := dir
+		for range 66 {
+			deep = filepath.Join(deep, "d")
+		}
+		if err := os.MkdirAll(deep, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		putLockFor(t, b, rt, markerBody(t, "b", "i-b", l1, 6, true))
+		l, err := b.Acquire(ctx, rt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseHALease(t, l)
+		if _, err := b.Restore(ctx, rt); err == nil {
+			t.Fatalf("%s: the wake went on over litestream state it could not remove", filepath.Base(dir))
+		}
+		if restoreCalls(b) != 0 || !exists(dbPathOf(b, rt)) || exists(dbPathOf(b, rt)+".stale") {
+			t.Fatalf("%s: the copy was moved or restored over (%d restores)", filepath.Base(dir), restoreCalls(b))
+		}
+	}
+	// Removable state goes with the set-aside copy.
+	b, rt := haBackend(t, "shop.example.com")
+	db := dbPathOf(b, rt)
+	writeDBAndRecord(t, b, rt, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: haFixOf(b).lifetime, TXID: 5, Clean: true})
+	for _, d := range []string{db + "-litestream", filepath.Join(filepath.Dir(db), ".activator-"+filepath.Base(db)+"-litestream")} {
+		if err := os.MkdirAll(filepath.Join(d, "ltx", "0"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.restoreHA(ctx, rt, markerView("b", "i-b", haFixOf(b).lifetime, 5, true), false); err != nil {
+		t.Fatal(err)
+	}
+	if exists(db+"-litestream") || exists(filepath.Join(filepath.Dir(db), ".activator-"+filepath.Base(db)+"-litestream")) {
+		t.Fatal("litestream state of the set-aside copy survived")
+	}
+}
+
+// An HA restore that imports the host's wake state records its replication
+// class for the wake (fix round 1): the backend half.
+func TestHARestoreRecordsImportedReplicationClass(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	pub, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostfiles.StageWake(ctx, pub, hostfiles.WakeState{V: 1, Host: rt.Host, Replication: replicationStream}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pub.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Registry.SetReplication(rt.Host, replicationDaily); err != nil {
+		t.Fatal(err)
+	}
+	putLockFor(t, b, rt, markerBody(t, "b", "i-b", haFixOf(b).lifetime, 6, true))
+	l, err := b.Acquire(ctx, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseHALease(t, l)
+	split := &SplitBackend{Exec: b, Unit: &UnitBackend{OptDir: b.OptDir}}
+	if _, err := split.Restore(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := split.restoredReplication(rt); !ok || c != replicationStream {
+		t.Fatalf("restored class %q %v, want %q", c, ok, replicationStream)
+	}
+	// The next Acquire starts a new wake: nothing carried over.
+	if _, err := b.Acquire(ctx, rt); err == nil {
+		t.Fatal("fixture: the lock should be held")
+	}
+	if _, ok := b.restoredReplication(rt); ok {
+		t.Fatal("a restored class outlived its wake")
+	}
+}
+
+// restoredClassBackend is the fake backend whose Restore imported class.
+type restoredClassBackend struct {
+	*fakeBackend
+	class string
+}
+
+func (b *restoredClassBackend) restoredReplication(registry.Route) (string, bool) {
+	return b.class, true
+}
+
+// The service half (fix round 1): the class the restore imported, not the
+// row's older one, is the interval handed to Replicate, and the entry's
+// route carries it.
+func TestWakeReplicatesAtTheRestoredClass(t *testing.T) {
+	fb := &fakeBackend{}
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(Config{Bucket: "test-bucket", Idle: time.Minute}, &restoredClassBackend{fakeBackend: fb, class: replicationStream}, reg)
+	rt := testRoute("shop.example.com")
+	rt.Replication = replicationDaily
+	release, err := a.beginRequest(context.Background(), rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	fb.mu.Lock()
+	got := fb.syncIntervals[len(fb.syncIntervals)-1]
+	fb.mu.Unlock()
+	if got != replicationSyncInterval(replicationStream) {
+		t.Fatalf("replicated every %v, want the restored stream class's %v", got, replicationSyncInterval(replicationStream))
+	}
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e == nil || e.route.Replication != replicationStream {
+		t.Fatalf("the entry's route kept the old class")
+	}
+}
+
+func TestLeaseRefusedAnswers503RetryAfter10(t *testing.T) {
+	a := &Service{}
+	w := httptest.NewRecorder()
+	a.serveWakeError(w, httptest.NewRequest("GET", "/", nil), registry.Route{Host: "shop.example.com"},
+		&errLeaseRefused{reason: "high availability needs the nested layout: the row's layout is flat"})
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "10" {
+		t.Fatalf("%d, Retry-After %q", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
+// F5: an HA fixture's lease process globals (the box it names, its
+// obligation store) go back as they were once its test ends.
+func TestHAFixtureRestoresLeaseGlobals(t *testing.T) {
+	defer lease.ProcessStateForTest()()
+	lease.SetSelf(hafresh.Self{Ref: "outer", IID: "i-outer"})
+	t.Run("fixture", func(t *testing.T) {
+		haBackend(t, "shop.example.com")
+		if got := lease.CurrentSelf(); got.Ref != "a" {
+			t.Fatalf("the fixture names %+v", got)
+		}
+	})
+	if got := lease.CurrentSelf(); got.Ref != "outer" || got.IID != "i-outer" {
+		t.Fatalf("after the fixture's test, the box is %+v", got)
+	}
+}

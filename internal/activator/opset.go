@@ -784,6 +784,10 @@ type unprovenWake struct {
 	// legacy: an aborted start of the host's original run unit whose
 	// queued job may still run (#292, Astra P1). Proven by legacyRunGone.
 	legacy bool
+	// sliceOnly: an HA wake whose start left nothing else to prove
+	// (giveBackAfterStart), held only by its host slice. Every retained
+	// HA wake is proven by haHostEmpty too, whatever else proves it.
+	sliceOnly bool
 }
 
 // errWakeUnproven refuses a wake while the host's last failed wake is not
@@ -886,10 +890,18 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 		}
 	}
 	proven := false
-	if u.legacy {
+	switch {
+	case u.sliceOnly:
+		proven = true
+	case u.legacy:
 		proven = a.legacyRunGone(u.rt) == nil
-	} else {
+	default:
 		proven = a.failedWakeStopped(u.rt, u.gen, u.proc, u.layout)
+	}
+	// An HA release goes only over an empty host slice (haHostEmpty,
+	// final review F1), whatever proved the process gone.
+	if proven && haHeld(u.lease, u.rep) && a.haHostEmpty(u.rt) != nil {
+		proven = false
 	}
 	if !proven {
 		a.mu.Lock()

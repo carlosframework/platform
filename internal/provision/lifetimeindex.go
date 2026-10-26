@@ -1,0 +1,114 @@
+package provision
+
+import (
+	"sync"
+	"time"
+)
+
+// LifetimeEntry is what a box knows of a host's current record for region
+// HA (P1a): the record's lifetime, its creation time, and whether the host
+// is HA. ID is Incarnation(account, app, host, CreatedAt), the lifetime a
+// release marker names and the keep decision compares.
+type LifetimeEntry struct {
+	ID      string
+	Created time.Time
+	HA      bool
+}
+
+// LifetimeEntryOf is rec's entry: the one place a record becomes one, for
+// the reconcile pass's index and for a box's record read on an index miss.
+func LifetimeEntryOf(rec Record) (LifetimeEntry, error) {
+	id, err := Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil {
+		return LifetimeEntry{}, err
+	}
+	return LifetimeEntry{ID: id, Created: rec.CreatedAt, HA: rec.HA}, nil
+}
+
+// LifetimeIndex is the box's in-memory index of its in-scope records'
+// lifetime entries, filled by the reconcile pass (ReconcileConfig.
+// Lifetimes) and read by the activator before every wake of a provisioned
+// instance. The zero value is ready to use; its methods are safe from any
+// goroutine.
+//
+// HA is sticky per host: once a record said HA, or MarkHA was called (the
+// lock was HA-format), Lookup answers HA for that host from then on,
+// whatever a later Replace or Merge carries. A record that cannot become
+// an entry (its identity is malformed) is left out: a miss, which the
+// activator answers with a record read of its own.
+type LifetimeIndex struct {
+	mu sync.Mutex
+	m  map[string]LifetimeEntry
+	ha map[string]bool
+}
+
+// Replace makes recs, by host, the whole index: called after a complete
+// scan, so a host the scan no longer holds is forgotten. Sticky HA marks
+// survive it.
+func (x *LifetimeIndex) Replace(recs map[string]Record) {
+	m := entriesOf(recs)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.m = m
+	x.stickLocked(m)
+}
+
+// Merge adds or updates recs, by host, keeping every other entry: called
+// after a partial scan, which proves nothing about a host it did not see.
+func (x *LifetimeIndex) Merge(recs map[string]Record) {
+	m := entriesOf(recs)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.m == nil {
+		x.m = map[string]LifetimeEntry{}
+	}
+	for h, e := range m {
+		x.m[h] = e
+	}
+	x.stickLocked(m)
+}
+
+// Lookup is host's entry. ok is false when the index holds no entry for
+// the host; a host only marked HA answers ok with an empty ID, so the
+// caller still reads the record for its lifetime.
+func (x *LifetimeIndex) Lookup(host string) (LifetimeEntry, bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	e, ok := x.m[host]
+	if x.ha[host] {
+		e.HA = true
+		ok = true
+	}
+	return e, ok
+}
+
+// MarkHA marks host HA for good: a later Replace or Merge never clears it.
+func (x *LifetimeIndex) MarkHA(host string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.ha == nil {
+		x.ha = map[string]bool{}
+	}
+	x.ha[host] = true
+}
+
+func (x *LifetimeIndex) stickLocked(m map[string]LifetimeEntry) {
+	for h, e := range m {
+		if e.HA {
+			if x.ha == nil {
+				x.ha = map[string]bool{}
+			}
+			x.ha[h] = true
+		}
+	}
+}
+
+func entriesOf(recs map[string]Record) map[string]LifetimeEntry {
+	m := make(map[string]LifetimeEntry, len(recs))
+	for h, rec := range recs {
+		if e, err := LifetimeEntryOf(rec); err == nil {
+			m[h] = e
+		}
+	}
+	return m
+}

@@ -354,3 +354,40 @@ func TestPublishRefusesATornRead(t *testing.T) {
 		t.Fatalf("a manifest was committed: found = %v, err = %v", found, err)
 	}
 }
+
+// Complete (region HA r2.8): a pass that left a file replaced mid-look
+// (Retry) or staged a torn image (Torn) is not complete, so no release
+// marker it feeds says clean. A clean pass is.
+func TestCompleteRefusesRetryAndTorn(t *testing.T) {
+	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
+	src := t.TempDir()
+	write(t, src, "f", "v1")
+	if st, err := SyncDir(ctx, open(t, s), src, nil); err != nil || !st.Complete() {
+		t.Fatalf("a clean pass: %+v %v", st, err)
+	}
+
+	retry := t.TempDir()
+	write(t, retry, "f", "v1")
+	replaceAt(t, 1, retry)
+	if st, err := SyncDir(ctx, open(t, s), retry, nil); err != nil || len(st.Retry) == 0 || st.Complete() {
+		t.Fatalf("replaced mid-look: %+v %v", st, err)
+	}
+	betweenLookAndOpen = func() {}
+
+	torn := t.TempDir()
+	write(t, torn, "f", "v1")
+	tearAt(t, torn)
+	if st, err := SyncDir(ctx, open(t, s), torn, nil); err != nil || len(st.Torn) == 0 || st.Complete() {
+		t.Fatalf("torn: %+v %v", st, err)
+	}
+
+	for name, st := range map[string]SyncStats{
+		"too large":   {TooLarge: []string{"x"}},
+		"not regular": {NotRegular: []string{"x"}},
+		"unreadable":  {Unreadable: []string{"x"}},
+	} {
+		if st.Complete() {
+			t.Errorf("%s: complete", name)
+		}
+	}
+}

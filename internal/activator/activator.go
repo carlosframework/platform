@@ -72,10 +72,12 @@ import (
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -104,6 +106,16 @@ type Config struct {
 	// children call in; the platform never dials a sidecar. Handed to every
 	// worker as CARLOS_AGENT_SOCKET. Empty falls back to DefaultAgentSocket.
 	AgentSocket string
+	// Record reads a host's record facts for region HA (P1a): its lifetime
+	// and whether it is born HA. ExecBackend asks it on a lifetime index
+	// miss, before the lease; an error fails the wake. The host wires it to
+	// a judged record read on the deployment store. Nil: no record source,
+	// and only the row and the index say a host is HA.
+	Record func(ctx context.Context, rt registry.Route) (provision.LifetimeEntry, error)
+	// Self is this box's lease identity, asked at each HA wake (so an
+	// instance id that arrives late is picked up), for the keep decision.
+	// Nil: lease.CurrentSelf, the identity every lock this box writes names.
+	Self func() hafresh.Self
 }
 
 // DefaultAgentSocket is where the agent listens for its worker children.
@@ -529,6 +541,16 @@ type actEntry struct {
 
 	rep  Rep
 	proc Proc
+
+	// files is an HA host's files publisher (region HA P1a, hafiles.go),
+	// opened by the wake once its replica runs, and run on the service's
+	// lifetime until filesStop cancels it and filesDone closes. The stop
+	// stops and joins it before its final publish (releaseHAClean), and a
+	// failed wake before its replica is closed (cleanupFailedWake). All
+	// three are written under a.mu; nil for every other host.
+	files     *hostFiles
+	filesStop context.CancelFunc
+	filesDone chan struct{}
 
 	// Convergence: the `live/<host>` symlink target this child was spawned
 	// against. A running process never re-reads the symlink, so once a ship
@@ -1210,6 +1232,9 @@ type Service struct {
 	// is the wrong trade there.
 	lifeCtx  context.Context
 	lifeStop context.CancelFunc
+	// markers is the sweep's retry of owed region HA release markers
+	// (retryOwedMarkers).
+	markers markerRetry
 
 	mu      sync.Mutex
 	entries map[string]*actEntry
@@ -1458,6 +1483,11 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 		a.liveVer = lv.LiveVersion
 	} else {
 		a.liveVer = func(string) (string, error) { return "", nil }
+	}
+	// An HA launch while the host is awake publishes its secrets through
+	// the entry's own files publisher (hasecrets.go).
+	if u, ok := backend.(entryFilesUser); ok {
+		u.useEntryFiles(a.entryFilesFor)
 	}
 	return a
 }
@@ -2357,6 +2387,20 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		return w, fmt.Errorf("restore %s: %w", host, err)
 	}
 	w.steps.mark(a.now(), "restore")
+	// An HA restore may have imported the host's published wake state,
+	// replication class included (region HA P1a): this wake replicates at
+	// that class, not the one the row carried before the restore.
+	if rr, ok := a.backend.(restoredReplicator); ok {
+		if class, ok := rr.restoredReplication(rt); ok && class != rt.Replication {
+			log.Printf("activator: %s: replication class %q from the restored wake state (the row had %q)", host, class, rt.Replication)
+			rt.Replication = class
+			a.mu.Lock()
+			if e := a.entries[host]; e != nil {
+				e.route.Replication = class
+			}
+			a.mu.Unlock()
+		}
+	}
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
@@ -2604,7 +2648,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		w.legacyUncertain = legacyStartMayRun(err)
 		switch {
 		case proc != nil || w.genUnproven || w.legacyUncertain:
-			a.cleanupFailedWake(ctx, rt, w, lease)
+			a.cleanupFailedWake(ctx, e, rt, w, lease)
 		case launchNotStarted(err) && wakeStartedNothing(w):
 			// A start its pre-exec gate refused ran nothing, and this wake
 			// has started nothing else: its seed (step 3) has finished, and
@@ -2612,13 +2656,13 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			// spawn. Its stop is known, not uncertain (seeded pre-land
 			// review, P2; census ruling 292fix).
 			w.stopOutcome.notStarted()
-			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			a.giveBackAfterStart(ctx, rt, w, lease)
 		case launchNotStarted(err):
 			// Something of this wake is running after all: it goes through
 			// the failed wake's cleanup and its proofs, not the shortcut.
-			a.cleanupFailedWake(ctx, rt, w, lease)
+			a.cleanupFailedWake(ctx, e, rt, w, lease)
 		default:
-			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			a.giveBackAfterStart(ctx, rt, w, lease)
 		}
 		return w, fmt.Errorf("start %s: %w", host, err)
 	}
@@ -2637,14 +2681,14 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// (plannedWorkerReady, spec §6.5).
 	if e.worker && !plan.planned() {
 		if serr := a.awaitWorkerSettle(ctx, e, proc); serr != nil {
-			a.cleanupFailedWake(ctx, rt, w, lease)
+			a.cleanupFailedWake(ctx, e, rt, w, lease)
 			return w, fmt.Errorf("start %s: %w", host, serr)
 		}
 		w.steps.mark(a.now(), "settle")
 	}
 
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		a.cleanupFailedWake(ctx, rt, w, lease)
+		a.cleanupFailedWake(ctx, e, rt, w, lease)
 		return w, ErrFenced
 	}
 	// 5. Trade the held lease for running replication, at the route's
@@ -2652,11 +2696,28 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// The DB path rides the route; when empty the backend defaults it to
 	// <DataDir>/<host>.db internally (Eleven defaulted here via a package
 	// global — base dirs are backend fields now).
+	//
+	// An HA host of the stream class captures its WAL every second (the
+	// global cadence, A16), not litestream's 10 s monitor default.
+	if hl, ok := lease.(haLease); ok && hl.HA() && replicationSyncInterval(rt.Replication) == 0 {
+		hl.SetMonitorInterval(time.Second)
+	}
 	rep, err := lease.Replicate(ctx, rt.DBPath, replicationSyncInterval(rt.Replication))
 	w.rep = rep
 	if err != nil {
-		a.cleanupFailedWake(ctx, rt, w, lease)
+		a.cleanupFailedWake(ctx, e, rt, w, lease)
 		return w, fmt.Errorf("replicate %s: %w", host, err)
+	}
+	// 5a. An HA host's files publisher, owned by the entry and run on the
+	// service's lifetime (region HA P1a): an HA host never serves without
+	// its files published, so a publisher that will not open fails the
+	// wake, and its release is an unclean marker.
+	if hr, ok := rep.(haRep); ok && hr.HA() {
+		if err := a.openEntryFiles(ctx, e, rt); err != nil {
+			a.cleanupFailedWake(ctx, e, rt, w, lease)
+			return w, fmt.Errorf("files %s: %w", host, err)
+		}
+		a.startFiles(e)
 	}
 
 	// 5b. A seeded row's first upload, then its record (spec §3.4 step 5).
@@ -4434,7 +4495,20 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	repErr := ErrStopUnproven
-	if e.rep != nil {
+	if _, ha := haEntryRep(e); ha {
+		// An HA host releases with a marker, written last and only over a
+		// proven stop and an empty host slice (releaseHAClean, r3.2).
+		// Unproven, nothing is written: the stop stays pending, with the
+		// lease held and renewing, and the sweep finishes it once proven.
+		repErr = a.releaseHAClean(ctx, e)
+		if errors.Is(repErr, errHostSliceUnproven) {
+			log.Printf("activator: stop %s: %v; keeping replication and the lease until it is", e.host, repErr)
+			a.mu.Lock()
+			a.keepPendingLocked(e, outcome)
+			a.mu.Unlock()
+			return
+		}
+	} else if e.rep != nil {
 		repErr = e.rep.Close(ctx)
 	}
 	outcome.replicaClosed = repErr == nil
@@ -4569,6 +4643,9 @@ func (a *Service) markCleanParkLocked(e *actEntry) {
 // delivery has come due.
 func (a *Service) sweepOnce() {
 	now := a.now()
+	// Owed release markers (region HA P1a): lease retries each on its own
+	// spacing; one retry pass at a time, off a.mu.
+	a.retryOwedMarkers()
 	// The due query runs before the lock — it's a registry read, and nothing
 	// under a.mu should wait on SQLite.
 	dueRoutes, err := a.due.DueInstances(now.Unix())
@@ -5437,6 +5514,19 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 		maintenanceResponse(w, r) // turned off by its plan (plans 4d)
 		return true
 	}
+	// After the wake, an HA host's tick carries the token its restored env
+	// holds (fillScheduledToken): the runner never mints one for it.
+	next := proxy
+	proxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := a.fillScheduledToken(r, rt); err != nil {
+			log.Printf("activator: %s: scheduled tick: %v", rt.Host, err)
+			edge.MarkAnswered(r)
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 	return a.serve(w, r, rt, proxy, false)
 }
 
@@ -5531,9 +5621,20 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
 	var held *errLeaseHeld
 	var refused *errConfigRefused
+	var leaseRefused *errLeaseRefused
 	switch {
 	case errors.Is(err, ErrFenced):
 		maintenanceResponse(w, r)
+	case errors.As(err, &leaseRefused):
+		// The refusal outlives a request (region HA P1a: a born-HA host
+		// outside the nested layout, or an HA acquire's refusal): logged
+		// here, once per request, and answered with a long Retry-After.
+		if a.allowFilesDiagnostic(rt.Host, err, "http") {
+			log.Printf("activator: wake %s: %v", rt.Host, err)
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(leaseRefusedRetryAfter))
+		edge.MarkAnswered(r)
+		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
 	case errors.As(err, &refused):
 		// Quiet by design: the config guard logs once per host and
 		// publishes the refusal in the box's status snapshot. A line per

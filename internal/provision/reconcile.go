@@ -188,6 +188,13 @@ type ReconcileConfig struct {
 	// this pass read completely and applied (edge asset cache design §4.2,
 	// ReconcileReport). Nil: nobody asks, and the pass is exactly as before.
 	Report *ReconcileReport
+	// Lifetimes is the box's lifetime index (region HA P1a), which the
+	// activator reads before every wake of a provisioned instance. Each
+	// pass hands it the in-scope records it scanned: Replace after a
+	// complete scan, Merge after a partial one (a failed read or a partial
+	// listing proves nothing about a host it did not see). A dry run
+	// leaves it alone. Nil: no index is kept.
+	Lifetimes *LifetimeIndex
 
 	// beforeHoldWrite is the tests' pause under the host's hold lock, just
 	// before holdExisting's conditional write (TestReconcileHoldWrite...).
@@ -526,6 +533,8 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		// instead (mintHeld, ReconcileConfig.PairOf).
 		Incarnation: rec.Incarnation,
 		ServingSeq:  rec.MoveSeq,
+		// Born HA (region HA P1a): sticky on the row (registry.Route.HA).
+		HA: rec.HA,
 	}
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
@@ -901,6 +910,18 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: converged %s replica mark %v -> %v", rec.Host, existing.Replica, want)
 		}
 	}
+	// The born-HA mark (region HA P1a) converges one way only: a record
+	// that says HA marks the row, and nothing clears a marked one.
+	if rec.HA && !existing.HA {
+		if dryRun {
+			log.Printf("provision: dry-run: would mark %s high availability", rec.Host)
+		} else if err := reg.SetHA(rec.Host); err != nil {
+			log.Printf("provision: converge high availability on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge high availability on %s: %w", rec.Host, err))
+		} else {
+			log.Printf("provision: marked %s high availability", rec.Host)
+		}
+	}
 	// Update settings (settings spec §4): the record over the app policy,
 	// both directions, including back to "". Left alone when the policy
 	// could not be read this pass.
@@ -1189,6 +1210,13 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		return err
 	}
 	recs, protect, readFailed := sc.recs, sc.protect, sc.readFailed
+	if cfg.Lifetimes != nil && !cfg.DryRun {
+		if readFailed || sc.partial {
+			cfg.Lifetimes.Merge(recs)
+		} else {
+			cfg.Lifetimes.Replace(recs)
+		}
+	}
 	// What the report will say (ReconcileReport): every app starts out
 	// unvouched-for, and a host counts only once its record is positively
 	// applied below. A dry run applies nothing.

@@ -250,6 +250,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		Channel: channel, Kind: "static",
 		CreatedAt: time.Now().UTC(), CreatedBy: principal,
 	}
+	rec.HA = s.shouldStampHA(rec) // never true for a static record
 	// The primary record draws its asset generation at create, like every
 	// instance record (edge asset cache design §6).
 	if err := provision.EnsureAssetGen(&rec); err != nil {
@@ -675,6 +676,7 @@ func (s *Server) attachFirstRouteLocked(ctx context.Context, acct *Account, app,
 		Channel: channel, Kind: "static",
 		CreatedAt: time.Now().UTC(), CreatedBy: principal,
 	}
+	rec.HA = s.shouldStampHA(rec) // never true for a static record
 	ambiguous := &doorRefusal{http.StatusInternalServerError,
 		"could not declare the route for this domain — nothing was attached, try again"}
 	_, err = s.createRecordWithLifetimeLocked(ctx, rec, lifetime)

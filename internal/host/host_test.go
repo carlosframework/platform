@@ -64,8 +64,6 @@ var expectedUnits = []string{
 	"carlos-restore-verify.timer",
 	"carlos-stage.path",
 	"carlos-stage.service",
-	"carlos-system-join.path",
-	"carlos-system-join.service",
 	"carlos-system-recover.service",
 	"carlos-system-update.path",
 	"carlos-system-update.service",

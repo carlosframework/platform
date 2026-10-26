@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -818,5 +819,91 @@ func TestFetchRefusesAnObjectWhoseLengthIsNotTheRecordedSize(t *testing.T) {
 	}
 	if _, err := ReadPlatform(ctx, s, pfx, m, "item", nil); err == nil || !strings.Contains(err.Error(), "size") {
 		t.Fatalf("ReadPlatform err = %v, want a size mismatch", err)
+	}
+}
+
+// Gen names the committed revision by its sequence number and the sha256
+// of the exact manifest bytes in the store, after a commit and after a
+// reopen; with nothing committed it is "0:".
+func TestGenNamesTheCommittedManifest(t *testing.T) {
+	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
+	p := open(t, s)
+	if g := p.Gen(); g != "0:" {
+		t.Fatalf("no manifest: %q", g)
+	}
+	stage(t, p, "a.txt", "1")
+	seq := commit(t, p)
+	raw, _, err := s.Get(ctx, ManifestKey(pfx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("%d:%s", seq, sum(raw))
+	if g := p.Gen(); g != want {
+		t.Fatalf("after commit %q, want %q", g, want)
+	}
+	stage(t, p, "a.txt", "2") // staged, not committed: Gen is unchanged
+	if g := p.Gen(); g != want {
+		t.Fatalf("a staged change moved Gen: %q", g)
+	}
+	if g := open(t, s).Gen(); g != want {
+		t.Fatalf("reopened %q, want %q", g, want)
+	}
+}
+
+// countingGets counts manifest reads.
+type countingGets struct {
+	release.Store
+	gets int
+}
+
+func (c *countingGets) Get(ctx context.Context, key string) ([]byte, string, error) {
+	c.gets++
+	return c.Store.Get(ctx, key)
+}
+
+// A baseline (the committed manifest's bytes and token, or none) opens a
+// publisher that continues without reading the manifest; a baseline of
+// none whose prefix gained a manifest meanwhile is superseded, as Open's
+// stale read would be. RestoreRootBaseline answers the bytes it read.
+func TestOpenBaselineContinuesWithoutARead(t *testing.T) {
+	ctx := context.Background()
+	s := &countingGets{Store: release.NewDirStore(t.TempDir())}
+	p := open(t, s)
+	stage(t, p, "a.txt", "1")
+	commit(t, p)
+	base := p.Baseline()
+	if !base.Found || base.ETag == "" {
+		t.Fatalf("baseline %+v", base)
+	}
+	gets := s.gets
+	p2, err := OpenBaseline(s, pfx, base)
+	if err != nil || s.gets != gets || p2.Gen() != p.Gen() {
+		t.Fatalf("open: %v, %d reads, gen %q want %q", err, s.gets-gets, p2.Gen(), p.Gen())
+	}
+	stage(t, p2, "b.txt", "2")
+	commit(t, p2)
+
+	empty := release.NewDirStore(t.TempDir())
+	p3, err := OpenBaseline(empty, pfx, Baseline{})
+	if err != nil || p3.Gen() != "0:" || p3.Baseline().Found {
+		t.Fatalf("an absent baseline: %v, %q", err, p3.Gen())
+	}
+	p4, _ := OpenBaseline(empty, pfx, Baseline{})
+	stage(t, p3, "a.txt", "1")
+	commit(t, p3)
+	stage(t, p4, "a.txt", "other")
+	if _, err := p4.Commit(ctx); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("a stale absent baseline committed: %v", err)
+	}
+
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	_, _, rb, err := RestoreRootBaseline(ctx, s, pfx, root, nil)
+	raw, etag, gerr := s.Get(ctx, ManifestKey(pfx))
+	if err != nil || gerr != nil || !rb.Found || string(rb.Body) != string(raw) || rb.ETag != etag {
+		t.Fatalf("restore baseline %+v: %v %v", rb.Found, err, gerr)
 	}
 }

@@ -495,7 +495,7 @@ func (s *Server) offlineClaimEvidence(ctx context.Context, d offlineDoor) *offli
 // claims may have changed since the stage.
 func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d offlineDoor) (string, offlineFleet, bool) {
 	rec, host := d.rec, d.host
-	if s.refuseSeedMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseHAMove(w, rec) {
 		return "", offlineFleet{}, false
 	}
 	if rec.Role != "" {

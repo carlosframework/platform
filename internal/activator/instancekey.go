@@ -226,14 +226,14 @@ func (b *ExecBackend) configuredKeyFor(rt registry.Route) configuredKeyReader {
 // reader, so nothing is asked before the mint. Tests use it; every launch
 // path goes through ensureInstanceKeyFor, which asks the bucket first.
 func ensureInstanceKeyNoConfig(path string) (InstanceKeyOutcome, error) {
-	return ensureInstanceKey(context.Background(), filepath.Dir(path), filepath.Base(path), false, true, nil)
+	return ensureInstanceKey(context.Background(), filepath.Dir(path), filepath.Base(path), false, true, nil, nil)
 }
 
 // ensureInstanceKeyBeneathNoConfig is ensureInstanceKeyNoConfig for a
 // nested row's own env file, read and written through instancefs because
 // the directory is tenant-writable (isolated-exec design §3.2).
 func ensureInstanceKeyBeneathNoConfig(dir, name string) (InstanceKeyOutcome, error) {
-	return ensureInstanceKey(context.Background(), dir, name, true, true, nil)
+	return ensureInstanceKey(context.Background(), dir, name, true, true, nil, nil)
 }
 
 // ensureInstanceKeyFor is the launch paths' ensure for rt: none for a
@@ -264,6 +264,9 @@ func (b *ExecBackend) ensureInstanceKeyFor(ctx context.Context, rt registry.Rout
 // The agent's backfill names the host when it logs the error, so the
 // refusal does not.
 func (b *ExecBackend) BackfillInstanceKey(ctx context.Context, rt registry.Route) (InstanceKeyOutcome, error) {
+	// An HA host's key is minted only before its manifest exists
+	// (haMintGuard, inside ensureInstanceKeyAt); the agent's backfill
+	// skips HA hosts before this.
 	return b.ensureInstanceKeyAt(ctx, rt, b.pathsFor(rt), false, "backfilled")
 }
 
@@ -271,7 +274,8 @@ func (b *ExecBackend) BackfillInstanceKey(ctx context.Context, rt registry.Route
 // never minted; a fenced or conflicting row is refused on p, the paths the
 // mint would use, with verb naming which caller refused ("not minted",
 // "not backfilled"); every other row is ensureInstanceKey on p's layout,
-// with the bucket reader for rt.
+// with the bucket reader for rt and, for an HA host, its mint decision
+// (haMintGuard).
 func (b *ExecBackend) ensureInstanceKeyAt(ctx context.Context, rt registry.Route, p instancePaths, create bool, verb string) (InstanceKeyOutcome, error) {
 	if rt.Replica {
 		return InstanceKeyReplica, nil
@@ -280,7 +284,11 @@ func (b *ExecBackend) ensureInstanceKeyAt(ctx context.Context, rt registry.Route
 	case LayoutFenced, LayoutConflict:
 		return InstanceKeyFailed, fmt.Errorf("not %s: %s", verb, p.reason)
 	}
-	return ensureInstanceKey(ctx, p.dataDir, rt.Host+".env", p.layout == LayoutNested, create, b.configuredKeyFor(rt))
+	guard, err := b.haMintGuard(ctx, rt)
+	if err != nil {
+		return InstanceKeyFailed, err
+	}
+	return ensureInstanceKey(ctx, p.dataDir, rt.Host+".env", p.layout == LayoutNested, create, b.configuredKeyFor(rt), guard)
 }
 
 // openOwnEnv opens an own env file, <host>.env under dir: through
@@ -424,7 +432,11 @@ type bucketVerdict struct {
 // without a verdict (the first read saw a key that has since gone) defers
 // rather than mint on nothing, and the next attempt asks. Create-only,
 // fail-closed and defer-on-unknown hold on every path.
-func ensureInstanceKey(ctx context.Context, dir, name string, beneath, create bool, configured configuredKeyReader) (InstanceKeyOutcome, error) {
+//
+// guard, when not nil, is asked once the locked read finds no key and the
+// bucket allows a mint, before anything is minted (an HA host's
+// haMintGuard): its refusal is returned and nothing is written.
+func ensureInstanceKey(ctx context.Context, dir, name string, beneath, create bool, configured configuredKeyReader, guard mintGuard) (InstanceKeyOutcome, error) {
 	path := filepath.Join(dir, name)
 	// Phase one, outside the lock. Nothing delivered here sets a key. The
 	// configuration may still: a first wake can run before the config
@@ -501,6 +513,14 @@ func ensureInstanceKey(ctx context.Context, dir, name string, beneath, create bo
 			return InstanceKeyFailed, fmt.Errorf("%w: its env files changed while the configuration was being read (retried at the next start)", ErrInstanceKeyDeferred)
 		case pre.deferral != nil:
 			return InstanceKeyFailed, pre.deferral
+		}
+	}
+	// No key on this read, the one the mint decides from: an HA host's
+	// mint decision is asked here, never on an earlier read (final review
+	// F2).
+	if guard != nil {
+		if err := guard(); err != nil {
+			return InstanceKeyFailed, err
 		}
 	}
 	minted, err := mintInstanceKey()

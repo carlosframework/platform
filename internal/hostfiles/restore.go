@@ -69,7 +69,7 @@ func Restore(ctx context.Context, s release.Store, prefix, dir string, origins [
 			return nil, nil, fmt.Errorf("hostfiles: restore into %s: %w", dir, err)
 		}
 		return root, func() { root.Close() }, nil
-	})
+	}, nil)
 }
 
 // RestoreRoot is Restore into a directory the caller has already opened as
@@ -79,16 +79,27 @@ func Restore(ctx context.Context, s release.Store, prefix, dir string, origins [
 // the root itself without either (instancefs.OpenRootBeneath) and restores
 // here. Everything else is Restore's: the one implementation both share.
 func RestoreRoot(ctx context.Context, s release.Store, prefix string, root *os.Root, origins []string) (Manifest, RestoreStats, error) {
+	m, st, _, err := RestoreRootBaseline(ctx, s, prefix, root, origins)
+	return m, st, err
+}
+
+// RestoreRootBaseline is RestoreRoot that also answers the manifest it
+// restored from as a Baseline (its exact bytes and token, or Found false
+// when there is none), so the caller can continue publishing from it
+// (OpenBaseline) without reading it again.
+func RestoreRootBaseline(ctx context.Context, s release.Store, prefix string, root *os.Root, origins []string) (Manifest, RestoreStats, Baseline, error) {
 	if root == nil {
-		return Manifest{}, RestoreStats{}, errors.New("hostfiles: restore into a nil root")
+		return Manifest{}, RestoreStats{}, Baseline{}, errors.New("hostfiles: restore into a nil root")
 	}
-	return restore(ctx, s, prefix, origins, func() (*os.Root, func(), error) { return root, func() {}, nil })
+	var b Baseline
+	m, st, err := restore(ctx, s, prefix, origins, func() (*os.Root, func(), error) { return root, func() {}, nil }, &b)
+	return m, st, b, err
 }
 
 // restore is Restore and RestoreRoot. open is called only once the
 // manifest is validated and names something to do, so a bad manifest
 // touches no directory and an empty one needs none.
-func restore(ctx context.Context, s release.Store, prefix string, origins []string, open func() (*os.Root, func(), error)) (Manifest, RestoreStats, error) {
+func restore(ctx context.Context, s release.Store, prefix string, origins []string, open func() (*os.Root, func(), error), base *Baseline) (Manifest, RestoreStats, error) {
 	var st RestoreStats
 	if err := checkPrefix(prefix); err != nil {
 		return Manifest{}, st, err
@@ -97,12 +108,15 @@ func restore(ctx context.Context, s release.Store, prefix string, origins []stri
 	if err != nil {
 		return Manifest{}, st, err
 	}
-	m, _, _, err := load(ctx, s, prefix)
+	m, raw, etag, found, err := loadRaw(ctx, s, prefix)
 	if err != nil {
 		return Manifest{}, st, err
 	}
 	if err := checkManifest(m, origins); err != nil {
 		return Manifest{}, st, err
+	}
+	if base != nil && found {
+		*base = Baseline{Found: true, Body: raw, ETag: etag}
 	}
 	var live, dead []string
 	for p, e := range m.Entries {

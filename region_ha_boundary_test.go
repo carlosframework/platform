@@ -38,12 +38,9 @@ var regionHACoreFiles = []string{
 	"internal/hostactors/membershipread.go",
 	"internal/hostactors/groupref.go",
 	"internal/hostactors/autoenroll.go",
-	"internal/console/enrollpass.go",
-	"internal/host/joinmode.go",
 	"internal/host/boxreference.go",
 	"internal/status/fleet.go",
-	"internal/host/joinroot.go",
-	"internal/host/joining.go",
+	"internal/host/agententry.go",
 }
 
 // regionHAAdapterFiles are spec 2's AWS adapters. Each is named for AWS so
@@ -52,8 +49,6 @@ var regionHAAdapterFiles = []string{
 	"internal/host/awsaddr.go",
 	"internal/console/awsregionmetric.go",
 	"internal/hostenv/awsssm.go",
-	"internal/hostactors/awsmembership/awsmembership.go",
-	"internal/console/awsmembership.go",
 }
 
 // regionHAPackages are the packages spec 2 touches. Every S3 client built
@@ -66,7 +61,6 @@ var regionHAPackages = []string{
 	"internal/edgesfile",
 	"internal/host",
 	"internal/hostactors",
-	"internal/hostactors/awsmembership",
 	"internal/hostenv",
 	"internal/hostops",
 	"internal/lbhealth",

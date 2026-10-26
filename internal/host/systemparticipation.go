@@ -36,20 +36,26 @@ type updateBegun struct {
 	At         time.Time `json:"at"`
 }
 
-// beginExecutableChange is §5.10's root side, run under the apply lock
-// just before the first box-changing step: write the marker durably, then
-// look for participation. On a refusal the marker is removed again and the
-// error, wrapping errSystemDeferred, says why. The caller records it as
-// "deferred", never "refused": a refusal is terminal for that promote, and
-// this one must be retried once the operation ends (spec §5.10: the
-// update is refused and retried later). The agent's leg re-requests a
-// deferred apply on its backoff ladder, at most every five minutes.
+// beginExecutableChange is root's participation check, run under the apply
+// lock just before the first box-changing step. With no root participation
+// required it allows and writes nothing. Otherwise root's ledger begins the
+// update; a refusal there (a controller record pending, say) comes back and
+// the caller records it as "deferred", never "refused": a refusal is
+// terminal for that promote, and this one must be retried once the
+// operation ends. The agent's leg re-requests a deferred apply on its
+// backoff ladder, at most every five minutes. On a floor-armed box the
+// reservation beginGuard persisted is checked instead, and kept until
+// authenticated completion.
+//
+// Region HA P1a removed the CARLOS_REGION_HA arm: root no longer writes the
+// legacy update-begun marker here. clearUpdateBegun and settleUpdateBegun
+// still remove one left by an older build.
 func (a *systemApplier) beginExecutableChange(ctx context.Context, target string, promotedAt time.Time) error {
 	required, err := a.participationDisk().ParticipationRequired(ctx)
 	if err != nil {
 		return err
 	}
-	if !required && !a.regionHA {
+	if !required {
 		return nil
 	}
 	active, err := a.activeFloor()
@@ -78,33 +84,9 @@ func (a *systemApplier) beginExecutableChange(ctx context.Context, target string
 		}
 		return nil
 	}
-	if !a.regionHA {
-		return a.participationDisk().WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
-			return l.BeginUpdate(ctx, "system-"+target)
-		}, func() error { return nil })
-	}
-	writeMarker := func() error {
-		if err := os.MkdirAll(systemGuardDir(a.optDir), 0o755); err != nil {
-			return err
-		}
-		return writeJSONDurable(updateBegunPath(a.optDir), updateBegun{Target: target, PromotedAt: promotedAt, At: a.ops.now().UTC()}, 0o644)
-	}
-	err = a.participationDisk().BeginParticipation(ctx, "system-"+target, a.dataDir, writeMarker, func() error {
-		if err := writeMarker(); err != nil {
-			return err
-		}
-		if reason := a.participationDisk().CheckParticipation(ctx, a.dataDir, false); reason != nil {
-			if err := a.clearLegacyUpdateBegun(); err != nil {
-				a.ops.logf("system apply: %v", err)
-			}
-			return reason
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("%w: %v", errSystemDeferred, err)
-	}
-	return nil
+	return a.participationDisk().WithParticipation(ctx, func(ctx context.Context, l rootparticipation.Ledger) error {
+		return l.BeginUpdate(ctx, "system-"+target)
+	}, func() error { return nil })
 }
 
 // clearUpdateBegun removes both markers only after positive root settlement.
@@ -144,8 +126,8 @@ func (a *systemApplier) clearLegacyUpdateBegun() error {
 // settleUpdateBegun clears the marker once no update is in progress: no
 // journal means the update finished, rolled back, was recovered, or never
 // got past its first step. A kept journal (a rollback that could not
-// finish) keeps the marker with it. Run with or without CARLOS_REGION_HA,
-// so a marker left behind after the flag is turned off still goes.
+// finish) keeps the marker with it. No build since region HA P1a writes
+// the legacy marker; this still clears one an older build left behind.
 //
 // On a census box the settlement goes through settleWithoutJournal (Astra
 // round 3): a legacy marker with no update record and no journal has

@@ -611,12 +611,16 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	// yet (spec §5.8) refuses it, before any write. A record that cannot be
 	// read refuses it too. SetRecordRegion refuses such a seed again under
 	// its CAS, for a record created after this read.
-	switch block, err := placeSeedBlock(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app); {
+	// An HA record does not move either (RHA-P1a-C1), on the same read, and
+	// SetRecordRegion refuses one again under its CAS (final review F3).
+	switch block, ha, err := placeMoveBlock(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app); {
 	case err != nil:
 		log.Printf("console: place %s/%s: read instances: %v", acct.Sqid, app, err)
 		return http.StatusBadGateway, placeSeedReadFailed
 	case block != "":
 		return http.StatusConflict, provision.SeedMoveSentence(block)
+	case ha != nil:
+		return http.StatusConflict, haMoveSentence(s.offlineName(ha.Region))
 	}
 
 	// The store-of-record write (2026-08-06 ruling): appPlacement consults
@@ -703,6 +707,9 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 				continue
 			}
 			if msg := seedMoveConflict(err); msg != "" {
+				return http.StatusConflict, msg
+			}
+			if msg := s.haMoveConflict(err); msg != "" {
 				return http.StatusConflict, msg
 			}
 			log.Printf("console: place %s/%s: stamp instance %s: %v", acct.Sqid, app, host, err)

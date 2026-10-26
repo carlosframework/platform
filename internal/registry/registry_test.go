@@ -95,6 +95,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		EgressAllow:     "10.0.5.20 fd00:5::20",
 		Size:            "large",
 		PolicyExpiresAt: "1900000000",
+		HA:              true,
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)

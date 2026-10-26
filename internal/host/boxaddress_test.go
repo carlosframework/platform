@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -151,22 +153,20 @@ func readEdgesFile(t *testing.T, s release.Store, box string) edgesFile {
 func TestEdgesFilePublishesOnlyWhatTheSourceReports(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
-	claims := newEdgesClaims("annie", (&claimsBook{}).read)
 	src := &countingAddresses{answers: []BoxAddresses{
 		{Private: "10.0.1.5", PrivateCIDR: "10.0.0.0/16", Public: "203.0.113.9"},
 		{Private: "10.0.1.5", PrivateCIDR: "10.0.0.0/16"},
 	}}
-	claims.addrs = src
 	var last []byte
 	ident := edgesFile{Box: "annie", BoxID: "annie"}
 	// The loop's own reading (the eip argument) is not what is published.
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "198.51.100.1", &last, false, claims, false, nil, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "198.51.100.1", &last, false, src, false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f := readEdgesFile(t, s, "annie"); f.EIP != "203.0.113.9" || f.PrivateIP != "10.0.1.5" || f.PrivateCIDR != "10.0.0.0/16" {
 		t.Fatalf("first publication: %+v", f)
 	}
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, false, claims, false, nil, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, false, src, false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f := readEdgesFile(t, s, "annie"); f.EIP != "" || f.PrivateIP != "10.0.1.5" {
@@ -177,7 +177,7 @@ func TestEdgesFilePublishesOnlyWhatTheSourceReports(t *testing.T) {
 	}
 }
 
-// With region HA off there is no claims cache, and the publisher is
+// With region HA off there is no address source, and the publisher is
 // main's: no private address, and a blank probe holds the last EIP.
 func TestEdgesFileWithRegionHAOffKeepsTheEIPHold(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
@@ -265,7 +265,6 @@ func TestEnvAddressesCIDRWithoutIP(t *testing.T) {
 func TestEdgesFileUnknownAddressesLeaveThePublishedFileStanding(t *testing.T) {
 	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
 	seedRoute(t, reg, "app.example.com")
-	claims := newEdgesClaims("annie", (&claimsBook{}).read)
 	src := &countingAddresses{
 		answers: []BoxAddresses{
 			{Private: "10.0.1.5", PrivateCIDR: "10.0.0.0/16", Public: "203.0.113.9"},
@@ -274,10 +273,9 @@ func TestEdgesFileUnknownAddressesLeaveThePublishedFileStanding(t *testing.T) {
 		},
 		unknown: map[int]bool{1: true},
 	}
-	claims.addrs = src
 	var last []byte
 	ident := edgesFile{Box: "annie", BoxID: "annie"}
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, false, claims, false, nil, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, false, src, false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	before, _, err := s.Get(context.Background(), edgesFileKey("annie"))
@@ -286,7 +284,7 @@ func TestEdgesFileUnknownAddressesLeaveThePublishedFileStanding(t *testing.T) {
 	}
 	lastBefore := string(last)
 	// A forced timed pass, which would rewrite an unchanged body.
-	err = edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, claims, false, nil, nil)
+	err = edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, src, false, nil, nil)
 	if !errors.Is(err, errBoxAddressesUnknown) {
 		t.Fatalf("unknown read: err %v, want errBoxAddressesUnknown", err)
 	}
@@ -301,7 +299,7 @@ func TestEdgesFileUnknownAddressesLeaveThePublishedFileStanding(t *testing.T) {
 		t.Fatalf("published file lost its addresses: %+v", f)
 	}
 	// The retry reads again and publishes what it now reports.
-	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, claims, false, nil, nil); err != nil {
+	if err := edgesFileWriteClaims(context.Background(), s, reg, ident, "", &last, true, src, false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f := readEdgesFile(t, s, "annie"); f.PrivateIP != "10.0.1.6" {
@@ -309,5 +307,48 @@ func TestEdgesFileUnknownAddressesLeaveThePublishedFileStanding(t *testing.T) {
 	}
 	if src.reads != 3 {
 		t.Fatalf("source read %d times, want once per attempt", src.reads)
+	}
+}
+
+// testRegistryWithInstance is a registry holding one ready, provisioned
+// exec instance: the relocatable host the removed claim reader used to
+// read a claim for.
+func testRegistryWithInstance(t *testing.T, host string) *registry.Registry {
+	t.Helper()
+	reg := edgesTestRegistry(t)
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Socket: "/run/carlos/" + host + ".sock",
+		Provisioned: true, App: "jam", Account: "bab", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+// testIdent is the identity half of box's edges file.
+func testIdent(box string) edgesFile { return edgesFile{Box: box, BoxID: box} }
+
+// Region HA P1a Task 1: with region HA on, the edges file takes the box's
+// addresses straight from the address source. No claim is read, so a
+// relocatable host is never withheld and the pass touches nothing in the
+// bucket but its own file.
+func TestEdgesFileRegionHAPublishesAddressWithoutClaimRead(t *testing.T) {
+	ctx := context.Background()
+	s := &egressCountingStore{Store: release.NewDirStore(t.TempDir())}
+	reg := testRegistryWithInstance(t, "shop.example.com")
+	var last []byte
+	addrs := staticAddresses{Private: "10.0.1.5", PrivateCIDR: "10.0.0.0/16", Public: "203.0.113.9"}
+	if err := edgesFileWriteClaims(ctx, s, reg, testIdent("box-a"), "", &last, true, addrs, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	f := readEdgesFile(t, s, "box-a")
+	if f.PrivateIP != "10.0.1.5" || f.EIP != "203.0.113.9" {
+		t.Fatalf("private_ip = %q, eip = %q", f.PrivateIP, f.EIP)
+	}
+	if _, ok := f.Hosts["shop.example.com"]; !ok {
+		t.Fatal("host withheld by claim filtering")
+	}
+	for _, r := range s.seen {
+		if _, key, _ := strings.Cut(r, " "); key != edgesFileKey("box-a") {
+			t.Errorf("the pass made %q: an edges file pass reads and writes only its own file", r)
+		}
 	}
 }

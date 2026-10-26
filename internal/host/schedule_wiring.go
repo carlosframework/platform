@@ -187,6 +187,22 @@ func scheduleToken(dd string, svc *activator.Service, reg *registry.Registry) fu
 	paths := envPathFor(dd, reg)
 	read := schedule.TokenFromEnvPaths(paths)
 	prepare := func(host string) (string, error) {
+		// An HA host's token is minted only at its launch, behind the mint
+		// gate, and its env may be one a restore is about to replace: the
+		// tick only reads, "" when there is none, and the activator fills
+		// the token from the restored env after the wake
+		// (ServeScheduled).
+		ha, err := scheduleHostHA(svc, reg, host)
+		if err != nil {
+			return "", errors.New(activator.RedactPaths(err.Error()))
+		}
+		if ha {
+			tok, err := read(host)
+			if err != nil {
+				return "", nil
+			}
+			return tok, nil
+		}
 		if err := activator.EnsureAdminToken(paths(host)); err != nil {
 			return "", errors.New(activator.RedactPaths(err.Error()))
 		}
@@ -204,6 +220,24 @@ func scheduleToken(dd string, svc *activator.Service, reg *registry.Registry) fu
 			return prepare(host)
 		})
 	}
+}
+
+// scheduleHostHA is the box's HA classification of host's row
+// (Service.IsHA), false for a host with no row or no registry.
+func scheduleHostHA(svc *activator.Service, reg *registry.Registry, host string) (bool, error) {
+	if reg == nil {
+		return false, nil
+	}
+	rt, err := reg.Get(host)
+	if err != nil {
+		return false, errors.Join(errors.New("read the row"), err)
+	}
+	if rt == nil {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return svc.IsHA(ctx, *rt)
 }
 
 // envPathFor is scheduleToken's route to an instance's own env file: flat by

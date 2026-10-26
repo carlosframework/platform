@@ -7,9 +7,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
@@ -19,8 +16,6 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
-	"github.com/carlosframework/platform/internal/rootaws"
-	"github.com/carlosframework/platform/internal/s3compat"
 )
 
 // ClaimProductionFilesSource is the C8 files-manifest provider's production
@@ -205,19 +200,12 @@ func (s *movesFilesSource) Open(ctx context.Context, claims release.Store, data 
 func (s *movesFilesSource) Close(context.Context) error { return nil }
 
 // newProductionFilesStore is the data bucket as a release.Store for the
-// files manifests: the S3 store (create-only and compare-and-swap Put)
-// over a client bound to the bucket's region, loaded through rootaws
-// (#267), with the options release.NewS3Store sets.
+// files manifests: lease.NewFilesStore, the one builder (create-only and
+// compare-and-swap Put, the lease's region rule and CARLOS_S3_ENDPOINT),
+// shared by the claim's files and the region HA wake's restore and
+// publisher, so neither reads or writes a different store from the lease.
 func newProductionFilesStore(ctx context.Context, bucket, region string) (release.Store, error) {
-	cfg, err := rootaws.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
-	if err != nil {
-		return nil, err
-	}
-	client := awss3.NewFromConfig(cfg, s3compat.Options(), func(o *awss3.Options) {
-		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
-		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
-	})
-	return &release.S3Store{Client: client, Bucket: bucket}, nil
+	return lease.NewFilesStore(ctx, bucket, region)
 }
 
 // registerProductionClaimFiles is the agent's registration, before

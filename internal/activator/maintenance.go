@@ -347,7 +347,8 @@ func maintenanceResponse(w http.ResponseWriter, r *http.Request) {
 
 // cleanupFailedWake stops a failed wake's process and gives its lease back,
 // recording the outcome on w.stopOutcome. rt is the route the wake spawned
-// against, which the termination proof needs.
+// against, which the termination proof needs; e is the wake's entry, whose
+// files publisher (an HA host's) is stopped first.
 //
 // The lease is given back only over a generation proven terminated (spec
 // §7.4) whenever that proof is asked for: with generations on, when the
@@ -357,7 +358,12 @@ func maintenanceResponse(w http.ResponseWriter, r *http.Request) {
 // ownership and the lease are kept in unprovenWakes, the sweep retries the
 // stop and the proof (reapUnprovenWakesLocked), and no new wake of the host
 // starts until it holds.
-func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *wokenInstance, lease Lease) {
+func (a *Service) cleanupFailedWake(ctx context.Context, e *actEntry, rt registry.Route, w *wokenInstance, lease Lease) {
+	// An HA host's files publisher stops first, and is joined: nothing of
+	// it may publish after the release marker the replica's close writes.
+	if e != nil {
+		a.stopFiles(e)
+	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 	defer cancel()
 	// A wake that left a process is proven stopped before its lease goes,
@@ -433,6 +439,25 @@ func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *w
 		a.mu.Unlock()
 		return
 	}
+	// An HA host's release goes only over an empty host slice, whatever
+	// the process's own proof said (haHostEmpty, final review F1): a
+	// replacement invocation, which the observer counts as the tracked
+	// one's exit, may still run there. Unproven, the wake is retained as
+	// an unproven one would be: no marker, the lease held, and the reaper
+	// retries the whole proof.
+	if haHeld(lease, w.rep) {
+		if err := a.haHostEmpty(rt); err != nil {
+			log.Printf("activator: %s: failed wake: %v; keeping the lease until it is", rt.Host, err)
+			u := &unprovenWake{rt: rt, gen: w.gen, proc: w.proc, lease: lease, rep: w.rep, build: w.spawnIdentity,
+				layout: w.launchLayout, legacy: legacy}
+			w.stopOutcome.uncertain = true
+			if legacy {
+				w.stopOutcome.owedBy = u
+			}
+			a.retainUnprovenWake(u)
+			return
+		}
+	}
 	// A backend failure may conceal resources beyond the returned handle.
 	// Successful cleanup of that handle does not erase the uncertainty.
 	if w.rep != nil {
@@ -443,4 +468,34 @@ func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *w
 		return
 	}
 	w.stopOutcome.leaseReleased = a.giveBack(ctx, rt.Host, lease)
+}
+
+// giveBackAfterStart is a failed wake's release when its start was tried
+// and left nothing for cleanupFailedWake to prove (no process, no unproven
+// generation, no queued legacy start). A legacy lease goes back as before;
+// an HA one only over an empty host slice (haHostEmpty, final review F1),
+// and unproven it is retained, the reaper retrying the slice alone.
+func (a *Service) giveBackAfterStart(ctx context.Context, rt registry.Route, w *wokenInstance, lease Lease) {
+	if haHeld(lease, w.rep) {
+		if err := a.haHostEmpty(rt); err != nil {
+			log.Printf("activator: %s: failed start: %v; keeping the lease until it is", rt.Host, err)
+			w.stopOutcome.uncertain = true
+			a.retainUnprovenWake(&unprovenWake{rt: rt, gen: w.gen, lease: lease, rep: w.rep, build: w.spawnIdentity,
+				layout: w.launchLayout, sliceOnly: true})
+			return
+		}
+	}
+	w.stopOutcome.leaseReleased = a.giveBack(ctx, rt.Host, lease)
+}
+
+// retainUnprovenWake keeps u's lease, and its replica if it has one, until
+// the reaper's proof holds; no new wake of the host starts until then.
+// Never called with a.mu held.
+func (a *Service) retainUnprovenWake(u *unprovenWake) {
+	a.mu.Lock()
+	if a.unprovenWakes == nil {
+		a.unprovenWakes = make(map[string]*unprovenWake)
+	}
+	a.unprovenWakes[u.rt.Host] = u
+	a.mu.Unlock()
 }
