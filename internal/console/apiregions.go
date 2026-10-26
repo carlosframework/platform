@@ -3,6 +3,8 @@ package console
 import (
 	"net/http"
 	"sort"
+
+	"github.com/carlosframework/platform/internal/regionlabel"
 )
 
 // The armed-regions endpoint (issue #346): one authoritative answer to
@@ -42,12 +44,14 @@ func (s *Server) handleAPIRegions(w http.ResponseWriter, r *http.Request) {
 		Armed     bool   `json:"armed"`
 		AWSRegion string `json:"aws_region,omitempty"`
 		Name      string `json:"name,omitempty"`
+		Label     string `json:"label,omitempty"`
 	}
 	set, _ := armedPlacements(r.Context(), s.cfg.Releases)
 	cands := s.candsOrHome(r.Context())
 	named := func(code string) region {
 		c, _ := findCandidate(cands, s.homeRegionIn(code))
-		return region{Code: code, AWSRegion: c.AWSRegion, Name: s.placeOf(s.homeRegionIn(code), cands)}
+		return region{Code: code, AWSRegion: c.AWSRegion, Name: s.placeOf(s.homeRegionIn(code), cands),
+			Label: regionlabel.ForCode(s.homeRegionIn(code), s.regionHome(), s.regionNames()).Text}
 	}
 	out := make([]region, 0, len(set)+1)
 	if s.cfg.HomeRegion != "" {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/provision"
@@ -350,19 +351,27 @@ func TestRegionsLegacyFieldsGolden(t *testing.T) {
 }
 
 // C7 only when the default is CONFIRMED available; C8 whenever it is
-// confirmed unavailable; nothing for fleet, pooled, or a default that
-// could not be read (codex plan-R1 14). Assertions compare the HTML-escaped
-// copy, both ways (codex plan-R1 8).
+// confirmed unavailable; nothing for fleet or a default that could not be
+// read (codex plan-R1 14). A pooled app says where pooled creates land
+// (region labels spec §5 row 5, RC-18c/RC-18e). The region is named by its
+// label from the console's name map (region labels spec §3). Assertions
+// compare the HTML-escaped copy, both ways (codex plan-R1 8).
 func TestInstancesTabRegionLines(t *testing.T) {
-	starts := html.EscapeString(fmt.Sprintf(regionCopy.StartsIn, ukPlace))
-	cantUK := html.EscapeString(fmt.Sprintf(regionCopy.CantStart, "uk"))
+	starts := html.EscapeString(fmt.Sprintf(regionCopy.StartsIn, "London (uk)"))
+	cantUK := html.EscapeString(fmt.Sprintf(regionCopy.CantStart, "London (uk)"))
 	page := func(fx *consoleFixture) string {
 		_, _, body := get(t, signInPaul(t, fx), fx.u("/apps/titogo/instances"))
 		return body
 	}
 	anyLine := func(body string) bool { return strings.Contains(body, `id="app-region-line"`) }
+	readNames := func(fx *consoleFixture) {
+		if !fx.srv.refreshRegionNames(context.Background(), nil, time.Now()) {
+			t.Fatal("the region names were not read")
+		}
+	}
 
 	fx, _, _ := fillFixture(t, "uk")
+	readNames(fx)
 	fx.srv.cfg.AppRegions = true
 	body := page(fx)
 	if !strings.Contains(body, starts) {
@@ -372,7 +381,8 @@ func TestInstancesTabRegionLines(t *testing.T) {
 		t.Error("C7 carries the warning class")
 	}
 	retireBox(t, fx, "uk-box")
-	// No box publishes uk, so its place falls back to the bare code (§14).
+	// No box publishes uk now; the name map keeps the place it last read
+	// until its next rebuild (spec §3.2).
 	body = page(fx)
 	if !strings.Contains(body, cantUK) || strings.Contains(body, starts) {
 		t.Fatal("want C8, not C7, when the region is absent (codex 7)")
@@ -383,11 +393,6 @@ func TestInstancesTabRegionLines(t *testing.T) {
 
 	for _, setup := range []func(*consoleFixture){
 		func(fx *consoleFixture) { fx.st.SetAppPlacement(OpsAccountID, "titogo", "fleet/acme") },
-		func(fx *consoleFixture) {
-			m := titoManifest()
-			m.Pool = "tito"
-			enableInstances(t, fx, "titogo", m)
-		},
 		func(fx *consoleFixture) { corruptManifest(t, fx) },
 		func(fx *consoleFixture) { fx.srv.cfg.Releases = failingList{fx.rel} },
 		// the stored region could not be read: never claimed available.
@@ -396,39 +401,57 @@ func TestInstancesTabRegionLines(t *testing.T) {
 		},
 	} {
 		fx, _, _ := fillFixture(t, "uk")
+		readNames(fx)
 		setup(fx)
 		if anyLine(page(fx)) {
-			t.Error("a fleet, pooled or unreadable default showed a region line")
+			t.Error("a fleet or unreadable default showed a region line")
 		}
+	}
+
+	// A pooled app: where a pooled create lands, the home, by its label.
+	fx, _, _ = fillFixture(t, "uk")
+	readNames(fx)
+	m := titoManifest()
+	m.Pool = "tito"
+	enableInstances(t, fx, "titogo", m)
+	if body := page(fx); !strings.Contains(body, "New pooled instances") || !strings.Contains(body, "Dublin (ie)") {
+		t.Error("a pooled app's line does not name where pooled creates land")
 	}
 }
 
-// PF9, PF10: an app whose region is the home (stored "", the record
-// vocabulary's home) gets C7 only when the home has a sibling to be told
-// apart from (two eligible regions); alone it says nothing. A home the
+// PF9, PF10, region labels 9: an app whose region is the home (stored "",
+// the record vocabulary's home) is always told where it starts, by the
+// home's label, whether or not the home has a sibling. A home the
 // allow-list leaves out is still C8, whatever the sibling count.
 func TestInstancesTabRegionLineForAHomeApp(t *testing.T) {
-	homePlace := geo.PlaceName("eu-west-1", "ie")
-	starts := html.EscapeString(fmt.Sprintf(regionCopy.StartsIn, homePlace))
-	cantHome := html.EscapeString(fmt.Sprintf(regionCopy.CantStart, homePlace))
+	const homeLabel = "Dublin (ie)"
+	starts := html.EscapeString(fmt.Sprintf(regionCopy.StartsIn, homeLabel))
+	cantHome := html.EscapeString(fmt.Sprintf(regionCopy.CantStart, homeLabel))
 	page := func(fx *consoleFixture) string {
 		_, _, body := get(t, signInPaul(t, fx), fx.u("/apps/titogo/instances"))
 		return body
 	}
+	fixture := func() *consoleFixture {
+		fx, _, _ := fillFixture(t, "")
+		if !fx.srv.refreshRegionNames(context.Background(), nil, time.Now()) {
+			t.Fatal("the region names were not read")
+		}
+		return fx
+	}
 
-	fx, _, _ := fillFixture(t, "")
+	fx := fixture()
 	if body := page(fx); !strings.Contains(body, starts) {
-		t.Errorf("two eligible regions: want C7 naming the home %q", homePlace)
+		t.Errorf("two eligible regions: want C7 naming the home %q", homeLabel)
 	}
 
-	// Only the home is left: nothing to distinguish it from.
-	fx, _, _ = fillFixture(t, "")
+	// Only the home is left: it is still told where it starts (labels 9).
+	fx = fixture()
 	retireBox(t, fx, "uk-box")
-	if body := page(fx); strings.Contains(body, `id="app-region-line"`) {
-		t.Error("one eligible region: a region line showed")
+	if body := page(fx); !strings.Contains(body, starts) {
+		t.Error("one eligible region: want C7 naming the home")
 	}
 
-	fx, _, _ = fillFixture(t, "")
+	fx = fixture()
 	m := titoManifest()
 	m.Pool, m.Regions = "", []string{"uk"}
 	enableInstances(t, fx, "titogo", m)

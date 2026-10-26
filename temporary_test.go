@@ -233,13 +233,13 @@ func TestAPISessionLifecycleDoors(t *testing.T) {
 func TestAppLifeLine(t *testing.T) {
 	now := time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC)
 	at := func(d time.Duration) *time.Time { v := now.Add(d); return &v }
-	if line := appLifeLine(apiAppLife{App: "tmp-a", ExpiresAt: at(72 * time.Hour)}, now); !strings.Contains(line, "live") || !strings.Contains(line, "expires in 3d") {
+	if line := appLifeLine(apiAppLife{App: "tmp-a", ExpiresAt: at(72 * time.Hour)}, now, false); !strings.Contains(line, "live") || !strings.Contains(line, "expires in 3d") {
 		t.Errorf("live temporary = %q", line)
 	}
-	if line := appLifeLine(apiAppLife{App: "tmp-b", ExpiresAt: at(-time.Hour), DeletedAt: at(-time.Hour), PurgeAfter: at(49 * time.Hour)}, now); !strings.Contains(line, "trashed") || !strings.Contains(line, "purged in 2d") {
+	if line := appLifeLine(apiAppLife{App: "tmp-b", ExpiresAt: at(-time.Hour), DeletedAt: at(-time.Hour), PurgeAfter: at(49 * time.Hour)}, now, false); !strings.Contains(line, "trashed") || !strings.Contains(line, "purged in 2d") {
 		t.Errorf("trashed temporary = %q", line)
 	}
-	if line := appLifeLine(apiAppLife{App: "kass"}, now); strings.Contains(line, "expires") || strings.Contains(line, "purged") {
+	if line := appLifeLine(apiAppLife{App: "kass"}, now, false); strings.Contains(line, "expires") || strings.Contains(line, "purged") {
 		t.Errorf("live permanent = %q, want no time", line)
 	}
 }

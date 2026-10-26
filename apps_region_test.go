@@ -200,3 +200,69 @@ func TestPrintAppRegionOnFleet(t *testing.T) {
 		t.Fatalf("chosen on a fleet: %q", b.String())
 	}
 }
+
+// TestPrintAppRegionWithLabels: a labels console (spec rev 5 §6, labels 9):
+// RC-5 to RC-8 whenever it answered a region and a source, one region
+// included.
+func TestPrintAppRegionWithLabels(t *testing.T) {
+	lab := func(source string, avail int) apiCreateAppResult {
+		return apiCreateAppResult{Region: "uk", RegionName: "UK · London", RegionLabel: "London (uk)", RegionSource: source, RegionsAvailable: avail}
+	}
+	for _, c := range []struct {
+		name  string
+		res   apiCreateAppResult
+		asked string
+		want  string
+	}{
+		{"timezone", lab("timezone", 2), "", "Region: London (uk), from your timezone. Use --region to choose another.\n"},
+		{"ip", lab("ip", 2), "", "Region: London (uk), from your network location. Use --region to choose another.\n"},
+		{"default, one region", lab("default", 1), "", "Region: London (uk), the platform default.\n"},
+		{"default, two regions", lab("default", 2), "", "Region: London (uk), the platform default. Use --region to choose another.\n"},
+		{"chosen", lab("chosen", 3), "uk", "Region: London (uk).\n"},
+		{"switch off, asked", lab("default", 1), "au",
+			"This console is not assigning app regions yet, so --region was not applied. This app's instances start in London (uk).\n"},
+		// A label not fit to print is no label: today's line, today's rule.
+		{"unprintable label", apiCreateAppResult{Region: "uk", RegionName: "UK · London", RegionLabel: "London\x1b[0m", RegionSource: "timezone", RegionsAvailable: 2}, "",
+			"Region: UK · London (from your timezone). Use --region to choose another.\n"},
+	} {
+		var b bytes.Buffer
+		printAppRegion(&b, c.res, c.asked, false)
+		if b.String() != c.want {
+			t.Errorf("%s: %q, want %q", c.name, b.String(), c.want)
+		}
+	}
+}
+
+// TestPrintAppRegionOlderConsoleIsToday (Astra plan finding 6): no
+// region_label, so C9 to C12 in their own shape, and nothing with fewer
+// than two regions available, byte for byte as at the base.
+func TestPrintAppRegionOlderConsoleIsToday(t *testing.T) {
+	old := func(avail int) apiCreateAppResult {
+		return apiCreateAppResult{Region: "ie", RegionName: "Ireland · Dublin", RegionSource: "default", RegionsAvailable: avail}
+	}
+	for _, c := range []struct {
+		name string
+		res  apiCreateAppResult
+		want string
+	}{
+		{"one region", old(1), ""},
+		{"two regions", old(2), "Region: Ireland · Dublin (the platform default). Use --region to choose another.\n"},
+	} {
+		var b bytes.Buffer
+		printAppRegion(&b, c.res, "", false)
+		if b.String() != c.want {
+			t.Errorf("%s: %q, want today's %q", c.name, b.String(), c.want)
+		}
+	}
+}
+
+// TestInstanceCreatedLineNamesTheFleet (spec §4; Astra plan finding 3): a
+// fleet create's answer carries region_label and no region_name.
+func TestInstanceCreatedLineNamesTheFleet(t *testing.T) {
+	if got := instanceCreatedLine(apiInstanceRecord{Host: "a.cart.example.com", Channel: "stable", RegionLabel: "fleet private"}, ""); got != "a.cart.example.com (channel stable, fleet private)" {
+		t.Fatalf("fleet create: %q", got)
+	}
+	if got := instanceCreatedLine(apiInstanceRecord{Host: "a.cart.example.com", Channel: "stable"}, ""); got != "a.cart.example.com (channel stable)" {
+		t.Fatalf("an older console's fleet create: %q, want today's", got)
+	}
+}

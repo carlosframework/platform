@@ -27,6 +27,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/svcrole"
@@ -566,6 +567,7 @@ func (s *Server) echoCreatedRegion(ctx context.Context, acct *Account, name stri
 	}
 	out["region"] = s.homeRegionOut(gotRegion)
 	out["region_name"] = s.placeOf(gotRegion, cands)
+	out["region_label"] = regionlabel.ForCode(gotRegion, s.regionHome(), s.regionNames()).Text
 	out["region_source"] = gotSource
 	out["regions_available"] = available
 }

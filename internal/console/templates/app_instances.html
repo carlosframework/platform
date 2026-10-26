@@ -33,11 +33,11 @@
 {{if .InstanceRows}}
 <div class="tablewrap">
 <table class="instances">
-  <thead><tr><th scope="col">Address</th><th scope="col">Health</th><th scope="col">Version</th><th scope="col">Channel</th><th scope="col">CPU</th><th scope="col">Memory</th></tr></thead>
+  <thead><tr><th scope="col">Address</th><th scope="col">{{.RegionCopy.PickerLabel}}</th><th scope="col">Health</th><th scope="col">Version</th><th scope="col">Channel</th><th scope="col">CPU</th><th scope="col">Memory</th></tr></thead>
   {{if .InstanceQuery.Group}}
   {{range .InstanceGroups}}
   <tbody>
-    <tr class="instance-group"><th colspan="6" scope="rowgroup"><code>{{.Channel}}</code> <span class="small">{{$.InstanceCopy.Target}}: {{if .TargetErr}}—{{else if .TargetVersion}}<code>{{.TargetVersion}}</code>{{else}}—{{end}} · Instances: {{len .Rows}} / {{.Total}}</span></th></tr>
+    <tr class="instance-group"><th colspan="7" scope="rowgroup"><code>{{.Channel}}</code> <span class="small">{{$.InstanceCopy.Target}}: {{if .TargetErr}}—{{else if .TargetVersion}}<code>{{.TargetVersion}}</code>{{else}}—{{end}} · Instances: {{len .Rows}} / {{.Total}}</span></th></tr>
     {{range .Rows}}{{template "instance_row" (instanceRowPage $ .)}}{{end}}
   </tbody>
   {{end}}
@@ -83,6 +83,7 @@ against that copy's own peak.</p>
 {{define "instance_row"}}
 <tr>
   <td class="instance-address"><a href="{{.Page.Nav}}/apps/{{.Page.AppName}}/instances/{{.Row.Host}}{{.Page.InstanceQuerySuffix}}">{{.Row.Host}}</a> <a class="instance-open" href="https://{{.Row.Host}}" aria-label="{{.Page.InstanceCopy.Open}} {{.Row.Host}}">{{icon "external-link"}}</a></td>
+  <td>{{if .Row.Region}}{{.Row.Region}}{{else}}—{{end}}{{if .Row.Moving}}<br><span class="small">{{.Row.Moving}}</span>{{end}}</td>
   <td><span class="chip chip-health-{{healthTone .Row.HealthWord}}">{{.Row.HealthWord}}</span></td>
   <td>{{if .Row.Version}}<code>{{.Row.Version}}</code>{{else}}—{{end}}</td>
   <td><code>{{.Row.Channel}}</code></td>

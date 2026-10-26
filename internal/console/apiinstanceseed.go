@@ -30,6 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
@@ -385,6 +386,8 @@ func (s *Server) beginFrom(w http.ResponseWriter, r *http.Request, c seedCreate,
 	out := recordView(rec)
 	out.RegionFrom = c.regionFrom
 	out.RegionName = s.placeOf(rec.Region, s.candsOrHome(writeCtx)) // never fleet-placed: refused above
+	// The region's label (region labels §4), as every create answer has.
+	out.RegionLabel = regionlabel.ForRecord(rec, s.regionHome(), s.regionNames()).Text
 	writeJSON(w, http.StatusAccepted, out)
 	handedOver = true
 	return &fromCopy{ctx: context.WithoutCancel(ctx), c: c, from: from, source: source,

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/carlosframework/platform/internal/park"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/regionname"
 	"log"
 	"net/http"
@@ -160,12 +161,15 @@ const moveScopedHolder = "the instance keeps its data under a per-incarnation pa
 // Instance-role token included (M18). With the switch off they are absent
 // and the bytes are main's.
 type moveView struct {
-	State     string                 `json:"state"`
-	Target    string                 `json:"target,omitempty"`
-	UpdatedAt int64                  `json:"updated_at,omitempty"`
-	ID        string                 `json:"id,omitempty"`
-	Last      *provision.MoveOutcome `json:"last,omitempty"`
-	Protocol  string                 `json:"protocol,omitempty"`
+	State  string `json:"state"`
+	Target string `json:"target,omitempty"`
+	// TargetName is Target's region label (region labels spec §4, labels
+	// 6); the CLI prints it and keeps Target for commands.
+	TargetName string                 `json:"target_name,omitempty"`
+	UpdatedAt  int64                  `json:"updated_at,omitempty"`
+	ID         string                 `json:"id,omitempty"`
+	Last       *provision.MoveOutcome `json:"last,omitempty"`
+	Protocol   string                 `json:"protocol,omitempty"`
 	// Phase is the step within the state (movePhase), so a poller reads
 	// detail=1 only when the state or the phase changes (preflight L19).
 	Phase string `json:"phase,omitempty"`
@@ -197,9 +201,10 @@ func (s *Server) moveViewOf(rec *provision.Record) moveView {
 	v := moveView{State: "none"}
 	if rec != nil && rec.Move != nil {
 		v = moveView{
-			State:     rec.Move.State,
-			Target:    s.homeRegionOut(rec.Move.To),
-			UpdatedAt: rec.Move.UpdatedAt.Unix(),
+			State:      rec.Move.State,
+			Target:     s.homeRegionOut(rec.Move.To),
+			TargetName: regionlabel.ForCode(rec.Move.To, s.regionHome(), s.regionNames()).Text,
+			UpdatedAt:  rec.Move.UpdatedAt.Unix(),
 		}
 	}
 	if s.cfg.MovesEnabled {
@@ -1439,8 +1444,13 @@ type moveDetailBody struct {
 	// From is the move's origin and Region the record's region now, each
 	// named as the caller names it (homeRegionOut), so the CLI's sentences
 	// (M-C1, M-C7, M-C9) never print the record's "" for the home.
-	From   string `json:"from,omitempty"`
-	Region string `json:"region"`
+	From string `json:"from,omitempty"`
+	// FromName and ToName are the move's endpoints as the labels name them
+	// (region labels spec §4, labels 6). The CLI prints them; its commands
+	// keep From and the codes.
+	FromName string `json:"from_name,omitempty"`
+	ToName   string `json:"to_name,omitempty"`
+	Region   string `json:"region"`
 }
 
 // moveSourceReport is the source report with its environment replaced by
@@ -1534,6 +1544,8 @@ func (s *Server) writeMoveDetail(w http.ResponseWriter, r *http.Request, acct *A
 	out := moveDetail{moveView: view, Detail: moveDetailBody{Move: rec.Move, Log: []string{}, Region: s.homeRegionOut(rec.Region)}}
 	if rec.Move != nil {
 		out.Detail.From = s.homeRegionOut(rec.Move.From)
+		home, names := s.regionHome(), s.regionNames()
+		out.Detail.FromName, out.Detail.ToName = regionlabel.ForCode(rec.Move.From, home, names).Text, regionlabel.ForCode(rec.Move.To, home, names).Text
 	}
 	if !obs.Absent && obs.Claim != nil {
 		op := obs.Claim.Op

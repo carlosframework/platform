@@ -116,7 +116,9 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 	host := "titogo." + domain
 	buf.Reset()
 	runInstancesCreate([]string{"-app", "titogo", "-account", "ops", "-host", host})
-	if want := "created instance " + host + " (channel beta)"; !strings.Contains(buf.String(), want) {
+	// This console names no home, so the create says "the home region"
+	// (region labels spec §3.1, RC-2; labels 9: every create is labelled).
+	if want := "created instance " + host + " (channel beta, the home region)"; !strings.Contains(buf.String(), want) {
 		t.Fatalf("create stdout = %q, want %q", buf.String(), want)
 	}
 	rec, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, "titogo", host)

@@ -56,6 +56,7 @@ import (
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/publicrelease"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -962,6 +963,10 @@ type Server struct {
 	// competing insert landing after the region was resolved.
 	appRegionOf       func(accountID int64, app string) (string, string, error)
 	beforeClaimInsert func()
+	// listRoutes is registryRoutes' TEST SEAM (nil in production): a
+	// test counts how often a request lists the registry, or makes the
+	// listing fail.
+	listRoutes func() ([]registry.Route, error)
 	// claims folds the deployment's domain claims for the read paths — the
 	// Settings render and the domains list door — reading only the claims
 	// whose bucket stamp moved since the last fold (#173). Process-lifetime
@@ -1293,6 +1298,10 @@ type Server struct {
 	// (remoteinstances.go), held for boxReportTTL so the app pages ask the
 	// bucket at most once a minute however many people browse.
 	boxReports boxReportCache
+	// labelNames is the region name map the labels read (regionnames.go),
+	// rebuilt from one edges read at most every 10 minutes. The zero value
+	// is "nothing read yet": every label is its code.
+	labelNames regionNamesState
 	// retireBeforeDeleteHook, when set, runs in the canary retire between
 	// the follower check and the final record comparison. Tests only.
 	retireBeforeDeleteHook func()
@@ -2007,6 +2016,11 @@ type page struct {
 	// §10); "" shows nothing. RegionLineWarn marks C8.
 	RegionLine     string
 	RegionLineWarn bool
+	// StoredRegion is the app's stored region or fleet (regionfacts.go),
+	// filled by appPage for every app tab; StoredElsewhere is RC-15's
+	// counts from the rows the page holds.
+	StoredRegion    appRegionFacts
+	StoredElsewhere []regionCount
 
 	InstanceDetail         *instanceDetail
 	InstanceGroups         []instanceGroup
@@ -2162,6 +2176,12 @@ type page struct {
 	// yet, no bucket handle, or a boxes read that failed are all "no detail
 	// to show", never a reason to fail the page.
 	Hosts []HostRow
+	// BoxRegions maps a box label to its region label for the fleet pages;
+	// a box absent from it keeps its own STATUS_BOX_REGION word.
+	// FleetAppRegions maps an app name on the platform fleet page to its
+	// stored region's label; absent shows a dash.
+	BoxRegions      map[string]string
+	FleetAppRegions map[string]string
 
 	// /fleet/metrics: the operator dashboard (Task 11), both from LoadMetrics
 	// (metricsview.go) and both nil-safe to render — no boxes and no firing
@@ -2395,6 +2415,10 @@ type appRow struct {
 	VerdictLabel string // Deployed | Needs attention | Not deployed yet | Can't tell right now
 	Deployment   DeploymentStatus
 	CanaryN      int // count of canary/* channels
+	// Region is the app's stored region or fleet (regionfacts.go) and
+	// Elsewhere RC-15's counts of its instances in other regions.
+	Region    appRegionFacts
+	Elsewhere []regionCount
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
@@ -3364,7 +3388,31 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: fleet hosts: %v", err)
 		hosts = nil
 	}
-	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f, Hosts: hosts}
+	// Region labels (spec §5 rows 10, 11): box regions from the cached name
+	// map, each app's stored region from SQLite and one registry listing.
+	labels := map[string]string{}
+	if f != nil {
+		for _, b := range f.Boxes {
+			if _, name := s.boxRegion(b.Label); name != "" {
+				labels[b.Label] = name
+			}
+		}
+	}
+	for _, h := range hosts {
+		if _, name := s.boxRegion(h.Label); name != "" {
+			labels[h.Label] = name
+		}
+	}
+	var appRegions map[string]string
+	if f != nil {
+		names := make([]string, 0, len(f.Apps))
+		for _, a := range f.Apps {
+			names = append(names, a.Name)
+		}
+		appRegions = s.fleetAppRegions(names)
+	}
+	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f, Hosts: hosts,
+		BoxRegions: labels, FleetAppRegions: appRegions}
 	if s.storeOperator(addr) {
 		p.StoreQueueUnknown = true
 		if s.cfg.Releases != nil {
@@ -3504,7 +3552,11 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, v := range views {
-			p.Apps = append(p.Apps, summarize(v, acct.Sqid))
+			row := summarize(v, acct.Sqid)
+			// Assemble listed the registry: its rows give the legacy fleet.
+			row.Region = s.regionFactsFor(acct, v.App, v.routeFleet, true)
+			row.Elsewhere = elsewhereCounts(v.Routes, acct.Sqid, row.Region)
+			p.Apps = append(p.Apps, row)
 		}
 	}
 	// The Trash link, and only when there is something in it. Best-effort: a
@@ -3676,6 +3728,8 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	p.StoredRegion = s.regionFactsFor(acct, app, views[0].routeFleet, true)
+	p.StoredElsewhere = elsewhereCounts(views[0].Routes, acct.Sqid, p.StoredRegion)
 	end := perf.Span(r, "db")
 	life, err := s.store.AppLife(acct.ID, app)
 	end()
@@ -4005,22 +4059,25 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.InstanceUnknownChannel = q.Channel != "" && !hasInstanceChannel(p.InstanceChannels, q.Channel)
 	p.InstanceGroups = groupInstanceRows(pg.Rows, p.Detail.Channels, pg.Matching)
 	p.InstanceListURL = p.Nav + "/apps/" + p.AppName + "/instances" + instanceQuerySuffix(q)
-	// The app-region note (spec §10). Available is nil for a fleet app and
-	// for a policy, edges or stored region that could not be read, so those
-	// show nothing: unreadable never reads as available. Pooled is excluded
-	// by name.
-	if d := s.appDefault(r.Context(), acct, p.AppName); d.Available != nil && d.Reason != "pooled" {
+	// The app-region note (spec §10; region labels §5 row 5, labels 9):
+	// shown whenever the stored region and where a create lands were read,
+	// with the label. Available is nil for a fleet app and for a policy,
+	// edges or stored region that could not be read, so those show
+	// nothing: unreadable never reads as available.
+	if d := s.appDefault(r.Context(), acct, p.AppName); d.Available != nil {
+		home := regionlabel.ForCode("", s.regionHome(), s.regionNames()).Text
 		switch {
+		case d.Reason == "pooled" && *d.Available:
+			// A pooled create lands on the home, not the stored region.
+			p.RegionLine = fmt.Sprintf(regionLabelCopy.PooledStart, home)
+		case d.Reason == "pooled":
+			// Known, and refused: the manifest's allow-list leaves the home
+			// out (regiondefault.go). Said, as C8 is.
+			p.RegionLine, p.RegionLineWarn = fmt.Sprintf(regionLabelCopy.PooledCant, home), true
 		case !*d.Available:
-			p.RegionLine, p.RegionLineWarn = fmt.Sprintf(regionCopy.CantStart, d.Name), true
-		case d.Region != s.cfg.HomeRegion:
-			p.RegionLine = fmt.Sprintf(regionCopy.StartsIn, d.Name)
+			p.RegionLine, p.RegionLineWarn = fmt.Sprintf(regionCopy.CantStart, d.Label), true
 		default:
-			// A home app is told where it starts only when the home has a
-			// sibling to be told apart from.
-			if files, err := s.liveEdges(r.Context()); err == nil && eligibleCount(s.regionCands(files)) >= 2 {
-				p.RegionLine = fmt.Sprintf(regionCopy.StartsIn, d.Name)
-			}
+			p.RegionLine = fmt.Sprintf(regionCopy.StartsIn, d.Label)
 		}
 	}
 	// The empty state keys off the app's UNFILTERED rows, not the filtered
@@ -4901,8 +4958,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		detail := "created app " + name
 		if s.appRegionsOn() {
 			region, _, _ := s.store.AppRegion(acct.ID, name)
-			files, _ := s.liveEdges(r.Context())
-			detail = fmt.Sprintf(regionCopy.AuditCreated, name, s.placeOf(region, s.regionCands(files)))
+			detail = fmt.Sprintf(regionCopy.AuditCreated, name, regionlabel.ForCode(region, s.regionHome(), s.regionNames()).Text)
 		}
 		s.audit(acct, name, addr, "create", detail)
 		s.setFlash(w, "ok", "Created app "+name+" — it's yours.")

@@ -58,14 +58,14 @@ func runRoutes(args []string) {
 	}
 	shown := 0
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tKIND\tUPSTREAM\tCHANNEL\tENVIRONMENT\tREPLICATION\tSTATUS\tHEALTH\tDB")
+	fmt.Fprintln(w, "HOST\tREGION\tKIND\tUPSTREAM\tCHANNEL\tENVIRONMENT\tREPLICATION\tSTATUS\tHEALTH\tDB")
 	for _, r := range rows {
 		if *match != "" && !strings.Contains(r.Host, *match) {
 			continue
 		}
 		shown++
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Host, dashIfEmpty(r.Kind), dashIfEmpty(r.Upstream), dashIfEmpty(r.Channel),
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.Host, routeRegionCell(r), dashIfEmpty(r.Kind), dashIfEmpty(r.Upstream), dashIfEmpty(r.Channel),
 			// An empty ENVIRONMENT is a real answer — the route takes the
 			// app's default bundle — so it prints as a dash rather than a
 			// blank cell a reader would take for missing data.
@@ -98,7 +98,7 @@ func runRoutes(args []string) {
 			if p.Host != r.Host {
 				continue
 			}
-			fmt.Fprintf(w, "  /%s\tpath\t%s\t—\t—\t—\t—\t—\t—\n", p.Prefix, dashIfEmpty(p.Target))
+			fmt.Fprintf(w, "  /%s\t—\tpath\t%s\t—\t—\t—\t—\t—\t—\n", p.Prefix, dashIfEmpty(p.Target))
 		}
 	}
 	w.Flush()
@@ -139,4 +139,11 @@ func dbCell(n *int64) string {
 		return "—"
 	}
 	return humanBytes(n)
+}
+
+// routeRegionCell is carlos routes' REGION column (region labels §5 row
+// 30): the console's label, else its code, else a dash (an older console
+// sends neither).
+func routeRegionCell(r apiRouteRow) string {
+	return dashIfEmpty(placeOr(r.RegionName, r.Region))
 }

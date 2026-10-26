@@ -71,10 +71,15 @@ func egressView(h status.HostEgress, ok bool, conflicts map[string]string) *apiE
 // to, whether its snapshot is stale (status.BoxStale — the same rule every
 // other private reader of status/boxes/ uses), and its rows.
 type apiStatusLayoutBox struct {
-	Box   string               `json:"box"`
-	Mode  string               `json:"mode"`
-	Stale bool                 `json:"stale"`
-	Rows  []apiStatusLayoutRow `json:"rows"`
+	Box  string `json:"box"`
+	Mode string `json:"mode"`
+	// Region and RegionName are the box's placement code and label from
+	// the console's cached name map (region labels spec §4, labels 4),
+	// both absent for a box the map does not know.
+	Region     string               `json:"region,omitempty"`
+	RegionName string               `json:"region_name,omitempty"`
+	Stale      bool                 `json:"stale"`
+	Rows       []apiStatusLayoutRow `json:"rows"`
 	// Mixed is set when the box has a flat, foreign or external row
 	// beside a nested one, or under a nested intent. Each of those runs as the agent's uid in the
 	// agent's mount namespace, so it reaches every nested sibling's raw
@@ -152,8 +157,11 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 				Egress: egressView(eg, ok, conflicts), Size: rl.Size})
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
+		region, regionName := s.boxRegion(b.Label)
 		out = append(out, apiStatusLayoutBox{
 			Box:            b.Label,
+			Region:         region,
+			RegionName:     regionName,
 			Mode:           b.Metrics.Layout.Mode,
 			Stale:          status.BoxStale(b, now, status.SnapshotPeriod),
 			Rows:           rows,

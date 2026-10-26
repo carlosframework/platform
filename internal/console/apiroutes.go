@@ -36,6 +36,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -61,6 +62,11 @@ type apiRoute struct {
 	Unit        string `json:"unit,omitempty"`
 	Backing     string `json:"backing,omitempty"`
 	Provisioned bool   `json:"provisioned"`
+	// Region is the row's placement as the CLI names it (the home's name
+	// for the record's "") and RegionName its label (region labels spec
+	// §4). An older console sends neither.
+	Region     string `json:"region"`
+	RegionName string `json:"region_name,omitempty"`
 	// Replication is the rung of the replication ladder this route's
 	// database is replicated on — "" (the pre-ladder default), stream,
 	// batched or daily. Additive, omitempty: an older client decodes the
@@ -156,6 +162,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 	health := s.healthByHost(ctx, routeFor, nil)
 	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
 	rows := make([]apiRoute, 0, len(routeFor))
+	home, names := s.regionHome(), s.regionNames()
 	for _, rt := range routeFor {
 		rows = append(rows, apiRoute{
 			Host: rt.Host, Kind: rt.Kind, Upstream: routeUpstream(rt), App: rt.App,
@@ -164,6 +171,8 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 			Backing: rt.Backing, Provisioned: rt.Provisioned,
 			Replication: rt.Replication, DBBytes: join.dbSize(rt.Host),
 			PlatformCanary: rt.Platform && rt.Canary,
+			Region:         s.homeRegionOut(rt.Region),
+			RegionName:     regionlabel.ForRoute(rt, home, names).Text,
 		})
 	}
 	// Sorted by host: registry order is not stable across passes, and a

@@ -51,6 +51,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -128,6 +129,8 @@ type sidecarListRecord struct {
 	// sidecar that has not started anywhere reads EMPTY and is rendered
 	// "unknown", never as the channel's desired version.
 	RunningVersion string `json:"running_version"`
+	// RegionName is the sidecar's region label (region labels spec §4).
+	RegionName string `json:"region_name,omitempty"`
 }
 
 // handleAPISidecarList answers `carlos sidecars ls`: this app's records,
@@ -148,8 +151,10 @@ func (s *Server) handleAPISidecarList(w http.ResponseWriter, r *http.Request) {
 	}
 	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
 	out := make([]sidecarListRecord, 0, len(recs))
+	home, names := s.regionHome(), s.regionNames()
 	for _, rec := range recs {
-		out = append(out, sidecarListRecord{SidecarRecord: rec, RunningVersion: join.serving[rec.Host]})
+		out = append(out, sidecarListRecord{SidecarRecord: rec, RunningVersion: join.serving[rec.Host],
+			RegionName: regionlabel.ForCode(rec.Region, home, names).Text})
 	}
 	if s.cfg.HostClaim {
 		pending, err := s.claimPendingViews(ctx, acct.Sqid, app, "sidecar")

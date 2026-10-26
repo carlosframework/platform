@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 type deploymentTarget struct {
@@ -14,6 +15,8 @@ type deploymentTarget struct {
 	Total      int
 	Unknown    int
 	Versions   []deploymentObservedVersion
+	// Regions counts the target's instances by region label (RC-20).
+	Regions []regionCount
 }
 type deploymentObservedVersion struct {
 	Version string
@@ -37,6 +40,7 @@ func assembleDeploymentTargets(view *AppView, account string) []deploymentTarget
 		groups[ch.Name] = &deploymentTarget{Channel: ch.Name, Target: ch.Version, TargetErr: ch.Err, HasHistory: ch.HasHistory}
 	}
 	versions := map[string]map[string]int{}
+	regions := map[string]map[string]int{}
 	for _, rt := range view.Routes {
 		if rt.Account != account || rt.Platform {
 			continue
@@ -50,6 +54,12 @@ func assembleDeploymentTargets(view *AppView, account string) []deploymentTarget
 		}
 		group := groups[ch]
 		group.Total++
+		if rt.Region.Text != "" {
+			if regions[ch] == nil {
+				regions[ch] = map[string]int{}
+			}
+			regions[ch][rt.Region.Text]++
+		}
 		if (rt.Kind != "" && rt.Kind != "instance") || rt.Version == "" {
 			group.Unknown++
 			continue
@@ -75,9 +85,19 @@ func assembleDeploymentTargets(view *AppView, account string) []deploymentTarget
 		for _, v := range vs {
 			group.Versions = append(group.Versions, deploymentObservedVersion{Version: v, Count: versions[name][v]})
 		}
+		group.Regions = sortedCounts(regions[name])
 		out = append(out, *group)
 	}
 	return out
+}
+
+// RegionsText is RC-20: "3 in Dublin (ie)", joined with ", ", "" with none.
+func (d deploymentTarget) RegionsText() string {
+	parts := make([]string, 0, len(d.Regions))
+	for _, c := range d.Regions {
+		parts = append(parts, c.InLine())
+	}
+	return strings.Join(parts, regionLabelCopy.CountJoin)
 }
 
 // liveNowTargets is the Releases page's Live now rows. A one-channel app

@@ -416,7 +416,7 @@ func runSidecarsList(args []string) {
 			id = r.Host
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			id, r.Region, r.Channel, r.Pool, sidecarPlacementCell(r.Placement),
+			id, placeOr(r.RegionName, r.Region), r.Channel, r.Pool, sidecarPlacementCell(r.Placement),
 			sidecarVersionCell(r.RunningVersion), r.CreatedAt, r.CreatedBy)
 	}
 	w.Flush()

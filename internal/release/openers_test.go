@@ -59,6 +59,7 @@ var otherBucketOpeners = map[string]openerEntry{
 // once per site.
 var deploymentManualSites = map[string]openerEntry{
 	"cli.go:deploymentReadSeam":                 {"CARLOS_DEPLOYMENT_DIR", 1},
+	"cli.go:deploymentStoreFromEnv":             {"CARLOS_DEPLOYMENT_DIR", 1},
 	"cli.go:openStore":                          {"CARLOS_DEPLOYMENT_DIR", 1},
 	"cmd/console/main.go:openStore":             {"CARLOS_DEPLOYMENT_DIR", 1},
 	"internal/edge/edge.go:enableStaticFromEnv": {"CARLOS_DEPLOYMENT_DIR", 1},

@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -76,6 +77,13 @@ func (s *Server) offlineName(code string) string {
 		return name
 	}
 	return "home"
+}
+
+// offlinePlace is a region as the offline doors' sentences name it: its
+// label (region labels spec §4, §5 row 26). offlineName stays the code the
+// views send in from and to.
+func (s *Server) offlinePlace(code string) string {
+	return regionlabel.ForCode(code, s.regionHome(), s.regionNames()).Text
 }
 
 // offlineDoor is what every door has by the time its own checks begin.
@@ -382,7 +390,7 @@ func (f offlineFleet) boxesAt(code string) []edgesFilePlacementView {
 // host, an empty target, the deployment's secrets key on the target and a
 // published data bucket there.
 func (s *Server) offlineSelect(ctx context.Context, f offlineFleet, host, from, to string) *offlineRefusal {
-	fromName, toName := s.offlineName(from), s.offlineName(to)
+	fromName, toName := s.offlinePlace(from), s.offlinePlace(to)
 	src, tgt := f.boxesAt(from), f.boxesAt(to)
 	if len(tgt) != 1 {
 		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s has %d boxes. an offline move needs exactly one box in the region it moves to", toName, len(tgt))}
@@ -559,7 +567,7 @@ func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d of
 // offlineStagedFor is the refusal of a start or a stage that names another
 // region than the one the instance is staged for (MV-O179).
 func (s *Server) offlineStagedFor(host, to string) *offlineRefusal {
-	return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s is staged for %s. abort the move to move it to another region", host, s.offlineName(to))}
+	return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s is staged for %s. abort the move to move it to another region", host, s.offlinePlace(to))}
 }
 
 // offlineStaged is the record's offline move when it is staging.
@@ -588,7 +596,7 @@ func (s *Server) offlineStageCoords(f offlineFleet, mv *provision.MoveState, hos
 	}
 	tgt := f.boxesAt(mv.To)
 	if len(tgt) != 1 || tgt[0].DataBucket != mv.StageBucket || tgt[0].DataBucketRegion != mv.StageRegion {
-		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s now publishes a different data bucket or region from what was recorded when %s was staged. abort the move and stage it again", s.offlineName(mv.To), host)}
+		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s now publishes a different data bucket or region from what was recorded when %s was staged. abort the move and stage it again", s.offlinePlace(mv.To), host)}
 	}
 	return nil
 }
@@ -604,7 +612,7 @@ func (s *Server) offlineStagerPresent(f offlineFleet, mv *provision.MoveState, h
 			return nil
 		}
 	}
-	return s.offlineStagerGone(mv.Stager, host, s.offlineName(mv.From))
+	return s.offlineStagerGone(mv.Stager, host, s.offlinePlace(mv.From))
 }
 
 func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Request) {
@@ -688,7 +696,7 @@ func (s *Server) handleAPIInstanceOfflineStage(w http.ResponseWriter, r *http.Re
 	tgt := fleet.boxesAt(to)[0]
 	for _, b := range fleet.boxesAt(d.rec.Region) {
 		if b.DataBucket == tgt.DataBucket {
-			jsonError(w, http.StatusConflict, fmt.Sprintf("%s publishes the same data bucket as %s. a staged copy there would replace the serving one", s.offlineName(to), s.offlineName(d.rec.Region)))
+			jsonError(w, http.StatusConflict, fmt.Sprintf("%s publishes the same data bucket as %s. a staged copy there would replace the serving one", s.offlinePlace(to), s.offlinePlace(d.rec.Region)))
 			return
 		}
 	}
@@ -910,7 +918,7 @@ func offlineOpenMut(id string, now time.Time) func(*provision.Record) error {
 // from the evidence. A refusal is the sentence the door answers and the
 // status view shows as what the move waits for.
 func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provision.MoveState, ev offlineEvidence, now time.Time) (offlineStep, *offlineRefusal) {
-	host, from := d.host, s.offlineName(mv.From)
+	host, from := d.host, s.offlinePlace(mv.From)
 	switch mv.State {
 	case provision.OfflineStaging:
 		// What start would check of the fleet now; its request checks
@@ -1223,7 +1231,7 @@ func (s *Server) handleAPIInstanceOfflineAbort(w http.ResponseWriter, r *http.Re
 	}
 	switch mv.State {
 	case provision.OfflineOpen, provision.OfflineFinishing:
-		jsonError(w, http.StatusConflict, fmt.Sprintf("%s is already served from %s. move it back with a new move", d.host, s.offlineName(mv.To)))
+		jsonError(w, http.StatusConflict, fmt.Sprintf("%s is already served from %s. move it back with a new move", d.host, s.offlinePlace(mv.To)))
 		return
 	case provision.OfflineReverting:
 		// Already reverting: nothing to write.
@@ -1274,6 +1282,8 @@ type offlineView struct {
 	ID          string   `json:"id,omitempty"`
 	From        string   `json:"from,omitempty"`
 	To          string   `json:"to,omitempty"`
+	FromName    string   `json:"from_name,omitempty"`
+	ToName      string   `json:"to_name,omitempty"`
 	Sealer      string   `json:"sealer,omitempty"`
 	Stager      string   `json:"stager,omitempty"`
 	Boxes       []string `json:"boxes,omitempty"`
@@ -1353,6 +1363,7 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 	now := time.Now()
 	v.State, v.ID = mv.State, mv.ID
 	v.From, v.To = s.offlineName(mv.From), s.offlineName(mv.To)
+	v.FromName, v.ToName = s.offlinePlace(mv.From), s.offlinePlace(mv.To)
 	v.Sealer, v.Boxes, v.Stager = mv.Sealer, mv.Boxes, mv.Stager
 	v.NeverOffline = !mv.StartedOffline()
 	if mv.StagedAt != nil {

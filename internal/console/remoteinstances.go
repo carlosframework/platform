@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -368,6 +369,11 @@ type remoteRows struct {
 	// records reads app's records (pageRecords).
 	records func(app string) ([]provision.Record, error)
 	facts   func(app string) appFacts
+	// labels says rows get region labels (Server.remoteSource sets it),
+	// from home and the name map as they were when the view began.
+	labels bool
+	home   string
+	names  regionlabel.Names
 }
 
 // remoteRoute folds one record that has no row in the console box's registry
@@ -522,7 +528,10 @@ func (s *Server) remoteSource(ctx context.Context, acct string) *remoteRows {
 			defer cancel()
 			return s.pageRecords(rctx, acct, app)
 		},
-		facts: func(app string) appFacts { return s.remoteFacts(ctx, acct, app) },
+		facts:  func(app string) appFacts { return s.remoteFacts(ctx, acct, app) },
+		labels: true,
+		home:   s.regionHome(),
+		names:  s.regionNames(),
 	}
 }
 

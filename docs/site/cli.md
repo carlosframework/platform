@@ -184,6 +184,8 @@ carlos apps ttl --app tmp-docs 5d
 carlos apps keep --app tmp-docs
 ```
 
+carlos apps list shows each app's own region, the one it was given when it was created, or the fleet it runs on. Where new instances start can differ. For a pooled app, the app's Running page in the console shows where they start.
+
 `carlos apps set` changes how the app's running instances take a new build:
 
 ```sh
@@ -886,6 +888,8 @@ every few minutes, and asleep instances are measured too. A dash means no box
 has measured it: the instance is not running anywhere yet, it has not created
 its database, or it keeps its data somewhere CARLOS does not manage.
 
+The REGION column names where each instance runs, as a place and a code, such as London (uk). While an instance moves, it also says which way.
+
 The `EGRESS` column lists the private addresses the instance may reach, or `-` for none. A word after `!` means the allow is not in force yet: `pending` until the instance next starts, `failing` while its box retries, or `not available` on a box that cannot apply it. The `REASON` column says why, after `egress:`.
 
 `carlos instances list` shows two builds for each instance: the one installed
@@ -1169,6 +1173,8 @@ necessarily a complete one. The command says so every time it prints.
 
 Its `DB` column is each route's SQLite database size, the same figure as in
 [carlos instances](/docs/cli#carlos-instances).
+
+The REGION column names where each route or box runs, such as London (uk).
 
 ### carlos domains
 
@@ -2297,6 +2303,8 @@ claim the same directory; neither wakes until that is resolved. `foreign`
 rows have paths the layout pass does not recognise and leaves alone, and
 `external` rows are run by another supervisor. Like `--instances`, it goes
 through the console and is operator only.
+
+The REGION column names where each route or box runs, such as London (uk).
 
 The `SIZE` column is the size an awake nested instance runs at: `swap` while a deploy is swapping it, `?` when its box could not read it, and `-` for anything else. `standard>large` means it runs at standard and its policy asks for large; a note under the table says when that takes effect. The `EGRESS` column is the instance's egress allow as its box applies it. A `!` before an address means one of the deployment's boxes now holds it. A word after `!` means the allow is not in force: `failing`, `policy unreadable`, `policy unverifiable`, `policy expired`, `box not wholly nested`, `not yet supported under claims`, or `refused` when the box dropped an entry. `REASON` gives the detail after `egress:`.
 

@@ -11,6 +11,9 @@ type ForwardBody struct {
 	Forward    int      `json:"forward"`
 	Region     string   `json:"region"`
 	ForwardOps []string `json:"forward_ops"`
+	// RegionName is the console's label for Region (region labels spec
+	// §4): "London (uk)". An older console sends none.
+	RegionName string `json:"region_name,omitempty"`
 }
 
 // Forward is a DoorError's marker: where the data is, and which operations
@@ -18,6 +21,9 @@ type ForwardBody struct {
 type Forward struct {
 	Region string
 	Ops    []string
+	// RegionName is the console's label for Region (region labels spec
+	// §4); "" from an older console. Raw: a printer cleans it.
+	RegionName string
 }
 
 // forwardRegion is dbreads.ValidRegion's shape. dbreads imports this

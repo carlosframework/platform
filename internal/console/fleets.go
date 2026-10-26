@@ -501,15 +501,7 @@ func (s *Server) appPlacement(reg consoleRegistry, acct *Account, app string) (s
 	if err != nil {
 		return "", err
 	}
-	for _, rt := range routes {
-		if rt.Account != acct.Sqid || rt.App != app {
-			continue
-		}
-		if _, ok := registry.FleetPlacement(rt.Region); ok {
-			return rt.Region, nil
-		}
-	}
-	return "", nil
+	return fleetFromRoutes(routes, acct.Sqid, app), nil
 }
 
 // placeInstancesFailed is placeAppTarget's answer when it cannot read the

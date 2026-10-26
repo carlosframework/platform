@@ -267,6 +267,10 @@ type InstanceRow struct {
 	// plain word — the column's whole job.
 	HealthWord  string
 	Restartable bool
+	// Region is the row's region label text and Moving its move phrase,
+	// "" with none (region labels spec §3).
+	Region string
+	Moving string
 }
 
 // assembleInstanceRows joins the app's routes with the sweep's readings, in
@@ -302,6 +306,8 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 			Metrics:     byHost[rt.Host],
 			Restartable: rt.Restartable,
 			HealthWord:  health,
+			Region:      rt.Region.Text,
+			Moving:      rt.Moving,
 		})
 	}
 	return rows

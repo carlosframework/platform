@@ -204,8 +204,9 @@ func (s *apiSession) runSeededCreate(ctx context.Context, w io.Writer, a apiAcct
 		if err != nil {
 			return err
 		}
-		// The look at one record does not carry where the create placed it.
-		final.RegionName, final.RegionFrom = rec.RegionName, rec.RegionFrom
+		// The look at one record does not carry where the create placed it,
+		// nor its label (region labels §4): the create answer's are kept.
+		final.RegionName, final.RegionFrom, final.RegionLabel = rec.RegionName, rec.RegionFrom, rec.RegionLabel
 		rec = final
 	}
 	fmt.Fprintf(w, "%s %s\n", colorFor(w).ok("created instance"), instanceCreatedLine(rec, environmentSuffix(rec.Environment)))

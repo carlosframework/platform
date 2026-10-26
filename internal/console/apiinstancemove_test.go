@@ -1630,7 +1630,8 @@ func TestResolveRetryFromStuckOnly(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &view); err != nil {
 			t.Fatal(err)
 		}
-		if len(view) != 6 || view["state"] != provision.MoveRollingBack || view["target"] != "uk" || view["updated_at"] == nil || view["id"] != "mv_abcdefghijklmnopqrstuvwxyz" || view["protocol"] != "phase1" || view["phase"] != provision.RbTargetCleaned+"/"+c.at {
+		// Seven keys: target_name joined the flat view with the region labels.
+		if len(view) != 7 || view["state"] != provision.MoveRollingBack || view["target"] != "uk" || view["target_name"] == nil || view["updated_at"] == nil || view["id"] != "mv_abcdefghijklmnopqrstuvwxyz" || view["protocol"] != "phase1" || view["phase"] != provision.RbTargetCleaned+"/"+c.at {
 			t.Fatalf("retry after %s answered %s, want the flat view in rolling_back", c.name, out)
 		}
 		got := read().Move

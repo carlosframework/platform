@@ -22,7 +22,12 @@ import (
 // onFleet is true when the create named a fleet (--place fleet/<name>). The
 // fleet governs where its instances run, so C13b ("--region was not applied",
 // "this app's instances start in <home>") would be wrong: it prints nothing.
+//
+// A console that sends region_label gets RC-5 to RC-8 whenever it answered a
+// region and a source, one region included (region labels 9); an older
+// console keeps C9 to C12 under the two-region rule, byte for byte.
 func printAppRegion(w io.Writer, res apiCreateAppResult, asked string, onFleet bool) {
+	label := cleanPlace(res.RegionLabel)
 	switch {
 	case res.Region == "" && res.RegionSource == "":
 		if asked != "" {
@@ -33,8 +38,12 @@ func printAppRegion(w io.Writer, res apiCreateAppResult, asked string, onFleet b
 	case asked != "" && res.RegionSource != "chosen" && onFleet:
 		// The fleet decides placement. Say nothing.
 	case asked != "" && res.RegionSource != "chosen":
-		fmt.Fprintln(w, regionNotAppliedSwitchOff(res.RegionName))
+		fmt.Fprintln(w, regionNotAppliedSwitchOff(placeOr(label, res.RegionName)))
+	case label != "":
+		// A labels console: whenever it answered (region labels §5 row 18).
+		fmt.Fprintln(w, regionLabelledLine(label, res.RegionSource, res.RegionsAvailable))
 	case res.RegionsAvailable >= 2:
+		// An older console: today's line under today's rule.
 		fmt.Fprintln(w, regionCreatedLine(res.RegionName, res.RegionSource))
 	}
 }

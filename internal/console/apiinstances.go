@@ -42,6 +42,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/ratelimit"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -159,6 +160,10 @@ type instanceListRecord struct {
 	// rather than going on serving that box's last-known version as if it
 	// were current. The deploy watch does NOT read this field.
 	StagedVersion string `json:"staged_version"`
+	// RegionName is the record's label and MovePhrase its move's phrase
+	// (region labels spec §4), from the console's name map: no read.
+	RegionName string `json:"region_name"`
+	MovePhrase string `json:"move_phrase,omitempty"`
 	// Upstreams is the per-upstream probe state the box's edge currently
 	// believes for this host (status.BoxMetrics.Upstreams), joined from the
 	// same snapshots and under the same staleness rule as StagedVersion — a
@@ -930,6 +935,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	health := s.instanceHealth(ctx, recs)
 	counts := map[string]int{}
 	matched := make([]instanceListRecord, 0, len(recs))
+	home, names := s.regionHome(), s.regionNames()
 	for _, rec := range recs {
 		h := health[rec.Host]
 		counts[h]++
@@ -948,6 +954,8 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			Rollout:         join.rollout(rec.Host, acct.Sqid, app),
 			UpdateReport:    join.update(rec.Host, acct.Sqid, app),
 			SettingsDefault: provision.EffectiveUpdates(rec, policy).Default(),
+			RegionName:      regionlabel.ForRecord(rec, home, names).Text,
+			MovePhrase:      regionlabel.MovePhrase(rec, home, names),
 			Egress:          join.egressFor(rec.Host, acct.Sqid, app)})
 	}
 	total := len(matched)
@@ -1024,8 +1032,10 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
 		return
 	}
+	home, names := s.regionHome(), s.regionNames()
 	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec,
-		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host], Gated: rec.Gate != ""})
+		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host], Gated: rec.Gate != "",
+		RegionName: regionlabel.ForRecord(*rec, home, names).Text, MovePhrase: regionlabel.MovePhrase(*rec, home, names)})
 }
 
 // instanceGetRecord is the single-record answer: the stored record plus the
@@ -1041,6 +1051,10 @@ type instanceGetRecord struct {
 	// is always "" and omitted. Gated is what a member may know.
 	HiddenGate string `json:"gate,omitempty"`
 	Gated      bool   `json:"gated"`
+	// RegionName is the record's label and MovePhrase its move's phrase
+	// (region labels spec §4), from the console's name map: no read.
+	RegionName string `json:"region_name"`
+	MovePhrase string `json:"move_phrase,omitempty"`
 }
 
 // apiRecordView is a record as the write doors answer it: the whole record
@@ -1062,6 +1076,9 @@ type apiRecordView struct {
 	// part of the record.
 	RegionFrom string `json:"region_from,omitempty"`
 	RegionName string `json:"region_name,omitempty"`
+	// RegionLabel is the record's region label (region labels spec §4),
+	// on every create, a fleet-placed one included ("fleet <name>").
+	RegionLabel string `json:"region_label,omitempty"`
 }
 
 func recordView(rec provision.Record) apiRecordView {
@@ -1911,6 +1928,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if placed == "" {
 		out.RegionName = s.placeOf(rec.Region, s.candsOrHome(ctx))
 	}
+	out.RegionLabel = regionlabel.ForRecord(rec, s.regionHome(), s.regionNames()).Text
 	writeJSON(w, http.StatusCreated, out)
 }
 

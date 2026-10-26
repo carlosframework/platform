@@ -347,7 +347,7 @@ func canaryRegionCheck(res apiRegionsResult, readErr error, app, name, asked str
 			have = res.Default
 		}
 		if have != asked {
-			return canaryPreflight{}, errors.New(canaryRegionMismatch(host, res.nameOf(have)))
+			return canaryPreflight{}, errors.New(canaryRegionMismatch(host, res.labelOf(have)))
 		}
 	}
 	return canaryPreflight{Host: host, Rec: rec, Found: found}, nil

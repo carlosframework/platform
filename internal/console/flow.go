@@ -107,6 +107,8 @@ type FlowAddress struct {
 	// working, and colouring it as a problem trains owners to ignore the
 	// colour that means an actual problem.
 	Tone string
+	// Region is the address's region label text, "" when unlabelled.
+	Region string
 }
 
 // addressTone maps healthWord's vocabulary onto the four tones. An
@@ -202,6 +204,7 @@ func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt, instances
 			Health:  r.HealthWord,
 			Version: r.Version,
 			Tone:    addressTone(r.HealthWord),
+			Region:  r.Region,
 		})
 	}
 	chans := make(map[string]ChannelView, len(view.Channels))

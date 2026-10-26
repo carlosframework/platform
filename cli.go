@@ -27,9 +27,11 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -3714,12 +3716,41 @@ func RunStatus(args []string) {
 // CARLOS_STATUS_BUCKET-then-CARLOS_DEPLOYMENT_BUCKET rule the agent's status
 // loop uses, so this reads exactly the bucket the agents write.
 func statusLive(w io.Writer) error {
+	return statusLiveWith(w, os.Getenv, openS3Bucket)
+}
+
+// livePlaces is what statusLive could learn about where its boxes are
+// (region labels §5 row 24): the edges files of the deployment store,
+// which is not the status store when CARLOS_STATUS_BUCKET is set.
+type livePlaces struct {
+	names regionlabel.Names
+	tried bool // statusLive asked for places
+	read  bool // and read them
+}
+
+// bucketOpener opens a named bucket; statusLive's is openS3Bucket, a test's
+// stands a directory in for each bucket.
+type bucketOpener func(ctx context.Context, bucket string) (release.Store, error)
+
+func openS3Bucket(ctx context.Context, bucket string) (release.Store, error) {
+	s, err := release.NewDeploymentS3Store(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// statusLiveWith is statusLive with its environment and its bucket opener
+// passed in. Box reports come from the status store (host.ResolveStatusBucket,
+// unchanged); places come from the deployment store, resolved as direct mode
+// resolves it, read once.
+func statusLiveWith(w io.Writer, getenv func(string) string, open bucketOpener) error {
 	ctx := context.Background()
-	bucket := host.ResolveStatusBucket(os.Getenv)
+	bucket := host.ResolveStatusBucket(getenv)
 	if bucket == "" {
 		return fmt.Errorf("set CARLOS_STATUS_BUCKET or CARLOS_DEPLOYMENT_BUCKET")
 	}
-	s, err := release.NewDeploymentS3Store(ctx, bucket)
+	s, err := open(ctx, bucket)
 	if err != nil {
 		return err
 	}
@@ -3727,8 +3758,56 @@ func statusLive(w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	printLiveBoxes(w, boxes, time.Now())
+	printLiveBoxesWith(w, boxes, time.Now(), readLivePlaces(ctx, getenv, open))
 	return nil
+}
+
+// deploymentStoreFromEnv resolves the deployment store as direct mode does
+// (CARLOS_DEPLOYMENT_BUCKET, else CARLOS_DEPLOYMENT_DIR), without exiting
+// when neither is set: nil, nil.
+func deploymentStoreFromEnv(ctx context.Context, getenv func(string) string, open bucketOpener) (release.Store, error) {
+	if b := getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
+		return open(ctx, b)
+	}
+	if d := getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
+		// A deployment directory, as openStore opens it (TestS3StoreOpenersClassified).
+		ds := release.NewDirStore(d)
+		ds.EnableChangeIndex()
+		return ds, nil
+	}
+	return nil, nil
+}
+
+// readLivePlaces reads control/edges/ once from the deployment store and
+// folds it as the console does. A failed listing and a read that is not
+// complete (a file that will not read or parse) are both "not read", as
+// they are for the console's map (spec rev 5 §3.2): the boxes keep their
+// own words and one line says so.
+func readLivePlaces(ctx context.Context, getenv func(string) string, open bucketOpener) livePlaces {
+	p := livePlaces{tried: true}
+	s, err := deploymentStoreFromEnv(ctx, getenv, open)
+	if err != nil || s == nil {
+		return p
+	}
+	snap, err := edgesfile.ReadSnapshot(ctx, s)
+	if err != nil || !snap.Complete {
+		return p
+	}
+	// The CLI does not know the console's home name, so a box publishing
+	// the home's "" reads "the home region" (RC-2).
+	p.names, p.read = regionlabel.NamesFrom(snap, ""), true
+	return p
+}
+
+// liveRegion is a box's region on the --live line: its label when the
+// edges files name it, else the word it reports (STATUS_BOX_REGION).
+func liveRegion(b status.Box, p livePlaces) string {
+	if p.read {
+		if code, known := p.names.BoxPlacement(b.Label); known {
+			return regionlabel.ForCode(code, "", p.names).Text
+		}
+	}
+	return b.Region
 }
 
 // printLiveBoxes is statusLive's rendering half, split out so it can be
@@ -3743,21 +3822,27 @@ func statusLive(w io.Writer) error {
 // metrics block at all is a host running code from before the block existed —
 // which is a fact worth stating, not a row of zeros.
 func printLiveBoxes(w io.Writer, boxes []status.Box, now time.Time) {
+	printLiveBoxesWith(w, boxes, now, livePlaces{})
+}
+
+// printLiveBoxesWith is printLiveBoxes naming each box's region from places
+// when it could read them, and saying once when it tried and could not.
+func printLiveBoxesWith(w io.Writer, boxes []status.Box, now time.Time, places livePlaces) {
 	sorted := append([]status.Box(nil), boxes...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Label < sorted[j].Label })
 	for _, b := range sorted {
 		if status.BoxStale(b, now, status.SnapshotPeriod) {
 			fmt.Fprintf(w, "%-24s %-12s UNREACHABLE (last heartbeat %s ago)\n",
-				b.Label, orDash(b.Region), now.Sub(b.GeneratedAt).Round(time.Minute))
+				b.Label, orDash(liveRegion(b, places)), now.Sub(b.GeneratedAt).Round(time.Minute))
 			continue
 		}
 		m := b.Metrics
 		if m == nil {
-			fmt.Fprintf(w, "%-24s %-12s ok (no metrics block — pre-upgrade host)\n", b.Label, orDash(b.Region))
+			fmt.Fprintf(w, "%-24s %-12s ok (no metrics block — pre-upgrade host)\n", b.Label, orDash(liveRegion(b, places)))
 			continue
 		}
 		fmt.Fprintf(w, "%-24s %-12s release=%s tunnel=%s mem=%s/%s load=%s disk-free=%s alerts=%s\n",
-			b.Label, orDash(b.Region), orDash(m.Release), orDash(m.Tunnel),
+			b.Label, orDash(liveRegion(b, places)), orDash(m.Release), orDash(m.Tunnel),
 			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
 			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes), alertsWord(m.Alerts))
 		for _, r := range m.ReleaseRefusals {
@@ -3792,6 +3877,9 @@ func printLiveBoxes(w io.Writer, boxes []status.Box, now time.Time) {
 			}
 			fmt.Fprintln(w, line)
 		}
+	}
+	if places.tried && !places.read {
+		mutedf(w, "region names could not be read, so each box shows the region it reports.") // RL-C2
 	}
 }
 

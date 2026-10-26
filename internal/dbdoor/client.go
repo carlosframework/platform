@@ -177,13 +177,14 @@ func doorError(res *http.Response) error {
 		Error      string   `json:"error"`
 		Forward    int      `json:"forward"`
 		Region     string   `json:"region"`
+		RegionName string   `json:"region_name"`
 		ForwardOps []string `json:"forward_ops"`
 	}
 	e := &DoorError{Status: res.StatusCode}
 	if json.Unmarshal(raw, &body) == nil {
 		e.Message = strings.TrimSpace(body.Error)
 		if res.StatusCode == http.StatusConflict && body.Forward == 1 && forwardRegion.MatchString(body.Region) {
-			e.Forward = &Forward{Region: body.Region, Ops: body.ForwardOps}
+			e.Forward = &Forward{Region: body.Region, RegionName: body.RegionName, Ops: body.ForwardOps}
 		}
 	}
 	// Seconds only (the door never sends a date), capped so a hostile or

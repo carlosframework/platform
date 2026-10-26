@@ -12,6 +12,7 @@
 </form>{{end}}
 <dl class="instance-facts">
   <dt>Health</dt><dd>{{.Row.HealthWord}}</dd>
+  {{if .Row.Region}}<dt>{{$.RegionCopy.PickerLabel}}</dt><dd>{{.Row.Region}}{{if .Row.Moving}}, {{.Row.Moving}}{{end}}</dd>{{end}}
   <dt>{{$.InstanceCopy.LastReading}}</dt><dd>{{if .Row.Metrics.ObservedAt.IsZero}}—{{else}}<time title="{{fmtTime .Row.Metrics.ObservedAt}}">{{ago .Row.Metrics.ObservedAt}}</time>{{end}}</dd>
   <dt>Channel</dt><dd><code>{{.Row.Channel}}</code></dd>
   <dt>Layout</dt><dd>{{.Layout}}</dd>

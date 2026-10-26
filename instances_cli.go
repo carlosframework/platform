@@ -378,11 +378,25 @@ func seedCopyingLine(source, host string) string {
 // instanceCreatedLine is the text after "created instance" or "canary
 // host": today's "host (channel X<env>)" byte for byte from an older
 // console, C14 when the console names the place.
+// instanceRegionCell is the REGION column (region labels §5 row 16): the
+// console's label and its move phrase, else the record's code, which is
+// what the column printed before.
+func instanceRegionCell(r apiInstanceRecord) string {
+	cell := placeOr(r.RegionName, r.Region)
+	if p := cleanPlace(r.MovePhrase); p != "" && cleanPlace(r.RegionName) != "" {
+		cell += ", " + p
+	}
+	return cell
+}
+
 func instanceCreatedLine(rec apiInstanceRecord, envSuffix string) string {
-	if rec.RegionName == "" {
+	// The console's label when it sent one fit to print (region labels §5
+	// row 17), else the full place an older console sent.
+	place := placeOr(rec.RegionLabel, rec.RegionName)
+	if place == "" {
 		return fmt.Sprintf("%s (channel %s%s)", rec.Host, rec.Channel, envSuffix)
 	}
-	return fmt.Sprintf("%s (%s%s)", rec.Host, instanceCreatedSuffix(rec.Channel, rec.RegionName), envSuffix)
+	return fmt.Sprintf("%s (%s%s)", rec.Host, instanceCreatedSuffix(rec.Channel, place), envSuffix)
 }
 
 // replicaReqFromFlags builds the create body's replica slice from the CLI's
@@ -664,7 +678,7 @@ func printInstancesList(out io.Writer, recs []apiInstanceRecord) {
 			}
 			reason += er
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool,
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, instanceRegionCell(r), r.Channel, r.Pool,
 			installedCell(r), servingCell(r), rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes),
 			egressCell(r.Egress), r.CreatedAt, r.CreatedBy, reason, seedCell(r))
 	}

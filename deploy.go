@@ -53,7 +53,7 @@ func deployRegionPreflight(res apiRegionsResult, readErr error, app, asked strin
 	if res.AppDefault.Region == asked {
 		return nil
 	}
-	return errors.New(deployRegionMismatch(app, res.AppDefault.Name))
+	return errors.New(deployRegionMismatch(app, placeOr(res.AppDefault.Label, res.AppDefault.Name)))
 }
 
 // The deploy-only asset sentences (edge asset cache copy record). The --assets
@@ -517,8 +517,9 @@ func runDeploy(args []string) {
 		// exactly as before.
 		printWatchNote(probe, true, *app)
 		targets := make([]watchTarget, 0, len(hosts))
+		places := hostPlaces(recs)
 		for _, h := range hosts {
-			targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe})
+			targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe, Place: places[h]})
 		}
 		targets = passGatedTargets(stdout, targets, gatedHosts(recs), *ver, channel,
 			func(host string) (string, error) { return sess.instanceGatePass(ctx, acct, *app, host) })
@@ -532,7 +533,7 @@ func runDeploy(args []string) {
 	}
 	// An instance deploy follows each box's rollout of the build (spec §9.1,
 	// deploywatch.go), and is today's URL watch when no box reports one.
-	if err := watchDeployed(ctx, sess, acct, *app, *ver, channel, hosts, gatedHosts(recs), probe, *timeout); err != nil {
+	if err := watchDeployed(ctx, sess, acct, *app, *ver, channel, hosts, gatedHosts(recs), hostPlaces(recs), probe, *timeout); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
 }
@@ -1524,6 +1525,27 @@ type watchTarget struct {
 	Cookie       string
 	Gated        bool
 	PassErr      string
+	// Place is the host's label as the console's instance list named it
+	// (region labels §5 row 20), "" when it sent none.
+	Place string
+}
+
+// tail is RC-17's " in <place>", or nothing.
+func (t watchTarget) tail() string {
+	if t.Place == "" {
+		return ""
+	}
+	return " in " + t.Place
+}
+
+// hostPlaces maps each record's host to the label the console sent for it,
+// "" for a record with none (an older console).
+func hostPlaces(recs []apiInstanceRecord) map[string]string {
+	out := make(map[string]string, len(recs))
+	for _, r := range recs {
+		out[r.Host] = cleanPlace(r.RegionName)
+	}
+	return out
 }
 
 // gatedHosts is the set of instance hosts the console says carry a password
@@ -1662,7 +1684,7 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 		for i, r := range results {
 			host := pending[i].Host
 			if r.live {
-				fmt.Fprintf(w, "%s https://%s\n", colorFor(w).ok("live"), host)
+				fmt.Fprintf(w, "%s https://%s%s\n", colorFor(w).ok("live"), host, pending[i].tail())
 				continue
 			}
 			last[host] = r.diag

@@ -401,6 +401,7 @@ func (s *Server) handleAPIAppList(w http.ResponseWriter, r *http.Request) {
 		}
 		return time.Unix(unix, 0).UTC().Format(time.RFC3339)
 	}
+	routes, routesOK := s.registryRoutes()
 	out := make([]map[string]any, 0, len(lives))
 	for _, l := range lives {
 		if p.Kind == PrincipalService && p.App != "" && l.App != p.App {
@@ -409,6 +410,15 @@ func (s *Server) handleAPIAppList(w http.ResponseWriter, r *http.Request) {
 		entry := map[string]any{"app": l.App, "deleted_at": stamp(l.DeletedAt), "expires_at": stamp(l.ExpiresAt), "purge_after": nil}
 		if l.Trashed() {
 			entry["purge_after"] = effectivePurgeAt(l.DeletedAt, l.PurgeAfter).Format(time.RFC3339)
+		}
+		// Region labels (spec §4, labels 3): the stored region or fleet from
+		// SQLite and the one registry listing above. region_name is always
+		// sent by this console, "" when the placement could not be read, so
+		// a CLI can tell an unknown from an older console.
+		f := s.regionFactsFor(acct, l.App, fleetFromRoutes(routes, acct.Sqid, l.App), routesOK)
+		entry["region_name"] = f.Text()
+		if f.Known {
+			entry["region"] = f.Code()
 		}
 		out = append(out, entry)
 	}

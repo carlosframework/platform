@@ -288,7 +288,7 @@ func dbPull(ctx context.Context, t dbTarget, out string) error {
 		// forward spec §6), when the console forwards pulls there.
 		if !slices.Contains(fwd.door.Forward.Ops, dbreads.OpPull) {
 			// A console that forwards queries and not pulls (plan 2's): DBF-8.
-			return fmt.Errorf(dbfNoPull, t.host, fwd.door.Forward.Region)
+			return fmt.Errorf(dbfNoPull, t.host, fwdPlace(*fwd.door.Forward))
 		}
 		r, err = dbPullForward(ctx, t, *fwd.door.Forward)
 	}

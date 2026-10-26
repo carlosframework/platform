@@ -39,27 +39,61 @@ import (
 // The forwarded read's CLI sentences (copy record DBF-3 to DBF-8, DBF-11 to
 // DBF-13, DBF-15, DBF-16, DBF-32), approved by Luna on 2026-10-23.
 const (
-	dbfNotPicked  = "no server in region %s started the read within 60 seconds. try again in a few minutes."                                                         // DBF-3
-	dbfTooLarge   = "the database for %s is %s once restored. carlos db can query at most %s in region %s."                                                          // DBF-4
-	dbfNoRoom     = "the server in region %s does not have room to restore %s's database right now. try again later."                                                // DBF-5
-	dbfOutputCap  = "the result was cut off at 64 MB. narrow the query with WHERE or LIMIT and run it again."                                                        // DBF-6
-	dbfTimeout    = "the query ran for 5 minutes and was stopped. narrow it and run it again."                                                                       // DBF-7
-	dbfNoPull     = "%s keeps its data in region %s. carlos db pull cannot fetch a copy from there yet. carlos db query can read it."                                // DBF-8
-	dbfReading    = "reading a copy of %s's database in region %s."                                                                                                  // DBF-11
-	dbfUnfinished = "the read of %s's database in region %s did not finish, so nothing was printed. try again."                                                      // DBF-12
-	dbfUnchecked  = "the answer from region %s was invalid, so carlos db printed nothing. try again."                                                                // DBF-13
-	dbfChanged    = "%s changed while the read was waiting. try again."                                                                                              // DBF-15
-	dbfMovingCLI  = "%s is moving between regions. read its database once the move has finished."                                                                    // DBF-16
-	dbfNotUTF8    = "this query cannot be sent to region %s, because it contains invalid UTF-8 or the replacement character U+FFFD. fix the query and run it again." // DBF-32
+	dbfNotPicked  = "no server in %s started the read within 60 seconds. try again in a few minutes."                                                         // DBF-3
+	dbfTooLarge   = "the database for %s is %s once restored. carlos db can query at most %s in %s."                                                          // DBF-4
+	dbfNoRoom     = "the server in %s does not have room to restore %s's database right now. try again later."                                                // DBF-5
+	dbfOutputCap  = "the result was cut off at 64 MB. narrow the query with WHERE or LIMIT and run it again."                                                 // DBF-6
+	dbfTimeout    = "the query ran for 5 minutes and was stopped. narrow it and run it again."                                                                // DBF-7
+	dbfNoPull     = "%s keeps its data in %s. carlos db pull cannot fetch a copy from there yet. carlos db query can read it."                                // DBF-8
+	dbfReading    = "reading a copy of %s's database in %s."                                                                                                  // DBF-11
+	dbfUnfinished = "the read of %s's database in %s did not finish, so nothing was printed. try again."                                                      // DBF-12
+	dbfUnchecked  = "the answer from %s was invalid, so carlos db printed nothing. try again."                                                                // DBF-13
+	dbfChanged    = "%s changed while the read was waiting. try again."                                                                                       // DBF-15
+	dbfMovingCLI  = "%s is moving between regions. read its database once the move has finished."                                                             // DBF-16
+	dbfNotUTF8    = "this query cannot be sent to %s, because it contains invalid UTF-8 or the replacement character U+FFFD. fix the query and run it again." // DBF-32
+	// dbfMovingBetween is DBF-16 when the console's refusal named both
+	// regions (region labels RC-32).
+	dbfMovingBetween = "%s is moving from %s to %s. read its database once the move has finished." // DBF-33
 )
 
 // The forwarded pull's CLI sentences (copy record DBF-17, DBF-18, DBF-24),
 // approved by Luna on 2026-10-23.
 const (
-	dbfPullTooLarge = "the database for %s has %s of files to fetch. carlos db pull can fetch at most %s from region %s."         // DBF-17
-	dbfFetching     = "fetching a copy of %s's database from region %s."                                                          // DBF-18
-	dbfPullNoRoom   = "the server in region %s does not have room to prepare a copy of %s's database right now. try again later." // DBF-24
+	dbfPullTooLarge = "the database for %s has %s of files to fetch. carlos db pull can fetch at most %s from %s."         // DBF-17
+	dbfFetching     = "fetching a copy of %s's database from %s."                                                          // DBF-18
+	dbfPullNoRoom   = "the server in %s does not have room to prepare a copy of %s's database right now. try again later." // DBF-24
 )
+
+// fwdPlace is where a forwarded read's data is, as its sentences name it
+// (region labels §5 row 27): the console's label, else "region <code>", the
+// words every sentence carried before, so an older console's lines are
+// byte-identical. A label that is only the code (a labels console that has
+// not read its name map yet, spec §3.2) is no place either: "in region uk"
+// still reads as it always did, never "in uk".
+func fwdPlace(f dbdoor.Forward) string {
+	if p := cleanPlace(f.RegionName); p != "" && p != f.Region {
+		return p
+	}
+	return "region " + f.Region
+}
+
+// dbMovingLine is RC-32: the console's moving refusal (DBF-10) named both
+// of the move's regions, so the CLI says them. Anything less, or anything
+// not fit to print, is false and the console's own sentence is printed.
+func dbMovingLine(host string, body []byte) (string, bool) {
+	var b struct {
+		FromName string `json:"from_name"`
+		ToName   string `json:"to_name"`
+	}
+	if json.Unmarshal(body, &b) != nil {
+		return "", false
+	}
+	from, to := cleanPlace(b.FromName), cleanPlace(b.ToName)
+	if from == "" || to == "" {
+		return "", false
+	}
+	return fmt.Sprintf(dbfMovingBetween, host, from, to), true
+}
 
 // errDBForward is the db door's forward marker, handed back by dbRestore so
 // a verb can switch to the forwarded read.
@@ -82,7 +116,7 @@ func dbQueryForward(ctx context.Context, t dbTarget, sqlText string, fwd dbdoor.
 	// same reason (plan review finding 36). First, so no other check can
 	// read the bytes differently.
 	if !utf8.ValidString(sqlText) || strings.ContainsRune(sqlText, utf8.RuneError) {
-		return fmt.Errorf(dbfNotUTF8, fwd.Region)
+		return fmt.Errorf(dbfNotUTF8, fwdPlace(fwd))
 	}
 	if err := checkQuerySQL(sqlText); err != nil {
 		return err
@@ -107,19 +141,22 @@ func dbQueryForward(ctx context.Context, t dbTarget, sqlText string, fwd dbdoor.
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return errors.New("stopped")
 		}
-		return fmt.Errorf(dbfUnfinished, t.host, fwd.Region)
+		return fmt.Errorf(dbfUnfinished, t.host, fwdPlace(fwd))
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+		if line, ok := dbMovingLine(t.host, raw); ok && res.StatusCode == http.StatusConflict {
+			return errors.New(line)
+		}
 		return apiErrorFromBody(res.StatusCode, raw)
 	}
 	sink := &memSink{}
-	id, result, err := readDBForward(ctx, res.Body, key, t.host, fwd.Region, dbfReading, os.Stderr, sink, newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes))
+	id, result, err := readDBForward(ctx, res.Body, key, t.host, fwdPlace(fwd), dbfReading, os.Stderr, sink, newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes))
 	if err != nil {
 		return err
 	}
-	ans, err := openDBForward(id, key, sink, *result, t.host, fwd.Region)
+	ans, err := openDBForward(id, key, sink, *result, t.host, fwdPlace(fwd))
 	if err != nil {
 		return err
 	}
@@ -208,8 +245,8 @@ func (f *fileSink) drop(i int) { os.Remove(filepath.Join(f.dir, strconv.Itoa(i+1
 // says the reading sentence once admitted, keeps every chunk in sequence in
 // sink (each one checked against bound before the sink keeps anything, plan
 // review finding 37), and returns the read's id and its result unopened.
-func readDBForward(ctx context.Context, body io.Reader, key *ecdh.PrivateKey, host, region, reading string, status io.Writer, sink dbChunkSink, bound *dbfChunkBound) (string, *dbreads.Result, error) {
-	unchecked := fmt.Errorf(dbfUnchecked, region)
+func readDBForward(ctx context.Context, body io.Reader, key *ecdh.PrivateKey, host, place, reading string, status io.Writer, sink dbChunkSink, bound *dbfChunkBound) (string, *dbreads.Result, error) {
+	unchecked := fmt.Errorf(dbfUnchecked, place)
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 64<<10), dbreads.MaxLineBytes)
 	var id, ended string
@@ -224,7 +261,7 @@ func readDBForward(ctx context.Context, body io.Reader, key *ecdh.PrivateKey, ho
 				return "", nil, unchecked
 			}
 			id = l.Admitted
-			fmt.Fprintln(status, fmt.Sprintf(reading, host, region))
+			fmt.Fprintln(status, fmt.Sprintf(reading, host, place))
 		case l.Chunk != 0:
 			if id == "" || l.Chunk != int64(sink.count())+1 || !bound.admit(l.Data) {
 				return "", nil, unchecked
@@ -245,16 +282,16 @@ func readDBForward(ctx context.Context, body io.Reader, key *ecdh.PrivateKey, ho
 		return "", nil, errors.New("stopped")
 	}
 	if ended == dbreads.EndedNotPicked {
-		return "", nil, fmt.Errorf(dbfNotPicked, region)
+		return "", nil, fmt.Errorf(dbfNotPicked, place)
 	}
-	return "", nil, fmt.Errorf(dbfUnfinished, host, region)
+	return "", nil, fmt.Errorf(dbfUnfinished, host, place)
 }
 
 // openDBForward opens a result: a done one's every chunk and its summary,
 // checked against each other before anything is returned; any other state
 // mapped to its sentence (spec §5.6, §10).
-func openDBForward(id string, key *ecdh.PrivateKey, sink dbChunkSink, res dbreads.Result, host, region string) (dbForwardAnswer, error) {
-	unchecked := fmt.Errorf(dbfUnchecked, region)
+func openDBForward(id string, key *ecdh.PrivateKey, sink dbChunkSink, res dbreads.Result, host, place string) (dbForwardAnswer, error) {
+	unchecked := fmt.Errorf(dbfUnchecked, place)
 	if res.Valid() != nil {
 		return dbForwardAnswer{}, unchecked
 	}
@@ -303,16 +340,16 @@ func openDBForward(id string, key *ecdh.PrivateKey, sink dbChunkSink, res dbread
 		case dbreads.CodeChangedTwice:
 			return dbForwardAnswer{}, dbRestoreError(host, os.ErrNotExist)
 		case dbreads.CodeTooLarge:
-			return dbForwardAnswer{}, fmt.Errorf(dbfTooLarge, host, humanBytes(&s.Restored), humanBytes(&s.Cap), region)
+			return dbForwardAnswer{}, fmt.Errorf(dbfTooLarge, host, humanBytes(&s.Restored), humanBytes(&s.Cap), place)
 		case dbreads.CodeNoRoom:
-			return dbForwardAnswer{}, fmt.Errorf(dbfNoRoom, region, host)
+			return dbForwardAnswer{}, fmt.Errorf(dbfNoRoom, place, host)
 		case dbreads.CodeSQLError:
 			return dbForwardAnswer{}, errors.New(s.Error)
 		case dbreads.CodeTimeout:
 			return dbForwardAnswer{}, errors.New(dbfTimeout)
 		}
 	}
-	return dbForwardAnswer{}, fmt.Errorf(dbfUnfinished, host, region)
+	return dbForwardAnswer{}, fmt.Errorf(dbfUnfinished, host, place)
 }
 
 // openDBPull opens a pull's result (spec §6, phase 2): a done one's chunks,
@@ -320,8 +357,8 @@ func openDBForward(id string, key *ecdh.PrivateKey, sink dbChunkSink, res dbread
 // against the summary's count and hash and split by its file list into a
 // litestream file replica under dir, which today's restore and check turn
 // into the copy. Any other state maps to its sentence.
-func openDBPull(ctx context.Context, id string, key *ecdh.PrivateKey, sink dbChunkSink, res dbreads.Result, host, region, dir string) (*dbdoor.Restored, error) {
-	unchecked := fmt.Errorf(dbfUnchecked, region)
+func openDBPull(ctx context.Context, id string, key *ecdh.PrivateKey, sink dbChunkSink, res dbreads.Result, host, place, dir string) (*dbdoor.Restored, error) {
+	unchecked := fmt.Errorf(dbfUnchecked, place)
 	if res.Valid() != nil {
 		return nil, unchecked
 	}
@@ -332,11 +369,11 @@ func openDBPull(ctx context.Context, id string, key *ecdh.PrivateKey, sink dbChu
 	if res.State != dbreads.StateDone {
 		switch res.Code {
 		case dbreads.CodeTooLarge:
-			return nil, fmt.Errorf(dbfPullTooLarge, host, humanBytes(&s.Restored), humanBytes(&s.Cap), region)
+			return nil, fmt.Errorf(dbfPullTooLarge, host, humanBytes(&s.Restored), humanBytes(&s.Cap), place)
 		case dbreads.CodeNoRoom:
-			return nil, fmt.Errorf(dbfPullNoRoom, region, host)
+			return nil, fmt.Errorf(dbfPullNoRoom, place, host)
 		}
-		_, err := openDBForward(id, key, sink, res, host, region)
+		_, err := openDBForward(id, key, sink, res, host, place)
 		return nil, err
 	}
 	// A done pull is the whole answer: no output cap applies to one.
@@ -358,7 +395,7 @@ func openDBPull(ctx context.Context, id string, key *ecdh.PrivateKey, sink dbChu
 		// Ctrl-C and the read's deadline stop the rebuild too (Astra round
 		// 1 on plan 3, finding 2); RestoreLocal's reads check ctx after it.
 		if err := ctx.Err(); err != nil {
-			return nil, dbPullStopped(err, host, region)
+			return nil, dbPullStopped(err, host, place)
 		}
 		sealed, err := sink.chunk(i)
 		if err != nil {
@@ -419,7 +456,7 @@ func openDBPull(ctx context.Context, id string, key *ecdh.PrivateKey, sink dbChu
 	db := filepath.Join(dir, "replica.db")
 	if err := dbdoor.RestoreLocal(ctx, lsfile.NewReplicaClient(root), db, s.TXID); err != nil {
 		if cerr := ctx.Err(); cerr != nil {
-			return nil, dbPullStopped(cerr, host, region)
+			return nil, dbPullStopped(cerr, host, place)
 		}
 		return nil, dbRestoreError(host, err)
 	}
@@ -429,11 +466,11 @@ func openDBPull(ctx context.Context, id string, key *ecdh.PrivateKey, sink dbChu
 
 // dbPullStopped is a pull that ended on its context: "stopped" for Ctrl-C,
 // DBF-12 for the read's own deadline.
-func dbPullStopped(err error, host, region string) error {
+func dbPullStopped(err error, host, place string) error {
 	if errors.Is(err, context.Canceled) {
 		return errors.New("stopped")
 	}
-	return fmt.Errorf(dbfUnfinished, host, region)
+	return fmt.Errorf(dbfUnfinished, host, place)
 }
 
 // checkPullManifest is the summary's file list checked whole before any
@@ -499,11 +536,14 @@ func dbPullForward(ctx context.Context, t dbTarget, fwd dbdoor.Forward) (*dbdoor
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, errors.New("stopped")
 		}
-		return nil, fmt.Errorf(dbfUnfinished, t.host, fwd.Region)
+		return nil, fmt.Errorf(dbfUnfinished, t.host, fwdPlace(fwd))
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+		if line, ok := dbMovingLine(t.host, raw); ok && res.StatusCode == http.StatusConflict {
+			return nil, errors.New(line)
+		}
 		return nil, apiErrorFromBody(res.StatusCode, raw)
 	}
 	dir, err := os.MkdirTemp("", "carlos-db-")
@@ -523,11 +563,11 @@ func dbPullForward(ctx context.Context, t dbTarget, fwd dbdoor.Forward) (*dbdoor
 		}
 	}()
 	sink := &fileSink{dir: filepath.Join(dir, "sealed")}
-	id, result, err := readDBForward(ctx, res.Body, key, t.host, fwd.Region, dbfFetching, os.Stderr, sink, newDBFChunkBound(dbreads.MaxPullBytes, dbreads.PullChunkBytes))
+	id, result, err := readDBForward(ctx, res.Body, key, t.host, fwdPlace(fwd), dbfFetching, os.Stderr, sink, newDBFChunkBound(dbreads.MaxPullBytes, dbreads.PullChunkBytes))
 	if err != nil {
 		return nil, err
 	}
-	r, err := openDBPull(ctx, id, key, sink, *result, t.host, fwd.Region, dir)
+	r, err := openDBPull(ctx, id, key, sink, *result, t.host, fwdPlace(fwd), dir)
 	if err != nil {
 		return nil, err
 	}

@@ -303,10 +303,10 @@ func TestRemoteInstancePages(t *testing.T) {
 	}
 
 	// Releases' Live now (the retired Deployments tab's table) counts it
-	// on stable at v3.
+	// on stable at v3. (The count is followed by its regions, RC-20.)
 	dep := tb.page(t, "/apps/shop/releases")
 	if !strings.Contains(dep, "1 × <a href=\"/a/"+tb.sqid+"/apps/shop/releases#version-v3\"><code>v3</code>") ||
-		!strings.Contains(dep, "<td><a href=\"/a/"+tb.sqid+"/apps/shop/instances?channel=stable\">1</a></td>") {
+		!strings.Contains(dep, "<td><a href=\"/a/"+tb.sqid+"/apps/shop/instances?channel=stable\">1</a>") {
 		t.Fatalf("releases' Live now does not count the remote instance:\n%s", dep)
 	}
 

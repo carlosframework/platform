@@ -603,10 +603,16 @@ func serve() {
 	// view over the deployment store, rebuilt at start and every backstop.
 	// Armed before any worker starts. Unset is nil: every sweep walks the
 	// bucket as before.
-	if v := armChangeIndex(os.Getenv, cfg.HostClaim, rel); v != nil {
+	var edgesWatch *release.ChangeWatch
+	if v, w := armChangeIndex(os.Getenv, cfg.HostClaim, rel); v != nil {
 		srv.SetRecordView(v)
 		go recordViewBackstopLoop(context.Background(), v)
+		edgesWatch = w
 	}
+	// The region labels' name map (region labels spec §3.2): one edges read
+	// at start, then at most every 10 minutes on a generation change, else
+	// every 30 (±10%).
+	go srv.RunRegionNames(context.Background(), edgesWatch)
 	// The move pass's pages (moves Plan 5 Task 7): the console's alert sinks,
 	// armed before the claim runtime binds the pass, so no pass runs unarmed.
 	armMovesPaging(context.Background(), cfg, os.Getenv)
@@ -1683,17 +1689,18 @@ const recordViewWalkTimeout = 5 * time.Minute
 // CARLOS_CHANGE_INDEX is exactly "read" (change-index design §7), or nil. A
 // host-claim console stays disarmed: the run and seed sweeps, the view's
 // only readers, are off there, so a view would only cost its backstop walks.
-func armChangeIndex(getenv func(string) string, hostClaim bool, rel release.Store) *provision.RecordView {
+func armChangeIndex(getenv func(string) string, hostClaim bool, rel release.Store) (*provision.RecordView, *release.ChangeWatch) {
 	if getenv("CARLOS_CHANGE_INDEX") != "read" {
-		return nil
+		return nil, nil
 	}
 	if hostClaim {
 		log.Printf("console: change index: CARLOS_CHANGE_INDEX=read is ignored on a host-claim console, whose sweeps are off")
-		return nil
+		return nil, nil
 	}
-	v := provision.NewRecordView(rel, release.NewChangeWatch(rel))
+	w := release.NewChangeWatch(rel)
+	v := provision.NewRecordView(rel, w)
 	log.Printf("console: change index armed: the run and seed sweeps read the record view (backstop %s)", release.ChangeIndexBackstop)
-	return v
+	return v, w
 }
 
 // recordViewBackstopLoop is the view's backstop (design §4.4): Rebuild at

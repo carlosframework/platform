@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbquery"
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -144,6 +145,7 @@ func (s *Server) dbResidency(w http.ResponseWriter, r *http.Request, rec provisi
 	writeJSON(w, http.StatusConflict, dbdoor.ForwardBody{
 		Error: fmt.Sprintf(dbfUpdateCarlos, rec.Host, rec.Region), Forward: 1,
 		Region: rec.Region, ForwardOps: []string{dbreads.OpQuery, dbreads.OpPull},
+		RegionName: regionlabel.ForCode(rec.Region, s.regionHome(), s.regionNames()).Text,
 	})
 }
 
@@ -336,7 +338,16 @@ func (s *Server) admitDBRead(w http.ResponseWriter, r *http.Request) (dbReadAdmi
 		return none, "", false
 	}
 	if rec.Move != nil {
-		jsonError(w, http.StatusConflict, fmt.Sprintf(dbfMoving, host))
+		// DBF-10, with the move's endpoints when the journal names them
+		// (region labels spec §4): the CLI then says RC-32. A legacy journal
+		// (no id) may not carry its origin, so it names neither.
+		body := map[string]string{"error": fmt.Sprintf(dbfMoving, host)}
+		if !rec.Move.Legacy() {
+			home, names := s.regionHome(), s.regionNames()
+			body["from_name"] = regionlabel.ForCode(rec.Move.From, home, names).Text
+			body["to_name"] = regionlabel.ForCode(rec.Move.To, home, names).Text
+		}
+		writeJSON(w, http.StatusConflict, body)
 		return none, "", false
 	}
 	switch body.Op {

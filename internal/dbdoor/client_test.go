@@ -310,3 +310,17 @@ func TestClientCapsRetryAfter(t *testing.T) {
 		}
 	}
 }
+
+func TestDoorErrorReadsTheRegionName(t *testing.T) {
+	t.Parallel()
+	err := doorError(doorResponse(http.StatusConflict,
+		`{"error":"x","forward":1,"region":"uk","region_name":"London (uk)","forward_ops":["query"]}`))
+	var de *DoorError
+	if !errors.As(err, &de) || de.Forward == nil || de.Forward.Region != "uk" || de.Forward.RegionName != "London (uk)" {
+		t.Fatalf("%#v", err)
+	}
+	err = doorError(doorResponse(http.StatusConflict, `{"error":"x","forward":1,"region":"uk","forward_ops":["query"]}`))
+	if !errors.As(err, &de) || de.Forward == nil || de.Forward.RegionName != "" {
+		t.Fatalf("an older console's marker: %#v", err)
+	}
+}

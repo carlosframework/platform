@@ -18,6 +18,13 @@
 </div>
 <p class="small"><a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Release pipeline</a> — the channels a
 release moves through, and what each one takes to promote onto.</p>
+<h2>{{.RegionCopy.PickerLabel}}</h2>
+{{if .StoredRegion.Known}}
+<p>{{.StoredRegion.Sentence}}{{with .StoredRegion.SourceSentence}} {{.}}{{end}}</p>
+<p class="small"><a href="{{.Nav}}/apps/{{.Detail.App}}/instances#app-region-line">{{.RegionLabelCopy.SeeRunning}}</a></p>
+{{else}}
+<p class="small">Could not read where this app runs.</p>
+{{end}}
 {{if .IsOwner}}
 {{if .Settings.ControlPlane}}
 <p class="small">This app is marked as the <strong>control plane</strong> — it
@@ -189,7 +196,7 @@ page asking for it and stay signed in for a week. It is set per instance.</p>
     <option value=""{{if not .AppPlacement}} selected{{end}}>Shared fleet</option>
     {{range .OwnedFleetNames}}<option value="fleet/{{.}}"{{if eq (printf "fleet/%s" .) $.AppPlacement}} selected{{end}}>fleet/{{.}}</option>{{end}}
   </select>
-  <button type="submit" class="btn-sm">Move</button>
+  <button type="submit" class="btn-sm">{{.RegionLabelCopy.ChangeFleet}}</button>
 </form>
 <p class="small">Moving changes where this app <em>serves</em>. Data does not move:
 hibernated instance state stays in the old placement's bucket.</p>

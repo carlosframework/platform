@@ -1,5 +1,10 @@
 package geo
 
+import (
+	"maps"
+	"slices"
+)
+
 // AWSRegion is one AWS commercial region's metro-area point and the place
 // name every surface shows for it (spec §14, copy C23 as approved in the
 // nearest-region copy record).
@@ -55,6 +60,11 @@ var awsRegions = map[string]AWSRegion{
 func LookupAWSRegion(code string) (AWSRegion, bool) {
 	r, ok := awsRegions[code]
 	return r, ok
+}
+
+// AWSRegionCodes is every AWS region the table knows, sorted.
+func AWSRegionCodes() []string {
+	return slices.Sorted(maps.Keys(awsRegions))
 }
 
 func tablePoint(code string) (Point, bool) {

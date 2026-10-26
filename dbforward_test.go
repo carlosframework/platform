@@ -74,11 +74,11 @@ func readFwd(t *testing.T, s *stream, key *ecdh.PrivateKey) (dbForwardAnswer, st
 	t.Helper()
 	var status bytes.Buffer
 	sink := &memSink{}
-	id, res, err := readDBForward(context.Background(), &s.buf, key, "shop.example.com", "uk", dbfReading, &status, sink, newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes))
+	id, res, err := readDBForward(context.Background(), &s.buf, key, "shop.example.com", "region uk", dbfReading, &status, sink, newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes))
 	if err != nil {
 		return dbForwardAnswer{}, status.String(), err
 	}
-	ans, err := openDBForward(id, key, sink, *res, "shop.example.com", "uk")
+	ans, err := openDBForward(id, key, sink, *res, "shop.example.com", "region uk")
 	return ans, status.String(), err
 }
 
@@ -93,7 +93,7 @@ func TestForwardedQueryPrintsOnlyACheckedAnswer(t *testing.T) {
 	if err != nil || string(ans.rows) != "n\n30\n" || ans.summary.TXID != 7 {
 		t.Fatalf("%q %v", ans.rows, err)
 	}
-	if status != fmt.Sprintf(dbfReading, "shop.example.com", "uk")+"\n" {
+	if status != fmt.Sprintf(dbfReading, "shop.example.com", "region uk")+"\n" {
 		t.Fatalf("status %q", status)
 	}
 }
@@ -102,7 +102,7 @@ func TestForwardedQueryPrintsOnlyACheckedAnswer(t *testing.T) {
 // does not add up each print nothing.
 func TestForwardedQueryRefusesAnAnswerThatDoesNotCheckOut(t *testing.T) {
 	t.Parallel()
-	unchecked := fmt.Sprintf(dbfUnchecked, "uk")
+	unchecked := fmt.Sprintf(dbfUnchecked, "region uk")
 	for name, build := range map[string]func(s *stream){
 		"the last chunk dropped": func(s *stream) {
 			s.chunk(1, false, []byte("n\n"))
@@ -137,7 +137,7 @@ func TestForwardedQueryEndsWithoutAResult(t *testing.T) {
 	key, _ := dbreads.NewReplyKey()
 	s := newStream(t, key)
 	s.chunk(1, false, []byte("n\n"))
-	if _, _, err := readFwd(t, s, key); err == nil || err.Error() != fmt.Sprintf(dbfUnfinished, "shop.example.com", "uk") {
+	if _, _, err := readFwd(t, s, key); err == nil || err.Error() != fmt.Sprintf(dbfUnfinished, "shop.example.com", "region uk") {
 		t.Fatalf("no result: %v", err)
 	}
 	key2, _ := dbreads.NewReplyKey()
@@ -145,7 +145,7 @@ func TestForwardedQueryEndsWithoutAResult(t *testing.T) {
 	s2.line(dbreads.Line{Admitted: fwdID})
 	s2.line(dbreads.Line{Wait: dbreads.WaitPickup})
 	s2.line(dbreads.Line{Ended: dbreads.EndedNotPicked})
-	if _, _, err := readFwd(t, s2, key2); err == nil || err.Error() != fmt.Sprintf(dbfNotPicked, "uk") {
+	if _, _, err := readFwd(t, s2, key2); err == nil || err.Error() != fmt.Sprintf(dbfNotPicked, "region uk") {
 		t.Fatalf("not picked: %v", err)
 	}
 }
@@ -154,13 +154,13 @@ func TestForwardedQueryMapsEveryCode(t *testing.T) {
 	t.Parallel()
 	host := "shop.example.com"
 	for code, want := range map[string]string{
-		dbreads.CodeTooLarge:          fmt.Sprintf(dbfTooLarge, host, "3.0GB", "2.0GB", "uk"),
-		dbreads.CodeNoRoom:            fmt.Sprintf(dbfNoRoom, "uk", host),
+		dbreads.CodeTooLarge:          fmt.Sprintf(dbfTooLarge, host, "3.0GB", "2.0GB", "region uk"),
+		dbreads.CodeNoRoom:            fmt.Sprintf(dbfNoRoom, "region uk", host),
 		dbreads.CodeTimeout:           dbfTimeout,
 		dbreads.CodeSQLError:          "no such table: nope",
 		dbreads.CodeNothingReplicated: dbRestoreError(host, dbdoorErrNothing()).Error(),
 		dbreads.CodeChangedTwice:      dbRestoreError(host, errVanished()).Error(),
-		dbreads.CodeInterrupted:       fmt.Sprintf(dbfUnfinished, host, "uk"),
+		dbreads.CodeInterrupted:       fmt.Sprintf(dbfUnfinished, host, "region uk"),
 	} {
 		key, _ := dbreads.NewReplyKey()
 		s := newStream(t, key)
@@ -219,7 +219,7 @@ func TestForwardedQueryCtrlCPrintsNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var status bytes.Buffer
-	_, _, err := readDBForward(ctx, &cutReader{r: &s.buf}, key, "shop.example.com", "uk", dbfReading, &status, &memSink{}, newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes))
+	_, _, err := readDBForward(ctx, &cutReader{r: &s.buf}, key, "shop.example.com", "region uk", dbfReading, &status, &memSink{}, newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes))
 	if err == nil || err.Error() != "stopped" {
 		t.Fatalf("%v", err)
 	}
@@ -235,7 +235,7 @@ func TestForwardedQueryCtrlCPrintsNothing(t *testing.T) {
 func TestForwardedQueryBoundsChunkCountAndSize(t *testing.T) {
 	t.Parallel()
 	key, _ := dbreads.NewReplyKey()
-	unchecked := fmt.Sprintf(dbfUnchecked, "uk")
+	unchecked := fmt.Sprintf(dbfUnchecked, "region uk")
 	many := newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes).maxChunks + 1
 	for name, write := range map[string]func(s *stream){
 		"a chunk shorter than its seal": func(s *stream) {
@@ -257,9 +257,9 @@ func TestForwardedQueryBoundsChunkCountAndSize(t *testing.T) {
 		write(s)
 		var status bytes.Buffer
 		sink := &memSink{}
-		id, res, err := readDBForward(context.Background(), &s.buf, key, "shop.example.com", "uk", dbfReading, &status, sink, newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes))
+		id, res, err := readDBForward(context.Background(), &s.buf, key, "shop.example.com", "region uk", dbfReading, &status, sink, newDBFChunkBound(dbreads.MaxOutputBytes, dbreads.ChunkBytes))
 		if err == nil {
-			_, err = openDBForward(id, key, sink, *res, "shop.example.com", "uk")
+			_, err = openDBForward(id, key, sink, *res, "shop.example.com", "region uk")
 		}
 		if err == nil || err.Error() != unchecked {
 			t.Errorf("%s: %v", name, err)
@@ -281,7 +281,7 @@ func TestForwardedQueryRefusesSQLThatIsNotUTF8(t *testing.T) {
 		app: "shop", host: "shop.example.com"}
 	for _, q := range []string{"SELECT '\xff'", "SELECT '�'"} {
 		err := dbQueryForward(context.Background(), target, q, dbdoor.Forward{Region: "uk", Ops: []string{dbreads.OpQuery}})
-		if err == nil || err.Error() != fmt.Sprintf(dbfNotUTF8, "uk") {
+		if err == nil || err.Error() != fmt.Sprintf(dbfNotUTF8, "region uk") {
 			t.Errorf("%q: %v", q, err)
 		}
 	}
@@ -359,11 +359,11 @@ func readPull(t *testing.T, st *stream, key *ecdh.PrivateKey) (*dbdoor.Restored,
 func readPullIn(t *testing.T, st *stream, key *ecdh.PrivateKey, dir string) (*dbdoor.Restored, error) {
 	t.Helper()
 	sink := &fileSink{dir: filepath.Join(dir, "sealed")}
-	id, res, err := readDBForward(context.Background(), &st.buf, key, "shop.example.com", "uk", dbfFetching, io.Discard, sink, newDBFChunkBound(dbreads.MaxPullBytes, dbreads.PullChunkBytes))
+	id, res, err := readDBForward(context.Background(), &st.buf, key, "shop.example.com", "region uk", dbfFetching, io.Discard, sink, newDBFChunkBound(dbreads.MaxPullBytes, dbreads.PullChunkBytes))
 	if err != nil {
 		return nil, err
 	}
-	return openDBPull(context.Background(), id, key, sink, *res, "shop.example.com", "uk", dir)
+	return openDBPull(context.Background(), id, key, sink, *res, "shop.example.com", "region uk", dir)
 }
 
 func TestForwardedPullRestoresTheFiles(t *testing.T) {
@@ -435,7 +435,7 @@ func TestForwardedPullRefusesFilesThatDoNotAddUp(t *testing.T) {
 					t.Errorf("%s: panic %v", name, p)
 				}
 			}()
-			if _, err := readPullIn(t, pullStream(t, key, dir, mutate), key, out); err == nil || err.Error() != fmt.Sprintf(dbfUnchecked, "uk") {
+			if _, err := readPullIn(t, pullStream(t, key, dir, mutate), key, out); err == nil || err.Error() != fmt.Sprintf(dbfUnchecked, "region uk") {
 				t.Errorf("%s: %v", name, err)
 			}
 		}()
@@ -455,8 +455,8 @@ func TestForwardedPullEndings(t *testing.T) {
 		want string
 	}{
 		"too large": {dbreads.CodeTooLarge, dbreads.Summary{Restored: 3 << 30, Cap: 2 << 30},
-			fmt.Sprintf(dbfPullTooLarge, "shop.example.com", humanBytes(ptr(int64(3<<30))), humanBytes(ptr(int64(2<<30))), "uk")},
-		"no room":            {dbreads.CodeNoRoom, dbreads.Summary{}, fmt.Sprintf(dbfPullNoRoom, "uk", "shop.example.com")},
+			fmt.Sprintf(dbfPullTooLarge, "shop.example.com", humanBytes(ptr(int64(3<<30))), humanBytes(ptr(int64(2<<30))), "region uk")},
+		"no room":            {dbreads.CodeNoRoom, dbreads.Summary{}, fmt.Sprintf(dbfPullNoRoom, "region uk", "shop.example.com")},
 		"nothing replicated": {dbreads.CodeNothingReplicated, dbreads.Summary{}, dbRestoreError("shop.example.com", dbdoor.ErrNothingReplicated).Error()},
 	} {
 		key, _ := dbreads.NewReplyKey()
@@ -496,10 +496,10 @@ func TestForwardedPullSpoolsNoMalformedOrExcessChunk(t *testing.T) {
 		want := write(s)
 		dir := filepath.Join(t.TempDir(), "sealed")
 		sink := &fileSink{dir: dir}
-		_, _, err := readDBForward(context.Background(), &s.buf, key, "shop.example.com", "uk", dbfFetching, io.Discard, sink,
+		_, _, err := readDBForward(context.Background(), &s.buf, key, "shop.example.com", "region uk", dbfFetching, io.Discard, sink,
 			&dbfChunkBound{maxBytes: dbreads.MaxPullBytes, maxChunks: 10})
 		files, _ := os.ReadDir(dir)
-		if err == nil || err.Error() != fmt.Sprintf(dbfUnchecked, "uk") || len(files) != want {
+		if err == nil || err.Error() != fmt.Sprintf(dbfUnchecked, "region uk") || len(files) != want {
 			t.Errorf("%s: %v, %d spool files, want %d", name, err, len(files), want)
 		}
 	}
@@ -640,7 +640,7 @@ func TestForwardedPullRefusesARelabelledSnapshot(t *testing.T) {
 	key, _ := dbreads.NewReplyKey()
 	out := t.TempDir()
 	r, err := readPullIn(t, pullStreamOf(t, key, b, s), key, out)
-	if err == nil || err.Error() != fmt.Sprintf(dbfUnchecked, "uk") {
+	if err == nil || err.Error() != fmt.Sprintf(dbfUnchecked, "region uk") {
 		t.Fatalf("a relabelled snapshot gave %+v, %v", r, err)
 	}
 	if _, err := os.Stat(filepath.Join(out, "replica.db")); !os.IsNotExist(err) {
@@ -660,13 +660,13 @@ func TestForwardedPullStopsWhenCancelledAfterTheDownload(t *testing.T) {
 	st := pullStreamN(t, key, dir, 4, nil)
 	out := t.TempDir()
 	sink := &fileSink{dir: filepath.Join(out, "sealed")}
-	id, res, err := readDBForward(context.Background(), &st.buf, key, "shop.example.com", "uk", dbfFetching, io.Discard, sink, newDBFChunkBound(dbreads.MaxPullBytes, dbreads.PullChunkBytes))
+	id, res, err := readDBForward(context.Background(), &st.buf, key, "shop.example.com", "region uk", dbfFetching, io.Discard, sink, newDBFChunkBound(dbreads.MaxPullBytes, dbreads.PullChunkBytes))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := openDBPull(ctx, id, key, sink, *res, "shop.example.com", "uk", out); err == nil || err.Error() != "stopped" {
+	if _, err := openDBPull(ctx, id, key, sink, *res, "shop.example.com", "region uk", out); err == nil || err.Error() != "stopped" {
 		t.Fatalf("a cancelled pull answered %v", err)
 	}
 	for _, gone := range []string{"replica", "replica.db"} {

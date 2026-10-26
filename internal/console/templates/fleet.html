@@ -36,7 +36,7 @@
 <div class="tablewrap">
 <table>
   <tr>
-    <th>Label</th><th>Region</th><th>Load</th>
+    <th>Label</th><th>{{$.RegionCopy.PickerLabel}}</th><th>Load</th>
     <th>Static</th><th>Resident</th><th>Hibernating</th><th>Awake</th><th>Asleep</th>
     <th>Adoption</th>
     <th>Config sync</th>
@@ -45,7 +45,7 @@
   {{range .Fleet.Boxes}}
   <tr>
     <td>{{if .Name}}{{.Name}} <span class="small">{{.Label}}</span>{{else}}{{.Label}}{{end}}</td>
-    <td>{{emptyOrDash .Region}}</td>
+    <td>{{with index $.BoxRegions .Label}}{{.}}{{else}}{{emptyOrDash .Region}}{{end}}</td>
     <td>{{strOrDash .Load}}</td>
     <td>{{.Routes.Static}}</td>
     <td>{{.Routes.Resident}}</td>
@@ -65,10 +65,11 @@
 {{if .Fleet.Apps}}
 <div class="tablewrap">
 <table>
-  <tr><th>Name</th><th>Instances</th><th>Healthy</th><th>Channel</th><th>Version</th></tr>
+  <tr><th>Name</th><th>{{$.RegionCopy.PickerLabel}}</th><th>Instances</th><th>Healthy</th><th>Channel</th><th>Version</th></tr>
   {{range .Fleet.Apps}}
   <tr>
     <td>{{.Name}}</td>
+    <td>{{with index $.FleetAppRegions .Name}}{{.}}{{else}}—{{end}}</td>
     <td>{{.Instances}}</td>
     <td>{{if .Healthy}}healthy{{else}}unhealthy{{end}}</td>
     <td>{{.Channel}}</td>
@@ -107,7 +108,7 @@
   {{range .Hosts}}
   <tr>
     <td>{{if .Name}}{{.Name}} <span class="small">{{.Label}}</span>{{else}}{{.Label}}{{end}}</td>
-    <td>{{emptyOrDash .Region}}</td>
+    <td>{{with index $.BoxRegions .Label}}{{.}}{{else}}{{emptyOrDash .Region}}{{end}}</td>
     {{if .Metrics}}
     <td>{{emptyOrDash .Metrics.Release}}</td>
     <td>{{emptyOrDash .Metrics.Tunnel}}</td>

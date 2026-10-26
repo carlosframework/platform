@@ -189,9 +189,24 @@ func printTemporaryExpiry(ctx context.Context, sess *apiSession, acct apiAcct, a
 	}
 }
 
+// appsListHasRegions is whether the console sent each app's region (region
+// labels §4): a labels console sends region_name on every app, "" when it
+// could not read the placement. An older console sends none, and the list
+// prints as it always did.
+func appsListHasRegions(lives []apiAppLife) bool {
+	for _, l := range lives {
+		if l.RegionName != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // appLifeLine is one line of `carlos apps list` (spec §7): name, live or
-// trashed, and "expires in 3d", "purged in 2d" or nothing.
-func appLifeLine(l apiAppLife, now time.Time) string {
+// trashed, the app's region when the console sent regions (region labels
+// §5 row 15; a dash when it could not read one), and "expires in 3d",
+// "purged in 2d" or nothing.
+func appLifeLine(l apiAppLife, now time.Time, withRegion bool) string {
 	state, note := "live", "" // C11.8
 	switch {
 	case l.DeletedAt != nil:
@@ -202,7 +217,14 @@ func appLifeLine(l apiAppLife, now time.Time) string {
 	case l.ExpiresAt != nil:
 		note = "expires " + inDuration(l.ExpiresAt.Sub(now)) // C11.8
 	}
-	return strings.TrimRight(fmt.Sprintf("%-32s  %-7s  %s", l.App, state, note), " ")
+	if !withRegion {
+		return strings.TrimRight(fmt.Sprintf("%-32s  %-7s  %s", l.App, state, note), " ")
+	}
+	region := "-"
+	if l.RegionName != nil {
+		region = placeOr(*l.RegionName, "-")
+	}
+	return strings.TrimRight(fmt.Sprintf("%-32s  %-7s  %-24s  %s", l.App, state, region, note), " ")
 }
 
 // requireSignedInApps refuses direct mode by name for the apps verbs that
@@ -300,7 +322,13 @@ func runAppsList(args []string) {
 		return
 	}
 	now := time.Now()
+	withRegion := appsListHasRegions(lives)
+	if withRegion {
+		// The header comes with the REGION column, so an older console's
+		// list prints as it always did.
+		fmt.Fprintln(stdout, strings.TrimRight(fmt.Sprintf("%-32s  %-7s  %-24s  %s", "APP", "STATE", "REGION", ""), " "))
+	}
 	for _, l := range lives {
-		fmt.Fprintln(stdout, appLifeLine(l, now))
+		fmt.Fprintln(stdout, appLifeLine(l, now, withRegion))
 	}
 }

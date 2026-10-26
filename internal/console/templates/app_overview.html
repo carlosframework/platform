@@ -51,6 +51,11 @@
     <p class="tile-value">{{.DomainTotal}}</p>
     <p class="tile-detail">{{if eq .DomainTotal 0}}one appears after your first deploy{{else if .DomainAttention}}<span class="error">{{.DomainAttention}} need{{if eq .DomainAttention 1}}s{{end}} attention</span>{{else if .DomainUnknown}}no data right now{{else}}DNS &amp; certs OK{{end}}</p>
   </a>
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
+    <h2>{{$.RegionCopy.PickerLabel}}</h2>
+    <p class="tile-value">{{if $.StoredRegion.Known}}{{$.StoredRegion.Text}}{{else}}—{{end}}</p>
+    <p class="tile-detail">{{range $i, $c := $.StoredElsewhere}}{{if $i}} · {{end}}{{$c.Line}}{{end}}</p>
+  </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/releases">
     <h2>{{$.DeploymentsCopy.Title}}</h2>
     <p class="tile-value">{{.ReleaseCount}}{{if .ReleasesCapped}}+{{end}}</p>

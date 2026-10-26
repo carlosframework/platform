@@ -1049,6 +1049,9 @@ type apiCreateAppResult struct {
 	RegionName       string `json:"region_name"`
 	RegionSource     string `json:"region_source"`
 	RegionsAvailable int    `json:"regions_available"`
+	// RegionLabel is the stored region's label, "London (uk)" (region
+	// labels spec §4); "" from an older console.
+	RegionLabel string `json:"region_label"`
 }
 
 // createApp claims one app name through the console — the API door onto the
@@ -1113,6 +1116,7 @@ func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string
 type apiAppDefault struct {
 	Region         string `json:"region"`
 	Name           string `json:"name"`
+	Label          string `json:"label"` // region labels spec §4; "" from an older console
 	Source         string `json:"source"`
 	Effective      string `json:"effective"`
 	Reason         string `json:"reason"`
@@ -1123,8 +1127,9 @@ type apiAppDefault struct {
 }
 
 type apiRegionEntry struct {
-	Code string `json:"code"`
-	Name string `json:"name"`
+	Code  string `json:"code"`
+	Name  string `json:"name"`
+	Label string `json:"label"` // region labels spec §4; "" from an older console
 }
 
 type apiRegionsResult struct {
@@ -1141,6 +1146,19 @@ func (r apiRegionsResult) nameOf(code string) string {
 		}
 	}
 	return code
+}
+
+// labelOf is the console's label for code (region labels §4), else nameOf's
+// answer: the full place an older console sent, or the code.
+func (r apiRegionsResult) labelOf(code string) string {
+	for _, e := range r.Regions {
+		if e.Code == code {
+			if p := cleanPlace(e.Label); p != "" {
+				return p
+			}
+		}
+	}
+	return r.nameOf(code)
 }
 
 // appRegions reads GET …/regions for app: the regions the console knows and,
@@ -1879,6 +1897,12 @@ type apiAppLife struct {
 	DeletedAt  *time.Time `json:"deleted_at"`
 	ExpiresAt  *time.Time `json:"expires_at"`
 	PurgeAfter *time.Time `json:"purge_after"`
+	// Region and RegionName are the app's stored region (or fleet) and its
+	// label (region labels spec §4). RegionName is nil from an older
+	// console, which sends neither; "" means the console could not read
+	// the placement.
+	Region     string  `json:"region"`
+	RegionName *string `json:"region_name"`
 }
 
 var (
@@ -3353,9 +3377,15 @@ type apiInstanceRecord struct {
 	Seed *apiSeed `json:"seed,omitempty"`
 	// RegionName and RegionFrom say where the create put the record and how
 	// that was chosen (nearest-region §9). Empty from a console that predates
-	// them, and then the CLI prints today's line.
+	// them, and then the CLI prints today's line. RegionName is the label on
+	// list and get (region labels spec §4), the full C23 place on create.
 	RegionName string `json:"region_name,omitempty"`
 	RegionFrom string `json:"region_from,omitempty"`
+	// RegionLabel is a create's region label and MovePhrase a listed
+	// record's move phrase (region labels spec §3.3, §4); "" from an older
+	// console.
+	RegionLabel string `json:"region_label,omitempty"`
+	MovePhrase  string `json:"move_phrase,omitempty"`
 	// Rollout is the instance's rollout state from its box (zero-downtime
 	// spec §9.1; the console's rollout join). nil from an older console, and
 	// for a host whose box reports none (CARLOS_SWAP off, or a dark box):
@@ -3836,6 +3866,10 @@ type apiRouteRow struct {
 	// PlatformCanary is a route the domains reconciler owns whole; a console
 	// that predates the field sends nothing and this reads false.
 	PlatformCanary bool `json:"platform_canary,omitempty"`
+	// Region and RegionName are the row's placement code and label (region
+	// labels spec §4); "" from an older console.
+	Region     string `json:"region"`
+	RegionName string `json:"region_name"`
 }
 
 // apiRoutePathRow is one path route of the same answer: a leading URL
@@ -4216,6 +4250,8 @@ type apiSidecarRecord struct {
 	// RunningVersion is the console's best-effort join from the fleet's own
 	// box snapshots (sidecarListRecord.RunningVersion) — see the doc above.
 	RunningVersion string `json:"running_version"`
+	// RegionName is the sidecar's region label (region labels spec §4).
+	RegionName string `json:"region_name"`
 }
 
 // sidecarCreate asks the console to create one sidecar record — the

@@ -100,9 +100,10 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card 
 			card.Boxes = len(f.Boxes)
 			seen := map[string]bool{}
 			for _, b := range f.Boxes {
-				if b.Region != "" && !seen[b.Region] {
-					seen[b.Region] = true
-					card.Regions = append(card.Regions, b.Region)
+				word := s.boxRegionWord(b.Label, b.Region)
+				if word != "" && !seen[word] {
+					seen[word] = true
+					card.Regions = append(card.Regions, word)
 				}
 			}
 			sort.Strings(card.Regions)

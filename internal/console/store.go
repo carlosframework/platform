@@ -2037,6 +2037,42 @@ WHERE a.deleted_at = 0 ORDER BY a.sqid, p.app`)
 	return scanAppRows(rows)
 }
 
+// namedAppPlace is one live app holding a name, with its stored region and
+// placement: the platform fleet page's app table, whose rows name apps but
+// not their accounts.
+type namedAppPlace struct {
+	AccountID                    int64
+	Sqid, App, Region, Placement string
+}
+
+// LivePlacesNamed lists every live app holding one of names, across
+// accounts.
+func (s *Store) LivePlacesNamed(names []string) ([]namedAppPlace, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(names))
+	for i, n := range names {
+		args[i] = n
+	}
+	rows, err := s.db.Query(`SELECT a.id, a.sqid, p.app, p.region, p.placement FROM apps p
+JOIN accounts a ON a.id = p.account_id
+WHERE p.deleted_at = 0 AND p.app IN (?`+strings.Repeat(",?", len(names)-1)+`) ORDER BY a.sqid, p.app`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []namedAppPlace
+	for rows.Next() {
+		var r namedAppPlace
+		if err := rows.Scan(&r.AccountID, &r.Sqid, &r.App, &r.Region, &r.Placement); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // AppAccounts lists the accounts that claim an app NAME, ascending. Usually
 // one; several is legitimate (names are unique per account, not globally) and
 // is what makes MoveApp require an explicit source.

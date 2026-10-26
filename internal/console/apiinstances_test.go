@@ -911,8 +911,10 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 		// "settings_default" joined them with the update settings (plan 5):
 		// the one bit the CLI needs to tell an instance on a box that ignores
 		// settings from one that never asked for any.
-		if !slices.Equal(extra, []string{"gated", "health", "settings_default", "staged_version"}) {
-			t.Errorf("%s carries extra keys %v, want exactly gated, health, settings_default and staged_version", rec.Host, extra)
+		// "region_name" joined them with the region labels (spec §4): the
+		// record's region as a place and a code, from the cached name map.
+		if !slices.Equal(extra, []string{"gated", "health", "region_name", "settings_default", "staged_version"}) {
+			t.Errorf("%s carries extra keys %v, want exactly gated, health, region_name, settings_default and staged_version", rec.Host, extra)
 		}
 	}
 }

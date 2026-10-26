@@ -62,6 +62,9 @@ type dbfE2EOptions struct {
 	worker dbreads.WorkerOptions
 	// noBox leaves the uk box out; the test scripts its own.
 	noBox bool
+	// labels: the uk box publishes its AWS region and the console reads its
+	// region name map (region labels spec §3.2).
+	labels bool
 }
 
 type dbfE2E struct {
@@ -133,9 +136,16 @@ func newDBFE2E(t *testing.T, o dbfE2EOptions) *dbfE2E {
 			t.Fatal(err)
 		}
 	}
-	edges, _ := json.Marshal(map[string]any{"v": 1, "box": "uk-1", "eip": "203.0.113.10", "placement": "uk",
-		"capabilities": []string{dbreads.Capability}, "hosts": map[string]any{}})
+	edgesMap := map[string]any{"v": 1, "box": "uk-1", "eip": "203.0.113.10", "placement": "uk",
+		"capabilities": []string{dbreads.Capability}, "hosts": map[string]any{}}
+	if o.labels {
+		edgesMap["region"] = "eu-west-2"
+	}
+	edges, _ := json.Marshal(edgesMap)
 	e.store.Put(context.Background(), "control/edges/uk-1.json", edges, "")
+	if o.labels && !srv.LoadRegionNames(context.Background()) {
+		t.Fatal("the console did not read its region names")
+	}
 	status, _ := json.Marshal(map[string]any{"generated_at": time.Now().UTC(), "label": "uk-1"})
 	e.store.Put(context.Background(), "status/boxes/uk-1.json", status, "")
 	token, expiresAt := e2eDeviceLogin(t, direct.URL, cst, addr, "e2e@laptop")
@@ -487,7 +497,7 @@ func checkProgressAtTheCLI(t *testing.T, e *dbfE2E, tap *dbfTap, atLeast time.Du
 	var reading time.Time
 	sc := bufio.NewScanner(pipe)
 	for sc.Scan() {
-		if reading.IsZero() && strings.Contains(sc.Text(), fmt.Sprintf(dbfReading, dbfE2EFar, "uk")) {
+		if reading.IsZero() && strings.Contains(sc.Text(), fmt.Sprintf(dbfReading, dbfE2EFar, "region uk")) {
 			reading = time.Now()
 		}
 		stderr = append(stderr, sc.Text())
@@ -541,7 +551,7 @@ func TestDBForwardParityThroughTheCLI(t *testing.T) {
 		if here != far || here == "" {
 			t.Fatalf("at %q: in region %q, forwarded %q", at, here, far)
 		}
-		if !strings.Contains(farErr, fmt.Sprintf(dbfReading, dbfE2EFar, "uk")) {
+		if !strings.Contains(farErr, fmt.Sprintf(dbfReading, dbfE2EFar, "region uk")) {
 			t.Fatalf("no DBF-11 on stderr: %s", farErr)
 		}
 		if at != "" && strings.Contains(far, "later") {
@@ -694,7 +704,7 @@ func TestDBForwardPrintsNothingForABadAnswer(t *testing.T) {
 func TestDBForwardRefusesSQLThatIsNotUTF8(t *testing.T) {
 	e := newDBFE2E(t, dbfE2EOptions{forward: true, noBox: true})
 	out, stderr, err := e.run(t, "db", "query", "--account", "ops", "--app", "shop", "--instance", dbfE2EFar, "--sql", "SELECT 'caf\xe9'")
-	if err == nil || out != "" || !strings.Contains(stderr, fmt.Sprintf(dbfNotUTF8, "uk")) {
+	if err == nil || out != "" || !strings.Contains(stderr, fmt.Sprintf(dbfNotUTF8, "region uk")) {
 		t.Fatalf("%q %q %v", out, stderr, err)
 	}
 	if keys, _ := e.store.List(context.Background(), dbreads.Prefix); len(keys) != 0 {
@@ -822,7 +832,7 @@ func TestDBForwardPullParityThroughTheCLI(t *testing.T) {
 		if here == "" || strings.ReplaceAll(strings.ReplaceAll(far, dbfE2EFar, dbfE2EHere), farOut, hereOut) != here {
 			t.Fatalf("at %q: in region %q, forwarded %q", at, here, far)
 		}
-		if !strings.Contains(farErr, fmt.Sprintf(dbfFetching, dbfE2EFar, "uk")) {
+		if !strings.Contains(farErr, fmt.Sprintf(dbfFetching, dbfE2EFar, "region uk")) {
 			t.Fatalf("no DBF-18: %s", farErr)
 		}
 		db, _ := sql.Open("sqlite", "file:"+farOut+"?mode=ro")
@@ -872,7 +882,7 @@ func TestDBForwardPullSavesNothingForABadAnswer(t *testing.T) {
 	defer stop()
 	out := filepath.Join(t.TempDir(), "far.db")
 	_, stderr, err := e.run(t, "db", "pull", "--account", "ops", "--app", "shop", "--instance", dbfE2EFar, "--out", out)
-	if err == nil || !strings.Contains(stderr, fmt.Sprintf(dbfUnchecked, "uk")) {
+	if err == nil || !strings.Contains(stderr, fmt.Sprintf(dbfUnchecked, "region uk")) {
 		t.Fatalf("%q %v", stderr, err)
 	}
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
@@ -960,10 +970,20 @@ func TestDBForwardPullOnAQueryOnlyConsole(t *testing.T) {
 	e := newDBFE2E(t, dbfE2EOptions{forward: true, noBox: true, serve: queryOnly})
 	out := filepath.Join(t.TempDir(), "far.db")
 	_, stderr, err := e.run(t, "db", "pull", "--account", "ops", "--app", "shop", "--instance", dbfE2EFar, "--out", out)
-	if err == nil || !strings.Contains(stderr, fmt.Sprintf(dbfNoPull, dbfE2EFar, "uk")) {
+	if err == nil || !strings.Contains(stderr, fmt.Sprintf(dbfNoPull, dbfE2EFar, "region uk")) {
 		t.Fatalf("%q %v", stderr, err)
 	}
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatalf("something was saved at --out: %v", err)
+	}
+}
+
+// TestDBForwardSaysTheLabel (spec §5 rows 27): the marker's region_name
+// reaches the CLI's sentence through the real console.
+func TestDBForwardSaysTheLabel(t *testing.T) {
+	e := newDBFE2E(t, dbfE2EOptions{forward: true, noBox: true, labels: true})
+	out, stderr, err := e.run(t, "db", "query", "--account", "ops", "--app", "shop", "--instance", dbfE2EFar, "--sql", "SELECT 'caf\xe9'")
+	if err == nil || out != "" || !strings.Contains(stderr, fmt.Sprintf(dbfNotUTF8, "London (uk)")) {
+		t.Fatalf("%q %q %v", out, stderr, err)
 	}
 }

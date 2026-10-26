@@ -577,20 +577,22 @@ func stayedOn(r *apiRollout) string {
 }
 
 func (rw rolloutWatch) printHost(c colors, h *watchedHost) {
-	host := h.t.Host
+	// tail is RC-17's " in <place>" (region labels §5 row 20), "" when the
+	// console sent no label.
+	host, tail := h.t.Host, h.t.tail()
 	if h.mode == modeURL {
-		fmt.Fprintf(rw.w, "%s https://%s\n", c.ok("live"), host)
+		fmt.Fprintf(rw.w, "%s https://%s%s\n", c.ok("live"), host, tail)
 		return
 	}
 	switch h.state {
 	case rolloutSwapped:
-		fmt.Fprintf(rw.w, "%s https://%s\n", c.ok(watchWordSwapped), host)
+		fmt.Fprintf(rw.w, "%s https://%s%s\n", c.ok(watchWordSwapped), host, tail)
 	case rolloutAsleep:
-		fmt.Fprintf(rw.w, "%s https://%s (%s)\n", c.ok(watchWordInstalled), host, watchAsleepTail)
+		fmt.Fprintf(rw.w, "%s https://%s%s (%s)\n", c.ok(watchWordInstalled), host, tail, watchAsleepTail)
 	case rolloutFailed:
-		fmt.Fprintf(rw.w, "%s https://%s: %s\n", c.warn(watchWordFailed), host, rolloutwords.Reason(h.fin.Reason))
+		fmt.Fprintf(rw.w, "%s https://%s%s: %s\n", c.warn(watchWordFailed), host, tail, rolloutwords.Reason(h.fin.Reason))
 	case rolloutHeld:
-		fmt.Fprintf(rw.w, "%s https://%s: %s\n", c.warn(watchWordHeld), host, fmt.Sprintf(watchHeldTail, stayedOn(h.fin), rw.ver))
+		fmt.Fprintf(rw.w, "%s https://%s%s: %s\n", c.warn(watchWordHeld), host, tail, fmt.Sprintf(watchHeldTail, stayedOn(h.fin), rw.ver))
 	}
 }
 
@@ -690,10 +692,10 @@ func (rw rolloutWatch) timedOut(hosts []*watchedHost, boxes map[string][]*watche
 
 // watchDeployed is the watch for an instance (non-static) deploy of ver onto
 // channel.
-func watchDeployed(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel string, hosts []string, gated map[string]bool, probe string, timeout time.Duration) error {
+func watchDeployed(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel string, hosts []string, gated map[string]bool, places map[string]string, probe string, timeout time.Duration) error {
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {
-		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe})
+		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe, Place: places[h]})
 	}
 	return newDeployWatch(ctx, sess, acct, app, ver, channel, probe, timeout, gated).run(targets)
 }

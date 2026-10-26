@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 )
 
 // appDefaultView is §9.3's app_default. region is the STORED region (what
@@ -20,6 +21,7 @@ import (
 type appDefaultView struct {
 	Region         string `json:"region"`
 	Name           string `json:"name"`
+	Label          string `json:"label,omitempty"`
 	Source         string `json:"source"`
 	Effective      string `json:"effective"`
 	Available      *bool  `json:"available,omitempty"`
@@ -48,6 +50,7 @@ func (s *Server) appDefault(ctx context.Context, acct *Account, app string) appD
 	}
 	if rerr == nil {
 		v.Region, v.Name, v.Source, v.Effective = s.homeRegionOut(stored), s.placeOf(stored, cands), source, s.homeRegionOut(stored)
+		v.Label = regionlabel.ForCode(stored, s.regionHome(), s.regionNames()).Text
 	}
 	switch {
 	case pol.State == policyUnreadable:

@@ -26,7 +26,7 @@ var dbForwardCopyIDPattern = regexp.MustCompile(`^DBF-[0-9]+$`)
 
 // dbForwardCopyIDs is the record's inventory, pinned: DBF-1 to DBF-20,
 // DBF-23 and DBF-24 (plan 3's pull rows among them), then DBF-21, DBF-22,
-// DBF-30, DBF-31 and DBF-32.
+// DBF-30, DBF-31, DBF-32 and DBF-33 (region labels RC-32).
 var dbForwardCopyIDs = func() []string {
 	ids := make([]string, 0, 27)
 	for i := 1; i <= 24; i++ {
@@ -35,7 +35,7 @@ var dbForwardCopyIDs = func() []string {
 		}
 		ids = append(ids, "DBF-"+strconv.Itoa(i))
 	}
-	return append(ids, "DBF-21", "DBF-22", "DBF-30", "DBF-31", "DBF-32")
+	return append(ids, "DBF-21", "DBF-22", "DBF-30", "DBF-31", "DBF-32", "DBF-33")
 }()
 
 // dbForwardCopyBuilt is every id whose text the code or docs carry. The task
@@ -43,7 +43,7 @@ var dbForwardCopyIDs = func() []string {
 // approved the row.
 var dbForwardCopyBuilt = []string{
 	"DBF-1", "DBF-2", "DBF-14", "DBF-9", "DBF-10", "DBF-21", "DBF-22", // the console
-	"DBF-3", "DBF-4", "DBF-5", "DBF-6", "DBF-7", "DBF-8", "DBF-11", "DBF-12", "DBF-13", "DBF-15", "DBF-16", "DBF-32", // the CLI
+	"DBF-3", "DBF-4", "DBF-5", "DBF-6", "DBF-7", "DBF-8", "DBF-11", "DBF-12", "DBF-13", "DBF-15", "DBF-16", "DBF-32", "DBF-33", // the CLI
 	"DBF-19", "DBF-20", // the console's pull audit details (plan 3)
 	"DBF-17", "DBF-18", "DBF-24", // the CLI's pull sentences (plan 3)
 	"DBF-23", "DBF-31", // docs/site/cli.md (DBF-23 replaced DBF-30 there)

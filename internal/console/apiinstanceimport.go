@@ -26,6 +26,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
 )
@@ -245,6 +246,8 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 	out.PrivateStoreBucket = privateBucket
 	out.RegionFrom = c.regionFrom
 	out.RegionName = s.placeOf(rec.Region, s.candsOrHome(viewCtx)) // never fleet-placed: refused above
+	// The region's label (region labels §4), as every create answer has.
+	out.RegionLabel = regionlabel.ForRecord(rec, s.regionHome(), s.regionNames()).Text
 	writeJSON(w, http.StatusCreated, out)
 }
 

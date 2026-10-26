@@ -68,11 +68,16 @@ import (
 // the registry through routeForUnit — the same matching rule the economics
 // pass attributes cost with, deliberately shared rather than reimplemented.
 type apiStatusInstance struct {
-	Box     string `json:"box"`
-	Unit    string `json:"unit"`
-	Host    string `json:"host,omitempty"`
-	Account string `json:"account"`
-	App     string `json:"app,omitempty"`
+	Box  string `json:"box"`
+	Unit string `json:"unit"`
+	// Region and RegionName are the box's placement code and label from
+	// the console's cached name map (region labels spec §4, labels 4),
+	// both absent for a box the map does not know.
+	Region     string `json:"region,omitempty"`
+	RegionName string `json:"region_name,omitempty"`
+	Host       string `json:"host,omitempty"`
+	Account    string `json:"account"`
+	App        string `json:"app,omitempty"`
 	// CPU is a fraction of one core (0.017 = 1.7% of a core), Mem is bytes.
 	// Both are pointers because a sample can legitimately lack a reading —
 	// a unit seen for the first time has no CPU delta yet — and a missing
@@ -132,6 +137,7 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 	for _, b := range boxes {
 		for _, u := range b.Units {
 			row := apiStatusInstance{Box: b.Box, Unit: u.Unit, CPU: u.CPUFrac, Mem: u.MemBytes}
+			row.Region, row.RegionName = s.boxRegion(b.Box)
 			// unitOwner's two cases, taken off the match already in hand
 			// rather than by walking the whole route list a second time —
 			// same rule, same answers, one pass.

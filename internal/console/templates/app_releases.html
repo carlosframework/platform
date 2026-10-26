@@ -38,7 +38,7 @@
   {{if not $.Detail.OneChannelPipeline}}<td><code>{{.Channel}}</code></td>{{end}}
   <td>{{if .TargetErr}}Can't tell right now{{else if .Target}}<a href="{{$.Nav}}/apps/{{$.AppName}}/releases#version-{{.Target}}"><code>{{.Target}}</code></a>{{else}}{{$.DeploymentsCopy.NoTarget}}{{end}}</td>
   <td>{{range .Versions}}<div>{{.Count}} × <a href="{{$.Nav}}/apps/{{$.AppName}}/releases#version-{{.Version}}"><code>{{.Version}}</code></a></div>{{end}}{{if .Unknown}}<div>{{.Unknown}} × —</div>{{end}}{{if eq .Total 0}}—{{end}}</td>
-  <td><a href="{{$.Nav}}/apps/{{$.AppName}}/instances?channel={{.Channel}}">{{.Total}}</a></td>
+  <td><a href="{{$.Nav}}/apps/{{$.AppName}}/instances?channel={{.Channel}}">{{.Total}}</a>{{with .RegionsText}}<br><span class="small">{{.}}</span>{{end}}</td>
   <td>{{if and $.CanPromote .HasHistory (not .TargetErr) (or $.Detail.Pipeline $.IsOwner (ne .Channel "stable"))}}
    <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/rollback">
     <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="channel" value="{{.Channel}}"><input type="hidden" name="back" value="releases">

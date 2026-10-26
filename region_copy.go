@@ -20,6 +20,27 @@ func regionCreatedLine(place, source string) string {
 	return fmt.Sprintf("Region: %s (the platform default). Use --region to choose another.", place)
 }
 
+// regionLabelledLine is RC-5 to RC-8 (region labels spec rev 5 §6): C9 to
+// C12 for a console that sends the region's label, which carries its own
+// "(code)", so the source follows a comma. An older console's answers keep
+// regionCreatedLine. With fewer than two regions available (one region, or
+// a console not assigning app regions) --region cannot choose another, so
+// RC-8 says no more than the platform default (Luna, plan 2 review).
+func regionLabelledLine(label, source string, available int) string {
+	switch source {
+	case "timezone":
+		return fmt.Sprintf("Region: %s, from your timezone. Use --region to choose another.", label) // RC-5
+	case "ip":
+		return fmt.Sprintf("Region: %s, from your network location. Use --region to choose another.", label) // RC-6
+	case "chosen":
+		return fmt.Sprintf("Region: %s.", label) // RC-7
+	}
+	if available < 2 {
+		return fmt.Sprintf("Region: %s, the platform default.", label) // RC-8, one region
+	}
+	return fmt.Sprintf("Region: %s, the platform default. Use --region to choose another.", label) // RC-8
+}
+
 // regionNotRecordedOldConsole is C13a.
 const regionNotRecordedOldConsole = "This console does not record an app region yet, so --region was not applied."
 

@@ -42,6 +42,10 @@ type statusInstanceRow struct {
 	CPU      *float64 `json:"cpu"`
 	Mem      *int64   `json:"mem_bytes"`
 	Platform bool     `json:"platform"`
+	// Region and RegionName are the box's placement code and label (region
+	// labels spec §4); "" from an older console or for a box it cannot name.
+	Region     string `json:"region"`
+	RegionName string `json:"region_name"`
 }
 
 func (s *apiSession) statusInstanceList(ctx context.Context, account string) ([]statusInstanceRow, error) {
@@ -102,7 +106,7 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 		return
 	}
 	t := newTable(w)
-	fmt.Fprintln(t, "BOX\tHOST\tACCOUNT\tAPP\tCPU\tMEM")
+	fmt.Fprintln(t, "BOX\tREGION\tHOST\tACCOUNT\tAPP\tCPU\tMEM")
 	for _, r := range rows {
 		host, app := r.Host, r.App
 		if r.Platform {
@@ -113,8 +117,8 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 			// overhead in the picture.
 			host, app = r.Unit, "(platform)"
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Box, dashIfEmpty(host), dashIfEmpty(r.Account), dashIfEmpty(app),
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.Box, statusRegionCell(r.Region, r.RegionName), dashIfEmpty(host), dashIfEmpty(r.Account), dashIfEmpty(app),
 			cpuCell(r.CPU), memCell(r.Mem))
 	}
 	t.Flush()
@@ -155,7 +159,7 @@ type statusLayoutRow struct {
 
 // Copy for `carlos status --layout` (plan 3 IP3-04 and IP3-09, approved by delegation, Luna pass 2026-10-26).
 const (
-	statusLayoutHeading     = "BOX  HOST  LAYOUT  SIZE  EGRESS  REASON"
+	statusLayoutHeading     = "BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON"
 	statusLayoutSizePending = "A size after > is the wanted size. A larger size takes effect at the instance's next start or deploy; a smaller size waits for a cold start. Restart the instance to apply the new memory size now."
 )
 
@@ -170,6 +174,10 @@ type statusLayoutBox struct {
 	// DefaultBlocked: why the default is not in force on this box.
 	Default        bool   `json:"default"`
 	DefaultBlocked string `json:"default_blocked"`
+	// Region and RegionName are the box's placement code and label (region
+	// labels spec §4); "" from an older console or for a box it cannot name.
+	Region     string `json:"region"`
+	RegionName string `json:"region_name"`
 }
 
 func (s *apiSession) statusLayoutList(ctx context.Context) ([]statusLayoutBox, error) {
@@ -223,7 +231,7 @@ func statusLayout(w io.Writer, consoleFlag string) error {
 // column widths would drift the heading away from what was reviewed the
 // moment any cell is wider than its header word.
 func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
-	type line struct{ box, host, layout, size, egress, reason string }
+	type line struct{ box, region, host, layout, size, egress, reason string }
 	pending := false
 	var lines []line
 	for _, b := range boxes {
@@ -257,7 +265,13 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 			if strings.Contains(size, ">") {
 				pending = true
 			}
-			lines = append(lines, line{name, r.Host, r.Layout, size, egressCell(r.Egress), reason})
+			// REGION (region labels §5 row 23): the console's label, else
+			// its code, else this table's dash.
+			region := placeOr(b.RegionName, b.Region)
+			if region == "" {
+				region = "-"
+			}
+			lines = append(lines, line{name, region, r.Host, r.Layout, size, egressCell(r.Egress), reason})
 		}
 	}
 	if len(lines) == 0 {
@@ -276,7 +290,7 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 		if reason == "" {
 			reason = "-"
 		}
-		fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s\n", l.box, l.host, l.layout, l.size, l.egress, reason)
+		fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s  %s\n", l.box, l.region, l.host, l.layout, l.size, l.egress, reason)
 	}
 	// A size cell "in>want" is a new size waiting for a cold start (a
 	// populated slice is not shrunk live, and under host claims no size
@@ -363,4 +377,10 @@ func memCell(v *int64) string {
 		return fmt.Sprintf("%.0fKB", b/(1<<10))
 	}
 	return fmt.Sprintf("%.0fB", b)
+}
+
+// statusRegionCell is the REGION column (region labels §5 rows 22 and 23):
+// the console's label, else its code, else a dash (an older console).
+func statusRegionCell(code, name string) string {
+	return dashIfEmpty(placeOr(name, code))
 }

@@ -20,6 +20,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/carlosframework/platform/internal/perf"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -39,6 +40,10 @@ type AppView struct {
 	// Production is the app's production-flag state (release.ProductionFlag)
 	// as the console shows it — see ProductionView.
 	Production ProductionView
+	// routeFleet is the first fleet placement among this app's rows in the
+	// console box's registry (fleetFromRoutes): appPlacement's legacy
+	// fallback, folded from the listing Assemble already made.
+	routeFleet string
 	// RouteAccount is the account the app's ROUTES say it belongs to, when
 	// that disagrees with the account whose page this is; "" when they agree
 	// or there are no routes. It is the first mismatched account (kept for
@@ -336,6 +341,12 @@ type RouteView struct {
 	// Provisioned mirrors registry.Route.Provisioned: minted from a bucket
 	// instance record, so the activator runs its process by construction.
 	Provisioned bool
+	// Region is where this row runs, as the labels show it (region labels
+	// spec §3.1): from the instance record when the row has one, else from
+	// the registry row. Moving is the record's move phrase (§3.3), "" with
+	// no move. Both are zero on a view assembled without a remote source.
+	Region regionlabel.Label
+	Moving string
 
 	// remote marks a row built from a bucket instance record whose route is
 	// on another box (remoteinstances.go), not from the console box's own
@@ -599,7 +610,7 @@ func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.
 		// assembleOverview leans on that to account-filter domain rows
 		// (DomainView carries no account of its own). Splitting these
 		// appends apart breaks that join silently.
-		byApp[rt.App] = append(byApp[rt.App], RouteView{
+		rv := RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
 			Platform:    rt.Platform,
@@ -608,7 +619,13 @@ func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.
 			Caps:        capsFor,
 			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned,
 			Restartable: release.Adoptable(rt),
-		})
+		}
+		if remote != nil && remote.labels {
+			// The row's own label; addRemoteRows replaces it with the
+			// record's, which also carries a move.
+			rv.Region = regionlabel.ForRoute(rt, remote.home, remote.names)
+		}
+		byApp[rt.App] = append(byApp[rt.App], rv)
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, dns))
 	}
 	now := time.Now()
@@ -651,6 +668,7 @@ func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.
 			// Ladder from the corrected Channels once it has one.
 			Ladder:     assembleLadder(channels, byApp[app], nil, now),
 			Production: pv,
+			routeFleet: fleetFromRoutes(routes, acct, app),
 		})
 	}
 	return out, nil
@@ -691,10 +709,20 @@ func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]b
 			// hostname left samples under the same unit name.
 			if i, ok := ownLocal[rec.Host]; ok {
 				routes[i].since, routes[i].bounded = rec.CreatedAt, true
+				if remote.labels {
+					// The record says where the instance is, and carries
+					// its move.
+					routes[i].Region = regionlabel.ForRecord(rec, remote.home, remote.names)
+					routes[i].Moving = regionlabel.MovePhrase(rec, remote.home, remote.names)
+				}
 			}
 			continue
 		}
 		rv, dv := remoteRoute(rec, facts.host(rec), facts, acct, dns)
+		if remote.labels {
+			rv.Region = regionlabel.ForRecord(rec, remote.home, remote.names)
+			rv.Moving = regionlabel.MovePhrase(rec, remote.home, remote.names)
+		}
 		routes = append(routes, rv)
 		domains = append(domains, dv)
 		added = true

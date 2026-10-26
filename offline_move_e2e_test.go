@@ -30,6 +30,8 @@ type offlineE2E struct {
 	rel  release.Store
 	run  func(c context.Context, args ...string) (int, string)
 	put  func(id, box, role, phase string, edit func(*moves.OfflineReport))
+	// srv is the real console, for a test that reads its region names.
+	srv *console.Server
 }
 
 func newOfflineE2E(t *testing.T, caps []string) *offlineE2E {
@@ -156,7 +158,7 @@ func newOfflineE2E(t *testing.T, caps []string) *offlineE2E {
 		}
 	}
 
-	return &offlineE2E{host: host, rel: rel, run: run, put: put}
+	return &offlineE2E{host: host, rel: rel, run: run, put: put, srv: srv}
 }
 
 // TestMoveOfflineAgainstTheRealDoors drives `carlos move offline start` and
@@ -344,4 +346,40 @@ func TestMoveOfflineStageAgainstTheRealDoors(t *testing.T) {
 	if rec := record(); rec.Move != nil || rec.LastMove == nil || rec.LastMove.Outcome != provision.OfflineOutcomeAborted || rec.LastMove.OfflineS != 0 {
 		t.Fatalf("after finish: %+v %+v", rec.Move, rec.LastMove)
 	}
+}
+
+// TestMoveOfflineNamesRegionsThroughTheRealDoors (spec rev 5 §5 row 26;
+// Astra plan finding 4): with the real console's name map read, the CLI's
+// own sentence and the console's waiting sentence, which the CLI prints as
+// the console wrote it, both name the regions by label.
+func TestMoveOfflineNamesRegionsThroughTheRealDoors(t *testing.T) {
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-1"})
+	ctx := context.Background()
+	if !e.srv.LoadRegionNames(ctx) {
+		t.Fatal("the console did not read its region names")
+	}
+	ctxStart, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		e.run(ctxStart, "start", "--to", "uk") // waits for the source box; stopped below
+		close(done)
+	}()
+	moved := false
+	for deadline := time.Now().Add(20 * time.Second); !moved && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		rec, err := provision.GetRecord(ctx, e.rel, release.OpsAccount, "shop", e.host)
+		moved = err == nil && rec.Move != nil
+	}
+	if !moved {
+		t.Fatal("start never moved the record")
+	}
+	code, out := e.run(ctx, "status")
+	if code != 0 {
+		t.Fatalf("status exit %d:\n%s", code, out)
+	}
+	wantLines(t, out,
+		"Moving "+e.host+" from Dublin (ie) to London (uk).",
+		"Waiting for ie-box in Dublin (ie) to confirm it has stopped "+e.host+". "+e.host+" is offline.")
+	cancel()
+	<-done
 }

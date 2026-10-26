@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -91,5 +92,18 @@ func TestPlaceNamesMatchApprovedRecord(t *testing.T) {
 	}
 	if len(seen) != 34 {
 		t.Errorf("%d C23 entries in the record, want 34", len(seen))
+	}
+}
+
+func TestAWSRegionCodesIsTheTable(t *testing.T) {
+	t.Parallel()
+	codes := AWSRegionCodes()
+	if len(codes) != len(awsRegions) || !slices.IsSorted(codes) {
+		t.Fatalf("AWSRegionCodes = %v: want every one of the table's %d codes, sorted", codes, len(awsRegions))
+	}
+	for _, c := range codes {
+		if _, ok := LookupAWSRegion(c); !ok {
+			t.Errorf("%s is listed but not in the table", c)
+		}
 	}
 }

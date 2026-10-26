@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1910,5 +1911,74 @@ func TestMoveOfflineAbortStaged(t *testing.T) {
 	}
 	if c.posted("/finish") != 0 {
 		t.Error("abort ran finish by itself")
+	}
+}
+
+// TestMoveLinesNameRegionsByLabel: surface 25. Labels in every sentence,
+// the request still sends the code.
+func TestMoveLinesNameRegionsByLabel(t *testing.T) {
+	named := func(f frame) frame {
+		f["target_name"] = "London (uk)"
+		if d, ok := f["detail"].(frame); ok {
+			d["from_name"], d["to_name"] = "Dublin (ie)", "London (uk)"
+		}
+		return f
+	}
+	done := none(outcome(tMoveID, "done", 41.2))
+	done["detail"].(frame)["region"] = "uk"
+	c := &fakeMoveConsole{frames: []frame{
+		none(nil),
+		named(inFlight("preparing", nil, nil)),
+		named(inFlight("cutting", frame{"cut_phase": "stopping", "cut_budget_s": 45}, nil)),
+		named(inFlight("committed", frame{"cut_phase": "flipped"}, nil)),
+		done,
+	}}
+	code, out := runMoveAgainst(t, c, "--host", tHost, "--to", "uk")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	wantLines(t, out,
+		"Moving "+tHost+" from Dublin (ie) to London (uk).",
+		"London (uk) is ready. Starting the cut. "+tHost+" will be offline for about 45 seconds.",
+		"Stopped in Dublin (ie). Starting in London (uk).",
+		"Moved. "+tHost+" is served from London (uk). It was offline for 41 seconds.")
+	if m := c.mutations(); len(m) != 1 || m[0] != "POST "+tMovePth+` {"cut":"auto","region":"uk"}` {
+		t.Fatalf("the request must carry the code: %q", m)
+	}
+}
+
+// TestMoveOfflineLinesNameRegionsByLabel: surface 26, Review Focus 3.
+func TestMoveOfflineLinesNameRegionsByLabel(t *testing.T) {
+	named := func(f frame) frame { f["from_name"], f["to_name"] = "Dublin (ie)", "London (uk)"; return f }
+	c := &fakeOfflineConsole{gets: []frame{named(offView("offline-sealed", frame{"next": "flip"}))}}
+	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != "Moving "+oHost+" from Dublin (ie) to London (uk).\n"+
+		"Copied and checked. Run carlos move offline flip --host "+oHost+" to start it in London (uk).\n" {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	// Staged, ready to start: the prose names the label, the command keeps
+	// the code an operator pastes.
+	c = &fakeOfflineConsole{gets: []frame{named(offView("offline-staging", frame{"next": "start"}))}}
+	_, out := runOfflineAgainst(t, c, "status")
+	wantLines(t, out,
+		"Staging "+oHost+" in London (uk). "+oHost+" keeps serving while the data is copied.",
+		oHost+" keeps serving. Run carlos move offline start --host "+oHost+" --to uk when you are ready to take it offline.")
+	// No bare code in prose, in any state: once the labels, the box name
+	// and --to's value are taken out, no "ie" or "uk" is left.
+	bare := regexp.MustCompile(`\b(ie|uk)\b`)
+	strip := strings.NewReplacer("Dublin (ie)", "", "London (uk)", "", "--to uk", "", "ie-box", "")
+	for _, state := range []string{"offline-stopping", "offline-sealing", "offline-landing", "offline-landed", "offline-reverting"} {
+		c = &fakeOfflineConsole{gets: []frame{named(offView(state, frame{"next": map[string]string{
+			"offline-stopping": "seal", "offline-landed": "open", "offline-reverting": "finish"}[state]}))}}
+		_, out := runOfflineAgainst(t, c, "status")
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if m := bare.FindString(strip.Replace(line)); m != "" {
+				t.Errorf("%s: a bare code in prose: %q", state, line)
+			}
+		}
+	}
+	// An older console: today's bytes (TestMoveOfflineStatus's oStarting).
+	c = &fakeOfflineConsole{gets: []frame{offView("offline-sealed", frame{"next": "flip"})}}
+	if _, out := runOfflineAgainst(t, c, "status"); !strings.HasPrefix(out, oStarting+"\n"+oCopied+"\n") {
+		t.Fatalf("older console:\n%s", out)
 	}
 }

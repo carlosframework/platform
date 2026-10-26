@@ -9,11 +9,12 @@
 </div>
 <div class="tablewrap">
 <table>
-  <tr><th scope="col">App</th><th scope="col">Running at</th><th scope="col">Health</th><th scope="col">{{$.StatusCopy.ObservedLabel}}</th></tr>
+  <tr><th scope="col">App</th><th scope="col">Running at</th><th scope="col">{{$.RegionCopy.PickerLabel}}</th><th scope="col">Health</th><th scope="col">{{$.StatusCopy.ObservedLabel}}</th></tr>
   {{range .Apps}}
   <tr>
     <td><a href="{{$.Nav}}/apps/{{.App}}">{{.App}}</a></td>
     <td>{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
+    <td>{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
     <td><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
     <td>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
   </tr>

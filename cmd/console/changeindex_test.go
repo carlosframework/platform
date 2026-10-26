@@ -33,8 +33,9 @@ func TestChangeIndexArming(t *testing.T) {
 		{"read", true, false},
 		{"read", false, true},
 	} {
-		if got := armChangeIndex(env(c.val), c.hostClaim, ds) != nil; got != c.armed {
-			t.Errorf("CARLOS_CHANGE_INDEX=%q host claim %v: armed %v, want %v", c.val, c.hostClaim, got, c.armed)
+		v, w := armChangeIndex(env(c.val), c.hostClaim, ds)
+		if got := v != nil; got != c.armed || (w != nil) != c.armed {
+			t.Errorf("CARLOS_CHANGE_INDEX=%q host claim %v: armed view %v, watch %v, want both %v", c.val, c.hostClaim, got, w != nil, c.armed)
 		}
 	}
 }
@@ -44,7 +45,7 @@ func TestRecordViewBackstopRebuildsAtStart(t *testing.T) {
 	t.Parallel()
 	ds := release.NewDirStore(t.TempDir())
 	ds.EnableChangeIndex()
-	v := armChangeIndex(func(string) string { return "read" }, false, ds)
+	v, _ := armChangeIndex(func(string) string { return "read" }, false, ds)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { recordViewBackstopLoop(ctx, v); close(done) }()

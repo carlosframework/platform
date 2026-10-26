@@ -65,7 +65,8 @@ func TestPrintStatusLayoutRendersSortedAndMarksStale(t *testing.T) {
 	printStatusLayout(&buf, boxes)
 	out := buf.String()
 
-	if !strings.Contains(out, "BOX  HOST  LAYOUT  SIZE  EGRESS  REASON") {
+	// REGION joined the heading with the region labels (RL-C1).
+	if !strings.Contains(out, "BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON") {
 		t.Fatalf("missing the approved heading:\n%s", out)
 	}
 	if !strings.Contains(out, "alpha (stale)") {
@@ -175,11 +176,11 @@ func TestStatusLayoutShowsEgress(t *testing.T) {
 	printStatusLayout(&buf, boxes)
 	out := buf.String()
 	for _, want := range []string{
-		"BOX  HOST  LAYOUT  SIZE  EGRESS  REASON\n",
-		"ie-1  shop-a.example.com  nested  -  !10.0.5.20,fd00:5::20  -\n",
-		"ie-1  shop-b.example.com  foreign  -  10.0.5.20 !refused  db and socket are neither default; egress: 10.0.5.1: an address of this box\n",
-		"ie-1  shop-c.example.com  nested  -  - !box not wholly nested  egress: flat row shop-d.example.com\n",
-		"ie-1  shop-d.example.com  flat  -  -  -\n",
+		"BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON\n",
+		"ie-1  -  shop-a.example.com  nested  -  !10.0.5.20,fd00:5::20  -\n",
+		"ie-1  -  shop-b.example.com  foreign  -  10.0.5.20 !refused  db and socket are neither default; egress: 10.0.5.1: an address of this box\n",
+		"ie-1  -  shop-c.example.com  nested  -  - !box not wholly nested  egress: flat row shop-d.example.com\n",
+		"ie-1  -  shop-d.example.com  flat  -  -  -\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -224,7 +225,9 @@ func TestPrintStatusLayoutSaysNestedByDefaultAndWhyNot(t *testing.T) {
 	var buf bytes.Buffer
 	printStatusLayout(&buf, boxes)
 	out := buf.String()
-	if !strings.Contains(out, "kass-1 (nested by default)  a.example.com  nested") {
+	// These boxes carry no region (an older console): the REGION cell is
+	// the table's dash.
+	if !strings.Contains(out, "kass-1 (nested by default)  -  a.example.com  nested") {
 		t.Errorf("nested by default not marked on the box:\n%s", out)
 	}
 	if !strings.Contains(out, "kass-2 is not nested by default: isolation not ready: probe: pid1 fail") {
@@ -255,15 +258,15 @@ func TestStatusLayoutShowsSize(t *testing.T) {
 	var buf bytes.Buffer
 	printStatusLayout(&buf, boxes)
 	out := buf.String()
-	if !strings.HasPrefix(out, "BOX  HOST  LAYOUT  SIZE  EGRESS  REASON\n") {
+	if !strings.HasPrefix(out, "BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON\n") {
 		t.Fatalf("heading is not the draft, byte for byte:\n%s", out)
 	}
 	for _, want := range []string{
-		"ie-1  shop-a.example.com  nested  large  -  ",
-		"ie-1  shop-b.example.com  nested  large>small  -  ",
-		"ie-1  shop-c.example.com  nested  swap  -  ",
-		"ie-1  shop-d.example.com  flat  -  -  ",
-		"ie-2  shop-e.example.com  nested  standard>xlarge  -  ",
+		"ie-1  -  shop-a.example.com  nested  large  -  ",
+		"ie-1  -  shop-b.example.com  nested  large>small  -  ",
+		"ie-1  -  shop-c.example.com  nested  swap  -  ",
+		"ie-1  -  shop-d.example.com  flat  -  -  ",
+		"ie-2  -  shop-e.example.com  nested  standard>xlarge  -  ",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
