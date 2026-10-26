@@ -48,8 +48,8 @@ func TestInstanceDoorsCarryLabels(t *testing.T) {
 	for _, r := range list.Instances {
 		got[r.Host] = [3]string{r.Region, r.RegionName, r.MovePhrase}
 	}
-	if status != http.StatusOK || got[remoteHost] != [3]string{"uk", "London (uk)", "moving to Sydney (au)"} ||
-		got[localHost] != [3]string{"ie", "Dublin (ie)", ""} {
+	if status != http.StatusOK || got[remoteHost] != [3]string{"uk", "London (UK)", "moving to Sydney (AU)"} ||
+		got[localHost] != [3]string{"ie", "Dublin (IE)", ""} {
 		t.Fatalf("list = %d %v", status, got)
 	}
 	status, _, body = rawReq(t, http.MethodGet, instancesURL(tb.fx, tb.sqid, "shop")+"/"+remoteHost, tb.token, "")
@@ -58,7 +58,7 @@ func TestInstanceDoorsCarryLabels(t *testing.T) {
 		MovePhrase string `json:"move_phrase"`
 	}
 	decode(t, body, &one)
-	if status != http.StatusOK || one.RegionName != "London (uk)" || one.MovePhrase != "moving to Sydney (au)" {
+	if status != http.StatusOK || one.RegionName != "London (UK)" || one.MovePhrase != "moving to Sydney (AU)" {
 		t.Fatalf("get = %d %+v", status, one)
 	}
 
@@ -72,7 +72,7 @@ func TestInstanceDoorsCarryLabels(t *testing.T) {
 		RegionLabel string `json:"region_label"`
 	}
 	decode(t, body, &created)
-	if status != http.StatusCreated || created.RegionName == "" || created.RegionLabel != "London (uk)" {
+	if status != http.StatusCreated || created.RegionName == "" || created.RegionLabel != "London (UK)" {
 		t.Fatalf("create = %d %s", status, body)
 	}
 }
@@ -85,7 +85,7 @@ func TestAppDoorsCarryLabels(t *testing.T) {
 	// /regions: a label per entry, and app_default's.
 	_, res := getJSON(t, tb.fx.ts.URL+"/api/cli/apps/"+tb.sqid+"/shop/regions", tb.token)
 	d, _ := res["app_default"].(map[string]any)
-	if d["label"] != "Dublin (ie)" || d["region"] != "ie" {
+	if d["label"] != "Dublin (IE)" || d["region"] != "ie" {
 		t.Fatalf("app_default = %v", d)
 	}
 	labels := map[string]any{}
@@ -93,13 +93,13 @@ func TestAppDoorsCarryLabels(t *testing.T) {
 		m := e.(map[string]any)
 		labels[m["code"].(string)] = m["label"]
 	}
-	if labels["ie"] != "Dublin (ie)" || labels["uk"] != "London (uk)" {
+	if labels["ie"] != "Dublin (IE)" || labels["uk"] != "London (UK)" {
 		t.Fatalf("regions = %v", labels)
 	}
 
 	// /new: region_label beside region_name.
 	_, created := postJSON(t, newAppURL(tb.fx), map[string]string{"name": "cart"}, tb.token)
-	if created["region_label"] != "Dublin (ie)" {
+	if created["region_label"] != "Dublin (IE)" {
 		t.Fatalf("/new = %v", created)
 	}
 
@@ -109,7 +109,7 @@ func TestAppDoorsCarryLabels(t *testing.T) {
 	for _, e := range rres["routes"].([]any) {
 		m := e.(map[string]any)
 		if m["host"] == localHost {
-			found = m["region"] == "ie" && m["region_name"] == "Dublin (ie)"
+			found = m["region"] == "ie" && m["region_name"] == "Dublin (IE)"
 		}
 	}
 	if !found {
@@ -153,7 +153,7 @@ func TestAppListCarriesStoredRegions(t *testing.T) {
 	}
 	cs.reset()
 	rows := listApps()
-	if rows["shop"]["region_name"] != "Dublin (ie)" || rows["shop"]["region"] != "ie" ||
+	if rows["shop"]["region_name"] != "Dublin (IE)" || rows["shop"]["region"] != "ie" ||
 		rows["legacy"]["region_name"] != "fleet private" || rows["legacy"]["region"] != "fleet/private" {
 		t.Fatalf("/list = %v", rows)
 	}
@@ -226,7 +226,7 @@ func TestSidecarListCarriesLabels(t *testing.T) {
 		} `json:"sidecars"`
 	}
 	decode(t, body, &list)
-	if len(list.Sidecars) != 1 || list.Sidecars[0].RegionName != "London (uk)" {
+	if len(list.Sidecars) != 1 || list.Sidecars[0].RegionName != "London (UK)" {
 		t.Fatalf("sidecars = %s", body)
 	}
 }
@@ -280,26 +280,26 @@ func TestMoveViewsCarryLabels(t *testing.T) {
 		fx.srv.cfg.MovesEnabled = true
 		defer func() { fx.srv.cfg.MovesEnabled = false }()
 		code, flat := getJSON(t, base, token)
-		if code != http.StatusOK || flat["target"] != "au" || flat["target_name"] != "Sydney (au)" {
+		if code != http.StatusOK || flat["target"] != "au" || flat["target_name"] != "Sydney (AU)" {
 			t.Fatalf("flat = %d %v", code, flat)
 		}
 		code, det := getJSON(t, base+"?detail=1", token)
 		d, _ := det["detail"].(map[string]any)
-		if code != http.StatusOK || d["from"] != "uk" || d["from_name"] != "London (uk)" || d["to_name"] != "Sydney (au)" {
+		if code != http.StatusOK || d["from"] != "uk" || d["from_name"] != "London (UK)" || d["to_name"] != "Sydney (AU)" {
 			t.Fatalf("detail = %d %v", code, det)
 		}
 	})
 	t.Run("offline", func(t *testing.T) {
 		code, off := getJSON(t, base+"/offline", token)
 		if code != http.StatusOK || off["from"] != "uk" || off["to"] != "au" ||
-			off["from_name"] != "London (uk)" || off["to_name"] != "Sydney (au)" {
+			off["from_name"] != "London (UK)" || off["to_name"] != "Sydney (AU)" {
 			t.Fatalf("offline = %d %v", code, off)
 		}
 		// Stopping waits for the seal: the sentence names the source region,
 		// whichever check it stops at ("no eligible box in <from> ..." or
 		// "Waiting for <box> in <from> ..."), by its label.
 		w, _ := off["waiting"].(string)
-		if !strings.Contains(w, "London (uk)") || strings.Contains(w, " in uk ") {
+		if !strings.Contains(w, "London (UK)") || strings.Contains(w, " in uk ") {
 			t.Fatalf("waiting = %q, want the source's label", w)
 		}
 	})
@@ -315,7 +315,7 @@ func TestDBDoorsCarryLabels(t *testing.T) {
 	status, _, body := rawReq(t, http.MethodGet, fx.listURL(), fx.member, "")
 	var marker dbdoor.ForwardBody
 	decode(t, body, &marker)
-	if status != http.StatusConflict || marker.Region != "uk" || marker.RegionName != "London (uk)" ||
+	if status != http.StatusConflict || marker.Region != "uk" || marker.RegionName != "London (UK)" ||
 		marker.Error != fmt.Sprintf(dbfUpdateCarlos, dbfHost, "uk") {
 		t.Fatalf("marker = %d %s", status, body)
 	}
@@ -328,7 +328,7 @@ func TestDBDoorsCarryLabels(t *testing.T) {
 	var refusal map[string]string
 	decode(t, string(raw), &refusal)
 	if res.StatusCode != http.StatusConflict || refusal["error"] != fmt.Sprintf(dbfMoving, "moving.example.com") ||
-		refusal["from_name"] != "London (uk)" || refusal["to_name"] != "ie" {
+		refusal["from_name"] != "London (UK)" || refusal["to_name"] != "ie" {
 		t.Fatalf("moving refusal = %d %v", res.StatusCode, refusal)
 	}
 	// A legacy journal (no id) names no endpoints.
@@ -361,7 +361,7 @@ func TestStatusDoorsCarryLabels(t *testing.T) {
 	for _, e := range inst["instances"].([]any) {
 		m := e.(map[string]any)
 		if m["box"] == status.Label("box-b") {
-			ok = m["region"] == "uk" && m["region_name"] == "London (uk)"
+			ok = m["region"] == "uk" && m["region_name"] == "London (UK)"
 		}
 	}
 	if !ok {
@@ -372,7 +372,7 @@ func TestStatusDoorsCarryLabels(t *testing.T) {
 	for _, e := range lay["boxes"].([]any) {
 		m := e.(map[string]any)
 		if m["box"] == status.Label("box-b") {
-			ok = m["region"] == "uk" && m["region_name"] == "London (uk)"
+			ok = m["region"] == "uk" && m["region_name"] == "London (UK)"
 		}
 	}
 	if !ok {

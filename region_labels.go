@@ -7,7 +7,7 @@ import (
 
 // The region labels (spec docs/superpowers/specs/2026-10-25-region-labels-design.md,
 // §5 surfaces 15 to 30): the CLI prints the label the console sends,
-// "London (uk)", and what it printed before when the console sends none.
+// "London (UK)", and what it printed before when the console sends none.
 
 // placeMaxBytes bounds a label the CLI will print: a city, a code and a
 // move phrase fit many times over.

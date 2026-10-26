@@ -69,24 +69,24 @@ func TestMovePhraseByClass(t *testing.T) {
 		return r
 	}
 	for state, want := range map[string]string{
-		provision.MovePreparing:    "moving to Sydney (au)",
-		provision.MoveReady:        "moving to Sydney (au)",
-		provision.MoveCutting:      "moving to Sydney (au)",
-		provision.OfflineStaging:   "moving to Sydney (au)",
-		provision.OfflineStopping:  "moving to Sydney (au)",
-		provision.OfflineSealing:   "moving to Sydney (au)",
-		provision.OfflineSealed:    "moving to Sydney (au)",
-		provision.MoveLanding:      "arriving from London (uk)",
-		provision.MoveCommitted:    "arriving from London (uk)",
-		provision.OfflineLanding:   "arriving from London (uk)",
-		provision.OfflineLanded:    "arriving from London (uk)",
-		provision.OfflineOpen:      "arriving from London (uk)",
-		provision.OfflineFinishing: "arriving from London (uk)",
-		provision.MoveAborting:     "returning from Sydney (au)",
-		provision.MoveReverting:    "returning from Sydney (au)",
-		provision.MoveRollingBack:  "returning from Sydney (au)",
-		provision.MoveStuck:        "returning from Sydney (au)",
-		provision.OfflineReverting: "returning from Sydney (au)",
+		provision.MovePreparing:    "moving to Sydney (AU)",
+		provision.MoveReady:        "moving to Sydney (AU)",
+		provision.MoveCutting:      "moving to Sydney (AU)",
+		provision.OfflineStaging:   "moving to Sydney (AU)",
+		provision.OfflineStopping:  "moving to Sydney (AU)",
+		provision.OfflineSealing:   "moving to Sydney (AU)",
+		provision.OfflineSealed:    "moving to Sydney (AU)",
+		provision.MoveLanding:      "arriving from London (UK)",
+		provision.MoveCommitted:    "arriving from London (UK)",
+		provision.OfflineLanding:   "arriving from London (UK)",
+		provision.OfflineLanded:    "arriving from London (UK)",
+		provision.OfflineOpen:      "arriving from London (UK)",
+		provision.OfflineFinishing: "arriving from London (UK)",
+		provision.MoveAborting:     "returning from Sydney (AU)",
+		provision.MoveReverting:    "returning from Sydney (AU)",
+		provision.MoveRollingBack:  "returning from Sydney (AU)",
+		provision.MoveStuck:        "returning from Sydney (AU)",
+		provision.OfflineReverting: "returning from Sydney (AU)",
 		"a-state-from-a-newer-box": "",
 	} {
 		if got := MovePhrase(at(state), "ie", n); got != want {
@@ -108,19 +108,19 @@ func TestMovePhraseFollowsTheFlip(t *testing.T) {
 	r := rec("uk", "", "")
 	const id = "mv_abcdefghijklmnopqrstuvwxyz"
 	r.Move = &provision.MoveState{Kind: provision.MoveKindOffline, ID: id, From: "uk", To: "au", State: provision.OfflineSealed}
-	if got := ForRecord(r, "ie", n).Text + ", " + MovePhrase(r, "ie", n); got != "London (uk), moving to Sydney (au)" {
+	if got := ForRecord(r, "ie", n).Text + ", " + MovePhrase(r, "ie", n); got != "London (UK), moving to Sydney (AU)" {
 		t.Fatalf("sealed: %q", got)
 	}
 	if err := provision.OfflineFlip(id)(&r); err != nil {
 		t.Fatal(err)
 	}
-	if got := ForRecord(r, "ie", n).Text + ", " + MovePhrase(r, "ie", n); got != "Sydney (au), arriving from London (uk)" {
+	if got := ForRecord(r, "ie", n).Text + ", " + MovePhrase(r, "ie", n); got != "Sydney (AU), arriving from London (UK)" {
 		t.Fatalf("flipped: %q", got)
 	}
 	if err := provision.OfflineAbort(id)(&r); err != nil {
 		t.Fatal(err)
 	}
-	if got := ForRecord(r, "ie", n).Text + ", " + MovePhrase(r, "ie", n); got != "London (uk), returning from Sydney (au)" {
+	if got := ForRecord(r, "ie", n).Text + ", " + MovePhrase(r, "ie", n); got != "London (UK), returning from Sydney (AU)" {
 		t.Fatalf("aborted landing: %q", got)
 	}
 }

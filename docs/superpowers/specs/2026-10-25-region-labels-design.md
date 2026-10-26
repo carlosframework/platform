@@ -67,7 +67,7 @@ func ForCode(code, home string, n Names) Label
 | a named pool and the everywhere class | `pool <name>` |
 | the everywhere class, no pool, not a fleet (`provision.ServedEverywhere(rec)` for records; `everywhereRoute` for registry-only rows) | `every region` |
 | `""` with no home named | `the home region` |
-| a code whose AWS region the table knows | `<place> (<code>)` |
+| a code whose AWS region the table knows | `<place> (<CODE>)`, the code in upper case: "London (UK)" (Paul, 2026-10-26) |
 | any other code | `<code>` |
 
 A named pool that is not of the everywhere class keeps its region label: the pool narrows which boxes, the region still says where. `<place>` is the C23 place after its last " · ", or the whole place. Pickers keep the full C23 place.

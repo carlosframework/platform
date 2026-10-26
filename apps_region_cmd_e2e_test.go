@@ -117,14 +117,14 @@ func TestAppsRegionThroughTheConsole(t *testing.T) {
 	before := "home1." + labelsDomain
 	e.out(t, runInstancesCreate, "-app", "shop", "-account", "ops", "-host", before)
 
-	if got := e.out(t, runAppsRegion, "--app", "shop", "--account", "ops"); got != "shop's region is Dublin (ie). for apps not using a pool, new instances start there; pooled apps start new instances in the home region\n" {
+	if got := e.out(t, runAppsRegion, "--app", "shop", "--account", "ops"); got != "shop's region is Dublin (IE). for apps not using a pool, new instances start there; pooled apps start new instances in the home region\n" {
 		t.Fatalf("apps region:\n%q", got)
 	}
 	got := e.out(t, runAppsRegion, "--app", "shop", "--account", "ops", "--set", "uk")
-	if !strings.HasSuffix(got, "shop's region changed from Dublin (ie) to London (uk). new instances start in London (uk). existing instances stay where they are.\n") {
+	if !strings.HasSuffix(got, "shop's region changed from Dublin (IE) to London (UK). new instances start in London (UK). existing instances stay where they are.\n") {
 		t.Fatalf("apps region --set:\n%q", got)
 	}
-	if got := e.out(t, runAppsRegion, "--app", "shop", "--account", "ops", "--set", "uk"); !strings.HasSuffix(got, "shop's region is already London (uk). nothing changed.\n") {
+	if got := e.out(t, runAppsRegion, "--app", "shop", "--account", "ops", "--set", "uk"); !strings.HasSuffix(got, "shop's region is already London (UK). nothing changed.\n") {
 		t.Fatalf("apps region --set again:\n%q", got)
 	}
 
@@ -134,14 +134,14 @@ func TestAppsRegionThroughTheConsole(t *testing.T) {
 	}
 	after := "new1." + labelsDomain
 	if got := e.out(t, runInstancesCreate, "-app", "shop", "-account", "ops", "-host", after); !strings.Contains(got,
-		"created instance "+after+" (channel beta, London (uk))") {
+		"created instance "+after+" (channel beta, London (UK))") {
 		t.Fatalf("instances create after the change:\n%s", got)
 	}
 	rec, err = provision.GetRecord(ctx, e.rel, release.OpsAccount, "shop", after)
 	if err != nil || rec.Region != "uk" {
 		t.Fatalf("the new instance has region %q (%v), want uk", rec.Region, err)
 	}
-	if apps := e.out(t, runAppsList, "--account", "ops"); !strings.Contains(apps, "London (uk)") {
+	if apps := e.out(t, runAppsList, "--account", "ops"); !strings.Contains(apps, "London (UK)") {
 		t.Fatalf("apps list after the change:\n%s", apps)
 	}
 }

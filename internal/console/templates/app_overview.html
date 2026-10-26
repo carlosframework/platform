@@ -35,7 +35,7 @@
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>Resources</h2>
     <p class="tile-value">{{pct .CPUSum}} · {{bytesOrDash .MemSum}}</p>
-    <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the copies responding{{else if .MetricsUnavailable}}no data right now{{else}}no recent data{{end}}</p>
+    <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the copies responding{{else if .ResourcesUnavailable}}no data right now{{else}}no recent data{{end}}</p>
   </a>
   {{/* Sizes come from the routes, not the metrics sweep: a sleeping copy's
        database is still on disk. Hidden for apps that run nothing. */}}

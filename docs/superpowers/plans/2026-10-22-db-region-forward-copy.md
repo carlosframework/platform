@@ -31,7 +31,7 @@ Placeholders: `<host>` the instance's hostname; `<region>` a placement code
 such as uk; `<size>` and `<cap>` byte sizes as the CLI prints them; `<n>` a
 count of bytes; `<sha>` the first 16 hex digits of a SHA-256; `<time>` an
 RFC 3339 time; `<place>` the region as the console labels it, such as
-London (uk), or `region <code>` from an older console (region labels,
+London (UK), or `region <code>` from an older console (region labels,
 2026-10-26).
 
 Region labels (2026-10-26): the CLI rows DBF-3, 4, 5, 8, 11, 12, 13, 17, 18,
@@ -89,3 +89,7 @@ DBF-23 replaces DBF-30 on the CLI page; DBF-30 stays here, approved, and leaves 
 |---|---|---|---|
 | DBF-30 | docs/site/cli.md | If the app has more than one instance, name one with `--instance`. Only sleeping instances have a database copy. An instance on your own fleet or in a pool cannot be read this way, and the command says which.\n\nWhen an instance keeps its data in a different region from the console's, `carlos db query` runs in that region. A server there restores the copy, runs your query and sends back only the rows. The rows are encrypted for your terminal on the way, so nothing in between can read them, and nothing is printed until all of them have arrived and been checked. In that region, the copy can be at most 2 GB once restored, the query runs for at most 5 minutes, and the rows can total at most 64 MB. `carlos db pull` cannot fetch a copy from another region yet. | approved |
 | DBF-31 | docs/site/cli.md | `carlos system db-worker` runs on platform boxes only. systemd starts it for each forwarded database query. You never run it yourself. | approved |
+
+Label case (2026-10-26): `<place>` shows its code in upper case, "London
+(UK)", by Paul's direct ruling (branch label-case-running-tile). The code
+stays lower case wherever it is a value (`--region uk`, JSON `region`).

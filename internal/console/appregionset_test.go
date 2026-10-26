@@ -188,7 +188,7 @@ func TestAppRegionSetAuthorization(t *testing.T) {
 		t.Fatalf("refused callers audited %d rows", len(evs))
 	}
 	// A member may read the region; another account may not.
-	if st, out := fx.get(t, member, "shop"); st != http.StatusOK || decodeRegionView(t, out).Label != "Dublin (ie)" {
+	if st, out := fx.get(t, member, "shop"); st != http.StatusOK || decodeRegionView(t, out).Label != "Dublin (IE)" {
 		t.Fatalf("member GET = %d %s", st, out)
 	}
 	if st, out := fx.get(t, other, "shop"); st != http.StatusNotFound || out != bare {
@@ -237,7 +237,7 @@ func TestAppRegionSetWritesOnlyTheRowAndAudits(t *testing.T) {
 		t.Fatalf("set = %d %s", st, out)
 	}
 	v := decodeRegionView(t, out)
-	if v.Previous != "ie" || v.PreviousLabel != "Dublin (ie)" || v.Label != "London (uk)" {
+	if v.Previous != "ie" || v.PreviousLabel != "Dublin (IE)" || v.Label != "London (UK)" {
 		t.Fatalf("reply = %+v", v)
 	}
 	if after := bucketSnapshot(t, fx.rel); !equalSnapshots(before, after) {
@@ -248,12 +248,12 @@ func TestAppRegionSetWritesOnlyTheRowAndAudits(t *testing.T) {
 		t.Fatalf("the existing instance's region is %q (%v), want it unchanged", rec.Region, err)
 	}
 	evs := fx.regionEvents(t, "shop")
-	if len(evs) != 1 || evs[0].Detail != "changed shop's region from Dublin (ie) to London (uk) (cli)" {
+	if len(evs) != 1 || evs[0].Detail != "changed shop's region from Dublin (IE) to London (UK) (cli)" {
 		t.Fatalf("audit = %+v", evs)
 	}
 	// The same region again changes nothing and audits nothing.
 	st, out = fx.put(t, owner, "shop", "uk")
-	if v := decodeRegionView(t, out); st != http.StatusOK || v.Changed || v.Label != "London (uk)" {
+	if v := decodeRegionView(t, out); st != http.StatusOK || v.Changed || v.Label != "London (UK)" {
 		t.Fatalf("same region = %d %s", st, out)
 	}
 	if evs := fx.regionEvents(t, "shop"); len(evs) != 1 {
@@ -407,8 +407,8 @@ func TestAppRegionSettingsControl(t *testing.T) {
 	memberC, memberCSRF := signInAs(t, fx.consoleFixture, arMember, "code-ar-member-web")
 	page := fx.ts.URL + "/a/" + arSqid + "/apps/shop/settings"
 	_, _, body := get(t, ownerC, page)
-	if !strings.Contains(body, appRegionSetCopy.ControlButton) || !strings.Contains(body, `<option value="uk">London (uk)</option>`) ||
-		!strings.Contains(body, `<option value="ie" selected>Dublin (ie)</option>`) {
+	if !strings.Contains(body, appRegionSetCopy.ControlButton) || !strings.Contains(body, `<option value="uk">London (UK)</option>`) ||
+		!strings.Contains(body, `<option value="ie" selected>Dublin (IE)</option>`) {
 		t.Fatalf("owner's settings page has no region control:\n%s", body)
 	}
 	if _, _, body := get(t, memberC, page); strings.Contains(body, appRegionSetCopy.ControlButton) {
@@ -432,7 +432,7 @@ func TestAppRegionSettingsControl(t *testing.T) {
 		t.Fatalf("stored %q after the owner's post", r)
 	}
 	_, _, body = get(t, ownerC, page)
-	if !strings.Contains(body, fmt.Sprintf(appRegionSetCopy.FlashChanged, "London (uk)")) || !strings.Contains(body, appRegionSetCopy.SourceChanged) {
+	if !strings.Contains(body, fmt.Sprintf(appRegionSetCopy.FlashChanged, "London (UK)")) || !strings.Contains(body, appRegionSetCopy.SourceChanged) {
 		t.Fatalf("no flash or source sentence after the change:\n%s", body)
 	}
 }

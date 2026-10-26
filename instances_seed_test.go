@@ -221,10 +221,10 @@ func TestSeededCreateStopsWhenTheContextEnds(t *testing.T) {
 // region_label and full place are kept for the success line; an older
 // console's answer prints as before.
 func TestSeededCreateKeepsTheCreatesLabel(t *testing.T) {
-	labelled := `{"host":"canary.example.com","channel":"stable","region_name":"UK · London","region_label":"London (uk)","seed":{"id":"sd_x","kind":"replica","from":"www.example.com","state":"reserving"}}`
+	labelled := `{"host":"canary.example.com","channel":"stable","region_name":"UK · London","region_label":"London (UK)","seed":{"id":"sd_x","kind":"replica","from":"www.example.com","state":"reserving"}}`
 	out, err, _ := runSeeded(t, &seedConsole{createStatus: 202, createBody: labelled,
 		gets: []func(http.ResponseWriter){seedRecord("ready", "")}})
-	if err != nil || !strings.Contains(out, "created instance canary.example.com (channel stable, London (uk)") || strings.Contains(out, "UK · London") {
+	if err != nil || !strings.Contains(out, "created instance canary.example.com (channel stable, London (UK)") || strings.Contains(out, "UK · London") {
 		t.Fatalf("labelled console: %v\n%s", err, out)
 	}
 	out, err, _ = runSeeded(t, &seedConsole{createStatus: 202, createBody: reservingBody,

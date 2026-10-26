@@ -206,7 +206,7 @@ func TestPrintAppRegionOnFleet(t *testing.T) {
 // included.
 func TestPrintAppRegionWithLabels(t *testing.T) {
 	lab := func(source string, avail int) apiCreateAppResult {
-		return apiCreateAppResult{Region: "uk", RegionName: "UK · London", RegionLabel: "London (uk)", RegionSource: source, RegionsAvailable: avail}
+		return apiCreateAppResult{Region: "uk", RegionName: "UK · London", RegionLabel: "London (UK)", RegionSource: source, RegionsAvailable: avail}
 	}
 	for _, c := range []struct {
 		name  string
@@ -214,13 +214,13 @@ func TestPrintAppRegionWithLabels(t *testing.T) {
 		asked string
 		want  string
 	}{
-		{"timezone", lab("timezone", 2), "", "Region: London (uk), from your timezone. Use --region to choose another.\n"},
-		{"ip", lab("ip", 2), "", "Region: London (uk), from your network location. Use --region to choose another.\n"},
-		{"default, one region", lab("default", 1), "", "Region: London (uk), the platform default.\n"},
-		{"default, two regions", lab("default", 2), "", "Region: London (uk), the platform default. Use --region to choose another.\n"},
-		{"chosen", lab("chosen", 3), "uk", "Region: London (uk).\n"},
+		{"timezone", lab("timezone", 2), "", "Region: London (UK), from your timezone. Use --region to choose another.\n"},
+		{"ip", lab("ip", 2), "", "Region: London (UK), from your network location. Use --region to choose another.\n"},
+		{"default, one region", lab("default", 1), "", "Region: London (UK), the platform default.\n"},
+		{"default, two regions", lab("default", 2), "", "Region: London (UK), the platform default. Use --region to choose another.\n"},
+		{"chosen", lab("chosen", 3), "uk", "Region: London (UK).\n"},
 		{"switch off, asked", lab("default", 1), "au",
-			"This console is not assigning app regions yet, so --region was not applied. This app's instances start in London (uk).\n"},
+			"This console is not assigning app regions yet, so --region was not applied. This app's instances start in London (UK).\n"},
 		// A label not fit to print is no label: today's line, today's rule.
 		{"unprintable label", apiCreateAppResult{Region: "uk", RegionName: "UK · London", RegionLabel: "London\x1b[0m", RegionSource: "timezone", RegionsAvailable: 2}, "",
 			"Region: UK · London (from your timezone). Use --region to choose another.\n"},

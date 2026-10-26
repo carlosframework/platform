@@ -36,15 +36,15 @@ func TestLabelTableInOrder(t *testing.T) {
 		{"a static record on a fleet: fleet first", ForRecord(rec("fleet/private", "shop", "static"), "ie", n), "fleet private"},
 		{"a pooled static record: pool", ForRecord(rec("uk", "shop", "static"), "ie", n), "pool shop"},
 		{"a static record with no pool: every region", ForRecord(rec("uk", "", "static"), "ie", n), "every region"},
-		{"a pooled socket-backed record keeps its region", ForRecord(rec("uk", "shop", ""), "ie", n), "London (uk)"},
-		{"the home's record", ForRecord(rec("", "", ""), "ie", n), "Dublin (ie)"},
+		{"a pooled socket-backed record keeps its region", ForRecord(rec("uk", "shop", ""), "ie", n), "London (UK)"},
+		{"the home's record", ForRecord(rec("", "", ""), "ie", n), "Dublin (IE)"},
 		{"no home named", ForCode("", "", n), "the home region"},
-		{"a code the table knows", ForCode("au", "ie", n), "Sydney (au)"},
-		{"the home's name as a code", ForCode("ie", "ie", n), "Dublin (ie)"},
+		{"a code the table knows", ForCode("au", "ie", n), "Sydney (AU)"},
+		{"the home's name as a code", ForCode("ie", "ie", n), "Dublin (IE)"},
 		{"a code no box publishes", ForCode("nz", "ie", n), "nz"},
 		{"a registry-only everywhere row", ForRoute(registry.Route{Host: "s.shop.example.com", Kind: "static", Region: "uk"}, "ie", n), "every region"},
 		{"a registry-only pooled everywhere row", ForRoute(registry.Route{Host: "s.shop.example.com", Kind: "static", Region: "uk", Pool: "shop"}, "ie", n), "pool shop"},
-		{"a registry-only socket row", ForRoute(registry.Route{Host: "e.shop.example.com", Kind: "instance", Region: "uk"}, "ie", n), "London (uk)"},
+		{"a registry-only socket row", ForRoute(registry.Route{Host: "e.shop.example.com", Kind: "instance", Region: "uk"}, "ie", n), "London (UK)"},
 		{"a registry-only fleet row", ForRoute(registry.Route{Host: "e.shop.example.com", Kind: "static", Region: "fleet/private"}, "ie", n), "fleet private"},
 	}
 	for _, c := range cases {
@@ -111,7 +111,7 @@ func TestNamesFromFolds(t *testing.T) {
 		{V: 1, Box: "pi-1", Placement: "fleet/pi", Region: "eu-west-1"},
 		{V: 1, Box: "bad-1", Placement: "UK!", Region: "eu-west-2"},
 	}}, "ie")
-	for code, want := range map[string]string{"ie": "Dublin (ie)", "uk": "London (uk)", "tie": "Frankfurt (tie)"} {
+	for code, want := range map[string]string{"ie": "Dublin (IE)", "uk": "London (UK)", "tie": "Frankfurt (TIE)"} {
 		if got := ForCode(code, "ie", n).Text; got != want {
 			t.Errorf("%s: %q, want %q", code, got, want)
 		}

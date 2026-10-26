@@ -357,8 +357,8 @@ func TestRegionsLegacyFieldsGolden(t *testing.T) {
 // label from the console's name map (region labels spec §3). Assertions
 // compare the HTML-escaped copy, both ways (codex plan-R1 8).
 func TestInstancesTabRegionLines(t *testing.T) {
-	starts := html.EscapeString(fmt.Sprintf(regionCopy.StartsIn, "London (uk)"))
-	cantUK := html.EscapeString(fmt.Sprintf(regionCopy.CantStart, "London (uk)"))
+	starts := html.EscapeString(fmt.Sprintf(regionCopy.StartsIn, "London (UK)"))
+	cantUK := html.EscapeString(fmt.Sprintf(regionCopy.CantStart, "London (UK)"))
 	page := func(fx *consoleFixture) string {
 		_, _, body := get(t, signInPaul(t, fx), fx.u("/apps/titogo/instances"))
 		return body
@@ -414,7 +414,7 @@ func TestInstancesTabRegionLines(t *testing.T) {
 	m := titoManifest()
 	m.Pool = "tito"
 	enableInstances(t, fx, "titogo", m)
-	if body := page(fx); !strings.Contains(body, "New pooled instances") || !strings.Contains(body, "Dublin (ie)") {
+	if body := page(fx); !strings.Contains(body, "New pooled instances") || !strings.Contains(body, "Dublin (IE)") {
 		t.Error("a pooled app's line does not name where pooled creates land")
 	}
 }
@@ -424,7 +424,7 @@ func TestInstancesTabRegionLines(t *testing.T) {
 // home's label, whether or not the home has a sibling. A home the
 // allow-list leaves out is still C8, whatever the sibling count.
 func TestInstancesTabRegionLineForAHomeApp(t *testing.T) {
-	const homeLabel = "Dublin (ie)"
+	const homeLabel = "Dublin (IE)"
 	starts := html.EscapeString(fmt.Sprintf(regionCopy.StartsIn, homeLabel))
 	cantHome := html.EscapeString(fmt.Sprintf(regionCopy.CantStart, homeLabel))
 	page := func(fx *consoleFixture) string {

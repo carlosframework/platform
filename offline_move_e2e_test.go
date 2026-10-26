@@ -378,8 +378,8 @@ func TestMoveOfflineNamesRegionsThroughTheRealDoors(t *testing.T) {
 		t.Fatalf("status exit %d:\n%s", code, out)
 	}
 	wantLines(t, out,
-		"Moving "+e.host+" from Dublin (ie) to London (uk).",
-		"Waiting for ie-box in Dublin (ie) to confirm it has stopped "+e.host+". "+e.host+" is offline.")
+		"Moving "+e.host+" from Dublin (IE) to London (UK).",
+		"Waiting for ie-box in Dublin (IE) to confirm it has stopped "+e.host+". "+e.host+" is offline.")
 	cancel()
 	<-done
 }

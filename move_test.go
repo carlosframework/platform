@@ -1918,9 +1918,9 @@ func TestMoveOfflineAbortStaged(t *testing.T) {
 // the request still sends the code.
 func TestMoveLinesNameRegionsByLabel(t *testing.T) {
 	named := func(f frame) frame {
-		f["target_name"] = "London (uk)"
+		f["target_name"] = "London (UK)"
 		if d, ok := f["detail"].(frame); ok {
-			d["from_name"], d["to_name"] = "Dublin (ie)", "London (uk)"
+			d["from_name"], d["to_name"] = "Dublin (IE)", "London (UK)"
 		}
 		return f
 	}
@@ -1938,10 +1938,10 @@ func TestMoveLinesNameRegionsByLabel(t *testing.T) {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 	wantLines(t, out,
-		"Moving "+tHost+" from Dublin (ie) to London (uk).",
-		"London (uk) is ready. Starting the cut. "+tHost+" will be offline for about 45 seconds.",
-		"Stopped in Dublin (ie). Starting in London (uk).",
-		"Moved. "+tHost+" is served from London (uk). It was offline for 41 seconds.")
+		"Moving "+tHost+" from Dublin (IE) to London (UK).",
+		"London (UK) is ready. Starting the cut. "+tHost+" will be offline for about 45 seconds.",
+		"Stopped in Dublin (IE). Starting in London (UK).",
+		"Moved. "+tHost+" is served from London (UK). It was offline for 41 seconds.")
 	if m := c.mutations(); len(m) != 1 || m[0] != "POST "+tMovePth+` {"cut":"auto","region":"uk"}` {
 		t.Fatalf("the request must carry the code: %q", m)
 	}
@@ -1949,10 +1949,10 @@ func TestMoveLinesNameRegionsByLabel(t *testing.T) {
 
 // TestMoveOfflineLinesNameRegionsByLabel: surface 26, Review Focus 3.
 func TestMoveOfflineLinesNameRegionsByLabel(t *testing.T) {
-	named := func(f frame) frame { f["from_name"], f["to_name"] = "Dublin (ie)", "London (uk)"; return f }
+	named := func(f frame) frame { f["from_name"], f["to_name"] = "Dublin (IE)", "London (UK)"; return f }
 	c := &fakeOfflineConsole{gets: []frame{named(offView("offline-sealed", frame{"next": "flip"}))}}
-	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != "Moving "+oHost+" from Dublin (ie) to London (uk).\n"+
-		"Copied and checked. Run carlos move offline flip --host "+oHost+" to start it in London (uk).\n" {
+	if code, out := runOfflineAgainst(t, c, "status"); code != 0 || out != "Moving "+oHost+" from Dublin (IE) to London (UK).\n"+
+		"Copied and checked. Run carlos move offline flip --host "+oHost+" to start it in London (UK).\n" {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 	// Staged, ready to start: the prose names the label, the command keeps
@@ -1960,12 +1960,12 @@ func TestMoveOfflineLinesNameRegionsByLabel(t *testing.T) {
 	c = &fakeOfflineConsole{gets: []frame{named(offView("offline-staging", frame{"next": "start"}))}}
 	_, out := runOfflineAgainst(t, c, "status")
 	wantLines(t, out,
-		"Staging "+oHost+" in London (uk). "+oHost+" keeps serving while the data is copied.",
+		"Staging "+oHost+" in London (UK). "+oHost+" keeps serving while the data is copied.",
 		oHost+" keeps serving. Run carlos move offline start --host "+oHost+" --to uk when you are ready to take it offline.")
 	// No bare code in prose, in any state: once the labels, the box name
 	// and --to's value are taken out, no "ie" or "uk" is left.
 	bare := regexp.MustCompile(`\b(ie|uk)\b`)
-	strip := strings.NewReplacer("Dublin (ie)", "", "London (uk)", "", "--to uk", "", "ie-box", "")
+	strip := strings.NewReplacer("Dublin (IE)", "", "London (UK)", "", "--to uk", "", "ie-box", "")
 	for _, state := range []string{"offline-stopping", "offline-sealing", "offline-landing", "offline-landed", "offline-reverting"} {
 		c = &fakeOfflineConsole{gets: []frame{named(offView(state, frame{"next": map[string]string{
 			"offline-stopping": "seal", "offline-landed": "open", "offline-reverting": "finish"}[state]}))}}

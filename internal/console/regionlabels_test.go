@@ -56,15 +56,15 @@ func TestRegionLabelsOnRunningInstanceAndFlow(t *testing.T) {
 	publishRegionEdges(t, tb)
 
 	running := tb.text(t, "/apps/shop/instances")
-	for _, want := range []string{"<th scope=\"col\">Region</th>", "Dublin (ie)", "London (uk)"} {
+	for _, want := range []string{"<th scope=\"col\">Region</th>", "Dublin (IE)", "London (UK)"} {
 		if !strings.Contains(running, want) {
 			t.Fatalf("Running lacks %q:\n%s", want, running)
 		}
 	}
-	if inst := tb.text(t, "/apps/shop/instances/"+remoteHost); !strings.Contains(inst, "<dt>Region</dt><dd>London (uk)") {
+	if inst := tb.text(t, "/apps/shop/instances/"+remoteHost); !strings.Contains(inst, "<dt>Region</dt><dd>London (UK)") {
 		t.Fatalf("instance page lacks the Region fact:\n%s", inst)
 	}
-	if ov := tb.text(t, "/apps/shop"); !strings.Contains(ov, remoteHost) || !strings.Contains(ov, "London (uk)") {
+	if ov := tb.text(t, "/apps/shop"); !strings.Contains(ov, remoteHost) || !strings.Contains(ov, "London (UK)") {
 		t.Fatalf("overview addresses lack the label:\n%s", ov)
 	}
 }
@@ -80,10 +80,10 @@ func TestRegionLabelsShowAMoveInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	running := tb.text(t, "/apps/shop/instances")
-	if !strings.Contains(running, "London (uk)") || !strings.Contains(running, "moving to Sydney (au)") {
+	if !strings.Contains(running, "London (UK)") || !strings.Contains(running, "moving to Sydney (AU)") {
 		t.Fatalf("Running lacks the label and move phrase:\n%s", running)
 	}
-	if inst := tb.text(t, "/apps/shop/instances/"+remoteHost); !strings.Contains(inst, "moving to Sydney (au)") {
+	if inst := tb.text(t, "/apps/shop/instances/"+remoteHost); !strings.Contains(inst, "moving to Sydney (AU)") {
 		t.Fatalf("instance page lacks the move phrase:\n%s", inst)
 	}
 }
@@ -94,7 +94,7 @@ func TestRegionLabelsBeforeTheMapIsRead(t *testing.T) {
 	tb.setUp(t, true)
 	writeRegionEdges(t, tb) // home named, files written, map never read
 	running := tb.text(t, "/apps/shop/instances")
-	if strings.Contains(running, "London (uk)") || !strings.Contains(running, ">uk<") {
+	if strings.Contains(running, "London (UK)") || !strings.Contains(running, ">uk<") {
 		t.Fatalf("before a read the label must be the code:\n%s", running)
 	}
 }
@@ -109,26 +109,26 @@ func TestRegionLabelsOnAccountOverviewSettingsDeployments(t *testing.T) {
 	publishRegionEdges(t, tb)
 
 	home := tb.text(t, "/")
-	for _, want := range []string{"Region</th>", "Dublin (ie)", "also in London (uk): 1 instance", "London (uk)"} {
+	for _, want := range []string{"Region</th>", "Dublin (IE)", "also in London (UK): 1 instance", "London (UK)"} {
 		if !strings.Contains(home, want) {
 			t.Fatalf("account app list lacks %q:\n%s", want, home)
 		}
 	}
 	ov := tb.text(t, "/apps/shop")
-	for _, want := range []string{"<h2>Region</h2>", "Dublin (ie)", "also in London (uk): 1 instance"} {
+	for _, want := range []string{"<h2>Region</h2>", "Dublin (IE)", "also in London (UK): 1 instance"} {
 		if !strings.Contains(ov, want) {
 			t.Fatalf("overview lacks %q:\n%s", want, ov)
 		}
 	}
-	if st := tb.text(t, "/apps/shop/settings"); !strings.Contains(st, "This app's region is Dublin (ie).") ||
+	if st := tb.text(t, "/apps/shop/settings"); !strings.Contains(st, "This app's region is Dublin (IE).") ||
 		!strings.Contains(st, "See Running to find where new instances start.") {
 		t.Fatalf("Settings lacks the region section:\n%s", st)
 	}
-	if st := tb.text(t, "/apps/blog/settings"); !strings.Contains(st, "This app's region is London (uk).") ||
+	if st := tb.text(t, "/apps/blog/settings"); !strings.Contains(st, "This app's region is London (UK).") ||
 		!strings.Contains(st, "From your timezone when the app was created.") {
 		t.Fatalf("blog's Settings lacks its region and source:\n%s", st)
 	}
-	if dep := tb.text(t, "/apps/shop/releases"); !strings.Contains(dep, "1 in Dublin (ie), 1 in London (uk)") {
+	if dep := tb.text(t, "/apps/shop/releases"); !strings.Contains(dep, "1 in Dublin (IE), 1 in London (UK)") {
 		t.Fatalf("Deployments lacks the regions with the count:\n%s", dep)
 	}
 }
@@ -138,7 +138,7 @@ func TestDeploymentsNameTheOneRegion(t *testing.T) {
 	tb := newTwoBoxes(t)
 	tb.setUp(t, false)
 	publishRegionEdges(t, tb)
-	if dep := tb.text(t, "/apps/shop/releases"); !strings.Contains(dep, "1 in London (uk)") {
+	if dep := tb.text(t, "/apps/shop/releases"); !strings.Contains(dep, "1 in London (UK)") {
 		t.Fatalf("Deployments with one region:\n%s", dep)
 	}
 }
@@ -185,7 +185,7 @@ func TestStoredRegionUnknownOnPages(t *testing.T) {
 		return "", "", errors.New("database is locked")
 	}
 	home := tb.text(t, "/")
-	if !strings.Contains(home, "Region</th>") || strings.Contains(home, "Dublin (ie)") || strings.Contains(home, "also in") {
+	if !strings.Contains(home, "Region</th>") || strings.Contains(home, "Dublin (IE)") || strings.Contains(home, "also in") {
 		t.Fatalf("account list with the stored region unread:\n%s", home)
 	}
 	ov := tb.text(t, "/apps/shop")
@@ -211,7 +211,7 @@ func TestRunningPlacementLineAlwaysNamesTheRegion(t *testing.T) {
 	running := tb.text(t, "/apps/blog/instances")
 	// labels 9: a home app is told where it starts even with no sibling
 	// eligible to tell it apart from.
-	if !strings.Contains(running, "New instances start in Dublin (ie), this app's region.") {
+	if !strings.Contains(running, "New instances start in Dublin (IE), this app's region.") {
 		t.Fatalf("Running lacks C7 with the label:\n%s", running)
 	}
 }
@@ -231,13 +231,13 @@ func TestRunningPooledPlacementLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishRegionEdges(t, tb)
-	if got := tb.text(t, "/apps/cart/instances"); !strings.Contains(got, "New pooled instances start in Dublin (ie).") {
+	if got := tb.text(t, "/apps/cart/instances"); !strings.Contains(got, "New pooled instances start in Dublin (IE).") {
 		t.Fatalf("a pooled app the home may take:\n%s", got)
 	}
 	// shop's manifest is pooled with the allow-list ie, uk: the home's ""
 	// is not on it, so a pooled create cannot land.
 	if got := tb.text(t, "/apps/shop/instances"); !strings.Contains(got,
-		"New pooled instances can't start in Dublin (ie) right now. Pass a region to place one elsewhere.") {
+		"New pooled instances can't start in Dublin (IE) right now. Pass a region to place one elsewhere.") {
 		t.Fatalf("a pooled app the home may not take:\n%s", got)
 	}
 }
@@ -290,7 +290,7 @@ func TestActivityCreateLineNamesTheLabel(t *testing.T) {
 		t.Fatalf("create = %d", status)
 	}
 	events, err := tb.fx.st.Events(5151, "cart", 5)
-	if err != nil || len(events) == 0 || !strings.Contains(events[0].Detail, "created app cart in London (uk)") {
+	if err != nil || len(events) == 0 || !strings.Contains(events[0].Detail, "created app cart in London (UK)") {
 		t.Fatalf("activity = %+v %v", events, err)
 	}
 }
@@ -310,12 +310,12 @@ func TestFleetPagesUseTheBoxMap(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := tb.textAt(t, "/fleet")
-	for _, want := range []string{"London (uk)", "far away", "Dublin (ie)"} { // box B, an unknown box's word, shop's stored region
+	for _, want := range []string{"London (UK)", "far away", "Dublin (IE)"} { // box B, an unknown box's word, shop's stored region
 		if !strings.Contains(page, want) {
 			t.Fatalf("platform fleet page lacks %q:\n%s", want, page)
 		}
 	}
-	if acct := tb.text(t, "/fleet"); !strings.Contains(acct, "London (uk)") || !strings.Contains(acct, "far away") {
+	if acct := tb.text(t, "/fleet"); !strings.Contains(acct, "London (UK)") || !strings.Contains(acct, "far away") {
 		t.Fatalf("account fleet chips:\n%s", acct)
 	}
 }

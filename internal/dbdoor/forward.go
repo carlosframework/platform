@@ -12,7 +12,7 @@ type ForwardBody struct {
 	Region     string   `json:"region"`
 	ForwardOps []string `json:"forward_ops"`
 	// RegionName is the console's label for Region (region labels spec
-	// §4): "London (uk)". An older console sends none.
+	// §4): "London (UK)". An older console sends none.
 	RegionName string `json:"region_name,omitempty"`
 }
 

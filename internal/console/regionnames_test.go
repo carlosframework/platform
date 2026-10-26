@@ -159,7 +159,7 @@ func TestRegionNamesKeepTheOldMapOnFailure(t *testing.T) {
 	if err := fx.rel.Delete(ctx, edgesfile.Key("box-bad")); err != nil {
 		t.Fatal(err)
 	}
-	if !fx.srv.refreshRegionNames(ctx, nil, t0.Add(20*time.Minute)) || label("uk") != "London (uk)" || label("au") != "Sydney (au)" {
+	if !fx.srv.refreshRegionNames(ctx, nil, t0.Add(20*time.Minute)) || label("uk") != "London (UK)" || label("au") != "Sydney (AU)" {
 		t.Fatalf("after a complete read: %q, %q", label("uk"), label("au"))
 	}
 	// A later refused listing, then a later refused GET, keep that map.
@@ -167,7 +167,7 @@ func TestRegionNamesKeepTheOldMapOnFailure(t *testing.T) {
 	fx.srv.refreshRegionNames(ctx, nil, t0.Add(2*time.Hour))
 	cs.refuse, cs.failGet = false, edgesfile.Key("box-uk")
 	fx.srv.refreshRegionNames(ctx, nil, t0.Add(3*time.Hour))
-	if label("uk") != "London (uk)" || label("au") != "Sydney (au)" {
+	if label("uk") != "London (UK)" || label("au") != "Sydney (AU)" {
 		t.Fatalf("a failed rebuild changed the map: %q, %q", label("uk"), label("au"))
 	}
 }
@@ -223,7 +223,7 @@ func TestRegionNamesRequestBudget(t *testing.T) {
 		t.Fatalf("inside the floor the new box is already read: %q", got)
 	}
 	fx.srv.refreshRegionNames(ctx, gens, t0.Add(10*time.Minute))
-	if got := regionlabel.ForCode("au", "ie", fx.srv.regionNames()).Text; got != "Sydney (au)" {
-		t.Fatalf("at the floor after a generation change: %q, want Sydney (au)", got)
+	if got := regionlabel.ForCode("au", "ie", fx.srv.regionNames()).Text; got != "Sydney (AU)" {
+		t.Fatalf("at the floor after a generation change: %q, want Sydney (AU)", got)
 	}
 }

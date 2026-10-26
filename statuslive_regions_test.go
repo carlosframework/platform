@@ -90,14 +90,14 @@ func TestStatusLiveWiring(t *testing.T) {
 	const warn = "region names could not be read"
 
 	one := bucket(true, "uk")
-	if out := run(map[string]string{"CARLOS_DEPLOYMENT_BUCKET": "one"}, map[string]*liveBucket{"one": one}); !strings.Contains(out, "London (uk)") ||
+	if out := run(map[string]string{"CARLOS_DEPLOYMENT_BUCKET": "one"}, map[string]*liveBucket{"one": one}); !strings.Contains(out, "London (UK)") ||
 		strings.Contains(out, warn) || !one.listedEdges() {
 		t.Fatalf("one bucket for both:\n%s", out)
 	}
 
 	st, dep := bucket(true), bucket(false, "uk")
 	if out := run(map[string]string{"CARLOS_STATUS_BUCKET": "st", "CARLOS_DEPLOYMENT_BUCKET": "dep"},
-		map[string]*liveBucket{"st": st, "dep": dep}); !strings.Contains(out, "London (uk)") || st.listedEdges() || !dep.listedEdges() {
+		map[string]*liveBucket{"st": st, "dep": dep}); !strings.Contains(out, "London (UK)") || st.listedEdges() || !dep.listedEdges() {
 		t.Fatalf("stores apart: edges must come from the deployment store alone:\n%s", out)
 	}
 
@@ -109,7 +109,7 @@ func TestStatusLiveWiring(t *testing.T) {
 
 	bad := bucket(true, "uk", "bad")
 	if out := run(map[string]string{"CARLOS_DEPLOYMENT_BUCKET": "bad"}, map[string]*liveBucket{"bad": bad}); !strings.Contains(out, "London-ish") ||
-		strings.Contains(out, "London (uk)") || strings.Count(out, warn) != 1 {
+		strings.Contains(out, "London (UK)") || strings.Count(out, warn) != 1 {
 		t.Fatalf("an incomplete edges read is not read:\n%s", out)
 	}
 

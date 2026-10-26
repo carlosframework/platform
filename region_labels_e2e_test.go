@@ -124,11 +124,11 @@ func TestRegionLabelsCreateLinesThroughTheConsole(t *testing.T) {
 	e := newLabelsE2E(t)
 	e.out(t, runInstancesEnable, "-app", "shop", "-account", "ops", "-channel", "beta")
 	if got := e.out(t, runInstancesCreate, "-app", "shop", "-account", "ops", "-host", "uk1."+labelsDomain, "-region", "uk"); !strings.Contains(got,
-		"created instance uk1."+labelsDomain+" (channel beta, London (uk))") {
+		"created instance uk1."+labelsDomain+" (channel beta, London (UK))") {
 		t.Fatalf("instances create:\n%s", got)
 	}
 	if got := e.out(t, runAppsCreate, "-app", "cart", "-account", "ops"); !strings.Contains(got,
-		"Region: Dublin (ie), the platform default.\n") {
+		"Region: Dublin (IE), the platform default.\n") {
 		t.Fatalf("apps create on a switch-off console:\n%s", got)
 	}
 }
@@ -140,13 +140,13 @@ func TestRegionLabelsListingsThroughTheConsole(t *testing.T) {
 	e.out(t, runInstancesCreate, "-app", "shop", "-account", "ops", "-host", "home1."+labelsDomain)
 
 	list := e.out(t, runInstancesList, "-app", "shop", "-account", "ops")
-	for _, want := range []string{"London (uk)", "Dublin (ie)"} {
+	for _, want := range []string{"London (UK)", "Dublin (IE)"} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("instances list lacks %q:\n%s", want, list)
 		}
 	}
 	apps := e.out(t, runAppsList, "--account", "ops")
-	if !strings.Contains(apps, "Dublin (ie)") {
+	if !strings.Contains(apps, "Dublin (IE)") {
 		t.Fatalf("apps list:\n%s", apps)
 	}
 
@@ -160,7 +160,7 @@ func TestRegionLabelsListingsThroughTheConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes := e.out(t, runRoutes, "-app", "shop", "-account", "ops")
-	if !strings.Contains(routes, "REGION") || !strings.Contains(routes, "London (uk)") {
+	if !strings.Contains(routes, "REGION") || !strings.Contains(routes, "London (UK)") {
 		t.Fatalf("routes:\n%s", routes)
 	}
 }
@@ -189,14 +189,14 @@ func TestRegionLabelsStatusThroughTheConsole(t *testing.T) {
 	}
 	// No reconcile ran, so the unit matches no route and reads as the
 	// box's own: its REGION cell is the box's all the same.
-	if !strings.Contains(out.String(), "REGION") || !strings.Contains(out.String(), "London (uk)") {
+	if !strings.Contains(out.String(), "REGION") || !strings.Contains(out.String(), "London (UK)") {
 		t.Fatalf("status --instances:\n%s", out.String())
 	}
 	out.Reset()
 	if err := statusLayout(&out, ""); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON") || !strings.Contains(out.String(), labelsUKBox+"  London (uk)  "+host) {
+	if !strings.Contains(out.String(), "BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON") || !strings.Contains(out.String(), labelsUKBox+"  London (UK)  "+host) {
 		t.Fatalf("status --layout:\n%s", out.String())
 	}
 }

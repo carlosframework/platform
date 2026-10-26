@@ -1,8 +1,9 @@
 // Package regionlabel names where an app or an instance runs, as a place
-// and a code: "London (uk)" (region labels spec
+// and a code: "London (UK)" (region labels spec
 // docs/superpowers/specs/2026-10-25-region-labels-design.md §3; Paul's
-// ruling of 2026-10-25). It is pure: it reads nothing. The console builds a
-// Names from one edges read and keeps it (internal/console/regionnames.go).
+// rulings of 2026-10-25, and of 2026-10-26 for the upper-case code). It
+// is pure: it reads nothing. The console builds a Names from one edges
+// read and keeps it (internal/console/regionnames.go).
 package regionlabel
 
 import (
@@ -127,9 +128,11 @@ func ForCode(code, home string, n Names) Label {
 		return Label{Text: homeText}
 	}
 	l := Label{Code: display, Text: display}
+	// The code in brackets is upper case, "London (UK)" (Paul, 2026-10-26).
+	// Code keeps the stored lower-case value: flags and JSON code fields use it.
 	if r, ok := geo.LookupAWSRegion(n.aws[display]); ok {
 		l.Place = r.Place
-		l.Text = City(r.Place) + " (" + display + ")"
+		l.Text = City(r.Place) + " (" + strings.ToUpper(display) + ")"
 	}
 	return l
 }

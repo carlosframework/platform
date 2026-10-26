@@ -32,7 +32,7 @@ func TestCanaryRegionCheck(t *testing.T) {
 	}
 	plain := apiRegionsResult{Regions: names, Default: "ie", AppDefault: known(apiAppDefault{Region: "uk", Effective: "uk"})}
 	labelled := apiRegionsResult{Default: "ie", AppDefault: known(apiAppDefault{Region: "uk", Effective: "uk"}),
-		Regions: []apiRegionEntry{{Code: "ie", Name: "P-ie", Label: "Dublin (ie)"}, {Code: "uk", Name: "P-uk", Label: "London (uk)"}}}
+		Regions: []apiRegionEntry{{Code: "ie", Name: "P-ie", Label: "Dublin (IE)"}, {Code: "uk", Name: "P-uk", Label: "London (UK)"}}}
 	fleet := apiRegionsResult{Regions: names, Default: "ie", AppDefault: known(apiAppDefault{Region: "uk", Effective: "fleet/acme", Reason: "fleet"})}
 	older := apiRegionsResult{Regions: names, Default: "ie"} // no app_default
 	unread := apiRegionsResult{Regions: names, Default: "ie", AppDefault: &apiAppDefault{Region: "uk", Effective: "uk", RegionKnown: true, Reason: "policy-unreadable"}}
@@ -59,7 +59,7 @@ func TestCanaryRegionCheck(t *testing.T) {
 		{"existing, same", plain, nil, []apiInstanceRecord{existingUK}, nil, "uk", ""},
 		{"existing home read as its name", plain, nil, []apiInstanceRecord{existingHome}, nil, "ie", ""},
 		{"existing, different, named by place", plain, nil, []apiInstanceRecord{existingUK}, nil, "ie", canaryRegionMismatch(host, "P-uk")},
-		{"existing, different, named by label", labelled, nil, []apiInstanceRecord{existingUK}, nil, "ie", canaryRegionMismatch(host, "London (uk)")},
+		{"existing, different, named by label", labelled, nil, []apiInstanceRecord{existingUK}, nil, "ie", canaryRegionMismatch(host, "London (UK)")},
 		{"fleet, first run", fleet, nil, nil, nil, "uk", canaryRegionOnFleet("blog", "acme")},
 		{"fleet, repeat", fleet, nil, []apiInstanceRecord{existingUK}, nil, "uk", canaryRegionOnFleet("blog", "acme")},
 		{"older console, first run", older, nil, nil, nil, "uk", canaryFleetUnknown("blog")},

@@ -91,7 +91,7 @@ func assembleDeploymentTargets(view *AppView, account string) []deploymentTarget
 	return out
 }
 
-// RegionsText is RC-20: "3 in Dublin (ie)", joined with ", ", "" with none.
+// RegionsText is RC-20: "3 in Dublin (IE)", joined with ", ", "" with none.
 func (d deploymentTarget) RegionsText() string {
 	parts := make([]string, 0, len(d.Regions))
 	for _, c := range d.Regions {

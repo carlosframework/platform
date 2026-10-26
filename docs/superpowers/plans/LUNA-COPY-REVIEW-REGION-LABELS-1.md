@@ -14,3 +14,12 @@ Flagged rows:
 - Interpretation 3: confirmed. Offline sentences use `the home region` when no home is named.
 
 1 row changed, 0 flagged, 20 left alone.
+
+## Paul's ruling, 2026-10-26: the code in brackets is upper case
+
+Every label shows its code in upper case: "London (UK)", "Dublin (IE)",
+"moving to Sydney (AU)". This is Paul's direct ruling (branch
+label-case-running-tile), not a Luna pass: the form Luna reviewed is
+unchanged apart from the case. The code stays lower case wherever it is a
+value: CLI flags (`--region uk`), JSON code fields (`region`, `from`, `to`)
+and stored data. A code with no known place still shows as the bare code.

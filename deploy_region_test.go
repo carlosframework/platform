@@ -9,7 +9,7 @@ import (
 // without app_default (an older console) skips the check.
 func TestDeployRegionPreflight(t *testing.T) {
 	uk := &apiAppDefault{Region: "uk", Name: "P-uk", Effective: "uk", RegionKnown: true, PlacementKnown: true}
-	labelled := &apiAppDefault{Region: "uk", Name: "P-uk", Label: "London (uk)", Effective: "uk", RegionKnown: true, PlacementKnown: true}
+	labelled := &apiAppDefault{Region: "uk", Name: "P-uk", Label: "London (UK)", Effective: "uk", RegionKnown: true, PlacementKnown: true}
 	fleet := &apiAppDefault{Region: "uk", Name: "P-uk", Effective: "fleet/acme", Reason: "fleet", RegionKnown: true, PlacementKnown: true}
 	// The console reports a home app's region as the home's own code, never
 	// "" (homeRegionOut), so naming the home equals the stored "".
@@ -25,7 +25,7 @@ func TestDeployRegionPreflight(t *testing.T) {
 		{"no flag", apiRegionsResult{AppDefault: uk}, boom, "", ""},
 		{"equal", apiRegionsResult{AppDefault: uk}, nil, "uk", ""},
 		{"different", apiRegionsResult{AppDefault: uk}, nil, "ie", deployRegionMismatch("blog", "P-uk")},
-		{"different, labelled", apiRegionsResult{AppDefault: labelled}, nil, "ie", deployRegionMismatch("blog", "London (uk)")},
+		{"different, labelled", apiRegionsResult{AppDefault: labelled}, nil, "ie", deployRegionMismatch("blog", "London (UK)")},
 		{"older console", apiRegionsResult{}, nil, "ie", ""},
 		{"read failed", apiRegionsResult{}, boom, "ie", deployRegionUnreadable("blog", boom)},
 		{"fleet, stored equal", apiRegionsResult{AppDefault: fleet}, nil, "uk", ""},

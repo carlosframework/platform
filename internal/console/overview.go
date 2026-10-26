@@ -53,9 +53,18 @@ type OverviewStats struct {
 	// Crashed/Never started) is read.
 	SidecarTotal int
 
-	// MetricsUnavailable: the sweep itself failed (nil metrics), which is
-	// "readings unavailable", not "zero instances reporting".
+	// MetricsUnavailable: the sweep itself failed (nil metrics) while an
+	// instance on the console's own box needed it, which is "readings
+	// unavailable", not "zero instances reporting". The Running tile and
+	// the verdict read it. An instance on another box takes no readings
+	// (appResourceMetrics), so an app with none on this box has nothing the
+	// sweep could fail at: its tile counts the box reports' awake state.
 	MetricsUnavailable bool
+	// ResourcesUnavailable: no readings were taken at all (nil metrics),
+	// whether the sweep failed or every instance is on another box. The
+	// Resources tile's "no data right now" reads it; remote CPU and memory
+	// are not shown.
+	ResourcesUnavailable bool
 
 	// InstanceExpected is how many of this account's routes are lifecycle-
 	// managed processes (kind "instance") — the only kind the metrics sweep
@@ -111,8 +120,12 @@ type OverviewStats struct {
 // account — a same-named app elsewhere must not inflate this dashboard or
 // wave its failed cert on it.
 func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, versions []VersionView, dbJoin boxJoin) OverviewStats {
-	st := OverviewStats{MetricsUnavailable: metrics == nil}
+	st := OverviewStats{ResourcesUnavailable: metrics == nil}
 	unknownInstances := 0
+	// localInstances is how many of the account's instances the sweep was
+	// asked for: only those on the console's own box (appResourceMetrics).
+	// With none, a nil read is no sweep, not a failed one.
+	localInstances := 0
 	st.Deployment = observedDeployment(view.Routes, acct)
 	reporting := make(map[string]bool, len(metrics))
 	for _, m := range metrics {
@@ -155,7 +168,12 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 			continue
 		}
 		st.InstanceTotal++
-		if rt.unknown {
+		// A remote instance's process state comes only from the box report
+		// appFacts.host accepted for it (rt.box names that box). One with
+		// none, "Setting up" because no box reports the host yet, is not
+		// asleep on the strength of its hibernate setting: unknown.
+		unknown := rt.unknown || (rt.remote && rt.Kind == "instance" && rt.box == "")
+		if unknown {
 			// A route on another box whose state no report vouches for,
 			// whatever its kind: neither up, down nor asleep, and a static
 			// one is not "served" on no evidence (remoteinstances.go).
@@ -163,7 +181,10 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 		}
 		if rt.Kind == "instance" {
 			st.InstanceExpected++
-			if rt.unknown {
+			if !rt.remote {
+				localInstances++
+			}
+			if unknown {
 				unknownInstances++
 			} else if rt.Status == "failed" {
 				// Failed (an instance held down after a failed build) wins
@@ -181,6 +202,7 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 		}
 	}
 	st.InstanceCounted = st.InstanceExpected - st.InstanceNoReadings - unknownInstances
+	st.MetricsUnavailable = metrics == nil && localInstances > 0
 	// Routes and Domains are parallel slices — Assemble appends one of each
 	// per registry route, in the same loop — which is what lets the domain
 	// rows be account-filtered here at all (DomainView carries no account of

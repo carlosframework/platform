@@ -983,7 +983,7 @@ func TestDBForwardPullOnAQueryOnlyConsole(t *testing.T) {
 func TestDBForwardSaysTheLabel(t *testing.T) {
 	e := newDBFE2E(t, dbfE2EOptions{forward: true, noBox: true, labels: true})
 	out, stderr, err := e.run(t, "db", "query", "--account", "ops", "--app", "shop", "--instance", dbfE2EFar, "--sql", "SELECT 'caf\xe9'")
-	if err == nil || out != "" || !strings.Contains(stderr, fmt.Sprintf(dbfNotUTF8, "London (uk)")) {
+	if err == nil || out != "" || !strings.Contains(stderr, fmt.Sprintf(dbfNotUTF8, "London (UK)")) {
 		t.Fatalf("%q %q %v", out, stderr, err)
 	}
 }

@@ -1,0 +1,5 @@
+# Census overlay label-case-running-tile, written by census-propose (#369). census-ruling-label-case-running-tile, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-label-case-running-tile.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	6c03a0e9e685f1f7ba2cf905cc5c564a3061a77fa5d6e74c6073b87166fbde34
+@coverage	internal/dbdoor	10d2eda9dd7dc2e9b5ae558c41309c7bec659c4a9a87d3df71d2cd7799658e94
+@coverage	internal/regionlabel	08772d8bbc83b564f840ed366bcbcff3996083e1e2ff3cf095f017b9b455d1a5

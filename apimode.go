@@ -1049,7 +1049,7 @@ type apiCreateAppResult struct {
 	RegionName       string `json:"region_name"`
 	RegionSource     string `json:"region_source"`
 	RegionsAvailable int    `json:"regions_available"`
-	// RegionLabel is the stored region's label, "London (uk)" (region
+	// RegionLabel is the stored region's label, "London (UK)" (region
 	// labels spec §4); "" from an older console.
 	RegionLabel string `json:"region_label"`
 }

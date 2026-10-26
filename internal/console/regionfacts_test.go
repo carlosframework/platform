@@ -45,8 +45,8 @@ func TestRegionFactsByCase(t *testing.T) {
 		text, sentence string
 		source         string
 	}{
-		{"shop", nil, true, "Dublin (ie)", "This app's region is Dublin (ie).", "The platform default."},
-		{"blog", nil, true, "London (uk)", "This app's region is London (uk).", "From your timezone when the app was created."},
+		{"shop", nil, true, "Dublin (IE)", "This app's region is Dublin (IE).", "The platform default."},
+		{"blog", nil, true, "London (UK)", "This app's region is London (UK).", "From your timezone when the app was created."},
 		{"cart", nil, true, "fleet private", "This app runs on your fleet private.", ""},
 		{"legacy", legacyRows, true, "fleet private", "This app runs on your fleet private.", ""},
 		{"legacy", nil, false, "", "", ""},
@@ -120,7 +120,7 @@ func TestElsewhereCounts(t *testing.T) {
 		row("bac", "uk", false), // another account's row: never counted
 	}
 	got := elsewhereCounts(routes, "bab", stored)
-	if len(got) != 2 || got[0].Line() != "also in London (uk): 2 instances" || got[1].Line() != "also in Sydney (au): 1 instance" {
+	if len(got) != 2 || got[0].Line() != "also in London (UK): 2 instances" || got[1].Line() != "also in Sydney (AU): 1 instance" {
 		t.Fatalf("elsewhere = %+v", got)
 	}
 	if elsewhereCounts(routes, "bab", appRegionFacts{}) != nil {
@@ -170,7 +170,7 @@ func TestLivePlacesNamedAndFleetAppRegions(t *testing.T) {
 		t.Fatalf("LivePlacesNamed = %+v %v", rows, err)
 	}
 	got := fx.srv.fleetAppRegions([]string{"shop", "blog", "cart", "missing"})
-	if got["shop"] != "London (uk)" || got["cart"] != "London (uk)" {
+	if got["shop"] != "London (UK)" || got["cart"] != "London (UK)" {
 		t.Fatalf("fleet app regions = %v", got)
 	}
 	if _, has := got["blog"]; has {
