@@ -175,7 +175,7 @@ func (s *Server) applyUpdates(ctx context.Context, acct *Account, app, principal
 			return updatesView{}, st, msg
 		}
 	}
-	if err := provision.UpdateRecord(ctx, s.cfg.Releases, next, etag); err != nil {
+	if err := s.withRecordLock(next.Account, next.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, next, etag) }); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			return updatesView{}, http.StatusConflict, updatewords.Text("settings.console.changed")
 		}
@@ -215,7 +215,7 @@ func (s *Server) requestInstall(ctx context.Context, acct *Account, app, princip
 		}
 		next := *rec
 		next.InstallRequest = &provision.InstallRequest{ID: id, FastTrack: fast, At: time.Now().UTC().Truncate(time.Second), By: principal}
-		err := provision.UpdateRecord(ctx, s.cfg.Releases, next, etag)
+		err := s.withRecordLock(next.Account, next.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, next, etag) })
 		if errors.Is(err, release.ErrCASConflict) {
 			continue // another writer moved the record: read it again
 		}

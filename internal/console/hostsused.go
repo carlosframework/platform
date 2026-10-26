@@ -165,6 +165,7 @@ func recordUse(rec provision.Record) provision.HostUse {
 // (the instance, seed and import doors): the mark for a data kind, then
 // provision.CreateRecord. Exempt kinds write as before.
 func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) error {
+	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
 	if rec.DataKind() {
 		if err := s.markBeforeCreate(ctx, recordUse(rec), provision.RecordKey(rec.Account, rec.App, rec.Host)); err != nil {
 			return err
@@ -176,6 +177,7 @@ func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) e
 // createSidecarMarked is the sidecar door's create: a sidecar is always a
 // data kind, marked at its host, then provision.CreateSidecarRecord.
 func (s *Server) createSidecarMarked(ctx context.Context, rec provision.SidecarRecord) error {
+	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
 	u := provision.HostUse{Host: rec.Host, Account: rec.Account, App: rec.App, Kind: "sidecar", Source: "create"}
 	if err := s.markBeforeCreate(ctx, u, provision.SidecarRecordKey(rec.Account, rec.App, rec.Name)); err != nil {
 		return err

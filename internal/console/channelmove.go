@@ -175,7 +175,7 @@ func (s *Server) handleAPIInstanceChannel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	rec.Channel = to
-	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
+	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict, "this instance changed while the request was in flight — try again")
 			return
@@ -217,7 +217,7 @@ func (s *Server) executePendingRouteChannel(ctx context.Context, acct *Account, 
 		return "", staleProposal("the instance is on " + rec.Channel + " now")
 	}
 	rec.Channel = p.To
-	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
+	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {
 		log.Printf("console: execute route-channel %s/%s/%s: %v", acct.Sqid, app, p.Host, err)
 		return "", errors.New("could not change the channel — try again")
 	}

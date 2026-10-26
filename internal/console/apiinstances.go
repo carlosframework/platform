@@ -2427,7 +2427,7 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// writer: nothing here hand-builds an object body, so upstream ORDER —
 	// which the reconcile pass's shapeMismatch compares verbatim against the
 	// registry's joined column — lands exactly as the caller stated it.
-	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
+	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict,
 				"instance "+host+" changed while this request was in flight — read it again and re-apply")

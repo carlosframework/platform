@@ -1313,7 +1313,8 @@ type Server struct {
 	// is "nothing read yet": every label is its code.
 	labelNames regionNamesState
 	// retireBeforeDeleteHook, when set, runs in the canary retire between
-	// the follower check and the final record comparison. Tests only.
+	// the follower check and the final record comparison, holding the app
+	// lock. Tests only.
 	retireBeforeDeleteHook func()
 	// startedAt overrides when this console started (zero: the process
 	// start, processStart; tests set it), and deletions is when it last
@@ -5913,8 +5914,9 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	// couldn't check" must never be read as "nobody follows this channel".
 	checkCtx, cancelCheck := context.WithTimeout(r.Context(), 15*time.Second)
 	// The app's records as they stand before the check, compared again just
-	// before the delete: no lock covers record writes, so a record created,
-	// changed or deleted in between refuses the retire (recordStamps).
+	// before the delete: the check itself runs without the app lock, so a
+	// record created, changed or deleted in between refuses the retire
+	// (recordStamps).
 	before, err := s.recordStamps(checkCtx, acct.Sqid, app)
 	var hosts []string
 	if err == nil {
@@ -5954,6 +5956,11 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		s.confirmRetireCanary(w, r, addr, raw, acct, role, app, name)
 		return
 	}
+	// The app lock from the re-list through the delete: every console
+	// record write holds it too (recordlock.go), so a follower created or
+	// moved onto this channel lands before the re-list, which refuses, or
+	// after the pointer is gone (#407).
+	unlockApp := s.lockApp(acct.Sqid, app)
 	err = s.appMutation(ctx, acct, app, "canary-retire", func(ctx context.Context) error {
 		if h := s.retireBeforeDeleteHook; h != nil {
 			h()
@@ -5982,15 +5989,16 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 			}
 			return err
 		}
-		// A record written after the comparison above and before this delete
-		// reaches its box only after the serial bump, by which time the
-		// pointer is gone: the same as creating an instance on a channel
-		// nobody has promoted, which the create door allows. No restore is
-		// attempted: the store cannot tell "deleted the revision read" from
-		// "already gone", so putting bytes back could resurrect a pointer
-		// someone else removed.
+		// No console record write lands between the comparison above and
+		// this delete: each holds the app lock held here. One that waited
+		// lands after it, on a channel with no pointer: the same as creating
+		// an instance on a channel nobody has promoted, which the create
+		// door allows. No restore is attempted: the store cannot tell
+		// "deleted the revision read" from "already gone", so putting bytes
+		// back could resurrect a pointer someone else removed.
 		return nil
 	})
+	unlockApp()
 	if errors.Is(err, errRetireUnsettled) {
 		log.Printf("console: retire %s %s: %v", app, channel, err)
 		back("err", "Could not verify no hosts follow this channel — try again.")

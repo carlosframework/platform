@@ -41,6 +41,10 @@ type deletableStore struct {
 	// witness, when set, sees each Delete and DeleteIfMatch before the hook
 	// above: newConsoleFixtureWith's deletion-evidence check (#415).
 	witness atomic.Pointer[func(key string)]
+	// putWitness, when set, sees each Put the store accepted, with the body
+	// that was at the key just before (nil for none):
+	// newConsoleFixtureWith's app-lock check on record writes (#407).
+	putWitness atomic.Pointer[func(key string, body, prev []byte)]
 }
 
 func (d *deletableStore) setGetHook(h func(ctx context.Context, key string) error) {
@@ -74,7 +78,15 @@ func (d *deletableStore) Put(ctx context.Context, key string, body []byte, ifMat
 	if h := d.putHook; h != nil {
 		h(ctx, key)
 	}
+	var witnessPrev []byte
+	w := d.putWitness.Load()
+	if w != nil && *w != nil {
+		witnessPrev, _, _ = d.Store.Get(ctx, key)
+	}
 	etag, err := d.Store.Put(ctx, key, body, ifMatch)
+	if w != nil && *w != nil && err == nil {
+		(*w)(key, body, witnessPrev)
+	}
 	if h := d.afterPut; h != nil && err == nil {
 		h(ctx, key)
 	}

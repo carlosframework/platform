@@ -647,8 +647,9 @@ func recordKeyUnder(key, prefix string) bool {
 // recordStamps is every instance and sidecar record key of acct/app with
 // its modification time. The canary retire takes it before its check and
 // again just before deleting the pointer, and refuses on any difference:
-// no lock covers record writes, so this is what notices a follower
-// created, moved or deleted in between.
+// the check runs without the app lock, so this is what notices a follower
+// created, moved or deleted in between. The second listing and the delete
+// run under the app lock every console record write takes (recordlock.go).
 func (s *Server) recordStamps(ctx context.Context, acct, app string) (map[string]time.Time, error) {
 	out := map[string]time.Time{}
 	if s.cfg.Releases == nil {

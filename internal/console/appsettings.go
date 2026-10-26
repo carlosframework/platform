@@ -1119,7 +1119,7 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 		back("err", err.Error()+".")
 		return
 	}
-	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
+	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			back("err", "The instance changed while this request was in flight — try again.")
 			return
@@ -1246,7 +1246,7 @@ func (s *Server) handleAppRateLimit(w http.ResponseWriter, r *http.Request) {
 		back("err", rateLimitFailedCopy)
 		return
 	}
-	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
+	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {
 		log.Printf("console: rate limit write %s/%s/%s: %v", acct.Sqid, app, host, err)
 		back("err", rateLimitFailedCopy)
 		return
