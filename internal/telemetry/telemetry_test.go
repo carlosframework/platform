@@ -36,6 +36,12 @@ func TestResolveAppThenAccountThenDefault(t *testing.T) {
 	if r.LogLevel != LogLevelWarn || r.Count != CountOff || r.CountFrom != "app" {
 		t.Fatalf("app override = %+v", r)
 	}
+	// An empty app is the account level alone, on a store that refuses the
+	// "apps/bab//telemetry.json" key a read of AppKey("bab", "") would name.
+	r, err = Resolve(ctx, s, "bab", "")
+	if err != nil || r.Count != CountEdge || r.CountFrom != "account" || r.LogLevel != LogLevelWarn {
+		t.Fatalf("account alone = %+v %v", r, err)
+	}
 	// Update preserves the other key.
 	if err := Update(ctx, s, AppKey("bab", "web"), func(st *Settings) { st.Errors = &Errors{LogLevel: LogLevelError} }); err != nil {
 		t.Fatal(err)

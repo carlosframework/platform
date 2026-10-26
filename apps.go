@@ -520,6 +520,8 @@ func runAppsCreate(args []string) {
 			"stamps from the route row and which therefore lies until the process restarts; "+
 			`the build must appear as a whole whitespace-delimited word in the body, e.g. "ok abc1234"`)
 	region := fs.String("region", "", flagRegionAppsCreate)
+	analyticsOn := fs.Bool("analytics", false, "turn analytics on for the new app (default: follow the account)")
+	analyticsOff := fs.Bool("no-analytics", false, "turn analytics off for the new app (default: follow the account)")
 	// Not accountFlags: that helper also registers --registry for direct-mode
 	// resolution, and this verb never resolves locally — the console resolves
 	// the account against the caller's own memberships.
@@ -530,7 +532,12 @@ func runAppsCreate(args []string) {
 	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" {
 		log.Fatal("usage: carlos apps create --app <name> [--place fleet/<f>] [--control-plane] " +
-			"[--build-probe /path] [--region <code>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>]")
+			"[--build-probe /path] [--region <code>] [--analytics | --no-analytics] " +
+			"[--account <sqid|name>] [--account-id <sqid>] [--console <origin>]")
+	}
+	analytics, err := analyticsChoice(*analyticsOn, *analyticsOff)
+	if err != nil {
+		log.Fatalf("apps create: %v", err)
 	}
 	// Client-side gates before the server's: the create limiter charges
 	// ATTEMPTS, so a name — or a place or build-probe value — the server is
@@ -567,8 +574,8 @@ func runAppsCreate(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	region2 := strings.TrimSpace(*region)
-	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2, *controlPlane, probe2,
-		region2, detectTimezone())
+	res, err := sess.createAppAnalytics(context.Background(), acct, strings.TrimSpace(*app), place2, *controlPlane, probe2,
+		region2, detectTimezone(), analytics)
 	if err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
@@ -610,6 +617,57 @@ func runAppsCreate(args []string) {
 		}
 		fmt.Fprintf(stdout, "  build probe: %s\n", res.BuildProbe)
 	}
+	// The same "what actually stuck" check for --analytics/--no-analytics:
+	// the console echoes what the app now resolves to, and an older console
+	// echoes nothing at all.
+	if err := analyticsMismatchErr(res.App, analytics, res.Analytics); err != nil {
+		log.Fatalf("apps create: %v", err)
+	}
+	if line := analyticsLine(res); line != "" {
+		fmt.Fprintf(stdout, "  %s\n", line)
+	}
+}
+
+// analyticsChoice maps --analytics and --no-analytics onto the create
+// request's "analytics" value: "" (neither: follow the account), "edge" or
+// "off". Both at once is refused before any call.
+func analyticsChoice(on, off bool) (string, error) {
+	switch {
+	case on && off:
+		return "", errors.New("choose --analytics or --no-analytics, not both")
+	case on:
+		return "edge", nil
+	case off:
+		return "off", nil
+	}
+	return "", nil
+}
+
+// analyticsLine is the create output's analytics line, from the console's
+// echo: "" from a console too old to echo it.
+func analyticsLine(res apiCreateAppResult) string {
+	if res.Analytics == "" {
+		return ""
+	}
+	state := "off"
+	if res.Analytics == "edge" {
+		state = "on"
+	}
+	if res.AnalyticsFrom == "app" {
+		return "analytics: " + state + ", set for this app"
+	}
+	return "analytics: " + state + ", following the account"
+}
+
+// analyticsMismatchErr compares the analytics choice asked for with what
+// the console echoed, the way placementMismatchErr does for --place. No
+// choice asked for is never a mismatch.
+func analyticsMismatchErr(app, requested, echoed string) error {
+	if requested == "" || requested == echoed {
+		return nil
+	}
+	return fmt.Errorf("the app %s was created, but the console did not confirm its analytics setting. "+
+		"Set it with: carlos analytics --app %s --set-count %s", app, app, requested)
 }
 
 // placementMismatchErr compares what --place asked for (requested) against

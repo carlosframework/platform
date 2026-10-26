@@ -208,7 +208,9 @@ func TestRunningLeftoversNameTheTab(t *testing.T) {
 func TestLogsToolbar(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
-	for _, tab := range []string{"logs", "errors", "availability", "analytics"} {
+	// Analytics is off for kass and nothing is counted, so its tab hides the
+	// range picker on today (the on-ramp's off state); any other range keeps it.
+	for _, tab := range []string{"logs", "errors", "availability", "analytics?range=7d"} {
 		status, _, body := get(t, c, fx.u("/apps/kass/"+tab))
 		if status != 200 {
 			t.Fatalf("GET /apps/kass/%s = %d", tab, status)

@@ -39,7 +39,29 @@
       .catch(function () {});
   })();
   </script>{{end}}
+  {{- /* The checkbox comes before the hidden "off": a ticked box posts
+       count=edge first, and FormValue reads the first value. A member's box
+       is disabled and posts nothing, so the app follows the account. */}}
+  {{- with .NewAppAnalytics}}
+  <label><input type="checkbox" name="count" value="edge"{{if .On}} checked{{end}}{{if not $.IsOwner}} disabled{{end}}>
+    Count page views and visitors with analytics</label>
+  {{- if $.IsOwner}}
+  <input type="hidden" name="count" value="off">
+  {{- end}}
+  <p class="small">No JavaScript, no cookie, no stored IP.
+    {{if .On}}This account's default is on.{{else}}This account's default is off.{{end}}
+    {{- if not $.IsOwner}} Only an owner can change this.{{end}}</p>
+  {{- end}}
   <button type="submit">Create app</button>
+  {{- /* After Create app on purpose: Enter in the name field presses the
+       form's first submit button, and that must create the app, never
+       change the account default. This one posts the same form to the
+       account's analytics door, which comes back here (back=new-app). */}}
+  {{- if and .NewAppAnalytics .IsOwner}}
+  <input type="hidden" name="back" value="new-app">
+  <button type="submit" class="btn-sm" formaction="{{.Base}}/analytics/setting" formnovalidate>Make this the account default</button>
+  <p class="small">The account default also applies to every existing app without its own setting.</p>
+  {{- end}}
 </form>
 <p class="small">Names are lowercase letters, digits, and dashes, starting with a letter — unique within this account, not across the platform.</p>
 {{template "bottom" .}}{{end}}

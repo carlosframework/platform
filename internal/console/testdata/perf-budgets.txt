@@ -29,6 +29,7 @@ GET /auth/cli/whoami skip: a bearer-token JSON door, not a screen; timed in prod
 /fleet/economics/tier skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
 
 # Deferred parts: timed and printed, exempt from 150 ms and the call count.
+GET /a/{sqid}/apps/new calls 1: the account telemetry settings, which set the analytics checkbox the form starts from (1 S3 call warm, 10 ms or less)
 GET /a/{sqid}/apps/{app}/logs/data deferred: deferred part (the Logs tab's data endpoint)
 
 # Known slow today (measured 2026-10-26 after console-perf-quick-wins, with

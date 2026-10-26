@@ -64,6 +64,23 @@ func analyticsFormValues(r *http.Request) (count, door, bad string) {
 	return count, door, ""
 }
 
+// The two places besides the settings pages an analytics switch may send the
+// browser back to (the "back" form field): the app's Analytics tab, and the
+// Create an app form. Anything else is the settings page, as before.
+const (
+	analyticsBackTab    = "analytics"
+	analyticsBackNewApp = "new-app"
+)
+
+// The on-ramp's flashes (copy deck 2026-10-26-analytics-onramp-copy.md,
+// AN-C06, AN-C19, AN-C20): said where the button was pressed, in words
+// rather than the settings vocabulary.
+const (
+	analyticsTurnedOnFlash          = "Analytics is on for this app. Page views appear here as they are counted."
+	analyticsAccountDefaultOnFlash  = "Analytics is now on for every app in this account without its own setting."
+	analyticsAccountDefaultOffFlash = "Analytics is now off for every app in this account without its own setting."
+)
+
 // analyticsFlash is what the owner is told after a save: what is now true,
 // named, rather than "saved".
 func analyticsFlash(count, door, scope string) string {
@@ -97,6 +114,13 @@ func (s *Server) handleAppAnalyticsSetting(w http.ResponseWriter, r *http.Reques
 	}
 	count, door, bad := analyticsFormValues(r)
 	back := appSettingsURL(acct.Sqid, app, "errors-analytics")
+	// The Analytics tab's Turn on analytics button names the tab as where to
+	// come back to, on success and refusal alike. A token, never a URL: the
+	// door picks the path, so no form can send the browser anywhere else.
+	fromTab := r.FormValue("back") == analyticsBackTab
+	if fromTab {
+		back = "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/analytics"
+	}
 	// The setting lives in the deployment bucket, so a console without one
 	// has nowhere to put it — refused before the write rather than panicking
 	// inside it, exactly as the errors level is.
@@ -122,7 +146,11 @@ func (s *Server) handleAppAnalyticsSetting(w http.ResponseWriter, r *http.Reques
 	// Box-consumed: the edge starts or stops counting on the next pass, so
 	// the serial moves rather than leaving it to the hourly floor.
 	s.bumpSerial(r.Context())
-	s.setFlash(w, "ok", analyticsFlash(count, door, "for this app"))
+	flash := analyticsFlash(count, door, "for this app")
+	if fromTab && count == telemetry.CountEdge && door == "" {
+		flash = analyticsTurnedOnFlash
+	}
+	s.setFlash(w, "ok", flash)
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
@@ -143,6 +171,12 @@ func (s *Server) handleAccountAnalyticsSetting(w http.ResponseWriter, r *http.Re
 	}
 	count, door, bad := analyticsFormValues(r)
 	back := "/a/" + url.PathEscape(acct.Sqid) + "/settings"
+	// The Create an app form's Make this the account default button comes
+	// back to that form, by token for the reason the app door gives.
+	fromNewApp := r.FormValue("back") == analyticsBackNewApp
+	if fromNewApp {
+		back = "/a/" + url.PathEscape(acct.Sqid) + "/apps/new"
+	}
 	if s.cfg.Releases == nil {
 		s.setFlash(w, "err", "No deployment bucket on this host, so this setting cannot be stored.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
@@ -165,7 +199,14 @@ func (s *Server) handleAccountAnalyticsSetting(w http.ResponseWriter, r *http.Re
 	// the reason handleAccountErrorLevel spells out.
 	s.audit(acct, accountAuditSubject, addr, "analytics-setting", "set the account's "+analyticsAudit(count, door))
 	s.bumpSerial(r.Context())
-	s.setFlash(w, "ok", analyticsFlash(count, door, "for every app without its own setting"))
+	flash := analyticsFlash(count, door, "for every app without its own setting")
+	if fromNewApp && door == "" {
+		flash = analyticsAccountDefaultOffFlash
+		if count == telemetry.CountEdge {
+			flash = analyticsAccountDefaultOnFlash
+		}
+	}
+	s.setFlash(w, "ok", flash)
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
@@ -198,6 +239,16 @@ type analyticsWindow struct {
 	Setting   telemetry.Resolved
 	ChartBars []chartBar
 	ChartMax  int64
+}
+
+// HasData reports whether the window holds anything counted. With analytics
+// off the tab hides its tables and chart unless it does: numbers collected
+// while it was on stay visible, and an app that never counted shows only the
+// switch rather than empty tables.
+func (w analyticsWindow) HasData() bool {
+	s := w.Sum
+	return s.PV > 0 || s.Bots > 0 || s.Bytes > 0 || s.Visitors > 0 ||
+		len(s.Pages) > 0 || len(s.Referers) > 0 || len(s.Events) > 0 || len(s.Countries) > 0
 }
 
 // chartBar is one plotted column: the reading, and the rectangle that draws

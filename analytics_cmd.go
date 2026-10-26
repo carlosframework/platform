@@ -15,7 +15,8 @@ import (
 const analyticsUsage = `usage: carlos analytics --app <a> [flags]
 
 Page views, daily visitors, bytes served, top pages, top referers and named
-events, counted at the edge. Off until you turn it on.
+events, counted at the edge. New accounts start with analytics on. Existing
+accounts keep their current setting.
 
 --range is today, 7d or 30d; multi-day visitor totals are daily visitors
 summed. The same view is the Analytics tab on the app's dashboard.

@@ -18,13 +18,24 @@ import (
 func has(body, plain string) bool { return strings.Contains(body, html.EscapeString(plain)) }
 
 // newAppFormGolden is the base tree's own rendering of the create-app form
-// (the branch base, switch off), with the session's CSRF value blanked.
+// (the branch base, switch off), with the session's CSRF value blanked, plus
+// the analytics on-ramp's checkbox block as an owner sees it on an account
+// whose default is off (analyticsonramp.go): the picker's absence is what
+// this pins, and the analytics block sits where the picker would.
 const newAppFormGolden = `<form class="signin" method="post" action="/a/bab/apps/new">
   <input type="hidden" name="csrf" value="CSRF">
   <label class="visually-hidden" for="app-name">App name</label>
   <input id="app-name" type="text" name="name" placeholder="my-app" autofocus
     required pattern="[A-Za-z][A-Za-z0-9-]{0,31}" maxlength="32">
+  <label><input type="checkbox" name="count" value="edge">
+    Count page views and visitors with analytics</label>
+  <input type="hidden" name="count" value="off">
+  <p class="small">No JavaScript, no cookie, no stored IP.
+    This account's default is off.</p>
   <button type="submit">Create app</button>
+  <input type="hidden" name="back" value="new-app">
+  <button type="submit" class="btn-sm" formaction="/a/bab/analytics/setting" formnovalidate>Make this the account default</button>
+  <p class="small">The account default also applies to every existing app without its own setting.</p>
 </form>`
 
 // newAppForm is the rendered <form>…</form>, CSRF value blanked.

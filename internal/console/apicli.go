@@ -31,6 +31,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/svcrole"
+	"github.com/carlosframework/platform/internal/telemetry"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -405,12 +406,35 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		BuildProbe   string `json:"build_probe"`
 		Region       string `json:"region"`
 		Timezone     string `json:"timezone"`
+		// Analytics is the new app's counting choice (`carlos apps create
+		// --analytics/--no-analytics`): "" follows the account, otherwise
+		// edge or off. An older console ignores the key; the "analytics"
+		// echo below is how the CLI tells.
+		Analytics string `json:"analytics"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
 	name := normalizeAppName(req.Name)
 	place := strings.TrimSpace(req.Place)
+	// Like control_plane: a choice the caller may not make refuses the whole
+	// create before the claim. Only a person who owns the account may choose
+	// analytics different from the account's; a service credential holds no
+	// role, so it may only name what the account already has.
+	analyticsOwner := p.Kind == PrincipalUser && acct.Role == RoleOwner
+	if req.Analytics != "" && !validCount(req.Analytics) {
+		jsonError(w, http.StatusBadRequest, `analytics must be "edge", "off" or absent`)
+		return
+	}
+	if err := s.checkNewAppAnalytics(r.Context(), acct.Sqid, req.Analytics, analyticsOwner); err != nil {
+		if errors.Is(err, errAnalyticsNotOwner) {
+			jsonError(w, http.StatusForbidden, newAppAnalyticsNotOwnerMsg)
+			return
+		}
+		log.Printf("console: api create %s/%s: read analytics default: %v", acct.Sqid, name, err)
+		jsonError(w, http.StatusBadGateway, "could not read the account's analytics setting. Try again")
+		return
+	}
 	// Validated BEFORE claimApp, like place: a refused flag refuses the WHOLE
 	// create rather than leaving a claimed name with the wrong shape, and a
 	// shape the server is certain to refuse costs no claim attempt.
@@ -541,6 +565,17 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			"build_probe":   gotProbe,
 		}
 		s.echoCreatedRegion(r.Context(), acct, name, out)
+		// "analytics" and "analytics_from" echo what the app now resolves to,
+		// read back after the write, so the CLI compares that with what it
+		// asked for. A failed write leaves the app following the account.
+		if err := s.applyNewAppAnalytics(r.Context(), acct, name, addr, req.Analytics, analyticsOwner); err != nil {
+			log.Printf("console: api create %s/%s: analytics setting: %v", acct.Sqid, name, err)
+		}
+		if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, name); err != nil {
+			log.Printf("console: api create %s/%s: read back analytics: %v", acct.Sqid, name, err)
+		} else {
+			out["analytics"], out["analytics_from"] = res.Count, res.CountFrom
+		}
 		writeJSON(w, http.StatusOK, out)
 	default:
 		// Any future claimOutcome lands here rather than silently 200ing

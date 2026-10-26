@@ -2026,6 +2026,9 @@ func normalizeHost(host string) string {
 // page is the one bag every template reads from; unused fields are ignored.
 type page struct {
 	RegionPicker *regionPickerView // new-app page: nil = no picker
+	// NewAppAnalytics is the new-app page's analytics checkbox: nil = no
+	// checkbox, and the app follows the account (analyticsonramp.go).
+	NewAppAnalytics *newAppAnalyticsView
 
 	AccountStore      *accountStoreView
 	StoreQueue        *storeQueueView
@@ -2671,6 +2674,15 @@ func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Acco
 	now := time.Now()
 	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, ownerAddr, now)
 	if err != nil {
+		return nil, err
+	}
+	// The default-on analytics setting is written after the manifest and
+	// before the membership is published, so an account that exists for its
+	// owner always has it. A failure is handled like a failed CreateAccount
+	// below: the account is stranded and the caller reports the outage.
+	if err := s.startNewAccountAnalytics(ctx, sqid); err != nil {
+		log.Printf("console: minted account %s (id %d, %q) into the bucket but could not turn analytics on: "+
+			"%v — accounts/%s/account.json is stranded with no owner", sqid, id, name, err, sqid)
 		return nil, err
 	}
 	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
@@ -4941,6 +4953,7 @@ func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
 	p.Title = "Create an app"
 	p.ActiveNav = "apps"
 	p.RegionPicker = s.newAppPicker(r.Context(), s.personIP(r))
+	p.NewAppAnalytics = s.newAppAnalytics(r.Context(), acct.Sqid)
 	s.render(w, http.StatusOK, "app_new", p)
 }
 
@@ -4977,6 +4990,26 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail(regionCopy.Unavailable)
 		return
 	}
+	// The analytics checkbox (the on-ramp): "count" is edge or off from an
+	// owner's form, absent from a member's (whose checkbox is disabled) and
+	// from any older form, which then follows the account. A member's
+	// hand-written choice that differs from the account is refused here,
+	// before the claim, rather than silently dropped.
+	owner := role == RoleOwner
+	choice := r.FormValue("count")
+	if choice != "" && !validCount(choice) {
+		fail("Choose edge or off for counting.")
+		return
+	}
+	if err := s.checkNewAppAnalytics(r.Context(), acct.Sqid, choice, owner); err != nil {
+		if errors.Is(err, errAnalyticsNotOwner) {
+			fail(newAppAnalyticsNotOwnerFlash)
+			return
+		}
+		log.Printf("console: create %s/%s: read analytics default: %v", acct.Sqid, name, err)
+		fail("Could not create the app. Please try again.")
+		return
+	}
 	// The browser door never places at create time, so the second return
 	// (what actually stuck) is "" here and there is nothing to echo it to —
 	// this form has no placement concept at all. With
@@ -4992,7 +5025,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("Could not create the app. Please try again.")
 		return
 	}
-	outcome, msg, held := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner, rq)
+	outcome, msg, held := s.claimApp(r.Context(), acct, name, addr, "", owner, rq)
 	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
@@ -5021,7 +5054,14 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 			detail = fmt.Sprintf(regionCopy.AuditCreated, name, regionlabel.ForCode(region, s.regionHome(), s.regionNames()).Text)
 		}
 		s.audit(acct, name, addr, "create", detail)
-		s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
+		// After the claim, like the CLI door's flags: a failed write leaves the
+		// app created and following the account, and says so.
+		if err := s.applyNewAppAnalytics(r.Context(), acct, name, addr, choice, owner); err != nil {
+			log.Printf("console: create %s/%s: analytics setting: %v", acct.Sqid, name, err)
+			s.setFlash(w, "err", newAppAnalyticsSaveFailedFlash(name))
+		} else {
+			s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
+		}
 		http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
 	}
 }

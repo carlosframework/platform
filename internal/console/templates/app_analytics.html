@@ -5,13 +5,25 @@
 
 <h2 class="visually-hidden">Analytics</h2>
 {{if .AnalyticsErr}}<p class="banner error">{{.AnalyticsErr}}</p>{{end}}
-{{if not .AnalyticsWin.On}}
-<p><strong>Analytics is off for this app</strong> (from the {{.AnalyticsWin.Setting.CountFrom}}).
-When on, the edge counts HTML page views and daily visitors as it serves them: no JavaScript, no cookie,
-no stored IP. A visitor is a salted hash that changes every day.
-Turn it on for this app in <a href="{{.Nav}}/apps/{{.AppName}}/settings/errors-analytics">Settings, under Errors and analytics</a>,
-or for the whole account in the account's <a href="{{.Nav}}/settings">Settings</a>.</p>
+{{/* A failed read resolves to the defaults, which say "off": offering the
+     switch then would be a guess, so the error stands alone. */}}
+{{if and (not .AnalyticsErr) (not .AnalyticsWin.On)}}
+<p><strong>Analytics is off for this app.</strong>
+When analytics is on, the edge counts HTML page views and daily visitors. No JavaScript, no cookie, no stored IP.</p>
+{{if .IsOwner}}
+<form method="post" action="{{.Base}}/apps/{{.AppName}}/analytics/setting">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="count" value="edge">
+  <input type="hidden" name="back" value="analytics">
+  <button type="submit">Turn on analytics</button>
+</form>
+{{else}}
+<p class="small">An account owner can turn on analytics.</p>
 {{end}}
+{{end}}
+{{/* The range picker always shows: numbers counted while analytics was on
+     stay reachable after it is switched off. With nothing counted in the
+     window there are no empty tables, chart or "Nothing yet" rows. */}}
 <form method="get" class="toolbar">
   <label>range
     <select name="range">
@@ -22,6 +34,7 @@ or for the whole account in the account's <a href="{{.Nav}}/settings">Settings</
   </label>
   <button type="submit" class="btn-sm">Update</button>
 </form>
+{{if or .AnalyticsWin.On .AnalyticsWin.HasData}}
 {{with .AnalyticsWin}}
 <div class="tablewrap"><table>
   <tr><th>Page views</th><th>Visitors{{if ne $.AnalyticsRange "today"}} (daily visitors, summed){{end}}</th><th>Bytes served</th><th>Bots excluded</th><th>Dropped</th></tr>
@@ -45,5 +58,6 @@ or for the whole account in the account's <a href="{{.Nav}}/settings">Settings</
 {{range geoAttributions .Sum.GeoSources}}<p class="small"><a href="{{.URL}}">{{.Text}}</a></p>{{end}}
 {{end}}
 <p class="small">Times are UTC. The same view from a terminal: <code>carlos analytics --app {{.AppName}} --range {{.AnalyticsRange}}</code>.</p>
+{{end}}
 {{template "bottom" .}}{{end}}
 {{define "kvtable"}}{{if .}}<div class="tablewrap"><table>{{range sortedKV .}}<tr><td>{{.Key}}</td><td>{{.Value}}</td></tr>{{end}}</table></div>{{else}}<p class="small">Nothing yet.</p>{{end}}{{end}}

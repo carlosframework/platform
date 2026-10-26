@@ -1052,6 +1052,13 @@ type apiCreateAppResult struct {
 	// RegionLabel is the stored region's label, "London (UK)" (region
 	// labels spec §4); "" from an older console.
 	RegionLabel string `json:"region_label"`
+
+	// Analytics is what the new app's counting resolves to after the
+	// create, "edge" or "off", and AnalyticsFrom where that comes from
+	// ("app", "account" or "default"). Both "" from an older console, which
+	// also ignores a requested choice; runAppsCreate checks the echo.
+	Analytics     string `json:"analytics"`
+	AnalyticsFrom string `json:"analytics_from"`
 }
 
 // createApp claims one app name through the console — the API door onto the
@@ -1082,6 +1089,15 @@ type apiCreateAppResult struct {
 // (validBuildProbe, apps.go), same "a shape the server is certain to
 // refuse should cost nothing" principle as place.
 func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string, controlPlane bool, buildProbe, region, timezone string) (apiCreateAppResult, error) {
+	return s.createAppAnalytics(ctx, a, app, place, controlPlane, buildProbe, region, timezone, "")
+}
+
+// createAppAnalytics is createApp with the new app's analytics choice:
+// "" follows the account, "edge" or "off" asks for that (`carlos apps create
+// --analytics/--no-analytics`). Only an owner may ask for something other
+// than the account's default; the console refuses anyone else before the
+// name is claimed.
+func (s *apiSession) createAppAnalytics(ctx context.Context, a apiAcct, app, place string, controlPlane bool, buildProbe, region, timezone, analytics string) (apiCreateAppResult, error) {
 	in := struct {
 		Name         string `json:"name"`
 		Place        string `json:"place,omitempty"`
@@ -1089,7 +1105,8 @@ func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string
 		BuildProbe   string `json:"build_probe,omitempty"`
 		Region       string `json:"region,omitempty"`
 		Timezone     string `json:"timezone,omitempty"`
-	}{app, place, controlPlane, buildProbe, region, timezone}
+		Analytics    string `json:"analytics,omitempty"`
+	}{app, place, controlPlane, buildProbe, region, timezone, analytics}
 	status, body, err := s.postJSON(ctx, apiPath(a, "new", ""), in)
 	if err != nil {
 		return apiCreateAppResult{}, err

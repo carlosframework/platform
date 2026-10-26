@@ -105,7 +105,10 @@ type Resolved struct {
 }
 
 // Resolve reads both levels and folds them over the defaults. A store
-// error fails the resolve; an absent object at either level is fine.
+// error fails the resolve; an absent object at either level is fine. An
+// empty app resolves the account level alone (the account settings page and
+// the create form ask that way): there is no app object to read, and
+// AppKey(sqid, "") is a key some stores refuse outright.
 func Resolve(ctx context.Context, s release.Store, sqid, app string) (Resolved, error) {
 	if s == nil {
 		return Fold(Settings{}, Settings{}), nil
@@ -113,6 +116,9 @@ func Resolve(ctx context.Context, s release.Store, sqid, app string) (Resolved, 
 	acct, _, err := Read(ctx, s, AccountKey(sqid))
 	if err != nil {
 		return Fold(Settings{}, Settings{}), err
+	}
+	if app == "" {
+		return Fold(acct, Settings{}), nil
 	}
 	appSt, _, err := Read(ctx, s, AppKey(sqid, app))
 	if err != nil {

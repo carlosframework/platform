@@ -127,6 +127,10 @@ prints one line saying which and why:
 carlos apps create --app hello --region uk
 ```
 
+`--analytics` or `--no-analytics` turns analytics on or off for the new app.
+Without either, the app follows the account's setting. Only an owner can
+choose differently from the account.
+
 A name is also refused when its platform apex, `<app>.<account>.<apps
 domain>`, is already taken: by another app's instance, even one in the Trash,
 or by any route there at all. The new app would otherwise never get an address
@@ -1425,7 +1429,8 @@ Records the edge filed before causes were recorded are grouped under
 
 Page views, daily visitors, bytes served, top pages, top referers and named
 events, counted at the edge as it serves your app: no JavaScript, no cookie,
-no stored IP. Off until you turn it on, for one app or for the whole account.
+no stored IP. New accounts start with analytics on. Turn it on or off for one
+app or for the whole account.
 
 ```sh
 carlos analytics --app hello --set-count edge

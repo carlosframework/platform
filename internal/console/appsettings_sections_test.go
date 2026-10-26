@@ -160,21 +160,8 @@ func TestTelemetryHintsLinkTheSection(t *testing.T) {
 		t.Errorf("Errors tab hint does not link the Errors and analytics section:\n%s", errs)
 	}
 
-	_, _, an := get(t, c, fx.u("/apps/titogo/analytics"))
-	i := strings.Index(an, "Turn it on for this app in ")
-	if i < 0 {
-		t.Fatalf("Analytics tab (off) has no hint:\n%s", an)
-	}
-	hint, _, _ := strings.Cut(an[i:], "</p>")
-	for _, want := range []string{section + ">Settings, under Errors and analytics</a>",
-		"or for the whole account in the account's <a href=", `/settings">Settings</a>.`} {
-		if !strings.Contains(hint, want) {
-			t.Errorf("Analytics tab hint missing %q: %s", want, hint)
-		}
-	}
-	if strings.Contains(hint, `/apps/titogo/settings">`) {
-		t.Errorf("Analytics tab hint still links the app's General settings: %s", hint)
-	}
+	// The Analytics tab's off state no longer points at Settings: it carries
+	// its own Turn on analytics button (TestAnalyticsTabOffStateOwner).
 }
 
 func TestAppSettingsURL(t *testing.T) {
