@@ -2305,11 +2305,13 @@ not a secret — a wrong-method request gets a 405 from the router, like every
 other route here — but the answer is, because it names other people's
 accounts.
 
-Two things it cannot see, both printed under the table. A sleeping instance
-has no process and so no reading, so it does not appear. And the readings are
-fleet-wide while the account each one is attributed to comes from the
-console's own box's route registry, so on a multi-box deployment an instance
-running elsewhere can show up under `(platform)` rather than under its tenant.
+A sleeping instance has no process or reading, so it does not appear. A note
+under the table explains this. Each reading belongs to the account whose own
+platform domain the instance's hostname is under
+(`<name>.<account>.<apps domain>`), wherever the instance runs, or to the
+owner its box recorded with the reading. An instance with neither, such as one
+on a custom domain, appears as `(unattributed)`. Its usage counts against no
+account, including the platform.
 
 `--layout` shows which layout each instance is on, box by box. `flat` is the
 shared `/data` every instance used to live in. `nested` is the instance's own

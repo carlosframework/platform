@@ -1,0 +1,9 @@
+| id | current | new | why |
+|---|---|---|---|
+| UA-2 | `(unattributed: no instance record or box report identifies its owner, so its usage counts against no account)` | `(unattributed: neither its box nor its hostname identifies its account, so its usage counts against no account)` | Matches the two valid attribution sources. |
+| UA-5 | Existing paragraph using the instance record and box report as attribution evidence. | A sleeping instance has no process or reading, so it does not appear. A note under the table explains this. Each reading belongs to the account whose own platform domain the instance's hostname is under (`<name>.<account>.<apps domain>`), wherever the instance runs, or to the owner its box recorded with the reading. An instance with neither, such as one on a custom domain, appears as `(unattributed)`. Its usage counts against no account, including the platform. | Uses the corrected attribution rules. |
+| UA-6 | `Awake hours count the instances on the account's own platform domain, on every server. An instance on a custom domain is not counted, because nothing records whose it was in each hour.` | Awake hours count readings for instances on the account's own platform domain, on every server, or readings whose box recorded the owner. An instance with neither is not counted, because nothing shows whose it was during that hour. | Includes live box ownership and avoids excluding every custom-domain instance. |
+
+- UA-6 | The draft incorrectly says custom-domain instances are never counted. A box can record their owner with a live reading.
+
+changed: 3, flagged: 1, left alone: 1

@@ -18,10 +18,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 
-	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
@@ -96,6 +96,18 @@ func (s *Server) openPassRegistry() (consoleRegistry, error) {
 // a route with no account (Route.Account == "") to release.OpsAccount, the
 // deployment operator's built-in account — so pre-accounts routes land in
 // one place instead of scattering under "".
+//
+// What it counts (#390): every instance and sidecar record, wherever its box
+// is, plus every console-box route no record covers (a hand route, an apex
+// mint), one per host. Until #390 it counted the console box's routes
+// alone, so an account whose instances all ran on other boxes dropped out of
+// the census. Left out, though their hosts still count as covered so their
+// console-box routes are not counted either: records of an app in the Trash
+// (its routes are withdrawn while the record waits out the restore window),
+// and records placed on a customer fleet (fleet boxes are metered by
+// fleetMeters, and their routes were never counted here). Every read must
+// succeed, a record that does not decode included: the day is create-only,
+// so a partial read would be permanent.
 func (s *Server) censusPass(ctx context.Context, date string) error {
 	key := usage.CensusDayKey(date)
 	if _, _, err := s.cfg.Releases.Get(ctx, key); err == nil {
@@ -109,24 +121,106 @@ func (s *Server) censusPass(ctx context.Context, date string) error {
 	if err != nil {
 		return err
 	}
+	held, err := s.censusRecords(ctx)
+	if err != nil {
+		return fmt.Errorf("console: census pass: %w", err)
+	}
 	accounts := map[string]usage.CensusAccount{}
 	apps := map[string]map[string]bool{}
-	for _, rt := range routes {
-		acct := release.RouteAccount(rt)
+	covered := map[string]bool{}
+	count := func(acct, app string) {
 		c := accounts[acct]
 		c.Routes++
 		if apps[acct] == nil {
 			apps[acct] = map[string]bool{}
 		}
-		if rt.App != "" && !apps[acct][rt.App] {
-			apps[acct][rt.App] = true
+		if app != "" && !apps[acct][app] {
+			apps[acct][app] = true
 			c.Apps++
 		}
 		accounts[acct] = c
 	}
+	for _, h := range held {
+		if covered[h.host] {
+			continue
+		}
+		covered[h.host] = true
+		if h.counts {
+			count(h.acct, h.app)
+		}
+	}
+	for _, rt := range routes {
+		if covered[rt.Host] {
+			continue
+		}
+		covered[rt.Host] = true
+		count(release.RouteAccount(rt), rt.App)
+	}
 	day := usage.CensusDay{V: 1, Date: date, Accounts: accounts}
 	_, err = usage.CreateDayObject(ctx, s.cfg.Releases, key, day)
 	return err
+}
+
+// censusTenancy is one record's host and tenant for the census; counts is
+// false for a record the census covers but does not count (an app in the
+// Trash, a customer-fleet placement).
+type censusTenancy struct {
+	host, acct, app string
+	counts          bool
+}
+
+// censusRecords is every instance and sidecar record for the census, read
+// through the record view when it is armed. Any read that fails, and any
+// record that does not decode, is an error: the census day is create-only.
+func (s *Server) censusRecords(ctx context.Context) ([]censusTenancy, error) {
+	src, _ := s.recordWalkStore(ctx, s.cfg.Releases)
+	recs, unreadable, err := provision.ListAllRecordsStrictJudged(ctx, src, provision.JudgeFrom(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("instance records: %w", err)
+	}
+	if len(unreadable) > 0 {
+		return nil, fmt.Errorf("instance records: %d could not be decoded", len(unreadable))
+	}
+	accts, err := s.store.Accounts()
+	if err != nil {
+		return nil, err
+	}
+	trashed := map[string]bool{}
+	var out []censusTenancy
+	for _, a := range accts {
+		live, err := s.store.AppsIn(a.ID)
+		if err != nil {
+			return nil, err
+		}
+		gone, err := s.store.TrashedAppsIn(a.ID)
+		if err != nil {
+			return nil, err
+		}
+		// Trashed apps' sidecars are listed too, so their hosts are covered
+		// and a console-box route of theirs is not counted in their place.
+		inTrash := map[string]bool{}
+		names := append([]string(nil), live...)
+		for _, t := range gone {
+			trashed[a.Sqid+"/"+t.App] = true
+			inTrash[t.App] = true
+			names = append(names, t.App)
+		}
+		for _, app := range names {
+			scs, err := provision.ListSidecarRecordsStrict(ctx, src, a.Sqid, app)
+			if err != nil {
+				return nil, fmt.Errorf("sidecar records %s/%s: %w", a.Sqid, app, err)
+			}
+			for _, sc := range scs {
+				_, fleet := registry.FleetPlacement(sc.Region)
+				out = append(out, censusTenancy{host: sc.Host, acct: sc.Account, app: sc.App, counts: !fleet && !inTrash[app]})
+			}
+		}
+	}
+	for _, rec := range recs {
+		_, fleet := registry.FleetPlacement(rec.Region)
+		out = append(out, censusTenancy{host: rec.Host, acct: rec.Account, app: rec.App, counts: !fleet && !trashed[rec.Account+"/"+rec.App]})
+	}
+	return out, nil
 }
 
 // storagePass sizes every app's deployment-bucket prefix, plus its tenant
@@ -214,45 +308,6 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 	return err
 }
 
-// unitOwner attributes a sampled systemd unit (or exec-child cgroup name) to
-// its route's account/app. Matching mirrors OwnerAppMetrics (metricsview.go
-// ~698-730): rather than parse a host back out of the unit string, it builds
-// each route's OWN expected unit names — activator.UnitName/ExecName for a
-// unit-backed or exec-backed instance route, plus the route's stamped Unit
-// column (#110's bespoke unit) — and compares those forward against the
-// sampled name. (Read first per the brief: neither UnitName nor ExecName
-// systemd-escapes the host — activator.UnitName is a bare string
-// concatenation and cgroup.ExecName likewise — so there is no unescaping
-// helper to reuse; building the expected name forward, the same direction
-// OwnerAppMetrics does it, is what keeps a hyphenated or dotted host correct
-// with no separate escaping step.) A unit matching no route — the console's
-// own unit, system units — attributes to release.OpsAccount, app "": platform
-// overhead.
-func unitOwner(routes []registry.Route, unit string) (acct, app string, ok bool) {
-	rt, ok := routeForUnit(routes, unit)
-	if !ok {
-		return release.OpsAccount, "", false
-	}
-	return release.RouteAccount(rt), rt.App, true
-}
-
-// routeForUnit is the matching rule itself, split out of unitOwner so that a
-// second reader of the same sampled units — `carlos status --instances`,
-// which needs the route's HOST and not only its owner — cannot end up with a
-// private second notion of which route a cgroup belongs to. The comment above
-// unitOwner is the rationale for the rule; this is the rule.
-func routeForUnit(routes []registry.Route, unit string) (registry.Route, bool) {
-	for _, rt := range routes {
-		if rt.Unit != "" && rt.Unit == unit {
-			return rt, true
-		}
-		if rt.Host != "" && (unit == activator.UnitName(rt.Host) || unit == activator.ExecName(rt.Host)) {
-			return rt, true
-		}
-	}
-	return registry.Route{}, false
-}
-
 // usageSweep is sweepUsage's result: the box- and account-shaped meters
 // accumulated by reading metrics and edge days over [from, to], plus enough
 // coverage bookkeeping for callers to label a total honestly. It deliberately
@@ -284,16 +339,17 @@ type usageSweep struct {
 // by statementsPass (whole month to date, create-or-replace statements) and
 // Task 11's LoadEconomics (arbitrary period, priced live under a scenario).
 //
-// routes is the registry snapshot unitOwner attributes sampled units
-// against — the CALLER resolves it, deliberately not sweepUsage itself,
-// because the two callers need opposite failure behaviour on a
-// missing/unmounted registry: statementsPass (a WRITE pass) must refuse
-// outright rather than write a permanent all-zero day off an empty
-// registry.Open (openPassRegistry's own doc comment), while LoadEconomics
-// (a READ path) degrades instead — see loadRoutesForEconomics
-// (economicsview.go). A nil/empty routes therefore isn't an error here:
-// every sampled unit simply falls through unitOwner's unmatched-unit case
-// to release.OpsAccount, same as any other unmatched unit.
+// attrib says whose each sampled unit's hour is (usageattrib.go, #390): an
+// instance's hour goes to the account its hostname names by construction
+// (its account's platform namespace, or a sidecar's synthetic host),
+// wherever the box was; a platform unit's to release.OpsAccount; and a
+// tenant's hour whose account cannot be established to no account at all,
+// tallied and logged once per sweep. The CALLER builds it, deliberately not
+// sweepUsage itself, because the two callers need opposite failure
+// behaviour: statementsPass (a WRITE pass) refuses outright when the console
+// box's registry is missing (passAttribution), while LoadEconomics (a READ
+// path) degrades with a warning (loadAttributionForEconomics,
+// economicsview.go).
 //
 // Storage and census are deliberately NOT accumulated here: storage's
 // account attribution needs a ValidAccount guard with pass-scoped dedup
@@ -304,18 +360,7 @@ type usageSweep struct {
 // sweep and nothing else is still a covered day, exactly as before this
 // function existed, even though the bytes themselves are read again by
 // foldStorageAndCensus.
-//
-// unitOwner attributes a sampled unit against routes, which — for both
-// current callers — is this CONSOLE's own box-local registry, while this
-// sweep iterates units published by every box under metrics/boxes/. On a
-// multi-box deployment a unit sampled on a box other than this console's own
-// can fail to match any route in this registry and silently fall to
-// release.OpsAccount, indistinguishable from the intended platform-overhead
-// fallback. Both production deployments are single-box today, so this is
-// currently inert; the structural fix is routes-as-bucket-records (PR #137,
-// unmerged), which would give every pass a registry view that spans boxes
-// instead of one box's local file.
-func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []registry.Route) (*usageSweep, error) {
+func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usageAttribution) (*usageSweep, error) {
 	metricsBoxes, err := s.cfg.Releases.ListDirs(ctx, metricsBoxesPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("console: sweep usage: %w", err)
@@ -355,6 +400,9 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 		return bl
 	}
 
+	unattributed := unattributedUsage{}
+	defer unattributed.log(from, to)
+
 	fromDay := from.UTC().Truncate(24 * time.Hour)
 	toDay := to.UTC().Truncate(24 * time.Hour)
 	for d := fromDay; !d.After(toDay); d = d.AddDate(0, 0, 1) {
@@ -378,21 +426,37 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []re
 			bl.Hours += float64(len(roll.Hours))
 			for _, hour := range roll.Hours {
 				for unit, um := range hour.Units {
-					acct, _, _ := unitOwner(routes, unit)
-					mm := touch(acct)
 					var instN int
 					var cpuCoreHours, memGBHours float64
-					if cpu, ok := um["cpu"]; ok {
+					cpu, hasCPU := um["cpu"]
+					if hasCPU {
 						cpuCoreHours = cpu.Avg * float64(cpu.N) / 60
-						mm[usage.MeterCPUCoreHours] += cpuCoreHours
 						instN = cpu.N
 					}
-					if mem, ok := um["mem_bytes"]; ok {
+					mem, hasMem := um["mem_bytes"]
+					if hasMem {
 						memGBHours = mem.Avg * float64(mem.N) / 60 / 1e9
-						mm[usage.MeterMemGBHours] += memGBHours
 						if instN == 0 {
 							instN = mem.N
 						}
+					}
+					who := attrib.attribute(unit, nil)
+					var acct string
+					switch who.class {
+					case unitTenant:
+						acct = who.owner.Account
+					case unitPlatform:
+						acct = release.OpsAccount
+					default:
+						unattributed.add(box, unit, float64(instN)/60)
+						continue
+					}
+					mm := touch(acct)
+					if hasCPU {
+						mm[usage.MeterCPUCoreHours] += cpuCoreHours
+					}
+					if hasMem {
+						mm[usage.MeterMemGBHours] += memGBHours
 					}
 					mm[usage.MeterInstanceHours] += float64(instN) / 60
 					al := bl.ByAccount[acct]
@@ -614,7 +678,7 @@ func hasDeviceTag(tags string) bool {
 //
 // Deliberately a SECOND bounded read over metrics day objects, not an
 // extension of sweepUsage's single pass: sweepUsage iterates every box under
-// metrics/boxes/ once and attributes by UNIT (unitOwner), which has no
+// metrics/boxes/ once and attributes by UNIT (usageAttribution), which has no
 // concept of a fleet box at all — a fleet box's day rollup carries no units
 // most of the time (see rollupPresenceHours's doc comment), only a host
 // aggregate, so folding this in there would mean threading a
@@ -652,9 +716,9 @@ func hasDeviceTag(tags string) bool {
 //     bucket-backed box publishing straight to the platform root, or one an
 //     operator hand-configured with CARLOS_STATUS_PREFIX="" — is invisible to
 //     this meter: its rollups never appear under fleets/<fleet>/, so it
-//     contributes zero fleet box-hours, and its sampled units (if any) fall
-//     through unitOwner's unmatched case to release.OpsAccount like any other
-//     unrecognized unit, same as a platform box's stray unit would. This
+//     contributes zero fleet box-hours, and its sampled units (if any) are
+//     attributed like any platform box's (usageAttribution): an instance's
+//     to the tenant its record names, anything else to release.OpsAccount. This
 //     closes itself once the box (re)publishes under its fleet prefix — no
 //     separate migration is needed.
 //   - fleetMeters failing makes statementsPass itself fail (see
@@ -731,7 +795,8 @@ func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[strin
 // census, for app_months, and fleet box-hours, for fleet_box_hours_server/
 // device) into one usage.Statement per account, create-or-replace via
 // usage.UpsertStatement — safe to run repeatedly as new days' objects
-// appear. It is a thin caller: open the registry (refusing early — see
+// appear. It is a thin caller: build the attribution (passAttribution:
+// refusing early when the console box's registry is missing — see
 // openPassRegistry — since this is the WRITE pass), sweep the whole month to
 // date (sweepUsage), fold in storage/census meters (foldStorageAndCensus),
 // fold in fleet meters (fleetMeters — a union merge, since an account with
@@ -743,6 +808,13 @@ func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[strin
 // deleted_at), so this pass stops upserting its statement from the day of
 // deletion onward — the account's last statement object simply stops moving
 // forward, rather than the month closing it out explicitly.
+//
+// Every run re-attributes the whole month (#390), by evidence that does not
+// change with time: the account a hostname names by construction, not
+// whoever routes the host today. So a move, a delete or a recreate never
+// moves an hour between accounts. An instance on a hostname outside every
+// account's namespace (a custom domain) carries no such evidence, and its
+// hours are counted against no account and logged.
 //
 // fleetMeters failing (a bad registry read, a bucket hiccup under a fleet
 // prefix) makes this WHOLE pass return an error rather than upsert
@@ -756,11 +828,7 @@ func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[strin
 // economics page over it is not, the same asymmetry sweepUsage's own doc
 // comment draws between its two callers.
 func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
-	reg, err := s.openPassRegistry()
-	if err != nil {
-		return fmt.Errorf("console: statements pass: %w", err)
-	}
-	routes, err := reg.List()
+	attrib, err := s.passAttribution()
 	if err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}
@@ -771,7 +839,7 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	month := usage.MonthOf(nowUTC)
 	monthStart := time.Date(y, mo, 1, 0, 0, 0, 0, time.UTC)
 
-	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC, routes)
+	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC, attrib)
 	if err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}

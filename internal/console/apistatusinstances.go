@@ -31,23 +31,18 @@
 // outright: this is an operator's view of the whole fleet, and no app-scoped
 // machine token has any business holding it.
 //
-// SCOPE: the two halves of the join do not reach equally far, and the answer
-// is only as fleet-wide as the shorter one. The READINGS are fleet-wide —
-// every box writes metrics/boxes/<box>/ and LoadMetrics sweeps all of it —
-// but the ROUTES they are attributed against come from openPassRegistry,
-// which opens this console's OWN box-local registry file. On a multi-box
-// deployment a unit sampled on any other box therefore matches no route
-// here, falls through routeForUnit's unmatched case, and lands in the answer
-// as platform overhead charged to the ops account: a whole box's tenants
-// read as the platform's own, which is the opposite of what an operator
-// asking "who is using what" would take from it. sweepUsage
-// (economicspass.go) carries this same trap and the same reasoning — both
-// production deployments are single-box today, so it is inert, and the
-// structural fix is routes-as-bucket-records (PR #137, unmerged), which
-// would give every pass a registry view spanning boxes instead of one box's
-// local file. Until that lands the CLI prints the limit beside the answer,
-// the way `carlos routes` does, rather than letting a short list read as the
-// whole fleet.
+// SCOPE: the readings are fleet-wide — every box writes metrics/boxes/<box>/
+// and LoadMetrics sweeps all of it — and so is the join (#390). Each reading
+// is attributed the way the economics passes attribute it
+// (usageattrib.go): a reading its box tagged with a tenant is that tenant's;
+// otherwise an instance's unit goes to the account its hostname names by
+// construction (the account's platform namespace, or a sidecar's synthetic
+// host), wherever the box is. An instance's unit neither can place (a custom
+// domain with no tag) is shown as unattributed, never as the platform's:
+// until #390
+// a whole remote box's tenants read as platform overhead charged to the ops
+// account, the opposite of what an operator asking "who is using what"
+// would take from it.
 //
 // The other limit is by design rather than a defect: an instance that is
 // ASLEEP has no cgroup and therefore no sample, so it is not here at all.
@@ -61,12 +56,13 @@ import (
 	"net/http"
 	"sort"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// apiStatusInstance is one awake instance. Account and app are joined on from
-// the registry through routeForUnit — the same matching rule the economics
-// pass attributes cost with, deliberately shared rather than reimplemented.
+// apiStatusInstance is one awake instance. Account and app are joined on
+// through usageAttribution — the same rule the economics passes attribute
+// cost with, deliberately shared rather than reimplemented.
 type apiStatusInstance struct {
 	Box  string `json:"box"`
 	Unit string `json:"unit"`
@@ -91,6 +87,13 @@ type apiStatusInstance struct {
 	// operator asking what is on the box wants the box's own overhead in the
 	// picture, clearly labelled rather than silently dropped.
 	Platform bool `json:"platform,omitempty"`
+	// Unattributed marks a tenant's unit whose account cannot be
+	// established (usageattrib.go): no tag from its box, and a host in no
+	// live account's namespace, or a unit stamped on a tenant's console-box
+	// route. Account and App are empty; Host is the unit's host (the unit
+	// itself for a stamped unit). The economics passes count such a reading
+	// against no account.
+	Unattributed bool `json:"unattributed,omitempty"`
 }
 
 func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +128,17 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 		jsonError(w, http.StatusBadGateway, "could not read the route registry — try again")
 		return
 	}
+	attrib, err := s.newUsageAttribution(routes)
+	if err != nil {
+		log.Printf("console: api status instances: %v", err)
+		jsonError(w, http.StatusBadGateway, "could not read the route registry — try again")
+		return
+	}
+	apps := s.appNames(r.Context())
+	localApps := map[string]registry.Route{}
+	for _, rt := range routes {
+		localApps[rt.Host] = rt
+	}
 	boxes, _, err := s.LoadMetrics(r.Context())
 	if err != nil {
 		log.Printf("console: api status instances: metrics: %v", err)
@@ -138,13 +152,25 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 		for _, u := range b.Units {
 			row := apiStatusInstance{Box: b.Box, Unit: u.Unit, CPU: u.CPUFrac, Mem: u.MemBytes}
 			row.Region, row.RegionName = s.boxRegion(b.Box)
-			// unitOwner's two cases, taken off the match already in hand
-			// rather than by walking the whole route list a second time —
-			// same rule, same answers, one pass.
-			if rt, ok := routeForUnit(routes, u.Unit); ok {
-				row.Host, row.App, row.Account = rt.Host, rt.App, release.RouteAccount(rt)
-			} else {
+			who := attrib.attribute(u.Unit, b.latestOwner(u))
+			switch who.class {
+			case unitTenant:
+				row.Host, row.Account, row.App = who.host, who.owner.Account, who.owner.App
+				// The app, for display only: the host's record, else the
+				// console box's route, when it names the same account.
+				if rec, ok := apps[who.host]; ok && row.App == "" && rec.Account == row.Account {
+					row.App = rec.App
+				}
+				if rt, ok := localApps[who.host]; ok && row.App == "" && release.RouteAccount(rt) == row.Account {
+					row.App = rt.App
+				}
+			case unitPlatform:
 				row.Platform, row.Account = true, release.OpsAccount
+			default:
+				row.Unattributed, row.Host = true, who.host
+				if row.Host == "" {
+					row.Host = u.Unit
+				}
 			}
 			if want != "" && row.Account != want {
 				continue

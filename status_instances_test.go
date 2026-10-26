@@ -19,12 +19,12 @@ import (
 // (platform) rather than as two blank cells a reader would take for missing
 // data.
 //
-// And the table is followed, every time, by the two ways it misleads: a
-// hibernating instance has no process and so no reading, and the readings are
-// fleet-wide while the account each is attributed to comes from the console's
-// own box's registry. Neither caveat is conditional, because both are ways a
-// SHORT list reads as a complete one, and short is exactly when nobody thinks
-// to ask.
+// And the table is followed, every time, by the way it misleads: a
+// hibernating instance has no process and so no reading. Not conditional,
+// because a SHORT list reads as a complete one, and short is exactly when
+// nobody thinks to ask. An instance whose owner cannot be established
+// (#390) prints by its host with (unattributed), and the note saying what
+// that means follows the table only when such a row is there.
 func TestPrintStatusInstancesLabelsPlatformAndStatesItsLimits(t *testing.T) {
 	rows := []statusInstanceRow{
 		{Box: "box-a", Host: "app.example.com", Account: "cdef", App: "widgets",
@@ -39,8 +39,20 @@ func TestPrintStatusInstancesLabelsPlatformAndStatesItsLimits(t *testing.T) {
 		"app.example.com", "cdef", "widgets", "0.250", "1MB",
 		"console.service", "(platform)",
 		"awake instances only",
-		"console's own box's route registry",
 	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, statusInstancesCopy.UnattributedNote) {
+		t.Errorf("the unattributed note printed with no unattributed row:\n%s", out)
+	}
+
+	rows = append(rows, statusInstanceRow{Box: "box-b", Unit: "carlos-exec@stray.example.com", Host: "stray.example.com", Unattributed: true})
+	buf.Reset()
+	printStatusInstances(&buf, rows, "")
+	out = buf.String()
+	for _, want := range []string{"stray.example.com", statusInstancesCopy.Unattributed, statusInstancesCopy.UnattributedNote} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}

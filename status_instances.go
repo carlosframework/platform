@@ -42,6 +42,9 @@ type statusInstanceRow struct {
 	CPU      *float64 `json:"cpu"`
 	Mem      *int64   `json:"mem_bytes"`
 	Platform bool     `json:"platform"`
+	// Unattributed is an instance whose owner the console cannot establish
+	// (#390); Account and App are empty. Absent from an older console.
+	Unattributed bool `json:"unattributed"`
 	// Region and RegionName are the box's placement code and label (region
 	// labels spec §4); "" from an older console or for a box it cannot name.
 	Region     string `json:"region"`
@@ -117,6 +120,12 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 			// overhead in the picture.
 			host, app = r.Unit, "(platform)"
 		}
+		if r.Unattributed {
+			// An instance whose owner the console cannot establish: named
+			// by its host, with the reason under the table, rather than
+			// filed under the platform.
+			app = statusInstancesCopy.Unattributed
+		}
 		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			r.Box, statusRegionCell(r.Region, r.RegionName), dashIfEmpty(host), dashIfEmpty(r.Account), dashIfEmpty(app),
 			cpuCell(r.CPU), memCell(r.Mem))
@@ -129,14 +138,24 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 	// it does not exist. The question this verb answers is "right now", and
 	// that limit belongs next to the answer.
 	mutedf(w, "(awake instances only — a hibernating instance has no process to measure)")
-	// The readings are fleet-wide, but the console joins them against its own
-	// box's route registry, so a unit on any other box matches nothing and
-	// lands under (platform) rather than under its tenant. Inert on a
-	// single-box deployment and fixed structurally by PR #137; until then an
-	// operator reading this for "who is using what" has to be told, the same
-	// way `carlos routes` says whose routes it is showing.
-	mutedf(w, "(accounts are joined against the console's own box's route registry; "+
-		"an instance on another box in a fleet can land under (platform))")
+	// Said only when it applies: since #390 the console joins every box's
+	// readings to the instance records, so an instance on another box is
+	// its tenant's. What is left is an instance nothing can be shown to own.
+	for _, r := range rows {
+		if r.Unattributed {
+			mutedf(w, "%s", statusInstancesCopy.UnattributedNote)
+			break
+		}
+	}
+}
+
+// statusInstancesCopy is `carlos status --instances`' new copy (#390; Luna
+// passes 2026-10-26, docs/superpowers/notes/LUNA-COPY-REVIEW-USAGE-ATTRIBUTION*.md).
+var statusInstancesCopy = struct {
+	Unattributed, UnattributedNote string
+}{
+	Unattributed:     "(unattributed)",
+	UnattributedNote: "(unattributed: neither its box nor its hostname identifies its account, so its usage counts against no account)",
 }
 
 // statusLayoutRow is one host's layout, as the console answers it

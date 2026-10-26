@@ -100,10 +100,16 @@ func tenancyFixture(t *testing.T, fx *consoleFixture) {
 	t.Helper()
 	// fx.sqid is the built-in ops account; "cdef" is somebody else. Two
 	// tenants on one box is the whole point: a filter can only be shown to
-	// narrow if there is something for it to leave behind.
-	fx.addRoute(t, registry.Route{Host: "ours.example.com", Kind: "instance", Status: "ready",
+	// narrow if there is something for it to leave behind. Each host is in
+	// its account's platform namespace, which is what establishes the
+	// account (#390); the routes name the apps.
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if err := fx.st.CreateAccount(7777, "cdef", "Widgets", "w@example.com", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.addRoute(t, registry.Route{Host: "ours." + fx.sqid + ".oncarlos.test", Kind: "instance", Status: "ready",
 		App: "kass", Account: fx.sqid, Channel: "stable"})
-	fx.addRoute(t, registry.Route{Host: "theirs.example.com", Kind: "instance", Status: "ready",
+	fx.addRoute(t, registry.Route{Host: "theirs.cdef.oncarlos.test", Kind: "instance", Status: "ready",
 		App: "widgets", Account: "cdef", Channel: "stable"})
 	at := time.Now().UTC().Add(-time.Minute)
 	cpu, mem := 0.25, int64(1<<20)
@@ -113,9 +119,9 @@ func tenancyFixture(t *testing.T, fx *consoleFixture) {
 			// A full reading, a partial one (CPU but no memory — the reason
 			// those fields are pointers), and a unit matching no route at
 			// all: the console's own, which is platform overhead.
-			activator.UnitName("ours.example.com"):   {CPUFrac: &cpu, MemBytes: &mem},
-			activator.UnitName("theirs.example.com"): {CPUFrac: &cpu},
-			"console.service":                        {},
+			activator.UnitName("ours." + fx.sqid + ".oncarlos.test"): {CPUFrac: &cpu, MemBytes: &mem},
+			activator.UnitName("theirs.cdef.oncarlos.test"):          {CPUFrac: &cpu},
+			"console.service": {},
 		}}},
 	}); err != nil {
 		t.Fatal(err)
@@ -162,16 +168,16 @@ func TestAPIStatusInstancesAttributesUnitsToAccounts(t *testing.T) {
 		t.Fatalf("unfiltered = %d rows %+v, want one per sampled unit", len(rows), rows)
 	}
 
-	ours := byUnit[activator.UnitName("ours.example.com")]
-	if ours.Account != fx.sqid || ours.App != "kass" || ours.Host != "ours.example.com" || ours.Platform {
+	ours := byUnit[activator.UnitName("ours."+fx.sqid+".oncarlos.test")]
+	if ours.Account != fx.sqid || ours.App != "kass" || ours.Host != "ours."+fx.sqid+".oncarlos.test" || ours.Platform {
 		t.Errorf("ours = %+v, want the ops account's kass route rather than platform", ours)
 	}
 	if ours.Box != "box-tenancy" || ours.CPU == nil || *ours.CPU != 0.25 || ours.Mem == nil || *ours.Mem != 1<<20 {
 		t.Errorf("ours = %+v, want box-tenancy carrying its own readings", ours)
 	}
 
-	theirs := byUnit[activator.UnitName("theirs.example.com")]
-	if theirs.Account != "cdef" || theirs.App != "widgets" || theirs.Host != "theirs.example.com" || theirs.Platform {
+	theirs := byUnit[activator.UnitName("theirs.cdef.oncarlos.test")]
+	if theirs.Account != "cdef" || theirs.App != "widgets" || theirs.Host != "theirs.cdef.oncarlos.test" || theirs.Platform {
 		t.Errorf("theirs = %+v, want cdef's widgets route", theirs)
 	}
 	// A sampled unit with no memory reading must arrive as nil rather than 0:
@@ -213,7 +219,7 @@ func TestAPIStatusInstancesAccountFilterNarrows(t *testing.T) {
 	if len(only) != 1 {
 		t.Fatalf("?account=cdef = %d rows %+v, want just the one", len(only), only)
 	}
-	if got, want := only[0].Unit, activator.UnitName("theirs.example.com"); got != want {
+	if got, want := only[0].Unit, activator.UnitName("theirs.cdef.oncarlos.test"); got != want {
 		t.Errorf("?account=cdef returned %q, want %q", got, want)
 	}
 

@@ -46,10 +46,10 @@ type EconomicsView struct {
 	// not be loaded/parsed/validated — never set when active.json is simply
 	// absent (a fresh deployment, not a fault; see loadActiveScenario).
 	ScenarioWarning string
-	// Warning is set when the SWEEP itself degraded — currently only "no
-	// registry configured/reachable", which makes every sampled unit
-	// attribute to release.OpsAccount instead of its real account (see
-	// loadRoutesForEconomics). Distinct from ScenarioWarning: the two can
+	// Warning is set when the SWEEP itself degraded: no registry
+	// configured/reachable (a unit stamped on a tenant's console-box route
+	// reads as platform overhead), or fleet meters unavailable (see
+	// loadAttributionForEconomics). Distinct from ScenarioWarning: the two can
 	// both be set at once and Task 13 renders them as separate notices.
 	Warning                 string
 	Scenarios               []string                      // names under economics/scenarios/
@@ -409,9 +409,12 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	// comment for why this must be the full month, not PeriodDays.
 	daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 
-	routes, warning := s.loadRoutesForEconomics(sweepCtx)
+	attrib, warning, err := s.loadAttributionForEconomics()
+	if err != nil {
+		return nil, fmt.Errorf("console: load economics: %w", err)
+	}
 
-	sweep, err := s.sweepUsage(sweepCtx, from, to, routes)
+	sweep, err := s.sweepUsage(sweepCtx, from, to, attrib)
 	if err != nil {
 		return nil, fmt.Errorf("console: load economics: %w", err)
 	}
@@ -429,18 +432,18 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	// fleetMeters error — see that function's doc comment), THIS is a READ
 	// path: a bad registry read or a bucket hiccup under a fleet prefix
 	// degrades to "no fleet meters this render" plus a visible Warning,
-	// never a failed dashboard — the same asymmetry loadRoutesForEconomics
+	// never a failed dashboard — the same asymmetry loadAttributionForEconomics
 	// already draws for the registry itself. Called once per
 	// buildEconomicsView call, which is already the unit the 60s
 	// stale-while-revalidate cache (economicsCacheTTL) bounds — no separate
 	// throttling needed here. A registry-less console would otherwise show
-	// TWO banners for the SAME missing registry (loadRoutesForEconomics's
+	// TWO banners for the SAME missing registry (loadAttributionForEconomics's
 	// and this one, since fleetMeters opens that identical registry) — see
 	// the warning=="" guard below, which keeps it to one banner, one cause.
 	if fleetMM, ferr := s.fleetMeters(sweepCtx, from, to); ferr != nil {
 		log.Printf("console: load economics: fleet meters unavailable: %v", ferr)
 		// Suppress a second banner when routes are ALREADY degraded
-		// (warning != "" here can only mean loadRoutesForEconomics found no
+		// (warning != "" here can only mean loadAttributionForEconomics found no
 		// usable registry, the one thing that precedes this call): fleetMeters
 		// opens that exact same registry, so its failure here is the same
 		// root cause restated, not a second independent fault. One banner,
@@ -714,28 +717,29 @@ func poolTopupAccrual(from, to time.Time, topupUSD float64) float64 {
 	return total
 }
 
-// loadRoutesForEconomics resolves the routes sweepUsage needs to attribute
-// sampled units to accounts, DEGRADING rather than failing when the
-// registry is missing or unreadable — the opposite of openPassRegistry's
+// loadAttributionForEconomics builds the attribution sweepUsage needs
+// (usageattrib.go), DEGRADING rather than failing when the console box's
+// registry is missing or unreadable — the opposite of passAttribution's
 // refusal, and deliberately so: that refusal protects a WRITE pass from
-// reading registry.Open's freshly-created empty sqlite as "zero routes" and
-// writing a permanent, uncorrectable all-zero day. This is a READ path —
-// there is nothing to protect by refusing. A nil routes list simply means
-// unitOwner falls every sampled unit through to release.OpsAccount
-// (indistinguishable from platform overhead, same as any other unmatched
-// unit), and the dashboard still renders with a visible warning rather than
-// a blank 500 — precedent: commit 0958fa3, instances health degrading on a
-// console with no registry rather than failing the page.
-func (s *Server) loadRoutesForEconomics(ctx context.Context) (routes []registry.Route, warning string) {
-	reg, err := s.openPassRegistry()
-	if err != nil {
-		return nil, fmt.Sprintf("no registry available (%v); usage cannot be attributed to accounts by route this sweep", err)
+// reading registry.Open's freshly-created empty sqlite and writing numbers
+// it should not. This is a READ path — there is nothing to protect by
+// refusing. With no registry, a unit stamped on a tenant's console-box route
+// is not recognised, so it reads as platform overhead, and the dashboard
+// still renders with a visible warning rather than a blank 500 — precedent:
+// commit 0958fa3, instances health degrading on a console with no registry
+// rather than failing the page. err is the console's own account list
+// failing, which no page can do without.
+func (s *Server) loadAttributionForEconomics() (attrib *usageAttribution, warning string, err error) {
+	var routes []registry.Route
+	reg, rerr := s.openPassRegistry()
+	if rerr != nil {
+		warning = fmt.Sprintf("no registry available (%v); usage cannot be attributed to accounts by route this sweep", rerr)
+	} else if routes, rerr = reg.List(); rerr != nil {
+		routes = nil
+		warning = fmt.Sprintf("registry: %v; usage cannot be attributed to accounts by route this sweep", rerr)
 	}
-	routes, err = reg.List()
-	if err != nil {
-		return nil, fmt.Sprintf("registry: %v; usage cannot be attributed to accounts by route this sweep", err)
-	}
-	return routes, ""
+	attrib, err = s.newUsageAttribution(routes)
+	return attrib, warning, err
 }
 
 // loadActiveScenario resolves economics.ActiveKey -> named scenario ->

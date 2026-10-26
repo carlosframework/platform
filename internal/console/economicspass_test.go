@@ -334,18 +334,21 @@ func TestStatementsPassGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+	// The host is in the ops account's platform namespace, which is what
+	// attributes its unit (#390).
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if err := reg.Upsert(registry.Route{Host: "a.bab.oncarlos.test", Kind: "instance",
 		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
 		t.Fatal(err)
 	}
 
-	// One box, one day of metrics: unit carlos-app@a.example.com with
+	// One box, one day of metrics: unit carlos-app@a.bab.oncarlos.test with
 	// cpu avg 0.5 for 60 samples in hour 09 (= 0.5 core-hours), mem avg
 	// 1e9 bytes (= 1 GB-hour, 1 instance-hour).
 	cpu, mem := 0.5, 1e9
 	roll := metrics.DayRollup{V: 1, Box: "box1", Date: "2026-08-10", Hours: map[string]metrics.HourAgg{
 		"09": {Units: map[string]map[string]metrics.Agg{
-			"carlos-app@a.example.com.service": {
+			"carlos-app@a.bab.oncarlos.test.service": {
 				"cpu":       {Avg: cpu, N: 60},
 				"mem_bytes": {Avg: mem, N: 60},
 			},
@@ -424,31 +427,33 @@ func TestStatementsPassZeroUsageAccountListed(t *testing.T) {
 	}
 }
 
-// TestUnitOwnerUnmatchedFallsToOpsAccount pins the correction over the
-// brief's literal text: the fallback is release.OpsAccount ("bab"), never
-// the bare string "ops".
-func TestUnitOwnerUnmatchedFallsToOpsAccount(t *testing.T) {
-	acct, app, ok := unitOwner(nil, "console.service")
-	if ok {
-		t.Fatalf("unitOwner matched an empty route list: acct=%q app=%q", acct, app)
-	}
-	if acct != release.OpsAccount {
-		t.Fatalf("unmatched unit acct = %q, want release.OpsAccount (%q)", acct, release.OpsAccount)
-	}
-	if app != "" {
-		t.Fatalf("unmatched unit app = %q, want empty", app)
+// TestAttributionPlatformUnitFallsToOpsAccount pins the correction over the
+// brief's literal text: a unit that is not a tenant's is platform overhead,
+// charged to release.OpsAccount ("bab"), never the bare string "ops".
+func TestAttributionPlatformUnitFallsToOpsAccount(t *testing.T) {
+	a := &usageAttribution{}
+	if who := a.attribute("console.service", nil); who.class != unitPlatform || who.owner != (metrics.Owner{}) {
+		t.Fatalf("console.service = %+v, want platform overhead", who)
 	}
 }
 
-// TestUnitOwnerMatchesStampedUnitColumn: a route with a non-empty Unit
-// column matches that exact unit name, independent of Host.
-func TestUnitOwnerMatchesStampedUnitColumn(t *testing.T) {
-	routes := []registry.Route{
-		{Host: "bespoke.example.com", App: "bespoke", Unit: "carlos-bespoke.service"},
+// TestAttributionStampedUnits: a unit stamped on a tenant's console-box route
+// is that tenant's workload, but a stamped name is no identity on another
+// box or over time, so it is counted against no account (#390, Astra round
+// 1). A unit stamped on the platform's own route stays platform overhead.
+func TestAttributionStampedUnits(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "bespoke.example.com", App: "bespoke", Account: "cdef", Unit: "carlos-bespoke.service"})
+	fx.addRoute(t, registry.Route{Host: "console.example.com", App: "console", Unit: "console.service"})
+	a, err := fx.srv.passAttribution()
+	if err != nil {
+		t.Fatal(err)
 	}
-	acct, app, ok := unitOwner(routes, "carlos-bespoke.service")
-	if !ok || app != "bespoke" || acct != release.OpsAccount {
-		t.Fatalf("unitOwner(stamped unit) = %q %q %v", acct, app, ok)
+	if who := a.attribute("carlos-bespoke.service", nil); who.class != unitUnknown {
+		t.Fatalf("tenant-stamped unit = %+v, want counted against no account", who)
+	}
+	if who := a.attribute("console.service", nil); who.class != unitPlatform {
+		t.Fatalf("platform-stamped unit = %+v, want platform overhead", who)
 	}
 }
 

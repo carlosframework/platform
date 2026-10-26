@@ -85,6 +85,17 @@ func (v BoxMetricsView) ownerIndex(tenant metrics.Owner) int32 {
 	return -1
 }
 
+// latestOwner is the tenant the box tagged u's latest reading with (the
+// reading UnitRow carries), nil when it tagged none.
+func (v BoxMetricsView) latestOwner(u UnitRow) *metrics.Owner {
+	n := len(u.owner)
+	if n == 0 || n != len(v.times) || u.owner[n-1] < 0 || int(u.owner[n-1]) >= len(v.owners) {
+		return nil
+	}
+	o := v.owners[u.owner[n-1]]
+	return &o
+}
+
 // AlertRow is one currently-firing rule on one box. LoadMetrics only ever
 // returns firing rules — a quiet rule has nothing to show.
 type AlertRow struct {

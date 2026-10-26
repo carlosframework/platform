@@ -67,7 +67,10 @@ func seedEconomicsGolden(t *testing.T, fx *consoleFixture) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+	// In the ops account's platform namespace, which attributes its
+	// unit (#390).
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if err := reg.Upsert(registry.Route{Host: "a.bab.oncarlos.test", Kind: "instance",
 		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +78,7 @@ func seedEconomicsGolden(t *testing.T, fx *consoleFixture) {
 	date := usage.DayOf(time.Now())
 	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
 		"09": {Units: map[string]map[string]metrics.Agg{
-			"carlos-app@a.example.com.service": {
+			"carlos-app@a.bab.oncarlos.test.service": {
 				"cpu":       {Avg: 0.5, N: 60},
 				"mem_bytes": {Avg: 1e9, N: 60},
 			},
@@ -86,7 +89,7 @@ func seedEconomicsGolden(t *testing.T, fx *consoleFixture) {
 	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
 		V: 1, Box: "box1", Date: date,
 		Hours: map[string]map[string]usage.EdgeRow{"09": {
-			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+			"a.bab.oncarlos.test": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
 		}},
 	})
 }
@@ -211,7 +214,10 @@ func TestEconomicsPageHonestUnmetered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+	// In the ops account's platform namespace, which attributes its
+	// unit (#390).
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if err := reg.Upsert(registry.Route{Host: "a.bab.oncarlos.test", Kind: "instance",
 		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +225,7 @@ func TestEconomicsPageHonestUnmetered(t *testing.T) {
 	date := usage.DayOf(time.Now())
 	roll := metrics.DayRollup{V: 1, Box: "darkbox", Date: date, Hours: map[string]metrics.HourAgg{
 		"09": {Units: map[string]map[string]metrics.Agg{
-			"carlos-app@a.example.com.service": {
+			"carlos-app@a.bab.oncarlos.test.service": {
 				"cpu":       {Avg: 0.5, N: 60},
 				"mem_bytes": {Avg: 1e9, N: 60},
 			},
@@ -450,7 +456,10 @@ func TestEconomicsAccountsPageThreadsPeriod(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+	// In the ops account's platform namespace, which attributes its
+	// unit (#390).
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if err := reg.Upsert(registry.Route{Host: "a.bab.oncarlos.test", Kind: "instance",
 		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +470,7 @@ func TestEconomicsAccountsPageThreadsPeriod(t *testing.T) {
 	date := usage.DayOf(lastMonth)
 	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
 		"09": {Units: map[string]map[string]metrics.Agg{
-			"carlos-app@a.example.com.service": {
+			"carlos-app@a.bab.oncarlos.test.service": {
 				"cpu":       {Avg: 0.5, N: 60},
 				"mem_bytes": {Avg: 1e9, N: 60},
 			},
@@ -471,7 +480,7 @@ func TestEconomicsAccountsPageThreadsPeriod(t *testing.T) {
 	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
 		V: 1, Box: "box1", Date: date,
 		Hours: map[string]map[string]usage.EdgeRow{"09": {
-			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+			"a.bab.oncarlos.test": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
 		}},
 	})
 

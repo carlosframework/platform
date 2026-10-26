@@ -34,7 +34,10 @@ func TestLoadEconomicsGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+	// In the ops account's platform namespace, which attributes its
+	// unit (#390).
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if err := reg.Upsert(registry.Route{Host: "a.bab.oncarlos.test", Kind: "instance",
 		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +46,7 @@ func TestLoadEconomicsGolden(t *testing.T) {
 	cpu, mem := 0.5, 1e9
 	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
 		"09": {Units: map[string]map[string]metrics.Agg{
-			"carlos-app@a.example.com.service": {
+			"carlos-app@a.bab.oncarlos.test.service": {
 				"cpu":       {Avg: cpu, N: 60},
 				"mem_bytes": {Avg: mem, N: 60},
 			},
@@ -54,7 +57,7 @@ func TestLoadEconomicsGolden(t *testing.T) {
 	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
 		V: 1, Box: "box1", Date: date,
 		Hours: map[string]map[string]usage.EdgeRow{"09": {
-			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+			"a.bab.oncarlos.test": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
 		}},
 	})
 
@@ -217,7 +220,10 @@ func TestLoadEconomicsTierRevenueAndPool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance",
+	// In the ops account's platform namespace, which attributes its
+	// unit (#390).
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if err := reg.Upsert(registry.Route{Host: "a.bab.oncarlos.test", Kind: "instance",
 		Status: "ready", App: fixtureApp, Version: "v1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +232,7 @@ func TestLoadEconomicsTierRevenueAndPool(t *testing.T) {
 	cpu, mem := 0.5, 1e9
 	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
 		"09": {Units: map[string]map[string]metrics.Agg{
-			"carlos-app@a.example.com.service": {
+			"carlos-app@a.bab.oncarlos.test.service": {
 				"cpu":       {Avg: cpu, N: 60},
 				"mem_bytes": {Avg: mem, N: 60},
 			},
@@ -250,8 +256,8 @@ func TestLoadEconomicsTierRevenueAndPool(t *testing.T) {
 	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
 		V: 1, Box: "box1", Date: date,
 		Hours: map[string]map[string]usage.EdgeRow{"09": {
-			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
-			"b.example.com": {Account: poolAcct, App: "poolapp", Requests: 1000, BytesOut: 1e9},
+			"a.bab.oncarlos.test": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+			"b.example.com":       {Account: poolAcct, App: "poolapp", Requests: 1000, BytesOut: 1e9},
 		}},
 	})
 
