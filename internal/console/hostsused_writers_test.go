@@ -173,15 +173,23 @@ func forceHostsMode(t *testing.T, srv *Server, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provision.WriteHostsMode(ctx, srv.cfg.Releases, mode, etag); err != nil {
+	// Active with every fixture region examined (merge B's S4 refuses an
+	// unexamined one; its own tests are in hostsused_active_test.go).
+	st := provision.HostsState{Mode: mode}
+	if mode == provision.HostsModeActive {
+		st.Examined = []string{"region:ie", "region:uk"}
+		st = recordedTargets(srv, st)
+	}
+	if _, err := provision.WriteHostsState(ctx, srv.cfg.Releases, st, etag); err != nil {
 		t.Fatal(err)
 	}
-	srv.hosts.mu.Lock()
-	srv.hosts.mode = ""
-	srv.hosts.mu.Unlock()
+	srv.hosts.reset()
 	if got, err := srv.hostsMode(ctx); err != nil || got != mode {
 		t.Fatalf("hostsMode = %q %v, want %q", got, err, mode)
 	}
+	srv.hosts.mu.Lock()
+	srv.hosts.verified = true // as if the start-up check had passed
+	srv.hosts.mu.Unlock()
 }
 
 func eachMarkDoor(t *testing.T, body func(t *testing.T, c markCase)) {
@@ -296,9 +304,7 @@ func TestMarkErrorRefusesInIncomplete(t *testing.T) {
 // TestModeReadErrorRefuses: a mode that cannot be read is never a default.
 func TestModeReadErrorRefuses(t *testing.T) {
 	eachMarkDoor(t, func(t *testing.T, c markCase) {
-		c.fx.srv.hosts.mu.Lock()
-		c.fx.srv.hosts.mode = ""
-		c.fx.srv.hosts.mu.Unlock()
+		c.fx.srv.hosts.reset()
 		c.bucket.setHook(failNth("get", provision.HostsModeKey, 1, true))
 		code, out := c.create(t)
 		c.bucket.setHook(nil)
@@ -564,14 +570,9 @@ func TestHostsUsedStatusDoor(t *testing.T) {
 	if code != http.StatusOK || st["mode"] != provision.HostsModeIncomplete || st["marks"] != float64(0) {
 		t.Fatalf("empty status = %d %v", code, st)
 	}
-	for _, k := range []string{"pending_allocations", "pending_retirements"} {
-		if st[k] != float64(0) {
-			t.Fatalf("%s = %v, want 0", k, st[k])
-		}
-	}
-	for _, k := range []string{"inflight_creates", "unfinished_moves"} {
-		if v, ok := st[k]; !ok || v != nil {
-			t.Fatalf("%s = %v (present %v), want null until the activation window exists", k, v, ok)
+	for _, k := range []string{"pending_allocations", "pending_retirements", "inflight_creates", "unfinished_moves"} {
+		if _, ok := st[k]; ok {
+			t.Fatalf("%s is still in the status: %v", k, st)
 		}
 	}
 	for _, host := range []string{"a.shop.example.com", "b.shop.example.com"} {

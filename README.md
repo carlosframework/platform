@@ -221,7 +221,9 @@ once both deployments were migrated). Moving an app is a verb:
     carlos accounts migrate --app kass --to <sqid>
     console migrate-app --app kass --to <sqid>                # on the console's box
 
-It copies the objects and re-stamps the app's routes. The console keeps its
+It copies the objects and re-stamps the app's routes. It moves static sites
+and services only. An app with an instance or sidecar that holds data is
+refused before anything is copied. The console keeps its
 own app→account row — console state is the console's authority, and the
 carlos binary deliberately never opens its database — so `console
 migrate-app` completes the move; `carlos accounts migrate` prints that exact
@@ -334,8 +336,70 @@ own rollback: it stops new non-home regions and keeps existing ones in force.
 
 The first release that understands app regions is v0.23.0.
 
+**The hostname history.** Once app regions are on, a hostname that has
+held an app's data is never given to a new instance again, in any region.
+Its old data may still sit in a bucket or on a box, and a new instance with
+the same name would read it. The console keeps a history of every hostname
+that may hold data, under `control/hosts-used/`, and refuses to create one
+again. Static sites and services hold no data and are not recorded.
+
+The history has three modes. `carlos system hosts-used status` shows the
+current mode:
+
+- incomplete, from when this release is installed until the history is
+  completed. New hostnames are recorded and nothing is refused. App
+  regions stay off.
+- active. A recorded hostname is refused everywhere, and app regions can
+  be turned on.
+- invalidated, when the console finds a record the history does not
+  cover, or an operator invalidates it. New instances are refused until
+  the history is completed again.
+
+**Completing the history.** Complete the history once per deployment,
+starting in dev, on the console's box with the console stopped. Announce
+the work: nothing can be created, changed or deleted through the console
+while it is stopped.
+
+1. Stop the console.
+2. Run `console hosts-used roster -o roster.json`. It lists every box and
+   bucket the regions and fleets use.
+3. Scan every target on the roster with `scripts/hosts-used-scan-aws.sh`
+   (in infra).
+4. Run `console hosts-used activate -roster roster.json -listings
+   scan.jsonl`. A fleet that cannot be scanned can be closed instead, with
+   `-close-fleet <fleet>`. A closed fleet takes no new instances. Regions
+   cannot be closed. It refuses while the console is running, while
+   anything is still settling or any target is unscanned or unreadable, or
+   when the roster has changed since it was taken, and reports the problem.
+   On success the mode is active and the floor is written.
+5. Start the console. Before it serves a new instance it checks that the
+   history covers every record. Until that check passes, new instances
+   are refused and app regions stay off.
+
+There are three limits. A deployment runs one console process: `console
+serve` holds a lock beside its database, and a second process refuses to
+start. A region or fleet added after completion takes no new instances
+until the history is completed again. The same is true for a region that
+a new box joins. A fleet in the history takes no new box. To grow a fleet,
+stop the console, run `console hosts-used invalidate`, start the console,
+add the box, then complete the history again.
+
+**The history's floor.** Completing writes the floor to
+`control/hosts-used/@floor`. The floor is the release that completed the
+history, and `status` shows it. From then on, never run a console or
+`carlos accounts migrate` older than the floor: an older build creates
+records without recording them. The roll script refuses a console below
+the floor, and `carlos accounts migrate` refuses to run below it.
+
+**Restores.** Restoring the console's database alone is safe. A restore of
+the control bucket must keep every object under `control/hosts-used/`. If
+any objects may have been dropped, stop the console, run `console
+hosts-used invalidate`, and complete the history again.
+
 **Turning app regions on.** In order:
 
+0. Complete the hostname history (above). Until it is active,
+   turning the switch on has no effect.
 1. Stage the deployment's `CARLOS_SECRETS_KEY` on every box in every region
    that should take placed instances, and set `CARLOS_SECRETS_PUBKEY` on the
    console. A box without the key refuses to mint or wake placed exec instances
@@ -350,7 +414,9 @@ The first release that understands app regions is v0.23.0.
 5. On production, with the switch still off, create one probe instance per
    eligible region with an explicit `--region`, deploy a known build, and run
    `scripts/region-service-gate.sh <probe-host> <build> <every other edge EIP>`
-   for each. Every region must pass. Delete the probes.
+   for each. Every region must pass. Delete the probes. Use new probe
+   hostnames every run. A probe hostname is recorded once created, so it
+   can never be created again.
 6. Turn the switch on. Re-run step 5 after any period with the switch off,
    and whenever a new region becomes eligible.
 

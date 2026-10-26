@@ -14,7 +14,7 @@ import (
 )
 
 // TestSystemHostsUsedStatusCLI: `carlos system hosts-used status` asks the
-// status door and prints one line per field the console knows.
+// status door and prints one line per field the console answered.
 func TestSystemHostsUsedStatusCLI(t *testing.T) {
 	if verb, rest, _ := systemVerb([]string{"hosts-used", "status"}); verb != "hosts-used" || len(rest) != 1 || rest[0] != "status" {
 		t.Fatalf("systemVerb = %q %q", verb, rest)
@@ -26,7 +26,7 @@ func TestSystemHostsUsedStatusCLI(t *testing.T) {
 			return status, []byte(body), nil
 		}
 	}
-	st, err := systemHostsUsedStatus(context.Background(), get(`{"mode":"incomplete","marks":12,"inflight_creates":null,"pending_allocations":1,"pending_retirements":0,"unfinished_moves":null}`, http.StatusOK))
+	st, err := systemHostsUsedStatus(context.Background(), get(`{"mode":"active","marks":12,"closed":["fleet:fx"],"floor":{"version":"v0.30.0","commit":"abc"}}`, http.StatusOK))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,25 +35,10 @@ func TestSystemHostsUsedStatusCLI(t *testing.T) {
 	}
 	var out bytes.Buffer
 	printHostsUsedStatus(&out, st)
-	want := "mode: incomplete. new hostnames are recorded, and a hostname that held data is not refused yet\n" +
+	want := "mode: active. a hostname that has held data is never created again\n" +
 		"hostnames recorded: 12\n" +
-		"instance creates still settling: 1\n" +
-		"instance deletes still settling: 0\n"
-	if out.String() != want {
-		t.Fatalf("output:\n%s\nwant:\n%s", out.String(), want)
-	}
-	st, err = systemHostsUsedStatus(context.Background(), get(`{"mode":"activating","marks":3,"inflight_creates":2,"pending_allocations":0,"pending_retirements":0,"unfinished_moves":1}`, http.StatusOK))
-	if err != nil {
-		t.Fatal(err)
-	}
-	out.Reset()
-	printHostsUsedStatus(&out, st)
-	want = "mode: activating. new instances, moves and placement changes are paused\n" +
-		"hostnames recorded: 3\n" +
-		"create requests in progress: 2\n" +
-		"instance creates still settling: 0\n" +
-		"instance deletes still settling: 0\n" +
-		"moves not finished: 1\n"
+		"closed fleets: fx\n" +
+		"floor: v0.30.0 (abc)\n"
 	if out.String() != want {
 		t.Fatalf("output:\n%s\nwant:\n%s", out.String(), want)
 	}
@@ -62,10 +47,10 @@ func TestSystemHostsUsedStatusCLI(t *testing.T) {
 	}
 }
 
-// TestSystemHostsUsedStatusThroughTheBinary (Astra branch review r1, P2):
-// the built command, through runSystem's dispatch and the operator's own
-// session, against a fake console. It asks the one door with the saved
-// token, prints the door's answer, and exits non-zero on a refusal.
+// TestSystemHostsUsedStatusThroughTheBinary: the built command, through
+// runSystem's dispatch and the operator's own session, against a fake
+// console: the one door, the saved token, the answer printed, a refusal
+// exiting non-zero.
 func TestSystemHostsUsedStatusThroughTheBinary(t *testing.T) {
 	bin := buildCarlos(t)
 	var mu sync.Mutex
@@ -81,20 +66,18 @@ func TestSystemHostsUsedStatusThroughTheBinary(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		w.Header().Set("Content-Type", "application/json")
 		if no {
-			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
 			w.Write([]byte(`{"error":"404 page not found"}`))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"mode":"incomplete","marks":7,"inflight_creates":null,"pending_allocations":0,"pending_retirements":2,"unfinished_moves":null}`))
+		w.Write([]byte(`{"mode":"incomplete","marks":7}`))
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	credPath := filepath.Join(t.TempDir(), "credentials")
-	creds := `{"version":1,"credentials":[{"console":"` + ts.URL + `","address":"paul@keymail.dev","token":"tok-operator"}]}`
-	if err := os.WriteFile(credPath, []byte(creds), 0o600); err != nil {
+	if err := os.WriteFile(credPath, []byte(`{"version":1,"credentials":[{"console":"`+ts.URL+`","address":"paul@keymail.dev","token":"tok-operator"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	run := func() (string, error) {
@@ -111,7 +94,6 @@ func TestSystemHostsUsedStatusThroughTheBinary(t *testing.T) {
 	for _, line := range []string{
 		"mode: incomplete. new hostnames are recorded, and a hostname that held data is not refused yet\n",
 		"hostnames recorded: 7\n",
-		"instance deletes still settling: 2\n",
 	} {
 		if !strings.Contains(out, line) {
 			t.Fatalf("output lacks %q:\n%s", line, out)

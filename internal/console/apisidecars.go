@@ -345,6 +345,18 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// The hostname history's admission (hostsused.go): a sidecar is always
+	// a data kind. Refused once the history is invalidated, or while an
+	// active history's start-up check has not passed (S5).
+	if ref := s.admitDataCreate(r.Context(), rec.Host); ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	// Once active, only a region or fleet complete examined (S4).
+	if ref := s.hostsTargetRefusal(r.Context(), rec.Region); ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
 	// The leftover-replica rail (#199, createleftovers.go): a sidecar's host
 	// is derived from its name, so a name reused after a delete lands on the
 	// deleted sidecar's replica. Refused, after every validation above.

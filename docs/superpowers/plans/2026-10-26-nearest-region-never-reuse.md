@@ -10,6 +10,12 @@
 
 **Spec:** docs/superpowers/specs/2026-10-26-nearest-region-without-claims-design.md (rev 5, accepted 2026-10-26). Read §1-§5 before any task.
 
+## Rework (2026-10-26, Paul's cut on #404)
+
+Merge B's live window (Tasks 5 and 6 as written below) is replaced by offline activation (spec §3b): `console hosts-used roster`, `activate` and `invalidate` on the console's box with the console stopped, proved by its serve lock. Task 5 shrinks to the start-up gate and the console's serve lock; Task 6's import, close-fleet and complete become the offline `activate` (roster compared in full, including each region's and fleet's targets); Task 7 keeps S1-S4 and recovery marking, with the invalidation latch taken under the admission lock before paging; Task 8 keeps the tripwire, now run before any create is served, and loses the online invalidate door; Task 10 never writes a data-kind record once the history exists. Round history: Task 5 r1-r3, Task 6 r1-r2, Task 7 r1-r2, Task 8 r1, Task 10 r1 (all NOT READY; findings under docs/superpowers/notes/reviews/). The reworked branch gets one whole-branch review, a new round for the parts that changed.
+
+Whole-branch round 1 (`ASTRA-FINDINGS-nearest-region-b-branch-r1.md`): NOT READY, five P1 and three P2; stopping rule 2 (Task 10's and Task 6's families again). Paul ruled on #404: Task 10 never creates a data-kind record in any mode, and an inventoried fleet refuses add-box and reactivation. The fixes (spec §3b, last paragraph) go to round 2 of the whole-branch review.
+
 ## Global Constraints
 
 - The rule applies only with claims off (`cfg.HostClaim` false) and Phase 1 off (`CARLOS_MOVES_PHASE1`, moves/switch.go:6). `complete` refuses otherwise.

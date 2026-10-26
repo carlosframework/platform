@@ -104,11 +104,14 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if plan.ownerStaleETag != "" {
 		a.PrevOwnerKey = provision.RecordKey(plan.ownerAccount, plan.ownerApp, host)
 	}
-	// The hostname history (hostsused.go): a data kind marks its hostname
-	// after every check above, step 2's record read among them, and before
-	// anything is persisted. Nothing is durable yet, so a refusal leaves
+	// The hostname history (hostsused.go): a data kind is admitted
+	// (gateDataCreate) and marks its hostname after every check above,
+	// step 2's record read among them, and before anything is persisted. Nothing is durable yet, so a refusal leaves
 	// nothing behind.
 	if rec.DataKind() {
+		if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
+			return nil, &hostsUsedError{*ref}
+		}
 		if ref := s.markForCreate(ctx, recordUse(rec)); ref != nil {
 			return nil, &hostsUsedError{*ref}
 		}
@@ -124,7 +127,7 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if err := s.allocCleanLocked(ctx, a, a.StaleETag, plan); err != nil {
 		return nil, err
 	}
-	return s.allocRecordLocked(ctx, a)
+	return s.allocRecordLocked(ctx, a, true)
 }
 
 // lifetimeAppCheck is step 0: the account, then the apps row and the store's
@@ -374,10 +377,28 @@ func (s *Server) allocPrevOwnerCleanLocked(ctx context.Context, a Allocation) er
 	return nil
 }
 
+// allocationDataKind reports whether an allocation's record is a data kind.
+// A body that does not decode is treated as one: marking is the safe side.
+func allocationDataKind(a Allocation) bool {
+	var rec provision.Record
+	if err := json.Unmarshal(a.Body, &rec); err != nil {
+		return true
+	}
+	return rec.DataKind()
+}
+
 // allocRecordLocked is steps 6 and 7: the record create-only, with its
 // record_seq introduced, then the intent committed.
-func (s *Server) allocRecordLocked(ctx context.Context, a Allocation) (*provision.Record, error) {
+//
+// doorMarked is the create door's own call, which marked the hostname (or
+// was refused) before BeginAllocation. Recovery's replays pass false: an
+// allocation begun by an older console has no mark, so a data kind's
+// hostname is marked, or required marked once active, first (hostsused.go).
+func (s *Server) allocRecordLocked(ctx context.Context, a Allocation, doorMarked bool) (*provision.Record, error) {
 	key := provision.RecordKey(a.Account, a.App, a.Host)
+	if !doorMarked && allocationDataKind(a) && !s.recoveryMark(ctx, a) {
+		return nil, errLifetimePending
+	}
 	_, seq, err := provision.WriteRecord(provision.WithRecordSequence(ctx), s.cfg.Releases, key, []byte(`{}`), a.Body, "")
 	if err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {

@@ -6,3 +6,4 @@ plan14-root-reads-remote-instance-metrics.tsv	ed0d770a827bdb37a87d21e5c8efb259ca
 plan14-root-reads-edge-asset-cache-3.tsv	f723ddc14e3c03c0d55b6f0c949567a2c9325e0b5d491e0649fe548b2c0c282d
 plan14-root-reads-remote-metrics-nested.tsv	e923841657499fc729713abdd750cbd2d6019fc4db677b540be0fab4d2a160e4
 plan14-root-reads-region-ha-p1a.tsv	125c5c411cd0a04000d9652800b51bc7c066081c00753fb1c7b6ee0b6e717dbd
+plan14-root-reads-nearest-region-b.tsv	f4e36134015ec6d09bada7be500c8faad22450afda12d033a8e3e24b1e8bb361

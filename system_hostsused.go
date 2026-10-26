@@ -9,24 +9,27 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 )
 
-// carlos system hosts-used status (nearest-region never-reuse, plan Task 4):
-// the console's hostname history, its mode and how many hostnames it has
-// recorded, with the work still settling. Ops account owners and
-// CARLOS_SYSTEM_OPERATORS. It reads and never writes.
+// carlos system hosts-used status (nearest-region never-reuse): the
+// console's hostname history, its mode, how many hostnames it has recorded,
+// the closed fleets and the floor. Ops account owners and
+// CARLOS_SYSTEM_OPERATORS. It reads and never writes. Activation and
+// operator invalidation are offline, on the console's box with the console
+// stopped (console hosts-used).
 
 const hostsUsedStatusDoor = "/api/cli/system/hosts-used/status"
 
-// hostsUsedStatusView is what the door answers. A nil count is one the
-// console does not report yet.
+// hostsUsedStatusView is what the door answers.
 type hostsUsedStatusView struct {
-	Mode               string `json:"mode"`
-	Marks              int    `json:"marks"`
-	InflightCreates    *int   `json:"inflight_creates"`
-	PendingAllocations int    `json:"pending_allocations"`
-	PendingRetirements int    `json:"pending_retirements"`
-	UnfinishedMoves    *int   `json:"unfinished_moves"`
+	Mode   string   `json:"mode"`
+	Marks  int      `json:"marks"`
+	Closed []string `json:"closed"`
+	Floor  *struct {
+		Version string `json:"version"`
+		Commit  string `json:"commit"`
+	} `json:"floor"`
 }
 
 type roleGet func(ctx context.Context, path string) (int, []byte, error)
@@ -46,14 +49,12 @@ func systemHostsUsedStatus(ctx context.Context, get roleGet) (hostsUsedStatusVie
 	return st, nil
 }
 
-// hostsUsedModeLine says what each mode means for a create. Drafts: the
-// copy review of these lines comes with merge B.
+// hostsUsedModeLine says what each mode means for a create. The approved
+// strings: docs/superpowers/notes/copy/nearest-region-never-reuse-b.md.
 func hostsUsedModeLine(mode string) string {
 	switch mode {
 	case "incomplete":
 		return "mode: incomplete. new hostnames are recorded, and a hostname that held data is not refused yet"
-	case "activating":
-		return "mode: activating. new instances, moves and placement changes are paused"
 	case "active":
 		return "mode: active. a hostname that has held data is never created again"
 	case "invalidated":
@@ -65,13 +66,15 @@ func hostsUsedModeLine(mode string) string {
 func printHostsUsedStatus(w io.Writer, st hostsUsedStatusView) {
 	fmt.Fprintln(w, hostsUsedModeLine(st.Mode))
 	fmt.Fprintf(w, "hostnames recorded: %d\n", st.Marks)
-	if st.InflightCreates != nil {
-		fmt.Fprintf(w, "create requests in progress: %d\n", *st.InflightCreates)
+	if len(st.Closed) > 0 {
+		names := make([]string, len(st.Closed))
+		for i, c := range st.Closed {
+			names[i] = strings.TrimPrefix(c, "fleet:")
+		}
+		fmt.Fprintf(w, "closed fleets: %s\n", strings.Join(names, ", "))
 	}
-	fmt.Fprintf(w, "instance creates still settling: %d\n", st.PendingAllocations)
-	fmt.Fprintf(w, "instance deletes still settling: %d\n", st.PendingRetirements)
-	if st.UnfinishedMoves != nil {
-		fmt.Fprintf(w, "moves not finished: %d\n", *st.UnfinishedMoves)
+	if st.Floor != nil {
+		fmt.Fprintf(w, "floor: %s (%s)\n", st.Floor.Version, st.Floor.Commit)
 	}
 }
 

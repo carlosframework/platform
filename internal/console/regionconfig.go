@@ -6,9 +6,11 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 )
 
-// appRegionsOn is spec §5.6: the switch AND a named home.
+// appRegionsOn is spec §5.6: the switch AND a named home, and (the
+// nearest-region never-reuse spec §4) the hostname history active. Until
+// then the switch has no effect, and LoadHostsMode says so once.
 func (s *Server) appRegionsOn() bool {
-	return s.cfg.AppRegions && s.cfg.HomeRegion != ""
+	return s.cfg.AppRegions && s.cfg.HomeRegion != "" && s.hostsActive()
 }
 
 // expectedSecretsFP is the fingerprint a box must publish to receive

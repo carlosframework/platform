@@ -24,6 +24,7 @@ func mustTestSecretsKey() (pubB64, fp string) {
 
 func TestAppRegionsOnNeedsANamedHome(t *testing.T) {
 	fx := newConsoleFixture(t)
+	historyActive(fx.srv)
 	for _, c := range []struct {
 		on   bool
 		home string

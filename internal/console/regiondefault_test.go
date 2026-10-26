@@ -373,6 +373,7 @@ func TestInstancesTabRegionLines(t *testing.T) {
 	fx, _, _ := fillFixture(t, "uk")
 	readNames(fx)
 	fx.srv.cfg.AppRegions = true
+	historyActive(fx.srv)
 	body := page(fx)
 	if !strings.Contains(body, starts) {
 		t.Fatal("no C7 line for an available region")

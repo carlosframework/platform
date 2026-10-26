@@ -283,6 +283,7 @@ func TestActivityCreateLineNamesTheLabel(t *testing.T) {
 	tb.setUp(t, false)
 	publishRegionEdges(t, tb)
 	tb.fx.srv.cfg.AppRegions = true
+	historyActive(tb.fx.srv)
 	c, csrf := signInAs(t, tb.fx, "paul@keymail.dev", "code-labels-create")
 	status, _, _ := postForm(t, c, tb.fx.ts.URL+"/a/"+tb.sqid+"/apps/new",
 		url.Values{"csrf": {csrf}, "name": {"cart"}, "region": {"uk"}})

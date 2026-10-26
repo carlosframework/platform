@@ -1747,6 +1747,20 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if s.refuseMemberUpstreams(w, p, rec.Addrs, nil) {
 		return
 	}
+	// The hostname history's admission (hostsused.go): a data-kind create
+	// is refused once the history is invalidated, or while an active
+	// history's start-up check has not passed (S5). Exempt kinds pass.
+	if rec.DataKind() {
+		if ref := s.admitDataCreate(r.Context(), rec.Host); ref != nil {
+			writeDoorRefusalJSON(w, r, ref)
+			return
+		}
+		// Once active, only a region or fleet complete examined (S4).
+		if ref := s.hostsTargetRefusal(r.Context(), rec.Region); ref != nil {
+			writeDoorRefusalJSON(w, r, ref)
+			return
+		}
+	}
 	// THE STORE IS PROVISIONED BEFORE THE RECORD IS WRITTEN, and a failure
 	// here means no record at all (issue #412, spec §7). This ordering is
 	// the load-bearing decision of the feature, so it is argued here rather

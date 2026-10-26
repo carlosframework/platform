@@ -171,7 +171,7 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
             once, after the old console has stopped. Waits until they are on
   hosts-used status
             the hostname history: its mode, how many hostnames it has
-            recorded, and the instance creates and deletes still settling
+            recorded, its closed fleets and its floor
   box role <box> <default|legacy|platform>
             whether new instances may be placed on a box. A legacy or
             platform box keeps the instances it has and takes no new ones

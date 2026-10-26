@@ -199,13 +199,13 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
 				return
 			}
-			_, _ = s.allocRecordLocked(ctx, a)
+			_, _ = s.allocRecordLocked(ctx, a, false)
 			return
 		case ours:
 			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
 				return
 			}
-			_, _ = s.allocRecordLocked(ctx, a)
+			_, _ = s.allocRecordLocked(ctx, a, false)
 			return
 		case (slot == nil && a.PredecessorETag == "") || (slot != nil && obs.SlotETag == a.PredecessorETag):
 			if err := s.allocSlotLocked(ctx, a); err != nil {

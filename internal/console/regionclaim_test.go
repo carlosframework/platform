@@ -20,6 +20,7 @@ func regionFixture(t *testing.T) (*consoleFixture, string) {
 	t.Helper()
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.AppRegions, fx.srv.cfg.HomeRegion, fx.srv.cfg.SecretsPub = true, "ie", testKeyPub
+	historyActive(fx.srv)
 	setEdges(t, fx, map[string]string{"ie-box": homeBox, "uk-box": ukEligible})
 	return fx, cliToken(t, fx, "paul@keymail.dev", "code-region-claim")
 }

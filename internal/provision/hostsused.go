@@ -30,10 +30,12 @@ const (
 	HostsFloorKey = HostsUsedPrefix + "@floor"
 )
 
-// The history modes (spec §4). Absent in the store means incomplete.
+// The history modes (spec §4). Absent in the store means incomplete. The
+// history becomes active, or is invalidated by an operator, only offline
+// with the console stopped (console hosts-used); a serving console can only
+// move active to invalidated.
 const (
 	HostsModeIncomplete  = "incomplete"
-	HostsModeActivating  = "activating"
 	HostsModeActive      = "active"
 	HostsModeInvalidated = "invalidated"
 )
@@ -117,47 +119,76 @@ func (r Record) DataKind() bool {
 
 func validHostsMode(m string) bool {
 	switch m {
-	case HostsModeIncomplete, HostsModeActivating, HostsModeActive, HostsModeInvalidated:
+	case HostsModeIncomplete, HostsModeActive, HostsModeInvalidated:
 		return true
 	}
 	return false
 }
 
-type hostsModeBody struct {
+// HostsState is the @mode object: the mode, and the facts that go with it.
+// A merge-A body carries the mode alone, and still reads.
+type HostsState struct {
 	Mode string `json:"mode"`
+	// Examined is the regions and fleets activation examined
+	// ("region:<code>", "fleet:<name>"). A data-kind create anywhere else
+	// is refused once active (S4).
+	Examined []string `json:"examined,omitempty"`
+	// FleetTargets is, for each fleet on the roster at activation, the
+	// listing targets it used (its boxes and its bucket).
+	FleetTargets map[string][]string `json:"fleet_targets,omitempty"`
+	// RegionTargets is the listing targets the regions used at activation:
+	// closing a fleet never excuses one of them.
+	RegionTargets []string `json:"region_targets,omitempty"`
+	// Closed is the fleets closed instead of scanned ("fleet:<name>"),
+	// which take no data-kind create.
+	Closed []string `json:"closed,omitempty"`
+	// Reason says why the history was invalidated.
+	Reason string    `json:"reason,omitempty"`
+	At     time.Time `json:"at,omitempty"`
 }
 
-// ReadHostsMode reads @mode. Absent is (incomplete, "", nil). A body that
-// does not name a known mode is an error, never a default.
-func ReadHostsMode(ctx context.Context, s release.Store) (mode, etag string, err error) {
+// ReadHostsState reads @mode. Absent is {Mode: incomplete} with no ETag. A
+// body that does not name a known mode is an error, never a default.
+func ReadHostsState(ctx context.Context, s release.Store) (HostsState, string, error) {
 	raw, etag, err := s.Get(ctx, HostsModeKey)
 	if errors.Is(err, os.ErrNotExist) {
-		return HostsModeIncomplete, "", nil
+		return HostsState{Mode: HostsModeIncomplete}, "", nil
 	}
 	if err != nil {
-		return "", "", err
+		return HostsState{}, "", err
 	}
-	var b hostsModeBody
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return "", "", fmt.Errorf("provision: hosts used: %s: %w", HostsModeKey, err)
+	var st HostsState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return HostsState{}, "", fmt.Errorf("provision: hosts used: %s: %w", HostsModeKey, err)
 	}
-	if !validHostsMode(b.Mode) {
-		return "", "", fmt.Errorf("provision: hosts used: %s names no known mode (%q)", HostsModeKey, b.Mode)
+	if !validHostsMode(st.Mode) {
+		return HostsState{}, "", fmt.Errorf("provision: hosts used: %s names no known mode (%q)", HostsModeKey, st.Mode)
 	}
-	return b.Mode, etag, nil
+	return st, etag, nil
 }
 
-// WriteHostsMode writes @mode on ifMatch ("" is create-only, as Store.Put)
+// WriteHostsState writes @mode on ifMatch ("" is create-only, as Store.Put)
 // and returns the new ETag. A lost race is release.ErrCASConflict.
-func WriteHostsMode(ctx context.Context, s release.Store, mode, ifMatch string) (string, error) {
-	if !validHostsMode(mode) {
-		return "", fmt.Errorf("provision: hosts used: unknown mode %q", mode)
+func WriteHostsState(ctx context.Context, s release.Store, st HostsState, ifMatch string) (string, error) {
+	if !validHostsMode(st.Mode) {
+		return "", fmt.Errorf("provision: hosts used: unknown mode %q", st.Mode)
 	}
-	body, err := json.Marshal(hostsModeBody{Mode: mode})
+	body, err := json.Marshal(st)
 	if err != nil {
 		return "", err
 	}
 	return s.Put(ctx, HostsModeKey, body, ifMatch)
+}
+
+// ReadHostsMode reads @mode's mode alone (ReadHostsState).
+func ReadHostsMode(ctx context.Context, s release.Store) (mode, etag string, err error) {
+	st, etag, err := ReadHostsState(ctx, s)
+	return st.Mode, etag, err
+}
+
+// WriteHostsMode writes a state carrying the mode alone (WriteHostsState).
+func WriteHostsMode(ctx context.Context, s release.Store, mode, ifMatch string) (string, error) {
+	return WriteHostsState(ctx, s, HostsState{Mode: mode}, ifMatch)
 }
 
 // HostsFloor is the oldest console and CLI build allowed to write records

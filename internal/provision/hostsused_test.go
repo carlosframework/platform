@@ -115,7 +115,7 @@ func TestHostsModeDefaultsIncomplete(t *testing.T) {
 	if err != nil || mode != HostsModeIncomplete || etag != "" {
 		t.Fatalf("ReadHostsMode of an empty store = (%q, %q, %v), want (incomplete, \"\", nil)", mode, etag, err)
 	}
-	tag, err := WriteHostsMode(ctx, s, HostsModeActivating, "")
+	tag, err := WriteHostsMode(ctx, s, HostsModeInvalidated, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,4 +275,37 @@ func mustDecodeKind(t *testing.T, raw string) string {
 		t.Fatal(err)
 	}
 	return rec.Kind
+}
+
+// TestHostsStateRoundTrips: the mode object carries the window's facts
+// beside the mode (merge B), and a merge-A body, mode alone, still reads.
+func TestHostsStateRoundTrips(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	st, etag, err := ReadHostsState(ctx, s)
+	if err != nil || st.Mode != HostsModeIncomplete || etag != "" {
+		t.Fatalf("empty = %+v %q %v", st, etag, err)
+	}
+	if _, err := s.Put(ctx, HostsModeKey, []byte(`{"mode":"incomplete"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	st, etag, err = ReadHostsState(ctx, s)
+	if err != nil || st.Mode != HostsModeIncomplete || etag == "" {
+		t.Fatalf("merge-A body = %+v %q %v", st, etag, err)
+	}
+	want := HostsState{Mode: HostsModeInvalidated, RegionTargets: []string{"box:a", "bucket:b"},
+		Closed: []string{"fleet:f"}, Examined: []string{"region:uk"}, Reason: "r"}
+	if _, err := WriteHostsState(ctx, s, want, etag); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := ReadHostsState(ctx, s)
+	if err != nil || got.Mode != want.Mode || len(got.RegionTargets) != 2 || got.Closed[0] != "fleet:f" || got.Examined[0] != "region:uk" || got.Reason != "r" {
+		t.Fatalf("round trip = %+v %v", got, err)
+	}
+	if mode, _, err := ReadHostsMode(ctx, s); err != nil || mode != HostsModeInvalidated {
+		t.Fatalf("ReadHostsMode = %q %v", mode, err)
+	}
+	if _, err := WriteHostsState(ctx, s, HostsState{Mode: "sideways"}, ""); err == nil {
+		t.Fatal("an unknown mode was written")
+	}
 }

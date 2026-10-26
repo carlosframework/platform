@@ -338,6 +338,12 @@ func runAccountsMigrate(args []string) {
 	if !release.ValidAccount(*to) {
 		log.Fatalf("accounts migrate: %q is not an account sqid", *to)
 	}
+	// The hostname history (accounts_hostsused.go): the floor before any
+	// write (opening the registry migrates its schema).
+	histStore := openStore()
+	if err := checkMigrationFloorNow(context.Background(), histStore); err != nil {
+		log.Fatal(err)
+	}
 	r, err := registry.Open(*regPath)
 	if err != nil {
 		log.Fatal(err)
@@ -354,13 +360,18 @@ func runAccountsMigrate(args []string) {
 
 	dst := release.AppPrefix(*to, *app)
 	ctx := context.Background()
-	store := openStore()
+	store := histStore
 
 	// Where the app's objects are RIGHT NOW. This is the whole hazard of the
 	// verb, so it is resolved the way the runtime resolves them and not by
 	// assuming a prefix.
 	plan, srcAcct, hadProduction := migrationPlan(ctx, store, *app, *from, *to, dst)
 	if err := validateMigrationRecords(ctx, store, plan); err != nil {
+		log.Fatal(err)
+	}
+	// No data-kind record is created (accounts_hostsused.go): a plan that
+	// would create one refuses before anything is written.
+	if err := refuseDataRecords(ctx, store, plan); err != nil {
 		log.Fatal(err)
 	}
 	if len(plan) == 0 {
@@ -427,16 +438,11 @@ func runAccountsMigrate(args []string) {
 			}
 			continue
 		}
-		if _, err := putMigrationObject(ctx, store, c.to, body); err != nil {
-			cur, _, gerr := store.Get(ctx, c.to)
-			if gerr != nil {
-				log.Fatalf("accounts migrate: write %s: %v", c.to, err)
-			}
-			if string(cur) != string(body) {
-				log.Fatalf("accounts migrate: %s already exists with different content — refusing to\n"+
-					"overwrite an immutable release object. Nothing has been deleted; work out which\n"+
-					"of the two is the real %s before going further.", c.to, *app)
-			}
+		copied, err := copyMigrationRecord(ctx, store, c.to, body)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if !copied {
 			mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
 			continue
 		}

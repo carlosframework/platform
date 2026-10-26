@@ -209,6 +209,8 @@ func main() {
 		runMember(os.Args[2:])
 	case "migrate-app":
 		migrateApp(os.Args[2:])
+	case "hosts-used":
+		runHostsUsed(os.Args[2:])
 	case "owners":
 		st := openConsoleDB()
 		owners, err := st.Owners()
@@ -231,7 +233,8 @@ func main() {
 func usage() {
 	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners | " +
 		"member -add|-remove <address> <account-sqid> [-role owner|member] | member -list <account-sqid> | " +
-		"migrate-app -app <app> -to <sqid> [-from <sqid>]")
+		"migrate-app -app <app> -to <sqid> [-from <sqid>] | " +
+		"hosts-used roster -o <file> | hosts-used activate -roster <file> -listings <file> [-close-fleet <fleet>]... | hosts-used invalidate")
 }
 
 // migrateApp completes the second half of `carlos accounts migrate`: that
@@ -305,6 +308,20 @@ func migrateApp(args []string) {
 }
 
 func serve() {
+	// The serve lock (servelock_*.go), held for the life of the process:
+	// the offline hosts-used verbs need the console stopped, and refuse
+	// while this is held; a second console on this database refuses here.
+	// Any error refuses: a console serving without the lock is one an
+	// offline verb could run under.
+	lockDB := envOr("CONSOLE_DB", "/data/console/console.db")
+	lock, err := takeServeLock(lockDB)
+	if errors.Is(err, errServeLockHeld) {
+		log.Fatalf(msgServeLockHeld, lockDB+".serve.lock")
+	}
+	if err != nil {
+		log.Fatalf("console: take the serve lock %s: %v", lockDB+".serve.lock", err)
+	}
+	defer lock.Close()
 	origin := strings.TrimSuffix(os.Getenv("CONSOLE_ORIGIN"), "/")
 	if origin == "" {
 		log.Fatal("set CONSOLE_ORIGIN (e.g. https://platform.carlosframework.com)")
@@ -558,6 +575,14 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// The hostname history's mode, read once before the console serves
+	// (nearest-region never-reuse spec §3a): one GET per start. Bounded, and
+	// a failure is left for the first door that needs it, which refuses.
+	func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		srv.LoadHostsMode(ctx)
+	}()
 	// A graceful stop releases the app policy writer lease, so a rolled
 	// console's successor need not wait out its TTL (the housekeeper's
 	// "graceful stand-down must be reachable"). Nothing else here shuts down

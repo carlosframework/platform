@@ -194,7 +194,17 @@ func regionCandidates(snap edgesSnapshot, homeName, expectedFP string) []regionC
 // readEdgesSnapshot marks no box fresh, so every coded region would read
 // as absent.
 func (s *Server) regionCands(snap edgesSnapshot) []regionCandidate {
-	return regionCandidates(snap, s.cfg.HomeRegion, s.expectedSecretsFP())
+	cands := regionCandidates(snap, s.cfg.HomeRegion, s.expectedSecretsFP())
+	// Once the hostname history is active, a region complete did not
+	// examine is no automatic choice (nearest-region never-reuse spec §3).
+	if st, verified := s.hostsCached(); st.Mode == provision.HostsModeActive && verified {
+		for i := range cands {
+			if !cands[i].Home && !regionExamined(st, cands[i].Code) {
+				cands[i].Eligible = false
+			}
+		}
+	}
+	return cands
 }
 
 // candsOrHome is the candidates from a fresh snapshot, or the home alone

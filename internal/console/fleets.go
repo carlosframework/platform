@@ -289,6 +289,14 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 			"invalid box label — 1-32 characters of a-z, 0-9 and hyphen")
 		return
 	}
+	// A fleet the hostname history recorded takes no new or reactivated
+	// box while it is active (N9, Paul's ruling on #404): the box was not
+	// scanned. AddFleetBox both adds and reactivates, so this one check
+	// covers both.
+	if ref := s.fleetGrowthRefusal(r.Context(), fleet.Name); ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
 	plaintext, hash, err := mintFleetToken()
 	if err != nil {
 		log.Printf("console: fleet add-box %s/%s: mint token: %v", acct.Sqid, fleet.Name, err)
@@ -568,6 +576,20 @@ const placeInstancesFailed = "could not update this app's instances — try agai
 // refuses the whole request rather than silently doing the routes-only
 // half.
 func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target string) (status int, errMsg string) {
+	// apps place is cut once the hostname history is active or invalidated
+	// (nearest-region never-reuse spec §5): S3, before the temporary-app
+	// check, the registry or any write. A placement change on an existing
+	// app would move data under hostnames the history cannot follow.
+	// Placement at app creation (carlos apps create --place) stays. A mode
+	// that cannot be read refuses too, as a failure to try again.
+	mode, err := s.hostsMode(ctx)
+	if err != nil {
+		log.Printf("console: hosts used: read the mode to place %s: %v", app, err)
+		return http.StatusServiceUnavailable, placeInstancesFailed
+	}
+	if mode == provision.HostsModeActive || mode == provision.HostsModeInvalidated {
+		return http.StatusConflict, msgPlacementFixed
+	}
 	// A temporary app stays on the shared fleet at its own platform address
 	// (spec §4, ruling 5, Task 6 review fix): placement would move its
 	// already-provisioned estate onto a fleet an automatic purge never

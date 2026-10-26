@@ -874,7 +874,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/billing/problems":                    claimRead("operator view of billing problems; names no app"),
 	"route GET /api/cli/system/antivirus":                    claimRead("reads the deployment scanning setting"),
 	"route GET /api/cli/system/geoip":                        claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
-	"route GET /api/cli/system/hosts-used/status":            claimRead("operator view of the hostname history: its mode, a count of control/hosts-used/ marks and the console's pending lifetime rows; writes nothing"),
+	"route GET /api/cli/system/hosts-used/status":            claimRead("operator view of the hostname history: its mode, a count of control/hosts-used/ marks, closed fleets and the floor; writes nothing"),
 	"route GET /api/cli/system/jobs/{id}":                    claimRead("reads a system update job"),
 	"route GET /api/cli/system/layout":                       claimRead("reads the deployment layout intent"),
 	"route GET /api/cli/system/pointer-digests":              claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),

@@ -451,6 +451,14 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Once the hostname history is active, no app is placed on a fleet
+	// complete did not examine, or closed (S4).
+	if place != "" {
+		if ref := s.hostsTargetRefusal(r.Context(), place); ref != nil {
+			writeDoorRefusalJSON(w, r, ref)
+			return
+		}
+	}
 	rq, ref := s.newAppRegionReq(r, req.Region, req.Timezone)
 	if ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
