@@ -2,11 +2,10 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
-{{template "lognav" .}}
 
 <h2 class="visually-hidden">Availability</h2>
 {{if .ErrsErr}}<p class="banner error">{{.ErrsErr}}</p>{{end}}
-<form method="get" class="small">
+<form method="get" class="toolbar">
   <label>from the last
     <select name="since">
       <option value="1h"{{if eq .ErrSince "1h"}} selected{{end}}>hour</option>
@@ -14,8 +13,8 @@
       <option value="168h"{{if eq .ErrSince "168h"}} selected{{end}}>week</option>
     </select>
   </label>
-  <label>host <input name="host" value="{{.ErrHost}}" size="24"></label>
-  <button type="submit">Update</button>
+  <label>host <input type="text" name="host" value="{{.ErrHost}}" size="24"></label>
+  <button type="submit" class="btn-sm">Update</button>
 </form>
 <p class="small">Requests an instance could not answer — a 502, 503 or 504 — grouped by cause rather than by page, and the platform's own events about the instance: failed wakes and exits.
 A 500 is the app answering, and stays on Errors. A visitor who left within five seconds is not counted; one who gave up after waiting longer is. Counts are to the nearest flush.</p>

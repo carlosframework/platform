@@ -456,9 +456,19 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		"GET /a/{sqid}/apps/{app}/instances/{host}": ok(app + "/instances/kass.carlosapp.dev"),
 		"GET /a/{sqid}/plan/keep":                   ok("/a/" + seeds.lapsed + "/plan/keep"),
 	}
-	for _, tab := range []string{"account-review", "activity", "analytics", "availability", "deployments", "errors",
-		"instances", "logs", "logs/data", "pipeline", "releases", "settings"} {
+	for _, tab := range []string{"account-review", "activity", "analytics", "availability", "errors",
+		"instances", "logs", "logs/data", "settings"} {
 		m["GET /a/{sqid}/apps/{app}/"+tab] = ok(app + "/" + tab)
+	}
+	// /deployments is a 303 to Releases; the fixture's page 2 of Versions is
+	// the empty-page state, which still runs the listing.
+	m["GET /a/{sqid}/apps/{app}/deployments"] = []perfTarget{{Path: app + "/deployments", Expect: http.StatusSeeOther}}
+	// GET /pipeline is a 303 to the settings section, which the sections
+	// below walk as /settings/pipeline.
+	m["GET /a/{sqid}/apps/{app}/pipeline"] = []perfTarget{{Path: app + "/pipeline", Expect: http.StatusSeeOther}}
+	m["GET /a/{sqid}/apps/{app}/releases"] = []perfTarget{
+		{Path: app + "/releases", Expect: http.StatusOK},
+		{Path: app + "/releases?page=2", Expect: http.StatusOK},
 	}
 	var sections []string
 	for s := range appSettingsSections {
@@ -469,6 +479,9 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		m["GET /a/{sqid}/apps/{app}/settings/{section}"] = append(m["GET /a/{sqid}/apps/{app}/settings/{section}"],
 			perfTarget{Path: app + "/settings/" + s, Expect: http.StatusOK})
 	}
+	// Advanced folded into General; its old URL is a 303 to /settings.
+	m["GET /a/{sqid}/apps/{app}/settings/{section}"] = append(m["GET /a/{sqid}/apps/{app}/settings/{section}"],
+		perfTarget{Path: app + "/settings/advanced", Expect: http.StatusSeeOther})
 	return m
 }
 
@@ -901,7 +914,7 @@ func TestPerfSessionS3Requests(t *testing.T) {
 			return resp.StatusCode, string(body)
 		})
 	}
-	for _, tab := range []string{"", "/instances", "/deployments", "/releases", "/logs", "/errors", "/availability", "/analytics", "/activity"} {
+	for _, tab := range []string{"", "/instances", "/releases", "/logs", "/errors", "/availability", "/analytics", "/activity"} {
 		for range 2 {
 			page := view(app + tab)
 			if tab == "/logs" {

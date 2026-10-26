@@ -75,7 +75,7 @@ func TestSettingsPagesShowAnalyticsSwitch(t *testing.T) {
 	fx.setUser("paul@keymail.dev")
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-analytics-signin")
-	status, _, body := get(t, c, fx.u("/apps/titogo/settings"))
+	status, _, body := get(t, c, fx.u("/apps/titogo/settings/errors-analytics"))
 	if status != 200 || !strings.Contains(body, "analytics/setting") || !strings.Contains(body, "currently off, from the default") {
 		t.Fatalf("app settings: %d", status)
 	}
@@ -84,7 +84,7 @@ func TestSettingsPagesShowAnalyticsSwitch(t *testing.T) {
 	if status != 303 {
 		t.Fatalf("account switch: %d", status)
 	}
-	_, _, body = get(t, c, fx.u("/apps/titogo/settings"))
+	_, _, body = get(t, c, fx.u("/apps/titogo/settings/errors-analytics"))
 	if !strings.Contains(body, "currently edge, from the account") {
 		t.Fatal("inheritance not shown")
 	}

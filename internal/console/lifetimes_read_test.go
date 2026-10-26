@@ -197,7 +197,7 @@ func TestEveryClaimsOffConsumerIgnoresAFieldlessRecordBesideASlot(t *testing.T) 
 					c := signInPaul(t, l.fx)
 					csrf := sessionToken(t, l.fx, c)
 					code, loc, body := postForm(t, c, l.fx.u("/apps/"+ltApp+"/place"), url.Values{"csrf": {csrf}, "target": {""}})
-					if code != http.StatusSeeOther || !strings.HasSuffix(loc, "/apps/"+ltApp+"/instances") {
+					if code != http.StatusSeeOther || !strings.HasSuffix(loc, "/apps/"+ltApp+"/settings/placement") {
 						t.Fatalf("place = %d -> %q %s", code, loc, body)
 					}
 				case "placeAppTarget":

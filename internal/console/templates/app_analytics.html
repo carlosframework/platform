@@ -2,17 +2,17 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
-{{template "lognav" .}}
 
 <h2 class="visually-hidden">Analytics</h2>
 {{if .AnalyticsErr}}<p class="banner error">{{.AnalyticsErr}}</p>{{end}}
 {{if not .AnalyticsWin.On}}
 <p><strong>Analytics is off for this app</strong> (from the {{.AnalyticsWin.Setting.CountFrom}}).
 When on, the edge counts HTML page views and daily visitors as it serves them: no JavaScript, no cookie,
-no stored IP. A visitor is a salted hash that changes every day. Turn it on for this app or for the whole
-account on the <a href="{{.Base}}/apps/{{.AppName}}/settings">Settings</a> tab.</p>
+no stored IP. A visitor is a salted hash that changes every day.
+Turn it on for this app in <a href="{{.Nav}}/apps/{{.AppName}}/settings/errors-analytics">Settings, under Errors and analytics</a>,
+or for the whole account in the account's <a href="{{.Nav}}/settings">Settings</a>.</p>
 {{end}}
-<form method="get" class="small">
+<form method="get" class="toolbar">
   <label>range
     <select name="range">
       <option value="today"{{if eq .AnalyticsRange "today"}} selected{{end}}>today</option>
@@ -20,7 +20,7 @@ account on the <a href="{{.Base}}/apps/{{.AppName}}/settings">Settings</a> tab.<
       <option value="30d"{{if eq .AnalyticsRange "30d"}} selected{{end}}>30 days</option>
     </select>
   </label>
-  <button type="submit">Update</button>
+  <button type="submit" class="btn-sm">Update</button>
 </form>
 {{with .AnalyticsWin}}
 <div class="tablewrap"><table>

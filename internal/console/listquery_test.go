@@ -97,3 +97,19 @@ func TestParseInstanceQuery(t *testing.T) {
 		t.Fatalf("%+v", q)
 	}
 }
+
+func TestInstancePageAllCountIsUnfiltered(t *testing.T) {
+	rows := []InstanceRow{
+		{Host: "a.example.com", HealthWord: "Serving"},
+		{Host: "b.example.com", HealthWord: "Asleep"},
+		{Host: "c.example.com", HealthWord: "Asleep"},
+	}
+	pg := pageInstanceRows(rows, instanceQuery{Health: "Asleep"}, 50)
+	if pg.AllCount != 3 || pg.Total != 2 {
+		t.Errorf("health filter: AllCount %d Total %d, want 3 and 2", pg.AllCount, pg.Total)
+	}
+	pg = pageInstanceRows(rows, instanceQuery{Q: "nomatch"}, 50)
+	if pg.AllCount != 3 || pg.Total != 0 {
+		t.Errorf("search filter: AllCount %d Total %d, want 3 and 0", pg.AllCount, pg.Total)
+	}
+}

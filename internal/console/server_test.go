@@ -605,8 +605,8 @@ func TestReleasesTab(t *testing.T) {
 		t.Fatalf("GET releases tab = %d", status)
 	}
 	for _, want := range []string{
-		`/apps/kass/deployments" aria-current="page">`,
-		"<h2>Channels</h2>", "<h2>Canaries</h2>", "All versions (",
+		`/apps/kass/releases" aria-current="page">`,
+		"<h2>Channels</h2>", "<h2>Canaries</h2>", "<h2>Versions</h2>",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("releases tab missing %q", want)
@@ -1319,7 +1319,7 @@ func TestAppPageInstances(t *testing.T) {
 		Status: "ready", App: "kass"})
 	_, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	for _, want := range []string{
-		"<h2>Instances</h2>", "Reported by the app itself", "tracks its own internal workers",
+		"<h2>Running</h2>", "Reported by the app itself", "tracks its own internal workers",
 		"riders-2026", "spring-camp", "trial-run",
 		"eu-west-1", "archived", "read-only since June",
 	} {
@@ -2197,7 +2197,7 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 // the same "just the per-route metrics chrome" scope, at its new address.
 func resourcesSection(t *testing.T, body string) string {
 	t.Helper()
-	i := strings.Index(body, "<h2>Instances</h2>")
+	i := strings.Index(body, "<h2>Running</h2>")
 	if i < 0 {
 		t.Fatalf("no Instances section in:\n%s", body)
 	}

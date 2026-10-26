@@ -2,28 +2,10 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
-<nav class="tabs" aria-label="{{.DeploymentsCopy.Title}}">
-  <a href="{{.Nav}}/apps/{{.AppName}}/deployments">{{.DeploymentsCopy.Title}}</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/releases" aria-current="page">{{.DeploymentsCopy.History}}</a>
-</nav>
-<h2>{{.DeploymentsCopy.History}}</h2>
 {{template "accountreviewbanner" .}}
 
-{{with .ReleaseSummary}}
-<section class="pagehead" aria-label="Release status">
-  <h2>{{$.StatusCopy.ObservedLabel}}</h2>
-  {{if not .Deployment.HasRoutes}}
-  <p>{{$.StatusCopy.NoInstances}}</p>
-  {{else if not .Deployment.HasReportable}}
-  <p>—</p>
-  {{else if not .Deployment.HasReportedVersion}}
-  <p>{{$.StatusCopy.NoVersion}}</p>
-  {{else}}
-  <p>{{.Deployment.ReportingText}}</p>
-  <ul>{{range .Deployment.Versions}}<li><code>{{.Version}}</code></li>{{end}}</ul>
-  {{if .Deployment.UnknownCount}}<p>{{$.StatusCopy.Partial}}</p>{{end}}
-  {{end}}
-  {{if .NextVersion}}
+{{with .ReleaseSummary}}{{if .NextVersion}}<section class="banner" id="whats-next">
+  <h2>What's next</h2>
   <p>{{.CandidateText}}</p>
   {{if and $.CanPromote $.IsOwner}}
   <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
@@ -36,17 +18,50 @@
   {{else if $.CanPromote}}
   <p class="small">Only an account owner can make it live.</p>
   {{end}}
-  {{end}}
-</section>
-{{end}}
+</section>{{end}}{{end}}
 
+{{template "pending" .}}
+
+{{/* Live now: one row per channel, and the page's only Roll back. A
+     one-channel app gets no Channel column (liveNowTargets keeps its one
+     declared channel); the rollback form still names it in a hidden field,
+     the door's parameter rather than a word on the page. */}}
+<section id="live-now">
+<h2>Live now</h2>
+{{if .DeploymentTargets}}
+<div class="tablewrap">
+<table>
+ <thead><tr>{{if not .Detail.OneChannelPipeline}}<th scope="col">Channel</th>{{end}}<th scope="col">{{.DeploymentsCopy.Target}}</th><th scope="col">{{.DeploymentsCopy.Observed}}</th><th scope="col">Instances</th><th scope="col"></th></tr></thead>
+ <tbody>
+ {{range .DeploymentTargets}}
+ <tr>
+  {{if not $.Detail.OneChannelPipeline}}<td><code>{{.Channel}}</code></td>{{end}}
+  <td>{{if .TargetErr}}Can't tell right now{{else if .Target}}<a href="{{$.Nav}}/apps/{{$.AppName}}/releases#version-{{.Target}}"><code>{{.Target}}</code></a>{{else}}{{$.DeploymentsCopy.NoTarget}}{{end}}</td>
+  <td>{{range .Versions}}<div>{{.Count}} × <a href="{{$.Nav}}/apps/{{$.AppName}}/releases#version-{{.Version}}"><code>{{.Version}}</code></a></div>{{end}}{{if .Unknown}}<div>{{.Unknown}} × —</div>{{end}}{{if eq .Total 0}}—{{end}}</td>
+  <td><a href="{{$.Nav}}/apps/{{$.AppName}}/instances?channel={{.Channel}}">{{.Total}}</a></td>
+  <td>{{if and $.CanPromote .HasHistory (not .TargetErr) (or $.Detail.Pipeline $.IsOwner (ne .Channel "stable"))}}
+   <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/rollback">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="channel" value="{{.Channel}}"><input type="hidden" name="back" value="releases">
+    <button type="submit" class="btn-sm btn-danger">Roll back</button>
+   </form>
+  {{end}}</td>
+ </tr>
+ {{end}}
+ </tbody>
+</table>
+</div>
+{{if .CanPromote}}<p class="small">Roll back puts the previous build back straight away and skips the safety delay. You confirm first and see which build it lands on.</p>{{end}}
+{{else}}<p class="small">{{.DeploymentsCopy.NoChannels}}</p>{{end}}
+</section>
+
+{{/* Versions: versionsCap rows a page, newest first; ?page= walks older
+     ones. What's next, Live now and the folds render the same on every page. */}}
+<section id="versions">
+<h2>Versions</h2>
 {{if .RetentionKeep}}
 <p class="small">Retention: the newest {{.RetentionKeep}} releases are kept; older releases not promoted, tagged, or recently shipped are pruned automatically.</p>
 {{end}}
-
 {{if .Versions}}
-<details class="reveal" open>
-<summary>All versions ({{len .Versions}})</summary>
 <div class="tablewrap">
 <table>
   <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if and .CanPromote (not .Detail.OneChannelPipeline)}}<th>Promote</th>{{end}}</tr>
@@ -77,31 +92,30 @@
   {{end}}
 </table>
 </div>
-</details>
+{{else if gt .VersionsPageNum 1}}
+<p>No versions on this page.</p>
 {{else}}
 <p>Nothing shipped yet. Ship your first release from your repo:</p>
 <pre><code>carlos ship --app {{.Detail.App}} --version $(git rev-parse --short HEAD) --target linux-arm64 &lt;binary&gt;
 carlos ship --app {{.Detail.App}} --kind static --version v1 &lt;site-dir&gt;</code></pre>
 <p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
 {{end}}
+{{if or .VersionsOlderLink (gt .VersionsPageNum 1)}}<p class="small">
+{{if gt .VersionsPageNum 1}}<a href="{{.Nav}}/apps/{{.AppName}}/releases{{if gt .VersionsNewerPage 1}}?page={{.VersionsNewerPage}}{{end}}#versions" rel="prev">Newer versions</a>{{end}}
+{{if .VersionsOlderLink}}<a href="{{.Nav}}/apps/{{.AppName}}/releases?page={{.VersionsOlderPage}}#versions" rel="next">Older versions</a>{{end}}
+</p>{{end}}
+</section>
 
-{{if .Detail.OneChannelPipeline}}
-<details class="reveal">
-<summary>Test versions and rolling back</summary>
-{{template "solorollback" .}}
-{{template "canaries" .}}
-{{template "apptags" .}}
-</details>
-{{else}}
-<details class="reveal">
-<summary>Release pipeline — channels, test versions, and the promotion ladder</summary>
+{{if not .Detail.OneChannelPipeline}}
+<details class="reveal" id="channels-ladder">
+<summary><h2>Channels and the promotion ladder</h2></summary>
 {{template "ladder" .}}
 
 <h2>Channels</h2>
 {{if .Detail.Channels}}
 <div class="tablewrap">
 <table>
-  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Goes live</th><th></th></tr>
+  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Goes live</th></tr>
   {{range .Detail.Channels}}
   <tr>
     <td>{{.Name}}</td>
@@ -112,39 +126,29 @@ carlos ship --app {{.Detail.App}} --kind static --version v1 &lt;site-dir&gt;</c
     <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
     <td>{{if .BakedUntil.IsZero}}live now{{else}}in {{until .BakedUntil}}{{end}}{{if .FastTrack}} · delay skipped{{end}}</td>
     {{end}}
-    <td>{{if and $.CanPromote .HasHistory (not .Err) (or $.Detail.Pipeline $.IsOwner (ne .Name "stable"))}}
-      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="channel" value="{{.Name}}">
-        <input type="hidden" name="back" value="releases">
-        <button type="submit" class="btn-sm btn-danger">Roll back</button>
-      </form>
-    {{end}}</td>
   </tr>
   {{end}}
 </table>
 </div>
 <p class="small">Go-live times are estimates — each copy keeps its own clock. Rollbacks skip the delay.</p>
 {{else}}<p class="small">No channels yet — ship a release, then promote it below to create the first one.</p>{{end}}
-
-{{template "canaries" .}}
-{{template "apptags" .}}
 </details>
 {{end}}
+{{template "canaries" .}}
+{{template "apptags" .}}
 {{if .Detail.OneChannelPipeline}}
 <p class="small">This app has one channel — <code>carlos deploy</code> ships straight to it, with no
-promotion step in between. <a href="{{.Nav}}/apps/{{.Detail.App}}/pipeline">Set up a pipeline</a> to
+promotion step in between. <a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Set up a pipeline</a> to
 add more.</p>
 {{end}}
 {{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
 {{template "bottom" .}}{{end}}
 
 {{/* The canary section and the tag list are NOT channel vocabulary, so both
-     app shapes get them: canary/* lives outside the pipeline entirely and is
-     always allowed (release pipelines v2 §2), and a tag names a release, not
-     a rung. Shared through one definition so the two shapes cannot drift into
-     different canary controls. */}}
-{{define "canaries"}}<h2>Canaries</h2>
+     app shapes get them, each in its own closed fold: canary/* lives outside
+     the pipeline entirely and is always allowed (release pipelines v2 §2),
+     and a tag names a release, not a rung. */}}
+{{define "canaries"}}<details class="reveal" id="canaries"><summary><h2>Canaries</h2></summary>
 {{if .Detail.Canaries}}
 <div class="tablewrap">
 <table>
@@ -173,13 +177,13 @@ add more.</p>
 </table>
 </div>
 {{else}}<p class="small">No test versions — a test version is a private copy serving one chosen build immediately, with no safety delay.</p>{{end}}
-{{if and .CanPromote .Versions}}
+{{if and .CanPromote .CanaryVersions}}
 <form class="signin" method="post" action="{{.Base}}/apps/{{.Detail.App}}/canary">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="back" value="releases">
   <input type="text" name="name" placeholder="rc-2">
   <select name="version">
-    {{range .Versions}}{{if not .Err}}<option value="{{.Version}}">{{.Version}}</option>{{end}}{{end}}
+    {{range .CanaryVersions}}<option value="{{.}}">{{.}}</option>{{end}}
   </select>
   <button type="submit" class="btn-sm">Create canary</button>
 </form>
@@ -190,34 +194,15 @@ add more.</p>
 {{else}}<pre><code>{{.AttachCmd}}</code></pre>
 <p class="small">The address comes live within a couple of minutes.</p>
 {{end}}
-{{end}}{{end}}
+{{end}}</details>{{end}}
 
 {{define "apptags"}}{{if .Tags}}
-<h2>Tags</h2>
+<details class="reveal" id="tags"><summary><h2>Tags</h2></summary>
 {{range .Tags}}
 <details>
   <summary><code>{{.Version}}</code> — <code>{{.Release}}</code>{{if .Actor}} · {{.Actor}}{{end}}</summary>
   <pre class="changelog">{{.Changelog}}</pre>
 </details>
 {{end}}
+</details>
 {{end}}{{end}}
-
-{{/* The one-channel app's rollback control. A rollback is not channel
-     vocabulary — it is the pointer write that puts the previous build back,
-     and a one-channel app is exactly the app with no promotion step to fall
-     back on when a bad build lands. It names no channel on screen (the name
-     rides in the hidden field the door needs), draws no table and offers no
-     promote; the ladder stays hidden. RollbackChannels is empty until the
-     channel actually has somewhere to go back to. */}}
-{{define "solorollback"}}{{if .CanPromote}}{{with .Detail.RollbackChannels}}
-<h2>Rolling back</h2>
-<p class="small">Puts the previous build back in front of everyone straight away — rollbacks skip the safety delay. You'll be asked to confirm, and told which build it lands on.</p>
-{{range .}}
-<form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
-  <input type="hidden" name="csrf" value="{{$.CSRF}}">
-  <input type="hidden" name="channel" value="{{.Name}}">
-  <input type="hidden" name="back" value="releases">
-  <button type="submit" class="btn-sm btn-danger">Roll back</button>
-</form>
-{{end}}
-{{end}}{{end}}{{end}}

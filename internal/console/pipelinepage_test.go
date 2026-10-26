@@ -39,7 +39,7 @@ func TestOneChannelAppHidesChannelVocabulary(t *testing.T) {
 	if !strings.Contains(body, "Nothing shipped yet") {
 		t.Errorf("one-channel app page does not show the releases list:\n%s", body)
 	}
-	if !strings.Contains(body, `aria-label="Release status"`) {
+	if !strings.Contains(body, `id="live-now"`) {
 		t.Errorf("one-channel app page does not show the deployment summary:\n%s", body)
 	}
 
@@ -166,6 +166,9 @@ func TestOneChannelAppKeepsCanariesAndRollback(t *testing.T) {
 	}
 	if !strings.Contains(main, "Roll back") {
 		t.Errorf("one-channel app page has no rollback button:\n%s", main)
+	}
+	if n := strings.Count(main, ">Roll back</button>"); n != 1 {
+		t.Errorf("one-channel app page has %d Roll back buttons, want 1:\n%s", n, main)
 	}
 	// And still none of the vocabulary the one-channel rule hides: no ladder
 	// rungs, no promote form, no channel column. Checked on what the page
@@ -329,7 +332,7 @@ func TestPipelineCardAndSettingsTemplates(t *testing.T) {
 
 	// Still the one-channel default: the settings page shows the form, with
 	// the single "edge" row, and offers the two starter templates.
-	_, _, sbody := get(t, c, fx.u("/apps/multi/pipeline"))
+	_, _, sbody := get(t, c, fx.u("/apps/multi/settings/pipeline"))
 	for _, want := range []string{
 		`action="/a/bab/apps/multi/pipeline"`,
 		`name="ch.0.name" value="edge"`,
@@ -369,7 +372,7 @@ func TestPipelineCardAndSettingsTemplates(t *testing.T) {
 
 	// The settings page reflects the write, and — no longer the untouched
 	// default — stops offering the starter templates.
-	_, _, sbody2 := get(t, c, fx.u("/apps/multi/pipeline"))
+	_, _, sbody2 := get(t, c, fx.u("/apps/multi/settings/pipeline"))
 	if !strings.Contains(sbody2, `name="ch.1.name" value="production"`) {
 		t.Errorf("settings page does not show the saved production row:\n%s", sbody2)
 	}

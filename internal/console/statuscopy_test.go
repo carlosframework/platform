@@ -63,7 +63,9 @@ func TestStaticOnlyPagesDoNotClaimAMissingVersionReport(t *testing.T) {
 			t.Fatal(err)
 		}
 		body := out.String()
-		if !strings.Contains(body, "<p>—</p>") || strings.Contains(body, approvedStatusCopy.NoInstances) || strings.Contains(body, approvedStatusCopy.NoVersion) {
+		// Releases dropped its observed-deployment summary (Live now shows
+		// the same per channel), so it only must not claim a missing report.
+		if (name == "app_overview" && !strings.Contains(body, "<p>—</p>")) || strings.Contains(body, approvedStatusCopy.NoInstances) || strings.Contains(body, approvedStatusCopy.NoVersion) {
 			t.Errorf("%s rendered the wrong non-reportable state", name)
 		}
 	}

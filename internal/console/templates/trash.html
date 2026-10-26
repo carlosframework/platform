@@ -1,7 +1,10 @@
 {{define "trash"}}{{template "top" .}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
-<h1>Trash</h1>
+<div class="pagehead">
+  <p class="eyebrow">Account · {{.Account.Name}}</p>
+  <h1>Trash</h1>
+</div>
 {{if .Trashed}}
 <p>A deleted app serves nothing and is hidden from the app list, but everything it had —
   its releases, its channels, its history — is still here. Restoring one brings all of that
@@ -12,6 +15,13 @@
 <p class="small">Left alone, the platform destroys a trashed app on its own on the date in the last column:
   30 days after it was deleted, or 3 days for a temporary app. That is permanent. The objects go, and the
   name is free for anyone in this account to claim again.</p>
+{{if .IsOwner}}
+<p class="small">Deleting now does what the wait would do on its own, immediately and
+  permanently: every object the app owns is destroyed and its name is freed. There is no undo
+  and no copy anywhere. Type the app's name to confirm, then confirm with your passkey. A
+  signed-in browser on its own is not enough. An app still marked as production cannot be
+  permanently deleted, whatever you type. Turn its safety delay off first.</p>
+{{end}}
 <div class="tablewrap">
 <table>
   <tr><th>App</th><th>Deleted by</th><th>Deleted</th><th>Destroyed on</th><th></th></tr>
@@ -27,28 +37,20 @@
         <input type="hidden" name="app" value="{{.App}}">
         <button class="linkish" type="submit">Restore</button>
       </form>
+      {{if $.IsOwner}}
+      <form class="settings-row" method="post" action="{{$.Base}}/trash/delete">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="app" value="{{.App}}">
+        <label class="visually-hidden" for="confirm-{{.App}}">Type {{.App}} to delete it permanently</label>
+        <input id="confirm-{{.App}}" type="text" name="confirm" placeholder="{{.App}}">
+        <button type="submit" class="btn-sm btn-danger">Delete permanently</button>
+      </form>
+      {{end}}
     </td>
   </tr>
   {{end}}
 </table>
 </div>
-{{if .IsOwner}}
-<h2>Delete now</h2>
-<p class="small">Deleting now does what the wait would do on its own, immediately and
-  permanently: every object the app owns is destroyed and its name is freed. There is no undo
-  and no copy anywhere. Type the app's name to confirm, then confirm with your passkey. A
-  signed-in browser on its own is not enough. An app still marked as production cannot be
-  permanently deleted, whatever you type. Turn its safety delay off first.</p>
-{{range .Trashed}}
-<form class="signin" method="post" action="{{$.Base}}/trash/delete">
-  <input type="hidden" name="csrf" value="{{$.CSRF}}">
-  <input type="hidden" name="app" value="{{.App}}">
-  <label class="visually-hidden" for="confirm-{{.App}}">Type {{.App}} to delete it permanently</label>
-  <input id="confirm-{{.App}}" type="text" name="confirm" placeholder="{{.App}}">
-  <button type="submit">Delete “{{.App}}” permanently</button>
-</form>
-{{end}}
-{{end}}
 {{else}}
 <p>Nothing here. An app deleted with <code>carlos apps delete</code> waits in this Trash,
   restorable the whole time, until the platform destroys it: 30 days for most apps, 3 days for a

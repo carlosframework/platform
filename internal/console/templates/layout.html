@@ -53,9 +53,18 @@
      it must not break the line it is part of. */
   form.inline { display: inline; margin: 0; }
   form.inline button { vertical-align: baseline; }
-  /* A list's filter row (the Running tab): its control and its button on one
-     line, wrapping onto the next when the screen is too narrow for both. */
-  form.listctl { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 0.6rem; }
+  /* A list's filter row (the Running tab): every control the same height on
+     one line, wrapping onto the next when the screen is too narrow. */
+  .toolbar { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 0.6rem; }
+  .toolbar input, .toolbar select, .toolbar button { height: 2rem; margin: 0; }
+  /* economics_accounts.html (a frozen operator page) still says listctl. */
+  .listctl { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 0.6rem; }
+  .toolbar label { display: inline-flex; align-items: center; gap: 0.35rem; max-width: 100%; font-size: 0.9rem; color: var(--muted); }
+  .toolbar select, .toolbar input[type=search], .toolbar input[type=text] { max-width: 100%; min-width: 0; }
+  #logs-filter select[name="host"] { max-width: 12rem; }
+  /* A section heading with its one action at the right end of the row. */
+  .sectionhead { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin: 2rem 0 0.75rem; }
+  .sectionhead h2 { margin: 0; }
   /* Interface icons: inline SVG from internal/console/icons.go — Lucide,
      vendored, because this page fetches nothing from anywhere. They carry no
      width/height of their own, so they size to the text beside them and
@@ -63,15 +72,15 @@
   .icon { width: 1em; height: 1em; flex: none; vertical-align: -0.125em; }
   header {
     max-width: 64rem; margin: 0 auto; padding: 1.4rem 0;
-    display: flex; align-items: baseline; gap: 1rem;
+    display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; row-gap: 0.5rem;
     border-bottom: 1px solid var(--rule);
   }
   header .brand a { font-weight: 700; color: var(--ink); text-decoration: none; }
   header nav {
-    margin-left: auto; display: flex; align-items: baseline; gap: 1rem;
+    margin-left: auto; display: flex; align-items: baseline; gap: 0.5rem 1rem; flex-wrap: wrap;
     font-size: 0.9rem;
   }
-  header .addr { color: var(--muted); }
+  header .addr { color: var(--muted); max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* The account switcher sits where the wordmark used to: a <details>
      disclosure, so it is a real button to a screen reader, opens on
      Enter/Space, and needs no JavaScript to work at all. The inline script
@@ -195,10 +204,6 @@
      the console's own output. The pane is a scrolled region in BOTH axes —
      sideways because lines do not wrap, and down because 200 lines must not
      turn the page itself into the scrollbar. */
-  #logs-filter { display: flex; flex-wrap: wrap; align-items: end; gap: 0.65rem; margin-bottom: 1rem; }
-  #logs-filter label { display: flex; flex-direction: column; gap: 0.25rem; max-width: 100%; }
-  #logs-filter select, #logs-filter input { max-width: 100%; margin: 0; }
-  #logs-filter select[name="host"] { max-width: 28rem; }
   .term {
     background: var(--accent-soft); border-radius: 0.5rem;
     padding: 0.8rem 0 0.8rem 1rem; margin: 0 0 1rem;
@@ -439,6 +444,10 @@
   .btn-sm, button.btn-sm {
     font-size: 0.85rem; padding: 0.35rem 0.8rem; border-radius: 0.4rem;
   }
+  .btn-secondary, button.btn-secondary {
+    background: transparent; color: var(--accent); border: 1px solid var(--rule);
+  }
+  .btn-secondary:hover, button.btn-secondary:hover:not(.linkish) { background: var(--accent-soft); }
   button.btn-danger, .btn-danger { background: var(--bad); color: var(--bg); }
   button.btn-danger:hover, .btn-danger:hover { background: var(--bad); filter: brightness(0.9); }
   /* The Instances table's in-cell readings: number first, then the 48h
@@ -531,6 +540,7 @@
   /* Progressive-reveal sections: a page leads with the summary strip, and
      the deeper tables/ladder sit behind an opt-in disclosure. */
   .reveal > summary { font-size: 1.1rem; font-weight: 600; cursor: pointer; }
+  .reveal > summary h2 { display: inline; font-size: inherit; margin: 0; }
   /* App tab bar (Heroku-style), and the account nav's active marker.
      aria-current carries the state; the accent underline draws it. */
   .tabs {
@@ -583,7 +593,7 @@
     <a href="{{.Nav}}/team"{{if eq .ActiveNav "team"}} aria-current="page"{{end}}>Team</a>
     <a href="{{.Nav}}/settings"{{if eq .ActiveNav "settings"}} aria-current="page"{{end}}>Settings</a>
     {{end}}
-    <a class="addr" href="/settings" title="Your settings">{{.Address}}</a>
+    <a class="addr" href="/settings" title="{{.Address}}">{{.Address}}</a>
     <form method="post" action="/auth/signout">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <button class="linkish" type="submit">Sign out</button>

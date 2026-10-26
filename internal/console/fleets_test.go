@@ -1241,10 +1241,10 @@ func assertPlacement(t *testing.T, fx *consoleFixture, want string) {
 	}
 }
 
-// TestAppPlacePageMovesAndClears: the owner's Placement form on the app's
-// Instances tab stamps routes AND records (placeAppTarget's whole job) and
-// comes back to the tab with a flash saying what happened — then clears the
-// same way, which is a MOVE BACK to the shared fleet, not a no-op.
+// TestAppPlacePageMovesAndClears: the owner's Placement form in the app's
+// Settings stamps routes AND records (placeAppTarget's whole job) and comes
+// back to the Placement section with a flash saying what happened — then
+// clears the same way, which is a MOVE BACK to the shared fleet, not a no-op.
 func TestAppPlacePageMovesAndClears(t *testing.T) {
 	fx, _ := placeFixture(t, "code-appplace-move")
 	c := newBrowser(t)
@@ -1253,25 +1253,37 @@ func TestAppPlacePageMovesAndClears(t *testing.T) {
 
 	status, loc, _ := postForm(t, c, fx.u("/apps/titogo/place"),
 		url.Values{"csrf": {csrf}, "target": {"fleet/pi"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/instances") {
-		t.Fatalf("place = %d -> %q, want 303 -> %q", status, loc, fx.path("/apps/titogo/instances"))
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings/placement") {
+		t.Fatalf("place = %d -> %q, want 303 -> %q", status, loc, fx.path("/apps/titogo/settings/placement"))
 	}
 	assertPlacement(t, fx, "fleet/pi")
 
-	_, _, body := get(t, c, fx.u("/apps/titogo/instances"))
+	_, _, body := get(t, c, fx.u("/apps/titogo/settings/placement"))
 	if !strings.Contains(body, "placed on fleet/pi") {
 		t.Fatalf("no placed flash after the redirect:\n%s", body)
 	}
 
 	status, loc, _ = postForm(t, c, fx.u("/apps/titogo/place"),
 		url.Values{"csrf": {csrf}, "target": {""}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/instances") {
-		t.Fatalf("clear = %d -> %q, want 303 -> %q", status, loc, fx.path("/apps/titogo/instances"))
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings/placement") {
+		t.Fatalf("clear = %d -> %q, want 303 -> %q", status, loc, fx.path("/apps/titogo/settings/placement"))
 	}
 	assertPlacement(t, fx, "")
-	_, _, body = get(t, c, fx.u("/apps/titogo/instances"))
+	_, _, body = get(t, c, fx.u("/apps/titogo/settings/placement"))
 	if !strings.Contains(body, "back on the shared fleet") {
 		t.Fatalf("no cleared flash after the redirect:\n%s", body)
+	}
+
+	// A refusal comes back to the same section, its reason in the flash.
+	status, loc, _ = postForm(t, c, fx.u("/apps/titogo/place"),
+		url.Values{"csrf": {csrf}, "target": {"not-a-target"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings/placement") {
+		t.Fatalf("refused place = %d -> %q, want 303 -> %q", status, loc, fx.path("/apps/titogo/settings/placement"))
+	}
+	assertPlacement(t, fx, "")
+	_, _, body = get(t, c, fx.u("/apps/titogo/settings/placement"))
+	if !strings.Contains(body, "invalid target") {
+		t.Fatalf("no refusal flash after the redirect:\n%s", body)
 	}
 }
 
@@ -1345,20 +1357,20 @@ func TestAppPlacePageForeignFleetIsIdenticalNotFound(t *testing.T) {
 	assertPlacement(t, fx, "")
 }
 
-// TestAppInstancesPlacementSection: the tab states where the app runs for
-// everyone, and offers the move only to the owner — with the
-// data-does-not-move warning beside the form, because "move" is the one word
-// a customer could reasonably read as "take my data with it".
-func TestAppInstancesPlacementSection(t *testing.T) {
+// TestAppSettingsPlacementSection: the Settings Placement section states
+// where the app runs for everyone, and offers the move only to the owner —
+// with the data-does-not-move warning beside the form, because "move" is the
+// one word a customer could reasonably read as "take my data with it".
+func TestAppSettingsPlacementSection(t *testing.T) {
 	fx, _ := placeFixture(t, "code-appplace-section")
 	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	owner := newBrowser(t)
 	signUp(t, fx, owner, "code-appplace-section-owner")
-	st, _, body := get(t, owner, fx.u("/apps/titogo/instances"))
+	st, _, body := get(t, owner, fx.u("/apps/titogo/settings/placement"))
 	if st != http.StatusOK {
-		t.Fatalf("GET instances = %d:\n%s", st, body)
+		t.Fatalf("GET settings/placement = %d:\n%s", st, body)
 	}
 	for _, want := range []string{
 		"<h2>Placement</h2>",
@@ -1372,41 +1384,54 @@ func TestAppInstancesPlacementSection(t *testing.T) {
 		"hibernated instance state stays in the old placement",
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("owner instances tab missing %q in:\n%s", want, body)
+			t.Fatalf("owner placement section missing %q in:\n%s", want, body)
+		}
+	}
+
+	// Running no longer carries the section or its form: Placement lives in
+	// Settings now, and one place to move an app is the point.
+	st, _, running := get(t, owner, fx.u("/apps/titogo/instances"))
+	if st != http.StatusOK {
+		t.Fatalf("GET instances = %d:\n%s", st, running)
+	}
+	for _, gone := range []string{"<h2>Placement</h2>", fx.path("/apps/titogo/place")} {
+		if strings.Contains(running, gone) {
+			t.Fatalf("Running tab still carries %q:\n%s", gone, running)
 		}
 	}
 
 	fx.setUser("sam@keymail.dev")
 	member := newBrowser(t)
 	signUp(t, fx, member, "code-appplace-section-member")
-	st, _, memberBody := get(t, member, fx.u("/apps/titogo/instances"))
+	st, _, memberBody := get(t, member, fx.u("/apps/titogo/settings/placement"))
 	if st != http.StatusOK {
-		t.Fatalf("member GET instances = %d:\n%s", st, memberBody)
+		t.Fatalf("member GET settings/placement = %d:\n%s", st, memberBody)
 	}
 	if !strings.Contains(memberBody, "This app runs on the shared fleet.") {
-		t.Fatalf("member instances tab lost the placement statement:\n%s", memberBody)
+		t.Fatalf("member placement section lost the placement statement:\n%s", memberBody)
 	}
 	if strings.Contains(memberBody, fx.path("/apps/titogo/place")) {
-		t.Fatalf("member instances tab renders the move form it must not have:\n%s", memberBody)
+		t.Fatalf("member placement section renders the move form it must not have:\n%s", memberBody)
 	}
+	assertNonMember404(t, fx, "/apps/titogo/settings/placement")
 }
 
-// TestAppInstancesPlacementShowsFleet: once placed, the tab names the fleet
+// TestAppSettingsPlacementShowsFleet: once placed, the section names the fleet
 // and links to its page, and the form's current fleet is the selected option
 // rather than a form that reads as "unplaced" over a placed app.
-func TestAppInstancesPlacementShowsFleet(t *testing.T) {
+func TestAppSettingsPlacementShowsFleet(t *testing.T) {
 	fx, token := placeFixture(t, "code-appplace-shows")
 	if st, body := postJSON(t, placeURL(fx, "titogo"), map[string]string{"target": "fleet/pi"}, token); st != http.StatusOK {
 		t.Fatalf("place = %d %v", st, body)
 	}
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-appplace-shows-browser")
-	st, _, body := get(t, c, fx.u("/apps/titogo/instances"))
+	st, _, body := get(t, c, fx.u("/apps/titogo/settings/placement"))
 	if st != http.StatusOK {
-		t.Fatalf("GET instances = %d:\n%s", st, body)
+		t.Fatalf("GET settings/placement = %d:\n%s", st, body)
 	}
 	if !strings.Contains(body, "/fleets/pi") || !strings.Contains(body, "<code>pi</code>") {
-		t.Fatalf("placed app's tab does not name and link its fleet:\n%s", body)
+		t.Fatalf("placed app's section does not name and link its fleet:\n%s", body)
 	}
 	if !strings.Contains(body, `<option value="fleet/pi" selected>`) {
 		t.Fatalf("the current fleet is not the form's selected option:\n%s", body)

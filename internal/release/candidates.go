@@ -38,33 +38,68 @@ import (
 // CLI both hand over a bare *S3Store or *DirStore), the answer is every
 // version, unranked and uncapped, in listing order: the caller keeps its
 // fetch-everything path, byte-identical to the pre-ModLister behavior.
+//
+// VersionCandidates is VersionCandidatesPage's first page, without more.
 func VersionCandidates(ctx context.Context, s Store, acct, app string, max int) (versions []string, ranked bool, err error) {
+	versions, _, ranked, err = VersionCandidatesPage(ctx, s, acct, app, 0, max)
+	return versions, ranked, err
+}
+
+// VersionCandidatesPage is VersionCandidates over a window of the ranked
+// listing: the max versions after the newest offset, and more when anything
+// ranks below them. It makes the same single listing whatever the offset, so
+// a later page costs what the first does. An unranked answer (a plain Store)
+// is every version with more false: the caller pages after sorting.
+func VersionCandidatesPage(ctx context.Context, s Store, acct, app string, offset, max int) (versions []string, more, ranked bool, err error) {
+	versions, _, more, ranked, err = VersionCandidatesWindow(ctx, s, acct, app, offset, max)
+	return versions, more, ranked, err
+}
+
+// VersionCandidatesWindow is VersionCandidatesPage that also answers the
+// first page, newest, from the same single listing: a caller showing a later
+// page can still offer the newest versions without a second listing or any
+// manifest read. Unranked, newest is every version, as versions is.
+func VersionCandidatesWindow(ctx context.Context, s Store, acct, app string, offset, max int) (versions, newest []string, more, ranked bool, err error) {
 	prefix := ReleasesPrefix(acct, app)
 	var cands []versionStamp
 	ml, ranked := s.(ModLister)
-	if ranked {
-		cands, err = rankedVersionStamps(ctx, ml, prefix)
-		if err != nil {
-			return nil, false, err
-		}
-		if len(cands) > max {
-			cands = cands[:max]
-		}
-	} else {
+	if !ranked {
 		keys, err := s.List(ctx, prefix)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, false, err
 		}
 		index := map[string]int{}
 		for _, k := range keys {
 			cands = noteKey(cands, index, prefix, k, time.Time{})
 		}
+		versions = stampVersions(cands)
+		return versions, versions, false, false, nil
 	}
-	versions = make([]string, len(cands))
+	cands, err = rankedVersionStamps(ctx, ml, prefix)
+	if err != nil {
+		return nil, nil, false, false, err
+	}
+	if max < 0 {
+		max = 0
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	first := cands[:min(max, len(cands))]
+	page := cands[min(offset, len(cands)):]
+	if len(page) > max {
+		page, more = page[:max], true
+	}
+	return stampVersions(page), stampVersions(first), more, true, nil
+}
+
+// stampVersions is the version names of cands, in order.
+func stampVersions(cands []versionStamp) []string {
+	out := make([]string, len(cands))
 	for i, c := range cands {
-		versions[i] = c.version
+		out[i] = c.version
 	}
-	return versions, ranked, nil
+	return out
 }
 
 // versionStamp is one distinct version under a releases prefix with the

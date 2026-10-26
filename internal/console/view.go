@@ -78,35 +78,6 @@ func (v AppView) OneChannelPipeline() bool {
 	return v.Pipeline != nil && len(v.Pipeline.Channels) == 1
 }
 
-// RollbackChannels is the app's OWN declared channels that have somewhere to
-// roll back to — for the one-channel page, which hides the channel table the
-// rollback control normally rides in but must not hide the control itself: a
-// rollback is a pointer write, not channel vocabulary, and a one-channel app
-// is precisely the app with no promotion step to fall back on when a bad
-// build lands (spec §5 hides the VOCABULARY, not the actions).
-//
-// Declared channels only: canary/* is retired, never rolled back (its control
-// is the canary table's Retire button), and a channel the pipeline does not
-// name is not this app's to offer here. A row that failed to read, or has no
-// history, is left out — there is nothing to go back to.
-func (v AppView) RollbackChannels() []ChannelView {
-	if v.Pipeline == nil {
-		return nil
-	}
-	declared := make(map[string]bool, len(v.Pipeline.Channels))
-	for _, c := range v.Pipeline.Channels {
-		declared[c.Name] = true
-	}
-	var out []ChannelView
-	for _, ch := range v.Channels {
-		if ch.Err != "" || !ch.HasHistory || !declared[ch.Name] {
-			continue
-		}
-		out = append(out, ch)
-	}
-	return out
-}
-
 // MismatchedRoute is a viewer-safe account-review candidate assembled by the
 // server after authorization. Assemble itself exposes owned routes only.
 type MismatchedRoute struct{ Host, Account string }
@@ -1036,18 +1007,40 @@ const tagsCap = 20
 // Versions lists an app's shipped releases — the distinct version dirs under
 // apps/<app>/releases/ with each manifest's kind and build stamp — newest
 // first by built_at (best effort: RFC3339 parses win, then version string),
-// capped at versionsCap. Unreadable manifests degrade to a row error.
-//
-// Manifests are read only for the versionsCap versions that will render:
-// release.VersionCandidates ranks the listing by manifest mod time when the
-// store carries stamps (both real stores do), and this fetches just the
-// survivors — fetch-then-sort made this page O(every version ever shipped)
-// in sequential bucket GETs, ~8s at tito's 318. A plain Store (test fakes
-// only) still yields every version, fetched and sorted exactly as before.
+// capped at versionsCap. Unreadable manifests degrade to a row error. It is
+// VersionsPage's first page, so Overview and the API show exactly what the
+// Releases tab's first page shows.
 func Versions(ctx context.Context, s release.Store, acct, app string) ([]VersionView, error) {
-	cands, _, err := release.VersionCandidates(ctx, s, acct, app, versionsCap)
+	views, _, err := VersionsPage(ctx, s, acct, app, 1)
+	return views, err
+}
+
+// VersionsPage is one page of Versions: page is 1-based, versionsCap rows a
+// page, and more reports an older page.
+//
+// Manifests are read only for the page's at most versionsCap versions:
+// release.VersionCandidatesPage ranks the listing by manifest mod time when
+// the store carries stamps (both real stores do), and this fetches just that
+// window, then sorts it by built_at — fetch-then-sort made this page O(every
+// version ever shipped) in sequential bucket GETs, ~8s at 318 versions. Every
+// page costs one listing plus at most versionsCap manifest GETs. A plain
+// Store (test fakes only) still yields every version, fetched and sorted
+// exactly as before, and the page is sliced from that.
+func VersionsPage(ctx context.Context, s release.Store, acct, app string, page int) (views []VersionView, more bool, err error) {
+	views, _, more, err = versionsPage(ctx, s, acct, app, page)
+	return views, more, err
+}
+
+// versionsPage is VersionsPage plus newest: the names of page 1's versions,
+// the Releases tab's canary choices, which must not change with ?page=.
+// Ranked, they come from the same listing in its ranked order, with no
+// manifest read; unranked (test fakes), from the sorted whole.
+func versionsPage(ctx context.Context, s release.Store, acct, app string, page int) (views []VersionView, newest []string, more bool, err error) {
+	page = max(page, 1)
+	offset := (page - 1) * versionsCap
+	cands, newest, more, ranked, err := release.VersionCandidatesWindow(ctx, s, acct, app, offset, versionsCap)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	var out []VersionView
 	for _, v := range cands {
@@ -1069,8 +1062,16 @@ func Versions(ctx context.Context, s release.Store, acct, app string) ([]Version
 		}
 		return out[i].Version > out[j].Version
 	})
-	if len(out) > versionsCap {
-		out = out[:versionsCap]
+	if !ranked {
+		// The unranked answer is every version: page the sorted whole.
+		newest = nil
+		for _, v := range out[:min(versionsCap, len(out))] {
+			newest = append(newest, v.Version)
+		}
+		out = out[min(offset, len(out)):]
+		if more = len(out) > versionsCap; more {
+			out = out[:versionsCap]
+		}
 	}
-	return out, nil
+	return out, newest, more, nil
 }

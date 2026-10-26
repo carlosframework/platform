@@ -143,7 +143,7 @@
 <p class="small">No service credentials in this account.</p>
 {{end}}
 <h3>Mint a credential</h3>
-<form class="signin" method="post" action="{{.Base}}/services/new">
+<form class="settings-row" method="post" action="{{.Base}}/services/new">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="text" name="name" placeholder="name, e.g. ci-runner">
   <select name="role">
@@ -157,7 +157,7 @@
   {{range .ServiceRungs}}<label class="small"><input type="checkbox" name="rungs" value="{{.}}"> {{.}}</label>{{end}}
   <label class="small">Commands, for a run credential:
     <input type="text" name="commands" placeholder="import classic, import sync"></label>
-  <button type="submit">Mint credential</button>
+  <button type="submit" class="btn-sm">Mint credential</button>
 </form>
 <p class="small">The secret is shown once, on the next screen, and is never recoverable from here.
   Minting and rotating both ask for your passkey; revoking does not, so it stays one step in an
@@ -167,7 +167,7 @@
 <p class="small">This account&rsquo;s Errors log level could not be read just now, so it is not
 shown and cannot be changed from here. Reload before concluding anything.</p>
 {{else}}
-<form class="signin" method="post" action="{{.Base}}/errors/level">
+<form class="settings-row" method="post" action="{{.Base}}/errors/level">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label>Log lines counted as errors:
     <select name="level">
@@ -175,7 +175,7 @@ shown and cannot be changed from here. Reload before concluding anything.</p>
       <option value="warn"{{if eq .ErrLevelSetting.LogLevel "warn"}} selected{{end}}>warn and above</option>
     </select>
   </label>
-  <button type="submit">Save</button>
+  <button type="submit" class="btn-sm">Save</button>
 </form>
 <p class="small">Currently {{.ErrLevelSetting.LogLevel}}, from the {{.ErrLevelSetting.LogLevelFrom}}
 &mdash; the level for every app without its own setting, which an app&rsquo;s own Settings tab
@@ -188,7 +188,7 @@ nothing here.</p>
 <p class="small">This account&rsquo;s analytics setting could not be read just now. Reload before
 concluding anything.</p>
 {{else}}
-<form class="signin" method="post" action="{{.Base}}/analytics/setting">
+<form class="settings-row" method="post" action="{{.Base}}/analytics/setting">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label>Count page views at the edge:
     <select name="count">
@@ -196,7 +196,7 @@ concluding anything.</p>
       <option value="edge"{{if eq .AnalyticsSetting.Count "edge"}} selected{{end}}>on (edge)</option>
     </select>
   </label>
-  <button type="submit">Save</button>
+  <button type="submit" class="btn-sm">Save</button>
 </form>
 <p class="small">Currently {{.AnalyticsSetting.Count}}, from the {{.AnalyticsSetting.CountFrom}}
 &mdash; for every app without its own setting, which an app&rsquo;s own Settings tab overrides.</p>
@@ -214,10 +214,10 @@ is off until you turn it on.</p>
 <p class="small">An account with no apps can be retired. Type <strong>{{.Account.Name}}</strong> to
   confirm, then confirm with your passkey. Members and pending invitations go with it; nothing
   outside this account is touched.</p>
-<form class="signin" method="post" action="{{.Base}}/delete">
+<form class="settings-row" method="post" action="{{.Base}}/delete">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="text" name="confirm" placeholder="{{.Account.Name}}">
-  <button type="submit">Delete account</button>
+  <button type="submit" class="btn-sm btn-danger">Delete account</button>
 </form>
 {{end}}
 {{end}}

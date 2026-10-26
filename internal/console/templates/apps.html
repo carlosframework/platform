@@ -2,8 +2,11 @@
 {{if .Welcome}}<p class="banner">Account created — welcome! You signed up as <strong>{{.Address}}</strong>.</p>{{end}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+<div class="pagehead">
+  <p class="eyebrow">Account · {{.Account.Name}}</p>
 {{if .Apps}}
-<h1>{{.Account.Name}}</h1>
+  <h1>Apps</h1>
+</div>
 <div class="tablewrap">
 <table>
   <tr><th scope="col">App</th><th scope="col">Running at</th><th scope="col">Health</th><th scope="col">{{$.StatusCopy.ObservedLabel}}</th></tr>
@@ -18,7 +21,8 @@
 </table>
 </div>
 {{else}}
-<h1>Welcome to {{.ConsoleName}}</h1>
+  <h1>Welcome to {{.ConsoleName}}</h1>
+</div>
 <p>The account <strong>{{.Account.Name}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
 {{end}}
 {{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a>: deleted apps you can still

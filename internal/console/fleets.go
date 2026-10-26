@@ -526,7 +526,7 @@ const placeInstancesFailed = "could not update this app's instances — try agai
 // flat, cross-account namespace (see this file's package doc comment).
 //
 // Every door onto placement calls this — the CLI API's handleAPIPlace, the
-// app Instances tab's handleAppPlace, the fleet page's
+// app Settings Placement section's handleAppPlace, the fleet page's
 // handleFleetPlacePage — because the ordering discipline below is the whole
 // correctness of the operation, and a second copy of it is a second place
 // for it to be got wrong. Callers own authentication, the app-ownership
@@ -778,8 +778,10 @@ func placeFlash(app, target, suffix string) (flash, detail string) {
 	return app + " is now placed on " + target + ".", "placed " + app + " on " + target + " " + suffix
 }
 
-// handleAppPlace answers the Placement form on an app's Instances tab: move
-// THIS app onto one of the account's fleets, or back to the shared one.
+// handleAppPlace answers the Placement form in an app's Settings
+// (/settings/placement): move THIS app onto one of the account's fleets, or
+// back to the shared one. Every outcome but the cross-account 404 and a
+// claim-accepted answer comes back to that section with a flash.
 //
 // The gate skeleton is handleAppRename's, deliberately — accountApp, then
 // CSRF, then owner (a member gets the byte-identical 404, never a 403 that
@@ -803,8 +805,7 @@ func (s *Server) handleAppPlace(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/instances",
-			http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "placement"), http.StatusSeeOther)
 	}
 	target := strings.TrimSpace(r.FormValue("target"))
 	switch status, msg := s.placeAppTarget(r.Context(), acct, app, target); {
@@ -872,8 +873,22 @@ func (s *Server) handleFleetPlacePage(w http.ResponseWriter, r *http.Request) {
 	back("ok", flash)
 }
 
-// appPlacementSection reads the app Instances tab's Placement section: where
-// this app runs now, and every fleet the account owns to offer as somewhere
+// populateAppPlacement fills the Settings Placement section: where this app
+// runs, and where else it could. Soft like the rest of Settings — a failed
+// read costs the section's certainty (AppPlacementKnown) and a flash, never
+// the page.
+func (s *Server) populateAppPlacement(p *page, acct *Account) {
+	placement, fleets, known, warn := s.appPlacementSection(acct, p.AppName)
+	p.AppPlacement = placement
+	p.OwnedFleetNames = fleets
+	p.AppPlacementKnown = known
+	if warn != "" && p.FlashErr == "" {
+		p.FlashErr = warn
+	}
+}
+
+// appPlacementSection reads the app Settings' Placement section: where this
+// app runs now, and every fleet the account owns to offer as somewhere
 // else it could.
 //
 // known is the section's twin of sharedFleetCard.PlacementKnown and exists

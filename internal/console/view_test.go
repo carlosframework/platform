@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -610,6 +611,24 @@ func TestVersionsEmptyApp(t *testing.T) {
 	vs, err := Versions(context.Background(), store, release.OpsAccount, "ghost")
 	if err != nil || len(vs) != 0 {
 		t.Fatalf("Versions(ghost) = %+v %v, want empty nil", vs, err)
+	}
+}
+
+// TestVersionsPageMatchesVersionsOnPageOne: Versions is VersionsPage's
+// first page, so Overview and the API keep their exact output.
+func TestVersionsPageMatchesVersionsOnPageOne(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	want, err := Versions(ctx, fx.rel, fx.sqid, "kass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, more, err := VersionsPage(ctx, fx.rel, fx.sqid, "kass", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want) == 0 || more || !reflect.DeepEqual(got, want) {
+		t.Fatalf("VersionsPage(1) = %+v more=%v, want Versions' %+v and no more", got, more, want)
 	}
 }
 

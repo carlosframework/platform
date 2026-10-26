@@ -14,7 +14,7 @@ import (
 
 type BrowserRestartCopy struct {
 	AppTitle, AppLine, HostTitle, HostLine string
-	Button, Success, Audit                 string
+	Button, AppButton, Success, Audit      string
 	RateLimited, Failed                    string
 }
 
@@ -24,6 +24,7 @@ var approvedBrowserRestartCopy = BrowserRestartCopy{
 	HostTitle:   "Restart {host}?",
 	HostLine:    "Only {host} receives a restart request. If it is asleep, it remains asleep.",
 	Button:      "Restart",
+	AppButton:   "Restart app",
 	Success:     "Restart requested for {target}.",
 	Audit:       "Restart requested for {target}.",
 	RateLimited: "Too many restart requests. Try again later.",

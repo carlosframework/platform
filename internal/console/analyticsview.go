@@ -96,7 +96,7 @@ func (s *Server) handleAppAnalyticsSetting(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	count, door, bad := analyticsFormValues(r)
-	back := appSettingsURL(acct.Sqid, app, "general")
+	back := appSettingsURL(acct.Sqid, app, "errors-analytics")
 	// The setting lives in the deployment bucket, so a console without one
 	// has nowhere to put it — refused before the write rather than panicking
 	// inside it, exactly as the errors level is.

@@ -178,6 +178,26 @@ page asking for it and stay signed in for a week. It is set per instance.</p>
 {{end}}
 
 {{end}}
+{{if eq .SettingsSection "placement"}}<h2>Placement</h2>
+{{if .AppPlacementKnown}}
+<p>{{if .AppPlacement}}This app runs on your fleet <a href="{{.Nav}}/fleets/{{fleetName .AppPlacement}}"><code>{{fleetName .AppPlacement}}</code></a>.{{else}}This app runs on the shared fleet.{{end}}</p>
+{{if and .IsOwner .OwnedFleetNames}}
+<form method="post" action="{{.Base}}/apps/{{.AppName}}/place" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="place-target">Where this app runs</label>
+  <select id="place-target" name="target">
+    <option value=""{{if not .AppPlacement}} selected{{end}}>Shared fleet</option>
+    {{range .OwnedFleetNames}}<option value="fleet/{{.}}"{{if eq (printf "fleet/%s" .) $.AppPlacement}} selected{{end}}>fleet/{{.}}</option>{{end}}
+  </select>
+  <button type="submit" class="btn-sm">Move</button>
+</form>
+<p class="small">Moving changes where this app <em>serves</em>. Data does not move:
+hibernated instance state stays in the old placement's bucket.</p>
+{{end}}
+{{else}}
+<p class="small">Could not read where this app runs.</p>
+{{end}}
+{{end}}
 {{if eq .SettingsSection "general"}}
 {{if and .Settings .Settings.MismatchTarget}}
 <h2>Account</h2>
@@ -199,7 +219,7 @@ the operator path is <code>console migrate-app --app {{.Detail.App}} --to
 {{end}}
 {{else if .AccountReview.NoInstances}}
 <h2>Account</h2>
-<p>{{.MismatchCopy.NoInstances}} <a href="{{.Nav}}/apps/{{.Detail.App}}/instances">Instances</a></p>
+<p>{{.MismatchCopy.NoInstances}} <a href="{{.Nav}}/apps/{{.Detail.App}}/instances">Running</a></p>
 {{else}}{{if .IsOwner}}
 <h2>Account</h2>
 <p class="small">This app deploys from {{.Account.Name}}. Moving an app to a
@@ -353,7 +373,7 @@ credentials &mdash; an operator of this deployment has to tear it down.</p>
 {{end}}
 {{end}}{{end}}
 {{end}}
-{{if eq .SettingsSection "general"}}
+{{if eq .SettingsSection "errors-analytics"}}
 <h2>Errors</h2>
 {{if .ErrLevelUnread}}
 <p class="small">This app&rsquo;s Errors log level could not be read just now, so it is not shown
@@ -402,7 +422,8 @@ the {{.AnalyticsSetting.CountFrom}}. Only the account owner can change it.</p>
 JavaScript, no cookie, no stored IP. A visitor is a salted hash that changes every day and cannot be
 joined across days. Whether that needs consent where your visitors are is your call, which is why it
 is off until you turn it on.</p>
-
+{{end}}
+{{if eq .SettingsSection "general"}}
 <h2>{{.SwapCopy.Heading}}</h2>
 {{if .SwapUnread}}
 <p class="small">{{.SwapCopy.Unread}}</p>
@@ -518,7 +539,7 @@ none on the record; it was handed over once, at creation.</p>
 {{end}}
 {{end}}{{end}}
 {{end}}
-{{if eq .SettingsSection "advanced"}}
+{{if eq .SettingsSection "general"}}
 {{if and .Settings .IsOwner}}
 
 <h2 class="danger-head">Control plane</h2>
@@ -560,7 +581,7 @@ this same card.</p>
 <strong class="restore-days">{{if .ExpiresAt.IsZero}}{{trashCooloffDays}}{{else}}{{temporaryCooloffDays}}{{end}} days</strong>
 before the platform destroys its releases for good.{{if not .ExpiresAt.IsZero}} It is a temporary app, so its
 window is shorter than usual.{{end}}{{if .Detail.Production.On}} It is marked as production right now, which
-blocks deletion — turn the safety delay off on the <a href="{{.Nav}}/apps/{{.AppName}}/releases">{{.DeploymentsCopy.History}}</a> tab first.{{end}}</p>
+blocks deletion. Turn the safety delay off on the <a href="{{.Nav}}/apps/{{.AppName}}/releases">{{.DeploymentsCopy.Title}}</a> tab first.{{end}}</p>
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/delete" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label class="visually-hidden" for="delete-confirm">Type the app's name to confirm</label>

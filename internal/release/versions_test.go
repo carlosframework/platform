@@ -358,13 +358,10 @@ func modStamp(t *testing.T, s *DirStore, dir, key string, mod time.Time) {
 	}
 }
 
-// TestVersionCandidatesRanked: with a mod-aware store the candidates are the
-// newest max versions by each manifest object's own stamp — the mod order
-// here deliberately DISAGREES with version-name order, so a selection that
-// quietly ranked by name would fail — and a version whose ship never wrote a
-// manifest ranks by its newest artifact, so an aborted ship surfaces (as the
-// caller's error row) rather than vanishing.
-func TestVersionCandidatesRanked(t *testing.T) {
+// seedRankedCandidates is TestVersionCandidatesRanked's store: five
+// versions whose ranking, newest first, is dead1, aa, zz, cc, bb.
+func seedRankedCandidates(t *testing.T) *DirStore {
+	t.Helper()
 	dir := t.TempDir()
 	s := NewDirStore(dir)
 	base := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
@@ -382,14 +379,24 @@ func TestVersionCandidatesRanked(t *testing.T) {
 	// bb's ARTIFACT ends up newer than cc's MANIFEST: a ranking that took
 	// the max over all of a version's objects instead of letting the
 	// manifest's own stamp win would rank bb (100m) over cc (60m) and evict
-	// cc from the want below — this line is what pins the rule.
+	// cc from TestVersionCandidatesRanked's want — this line is what pins the rule.
 	bbArtifact := filepath.Join(dir, filepath.FromSlash(ArtifactKey("bab", "kass", "bb", "linux-arm64")))
 	if err := os.Chtimes(bbArtifact, base.Add(100*time.Minute), base.Add(100*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	// A ship that died before manifest.json: artifact only, newest of all.
 	modStamp(t, s, dir, ArtifactKey("bab", "kass", "dead1", "linux-arm64"), base.Add(4*time.Hour))
+	return s
+}
 
+// TestVersionCandidatesRanked: with a mod-aware store the candidates are the
+// newest max versions by each manifest object's own stamp — the mod order
+// here deliberately DISAGREES with version-name order, so a selection that
+// quietly ranked by name would fail — and a version whose ship never wrote a
+// manifest ranks by its newest artifact, so an aborted ship surfaces (as the
+// caller's error row) rather than vanishing.
+func TestVersionCandidatesRanked(t *testing.T) {
+	s := seedRankedCandidates(t)
 	got, ranked, err := VersionCandidates(context.Background(), s, "bab", "kass", 4)
 	if err != nil {
 		t.Fatal(err)
@@ -437,5 +444,52 @@ func TestVersionCandidatesFallback(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("candidates = %v, want %v", got, want)
 		}
+	}
+}
+
+// TestVersionCandidatesPage: the ranked listing is paged by offset and max,
+// with more reporting whether anything ranks below the page; a bare Store
+// still answers every version, unranked, with more false (its caller pages
+// after sorting).
+func TestVersionCandidatesPage(t *testing.T) {
+	s := seedRankedCandidates(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		offset int
+		want   []string
+		more   bool
+	}{
+		{0, []string{"dead1", "aa"}, true},
+		{2, []string{"zz", "cc"}, true},
+		{4, []string{"bb"}, false},
+		{10, nil, false},
+	} {
+		got, more, ranked, err := VersionCandidatesPage(ctx, s, "bab", "kass", tc.offset, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ranked {
+			t.Fatalf("offset %d: DirStore answer not ranked", tc.offset)
+		}
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") || more != tc.more {
+			t.Errorf("offset %d: got %v more=%v, want %v more=%v", tc.offset, got, more, tc.want, tc.more)
+		}
+	}
+
+	got, more, ranked, err := VersionCandidatesPage(ctx, plainStore{s}, "bab", "kass", 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ranked || more || len(got) != 5 {
+		t.Errorf("plain store: got %v more=%v ranked=%v, want all five, more false, unranked", got, more, ranked)
+	}
+
+	// The wrapper still answers TestVersionCandidatesRanked's want.
+	cands, _, err := VersionCandidates(ctx, s, "bab", "kass", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "dead1,aa,zz,cc"; strings.Join(cands, ",") != want {
+		t.Errorf("VersionCandidates = %v, want %s", cands, want)
 	}
 }

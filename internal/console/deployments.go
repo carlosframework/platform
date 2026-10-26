@@ -3,6 +3,7 @@ package console
 import (
 	"net/http"
 	"sort"
+	"strconv"
 )
 
 type deploymentTarget struct {
@@ -18,16 +19,14 @@ type deploymentObservedVersion struct {
 	Version string
 	Count   int
 }
-type deploymentsCopyStrings struct{ Title, History, NoTarget, Instances, Target, Observed, NoChannels string }
+type deploymentsCopyStrings struct{ Title, NoTarget, Target, Observed, NoChannels string }
 
 var deploymentsCopy = deploymentsCopyStrings{
-	Title:      "Deployments",
-	History:    "Release history",
-	NoTarget:   "No target published",
-	Instances:  "View instances",
-	Target:     "Target version",
-	Observed:   "Observed versions",
-	NoChannels: "Open Release history for the commands to publish your first version.",
+	Title:      "Releases",
+	NoTarget:   "Nothing published yet",
+	Target:     "Should run",
+	Observed:   "Running",
+	NoChannels: "Nothing is live yet. Ship your first version with the commands under Versions.",
 }
 
 func (p page) DeploymentsCopy() deploymentsCopyStrings { return deploymentsCopy }
@@ -81,12 +80,58 @@ func assembleDeploymentTargets(view *AppView, account string) []deploymentTarget
 	return out
 }
 
+// liveNowTargets is the Releases page's Live now rows. A one-channel app
+// shows only the channel its pipeline declares: canary/* has its own fold,
+// and the page names no other channel.
+func liveNowTargets(view *AppView, targets []deploymentTarget) []deploymentTarget {
+	if !view.OneChannelPipeline() {
+		return targets
+	}
+	declared := make(map[string]bool, len(view.Pipeline.Channels))
+	for _, c := range view.Pipeline.Channels {
+		declared[c.Name] = true
+	}
+	var out []deploymentTarget
+	for _, t := range targets {
+		if declared[t.Channel] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// maxVersionsPage bounds ?page= on the Releases tab.
+const maxVersionsPage = 1000
+
+// versionsPageParam is the Releases tab's ?page=: an integer in [1,
+// maxVersionsPage], and 1 for anything else.
+func versionsPageParam(r *http.Request) int {
+	n, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || n < 1 || n > maxVersionsPage {
+		return 1
+	}
+	return n
+}
+
+// VersionsNewerPage and VersionsOlderPage are the Versions pager's targets
+// on either side of the page shown.
+func (p page) VersionsNewerPage() int { return p.VersionsPageNum - 1 }
+func (p page) VersionsOlderPage() int { return p.VersionsPageNum + 1 }
+
+// VersionsOlderLink reports whether the pager links an older page: there is
+// one, and ?page= accepts it (versionsPageParam reads a page past
+// maxVersionsPage as page 1).
+func (p page) VersionsOlderLink() bool {
+	return p.VersionsMore && p.VersionsPageNum < maxVersionsPage
+}
+
+// releaseBackTab is where a release mutation's redirect lands: the Releases
+// tab, or "" for the Overview. "deployments" is the retired tab's value, kept
+// so a form rendered before the redirect landed still comes back here.
 func releaseBackTab(r *http.Request) string {
 	switch r.FormValue("back") {
-	case "releases":
+	case "releases", "deployments":
 		return "releases"
-	case "deployments":
-		return "deployments"
 	}
 	return ""
 }

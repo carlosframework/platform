@@ -54,15 +54,16 @@ import (
 // this server-side means a typo gets the same 404 as any other unknown app
 // page, rather than rendering an empty settings shell.
 var appSettingsSections = map[string]bool{
-	"general":      true,
-	"domains":      true,
-	"pipeline":     true,
-	"environments": true,
-	"storage":      true,
-	"email":        true,
-	"features":     true,
-	"advanced":     true,
-	"delete":       true,
+	"general":          true,
+	"domains":          true,
+	"placement":        true,
+	"pipeline":         true,
+	"environments":     true,
+	"storage":          true,
+	"email":            true,
+	"features":         true,
+	"errors-analytics": true,
+	"delete":           true,
 }
 
 func appSettingsURL(acct, app, section string) string {

@@ -130,6 +130,7 @@ type instancePage struct {
 	Rows       []InstanceRow
 	Matching   []InstanceRow  // rows matching Q+Health+Channel, across all pages
 	Counts     map[string]int // health word -> count over ALL rows
+	AllCount   int            // rows before any filter
 	Total      int            // rows matching Q+Health+Channel, across all pages
 	Links      []healthLink   // non-zero words, healthWords order
 	NextCursor string         // "" on the last page
@@ -140,7 +141,7 @@ type instancePage struct {
 // it) and cuts one page. Counts cover every row regardless of filter — the
 // header's chips are the app's whole health story, and double as filters.
 func pageInstanceRows(rows []InstanceRow, q instanceQuery, limit int) instancePage {
-	p := instancePage{Counts: map[string]int{}}
+	p := instancePage{Counts: map[string]int{}, AllCount: len(rows)}
 	var matched []InstanceRow
 	for _, r := range rows {
 		p.Counts[r.HealthWord]++

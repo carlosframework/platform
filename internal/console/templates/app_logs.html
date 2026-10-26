@@ -2,11 +2,10 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
-{{template "lognav" .}}
 
 <h2 class="visually-hidden">Logs</h2>
 {{if .LogsErr}}<p class="banner error">{{.LogsErr}}</p>{{end}}
-<form method="get" class="small" id="logs-filter" data-url="{{.Base}}/apps/{{.AppName}}/logs/data" data-cursor="{{.LogCursor}}" data-follow-error="{{.LogCopy.FollowError}}" data-refreshed="{{.LogCopy.Refreshed}}">
+<form method="get" class="toolbar" id="logs-filter" data-url="{{.Base}}/apps/{{.AppName}}/logs/data" data-cursor="{{.LogCursor}}" data-follow-error="{{.LogCopy.FollowError}}" data-refreshed="{{.LogCopy.Refreshed}}">
   <label>{{.LogCopy.Instance}}
     <select name="host">
       <option value="">{{.LogCopy.AllInstances}}</option>
@@ -30,7 +29,7 @@
       <option value="168h"{{if eq .LogSince "168h"}} selected{{end}}>week</option>
     </select>
   </label>
-  <label>{{.LogCopy.AllLevels}}
+  <label>{{.LogCopy.Level}}
     <select name="level">
       <option value=""{{if eq .LogLevel ""}} selected{{end}}>{{.LogCopy.AllLevels}}</option>
       <option value="debug"{{if eq .LogLevel "debug"}} selected{{end}}>debug</option>
@@ -43,9 +42,9 @@
     <input type="search" name="text" value="{{.LogGrep}}">
   </label>
   {{if .LogLegacyGrep}}<input type="hidden" name="grep" value="{{.LogLegacyGrep}}">{{end}}
-  <button type="submit">Update</button>
-  <button type="button" id="log-follow">{{.LogCopy.Follow}}</button>
-  <button type="button" id="log-pause" hidden>{{.LogCopy.Pause}}</button>
+  <button type="submit" class="btn-sm">Update</button>
+  <button type="button" class="btn-sm" id="log-follow">{{.LogCopy.Follow}}</button>
+  <button type="button" class="btn-sm" id="log-pause" hidden>{{.LogCopy.Pause}}</button>
 </form>
 
 {{if .LogTruncated}}<p class="small">Showing the newest {{len .LogRows}} lines of this window — narrow the window, or use <code>carlos logs</code> for more.</p>{{end}}

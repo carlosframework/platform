@@ -1,8 +1,9 @@
 // The console UI half of release pipelines v2
 // (docs/superpowers/specs/2026-08-20-release-pipelines-v2-design.md): the
 // pending-changes card every app page carries (PendingChangeView,
-// pendingChangeViews) and the pipeline settings page, GET/POST
-// /a/{sqid}/apps/{app}/pipeline (pipelinepage.go's own name).
+// pendingChangeViews) and the pipeline settings page: GET
+// /a/{sqid}/apps/{app}/settings/pipeline, POST /a/{sqid}/apps/{app}/pipeline
+// (pipelinepage.go's own name; the old GET there redirects to the section).
 //
 // The settings POST is deliberately NOT a second copy of the API PUT's
 // guarded-write logic (apipipeline.go's handleAPIPipelinePut): both doors
@@ -210,17 +211,10 @@ func (s *Server) writePipeline(ctx context.Context, acct *Account, app string, c
 
 // ---- the settings page: GET --------------------------------------------
 
-// handlePipelineSettings renders the current (or default) pipeline as an
-// editable form. Read-only, so membership is the whole gate — same as the
-// rest of the app's settings tab.
-func (s *Server) handlePipelineSettings(w http.ResponseWriter, r *http.Request) {
-	p, acct, ok := s.appPage(w, r, "settings")
-	if !ok {
-		return
-	}
-	s.handlePipelineSettingsPage(w, r, p, acct)
-}
-
+// handlePipelineSettingsPage renders the current (or default) pipeline as
+// an editable form: the Settings tab's Release pipeline section, reached
+// through handleAppSettings. Read-only, so membership is the whole gate,
+// same as the rest of the app's settings tab.
 func (s *Server) handlePipelineSettingsPage(w http.ResponseWriter, r *http.Request, p page, acct *Account) {
 	setAppSettingsSection(&p, "pipeline")
 	ctx, cancel := context.WithTimeout(r.Context(), pipelineStoreTimeout)

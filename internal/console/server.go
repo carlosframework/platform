@@ -1609,7 +1609,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("POST /a/{sqid}/apps/new/region", s.handleNewAppRegion)
 	s.registerRoute("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
-	s.registerRoute("GET /a/{sqid}/apps/{app}/deployments", s.handleAppReleases)
+	// The retired Deployments tab: Live now on the Releases page took its
+	// table. accountApp's gates run before the 303.
+	s.registerRoute("GET /a/{sqid}/apps/{app}/deployments", s.handleAppDeploymentsRedirect)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/account-review", s.handleAppAccountReview)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
@@ -1640,10 +1642,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
-	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
-	// GET renders the current (or default) channel list as an editable
-	// form; POST goes through the same guarded path the API PUT does.
-	s.registerRoute("GET /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettings)
+	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5)
+	// is the Settings tab's Release pipeline section; the old GET answers
+	// with a 303 to it, after accountApp's gates. POST goes through the same
+	// guarded path the API PUT does, and keeps this path.
+	s.registerRoute("GET /a/{sqid}/apps/{app}/pipeline", s.handleAppPipelineRedirect)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettingsSave)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
@@ -2021,6 +2024,13 @@ type page struct {
 	Versions      []VersionView // app page: shipped releases, newest first
 	Tags          []release.Tag // releases tab: every tag this app has cut, changelog and all
 	RetentionKeep int           // releases tab: >0 when an ambient retention policy is set (spec 2026-08-10-releases-retention-design.md §7)
+	// VersionsPageNum is the Releases tab's page of Versions (1-based), and
+	// VersionsMore reports an older page after it.
+	VersionsPageNum int
+	VersionsMore    bool
+	// CanaryVersions is the create-canary form's choices: page 1's
+	// versions, whichever page of Versions is shown.
+	CanaryVersions []string
 	// ReleaseSummary is the Releases tab's lede strip: what is live and
 	// what is next, folded from Detail.Channels once the tab has them.
 	ReleaseSummary ReleaseSummary
@@ -2041,12 +2051,12 @@ type page struct {
 	// Task 8's routes.
 	Pending []PendingChangeView
 
-	// The pipeline settings page (pipelinepage.go), GET/POST
-	// /a/{sqid}/apps/{app}/pipeline: PipelineRows is the current (or
-	// mid-edit draft) channel list as editable form rows, indexed ch.<i>.*;
-	// PipelineIsDefault is whether it's still the untouched one-channel
-	// default a fresh app is created with, which is when the two starter
-	// templates (Edge → Production, Full ladder) are worth offering.
+	// The pipeline settings page (pipelinepage.go), GET
+	// /a/{sqid}/apps/{app}/settings/pipeline and POST .../pipeline:
+	// PipelineRows is the current (or mid-edit draft) channel list as
+	// editable form rows, indexed ch.<i>.*; PipelineIsDefault is whether
+	// it's still the untouched one-channel default a fresh app is created
+	// with, which is when the two starter templates (Edge → Production, Full ladder) are worth offering.
 	PipelineRows      []PipelineFormRow
 	PipelineIsDefault bool
 	SettingsSection   string // app Settings sub-page selected by the URL
@@ -2251,7 +2261,7 @@ type page struct {
 	// so the form itself is withheld — never an empty select.
 	FleetPlaceableApps []string
 
-	// App Instances tab, "Placement" (Task 6): where this app runs
+	// App Settings, /settings/placement: where this app runs
 	// ("fleet/<name>", or "" for the shared fleet), and the account's own
 	// fleets as the owner's move options. AppPlacementKnown false means the
 	// read FAILED — the section then says so instead of claiming the shared
@@ -2308,7 +2318,7 @@ type SettingsSectionLink struct {
 }
 
 type appLogsCopy struct {
-	Instance, AllInstances, Search, AllLevels, Follow, Pause, Widen, FollowError, Refreshed string
+	Instance, AllInstances, Search, Level, AllLevels, Follow, Pause, Widen, FollowError, Refreshed string
 }
 
 // IsOwner is the template's one permission question.
@@ -3814,33 +3824,48 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 // Activity tab has the room this strip never will.
 const overviewActivityCap = 5
 
-// handleAppReleases is the deploy surface: every shipped release, the
-// channels they promote onto, and the canaries riding ahead.
+// handleAppReleases is the deploy surface, one page: What's next (the
+// candidate), Live now (one row per channel, with the page's only Roll
+// back), Versions (paged by ?page=), then folds for the channels and the
+// ladder, canaries and tags.
+//
+// Its data, in one place for perf plan 2's cache. From appPage's p.Detail:
+// Channels (Live now targets, What's next, the Channels fold, promote
+// options), Routes (Live now's running versions and instance counts),
+// Pipeline and OneChannelPipeline (Live now's columns and rows, the folds),
+// Canaries (the Canaries fold) and Production (the ladder). Read here, per
+// request: PendingChangesForContext and pendingPipeline (the pending card),
+// versionsPage (Versions, and from the same listing page 1's names for the
+// canary form, whatever ?page= is), release.ListTags (tag pills and the
+// Tags fold), release.GetRetention (the retention line) and attachHint (the
+// canary form's copy). Live now reads only p.Detail, so a failed version
+// listing costs the Versions part and nothing else; Versions reads only
+// versionsPage and ListTags. Every page costs one release listing and at
+// most versionsCap manifest reads; the canary choices add none.
 func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	p, acct, ok := s.appPage(w, r, "releases")
 	if !ok {
 		return
 	}
-	if strings.HasSuffix(r.URL.Path, "/deployments") {
-		p.DeploymentTargets = assembleDeploymentTargets(p.Detail, acct.Sqid)
-		end := perf.Span(r, "db")
-		pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, p.AppName, time.Now())
-		end()
-		if err != nil {
-			log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
-		} else if len(pcs) > 0 {
-			p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, p.AppName))
-		}
-		s.render(w, http.StatusOK, "app_deployments", p)
-		return
+	p.DeploymentTargets = liveNowTargets(p.Detail, assembleDeploymentTargets(p.Detail, acct.Sqid))
+	end := perf.Span(r, "db")
+	pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, p.AppName, time.Now())
+	end()
+	if err != nil {
+		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
+	} else if len(pcs) > 0 {
+		p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, p.AppName))
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
-	versions, err := Versions(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName)
+	p.VersionsPageNum = versionsPageParam(r)
+	versions, newest, more, err := versionsPage(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName, p.VersionsPageNum)
 	if err != nil {
 		log.Printf("console: versions %s: %v", p.AppName, err)
 		p.FlashErr = "Could not list this app's releases."
 	}
+	p.VersionsMore = more
+	p.CanaryVersions = newest
 	// Versions itself never reads ListTags (view.go), and neither does
 	// assembleChannels any more — a full tag sweep thrown away by every
 	// OTHER app-page tab and the account home page's whole app list would
@@ -3925,16 +3950,6 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.InstanceUnknownChannel = q.Channel != "" && !hasInstanceChannel(p.InstanceChannels, q.Channel)
 	p.InstanceGroups = groupInstanceRows(pg.Rows, p.Detail.Channels, pg.Matching)
 	p.InstanceListURL = p.Nav + "/apps/" + p.AppName + "/instances" + instanceQuerySuffix(q)
-	// Placement (Task 6): where this app runs, and where else it could. Soft
-	// like everything else on this tab — a failed read costs the section's
-	// certainty (AppPlacementKnown) and a flash, never the page.
-	placement, fleets, known, warn := s.appPlacementSection(acct, p.AppName)
-	p.AppPlacement = placement
-	p.OwnedFleetNames = fleets
-	p.AppPlacementKnown = known
-	if warn != "" && p.FlashErr == "" {
-		p.FlashErr = warn
-	}
 	// The app-region note (spec §10). Available is nil for a fleet app and
 	// for a policy, edges or stored region that could not be read, so those
 	// show nothing: unreadable never reads as available. Pooled is excluded
@@ -3984,7 +3999,7 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	p.LogCopy = appLogsCopy{
-		Instance: "Instances", AllInstances: "All instances", Search: "Search logs",
+		Instance: "Instances", AllInstances: "All instances", Search: "Search logs", Level: "Level",
 		AllLevels: "All levels", Follow: "Follow live", Pause: "Pause",
 		Widen:       "Show the last 24 hours",
 		FollowError: "Live updates failed. Follow live again to retry.", Refreshed: "Updated",
@@ -4200,7 +4215,7 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/releases#version-" + url.QueryEscape(events[i].Target)
 			}
 			if events[i].TargetType == "channel" && events[i].Target != "" {
-				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/deployments"
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/releases"
 			}
 			if events[i].TargetType == "instance" && instances[events[i].Target] {
 				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) +
@@ -4216,6 +4231,12 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 // identity (and renaming it, while that is still only a record), domains,
 // the account-move repair, and deletion.
 func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
+	// Advanced folded into General. appRedirect runs accountApp first, so a
+	// non-member gets the same 404 here as on any other section.
+	if r.PathValue("section") == "advanced" {
+		s.appRedirect(w, r, "/settings")
+		return
+	}
 	p, acct, ok := s.appPage(w, r, "settings")
 	if !ok {
 		return
@@ -4233,7 +4254,7 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAppSettingsSection(&p, section)
-	s.populateAppSettings(r, &p, acct)
+	s.populateAppSettings(r, &p, acct, section)
 	s.render(w, http.StatusOK, "app_settings", p)
 }
 
@@ -4242,12 +4263,13 @@ func setAppSettingsSection(p *page, section string) {
 	for _, item := range []struct{ key, label string }{
 		{"general", "General"},
 		{"domains", "Domains"},
+		{"placement", "Placement"},
 		{"pipeline", "Release pipeline"},
 		{"environments", "Environments"},
 		{"storage", "Storage"},
 		{"email", "Email"},
 		{"features", "Feature flags"},
-		{"advanced", "Advanced"},
+		{"errors-analytics", "Errors and analytics"},
 		{"delete", "Delete"},
 	} {
 		href := p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/settings"
@@ -4260,8 +4282,46 @@ func setAppSettingsSection(p *page, section string) {
 	}
 }
 
-func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account) {
-	p.Settings = s.assembleSettings(r.Context(), p, acct)
+// settingsSectionReads is what one settings section renders beyond the
+// app-tab frame, so a section view reads only that. record is the
+// SettingsView assembleSettings builds (domains, gates, environments,
+// storage, email, features, rename and the account move: every section that
+// reads .Settings); telemetry is the resolved errors and analytics settings;
+// swap is the swap policy; placement is the Placement section's registry
+// read. A section that reads none of these (Delete) costs only the frame.
+type settingsSectionReads struct{ record, telemetry, swap, placement bool }
+
+func settingsSectionReadsFor(section string) settingsSectionReads {
+	switch section {
+	case "general":
+		return settingsSectionReads{record: true, swap: true}
+	case "placement":
+		return settingsSectionReads{placement: true}
+	case "errors-analytics":
+		return settingsSectionReads{telemetry: true}
+	case "delete":
+		return settingsSectionReads{}
+	default: // domains, environments, storage, email, features
+		return settingsSectionReads{record: true}
+	}
+}
+
+// populateAppSettings fills what section shows, and only that (see
+// settingsSectionReadsFor).
+func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account, section string) {
+	reads := settingsSectionReadsFor(section)
+	if reads.record {
+		p.Settings = s.assembleSettings(r.Context(), p, acct)
+	}
+	if reads.placement {
+		s.populateAppPlacement(p, acct)
+	}
+	if reads.swap {
+		s.loadSwapPolicy(r.Context(), p, acct)
+	}
+	if !reads.telemetry {
+		return
+	}
 	// The Errors log level this app resolves to, and where it comes from —
 	// the one setting the tab itself cannot change. A failed read is said
 	// rather than defaulted (see ErrLevelUnread), and never fails a page
@@ -4275,7 +4335,6 @@ func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account) {
 	// The analytics switch is the OTHER half of that same resolved object —
 	// one settings file, one read — under the name its own section uses.
 	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
-	s.loadSwapPolicy(r.Context(), p, acct)
 }
 
 func (s *Server) renderAppSettingsForm(w http.ResponseWriter, r *http.Request, status int, section, msg string, drafts map[string]string) {
@@ -4288,7 +4347,7 @@ func (s *Server) renderAppSettingsForm(w http.ResponseWriter, r *http.Request, s
 	p.SettingsRenameTo = drafts["rename"]
 	p.SettingsDomain = drafts["domain"]
 	p.SettingsChannel = drafts["channel"]
-	s.populateAppSettings(r, &p, acct)
+	s.populateAppSettings(r, &p, acct, section)
 	s.render(w, status, "app_settings", p)
 }
 

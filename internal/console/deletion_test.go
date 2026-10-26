@@ -929,3 +929,46 @@ func TestDeleteConfirmationNamesEachAppsWindow(t *testing.T) {
 		}
 	}
 }
+
+// Delete permanently sits in the trashed app's own row, small and red, for an
+// owner only; the section heading it used to sit under is gone.
+func TestTrashDeleteSitsInItsRow(t *testing.T) {
+	fx, c, _ := trashPageFixture(t)
+	status, _, body := get(t, c, fx.u("/trash"))
+	if status != http.StatusOK {
+		t.Fatalf("trash page = %d:\n%s", status, body)
+	}
+	_, afterCell, ok := strings.Cut(body, "<td>kass</td>")
+	if !ok {
+		t.Fatalf("no row for kass:\n%s", body)
+	}
+	row, _, _ := strings.Cut(afterCell, "</tr>")
+	for _, want := range []string{
+		`/trash/restore"`, `/trash/delete"`,
+		`class="btn-sm btn-danger">Delete permanently</button>`,
+	} {
+		if !strings.Contains(row, want) {
+			t.Errorf("kass's row lacks %q:\n%s", want, row)
+		}
+	}
+	if strings.Contains(body, "<h2>Delete now</h2>") {
+		t.Errorf("the Delete now heading is still on the page:\n%s", body)
+	}
+
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	mc := newBrowser(t)
+	signUp(t, fx, mc, "code-sam-row")
+	status, _, member := get(t, mc, fx.u("/trash"))
+	if status != http.StatusOK {
+		t.Fatalf("member trash page = %d:\n%s", status, member)
+	}
+	if strings.Contains(member, `/trash/delete"`) {
+		t.Errorf("a plain member's trash page offers permanent deletion:\n%s", member)
+	}
+	if !strings.Contains(member, `/trash/restore"`) {
+		t.Errorf("a plain member's trash page lacks Restore:\n%s", member)
+	}
+}

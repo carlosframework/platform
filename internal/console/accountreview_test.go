@@ -229,7 +229,7 @@ func TestPublishedAppWithoutOwnedInstancesWarnsFromOwnedStateOnly(t *testing.T) 
 	seedChannel(t, fx, "empty", "stable", "v1")
 	_, _, absentForeign := get(t, c, fx.u("/apps/empty"))
 	if !strings.Contains(absentForeign, `<p class="banner">`+approvedMismatchCopy.NoInstances) ||
-		!strings.Contains(absentForeign, `/apps/empty/instances">Instances</a>`) {
+		!strings.Contains(absentForeign, `/apps/empty/instances">Running</a>`) {
 		t.Fatalf("published app with no owned instances lacks the warning and Instances link:\n%s", absentForeign)
 	}
 	_, _, settings := get(t, c, fx.u("/apps/empty/settings"))

@@ -302,11 +302,12 @@ func TestRemoteInstancePages(t *testing.T) {
 		t.Fatalf("settings domains does not list the remote host with B's cert date:\n%s", set)
 	}
 
-	// Deployments counts it on stable at v3.
-	dep := tb.page(t, "/apps/shop/deployments")
+	// Releases' Live now (the retired Deployments tab's table) counts it
+	// on stable at v3.
+	dep := tb.page(t, "/apps/shop/releases")
 	if !strings.Contains(dep, "1 × <a href=\"/a/"+tb.sqid+"/apps/shop/releases#version-v3\"><code>v3</code>") ||
-		!strings.Contains(dep, "<td>1 <a href=\"/a/"+tb.sqid+"/apps/shop/instances?channel=stable\">") {
-		t.Fatalf("deployments does not count the remote instance:\n%s", dep)
+		!strings.Contains(dep, "<td><a href=\"/a/"+tb.sqid+"/apps/shop/instances?channel=stable\">1</a></td>") {
+		t.Fatalf("releases' Live now does not count the remote instance:\n%s", dep)
 	}
 
 	// Fleet tab: one app on the shared fleet.
@@ -401,7 +402,7 @@ func TestRemoteInstanceCrossAccount(t *testing.T) {
 	if rt, _ := tb.regB.Get(rivalHost); rt == nil {
 		t.Fatal("fixture: box B did not mint the rival's instance")
 	}
-	for _, path := range []string{"/", "/apps/shop", "/apps/shop/instances", "/apps/shop/deployments",
+	for _, path := range []string{"/", "/apps/shop", "/apps/shop/instances",
 		"/apps/shop/settings", "/apps/shop/releases", "/apps/shop/logs"} {
 		body := tb.page(t, path)
 		for _, bad := range []string{rivalHost, "66%", "7.0 MB", "rival.example.net"} {
@@ -726,11 +727,13 @@ func TestRemoteInstanceRequestBudget(t *testing.T) {
 		t.Fatalf("first armed overview: box LIST/GET, record LIST/GET, slot GET = %v, want [1 2 0 0 1]", got)
 	}
 	cs.reset()
-	// The pages whose only box-report read is this change's. (The Running
-	// tab, the instance page, Settings and Releases each make reads of their
-	// own that predate it: the region note, the rollout join, the domain
-	// readings. They are unchanged, and the Running tab is pinned below.)
-	for _, path := range []string{"/apps/shop", "/apps/shop/deployments", "/"} {
+	// The pages whose only box-report read is this change's. Releases is
+	// here because it now renders the retired Deployments tab's table (Live
+	// now), which is what this change made count remote instances. (The
+	// Running tab, the instance page and Settings each make reads of their
+	// own that predate it: the region note, the domain readings. They are
+	// unchanged, and the Running tab is pinned below.)
+	for _, path := range []string{"/apps/shop", "/apps/shop/releases", "/"} {
 		tb.page(t, path)
 	}
 	if got := cs.counts(); got != [5]int{0, 0, 0, 0, 0} {
