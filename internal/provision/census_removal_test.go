@@ -102,9 +102,10 @@ func classesOf(cs []censusChange) map[string]string {
 	return out
 }
 
-// A unit gone from the tree is removed, an approval; a unit still declared
-// that reads nothing now is quiet, a decision, as is a directory that lost
-// its source but is still there.
+// A unit gone from the tree is removed; a unit still declared that reads
+// nothing now is quiet, as is a directory that lost its source but is
+// still there. Both get rows (Paul's ruling on #280, 2026-10-26): the quiet
+// unit is retired while it reads nothing, the directory's envelope leaves.
 func TestCensusClassifiesRemovedAndQuiet(t *testing.T) {
 	got, inv, seal := proposeFixture(t)
 	deletePackage(&got)
@@ -118,8 +119,8 @@ func TestCensusClassifiesRemovedAndQuiet(t *testing.T) {
 			}
 		}
 	}
-	if censusDecision(censusRemoved) || !censusDecision(censusQuiet) {
-		t.Fatal("removed must be an approval and quiet a decision")
+	if censusNewDisposition(censusRemoved) || !censusNewDisposition(censusQuiet) {
+		t.Fatal("removed keeps its disposition; quiet gets a new one")
 	}
 
 	quiet, inv, seal := proposeFixture(t)
@@ -130,8 +131,19 @@ func TestCensusClassifiesRemovedAndQuiet(t *testing.T) {
 	if classes["internal/a/a.go:Wake"] != censusQuiet || classes["internal/a"] != censusQuiet {
 		t.Fatalf("still declared, or a directory still there: %v", classes)
 	}
-	if _, err := proposeRootReads(quiet, inv, seal, "x", nil); err == nil || !strings.Contains(err.Error(), "decision") {
-		t.Fatalf("quiet proposed: %v", err)
+	if _, err := proposeRootReads(quiet, inv, seal, "x", nil); err == nil || !strings.Contains(err.Error(), "no claim") {
+		t.Fatalf("quiet with no claim: %v", err)
+	}
+	p, err := proposeRootReads(quiet, inv, seal, "x", map[string]string{"internal/a/a.go:Wake": "reads nothing now"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := cloneRootReadInventory(inv)
+	if err := loadRootReadInventory(writeOverlay(t, p.Overlay), &after, true); err != nil {
+		t.Fatal(err)
+	}
+	if errs := censusDiscrepancies(quiet, after, p.Seal); len(errs) != 0 {
+		t.Fatalf("after the proposal: %v\n%s", errs, p.Overlay)
 	}
 }
 
@@ -178,33 +190,47 @@ func TestCensusProposalRetiresADeletedPackage(t *testing.T) {
 			t.Errorf("card lacks %q:\n%s", want, p.Card)
 		}
 	}
-	if !strings.Contains(p.Card, "needs an approval, not a decision") {
+	if !strings.Contains(p.Card, "nothing goes to the census owner") {
 		t.Errorf("card:\n%s", p.Card)
 	}
 }
 
-// A deletion beside a changed or new read is still refused: census-propose
-// writes nothing while any decision is on the card.
-func TestCensusProposalRefusesADeletionWithAChangedRead(t *testing.T) {
-	for name, edit := range map[string]func(*rootReadScan){
-		"a new kind of read in a surviving unit": func(g *rootReadScan) {
+// A deletion beside a changed or new read: census-propose writes both, and
+// the card lists the new disposition for the reviewer.
+func TestCensusProposalWritesADeletionBesideAChangedRead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		edit func(*rootReadScan)
+		key  string
+	}{
+		"a new kind of read in a surviving unit": {func(g *rootReadScan) {
 			g.Entries = g.Entries[:1]
 			delete(g.Declarations, "internal/a/b.go:Route")
 			change(g, "internal/a/a.go:Wake", "registry:Host@10,registry:DBPath@20,file:Open@30", strings.Repeat("8", 64))
-		},
-		"the deleted unit's name back in another file": func(g *rootReadScan) {
+		}, "internal/a/a.go:Wake"},
+		"the deleted unit's name back in another file": {func(g *rootReadScan) {
 			deletePackage(g)
 			g.Entries = []rootReadEntry{{File: "internal/z/b.go", Unit: "Route", Kinds: "registry:Host@5", Digest: strings.Repeat("2", 64)}}
 			g.Declarations["internal/z/b.go:Route"] = strings.Repeat("2", 64)
 			g.Coverage["internal/z"] = strings.Repeat("f", 64)
 			g.Dirs["internal/z"] = true
-		},
+		}, "internal/z/b.go:Route"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, inv, seal := proposeFixture(t)
-			edit(&got)
-			if _, err := proposeRootReads(got, inv, seal, "x", nil); err == nil || !strings.Contains(err.Error(), "decision") {
-				t.Fatalf("err = %v, want a decision", err)
+			tc.edit(&got)
+			p, err := proposeRootReads(got, inv, seal, "x", map[string]string{tc.key: "a claim"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(p.Card, "New dispositions") || !strings.Contains(p.Card, tc.key) {
+				t.Fatalf("card:\n%s", p.Card)
+			}
+			after := cloneRootReadInventory(inv)
+			if err := loadRootReadInventory(writeOverlay(t, p.Overlay), &after, true); err != nil {
+				t.Fatal(err)
+			}
+			if errs := censusDiscrepancies(got, after, p.Seal); len(errs) != 0 {
+				t.Fatalf("after the proposal: %v\n%s", errs, p.Overlay)
 			}
 		})
 	}

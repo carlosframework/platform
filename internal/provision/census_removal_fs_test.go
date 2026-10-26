@@ -167,8 +167,10 @@ func TestCensusRemovalThroughTheScanner(t *testing.T) {
 }
 
 // Replacing a directory with a symlink, or leaving its tests behind, is
-// not a deletion: quiet, a decision census-propose refuses.
-func TestCensusRemovalRefusesWhatIsStillThere(t *testing.T) {
+// not a deletion: quiet, never written as absent. census-propose writes it
+// as gone out of scope, and the card names it quiet for the reviewer
+// (Paul's ruling on #280, 2026-10-26).
+func TestCensusRemovalWritesWhatIsStillThereAsQuiet(t *testing.T) {
 	for name, edit := range map[string]func(t *testing.T, root string){
 		"replaced by a symlink": func(t *testing.T, root string) {
 			if err := os.RemoveAll(filepath.Join(root, "internal/gone")); err != nil {
@@ -198,8 +200,22 @@ func TestCensusRemovalRefusesWhatIsStillThere(t *testing.T) {
 			if name == "replaced by a symlink" && (classes[goneUnit] != censusQuiet || classes[goneShell] != censusQuiet) {
 				t.Fatalf("units behind a symlinked directory: %v", classes)
 			}
-			if _, err := proposeRootReads(got, inv, seal, "x", nil); err == nil || !strings.Contains(err.Error(), "decision") {
-				t.Fatalf("err = %v, want a decision", err)
+			p, err := proposeRootReads(got, inv, seal, "x", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The directory is still there: never retired as gone. Units
+			// behind a symlink are not written absent either.
+			symlinked := name == "replaced by a symlink" && strings.Contains(p.Overlay, ";absent;")
+			if symlinked || strings.Contains(p.Overlay, "@coverage\tinternal/gone\t-") || !strings.Contains(p.Card, "quiet `internal/gone`") {
+				t.Fatalf("written as a deletion:\n%s\n%s", p.Overlay, p.Card)
+			}
+			after := cloneRootReadInventory(inv)
+			if err := loadRootReadInventory(writeOverlay(t, p.Overlay), &after, true); err != nil {
+				t.Fatal(err)
+			}
+			if errs := censusDiscrepancies(got, after, p.Seal); len(errs) != 0 {
+				t.Fatalf("after the proposal: %v\n%s", errs, p.Overlay)
 			}
 		})
 	}

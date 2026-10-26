@@ -285,116 +285,106 @@ anything.
   GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
   system" from the toolchain is the tell).
 
-## The census: an approval, not a decision (Paul, 2026-10-24, #369; reviewer, 2026-10-25)
+## The census: the reviewer decides (Paul, #369 2026-10-24; #280 2026-10-25 and 2026-10-26)
 
 `TestPlan14RootReadCensus` (`internal/provision`) fails when a branch
-changes a unit that reads root-owned state, or a package inside the
-census envelope. Every such change needs an approval on #280 before the
-merge. Most are approvals: the same reads in an edited body, or an
-envelope fingerprint that moved. An independent reviewer gives those;
-the census owner (Paul) sees only decisions and escalations. Get them
-approved like this:
+changes the root binary's source: a unit that reads root-owned state, or
+any byte of a file in scope. Every such change needs an independent
+reviewer's approval before the merge. Paul no longer rules on census
+units (#280, 2026-10-26): the reviewer decides every class, and nothing
+escalates to him.
 
-1. `make census-card` prints what changed and writes nothing. Each change
-   has a class:
-   - `body`: the digest moved and the reads did not;
-   - `sites`: more or fewer reads of kinds the unit already makes;
-   - `envelope`: a package was re-pinned;
-   - `removed`: the scan finds neither the unit's declaration nor any of
-     its sites, or an envelope's directory is gone. A path counts as gone
-     only if it is absent by Lstat: no file, directory or symlink there,
-     and no symlink above it;
-   - `reads` (a kind of read the unit did not make before), `new`,
-     `quiet` (a unit still declared that reads nothing now, a directory
-     still there with no source the census scans, or a path replaced by a
-     symlink) or `other` (any census
-     discrepancy none of these explains, shown with the census's own
-     message): a decision.
-2. Write a CLAIMS file with one line per changed unit:
-   `<file>:<unit><TAB><what changed, and that no read was added or which one was>`.
-   A claim for a removed unit is optional. A branch that only deletes
-   code can pass an empty file.
-3. `make census-propose NAME=<branch> CLAIMS=<file>` writes the rest:
-   - the overlay (`testdata/plan14-root-reads-<NAME>.tsv`), each unit
-     re-frozen at its existing disposition with the claim appended;
-   - for each removed unit, `@remove` for its row and, if its declaration
-     was frozen, `@removed` with the basis
-     `census-ruling-<NAME>;absent;basis=<claim>`. That removal holds only
-     while the declaration stays out of the tree, even one that reads
+### What is in scope
+
+Every file of every package in `go list -deps .` from the module root for
+`GOOS=linux` on amd64 and on arm64, joined, whole bytes: every file either
+architecture compiles, every file those packages embed (root's units in
+`internal/host/units` among them), and the non-Go files the scanner takes
+beside them. Also every regular file under `infra/` and
+`internal/host/units` whatever its extension, Markdown aside (user_data,
+the units and scripts it installs, and the IAM that decides who writes
+what root reads). Out: the console binary's own packages (`cmd/console`,
+`internal/console` and its templates), `scripts/`, and files built only
+for other systems. Today that is 106 of 134 packages and 123 envelopes.
+To check a file:
+
+```
+GOOS=linux GOARCH=amd64 go list -deps -f '{{.Dir}} {{.GoFiles}} {{.EmbedFiles}}' . | grep "$PWD"
+GOOS=linux GOARCH=arm64 go list -deps -f '{{.Dir}} {{.GoFiles}} {{.EmbedFiles}}' . | grep "$PWD"
+```
+
+`TestCensusScopeIsTheRootBinary` fails if a package or embed of the root
+binary, a file a terraform file installs, or a file a unit's `Exec` line
+runs has no fingerprint. It also refuses cgo: no package of the root
+binary may hold cgo files, since releases and the census build with
+`CGO_ENABLED=0`.
+
+The census pins source, not data. A change to code in scope that writes
+files or records root later reads (agent code in `internal/host`, say)
+needs a card like any other. What the census cannot establish is where
+data on a box came from at runtime: a root read of a path an agent, an
+app or a tenant can write is the reviewer's to check.
+
+### Getting a change approved
+
+1. `make census-card` prints what changed and writes nothing.
+2. Write a CLAIMS file: `<file>:<unit><TAB><what changed, and which read
+   was added if any>`, one line per changed unit. A removed or left
+   unit's claim is optional.
+3. `make census-propose NAME=<branch> CLAIMS=<file>` writes the overlay
+   (`testdata/plan14-root-reads-<NAME>.tsv`), its chain line and the card
+   (`docs/superpowers/notes/census-proposal-<NAME>.md`), for every class:
+   - `body`, `sites`, `reads`: the unit keeps its disposition, re-frozen
+     with the claim;
+   - `new`: a unit with no row, written `legacy`, `accepted-legacy`,
+     frozen;
+   - `quiet`: still declared, reads nothing now: retired while it reads
      nothing;
-   - for each deleted directory, `@coverage <dir> -`, which retires its
-     envelope. The census fails while anything is at that path, even a
-     directory of tests or a symlink;
-   - the `@legacy` fingerprints, the envelope re-pins and the new seal (a
-     deletion alone leaves the seal as it was);
-   - its line in `testdata/plan14-root-reads-chain.tsv`;
-   - the approval card, `docs/superpowers/notes/census-proposal-<NAME>.md`.
+   - `removed`: gone from the tree, `@removed ...;absent;`; it fails if
+     the declaration comes back anywhere, in scope or not. A deleted
+     directory's envelope is retired with `@coverage <dir> -`;
+   - `left`: still in the tree but no longer in the root binary,
+     `@removed ...;left;` and `@coverage <dir> left`; back in scope it is
+     `new`;
+   - `envelope`: re-pinned; `other`: only the registry schema is closed
+     (`@fields`), anything else fails the proposal and needs a test fix.
 
    It checks that the overlay leaves the census clean, and writes nothing
-   if any step fails. If the code changes again, rerun it with the same
-   NAME: it replaces its own overlay (only one it wrote itself), which must
-   still be the last line of the chain.
-4. Get the approval from an independent reviewer: a model from the other
-   family than the one that wrote the change (Astra for a Claude author,
-   Opus or Fable for a Codex one), never the author itself. Give it the
-   card and the branch's diff against main on the amadan.net remote
-   (`origin` or `amadan`, as in the steps above). It gives a verdict for
-   every unit and every re-pinned envelope, citing the lines it read:
-   - a unit is compared with its recorded disposition and basis, which
-     the card lists;
-   - an envelope means every changed function in that package and what
-     it reaches, since an envelope re-pin is how the census sees reads its
-     scanner cannot attribute to a unit;
-   - a removed unit or a retired envelope means confirming the code is
-     deleted, not moved, and that no check root relies on goes with it
-     unless its callers' changes on the card account for that.
+   otherwise. Rerun it with the same NAME after more changes.
+4. Brief the reviewer from `docs/superpowers/reviews/REVIEW-BRIEF-TEMPLATE.md`:
+   a model from the other family than the author (Astra for a Claude
+   author, Opus or Fable for a Codex one). It reads the card and the
+   branch's diff against main on the amadan.net remote and gives a
+   verdict for every unit and envelope, citing the lines it read. It
+   rejects, as a finding the author fixes, if the change lets root open,
+   run, query or follow anything it did not before from a path or input
+   a tenant, an app or a box agent can create, write or name; if it
+   weakens a check, refusal, validation, argument or environment root
+   relies on; if a new disposition is wrong for the unit's reads; if a
+   removed or left unit moved rather than went; or if the diff cannot
+   settle any of these. Otherwise it approves. Record the verdict on
+   #280 with the reviewer and the tip. The round budget in "Stopping
+   rules" applies.
 
-   It escalates if the change lets root open, run, query or follow
-   anything it did not before from a path or input a tenant, an app or a
-   box agent can create, write or name; if it weakens a check, refusal,
-   validation, argument or environment the basis relies on; or if the
-   diff cannot settle either. Otherwise it approves. Record each verdict
-   on #280 with the reviewer and the tip. An escalation goes to the
-   census owner as a decision.
-   Rows carry `rev3=census-ruling-<NAME>` from the start, so there is
-   nothing to flip afterwards and no second CI run.
+### The base, the archive and J4
 
-Why a reviewer and not an automatic pass: the classes count kinds of
-read, not where a read points, so a `body` change can aim an existing
-`Open` at a tenant-writable path. Someone other than the author has to
-read the diff, but it need not be the owner.
+The chain starts from `testdata/census-base.tsv` (seal `rootReadBaseSeal`):
+the old chain's effective inventory narrowed to the scope on 2026-10-26,
+rows and freezes byte for byte, envelopes pinned afresh.
+`TestCensusRebaseCarriesDispositions` checks its exact membership against
+`testdata/census-base-scope.txt`. The old base and its overlays are in
+`testdata/archive`; nothing new goes there.
 
-A deletion is an approval, not a decision (Paul, 2026-10-25, ruling 1 on
-#280): a deletion cannot add a read, and the scan, not the claim, proves
-the unit absent. Code that moved is not a deletion. A unit moved whole
-shows as `new`, and a read that moved shows as a change to the unit that
-took it.
+J4 (`TestPlan14RootInputInventoryCoverage`) checks its archived inventory
+(the overlays up to `activation-tools`) for rows still in scope: a
+production caller and the family's witness tests. A row out of scope is
+reported as `left-scope` and not checked. A row is retired when the chain
+no longer carries it and the tree no longer declares it. A family's
+witnesses stay required while an in-scope authority row of the chain
+names it.
 
-J4 (`TestPlan14RootInputInventoryCoverage`) checks its own inventory,
-the 27 overlays up to `activation-tools`, and its caller check covers
-those rows only. A row a later overlay added is never caller-checked. A
-row of J4's inventory is retired when the full chain no longer carries
-it and the tree no longer declares its unit. J4 skips a retired row. A
-row the chain removed whose unit is still declared is still checked. A
-family's witness tests stay required while any authority row in the full
-chain names the family and its unit is still declared. That includes a
-row only a later overlay added. Rows outside J4's scope do not count:
-those tagged only E4 or J1 to J4, and the relocation and activator
-worker files. Once no such
-row names the family, its witnesses may go in the same change. A
-surviving row of J4's inventory with no production caller still fails,
-so a deleting branch removes the row or keeps the caller. An exemption
-for a retired unit fails until it is deleted with the unit.
-
-The tool refuses decisions (`reads`, `new`, `quiet`, `other`): a new
-kind of read can make a unit's disposition wrong, so it is the owner's
-call, not an approval. Write those rows by hand, following the overlays in the
-chain, and ask on #280 with the card attached; the census owner decides
-those. Nothing about the census's strength changes: every changed read is
-still named, digested and read by someone other than its author before
-merge. The record-write
-census (9B8, the `*_census_test.go` inventories) still takes hand-written
-entries.
+The record-write census (9B8, the `*_census_test.go` inventories) is
+unchanged.
 
 ## Rules this repo has paid for
 

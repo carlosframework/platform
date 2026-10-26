@@ -1,18 +1,14 @@
 package provision
 
-// census-propose (#369): census rulings as approvals. The root-read census
-// (TestPlan14RootReadCensus) fails on any change to a unit it tracks or to
-// a package envelope. Most of those changes are approvals, not decisions:
-// the same reads in an edited body, or an envelope fingerprint that moved.
-// This file classifies each discrepancy, writes the overlay that closes the
-// approvable ones (rows, @legacy fingerprints, envelope re-pins, the seal,
-// the chain manifest line), and the approval card an independent reviewer
-// reads to approve it. A deletion is an approval too (Paul's ruling 1 on
-// #280, 2026-10-25): a unit whose declaration the scan no longer finds, and
-// the envelope of a directory that is gone, since a deletion cannot add a
-// read. Changes that need a disposition (a new unit, a unit still declared
-// that stopped reading, the scanner's field list) are decisions: it names
-// them and writes nothing.
+// census-propose (#369): the root-read census (TestPlan14RootReadCensus)
+// fails on any change to a unit it tracks or to an envelope. This file
+// classifies each discrepancy, writes the overlay that closes it (rows,
+// @legacy fingerprints, envelope re-pins, the seal, the chain manifest
+// line), and the card an independent reviewer reads to approve or reject
+// it. Since Paul's ruling on #280 (2026-10-26) that is every class: a
+// changed unit keeps its disposition, a new unit is frozen accepted-legacy,
+// a unit that stopped reading is retired while it reads nothing, and the
+// reviewer, not the census owner, decides each.
 //
 //	make census-card                               print the card; writes nothing
 //	make census-propose NAME=<branch> CLAIMS=<file> write the overlay and the card
@@ -31,25 +27,26 @@ import (
 	"testing"
 )
 
-// Change classes. The first four are approvals; the rest are decisions.
+// Change classes. The last four get a new disposition (censusNewDisposition).
 const (
 	censusBody     = "body"     // digest moved, the same reads (offsets aside)
 	censusSites    = "sites"    // more or fewer reads of kinds the unit already makes
 	censusEnvelope = "envelope" // a package's source fingerprint moved
 	censusRemoved  = "removed"  // a unit's declaration, or an envelope's directory, gone from the tree
+	censusLeft     = "left"     // a unit or directory still in the tree that root no longer reaches (C2)
 	censusReads    = "reads"    // a kind of read the unit did not make before
-	censusNew      = "new"      // an unclassified unit: needs a disposition
+	censusNew      = "new"      // an unclassified unit: written frozen accepted-legacy
 	censusQuiet    = "quiet"    // still declared and reads nothing now, or a directory still there with no scanned source
 	censusOther    = "other"    // a census discrepancy no change above explains
 )
 
-// censusDecision: a new kind of read can make a unit's disposition wrong
-// (a registry reader that starts opening files is not the unit that was
-// classified), so it is the owner's call, as a new unit is (Astra review,
-// census-approvals P1). So is a unit that stays declared and stops reading:
-// it is not a deletion, so the scan cannot vouch that its reads went with
-// it.
-func censusDecision(class string) bool {
+// censusNewDisposition: the classes for which census-propose writes a
+// disposition rather than keeping one: a new kind of read (a registry
+// reader that starts opening files is not the unit that was classified), a
+// new unit, a unit still declared that stopped reading, and anything else
+// the census reports. Since Paul's ruling on #280 (2026-10-26) the
+// independent reviewer decides these too; nothing goes to the census owner.
+func censusNewDisposition(class string) bool {
 	return class == censusReads || class == censusNew || class == censusQuiet || class == censusOther
 }
 
@@ -166,6 +163,9 @@ func classifyRootReads(got rootReadScan, inv rootReadInventory, seal string) []c
 			cs = append(cs, censusChange{Key: key, Class: censusBody, Before: w, After: rootReadEntry{File: w.File, Unit: w.Unit, Digest: decl}})
 		case declared:
 			cs = append(cs, censusChange{Key: key, Class: censusQuiet, Before: w, After: rootReadEntry{File: w.File, Unit: w.Unit, Digest: decl}})
+		case got.Outside[key]:
+			// Still declared, but no longer in the root binary's source (C2).
+			cs = append(cs, censusChange{Key: key, Class: censusLeft, Before: w})
 		case got.Files[w.File] || got.absent(w.File):
 			// The scan proves the declaration gone, and every site with it:
 			// its file was read without it, or the file is gone by Lstat.
@@ -184,7 +184,12 @@ func classifyRootReads(got rootReadScan, inv rootReadInventory, seal string) []c
 	for dir, hash := range inv.Coverage {
 		if _, ok := got.Coverage[dir]; !ok {
 			class := censusRemoved
-			if !got.absent(dir) {
+			switch {
+			case got.absent(dir):
+			case got.Outside != nil:
+				// A scoped scan: the directory is there, root reaches none of it.
+				class = censusLeft
+			default:
 				class = censusQuiet
 			}
 			cs = append(cs, censusChange{Key: dir, Class: class, OldHash: hash})
@@ -257,10 +262,11 @@ var censusName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 // claim appended, under census-ruling-<name>. A removed unit loses its row
 // (@remove) and, if frozen, has its declaration retired (@removed, with the
 // absent mark rootReadAbsentRemoval checks); a removed directory has its
-// envelope retired (@coverage <dir> -). It refuses decisions, a body or
-// sites change with no claim and a claim for no change (a removed unit's
-// claim is optional), and checks its own work: loaded onto a copy of inv,
-// the overlay must leave the census clean.
+// envelope retired (@coverage <dir> -). Every other class gets a row too
+// (Paul's ruling on #280, 2026-10-26, censusNewDisposition): the reviewer
+// decides them all. It refuses a change with no claim and a claim for no
+// change (a removed or left unit's claim is optional), and checks its own
+// work: loaded onto a copy of inv, the overlay must leave the census clean.
 func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string, claims map[string]string) (rootReadProposal, error) {
 	if !censusName.MatchString(name) {
 		return rootReadProposal{}, fmt.Errorf("census name %q: want lower-case letters, digits and dashes", name)
@@ -269,24 +275,17 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 	if len(cs) == 0 {
 		return rootReadProposal{}, fmt.Errorf("nothing to propose: the census is clean")
 	}
-	var decisions []string
-	units := map[string]bool{}
+	// units need a claim; optional holds the changes whose claim may be
+	// left out (a unit deleted, gone out of scope or behind a symlink).
+	units, optional := map[string]bool{}, map[string]bool{}
 	for _, c := range cs {
-		if censusDecision(c.Class) {
-			decisions = append(decisions, c.Class+" "+c.Key)
-		}
-		if c.Class == censusBody || c.Class == censusSites {
+		switch {
+		case c.OldHash != "" || c.Class == censusEnvelope || c.Class == censusOther:
+		case c.Class == censusRemoved || c.Class == censusLeft || (c.Class == censusQuiet && c.After.Digest == ""):
+			optional[c.Key] = true
+		default:
 			units[c.Key] = true
 		}
-	}
-	removed := map[string]bool{}
-	for _, c := range cs {
-		if c.Class == censusRemoved && c.OldHash == "" {
-			removed[c.Key] = true
-		}
-	}
-	if len(decisions) > 0 {
-		return rootReadProposal{}, fmt.Errorf("a decision is needed, not an approval: %s; write those rows by hand and ask on #280", strings.Join(decisions, "; "))
 	}
 	for key := range units {
 		if strings.TrimSpace(claims[key]) == "" {
@@ -294,7 +293,7 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 		}
 	}
 	for key, claim := range claims {
-		if !units[key] && !removed[key] {
+		if !units[key] && !optional[key] {
 			return rootReadProposal{}, fmt.Errorf("claim for %s: not a change the census sees", key)
 		}
 		if strings.ContainsAny(claim, "\t\n\r") {
@@ -315,7 +314,42 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 			cover = append(cover, "@coverage\t"+c.Key+"\t-")
 			continue
 		}
-		if c.Class == censusRemoved {
+		if (c.Class == censusLeft || c.Class == censusQuiet) && c.OldHash != "" {
+			cover = append(cover, "@coverage\t"+c.Key+"\t"+censusLeftMark)
+			continue
+		}
+		if c.Class == censusOther {
+			// The one other the tool can close: the registry schema.
+			if c.Key == "changed registry schema" {
+				cover = append(cover, "@fields\t"+strings.Join(got.Fields, ","))
+			}
+			continue
+		}
+		claim := strings.TrimSpace(claims[c.Key])
+		if c.Class == censusNew {
+			e := classifiedRootRead{rootReadEntry: c.After, Class: "legacy", Task: "accepted-legacy", Basis: "accepted-legacy;rev3=" + ruling + ";basis=" + claim}
+			row := strings.Join([]string{e.File, e.Unit, e.Class, e.Task, e.Basis, e.Kinds, e.Digest}, "\t")
+			frozen = append(frozen, "@legacy\t"+rootReadLegacyFingerprint(e)+"\t"+row)
+			plain = append(plain, row)
+			continue
+		}
+		if c.Class == censusQuiet && c.After.Digest != "" {
+			b := c.Before
+			if b.Class != "legacy" {
+				// Still declared, reads nothing: the row stays, with no sites.
+				row := strings.Join([]string{b.File, b.Unit, b.Class, b.Task, b.Basis + ";rev3=" + ruling + ";basis=" + claim, "", c.After.Digest}, "\t")
+				plain = append(plain, row)
+				continue
+			}
+			// A frozen unit that reads nothing now is retired while it
+			// reads nothing (census ruling zddr3's H3 retirement).
+			gone = append(gone, "@remove\t"+b.File+"\t"+b.Unit)
+			if _, isFrozen := inv.Frozen[c.Key]; isFrozen && inv.Removed[c.Key] == "" {
+				gone = append(gone, "@removed\t"+b.File+"\t"+b.Unit+"\tH3\t"+ruling+";basis="+claim)
+			}
+			continue
+		}
+		if c.Class == censusRemoved || c.Class == censusLeft || c.Class == censusQuiet {
 			b := c.Before
 			gone = append(gone, "@remove\t"+b.File+"\t"+b.Unit)
 			if _, isFrozen := inv.Frozen[c.Key]; isFrozen && inv.Removed[c.Key] == "" {
@@ -324,14 +358,21 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 					owner = b.Task
 				}
 				claim := strings.TrimSpace(claims[c.Key])
+				mark := censusAbsentMark
+				if c.Class == censusLeft || c.Class == censusQuiet {
+					mark = censusLeftMark
+					if claim == "" {
+						claim = "left scope: still declared, no longer in the root binary"
+					}
+				}
 				if claim == "" {
 					claim = "deleted: declaration and sites absent from the tree"
 				}
-				gone = append(gone, "@removed\t"+b.File+"\t"+b.Unit+"\t"+owner+"\t"+ruling+";"+censusAbsentMark+";basis="+claim)
+				gone = append(gone, "@removed\t"+b.File+"\t"+b.Unit+"\t"+owner+"\t"+ruling+";"+mark+";basis="+claim)
 			}
 			continue
 		}
-		e := classifiedRootRead{rootReadEntry: c.After, Class: c.Before.Class, Task: c.Before.Task, Basis: c.Before.Basis + ";rev3=" + ruling + ";basis=" + strings.TrimSpace(claims[c.Key])}
+		e := classifiedRootRead{rootReadEntry: c.After, Class: c.Before.Class, Task: c.Before.Task, Basis: c.Before.Basis + ";rev3=" + ruling + ";basis=" + claim}
 		row := strings.Join([]string{e.File, e.Unit, e.Class, e.Task, e.Basis, e.Kinds, e.Digest}, "\t")
 		if e.Class == "legacy" {
 			frozen = append(frozen, "@legacy\t"+rootReadLegacyFingerprint(e)+"\t"+row)
@@ -344,6 +385,12 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 	}
 	if counts[censusRemoved] > 0 {
 		header = append(header, fmt.Sprintf("# %d removed: each unit's declaration, or each envelope's directory, is absent from the scanned tree, so its row goes, a frozen declaration is retired as absent, and an envelope is retired.", counts[censusRemoved]))
+	}
+	if n := counts[censusReads] + counts[censusNew] + counts[censusQuiet] + counts[censusOther]; n > 0 {
+		header = append(header, fmt.Sprintf("# %d new dispositions: %d reads re-frozen at their disposition with the claim, %d new units frozen accepted-legacy, %d quiet units retired while they read nothing, %d other.", n, counts[censusReads], counts[censusNew], counts[censusQuiet], counts[censusOther]))
+	}
+	if counts[censusLeft] > 0 {
+		header = append(header, fmt.Sprintf("# %d left scope: still in the tree, no longer in the root binary, so its row goes, a frozen declaration is retired while it stays out, and an envelope leaves.", counts[censusLeft]))
 	}
 	lines := append(append(append(append(header, frozen...), plain...), gone...), cover...)
 	overlay := strings.Join(lines, "\n") + "\n"
@@ -384,11 +431,11 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Census approval: %s\n\n", name)
 	var decisions []censusChange
-	var envelopes, retired []string
-	var units, removed []censusChange
+	var envelopes, retired, leftDirs []string
+	var units, removed, left []censusChange
 	for _, c := range cs {
 		switch {
-		case censusDecision(c.Class):
+		case censusNewDisposition(c.Class):
 			decisions = append(decisions, c)
 		case c.Class == censusEnvelope:
 			envelopes = append(envelopes, "`"+c.Key+"`")
@@ -396,6 +443,10 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 			retired = append(retired, "`"+c.Key+"`")
 		case c.Class == censusRemoved:
 			removed = append(removed, c)
+		case c.Class == censusLeft && c.OldHash != "":
+			leftDirs = append(leftDirs, "`"+c.Key+"`")
+		case c.Class == censusLeft:
+			left = append(left, c)
 		default:
 			units = append(units, c)
 		}
@@ -404,10 +455,8 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 	case len(cs) == 0:
 		fmt.Fprintf(&b, "Nothing to approve: the census is clean (seal `%s`).\n", seal)
 		return b.String()
-	case len(decisions) == 0:
-		fmt.Fprintf(&b, "Ruling `census-ruling-%s`. Every change below keeps the disposition it already has, so it needs an approval, not a decision.\n\n", name)
 	default:
-		fmt.Fprintf(&b, "Ruling `census-ruling-%s`. %d change(s) need a decision (below), which census-propose cannot write.\n\n", name, len(decisions))
+		fmt.Fprintf(&b, "Ruling `census-ruling-%s`. The independent reviewer approves or rejects every change below, %d with a new disposition; nothing goes to the census owner (Paul, #280, 2026-10-26).\n\n", name, len(decisions))
 	}
 	if len(units) > 0 {
 		b.WriteString("| unit | change | read sites | what changed |\n|---|---|---|---|\n")
@@ -437,11 +486,28 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 	if len(retired) > 0 {
 		fmt.Fprintf(&b, "Envelopes retired: %s. Each directory is gone from the tree.\n\n", strings.Join(retired, ", "))
 	}
-	if len(units) > 0 || len(envelopes) > 0 || len(removed) > 0 || len(retired) > 0 {
+	if len(left) > 0 {
+		b.WriteString("Left the census's scope: still declared, no longer in the root binary's source.\n\n| unit | recorded disposition | basis | what changed |\n|---|---|---|---|\n")
+		for _, c := range left {
+			claim := strings.TrimSpace(claims[c.Key])
+			if claim == "" {
+				claim = "no longer in the root binary"
+			}
+			fmt.Fprintf(&b, "| `%s` `%s` | %s, task %s | %s | %s |\n", c.Before.File, c.Before.Unit, c.Before.Class, c.Before.Task, c.Before.Basis, claim)
+		}
+		b.WriteString("\n")
+	}
+	if len(leftDirs) > 0 {
+		fmt.Fprintf(&b, "Envelopes that left the census's scope: %s. Root reaches nothing in each directory now.\n\n", strings.Join(leftDirs, ", "))
+	}
+	if len(units) > 0 || len(envelopes) > 0 || len(removed) > 0 || len(retired) > 0 || len(left) > 0 || len(leftDirs) > 0 {
 		b.WriteString(censusReviewQuestion)
 	}
 	if len(removed) > 0 || len(retired) > 0 {
 		b.WriteString(censusRemovalQuestion)
+	}
+	if len(left) > 0 || len(leftDirs) > 0 {
+		b.WriteString(censusLeftQuestion)
 	}
 	if len(units) > 0 {
 		b.WriteString("Recorded dispositions, which each change must still satisfy:\n\n")
@@ -451,14 +517,18 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 		b.WriteString("\n")
 	}
 	if len(decisions) > 0 {
-		b.WriteString("Decisions (write their rows by hand and ask on #280):\n\n")
+		b.WriteString("New dispositions, which census-propose wrote and the reviewer checks against the unit's reads and the diff:\n\n")
 		for _, c := range decisions {
 			detail := ""
 			switch c.Class {
 			case censusNew:
-				detail = ": reads " + kindDiff("", c.After.Kinds)
+				detail = ": reads " + kindDiff("", c.After.Kinds) + "; written legacy, accepted-legacy, frozen"
 			case censusReads:
-				detail = ": " + kindDiff(c.Before.Kinds, c.After.Kinds)
+				detail = ": " + kindDiff(c.Before.Kinds, c.After.Kinds) + "; keeps " + c.Before.Class + ", task " + c.Before.Task
+			case censusQuiet:
+				detail = ": reads nothing now; retired while it reads nothing (or its row keeps no sites)"
+			case censusOther:
+				detail = ": closed only if it is the registry schema (re-pinned)"
 			}
 			fmt.Fprintf(&b, "- %s `%s`%s\n", c.Class, c.Key, detail)
 		}
@@ -480,6 +550,29 @@ const censusReviewQuestion = "Review: a model from the other family than the aut
 // retired envelopes on a card: a deletion cannot add a read, but code can
 // move, and a check root relied on can go with the code that held it.
 const censusRemovalQuestion = "A removed unit's recorded disposition and basis are in its table above. For a removed unit or a retired envelope, confirm from the diff that the code is deleted and not moved: a read that moved shows on this card as a change to the unit that took it, and a unit moved whole shows as a new unit, a decision. Escalate if a check, refusal or validation that root relies on goes with the deleted code and its callers' changes on this card do not account for that.\n\n"
+
+// censusLeftQuestion is what the reviewer answers for a unit or directory
+// that left the census's scope (C2): the root binary no longer holds it,
+// which can only take code away from root.
+const censusLeftQuestion = "A unit or directory that left the census's scope is still in the tree, but the root binary no longer links or builds it: its package left `go list -deps .` for linux on amd64 and arm64, or a build tag took its file out. Confirm from the diff that the import or build tag that held it changed in code on this card. Escalate if root may still run it, or if a check root relied on went with it.\n\n"
+
+// censusLeftMark follows the ruling in the basis of an @removed row
+// census-propose writes for a unit that left scope, and is the hash of an
+// envelope that left: "@coverage <dir> left".
+const censusLeftMark = "left"
+
+// rootReadLeftRemoval reports whether a removal is one census-propose wrote
+// for a unit that left scope: basis census-ruling-<name>;left[;...]. It
+// holds while the unit stays out of scope; a later row that classifies the
+// unit again re-admits it.
+func rootReadLeftRemoval(removal string) bool {
+	_, basis, _ := strings.Cut(removal, ";")
+	ruling, rest, ok := strings.Cut(basis, ";")
+	if !ok || !strings.HasPrefix(ruling, "census-ruling-") || !censusName.MatchString(strings.TrimPrefix(ruling, "census-ruling-")) {
+		return false
+	}
+	return rest == censusLeftMark || strings.HasPrefix(rest, censusLeftMark+";")
+}
 
 // censusAbsentMark follows the ruling in the basis of an @removed row
 // census-propose writes: the declaration must stay out of the tree
@@ -576,7 +669,7 @@ func TestPlan14RootReadCensusPropose(t *testing.T) {
 		}
 		before = rootReadOverlayFile(name)
 	}
-	got, err := rootReadProduction(root)
+	got, err := rootReadScopedShared(root)
 	if err != nil {
 		t.Fatal(err)
 	}

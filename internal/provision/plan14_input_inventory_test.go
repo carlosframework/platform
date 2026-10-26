@@ -90,7 +90,7 @@ func inputInventory(t *testing.T) rootReadInventory {
 			continue
 		}
 		seen[name] = true
-		if err := loadRootReadInventory(filepath.Join("testdata", name), &inv, len(seen) > 1); err != nil {
+		if err := loadRootReadInventory(filepath.Join("testdata", "archive", name), &inv, len(seen) > 1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -446,6 +446,35 @@ func checkInputRow(e classifiedRootRead, callers map[string]string, tests map[st
 	return failures
 }
 
+// checkInputRows checks J4's surviving rows that are in the census's scope
+// (checkInputRow) and reports every authority row: "enabled" or
+// "report-only" as before, "left-scope" for a row outside the root
+// binary's packages, which is not checked (C2).
+func checkInputRows(rows map[string]classifiedRootRead, callers map[string]string, tests map[string]bool, inScope func(key string) bool) (failures, report []string) {
+	for key, e := range rows {
+		mode := "enabled"
+		switch {
+		case !inScope(key):
+			mode = "left-scope"
+		case !inputActivationEnabled(e):
+			mode = "report-only"
+		}
+		if mode != "left-scope" {
+			failures = append(failures, checkInputRow(e, callers, tests)...)
+		}
+		if e.Class != "authority" {
+			continue
+		}
+		family, familyErr := inputFamilyFor(e)
+		if familyErr != nil {
+			family = []string{e.Task}
+		}
+		report = append(report, fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s", mode, e.File, e.Unit, strings.Join(family, "+"), callers[key], e.Basis))
+	}
+	sort.Strings(report)
+	return failures, report
+}
+
 // inputRetired reports whether a row in J4's view has been retired since
 // (claims cleanup R0): the full census chain no longer carries it and the
 // tree no longer declares the unit. A row the chain removed whose unit is
@@ -609,21 +638,17 @@ func TestPlan14RootInputInventoryCoverage(t *testing.T) {
 	})
 	failures = append(failures, liveErrs...)
 	failures = append(failures, checkInputLiveWitnesses(live, tests)...)
-	var report []string
-	for _, e := range inputSurviving(inv, retired) {
-		failures = append(failures, checkInputRow(e, callers, tests)...)
-		if e.Class == "authority" {
-			family, familyErr := inputFamilyFor(e)
-			if familyErr != nil {
-				family = []string{e.Task}
-			}
-			mode := "enabled"
-			if !inputActivationEnabled(e) {
-				mode = "report-only"
-			}
-			report = append(report, fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s", mode, e.File, e.Unit, strings.Join(family, "+"), callers[e.File+":"+e.Unit], e.Basis))
-		}
+	// Narrowed to the census's scope (C2): a row outside the root
+	// binary's packages is reported, not checked.
+	scoped, err := rootReadScopedShared(root)
+	if err != nil {
+		t.Fatal(err)
 	}
+	rowFailures, report := checkInputRows(inputSurviving(inv, retired), callers, tests, func(key string) bool {
+		_, ok := scoped.Declarations[key]
+		return ok
+	})
+	failures = append(failures, rowFailures...)
 	if declaredErr != nil {
 		t.Fatal(declaredErr)
 	}

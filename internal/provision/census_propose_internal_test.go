@@ -196,21 +196,6 @@ func TestCensusProposalRefuses(t *testing.T) {
 			claims: map[string]string{"internal/a/a.go:Wake": "x", "internal/a/z.go:Typo": "y"},
 			want:   "not a change",
 		},
-		"a new kind of read": {
-			edit: func(g *rootReadScan) {
-				change(g, "internal/a/b.go:Route", "registry:Host@5,file:Open@9", strings.Repeat("4", 64))
-			},
-			claims: map[string]string{"internal/a/b.go:Route": "opens a file"},
-			want:   "decision",
-		},
-		"a new unit": {
-			edit: func(g *rootReadScan) {
-				g.Entries = append(g.Entries, rootReadEntry{File: "internal/a/c.go", Unit: "New", Kinds: "file:Open@1", Digest: strings.Repeat("5", 64)})
-				g.Declarations["internal/a/c.go:New"] = strings.Repeat("5", 64)
-			},
-			claims: map[string]string{"internal/a/c.go:New": "opens a file"},
-			want:   "decision",
-		},
 		"a claim with a tab": {
 			edit: func(g *rootReadScan) {
 				change(g, "internal/a/a.go:Wake", "registry:Host@14,registry:DBPath@24", strings.Repeat("3", 64))

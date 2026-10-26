@@ -50,14 +50,14 @@ func TestPlan14LegacyDeclarationCannotDisappear(t *testing.T) {
 func TestPlan14MovesOverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads.tsv", &inv, false); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads.tsv", &inv, false); err != nil {
 		t.Fatal(err)
 	}
 	baseline := make(map[string]bool, len(inv.Legacy))
 	for hash := range inv.Legacy {
 		baseline[hash] = true
 	}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-moves.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-moves.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	for hash := range baseline {
@@ -74,7 +74,7 @@ func TestPlan14MergeOverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -82,7 +82,7 @@ func TestPlan14MergeOverlayPreservesLegacySeal(t *testing.T) {
 	for hash := range inv.Legacy {
 		original[hash] = true
 	}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-merge.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-merge.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	for hash := range original {
@@ -111,7 +111,7 @@ func TestPlan14Merge3OverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -122,7 +122,7 @@ func TestPlan14Merge3OverlayPreservesLegacySeal(t *testing.T) {
 	for hash := range inv.Legacy {
 		original[hash] = true
 	}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-merge3.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-merge3.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	for hash := range original {
@@ -156,12 +156,12 @@ func TestPlan14Fix4OverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	seal := rootReadLegacySeal(inv)
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-fix4.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-fix4.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
@@ -176,15 +176,15 @@ func TestPlan14Fix5OverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	seal := rootReadLegacySeal(inv)
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-fix5.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-fix5.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-fix6.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-fix6.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
@@ -200,7 +200,7 @@ func TestPlan14Zddr3OverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -211,7 +211,7 @@ func TestPlan14Zddr3OverlayPreservesLegacySeal(t *testing.T) {
 	for hash := range inv.Legacy {
 		original[hash] = true
 	}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-zddr3.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-zddr3.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	for hash := range original {
@@ -255,7 +255,7 @@ func TestPlan14Zddr4OverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -266,7 +266,7 @@ func TestPlan14Zddr4OverlayPreservesLegacySeal(t *testing.T) {
 	for hash := range inv.Legacy {
 		original[hash] = true
 	}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-zddr4.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-zddr4.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	for hash := range original {
@@ -324,7 +324,7 @@ func TestPlan14Overlay292PreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv", "plan14-root-reads-zddr4.tsv", "plan14-root-reads-reserved285.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -335,7 +335,7 @@ func TestPlan14Overlay292PreservesLegacySeal(t *testing.T) {
 	for hash := range inv.Legacy {
 		original[hash] = true
 	}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-292.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-292.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	for hash := range original {
@@ -405,7 +405,7 @@ func TestPlan14CarlosRunOverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv", "plan14-root-reads-zddr4.tsv", "plan14-root-reads-reserved285.tsv", "plan14-root-reads-292.tsv", "plan14-root-reads-census-ruling-275.tsv", "plan14-root-reads-census-ruling-owed.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -420,7 +420,7 @@ func TestPlan14CarlosRunOverlayPreservesLegacySeal(t *testing.T) {
 	for key, e := range inv.Entries {
 		before[key] = e
 	}
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-carlos-run.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-carlos-run.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	for hash := range original {
@@ -489,7 +489,7 @@ func TestPlan14SeededInstancesOverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv", "plan14-root-reads-zddr4.tsv", "plan14-root-reads-reserved285.tsv", "plan14-root-reads-292.tsv", "plan14-root-reads-census-ruling-275.tsv", "plan14-root-reads-census-ruling-owed.tsv", "plan14-root-reads-carlos-run.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -505,7 +505,7 @@ func TestPlan14SeededInstancesOverlayPreservesLegacySeal(t *testing.T) {
 		before[key] = e
 	}
 	removed := len(inv.Removed)
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-seeded-instances.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-seeded-instances.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	for hash := range original {
@@ -604,7 +604,7 @@ func TestPlan14SeedOverlayPreservesLegacySeal(t *testing.T) {
 	root := censusRoot(t)
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
 	for i, name := range []string{"plan14-root-reads.tsv", "plan14-root-reads-moves.tsv", "plan14-root-reads-merge.tsv", "plan14-root-reads-fix1.tsv", "plan14-root-reads-fix2.tsv", "plan14-root-reads-merge3.tsv", "plan14-root-reads-fix4.tsv", "plan14-root-reads-fix5.tsv", "plan14-root-reads-fix6.tsv", "plan14-root-reads-zddr3.tsv", "plan14-root-reads-hotfix281.tsv", "plan14-root-reads-zddr4.tsv", "plan14-root-reads-reserved285.tsv", "plan14-root-reads-292.tsv", "plan14-root-reads-census-ruling-275.tsv", "plan14-root-reads-census-ruling-owed.tsv", "plan14-root-reads-carlos-run.tsv", "plan14-root-reads-seeded-instances.tsv", "plan14-root-reads-hostfiles-cap-236.tsv", "plan14-root-reads-moves-overcap-cut-236.tsv"} {
-		if err := loadRootReadInventory(root+"/internal/provision/testdata/"+name, &inv, i > 0); err != nil {
+		if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/"+name, &inv, i > 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -613,7 +613,7 @@ func TestPlan14SeedOverlayPreservesLegacySeal(t *testing.T) {
 		t.Fatal(errs)
 	}
 	before := len(inv.Legacy)
-	if err := loadRootReadInventory(root+"/internal/provision/testdata/plan14-root-reads-seed.tsv", &inv, true); err != nil {
+	if err := loadRootReadInventory(root+"/internal/provision/testdata/archive/plan14-root-reads-seed.tsv", &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	if len(inv.Legacy) != before+7 {

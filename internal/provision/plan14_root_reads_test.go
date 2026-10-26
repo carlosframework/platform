@@ -34,6 +34,12 @@ type rootReadScan struct {
 	Dirs  map[string]bool
 	Files map[string]bool
 	Root  string
+	// Outside is every declaration in the tree that root does not run, in
+	// a scan narrowed to the census's scope (rootReadScope); nil in a scan
+	// of the whole tree.
+	Outside map[string]bool
+	// Externals is each non-Go file's digest (go.mod and go.sum too).
+	Externals map[string]string
 }
 
 // absent reports whether the scan proves a path (slash-relative) gone: not
@@ -206,7 +212,7 @@ func rootReadTyped(root string) (map[string]string, map[string]bool, error) {
 }
 
 func rootReadProduction(root string) (rootReadScan, error) {
-	out := rootReadScan{Coverage: map[string]string{}, Declarations: map[string]string{}, Dirs: map[string]bool{}, Files: map[string]bool{}, Root: root}
+	out := rootReadScan{Coverage: map[string]string{}, Declarations: map[string]string{}, Dirs: map[string]bool{}, Files: map[string]bool{}, Root: root, Externals: map[string]string{}}
 	typed, active, err := rootReadTyped(root)
 	if err != nil {
 		return out, err
@@ -395,6 +401,7 @@ func rootReadProduction(root string) (rootReadScan, error) {
 		sum := sha256.Sum256(body)
 		dir := filepath.ToSlash(filepath.Dir(p))
 		coverage[dir] = append(coverage[dir], p+"\x00"+hex.EncodeToString(sum[:]))
+		out.Externals[p] = hex.EncodeToString(sum[:])
 		// A shell command or unit can read data via a variable. Review the
 		// complete file as authority, rather than matching only literal /data.
 		if p != "go.mod" && p != "go.sum" {
@@ -532,6 +539,18 @@ func loadRootReadInventory(path string, inv *rootReadInventory, delta bool) erro
 				return fmt.Errorf("%s:%d: coverage", path, i+1)
 			}
 			key = "@coverage:" + col[1]
+			if col[2] == censusLeftMark {
+				// The directory left the census's scope (C2): its envelope
+				// goes; back in scope it is an envelope nobody pinned.
+				if !delta {
+					return fmt.Errorf("%s:%d: an envelope leaves scope only by an overlay", path, i+1)
+				}
+				if _, ok := inv.Coverage[col[1]]; !ok {
+					return fmt.Errorf("%s:%d: unknown envelope %s left scope", path, i+1, col[1])
+				}
+				delete(inv.Coverage, col[1])
+				break
+			}
 			if col[2] == "-" {
 				// A retired envelope (claims cleanup R0): the directory is
 				// gone, which compareRootReads checks against the scan.
@@ -683,7 +702,7 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	// here but the build cache), so it runs in parallel.
 	t.Parallel()
 	root := censusRoot(t)
-	got, err := rootReadProduction(root)
+	got, err := rootReadScopedShared(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,23 +721,49 @@ func TestPlan14RootReadCensus(t *testing.T) {
 	t.Logf("%d units, %d sites, %d source envelopes; classes %v", len(inv.Entries), sites, len(inv.Coverage), counts)
 }
 
-// rootReadChain loads the census inventory: the base file and every overlay
-// in order, each loaded only after its predecessor's seal is checked, then
-// the overlays the chain manifest lists (rootReadManifest). It returns the
-// inventory and the seal the last overlay leaves.
+// rootReadChain loads the census inventory: the base (C2's re-base,
+// census-base.tsv) under its seal, then the overlays the chain manifest
+// lists, each loaded only after its predecessor's seal is checked
+// (rootReadManifestIn). It returns the inventory and the seal the last
+// overlay leaves.
 func rootReadChain(t testing.TB, root string) (rootReadInventory, string) {
 	t.Helper()
 	return rootReadChainBefore(t, root, "")
 }
+
+// rootReadBase is the census's base since the re-base (C2): the archived
+// chain's effective inventory narrowed to code root runs, dispositions
+// unchanged (TestCensusRebaseCarriesDispositions), sealed by
+// rootReadBaseSeal.
+const rootReadBase = "internal/provision/testdata/census-base.tsv"
+
+const rootReadBaseSeal = "cde7633fb2f680b355d65b17a1e21333754c675f672178d5e80902506c83b40c"
 
 // rootReadChainBefore is rootReadChain without the manifest's last overlay
 // when that overlay is the file named last (a census-propose re-run
 // proposing against the chain before its own overlay); "" loads it all.
 func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, string) {
 	t.Helper()
+	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
+	if err := loadRootReadInventory(filepath.Join(root, rootReadBase), &inv, false); err != nil {
+		t.Fatal(err)
+	}
+	return rootReadManifestIn(t, root, "internal/provision/testdata", inv, rootReadBaseSeal, last)
+}
+
+// rootReadArchive holds the census before the re-base (C2): the old base,
+// its 117 overlays and their manifest. J4's inventory and the re-base's
+// own check (TestCensusRebaseCarriesDispositions) read it.
+const rootReadArchive = "internal/provision/testdata/archive"
+
+// rootReadArchivedChain replays the archived chain: the old base and every
+// overlay in order, each loaded only after its predecessor's seal is
+// checked, then the archived manifest's overlays.
+func rootReadArchivedChain(t testing.TB, root string) (rootReadInventory, string) {
+	t.Helper()
 	var err error
 	inv := rootReadInventory{Entries: map[string]classifiedRootRead{}, Coverage: map[string]string{}}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads.tsv"), &inv, false); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads.tsv"), &inv, false); err != nil {
 		t.Fatal(err)
 	}
 	// This is the explicitly pinned integrated variant, not a generic waiver.
@@ -727,7 +772,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	_, err = os.Stat(filepath.Join(root, "internal/host/movesheldrelease_production.go"))
 	if err == nil {
 		seal = "fddd1cfd0391db80770074c47156dca161c5618d0d92da08669aea2cc22dcf9e"
-		if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves.tsv"), &inv, true); err != nil {
+		if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-moves.tsv"), &inv, true); err != nil {
 			t.Fatal(err)
 		}
 	} else if !os.IsNotExist(err) {
@@ -736,43 +781,43 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-merge.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-merge.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "c88a37629c95dd397beeb95f5ef101438fa884ac04dc4435aa55387b897d393c"
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix1.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-fix1.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "c3351f27f6467fc33b319b36a7e64b75b2d992232f956d9c6243cc49e0c05396"
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix2.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-fix2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-merge3.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-merge3.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "65dba959f80cc47e9fd99be145ba8b24bb3b37ffaf77b47d1b9cc3e01da14b47"
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix4.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-fix4.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix5.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-fix5.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix6.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-fix6.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-zddr3.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-zddr3.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census ruling zddr3 (#272): the exec shim's accepted-legacy rows and the
@@ -781,14 +826,14 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-hotfix281.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-hotfix281.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "6da50872e15f7f396d23e5b1b2e044a73cd9e5c07d85c8e22252b0a1a5304bbd"
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-zddr4.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-zddr4.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census ruling zddr4 (zero-downtime rev 19, Gate F, #272): ten changed
@@ -798,10 +843,10 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// Census overlay reserved285 (#285): envelope-only, for the reserved-sqid
 	// skip in the account allocator and its materialization log line. No
 	// root-read unit changes, so the legacy seal above stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-reserved285.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-reserved285.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-292.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-292.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census ruling 292 (amadan #292, platform-1e, extended): the agent's
@@ -815,13 +860,13 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// clients held as method values in awsinv, alerting, host, edge and
 	// steering. No root-read unit changed or was added, so the legacy seal
 	// above stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-census-ruling-275.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-census-ruling-275.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-census-ruling-owed.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-census-ruling-owed.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census ruling owed (amadan #272, zdd-owed-items, platform-1e): a cold
@@ -841,7 +886,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// Its four instance-control rows are accepted legacy on two conditions,
 	// recorded in the overlay's header: the cmd template-equality test
 	// stays, and the cmd verb stays on refuseStagedExe.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-carlos-run.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-carlos-run.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "96e521e60dfc0b55e2bc08adbb7a7682a607a30599a8cf66e7c5689d6cf7fe5a"
@@ -858,14 +903,14 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// 2026-10-15), an extension of census ruling 292 for the seeded pre-land
 	// review's P2: doWake, cleanupFailedWake and reapUnprovenWake, accepted
 	// legacy as on main.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-seeded-instances.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-seeded-instances.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "10e024eccd584f40b64e959a105c551302585e3e14e55104fc250dae5960898a"
 	// Census overlay hostfiles-cap-236 (amadan #236): envelope-only, for
 	// hostfiles exporting its cap rule as RestorableWithinCap. No root-read
 	// unit changed or was added, so the legacy seal above stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-hostfiles-cap-236.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-hostfiles-cap-236.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
@@ -882,14 +927,14 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// no read falls back to a path-based open when a root open fails. The
 	// seal moves; the internal/host and internal/moves/archive envelopes are
 	// re-pinned.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves-overcap-cut-236.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-moves-overcap-cut-236.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "fc38db001ebd8825709a8ca9c41cc0e8f165c1b1967e5967347dc9bd3556afec"
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-seed.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-seed.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// FS-R6 preserves three legacy readers; FS-R10 re-digests the test-only S3 server. Other proposals remain unapproved.
@@ -910,7 +955,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// (the overlay's header), on the condition that revertRun.probing's
 	// re-read accepts only the probe wake's own writes; that check
 	// re-pinned revertRun.probing at the same disposition, so the seal moved.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-home-part2.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-home-part2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay fix-empty-app-key (RULING OWED, platform-1e), loaded
@@ -918,7 +963,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// family key builders refuse an empty or invalid segment, and the box
 	// shippers skip a refused app. No root-read unit changed or was added, so
 	// the seal below is home-part2's.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-fix-empty-app-key.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-fix-empty-app-key.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "5d1b9b6addf6c9964ed18b417ee5b3d0d49fd43e1acabb775e054bba4b6e314e"
@@ -929,7 +974,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// Its header says what each plan task added. The accepted-legacy rows
 	// it adds are census ruling region-ha-2a's (platform-1e), and move the
 	// seal.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-region-ha-2a.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-region-ha-2a.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "8198674d8809ef90ecebac55324bfd75e69fb3d73bc27b942f29ca2f43e3fe8d"
@@ -937,20 +982,20 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 		t.Fatal(errs)
 	}
 	// Track E precedes Part 3, which records their merged declarations.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-e.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-e.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-p3.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-p3.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-activation-tools.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-activation-tools.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay region-ha-2b (region HA spec 2, plan 2b), loaded last.
 	// Its header says what each plan task added. The rows it adds are
 	// census ruling region-ha-2b's (platform-1e); its accepted-legacy rows
 	// move the seal.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-region-ha-2b.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-region-ha-2b.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "fc584e113d0c6786bdeb3344354ae567c112c607e68f85056352545557a91b5d"
@@ -959,7 +1004,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// R1-R4): root unreachable, the verb refuses euid 0 (R1). Envelope-only:
 	// it re-pins the internal/host and root package envelopes, adds and
 	// changes no root-read unit, and the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-box-publish-record.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-box-publish-record.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-step6-artifacts (claim trial step 6: sign-policy,
@@ -967,7 +1012,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// Ruled by the controller, accepted as proposed
 	// (docs/superpowers/notes/census-proposal-claim-step6-artifacts.md). It
 	// adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step6-artifacts.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-step6-artifacts.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-step6-artifacts-fix1 (fix round 1: F1 bounded ELF
@@ -975,14 +1020,14 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// phase), loaded last, under census-ruling-claim-step6-artifacts-fix1
 	// (platform-1e, accepted as proposed). It adds no accepted-legacy row, so
 	// the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step6-artifacts-fix1.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-step6-artifacts-fix1.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-step6-artifacts-fix2 (fix round 2: F1 name caps,
 	// F5 a reserved --out file is never removed), loaded last, under
 	// census-ruling-claim-step6-artifacts-fix2 (platform-1e, accepted as
 	// proposed). It adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step6-artifacts-fix2.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-step6-artifacts-fix2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-prev-rehearsal (install-channel --policy: arm an
@@ -990,7 +1035,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// census-ruling-claim-prev-rehearsal (platform-1e, accepted as proposed;
 	// docs/superpowers/notes/census-proposal-claim-prev-rehearsal.md). It
 	// adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-prev-rehearsal.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-prev-rehearsal.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-prev-rehearsal-fix1 (fix round 1: mandatory
@@ -999,7 +1044,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// census-ruling-claim-prev-rehearsal-fix1 (platform-1e, accepted as
 	// proposed; docs/superpowers/notes/census-proposal-claim-prev-rehearsal.md,
 	// "Fix round 1"). It adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-prev-rehearsal-fix1.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-prev-rehearsal-fix1.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-prev-rehearsal-fix2 (fix round 2: carlos.prev's
@@ -1008,7 +1053,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// (platform-1e, accepted as proposed;
 	// docs/superpowers/notes/census-proposal-claim-prev-rehearsal.md,
 	// "Fix round 2"). The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-prev-rehearsal-fix2.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-prev-rehearsal-fix2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay console-invite-delivery (console invite delivery),
@@ -1020,7 +1065,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// census-ruling removal (R2); the rev3 tag rewritten to the ruling's
 	// name (R4). The ruling is the scope ruling the freeze needs, and the
 	// seal moves.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-console-invite-delivery.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-console-invite-delivery.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-untagged-pointer (install-channel --policy takes
@@ -1032,7 +1077,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// channelInstall.run and openChannelPolicy re-pinned with corrected
 	// bases at unchanged digests, sites and class F,J4, and the internal/host
 	// envelope re-pinned. It adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-untagged-pointer.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-untagged-pointer.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-untagged-pointer-fix1 (review fix round 1: a
@@ -1041,7 +1086,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// census-ruling-claim-untagged-pointer-fix1 (platform-1e, accepted as
 	// proposed; docs/superpowers/notes/census-proposal-claim-untagged-pointer.md,
 	// "Fix round 1"). The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-untagged-pointer-fix1.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-untagged-pointer-fix1.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-untagged-pointer-fix2 (Paul's copy approval
@@ -1049,7 +1094,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// Under census-ruling-claim-untagged-pointer-fix2 (platform-1e, accepted
 	// as proposed; docs/superpowers/notes/census-proposal-claim-untagged-pointer.md,
 	// "Fix round 2"). The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-untagged-pointer-fix2.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-untagged-pointer-fix2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-guard-umask (guard-arm's directories ignore the
@@ -1057,7 +1102,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// (platform-1e): RunSystemGuardArm re-pinned at its class F,J4, the new
 	// mkdirAllExact classified G,J4, and the internal/host envelope
 	// re-pinned. It adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-guard-umask.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-guard-umask.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay adopt-unit-root-pass-315 (amadan #315: a non-root agent
@@ -1066,14 +1111,14 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// class, type passConfig gains a bool, and unitServed (new) classified
 	// with processGroup, whose membership it inverts. Both envelopes
 	// re-pinned. It adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-adopt-unit-root-pass-315.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-adopt-unit-root-pass-315.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay bootstrap-carlos-follows-316 (amadan #316: system status
 	// compares bootstrap/carlos with stable's build), loaded last. Envelope
 	// only, ruled accepted by the census owner on #280. The seal
 	// stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-bootstrap-carlos-follows-316.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-bootstrap-carlos-follows-316.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "53b3cbb6f46d657ce32f49dad84dae79316c80da949ccf37273833eef5c5b2d7"
@@ -1084,7 +1129,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// (docs/superpowers/notes/census-proposal-claim-step8-readiness.md),
 	// marked rev3=census-ruling-claim-step8-readiness. It adds no accepted-legacy
 	// row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-step8-readiness.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-step8-readiness.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-empty-cohort-fix1 (fix round 1 for
@@ -1093,7 +1138,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// before the first floor read), loaded last. Ruled by platform-1e, accepted as
 	// proposed (docs/superpowers/notes/census-proposal-claim-step8-readiness.md,
 	// "Fix round 1"). It adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-empty-cohort-fix1.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-empty-cohort-fix1.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-empty-cohort-fix2 (fix round 2: the floor repair
@@ -1102,28 +1147,28 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// factored out unchanged), loaded last. Ruled by platform-1e, accepted as proposed
 	// (docs/superpowers/notes/census-proposal-claim-step8-readiness.md,
 	// "Fix round 2"). It adds no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-empty-cohort-fix2.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-empty-cohort-fix2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-rootaws-sentinel (rootaws's scrub treats its own
 	// inherited disabled-file sentinels as no override, so a guard-armed
 	// box's updater can read a candidate's version), loaded last. Envelope
 	// only, ruled by platform-1e. The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-rootaws-sentinel.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-rootaws-sentinel.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-harness-census (the migration census keeps both
 	// pointer-digest ratchets and install-control's activation lock, the
 	// deployment harness's 8.2 stops), loaded last. Ruled by platform-d8,
 	// accepted as proposed; no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-harness-census.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-harness-census.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-own-child (the generation census accepts
 	// journal-migrate's own registry child past the root-task rule, untrusted),
 	// loaded last. Ruled by platform-d8, accepted as proposed; no
 	// accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-own-child.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-own-child.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-ack-refresh (G10: the box refreshes its own
@@ -1133,7 +1178,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// census-ruling-claim-ack-refresh: Ruled by platform-d8, accepted
 	// (docs/superpowers/notes/census-proposal-claim-step8-readiness.md,
 	// "Ack refresh"); no accepted-legacy row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-ack-refresh.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-ack-refresh.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
@@ -1154,7 +1199,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// follows nothing beyond the link; 44 frozen declarations in all.
 	// OfflineStart re-pinned for a text-only helper extraction (copy gate),
 	// 2026-10-20; no read, class or behaviour change.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves-offline.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-moves-offline.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "393e7f456d8f02b2eee0c683880e5f7bf696b6ee0c87f20e5c113434065bec29"
@@ -1164,7 +1209,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// only, so a guard-armed box's updater can read a candidate's version and
 	// plan. Loaded last, under census-ruling-claim-rootaws-sentinel
 	// (platform-1c). No legacy row; the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-armed-box-updates.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-armed-box-updates.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay install-console-upgrade (claims install-console
@@ -1178,7 +1223,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// review): readConsoleSource's read moves into readConsoleSourceFile,
 	// and consoleDigest and consoleCounter.Read are new, also G,J4. No
 	// legacy row; the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-install-console-upgrade.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-install-console-upgrade.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay moves-offline-fixes (harness Run 9's defects 6 to 8 in
@@ -1193,7 +1238,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves-offline-fixes.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-moves-offline-fixes.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "826c54be9447f0a7c42386dba6be5888fc5a708bf1e5a57f2a6de6da4662a62f"
@@ -1206,7 +1251,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-console-switcher-filter.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-console-switcher-filter.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "a42b90d7a5c440ae8d94981fa3d80f46891e676ed0783574e193afc3534fef1a"
@@ -1216,7 +1261,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-scan-demand-revival.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-scan-demand-revival.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "a21dba12b0f3cd0811c624ec352d6ff5c46936ef0da1d4ce9d31cdd13cc0f262"
@@ -1230,7 +1275,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// added: runAgent and runsWorker.execute are re-pinned at their class and
 	// task, and the internal/host envelope is re-pinned. The seal moves
 	// because execute's legacy declaration was re-pinned.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-run-lifecycle-logs-325.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-run-lifecycle-logs-325.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "cf0a526b5f7c913160b1e6a76fa34c34dacd60cbacfd8019e736c2ab852399e3"
@@ -1244,7 +1289,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-design-plans-and-caps.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-design-plans-and-caps.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "4f5e0ed6adf7d6bcefdfc9ce50599a21adb06ae3e6d49cab71835e116968df17"
@@ -1262,7 +1307,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-moves-offline-precopy.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-moves-offline-precopy.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "940ed1bba8d911e0f57af83ecac253c77ba5e14dad590258e0ee03ec98ccb818"
@@ -1280,7 +1325,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-ci-speed-activator.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-ci-speed-activator.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "3737ebbd0ee87811839624724e552e0af02f63d70baaa0516a024440d848fdae"
@@ -1297,7 +1342,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-securelisten-337.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-securelisten-337.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "33a8ff46dd9fcf85664c42c42eaf01585af6c92806cb7830fa8f30fd0950c430"
@@ -1313,19 +1358,19 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// service reader's reads move into three new units at its class (E2);
 	// the deleted-exe image proof is a new root read at F,J4, as the
 	// guard's own image proof. No legacy row; the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claims-on-gate-recover.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claims-on-gate-recover.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claims-on-gate-recover-merge-main (the branch merged
 	// with main at 521c6ee9), loaded last: envelope only, internal/host
 	// re-pinned over both branches' code. The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claims-on-gate-recover-merge-main.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claims-on-gate-recover-merge-main.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-merge-main (claim-empty-cohort-done merged with
 	// main after moves-offline, 7af8815), loaded last: envelope only, the
 	// internal/host re-pin over both branches' code. The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-merge-main.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay roster-binding (design-roster-revision-holds.md rev 3
@@ -1337,20 +1382,20 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// classes, servingPriorRevision is removed, and claim-ack-refresh's
 	// productionClaimRoster.Actor row is folded in. It adds no accepted-legacy
 	// row, so the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-roster-binding.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-roster-binding.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-merge-main-2 (claim-empty-cohort-done merged with
 	// main at e0986eab), loaded last: envelope only, internal/host re-pinned
 	// over both branches' code. The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main-2.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-merge-main-2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-router-cache (the migration census keeps the
 	// agent's router update cache, harness G10 re-run 8.2), loaded last:
 	// envelope only. Ruled by platform-d8, accepted as proposed; the seal
 	// stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-router-cache.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-router-cache.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-fresh-install (harness G10, 2026-10-21: the
@@ -1362,13 +1407,13 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// reads move to claimUnitShapeCheck at the same class, and
 	// installWithWork is re-pinned at its own. Marked
 	// rev3=PROPOSED-claim-fresh-install; envelopes re-pinned; the seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-fresh-install.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-fresh-install.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-merge-main-3 (claim-empty-cohort-done merged with
 	// main at 6da1cd0f), loaded last: envelope only, internal/host and
 	// internal/hostops re-pinned over both branches' code. The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main-3.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-merge-main-3.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay claim-merge-main-4 (claim-empty-cohort-done merged with
@@ -1376,7 +1421,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// the three generation-census units both branches changed are re-pinned
 	// at E2 over the merged code, carrying both bases; internal/host
 	// re-pinned. The seal stands.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-claim-merge-main-4.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-claim-merge-main-4.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay design-fleet-internal-engines (amadan #335 plan 1: the
@@ -1394,7 +1439,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-design-fleet-internal-engines.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-design-fleet-internal-engines.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "ca73eb766db03c4820076a28e84bbf15b61135a284294feaea78ae14b9b55071"
@@ -1417,7 +1462,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-email-signin.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-email-signin.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "b25dfda5a68d2183af759b42398f79bb471749d46e68d267545647d1a2e6046b"
@@ -1430,7 +1475,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-plans-2-box-limits.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-plans-2-box-limits.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "d044224434b0b375599a076e573c7c4164e3777ae6295abf95d9d9b9ed69e482"
@@ -1443,7 +1488,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	// templates change text only; envelopes re-pinned; no read is added. The
 	// seal moves because the three templates' legacy declarations are
 	// re-pinned.
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-console-brand-name.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-console-brand-name.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "78e18e222a8178bbe16b638c5e3811b8f64c4c2664ffd6649eb4273e72fae24e"
@@ -1462,7 +1507,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-1.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-db-region-forward-1.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "fc73854854f9e75d122ebd0eacf330d126201aa9d5c4295c634cc1c204a9168d"
@@ -1483,7 +1528,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-s3-change-index.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-s3-change-index.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "e7c6062c0e1d29833edda7bd9953282a52edbb45ddbe3cd00a447ec5d61d9b8a"
@@ -1502,7 +1547,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-2.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-db-region-forward-2.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "bd4cc1909225cd574c2c609f0cd02177076ddb5c1476d9cf5e178be05acccae1"
@@ -1515,7 +1560,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-plans-3a-creation-caps.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-plans-3a-creation-caps.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "dc7dbb4f562fe31556e7ed1e09fcfb380f551b45a444e94e72662f0b202c605b"
@@ -1529,7 +1574,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-copy.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-db-region-forward-copy.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	// Census overlay static-redirects (static sites honour a _redirects
@@ -1543,7 +1588,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-static-redirects.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-static-redirects.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "65857c29501dc7676f52921bea79d08217542ecb1d775c67d20a3460c851d831"
@@ -1561,7 +1606,7 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-db-region-forward-3.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-db-region-forward-3.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "79cb56b4c7d3a8e155d1eff1902715d818fcf4c09b1d8a82921c413b116938a9"
@@ -1576,11 +1621,11 @@ func rootReadChainBefore(t testing.TB, root, last string) (rootReadInventory, st
 	if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if err = loadRootReadInventory(filepath.Join(root, "internal/provision/testdata/plan14-root-reads-wake-latency-1.tsv"), &inv, true); err != nil {
+	if err = loadRootReadInventory(filepath.Join(root, rootReadArchive+"/plan14-root-reads-wake-latency-1.tsv"), &inv, true); err != nil {
 		t.Fatal(err)
 	}
 	seal = "09e20ea4bbc534710334e632e903878656dabfb5817d4d96c6e7c56508172148"
-	return rootReadManifest(t, root, inv, seal, last)
+	return rootReadManifestIn(t, root, rootReadArchive, inv, seal, "")
 }
 
 func TestPlan14RootReadCensusRejectsDrift(t *testing.T) {
@@ -1748,13 +1793,23 @@ func checkRootReadDeclarations(scan rootReadScan, inv rootReadInventory) []strin
 		digest, exists := scan.Declarations[key]
 		current, classified := inv.Entries[key]
 		removal := inv.Removed[key]
-		if removal != "" {
+		// A unit that left scope (C2) is re-admitted by a later row that
+		// classifies it again; it is then checked as any frozen unit is.
+		if removal != "" && !(classified && rootReadLeftRemoval(removal)) {
+			// A deletion (;absent;) must stay out of the tree, inside the
+			// census's scope or outside it; only a left removal is
+			// scope-only (Astra round 3 on C2).
+			if rootReadAbsentRemoval(removal) && scan.Outside[key] {
+				exists = true
+			}
 			// Census ruling zddr3: an H3 census-ruling removal may retire a
 			// unit that is still declared only when this scan finds no read in
 			// it. The basis text is never evidence; the scan is.
 			// A removal census-propose wrote for a deleted unit holds only
 			// while the declaration stays gone (claims cleanup R0).
-			retired := exists && strings.HasPrefix(removal, "H3;census-ruling-") && !rootReadScanned(scan, key) && !rootReadAbsentRemoval(removal)
+			// A removal written for a unit that left scope holds only while
+			// it stays out of scope.
+			retired := exists && strings.HasPrefix(removal, "H3;census-ruling-") && !rootReadScanned(scan, key) && !rootReadAbsentRemoval(removal) && !rootReadLeftRemoval(removal)
 			if (exists && !retired) || classified {
 				errs = append(errs, "removed legacy declaration still present "+key)
 			}
@@ -1872,26 +1927,27 @@ func readRootReadChainManifest(path string) ([]rootReadChainLink, error) {
 	return links, nil
 }
 
-// rootReadManifest loads the manifest's overlays onto inv, each after the
-// seal before it is checked, exactly as rootReadChain loads its own. A
-// non-empty last leaves that overlay out, and only when it is the last.
-func rootReadManifest(t testing.TB, root string, inv rootReadInventory, seal, last string) (rootReadInventory, string) {
+// rootReadManifestIn loads the overlays the manifest in dir lists onto inv,
+// each after the seal before it is checked. A non-empty last leaves that
+// overlay out, and only when it is the last.
+func rootReadManifestIn(t testing.TB, root, dir string, inv rootReadInventory, seal, last string) (rootReadInventory, string) {
 	t.Helper()
-	links, err := readRootReadChainManifest(filepath.Join(root, rootReadChainManifest))
+	manifest := filepath.Join(dir, filepath.Base(rootReadChainManifest))
+	links, err := readRootReadChainManifest(filepath.Join(root, manifest))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, l := range links {
 		if last != "" && l.File == last {
 			if i != len(links)-1 {
-				t.Fatalf("%s is not the last overlay in %s: propose under a new name", last, rootReadChainManifest)
+				t.Fatalf("%s is not the last overlay in %s: propose under a new name", last, manifest)
 			}
 			break
 		}
 		if errs := checkRootReadLegacy(inv, seal); len(errs) != 0 {
 			t.Fatalf("before overlay %s: %v", l.File, errs)
 		}
-		if err := loadRootReadInventory(filepath.Join(root, "internal/provision/testdata", l.File), &inv, true); err != nil {
+		if err := loadRootReadInventory(filepath.Join(root, dir, l.File), &inv, true); err != nil {
 			t.Fatal(err)
 		}
 		seal = l.Seal
