@@ -96,6 +96,7 @@ route GET /api/cli/status/layout
 route GET /api/cli/store/approvals
 route GET /api/cli/system/antivirus
 route GET /api/cli/system/geoip
+route GET /api/cli/system/hosts-used/status
 route GET /api/cli/system/jobs/{id}
 route GET /api/cli/system/layout
 route GET /api/cli/system/pointer-digests

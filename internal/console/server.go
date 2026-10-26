@@ -902,6 +902,9 @@ type Server struct {
 	// billing is nil when billing is off (Config.Billing, plans 6a).
 	billing *billingRuntime
 
+	// hosts is the hostname history's mode, read once (hostsused.go).
+	hosts hostsHistory
+
 	// lapseBeforeConverge, when set (tests only), runs inside the account's
 	// grace pass just before the lapse converges (plans 4d, Astra finding 1).
 	lapseBeforeConverge func()

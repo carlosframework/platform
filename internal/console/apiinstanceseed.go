@@ -79,13 +79,14 @@ type seedCreate struct {
 
 // createSeedRecord writes a seed door's first record: the lifetime create
 // when the request was admitted with lifetimes on (dispatch by the unit),
-// today's create-only write otherwise.
+// today's create-only write otherwise. Both mark the hostname first
+// (hostsused.go).
 func (s *Server) createSeedRecord(ctx context.Context, c seedCreate, rec provision.Record) error {
 	if lifetimesUnit(ctx) {
 		_, err := s.createRecordWithLifetime(ctx, rec, c.lifetime)
 		return err
 	}
-	return provision.CreateRecord(ctx, s.cfg.Releases, rec)
+	return s.createRecordMarked(ctx, rec)
 }
 
 // seedCommonRefusal is both seed doors' shape rule: an ordinary instance.

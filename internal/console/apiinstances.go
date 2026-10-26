@@ -1856,7 +1856,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			rec = *created
 		}
 	default:
-		recordWriteErr = provision.CreateRecord(ctx, s.cfg.Releases, rec)
+		// The hostname history's mark for a data kind, then the
+		// create-only write (hostsused.go).
+		recordWriteErr = s.createRecordMarked(ctx, rec)
 	}
 	if err := recordWriteErr; err != nil {
 		if ref, ok := lifetimeCreateRefusal(host, err, msgLifetimeCreatePending); ok {

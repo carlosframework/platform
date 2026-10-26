@@ -105,6 +105,15 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if plan.ownerStaleETag != "" {
 		a.PrevOwnerKey = provision.RecordKey(plan.ownerAccount, plan.ownerApp, host)
 	}
+	// The hostname history (hostsused.go): a data kind marks its hostname
+	// after every check above, step 2's record read among them, and before
+	// anything is persisted. Nothing is durable yet, so a refusal leaves
+	// nothing behind.
+	if rec.DataKind() {
+		if ref := s.markForCreate(ctx, recordUse(rec)); ref != nil {
+			return nil, &hostsUsedError{*ref}
+		}
+	}
 	if err := s.store.BeginAllocation(a); err != nil {
 		return nil, fmt.Errorf("console: lifetimes: begin allocation of %s: %w", host, err)
 	}

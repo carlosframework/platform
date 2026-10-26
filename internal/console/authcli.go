@@ -1071,6 +1071,9 @@ func (s *Server) registerCLIRoutes() {
 	// Pointer digests (#253, spec §4.6): each account's emission marker and
 	// the channels still without digests. apiSystemRoller, like the update
 	// doors.
+	// The hostname history's status (nearest-region never-reuse, plan Task
+	// 4, hostsused.go): apiSystemRoller, read-only.
+	s.cliRoute("GET /api/cli/system/hosts-used/status", svcrole.Set{}, s.handleAPIHostsUsedStatus)
 	s.cliRoute("GET /api/cli/system/pointer-digests", svcrole.Set{}, s.handleAPISystemPointerDigests)
 	s.cliRoute("POST /api/cli/system/pointer-digests", svcrole.Set{}, s.handleAPISystemPointerDigests)
 }

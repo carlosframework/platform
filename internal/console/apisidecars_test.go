@@ -808,10 +808,13 @@ func TestAPISidecarStoreFailure(t *testing.T) {
 	enableSidecars(t, fx, "titogo", titoSidecarManifest())
 	u := sidecarsURL(fx, "bab", "titogo")
 
+	// An unwritable bucket now fails at the hostname history's mark, the
+	// create's first write: 503 with S2 (nearest-region never-reuse, plan
+	// Task 3), still with no store text in it.
 	fx.srv.cfg.Releases = brokenStore{fx.rel}
 	status, _, out := rawReq(t, http.MethodPost, u, token, `{"name":"bot","region":"ie"}`)
-	if status != http.StatusBadGateway {
-		t.Fatalf("create against an unwritable bucket = %d %s, want 502", status, out)
+	if status != http.StatusServiceUnavailable || ltErr(out) != msgHostUnchecked(botHost) {
+		t.Fatalf("create against an unwritable bucket = %d %s, want 503 %q", status, out, msgHostUnchecked(botHost))
 	}
 	if strings.Contains(out, "carlos-prod-secret-bucket") || strings.Contains(out, "ABC123") {
 		t.Fatalf("refusal leaks the store's error text: %s", out)

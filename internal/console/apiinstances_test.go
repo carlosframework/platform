@@ -2024,10 +2024,13 @@ func TestAPIInstanceStoreFailure(t *testing.T) {
 	enableInstances(t, fx, "titogo", titoManifest())
 	u := instancesURL(fx, "bab", "titogo")
 
+	// An unwritable bucket now fails at the hostname history's mark, the
+	// create's first write: 503 with S2 (nearest-region never-reuse, plan
+	// Task 3), still with no store text in it.
 	fx.srv.cfg.Releases = brokenStore{fx.rel}
 	status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`)
-	if status != http.StatusBadGateway {
-		t.Fatalf("create against an unwritable bucket = %d %s, want 502", status, out)
+	if status != http.StatusServiceUnavailable || ltErr(out) != msgHostUnchecked("acme.go.tito.io") {
+		t.Fatalf("create against an unwritable bucket = %d %s, want 503 %q", status, out, msgHostUnchecked("acme.go.tito.io"))
 	}
 	if strings.Contains(out, "carlos-prod-secret-bucket") || strings.Contains(out, "ABC123") {
 		t.Fatalf("refusal leaks the store's error text: %s", out)

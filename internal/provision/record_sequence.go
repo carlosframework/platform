@@ -116,7 +116,9 @@ type preparedRecord struct {
 // Legacy absent counters and no claim context retain the exact body bytes.
 // A before marked by a migration (incarnation_migrating) is refused with
 // ErrRecordMigrating unless ctx carries WithMigration of that marker; a
-// create-only write reads no before and is unaffected.
+// create-only write reads no before and is unaffected. A body whose kind
+// differs from before's is refused with ErrKindChange, except a create or a
+// tombstone (checkKindUnchanged).
 func WriteRecord(ctx context.Context, s release.Store, key string, before, body []byte, etag string) (string, uint64, error) {
 	if !IsRecordKey(key) {
 		return "", 0, ErrRecordSequence
@@ -132,6 +134,7 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 	if err != nil {
 		return "", 0, err
 	}
+	exact := bytes.Equal(before, body)
 	enabled, _ := ctx.Value(recordSequenceKey{}).(bool)
 	_, present := fields["record_seq"]
 	p, nested := ctx.Value(preparedRecordKey{}).(*preparedRecord)
@@ -152,6 +155,15 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 			return "", 0, err
 		}
 		p.body, p.seq, p.sequenced = append([]byte(nil), body...), base+1, true
+	}
+	// A record's kind is fixed at create (nearest-region never-reuse,
+	// hostsused.go): only a create ({} before) or a tombstone may differ.
+	// Checked on the exact bytes about to be written, after any sequence
+	// re-encoding, as the record's readers will decode them.
+	if len(fields) != 0 {
+		if err := checkKindUnchanged(before, body, exact); err != nil {
+			return "", 0, err
+		}
 	}
 	tag, err := s.Put(ctx, key, body, etag)
 	return tag, p.seq, err

@@ -393,9 +393,16 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	} else {
-		recordWriteErr = provision.CreateSidecarRecord(ctx, s.cfg.Releases, rec)
+		// Always the direct writer, lifetimes on or off: the hostname
+		// history's mark, then the create-only write (hostsused.go).
+		recordWriteErr = s.createSidecarMarked(ctx, rec)
 	}
 	if err := recordWriteErr; err != nil {
+		var used *hostsUsedError
+		if errors.As(err, &used) {
+			writeDoorRefusalJSON(w, r, &used.ref)
+			return
+		}
 		if errors.Is(err, release.ErrCASConflict) {
 			// A lost race against a second create for the same name, or a
 			// plain duplicate. Either way the winner's record stands.

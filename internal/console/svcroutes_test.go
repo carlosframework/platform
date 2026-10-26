@@ -291,6 +291,9 @@ var closedDoors = []string{
 	// root-signed, the same cut as the update doors.
 	"GET /api/cli/system/pointer-digests",
 	"POST /api/cli/system/pointer-digests",
+	// The hostname history's status (nearest-region never-reuse): an
+	// operator's deployment-wide view, the same cut.
+	"GET /api/cli/system/hosts-used/status",
 	// `carlos channels resign`: the console signs digests a person has
 	// confirmed. A credential never confirms on a person's behalf.
 	"POST /api/cli/apps/{account}/{app}/channels/resign",
@@ -1100,8 +1103,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 66 {
-		t.Errorf("walked %d closed doors, want all %d (and 66 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and two billing problem doors)",
+	if seen != len(closedDoors) || seen != 67 {
+		t.Errorf("walked %d closed doors, want all %d (and 67 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and two billing problem doors)",
 			seen, len(closedDoors))
 	}
 }

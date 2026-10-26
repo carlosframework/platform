@@ -51,7 +51,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "box", "group", "install-channel", "join", "host-env", "db-worker", "help", "-h", "--help":
+	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "join", "host-env", "db-worker", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -94,6 +94,8 @@ func runSystem(args []string) {
 		runSystemLegacyRoutesVerb(rest)
 	case "lifetimes":
 		runSystemLifetimesVerb(rest)
+	case "hosts-used":
+		runSystemHostsUsedVerb(rest)
 	case "box":
 		runSystemBoxVerb(rest)
 	case "group":
@@ -146,6 +148,7 @@ func systemUsage() {
        carlos system seeds-floor publish --min-release <release>
        carlos system legacy-routes assign --name <name> --to <account>/<app>
        carlos system lifetimes cutover [--no-wait]
+       carlos system hosts-used status
        carlos system box role <box> <default|legacy|platform>
        carlos system box publish-record
        carlos system group role <region> <default|legacy>
@@ -169,6 +172,9 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
   lifetimes cutover [--no-wait]
             switch a console without host claims onto instance lifetimes,
             once, after the old console has stopped. Waits until they are on
+  hosts-used status
+            the hostname history: its mode, how many hostnames it has
+            recorded, and the instance creates and deletes still settling
   box role <box> <default|legacy|platform>
             whether new instances may be placed on a box. A legacy or
             platform box keeps the instances it has and takes no new ones

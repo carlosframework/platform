@@ -101,7 +101,11 @@ func (e *lifetimeAppError) Unwrap() error { return e.Err }
 func lifetimeCreateRefusal(host string, err error, pendingMsg string) (*doorRefusal, bool) {
 	var held *hostHeldError
 	var app *lifetimeAppError
+	var used *hostsUsedError
 	switch {
+	case errors.As(err, &used):
+		// The hostname history's refusal (hostsused.go), lifetimes on or off.
+		return &used.ref, true
 	case errors.As(err, &held):
 		return &doorRefusal{http.StatusConflict, hostHeldSentence(host, held.Hold)}, true
 	case errors.Is(err, errLifetimeSettling):

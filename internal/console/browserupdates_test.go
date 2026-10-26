@@ -153,6 +153,26 @@ func (fx *pageFx) setRecordSettings(host string, edit func(*provision.Record)) {
 	}
 }
 
+// recreateRecord replaces host's record with an edited copy created afresh,
+// for a fixture whose record must be born another kind: an in-place write
+// cannot change a record's kind (provision.ErrKindChange).
+func (fx *pageFx) recreateRecord(host string, edit func(*provision.Record)) {
+	fx.t.Helper()
+	ctx := context.Background()
+	rec, _, err := provision.GetRecordETag(ctx, fx.rel, fx.sqid, "kass", host)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	edit(rec)
+	rec.RecordSeq = 0
+	if err := fx.rel.Delete(ctx, provision.RecordKey(fx.sqid, "kass", host)); err != nil {
+		fx.t.Fatal(err)
+	}
+	if err := provision.CreateRecord(ctx, fx.rel, *rec); err != nil {
+		fx.t.Fatal(err)
+	}
+}
+
 func (fx *pageFx) setRecordUpdates(host, updates string) {
 	fx.setRecordSettings(host, func(r *provision.Record) { r.Updates = updates })
 }
@@ -296,7 +316,7 @@ func TestUpdatesSectionForANamedUnit(t *testing.T) {
 func TestUpdatesSectionForANamedUnitService(t *testing.T) {
 	fx := updatesPageFixture(t)
 	fx.grant("updates", "major", "pin")
-	fx.setRecordSettings(heldHost, func(r *provision.Record) { r.Kind, r.Unit, r.Addr = "service", "console.service", "127.0.0.1:8080" })
+	fx.recreateRecord(heldHost, func(r *provision.Record) { r.Kind, r.Unit, r.Addr = "service", "console.service", "127.0.0.1:8080" })
 	c := signInPaul(t, fx.consoleFixture)
 	code, body := fx.getPage(c, fx.u("/apps/kass/instances/"+heldHost))
 	sec := updatesSection(body)
@@ -309,7 +329,7 @@ func TestUpdatesSectionForANamedUnitService(t *testing.T) {
 // R12: a record of another kind shows no Updates section at all.
 func TestUpdatesSectionIsAbsentForOtherKinds(t *testing.T) {
 	fx := updatesPageFixture(t)
-	fx.setRecordSettings(heldHost, func(r *provision.Record) { r.Kind, r.Addr = "service", "127.0.0.1:8080" })
+	fx.recreateRecord(heldHost, func(r *provision.Record) { r.Kind, r.Addr = "service", "127.0.0.1:8080" })
 	c := signInPaul(t, fx.consoleFixture)
 	code, body := fx.getPage(c, fx.u("/apps/kass/instances/"+heldHost))
 	if code != http.StatusOK || updatesSection(body) != "" {
