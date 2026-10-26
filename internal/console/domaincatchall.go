@@ -354,7 +354,7 @@ func (s *Server) catchallListItems(ctx context.Context, acct *Account, app strin
 // catch-all's own row (detachable, by typing "*.<parent>") and one row per
 // derived name, which is not.
 func (s *Server) catchallDomainViews(ctx context.Context, acct *Account, app string, c domains.Claim, claimed map[string]bool, readings map[string]status.AliasReading, warm map[string]*certwarm.Record, now time.Time) []DomainView {
-	items := s.catchallListItems(ctx, acct, app, c, claimed, readings, warm, s.dnsTargets(), now)
+	items := s.catchallListItems(ctx, acct, app, c, claimed, readings, warm, s.dnsTargets(ctx), now)
 	out := make([]DomainView, 0, len(items))
 	for _, it := range items {
 		dv := DomainView{Domain: it.Host, Guidance: it.Guidance, State: it.State, Reason: it.Reason, Detail: it.Detail}

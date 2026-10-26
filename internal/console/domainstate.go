@@ -268,7 +268,7 @@ type deploymentCapability struct {
 }
 
 func (s *Server) domainCapability(ctx context.Context, acct, app string) deploymentCapability {
-	t := s.dnsTargets()
+	t := s.dnsTargets(ctx)
 	features, setAt := s.appFeatures(ctx, acct, app)
 	return deploymentCapability{
 		ManagedDomains: true,

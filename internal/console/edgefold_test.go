@@ -20,7 +20,7 @@ func TestDNSTargetsUnionsTheConfiguredListWithTheFold(t *testing.T) {
 		cfg:         Config{EdgeIPs: []string{"203.0.113.7"}},
 		foldEdgeIPs: func(context.Context) []string { return []string{"198.51.100.9", "203.0.113.7"} },
 	}
-	got := s.dnsTargets()
+	got := s.dnsTargets(context.Background())
 	if !reflect.DeepEqual(got.EdgeIPs, []string{"203.0.113.7", "198.51.100.9"}) {
 		t.Fatalf("EdgeIPs = %v, want the configured list first, then the fold's extras, deduped", got.EdgeIPs)
 	}
@@ -37,7 +37,7 @@ func TestEdgeFoldIsCachedForTheTTL(t *testing.T) {
 		return []string{"198.51.100.9"}
 	}}
 	for i := 0; i < 5; i++ {
-		s.dnsTargets()
+		s.dnsTargets(context.Background())
 	}
 	if folds != 1 {
 		t.Fatalf("folded %d times inside the TTL, want 1", folds)
@@ -48,7 +48,7 @@ func TestEdgeFoldIsCachedForTheTTL(t *testing.T) {
 	s.edgeFold.mu.Lock()
 	s.edgeFold.at = time.Now().Add(-edgeFoldTTL - time.Second)
 	s.edgeFold.mu.Unlock()
-	if got := s.dnsTargets(); folds != 2 || len(got.EdgeIPs) != 1 {
+	if got := s.dnsTargets(context.Background()); folds != 2 || len(got.EdgeIPs) != 1 {
 		t.Fatalf("after the TTL: folds = %d, EdgeIPs = %v, want a refold", folds, got.EdgeIPs)
 	}
 }
@@ -68,13 +68,13 @@ func TestEdgeFoldKeepsTheLastAnswerWhenAFoldFails(t *testing.T) {
 		}
 		return nil // the store is down
 	}}
-	if got := s.dnsTargets(); len(got.EdgeIPs) != 1 {
+	if got := s.dnsTargets(context.Background()); len(got.EdgeIPs) != 1 {
 		t.Fatalf("first fold: EdgeIPs = %v", got.EdgeIPs)
 	}
 	s.edgeFold.mu.Lock()
 	s.edgeFold.at = time.Now().Add(-edgeFoldTTL - time.Second)
 	s.edgeFold.mu.Unlock()
-	got := s.dnsTargets()
+	got := s.dnsTargets(context.Background())
 	if folds != 2 {
 		t.Fatalf("folds = %d, want the stale entry to have been retried", folds)
 	}
@@ -84,7 +84,7 @@ func TestEdgeFoldKeepsTheLastAnswerWhenAFoldFails(t *testing.T) {
 	// And the failed attempt still moved the clock: a console whose bucket is
 	// down must not refold on every request of every listing.
 	before := folds
-	s.dnsTargets()
+	s.dnsTargets(context.Background())
 	if folds != before {
 		t.Fatalf("folds = %d, want the failed attempt to still hold off for the TTL", folds)
 	}
@@ -103,7 +103,7 @@ func TestRealEdgeFoldReadsTheDeploymentsEdgesFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{cfg: Config{EdgeIPs: []string{"203.0.113.7"}, Releases: store}}
-	if got := s.dnsTargets(); !reflect.DeepEqual(got.EdgeIPs, []string{"203.0.113.7", "198.51.100.9"}) {
+	if got := s.dnsTargets(context.Background()); !reflect.DeepEqual(got.EdgeIPs, []string{"203.0.113.7", "198.51.100.9"}) {
 		t.Fatalf("EdgeIPs = %v, want the configured address plus the folded one", got.EdgeIPs)
 	}
 }
@@ -113,7 +113,37 @@ func TestRealEdgeFoldReadsTheDeploymentsEdgesFiles(t *testing.T) {
 // emptying the guidance.
 func TestRealEdgeFoldWithNoStoreDegradesToTheConfiguredList(t *testing.T) {
 	s := &Server{cfg: Config{EdgeIPs: []string{"203.0.113.7"}}}
-	if got := s.dnsTargets(); !reflect.DeepEqual(got.EdgeIPs, []string{"203.0.113.7"}) {
+	if got := s.dnsTargets(context.Background()); !reflect.DeepEqual(got.EdgeIPs, []string{"203.0.113.7"}) {
 		t.Fatalf("EdgeIPs = %v, want the configured list", got.EdgeIPs)
+	}
+}
+
+type edgeFoldCtxKey struct{}
+
+// A page waits for the fold refresh it triggers, so the refresh carries
+// the page's context values (the perf middleware attributes its S3 calls
+// by them) but not its cancellation: the fold fills a shared cache, and a
+// caller that has given up must not cut it short.
+func TestEdgeFoldCarriesTheCallersValuesNotItsCancellation(t *testing.T) {
+	var gotValue any
+	var gotErr error
+	var gotDeadline bool
+	s := &Server{foldEdgeIPs: func(ctx context.Context) []string {
+		gotValue, gotErr = ctx.Value(edgeFoldCtxKey{}), ctx.Err()
+		dl, ok := ctx.Deadline()
+		gotDeadline = ok && time.Until(dl) <= edgeFoldTimeout
+		return []string{"198.51.100.9"}
+	}}
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), edgeFoldCtxKey{}, "page"))
+	cancel()
+	s.dnsTargets(ctx)
+	if gotValue != "page" {
+		t.Errorf("fold saw value %v, want the caller's", gotValue)
+	}
+	if gotErr != nil {
+		t.Errorf("fold context err = %v, want the caller's cancellation dropped", gotErr)
+	}
+	if !gotDeadline {
+		t.Errorf("fold context has no edgeFoldTimeout deadline")
 	}
 }

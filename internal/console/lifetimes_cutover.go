@@ -350,12 +350,13 @@ func lifetimesMutating(method string) bool {
 	return true
 }
 
-// serveAdmitted runs the mux under the request's admitted unit: refused with
-// a 503 when the gate is closed to it, ended when the handler returns unless
-// a detached continuation took it over.
+// serveAdmitted runs the mux, through the perf middleware (s.handler),
+// under the request's admitted unit: refused with a 503 when the gate is
+// closed to it, ended when the handler returns unless a detached
+// continuation took it over.
 func (s *Server) serveAdmitted(w http.ResponseWriter, r *http.Request) {
 	if !s.lifetimesGoverned() || lifetimesExempt(r.URL.Path) {
-		s.mux.ServeHTTP(w, r)
+		s.handler.ServeHTTP(w, r)
 		return
 	}
 	u, ok, why := s.lifetimesAdmit(r.Context(), lifetimesMutating(r.Method))
@@ -373,7 +374,7 @@ func (s *Server) serveAdmitted(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	ctx := context.WithValue(s.recordCtx(r.Context(), u), admittedUnitKey{}, u)
-	s.mux.ServeHTTP(w, r.WithContext(ctx))
+	s.handler.ServeHTTP(w, r.WithContext(ctx))
 }
 
 // lifetimesIteration is one worker iteration as a unit: admitted (mutating

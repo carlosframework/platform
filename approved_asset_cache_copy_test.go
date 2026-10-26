@@ -55,12 +55,18 @@ var assetCacheCopyBuilt = []string{
 	"EAC-25",
 }
 
-// assetCacheBuiltRows turns built entries into the rows to check: one per
-// entry, its file replaced by the entry's "@path" if it has one, and the
-// record's \n and \t (a cell holds one line) turned into the real characters.
-// It also reports an entry named twice, and (checkRunBuilt) an id with no row
-// or a row that is not approved.
+// assetCacheBuiltRows is entryBuiltRows for assetCacheCopyBuilt.
 func assetCacheBuiltRows(rows []copyRow, entries []string) ([]copyRow, []string) {
+	return entryBuiltRows(rows, entries, "assetCacheCopyBuilt")
+}
+
+// entryBuiltRows turns built entries into the rows to check: one per entry,
+// its file replaced by the entry's "@path" if it has one, and the record's \n
+// and \t (a cell holds one line) turned into the real characters. It also
+// reports an entry named twice (as "<listName> names <entry> twice"), and
+// (checkRunBuilt) an id with no row or a row that is not approved. The edge
+// asset cache and console perf copy gates both build their checks on it.
+func entryBuiltRows(rows []copyRow, entries []string, listName string) ([]copyRow, []string) {
 	byID := map[string]copyRow{}
 	for _, r := range rows {
 		byID[r.ID] = r
@@ -71,7 +77,7 @@ func assetCacheBuiltRows(rows []copyRow, entries []string) ([]copyRow, []string)
 	seenEntry, seenID := map[string]bool{}, map[string]bool{}
 	for _, e := range entries {
 		if seenEntry[e] {
-			problems = append(problems, "assetCacheCopyBuilt names "+e+" twice")
+			problems = append(problems, listName+" names "+e+" twice")
 			continue
 		}
 		seenEntry[e] = true

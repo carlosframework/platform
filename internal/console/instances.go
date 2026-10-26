@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/carlosframework/platform/internal/perf"
 )
 
 const (
@@ -52,7 +54,9 @@ type InstanceReport struct {
 // instanceFetcher polls apps for their reports through their public hosts,
 // caching per host so page reloads don't drum on tenants.
 type instanceFetcher struct {
-	client  *http.Client
+	// client is the app-host client wrapped by perf.TimeDoer: each fetch
+	// is a "box" span and count on the page that asked.
+	client  perf.Doer
 	scheme  string
 	timeout time.Duration
 
@@ -65,7 +69,10 @@ type instanceCacheEntry struct {
 	fetched time.Time
 }
 
-func newInstanceFetcher(client *http.Client, scheme string) *instanceFetcher {
+// newInstanceFetcher builds the fetcher over client (nil is a plain client
+// with the fetch timeout). It reads s.perf, so NewServer calls it once that
+// is set.
+func (s *Server) newInstanceFetcher(client *http.Client, scheme string) *instanceFetcher {
 	if client == nil {
 		client = &http.Client{Timeout: instancesTimeout}
 	}
@@ -73,7 +80,7 @@ func newInstanceFetcher(client *http.Client, scheme string) *instanceFetcher {
 		scheme = "https"
 	}
 	return &instanceFetcher{
-		client:  client,
+		client:  perf.TimeDoer(client, "box", s.perf),
 		scheme:  scheme,
 		timeout: instancesTimeout,
 		cache:   map[string]instanceCacheEntry{},

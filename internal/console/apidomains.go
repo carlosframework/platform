@@ -1149,7 +1149,7 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 	warm := warmRecords(ctx, s.cfg.Releases)
 	// Read ONCE per call, not per claim: dnsTargets folds the deployment's
 	// edge set, and a per-claim read would refold it for every hostname.
-	targets := s.dnsTargets()
+	targets := s.dnsTargets(ctx)
 	// This app's claims, host-sorted BEFORE the loop below — not just for
 	// the answer's own stable order (the Store.List contract makes no
 	// promise, and a terminal listing that shuffles between calls reads as
@@ -1297,7 +1297,7 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now()
 		items := s.catchallListItems(ctx, acct, app, *mine, claimed, aliasReadings(ctx, s.cfg.Releases, now),
-			warmRecords(ctx, s.cfg.Releases), s.dnsTargets(), now)
+			warmRecords(ctx, s.cfg.Releases), s.dnsTargets(ctx), now)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"domain": items[0], "derived": items[1:],
 			"deployment": s.domainCapability(ctx, acct.Sqid, app), "paths": map[string]string{},
@@ -1333,7 +1333,7 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domain": s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now),
-			warmRecord(ctx, s.cfg.Releases, c.Host), s.dnsTargets(), now,
+			warmRecord(ctx, s.cfg.Releases, c.Host), s.dnsTargets(ctx), now,
 			c.Wildcard && s.delegationZone != ""),
 		"deployment": s.domainCapability(ctx, acct.Sqid, app),
 		// The prefix map as PUBLISHED, and this is the only surface that

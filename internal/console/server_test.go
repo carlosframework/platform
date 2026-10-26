@@ -19,8 +19,10 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/s3fake"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -54,12 +56,57 @@ func newConsoleFixtureKeyed(t *testing.T, withKey bool) *consoleFixture {
 // nil, instead of the fixture's seeded DirStore.
 func newConsoleFixtureOn(t *testing.T, withKey bool, rel release.Store) *consoleFixture {
 	t.Helper()
+	return newConsoleFixtureWith(t, consoleFixtureOptions{WithKey: withKey, Releases: rel})
+}
+
+// consoleFixtureOptions are newConsoleFixtureWith's choices. The zero
+// value is newConsoleFixtureKeyed(t, false).
+type consoleFixtureOptions struct {
+	// WithKey gives the console the channel signing key; false is the
+	// read-only deployment shape.
+	WithKey bool
+	// Releases, when not nil, replaces the fixture's seeded DirStore. A
+	// test that needs a real S3 store (TestDBForwardMinio) passes its own;
+	// the fixture's seeded releases are then absent, which those tests do
+	// not read. Not with S3.
+	Releases release.Store
+	// WrapReleases, when set, wraps the store NewServer is given (after S3
+	// is applied). fx.rel stays the unwrapped store.
+	WrapReleases func(release.Store) release.Store
+	// AppClient is Config.AppClient, the app-host client (nil: NewServer's).
+	AppClient *http.Client
+	// S3, when set, puts the console on a real release.S3Store talking to
+	// an s3fake over the fixture's seeded DirStore, and attaches the fake
+	// to S3. Seeding and fx.rel stay on the DirStore, so they are free and
+	// uncounted. The store is NewDeploymentS3Store's (change index on, as
+	// production), configured through the environment with t.Setenv, so
+	// such a test is never parallel; its client is timed by TimeS3Store
+	// into the server's own recorder (Config.Perf).
+	S3 *perfLatency
+	// Wrap, when set, wraps the console's handler under the httptest
+	// listener: the perf walk's in-flight counter, which must see each
+	// handler return before the next request is timed.
+	Wrap func(http.Handler) http.Handler
+}
+
+// newConsoleFixtureWith builds the fixture o describes.
+func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixture {
+	t.Helper()
 	regPath, relStore, priv, pub := buildFixtures(t)
-	// A test that needs a real S3 store (TestDBForwardMinio) passes its own;
-	// the fixture's seeded releases are then absent, which those tests do not
-	// read.
-	if rel != nil {
-		relStore = rel
+	if o.Releases != nil {
+		if o.S3 != nil {
+			t.Fatal("newConsoleFixtureWith: Releases and S3 are exclusive")
+		}
+		relStore = o.Releases
+	}
+	served := relStore
+	var rec *perf.Recorder
+	if o.S3 != nil {
+		rec = new(perf.Recorder)
+		served = fixtureS3Store(t, relStore, o.S3, rec)
+	}
+	if o.WrapReleases != nil {
+		served = o.WrapReleases(served)
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
 	if err != nil {
@@ -70,19 +117,25 @@ func newConsoleFixtureOn(t *testing.T, withKey bool, rel release.Store) *console
 	// The origin must equal the listener's URL, which only exists after the
 	// listener does — hence the indirection.
 	var srv *Server
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		srv.ServeHTTP(w, r)
-	}))
+	})
+	if o.Wrap != nil {
+		h = o.Wrap(h)
+	}
+	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
 	cfg := Config{
 		Origin:     ts.URL,
 		Keymail:    fk.srv.URL,
 		Registry:   regPath,
-		Releases:   relStore,
+		Releases:   served,
 		ReleasePub: pub,
 		AppScheme:  "http", // instance polls reach httptest apps, not TLS
+		AppClient:  o.AppClient,
+		Perf:       rec,
 	}
-	if withKey {
+	if o.WithKey {
 		cfg.Key = priv
 	}
 	srv, err = NewServer(cfg, st)
@@ -102,6 +155,36 @@ func newConsoleFixtureOn(t *testing.T, withKey bool, rel release.Store) *console
 	}
 	return &consoleFixture{ts: ts, srv: srv, st: st, fk: fk, rel: relStore, regPath: regPath,
 		priv: priv, pub: pub, sqid: release.OpsAccount}
+}
+
+// fixtureS3Store starts an s3fake over seeded's DirStore, attaches it to
+// lat, and returns the production deployment store pointed at it, timed
+// into rec.
+func fixtureS3Store(t *testing.T, seeded release.Store, lat *perfLatency, rec *perf.Recorder) release.Store {
+	t.Helper()
+	ds, ok := seeded.(*deletableStore)
+	if !ok {
+		t.Fatalf("fixture store is %T, want the seeded *deletableStore", seeded)
+	}
+	dir, ok := ds.Store.(*release.DirStore)
+	if !ok {
+		t.Fatalf("fixture store wraps %T, want *release.DirStore", ds.Store)
+	}
+	lat.fake = s3fake.New(dir)
+	lat.fake.ListFrom(ds.root) // list from the directory, not by walking the whole bucket each time
+	lat.Enable(lat.on.Load())  // apply the delay to the fake already attached
+	fake := httptest.NewServer(lat.fake)
+	t.Cleanup(fake.Close)
+	t.Setenv("CARLOS_S3_ENDPOINT", fake.URL)
+	t.Setenv("AWS_ACCESS_KEY_ID", "fixture")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	s, err := release.NewDeploymentS3Store(context.Background(), "carlos-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return TimeS3Store(s, rec)
 }
 
 // path is a path under the fixture's account, and u is its full URL — every

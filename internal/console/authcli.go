@@ -1431,11 +1431,7 @@ type cliPage struct {
 
 func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cliPage) {
 	s.chrome(&p.page)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	if err := templates.ExecuteTemplate(w, name, p); err != nil {
-		log.Printf("console: render %s: %v", name, err)
-	}
+	_ = s.writeTemplate(w, status, name, p)
 }
 
 // handleCLIApprovePage is where the printed link lands. A signed-out visitor

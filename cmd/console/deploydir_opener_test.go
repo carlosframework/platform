@@ -13,7 +13,7 @@ func TestDeployDirOpenerBumpsScopedKey(t *testing.T) {
 	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 	t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
 	ctx := context.Background()
-	s := openStore()
+	s := openStore(nil)
 	if _, err := s.Put(ctx, "accounts/shop/manifest.json", []byte("{}"), ""); err != nil {
 		t.Fatal(err)
 	}

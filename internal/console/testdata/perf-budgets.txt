@@ -1,0 +1,63 @@
+# Console perf budgets. One record per line; blank lines and comments are
+# ignored. Read by the perf walk (perfbudgets_test.go).
+#
+#   <screen> over: <reason>        known slow today; measured and printed, never
+#                                  failed; plan 2 deletes the record
+#   <screen> calls <n>: <reason>   this screen may make n remote calls on a
+#                                  warm-cache GET (n >= 1)
+#   <screen> deferred: <reason>    a deferred-part endpoint: timed and printed,
+#                                  exempt from 150 ms and the call count
+#   <screen> skip: <reason>        not requested (a POST-only door that answers
+#                                  GET with the gate's 404, a JSON door)
+#
+# <screen> is the registered pattern verbatim: "GET /a/{sqid}/apps/{app}" (an
+# upper-case method, a space, the path) or "/fleet/architecture" (a method-less
+# registration). Every record needs a reason after the colon. A screen may
+# appear once.
+#
+# A # starts a comment that runs to the end of the line, so a reason cannot
+# contain one: name a discussion as "discussion 404", not "#404". A comment
+# after an empty reason does not make a reason.
+
+# Not requested: no fixture can drive these honestly.
+GET /auth/callback skip: needs a live OAuth state and makes a token POST to Keymail
+GET /auth/stepup/callback skip: needs a live OAuth state and makes a token POST to Keymail
+GET /auth/cli/whoami skip: a bearer-token JSON door, not a screen; timed in production
+/fleet/architecture/refresh skip: POST-only door; a GET answers 404 on its first line by design (archpage.go)
+/fleet/economics/bill skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
+/fleet/economics/scenarios skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
+/fleet/economics/tier skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
+
+# Deferred parts: timed and printed, exempt from 150 ms and the call count.
+GET /a/{sqid}/apps/{app}/logs/data deferred: deferred part (the Logs tab's data endpoint)
+
+# Known slow today (measured 2026-10-26, with 25 ms per S3 request and 40 ms
+# per app-host call). Plan 2 deletes these. "the app-tab frame" is what every
+# app tab reads before its own part: the account manifest, the production
+# flag, the pipeline, and a listing plus one read per channel (7 S3 calls).
+/fleet/architecture over: reads economics/active.json, infra/inventory.json and status/fleet.json, and lists and reads every box report (8 S3 calls warm)
+GET /a/{sqid}/apps/{app} over: Overview is the app-tab frame plus a second pipeline read, the release listing, every manifest and every box report (16 S3 calls warm); cold, also every box's metrics hours for two days (about 110)
+GET /a/{sqid}/apps/{app}/account-review over: the app-tab frame (7 S3 calls warm)
+GET /a/{sqid}/apps/{app}/activity over: the app-tab frame (7 S3 calls warm)
+GET /a/{sqid}/apps/{app}/analytics over: the app-tab frame plus both telemetry settings and the analytics day listing and reads (11 S3 calls warm)
+GET /a/{sqid}/apps/{app}/availability over: the app-tab frame plus both telemetry settings and three listings and a read each for the log and error chunks (17 S3 calls warm)
+GET /a/{sqid}/apps/{app}/deployments over: the app-tab frame plus a second pipeline read (8 S3 calls warm)
+GET /a/{sqid}/apps/{app}/errors over: the app-tab frame plus both telemetry settings and three listings and a read each for the log and error chunks (17 S3 calls warm)
+GET /a/{sqid}/apps/{app}/instances over: the app-tab frame plus instances.json, and every edges file and box report listed and read twice (24 S3 calls warm)
+GET /a/{sqid}/apps/{app}/instances/{host} over: the app-tab frame plus the instance record, and the box reports and the fleet box reports listed and read three times (31 S3 calls warm)
+GET /a/{sqid}/apps/{app}/logs over: the app-tab frame plus a listing and a read of every instance record and three listings for the log chunks (15 S3 calls warm)
+GET /a/{sqid}/apps/{app}/pipeline over: the app-tab frame plus a second pipeline read (8 S3 calls warm)
+GET /a/{sqid}/apps/{app}/releases over: the app-tab frame plus the release and tag listings, every manifest, retention and instances.json (13 S3 calls warm, up to 21)
+GET /a/{sqid}/apps/{app}/settings over: populateAppSettings builds every section: each environment and its store read twice, every instance record, the domain claims, cert-warm records, every box report and a listing of every key under the app (34 S3 calls warm)
+GET /a/{sqid}/apps/{app}/settings/{section} over: every section is built whichever one is shown, as on the general section (34 S3 calls warm; the pipeline section 8)
+GET /a/{sqid}/fleet over: reads status/fleet.json and lists and reads each customer fleet's box reports (3 S3 calls warm)
+GET /a/{sqid}/fleets/{fleet} over: lists and reads the fleet's box reports (2 S3 calls warm)
+GET /a/{sqid}/plan/keep over: the lapse inventory lists every app's instance records and reads each one, lists every app's sidecar records, and lists the domain claims (8 S3 calls warm for two apps and three instances, median 209 ms; it grows with the account)
+GET /a/{sqid}/settings over: reads the account and app telemetry settings and the storage entitlement (3 S3 calls warm)
+GET /a/{sqid}/trash over: reads each trashed app's deleted.json marker (1 S3 call warm per app)
+GET /a/{sqid}/{$} over: the account home lists and reads every app's channels and its production flag (5 S3 calls warm)
+GET /fleet over: lists and reads every box report, reads status/fleet.json, and lists and reads the storage entitlements (8 S3 calls warm)
+GET /fleet/economics over: the cold view sweeps usage for every day of the period (about 160 S3 calls, over 4 s); warm views come from the 60 s cache
+GET /fleet/economics/accounts over: shares /fleet/economics's sweep cache, so its own cold view is that same sweep
+GET /fleet/metrics over: a cold view reads every box's metrics hours for two days (about 100 S3 calls, 170 ms); warm views are cached, and in the walk the app pages before it fill that cache until perfColdReset clears it
+GET /fleet/store over: lists the storage entitlements and the storage usage days and reads each pending application (3 S3 calls warm)

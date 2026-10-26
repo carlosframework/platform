@@ -733,7 +733,7 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 			}
 			continue
 		}
-		dv := claimDomainView(c.Host, s.dnsTargets())
+		dv := claimDomainView(c.Host, s.dnsTargets(ctx))
 		dv.State, dv.Reason, dv.Detail = state(c)
 		if c.Pending {
 			// The proof comes first: until it is published nothing else on

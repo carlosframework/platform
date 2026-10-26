@@ -180,7 +180,7 @@ func TestAssemble(t *testing.T) {
 	if err := release.SetProduction(context.Background(), store, priv, release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +236,7 @@ func TestAssembleCanaries(t *testing.T) {
 		Status: "ready", App: "kass", Channel: "canary/x", Canary: true}); err != nil {
 		t.Fatal(err)
 	}
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestAssembleCanaries(t *testing.T) {
 
 func TestAssembleFiltersToGivenApps(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestAssembleFiltersToGivenApps(t *testing.T) {
 
 func TestAssembleEmptyAppStillListed(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"ghost", "kass"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"ghost", "kass"}, DNSTargets{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestAssembleDegradesBadChannel(t *testing.T) {
 	if _, err := store.Put(context.Background(), release.ChannelKey(release.OpsAccount, "kass", "beta"), []byte("not a signed pointer"), ""); err != nil {
 		t.Fatal(err)
 	}
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
 	if err != nil {
 		t.Fatalf("Assemble must not fail on a bad channel: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestAssembleCarriesProcessOwnership(t *testing.T) {
 		Unit: "titogo@demo.service", Backing: registry.BackingUnit, Provisioned: true}); err != nil {
 		t.Fatal(err)
 	}
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"kass"}, DNSTargets{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +366,7 @@ func TestMismatchListsRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchlist"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"mismatchlist"}, DNSTargets{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func TestMismatchAllRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchall"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"mismatchall"}, DNSTargets{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +433,7 @@ func TestMismatchIgnoresPlatformRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchplatform"}, DNSTargets{})
+	views, err := Assemble(context.Background(), regPath, store, pub, release.OpsAccount, []string{"mismatchplatform"}, DNSTargets{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +451,7 @@ func TestMismatchIgnoresPlatformRoutes(t *testing.T) {
 
 func TestVersionsNewestFirst(t *testing.T) {
 	_, store, _, _ := buildFixtures(t)
-	vs, err := Versions(store, release.OpsAccount, "kass")
+	vs, err := Versions(context.Background(), store, release.OpsAccount, "kass")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +471,7 @@ func TestVersionsDegradesBadManifest(t *testing.T) {
 	if _, err := store.Put(context.Background(), release.ManifestKey(release.OpsAccount, "kass", "v3"), []byte("junk"), ""); err != nil {
 		t.Fatal(err)
 	}
-	vs, err := Versions(store, release.OpsAccount, "kass")
+	vs, err := Versions(context.Background(), store, release.OpsAccount, "kass")
 	if err != nil {
 		t.Fatalf("Versions must not fail on one bad manifest: %v", err)
 	}
@@ -545,7 +545,7 @@ func TestVersionsBoundsManifestReads(t *testing.T) {
 		shipAt(t, store, dir, fmt.Sprintf("v%02d", i), base.Add(time.Duration(shipped-i)*time.Minute))
 	}
 	store.gets = 0 // Ship reads during setup don't count
-	vs, err := Versions(store, release.OpsAccount, "kass")
+	vs, err := Versions(context.Background(), store, release.OpsAccount, "kass")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +587,7 @@ func TestVersionsRankedPathDegrades(t *testing.T) {
 	if _, err := store.Put(ctx, release.ArtifactKey(release.OpsAccount, "kass", "dead1", "kass"), []byte("bin"), ""); err != nil {
 		t.Fatal(err)
 	}
-	vs, err := Versions(store, release.OpsAccount, "kass")
+	vs, err := Versions(context.Background(), store, release.OpsAccount, "kass")
 	if err != nil {
 		t.Fatalf("Versions must not fail on bad rows: %v", err)
 	}
@@ -607,7 +607,7 @@ func TestVersionsRankedPathDegrades(t *testing.T) {
 
 func TestVersionsEmptyApp(t *testing.T) {
 	_, store, _, _ := buildFixtures(t)
-	vs, err := Versions(store, release.OpsAccount, "ghost")
+	vs, err := Versions(context.Background(), store, release.OpsAccount, "ghost")
 	if err != nil || len(vs) != 0 {
 		t.Fatalf("Versions(ghost) = %+v %v, want empty nil", vs, err)
 	}

@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -549,13 +550,14 @@ func openRegistry(path string) (consoleRegistry, error) {
 // edge addresses nor a steering hostname known). Every app in apps gets an
 // AppView, even an empty one; per-channel failures degrade to
 // ChannelView.Err.
-func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, dns DNSTargets) ([]AppView, error) {
-	ctx := context.Background()
+func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, dns DNSTargets) ([]AppView, error) {
 	reg, err := openRegistry(regPath)
 	if err != nil {
 		return nil, err
 	}
+	endDB := perf.SpanContext(ctx, "db")
 	routes, err := reg.List()
+	endDB()
 	if err != nil {
 		return nil, err
 	}
@@ -942,8 +944,7 @@ const tagsCap = 20
 // survivors — fetch-then-sort made this page O(every version ever shipped)
 // in sequential bucket GETs, ~8s at tito's 318. A plain Store (test fakes
 // only) still yields every version, fetched and sorted exactly as before.
-func Versions(s release.Store, acct, app string) ([]VersionView, error) {
-	ctx := context.Background()
+func Versions(ctx context.Context, s release.Store, acct, app string) ([]VersionView, error) {
 	cands, _, err := release.VersionCandidates(ctx, s, acct, app, versionsCap)
 	if err != nil {
 		return nil, err

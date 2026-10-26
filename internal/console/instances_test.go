@@ -62,7 +62,7 @@ func readyRoute(host string) RouteView {
 
 func TestInstancesFetchAndCache(t *testing.T) {
 	app := newInstanceApp(t, kassReport)
-	f := newInstanceFetcher(nil, "http")
+	f := (&Server{}).newInstanceFetcher(nil, "http")
 	rep := f.Report(context.Background(), []RouteView{readyRoute(app.host(t))})
 	if rep == nil || !rep.Reporting {
 		t.Fatalf("report = %+v, want reporting", rep)
@@ -90,21 +90,21 @@ func TestInstancesNotReporting(t *testing.T) {
 		"nonarray":  newInstanceApp(t, `{"slug":"x"}`),
 		"oversized": newInstanceApp(t, `[{"slug":"`+strings.Repeat("x", instancesMaxBody)+`"}]`),
 	} {
-		f := newInstanceFetcher(nil, "http")
+		f := (&Server{}).newInstanceFetcher(nil, "http")
 		rep := f.Report(context.Background(), []RouteView{readyRoute(app.host(t))})
 		if rep == nil || rep.Reporting {
 			t.Fatalf("%s: report = %+v, want polled but not reporting", name, rep)
 		}
 	}
 	// A host that isn't even listening: same graceful silence.
-	f := newInstanceFetcher(nil, "http")
+	f := (&Server{}).newInstanceFetcher(nil, "http")
 	rep := f.Report(context.Background(), []RouteView{readyRoute("127.0.0.1:1")})
 	if rep == nil || rep.Reporting {
 		t.Fatalf("dead host: report = %+v, want not reporting", rep)
 	}
 	// And the failure is cached too — no re-poll inside the TTL.
 	app := newInstanceApp(t, "junk")
-	f2 := newInstanceFetcher(nil, "http")
+	f2 := (&Server{}).newInstanceFetcher(nil, "http")
 	f2.Report(context.Background(), []RouteView{readyRoute(app.host(t))})
 	f2.Report(context.Background(), []RouteView{readyRoute(app.host(t))})
 	if n := app.hits.Load(); n != 1 {
@@ -114,7 +114,7 @@ func TestInstancesNotReporting(t *testing.T) {
 
 func TestInstancesSlugRequired(t *testing.T) {
 	app := newInstanceApp(t, `[{"slug":"good"},{"status":"ready"},{"slug":"  "}]`)
-	f := newInstanceFetcher(nil, "http")
+	f := (&Server{}).newInstanceFetcher(nil, "http")
 	rep := f.Report(context.Background(), []RouteView{readyRoute(app.host(t))})
 	if !rep.Reporting || len(rep.Instances) != 1 || rep.Instances[0].Slug != "good" {
 		t.Fatalf("report = %+v, want only the slugged row", rep)
@@ -124,7 +124,7 @@ func TestInstancesSlugRequired(t *testing.T) {
 func TestInstancesTimeoutDoesNotHang(t *testing.T) {
 	app := newInstanceApp(t, kassReport)
 	app.wait = 500 * time.Millisecond
-	f := newInstanceFetcher(nil, "http")
+	f := (&Server{}).newInstanceFetcher(nil, "http")
 	f.timeout = 50 * time.Millisecond
 	start := time.Now()
 	rep := f.Report(context.Background(), []RouteView{readyRoute(app.host(t))})
@@ -138,7 +138,7 @@ func TestInstancesTimeoutDoesNotHang(t *testing.T) {
 
 func TestInstancesNeverPollsHibernatableOrStatic(t *testing.T) {
 	app := newInstanceApp(t, kassReport)
-	f := newInstanceFetcher(nil, "http")
+	f := (&Server{}).newInstanceFetcher(nil, "http")
 	routes := []RouteView{
 		{Host: app.host(t), Kind: "instance", Status: "ready", Hibernate: true},
 		{Host: app.host(t), Kind: "static", Status: "ready"},
@@ -172,7 +172,7 @@ func TestInstancesNeverPollsHibernatableOrStatic(t *testing.T) {
 func TestInstancesNeverPollsSidecar(t *testing.T) {
 	sidecar := newInstanceApp(t, kassReport)
 	real := newInstanceApp(t, kassReport)
-	f := newInstanceFetcher(nil, "http")
+	f := (&Server{}).newInstanceFetcher(nil, "http")
 	routes := []RouteView{
 		{Host: sidecar.host(t), Kind: "sidecar", Status: "ready"},
 		readyRoute(real.host(t)),
@@ -186,7 +186,7 @@ func TestInstancesNeverPollsSidecar(t *testing.T) {
 	}
 
 	// A sidecar-only route set: nothing pollable, same as hibernating/static.
-	f2 := newInstanceFetcher(nil, "http")
+	f2 := (&Server{}).newInstanceFetcher(nil, "http")
 	if rep := f2.Report(context.Background(), []RouteView{{Host: sidecar.host(t), Kind: "sidecar", Status: "ready"}}); rep != nil {
 		t.Fatalf("report = %+v, want nil — a sidecar-only app has nothing pollable", rep)
 	}

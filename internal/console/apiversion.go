@@ -202,7 +202,7 @@ func (s *Server) handleAPIReleasesList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
+	versions, err := Versions(r.Context(), s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: api releases list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the releases")

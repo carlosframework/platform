@@ -59,4 +59,26 @@
 {{else}}
 <p>No boxes have published metrics yet.</p>
 {{end}}
+<section aria-labelledby="console-speed">
+<h2 id="console-speed">Console speed</h2>
+<p class="small">How long the console took to send the first byte of each page over its last 2,048 requests. Pages should answer within 150 ms.</p>
+{{if .ConsoleSpeed}}
+<div class="tablewrap">
+<table>
+  <tr><th>Route</th><th>Requests</th><th>Over 150 ms</th><th>p50</th><th>p95</th><th>S3 requests</th></tr>
+  {{range .ConsoleSpeed}}
+  <tr>
+    <td>{{.Route}}</td>
+    <td>{{.Requests}}</td>
+    <td>{{.Over}}</td>
+    <td>{{.P50}}</td>
+    <td>{{.P95}}</td>
+    <td>{{.S3}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p>No requests measured since the console started.</p>{{end}}
+<p class="small">The console has made {{.ConsoleS3Background}} S3 requests that no page request caused since it started.</p>
+</section>
 {{template "bottom" .}}{{end}}

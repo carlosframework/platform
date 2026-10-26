@@ -6,6 +6,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/subtle"
@@ -49,6 +50,7 @@ import (
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/publicrelease"
@@ -879,6 +881,10 @@ type Config struct {
 	// existed. Set, every other account meets sidecarsPaused on the two
 	// doors that bring a sidecar into being (sidecarsgate.go).
 	SidecarAccounts []string
+	// Perf is the request-timing ring the console records into, shared
+	// with the S3 clients cmd/console builds so their calls count against
+	// the request that made them. nil: NewServer makes its own.
+	Perf *perf.Recorder
 }
 
 // Server is the console's http.Handler.
@@ -906,6 +912,10 @@ type Server struct {
 	claimBackendObserver   func(backendEvent)          // fixture recorder only
 	claimEntries           claimInventory
 	claimWorkers           map[string]func(context.Context)
+	// perf records every request but /healthz; handler is the mux wrapped
+	// in its middleware, and is what serveAdmitted serves (NewServer).
+	perf    *perf.Recorder
+	handler http.Handler
 	// The lifetimes cutover (lifetimes_cutover.go): the judge a claims-off
 	// unit admitted on runs under (nil on a host-claim console), the
 	// admission gate, and whether the claims-off app materialisation has run
@@ -1286,9 +1296,10 @@ func (s *Server) chrome(p *page) {
 // built from (view.go's domainGuidance): the deployment's edge addresses and
 // its steering hostname, read from ONE place so the app page, the Settings
 // page and the /domains API can never disagree about where a member should
-// point DNS.
-func (s *Server) dnsTargets() DNSTargets {
-	return DNSTargets{EdgeIPs: s.edgeIPs(), SteeringHost: s.steeringHost}
+// point DNS. ctx is the caller's request: a fold refresh it waits for is
+// counted against that request (see foldedEdgeIPs).
+func (s *Server) dnsTargets(ctx context.Context) DNSTargets {
+	return DNSTargets{EdgeIPs: s.edgeIPs(ctx), SteeringHost: s.steeringHost}
 }
 
 // edgeIPs is the deployment's edge addresses as this console will tell a
@@ -1301,9 +1312,9 @@ func (s *Server) dnsTargets() DNSTargets {
 // edges appear even though this console's env var predates them, which is
 // the whole point: the same set the domains reconcile pass now judges
 // "pointing" against, so guidance and verdict cannot disagree.
-func (s *Server) edgeIPs() []string {
+func (s *Server) edgeIPs(ctx context.Context) []string {
 	out := append([]string(nil), s.cfg.EdgeIPs...)
-	for _, ip := range s.foldedEdgeIPs() {
+	for _, ip := range s.foldedEdgeIPs(ctx) {
 		if ip != "" && !slices.Contains(out, ip) {
 			out = append(out, ip)
 		}
@@ -1320,7 +1331,13 @@ func (s *Server) edgeIPs() []string {
 // silently narrow the guidance every member is shown. The timestamp still
 // moves, so a persistent outage costs one bounded attempt per TTL rather than
 // one per request.
-func (s *Server) foldedEdgeIPs() []string {
+//
+// The refresh runs on the caller's goroutine, which waits for it, so it
+// carries ctx's values (the perf middleware counts its S3 requests against
+// that request) but not its cancellation or deadline: the fold fills a
+// cache every request shares, and a caller that gives up must not cut it
+// short. edgeFoldTimeout bounds it, as before.
+func (s *Server) foldedEdgeIPs(ctx context.Context) []string {
 	c := &s.edgeFold
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1331,9 +1348,9 @@ func (s *Server) foldedEdgeIPs() []string {
 	if fold == nil {
 		fold = s.realFoldEdgeIPs
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), edgeFoldTimeout)
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), edgeFoldTimeout)
 	defer cancel()
-	ips := fold(ctx)
+	ips := fold(fctx)
 	c.at = time.Now()
 	if len(ips) > 0 {
 		c.ips = ips
@@ -1442,7 +1459,6 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		store:     st,
 		km:        km,
 		mux:       http.NewServeMux(),
-		instances: newInstanceFetcher(cfg.AppClient, cfg.AppScheme),
 		secure:    strings.HasPrefix(cfg.Origin, "https://"),
 		cli:       newCLILimits(),
 		redirects: redirects,
@@ -1467,8 +1483,18 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// each other apart (relayops.go).
 		relayHolder: relayHolderID(),
 		scanQueue:   objstore.NewQueueIndex(),
+		perf:        cfg.Perf,
 		billing:     newBillingRuntime(cfg.Billing),
 	}
+	if s.perf == nil {
+		s.perf = &perf.Recorder{}
+	}
+	// After s.perf: the fetcher counts its app-host calls into it.
+	s.instances = s.newInstanceFetcher(cfg.AppClient, cfg.AppScheme)
+	// The middleware wraps the mux directly, nothing between them: it reads
+	// the matched route pattern back from the request it handed the mux.
+	// Every test built on NewServer serves through this same chain.
+	s.handler = perf.Middleware(s.perf, perf.Options{Skip: consolePerfSkip})(s.mux)
 	s.seedScratch = startSeedScratch(cfg.SeedScratchDir)
 	if s.lookupTXT == nil {
 		s.lookupTXT = net.DefaultResolver.LookupTXT
@@ -1849,6 +1875,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serveAdmitted(w, r)
 }
 
+// consolePerfSkip leaves /healthz unmeasured: a probe every few seconds
+// would crowd the console's real pages out of the ring. The console has no
+// static assets to skip (templates are embedded and CSS is inline).
+func consolePerfSkip(r *http.Request) bool { return r.URL.Path == "/healthz" }
+
+// PerfGroups summarises the requests the console has measured, by route
+// pattern and method.
+func (s *Server) PerfGroups() []perf.Group { return s.perf.Groups() }
+
+// PerfBackground counts the outbound requests, by span name, made outside
+// any measured request since the process started.
+func (s *Server) PerfBackground() map[string]int64 { return s.perf.Background() }
+
 // redirectTarget is the path and query to hang off Origin: the request's own
 // RequestURI, but only where that is the rooted path a browser sends. A
 // request target may legally be rootless — `GET mailto:x@evil.com HTTP/1.1`
@@ -2047,6 +2086,11 @@ type page struct {
 	// alerts are the normal, healthy, empty state, not an error.
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
+
+	// The Console speed table on /fleet/metrics (perfspeed.go), and the S3
+	// requests made outside any page request since the console started.
+	ConsoleSpeed        []consoleSpeedRow
+	ConsoleS3Background int64
 
 	// /fleet/architecture (archgraph.go): the deployment's map. Arch is nil
 	// on every other page, and the template's {{with .Arch}} is what keeps
@@ -2277,13 +2321,52 @@ func (s *Server) render(w http.ResponseWriter, status int, name string, p page) 
 	p.MismatchCopy = approvedMismatchCopy
 	p.SigninCopy = approvedSigninView
 	s.chrome(&p)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	if err := templates.ExecuteTemplate(w, name, p); err != nil {
-		log.Printf("console: render %s: %v", name, err)
+	if s.writeTemplate(w, status, name, p) != nil {
 		return
 	}
 	s.recordBannerNotice(p.planAcctID, p.planSeen, time.Now()) // plans 4a: the banner was served
+}
+
+// templateBufs holds the buffers writeTemplate renders into. One grown past
+// maxPooledTemplateBuf is dropped rather than kept, so one huge page does
+// not pin its memory for the life of the process.
+var templateBufs = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+const maxPooledTemplateBuf = 1 << 20
+
+// writeTemplate is the one place an HTML page is executed and sent, for both
+// renderers (render and renderCLI). The template runs into a buffer before
+// any header goes, so a template that fails part way answers a plain 500
+// rather than half a page under a 200, and the first byte the perf
+// middleware stamps comes after the template's work, which is timed as the
+// "render" span. The error is returned already logged: a template error is
+// also answered 500, a write error (the headers already sent) is not.
+func (s *Server) writeTemplate(w http.ResponseWriter, status int, name string, data any) error {
+	buf := templateBufs.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledTemplateBuf {
+			templateBufs.Put(buf)
+		}
+	}()
+	end := perf.SpanFor(w, "render")
+	err := templates.ExecuteTemplate(buf, name, data)
+	end()
+	if err != nil {
+		log.Printf("console: render %s: %v", name, err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return err
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	// The headers have gone, so a failed write can only be logged and
+	// returned: the page was not delivered, and render must not count it
+	// as served.
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		log.Printf("console: render %s: %v", name, err)
+		return err
+	}
+	return nil
 }
 
 func (s *Server) renderMessage(w http.ResponseWriter, r *http.Request, status int, title, msg string) {
@@ -2310,7 +2393,9 @@ func (s *Server) session(r *http.Request) (address, rawToken string, ok bool) {
 	if err != nil || c.Value == "" {
 		return "", "", false
 	}
+	end := perf.Span(r, "db")
 	addr, ok := s.store.SessionAddress(c.Value, time.Now())
+	end()
 	if !ok {
 		return "", "", false
 	}
@@ -2495,7 +2580,9 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) (addr, raw stri
 		http.Redirect(w, r, "/", http.StatusFound)
 		return "", "", nil, "", false
 	}
+	end := perf.Span(r, "db")
 	accts, err := s.store.AccountsFor(addr)
+	end()
 	if err != nil {
 		log.Printf("console: account lookup: %v", err)
 		http.NotFound(w, r)
@@ -3157,7 +3244,9 @@ func (s *Server) operatorOnly(w http.ResponseWriter, r *http.Request) (address, 
 		http.NotFound(w, r)
 		return "", "", false
 	}
+	end := perf.Span(r, "db")
 	isOp, err := s.store.IsOperator(addr)
+	end()
 	if err != nil {
 		log.Printf("console: IsOperator %s: %v", addr, err)
 		http.NotFound(w, r)
@@ -3224,7 +3313,13 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Metrics could not be read.")
 		return
 	}
-	s.render(w, http.StatusOK, "metrics", page{Title: "Fleet metrics", Address: addr, CSRF: raw, Metrics: boxes, MetricAlerts: alerts})
+	// The Console speed table reads the recorder before this request is in
+	// it: a request is recorded once it has rendered.
+	s.render(w, http.StatusOK, "metrics", page{
+		Title: "Fleet metrics", Address: addr, CSRF: raw, Metrics: boxes, MetricAlerts: alerts,
+		ConsoleSpeed:        consoleSpeedRows(s.PerfGroups()),
+		ConsoleS3Background: s.PerfBackground()["s3"],
+	})
 }
 
 // handleEconomics serves the operator unit-economics dashboard (Task 13) —
@@ -3320,7 +3415,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(apps) > 0 {
-		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, apps, s.dnsTargets())
+		views, err := Assemble(r.Context(), s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, apps, s.dnsTargets(r.Context()))
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -3413,16 +3508,21 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 // switcher, the base URL its forms post to, the viewer's role — and records
 // the MRU, so signing in lands you back on the account you were last in.
 func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw string, acct *Account, role string) page {
+	end := perf.Span(r, "db")
 	if err := s.store.SetLastAccount(addr, acct.ID); err != nil {
 		log.Printf("console: set last account: %v", err)
 	}
+	end()
 	p := page{
 		Address: addr, CSRF: raw,
 		Account: acct, Role: role, Base: "/a/" + url.PathEscape(acct.Sqid),
 		CanPromote: s.cfg.Key != nil,
 	}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	if accts, err := s.store.AccountsFor(addr); err != nil {
+	end = perf.Span(r, "db")
+	accts, err := s.store.AccountsFor(addr)
+	end()
+	if err != nil {
 		log.Printf("console: switcher: %v", err)
 	} else {
 		p.Accounts = accts
@@ -3457,7 +3557,9 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 		return "", "", nil, "", "", false
 	}
 	app = r.PathValue("app")
+	end := perf.Span(r, "db")
 	has, err := s.store.HasAppIn(acct.ID, app)
+	end()
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 		return "", "", nil, "", "", false
@@ -3480,7 +3582,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	// bucket hiccup there is deliberately non-fatal, and this is where it gets
 	// another chance. Best-effort — a page view never fails on it.
 	s.ensureAccountManifest(r.Context(), acct)
-	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, []string{app}, s.dnsTargets())
+	views, err := Assemble(r.Context(), s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, []string{app}, s.dnsTargets(r.Context()))
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -3492,7 +3594,10 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
-	if life, err := s.store.AppLife(acct.ID, app); err != nil {
+	end := perf.Span(r, "db")
+	life, err := s.store.AppLife(acct.ID, app)
+	end()
+	if err != nil {
 		log.Printf("console: app lifecycle %s/%s: %v", acct.Sqid, app, err)
 	} else if life != nil && life.Temporary() {
 		p.ExpiresAt = time.Unix(life.ExpiresAt, 0).UTC()
@@ -3616,7 +3721,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	app := p.Detail.App
-	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
+	versions, err := Versions(r.Context(), s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: versions %s: %v", app, err)
 		p.FlashErr = "Could not list this app's releases."
@@ -3639,12 +3744,18 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		latest, latestAt = versions[0].Version, versions[0].BuiltAt
 	}
 	p.Flow = assembleFlow(p.Detail, p.InstanceRows, latest, latestAt, p.Nav+"/apps/"+p.AppName+"/instances")
-	if events, err := s.store.Events(acct.ID, app, overviewActivityCap); err != nil {
+	end := perf.Span(r, "db")
+	events, err := s.store.Events(acct.ID, app, overviewActivityCap)
+	end()
+	if err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {
 		p.Events = events
 	}
-	if pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, app, time.Now()); err != nil {
+	end = perf.Span(r, "db")
+	pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, app, time.Now())
+	end()
+	if err != nil {
 		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, app, err)
 	} else if len(pcs) > 0 {
 		// One pipeline read for the whole card: the rows show the quorum
@@ -3667,7 +3778,10 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasSuffix(r.URL.Path, "/deployments") {
 		p.DeploymentTargets = assembleDeploymentTargets(p.Detail, acct.Sqid)
-		if pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, p.AppName, time.Now()); err != nil {
+		end := perf.Span(r, "db")
+		pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, p.AppName, time.Now())
+		end()
+		if err != nil {
 			log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
 		} else if len(pcs) > 0 {
 			p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, p.AppName))
@@ -3677,7 +3791,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
-	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
+	versions, err := Versions(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName)
 	if err != nil {
 		log.Printf("console: versions %s: %v", p.AppName, err)
 		p.FlashErr = "Could not list this app's releases."
@@ -3695,7 +3809,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	// Assemble's already-built ChannelView rows since assembleChannels
 	// itself leaves Tag "". A failed read degrades this tab's tag
 	// decoration only; the page still renders.
-	if tags, terr := release.ListTags(context.Background(), s.cfg.Releases, acct.Sqid, p.AppName); terr != nil {
+	if tags, terr := release.ListTags(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); terr != nil {
 		log.Printf("console: tags %s: %v", p.AppName, terr)
 	} else {
 		byRelease := tagIndex(tags)
@@ -4021,7 +4135,10 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.ActivityCopy = activityText
-	if events, err := s.store.Events(acct.ID, p.AppName, activityCap); err != nil {
+	end := perf.Span(r, "db")
+	events, err := s.store.Events(acct.ID, p.AppName, activityCap)
+	end()
+	if err != nil {
 		log.Printf("console: events %s: %v", p.AppName, err)
 	} else {
 		// Only link targets this account's assembled view proves still exist.

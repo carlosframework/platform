@@ -152,6 +152,7 @@ import (
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -381,9 +382,13 @@ func serve() {
 		return mail.NewAWSProvisioner(ctx, region, mailBoundary)
 	}
 	mailProvisioner, dnsWriter := mailBackends(mailDep, newMailProvisioner, dnsrec.NewRoute53Writer)
+	// One request-timing ring for the whole console: the server records
+	// into it, and the S3 clients below count their calls into it, so a
+	// page's S3 requests are charged to the page that made them.
+	rec := new(perf.Recorder)
 	// One release.Store, named, because the senders sweep below needs the
 	// same one the server got.
-	rel := openStore()
+	rel := openStore(rec)
 	consoleMail, ensureConsoleMail := consoleMailer(mailDep, rel, mailProvisioner, dnsWriter, mail.NewSESEmailSender, hostClaim)
 	dbBucket, dbRegion, dbPrefix, placement := dbDoorWiring()
 	var dbVersions lease.VersionedStore
@@ -410,7 +415,7 @@ func serve() {
 		if sd, err := release.NewS3StoreIn(context.Background(), dbBucket, dbRegion); err != nil {
 			log.Printf("console: seed data store: %v (the seed doors will answer 503)", err)
 		} else {
-			seedData = sd
+			seedData = console.TimeS3Store(sd, rec)
 		}
 	}
 	// Before the server exists: every door that seals reads this switch.
@@ -540,6 +545,7 @@ func serve() {
 	if cfg.HostClaim {
 		cfg.WakeRetryReset = console.NewProductionWakeRetryReset()
 	}
+	cfg.Perf = rec
 	srv, err := console.NewServer(cfg, st)
 	if err != nil {
 		log.Fatal(err)
@@ -753,18 +759,21 @@ func optionalStore() release.Store {
 	if os.Getenv("CARLOS_DEPLOYMENT_BUCKET") == "" && os.Getenv("CARLOS_DEPLOYMENT_DIR") == "" {
 		return nil
 	}
-	return openStore()
+	return openStore(nil)
 }
 
 // openStore mirrors the carlos CLI's ~10-line store-open helper (cli.go);
-// duplicated here because cmd/console cannot import package main.
-func openStore() release.Store {
+// duplicated here because cmd/console cannot import package main. An S3
+// store's HTTP requests are timed and counted into rec (nil counts
+// nothing): each in the console request that made it, or in rec's
+// background counts.
+func openStore(rec *perf.Recorder) release.Store {
 	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
 		s, err := release.NewDeploymentS3Store(context.Background(), b)
 		if err != nil {
 			log.Fatal(err)
 		}
-		return s
+		return console.TimeS3Store(s, rec)
 	}
 	if d := os.Getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
 		ds := release.NewDirStore(d)
