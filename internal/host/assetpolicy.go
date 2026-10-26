@@ -198,11 +198,19 @@ type assetInputs struct {
 	pathHosts map[string]bool
 	// owners is servedOwners over the served rows.
 	owners map[string]*hostOwner
+	// platformOf maps a platform alias the edge serves with its instance's
+	// entry to that instance's host; platformRefused holds the ones the edge
+	// does not serve (edge.PlatformAliasFold).
+	platformOf      map[string]string
+	platformRefused map[string]bool
 }
 
 func newAssetInputs(routes []registry.Route, served map[string]edgeHost, paths []registry.RoutePath, aliases []registry.RouteAlias, owners map[string]*hostOwner) assetInputs {
 	in := assetInputs{byHost: make(map[string]registry.Route, len(routes)), aliasOf: map[string]string{},
 		pathHosts: map[string]bool{}, owners: owners}
+	// Platform aliases resolve as the edge resolves them (#338 follow-up),
+	// so the policy names the primary the edge serves the alias with.
+	in.platformOf, in.platformRefused = edge.PlatformAliasFold(routes)
 	for _, r := range routes {
 		in.byHost[r.Host] = r
 	}
@@ -251,10 +259,25 @@ func (p *assetPolicy) readAssetInputs() (assetInputs, error) {
 // primary resolves host to the route the edge serves it with: its own row,
 // or for an exact alias its primary's (a real route beats an alias).
 func (in assetInputs) primary(host string) (registry.Route, bool) {
+	if in.platformRefused[host] {
+		return registry.Route{}, false
+	}
+	if src, ok := in.platformOf[host]; ok {
+		r, ok := in.byHost[src]
+		return r, ok
+	}
 	if r, ok := in.byHost[host]; ok {
 		return r, true
 	}
 	if ph, ok := in.aliasOf[host]; ok {
+		// A hostname attached to a platform alias is refused, not resolved
+		// through it: the cache never holds it (Astra r2 P2, stopping rule 2:
+		// refused up front rather than a third resolution fix). The minted
+		// apex row carries no asset generation, so this is what it got
+		// before platform aliases were folded.
+		if _, viaPlatform := in.platformOf[ph]; viaPlatform || in.platformRefused[ph] {
+			return registry.Route{}, false
+		}
 		r, ok := in.byHost[ph]
 		return r, ok
 	}

@@ -426,6 +426,10 @@ type upstream struct {
 	// the flag exists so wildcard parent derivation (currentHosts) never
 	// treats a customer hostname as a platform host.
 	alias bool
+	// platformAlias marks a platform alias resolved to its instance's entry
+	// (platformalias.go). It is an alias like the above, but its own host is
+	// a platform host, so currentHosts keeps it in the wildcard parent set.
+	platformAlias bool
 	// paths, when non-nil, splits this hostname's traffic by leading URL
 	// segment: a bare first segment ("paulca") mapped to the HOSTNAME of the
 	// route that serves it, resolved against the same live map at request
@@ -1008,6 +1012,40 @@ func (e *Edge) Reload() error {
 		up.paths[p.Prefix] = p.Target
 		m[p.Host] = up
 	}
+	// Platform aliases (#338 follow-up, platformalias.go): an alias that
+	// shares one ready same-tenant route's socket resolves to that route's
+	// OWN entry, as an attached hostname does below, so a request to it
+	// wakes the instance through the instance's own wake path, fence and
+	// lease. Before the attached-hostname fold so a hostname attached to the
+	// alias inherits the result. The alias keeps its OWN prefix map (none
+	// for a minted apex) and never inherits the instance's: the edges file
+	// publishes a hostname's owner from its own path rows (servedOwners),
+	// so an inherited map would let a door caller of one app reach another
+	// app's target through the alias (Astra r2 P1). A refused alias, or one
+	// whose instance has no entry here, is not served: never a direct proxy
+	// around the instance.
+	sources, refused := PlatformAliasFold(routes)
+	for host := range refused {
+		if _, ok := m[host]; ok {
+			delete(m, host)
+			e.logThrottled("platform-alias-refused "+host, fmt.Sprintf(
+				"platform alias %s is not served: its socket is not one ready route of its own account and app", host))
+		}
+	}
+	for host, src := range sources {
+		own, ok := m[host]
+		if !ok {
+			continue
+		}
+		up, srcOK := m[src]
+		if !srcOK {
+			delete(m, host)
+			continue
+		}
+		up.paths = own.paths
+		up.alias, up.platformAlias = true, true
+		m[host] = up
+	}
 	// Attached hostnames (#151): each alias resolves to the primary's OWN
 	// entry — same proxy value, same route (so activator keying, version
 	// header, and purge tenancy are all the primary's). Routes always win
@@ -1028,7 +1066,9 @@ func (e *Edge) Reload() error {
 		if !ok {
 			continue
 		}
-		up.alias = true
+		// An attached hostname is never a platform host, even when its
+		// primary is a platform alias resolved above.
+		up.alias, up.platformAlias = true, false
 		m[a.Alias] = up
 	}
 	// Fleet channel auth: registry-backed, so this refreshes on the SAME poll
@@ -1185,7 +1225,7 @@ func (e *Edge) currentHosts() []string {
 	m := e.current()
 	out := make([]string, 0, len(m))
 	for h, up := range m {
-		if (up.route.Platform || up.route.Provisioned) && !up.alias {
+		if (up.route.Platform || up.route.Provisioned) && !up.alias || up.platformAlias {
 			out = append(out, h)
 		}
 	}

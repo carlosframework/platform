@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -535,7 +536,14 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		return fmt.Errorf("edges: list: %w", err)
 	}
 	hosts := make(map[string]edgeHost, len(routes))
+	// A platform alias the edge refuses to serve (edge.PlatformAliasFold:
+	// another tenant's socket, or an owner that is not ready) is not
+	// advertised either, nor anything attached to it (#338 follow-up).
+	_, refusedAliases := edge.PlatformAliasFold(routes)
 	for _, r := range routes {
+		if refusedAliases[r.Host] {
+			continue
+		}
 		// edge.Reload (internal/edge/edge.go) is the deployment's own
 		// definition of "serves": it skips any row whose Status != "ready"
 		// because a pending/creating/failed row has no working backend and
