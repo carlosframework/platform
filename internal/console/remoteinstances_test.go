@@ -197,7 +197,13 @@ func (tb *twoBoxes) page(t *testing.T, path string) string {
 	if status != http.StatusOK {
 		t.Fatalf("GET %s = %d -> %q\n%s", path, status, loc, body)
 	}
-	return body
+	// Every page carries the session token in its CSRF fields: 43 random
+	// base64url characters. The tests below assert that readings such as
+	// "v8" or "66%" are absent from the page, and a two-character string
+	// turns up in a random 43-character token about 1 run in 100 (#423).
+	// Blank the token, wherever it appears, so only rendered content is
+	// matched. The assertion stays page-wide: a leak anywhere still fails.
+	return strings.ReplaceAll(body, sessionToken(t, tb.fx, tb.browser), "SESSION-TOKEN")
 }
 
 // setUp creates the remote instance (and, with local, one on the console's
