@@ -126,6 +126,7 @@ func TestAPIPromoteHeldOnProductionBeta(t *testing.T) {
 		release.OpsAccount, "titogo", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 	token := cliToken(t, fx, "paul@keymail.dev", "code-serial-held")
 
 	status, body := postRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
@@ -169,6 +170,7 @@ func TestAPIPromoteNotHeldOffProduction(t *testing.T) {
 		release.OpsAccount, "titogo", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 	status, body = postRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
 		map[string]string{"version": "abc1234", "channel": "canary/x"}, token)
 	if status != http.StatusOK {
@@ -197,6 +199,7 @@ func TestAPIPromoteNoOpReportsHeld(t *testing.T) {
 		release.OpsAccount, "titogo", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 	token := cliToken(t, fx, "paul@keymail.dev", "code-serial-noopheld")
 
 	// beta already carries this version: a no-op, and held.

@@ -352,6 +352,7 @@ func TestConsoleE2E(t *testing.T) {
 	if err := release.SetProduction(context.Background(), fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 
 	// The ladder, with channel names and versions on it, now lives on the
 	// Releases tab rather than the Overview page.

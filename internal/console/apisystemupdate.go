@@ -268,7 +268,7 @@ func (s *Server) systemFeed() publicrelease.Feed {
 // cannot be opened, or one whose fleets cannot be listed, is a fleet set this
 // console cannot see.
 func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bool, error) {
-	boxes, err := status.LoadBoxes(ctx, s.cfg.Releases)
+	boxes, _, err := s.loadBoxes(ctx, s.cfg.Releases, "")
 	if err != nil {
 		return nil, false, err
 	}
@@ -278,7 +278,7 @@ func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bo
 	}
 	partial := false
 	for _, f := range fleets {
-		fb, err := status.LoadBoxes(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"))
+		fb, _, err := s.loadBoxes(ctx, s.cfg.Releases, "fleets/"+f.Name+"/")
 		if err != nil {
 			if strict {
 				return nil, false, fmt.Errorf("fleet %s: cannot read its box heartbeats, refusing to guess which platforms to mirror: %w", f.Name, err)

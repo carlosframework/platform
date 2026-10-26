@@ -271,7 +271,7 @@ func TestSettingsSectionsReadOnlyWhatTheyShow(t *testing.T) {
 			Detail: &AppView{App: "shop"},
 		}
 		setAppSettingsSection(&p, section)
-		if reads.record {
+		if reads.record() {
 			p.Settings = &SettingsView{}
 		}
 		var buf bytes.Buffer
@@ -280,12 +280,23 @@ func TestSettingsSectionsReadOnlyWhatTheyShow(t *testing.T) {
 		}
 	}
 	for _, section := range []string{"placement", "errors-analytics", "delete"} {
-		if settingsSectionReadsFor(section).record {
+		if settingsSectionReadsFor(section).record() {
 			t.Errorf("section %s builds the whole settings record it never shows", section)
 		}
 	}
-	if r := settingsSectionReadsFor("general"); !r.record || !r.swap || r.telemetry {
-		t.Errorf("general reads %+v, want the record and the swap policy only", r)
+	if r := settingsSectionReadsFor("general"); r != (settingsSectionReads{deployEmpty: true, swap: true}) {
+		t.Errorf("general reads %+v, want the never-shipped check and the swap policy only", r)
+	}
+	for section, want := range map[string]settingsSectionReads{
+		"domains":      {domains: true, gates: true},
+		"environments": {envs: true},
+		"storage":      {store: true},
+		"email":        {mail: true},
+		"features":     {features: true},
+	} {
+		if got := settingsSectionReadsFor(section); got != want {
+			t.Errorf("%s reads %+v, want %+v", section, got, want)
+		}
 	}
 	if r := settingsSectionReadsFor("errors-analytics"); !r.telemetry || r.swap || r.placement {
 		t.Errorf("errors-analytics reads %+v, want telemetry only", r)

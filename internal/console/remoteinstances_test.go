@@ -101,6 +101,7 @@ func shipAndPromote(t *testing.T, fx *consoleFixture, sqid, app, version, channe
 	if err := release.Promote(ctx, fx.rel, fx.priv, sqid, app, channel, version); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame(app)
 }
 
 // create runs the console's create door for host in region.

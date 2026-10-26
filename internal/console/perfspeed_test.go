@@ -59,6 +59,10 @@ func TestFleetMetricsSpeedRowsNameTheMethod(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
+		// The sample lands when the handler returns, which can be after the
+		// client has its response (a closed body never waits for it), and
+		// the metrics page reads whatever has landed.
+		waitPerfRequests(t, fx.srv, "/fleet/architecture", m, 1)
 	}
 	status, _, body := get(t, c, fx.ts.URL+"/fleet/metrics")
 	if status != 200 {
@@ -101,6 +105,7 @@ func TestFleetMetricsShowsConsoleSpeed(t *testing.T) {
 	if status, _, _ := get(t, c, fx.u("/apps/kass")); status != 200 {
 		t.Fatalf("app page = %d, want 200", status)
 	}
+	waitPerfRequests(t, fx.srv, "GET /a/{sqid}/apps/{app}", "GET", 1)
 	status, _, body := get(t, c, fx.ts.URL+"/fleet/metrics")
 	if status != 200 {
 		t.Fatalf("/fleet/metrics = %d: %s", status, body)
@@ -132,6 +137,7 @@ func TestFleetMetricsConsoleSpeedEmptyState(t *testing.T) {
 		t.Errorf("first /fleet/metrics lacks the empty state:\n%s", body)
 	}
 	// The metrics GET is measured once it has rendered, so the next view has a row.
+	waitPerfRequests(t, fx.srv, "GET /fleet/metrics", "GET", 1)
 	_, _, again := get(t, c, fx.ts.URL+"/fleet/metrics")
 	if strings.Contains(again, "No requests measured since the console started.") {
 		t.Errorf("second /fleet/metrics still shows the empty state")

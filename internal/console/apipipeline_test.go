@@ -130,6 +130,7 @@ func TestAPIPipelineGetUnreadableIsNot502(t *testing.T) {
 	if _, err := fx.rel.Put(context.Background(), release.PipelineKey("bab", "widget"), []byte("not json"), ""); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("widget")
 	token := cliToken(t, fx, "paul@keymail.dev", "code-pipeline-unreadable")
 
 	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/pipeline", token)

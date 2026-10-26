@@ -461,6 +461,7 @@ func TestDeleteNowRefusesAProductionApp(t *testing.T) {
 	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-trash-prod")
 	trashKass(t, fx, "paul@keymail.dev", time.Now())
@@ -745,6 +746,7 @@ func TestPurgeRefusesAProductionAppBeforeTouchingItsStore(t *testing.T) {
 	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-purge-prod-store")
 	trashKass(t, fx, "paul@keymail.dev", time.Now())

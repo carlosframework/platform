@@ -201,6 +201,7 @@ func TestAPIInstanceCreateUnreadablePipelineRefuses(t *testing.T) {
 		release.PipelineKey(release.OpsAccount, "titogo"), []byte("not json"), ""); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 
 	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
 		`{"host":"acme.go.tito.io","region":"ie"}`)
@@ -229,6 +230,7 @@ func TestAPIInstanceCreateExplicitChannelNeverReadsThePipeline(t *testing.T) {
 		release.PipelineKey(release.OpsAccount, "titogo"), []byte("not json"), ""); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 
 	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
 		`{"host":"acme.go.tito.io","region":"ie","channel":"canary/boot-check"}`)

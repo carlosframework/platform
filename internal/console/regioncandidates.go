@@ -7,7 +7,6 @@ import (
 	"os"
 	"sort"
 	"sync"
-	"time"
 
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/provision"
@@ -198,12 +197,6 @@ func (s *Server) regionCands(snap edgesSnapshot) []regionCandidate {
 	return regionCandidates(snap, s.cfg.HomeRegion, s.expectedSecretsFP())
 }
 
-// liveEdges is the one read every automatic-eligibility caller makes: the
-// edges files joined with box liveness as of now (F1).
-func (s *Server) liveEdges(ctx context.Context) (edgesSnapshot, error) {
-	return readLiveEdgesSnapshot(ctx, s.cfg.Releases, time.Now())
-}
-
 // candsOrHome is the candidates from a fresh snapshot, or the home alone
 // when the listing fails (or there is no bucket): for displays and guesses
 // that must not fail.
@@ -275,14 +268,15 @@ type regionPolicy struct {
 }
 
 // appPolicy reads the manifest directly (never instanceManifest, which
-// answers the caller itself) and the fleet placement. Any failure is
-// policyUnreadable: an unrestricted policy is never invented.
+// answers the caller itself; once per page view, through the request memo)
+// and the fleet placement. Any failure is policyUnreadable: an
+// unrestricted policy is never invented.
 func (s *Server) appPolicy(ctx context.Context, acct *Account, app string) regionPolicy {
 	var p regionPolicy
 	if s.cfg.Releases == nil {
 		return regionPolicy{State: policyUnreadable} // no bucket: nothing to read, so nothing is allowed
 	}
-	m, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
+	m, err := s.instancesManifest(ctx, acct.Sqid, app)
 	switch {
 	case err == nil:
 		p.State, p.M = policyKnown, m

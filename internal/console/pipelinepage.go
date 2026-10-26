@@ -217,15 +217,12 @@ func (s *Server) writePipeline(ctx context.Context, acct *Account, app string, c
 // same as the rest of the app's settings tab.
 func (s *Server) handlePipelineSettingsPage(w http.ResponseWriter, r *http.Request, p page, acct *Account) {
 	setAppSettingsSection(&p, "pipeline")
-	ctx, cancel := context.WithTimeout(r.Context(), pipelineStoreTimeout)
-	defer cancel()
-	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, p.AppName)
 	channels := release.DefaultPipelineChannels()
-	if err != nil {
-		log.Printf("console: pipeline settings %s/%s: %v", acct.Sqid, p.AppName, err)
+	if p.Detail.PipelineErr != "" {
+		log.Printf("console: pipeline settings %s/%s: %s", acct.Sqid, p.AppName, p.Detail.PipelineErr)
 		p.FlashErr = "Could not read the pipeline — showing the default. Try again to see the real one."
-	} else if pipe != nil {
-		channels = pipe.Channels
+	} else if p.Detail.Pipeline != nil {
+		channels = p.Detail.Pipeline.Channels
 	}
 	p.PipelineRows = pipelineRowsFromChannels(channels)
 	p.PipelineIsDefault = pipelineIsDefault(p.PipelineRows)

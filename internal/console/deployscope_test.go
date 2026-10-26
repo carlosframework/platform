@@ -119,6 +119,7 @@ func TestDeployScopeRefusalsAtTheDoors(t *testing.T) {
 		[]release.PipelineChannel{{Name: "edge"}, {Name: "stable"}}, "paul@keymail.dev"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("hello")
 	for _, a := range []attempt{
 		{"pipelined edge", map[string]any{"version": "v1", "channel": "edge"}, "edge",
 			"hello has a pipeline, so deploy credential ci may move canary/<name> channels only."},

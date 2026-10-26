@@ -38,6 +38,30 @@ func perfGet(t *testing.T, c *http.Client, u string) (*http.Response, string) {
 	return resp, string(body)
 }
 
+// waitPerfRequests blocks until the recorder holds at least n requests for
+// screen (any method when method is ""), or fails the test after a bound.
+// The middleware records a sample when the handler returns, which can be
+// after the client has the whole response, so a test that reads the
+// recorder right after a request must wait for that request's sample.
+func waitPerfRequests(t *testing.T, srv *Server, screen, method string, n int) {
+	t.Helper()
+	count := func() (total int) {
+		for _, g := range srv.PerfGroups() {
+			if g.Screen == screen && (method == "" || g.Method == method) {
+				total += g.Requests
+			}
+		}
+		return total
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for count() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("recorder has %d requests for %s %q after 10s, want %d: %+v", count(), method, screen, n, srv.PerfGroups())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func findGroup(groups []perf.Group, screen string) *perf.Group {
 	for i := range groups {
 		if groups[i].Screen == screen {
@@ -72,6 +96,7 @@ func TestPerfGroupsByPattern(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	perfGet(t, c, fx.u("/apps/kass"))
+	waitPerfRequests(t, fx.srv, "GET /a/{sqid}/apps/{app}", "GET", 1)
 	groups := fx.srv.PerfGroups()
 	g := findGroup(groups, "GET /a/{sqid}/apps/{app}")
 	if g == nil || g.Method != "GET" {
@@ -88,6 +113,7 @@ func TestPerfGroupsMethodlessPattern(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	perfGet(t, c, fx.ts.URL+"/fleet/architecture")
+	waitPerfRequests(t, fx.srv, "/fleet/architecture", "GET", 1)
 	if g := findGroup(fx.srv.PerfGroups(), "/fleet/architecture"); g == nil {
 		t.Fatalf("no group for /fleet/architecture in %+v", fx.srv.PerfGroups())
 	}
@@ -98,6 +124,8 @@ func TestPerfGroupsNeverCarryPaths(t *testing.T) {
 	c := newBrowser(t)
 	perfGet(t, c, fx.ts.URL+"/invite/tok-abc123")
 	perfGet(t, c, fx.ts.URL+"/no/such/path")
+	waitPerfRequests(t, fx.srv, "GET /invite/{token}", "GET", 1)
+	waitPerfRequests(t, fx.srv, "unmatched", "", 1)
 	groups := fx.srv.PerfGroups()
 	for _, g := range groups {
 		if strings.Contains(g.Screen, "tok-abc123") || strings.Contains(g.Screen, "/no/such/path") {
@@ -263,6 +291,7 @@ func TestRunningTabTimesTheAppHost(t *testing.T) {
 		t.Errorf("Server-Timing = %q, want a box span", st)
 	}
 	// And the call is counted on that page's own sample, once.
+	waitPerfRequests(t, fx.srv, "GET /a/{sqid}/apps/{app}/instances", "GET", 1)
 	var found bool
 	for _, smp := range fx.srv.perf.Snapshot() {
 		if smp.Screen != "GET /a/{sqid}/apps/{app}/instances" {

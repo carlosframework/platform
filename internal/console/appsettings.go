@@ -327,7 +327,12 @@ type MailStandaloneView struct {
 // assembleSettings fills the Settings tab's view. Best-effort by design: a
 // bucket hiccup here blocks the rename form (fail closed — an unverifiable
 // emptiness claim must not enable an identity change) and never the page.
-func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *SettingsView {
+//
+// reads names the parts to fetch (settingsSectionReads): each remote read
+// runs only when its flag is set, so a section view pays for what it shows.
+// The control-plane flag, the route-based channel question and the account
+// mismatch are local and always filled.
+func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account, reads settingsSectionReads) *SettingsView {
 	sv := &SettingsView{}
 	// Domains, its derived OnlyPlatformDomain, and NeedsChannel are all
 	// read-only against the registry/claims and owe nothing to the
@@ -340,7 +345,9 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	} else {
 		sv.ControlPlane = cp
 	}
-	sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
+	if reads.domains {
+		sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
+	}
 	sv.OnlyPlatformDomain = len(sv.Domains) > 0
 	for _, d := range sv.Domains {
 		// Prefix, not equality: domainView appends " · canary/<name>" AFTER
@@ -366,30 +373,42 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	} else {
 		sv.NeedsChannel = route == ""
 	}
-	sv.Gates, sv.GatesUnavailable = s.settingsGates(ctx, acct, p.AppName)
+	if reads.gates {
+		sv.Gates, sv.GatesUnavailable = s.settingsGates(ctx, acct, p.AppName)
+	}
 	if s.cfg.Releases == nil {
 		sv.NoBucket = true
 		sv.RenameBlocked = "No deployment bucket on this host, so the never-shipped check cannot run."
 		return sv
 	}
-	switch empty, err := s.appDeployEmpty(ctx, acct.Sqid, p.AppName); {
-	case err != nil:
-		sv.RenameBlocked = "Could not check the deployment bucket, so renaming is off until it can be."
-	case len(p.Detail.Routes) > 0:
-		sv.RenameBlocked = "This app is wired to a host — its name is its address, in routes and bucket keys alike."
-	case !empty:
-		sv.RenameBlocked = "This app has shipped — its name is baked into its releases' bucket keys."
-	default:
-		sv.CanRename = true
+	if reads.deployEmpty {
+		switch empty, err := s.appDeployEmpty(ctx, acct.Sqid, p.AppName); {
+		case err != nil:
+			sv.RenameBlocked = "Could not check the deployment bucket, so renaming is off until it can be."
+		case len(p.Detail.Routes) > 0:
+			sv.RenameBlocked = "This app is wired to a host — its name is its address, in routes and bucket keys alike."
+		case !empty:
+			sv.RenameBlocked = "This app has shipped — its name is baked into its releases' bucket keys."
+		default:
+			sv.CanRename = true
+		}
 	}
-	sv.Envs, sv.EnvsUnavailable = s.envCards(ctx, acct, p.AppName, p.Detail.Routes)
-	sv.Store = s.storeCard(ctx, acct, p.AppName)
-	sv.StoreEnvs = s.storeEnvCards(ctx, acct, p.AppName)
-	sv.Mail = s.mailCard(ctx, acct, p.AppName)
-	sv.Features = s.featuresCard(ctx, acct, p.AppName)
-	sv.StoreUnavailable = sv.Store == nil
-	sv.MailUnavailable = sv.Mail == nil
-	sv.FeaturesUnavailable = sv.Features == nil
+	if reads.envs {
+		sv.Envs, sv.EnvsUnavailable = s.envCards(ctx, acct, p.AppName, p.Detail.Routes)
+	}
+	if reads.store {
+		sv.Store = s.storeCard(ctx, acct, p.AppName)
+		sv.StoreEnvs = s.storeEnvCards(ctx, acct, p.AppName)
+		sv.StoreUnavailable = sv.Store == nil
+	}
+	if reads.mail {
+		sv.Mail = s.mailCard(ctx, acct, p.AppName)
+		sv.MailUnavailable = sv.Mail == nil
+	}
+	if reads.features {
+		sv.Features = s.featuresCard(ctx, acct, p.AppName)
+		sv.FeaturesUnavailable = sv.Features == nil
+	}
 	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
@@ -750,9 +769,19 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 // appDeployEmpty reports whether the bucket holds ANYTHING under the app's
 // prefix — account-qualified or legacy-unqualified. One key is enough to
 // refuse a rename; the caller never needs the listing itself.
+//
+// It asks each prefix for a single key (release.PageLister) when the store can
+// page, and lists the prefix when not, so a long-shipped app's releases are
+// not enumerated to answer a yes or no.
 func (s *Server) appDeployEmpty(ctx context.Context, acct, app string) (bool, error) {
 	for _, prefix := range []string{release.AppPrefix(acct, app), release.LegacyAppPrefix(app)} {
-		keys, err := s.cfg.Releases.List(ctx, prefix)
+		var keys []string
+		var err error
+		if pl, ok := s.cfg.Releases.(release.PageLister); ok {
+			keys, err = pl.ListPage(ctx, prefix, "", 1)
+		} else {
+			keys, err = s.cfg.Releases.List(ctx, prefix)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -921,6 +950,9 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		back("err", renameAdvice(err, to))
 		return
 	}
+	// registerRoute's hook clears the old name; the new one is cleared
+	// here, before any response, so its first page is read fresh.
+	s.frames.clearApp(to)
 	// The emptiness checks above cannot join the database transaction — the
 	// bucket and the registry are other stores — so a `carlos ship` or
 	// `carlos add` racing this request can land under the old name between

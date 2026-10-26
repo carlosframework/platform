@@ -37,6 +37,7 @@ func setPipeline(t *testing.T, fx *consoleFixture, app string, channels ...relea
 	if err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame(app)
 	return p
 }
 

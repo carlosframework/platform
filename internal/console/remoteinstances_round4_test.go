@@ -264,6 +264,7 @@ func TestRetireDoesNotResurrectRemovedPointer(t *testing.T) {
 		if err := tb.fx.rel.Delete(context.Background(), release.ChannelKey(tb.sqid, "shop", "canary/rc")); err != nil {
 			t.Error(err)
 		}
+		tb.fx.forgetFrame("shop")
 	}
 	if page := retireRC(t, tb); !strings.Contains(page, notSettled) {
 		t.Fatalf("retire with the pointer removed during the check:\n%s", page)

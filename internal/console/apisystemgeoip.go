@@ -248,8 +248,12 @@ func (s *Server) geoipInventory(ctx context.Context) (geoipInventoryRead, error)
 			inv.expected[geoipBoxKey{Label: label}] = true
 		}
 	}
-	add := func(store release.Store, fleet string) error {
-		boxes, complete, err := status.LoadBoxesComplete(ctx, store)
+	add := func(fleet string) error {
+		prefix := ""
+		if fleet != "" {
+			prefix = "fleets/" + fleet + "/"
+		}
+		boxes, complete, err := s.loadBoxes(ctx, s.cfg.Releases, prefix)
 		if err != nil {
 			return err
 		}
@@ -261,7 +265,7 @@ func (s *Server) geoipInventory(ctx context.Context) (geoipInventoryRead, error)
 		}
 		return nil
 	}
-	if err := add(s.cfg.Releases, ""); err != nil {
+	if err := add(""); err != nil {
 		return inv, err
 	}
 	if s.cfg.Registry == "" {
@@ -296,7 +300,7 @@ func (s *Server) geoipInventory(ctx context.Context) (geoipInventoryRead, error)
 				inv.expected[geoipBoxKey{f.Name, fb.Label}] = true
 			}
 		}
-		if err := add(release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"), f.Name); err != nil {
+		if err := add(f.Name); err != nil {
 			// That fleet's heartbeats are unknown: its expected boxes are
 			// missing from boxes and block as "no heartbeat".
 			inv.heartbeatsComplete = false

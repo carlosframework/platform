@@ -58,22 +58,23 @@ type AppView struct {
 	AllMismatched bool
 	// Pipeline is the app's declared release pipeline (release pipelines v2
 	// §2) — nil for a legacy app that has never opted in, or when the read
-	// failed (best-effort for a VIEW: a page that cannot read the object
-	// degrades to the legacy ladder rather than failing outright; a WRITE
-	// door such as handlePromote reads its own copy and refuses on error
-	// instead, which is the place that distinction is load-bearing).
+	// failed (PipelineErr then says why: best-effort for a VIEW, a page that
+	// cannot read the object degrades to the legacy ladder rather than
+	// failing outright; a WRITE door such as handlePromote reads its own
+	// copy and refuses on error instead, which is the place that
+	// distinction is load-bearing).
 	//
-	// Deliberately NOT populated by Assemble (view.go's own tagByRelease
-	// precedent: VersionView.Tag is never read there either — every caller
-	// that wants it joins separately). Assemble builds a whole account's app
-	// list for the account home page, which never renders Ladder or
-	// Pipeline at all; a pipeline read per app there would be a bucket GET
-	// nobody looks at. appPage (server.go) is the one place every APP page
-	// funnels through, so it is the one place that reads this, and rebuilds
-	// Ladder — and corrects each ChannelView's BakedUntil, which the legacy
-	// per-app table below computes and which means nothing for a pipelined
-	// channel's own window (Task 9 review) — once it has one.
-	Pipeline *release.Pipeline
+	// Assemble fills it from the app's frame (appframe.go), which reads the
+	// pipeline alongside the channels so every app tab, the pending cards
+	// and the Pipeline settings section share one read. Assemble itself
+	// does not apply it: appPage (server.go) is the one place every APP
+	// page funnels through, so it is the one place that rebuilds Ladder —
+	// and corrects each ChannelView's BakedUntil, which the legacy per-app
+	// table computes and which means nothing for a pipelined channel's own
+	// window (Task 9 review) — from it (applyPipelineView). The account
+	// home page never renders Ladder or Pipeline.
+	Pipeline    *release.Pipeline
+	PipelineErr string
 }
 
 // OneChannelPipeline reports whether this app has opted into a pipeline with
@@ -574,6 +575,15 @@ func openRegistry(path string) (consoleRegistry, error) {
 // cannot be read costs that app its remote rows and nothing else. nil is
 // the console box's registry alone.
 func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, dns DNSTargets, remote *remoteRows) ([]AppView, error) {
+	return assembleViews(ctx, regPath, acct, apps, dns, remote, func(app string) appFrame {
+		return loadAppFrame(ctx, s, pub, acct, app)
+	})
+}
+
+// assembleViews is Assemble with each app's release-store reads coming from
+// frame: a fresh load for Assemble, the frame cache for a page view
+// (Server.assembleApps).
+func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns DNSTargets, remote *remoteRows, frame func(app string) appFrame) ([]AppView, error) {
 	reg, err := openRegistry(regPath)
 	if err != nil {
 		return nil, err
@@ -646,8 +656,9 @@ func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.
 		if remote != nil {
 			byApp[app], domainsByApp[app] = addRemoteRows(remote, acct, app, localHosts, byApp[app], domainsByApp[app], dns)
 		}
-		channels := assembleChannels(ctx, s, pub, acct, app, now)
-		pv := assembleProduction(ctx, s, pub, acct, app, channels, byApp[app], now)
+		f := frame(app)
+		channels := assembleChannels(f, now)
+		pv := assembleProduction(f, channels, byApp[app], now)
 		if pv.Err == "" && !pv.On {
 			// No production flag (or off): nothing bakes, so no estimate. An
 			// Err keeps the estimate — boxes fail toward baking.
@@ -667,13 +678,14 @@ func Assemble(ctx context.Context, regPath string, s release.Store, pub ed25519.
 			Channels: channels,
 			Canaries: assembleCanaries(channels, byApp[app]),
 			// nil pipeline here, always: this Ladder is the legacy shape.
-			// Pipeline itself is deliberately NOT read here — see
-			// AppView.Pipeline's doc comment — so appPage (server.go) is
-			// where a single app's view gets pipeline-aware, and rebuilds
-			// Ladder from the corrected Channels once it has one.
-			Ladder:     assembleLadder(channels, byApp[app], nil, now),
-			Production: pv,
-			routeFleet: fleetFromRoutes(routes, acct, app),
+			// appPage (server.go) is where a single app's view gets
+			// pipeline-aware (applyPipelineView), and rebuilds Ladder from
+			// the corrected Channels once it has one.
+			Ladder:      assembleLadder(channels, byApp[app], nil, now),
+			Production:  pv,
+			Pipeline:    f.Pipeline,
+			PipelineErr: f.PipelineErr,
+			routeFleet:  fleetFromRoutes(routes, acct, app),
 		})
 	}
 	return out, nil
@@ -809,31 +821,21 @@ func tagByRelease(ctx context.Context, s release.Store, acct, app string) (map[s
 	return tagIndex(tags), nil
 }
 
-// assembleChannels lists the app's account-qualified channel pointers and
-// resolves each one. An app whose objects are still at the legacy unqualified
-// keys lists as empty here, exactly as the fleet sees it — the console showing
+// assembleChannels turns the frame's channel pointers (the app's
+// account-qualified channels, listed and resolved by loadAppFrame) into the
+// view's rows. An app whose objects are still at the legacy unqualified keys
+// lists as empty, exactly as the fleet sees it — the console showing
 // channels the boxes cannot follow is the disagreement the retired
 // read-fallback used to create.
-func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string, now time.Time) []ChannelView {
-	prefix := release.ChannelsPrefix(acct, app)
-	keys, err := s.List(ctx, prefix)
-	if err != nil {
-		return []ChannelView{{Name: "(all)", Err: "listing channels: " + err.Error()}}
+func assembleChannels(f appFrame, now time.Time) []ChannelView {
+	if f.ChannelsErr != "" {
+		return []ChannelView{{Name: "(all)", Err: "listing channels: " + f.ChannelsErr}}
 	}
-	var names []string
-	for _, k := range keys {
-		name := strings.TrimPrefix(k, prefix)
-		if !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		names = append(names, strings.TrimSuffix(name, ".json"))
-	}
-	sort.Strings(names)
 	var out []ChannelView
-	for _, name := range names {
-		p, err := release.Channel(ctx, s, pub, acct, app, name)
-		if err != nil {
-			out = append(out, ChannelView{Name: name, Err: err.Error()})
+	for _, fc := range f.Channels {
+		name, p := fc.Name, fc.Pointer
+		if fc.Err != "" || p == nil {
+			out = append(out, ChannelView{Name: name, Err: fc.Err})
 			continue
 		}
 		cv := ChannelView{
@@ -862,14 +864,14 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 	return out
 }
 
-// assembleProduction reads the app's flag and derives the console's view of
-// it: on/off, the turning-off ratchet estimate, and the prod-wiring nudge.
-func assembleProduction(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string, channels []ChannelView, routes []RouteView, now time.Time) ProductionView {
+// assembleProduction derives the console's view of the frame's production
+// flag: on/off, the turning-off ratchet estimate, and the prod-wiring nudge.
+func assembleProduction(f appFrame, channels []ChannelView, routes []RouteView, now time.Time) ProductionView {
 	pv := ProductionView{}
-	flag, err := release.GetProduction(ctx, s, pub, acct, app)
+	flag := f.Production
 	switch {
-	case err != nil:
-		pv.Err = err.Error()
+	case f.ProductionErr != "":
+		pv.Err = f.ProductionErr
 		pv.On = true // what the boxes will do: fail toward baking
 		return pv
 	case flag != nil:

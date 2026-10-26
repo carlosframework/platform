@@ -66,8 +66,12 @@ type perfScreenTarget struct {
 var perfQuiesce = func(fx *consoleFixture) {}
 
 // perfColdReset runs before a screen's cold request, so that it meets a
-// console that has cached nothing for it. Plan 2 fills it in.
-var perfColdReset = func(fx *consoleFixture) {}
+// console that has cached nothing for it: no app-tab frames (appframe.go)
+// and no remembered account manifests.
+var perfColdReset = func(fx *consoleFixture) {
+	fx.srv.frames.forgetAll()
+	fx.srv.manifestSeen.Clear()
+}
 
 // perfEnforce is whether timing fails the walk: only in CI, where the
 // machine is quiet enough to hold to a number. Call counts and fixture

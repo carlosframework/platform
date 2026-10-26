@@ -681,6 +681,20 @@ func loadBoxJoinComplete(ctx context.Context, s release.Store, now time.Time) (b
 	return joinBoxes(boxes, now), complete
 }
 
+// platformBoxJoin is loadBoxJoinComplete on the console's release store,
+// its box reports read once per request (loadBoxes).
+func (s *Server) platformBoxJoin(ctx context.Context, now time.Time) (boxJoin, bool) {
+	if s.cfg.Releases == nil {
+		return boxJoin{}, false
+	}
+	boxes, complete, err := s.loadBoxes(ctx, s.cfg.Releases, "")
+	if err != nil {
+		log.Printf("console: api instances: could not load status boxes for the list join: %v", err)
+		return boxJoin{}, false
+	}
+	return joinBoxes(boxes, now), complete
+}
+
 // loadRolloutJoin is the box join the instance list, the instance page and
 // the host-retry door share (Astra plan 6 R1 #6), so the three never
 // disagree about a host's rollout: the platform's boxes (status/boxes/),
@@ -708,7 +722,7 @@ func loadBoxJoinComplete(ctx context.Context, s release.Store, now time.Time) (b
 // still READ, whatever relevant says: completeness is scoped, the join's
 // content is not.
 func (s *Server) loadRolloutJoin(ctx context.Context, acct string, now time.Time, relevant map[string]bool) (boxJoin, bool) {
-	j, complete := loadBoxJoinComplete(ctx, s.cfg.Releases, now)
+	j, complete := s.platformBoxJoin(ctx, now)
 	if s.cfg.Releases == nil || s.cfg.Registry == "" {
 		return j, complete
 	}
@@ -731,7 +745,7 @@ func (s *Server) loadRolloutJoin(ctx context.Context, acct string, now time.Time
 		if f.Account != acct {
 			continue
 		}
-		boxes, fleetComplete, err := status.LoadBoxesComplete(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"))
+		boxes, fleetComplete, err := s.loadBoxes(ctx, s.cfg.Releases, "fleets/"+f.Name+"/")
 		if err != nil {
 			log.Printf("console: rollout join %s: fleet %s boxes: %v", acct, f.Name, err)
 			complete = complete && !counts(f.Name)

@@ -541,9 +541,18 @@ func (s *Server) remoteSource(ctx context.Context, acct string) *remoteRows {
 }
 
 // assembleApps is Assemble for a page view: the console box's registry rows
-// plus the account's instances on other boxes.
+// plus the account's instances on other boxes, each app's release-store
+// reads from the frame cache (appframe.go).
 func (s *Server) assembleApps(ctx context.Context, acct string, apps []string) ([]AppView, error) {
-	return Assemble(ctx, s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct, apps, s.dnsTargets(ctx), s.remoteSource(ctx, acct))
+	return s.assembleAppsNamed(ctx, acct, "", apps)
+}
+
+// assembleAppsNamed is assembleApps for a caller that knows the account's
+// name, which the frame cache keeps so a write addressed by name clears it.
+func (s *Server) assembleAppsNamed(ctx context.Context, acct, acctName string, apps []string) ([]AppView, error) {
+	return assembleViews(ctx, s.cfg.Registry, acct, apps, s.dnsTargets(ctx), s.remoteSource(ctx, acct), func(app string) appFrame {
+		return s.appFrame(ctx, acct, acctName, app)
+	})
 }
 
 // errRetireUnsettled is channelHosts' answer when no record names the

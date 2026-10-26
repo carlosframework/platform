@@ -542,6 +542,7 @@ func TestAssetsStatusJoinsPublishedGeneration(t *testing.T) {
 	if err := release.Promote(ctx, fx.rel, fx.priv, shipAssetsAccount, assetsApp, "stable", "v1"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame(assetsApp)
 	at := time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
 	edges := map[string]any{
 		"v": 1, "box": "box-a", "eip": "192.0.2.1", "region": "ie",

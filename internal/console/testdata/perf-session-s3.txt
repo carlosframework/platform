@@ -1,1 +1,1 @@
-1000 baseline before plan 2, 2026-10-26
+320 after console-perf-quick-wins, 2026-10-26

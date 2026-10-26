@@ -39,14 +39,22 @@ func shipVersion(t *testing.T, fx *consoleFixture, app, version string) {
 
 // seedChannel points a channel at a version through the UNCHECKED primitive.
 // That is deliberate: these are arrangements of the world the console then has
-// to read and gate, not promotions under test.
+// to read and gate, not promotions under test. Like every write straight into
+// the bucket, it then forgets the app's frame (forgetFrame).
 func seedChannel(t *testing.T, fx *consoleFixture, app, channel, version string, rec ...release.Promotion) {
 	t.Helper()
 	if err := release.Promote(context.Background(), fx.rel, fx.priv,
 		release.OpsAccount, app, channel, version, rec...); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame(app)
 }
+
+// forgetFrame drops app's app-tab frame (appframe.go). A test that writes a
+// channel, the production flag or the pipeline straight into the bucket is a
+// writer outside the console, which a running console sees within
+// appFrameTTL; this stands for that wait.
+func (fx *consoleFixture) forgetFrame(app string) { fx.srv.frames.clearApp(app) }
 
 // rungBlock cuts one rung's markup out of the rendered page, so "the beta rung
 // shows v4" is an assertion about the beta rung and not about the page
@@ -596,6 +604,7 @@ func seedExpiredCanary(t *testing.T, fx *consoleFixture, app, channel, version s
 		release.ChannelKey(release.OpsAccount, app, channel), wrapper, ""); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame(app)
 }
 
 // TestLadderPromotesOntoAnExpiredCanary pins spec §5's visibility-only
@@ -656,6 +665,7 @@ func TestLadderShowsBakeStateAndControls(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	_, _, body = get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, `action="/a/bab/apps/kass/fasttrack"`) {
 		t.Fatalf("no fast-track control on a held head:\n%s", rungBlock(t, body, "beta"))
@@ -729,6 +739,7 @@ func TestLadderBakeControlsMemberView(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	_, _, obody := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(obody, `name="production" value="off"`) {
 		t.Fatal("owner is not offered the turn-off control once bake is eligible — the member-only checks below would be vacuous")
@@ -759,6 +770,7 @@ func TestLadderUnreadableFlagOffersRepair(t *testing.T) {
 		release.ProductionKey(release.OpsAccount, "kass"), []byte("{not a wrapper"), ""); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, "Safety delay: this app's setting can't be read right now, so the delay stays on.") {
 		t.Fatalf("no error line for an unverifiable flag:\n%s", body)
@@ -800,9 +812,11 @@ func TestLadderTurningOffOffersTurnBackOn(t *testing.T) {
 	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", false, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, "turning off") {
 		t.Fatalf("a fresh off-flag on a held app does not say hosts are still ratcheting:\n%s", body)
@@ -834,6 +848,7 @@ func TestLadderNudgesProdWiredBakeOff(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); strings.Contains(body, "new versions go live immediately") {
 		t.Fatal("the nudge survived the flag turning on")
 	}

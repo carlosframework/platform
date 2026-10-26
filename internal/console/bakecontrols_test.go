@@ -98,6 +98,7 @@ func TestProductionOffIsOwnerPasskeyGated(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 
 	// Without the passkey the flag does not move.
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/production"),
@@ -128,6 +129,7 @@ func TestProductionOffMemberGets404(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -296,6 +298,7 @@ func TestPromoteEnableBakeSaysWhenItCouldNotRead(t *testing.T) {
 		release.ProductionKey(release.OpsAccount, "kass"), []byte("{not a wrapper"), ""); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}, "enable_bake": {"1"}, "confirmed": {"1"}})
@@ -342,6 +345,7 @@ func TestPromoteBakeNoteFollowsTheFlag(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	shipVersion(t, fx, "kass", "v4")
 	seedChannel(t, fx, "kass", "edge", "v4")
 	if status, _, body := postForm(t, c, fx.u("/apps/kass/promote"),

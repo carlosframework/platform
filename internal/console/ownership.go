@@ -165,6 +165,9 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
+	// The account is retired in the bucket now: forget that its manifest was
+	// seen, so nothing in this process vouches for it any more.
+	s.manifestSeen.Delete(acct.Sqid)
 	if err := s.store.DeleteAccount(acct.ID, time.Now()); err != nil {
 		log.Printf("console: delete account: %v", err)
 		s.setFlash(w, "err", deletionAdvice(err))

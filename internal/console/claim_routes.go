@@ -56,9 +56,19 @@ func claimHandlerName(h any) string {
 
 // registerRoute preserves each handler's existing authorization order. It adds
 // provenance for the effect-boundary audit; provenance does not grant a permit.
+//
+// Every non-GET request also clears the app-tab frame cache for the app (or
+// account) its pattern names, before its first response byte and again on
+// return (withFrameClear, appframe.go). The clear is the only thing it adds
+// ahead of the handler's own gates, and it changes no response.
+//
+// Every GET and HEAD request gets a request memo of its own (reqmemo.go),
+// so one page view reads each box report set, the edges files and the
+// app's instances.json at most once. Other requests get none.
 func (s *Server) registerRoute(pattern string, h http.HandlerFunc) {
 	e := claimEntry{Kind: "route", Pattern: pattern, Handler: claimHandlerName(h)}
 	s.claimEntries.add(e)
+	h = withReqMemoOnViews(s.withFrameClear(pattern, h))
 	if !s.cfg.HostClaim {
 		s.mux.HandleFunc(pattern, h)
 		return

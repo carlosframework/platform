@@ -190,6 +190,7 @@ func TestAPIInstanceGatePassDeployScope(t *testing.T) {
 		[]release.PipelineChannel{{Name: "edge"}, {Name: "stable"}}, "paul@keymail.dev"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 	if status, _, out := rawReq(t, http.MethodPost, edge, tok, ""); status != http.StatusForbidden {
 		t.Fatalf("deploy credential, edge host on a pipelined app = %d %s, want 403", status, out)
 	}

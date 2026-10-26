@@ -230,6 +230,7 @@ func TestAPIChannelsErrorRow(t *testing.T) {
 	if _, err := fx.rel.Put(context.Background(), release.ChannelKey(release.OpsAccount, "titogo", "broken"), garbage, ""); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-error-row")
 
 	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/channels", token)
@@ -352,6 +353,7 @@ func TestAPIChannelsPipelineUnreadableOmitsKey(t *testing.T) {
 	if _, err := fx.rel.Put(context.Background(), release.PipelineKey("bab", "widget"), []byte("not json"), ""); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("widget")
 	token := cliToken(t, fx, "paul@keymail.dev", "code-channels-pipeline-unreadable")
 
 	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/channels", token)
@@ -2423,6 +2425,7 @@ func TestAPITrashProductionRefused(t *testing.T) {
 		release.OpsAccount, "titogo", true, "paul@keymail.dev"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 
 	status, body := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/delete", token, "")
 	if status != http.StatusConflict {

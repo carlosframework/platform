@@ -108,6 +108,7 @@ func TestAPIPromoteHeldSaysWhenItLifts(t *testing.T) {
 	if err := release.SetProduction(context.Background(), fx.rel, fx.priv, release.OpsAccount, "titogo", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("titogo")
 	token := cliToken(t, fx, "paul@keymail.dev", "code-held-until")
 	before := time.Now()
 	code, body := postRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",

@@ -422,6 +422,7 @@ func TestAppDeleteRefusesAProductionApp(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
+	fx.forgetFrame("kass")
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
@@ -1136,7 +1137,7 @@ func TestAssembleSettingsListsRoutedDomainsWithoutABucket(t *testing.T) {
 	}
 	p := &page{AppName: "kass", Detail: detail}
 
-	sv := fx.srv.assembleSettings(context.Background(), p, acct)
+	sv := fx.srv.assembleSettings(context.Background(), p, acct, settingsSectionReads{domains: true, gates: true, deployEmpty: true, envs: true, store: true, mail: true, features: true})
 	if !sv.NoBucket || sv.StoreUnavailable || sv.MailUnavailable || sv.FeaturesUnavailable {
 		t.Fatalf("bucketless settings flags = NoBucket %v, unavailable %v/%v/%v", sv.NoBucket,
 			sv.StoreUnavailable, sv.MailUnavailable, sv.FeaturesUnavailable)

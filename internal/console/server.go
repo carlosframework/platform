@@ -906,6 +906,12 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
+	// process has seen exist (read, or written by the backfill), so an app
+	// tab stops asking the bucket for it on every view. Keyed by sqid, value
+	// struct{}; handleDeleteAccount forgets the sqid it retires.
+	manifestSeen sync.Map
+
 	// billing is nil when billing is off (Config.Billing, plans 6a).
 	billing *billingRuntime
 
@@ -1286,6 +1292,8 @@ type Server struct {
 	// (applocks.go). Zero values are ready.
 	appLocks  keyedLocks
 	acctLocks keyedLocks
+	// frames is the app-tab frame cache (appframe.go). Zero value ready.
+	frames appFrames
 	// hostLocks is withHostname's refcounted mutex per hostname
 	// (lifetimes.go), and lifetimeLogged the last time each hourly lifetime
 	// log line was written, pruned past two hours. Zero values are ready.
@@ -3562,7 +3570,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(apps) > 0 {
-		views, err := s.assembleApps(r.Context(), acct.Sqid, apps)
+		views, err := s.assembleAppsNamed(r.Context(), acct.Sqid, acct.Name, apps)
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -3637,17 +3645,19 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	if role == RoleOwner {
 		s.servicePane(&p, acct)
 	}
-	// The account's own Errors log level. Resolved with an EMPTY app name on
-	// purpose: AppKey(sqid, "") names a key no app ever writes, so the app
-	// layer contributes nothing and what comes back is the account setting
-	// or the default — which is exactly what this page sets. A failed read
-	// is said rather than defaulted (see ErrLevelUnread), and never fails
-	// the page.
-	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, ""); err != nil {
+	// The account's own Errors log level: the account's telemetry object,
+	// the key the two account forms write, folded over the defaults. No app
+	// layer is read (an empty app name would name apps/<sqid>//telemetry.json,
+	// which nothing writes). A failed read is said rather than defaulted (see
+	// ErrLevelUnread), and never fails the page. A bucketless console folds
+	// the defaults, as telemetry.Resolve does.
+	if s.cfg.Releases == nil {
+		p.ErrLevelSetting = telemetry.Fold(telemetry.Settings{}, telemetry.Settings{})
+	} else if st, _, err := telemetry.Read(r.Context(), s.cfg.Releases, telemetry.AccountKey(acct.Sqid)); err != nil {
 		log.Printf("console: account telemetry %s: %v", acct.Sqid, err)
 		p.ErrLevelUnread = true
 	} else {
-		p.ErrLevelSetting = res
+		p.ErrLevelSetting = telemetry.Fold(st, telemetry.Settings{})
 	}
 	// The analytics switch is the OTHER half of that same resolved object —
 	// one settings file, one read — under the name its own section uses.
@@ -3733,7 +3743,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	// bucket hiccup there is deliberately non-fatal, and this is where it gets
 	// another chance. Best-effort — a page view never fails on it.
 	s.ensureAccountManifest(r.Context(), acct)
-	views, err := s.assembleApps(r.Context(), acct.Sqid, []string{app})
+	views, err := s.assembleAppsNamed(r.Context(), acct.Sqid, acct.Name, []string{app})
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -3782,7 +3792,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 			p.Detail.RouteAccount = review.Groups[0].Account.Sqid
 		}
 	}
-	s.applyPipelineView(r.Context(), p.Detail, acct)
+	s.applyPipelineView(p.Detail, acct)
 	return p, acct, true
 }
 
@@ -3810,14 +3820,12 @@ func hasPublishedChannel(channels []ChannelView) bool {
 // disagree again by construction. Best-effort and view-only, like every
 // other read in this family: an unreadable pipeline degrades the render to
 // the legacy ladder rather than failing the page.
-func (s *Server) applyPipelineView(ctx context.Context, view *AppView, acct *Account) {
-	ctx, cancel := context.WithTimeout(ctx, pipelineStoreTimeout)
-	defer cancel()
-	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, view.App)
-	if err != nil {
-		log.Printf("console: app page %s/%s: read pipeline: %v", acct.Sqid, view.App, err)
+func (s *Server) applyPipelineView(view *AppView, acct *Account) {
+	if view.PipelineErr != "" {
+		log.Printf("console: app page %s/%s: read pipeline: %s", acct.Sqid, view.App, view.PipelineErr)
 		return
 	}
+	pipe := view.Pipeline
 	if pipe == nil {
 		return
 	}
@@ -3942,9 +3950,9 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, app, err)
 	} else if len(pcs) > 0 {
-		// One pipeline read for the whole card: the rows show the quorum
+		// The frame's pipeline for the whole card: the rows show the quorum
 		// EXECUTION will require, not the one they were proposed under.
-		p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, app))
+		p.Pending = s.pendingChangeViews(pcs, p.Detail.Pipeline)
 	}
 	s.render(w, http.StatusOK, "app_overview", p)
 }
@@ -3961,9 +3969,10 @@ const overviewActivityCap = 5
 // Its data, in one place for perf plan 2's cache. From appPage's p.Detail:
 // Channels (Live now targets, What's next, the Channels fold, promote
 // options), Routes (Live now's running versions and instance counts),
-// Pipeline and OneChannelPipeline (Live now's columns and rows, the folds),
-// Canaries (the Canaries fold) and Production (the ladder). Read here, per
-// request: PendingChangesForContext and pendingPipeline (the pending card),
+// Pipeline and OneChannelPipeline (Live now's columns and rows, the folds,
+// the pending card's quorum), Canaries (the Canaries fold) and Production
+// (the ladder). Read here, per request: PendingChangesForContext (the
+// pending card),
 // versionsPage (Versions, and from the same listing page 1's names for the
 // canary form, whatever ?page= is), release.ListTags (tag pills and the
 // Tags fold), release.GetRetention (the retention line) and attachHint (the
@@ -3983,7 +3992,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
 	} else if len(pcs) > 0 {
-		p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, p.AppName))
+		p.Pending = s.pendingChangeViews(pcs, p.Detail.Pipeline)
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
@@ -4172,9 +4181,11 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 			p.LogHosts = append(p.LogHosts, rt.Host)
 		}
 	}
+	// The records' hosts come from the page's own record read (pageRecords,
+	// held in the box-report cache), not a second listing of its own.
 	if s.cfg.Releases != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
-		recs, _, err := s.listRecords(ctx, acct.Sqid, p.AppName, instanceListMax)
+		recs, err := s.pageRecords(ctx, acct.Sqid, p.AppName)
 		cancel()
 		if err == nil {
 			for _, rec := range recs {
@@ -4415,26 +4426,47 @@ func setAppSettingsSection(p *page, section string) {
 }
 
 // settingsSectionReads is what one settings section renders beyond the
-// app-tab frame, so a section view reads only that. record is the
-// SettingsView assembleSettings builds (domains, gates, environments,
-// storage, email, features, rename and the account move: every section that
-// reads .Settings); telemetry is the resolved errors and analytics settings;
-// swap is the swap policy; placement is the Placement section's registry
-// read. A section that reads none of these (Delete) costs only the frame.
-type settingsSectionReads struct{ record, telemetry, swap, placement bool }
+// app-tab frame, so a section view reads only that. The first seven are the
+// parts of the SettingsView assembleSettings builds: domains (claims, box
+// reports and cert-warm records), gates (the instance records), deployEmpty
+// (the never-shipped check behind the rename form), envs (each environment
+// and its store), store (the app's own store plus the environment stores),
+// mail and features. telemetry is the resolved errors and analytics
+// settings; swap is the swap policy; placement is the Placement section's
+// registry read. A section that reads none of these (Delete) costs only the
+// frame.
+type settingsSectionReads struct {
+	domains, gates, deployEmpty, envs, store, mail, features bool
+	telemetry, swap, placement                               bool
+}
+
+// record reports whether the section reads any part of the SettingsView.
+// General does, by its deployEmpty read: the rename form, the control-plane
+// flag and the account mismatch come with it.
+func (r settingsSectionReads) record() bool {
+	return r.domains || r.gates || r.deployEmpty || r.envs || r.store || r.mail || r.features
+}
 
 func settingsSectionReadsFor(section string) settingsSectionReads {
 	switch section {
 	case "general":
-		return settingsSectionReads{record: true, swap: true}
+		return settingsSectionReads{deployEmpty: true, swap: true}
+	case "domains":
+		return settingsSectionReads{domains: true, gates: true}
+	case "environments":
+		return settingsSectionReads{envs: true}
+	case "storage":
+		return settingsSectionReads{store: true}
+	case "email":
+		return settingsSectionReads{mail: true}
+	case "features":
+		return settingsSectionReads{features: true}
 	case "placement":
 		return settingsSectionReads{placement: true}
 	case "errors-analytics":
 		return settingsSectionReads{telemetry: true}
-	case "delete":
+	default: // delete
 		return settingsSectionReads{}
-	default: // domains, environments, storage, email, features
-		return settingsSectionReads{record: true}
 	}
 }
 
@@ -4442,8 +4474,8 @@ func settingsSectionReadsFor(section string) settingsSectionReads {
 // settingsSectionReadsFor).
 func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account, section string) {
 	reads := settingsSectionReadsFor(section)
-	if reads.record {
-		p.Settings = s.assembleSettings(r.Context(), p, acct)
+	if reads.record() {
+		p.Settings = s.assembleSettings(r.Context(), p, acct, reads)
 	}
 	if reads.placement {
 		s.populateAppPlacement(p, acct)
@@ -4520,9 +4552,13 @@ func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
 	if s.cfg.Releases == nil {
 		return
 	}
+	if _, ok := s.manifestSeen.Load(acct.Sqid); ok {
+		return // seen in this process — nothing to check or backfill
+	}
 	key := AccountManifestKey(acct.Sqid)
 	_, _, err := s.cfg.Releases.Get(ctx, key)
 	if err == nil {
+		s.manifestSeen.Store(acct.Sqid, struct{}{})
 		return // already there — nothing to backfill
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -4533,6 +4569,7 @@ func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
 		log.Printf("console: backfill account manifest %s: %v", key, err)
 		return
 	}
+	s.manifestSeen.Store(acct.Sqid, struct{}{})
 	log.Printf("console: backfilled account manifest for %s (%s)", acct.Sqid, acct.Name)
 }
 
@@ -5835,7 +5872,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 // of a transient bucket error sends them at a door that will refuse them.
 // Unreadable therefore renders the neutral form, never the enable step.
 func (s *Server) instanceDomainFor(ctx context.Context, sqid, app string) (domain string, absent bool) {
-	m, err := provision.GetManifest(ctx, s.cfg.Releases, sqid, app)
+	m, err := s.instancesManifest(ctx, sqid, app)
 	switch {
 	case err == nil:
 		return m.Domain, false
