@@ -190,15 +190,32 @@ func (s *Server) pageBoxReports(ctx context.Context) ([]status.Box, bool) {
 		gen := c.gen
 		c.mu.Unlock()
 
-		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)
-		boxes, complete, err := status.LoadBoxesComplete(loadCtx, s.cfg.Releases)
-		cancel()
-		if err != nil {
-			log.Printf("console: box reports for the app pages: %v", err)
-			boxes, complete = nil, false
+		// A read of the platform's boxes this request has already finished
+		// (the instance list's rollout join, loadBoxes) is the read this
+		// load would make, so it is held instead, timed from when it
+		// finished, but only when it began at this generation: a read that
+		// began before an invalidation is what the invalidation discards.
+		// Otherwise the load is the cache's own.
+		var (
+			boxes    []status.Box
+			complete bool
+			err      error
+			at       time.Time
+		)
+		if l, ok := memoFinished[loadedBoxes](ctx, boxesMemoKey("")); ok && l.gen == gen {
+			boxes, complete, at = l.boxes[:len(l.boxes):len(l.boxes)], l.complete, c.clock().Add(-time.Since(l.at))
+		} else {
+			loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)
+			boxes, complete, err = loadBoxesConcurrently(loadCtx, s.cfg.Releases)
+			cancel()
+			if err != nil {
+				log.Printf("console: box reports for the app pages: %v", err)
+				boxes, complete = nil, false
+			}
+			at = c.clock()
 		}
 		c.mu.Lock()
-		c.at, c.valid, c.failed, c.boxes, c.complete = c.clock(), c.gen == gen, err != nil || !complete, boxes, complete
+		c.at, c.valid, c.failed, c.boxes, c.complete = at, c.gen == gen, err != nil || !complete, boxes, complete
 		c.loading = nil
 		close(done)
 		c.mu.Unlock()
@@ -506,17 +523,24 @@ func (s *Server) pageRecords(ctx context.Context, acct, app string) ([]provision
 		hosts = append(hosts, host)
 	}
 	sort.Strings(hosts)
-	recs := make([]provision.Record, 0, len(hosts))
-	for _, host := range hosts {
-		rec, _, err := provision.ReadRecordJudged(ctx, store, judge, acct, app, host)
+	// Each host's record (and, judged, its slot after it) is read on its
+	// own, readConcurrency hosts at a time; recs keeps host order.
+	read := make([]*provision.Record, len(hosts))
+	forEachLimit(len(hosts), readConcurrency, func(i int) {
+		rec, _, err := provision.ReadRecordJudged(ctx, store, judge, acct, app, hosts[i])
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			continue
 		case err != nil:
-			log.Printf("console: instance record %s/%s/%s: %v", acct, app, host, err)
-			continue
+			log.Printf("console: instance record %s/%s/%s: %v", acct, app, hosts[i], err)
+		default:
+			read[i] = rec
 		}
-		recs = append(recs, *rec)
+	})
+	recs := make([]provision.Record, 0, len(hosts))
+	for _, rec := range read {
+		if rec != nil {
+			recs = append(recs, *rec)
+		}
 	}
 	s.boxReports.holdRecords(gen, k, slices.Clone(recs))
 	return recs, nil
@@ -549,8 +573,64 @@ func (s *Server) assembleApps(ctx context.Context, acct string, apps []string) (
 
 // assembleAppsNamed is assembleApps for a caller that knows the account's
 // name, which the frame cache keeps so a write addressed by name clears it.
+//
+// Each app's frame and instance records, and the box reports, are read
+// before Assemble runs, all at once (readConcurrency at a time), and
+// Assemble is handed what they read: the same reads, through the same
+// caches, that Assemble would otherwise make one app after another.
 func (s *Server) assembleAppsNamed(ctx context.Context, acct, acctName string, apps []string) ([]AppView, error) {
-	return assembleViews(ctx, s.cfg.Registry, acct, apps, s.dnsTargets(ctx), s.remoteSource(ctx, acct), func(app string) appFrame {
+	remote := s.remoteSource(ctx, acct)
+	var names []string
+	for _, app := range apps {
+		if app != "" && !slices.Contains(names, app) {
+			names = append(names, app)
+		}
+	}
+	type records struct {
+		recs []provision.Record
+		err  error
+	}
+	frames := make([]appFrame, len(names))
+	recs := make([]records, len(names))
+	var dns DNSTargets
+	// Task 0 is the DNS guidance's edge addresses (a cached fold, read
+	// when it has aged); tasks 1 to len(names) are the apps' frames; with
+	// remote rows, the next len(names) are their records and the last
+	// warms the box reports remote rows join against (remoteFacts, whose
+	// read every app's facts share).
+	tasks := 1 + len(names)
+	if remote != nil && len(names) > 0 {
+		tasks += len(names) + 1
+	}
+	forEachLimit(tasks, readConcurrency, func(task int) {
+		i := task - 1
+		switch {
+		case i < 0:
+			dns = s.dnsTargets(ctx)
+		case i < len(names):
+			frames[i] = s.appFrame(ctx, acct, acctName, names[i])
+		case i < 2*len(names):
+			r, err := remote.records(names[i-len(names)])
+			recs[i-len(names)] = records{r, err}
+		default:
+			remote.facts(names[0])
+		}
+	})
+	index := func(app string) int { return slices.Index(names, app) }
+	if remote != nil {
+		read := *remote
+		read.records = func(app string) ([]provision.Record, error) {
+			if i := index(app); i >= 0 {
+				return recs[i].recs, recs[i].err
+			}
+			return remote.records(app)
+		}
+		remote = &read
+	}
+	return assembleViews(ctx, s.cfg.Registry, acct, apps, dns, remote, func(app string) appFrame {
+		if i := index(app); i >= 0 {
+			return frames[i]
+		}
 		return s.appFrame(ctx, acct, acctName, app)
 	})
 }

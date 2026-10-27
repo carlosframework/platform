@@ -166,9 +166,12 @@ func TestLatencyAppClientAnswersTheContract(t *testing.T) {
 // cache answers an app page from memory in far less than the budget, so
 // whether the over-budget warning fired would depend on how fast the
 // page is; reading the frame afresh through the delayed fake makes the
-// view's S3 round trips the cost, whatever the cache saves.
+// view's S3 round trips the cost, whatever the cache saves. The frame's
+// reads run at once (console-perf-hot-routes), so the delay is 50 ms here,
+// not the walk's 25: the cold page's few rounds of them still cross the
+// budget.
 func TestFixtureOverTheS3FakeServesAppPage(t *testing.T) {
-	lat := &perfLatency{S3Delay: 25 * time.Millisecond, HostDelay: 40 * time.Millisecond}
+	lat := &perfLatency{S3Delay: 50 * time.Millisecond, HostDelay: 40 * time.Millisecond}
 	fx := newConsoleFixtureWith(t, consoleFixtureOptions{WithKey: true, S3: lat, AppClient: lat.AppClient()})
 	c := signInPaul(t, fx)
 	const screen = "GET /a/{sqid}/apps/{app}"
@@ -232,8 +235,10 @@ func TestFixtureOverTheS3FakeServesAppPage(t *testing.T) {
 	if fake <= 0 || sample != fake || background != 0 {
 		t.Errorf("delayed view: sample Calls[s3] = %d (background %d), the fake answered %d; want them equal", sample, background, fake)
 	}
-	if took, floor := time.Since(start), time.Duration(fake)*lat.S3Delay; took < floor {
-		t.Errorf("delayed view with S3 delays on took %v, under %d requests at %v", took, fake, lat.S3Delay)
+	// Some reads overlap, so the view waits at least one delay, not one per
+	// request.
+	if took := time.Since(start); took < lat.S3Delay {
+		t.Errorf("delayed view with S3 delays on took %v, under one request at %v", took, lat.S3Delay)
 	}
 	if g := findGroup(fx.srv.PerfGroups(), screen); g == nil || g.Requests != 2 {
 		t.Errorf("app page group = %+v, want two requests", g)

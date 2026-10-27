@@ -133,9 +133,17 @@ func loadPerfBudgets(t testing.TB) map[string]perfRecord {
 	return recs
 }
 
+// perfCLIScreens are the CLI JSON doors the walk requests, with the CLI's
+// bearer token: the ones flagship's speed table put among the slowest
+// GETs (console-perf-hot-routes). Every other door under /api/ is left out.
+var perfCLIScreens = map[string]bool{
+	"GET /api/cli/apps/{account}/{app}/instances": true,
+	"GET /api/cli/system/status":                  true,
+}
+
 // perfInventory is the screens the walk can request: every registered route
 // that answers GET (pattern "GET /x" or method-less "/x"), minus the CLI JSON
-// doors under /api/ and /healthz. Sorted.
+// doors under /api/ other than perfCLIScreens, and /healthz. Sorted.
 func perfInventory(entries []claimEntry) []string {
 	var out []string
 	for _, e := range entries {
@@ -143,7 +151,7 @@ func perfInventory(entries []claimEntry) []string {
 			continue
 		}
 		path, _ := perfScreenPath(e.Pattern)
-		if path == "/api" || strings.HasPrefix(path, "/api/") || path == "/healthz" {
+		if (path == "/api" || strings.HasPrefix(path, "/api/")) && !perfCLIScreens[e.Pattern] || path == "/healthz" {
 			continue
 		}
 		out = append(out, e.Pattern)
@@ -235,10 +243,11 @@ func TestPerfInventoryIncludesMethodlessScreens(t *testing.T) {
 		{Kind: "route", Pattern: "POST /b"},
 		{Kind: "route", Pattern: "/api/economics/bill"},
 		{Kind: "route", Pattern: "GET /api/cli/x"},
+		{Kind: "route", Pattern: "GET /api/cli/system/status"},
 		{Kind: "route", Pattern: "GET /healthz"},
 		{Kind: "worker", Pattern: "StartX"},
 	})
-	want := []string{"/fleet/architecture", "GET /a"}
+	want := []string{"/fleet/architecture", "GET /a", "GET /api/cli/system/status"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -253,7 +262,7 @@ func TestPerfInventoryOfTheRealConsole(t *testing.T) {
 		if strings.HasPrefix(s, "POST ") {
 			t.Errorf("inventory holds %q", s)
 		}
-		if p, _ := perfScreenPath(s); p == "/api" || strings.HasPrefix(p, "/api/") {
+		if p, _ := perfScreenPath(s); (p == "/api" || strings.HasPrefix(p, "/api/")) && !perfCLIScreens[s] {
 			t.Errorf("inventory holds %q", s)
 		}
 	}
@@ -262,6 +271,8 @@ func TestPerfInventoryOfTheRealConsole(t *testing.T) {
 		"GET /a/{sqid}/apps/{app}/settings/{section}",
 		"/fleet/architecture",
 		"GET /fleet/metrics",
+		"GET /api/cli/apps/{account}/{app}/instances",
+		"GET /api/cli/system/status",
 	} {
 		if !have[want] {
 			t.Errorf("inventory lacks %q", want)

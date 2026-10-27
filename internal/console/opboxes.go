@@ -42,7 +42,7 @@ func (s *Server) opHostRows(ctx context.Context, p *page) (rows []HostRow, compl
 	if s.cfg.Releases == nil {
 		return nil, true, nil
 	}
-	boxes, complete, err := status.LoadBoxesComplete(ctx, s.cfg.Releases)
+	boxes, complete, err := loadBoxesConcurrently(ctx, s.cfg.Releases)
 	if err != nil {
 		return nil, false, err
 	}
@@ -75,9 +75,28 @@ func (s *Server) handleBoxes(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	p := s.opPage(addr, raw, "boxes")
-	f, err := s.opFleetJSON(ctx, &p)
-	if err != nil {
-		log.Printf("console: fleet view: %v", err)
+	// The page's three bucket reads are independent and run at once:
+	// status/fleet.json, the box reports, and (for a store operator) the
+	// storage queue. Operator pages are seldom viewed and keep no cache.
+	var (
+		f                  *status.Fleet
+		fleetErr, hostsErr error
+		hosts              []HostRow
+		complete           bool
+		storeN             *int
+		storeErr           error
+	)
+	runConcurrently(
+		func() { f, fleetErr = s.opFleetJSON(ctx, &p) },
+		func() { hosts, complete, hostsErr = s.opHostRows(ctx, &p) },
+		func() {
+			if p.Op.StoreOperator {
+				storeN, storeErr = s.opStorePending(ctx, &p)
+			}
+		},
+	)
+	if fleetErr != nil {
+		log.Printf("console: fleet view: %v", fleetErr)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read fleet status. Please try again.")
 		return
 	}
@@ -87,7 +106,7 @@ func (s *Server) handleBoxes(w http.ResponseWriter, r *http.Request) {
 	// rather than turning a readable page into a 500. It says so (OPS-154)
 	// where the Hosts table would be. A report that could not be read says
 	// so too, above the rows that were.
-	hosts, complete, err := s.opHostRows(ctx, &p)
+	err := hostsErr
 	switch {
 	case err != nil:
 		log.Printf("console: fleet hosts: %v", err)
@@ -122,11 +141,10 @@ func (s *Server) handleBoxes(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Fleet, p.Hosts, p.BoxRegions, p.FleetAppRegions = f, hosts, labels, appRegions
 	if p.Op.StoreOperator {
-		n, err := s.opStorePending(ctx, &p)
-		if err != nil {
-			log.Printf("console: boxes storage queue: %v", err)
+		if storeErr != nil {
+			log.Printf("console: boxes storage queue: %v", storeErr)
 		}
-		p.StorePending, p.StoreQueueUnknown = n, n == nil
+		p.StorePending, p.StoreQueueUnknown = storeN, storeN == nil
 	}
 	p.Jobs = opJobRows(s.jobs.Snapshot())
 	s.render(w, http.StatusOK, "ops_boxes", p)

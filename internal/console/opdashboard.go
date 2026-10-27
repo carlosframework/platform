@@ -377,13 +377,27 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		d.Activity = feed
 	}
 
-	f, fleetErr := s.opFleetJSON(ctx, &p)
+	// The dashboard's three bucket reads are independent and run at once:
+	// status/fleet.json, the box reports and the storage queue. Operator
+	// pages are seldom viewed and keep no cache.
+	var (
+		f                  *status.Fleet
+		fleetErr, hostsErr error
+		hosts              []HostRow
+		complete           bool
+		pending            *int
+		pendingErr         error
+	)
+	runConcurrently(
+		func() { f, fleetErr = s.opFleetJSON(ctx, &p) },
+		func() { hosts, complete, hostsErr = s.opHostRows(ctx, &p) },
+		func() { pending, pendingErr = s.opStorePending(ctx, &p) },
+	)
 	if fleetErr != nil {
 		log.Printf("console: dashboard fleet view: %v", fleetErr)
 		f = nil
 	}
 	d.HasFleet = f != nil
-	hosts, complete, hostsErr := s.opHostRows(ctx, &p)
 	if hostsErr != nil {
 		log.Printf("console: dashboard fleet hosts: %v", hostsErr)
 		d.HostsUnread = opHostsUnread
@@ -399,9 +413,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			d.Boxes[i].Region = name
 		}
 	}
-	pending, err := s.opStorePending(ctx, &p)
-	if err != nil {
-		log.Printf("console: dashboard storage queue: %v", err)
+	if pendingErr != nil {
+		log.Printf("console: dashboard storage queue: %v", pendingErr)
 	}
 	alerts, known := s.alertsNow.Firing()
 	jobs := s.jobs.Snapshot()

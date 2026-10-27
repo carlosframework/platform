@@ -99,47 +99,65 @@ func (f appFrame) clone() appFrame {
 	return out
 }
 
-// loadAppFrame makes the frame's reads, in the order the app tabs have
-// always made them: the channel listing, each channel, the production flag,
-// then the pipeline (bounded by pipelineStoreTimeout, as it always was).
+// loadAppFrame makes the frame's reads: the channel listing and each
+// channel, the production flag, and the pipeline (bounded by
+// pipelineStoreTimeout, as it always was). The three are independent and
+// run at once, and the channels are read readConcurrency at a time, kept in
+// name order.
 func loadAppFrame(ctx context.Context, st release.Store, pub ed25519.PublicKey, acct, app string) appFrame {
 	var f appFrame
+	runConcurrently(
+		func() { f.Channels, f.ChannelsErr = loadFrameChannels(ctx, st, pub, acct, app) },
+		func() {
+			if flag, err := release.GetProduction(ctx, st, pub, acct, app); err != nil {
+				f.ProductionErr = err.Error()
+			} else {
+				f.Production = flag
+			}
+		},
+		func() {
+			pctx, cancel := context.WithTimeout(ctx, pipelineStoreTimeout)
+			defer cancel()
+			if pipe, err := release.GetPipeline(pctx, st, pub, acct, app); err != nil {
+				f.PipelineErr = err.Error()
+			} else {
+				f.Pipeline = pipe
+			}
+		},
+	)
+	return f
+}
+
+// loadFrameChannels is the frame's channel listing and every channel's
+// pointer, sorted by name, or the listing's error text.
+func loadFrameChannels(ctx context.Context, st release.Store, pub ed25519.PublicKey, acct, app string) ([]frameChannel, string) {
 	prefix := release.ChannelsPrefix(acct, app)
 	keys, err := st.List(ctx, prefix)
 	if err != nil {
-		f.ChannelsErr = err.Error()
-	} else {
-		var names []string
-		for _, k := range keys {
-			name := strings.TrimPrefix(k, prefix)
-			if !strings.HasSuffix(name, ".json") {
-				continue
-			}
-			names = append(names, strings.TrimSuffix(name, ".json"))
+		return nil, err.Error()
+	}
+	var names []string
+	for _, k := range keys {
+		name := strings.TrimPrefix(k, prefix)
+		if !strings.HasSuffix(name, ".json") {
+			continue
 		}
-		sort.Strings(names)
-		for _, name := range names {
-			p, err := release.Channel(ctx, st, pub, acct, app, name)
-			if err != nil {
-				f.Channels = append(f.Channels, frameChannel{Name: name, Err: err.Error()})
-				continue
-			}
-			f.Channels = append(f.Channels, frameChannel{Name: name, Pointer: p})
+		names = append(names, strings.TrimSuffix(name, ".json"))
+	}
+	sort.Strings(names)
+	var out []frameChannel
+	if len(names) > 0 {
+		out = make([]frameChannel, len(names))
+	}
+	forEachLimit(len(names), readConcurrency, func(i int) {
+		p, err := release.Channel(ctx, st, pub, acct, app, names[i])
+		if err != nil {
+			out[i] = frameChannel{Name: names[i], Err: err.Error()}
+			return
 		}
-	}
-	if flag, err := release.GetProduction(ctx, st, pub, acct, app); err != nil {
-		f.ProductionErr = err.Error()
-	} else {
-		f.Production = flag
-	}
-	pctx, cancel := context.WithTimeout(ctx, pipelineStoreTimeout)
-	defer cancel()
-	if pipe, err := release.GetPipeline(pctx, st, pub, acct, app); err != nil {
-		f.PipelineErr = err.Error()
-	} else {
-		f.Pipeline = pipe
-	}
-	return f
+		out[i] = frameChannel{Name: names[i], Pointer: p}
+	})
+	return out, ""
 }
 
 type frameKey struct{ acct, app string }

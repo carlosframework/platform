@@ -1323,6 +1323,9 @@ type Server struct {
 	// every step of it is idempotent.
 	systemMu   sync.Mutex
 	systemJobs map[string]*systemJob
+	// bootstrapSum is the last sha256 the system status computed for
+	// bootstrap/carlos, with the ETag it was read under (bootstrapSHA256).
+	bootstrapSum bootstrapHash
 	// geoip is the single writer of control/geoip/ (geoip spec §3); nil
 	// when this console has no deployment bucket.
 	geoip         *geoipPublisher
@@ -1533,7 +1536,15 @@ func (s *Server) realFoldEdgeIPs(ctx context.Context) []string {
 	if s.cfg.Releases == nil {
 		return nil
 	}
-	ips := edgesfile.EdgeIPs(ctx, s.cfg.Releases, nil, time.Now())
+	// The box reports and the edges files are read concurrently
+	// (readConcurrently). The dry pass's body is a live box report and a
+	// versioned edges file for one made-up box at once, which EdgeIPs
+	// accepts for either without logging.
+	now := time.Now()
+	dry := []byte(`{"v":1,"box":"-","label":"-","generated_at":"` + now.UTC().Format(time.RFC3339) + `"}`)
+	ips := readConcurrently(ctx, s.cfg.Releases, dry, boxReportKeyLimit, func(st release.Store) []string {
+		return edgesfile.EdgeIPs(ctx, st, nil, now)
+	})
 	slices.Sort(ips)
 	return ips
 }

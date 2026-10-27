@@ -268,17 +268,35 @@ func (s *Server) systemFeed() publicrelease.Feed {
 // cannot be opened, or one whose fleets cannot be listed, is a fleet set this
 // console cannot see.
 func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bool, error) {
-	boxes, _, err := s.loadBoxes(ctx, s.cfg.Releases, "")
+	_, fleets, fleetsErr := s.systemFleets()
+	// The platform's heartbeats and each fleet's are read at once, then
+	// taken in the order they were always taken: the platform's, then the
+	// fleets in registry order.
+	type read struct {
+		boxes []status.Box
+		err   error
+	}
+	prefixes := []string{""}
+	if fleetsErr == nil {
+		for _, f := range fleets {
+			prefixes = append(prefixes, "fleets/"+f.Name+"/")
+		}
+	}
+	reads := make([]read, len(prefixes))
+	forEachLimit(len(prefixes), readConcurrency, func(i int) {
+		b, _, err := s.loadBoxes(ctx, s.cfg.Releases, prefixes[i])
+		reads[i] = read{b, err}
+	})
+	boxes, err := reads[0].boxes, reads[0].err
 	if err != nil {
 		return nil, false, err
 	}
-	_, fleets, err := s.systemFleets()
-	if err != nil {
-		return s.systemFleetsUnreadable(boxes, strict, err)
+	if fleetsErr != nil {
+		return s.systemFleetsUnreadable(boxes, strict, fleetsErr)
 	}
 	partial := false
-	for _, f := range fleets {
-		fb, _, err := s.loadBoxes(ctx, s.cfg.Releases, "fleets/"+f.Name+"/")
+	for i, f := range fleets {
+		fb, err := reads[i+1].boxes, reads[i+1].err
 		if err != nil {
 			if strict {
 				return nil, false, fmt.Errorf("fleet %s: cannot read its box heartbeats, refusing to guess which platforms to mirror: %w", f.Name, err)
@@ -690,7 +708,7 @@ func (s *Server) bootstrapState(ctx context.Context, stable *release.SystemPoint
 	row := map[string]any{"version": stable.Current.Version, "key": art.Key}
 	ctx, cancel := context.WithTimeout(ctx, bootstrapReadBudget)
 	defer cancel()
-	got, err := s.objectSHA256(ctx, bootstrapKey)
+	got, err := s.bootstrapSHA256(ctx)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil
@@ -703,6 +721,76 @@ func (s *Server) bootstrapState(ctx context.Context, stable *release.SystemPoint
 		row["state"] = "behind"
 	}
 	return row
+}
+
+// bootstrapHash is bootstrapSHA256's memory: the sha256 of bootstrap/carlos
+// as last read, and the ETag it was read under. mu is held across a
+// comparison, so two status reads never download the binary at once.
+type bootstrapHash struct {
+	mu   sync.Mutex
+	etag string
+	sum  string
+}
+
+// bootstrapSHA256 is objectSHA256 of bootstrapKey without downloading the
+// binary again while it has not changed. The first read streams the object
+// through a hasher and keeps the sum with the ETag it was read under. Each
+// later read asks the bucket for the object only if its ETag differs (a
+// conditional GET): an unchanged object answers 304 with no body, and its
+// sum is the one kept, since the same ETag names the same bytes. A changed
+// object comes back whole (in memory, once per change) and is hashed
+// afresh. So every status read still asks the bucket, and answers for the
+// object as it is at that moment; only the download of an unchanged binary
+// is gone. A store with no conditional read, or a conditional read that
+// fails while the request is still live, streams it, as before.
+func (s *Server) bootstrapSHA256(ctx context.Context) (string, error) {
+	h := &s.bootstrapSum
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cg, ok := s.cfg.Releases.(release.ConditionalGetter); ok && h.etag != "" {
+		body, etag, changed, err := cg.GetIfChanged(ctx, bootstrapKey, h.etag)
+		if err == nil {
+			err = ctx.Err()
+		}
+		switch {
+		case err == nil && !changed:
+			return h.sum, nil
+		case err == nil:
+			sum := sha256.Sum256(body)
+			got := hex.EncodeToString(sum[:])
+			h.etag, h.sum = etag, got
+			if etag == "" {
+				h.sum = ""
+			}
+			return got, nil
+		case errors.Is(err, os.ErrNotExist):
+			h.etag, h.sum = "", ""
+			return "", err
+		case ctx.Err() != nil:
+			return "", err
+		}
+		// The conditional read failed some other way (a store that cannot
+		// make one answers errors.ErrUnsupported): forget the kept sum and
+		// stream the object, as a first read does. The kept sum is never
+		// the answer after an error.
+		h.etag, h.sum = "", ""
+	}
+	rc, etag, err := release.OpenObject(ctx, s.cfg.Releases, bootstrapKey)
+	if err != nil {
+		h.etag, h.sum = "", ""
+		return "", err
+	}
+	defer rc.Close()
+	hs := sha256.New()
+	if _, err := io.Copy(hs, rc); err != nil {
+		return "", fmt.Errorf("%s: reading the object to compare it: %w", bootstrapKey, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%s: reading the object to compare it: %w", bootstrapKey, err)
+	}
+	sum := hex.EncodeToString(hs.Sum(nil))
+	h.etag, h.sum = etag, sum
+	return sum, nil
 }
 
 func (s *Server) handleAPISystemJob(w http.ResponseWriter, r *http.Request) {
@@ -898,32 +986,23 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 	pointers := map[string]any{}
 	targets := map[string]string{}
 	var stable *release.SystemPointer
-	for _, ch := range []string{release.RungCanary, release.RungStable} {
-		p, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, s.cfg.ReleasePub, release.SystemComponentRouter, ch)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			// null means exactly one thing: this channel has never been
-			// promoted. It must not also mean "there IS a pointer and this
-			// console cannot verify it" — a tampered or wrongly-signed
-			// pointer reading as "never promoted" is the one failure an
-			// operator most needs to see, shown as the one thing they would
-			// ignore.
-			pointers[ch] = nil
-		case err != nil:
-			log.Printf("console: api system status: %s pointer: %v", ch, err)
-			pointers[ch] = map[string]any{"error": err.Error()}
-		default:
-			pointers[ch] = map[string]any{"version": p.Current.Version, "promoted_at": p.PromotedAt, "spread": p.Spread, "source": p.Current.Source,
-				"history": len(p.History)}
-			targets[ch] = p.Current.Version
-			if ch == release.RungStable {
-				stable = p
-			}
-		}
-	}
-	boxes, partial, err := s.systemBoxes(ctx, false)
-	if err != nil {
-		jsonError(w, http.StatusBadGateway, "box heartbeats unreadable: "+err.Error())
+	// The box heartbeats are read beside the two pointers and the
+	// bootstrap comparison, which needs stable's pointer first.
+	var (
+		boxes     []status.Box
+		partial   bool
+		boxesErr  error
+		bootstrap map[string]any
+	)
+	runConcurrently(
+		func() { boxes, partial, boxesErr = s.systemBoxes(ctx, false) },
+		func() {
+			stable = s.systemStatusPointers(ctx, pointers, targets)
+			bootstrap = s.bootstrapState(ctx, stable)
+		},
+	)
+	if boxesErr != nil {
+		jsonError(w, http.StatusBadGateway, "box heartbeats unreadable: "+boxesErr.Error())
 		return
 	}
 	now := time.Now()
@@ -952,5 +1031,46 @@ func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
 	//
 	// bootstrap is null when there is nothing to compare (bootstrapState).
 	writeJSON(w, http.StatusOK, map[string]any{"pointers": pointers, "boxes": rows, "partial": partial,
-		"bootstrap": s.bootstrapState(ctx, stable)})
+		"bootstrap": bootstrap})
+}
+
+// systemStatusPointers reads the canary and stable pointers at once into
+// pointers (each channel's row) and targets (each channel's version), and
+// returns stable's pointer when it read and verified.
+func (s *Server) systemStatusPointers(ctx context.Context, pointers map[string]any, targets map[string]string) *release.SystemPointer {
+	channels := []string{release.RungCanary, release.RungStable}
+	type read struct {
+		p   *release.SystemPointer
+		err error
+	}
+	reads := make([]read, len(channels))
+	forEachLimit(len(channels), len(channels), func(i int) {
+		p, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, s.cfg.ReleasePub, release.SystemComponentRouter, channels[i])
+		reads[i] = read{p, err}
+	})
+	var stable *release.SystemPointer
+	for i, ch := range channels {
+		p, err := reads[i].p, reads[i].err
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			// null means exactly one thing: this channel has never been
+			// promoted. It must not also mean "there IS a pointer and this
+			// console cannot verify it" — a tampered or wrongly-signed
+			// pointer reading as "never promoted" is the one failure an
+			// operator most needs to see, shown as the one thing they would
+			// ignore.
+			pointers[ch] = nil
+		case err != nil:
+			log.Printf("console: api system status: %s pointer: %v", ch, err)
+			pointers[ch] = map[string]any{"error": err.Error()}
+		default:
+			pointers[ch] = map[string]any{"version": p.Current.Version, "promoted_at": p.PromotedAt, "spread": p.Spread, "source": p.Current.Source,
+				"history": len(p.History)}
+			targets[ch] = p.Current.Version
+			if ch == release.RungStable {
+				stable = p
+			}
+		}
+	}
+	return stable
 }

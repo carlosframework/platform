@@ -47,7 +47,7 @@ type edgesFilePlacementView = edgesfile.PlacementView
 // all, the same shape filter the other readers apply.
 func loadEdgesJoin(ctx context.Context, s release.Store) map[string][]servedBy {
 	out := map[string][]servedBy{}
-	for _, f := range readEdgesFiles(ctx, s) {
+	for _, f := range readEdgesFilesWith(ctx, s, readEdgesSnapshotConcurrently) {
 		for host := range f.Hosts {
 			out[host] = append(out[host], servedBy{Box: f.Box, Region: f.Region})
 		}
@@ -64,10 +64,16 @@ func loadEdgesJoin(ctx context.Context, s release.Store) map[string][]servedBy {
 // their pre-#337/#329 behaviour rather than failing the request. It is
 // readEdgesSnapshot with the listing error folded into that empty answer.
 func readEdgesFiles(ctx context.Context, s release.Store) []edgesFilePlacementView {
+	return readEdgesFilesWith(ctx, s, readEdgesSnapshot)
+}
+
+// readEdgesFilesWith is readEdgesFiles over read, readEdgesSnapshot or its
+// concurrent twin (loadEdgesJoin's, hotreads.go).
+func readEdgesFilesWith(ctx context.Context, s release.Store, read func(context.Context, release.Store) (edgesSnapshot, error)) []edgesFilePlacementView {
 	if s == nil {
 		return nil
 	}
-	snap, err := readEdgesSnapshot(ctx, s)
+	snap, err := read(ctx, s)
 	if err != nil {
 		log.Printf("console: api instances: could not list %s for the placement join: %v", edgesFilePrefix, err)
 		return nil

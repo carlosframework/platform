@@ -75,6 +75,33 @@ func memoize[T any](ctx context.Context, key string, load func() (T, error)) (T,
 	return v, err
 }
 
+// memoFinished is key's value when this request's memo holds a load of it
+// that has finished without error; ok is false otherwise (no memo, no
+// such load, one still running, or one that failed). It never loads and
+// never waits.
+func memoFinished[T any](ctx context.Context, key string) (v T, ok bool) {
+	m, _ := ctx.Value(reqMemoKey{}).(*reqMemo)
+	if m == nil {
+		return v, false
+	}
+	m.mu.Lock()
+	e, has := m.entries[key]
+	m.mu.Unlock()
+	if !has {
+		return v, false
+	}
+	select {
+	case <-e.done:
+	default:
+		return v, false
+	}
+	if e.err != nil {
+		return v, false
+	}
+	v, ok = e.val.(T)
+	return v, ok
+}
+
 // withReqMemoOnViews gives each GET and HEAD request a memo of its own.
 func withReqMemoOnViews(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -85,24 +112,36 @@ func withReqMemoOnViews(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// loadedBoxes is one memoized read of a prefix's box reports, when it
+// finished, and the page views' box-report cache generation (boxReports)
+// when it began: pageBoxReports holds the read only if no invalidation
+// came between.
+type loadedBoxes struct {
+	boxes    []status.Box
+	complete bool
+	at       time.Time
+	gen      uint64
+}
+
+// boxesMemoKey is loadBoxes' memo key for prefix.
+func boxesMemoKey(prefix string) string { return "boxes:" + prefix }
+
 // loadBoxes is status.LoadBoxesComplete on st under prefix ("" for the
 // platform's own boxes, "fleets/<name>/" for a customer fleet's), once per
-// request. complete and err are exactly the load's: a partial listing stays
-// partial for every reader. The memo key names only the prefix, so st is
-// always the console's release store. The slice is clipped, so a reader
-// that appends to it gets a copy rather than writing into the memo's.
+// request, with the reports read concurrently (loadBoxesConcurrently).
+// complete and err are exactly the load's: a partial listing stays partial
+// for every reader. The memo key names only the prefix, so st is always the
+// console's release store. The slice is clipped, so a reader that appends
+// to it gets a copy rather than writing into the memo's.
 func (s *Server) loadBoxes(ctx context.Context, st release.Store, prefix string) (boxes []status.Box, complete bool, err error) {
-	type loaded struct {
-		boxes    []status.Box
-		complete bool
-	}
-	l, err := memoize(ctx, "boxes:"+prefix, func() (loaded, error) {
+	l, err := memoize(ctx, boxesMemoKey(prefix), func() (loadedBoxes, error) {
 		store := st
 		if prefix != "" {
 			store = release.NewPrefixStore(st, prefix)
 		}
-		b, c, err := status.LoadBoxesComplete(ctx, store)
-		return loaded{b, c}, err
+		gen := s.boxReports.generation()
+		b, c, err := loadBoxesConcurrently(ctx, store)
+		return loadedBoxes{b, c, time.Now(), gen}, err
 	})
 	return l.boxes[:len(l.boxes):len(l.boxes)], l.complete, err
 }

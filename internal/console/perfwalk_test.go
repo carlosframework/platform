@@ -45,11 +45,13 @@ import (
 // Exceptions live in testdata/perf-budgets.txt.
 
 // perfTarget is one request the walk makes for a screen: a path (with its
-// query), the status it must answer, and whether it is made signed out.
+// query), the status it must answer, and whether it is made signed out or
+// with the CLI's bearer token (a perfCLIScreens door).
 type perfTarget struct {
 	Path      string
 	Expect    int
 	Anonymous bool
+	CLI       bool
 }
 
 // perfScreenTarget is one walked request: its screen, the target and the
@@ -343,6 +345,10 @@ func perfSeed(t *testing.T, fx *consoleFixture, seeds *perfSeeds) {
 	// The operator pages' tables, populated (opdashboard_test.go).
 	seedOperatorScale(t, fx)
 
+	// Flagship's shape: boxes in three regions, several apps, one with
+	// many instances across them (perfhotroutes_test.go).
+	perfSeedFlagship(t, fx)
+
 	// Every object was written seconds ago, and readers that trust an
 	// object's stamp only once it has settled (domains.ClaimCache's
 	// modSettle, two seconds) would re-read them for the first moments of
@@ -502,6 +508,11 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 	for screen, ts := range perfOperatorTargets() {
 		m[screen] = ts
 	}
+	// The CLI doors, asked as `carlos instances list` and `carlos system
+	// status` ask them: the many-instance app's list, and the status read.
+	m["GET /api/cli/apps/{account}/{app}/instances"] = []perfTarget{{
+		Path: "/api/cli/apps/" + fx.sqid + "/" + perfFlagshipApp + "/instances", Expect: http.StatusOK, CLI: true}}
+	m["GET /api/cli/system/status"] = []perfTarget{{Path: "/api/cli/system/status", Expect: http.StatusOK, CLI: true}}
 	return m
 }
 
@@ -627,15 +638,32 @@ func mapKeys[V any](m map[string]V) func(func(string) bool) {
 	}
 }
 
-// perfClients are the walk's two browsers: Paul signed in (an operator and
-// the ops account's owner) and a signed-out one.
-type perfClients struct{ paul, anon *http.Client }
+// perfClients are the walk's two browsers, Paul signed in (an operator and
+// the ops account's owner) and a signed-out one, and Paul's CLI.
+type perfClients struct{ paul, anon, cli *http.Client }
 
 func (c perfClients) of(tg perfTarget) *http.Client {
-	if tg.Anonymous {
+	switch {
+	case tg.Anonymous:
 		return c.anon
+	case tg.CLI:
+		return c.cli
 	}
 	return c.paul
+}
+
+// perfCLIClient is a client that sends token as the CLI does, a bearer
+// Authorization header on every request.
+func perfCLIClient(token string) *http.Client {
+	return &http.Client{Transport: perfBearer{token: token}}
+}
+
+type perfBearer struct{ token string }
+
+func (b perfBearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+b.token)
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 // perfResult is one walked request's measurement.
@@ -751,7 +779,8 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 		}
 		t.FailNow()
 	}
-	clients := perfClients{paul: signInPaul(t, fx), anon: newBrowser(t)}
+	clients := perfClients{paul: signInPaul(t, fx), anon: newBrowser(t),
+		cli: perfCLIClient(cliToken(t, fx, "paul@keymail.dev", "code-perf-walk-cli"))}
 	enforce := perfEnforce()
 	timing := func(format string, a ...any) {
 		t.Helper()

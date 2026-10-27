@@ -110,6 +110,8 @@ type s3Req struct {
 	Key    string // "" for a listing
 	Prefix string // a listing's prefix
 	Token  string // a listing's continuation token: "" on its first page
+	// IfNoneMatch is a conditional read's ETag, "" for a plain one.
+	IfNoneMatch string
 }
 
 // recordS3 installs the recorder as the fake's request hook; fail, when
@@ -119,7 +121,7 @@ func recordS3(lat *perfLatency, fail func(s3Req) bool) *s3Recorder {
 	rec := &s3Recorder{}
 	lat.Fake().OnRequest(func(r *http.Request) (int, <-chan struct{}) {
 		_, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-		q := s3Req{Method: r.Method, Key: key}
+		q := s3Req{Method: r.Method, Key: key, IfNoneMatch: r.Header.Get("If-None-Match")}
 		if key == "" {
 			q.Prefix = r.URL.Query().Get("prefix")
 			q.Token = r.URL.Query().Get("continuation-token")

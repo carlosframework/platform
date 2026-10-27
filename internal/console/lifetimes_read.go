@@ -30,9 +30,11 @@ func (s *Server) observeRecord(ctx context.Context, acct, app, host string) prov
 	return provision.JudgeFrom(ctx).Observe(ctx, s.cfg.Releases, acct, app, host)
 }
 
-// listRecords is ListRecords under the context's judge.
+// listRecords is ListRecords under the context's judge, read as
+// listRecordsComplete reads.
 func (s *Server) listRecords(ctx context.Context, acct, app string, max int) ([]provision.Record, bool, error) {
-	return provision.ListRecordsJudged(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct, app, max)
+	recs, truncated, _, err := s.listRecordsComplete(ctx, acct, app, max)
+	return recs, truncated, err
 }
 
 // listRecordsStrict is ListRecordsStrict under the context's judge.
@@ -40,9 +42,61 @@ func (s *Server) listRecordsStrict(ctx context.Context, acct, app string, max in
 	return provision.ListRecordsStrictJudged(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct, app, max)
 }
 
-// listRecordsComplete is ListRecordsComplete under the context's judge.
+// listRecordsComplete is provision.ListRecordsCompleteJudged under the
+// context's judge, with each host read on its own, readConcurrency hosts at
+// a time: the same listing, the same reads (a host's record, then under a
+// judge its slot, in that order, as Observe makes them), and the same
+// records, truncation and skipped hosts in the same order.
+// TestListRecordsCompleteMatchesProvision holds the two together.
 func (s *Server) listRecordsComplete(ctx context.Context, acct, app string, max int) ([]provision.Record, bool, []string, error) {
-	return provision.ListRecordsCompleteJudged(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct, app, max)
+	st, j := s.cfg.Releases, provision.JudgeFrom(ctx)
+	if max < 0 {
+		max = 0
+	}
+	hosts, err := provision.ListRecordHosts(ctx, st, acct, app)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	truncated := len(hosts) > max
+	if truncated {
+		hosts = hosts[:max]
+	}
+	type read struct {
+		rec  *provision.Record
+		drop bool // a stale body: left out without a word
+	}
+	reads := make([]read, len(hosts))
+	forEachLimit(len(hosts), readConcurrency, func(i int) {
+		host := hosts[i]
+		if j == nil {
+			// ListRecordsComplete's read: any error skips the host.
+			if rec, _, err := provision.ReadRecordJudged(ctx, st, nil, acct, app, host); err == nil {
+				reads[i].rec = rec
+			}
+			return
+		}
+		obs := j.Observe(ctx, st, acct, app, host)
+		switch {
+		case obs.Present && obs.Verdict == provision.LifetimeStale:
+			reads[i].drop = true
+		case obs.Verdict == provision.LifetimeUnreadable || obs.Verdict == provision.LifetimeCorrupt:
+		case !obs.Present || obs.Rec == nil || obs.Rec.Retired:
+		default:
+			reads[i].rec = obs.Rec
+		}
+	})
+	var recs []provision.Record
+	var skipped []string
+	for i, r := range reads {
+		switch {
+		case r.drop:
+		case r.rec == nil:
+			skipped = append(skipped, hosts[i])
+		default:
+			recs = append(recs, *r.rec)
+		}
+	}
+	return recs, truncated, skipped, nil
 }
 
 // listAllRecordsStrict is ListAllRecordsStrict under the context's judge.

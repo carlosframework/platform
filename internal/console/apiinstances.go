@@ -757,6 +757,32 @@ func (s *Server) loadRolloutJoin(ctx context.Context, acct string, now time.Time
 	return j, complete
 }
 
+// warmRolloutBoxes makes the box-report reads loadRolloutJoin makes for acct
+// (the platform's, and each of acct's own fleets'), at once, into the
+// request memo, so a caller can start them beside other reads and have
+// loadRolloutJoin find them done. It decides nothing: a read that fails
+// here fails the same way for loadRolloutJoin, which reports it.
+func (s *Server) warmRolloutBoxes(ctx context.Context, acct string) {
+	if s.cfg.Releases == nil {
+		return
+	}
+	prefixes := []string{""}
+	if s.cfg.Registry != "" {
+		if reg, err := s.openPassRegistry(); err == nil {
+			if fleets, err := reg.ListFleets(); err == nil {
+				for _, f := range fleets {
+					if f.Account == acct {
+						prefixes = append(prefixes, "fleets/"+f.Name+"/")
+					}
+				}
+			}
+		}
+	}
+	forEachLimit(len(prefixes), readConcurrency, func(i int) {
+		_, _, _ = s.loadBoxes(ctx, s.cfg.Releases, prefixes[i])
+	})
+}
+
 // recordFleets is the set of customer fleets that could hold reports for
 // recs: the fleet each record is placed on (its Region, "fleet/<name>"),
 // and either end of a move in flight. Never nil, so an app with no
@@ -939,9 +965,30 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	// Judged when the request was admitted with lifetimes on: a record its
-	// slot no longer vouches for is not listed. Unjudged (nil) as main.
-	recs, truncated, skipped, err := s.listRecordsComplete(ctx, acct.Sqid, app, instanceListMax)
+	// The four reads below are independent, so they run at once: the
+	// records, the box reports the rollout join reads (into the request
+	// memo, where loadRolloutJoin and instanceHealth find them), the edges
+	// files, and the app's update policy.
+	var (
+		recs      []provision.Record
+		truncated bool
+		skipped   []string
+		err       error
+		served    map[string][]servedBy
+		manifest  *provision.Manifest
+		policyErr error
+	)
+	runConcurrently(
+		func() {
+			// Judged when the request was admitted with lifetimes on: a
+			// record its slot no longer vouches for is not listed.
+			// Unjudged (nil) as main.
+			recs, truncated, skipped, err = s.listRecordsComplete(ctx, acct.Sqid, app, instanceListMax)
+		},
+		func() { s.warmRolloutBoxes(ctx, acct.Sqid) },
+		func() { served = loadEdgesJoin(ctx, s.cfg.Releases) },
+		func() { manifest, policyErr = provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app) },
+	)
 	if err != nil {
 		log.Printf("console: api instances list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not list instances")
@@ -957,15 +1004,14 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		relevant = nil
 	}
 	join, joinComplete := s.loadRolloutJoin(ctx, acct.Sqid, time.Now(), relevant)
-	served := loadEdgesJoin(ctx, s.cfg.Releases)
 	// The app's update policy, read once: an absent manifest is no policy,
 	// and a read error is logged and treated the same. The list never fails
 	// for it; SettingsDefault is then computed from the record alone.
 	var policy *provision.UpdatePolicy
-	if m, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app); err == nil {
-		policy = m.Updates
-	} else if !errors.Is(err, os.ErrNotExist) {
-		log.Printf("console: api instances list %s/%s: update policy: %v; settings_default computed from the records alone", acct.Sqid, app, err)
+	if policyErr == nil {
+		policy = manifest.Updates
+	} else if !errors.Is(policyErr, os.ErrNotExist) {
+		log.Printf("console: api instances list %s/%s: update policy: %v; settings_default computed from the records alone", acct.Sqid, app, policyErr)
 	}
 	params := r.URL.Query()
 	q := parseInstanceQuery(params)
