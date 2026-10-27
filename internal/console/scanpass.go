@@ -159,6 +159,13 @@ func (s *Server) scanPass(ctx context.Context) error {
 
 	for _, acctPrefix := range acctPrefixes {
 		acct := strings.TrimSuffix(strings.TrimPrefix(acctPrefix, "apps/"), "/")
+		// A legacy unqualified release prefix (apps/<app>/releases/, from
+		// before accounts) lists here as an "account" named for an app.
+		// It cannot hold a store, so skip it rather than fail the run on
+		// every tick — economicspass.go applies the same guard.
+		if !release.ValidAccount(acct) {
+			continue
+		}
 		appPrefixes, err := s.cfg.Releases.ListDirs(ctx, acctPrefix)
 		if err != nil {
 			return err
