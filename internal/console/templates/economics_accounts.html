@@ -32,63 +32,49 @@
      Tier column (Task 6) — an account's fleet-pool tier is an operator
      assignment via the per-row form below, not something a scenario knob
      can move. */}}
-{{define "economics_accounts"}}{{template "top" .}}
-<h1>Fleet economics: accounts</h1>
-{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
-{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
-{{if .Economics.Warning}}<p class="banner error">{{icon "triangle-alert"}} {{.Economics.Warning}}</p>{{end}}
-{{if .Economics.ScenarioWarning}}<p class="banner error">{{icon "triangle-alert"}} {{.Economics.ScenarioWarning}}</p>{{end}}
+{{define "economics_accounts"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title "Platform costs and revenue.")}}
+{{template "op_seg_tabs" .EconTabs}}
+{{template "op_flash" .}}
+{{template "econ_warnings" .}}
 
-<p class="small">Generated {{fmtTime .Economics.GeneratedAt}} &middot; scenario <strong>{{.Economics.Scenario.Name}}</strong> ({{.Economics.Scenario.Mode}}) &middot; {{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+<p co-note>Generated {{fmtTime .Economics.GeneratedAt}} &middot; scenario <strong>{{.Economics.Scenario.Name}}</strong> ({{.Economics.Scenario.Mode}}) &middot; {{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
 
 {{/* Period nav: switching period keeps the operator's search/filter
      (Q/Pos) — econPeriodURL — but drops any cursor, since a cursor resumes
      an account-name position computed against ONE period's row order and
      means nothing against another period's. */}}
-<nav class="small" aria-label="Period">
+<nav co-period aria-label="Period">
   Period:
   <a href="{{econPeriodURL .EconQuery "mtd"}}"{{if eq .Economics.Period "mtd"}} aria-current="page"{{end}}>Month to date</a> &middot;
   <a href="{{econPeriodURL .EconQuery "last"}}"{{if eq .Economics.Period "last"}} aria-current="page"{{end}}>Last month</a> &middot;
   <a href="{{econPeriodURL .EconQuery "7d"}}"{{if eq .Economics.Period "7d"}} aria-current="page"{{end}}>Last 7 days</a>
 </nav>
-<p class="small"><a href="/fleet/economics">&larr; Back to the dashboard</a></p>
 
+{{/* One card: the list bar (econListBar, opeconomics.go: the search, the
+     position filter and a non-default period carried as hidden fields,
+     "mtd" being what an absent "period" param already means, and the
+     position dropdown), then the table or the no-match line. With no
+     rows and no filter there is no card, only the no-accounts note. */}}
 {{if or .EconAccounts.Rows .EconQuery.Q .EconQuery.Pos}}
-{{/* The hidden period field only needs to exist for a non-default period:
-     "mtd" is what an absent "period" param already means, matching
-     econLinkURL/econPeriodURL's own "omit when mtd" rule — so a search
-     submitted on the default period doesn't grow a redundant ?period=mtd
-     into every subsequent link. */}}
-<form method="get" class="listctl">
-  <input type="search" name="q" value="{{.EconQuery.Q}}" placeholder="Filter accounts" aria-label="Filter accounts">
-  {{if .EconQuery.Pos}}<input type="hidden" name="pos" value="{{.EconQuery.Pos}}">{{end}}
-  {{if ne .EconQuery.Period "mtd"}}<input type="hidden" name="period" value="{{.EconQuery.Period}}">{{end}}
-  <button>Filter</button>
-</form>
-<p class="small">
-  <a href="{{.EconAccounts.AllURL}}"{{if not .EconQuery.Pos}} aria-current="true"{{end}}>All</a>
-  {{range .EconAccounts.Links}}
-  &middot; <a href="{{.Href}}"{{if .Active}} aria-current="true"{{end}}>{{.Word}} {{.Count}}</a>
-  {{end}}
-</p>
-{{end}}
-
+<div rst-card>
+{{template "op_list_bar" .EconBar}}
 {{if .EconAccounts.Rows}}
-<div class="tablewrap">
-<table>
+<div class="co-table-wrap">
+<table co-table co-dense>
   <tr>
     <th scope="col">Account</th>
-    <th scope="col">App-months</th>
-    <th scope="col">Instance-hours</th>
-    <th scope="col">CPU-h</th>
-    <th scope="col">GB-h</th>
-    <th scope="col">Egress GB</th>
-    <th scope="col" title="the part of Egress GB that left its home box for a region edge first — the inter-region leg is a platform cost, absorbed, in no account's bill">Backhaul GB</th>
-    <th scope="col">Storage GB-month</th>
+    <th scope="col" co-m-hide>App-months</th>
+    <th scope="col" co-m-hide>Instance-hours</th>
+    <th scope="col" co-m-hide co-nowrap>CPU-h</th>
+    <th scope="col" co-m-hide co-nowrap>GB-h</th>
+    <th scope="col" co-m-hide>Egress GB</th>
+    <th scope="col" co-m-hide title="the part of Egress GB that left its home box for a region edge first — the inter-region leg is a platform cost, absorbed, in no account's bill">Backhaul GB</th>
+    <th scope="col" co-m-hide>Storage GB-month</th>
     <th scope="col">Cost</th>
-    <th scope="col">Would-be revenue</th>
-    <th scope="col" title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th>
-    <th scope="col">Free tier</th>
+    <th scope="col" co-m-hide>Would-be revenue</th>
+    <th scope="col" co-m-hide title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th>
+    <th scope="col" co-m-hide>Free tier</th>
     {{/* Tier (Task 6): the operator's fleet-pool ASSIGNMENT for this
          account (store.go's validAccountTiers), distinct from the Free
          tier column's PRICED POSITION — "pooled" over there can come from
@@ -113,34 +99,34 @@
          already IS the muted treatment (layout.html: font-size 0.9rem,
          color var(--muted); there is no separate ".muted" class anywhere in
          these templates, so this reuses ".small" rather than inventing
-         one). A usage-only ghost row (no console account row at all, so
+         one; in the operator shell it is the [co-note] attribute). A usage-only ghost row (no console account row at all, so
          .Name is "") or an explicitly empty name renders the bare sqid
          alone, exactly as before this batch. The row's data-account
          attribute above and every other field on this row (the tier form
          below) still key off .Account, the sqid — display only. */}}
-    <td>{{if .Name}}{{.Name}} <span class="small">{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
-    <td>{{printf "%.2f" (index .Meters "app_months")}}</td>
-    <td>{{printf "%.2f" (index .Meters "instance_hours")}}</td>
-    <td>{{printf "%.2f" (index .Meters "cpu_core_hours")}}</td>
-    <td>{{printf "%.2f" (index .Meters "mem_gb_hours")}}</td>
-    <td>{{printf "%.2f" (index .Meters "egress_gb")}}</td>
-    <td>{{printf "%.2f" (index .Meters "backhaul_gb")}}</td>
-    <td>{{printf "%.2f" (index .Meters "storage_gb_month")}}</td>
+    <td>{{if .Name}}{{.Name}} <span co-note>{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
+    <td co-m-hide>{{printf "%.2f" (index .Meters "app_months")}}</td>
+    <td co-m-hide>{{printf "%.2f" (index .Meters "instance_hours")}}</td>
+    <td co-m-hide>{{printf "%.2f" (index .Meters "cpu_core_hours")}}</td>
+    <td co-m-hide>{{printf "%.2f" (index .Meters "mem_gb_hours")}}</td>
+    <td co-m-hide>{{printf "%.2f" (index .Meters "egress_gb")}}</td>
+    <td co-m-hide>{{printf "%.2f" (index .Meters "backhaul_gb")}}</td>
+    <td co-m-hide>{{printf "%.2f" (index .Meters "storage_gb_month")}}</td>
     <td class="js-acct-cost">{{usd .Econ.CostUSD}}</td>
-    <td class="js-acct-revenue">{{usd .Econ.RevenueUSD}}</td>
-    <td class="js-acct-margin">{{marginCell .Econ.MarginFrac .Econ.FreeTierPos}}</td>
-    <td class="js-acct-freetier"><span class="chip chip-freetier-{{.Econ.FreeTierPos}}">{{.Econ.FreeTierPos}}</span></td>
+    <td class="js-acct-revenue" co-m-hide>{{usd .Econ.RevenueUSD}}</td>
+    <td class="js-acct-margin" co-m-hide>{{marginCell .Econ.MarginFrac .Econ.FreeTierPos}}</td>
+    <td class="js-acct-freetier" co-m-hide>{{template "op_status" (opPill .Econ.FreeTierPos (freeTierTone .Econ.FreeTierPos))}}</td>
     <td>
-      <span class="chip chip-tier-{{tierWord $tier}}">{{tierWord $tier}}</span>
+      {{template "op_status" (opPill (tierWord $tier) (tierTone (tierWord $tier)))}}
       {{if $known}}
       {{/* Progressive: a plain <select> + submit button, no JS required —
            the door (POST /fleet/economics/tier, handleEconomicsTierSave)
            already exists (Task 4/5). Only rendered for a REAL console
            account (see $known's doc comment above). */}}
-      <form method="post" action="/fleet/economics/tier">
+      <form co-tier method="post" action="/fleet/economics/tier">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="account" value="{{.Account}}">
-        <select name="tier">
+        <select rst-input name="tier">
           <option value=""{{if eq $tier ""}} selected{{end}}>unassigned</option>
           <option value="try"{{if eq $tier "try"}} selected{{end}}>try</option>
           <option value="pool"{{if eq $tier "pool"}} selected{{end}}>pool</option>
@@ -148,7 +134,7 @@
           <option value="fleet"{{if eq $tier "fleet"}} selected{{end}}>fleet</option>
           <option value="dedicated"{{if eq $tier "dedicated"}} selected{{end}}>dedicated</option>
         </select>
-        <button type="submit">Set</button>
+        <button rst-btn="sm" type="submit">Set</button>
       </form>
       {{end}}
     </td>
@@ -156,7 +142,13 @@
   {{end}}
 </table>
 </div>
-<p class="small">App-months and instance-hours are accumulators, not live counts —
+{{else}}
+{{template "op_empty" (opEmpty "" "No accounts match.")}}
+{{end}}
+</div>
+{{end}}
+{{if .EconAccounts.Rows}}
+<p co-note>App-months and instance-hours are accumulators, not live counts —
 a fraction of a calendar month and a sum of hours run, the meters this platform
 actually keeps. CPU-h/GB-h are box-side compute meters; egress and storage are
 edge/S3 meters. Cost and would-be revenue are this account's own share plus its
@@ -164,12 +156,10 @@ allocated box cost, under the active scenario.</p>
 {{/* MINOR 3 (fix round, Task 6 review): the Margin column's title=
      tooltip is invisible on touch/keyboard — this legend carries the
      same two notes visibly, for everyone. */}}
-<p class="small">Margin: pooled rows show an em-dash — their revenue is shared through the fleet pool, not individually priced. Fleet-tier rows can legitimately show 100% margin — fleet boxes are customer-owned hardware, zero cost to the platform, by design.</p>
-{{if .EconAccounts.NextURL}}<p class="small"><a href="{{.EconAccounts.NextURL}}">Next {{len .EconAccounts.Rows}} shown of {{.EconAccounts.Total}} &rarr;</a></p>{{end}}
-{{else if or .EconQuery.Q .EconQuery.Pos}}
-<p>No accounts match.</p>
-{{else}}
-<p class="small">No accounts to price this period.</p>
+<p co-note>Margin: pooled rows show an em-dash — their revenue is shared through the fleet pool, not individually priced. Fleet-tier rows can legitimately show 100% margin — fleet boxes are customer-owned hardware, zero cost to the platform, by design.</p>
+{{if .EconAccounts.NextURL}}<p co-note><a href="{{.EconAccounts.NextURL}}">Next {{len .EconAccounts.Rows}} shown of {{.EconAccounts.Total}} &rarr;</a></p>{{end}}
+{{else if not (or .EconQuery.Q .EconQuery.Pos)}}
+<p co-note>No accounts to price this period.</p>
 {{end}}
 
 <div id="econ-live">
@@ -188,6 +178,14 @@ allocated box cost, under the active scenario.</p>
   try { payload = JSON.parse(dataEl.textContent); } catch (e) { return; }
 
   {{template "econ_maths_js" .}}
+
+  // freeTierTone is the Go function of the same name (opeconomics.go):
+  // the tone of a re-priced row's free-tier pill.
+  function freeTierTone(pos) {
+    if (pos === "inside") { return "warning"; }
+    if (pos === "paying") { return "positive"; }
+    return "neutral";
+  }
 
   // recompute re-prices only the account rows THIS page rendered (its one
   // page of up to econAccountPageSize accounts) — allocateBox still runs
@@ -223,10 +221,10 @@ allocated box cost, under the active scenario.</p>
       setCellText(row, ".js-acct-cost", usd(a.costUSD));
       setCellText(row, ".js-acct-revenue", usd(a.revenueUSD));
       setCellText(row, ".js-acct-margin", marginCell(a.marginFrac, a.freeTierPos));
-      var chip = row.querySelector(".js-acct-freetier .chip");
+      var chip = row.querySelector(".js-acct-freetier [rst-status]");
       if (chip) {
         chip.textContent = a.freeTierPos;
-        chip.className = "chip chip-freetier-" + a.freeTierPos;
+        chip.setAttribute("rst-tone", freeTierTone(a.freeTierPos));
       }
     });
 
@@ -241,4 +239,4 @@ allocated box cost, under the active scenario.</p>
   }
 })();
 </script>
-{{template "bottom" .}}{{end}}
+{{template "op_bottom" .}}{{end}}

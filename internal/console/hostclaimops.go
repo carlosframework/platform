@@ -66,7 +66,7 @@ func (s *Server) StartClaimRecoveryPass(ctx context.Context) {
 	t := time.NewTicker(claimRecoveryInterval)
 	defer t.Stop()
 	for {
-		if err := s.RunClaimRecoveryPass(ctx); err != nil {
+		if err := s.jobs.Run(ctx, "StartClaimRecoveryPass", s.RunClaimRecoveryPass); err != nil {
 			log.Printf("console: claim recovery: %v", err)
 		}
 		select {

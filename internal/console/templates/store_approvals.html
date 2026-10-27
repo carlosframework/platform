@@ -1,27 +1,30 @@
-{{define "store_approvals"}}{{template "top" .}}
-<h1>Object storage applications</h1>
-<p><a href="/fleet">Fleet status</a></p>
+{{define "store_approvals"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title "Object storage requests waiting for a decision.")}}
 {{with .StoreQueue}}
+<div rst-card co-pad>
 {{if .CountKnown}}<p>Provisioned stores: {{.Buckets}} (daily sweep: {{.SweepDate}}).</p>
 {{else}}<p>Bucket count unavailable. A complete storage sweep is needed.</p>{{end}}
 <p>Each provisioned store names a bucket. This daily count includes adopted or shared buckets, excludes incomplete provisions, and can lag changes. AWS bucket quotas still apply; CARLOS does not cap stores per account.</p>
 <p>AWS now defaults to 10,000 general-purpose buckets per cloud account; the earlier default was 100. This deployment's quota may differ.</p>
 <p>{{len .Applications}} pending applications. Oldest first.</p>
+</div>
 {{range .Applications}}
-<section>
+<section rst-card co-pad>
 <h2>Account {{.Account}}</h2>
 <p>Applied by {{.Applied.By}} on {{fmtTime .Applied.At}}</p>
 {{if .Applied.Note}}<p>{{.Applied.Note}}</p>{{end}}
+<div co-actions>
 <form method="post" action="/fleet/store/{{.Account}}/approve">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
-<button type="submit">Approve</button>
+<button rst-btn="primary" type="submit">Approve</button>
 </form>
 <form method="post" action="/fleet/store/{{.Account}}/decline">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
-<label>Reason <input type="text" name="reason" required></label>
-<button type="submit">Decline</button>
+<label>Reason <input rst-input type="text" name="reason" required></label>
+<button rst-btn="danger" type="submit">Decline</button>
 </form>
+</div>
 </section>
-{{else}}<p>No pending storage applications.</p>{{end}}
+{{else}}{{template "op_empty" (opEmpty "" "No pending storage applications.")}}{{end}}
 {{end}}
-{{template "bottom" .}}{{end}}
+{{template "op_bottom" .}}{{end}}

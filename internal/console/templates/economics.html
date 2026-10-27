@@ -33,22 +33,21 @@
      Σ 1/daysInMonth(d) over the period; econ_maths_js's poolLedger scales
      it by the live pool.topup_usd knob rather than re-deriving the per-day
      sum client-side — see that field's own doc comment for why). */}}
-{{define "economics"}}{{template "top" .}}
-<h1>Fleet economics</h1>
-{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
-{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
-{{if .Economics.Warning}}<p class="banner error">{{icon "triangle-alert"}} {{.Economics.Warning}}</p>{{end}}
-{{if .Economics.ScenarioWarning}}<p class="banner error">{{icon "triangle-alert"}} {{.Economics.ScenarioWarning}}</p>{{end}}
+{{define "economics"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title "Platform costs and revenue.")}}
+{{template "op_seg_tabs" .EconTabs}}
+{{template "op_flash" .}}
+{{template "econ_warnings" .}}
 
-<p class="small">Generated {{fmtTime .Economics.GeneratedAt}} &middot; scenario <strong>{{.Economics.Scenario.Name}}</strong> ({{.Economics.Scenario.Mode}}) &middot; {{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+<p co-note>Generated {{fmtTime .Economics.GeneratedAt}} &middot; scenario <strong>{{.Economics.Scenario.Name}}</strong> ({{.Economics.Scenario.Mode}}) &middot; {{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
 
-<nav class="small" aria-label="Period">
+<nav co-period aria-label="Period">
   Period:
   <a href="?period=mtd"{{if eq .Economics.Period "mtd"}} aria-current="page"{{end}}>Month to date</a> &middot;
   <a href="?period=last"{{if eq .Economics.Period "last"}} aria-current="page"{{end}}>Last month</a> &middot;
   <a href="?period=7d"{{if eq .Economics.Period "7d"}} aria-current="page"{{end}}>Last 7 days</a>
 </nav>
-<p class="small"><a href="/fleet/economics/accounts">Every account, searchable →</a></p>
+<p co-note><a href="/fleet/economics/accounts">Every account, searchable →</a></p>
 
 {{/* Headline tiles: EconomicsView.Accounts (allocated+metered cost and
      revenue per tenant) plus every box's unallocated idle headroom plus
@@ -68,49 +67,52 @@
      the line). The margin tile has no projected line — a ratio doesn't
      project the way a dollar total does. */}}
 {{$showProjection := and (eq .Economics.Period "mtd") (gt .Economics.CoveredDays 0)}}
-<section class="tiles" aria-label="Headline economics">
-  <div class="tile">
-    <h2>Would-be revenue</h2>
-    <p class="tile-value" id="tile-revenue">{{usd $revenue}}</p>
-    <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
-    {{if $showProjection}}<p class="tile-detail" id="tile-revenue-projected">projected {{usd (project $revenue .Economics.CoveredDays .Economics.DaysInMonth)}} for the month</p>{{end}}
+{{/* The tiles are op_stat's markup written out: the inline script finds
+     each figure by its id, and op_stat's data has no place for one. */}}
+<section rst-stats co-econ aria-label="Headline economics">
+  <div rst-stat>
+    <span rst-stat-label>Would-be revenue</span>
+    <span rst-stat-num id="tile-revenue">{{usd $revenue}}</span>
+    <span rst-stat-note>{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</span>
+    {{if $showProjection}}<span rst-stat-note id="tile-revenue-projected">projected {{usd (project $revenue .Economics.CoveredDays .Economics.DaysInMonth)}} for the month</span>{{end}}
   </div>
-  <div class="tile">
-    <h2>Cost</h2>
-    <p class="tile-value" id="tile-cost">{{usd $cost}}</p>
-    <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
-    {{if $showProjection}}<p class="tile-detail" id="tile-cost-projected">projected {{usd (project $cost .Economics.CoveredDays .Economics.DaysInMonth)}} for the month</p>{{end}}
+  <div rst-stat>
+    <span rst-stat-label>Cost</span>
+    <span rst-stat-num id="tile-cost">{{usd $cost}}</span>
+    <span rst-stat-note>{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</span>
+    {{if $showProjection}}<span rst-stat-note id="tile-cost-projected">projected {{usd (project $cost .Economics.CoveredDays .Economics.DaysInMonth)}} for the month</span>{{end}}
   </div>
-  <div class="tile">
-    <h2>Profit</h2>
-    <p class="tile-value" id="tile-profit">{{usd $profit}}</p>
-    <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
-    {{if $showProjection}}<p class="tile-detail" id="tile-profit-projected">projected {{usd (project $profit .Economics.CoveredDays .Economics.DaysInMonth)}} for the month</p>{{end}}
+  <div rst-stat>
+    <span rst-stat-label>Profit</span>
+    <span rst-stat-num id="tile-profit">{{usd $profit}}</span>
+    <span rst-stat-note>{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</span>
+    {{if $showProjection}}<span rst-stat-note id="tile-profit-projected">projected {{usd (project $profit .Economics.CoveredDays .Economics.DaysInMonth)}} for the month</span>{{end}}
   </div>
-  <div class="tile">
-    <h2>Achieved margin</h2>
-    <p class="tile-value" id="tile-margin">{{pctf $margin}}</p>
-    <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+  <div rst-stat>
+    <span rst-stat-label>Achieved margin</span>
+    <span rst-stat-num id="tile-margin">{{pctf $margin}}</span>
+    <span rst-stat-note>{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</span>
   </div>
   {{/* Fleet pool tile (Task 6): PoolLedger's own doc comment (economicsview.go)
        for the exact formula — a share of paying revenue plus a day-accrued
        monthly top-up, against the pool-tier accounts' own real spend. Headroom
        MAY be negative (the pool is overdrawn this period) and renders honestly,
        never clamped — the negative case carries the page's existing warning
-       styling (.error, same class every other on-page warning uses) on the
-       headroom figure alone, not the whole tile. */}}
-  <div class="tile" id="tile-pool">
-    <h2>Fleet pool</h2>
-    <p class="tile-value">POOL <span id="tile-pool-usd">{{usd .Economics.Pool.PoolUSD}}</span> &middot; draw <span id="tile-pool-draw">{{usd .Economics.Pool.DrawUSD}}</span> &middot; headroom <span id="tile-pool-headroom"{{if lt .Economics.Pool.HeadroomUSD 0.0}} class="error"{{end}}>{{usd .Economics.Pool.HeadroomUSD}}</span></p>
-    <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+       styling (.error, the class the inline script toggles; [co-econ]
+       .error in static/ops.css) on the headroom figure alone, not the
+       whole tile. */}}
+  <div rst-stat="lead" id="tile-pool">
+    <span rst-stat-label>Fleet pool</span>
+    <span rst-stat-num co-pool>POOL <span id="tile-pool-usd">{{usd .Economics.Pool.PoolUSD}}</span> &middot; draw <span id="tile-pool-draw">{{usd .Economics.Pool.DrawUSD}}</span> &middot; headroom <span id="tile-pool-headroom"{{if lt .Economics.Pool.HeadroomUSD 0.0}} class="error"{{end}}>{{usd .Economics.Pool.HeadroomUSD}}</span></span>
+    <span rst-stat-note>{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</span>
   </div>
 </section>
 
-<h2>Accounts</h2>
+<div rst-box-head><h2>Accounts</h2></div>
 {{if .Economics.Accounts}}
-<div class="tablewrap">
-<table>
-  <tr><th>Account</th><th>Cost</th><th>Revenue</th><th title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th><th>Free tier</th></tr>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Account</th><th>Cost</th><th>Revenue</th><th co-m-hide title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th><th co-m-hide>Free tier</th></tr>
   {{range .Economics.Accounts}}
   {{$name := index $.Economics.Names .Account}}
   <tr data-account="{{.Account}}">
@@ -118,11 +120,11 @@
          row (see that template's comment on this exact markup) — this page
          has no econAccountRow, so the name is looked up straight from
          EconomicsView.Names by sqid rather than carried on the row. */}}
-    <td>{{if $name}}{{$name}} <span class="small">{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
+    <td>{{if $name}}{{$name}} <span co-note>{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
     <td class="js-acct-cost">{{usd .CostUSD}}</td>
     <td class="js-acct-revenue">{{usd .RevenueUSD}}</td>
-    <td class="js-acct-margin">{{marginCell .MarginFrac .FreeTierPos}}</td>
-    <td class="js-acct-freetier">{{.FreeTierPos}}</td>
+    <td class="js-acct-margin" co-m-hide>{{marginCell .MarginFrac .FreeTierPos}}</td>
+    <td class="js-acct-freetier" co-m-hide>{{.FreeTierPos}}</td>
   </tr>
   {{end}}
 </table>
@@ -130,35 +132,32 @@
 {{/* MINOR 3 (fix round, Task 6 review): the Margin column's title=
      tooltip is invisible on touch/keyboard — this legend carries the
      same two notes visibly, for everyone. */}}
-<p class="small">Margin: pooled rows show an em-dash — their revenue is shared through the fleet pool, not individually priced. Fleet-tier rows can legitimately show 100% margin — fleet boxes are customer-owned hardware, zero cost to the platform, by design.</p>
-{{else}}<p class="small">No accounts to price this period.</p>{{end}}
-<p class="small"><a href="/fleet/economics/accounts">Every account, searchable →</a></p>
+<p co-note>Margin: pooled rows show an em-dash — their revenue is shared through the fleet pool, not individually priced. Fleet-tier rows can legitimately show 100% margin — fleet boxes are customer-owned hardware, zero cost to the platform, by design.</p>
+{{else}}<p co-note>No accounts to price this period.</p>{{end}}
+<p co-note><a href="/fleet/economics/accounts">Every account, searchable →</a></p>
 
-<h2>Boxes</h2>
+<div rst-box-head><h2>Boxes</h2></div>
 {{if .Economics.Boxes}}
-<div class="tablewrap">
-<table>
-  <tr><th>Box</th><th>Hours</th><th>Cost</th><th>Idle</th><th>Utilization</th><th>Egress</th><th>Revenue</th><th>Profit</th></tr>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Box</th><th co-m-hide>Hours</th><th>Cost</th><th co-m-hide>Idle</th><th>Utilization</th><th co-m-hide>Egress</th><th co-m-hide>Revenue</th><th co-m-hide>Profit</th></tr>
   {{range .Economics.Boxes}}
   <tr data-box="{{.Box}}">
     <td>{{.Box}}</td>
-    <td class="js-hours">{{printf "%.2f" .Hours}}</td>
+    <td class="js-hours" co-m-hide>{{printf "%.2f" .Hours}}</td>
     <td class="js-cost">{{usd .CostUSD}}</td>
-    <td class="js-idle">{{usd .IdleUSD}}</td>
-    <td>
-      <span class="bar"><span class="bar-fill" style="width:{{printf "%.0f" (mul .Utilization 100.0)}}%"></span></span>
-      <span class="js-util-pct">{{pctf .Utilization}}</span>
-    </td>
-    <td>{{if .EgressMetered}}<span class="js-egress">metered</span>{{else}}<span class="js-egress chip chip-stale">unmetered</span>{{end}}</td>
-    <td class="js-revenue">{{usd .RevenueUSD}}</td>
-    <td class="js-profit">{{usd (sub .RevenueUSD .CostUSD)}}</td>
+    <td class="js-idle" co-m-hide>{{usd .IdleUSD}}</td>
+    <td>{{template "op_meter" (opFracMeter .Utilization (pctf .Utilization) "js-util-pct")}}</td>
+    <td co-m-hide>{{if .EgressMetered}}<span class="js-egress">metered</span>{{else}}<span class="js-egress">{{template "op_status" (opPill "unmetered" "warning")}}</span>{{end}}</td>
+    <td class="js-revenue" co-m-hide>{{usd .RevenueUSD}}</td>
+    <td class="js-profit" co-m-hide>{{usd (sub .RevenueUSD .CostUSD)}}</td>
   </tr>
   {{end}}
 </table>
 </div>
-{{else}}<p class="small">No box has published metrics this period.</p>{{end}}
+{{else}}<p co-note>No box has published metrics this period.</p>{{end}}
 
-<div id="econ-live">
+<div co-section id="econ-live">
 {{$ec2 := sumBoxesEC2 .Economics.Boxes .Economics.Scenario.RateCard}}
 {{$ebs := sumBoxesEBS .Economics.Boxes .Economics.Scenario.RateCard}}
 {{$s3storage := mul (sumMeter .Economics.Meters "storage_gb_month") .Economics.Scenario.RateCard.StorageGBMonthUSD}}
@@ -168,16 +167,16 @@
 {{$backhaul := mul $backhaulGB .Economics.Scenario.RateCard.InterRegionGBUSD}}
 {{$overheads := overheadUSD .Economics.Scenario .Economics.PeriodDays}}
 {{$modelTotal := add $ec2 $ebs $s3storage $s3requests $egress $backhaul $overheads}}
-<h2>Model vs. bill</h2>
-<div class="tablewrap">
-<table>
+<div rst-box-head><h2>Model vs. bill</h2></div>
+<div rst-card class="co-table-wrap">
+<table co-table>
   <tr><th>Model component</th><th>USD</th></tr>
   <tr><td>EC2 (box hours)</td><td id="model-ec2">{{usd $ec2}}</td></tr>
   <tr><td>EBS</td><td id="model-ebs">{{usd $ebs}}</td></tr>
   <tr><td>S3 storage</td><td id="model-s3-storage">{{usd $s3storage}}</td></tr>
   <tr><td>S3 requests</td><td id="model-s3-requests">{{usd $s3requests}}</td></tr>
   <tr><td>Egress</td><td id="model-egress">{{usd $egress}}</td></tr>
-  <tr><td>Backhaul (inter-region leg) <span class="small">{{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}% of egress{{end}}{{end}} · absorbed, in no account's bill{{if and (gt $backhaulGB 0.0) (eq .Economics.Scenario.RateCard.InterRegionGBUSD 0.0)}} · <strong>rate unset</strong> — set "Inter-region $/GB" in the knobs{{end}}</span></td><td id="model-backhaul">{{usd $backhaul}}</td></tr>
+  <tr><td co-wrap>Backhaul (inter-region leg) <span co-note>{{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}% of egress{{end}}{{end}} · absorbed, in no account's bill{{if and (gt $backhaulGB 0.0) (eq .Economics.Scenario.RateCard.InterRegionGBUSD 0.0)}} · <strong>rate unset</strong> — set "Inter-region $/GB" in the knobs{{end}}</span></td><td id="model-backhaul">{{usd $backhaul}}</td></tr>
   <tr><td>Overheads</td><td id="model-overheads">{{usd $overheads}}</td></tr>
   <tr><th>Model total</th><th id="model-total">{{usd $modelTotal}}</th></tr>
 </table>
@@ -209,8 +208,8 @@
          a note that the all-unchecked view is live-only, not saveable. */}}
 {{$billChecked := sumBillServicesChecked $curBill.Services .Economics.Scenario.BillServices}}
 {{$delta := sub $billChecked $modelTotal}}
-<div class="tablewrap">
-<table>
+<div rst-card class="co-table-wrap">
+<table co-table>
   <tr><th>Bill service ({{$curBill.Month}}, {{$curBill.Source}})</th><th>USD</th><th>Counts as CARLOS</th></tr>
   {{range $svc, $amt := $curBill.Services}}
   <tr>
@@ -224,22 +223,22 @@
 </div>
 <p>Delta, bill minus model: <strong id="breakdown-delta">{{usd $delta}}</strong></p>
 {{else}}
-<p class="small">No bill on file for {{periodMonth .Economics.Period}} — enter one manually.</p>
-<form method="post" action="/fleet/economics/bill">
+<p co-note>No bill on file for {{periodMonth .Economics.Period}} — enter one manually.</p>
+<form rst-card co-pad co-knobs method="post" action="/fleet/economics/bill">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <div class="knob-row">
+  <div co-knob>
     <label for="bill-month">Month</label>
-    <input type="text" id="bill-month" name="month" pattern="\d{4}-\d{2}" value="{{periodMonth .Economics.Period}}" required>
+    <input rst-input type="text" id="bill-month" name="month" pattern="\d{4}-\d{2}" value="{{periodMonth .Economics.Period}}" required>
   </div>
-  <div class="knob-row">
+  <div co-knob>
     <label for="bill-total">Total USD</label>
-    <input type="number" step="0.01" min="0" id="bill-total" name="total" required>
+    <input rst-input type="number" step="0.01" min="0" id="bill-total" name="total" required>
   </div>
-  <div class="knob-row">
+  <div co-knob>
     <label for="bill-lines">Services, one "Service=USD" per line</label>
   </div>
-  <p><textarea id="bill-lines" name="lines" rows="6" cols="48" placeholder="EC2=120.50&#10;S3=42.10"></textarea></p>
-  <button type="submit">Save bill</button>
+  <p><textarea rst-textarea id="bill-lines" name="lines" rows="6" cols="48" placeholder="EC2=120.50&#10;S3=42.10"></textarea></p>
+  <button rst-btn type="submit">Save bill</button>
 </form>
 {{end}}
 
@@ -363,8 +362,8 @@
       setCellText(row, ".js-cost", usd(alloc.totalUSD));
       setCellText(row, ".js-idle", usd(alloc.idleUSD));
       setCellText(row, ".js-util-pct", pctf(util));
-      var fill = row.querySelector(".bar-fill");
-      if (fill) { fill.style.width = Math.round(util * 100) + "%"; }
+      var fill = row.querySelector("[rst-meter-bar]");
+      if (fill) { fill.value = Math.round(util * 100); }
       setCellText(row, ".js-revenue", usd(revenue));
       setCellText(row, ".js-profit", usd(revenue - alloc.totalUSD));
     });
@@ -411,7 +410,7 @@
   }
 })();
 </script>
-{{template "bottom" .}}{{end}}
+{{template "op_bottom" .}}{{end}}
 
 {{/* econ_knob_drawer: the "Pricing knobs" <details> — every rate-card,
      allocation, mode/margin, rate-sheet and free-tier input, plus the
@@ -424,108 +423,108 @@
      — reads .Economics.Scenario and .CSRF, exactly as when this was inline
      in "economics". */}}
 {{define "econ_knob_drawer"}}
-<details class="reveal" id="knob-drawer">
+<details rst-card co-pad co-knobs id="knob-drawer">
 <summary>Pricing knobs</summary>
 
-<h3>Rate card &mdash; boxes</h3>
-<div class="tablewrap">
-<table>
+<h3 co-h3>Rate card &mdash; boxes</h3>
+<div class="co-table-wrap">
+<table co-table>
   <tr><th>Box</th><th>$/hour</th><th>Cores</th><th>Mem GB</th><th>EBS GB</th></tr>
   {{range $boxKey, $spec := .Economics.Scenario.RateCard.Boxes}}
   <tr>
     <td>{{if eq $boxKey ""}}default{{else}}{{$boxKey}}{{end}}</td>
-    <td><input type="number" step="0.0001" min="0" data-box-key="{{$boxKey}}" data-field="hour_usd" value="{{$spec.HourUSD}}"></td>
-    <td><input type="number" step="0.1" min="0" data-box-key="{{$boxKey}}" data-field="cores" value="{{$spec.Cores}}"></td>
-    <td><input type="number" step="0.1" min="0" data-box-key="{{$boxKey}}" data-field="mem_gb" value="{{$spec.MemGB}}"></td>
-    <td><input type="number" step="1" min="0" data-box-key="{{$boxKey}}" data-field="ebs_gb" value="{{$spec.EBSGB}}"></td>
+    <td><input rst-input type="number" step="0.0001" min="0" data-box-key="{{$boxKey}}" data-field="hour_usd" value="{{$spec.HourUSD}}"></td>
+    <td><input rst-input type="number" step="0.1" min="0" data-box-key="{{$boxKey}}" data-field="cores" value="{{$spec.Cores}}"></td>
+    <td><input rst-input type="number" step="0.1" min="0" data-box-key="{{$boxKey}}" data-field="mem_gb" value="{{$spec.MemGB}}"></td>
+    <td><input rst-input type="number" step="1" min="0" data-box-key="{{$boxKey}}" data-field="ebs_gb" value="{{$spec.EBSGB}}"></td>
   </tr>
   {{end}}
 </table>
 </div>
 
-<h3>Rate card &mdash; storage &amp; transfer</h3>
-<div class="knob-row"><label for="knob-ebs-gb-month-usd">EBS $/GB-month</label><input type="number" step="0.001" min="0" id="knob-ebs-gb-month-usd" value="{{.Economics.Scenario.RateCard.EBSGBMonthUSD}}"></div>
-<div class="knob-row"><label for="knob-storage-gb-month-usd">S3 storage $/GB-month</label><input type="number" step="0.001" min="0" id="knob-storage-gb-month-usd" value="{{.Economics.Scenario.RateCard.StorageGBMonthUSD}}"></div>
-<div class="knob-row"><label for="knob-requests-per-1k-usd">S3 requests $/1k</label><input type="number" step="0.001" min="0" id="knob-requests-per-1k-usd" value="{{.Economics.Scenario.RateCard.RequestsPer1kUSD}}"></div>
-<div class="knob-row"><label for="knob-egress-gb-usd">Egress $/GB</label><input type="number" step="0.001" min="0" id="knob-egress-gb-usd" value="{{.Economics.Scenario.RateCard.EgressGBUSD}}"></div>
-<div class="knob-row"><label for="knob-inter-region-gb-usd">Inter-region $/GB (backhaul leg)</label><input type="number" step="0.001" min="0" id="knob-inter-region-gb-usd" value="{{.Economics.Scenario.RateCard.InterRegionGBUSD}}"></div>
+<h3 co-h3>Rate card &mdash; storage &amp; transfer</h3>
+<div co-knob><label for="knob-ebs-gb-month-usd">EBS $/GB-month</label><input rst-input type="number" step="0.001" min="0" id="knob-ebs-gb-month-usd" value="{{.Economics.Scenario.RateCard.EBSGBMonthUSD}}"></div>
+<div co-knob><label for="knob-storage-gb-month-usd">S3 storage $/GB-month</label><input rst-input type="number" step="0.001" min="0" id="knob-storage-gb-month-usd" value="{{.Economics.Scenario.RateCard.StorageGBMonthUSD}}"></div>
+<div co-knob><label for="knob-requests-per-1k-usd">S3 requests $/1k</label><input rst-input type="number" step="0.001" min="0" id="knob-requests-per-1k-usd" value="{{.Economics.Scenario.RateCard.RequestsPer1kUSD}}"></div>
+<div co-knob><label for="knob-egress-gb-usd">Egress $/GB</label><input rst-input type="number" step="0.001" min="0" id="knob-egress-gb-usd" value="{{.Economics.Scenario.RateCard.EgressGBUSD}}"></div>
+<div co-knob><label for="knob-inter-region-gb-usd">Inter-region $/GB (backhaul leg)</label><input rst-input type="number" step="0.001" min="0" id="knob-inter-region-gb-usd" value="{{.Economics.Scenario.RateCard.InterRegionGBUSD}}"></div>
 
-<h3>Overheads</h3>
-<div class="tablewrap">
-<table>
+<h3 co-h3>Overheads</h3>
+<div class="co-table-wrap">
+<table co-table>
   <tr><th>Line item</th><th>$/month</th></tr>
   {{range $i, $li := .Economics.Scenario.RateCard.Overheads}}
-  <tr><td>{{$li.Name}}</td><td><input type="number" step="0.01" min="0" class="knob-overhead" data-index="{{$i}}" value="{{$li.USDMonth}}"></td></tr>
+  <tr><td>{{$li.Name}}</td><td><input rst-input type="number" step="0.01" min="0" class="knob-overhead" data-index="{{$i}}" value="{{$li.USDMonth}}"></td></tr>
   {{end}}
 </table>
 </div>
 
-<h3>Allocation</h3>
-<div class="knob-row">
+<h3 co-h3>Allocation</h3>
+<div co-knob>
   <label>Policy</label>
   <label><input type="radio" name="alloc-policy" value="cpu"{{if eq .Economics.Scenario.Allocation.Policy "cpu"}} checked{{end}}> CPU</label>
   <label><input type="radio" name="alloc-policy" value="mem"{{if eq .Economics.Scenario.Allocation.Policy "mem"}} checked{{end}}> Memory</label>
   <label><input type="radio" name="alloc-policy" value="blend"{{if eq .Economics.Scenario.Allocation.Policy "blend"}} checked{{end}}> Blend</label>
 </div>
-<div class="knob-row"><label for="knob-cpu-weight">Blend CPU weight</label><input type="number" step="0.05" min="0" max="1" id="knob-cpu-weight" value="{{.Economics.Scenario.Allocation.CPUWeight}}"></div>
+<div co-knob><label for="knob-cpu-weight">Blend CPU weight</label><input rst-input type="number" step="0.05" min="0" max="1" id="knob-cpu-weight" value="{{.Economics.Scenario.Allocation.CPUWeight}}"></div>
 
-<h3>Mode &amp; margin</h3>
-<div class="knob-row">
+<h3 co-h3>Mode &amp; margin</h3>
+<div co-knob>
   <label>Pricing mode</label>
   <label><input type="radio" name="mode" value="cost-plus"{{if eq .Economics.Scenario.Mode "cost-plus"}} checked{{end}}> Cost-plus</label>
   <label><input type="radio" name="mode" value="rate-sheet"{{if eq .Economics.Scenario.Mode "rate-sheet"}} checked{{end}}> Rate sheet</label>
 </div>
-<div class="knob-row">
+<div co-knob>
   <label for="knob-margin">Margin (cost-plus)</label>
   <input type="range" id="knob-margin" min="0" max="0.95" step="0.01" value="{{.Economics.Scenario.Margin}}">
   <span id="margin-multiple">{{marginMultiple .Economics.Scenario.Margin}}</span>
 </div>
 
-<h3>Rate sheet</h3>
-<div class="knob-row"><label for="knob-sheet-app-month-usd">$/app-month</label><input type="number" step="0.01" min="0" id="knob-sheet-app-month-usd" value="{{.Economics.Scenario.Sheet.AppMonthUSD}}"></div>
-<div class="knob-row"><label for="knob-sheet-egress-gb-usd">$/GB egress</label><input type="number" step="0.01" min="0" id="knob-sheet-egress-gb-usd" value="{{.Economics.Scenario.Sheet.EgressGBUSD}}"></div>
-<div class="knob-row"><label for="knob-sheet-storage-gb-month-usd">$/GB-month storage</label><input type="number" step="0.01" min="0" id="knob-sheet-storage-gb-month-usd" value="{{.Economics.Scenario.Sheet.StorageGBMonthUSD}}"></div>
-<div class="knob-row"><label for="knob-sheet-instance-hour-usd">$/instance-hour</label><input type="number" step="0.001" min="0" id="knob-sheet-instance-hour-usd" value="{{.Economics.Scenario.Sheet.InstanceHourUSD}}"></div>
+<h3 co-h3>Rate sheet</h3>
+<div co-knob><label for="knob-sheet-app-month-usd">$/app-month</label><input rst-input type="number" step="0.01" min="0" id="knob-sheet-app-month-usd" value="{{.Economics.Scenario.Sheet.AppMonthUSD}}"></div>
+<div co-knob><label for="knob-sheet-egress-gb-usd">$/GB egress</label><input rst-input type="number" step="0.01" min="0" id="knob-sheet-egress-gb-usd" value="{{.Economics.Scenario.Sheet.EgressGBUSD}}"></div>
+<div co-knob><label for="knob-sheet-storage-gb-month-usd">$/GB-month storage</label><input rst-input type="number" step="0.01" min="0" id="knob-sheet-storage-gb-month-usd" value="{{.Economics.Scenario.Sheet.StorageGBMonthUSD}}"></div>
+<div co-knob><label for="knob-sheet-instance-hour-usd">$/instance-hour</label><input rst-input type="number" step="0.001" min="0" id="knob-sheet-instance-hour-usd" value="{{.Economics.Scenario.Sheet.InstanceHourUSD}}"></div>
 {{/* economics-v2 (Task 6): fleet box + mem-overage rate-sheet knobs — the
      same three RateSheet fields compute.go's PriceAccount reads under
      fleetRevenue and the rate-sheet mem-overage term, both modes. */}}
-<div class="knob-row"><label for="knob-sheet-box-month-server-usd">$/box-month (server)</label><input type="number" step="0.01" min="0" id="knob-sheet-box-month-server-usd" value="{{.Economics.Scenario.Sheet.BoxMonthServerUSD}}"></div>
-<div class="knob-row"><label for="knob-sheet-box-month-device-usd">$/box-month (device)</label><input type="number" step="0.01" min="0" id="knob-sheet-box-month-device-usd" value="{{.Economics.Scenario.Sheet.BoxMonthDeviceUSD}}"></div>
-<div class="knob-row"><label for="knob-sheet-mem-gb-hour-usd">$/GB-hour mem overage (rate-sheet)</label><input type="number" step="0.001" min="0" id="knob-sheet-mem-gb-hour-usd" value="{{.Economics.Scenario.Sheet.MemGBHourUSD}}"></div>
+<div co-knob><label for="knob-sheet-box-month-server-usd">$/box-month (server)</label><input rst-input type="number" step="0.01" min="0" id="knob-sheet-box-month-server-usd" value="{{.Economics.Scenario.Sheet.BoxMonthServerUSD}}"></div>
+<div co-knob><label for="knob-sheet-box-month-device-usd">$/box-month (device)</label><input rst-input type="number" step="0.01" min="0" id="knob-sheet-box-month-device-usd" value="{{.Economics.Scenario.Sheet.BoxMonthDeviceUSD}}"></div>
+<div co-knob><label for="knob-sheet-mem-gb-hour-usd">$/GB-hour mem overage (rate-sheet)</label><input rst-input type="number" step="0.001" min="0" id="knob-sheet-mem-gb-hour-usd" value="{{.Economics.Scenario.Sheet.MemGBHourUSD}}"></div>
 
-<h3>Fleet volume break</h3>
-<div class="knob-row"><label for="knob-fleet-break-min-boxes">Min avg boxes/month</label><input type="number" step="0.1" min="0" id="knob-fleet-break-min-boxes" value="{{.Economics.Scenario.FleetBreak.MinBoxes}}"></div>
-<div class="knob-row"><label for="knob-fleet-break-discount">Discount at/above min</label><input type="number" step="0.01" min="0" max="0.99" id="knob-fleet-break-discount" value="{{.Economics.Scenario.FleetBreak.Discount}}"></div>
+<h3 co-h3>Fleet volume break</h3>
+<div co-knob><label for="knob-fleet-break-min-boxes">Min avg boxes/month</label><input rst-input type="number" step="0.1" min="0" id="knob-fleet-break-min-boxes" value="{{.Economics.Scenario.FleetBreak.MinBoxes}}"></div>
+<div co-knob><label for="knob-fleet-break-discount">Discount at/above min</label><input rst-input type="number" step="0.01" min="0" max="0.99" id="knob-fleet-break-discount" value="{{.Economics.Scenario.FleetBreak.Discount}}"></div>
 
-<h3>Fleet pool</h3>
-<div class="knob-row"><label for="knob-pool-revenue-frac">Revenue share to pool</label><input type="number" step="0.01" min="0" max="1" id="knob-pool-revenue-frac" value="{{.Economics.Scenario.Pool.RevenueFrac}}"></div>
-<div class="knob-row"><label for="knob-pool-topup-usd">Monthly top-up $</label><input type="number" step="0.01" min="0" id="knob-pool-topup-usd" value="{{.Economics.Scenario.Pool.TopupUSD}}"></div>
+<h3 co-h3>Fleet pool</h3>
+<div co-knob><label for="knob-pool-revenue-frac">Revenue share to pool</label><input rst-input type="number" step="0.01" min="0" max="1" id="knob-pool-revenue-frac" value="{{.Economics.Scenario.Pool.RevenueFrac}}"></div>
+<div co-knob><label for="knob-pool-topup-usd">Monthly top-up $</label><input rst-input type="number" step="0.01" min="0" id="knob-pool-topup-usd" value="{{.Economics.Scenario.Pool.TopupUSD}}"></div>
 
-<h3>Free tier</h3>
-<div class="knob-row"><label for="knob-ft-apps">Apps</label><input type="number" step="1" min="0" id="knob-ft-apps" value="{{.Economics.Scenario.FreeTier.Apps}}"></div>
-<div class="knob-row"><label for="knob-ft-egress-gb">Egress GB</label><input type="number" step="1" min="0" id="knob-ft-egress-gb" value="{{.Economics.Scenario.FreeTier.EgressGB}}"></div>
-<div class="knob-row"><label for="knob-ft-mem-gb-hours">Mem GB-hours</label><input type="number" step="1" min="0" id="knob-ft-mem-gb-hours" value="{{.Economics.Scenario.FreeTier.MemGBHours}}"></div>
-<div class="knob-row"><label for="knob-ft-storage-gb">Storage GB</label><input type="number" step="1" min="0" id="knob-ft-storage-gb" value="{{.Economics.Scenario.FreeTier.StorageGB}}"></div>
+<h3 co-h3>Free tier</h3>
+<div co-knob><label for="knob-ft-apps">Apps</label><input rst-input type="number" step="1" min="0" id="knob-ft-apps" value="{{.Economics.Scenario.FreeTier.Apps}}"></div>
+<div co-knob><label for="knob-ft-egress-gb">Egress GB</label><input rst-input type="number" step="1" min="0" id="knob-ft-egress-gb" value="{{.Economics.Scenario.FreeTier.EgressGB}}"></div>
+<div co-knob><label for="knob-ft-mem-gb-hours">Mem GB-hours</label><input rst-input type="number" step="1" min="0" id="knob-ft-mem-gb-hours" value="{{.Economics.Scenario.FreeTier.MemGBHours}}"></div>
+<div co-knob><label for="knob-ft-storage-gb">Storage GB</label><input rst-input type="number" step="1" min="0" id="knob-ft-storage-gb" value="{{.Economics.Scenario.FreeTier.StorageGB}}"></div>
 
-<h3>Save as scenario</h3>
-<p class="small">With JavaScript on, this saves the knobs above exactly as tweaked. With it off, this round-trips the currently active scenario unchanged, under a new name and/or activated. Saving from either page lands back on the dashboard (/fleet/economics) — the one save door both pages share.</p>
+<h3 co-h3>Save as scenario</h3>
+<p co-note>With JavaScript on, this saves the knobs above exactly as tweaked. With it off, this round-trips the currently active scenario unchanged, under a new name and/or activated. Saving from either page lands back on the dashboard (/fleet/economics) — the one save door both pages share.</p>
 <form method="post" action="/fleet/economics/scenarios">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="scenario" id="scenario-json-field" value="{{scenarioJSON .Economics.Scenario}}">
-  <div class="knob-row">
+  <div co-knob>
     <label for="scenario-name">Name</label>
-    <input type="text" id="scenario-name" name="name" pattern="[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" required>
+    <input rst-input type="text" id="scenario-name" name="name" pattern="[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" required>
   </div>
   <label><input type="checkbox" name="activate" value="1"> Activate</label>
-  <button type="submit">Save scenario</button>
-  {{/* Hidden by default; the inline script shows it (display:"") exactly
+  <button rst-btn type="submit">Save scenario</button>
+  {{/* Hidden by default; the inline script shows it (.hidden = false) exactly
        when every "counts as CARLOS" checkbox is unchecked — the state the
        save field refuses to persist (see the template comment by the bill
        table). Only /fleet/economics ever has bill checkboxes on screen, so
        this note only ever becomes visible there — but the element must
        exist on both pages: setBillServicesZeroNote (econ_maths_js) looks
        it up by id and simply no-ops via its `if (el)` guard when absent. */}}
-  <p class="small error" id="bill-services-zero-note" style="display:none">At least one service must count — unchecking all shows a zero model line but is not saveable as a selection.</p>
+  <p co-note co-neg id="bill-services-zero-note" hidden>At least one service must count — unchecking all shows a zero model line but is not saveable as a selection.</p>
 </form>
 </details>
 {{end}}
@@ -557,7 +556,7 @@
     : null;
   function setBillServicesZeroNote(show) {
     var el = document.getElementById("bill-services-zero-note");
-    if (el) { el.style.display = show ? "" : "none"; }
+    if (el) { el.hidden = !show; }
   }
 
   // HoursPerMonth mirrors internal/economics/compute.go's exported constant
@@ -888,3 +887,9 @@
     return sc;
   }
 {{end}}
+
+{{/* econ_warnings: the economics view's two warnings, as negative
+     callouts, on both economics pages. Takes the page. */}}
+{{define "econ_warnings"}}{{if .Economics.Warning}}<div rst-callout rst-tone="negative"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>{{.Economics.Warning}}</p></div></div>
+{{end}}{{if .Economics.ScenarioWarning}}<div rst-callout rst-tone="negative"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>{{.Economics.ScenarioWarning}}</p></div></div>
+{{end}}{{end}}

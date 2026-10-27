@@ -1750,11 +1750,12 @@ func seedFleetJSON(t *testing.T, fx *consoleFixture) *status.Fleet {
 	return f
 }
 
-// TestFleetOperatorOnly is Task 9's core gate: signed out, signed in but not
-// an operator, and a revoked operator all get exactly the same 404 an
-// actually-missing route gets — role existence must not be probeable.
-// Granting flips the same session straight into the rendered fleet view.
-func TestFleetOperatorOnly(t *testing.T) {
+// TestBoxesOperatorOnly is the operator gate on /fleet/boxes: signed out,
+// signed in but not an operator, and a revoked operator all get exactly the
+// same 404 an actually-missing route gets — role existence must not be
+// probeable. Granting flips the same session straight into the Boxes view,
+// today's fleet content under the Boxes heading.
+func TestBoxesOperatorOnly(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedFleetJSON(t, fx)
 
@@ -1763,76 +1764,183 @@ func TestFleetOperatorOnly(t *testing.T) {
 	if statusGhost != http.StatusNotFound {
 		t.Fatalf("sanity: a missing route = %d, want 404", statusGhost)
 	}
-	if status, _, body := get(t, out, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
-		t.Fatalf("signed-out /fleet = %d %q, want the same 404 as a missing route (%d %q)", status, body, statusGhost, bodyGhost)
+	if status, _, body := get(t, out, fx.ts.URL+"/fleet/boxes"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("signed-out /fleet/boxes = %d %q, want the same 404 as a missing route (%d %q)", status, body, statusGhost, bodyGhost)
 	}
 
 	// Signed in and owns kass, but is not an operator: still the same 404.
 	owner := signInPaul(t, fx)
-	if status, _, body := get(t, owner, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
-		t.Fatalf("non-operator /fleet = %d %q, want the same 404 as a missing route", status, body)
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet/boxes"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("non-operator /fleet/boxes = %d %q, want the same 404 as a missing route", status, body)
 	}
 
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	status, _, body := get(t, owner, fx.ts.URL+"/fleet")
-	if status != 200 || !strings.Contains(body, "Fleet status") {
-		t.Errorf("operator fleet view: %d %s", status, body)
+	status, _, body := get(t, owner, fx.ts.URL+"/fleet/boxes")
+	if status != 200 || !strings.Contains(body, "<h1>Boxes</h1>") {
+		t.Errorf("operator boxes view: %d %s", status, body)
 	}
-	for _, want := range []string{"ada-stargazing", "eu-west-1", "Boxes", "Apps", "Services"} {
+	for _, want := range []string{"ada-stargazing", "eu-west-1", `id="box-ada-stargazing"`,
+		"<h2>Boxes</h2>", "<h2>Apps</h2>", "<h2>Services</h2>",
+		"Every box, its apps, and the platform&#39;s background jobs."} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("/fleet missing %q in:\n%s", want, body)
+			t.Fatalf("/fleet/boxes missing %q in:\n%s", want, body)
 		}
+	}
+	if strings.Contains(body, "See the architecture") {
+		t.Error("/fleet/boxes still links the architecture: the rail carries it")
 	}
 
 	// Revoked: back to the exact same 404.
 	if err := fx.st.SetOperator("paul@keymail.dev", false); err != nil {
 		t.Fatal(err)
 	}
-	if status, _, body := get(t, owner, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
-		t.Fatalf("revoked operator /fleet = %d %q, want the same 404", status, body)
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet/boxes"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("revoked operator /fleet/boxes = %d %q, want the same 404", status, body)
 	}
 }
 
-// TestFleetEmptyState: a deployment where the status-lease holder has never
+// TestBoxesEmptyState: a deployment where the status-lease holder has never
 // published status/fleet.json must render the page's empty state, never a
 // 500 — the object simply not existing yet is not an error.
-func TestFleetEmptyState(t *testing.T) {
+func TestBoxesEmptyState(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	status, _, body := get(t, c, fx.ts.URL+"/fleet")
-	if status != 200 || !strings.Contains(body, "Fleet status") || !strings.Contains(body, "No snapshots yet") {
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
+	if status != 200 || !strings.Contains(body, "<h1>Boxes</h1>") || !strings.Contains(body, "No snapshots yet") {
 		t.Fatalf("empty fleet state: %d %s", status, body)
 	}
 }
 
-// TestFleetKeylessReadable: /fleet is a read, so a deployment with no
+// TestBoxesKeylessReadable: /fleet/boxes is a read, so a deployment with no
 // CARLOS_RELEASE_KEY configured (promotions disabled, console read-only)
 // must still serve it to an operator.
-func TestFleetKeylessReadable(t *testing.T) {
+func TestBoxesKeylessReadable(t *testing.T) {
 	fx := newConsoleFixtureKeyed(t, false)
 	seedFleetJSON(t, fx)
 	c := signInPaul(t, fx)
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	status, _, body := get(t, c, fx.ts.URL+"/fleet")
-	if status != 200 || !strings.Contains(body, "Fleet status") {
-		t.Fatalf("keyless /fleet = %d %s, want 200 with Fleet status", status, body)
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
+	if status != 200 || !strings.Contains(body, "<h1>Boxes</h1>") {
+		t.Fatalf("keyless /fleet/boxes = %d %s, want 200 with the Boxes heading", status, body)
+	}
+}
+
+// TestBoxesShowsBackgroundJobs: a pass's failed run shows on Boxes' jobs
+// table with its label, the Failed word and its error as the note.
+func TestBoxesShowsBackgroundJobs(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInOperator(t, fx)
+	_ = fx.srv.jobs.Run(context.Background(), "StartEconomicsPass", func(context.Context) error {
+		return errors.New("could not read usage for 24 Oct")
+	})
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
+	if status != 200 {
+		t.Fatalf("/fleet/boxes = %d: %s", status, body)
+	}
+	i := strings.Index(body, `id="jobs"`)
+	if i < 0 {
+		t.Fatalf("/fleet/boxes has no jobs table:\n%s", body)
+	}
+	jobs := body[i:]
+	for _, want := range []string{"<span>Economics</span>", ">Failed</span>", "could not read usage for 24 Oct"} {
+		if !strings.Contains(jobs, want) {
+			t.Fatalf("/fleet/boxes jobs table missing %q in:\n%s", want, jobs)
+		}
+	}
+}
+
+// TestBoxesHostMemoryMeter: a fresh host's row carries a meter of its used
+// memory (1 GB available of 2 GB is 50), and a dark host's row none, since
+// an unreachable host shows no numbers.
+func TestBoxesHostMemoryMeter(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedHostBoxes(t, fx)
+	c := signInOperator(t, fx)
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
+	if status != 200 {
+		t.Fatalf("/fleet/boxes = %d: %s", status, body)
+	}
+	i := strings.Index(body, "<h2>Hosts</h2>")
+	if i < 0 {
+		t.Fatalf("/fleet/boxes has no Hosts table:\n%s", body)
+	}
+	hosts := body[i:]
+	for _, want := range []string{"<th>Memory</th>", "<th>Last report</th>"} {
+		if !strings.Contains(hosts, want) {
+			t.Fatalf("the Hosts table has no %s:\n%s", want, hosts)
+		}
+	}
+	row := func(label string) string {
+		t.Helper()
+		j := strings.Index(hosts, label)
+		if j < 0 {
+			t.Fatalf("no Hosts row for %s:\n%s", label, hosts)
+		}
+		rest := hosts[j:]
+		return rest[:strings.Index(rest, "</tr>")]
+	}
+	if fresh := row("ada-stargazing"); !strings.Contains(fresh, `<meter rst-meter-bar value="50"`) {
+		t.Errorf("the fresh host's row has no meter at 50:\n%s", fresh)
+	}
+	if dark := row("grace-kayaking"); strings.Contains(dark, "<meter rst-meter-bar") {
+		t.Errorf("the dark host's row has a meter:\n%s", dark)
+	}
+}
+
+// TestBoxesMemoryTextIsUsedOverTotal: the Memory column's text and its bar
+// measure the same thing. With 0.5 GB available of 2 GB the bar is 75 and
+// the text is the 1.5 GB in use over the total, never the 0.5 GB free (a
+// 50% host cannot tell the two apart).
+func TestBoxesMemoryTextIsUsedOverTotal(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := status.WriteBox(context.Background(), fx.rel, status.Box{
+		GeneratedAt: time.Now(), Label: "ada-stargazing", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{MemTotalBytes: pi64(2 << 30), MemAvailBytes: pi64(512 << 20)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := signInOperator(t, fx)
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
+	if status != 200 {
+		t.Fatalf("/fleet/boxes = %d: %s", status, body)
+	}
+	i := strings.Index(body, "<h2>Hosts</h2>")
+	if i < 0 {
+		t.Fatalf("/fleet/boxes has no Hosts table:\n%s", body)
+	}
+	row := body[i:]
+	row = row[strings.Index(row, "ada-stargazing"):]
+	row = row[:strings.Index(row, "</tr>")]
+	for _, want := range []string{`<meter rst-meter-bar value="75"`, "<span rst-meter-num>1.5 GB / 2.0 GB</span>"} {
+		if !strings.Contains(row, want) {
+			t.Errorf("the host's row has no %s:\n%s", want, row)
+		}
+	}
+	if strings.Contains(row, "512.0 MB") {
+		t.Errorf("the host's row shows the free figure:\n%s", row)
 	}
 }
 
 // seedHostBoxes writes one fresh and one long-dark box snapshot, both
 // carrying a private Metrics block, and publishes the merged feed over them —
-// the exact pair /fleet's Hosts detail has to tell apart.
+// the exact pair /fleet/boxes' Hosts detail has to tell apart.
 func seedHostBoxes(t *testing.T, fx *consoleFixture) {
 	t.Helper()
+	seedHostBoxesAt(t, fx, time.Now())
+}
+
+// seedHostBoxesAt is seedHostBoxes with now as the clock: ada-stargazing
+// reports at now, grace-kayaking an hour before.
+func seedHostBoxesAt(t *testing.T, fx *consoleFixture, now time.Time) {
+	t.Helper()
 	ctx := context.Background()
-	now := time.Now()
 	for _, b := range []status.Box{
 		{
 			GeneratedAt: now, Label: "ada-stargazing", Region: "eu-west-1",
@@ -1877,9 +1985,9 @@ func TestFleetHostsDetailSuppressesStaleMetrics(t *testing.T) {
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	code, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
 	if code != 200 {
-		t.Fatalf("/fleet = %d: %s", code, body)
+		t.Fatalf("/fleet/boxes = %d: %s", code, body)
 	}
 	for _, want := range []string{
 		"Hosts", "ada-stargazing", "abc1234", "connected",
@@ -1887,7 +1995,7 @@ func TestFleetHostsDetailSuppressesStaleMetrics(t *testing.T) {
 		"grace-kayaking", "unreachable",
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("/fleet hosts detail missing %q in:\n%s", want, body)
+			t.Fatalf("/fleet/boxes hosts detail missing %q in:\n%s", want, body)
 		}
 	}
 	for _, leaked := range []string{"beefcaf", "8.25", "7.0 GB", "9.0 GB", "3.0 GB"} {
@@ -1899,19 +2007,29 @@ func TestFleetHostsDetailSuppressesStaleMetrics(t *testing.T) {
 
 // TestFleetHostsDegradeWhenUnreadable: the Hosts detail is an extra read on a
 // page that already had a job. If the boxes can't be listed, the page still
-// renders the merged feed it could read — metrics are never the reason /fleet
-// 500s.
+// renders the merged feed it could read — metrics are never the reason Boxes
+// 500s — and says where the Hosts table would be that the reports could not
+// be read (OPS-154).
+//
+// The failure is injected at the S3 fake (newPerfFixture, recordS3), so the
+// console's own client meets a refused listing of status/boxes/ while
+// status/fleet.json still reads.
 func TestFleetHostsDegradeWhenUnreadable(t *testing.T) {
-	fx := newConsoleFixture(t)
-	seedFleetJSON(t, fx)
-	fx.srv.cfg.Releases = listFailStore{fx.rel}
-	c := signInPaul(t, fx)
-	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
-		t.Fatal(err)
+	fx, lat := newPerfFixture(t)
+	c := signInOperator(t, fx)
+	rec := recordS3(lat, func(q s3Req) bool { return q.Key == "" && strings.HasPrefix(q.Prefix, "status/boxes/") })
+	code, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
+	if code != 200 || !strings.Contains(body, "<h1>Boxes</h1>") || !strings.Contains(body, "ada-stargazing") {
+		t.Fatalf("/fleet/boxes with an unlistable bucket = %d, want the fleet feed still rendered:\n%s", code, body)
 	}
-	code, _, body := get(t, c, fx.ts.URL+"/fleet")
-	if code != 200 || !strings.Contains(body, "Fleet status") || !strings.Contains(body, "ada-stargazing") {
-		t.Fatalf("/fleet with an unlistable bucket = %d, want the fleet feed still rendered:\n%s", code, body)
+	if rec.listings("status/boxes/") == 0 {
+		t.Fatalf("the view never listed %s, so no failure was met: %+v", "status/boxes/", rec.all())
+	}
+	if strings.Contains(body, "<th>Host</th>") {
+		t.Errorf("the Hosts detail rendered with its listing refused:\n%s", body)
+	}
+	if !strings.Contains(body, "<h2>Hosts</h2></div>\n<div rst-empty>\n  <p rst-empty-body>Could not read the box reports.</p>") {
+		t.Errorf("the Hosts section does not say the box reports could not be read:\n%s", body)
 	}
 }
 
@@ -1933,9 +2051,9 @@ func TestFleetHostsEscapesHostSuppliedStrings(t *testing.T) {
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	code, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
 	if code != 200 {
-		t.Fatalf("/fleet = %d: %s", code, body)
+		t.Fatalf("/fleet/boxes = %d: %s", code, body)
 	}
 	if strings.Contains(body, "<script>alert(1)</script>") {
 		t.Fatalf("a host-supplied release string reached the page unescaped:\n%s", body)
@@ -2019,7 +2137,7 @@ func TestFleetMetricsEmptyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, _, body := get(t, c, fx.ts.URL+"/fleet/metrics")
-	if status != 200 || !strings.Contains(body, "Fleet metrics") {
+	if status != 200 || !strings.Contains(body, "<h1>Metrics</h1>") || !strings.Contains(body, "No boxes have published metrics yet.") {
 		t.Fatalf("empty /fleet/metrics: %d %s", status, body)
 	}
 }
@@ -2773,7 +2891,7 @@ func TestConsoleNameBrandsThePages(t *testing.T) {
 	}
 }
 
-// TestFleetShowsDisplayNames: both tables on /fleet show a named box as its
+// TestFleetShowsDisplayNames: both tables on /fleet/boxes show a named box as its
 // name with the label muted beside it, an unnamed box exactly as before, and
 // a box-written name escaped like every other string a box supplies.
 func TestFleetShowsDisplayNames(t *testing.T) {
@@ -2800,11 +2918,11 @@ func TestFleetShowsDisplayNames(t *testing.T) {
 	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	code, _, body := get(t, c, fx.ts.URL+"/fleet/boxes")
 	if code != 200 {
-		t.Fatalf("/fleet = %d: %s", code, body)
+		t.Fatalf("/fleet/boxes = %d: %s", code, body)
 	}
-	named := `<td>aoife-herding-ie <span class="small">zed-x</span></td>`
+	named := `<td>aoife-herding-ie <span co-note>zed-x</span></td>`
 	if n := strings.Count(body, named); n != 2 {
 		t.Errorf("named cell %q appears %d times, want 2 (Boxes and Hosts):\n%s", named, n, body)
 	}

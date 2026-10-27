@@ -23,6 +23,7 @@
 GET /auth/callback skip: needs a live OAuth state and makes a token POST to Keymail
 GET /auth/stepup/callback skip: needs a live OAuth state and makes a token POST to Keymail
 GET /auth/cli/whoami skip: a bearer-token JSON door, not a screen; timed in production
+GET /static/{hash}/{file...} skip: static asset, not a screen; consolePerfSkip leaves it unmeasured
 /fleet/architecture/refresh skip: POST-only door; a GET answers 404 on its first line by design (archpage.go)
 /fleet/economics/bill skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
 /fleet/economics/scenarios skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
@@ -61,7 +62,8 @@ GET /a/{sqid}/plan/keep over: the lapse inventory lists every app's instance rec
 GET /a/{sqid}/settings calls 2: the account telemetry settings and the storage entitlement
 GET /a/{sqid}/{$} over: a warm view reads nothing (0 S3 calls; each app's frame is cached); a cold view reads every app's frame (6 S3 calls per app, about 155 ms for one)
 GET /a/{sqid}/trash over: reads each trashed app's deleted.json marker (1 S3 call warm and cold per app)
-GET /fleet over: lists and reads every box report, reads status/fleet.json, and lists and reads the storage entitlements (8 S3 calls warm and cold, median about 260 ms)
+GET /fleet over: the dashboard reads status/fleet.json, lists and reads every box report once each, and for a store operator lists and reads the storage entitlements, the same reads Boxes makes; operator pages are seldom viewed and carry no cache, and its SQLite reads add no remote call (8 S3 calls warm and cold, median about 270 ms)
+GET /fleet/boxes over: lists and reads every box report, reads status/fleet.json, and lists and reads the storage entitlements; operator pages are seldom viewed and carry no cache (8 S3 calls warm and cold, median about 260 ms)
 GET /fleet/economics over: the cold view sweeps usage for every day of the period (162 S3 calls, about 4.1 s); warm views come from the 60 s cache (0 S3 calls)
 GET /fleet/economics/accounts over: shares /fleet/economics's sweep cache, so its own cold view is that same sweep (0 S3 calls warm)
 GET /fleet/metrics over: a cold view reads every box's metrics hours for two days (about 120 S3 calls, counted in Overview's cold view); warm views are cached (0 S3 calls), and the walk never sees it cold: the app pages before it fill that cache and perfColdReset leaves it

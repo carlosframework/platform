@@ -1,17 +1,22 @@
-{{define "metrics"}}{{template "top" .}}
-<h1>Fleet metrics</h1>
+{{/* /fleet/metrics (server.go's handleFleetMetrics): the firing alerts,
+     each box's headline readings and units, and the console's own speed,
+     in the operator shell. The words are the page's from before the shell.
+     Each box's readings are op_stat's markup written out, because each
+     carries its sparkline, which op_stat has no place for. */}}
+{{define "metrics"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title "How each box is doing and how quickly this console responds.")}}
 
 {{if .MetricAlerts}}
-<h2 class="error">Alerts</h2>
-<div class="tablewrap">
-<table>
-  <tr><th>Box</th><th>Rule</th><th>Value</th><th>Fired</th></tr>
+<div rst-box-head><h2 co-neg>Alerts</h2></div>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Box</th><th>Rule</th><th>Value</th><th co-m-hide>Fired</th></tr>
   {{range .MetricAlerts}}
   <tr>
     <td>{{.Box}}</td>
     <td>{{.Rule}}</td>
-    <td class="error">{{alertVal .Rule .Value}}</td>
-    <td>{{fmtTime .FiredAt}}</td>
+    <td co-neg>{{alertVal .Rule .Value}}</td>
+    <td co-m-hide>{{fmtTime .FiredAt}}</td>
   </tr>
   {{end}}
 </table>
@@ -20,65 +25,53 @@
 
 {{if .Metrics}}
 {{range .Metrics}}
-<h2>{{.Box}}</h2>
-<p class="small">Latest {{fmtTime .At}}</p>
-<section class="tiles" aria-label="{{.Box}} headline metrics">
-  <div class="tile">
-    <h2>CPU</h2>
-    <p class="tile-value">{{pct .CPU}}</p>
-    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkCPU}}"/></svg>
-  </div>
-  <div class="tile">
-    <h2>Memory</h2>
-    <p class="tile-value">{{pct .Mem}}</p>
-    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkMem}}"/></svg>
-  </div>
-  <div class="tile">
-    <h2>Disk</h2>
-    <p class="tile-value">{{pct .Disk}}</p>
-    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkDisk}}"/></svg>
-  </div>
+<div rst-box-head><h2>{{.Box}}</h2></div>
+<p co-note>Latest {{fmtTime .At}}</p>
+<section rst-stats co-spark-stats aria-label="{{.Box}} headline metrics">
+  <div rst-stat><span rst-stat-label>CPU</span><span rst-stat-num>{{pct .CPU}}</span><svg co-spark viewBox="0 0 240 40" aria-hidden="true"><polyline fill="none" stroke="currentColor" points="{{.SparkCPU}}"/></svg></div>
+  <div rst-stat><span rst-stat-label>Memory</span><span rst-stat-num>{{pct .Mem}}</span><svg co-spark viewBox="0 0 240 40" aria-hidden="true"><polyline fill="none" stroke="currentColor" points="{{.SparkMem}}"/></svg></div>
+  <div rst-stat><span rst-stat-label>Disk</span><span rst-stat-num>{{pct .Disk}}</span><svg co-spark viewBox="0 0 240 40" aria-hidden="true"><polyline fill="none" stroke="currentColor" points="{{.SparkDisk}}"/></svg></div>
 </section>
 
 {{if .Units}}
-<div class="tablewrap">
-<table>
-  <tr><th>Unit</th><th>CPU</th><th>Memory</th><th>IO</th></tr>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Unit</th><th>CPU</th><th>Memory</th><th co-m-hide>IO</th></tr>
   {{range .Units}}
   <tr>
     <td>{{.Unit}}</td>
     <td>{{pct .CPUFrac}}</td>
     <td>{{bytesOrDash .MemBytes}}</td>
-    <td>R {{bytesOrDash .ReadBytes}} &middot; W {{bytesOrDash .WriteBytes}}</td>
+    <td co-m-hide>R {{bytesOrDash .ReadBytes}} &middot; W {{bytesOrDash .WriteBytes}}</td>
   </tr>
   {{end}}
 </table>
 </div>
-{{else}}<p class="small">No units reporting for this box.</p>{{end}}
+{{else}}<p co-note>No units reporting for this box.</p>{{end}}
 {{end}}
 {{else}}
-<p>No boxes have published metrics yet.</p>
+{{template "op_empty" (opEmpty "" "No boxes have published metrics yet.")}}
 {{end}}
-<section aria-labelledby="console-speed">
-<h2 id="console-speed">Console speed</h2>
-<p class="small">How long the console took to send the first byte of each page over its last 2,048 requests. Pages should answer within 150 ms.</p>
+<section co-section aria-labelledby="console-speed">
+<div rst-box-head><h2 id="console-speed">Console speed</h2></div>
+<p co-note>How long the console took to send the first byte of each page over its last 2,048 requests. Pages should answer within 150 ms.</p>
 {{if .ConsoleSpeed}}
-<div class="tablewrap">
-<table>
-  <tr><th>Route</th><th>Requests</th><th>Over 150 ms</th><th>p50</th><th>p95</th><th>S3 requests</th></tr>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Route</th><th co-m-hide>Requests</th><th>Over 150 ms</th><th co-m-hide>p50</th><th>p95</th><th co-m-hide>S3 requests</th></tr>
   {{range .ConsoleSpeed}}
   <tr>
     <td>{{.Route}}</td>
-    <td>{{.Requests}}</td>
+    <td co-m-hide>{{.Requests}}</td>
     <td>{{.Over}}</td>
-    <td>{{.P50}}</td>
+    <td co-m-hide>{{.P50}}</td>
     <td>{{.P95}}</td>
-    <td>{{.S3}}</td>
+    <td co-m-hide>{{.S3}}</td>
   </tr>
   {{end}}
 </table>
 </div>
-{{else}}<p>No requests measured since the console started.</p>{{end}}
-<p class="small">The console has made {{.ConsoleS3Background}} S3 requests that no page request caused since it started.</p>
+{{else}}{{template "op_empty" (opEmpty "" "No requests measured since the console started.")}}{{end}}
+<p co-note>The console has made {{.ConsoleS3Background}} S3 requests that no page request caused since it started.</p>
 </section>
-{{template "bottom" .}}{{end}}
+{{template "op_bottom" .}}{{end}}

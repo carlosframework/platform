@@ -4,7 +4,7 @@ package console
 // "where does this account's work actually run?".
 //
 // It is a DIFFERENT page from the two that already carry the word fleet:
-// handleFleet (/fleet) is the operator's global platform status page, and
+// handleDashboard (/fleet) is the operator's dashboard, and
 // handleFleetPage (/a/{sqid}/fleets/{fleet}) is one of this account's own
 // fleets in detail. This one sits between them — member-readable, account
 // scoped, and the only place the shared platform fleet and the account's own

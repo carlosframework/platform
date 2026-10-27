@@ -753,6 +753,7 @@ func (s *Server) resignAppPolicies(ctx context.Context) {
 	cands, err := s.policyResignCandidates(ctx)
 	if err != nil {
 		s.policyLogf("console: app policies: re-sign: %v", err)
+		jobFailed(ctx, fmt.Errorf("app policies: re-sign: %w", err))
 		return
 	}
 	if len(cands) == 0 {
@@ -771,6 +772,7 @@ func (s *Server) resignAppPolicies(ctx context.Context) {
 		}
 		if err != nil {
 			s.policyLogf("console: app policy %s/%s: re-sign: %v", c.acct.Sqid, c.app, err)
+			jobFailed(ctx, fmt.Errorf("app policy %s/%s: re-sign: %w", c.acct.Sqid, c.app, err))
 			continue
 		}
 		if c.discovered {

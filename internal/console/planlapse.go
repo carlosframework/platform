@@ -135,15 +135,18 @@ func (s *Server) transitionAccountPlan(ctx context.Context, acct *Account, now t
 	// Re-converge now, so paying again turns things back on in this call.
 	if err := s.planGraceAccountLocked(ctx, acct, now); err != nil {
 		log.Printf("console: plan %s: grace: %v", acct.Sqid, err)
+		jobFailed(ctx, fmt.Errorf("plan %s: grace: %w", acct.Sqid, err))
 	}
 	row, err := s.store.AccountPlan(acct.ID)
 	if err != nil {
 		log.Printf("console: plan %s: reread: %v", acct.Sqid, err)
+		jobFailed(ctx, fmt.Errorf("plan %s: reread: %w", acct.Sqid, err))
 		return nil
 	}
 	if row != nil {
 		if err := s.publishAccountLimits(ctx, *row, now); err != nil {
 			log.Printf("console: plan %s: publish: %v", acct.Sqid, err)
+			jobFailed(ctx, fmt.Errorf("plan %s: publish: %w", acct.Sqid, err))
 		}
 	}
 	return nil
@@ -255,6 +258,7 @@ func (s *Server) convergeLapse(ctx context.Context, acct *Account, row *AccountP
 func (s *Server) dropStaleLapseItem(ctx context.Context, acct *Account, it lapseItem) {
 	if err := s.store.DeleteLapseItem(ctx, acct.ID, it.App, it.Kind, it.Ref); err != nil {
 		log.Printf("console: plan lapse %s: stale item %s %s of %s left: %v", acct.Sqid, it.Kind, it.Ref, it.App, err)
+		jobFailed(ctx, fmt.Errorf("plan lapse %s: stale item %s %s of %s left: %w", acct.Sqid, it.Kind, it.Ref, it.App, err))
 	}
 }
 

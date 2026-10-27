@@ -69,12 +69,66 @@ func TestFactorXDisclosureKeepsItsEmoji(t *testing.T) {
 // published page with a flat "no http(s):// anywhere" ban; the console cannot
 // use that ban verbatim because it legitimately LINKS out — the footer's
 // 11factor.org citation, an app's canary host. A link is navigation the
-// reader chooses. What must never appear is a SUBRESOURCE: anything the
-// browser fetches on its own while rendering the page — a script, a
-// stylesheet, a font, an image, an @import, a CSS url(). The console ships
-// one HTML document with its CSS inline and its icons inline, and that is the
-// whole of it. Vendoring the icons is what keeps this true.
+// reader chooses. What must never appear is a SUBRESOURCE fetched from
+// anywhere but this origin: anything the browser fetches on its own while
+// rendering the page — a script, a stylesheet, a font, an image, an @import,
+// a CSS url(). The customer console ships one HTML document with its CSS
+// inline and its icons inline, and that is the whole of it. Vendoring the
+// icons is what keeps this true.
+//
+// One template is allowed subresources: the operator shell (opshell.html)
+// loads Rastrillo's stylesheets and scripts, and it loads them from this
+// origin only, through the {{asset "..."}} template func (/static/{hash}/...).
+// sameOriginAssetTags is the exact shape it may use; nothing else passes.
 func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
+	err := fs.WalkDir(tmplFS, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := tmplFS.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, bad := range offOriginFetches(path, string(b)) {
+			t.Errorf("%s must fetch nothing off-origin; found %q", path, bad)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The allowance for opshell.html is narrow: a literal off-origin URL in the
+// same tags still fails, as does an {{asset}} tag carrying a second,
+// URL-shaped attribute, and no other template gets the allowance at all.
+func TestConsoleTemplatesOffOriginCheckRefusesLiteralURLsInTheShell(t *testing.T) {
+	shell, err := tmplFS.ReadFile("templates/opshell.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := offOriginFetches("templates/opshell.html", string(shell)); len(got) != 0 {
+		t.Fatalf("the shipped opshell.html should pass, found %q", got)
+	}
+	for _, tc := range []struct{ name, path, add string }{
+		{"https script", "templates/opshell.html", `<script defer src="https://example.com/x.js"></script>`},
+		{"https stylesheet", "templates/opshell.html", `<link rel="stylesheet" href="https://example.com/x.css">`},
+		{"protocol-relative script", "templates/opshell.html", `<script src="//example.com/x.js"></script>`},
+		{"image", "templates/opshell.html", `<img src="https://example.com/x.png">`},
+		{"asset plus a second url", "templates/opshell.html", `<script defer data-x="https://example.com/x.js" src="{{asset "rastrillo/shell.js"}}"></script>`},
+		{"asset of a url", "templates/opshell.html", `<script defer src="{{asset "https://example.com/x.js"}}"></script>`},
+		{"asset in another template", "templates/layout.html", `<link rel="stylesheet" href="{{asset "ops.css"}}">`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := offOriginFetches(tc.path, string(shell)+"\n"+tc.add+"\n"); len(got) == 0 {
+				t.Errorf("%s with %s passed the off-origin check", tc.path, tc.add)
+			}
+		})
+	}
+}
+
+// offOriginFetches returns every banned spelling found in a template.
+func offOriginFetches(path, src string) []string {
 	banned := []string{
 		"<script src", // an external script, the usual way an icon CDN arrives
 		"<link ",      // stylesheets, fonts, preconnects, prefetches
@@ -89,25 +143,31 @@ func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
 		"jsdelivr",
 		"googleapis",
 	}
-	err := fs.WalkDir(tmplFS, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		b, err := tmplFS.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		for _, bad := range banned {
-			if strings.Contains(string(b), bad) {
-				t.Errorf("%s must fetch nothing off-origin; found %q", path, bad)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+	if path == "templates/opshell.html" {
+		src = sameOriginAssetTags.ReplaceAllString(src, "")
 	}
+	var found []string
+	for _, bad := range banned {
+		if strings.Contains(src, bad) {
+			found = append(found, bad)
+		}
+	}
+	return found
 }
+
+// sameOriginAssetTags matches a <link> or <script> whose only URL is an
+// {{asset "name"}} call: the name is a relative path with no scheme, no
+// leading slash and no "//", and every other attribute is a bare word or a
+// lower-case value with no ":" or "/" in it, so no URL can ride along.
+var sameOriginAssetTags = func() *regexp.Regexp {
+	const (
+		attr  = `(?:\s+[a-z-]+(?:="[a-z -]*")?)*`
+		asset = `"\{\{\s*asset\s+"[a-z0-9_-]+(?:[./][a-z0-9_-]+)*"\s*\}\}"`
+	)
+	return regexp.MustCompile(
+		`<link` + attr + `\s+href=` + asset + attr + `\s*/?>` +
+			`|<script` + attr + `\s+src=` + asset + attr + `\s*>`)
+}()
 
 var iconCall = regexp.MustCompile(`{{\s*icon\s+"([^"]*)"\s*}}`)
 

@@ -203,6 +203,32 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// set, the licence, and why template.HTML is safe there and nowhere
 	// else. Chrome is drawn; emoji stay content.
 	"icon": icon,
+	// asset is the hashed URL of an embedded static file (assets.go).
+	"asset": assetURL,
+	// The operator shell and its partials (opshell.go, opparts.go): opRail
+	// is the rail a page's viewer sees, opnum a number with thousands
+	// commas, and opHeader and opEmpty build the partials' data in a
+	// template.
+	"opRail":   opRailFor,
+	"opnum":    opNumber,
+	"opHeader": func(title, sub string) opHeader { return opHeader{Title: title, Sub: sub} },
+	"opEmpty":  func(title, body string) opEmpty { return opEmpty{Title: title, Body: body} },
+	// opPill, opStat and opMeter build op_status, op_stat and op_meter's
+	// data in a template; memUsedPct is a host's used memory for its meter,
+	// and memUsed the same figure in bytes for the meter's text.
+	"opPill": func(label, tone string) opPill { return opPill{Label: label, Tone: tone} },
+	"opStat": func(label, value, note string, lead bool) opStat {
+		return opStat{Label: label, Value: value, Note: note, Lead: lead}
+	},
+	"opMeter": func(percent int, text string) opMeter { return opMeter{Percent: percent, Text: text} },
+	// opFracMeter is op_meter's data for a 0..1 fraction with a class on
+	// its text; freeTierTone and tierTone are the economics accounts
+	// page's pill tones (opeconomics.go).
+	"opFracMeter":  opFracMeter,
+	"freeTierTone": freeTierTone,
+	"tierTone":     tierTone,
+	"memUsedPct":   memUsedPercent,
+	"memUsed":      memUsedBytes,
 	// join renders fleetPageBox.Tags back into the tag form's editable
 	// text input, comma-separated — the exact grammar SetFleetBoxTags
 	// expects back, so an owner opening the form sees the same string they'd
@@ -938,6 +964,11 @@ type Server struct {
 	claimBackendObserver   func(backendEvent)          // fixture recorder only
 	claimEntries           claimInventory
 	claimWorkers           map[string]func(context.Context)
+	// jobs is what each claim worker's runs last did (jobs.go), for the
+	// operator pages. Made before registerClaimWorkers declares the workers.
+	jobs *jobRegistry
+	// alertsNow is what the alert watcher last read as firing (alertnow.go).
+	alertsNow *alertNow
 	// perf records every request but /healthz; handler is the mux wrapped
 	// in its middleware, and is what serveAdmitted serves (NewServer).
 	perf    *perf.Recorder
@@ -1306,6 +1337,9 @@ type Server struct {
 	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
 	// drive lease expiry with it; nothing in production sets it.
 	relayNow func() time.Time
+	// opNow is the operator pages' clock seam (Server.now, opboxes.go):
+	// nil means time.Now. Tests set it; nothing in production does.
+	opNow func() time.Time
 
 	// recordView is the record view the run and seed sweeps read through
 	// (recordview.go), set by SetRecordView when CARLOS_CHANGE_INDEX=read
@@ -1340,6 +1374,13 @@ type Server struct {
 	// every app with records (runsweep.go); zero until the first, which is
 	// therefore full. Only the run sweep's one goroutine touches it.
 	lastOrphanFull time.Time
+	// seen is when each person's current last-seen hour was reserved
+	// (lastseen.go), keyed by address and only for addresses that passed a
+	// gate; seenMu guards it. lastSeenWrites counts last_seen write
+	// attempts, for tests only.
+	seenMu         sync.Mutex
+	seen           map[string]time.Time
+	lastSeenWrites atomic.Int64
 }
 
 // edgeFoldTTL is how long one fold of the deployment's edges files stands
@@ -1555,6 +1596,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	}
 	km.SetSigningKey(key)
 	s := &Server{
+		jobs:      newJobRegistry(time.Now),
+		alertsNow: newAlertNow(),
 		cfg:       cfg,
 		store:     st,
 		km:        km,
@@ -1585,6 +1628,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		scanQueue:   objstore.NewQueueIndex(),
 		perf:        cfg.Perf,
 		billing:     newBillingRuntime(cfg.Billing),
+		seen:        map[string]time.Time{},
 	}
 	if s.perf == nil {
 		s.perf = &perf.Recorder{}
@@ -1611,6 +1655,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// No goroutine is started here: StartAlertWatcher is serve()'s job, so a
 	// test that constructs a Server gets a Server and nothing else.
 	s.registerRoute("GET /{$}", s.handleHome)
+	s.registerRoute("GET /static/{hash}/{file...}", s.handleStatic)
 	s.registerRoute("POST /auth/continue", s.handleContinue)
 	s.registerRoute("GET /auth/email/link", s.handleEmailLinkPage)
 	s.registerRoute("POST /auth/email/link", s.handleEmailLink)
@@ -1623,7 +1668,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /auth/stepup/callback", s.handleStepUpCallback)
 	s.registerRoute("GET /auth/confirm", s.handleConfirm)
 	s.registerRoute("POST /auth/signout", s.handleSignout)
-	s.registerRoute("GET /fleet", s.handleFleet)
+	s.registerRoute("GET /fleet", s.handleDashboard)
+	s.registerRoute("GET /fleet/activity", s.handleActivity)
+	s.registerRoute("GET /fleet/boxes", s.handleBoxes)
+	s.registerRoute("GET /fleet/index", s.handleOpIndex)
+	s.registerRoute("GET /fleet/people", s.handlePeople)
 	s.registerRoute("GET /fleet/store", s.handleStoreApprovalsPage)
 	s.registerRoute("POST /fleet/store/{account}/{decision}", s.handleStoreDecisionPage)
 	s.registerRoute("POST /a/{sqid}/store/apply", s.handleStoreApplyPage)
@@ -1641,12 +1690,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// controls (econlistquery.go) over the same LoadEconomics rows.
 	s.registerRoute("GET /fleet/economics/accounts", s.handleEconomicsAccounts)
 	// Unit economics (Task 12): scenario/bill writes, operator-only, same
-	// gate shape as handleFleet above. GET /fleet/economics is handled
+	// gate shape as handleDashboard above. GET /fleet/economics is handled
 	// above by handleEconomics (Task 13). Registered WITHOUT a method
 	// prefix, deliberately: a
 	// "POST /path" pattern answers a GET with 405 + Allow, which leaks that
 	// the route exists to someone who merely guessed the URL — the exact
-	// probe handleFleet's 404-to-everyone gate exists to prevent. Each
+	// probe operatorOnly's 404-to-everyone gate exists to prevent. Each
 	// handler below checks r.Method itself, before anything else, so a
 	// wrong-method request is byte-identical to an unknown route.
 	s.registerRoute("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
@@ -1933,7 +1982,7 @@ func (s *Server) StartGeoipJobs(ctx context.Context) {
 		go func() { defer wg.Done(); retryClearFeedStatus(ctx, s.cfg.Releases, 30*time.Second, 10*time.Minute) }()
 	}
 	for {
-		s.geoipPass(ctx)
+		_ = s.jobs.Run(ctx, "StartGeoipJobs", func(ctx context.Context) error { s.geoipPass(ctx); return nil })
 		t := time.NewTimer(24*time.Hour + mrand.N(time.Hour))
 		select {
 		case <-ctx.Done():
@@ -1951,11 +2000,13 @@ func (s *Server) geoipPass(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	if err := s.geoip.Sweep(sctx); err != nil {
 		log.Printf("console: geoip sweep: %v", err)
+		jobFailed(ctx, fmt.Errorf("geoip sweep: %w", err))
 	}
 	cancel()
 	ectx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	if _, err := s.geoip.ExpireIfDue(ectx, time.Now()); err != nil {
 		log.Printf("console: geoip expiry check: %v", err)
+		jobFailed(ctx, fmt.Errorf("geoip expiry check: %w", err))
 	}
 	cancel()
 }
@@ -1979,10 +2030,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serveAdmitted(w, r)
 }
 
-// consolePerfSkip leaves /healthz unmeasured: a probe every few seconds
-// would crowd the console's real pages out of the ring. The console has no
-// static assets to skip (templates are embedded and CSS is inline).
-func consolePerfSkip(r *http.Request) bool { return r.URL.Path == "/healthz" }
+// consolePerfSkip leaves /healthz and the /static/ files unmeasured: a probe
+// every few seconds, or a page's worth of stylesheets on every view, would
+// crowd the console's real pages out of the ring.
+func consolePerfSkip(r *http.Request) bool {
+	return r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/static/")
+}
 
 // PerfGroups summarises the requests the console has measured, by route
 // pattern and method.
@@ -2056,6 +2109,10 @@ type page struct {
 	InstanceUnknownChannel bool
 	InstanceListURL        string
 	DeploymentTargets      []deploymentTarget
+
+	// Op frames an operator page in the operator shell (opshell.go); nil
+	// on every customer page.
+	Op *opShell
 
 	Title              string
 	Address            string // signed-in address, "" when signed out
@@ -2197,6 +2254,18 @@ type page struct {
 
 	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
 
+	// Jobs is the background jobs table (op_jobs) on Boxes.
+	Jobs []opJobRow
+
+	// Dash is the dashboard's data (/fleet, opdashboard.go).
+	Dash *dashView
+
+	// People is People and accounts' data (/fleet/people, oppeople.go).
+	People *peopleView
+
+	// Feed is Activity's data (/fleet/activity, opactivity.go).
+	Feed *feedView
+
 	// /fleet, below the published boxes table: the per-host PRIVATE detail
 	// read straight out of status/boxes/ (HostRows, view.go). Raw numbers
 	// render here and nowhere public — this page is session-gated to
@@ -2204,6 +2273,10 @@ type page struct {
 	// yet, no bucket handle, or a boxes read that failed are all "no detail
 	// to show", never a reason to fail the page.
 	Hosts []HostRow
+	// HostsUnread is OPS-154 on Boxes when the box reports could not be
+	// listed, shown where the Hosts table would be, or when some could not
+	// be read, shown above the rows that were; "" otherwise.
+	HostsUnread string
 	// BoxRegions maps a box label to its region label for the fleet pages;
 	// a box absent from it keeps its own STATUS_BOX_REGION word.
 	// FleetAppRegions maps an app name on the platform fleet page to its
@@ -2253,6 +2326,11 @@ type page struct {
 	// shared knob drawer recomputes this page's rows too.
 	EconAccounts econAccountsPage
 	EconQuery    econAccountQuery
+	// EconTabs is the Overview/Accounts switch both economics pages carry,
+	// and EconBar the accounts page's search and position filter
+	// (opeconomics.go).
+	EconTabs opTabs
+	EconBar  opListBar
 
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics
@@ -2528,11 +2606,13 @@ func (s *Server) session(r *http.Request) (address, rawToken string, ok bool) {
 		return "", "", false
 	}
 	end := perf.Span(r, "db")
-	addr, ok := s.store.SessionAddress(c.Value, time.Now())
+	now := time.Now()
+	addr, ok := s.store.SessionAddress(c.Value, now)
 	end()
 	if !ok {
 		return "", "", false
 	}
+	s.noteSeen(addr, now)
 	return addr, c.Value, true
 }
 
@@ -2701,7 +2781,9 @@ func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Acco
 	if err := s.store.SetLastAccount(ownerAddr, id); err != nil {
 		log.Printf("console: set last account for %s: %v", ownerAddr, err)
 	}
-	return &Account{ID: id, Sqid: sqid, Name: name, Role: RoleOwner, CreatedAt: now}, nil
+	acct := &Account{ID: id, Sqid: sqid, Name: name, Role: RoleOwner, CreatedAt: now}
+	s.auditAccountCreated(acct, ownerAddr)
+	return acct, nil
 }
 
 // account is the gate on every /a/{seg}/… route: a session, and a segment
@@ -2934,6 +3016,7 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		back("err", "Could not create the invitation. Please try again.")
 		return
 	}
+	s.auditInviteSent(acct, addr, to)
 	link := s.cfg.Origin + "/invite/" + url.PathEscape(tok)
 	subject, body := inviteMessage(addr, acct.Name, to, link, s.consoleName())
 	ctx, cancel := context.WithTimeout(r.Context(), s.inviteTimeout)
@@ -3148,6 +3231,7 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetLastAccount(addr, accountID); err != nil {
 		log.Printf("console: set last account: %v", err)
 	}
+	s.auditInviteAccepted(a, addr)
 	s.setFlash(w, "ok", "You've joined "+a.Name+".")
 	http.Redirect(w, r, "/a/"+url.PathEscape(a.Sqid)+"/", http.StatusSeeOther)
 }
@@ -3402,72 +3486,8 @@ func (s *Server) operatorOnly(w http.ResponseWriter, r *http.Request) (address, 
 	return addr, raw, true
 }
 
-// handleFleet serves the private fleet view: everything status/fleet.json
-// carries, server-rendered, for signed-in operators only — behind
-// operatorOnly's 404-to-everyone gate above.
-func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.operatorOnly(w, r)
-	if !ok {
-		return
-	}
-	f, err := FleetView(r.Context(), s.cfg.Releases)
-	if err != nil {
-		log.Printf("console: fleet view: %v", err)
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read fleet status. Please try again.")
-		return
-	}
-	// The private host detail is an EXTRA read on a page that already has its
-	// answer: a bucket that won't list the boxes costs the operator the
-	// per-host block, not the whole fleet page, so this degrades with a log
-	// line rather than turning a readable page into a 500.
-	hosts, err := HostRows(r.Context(), s.cfg.Releases, time.Now())
-	if err != nil {
-		log.Printf("console: fleet hosts: %v", err)
-		hosts = nil
-	}
-	// Region labels (spec §5 rows 10, 11): box regions from the cached name
-	// map, each app's stored region from SQLite and one registry listing.
-	labels := map[string]string{}
-	if f != nil {
-		for _, b := range f.Boxes {
-			if _, name := s.boxRegion(b.Label); name != "" {
-				labels[b.Label] = name
-			}
-		}
-	}
-	for _, h := range hosts {
-		if _, name := s.boxRegion(h.Label); name != "" {
-			labels[h.Label] = name
-		}
-	}
-	var appRegions map[string]string
-	if f != nil {
-		names := make([]string, 0, len(f.Apps))
-		for _, a := range f.Apps {
-			names = append(names, a.Name)
-		}
-		appRegions = s.fleetAppRegions(names)
-	}
-	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f, Hosts: hosts,
-		BoxRegions: labels, FleetAppRegions: appRegions}
-	if s.storeOperator(addr) {
-		p.StoreQueueUnknown = true
-		if s.cfg.Releases != nil {
-			ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
-			applications, err := s.pendingStoreApplications(ctx)
-			cancel()
-			if err == nil {
-				n := len(applications)
-				p.StorePending = &n
-				p.StoreQueueUnknown = false
-			}
-		}
-	}
-	s.render(w, http.StatusOK, "fleet", p)
-}
-
 // handleFleetMetrics serves the operator host/process monitoring dashboard —
-// same gate as handleFleet, same reasoning: every non-operator path is a
+// same gate as handleDashboard, same reasoning: every non-operator path is a
 // plain http.NotFound so the route's existence is not probeable.
 func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.operatorOnly(w, r)
@@ -3482,11 +3502,11 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	// The Console speed table reads the recorder before this request is in
 	// it: a request is recorded once it has rendered.
-	s.render(w, http.StatusOK, "metrics", page{
-		Title: "Fleet metrics", Address: addr, CSRF: raw, Metrics: boxes, MetricAlerts: alerts,
-		ConsoleSpeed:        consoleSpeedRows(s.PerfGroups()),
-		ConsoleS3Background: s.PerfBackground()["s3"],
-	})
+	p := s.opPage(addr, raw, "metrics")
+	p.Metrics, p.MetricAlerts = boxes, alerts
+	p.ConsoleSpeed = consoleSpeedRows(s.PerfGroups())
+	p.ConsoleS3Background = s.PerfBackground()["s3"]
+	s.render(w, http.StatusOK, "metrics", p)
 }
 
 // handleEconomics serves the operator unit-economics dashboard (Task 13) —
@@ -3508,7 +3528,9 @@ func (s *Server) handleEconomics(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Economics could not be read.")
 		return
 	}
-	p := page{Title: "Fleet economics", Address: addr, CSRF: raw, Economics: view}
+	p := s.opPage(addr, raw, "economics")
+	p.Economics = view
+	p.EconTabs = econTabs("overview", view.Period)
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "economics", p)
 }
@@ -3555,7 +3577,10 @@ func (s *Server) handleEconomicsAccounts(w http.ResponseWriter, r *http.Request)
 	// row order. See econAccountQuery.Period's doc comment.
 	q.Period = view.Period
 	pg := pageEconAccounts(rows, q, econAccountPageSize)
-	p := page{Title: "Fleet economics: accounts", Address: addr, CSRF: raw, Economics: view, EconAccounts: pg, EconQuery: q}
+	p := s.opPage(addr, raw, "economics")
+	p.Economics, p.EconAccounts, p.EconQuery = view, pg, q
+	p.EconTabs = econTabs("accounts", view.Period)
+	p.EconBar = econListBar(q, pg)
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "economics_accounts", p)
 }

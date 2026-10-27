@@ -172,6 +172,7 @@ func (s *Server) trashSweep(ctx context.Context, now time.Time) {
 	apps, err := release.ExpiredTrashApps(ctx, s.cfg.Releases, now)
 	if err != nil {
 		log.Printf("console: trash sweep: list the trash: %v", err)
+		jobFailed(ctx, fmt.Errorf("trash sweep: list the trash: %w", err))
 		return
 	}
 	for _, a := range apps {
@@ -191,18 +192,21 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 	if err != nil || tomb == nil || now.Sub(tomb.DeletedAt) < release.TrashCooloff {
 		if err != nil {
 			log.Printf("console: trash sweep: %s/%s: %v", a.Account, a.App, err)
+			jobFailed(ctx, fmt.Errorf("trash sweep: %s/%s: %w", a.Account, a.App, err))
 		}
 		return // restored, purged or re-trashed since the listing
 	}
 	acct, err := s.store.AccountBySqid(a.Account)
 	if err != nil {
 		log.Printf("console: trash sweep: %s/%s: %v", a.Account, a.App, err)
+		jobFailed(ctx, fmt.Errorf("trash sweep: %s/%s: %w", a.Account, a.App, err))
 		return
 	}
 	var life *AppLife
 	if acct != nil {
 		if life, err = s.store.AppLife(acct.ID, a.App); err != nil {
 			log.Printf("console: trash sweep: %s/%s: %v", a.Account, a.App, err)
+			jobFailed(ctx, fmt.Errorf("trash sweep: %s/%s: %w", a.Account, a.App, err))
 			return
 		}
 		if life != nil && life.ControlPlane {
@@ -233,6 +237,7 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 	}
 	if err != nil {
 		log.Printf("console: trash sweep: purge %s/%s: %v", a.Account, a.App, err)
+		jobFailed(ctx, fmt.Errorf("trash sweep: purge %s/%s: %w", a.Account, a.App, err))
 		return
 	}
 	log.Printf("console: trash sweep: purged %s/%s, trashed %s, past the %s cooloff",
@@ -240,6 +245,7 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 	if life != nil && life.Trashed() {
 		if err := s.store.PurgeAppRow(acct.ID, a.App); err != nil {
 			log.Printf("console: trash sweep: release the name %s/%s: %v", a.Account, a.App, err)
+			jobFailed(ctx, fmt.Errorf("trash sweep: release the name %s/%s: %w", a.Account, a.App, err))
 		}
 	}
 }
@@ -307,6 +313,7 @@ func (s *Server) materializeAppsJudged(ctx context.Context) error {
 			defer s.lockApp(r.Sqid, r.App)()
 			if err := s.settleApp(ctx, r.AccountID, r.Sqid, r.App, time.Now(), func(context.Context) bool { return evidence }); err != nil {
 				log.Printf("console: materialise %s/%s: %v", r.Sqid, r.App, err)
+				jobFailed(ctx, fmt.Errorf("materialise %s/%s: %w", r.Sqid, r.App, err))
 			}
 		}()
 	}

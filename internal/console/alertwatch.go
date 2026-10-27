@@ -49,7 +49,7 @@ func (s *Server) StartAlertWatcher(ctx context.Context) {
 	t := time.NewTicker(alertWatchInterval)
 	defer t.Stop()
 	for {
-		if err := s.alertPass(ctx); err != nil {
+		if err := s.jobs.Run(ctx, "StartAlertWatcher", s.alertPass); err != nil {
 			log.Printf("console: alert watch: %v", err)
 		}
 		select {
@@ -99,6 +99,11 @@ const noMailboxAddress = ""
 // mailing and recording per recipient. It returns an error only for a failure
 // that makes the whole pass meaningless (listing the bucket, or reading the
 // operator list); per-box and per-rule trouble is logged and stepped over.
+//
+// It also rebuilds s.alertsNow from the objects it reads, whoever the
+// recipients are: a box it read is replaced, a box it could not read keeps
+// its last entries, a box no longer listed drops out. A failed listing
+// leaves the projection as it was.
 func (s *Server) alertPass(ctx context.Context) error {
 	if s.cfg.Releases == nil || s.sendApp == nil {
 		return nil
@@ -108,24 +113,31 @@ func (s *Server) alertPass(ctx context.Context) error {
 		return fmt.Errorf("list %s: %w", alertPrefix, err)
 	}
 	if len(keys) == 0 {
+		s.alertsNow.keepOnly(nil)
+		s.alertsNow.markKnown()
 		return nil // no box has ever published an alert: nothing to do
 	}
 	run, err := s.alertRecipients()
 	if err != nil {
 		return err
 	}
+	now := time.Now()
+	listed := map[string]bool{}
 	for _, key := range keys {
 		if !strings.HasSuffix(key, ".json") {
 			continue
 		}
+		listed[strings.TrimSuffix(strings.TrimPrefix(key, alertPrefix), ".json")] = true
 		body, _, err := s.cfg.Releases.Get(ctx, key)
 		if err != nil {
 			log.Printf("console: alert watch: read %s: %v", key, err)
+			jobFailed(ctx, fmt.Errorf("read %s: %w", key, err))
 			continue
 		}
 		var st metrics.AlertState
 		if err := json.Unmarshal(body, &st); err != nil {
 			log.Printf("console: alert watch: unparsable %s: %v", key, err)
+			jobFailed(ctx, fmt.Errorf("unparsable %s: %w", key, err))
 			continue
 		}
 		box := st.Box
@@ -134,6 +146,8 @@ func (s *Server) alertPass(ctx context.Context) error {
 			// publisher's own AlertKey produced.
 			box = strings.TrimSuffix(strings.TrimPrefix(key, alertPrefix), ".json")
 		}
+		listed[box] = true
+		s.alertsNow.setBox(box, st.Rules, now)
 		names := make([]string, 0, len(st.Rules))
 		for name := range st.Rules {
 			names = append(names, name)
@@ -143,6 +157,8 @@ func (s *Server) alertPass(ctx context.Context) error {
 			s.alertRule(ctx, run, box, name, st.Rules[name], st.UpdatedAt)
 		}
 	}
+	s.alertsNow.keepOnly(listed)
+	s.alertsNow.markKnown()
 	return nil
 }
 
@@ -189,16 +205,16 @@ func (s *Server) alertRule(ctx context.Context, run *alertRun, box, rule string,
 		// Nobody the console can write as. Record the transition against the
 		// synthetic recipient so it stops replaying, and say so out loud —
 		// this is the one path where an alert is genuinely dropped.
-		if s.alertDueFor(box, rule, noMailboxAddress, rs) {
+		if s.alertDueFor(ctx, box, rule, noMailboxAddress, rs) {
 			run.noteMissing()
 			log.Printf("console: alert watch: %s/%s transition dropped — no operator holds a keymail grant", box, rule)
-			s.recordAlertSeenFor(box, rule, noMailboxAddress, rs)
+			s.recordAlertSeenFor(ctx, box, rule, noMailboxAddress, rs)
 		}
 		return
 	}
 	var due []operatorGrant
 	for _, op := range run.to {
-		if s.alertDueFor(box, rule, op.address, rs) {
+		if s.alertDueFor(ctx, box, rule, op.address, rs) {
 			due = append(due, op)
 		}
 	}
@@ -213,9 +229,10 @@ func (s *Server) alertRule(ctx context.Context, run *alertRun, box, rule string,
 			// operator's row unrecorded is the retry: the next pass mails
 			// them and nobody else.
 			log.Printf("console: alert watch: keymail %s/%s to %s: %v", box, rule, op.address, err)
+			jobFailed(ctx, fmt.Errorf("keymail %s/%s to %s: %w", box, rule, op.address, err))
 			continue
 		}
-		s.recordAlertSeenFor(box, rule, op.address, rs)
+		s.recordAlertSeenFor(ctx, box, rule, op.address, rs)
 	}
 }
 
@@ -228,10 +245,10 @@ func (s *Server) alertRule(ctx context.Context, run *alertRun, box, rule string,
 func geoipReasonRule(code float64) string { return fmt.Sprintf("geoip@%d", int(code)) }
 
 // alertDueFor is alertDue plus the geoip reason rule.
-func (s *Server) alertDueFor(box, rule, address string, rs metrics.RuleState) bool {
-	due := s.alertDue(box, rule, address, rs.Firing)
+func (s *Server) alertDueFor(ctx context.Context, box, rule, address string, rs metrics.RuleState) bool {
+	due := s.alertDue(ctx, box, rule, address, rs.Firing)
 	if rule == "geoip" && rs.Firing && !due {
-		due = s.alertDue(box, geoipReasonRule(rs.Value), address, true)
+		due = s.alertDue(ctx, box, geoipReasonRule(rs.Value), address, true)
 	}
 	return due
 }
@@ -239,14 +256,15 @@ func (s *Server) alertDueFor(box, rule, address string, rs metrics.RuleState) bo
 // recordAlertSeenFor records the transition and, for geoip, which reason
 // this address was LAST told about: exactly one reason row is true while
 // firing and none after a clear, so a reason seen before (2, 3, back to 2,
-// or a later episode) is news again (code review R5 on R4-3).
-func (s *Server) recordAlertSeenFor(box, rule, address string, rs metrics.RuleState) {
-	s.recordAlertSeen(box, rule, address, rs.Firing)
+// or a later episode) is news again (code review R5 on R4-3). ctx is the
+// pass's, so a failed record also fails the alert job's run (jobFailed).
+func (s *Server) recordAlertSeenFor(ctx context.Context, box, rule, address string, rs metrics.RuleState) {
+	s.recordAlertSeen(ctx, box, rule, address, rs.Firing)
 	if rule != "geoip" {
 		return
 	}
 	for code := 1; code <= 5; code++ {
-		s.recordAlertSeen(box, geoipReasonRule(float64(code)), address, rs.Firing && int(rs.Value) == code)
+		s.recordAlertSeen(ctx, box, geoipReasonRule(float64(code)), address, rs.Firing && int(rs.Value) == code)
 	}
 }
 
@@ -258,16 +276,18 @@ func (s *Server) recordAlertSeenFor(box, rule, address string, rs metrics.RuleSt
 // the synthetic no-mailbox row: if the transition was already dropped for
 // want of any grant at all, an operator who gains a grant afterwards is not
 // retroactively paged about it.
-func (s *Server) alertDue(box, rule, address string, firing bool) bool {
+func (s *Server) alertDue(ctx context.Context, box, rule, address string, firing bool) bool {
 	seen, known, err := s.store.AlertSeen(box, rule, address)
 	if err != nil {
 		log.Printf("console: alert watch: alert_seen %s/%s for %s: %v", box, rule, address, err)
+		jobFailed(ctx, fmt.Errorf("alert_seen %s/%s for %s: %w", box, rule, address, err))
 		return false
 	}
 	if !known && address != noMailboxAddress {
 		seen, known, err = s.store.AlertSeen(box, rule, noMailboxAddress)
 		if err != nil {
 			log.Printf("console: alert watch: alert_seen %s/%s: %v", box, rule, err)
+			jobFailed(ctx, fmt.Errorf("alert_seen %s/%s: %w", box, rule, err))
 			return false
 		}
 	}
@@ -277,15 +297,16 @@ func (s *Server) alertDue(box, rule, address string, firing bool) bool {
 	if !known && !firing {
 		// First sighting of a quiet rule. Record it so a later fire is a
 		// transition; say nothing.
-		s.recordAlertSeen(box, rule, address, false)
+		s.recordAlertSeen(ctx, box, rule, address, false)
 		return false
 	}
 	return true
 }
 
-func (s *Server) recordAlertSeen(box, rule, address string, firing bool) {
+func (s *Server) recordAlertSeen(ctx context.Context, box, rule, address string, firing bool) {
 	if err := s.store.SetAlertSeen(box, rule, address, firing); err != nil {
 		log.Printf("console: alert watch: record %s/%s for %s: %v", box, rule, address, err)
+		jobFailed(ctx, fmt.Errorf("record %s/%s for %s: %w", box, rule, address, err))
 	}
 }
 

@@ -444,13 +444,17 @@ func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc)
 	}
 	s.cliRoles[pattern] = allow
 	s.registerRoute(pattern, func(w http.ResponseWriter, r *http.Request) {
-		p, ok := s.store.CLIPrincipal(bearer(r), time.Now())
+		now := time.Now()
+		p, ok := s.store.CLIPrincipal(bearer(r), now)
 		if !ok {
 			// The same 401, with the same body, cliUser has always given:
 			// an expired token, a revoked one and a fabricated one are not
 			// distinguishable from outside.
 			s.cliNotSignedIn(w)
 			return
+		}
+		if p.Kind == PrincipalUser {
+			s.noteSeen(p.Address, now)
 		}
 		if p.Kind == PrincipalService && !allow.Permits(p.Role) {
 			if allow.Empty() {
@@ -1253,11 +1257,13 @@ func (s *Server) cliNotSignedIn(w http.ResponseWriter) {
 // 401 with the same body: an expired token, a revoked one, a fabricated one
 // and a service credential are not distinguishable from outside.
 func (s *Server) cliUser(w http.ResponseWriter, r *http.Request) (string, bool) {
-	addr, ok := s.store.CLITokenAddress(bearer(r), time.Now())
+	now := time.Now()
+	addr, ok := s.store.CLITokenAddress(bearer(r), now)
 	if !ok {
 		s.cliNotSignedIn(w)
 		return "", false
 	}
+	s.noteSeen(addr, now)
 	return addr, true
 }
 

@@ -310,7 +310,7 @@ func TestFleetPagesUseTheBoxMap(t *testing.T) {
 	if _, err := tb.fx.rel.Put(context.Background(), "status/fleet.json", raw, ""); err != nil {
 		t.Fatal(err)
 	}
-	page := tb.textAt(t, "/fleet")
+	page := tb.textAt(t, "/fleet/boxes")
 	for _, want := range []string{"London (UK)", "far away", "Dublin (IE)"} { // box B, an unknown box's word, shop's stored region
 		if !strings.Contains(page, want) {
 			t.Fatalf("platform fleet page lacks %q:\n%s", want, page)

@@ -1093,7 +1093,7 @@ func (s *Server) ownerFleet(w http.ResponseWriter, r *http.Request) (addr, raw s
 // that errors is logged and degrades to "nothing to show" for that section
 // (warn carries the first one, for a flash banner) — this page must never
 // 500 because one of three independent reads had a bad moment, the same
-// posture HostRows (view.go) and handleFleet already take.
+// posture HostRows (view.go) and handleBoxes already take.
 func (s *Server) loadFleetPage(ctx context.Context, reg consoleRegistry, acct *Account, fleet *registry.Fleet) (boxes []fleetPageBox, apps []fleetPagePlacedApp, warn string) {
 	regBoxes, err := reg.ListFleetBoxes(fleet.Name)
 	if err != nil {

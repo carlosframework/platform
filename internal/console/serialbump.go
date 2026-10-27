@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 
@@ -36,5 +37,6 @@ func (s *Server) bumpSerial(ctx context.Context) {
 	defer cancel()
 	if err := release.BumpSerial(ctx, s.cfg.Releases, time.Now()); err != nil {
 		log.Printf("console: serial bump: %v (boxes fall back to the hourly pass)", err)
+		jobFailed(ctx, fmt.Errorf("serial bump: %w (boxes fall back to the hourly pass)", err))
 	}
 }

@@ -13,6 +13,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -41,7 +42,7 @@ func (s *Server) StartScanPass(ctx context.Context) {
 	t := time.NewTicker(scanPassInterval)
 	defer t.Stop()
 	for {
-		if err := s.scanPass(ctx); err != nil {
+		if err := s.jobs.Run(ctx, "StartScanPass", s.scanPass); err != nil {
 			log.Printf("console: scan pass: %v", err)
 		}
 		select {
@@ -169,6 +170,7 @@ func (s *Server) scanPass(ctx context.Context) error {
 			app := strings.TrimSuffix(strings.TrimPrefix(appPrefix, acctPrefix), "/")
 			if err := s.scanOneApp(ctx, acct, app, budget, interval); err != nil {
 				log.Printf("console: scan pass: %s/%s: %v", acct, app, err)
+				jobFailed(ctx, fmt.Errorf("scan pass: %s/%s: %w", acct, app, err))
 			}
 		}
 	}

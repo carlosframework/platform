@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 )
@@ -25,7 +26,10 @@ const discrepancyScanCap = 10000
 // lifetimesWatchInterval while the console is still starting.
 func (s *Server) LogPlacementDiscrepancies(ctx context.Context) {
 	for !s.lifetimesIteration(ctx, "placement check", false, false, func(ctx context.Context) {
-		s.logPlacementDiscrepancies(ctx, discrepancyScanCap)
+		_ = s.jobs.Run(ctx, "LogPlacementDiscrepancies", func(ctx context.Context) error {
+			s.logPlacementDiscrepancies(ctx, discrepancyScanCap)
+			return nil
+		})
 	}) {
 		select {
 		case <-ctx.Done():
@@ -42,12 +46,14 @@ func (s *Server) logPlacementDiscrepancies(ctx context.Context, scanCap int) {
 	apps, err := s.store.NonHomeAppRegions()
 	if err != nil {
 		log.Printf("console: placement discrepancy check: %v", err)
+		jobFailed(ctx, fmt.Errorf("placement discrepancy check: %w", err))
 		return
 	}
 	for _, a := range apps {
 		recs, truncated, err := s.listRecords(ctx, a.Sqid, a.App, scanCap)
 		if err != nil {
 			log.Printf("console: placement discrepancy check %s/%s: %v", a.Sqid, a.App, err)
+			jobFailed(ctx, fmt.Errorf("placement discrepancy check %s/%s: %w", a.Sqid, a.App, err))
 			continue
 		}
 		if truncated {

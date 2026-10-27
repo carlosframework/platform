@@ -1,0 +1,6 @@
+{{/* The operator pages' index. On a phone the rail is the whole page and
+     this content is hidden; at width the rail sits beside it. Each rail
+     link has the id a page's back strip returns to (/fleet/index#nav-<key>). */}}
+{{define "ops_index"}}{{template "op_top" .}}
+{{template "op_empty" (opEmpty "" "Choose a page.")}}
+{{template "op_bottom" .}}{{end}}

@@ -63,6 +63,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -681,7 +682,7 @@ func (s *Server) StartMailEventPush(ctx context.Context) {
 	t := time.NewTicker(mailPushEvery)
 	defer t.Stop()
 	for {
-		if err := s.mailPushPass(ctx, time.Now); err != nil {
+		if err := s.jobs.Run(ctx, "StartMailEventPush", func(ctx context.Context) error { return s.mailPushPass(ctx, time.Now) }); err != nil {
 			log.Printf("console: mail push: %v", err)
 		}
 		select {
@@ -704,6 +705,7 @@ func (s *Server) mailPushPass(ctx context.Context, clock func() time.Time) error
 		// A prune that fails costs an hour's slack on a thirty-day window,
 		// not the pass: what is due still goes out.
 		log.Printf("console: mail push: pruning the queue: %v", err)
+		jobFailed(ctx, fmt.Errorf("mail push: pruning the queue: %w", err))
 	}
 	hooks, err := s.store.activeMailEventHooks(ctx)
 	if err != nil {
@@ -728,11 +730,13 @@ func (s *Server) mailPushPass(ctx context.Context, clock func() time.Time) error
 		rows, err := s.store.dueMailEventDeliveriesFor(ctx, h.Account, h.App, start, mailPushPerApp)
 		if err != nil {
 			log.Printf("console: mail push: reading the queue for %s/%s: %v", h.Account, h.App, err)
+			jobFailed(ctx, fmt.Errorf("mail push: reading the queue for %s/%s: %w", h.Account, h.App, err))
 			continue
 		}
 		if len(rows) == 0 {
 			if err := s.store.clearMailEventFailing(ctx, h); err != nil {
 				log.Printf("console: mail push: %s/%s: %v", h.Account, h.App, err)
+				jobFailed(ctx, fmt.Errorf("mail push: %s/%s: %w", h.Account, h.App, err))
 			}
 			continue
 		}
@@ -746,6 +750,15 @@ func (s *Server) mailPushPass(ctx context.Context, clock func() time.Time) error
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
+			// jobs.Run recovers the pass's own goroutine only: a panic here
+			// would end the console. It fails the run instead; the app's
+			// rows stay due for the next pass.
+			defer func() {
+				if p := recover(); p != nil {
+					log.Printf("console: mail push: %s/%s: panic: %v\n%s", h.Account, h.App, p, debug.Stack())
+					jobFailed(ctx, fmt.Errorf("mail push: %s/%s: panic: %v", h.Account, h.App, p))
+				}
+			}()
 			s.deliverAppMailEvents(ctx, h, rows, key, clock)
 		}()
 	}
@@ -806,6 +819,7 @@ func (s *Server) deliverAppMailEvents(ctx context.Context, h mailEventHookRow, r
 	}
 	if err != nil {
 		log.Printf("console: mail push: %s/%s: %v", h.Account, h.App, err)
+		jobFailed(ctx, fmt.Errorf("mail push: %s/%s: %w", h.Account, h.App, err))
 	}
 }
 
@@ -822,6 +836,7 @@ func (s *Server) deliverAppMailEventsHeld(ctx context.Context, h mailEventHookRo
 		if err := s.store.abandonMailEventDeliveries(ctx, h.Account, h.App, "the app is not live", clock()); err != nil {
 			result = errors.Join(result, err)
 			log.Printf("console: mail push: giving up on %s/%s: %v", h.Account, h.App, err)
+			jobFailed(ctx, fmt.Errorf("mail push: giving up on %s/%s: %w", h.Account, h.App, err))
 		}
 		return result
 	}
@@ -835,12 +850,14 @@ func (s *Server) deliverAppMailEventsHeld(ctx context.Context, h mailEventHookRo
 			if err := s.store.abandonMailEventDeliveries(ctx, d.Account, d.App, why, clock()); err != nil {
 				result = errors.Join(result, err)
 				log.Printf("console: mail push: giving up on %s/%s: %v", d.Account, d.App, err)
+				jobFailed(ctx, fmt.Errorf("mail push: giving up on %s/%s: %w", d.Account, d.App, err))
 			}
 			return result
 		}
 		if err := s.store.recordMailEventAttempt(ctx, d, status, why, clock()); err != nil {
 			result = errors.Join(result, err)
 			log.Printf("console: mail push: recording delivery %d for %s/%s: %v", d.ID, d.Account, d.App, err)
+			jobFailed(ctx, fmt.Errorf("mail push: recording delivery %d for %s/%s: %w", d.ID, d.Account, d.App, err))
 		}
 		if s.cfg.HostClaim && status == 0 && why != "" {
 			result = errors.Join(result, errors.New(why))
@@ -855,6 +872,7 @@ func (s *Server) deliverAppMailEventsHeld(ctx context.Context, h mailEventHookRo
 	if err != nil {
 		result = errors.Join(result, err)
 		log.Printf("console: mail push: noting the turn for %s/%s: %v", h.Account, h.App, err)
+		jobFailed(ctx, fmt.Errorf("mail push: noting the turn for %s/%s: %w", h.Account, h.App, err))
 	}
 	if suspended {
 		log.Printf("console: mail push: suspended %s/%s — nothing accepted for %s", h.Account, h.App, mailPushSuspendAfter)

@@ -139,6 +139,7 @@ func (s *Server) lifetimesFloorWatch(ctx context.Context, now time.Time) {
 	cancel()
 	if err != nil {
 		log.Printf("console: lifetimes: the box floor watch: %v", err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: the box floor watch: %w", err))
 		return
 	}
 	for _, f := range snap.Files {
@@ -162,6 +163,7 @@ func (s *Server) lifetimesFloorWatch(ctx context.Context, now time.Time) {
 		log.Printf("console: lifetimes: %s", subject)
 		if err := lifetimesPage(ctx, alerting.LevelIncident, subject, "its edges file at control/edges/"+f.Box+".json does not list "+capLifetimes1); err != nil {
 			log.Printf("console: lifetimes: page: %v", err)
+			jobFailed(ctx, fmt.Errorf("lifetimes: page: %w", err))
 		}
 	}
 }

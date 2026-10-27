@@ -109,6 +109,7 @@ type s3Req struct {
 	Method string
 	Key    string // "" for a listing
 	Prefix string // a listing's prefix
+	Token  string // a listing's continuation token: "" on its first page
 }
 
 // recordS3 installs the recorder as the fake's request hook; fail, when
@@ -121,6 +122,7 @@ func recordS3(lat *perfLatency, fail func(s3Req) bool) *s3Recorder {
 		q := s3Req{Method: r.Method, Key: key}
 		if key == "" {
 			q.Prefix = r.URL.Query().Get("prefix")
+			q.Token = r.URL.Query().Get("continuation-token")
 		}
 		rec.mu.Lock()
 		rec.reqs = append(rec.reqs, q)

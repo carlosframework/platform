@@ -11,6 +11,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"sort"
@@ -80,7 +81,9 @@ func (s *Server) StartSeedsPass(ctx context.Context) {
 // admitted as a writer, skipped while the gate refuses it, and run in the
 // mode it was admitted in.
 func (s *Server) seedsIteration(ctx context.Context) {
-	s.lifetimesIteration(ctx, "seeds pass", true, false, func(ctx context.Context) { s.seedsPass(ctx, time.Now()) })
+	s.lifetimesIteration(ctx, "seeds pass", true, false, func(ctx context.Context) {
+		_ = s.jobs.Run(ctx, "StartSeedsPass", func(ctx context.Context) error { s.seedsPass(ctx, time.Now()); return nil })
+	})
 }
 
 // seedStale reports a seed stuck where no box moves it: a --from seed
@@ -150,6 +153,7 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 		var err error
 		if snaps, err = ml.ListMod(ctx, seeds.Prefix); err != nil {
 			log.Printf("console: seeds pass: list snapshots: %v (nothing swept this pass)", err)
+			jobFailed(ctx, fmt.Errorf("seeds pass: list snapshots: %w (nothing swept this pass)", err))
 			return
 		}
 	}
@@ -169,6 +173,7 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 	recs, unreadable, err := provision.ListAllRecordsStrictJudged(ctx, src, provision.JudgeFrom(ctx))
 	if err != nil {
 		log.Printf("console: seeds pass: list records: %v (nothing swept this pass)", err)
+		jobFailed(ctx, fmt.Errorf("seeds pass: list records: %w (nothing swept this pass)", err))
 		return
 	}
 	byHost := map[string][]provision.Record{}
@@ -237,6 +242,7 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 		}
 		if err := s.cfg.SeedData.Delete(ctx, key); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("console: seeds pass: delete %s: %v", key, err)
+			jobFailed(ctx, fmt.Errorf("seeds pass: delete %s: %w", key, err))
 			continue
 		}
 		log.Printf("console: seeds pass: deleted %s", key)
@@ -252,6 +258,7 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 		}
 		if err := s.finishSeed(ctx, rec.Account, rec.App, rec.Host, rec.Seed.ID); err != nil {
 			log.Printf("console: seeds pass: finish seed %s of %s: %v", rec.Seed.ID, rec.Host, err)
+			jobFailed(ctx, fmt.Errorf("seeds pass: finish seed %s of %s: %w", rec.Seed.ID, rec.Host, err))
 		}
 	}
 }
@@ -322,6 +329,7 @@ func (s *Server) abandonSeed(ctx context.Context, rec provision.Record) bool {
 	if err != nil {
 		if !errors.Is(err, provision.ErrSeedConflict) {
 			log.Printf("console: seeds pass: abandon seed %s of %s: %v", seed.ID, rec.Host, err)
+			jobFailed(ctx, fmt.Errorf("seeds pass: abandon seed %s of %s: %w", seed.ID, rec.Host, err))
 		}
 		return false
 	}

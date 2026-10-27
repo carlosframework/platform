@@ -16,6 +16,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -58,32 +59,21 @@ func (s *Server) StartScanDrain(ctx context.Context) {
 		s.scanDelivery.stop()
 		s.scanDelivery = nil
 	}()
-	rebuilt := true
-	if err := s.rebuildScanQueue(ctx); err != nil {
-		rebuilt = false
+	st := &scanDrainState{rebuilt: true}
+	if err := s.jobs.Run(ctx, "StartScanDrain", s.rebuildScanQueue); err != nil {
+		st.rebuilt, st.rebuildErr = false, err
 		// Not fatal. A console that cannot rebuild still drains what it is
 		// told about from here on, and the next restart tries again; refusing
 		// to start the goroutine would turn a listing hiccup into an outage
 		// of the whole on-demand path.
 		log.Printf("console: scan queue rebuild: %v", err)
 	}
-	rebuildDelay := scanDrainInterval
-	nextRebuild := time.Now().Add(rebuildDelay)
+	st.rebuildDelay = scanDrainInterval
+	st.nextRebuild = time.Now().Add(st.rebuildDelay)
 	t := time.NewTicker(scanDrainInterval)
 	defer t.Stop()
 	for {
-		// Retry failed discovery with backoff. An app held by another owner
-		// must not cause a deployment-wide enumeration on every drain tick.
-		if !rebuilt && !time.Now().Before(nextRebuild) {
-			if err := s.rebuildScanQueue(ctx); err != nil {
-				log.Printf("console: scan queue rebuild (retry): %v", err)
-				rebuildDelay = min(rebuildDelay*2, 5*time.Minute)
-				nextRebuild = time.Now().Add(rebuildDelay)
-			} else {
-				rebuilt = true
-			}
-		}
-		if err := s.scanDrainTick(ctx); err != nil {
+		if err := s.jobs.Run(ctx, "StartScanDrain", func(ctx context.Context) error { return s.scanDrainStep(ctx, st) }); err != nil {
 			log.Printf("console: scan drain: %v", err)
 		}
 		select {
@@ -92,6 +82,39 @@ func (s *Server) StartScanDrain(ctx context.Context) {
 		case <-t.C:
 		}
 	}
+}
+
+// scanDrainState is StartScanDrain's memory between ticks: whether the
+// queue index has been rebuilt since start, the last rebuild failure, and
+// the retry backoff.
+type scanDrainState struct {
+	rebuilt      bool
+	rebuildErr   error
+	rebuildDelay time.Duration
+	nextRebuild  time.Time
+}
+
+// scanDrainStep is one drain tick, retrying a failed rebuild first when its
+// backoff is due: an app held by another owner must not cause a
+// deployment-wide enumeration on every drain tick. Until a rebuild
+// succeeds, every tick's run is Failed with the last rebuild error, since
+// the drain then serves only the apps this process has heard from.
+func (s *Server) scanDrainStep(ctx context.Context, st *scanDrainState) error {
+	if !st.rebuilt && !time.Now().Before(st.nextRebuild) {
+		if err := s.rebuildScanQueue(ctx); err != nil {
+			log.Printf("console: scan queue rebuild (retry): %v", err)
+			jobFailed(ctx, fmt.Errorf("scan queue rebuild: %w", err))
+			st.rebuildErr = err
+			st.rebuildDelay = min(st.rebuildDelay*2, 5*time.Minute)
+			st.nextRebuild = time.Now().Add(st.rebuildDelay)
+		} else {
+			st.rebuilt, st.rebuildErr = true, nil
+		}
+	}
+	if !st.rebuilt {
+		jobFailed(ctx, fmt.Errorf("scan queue rebuild: %w", st.rebuildErr))
+	}
+	return s.scanDrainTick(ctx)
 }
 
 // rebuildScanQueue is the one full enumeration (§7.1): every app on the
@@ -119,6 +142,7 @@ func (s *Server) rebuildScanQueue(ctx context.Context) error {
 		appPrefixes, err := s.cfg.Releases.ListDirs(ctx, acctPrefix)
 		if err != nil {
 			log.Printf("console: scan queue rebuild: %s: %v", acct, err)
+			jobFailed(ctx, fmt.Errorf("scan queue rebuild: %s: %w", acct, err))
 			errs = append(errs, err)
 			continue
 		}
@@ -129,6 +153,7 @@ func (s *Server) rebuildScanQueue(ctx context.Context) error {
 			app := strings.TrimSuffix(strings.TrimPrefix(appPrefix, acctPrefix), "/")
 			if _, err := objstore.RebuildQueue(ctx, s.cfg.Releases, s.scanQueue, acct, app, now); err != nil {
 				log.Printf("console: scan queue rebuild: %s/%s: %v", acct, app, err)
+				jobFailed(ctx, fmt.Errorf("scan queue rebuild: %s/%s: %w", acct, app, err))
 				errs = append(errs, err)
 			}
 			// The fallback results are collected in the SAME pass, because
@@ -251,6 +276,7 @@ func (s *Server) drainScanApp(ctx context.Context, ref objstore.AppRef, now time
 		// items stay; the next enabled tick has them.
 	default:
 		log.Printf("console: scan drain: %s/%s: %v", ref.Account, ref.App, err)
+		jobFailed(ctx, fmt.Errorf("scan drain: %s/%s: %w", ref.Account, ref.App, err))
 	}
 	cleanupCtx, cleanupCancel := context.WithTimeout(parent, storeTimeout)
 	defer cleanupCancel()
@@ -273,6 +299,7 @@ func (s *Server) collectScanResults(ctx context.Context, acct, app string, now t
 		// its own optional interface the same way.
 	case err != nil:
 		log.Printf("console: scan result collect: %s/%s: %v", acct, app, err)
+		jobFailed(ctx, fmt.Errorf("scan result collect: %s/%s: %w", acct, app, err))
 	case n > 0:
 		log.Printf("console: scan result collect: %s/%s: dropped %d expired result(s)", acct, app, n)
 	}

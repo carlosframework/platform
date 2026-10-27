@@ -85,6 +85,7 @@ func (s *Server) convergeStoreDeny(ctx context.Context, acct *Account, app, env 
 	pub, err := appconfig.ParsePublicKey(s.cfg.SecretsPub, "CARLOS_SECRETS_PUBKEY")
 	if err != nil {
 		log.Printf("console: plan storage %s: no secrets key, store policies left as they are: %v", acct.Sqid, err)
+		jobFailed(ctx, fmt.Errorf("plan storage %s: no secrets key, store policies left as they are: %w", acct.Sqid, err))
 		return nil
 	}
 	action, detail := "store.writes_allowed", fmt.Sprintf("plan storage: %d of %d bytes; new uploads allowed again", st.Used, st.Limit)

@@ -340,6 +340,9 @@ func perfSeed(t *testing.T, fx *consoleFixture, seeds *perfSeeds) {
 	// pass has turned the two newest off (keepFixture's shape).
 	perfSeedLapsed(t, fx, seeds)
 
+	// The operator pages' tables, populated (opdashboard_test.go).
+	seedOperatorScale(t, fx)
+
 	// Every object was written seconds ago, and readers that trust an
 	// object's stamp only once it has settled (domains.ClaimCache's
 	// modSettle, two seconds) would re-read them for the first moments of
@@ -486,7 +489,37 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 	// Advanced folded into General; its old URL is a 303 to /settings.
 	m["GET /a/{sqid}/apps/{app}/settings/{section}"] = append(m["GET /a/{sqid}/apps/{app}/settings/{section}"],
 		perfTarget{Path: app + "/settings/advanced", Expect: http.StatusSeeOther})
+	for screen, ts := range perfOperatorTargets() {
+		m[screen] = ts
+	}
 	return m
+}
+
+// perfOperatorTargets is the operator pages' views that a query selects,
+// which route enumeration cannot see (it registers patterns), each over
+// seedOperatorScale's rows: TestPerfTargetsCoverOperatorViews holds every
+// value of show and every feed kind to a target. Activity's other kind is
+// there too: its NOT IN is the likeliest slow query.
+func perfOperatorTargets() map[string][]perfTarget {
+	ok := func(paths ...string) []perfTarget {
+		var out []perfTarget
+		for _, p := range paths {
+			out = append(out, perfTarget{Path: p, Expect: http.StatusOK})
+		}
+		return out
+	}
+	activity := ok("/fleet/activity")
+	for _, k := range feedKinds[1:] {
+		activity = append(activity, ok("/fleet/activity?kind="+k.Key)...)
+	}
+	// One of the scale accounts, and a page 2,000 rows back from its newest.
+	activity = append(activity, ok("/fleet/activity?account="+opScaleAccount(3),
+		"/fleet/activity?before="+strconv.Itoa(opScaleAuditBase+1000))...)
+	return map[string][]perfTarget{
+		"GET /fleet/people": ok("/fleet/people", "/fleet/people?show=accounts", "/fleet/people?q=person-1",
+			"/fleet/people?show=accounts&q=shop-1", "/fleet/people?page=3"),
+		"GET /fleet/activity": activity,
+	}
 }
 
 // perfReadBudgets reads testdata/perf-budgets.txt for perfWalkTargets,

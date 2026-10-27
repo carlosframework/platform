@@ -1,0 +1,194 @@
+/*
+ * The console's own styles for the operator pages. Rules here use the co-
+ * prefix. Nothing else lives in this file: the design system is the
+ * Rastrillo files in rastrillo/, which are never edited here.
+ */
+
+/* A card that holds prose or a form rather than list rows: Rastrillo's
+   card has no padding of its own, since its rows bring theirs. Stacked
+   cards, and an empty state under one, keep a gap between them. */
+[co-pad] { margin-block-start: var(--rst-sp-4); padding: var(--rst-sp-4) var(--rst-sp-5); }
+[co-pad] > * { margin-block: 0; }
+[co-pad] > * + * { margin-block-start: var(--rst-sp-3); }
+[co-pad] > h2 { font-size: var(--rst-fs-lg); }
+[co-pad] + * { margin-block-start: var(--rst-sp-4); }
+
+/* A row of forms that act on one thing: Approve beside Decline and its
+   reason. Each form keeps its own fields together. */
+[co-actions] { align-items: flex-end; display: flex; flex-wrap: wrap; gap: var(--rst-sp-3) var(--rst-sp-5); }
+[co-actions] > form { align-items: flex-end; display: flex; flex-wrap: wrap; gap: var(--rst-sp-2); }
+[co-actions] label { color: var(--rst-text-muted); display: flex; flex-direction: column; font-size: var(--rst-fs-sm); gap: 0.2rem; }
+[co-actions] [rst-input] { inline-size: 16rem; max-inline-size: 100%; }
+
+/* List grids: Rastrillo's [rst-lrow] lays each row out from --rst-cols,
+   which a list card names once. One template per operator list. */
+[co-cols="people"]   { --rst-cols: minmax(12rem, 2fr) minmax(8rem, 1fr) 7rem 7rem; }
+[co-cols="activity"] { --rst-cols: 6rem minmax(10rem, 1.2fr) minmax(12rem, 2fr) minmax(7rem, 1fr); }
+[co-cols="boxes"]    { --rst-cols: minmax(8rem, 1fr) 7rem 6rem minmax(9rem, 1.4fr) 8rem; }
+[co-cols="jobs"]     { --rst-cols: minmax(10rem, 1.5fr) 9rem 8rem minmax(10rem, 2fr); }
+[co-cols="persons"]  { --rst-cols: minmax(12rem, 2fr) 7rem 7rem 6rem; }
+[co-cols="accounts"] { --rst-cols: minmax(10rem, 2fr) 7rem minmax(6rem, 1fr) 5rem 6rem; }
+[co-cols="feed"]     { --rst-cols: 6rem minmax(10rem, 1.2fr) minmax(7rem, 1fr) minmax(12rem, 2fr) minmax(7rem, 1fr); }
+
+/* On a phone, Rastrillo's rows drop to a name and one value (its
+   rst-m-hide hides the rest, at the same 800px). These lists have no
+   kebab, so each keeps two cells on two columns and hides the others,
+   head row included: one row per line, never a cell wrapped below. The
+   activity lists lead with When at the desktop's fixed width, so "0m ago"
+   and "21h47m ago" rows keep What in one column. */
+@media (max-width: 800px) {
+  [co-cols] > [rst-lrow] { grid-template-columns: minmax(0, 1fr) auto; }
+  [co-cols="activity"] > [rst-lrow],
+  [co-cols="feed"] > [rst-lrow] { grid-template-columns: 6rem minmax(0, 1fr); }
+  [co-cols="people"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
+  [co-cols="persons"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
+  [co-cols="accounts"] > [rst-lrow] > :is(:nth-child(2), :nth-child(n+4)),
+  [co-cols="activity"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
+  [co-cols="feed"] > [rst-lrow] > :is(:nth-child(2), :nth-child(3), :nth-child(5)),
+  [co-cols="boxes"] > [rst-lrow] > :nth-child(n+3),
+  [co-cols="jobs"] > [rst-lrow] > :nth-child(n+3) { display: none; }
+}
+
+/* A page's view switch under a stats band: the band has no margin of its
+   own, so the switch keeps the gap a section head would. */
+[co-tabs] { margin-block-start: 1.5rem; }
+
+/* Activity's filter line in its toolbar: which account the feed is
+   narrowed to, and the link that drops it. */
+[co-filter] { color: var(--rst-text-muted); font-size: var(--rst-fs-sm); margin: 0; }
+
+/* Activity's account links (each row's account, the filter line's clear
+   link): the accent, not the browser's default blue. */
+[co-cols="feed"] a { color: var(--rst-accent); }
+
+/* A quiet note under a table or a band: what today's pages wrote as a
+   <p class="small">. */
+[co-note] { color: var(--rst-text-faint); font-size: var(--rst-fs-sm); margin: var(--rst-sp-2) 0 0; }
+
+/* A data table inside a card. The wrapper scrolls sideways on a narrow
+   screen, so a wide table never widens the page. */
+.co-table-wrap { overflow-x: auto; }
+[co-table] { border-collapse: collapse; font-variant-numeric: tabular-nums; inline-size: 100%; }
+[co-table] th, [co-table] td { border-block-end: 1px solid var(--rst-line); padding: 0.55rem 1rem; text-align: start; vertical-align: top; white-space: nowrap; }
+[co-table] th { color: var(--rst-text-faint); font-size: var(--rst-fs-xs); font-weight: 550; letter-spacing: 0.05em; text-transform: uppercase; }
+[co-table] tr:last-child > td { border-block-end: 0; }
+
+/* The dashboard's needs-attention list, inside Rastrillo's callout. */
+[co-attention] { margin: 0; padding-inline-start: 1.1rem; }
+[co-attention] li { margin: 0.15rem 0; }
+
+/* The dashboard's new-people chart: one bar per day, oldest first, each
+   bar's height a bucket of 5% (co-h 0 to 20) set by the server, so the
+   page carries no inline style. The bars are decoration: a visually hidden
+   table beside them carries each day's count. */
+[co-bars] { align-items: flex-end; block-size: 4.5rem; display: flex; gap: 4px; padding: 1rem 1.25rem 0.5rem; }
+[co-bar] { background: var(--rst-accent); border-radius: 3px 3px 0 0; flex: 1; min-block-size: 3px; opacity: 0.75; }
+[co-bars-axis] { color: var(--rst-text-faint); display: flex; font-size: 0.75rem; justify-content: space-between; padding: 0 1.25rem 0.9rem; }
+[co-h="0"] { block-size: 0%; }
+[co-h="1"] { block-size: 5%; }
+[co-h="2"] { block-size: 10%; }
+[co-h="3"] { block-size: 15%; }
+[co-h="4"] { block-size: 20%; }
+[co-h="5"] { block-size: 25%; }
+[co-h="6"] { block-size: 30%; }
+[co-h="7"] { block-size: 35%; }
+[co-h="8"] { block-size: 40%; }
+[co-h="9"] { block-size: 45%; }
+[co-h="10"] { block-size: 50%; }
+[co-h="11"] { block-size: 55%; }
+[co-h="12"] { block-size: 60%; }
+[co-h="13"] { block-size: 65%; }
+[co-h="14"] { block-size: 70%; }
+[co-h="15"] { block-size: 75%; }
+[co-h="16"] { block-size: 80%; }
+[co-h="17"] { block-size: 85%; }
+[co-h="18"] { block-size: 90%; }
+[co-h="19"] { block-size: 95%; }
+[co-h="20"] { block-size: 100%; }
+
+/* A data table's low-value columns on a phone: the operator lists above
+   keep two cells a row at 800px and below, and a table drops the columns
+   marked co-m-hide the same way, head included, so what stays fits: such
+   a table also tightens its cells and lets its headings and its first
+   (name) column wrap. A table with no such column scrolls as before. A
+   cell that holds a sentence may wrap (co-wrap) rather than widen its
+   table. */
+@media (max-width: 800px) {
+  [co-table] [co-m-hide] { display: none; }
+  [co-table]:has([co-m-hide]) :is(th, td) { padding-inline: 0.6rem; }
+  [co-table]:has([co-m-hide]) th { white-space: normal; }
+  [co-table]:has([co-m-hide]) td:first-child { overflow-wrap: anywhere; white-space: normal; }
+}
+[co-table] [co-wrap] { white-space: normal; }
+
+/* A table too wide for the column at any width (the economics accounts
+   list, thirteen columns): tighter cells, and headings that may wrap. */
+[co-dense] th, [co-dense] td { padding-inline: 0.45rem; }
+[co-dense] th { white-space: normal; }
+[co-dense] th[co-nowrap] { white-space: nowrap; }
+
+/* Stacked parts that would otherwise touch: two table cards in a row, a
+   box's readings and its units, and a section after a table. */
+.co-table-wrap + .co-table-wrap, [co-spark-stats] + * { margin-block-start: var(--rst-sp-3); }
+[co-section] { margin-block-start: 1.5rem; }
+
+/* Links in a quiet note: the accent, not the browser's default blue. */
+[co-note] a { color: var(--rst-accent); }
+
+/* A figure or line that says something is wrong: an alert's value, the
+   bill note no selection can save. The economics pool tile's headroom
+   wears the class the page's script toggles (.error) instead. */
+[co-neg], [co-econ] .error { color: var(--rst-tone-negative-fg); }
+
+/* The economics pages' period switch: a quiet line of three links, the
+   current one in the text colour. */
+[co-period] { color: var(--rst-text-muted); font-size: var(--rst-fs-sm); margin: var(--rst-sp-2) 0 var(--rst-sp-4); }
+[co-period] a { color: var(--rst-accent); }
+[co-period] a[aria-current] { color: var(--rst-text); font-weight: 600; text-decoration: none; }
+
+/* The economics pool tile reads as a sentence of three figures, smaller
+   than a lone number. */
+[rst-stats] [rst-stat-num][co-pool] { font-size: var(--rst-fs-lg); line-height: 1.4; }
+
+/* A metric's sparkline under its reading, in the accent. */
+[co-spark] { block-size: auto; color: var(--rst-accent); display: block; inline-size: 100%; margin-block-start: var(--rst-sp-2); max-inline-size: 15rem; }
+
+/* A heading inside a section: Architecture's resource groups, the
+   economics knob drawer's parts. */
+[co-h3] { font-size: var(--rst-fs-base); margin: var(--rst-sp-5) 0 var(--rst-sp-2); }
+
+/* The economics knob drawer and the bill form: one row per number, its
+   label then its control. The drawer is a card that opens. */
+[co-knobs] > summary { cursor: pointer; font-weight: 600; }
+[co-knobs] > summary + * { margin-block-start: var(--rst-sp-4); }
+[co-knob] { align-items: center; display: flex; flex-wrap: wrap; gap: var(--rst-sp-2) var(--rst-sp-3); margin: 0 0 var(--rst-sp-2); }
+[co-knob] > label:first-child { color: var(--rst-text-muted); font-size: var(--rst-fs-sm); min-inline-size: 16rem; }
+[co-knobs] [rst-input] { inline-size: 8rem; }
+[co-knobs] input[type=range] { inline-size: 12rem; }
+[co-knobs] [rst-textarea] { max-inline-size: 32rem; }
+[co-knobs] .co-table-wrap { border: 1px solid var(--rst-line); border-radius: var(--rst-radius-sm); }
+
+/* The economics accounts page's tier form, under the tier's pill. */
+[co-tier] { align-items: center; display: flex; flex-wrap: wrap; gap: var(--rst-sp-2); margin-block-start: var(--rst-sp-2); }
+[co-tier] [rst-input] { font-size: var(--rst-fs-sm); inline-size: auto; min-block-size: 0; padding: 0.2rem 0.4rem; }
+
+/* Architecture: each region band's heading, quiet and in the mono face,
+   then its diagram in a card that scrolls sideways when the window is
+   narrower than the drawing. The SVG carries its own size and renders
+   1:1; its parts are themed from the same tokens as the page. */
+[co-band] { border-block-start: 1px solid var(--rst-line); color: var(--rst-text-muted); font: 600 0.8rem ui-monospace, monospace; letter-spacing: 0.02em; margin: var(--rst-sp-5) 0 var(--rst-sp-2); padding-block-start: var(--rst-sp-2); }
+[co-arch] { overflow-x: auto; padding: var(--rst-sp-3); }
+[co-arch] .archsvg { display: block; }
+[co-arch] .archsvg rect { fill: var(--rst-accent-soft); stroke: var(--rst-line-strong); }
+[co-arch] .archsvg .archnode-box rect { stroke: var(--rst-accent); }
+[co-arch] .archsvg .archtitle { fill: var(--rst-text); font: 600 13px var(--rst-font); }
+[co-arch] .archsvg .archsub { fill: var(--rst-text-muted); font: 400 11px var(--rst-font); }
+[co-arch] .archsvg .archedge { fill: none; stroke: var(--rst-text-muted); stroke-width: 1.5; }
+[co-arch] .archsvg .archalarm { fill: var(--rst-tone-positive-fg); }
+[co-arch] .archsvg .archalarm-firing { fill: var(--rst-tone-negative-fg); }
+
+/* Architecture's box cards: every fact on the fact line is independently
+   absent, so the separator is drawn between surviving neighbours. */
+[co-archbox] h4 { font-size: var(--rst-fs-base); }
+[co-archbox] p { margin-block: var(--rst-sp-1) 0; }
+[co-fact] + [co-fact]::before { color: var(--rst-text-faint); content: " · "; }

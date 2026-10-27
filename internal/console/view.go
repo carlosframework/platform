@@ -972,7 +972,7 @@ type HostRow struct {
 // A nil store is not an error: a deployment configured without a bucket
 // handle simply has no host detail to show, and the fleet page renders
 // without the section rather than failing. Same posture for the caller on a
-// read error — see handleFleet.
+// read error — see handleBoxes.
 func HostRows(ctx context.Context, s release.Store, now time.Time) ([]HostRow, error) {
 	if s == nil {
 		return nil, nil
@@ -981,6 +981,13 @@ func HostRows(ctx context.Context, s release.Store, now time.Time) ([]HostRow, e
 	if err != nil {
 		return nil, err
 	}
+	return hostRowsFrom(boxes, now), nil
+}
+
+// hostRowsFrom is HostRows' table from boxes already read: a stale box's
+// metrics dropped and its dark time set, sorted by label. The operator
+// pages' reader (opHostRows) builds its rows here too.
+func hostRowsFrom(boxes []status.Box, now time.Time) []HostRow {
 	rows := make([]HostRow, 0, len(boxes))
 	for _, b := range boxes {
 		row := HostRow{
@@ -998,7 +1005,7 @@ func HostRows(ctx context.Context, s release.Store, now time.Time) ([]HostRow, e
 		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Label < rows[j].Label })
-	return rows, nil
+	return rows
 }
 
 // humanAge renders how long a box has been dark at the resolution an operator

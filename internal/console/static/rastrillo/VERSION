@@ -1,0 +1,12 @@
+# Rastrillo design-system files, copied unmodified from the tag below.
+# Never edit them by hand: re-copy from a tag and update this file.
+# Licence: MPL-2.0, see LICENSE. The upstream files carry no per-file header.
+tag v0.29.0
+commit 3aa8f377718f244f1b9c0a8fb70362e39e8d6d04
+file tokens.css ui/tokens.css 8a99d7e8512d89d8d2469545b57eef670836a376d1fbdbf5e26096aa9241234c
+file day.css ui/themes/day.css 2deaa9f663d9929cfa9238d60ed0e532dc552313d5838b8e0d076f9991b4907f
+file shell.css ui/shell.css 566f7dfb5f3907f12b7de92d133e5430ad4537892e9e55578665a849353fb108
+file shell.js ui/shell.js 6fa4c282e48d2c63b30d84ce990bf3b8fbec8a717624e3fafb73e6d3d2ac34d7
+file rastrillo.js ui/rastrillo.js 13a8ca6fa9ac25833f6485ab50a521dff7bd811372025dc5141b96522b60098b
+file anchor.js ui/anchor.js 9a015c586428d682f5d00eb5ec33df316e48bcf2c4b6418b83400eec70c3ba08
+file LICENSE LICENSE 3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04

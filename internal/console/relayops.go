@@ -284,7 +284,7 @@ func (s *Server) StartRelay(ctx context.Context) {
 	defer t.Stop()
 	for {
 		if s.relayHold() {
-			if err := s.relayReconcile(ctx); err != nil {
+			if err := s.jobs.Run(ctx, "StartRelay", s.relayReconcile); err != nil {
 				log.Printf("console: relay reconcile: %v", err)
 			}
 		}
@@ -686,6 +686,7 @@ func (s *Server) relayListRecords(ctx context.Context) ([]relayAppRecord, error)
 			rec, etag, err := relay.GetRecord(ctx, s.cfg.Releases, acct, app)
 			if err != nil {
 				log.Printf("console: relay record %s/%s: %v", acct, app, err)
+				jobFailed(ctx, fmt.Errorf("relay record %s/%s: %w", acct, app, err))
 				continue
 			}
 			if rec == nil {
@@ -770,6 +771,7 @@ func (s *Server) relayPublishAggregate(ctx context.Context) error {
 		if err == nil {
 			if err := release.BumpSerial(ctx, s.cfg.Releases, s.relayTime()); err != nil {
 				log.Printf("console: relay serial bump (relays converge on their own timer anyway): %v", err)
+				jobFailed(ctx, fmt.Errorf("relay serial bump (relays converge on their own timer anyway): %w", err))
 			}
 			return nil
 		}
@@ -1487,6 +1489,7 @@ func (s *Server) relayReconcile(ctx context.Context) error {
 		etag, changed, err := s.relayConverge(ctx, r)
 		if err != nil {
 			log.Printf("console: relay reconcile %s/%s: %v", r.Account, r.App, err)
+			jobFailed(ctx, fmt.Errorf("relay reconcile %s/%s: %w", r.Account, r.App, err))
 			continue
 		}
 		if changed {
@@ -1499,6 +1502,7 @@ func (s *Server) relayReconcile(ctx context.Context) error {
 	for _, p := range advanced {
 		if err := s.relayMarkDone(ctx, p.rec, p.etag); err != nil {
 			log.Printf("console: relay reconcile %s/%s: marking done: %v", p.rec.Account, p.rec.App, err)
+			jobFailed(ctx, fmt.Errorf("relay reconcile %s/%s: marking done: %w", p.rec.Account, p.rec.App, err))
 		}
 	}
 	return nil

@@ -1,0 +1,126 @@
+{{/* Boxes (/fleet/boxes, opboxes.go): what /fleet showed before the
+     operator pages, in the same order with the same words, on Rastrillo's
+     components, then the background jobs table. */}}
+{{define "ops_boxes"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title "Every box, its apps, and the platform's background jobs.")}}
+{{if .StorePending}}<div rst-callout rst-tone="info"><span rst-callout-ic aria-hidden="true">{{icon "info"}}</span><div rst-callout-body><p><a href="/fleet/store">Object storage applications: {{.StorePending}} pending</a></p></div></div>
+{{else if .StoreQueueUnknown}}<div rst-callout rst-tone="info"><span rst-callout-ic aria-hidden="true">{{icon "info"}}</span><div rst-callout-body><p><a href="/fleet/store">Object storage applications: count unavailable</a></p></div></div>
+{{end}}
+{{if .Fleet}}
+<p co-note>Generated {{fmtTime .Fleet.GeneratedAt}}</p>
+
+<section rst-stats aria-label="Fleet summary">
+  {{template "op_stat" (opStat "Instances" (intOrDash (mapGet .Fleet.Instances "total")) (printf "static %s · resident %s · hibernating %s · awake %s · asleep %s" (intOrDash (mapGet .Fleet.Instances "static")) (intOrDash (mapGet .Fleet.Instances "resident")) (intOrDash (mapGet .Fleet.Instances "hibernating")) (intOrDash (mapGet .Fleet.Instances "awake")) (intOrDash (mapGet .Fleet.Instances "asleep"))) true)}}
+  {{template "op_stat" (opStat "Capacity" (strOrDash .Fleet.Capacity.Level) "" false)}}
+  {{template "op_stat" (opStat "Replication" (boolWord .Fleet.Replication.Healthy "healthy" "unhealthy") "" false)}}
+  {{template "op_stat" (opStat "Adoption" (boolWord .Fleet.AdoptionRunning "running" "not running") "" false)}}
+</section>
+
+<div rst-box-head><h2>Boxes</h2></div>
+{{if .Fleet.Boxes}}
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr>
+    <th>Label</th><th>{{$.RegionCopy.PickerLabel}}</th><th>Load</th>
+    <th>Static</th><th>Resident</th><th>Hibernating</th><th>Awake</th><th>Asleep</th>
+    <th>Adoption</th>
+    <th>Config sync</th>
+    <th></th>
+  </tr>
+  {{range .Fleet.Boxes}}
+  <tr id="box-{{.Label}}">
+    <td>{{if .Name}}{{.Name}} <span co-note>{{.Label}}</span>{{else}}{{.Label}}{{end}}</td>
+    <td>{{with index $.BoxRegions .Label}}{{.}}{{else}}{{emptyOrDash .Region}}{{end}}</td>
+    <td>{{strOrDash .Load}}</td>
+    <td>{{.Routes.Static}}</td>
+    <td>{{.Routes.Resident}}</td>
+    <td>{{.Routes.Hibernating}}</td>
+    <td>{{intOrDash .Routes.Awake}}</td>
+    <td>{{intOrDash .Routes.Asleep}}</td>
+    <td>{{boolWord .AdoptionRunning "running" "not running"}}</td>
+    <td>{{boolWord .ConfigPathRunning "armed" "not armed"}}</td>
+    <td>{{if .Stale}}{{template "op_status" (opPill "stale" "negative")}}{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p co-note>No box snapshots yet.</p>{{end}}
+
+<div rst-box-head><h2>Apps</h2></div>
+{{if .Fleet.Apps}}
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Name</th><th>{{$.RegionCopy.PickerLabel}}</th><th>Instances</th><th>Healthy</th><th>Channel</th><th>Version</th></tr>
+  {{range .Fleet.Apps}}
+  <tr>
+    <td>{{.Name}}</td>
+    <td>{{with index $.FleetAppRegions .Name}}{{.}}{{else}}—{{end}}</td>
+    <td>{{.Instances}}</td>
+    <td>{{if .Healthy}}healthy{{else}}unhealthy{{end}}</td>
+    <td>{{.Channel}}</td>
+    <td>{{.Version}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p co-note>No opted-in apps yet.</p>{{end}}
+{{if .Fleet.AppsUnlisted}}
+<p co-note>{{.Fleet.AppsUnlisted}} more app{{if ne .Fleet.AppsUnlisted 1}}s{{end}} running, not publicly named.</p>
+{{end}}
+
+<div rst-box-head><h2>Services</h2></div>
+{{if .Fleet.Services}}
+<p>
+  {{range .Fleet.Services}}
+  {{if .Up}}{{template "op_status" (opPill (printf "%s up" .Name) "positive")}}{{else}}{{template "op_status" (opPill (printf "%s down" .Name) "negative")}}{{end}}
+  {{end}}
+</p>
+{{else}}<p co-note>No services reporting.</p>{{end}}
+
+<p co-note>Aggregate counts and status words only — never hostnames, machine identifiers, or raw utilization figures; anything this page doesn't know shows as an em-dash, never guessed.</p>
+{{else}}
+<p>No snapshots yet — the fleet status writer hasn't published <code>status/fleet.json</code> on this deployment.</p>
+{{end}}
+
+{{if .Hosts}}
+<div rst-box-head><h2>Hosts</h2></div>
+{{if .HostsUnread}}{{template "op_empty" (opEmpty "" .HostsUnread)}}{{end}}
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr>
+    <th>Host</th><th>Region</th><th>Release</th><th>Tunnel</th>
+    <th>Memory</th><th>Load</th><th>Disk free</th><th>Last report</th>
+  </tr>
+  {{range .Hosts}}
+  <tr>
+    <td>{{if .Name}}{{.Name}} <span co-note>{{.Label}}</span>{{else}}{{.Label}}{{end}}</td>
+    <td>{{with index $.BoxRegions .Label}}{{.}}{{else}}{{emptyOrDash .Region}}{{end}}</td>
+    {{if .Metrics}}
+    <td>{{emptyOrDash .Metrics.Release}}</td>
+    <td>{{emptyOrDash .Metrics.Tunnel}}</td>
+    {{$mem := printf "%s / %s" (bytesOrDash (memUsed .Metrics)) (bytesOrDash .Metrics.MemTotalBytes)}}{{$used := memUsedPct .Metrics}}
+    <td>{{if ge $used 0}}{{template "op_meter" (opMeter $used $mem)}}{{else}}{{$mem}}{{end}}</td>
+    <td>{{loadOrDash .Metrics.Load1}}</td>
+    <td>{{bytesOrDash .Metrics.DiskFreeBytes}}</td>
+    <td>{{fmtTime .LastSeen}}</td>
+    {{else if .Stale}}
+    {{/* An unreachable host says how long it has been dark and nothing else:
+         its last readings are history, and a history rendered in a "now"
+         column is how an outage gets missed. */}}
+    <td colspan="5">{{template "op_status" (opPill "unreachable" "negative")}} last heartbeat {{.Dark}} ago</td>
+    <td>{{fmtTime .LastSeen}}</td>
+    {{else}}
+    <td colspan="5" co-note>no metrics block — this host predates raw metric reporting</td>
+    <td>{{fmtTime .LastSeen}}</td>
+    {{end}}
+  </tr>
+  {{end}}
+</table>
+</div>
+<p co-note>Read from <code>status/boxes/</code> in the deployment bucket, which is not public — these are raw figures, unlike the aggregate feed above, and this page is why they stay behind a session.</p>
+{{else if .HostsUnread}}
+<div rst-box-head><h2>Hosts</h2></div>
+{{template "op_empty" (opEmpty "" .HostsUnread)}}
+{{end}}
+{{template "op_jobs" .Jobs}}
+{{template "op_bottom" .}}{{end}}

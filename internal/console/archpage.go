@@ -99,8 +99,8 @@ func (s *Server) handleArchitecture(w http.ResponseWriter, r *http.Request) {
 	// template ranges over the bands and each draws itself (ArchBand.SVG).
 	// The SVG is still built in Go, which is what keeps it deterministic
 	// and testable as a whole.
-	p := page{Title: "Architecture", Address: addr, CSRF: raw,
-		Arch: &v, ArchBoxesUnread: boxesUnread}
+	p := s.opPage(addr, raw, "architecture")
+	p.Arch, p.ArchBoxesUnread = &v, boxesUnread
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.render(w, http.StatusOK, "architecture", p)
 }

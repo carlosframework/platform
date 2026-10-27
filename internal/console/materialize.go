@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -363,6 +364,7 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 			handled, claimErr := materializeClaimApp(ctx, s, st, r.AccountID, r.Sqid, r.App, time.Now())
 			if claimErr != nil {
 				log.Printf("console: hold app materialization %s/%s: %v", r.Sqid, r.App, claimErr)
+				jobFailed(ctx, fmt.Errorf("hold app materialization %s/%s: %w", r.Sqid, r.App, claimErr))
 			}
 			if handled {
 				continue
@@ -378,6 +380,7 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 			tomb, err := release.ReadAppTombstone(ctx, s, r.Sqid, r.App)
 			if err != nil {
 				log.Printf("console: leaving %s/%s alone: %v", r.Sqid, r.App, err)
+				jobFailed(ctx, fmt.Errorf("leaving %s/%s alone: %w", r.Sqid, r.App, err))
 				continue
 			}
 			if tomb == nil {
@@ -389,6 +392,7 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 				if r.Restoring {
 					if _, err := st.SetRestoringContext(ctx, r.AccountID, r.App, false); err != nil {
 						log.Printf("console: clear restoring on %s/%s: %v", r.Sqid, r.App, err)
+						jobFailed(ctx, fmt.Errorf("clear restoring on %s/%s: %w", r.Sqid, r.App, err))
 					}
 				}
 				continue
@@ -397,6 +401,7 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 			// 3-day window when the row is temporary (spec §5 "Materialize").
 			if err := st.TrashAppRowContext(ctx, r.AccountID, r.App, tomb.DeletedAt); err != nil {
 				log.Printf("console: mark %s/%s trashed: %v", r.Sqid, r.App, err)
+				jobFailed(ctx, fmt.Errorf("mark %s/%s trashed: %w", r.Sqid, r.App, err))
 				continue
 			}
 			log.Printf("console: %s/%s is in the trash in the bucket — marking it trashed here", r.Sqid, r.App)
@@ -410,6 +415,7 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 			// here too (spec §6).
 			if err := st.FinishRestoreRow(r.AccountID, r.App, time.Now()); err != nil {
 				log.Printf("console: restore %s/%s: %v", r.Sqid, r.App, err)
+				jobFailed(ctx, fmt.Errorf("restore %s/%s: %w", r.Sqid, r.App, err))
 				continue
 			}
 			log.Printf("console: %s/%s has no trash marker and still has objects — restoring it here", r.Sqid, r.App)
@@ -424,6 +430,7 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 			}
 			if err := st.PurgeAppRow(r.AccountID, r.App); err != nil {
 				log.Printf("console: purge %s/%s: %v", r.Sqid, r.App, err)
+				jobFailed(ctx, fmt.Errorf("purge %s/%s: %w", r.Sqid, r.App, err))
 				continue
 			}
 			log.Printf("console: %s/%s is gone from the bucket — releasing the name here", r.Sqid, r.App)

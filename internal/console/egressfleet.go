@@ -276,7 +276,7 @@ func (s *Server) StartEgressReport(ctx context.Context) {
 	defer t.Stop()
 	for {
 		if s.egressReportDue(s.egressClock()) {
-			if err := s.egressReportPass(ctx); err != nil {
+			if err := s.jobs.Run(ctx, "StartEgressReport", s.egressReportPass); err != nil {
 				s.policyLogf("console: egress report: %v", err)
 			}
 		}

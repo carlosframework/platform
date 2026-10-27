@@ -1,0 +1,422 @@
+/* day — rastrillo's default theme: an everyday blue on white and grey.
+   Structure lives in tokens.css; this file is colour, type and shape.
+   rastrillo new writes it once as static/theme.css.
+
+   The look: professional, with a point of view. Near-greyscale neutrals
+   with hairline borders, one cobalt that means "this does something",
+   crisp 6px and 4px corners, and natural depth: light comes from above,
+   cards rest on the page, controls press in. Status keeps the
+   conventional green, amber and red, so a pill is never mistaken for a
+   link.
+
+   ── One block, both schemes ───────────────────────────────────────────
+   Every token is declared once, as light-dark(<light>, <dark>), under a
+   single :root that sets color-scheme: light dark. The browser picks the
+   half that matches the resolved scheme, so there is no second copy of
+   the palette to keep in sync and no way to author dark half-done. The
+   two rules at the bottom are the whole toggle: setting color-scheme on
+   :root[data-theme=…] re-resolves every light-dark() in the file at
+   once, in both directions, which is why an explicit choice beats the OS
+   without restating a single colour.
+
+   Tokens with one value in both schemes — the font stack, the radii —
+   are written plain, because light-dark(x, x) says nothing twice.
+
+   light-dark() is a colour function: it may only stand where a <color>
+   is expected. So a shadow token wraps its colour in it and writes the
+   geometry once, outside the call — `0 8px 24px light-dark(a, b)`, never
+   `light-dark(0 8px 24px a, …)`, which no browser would accept as a
+   box-shadow.
+
+   ── The shape axis ────────────────────────────────────────────────────
+   Radius and shadow are the theme's now, not tokens.css's: a theme that
+   can only change colour cannot change how an app feels. day is crisp
+   and lit from above: 6px cards, 4px controls, a short contact shadow
+   where an object meets the page and soft ambient light around it, so
+   things rest on the page rather than float.
+
+   ── WCAG 2.2 AA, measured ─────────────────────────────────────────────
+   Normal text needs 4.5:1; large text and UI component boundaries need
+   3:1. Every pair below was computed from these exact hex values, in
+   both schemes. If you change a token, recompute its rows.
+
+   LIGHT                                                    ratio  requirement
+     --rst-text on --rst-surface                            17.72  4.5:1  text
+     --rst-text on --rst-bg                                 17.13  4.5:1  text
+     --rst-text on --rst-surface-2                          15.99  4.5:1  text
+     --rst-text on --rst-accent-soft                        15.65  4.5:1  text
+     --rst-text-muted on --rst-surface                       7.72  4.5:1  text
+     --rst-text-muted on --rst-bg                            7.46  4.5:1  text
+     --rst-text-muted on --rst-surface-2                     6.97  4.5:1  text
+     --rst-text-muted on --rst-accent-soft                   6.82  4.5:1  text
+     --rst-text-faint on --rst-surface                       5.27  4.5:1  text
+     --rst-text-faint on --rst-bg                            5.10  4.5:1  text
+     --rst-text-faint on --rst-surface-2                     4.76  4.5:1  text
+     --rst-text-faint on --rst-accent-soft                   4.65  4.5:1  text
+     --rst-accent on --rst-surface                           6.25  4.5:1  text + focus ring
+     --rst-accent on --rst-bg                                6.04  4.5:1  text + focus ring
+     --rst-accent on --rst-surface-2                         5.64  4.5:1  text
+     --rst-accent on --rst-accent-soft                       5.52  4.5:1  text
+     --rst-on-accent on --rst-accent                         6.25  4.5:1  label where the accent itself fills
+     --rst-on-accent on --rst-accent-strong                  8.47  4.5:1  the same, hover
+     --rst-line-strong on --rst-surface                      3.60  3:1    control border
+     --rst-line-strong on --rst-bg                           3.48  3:1    control border
+     --rst-line-strong on --rst-surface-2                    3.25  3:1    control border
+     pill neutral fg on its own tint                         9.02  4.5:1  text
+     pill positive fg on its own tint                        6.49  4.5:1  text
+     pill warning fg on its own tint                         6.15  4.5:1  text
+     pill negative fg on its own tint                        5.30  4.5:1  text
+     --rst-tone-positive-fg on --rst-surface                 7.13  4.5:1  a stat's rising delta
+     --rst-tone-negative-fg on --rst-surface                 6.47  4.5:1  a stat's falling delta
+     --rst-on-accent on negative fg (fill)                   6.47  4.5:1  danger label, old tokens.css
+     --rst-on-accent-fill on --rst-accent-fill               5.94  4.5:1  primary button label
+     --rst-on-accent-fill on --rst-accent-fill-hover         7.11  4.5:1  primary button label, hover
+     --rst-on-danger-fill on --rst-danger-fill               5.46  4.5:1  danger button label
+     --rst-on-danger-fill-hover on --rst-danger-fill-hover   6.52  4.5:1  danger button label, hover
+     --rst-text on --rst-row-tint-hover                     16.54  4.5:1  list-row-action text, hovered
+     --rst-text on --rst-row-tint-press                     15.65  4.5:1  list-row-action text, pressed
+     --rst-control-text-hover on --rst-control-face-hover   16.67  4.5:1  plain button label, hover
+     --rst-text-muted on --rst-control-face-hover            7.26  4.5:1  muted label, hovered plain face
+     --rst-text on --rst-tint-hover                         16.54  4.5:1  row text, hovered
+     --rst-text on --rst-tint-press                         15.65  4.5:1  row text, pressed
+     --rst-text-muted on --rst-tint-hover                    7.21  4.5:1  muted cell, hovered row
+     --rst-text-muted on --rst-tint-press                    6.82  4.5:1  muted cell, pressed row
+     --rst-text-faint on --rst-tint-hover                    4.92  4.5:1  faint cell, hovered row
+     --rst-text-faint on --rst-tint-press                    4.66  4.5:1  faint cell, pressed row
+     --rst-accent on --rst-tint-hover                        5.83  4.5:1  a link on a hovered row
+     --rst-nav-current-fg on --rst-nav-current-bg           17.72  4.5:1  the current nav item
+     --rst-track-off on --rst-surface                        3.41  3:1    switch off track
+     --rst-track-off on --rst-bg                             3.30  3:1    switch off track on the page
+     --rst-knob-shade on --rst-track-off                     3.07  3:1    knob on the off track
+     --rst-knob-shade on --rst-accent-fill                   5.34  3:1    knob on the on track
+
+   DARK                                                     ratio  requirement
+     --rst-text on --rst-surface                            15.63  4.5:1  text
+     --rst-text on --rst-bg                                 16.64  4.5:1  text
+     --rst-text on --rst-surface-2                          15.03  4.5:1  text
+     --rst-text on --rst-accent-soft                        13.02  4.5:1  text
+     --rst-text-muted on --rst-surface                       7.12  4.5:1  text
+     --rst-text-muted on --rst-bg                            7.59  4.5:1  text
+     --rst-text-muted on --rst-surface-2                     6.85  4.5:1  text
+     --rst-text-muted on --rst-accent-soft                   5.94  4.5:1  text
+     --rst-text-faint on --rst-surface                       5.48  4.5:1  text
+     --rst-text-faint on --rst-bg                            5.84  4.5:1  text
+     --rst-text-faint on --rst-surface-2                     5.27  4.5:1  text
+     --rst-text-faint on --rst-accent-soft                   4.57  4.5:1  text
+     --rst-accent on --rst-surface                           7.34  4.5:1  text + focus ring
+     --rst-accent on --rst-bg                                7.81  4.5:1  text + focus ring
+     --rst-accent on --rst-surface-2                         7.06  4.5:1  text
+     --rst-accent on --rst-accent-soft                       6.11  4.5:1  text
+     --rst-on-accent on --rst-accent                         7.81  4.5:1  label where the accent itself fills
+     --rst-on-accent on --rst-accent-strong                 10.62  4.5:1  the same, hover
+     --rst-line-strong on --rst-surface                      3.86  3:1    control border
+     --rst-line-strong on --rst-bg                           4.12  3:1    control border
+     --rst-line-strong on --rst-surface-2                    3.72  3:1    control border
+     pill neutral fg on its own tint                         8.44  4.5:1  text
+     pill positive fg on its own tint                       10.18  4.5:1  text
+     pill warning fg on its own tint                         9.62  4.5:1  text
+     pill negative fg on its own tint                        7.85  4.5:1  text
+     --rst-tone-positive-fg on --rst-surface                11.88  4.5:1  a stat's rising delta
+     --rst-tone-negative-fg on --rst-surface                 8.77  4.5:1  a stat's falling delta
+     --rst-on-accent on negative fg (fill)                   9.34  4.5:1  danger label, old tokens.css
+     --rst-on-accent-fill on --rst-accent-fill               5.26  4.5:1  primary button label
+     --rst-on-accent-fill on --rst-accent-fill-hover         6.32  4.5:1  primary button label, hover
+     --rst-on-danger-fill on --rst-danger-fill               5.46  4.5:1  danger button label
+     --rst-on-danger-fill-hover on --rst-danger-fill-hover   6.52  4.5:1  danger button label, hover
+     --rst-text on --rst-row-tint-hover                     14.59  4.5:1  list-row-action text, hovered
+     --rst-text on --rst-row-tint-press                     14.10  4.5:1  list-row-action text, pressed
+     --rst-control-text-hover on --rst-control-face-hover   14.43  4.5:1  plain button label, hover
+     --rst-text-muted on --rst-control-face-hover            6.58  4.5:1  muted label, hovered plain face
+     --rst-text on --rst-tint-hover                         14.59  4.5:1  row text, hovered
+     --rst-text on --rst-tint-press                         14.10  4.5:1  row text, pressed
+     --rst-text-muted on --rst-tint-hover                    6.65  4.5:1  muted cell, hovered row
+     --rst-text-muted on --rst-tint-press                    6.43  4.5:1  muted cell, pressed row
+     --rst-text-faint on --rst-tint-hover                    5.12  4.5:1  faint cell, hovered row
+     --rst-text-faint on --rst-tint-press                    4.95  4.5:1  faint cell, pressed row
+     --rst-accent on --rst-tint-hover                        6.85  4.5:1  a link on a hovered row
+     --rst-nav-current-fg on --rst-nav-current-bg           15.63  4.5:1  the current nav item
+     --rst-track-off on --rst-surface                        3.86  3:1    switch off track
+     --rst-track-off on --rst-bg                             4.12  3:1    switch off track on the page
+     --rst-knob-shade on --rst-track-off                     3.50  3:1    knob on the off track
+     --rst-knob-shade on --rst-accent-fill                   3.90  3:1    knob on the on track
+
+   The tightest pair is --rst-knob-shade on --rst-track-off, 3.07:1 in
+   light against a 3:1 floor. --rst-control-border is below 3:1 by
+   design; see its comment. Put a token on a surface not listed above
+   and you are guessing; recompute first.
+
+   --rst-control-border is the one pair kept below the floor: 1.49:1 in
+   light and 1.56:1 in dark against --rst-surface. The label identifies
+   the button, so the boundary is decoration under WCAG 1.4.11 and
+   carries no 3:1 floor. Do not argue it up.
+
+   --rst-line is a hairline divider between rows, not a control border or
+   a meaningful graphic, so 1.4.11's 3:1 does not apply to it. Control
+   borders use --rst-line-strong, which does clear 3:1.
+
+   --rst-header-rule is not in the table either, and deliberately so
+   (design doc §6-v2.2): the page header's rule is decoration, not
+   structure — the heading's size, weight and spacing carry the
+   structure — so no contrast floor applies to it and it is not in
+   ui/contrast_test.go's pair table. Do not argue it up to 3:1.
+
+   Pagination chips are the one deliberate exception: they are bordered
+   with --rst-line rather than --rst-line-strong, because a page strip
+   ringed in hard outlines shouts louder than the list it belongs to.
+   1.4.11 is satisfied without that border — each chip's meaning is
+   carried by its text label at 4.5:1 or better, and the current page
+   adds a filled background, a heavier weight and aria-current on top.
+
+   --rst-shadow-pop, --rst-shadow-knob, --rst-shadow-knob-hover,
+   --rst-shadow-lift and
+   --rst-overlay are not in the table: they paint a translucent shadow or
+   scrim over whatever sits underneath, not text over a fixed
+   background, so a contrast ratio does not apply. The scrim deepens in
+   dark, matching --rst-shadow-pop's own jump: black reads lighter
+   against a dark backdrop, so the overlay needs more alpha to still
+   read as a dimming layer.
+   ──────────────────────────────────────────────────────────────────── */
+
+:root {
+  color-scheme: light dark;
+
+  /* Font */
+  --rst-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+
+  /* Shape */
+  --rst-radius: 6px;
+  --rst-radius-sm: 4px;
+  --rst-radius-pill: 999px;
+
+  /* Surfaces and lines */
+  --rst-bg: light-dark(#fbfbfc, #0c0d0f);
+  --rst-surface: light-dark(#ffffff, #141518);
+  --rst-surface-2: light-dark(#f3f3f5, #18191d);
+  --rst-line: light-dark(#e6e6ea, #26282e);
+  /* Light's strong line is four steps darker than the mockup's #8a8a95:
+     the sign-in card's border has to clear 3:1 against the stage art
+     drawn over the page, and #8a8a95 measured 2.90:1 there. */
+  --rst-line-strong: light-dark(#868691, #71737c);
+  --rst-header-rule: var(--rst-line);
+
+  /* Text */
+  --rst-text: light-dark(#18181b, #ededf0);
+  --rst-text-muted: light-dark(#52525c, #a1a1aa);
+  --rst-text-faint: light-dark(#6b6b75, #8c8c96);
+
+  /* Accent. One colour an app sets; the rest follow it. The link hover,
+     the tints, the halo, the plain sheen and the rim fold the accent
+     into black, white, a surface or transparent with color-mix(in
+     srgb), every share a literal percentage: calc(var()) in a
+     color-mix() percentage invalidates the whole declaration in Safari
+     (A4). The four fills and the soft ground take the accent's hue at
+     day's own lightness, because in dark the accent is a light text
+     blue and no mix of it with black or a surface reaches a deep button
+     fill. Those five are declared here as day's cobalt and derived in
+     the @supports block after this one, which an engine without
+     relative colour skips. The fallback inside each var() applies only
+     when --rst-accent is unset or set to initial: a custom property
+     accepts any tokens, so a malformed override is valid as far as
+     var() can tell and blanks every derived colour. With the default
+     accent each derived value lands within two units per channel of the
+     hex it replaced, and the contrast table above is computed from the
+     resolved values. */
+  --rst-accent: light-dark(#1f56d6, #7aa2ff);
+  --rst-accent-strong: light-dark(color-mix(in srgb, var(--rst-accent, #1f56d6) 80%, #000000), color-mix(in srgb, var(--rst-accent, #7aa2ff) 68.5%, #ffffff));
+  --rst-accent-soft: light-dark(#ecf1ff, #16234a);
+  --rst-on-accent: light-dark(#ffffff, #0c0d0f);
+
+  /* Status tones */
+  --rst-tone-neutral-fg: light-dark(#374151, #c3c9d1);
+  --rst-tone-neutral-bg: light-dark(#eef0f2, #262c34);
+  --rst-tone-positive-fg: light-dark(#166534, #6ee7a8);
+  --rst-tone-positive-bg: light-dark(#dcfce7, #10281c);
+  --rst-tone-warning-fg: light-dark(#854d0e, #f0c46a);
+  --rst-tone-warning-bg: light-dark(#fef3c7, #2c2110);
+  --rst-tone-negative-fg: light-dark(#b91c1c, #f79aa0);
+  --rst-tone-negative-bg: light-dark(#fee2e2, #331819);
+
+  /* Depth */
+  --rst-shadow-pop: 0 2px 4px light-dark(rgba(16, 24, 40, 0.06), rgba(0, 0, 0, 0.35)), 0 8px 16px -4px light-dark(rgba(16, 24, 40, 0.1), rgba(0, 0, 0, 0.5));
+  /* The knob's dome: a soft drop and a hairline ring, and hovered a
+     longer drop, so the knob lifts as a button does. */
+  --rst-shadow-knob: 0 1px 2px light-dark(rgba(16, 24, 40, 0.22), rgba(0, 0, 0, 0.5)), 0 0 0 0.5px light-dark(rgba(16, 24, 40, 0.08), rgba(0, 0, 0, 0.3));
+  --rst-shadow-knob-hover: 0 1.5px 3px light-dark(rgba(16, 24, 40, 0.26), rgba(0, 0, 0, 0.58)), 0 0 0 0.5px light-dark(rgba(16, 24, 40, 0.08), rgba(0, 0, 0, 0.3));
+  --rst-shadow-lift: 0 1px 2px light-dark(rgba(16, 24, 40, 0.08), rgba(0, 0, 0, 0.3));
+  --rst-overlay: light-dark(rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0.6));
+
+  /* Filled controls have a fill, a hover fill and an edge of their own,
+     so a hover is never a filter and a dark label is never put on a
+     light accent. */
+  --rst-accent-fill: light-dark(#2257df, #2f61e8);
+  --rst-accent-fill-hover: light-dark(#1d4dc8, #2956d0);
+  --rst-accent-fill-edge: light-dark(#153ca0, #1f43a6);
+  --rst-accent-fill-edge-hover: light-dark(#12358f, #1a3b95);
+  --rst-on-accent-fill: #ffffff;
+  --rst-danger-fill: light-dark(#c62f2f, #c43232);
+  --rst-danger-fill-hover: light-dark(#b12929, #af2c2c);
+  --rst-danger-fill-edge: light-dark(#8d1f1f, #8c2121);
+  --rst-danger-fill-edge-hover: light-dark(#7e1a1a, #7d1d1d);
+  --rst-on-danger-fill: #ffffff;
+  --rst-on-danger-fill-hover: #ffffff;
+  --rst-danger-hover-filter: none;
+
+  /* Plain buttons and menu summaries: the face at rest, on hover and,
+     for a ghost button, pressed; the border, which is softer than
+     --rst-line-strong on purpose; and the hover border and label. The
+     label identifies the button, so the boundary is decoration under
+     WCAG 1.4.11 and carries no 3:1 floor. Do not argue it up. */
+  --rst-control-face: light-dark(#ffffff, #141518);
+  --rst-control-face-hover: light-dark(#f7f8fa, #1b1d22);
+  --rst-control-face-press: light-dark(#e6e9ee, #202329);
+  --rst-control-border: light-dark(#d0d4dc, #343843);
+  --rst-control-border-hover: light-dark(#8a8a95, #71737c);
+  --rst-control-text-hover: light-dark(#18181b, #ededf0);
+  --rst-ghost-edge: transparent;
+  --rst-ghost-face-hover: light-dark(#f3f3f5, #18191d);
+  --rst-ghost-edge-hover: transparent;
+  --rst-summary-face: light-dark(#ffffff, #141518);
+  --rst-summary-face-hover: light-dark(#f7f8fa, #1b1d22);
+  --rst-summary-edge: light-dark(#d0d4dc, #343843);
+  --rst-summary-edge-hover: light-dark(#8a8a95, #71737c);
+  /* A menu summary's corner: the small radius, as a token of its own,
+     because the focus ring follows the corner and a flat theme keeps
+     the square ring it had. */
+  --rst-summary-radius: var(--rst-radius-sm);
+
+  /* The light from above. A highlight along a raised edge, a short
+     contact shadow where an object meets the page, soft ambient light
+     around it, the fraction a filled face shades by, and how far a
+     pressed button drops. Set every one to transparent, 0 and 0px for
+     a flat theme. */
+  --rst-depth-hl: light-dark(rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.06));
+  --rst-depth-contact: light-dark(rgba(16, 24, 40, 0.1), rgba(0, 0, 0, 0.5));
+  --rst-depth-ambient: light-dark(rgba(16, 24, 40, 0.06), rgba(0, 0, 0, 0.35));
+  --rst-depth-face: 0.04;
+  --rst-press-drop: 1px;
+
+  /* The switch: a near-white knob in both schemes, so in dark it reads
+     as the thing you move rather than a hole; and the off track, a grey
+     dark enough to clear 3:1 against the surface and light enough for the
+     knob to clear 3:1 against it. */
+  --rst-knob: #ffffff;
+  --rst-knob-shade: light-dark(#f1f3f6, #d9dee8);
+  --rst-track-off: light-dark(#8a8a95, #71737c);
+  /* The switch's size: a 40x23 track with a 19px knob under a fine
+     pointer, 51x31 with a 27px knob on a touch screen (the iOS size).
+     The knob is inset 2px, so each height is its knob and 4. */
+  --rst-switch-w: 40px;
+  --rst-switch-h: 23px;
+  --rst-switch-knob: 19px;
+  --rst-switch-touch-w: 51px;
+  --rst-switch-touch-h: 31px;
+  --rst-switch-touch-knob: 27px;
+
+  /* Rows, menu items and sidebar items on hover and pressed: the accent
+     folded into the surface at 4.5% and 8.5% in light, and in dark into
+     the page at 10% and into black at 19%, the shares that land on the
+     hexes the design was measured with. Focus adds the accent as the
+     edge and the accent at 22% as the halo. */
+  --rst-tint-hover: light-dark(color-mix(in srgb, var(--rst-accent, #1f56d6) 4.5%, var(--rst-surface)), color-mix(in srgb, var(--rst-accent, #7aa2ff) 10%, var(--rst-bg)));
+  --rst-tint-press: light-dark(color-mix(in srgb, var(--rst-accent, #1f56d6) 8.5%, var(--rst-surface)), color-mix(in srgb, var(--rst-accent, #7aa2ff) 19%, #000000));
+  --rst-tint-tap: var(--rst-tint-press);
+  /* The topbar's phone card, hovered: the hover tint again, as a token
+     of its own, because the card had no hover before and a flat theme
+     keeps none. */
+  --rst-tint-card-hover: var(--rst-tint-hover);
+  /* A media tile, hovered and pressed: the hover and press tints
+     again, as a pair of its own, because the tile had no hover before
+     and a flat theme keeps its surface in both states. */
+  --rst-tint-tile-hover: var(--rst-tint-hover);
+  --rst-tint-tile-press: var(--rst-tint-press);
+  /* A menu group's summary, hovered: the hover tint again, as a token
+     of its own, because the summary had no hover before and a flat
+     theme keeps none. */
+  --rst-tint-group-hover: var(--rst-tint-hover);
+  --rst-row-tint-hover: var(--rst-tint-hover);
+  --rst-row-tint-press: var(--rst-tint-press);
+  --rst-focus-edge: var(--rst-accent, light-dark(#1f56d6, #7aa2ff));
+  --rst-focus-halo: color-mix(in srgb, var(--rst-accent, light-dark(#1f56d6, #7aa2ff)) 22%, transparent);
+
+  /* The light's colours at full strength: the sheen on a filled button,
+     the sheen on a plain one (an accent tint in light, because light
+     cannot brighten white), the rim a card catches, and the wash a dark
+     card lifts by. The sheen caps are measured: white on the light
+     danger fill, under the face shade, clears 4.5:1 at 0.08 and fails
+     at 0.10. The plain sheen is the fill at 9%. The rim is the accent
+     folded into the line in light and into a mid grey in dark, where no
+     neutral token sits at that value. */
+  --rst-sheen-fill: light-dark(rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.04));
+  --rst-sheen-plain: light-dark(color-mix(in srgb, var(--rst-accent-fill) 9%, transparent), rgba(255, 255, 255, 0.04));
+  --rst-light-rim: light-dark(color-mix(in srgb, var(--rst-accent, #1f56d6) 23%, var(--rst-line)), color-mix(in srgb, var(--rst-accent, #7aa2ff) 31%, #505050));
+  --rst-light-wash: light-dark(rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.015));
+
+  /* The press: a whole-face wash and a spot under the pointer, as
+     fractions of black, filled and plain. Numbers, because light-dark()
+     takes colours only; the dark values are restated in the two blocks
+     at the end of the file. */
+  --rst-press-wash: 0.08;
+  --rst-press-spot: 0.16;
+  --rst-press-wash-plain: 0.04;
+  --rst-press-spot-plain: 0.07;
+
+  /* The type and rail choices this theme makes: a smaller page title,
+     a smaller box heading, stat labels in sentence case, the rail on the
+     page background, and the current nav item as a surface thumb. */
+  --rst-title-size: 1.25rem;
+  --rst-title-weight: 600;
+  --rst-title-track: -0.012em;
+  --rst-heading-size: 0.8125rem;
+  --rst-label-case: none;
+  --rst-label-track: 0;
+  --rst-rail-bg: var(--rst-bg);
+  --rst-nav-current-bg: light-dark(#ffffff, #141518);
+  --rst-nav-current-fg: light-dark(#18181b, #ededf0);
+}
+
+/* The five hue-derived tokens, redeclared where the engine has relative
+   colour syntax. oklch(from) needs Chrome 119, Safari 16.4 and Firefox
+   128, and Firefox 128 is above the floor (Chrome 123, Safari 17.5,
+   Firefox 121). Without this gate an older engine would resolve the
+   fill to nothing at the use site and paint a white label on a white
+   button; below it the :root values hold, day's cobalt, which an accent
+   override does not reach. The lightness is day's own. The chroma is
+   the accent's, scaled to day's and capped, so a grey accent gives a
+   grey fill rather than a vivid one at a powerless hue. The fill and
+   the hover fill lower their lightness around hue 170, yellow through
+   green to cyan: a colour of that lightness clipped to sRGB gains
+   luminance, and the label sits not on the fill but on the fill under
+   the face shade's 4% white and, hovered, under the sheen's white too,
+   so cyan's dark hover, 4.74:1 on the bare fill, was 4.15:1 on the
+   painted face (Astra A1). The drop is a cosine bump that is zero
+   beyond 85 degrees from 170, so the default cobalt, at hue 263, is
+   outside it and lands where it did; its depth is 0.05 and 0.045 in
+   light and 0.1 and 0.05 in dark, measured against the brightest pixel
+   of the photographed button for twelve hues, three greys and the
+   sRGB edges in TestAnyAccentKeepsTheFillLabelReadable. Every number
+   is a literal, and the only arithmetic is inside a channel, where
+   every engine with relative colour takes calc(), min(), max() and
+   cos(). */
+@supports (color: oklch(from red l c h)) {
+  :root {
+    --rst-accent-soft: light-dark(oklch(from var(--rst-accent, #1f56d6) 0.958 min(calc(c * 0.0878), 0.018) h), oklch(from var(--rst-accent, #7aa2ff) 0.268 min(calc(c * 0.5039), 0.072) h));
+    --rst-accent-fill: light-dark(oklch(from var(--rst-accent, #1f56d6) calc(0.513 - 0.05 * max(0, cos((h - 170) * 1deg) - 0.087)) min(calc(c * 1.0244), 0.21) h), oklch(from var(--rst-accent, #7aa2ff) calc(0.543 - 0.1 * max(0, cos((h - 170) * 1deg) - 0.087)) min(calc(c * 1.5045), 0.215) h));
+    --rst-accent-fill-hover: light-dark(oklch(from var(--rst-accent, #1f56d6) calc(0.472 - 0.045 * max(0, cos((h - 170) * 1deg) - 0.087)) min(calc(c * 0.9463), 0.194) h), oklch(from var(--rst-accent, #7aa2ff) calc(0.5 - 0.05 * max(0, cos((h - 170) * 1deg) - 0.087)) min(calc(c * 1.3786), 0.197) h));
+    --rst-accent-fill-edge: light-dark(oklch(from var(--rst-accent, #1f56d6) 0.401 min(calc(c * 0.8049), 0.165) h), oklch(from var(--rst-accent, #7aa2ff) 0.422 min(calc(c * 1.1617), 0.166) h));
+    --rst-accent-fill-edge-hover: light-dark(oklch(from var(--rst-accent, #1f56d6) 0.37 min(calc(c * 0.7366), 0.151) h), oklch(from var(--rst-accent, #7aa2ff) 0.389 min(calc(c * 1.0847), 0.155) h));
+  }
+}
+
+/* The whole toggle. Setting color-scheme re-resolves every light-dark()
+   above, so an explicit choice beats the OS in both directions without
+   restating a colour. */
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+/* The dark press strengths. Two blocks, because a reader who chose Dark
+   has data-theme and a reader on System on a dark OS has only the media
+   query; one block alone would hand the other reader the light numbers.
+   Numbers only: every colour above is a light-dark() pair and stays
+   declared once. */
+:root[data-theme="dark"] { --rst-press-wash: 0.18; --rst-press-spot: 0.30; --rst-press-wash-plain: 0.18; --rst-press-spot-plain: 0.30; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --rst-press-wash: 0.18; --rst-press-spot: 0.30; --rst-press-wash-plain: 0.18; --rst-press-spot-plain: 0.30; } }

@@ -1,8 +1,10 @@
 package console
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -46,7 +48,10 @@ func (s *Server) StartRunSweep(ctx context.Context) {
 		// Each pass is a unit of record work (lifetimes_cutover.go). The
 		// housekeeping count advances only on a pass that ran.
 		if s.lifetimesIteration(ctx, "run sweep", true, false, func(ctx context.Context) {
-			s.runSweepPass(ctx, time.Now(), pass%runSweepHousekeepingEvery == 0)
+			_ = s.jobs.Run(ctx, "StartRunSweep", func(ctx context.Context) error {
+				s.runSweepPass(ctx, time.Now(), pass%runSweepHousekeepingEvery == 0)
+				return nil
+			})
 		}) {
 			pass++
 		}
@@ -82,6 +87,7 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 	recs, complete, err := provision.ListAllRecordsTolerantJudged(ctx, src, provision.JudgeFrom(ctx))
 	if err != nil {
 		log.Printf("console: run sweep: list records: %v", err)
+		jobFailed(ctx, fmt.Errorf("run sweep: list records: %w", err))
 		return
 	}
 	if !complete {
@@ -103,6 +109,7 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 		acct, err := s.store.AccountBySqid(rec.Account)
 		if err != nil {
 			log.Printf("console: run sweep: account %s: %v", rec.Account, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: account %s: %w", rec.Account, err))
 			continue
 		}
 		if acct == nil {
@@ -121,7 +128,7 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 	if !housekeeping || !complete {
 		return
 	}
-	candidates, full := s.orphanCandidates(apps, now)
+	candidates, full := s.orphanCandidates(ctx, apps, now)
 	for app := range candidates {
 		if ctx.Err() != nil {
 			log.Printf("console: run sweep: pass cut short: %v", ctx.Err())
@@ -143,13 +150,14 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 // failed read of the rows. Orphans are still found by age, not by index
 // movement: runs/ is outside every scope. The narrowed set is always a
 // subset of apps, so it never lists an app the full sweep would not.
-func (s *Server) orphanCandidates(apps map[[2]string]bool, now time.Time) (map[[2]string]bool, bool) {
+func (s *Server) orphanCandidates(ctx context.Context, apps map[[2]string]bool, now time.Time) (map[[2]string]bool, bool) {
 	if s.recordView == nil || s.lastOrphanFull.IsZero() || now.Sub(s.lastOrphanFull) >= orphanFullSweepEvery {
 		return apps, true
 	}
 	recent, err := s.store.AppsWithActionSince("run-start", now.Add(-orphanCandidateWindow))
 	if err != nil {
 		log.Printf("console: run sweep: recent runs: %v (every app's runs are swept this pass)", err)
+		jobFailed(ctx, fmt.Errorf("run sweep: recent runs: %w (every app's runs are swept this pass)", err))
 		return apps, true
 	}
 	out := map[[2]string]bool{}
@@ -172,12 +180,14 @@ func (s *Server) sweepExpireQueued(ctx context.Context, c runCall) {
 	if _, err := provision.SetRecordRun(ctx, s.cfg.Releases, c.acct.Sqid, c.app, c.host, provision.RunExpire(c.id)); err != nil {
 		if !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("console: run sweep: %s %s: expire: %v", c.host, c.id, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s %s: expire: %w", c.host, c.id, err))
 		}
 		return
 	}
 	if err := s.endUnpicked(ctx, c, provision.RunExpired); err != nil {
 		// The record says expired; the next sweep finds the missing result.
 		log.Printf("console: run sweep: %s %s: end after expire: %v", c.host, c.id, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s %s: end after expire: %w", c.host, c.id, err))
 	}
 }
 
@@ -193,16 +203,19 @@ func (s *Server) sweepLostRun(ctx context.Context, c runCall, r *provision.RunSt
 	last, err := runs.LastChunkSeq(ctx, rel, c.acct.Sqid, c.app, c.id)
 	if err != nil {
 		log.Printf("console: run sweep: %s %s: list chunks: %v", c.host, c.id, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s %s: list chunks: %w", c.host, c.id, err))
 		return
 	}
 	lost := runs.Result{Interrupted: runs.InterruptedLost, Box: r.Box, LastSeq: last, Ended: now.UTC()}
 	if err := runs.WriteResult(ctx, rel, c.acct.Sqid, c.app, c.id, lost); err != nil {
 		log.Printf("console: run sweep: %s %s: lost result: %v", c.host, c.id, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s %s: lost result: %w", c.host, c.id, err))
 		return
 	}
 	if _, err := provision.SetRecordRun(ctx, rel, c.acct.Sqid, c.app, c.host, provision.RunFinish(c.id)); err != nil {
 		if !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("console: run sweep: %s %s: finish: %v", c.host, c.id, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s %s: finish: %w", c.host, c.id, err))
 		}
 		return
 	}
@@ -238,6 +251,7 @@ func (s *Server) sweepTerminalRun(ctx context.Context, c runCall, r *provision.R
 		if _, err := runs.ReadRequest(ctx, rel, c.acct.Sqid, c.app, c.id); err == nil {
 			if err := s.endUnpicked(ctx, c, r.State); err != nil {
 				log.Printf("console: run sweep: %s %s: end %s run: %v", c.host, c.id, r.State, err)
+				jobFailed(ctx, fmt.Errorf("run sweep: %s %s: end %s run: %w", c.host, c.id, r.State, err))
 			}
 			return
 		}
@@ -255,11 +269,13 @@ func (s *Server) sweepTerminalRun(ctx context.Context, c runCall, r *provision.R
 	if _, err := provision.SetRecordRun(ctx, rel, c.acct.Sqid, c.app, c.host, provision.RunClear(c.id)); err != nil {
 		if !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("console: run sweep: %s %s: clear: %v", c.host, c.id, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s %s: clear: %w", c.host, c.id, err))
 		}
 		return
 	}
 	if err := runs.DeleteRun(ctx, rel, c.acct.Sqid, c.app, c.id); err != nil {
 		log.Printf("console: run sweep: %s %s: delete: %v", c.host, c.id, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s %s: delete: %w", c.host, c.id, err))
 	}
 }
 
@@ -300,6 +316,7 @@ func (s *Server) sweepOrphanRuns(ctx context.Context, acct, app string, named ma
 			if !accountRead {
 				if account, err = s.store.AccountBySqid(acct); err != nil {
 					log.Printf("console: run sweep: account %s: %v", acct, err)
+					jobFailed(ctx, fmt.Errorf("run sweep: account %s: %w", acct, err))
 					return // no run of it is deleted before its row can be written
 				}
 				accountRead = true
@@ -316,6 +333,7 @@ func (s *Server) sweepOrphanRuns(ctx context.Context, acct, app string, named ma
 		}
 		if err := runs.DeleteRun(ctx, rel, acct, app, id); err != nil {
 			log.Printf("console: run sweep: %s/%s %s: delete orphan: %v", acct, app, id, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s/%s %s: delete orphan: %w", acct, app, id, err))
 		}
 	}
 }
@@ -334,6 +352,7 @@ func (s *Server) orphanConfirmed(ctx context.Context, acct, app, host, id string
 		return true
 	case err != nil:
 		log.Printf("console: run sweep: %s/%s %s: re-read the owning record %s: %v (kept this pass)", acct, app, id, host, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s/%s %s: re-read the owning record %s: %w (kept this pass)", acct, app, id, host, err))
 		return false
 	}
 	return rec.ActiveRun == nil || rec.ActiveRun.ID != id
@@ -352,21 +371,25 @@ func (s *Server) orphanRunEnd(ctx context.Context, acct *Account, app, host, id 
 	res, err := runs.ReadResult(ctx, rel, acct.Sqid, app, id)
 	if err != nil {
 		log.Printf("console: run sweep: %s/%s %s: read orphan result: %v", acct.Sqid, app, id, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s/%s %s: read orphan result: %w", acct.Sqid, app, id, err))
 		return false
 	}
 	if res == nil {
 		last, err := runs.LastChunkSeq(ctx, rel, acct.Sqid, app, id)
 		if err != nil {
 			log.Printf("console: run sweep: %s/%s %s: list orphan chunks: %v", acct.Sqid, app, id, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s/%s %s: list orphan chunks: %w", acct.Sqid, app, id, err))
 			return false
 		}
 		lost := runs.Result{Interrupted: runs.InterruptedLost, LastSeq: last, Ended: now.UTC()}
 		if err := runs.WriteResult(ctx, rel, acct.Sqid, app, id, lost); err != nil {
 			log.Printf("console: run sweep: %s/%s %s: orphan lost result: %v", acct.Sqid, app, id, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s/%s %s: orphan lost result: %w", acct.Sqid, app, id, err))
 			return false
 		}
 		if res, err = runs.ReadResult(ctx, rel, acct.Sqid, app, id); err != nil || res == nil {
 			log.Printf("console: run sweep: %s/%s %s: read orphan result back: %v", acct.Sqid, app, id, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s/%s %s: read orphan result back: %w", acct.Sqid, app, id, cmp.Or(err, os.ErrNotExist)))
 			return false
 		}
 	}
@@ -375,6 +398,7 @@ func (s *Server) orphanRunEnd(ctx context.Context, acct *Account, app, host, id 
 	// bucket refused leaves the run for the next pass.
 	if _, _, err := rel.Get(ctx, runs.AuditedKey(acct.Sqid, app, id)); err != nil {
 		log.Printf("console: run sweep: %s/%s %s: no audit marker yet, delete left for a later pass: %v", acct.Sqid, app, id, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s/%s %s: no audit marker yet, delete left for a later pass: %w", acct.Sqid, app, id, err))
 		return false
 	}
 	return true

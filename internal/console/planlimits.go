@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -26,7 +27,7 @@ func (s *Server) StartPlanLimitsPass(ctx context.Context) {
 	t := time.NewTicker(planLimitsPassInterval)
 	defer t.Stop()
 	for {
-		s.planLimitsPass(ctx, time.Now())
+		_ = s.jobs.Run(ctx, "StartPlanLimitsPass", func(ctx context.Context) error { s.planLimitsPass(ctx, time.Now()); return nil })
 		select {
 		case <-ctx.Done():
 			return
@@ -45,6 +46,7 @@ func (s *Server) planLimitsPass(ctx context.Context, now time.Time) {
 	}
 	if _, err := s.store.EnsureDefaultPlans(cat.DefaultPlan, now); err != nil {
 		log.Printf("console: plan limits: default plans: %v", err)
+		jobFailed(ctx, fmt.Errorf("plan limits: default plans: %w", err))
 		return
 	}
 	// Page by account id: a row that cannot be published (an orphaned
@@ -54,6 +56,7 @@ func (s *Server) planLimitsPass(ctx context.Context, now time.Time) {
 		rows, err := s.store.PlansToPublish(cat.ID(), after, planLimitsPassBatch)
 		if err != nil {
 			log.Printf("console: plan limits: list: %v", err)
+			jobFailed(ctx, fmt.Errorf("plan limits: list: %w", err))
 			return
 		}
 		for _, row := range rows {
@@ -62,6 +65,7 @@ func (s *Server) planLimitsPass(ctx context.Context, now time.Time) {
 			}
 			if err := s.publishAccountLimits(ctx, row, now); err != nil {
 				log.Printf("console: plan limits: %s: %v", row.Sqid, err)
+				jobFailed(ctx, fmt.Errorf("plan limits: %s: %w", row.Sqid, err))
 			}
 			after = row.AccountID
 		}

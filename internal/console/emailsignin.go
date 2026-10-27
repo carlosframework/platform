@@ -273,6 +273,8 @@ func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, addr, keym
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create your session. Please try again.")
 		return
 	}
+	s.noteSeen(addr, now)
+	s.auditSignInRow(addr, created)
 	s.clearCookie(w, authCookie)
 	s.setCookie(w, sessionCookie, raw, int(SessionTTL.Seconds()))
 	if created {

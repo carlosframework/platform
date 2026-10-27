@@ -70,7 +70,7 @@ func (s *Server) StartBillingSyncPass(ctx context.Context) {
 	t := time.NewTicker(billingSyncInterval)
 	defer t.Stop()
 	for {
-		s.billingSyncPass(ctx, time.Now())
+		_ = s.jobs.Run(ctx, "StartBillingSyncPass", func(ctx context.Context) error { s.billingSyncPass(ctx, time.Now()); return nil })
 		select {
 		case <-ctx.Done():
 			return
@@ -90,12 +90,14 @@ func (s *Server) billingSyncPass(ctx context.Context, now time.Time) {
 		page, err := s.store.LiveBillingAccounts(after, billingSyncBatch)
 		if err != nil {
 			log.Printf("console: billing sync pass: %v", err)
+			jobFailed(ctx, fmt.Errorf("billing sync pass: %w", err))
 			return
 		}
 		for _, b := range page {
 			after = b.AccountID
 			if err := s.syncSubscription(ctx, b.Subscription, now); err != nil {
 				log.Printf("console: billing sync pass: account %d: %v", b.AccountID, err)
+				jobFailed(ctx, fmt.Errorf("billing sync pass: account %d: %w", b.AccountID, err))
 			}
 		}
 		if len(page) < billingSyncBatch {
@@ -117,6 +119,7 @@ func (s *Server) billingDiscoveryPass(ctx context.Context, now time.Time) {
 		page, err := s.store.DiscoverableBillingAccounts(now.Add(-billingDiscoveryWindow), after, billingSyncBatch)
 		if err != nil {
 			log.Printf("console: billing discovery: %v", err)
+			jobFailed(ctx, fmt.Errorf("billing discovery: %w", err))
 			return
 		}
 		for _, b := range page {
@@ -142,6 +145,7 @@ func (s *Server) billingDiscoveryPass(ctx context.Context, now time.Time) {
 func (s *Server) discoverCustomer(ctx context.Context, b billingAccount, now time.Time) {
 	if err := s.store.MarkBillingDiscovery(b.AccountID); err != nil {
 		log.Printf("console: billing discovery: account %d: marking: %v; skipped this pass", b.AccountID, err)
+		jobFailed(ctx, fmt.Errorf("billing discovery: account %d: marking: %w; skipped this pass", b.AccountID, err))
 		return
 	}
 	failed := false
@@ -149,17 +153,20 @@ func (s *Server) discoverCustomer(ctx context.Context, b billingAccount, now tim
 	if err != nil {
 		failed = true
 		log.Printf("console: billing discovery: account %d: %v", b.AccountID, err)
+		jobFailed(ctx, fmt.Errorf("billing discovery: account %d: %w", b.AccountID, err))
 	}
 	for _, id := range ids {
 		if err := s.syncSubscription(ctx, id, now); err != nil {
 			failed = true
 			log.Printf("console: billing discovery: account %d: %v", b.AccountID, err)
+			jobFailed(ctx, fmt.Errorf("billing discovery: account %d: %w", b.AccountID, err))
 		}
 	}
 	n, err := s.store.EndBillingDiscovery(b.AccountID, failed, now)
 	if err != nil {
 		// The marker stays down: the next pass tries again.
 		log.Printf("console: billing discovery: account %d: %v", b.AccountID, err)
+		jobFailed(ctx, fmt.Errorf("billing discovery: account %d: %w", b.AccountID, err))
 		return
 	}
 	if !failed {
@@ -173,6 +180,7 @@ func (s *Server) discoverCustomer(ctx context.Context, b billingAccount, now tim
 		if err := s.openBillingProblem(b.AccountID, sqid, "", problemDiscoveryFailing,
 			fmt.Sprintf("discovery of customer %s's subscriptions has failed %d passes in a row; it is retried every hour", b.Customer, n), now); err != nil {
 			log.Printf("console: billing discovery: account %d: %v", b.AccountID, err)
+			jobFailed(ctx, fmt.Errorf("billing discovery: account %d: %w", b.AccountID, err))
 		}
 	}
 }

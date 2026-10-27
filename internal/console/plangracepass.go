@@ -29,7 +29,7 @@ func (s *Server) StartPlanGracePass(ctx context.Context) {
 	t := time.NewTicker(planGracePassInterval)
 	defer t.Stop()
 	for {
-		s.planGracePass(ctx, time.Now())
+		_ = s.jobs.Run(ctx, "StartPlanGracePass", func(ctx context.Context) error { s.planGracePass(ctx, time.Now()); return nil })
 		select {
 		case <-ctx.Done():
 			return
@@ -47,6 +47,7 @@ func (s *Server) planGracePass(ctx context.Context, now time.Time) {
 	accts, err := s.store.Accounts()
 	if err != nil {
 		log.Printf("console: plan grace: accounts: %v", err)
+		jobFailed(ctx, fmt.Errorf("plan grace: accounts: %w", err))
 		return
 	}
 	for i := range accts {
@@ -55,6 +56,7 @@ func (s *Server) planGracePass(ctx context.Context, now time.Time) {
 		}
 		if err := s.planGraceAccount(ctx, &accts[i], now); err != nil {
 			log.Printf("console: plan grace %s: %v", accts[i].Sqid, err)
+			jobFailed(ctx, fmt.Errorf("plan grace %s: %w", accts[i].Sqid, err))
 		}
 	}
 }
@@ -124,10 +126,12 @@ func (s *Server) planGraceAccountLocked(ctx context.Context, acct *Account, now 
 			if c == capStorage {
 				if err := s.convergeStorageDeny(ctx, acct, st, true, now); err != nil {
 					log.Printf("console: plan grace %s: storage stage: %v", acct.Sqid, err)
+					jobFailed(ctx, fmt.Errorf("plan grace %s: storage stage: %w", acct.Sqid, err))
 				}
 			}
 		case errs[c] != nil:
 			log.Printf("console: plan grace %s: %s: %v (row kept)", acct.Sqid, c, errs[c])
+			jobFailed(ctx, fmt.Errorf("plan grace %s: %s: %w (row kept)", acct.Sqid, c, errs[c]))
 			if p := byCap[c]; p != nil {
 				states = append(states, *p)
 			}
@@ -148,11 +152,13 @@ func (s *Server) planGraceAccountLocked(ctx context.Context, acct *Account, now 
 	}
 	if err := s.convergeThrottle(ctx, acct, byState, measuredCaps, offeredCaps, now); err != nil {
 		log.Printf("console: plan grace %s: throttle: %v", acct.Sqid, err)
+		jobFailed(ctx, fmt.Errorf("plan grace %s: throttle: %w", acct.Sqid, err))
 	}
 	if _, measured := measures[capStorage]; !measured && errs[capStorage] == nil {
 		// The plan sets no storage limit: nothing can be over it.
 		if err := s.clearStorageDeny(ctx, acct, now); err != nil {
 			log.Printf("console: plan grace %s: storage clear: %v", acct.Sqid, err)
+			jobFailed(ctx, fmt.Errorf("plan grace %s: storage clear: %w", acct.Sqid, err))
 		}
 	}
 	if s.lapseBeforeConverge != nil {
@@ -162,15 +168,18 @@ func (s *Server) planGraceAccountLocked(ctx context.Context, acct *Account, now 
 	case eligible && inv != nil:
 		if err := s.convergeLapse(ctx, acct, row, l, byState, inv, now); err != nil {
 			log.Printf("console: plan grace %s: lapse: %v", acct.Sqid, err)
+			jobFailed(ctx, fmt.Errorf("plan grace %s: lapse: %w", acct.Sqid, err))
 		}
 	case !eligible:
 		if err := s.clearLapseOff(ctx, acct, row, now); err != nil {
 			log.Printf("console: plan grace %s: lapse clear: %v", acct.Sqid, err)
+			jobFailed(ctx, fmt.Errorf("plan grace %s: lapse clear: %w", acct.Sqid, err))
 		}
 	}
 	if s.cfg.MailProvisioner != nil {
 		if err := s.resumePlanMail(ctx, acct, now); err != nil {
 			log.Printf("console: plan grace %s: mail resume: %v", acct.Sqid, err)
+			jobFailed(ctx, fmt.Errorf("plan grace %s: mail resume: %w", acct.Sqid, err))
 		}
 	}
 	return s.notifyPlanOwners(ctx, acct, states, now)
@@ -228,6 +237,7 @@ func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []c
 		cancel()
 		if err != nil {
 			log.Printf("console: plan grace %s: notice to %s: %v", acct.Sqid, m.Name, err)
+			jobFailed(ctx, fmt.Errorf("plan grace %s: notice to %s: %w", acct.Sqid, m.Name, err))
 			continue
 		}
 		delivered = true

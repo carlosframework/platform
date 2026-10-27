@@ -1,0 +1,299 @@
+package console
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"runtime/debug"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The background job registry: every claim worker (claim_workers.go) wraps
+// each run of its pass in Server.jobs.Run, so the operator pages can say
+// which jobs ran, when, and whether the last run failed. It lives in memory
+// only (spec 3.4: one console process; after a restart a job is Not run yet
+// until its next run). A pass that logs a failure and steps over it calls
+// jobFailed beside the log line, so a run that "succeeded" while it
+// swallowed an error still shows as Failed.
+
+// JobState is a job's last outcome.
+type JobState int
+
+const (
+	JobNotRun JobState = iota
+	JobOK
+	JobFailed
+)
+
+// JobStatus is one job as the registry last saw it. LastRan is when the
+// last run finished; Err is that run's error, "" when it succeeded.
+type JobStatus struct {
+	Name    string
+	State   JobState
+	LastRan time.Time
+	Err     string
+}
+
+// jobEntry is one job's record. configured is false once the worker has
+// returned without ever running: a worker with nothing to do on this
+// deployment (no relay regions, no catalog) is not a job here.
+type jobEntry struct {
+	configured bool
+	running    bool
+	started    time.Time
+	status     JobStatus
+}
+
+// A nil *jobRegistry is usable and records nothing: Run still runs the pass
+// with its panic recovery, and declare, exited and Snapshot are no-ops. A
+// Server built as a bare &Server{...} (older tests) has no registry, and its
+// passes must run exactly as they did before the registry existed.
+type jobRegistry struct {
+	now  func() time.Time
+	mu   sync.Mutex
+	jobs map[string]*jobEntry
+}
+
+func newJobRegistry(now func() time.Time) *jobRegistry {
+	if now == nil {
+		now = time.Now
+	}
+	return &jobRegistry{now: now, jobs: map[string]*jobEntry{}}
+}
+
+// entry is name's record, made on first sight. j.mu is held.
+func (j *jobRegistry) entry(name string) *jobEntry {
+	e, ok := j.jobs[name]
+	if !ok {
+		e = &jobEntry{configured: true, status: JobStatus{Name: name}}
+		j.jobs[name] = e
+	}
+	return e
+}
+
+// declare names a job the console runs; it is Not run yet until its first
+// run finishes.
+func (j *jobRegistry) declare(name string) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.entry(name)
+}
+
+// exited records that name's worker returned. A job that never recorded a
+// run is marked not configured and drops out of Snapshot; one that ran
+// keeps its last outcome.
+func (j *jobRegistry) exited(name string) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	e, ok := j.jobs[name]
+	if !ok {
+		return
+	}
+	e.running = false
+	if e.status.State == JobNotRun {
+		e.configured = false
+	}
+}
+
+// jobRun is the handle one run carries on its context, where jobFailed
+// finds it. A pass may fan out (the mail push sends per app in parallel),
+// hence the lock.
+type jobRun struct {
+	mu  sync.Mutex
+	err error
+}
+
+type jobRunKey struct{}
+
+// Run runs one pass of the job name: it records the start, runs pass with a
+// run handle on ctx, and records the finish with pass's error, else the
+// first error jobFailed recorded during the run. It returns pass's own
+// error, so the worker's loop logs exactly what it logged before; the
+// failures jobFailed recorded were logged where they happened.
+//
+// An undeclared name is recorded too: a typo must never panic, since a
+// panic in a pass goroutine would take the console down
+// (TestEveryWorkerReportsItsRuns keeps the names right). A pass that panics
+// is recovered here: the panic is logged with its stack, the run is Failed
+// with "panic: <value>" and that error is returned, so the worker carries on
+// to its next run and the console keeps serving. On a nil registry the pass
+// runs the same way, recovered, and nothing is recorded.
+func (j *jobRegistry) Run(ctx context.Context, name string, pass func(context.Context) error) error {
+	if j == nil {
+		return runRecovered(ctx, name, pass)
+	}
+	j.mu.Lock()
+	e := j.entry(name)
+	e.configured = true
+	e.running = true
+	e.started = j.now()
+	j.mu.Unlock()
+
+	run := &jobRun{}
+	err := runRecovered(context.WithValue(ctx, jobRunKey{}, run), name, pass)
+
+	recorded := err
+	if recorded == nil {
+		run.mu.Lock()
+		recorded = run.err
+		run.mu.Unlock()
+	}
+	j.mu.Lock()
+	e = j.entry(name)
+	e.configured = true
+	e.running = false
+	e.status.LastRan = j.now()
+	if recorded != nil {
+		e.status.State = JobFailed
+		e.status.Err = recorded.Error()
+	} else {
+		e.status.State = JobOK
+		e.status.Err = ""
+	}
+	j.mu.Unlock()
+	return err
+}
+
+// runRecovered runs pass, turning a panic into an error.
+func runRecovered(ctx context.Context, name string, pass func(context.Context) error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("console: job %s: panic: %v\n%s", name, p, debug.Stack())
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return pass(ctx)
+}
+
+// jobFailed records err on the run ctx carries, if it is the run's first
+// failure. It is a no-op with no run on ctx (a door calling a pass's helper
+// directly) or a nil error.
+func jobFailed(ctx context.Context, err error) {
+	if err == nil || ctx == nil {
+		return
+	}
+	run, ok := ctx.Value(jobRunKey{}).(*jobRun)
+	if !ok || run == nil {
+		return
+	}
+	run.mu.Lock()
+	if run.err == nil {
+		run.err = err
+	}
+	run.mu.Unlock()
+}
+
+// Snapshot is every configured job, sorted by name.
+// A nil registry has none.
+func (j *jobRegistry) Snapshot() []JobStatus {
+	if j == nil {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	out := make([]JobStatus, 0, len(j.jobs))
+	for _, e := range j.jobs {
+		if e.configured {
+			out = append(out, e.status)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	return out
+}
+
+// jobLabels names each worker on the operator pages (copy record OPS-83 to
+// OPS-102 and OPS-149 to OPS-153), keyed by its claim worker name.
+var jobLabels = map[string]string{
+	"StartHostReports":              "Host reports",
+	"StartAlertWatcher":             "Alert checks",
+	"StartGeoipJobs":                "Location data",
+	"PublishMovesConsole":           "Move records",
+	"StartClaimRecoveryPass":        "Claim recovery",
+	"StartEconomicsPass":            "Economics",
+	"StartInfraPass":                "Architecture",
+	"StartScanPass":                 "Virus scan",
+	"StartScanDrain":                "Scan queue",
+	"StartExpiryPass":               "Temporary app expiry",
+	"StartPlanLimitsPass":           "Plan limits",
+	"StartPlanGracePass":            "Plan grace",
+	"PublishPlansMarker":            "Plan switch for boxes",
+	"StartRunSweep":                 "Run cleanup",
+	"StartSeedsPass":                "Seed cleanup",
+	"StartRelay":                    "Connection relay",
+	"StartMailEventPush":            "Email events",
+	"StartDoorKeyResign":            "Door keys",
+	"ReportApexSquats":              "Apex names",
+	"LogPlacementDiscrepancies":     "Placement",
+	"StartBillingSyncPass":          "Billing sync",
+	"StartLifetimesCutoverWatch":    "Lifetime switch check",
+	"StartLifetimeRecoveryPass":     "Lifetime recovery",
+	"StartIncarnationMigrationPass": "Incarnation migration",
+	"StartEgressReport":             "Outbound transfer report",
+}
+
+// The job status words (OPS-80 to OPS-82).
+const (
+	jobWordOK     = "OK"
+	jobWordFailed = "Failed"
+	jobWordNotRun = "Not run yet"
+)
+
+// jobNoteRunes caps a job's note: the first line of a long error is still
+// one line in the table.
+const jobNoteRunes = 160
+
+// opJobRow is op_jobs's data: one job's label, status pill, last finish and
+// the first line of its last error.
+type opJobRow struct {
+	Label   string
+	Status  opPill
+	LastRan time.Time
+	Note    string
+}
+
+// opJobRows is snap as the jobs table's rows, sorted by label. A name with
+// no label (never in production: TestEveryWorkerReportsItsRuns) shows as
+// itself.
+func opJobRows(snap []JobStatus) []opJobRow {
+	rows := make([]opJobRow, 0, len(snap))
+	for _, st := range snap {
+		label, ok := jobLabels[st.Name]
+		if !ok {
+			label = st.Name
+		}
+		row := opJobRow{Label: label, LastRan: st.LastRan}
+		switch st.State {
+		case JobOK:
+			row.Status = opPill{Label: jobWordOK, Tone: "positive"}
+		case JobFailed:
+			row.Status = opPill{Label: jobWordFailed, Tone: "negative"}
+			row.Note = jobNote(st.Err)
+		default:
+			row.Status = opPill{Label: jobWordNotRun, Tone: "neutral"}
+		}
+		rows = append(rows, row)
+	}
+	sort.SliceStable(rows, func(a, b int) bool { return rows[a].Label < rows[b].Label })
+	return rows
+}
+
+// jobNote is an error's first line, trimmed, capped at jobNoteRunes runes
+// with the last one an ellipsis. The template escapes it.
+func jobNote(err string) string {
+	line, _, _ := strings.Cut(err, "\n")
+	line = strings.TrimSpace(line)
+	r := []rune(line)
+	if len(r) > jobNoteRunes {
+		line = string(r[:jobNoteRunes-1]) + "…"
+	}
+	return line
+}

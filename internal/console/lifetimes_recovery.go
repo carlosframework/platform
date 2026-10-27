@@ -40,7 +40,7 @@ func (s *Server) StartLifetimeRecoveryPass(ctx context.Context) {
 // It reports whether the pass ran.
 func (s *Server) lifetimeRecoveryIteration(ctx context.Context) bool {
 	return s.lifetimesIteration(ctx, "lifetime recovery", true, true, func(ctx context.Context) {
-		if err := s.recoverLifetimes(ctx); err != nil {
+		if err := s.jobs.Run(ctx, "StartLifetimeRecoveryPass", s.recoverLifetimes); err != nil {
 			log.Printf("console: lifetime recovery pass: %v", err)
 		}
 	})
@@ -107,6 +107,7 @@ func (s *Server) recoverOrphanLocked(ctx context.Context, r Retirement) {
 	obs, err := s.classifyLocked(ctx, r.Account, r.App, r.Host)
 	if err != nil {
 		s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s stays pending: %v", r.OpID, r.Host, err)
+		jobFailed(ctx, fmt.Errorf("lifetime recovery: retirement %s of %s stays pending: %w", r.OpID, r.Host, err))
 		return
 	}
 	slot := obs.Slot
@@ -116,13 +117,14 @@ func (s *Server) recoverOrphanLocked(ctx context.Context, r Retirement) {
 	retired := owned && slot.Incarnation == r.Incarnation && slot.State == provision.SlotRetired
 	switch {
 	case succ:
-		_ = s.settleRetirement(r, lifetimeVoid, nil)
+		_ = s.settleRetirement(ctx, r, lifetimeVoid, nil)
 	case retired:
 		if err := s.deleteUnderRetiredSlot(ctx, r, true); err != nil {
 			s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s: remove the body under the retired slot: %v (pending)", r.OpID, r.Host, err)
+			jobFailed(ctx, fmt.Errorf("lifetime recovery: retirement %s of %s: remove the body under the retired slot: %w (pending)", r.OpID, r.Host, err))
 			return
 		}
-		_ = s.settleRetirement(r, lifetimeCommitted, nil)
+		_ = s.settleRetirement(ctx, r, lifetimeCommitted, nil)
 	case pred:
 		_ = s.orphanStepsLocked(ctx, r)
 	default:
@@ -162,16 +164,18 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 		obs, err := s.classifyLocked(ctx, a.Account, a.App, a.Host)
 		if err != nil {
 			s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s stays pending: %v", a.OpID, a.Host, err)
+			jobFailed(ctx, fmt.Errorf("lifetime recovery: allocation %s of %s stays pending: %w", a.OpID, a.Host, err))
 			return
 		}
 		slot := obs.Slot
 		if allocationSuperseded(slot, a) {
-			_ = s.settleAllocation(a, lifetimeSuperseded, nil)
+			_ = s.settleAllocation(ctx, a, lifetimeSuperseded, nil)
 			return
 		}
 		alive, err := s.allocationAppAlive(ctx, a)
 		if err != nil {
 			s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: read the app: %v (pending)", a.OpID, a.Host, err)
+			jobFailed(ctx, fmt.Errorf("lifetime recovery: allocation %s of %s: read the app: %w (pending)", a.OpID, a.Host, err))
 			return
 		}
 		ours := allocationOwnsSlot(slot, a)
@@ -179,10 +183,11 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 			if ours {
 				if err := s.retireSlotOrphanLocked(ctx, a.Host, slot, obs.SlotETag, a.OpID); err != nil && !errors.Is(err, errLifetimeSettling) {
 					s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: cancel it: %v", a.OpID, a.Host, err)
+					jobFailed(ctx, fmt.Errorf("lifetime recovery: allocation %s of %s: cancel it: %w", a.OpID, a.Host, err))
 				}
 				return
 			}
-			_ = s.settleAllocation(a, lifetimeVoid, nil)
+			_ = s.settleAllocation(ctx, a, lifetimeVoid, nil)
 			return
 		}
 		switch {
@@ -190,7 +195,7 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
 				return
 			}
-			_ = s.settleAllocation(a, lifetimeCommitted, nil)
+			_ = s.settleAllocation(ctx, a, lifetimeCommitted, nil)
 			return
 		case ours && obs.Present:
 			if err := s.allocCleanLocked(ctx, a, obs.ETag, createPlan{}); err != nil {

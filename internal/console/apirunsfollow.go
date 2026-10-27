@@ -393,6 +393,7 @@ func (s *Server) auditRunEnd(ctx context.Context, acct *Account, app, host, id, 
 	if _, err := s.cfg.Releases.Put(ctx, runs.AuditedKey(acct.Sqid, app, id), []byte(outcome), ""); err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {
 			log.Printf("console: api run %s/%s/%s %s: audit marker: %v", acct.Sqid, app, host, id, err)
+			jobFailed(ctx, fmt.Errorf("api run %s/%s/%s %s: audit marker: %w", acct.Sqid, app, host, id, err))
 		}
 		return // written already, or the bucket refused: either way not twice
 	}

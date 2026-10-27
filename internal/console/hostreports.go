@@ -78,12 +78,15 @@ func (s *Server) StartHostReports(ctx context.Context) {
 func (s *Server) runHostReports(ctx context.Context, ticks <-chan time.Time) {
 	collisionLogged := false
 	for {
-		report, err := s.localHostReport(ctx)
-		if err == nil {
-			key := "status/consoles/" + s.cfg.HostConsoleID + ".json"
-			raw, _ := json.Marshal(report)
-			err = putHostReport(ctx, s.cfg.Releases, key, raw)
-		}
+		err := s.jobs.Run(ctx, "StartHostReports", func(ctx context.Context) error {
+			report, err := s.localHostReport(ctx)
+			if err == nil {
+				key := "status/consoles/" + s.cfg.HostConsoleID + ".json"
+				raw, _ := json.Marshal(report)
+				err = putHostReport(ctx, s.cfg.Releases, key, raw)
+			}
+			return err
+		})
 		if len(s.cfg.Key) != 0 {
 			d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: s.cfg.ReleasePub, Bucket: s.cfg.Bucket}
 			if o, e := d.Read(ctx); e == nil {

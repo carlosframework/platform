@@ -147,6 +147,7 @@ func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, 
 		case state != lifetimeCommitted:
 			if err != nil && !errors.Is(err, errLifetimePending) && !errors.Is(err, errLifetimeSettling) {
 				log.Printf("console: lifetimes: retire %s: migrate it first: %v", key, err)
+				jobFailed(ctx, fmt.Errorf("lifetimes: retire %s: migrate it first: %w", key, err))
 			}
 			return errLifetimeSettling
 		}
@@ -235,12 +236,24 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 	logf := func(format string, args ...any) {
 		log.Printf("console: lifetimes: retirement %s (%s) of %s: "+format, append([]any{r.OpID, r.Kind, r.Host}, args...)...)
 	}
+	// pending is a failed read or write: logged as before, and the failure
+	// of the run it is in (jobs.go), so a recovery pass that leaves the
+	// retirement pending is not OK. The next pass retries it.
+	pending := func(step string, err error) error {
+		if step == "" {
+			logf("%v (pending)", err)
+			jobFailed(ctx, fmt.Errorf("lifetimes: retirement %s of %s: %w", r.OpID, r.Host, err))
+		} else {
+			logf("%s: %v (pending)", step, err)
+			jobFailed(ctx, fmt.Errorf("lifetimes: retirement %s of %s: %s: %w", r.OpID, r.Host, step, err))
+		}
+		return errLifetimePending
+	}
 	ctx = provision.WithLifetimes(ctx, s.judge)
 	for round := 0; round < retireRounds; round++ {
 		obs, err := s.classifyLocked(ctx, r.Account, r.App, r.Host)
 		if err != nil {
-			logf("%v (pending)", err)
-			return errLifetimePending
+			return pending("", err)
 		}
 		slot := obs.Slot
 		owned := slotOwnedBy(slot, r.Account, r.App)
@@ -249,15 +262,14 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 		retired := slot != nil && owned && slot.Incarnation == r.Incarnation && slot.State == provision.SlotRetired
 		switch {
 		case succ:
-			return s.settleRetirement(r, lifetimeVoid, nil)
+			return s.settleRetirement(ctx, r, lifetimeVoid, nil)
 		case retired:
 			if obs.Present {
 				if err := s.deleteUnderRetiredSlot(ctx, r, true); err != nil {
-					logf("remove the body under the retired slot: %v (pending)", err)
-					return errLifetimePending
+					return pending("remove the body under the retired slot", err)
 				}
 			}
-			return s.settleRetirement(r, lifetimeCommitted, nil)
+			return s.settleRetirement(ctx, r, lifetimeCommitted, nil)
 		case !pred:
 			s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetimes: retirement %s of %s: the slot is neither its own nor a successor (%+v); it stays pending", r.OpID, r.Host, slot)
 			return errLifetimePending
@@ -281,12 +293,10 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 			}
 		case obs.Verdict == provision.LifetimeCorrupt:
 			if err := s.quarantineCopy(ctx, r.Account, r.App, r.Host, obs.Raw, obs.ETag); err != nil {
-				logf("quarantine the corrupt body: %v (pending)", err)
-				return errLifetimePending
+				return pending("quarantine the corrupt body", err)
 			}
 			if err := s.store.ConvertRetirementKind(r.OpID, retireCleanup, obs.ETag); err != nil {
-				logf("convert to a cleanup: %v (pending)", err)
-				return errLifetimePending
+				return pending("convert to a cleanup", err)
 			}
 			r.Kind, r.RecordETag = retireCleanup, obs.ETag
 		case rec.Retired && rec.Incarnation == r.Incarnation:
@@ -308,13 +318,11 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 			// N1: the exact bytes captured become their tombstone.
 			tomb, err := provision.TombstoneBody(obs.Raw)
 			if err != nil {
-				logf("the tombstone of %s: %v (pending)", key, err)
-				return errLifetimePending
+				return pending("the tombstone of "+key, err)
 			}
 			_, _, err = provision.WriteRecord(provision.WithRecordSequence(ctx), s.cfg.Releases, key, obs.Raw, tomb, obs.ETag)
 			if err != nil && !errors.Is(err, release.ErrCASConflict) {
-				logf("write the tombstone: %v (pending)", err)
-				return errLifetimePending
+				return pending("write the tombstone", err)
 			}
 			// Landed or lost: on from what is there now.
 		default:
@@ -340,9 +348,10 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 func (s *Server) retireSlotStep(ctx context.Context, r Retirement, logf func(string, ...any)) (bool, error) {
 	switch disp, err := s.retireSlotLocked(ctx, r); disp {
 	case slotSuperseded:
-		return true, s.settleRetirement(r, lifetimeVoid, nil)
+		return true, s.settleRetirement(ctx, r, lifetimeVoid, nil)
 	case slotUnreadable:
 		logf("retire the slot: %v (pending)", err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: retirement %s of %s: retire the slot: %w", r.OpID, r.Host, err))
 		return true, errLifetimePending
 	}
 	return false, nil

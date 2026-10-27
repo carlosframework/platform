@@ -174,6 +174,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
+	s.auditAccountDeleted(acct, addr)
 	s.setFlash(w, "ok", "Deleted “"+acct.Name+"”.")
 	s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
 }

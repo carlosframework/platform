@@ -53,7 +53,7 @@ func (s *Server) StartInfraPass(ctx context.Context) {
 	t := time.NewTicker(infraPassInterval)
 	defer t.Stop()
 	for {
-		if err := s.infraPass(ctx); err != nil {
+		if err := s.jobs.Run(ctx, "StartInfraPass", s.infraPass); err != nil {
 			if errors.Is(err, errInfraDisabled) {
 				return // permanent for the process — nothing left to tick for
 			}
@@ -92,6 +92,7 @@ func (s *Server) resolveInventory(ctx context.Context) (infraview.Inventory, err
 			// Anything else means this process cannot build a provider at
 			// all, which is equally permanent for this process.
 			log.Printf("console: infra inventory unavailable: %v", err)
+			jobFailed(ctx, fmt.Errorf("infra inventory unavailable: %w", err))
 			s.infraDisabled.Store(true)
 			return
 		}

@@ -633,7 +633,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Plans 6a's billing state (billingstore.go), for the same reason.
-	return s.migrateBilling()
+	if err := s.migrateBilling(); err != nil {
+		return err
+	}
+	// The operator pages' column and indexes (opstore.go), for the same reason.
+	return s.migrateOperatorPages()
 }
 
 // mailCountsBackfillVersion is the user_version this migration stamps. The

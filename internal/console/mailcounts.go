@@ -208,6 +208,7 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 	}
 	if a, err := s.store.AccountBySqid(acct); err != nil {
 		log.Printf("console: mail resume audit: resolving account %s: %v", acct, err)
+		jobFailed(ctx, fmt.Errorf("mail resume audit: resolving account %s: %w", acct, err))
 	} else if a != nil {
 		s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: daily cap pause cleared on the UTC day roll", mailAuditSubject(app, sender)))
 	}

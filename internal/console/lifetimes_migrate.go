@@ -151,12 +151,25 @@ func migrationPending() (*provision.Record, []byte, string, string, error) {
 
 // settleMigration moves m to a terminal state: done when written,
 // errLifetimePending when not.
-func (s *Server) settleMigration(m Migration, state string, done error) (*provision.Record, []byte, string, string, error) {
+func (s *Server) settleMigration(ctx context.Context, m Migration, state string, done error) (*provision.Record, []byte, string, string, error) {
 	if err := s.store.SetMigrationState(m.OpID, state); err != nil {
 		log.Printf("console: lifetimes: migration %s of %s: mark %s: %v (pending)", m.OpID, m.Host, state, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: migration %s of %s: mark %s: %w (pending)", m.OpID, m.Host, state, err))
 		return migrationPending()
 	}
 	return nil, nil, "", state, done
+}
+
+// migrationJobFailed fails the run ctx carries (jobFailed) when a
+// migration step's log line carries an error. A line with no error (the
+// record is unreadable, or superseded) is a state, not a failure.
+func migrationJobFailed(ctx context.Context, m Migration, args []any) {
+	for _, a := range args {
+		if err, ok := a.(error); ok && err != nil {
+			jobFailed(ctx, fmt.Errorf("lifetimes: migration %s of %s: %w", m.OpID, m.Host, err))
+			return
+		}
+	}
 }
 
 // migrationStepsLocked is the dispatcher loop: classify, dispatch, act, and
@@ -165,6 +178,7 @@ func (s *Server) migrationStepsLocked(ctx context.Context, m Migration) (*provis
 	key := provision.RecordKey(m.Account, m.App, m.Host)
 	logf := func(format string, args ...any) {
 		log.Printf("console: lifetimes: migration %s of %s: "+format, append([]any{m.OpID, m.Host}, args...)...)
+		migrationJobFailed(ctx, m, args)
 	}
 	marks := 0
 	for round := 0; round < migrationRounds; round++ {
@@ -229,13 +243,14 @@ func (s *Server) migrationStepsLocked(ctx context.Context, m Migration) (*provis
 				logf("remove the corrupt body: %v (pending)", err)
 				return migrationPending()
 			}
-			return s.settleMigration(m, lifetimeSuperseded, nil)
+			return s.settleMigration(ctx, m, lifetimeSuperseded, nil)
 		case migrateSupersede:
 			if !obs.Present {
-				return s.settleMigration(m, lifetimeSuperseded, nil)
+				return s.settleMigration(ctx, m, lifetimeSuperseded, nil)
 			}
 			if obs.Verdict == provision.LifetimeCorrupt {
 				s.lifetimeLogHourly("migration-corrupt "+m.OpID, "console: lifetimes: migration %s: the body at %s is corrupt under a slot and needs operator attention", m.OpID, key)
+				jobFailed(ctx, fmt.Errorf("lifetimes: migration %s: the body at %s is corrupt under a slot and needs operator attention", m.OpID, key))
 			}
 			_, redispatch, err := s.terminateFenced(ctx, m.Account, m.App, m.Host, fenceOwner{MarkerID: m.OpID}, func() error {
 				return s.store.SetMigrationState(m.OpID, lifetimeSuperseded)
@@ -281,6 +296,7 @@ func (s *Server) migrationFinishLocked(ctx context.Context, m Migration, obs pro
 	key := provision.RecordKey(m.Account, m.App, m.Host)
 	logf := func(format string, args ...any) {
 		log.Printf("console: lifetimes: migration %s of %s: "+format, append([]any{m.OpID, m.Host}, args...)...)
+		migrationJobFailed(ctx, m, args)
 	}
 	if m.MarkedETag != obs.ETag {
 		if err := s.store.SetMigrationMarkedETag(m.OpID, obs.ETag); err != nil {
@@ -306,7 +322,7 @@ func (s *Server) migrationFinishLocked(ctx context.Context, m Migration, obs pro
 				// Another lifetime took the hostname: under its slot the
 				// marked record is stale, and no write of ours is left.
 				logf("the slot is %+v, not this migration's (superseded)", slot)
-				return s.settleMigration(m, lifetimeSuperseded, nil)
+				return s.settleMigration(ctx, m, lifetimeSuperseded, nil)
 			}
 		} else if err != nil {
 			logf("write the slot: %v (pending)", err)
@@ -437,8 +453,11 @@ func (s *Server) incarnationMigrationPass(ctx context.Context) (ran bool, attemp
 		return false, 0
 	}
 	ran = s.lifetimesIteration(ctx, "incarnation migration", true, true, func(ctx context.Context) {
-		var err error
-		if attempted, err = s.migratePreLifetimeRecords(ctx); err != nil {
+		if err := s.jobs.Run(ctx, "StartIncarnationMigrationPass", func(ctx context.Context) error {
+			var err error
+			attempted, err = s.migratePreLifetimeRecords(ctx)
+			return err
+		}); err != nil {
 			log.Printf("console: incarnation migration pass: %v", err)
 		}
 	})
@@ -486,6 +505,7 @@ func (s *Server) migratePreLifetimeRecords(ctx context.Context) (int, error) {
 			_, _, _, state, err := s.migrateHostLifetimeLocked(ctx, rec.Account, rec.App, rec.Host, "")
 			if err != nil || state != lifetimeCommitted {
 				log.Printf("console: incarnation migration pass: %s/%s/%s: %s %v", rec.Account, rec.App, rec.Host, state, err)
+				jobFailed(ctx, fmt.Errorf("incarnation migration pass: %s/%s/%s: %s %v", rec.Account, rec.App, rec.Host, state, err))
 			}
 			return nil
 		})

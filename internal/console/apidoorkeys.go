@@ -331,6 +331,7 @@ func (s *Server) resignDoorKeys(ctx context.Context) {
 	apps, err := s.store.DoorKeyApps()
 	if err != nil {
 		log.Printf("console: door keys re-sign: %v", err)
+		jobFailed(ctx, fmt.Errorf("door keys re-sign: %w", err))
 		return
 	}
 	for _, a := range apps {
@@ -339,6 +340,7 @@ func (s *Server) resignDoorKeys(ctx context.Context) {
 		cancel()
 		if err != nil {
 			log.Printf("console: door keys re-sign %s/%s: %v", a.Sqid, a.App, err)
+			jobFailed(ctx, fmt.Errorf("door keys re-sign %s/%s: %w", a.Sqid, a.App, err))
 		}
 	}
 }
@@ -355,8 +357,11 @@ func (s *Server) StartDoorKeyResign(ctx context.Context) {
 	t := time.NewTicker(doorKeyResignEvery)
 	defer t.Stop()
 	for {
-		s.resignDoorKeys(ctx)
-		s.resignAppPolicies(ctx)
+		_ = s.jobs.Run(ctx, "StartDoorKeyResign", func(ctx context.Context) error {
+			s.resignDoorKeys(ctx)
+			s.resignAppPolicies(ctx)
+			return nil
+		})
 		select {
 		case <-ctx.Done():
 			return

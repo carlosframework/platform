@@ -1,0 +1,82 @@
+{{/* The dashboard (/fleet, opdashboard.go): the approved mockup top to
+     bottom. The callout, the headline band, the new-people chart, newest
+     people, latest activity, boxes and background jobs. Every number and
+     word computed in Go arrives in .Dash. */}}
+{{define "ops_dashboard"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title (printf "Who uses %s, what they do, and whether everything is running." .Brand))}}
+{{with .Dash}}
+<div rst-callout rst-tone="{{.Tone}}">
+  <span rst-callout-ic aria-hidden="true">{{icon .Icon}}</span>
+  <div rst-callout-body>
+    <strong>{{.Title}}</strong>
+    {{- if .Attention}}
+    <ul co-attention>
+      {{- range .Attention}}
+      <li>{{.Lead}}{{with .Code}}<code>{{.}}</code>{{end}}{{.Tail}}{{if .Href}} <a href="{{.Href}}">{{.Link}}</a>{{end}}</li>
+      {{- end}}
+    </ul>
+    {{- end}}
+  </div>
+</div>
+{{with .Stats}}
+<div rst-stats rst-card>
+  {{- range .}}
+  {{template "op_stat" .}}
+  {{- end}}
+</div>
+{{end}}
+<div rst-box-head><h2>New people, last 30 days</h2></div>
+<div rst-card>
+{{- if .Bars}}
+  <div co-bars aria-hidden="true">
+    {{- range .Bars}}<span co-bar co-h="{{.H}}"></span>{{end}}
+  </div>
+  <div co-bars-axis aria-hidden="true"><span>{{(index .Bars 0).Day.Format "2 Jan"}}</span><span>Today</span></div>
+  <table class="rst-sr-only">
+    <caption>New people each day, last 30 days</caption>
+    <tr><th scope="col">Day</th><th scope="col">New people</th></tr>
+    {{- range .Bars}}
+    <tr><td>{{.Day.Format "2 Jan"}}</td><td>{{.N}}</td></tr>
+    {{- end}}
+  </table>
+{{- end}}
+</div>
+
+<div rst-box-head><h2>Newest people</h2><a rst-btn="ghost" href="/fleet/people">All people</a></div>
+{{if .Newest}}
+<div rst-card co-cols="people">
+  <div rst-lrow="head"><span>Person</span><span>Account</span><span>Joined</span><span>Apps</span></div>
+  {{- range .Newest}}
+  <div rst-lrow><span class="rst-nm">{{.Address}}</span>{{if .FirstAccount}}<span>{{.FirstAccount}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span class="rst-cell-mut" title="{{fmtTime .Joined}}">{{ago .Joined}}</span><span>{{opnum .Apps}}</span></div>
+  {{- end}}
+</div>
+{{else}}{{template "op_empty" (opEmpty "" "No one has signed up yet.")}}{{end}}
+
+<div rst-box-head><h2>Latest activity</h2><a rst-btn="ghost" href="/fleet/activity">All activity</a></div>
+{{if .Activity}}
+<div rst-card co-cols="activity">
+  <div rst-lrow="head"><span>When</span><span>Who</span><span>What</span><span>App</span></div>
+  {{- range .Activity}}
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span><span>{{.Address}}</span><span>{{.Detail}}</span>{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  {{- end}}
+</div>
+{{else}}{{template "op_empty" (opEmpty "" "Nothing has happened yet.")}}{{end}}
+{{end}}
+{{template "ops_dashboard_boxes" .Dash}}
+{{template "op_jobs" .Dash.Jobs}}
+{{template "op_bottom" .}}{{end}}
+
+{{/* The dashboard's Boxes section (data *dashView): one row per box, its
+     status, region, memory in use as a meter, and when it last reported;
+     OPS-154 instead when the box reports could not be listed, and above
+     the rows read when some could not be read. */}}
+{{define "ops_dashboard_boxes"}}<div rst-box-head><h2>Boxes</h2><a rst-btn="ghost" href="/fleet/boxes">All boxes</a></div>
+{{if .HostsUnread}}{{template "op_empty" (opEmpty "" .HostsUnread)}}{{end}}
+{{if .Boxes}}
+<div rst-card co-cols="boxes">
+  <div rst-lrow="head"><span>Box</span><span>Status</span><span>Region</span><span>Load</span><span>Last report</span></div>
+  {{- range .Boxes}}
+  <div rst-lrow><a class="rst-nm" href="/fleet/boxes#box-{{.Label}}">{{.Label}}</a><span>{{template "op_status" .Status}}</span>{{if eq .Region .Unknown}}<span class="rst-cell-mut">{{.Region}}</span>{{else}}<span>{{.Region}}</span>{{end}}{{with .Meter}}{{template "op_meter" .}}{{else}}<span class="rst-cell-mut">{{.Unknown}}</span>{{end}}{{if .LastSeen.IsZero}}<span class="rst-cell-mut">{{.Unknown}}</span>{{else}}<span class="rst-cell-mut" title="{{fmtTime .LastSeen}}">{{ago .LastSeen}}</span>{{end}}</div>
+  {{- end}}
+</div>
+{{else if not .HostsUnread}}{{template "op_empty" (opEmpty "" "No box has published a reading yet.")}}{{end}}{{end}}

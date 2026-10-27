@@ -256,7 +256,7 @@ func TestArchitectureDrawsBothEstates(t *testing.T) {
 	// estate. That is what makes the page scroll down instead of across, so
 	// a page that had quietly gone back to one picture per estate would draw
 	// the same content and be the bug this shape exists to fix.
-	bands := strings.Count(body, `<h4 class="archband">`)
+	bands := strings.Count(body, `<h4 co-band>`)
 	if bands < 2 {
 		t.Fatalf("page draws %d bands — a page back to one picture per estate is the bug this shape exists to fix:\n%s", bands, body)
 	}
@@ -422,21 +422,21 @@ func TestArchitectureBoxCardShowsEstateAndDrift(t *testing.T) {
 		t.Fatalf("= %d, want 200", st)
 	}
 	for _, want := range []string{
-		"ada-stargazing",             // the card is there at all
-		"eu-west-1",                  // region
-		"t4g.medium",                 // discovered instance type
-		"running",                    // discovered state
-		"2 cores",                    // rate-card cores (spec §7: cores/memory)
-		"4 GB",                       // rate-card memory
-		"40 GB disk",                 // discovered disk
-		"/mo",                        // rate-card price
-		"<code>kass</code>",          // the app, joined through the registry
-		"static 2",                   // fleet counts
-		"resident 1",                 //
-		"<code>v9.9.9-test</code>",   // the release the box reports
-		"chip chip-stale",            // drift wears the fact-to-watch chip
-		"rate card says 30 GB of EB", // and says what disagrees
-		"the estate has 40 GB",       //
+		"ada-stargazing",                       // the card is there at all
+		"eu-west-1",                            // region
+		"t4g.medium",                           // discovered instance type
+		"running",                              // discovered state
+		"2 cores",                              // rate-card cores (spec §7: cores/memory)
+		"4 GB",                                 // rate-card memory
+		"40 GB disk",                           // discovered disk
+		"/mo",                                  // rate-card price
+		"<code>kass</code>",                    // the app, joined through the registry
+		"static 2",                             // fleet counts
+		"resident 1",                           //
+		"<code>v9.9.9-test</code>",             // the release the box reports
+		`<span rst-status rst-tone="warning">`, // drift wears the fact-to-watch pill
+		"rate card says 30 GB of EB",           // and says what disagrees
+		"the estate has 40 GB",                 //
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("box card is missing %q in:\n%s", want, body)

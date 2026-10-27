@@ -150,7 +150,7 @@ func TestEconomicsPageMTDShowsProjection(t *testing.T) {
 	// are exactly the one account's own numbers: revenue 200, cost 100,
 	// profit 100 — easy to hand-check economics.Project's daysInMonth/10
 	// scale-up against.
-	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	p := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view}
 	var buf bytes.Buffer
 	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
 		t.Fatalf("render economics: %v", err)
@@ -181,7 +181,7 @@ func TestEconomicsPageMTDShowsProjection(t *testing.T) {
 		PeriodDays:  7,
 		Accounts:    []economics.AccountEconomics{{Account: fixtureAcct, CostUSD: 100, RevenueUSD: 200}},
 	}
-	p7d := page{Title: "Fleet economics", CSRF: "tok", Economics: view7d}
+	p7d := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view7d}
 	var buf7d bytes.Buffer
 	if err := templates.ExecuteTemplate(&buf7d, "economics", p7d); err != nil {
 		t.Fatalf("render economics (7d): %v", err)
@@ -398,8 +398,8 @@ func TestEconomicsAccountsPageContent(t *testing.T) {
 	}
 	for _, want := range []string{
 		fixtureAcct,
-		">2.00<",                             // the egress-GB meter cell (2e9 bytes seeded)
-		`class="chip chip-freetier-partial"`, // the free-tier chip, this fixture's position
+		">2.00<", // the egress-GB meter cell (2e9 bytes seeded)
+		`<span rst-status rst-tone="neutral">partial</span>`, // the free-tier pill, this fixture's position
 		`id="econ-data"`,
 	} {
 		if !strings.Contains(body, want) {
@@ -429,8 +429,8 @@ func TestEconomicsAccountsPageRendersPooledChip(t *testing.T) {
 		t.Fatalf("/fleet/economics/accounts = %d, want 200:\n%s", status, body)
 	}
 	for _, want := range []string{
-		`class="chip chip-freetier-pooled"`, // the row's own free-tier chip
-		">pooled 1<",                        // the header filter chip, count 1
+		`<span rst-status rst-tone="neutral">pooled</span>`, // the row's own free-tier pill
+		">pooled 1<", // the header filter chip, count 1
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/fleet/economics/accounts missing %q in:\n%s", want, body)
@@ -560,7 +560,7 @@ func TestEconomicsAccountsPageShowsAccountName(t *testing.T) {
 			t.Fatalf("%s unterminated row for %q in:\n%s", path, fixtureAcct, body)
 		}
 		fixtureRow := body[fixtureRowStart : fixtureRowStart+fixtureRowEnd]
-		if !strings.Contains(fixtureRow, "ops <span class=\"small\">"+fixtureAcct+"</span>") {
+		if !strings.Contains(fixtureRow, "ops <span co-note>"+fixtureAcct+"</span>") {
 			t.Fatalf("%s: known-name row missing NAME %q as primary text with the sqid muted+small beside it:\n%s", path, "ops", fixtureRow)
 		}
 
@@ -576,7 +576,7 @@ func TestEconomicsAccountsPageShowsAccountName(t *testing.T) {
 		if !strings.Contains(ghostRow, ">"+ghostAcct+"<") {
 			t.Fatalf("%s: ghost row missing the bare sqid %q:\n%s", path, ghostAcct, ghostRow)
 		}
-		if strings.Contains(ghostRow, `<span class="small">`) {
+		if strings.Contains(ghostRow, `<span co-note>`) {
 			t.Fatalf("%s: ghost row (no console name) must not render a muted-sqid span:\n%s", path, ghostRow)
 		}
 	}
@@ -595,7 +595,7 @@ func TestEconomicsPagePoolTile(t *testing.T) {
 		Period: "mtd",
 		Pool:   PoolLedger{PoolUSD: 123.45, DrawUSD: 50, HeadroomUSD: 73.45, PayingRevenueUSD: 1000},
 	}
-	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	p := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view}
 	var buf bytes.Buffer
 	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
 		t.Fatalf("render economics: %v", err)
@@ -627,7 +627,7 @@ func TestEconomicsPagePoolTileNegativeHeadroomWarns(t *testing.T) {
 		Period: "mtd",
 		Pool:   PoolLedger{PoolUSD: 10, DrawUSD: 50, HeadroomUSD: -40},
 	}
-	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	p := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view}
 	var buf bytes.Buffer
 	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
 		t.Fatalf("render economics: %v", err)
@@ -642,7 +642,7 @@ func TestEconomicsPagePoolTileNegativeHeadroomWarns(t *testing.T) {
 
 	// Positive headroom: no warning class at all.
 	viewOK := &EconomicsView{Period: "mtd", Pool: PoolLedger{PoolUSD: 50, DrawUSD: 10, HeadroomUSD: 40}}
-	pOK := page{Title: "Fleet economics", CSRF: "tok", Economics: viewOK}
+	pOK := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: viewOK}
 	var bufOK bytes.Buffer
 	if err := templates.ExecuteTemplate(&bufOK, "economics", pOK); err != nil {
 		t.Fatalf("render economics (positive headroom): %v", err)
@@ -662,27 +662,27 @@ func TestEconomicsPagePooledMarginIsDash(t *testing.T) {
 	pooledRow := economics.AccountEconomics{Account: fixtureAcct, CostUSD: 5, RevenueUSD: 0, MarginFrac: 0, FreeTierPos: "pooled"}
 
 	view := &EconomicsView{Period: "mtd", Accounts: []economics.AccountEconomics{pooledRow}}
-	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	p := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view}
 	var buf bytes.Buffer
 	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
 		t.Fatalf("render economics: %v", err)
 	}
 	html := buf.String()
-	if !strings.Contains(html, `class="js-acct-margin">—<`) {
+	if !strings.Contains(html, `class="js-acct-margin" co-m-hide>—<`) {
 		t.Fatalf("/fleet/economics: pooled row's margin cell must be an em-dash, not a percentage:\n%s", html)
 	}
-	if strings.Contains(html, `class="js-acct-margin">0%<`) {
+	if strings.Contains(html, `class="js-acct-margin" co-m-hide>0%<`) {
 		t.Fatalf("/fleet/economics: pooled row's margin cell must not render \"0%%\":\n%s", html)
 	}
 
 	rows := pageEconAccounts([]econAccountRow{{Account: fixtureAcct, Meters: map[string]float64{}, Econ: pooledRow}}, econAccountQuery{}, econAccountPageSize)
-	pAcct := page{Title: "Fleet economics: accounts", CSRF: "tok", Economics: view, EconAccounts: rows, EconQuery: econAccountQuery{}}
+	pAcct := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view, EconAccounts: rows, EconQuery: econAccountQuery{}}
 	var bufAcct bytes.Buffer
 	if err := templates.ExecuteTemplate(&bufAcct, "economics_accounts", pAcct); err != nil {
 		t.Fatalf("render economics_accounts: %v", err)
 	}
 	htmlAcct := bufAcct.String()
-	if !strings.Contains(htmlAcct, `class="js-acct-margin">—<`) {
+	if !strings.Contains(htmlAcct, `class="js-acct-margin" co-m-hide>—<`) {
 		t.Fatalf("/fleet/economics/accounts: pooled row's margin cell must be an em-dash, not a percentage:\n%s", htmlAcct)
 	}
 }
@@ -706,7 +706,7 @@ func TestEconomicsPageFleetMarginLegend(t *testing.T) {
 	row := economics.AccountEconomics{Account: fixtureAcct, CostUSD: 0, RevenueUSD: 10, MarginFrac: 1, FreeTierPos: "paying"}
 
 	view := &EconomicsView{Period: "mtd", Accounts: []economics.AccountEconomics{row}}
-	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	p := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view}
 	var buf bytes.Buffer
 	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
 		t.Fatalf("render economics: %v", err)
@@ -715,12 +715,12 @@ func TestEconomicsPageFleetMarginLegend(t *testing.T) {
 	if !strings.Contains(html, `title="Pooled rows`) {
 		t.Fatalf("/fleet/economics missing the Margin header's title= tooltip:\n%s", html)
 	}
-	if !strings.Contains(html, `<p class="small">Margin: pooled rows show an em-dash`) {
+	if !strings.Contains(html, `<p co-note>Margin: pooled rows show an em-dash`) {
 		t.Fatalf("/fleet/economics missing the VISIBLE margin legend line (MINOR 3 — tooltips alone are invisible on touch/keyboard):\n%s", html)
 	}
 
 	rows := pageEconAccounts([]econAccountRow{{Account: fixtureAcct, Meters: map[string]float64{}, Econ: row}}, econAccountQuery{}, econAccountPageSize)
-	pAcct := page{Title: "Fleet economics: accounts", CSRF: "tok", Economics: view, EconAccounts: rows, EconQuery: econAccountQuery{}}
+	pAcct := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view, EconAccounts: rows, EconQuery: econAccountQuery{}}
 	var bufAcct bytes.Buffer
 	if err := templates.ExecuteTemplate(&bufAcct, "economics_accounts", pAcct); err != nil {
 		t.Fatalf("render economics_accounts: %v", err)
@@ -729,7 +729,7 @@ func TestEconomicsPageFleetMarginLegend(t *testing.T) {
 	if !strings.Contains(htmlAcct, `title="Pooled rows`) {
 		t.Fatalf("/fleet/economics/accounts missing the Margin header's title= tooltip:\n%s", htmlAcct)
 	}
-	if !strings.Contains(htmlAcct, `<p class="small">Margin: pooled rows show an em-dash`) {
+	if !strings.Contains(htmlAcct, `<p co-note>Margin: pooled rows show an em-dash`) {
 		t.Fatalf("/fleet/economics/accounts missing the VISIBLE margin legend line (MINOR 3):\n%s", htmlAcct)
 	}
 }
@@ -750,7 +750,7 @@ func TestEconomicsKnobDrawerHasV2Knobs(t *testing.T) {
 	sc.Pool.TopupUSD = 250
 
 	view := &EconomicsView{Period: "mtd", Scenario: sc}
-	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	p := page{Title: "Economics", Op: &opShell{Rail: "economics", View: "page"}, CSRF: "tok", Economics: view}
 	var buf bytes.Buffer
 	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
 		t.Fatalf("render economics: %v", err)
@@ -861,10 +861,10 @@ func TestEconomicsAccountsPageTierChipAndForm(t *testing.T) {
 		t.Fatalf("/fleet/economics/accounts = %d, want 200:\n%s", status, body)
 	}
 	for _, want := range []string{
-		`class="chip chip-tier-hosted"`,
+		`<span rst-status rst-tone="positive">hosted</span>`,
 		`action="/fleet/economics/tier"`,
 		fmt.Sprintf(`name="account" value="%s"`, fixtureAcct),
-		`<select name="tier">`,
+		`<select rst-input name="tier">`,
 		`value="hosted" selected`,
 	} {
 		if !strings.Contains(body, want) {
@@ -924,7 +924,7 @@ func TestEconomicsAccountsPageTierFormOnlyForConsoleRows(t *testing.T) {
 		t.Fatalf("unterminated row for %q in:\n%s", ghostAcct, body)
 	}
 	ghostRow := body[rowStart : rowStart+rowEnd]
-	if !strings.Contains(ghostRow, `class="chip chip-tier-unassigned"`) {
+	if !strings.Contains(ghostRow, `<span rst-status rst-tone="neutral">unassigned</span>`) {
 		t.Fatalf("usage-only account %q row missing the unassigned chip:\n%s", ghostAcct, ghostRow)
 	}
 	if strings.Contains(ghostRow, "<form") {
@@ -942,7 +942,7 @@ func TestEconomicsAccountsPageTierFormOnlyForConsoleRows(t *testing.T) {
 		t.Fatalf("unterminated row for %q in:\n%s", fixtureAcct, body)
 	}
 	fixtureRow := body[fixtureRowStart : fixtureRowStart+fixtureRowEnd]
-	if !strings.Contains(fixtureRow, `class="chip chip-tier-unassigned"`) {
+	if !strings.Contains(fixtureRow, `<span rst-status rst-tone="neutral">unassigned</span>`) {
 		t.Fatalf("console-row account %q (untiered) row missing the unassigned chip:\n%s", fixtureAcct, fixtureRow)
 	}
 	if !strings.Contains(fixtureRow, "<form") || !strings.Contains(fixtureRow, "/fleet/economics/tier") {

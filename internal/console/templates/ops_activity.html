@@ -1,0 +1,26 @@
+{{/* Activity (/fleet/activity, opactivity.go): one card of audit rows,
+     newest first, under a toolbar holding the kind filter and, when an
+     account filter is on, the line naming it with its clear link; Newest
+     and Older below. Everything computed in Go arrives in .Feed. */}}
+{{define "ops_activity"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title "All activity across every account, newest first.")}}
+{{with .Feed}}
+<div rst-card co-cols="feed">
+  <div rst-lbar>
+    {{template "op_dropdown" .Kind}}
+    {{- if .AccountName}}
+    <p co-filter>Showing only {{if .AccountDeleted}}{{.AccountName}} (deleted){{else}}{{.AccountName}}{{end}}. <a href="{{.Query.ClearAccountHref}}">Show all accounts</a></p>
+    {{- end}}
+  </div>
+  {{- if .Rows}}
+  <div rst-lrow="head"><span>When</span><span>Who</span><span>Account</span><span>What</span><span>App</span></div>
+  {{- range .Rows}}
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span><span>{{.Address}}</span>{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span>{{.Detail}}</span>{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  {{- end}}
+  {{- else}}
+  {{template "op_empty" (opEmpty "" "No activity matches these filters.")}}
+  {{- end}}
+</div>
+{{with .Pager.Items}}{{template "op_pagination" $.Feed.Pager}}{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

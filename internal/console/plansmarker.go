@@ -2,6 +2,8 @@ package console
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -28,7 +30,7 @@ func (s *Server) PublishPlansMarker(ctx context.Context) {
 	// boxes applying limits after the catalog was removed, or never applying
 	// them after it was added (Astra plans-2 finding 1).
 	wait := plansMarkerRetry
-	for !s.publishPlansMarkerOnce(ctx) {
+	for !s.publishPlansMarkerAttempt(ctx) {
 		select {
 		case <-ctx.Done():
 			return
@@ -38,12 +40,29 @@ func (s *Server) PublishPlansMarker(ctx context.Context) {
 	}
 }
 
+// errPlansMarkerNotPublished is a failed attempt's note when the attempt
+// recorded no more specific error.
+var errPlansMarkerNotPublished = errors.New("plans marker not published")
+
+// publishPlansMarkerAttempt is one attempt as a run of the job.
+func (s *Server) publishPlansMarkerAttempt(ctx context.Context) bool {
+	ok := false
+	_ = s.jobs.Run(ctx, "PublishPlansMarker", func(ctx context.Context) error {
+		if ok = s.publishPlansMarkerOnce(ctx); !ok {
+			jobFailed(ctx, errPlansMarkerNotPublished)
+		}
+		return nil
+	})
+	return ok
+}
+
 // publishPlansMarkerOnce makes one attempt and reports whether the marker is
 // now as it should be (including "nothing to do").
 func (s *Server) publishPlansMarkerOnce(ctx context.Context) bool {
 	cur, etag, err := plans.GetMarker(ctx, s.cfg.Releases)
 	if err != nil {
 		log.Printf("console: plans marker: read: %v", err)
+		jobFailed(ctx, fmt.Errorf("plans marker: read: %w", err))
 		return false
 	}
 	want := plans.Marker{UpdatedAt: time.Now().UTC().Truncate(time.Second)}
@@ -57,6 +76,7 @@ func (s *Server) publishPlansMarkerOnce(ctx context.Context) bool {
 	}
 	if _, err := plans.PutMarker(ctx, s.cfg.Releases, &want, etag); err != nil {
 		log.Printf("console: plans marker: write: %v", err)
+		jobFailed(ctx, fmt.Errorf("plans marker: write: %w", err))
 		return false
 	}
 	return true

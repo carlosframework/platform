@@ -15,6 +15,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -251,9 +252,12 @@ func hostHeldSentence(host string, hold *apexHold) string {
 // not something to do quietly at boot. Started from cmd/console, never from
 // NewServer.
 func (s *Server) ReportApexSquats(ctx context.Context) {
-	for _, line := range s.apexSquats(ctx) {
-		log.Printf("console: apex squat: %s", line)
-	}
+	_ = s.jobs.Run(ctx, "ReportApexSquats", func(ctx context.Context) error {
+		for _, line := range s.apexSquats(ctx) {
+			log.Printf("console: apex squat: %s", line)
+		}
+		return nil
+	})
 }
 
 // apexSquats is ReportApexSquats' finding, one line per squat.
@@ -265,11 +269,13 @@ func (s *Server) apexSquats(ctx context.Context) []string {
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
 		log.Printf("console: apex squat check: open registry: %v", err)
+		jobFailed(ctx, fmt.Errorf("apex squat check: open registry: %w", err))
 		return nil
 	}
 	routes, err := reg.List()
 	if err != nil {
 		log.Printf("console: apex squat check: list routes: %v", err)
+		jobFailed(ctx, fmt.Errorf("apex squat check: list routes: %w", err))
 		return nil
 	}
 	var out []string

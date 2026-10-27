@@ -1,0 +1,95 @@
+package console
+
+import "net/http"
+
+// The operator pages' shell (spec 2026-10-25, Part 3): Rastrillo's console
+// layout, a bar across the top and a rail down the side, ported by hand into
+// templates/opshell.html as op_top and op_bottom. The customer console keeps
+// its own layout (layout.html); nothing here reaches it.
+//
+// Rastrillo's layout takes a page's view, rail item and way back as blocks a
+// page redefines. One shared template set cannot redefine a block per page,
+// so they are opShell's fields instead.
+
+// opShell is what the shell needs to know about the page it frames. Rail is
+// the current rail item's key ("" on the index); View is "page" or "index";
+// Up is the back control's target on a phone.
+type opShell struct {
+	Rail, View, Up string
+	StoreOperator  bool
+}
+
+// opRailItem is one link in the rail. StoreOnly items show only to a store
+// operator (Config.StoreOperators), since their page refuses everyone else.
+type opRailItem struct {
+	Key, Href, Label string
+	StoreOnly        bool
+}
+
+// opRail is the rail, top to bottom. Each label is also its page's <h1>.
+var opRail = []opRailItem{
+	{Key: "dashboard", Href: "/fleet", Label: "Dashboard"},
+	{Key: "people", Href: "/fleet/people", Label: "People and accounts"},
+	{Key: "activity", Href: "/fleet/activity", Label: "Activity"},
+	{Key: "boxes", Href: "/fleet/boxes", Label: "Boxes"},
+	{Key: "metrics", Href: "/fleet/metrics", Label: "Metrics"},
+	{Key: "store", Href: "/fleet/store", Label: "Storage requests", StoreOnly: true},
+	{Key: "economics", Href: "/fleet/economics", Label: "Economics"},
+	{Key: "architecture", Href: "/fleet/architecture", Label: "Architecture"},
+}
+
+// opIndexTitle is the index's title, and the rail's accessible name.
+const opIndexTitle = "Operator pages"
+
+// opRailFor is the rail op's viewer sees: StoreOnly items only for a store
+// operator. It is the template func opRail.
+func opRailFor(op *opShell) []opRailItem {
+	out := make([]opRailItem, 0, len(opRail))
+	for _, it := range opRail {
+		if it.StoreOnly && (op == nil || !op.StoreOperator) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+// opRailLabel is the rail label of key, or opIndexTitle for "" (the index).
+func opRailLabel(key string) string {
+	for _, it := range opRail {
+		if it.Key == key {
+			return it.Label
+		}
+	}
+	return opIndexTitle
+}
+
+// opPage is the page an operator page renders with: titled by its rail
+// item, framed by the shell. The caller has already passed operatorOnly.
+func (s *Server) opPage(addr, raw, rail string) page {
+	return page{
+		Title:   opRailLabel(rail),
+		Address: addr,
+		CSRF:    raw,
+		Op: &opShell{
+			Rail:          rail,
+			View:          "page",
+			Up:            "/fleet/index#nav-" + rail,
+			StoreOperator: s.storeOperator(addr),
+		},
+	}
+}
+
+// handleOpIndex is the phone's list of operator pages. On a phone the rail
+// is the whole page; at width the rail sits beside a line asking for a
+// choice. It reads only the session and the operator bit.
+func (s *Server) handleOpIndex(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.operatorOnly(w, r)
+	if !ok {
+		return
+	}
+	p := s.opPage(addr, raw, "")
+	p.Op.View = "index"
+	p.Op.Up = "/fleet"
+	s.render(w, http.StatusOK, "ops_index", p)
+}

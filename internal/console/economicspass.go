@@ -40,7 +40,7 @@ func (s *Server) StartEconomicsPass(ctx context.Context) {
 	t := time.NewTicker(economicsPassInterval)
 	defer t.Stop()
 	for {
-		if err := s.economicsPass(ctx, time.Now()); err != nil {
+		if err := s.jobs.Run(ctx, "StartEconomicsPass", func(ctx context.Context) error { return s.economicsPass(ctx, time.Now()) }); err != nil {
 			log.Printf("console: economics pass: %v", err)
 		}
 		select {
@@ -59,15 +59,19 @@ func (s *Server) economicsPass(ctx context.Context, now time.Time) error {
 	date := usage.DayOf(now)
 	if err := s.censusPass(ctx, date); err != nil {
 		log.Printf("console: census pass %s: %v", date, err)
+		jobFailed(ctx, fmt.Errorf("census pass %s: %w", date, err))
 	}
 	if err := s.storagePass(ctx, date); err != nil {
 		log.Printf("console: storage pass %s: %v", date, err)
+		jobFailed(ctx, fmt.Errorf("storage pass %s: %w", date, err))
 	}
 	if err := s.statementsPass(ctx, now); err != nil {
 		log.Printf("console: statements pass: %v", err)
+		jobFailed(ctx, fmt.Errorf("statements pass: %w", err))
 	}
 	if err := s.billPass(ctx, now); err != nil {
 		log.Printf("console: bill pass: %v", err)
+		jobFailed(ctx, fmt.Errorf("bill pass: %w", err))
 	}
 	return nil
 }
@@ -273,6 +277,7 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 				// Same rule as an unreadable record below: "could not ask" is
 				// not "no store", and this object is create-only.
 				log.Printf("console: storage pass: store environments %s/%s: %v", acct, app, eerr)
+				jobFailed(ctx, fmt.Errorf("storage pass: store environments %s/%s: %w", acct, app, eerr))
 				st.StoreUnswept = true
 			}
 			for _, env := range append([]string{""}, envs...) {
@@ -286,6 +291,7 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 					// object, indistinguishable from an app that never had a
 					// store and never correctable afterward.
 					log.Printf("console: storage pass: store record %s/%s%s: %v", acct, app, storeEnvSuffix(env), gerr)
+					jobFailed(ctx, fmt.Errorf("storage pass: store record %s/%s%s: %w", acct, app, storeEnvSuffix(env), gerr))
 					st.StoreUnswept = true
 					continue
 				}
@@ -296,6 +302,7 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 				n, serr := s.sizeStore(ctx, rec.Provisioned)
 				if serr != nil {
 					log.Printf("console: storage pass: store %s/%s%s: %v", acct, app, storeEnvSuffix(env), serr)
+					jobFailed(ctx, fmt.Errorf("storage pass: store %s/%s%s: %w", acct, app, storeEnvSuffix(env), serr))
 					st.StoreUnswept = true
 					continue
 				}
@@ -418,6 +425,7 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usa
 			var roll metrics.DayRollup
 			if jerr := json.Unmarshal(raw, &roll); jerr != nil {
 				log.Printf("console: sweep usage: parse %s: %v", metrics.DayKey(box, date), jerr)
+				jobFailed(ctx, fmt.Errorf("sweep usage: parse %s: %w", metrics.DayKey(box, date), jerr))
 				continue
 			}
 			covered = true
@@ -481,6 +489,7 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usa
 			var ed usage.EdgeDay
 			if jerr := json.Unmarshal(raw, &ed); jerr != nil {
 				log.Printf("console: sweep usage: parse %s: %v", usage.EdgeDayKey(box, date), jerr)
+				jobFailed(ctx, fmt.Errorf("sweep usage: parse %s: %w", usage.EdgeDayKey(box, date), jerr))
 				continue
 			}
 			covered = true
@@ -573,6 +582,7 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, d
 			var sd usage.StorageDay
 			if jerr := json.Unmarshal(raw, &sd); jerr != nil {
 				log.Printf("console: fold storage/census: parse %s: %v", usage.StorageDayKey(date), jerr)
+				jobFailed(ctx, fmt.Errorf("fold storage/census: parse %s: %w", usage.StorageDayKey(date), jerr))
 			} else {
 				for key, ap := range sd.Apps {
 					acct := key
@@ -607,6 +617,7 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, d
 			var cd usage.CensusDay
 			if jerr := json.Unmarshal(raw, &cd); jerr != nil {
 				log.Printf("console: fold storage/census: parse %s: %v", usage.CensusDayKey(date), jerr)
+				jobFailed(ctx, fmt.Errorf("fold storage/census: parse %s: %w", usage.CensusDayKey(date), jerr))
 			} else {
 				for acct, ca := range cd.Accounts {
 					touch(acct)[usage.MeterAppMonths] += float64(ca.Apps) / float64(daysInMonth)
@@ -824,6 +835,7 @@ func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[strin
 			var roll metrics.DayRollup
 			if jerr := json.Unmarshal(raw, &roll); jerr != nil {
 				log.Printf("console: fleet meters: parse fleets/%s/%s: %v", bk.fleet, key, jerr)
+				jobFailed(ctx, fmt.Errorf("fleet meters: parse fleets/%s/%s: %w", bk.fleet, key, jerr))
 				continue
 			}
 			touch(owner.acct)[meter] += rollupPresenceHours(roll)
@@ -995,6 +1007,7 @@ func (s *Server) billPass(ctx context.Context, now time.Time) error {
 		}
 		if err := s.pullBillMonth(ctx, p.month, p.start, p.end, nowUTC, p.closedMonth); err != nil {
 			log.Printf("console: bill pass %s: %v", p.month, err)
+			jobFailed(ctx, fmt.Errorf("bill pass %s: %w", p.month, err))
 		}
 	}
 	return nil
@@ -1218,7 +1231,7 @@ func (s *Server) putActiveScenario(ctx context.Context, name string) error {
 // would leak that this path exists to someone who merely guessed it. Method
 // check comes before EVERYTHING else, including the session gate: a
 // wrong-method request must be indistinguishable from an unknown route
-// regardless of who's asking. Past that, gate is handleFleet's exact shape
+// regardless of who's asking. Past that, gate is operatorOnly's exact shape
 // — session -> IsOperator -> a bare http.NotFound byte-identical with an
 // unknown route — BEFORE the CSRF check, per the console security rule:
 // role existence must never be probeable, and a CSRF rejection would leak

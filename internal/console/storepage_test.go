@@ -84,7 +84,7 @@ func TestStoreQueueGateAndNonmemberDecision(t *testing.T) {
 		if status != 200 || !strings.Contains(body, "operator-only-note") {
 			t.Fatalf("queue=%d %s", status, body)
 		}
-		_, _, body = get(t, c, fx.ts.URL+"/fleet")
+		_, _, body = get(t, c, fx.ts.URL+"/fleet/boxes")
 		if !strings.Contains(body, "1 pending") {
 			t.Fatal("fleet has no pending count")
 		}

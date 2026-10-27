@@ -98,6 +98,24 @@ const (
 		`<path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/>` +
 		`<path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/></svg>`
 
+	// The operator pages' narrow-screen rail toggle (Lucide: menu).
+	iconMenu template.HTML = iconOpen + `<path d="M4 12h16"/><path d="M4 6h16"/><path d="M4 18h16"/></svg>`
+
+	// A healthy status word's mark (Lucide: circle-check).
+	iconCircleCheck template.HTML = iconOpen + `<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>`
+
+	// A failed status word's mark (Lucide: circle-x).
+	iconCircleX template.HTML = iconOpen + `<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>`
+
+	// A neutral note's mark (Lucide: info).
+	iconInfo template.HTML = iconOpen + `<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`
+
+	// The people search field's mark (Lucide: search).
+	iconSearch template.HTML = iconOpen + `<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`
+
+	// Close, for a dismissable note or the open rail (Lucide: x).
+	iconX template.HTML = iconOpen + `<path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`
+
 	// A pointer that arrived by hotfix — the ladder was bypassed, and the
 	// badge is permanent (Lucide: zap).
 	iconZap template.HTML = iconOpen +
@@ -124,6 +142,12 @@ var icons = map[string]template.HTML{
 	"fast-forward":   iconFastForward,
 	"layers":         iconLayers,
 	"hourglass":      iconHourglass,
+	"menu":           iconMenu,
+	"circle-check":   iconCircleCheck,
+	"circle-x":       iconCircleX,
+	"info":           iconInfo,
+	"search":         iconSearch,
+	"x":              iconX,
 }
 
 // icon renders one chrome icon by its Lucide slug: {{icon "chevron-down"}}.

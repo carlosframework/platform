@@ -341,16 +341,16 @@ func (s *Server) alertSQLDatabaseReplaced(ctx context.Context, account, app, eff
 		run = r
 	}
 	if run == nil || len(run.to) == 0 {
-		if s.alertDue(sqlReceiptAlertBox, rule, noMailboxAddress, true) {
+		if s.alertDue(ctx, sqlReceiptAlertBox, rule, noMailboxAddress, true) {
 			log.Printf("console: ALERT %s", subject)
-			s.recordAlertSeen(sqlReceiptAlertBox, rule, noMailboxAddress, true)
+			s.recordAlertSeen(ctx, sqlReceiptAlertBox, rule, noMailboxAddress, true)
 		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, sqlAlertSendTimeout)
 	defer cancel()
 	for _, op := range run.to {
-		if !s.alertDue(sqlReceiptAlertBox, rule, op.address, true) {
+		if !s.alertDue(ctx, sqlReceiptAlertBox, rule, op.address, true) {
 			continue
 		}
 		// Only when there is something to deliver, as in alertPass.
@@ -360,6 +360,6 @@ func (s *Server) alertSQLDatabaseReplaced(ctx context.Context, account, app, eff
 			log.Printf("console: claim SQL alert: keymail to %s: %v", op.address, err)
 			continue
 		}
-		s.recordAlertSeen(sqlReceiptAlertBox, rule, op.address, true)
+		s.recordAlertSeen(ctx, sqlReceiptAlertBox, rule, op.address, true)
 	}
 }

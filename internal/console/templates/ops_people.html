@@ -1,0 +1,44 @@
+{{/* People and accounts (/fleet/people, oppeople.go): the active band,
+     the People/Accounts switch, and one searchable, paged list card.
+     Everything computed in Go arrives in .People. */}}
+{{define "ops_people"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title "Everyone who has signed in and every account.")}}
+{{with .People}}
+{{if (index .Active 0).Label}}
+<div rst-stats rst-card>
+  {{- range .Active}}
+  {{template "op_stat" .}}
+  {{- end}}
+</div>
+{{end}}
+<div co-tabs>{{template "op_seg_tabs" .Tabs}}</div>
+{{if eq .Query.Show "accounts"}}
+<div rst-card co-cols="accounts">
+  {{template "op_list_bar" .Bar}}
+  {{- if .Accounts}}
+  <div rst-lrow="head"><span>Account</span><span>Created</span><span>Plan</span><span>Apps</span><span>Members</span></div>
+  {{- range .Accounts}}
+  <div rst-lrow><a class="rst-nm" href="/fleet/activity?account={{.Sqid}}">{{.Name}}</a><span class="rst-cell-mut" title="{{fmtTime .Created}}">{{ago .Created}}</span>{{if .Plan}}<span>{{.Plan}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span>{{opnum .Apps}}</span><span>{{opnum .Members}}</span></div>
+  {{- end}}
+  {{- else if .Query.Q}}
+  {{template "op_empty" (opEmpty "" "No accounts match that search.")}}
+  {{- end}}
+</div>
+{{else}}
+<div rst-card co-cols="persons">
+  {{template "op_list_bar" .Bar}}
+  {{- if .People}}
+  <div rst-lrow="head"><span>Person</span><span>Joined</span><span>Last seen</span><span>Accounts</span></div>
+  {{- range .People}}
+  <div rst-lrow><span class="rst-nm">{{.Address}}</span><span class="rst-cell-mut" title="{{fmtTime .Joined}}">{{ago .Joined}}</span>{{if .LastSeen.IsZero}}<span class="rst-cell-mut">not yet</span>{{else}}<span class="rst-cell-mut" title="{{fmtTime .LastSeen}}">{{ago .LastSeen}}</span>{{end}}<span>{{opnum .Accounts}}</span></div>
+  {{- end}}
+  {{- else if .Query.Q}}
+  {{template "op_empty" (opEmpty "" "No people match that search.")}}
+  {{- else}}
+  {{template "op_empty" (opEmpty "" "No one has signed up yet.")}}
+  {{- end}}
+</div>
+{{end}}
+{{with .Pager.Items}}{{template "op_pagination" $.People.Pager}}{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

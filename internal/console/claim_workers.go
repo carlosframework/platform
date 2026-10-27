@@ -31,6 +31,7 @@ func (s *Server) registerClaimWorkers() {
 		"LogPlacementDiscrepancies":     s.LogPlacementDiscrepancies,
 		"PublishMovesConsole":           s.publishMovesConsoleWorker,
 	} {
+		s.jobs.declare(name)
 		e := claimEntry{Kind: "worker", Pattern: name, Handler: claimHandlerName(h)}
 		s.claimEntries.add(e)
 		if !s.cfg.HostClaim {
@@ -44,8 +45,14 @@ func (s *Server) registerClaimWorkers() {
 // publishMovesConsoleWorker is PublishMovesConsole as a recorded worker. The
 // method logs its own failure (it is best-effort and the console serves
 // regardless), so the worker drops the returned error. It is a no-op with the
-// moves switch off.
-func (s *Server) publishMovesConsoleWorker(ctx context.Context) { _ = s.PublishMovesConsole(ctx) }
+// moves switch off, and then records no run, so the job drops off the
+// operator pages' list (RunClaimWorker).
+func (s *Server) publishMovesConsoleWorker(ctx context.Context) {
+	if !s.cfg.MovesEnabled || s.cfg.Releases == nil {
+		return
+	}
+	_ = s.jobs.Run(ctx, "PublishMovesConsole", s.PublishMovesConsole)
+}
 
 func (s *Server) RunClaimWorker(ctx context.Context, name string) {
 	h, ok := s.claimWorkers[name]
@@ -53,4 +60,7 @@ func (s *Server) RunClaimWorker(ctx context.Context, name string) {
 		panic("unregistered console worker: " + name)
 	}
 	h(ctx)
+	// A worker that returns without ever running (nothing to do on this
+	// deployment) drops off the operator pages' job list.
+	s.jobs.exited(name)
 }

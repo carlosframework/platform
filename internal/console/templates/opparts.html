@@ -1,0 +1,99 @@
+{{/* The operator pages' partials. Each is one Rastrillo v0.29.0
+     ui/partials/<name>.html, its markup kept, with the catalog lookups (T)
+     replaced by the approved copy, numbers preformatted by the caller
+     (opnum), and the console's own icon func. Their data are the op*
+     structs in opparts.go. */}}
+
+{{/* page-header: the page's <h1> and an optional subhead. No action. */}}
+{{define "op_page_header"}}<header rst-page-header>
+  <div rst-page-header-titles>
+    <h1>{{.Title}}</h1>
+    {{- if .Sub}}
+    <p rst-page-header-sub>{{.Sub}}</p>
+    {{- end}}
+  </div>
+</header>{{end}}
+
+{{/* status-pill: a status word as a tinted pill. The word is always the
+     text; the tone is a second signal, never the only one. */}}
+{{define "op_status"}}<span rst-status rst-tone="{{if .Tone}}{{.Tone}}{{else}}neutral{{end}}">{{.Label}}</span>{{end}}
+
+{{/* stat: one reading in an rst-stats band. Delta carries its own sign. */}}
+{{define "op_stat"}}<div rst-stat{{if .Lead}}="lead"{{end}}><span rst-stat-label>{{.Label}}</span><span rst-stat-num>{{.Value}}</span>{{with .Delta}}<span rst-stat-delta rst-tone="{{if $.Tone}}{{$.Tone}}{{else}}neutral{{end}}">{{.}}</span>{{end}}{{with .Note}}<span rst-stat-note>{{.}}</span>{{end}}</div>{{end}}
+
+{{/* empty-state: an optional <h2> and one sentence, with no call to
+     action on the operator pages. */}}
+{{define "op_empty"}}<div rst-empty>
+  {{- if .Title}}
+  <h2 rst-empty-title>{{.Title}}</h2>
+  {{- end}}
+  <p rst-empty-body>{{.Body}}</p>
+</div>{{end}}
+
+{{/* meter: a capacity bar beside its text. The text is what a reader gets;
+     the bar is decoration over it, hence aria-hidden. */}}
+{{define "op_meter"}}{{$p := .Percent}}{{if lt $p 0}}{{$p = 0}}{{end}}{{if gt $p 100}}{{$p = 100}}{{end}}<span rst-meter><meter rst-meter-bar value="{{$p}}" min="0" max="100" aria-hidden="true"></meter><span rst-meter-num{{with .NumClass}} class="{{.}}"{{end}}>{{.Text}}</span></span>{{end}}
+
+{{/* seg-tabs: a segmented control of server-rendered links. */}}
+{{define "op_seg_tabs"}}<nav rst-seg-tabs aria-label="{{.Label}}">{{range .Items}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}</nav>{{end}}
+
+{{/* dropdown: a zero-JS disclosure of plain links, in the one menu group
+     every dropdown shares. */}}
+{{define "op_dropdown"}}<details rst-dropdown name="rst-menus">
+  <summary rst-btn{{if .Aria}} aria-label="{{.Aria}}"{{end}}>{{.Label}} {{icon "chevron-down"}}</summary>
+  <div rst-dropdown-menu>
+    {{- range .Items}}
+    <a href="{{.Href}}"{{if .Current}} aria-current="true"{{end}}>{{.Label}}{{if .Current}} {{icon "check"}}{{end}}</a>
+    {{- end}}
+  </div>
+</details>{{end}}
+
+{{/* list-bar with list-bar-search inlined: a GET search form inside a
+     <search> landmark, its clear link when there is a query, its hidden
+     pairs, a visually hidden submit, and an optional filter dropdown. */}}
+{{define "op_list_bar"}}<div rst-lbar>
+  <search><form rst-search method="get"{{if .Action}} action="{{.Action}}"{{end}}>
+  {{icon "search"}}
+  <input type="search" name="q"{{if .Query}} value="{{.Query}}"{{end}}{{if .Placeholder}} placeholder="{{.Placeholder}}"{{end}} aria-label="{{if .Placeholder}}{{.Placeholder}}{{else}}Search{{end}}">
+  {{- if .Query}}
+  <a rst-search-clear href="{{.Clear}}" aria-label="Clear the search">{{icon "x"}}</a>
+  {{- end}}
+  {{- range .Hidden}}
+  <input type="hidden" name="{{index . 0}}" value="{{index . 1}}">
+  {{- end}}
+  <button class="rst-sr-only" type="submit">{{if .Submit}}{{.Submit}}{{else}}Search{{end}}</button>
+</form></search>
+  {{- with .Filter}}
+  {{template "op_dropdown" .}}
+  {{- end}}
+</div>{{end}}
+
+{{/* flash: the page's one-shot notice and error, as Rastrillo callouts
+     (info and negative), from the page's Flash and FlashErr. Takes the
+     page. */}}
+{{define "op_flash"}}{{if .Flash}}<div rst-callout rst-tone="info"><span rst-callout-ic aria-hidden="true">{{icon "info"}}</span><div rst-callout-body><p>{{.Flash}}</p></div></div>
+{{end}}{{if .FlashErr}}<div rst-callout rst-tone="negative"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>{{.FlashErr}}</p></div></div>
+{{end}}{{end}}
+
+{{/* pagination: a strip of ordinary page links. The current page is
+     aria-current and filled; a disabled item is a plain span. */}}
+{{define "op_pagination"}}<nav rst-pagination aria-label="{{if .Label}}{{.Label}}{{else}}Pages{{end}}">
+  {{- range .Items}}
+  {{- if .Gap}}<span rst-pagination-gap aria-hidden="true">…</span>
+  {{- else if .Current}}<span aria-current="page">{{.Label}}</span>
+  {{- else if .Disabled}}<span rst-pagination-disabled>{{.Label}}</span>
+  {{- else}}<a href="{{.Href}}">{{.Label}}</a>
+  {{- end}}
+  {{- end}}
+</nav>{{end}}
+
+{{/* jobs: the background jobs table (data []opJobRow), one row per
+     configured job: its label, status pill, when its last run finished
+     (the exact time as the title) and the first line of its last error. */}}
+{{define "op_jobs"}}<div rst-box-head id="jobs"><h2>Background jobs</h2></div>
+<div rst-card co-cols="jobs">
+  <div rst-lrow="head"><span>Job</span><span>Status</span><span>Last ran</span><span>Note</span></div>
+  {{- range .}}
+  <div rst-lrow><span>{{.Label}}</span><span>{{template "op_status" .Status}}</span>{{if .LastRan.IsZero}}<span>{{ago .LastRan}}</span>{{else}}<span title="{{fmtTime .LastRan}}">{{ago .LastRan}}</span>{{end}}<span>{{.Note}}</span></div>
+  {{- end}}
+</div>{{end}}

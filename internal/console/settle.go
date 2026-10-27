@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -44,6 +45,7 @@ func (s *Server) listEvidence(ctx context.Context) (keys []string, listed, evide
 	keys, err := s.cfg.Releases.List(ctx, "apps/")
 	if err != nil {
 		log.Printf("console: list apps/ for the empty-bucket tripwire: %v", err)
+		jobFailed(ctx, fmt.Errorf("list apps/ for the empty-bucket tripwire: %w", err))
 		return nil, false, false
 	}
 	return keys, true, bucketEvidence(keys)

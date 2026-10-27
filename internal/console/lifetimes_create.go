@@ -225,6 +225,7 @@ func (s *Server) planCreateLocked(ctx context.Context, acct *Account, rec provis
 					return createPlan{}, err
 				default:
 					log.Printf("console: lifetimes: create %s: clean up the body under its live slot: %v (pending)", host, err)
+					jobFailed(ctx, fmt.Errorf("lifetimes: create %s: clean up the body under its live slot: %w (pending)", host, err))
 					return createPlan{}, errLifetimePending
 				}
 				continue
@@ -287,9 +288,10 @@ func allocationSuperseded(slot *provision.HostIncarnation, a Allocation) bool {
 // settleAllocation moves a to a terminal state and answers what the caller
 // returns: done when the state is written, errLifetimePending when it could
 // not be (recovery re-derives it).
-func (s *Server) settleAllocation(a Allocation, state string, done error) error {
+func (s *Server) settleAllocation(ctx context.Context, a Allocation, state string, done error) error {
 	if err := s.store.SetAllocationState(a.OpID, state); err != nil {
 		log.Printf("console: lifetimes: allocation %s of %s: mark %s: %v", a.OpID, a.Host, state, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: mark %s: %w", a.OpID, a.Host, state, err))
 		return errLifetimePending
 	}
 	return done
@@ -303,17 +305,19 @@ func (s *Server) allocSlotLocked(ctx context.Context, a Allocation) error {
 	}
 	if !errors.Is(err, release.ErrCASConflict) {
 		log.Printf("console: lifetimes: allocation %s of %s: write the slot: %v (pending)", a.OpID, a.Host, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: write the slot: %w (pending)", a.OpID, a.Host, err))
 		return errLifetimePending
 	}
 	slot, _, rerr := provision.ReadHostIncarnation(ctx, s.cfg.Releases, a.Host)
 	switch {
 	case rerr != nil:
 		log.Printf("console: lifetimes: allocation %s of %s: re-read the slot: %v (pending)", a.OpID, a.Host, rerr)
+		jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: re-read the slot: %w (pending)", a.OpID, a.Host, rerr))
 		return errLifetimePending
 	case allocationOwnsSlot(slot, a):
 		return nil
 	case allocationSuperseded(slot, a):
-		return s.settleAllocation(a, lifetimeSuperseded, errLifetimeSettling)
+		return s.settleAllocation(ctx, a, lifetimeSuperseded, errLifetimeSettling)
 	}
 	// The predecessor again, or anything else: leave it to recovery.
 	return errLifetimePending
@@ -326,6 +330,7 @@ func (s *Server) allocCleanLocked(ctx context.Context, a Allocation, staleETag s
 	if staleETag != "" {
 		if err := s.deleteRecordIfMatch(ctx, a.Account, a.App, provision.RecordKey(a.Account, a.App, a.Host), staleETag); err != nil {
 			log.Printf("console: lifetimes: allocation %s of %s: remove the stale record: %v (pending)", a.OpID, a.Host, err)
+			jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: remove the stale record: %w (pending)", a.OpID, a.Host, err))
 			return errLifetimePending
 		}
 	}
@@ -334,6 +339,8 @@ func (s *Server) allocCleanLocked(ctx context.Context, a Allocation, staleETag s
 		if err := s.deleteRecordIfMatch(ctx, plan.ownerAccount, plan.ownerApp, key, plan.ownerStaleETag); err != nil {
 			log.Printf("console: lifetimes: allocation %s of %s: remove the stale record under %s/%s: %v (pending)",
 				a.OpID, a.Host, plan.ownerAccount, plan.ownerApp, err)
+			jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: remove the stale record under %s/%s: %w (pending)",
+				a.OpID, a.Host, plan.ownerAccount, plan.ownerApp, err))
 			return errLifetimePending
 		}
 	}
@@ -361,6 +368,7 @@ func (s *Server) allocPrevOwnerCleanLocked(ctx context.Context, a Allocation) er
 	prev, err := s.classifyLocked(ctx, acct, app, host)
 	if err != nil {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: observe the previous owner's record %s: %v (pending)", a.OpID, a.Host, a.PrevOwnerKey, err)
+		jobFailed(ctx, fmt.Errorf("lifetime recovery: allocation %s of %s: observe the previous owner's record %s: %w (pending)", a.OpID, a.Host, a.PrevOwnerKey, err))
 		return errLifetimePending
 	}
 	if !prev.Present || prev.Verdict != provision.LifetimeStale {
@@ -372,6 +380,7 @@ func (s *Server) allocPrevOwnerCleanLocked(ctx context.Context, a Allocation) er
 	}
 	if err := s.deleteRecordIfMatch(ctx, acct, app, a.PrevOwnerKey, prev.ETag); err != nil {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: remove the stale record %s: %v (pending)", a.OpID, a.Host, a.PrevOwnerKey, err)
+		jobFailed(ctx, fmt.Errorf("lifetime recovery: allocation %s of %s: remove the stale record %s: %w (pending)", a.OpID, a.Host, a.PrevOwnerKey, err))
 		return errLifetimePending
 	}
 	return nil
@@ -403,6 +412,7 @@ func (s *Server) allocRecordLocked(ctx context.Context, a Allocation, doorMarked
 	if err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {
 			log.Printf("console: lifetimes: allocation %s of %s: write the record: %v (pending)", a.OpID, a.Host, err)
+			jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: write the record: %w (pending)", a.OpID, a.Host, err))
 			return nil, errLifetimePending
 		}
 		landed, _, rerr := s.readRecord(ctx, a.Account, a.App, a.Host)
@@ -410,6 +420,11 @@ func (s *Server) allocRecordLocked(ctx context.Context, a Allocation, doorMarked
 		// as absent): only this allocation's own lifetime counts as landed.
 		if rerr != nil || landed.Incarnation != a.Incarnation {
 			log.Printf("console: lifetimes: allocation %s of %s: the record write lost to another body (%v; pending)", a.OpID, a.Host, rerr)
+			lost := rerr
+			if lost == nil {
+				lost = fmt.Errorf("incarnation %d landed, not %d", landed.Incarnation, a.Incarnation)
+			}
+			jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: the record write lost to another body (%w; pending)", a.OpID, a.Host, lost))
 			return nil, errLifetimePending
 		}
 		seq = landed.RecordSeq // a replay of this allocation landed
@@ -417,6 +432,7 @@ func (s *Server) allocRecordLocked(ctx context.Context, a Allocation, doorMarked
 	var rec provision.Record
 	if err := json.Unmarshal(a.Body, &rec); err != nil {
 		log.Printf("console: lifetimes: allocation %s of %s: decode its body: %v (pending)", a.OpID, a.Host, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: decode its body: %w (pending)", a.OpID, a.Host, err))
 		return nil, errLifetimePending
 	}
 	rec.RecordSeq = seq
@@ -428,6 +444,7 @@ func (s *Server) allocRecordLocked(ctx context.Context, a Allocation, doorMarked
 			return landed, nil
 		}
 		log.Printf("console: lifetimes: allocation %s of %s: commit: %v (pending)", a.OpID, a.Host, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: commit: %w (pending)", a.OpID, a.Host, err))
 		return nil, errLifetimePending
 	}
 	return &rec, nil
@@ -493,22 +510,25 @@ func (s *Server) retireSlotOrphanLocked(ctx context.Context, host string, slot *
 func (s *Server) orphanStepsLocked(ctx context.Context, r Retirement) error {
 	switch disp, err := s.retireSlotLocked(ctx, r); disp {
 	case slotSuperseded:
-		return s.settleRetirement(r, lifetimeVoid, errLifetimeSettling)
+		return s.settleRetirement(ctx, r, lifetimeVoid, errLifetimeSettling)
 	case slotUnreadable:
 		log.Printf("console: lifetimes: orphan retirement %s of %s: retire the slot: %v (pending)", r.OpID, r.Host, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: orphan retirement %s of %s: retire the slot: %w (pending)", r.OpID, r.Host, err))
 		return errLifetimePending
 	}
 	if err := s.deleteUnderRetiredSlot(ctx, r, false); err != nil {
 		log.Printf("console: lifetimes: orphan retirement %s of %s: remove the body: %v (pending)", r.OpID, r.Host, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: orphan retirement %s of %s: remove the body: %w (pending)", r.OpID, r.Host, err))
 		return errLifetimePending
 	}
-	return s.settleRetirement(r, lifetimeCommitted, nil)
+	return s.settleRetirement(ctx, r, lifetimeCommitted, nil)
 }
 
 // settleRetirement is settleAllocation for a retirement row.
-func (s *Server) settleRetirement(r Retirement, state string, done error) error {
+func (s *Server) settleRetirement(ctx context.Context, r Retirement, state string, done error) error {
 	if err := s.store.SetRetirementState(r.OpID, state); err != nil {
 		log.Printf("console: lifetimes: retirement %s of %s: mark %s: %v", r.OpID, r.Host, state, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: retirement %s of %s: mark %s: %w", r.OpID, r.Host, state, err))
 		return errLifetimePending
 	}
 	return done
@@ -571,6 +591,7 @@ func (s *Server) deleteUnderRetiredSlot(ctx context.Context, r Retirement, again
 			return err
 		case !again:
 			log.Printf("console: lifetimes: retirement %s of %s: a body landed under the retired slot; it is stale and the next create of the hostname removes it: %v", r.OpID, r.Host, err)
+			jobFailed(ctx, fmt.Errorf("lifetimes: retirement %s of %s: a body landed under the retired slot; it is stale and the next create of the hostname removes it: %w", r.OpID, r.Host, err))
 			return nil
 		case round > 0:
 			return err
@@ -669,6 +690,7 @@ func (s *Server) terminateFenced(ctx context.Context, acct, app, host string, op
 	res, obs, err := s.fenceRecord(ctx, acct, app, host, op)
 	if err != nil {
 		log.Printf("console: lifetimes: %s/%s/%s: %v (pending)", acct, app, host, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: %s/%s/%s: %w (pending)", acct, app, host, err))
 		return obs, false, errLifetimePending
 	}
 	if res != fenced {
@@ -676,6 +698,7 @@ func (s *Server) terminateFenced(ctx context.Context, acct, app, host string, op
 	}
 	if err := terminate(); err != nil {
 		log.Printf("console: lifetimes: %s/%s/%s: terminate after the fence: %v (pending)", acct, app, host, err)
+		jobFailed(ctx, fmt.Errorf("lifetimes: %s/%s/%s: terminate after the fence: %w (pending)", acct, app, host, err))
 		return obs, false, errLifetimePending
 	}
 	return obs, false, nil

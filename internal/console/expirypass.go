@@ -6,8 +6,10 @@
 package console
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -31,7 +33,9 @@ func (s *Server) StartExpiryPass(ctx context.Context) {
 	// Each pass is a unit of record work (lifetimes_cutover.go): its purges
 	// remove instance records, so it is admitted as a writer.
 	lifetimesWorker(ctx, expiryPassInterval, func(ctx context.Context) {
-		s.lifetimesIteration(ctx, "expiry pass", true, false, func(ctx context.Context) { s.expiryPass(ctx, time.Now()) })
+		s.lifetimesIteration(ctx, "expiry pass", true, false, func(ctx context.Context) {
+			_ = s.jobs.Run(ctx, "StartExpiryPass", func(ctx context.Context) error { s.expiryPass(ctx, time.Now()); return nil })
+		})
 	})
 }
 
@@ -51,11 +55,13 @@ func (s *Server) expiryPass(ctx context.Context, now time.Time) {
 	rows, err := s.store.TemporaryAppRows()
 	if err != nil {
 		log.Printf("console: expiry pass: list temporary apps: %v", err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: list temporary apps: %w", err))
 		return
 	}
 	due, err := s.store.PurgeDueApps(now)
 	if err != nil {
 		log.Printf("console: expiry pass: list purges due: %v", err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: list purges due: %w", err))
 		return
 	}
 	if len(rows) == 0 && len(due) == 0 {
@@ -115,10 +121,12 @@ func (s *Server) settleAndReport(ctx context.Context, r AppRow, now time.Time, e
 	before, err := s.store.AppLife(r.AccountID, r.App)
 	if err != nil {
 		log.Printf("console: expiry pass: read %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: read %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
 	if err := s.settleApp(ctx, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
 		log.Printf("console: expiry pass: settle %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: settle %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
 	if before == nil || !before.Trashed() {
@@ -128,6 +136,7 @@ func (s *Server) settleAndReport(ctx context.Context, r AppRow, now time.Time, e
 	switch {
 	case err != nil:
 		log.Printf("console: expiry pass: re-read %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: re-read %s/%s: %w", r.Sqid, r.App, err))
 	case after == nil:
 		log.Printf("console: expiry pass: finished a purge of %s/%s made elsewhere; the name is free", r.Sqid, r.App)
 	case !after.Trashed():
@@ -136,16 +145,24 @@ func (s *Server) settleAndReport(ctx context.Context, r AppRow, now time.Time, e
 	}
 }
 
+// The expiry job's notes for the two steps that can fail with no error.
+var (
+	errNoMarker     = errors.New("no trash marker")
+	errRowUnchanged = errors.New("the row did not change")
+)
+
 // expireOne is spec §5 "Expire", steps 1-4, for one candidate.
 func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evidenceFunc) {
 	defer s.lockApp(r.Sqid, r.App)()
 	if err := s.settleApp(ctx, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
 		log.Printf("console: expiry pass: settle %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: settle %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
 	life, err := s.store.AppLife(r.AccountID, r.App)
 	if err != nil {
 		log.Printf("console: expiry pass: read %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: read %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
 	// A keep that ran after the listing set expires_at = 0, which fails > 0.
@@ -160,6 +177,7 @@ func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evid
 	}
 	if err := release.TrashApp(ctx, s.cfg.Releases, r.Sqid, r.App, expiryActor, now); err != nil {
 		log.Printf("console: expiry pass: trash %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: trash %s/%s: %w", r.Sqid, r.App, err))
 		return // step 3 wrote nothing; the next pass tries again
 	}
 	// Create-only: a marker that already existed keeps its clock, the same
@@ -167,12 +185,14 @@ func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evid
 	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, r.Sqid, r.App)
 	if err != nil || tomb == nil {
 		log.Printf("console: expiry pass: re-read marker %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: re-read marker %s/%s: %w", r.Sqid, r.App, cmp.Or(err, errNoMarker)))
 		return
 	}
 	if ok, err := s.store.ExpireAppRowContext(ctx, r.AccountID, r.App, tomb.DeletedAt); err != nil || !ok {
 		// The marker stands and the row is live. The next door or pass to
 		// touch the app settles it, with the temporary window (spec §5).
 		log.Printf("console: expiry pass: mark %s/%s trashed: changed=%v err=%v", r.Sqid, r.App, ok, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: mark %s/%s trashed: %w", r.Sqid, r.App, cmp.Or(err, errRowUnchanged)))
 		return
 	}
 	s.audit(acct, r.App, expiryActor, "expire", "moved "+r.App+" to the trash: it reached its expiry")
@@ -184,11 +204,13 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 	defer s.lockApp(r.Sqid, r.App)()
 	if err := s.settleApp(ctx, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
 		log.Printf("console: expiry pass: settle %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: settle %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
 	life, err := s.store.AppLife(r.AccountID, r.App)
 	if err != nil {
 		log.Printf("console: expiry pass: read %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: read %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
 	if life == nil || !life.Trashed() || life.PurgeAfter <= 0 || life.PurgeAfter > now.Unix() || life.PurgeFor <= 0 {
@@ -205,6 +227,7 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 	switch estate, err := s.mailEstate(ctx, acct, r.App); {
 	case err != nil:
 		log.Printf("console: expiry pass: read email estate %s/%s: %v; not purging", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: read email estate %s/%s: %w; not purging", r.Sqid, r.App, err))
 		return
 	case estate:
 		log.Printf("console: expiry pass: %s/%s has email estate; not purging it", r.Sqid, r.App)
@@ -223,6 +246,7 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 	case err == nil:
 		if err := s.store.PurgeAppRow(r.AccountID, r.App); err != nil {
 			log.Printf("console: expiry pass: release the name %s/%s: %v", r.Sqid, r.App, err)
+			jobFailed(ctx, fmt.Errorf("expiry pass: release the name %s/%s: %w", r.Sqid, r.App, err))
 			return
 		}
 		s.audit(acct, r.App, expiryActor, "purge", "deleted "+r.App+" permanently, 3 days after it went to the trash")
@@ -237,6 +261,7 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 		// Interrupted, a clock mismatch, a production flag, store estate:
 		// purge_after stays, and the next pass resumes or refuses again.
 		log.Printf("console: expiry pass: early purge %s/%s: %v", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: early purge %s/%s: %w", r.Sqid, r.App, err))
 	}
 }
 

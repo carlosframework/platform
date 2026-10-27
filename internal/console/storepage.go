@@ -149,7 +149,9 @@ func (s *Server) handleStoreApprovalsPage(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		log.Printf("console: storage bucket count: %v", err)
 	}
-	s.render(w, http.StatusOK, "store_approvals", page{Title: "Object storage applications", Address: addr, CSRF: raw, StoreQueue: v})
+	p := s.opPage(addr, raw, "store")
+	p.StoreQueue = v
+	s.render(w, http.StatusOK, "store_approvals", p)
 }
 
 func (s *Server) handleStoreDecisionPage(w http.ResponseWriter, r *http.Request) {

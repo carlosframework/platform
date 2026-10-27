@@ -463,16 +463,24 @@ func (s *Server) lifetimesWatchOnce(ctx context.Context) {
 	now := g.clock()
 	was := g.current()
 	g.observe(m, err, now)
+	if err != nil {
+		// Every watch that cannot read the marker is a failed run; the log
+		// line and the page below are rate-limited, the job status is not.
+		jobFailed(ctx, fmt.Errorf("%s: %w", pageLifetimesMarkerUnread, err))
+	}
 	if err != nil && g.pageDue(now) {
 		log.Printf("console: lifetimes: %s: %v", pageLifetimesMarkerUnread, err)
+		jobFailed(ctx, fmt.Errorf("%s: %w", pageLifetimesMarkerUnread, err))
 		if perr := alerting.Page(ctx, alerting.LevelIncident, pageLifetimesMarkerUnread, err.Error()); perr != nil {
 			log.Printf("console: lifetimes: page: %v", perr)
+			jobFailed(ctx, fmt.Errorf("lifetimes: page: %w", perr))
 		}
 	}
 	g.activateWhenDrained(now)
 	if is := g.current(); is != was {
 		if err != nil {
 			log.Printf("console: lifetimes: %s -> %s (the marker could not be read: %v)", was, is, err)
+			jobFailed(ctx, fmt.Errorf("lifetimes: %s -> %s (the marker could not be read: %w)", was, is, err))
 		} else {
 			log.Printf("console: lifetimes: %s -> %s", was, is)
 		}
@@ -502,6 +510,7 @@ func (s *Server) materializeAppsOnce(ctx context.Context) {
 		}
 		if err != nil {
 			log.Printf("console: could not converge app rows with the bucket: %v", err)
+			jobFailed(ctx, fmt.Errorf("could not converge app rows with the bucket: %w", err))
 		}
 	})
 }
@@ -517,7 +526,9 @@ func (s *Server) StartLifetimesCutoverWatch(ctx context.Context) {
 	if !s.lifetimesGoverned() {
 		return
 	}
-	lifetimesWorker(ctx, lifetimesWatchInterval, s.lifetimesWatchOnce)
+	lifetimesWorker(ctx, lifetimesWatchInterval, func(ctx context.Context) {
+		_ = s.jobs.Run(ctx, "StartLifetimesCutoverWatch", func(ctx context.Context) error { s.lifetimesWatchOnce(ctx); return nil })
+	})
 }
 
 // handleAPILifetimesCutover is `carlos system lifetimes cutover`: an
