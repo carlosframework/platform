@@ -363,8 +363,9 @@ while it is stopped.
 1. Stop the console.
 2. Run `console hosts-used roster -o roster.json`. It lists every box and
    bucket the regions and fleets use.
-3. Scan every target on the roster with `scripts/hosts-used-scan-aws.sh`
-   (in infra).
+3. Scan every target on the roster with `scripts/hosts-used-scan-aws.sh`.
+   Pass it a `--targets` coords file naming each box's instance and region
+   and each bucket's prefix. The script's header shows the format.
 4. Run `console hosts-used activate -roster roster.json -listings
    scan.jsonl`. A fleet that cannot be scanned can be closed instead, with
    `-close-fleet <fleet>`. A closed fleet takes no new instances. Regions

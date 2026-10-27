@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -22,7 +23,9 @@ import (
 //     is unmapped: nothing is normalised.
 //   - instances/<id>/ and .instances/<id>/ map to <id>, or for a hashed id
 //     ("_" + prefix + hash, provision.InstanceID) to the full host a file
-//     inside names; a hashed id with none is unmapped.
+//     inside names; a hashed id with none is unmapped. The readiness
+//     probe's own directory (instancectl.ProbeDirName) is the box's and
+//     skipped, by that exact name only.
 //   - .offline-moves/<host>/ maps to <host>, or is unmapped.
 //   - Any other hidden entry (.parked/<hash>/<host>/, .moves/, .hostexec/
 //     and the like) marks every host-like segment of its path, after the
@@ -46,6 +49,12 @@ func HostsFromBoxListing(paths []string) (hosts, unmapped []string) {
 				continue
 			}
 			id := segs[1]
+			// The readiness probe's own directory (made at bootstrap,
+			// internal/host/bootstrap.go), and whatever the probe leaves in
+			// it, is the box's. Only that exact name: no host can have it.
+			if id == instancectl.ProbeDirName {
+				continue
+			}
 			if strings.HasPrefix(id, "_") {
 				dir := segs[0] + "/" + id
 				if _, seen := hashed[dir]; !seen {

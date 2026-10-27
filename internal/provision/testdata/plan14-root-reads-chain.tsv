@@ -13,3 +13,4 @@ plan14-root-reads-ha-p1a-433.tsv	f8acbc0dd8828636e3f73d9afd0e539d3dfd1346e0232d9
 plan14-root-reads-rollup-tenant-tags.tsv	f8acbc0dd8828636e3f73d9afd0e539d3dfd1346e0232d91903c33d6eb27d820
 plan14-root-reads-alias-wake-338.tsv	deeddee1bf22a18562acda97cc34c6d73ee0dff1825100c73fa0be4c6a3f3e7b
 plan14-root-reads-analytics-onramp.tsv	f5afdacd495705841fcc8441eaefe0efb9db7056de281bb06d1714960a5575b7
+plan14-root-reads-nearest-region-scan.tsv	f5afdacd495705841fcc8441eaefe0efb9db7056de281bb06d1714960a5575b7

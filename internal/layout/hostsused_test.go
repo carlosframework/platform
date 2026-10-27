@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -141,5 +142,27 @@ func TestHashedInstanceDirWithoutHostIsUnmapped(t *testing.T) {
 	})
 	if len(hosts) != 0 || !reflect.DeepEqual(unmapped, []string{".instances/_zzz", "instances/" + id}) {
 		t.Fatalf("hosts %v unmapped %v", hosts, unmapped)
+	}
+}
+
+// The readiness probe's own instance directory (instancectl.ProbeDirName,
+// made at bootstrap under .instances/ and seen as instances/ on a box) is
+// the box's, not a host's: skipped with whatever the probe left in it. Only
+// that exact name is skipped; any other "_" id is still a hashed id, and
+// unmapped without a host-named file inside (discussion 437).
+func TestBoxListingSkipsTheProbeDir(t *testing.T) {
+	hosts, unmapped := HostsFromBoxListing([]string{
+		"instances/_probe", ".instances/_probe", "instances/_probe/link", ".instances/_probe/probe.example.com.db",
+		"./instances/_probe/",
+	})
+	if len(hosts) != 0 || len(unmapped) != 0 {
+		t.Fatalf("the probe dir maps to %q, unmapped %q; want nothing", hosts, unmapped)
+	}
+	_, unmapped = HostsFromBoxListing([]string{"instances/_probex", ".instances/_Probe", "instances/_probe.example.com"})
+	if want := []string{".instances/_Probe", "instances/_probe.example.com", "instances/_probex"}; !reflect.DeepEqual(unmapped, want) {
+		t.Fatalf("near-probe names: unmapped %q, want %q", unmapped, want)
+	}
+	if instancectl.ProbeDirName != "_probe" {
+		t.Fatalf("ProbeDirName = %q: the dev listings and this test assume _probe", instancectl.ProbeDirName)
 	}
 }

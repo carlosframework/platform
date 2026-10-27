@@ -64,6 +64,11 @@ func runner(t *testing.T, bin string, env ...string) func(args ...string) (strin
 }
 
 func TestMain(m *testing.M) {
+	// The fake aws CLI for the hosts-used scan script (hostsused_scan_test.go):
+	// this binary, run under the name aws.
+	if filepath.Base(os.Args[0]) == "aws" {
+		os.Exit(fakeAWS(os.Args[1:]))
+	}
 	// The GeoIP verifier verb: openGeoIP re-runs its own binary to verify
 	// the override in a child process, and under `go test` that binary is
 	// this one.
