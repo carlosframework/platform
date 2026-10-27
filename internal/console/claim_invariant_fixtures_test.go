@@ -897,6 +897,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /fleet/index":                                 claimRead("operator section index; reads nothing remote"),
 	"route GET /fleet/metrics":                               claimRead("operator box metrics"),
 	"route GET /fleet/people":                                claimRead("operator people and accounts list; SQLite only"),
+	"route GET /fleet/people/{address}":                      claimRead("operator person page; SQLite only, writes nothing"),
 	"route GET /fleet/store":                                 claimRead("operator entitlement queue page"),
 	"route GET /healthz":                                     claimRead("answers ok and the build"),
 	"route GET /invite/{token}":                              claimRead("shows an invitation; joining is the POST"),

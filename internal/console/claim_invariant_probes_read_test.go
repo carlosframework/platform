@@ -177,6 +177,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /fleet/index":              claimPageRead(nil, "/fleet/index", "rst-shell-console=\"index\""),
 	"route GET /fleet/metrics":            claimPageRead(nil, "/fleet/metrics", "<h1>Metrics</h1>"),
 	"route GET /fleet/people":             claimPageRead(nil, "/fleet/people", "<h1>People and accounts</h1>"),
+	"route GET /fleet/people/{address}":   claimPageRead(nil, "/fleet/people/paul@keymail.dev", "<h1>paul@keymail.dev</h1>"),
 	"route GET /fleet/store":              claimPageRead(claimWorldApply, "/fleet/store", "<h1>Storage requests</h1>"),
 	"route GET /healthz":                  claimPageRead(nil, "/healthz", "ok"),
 	"route GET /static/{hash}/{file...}":  claimPageRead(nil, assetURL("rastrillo/tokens.css"), "--rst-"),

@@ -14,13 +14,15 @@ import (
 
 // Activity at /fleet/activity (opactivity.go, templates/ops_activity.html).
 
-// feedRow is one rendered row's cells: who, the account cell's markup,
-// what and the app cell's markup.
-type feedRow struct{ Who, Account, What, App string }
+// feedRow is one rendered row's cells: who, where who links ("" for no
+// link), the account cell's markup, what and the app cell's markup.
+type feedRow struct{ Who, WhoHref, Account, What, App string }
 
+// feedRowCells is one row: When; Who, a link to the person page or plain
+// text; the account; What on one line (op_what's plain form); the app.
 var feedRowCells = regexp.MustCompile(`^><span class="rst-cell-mut" title="[^"]*">[^<]*</span>` +
-	`<span>([^<]*)</span>(<a href="[^"]*">[^<]*</a>|<span class="rst-cell-mut">none</span>)` +
-	`<span>([^<]*)</span>(<span>[^<]*</span>|<span class="rst-cell-mut">none</span>)</div>`)
+	`(?:<a href="([^"]*)">([^<]*)</a>|<span>([^<]*)</span>)(<a href="[^"]*">[^<]*</a>|<span class="rst-cell-mut">none</span>)` +
+	`<span co-clip(?: title="[^"]*")?>([^<]*)</span>(<span>[^<]*</span>|<span class="rst-cell-mut">none</span>)</div>`)
 
 // feedRows is the page's rows, newest first, each parsed to its cells.
 func feedRows(t *testing.T, body string) []feedRow {
@@ -35,7 +37,8 @@ func feedRows(t *testing.T, body string) []feedRow {
 		if m == nil {
 			t.Fatalf("a feed row is not When, Who, Account, What, App: %s", r)
 		}
-		out = append(out, feedRow{Who: html.UnescapeString(m[1]), Account: m[2], What: html.UnescapeString(m[3]), App: m[4]})
+		out = append(out, feedRow{Who: html.UnescapeString(m[2] + m[3]), WhoHref: html.UnescapeString(m[1]),
+			Account: m[4], What: html.UnescapeString(m[5]), App: m[6]})
 	}
 	return out
 }

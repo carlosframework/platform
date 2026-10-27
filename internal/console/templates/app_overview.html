@@ -86,7 +86,7 @@
 <h2>Recent activity</h2>
 <ul class="feed">
   {{range .Events}}
-  <li><span class="small" title="{{fmtTime .CreatedAt}}">{{ago .CreatedAt}}</span> {{.Address}} — {{.Detail}}</li>
+  <li><span class="small" title="{{fmtTime .CreatedAt}}">{{ago .CreatedAt}}</span> {{.Address}} — {{auditText .Action .Detail}}</li>
   {{end}}
 </ul>
 <p class="small"><a href="{{.Nav}}/apps/{{.AppName}}/activity">All activity</a></p>

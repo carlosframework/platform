@@ -525,10 +525,17 @@ func perfOperatorTargets() map[string][]perfTarget {
 	// One of the scale accounts, and a page 2,000 rows back from its newest.
 	activity = append(activity, ok("/fleet/activity?account="+opScaleAccount(3),
 		"/fleet/activity?before="+strconv.Itoa(opScaleAuditBase+1000))...)
+	// One scale person's rows (audit_by_actor), alone, with a kind, and
+	// with an account.
+	activity = append(activity, ok("/fleet/activity?who=person-0@example.com",
+		"/fleet/activity?who=person-0@example.com&kind=deploys",
+		"/fleet/activity?who=person-0@example.com&account="+opScaleAccount(0))...)
 	return map[string][]perfTarget{
 		"GET /fleet/people": ok("/fleet/people", "/fleet/people?show=accounts", "/fleet/people?q=person-1",
 			"/fleet/people?show=accounts&q=shop-1", "/fleet/people?page=3"),
 		"GET /fleet/activity": activity,
+		// A scale person: an owner with apps, other members and audit rows.
+		"GET /fleet/people/{address}": ok("/fleet/people/person-0@example.com"),
 	}
 }
 

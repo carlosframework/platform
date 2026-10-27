@@ -90,7 +90,7 @@ func TestPeoplePageListsPeopleAndAccounts(t *testing.T) {
 			t.Errorf("no row for %s", p.addr)
 			continue
 		}
-		wants := []string{`<span class="rst-nm">` + p.addr + `</span>`, peopleTitle(w.now.Add(-p.joined)), fmt.Sprintf("<span>%d</span>", p.accounts)}
+		wants := []string{`<a class="rst-nm" href="/fleet/people/` + p.addr + `">` + p.addr + `</a>`, peopleTitle(w.now.Add(-p.joined)), fmt.Sprintf("<span>%d</span>", p.accounts)}
 		if p.seen {
 			wants = append(wants, peopleTitle(w.now))
 		} else {

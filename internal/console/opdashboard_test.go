@@ -614,7 +614,7 @@ func TestDashboardLatestActivityAndNewestPeople(t *testing.T) {
 	}
 	for i, f := range feed {
 		r := rows[i+1]
-		if !strings.Contains(r, "<span>"+f.Address+"</span>") || !strings.Contains(r, "<span>"+f.Detail+"</span>") {
+		if !strings.Contains(r, `<a href="/fleet/people/`+f.Address+`">`+f.Address+"</a>") || !strings.Contains(r, "<span co-clip>"+f.Detail+"</span>") {
 			t.Errorf("activity row %d is not feed row %d (%s %s): %s", i+1, f.ID, f.Address, f.Detail, r)
 		}
 	}
@@ -623,7 +623,7 @@ func TestDashboardLatestActivityAndNewestPeople(t *testing.T) {
 	}
 	var signin, promotes string
 	for _, r := range rows[1:] {
-		if strings.Contains(r, "<span>Signed in</span>") {
+		if strings.Contains(r, "<span co-clip>Signed in</span>") {
 			signin = r
 		}
 		if strings.Contains(r, " live</span>") {
@@ -653,7 +653,7 @@ func TestDashboardLatestActivityAndNewestPeople(t *testing.T) {
 	}
 	for i, w := range want {
 		r := people[i+1]
-		if !strings.Contains(r, `<span class="rst-nm">`+w[0]+`</span>`) || !strings.Contains(r, w[1]) {
+		if !strings.Contains(r, `<a class="rst-nm" href="/fleet/people/`+w[0]+`">`+w[0]+`</a>`) || !strings.Contains(r, w[1]) {
 			t.Errorf("people row %d = %s, want %s with %s", i+1, r, w[0], w[1])
 		}
 	}

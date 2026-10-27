@@ -211,10 +211,18 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// is the rail a page's viewer sees, opnum a number with thousands
 	// commas, and opHeader and opEmpty build the partials' data in a
 	// template.
-	"opRail":   opRailFor,
-	"opnum":    opNumber,
-	"opHeader": func(title, sub string) opHeader { return opHeader{Title: title, Sub: sub} },
-	"opEmpty":  func(title, body string) opEmpty { return opEmpty{Title: title, Body: body} },
+	"opRail": opRailFor,
+	"opnum":  opNumber,
+	// opWhat is how an audit row's Detail shows on the operator pages, and
+	// auditText its words alone for the customer console (auditdetail.go).
+	"opWhat":    auditWhatOf,
+	"auditText": auditText,
+	// opPersonPath links a people-list row; opPersonHref an audit row's
+	// actor, "" when the actor is not a person (opperson.go).
+	"opPersonPath": opPersonPath,
+	"opPersonHref": opPersonHref,
+	"opHeader":     func(title, sub string) opHeader { return opHeader{Title: title, Sub: sub} },
+	"opEmpty":      func(title, body string) opEmpty { return opEmpty{Title: title, Body: body} },
 	// opPill, opStat and opMeter build op_status, op_stat and op_meter's
 	// data in a template; memUsedPct is a host's used memory for its meter,
 	// and memUsed the same figure in bytes for the meter's text.
@@ -1689,6 +1697,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /fleet/boxes", s.handleBoxes)
 	s.registerRoute("GET /fleet/index", s.handleOpIndex)
 	s.registerRoute("GET /fleet/people", s.handlePeople)
+	s.registerRoute("GET /fleet/people/{address}", s.handlePerson)
 	s.registerRoute("GET /fleet/store", s.handleStoreApprovalsPage)
 	s.registerRoute("POST /fleet/store/{account}/{decision}", s.handleStoreDecisionPage)
 	s.registerRoute("POST /a/{sqid}/store/apply", s.handleStoreApplyPage)
@@ -2319,6 +2328,10 @@ type page struct {
 
 	// Feed is Activity's data (/fleet/activity, opactivity.go).
 	Feed *feedView
+
+	// Person is one person's page data (/fleet/people/{address},
+	// opperson.go).
+	Person *personView
 
 	// /fleet, below the published boxes table: the per-host PRIVATE detail
 	// read straight out of status/boxes/ (HostRows, view.go). Raw numbers

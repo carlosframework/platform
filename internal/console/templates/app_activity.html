@@ -11,7 +11,7 @@
   {{range .Events}}
   <tr><td>{{fmtTime .CreatedAt}}</td><td>{{.Address}}</td>
     <td>{{if .Message}}{{.Message}}{{else}}—{{end}}</td>
-    <td>{{if .TargetURL}}<a href="{{.TargetURL}}">{{.Detail}}</a>{{else}}{{.Detail}}{{end}}</td>
+    <td>{{if .TargetURL}}<a href="{{.TargetURL}}">{{auditText .Action .Detail}}</a>{{else}}{{auditText .Action .Detail}}{{end}}</td>
   </tr>
   {{end}}
 </table>

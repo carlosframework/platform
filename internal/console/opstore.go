@@ -10,7 +10,8 @@ import (
 	"time"
 )
 
-// The operator pages' reads (/fleet, /fleet/people, /fleet/activity), with
+// The operator pages' reads (/fleet, /fleet/people, /fleet/people/{address},
+// /fleet/activity), with
 // their column and indexes, kept here so the feature is one file to read.
 //
 // Every statement below is a package-level constant so that
@@ -40,6 +41,9 @@ func (s *Store) migrateOperatorPages() error {
 		`CREATE INDEX IF NOT EXISTS memberships_by_address ON memberships (address, added_at);`,
 		`CREATE INDEX IF NOT EXISTS apps_by_creator ON apps (created_by);`,
 		`CREATE INDEX IF NOT EXISTS audit_by_action ON audit (action, id);`,
+		// One person's rows, newest first: the person page and Activity's
+		// ?who= filter. audit.address is the actor.
+		`CREATE INDEX IF NOT EXISTS audit_by_actor ON audit (address, id);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -131,6 +135,25 @@ LEFT JOIN live ON live.id = page.id
 LEFT JOIN crew ON crew.id = page.id`
 
 	opSQLAccountBySqid = `SELECT id, sqid, name, deleted_at FROM accounts WHERE sqid = ?1`
+
+	// One person (/fleet/people/{address}): their users row by its primary
+	// key; the live apps they created (apps_by_creator); and their live
+	// accounts, each with their role, its plan and its live apps. As for the
+	// lists, the memberships are cut first (memberships_by_address) and the
+	// apps counted for those accounts only. OperatorPerson puts the accounts
+	// in membership order in Go.
+	opSQLPerson     = `SELECT address, created_at, last_seen FROM users WHERE address = ?1`
+	opSQLPersonMade = `SELECT COUNT(*) FROM apps WHERE created_by = ?1 AND deleted_at = 0`
+	opSQLPersonHeld = `WITH held AS MATERIALIZED (SELECT account_id AS id, role, added_at FROM memberships WHERE address = ?1),
+live AS (SELECT apps.account_id AS id, COUNT(*) AS n
+  FROM held CROSS JOIN apps ON apps.account_id = held.id AND apps.deleted_at = 0
+  GROUP BY apps.account_id)
+SELECT accounts.id, accounts.sqid, accounts.name, held.role, held.added_at,
+  COALESCE(account_plans.plan, ''), COALESCE(live.n, 0)
+FROM held
+CROSS JOIN accounts ON accounts.id = held.id AND accounts.deleted_at = 0
+LEFT JOIN account_plans ON account_plans.account_id = held.id
+LEFT JOIN live ON live.id = held.id`
 	opSQLTouchLastSeen = `UPDATE users SET last_seen = ?1 WHERE address = ?2 AND last_seen < ?3`
 
 	// The activity feed, newest first by audit.id, one statement per filter
@@ -158,6 +181,17 @@ FROM audit LEFT JOIN accounts ON accounts.id = audit.account_id
 	opSQLFeedOther       = opSQLFeedColumns + `WHERE audit.action NOT IN (SELECT value FROM json_each(?1)) ORDER BY audit.id DESC LIMIT ?2`
 	opSQLFeedOtherBefore = opSQLFeedColumns + `WHERE audit.id < ?1
   AND audit.action NOT IN (SELECT value FROM json_each(?2)) ORDER BY audit.id DESC LIMIT ?3`
+	// One person: audit_by_actor. The account (?3, 0 for every account)
+	// and the action tests are made on each row, with + keeping them off
+	// audit_by_account and audit_by_action.
+	opSQLFeedActor = opSQLFeedColumns + `WHERE audit.address = ?1 AND audit.id < ?2
+  AND (?3 = 0 OR +audit.account_id = ?3) ORDER BY audit.id DESC LIMIT ?4`
+	opSQLFeedActorActions = opSQLFeedColumns + `WHERE audit.address = ?1 AND audit.id < ?2
+  AND (?3 = 0 OR +audit.account_id = ?3)
+  AND +audit.action IN (SELECT value FROM json_each(?4)) ORDER BY audit.id DESC LIMIT ?5`
+	opSQLFeedActorOther = opSQLFeedColumns + `WHERE audit.address = ?1 AND audit.id < ?2
+  AND (?3 = 0 OR +audit.account_id = ?3)
+  AND +audit.action NOT IN (SELECT value FROM json_each(?4)) ORDER BY audit.id DESC LIMIT ?5`
 )
 
 // OperatorAccount is an account row as an operator page sees it, deleted
@@ -185,6 +219,67 @@ func (s *Store) OperatorAccountBySqid(sqid string) (*OperatorAccount, error) {
 	}
 	a.Deleted = deleted != 0
 	return &a, nil
+}
+
+// PersonAccount is one live account a person is a member of, on the
+// person page.
+type PersonAccount struct {
+	ID               int64
+	Sqid, Name, Role string
+	Plan             string // "" when the account has no plan row
+	Apps             int    // the account's live apps
+	Added            time.Time
+}
+
+// PersonDetail is one person as the person page sees them.
+type PersonDetail struct {
+	Address          string
+	Joined, LastSeen time.Time // LastSeen zero when never seen
+	Apps             int       // live apps they created
+	Accounts         []PersonAccount
+}
+
+// OperatorPerson is the person whose users row has exactly that address, or
+// (nil, nil) when there is none. It only reads. Their accounts are in the
+// order they joined them (added_at, then account id).
+func (s *Store) OperatorPerson(address string) (*PersonDetail, error) {
+	var p PersonDetail
+	var joined, seen int64
+	err := s.db.QueryRow(opSQLPerson, address).Scan(&p.Address, &joined, &seen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	p.Joined, p.LastSeen = time.Unix(joined, 0).UTC(), timeOrZero(seen)
+	if err := s.db.QueryRow(opSQLPersonMade, p.Address).Scan(&p.Apps); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(opSQLPersonHeld, p.Address)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a PersonAccount
+		var added int64
+		if err := rows.Scan(&a.ID, &a.Sqid, &a.Name, &a.Role, &added, &a.Plan, &a.Apps); err != nil {
+			return nil, err
+		}
+		a.Added = time.Unix(added, 0).UTC()
+		p.Accounts = append(p.Accounts, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(p.Accounts, func(i, j int) bool {
+		if !p.Accounts[i].Added.Equal(p.Accounts[j].Added) {
+			return p.Accounts[i].Added.Before(p.Accounts[j].Added)
+		}
+		return p.Accounts[i].ID < p.Accounts[j].ID
+	})
+	return &p, nil
 }
 
 // TouchLastSeen records that address was seen at now. It never moves
@@ -415,9 +510,12 @@ func (s *Store) AccountsPage(q string, offset, limit int) ([]AccountRow, int, er
 
 // ActivityFilter narrows the activity feed. AccountID 0 is every account;
 // -1 means the account filter matched nothing, so the feed is empty.
-// Actions keeps only those actions; Exclude drops those (the "other" kind).
+// Actor, when set, keeps only the rows that address made (audit.address,
+// matched exactly). Actions keeps only those actions; Exclude drops those
+// (the "other" kind).
 type ActivityFilter struct {
 	AccountID        int64
+	Actor            string
 	Actions, Exclude []string
 }
 
@@ -442,6 +540,16 @@ func (s *Store) ActivityFeed(f ActivityFilter, beforeID int64, limit int) ([]Fee
 	actions := opUnique(f.Actions, f.Exclude)
 	if len(f.Actions) > 0 && len(actions) == 0 {
 		return nil, nil // every kind asked for is excluded
+	}
+	if f.Actor != "" {
+		switch {
+		case len(actions) > 0:
+			return s.feed(opSQLFeedActorActions, f.Actor, before, f.AccountID, opJSON(actions), limit)
+		case len(f.Exclude) > 0:
+			return s.feed(opSQLFeedActorOther, f.Actor, before, f.AccountID, opJSON(f.Exclude), limit)
+		default:
+			return s.feed(opSQLFeedActor, f.Actor, before, f.AccountID, limit)
+		}
 	}
 	if f.AccountID > 0 {
 		switch {

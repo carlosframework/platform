@@ -61,6 +61,7 @@ func TestMigrateOperatorPagesIsIdempotent(t *testing.T) {
 		"users_by_last_seen":     "users",
 		"memberships_by_address": "memberships",
 		"apps_by_creator":        "apps",
+		"audit_by_actor":         "audit",
 	}
 	for index, table := range want {
 		rows, err := s.db.Query(`SELECT name FROM pragma_index_list(?)`, table)
@@ -185,6 +186,30 @@ var opQueryPlans = []opPlanCase{
 	{name: "feed other", sql: opSQLFeedOther, args: []any{`["promote","rollback"]`, 50},
 		want:    []string{"SCAN audit"},
 		notWant: []string{"audit USING INDEX", "SCAN accounts"}},
+	{name: "person", sql: opSQLPerson, args: []any{"ann@example.com"},
+		want:    []string{"SEARCH users USING INDEX sqlite_autoindex_users_1 (address=?)"},
+		notWant: []string{"SCAN users"}},
+	{name: "person apps made", sql: opSQLPersonMade, args: []any{"ann@example.com"},
+		want:    []string{"SEARCH apps USING INDEX apps_by_creator (created_by=?)"},
+		notWant: []string{"SCAN apps"}},
+	{name: "person accounts", sql: opSQLPersonHeld, args: []any{"ann@example.com"},
+		want: []string{"SEARCH memberships USING INDEX memberships_by_address (address=?)",
+			"SEARCH accounts USING INTEGER PRIMARY KEY (rowid=?)",
+			"SEARCH account_plans USING INTEGER PRIMARY KEY (rowid=?)",
+			"SEARCH apps USING INDEX sqlite_autoindex_apps_1 (account_id=?)"},
+		notWant: []string{"SCAN memberships", "SCAN apps", "SCAN accounts", "SCAN account_plans", "SEARCH held USING AUTOMATIC"}},
+	{name: "feed actor", sql: opSQLFeedActor, args: []any{"ann@example.com", int64(math.MaxInt64), int64(0), 50},
+		want:    []string{"SEARCH audit USING INDEX audit_by_actor (address=? AND id<?)"},
+		notWant: []string{"SCAN audit", "audit_by_account", "audit_by_action", "SCAN accounts"}},
+	{name: "feed actor in an account", sql: opSQLFeedActor, args: []any{"ann@example.com", int64(math.MaxInt64), int64(7), 50},
+		want:    []string{"SEARCH audit USING INDEX audit_by_actor (address=? AND id<?)"},
+		notWant: []string{"SCAN audit", "audit_by_account", "audit_by_action", "SCAN accounts"}},
+	{name: "feed actor actions", sql: opSQLFeedActorActions, args: []any{"ann@example.com", int64(math.MaxInt64), int64(0), `["promote","rollback"]`, 50},
+		want:    []string{"SEARCH audit USING INDEX audit_by_actor (address=? AND id<?)"},
+		notWant: []string{"SCAN audit", "audit_by_account", "audit_by_action", "SCAN accounts"}},
+	{name: "feed actor other", sql: opSQLFeedActorOther, args: []any{"ann@example.com", int64(math.MaxInt64), int64(7), `["promote","rollback"]`, 50},
+		want:    []string{"SEARCH audit USING INDEX audit_by_actor (address=? AND id<?)"},
+		notWant: []string{"SCAN audit", "audit_by_account", "audit_by_action", "SCAN accounts"}},
 	{name: "feed other before", sql: opSQLFeedOtherBefore, args: []any{int64(71), `["promote","rollback"]`, 50},
 		want:    []string{"SEARCH audit USING INTEGER PRIMARY KEY (rowid<?)"},
 		notWant: []string{"SCAN audit", "SCAN accounts"}},
@@ -202,7 +227,10 @@ var opSQLByName = map[string]string{
 	"opSQLFeedAll": opSQLFeedAll, "opSQLFeedBefore": opSQLFeedBefore, "opSQLFeedAccount": opSQLFeedAccount,
 	"opSQLFeedAccountActions": opSQLFeedAccountActions, "opSQLFeedAccountOther": opSQLFeedAccountOther,
 	"opSQLFeedAction": opSQLFeedAction, "opSQLFeedOther": opSQLFeedOther, "opSQLFeedOtherBefore": opSQLFeedOtherBefore,
-	"opSQLPersonPage": "", "opSQLPersonLookups": "", "opSQLFeedColumns": "",
+	"opSQLPerson": opSQLPerson, "opSQLPersonMade": opSQLPersonMade, "opSQLPersonHeld": opSQLPersonHeld,
+	"opSQLFeedActor": opSQLFeedActor, "opSQLFeedActorActions": opSQLFeedActorActions,
+	"opSQLFeedActorOther": opSQLFeedActorOther,
+	"opSQLPersonPage":     "", "opSQLPersonLookups": "", "opSQLFeedColumns": "",
 }
 
 // opQueryPlan is the EXPLAIN QUERY PLAN detail lines of one statement.
@@ -968,7 +996,7 @@ func TestPeopleAndAccountsWithConcentratedOwnership(t *testing.T) {
 }
 
 // TestMigrateOperatorPagesOnAPopulatedStore runs the migration on a store
-// already holding the scale fixture: the column and the eight indexes are
+// already holding the scale fixture: the column and the nine indexes are
 // taken away, the store is closed, and the next Open puts them back. Both
 // opens are timed and printed (the second is the no-op baseline).
 func TestMigrateOperatorPagesOnAPopulatedStore(t *testing.T) {

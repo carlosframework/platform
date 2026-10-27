@@ -1,7 +1,8 @@
 {{/* Activity (/fleet/activity, opactivity.go): one card of audit rows,
      newest first, under a toolbar holding the kind filter and, when an
-     account filter is on, the line naming it with its clear link; Newest
-     and Older below. Everything computed in Go arrives in .Feed. */}}
+     account or a person filter is on, the line naming each with its clear
+     link; Newest and Older below. Everything computed in Go arrives in
+     .Feed. */}}
 {{define "ops_activity"}}{{template "op_top" .}}
 {{template "op_page_header" (opHeader .Title "All activity across every account, newest first.")}}
 {{with .Feed}}
@@ -11,11 +12,14 @@
     {{- if .AccountName}}
     <p co-filter>Showing only {{if .AccountDeleted}}{{.AccountName}} (deleted){{else}}{{.AccountName}}{{end}}. <a href="{{.Query.ClearAccountHref}}">Show all accounts</a></p>
     {{- end}}
+    {{- if .Who}}
+    <p co-filter>Showing only {{if .WhoHref}}<a href="{{.WhoHref}}">{{.Who}}</a>{{else}}{{.Who}}{{end}}. <a href="{{.Query.ClearWhoHref}}">Show all people</a></p>
+    {{- end}}
   </div>
   {{- if .Rows}}
   <div rst-lrow="head"><span>When</span><span>Who</span><span>Account</span><span>What</span><span>App</span></div>
   {{- range .Rows}}
-  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span><span>{{.Address}}</span>{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span>{{.Detail}}</span>{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
   {{- end}}
   {{- else}}
   {{template "op_empty" (opEmpty "" "No activity matches these filters.")}}

@@ -97,3 +97,13 @@
   <div rst-lrow><span>{{.Label}}</span><span>{{template "op_status" .Status}}</span>{{if .LastRan.IsZero}}<span>{{ago .LastRan}}</span>{{else}}<span title="{{fmtTime .LastRan}}">{{ago .LastRan}}</span>{{end}}<span>{{.Note}}</span></div>
   {{- end}}
 </div>{{end}}
+
+{{/* An audit row's actor (a string): a link to their person page when
+     the actor is a person's address, else the text as it is. */}}
+{{define "op_who"}}{{with opPersonHref .}}<a href="{{.}}">{{$}}</a>{{else}}<span>{{.}}</span>{{end}}{{end}}
+
+{{/* An audit row's What (a FeedRow): its sentence or stored text on one
+     line, cut with its whole text in title when long; or, for a row that
+     stored data (a run row included), its sentence or summary opening onto
+     the data (auditdetail.go). */}}
+{{define "op_what"}}{{with opWhat .Action .Detail}}{{if .JSON}}<details co-what><summary{{with .Title}} title="{{.}}"{{end}}>{{.Text}}</summary><pre>{{.JSON}}</pre></details>{{else}}<span co-clip{{with .Title}} title="{{.}}"{{end}}>{{.Text}}</span>{{end}}{{end}}{{end}}

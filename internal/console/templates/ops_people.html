@@ -30,7 +30,7 @@
   {{- if .People}}
   <div rst-lrow="head"><span>Person</span><span>Joined</span><span>Last seen</span><span>Accounts</span></div>
   {{- range .People}}
-  <div rst-lrow><span class="rst-nm">{{.Address}}</span><span class="rst-cell-mut" title="{{fmtTime .Joined}}">{{ago .Joined}}</span>{{if .LastSeen.IsZero}}<span class="rst-cell-mut">not yet</span>{{else}}<span class="rst-cell-mut" title="{{fmtTime .LastSeen}}">{{ago .LastSeen}}</span>{{end}}<span>{{opnum .Accounts}}</span></div>
+  <div rst-lrow><a class="rst-nm" href="{{opPersonPath .Address}}">{{.Address}}</a><span class="rst-cell-mut" title="{{fmtTime .Joined}}">{{ago .Joined}}</span>{{if .LastSeen.IsZero}}<span class="rst-cell-mut">not yet</span>{{else}}<span class="rst-cell-mut" title="{{fmtTime .LastSeen}}">{{ago .LastSeen}}</span>{{end}}<span>{{opnum .Accounts}}</span></div>
   {{- end}}
   {{- else if .Query.Q}}
   {{template "op_empty" (opEmpty "" "No people match that search.")}}

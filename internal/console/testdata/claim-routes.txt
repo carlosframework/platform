@@ -122,6 +122,7 @@ route GET /fleet/economics/accounts
 route GET /fleet/index
 route GET /fleet/metrics
 route GET /fleet/people
+route GET /fleet/people/{address}
 route GET /fleet/store
 route GET /healthz
 route GET /invite/{token}

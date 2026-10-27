@@ -47,7 +47,7 @@
 <div rst-card co-cols="people">
   <div rst-lrow="head"><span>Person</span><span>Account</span><span>Joined</span><span>Apps</span></div>
   {{- range .Newest}}
-  <div rst-lrow><span class="rst-nm">{{.Address}}</span>{{if .FirstAccount}}<span>{{.FirstAccount}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span class="rst-cell-mut" title="{{fmtTime .Joined}}">{{ago .Joined}}</span><span>{{opnum .Apps}}</span></div>
+  <div rst-lrow><a class="rst-nm" href="{{opPersonPath .Address}}">{{.Address}}</a>{{if .FirstAccount}}<span>{{.FirstAccount}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span class="rst-cell-mut" title="{{fmtTime .Joined}}">{{ago .Joined}}</span><span>{{opnum .Apps}}</span></div>
   {{- end}}
 </div>
 {{else}}{{template "op_empty" (opEmpty "" "No one has signed up yet.")}}{{end}}
@@ -57,7 +57,7 @@
 <div rst-card co-cols="activity">
   <div rst-lrow="head"><span>When</span><span>Who</span><span>What</span><span>App</span></div>
   {{- range .Activity}}
-  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span><span>{{.Address}}</span><span>{{.Detail}}</span>{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
   {{- end}}
 </div>
 {{else}}{{template "op_empty" (opEmpty "" "Nothing has happened yet.")}}{{end}}

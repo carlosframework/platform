@@ -29,6 +29,8 @@
 [co-cols="persons"]  { --rst-cols: minmax(12rem, 2fr) 7rem 7rem 6rem; }
 [co-cols="accounts"] { --rst-cols: minmax(10rem, 2fr) 7rem minmax(6rem, 1fr) 5rem 6rem; }
 [co-cols="feed"]     { --rst-cols: 6rem minmax(10rem, 1.2fr) minmax(7rem, 1fr) minmax(12rem, 2fr) minmax(7rem, 1fr); }
+[co-cols="personaccts"] { --rst-cols: minmax(10rem, 2fr) 7rem minmax(6rem, 1fr) 5rem; }
+[co-cols="personfeed"]  { --rst-cols: 6rem minmax(7rem, 1fr) minmax(12rem, 2fr) minmax(7rem, 1fr); }
 
 /* On a phone, Rastrillo's rows drop to a name and one value (its
    rst-m-hide hides the rest, at the same 800px). These lists have no
@@ -39,12 +41,15 @@
 @media (max-width: 800px) {
   [co-cols] > [rst-lrow] { grid-template-columns: minmax(0, 1fr) auto; }
   [co-cols="activity"] > [rst-lrow],
-  [co-cols="feed"] > [rst-lrow] { grid-template-columns: 6rem minmax(0, 1fr); }
+  [co-cols="feed"] > [rst-lrow],
+  [co-cols="personfeed"] > [rst-lrow] { grid-template-columns: 6rem minmax(0, 1fr); }
   [co-cols="people"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
   [co-cols="persons"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
   [co-cols="accounts"] > [rst-lrow] > :is(:nth-child(2), :nth-child(n+4)),
   [co-cols="activity"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
   [co-cols="feed"] > [rst-lrow] > :is(:nth-child(2), :nth-child(3), :nth-child(5)),
+  [co-cols="personfeed"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
+  [co-cols="personaccts"] > [rst-lrow] > :nth-child(n+3),
   [co-cols="boxes"] > [rst-lrow] > :nth-child(n+3),
   [co-cols="jobs"] > [rst-lrow] > :nth-child(n+3) { display: none; }
 }
@@ -57,9 +62,20 @@
    narrowed to, and the link that drops it. */
 [co-filter] { color: var(--rst-text-muted); font-size: var(--rst-fs-sm); margin: 0; }
 
-/* Activity's account links (each row's account, the filter line's clear
-   link): the accent, not the browser's default blue. */
-[co-cols="feed"] a { color: var(--rst-accent); }
+/* Activity's account and person links (each row's account and who, the
+   filter lines and their clear links), and the same links on the
+   dashboard's latest activity and a person's page: the accent, not the
+   browser's default blue. */
+[co-cols="feed"] a, [co-cols="activity"] a, [co-cols="personfeed"] a { color: var(--rst-accent); }
+
+/* An audit row's What (op_what): one line, cut with an ellipsis, its
+   whole text in the cell's title. A row that stored data opens onto it,
+   indented, wrapped and scrolling within the cell rather than widening the
+   row. */
+[co-clip] { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[co-what] { min-inline-size: 0; }
+[co-what] > summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[co-what] > pre { font-size: var(--rst-fs-sm); margin: var(--rst-sp-2) 0 0; max-block-size: 20rem; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
 
 /* A quiet note under a table or a band: what today's pages wrote as a
    <p class="small">. */

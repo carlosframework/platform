@@ -11,7 +11,9 @@ import (
 )
 
 // The copy gate of the operator pages plan (spec 2026-10-25, Part 3). The
-// record is docs/superpowers/plans/2026-10-25-operator-pages-copy.md. It
+// record is docs/superpowers/plans/2026-10-25-operator-pages-copy.md, and
+// the operator people detail change's record continues its ids
+// (2026-10-27-operator-people-detail-copy.md, OPS-155 to OPS-181). It
 // reuses the moves gate's helpers (parseCopyTable, checkMovesInventory,
 // checkMovesNoEmDash, checkRunBuilt, checkRunApplied) as the edge asset cache
 // gate does.
@@ -21,10 +23,18 @@ import (
 //   - TestOperatorPagesCopyBuiltRowsAreApprovedAndPresent: an id in
 //     operatorPagesCopyBuilt is an approved row, and its text is in the file
 //     it names. No pending string reaches code or templates.
+//   - TestOperatorPeopleDetailCopyInventory and
+//     TestOperatorPeopleDetailCopyBuiltRowsAreApprovedAndPresent: the same
+//     two checks for the second record, its rows OPS-155 to OPS-181 and its
+//     built list operatorPeopleDetailCopyBuilt.
 //
 // A row's file is a path relative to internal/console/, so the built rows are
 // checked under operatorPagesCopyRoot.
 const operatorPagesCopyRecordPath = "docs/superpowers/plans/2026-10-25-operator-pages-copy.md"
+
+// operatorPeopleDetailCopyRecordPath is the second record: the person page,
+// Activity's person filter and what an audit row says.
+const operatorPeopleDetailCopyRecordPath = "docs/superpowers/plans/2026-10-27-operator-people-detail-copy.md"
 
 const operatorPagesCopyRoot = "internal/console"
 
@@ -38,6 +48,33 @@ var operatorPagesCopyIDs = func() []string {
 	}
 	return ids
 }()
+
+// operatorPeopleDetailCopyIDs is the second record's inventory, pinned:
+// OPS-155 to OPS-181.
+var operatorPeopleDetailCopyIDs = func() []string {
+	ids := make([]string, 0, 27)
+	for i := 155; i <= 181; i++ {
+		ids = append(ids, "OPS-"+strconv.Itoa(i))
+	}
+	return ids
+}()
+
+// operatorPeopleDetailCopyBuilt is every row of the second record the code
+// or templates carry: all of them. OPS-174, OPS-177 and OPS-180 are checked through
+// operatorPagesShortGoText.
+var operatorPeopleDetailCopyBuilt = []string{
+	// The person page (opperson.go, templates/ops_person.html).
+	"OPS-155", "OPS-156", "OPS-157", "OPS-158", "OPS-159", "OPS-160",
+	// Activity's person filter (templates/ops_activity.html).
+	"OPS-161", "OPS-162",
+	// What an audit row says (auditdetail.go).
+	"OPS-163", "OPS-164", "OPS-165", "OPS-166", "OPS-167", "OPS-168", "OPS-169", "OPS-170",
+	"OPS-171", "OPS-172", "OPS-173", "OPS-174", "OPS-175", "OPS-176",
+	// A service's run (auditdetail.go).
+	"OPS-177",
+	// Review fixes: uploaded files, the box's explanation, no exit code.
+	"OPS-178", "OPS-179", "OPS-180", "OPS-181",
+}
 
 // operatorPagesCopyBuilt is every row whose text the code or templates carry.
 // The task that writes a row's text adds its entry here in the same commit.
@@ -97,7 +134,10 @@ func operatorPagesBuiltRows(rows []copyRow, entries []string) ([]copyRow, []stri
 // literal in its Go file, exactly: a two-letter word is checked as a literal,
 // never as a fragment of a longer one.
 var operatorPagesShortGoText = map[string]bool{
-	"OPS-80": true, // "OK", jobs.go
+	"OPS-80":  true, // "OK", jobs.go
+	"OPS-174": true, // "<run> on <box>", auditdetail.go's "%s on %s"
+	"OPS-177": true, // "<sentence>. <requester>", auditdetail.go's "%s. %s"
+	"OPS-180": true, // "<run>. <detail>", auditdetail.go's "%s. %s"
 }
 
 // checkOperatorPagesBuilt is every problem with the built entries: not
@@ -117,7 +157,10 @@ func checkOperatorPagesBuilt(rows []copyRow, entries []string, root string) []st
 }
 
 // checkShortGoText is the check for an operatorPagesShortGoText row: an
-// approved row whose Go file has a string literal equal to its text.
+// approved row whose Go file has a string literal equal to its text, or,
+// for a row with a placeholder, one whole text pattern of the file (a
+// literal or a format, with the file's consts read in place) that speaks
+// the row exactly.
 func checkShortGoText(r copyRow, root string) []string {
 	if r.Status != "approved" {
 		return nil // entryBuiltRows has already refused it
@@ -129,19 +172,31 @@ func checkShortGoText(r copyRow, root string) []string {
 	if err != nil {
 		return []string{r.ID + ": " + err.Error()}
 	}
-	if !goLiteralMatches(body, func(v string) bool { return v == r.Text }) {
-		return []string{r.ID + ": " + r.Path() + " has no string literal that is exactly " + strconv.Quote(r.Text)}
+	if goLiteralMatches(body, func(v string) bool { return v == r.Text }) {
+		return nil
 	}
-	return nil
+	if copyPlaceholder.MatchString(r.Text) {
+		for _, p := range goTextPatterns(r.Path(), body) {
+			if movesRowSpoken(r.Text, p) {
+				return nil
+			}
+		}
+	}
+	return []string{r.ID + ": " + r.Path() + " has no string literal that is exactly " + strconv.Quote(r.Text)}
 }
 
 func mustParseOperatorPagesCopyRecord(t *testing.T) []copyRow {
 	t.Helper()
-	raw, err := os.ReadFile(operatorPagesCopyRecordPath)
+	return mustParseOperatorCopyRecordAt(t, operatorPagesCopyRecordPath)
+}
+
+func mustParseOperatorCopyRecordAt(t *testing.T, path string) []copyRow {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := parseCopyTable(string(raw), operatorPagesCopyRecordPath, operatorPagesCopyIDPattern, "an OPS-<n>")
+	rows, err := parseCopyTable(string(raw), path, operatorPagesCopyIDPattern, "an OPS-<n>")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,6 +216,20 @@ func TestOperatorPagesCopyBuiltRowsAreApprovedAndPresent(t *testing.T) {
 	reportAll(t, checkOperatorPagesBuilt(mustParseOperatorPagesCopyRecord(t), operatorPagesCopyBuilt, operatorPagesCopyRoot))
 }
 
+func TestOperatorPeopleDetailCopyInventory(t *testing.T) {
+	rows := mustParseOperatorCopyRecordAt(t, operatorPeopleDetailCopyRecordPath)
+	reportAll(t, checkMovesInventory(rows, operatorPeopleDetailCopyIDs))
+	reportAll(t, checkMovesNoEmDash(rows))
+	if len(rows) != 27 {
+		t.Errorf("the record has %d rows, want 27", len(rows))
+	}
+}
+
+func TestOperatorPeopleDetailCopyBuiltRowsAreApprovedAndPresent(t *testing.T) {
+	rows := mustParseOperatorCopyRecordAt(t, operatorPeopleDetailCopyRecordPath)
+	reportAll(t, checkOperatorPagesBuilt(rows, operatorPeopleDetailCopyBuilt, operatorPagesCopyRoot))
+}
+
 // The gate itself (not acceptance: a unit test of the helper): an entry is
 // checked in the row's file under the root, a pending row, an unknown id and
 // a missing text are each refused, and a placeholder row matches on its fixed
@@ -175,13 +244,14 @@ func TestOperatorPagesCopyGateChecksTheRowsFile(t *testing.T) {
 	}
 	write("page.html", "<p>Nobody has signed up yet.</p>\n<p>2 things need attention</p>\n")
 	write("other.html", "<p>Something else entirely.</p>\n")
-	write("short.go", "package p\n\nconst word = \"OK\"\n")
+	write("short.go", "package p\n\nconst word = \"OK\"\n\nconst on = \"%s on %s\"\n")
 	write("long.go", "package p\n\nconst word = \"OKAY\" // OK\n")
 	rows := []copyRow{
 		{ID: "OPS-1", File: "page.html (the empty state)", Text: "Nobody has signed up yet.", Status: "approved"},
 		{ID: "OPS-2", File: "page.html", Text: "<n> things need attention", Status: "approved"},
 		{ID: "OPS-3", File: "page.html", Text: "A pending sentence goes here.", Status: "pending"},
 		{ID: "OPS-80", File: "short.go (status word)", Text: "OK", Status: "approved"},
+		{ID: "OPS-174", File: "short.go (a tail)", Text: "<run> on <box>", Status: "approved"},
 	}
 	cases := []struct {
 		name    string
@@ -196,6 +266,8 @@ func TestOperatorPagesCopyGateChecksTheRowsFile(t *testing.T) {
 		{"an entry named twice", []string{"OPS-1", "OPS-1"}, "twice"},
 		{"a short text is a whole literal", []string{"OPS-80"}, ""},
 		{"a short text inside a longer literal or a comment", []string{"OPS-80@long.go"}, "no string literal that is exactly"},
+		{"a short placeholder row is a whole format", []string{"OPS-174"}, ""},
+		{"a short placeholder row with no such format", []string{"OPS-174@long.go"}, "no string literal that is exactly"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
