@@ -1,0 +1,5 @@
+# Census overlay nearest-region-followups, written by census-propose (#369). census-ruling-nearest-region-followups, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-nearest-region-followups.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	e53421c8fa52765ef0db36d385755dbd58ebf59b5e719d7acf6608279eb98b1a
+@coverage	internal/provision	0d5bf577b785f7ecb036fdb2db90e6aac26da08b61892c222a3b0aea203842d9
+@coverage	internal/version	c28de6a760457238ddd84846b141b2ccdc2511cb76f5b68197370dfb6b829af1

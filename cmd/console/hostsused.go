@@ -46,6 +46,7 @@ func hostsActivationFromEnv() console.HostsActivation {
 		Registry:     envOr("CARLOS_REGISTRY", "/data/registry.db"),
 		HostClaim:    hostClaimEnabled(os.Getenv),
 		MovesEnabled: moves.Enabled(os.Getenv),
+		Floor:        console.HostsFloorNow(),
 	}
 }
 

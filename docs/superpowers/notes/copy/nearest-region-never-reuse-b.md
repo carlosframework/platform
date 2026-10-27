@@ -223,3 +223,21 @@ stop the console, run `console hosts-used invalidate`, start the console,
 add the box, then complete the history again.
 
 Reused existing strings: placement with the mode unreadable answers "could not update this app's instances — try again"; add-box with the mode unreadable answers "could not add the box — try again"; a create whose targets grew answers S4, and one whose targets cannot be read, or before the start-up check passes (now at seed and import too), answers S5. S4's <target> for an unnamed home region is "the home region".
+
+## Follow-ups #441 and #442: approved copy
+
+approved by delegated Luna pass on Paul's standing rule, 2026-10-27 (gpt-5.6-luna; C13 and README step 2 rewritten by Luna, MK1 and the floor paragraph approved as drafted). Apply verbatim. #441 adds no copy: the region allow-list refusals keep their bytes and name the home by its name.
+
+C13 (`console hosts-used activate`, a build that does not name a full commit, before anything is written):
+This console doesn't name a full commit, so the history's floor can't name one. Build it with make build-console, then run this again.
+
+MK1 (`make build-console` when git can't give the commit):
+build-console: git can't say which commit this is, so the console couldn't name it. Build from a git checkout.
+
+README, "Releasing the platform" step 2, after "Zip each Windows binary as a lone `carlos.exe`.":
+Build the console the same way, with `make build-console GOOS=linux GOARCH=arm64 SHA=vX.Y.Z`. Both targets stamp the tag's full commit into the binary. The console writes that commit into the hostname history's floor, and the console roll script refuses a floor with no commit. `console hosts-used activate` refuses a console without a full commit.
+
+README, "The history's floor", replacing its second sentence:
+The floor is the release that completed the
+history and the commit it was built from, and `status` shows both.
+Completing refuses a console that doesn't name its commit.

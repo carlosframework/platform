@@ -36,7 +36,11 @@ func buildConsole(t *testing.T) string {
 			return
 		}
 		consoleBin = filepath.Join(buildDir, "console")
-		build := exec.Command(goBin, "build", "-o", consoleBin, ".")
+		// The commit is stamped as the release recipe stamps it: activation
+		// refuses a console that names none (#442).
+		build := exec.Command(goBin, "build", "-ldflags",
+			"-X github.com/carlosframework/platform/internal/version.Commit=0123456789abcdef0123456789abcdef01234567",
+			"-o", consoleBin, ".")
 		build.Env = os.Environ()
 		if out, err := build.CombinedOutput(); err != nil {
 			buildErr = err

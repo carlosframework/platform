@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"runtime/debug"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -32,10 +32,11 @@ import (
 
 // The approved strings (docs/superpowers/notes/copy/nearest-region-never-reuse-b.md).
 const (
-	msgHostsAlreadyComplete = "The hostname history is already complete."                                                // C1
-	msgHostsNotActive       = "The hostname history is not active, so there is nothing to invalidate."                   // C12
-	msgHostsClaimsOn        = "This console runs host claims or live moves, so the hostname history can't be completed." // C11
-	msgHostsPageOperator    = "the hostname history is invalidated by an operator"                                       // D4
+	msgHostsAlreadyComplete = "The hostname history is already complete."                                                                                              // C1
+	msgHostsNotActive       = "The hostname history is not active, so there is nothing to invalidate."                                                                 // C12
+	msgHostsClaimsOn        = "This console runs host claims or live moves, so the hostname history can't be completed."                                               // C11
+	msgHostsPageOperator    = "the hostname history is invalidated by an operator"                                                                                     // D4
+	msgHostsFloorNoCommit   = "This console doesn't name a full commit, so the history's floor can't name one. Build it with make build-console, then run this again." // C13
 )
 
 func msgHostsNoListing(targets []string) string { // C7
@@ -93,6 +94,10 @@ type HostsActivation struct {
 	Registry     string
 	HostClaim    bool
 	MovesEnabled bool
+	// Floor is the build that completes the history, written as its floor:
+	// HostsFloorNow() for the console binary. Activate refuses one that does not
+	// name a full commit.
+	Floor provision.HostsFloor
 }
 
 // Roster reads the roster now: the edges files (all of them, read and
@@ -283,19 +288,18 @@ func recordFacts(ctx context.Context, rel release.Store) (hosts []string, unfini
 	return hosts, unfinished, "", nil
 }
 
-// floorNow is this build: its version and, when the build carries it, its
-// commit.
-func floorNow() provision.HostsFloor {
-	f := provision.HostsFloor{Version: version.Build}
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, kv := range bi.Settings {
-			if kv.Key == "vcs.revision" {
-				f.Commit = kv.Value
-			}
-		}
-	}
-	return f
+// HostsFloorNow is this build: its version and its commit, as stamped by the
+// release recipe or recorded by Go (version.Revision). It can be empty;
+// Activate refuses then.
+func HostsFloorNow() provision.HostsFloor {
+	return provision.HostsFloor{Version: version.Build, Commit: version.Revision()}
 }
+
+// fullCommit is a whole git object name in lower-case hex: 40 characters,
+// or 64 in a SHA-256 repository. roll-console.sh resolves the floor's
+// commit in the platform checkout, so anything else (empty, abbreviated, a
+// tag or ref name) is refused before the history is touched (#442).
+var fullCommit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 // Activate makes the history active. scanned is the roster the adapter
 // scanned, listings its output, closeFleets the fleets not scanned. It
@@ -307,6 +311,9 @@ func floorNow() provision.HostsFloor {
 // the records, the lifetime tables and the listings, writes the floor and
 // the active mode, and answers how many hostnames the history holds.
 func (a HostsActivation) Activate(ctx context.Context, scanned HostsRoster, listings []provision.TargetListing, closeFleets []string) (int, error) {
+	if !fullCommit.MatchString(a.Floor.Commit) {
+		return 0, errors.New(msgHostsFloorNoCommit)
+	}
 	if a.HostClaim || a.MovesEnabled {
 		return 0, errors.New(msgHostsClaimsOn)
 	}
@@ -434,7 +441,7 @@ func (a HostsActivation) Activate(ctx context.Context, scanned HostsRoster, list
 	if err != nil {
 		return 0, fmt.Errorf("read the floor: %w", err)
 	}
-	if _, err := provision.WriteHostsFloor(ctx, a.Releases, floorNow(), floorETag); err != nil {
+	if _, err := provision.WriteHostsFloor(ctx, a.Releases, a.Floor, floorETag); err != nil {
 		return 0, fmt.Errorf("write the floor: %w", err)
 	}
 	var examined []string

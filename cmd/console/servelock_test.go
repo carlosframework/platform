@@ -3,12 +3,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // The serve lock is exclusive across processes: a second taker is refused
@@ -37,12 +41,14 @@ func TestServeLockIsExclusive(t *testing.T) {
 	again.Close()
 }
 
-// buildConsole builds this binary once per test.
-func buildConsole(t *testing.T) (bin, dir string) {
+// buildConsole builds this binary once per test, with any extra go build
+// flags.
+func buildConsole(t *testing.T, flags ...string) (bin, dir string) {
 	t.Helper()
 	dir = t.TempDir()
 	bin = filepath.Join(dir, "console")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+	args := append(append([]string{"build"}, flags...), "-o", bin, ".")
+	if out, err := exec.Command("go", args...).CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	return bin, dir
@@ -66,7 +72,7 @@ func runConsole(t *testing.T, bin, dir, db string, args ...string) string {
 // order: the roster is written, activation completes the history, and
 // invalidate invalidates it.
 func TestHostsUsedVerbsNeedTheConsoleStopped(t *testing.T) {
-	bin, dir := buildConsole(t)
+	bin, dir := buildConsole(t, releaseBuild(testCommit)...)
 	db := filepath.Join(dir, "console.db")
 	roster := filepath.Join(dir, "roster.json")
 	listings := filepath.Join(dir, "scan.jsonl")
@@ -103,8 +109,64 @@ func TestHostsUsedVerbsNeedTheConsoleStopped(t *testing.T) {
 		if out := runConsole(t, bin, dir, db, v...); !strings.Contains(out, want[i]) {
 			t.Fatalf("%v with the console stopped printed:\n%s", v, out)
 		}
+		if v[1] == "activate" {
+			// The floor names the release and the commit the recipe stamped
+			// (#442), though the build carries no vcs.revision.
+			f, _, err := provision.ReadHostsFloor(context.Background(), release.NewDirStore(filepath.Join(dir, "bucket")))
+			if err != nil || f == nil || *f != (provision.HostsFloor{Version: "v9.9.9", Commit: testCommit}) {
+				t.Fatalf("floor = %+v %v, want v9.9.9 at %s", f, err, testCommit)
+			}
+		}
 	}
 }
+
+// testCommit is the commit the release-shaped builds stamp.
+const testCommit = "0123456789abcdef0123456789abcdef01234567"
+
+// releaseBuild is the release recipe's console build (README, "Releasing
+// the platform"): from a linked worktree, so with -buildvcs=false and no
+// vcs.revision, and with the tag and the commit stamped by -ldflags. An
+// empty commit is a build made before the recipe stamped one.
+func releaseBuild(commit string) []string {
+	ld := "-X github.com/carlosframework/platform/internal/version.Build=v9.9.9"
+	if commit != "" {
+		ld += " -X github.com/carlosframework/platform/internal/version.Commit=" + commit
+	}
+	return []string{"-buildvcs=false", "-ldflags", ld}
+}
+
+// TestHostsUsedActivateRefusesABuildWithNoCommit (#442): through the built
+// binary, a release console that does not name its commit refuses to
+// complete the history, and writes no floor and no mode, rather than
+// writing a floor roll-console.sh would refuse on every later roll.
+func TestHostsUsedActivateRefusesABuildWithNoCommit(t *testing.T) {
+	bin, dir := buildConsole(t, releaseBuild("")...)
+	db := filepath.Join(dir, "console.db")
+	roster := filepath.Join(dir, "roster.json")
+	listings := filepath.Join(dir, "scan.jsonl")
+	if err := os.MkdirAll(filepath.Join(dir, "bucket"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(listings, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := runConsole(t, bin, dir, db, "hosts-used", "roster", "-o", roster); !strings.Contains(out, "roster written to ") {
+		t.Fatalf("roster printed:\n%s", out)
+	}
+	if out := runConsole(t, bin, dir, db, "hosts-used", "activate", "-roster", roster, "-listings", listings); !strings.Contains(out, msgFloorNoCommit) {
+		t.Fatalf("activate with no commit printed:\n%s", out)
+	}
+	store := release.NewDirStore(filepath.Join(dir, "bucket"))
+	if f, _, err := provision.ReadHostsFloor(context.Background(), store); err != nil || f != nil {
+		t.Fatalf("floor = %+v %v, want none", f, err)
+	}
+	if st, _, err := provision.ReadHostsState(context.Background(), store); err != nil || st.Mode == provision.HostsModeActive {
+		t.Fatalf("mode = %+v %v, want not active", st, err)
+	}
+}
+
+// msgFloorNoCommit is C13 as the binary prints it.
+const msgFloorNoCommit = "This console doesn't name a full commit, so the history's floor can't name one. Build it with make build-console, then run this again."
 
 // TestServeRefusesWithoutTheLock: through the built binary, console serve
 // takes the lock before anything else, making the database's directory on

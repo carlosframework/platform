@@ -214,8 +214,13 @@ func ReadHostsFloor(ctx context.Context, s release.Store) (*HostsFloor, string, 
 	return &f, etag, nil
 }
 
-// WriteHostsFloor writes @floor on ifMatch, as WriteHostsMode.
+// WriteHostsFloor writes @floor on ifMatch, as WriteHostsMode. A floor that
+// names no commit is refused and nothing is written: roll-console.sh checks
+// commits only, so it would refuse every later console roll (#442).
 func WriteHostsFloor(ctx context.Context, s release.Store, f HostsFloor, ifMatch string) (string, error) {
+	if f.Commit == "" {
+		return "", fmt.Errorf("provision: hosts used: %s: the floor names no commit", HostsFloorKey)
+	}
 	body, err := json.Marshal(f)
 	if err != nil {
 		return "", err

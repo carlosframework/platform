@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime/debug"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/provision"
@@ -53,21 +52,9 @@ func buildMeetsFloor(floor provision.HostsFloor, build, commit string) bool {
 	return releaseBuild(build) && releaseBuild(floor.Version) && !newerVersion(floor.Version, build)
 }
 
-// thisBuildCommit is the commit this binary was built from, when it says.
-func thisBuildCommit() string {
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, kv := range bi.Settings {
-			if kv.Key == "vcs.revision" {
-				return kv.Value
-			}
-		}
-	}
-	return ""
-}
-
 // checkMigrationFloorNow is checkMigrationFloor for this build.
 func checkMigrationFloorNow(ctx context.Context, store release.Store) error {
-	return checkMigrationFloor(ctx, store, version.Build, thisBuildCommit())
+	return checkMigrationFloor(ctx, store, version.Build, version.Revision())
 }
 
 // migrationRecordHost is a record key's hostname and whether the record is a

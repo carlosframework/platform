@@ -1,5 +1,9 @@
 SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
-LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$(SHA)
+# COMMIT is the full commit, stamped beside the version: a console names it
+# in the hostname history's floor, and release builds from a linked
+# worktree (-buildvcs=false) have no other record of it (#442).
+COMMIT := $(shell git rev-parse HEAD 2>/dev/null)
+LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$(SHA) -X github.com/carlosframework/platform/internal/version.Commit=$(COMMIT)
 GOOS ?=
 GOARCH ?=
 
@@ -22,6 +26,7 @@ build:
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags "$(LDFLAGS)" -o carlos .
 
 build-console:
+	@test -n "$(COMMIT)" || { echo "build-console: git can't say which commit this is, so the console couldn't name it. Build from a git checkout." >&2; exit 1; }
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -trimpath -ldflags "$(LDFLAGS)" -o console ./cmd/console
 
 fmt:

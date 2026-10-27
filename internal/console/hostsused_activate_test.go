@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // putHostsEdges publishes one box's edges file.
@@ -38,8 +39,11 @@ func invFx(t *testing.T) lifetimesFx {
 	return l
 }
 
+// testFloor is the build the activation tests complete the history as.
+var testFloor = provision.HostsFloor{Version: "v0.0.0-test", Commit: "0123456789abcdef0123456789abcdef01234567"}
+
 func activation(l lifetimesFx) HostsActivation {
-	return HostsActivation{DB: l.fx.st, Releases: l.fx.rel, Registry: l.fx.srv.cfg.Registry}
+	return HostsActivation{DB: l.fx.st, Releases: l.fx.rel, Registry: l.fx.srv.cfg.Registry, Floor: testFloor}
 }
 
 func rosterOf(t *testing.T, l lifetimesFx) HostsRoster {
@@ -104,8 +108,8 @@ func TestActivateHistoricalOnlyNameAllowed(t *testing.T) {
 	if err != nil || st.Mode != provision.HostsModeActive || !contains(st.Examined, "region:ie") {
 		t.Fatalf("state = %+v %v, want active with region:ie examined", st, err)
 	}
-	if f, _, err := provision.ReadHostsFloor(context.Background(), l.fx.rel); err != nil || f == nil || f.Version == "" {
-		t.Fatalf("floor = %+v %v, want written", f, err)
+	if f, _, err := provision.ReadHostsFloor(context.Background(), l.fx.rel); err != nil || f == nil || *f != testFloor {
+		t.Fatalf("floor = %+v %v, want %+v", f, err, testFloor)
 	}
 	if _, err := activate(t, l, clean(nil, nil)); err == nil || err.Error() != msgHostsAlreadyComplete {
 		t.Fatalf("activate again = %v, want C1", err)
@@ -352,6 +356,44 @@ func TestInvalidateOffline(t *testing.T) {
 	st, _, err := provision.ReadHostsState(context.Background(), l.fx.rel)
 	if err != nil || st.Mode != provision.HostsModeInvalidated || st.Reason != msgHostsPageOperator {
 		t.Fatalf("state = %+v %v, want invalidated with D4", st, err)
+	}
+}
+
+// TestActivateRefusesABuildThatNamesNoCommit (#442): the floor must name
+// the commit this console was built from, because roll-console.sh checks
+// commits only and refuses a floor that names just a release. A build that
+// does not name a full commit is refused before anything is written: no
+// mark, no floor, and the mode stays as it was.
+func TestActivateRefusesABuildThatNamesNoCommit(t *testing.T) {
+	for _, commit := range []string{"", "0123abc", "HEAD", "0123456789ABCDEF0123456789ABCDEF01234567", "v0.28.28"} {
+		t.Run("commit "+commit, func(t *testing.T) {
+			l := invFx(t)
+			a := activation(l)
+			a.Floor = provision.HostsFloor{Version: "v0.28.28", Commit: commit}
+			_, err := a.Activate(context.Background(), rosterOf(t, l), clean([]string{"kept.shop.example.com.db"}, nil), nil)
+			refusedWith(t, err, msgHostsFloorNoCommit)
+			if marked(t, l.fx.rel, "kept.shop.example.com") {
+				t.Fatal("the refused activation marked a hostname")
+			}
+			if f, _, err := provision.ReadHostsFloor(context.Background(), l.fx.rel); err != nil || f != nil {
+				t.Fatalf("floor = %+v %v, want none", f, err)
+			}
+			if st, _, err := provision.ReadHostsState(context.Background(), l.fx.rel); err != nil || st.Mode == provision.HostsModeActive {
+				t.Fatalf("state = %+v %v, want not active", st, err)
+			}
+		})
+	}
+}
+
+// TestFloorNowNamesTheStampedCommit (#442): the floor this build writes
+// carries the commit the release recipe stamps with -ldflags, which is all
+// a -buildvcs=false build has.
+func TestFloorNowNamesTheStampedCommit(t *testing.T) {
+	old := version.Commit
+	t.Cleanup(func() { version.Commit = old })
+	version.Commit = "89abcdef0123456789abcdef0123456789abcdef"
+	if f := HostsFloorNow(); f.Version != version.Build || f.Commit != version.Commit {
+		t.Fatalf("HostsFloorNow = %+v, want version %q commit %q", f, version.Build, version.Commit)
 	}
 }
 

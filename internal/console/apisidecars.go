@@ -271,13 +271,19 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
 		return
 	}
-	region := strings.TrimSpace(req.Region)
+	// The home region's NAME normalizes to the record's "" before any
+	// validation, as at the instance door (issue #346): the home's boxes
+	// serve region "", so a record naming the home's code would be served
+	// by none, and the hostname history examines the home as "" (#441).
+	// The allow-list then reads the normalized code, as the instance door's
+	// does.
+	region := s.homeRegionIn(strings.TrimSpace(req.Region))
 	if placed != "" {
 		region = placed
 	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
 		if len(m.Regions) > 0 {
-			msg = "region " + region + " is not one this app's sidecars run in — allowed: " + strings.Join(m.Regions, ", ")
+			msg = "region " + s.homeRegionOut(region) + " is not one this app's sidecars run in — allowed: " + strings.Join(m.Regions, ", ")
 		}
 		jsonError(w, http.StatusBadRequest, msg)
 		return

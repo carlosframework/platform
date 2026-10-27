@@ -165,6 +165,20 @@ func TestHostsFloorRoundTrips(t *testing.T) {
 	}
 }
 
+// TestWriteHostsFloorRefusesNoCommit (#442): a floor that names only a
+// version is refused by roll-console.sh (a tag can be moved), so it is never
+// written: the old floor stays as it was.
+func TestWriteHostsFloorRefusesNoCommit(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if _, err := WriteHostsFloor(ctx, s, HostsFloor{Version: "v0.28.28"}, ""); err == nil {
+		t.Fatal("a floor with no commit was written")
+	}
+	if f, _, err := ReadHostsFloor(ctx, s); err != nil || f != nil {
+		t.Fatalf("after the refusal the floor is (%+v, %v), want none", f, err)
+	}
+}
+
 // TestWriteRecordRefusesKindChange: a record's kind is fixed at create, so
 // an exempt record (static, service) can never become a data kind in place
 // and skip the mark its create would have written.
