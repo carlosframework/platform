@@ -1,5 +1,27 @@
 {
   "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "v0.28.29": {
+    "Sidecars take the home region by its code.": [
+      "nearest-region-followups"
+    ],
+    "Plans through Stripe Checkout, switched off.": [
+      "plans-6b-checkout-flow"
+    ],
+    "Build a console with `make build-console`.": [
+      "nearest-region-followups"
+    ]
+  },
+  "v0.28.28": {
+    "New accounts start with analytics on.": [
+      "analytics-onramp"
+    ],
+    "Operator pages move to a new layout.": [
+      "operator-pages"
+    ],
+    "A script scans for the hostname history.": [
+      "nearest-region-scan"
+    ]
+  },
   "v0.28.7": {
     "`carlos logs` now shows each run.": [
       "run-lifecycle-logs-325"
