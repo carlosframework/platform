@@ -314,7 +314,7 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 	if err := b.haContained(rt); err != nil {
 		return nil, refusedUncontained(err)
 	}
-	proofs := hafresh.Proofs{SameBoxEmpty: b.sameBoxEmpty(ctx, rt)}
+	proofs := hafresh.Proofs{SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt)}
 	held, err := acquireHALease(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs)
 	if err != nil {
 		return nil, leaseError(err)

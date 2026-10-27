@@ -901,9 +901,9 @@ func TestFailedWakeKeepsLeaseWhileSliceHoldsAReplacement(t *testing.T) {
 		t.Fatalf("no retained wake with its replica: %+v", u)
 	}
 	other := s.peer(t)
-	lease.SetSelf(hafresh.Self{Ref: "b", IID: "i-b"})
+	lease.SetSelf(hafresh.Self{Ref: "b", IID: "i-b", Account: "111122223333", Region: "eu-west-1"})
 	_, err := other.b.Acquire(context.Background(), other.rt)
-	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a"})
+	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
 	var held *errLeaseHeld
 	if !errors.As(err, &held) {
 		t.Fatalf("another box acquired the host beside its replacement: %v", err)

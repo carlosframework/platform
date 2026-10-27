@@ -33,13 +33,13 @@ func TestAgentEntrySetsOwnerBeforeRun(t *testing.T) {
 	}
 }
 
-// The box's reference is its metrics label; its instance id comes from one
-// identity-document read, "" when that read fails.
+// The box's reference is its metrics label; its instance id, account and
+// region come from one identity-document read, "" when that read fails.
 func TestHASelfNowNamesTheBox(t *testing.T) {
-	f := &fakeIMDS{doc: `{"accountId":"123456789012","instanceId":"i-0a61f580df1acfa65"}`}
+	f := &fakeIMDS{doc: `{"accountId":"111122223333","instanceId":"i-0a61f580df1acfa65","region":"eu-west-1"}`}
 	getenv := envOf(map[string]string{"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box"})
 	want := metricsBoxLabel(getenv, readMachineID())
-	if got := haSelfNow(getenv, imdsClient(f)); got != (hafresh.Self{Ref: want, IID: "i-0a61f580df1acfa65"}) ||
+	if got := haSelfNow(getenv, imdsClient(f)); got != (hafresh.Self{Ref: want, IID: "i-0a61f580df1acfa65", Account: "111122223333", Region: "eu-west-1"}) ||
 		!slices.Equal(f.calls, []string{"PUT /latest/api/token", "GET " + imdsIdentityDocument}) {
 		t.Fatalf("%+v after %q, want ref %q", got, f.calls, want)
 	}
@@ -70,7 +70,7 @@ func (f *failingFor) RoundTrip(r *http.Request) (*http.Response, error) {
 // until it answers, then set once, with the reference; the retry ends
 // there, or when its context does.
 func TestHASelfRetrySetsALateInstanceID(t *testing.T) {
-	f := &failingFor{fakeIMDS: &fakeIMDS{doc: `{"instanceId":"i-0abc"}`}, n: 2}
+	f := &failingFor{fakeIMDS: &fakeIMDS{doc: `{"accountId":"111122223333","instanceId":"i-0abc","region":"eu-west-1"}`}, n: 2}
 	getenv := envOf(map[string]string{"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box"})
 	var set []hafresh.Self
 	done := make(chan struct{})
@@ -83,11 +83,81 @@ func TestHASelfRetrySetsALateInstanceID(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the retry never ended")
 	}
-	if want := (hafresh.Self{Ref: metricsBoxLabel(getenv, readMachineID()), IID: "i-0abc"}); len(set) != 1 || set[0] != want || len(f.calls) != 6 {
+	if want := (hafresh.Self{Ref: metricsBoxLabel(getenv, readMachineID()), IID: "i-0abc", Account: "111122223333", Region: "eu-west-1"}); len(set) != 1 || set[0] != want || len(f.calls) != 6 {
 		t.Fatalf("set %+v after %d requests, want once %+v after 3 reads", set, len(f.calls), want)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	haSelfRetry(ctx, getenv, imdsClient(&fakeIMDS{status: 500}), time.Hour, func(hafresh.Self) { t.Fatal("set with no instance id") })
+}
+
+// docSwitch serves a document that changes between reads.
+type docSwitch struct {
+	*fakeIMDS
+	docs []string // the document each read gets; the last one repeats
+	read int
+}
+
+func (d *docSwitch) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == imdsIdentityDocument {
+		d.fakeIMDS.doc = d.docs[min(d.read, len(d.docs)-1)]
+		d.read++
+	}
+	return d.fakeIMDS.RoundTrip(r)
+}
+
+// A document with an instance id but no region is not an identity yet:
+// the retry waits for the tick that brings all of it, and sets it once.
+func TestHASelfRetryWaitsForTheWholeIdentity(t *testing.T) {
+	d := &docSwitch{fakeIMDS: &fakeIMDS{}, docs: []string{
+		`{"accountId":"111122223333","instanceId":"i-0abc"}`,
+		`{"accountId":"111122223333","instanceId":"i-0abc"}`,
+		`{"accountId":"111122223333","instanceId":"i-0abc","region":"eu-west-1"}`,
+	}}
+	getenv := envOf(map[string]string{"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box"})
+	var set []hafresh.Self
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		haSelfRetry(context.Background(), getenv, &http.Client{Transport: d}, time.Millisecond, func(s hafresh.Self) { set = append(set, s) })
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the retry never ended")
+	}
+	want := hafresh.Self{Ref: metricsBoxLabel(getenv, readMachineID()), IID: "i-0abc", Account: "111122223333", Region: "eu-west-1"}
+	if len(set) != 1 || set[0] != want || d.read != 3 {
+		t.Fatalf("set %+v after %d document reads, want once %+v after 3", set, d.read, want)
+	}
+}
+
+// The production entry (the code RunAgent runs once the group reference
+// is resolved): a startup identity with an instance id but no region
+// starts the retry, and a later complete document reaches the lease
+// identity. A complete startup identity starts nothing.
+func TestAgentRetriesAPartialIdentity(t *testing.T) {
+	t.Cleanup(func() { lease.SetSelf(hafresh.Self{}) })
+	getenv := envOf(map[string]string{"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box"})
+	ref := metricsBoxLabel(getenv, readMachineID())
+	partial := hafresh.Self{Ref: ref, IID: "i-0abc", Account: "111122223333"}
+	d := &docSwitch{fakeIMDS: &fakeIMDS{}, docs: []string{`{"accountId":"111122223333","instanceId":"i-0abc","region":"eu-west-1"}`}}
+	lease.SetSelf(partial)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if !startHASelfRetry(ctx, partial, getenv, &http.Client{Transport: d}, time.Millisecond, lease.SetSelf) {
+		t.Fatal("a partial identity did not start the retry")
+	}
+	want := hafresh.Self{Ref: ref, IID: "i-0abc", Account: "111122223333", Region: "eu-west-1"}
+	deadline := time.Now().Add(10 * time.Second)
+	for lease.CurrentSelf() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("the lease identity stayed %+v, want %+v", lease.CurrentSelf(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if startHASelfRetry(ctx, want, getenv, &http.Client{Transport: d}, time.Hour, lease.SetSelf) {
+		t.Fatal("a complete identity started the retry")
+	}
 }

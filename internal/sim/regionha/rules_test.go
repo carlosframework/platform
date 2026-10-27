@@ -58,4 +58,9 @@ var allRules = []string{
 	"recover-without-sweep",          // sameBoxEmpty needs this agent's startup sweep to have proven every unit stopped (r3.2)
 	"marker-before-slice-empty",      // releaseHAClean holds the release until the host's slice reads empty (r3.2)
 	"failed-wake-before-slice-empty", // cleanupFailedWake and the reaper hold an HA release until the host's slice reads empty (haHostEmpty, final review F1)
+
+	// takeover of a terminated box's hosts (P1b-1, N-HA9)
+	"takeover-unconfirmed",   // Proofs.OwnerTerminated: true only once EC2 shows the owner terminated, never for a box alive or hung
+	"takeover-before-expiry", // the takeover row needs the lock expired too: an upload the dead process sent lands within its lease (N-HA9)
+	"no-takeover",            // a survivor of the pool takes a terminated owner's expired lock: the host comes back
 }

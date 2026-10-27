@@ -29,13 +29,23 @@ func (w *world) sliceEmpty(b *box, h string) bool {
 	return true
 }
 
-// decideAcquire is hafresh.DecideAcquire with this box's proofs.
+// decideAcquire is hafresh.DecideAcquire with this box's proofs: the
+// same-box emptiness proof and the confirmer.
 func (w *world) decideAcquire(b *box, h string, v hafresh.View) hafresh.Decision {
 	proof := func() (bool, error) { return w.sameBoxEmpty(b, h), nil }
 	if !on("same-box-no-proof") {
 		proof = func() (bool, error) { return true, nil }
 	}
-	d := hafresh.DecideAcquire(v, b.Self, w.now(), hafresh.Proofs{SameBoxEmpty: proof})
+	if !on("takeover-before-expiry") && !v.Absent && v.Lock.Release == nil && !w.now().After(v.Lock.ExpiresAt) {
+		// A caller that asks EC2 first and treats a confirmed termination
+		// as the lease's end: it hands the table an expiry in the past.
+		if o, ok := hafresh.ParseOwner(v.Lock.Owner); ok && o.IID != "" && o.IID != b.Self.IID {
+			if gone, err := w.ownerTerminated(o.IID); err == nil && gone {
+				v.Lock.ExpiresAt = w.now().Add(-tick)
+			}
+		}
+	}
+	d := hafresh.DecideAcquire(v, b.Self, w.now(), hafresh.Proofs{SameBoxEmpty: proof, OwnerTerminated: w.ownerTerminated})
 	if !on("expiry-authorizes") && d.Action == hafresh.ActRefuse && d.Reason == hafresh.ReasonOtherExpired {
 		d = hafresh.Decision{Action: hafresh.ActTake, Reason: "expired"}
 	}
@@ -171,7 +181,7 @@ func (w *world) wake(b *box, h string, o wakeOpts, pre *pending) string {
 		switch {
 		case strings.HasPrefix(why, "held"):
 			w.event("refused-held")
-		case why == hafresh.ReasonOtherExpired:
+		case strings.HasPrefix(why, hafresh.ReasonOtherExpired):
 			w.event("refused-other-expired")
 		case strings.HasPrefix(why, hafresh.ReasonSameBoxUnsure):
 			w.event("refused-same-box")
@@ -185,7 +195,11 @@ func (w *world) wake(b *box, h string, o wakeOpts, pre *pending) string {
 	}
 	b.AcquiredHere[h] = true
 	if !e.View.Absent && e.View.Lock.Release == nil {
-		w.event("same-box-retake")
+		if o, _ := hafresh.ParseOwner(e.View.Lock.Owner); o.IID == b.Self.IID {
+			w.event("same-box-retake")
+		} else {
+			w.event("takeover")
+		}
 	}
 	w.logf("box%d: %s: acquired over %s", b.ID, h, viewWord(e.View))
 	if o.CrashBeforeRestore {
@@ -716,6 +730,16 @@ func (w *world) retryObligation(b *box, ob *obligation, fails bool) bool {
 // crash kills b's agent: its memory goes (entries, pending acquires, owed
 // markers not on disk, publishers); the host units outlive it as orphans.
 func (w *world) crash(b *box) {
+	w.die(b)
+	w.event("crash")
+	w.logf("box%d: the agent crashes", b.ID)
+}
+
+// die is every death of b's agent process: the uploads it had in flight
+// are left to land (inFlight), and its memory goes.
+func (w *world) die(b *box) {
+	w.inFlight(b)
+	w.landLate()
 	b.Agent = agentDown
 	for _, h := range w.hosts {
 		for _, u := range b.Units[h] {
@@ -730,8 +754,122 @@ func (w *world) crash(b *box) {
 	b.Strays = nil
 	b.AcquiredHere = map[string]bool{}
 	b.Swept = false
-	w.event("crash")
-	w.logf("box%d: the agent crashes", b.ID)
+}
+
+// terminate is the instance's termination: everything crash does, and
+// every unit's processes go with it (stragglers and orphans included), the
+// disk goes (local copies, release records, obligations on disk), and the
+// box never restarts. w.terminated is the truth; EC2 shows it 1 to 12
+// steps later (one in a scripted world; a witness may move it).
+func (w *world) terminate(b *box) {
+	w.die(b)
+	b.Units = map[string][]*unit{}
+	b.Local = map[string]*localCopy{}
+	b.Disk = map[string]*obligation{}
+	d := 1
+	if !w.scripted {
+		d = 1 + w.rng.Intn(12)
+	}
+	w.terminated[b.Self.IID] = w.step
+	w.visibleAt[b.Self.IID] = w.step + d
+	w.event("terminate")
+	w.logf("box%d: the instance %s is terminated; EC2 shows it from step %d", b.ID, b.Self.IID, w.step+d)
+}
+
+// lateWrite is an upload a dead agent process sent before it died: a
+// replica upload (TXID, Ver), or a files manifest commit (Pub, Files). It
+// lands at step At, under the dead process's pid.
+type lateWrite struct {
+	Box   *box
+	PID   int
+	Host  string
+	At    int
+	TXID  uint64
+	Ver   int
+	Pub   *publisher
+	Files files
+}
+
+// inFlight is what b's dying agent process had sent and not seen settle:
+// for each host it holds, a seeded coin each for a replica upload and for
+// the commit of an in-flight files snapshot. The replica upload is of the
+// position not yet uploaded; with none, of the tenant's last transaction,
+// committed just before the death (not once the release has stopped the
+// unit). Only a running agent sends, and only while its lease has time
+// left: a hung agent, or one whose lease has expired, has nothing in
+// flight. A scripted world draws nothing; its witness calls lateUpload.
+func (w *world) inFlight(b *box) {
+	if w.scripted || b.Agent != agentUp {
+		return
+	}
+	for _, h := range w.hosts {
+		e, l := b.Entries[h], b.Local[h]
+		if e == nil || stepOf(e.Expires) <= w.step {
+			continue
+		}
+		if l != nil && (l.TXID > e.Uploaded || e.Releasing == nil) && w.pct(50) {
+			if l.TXID == e.Uploaded {
+				w.tenantWrite(b, h, false)
+			}
+			w.lateUpload(b, h, true, w.landing(e))
+		}
+		if pub := e.Pub; pub != nil && pub.Inflight != nil && !pub.Broken && w.pct(50) {
+			w.lateUpload(b, h, false, w.landing(e))
+		}
+	}
+}
+
+// landing is a seeded step from now up to the last step of the lease, at
+// most TTL - 1 steps after its last renewal: an upload sent now completes
+// within the lease, never before it was sent and never after expiry.
+func (w *world) landing(e *entry) int {
+	return w.step + w.rng.Intn(stepOf(e.Expires)-w.step)
+}
+
+// lateUpload is an upload b's agent process sent for h before it died, a
+// replica upload of its local position (replica) or the commit of its
+// in-flight files snapshot, landing at step at (now or later) through
+// replicaWrite or manifestWrite with the dead pid. It
+// models P1a's and the legacy path's assumption: an upload already sent
+// settles within the lease. The writer oracle (checkHolder) fails I1 if it
+// lands after another process took the lock.
+func (w *world) lateUpload(b *box, h string, replica bool, at int) {
+	if at < w.step {
+		w.fail("MODEL", "box%d: %s: an upload sent at step %d cannot complete at step %d", b.ID, h, w.step, at)
+		return
+	}
+	lw := &lateWrite{Box: b, PID: b.PID, Host: h, At: at}
+	what := "manifest commit"
+	if replica {
+		l := b.Local[h]
+		lw.TXID, lw.Ver = l.TXID, l.Ver
+		what = fmt.Sprintf("replica upload txid %d", l.TXID)
+	} else {
+		pub := b.Entries[h].Pub
+		lw.Pub, lw.Files = pub, pub.Inflight.Files
+		pub.Inflight = nil
+	}
+	w.late = append(w.late, lw)
+	w.event("late-upload")
+	w.logf("box%d: %s: pid %d dies with a %s in flight; it lands at step %d", b.ID, h, b.PID, what, at)
+}
+
+// landLate lands every late upload whose step has come.
+func (w *world) landLate() {
+	var keep []*lateWrite
+	for _, lw := range w.late {
+		if lw.At > w.step {
+			keep = append(keep, lw)
+			continue
+		}
+		w.logf("box%d: %s: an upload sent by the dead pid %d lands", lw.Box.ID, lw.Host, lw.PID)
+		if lw.Pub != nil {
+			w.manifestWrite(lw.Box, lw.Pub, lw.Files)
+		} else {
+			w.replicaWrite(lw.Box, lw.PID, lw.Host, lw.TXID, lw.Ver)
+		}
+	}
+	w.late = keep
 }
 
 // restart starts a new agent process: its startup sweep (which, when it
@@ -914,10 +1052,22 @@ func init() {
 			w.crash(b)
 			return true
 		}},
+		// The instance is terminated, at the rate of a crash, in the odd
+		// seeds' worlds only (w.terminations). At most one a world: a
+		// terminated box never comes back, so more would leave most worlds
+		// with one box for most of the walk.
+		action{"terminate", 2, func(w *world) bool {
+			b := w.randomBox()
+			if !w.terminations || w.calm() || len(w.terminated) > 0 {
+				return false
+			}
+			w.terminate(b)
+			return true
+		}},
 		action{"agent-restart", 6, func(w *world) bool {
 			b := w.randomBox()
 			sweepOK := !w.fault(30)
-			if b.Agent != agentDown {
+			if b.Agent != agentDown || w.isTerminated(b) {
 				return false
 			}
 			w.restart(b, sweepOK)

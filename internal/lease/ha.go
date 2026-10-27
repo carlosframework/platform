@@ -27,9 +27,10 @@ func (e *RefusedError) Error() string { return "lease: HA acquire refused: " + e
 // prefix already holds something.
 const ReasonLeftoverData = "leftover data"
 
-// ErrNoSelf refuses an HA acquire before SetSelf: an HA lock's owner must
-// name the box.
-var ErrNoSelf = errors.New("lease: no box identity set; HA acquire refused")
+// ErrNoSelf refuses an HA acquire until SetSelf has named the whole box
+// (hafresh.Self.Complete): an HA lock's owner must name it, and a takeover
+// proves it from its account and region.
+var ErrNoSelf = errors.New("lease: this box's identity (reference, instance id, account, region) is not known yet; HA acquire refused")
 
 // AcquireHA is the acquire for HA hosts, and the only one: it never falls
 // back to litestream's AcquireLease or to the legacy path.
@@ -39,8 +40,10 @@ var ErrNoSelf = errors.New("lease: no box identity set; HA acquire refused")
 //  1. The lock is read with its ETag and classified (hafresh.DecideAcquire).
 //  2. Absent: the prefix must be empty (PrefixEmpty), else *RefusedError
 //     "leftover data"; then a create, If-None-Match: *.
-//  3. A marker, or this box's expired lock with Proofs.SameBoxEmpty: a
-//     take, If-Match the ETag classified, generation+1, the HA owner.
+//  3. A marker, this box's expired lock with Proofs.SameBoxEmpty, or
+//     another box's expired lock with Proofs.OwnerTerminated: a take,
+//     If-Match the ETag classified, generation+1, the HA owner. The log
+//     names the rule that won.
 //  4. Held: *HeldError. Refused: *RefusedError. Nothing written.
 //  5. A lost condition re-reads and reclassifies, at most three rounds.
 //
@@ -50,7 +53,8 @@ var ErrNoSelf = errors.New("lease: no box identity set; HA acquire refused")
 // id, lifetime) is kept for the handle's unclean releases; an empty box or
 // instance id is this box's own.
 //
-// The budget: a marker or same-box wake is 1 GET and 1 PUT; a first wake
+// The budget: a marker, same-box or takeover wake is 1 GET and 1 PUT (a
+// takeover's describe is the caller's, not S3's); a first wake
 // 1 GET, 1 LIST (max-keys 1) and 1 PUT.
 func AcquireHA(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs) (*Held, error) {
 	return acquireHATTL(ctx, bucket, prefix, region, base, p, LeaseTTL)
@@ -61,7 +65,7 @@ func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafre
 		return nil, ErrNoObligationStore
 	}
 	s := self.Load()
-	if s == nil || s.Ref == "" {
+	if s == nil || !s.Complete() {
 		return nil, ErrNoSelf
 	}
 	me := *s
@@ -87,8 +91,11 @@ func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafre
 	leaser.Path = loc
 	leaser.TTL = ttl
 	leaser.Owner = hafresh.OwnerFor(me, os.Getpid(), true) // renewals keep it
+	// won is the last round's decision: the one whose write landed.
+	var won hafresh.Decision
 	lease, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, func(v hafresh.View) error {
 		d := hafresh.DecideAcquire(v, me, time.Now(), p)
+		won = d
 		switch d.Action {
 		case hafresh.ActCreate:
 			empty, err := prefixEmpty(ctx, client, bucket, loc)
@@ -126,20 +133,27 @@ func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafre
 		defer cancel()
 		return nil, errors.Join(fmt.Errorf("acquire HA lease: %w", err), releaseWithMarker(relCtx, leaser, region, cur, uncleanMarker(base, 0)))
 	}
-	log.Printf("lease: %s: HA lease acquired in %s (%s)", prefix, time.Since(began).Round(time.Millisecond), viewWord(view))
+	log.Printf("lease: %s: HA lease acquired in %s (%s)", prefix, time.Since(began).Round(time.Millisecond), takeWord(won, view))
 	return &Held{leaser: leaser, region: region, rn: rn, ha: true, view: view, base: base}, nil
 }
 
-func viewWord(v hafresh.View) string {
-	switch {
-	case v.Absent:
+// takeWord names the rule that won the take, d, for the acquire's log:
+// the winning round's decision over v, the view it classified.
+func takeWord(d hafresh.Decision, v hafresh.View) string {
+	switch d.Reason {
+	case hafresh.ReasonAbsent:
 		return "first wake"
-	case v.Lock.Release != nil && v.Lock.Release.Clean:
-		return "clean marker"
-	case v.Lock.Release != nil:
+	case hafresh.ReasonMarker:
+		if v.Lock.Release != nil && v.Lock.Release.Clean {
+			return "clean marker"
+		}
 		return "unclean marker"
+	case hafresh.ReasonSameBox:
+		return "same-box takeover"
+	case hafresh.ReasonTerminated:
+		return "holder terminated"
 	}
-	return "same-box takeover"
+	return d.Reason
 }
 
 // HA reports whether the handle holds an HA lease (AcquireHA).

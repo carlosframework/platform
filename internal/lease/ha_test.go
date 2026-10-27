@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"slices"
@@ -46,7 +47,7 @@ func haBox(t *testing.T) string {
 	t.Helper()
 	lease.ResetForTest()
 	t.Cleanup(lease.ResetForTest)
-	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a"})
+	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
 	dir := t.TempDir()
 	if err := lease.SetObligationDir(dir); err != nil {
 		t.Fatal(err)
@@ -184,7 +185,7 @@ func TestAcquireHAFirstWakeRefusesLeftovers(t *testing.T) {
 func TestAcquireHARefusesWithoutWriting(t *testing.T) {
 	haBox(t)
 	other := hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: "i-b"}, 9, true)
-	mine := hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a"}, 9, true)
+	mine := hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"}, 9, true)
 	empty := func(ok bool) hafresh.Proofs {
 		return hafresh.Proofs{SameBoxEmpty: func() (bool, error) { return ok, nil }}
 	}
@@ -237,6 +238,28 @@ func TestAcquireHARefusesWithoutSelf(t *testing.T) {
 	if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{}); !errors.Is(err, lease.ErrNoSelf) || len(fx.Requests()) != 0 {
 		t.Fatal(err)
 	}
+}
+
+// An HA owner names the whole box: a reference alone, or everything but
+// the region, is refused before any request.
+func TestAcquireHARefusesWithoutInstanceID(t *testing.T) {
+	for _, self := range []hafresh.Self{
+		{Ref: "a"},
+		{Ref: "a", IID: "i-a"},
+		{Ref: "a", IID: "i-a", Account: "111122223333"},
+		{Ref: "a", IID: "i-a", Region: "eu-west-1"},
+	} {
+		lease.ResetForTest()
+		lease.SetSelf(self)
+		if err := lease.SetObligationDir(t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+		fx := leasetest.NewLockFixture(t)
+		if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{}); !errors.Is(err, lease.ErrNoSelf) || len(fx.Requests()) != 0 {
+			t.Fatalf("%+v: %v after %v", self, err, fx.Requests())
+		}
+	}
+	lease.ResetForTest()
 }
 
 // r2.1: the PUT lands, its answer arrives past the safe deadline. The
@@ -326,7 +349,7 @@ func TestLegacyTakeKeepsLegacyLocks(t *testing.T) {
 func TestHAAcquireRefusedWithoutObligationStore(t *testing.T) {
 	lease.ResetForTest()
 	t.Cleanup(lease.ResetForTest)
-	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a"})
+	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
 	fx := leasetest.NewLockFixture(t)
 	if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{}); !errors.Is(err, lease.ErrNoObligationStore) || len(fx.Requests()) != 0 {
 		t.Fatal(err)
@@ -352,7 +375,7 @@ func TestAcquireCleanupObligationSurvivesRestart(t *testing.T) {
 		t.Fatalf("not persisted: %v", err)
 	}
 	lease.ResetForTest() // a new process
-	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a"})
+	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
 	if err := lease.SetObligationDir(dir); err != nil || len(lease.PendingObligations()) != 1 {
 		t.Fatalf("not loaded: %v", err)
 	}
@@ -394,5 +417,76 @@ func TestAcquireHAWithAFailingObligationReadsNothing(t *testing.T) {
 	}
 	if len(lease.PendingObligations()) != 1 {
 		t.Fatal("the obligation was dropped")
+	}
+}
+
+// lockedLog is the standard logger's output, for one test.
+type lockedLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
+
+func captureLog(t *testing.T) *lockedLog {
+	t.Helper()
+	l := &lockedLog{}
+	prev, flags := log.Writer(), log.Flags()
+	log.SetOutput(l)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
+	return l
+}
+
+// The acquire's log names the rule that won the take: the decision of the
+// round whose write landed, not the first round's.
+func TestAcquireHALogsTheWinningRule(t *testing.T) {
+	mine := hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"}, 9, true)
+	other := hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: "i-b"}, 7, true)
+	clean, _ := hafresh.MarkerBody(3, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true})
+	unclean, _ := hafresh.MarkerBody(3, hafresh.Marker{V: 1, Box: "b", IID: "i-b"})
+	proofs := hafresh.Proofs{
+		SameBoxEmpty:    func() (bool, error) { return true, nil },
+		OwnerTerminated: func(iid string) (bool, error) { return iid == "i-b", nil },
+	}
+	for _, c := range []struct {
+		name   string
+		body   []byte // nil: no lock
+		change []byte // the lock as the first write finds it, nil: unchanged
+		word   string
+	}{
+		{"absent", nil, nil, "first wake"},
+		{"clean marker", clean, nil, "clean marker"},
+		{"unclean marker", unclean, nil, "unclean marker"},
+		{"own expired", leaseBody(mine, time.Now().Add(-time.Hour)), nil, "same-box takeover"},
+		{"terminated holder", leaseBody(other, time.Now().Add(-time.Hour)), nil, "holder terminated"},
+		{"lost to a terminated holder", clean, leaseBody(other, time.Now().Add(-time.Hour)), "holder terminated"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			haBox(t)
+			logs := captureLog(t)
+			fx := leasetest.NewLockFixture(t)
+			if c.body != nil {
+				fx.PutLock("instances/h", c.body)
+			}
+			if c.change != nil {
+				var once sync.Once
+				fx.BeforeWrite(func(string, string) { once.Do(func() { fx.PutLock("instances/h", c.change) }) })
+			}
+			h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, proofs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Release(ctx)
+			if want := "(" + c.word + ")"; !strings.Contains(logs.String(), "HA lease acquired in") || !strings.Contains(logs.String(), want) {
+				t.Fatalf("the acquire's log does not say %s:\n%s", want, logs)
+			}
+		})
 	}
 }

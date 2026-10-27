@@ -27,6 +27,10 @@ import (
 //     host whose agent crashed waits behind its own expired lease for its
 //     box's recovery (§9.6), and leftover objects under an absent lock
 //     refuse the first wake (the leftover action's, not a lease's).
+//     After a termination (P1b-1, r1.4, r2.2): a host behind the lease of a
+//     box terminated in truth is held by a live box of its pool once the
+//     finalization has given each one a confirmation and a fault-free wake
+//     (finalTakeovers). With no live box, I5 does not apply to that host.
 //
 // MODEL is the model's own consistency: a lock that does not decode.
 
@@ -114,6 +118,15 @@ func (w *world) checkLiveness() {
 			continue
 		}
 		v := w.view(h)
+		if o, dead := w.terminatedOwner(v); dead {
+			// The lease's box is gone with its obligations; the takeover is
+			// the release. Read from world truth, never the confirmer.
+			if len(w.survivors()) > 0 {
+				w.fail("I5", "%s is stranded behind the lease of %s, terminated at step %d, while a live box of its pool could take it (lock %s)",
+					h, o.IID, w.terminated[o.IID], w.lockString(h))
+			}
+			continue
+		}
 		if v.Lock.Release == nil && w.owed[h][p.ETag] {
 			w.fail("I5", "%s is stranded: the release marker owed for %s was never written (lock %s)", h, p.ETag, w.lockString(h))
 		}

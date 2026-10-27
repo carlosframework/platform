@@ -54,3 +54,20 @@ func TestParseOwnerIsStrict(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfComplete(t *testing.T) {
+	full := hafresh.Self{Ref: "a", IID: "i-a", Account: "123456789012", Region: "eu-west-2"}
+	if !full.Complete() {
+		t.Fatal("all four fields set is incomplete")
+	}
+	for name, s := range map[string]hafresh.Self{
+		"ref":     {IID: "i-a", Account: "123456789012", Region: "eu-west-2"},
+		"iid":     {Ref: "a", Account: "123456789012", Region: "eu-west-2"},
+		"account": {Ref: "a", IID: "i-a", Region: "eu-west-2"},
+		"region":  {Ref: "a", IID: "i-a", Account: "123456789012"},
+	} {
+		if s.Complete() {
+			t.Errorf("without %s: complete", name)
+		}
+	}
+}

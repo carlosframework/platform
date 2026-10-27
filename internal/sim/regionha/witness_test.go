@@ -62,6 +62,12 @@ var witnesses = []witness{
 		"r3.2: a unit of the host outlives the stop; the release waits for the slice, and a marker before it lets another box run beside the straggler", wStragglerHoldsRelease},
 	{"failed-wake-before-slice-empty", "failed-wake-before-slice-empty", "I1",
 		"final review F1: a wake fails after replication and a replacement invocation outlives its stop; the release waits for the slice, and an unclean marker before it lets another box run beside the replacement", wFailedWakeStragglerHoldsRelease},
+	{"takeover-unconfirmed", "takeover-unconfirmed", "I1",
+		"A hangs past the TTL, alive; EC2 shows it running, so B refuses its expired lease; a confirmer that answers terminated lets B run beside the hung box's unit", wTakeoverUnconfirmed},
+	{"takeover-before-expiry", "takeover-before-expiry", "I1",
+		"A is terminated with a replica upload in flight that lands at TTL - 2; B's wake right after visibility is held; a take before expiry lets A's upload land under B's lease", wTakeoverBeforeExpiry},
+	{"no-takeover", "no-takeover", "I5",
+		"r2.2: A is terminated while it holds the host, and no request comes until the finalization; a survivor that never takes over leaves the host down", wNoTakeover},
 }
 
 // TestWitnesses is the deterministic half of the mutation evidence.
@@ -495,6 +501,46 @@ func wFailedWakeStragglerHoldsRelease(t *testing.T, w *world) {
 	v := w.view(sh)
 	expect(t, "failed-wake-before-slice-empty", v.Lock.Release != nil && !v.Lock.Release.Clean, "the held release never finished: %s", w.lockString(sh))
 	w.checkLiveness()
+}
+
+func wTakeoverUnconfirmed(t *testing.T, w *world) {
+	A, B, _ := w.abc()
+	w.serve(t, A)
+	w.write(A, false)
+	w.syncNow(A, false)
+	w.hang(A, ttlTicks+3)
+	w.advance(ttlTicks + 1)
+	r := w.req(B, wakeOpts{})
+	expect(t, "takeover-unconfirmed", r == "refused: "+hafresh.ReasonOtherExpired, "B's wake over the hung A's expired lease: %s", r)
+	w.advance(3) // A resumes and renews
+}
+
+func wTakeoverBeforeExpiry(t *testing.T, w *world) {
+	A, B, _ := w.abc()
+	w.serve(t, A) // the lease's last renewal: this step
+	w.write(A, false)
+	w.lateUpload(A, sh, true, w.step+ttlTicks-2)
+	w.terminate(A)
+	w.check()
+	w.advance(w.visibleAt[A.Self.IID] - w.step)
+	r := w.req(B, wakeOpts{})
+	expect(t, "takeover-before-expiry", strings.HasPrefix(r, "refused: held"), "B's wake right after visibility, before expiry: %s", r)
+	w.advance(ttlTicks + 1 - w.step) // A's upload lands; the lease expires
+	if on("takeover-before-expiry") {
+		r = w.req(B, wakeOpts{})
+		expect(t, "takeover-before-expiry", r == "served" && w.events["takeover"] == 1, "B's wake after expiry: %s", r)
+	}
+}
+
+func wNoTakeover(t *testing.T, w *world) {
+	A, _, _ := w.abc()
+	w.serve(t, A)
+	w.write(A, false)
+	w.syncNow(A, false)
+	w.terminate(A)
+	w.check()
+	w.final()
+	expect(t, "no-takeover", w.events["takeover"] == 1, "no survivor took the terminated A's host: %s", w.lockString(sh))
 }
 
 // TestKnownGapReusedHostnameLegacyWake documents a known gap, not a rule:

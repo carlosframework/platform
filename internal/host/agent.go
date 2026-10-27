@@ -223,15 +223,14 @@ func dataDir() string {
 // Before it starts, a box its region's group launched resolves its group
 // reference, whatever the switches say: the loops runAgent starts read
 // the box's label once and keep it (agentEntry, agententry.go). Then it
-// names the box as the owner of the lease locks it writes; an instance id
-// IMDS did not answer within 2 seconds is asked for again every minute.
+// names the box as the owner of the lease locks it writes; an instance id,
+// account or region IMDS did not answer within 2 seconds is asked for
+// again every minute.
 func RunAgent(args []string) {
 	var self hafresh.Self
 	identity := func() hafresh.Self { self = haSelfNow(os.Getenv, haIMDSClient); return self }
 	agentEntry(os.Getenv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf, identity, func() {
-		if self.IID == "" {
-			go haSelfRetry(context.Background(), os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
-		}
+		startHASelfRetry(context.Background(), self, os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
 		runAgent(args, productionClaimFactory)
 	})
 }
@@ -474,6 +473,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		eb.Lifetimes = boxLifetimes
 		eb.Registry = reg
 		eb.StartupSwept = seedSweptAtStart.Load
+		// Region HA P1b-1: the takeover of a host whose holder box is
+		// terminated and whose lease expired asks EC2 through one oracle.
+		confirmer := haOwnerConfirmer()
+		eb.OwnerTerminated = confirmer.Terminated
 		if fs, err := newProductionFilesStore(agentCtx, cfg.Bucket, cfg.Region); err != nil {
 			log.Printf("agent: region HA: files store: %v (every HA restore that needs it fails)", err)
 		} else {

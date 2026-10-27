@@ -2,6 +2,7 @@ package regionha
 
 import (
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"reflect"
@@ -214,10 +215,94 @@ func TestEveryActionFires(t *testing.T) {
 		"reclassified", "late-ack", "failed-restore", "failed-after-replication", "crash-before-restore",
 		"marker-clean", "marker-unclean", "marker-owed", "obligation-discharged",
 		"release-held", "failed-wake-held", "ha-lock-on-legacy-path", "hang-resumed", "manifest-committed",
+		"terminate", "takeover", "late-upload", "confirm-error",
 	} {
 		if events[e] == 0 {
 			t.Errorf("no %s over 200 seeds", e)
 		}
 	}
 	t.Logf("completed: %v; events: %v", done, events)
+}
+
+// TestLateUploadOnlyWithinLease: only a running agent with time left on
+// its lease has an upload in flight when it dies, and that upload lands
+// within the lease. An agent that hung past its lease's expiry sends
+// nothing: its death creates no late upload (Task 5 review r1, P2).
+func TestLateUploadOnlyWithinLease(t *testing.T) {
+	saved := mutated
+	mutated = ""
+	defer func() { mutated = saved }()
+	sent := 0
+	for seed := int64(1); seed <= 40; seed++ {
+		for _, hung := range []bool{true, false} {
+			w := newWorldN(seed, rand.New(rand.NewSource(seed)), 2, []string{sh})
+			A := w.boxes[0]
+			if r := w.wake(A, sh, wakeOpts{}, nil); r != "served" {
+				t.Fatalf("seed %d: A's wake: %s", seed, r)
+			}
+			w.tenantWrite(A, sh, true)
+			if hung {
+				w.hang(A, ttlTicks+5)
+				w.advance(ttlTicks + 3) // the lease expired at step 15; A still hangs
+			} else {
+				w.advance(3)
+			}
+			expires := stepOf(A.Entries[sh].Expires)
+			if seed%2 == 0 {
+				w.crash(A)
+			} else {
+				w.terminate(A)
+			}
+			if hung {
+				if n := w.events["late-upload"]; n != 0 || w.s3[sh].MaxTXID != 0 {
+					t.Errorf("seed %d: the death after an expired hang sent %d uploads (replica head %d)", seed, n, w.s3[sh].MaxTXID)
+				}
+			} else {
+				sent += w.events["late-upload"]
+				for _, lw := range w.late {
+					if lw.At < w.step || lw.At >= expires {
+						t.Errorf("seed %d: an upload sent at step %d lands at step %d, outside the lease ending at step %d", seed, w.step, lw.At, expires)
+					}
+				}
+			}
+			w.advance(ttlTicks)
+			if len(w.violations) > 0 {
+				t.Errorf("seed %d (hung %v): %v", seed, hung, w.violations)
+			}
+		}
+	}
+	if sent == 0 {
+		t.Fatal("no running agent's death had an upload in flight over 40 seeds; the check proves nothing")
+	}
+}
+
+// TestFinalAllTerminated: with every box of the host's pool terminated,
+// the finalization restarts none of them and I5 does not apply to the
+// host stranded behind the dead box's lease.
+func TestFinalAllTerminated(t *testing.T) {
+	saved := mutated
+	mutated = ""
+	defer func() { mutated = saved }()
+	w := newWitness()
+	A, _, _ := w.abc()
+	w.serve(t, A)
+	w.write(A, false)
+	w.syncNow(A, false)
+	for _, b := range w.boxes {
+		w.terminate(b)
+	}
+	lock := w.lockString(sh)
+	w.final()
+	for _, b := range w.boxes {
+		if b.Agent != agentDown {
+			t.Errorf("box%d is %s after the finalization; a terminated box never restarts", b.ID, b.Agent)
+		}
+	}
+	if w.events["restart"] != 0 || w.events["takeover"] != 0 || w.lockString(sh) != lock {
+		t.Errorf("restarts %d, takeovers %d, lock %s (was %s)", w.events["restart"], w.events["takeover"], w.lockString(sh), lock)
+	}
+	if len(w.violations) > 0 {
+		dump(t, w)
+		t.Fatalf("with no live box of the pool, I5 does not apply: %v", w.violations)
+	}
 }

@@ -72,7 +72,7 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 	if err := lease.SetObligationDir(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a"})
+	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
 	root := t.TempDir()
 	b := testExecBackend(t)
 	b.Cfg.Bucket = fx.Bucket
@@ -884,7 +884,7 @@ func TestLeaseRefusedAnswers503RetryAfter10(t *testing.T) {
 // obligation store) go back as they were once its test ends.
 func TestHAFixtureRestoresLeaseGlobals(t *testing.T) {
 	defer lease.ProcessStateForTest()()
-	lease.SetSelf(hafresh.Self{Ref: "outer", IID: "i-outer"})
+	lease.SetSelf(hafresh.Self{Ref: "outer", IID: "i-outer", Account: "111122223333", Region: "eu-west-1"})
 	t.Run("fixture", func(t *testing.T) {
 		haBackend(t, "shop.example.com")
 		if got := lease.CurrentSelf(); got.Ref != "a" {

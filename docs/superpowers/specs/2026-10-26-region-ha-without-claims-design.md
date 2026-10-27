@@ -75,11 +75,13 @@ These stand from spec 1 and spec 2.
 | Roll order | Dev boxes, dev console, check, flagship boxes, flagship console. |
 | N-HA1 | HA is built **without claims**. The Litestream S3 lease is the only single-writer guard. |
 | N-HA2 | Replaces H25. Once every instance's DB and files are in S3, the old box joins the load balancer as an ordinary member. Its instances are slept one at a time and wake on the group boxes. The old box is removed once empty. IE's platform box stays outside the group. |
-| N-HA3 | Failover is "a few minutes, lower is better", met **without shortening every lease**. Once EC2 confirms a box is terminated, a survivor takes over its leases at once. |
+| N-HA3 | Failover is "a few minutes, lower is better", met **without shortening every lease**. Once EC2 confirms a box is terminated, a survivor takes over its leases at once. Superseded on timing by N-HA9: the takeover waits for the lease to expire until storage fencing exists. |
 | N-HA4 | N-box offline moves and seed import join this plan series. Dev and the first test region may go HA with both refused. No carloku.com region retires its old box until both work in N-box regions. |
 | N-HA5 | App files on the continuous (top-plan) class sync every 10 s. `instance.key`, `report.token` and `<host>.env` sync at about 1 s. |
 | N-HA6 | Confirms A16 (2026-10-26): the cheaper replication classes stay available in HA regions and lose up to their interval on a failover, stated plainly. H3's ~1 s applies to the stream class. |
 | N-HA7 | (2026-10-26, after P1a plan round 2) **P1a gives HA only to hosts born HA**: created after their region's HA activation, which the console stamps on the record (`ha: true`, from `CONSOLE_HA_REGIONS`). P1a migrates no existing host; existing hosts behave exactly as today. Migrating existing hosts is its own later slice: an operator-run, held, offline step (the host stopped and held on every box, verified, published, then released). |
+| N-HA8 | (2026-10-27) **P1b is cut into slices.** The first, P1b-1, is takeover on confirmed termination, request-driven: no termination queue consumer, no scan, no duties. A born-HA host on a dead box otherwise never comes back, which is worse than a legacy host. |
+| N-HA9 | (2026-10-27, after Astra rounds 1 and 2) **A survivor takes a terminated box's lock only once that lock has also expired.** A same-box re-take stays at expiry, as in P1a. An upload the dead process already sent can still land: `CompleteMultipartUpload` can run for minutes after S3 receives it, and replica and manifest keys carry no ownership generation. A time margin shorter than the lease is not defensible, and the 15-minute lease is the margin every legacy takeover and P1a's same-box recovery already rely on. Taking over sooner needs storage fencing, which is its own design. |
 
 ### 2.2 Author's calls
 
@@ -401,7 +403,7 @@ On an HA box, the lease package's acquire reads first: one GET of `lock.json` wi
 | A release marker, clean or not | Conditional PUT, with `If-Match`. |
 | Held and unexpired | A held answer naming the owner (§6.2). |
 | Expired, owner is this box's instance id | Conditional PUT, only with the emptiness proof of §9.6. Otherwise refused. |
-| Expired or unexpired, owner confirmed terminated (§9.2) | Conditional PUT: the takeover. |
+| Expired, owner confirmed terminated (§9.2, N-HA9) | Conditional PUT: the takeover. A terminated owner's unexpired lock is held until it expires, because a write the dead process already sent can still land. |
 | A lifted tombstone, left by a move before the region went HA | Conditional PUT; never keep the local copy. |
 | Anything else | Refused: another box's expired lease, an old-format owner, or a live tombstone. |
 
@@ -427,11 +429,11 @@ Rev 3's automatic replacement (A22 of rev 3) is cut (astra-2.2): a peer's recent
 After an agent crash, a box may re-take its own expired lease only once it has proven the old writer gone. Its agent stops the host's units, and proves the host's cgroups empty.
 - **No proof, no recovery.** Layouts with no such proof are refused: nested and rootfs instances, `Backing=unit`, and boxes without cgroup delegation. `wakeHostProven` accepts all of those today (`internal/activator/opset.go:437-453`), and startup cleanup is best-effort (`internal/host/agent.go:592-598`).
 - **What a refusal does.** It raises the suspect-holder alarm. The runbook step terminates the box, which then makes the takeover path apply.
-- **Same-box takeover before expiry** stays a later improvement.
+- **Same-box takeover before expiry** stays a later improvement. Storage fencing is its precondition: until stores refuse writes from an earlier owner, no box may take a lock early, even its own.
 
 ### 9.7 Clock skew
 
-Expiry now matters only for a box re-taking its own lease, which uses one clock. The margin is still bounded:
+Expiry matters for a box re-taking its own lease and for a survivor taking over a terminated box's lock (N-HA9); each decision reads expiry on one clock, the deciding box's own. The margin is still bounded:
 - chrony (Amazon Time Sync) is required on every box;
 - the safety margin (5 s, `health.go:19`) must exceed twice the maximum offset, so the maximum allowed offset is 2 s;
 - each box publishes its chrony offset, and an alarm fires above 1 s (§20).
@@ -447,6 +449,7 @@ These are estimates; dev measures each one (§21).
 | EC2 reports `terminated`; the event arrives | 30 s to 2 min | 30 s to 2 min after the group's terminate |
 | First request: acquire, describe, takeover, restore | about a second, plus the restore | the same |
 | **Total, request-driven instances** | **about 1 to 3 min** | **about 2 to 5 min** |
+| Until storage fencing (N-HA9) | takeover also waits for the lease to expire, so the totals above are up to about 15 minutes after the last renewal | the same |
 | Always-on workers, ticks, due wakes | one sweep (30 s or less) after confirmation; backoffs cancelled | the same |
 | Worst case, event lost | the next request's dial failure confirms at once; with no requests, view ageing (15 min) | the same |
 
@@ -672,6 +675,7 @@ S3 prices: LIST and PUT $0.005 per 1,000; GET $0.0004 per 1,000; DELETE free.
 |---|---|
 | P0 | The removals this series owns (§16.3); rides in P1a. |
 | P1a | **First slice** (N-HA7). Born-HA hosts only: the record flag and `CONSOLE_HA_REGIONS`; owner format, HA acquire, release marker, keep rule, retry queue (§5); the first-wake leftover refusal and empty baseline; files and wake-state publication and the H6 trio (§8); key producers (§7.3); same-box proof (§9.6); the move and import refusals for HA hosts (§14). No migration. |
+| P1b-1 | **Slice of P1b** (N-HA8). Takeover on confirmed termination, request-driven: the acquire table takes a terminated owner's expired lock (§9.4, N-HA9). No termination queue consumer, no scan, no duties. |
 | P1b | Forwarding (§6), duties and the scan (§7), takeover and same-box proof (§9), admission, latch and lifecycle hook (§10, §4.3), hairpin (§12.4), roles. |
 | P2 | Console: role and readiness doors, capacity metric, create refusals (§11), the HA move and import refusals (§14), ingress list, the S2 §8 rewrites (§15). |
 | P3 | Infrastructure and boot (§12): group mode, NLB security group, lifecycle hook, boot script, IAM, alarms. |

@@ -36,7 +36,13 @@ type Decision struct {
 // Proofs are the facts DecideAcquire cannot read from the lock.
 // SameBoxEmpty proves that nothing of the host still runs on this box
 // (Task 12); nil, false or an error refuses the same-box takeover.
-type Proofs struct{ SameBoxEmpty func() (bool, error) }
+// OwnerTerminated asks the cloud whether the instance id is confirmed
+// terminated (a stopped or unknown instance is not); nil, false or an
+// error refuses the takeover of another box's expired lock.
+type Proofs struct {
+	SameBoxEmpty    func() (bool, error)
+	OwnerTerminated func(iid string) (bool, error)
+}
 
 // Refusal reasons, matched by callers and tests.
 const (
@@ -46,6 +52,8 @@ const (
 	ReasonBadMarker     = "malformed release marker"
 	ReasonSameBoxUnsure = "same box without emptiness proof"
 	ReasonOtherExpired  = "another box's expired lease"
+	ReasonSameBox       = "same box, proven empty"
+	ReasonTerminated    = "holder terminated"
 )
 
 // DecideAcquire is the HA acquire's one table (I1), for HA hosts only:
@@ -56,8 +64,11 @@ const (
 //   - an unexpired HA owner: held, by that owner;
 //   - expired, owned by this box's non-empty instance id: take only with
 //     the same-box emptiness proof, else refuse;
-//   - expired, any other box: refuse. Expiry alone never hands an HA lock
-//     to another box.
+//   - expired, owned by another box's non-empty instance id: take only
+//     when the cloud confirms that instance terminated, else refuse.
+//     Expiry alone never hands an HA lock to another box, and a
+//     terminated owner's lock is not taken before it expires (N-HA9);
+//   - expired, owned by a box with no instance id: refuse.
 func DecideAcquire(v View, self Self, now time.Time, p Proofs) Decision {
 	if v.Absent {
 		return Decision{ActCreate, ReasonAbsent}
@@ -76,8 +87,11 @@ func DecideAcquire(v View, self Self, now time.Time, p Proofs) Decision {
 	if !now.After(v.Lock.ExpiresAt) {
 		return Decision{ActHeld, v.Lock.Owner}
 	}
-	if self.IID == "" || o.IID != self.IID {
+	if o.IID == "" {
 		return Decision{ActRefuse, ReasonOtherExpired}
+	}
+	if o.IID != self.IID {
+		return decideOtherExpired(o, p)
 	}
 	if p.SameBoxEmpty == nil {
 		return Decision{ActRefuse, ReasonSameBoxUnsure}
@@ -89,5 +103,21 @@ func DecideAcquire(v View, self Self, now time.Time, p Proofs) Decision {
 	if !empty {
 		return Decision{ActRefuse, ReasonSameBoxUnsure}
 	}
-	return Decision{ActTake, "same box, proven empty"}
+	return Decision{ActTake, ReasonSameBox}
+}
+
+// decideOtherExpired is the row for an expired lock of another box's
+// non-empty instance id.
+func decideOtherExpired(o Owner, p Proofs) Decision {
+	if p.OwnerTerminated == nil {
+		return Decision{ActRefuse, ReasonOtherExpired}
+	}
+	gone, err := p.OwnerTerminated(o.IID)
+	if err != nil {
+		return Decision{ActRefuse, ReasonOtherExpired + ": " + err.Error()}
+	}
+	if !gone {
+		return Decision{ActRefuse, ReasonOtherExpired}
+	}
+	return Decision{ActTake, ReasonTerminated}
 }

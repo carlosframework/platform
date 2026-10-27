@@ -9,8 +9,15 @@ import (
 )
 
 // Self is this box's identity as a lease owner: its reference (the label
-// it publishes metrics under) and its cloud instance id, "" until known.
-type Self struct{ Ref, IID string }
+// it publishes metrics under), its cloud instance id ("" until known),
+// and the cloud account and region it runs in. OwnerFor writes only the
+// reference and the instance id.
+type Self struct{ Ref, IID, Account, Region string }
+
+// Complete reports whether all four fields are known.
+func (s Self) Complete() bool {
+	return s.Ref != "" && s.IID != "" && s.Account != "" && s.Region != ""
+}
 
 // Owner is a parsed owner string.
 type Owner struct {

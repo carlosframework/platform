@@ -12,10 +12,13 @@ func TestDecideAcquireTable(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	self := Self{Ref: "a", IID: "i-a"}
 	exp := now.Add(-time.Minute)
-	other, mine := OwnerFor(Self{"b", "i-b"}, 9, true), OwnerFor(self, 9, true)
+	other, mine := OwnerFor(Self{Ref: "b", IID: "i-b"}, 9, true), OwnerFor(self, 9, true)
 	yes := Proofs{SameBoxEmpty: func() (bool, error) { return true, nil }}
 	no := Proofs{SameBoxEmpty: func() (bool, error) { return false, nil }}
 	broken := Proofs{SameBoxEmpty: func() (bool, error) { return true, errors.New("cgroup unreadable") }}
+	terminated := Proofs{OwnerTerminated: func(string) (bool, error) { return true, nil }}
+	terminatedErr := Proofs{OwnerTerminated: func(string) (bool, error) { return true, errors.New("ec2 unreachable") }}
+	noIIDOther := OwnerFor(Self{Ref: "c"}, 9, true)
 	for i, c := range []struct {
 		v    View
 		p    Proofs
@@ -38,6 +41,12 @@ func TestDecideAcquireTable(t *testing.T) {
 		{View{Lock: Lock{ExpiresAt: exp, Owner: OwnerFor(self, 9, false)}}, yes, ActRefuse},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: "released/v1;ref=b"}}, yes, ActRefuse},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, Proofs{}, ActRefuse},
+		// Another box's lock, EC2 confirming it terminated: taken only
+		// once expired; a failed confirmation or an iid-less owner refuses.
+		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, terminated, ActTake},
+		{View{Lock: Lock{ExpiresAt: now.Add(time.Minute), Owner: other}}, terminated, ActHeld},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, terminatedErr, ActRefuse},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: noIIDOther}}, terminated, ActRefuse},
 	} {
 		if got := DecideAcquire(c.v, self, now, c.p).Action; got != c.want {
 			t.Errorf("case %d: %v, want %v", i, got, c.want)
@@ -53,16 +62,78 @@ func TestDecideAcquireTable(t *testing.T) {
 		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, yes, ReasonOtherExpired},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: mine}}, Proofs{}, ReasonSameBoxUnsure},
 		{View{Lock: Lock{ExpiresAt: now.Add(time.Minute), Owner: other}}, Proofs{}, other},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, terminated, ReasonTerminated},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: mine}}, yes, ReasonSameBox},
 	} {
 		if got := DecideAcquire(c.v, self, now, c.p).Reason; got != c.want {
 			t.Errorf("reason %q, want %q", got, c.want)
 		}
+	}
+	if got := DecideAcquire(View{Lock: Lock{ExpiresAt: exp, Owner: other}}, self, now, terminatedErr).Reason; !strings.HasPrefix(got, ReasonOtherExpired+": ") {
+		t.Fatalf("terminated-proof error reason %q", got)
 	}
 	// A box whose instance id is still unknown never proves itself the
 	// owner of an expired lock, even one with no iid either.
 	noIID := OwnerFor(Self{Ref: "a"}, 9, true)
 	if d := DecideAcquire(View{Lock: Lock{ExpiresAt: exp, Owner: noIID}}, Self{Ref: "a"}, now, yes); d.Action != ActRefuse {
 		t.Fatalf("no iid: %+v", d)
+	}
+}
+
+func TestDecideAcquireReasons(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	self := Self{Ref: "a", IID: "i-a"}
+	v := View{Lock: Lock{ExpiresAt: now.Add(-time.Minute), Owner: OwnerFor(Self{Ref: "b", IID: "i-b"}, 9, true)}}
+	d := DecideAcquire(v, self, now, Proofs{OwnerTerminated: func(string) (bool, error) { return true, nil }})
+	if d.Action != ActTake || d.Reason != ReasonTerminated {
+		t.Fatalf("terminated take: %+v", d)
+	}
+	d = DecideAcquire(v, self, now, Proofs{OwnerTerminated: func(string) (bool, error) { return false, errors.New("throttled") }})
+	if d.Action != ActRefuse || d.Reason != ReasonOtherExpired+": throttled" {
+		t.Fatalf("proof error: %+v", d)
+	}
+}
+
+// Each proof is asked only about the lock it can speak to.
+func TestDecideAcquireProofScope(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	self := Self{Ref: "a", IID: "i-a"}
+	exp, live := now.Add(-time.Minute), now.Add(time.Minute)
+	b, mine := OwnerFor(Self{Ref: "b", IID: "i-b"}, 9, true), OwnerFor(self, 9, true)
+	noIID := OwnerFor(Self{Ref: "c"}, 9, true)
+	for _, c := range []struct {
+		name        string
+		lock        Lock
+		wantTerm    []string
+		wantSameBox int
+	}{
+		{"expired other", Lock{ExpiresAt: exp, Owner: b}, []string{"i-b"}, 0},
+		{"unexpired other", Lock{ExpiresAt: live, Owner: b}, nil, 0},
+		{"unexpired mine", Lock{ExpiresAt: live, Owner: mine}, nil, 0},
+		{"expired mine", Lock{ExpiresAt: exp, Owner: mine}, nil, 1},
+		{"expired iid-less owner", Lock{ExpiresAt: exp, Owner: noIID}, nil, 0},
+	} {
+		var term []string
+		same := 0
+		p := Proofs{
+			SameBoxEmpty:    func() (bool, error) { same++; return true, nil },
+			OwnerTerminated: func(iid string) (bool, error) { term = append(term, iid); return true, nil },
+		}
+		DecideAcquire(View{Lock: c.lock}, self, now, p)
+		if strings.Join(term, ",") != strings.Join(c.wantTerm, ",") || same != c.wantSameBox {
+			t.Errorf("%s: OwnerTerminated calls %v, SameBoxEmpty calls %d; want %v, %d", c.name, term, same, c.wantTerm, c.wantSameBox)
+		}
+	}
+}
+
+// A stopped box is not a terminated one: EC2 answering false leaves the
+// lock to its owner.
+func TestDecideAcquireStoppedOwnerIsNotTaken(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	v := View{Lock: Lock{ExpiresAt: now.Add(-time.Minute), Owner: OwnerFor(Self{Ref: "b", IID: "i-b"}, 9, true)}}
+	d := DecideAcquire(v, Self{Ref: "a", IID: "i-a"}, now, Proofs{OwnerTerminated: func(string) (bool, error) { return false, nil }})
+	if d.Action != ActRefuse || d.Reason != ReasonOtherExpired {
+		t.Fatalf("%+v", d)
 	}
 }
 

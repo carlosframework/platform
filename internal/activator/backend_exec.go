@@ -337,6 +337,13 @@ type ExecBackend struct {
 	// Nil: never proven, and every same-box takeover of an expired HA lock
 	// is refused.
 	StartupSwept func() bool
+	// OwnerTerminated asks EC2 whether another box's instance is confirmed
+	// terminated (termfence.Confirmer.Terminated), the proof that hands an
+	// HA host whose lease expired to a surviving box (hatakeover.go). Nil:
+	// no takeover, and another box's expired HA lock is always refused.
+	OwnerTerminated func(ctx context.Context, iid string) (bool, error)
+	// takeover is the takeover proof's log throttle (hatakeover.go).
+	takeover takeoverState
 	// sameBox is the same-box recovery's state (hasamebox.go): the hosts
 	// this process has acquired (acquiredHere).
 	sameBox sameBoxState

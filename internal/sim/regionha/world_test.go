@@ -2,6 +2,7 @@ package regionha
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -226,6 +227,26 @@ type world struct {
 	// that ETag at the end, the marker was never written (I5).
 	owed map[string]map[string]bool
 
+	// terminated is world truth: the instances terminated, by instance id,
+	// at the step of their termination. visibleAt is the step from which
+	// EC2's DescribeInstances shows each one terminated. The oracles and the
+	// finalization read these; a box learns of a termination only through
+	// the confirmer (ownerTerminated), which the rules change.
+	terminated map[string]int
+	visibleAt  map[string]int
+
+	// late are the uploads dead agent processes had in flight, each landing
+	// at its step (lateUpload).
+	late []*lateWrite
+
+	// faultsOff is set by the finalization: no fault from then on.
+	faultsOff bool
+
+	// terminations: the terminate action is enabled. The sweep splits by
+	// seed: odd seeds terminate, even seeds keep P1a's walk, every box
+	// alive throughout.
+	terminations bool
+
 	clock, nextETag, nextPID, nextInode, nextVer int64
 
 	// scripted is a witness's world: the timers run (expiry, hang ends,
@@ -260,6 +281,7 @@ func newWorld(seed int64, verbose bool) *world {
 	n := 2 + rng.Intn(4)
 	w := newWorldN(seed, rng, n, []string{"blog", "docs", "shop"})
 	w.verbose = verbose
+	w.terminations = seed%2 == 1
 	// A stale negative index entry: the box indexed an older, legacy
 	// incarnation of the host (r3.1).
 	for _, b := range w.boxes {
@@ -269,7 +291,7 @@ func newWorld(seed int64, verbose bool) *world {
 			}
 		}
 	}
-	w.logf("world seed %d: %d boxes, hosts %v, stale negative entries %s", seed, n, w.hosts, w.staleString())
+	w.logf("world seed %d: %d boxes, hosts %v, stale negative entries %s, terminations %v", seed, n, w.hosts, w.staleString(), w.terminations)
 	return w
 }
 
@@ -284,6 +306,9 @@ func newWorldN(seed int64, rng *rand.Rand, n int, hosts []string) *world {
 		events:  map[string]int{},
 		owed:    map[string]map[string]bool{},
 		nextPID: 100,
+
+		terminated: map[string]int{},
+		visibleAt:  map[string]int{},
 	}
 	for _, h := range hosts {
 		w.s3[h] = &prefix{}
@@ -342,8 +367,8 @@ func (w *world) pct(p int) bool {
 	return w.rng.Intn(100) < p
 }
 
-// fault is pct, and false once the world is calm.
-func (w *world) fault(p int) bool { return !w.calm() && w.pct(p) }
+// fault is pct, and false once the world is calm or the faults are off.
+func (w *world) fault(p int) bool { return !w.calm() && !w.faultsOff && w.pct(p) }
 
 func (w *world) logf(format string, args ...any) {
 	w.trace = append(w.trace, fmt.Sprintf("[%d] ", w.step)+fmt.Sprintf(format, args...))
@@ -414,14 +439,82 @@ func (w *world) lockString(h string) string {
 	return fmt.Sprintf("lease{%s gen %d expires %s %s}", v.Lock.Owner, v.Lock.Generation, v.Lock.ExpiresAt.Sub(epoch), v.ETag)
 }
 
+// ---- EC2 ----
+
+// ownerTerminated is the confirmer (termfence.Confirmer.Terminated, P1b-1
+// Task 2) as a box's acquire sees it: true only once DescribeInstances
+// shows the instance terminated, 1 to 12 steps after the termination.
+// While faults are on, a seeded 10 % of its calls fail. Only the rules
+// change it; the oracles read w.terminated and w.visibleAt instead.
+func (w *world) ownerTerminated(iid string) (bool, error) {
+	if !w.scripted && w.fault(10) {
+		w.event("confirm-error")
+		return false, errors.New("DescribeInstances failed")
+	}
+	if !on("takeover-unconfirmed") {
+		return true, nil // whatever the instance's state
+	}
+	if !on("no-takeover") {
+		return false, nil
+	}
+	_, dead := w.terminated[iid]
+	return dead && w.step >= w.visibleAt[iid], nil
+}
+
+// isTerminated is world truth: b's instance is terminated.
+func (w *world) isTerminated(b *box) bool {
+	_, dead := w.terminated[b.Self.IID]
+	return dead
+}
+
+// terminatedOwner is world truth about a lock: a lease (no marker) whose
+// owner's instance is terminated.
+func (w *world) terminatedOwner(v hafresh.View) (hafresh.Owner, bool) {
+	if v.Absent || v.Lock.Release != nil {
+		return hafresh.Owner{}, false
+	}
+	o, ok := hafresh.ParseOwner(v.Lock.Owner)
+	if !ok {
+		return hafresh.Owner{}, false
+	}
+	_, dead := w.terminated[o.IID]
+	return o, dead
+}
+
+// survivors are the live boxes of a host's pool. Every box of the model
+// serves every host, so the pool is every box not terminated.
+func (w *world) survivors() []*box {
+	var out []*box
+	for _, b := range w.boxes {
+		if !w.isTerminated(b) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// holds reports whether some box holds h: it is awake there, or its
+// release is held there.
+func (w *world) holds(h string) bool {
+	for _, b := range w.boxes {
+		if b.Entries[h] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func stepOf(t time.Time) int { return int(t.Sub(epoch) / tick) }
+
 // ---- timers and background work ----
 
-// tick advances the background of one step: an agent's hang ends;
-// stragglers exit; orphans restart by systemd; and every running agent's
-// held releases retry, its publishers and replicators run, its leases
-// renew and its owed markers retry. A scripted world runs only the timers
+// tick advances the background of one step: uploads dead processes sent
+// land; an agent's hang ends; stragglers exit; orphans restart by systemd;
+// and every running agent's held releases retry, its publishers and
+// replicators run, its leases renew and its owed markers retry. A scripted world runs only the timers
 // and what follows from them.
 func (w *world) tick() {
+	w.landLate()
 	for _, b := range w.boxes {
 		if b.Agent == agentHung && w.step >= b.HungTill {
 			b.Agent = agentUp
@@ -531,11 +624,16 @@ func (w *world) pick() *action {
 }
 
 // final clears every fault and lets the world settle: hung agents resume,
-// dead agents restart (their startup sweep succeeds), stragglers exit,
-// held releases finish and owed markers are retried. Then the liveness
-// oracle (I5).
+// dead agents restart (their startup sweep succeeds) unless their instance
+// is terminated, stragglers exit, held releases finish and owed markers
+// are retried. Then the takeovers after a termination (finalTakeovers)
+// and the liveness oracle (I5).
 func (w *world) final() {
+	w.faultsOff = true
 	for _, b := range w.boxes {
+		if w.isTerminated(b) {
+			continue
+		}
 		switch b.Agent {
 		case agentHung:
 			b.Agent = agentUp
@@ -552,8 +650,51 @@ func (w *world) final() {
 			}
 		}
 	}
+	w.finalTakeovers()
 	w.checkLiveness()
 	w.logf("final: %d steps, %d violations", w.step, len(w.violations))
+}
+
+// finalTakeovers is the finalization after a termination (r1.4, r2.2). For
+// every host no box holds whose lock is a lease of a box terminated in
+// truth, while a live box of its pool exists: the world advances past
+// EC2's visibility of the termination and past the lease's expiry, then
+// each live box in turn gets one confirmation attempt and one fault-free
+// wake, until one holds the host. The schedule reads world truth, never
+// the confirmer, so a mutated confirmer cannot skip it; checkLiveness then
+// fails I5 if no box holds the host. With no live box, I5 does not apply.
+func (w *world) finalTakeovers() {
+	var hs []string
+	until := w.step
+	for _, h := range w.hosts {
+		v := w.view(h)
+		o, dead := w.terminatedOwner(v)
+		if !dead || w.holds(h) || len(w.survivors()) == 0 {
+			continue
+		}
+		hs = append(hs, h)
+		until = max(until, w.visibleAt[o.IID], stepOf(v.Lock.ExpiresAt)+1)
+	}
+	if len(hs) == 0 {
+		return
+	}
+	w.logf("final: %v behind a terminated box's lease; advancing to step %d", hs, until)
+	w.advance(until - w.step)
+	for _, h := range hs {
+		o, dead := w.terminatedOwner(w.view(h))
+		if !dead {
+			continue
+		}
+		for _, b := range w.survivors() {
+			if w.holds(h) {
+				break
+			}
+			gone, err := w.ownerTerminated(o.IID)
+			w.logf("final: box%d asks EC2 about %s: terminated %v, error %v", b.ID, o.IID, gone, err)
+			w.logf("final: box%d: %s: wake: %s", b.ID, h, w.wake(b, h, wakeOpts{}, nil))
+			w.check()
+		}
+	}
 }
 
 func runSeed(seed int64, verbose bool) *world {

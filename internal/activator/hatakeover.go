@@ -1,0 +1,70 @@
+package activator
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// Region HA P1b-1, the takeover of a terminated holder's host.
+//
+// An HA lock that expired while another box held it is taken only when
+// that box's instance is confirmed terminated: hafresh.DecideAcquire asks
+// hafresh.Proofs.OwnerTerminated, which is ownerTerminated, only for an
+// expired lock of another box's non-empty instance id, so an unexpired
+// lock is held without asking (N-HA9). The answer is EC2's, in this box's
+// own account and region (termfence.Confirmer): a stopped, running or
+// unknown instance, another account or region, or a describe that failed,
+// refuses the wake and nothing is written. The host then stays down until
+// the holder comes back and releases it, or EC2 confirms it terminated.
+
+// ownerTerminated is the takeover proof for rt's acquire: nil (no
+// takeover) when OwnerTerminated is not wired. A confirmed termination is
+// logged; a failed describe is logged at most once a minute per host.
+func (b *ExecBackend) ownerTerminated(ctx context.Context, rt registry.Route) func(iid string) (bool, error) {
+	if b.OwnerTerminated == nil {
+		return nil
+	}
+	return func(iid string) (bool, error) {
+		gone, err := b.OwnerTerminated(ctx, iid)
+		if err != nil {
+			b.takeover.alarm(rt.Host, iid, err)
+			return false, err
+		}
+		if gone {
+			log.Printf("activator: %s: the holder %s is terminated (EC2) and its lease expired; taking the host over", rt.Host, iid)
+		}
+		return gone, nil
+	}
+}
+
+// takeoverAlarmEvery is how often one host's failed takeover proof is
+// logged again while its wakes keep failing.
+const takeoverAlarmEvery = sameBoxAlarmEvery
+
+// takeoverState is when each host's failed takeover proof was last logged.
+type takeoverState struct {
+	mu      sync.Mutex
+	alarmed map[string]time.Time
+}
+
+// alarm logs a takeover refused because EC2 could not be asked, at most
+// once a minute per host (the twin of sameBoxState.alarm).
+func (s *takeoverState) alarm(host, iid string, why error) {
+	s.mu.Lock()
+	now := time.Now()
+	last, seen := s.alarmed[host]
+	if seen && now.Sub(last) < takeoverAlarmEvery {
+		s.mu.Unlock()
+		return
+	}
+	if s.alarmed == nil {
+		s.alarmed = map[string]time.Time{}
+	}
+	s.alarmed[host] = now
+	s.mu.Unlock()
+	log.Printf("activator: ALERT %s: the takeover of %s's expired HA lock is refused: EC2 did not answer whether it is terminated: %v (the host stays down until EC2 confirms the holder terminated)", host, iid, why)
+}

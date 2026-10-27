@@ -17,11 +17,12 @@ import (
 // second writer on the same box after an agent crash).
 //
 // When the agent dies with an HA host awake, the host's lock stops
-// renewing. No other box ever takes an expired HA lock
-// (hafresh.ReasonOtherExpired), so the host comes back only on this box,
-// once the lock has expired (up to one lease TTL, lease.LeaseTTL, 15
-// minutes, after the crash), and only on proof that nothing of the host
-// still runs here: hafresh.Proofs.SameBoxEmpty, which is sameBoxEmpty.
+// renewing. No other box takes an expired HA lock of a box that is not
+// confirmed terminated (hafresh.ReasonOtherExpired, hatakeover.go), and
+// this box is not, so the host comes back only on this box, once the lock
+// has expired (up to one lease TTL, lease.LeaseTTL, 15 minutes, after the
+// crash), and only on proof that nothing of the host still runs here:
+// hafresh.Proofs.SameBoxEmpty, which is sameBoxEmpty.
 //
 // The proof is root's existing stop-and-prove for nested units; P1a adds
 // none. sameBoxEmpty answers true only when all of these hold:

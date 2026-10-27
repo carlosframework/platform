@@ -18,19 +18,30 @@ import (
 var haIMDSClient = &http.Client{Timeout: haIdentityRead}
 
 // haSelfNow is this box's identity as a lease owner (lease.SetSelf): its
-// reference is the label it publishes metrics under, and its instance id
-// comes from one identity-document read, given 2 seconds, "" when that
-// read fails.
+// reference is the label it publishes metrics under, and its instance id,
+// account and region come from one identity-document read, given 2
+// seconds, "" when that read fails (or the document lacks one).
 // agentEntry calls it after the group-reference wait, so a group box's
 // label is its resolved group reference.
 func haSelfNow(getenv func(string) string, client *http.Client) hafresh.Self {
-	iid, _ := readInstanceID(client, imdsBase)
-	return hafresh.Self{Ref: metricsBoxLabel(getenv, readMachineID()), IID: iid}
+	iid, account, region, _ := readIdentity(client, imdsBase)
+	return hafresh.Self{Ref: metricsBoxLabel(getenv, readMachineID()), IID: iid, Account: account, Region: region}
 }
 
-// haSelfRetry asks again, every tick, for an instance id the startup read
-// missed, and hands the identity to set once it has one. It returns then,
-// or when ctx ends.
+// startHASelfRetry is RunAgent's rule for the retry: a startup identity
+// that is not Complete starts haSelfRetry, in its own goroutine, and a
+// complete one starts nothing. It reports whether it started.
+func startHASelfRetry(ctx context.Context, startup hafresh.Self, getenv func(string) string, client *http.Client, every time.Duration, set func(hafresh.Self)) bool {
+	if startup.Complete() {
+		return false
+	}
+	go haSelfRetry(ctx, getenv, client, every, set)
+	return true
+}
+
+// haSelfRetry asks again, every tick, for an identity the startup read
+// missed or only half got, and hands it to set once it is Complete. It
+// returns then, or when ctx ends.
 func haSelfRetry(ctx context.Context, getenv func(string) string, client *http.Client, every time.Duration, set func(hafresh.Self)) {
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -40,19 +51,20 @@ func haSelfRetry(ctx context.Context, getenv func(string) string, client *http.C
 			return
 		case <-t.C:
 		}
-		if s := haSelfNow(getenv, client); s.IID != "" {
+		if s := haSelfNow(getenv, client); s.Complete() {
 			set(s)
 			return
 		}
 	}
 }
 
-// haIdentityRead is the whole of one instance-id read: token and document.
+// haIdentityRead is the whole of one identity read: token and document.
 const haIdentityRead = 2 * time.Second
 
-// readInstanceID reads the instance id from the identity document (IMDSv2),
-// the token and the document together within haIdentityRead.
-func readInstanceID(client *http.Client, base string) (string, error) {
+// readIdentity reads the instance id, account id and region from the
+// identity document (IMDSv2), the token and the document together within
+// haIdentityRead. A field the document lacks comes back "".
+func readIdentity(client *http.Client, base string) (iid, account, region string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), haIdentityRead)
 	defer cancel()
 	get := func(method, path string, hdr map[string]string) ([]byte, error) {
@@ -79,21 +91,23 @@ func readInstanceID(client *http.Client, base string) (string, error) {
 	}
 	tok, err := get(http.MethodPut, "/latest/api/token", map[string]string{"X-aws-ec2-metadata-token-ttl-seconds": "60"})
 	if err != nil {
-		return "", fmt.Errorf("IMDS token: %w", err)
+		return "", "", "", fmt.Errorf("IMDS token: %w", err)
 	}
 	token := strings.TrimSpace(string(tok))
 	if token == "" {
-		return "", fmt.Errorf("IMDS token: empty")
+		return "", "", "", fmt.Errorf("IMDS token: empty")
 	}
 	doc, err := get(http.MethodGet, imdsIdentityDocument, map[string]string{"X-aws-ec2-metadata-token": token})
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
 	var d struct {
 		InstanceID string `json:"instanceId"`
+		AccountID  string `json:"accountId"`
+		Region     string `json:"region"`
 	}
 	if err := json.Unmarshal(doc, &d); err != nil {
-		return "", fmt.Errorf("IMDS identity document: %w", err)
+		return "", "", "", fmt.Errorf("IMDS identity document: %w", err)
 	}
-	return strings.TrimSpace(d.InstanceID), nil
+	return strings.TrimSpace(d.InstanceID), strings.TrimSpace(d.AccountID), strings.TrimSpace(d.Region), nil
 }

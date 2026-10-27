@@ -351,9 +351,9 @@ func TestFirstWakeCrashBeforePublishRemints(t *testing.T) {
 
 	// Another box is refused the expired lease.
 	other := s.restart(t)
-	lease.SetSelf(hafresh.Self{Ref: "b", IID: "i-b"})
+	lease.SetSelf(hafresh.Self{Ref: "b", IID: "i-b", Account: "111122223333", Region: "eu-west-1"})
 	_, err = other.wakeForTest(context.Background())
-	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a"})
+	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
 	var refused *errLeaseRefused
 	if !errors.As(err, &refused) || !strings.Contains(refused.reason, hafresh.ReasonOtherExpired) {
 		t.Fatalf("another box took it: %v", err)
@@ -381,9 +381,9 @@ func TestFirstWakeCrashBeforePublishRemints(t *testing.T) {
 		t.Fatalf("the app started before its secrets were acknowledged: the manifest held %q", atSpawn)
 	}
 	// Another box is still refused: the host is held.
-	lease.SetSelf(hafresh.Self{Ref: "b", IID: "i-b"})
+	lease.SetSelf(hafresh.Self{Ref: "b", IID: "i-b", Account: "111122223333", Region: "eu-west-1"})
 	_, err = other.b.Acquire(context.Background(), other.rt)
-	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a"})
+	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
 	var held *errLeaseHeld
 	if !errors.As(err, &held) {
 		t.Fatalf("another box acquired the woken host: %v", err)
