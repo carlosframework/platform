@@ -1,0 +1,108 @@
+{{define "billing"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+<div class="pagehead">
+  <p class="eyebrow">{{.Billing.Eyebrow}}</p>
+  <h1>{{billingText "page.title"}}</h1>
+</div>
+{{with .Billing}}
+{{if .Notice}}<p class="banner">{{.Notice}}</p>{{end}}
+{{if .OwnersOnly}}<p class="banner">{{.OwnersOnly}}</p>{{end}}
+{{if .CurrencyNotice}}<p class="banner error">{{.CurrencyNotice}}</p>{{end}}
+<ul>
+  {{range .Facts}}<li>{{.}}</li>
+  {{end}}
+</ul>
+{{/* The offered actions, in decideBillingPage's order. */}}
+{{range .Actions}}
+{{if eq . "confirm"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/confirm">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <button type="submit">{{billingText "button.confirm"}}</button>
+</form></div>{{end}}
+{{if eq . "continue"}}<div class="settings-row"><form method="get" action="{{$.Base}}/billing/continue">
+  <button type="submit">{{billingText "button.continue"}}</button>
+</form></div>{{end}}
+{{if eq . "start_over"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/checkout">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  {{range $.Billing.StartOver}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+  {{end}}<button class="linkish" type="submit">{{billingText "button.start_over"}}</button>
+</form></div>{{end}}
+{{if eq . "match_seats"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/seats">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <button type="submit">{{billingText "button.match_seats"}}</button>
+</form></div>{{end}}
+{{if eq . "resume"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/renewal">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="renewal" value="resume">
+  <button type="submit">{{billingText "button.resume"}}</button>
+</form></div>{{end}}
+{{if eq . "buy"}}{{with $.Billing.Buy}}
+<h2>{{billingText "buy.title"}}</h2>
+{{if .Currencies}}<style>
+{{range .Currencies}}.buy:has(input[name=currency][value={{.Code}}]:checked) .price:not(.price-{{.Code}}){display:none}
+{{end}}</style>{{end}}
+<form class="buy" method="post" action="{{$.Base}}/billing/checkout">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  {{if .FixedCurrency}}<p>{{.FixedCurrency}}<input type="hidden" name="currency" value="{{.FixedCurrency}}"></p>
+  {{else}}<p>{{billingText "currency.legend"}}:
+    {{range .Currencies}}<label><input type="radio" name="currency" value="{{.Code}}"{{if .Checked}} checked{{end}} required> {{.Code}}</label>
+    {{end}}
+  </p>{{end}}
+  {{range .Plans}}<p data-plan="{{.Name}}">
+    <label><input type="radio" name="plan" value="{{.Name}}"{{if .Checked}} checked{{end}} required> {{.Label}}</label>
+    {{range .Prices}}<span class="small price price-{{.Code}}" data-currency="{{.Code}}">{{.Text}}</span>
+    {{end}}{{range .Totals}}<span class="small price price-{{.Code}} total" data-currency="{{.Code}}">{{.Text}}</span>
+    {{end}}
+  </p>
+  {{end}}
+  <div class="tablewrap">
+  <table>
+    {{range .Packs}}<tr data-pack="{{.Name}}">
+      <td><label for="pack-{{.Name}}">{{.Name}}</label></td>
+      <td><input type="number" id="pack-{{.Name}}" name="pack_{{.Name}}" min="0" max="{{.Max}}" step="1" value="{{.Value}}"></td>
+      <td>{{range .Prices}}<span class="small price price-{{.Code}}" data-currency="{{.Code}}">{{.Text}}</span>
+      {{end}}</td>
+    </tr>
+    {{end}}
+  </table>
+  </div>
+  <button type="submit">{{billingText "buy.button"}}</button>
+</form>
+{{end}}{{end}}
+{{if eq . "change"}}{{with $.Billing.Change}}
+<div class="tablewrap">
+<table>
+  {{range .Packs}}<tr>
+    <td><label for="change-{{.Name}}">{{.Name}}</label></td>
+    <td class="small">{{.Price}}</td>
+    <td><form method="post" action="{{$.Base}}/billing/change">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="pack" value="{{.Name}}">
+      <input type="number" id="change-{{.Name}}" name="quantity" value="{{.Value}}" min="0" max="{{.Max}}" step="1">
+      <button class="linkish" type="submit">{{billingText "button.change"}}</button>
+    </form></td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{if .Upgrades}}<div class="settings-row">
+  {{range .Upgrades}}<form method="post" action="{{$.Base}}/billing/change">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="plan" value="{{.Name}}">
+    <button type="submit">{{.Label}}</button>
+  </form>
+  {{end}}
+</div>{{end}}
+{{end}}{{end}}
+{{if eq . "stop"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/renewal">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="renewal" value="stop">
+  <button class="linkish danger" type="submit">{{billingText "button.stop"}}</button>
+</form></div>{{end}}
+{{if eq . "portal"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/portal">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <button type="submit">{{billingText "button.portal"}}</button>
+</form></div>{{end}}
+{{end}}
+{{end}}
+{{template "bottom" .}}{{end}}

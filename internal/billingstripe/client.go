@@ -10,7 +10,9 @@
 package billingstripe
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/billing"
 )
 
 const (
@@ -72,13 +76,6 @@ type Error struct {
 	// earlier request under the same idempotency key (its
 	// Idempotent-Replayed header), and ran nothing now.
 	Replayed bool
-	// SessionID and Session are set only for CodeCurrencyMismatch: the
-	// checkout session the provider did create, which is not the one that
-	// was asked for. It exists and is open. The caller decides what to do
-	// with it from the session itself (whose it is, above all), not from
-	// the id alone.
-	SessionID string
-	Session   *Session
 }
 
 // RefusedParam reports whether Stripe refused the request outright as
@@ -106,7 +103,10 @@ func (e *Error) Error() string {
 type Client struct {
 	secretKey  string
 	baseURL    string
-	httpClient *http.Client
+	httpClient *http.Client // reads: pooled connections
+	// writeClient sends every POST, each on a connection of its own (see
+	// newWriteTransport).
+	writeClient *http.Client
 }
 
 // String and GoString redact the secret key so an accidental %v/%+v of a
@@ -131,24 +131,42 @@ func NewClient(secretKey string, opts ...Option) (*Client, error) {
 	if !strings.HasPrefix(secretKey, "rk_") {
 		return nil, &Error{Code: CodeInvalidParams}
 	}
+	// Never follow a redirect: Stripe's API does not issue them, and
+	// following one would replay the Authorization header (and thus the
+	// restricted key) against a host we did not choose. Treat any 3xx as a
+	// hard failure instead of a hop.
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c := &Client{
-		secretKey: secretKey,
-		baseURL:   defaultBaseURL,
-		httpClient: &http.Client{
-			Timeout: requestTimeout,
-			// Never follow a redirect: Stripe's API does not issue them, and
-			// following one would replay the Authorization header (and thus
-			// the restricted key) against a host we did not choose. Treat any
-			// 3xx as a hard failure instead of a hop.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		secretKey:   secretKey,
+		baseURL:     defaultBaseURL,
+		httpClient:  &http.Client{Timeout: requestTimeout, CheckRedirect: noRedirect},
+		writeClient: &http.Client{Timeout: requestTimeout, CheckRedirect: noRedirect, Transport: newWriteTransport()},
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
 	return c, nil
+}
+
+// newWriteTransport is the transport every POST goes through: HTTP/1.1,
+// one connection per request, never reused.
+//
+// net/http resends a request by itself when a reused connection drops
+// after the request was written, if it counts the request as replayable.
+// A POST with an Idempotency-Key header does whenever its body can be
+// rewound, and always when its body is empty, as an expiry's is (NewRequest
+// makes it http.NoBody). No body type gives an empty POST both a
+// Content-Length of 0 and no replay. A fresh connection is never retried,
+// so with keep-alives off a POST is exactly one request on the wire, and
+// every resend is the caller's decision. HTTP/2 is off for the same
+// reason: its transport retries streams on its own rules. Writes are rare,
+// so a handshake each costs little; reads keep pooled connections.
+func newWriteTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DisableKeepAlives = true
+	t.ForceAttemptHTTP2 = false
+	t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	return t
 }
 
 // validIDRe matches the charset real Stripe object ids use. Interpolating
@@ -170,24 +188,64 @@ type stripeErrorEnvelope struct {
 	} `json:"error"`
 }
 
+// response is what every answer carries besides its body.
+type response struct {
+	Status int
+	// Date is the response's Date header, zero when it had none or it did
+	// not parse.
+	Date time.Time
+	// Replayed is the Idempotent-Replayed header: the provider answered
+	// from its memory of an earlier request under the same key (fact 7).
+	Replayed bool
+}
+
 // do executes one request. Every POST requires idempotencyKey; GET ignores
 // it. No retries: a failed request is returned to the caller exactly once.
 func (c *Client) do(ctx context.Context, method, path string, form url.Values, idempotencyKey string, out any) error {
+	_, err := c.call(ctx, method, path, form, idempotencyKey, out)
+	return err
+}
+
+// call is do, also returning the response's headers of interest. A POST
+// sends form as its body; any other method sends it as the query.
+func (c *Client) call(ctx context.Context, method, path string, form url.Values, idempotencyKey string, out any) (response, error) {
+	var body []byte
+	query := ""
+	if method == http.MethodPost {
+		body = []byte(form.Encode())
+	} else if len(form) > 0 {
+		query = form.Encode()
+	}
+	return c.exchange(ctx, method, path, query, body, idempotencyKey, out)
+}
+
+// exchange makes one request with body as given, byte for byte. A POST is
+// exactly one request on the wire (newWriteTransport). A GET is a read on a
+// pooled connection: net/http may resend it by itself when a kept-alive
+// connection drops, which is harmless, so a read counted as one request is
+// the caller's count, not a wire guarantee. Every response that arrives, whatever its status,
+// reports its Date header to ctx's billing.ClockRecorder (Invariant 9); a
+// transport failure before the headers reports nothing.
+func (c *Client) exchange(ctx context.Context, method, path, query string, body []byte, idempotencyKey string, out any) (response, error) {
+	var meta response
 	if method == http.MethodPost && idempotencyKey == "" {
-		return &Error{Code: CodeMissingIdempotencyKey}
+		return meta, &Error{Code: CodeMissingIdempotencyKey}
 	}
 
 	reqURL := c.baseURL + path
-	var body io.Reader
+	if query != "" {
+		reqURL += "?" + query
+	}
+	var rd io.Reader
+	hc := c.httpClient
 	if method == http.MethodPost {
-		body = strings.NewReader(form.Encode())
-	} else if len(form) > 0 {
-		reqURL += "?" + form.Encode()
+		rd = bytes.NewReader(body) // an exact Content-Length, 0 included
+		hc = c.writeClient
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, rd)
 	if err != nil {
-		return &Error{Code: CodeInvalidParams}
+		return meta, &Error{Code: CodeInvalidParams}
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secretKey)
 	req.Header.Set("Stripe-Version", apiVersion)
@@ -197,50 +255,56 @@ func (c *Client) do(ctx context.Context, method, path string, form url.Values, i
 		req.Header.Set("Idempotency-Key", idempotencyKey)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil || isTimeout(err) {
-			return &Error{Code: CodeTimeout}
+			return meta, &Error{Code: CodeTimeout}
 		}
-		return &Error{Code: CodeNetwork}
+		return meta, &Error{Code: CodeNetwork}
 	}
 	defer resp.Body.Close()
+	meta.Status = resp.StatusCode
+	meta.Replayed = resp.Header.Get("Idempotent-Replayed") == "true"
+	if d, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+		meta.Date = d.UTC()
+	}
+	billing.ObserveDate(ctx, meta.Date)
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		// CheckRedirect stopped us from following it, but a 3xx is still not
 		// a status this API is supposed to return.
-		return &Error{Code: CodeUnexpectedRedirect, HTTPStatus: resp.StatusCode}
+		return meta, &Error{Code: CodeUnexpectedRedirect, HTTPStatus: resp.StatusCode}
 	}
 
 	limited := io.LimitReader(resp.Body, maxResponseBytes+1)
 	respBody, err := io.ReadAll(limited)
 	if err != nil {
-		return &Error{Code: CodeNetwork}
+		return meta, &Error{Code: CodeNetwork, HTTPStatus: resp.StatusCode}
 	}
 	if len(respBody) > maxResponseBytes {
-		return &Error{Code: CodeResponseTooLarge, HTTPStatus: resp.StatusCode}
+		return meta, &Error{Code: CodeResponseTooLarge, HTTPStatus: resp.StatusCode}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var env stripeErrorEnvelope
 		_ = json.Unmarshal(respBody, &env) // best-effort; body itself never leaves this function
-		return &Error{
+		return meta, &Error{
 			Code:        CodeAPIError,
 			HTTPStatus:  resp.StatusCode,
 			StripeType:  safeErrorEnum(env.Error.Type),
 			StripeCode:  safeErrorEnum(env.Error.Code),
 			StripeParam: safeErrorParam(env.Error.Param),
-			Replayed:    resp.Header.Get("Idempotent-Replayed") == "true",
+			Replayed:    meta.Replayed,
 		}
 	}
 
 	if out == nil {
-		return nil
+		return meta, nil
 	}
 	if err := json.Unmarshal(respBody, out); err != nil {
-		return &Error{Code: CodeDecodeError, HTTPStatus: resp.StatusCode}
+		return meta, &Error{Code: CodeDecodeError, HTTPStatus: resp.StatusCode}
 	}
-	return nil
+	return meta, nil
 }
 
 func isTimeout(err error) bool {
@@ -425,6 +489,13 @@ type Subscription struct {
 	// Currency is the subscription's own currency, lower case, as Stripe
 	// reports it ("" when the response carried none).
 	Currency string
+	// PendingUpdate is a pending_update on the subscription: a charged
+	// change waiting for its payment, dropped at PendingExpires.
+	PendingUpdate  bool
+	PendingExpires time.Time
+	// LatestInvoiceStatus is the latest invoice's status ("open", "paid",
+	// ...), "" unless the read expanded latest_invoice.
+	LatestInvoiceStatus string
 }
 
 // UnmarshalJSON decodes a Subscription strictly enough that a null response
@@ -448,6 +519,10 @@ func (s *Subscription) UnmarshalJSON(b []byte) error {
 			Data    []SubscriptionItem `json:"data"`
 			HasMore bool               `json:"has_more"`
 		} `json:"items"`
+		PendingUpdate *struct {
+			ExpiresAt int64 `json:"expires_at"`
+		} `json:"pending_update"`
+		LatestInvoice idOrExpanded `json:"latest_invoice"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
@@ -470,6 +545,21 @@ func (s *Subscription) UnmarshalJSON(b []byte) error {
 	s.Items = raw.Items.Data
 	s.LiveMode, s.ItemsHasMore = *raw.LiveMode, raw.Items.HasMore
 	s.Currency = raw.Currency
+	if raw.PendingUpdate != nil {
+		s.PendingUpdate = true
+		if raw.PendingUpdate.ExpiresAt > 0 {
+			s.PendingExpires = time.Unix(raw.PendingUpdate.ExpiresAt, 0).UTC()
+		}
+	}
+	if raw.LatestInvoice.Object != nil {
+		var inv struct {
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(raw.LatestInvoice.Object, &inv); err != nil {
+			return err
+		}
+		s.LatestInvoiceStatus = inv.Status
+	}
 	return nil
 }
 
@@ -523,10 +613,11 @@ type LineItem struct {
 	Quantity int64
 }
 
-// CreateCheckoutParams. Deliberately absent: CustomerEmail (when neither
-// CustomerID nor an email is set, Checkout collects the buyer's identity
-// itself), payment_method_types (it overrides the Dashboard's dynamic
-// methods) and currency_options (a price here is in one currency).
+// CreateCheckoutParams is a Checkout Session create, which checkoutForm
+// encodes and PrepareCheckout completes. Deliberately absent:
+// CustomerEmail (the customer is always the console's), payment_method_types
+// (it overrides the Dashboard's dynamic methods) and currency_options (a
+// price here is in one currency).
 //
 // Prices are fixed in each currency they are sold in, so a session is
 // created in exactly the currency the buyer chose, and Adaptive Pricing,
@@ -554,8 +645,9 @@ type CreateCheckoutParams struct {
 	Currency string
 }
 
-// CodeCurrencyMismatch: Stripe answered with a session that is not in the
-// currency asked for, or that has Adaptive Pricing or a conversion on it.
+// CodeCurrencyMismatch: Stripe answered a Checkout create with a session
+// that is not in the currency asked for, or that has Adaptive Pricing or a
+// conversion on it.
 const CodeCurrencyMismatch = "currency_mismatch"
 
 // FixedCurrency reports whether a session is in exactly currency, with no
@@ -565,11 +657,9 @@ func (s *Session) FixedCurrency(currency string) bool {
 	return validCurrency(currency) && s.Currency == currency && !s.AdaptivePricing && !s.Converted
 }
 
-// CreateCheckout starts a subscription-mode Checkout Session at exactly the
-// configured price and quantity. idempotencyKey is required and is never
-// generated by this package — a caller retrying a failed create must reuse
-// the same key, or it is not a retry.
-func (c *Client) CreateCheckout(ctx context.Context, p CreateCheckoutParams, idempotencyKey string) (*Session, error) {
+// checkoutForm validates p and encodes the parameters every Checkout
+// Session this package creates carries.
+func checkoutForm(p CreateCheckoutParams) (url.Values, error) {
 	if len(p.Items) == 0 {
 		return nil, &Error{Code: CodeInvalidParams}
 	}
@@ -612,24 +702,16 @@ func (c *Client) CreateCheckout(ctx context.Context, p CreateCheckoutParams, ide
 		form.Set("customer", p.CustomerID)
 	}
 	if p.HouseCoupon != "" {
+		if !ValidCouponID(p.HouseCoupon) {
+			return nil, &Error{Code: CodeInvalidID}
+		}
 		form.Set("discounts[0][coupon]", p.HouseCoupon)
 	} else {
 		form.Set("allow_promotion_codes", "true")
 	}
 	p.Metadata.set(form, "metadata")
 	p.Metadata.set(form, "subscription_data[metadata]")
-
-	var sess Session
-	if err := c.do(ctx, http.MethodPost, "/v1/checkout/sessions", form, idempotencyKey, &sess); err != nil {
-		return nil, err
-	}
-	if err := validateRedirectURL(sess.URL, "checkout.stripe.com"); err != nil {
-		return nil, err
-	}
-	if !sess.FixedCurrency(p.Currency) {
-		return nil, &Error{Code: CodeCurrencyMismatch, SessionID: sess.ID, Session: &sess}
-	}
-	return &sess, nil
+	return form, nil
 }
 
 // GetCheckout reads back a Checkout Session with its subscription expanded,
@@ -688,16 +770,24 @@ func (c *Client) CreatePortal(ctx context.Context, customerID, returnURL, config
 	return &ps, nil
 }
 
-// GetSubscription reads one subscription.
+// GetSubscription reads one subscription, with its latest invoice
+// expanded so whether it is still being collected is in the same read.
 func (c *Client) GetSubscription(ctx context.Context, id string) (*Subscription, error) {
+	sub, _, err := c.getSubscription(ctx, id)
+	return sub, err
+}
+
+// getSubscription is GetSubscription, also returning the response's Date.
+func (c *Client) getSubscription(ctx context.Context, id string) (*Subscription, time.Time, error) {
 	if !validID(id) {
-		return nil, &Error{Code: CodeInvalidID}
+		return nil, time.Time{}, &Error{Code: CodeInvalidID}
 	}
 	var sub Subscription
-	if err := c.do(ctx, http.MethodGet, "/v1/subscriptions/"+id, nil, "", &sub); err != nil {
-		return nil, err
+	meta, err := c.call(ctx, http.MethodGet, "/v1/subscriptions/"+id, url.Values{"expand[]": {"latest_invoice"}}, "", &sub)
+	if err != nil {
+		return nil, meta.Date, err
 	}
-	return &sub, nil
+	return &sub, meta.Date, nil
 }
 
 // Proration behaviours UpdateQuantityWith accepts. They are Stripe's own
@@ -817,32 +907,6 @@ func (c *Client) FenceQuantityKey(ctx context.Context, itemID string, generation
 	return "", err
 }
 
-// ListCustomerSubscriptions reads one page of a customer's subscriptions in
-// every status, newest first (Stripe's list order), at most limit. One
-// request; it never pages.
-func (c *Client) ListCustomerSubscriptions(ctx context.Context, customerID string, limit int) ([]Subscription, error) {
-	if !validID(customerID) {
-		return nil, &Error{Code: CodeInvalidID}
-	}
-	if limit < 1 || limit > listPageLimit {
-		return nil, &Error{Code: CodeInvalidParams}
-	}
-	form := url.Values{}
-	form.Set("customer", customerID)
-	form.Set("status", "all")
-	form.Set("limit", strconv.Itoa(limit))
-	var page subscriptionListResponse
-	if err := c.do(ctx, http.MethodGet, "/v1/subscriptions", form, "", &page); err != nil {
-		return nil, err
-	}
-	for _, s := range page.Data {
-		if !validID(s.ID) {
-			return nil, &Error{Code: CodeDecodeError}
-		}
-	}
-	return page.Data, nil
-}
-
 type subscriptionListResponse struct {
 	Data    []Subscription `json:"data"`
 	HasMore bool           `json:"has_more"`
@@ -898,4 +962,61 @@ func (c *Client) ListSubscriptions(ctx context.Context) ([]Subscription, error) 
 		cursor = page.Data[len(page.Data)-1].ID
 	}
 	return out, nil
+}
+
+// listPage is one page of any Stripe list.
+type listPage struct {
+	Data    []json.RawMessage `json:"data"`
+	HasMore bool              `json:"has_more"`
+}
+
+// listAll pages through a Stripe list to completion (Invariant 3): up to
+// billing.MaxListPages pages of listPageLimit, each continuing with
+// starting_after the last id of the one before, and every status the
+// query does not exclude. each decodes one object and returns its id, or
+// errListDone to stop with success once what it looks for is found. A
+// list longer than billing.MaxListPages pages is billing.ErrIncomplete; a
+// page that says there is more but holds nothing, or repeats an id, is
+// broken pagination. Either way nothing is returned for the caller to act
+// on.
+func (c *Client) listAll(ctx context.Context, path string, query url.Values, each func(raw json.RawMessage) (string, error)) error {
+	seen := map[string]bool{}
+	after := ""
+	for page := 1; ; page++ {
+		q := url.Values{}
+		for k, v := range query {
+			q[k] = v
+		}
+		q.Set("limit", strconv.Itoa(listPageLimit))
+		if after != "" {
+			q.Set("starting_after", after)
+		}
+		var lp listPage
+		if err := c.do(ctx, http.MethodGet, path, q, "", &lp); err != nil {
+			return err
+		}
+		for _, raw := range lp.Data {
+			id, err := each(raw)
+			if errors.Is(err, errListDone) {
+				return nil
+			}
+			if err != nil {
+				return &Error{Code: CodeDecodeError, HTTPStatus: http.StatusOK}
+			}
+			if !validID(id) || seen[id] {
+				return &Error{Code: CodeBrokenPagination}
+			}
+			seen[id] = true
+			after = id
+		}
+		if !lp.HasMore {
+			return nil
+		}
+		if len(lp.Data) == 0 {
+			return &Error{Code: CodeBrokenPagination}
+		}
+		if page == billing.MaxListPages {
+			return billing.ErrIncomplete
+		}
+	}
 }

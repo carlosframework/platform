@@ -52,7 +52,7 @@ func testProvider(t *testing.T, base string, live bool, secrets ...string) *Prov
 	if len(secrets) == 0 {
 		secrets = []string{"whsec_primary"}
 	}
-	p, err := NewProvider(ProviderConfig{SecretKey: key, Account: "acct_1", WebhookSecrets: secrets, LiveMode: live, BaseURL: base})
+	p, err := NewProvider(ProviderConfig{SecretKey: key, Account: "acct_1", WebhookSecrets: secrets, LiveMode: live, BaseURL: base, PortalConfiguration: "bpc_1"})
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
@@ -60,7 +60,7 @@ func testProvider(t *testing.T, base string, live bool, secrets ...string) *Prov
 }
 
 func TestNewProviderRefuses(t *testing.T) {
-	good := ProviderConfig{SecretKey: "rk_test_abc", Account: "acct_1", WebhookSecrets: []string{"whsec_a"}}
+	good := ProviderConfig{SecretKey: "rk_test_abc", Account: "acct_1", WebhookSecrets: []string{"whsec_a"}, PortalConfiguration: "bpc_1"}
 	for name, edit := range map[string]func(*ProviderConfig){
 		"full secret key":  func(c *ProviderConfig) { c.SecretKey = "sk_test_abc" },
 		"live key in test": func(c *ProviderConfig) { c.SecretKey = "rk_live_abc" },
@@ -70,6 +70,11 @@ func TestNewProviderRefuses(t *testing.T) {
 		"no secrets":       func(c *ProviderConfig) { c.WebhookSecrets = nil },
 		"empty secret":     func(c *ProviderConfig) { c.WebhookSecrets = []string{""} },
 		"four secrets":     func(c *ProviderConfig) { c.WebhookSecrets = []string{"whsec_a", "whsec_b", "whsec_c", "whsec_d"} },
+		"no portal":        func(c *ProviderConfig) { c.PortalConfiguration = "" },
+		"portal not bpc_":  func(c *ProviderConfig) { c.PortalConfiguration = "acct_1" },
+		"portal bad chars": func(c *ProviderConfig) { c.PortalConfiguration = "bpc_../x" },
+		"bad coupon":       func(c *ProviderConfig) { c.HouseCoupon = "house/100" },
+		"bad price id":     func(c *ProviderConfig) { c.PriceIDs = []string{"price_a", "../x"} },
 	} {
 		c := good
 		edit(&c)
@@ -198,8 +203,13 @@ func TestSubscriptionMapsFields(t *testing.T) {
 	want := billing.Subscription{
 		ID: "sub_1", Customer: "cus_1", Account: "bab", ProviderStatus: "past_due", State: billing.StatePaid, Live: true,
 		Currency: "usd", LiveMode: false, PeriodEnd: end, CancelAtPeriodEnd: true, ItemsComplete: true,
-		Items: []billing.Item{{PriceID: "price_p", Quantity: 1, Currency: "usd"}, {PriceID: "price_a", Quantity: 3, Currency: "usd"}},
+		Items:      []billing.Item{{ItemID: "si_1", PriceID: "price_p", Quantity: 1, Currency: "usd"}, {ItemID: "si_2", PriceID: "price_a", Quantity: 3, Currency: "usd"}},
+		Collecting: true, // past due: still collecting
 	}
+	if sub.ProviderTime.IsZero() {
+		t.Error("ProviderTime not set from the response's Date")
+	}
+	sub.ProviderTime = time.Time{}
 	got, _ := json.Marshal(sub)
 	exp, _ := json.Marshal(want)
 	if string(got) != string(exp) {
@@ -248,6 +258,9 @@ type fakeStripe struct {
 	account  string
 	prices   map[string]map[string]any // price id -> JSON object
 	products map[string]map[string]any
+	portal   map[string]any // the configured bpc_1
+	coupons  map[string]map[string]any
+	queries  map[string]string // path -> raw query of its last read
 	reads    int
 }
 
@@ -255,8 +268,20 @@ func (f *fakeStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
+	if f.queries == nil {
+		f.queries = map[string]string{}
+	}
+	f.queries[r.URL.Path] = r.URL.RawQuery
 	var obj any
 	switch {
+	case r.URL.Path == "/v1/billing_portal/configurations/bpc_1":
+		if f.portal != nil {
+			obj = f.portal
+		}
+	case strings.HasPrefix(r.URL.Path, "/v1/coupons/"):
+		if c, ok := f.coupons[strings.TrimPrefix(r.URL.Path, "/v1/coupons/")]; ok {
+			obj = c
+		}
 	case r.URL.Path == "/v1/account":
 		obj = map[string]any{"id": f.account}
 	case strings.HasPrefix(r.URL.Path, "/v1/prices/"):
@@ -289,7 +314,8 @@ func checkFixture(t *testing.T) (*plans.PriceBook, billing.PriceMap, *fakeStripe
 		t.Fatal(err)
 	}
 	raw := map[string]string{}
-	fs := &fakeStripe{account: "acct_1", prices: map[string]map[string]any{}, products: map[string]map[string]any{}}
+	fs := &fakeStripe{account: "acct_1", prices: map[string]map[string]any{}, products: map[string]map[string]any{},
+		portal: lockedPortal(), coupons: map[string]map[string]any{"house_forever": houseCoupon()}}
 	add := func(r billing.PriceRef, amount int64) {
 		id := "price_" + nonAlnum.ReplaceAllString(r.Key(), "")
 		prod := "prod_" + r.Kind + r.Name
@@ -380,87 +406,141 @@ func TestCheckRefusesMismatchedPrices(t *testing.T) {
 	if err := testProvider(t, srv.URL, false).Check(context.Background(), book, pm); err != nil {
 		t.Fatalf("all good: %v", err)
 	}
-	// Request budget: the account, each price, each distinct product.
-	if fs.reads > 1+18+6 {
+	// Request budget: the account, each price, each distinct product, the
+	// portal configuration.
+	if fs.reads > 1+24+8+1 {
 		t.Errorf("check made %d reads", fs.reads)
 	}
 }
 
-func TestCreateCheckoutSendsItems(t *testing.T) {
-	var form map[string][]string
-	var idem string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		form = r.PostForm
-		idem = r.Header.Get("Idempotency-Key")
-		fmt.Fprint(w, `{"id":"cs_1","url":"https://checkout.stripe.com/c/pay/cs_1","status":"open","livemode":false,"currency":"usd"}`)
-	}))
-	defer srv.Close()
-	c := testClient(t, srv.URL)
-	_, err := c.CreateCheckout(context.Background(), CreateCheckoutParams{
-		Items:      []LineItem{{PriceID: "price_p", Quantity: 1}, {PriceID: "price_a", Quantity: 2}},
-		SuccessURL: "https://example.com/s", CancelURL: "https://example.com/c", CustomerID: "cus_1", Currency: "usd",
-		Metadata: CheckoutMetadata{AccountSqid: "bab", IntentID: "intent_1", PriceBook: "example-v1", Currency: "usd"},
-	}, "idem-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for k, v := range map[string]string{
-		"line_items[0][price]": "price_p", "line_items[0][quantity]": "1",
-		"line_items[1][price]": "price_a", "line_items[1][quantity]": "2",
-		"adaptive_pricing[enabled]": "false", "currency": "usd",
-		"metadata[account_sqid]": "bab", "metadata[price_book]": "example-v1", "metadata[currency]": "usd", "metadata[checkout_intent]": "intent_1",
-		"subscription_data[metadata][account_sqid]": "bab", "subscription_data[metadata][price_book]": "example-v1",
-	} {
-		if got := form[k]; len(got) != 1 || got[0] != v {
-			t.Errorf("form[%q] = %v, want %q", k, got, v)
-		}
-	}
-	for _, k := range []string{"metadata[terms_version]", "metadata[plan]", "metadata[band]", "line_items[2][price]"} {
-		if _, ok := form[k]; ok {
-			t.Errorf("form carries %q", k)
-		}
-	}
-	if idem != "idem-1" {
-		t.Errorf("Idempotency-Key = %q", idem)
-	}
-	for name, items := range map[string][]LineItem{
-		"no items":     nil,
-		"zero":         {{PriceID: "price_p", Quantity: 0}},
-		"bad price id": {{PriceID: "price p", Quantity: 1}},
-	} {
-		_, err := c.CreateCheckout(context.Background(), CreateCheckoutParams{
-			Items: items, SuccessURL: "https://example.com/s", CancelURL: "https://example.com/c", CustomerID: "cus_1", Currency: "usd",
-			Metadata: CheckoutMetadata{AccountSqid: "bab", IntentID: "intent_1", PriceBook: "example-v1", Currency: "usd"},
-		}, "idem-2")
-		if err == nil {
-			t.Errorf("%s: accepted", name)
-		}
+// lockedPortal is a portal configuration the readiness check accepts:
+// active, test mode, payment methods and invoices only, address edits.
+func lockedPortal() map[string]any {
+	return map[string]any{
+		"id": "bpc_1", "object": "billing_portal.configuration", "active": true, "livemode": false,
+		"features": map[string]any{
+			"customer_update":       map[string]any{"enabled": true, "allowed_updates": []string{"address", "name", "tax_id"}},
+			"subscription_update":   map[string]any{"enabled": false},
+			"subscription_cancel":   map[string]any{"enabled": false},
+			"payment_method_update": map[string]any{"enabled": true},
+			"invoice_history":       map[string]any{"enabled": true},
+		},
 	}
 }
 
-func TestCustomerSubscriptionsLists(t *testing.T) {
-	var query string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/subscriptions" {
-			w.WriteHeader(http.StatusNotFound)
-			return
+// houseCoupon is a house coupon the readiness check accepts.
+func houseCoupon() map[string]any {
+	return map[string]any{"id": "house_forever", "object": "coupon", "valid": true, "livemode": false,
+		"percent_off": 100, "amount_off": nil, "duration": "forever", "max_redemptions": nil, "redeem_by": nil}
+}
+
+func portalFeature(f *fakeStripe, name string) map[string]any {
+	return f.portal["features"].(map[string]any)[name].(map[string]any)
+}
+
+func TestCheckRefusesUnlockedPortal(t *testing.T) {
+	cases := map[string]func(f *fakeStripe){
+		"inactive":                  func(f *fakeStripe) { f.portal["active"] = false },
+		"other mode":                func(f *fakeStripe) { f.portal["livemode"] = true },
+		"payment method update off": func(f *fakeStripe) { portalFeature(f, "payment_method_update")["enabled"] = false },
+		"invoice history off":       func(f *fakeStripe) { portalFeature(f, "invoice_history")["enabled"] = false },
+		"subscription update on":    func(f *fakeStripe) { portalFeature(f, "subscription_update")["enabled"] = true },
+		"subscription cancel on":    func(f *fakeStripe) { portalFeature(f, "subscription_cancel")["enabled"] = true },
+		"email allowed": func(f *fakeStripe) {
+			portalFeature(f, "customer_update")["allowed_updates"] = []string{"address", "email"}
+		},
+		"shipping allowed":      func(f *fakeStripe) { portalFeature(f, "customer_update")["allowed_updates"] = []string{"shipping"} },
+		"no such configuration": func(f *fakeStripe) { f.portal = nil },
+	}
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			book, pm, fs := checkFixture(t)
+			edit(fs)
+			srv := httptest.NewServer(fs)
+			defer srv.Close()
+			err := testProvider(t, srv.URL, false).Check(context.Background(), book, pm)
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if !strings.Contains(err.Error(), "portal") || strings.Contains(err.Error(), "bpc_1") {
+				t.Errorf("error %q: should say portal, without the id", err)
+			}
+		})
+	}
+	// Customer update off altogether, or limited to address: accepted.
+	for name, edit := range map[string]func(f *fakeStripe){
+		"customer update off": func(f *fakeStripe) {
+			portalFeature(f, "customer_update")["enabled"] = false
+			portalFeature(f, "customer_update")["allowed_updates"] = []string{"email"}
+		},
+		"address only":  func(f *fakeStripe) { portalFeature(f, "customer_update")["allowed_updates"] = []string{"address"} },
+		"as configured": func(*fakeStripe) {},
+	} {
+		book, pm, fs := checkFixture(t)
+		edit(fs)
+		srv := httptest.NewServer(fs)
+		if err := testProvider(t, srv.URL, false).Check(context.Background(), book, pm); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
-		query = r.URL.RawQuery
-		fmt.Fprint(w, `{"has_more":false,"data":[{"id":"sub_2","livemode":false},{"id":"sub_1","livemode":false}]}`)
-	}))
+		srv.Close()
+	}
+}
+
+func TestCheckRefusesBadHouseCoupon(t *testing.T) {
+	cases := map[string]func(c map[string]any){
+		"invalid":         func(c map[string]any) { c["valid"] = false },
+		"other mode":      func(c map[string]any) { c["livemode"] = true },
+		"50%":             func(c map[string]any) { c["percent_off"] = 50 },
+		"no percent":      func(c map[string]any) { delete(c, "percent_off") },
+		"once":            func(c map[string]any) { c["duration"] = "once" },
+		"repeating":       func(c map[string]any) { c["duration"] = "repeating" },
+		"amount_off":      func(c map[string]any) { c["amount_off"] = 1000 },
+		"restricted":      func(c map[string]any) { c["applies_to"] = map[string]any{"products": []string{"prod_planpersonal"}} },
+		"max redemptions": func(c map[string]any) { c["max_redemptions"] = 100 },
+		"redeem by":       func(c map[string]any) { c["redeem_by"] = 1893456000 },
+		"missing":         nil,
+	}
+	houseProvider := func(t *testing.T, base string) *Provider {
+		return prepProvider(t, base, func(c *ProviderConfig) { c.HouseCoupon = "house_forever" })
+	}
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			book, pm, fs := checkFixture(t)
+			if edit == nil {
+				delete(fs.coupons, "house_forever")
+			} else {
+				edit(fs.coupons["house_forever"])
+			}
+			srv := httptest.NewServer(fs)
+			defer srv.Close()
+			err := houseProvider(t, srv.URL).Check(context.Background(), book, pm)
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if !strings.Contains(err.Error(), "house coupon") || strings.Contains(err.Error(), "house_forever") {
+				t.Errorf("error %q: should say house coupon, without the id", err)
+			}
+		})
+	}
+	book, pm, fs := checkFixture(t)
+	srv := httptest.NewServer(fs)
 	defer srv.Close()
-	p := testProvider(t, srv.URL, false)
-	ids, err := p.CustomerSubscriptions(context.Background(), "cus_1")
-	if err != nil || len(ids) != 2 || ids[0] != "sub_2" || ids[1] != "sub_1" {
-		t.Fatalf("ids = %v, %v", ids, err)
+	if err := houseProvider(t, srv.URL).Check(context.Background(), book, pm); err != nil {
+		t.Fatalf("good coupon: %v", err)
 	}
-	for _, want := range []string{"customer=cus_1", "status=all", "limit=10"} {
-		if !strings.Contains(query, want) {
-			t.Errorf("query %q lacks %s", query, want)
-		}
+	// applies_to is only returned when expanded: unrestricted must be read,
+	// not assumed.
+	if q := fs.queries["/v1/coupons/house_forever"]; !strings.Contains(q, "expand%5B%5D=applies_to") {
+		t.Errorf("coupon read query %q does not expand applies_to", q)
 	}
-	if _, err := p.CustomerSubscriptions(context.Background(), "../x"); err == nil {
-		t.Error("bad customer id accepted")
+	// No house coupon configured: none is read.
+	_, _, fs2 := checkFixture(t)
+	srv2 := httptest.NewServer(fs2)
+	defer srv2.Close()
+	if err := testProvider(t, srv2.URL, false).Check(context.Background(), book, pm); err != nil {
+		t.Fatal(err)
+	}
+	if _, read := fs2.queries["/v1/coupons/house_forever"]; read {
+		t.Error("a coupon was read with none configured")
 	}
 }

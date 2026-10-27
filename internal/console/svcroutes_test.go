@@ -207,6 +207,9 @@ var closedDoors = []string{
 	// closes them.
 	"GET /api/cli/billing/problems",
 	"POST /api/cli/billing/problems/{id}/close",
+	// Marking an account as a house account makes its checkout free (plans
+	// 6b, Task 14): a fleet operator's decision, never a machine credential's.
+	"POST /api/cli/billing/house",
 	// Moving a route between channels decides what that route SERVES, which
 	// is release authority wearing a config-shaped hat: a credential the app
 	// itself holds must not be able to walk its own route onto a channel
@@ -1103,8 +1106,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 67 {
-		t.Errorf("walked %d closed doors, want all %d (and 67 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, and two billing problem doors)",
+	if seen != len(closedDoors) || seen != 68 {
+		t.Errorf("walked %d closed doors, want all %d (and 68 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
 			seen, len(closedDoors))
 	}
 }

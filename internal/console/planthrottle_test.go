@@ -46,7 +46,7 @@ func throttleFixture(t *testing.T) (*consoleFixture, *Account) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	return fx, acct

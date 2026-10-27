@@ -39,6 +39,9 @@ func TestRunWritesExport(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Error("written export differs from PublicExport")
 	}
+	if !bytes.HasPrefix(got, []byte("{\n  \"schema\": 3,\n")) || !bytes.Contains(got, []byte(`"team": {`)) {
+		t.Errorf("export is not schema 3 with a team plan: %.60s", got)
+	}
 
 	var stdout bytes.Buffer
 	if err := run([]string{"-catalog", catalogPath, "-book", bookPath}, &stdout); err != nil {

@@ -68,6 +68,11 @@ type Plan struct {
 	Paid   bool     `json:"paid"`
 	Limits Limits   `json:"limits"`
 	Packs  []string `json:"packs,omitempty"` // pack names this plan may buy
+	// Team makes this a team plan (team.go). Nil on every other plan.
+	Team *Team `json:"team,omitempty"`
+	// MaxMembers caps an account's members on a non-team plan. Zero is no
+	// cap; a team plan may not set it.
+	MaxMembers int `json:"max_members,omitempty"`
 }
 
 // Pack is one pack type: what a unit adds, and how many units one account
@@ -183,7 +188,7 @@ func (c *Catalog) validate() error {
 			return fmt.Errorf("pack %q may only add running_things, disk_bytes, storage_bytes, email_per_day or bandwidth_bytes_month", name)
 		}
 	}
-	return nil
+	return c.validateTeams()
 }
 
 func (l Limits) nonNegative() error {
@@ -224,12 +229,32 @@ func (l Limits) additive() Limits {
 // sponsored override taking the more generous value per field. Sponsored
 // values are not clamped: a sponsored figure above a ceiling is an explicit
 // operator decision (spec §8.7).
-func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits) (Limits, error) {
+//
+// On a team plan, members is the account's member count (0 to
+// MaxTeamMembers). Each pooled field is the base plan's times the
+// per-member multiple times the billed members, rounded down; the rest,
+// disk included, are the team plan's own. Packs add flat per account. The
+// pooled fields' ceilings scale by the same factor when it is above 1;
+// idle and rate ceilings never do. On other plans members is ignored.
+func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits, members int) (Limits, error) {
 	p, ok := c.Plans[plan]
 	if !ok {
 		return Limits{}, fmt.Errorf("%w: %q", ErrUnknownPlan, plan)
 	}
 	l := p.Limits
+	ce := c.Ceilings
+	if t := p.Team; t != nil {
+		if members < 0 || members > MaxTeamMembers {
+			return Limits{}, fmt.Errorf("%w: %d, allowed 0 to %d", ErrTeamMembers, members, MaxTeamMembers)
+		}
+		scale := uint64(t.PerMemberMilli) * uint64(t.Billed(members))
+		if !scalePooled(&l, c.Plans[t.Base].Limits, scale) {
+			return Limits{}, fmt.Errorf("%w: %d members on %q overflows", ErrTeamMembers, members, plan)
+		}
+		if scale > 1000 && !scalePooled(&ce, c.Ceilings, scale) {
+			return Limits{}, fmt.Errorf("%w: %d members on %q overflows the ceilings", ErrTeamMembers, members, plan)
+		}
+	}
 	names := make([]string, 0, len(packs))
 	for name := range packs {
 		names = append(names, name)
@@ -257,7 +282,6 @@ func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits
 			return Limits{}, fmt.Errorf("%w: %q overflows", ErrPackQuantity, name)
 		}
 	}
-	ce := c.Ceilings
 	l.RunningThings = clamp(l.RunningThings, ce.RunningThings)
 	l.DiskBytes = clamp(l.DiskBytes, ce.DiskBytes)
 	l.StorageBytes = clamp(l.StorageBytes, ce.StorageBytes)

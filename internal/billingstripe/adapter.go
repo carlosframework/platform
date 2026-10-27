@@ -21,7 +21,23 @@ type ProviderConfig struct {
 	Account        string   // acct_...
 	WebhookSecrets []string // primary first, up to 3
 	LiveMode       bool
-	BaseURL        string // tests only; "" is api.stripe.com
+	// PortalConfiguration is the locked Customer Portal configuration
+	// (bpc_...) every portal session opens under. Required.
+	PortalConfiguration string
+	// HouseCoupon is the configured house coupon, "" for none. Only the
+	// readiness check reads it: a house Checkout carries its coupon id in
+	// its own CheckoutRequest, frozen in the prepared bytes.
+	HouseCoupon string
+	// PriceIDs are configured price ids; the clock probe reads the first
+	// in sorted order. None means no probe can be made.
+	PriceIDs []string
+	BaseURL  string // tests only; "" is api.stripe.com
+}
+
+// ValidPortalConfiguration reports whether id has the shape of a Customer
+// Portal configuration id.
+func ValidPortalConfiguration(id string) bool {
+	return strings.HasPrefix(id, "bpc_") && len(id) > len("bpc_") && validID(id)
 }
 
 // maxWebhookSecrets is the primary plus two previous secrets during a
@@ -30,10 +46,13 @@ const maxWebhookSecrets = 3
 
 // Provider is Stripe as a billing.Provider.
 type Provider struct {
-	client   *Client
-	account  string
-	secrets  []string
-	liveMode bool
+	client      *Client
+	account     string
+	secrets     []string
+	liveMode    bool
+	portal      string
+	houseCoupon string
+	probePrice  string // "" when no price is configured
 }
 
 var _ billing.Provider = (*Provider)(nil)
@@ -59,6 +78,21 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 			return nil, errors.New("billingstripe: a webhook secret is empty")
 		}
 	}
+	if !ValidPortalConfiguration(cfg.PortalConfiguration) {
+		return nil, errors.New("billingstripe: the portal configuration is not a bpc_ id")
+	}
+	if cfg.HouseCoupon != "" && !ValidCouponID(cfg.HouseCoupon) {
+		return nil, errors.New("billingstripe: the house coupon is not a coupon id")
+	}
+	probe := ""
+	for _, id := range cfg.PriceIDs {
+		if !validID(id) {
+			return nil, errors.New("billingstripe: a configured price is not a price id")
+		}
+		if probe == "" || id < probe {
+			probe = id
+		}
+	}
 	var opts []Option
 	if cfg.BaseURL != "" {
 		opts = append(opts, WithBaseURL(cfg.BaseURL))
@@ -67,7 +101,10 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Provider{client: c, account: cfg.Account, secrets: append([]string(nil), cfg.WebhookSecrets...), liveMode: cfg.LiveMode}, nil
+	return &Provider{
+		client: c, account: cfg.Account, secrets: append([]string(nil), cfg.WebhookSecrets...), liveMode: cfg.LiveMode,
+		portal: cfg.PortalConfiguration, houseCoupon: cfg.HouseCoupon, probePrice: probe,
+	}, nil
 }
 
 // String and GoString keep the key and secrets out of any formatted value.
@@ -103,6 +140,22 @@ func liveOf(status string) bool {
 	switch status {
 	case "active", "trialing", "past_due", "incomplete", "unpaid":
 		return true
+	default:
+		return false
+	}
+}
+
+// collectingOf is whether Stripe is still trying to collect money on a
+// subscription: it is past due, unpaid or incomplete (an open invoice it
+// retries or awaits), its latest invoice is open, or a charged change is
+// waiting for its payment (pending_update). An ended subscription collects
+// nothing.
+func collectingOf(status, latestInvoiceStatus string, pendingUpdate bool) bool {
+	switch status {
+	case "past_due", "unpaid", "incomplete":
+		return true
+	case "active", "trialing":
+		return latestInvoiceStatus == "open" || pendingUpdate
 	default:
 		return false
 	}
@@ -155,13 +208,19 @@ func notFound(err error) bool {
 
 // Subscription reads one subscription.
 func (p *Provider) Subscription(ctx context.Context, id string) (*billing.Subscription, error) {
-	s, err := p.client.GetSubscription(ctx, id)
+	s, date, err := p.client.getSubscription(ctx, id)
 	if notFound(err) {
 		return nil, billing.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	return subscriptionOf(s, date), nil
+}
+
+// subscriptionOf maps a Stripe subscription, read at provider time date,
+// onto the neutral one.
+func subscriptionOf(s *Subscription, date time.Time) *billing.Subscription {
 	out := &billing.Subscription{
 		ID:                s.ID,
 		Customer:          s.CustomerID,
@@ -174,24 +233,15 @@ func (p *Provider) Subscription(ctx context.Context, id string) (*billing.Subscr
 		PeriodEnd:         s.CurrentPeriodEnd,
 		CancelAtPeriodEnd: s.CancelAtPeriodEnd,
 		ItemsComplete:     !s.ItemsHasMore,
+		PendingUpdate:     s.PendingUpdate,
+		PendingExpires:    s.PendingExpires,
+		Collecting:        collectingOf(s.Status, s.LatestInvoiceStatus, s.PendingUpdate),
+		ProviderTime:      date,
 	}
 	for _, it := range s.Items {
-		out.Items = append(out.Items, billing.Item{PriceID: it.PriceID, Quantity: it.Quantity, Currency: it.PriceCurrency})
+		out.Items = append(out.Items, billing.Item{ItemID: it.ID, PriceID: it.PriceID, Quantity: it.Quantity, Currency: it.PriceCurrency})
 	}
-	return out, nil
-}
-
-// CustomerSubscriptions lists a customer's subscriptions, newest first.
-func (p *Provider) CustomerSubscriptions(ctx context.Context, customer string) ([]string, error) {
-	subs, err := p.client.ListCustomerSubscriptions(ctx, customer, billing.MaxCustomerSubscriptions)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(subs))
-	for _, s := range subs {
-		ids = append(ids, s.ID)
-	}
-	return ids, nil
+	return out
 }
 
 // CheckoutSubscription is the subscription a checkout session made.
@@ -243,6 +293,91 @@ func (p *Provider) Check(ctx context.Context, book *plans.PriceBook, prices bill
 			return fmt.Errorf("billing check: price %s: its product is archived or in the other mode", key)
 		}
 		products[price.ProductID] = true
+	}
+	if err := p.checkPortal(ctx); err != nil {
+		return err
+	}
+	if p.houseCoupon != "" {
+		if err := p.checkHouseCoupon(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// portalCustomerUpdates is what a customer may edit about themselves in the
+// portal: the billing details on an invoice, nothing that identifies the
+// account.
+var portalCustomerUpdates = map[string]bool{"address": true, "name": true, "tax_id": true}
+
+// checkPortal is the locked portal (spec §10): active, in this mode, with
+// payment method updates and invoice history on, subscription updates and
+// cancellation off (every change goes through the console), and customer
+// updates off or limited to address, name and tax id.
+func (p *Provider) checkPortal(ctx context.Context) error {
+	pc, err := p.client.GetPortalConfiguration(ctx, p.portal)
+	if err != nil {
+		return fmt.Errorf("billing check: reading the portal configuration: %w", err)
+	}
+	f := pc.Features
+	why := ""
+	switch {
+	case !pc.Active:
+		why = "not active"
+	case pc.LiveMode != p.liveMode:
+		why = "in the other mode"
+	case !f.PaymentMethodUpdate.Enabled:
+		why = "payment method updates are off"
+	case !f.InvoiceHistory.Enabled:
+		why = "invoice history is off"
+	case f.SubscriptionUpdate.Enabled:
+		why = "subscription updates are on"
+	case f.SubscriptionCancel.Enabled:
+		why = "cancellation is on"
+	case f.CustomerUpdate.Enabled:
+		for _, u := range f.CustomerUpdate.AllowedUpdates {
+			if !portalCustomerUpdates[u] {
+				why = "customers may edit more than address, name and tax id"
+				break
+			}
+		}
+	}
+	if why != "" {
+		return fmt.Errorf("billing check: the portal configuration: %s", why)
+	}
+	return nil
+}
+
+// checkHouseCoupon is the configured house coupon: valid, in this mode,
+// 100% off with no amount off, forever, and unrestricted: not limited to
+// some products, and with no redemption limit or deadline that would later
+// invalidate it and fail every house Checkout at the provider.
+func (p *Provider) checkHouseCoupon(ctx context.Context) error {
+	cp, err := p.client.GetCoupon(ctx, p.houseCoupon)
+	if err != nil {
+		return fmt.Errorf("billing check: reading the house coupon: %w", err)
+	}
+	why := ""
+	switch {
+	case !cp.Valid:
+		why = "not valid"
+	case cp.LiveMode != p.liveMode:
+		why = "in the other mode"
+	case cp.PercentOff == nil || *cp.PercentOff != 100:
+		why = "not 100% off"
+	case cp.AmountOff != nil:
+		why = "has an amount off"
+	case cp.Duration != "forever":
+		why = "not forever"
+	case len(cp.AppliesToProducts) > 0:
+		why = "limited to some products"
+	case cp.MaxRedemptions != nil:
+		why = "has a redemption limit"
+	case cp.RedeemBy != nil:
+		why = "has a redemption deadline"
+	}
+	if why != "" {
+		return fmt.Errorf("billing check: the house coupon: %s", why)
 	}
 	return nil
 }

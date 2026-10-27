@@ -263,16 +263,25 @@ FROM pending_actions WHERE token_hash = ?`, hash).
 // 404 rather than a redirect that confirms the account exists, and a
 // cross-site POST must be refused before it can park a pending action.
 func (s *Server) requireFreshAuth(w http.ResponseWriter, r *http.Request, addr, raw string) bool {
+	fresh, _ := s.stepUpGate(w, r, addr, raw)
+	return fresh
+}
+
+// stepUpGate is requireFreshAuth that also says, when it returns false,
+// whether the request was parked for a step-up that can resume it
+// (suspended) or nothing is pending because the step-up could not start
+// (Keymail unreachable or unable, a confirmation that could not be minted
+// or sent, a stash that failed). Either way the response is written.
+func (s *Server) stepUpGate(w http.ResponseWriter, r *http.Request, addr, raw string) (fresh, suspended bool) {
 	now := time.Now()
 	if s.store.FreshStepUp(raw, addr, now, StepUpWindow) {
-		return true
+		return true, false
 	}
 	// A session that signed in by email re-confirms by email (spec 6). Only
 	// that method does: a Keymail session, or one whose method cannot be
 	// read, takes the passkey path below and never an email instead.
 	if _, method, ok := s.store.SessionInfo(raw, now); ok && method == MethodEmail {
-		s.emailStepUp(w, r, addr, raw, now)
-		return false
+		return false, s.emailStepUp(w, r, addr, raw, now)
 	}
 	// Ask the identity provider whether it can do this at all before sending a
 	// human off to try. Unreachable and "no" are the same answer here — see
@@ -283,29 +292,29 @@ func (s *Server) requireFreshAuth(w http.ResponseWriter, r *http.Request, addr, 
 	case err != nil:
 		log.Printf("console: step-up capability check: %v", err)
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Can't confirm it's you", stepUpUnavailable)
-		return false
+		return false, false
 	case !supported:
 		log.Printf("console: step-up refused: %s does not advertise re-authentication", s.cfg.Keymail)
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Can't confirm it's you", stepUpUnavailable)
-		return false
+		return false, false
 	}
 	state, err := NewVerifier()
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the confirmation. Please try again.")
-		return false
+		return false, false
 	}
 	verifier, err := NewVerifier()
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the confirmation. Please try again.")
-		return false
+		return false, false
 	}
 	pending, ok := s.stashRequest(w, r, addr, raw, now)
 	if !ok {
-		return false
+		return false, false
 	}
 	s.setCookie(w, stepUpCookie, state+"."+verifier+"."+pending, int(stepUpFlowTTL.Seconds()))
 	http.Redirect(w, r, s.km.StepUpURL(state, ChallengeS256(verifier), StepUpWindow), http.StatusSeeOther)
-	return false
+	return false, true
 }
 
 // stashRequest parks the request the gate interrupted (StashPendingAction)
@@ -427,6 +436,16 @@ func (s *Server) handleStepUpCallback(w http.ResponseWriter, r *http.Request) {
 	s.resume(w, r, pending)
 }
 
+// stepUpReplayKey marks a request's context as the replay of a held POST
+// (resume). Only the server sets it: a browser cannot send a context.
+type stepUpReplayKey struct{}
+
+// stepUpReplay is whether r is resume's replay of a held POST.
+func stepUpReplay(r *http.Request) bool {
+	v, _ := r.Context().Value(stepUpReplayKey{}).(bool)
+	return v
+}
+
 // resume re-runs the held POST through the console's own router, so it meets
 // every gate it would have met the first time — session, CSRF, membership,
 // ownership, and the step-up gate that now passes. Re-dispatching rather than
@@ -449,7 +468,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request, p *pendingAction
 	// the token it satisfies it with is this browser's own, read from its
 	// cookie, not something recovered from storage.
 	form.Set("csrf", raw)
-	req, err := http.NewRequestWithContext(r.Context(), p.Method, p.Path, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(context.WithValue(r.Context(), stepUpReplayKey{}, true), p.Method, p.Path, strings.NewReader(form.Encode()))
 	if err != nil {
 		log.Printf("console: resume %s %s: %v", p.Method, p.Path, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not resume that action. Please try it again.")

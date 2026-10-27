@@ -205,8 +205,8 @@ var opSQLByName = map[string]string{
 	"opSQLPersonPage": "", "opSQLPersonLookups": "", "opSQLFeedColumns": "",
 }
 
-// opPlan is the EXPLAIN QUERY PLAN detail lines of one statement.
-func opPlan(db sqlHandle, query string, args ...any) ([]string, error) {
+// opQueryPlan is the EXPLAIN QUERY PLAN detail lines of one statement.
+func opQueryPlan(db sqlHandle, query string, args ...any) ([]string, error) {
 	rows, err := db.Query("EXPLAIN QUERY PLAN "+query, args...)
 	if err != nil {
 		return nil, err
@@ -227,7 +227,7 @@ func opPlan(db sqlHandle, query string, args ...any) ([]string, error) {
 // opPlanProblems checks one witness row against the plan the database
 // would run, returning what is wrong with it.
 func opPlanProblems(db sqlHandle, c opPlanCase) ([]string, []string, error) {
-	plan, err := opPlan(db, c.sql, c.args...)
+	plan, err := opQueryPlan(db, c.sql, c.args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -542,7 +542,7 @@ func TestAccountsPageColumns(t *testing.T) {
 		}
 	}
 	opMust(t, s.TrashAppRow(older, "gone", opNow))
-	_, err := s.SetAccountPlan(older, "personal", nil, "operator", nil, "", "ann@example.com", opNow)
+	_, err := s.SetAccountPlan(older, "personal", nil, 0, "operator", nil, "", "ann@example.com", opNow)
 	opMust(t, err)
 	page, total, err := s.AccountsPage("", 0, 50)
 	opMust(t, err)

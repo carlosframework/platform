@@ -1,10 +1,10 @@
 {
-  "schema": 2,
+  "schema": 3,
   "price_book": "example-v1",
-  "price_book_id": "example-v1@3be7730d025a",
+  "price_book_id": "example-v1@00788b08d45d",
   "status": "draft",
   "catalog_version": "2026-10-20-v1",
-  "catalog_id": "2026-10-20-v1@57355d1ce09d",
+  "catalog_id": "2026-10-20-v1@063079f07e32",
   "default_currency": "usd",
   "currencies": [
     {
@@ -73,7 +73,8 @@
         "bandwidth_bytes_month": 10737418240,
         "min_schedule_seconds": 900
       },
-      "packs": []
+      "packs": [],
+      "max_members": 3
     },
     {
       "key": "personal",
@@ -107,7 +108,99 @@
         "disk",
         "email",
         "storage"
-      ]
+      ],
+      "max_members": 3
+    },
+    {
+      "key": "community",
+      "paid": true,
+      "default": false,
+      "annual_minor": {
+        "eur": 500,
+        "gbp": 450,
+        "usd": 600
+      },
+      "memory_mb": 512,
+      "limits": {
+        "running_things": 50,
+        "sidecars_per_app": 5,
+        "idle_seconds": 900,
+        "memory_tier": "default",
+        "awake_hours_month": 3000,
+        "disk_bytes": 10737418240,
+        "storage_bytes": 53687091200,
+        "storage_self_serve": true,
+        "email_per_day": 2000,
+        "bandwidth_bytes_month": 107374182400,
+        "custom_domains": true,
+        "fleets": true,
+        "min_schedule_seconds": 60
+      },
+      "packs": [
+        "apps",
+        "bandwidth",
+        "disk",
+        "email",
+        "storage"
+      ],
+      "team": {
+        "base": "personal",
+        "per_member": "0.2",
+        "min_members": 10,
+        "pooled": [
+          "running_things",
+          "awake_hours_month",
+          "storage_bytes",
+          "email_per_day",
+          "bandwidth_bytes_month"
+        ]
+      }
+    },
+    {
+      "key": "business",
+      "paid": true,
+      "default": false,
+      "annual_minor": {
+        "eur": 5000,
+        "gbp": 4500,
+        "usd": 6000
+      },
+      "memory_mb": 512,
+      "limits": {
+        "running_things": 500,
+        "sidecars_per_app": 5,
+        "idle_seconds": 900,
+        "memory_tier": "default",
+        "awake_hours_month": 30000,
+        "disk_bytes": 10737418240,
+        "storage_bytes": 536870912000,
+        "storage_self_serve": true,
+        "email_per_day": 20000,
+        "bandwidth_bytes_month": 1073741824000,
+        "custom_domains": true,
+        "fleets": true,
+        "min_schedule_seconds": 60,
+        "history_days": 7
+      },
+      "packs": [
+        "apps",
+        "bandwidth",
+        "disk",
+        "email",
+        "storage"
+      ],
+      "team": {
+        "base": "personal",
+        "per_member": "2",
+        "min_members": 10,
+        "pooled": [
+          "running_things",
+          "awake_hours_month",
+          "storage_bytes",
+          "email_per_day",
+          "bandwidth_bytes_month"
+        ]
+      }
     }
   ],
   "packs": [

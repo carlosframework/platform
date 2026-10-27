@@ -10,4 +10,12 @@ const (
 	billingCopyClosed       = "this problem is already closed"
 	billingCopyProviderDown = "the billing provider did not answer. try again in a minute"
 	billingCopyFailed       = "could not read or save billing problems. try again"
+	// Plans 6b drafts (Call 17), for the operation_unresolved close; the Luna
+	// pass replaces them.
+	billingCopyOpEvidence       = "start -note with executed or not-executed, based on the request log in the stripe dashboard"
+	billingCopyOpExecutedUnseen = "the request log says it executed, but the subscription does not show it. fix the subscription in stripe first, then close"
+	// Plans 6b draft (Task 11), for the seats_unpaid close.
+	billingCopySeatsStillOver = "the account still has more members than paid seats. remove members first"
+	// Plans 6b draft (Task 14), for the house door.
+	billingCopyHouseNote = "say why with -note"
 )

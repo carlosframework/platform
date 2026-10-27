@@ -76,11 +76,27 @@ func billingConfig(getenv func(string) string, cat *plans.Catalog) (*console.Bil
 	if err != nil {
 		return nil, billingConfigError("CARLOS_BILLING_PRICES")
 	}
+	portal := strings.TrimSpace(getenv("CARLOS_STRIPE_PORTAL_CONFIGURATION"))
+	if !billingstripe.ValidPortalConfiguration(portal) {
+		return nil, billingConfigError("CARLOS_STRIPE_PORTAL_CONFIGURATION")
+	}
+	coupon := strings.TrimSpace(getenv("CARLOS_STRIPE_HOUSE_COUPON"))
+	if coupon != "" && !billingstripe.ValidCouponID(coupon) {
+		return nil, billingConfigError("CARLOS_STRIPE_HOUSE_COUPON")
+	}
+	// The clock probe reads one of the current book's prices.
+	var priceIDs []string
+	for _, ref := range prices.Refs(book.Version) {
+		if id, ok := prices.ID(ref); ok {
+			priceIDs = append(priceIDs, id)
+		}
+	}
 	provider, err := billingstripe.NewProvider(billingstripe.ProviderConfig{
 		SecretKey: key, Account: account, WebhookSecrets: secrets, LiveMode: live,
+		PortalConfiguration: portal, HouseCoupon: coupon, PriceIDs: priceIDs,
 	})
 	if err != nil {
 		return nil, billingConfigError("CARLOS_STRIPE_SECRET_KEY")
 	}
-	return &console.BillingConfig{LiveMode: live, Book: book, Prices: prices, Provider: provider}, nil
+	return &console.BillingConfig{LiveMode: live, Book: book, Prices: prices, Provider: provider, HouseCoupon: coupon}, nil
 }

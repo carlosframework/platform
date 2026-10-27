@@ -100,7 +100,7 @@ func TestCatalogIDChangesWithContent(t *testing.T) {
 
 func TestEffectivePlanOnly(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("free", nil, nil)
+	got, err := c.Effective("free", nil, nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestEffectivePlanOnly(t *testing.T) {
 
 func TestEffectiveAddsPacks(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("personal", map[string]int{"apps": 2, "email": 1}, nil)
+	got, err := c.Effective("personal", map[string]int{"apps": 2, "email": 1}, nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestEffectiveAddsPacks(t *testing.T) {
 
 func TestEffectiveClampsToCeilings(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("personal", map[string]int{"apps": 20, "email": 20}, nil)
+	got, err := c.Effective("personal", map[string]int{"apps": 20, "email": 20}, nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestEffectiveClampsToCeilings(t *testing.T) {
 		t.Fatalf("email_per_day %d, want the 10000 ceiling", got.EmailPerDay)
 	}
 	c.Ceilings.RunningThings = 100
-	got, err = c.Effective("personal", map[string]int{"apps": 20}, nil)
+	got, err = c.Effective("personal", map[string]int{"apps": 20}, nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestEffectiveRefuses(t *testing.T) {
 		{"zero", "personal", map[string]int{"apps": 0}, ErrPackQuantity},
 	}
 	for _, tc := range cases {
-		if _, err := c.Effective(tc.plan, tc.packs, nil); !errors.Is(err, tc.want) {
+		if _, err := c.Effective(tc.plan, tc.packs, nil, 1); !errors.Is(err, tc.want) {
 			t.Errorf("%s: err %v, want %v", tc.name, err, tc.want)
 		}
 	}
@@ -166,7 +166,7 @@ func TestEffectiveRefuses(t *testing.T) {
 
 func TestEffectiveSponsoredTakesTheMoreGenerous(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("personal", nil, &Limits{RunningThings: 300, EmailPerDay: 20})
+	got, err := c.Effective("personal", nil, &Limits{RunningThings: 300, EmailPerDay: 20}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestEffectiveSponsoredTakesTheMoreGenerous(t *testing.T) {
 	if got.EmailPerDay != 1000 {
 		t.Fatalf("email_per_day %d, want the plan's 1000", got.EmailPerDay)
 	}
-	got, err = c.Effective("free", nil, &Limits{CustomDomains: true, MemoryTier: "default"})
+	got, err = c.Effective("free", nil, &Limits{CustomDomains: true, MemoryTier: "default"}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,14 +187,14 @@ func TestEffectiveSponsoredTakesTheMoreGenerous(t *testing.T) {
 
 func TestEffectiveSponsoredZeroIsUnset(t *testing.T) {
 	c := exampleCatalog(t)
-	got, err := c.Effective("free", nil, &Limits{RunningThings: 40})
+	got, err := c.Effective("free", nil, &Limits{RunningThings: 40}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.MinScheduleSeconds != 900 || got.RunningThings != 40 {
 		t.Fatalf("min_schedule_seconds %d (want 900), running_things %d (want 40)", got.MinScheduleSeconds, got.RunningThings)
 	}
-	got, err = c.Effective("free", nil, &Limits{MinScheduleSeconds: 60})
+	got, err = c.Effective("free", nil, &Limits{MinScheduleSeconds: 60}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestEffectiveRefusesOverflow(t *testing.T) {
 	pk.Adds.StorageBytes = 1 << 62
 	c.Packs["storage"] = pk
 	c.Ceilings.StorageBytes = 100
-	got, err := c.Effective("personal", map[string]int{"storage": 2}, nil)
+	got, err := c.Effective("personal", map[string]int{"storage": 2}, nil, 1)
 	if !errors.Is(err, ErrPackQuantity) {
 		t.Fatalf("err %v (limits %+v), want ErrPackQuantity", err, got)
 	}

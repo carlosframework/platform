@@ -2013,9 +2013,13 @@ Lists the billing problems the console could not settle on its own, and closes o
 carlos billing problems
 carlos billing problems -all
 carlos billing close -id 12 -note "refunded and cancelled in the dashboard"
+carlos billing house -account bac -on -note "our own shop"
+carlos billing house -account bac -off -note "now a customer"
 ```
 
-`problems` prints one line per open problem: its number, the account, the reason, the subscription, when it opened (UTC) and what the console saw. `-all` adds closed problems. `close` needs `-note`. The console refuses to close a problem while Stripe still shows the subscription as live.
+`problems` prints one line per open problem: its number, the account, the reason, the subscription, when it opened (UTC) and what the console saw. `-all` adds closed problems. `close` needs `-note`. The console refuses to close most problems while Stripe still shows the subscription as live.
+
+`house` marks an account as a house account, whose checkout carries the house coupon and so pays nothing, or clears the mark. It needs `-account` (the account's sqid), exactly one of `-on` and `-off`, and `-note` saying why. The mark applies when the account starts a checkout, and does not change a subscription it already has. It works only against a console. See [Plans](plans#house-accounts).
 
 ### carlos fleets
 

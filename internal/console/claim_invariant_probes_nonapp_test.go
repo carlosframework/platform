@@ -691,6 +691,138 @@ var claimNonAppProbes = map[string]claimProbe{
 			return claimBillingPlanIs(t, cx, "personal")
 		},
 	},
+	"route POST /a/{sqid}/billing/confirm": {
+		setup:  claimBillingWorld,
+		do:     claimFormReply("/a/bab/billing/confirm"),
+		status: http.StatusSeeOther, loc: "/a/bab/billing",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			return claimBillingPlanIs(t, cx, "personal")
+		},
+	},
+	"route POST /a/{sqid}/billing/portal": {
+		setup:  claimBillingWorld,
+		do:     claimFormReply("/a/bab/billing/portal"),
+		status: http.StatusSeeOther, loc: "https://billing.example.test/portal/cus_claim/",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+			fake.Lock()
+			opened := fake.CallsBy["PortalURL"]
+			fake.Unlock()
+			if opened != 1 {
+				return fmt.Sprintf("the portal was opened %d times, want 1", opened)
+			}
+			return ""
+		},
+	},
+	"route POST /a/{sqid}/billing/checkout": {
+		setup:  claimCheckoutWorld,
+		do:     claimFormReply("/a/bab/billing/checkout", "plan", "personal", "currency", "usd"),
+		status: http.StatusSeeOther, loc: "https://checkout.example.test/c/",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			return claimCheckoutIntentIs(cx, intentOpen)
+		},
+	},
+	"route GET /a/{sqid}/billing/continue": {
+		setup:  claimOpenIntentWorld,
+		do:     claimPageReply("/a/bab/billing/continue"),
+		status: http.StatusSeeOther, loc: "https://checkout.example.test/c/cs_claim",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+			fake.Lock()
+			reads := fake.CallsBy["Checkout"]
+			fake.Unlock()
+			if reads != 1 {
+				return fmt.Sprintf("continue made %d session reads, want 1", reads)
+			}
+			return claimCheckoutIntentIs(cx, intentOpen)
+		},
+	},
+	"route GET /a/{sqid}/billing/done": {
+		setup: func(t *testing.T, cx *claimCase) {
+			claimOpenIntentWorld(t, cx)
+			if _, err := cx.srv.billing.cfg.Provider.(*billingtest.Fake).CompleteCheckout("cs_claim"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do:     claimPageReply("/a/bab/billing/done?session=cs_claim"),
+		status: http.StatusSeeOther, loc: "/a/bab/billing",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if msg := claimCheckoutIntentIs(cx, intentCompleted); msg != "" {
+				return msg
+			}
+			return claimBillingPlanIs(t, cx, "personal")
+		},
+	},
+	"route POST /a/{sqid}/billing/change": {
+		setup:  claimChangeWorld,
+		do:     claimFormReply("/a/bab/billing/change", "pack", "apps", "quantity", "1"),
+		status: http.StatusSeeOther, loc: "/a/bab/billing",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+			fake.Lock()
+			var q int64
+			for _, it := range fake.Subs["sub_claim"].Items {
+				if it.PriceID == testPriceID("example-v1/pack/apps/usd") {
+					q = it.Quantity
+				}
+			}
+			fake.Unlock()
+			if q != 1 {
+				return fmt.Sprintf("bab's apps pack is at %d at the provider, want 1", q)
+			}
+			return claimBillingPlanIs(t, cx, "personal")
+		},
+	},
+	"route POST /a/{sqid}/billing/renewal": {
+		setup:  claimBillingWorld,
+		do:     claimFormReply("/a/bab/billing/renewal", "renewal", "stop"),
+		status: http.StatusSeeOther, loc: "/a/bab/billing",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+			fake.Lock()
+			stopped := fake.Subs["sub_claim"].CancelAtPeriodEnd
+			fake.Unlock()
+			if !stopped {
+				return "bab's subscription still renews at the provider"
+			}
+			return claimBillingPlanIs(t, cx, "personal")
+		},
+	},
+	"route POST /a/{sqid}/billing/seats": {
+		setup:  claimSeatsWorld,
+		do:     claimFormReply("/a/bab/billing/seats"),
+		status: http.StatusSeeOther, loc: "/a/bab/billing",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+			fake.Lock()
+			var q int64
+			for _, it := range fake.Subs["sub_claim"].Items {
+				if it.PriceID == testPriceID("example-v1/community/usd") {
+					q = it.Quantity
+				}
+			}
+			fake.Unlock()
+			if q != 10 {
+				return fmt.Sprintf("bab's seats are at %d at the provider, want 10", q)
+			}
+			return claimBillingPlanIs(t, cx, "community")
+		},
+	},
+	"route POST /api/cli/billing/house": {
+		setup: claimBillingWorld,
+		do:    claimAPIReply(http.MethodPost, "/api/cli/billing/house", `{"account":"bab","on":true,"note":"census"}`),
+		body:  []string{`"house":true`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			acct, err := cx.srv.store.AccountBySqid("bab")
+			if err != nil || acct == nil {
+				t.Fatalf("bab: %v", err)
+			}
+			if house, err := cx.srv.store.BillingHouse(acct.ID); err != nil || !house {
+				return "bab is not marked as a house account"
+			}
+			return ""
+		},
+	},
 	"route POST /api/cli/billing/problems/{id}/close": {
 		setup: claimBillingProblemWorld,
 		do: func(t *testing.T, cx *claimCase) claimReply {
@@ -991,6 +1123,83 @@ func claimBillingWorld(t *testing.T, cx *claimCase) {
 	}
 	fake.Subs["sub_claim"] = testPersonalSub("sub_claim", "cus_claim", "bab", "active", nil)
 	cx.srv.billing.ready.Store(true)
+}
+
+// claimChangeWorld is claimBillingWorld with two apps packs on sub_claim, so
+// a reduction to one is a change with no charge and no step-up.
+func claimChangeWorld(t *testing.T, cx *claimCase) {
+	t.Helper()
+	claimBillingWorld(t, cx)
+	fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+	fake.Lock()
+	fake.Subs["sub_claim"] = testPersonalSub("sub_claim", "cus_claim", "bab", "active", map[string]int64{"apps": 2})
+	fake.Unlock()
+}
+
+// claimSeatsWorld is claimBillingWorld on a Community subscription with 13
+// seats, more than bab's members bill (the minimum of 10): Match seats
+// reduces it to 10.
+func claimSeatsWorld(t *testing.T, cx *claimCase) {
+	t.Helper()
+	claimBillingWorld(t, cx)
+	fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+	fake.Lock()
+	fake.Subs["sub_claim"] = testTeamSub("sub_claim", "cus_claim", "bab", "community", "active", 13)
+	fake.Unlock()
+}
+
+// claimCheckoutWorld switches billing on with a Fake provider and binds bab
+// to customer cus_claim, with no subscription: a first purchase.
+func claimCheckoutWorld(t *testing.T, cx *claimCase) {
+	t.Helper()
+	enableBilling(t, cx.srv)
+	acct, err := cx.srv.store.AccountBySqid("bab")
+	if err != nil || acct == nil {
+		t.Fatalf("bab: %v", err)
+	}
+	if err := cx.srv.store.SetBillingCustomer(acct.ID, "cus_claim", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cx.srv.billing.ready.Store(true)
+}
+
+// claimOpenIntentWorld is claimCheckoutWorld with an open Checkout intent
+// for Personal whose session cs_claim the provider has open.
+func claimOpenIntentWorld(t *testing.T, cx *claimCase) {
+	t.Helper()
+	claimCheckoutWorld(t, cx)
+	acct, _ := cx.srv.store.AccountBySqid("bab")
+	fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+	fake.Lock()
+	expires := fake.ProviderClock.Add(checkoutLifetime)
+	fake.Unlock()
+	req := billing.CheckoutRequest{Customer: "cus_claim", AccountSqid: "bab", IntentID: "ci_claim", Book: cx.srv.billing.cfg.Book.Version,
+		Currency: "usd", Items: []billing.CheckoutItem{{PriceID: testPriceID("example-v1/personal/usd"), Quantity: 1}}, ExpiresAt: expires,
+		IdempotencyKey: "checkout:ci_claim"}
+	fake.AddSession(&billingtest.Session{CheckoutInfo: billing.CheckoutInfo{ID: "cs_claim", Customer: "cus_claim", IntentID: "ci_claim",
+		State: billing.CheckoutOpen, ExpiresAt: expires}, Request: req})
+	p, err := fake.PrepareCheckout(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cx.srv.store.PutCheckoutIntent(checkoutIntent{AccountID: acct.ID, ID: "ci_claim", Session: "cs_claim",
+		URL: "https://checkout.example.test/c/cs_claim", Book: req.Book, Plan: "personal", Currency: "usd", Prepared: p,
+		State: intentOpen, CreatedAt: time.Now(), ExpiresAt: expires, FirstSentAt: expires.Add(-checkoutLifetime)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// claimCheckoutIntentIs reports "" when bab's Checkout intent is in state.
+func claimCheckoutIntentIs(cx *claimCase, state string) string {
+	acct, err := cx.srv.store.AccountBySqid("bab")
+	if err != nil || acct == nil {
+		return "no bab account"
+	}
+	ci, err := cx.srv.store.CheckoutIntent(acct.ID)
+	if err != nil || ci == nil || ci.State != state {
+		return fmt.Sprintf("bab's Checkout intent is not %s: %+v %v", state, ci, err)
+	}
+	return ""
 }
 
 // claimBillingWebhookReply delivers a signed Fake event for sub_claim.

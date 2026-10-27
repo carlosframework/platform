@@ -2,7 +2,8 @@ package main
 
 // `carlos billing`: a deployment operator lists the billing problems the
 // console could not settle, and closes one once it is settled at the
-// provider (internal/console/apibilling.go; plans 6a).
+// provider (internal/console/apibilling.go; plans 6a), and marks or clears
+// an account as a house account, whose checkout is free (plans 6b).
 
 import (
 	"context"
@@ -106,6 +107,43 @@ func runBillingWithSession(ctx context.Context, sess *apiSession, args []string,
 			return apiErrorFromBody(status, body)
 		}
 		fmt.Fprintln(out, colorFor(out).ok(fmt.Sprintf(cliBillingCopyClosed, *id)))
+		return nil
+	case "house":
+		account := fs.String("account", "", cliBillingCopyFlagAccount)
+		on := fs.Bool("on", false, cliBillingCopyFlagOn)
+		off := fs.Bool("off", false, cliBillingCopyFlagOff)
+		note := fs.String("note", "", cliBillingCopyFlagHouseNote)
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+		}
+		if *on == *off {
+			return errors.New(cliBillingCopyHouseOnOff)
+		}
+		if strings.TrimSpace(*account) == "" {
+			return errors.New(cliBillingCopyHouseAccount)
+		}
+		if strings.TrimSpace(*note) == "" {
+			return errors.New(cliBillingCopyHouseNoteRequired)
+		}
+		if sess == nil {
+			sess = requireBillingAPISession(*consoleFlag)
+			printUsing(out, sess)
+		}
+		status, body, err := sess.postJSON(ctx, "/api/cli/billing/house", map[string]any{"account": *account, "on": *on, "note": *note})
+		if err != nil {
+			return err
+		}
+		if status != http.StatusOK {
+			return apiErrorFromBody(status, body)
+		}
+		line := cliBillingCopyHouseOff
+		if *on {
+			line = cliBillingCopyHouseOn
+		}
+		fmt.Fprintln(out, colorFor(out).ok(fmt.Sprintf(line, *account)))
 		return nil
 	default:
 		return errors.New(cliBillingCopyUsage)

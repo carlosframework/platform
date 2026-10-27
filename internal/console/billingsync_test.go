@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"reflect"
 	"regexp"
+	"sync"
 	"testing"
 	"time"
 
@@ -319,7 +321,7 @@ func TestSyncUnchangedKeepsThrottle(t *testing.T) {
 
 func TestPaidSubscriptionOnSponsoredAccountOpensProblem(t *testing.T) {
 	bf := newBillingFixture(t)
-	if _, err := bf.st.SetAccountPlan(bf.acct.ID, "free", nil, PlanSourceSponsored, &plans.Limits{RunningThings: 40}, "friend", "op@example.com", billingNow); err != nil {
+	if _, err := bf.st.SetAccountPlan(bf.acct.ID, "free", nil, 0, PlanSourceSponsored, &plans.Limits{RunningThings: 40}, "friend", "op@example.com", billingNow); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := bf.st.AccountPlan(bf.acct.ID)
@@ -394,4 +396,346 @@ func TestSyncEndedDropsToDefault(t *testing.T) {
 	if row.Plan != "free" || len(row.Packs) != 0 || row.Source != PlanSourceBilling {
 		t.Fatalf("row = %+v", row)
 	}
+}
+
+// ---- plans 6b: team seats and provider facts ----
+
+// teamIn is decideIn for a team plan bought at seats.
+func teamIn(prev *billingAccount, sub *billing.Subscription, plan string, seats int) billingInput {
+	in := decideIn(prev, sub, nil)
+	in.Purchase.Plan, in.Purchase.Seats = plan, seats
+	return in
+}
+
+func TestDecideTeamSeatsHoldUntilRenewal(t *testing.T) {
+	sub := paidSub("sub_1", "active", nil)
+	d := decideBilling(teamIn(nil, sub, "community", 14))
+	if d.Plan == nil || d.Plan.Plan != "community" || d.Plan.Seats != 14 || d.Next.PaidSeats != 14 || d.Next.Seats != 14 || d.Next.Plan != "community" {
+		t.Fatalf("first: plan %+v next %+v", d.Plan, d.Next)
+	}
+	prev := d.Next
+	d = decideBilling(teamIn(&prev, sub, "community", 11))
+	if d.Plan.Seats != 14 || d.Next.PaidSeats != 14 || d.Next.Seats != 11 {
+		t.Fatalf("reduced in period: plan %+v next %+v", d.Plan, d.Next)
+	}
+	prev = d.Next
+	d = decideBilling(teamIn(&prev, sub, "community", 12))
+	if d.Plan.Seats != 14 || d.Next.PaidSeats != 14 || d.Next.Seats != 12 {
+		t.Fatalf("raised back within: plan %+v next %+v", d.Plan, d.Next)
+	}
+	prev = d.Next
+	renewed := paidSub("sub_1", "active", nil)
+	renewed.PeriodEnd = periodEnd.AddDate(1, 0, 0)
+	d = decideBilling(teamIn(&prev, renewed, "community", 11))
+	if d.Plan.Seats != 11 || d.Next.PaidSeats != 11 || d.Next.Seats != 11 {
+		t.Fatalf("renewal: plan %+v next %+v", d.Plan, d.Next)
+	}
+}
+
+func TestDecideUpgradeResetsSeats(t *testing.T) {
+	sub := paidSub("sub_1", "active", nil)
+	d := decideBilling(decideIn(nil, sub, nil))
+	if d.Plan.Seats != 0 || d.Next.PaidSeats != 0 || d.Next.Plan != "personal" {
+		t.Fatalf("personal: plan %+v next %+v", d.Plan, d.Next)
+	}
+	prev := d.Next
+	d = decideBilling(teamIn(&prev, sub, "business", 10))
+	if d.Plan.Plan != "business" || d.Plan.Seats != 10 || d.Next.PaidSeats != 10 || d.Next.Plan != "business" {
+		t.Fatalf("upgrade in period: plan %+v next %+v", d.Plan, d.Next)
+	}
+	// A plan change in the period starts the seat count again rather than
+	// keeping the old plan's higher one.
+	prev = d.Next
+	prev.PaidSeats, prev.Seats = 20, 20
+	d = decideBilling(teamIn(&prev, sub, "community", 12))
+	if d.Plan.Seats != 12 || d.Next.PaidSeats != 12 || d.Next.Plan != "community" {
+		t.Fatalf("business x 20 -> community x 12: plan %+v next %+v", d.Plan, d.Next)
+	}
+}
+
+func TestDecideNewSubscriptionClearsSeats(t *testing.T) {
+	// The ended subscription is still the account's: its end clears the team fields.
+	prev := &billingAccount{AccountID: 7, Customer: "cus_1", Subscription: "sub_a", State: billing.StatePaid, Plan: "community",
+		Seats: 20, PaidSeats: 20, PaidPacks: map[string]int{}, PaidPeriodEnd: periodEnd}
+	d := decideBilling(teamIn(prev, paidSub("sub_a", "canceled", nil), "community", 20))
+	if d.Plan == nil || d.Plan.Plan != "free" || d.Plan.Seats != 0 || d.Next.Plan != "" || d.Next.Seats != 0 || d.Next.PaidSeats != 0 {
+		t.Fatalf("ended: plan %+v next %+v", d.Plan, d.Next)
+	}
+	// A row that still carries the old subscription's seats (recorded
+	// ended), and a new one in the same period: nothing carries over.
+	prev = &billingAccount{AccountID: 7, Customer: "cus_1", Subscription: "sub_a", State: billing.StateEnded, Plan: "community",
+		Seats: 20, PaidSeats: 20, PaidPacks: map[string]int{}, PaidPeriodEnd: periodEnd}
+	d = decideBilling(teamIn(prev, paidSub("sub_b", "active", nil), "community", 10))
+	if d.Plan == nil || d.Plan.Seats != 10 || d.Next.PaidSeats != 10 || d.Next.Seats != 10 || d.Next.Subscription != "sub_b" {
+		t.Fatalf("new subscription: plan %+v next %+v", d.Plan, d.Next)
+	}
+}
+
+func TestDecideSavesFacts(t *testing.T) {
+	expires := periodEnd.Add(-48 * time.Hour)
+	prev := &billingAccount{AccountID: 7, Customer: "cus_1", Subscription: "sub_1", State: billing.StatePaid, PaidPacks: map[string]int{},
+		Live: true, Collecting: true, PendingUpdate: true, PendingExpires: expires}
+	sub := paidSub("sub_1", "active", nil)
+	sub.Live = true
+	d := decideBilling(decideIn(prev, sub, nil))
+	if !d.Save || !d.Next.Live || d.Next.Collecting || d.Next.PendingUpdate || !d.Next.PendingExpires.IsZero() {
+		t.Fatalf("cleared facts not saved: %+v", d.Next)
+	}
+	sub.Collecting, sub.PendingUpdate, sub.PendingExpires = true, true, expires
+	sub.ProviderStatus, sub.State = "past_due", billing.StatePaid
+	d = decideBilling(decideIn(prev, sub, nil))
+	if !d.Next.Live || !d.Next.Collecting || !d.Next.PendingUpdate || !d.Next.PendingExpires.Equal(expires) {
+		t.Fatalf("paid facts: %+v", d.Next)
+	}
+	// Pending and ended reads save their facts too.
+	pending := paidSub("sub_1", "incomplete", nil)
+	pending.Live, pending.Collecting = true, true
+	d = decideBilling(decideIn(prev, pending, nil))
+	if !d.Save || !d.Next.Live || !d.Next.Collecting {
+		t.Fatalf("pending facts: %+v", d.Next)
+	}
+	unpaid := paidSub("sub_1", "unpaid", nil)
+	unpaid.Live, unpaid.Collecting = true, true
+	d = decideBilling(decideIn(prev, unpaid, nil))
+	if !d.Save || !d.Next.Live || !d.Next.Collecting || d.Next.State != billing.StateEnded {
+		t.Fatalf("unpaid facts: %+v", d.Next)
+	}
+	ended := paidSub("sub_1", "canceled", nil)
+	d = decideBilling(decideIn(prev, ended, nil))
+	if d.Next.Live || d.Next.Collecting || d.Next.PendingUpdate {
+		t.Fatalf("canceled facts: %+v", d.Next)
+	}
+}
+
+func TestBillingRenewingUsesFacts(t *testing.T) {
+	cases := []struct {
+		b    billingAccount
+		want bool
+	}{
+		{billingAccount{State: billing.StatePaid, Live: true}, true},
+		{billingAccount{State: billing.StatePaid, Live: true, CancelAtPeriodEnd: true}, false},
+		{billingAccount{State: billing.StatePaid, Live: false}, false},  // the state alone is not settlement
+		{billingAccount{State: billing.StateEnded, Live: true}, true},   // unpaid: still charged at the provider
+		{billingAccount{State: billing.StatePending, Live: true}, true}, // incomplete
+		{billingAccount{State: billing.StateEnded, Live: false}, false},
+	}
+	for i, c := range cases {
+		if got := billingRenewing(&c.b); got != c.want {
+			t.Errorf("case %d %+v: billingRenewing = %v, want %v", i, c.b, got, c.want)
+		}
+	}
+	// Through a sync's decision: the read's facts decide.
+	unpaid := paidSub("sub_1", "unpaid", nil)
+	unpaid.Live = true
+	d := decideBilling(decideIn(nil, unpaid, nil))
+	if !billingRenewing(&d.Next) {
+		t.Fatalf("unpaid read: not renewing: %+v", d.Next)
+	}
+	stopped := paidSub("sub_1", "active", nil)
+	stopped.Live, stopped.CancelAtPeriodEnd = true, true
+	d = decideBilling(decideIn(nil, stopped, nil))
+	if billingRenewing(&d.Next) {
+		t.Fatalf("renewal stopped: still renewing: %+v", d.Next)
+	}
+}
+
+// testTeamSub is a team plan subscription at seats on customer for
+// account sqid, in usd.
+func testTeamSub(id, customer, sqid, plan, status string, seats int64) *billing.Subscription {
+	items := []billing.Item{{ItemID: "si_" + id, PriceID: testPriceID("example-v1/" + plan + "/usd"), Quantity: seats, Currency: "usd"}}
+	return &billing.Subscription{ID: id, Customer: customer, Account: sqid, ProviderStatus: status, State: billingStateFor(status),
+		Live: billingLiveFor(status), Currency: "usd", PeriodEnd: periodEnd, ItemsComplete: true, Items: items}
+}
+
+func (bf *billingFixture) teamSub(id, plan, status string, seats int64) *billing.Subscription {
+	return testTeamSub(id, "cus_1", bf.acct.Sqid, plan, status, seats)
+}
+
+// seats is the account's plan row and billing row as (plan, plan row
+// seats, billing PaidSeats, billing Seats).
+func (bf *billingFixture) seats(t *testing.T) (string, int, int, int) {
+	t.Helper()
+	row, err := bf.st.AccountPlan(bf.acct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bf.st.BillingAccount(bf.acct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row == nil || b == nil {
+		t.Fatalf("plan row %+v billing row %+v", row, b)
+	}
+	return row.Plan, row.Seats, b.PaidSeats, b.Seats
+}
+
+func TestSyncSeatsGoThroughOneTransaction(t *testing.T) {
+	bf := newBillingFixture(t)
+	bf.ready(t)
+	bf.put(bf.teamSub("sub_1", "community", "active", 12))
+	if err := bf.srv.syncSubscription(context.Background(), "sub_1", billingNow); err != nil {
+		t.Fatal(err)
+	}
+	if plan, rowSeats, paid, cur := bf.seats(t); plan != "community" || rowSeats != 12 || paid != 12 || cur != 12 {
+		t.Fatalf("first sync: plan %q row seats %d paid %d cur %d", plan, rowSeats, paid, cur)
+	}
+	if _, err := bf.st.db.Exec(`CREATE TRIGGER fail_plan BEFORE UPDATE ON account_plans BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	bf.put(bf.teamSub("sub_1", "community", "active", 14))
+	if err := bf.srv.syncSubscription(context.Background(), "sub_1", billingNow.Add(time.Hour)); err == nil {
+		t.Fatal("a failed plan write was reported as success")
+	}
+	if plan, rowSeats, paid, cur := bf.seats(t); plan != "community" || rowSeats != 12 || paid != 12 || cur != 12 {
+		t.Fatalf("seats committed without the plan write: plan %q row seats %d paid %d cur %d", plan, rowSeats, paid, cur)
+	}
+	if b, _ := bf.st.BillingAccount(bf.acct.ID); !b.SyncedAt.Equal(billingNow) {
+		t.Fatalf("billing row committed without the plan write: %+v", b)
+	}
+	if _, err := bf.st.db.Exec(`DROP TRIGGER fail_plan`); err != nil {
+		t.Fatal(err)
+	}
+	bf.srv.billingSyncPass(context.Background(), billingNow.Add(2*time.Hour))
+	if plan, rowSeats, paid, cur := bf.seats(t); plan != "community" || rowSeats != 14 || paid != 14 || cur != 14 {
+		t.Fatalf("the next pass did not finish the change: plan %q row seats %d paid %d cur %d", plan, rowSeats, paid, cur)
+	}
+}
+
+func TestDiscoveryThenSeats(t *testing.T) {
+	bf := newBillingFixture(t)
+	bf.ready(t)
+	bf.put(bf.teamSub("sub_1", "community", "active", 12))
+	bf.srv.billingSyncPass(context.Background(), billingNow.Add(time.Hour))
+	if plan, rowSeats, paid, cur := bf.seats(t); plan != "community" || rowSeats != 12 || paid != 12 || cur != 12 {
+		t.Fatalf("discovered: plan %q row seats %d paid %d cur %d", plan, rowSeats, paid, cur)
+	}
+	if b, _ := bf.st.BillingAccount(bf.acct.ID); b.Plan != "community" || !b.Live {
+		t.Fatalf("billing row = %+v", b)
+	}
+	// A member leaves and the quantity comes down in the period: the paid
+	// seats hold until renewal.
+	bf.put(bf.teamSub("sub_1", "community", "active", 10))
+	if err := bf.srv.syncSubscription(context.Background(), "sub_1", billingNow.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if plan, rowSeats, paid, cur := bf.seats(t); plan != "community" || rowSeats != 12 || paid != 12 || cur != 10 {
+		t.Fatalf("reduced in period: plan %q row seats %d paid %d cur %d", plan, rowSeats, paid, cur)
+	}
+}
+
+func TestPendingReplacementThenPayment(t *testing.T) {
+	bf := newBillingFixture(t)
+	bf.ready(t)
+	bf.put(bf.teamSub("sub_1", "community", "active", 15))
+	if err := bf.srv.syncSubscription(context.Background(), "sub_1", billingNow); err != nil {
+		t.Fatal(err)
+	}
+	bf.put(bf.teamSub("sub_1", "community", "canceled", 15))
+	bf.put(bf.teamSub("sub_2", "community", "incomplete", 10))
+	if err := bf.srv.syncSubscription(context.Background(), "sub_2", billingNow.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := bf.st.BillingAccount(bf.acct.ID)
+	if b.Subscription != "sub_2" || b.State != billing.StatePending || b.Plan != "" || b.Seats != 0 || b.PaidSeats != 0 {
+		t.Fatalf("pending replacement kept the old seats: %+v", b)
+	}
+	if plan, rowSeats, _, _ := bf.seats(t); plan != "free" || rowSeats != 0 {
+		t.Fatalf("pending replacement: plan %q row seats %d", plan, rowSeats)
+	}
+	bf.put(bf.teamSub("sub_2", "community", "active", 10))
+	if err := bf.srv.syncSubscription(context.Background(), "sub_2", billingNow.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if plan, rowSeats, paid, cur := bf.seats(t); plan != "community" || rowSeats != 10 || paid != 10 || cur != 10 {
+		t.Fatalf("paid replacement: plan %q row seats %d paid %d cur %d", plan, rowSeats, paid, cur)
+	}
+}
+
+// A missing-subscription close and a sync that writes seats, in both
+// orders: the billing row's plan and paid seats always agree with the plan
+// row, and a close never ends a subscription a newer read found.
+func TestMissingClosureRacesSeatWrite(t *testing.T) {
+	setup := func(t *testing.T) (*billingFixture, int64) {
+		bf := newBillingFixture(t)
+		bf.ready(t)
+		bf.put(bf.teamSub("sub_1", "community", "active", 12))
+		if err := bf.srv.syncSubscription(context.Background(), "sub_1", billingNow); err != nil {
+			t.Fatal(err)
+		}
+		bf.fake.Lock()
+		delete(bf.fake.Subs, "sub_1")
+		bf.fake.Unlock()
+		if err := bf.srv.syncSubscription(context.Background(), "sub_1", billingNow); err != nil {
+			t.Fatal(err)
+		}
+		open, _ := bf.st.BillingProblems(false)
+		if len(open) != 1 || open[0].Reason != problemSubscriptionMissing {
+			t.Fatalf("problems = %+v", open)
+		}
+		return bf, open[0].ID
+	}
+	consistent := func(t *testing.T, bf *billingFixture, wantPlan string, wantSeats int) {
+		t.Helper()
+		row, _ := bf.st.AccountPlan(bf.acct.ID)
+		b, _ := bf.st.BillingAccount(bf.acct.ID)
+		billingPlan := b.Plan
+		if billingPlan == "" {
+			billingPlan = "free"
+		}
+		if row.Plan != wantPlan || row.Seats != wantSeats || billingPlan != row.Plan || b.PaidSeats != row.Seats {
+			t.Fatalf("inconsistent: plan row %q seats %d; billing plan %q paid seats %d state %s; want %q x %d",
+				row.Plan, row.Seats, b.Plan, b.PaidSeats, b.State, wantPlan, wantSeats)
+		}
+	}
+
+	t.Run("sync between the close's steps", func(t *testing.T) {
+		bf, id := setup(t)
+		bf.put(bf.teamSub("sub_1", "community", "active", 14))
+		var once sync.Once
+		bf.fake.Lock()
+		bf.fake.BeforeSubscription = func(string) error {
+			var fire bool
+			once.Do(func() { fire = true })
+			if !fire {
+				return nil
+			}
+			// The close's first read answers not found; meanwhile a sync
+			// reads the subscription with 14 seats and commits.
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = bf.srv.syncSubscription(context.Background(), "sub_1", billingNow.Add(time.Minute))
+			}()
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Error("the racing sync did not finish")
+			}
+			return billing.ErrNotFound
+		}
+		bf.fake.Unlock()
+		op := planOperatorToken(t, bf.consoleFixture, "ops@keymail.dev", "code-billing-seat-race")
+		if status, out := postJSON(t, billingCloseURL(bf.consoleFixture, id), map[string]any{"note": "gone"}, op); status == http.StatusOK {
+			t.Fatalf("close succeeded over a newer sync: %v", out)
+		}
+		consistent(t, bf, "community", 14)
+		if b, _ := bf.st.BillingAccount(bf.acct.ID); b.State != billing.StatePaid || b.Seats != 14 {
+			t.Fatalf("billing row = %+v", b)
+		}
+	})
+
+	t.Run("close then sync", func(t *testing.T) {
+		bf, id := setup(t)
+		op := planOperatorToken(t, bf.consoleFixture, "ops@keymail.dev", "code-billing-seat-close")
+		if status, out := postJSON(t, billingCloseURL(bf.consoleFixture, id), map[string]any{"note": "gone"}, op); status != http.StatusOK {
+			t.Fatalf("close: %d %v", status, out)
+		}
+		consistent(t, bf, "free", 0)
+		// The provider has it again, now at 14: the sync adopts it afresh.
+		bf.put(bf.teamSub("sub_1", "community", "active", 14))
+		if err := bf.srv.syncSubscription(context.Background(), "sub_1", billingNow.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		consistent(t, bf, "community", 14)
+	})
 }

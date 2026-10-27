@@ -28,7 +28,7 @@ func TestStaleGracePassCannotUndoAnUpgrade(t *testing.T) {
 	fx.srv.lapseBeforeConverge = func() {
 		once.Do(func() {
 			go func() {
-				done <- fx.srv.applyAccountPlan(context.Background(), acct, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow.Add(week+time.Minute))
+				done <- fx.srv.applyAccountPlan(context.Background(), acct, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow.Add(week+time.Minute))
 			}()
 			select {
 			case err := <-done:

@@ -1,5 +1,6 @@
 {{define "message"}}{{template "top" .}}
 <h1>{{.Title}}</h1>
 <p>{{.Msg}}</p>
+{{if .MsgLink}}<p><a href="{{.MsgLink}}">{{.MsgLinkText}}</a></p>{{end}}
 <p class="small"><a href="/">Back to the console</a></p>
 {{template "bottom" .}}{{end}}

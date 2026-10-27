@@ -121,10 +121,10 @@ func TestPlanLimitsPassSkipsAnOrphanedAssignment(t *testing.T) {
 	other := planAccount(t, fx, 502)
 	fx.srv.planLimitsPass(context.Background(), planNow)
 	_, before := readLimits(t, fx, orphan.Sqid)
-	if _, err := fx.st.SetAccountPlan(orphan.ID, "gold", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(orphan.ID, "gold", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.st.SetAccountPlan(other.ID, "personal", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(other.ID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	fx.srv.planLimitsPass(context.Background(), planNow)
@@ -149,7 +149,7 @@ func TestPublishNeverOverwritesANewerRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 3 {
-		if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+		if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -210,7 +210,7 @@ func TestEffectiveLimits(t *testing.T) {
 	if err != nil || l == nil || l.RunningThings != 3 {
 		t.Fatalf("default: %+v, %v", l, err)
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", map[string]int{"apps": 1}, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", map[string]int{"apps": 1}, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	l, err = fx.srv.EffectiveLimits(acct)
@@ -230,7 +230,7 @@ func TestPlanLimitsPassOrphansDoNotStarveLaterAccounts(t *testing.T) {
 	b := planAccount(t, fx, 502)
 	c := planAccount(t, fx, 503)
 	for _, acct := range []*Account{a, b} {
-		if _, err := fx.st.SetAccountPlan(acct.ID, "gold", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+		if _, err := fx.st.SetAccountPlan(acct.ID, "gold", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -243,7 +243,7 @@ func TestPlanLimitsPassOrphansDoNotStarveLaterAccounts(t *testing.T) {
 func TestSetAccountThrottleBumpsRevisionOnChange(t *testing.T) {
 	fx := newConsoleFixture(t)
 	acct := planAccount(t, fx, 501)
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := fx.st.AccountPlan(acct.ID)
@@ -291,13 +291,13 @@ func TestPublishCarriesThrottle(t *testing.T) {
 func TestPlanChangeClearsTheThrottle(t *testing.T) {
 	fx := newConsoleFixture(t)
 	acct := planAccount(t, fx, 501)
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fx.st.SetAccountThrottle(acct.ID, &plans.Throttle{Bandwidth: true, Until: planNow.Add(time.Hour)}, planNow); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, PlanSourceOperator, nil, "upgrade", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "personal", nil, 0, PlanSourceOperator, nil, "upgrade", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	if row, _ := fx.st.AccountPlan(acct.ID); row.Throttle != nil {
@@ -311,7 +311,7 @@ func TestSetAccountDisabledBumpsRevisionOnChange(t *testing.T) {
 	if changed, err := fx.st.SetAccountDisabled(acct.ID, []string{"b.example.com"}, planNow); err != nil || changed {
 		t.Fatalf("no row yet = %v, %v, want (false, nil)", changed, err)
 	}
-	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
+	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := fx.st.AccountPlan(acct.ID)

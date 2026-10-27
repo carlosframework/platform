@@ -71,6 +71,103 @@ func TestRecogniseEarlierBook(t *testing.T) {
 	}
 }
 
+// A team plan item's quantity is the billed seats: from the plan's minimum
+// to plans.MaxTeamMembers.
+func TestRecogniseTeamSeats(t *testing.T) {
+	m, item := recogniseFixture(t, nil)
+	cat := exampleCatalog(t)
+	for _, tc := range []struct {
+		key   string
+		qty   int64
+		plan  string
+		seats int
+	}{
+		{"example-v1/community/usd", 10, "community", 10},
+		{"example-v1/community/usd", 37, "community", 37},
+		{"example-v1/business/usd", 10000, "business", 10000},
+	} {
+		sub := &Subscription{ID: "sub_1", Currency: "usd", ItemsComplete: true, Items: []Item{
+			item(tc.key, tc.qty, "usd"), item("example-v1/pack/apps/usd", 2, "usd"),
+		}}
+		got, err := Recognise(sub, m, cat)
+		if err != nil {
+			t.Fatalf("%s x%d: %v", tc.key, tc.qty, err)
+		}
+		if got.Plan != tc.plan || got.Seats != tc.seats || got.Packs["apps"] != 2 {
+			t.Errorf("%s x%d: %+v", tc.key, tc.qty, got)
+		}
+	}
+	// A plan that is not a team plan has no seats.
+	sub := &Subscription{ID: "sub_1", Currency: "usd", ItemsComplete: true, Items: []Item{item("example-v1/personal/usd", 1, "usd")}}
+	if got, err := Recognise(sub, m, cat); err != nil || got.Seats != 0 {
+		t.Errorf("personal: %+v, %v", got, err)
+	}
+}
+
+func TestRecogniseTeamRefuses(t *testing.T) {
+	m, item := recogniseFixture(t, nil)
+	cat := exampleCatalog(t)
+	for name, qty := range map[string]int64{
+		"below the minimum": 9,
+		"one":               1,
+		"zero":              0,
+		"above the maximum": 10001,
+	} {
+		sub := &Subscription{Currency: "usd", ItemsComplete: true, Items: []Item{item("example-v1/community/usd", qty, "usd")}}
+		if _, err := Recognise(sub, m, cat); !errors.Is(err, ErrUnrecognised) {
+			t.Errorf("%s (%d): err = %v, want ErrUnrecognised", name, qty, err)
+		}
+	}
+	// A team plan and another plan together are still two plan items.
+	sub := &Subscription{Currency: "usd", ItemsComplete: true, Items: []Item{
+		item("example-v1/community/usd", 10, "usd"), item("example-v1/personal/usd", 1, "usd"),
+	}}
+	if _, err := Recognise(sub, m, cat); !errors.Is(err, ErrUnrecognised) {
+		t.Errorf("team and personal: err = %v", err)
+	}
+}
+
+func TestFindItem(t *testing.T) {
+	m, item := recogniseFixture(t, nil)
+	plan := item("example-v1/community/usd", 12, "usd")
+	plan.ItemID = "si_plan"
+	apps := item("example-v1/pack/apps/usd", 3, "usd")
+	apps.ItemID = "si_apps"
+	sub := &Subscription{Currency: "usd", Items: []Item{plan, apps, {ItemID: "si_unknown", PriceID: "price_nope", Quantity: 1}}}
+
+	if got, ok := FindItem(sub, m, KindPack, "apps"); !ok || got.ItemID != "si_apps" || got.Quantity != 3 {
+		t.Errorf("apps = %+v, %v", got, ok)
+	}
+	if got, ok := FindItem(sub, m, KindPlan, "community"); !ok || got.ItemID != "si_plan" {
+		t.Errorf("community = %+v, %v", got, ok)
+	}
+	// An empty name finds the item of that kind, whatever it is: the plan
+	// item when the plan is not known yet.
+	if got, ok := FindItem(sub, m, KindPlan, ""); !ok || got.ItemID != "si_plan" {
+		t.Errorf("any plan = %+v, %v", got, ok)
+	}
+	for _, q := range [][2]string{{KindPack, "email"}, {KindPlan, "personal"}, {KindPack, "community"}} {
+		if got, ok := FindItem(sub, m, q[0], q[1]); ok {
+			t.Errorf("%s %s found %+v", q[0], q[1], got)
+		}
+	}
+	if _, ok := FindItem(nil, m, KindPlan, ""); ok {
+		t.Error("nil subscription found an item")
+	}
+}
+
+func TestRenewing(t *testing.T) {
+	cases := []struct {
+		live, cancel, want bool
+	}{{true, false, true}, {true, true, false}, {false, false, false}}
+	for _, c := range cases {
+		s := &Subscription{Live: c.live, CancelAtPeriodEnd: c.cancel}
+		if got := s.Renewing(); got != c.want {
+			t.Errorf("live %v cancel %v: Renewing = %v", c.live, c.cancel, got)
+		}
+	}
+}
+
 func TestRecogniseRefuses(t *testing.T) {
 	m, item := recogniseFixture(t, map[string]string{
 		"example-v0/personal/usd": "price_v0personalusd",

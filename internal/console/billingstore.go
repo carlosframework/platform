@@ -1,9 +1,12 @@
 package console
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/billing"
@@ -60,7 +63,28 @@ const (
 	problemNotBillingOwned     = "not_billing_owned"
 	problemSubscriptionMissing = "subscription_missing"
 	problemDiscoveryFailing    = "discovery_failing"
+
+	// Plans 6b. operation_unresolved: a prepared request with no definite
+	// outcome that can never be resent (Call 17). restore_after_renewal: a
+	// restore first applied after the renewal that should have billed it
+	// (Risk R1). restore_check_stalled: that verification still open seven
+	// provider-time days after the renewal.
+	problemOperationUnresolved = "operation_unresolved"
+	problemRestoreAfterRenewal = "restore_after_renewal"
+	problemRestoreCheckStalled = "restore_check_stalled"
 )
+
+// problemClosableWhileLive is a reason an operator closes while the
+// subscription is live: these problems are about a live subscription, and
+// closing them records what the operator did in the Dashboard. 6a's reasons
+// are closed only once the subscription has ended there.
+func problemClosableWhileLive(reason string) bool {
+	switch reason {
+	case problemOperationUnresolved, problemRestoreAfterRenewal, problemRestoreCheckStalled, problemSeatsUnpaid:
+		return true
+	}
+	return false
+}
 
 func (s *Store) migrateBillingAccounts() error {
 	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS billing_accounts (
@@ -94,7 +118,138 @@ CREATE TABLE IF NOT EXISTS billing_problems (
   note         TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS billing_problems_open ON billing_problems(account_id, subscription, reason) WHERE closed_at = 0;`)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.migrateBilling6b()
+}
+
+// migrateBilling6b adds plans 6b's billing state: team seats and provider
+// facts on the billing row, the customer create's prepared request, and the
+// Checkout intent, house, retirement and restore-check tables. The ALTERs
+// are guarded like the store's ALTER list: a second start finds each column
+// and carries on.
+func (s *Store) migrateBilling6b() error {
+	for _, col := range []string{
+		`plan TEXT NOT NULL DEFAULT ''`,
+		`seats INTEGER NOT NULL DEFAULT 0`,
+		`paid_seats INTEGER NOT NULL DEFAULT 0`,
+		`live INTEGER NOT NULL DEFAULT 0`,
+		`collecting INTEGER NOT NULL DEFAULT 0`,
+		`pending_update INTEGER NOT NULL DEFAULT 0`,
+		`pending_expires INTEGER NOT NULL DEFAULT 0`,
+		`seats_checked_at INTEGER NOT NULL DEFAULT 0`,
+		`seat_drift_at INTEGER NOT NULL DEFAULT 0`,
+		`seat_drift_members INTEGER NOT NULL DEFAULT 0`,
+		`customer_attempt INTEGER NOT NULL DEFAULT 0`,
+		`customer_prepared BLOB`,
+		`customer_first_sent_at INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := s.db.Exec(`ALTER TABLE billing_accounts ADD COLUMN ` + col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS billing_checkout_intents (
+  account_id      INTEGER PRIMARY KEY,
+  intent_id       TEXT NOT NULL UNIQUE,
+  session         TEXT NOT NULL DEFAULT '',
+  url             TEXT NOT NULL DEFAULT '',
+  book            TEXT NOT NULL,
+  plan            TEXT NOT NULL,
+  currency        TEXT NOT NULL,
+  seats           INTEGER NOT NULL DEFAULT 0,
+  packs           TEXT NOT NULL DEFAULT '{}',
+  prepared        BLOB NOT NULL,
+  expire_prepared BLOB,
+  state           TEXT NOT NULL,
+  created_at      INTEGER NOT NULL,
+  expires_at      INTEGER NOT NULL,
+  first_sent_at   INTEGER NOT NULL DEFAULT 0,
+  returned_at     INTEGER NOT NULL DEFAULT 0,
+  resolved_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS billing_checkout_intents_session ON billing_checkout_intents(session) WHERE session != '';
+CREATE TABLE IF NOT EXISTS billing_house (
+  account_id INTEGER PRIMARY KEY,
+  set_by     TEXT NOT NULL,
+  note       TEXT NOT NULL,
+  set_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS billing_retirements (
+  account_id INTEGER PRIMARY KEY,
+  started_by TEXT NOT NULL,
+  started_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS billing_restore_checks (
+  op_id        TEXT PRIMARY KEY,
+  account_id   INTEGER NOT NULL,
+  subscription TEXT NOT NULL,
+  period_end   INTEGER NOT NULL,
+  price        TEXT NOT NULL,
+  target       INTEGER NOT NULL,
+  state        TEXT NOT NULL,
+  baseline     TEXT NOT NULL DEFAULT '',
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  last_error   TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL,
+  checked_at   INTEGER NOT NULL DEFAULT 0
+);`)
+	if err != nil {
+		return err
+	}
+	// The expiry's own first-send stamp (provider time, Invariant 9), for a
+	// store created before the column existed.
+	for _, col := range []string{
+		`expire_first_sent_at INTEGER NOT NULL DEFAULT 0`,
+		`create_indeterminate INTEGER NOT NULL DEFAULT 0`,
+		`expire_indeterminate INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := s.db.Exec(`ALTER TABLE billing_checkout_intents ADD COLUMN ` + col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	return s.migrateBillingOperations()
+}
+
+// migrateBillingOperations adds plans 6b's operations table (one prepared
+// request per row) and the stall mark on restore checks. The partial unique
+// index is Invariant 7's "one outstanding operation per subscription": its
+// state list is pinned to opOutstanding by TestOpOutstandingMatchesIndex.
+func (s *Store) migrateBillingOperations() error {
+	if _, err := s.db.Exec(`ALTER TABLE billing_restore_checks ADD COLUMN stalled_at INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS billing_operations (
+  id                 TEXT PRIMARY KEY,
+  account_id         INTEGER NOT NULL,
+  subscription       TEXT NOT NULL,
+  kind               TEXT NOT NULL,
+  period_end         INTEGER NOT NULL,
+  target             TEXT NOT NULL,
+  prepared           BLOB NOT NULL,
+  invite_token       TEXT NOT NULL DEFAULT '',
+  authorised_by      TEXT NOT NULL DEFAULT '',
+  state              TEXT NOT NULL,
+  indeterminate      INTEGER NOT NULL DEFAULT 0,
+  first_sent_at      INTEGER NOT NULL DEFAULT 0,
+  last_sent_at       INTEGER NOT NULL DEFAULT 0,
+  settled_at         INTEGER NOT NULL DEFAULT 0,
+  applied_period_end INTEGER NOT NULL DEFAULT 0,
+  created_at         INTEGER NOT NULL,
+  start_quantity     INTEGER NOT NULL DEFAULT -1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS billing_operations_outstanding ON billing_operations(subscription) WHERE state IN ('sending', 'unresolved', 'pending');
+CREATE INDEX IF NOT EXISTS billing_operations_invite ON billing_operations(invite_token) WHERE invite_token != '';`)
+	if err != nil {
+		return err
+	}
+	// Additive, for a store created before the column existed: its rows'
+	// starts were never recorded, so they take startUnknown (-1), which
+	// explains no raise; 0 would read as a recorded new item.
+	if _, err := s.db.Exec(`ALTER TABLE billing_operations ADD COLUMN start_quantity INTEGER NOT NULL DEFAULT -1`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	return nil
 }
 
 // billingAccount is one account's billing state.
@@ -110,30 +265,96 @@ type billingAccount struct {
 	PaidPacks         map[string]int // highest quantity per pack paid for in the period ending PaidPeriodEnd
 	PaidPeriodEnd     time.Time
 	SyncedAt          time.Time
+
+	// Plans 6b. Plan is the recognised plan of the subscription, "" when
+	// none; Seats is a team plan's current quantity and PaidSeats the
+	// highest paid for in the period ending PaidPeriodEnd (0 off team plans).
+	Plan             string
+	Seats, PaidSeats int
+	// The provider facts of the last read (billing.Subscription): Live is
+	// settlement, Collecting an open invoice still being collected,
+	// PendingUpdate a charged change waiting for payment until
+	// PendingExpires.
+	Live, Collecting, PendingUpdate bool
+	PendingExpires                  time.Time
+	// The seat drift check's console-local clocks and the member count it
+	// last saw over the paid seats.
+	SeatsCheckedAt, SeatDriftAt time.Time
+	SeatDriftMembers            int
+	// The customer create in flight: its attempt (each attempt has its own
+	// idempotency key), its prepared request exactly as sent, and the
+	// provider time stamped just before its first send (Invariant 9).
+	CustomerAttempt     int
+	CustomerPrepared    *billing.Prepared
+	CustomerFirstSentAt time.Time
 }
 
+// billingRenewing is a subscription the provider will charge again at its
+// period end: live and not set to cancel. It reads the stored facts, never
+// the entitlement state.
+func billingRenewing(b *billingAccount) bool { return b.Live && !b.CancelAtPeriodEnd }
+
 const billingAccountColumns = `b.account_id, b.customer, b.subscription, b.provider_status, b.state, b.book, b.currency,
- b.period_end, b.cancel_at_period_end, b.paid_packs, b.paid_period_end, b.synced_at`
+ b.period_end, b.cancel_at_period_end, b.paid_packs, b.paid_period_end, b.synced_at,
+ b.plan, b.seats, b.paid_seats, b.live, b.collecting, b.pending_update, b.pending_expires,
+ b.seats_checked_at, b.seat_drift_at, b.seat_drift_members, b.customer_attempt, b.customer_prepared, b.customer_first_sent_at`
 
 func scanBillingAccount(sc interface{ Scan(...any) error }) (*billingAccount, error) {
 	var b billingAccount
 	var state, packs string
-	var periodEnd, paidEnd, synced int64
-	var cancel int
+	var periodEnd, paidEnd, synced, pendingExpires, checked, drift, firstSent int64
+	var cancel, live, collecting, pending int
+	var prepared []byte
 	if err := sc.Scan(&b.AccountID, &b.Customer, &b.Subscription, &b.ProviderStatus, &state, &b.Book, &b.Currency,
-		&periodEnd, &cancel, &packs, &paidEnd, &synced); err != nil {
+		&periodEnd, &cancel, &packs, &paidEnd, &synced,
+		&b.Plan, &b.Seats, &b.PaidSeats, &live, &collecting, &pending, &pendingExpires,
+		&checked, &drift, &b.SeatDriftMembers, &b.CustomerAttempt, &prepared, &firstSent); err != nil {
 		return nil, err
 	}
 	b.State = billing.State(state)
 	b.PeriodEnd, b.PaidPeriodEnd, b.SyncedAt = timeOrZero(periodEnd), timeOrZero(paidEnd), timeOrZero(synced)
 	b.CancelAtPeriodEnd = cancel != 0
+	b.Live, b.Collecting, b.PendingUpdate = live != 0, collecting != 0, pending != 0
+	b.PendingExpires, b.SeatsCheckedAt, b.SeatDriftAt = timeOrZero(pendingExpires), timeOrZero(checked), timeOrZero(drift)
+	b.CustomerFirstSentAt = timeOrZero(firstSent)
 	if err := json.Unmarshal([]byte(packs), &b.PaidPacks); err != nil {
 		return nil, err
 	}
 	if b.PaidPacks == nil {
 		b.PaidPacks = map[string]int{}
 	}
+	var err error
+	if b.CustomerPrepared, err = decodePrepared(prepared); err != nil {
+		return nil, err
+	}
 	return &b, nil
+}
+
+// encodePrepared is a prepared request as stored: JSON, whose Body (bytes)
+// is base64 and so round-trips exactly. nil is SQL NULL.
+func encodePrepared(p *billing.Prepared) (any, error) {
+	if p == nil {
+		return nil, nil
+	}
+	return json.Marshal(p)
+}
+
+func decodePrepared(raw []byte) (*billing.Prepared, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var p billing.Prepared
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (s *Store) billingAccountWhere(where string, arg any) (*billingAccount, error) {
@@ -200,19 +421,29 @@ func putBillingState(e sqlExecer, b billingAccount) error {
 	if err != nil {
 		return err
 	}
-	cancel := 0
-	if b.CancelAtPeriodEnd {
-		cancel = 1
+	prepared, err := encodePrepared(b.CustomerPrepared)
+	if err != nil {
+		return err
 	}
 	_, err = e.Exec(`INSERT INTO billing_accounts
- (account_id, subscription, provider_status, state, book, currency, period_end, cancel_at_period_end, paid_packs, paid_period_end, synced_at)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ (account_id, subscription, provider_status, state, book, currency, period_end, cancel_at_period_end, paid_packs, paid_period_end, synced_at,
+  plan, seats, paid_seats, live, collecting, pending_update, pending_expires,
+  seats_checked_at, seat_drift_at, seat_drift_members, customer_attempt, customer_prepared, customer_first_sent_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(account_id) DO UPDATE SET subscription = excluded.subscription, provider_status = excluded.provider_status,
   state = excluded.state, book = excluded.book, currency = excluded.currency, period_end = excluded.period_end,
   cancel_at_period_end = excluded.cancel_at_period_end, paid_packs = excluded.paid_packs,
-  paid_period_end = excluded.paid_period_end, synced_at = excluded.synced_at`,
+  paid_period_end = excluded.paid_period_end, synced_at = excluded.synced_at,
+  plan = excluded.plan, seats = excluded.seats, paid_seats = excluded.paid_seats, live = excluded.live,
+  collecting = excluded.collecting, pending_update = excluded.pending_update, pending_expires = excluded.pending_expires,
+  seats_checked_at = excluded.seats_checked_at, seat_drift_at = excluded.seat_drift_at,
+  seat_drift_members = excluded.seat_drift_members, customer_attempt = excluded.customer_attempt,
+  customer_prepared = excluded.customer_prepared, customer_first_sent_at = excluded.customer_first_sent_at`,
 		b.AccountID, b.Subscription, b.ProviderStatus, string(b.State), b.Book, b.Currency, unixOrZero(b.PeriodEnd),
-		cancel, packs, unixOrZero(b.PaidPeriodEnd), unixOrZero(b.SyncedAt))
+		boolInt(b.CancelAtPeriodEnd), packs, unixOrZero(b.PaidPeriodEnd), unixOrZero(b.SyncedAt),
+		b.Plan, b.Seats, b.PaidSeats, boolInt(b.Live), boolInt(b.Collecting), boolInt(b.PendingUpdate), unixOrZero(b.PendingExpires),
+		unixOrZero(b.SeatsCheckedAt), unixOrZero(b.SeatDriftAt), b.SeatDriftMembers, b.CustomerAttempt, prepared,
+		unixOrZero(b.CustomerFirstSentAt))
 	return err
 }
 
@@ -262,7 +493,14 @@ func scanBillingProblem(sc interface{ Scan(...any) error }) (*billingProblem, er
 // OpenBillingProblem opens a problem unless one is already open for the
 // same account, subscription and reason, and reports whether it opened one.
 func (s *Store) OpenBillingProblem(accountID int64, subscription, reason, detail string, now time.Time) (bool, error) {
-	res, err := s.db.Exec(`INSERT INTO billing_problems (account_id, subscription, reason, detail, opened_at)
+	return openBillingProblemTx(s.db, accountID, subscription, reason, detail, now)
+}
+
+// openBillingProblemTx is OpenBillingProblem's statement on a store handle or
+// a transaction, so a problem opens in the same transaction as the state it
+// reports (a flagged restore check, plans 6b).
+func openBillingProblemTx(e sqlExecer, accountID int64, subscription, reason, detail string, now time.Time) (bool, error) {
+	res, err := e.Exec(`INSERT INTO billing_problems (account_id, subscription, reason, detail, opened_at)
  VALUES (?, ?, ?, ?, ?) ON CONFLICT(account_id, subscription, reason) WHERE closed_at = 0 DO NOTHING`,
 		accountID, subscription, reason, detail, now.Unix())
 	if err != nil {
@@ -304,6 +542,19 @@ func (s *Store) BillingProblem(id int64) (*billingProblem, error) {
 	return p, err
 }
 
+// CloseBillingProblemsByReason closes every open problem of the account
+// with reason, recording who closed them and their note, and reports how
+// many it closed.
+func (s *Store) CloseBillingProblemsByReason(accountID int64, reason, by, note string, now time.Time) (int, error) {
+	res, err := s.db.Exec(`UPDATE billing_problems SET closed_at = ?, closed_by = ?, note = ?
+ WHERE account_id = ? AND reason = ? AND closed_at = 0`, now.Unix(), by, note, accountID, reason)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
 // errBillingProblemClosed refuses closing a problem twice.
 var errBillingProblemClosed = errors.New("billing problem already closed")
 
@@ -343,7 +594,7 @@ func (s *Store) SaveBillingSync(next *billingAccount, accountID int64, plan *pla
 		}
 	}
 	if plan != nil {
-		written, owned, err = setBillingPlanTx(tx, accountID, plan.Plan, plan.Packs, plan.Reason, now)
+		written, owned, err = setBillingPlanTx(tx, accountID, plan.Plan, plan.Packs, plan.Seats, plan.Reason, now)
 		if errors.Is(err, ErrAccountGone) {
 			return false, false, nil
 		}
@@ -446,4 +697,293 @@ func (s *Store) EndBillingDiscovery(accountID int64, failed bool, now time.Time)
 	err := s.db.QueryRow(`UPDATE billing_accounts SET discover_failures = discover_failures + 1 WHERE account_id = ?
  RETURNING discover_failures`, accountID).Scan(&n)
 	return n, err
+}
+
+// The states of a Checkout intent. creating: the create is prepared and
+// may have been sent; open: the provider has the session; then one of the
+// terminal states, which are history (Invariant 6).
+const (
+	intentCreating  = "creating"
+	intentOpen      = "open"
+	intentCompleted = "completed"
+	intentExpired   = "expired"
+	intentAbandoned = "abandoned"
+)
+
+// checkoutIntent is an account's Checkout: what it asked to buy, the
+// create exactly as prepared (and sent), the session the provider made and,
+// once one is prepared, the session's expiry. ExpiresAt and FirstSentAt
+// are provider times (Invariant 9). An account has at most one intent; a
+// terminal one is replaced by the next.
+type checkoutIntent struct {
+	AccountID                                                 int64
+	ID, Session, URL                                          string
+	Book, Plan, Currency                                      string
+	Seats                                                     int
+	Packs                                                     map[string]int
+	Prepared                                                  billing.Prepared  // the create, exactly as sent
+	ExpirePrepared                                            *billing.Prepared // set when an expiry is prepared
+	State                                                     string
+	CreatedAt, ExpiresAt, FirstSentAt, ReturnedAt, ResolvedAt time.Time
+	// ExpireFirstSentAt is the expiry's provider-time stamp, taken just
+	// before its first send and written once, like FirstSentAt for the
+	// create.
+	ExpireFirstSentAt time.Time
+	// CreateIndeterminate and ExpireIndeterminate record that the create or
+	// the expiry got a cached 5xx (fact 5): written before any observation
+	// is attempted, never cleared, so no later request resends it
+	// (Invariant 8). Only an observation moves the intent on.
+	CreateIndeterminate, ExpireIndeterminate bool
+}
+
+// intentTerminal is an intent nothing more will happen to: completed,
+// expired or abandoned.
+func intentTerminal(ci *checkoutIntent) bool {
+	switch ci.State {
+	case intentCompleted, intentExpired, intentAbandoned:
+		return true
+	}
+	return false
+}
+
+const checkoutIntentColumns = `account_id, intent_id, session, url, book, plan, currency, seats, packs, prepared, expire_prepared,
+ state, created_at, expires_at, first_sent_at, returned_at, resolved_at, expire_first_sent_at,
+ create_indeterminate, expire_indeterminate`
+
+func scanCheckoutIntent(sc interface{ Scan(...any) error }) (*checkoutIntent, error) {
+	var ci checkoutIntent
+	var packs string
+	var prepared, expire []byte
+	var created, expires, firstSent, returned, resolved, expireSent int64
+	var createIndeterminate, expireIndeterminate int
+	if err := sc.Scan(&ci.AccountID, &ci.ID, &ci.Session, &ci.URL, &ci.Book, &ci.Plan, &ci.Currency, &ci.Seats, &packs,
+		&prepared, &expire, &ci.State, &created, &expires, &firstSent, &returned, &resolved, &expireSent,
+		&createIndeterminate, &expireIndeterminate); err != nil {
+		return nil, err
+	}
+	ci.CreateIndeterminate, ci.ExpireIndeterminate = createIndeterminate != 0, expireIndeterminate != 0
+	ci.ExpireFirstSentAt = timeOrZero(expireSent)
+	if err := json.Unmarshal([]byte(packs), &ci.Packs); err != nil {
+		return nil, err
+	}
+	if ci.Packs == nil {
+		ci.Packs = map[string]int{}
+	}
+	if err := json.Unmarshal(prepared, &ci.Prepared); err != nil {
+		return nil, err
+	}
+	var err error
+	if ci.ExpirePrepared, err = decodePrepared(expire); err != nil {
+		return nil, err
+	}
+	ci.CreatedAt, ci.ExpiresAt, ci.FirstSentAt = timeOrZero(created), timeOrZero(expires), timeOrZero(firstSent)
+	ci.ReturnedAt, ci.ResolvedAt = timeOrZero(returned), timeOrZero(resolved)
+	return &ci, nil
+}
+
+// PutCheckoutIntent writes the account's intent. The same intent is
+// updated in place, but its prepared requests are never edited (Invariant
+// 1): a create whose bytes differ, or an expiry other than the one already
+// stored, is refused. So is a change to what it buys (book, plan,
+// currency, seats, packs), to a first-send stamp already written, clearing
+// an indeterminate mark (Invariant 8), and a terminal intent made
+// non-terminal again: a terminal intent is history.
+// Another intent replaces the account's only when the stored one is
+// terminal, so an outstanding create is never lost.
+func (s *Store) PutCheckoutIntent(ci checkoutIntent) error {
+	if ci.ID == "" {
+		return errors.New("billing: checkout intent without an id")
+	}
+	packs, err := canonicalPacks(ci.Packs)
+	if err != nil {
+		return err
+	}
+	prepared, err := json.Marshal(ci.Prepared)
+	if err != nil {
+		return err
+	}
+	expire, err := encodePrepared(ci.ExpirePrepared)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cur, err := scanCheckoutIntent(tx.QueryRow(`SELECT `+checkoutIntentColumns+` FROM billing_checkout_intents WHERE account_id = ?`, ci.AccountID))
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return err
+	case cur.ID != ci.ID:
+		if !intentTerminal(cur) {
+			return fmt.Errorf("billing: account %d's checkout intent %s is still %s", ci.AccountID, cur.ID, cur.State)
+		}
+	default:
+		if !samePrepared(&cur.Prepared, &ci.Prepared) {
+			return fmt.Errorf("billing: checkout intent %s: the prepared create cannot change", ci.ID)
+		}
+		if cur.ExpirePrepared != nil && !samePrepared(cur.ExpirePrepared, ci.ExpirePrepared) {
+			return fmt.Errorf("billing: checkout intent %s: the prepared expiry cannot change", ci.ID)
+		}
+		curPacks, err := canonicalPacks(cur.Packs)
+		if err != nil {
+			return err
+		}
+		if cur.Book != ci.Book || cur.Plan != ci.Plan || cur.Currency != ci.Currency || cur.Seats != ci.Seats || curPacks != packs {
+			return fmt.Errorf("billing: checkout intent %s: what it buys cannot change", ci.ID)
+		}
+		if !writeOnce(cur.FirstSentAt, ci.FirstSentAt) || !writeOnce(cur.ExpireFirstSentAt, ci.ExpireFirstSentAt) {
+			return fmt.Errorf("billing: checkout intent %s: a first-send stamp is written once", ci.ID)
+		}
+		if (cur.CreateIndeterminate && !ci.CreateIndeterminate) || (cur.ExpireIndeterminate && !ci.ExpireIndeterminate) {
+			return fmt.Errorf("billing: checkout intent %s: an indeterminate request stays indeterminate", ci.ID)
+		}
+		if intentTerminal(cur) && !intentTerminal(&ci) {
+			return fmt.Errorf("billing: checkout intent %s is %s, which is final", ci.ID, cur.State)
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO billing_checkout_intents (`+checkoutIntentColumns+`)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(account_id) DO UPDATE SET intent_id = excluded.intent_id, session = excluded.session, url = excluded.url,
+  book = excluded.book, plan = excluded.plan, currency = excluded.currency, seats = excluded.seats, packs = excluded.packs,
+  prepared = excluded.prepared, expire_prepared = excluded.expire_prepared, state = excluded.state,
+  created_at = excluded.created_at, expires_at = excluded.expires_at, first_sent_at = excluded.first_sent_at,
+  returned_at = excluded.returned_at, resolved_at = excluded.resolved_at, expire_first_sent_at = excluded.expire_first_sent_at,
+  create_indeterminate = excluded.create_indeterminate, expire_indeterminate = excluded.expire_indeterminate`,
+		ci.AccountID, ci.ID, ci.Session, ci.URL, ci.Book, ci.Plan, ci.Currency, ci.Seats, packs, prepared, expire,
+		ci.State, unixOrZero(ci.CreatedAt), unixOrZero(ci.ExpiresAt), unixOrZero(ci.FirstSentAt),
+		unixOrZero(ci.ReturnedAt), unixOrZero(ci.ResolvedAt), unixOrZero(ci.ExpireFirstSentAt),
+		boolInt(ci.CreateIndeterminate), boolInt(ci.ExpireIndeterminate)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// writeOnce is a stamp stored to the second that next leaves as it is: none
+// yet, or the same second.
+func writeOnce(cur, next time.Time) bool {
+	return cur.IsZero() || (!next.IsZero() && cur.Unix() == next.Unix())
+}
+
+// samePrepared is two prepared requests that send the same bytes.
+func samePrepared(a, b *billing.Prepared) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Kind == b.Kind && a.Method == b.Method && a.Path == b.Path && a.Key == b.Key && bytes.Equal(a.Body, b.Body)
+}
+
+func (s *Store) checkoutIntentWhere(where string, arg any) (*checkoutIntent, error) {
+	ci, err := scanCheckoutIntent(s.db.QueryRow(`SELECT `+checkoutIntentColumns+` FROM billing_checkout_intents WHERE `+where, arg))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return ci, err
+}
+
+// CheckoutIntent is the account's intent, nil when it has none.
+func (s *Store) CheckoutIntent(accountID int64) (*checkoutIntent, error) {
+	return s.checkoutIntentWhere(`account_id = ?`, accountID)
+}
+
+// CheckoutIntentBySession is the intent whose session is session, nil
+// when none is.
+func (s *Store) CheckoutIntentBySession(session string) (*checkoutIntent, error) {
+	if session == "" {
+		return nil, nil
+	}
+	return s.checkoutIntentWhere(`session = ?`, session)
+}
+
+// NonTerminalCheckoutIntents is up to limit intents still creating or
+// open, oldest first: the pass's observation list.
+func (s *Store) NonTerminalCheckoutIntents(limit int) ([]checkoutIntent, error) {
+	return s.NonTerminalCheckoutIntentsAfter(time.Time{}, 0, limit)
+}
+
+// NonTerminalCheckoutIntentsAfter pages NonTerminalCheckoutIntents by
+// (created_at, account_id): up to limit intents after the given position.
+func (s *Store) NonTerminalCheckoutIntentsAfter(afterCreated time.Time, afterAccount int64, limit int) ([]checkoutIntent, error) {
+	at := unixOrZero(afterCreated)
+	rows, err := s.db.Query(`SELECT `+checkoutIntentColumns+` FROM billing_checkout_intents
+ WHERE state IN (?, ?) AND (created_at > ? OR (created_at = ? AND account_id > ?))
+ ORDER BY created_at, account_id LIMIT ?`, intentCreating, intentOpen, at, at, afterAccount, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []checkoutIntent
+	for rows.Next() {
+		ci, err := scanCheckoutIntent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ci)
+	}
+	return out, rows.Err()
+}
+
+// SetBillingHouse marks the account as a house account (on), recording who
+// set it and why, or clears the mark (off; clearing an unmarked account is
+// not an error).
+func (s *Store) SetBillingHouse(accountID int64, on bool, by, note string, now time.Time) error {
+	if !on {
+		_, err := s.db.Exec(`DELETE FROM billing_house WHERE account_id = ?`, accountID)
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO billing_house (account_id, set_by, note, set_at) VALUES (?, ?, ?, ?)
+ ON CONFLICT(account_id) DO UPDATE SET set_by = excluded.set_by, note = excluded.note, set_at = excluded.set_at`,
+		accountID, by, note, now.Unix())
+	return err
+}
+
+// BillingHouse is whether the account is a house account.
+func (s *Store) BillingHouse(accountID int64) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM billing_house WHERE account_id = ?`, accountID).Scan(&n)
+	return n > 0, err
+}
+
+// retirementTTL is how long a retirement row holds. It is measured on the
+// console's clock from the console-written started_at (Invariant 9's
+// console-local timers), so a crash mid-deletion frees the account after
+// an hour.
+const retirementTTL = time.Hour
+
+// BeginBillingRetirement marks the account as being deleted, restarting
+// the clock of any mark already there. (The plan's BeginRetirement,
+// EndRetirement and Retiring carry Billing in their names because the
+// instance lifetimes code already has a Store.BeginRetirement.)
+func (s *Store) BeginBillingRetirement(accountID int64, by string, now time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO billing_retirements (account_id, started_by, started_at) VALUES (?, ?, ?)
+ ON CONFLICT(account_id) DO UPDATE SET started_by = excluded.started_by, started_at = excluded.started_at`,
+		accountID, by, now.Unix())
+	return err
+}
+
+// EndBillingRetirement clears the account's retirement mark, if any.
+func (s *Store) EndBillingRetirement(accountID int64) error {
+	_, err := s.db.Exec(`DELETE FROM billing_retirements WHERE account_id = ?`, accountID)
+	return err
+}
+
+// BillingRetiring is whether the account is being deleted. A mark
+// retirementTTL old or older is stale: it is cleared and the account is not
+// retiring.
+func (s *Store) BillingRetiring(accountID int64, now time.Time) (bool, error) {
+	var started int64
+	err := s.db.QueryRow(`SELECT started_at FROM billing_retirements WHERE account_id = ?`, accountID).Scan(&started)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if now.Before(time.Unix(started, 0).Add(retirementTTL)) {
+		return true, nil
+	}
+	_, err = s.db.Exec(`DELETE FROM billing_retirements WHERE account_id = ? AND started_at = ?`, accountID, started)
+	return false, err
 }

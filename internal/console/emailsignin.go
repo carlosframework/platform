@@ -439,25 +439,26 @@ func (s *Server) handleEmailCode(w http.ResponseWriter, r *http.Request) {
 // that action, and show "Confirm it's you". With no mailer ready it fails
 // closed, holding nothing. Over the send limit, a session that already has a
 // live step-up challenge sees that one's page again (the earlier email still
-// works); any other fails closed.
-func (s *Server) emailStepUp(w http.ResponseWriter, r *http.Request, addr, raw string, now time.Time) {
+// works); any other fails closed. It answers whether this request was held
+// (suspended): only then can a step-up resume it.
+func (s *Server) emailStepUp(w http.ResponseWriter, r *http.Request, addr, raw string, now time.Time) (suspended bool) {
 	if !s.mailReady(r.Context()) {
 		log.Printf("console: step-up for %s: the console mailer is not ready", addr)
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Error", stepUpHoldFailed)
-		return
+		return false
 	}
 	if !s.limits.stepUpSend(addr) {
 		if c, ok := s.liveStepUp(raw, now); ok {
 			s.renderStepUp(w, r, c.Address, "")
-			return
+			return false
 		}
 		log.Printf("console: step-up email to %s over its limits; not sent", addr)
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Error", stepUpHoldFailed)
-		return
+		return false
 	}
 	pending, ok := s.stashRequest(w, r, addr, raw, now)
 	if !ok {
-		return
+		return false
 	}
 	// It replaces this session's earlier step-up challenge, if any.
 	link, code, err := s.store.CreateEmailChallenge(EmailChallenge{
@@ -470,7 +471,7 @@ func (s *Server) emailStepUp(w http.ResponseWriter, r *http.Request, addr, raw s
 	if err != nil {
 		log.Printf("console: step-up challenge for %s: %v", addr, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the confirmation. Please try again.")
-		return
+		return false
 	}
 	console := s.consoleName()
 	s.sendChallengeAsync(addr,
@@ -478,6 +479,7 @@ func (s *Server) emailStepUp(w http.ResponseWriter, r *http.Request, addr, raw s
 		copyText("email.stepup.body", "console", console, "address", addr,
 			"link", s.cfg.Origin+"/auth/email/link?t="+link, "code", code))
 	s.renderStepUp(w, r, addr, "")
+	return true
 }
 
 // stepUpFor reports whether c is a step-up challenge made for the session raw.

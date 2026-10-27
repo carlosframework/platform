@@ -132,6 +132,23 @@ func (cus *Customer) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// maxAccountSqidLen bounds the one value a 6b customer create carries.
+const maxAccountSqidLen = 64
+
+// customerMetadataForm is a customer create as Plan 6b makes it: the
+// account's sqid in metadata and nothing else. No address: Checkout
+// collects the billing address (billing_address_collection=required) and
+// saves it on the customer (customer_update[address]=auto), and automatic
+// tax reads it from there.
+func customerMetadataForm(accountSqid string) (url.Values, error) {
+	if accountSqid == "" || len(accountSqid) > maxAccountSqidLen || !noControlChars(accountSqid) {
+		return nil, &Error{Code: CodeInvalidParams}
+	}
+	form := url.Values{}
+	form.Set("metadata[account_sqid]", accountSqid)
+	return form, nil
+}
+
 // CreateCustomer creates a Stripe Customer carrying only a billing country
 // (and, when given, a postal code) plus the account/intent metadata
 // entitlement needs to attribute the customer later. tax[validate_location]

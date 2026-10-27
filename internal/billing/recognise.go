@@ -9,10 +9,12 @@ import (
 )
 
 // Purchase is what a subscription bought: one paid plan and the packs on
-// it, under one book, in one currency.
+// it, under one book, in one currency. Seats is a team plan's billed
+// member count (its plan item's quantity); 0 on any other plan.
 type Purchase struct {
 	Book, Currency, Plan string
 	Packs                map[string]int
+	Seats                int
 }
 
 // ErrUnrecognised is a subscription whose items are not a purchase the
@@ -24,7 +26,8 @@ func unrecognised(format string, a ...any) error {
 }
 
 // Recognise turns a subscription's items into a purchase: exactly one paid
-// plan at quantity 1, and at most one item per pack that plan offers, each
+// plan, at quantity 1 or, for a team plan, at its billed seats (the plan's
+// minimum to plans.MaxTeamMembers), and at most one item per pack that plan offers, each
 // within its quantity bounds, all under one book and in the subscription's
 // currency. A subscription under an earlier book is read from its keys
 // alone; the current book is not consulted.
@@ -53,12 +56,17 @@ func Recognise(sub *Subscription, prices PriceMap, cat *plans.Catalog) (Purchase
 			if p.Plan != "" {
 				return Purchase{}, unrecognised("more than one plan item")
 			}
-			if it.Quantity != 1 {
-				return Purchase{}, unrecognised("plan %s has quantity %d", ref.Name, it.Quantity)
-			}
 			plan, ok := cat.Plans[ref.Name]
 			if !ok || !plan.Paid {
 				return Purchase{}, unrecognised("plan %q is not a paid plan in the catalog", ref.Name)
+			}
+			if t := plan.Team; t != nil {
+				if it.Quantity < int64(t.MinMembers) || it.Quantity > plans.MaxTeamMembers {
+					return Purchase{}, unrecognised("team plan %s has quantity %d, allowed %d to %d", ref.Name, it.Quantity, t.MinMembers, plans.MaxTeamMembers)
+				}
+				p.Seats = int(it.Quantity)
+			} else if it.Quantity != 1 {
+				return Purchase{}, unrecognised("plan %s has quantity %d", ref.Name, it.Quantity)
 			}
 			p.Plan = ref.Name
 		case KindPack:

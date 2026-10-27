@@ -576,6 +576,17 @@ func (s *Store) migrate() error {
 		// that predates the column was made through Keymail, so the default
 		// is the backfill.
 		`ALTER TABLE sessions ADD COLUMN method TEXT NOT NULL DEFAULT 'keymail';`,
+		// A team invite's seat authorisation (plans 6b, Call 11): what the
+		// owner agreed a new paid seat would cost when they invited, and when
+		// the charge it authorised applied (single use, Invariant 2). An
+		// empty seat_plan is no authorisation.
+		`ALTER TABLE invites ADD COLUMN seat_plan TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE invites ADD COLUMN seat_book TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE invites ADD COLUMN seat_currency TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE invites ADD COLUMN seat_price_minor INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE invites ADD COLUMN seat_authorised_by TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE invites ADD COLUMN seat_authorised_at INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE invites ADD COLUMN seat_consumed_at INTEGER NOT NULL DEFAULT 0;`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -632,12 +643,27 @@ func (s *Store) migrate() error {
 	if err := s.migratePlanLapse(); err != nil {
 		return err
 	}
+	// Plans 6b's seat count on the plan row (planmembers.go).
+	if err := s.migratePlanSeats(); err != nil {
+		return err
+	}
 	// Plans 6a's billing state (billingstore.go), for the same reason.
 	if err := s.migrateBilling(); err != nil {
 		return err
 	}
 	// The operator pages' column and indexes (opstore.go), for the same reason.
 	return s.migrateOperatorPages()
+}
+
+// migratePlanSeats adds account_plans.seats (plans 6b): the paid seat count
+// billing wrote, 0 for "count the members now". Guarded like the ALTER
+// list above: a second start finds the column and carries on.
+func (s *Store) migratePlanSeats() error {
+	_, err := s.db.Exec(`ALTER TABLE account_plans ADD COLUMN seats INTEGER NOT NULL DEFAULT 0;`)
+	if err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	return nil
 }
 
 // mailCountsBackfillVersion is the user_version this migration stamps. The
@@ -1373,26 +1399,33 @@ ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, address`, accountID)
 // the same reason removing them is: it leaves an account nobody can
 // administer. Transfer ownership first.
 func (s *Store) AddMember(accountID int64, address, role string, now time.Time) error {
-	if role != RoleOwner && role != RoleMember {
-		return fmt.Errorf("console: invalid role %q", role)
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := addMemberTx(tx, accountID, address, role, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// addMemberTx is AddMember inside the caller's transaction (a
+// MembershipTransition write). It never commits.
+func addMemberTx(tx *sql.Tx, accountID int64, address, role string, now time.Time) error {
+	if role != RoleOwner && role != RoleMember {
+		return fmt.Errorf("console: invalid role %q", role)
+	}
 	if role != RoleOwner {
 		if err := lastOwnerGuard(tx, accountID, address); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO memberships (account_id, address, role, added_at)
+	_, err := tx.Exec(`INSERT INTO memberships (account_id, address, role, added_at)
 VALUES (?, ?, ?, ?)
 ON CONFLICT(account_id, address) DO UPDATE SET role = excluded.role`,
-		accountID, address, role, now.Unix()); err != nil {
-		return err
-	}
-	return tx.Commit()
+		accountID, address, role, now.Unix())
+	return err
 }
 
 // RemoveMember drops a membership, refusing to remove the last owner.
@@ -1402,14 +1435,33 @@ func (s *Store) RemoveMember(accountID int64, address string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := lastOwnerGuard(tx, accountID, address); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM memberships WHERE account_id = ? AND address = ?`,
-		accountID, address); err != nil {
+	if err := removeMemberTx(tx, accountID, address); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// removeMemberTx is RemoveMember inside the caller's transaction (a
+// MembershipTransition write). It never commits.
+func removeMemberTx(tx *sql.Tx, accountID int64, address string) error {
+	if err := lastOwnerGuard(tx, accountID, address); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM memberships WHERE account_id = ? AND address = ?`,
+		accountID, address)
+	return err
+}
+
+// AddMemberWrite is addMemberTx as a MembershipTransition write, for the
+// box-side membership tool (cmd/console).
+func AddMemberWrite(accountID int64, address, role string, now time.Time) func(*sql.Tx) error {
+	return func(tx *sql.Tx) error { return addMemberTx(tx, accountID, address, role, now) }
+}
+
+// RemoveMemberWrite is removeMemberTx as a MembershipTransition write, for
+// the box-side membership tool (cmd/console).
+func RemoveMemberWrite(accountID int64, address string) func(*sql.Tx) error {
+	return func(tx *sql.Tx) error { return removeMemberTx(tx, accountID, address) }
 }
 
 // lastOwnerGuard refuses a change that would leave an account with no owner.
@@ -1524,9 +1576,22 @@ func (s *Store) AcceptInvite(token, address string, now time.Time) (int64, error
 		return 0, err
 	}
 	defer tx.Rollback()
+	accountID, err := acceptInviteTx(tx, token, address, now)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return accountID, nil
+}
+
+// acceptInviteTx is AcceptInvite inside the caller's transaction (a
+// MembershipTransition write), with the same three gates. It never commits.
+func acceptInviteTx(tx *sql.Tx, token, address string, now time.Time) (int64, error) {
 	var accountID, expires, accepted int64
 	var want string
-	err = tx.QueryRow(`SELECT account_id, address, expires_at, accepted_at FROM invites WHERE token = ?`,
+	err := tx.QueryRow(`SELECT account_id, address, expires_at, accepted_at FROM invites WHERE token = ?`,
 		token).Scan(&accountID, &want, &expires, &accepted)
 	if err == sql.ErrNoRows {
 		return 0, fmt.Errorf("console: no such invite")
@@ -1550,9 +1615,6 @@ func (s *Store) AcceptInvite(token, address string, now time.Time) (int64, error
 	if _, err := tx.Exec(`INSERT INTO memberships (account_id, address, role, added_at)
 VALUES (?, ?, ?, ?) ON CONFLICT(account_id, address) DO NOTHING`,
 		accountID, address, RoleMember, now.Unix()); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	return accountID, nil

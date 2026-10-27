@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -72,5 +73,61 @@ func TestBillingCLINoProblems(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), cliBillingCopyNoProblems) {
 		t.Fatalf("output %q", out.String())
+	}
+}
+
+func TestBillingCLIHouse(t *testing.T) {
+	var paths []string
+	var bodies []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.RequestURI())
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		bodies = append(bodies, b)
+		io.WriteString(w, `{"account":"bab","house":`+map[bool]string{true: "true", false: "false"}[b["on"] == true]+`}`)
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	var out bytes.Buffer
+	if err := runBillingWithSession(context.Background(), s, []string{"house", "-account", "bab", "-on", "-note", "founders"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf(cliBillingCopyHouseOn, "bab"); !strings.Contains(out.String(), want) {
+		t.Fatalf("on output %q lacks %q", out.String(), want)
+	}
+	out.Reset()
+	if err := runBillingWithSession(context.Background(), s, []string{"house", "-account", "bab", "-off", "-note", "paying now"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf(cliBillingCopyHouseOff, "bab"); !strings.Contains(out.String(), want) {
+		t.Fatalf("off output %q lacks %q", out.String(), want)
+	}
+	if strings.Join(paths, "|") != "POST /api/cli/billing/house|POST /api/cli/billing/house" {
+		t.Fatalf("paths %v", paths)
+	}
+	if bodies[0]["on"] != true || bodies[0]["account"] != "bab" || bodies[0]["note"] != "founders" || bodies[1]["on"] != false {
+		t.Fatalf("bodies %v", bodies)
+	}
+
+	// Neither flag, both flags, no account and no note are usage errors that
+	// never reach the console.
+	hits := len(paths)
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"house", "-account", "bab", "-note", "x"}, cliBillingCopyHouseOnOff},
+		{[]string{"house", "-account", "bab", "-on", "-off", "-note", "x"}, cliBillingCopyHouseOnOff},
+		{[]string{"house", "-on", "-note", "x"}, cliBillingCopyHouseAccount},
+		{[]string{"house", "-account", "bab", "-on"}, cliBillingCopyHouseNoteRequired},
+	} {
+		err := runBillingWithSession(context.Background(), s, c.args, io.Discard)
+		if err == nil || err.Error() != c.want {
+			t.Errorf("%v: %v, want %q", c.args, err, c.want)
+		}
+	}
+	if len(paths) != hits {
+		t.Fatal("a refused command reached the console")
 	}
 }

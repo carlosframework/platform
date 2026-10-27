@@ -55,12 +55,13 @@ func billingEnv(t *testing.T) map[string]string {
 	}
 	prices, _ := json.Marshal(examplePrices(t, book))
 	return map[string]string{
-		"CARLOS_BILLING":               "test",
-		"CARLOS_PRICE_BOOK":            exampleBookPath,
-		"CARLOS_BILLING_PRICES":        string(prices),
-		"CARLOS_STRIPE_SECRET_KEY":     testSecretKey,
-		"CARLOS_STRIPE_ACCOUNT":        "acct_1Example",
-		"CARLOS_STRIPE_WEBHOOK_SECRET": "whsec_primary",
+		"CARLOS_BILLING":                     "test",
+		"CARLOS_PRICE_BOOK":                  exampleBookPath,
+		"CARLOS_BILLING_PRICES":              string(prices),
+		"CARLOS_STRIPE_SECRET_KEY":           testSecretKey,
+		"CARLOS_STRIPE_ACCOUNT":              "acct_1Example",
+		"CARLOS_STRIPE_WEBHOOK_SECRET":       "whsec_primary",
+		"CARLOS_STRIPE_PORTAL_CONFIGURATION": "bpc_1Example",
 	}
 }
 
@@ -191,5 +192,52 @@ func TestBillingConfigLiveAcceptsApproved(t *testing.T) {
 	cfg, err := billingConfig(getenvFrom(env), billingCatalog(t))
 	if err != nil || !cfg.LiveMode || !cfg.Book.Approved() {
 		t.Fatalf("live + approved: %+v, %v", cfg, err)
+	}
+}
+
+func TestBillingConfigPortalAndCoupon(t *testing.T) {
+	cases := []struct {
+		name, variable string
+		edit           func(env map[string]string)
+	}{
+		{"no portal configuration", "CARLOS_STRIPE_PORTAL_CONFIGURATION", func(e map[string]string) { delete(e, "CARLOS_STRIPE_PORTAL_CONFIGURATION") }},
+		{"portal not bpc_", "CARLOS_STRIPE_PORTAL_CONFIGURATION", func(e map[string]string) { e["CARLOS_STRIPE_PORTAL_CONFIGURATION"] = "acct_1Example" }},
+		{"bare portal prefix", "CARLOS_STRIPE_PORTAL_CONFIGURATION", func(e map[string]string) { e["CARLOS_STRIPE_PORTAL_CONFIGURATION"] = "bpc_" }},
+		{"portal with a slash", "CARLOS_STRIPE_PORTAL_CONFIGURATION", func(e map[string]string) { e["CARLOS_STRIPE_PORTAL_CONFIGURATION"] = "bpc_1/../x" }},
+		{"coupon with a slash", "CARLOS_STRIPE_HOUSE_COUPON", func(e map[string]string) { e["CARLOS_STRIPE_HOUSE_COUPON"] = "house/100" }},
+		{"coupon with a space", "CARLOS_STRIPE_HOUSE_COUPON", func(e map[string]string) { e["CARLOS_STRIPE_HOUSE_COUPON"] = "house 100" }},
+		// The variables are checked in order: an earlier fault is named first.
+		{"bad prices and portal", "CARLOS_BILLING_PRICES", func(e map[string]string) {
+			e["CARLOS_BILLING_PRICES"] = "x"
+			delete(e, "CARLOS_STRIPE_PORTAL_CONFIGURATION")
+		}},
+		{"bad portal and coupon", "CARLOS_STRIPE_PORTAL_CONFIGURATION", func(e map[string]string) {
+			delete(e, "CARLOS_STRIPE_PORTAL_CONFIGURATION")
+			e["CARLOS_STRIPE_HOUSE_COUPON"] = "house/100"
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := billingEnv(t)
+			tc.edit(env)
+			cfg, err := billingConfig(getenvFrom(env), billingCatalog(t))
+			if err == nil || cfg != nil {
+				t.Fatalf("accepted: %v", cfg)
+			}
+			if want := "console: invalid billing configuration: " + tc.variable; err.Error() != want {
+				t.Errorf("error %q, want %q", err, want)
+			}
+		})
+	}
+	// No house coupon: optional, empty.
+	cfg, err := billingConfig(getenvFrom(billingEnv(t)), billingCatalog(t))
+	if err != nil || cfg.HouseCoupon != "" {
+		t.Fatalf("no coupon: %+v, %v", cfg, err)
+	}
+	env := billingEnv(t)
+	env["CARLOS_STRIPE_HOUSE_COUPON"] = " house-forever_1 "
+	cfg, err = billingConfig(getenvFrom(env), billingCatalog(t))
+	if err != nil || cfg.HouseCoupon != "house-forever_1" {
+		t.Fatalf("coupon: %+v, %v", cfg, err)
 	}
 }

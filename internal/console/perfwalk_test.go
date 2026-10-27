@@ -463,6 +463,16 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		"GET /a/{sqid}/apps/{app}/instances/{host}": ok(app + "/instances/kass.carlosapp.dev"),
 		"GET /a/{sqid}/plan/keep":                   ok("/a/" + seeds.lapsed + "/plan/keep"),
 	}
+	// The walk runs with billing off (no Config.Billing), so the billing
+	// page, its two Checkout returns and the upgrade entry answer the gate's
+	// 404 on their first line, before any account or provider read
+	// (billingpage.go, billingcheckout.go). That is their real answer in
+	// this configuration.
+	for _, p := range []string{"billing", "billing/continue", "billing/done"} {
+		m["GET /a/{sqid}/"+p] = []perfTarget{{Path: fx.path("/" + p), Expect: http.StatusNotFound}}
+	}
+	// GET /upgrade has no parameter but is gated the same way (billingpage.go).
+	m["GET /upgrade"] = []perfTarget{{Path: "/upgrade", Expect: http.StatusNotFound}}
 	for _, tab := range []string{"account-review", "activity", "analytics", "availability", "errors",
 		"instances", "logs", "logs/data", "settings"} {
 		m["GET /a/{sqid}/apps/{app}/"+tab] = ok(app + "/" + tab)

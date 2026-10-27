@@ -49,7 +49,7 @@ func claimWorldFleet(t *testing.T, cx *claimCase) { t.Helper(); cx.fleet(t) }
 func claimWorldLapse(t *testing.T, cx *claimCase) {
 	t.Helper()
 	cx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	if _, err := cx.st.SetAccountPlan(OpsAccountID, "free", nil, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
+	if _, err := cx.st.SetAccountPlan(OpsAccountID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := cx.st.MarkLapse(OpsAccountID, time.Now()); err != nil {
@@ -155,6 +155,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /a/{sqid}/apps/{app}/settings":         claimPageRead(nil, "/a/bab/apps/titogo/settings", "titogo"),
 	"route GET /a/{sqid}/apps/{app}/settings/{section}": claimPageRead(nil, "/a/bab/apps/titogo/settings/general",
 		"/apps/titogo/control-plane/set"),
+	"route GET /a/{sqid}/billing":        claimPageRead(claimBillingWorld, "/a/bab/billing", "<h1>"+billingCopy["page.title"]+"</h1>"),
 	"route GET /a/{sqid}/fleet":          claimPageRead(claimWorldFleet, "/a/bab/fleet", "pi"),
 	"route GET /a/{sqid}/fleet/byo":      claimPageRead(nil, "/a/bab/fleet/byo", "<h1>Bring your own fleet</h1>"),
 	"route GET /a/{sqid}/fleets/{fleet}": claimPageRead(claimWorldFleet, "/a/bab/fleets/pi", "<h1>pi</h1>"),
@@ -185,6 +186,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /apps/{app}":      claimRedirectRead("/apps/kass", http.StatusFound, "/a/"),
 	"route GET /auth/cli/tokens": claimRedirectRead("/auth/cli/tokens", http.StatusSeeOther, "/settings"),
 	"route GET /{$}":             claimRedirectRead("/", http.StatusFound, "/a/"),
+	"route GET /upgrade": {setup: claimBillingWorld, do: claimPageReply("/upgrade?plan=personal"), status: http.StatusSeeOther,
+		loc: "/a/bab/billing?plan=personal"},
 
 	// ---- the CLI's reads ----
 	"route GET /api/cli/apps":                              claimAPIRead(nil, "/api/cli/apps", `"sqid":"bab"`, `"kass"`),

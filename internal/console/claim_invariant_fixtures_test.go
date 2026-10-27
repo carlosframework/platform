@@ -809,6 +809,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /a/{sqid}/apps/{app}/releases":                       claimRead("renders releases"),
 	"route GET /a/{sqid}/apps/{app}/settings":                       claimRead("renders app settings"),
 	"route GET /a/{sqid}/apps/{app}/settings/{section}":             claimRead("renders one app settings section"),
+	"route GET /a/{sqid}/billing":                                   claimRead("renders the billing page (plans 6b) from stored billing facts, the plan row and the member count; no provider request; names no app"),
 	"route GET /a/{sqid}/fleet":                                     claimRead("renders the account's fleet tab"),
 	"route GET /a/{sqid}/fleet/byo":                                 claimRead("renders bring-your-own-box instructions"),
 	"route GET /a/{sqid}/fleets/{fleet}":                            claimRead("renders one fleet's boxes and placements"),
@@ -901,6 +902,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /invite/{token}":                              claimRead("shows an invitation; joining is the POST"),
 	"route GET /settings":                                    claimRead("personal settings: the caller's own tokens"),
 	"route GET /static/{hash}/{file...}":                     claimRead("public design-system file from the binary; reads nothing"),
+	"route GET /upgrade":                                     claimRead("the pricing page's upgrade entry (plans 6b): redirects to the billing page of the account the caller owns, or the front door; writes nothing"),
 	"route GET /{$}":                                         claimRead("the front door: redirects or renders sign-in"),
 
 	// GET that writes: a replica file download streams versioned objects (reads
@@ -1330,12 +1332,37 @@ var claimFixtures = map[string]claimFixture{
 	// The billing webhook re-reads a subscription and writes the account's
 	// plan row and billing state (plans 6a).
 	"route POST /billing/webhook": claimNonApp("re-reads a billing subscription and writes the account's plan row, billing state and billing problems; names no app"),
+	// Plans 6b: the locked portal opens a provider portal session for the
+	// account's customer and writes nothing locally.
+	"route POST /a/{sqid}/billing/portal": claimNonApp("opens a provider portal session for the account's customer and redirects the owner to it, writing nothing locally; names no app"),
+	// Plans 6b: an owner's Confirm now finishes an outstanding billing
+	// operation under the account's billing hold and refreshes the
+	// subscription.
+	"route POST /a/{sqid}/billing/confirm": claimNonApp("finishes the account's outstanding billing operation from a fresh provider read and refreshes its subscription, writing billing state, the plan row and billing problems; names no app"),
+	// Plans 6b Checkout: the owner's buy or Start over prepares and sends a
+	// customer create and a Checkout create (and an old session's expiry),
+	// writing the billing row and the Checkout intent; Continue and the
+	// return read the session and record what it shows on the intent, a
+	// completed one syncing its subscription.
+	"route POST /a/{sqid}/billing/checkout": claimNonApp("prepares and sends the account's customer create, Checkout create and an old session's expiry under the billing hold, writing the billing row, the Checkout intent, the plan row and billing problems; names no app"),
+	"route GET /a/{sqid}/billing/continue":  claimNonApp("reads the open Checkout session and records its state on the account's intent (a completed one syncs its subscription) before redirecting to it; names no app"),
+	"route GET /a/{sqid}/billing/done":      claimNonApp("marks the account's Checkout intent returned, reads its session and syncs the subscription a completed one made, writing the intent, billing state and the plan row; names no app"),
+	// Plans 6b changes: the owner's pack change, plan upgrade and renewal
+	// stop or resume prepare and send subscription operations under the
+	// billing hold, finishing an outstanding one first, and refresh the
+	// subscription.
+	"route POST /a/{sqid}/billing/change":  claimNonApp("finishes the account's outstanding billing operation, then prepares and sends a pack change or plan upgrade as billing operations under the billing hold, writing the operations, restore obligations, billing state, the plan row and billing problems; names no app"),
+	"route POST /a/{sqid}/billing/renewal": claimNonApp("finishes the account's outstanding billing operation, then prepares and sends a renewal stop or resume as a billing operation under the billing hold, writing the operation, billing state, the plan row and billing problems; names no app"),
+	// Plans 6b Match seats: under the member lock and the billing hold, the
+	// team plan item is reduced to the members billed.
+	"route POST /a/{sqid}/billing/seats": claimNonApp("finishes the account's outstanding billing operation, then prepares and sends a seat reduction to the members billed as a billing operation under the member lock and billing hold, writing the operation, billing state, the seat observation, the plan row and billing problems; names no app"),
 
 	// ---- POST: CLI, account and deployment level ----
 	"route POST /accounts/new":                                          claimNonApp("creates an account and its owner membership"),
 	"route POST /api/cli/accounts/{account}/store/apply":                claimNonApp("applies for the account's storage entitlement"),
 	"route POST /api/cli/accounts/{account}/store/approve":              claimNonApp("operator approves an account's storage entitlement"),
 	"route POST /api/cli/accounts/{account}/plan":                       claimNonApp("operator sets an account's plan, packs and sponsored limits; names no app"),
+	"route POST /api/cli/billing/house":                                 claimNonApp("operator marks or clears an account's house flag, the account whose checkout carries the house coupon, writing the flag row; names no app"),
 	"route POST /api/cli/billing/problems/{id}/close":                   claimNonApp("operator closes a billing problem with a note after a fresh provider read; names no app"),
 	"route POST /api/cli/accounts/{account}/store/decline":              claimNonApp("operator declines an account's storage entitlement"),
 	"route POST /api/cli/fleets/{account}/new":                          claimNonApp("creates a customer fleet in the registry"),

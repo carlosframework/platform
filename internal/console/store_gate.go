@@ -240,6 +240,13 @@ var claimSQLTables = map[string]claimSQLTable{
 	"claim_sql_receipts":  {NonApp: "private SQL effect receipts and fences"},
 	"email_challenges":    {NonApp: "emailed sign-in and step-up links and codes in flight, keyed by id hash; carries no app column"},
 	"pending_actions":     {NonApp: "replay-by-token actions, keyed by token hash; carries no app column and re-enters the ordinary handlers"},
+
+	// Plans 6b's billing tables.
+	"billing_checkout_intents": {NonApp: "an account's Checkout intent and its prepared provider requests, keyed by account; names no app"},
+	"billing_house":            {NonApp: "house accounts an operator marked, keyed by account; names no app"},
+	"billing_retirements":      {NonApp: "accounts whose deletion is in progress, keyed by account; names no app"},
+	"billing_restore_checks":   {NonApp: "an account's late-restore verification obligations; names no app"},
+	"billing_operations":       {NonApp: "an account's billing operations, each one prepared provider request and its outcome, keyed by subscription; names no app"},
 }
 
 // claimSQLReservedName is the TEMP permit table. A main-schema table by that

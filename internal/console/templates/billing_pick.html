@@ -1,0 +1,13 @@
+{{define "billing_pick"}}{{template "top" .}}
+<h1>{{billingText "pick.title"}}</h1>
+<div class="tablewrap">
+<table>
+  {{range .BillingPick}}
+  <tr>
+    <td><a href="/a/{{.Sqid}}/billing{{$.BillingPickQuery}}">{{.Name}}</a></td>
+    <td>{{.CreatedAt.UTC.Format "2 January 2006"}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{template "bottom" .}}{{end}}

@@ -1,6 +1,7 @@
 package main_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -333,4 +334,62 @@ func roleOf(t *testing.T, dbPath string, accountID int64, address string) string
 		t.Fatal(err)
 	}
 	return role
+}
+
+// A box-side removal on a live-counted team account goes through the same
+// membership transition as the console's doors: the revision moves (so the
+// console's limits pass republishes) and a fall starts the lapse.
+func TestCLIMembershipTransition(t *testing.T) {
+	bin := buildConsole(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "console.db")
+	catalog, err := filepath.Abs("../../internal/plans/testdata/example-catalog.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := runner(t, bin, "CONSOLE_DB="+dbPath, "CARLOS_PLAN_CATALOG="+catalog)
+
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := st.CreateAccount(42, "cdef", "Kass", "solo@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 13; i++ {
+		if err := st.AddMember(42, fmt.Sprintf("m%d@keymail.dev", i), console.RoleMember, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.SetAccountPlan(42, "community", nil, 0, console.PlanSourceOperator, nil, "r", "ops@example.com", now); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.AccountPlan(42)
+	if err != nil || before == nil {
+		t.Fatalf("plan row: %+v, %v", before, err)
+	}
+	st.Close()
+
+	if out, err := run("member", "-remove", "m0@keymail.dev", "cdef"); err != nil {
+		t.Fatalf("member -remove: %v\n%s", err, out)
+	}
+	st, err = console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	after, err := st.AccountPlan(42)
+	if err != nil || after == nil {
+		t.Fatalf("plan row: %+v, %v", after, err)
+	}
+	if after.Revision != before.Revision+1 {
+		t.Fatalf("revision %d -> %d, want +1", before.Revision, after.Revision)
+	}
+	if after.LapseSince.IsZero() {
+		t.Fatal("14 -> 13 members on a live-counted community row did not start a lapse")
+	}
+	if n, err := st.MemberCount(42); err != nil || n != 13 {
+		t.Fatalf("members = %d, %v; want 13", n, err)
+	}
 }

@@ -127,10 +127,11 @@ func (s *Server) handleAPIBillingProblemClose(w http.ResponseWriter, r *http.Req
 		return
 	}
 	now := time.Now()
-	// A quick refusal outside the lock while the subscription is live. The
-	// deciding read is made again under the account's billing lock, with
-	// the problem re-checked there (Astra round 2 finding 3).
-	if p.Subscription != "" {
+	// A quick refusal outside the lock while the subscription is live, for
+	// the reasons closed only once it has ended. The deciding read is made
+	// again under the account's billing hold, with the problem re-checked
+	// there (Astra round 2 finding 3).
+	if p.Subscription != "" && !problemClosableWhileLive(p.Reason) {
 		sub, err := s.billing.cfg.Provider.Subscription(r.Context(), p.Subscription)
 		switch {
 		case errors.Is(err, billing.ErrNotFound):
@@ -143,7 +144,7 @@ func (s *Server) handleAPIBillingProblemClose(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	if status, msg := s.closeBillingProblemLocked(r.Context(), p, addr, note, now); status != http.StatusOK {
+	if status, msg := s.closeBillingProblem(r.Context(), p, addr, note, now); status != http.StatusOK {
 		jsonError(w, status, msg)
 		return
 	}
@@ -157,25 +158,33 @@ func (s *Server) handleAPIBillingProblemClose(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, s.billingProblemReplyFor(*closed))
 }
 
-// closeBillingProblemLocked closes problem p under its account's billing
-// lock, the lock every sync of that account holds: it re-reads the problem
-// (a sync may have resolved it), makes the deciding provider read there,
-// refuses while the subscription is live, and for a missing subscription
-// the provider still has no record of, ends it in the same critical
-// section. It answers the HTTP status and, for a refusal, the door copy.
-func (s *Server) closeBillingProblemLocked(ctx context.Context, p *billingProblem, addr, note string, now time.Time) (int, string) {
-	var acct *Account
+// closeBillingProblem closes problem p under its account's billing hold, the
+// hold every sync of that account takes: it looks the account up, takes the
+// hold and runs closeBillingProblemLocked. A problem with no account (an
+// unknown customer, or an account since deleted) has no account state to
+// protect and is closed by closeOrphanBillingProblem, without a hold.
+func (s *Server) closeBillingProblem(ctx context.Context, p *billingProblem, addr, note string, now time.Time) (int, string) {
 	if p.AccountID != 0 {
-		a, err := s.store.AccountByID(p.AccountID)
+		acct, err := s.store.AccountByID(p.AccountID)
 		if err != nil {
 			log.Printf("console: api billing close %d: account: %v", p.ID, err)
 			return http.StatusInternalServerError, billingCopyFailed
 		}
-		acct = a
+		if acct != nil {
+			h, release := s.holdBilling(acct.Sqid)
+			defer release()
+			return s.closeBillingProblemLocked(h, ctx, p, addr, note, now)
+		}
 	}
-	if acct != nil {
-		defer s.billing.locks.lock(acct.Sqid)()
-	}
+	return s.closeOrphanBillingProblem(ctx, p, addr, note, now)
+}
+
+// closeOrphanBillingProblem closes a problem that belongs to no account:
+// the problem is re-read, the subscription read decides as for any 6a
+// reason, and nothing is written but the close. An operation_unresolved
+// problem always has an account, so one without is refused rather than
+// decided without the hold.
+func (s *Server) closeOrphanBillingProblem(ctx context.Context, p *billingProblem, addr, note string, now time.Time) (int, string) {
 	cur, err := s.store.BillingProblem(p.ID)
 	if err != nil {
 		log.Printf("console: api billing close %d: %v", p.ID, err)
@@ -187,16 +196,14 @@ func (s *Server) closeBillingProblemLocked(ctx context.Context, p *billingProble
 	if !cur.ClosedAt.IsZero() {
 		return http.StatusConflict, billingCopyClosed
 	}
-	if cur.Subscription != "" {
+	if cur.Reason == problemOperationUnresolved {
+		log.Printf("console: api billing close %d: an operation_unresolved problem with no account; refused", p.ID)
+		return http.StatusInternalServerError, billingCopyFailed
+	}
+	if cur.Subscription != "" && !problemClosableWhileLive(cur.Reason) {
 		sub, err := s.billing.cfg.Provider.Subscription(ctx, cur.Subscription)
 		switch {
 		case errors.Is(err, billing.ErrNotFound):
-			if cur.Reason == problemSubscriptionMissing && acct != nil {
-				if err := s.endMissingSubscriptionLocked(ctx, acct, cur.Subscription, now); err != nil {
-					log.Printf("console: api billing close %d: ending the missing subscription: %v", p.ID, err)
-					return http.StatusInternalServerError, billingCopyFailed
-				}
-			}
 		case err != nil:
 			log.Printf("console: api billing close %d: reading subscription: %v", p.ID, err)
 			return http.StatusServiceUnavailable, billingCopyProviderDown
@@ -212,4 +219,136 @@ func (s *Server) closeBillingProblemLocked(ctx context.Context, p *billingProble
 		return http.StatusInternalServerError, billingCopyFailed
 	}
 	return http.StatusOK, ""
+}
+
+// closeBillingProblemLocked closes problem p under its account's billing
+// hold: it re-reads the problem (a sync may have resolved it), makes the
+// deciding provider read there, refuses 6a's reasons while the subscription
+// is live, and for a missing subscription the provider still has no record
+// of, ends it in the same critical section. An operation_unresolved problem
+// (Call 17) closes when the fresh read shows the operation's target (then
+// applied), or on the operator's note saying what the Dashboard request log
+// shows: executed without the target visible is a 409; not-executed records
+// the operation abandoned. A seats_unpaid problem (plans 6b) closes only
+// when a fresh read shows the members within the paid seats
+// (closeSeatsUnpaidLocked), else 409. It answers the HTTP status and, for a
+// refusal,
+// the door copy.
+func (s *Server) closeBillingProblemLocked(h billingHold, ctx context.Context, p *billingProblem, addr, note string, now time.Time) (int, string) {
+	var acct *Account
+	if p.AccountID != 0 {
+		a, err := s.store.AccountByID(p.AccountID)
+		if err != nil {
+			log.Printf("console: api billing close %d: account: %v", p.ID, err)
+			return http.StatusInternalServerError, billingCopyFailed
+		}
+		acct = a
+	}
+	cur, err := s.store.BillingProblem(p.ID)
+	if err != nil {
+		log.Printf("console: api billing close %d: %v", p.ID, err)
+		return http.StatusInternalServerError, billingCopyFailed
+	}
+	if cur == nil {
+		return http.StatusNotFound, billingCopyClosed
+	}
+	if !cur.ClosedAt.IsZero() {
+		return http.StatusConflict, billingCopyClosed
+	}
+	if cur.Reason == problemSeatsUnpaid && acct != nil {
+		// Plans 6b: closes only when a fresh read shows the members within
+		// the period's paid seats; the account's open seats_unpaid problems
+		// close together.
+		closed, err := s.closeSeatsUnpaidLocked(h, s.billingClock(ctx), acct, addr, note, now)
+		switch {
+		case err != nil:
+			log.Printf("console: api billing close %d: seats: %v", p.ID, err)
+			return http.StatusServiceUnavailable, billingCopyProviderDown
+		case !closed:
+			return http.StatusConflict, billingCopySeatsStillOver
+		}
+		return http.StatusOK, ""
+	}
+	if cur.Subscription != "" {
+		ctx = s.billingClock(ctx)
+		sub, err := s.billing.cfg.Provider.Subscription(ctx, cur.Subscription)
+		switch {
+		case errors.Is(err, billing.ErrNotFound):
+			if cur.Reason == problemSubscriptionMissing && acct != nil {
+				if err := s.endMissingSubscriptionLocked(h, ctx, acct, cur.Subscription, now); err != nil {
+					log.Printf("console: api billing close %d: ending the missing subscription: %v", p.ID, err)
+					return http.StatusInternalServerError, billingCopyFailed
+				}
+			}
+			if cur.Reason == problemOperationUnresolved {
+				// No read can show the target: the operator's note decides.
+				if status, msg := s.closeUnresolvedOpLocked(h, acct, cur.Subscription, nil, note, now); status != http.StatusOK {
+					return status, msg
+				}
+			}
+		case err != nil:
+			log.Printf("console: api billing close %d: reading subscription: %v", p.ID, err)
+			return http.StatusServiceUnavailable, billingCopyProviderDown
+		case cur.Reason == problemOperationUnresolved:
+			if status, msg := s.closeUnresolvedOpLocked(h, acct, cur.Subscription, sub, note, now); status != http.StatusOK {
+				return status, msg
+			}
+		case sub.Live && !problemClosableWhileLive(cur.Reason):
+			return http.StatusConflict, billingCopyStillLive
+		}
+	}
+	if err := s.store.CloseBillingProblem(p.ID, addr, note, now); err != nil {
+		if errors.Is(err, errBillingProblemClosed) {
+			return http.StatusConflict, billingCopyClosed
+		}
+		log.Printf("console: api billing close %d: %v", p.ID, err)
+		return http.StatusInternalServerError, billingCopyFailed
+	}
+	return http.StatusOK, ""
+}
+
+// closeUnresolvedOpLocked is the operation_unresolved close's evidence check
+// (Call 17), under the hold and after a fresh read of the subscription (sub,
+// nil when the provider no longer has it): the target visible settles the
+// operation applied and the close goes ahead; otherwise the note must start
+// with what the Dashboard request log shows, "executed" (a 409 while the
+// target is not visible: the subscription must be put right first) or
+// "not-executed" (the operation is abandoned).
+func (s *Server) closeUnresolvedOpLocked(h billingHold, acct *Account, subscription string, sub *billing.Subscription, note string, now time.Time) (int, string) {
+	_, _ = h, acct
+	op, err := s.store.OutstandingOp(subscription)
+	if err != nil {
+		log.Printf("console: api billing close: operation of %s: %v", subscription, err)
+		return http.StatusInternalServerError, billingCopyFailed
+	}
+	if op == nil || (op.State != opSending && op.State != opUnresolved) {
+		return http.StatusOK, "" // settled meanwhile: nothing left to decide
+	}
+	if sub != nil && targetMet(op.Target, sub) {
+		if err := s.store.MarkOpApplied(op.ID, sub.PeriodEnd, now); err != nil {
+			log.Printf("console: api billing close: applying %s: %v", op.ID, err)
+			return http.StatusInternalServerError, billingCopyFailed
+		}
+		return http.StatusOK, ""
+	}
+	word := strings.ToLower(strings.TrimSpace(note))
+	if i := strings.IndexAny(word, " \t\n.,;:"); i >= 0 {
+		word = word[:i]
+	}
+	switch word {
+	case "executed":
+		return http.StatusConflict, billingCopyOpExecutedUnseen
+	case "not-executed":
+		if op.State == opSending {
+			if err := s.store.AdoptOrphanedSending(op.ID, now); err != nil {
+				return http.StatusInternalServerError, billingCopyFailed
+			}
+		}
+		if err := s.store.PutBillingOpState(op.ID, opAbandoned, false, now); err != nil {
+			log.Printf("console: api billing close: abandoning %s: %v", op.ID, err)
+			return http.StatusInternalServerError, billingCopyFailed
+		}
+		return http.StatusOK, ""
+	}
+	return http.StatusConflict, billingCopyOpEvidence
 }

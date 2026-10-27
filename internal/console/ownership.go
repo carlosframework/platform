@@ -47,13 +47,50 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := strings.TrimSpace(r.FormValue("address"))
-	if err := s.store.RemoveMember(acct.ID, target); err != nil {
+	// Under the member lock and through the membership transition (plans
+	// 6b): a team account's limits follow the removal at once.
+	unlock := s.lockMembers(acct.Sqid)
+	now := time.Now()
+	err := s.membershipTransition(r.Context(), acct, now, func(tx *sql.Tx) error {
+		return removeMemberTx(tx, acct.ID, target)
+	})
+	if err == nil {
+		s.removalSeats(r.Context(), acct, now)
+	}
+	unlock()
+	if err != nil {
 		log.Printf("console: remove member: %v", err)
 		s.setFlash(w, "err", removalAdvice(err, target))
 	} else {
 		s.setFlash(w, "ok", target+" is no longer a member of this account.")
 	}
 	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
+}
+
+// removalSeats is a removal's billing step (plans 6b, Call 12), under the
+// member lock the removal holds: on a billing team, under the billing hold,
+// the plan item comes down to the members billed with no proration
+// (reconcileSeatsLocked), and seats_unpaid follows. The membership is
+// already gone; a failure here is logged and left to the owner's Match
+// seats, the drift the pass records showing them it is due.
+func (s *Server) removalSeats(ctx context.Context, acct *Account, now time.Time) {
+	team, err := s.billingTeam(acct)
+	if err != nil || team == nil {
+		if err != nil {
+			log.Printf("console: remove member: billing plan: %v", err)
+		}
+		return
+	}
+	ctx = s.billingClock(ctx)
+	h, release := s.holdBilling(acct.Sqid)
+	defer release()
+	members, err := s.store.MemberCount(acct.ID)
+	if err == nil {
+		_, err = s.reconcileSeatsLocked(h, ctx, acct, members, now)
+	}
+	if err != nil {
+		log.Printf("console: remove member: seats for %s: %v", acct.Sqid, err)
+	}
 }
 
 // handleTransferOwnership hands the account to another member and steps the
@@ -119,18 +156,44 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
+	if s.billing != nil {
+		// Billing's retirement gate (plans 6b) stands in for the step-up
+		// gate: it runs before the sign-in is asked for, so a refusal never
+		// costs one, and again on the replay. On success the billing hold is
+		// held through DeleteAccount, so nothing can start between the gate
+		// and the deletion. The ops-account and app refusals
+		// (deletionRefused) are checked first, so an account that cannot be
+		// deleted is never marked retiring.
+		if s.deletionRefused(w, r, acct) {
+			return
+		}
+		release, ok := s.retireForDeletion(w, r, addr, raw, acct)
+		if !ok {
+			return
+		}
+		defer release()
+		if !s.deleteAccountNow(w, r, addr, acct) {
+			s.endRetirement(acct) // not deleted: the account can be changed again
+		}
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	// Both refusals that DeleteAccount enforces are re-checked HERE, before the
-	// bucket is touched. They are cheap, and getting them in the wrong order is
-	// expensive: tombstoning an account the store then refuses to delete would
-	// leave a live account marked retired, which the next reconcile pass would
-	// act on by dropping its registry row.
+	s.deleteAccountNow(w, r, addr, acct)
+}
+
+// deletionRefused re-checks both refusals that DeleteAccount enforces, before
+// the bucket is touched, and answers whether it refused (the response is
+// written). They are cheap, and getting them in the wrong order is
+// expensive: tombstoning an account the store then refuses to delete would
+// leave a live account marked retired, which the next reconcile pass would
+// act on by dropping its registry row.
+func (s *Server) deletionRefused(w http.ResponseWriter, r *http.Request, acct *Account) bool {
 	if acct.ID == OpsAccountID {
 		s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: ops")))
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
-		return
+		return true
 	}
 	if n, err := s.store.AppCount(acct.ID); err != nil || n > 0 {
 		if err != nil {
@@ -140,7 +203,17 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 			s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: still holds %d app(s)", n)))
 		}
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
-		return
+		return true
+	}
+	return false
+}
+
+// deleteAccountNow is the deletion itself, after every gate: the refusals
+// again, the bucket's tombstone, then the rows. It answers whether the
+// account was deleted; either way the response is written.
+func (s *Server) deleteAccountNow(w http.ResponseWriter, r *http.Request, addr string, acct *Account) bool {
+	if s.deletionRefused(w, r, acct) {
+		return false
 	}
 	// The bucket first, and the deletion is abandoned if it will not take.
 	//
@@ -163,7 +236,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 			"was deleted — an account deleted only here would come back on the next restart. "+
 			"Try again once the bucket is reachable.")
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
-		return
+		return false
 	}
 	// The account is retired in the bucket now: forget that its manifest was
 	// seen, so nothing in this process vouches for it any more.
@@ -172,11 +245,12 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: delete account: %v", err)
 		s.setFlash(w, "err", deletionAdvice(err))
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
-		return
+		return false
 	}
 	s.auditAccountDeleted(acct, addr)
 	s.setFlash(w, "ok", "Deleted “"+acct.Name+"”.")
 	s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
+	return true
 }
 
 // ---- the Trash --------------------------------------------------------------

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"testing"
@@ -67,6 +68,12 @@ func TestBillingStateRoundTrips(t *testing.T) {
 		State: billing.StatePaid, Book: "example-v1", Currency: "usd",
 		PeriodEnd: billingNow.AddDate(1, 0, 0), CancelAtPeriodEnd: true,
 		PaidPacks: map[string]int{"apps": 3}, PaidPeriodEnd: billingNow.AddDate(1, 0, 0), SyncedAt: billingNow,
+		Plan: "community", Seats: 11, PaidSeats: 14, Live: true, Collecting: true, PendingUpdate: true,
+		PendingExpires: billingNow.Add(23 * time.Hour), SeatsCheckedAt: billingNow.Add(-time.Hour),
+		SeatDriftAt: billingNow.Add(-2 * time.Hour), SeatDriftMembers: 9, CustomerAttempt: 2,
+		CustomerPrepared: &billing.Prepared{Kind: billing.PreparedCustomer, Method: "POST", Path: "/v1/customers",
+			Body: []byte("metadata[account]=bab&\x00\xff"), Key: "customer:bab:2"},
+		CustomerFirstSentAt: billingNow.Add(-3 * time.Minute),
 	}
 	put := want
 	put.Customer = "cus_ignored" // PutBillingState writes every column but the customer
@@ -157,5 +164,203 @@ func TestOneOpenProblemPerReason(t *testing.T) {
 	}
 	if p, err := st.BillingProblem(9999); p != nil || err != nil {
 		t.Errorf("unknown problem = %+v, %v", p, err)
+	}
+}
+
+func testIntent(accountID int64, id string) checkoutIntent {
+	return checkoutIntent{
+		AccountID: accountID, ID: id, Book: "example-v1", Plan: "community", Currency: "usd", Seats: 12,
+		Packs: map[string]int{"apps": 2, "email": 1},
+		Prepared: billing.Prepared{Kind: billing.PreparedCheckout, Method: "POST", Path: "/v1/checkout/sessions",
+			Body: []byte("line_items[0][quantity]=12&metadata[intent]=" + id + "&\x00\xfe\xff\r\n"), Key: "checkout:" + id},
+		State: intentCreating, CreatedAt: billingNow, ExpiresAt: billingNow.Add(time.Hour), FirstSentAt: billingNow.Add(time.Second),
+	}
+}
+
+func TestCheckoutIntentRoundTrip(t *testing.T) {
+	st, ids := planStore(t, "bab", "bdk")
+	want := testIntent(ids["bab"], "ci_1")
+	if err := st.PutCheckoutIntent(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.CheckoutIntent(ids["bab"])
+	if err != nil || got == nil {
+		t.Fatalf("CheckoutIntent = %v, %v", got, err)
+	}
+	if !reflect.DeepEqual(*got, want) {
+		t.Fatalf("round trip:\n got %+v\nwant %+v", *got, want)
+	}
+	if !bytes.Equal(got.Prepared.Body, want.Prepared.Body) {
+		t.Fatalf("prepared body changed: %q", got.Prepared.Body)
+	}
+	// The create answered: open, with a session; then an expiry is prepared.
+	want.Session, want.URL, want.State = "cs_1", "https://pay.example.com/cs_1", intentOpen
+	if err := st.PutCheckoutIntent(want); err != nil {
+		t.Fatal(err)
+	}
+	want.ExpirePrepared = &billing.Prepared{Kind: billing.PreparedExpire, Method: "POST", Path: "/v1/checkout/sessions/cs_1/expire",
+		Body: []byte{}, Key: "expire:ci_1"}
+	want.ReturnedAt = billingNow.Add(10 * time.Minute)
+	if err := st.PutCheckoutIntent(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.CheckoutIntentBySession("cs_1")
+	if err != nil || got == nil || !reflect.DeepEqual(*got, want) {
+		t.Fatalf("CheckoutIntentBySession = %+v, %v\nwant %+v", got, err, want)
+	}
+	if !bytes.Equal(got.Prepared.Body, want.Prepared.Body) || got.ExpirePrepared == nil || got.ExpirePrepared.Key != "expire:ci_1" {
+		t.Fatalf("prepared requests changed: %+v %+v", got.Prepared, got.ExpirePrepared)
+	}
+	for _, s := range []string{"", "cs_none"} {
+		if got, err := st.CheckoutIntentBySession(s); got != nil || err != nil {
+			t.Errorf("session %q = %+v, %v", s, got, err)
+		}
+	}
+	if got, err := st.CheckoutIntent(ids["bdk"]); got != nil || err != nil {
+		t.Errorf("no intent = %+v, %v", got, err)
+	}
+
+	// A prepared request is never edited, and an outstanding intent is
+	// never replaced.
+	edited := want
+	edited.Prepared.Body = append([]byte(nil), want.Prepared.Body...)
+	edited.Prepared.Body[0] = 'X'
+	if err := st.PutCheckoutIntent(edited); err == nil {
+		t.Error("the create's prepared bytes were edited")
+	}
+	edited = want
+	edited.ExpirePrepared = &billing.Prepared{Kind: billing.PreparedExpire, Method: "POST", Path: "/v1/checkout/sessions/cs_1/expire", Key: "expire:other"}
+	if err := st.PutCheckoutIntent(edited); err == nil {
+		t.Error("the expiry's prepared request was edited")
+	}
+	if err := st.PutCheckoutIntent(testIntent(ids["bab"], "ci_2")); err == nil {
+		t.Error("an open intent was replaced")
+	}
+	// The session belongs to one intent.
+	other := testIntent(ids["bdk"], "ci_3")
+	other.Session = "cs_1"
+	if err := st.PutCheckoutIntent(other); err == nil {
+		t.Error("two intents share a session")
+	}
+	other.Session = ""
+	if err := st.PutCheckoutIntent(other); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := st.NonTerminalCheckoutIntents(10)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("NonTerminalCheckoutIntents = %+v, %v", list, err)
+	}
+	if list, err := st.NonTerminalCheckoutIntents(1); err != nil || len(list) != 1 {
+		t.Fatalf("limit 1: %d, %v", len(list), err)
+	}
+	// Terminal: history, so a new intent may take its place.
+	want.State, want.ResolvedAt = intentExpired, billingNow.Add(20*time.Minute)
+	if err := st.PutCheckoutIntent(want); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = st.NonTerminalCheckoutIntents(10)
+	if len(list) != 1 || list[0].ID != "ci_3" {
+		t.Fatalf("after expiry: %+v", list)
+	}
+	next := testIntent(ids["bab"], "ci_4")
+	if err := st.PutCheckoutIntent(next); err != nil {
+		t.Fatalf("new intent after a terminal one: %v", err)
+	}
+	if got, _ := st.CheckoutIntent(ids["bab"]); got == nil || got.ID != "ci_4" || got.Session != "" {
+		t.Fatalf("replacement = %+v", got)
+	}
+	if got, _ := st.CheckoutIntentBySession("cs_1"); got != nil {
+		t.Fatalf("the replaced intent's session still resolves: %+v", got)
+	}
+}
+
+func TestIntentTerminal(t *testing.T) {
+	for state, want := range map[string]bool{
+		intentCreating: false, intentOpen: false,
+		intentCompleted: true, intentExpired: true, intentAbandoned: true,
+	} {
+		if got := intentTerminal(&checkoutIntent{State: state}); got != want {
+			t.Errorf("intentTerminal(%q) = %v, want %v", state, got, want)
+		}
+	}
+}
+
+func TestBillingHouseOnOff(t *testing.T) {
+	st, ids := planStore(t, "bab", "bdk")
+	if on, err := st.BillingHouse(ids["bab"]); on || err != nil {
+		t.Fatalf("initially = %v, %v", on, err)
+	}
+	if err := st.SetBillingHouse(ids["bab"], true, "ops@example.com", "staff account", billingNow); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := st.BillingHouse(ids["bab"]); !on || err != nil {
+		t.Fatalf("on = %v, %v", on, err)
+	}
+	if on, _ := st.BillingHouse(ids["bdk"]); on {
+		t.Fatal("house leaked to another account")
+	}
+	// Setting it again records who set it last.
+	if err := st.SetBillingHouse(ids["bab"], true, "lead@example.com", "still staff", billingNow.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var by, note string
+	var at int64
+	if err := st.db.QueryRow(`SELECT set_by, note, set_at FROM billing_house WHERE account_id = ?`, ids["bab"]).Scan(&by, &note, &at); err != nil {
+		t.Fatal(err)
+	}
+	if by != "lead@example.com" || note != "still staff" || at != billingNow.Add(time.Hour).Unix() {
+		t.Fatalf("row = %q %q %d", by, note, at)
+	}
+	if err := st.SetBillingHouse(ids["bab"], false, "ops@example.com", "left", billingNow); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := st.BillingHouse(ids["bab"]); on || err != nil {
+		t.Fatalf("off = %v, %v", on, err)
+	}
+	if err := st.SetBillingHouse(ids["bab"], false, "ops@example.com", "again", billingNow); err != nil {
+		t.Fatalf("off twice: %v", err)
+	}
+}
+
+func TestRetirementRowsExpire(t *testing.T) {
+	st, ids := planStore(t, "bab", "bdk")
+	if r, err := st.BillingRetiring(ids["bab"], billingNow); r || err != nil {
+		t.Fatalf("initially = %v, %v", r, err)
+	}
+	if err := st.BeginBillingRetirement(ids["bab"], "owner@example.com", billingNow); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := st.BillingRetiring(ids["bab"], billingNow.Add(retirementTTL-time.Second)); !r || err != nil {
+		t.Fatalf("within the hour = %v, %v", r, err)
+	}
+	if r, _ := st.BillingRetiring(ids["bdk"], billingNow); r {
+		t.Fatal("retirement leaked to another account")
+	}
+	if r, err := st.BillingRetiring(ids["bab"], billingNow.Add(retirementTTL)); r || err != nil {
+		t.Fatalf("after an hour = %v, %v", r, err)
+	}
+	var n int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM billing_retirements WHERE account_id = ?`, ids["bab"]).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("stale row not cleared: %d, %v", n, err)
+	}
+	// Begin again restarts the clock; End clears it.
+	if err := st.BeginBillingRetirement(ids["bab"], "owner@example.com", billingNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.BeginBillingRetirement(ids["bab"], "owner@example.com", billingNow.Add(50*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := st.BillingRetiring(ids["bab"], billingNow.Add(80*time.Minute)); !r {
+		t.Fatal("a second begin did not restart the clock")
+	}
+	if err := st.EndBillingRetirement(ids["bab"]); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := st.BillingRetiring(ids["bab"], billingNow); r {
+		t.Fatal("ended retirement still retiring")
+	}
+	if err := st.EndBillingRetirement(ids["bab"]); err != nil {
+		t.Fatalf("end twice: %v", err)
 	}
 }

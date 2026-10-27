@@ -58,6 +58,18 @@ func (s *Server) handleBillingWebhook(w http.ResponseWriter, r *http.Request) {
 	case billing.EventSubscription:
 		subscription = ev.Object
 	case billing.EventCheckout:
+		// A session an intent records: observe the intent (plans 6b), which
+		// syncs a completed session's subscription.
+		observed, err := s.observeCheckoutEvent(s.billingClock(r.Context()), ev.Object, now)
+		if err != nil {
+			log.Printf("console: billing webhook: event %s: observing its checkout: %v", ev.ID, err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if observed {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		subscription, err = cfg.Provider.CheckoutSubscription(r.Context(), ev.Object)
 		if errors.Is(err, billing.ErrNotFound) {
 			subscription, err = "", nil

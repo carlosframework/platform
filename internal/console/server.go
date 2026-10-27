@@ -72,6 +72,8 @@ var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	// billingText is a billing page string (billingpage_copy.go).
+	"billingText": func(key string) string { return billingCopy[key] },
 	// until renders a future horizon the way the cards speak: "~4h", never a
 	// timestamp — the safety-delay strip's "goes live ~4h" and Task 6's
 	// summary strip both read it this way.
@@ -1323,6 +1325,9 @@ type Server struct {
 	// (applocks.go). Zero values are ready.
 	appLocks  keyedLocks
 	acctLocks keyedLocks
+	// memberLocks is the per-account member lock (planmembers.go,
+	// lockMembers), keyed by sqid. The zero value is ready.
+	memberLocks keyedLocks
 	// frames is the app-tab frame cache (appframe.go). Zero value ready.
 	frames appFrames
 	// hostLocks is withHostname's refcounted mutex per hostname
@@ -1733,6 +1738,28 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Plans 4d: owners choose what stays after a lapse (planlapse_keep.go).
 	s.registerRoute("GET /a/{sqid}/plan/keep", s.handlePlanKeep)
 	s.registerRoute("POST /a/{sqid}/plan/keep", s.handlePlanKeepSave)
+	// Plans 6b: an owner's Confirm now finishes a billing operation left
+	// without a definite outcome (billingops.go). 404 with billing off.
+	s.registerRoute("POST /a/{sqid}/billing/confirm", s.handleBillingConfirm)
+	// Plans 6b: Checkout (billingcheckout.go). The owner's buy and Start over
+	// POST, Continue back to an open payment page, and the return from it.
+	// 404 with billing off.
+	s.registerRoute("POST /a/{sqid}/billing/checkout", s.handleBillingCheckout)
+	s.registerRoute("GET /a/{sqid}/billing/continue", s.handleBillingContinue)
+	s.registerRoute("GET /a/{sqid}/billing/done", s.handleBillingDone)
+	// Plans 6b: an owner's pack change or plan upgrade, and stopping or
+	// resuming renewal (billingchange.go). 404 with billing off.
+	s.registerRoute("POST /a/{sqid}/billing/change", s.handleBillingChange)
+	s.registerRoute("POST /a/{sqid}/billing/renewal", s.handleBillingRenewal)
+	// Plans 6b: an owner's Match seats to members (billingseats.go). 404
+	// with billing off.
+	s.registerRoute("POST /a/{sqid}/billing/seats", s.handleBillingSeats)
+	// Plans 6b: an owner's way to the provider's locked portal for cards
+	// and invoices (billingportal.go). 404 with billing off.
+	s.registerRoute("POST /a/{sqid}/billing/portal", s.handleBillingPortal)
+	// The billing page (billingpage.go): member-readable, its forms the
+	// owner's. 404 with billing off.
+	s.registerRoute("GET /a/{sqid}/billing", s.handleBilling)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
@@ -1853,6 +1880,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /invite/{token}", s.handleInvitePage)
 	s.registerRoute("POST /invite/{token}", s.handleAcceptInvite)
 	s.registerRoute("GET /accounts/new", s.handleNewAccountForm)
+	// The upgrade entry the public pricing page links to (billingpage.go,
+	// plans 6b Call 1): signed out, the front door with next; signed in,
+	// the billing page of the account the viewer owns. 404 with billing off.
+	s.registerRoute("GET /upgrade", s.handleUpgrade)
 	s.registerRoute("POST /accounts/new", s.handleNewAccount)
 	// The pre-accounts URLs, kept as redirects so old links and bookmarks
 	// still land somewhere sensible rather than 404ing.
@@ -2125,7 +2156,7 @@ type page struct {
 	AccountReview AccountReview
 	MismatchCopy  MismatchCopy
 
-	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
+	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "billing" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
 	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
@@ -2157,6 +2188,9 @@ type page struct {
 	InvitePlaceholder, InviteNote string
 
 	Msg string // generic message page body
+	// MsgLink is an optional link the message page offers under Msg, with
+	// MsgLinkText its words ("" for none; /upgrade's not-owner page).
+	MsgLink, MsgLinkText string
 
 	Flash string // one-shot success notice (cookie-carried across a redirect)
 	// PlanNotices are the account's plan warnings (plans 4a), one banner
@@ -2167,6 +2201,15 @@ type page struct {
 	PlanKeepURL, PlanKeepLink string
 	// PlanKeep is the keep page's body (plans 4d).
 	PlanKeep *planKeepView
+	// Billing is the billing page's body (plans 6b, billingpage.go).
+	Billing *billingView
+	// BillingPick is /upgrade's picker: the accounts the viewer owns, the
+	// most recent first; BillingPickQuery the kept query each link carries
+	// ("" or "?..."), built from /upgrade's kept values only.
+	BillingPick      []Account
+	BillingPickQuery string
+	// BillingNav shows the account nav's billing link: billing is on.
+	BillingNav bool
 	// planSeen are the over rows behind PlanNotices when the viewer owns
 	// the account; render records them as notice once the page is written.
 	planSeen   []capState
@@ -2987,33 +3030,18 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		back("err", copyText("team.bad_address"))
 		return
 	}
-	if role, err := s.store.Role(acct.ID, to); err != nil {
-		back("err", "Could not check that address. Please try again.")
-		return
-	} else if role != "" {
-		back("err", to+" is already a member of this account.")
-		return
-	}
-	// Volume limits (each invite is a send as the platform): first the
-	// account's waiting invites, then its last hour. Both refuse before a row
-	// exists or any delivery is tried.
-	if n, err := s.store.CountPendingInvites(acct.ID, time.Now()); err != nil {
-		log.Printf("console: count pending invites: %v", err)
-		back("err", "Could not create the invitation. Please try again.")
-		return
-	} else if n >= maxPendingInvites {
-		back("err", inviteFlashTooManyPending())
+	// Plans 6b (Call 6): a confirmed invite on a billing team records a seat
+	// authorisation, so it needs a fresh sign-in proof first.
+	conf := s.billing != nil && confirmed(r)
+	if conf && !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	if !s.inviteRate.take(acct.ID) {
-		back("err", inviteFlashTooManyPerHour())
+	tok, quote, ok := s.createInviteLocked(r.Context(), acct, addr, to, conf, back)
+	if quote != nil {
+		s.renderInviteConfirm(w, r, addr, raw, acct, *quote)
 		return
 	}
-	tok, err := s.store.CreateInvite(acct.ID, to, addr, time.Now())
-	if err != nil {
-		s.inviteRate.giveBack(acct.ID)
-		log.Printf("console: create invite: %v", err)
-		back("err", "Could not create the invitation. Please try again.")
+	if !ok {
 		return
 	}
 	s.auditInviteSent(acct, addr, to)
@@ -3030,6 +3058,94 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	default:
 		back("ok", inviteFlashEmail(to))
 	}
+}
+
+// createInviteLocked admits and creates one invite under the account's
+// member lock (plans 6b): the membership check, the pending count, the
+// member cap (the pending invites plus this one) and the row, so two
+// invites at once cannot both fit under the cap. Delivery happens after,
+// outside the lock. A refusal is answered through back.
+//
+// On a billing team (billingTeam) the billing hold is taken too, and an
+// invite that will need a new paid seat (inviteSeatLocked) answers a quote
+// for the confirm page unless confirmed; a confirmed one is created with
+// its seat authorisation, under both locks.
+func (s *Server) createInviteLocked(ctx context.Context, acct *Account, addr, to string, confirmed bool, back func(kind, msg string)) (string, *seatQuote, bool) {
+	defer s.lockMembers(acct.Sqid)()
+	if role, err := s.store.Role(acct.ID, to); err != nil {
+		back("err", "Could not check that address. Please try again.")
+		return "", nil, false
+	} else if role != "" {
+		back("err", to+" is already a member of this account.")
+		return "", nil, false
+	}
+	// Volume limits (each invite is a send as the platform): first the
+	// account's waiting invites, then its last hour. Both refuse before a row
+	// exists or any delivery is tried.
+	n, err := s.store.CountPendingInvites(acct.ID, time.Now())
+	if err != nil {
+		log.Printf("console: count pending invites: %v", err)
+		back("err", "Could not create the invitation. Please try again.")
+		return "", nil, false
+	}
+	if n >= maxPendingInvites {
+		back("err", inviteFlashTooManyPending())
+		return "", nil, false
+	}
+	if err := s.checkMemberCap(acct, n+1); err != nil {
+		var planCap *planCapError
+		if errors.As(err, &planCap) {
+			back("err", planCap.Browser())
+			return "", nil, false
+		}
+		log.Printf("console: invite: member cap: %v", err)
+		back("err", "Could not create the invitation. Please try again.")
+		return "", nil, false
+	}
+	team, err := s.billingTeam(acct)
+	if err != nil {
+		log.Printf("console: invite: plan: %v", err)
+		back("err", "Could not create the invitation. Please try again.")
+		return "", nil, false
+	}
+	var auth *seatAuthorisation
+	if team != nil {
+		h, release := s.holdBilling(acct.Sqid)
+		defer release()
+		q, a, err := s.inviteSeatLocked(h, s.billingClock(ctx), acct, n, to, addr, confirmed, time.Now())
+		if err != nil {
+			back("err", changeText(acct.Sqid, err))
+			return "", nil, false
+		}
+		if q != nil {
+			return "", q, false
+		}
+		auth = a
+	}
+	if !s.inviteRate.take(acct.ID) {
+		back("err", inviteFlashTooManyPerHour())
+		return "", nil, false
+	}
+	tok, err := s.store.CreateInvite(acct.ID, to, addr, time.Now())
+	if err != nil {
+		s.inviteRate.giveBack(acct.ID)
+		log.Printf("console: create invite: %v", err)
+		back("err", "Could not create the invitation. Please try again.")
+		return "", nil, false
+	}
+	if auth != nil {
+		if err := s.store.SetInviteSeatAuthorisation(tok, *auth); err != nil {
+			// No invite without the authorisation the owner agreed to.
+			if rerr := s.store.RevokeInvite(tok); rerr != nil {
+				log.Printf("console: invite: withdrawing %s after a failed seat authorisation: %v", to, rerr)
+			}
+			s.inviteRate.giveBack(acct.ID)
+			log.Printf("console: invite: seat authorisation: %v", err)
+			back("err", "Could not create the invitation. Please try again.")
+			return "", nil, false
+		}
+	}
+	return tok, nil, true
 }
 
 // inviteMessage is the subject and body for an invitation, whichever channel
@@ -3122,6 +3238,27 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := r.FormValue("token")
+	// Under the member lock (plans 6b), so a revoke and an accept of the
+	// same invite are one after the other: the accept re-checks the invite
+	// inside the lock.
+	defer s.lockMembers(acct.Sqid)()
+	// With billing configured, under the billing hold too (Invariant 7): an
+	// invite whose seat operation is outstanding (sending, unresolved or
+	// pending) is not revoked until that settles.
+	if s.billing != nil {
+		_, release := s.holdBilling(acct.Sqid)
+		defer release()
+		op, err := s.store.LatestOpForInvite(tok)
+		if err != nil {
+			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read the invitations.")
+			return
+		}
+		if op != nil && opOutstanding(op.State) {
+			s.setFlash(w, "err", billingCopy["seats.revoke_wait"])
+			http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
+			return
+		}
+	}
 	// Scoped to THIS account: an owner of one account must not be able to
 	// revoke another account's invite by pasting its token.
 	pending, err := s.store.PendingInvites(acct.ID)
@@ -3217,23 +3354,65 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	token := r.PathValue("token")
 	now := time.Now()
-	accountID, err := s.store.AcceptInvite(r.PathValue("token"), addr, now)
+	inv, err := s.store.PendingInviteFor(token, addr, now)
 	if err != nil {
 		s.invitationGone(w, r)
 		return
 	}
-	a, err := s.store.AccountByID(accountID)
+	a, err := s.store.AccountByID(inv.AccountID)
 	if err != nil || a == nil {
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Joined, but could not open the account. Try the front page.")
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read the invitation. Try again.")
 		return
 	}
+	if !s.acceptInviteLocked(w, r, a, token, addr, now) {
+		return
+	}
+	accountID := a.ID
 	if err := s.store.SetLastAccount(addr, accountID); err != nil {
 		log.Printf("console: set last account: %v", err)
 	}
 	s.auditInviteAccepted(a, addr)
 	s.setFlash(w, "ok", "You've joined "+a.Name+".")
 	http.Redirect(w, r, "/a/"+url.PathEscape(a.Sqid)+"/", http.StatusSeeOther)
+}
+
+// acceptInviteLocked joins addr to a through admitMember, under the
+// account's member lock (plans 6b): inside it the invite is checked again (a
+// revoke may have landed while this waited), a person not yet a member must
+// fit under the plan's member cap, and a billing team's seat is admitted
+// under the billing hold. The join goes through the membership transition,
+// so a team account's limits follow at once. A refusal leaves the invite
+// pending and is answered here.
+func (s *Server) acceptInviteLocked(w http.ResponseWriter, r *http.Request, a *Account, token, addr string, now time.Time) bool {
+	out, err := s.admitMember(r.Context(), a, token, addr, now)
+	var refusal billingRefusal
+	switch {
+	case out == admitJoined:
+		if err != nil {
+			log.Printf("console: accept invite: after joining: %v", err)
+		}
+		return true
+	case out != admitRefused:
+		if err != nil {
+			log.Printf("console: accept invite %s: %v", a.Sqid, err)
+		}
+		s.renderMessage(w, r, http.StatusConflict, billingCopy["seats.join_wait_title"], admitText(out))
+	case err == nil:
+		s.invitationGone(w, r)
+	case isPlanCap(err):
+		s.renderMessage(w, r, http.StatusConflict, "Refused", capMessage("browser.cap.members_join"))
+	case errors.As(err, &refusal):
+		s.renderMessage(w, r, http.StatusConflict, billingCopy["seats.join_wait_title"], billingCopy[refusal.Key])
+	case errors.Is(err, errAdmitRead):
+		log.Printf("console: accept invite: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read the invitation. Try again.")
+	default:
+		log.Printf("console: accept invite: %v", err)
+		s.invitationGone(w, r)
+	}
+	return false
 }
 
 // handleContinue is the front page's one form (spec 4): it finds the door
@@ -3715,6 +3894,7 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 		Address: addr, CSRF: raw,
 		Account: acct, Role: role, Base: "/a/" + url.PathEscape(acct.Sqid),
 		CanPromote: s.cfg.Key != nil,
+		BillingNav: s.billing != nil,
 	}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	end = perf.Span(r, "db")

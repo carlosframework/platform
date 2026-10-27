@@ -10,8 +10,8 @@ func TestParsePriceMap(t *testing.T) {
 	book := exampleBook(t, cat)
 
 	full := fullPrices(book)
-	if len(full) != 18 {
-		t.Fatalf("example book needs %d prices, want 18", len(full))
+	if len(full) != 24 {
+		t.Fatalf("example book needs %d prices, want 24", len(full))
 	}
 	m, err := ParsePriceMap(rawPrices(t, full), book)
 	if err != nil {
@@ -25,7 +25,7 @@ func TestParsePriceMap(t *testing.T) {
 		t.Errorf("ID(personal usd) = %q, %v", id, ok)
 	}
 	refs := m.Refs("example-v1")
-	if len(refs) != 18 {
+	if len(refs) != 24 {
 		t.Errorf("Refs = %d entries", len(refs))
 	}
 	for i := 1; i < len(refs); i++ {
@@ -51,7 +51,7 @@ func TestParsePriceMap(t *testing.T) {
 	if ref, ok := old.Lookup("price_old1"); !ok || ref.Book != "example-v0" || ref.Kind != KindPlan || ref.Name != "personal" {
 		t.Errorf("Lookup(old) = %+v, %v", ref, ok)
 	}
-	if got := old.Refs("example-v1"); len(got) != 18 {
+	if got := old.Refs("example-v1"); len(got) != 24 {
 		t.Errorf("Refs(current) with an old key = %d", len(got))
 	}
 
@@ -64,7 +64,7 @@ func TestParsePriceMap(t *testing.T) {
 		"empty book":         with(func(m map[string]string) { m["/personal/usd"] = "price_empty" }),
 		"upper currency":     with(func(m map[string]string) { m["x/personal/USD"] = "price_upper" }),
 		"product id value":   with(func(m map[string]string) { m["x/personal/usd"] = "prod_x" }),
-		"current book extra": with(func(m map[string]string) { m["example-v1/business/usd"] = "price_biz" }),
+		"current book extra": with(func(m map[string]string) { m["example-v1/gold/usd"] = "price_gold" }),
 		"current pack extra": with(func(m map[string]string) { m["example-v1/pack/seats/usd"] = "price_seats" }),
 		"not json":           "{",
 		"not an object":      `["price_x"]`,

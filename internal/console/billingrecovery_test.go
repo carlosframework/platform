@@ -120,10 +120,10 @@ func TestSyncPassDiscoversAMissedFirstPurchase(t *testing.T) {
 	if err := bf.st.SetBillingCustomer(old.ID, "cus_old", billingNow); err != nil {
 		t.Fatal(err)
 	}
-	bf.fake.CustomerCalls = 0
+	before := bf.liveListCalls()
 	bf.srv.billingSyncPass(context.Background(), billingNow.Add(billingDiscoveryWindow+time.Hour))
-	if bf.fake.CustomerCalls != 0 {
-		t.Fatalf("discovery asked about %d customers past the window", bf.fake.CustomerCalls)
+	if bf.liveListCalls() != before {
+		t.Fatalf("discovery read %d pages for a customer past the window", bf.liveListCalls()-before)
 	}
 }
 
@@ -239,10 +239,10 @@ func TestDiscoveryKeepsAFailedCandidate(t *testing.T) {
 		t.Fatalf("billing row = %+v", b)
 	}
 	// Every candidate resolved: the customer is no longer asked about.
-	bf.fake.CustomerCalls = 0
+	before := bf.liveListCalls()
 	bf.srv.billingSyncPass(context.Background(), billingNow.Add(3*time.Hour))
-	if bf.fake.CustomerCalls != 0 {
-		t.Fatalf("resolved customer still in discovery: %d calls", bf.fake.CustomerCalls)
+	if bf.liveListCalls() != before {
+		t.Fatalf("resolved customer still in discovery: %d calls", bf.liveListCalls()-before)
 	}
 }
 
@@ -306,13 +306,13 @@ func TestCloseMissingRacingASyncKeepsTheSync(t *testing.T) {
 }
 
 // Astra round 3: the discovery marker is durable before any candidate
-// commits. At the moment the second candidate is read (the first, an ended
-// subscription, already committed), a console that stopped there would
-// still find the customer on the discovery list.
+// commits. At the moment the second candidate is read (the first, a live
+// past-due subscription, already committed), a console that stopped there
+// would still find the customer on the discovery list.
 func TestDiscoveryMarkerIsDurableBeforeACandidateCommits(t *testing.T) {
 	bf := newBillingFixture(t)
 	bf.ready(t)
-	bf.put(bf.personalSub("sub_a", "incomplete_expired", nil))
+	bf.put(bf.personalSub("sub_a", "past_due", nil))
 	bf.put(bf.personalSub("sub_b", "active", nil))
 	pass := billingNow.Add(time.Hour)
 	var checked bool
@@ -364,10 +364,10 @@ func TestDiscoverySkipsACustomerWhoseMarkerCannotBeWritten(t *testing.T) {
  WHEN NEW.discover_retry = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
 		t.Fatal(err)
 	}
-	bf.fake.CustomerCalls = 0
+	before := bf.liveListCalls()
 	bf.srv.billingSyncPass(context.Background(), billingNow.Add(time.Hour))
-	if bf.fake.CustomerCalls != 0 {
-		t.Fatalf("discovery listed the customer's subscriptions without its marker: %d calls", bf.fake.CustomerCalls)
+	if bf.liveListCalls() != before {
+		t.Fatalf("discovery listed the customer's subscriptions without its marker: %d calls", bf.liveListCalls()-before)
 	}
 	if b, _ := bf.st.BillingAccount(bf.acct.ID); b.Subscription != "" {
 		t.Fatalf("a candidate committed without the marker: %+v", b)
@@ -448,9 +448,58 @@ func TestDiscoverySuccessResolvesItsProblemWithTheMarker(t *testing.T) {
 	if open, _ := bf.st.BillingProblems(false); len(open) != 0 {
 		t.Fatalf("discovery_failing left open after a failed resolve: %+v", open)
 	}
-	bf.fake.CustomerCalls = 0
+	before := bf.liveListCalls()
 	bf.srv.billingSyncPass(context.Background(), pass.Add(2*time.Hour))
-	if bf.fake.CustomerCalls != 0 {
-		t.Fatalf("customer still in discovery after both succeeded: %d calls", bf.fake.CustomerCalls)
+	if bf.liveListCalls() != before {
+		t.Fatalf("customer still in discovery after both succeeded: %d calls", bf.liveListCalls()-before)
+	}
+}
+
+// liveListCalls is the number of LiveSubscriptions pages discovery has
+// asked the provider for.
+func (bf *billingFixture) liveListCalls() int {
+	bf.fake.Lock()
+	defer bf.fake.Unlock()
+	return bf.fake.CallsBy["LiveSubscriptions"]
+}
+
+// Invariant 3: discovery examines every one of the customer's
+// subscriptions, so a live one behind more than a page of ended ones is
+// still found. A list longer than billing.MaxListPages pages is logged and
+// changes nothing: no candidate is synced and the discovery stays
+// outstanding.
+func TestDiscoveryUsesExhaustiveList(t *testing.T) {
+	bf := newBillingFixture(t)
+	bf.ready(t)
+	for i := 0; i < 150; i++ {
+		bf.put(bf.personalSub(fmt.Sprintf("sub_a%04d", i), "canceled", nil))
+	}
+	bf.put(bf.personalSub("sub_z", "active", nil))
+	bf.srv.billingSyncPass(context.Background(), billingNow.Add(time.Hour))
+	if p := bf.plan(t); p != "personal" {
+		t.Fatalf("a live subscription behind 150 ended ones was not found: plan %q", p)
+	}
+	if n := bf.liveListCalls(); n != 2 {
+		t.Errorf("discovery read %d pages, want 2", n)
+	}
+
+	// Past the page limit: incomplete, so nothing is adopted.
+	bf2 := newBillingFixture(t)
+	bf2.ready(t)
+	for i := 0; i < billing.MaxListPages*100; i++ {
+		bf2.put(bf2.personalSub(fmt.Sprintf("sub_a%05d", i), "canceled", nil))
+	}
+	bf2.put(bf2.personalSub("sub_z", "active", nil))
+	bf2.srv.billingSyncPass(context.Background(), billingNow.Add(time.Hour))
+	if p := bf2.plan(t); p == "personal" {
+		t.Fatal("an incomplete list adopted a subscription")
+	}
+	if b, _ := bf2.st.BillingAccount(bf2.acct.ID); b.Subscription != "" {
+		t.Fatalf("an incomplete list recorded a subscription: %+v", b)
+	}
+	before := bf2.liveListCalls()
+	bf2.srv.billingSyncPass(context.Background(), billingNow.Add(billingDiscoveryWindow+2*time.Hour))
+	if bf2.liveListCalls() == before {
+		t.Error("an incomplete discovery was not kept outstanding for the next pass")
 	}
 }

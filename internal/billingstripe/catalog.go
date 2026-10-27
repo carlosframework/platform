@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 )
 
@@ -234,6 +235,10 @@ type Coupon struct {
 	AmountOff         *int64
 	Duration          string
 	AppliesToProducts []string
+	// MaxRedemptions and RedeemBy are limits after which the coupon stops
+	// being valid; nil when it has none.
+	MaxRedemptions *int64
+	RedeemBy       *int64
 }
 
 func (cp *Coupon) UnmarshalJSON(b []byte) error {
@@ -244,6 +249,8 @@ func (cp *Coupon) UnmarshalJSON(b []byte) error {
 		PercentOff *float64 `json:"percent_off"`
 		AmountOff  *int64   `json:"amount_off"`
 		Duration   string   `json:"duration"`
+		MaxRedeem  *int64   `json:"max_redemptions"`
+		RedeemBy   *int64   `json:"redeem_by"`
 		AppliesTo  *struct {
 			Products []string `json:"products"`
 		} `json:"applies_to"`
@@ -254,7 +261,7 @@ func (cp *Coupon) UnmarshalJSON(b []byte) error {
 	if raw.ID == nil || *raw.ID == "" || raw.LiveMode == nil || raw.Valid == nil {
 		return errors.New("billingstripe: coupon response missing id, valid or livemode")
 	}
-	if !validID(*raw.ID) {
+	if !ValidCouponID(*raw.ID) {
 		return errors.New("billingstripe: coupon id has unexpected shape")
 	}
 	*cp = Coupon{}
@@ -264,20 +271,31 @@ func (cp *Coupon) UnmarshalJSON(b []byte) error {
 	cp.PercentOff = raw.PercentOff
 	cp.AmountOff = raw.AmountOff
 	cp.Duration = raw.Duration
+	cp.MaxRedemptions = raw.MaxRedeem
+	cp.RedeemBy = raw.RedeemBy
 	if raw.AppliesTo != nil {
 		cp.AppliesToProducts = raw.AppliesTo.Products
 	}
 	return nil
 }
 
+// couponIDRe is the charset of a coupon id: Stripe's generated ids and
+// custom ones of letters, digits, '_' and '-'. Nothing that could leave the
+// URL path segment it is placed in.
+var couponIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,200}$`)
+
+// ValidCouponID reports whether id can name a coupon in a request.
+func ValidCouponID(id string) bool { return couponIDRe.MatchString(id) }
+
 // GetCoupon reads one coupon, with applies_to expanded so a product-limited
-// coupon's product list is available in the same call.
+// coupon's product list is available in the same call (Stripe returns
+// applies_to only when asked).
 func (c *Client) GetCoupon(ctx context.Context, id string) (*Coupon, error) {
-	if !validID(id) {
+	if !ValidCouponID(id) {
 		return nil, &Error{Code: CodeInvalidID}
 	}
 	var cp Coupon
-	if err := c.do(ctx, http.MethodGet, "/v1/coupons/"+id, nil, "", &cp); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/v1/coupons/"+id, url.Values{"expand[]": {"applies_to"}}, "", &cp); err != nil {
 		return nil, err
 	}
 	if cp.ID != id {

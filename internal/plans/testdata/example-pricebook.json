@@ -9,7 +9,9 @@
     "gbp": ["GB"]
   },
   "plans": {
-    "personal": {"usd": 2800, "eur": 2400, "gbp": 2200}
+    "personal": {"usd": 2800, "eur": 2400, "gbp": 2200},
+    "community": {"usd": 600, "eur": 500, "gbp": 450},
+    "business": {"usd": 6000, "eur": 5000, "gbp": 4500}
   },
   "packs": {
     "apps": {"usd": 1200, "eur": 1000, "gbp": 900},

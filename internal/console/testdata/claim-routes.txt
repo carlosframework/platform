@@ -29,6 +29,9 @@ route GET /a/{sqid}/apps/{app}/pipeline
 route GET /a/{sqid}/apps/{app}/releases
 route GET /a/{sqid}/apps/{app}/settings
 route GET /a/{sqid}/apps/{app}/settings/{section}
+route GET /a/{sqid}/billing
+route GET /a/{sqid}/billing/continue
+route GET /a/{sqid}/billing/done
 route GET /a/{sqid}/fleet
 route GET /a/{sqid}/fleet/byo
 route GET /a/{sqid}/fleets/{fleet}
@@ -124,6 +127,7 @@ route GET /healthz
 route GET /invite/{token}
 route GET /settings
 route GET /static/{hash}/{file...}
+route GET /upgrade
 route GET /{$}
 route PATCH /api/cli/apps/{account}/{app}/instances/{host}
 route POST /a/{sqid}/analytics/setting
@@ -159,6 +163,12 @@ route POST /a/{sqid}/apps/{app}/restart
 route POST /a/{sqid}/apps/{app}/rollback
 route POST /a/{sqid}/apps/{app}/store/destroy
 route POST /a/{sqid}/apps/{app}/swap
+route POST /a/{sqid}/billing/change
+route POST /a/{sqid}/billing/checkout
+route POST /a/{sqid}/billing/confirm
+route POST /a/{sqid}/billing/portal
+route POST /a/{sqid}/billing/renewal
+route POST /a/{sqid}/billing/seats
 route POST /a/{sqid}/delete
 route POST /a/{sqid}/errors/level
 route POST /a/{sqid}/fleets/{fleet}/detach
@@ -178,6 +188,7 @@ route POST /a/{sqid}/trash/delete
 route POST /a/{sqid}/trash/restore
 route POST /accounts/new
 route POST /api/cli/accounts/{account}/plan
+route POST /api/cli/billing/house
 route POST /api/cli/billing/problems/{id}/close
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve

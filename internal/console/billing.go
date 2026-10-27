@@ -1,7 +1,9 @@
 package console
 
 import (
+	"context"
 	"sync/atomic"
+	"time"
 
 	"github.com/carlosframework/platform/internal/billing"
 	"github.com/carlosframework/platform/internal/plans"
@@ -16,6 +18,10 @@ type BillingConfig struct {
 	Book     *plans.PriceBook
 	Prices   billing.PriceMap
 	Provider billing.Provider
+	// HouseCoupon is the coupon id a house account's Checkout carries
+	// (CARLOS_STRIPE_HOUSE_COUPON), "" for none. The console copies it into
+	// CheckoutRequest.Coupon, so it is frozen in the prepared bytes.
+	HouseCoupon string
 }
 
 // billingRuntime is a server's billing state. ready is set once the
@@ -26,6 +32,13 @@ type billingRuntime struct {
 	cfg   *BillingConfig
 	ready atomic.Bool
 	locks keyedLocks
+	// monotonic is the monotonic source every request's ClockRecorder reads
+	// (plans 6b, Invariant 9): nil is the process's own clock; tests inject
+	// the Fake's so provider time can be aged without waiting.
+	monotonic func() time.Duration
+	// wait is the in-handler retry backoff (Call 17): nil sleeps on the
+	// console clock, honouring ctx; tests replace it.
+	wait func(ctx context.Context, d time.Duration)
 }
 
 func newBillingRuntime(cfg *BillingConfig) *billingRuntime {

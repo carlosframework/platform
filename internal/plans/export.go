@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // TierMemoryMB is the memory, in MB, behind each catalog memory tier, for
@@ -25,7 +27,32 @@ var currencyDisplay = map[string]struct {
 	"gbp": {"£", 100},
 }
 
-// The public export, schema 2: the catalog and the book joined into what a
+// FormatMinor writes an amount in minor units the way a price is shown:
+// the currency's symbol, then the amount without decimals when it is whole
+// and with two when it is not ("$28", "£4.50", "$0.07"). A currency the
+// export does not sell has no symbol, so it is written as its upper-case
+// code and a space ("CHF 15"), and is assumed to have two minor digits.
+// A negative amount puts the sign first ("-$4.50").
+func FormatMinor(currency string, minor int64) string {
+	d, ok := currencyDisplay[currency]
+	if !ok {
+		d.Symbol, d.MinorPerMajor = strings.ToUpper(currency)+" ", 100
+	}
+	sign := ""
+	abs := uint64(minor)
+	if minor < 0 {
+		sign, abs = "-", -abs
+	}
+	per := uint64(d.MinorPerMajor)
+	whole, frac := abs/per, abs%per
+	out := sign + d.Symbol + strconv.FormatUint(whole, 10)
+	if frac != 0 {
+		out += "." + fmt.Sprintf("%02d", frac)
+	}
+	return out
+}
+
+// The public export, schema 3: the catalog and the book joined into what a
 // pricing page renders from. Ordered structs, not maps, at every level whose
 // order is part of the contract, so the bytes are stable.
 type publicExport struct {
@@ -57,6 +84,21 @@ type publicPlan struct {
 	MemoryMB    int              `json:"memory_mb"`
 	Limits      Limits           `json:"limits"`
 	Packs       []string         `json:"packs"`
+	// Team is set on a team plan: annual_minor is then per member, and
+	// limits are the pooled fields at the plan's minimum members.
+	Team *publicTeam `json:"team,omitempty"`
+	// MaxMembers caps the members on a non-team plan; absent for no cap.
+	MaxMembers int `json:"max_members,omitempty"`
+}
+
+// publicTeam is a team plan's pricing shape: the base plan whose pooled
+// limits multiply, the multiple per member as a decimal string, the member
+// minimum, and which limits are pooled (PooledLimits; disk is not).
+type publicTeam struct {
+	Base       string   `json:"base"`
+	PerMember  string   `json:"per_member"`
+	MinMembers int      `json:"min_members"`
+	Pooled     []string `json:"pooled"`
 }
 
 type publicPack struct {
@@ -67,14 +109,14 @@ type publicPack struct {
 }
 
 // PublicExport joins a catalog and the book that prices it into the public
-// export (schema 2): byte-stable, two-space indented, ending in a newline.
+// export (schema 3): byte-stable, two-space indented, ending in a newline.
 // It carries no billing provider's identifiers: the book has none.
 func PublicExport(c *Catalog, b *PriceBook) ([]byte, error) {
 	if b.CatalogVersion != c.Version {
 		return nil, fmt.Errorf("price book %s prices catalog %q, not %q", b.Version, b.CatalogVersion, c.Version)
 	}
 	e := publicExport{
-		Schema:                2,
+		Schema:                3,
 		PriceBook:             b.Version,
 		PriceBookID:           b.ID(),
 		Status:                b.Status,
@@ -105,17 +147,36 @@ func PublicExport(c *Catalog, b *PriceBook) ([]byte, error) {
 			packs = []string{}
 		}
 		slices.Sort(packs)
-		e.Plans = append(e.Plans, publicPlan{
+		pp := publicPlan{
 			Key: name, Paid: p.Paid, Default: name == c.DefaultPlan, AnnualMinor: annual,
 			MemoryMB: TierMemoryMB[p.Limits.MemoryTier], Limits: p.Limits, Packs: packs,
-		})
+			MaxMembers: p.MaxMembers,
+		}
+		if t := p.Team; t != nil {
+			lim, err := c.Effective(name, nil, nil, t.MinMembers)
+			if err != nil {
+				return nil, fmt.Errorf("plan %q at its minimum of %d members: %w", name, t.MinMembers, err)
+			}
+			pp.Limits = lim
+			pp.Team = &publicTeam{Base: t.Base, PerMember: t.PerMember(), MinMembers: t.MinMembers, Pooled: slices.Clone(PooledLimits)}
+		}
+		e.Plans = append(e.Plans, pp)
+	}
+	// The cheapest bill a plan can have: a team plan is billed at no fewer
+	// than its minimum members.
+	cheapest := func(p publicPlan) int64 {
+		n := int64(1)
+		if p.Team != nil {
+			n = int64(max(1, p.Team.MinMembers))
+		}
+		return p.AnnualMinor[b.DefaultCurrency] * n
 	}
 	sort.Slice(e.Plans, func(i, j int) bool {
 		a, z := e.Plans[i], e.Plans[j]
 		if a.Paid != z.Paid {
 			return !a.Paid
 		}
-		pa, pz := a.AnnualMinor[b.DefaultCurrency], z.AnnualMinor[b.DefaultCurrency]
+		pa, pz := cheapest(a), cheapest(z)
 		if pa != pz {
 			return pa < pz
 		}
