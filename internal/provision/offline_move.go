@@ -146,10 +146,10 @@ func offlineIs(rec *Record, id string) error {
 
 // OfflineStart begins an offline move from region `from` to region `to`
 // (either may be "", the home placement). It carries MoveRequest's refusals:
-// a seeded record, an open run, a move already in flight, the same region and
-// a replica. It also refuses a `from` that is not the record's region, and a
-// malformed id. It stamps kind, id, from, to, state, requested_by and
-// requested_at; it does not touch the region.
+// a seeded record, a record with a runtime, an open run, a move already in
+// flight, the same region and a replica. It also refuses a `from` that is
+// not the record's region, and a malformed id. It stamps kind, id, from,
+// to, state, requested_by and requested_at; it does not touch the region.
 func OfflineStart(id, from, to, by string, now time.Time) func(*Record) error {
 	return offlineBegin(id, from, to, by, now, OfflineStopping)
 }
@@ -180,6 +180,9 @@ func OfflineStage(id, from, to, by string, st StageTarget, now time.Time) func(*
 func offlineBegin(id, from, to, by string, now time.Time, state string) func(*Record) error {
 	return func(rec *Record) error {
 		if err := seedMoveRefusal(rec); err != nil {
+			return err
+		}
+		if err := rootfsMoveRefusal(rec); err != nil {
 			return err
 		}
 		if rec.ActiveRun.Open() {

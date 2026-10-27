@@ -39,6 +39,10 @@ func wakeRouteChanged(began, now registry.Route, worker bool) error {
 		return fmt.Errorf("%s: the route changed before the wake: it is no longer a sidecar", now.Host)
 	case !worker && !stillWoken(began, now):
 		return fmt.Errorf("%s: the route changed before the wake: the activator no longer manages it", now.Host)
+	case began.Runtime != now.Runtime:
+		// A binary and a rootfs row can both be ActivatorManaged, but the
+		// process a wake starts for one is not the other's.
+		return fmt.Errorf("%s: the route changed before the wake: its runtime is %q now, not %q", now.Host, now.Runtime, began.Runtime)
 	case began.Account != now.Account || began.App != now.App:
 		return fmt.Errorf("%s: the route changed before the wake: it belongs to %s/%s now, not %s/%s", now.Host, now.Account, now.App, began.Account, began.App)
 	case began.Addr != now.Addr:

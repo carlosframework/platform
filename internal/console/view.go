@@ -627,7 +627,7 @@ func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns
 		// appends apart breaks that join silently.
 		rv := RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
-			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
+			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate, // display: a resident reads as running, which is true
 			Platform:    rt.Platform,
 			Account:     rtAcct,
 			Environment: rt.Environment,

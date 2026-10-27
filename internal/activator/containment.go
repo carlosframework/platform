@@ -236,7 +236,17 @@ func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier b
 // child are prepared, and on the PID-move retry too. A refusal starts
 // nothing, is cleaned up as a failed start is, and comes back as before's
 // own error. Nil is the spawn exactly as it was.
+//
+// The runtime first, before either branch (Plan 3 N1, round 1): a placed
+// child (role-seed, role-sidecar, a generation's own child) is a binary
+// launch like any other, so a rootfs row and a row with a runtime this
+// agent does not know are refused here before anything is built. This and
+// spawnInCgroupGated are the only callers of the cgroup manager's launch
+// primitives (TestBinaryLaunchesAskTheRuntimeFirst).
 func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTier bool, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
+	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
+		return nil, nil, err
+	}
 	if b.Cfg.HostWrites.Enabled {
 		return nil, nil, ErrClaimIsolationUnavailable
 	}

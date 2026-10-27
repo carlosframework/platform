@@ -1,0 +1,4 @@
+flat, none planted: false
+flat, bots.example.com-sidecar.env planted: true
+nested, none planted: false
+nested, h.example.com-sidecar.env planted: true

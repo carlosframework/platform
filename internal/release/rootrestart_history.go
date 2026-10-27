@@ -250,6 +250,8 @@ func (h *RootRestarts) Observe(b RestartBinding, in RestartSnapshot) (*RestartIn
 			yes, known := q.Scope.Selects(registry.Route{Host: target.Host, Environment: target.Environment})
 			selected = selected || (known && yes)
 		}
+		// Left on Hibernate: a resident is not asleep, so it is a restart
+		// target like any awake row.
 		if selected && !target.Hibernate {
 			p.Targets = append(p.Targets, RestartProgress{Target: target})
 		}

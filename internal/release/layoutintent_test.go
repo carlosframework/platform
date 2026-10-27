@@ -6,6 +6,7 @@ package release
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -127,6 +128,49 @@ func TestLayoutFloorIsTheFirstReleaseWhereNestedRowsWake(t *testing.T) {
 		if got := BelowFloor(v, LayoutFloor); got != below {
 			t.Errorf("BelowFloor(%q, LayoutFloor) = %v, want %v", v, got, below)
 		}
+	}
+}
+
+// TestRootfsLifecycleFloorIsPinned pins the first release that runs rootfs
+// instances' lifecycle (rootfs apps Plan 3, Group A). Plan 2's releases
+// (v0.28.17 on) already ship the rootfs unit templates, so the box-side
+// floor (host/systemapply.go) judges by version alone. The latest tag at the time of writing is v0.28.25, and releases
+// were still being cut from a main without Group A, so the floor is a
+// minor bump: the first release cut from a main that contains Group A MUST
+// be v0.29.0, and no release without Group A may be numbered v0.29.0 or
+// later. Moving the constant means re-checking the tags, not editing this
+// test to match.
+func TestRootfsLifecycleFloorIsPinned(t *testing.T) {
+	if RootfsLifecycleFloor != (SemVer{Major: 0, Minor: 29, Patch: 0}) {
+		t.Fatalf("RootfsLifecycleFloor = %+v, want v0.29.0 (the first release carrying Plan 3's Group A)", RootfsLifecycleFloor)
+	}
+	for v, below := range map[string]bool{"v0.28.17": true, "v0.28.25": true, "v0.28.99": true, "v0.29.0": false, "v1.0.0": false, "dev": false} {
+		if got := BelowFloor(v, RootfsLifecycleFloor); got != below {
+			t.Errorf("BelowFloor(%q, RootfsLifecycleFloor) = %v, want %v", v, got, below)
+		}
+	}
+}
+
+// RootfsFloorAllows is the box-side rule by version alone (Task 15 round
+// 3): a box below the floor, or whose own version does not parse, installs
+// anything; one at or above it only a parseable candidate at or above it.
+func TestRootfsFloorAllows(t *testing.T) {
+	for _, c := range []struct {
+		installed, candidate string
+		want                 bool
+	}{
+		{"v0.28.24", "v0.28.25", true}, {"v0.28.25", "abc123", true}, {"dev", "v0.20.0", true}, {"", "v0.20.0", true},
+		{"v0.29.0", "v0.29.0", true}, {"v0.29.0", "v0.30.1", true}, {"v0.31.0", "v0.29.0", true},
+		{"v0.29.0", "v0.28.25", false}, {"v0.29.0", "v0.28.99", false}, {"v1.0.0", "v0.28.0", false},
+		{"v0.29.0", "abc123", false}, {"v0.29.0", "", false}, {"0.29.0", "v0.29", false},
+	} {
+		if got := RootfsFloorAllows(c.installed, c.candidate); got != c.want {
+			t.Errorf("RootfsFloorAllows(%q, %q) = %v, want %v", c.installed, c.candidate, got, c.want)
+		}
+	}
+	// The flag's help names the floor it overrides.
+	if !strings.Contains(RootfsFloorOverrideUsage, "v"+RootfsLifecycleFloor.String()) {
+		t.Errorf("RootfsFloorOverrideUsage %q does not name v%s", RootfsFloorOverrideUsage, RootfsLifecycleFloor)
 	}
 }
 

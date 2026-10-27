@@ -16,6 +16,7 @@ func allWords() map[string]string {
 		"EventStagingRefused": EventStagingRefused, "EventBounceInstance": EventBounceInstance,
 		"EventBounceSidecar": EventBounceSidecar, "StateHeld": StateHeld, "StateRollingOut": StateRollingOut,
 		"StateAsleep": StateAsleep, "StateConfigPending": StateConfigPending, "reasonUnknown": reasonUnknown,
+		"EventRootfsRefused": EventRootfsRefused, "RootfsRefusedUnarmed": RootfsRefusedUnarmed,
 	}
 	for k, v := range causes {
 		out["cause "+k] = v
@@ -48,7 +49,7 @@ func TestVerbsAreWhereTheCallersPutThem(t *testing.T) {
 		"EventCohortHalted": 3, "EventFallbackServed": 2, "EventConfigPending": 2,
 		"EventStagingRefused": 1, "EventBounceInstance": 1, "EventBounceSidecar": 1,
 		"StateHeld": 1, "StateRollingOut": 0, "StateAsleep": 1, "StateConfigPending": 0, "reasonUnknown": 1,
-		"unavailableUnknown": 1,
+		"unavailableUnknown": 1, "EventRootfsRefused": 1, "RootfsRefusedUnarmed": 0,
 	} {
 		s := words[name]
 		if strings.Count(s, "%s") != want || strings.Count(s, "%") != want {

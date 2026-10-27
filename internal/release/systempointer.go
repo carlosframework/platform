@@ -29,6 +29,13 @@ type SystemPointer struct {
 	Spread         string          `json:"spread"`
 	PromotedAt     time.Time       `json:"promoted_at"` // of THIS write; the box's replay guard reads only this
 	Audit          []Promotion     `json:"audit,omitempty"`
+	// AllowBelowRootfsFloor records that THIS write moved the channel below
+	// RootfsLifecycleFloor on the operator's override (`carlos system
+	// update` or `rollback` --allow-below-rootfs-floor). The console judges
+	// the floor before it reserves or writes (console/rootfsfloor.go); the
+	// flag is signed so a held activation's override can be compared with a
+	// retry's. Boxes do not read it. Every later write starts without it.
+	AllowBelowRootfsFloor bool `json:"allow_below_rootfs_floor,omitempty"`
 }
 
 // SystemRelease is everything a box needs to install one version. It travels
@@ -250,38 +257,55 @@ func GetSystemPointer(ctx context.Context, s Store, pub ed25519.PublicKey, compo
 type SystemPromoteOptions struct {
 	Actor  string
 	Spread time.Duration // 0 = hotfix, every box at once; unset in the CLI means the default
+	// AllowBelowRootfsFloor is the operator's rootfs floor override; it is
+	// part of an activation request's identity and is signed onto the
+	// pointer (SystemPointer.AllowBelowRootfsFloor).
+	AllowBelowRootfsFloor bool
 }
 
 // PromoteSystem writes the pointer for one channel, CAS-guarded. The
 // outgoing release goes whole into History unless it is the same version
 // (a re-promote of the running version is a no-op for boxes and must not
-// push that version into its own history).
-func PromoteSystem(ctx context.Context, s Store, sg Signer, component, channel string, rel SystemRelease, o SystemPromoteOptions) (*SystemPointer, error) {
-	prepared, err := PrepareSystemPromotion(ctx, s, sg, component, channel, rel, o, "")
+// push that version into its own history). expectedETag, when given, is
+// the ETag of the pointer snapshot the caller judged, as in
+// PrepareSystemPromotion.
+func PromoteSystem(ctx context.Context, s Store, sg Signer, component, channel string, rel SystemRelease, o SystemPromoteOptions, expectedETag ...string) (*SystemPointer, error) {
+	prepared, err := PrepareSystemPromotion(ctx, s, sg, component, channel, rel, o, "", expectedETag...)
 	if err != nil {
 		return nil, err
 	}
 	return PublishSystemPublication(ctx, s, sg.verifyPub(), prepared)
 }
 
-func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, channel string, rel SystemRelease, o SystemPromoteOptions, id string) (SystemPublication, error) {
+// PrepareSystemPromotion signs the pointer that moves channel to rel over
+// the one it reads now. expectedETag, when given, binds the preparation to
+// the pointer snapshot the caller judged (the console's rootfs floor check;
+// "" means no pointer): a pointer that moved since is ErrCASConflict, never
+// a publication over a state nobody checked (whole-branch review P1-3).
+func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, channel string, rel SystemRelease, o SystemPromoteOptions, id string, expectedETag ...string) (SystemPublication, error) {
 	key := SystemPointerKey(component, channel)
 	var old *SystemPointer
 	body, etag, err := s.Get(ctx, key)
 	switch {
 	case err == nil:
+	case errors.Is(err, os.ErrNotExist):
+		body, etag = nil, ""
+	default:
+		return SystemPublication{}, err
+	}
+	if len(expectedETag) > 1 || (len(expectedETag) == 1 && etag != expectedETag[0]) {
+		return SystemPublication{}, ErrCASConflict
+	}
+	if body != nil {
 		if old, err = verifySystemPointer(sg.verifyPub(), body, component, channel); err != nil {
 			return SystemPublication{}, err
 		}
-	case errors.Is(err, os.ErrNotExist):
-		etag = ""
-	default:
-		return SystemPublication{}, err
 	}
 	if old != nil && old.CancellationID != "" && old.Current.Version == "" {
 		old = nil
 	}
-	next := &SystemPointer{ActivationID: id, Component: component, Channel: channel, Current: rel, Spread: o.Spread.String()}
+	next := &SystemPointer{ActivationID: id, Component: component, Channel: channel, Current: rel, Spread: o.Spread.String(),
+		AllowBelowRootfsFloor: o.AllowBelowRootfsFloor}
 	if rel.ReleasedAt.IsZero() {
 		next.Current.ReleasedAt = time.Now().UTC().Truncate(time.Second)
 	}
@@ -308,16 +332,20 @@ func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, 
 // back another one", and repeating it walks the history down.
 //
 // It writes a NEW pointer — new PromotedAt — so every box's replay guard
-// sees a promote, not a replay.
-func RollbackSystem(ctx context.Context, s Store, sg Signer, component, channel, actor string, expectedETag ...string) (*SystemPointer, error) {
-	prepared, err := PrepareSystemRollback(ctx, s, sg, component, channel, actor, "", expectedETag...)
+// sees a promote, not a replay. o carries the actor and the rootfs floor
+// override, which is signed onto the pointer as on every other path
+// (whole-branch review P2-4).
+func RollbackSystem(ctx context.Context, s Store, sg Signer, component, channel string, o SystemPromoteOptions, expectedETag ...string) (*SystemPointer, error) {
+	prepared, err := PrepareSystemRollback(ctx, s, sg, component, channel, o, "", expectedETag...)
 	if err != nil {
 		return nil, err
 	}
 	return PublishSystemPublication(ctx, s, sg.verifyPub(), prepared)
 }
 
-func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, channel, actor, id string, expectedETag ...string) (SystemPublication, error) {
+// PrepareSystemRollback takes the actor and the rootfs floor override from
+// o; the rollback keeps the old pointer's spread.
+func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, channel string, o SystemPromoteOptions, id string, expectedETag ...string) (SystemPublication, error) {
 	key := SystemPointerKey(component, channel)
 	body, etag, err := s.Get(ctx, key)
 	if err != nil {
@@ -336,7 +364,8 @@ func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, c
 	next := &SystemPointer{ActivationID: id,
 		Component: component, Channel: channel,
 		Current: old.History[0], History: old.History[1:], Spread: old.Spread,
-		Audit: prependCapped(Promotion{Version: old.History[0].Version, From: old.Current.Version, To: channel, Actor: actor, At: time.Now().UTC()}, old.Audit, auditMax),
+		Audit:                 prependCapped(Promotion{Version: old.History[0].Version, From: old.Current.Version, To: channel, Actor: o.Actor, At: time.Now().UTC()}, old.Audit, auditMax),
+		AllowBelowRootfsFloor: o.AllowBelowRootfsFloor,
 	}
 	wrapper, err := signSystemPointer(sg, next)
 	if err != nil {

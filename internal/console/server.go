@@ -687,6 +687,17 @@ type Config struct {
 	// zone that one person owns, and the reserved rules refused ordinary
 	// names there. See deniedDomains.
 	ReservePlatformDomains bool
+	// DeploymentSingleTenant (CARLOS_DEPLOYMENT_SINGLE_TENANT) is the
+	// operator's declaration that every box of this deployment belongs to
+	// one customer (rootfs apps spec §5.7). With it set, a rootfs app may
+	// run on any box, not only on a fleet box of its own account. Each box
+	// reads the same variable from its host.env and decides for itself;
+	// the console's reading only words a clear refusal, so the operator
+	// sets it on the console and on every box together. Operator-only: no
+	// door reads or writes it except through rootfsPlacementRefusal and
+	// rootfsOnOwnBoxes. cmd/console parses it exactly as the box does
+	// ("", "0" or "1", no trimming) and stops at boot on anything else.
+	DeploymentSingleTenant bool
 	// MovesEnabled is the Phase 1 moves switch (moves.Enabled, from
 	// CARLOS_MOVES_PHASE1). Off, the console behaves exactly as it did
 	// before Phase 1: the legacy move door answers and nothing new is

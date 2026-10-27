@@ -705,12 +705,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Claims: claims.Writes.Enabled,
 			Sweep: func(ctx context.Context) error {
 				sw, err := eb.Control.Sweep(ctx)
-				if err != nil {
-					log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers)", err)
-				} else if len(sw.Units) > 0 {
-					log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
-				}
-				return err
+				return startupSwept(sw, err, svc)
 			},
 			Recover: func(ctx context.Context, swept bool) *layout.Pass {
 				seedSweptAtStart.Store(swept)
@@ -4631,6 +4626,8 @@ func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), tryR
 func makeStartRoute(reg *registry.Registry, startUnit func(unit string) error) func(host string) error {
 	return func(host string) error {
 		rt, err := reg.Get(host)
+		// Left on Hibernate: unit-only (rt.Unit == "" returns first for an
+		// exec row, a resident rootfs instance included).
 		if err != nil || rt == nil || rt.Hibernate || rt.Unit == "" {
 			return nil
 		}

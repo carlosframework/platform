@@ -99,6 +99,7 @@ func (s *Server) newInstanceFetcher(client *http.Client, scheme string) *instanc
 // renders the same as "not reporting".
 func (f *instanceFetcher) Report(ctx context.Context, routes []RouteView) *InstanceReport {
 	for _, rt := range routes {
+		// Left on Hibernate: display, and a resident reads as running, which is true.
 		if rt.Host == "" || rt.Kind == "static" || rt.Kind == "sidecar" || rt.Status != "ready" || rt.Hibernate {
 			continue
 		}

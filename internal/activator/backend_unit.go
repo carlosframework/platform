@@ -333,6 +333,44 @@ func (b *SplitBackend) SeedPlaced(ctx context.Context, rt registry.Route, rep Re
 	}
 	return nil
 }
+
+// rootfsStartable forwards the early rootfs gates (Plan 3 Task 7) to the
+// exec side, which answers its rootfsGates. A unit-backed row, or an exec
+// side without the gates, is refused: there is no unchecked path, and an
+// interface only ExecBackend implements would otherwise be invisible here
+// (Astra R1 4).
+func (b *SplitBackend) rootfsStartable(ctx context.Context, rt registry.Route) error {
+	if rt.Backing != registry.BackingUnit {
+		if s, ok := b.Exec.(rootfsStartable); ok {
+			return s.rootfsStartable(ctx, rt)
+		}
+	}
+	return refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoRootfsControl))
+}
+
+// PlaceRootfsDB forwards a rootfs first boot's database (D7) to the exec
+// side. A unit-backed row, or an exec side without it, is errNoRootfsDB.
+func (b *SplitBackend) PlaceRootfsDB(ctx context.Context, rt registry.Route) error {
+	if rt.Backing != registry.BackingUnit {
+		if p, ok := b.Exec.(rootfsDBPlacer); ok {
+			return p.PlaceRootfsDB(ctx, rt)
+		}
+	}
+	return fmt.Errorf("%s: %w", rt.Host, errNoRootfsDB)
+}
+
+// Processes forwards a rootfs build's declared processes (Task D) to the
+// exec side. A unit-backed row, or an exec side that cannot read them, is
+// refused like rootfsStartable (Astra R1 4).
+func (b *SplitBackend) Processes(rt registry.Route, id release.StagedIdentity) (map[string]release.Process, error) {
+	if rt.Backing != registry.BackingUnit {
+		if r, ok := b.Exec.(ProcessReader); ok {
+			return r.Processes(rt, id)
+		}
+	}
+	return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoRootfsControl))
+}
+
 func (b *SplitBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	return b.pick(rt).Restore(ctx, rt)
 }

@@ -567,6 +567,12 @@ func serve() {
 	// D13): applied after the literal so a test can prove it reaches the
 	// config (applyMovesSwitch).
 	applyMovesSwitch(&cfg, os.Getenv)
+	// The single-tenant declaration (CARLOS_DEPLOYMENT_SINGLE_TENANT, rootfs
+	// spec §5.7). A value the boxes would read differently stops the console
+	// here rather than let it allow creates every box refuses.
+	if err := applySingleTenant(&cfg, os.Getenv); err != nil {
+		log.Fatal(err)
+	}
 	if cfg.HostClaim {
 		cfg.WakeRetryReset = console.NewProductionWakeRetryReset()
 	}
@@ -646,6 +652,17 @@ func serve() {
 	if err := srv.ConfigureClaimRuntime(context.Background()); err != nil {
 		log.Fatalf("console: claim recovery: %v", err)
 	}
+	// The fleet owner record backfill (rootfs apps Plan 4 D7): once per
+	// start, every fleet's accounts/<acct>/fleets/<fleet>.json, create-only,
+	// so fleets made before the create door wrote it can run rootfs apps.
+	// Started after ConfigureClaimRuntime, which swaps cfg.Releases for its
+	// boundary, so the goroutine never races that swap. Bounded, and it
+	// never holds up serving; a no-op with no store or registry.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		srv.RunFleetOwnerBackfill(ctx)
+	}()
 	// The alert watcher polls alerts/boxes/*.json every minute and keymails
 	// operators on each fire/clear (internal/console/alertwatch.go). Started
 	// here rather than in NewServer so constructing a Server — which every
@@ -1768,6 +1785,37 @@ func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView) {
 // exactly as main does today.
 func applyMovesSwitch(cfg *console.Config, getenv func(string) string) {
 	cfg.MovesEnabled = moves.Enabled(getenv)
+}
+
+// singleTenantEnv is the operator's one-customer declaration (rootfs apps
+// spec §5.7). Every box reads the same variable from its host.env
+// (internal/host singleTenant).
+const singleTenantEnv = "CARLOS_DEPLOYMENT_SINGLE_TENANT"
+
+// parseSingleTenant reads the setting exactly as the box does (Plan 4 D6):
+// "1" is on, "" and "0" are off. There is no trimming. The box reads any
+// other value, " 1 " included, as off, so the console refuses it rather
+// than run with a reading some box disagrees with.
+func parseSingleTenant(v string) (bool, error) {
+	switch v {
+	case "1":
+		return true, nil
+	case "", "0":
+		return false, nil
+	}
+	return false, fmt.Errorf("console: %s %q: want 0 or 1", singleTenantEnv, v)
+}
+
+// applySingleTenant sets console.Config.DeploymentSingleTenant from
+// singleTenantEnv. On an error the field is left as it was and serve()
+// stops.
+func applySingleTenant(cfg *console.Config, getenv func(string) string) error {
+	on, err := parseSingleTenant(getenv(singleTenantEnv))
+	if err != nil {
+		return err
+	}
+	cfg.DeploymentSingleTenant = on
+	return nil
 }
 
 // armMovesPaging arms alerting's sinks from CARLOS_ALERT_WEBHOOK and

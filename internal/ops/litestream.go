@@ -353,7 +353,12 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string, fenced func(hos
 			}
 			continue
 		}
-		if r.Hibernate && r.DBPath != "" {
+		// The activator replicates every row it leases: hibernating rows,
+		// binary sidecars included, and every instance with a runtime,
+		// awake or asleep (Route.ActivatorLeased). Never ActivatorOwned,
+		// which is instance-only and would hand a hibernating sidecar's
+		// database to this pass beside the activator's [Astra R1 1].
+		if r.ActivatorLeased() && r.DBPath != "" {
 			hibernating[filepath.Clean(r.DBPath)] = true
 		}
 	}

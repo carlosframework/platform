@@ -49,6 +49,9 @@ type fakeRep struct {
 	err    error
 	closed bool
 	closes int
+	// syncs counts SyncAndWait calls (a first upload asked for: SeedPlaced,
+	// Plan 3 Task 7's placeholder).
+	syncs int
 	// b, when set, is bumped on Close. production's Rep.Close "does the
 	// final checkpoint/sync and releases the lease" (Rep's doc comment), so
 	// a successful Close is the fake's equivalent of the lease coming free
@@ -263,7 +266,11 @@ func (l *fakeLease) Replicate(_ context.Context, _ string, syncInterval time.Dur
 	if l.b != nil {
 		l.b.mu.Lock()
 		l.b.syncIntervals = append(l.b.syncIntervals, syncInterval)
+		wrap := l.b.repWrap
 		l.b.mu.Unlock()
+		if wrap != nil {
+			return wrap(l.rep), nil
+		}
 	}
 	return l.rep, nil
 }
@@ -504,6 +511,23 @@ type fakeBackend struct {
 	// ident is the identity capability (settings spec §4.2, Task 5c),
 	// opted into per test (wakeidentity_test.go). Guarded by mu.
 	ident identityFake
+
+	// Rootfs apps Plan 3 Task 7 (rootfs_gate_test.go). startable is the
+	// backend's early rootfs gates' answer (nil passes) and startableAsks
+	// counts them per host; placeholders counts PlaceRootfsDB calls, which
+	// answer placeErr.
+	startable     func(ctx context.Context, rt registry.Route) error
+	startableAsks map[string]int
+	placeholders  int
+	placeErr      error
+	// marker is the first-boot marker capability (rootfsmarker_test.go):
+	// the bucket's markers and this box's pending first boots, in memory.
+	// Guarded by mu.
+	marker fakeMarker
+
+	// repWrap, when set, wraps the replica each lease's Replicate hands
+	// back (Plan 3 Task 8: a replica with the lease's own loss signal).
+	repWrap func(*fakeRep) Rep
 }
 
 // Layout is fakeBackend's Classifier implementation, always present so
@@ -7060,7 +7084,7 @@ func TestEmptyHostDispatch(t *testing.T) {
 func TestEmptyHostWithNoCgroupKillIsTheLeaderOnlyProof(t *testing.T) {
 	eb := testExecBackend(t)
 	opened := 0
-	eb.openHostCleanup = func(string) (*cgroup.Cleanup, error) {
+	eb.openHostCleanup = func(string) (hostCleanup, error) {
 		opened++
 		return nil, fmt.Errorf("%w: open cgroup.kill: no such file or directory", cgroup.ErrNoKill)
 	}

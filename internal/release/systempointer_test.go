@@ -69,7 +69,7 @@ func TestSystemPromoteKeepsWholeReleaseInHistoryAndRollbackRestoresIt(t *testing
 		t.Fatalf("history must carry the whole release: %+v", p.History)
 	}
 	time.Sleep(1100 * time.Millisecond)
-	rb, err := RollbackSystem(ctx, s, sg, "router", "canary", "paul")
+	rb, err := RollbackSystem(ctx, s, sg, "router", "canary", SystemPromoteOptions{Actor: "paul"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestSystemPromoteKeepsWholeReleaseInHistoryAndRollbackRestoresIt(t *testing
 	if len(rb.History) != 0 {
 		t.Fatalf("history after rollback = %+v", rb.History)
 	}
-	if _, err := RollbackSystem(ctx, s, sg, "router", "canary", "paul"); !errors.Is(err, ErrNoSystemHistory) {
+	if _, err := RollbackSystem(ctx, s, sg, "router", "canary", SystemPromoteOptions{Actor: "paul"}); !errors.Is(err, ErrNoSystemHistory) {
 		t.Fatalf("second rollback err = %v", err)
 	}
 }
@@ -209,4 +209,69 @@ type conflictingStore struct{ Store }
 
 func (c conflictingStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	return "", ErrCASConflict
+}
+
+// The rootfs floor override rides one pointer write (Task 15 round 3): it
+// survives signing and verification, and the next promote, or a rollback,
+// starts without it.
+func TestSystemPointerCarriesTheRootfsFloorOverrideForOneWrite(t *testing.T) {
+	priv, pub := testKeys(t)
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if _, err := PromoteSystem(ctx, s, RootSigner(priv), SystemComponentRouter, "stable", testSystemRelease("v0.29.0"), SystemPromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PromoteSystem(ctx, s, RootSigner(priv), SystemComponentRouter, "stable", testSystemRelease("v0.28.25"),
+		SystemPromoteOptions{AllowBelowRootfsFloor: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable")
+	if err != nil || !got.AllowBelowRootfsFloor {
+		t.Fatalf("the verified pointer lost the override: %+v, %v", got, err)
+	}
+	if _, err := RollbackSystem(ctx, s, RootSigner(priv), SystemComponentRouter, "stable", SystemPromoteOptions{Actor: "paul"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable"); err != nil || got.AllowBelowRootfsFloor {
+		t.Fatalf("a rollback kept the override: %+v, %v", got, err)
+	}
+	if _, err := PromoteSystem(ctx, s, RootSigner(priv), SystemComponentRouter, "stable", testSystemRelease("v0.28.25"), SystemPromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable"); err != nil || got.AllowBelowRootfsFloor {
+		t.Fatalf("a later promote kept the override: %+v, %v", got, err)
+	}
+}
+
+// [Whole-branch review P1-3, P2-4] A promotion bound to the snapshot its
+// caller judged refuses a pointer that moved since ("" names no pointer),
+// and a rollback signs the override it is given.
+func TestSystemPromotionBindsTheExpectedETag(t *testing.T) {
+	priv, pub := testKeys(t)
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	sg := RootSigner(priv)
+	if _, err := PromoteSystem(ctx, s, sg, "router", "stable", testSystemRelease("v0.28.20"), SystemPromoteOptions{}, ""); err != nil {
+		t.Fatalf("a first promotion expecting no pointer: %v", err)
+	}
+	_, judged, err := GetSystemPointer(ctx, s, pub, "router", "stable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PromoteSystem(ctx, s, sg, "router", "stable", testSystemRelease("v0.29.0"), SystemPromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{judged, ""} {
+		if _, err := PromoteSystem(ctx, s, sg, "router", "stable", testSystemRelease("v0.28.25"), SystemPromoteOptions{}, expected); !errors.Is(err, ErrCASConflict) {
+			t.Fatalf("a promotion expecting %q over a moved pointer = %v, want ErrCASConflict", expected, err)
+		}
+	}
+	got, current, err := GetSystemPointer(ctx, s, pub, "router", "stable")
+	if err != nil || got.Current.Version != "v0.29.0" {
+		t.Fatalf("the pointer moved: %+v, %v", got, err)
+	}
+	p, err := RollbackSystem(ctx, s, sg, "router", "stable", SystemPromoteOptions{Actor: "paul", AllowBelowRootfsFloor: true}, current)
+	if err != nil || p.Current.Version != "v0.28.20" || !p.AllowBelowRootfsFloor {
+		t.Fatalf("the rollback with the override = %+v, %v", p, err)
+	}
 }

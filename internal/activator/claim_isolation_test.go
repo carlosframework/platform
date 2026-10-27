@@ -48,17 +48,3 @@ func TestClaimRoleLaunchRefusesWithoutIsolatedRoot(t *testing.T) {
 		})
 	}
 }
-
-func TestClaimSpawnDisabledKeepsLegacyBuild(t *testing.T) {
-	calls, builds := 0, 0
-	dir := t.TempDir()
-	cmd, prepared, err := spawnClaimedBefore(t.Context(), false, nil, "tenant.test", cgroup.TierDefault, claimSpawnWork{true, &calls}, hostwrite.Identity{}, func() *exec.Cmd {
-		builds++
-		cmd := exec.Command(filepath.Join(dir, "absent-executable"))
-		cmd.Dir, cmd.Env = dir, []string{}
-		return cmd
-	}, func() error { t.Fatal("disabled helper invoked claim callback"); return nil })
-	if builds != 1 || calls != 0 || cmd == nil || prepared != nil || !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy dispatch changed: builds=%d guards=%d cmd=%v prepared=%v err=%v", builds, calls, cmd, prepared, err)
-	}
-}

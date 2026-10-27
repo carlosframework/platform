@@ -154,8 +154,9 @@ func (e *policyEntry) lastOrHold() AppPolicy {
 }
 
 // Managed reports whether rt is an activator-managed exec route this
-// scheduler moves: a hibernating exec instance or a native sidecar of a known
-// app. Named-unit routes keep root's adoption and its privileged restart
+// scheduler moves: an exec instance the activator owns (hibernating, or with
+// a runtime: a resident rootfs instance, registry.Route.ActivatorOwned) or a
+// native sidecar of a known app. Named-unit routes keep root's adoption and its privileged restart
 // (spec §13), unit-backed routes belong to systemd, and platform routes are
 // never adopted.
 func Managed(rt registry.Route) bool {
@@ -165,7 +166,7 @@ func Managed(rt registry.Route) bool {
 	if rt.IsSidecar() {
 		return release.SidecarAdoptable(rt)
 	}
-	return release.Adoptable(rt) && rt.Hibernate
+	return release.Adoptable(rt) && rt.ActivatorOwned()
 }
 
 // Restrictable reports whether the failure book can restrict rt: Managed,

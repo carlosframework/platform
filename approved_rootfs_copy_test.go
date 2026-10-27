@@ -21,7 +21,7 @@ import (
 const rootfsCopyRecordPath = "docs/superpowers/plans/2026-10-24-rootfs-apps-copy.md"
 
 // Canonical ids only: two digits from C01 to C99, three digits from C100
-// (Plan 4 runs to RFS-4-C138). No leading zero on a three-digit id, no C00.
+// (Plan 4 runs to RFS-4-C140). No leading zero on a three-digit id, no C00.
 var rootfsCopyIDPattern = regexp.MustCompile(`^RFS-[1-6]-C(0[1-9]|[1-9][0-9]{1,2})$`)
 
 // rootfsCopyIDs is the deck's inventory, pinned as a literal list in the
@@ -66,7 +66,8 @@ var rootfsCopyIDs = []string{
 	"RFS-3-C17", "RFS-3-C18", "RFS-3-C19", "RFS-3-C20",
 	"RFS-3-C21", "RFS-3-C22", "RFS-3-C23", "RFS-3-C24",
 	"RFS-3-C25", "RFS-3-C26", "RFS-3-C27", "RFS-3-C28",
-	"RFS-3-C29",
+	"RFS-3-C29", "RFS-3-C30", "RFS-3-C31", "RFS-3-C32",
+	"RFS-3-C33", "RFS-3-C34",
 	// Plan 4
 	"RFS-4-C01", "RFS-4-C02", "RFS-4-C03", "RFS-4-C04",
 	"RFS-4-C05", "RFS-4-C06", "RFS-4-C07", "RFS-4-C08",
@@ -103,6 +104,8 @@ var rootfsCopyIDs = []string{
 	"RFS-4-C129", "RFS-4-C130", "RFS-4-C131", "RFS-4-C132",
 	"RFS-4-C133", "RFS-4-C134", "RFS-4-C135", "RFS-4-C136",
 	"RFS-4-C137", "RFS-4-C138",
+	// Whole-branch review round 2: the mixed-version refusals
+	"RFS-4-C139", "RFS-4-C140",
 	// Plan 5
 	"RFS-5-C01", "RFS-5-C02", "RFS-5-C03", "RFS-5-C04",
 	"RFS-5-C05", "RFS-5-C06", "RFS-5-C07", "RFS-5-C08",
@@ -136,9 +139,11 @@ var rootfsCopyIDs = []string{
 
 // rootfsCopyStruck is every id the deck marks struck, pinned, so a row can
 // neither become struck nor stop being struck without this list changing in
-// the same commit. Empty at Task 1: RFS-1-C15 and RFS-3-C28 are live until
-// Plan 5 Task 2a and Plan 6 Task 16 strike them.
-var rootfsCopyStruck = []string{}
+// the same commit. RFS-3-C13 was struck by the Plan 3 pre-flight (row 3.1,
+// claims shelved), RFS-3-C25 by Paul's Task 15 round 3 ruling (the floor
+// refuses by version). RFS-1-C15 and RFS-3-C28 are live until Plan 5 Task 2a
+// and Plan 6 Task 16 strike them.
+var rootfsCopyStruck = []string{"RFS-3-C13", "RFS-3-C25"}
 
 // rootfsCopyStatuses are the statuses the deck may carry. struck is the
 // rootfs deck's own: a struck row is never reviewed, never built and never
@@ -179,6 +184,32 @@ var rootfsCopyBuilt = []string{
 	"RFS-2-C01", "RFS-2-C02", "RFS-2-C03", "RFS-2-C04", "RFS-2-C05", "RFS-2-C06", "RFS-2-C11", "RFS-2-C12",
 	// Plan 2 Task 9: the agent's rootfs start (internal/activator/rootfs.go)
 	"RFS-2-C09",
+	// Plan 3 Task 7: the rootfs refusal event and its unarmed reason
+	// (internal/rolloutwords/words.go), the served-never-empty reason
+	// (internal/activator/rootfs_service.go)
+	"RFS-3-C12", "RFS-3-C14", "RFS-3-C15",
+	// Plan 3 Task 8: the resident restart event (internal/rolloutwords/words.go)
+	// and the resident backoff's 503 body (internal/activator/activator.go)
+	"RFS-3-C11", "RFS-3-C16",
+	// Plan 3 Task 13: the move doors and carlos apps place refuse rootfs
+	// instances (internal/console/seedmove.go)
+	"RFS-3-C23", "RFS-3-C24",
+	// Plan 3 Task 15: the rootfs floor at the console (internal/console/rootfsfloor.go),
+	// the override's help (internal/release/layoutintent.go) and a hand-run
+	// apply's refusal and warning (internal/host/systemapply.go)
+	"RFS-3-C30", "RFS-3-C31", "RFS-3-C32", "RFS-3-C33", "RFS-3-C34",
+	// Plan 4 Task 2: what the creating release says, and where a rootfs row
+	// may run (internal/console/rootfs.go)
+	"RFS-4-C01", "RFS-4-C02", "RFS-4-C05", "RFS-4-C06", "RFS-4-C07", "RFS-4-C08",
+	// Plan 4 Task 3: instance create refuses a seeded or replica rootfs
+	// instance (internal/console/rootfs.go)
+	"RFS-4-C09", "RFS-4-C10",
+	// Plan 4 Task 5: the first rootfs release of an app with binary
+	// instances (internal/console/rootfs.go)
+	"RFS-4-C11",
+	// Whole-branch review round 2: a placement with a box below the
+	// rootfs floor (internal/console/rootfs.go)
+	"RFS-4-C139", "RFS-4-C140",
 }
 
 func mustParseRootfsRecord(t *testing.T) []copyRow {

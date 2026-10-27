@@ -403,6 +403,10 @@ func armRollout(ctx context.Context, getenv func(string) string, svc *activator.
 		m.Pass(routes)
 	}
 	rolloutMgr.Store(m)
+	// The runtime half of D2 (rootfs apps Plan 3 Task 7): rootfs rows start
+	// only where the scheduler has armed on this boot. Never on a
+	// refuseManaged path, which returns before here.
+	svc.ArmRootfs()
 	log.Printf("agent: overlap swaps armed (%s=overlap)", rollout.SwapEnv)
 	return m
 }

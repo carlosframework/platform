@@ -113,6 +113,7 @@ type sysOps struct {
 func RunSystemApply(args []string) {
 	fs := flag.NewFlagSet("system apply", flag.ExitOnError)
 	recover := fs.Bool("recover", false, "recover an interrupted apply (files only) and exit: the boot and OnFailure unit")
+	allowBelowRootfsFloor := fs.Bool(release.RootfsFloorOverrideFlag, false, release.RootfsFloorOverrideUsage)
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 	if os.Geteuid() != 0 {
@@ -130,6 +131,7 @@ func RunSystemApply(args []string) {
 		rootMoves: rootMovesFloorIdentity, ops: productionSysOps(), openStore: openSystemStore, channel: channel,
 		optDir: release.OptDir(), dataDir: dataDir(), etcDir: "/etc", build: version.Build,
 		platform: runtime.GOOS + "-" + runtime.GOARCH, soak: systemGateSoak,
+		handRun: systemApplyHandRun(os.Getenv), allowBelowRootfsFloor: *allowBelowRootfsFloor,
 	}
 	a.readEnvironment(os.Getenv)
 	a.floorHook = installFloorHook // decided under the apply lock, in Run
@@ -247,14 +249,20 @@ type systemApplier struct {
 	// openRegistry is called only when the candidate predates the instance
 	// layout, to see whether anything on the box is still nested. Nil means
 	// openSystemRegistry over dataDir.
-	openRegistry   func() (*registry.Registry, error)
-	channel        string
-	optDir         string
-	dataDir        string
-	etcDir         string // "/etc" in production; a temp dir in tests
-	build          string // version.Build of THIS process
-	platform       string // "<goos>-<goarch>"; the caller sets it from runtime
-	gateWait, soak time.Duration
+	openRegistry func() (*registry.Registry, error)
+	// handRun is systemApplyHandRun's answer: an operator ran this apply by
+	// hand, outside the system units. Only then does the box judge the
+	// rootfs floor itself (handRunRootfsFloor). allowBelowRootfsFloor is
+	// that run's `--allow-below-rootfs-floor`.
+	handRun               bool
+	allowBelowRootfsFloor bool
+	channel               string
+	optDir                string
+	dataDir               string
+	etcDir                string // "/etc" in production; a temp dir in tests
+	build                 string // version.Build of THIS process
+	platform              string // "<goos>-<goarch>"; the caller sets it from runtime
+	gateWait, soak        time.Duration
 	// claims is CARLOS_HOST_CLAIM, read with hostwrite.Enabled from the
 	// unit's environment (carlos-system-update.service and
 	// carlos-system-recover.service both load host.env). It changes only the
@@ -427,8 +435,21 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 	if err := writeJSONDurable(a.file("seen.json"), seen, 0o644); err != nil {
 		return err
 	}
-	if req.NoOp || p.Current.Version == a.onDiskBuild(ctx) {
+	if req.NoOp {
 		return a.writeResult(req, systemOutcomeNoted, "")
+	}
+	installed := a.onDiskBuild(ctx)
+	if p.Current.Version == installed {
+		return a.writeResult(req, systemOutcomeNoted, "")
+	}
+	// The rootfs floor is the console's (console/rootfsfloor.go): it judges
+	// every promotion before it reserves or publishes, so the agent's path
+	// never refuses a published pointer for it. Only an apply an operator
+	// runs by hand judges it here, and leaves the request as it found it.
+	if a.handRun {
+		if err := a.handRunRootfsFloor(installed, p.Current.Version); err != nil {
+			return err
+		}
 	}
 	// The claim release floor's transaction (Plan 8) first, as on main;
 	// then the moves activation check. Either one refusing refuses; a
@@ -449,6 +470,48 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 		return a.record(req, fmt.Errorf("%w: %v", errSystemRefused, err))
 	}
 	return a.install(ctx, req, p, staged)
+}
+
+// systemApplyHandRun reports whether this apply was run by hand: systemd
+// sets INVOCATION_ID for every unit it runs, carlos-system-update.service
+// (the agent's path) and carlos-system-recover.service included, and an
+// operator's shell does not. It is the one place the two paths split.
+func systemApplyHandRun(getenv func(string) string) bool {
+	return getenv("INVOCATION_ID") == ""
+}
+
+// systemApplyRootfsFloorRefusal (RFS-3-C33) takes the installed release,
+// the floor and the candidate.
+const systemApplyRootfsFloorRefusal = "this box runs %s, so carlos system apply installs only %s or later here, the releases that run rootfs instances. %s is not one. to install it anyway, pass --allow-below-rootfs-floor"
+
+// systemApplyRootfsFloorOverride (RFS-3-C34) takes the candidate, the floor
+// and the candidate again.
+const systemApplyRootfsFloorOverride = "installing %s below %s with --allow-below-rootfs-floor: this box may have rootfs instances that %s cannot run"
+
+// handRunRootfsFloor is the rootfs floor of an apply run by hand (Paul's
+// ruling, Task 15 round 4). A box whose installed release is at or above
+// release.RootfsLifecycleFloor refuses a candidate below it, or one whose
+// version does not parse, whatever rows it has, unless the operator passed
+// --allow-below-rootfs-floor (logged). The refusal is an error for the
+// operator's shell and records no result: the request stays for the
+// agent's path, which the console has already judged, so no activation is
+// ever left unsettled by it. installed is onDiskBuild's answer, the source
+// the update gate reads; when it cannot be read, this process's own build
+// stands in. The gate's automatic rollback and --recover restore .prev
+// through rollback and restoreFiles, which never come here.
+func (a *systemApplier) handRunRootfsFloor(installed, target string) error {
+	if installed == "" {
+		installed = a.build
+	}
+	if release.RootfsFloorAllows(installed, target) {
+		return nil
+	}
+	floor := "v" + release.RootfsLifecycleFloor.String()
+	if a.allowBelowRootfsFloor {
+		a.ops.logf("system apply: "+systemApplyRootfsFloorOverride, target, floor, target)
+		return nil
+	}
+	return fmt.Errorf(systemApplyRootfsFloorRefusal, installed, floor, target)
 }
 
 // waitForLock is --recover's bounded wait for the apply lock: poll

@@ -94,6 +94,22 @@ func (b *SplitBackend) BuildIdentity(rt registry.Route, build string) (release.S
 	return bi.BuildIdentity(rt, build)
 }
 
+// errPartialStagedIdentity refuses a Gen that does not name a whole staged
+// build: no version, no staged path or no digest.
+var errPartialStagedIdentity = errors.New("activator: a generation without its build, staged path and digest names no staged image")
+
+// stagedIdentityOf is g's full staged identity (Astra R1 3): its version,
+// staged path, digest and demand, which the manifest digest check and
+// root's start name. A Gen missing the version, the path or the digest is
+// refused, so nothing downstream runs on a partial identity (genIdentity
+// answers only the version and the path).
+func stagedIdentityOf(g Gen) (release.StagedIdentity, error) {
+	if g.Build == "" || g.StagedPath == "" || g.Digest == "" {
+		return release.StagedIdentity{}, fmt.Errorf("%w (generation %d: build %q, path %q, digest %q)", errPartialStagedIdentity, g.N, g.Build, g.StagedPath, g.Digest)
+	}
+	return release.StagedIdentity{Version: g.Build, StagedPath: g.StagedPath, Digest: g.Digest, Demand: g.Demand}, nil
+}
+
 // stagedExeOf is id as root's control channel names an executable.
 func stagedExeOf(id release.StagedIdentity) *instancectl.StagedExe {
 	return &instancectl.StagedExe{Path: id.StagedPath, Version: id.Version, Digest: id.Digest}

@@ -9,6 +9,7 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -39,7 +40,9 @@ func warnExternalSockets(routes []registry.Route, serving func(socket string) bo
 		if !serving(rt.Socket) {
 			continue
 		}
-		if rt.Hibernate && owns(rt.Host) {
+		// ActivatorLeased, not Hibernate: a resident rootfs instance never
+		// hibernates, and its live socket is the activator's own child.
+		if rt.ActivatorLeased() && owns(rt.Host) {
 			continue // the activator's own child, in whatever state
 		}
 		warned = append(warned, rt)
@@ -80,7 +83,7 @@ func socketServing(socket string) bool {
 func advisorySocketServing(routes []registry.Route, appSocket func(host string) (string, bool), serving func(string) bool) func(string) bool {
 	hostOf := map[string]string{}
 	for _, r := range routes {
-		if r.Kind == "instance" && r.Hibernate && r.Socket != "" && r.Backing != registry.BackingUnit {
+		if r.ActivatorOwned() && r.Socket != "" && r.Backing != registry.BackingUnit {
 			hostOf[r.Socket] = r.Host
 		}
 	}
@@ -118,11 +121,19 @@ func socketAdvisoryLoop(reg *registry.Registry, svc *activator.Service) {
 			serving = advisorySocketServing(routes, svc.AppSocket, socketServing)
 		}
 		for _, rt := range warnExternalSockets(routes, serving, owns) {
-			if rt.Hibernate {
-				log.Printf("agent: route %s is activator-managed (hibernate=1) but its socket %s is served by a process the activator did not spawn — a stray supervisor is squatting the socket and will fight the wake path; find and retire it (see platform issue #17)", rt.Host, rt.Socket)
-			} else {
-				log.Printf("agent: route %s is exec-shaped with hibernate=0 and its socket %s is live — an external process serves it, the activator never engages, and spawn-time config delivery (/data/%s.config.env) never reaches it; retire the external supervisor and set hibernate=1 once the app speaks the activation contract (see platform issue #17)", rt.Host, rt.Socket, rt.Host)
-			}
+			log.Print(socketAdvice(rt))
 		}
 	}
+}
+
+// socketAdvice is the advisory's line for a route warnExternalSockets
+// returned. An activator-managed route (Route.ActivatorLeased: hibernating,
+// or a resident rootfs instance, which never hibernates) gets the
+// stray-supervisor line; only a binary hibernate=0 route gets the "set
+// hibernate=1" advice, which a resident could never take [pf 1.13].
+func socketAdvice(rt registry.Route) string {
+	if rt.ActivatorLeased() {
+		return fmt.Sprintf("agent: route %s is activator-managed (hibernate=1) but its socket %s is served by a process the activator did not spawn — a stray supervisor is squatting the socket and will fight the wake path; find and retire it (see platform issue #17)", rt.Host, rt.Socket)
+	}
+	return fmt.Sprintf("agent: route %s is exec-shaped with hibernate=0 and its socket %s is live — an external process serves it, the activator never engages, and spawn-time config delivery (/data/%s.config.env) never reaches it; retire the external supervisor and set hibernate=1 once the app speaks the activation contract (see platform issue #17)", rt.Host, rt.Socket, rt.Host)
 }

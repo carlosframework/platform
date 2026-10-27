@@ -1,0 +1,13 @@
+{
+  "N": 5,
+  "Socket": "$RUN/g/5/blog.example.com.sock",
+  "Control": "$RUN/g/5/blog.example.com.sock.control",
+  "Build": "v2",
+  "StagedPath": "$OPT/versions/v2/app",
+  "Digest": "",
+  "Demand": "",
+  "Tier": {
+    "MemoryMax": 536870912
+  },
+  "Worker": false
+}

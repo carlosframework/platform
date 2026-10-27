@@ -48,6 +48,15 @@ func TestRemoteRegistryRoundTrip(t *testing.T) {
 	if err != nil || got == nil || got.Version != "v2" || got.PrevVersion != "v1" {
 		t.Fatalf("route = %+v, %v", got, err)
 	}
+	resident := Route{Host: "resident.example.com", Kind: "instance", Socket: "/run/carlos/instances/resident.example.com/app.sock",
+		Runtime: RuntimeRootfsV1, Status: "ready"}
+	if err := r.Upsert(resident); err != nil {
+		t.Fatal(err)
+	}
+	residents, err := r.ResidentInstances()
+	if err != nil || len(residents) != 1 || residents[0].Host != resident.Host || !residents[0].Resident() {
+		t.Fatalf("ResidentInstances = %+v, %v", residents, err)
+	}
 	timer, err := r.UpsertTimerRegistration(Timer{Host: route.Host, Name: "tick", Kind: "cron", Spec: "* * * * *"}, "")
 	if err != nil {
 		t.Fatal(err)

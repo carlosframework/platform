@@ -99,7 +99,7 @@ func TestArmedRootfsGatesRefuseARootfsStartOnASharedBox(t *testing.T) {
 	rf.arm(eb)
 
 	binary := registry.Route{Host: "blog.example.com", Kind: "instance", Hibernate: true}
-	if err := eb.RootfsPlacement(binary); err != nil {
+	if err := eb.RootfsPlacement(context.Background(), binary); err != nil {
 		t.Fatalf("a binary row's placement: %v", err)
 	}
 	if nestedAsked != 0 || len(ctl.list()) != 0 {

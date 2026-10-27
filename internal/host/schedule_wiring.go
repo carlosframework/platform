@@ -373,7 +373,7 @@ type activatorDeliverer struct {
 // managedByGenerations reports whether rt's ticks go through the current
 // generation: generations on, and an activator-managed instance.
 func (d *activatorDeliverer) managedByGenerations(rt registry.Route) bool {
-	return d.svc != nil && d.svc.GenerationsOn() && rt.Kind == "instance" && rt.Hibernate
+	return d.svc != nil && d.svc.GenerationsOn() && rt.ActivatorOwned()
 }
 
 // genProxyFor is the AppSocket proxy for host over the leg's own pools.

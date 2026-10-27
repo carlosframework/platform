@@ -57,12 +57,26 @@ func (in LayoutInputs) sockets(host string) (flat, nested string) {
 
 // ActivatorManaged is the activator's own predicate for a route it owns
 // (activator.go's per-host gate and edge.go's proxy decision): an instance
-// route, hibernate-flagged, with a socket, not unit-backed, not
-// tunnel-served. An unflagged socket route is an externally supervised
-// process and is nobody's to migrate or isolate (design §8.2 step 1).
+// route the activator owns (registry.Route.ActivatorOwned: hibernate-flagged,
+// or with a runtime, a resident rootfs instance included), with a socket,
+// not unit-backed, not tunnel-served. An unflagged binary socket route is an
+// externally supervised process and is nobody's to migrate or isolate
+// (design §8.2 step 1).
 func ActivatorManaged(rt registry.Route) bool {
-	return rt.Kind == "instance" && rt.Hibernate && rt.Socket != "" && rt.Backing == "" && rt.Tunnel == ""
+	return rt.ActivatorOwned() && rt.Socket != "" && rt.Backing == "" && rt.Tunnel == ""
 }
+
+// LayoutExempt is the one predicate of the layout machinery's invariant: a
+// row with a runtime (rootfs-v1, or a runtime this binary does not know) is
+// never the layout pass's. It is minted nested on every box and is never
+// moved, so no layout journal, hold or fence can be the pass's for it: a
+// journal naming it is planted or left by an earlier life on the host
+// name. Classify ignores such a journal for it, and every entry point of
+// internal/layout asks this (through Pass.exempt) before it parses a
+// journal or honours a fence. Fences of other operations (an instance
+// move's cut) are not the layout machinery's and are untouched.
+// TestLayoutMachineryAsksLayoutExemptFirst holds every reader to it.
+func LayoutExempt(rt registry.Route) bool { return rt.Runtime != "" }
 
 // Classifier lets doWake ask a backend for a route's layout before it does
 // anything the layout might forbid: acquiring the lease or restoring a
@@ -75,8 +89,11 @@ type Classifier interface {
 
 // Classify returns the layout and, for anything but flat and nested, the
 // reason a member or operator sees.
+//
+// A row LayoutExempt names is never fenced by a layout journal: the journal
+// is not read for it at all.
 func Classify(rt registry.Route, in LayoutInputs) (Layout, string) {
-	if in.Journal != nil && in.Journal(rt.Host) {
+	if !LayoutExempt(rt) && in.Journal != nil && in.Journal(rt.Host) {
 		return LayoutFenced, "layout migration in flight; see " + provision.LayoutJournalPath(in.DataDir, rt.Host)
 	}
 	if in.Peers != nil {

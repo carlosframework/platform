@@ -307,7 +307,7 @@ func wrapListeningProbe(unitBacked map[string]bool, probe func(string) *bool) fu
 func currentSocketProbe(routes []registry.Route, appSocket func(host string) (string, bool), probe func(string) *bool) func(string) *bool {
 	hostOf := map[string]string{}
 	for _, r := range routes {
-		if r.Kind == "instance" && r.Hibernate && r.Socket != "" && r.Backing != registry.BackingUnit {
+		if r.ActivatorOwned() && r.Socket != "" && r.Backing != registry.BackingUnit {
 			hostOf[r.Socket] = r.Host
 		}
 	}

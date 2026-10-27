@@ -493,6 +493,8 @@ func restartScopeLeg(ctx context.Context, routes []registry.Route, store release
 			if !ok {
 				continue
 			}
+			// Left on Hibernate: a resident is not asleep, so it goes to the
+			// restart callback, a no-op for an exec row; the scheduler moves it.
 			if rt.Hibernate {
 				log.Printf("adopt: narrowed restart for %s/%s: %s is hibernating — left asleep (it execs fresh on its next wake)", k[0], k[1], host)
 				continue

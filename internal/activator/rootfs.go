@@ -124,12 +124,21 @@ func (b *ExecBackend) rootfsControl() (RootfsControl, error) {
 // RootfsOK or RootfsPlacement refuses. It runs before LiveIdentity, so a
 // refused start never materializes the live link (whose hook relays a
 // stage to root), binds a listener, writes a launch file or asks root
-// anything. Every refusal is marked errRootfsRefused.
-func (b *ExecBackend) rootfsGates(rt registry.Route) error {
-	return refuseRootfs(b.rootfsGateCheck(rt))
+// anything. Every refusal is marked errRootfsRefused. ctx bounds the two
+// gates that do I/O (the readiness ask, the owner read): the Service asks
+// them before the lease (rootfsStartable) under its own bound.
+func (b *ExecBackend) rootfsGates(ctx context.Context, rt registry.Route) error {
+	return refuseRootfs(b.rootfsGateCheck(ctx, rt))
 }
 
-func (b *ExecBackend) rootfsGateCheck(rt registry.Route) error {
+// rootfsStartable is the Service's early ask of rootfsGates (Plan 3 Task
+// 7, INV-3): the same gates, before Acquire, Restore and LiveIdentity, so
+// a refused rootfs row takes no lease and materializes nothing.
+func (b *ExecBackend) rootfsStartable(ctx context.Context, rt registry.Route) error {
+	return b.rootfsGates(ctx, rt)
+}
+
+func (b *ExecBackend) rootfsGateCheck(ctx context.Context, rt registry.Route) error {
 	if err := b.nestedReady(rt); err != nil {
 		return err
 	}
@@ -143,13 +152,13 @@ func (b *ExecBackend) rootfsGateCheck(rt registry.Route) error {
 	if b.RootfsOK == nil {
 		return fmt.Errorf("%s: %w: no rootfs probe on this box", rt.Host, errNoRootfsControl)
 	}
-	if err := b.RootfsOK(); err != nil {
+	if err := b.RootfsOK(ctx); err != nil {
 		return fmt.Errorf("%s: refusing to wake a rootfs instance: %w", rt.Host, err)
 	}
 	if b.RootfsPlacement == nil {
 		return fmt.Errorf("%s: %w: no rootfs placement check on this box", rt.Host, errNoRootfsControl)
 	}
-	if err := b.RootfsPlacement(rt); err != nil {
+	if err := b.RootfsPlacement(ctx, rt); err != nil {
 		return fmt.Errorf("%s: %w", rt.Host, err)
 	}
 	if b.Cfg.HostWrites.Enabled {
@@ -164,21 +173,28 @@ func (b *ExecBackend) rootfsGateCheck(rt registry.Route) error {
 // startRootfsFromLive is a rootfs start of what the live link names, once
 // rootfsGates has passed: LiveIdentity (the Materialize hook and its
 // root-stage relay run only now), the box's live exec gate when it has one,
-// the digest checked, then startRootfs.
-func (b *ExecBackend) startRootfsFromLive(ctx context.Context, rt registry.Route, sock string, n uint64) (Proc, string, error) {
+// the digest checked, then startRootfs. A started process comes back with
+// the identity root was asked to run (Astra R1 3), so its generation names
+// the image, not the link; a failure answers the zero identity.
+func (b *ExecBackend) startRootfsFromLive(ctx context.Context, rt registry.Route, sock string, n uint64) (Proc, release.StagedIdentity, error) {
 	id, err := b.LiveIdentity(ctx, rt)
 	if err != nil {
-		return nil, "", err
+		return nil, release.StagedIdentity{}, err
 	}
 	if b.LiveExecGate != nil {
 		if err := b.LiveExecGate(rt, id.Version); err != nil {
-			return nil, "", err
+			return nil, release.StagedIdentity{}, err
 		}
 	}
 	if err := release.VerifyStaged(id); err != nil {
-		return nil, "", fmt.Errorf("%s: not started on %s: %w", rt.Host, id.Version, err)
+		return nil, release.StagedIdentity{}, fmt.Errorf("%s: not started on %s: %w", rt.Host, id.Version, err)
 	}
-	return b.startRootfs(ctx, rt, sock, n, id)
+	proc, ver, err := b.startRootfs(ctx, rt, sock, n, id)
+	if err != nil {
+		return proc, release.StagedIdentity{}, err
+	}
+	id.Version = ver
+	return proc, id, nil
 }
 
 // startRootfsGen is StartGen and StartGenExe for a rootfs row: the gates
@@ -186,8 +202,11 @@ func (b *ExecBackend) startRootfsFromLive(ctx context.Context, rt registry.Route
 // the instance run dir, the sock rootfsVars hands the process) or the
 // canonical one. A nil id is the live link (StartGen); otherwise it is the
 // recorded image, checked against its digest before it is named to root.
+// Either way the started Gen carries the full identity of the image root
+// was asked to run (Astra R1 3), so stagedIdentityOf never refuses a rootfs
+// generation that is running.
 func (b *ExecBackend) startRootfsGen(ctx context.Context, rt registry.Route, n uint64, perGen bool, id *release.StagedIdentity) (Proc, Gen, error) {
-	if err := b.rootfsGates(rt); err != nil {
+	if err := b.rootfsGates(ctx, rt); err != nil {
 		return nil, Gen{}, err
 	}
 	sock := rt.Socket
@@ -196,16 +215,17 @@ func (b *ExecBackend) startRootfsGen(ctx context.Context, rt registry.Route, n u
 	}
 	var (
 		proc Proc
-		ver  string
+		ran  release.StagedIdentity
 		err  error
 	)
 	if id == nil {
-		proc, ver, err = b.startRootfsFromLive(ctx, rt, sock, n)
+		proc, ran, err = b.startRootfsFromLive(ctx, rt, sock, n)
 	} else {
 		if verr := release.VerifyStaged(*id); verr != nil {
 			return nil, Gen{}, fmt.Errorf("%s: not started on %s: %w", rt.Host, id.Version, verr)
 		}
-		proc, ver, err = b.startRootfs(ctx, rt, sock, n, *id)
+		ran = *id
+		proc, ran.Version, err = b.startRootfs(ctx, rt, sock, n, *id)
 	}
 	g := Gen{N: n, Socket: sock, Control: sock + ".control"}
 	if err != nil {
@@ -213,11 +233,50 @@ func (b *ExecBackend) startRootfsGen(ctx context.Context, rt registry.Route, n u
 		// number is what the caller proves it stopped by.
 		return proc, g, err
 	}
-	g.Build = ver
-	if id != nil {
-		g.StagedPath, g.Digest, g.Demand, g.Tier = id.StagedPath, id.Digest, id.Demand, b.GenTier(rt, id.Version)
-	}
+	g.Build, g.StagedPath, g.Digest, g.Demand, g.Tier = ran.Version, ran.StagedPath, ran.Digest, ran.Demand, b.GenTier(rt, ran.Version)
 	return proc, g, nil
+}
+
+// startStagedRootfs is StartStaged for a rootfs row (Task N1): a swap's
+// successor, a hold's pinned build and every planned wake. It keeps
+// StartStaged's contract (Astra R1 2): it returns the generation as soon
+// as its unit runs, and the caller does the one bounded health check
+// (genHealthy, at healthBoundFor), so it never waits for health itself and
+// never goes through startRootfs. In order: g's full staged identity (a
+// swap never starts the live link: a Gen with no staged path or digest is
+// refused), rootfsGates, the image checked against its digest, then
+// spawnRootfs on the generation's own socket. A refusal asks root nothing.
+// The caller's exec gate rides in on ctx (withExecGate) and spawnRootfs
+// asks it right before root is. Errors keep spawnRootfs's contract: a
+// start whose unit may have run says so (startMayHaveRun,
+// genStartUnproven); spawnRootfs hands back no process with an error.
+func (b *ExecBackend) startStagedRootfs(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error) {
+	id, err := stagedIdentityOf(g)
+	if err != nil {
+		return g, nil, refuseRootfs(fmt.Errorf("%s: a staged rootfs start: %w", rt.Host, err))
+	}
+	if err := b.rootfsGates(ctx, rt); err != nil {
+		return g, nil, err
+	}
+	if g.Tier == (cgroup.Limit{}) {
+		g.Tier = b.GenTier(rt, g.Build)
+	}
+	if err := release.VerifyStaged(id); err != nil {
+		return g, nil, fmt.Errorf("%s: not started on %s: %w", rt.Host, id.Version, err)
+	}
+	sock := nestedGenSocketIn(b.pathsFor(rt).runDir, g.N)
+	// g.Tier is the limit the caller chose (a swap keeps the incumbent's
+	// larger tier while a shrink waits for a cold start): root is asked
+	// for exactly that limit (census P1-1), never a recomputed one.
+	up, ver, err := b.spawnRootfs(ctx, rt, sock, g.N, id, g.Tier)
+	if err != nil {
+		if up != nil {
+			return g, up, err
+		}
+		return g, nil, err
+	}
+	g.Socket, g.Control, g.Build = sock, sock+".control", ver
+	return g, up, nil
 }
 
 // startRootfs is Start for a rootfs row after rootfsGates passed: the
@@ -226,7 +285,7 @@ func (b *ExecBackend) startRootfsGen(ctx context.Context, rt registry.Route, n u
 // stops the unit, as startUnitAt does, and carries RFS-2-C09.
 func (b *ExecBackend) startRootfs(ctx context.Context, rt registry.Route, sock string, n uint64, id release.StagedIdentity) (Proc, string, error) {
 	began := time.Now()
-	up, ver, err := b.spawnRootfs(ctx, rt, sock, n, id)
+	up, ver, err := b.spawnRootfs(ctx, rt, sock, n, id, cgroup.Limit{})
 	if err != nil {
 		return nil, "", err
 	}
@@ -266,7 +325,10 @@ func (b *ExecBackend) startRootfs(ctx context.Context, rt registry.Route, sock s
 // runs. The failure handling is spawnUnitFrom's, with
 // instancectl.ErrStagedImage (root's 403: nothing laid out or started) in
 // ErrStagedExe's place; any other failure may have started the unit.
-func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock string, n uint64, id release.StagedIdentity) (*unitProc, string, error) {
+// tier is the limit root is asked for; a zero tier means GenTier's, so a
+// caller that chose a limit (startStagedRootfs, a swap's successor) has it
+// kept, as spawnChildFrom and spawnUnitFrom keep theirs.
+func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock string, n uint64, id release.StagedIdentity, tier cgroup.Limit) (*unitProc, string, error) {
 	var steps wakeSteps
 	steps.begin(time.Now())
 	rc, err := b.rootfsControl()
@@ -281,7 +343,9 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 	if err != nil {
 		return nil, "", err
 	}
-	tier := b.GenTier(rt, id.Version)
+	if tier == (cgroup.Limit{}) {
+		tier = b.GenTier(rt, id.Version)
+	}
 	steps.mark(time.Now(), "build")
 	var prep wakeSteps
 	p, ctl, logs, fileEnv, keyLayer, err := b.prepareKeyedAt(rt, instancectl.RoleRun, sock, gen, &prep)

@@ -288,11 +288,14 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		writeJSON(w, http.StatusOK, rootfsShipAnswer(ver, existing.Artifacts, existing.Swap, existing.Assets, probe))
 		return
 	}
-	// The first-ship slot. Plan 4 Task 5 puts its first-rootfs-ship
-	// refusal and the first-kind boundary here: after the re-ship short
-	// circuit above, so a re-ship stays a 200, and before ShipSpooled,
-	// the only place a rootfs publication can still be refused. Keep the
-	// two adjacent.
+	// The first-ship slot (Plan 4 Task 5): after the re-ship short circuit
+	// above, so a re-ship stays a 200, and before ShipSpooled, the only
+	// place a rootfs publication can still be refused. Keep the two
+	// adjacent.
+	if ref := s.fixFirstRootfsKind(ctx, acct, &m); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	if err := release.ShipSpooled(ctx, s.cfg.Releases, acct.Sqid, m, map[string]string{release.RootfsArtifactKey: spool}); err != nil {
 		log.Printf("console: api ship %s %s (rootfs): %v", app, ver, err)
 		if shipKindRefusedAtPublication(w, err) {
@@ -313,6 +316,65 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		return
 	}
 	writeJSON(w, http.StatusCreated, rootfsShipAnswer(ver, m.Artifacts, m.Swap, m.Assets, probe))
+}
+
+// fixFirstRootfsKind is the ship side of the first-kind boundary (Astra R2
+// finding 2; Plan 4 Task 5, rows 5.1 to 5.3). An app whose kind a release
+// or a first ship's marker already fixed is left to ShipSpooled, which
+// decides by Plan 1's rule. For an app with no kind yet, it takes the app
+// lock (s.lockApp), the lock every console writer of an instance record
+// holds through its first-kind recheck and its write (createRecordMarked,
+// createRecordWithLifetimeLocked: rootfs.go), and under it reads the kind
+// again, counts the app's binary instances (firstRootfsShipRefusal) and,
+// with none, puts the kind marker (release.EstablishFirstKind). So a
+// create and a first rootfs ship are ordered at the lock: a create first
+// leaves a binary record this count sees, and the ship refuses with C11
+// writing nothing; a ship first leaves a marker the create's recheck reads,
+// and the create refuses with its try-again sentence, its retry minting
+// rootfs. The lock is released before the answer and before ShipSpooled,
+// so it never covers the image upload.
+//
+// It takes only the app lock and holds nothing else while it waits for it
+// (the request's ship slot is already given back, and the scratch
+// reservation is not a lock anyone waits on), so it keeps the lock order:
+// the account lock, then the app lock, then withHostname.
+//
+// Every failure to check is RFS-1-C79 at 503 (row 5.1), and a conflict at
+// the marker is Plan 1's 409 through its Error().
+func (s *Server) fixFirstRootfsKind(ctx context.Context, acct *Account, m *release.Manifest) *doorRefusal {
+	info, err := release.EstablishedKind(ctx, s.cfg.Releases, acct.Sqid, m.App)
+	if err == nil && info.Kind != "" {
+		return nil
+	}
+	if err == nil {
+		var ref *doorRefusal
+		ref, err = s.fixFirstRootfsKindLocked(ctx, acct, m)
+		if err == nil {
+			return ref
+		}
+	}
+	log.Printf("console: api ship %s/%s %s: first kind: %v", acct.Sqid, m.App, m.Version, err)
+	if msg, ok := shipKindConflict(err); ok {
+		return &doorRefusal{http.StatusConflict, msg}
+	}
+	return &doorRefusal{http.StatusServiceUnavailable, shipKindUnchecked}
+}
+
+// fixFirstRootfsKindLocked is fixFirstRootfsKind's part under the app
+// lock: the recheck, the count and the marker, nothing else.
+func (s *Server) fixFirstRootfsKindLocked(ctx context.Context, acct *Account, m *release.Manifest) (*doorRefusal, error) {
+	defer s.lockApp(acct.Sqid, m.App)()
+	// Another first ship may have fixed the kind while this one waited.
+	switch info, err := release.EstablishedKind(ctx, s.cfg.Releases, acct.Sqid, m.App); {
+	case err != nil:
+		return nil, err
+	case info.Kind != "":
+		return nil, nil
+	}
+	if ref := s.firstRootfsShipRefusal(ctx, acct, m.App); ref != nil {
+		return ref, nil
+	}
+	return nil, release.EstablishFirstKind(ctx, s.cfg.Releases, acct.Sqid, m)
 }
 
 // spoolRootfsPart copies the image part to spool, hashing as it writes and

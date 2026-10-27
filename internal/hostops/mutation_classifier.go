@@ -150,6 +150,9 @@ func ClassifyMutation(ctx context.Context, raw release.Store, w *ControlWriter, 
 			return Classification{}, fmt.Errorf("%w: %s refuses deletes", ErrUnclassified, t.Key)
 		}
 		return Classification{Family: "account-limits", NonApp: "account limits record published from the plan catalog; no app state"}, nil
+	case isFleetOwnerShape(p):
+		// rootfs apps Plan 4 D7: create-only, body names the key's account and fleet.
+		return classifyFleetOwner(t)
 	case t.Key == RelayAuthorityKey:
 		return classifyRelayAuthority(t)
 	case t.Key == RelayIssuerKey:

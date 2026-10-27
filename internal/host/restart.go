@@ -762,6 +762,8 @@ func restartPass(ctx context.Context, routes []registry.Route, store release.Sto
 			if !release.Adoptable(rt) || rt.App != k[1] || release.RouteAccount(rt) != k[0] {
 				continue
 			}
+			// Left on Hibernate: a unit-only path; an exec row, a resident
+			// rootfs instance included, is bounced by the agent.
 			if rt.Hibernate {
 				log.Printf("adopt: restart requested for %s/%s: %s is hibernating — left asleep (it execs fresh on its next wake)",
 					k[0], k[1], rt.Host)

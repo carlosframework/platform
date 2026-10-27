@@ -217,7 +217,13 @@ type fleetOwnerAnswer struct {
 // completed sees the cached answer. A failed read is shared with the
 // callers that waited for it and cached for none: the next caller reads
 // again.
-func fleetOwnerCheck(store release.Store, fleet string, now func() time.Time) func(acct string) (bool, error) {
+//
+// ctx (Plan 3 Task 7) bounds the caller: the read a caller starts derives
+// its deadline from that caller's ctx, and a caller waiting on another's
+// read stops waiting when its own ctx ends. A read that ended with its
+// starter's ctx is an error like any other: shared with its waiters, cached
+// for none.
+func fleetOwnerCheck(store release.Store, fleet string, now func() time.Time) func(ctx context.Context, acct string) (bool, error) {
 	var mu sync.Mutex
 	cache := map[string]fleetOwnerAnswer{}
 	inflight := map[string]*fleetOwnerRead{}
@@ -226,9 +232,9 @@ func fleetOwnerCheck(store release.Store, fleet string, now func() time.Time) fu
 		cache[acct] = fleetOwnerAnswer{owns: owns, until: now().Add(ttl)}
 		mu.Unlock()
 	}
-	read := func(acct string) (bool, error) {
+	read := func(ctx context.Context, acct string) (bool, error) {
 		key := release.FleetOwnerKey(acct, fleet)
-		ctx, cancel := context.WithTimeout(context.Background(), fleetOwnerReadTimeout)
+		ctx, cancel := context.WithTimeout(ctx, fleetOwnerReadTimeout)
 		defer cancel()
 		body, _, err := store.Get(ctx, key)
 		if errors.Is(err, os.ErrNotExist) {
@@ -249,7 +255,7 @@ func fleetOwnerCheck(store release.Store, fleet string, now func() time.Time) fu
 		remember(acct, true, fleetOwnerPositiveTTL)
 		return true, nil
 	}
-	return func(acct string) (bool, error) {
+	return func(ctx context.Context, acct string) (bool, error) {
 		if acct == "" || acct == "." || acct == ".." || strings.ContainsAny(acct, `/\`) {
 			return false, nil
 		}
@@ -260,13 +266,17 @@ func fleetOwnerCheck(store release.Store, fleet string, now func() time.Time) fu
 		}
 		if r, ok := inflight[acct]; ok {
 			mu.Unlock()
-			<-r.done
-			return r.owns, r.err
+			select {
+			case <-r.done:
+				return r.owns, r.err
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
 		}
 		r := &fleetOwnerRead{done: make(chan struct{})}
 		inflight[acct] = r
 		mu.Unlock()
-		r.owns, r.err = read(acct)
+		r.owns, r.err = read(ctx, acct)
 		mu.Lock()
 		delete(inflight, acct)
 		mu.Unlock()
@@ -338,19 +348,21 @@ type agentRootfs struct {
 	pools   string
 	claim   bool
 	overlap bool // swapArming's answer, never asked again
-	owner   func(acct string) (bool, error)
+	owner   func(ctx context.Context, acct string) (bool, error)
 }
 
 // armedRootfs is the agent's rootfs wiring, for the status tick; nil on a
 // box with no activator.
 var armedRootfs atomic.Pointer[agentRootfs]
 
-// ready asks the control service's /ready/rootfs under DeadlineReady.
-func (a *agentRootfs) ready() error {
+// ready asks the control service's /ready/rootfs under DeadlineReady,
+// within ctx: the wake's early gate hands the Service's bound, so a
+// shutdown ends the ask (Plan 3 Task 7).
+func (a *agentRootfs) ready(ctx context.Context) error {
 	if a.control == nil {
 		return errNoRootfsControl
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineReady)
+	ctx, cancel := context.WithTimeout(ctx, instancectl.DeadlineReady)
 	defer cancel()
 	return a.control.ReadyRootfs(ctx)
 }
@@ -361,17 +373,18 @@ func (a *agentRootfs) ready() error {
 // no binary wake pays the nested self-check or a /ready read for it.
 func (a *agentRootfs) arm(eb *activator.ExecBackend) {
 	eb.RootfsOK = a.ready
-	eb.RootfsPlacement = func(rt registry.Route) error {
+	eb.RootfsPlacement = func(ctx context.Context, rt registry.Route) error {
 		if rt.Runtime != registry.RuntimeRootfsV1 {
 			return nil
 		}
-		return RootfsPlacementAllowed(a.facts(), rt)
+		return RootfsPlacementAllowed(a.facts(ctx), rt)
 	}
 }
 
 // facts builds the facts the wake and the status probe share, from the
-// agent's wiring. Called per check (the readiness answer is live).
-func (a *agentRootfs) facts() RootfsBoxFacts {
+// agent's wiring. Called per check (the readiness answer is live). ctx
+// bounds the readiness ask and, through FleetOwner, the owner read.
+func (a *agentRootfs) facts(ctx context.Context) RootfsBoxFacts {
 	f := RootfsBoxFacts{
 		SingleTenant: a.single,
 		Fleet:        a.fleet,
@@ -380,13 +393,14 @@ func (a *agentRootfs) facts() RootfsBoxFacts {
 		OverlapSwaps: a.overlap,
 		NestedReady:  a.nested != nil && a.nested() == nil,
 	}
-	if err := a.ready(); err == nil {
+	if err := a.ready(ctx); err == nil {
 		f.RootfsReady = true
 	} else {
 		f.RootfsBlocked = failingProbeCheck(err)
 	}
-	if a.fleet != "" {
-		f.FleetOwner = a.owner
+	if a.fleet != "" && a.owner != nil {
+		owner := a.owner
+		f.FleetOwner = func(acct string) (bool, error) { return owner(ctx, acct) }
 	}
 	return f
 }
@@ -412,7 +426,7 @@ func (a *agentRootfs) probe(p *status.Probes) {
 	if a == nil {
 		return
 	}
-	f := a.facts()
+	f := a.facts(context.Background())
 	p.RootfsReady = RootfsBoxReady(f) == nil
 	p.RootfsBlocked = rootfsBlockedWord(f)
 }

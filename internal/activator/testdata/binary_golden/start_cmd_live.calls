@@ -1,0 +1,3 @@
+Cmd host=h.example.com memory_max=536870912
+--- fakeControl
+cmd h.example.com

@@ -193,10 +193,15 @@ func TestAPIShipRootfsCarriesAssets(t *testing.T) {
 	// is bab, and every rootfs door test shares it.
 	const acct = "bab"
 	ctx := context.Background()
+	// The records are a rootfs app's instances, minted rootfs-v1: binary
+	// instances made before the first release would refuse a first rootfs
+	// ship (RFS-4-C11, Plan 4 Task 5).
+	alwaysOn := false
 	for _, host := range []string{"shop.example.com", "shop-2.example.com"} {
 		if err := provision.CreateRecord(ctx, fx.fx.rel, provision.Record{
 			Schema: 1, Host: host, Slug: strings.SplitN(host, ".", 2)[0], App: "shop", Account: acct,
 			Region: "ie", Channel: "stable", CreatedAt: time.Now().UTC(),
+			Runtime: provision.RuntimeRootfsV1, Hibernate: &alwaysOn,
 		}); err != nil {
 			t.Fatal(err)
 		}

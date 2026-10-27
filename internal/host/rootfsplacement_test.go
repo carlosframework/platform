@@ -94,7 +94,8 @@ func TestFleetOwnerCheckCoalescesConcurrentMisses(t *testing.T) {
 	}
 	var mu sync.Mutex
 	now := time.Now()
-	check := fleetOwnerCheck(s, "pi", func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	owner := fleetOwnerCheck(s, "pi", func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	check := func(acct string) (bool, error) { return owner(context.Background(), acct) }
 	burst := func(t *testing.T, wantGets int) {
 		t.Helper()
 		release := s.holdGets()
@@ -285,7 +286,8 @@ func TestFleetOwnerCheckReadsTheRowsAccountRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	check := fleetOwnerCheck(s, "pi", func() time.Time { return now })
+	owner := fleetOwnerCheck(s, "pi", func() time.Time { return now })
+	check := func(acct string) (bool, error) { return owner(context.Background(), acct) }
 	if ok, err := check("acct1"); !ok || err != nil {
 		t.Fatalf("owner: %v %v", ok, err)
 	}
@@ -337,7 +339,8 @@ func TestFleetOwnerCheckCachesOnlyNotFound(t *testing.T) {
 	t.Parallel()
 	s := &faultStore{Store: release.NewDirStore(t.TempDir())}
 	now := time.Now()
-	check := fleetOwnerCheck(s, "pi", func() time.Time { return now })
+	owner := fleetOwnerCheck(s, "pi", func() time.Time { return now })
+	check := func(acct string) (bool, error) { return owner(context.Background(), acct) }
 
 	s.failNext(fmt.Errorf("fleet door: GET accounts/acct1/fleets/pi.json: %w", os.ErrNotExist))
 	if ok, err := check("acct1"); ok || err != nil {
@@ -417,18 +420,18 @@ func TestAgentRootfsFacts(t *testing.T) {
 		{"no nested gate", &agentRootfs{control: fakeRootfsReady{}, overlap: true}, true, "", false},
 	}
 	for _, c := range cases {
-		f := c.a.facts()
+		f := c.a.facts(context.Background())
 		if f.RootfsReady != c.ready || f.RootfsBlocked != c.blocked || f.NestedReady != c.nestedReady {
 			t.Errorf("%s: facts = ready %v blocked %q nested %v, want %v %q %v", c.name, f.RootfsReady, f.RootfsBlocked, f.NestedReady, c.ready, c.blocked, c.nestedReady)
 		}
 	}
 
-	owner := func(string) (bool, error) { return true, nil }
-	fleet := (&agentRootfs{fleet: "pi", pools: "gold", single: true, claim: true, overlap: true, owner: owner}).facts()
+	owner := func(context.Context, string) (bool, error) { return true, nil }
+	fleet := (&agentRootfs{fleet: "pi", pools: "gold", single: true, claim: true, overlap: true, owner: owner}).facts(context.Background())
 	if fleet.Fleet != "pi" || fleet.Pools != "gold" || !fleet.SingleTenant || !fleet.ClaimControl || !fleet.OverlapSwaps || fleet.FleetOwner == nil {
 		t.Errorf("fleet facts = %+v", fleet)
 	}
-	if plat := (&agentRootfs{owner: owner}).facts(); plat.FleetOwner != nil {
+	if plat := (&agentRootfs{owner: owner}).facts(context.Background()); plat.FleetOwner != nil {
 		t.Error("a platform box was handed an owner check")
 	}
 }
@@ -457,7 +460,7 @@ func TestAgentRootfsStatusProbe(t *testing.T) {
 	// record still publishes rootfs_ready, and the tick reads no record.
 	read := 0
 	a = &agentRootfs{nested: func() error { return nil }, control: fakeRootfsReady{}, overlap: true, fleet: "pi",
-		owner: func(string) (bool, error) { read++; return false, nil }}
+		owner: func(context.Context, string) (bool, error) { read++; return false, nil }}
 	a.probe(&p)
 	if !p.RootfsReady || read != 0 {
 		t.Errorf("fleet box: ready %v, owner reads %d", p.RootfsReady, read)

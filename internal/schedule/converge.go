@@ -476,6 +476,8 @@ func StatusFor(reg *registry.Registry, rt registry.Route, box string, now time.T
 		st.Unsupported = UnsupportedUnit
 		return st, nil
 	}
+	// Left on Hibernate: a resident rootfs instance never sleeps, so no
+	// timer holds it awake and a zero idle window is right for it too.
 	if !rt.Hibernate {
 		idle = 0
 	}

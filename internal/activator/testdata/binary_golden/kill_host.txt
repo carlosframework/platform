@@ -1,0 +1,16 @@
+KillHost, no delegation: ErrNoDelegation
+EmptyHost, no delegation: ErrNoDelegation
+KillHost, delegated fixture root, host cgroup present=false: ErrStrictUnsupported
+EmptyHost, delegated fixture root, host cgroup present=false: ErrStrictUnsupported
+KillHost, delegated fixture root, host cgroup present=true: ErrStrictUnsupported
+EmptyHost, delegated fixture root, host cgroup present=true: ErrStrictUnsupported
+EmptyHost, absent cgroup: nil (opened [blog.example.com])
+EmptyHost, no cgroup.kill: ErrNoDelegation (opened [blog.example.com])
+EmptyHost, open fails: error (opened [blog.example.com])
+KillHost, absent cgroup: nil (opened [blog.example.com])
+KillHost, no cgroup.kill: ErrNoKill (opened [blog.example.com])
+KillHost, open fails: error (opened [blog.example.com])
+KillHost, host cgroup populated=true: nil (opened [blog.example.com], killed 1, closed 1, populated after false)
+EmptyHost, host cgroup populated=true: nil (opened [blog.example.com], killed 1, closed 1, populated after false)
+KillHost, host cgroup populated=false: nil (opened [blog.example.com], killed 1, closed 1, populated after false)
+EmptyHost, host cgroup populated=false: nil (opened [blog.example.com], killed 0, closed 1, populated after false)

@@ -391,9 +391,15 @@ func settingsProtected(ctx context.Context, store release.Store, boxes []status.
 	// never "nothing to protect". For a valid record this is
 	// keepsBuildState's instance rule (activator.ActivatorManaged): an
 	// instance with no unit that hibernates has no addr (the record door
-	// refuses addr with hibernate), so reconcile mints it a socket.
+	// refuses addr with hibernate), so reconcile mints it a socket. Every
+	// record with a runtime needs a report whatever its kind, unit or
+	// hibernation: a resident never sleeps but the activator owns it and
+	// its box reports its build state like a hibernating one's [Astra R3
+	// 2], and a runtime this binary does not know (a newer console's) is
+	// owned the same way, so its report is no less required. The
+	// exclusions are a binary record's only.
 	for _, r := range recs {
-		if r.KindOrDefault() != "instance" || r.Unit != "" || !r.HibernateOrDefault() {
+		if r.Runtime == "" && (r.KindOrDefault() != "instance" || r.Unit != "" || !r.HibernateOrDefault()) {
 			continue
 		}
 		if _, ok := byHost[r.Host]; !ok {

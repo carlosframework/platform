@@ -45,6 +45,14 @@ func (s *activationFaultStore) Get(ctx context.Context, key string) ([]byte, str
 
 func activationFixture(t *testing.T) (*Server, hostactors.Directory, release.SystemRelease) {
 	t.Helper()
+	return activationFixtureAt(t, "v1.0.0", "v1.1.0", "v1.0.0")
+}
+
+// activationFixtureAt is activationFixture with the box's release (the
+// channel's current pointer), the target (its History[0]) and the host
+// floor's minimum release named.
+func activationFixtureAt(t *testing.T, oldVersion, nextVersion, floorMin string) (*Server, hostactors.Directory, release.SystemRelease) {
+	t.Helper()
 	ctx := t.Context()
 	pub, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -53,8 +61,8 @@ func activationFixture(t *testing.T) (*Server, hostactors.Directory, release.Sys
 	store := release.NewDirStore(t.TempDir())
 	s := &Server{cfg: Config{Releases: store, Key: key, Bucket: "bucket"}}
 	sg := release.RootSigner(key)
-	old := release.SystemRelease{Version: "v1.0.0", Source: "release:v1.0.0", ReleaseTag: "v1.0.0", MovesProtocol: 1, Artifacts: map[string]release.SystemArtifact{"linux-amd64": {Key: release.SystemArtifactKey("v1.0.0", "linux-amd64"), SHA256: strings.Repeat("a", 64)}}}
-	next := release.SystemRelease{Version: "v1.1.0", Source: "release:v1.1.0", ReleaseTag: "v1.1.0", MovesProtocol: 1, Artifacts: map[string]release.SystemArtifact{"linux-amd64": {Key: release.SystemArtifactKey("v1.1.0", "linux-amd64"), SHA256: strings.Repeat("b", 64)}}}
+	old := release.SystemRelease{Version: oldVersion, Source: "release:" + oldVersion, ReleaseTag: oldVersion, MovesProtocol: 1, Artifacts: map[string]release.SystemArtifact{"linux-amd64": {Key: release.SystemArtifactKey(oldVersion, "linux-amd64"), SHA256: strings.Repeat("a", 64)}}}
+	next := release.SystemRelease{Version: nextVersion, Source: "release:" + nextVersion, ReleaseTag: nextVersion, MovesProtocol: 1, Artifacts: map[string]release.SystemArtifact{"linux-amd64": {Key: release.SystemArtifactKey(nextVersion, "linux-amd64"), SHA256: strings.Repeat("b", 64)}}}
 	for _, rel := range []release.SystemRelease{next, old} {
 		if _, err := release.PromoteSystem(ctx, store, sg, "router", "stable", rel, release.SystemPromoteOptions{}); err != nil {
 			t.Fatal(err)
@@ -67,7 +75,7 @@ func activationFixture(t *testing.T) (*Server, hostactors.Directory, release.Sys
 			t.Fatal(err)
 		}
 	}
-	if err := hostfloor.Publish(ctx, store, sg, "bucket", hostfloor.Floor{Min: 1, MinRelease: "v1.0.0"}); err != nil {
+	if err := hostfloor.Publish(ctx, store, sg, "bucket", hostfloor.Floor{Min: 1, MinRelease: floorMin}); err != nil {
 		t.Fatal(err)
 	}
 	floor, err := hostfloor.Read(ctx, store, pub, "bucket")
@@ -151,7 +159,7 @@ func TestHostRollbackResumesWithoutPoppingAgain(t *testing.T) {
 	s, d, _ := activationFixture(t)
 	broken := &activationFaultStore{Store: d.Store, fail: true}
 	s.cfg.Releases = broken
-	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator"); err == nil {
+	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false); err == nil {
 		t.Fatal("missing injected failure")
 	}
 	before, err := d.Read(t.Context())
@@ -162,11 +170,11 @@ func TestHostRollbackResumesWithoutPoppingAgain(t *testing.T) {
 	for id = range before.Roster.Activations {
 	}
 	s.cfg.Releases = d.Store
-	first, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator")
+	first, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false)
 	if err != nil || first.ActivationID != id || first.Current.Version != "v1.1.0" {
 		t.Fatal(first, err)
 	}
-	second, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator")
+	second, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false)
 	if err != nil || second.ActivationID != id || len(second.History) != len(first.History) {
 		t.Fatal(second, err)
 	}

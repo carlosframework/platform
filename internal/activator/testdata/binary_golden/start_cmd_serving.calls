@@ -1,0 +1,3 @@
+CmdExe host=h.example.com memory_max=536870912 exe={Path:/opt/carlos/versions/v2/blog Version:v2 Digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc}
+--- fakeControl
+

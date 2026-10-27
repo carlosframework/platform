@@ -1626,9 +1626,44 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, "invalid channel name")
 		return
 	}
-	if ref := s.staticHeadRefusal(ctx, acct.Sqid, app, channel, strings.TrimSpace(req.Kind), host); ref != nil {
+	// The channel's head, read once (pointer, then manifest) for the two
+	// checks that ask it: an exec-shaped create is the only one either
+	// asks about. nil when it was not read or could not be.
+	var chHead *channelHead
+	if kind := strings.TrimSpace(req.Kind); kind == "" || kind == "instance" {
+		chHead = s.readChannelHead(ctx, acct.Sqid, app, channel)
+	}
+	if ref := staticHeadRefusal(chHead, app, channel, strings.TrimSpace(req.Kind), host); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
+	}
+	// Rootfs apps (rootfs spec §5.0, §5.6, §5.7; Plan 4 Task 3). Only a
+	// socket-backed instance is a process the platform starts, so only its
+	// create asks what the creating release is: a static or addr-backed
+	// record of a rootfs app is minted as today, with no extra read. Once
+	// the hostname history is active, a fleet must also be examined before
+	// a data create may target it (hostsTargetRefusal, below), rootfs or not
+	// (row 3.7, accepted).
+	var head rootfsHead
+	if (provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}).DerivesPaths() {
+		var ref *doorRefusal
+		if head, ref = s.rootfsHeadFrom(ctx, acct.Sqid, app, chHead); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		// The first-kind boundary (rootfs.go): no first ship has fixed the
+		// app's kind yet, so the record writer reads it again under the
+		// app lock. Every later context of this request derives from r.
+		if head.Unfixed {
+			r = r.WithContext(withUnfixedFirstKind(r.Context(), acct.Sqid, app))
+			ctx = withUnfixedFirstKind(ctx, acct.Sqid, app)
+		}
+		if head.Rootfs {
+			if ref := s.rootfsCreateRefusal(ctx, reg, acct, app, placed, region, m.Pool, probeRec.Role, seeded); ref != nil {
+				jsonError(w, ref.Status, ref.Msg)
+				return
+			}
+		}
 	}
 	rec := provision.Record{
 		Schema:  1,
@@ -1654,6 +1689,16 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// everything else before this point.
 	rec.Role = probeRec.Role
 	rec.Replicas = probeRec.Replicas
+	// Kind and hibernation are fixed at creation (spec §5.0): a record whose
+	// creating release is rootfs is minted rootfs-v1 with that release's
+	// hibernation stated, before ValidateShape (Plan 3's rules), buildClaim
+	// and the record write all see it. The rule is
+	// provision.RuntimeFromManifest's, stamped here by hand because the head
+	// may be a first ship's kind marker with no manifest yet (row 3.4).
+	if head.Rootfs && rec.DerivesPaths() {
+		h := head.Hibernate
+		rec.Runtime, rec.Hibernate = provision.RuntimeRootfsV1, &h
+	}
 	// Every instance record draws its own asset generation at create (edge
 	// asset cache design §6). Drawn here, once, so the seed and import doors
 	// below and the claim path's buildClaim all write this same token.
@@ -2092,26 +2137,22 @@ func (s *Server) instanceChannel(ctx context.Context, sqid, app string, m *provi
 // is the default, which IS "instance": that is precisely the request the
 // reporter made.
 //
-// The check spends two bucket reads on a create, and only a create. Every
-// failure to read degrades to nil — this is a guard against a shape mistake,
-// not a rail against a hostile caller, and a bucket hiccup must not stop an
-// ordinary member declaring an ordinary instance. A brand-new app with
-// nothing promoted yet reads as nil too, which is the common first-instance
-// case and stays exactly as fast as it was.
-func (s *Server) staticHeadRefusal(ctx context.Context, sqid, app, channel, kind, host string) *doorRefusal {
+// The check reads nothing itself: head is the create door's one read of
+// the channel's pointer and manifest (readChannelHead), shared with the
+// rootfs check. A head that could not be read (nil) degrades to nil here.
+// This is a guard against a shape mistake, not a rail against a hostile
+// caller, and a bucket hiccup must not stop an ordinary member declaring an
+// ordinary instance. A brand-new app with nothing promoted yet reads as nil
+// too, which is the common first-instance case.
+func staticHeadRefusal(head *channelHead, app, channel, kind, host string) *doorRefusal {
 	if kind != "" && kind != "instance" {
 		return nil
 	}
-	ptr, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, channel)
-	if err != nil || ptr == nil || ptr.Version == "" {
-		return nil
-	}
-	m, err := release.GetManifest(ctx, s.cfg.Releases, sqid, app, ptr.Version)
-	if err != nil || m == nil || m.Kind != "static" {
+	if head == nil || head.Manifest.Kind != "static" {
 		return nil
 	}
 	return &doorRefusal{http.StatusUnprocessableEntity,
-		"channel " + channel + " serves a static release (" + ptr.Version + "), and an instance runs a process — " +
+		"channel " + channel + " serves a static release (" + head.Version + "), and an instance runs a process — " +
 			"a static site is served straight off the channel pointer, so it needs no instance at all. " +
 			"Pass --kind static, or let one command do the whole thing: carlos deploy --app " + app +
 			" --kind static --host " + host + " <site-dir>"}

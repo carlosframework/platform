@@ -61,6 +61,11 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if len(rec.Maintenance) != 0 {
 		return nil, provision.ErrMaintenanceProjection
 	}
+	// The first-kind boundary (rootfs.go): under the app lock the caller
+	// holds, before anything is read for the protocol or persisted.
+	if err := s.firstKindRecheck(ctx, rec); err != nil {
+		return nil, err
+	}
 	ctx = provision.WithLifetimes(ctx, s.judge)
 	host := rec.Host
 	// Step 0: the app's lifecycle, under the app lock.

@@ -480,6 +480,25 @@ const (
 
 type actEntry struct {
 	claimResult *wokenInstance
+	// rootfsAdmittedKey: begin made this entry right after the backend's
+	// rootfs gates passed for the row with this key (rootfsGateKey), so
+	// doWake asks only the cheap locked half again for that same row and
+	// the whole admission for any other (rootfsWakeRefusal). Set at
+	// construction, before the wake goroutine starts; never written again.
+	rootfsAdmittedKey string
+	// resident marks a proactive wake of a resident row the resident tick
+	// made (residentJob, Plan 3 Task 8): its outcome gives back the tick's
+	// reservation (noteResidentWakeLocked). Set at construction, before the
+	// wake goroutine starts; never written again. A request's wake of a
+	// resident row leaves it false.
+	resident bool
+	// ownerDone ends a resident's lease watch (watchResidentLeaseLocked,
+	// Astra Task 8 R1 1): made at the awake transition, closed by
+	// finishStop as the entry is forgotten. Under a.mu.
+	ownerDone chan struct{}
+	// ownerKilled: the tick's second-line lease check (rootfsTick) has
+	// already killed this unwatched resident's generations. Under a.mu.
+	ownerKilled bool
 	// probe is set for an entry ProbeWake made (moves Plan 3 Task 5): the
 	// claim path runs with the probe's policy, and the entry is held for
 	// the move while its registry row is.
@@ -1319,6 +1338,38 @@ type Service struct {
 	// gens is the generations switch (SetGenerations) as read at New. Off:
 	// every spawn binds the canonical socket and no retire hook fires.
 	gens bool
+	// rootfsArmed (ArmRootfs) and rootfsSwept (MarkRootfsSwept) open the
+	// rootfs admission (rootfs apps Plan 3 Task 7, rootfs_service.go): the
+	// overlap scheduler armed on this boot, and a startup sweep that proved
+	// every leftover unit gone. Each is set once by internal/host and never
+	// cleared.
+	rootfsArmed atomic.Bool
+	rootfsSwept atomic.Bool
+	// rootfsGateMu guards rootfsGateRuns (one ask of the backend's rootfs
+	// gates per host in flight, rootfsBackendGates) and rootfsRefusedSeen
+	// (the last early refusal reported per host, noteRootfsRefusal). A leaf
+	// lock: nothing is called while it is held, and a.mu is never taken
+	// under it.
+	rootfsGateMu      sync.Mutex
+	rootfsGateRuns    map[string]*rootfsGateRun
+	rootfsRefusedSeen map[string]string
+	// Residency (Plan 3 Task 8, rootfs_service.go). residentLister is the
+	// DueStore read as a ResidentLister at New (nil: no residents).
+	// residents is each listed resident's backoff and reservation, by host;
+	// residentStarting counts the proactive starts in flight (reserved by
+	// rootfsTick, given back by residentJob or the wake's outcome), at most
+	// residentStartCeiling. residentJitter is the backoff's jitter (nil:
+	// production's). residents and residentStarting are under a.mu.
+	residentLister   ResidentLister
+	residents        map[string]*residentState
+	residentStarting int
+	residentJitter   func() float64
+	// residentCursor is the host the tick last reserved: the next tick
+	// begins after it (residentOrderLocked). Under a.mu.
+	residentCursor string
+	// residentGatesPassed, when set, is called by a resident job as its
+	// gates return, before its re-check: a test seam (nil in production).
+	residentGatesPassed func(host string)
 	// cacheGens is host -> *atomic.Uint64, the newest generation that has
 	// been current for that host (CacheGen). A sync.Map, never under a.mu:
 	// the edge cache reads it while holding the cache's own lock.
@@ -1465,6 +1516,11 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 		entries: make(map[string]*actEntry),
 		gens:    GenerationsEnabled(),
 	}
+	// The resident listing (Plan 3 Task 8): the registry in production. A
+	// DueStore without it (a test double) has no residents.
+	if l, ok := due.(ResidentLister); ok {
+		a.residentLister = l
+	}
 	// The service lifetime, cancelled by Shutdown. Only work that a shutdown
 	// should ABANDON hangs off it — today that is exactly the supervised
 	// worker respawn's exec. Everything a shutdown must still FINISH (the
@@ -1553,6 +1609,10 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 		return nil, err
 	}
 	extended := false
+	// gated: the key of rt when this request asked the backend's rootfs
+	// gates for it (off a.mu) and they passed; the next pass of the loop
+	// may make the entry. Spent on that pass, whatever it finds.
+	gated := ""
 	for {
 		a.mu.Lock()
 		if a.fences[rt.Host] != 0 {
@@ -1571,7 +1631,49 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			return nil, errShuttingDown
 		}
 		e := a.entries[rt.Host]
+		admitted := gated
+		gated = ""
 		if e == nil {
+			// A resident inside its backoff (Plan 3 Task 8) is not started
+			// by a request either: the answer is 503 with Retry-After, and
+			// the resident tick starts it once the backoff has passed.
+			if rt.Resident() {
+				if d := a.residentDelayLocked(rt.Host); d > 0 {
+					a.mu.Unlock()
+					return nil, &errResidentBackoff{retryAfter: d}
+				}
+			}
+			// The rootfs admission (Plan 3 Task 7, INV-3), before an entry
+			// is made, so a refused row never reaches Acquire, Restore or
+			// the live link: the locked half here; for a rootfs row, the
+			// backend's gates off a.mu (they may do I/O), then the loop
+			// again from the top, where an entry another request made
+			// meanwhile is coalesced on. An awake or waking host's requests
+			// never pay the gates.
+			if err := a.rootfsRefusalLocked(rt); err != nil {
+				a.mu.Unlock()
+				err = notAdmitted(err)
+				a.noteRootfsRefusal(rt, err)
+				return nil, err
+			}
+			if rt.Rootfs() && admitted != rootfsGateKey(rt) {
+				a.mu.Unlock()
+				// Within this request's own wait bound, like the wait on a
+				// wake: a gate that outlasts it answers errWakeTimeout.
+				gctx, cancel := context.WithDeadline(ctx, arrival.Add(wakeWaitBound))
+				err := a.rootfsStartRefusal(gctx, rt)
+				cancel()
+				if err != nil {
+					if errors.Is(err, errRootfsNotAdmitted) {
+						a.noteRootfsRefusal(rt, err)
+					} else if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+						err = errWakeTimeout
+					}
+					return nil, err
+				}
+				gated = rootfsGateKey(rt)
+				continue
+			}
 			// Asleep → kick off ONE wake; this request and any latecomers all
 			// coalesce on e.ready rather than racing a second lease claim
 			// (singleflight). The wake runs detached so even its initiator is
@@ -1584,7 +1686,7 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			// found nothing and started a second wake — two lease acquires
 			// and two restore attempts per request (#184, seen only as a
 			// loaded-suite test flake because the window is that narrow).
-			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
+			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{}), rootfsAdmittedKey: admitted}
 			a.putEntryLocked(rt.Host, e)
 			go a.wake(e)
 			edge.MarkWoke(req)
@@ -1657,8 +1759,9 @@ func (a *Service) beginRequest(ctx context.Context, rt registry.Route) (release 
 // awaitWake is a waiter's wait on one wake: begin's and WakeWorker's. It
 // returns nil once ready closes (the caller then reads e.err), ctx.Err(), or
 // errWakeTimeout at the deadline. A first wake onto a new build gives its
-// waiters arrival + firstWakeBudget (zero-downtime spec §8.2): enough for
-// B's health window, B's kill and the good build's boot. Only that kind of
+// waiters arrival + firstWakeBudgetFor (zero-downtime spec §8.2): enough for
+// B's health window, B's kill and the good build's boot (a rootfs row's
+// window is its own health bound, Plan 3 Task 7). Only that kind of
 // wake (firstWake is set only by a planner, flag on), and once per caller:
 // *extended carries across the caller's loop.
 //
@@ -1676,13 +1779,13 @@ func (a *Service) awaitWake(ctx context.Context, e *actEntry, ready <-chan struc
 			return ctx.Err()
 		case <-deadline.C:
 			a.mu.Lock()
-			fw := e.firstWake
+			fw, rt := e.firstWake, e.route
 			a.mu.Unlock()
 			if !fw || *extended {
 				return errWakeTimeout
 			}
 			*extended = true
-			deadline.Reset(time.Until(arrival.Add(firstWakeBudget)))
+			deadline.Reset(time.Until(arrival.Add(firstWakeBudgetFor(rt))))
 			if wakeBoundExtended != nil {
 				wakeBoundExtended()
 			}
@@ -1877,7 +1980,11 @@ func (a *Service) wake(e *actEntry) {
 			// the generation detail is the operator's.
 			log.Printf("activator: %s: wake failed and its generation is not proven stopped: %v", e.host, err)
 		}
-		if msg, ok := a.wakeFailureEvent(e, err); ok {
+		if errors.Is(err, errRootfsNotAdmitted) {
+			// Refused before the lease (Plan 3 Task 7): reported once per
+			// change, not on every attempt.
+			a.noteRootfsRefusal(e.route, err)
+		} else if msg, ok := a.wakeFailureEvent(e, err); ok {
 			emitEvent(a.Logs, e.route, "error", msg)
 		}
 	} else {
@@ -1924,7 +2031,6 @@ func (a *Service) wake(e *actEntry) {
 		delete(a.entries, e.host) // next request retries from scratch
 	} else {
 		e.state = actAwake
-		e.rep, e.proc = w.rep, w.proc
 		e.sidecar, e.sidecarWanted = w.sidecar, w.sidecarWanted
 		e.sidecarUncertain = w.sidecarUncertain
 		e.sidecarGen = w.sidecarGen
@@ -1956,25 +2062,30 @@ func (a *Service) wake(e *actEntry) {
 		// StartPolicy.Gen it carries the handle the provider bound (Task
 		// 10); otherwise it gets the canonical handle and a number of its
 		// own.
-		e.gen = w.gen
+		g := w.gen
 		e.launchLayout = w.launchLayout
-		if e.gen.N == 0 && !e.worker {
-			ran := e.gen
-			e.gen = canonicalGen(e.route, nextGen(), w.spawnVersion)
+		if g.N == 0 && !e.worker {
+			ran := g
+			g = canonicalGen(e.route, nextGen(), w.spawnVersion)
 			if ran.StagedPath != "" && ran.Build == w.spawnVersion {
 				// A claimed start with no number names the file it ran
 				// (startAdmitted): the handle keeps it, so a legacy
 				// sidecar restart runs that file too (Task 5d).
-				e.gen.StagedPath, e.gen.Digest, e.gen.Demand = ran.StagedPath, ran.Digest, ran.Demand
+				g.StagedPath, g.Digest, g.Demand = ran.StagedPath, ran.Digest, ran.Demand
 			}
 		}
-		if a.gens && e.worker && e.gen.N == 0 {
+		if a.gens && e.worker && g.N == 0 {
 			// A worker woken some way that carried no number (doWake gives
 			// every worker spawn its own): numbered here, with the build it
 			// runs, so the barrier and the generations file see it. Worker:
 			// its termination is proven on its host cgroup (Task 11).
-			e.gen = Gen{N: nextGen(), Build: w.spawnVersion, Worker: true}
+			g = Gen{N: nextGen(), Build: w.spawnVersion, Worker: true}
 		}
+		// The process, its generation and the lease's replica are installed
+		// in one place (installProcLocked), which also puts a resident under
+		// its lease watch before the fence, shutdown and queued-restart
+		// transitions below can stop it (Plan 3 Task 8, C7).
+		a.installProcLocked(e, w.rep, w.proc, g)
 		if e.gen.N != 0 {
 			a.noteCurrent(e.host, e.gen.N)
 		}
@@ -2025,6 +2136,10 @@ func (a *Service) wake(e *actEntry) {
 			go a.OnWake(rt)
 		}
 	}
+	// Residency's view of the outcome (Plan 3 Task 8): a proactive wake
+	// gives back its reservation, and a resident's failure counts toward
+	// its backoff only when it is the build's (residentFailure).
+	a.noteResidentWakeLocked(e, err)
 	if w != nil && w.pend != 0 {
 		// The cold wake's pending build (step 2b): the generation installed
 		// above, or the failed wake retained as unproven, now names it
@@ -2177,6 +2292,14 @@ type wokenInstance struct {
 // them here without a.mu is safe by construction.
 func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, error) {
 	if a.cfg.HostWrites.Enabled {
+		// The rootfs admission before the claim path's lease too (INV-3):
+		// an unknown runtime, or a rootfs row this box refuses, takes
+		// nothing (Plan 2's gates also refuse every rootfs row here).
+		if err := a.rootfsWakeRefusal(ctx, e, e.route); err != nil {
+			w := &wokenInstance{stopOutcome: &stopObservation{}}
+			w.stopOutcome.notStarted() // nothing taken, nothing started
+			return w, err
+		}
 		return a.doClaimWake(ctx, e)
 	}
 	rt := e.route
@@ -2221,6 +2344,29 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 		a.mu.Unlock()
 	}
+
+	// 0.4. The rootfs admission (rootfs apps Plan 3 Task 7, INV-3), on the
+	// row just refreshed, off a.mu and before anything below: an unknown
+	// runtime on any row, and a rootfs row this box refuses (unarmed, the
+	// startup sweep unproven, or any of Plan 2's gates through the
+	// backend's rootfsStartable), is refused before Acquire, Restore and
+	// the live link's materialization. It covers every wake that did not
+	// come through begin's own ask: due wakes, planned and pinned wakes,
+	// workers and probes. The refusal holds no lease, so nothing waits on a
+	// TTL. Plan 2's gates still run inside Start as the second line.
+	// 0.35. A proactive resident wake (Plan 3 Task 8, Astra R1 3) runs only
+	// while the row just read is still one the resident listing returns: a
+	// retirement, a hold or a move that landed while its admission was
+	// pending takes nothing.
+	if e.resident {
+		if err := residentRunnable(rt); err != nil {
+			return w, notAdmitted(err)
+		}
+	}
+	if err := a.rootfsWakeRefusal(ctx, e, rt); err != nil {
+		return w, err
+	}
+	admittedRow := rootfsGateKey(rt)
 
 	// 0.5. Refuse a fenced or conflicting row before it ever reaches Acquire
 	// or Restore (design §6.8). The in-Start/in-Seed refusal below still
@@ -2289,6 +2435,21 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 				e.route = rt
 			}
 			a.mu.Unlock()
+			// 0.66. The row the admission judged is the row everything
+			// after acts on (INV-3): a re-read that changed any gate field
+			// is admitted again, in full, right here, before the planner
+			// (which may materialize a build), the publication and the
+			// lease.
+			if rootfsGateKey(rt) != admittedRow {
+				if err := a.rootfsStartRefusal(ctx, rt); err != nil {
+					return w, err
+				}
+			}
+			if e.resident {
+				if err := residentRunnable(rt); err != nil {
+					return w, notAdmitted(err)
+				}
+			}
 		}
 	}
 
@@ -2331,6 +2492,10 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	w.steps.mark(a.now(), "checks")
 	*w.stopOutcome = stopObservation{}
 	lease, err := a.backend.Acquire(ctx, rt)
+	// A row with a runtime that meets a held lease or refused config is
+	// refused, never failed (markOwnershipRefusal); a binary row's answer
+	// is main's.
+	err = markOwnershipRefusal(rt, err)
 	if err != nil {
 		if lease != nil {
 			w.stopOutcome.uncertain = true
@@ -2404,6 +2569,38 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
+	}
+
+	// 2a. A rootfs row never boots empty after serving (Plan 3 Task 7,
+	// Review Focus 4): fresh (no local database, no replica) on a row with
+	// a good build is a lost database, not a first boot, so nothing starts
+	// and the lease goes back. A first boot (no good build yet) gets the
+	// empty SQLite database of D7 instead, under this lease and before
+	// anything runs, so an app that never opens CARLOS_DB still leaves a
+	// database to replicate (Review Focus 8). The good build is this box's
+	// registry only, so the first boot also asks the bucket (branch review
+	// r1 P1-1, rootfsmarker.go): the lifetime's first-boot marker, read
+	// under this lease, refuses when it is there or cannot be read, and is
+	// written and confirmed by a read back before the database is placed.
+	// A warm wake does nothing with it. A binary row has its seed and
+	// creates its own file, and never takes this path.
+	placed := false
+	if fresh && rt.Rootfs() {
+		if rt.GoodVersion != "" {
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			return w, refuseRootfs(fmt.Errorf("%s: %w", host, errRootfsReplicaMissing))
+		}
+		if err := a.rootfsFirstBoot(ctx, rt); err != nil {
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			return w, err
+		}
+		placed = true
+		log.Printf("activator: %s: first boot: placed an empty database before the start", host)
+		w.steps.mark(a.now(), "placeholder")
+		if ctx.Err() != nil || !a.wakeAllowed(host) {
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			return w, ErrFenced
+		}
 	}
 
 	// 2b. One executable identity for this wake (settings spec §4.2, Astra
@@ -2728,6 +2925,12 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			log.Printf("activator: %s: seed placement not recorded yet: %v", host, err)
 		}
 	}
+	// 5c. The placeholder's first upload (D7), in 5b's shape: the replica
+	// holds a database before the scheduler can record this build as good.
+	// A failure only logs (syncRootfsPlaceholder).
+	if placed {
+		syncRootfsPlaceholder(ctx, host, rep)
+	}
 	w.steps.mark(a.now(), "replicate")
 
 	// 6. Co-spawn the sidecar, last — only once the instance is healthy and
@@ -2763,6 +2966,10 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 		w.steps.mark(a.now(), "sidecar")
 	}
+	// 7. A rootfs build's declared processes beside web (Plan 3 Task D,
+	// D8): logged, never started, and never a failure of this wake. W1
+	// starts the workers here.
+	a.rootfsProcessesHook(ctx, e, rt, w.gen)
 	return w, nil
 }
 
@@ -2800,6 +3007,41 @@ func (a *Service) beginStopLocked(e *actEntry, why string) {
 	}
 	e.stopped = make(chan struct{})
 	go a.stop(e)
+}
+
+// installProcLocked is the one place a process is installed on an entry:
+// its process, its generation and, when rep is non-nil, the lease's
+// replica (nil keeps the entry's own: a swap's successor and a worker's
+// respawn run under the lease the wake took). Every install path comes
+// through here: a wake (wake), a hold's pinned wake and a resident's
+// restart (both wakes), a swap's successor (swapOverlap) and a worker's
+// respawn and a recovery probe's install. For a resident row the lease
+// watch is installed here too, before the function returns, so no fence,
+// shutdown or queued-restart transition the caller runs after it can leave
+// a resident process unwatched (Plan 3 Task 8, C7: one invariant in one
+// place). The watch is held until finishStop, after the stop's termination
+// proof, closes it. TestResidentProcessInstallsGoThroughOnePlace refuses
+// any other write of these fields. The caller holds a.mu.
+func (a *Service) installProcLocked(e *actEntry, rep Rep, proc Proc, g Gen) {
+	if rep != nil {
+		e.rep = rep
+	}
+	e.proc = proc
+	e.gen = g
+	if e.route.Resident() {
+		a.watchResidentLeaseLocked(e)
+	}
+}
+
+// recordCurrentTierLocked records the tier the entry's current generation
+// runs at, when it is still generation n (a swap's captured tier). It is
+// the one write of an entry's generation besides installProcLocked, and
+// it installs nothing: it changes only Gen.Tier (the install guard holds it
+// to that). The caller holds a.mu.
+func recordCurrentTierLocked(e *actEntry, n uint64, tier cgroup.Limit) {
+	if e.gen.N == n {
+		e.gen.Tier = tier
+	}
 }
 
 // Owns reports whether host has a live entry in ANY state — waking,
@@ -3861,7 +4103,11 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			log.Printf("activator: WORKER %s failed to respawn (%s): %v — the sweep's crash restart takes it from here", host, why, err)
 			emitEvent(a.Logs, rt, "error", "sidecar could not be restarted. retrying")
 		default:
-			e.proc = proc
+			g := e.gen
+			if m != nil {
+				g = Gen{N: m.gen.N, Build: ident.Version, Worker: true}
+			}
+			a.installProcLocked(e, nil, proc, g)
 			e.workerToken = tok
 			e.spawnVersion = ident.Version
 			e.workerServing = ident
@@ -3875,9 +4121,6 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			inc := e.workerInc
 			if hold {
 				e.heldServing = &heldServing{id: ident, inc: inc}
-			}
-			if m != nil {
-				e.gen = Gen{N: m.gen.N, Build: ident.Version, Worker: true}
 			}
 			// The captured build replaces the one published before the exec.
 			a.dropPendingGenerationLocked(pend)
@@ -4521,6 +4764,13 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	a.rememberStopLocked(e.host, outcome)
 	republish := e.worker || a.publishesLocked(e)
 	delete(a.entries, e.host)
+	// A resident's stop, as it is forgotten (Plan 3 Task 8): a crash or a
+	// lost lease backs off; any other stop is restarted on the next tick.
+	a.noteResidentStopLocked(e)
+	if e.ownerDone != nil {
+		close(e.ownerDone)
+		e.ownerDone = nil
+	}
 	retired := e.gen
 	// The canonical link goes with the last generation (spec §7.1). Under
 	// a.mu, the lock the awake transition creates links under, so a new
@@ -4584,6 +4834,7 @@ func (a *Service) Start() {
 	if interval > 30*time.Second {
 		interval = 30 * time.Second
 	}
+	poll := residentPoll
 	go func() {
 		defer close(a.sweepDone)
 		if a.Startup != nil {
@@ -4595,6 +4846,12 @@ func (a *Service) Start() {
 		}
 		t := time.NewTicker(interval)
 		defer t.Stop()
+		// The resident tick (Plan 3 Task 8) on its own ticker in this
+		// goroutine, so Shutdown's stop of the sweeper stops it too. It
+		// reserves and hands every gate's I/O to its own jobs, so it never
+		// holds this goroutine for longer than its listing read.
+		rt := time.NewTicker(poll)
+		defer rt.Stop()
 		for {
 			select {
 			case <-a.sweepStop:
@@ -4602,6 +4859,8 @@ func (a *Service) Start() {
 			case <-t.C:
 				a.sweepOnce()
 				a.lastSweep.Store(time.Now().UnixNano())
+			case <-rt.C:
+				a.rootfsTick()
 			}
 		}
 	}()
@@ -4805,6 +5064,12 @@ func (a *Service) sweepOnce() {
 			continue
 		}
 		hibernates := !e.worker || e.route.Hibernate
+		// A resident (Plan 3 Task 8, spec §5.6) is never stopped for
+		// idleness, and neither the plans idle hook nor the continuous-awake
+		// ceiling below can reach it.
+		if e.route.Resident() {
+			hibernates = false
+		}
 		// A held probe entry (ProbeWake) gets no traffic: the edge routes no
 		// held row. It is not idle until the target's open marks it open
 		// (OpenProbeEntry, Plan 3 Task 7).
@@ -5124,6 +5389,8 @@ func (a *Service) sweepOnce() {
 		// flip-off's release re-records one after the flag is already clear).
 		// The registry's DueInstances is deliberately broader (no hibernate
 		// filter), so the gate lives here, with the machine it protects.
+		// Left on Hibernate: a resident is never due-woken; the rootfs tick
+		// starts it.
 		if !rt.Hibernate || rt.Status != "ready" {
 			continue
 		}
@@ -5267,6 +5534,10 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 			// Already on its way out.
 		}
 	}
+	// A resident's pending admission ends with its retirement too (Plan 3
+	// Task 8, Astra R1 3): a job still in its gates finds its reservation
+	// gone and starts nothing.
+	a.forgetResidentsLocked(keep)
 	a.mu.Unlock()
 	for _, e := range waking {
 		go func(e *actEntry) {
@@ -5506,7 +5777,7 @@ func (a *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.
 // write behind the move's final mirror round. The move worker's fence closes
 // the race in-process; this gate is the half that survives an agent restart.
 func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
-	if rt.Kind == "instance" && rt.Hibernate && rt.Status != "" && rt.Status != "ready" {
+	if rt.ActivatorOwned() && rt.Status != "" && rt.Status != "ready" {
 		maintenanceResponse(w, r)
 		return true
 	}
@@ -5531,7 +5802,7 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 }
 
 func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler, stamp bool) bool {
-	if rt.Kind == "instance" && rt.Hibernate && a.Startup != nil {
+	if rt.ActivatorOwned() && a.Startup != nil {
 		deadline := time.NewTimer(wakeWaitBound)
 		err := a.awaitStartup(r.Context(), deadline.C)
 		deadline.Stop()
@@ -5560,11 +5831,12 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		maintenanceResponse(w, r)
 		return true
 	}
-	// Per-host gating: only a hibernate-flagged instance is activator-managed;
-	// unflagged instances and sibling services are the edge's to proxy
+	// Per-host gating: only an instance the activator owns (a hibernate-flagged
+	// one, or one with a runtime: Route.ActivatorOwned) is activator-managed;
+	// unflagged binary instances and sibling services are the edge's to proxy
 	// straight — the deploy-safety property that lets the bucket env ship
 	// fleet-wide as a no-op before any host is flagged.
-	if rt.Kind != "instance" || !rt.Hibernate {
+	if !rt.ActivatorOwned() {
 		return false
 	}
 
@@ -5621,10 +5893,17 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
 	var held *errLeaseHeld
 	var refused *errConfigRefused
+	var backoff *errResidentBackoff
 	var leaseRefused *errLeaseRefused
 	switch {
 	case errors.Is(err, ErrFenced):
 		maintenanceResponse(w, r)
+	case errors.As(err, &backoff):
+		// A resident inside its backoff (Plan 3 Task 8): the tick starts it
+		// when the backoff has passed, so the answer names that time.
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(backoff.retryAfter)))
+		edge.MarkAnswered(r)
+		http.Error(w, "instance is restarting; retry shortly", http.StatusServiceUnavailable) // RFS-3-C16
 	case errors.As(err, &leaseRefused):
 		// The refusal outlives a request (region HA P1a: a born-HA host
 		// outside the nested layout, or an HA acquire's refusal): logged
@@ -5653,6 +5932,13 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 		http.Error(w, "instance is waking; retry shortly", http.StatusServiceUnavailable)
 	case errors.Is(err, context.Canceled):
 		// The client hung up while queued; nothing to write.
+	case errors.Is(err, errRootfsNotAdmitted):
+		// A rootfs row this box refused before the lease (Plan 3 Task 7):
+		// today's text. Quiet here, like the config guard: the refusal is
+		// logged, and for unarmed sent as the member's event, once per
+		// change (noteRootfsRefusal), not once per request.
+		edge.MarkAnswered(r)
+		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
 	default:
 		// The wake failure is already the member's platform log error
 		// (this log line, shipped by logsink.go); marking it keeps the

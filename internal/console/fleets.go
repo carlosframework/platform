@@ -214,14 +214,63 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
 		return
 	}
-	if !created {
-		jsonError(w, http.StatusConflict, "that name is taken")
-		return
+	view := fleetView{Name: name, Bucket: bucket, Boxes: []fleetBoxView{}}
+	if created {
+		// The fleet owner record (rootfs apps Plan 4 D7): written before the
+		// door answers. A failed write leaves the row and answers the
+		// failed-create sentence; the retry it asks for repairs it below.
+		if err := s.writeFleetOwner(r.Context(), registry.Fleet{Name: name, Account: acct.Sqid, Bucket: bucket}); err != nil {
+			log.Printf("console: fleet new %s/%s: owner record: %v", acct.Sqid, name, err)
+			jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
+			return
+		}
+	} else {
+		// The name exists. Another account's row is today's 409, with no
+		// read or write of any owner record, so a stranger learns nothing
+		// new and touches nothing. The caller's own row is the retry of a
+		// create whose owner record failed (Astra R1 finding 13): write it
+		// (a no-op when it is already there), then answer as the create
+		// would when the bucket matches, and 409 when it does not.
+		row, err := reg.GetFleet(name)
+		if err != nil {
+			log.Printf("console: fleet new %s/%s: read existing: %v", acct.Sqid, name, err)
+			jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
+			return
+		}
+		if row == nil || row.Account != acct.Sqid {
+			jsonError(w, http.StatusConflict, "that name is taken")
+			return
+		}
+		if err := s.writeFleetOwner(r.Context(), *row); err != nil {
+			log.Printf("console: fleet new %s/%s: owner record repair: %v", acct.Sqid, name, err)
+			jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
+			return
+		}
+		if row.Bucket != bucket {
+			jsonError(w, http.StatusConflict, "that name is taken")
+			return
+		}
+		// Boxes may have joined since the first attempt (amendment 5a.5).
+		boxes, err := reg.ListFleetBoxes(row.Name)
+		if err != nil {
+			log.Printf("console: fleet new %s/%s: boxes: %v", acct.Sqid, name, err)
+			jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
+			return
+		}
+		view = fleetView{Name: row.Name, Bucket: row.Bucket, Boxes: fleetBoxViews(boxes)}
 	}
 	s.audit(acct, name, addr, "fleet-create", "created fleet "+name+" (cli)")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"fleet": fleetView{Name: name, Bucket: bucket, Boxes: []fleetBoxView{}},
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"fleet": view})
+}
+
+// fleetBoxViews is the wire shape of a fleet's boxes: label, status and
+// tags, never a token hash. Always a non-nil slice.
+func fleetBoxViews(boxes []registry.FleetBox) []fleetBoxView {
+	bv := make([]fleetBoxView, 0, len(boxes))
+	for _, b := range boxes {
+		bv = append(bv, fleetBoxView{Label: b.Label, Status: b.Status, Tags: b.Tags})
+	}
+	return bv
 }
 
 // handleAPIFleetList answers `carlos fleets ls`: every fleet the caller's
@@ -254,11 +303,7 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, "could not list fleets")
 			return
 		}
-		bv := make([]fleetBoxView, 0, len(boxes))
-		for _, b := range boxes {
-			bv = append(bv, fleetBoxView{Label: b.Label, Status: b.Status, Tags: b.Tags})
-		}
-		out = append(out, fleetView{Name: f.Name, Bucket: f.Bucket, Boxes: bv})
+		out = append(out, fleetView{Name: f.Name, Bucket: f.Bucket, Boxes: fleetBoxViews(boxes)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"fleets": out})
 }
@@ -629,19 +674,46 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 		}
 	}
 
-	// A place re-homes every record of the app, so a seed that may not move
-	// yet (spec §5.8) refuses it, before any write. A record that cannot be
-	// read refuses it too. SetRecordRegion refuses such a seed again under
-	// its CAS, for a record created after this read.
-	// An HA record does not move either (RHA-P1a-C1), on the same read, and
-	// SetRecordRegion refuses one again under its CAS (final review F3).
-	switch block, ha, err := placeMoveBlock(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app); {
+	// A place re-homes every record of the app, so it is refused before any
+	// write for an app whose established kind is rootfs (Paul's ruling,
+	// Task 13 round 3): an instance with a runtime never moves, and only a
+	// rootfs app has them. The kind is fixed at the app's first ship
+	// (release.EstablishedKind), so no record, route or reconcile pass can
+	// race this check; a kind that cannot be read refuses it too. Then a
+	// record or route with a runtime, a seed that may not move yet (spec
+	// §5.8) and an HA record (RHA-P1a-C1) refuse it, and a record that
+	// cannot be read. The app lock holds
+	// from these reads through the last write: every console create of an
+	// instance record takes it (createRecordWithLifetime,
+	// createRecordMarked), so a first ship that lands during the place cannot
+	// put a record under it. SetRecordRegion and registry.SetPlacement refuse
+	// a runtime row again in the write itself, and SetRecordRegion an HA
+	// record under its CAS (final review F3).
+	defer s.lockApp(acct.Sqid, app)()
+	switch kind, err := release.EstablishedKind(ctx, s.cfg.Releases, acct.Sqid, app); {
 	case err != nil:
+		log.Printf("console: place %s/%s: read the app's kind: %v", acct.Sqid, app, err)
+		return http.StatusBadGateway, placeSeedReadFailed
+	case kind.Kind == release.KindRootfs:
+		return http.StatusConflict, rootfsPlaceWords
+	}
+	recs, err := placeRecords(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app)
+	if err != nil {
 		log.Printf("console: place %s/%s: read instances: %v", acct.Sqid, app, err)
 		return http.StatusBadGateway, placeSeedReadFailed
-	case block != "":
+	}
+	before, err := reg.List()
+	if err != nil {
+		log.Printf("console: place %s/%s: list routes: %v", acct.Sqid, app, err)
+		return http.StatusBadGateway, "could not read the app's routes — try again"
+	}
+	if placeRootfsBlock(recs) || placeRootfsRoutes(before, acct.Sqid, app) {
+		return http.StatusConflict, rootfsPlaceWords
+	}
+	if block := placeSeedBlock(recs); block != "" {
 		return http.StatusConflict, provision.SeedMoveSentence(block)
-	case ha != nil:
+	}
+	if ha := placeHABlock(recs); ha != nil {
 		return http.StatusConflict, haMoveSentence(s.offlineName(ha.Region))
 	}
 
@@ -695,6 +767,9 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 			continue
 		}
 		if err := reg.SetPlacement(rt.Host, target); err != nil {
+			if errors.Is(err, registry.ErrRuntimePlacement) {
+				return http.StatusConflict, rootfsPlaceWords
+			}
 			log.Printf("console: place %s/%s: set placement on %s: %v", acct.Sqid, app, rt.Host, err)
 			return http.StatusBadGateway, "could not update every route — try again"
 		}
@@ -729,6 +804,9 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 				continue
 			}
 			if msg := seedMoveConflict(err); msg != "" {
+				return http.StatusConflict, msg
+			}
+			if msg := rootfsMoveConflict(err); msg != "" {
 				return http.StatusConflict, msg
 			}
 			if msg := s.haMoveConflict(err); msg != "" {

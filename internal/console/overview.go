@@ -193,7 +193,7 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 				// health. Counted, and neither reporting nor asleep.
 			} else if reporting[rt.Host] || rt.boxAwake {
 				st.InstanceReporting++
-			} else if rt.Hibernate && rt.Status != "failed" {
+			} else if rt.Hibernate && rt.Status != "failed" { // display: a resident reads as running, which is true
 				// A failed instance (one held down after a failed build) is
 				// not sleeping: it will not wake, so it is not counted here.
 				st.InstanceAsleep++

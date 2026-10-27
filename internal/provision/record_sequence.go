@@ -116,9 +116,12 @@ type preparedRecord struct {
 // Legacy absent counters and no claim context retain the exact body bytes.
 // A before marked by a migration (incarnation_migrating) is refused with
 // ErrRecordMigrating unless ctx carries WithMigration of that marker; a
-// create-only write reads no before and is unaffected. A body whose kind
-// differs from before's is refused with ErrKindChange, except a create or a
-// tombstone (checkKindUnchanged).
+// create-only write reads no before and is unaffected. A write that moves
+// the runtime, or a rootfs record's hibernation, is refused with
+// ErrRuntimeProtected (runtimeFixed, on the body handed in and on the bytes
+// Put stores): this guard is every writer's. A body whose kind differs from
+// before's is refused with ErrKindChange, except a create or a tombstone
+// (checkKindUnchanged). A before of {} is a create and takes no etag.
 func WriteRecord(ctx context.Context, s release.Store, key string, before, body []byte, etag string) (string, uint64, error) {
 	if !IsRecordKey(key) {
 		return "", 0, ErrRecordSequence
@@ -127,11 +130,17 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 	if err != nil {
 		return "", 0, err
 	}
+	if len(fields) == 0 && etag != "" {
+		return "", 0, ErrRecordSequence // a create is create-only; {} never stands in for a read
+	}
 	if err := checkRecordMarker(ctx, before); err != nil {
 		return "", 0, err
 	}
 	_, candidate, err := RecordSequence(body)
 	if err != nil {
+		return "", 0, err
+	}
+	if err := runtimeFixed(before, body); err != nil {
 		return "", 0, err
 	}
 	exact := bytes.Equal(before, body)
@@ -155,6 +164,9 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 			return "", 0, err
 		}
 		p.body, p.seq, p.sequenced = append([]byte(nil), body...), base+1, true
+	}
+	if err := runtimeFixed(before, body); err != nil {
+		return "", 0, err // the bytes Put stores, after any sequencing, pass too
 	}
 	// A record's kind is fixed at create (nearest-region never-reuse,
 	// hostsused.go): only a create ({} before) or a tombstone may differ.

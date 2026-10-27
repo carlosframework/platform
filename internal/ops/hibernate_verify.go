@@ -55,7 +55,9 @@ func HibernatingHosts(reg *registry.Registry) ([]HibernatingRoute, error) {
 		if r.Backing == registry.BackingUnit {
 			continue
 		}
-		if r.Hibernate && r.DBPath != "" {
+		// FleetDBsWithSkipped's exclusion, the same expression: a resident
+		// rootfs row is drilled here, never by box-wide litestream.
+		if r.ActivatorLeased() && r.DBPath != "" {
 			hosts = append(hosts, HibernatingRoute{Host: r.Host, DBPath: r.DBPath})
 		}
 	}

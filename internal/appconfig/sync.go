@@ -638,7 +638,7 @@ func syncHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.Route
 	case err != nil:
 		fmt.Printf("  %s: config updated but restart failed: %v\n", rt.Host, err)
 		a.RestartError = err.Error()
-	case rt.Hibernate:
+	case rt.Hibernate: // left on Hibernate: a resident's config change is a bounce, and the rootfs tick restarts it
 		a.Hibernating = true
 		fmt.Printf("  %s: config updated, hibernating — delivered on wake\n", rt.Host)
 	default:

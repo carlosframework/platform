@@ -210,6 +210,47 @@ func AppendLayoutIntent(ctx context.Context, s Store, in LayoutIntent) (LayoutIn
 // this floor. TestLayoutFloorIsTheFirstReleaseWhereNestedRowsWake pins it.
 var LayoutFloor = SemVer{Major: 0, Minor: 25, Patch: 0}
 
+// RootfsLifecycleFloor is the first platform release that runs rootfs
+// instances' lifecycle (rootfs apps Plan 3, Group A: resident rows, the
+// rootfs swap, carlos run). Plan 2's releases (v0.28.17 on) already ship
+// the rootfs unit templates without it, so only the version tells the
+// two apart. The latest tag at the time of writing is
+// v0.28.25, and v0.28.x releases are still cut from a main without Group
+// A, so this names a minor bump: the first release cut from a main that
+// contains Group A MUST be v0.29.0, and no release without Group A may be
+// numbered v0.29.0 or later.
+//
+// The floor is judged by the console (console/rootfsfloor.go, Paul's
+// ruling, Task 15 round 4): a channel whose current pointer is at or above
+// it is never moved below it, or to a release whose version does not
+// parse, unless the operator passes RootfsFloorOverrideFlag; the check
+// comes before any activation reservation. An apply an operator runs by
+// hand on a box judges the box's installed release the same way
+// (host/systemapply.go). TestRootfsLifecycleFloorIsPinned pins it.
+var RootfsLifecycleFloor = SemVer{Major: 0, Minor: 29, Patch: 0}
+
+// RootfsFloorOverrideFlag is the override's flag name, on `carlos system
+// update`, `carlos system rollback` and `carlos system apply`.
+const RootfsFloorOverrideFlag = "allow-below-rootfs-floor"
+
+// RootfsFloorOverrideUsage (RFS-3-C32) is the override flag's help text,
+// shared by the three commands.
+const RootfsFloorOverrideUsage = "allow a release below v0.29.0 where v0.29.0 or later runs now. boxes may have rootfs instances that release cannot run"
+
+// RootfsFloorAllows reports whether a channel (or a box) running installed
+// may move to candidate under the rootfs floor without the override:
+// always when installed is below the floor or does not parse, and when it
+// is at or above it only to a candidate whose version parses at or above
+// it.
+func RootfsFloorAllows(installed, candidate string) bool {
+	in, ok := ParseReleaseVersion(installed)
+	if !ok || in.Compare(RootfsLifecycleFloor) < 0 {
+		return true
+	}
+	c, ok := ParseReleaseVersion(candidate)
+	return ok && c.Compare(RootfsLifecycleFloor) >= 0
+}
+
 // ParseReleaseVersion parses a release tag with or without its leading v.
 func ParseReleaseVersion(version string) (SemVer, bool) {
 	return ParseSemVer(strings.TrimPrefix(version, "v"))

@@ -1289,7 +1289,16 @@ func (r *Registry) Delete(host string) error {
 // because a rung is read only on the activator's wake path and describes
 // nothing on a route that no longer sleeps. This statement's own
 // `excluded.hibernate = 0` arm is that same rule reaching the full-row
-// callers. See SetHibernate for the whole of it.
+// callers. See SetHibernate for the whole of it. Both clear only a binary
+// row's rung, keyed on the row's effective runtime (the incoming one on a
+// re-tenanted host, else the stored one): the database of a row with any
+// runtime is the activator's to replicate awake or asleep
+// (Route.ActivatorLeased).
+//
+// `hibernate` is a plain overwrite except on a rootfs row (stored runtime
+// not ""), whose hibernation is fixed at mint like its runtime: the stored
+// value stays unless the host is re-tenanted, which is a new life and takes
+// the incoming value, as `runtime` does.
 //
 // `addrs` and `health` (multi-upstream routing, issue #152) are, by
 // contrast, PLAIN overwrites — see their ON CONFLICT clause below — same as
@@ -1398,8 +1407,46 @@ func (r *Registry) Upsert(t Route) error {
 		_, err := r.remote.call(nil, remoteRequest{Method: "Upsert", TValue: t}, nil)
 		return err
 	}
+	return r.upsert(t, "")
+}
+
+// UpsertUnlessRootfs is Upsert for `carlos add`, refusing in the same
+// statement when the stored row's runtime is not "": the conflict arm's
+// WHERE also requires routes.runtime = ”, so a rootfs row minted after the
+// caller's own read is never overwritten, and a re-tenanted host never
+// loses its runtime through this door. It returns ErrRootfsRow then. A
+// missing host is inserted as Upsert inserts it. Ordinary Upsert, and its
+// re-tenancy rule, is unchanged.
+func (r *Registry) UpsertUnlessRootfs(t Route) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertUnlessRootfs", TValue: t}, nil)
+		return err
+	}
+	err := r.upsert(t, " AND routes.runtime = ''")
+	if !errors.Is(err, ErrClaimOwnership) {
+		return err
+	}
+	// Nothing was written. Tell a rootfs row from a claim mismatch; a row
+	// that changed again since only changes the error, never the write.
+	rt, gerr := r.Get(t.Host)
+	if gerr != nil {
+		return gerr
+	}
+	if rt != nil && rt.Runtime != "" {
+		return ErrRootfsRow
+	}
+	return err
+}
+
+// upsert is Upsert's statement. guard, when not "", is ANDed onto the
+// conflict arm's WHERE; a conflict it refuses writes nothing and reads as
+// ErrClaimOwnership here. A stored row with a runtime keeps its hibernation
+// and its region unless the incoming row names another tenant (a new life
+// on the hostname): an instance with a runtime never moves, whichever
+// writer upserts over it (a domains apex mint copies a sibling's region).
+func (r *Registry) upsert(t Route, guard string) error {
 	if !carriesAliases(t) {
-		return upsertRoute(r.sql, t)
+		return upsertRoute(r.sql, t, guard)
 	}
 	// A row that can carry platform aliases (#338) is written in one
 	// transaction with them: the same tenant's aliases that named its
@@ -1410,7 +1457,7 @@ func (r *Registry) Upsert(t Route) error {
 		if err != nil {
 			return err
 		}
-		if err := upsertRoute(tx, t); err != nil {
+		if err := upsertRoute(tx, t, guard); err != nil {
 			return err
 		}
 		cur, err := getRouteTx(tx, t.Host)
@@ -1426,8 +1473,8 @@ func (r *Registry) Upsert(t Route) error {
 }
 
 // upsertRoute is Upsert's statement, on the database or inside a
-// transaction.
-func upsertRoute(db txer, t Route) error {
+// transaction. guard, when not "", is ANDed onto the conflict arm's WHERE.
+func upsertRoute(db txer, t Route, guard string) error {
 	res, err := db.Exec(`
 INSERT INTO routes (`+routeCols+`)
 VALUES (`+placeholders(routeColCount)+`)
@@ -1438,15 +1485,18 @@ ON CONFLICT(host) DO UPDATE SET
   last_error=excluded.last_error,
   db_path=excluded.db_path, version=excluded.version,
   prev_version=excluded.prev_version, app=excluded.app, pool=excluded.pool,
-  region=excluded.region, channel=excluded.channel,
-  hibernate=excluded.hibernate, canary=excluded.canary,
+  region=CASE WHEN routes.runtime != '' AND NOT (`+tenantChangedSQL+`) THEN routes.region ELSE excluded.region END,
+  channel=excluded.channel,
+  hibernate=CASE WHEN routes.runtime != '' AND NOT (`+tenantChangedSQL+`) THEN routes.hibernate ELSE excluded.hibernate END,
+  canary=excluded.canary,
   next_due=excluded.next_due,
   backing=excluded.backing, status_named=excluded.status_named,
   platform=excluded.platform, dns_status=excluded.dns_status,
   dns_checked_at=excluded.dns_checked_at,
   cert_expires_at=excluded.cert_expires_at, account=excluded.account,
   environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END,
-  replication=CASE WHEN excluded.hibernate = 0 THEN '' WHEN excluded.replication = '' THEN routes.replication ELSE excluded.replication END,
+  replication=CASE WHEN excluded.hibernate = 0 AND (CASE WHEN `+tenantChangedSQL+` THEN excluded.runtime ELSE routes.runtime END) = '' THEN ''
+    WHEN excluded.replication = '' THEN routes.replication ELSE excluded.replication END,
   caps=CASE WHEN excluded.caps = '' THEN routes.caps ELSE excluded.caps END,
   tunnel=CASE WHEN excluded.tunnel = '' THEN routes.tunnel ELSE excluded.tunnel END,
   provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
@@ -1479,7 +1529,7 @@ ON CONFLICT(host) DO UPDATE SET
     WHEN excluded.policy_expires_at = '' THEN routes.policy_expires_at ELSE excluded.policy_expires_at END,
   ha=MAX(routes.ha, excluded.ha)
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
-AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
+AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`+guard,
 		routeArgs(normalizeRoute(t))...)
 	if err != nil {
 		return err
@@ -1510,8 +1560,13 @@ func normalizeRoute(t Route) Route {
 	// the activator's wake path is its only reader, and box-wide
 	// /etc/litestream.yml covers every non-hibernating database at its own
 	// interval — so a stored `daily` would be reported by `carlos routes`
-	// while the database was streamed every second. See SetHibernate.
-	if !t.Hibernate {
+	// while the database was streamed every second. See SetHibernate. That
+	// holds for a binary row only. A rung means the activator replicates,
+	// and a row with any runtime keeps its rung awake or asleep: the
+	// activator holds its lease and replication (Route.ActivatorLeased),
+	// a resident's and an unknown runtime's alike (fixed and inert: owned,
+	// never started, never claimed by box-wide litestream).
+	if !t.Hibernate && t.Runtime == "" {
 		t.Replication = ""
 	}
 	// #162's replica invariant, its clean form: a replica SET on a row that
@@ -2726,7 +2781,10 @@ func (r *Registry) SetPlacement(host, target string) error {
 			return fmt.Errorf("invalid placement target %q (want \"\" or \"fleet/<name>\")", target)
 		}
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET region = ? WHERE host = ?`, target, host)
+	// A row with a runtime never moves (rootfs apps Plan 3 Task 13): the
+	// statement itself leaves it as it is unless the target is already its
+	// region, so the refusal holds whoever else writes the row meanwhile.
+	res, err := r.sql.Exec(`UPDATE routes SET region = ? WHERE host = ? AND (runtime = '' OR region = ?)`, target, host, target)
 	if err != nil {
 		return err
 	}
@@ -2735,6 +2793,13 @@ func (r *Registry) SetPlacement(host, target string) error {
 		return err
 	}
 	if n == 0 {
+		rt, err := r.Get(host)
+		if err != nil {
+			return err
+		}
+		if rt != nil && rt.Runtime != "" {
+			return ErrRuntimePlacement
+		}
 		return fmt.Errorf("no route for host %q", host)
 	}
 	return nil
@@ -2950,7 +3015,13 @@ func (r *Registry) SetServingVersion(host, ver string) error {
 // and any door added later will too. The third writer, a full-row Upsert
 // carrying hibernate=0 (`carlos add` with no --hibernate), is covered by the
 // matching arm of that statement's ON CONFLICT clause. Between them the
-// invariant is total: a non-empty `replication` implies a hibernating row.
+// invariant is total: a non-empty `replication` implies a row whose database
+// the activator replicates, a hibernating row or a rootfs one.
+//
+// A row whose Runtime is not "" is refused with ErrRuntimeFixed and nothing
+// changes: a rootfs row's hibernation is fixed when it is minted, like its
+// runtime (spec §5.0), so this door cannot reach it, and neither can the
+// rung-clearing above.
 //
 // Clearing rather than preserving-for-later is deliberate. A preserved class
 // is invisible state that changes behaviour weeks after it was typed, and
@@ -2963,12 +3034,28 @@ func (r *Registry) SetHibernate(host string, on bool) error {
 		return err
 	}
 
+	var res sql.Result
+	var err error
 	if !on {
-		_, err := r.sql.Exec(`UPDATE routes SET hibernate = 0, replication = '' WHERE host = ?`, host)
+		res, err = r.sql.Exec(`UPDATE routes SET hibernate = 0, replication = '' WHERE host = ? AND runtime = ''`, host)
+	} else {
+		res, err = r.sql.Exec(`UPDATE routes SET hibernate = 1 WHERE host = ? AND runtime = ''`, host)
+	}
+	if err != nil {
 		return err
 	}
-	_, err := r.sql.Exec(`UPDATE routes SET hibernate = 1 WHERE host = ?`, host)
-	return err
+	if n, err := res.RowsAffected(); err != nil || n != 0 {
+		return err
+	}
+	// Nothing matched: no row (today's silent no-op), or a rootfs row.
+	rt, err := r.Get(host)
+	if err != nil {
+		return err
+	}
+	if rt != nil && rt.Runtime != "" {
+		return ErrRuntimeFixed
+	}
+	return nil
 }
 
 // SetNextDue records the earliest server-side scheduled work for a host, so
@@ -3029,6 +3116,35 @@ func (r *Registry) AlwaysOnWorkers() ([]Route, error) {
 
 	rows, err := r.sql.Query(`SELECT ` + routeCols + ` FROM routes
 WHERE kind = 'sidecar' AND hibernate = 0 AND (status = '' OR status = 'ready') ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Route
+	for rows.Next() {
+		t, err := scanRoute(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ResidentInstances returns every row Route.Resident names that the
+// activator may start on its own: an always-awake rootfs instance in a
+// runnable status ("ready" or the legacy ""), with no hold, no uncommitted
+// import, a socket to serve on, and neither a unit nor a tunnel behind it.
+// The residency sweep asks it, as AlwaysOnWorkers' sweep does for sidecars.
+func (r *Registry) ResidentInstances() ([]Route, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ResidentInstances"}, nil)
+		return out.Routes, err
+	}
+
+	rows, err := r.sql.Query(`SELECT ` + routeCols + ` FROM routes
+WHERE kind = 'instance' AND runtime = '` + RuntimeRootfsV1 + `' AND hibernate = 0 AND (status = '' OR status = 'ready')
+AND hold_op = '' AND import_gate = '' AND socket != '' AND backing = '' AND tunnel = '' ORDER BY host`)
 	if err != nil {
 		return nil, err
 	}

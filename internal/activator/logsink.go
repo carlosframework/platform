@@ -137,6 +137,16 @@ func memberSafeWakeReason(err error) string {
 		// N1).
 		err = ErrFenced
 	}
+	if errors.Is(err, errRootfsReplicaMissing) {
+		// A rootfs row that has served, with no database and no replica
+		// (Plan 3 Task 7): RFS-3-C15, whole.
+		return "wake failed: " + rootfsReplicaMissingText
+	}
+	if errors.Is(err, errRootfsUnarmed) {
+		// A rootfs row on a box whose overlap scheduler has not armed (Plan
+		// 3 Task 7, D2): RFS-3-C12 with RFS-3-C14, the wake event's words.
+		return rootfsUnarmedEvent()
+	}
 	if errors.Is(err, ErrBuildNotPublished) {
 		// A worker wake refused because its build could not be published
 		// before the exec (plan 4's ErrBuildNotPublished, flag on or off).

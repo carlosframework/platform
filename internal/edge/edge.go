@@ -810,10 +810,10 @@ func (e *Edge) Reload() error {
 			// An activator-managed instance's process binds a generation
 			// socket, not t.Socket, once generations are on (spec §7.1):
 			// every new connection asks the activator for the current one.
-			// t.Kind/t.Hibernate are the activator-managed test below
+			// t.ActivatorOwned() is the activator-managed test below
 			// (hib); viaTunnel is false in this arm by construction.
 			var p *httputil.ReverseProxy
-			if e.gens != nil && t.Kind == "instance" && t.Hibernate {
+			if e.gens != nil && t.ActivatorOwned() {
 				p, genManaged = appSocketProxy(t.Host, e.gens, e.genPools), true
 			} else {
 				p = unixProxy(t.Socket)
@@ -924,9 +924,11 @@ func (e *Edge) Reload() error {
 		if t.Version != "" && t.Kind != "static" && t.Kind != "status" && !genManaged {
 			proxy = versionHeader(t.Version, proxy)
 		}
-		// Hibernation is per-host: only an instance whose route carries the
-		// hibernate flag is activator-managed; unflagged instances and sibling
-		// services are proxied straight. With an activator wired but no route
+		// Hibernation is per-host: only an instance the activator owns (its
+		// route carries the hibernate flag, or a runtime: a resident rootfs
+		// instance never sleeps but is the activator's all the same,
+		// registry.Route.ActivatorOwned) is activator-managed; unflagged
+		// binary instances and sibling services are proxied straight. With an activator wired but no route
 		// flagged, the edge therefore behaves exactly as it does without one —
 		// so the binary + env can ship fleet-wide first, and the flag flips
 		// one instance at a time.
@@ -944,7 +946,7 @@ func (e *Edge) Reload() error {
 		// this platform edge must never manage it either. The lease race is
 		// the backstop if the fallback rule (fleetProxy) ever routes two
 		// requests to two different boxes for the same route in a gap.
-		hib := e.act != nil && t.Kind == "instance" && t.Hibernate && !viaTunnel
+		hib := e.act != nil && t.ActivatorOwned() && !viaTunnel
 		if hib {
 			managed[t.Host] = true
 		}
@@ -977,7 +979,7 @@ func (e *Edge) Reload() error {
 		// a value the box itself controls, per logThrottled's rule. Not a
 		// refusal to serve: dropping the route would only trade a 502 for a
 		// 404, and the row may yet be served once an activator arms.
-		if e.act == nil && t.Kind == "instance" && t.Hibernate && !viaTunnel {
+		if e.act == nil && t.ActivatorOwned() && !viaTunnel {
 			e.logThrottled("no-activator "+t.Host, fmt.Sprintf(
 				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))

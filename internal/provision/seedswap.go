@@ -47,7 +47,7 @@ func importShape(rt registry.Route) string {
 		return "canary"
 	case rt.FleetBox != "":
 		return "fleet_box"
-	case rt.Kind == "instance" && rt.Hibernate:
+	case rt.Kind == "instance" && rt.Hibernate: // left on Hibernate: a rootfs record carries no seed (D5)
 		return "hibernate"
 	case rt.ClaimOwnership != (registry.ClaimOwnership{}):
 		return "claim_owner"

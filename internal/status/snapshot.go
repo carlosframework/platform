@@ -1014,7 +1014,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			sidecars++
 		case r.Kind == "static":
 			counts.Static++
-		case r.Hibernate:
+		case r.Hibernate: // left on Hibernate: display, and a resident reads as running, which is true
 			counts.Hibernating++
 			if p.Listening == nil {
 				awakeKnown = false

@@ -124,6 +124,13 @@ type Record struct {
 	// plain bool would read those as false and un-hibernate the fleet on
 	// the first pass after deploy. nil = HibernateOrDefault's derivation.
 	Hibernate *bool `json:"hibernate,omitempty"`
+	// Runtime is how the instance's process runs: "" (every record before
+	// the field, and every binary instance) is today's launch,
+	// RuntimeRootfsV1 a rootfs image (registry.Route.Runtime). Set at mint
+	// from the release (RuntimeFromManifest) and fixed after it, with a
+	// rootfs record's Hibernate: WriteRecord refuses any write that moves
+	// either (ErrRuntimeProtected). ValidateShape refuses an unknown value.
+	Runtime string `json:"runtime,omitempty"`
 	// Environment is the named config bundle this route binds to ("" = the
 	// app's default bundle alone). The second member-facing axis of
 	// `carlos route`, and owned by this record for the same reason Channel
@@ -730,7 +737,8 @@ func ValidateShape(rec Record) error {
 	}
 	// Same wedge as static+hibernate, arriving from the other side. Addr does
 	// NOT exclude a route from activator management: internal/edge's gate is
-	// `Kind == "instance" && Hibernate && !viaTunnel`, so an addr-backed
+	// `ActivatorOwned() && !viaTunnel` (an instance, hibernating or with a
+	// runtime; validateRuntime refuses addr on a rootfs record), so an addr-backed
 	// instance flagged for hibernation is armed for an exec-child wake it has
 	// no socket for and whose process the platform never spawned.
 	// HibernateOrDefault's own derivation already states the invariant ("an
@@ -738,7 +746,7 @@ func ValidateShape(rec Record) error {
 	if len(rec.AddrsOrDefault()) > 0 && rec.Hibernate != nil && *rec.Hibernate {
 		return errors.New("addr with hibernate: an addr-backed route proxies to a process the platform does not spawn and has no socket to wake, so arming the activator for it would wedge the host — drop hibernate")
 	}
-	return nil
+	return validateRuntime(rec)
 }
 
 // validAddr checks one upstream's shape: host:port, with the port an
@@ -1000,6 +1008,10 @@ func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
 // would keep the region they were created under forever, silently exempt
 // from the placement a caller was just told had taken effect.
 //
+// A change of region is a move, so it carries the move rules of the seed
+// (seedMoveRefusal) and the runtime (rootfsMoveRefusal); a write that
+// leaves the region as it is never refuses for either.
+//
 // Not-found is returned verbatim (os.ErrNotExist-wrapped): a caller walking
 // a key list that has gone stale between listing and this call should see
 // the record is gone, not a manufactured success for a write that touched
@@ -1012,6 +1024,9 @@ func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, regi
 	_, err := updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
 		if rec.Region != region {
 			if err := seedMoveRefusal(rec); err != nil {
+				return err
+			}
+			if err := rootfsMoveRefusal(rec); err != nil {
 				return err
 			}
 			if rec.HA {
@@ -1473,6 +1488,9 @@ func MoveRequest(to string, now time.Time) func(*Record) error {
 		if err := seedMoveRefusal(rec); err != nil {
 			return err
 		}
+		if err := rootfsMoveRefusal(rec); err != nil {
+			return err
+		}
 		if rec.ActiveRun.Open() {
 			return &MoveRunOpenError{Run: *rec.ActiveRun}
 		}
@@ -1508,6 +1526,9 @@ type MoveStart struct {
 func MoveStartTransition(p MoveStart) func(*Record) error {
 	return func(rec *Record) error {
 		if err := seedMoveRefusal(rec); err != nil {
+			return err
+		}
+		if err := rootfsMoveRefusal(rec); err != nil {
 			return err
 		}
 		if rec.ActiveRun.Open() {

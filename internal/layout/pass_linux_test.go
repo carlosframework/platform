@@ -1457,7 +1457,7 @@ func TestConvergeQuarantinesPlantedEntriesAndMigrates(t *testing.T) {
 	if n := p.Note(host); !strings.Contains(n, "kept aside") || !strings.Contains(n, "creds.q-") {
 		t.Errorf("note = %q", n)
 	}
-	if _, held := p.Held(host); held {
+	if _, held := p.Held(registry.Route{Host: host}); held {
 		t.Error("a quarantined entry became a hold")
 	}
 }
@@ -1484,7 +1484,7 @@ func TestConvergeHoldsAFlatHostWhoseMoveWasRefusedAfterItsStop(t *testing.T) {
 	if f.fences[host] == 0 {
 		t.Fatal("the fence was lifted; the host would wake flat on its next request")
 	}
-	if why, held := p.Held(host); !held || !strings.Contains(why, "2 names") {
+	if why, held := p.Held(registry.Route{Host: host}); !held || !strings.Contains(why, "2 names") {
 		t.Fatalf("Held = %q %v", why, held)
 	}
 	// The tenant keeps the link alive: every pass meets the same refusal,
@@ -1508,7 +1508,7 @@ func TestConvergeHoldsAFlatHostWhoseMoveWasRefusedAfterItsStop(t *testing.T) {
 	if res[host].Outcome != "unchanged" || f.fences[host] != 0 {
 		t.Fatalf("flat intent: %+v fence=%d", res[host], f.fences[host])
 	}
-	if _, held := p.Held(host); held {
+	if _, held := p.Held(registry.Route{Host: host}); held {
 		t.Fatal("still held under a flat intent")
 	}
 	// Back to nested, still linked: held again. Then the operator removes
@@ -1521,7 +1521,7 @@ func TestConvergeHoldsAFlatHostWhoseMoveWasRefusedAfterItsStop(t *testing.T) {
 	if res[host].Outcome != "migrated" || f.fences[host] != 0 {
 		t.Fatalf("after the link is gone: %+v fence=%d", res[host], f.fences[host])
 	}
-	if _, held := p.Held(host); held {
+	if _, held := p.Held(registry.Route{Host: host}); held {
 		t.Fatal("still held after the move went through")
 	}
 }
@@ -1634,7 +1634,7 @@ func TestRestoreHoldsReholdsFromTheMarkerWhileTheReasonPersists(t *testing.T) {
 	if f2.fences[host] == 0 {
 		t.Fatal("the restored hold installed no fence; the host would wake flat")
 	}
-	if why, held := p2.Held(host); !held || !strings.Contains(why, "2 names") {
+	if why, held := p2.Held(registry.Route{Host: host}); !held || !strings.Contains(why, "2 names") {
 		t.Fatalf("Held after restore = %q %v", why, held)
 	}
 	// Unreadable intent is the fail-closed side: held too.
@@ -1760,7 +1760,7 @@ func TestConvergeDisplacesABlockerAtTheAsideDirectory(t *testing.T) {
 			if blockers != 1 {
 				t.Fatalf("layout dir = %v, want the one displaced blocker", entries)
 			}
-			if _, held := p.Held(host); held {
+			if _, held := p.Held(registry.Route{Host: host}); held {
 				t.Fatal("the blocker became a hold")
 			}
 		})

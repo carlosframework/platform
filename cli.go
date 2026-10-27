@@ -68,6 +68,41 @@ func reservedSlugs() map[string]bool {
 	return out
 }
 
+// refuseAddRootfs stops a re-add of a host whose row runs a rootfs image.
+// Such a row comes from its record: its runtime and hibernation are fixed
+// at mint, and this verb's full-row Upsert would rewrite its socket,
+// database path and flags from box defaults. Checked before
+// refuseAddNested, so a rootfs row at the nested paths gets this reason.
+// A diagnostic (log), not copy.
+//
+// This read is the early answer only. The write is addWrite's
+// UpsertUnlessRootfs, which refuses in the same statement, so a rootfs row
+// minted between this read and the write is refused too.
+func refuseAddRootfs(host string, existing *registry.Route) error {
+	if existing != nil && existing.Runtime != "" {
+		return addRootfsRefusal(host)
+	}
+	return nil
+}
+
+func addRootfsRefusal(host string) error {
+	return fmt.Errorf("add %s: the row runs a rootfs image; a rootfs row comes from its record, not this verb. nothing was changed", host)
+}
+
+// addWrite is runAdd's one write: Upsert, refused atomically over a row
+// with a runtime (registry.UpsertUnlessRootfs).
+func addWrite(r *registry.Registry, host string, route registry.Route) error {
+	err := r.UpsertUnlessRootfs(route)
+	if errors.Is(err, registry.ErrRootfsRow) {
+		return addRootfsRefusal(host)
+	}
+	return err
+}
+
+// addBeforeWrite is a test seam: when set, runAdd calls it between its read
+// of the row and its write. Nil outside tests.
+var addBeforeWrite func(host string)
+
 // refuseAddNested stops a re-add of a host whose row is on the nested
 // layout. Upsert overwrites the socket, database path and hibernate flag
 // with this verb's flat defaults, which would leave the row pointing at
@@ -105,8 +140,10 @@ func addMintsNested(ctx context.Context, store release.Store, boxLabel func() st
 			return in.Mode == release.LayoutModeNested, nil
 		}
 	}
+	// Only a binary row is evidence the box moved: a row with a runtime is
+	// minted nested on every box.
 	for _, rt := range routes {
-		if activator.ActivatorManaged(rt) && provision.NestedPaths(dd, rt) {
+		if activator.ActivatorManaged(rt) && rt.Runtime == "" && provision.NestedPaths(dd, rt) {
 			return true, nil
 		}
 	}
@@ -272,6 +309,9 @@ func runAdd(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if err := refuseAddRootfs(host, existing); err != nil {
+		log.Fatalf("%v", err)
+	}
 	if err := refuseAddNested(host, existing, dataDir()); err != nil {
 		log.Fatalf("%v", err)
 	}
@@ -332,7 +372,10 @@ func runAdd(args []string) {
 		// annotation, not a loss of state.
 		route.Replicas = existing.Replicas
 	}
-	if err := r.Upsert(route); err != nil {
+	if addBeforeWrite != nil {
+		addBeforeWrite(host)
+	}
+	if err := addWrite(r, host, route); err != nil {
 		log.Fatal(err)
 	}
 	if existing != nil {
@@ -1513,6 +1556,13 @@ func refuseUnflagNested(rt registry.Route, dataDir string) error {
 // always proceeds: stopping a route from hibernating can never contradict a
 // declaration.
 func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool) {
+	// A row with a runtime has its hibernation fixed at mint
+	// (registry.SetHibernate refuses it with ErrRuntimeFixed). Refused first,
+	// before any dry-run plan or other rail, the way refuseAddRootfs refuses
+	// `carlos add`. A diagnostic (log), not copy.
+	if rt.Runtime != "" {
+		log.Fatalf("route: %s: the row runs a rootfs image; its hibernation is fixed when it is minted and comes from its record, not this verb. nothing was changed", rt.Host)
+	}
 	if platformCanaryOwnedRow(rt) {
 		// mintedRoute (internal/domains/reconcile.go) never sets Hibernate,
 		// and Upsert does not preserve it, so a flip here is reverted to
@@ -1791,7 +1841,8 @@ func unitWord(unit string) string {
 // is read in exactly one place — the activator's wake path — and
 // /etc/litestream.yml covers everything box-wide litestream is NOT told to
 // leave alone, at its own interval. What it is told to leave alone is
-// `r.Hibernate && r.DBPath != ""` (internal/ops/litestream.go), so BOTH
+// `r.ActivatorLeased() && r.DBPath != ""` (internal/ops/litestream.go:
+// hibernating rows, and every instance with a runtime), so BOTH
 // halves are required: a non-hibernating route, and a hibernating route
 // whose row names no database, are each swept into the box-wide config and
 // each would have the column written, reported as set, and read by nothing —
@@ -1832,12 +1883,14 @@ func runRouteReplication(r *registry.Registry, rt registry.Route, class string, 
 // pure function for the reason unitRail and backingRail are: a rail nobody
 // can exercise without running the process is a rail nobody tests.
 func replicationRail(rt registry.Route) error {
-	if !rt.Hibernate {
+	// ActivatorLeased, the box-wide exclusion's own test: a resident rootfs
+	// instance never hibernates, but the activator replicates it.
+	if !rt.ActivatorLeased() {
 		return fmt.Errorf("route does not hibernate — the replication class is read only where the activator replicates, on wake, and /etc/litestream.yml (which covers every NON-hibernating database on this box) has its own interval. "+
 			"Setting a rung here would write a column nothing reads. Use `carlos route --host %s --hibernate` first if this route should be activator-managed", rt.Host)
 	}
 	// Hibernation alone was never the premise — the exclusion it stands on
-	// is `r.Hibernate && r.DBPath != ""` (ops.FleetDBsWithSkipped), and
+	// is `r.ActivatorLeased() && r.DBPath != ""` (ops.FleetDBsWithSkipped), and
 	// provision.routeFor's comment already records this trap from the other
 	// side. A hibernating route whose row names no database is NOT excluded
 	// from box-wide litestream: the dataDir glob claims its file anyway and

@@ -335,6 +335,10 @@ type systemUpdateRequest struct {
 	Version   string `json:"version"`
 	Upload    string `json:"upload"`
 	Spread    string `json:"spread"`
+	// AllowBelowRootfsFloor is `carlos system update
+	// --allow-below-rootfs-floor`: the rootfs floor's override
+	// (rootfsfloor.go), part of the activation request's identity.
+	AllowBelowRootfsFloor bool `json:"allow_below_rootfs_floor"`
 }
 
 // handleAPISystemUpdate starts the promote and answers with a job id. The
@@ -392,6 +396,15 @@ func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
 	if in.Version != "" && in.Upload == "" {
 		if reason := s.layoutDowngradeBlocked(r.Context(), in.Version); reason != "" {
 			jsonError(w, http.StatusConflict, reason)
+			return
+		}
+	}
+	// The rootfs floor, the same way, for a named release: the job asks
+	// again before it reserves or writes (promoteHostUpdate), which also
+	// covers the latest release and an upload.
+	if in.Version != "" {
+		if _, err := s.rootfsFloorGate(r.Context(), in.Component, in.Channel, in.Version, in.AllowBelowRootfsFloor); errors.Is(err, errRootfsFloorPromotion) {
+			jsonError(w, http.StatusConflict, err.Error())
 			return
 		}
 	}
@@ -521,7 +534,7 @@ func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob,
 			}
 		}
 		p, err := s.promoteHostUpdate(ctx, rel, in.Component, in.Channel,
-			release.SystemPromoteOptions{Actor: actor, Spread: spread})
+			release.SystemPromoteOptions{Actor: actor, Spread: spread, AllowBelowRootfsFloor: in.AllowBelowRootfsFloor})
 		if err != nil {
 			return err
 		}
@@ -810,6 +823,9 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 	var in struct {
 		Component string `json:"component"`
 		Channel   string `json:"channel"`
+		// AllowBelowRootfsFloor is `carlos system rollback
+		// --allow-below-rootfs-floor` (rootfsfloor.go).
+		AllowBelowRootfsFloor bool `json:"allow_below_rootfs_floor"`
 	}
 	if !readJSONStrictLimit(w, r, &in, 1<<10) {
 		return
@@ -839,9 +855,12 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	p, err := s.rollbackHostUpdate(r.Context(), in.Component, in.Channel, addr)
+	p, err := s.rollbackHostUpdate(r.Context(), in.Component, in.Channel, addr, in.AllowBelowRootfsFloor)
 	var held activationHeldError
 	switch {
+	case errors.Is(err, errRootfsFloorPromotion):
+		jsonError(w, http.StatusConflict, err.Error())
+		return
 	case errors.Is(err, release.ErrCASConflict):
 		// M-6: the pointer moved between the read and the conditional
 		// write. No retry: a rollback pops history, so repeating it against

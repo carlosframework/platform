@@ -554,9 +554,15 @@ func recordUse(rec provision.Record) provision.HostUse {
 // createRecordMarked is the lifetimes-off create of an instance record
 // (the instance, seed and import doors): for a data kind, its admission
 // (gateDataCreate) and its mark, then provision.CreateRecord. Exempt kinds
-// write as before.
+// write as before. It holds the app lock, as the lifetime create does, so
+// carlos apps place's check of the app's records holds through its writes
+// (placeAppTarget).
 func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) error {
 	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
+	// The first-kind boundary (rootfs.go): under the lock, before the mark.
+	if err := s.firstKindRecheck(ctx, rec); err != nil {
+		return err
+	}
 	if rec.DataKind() {
 		if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
 			return &hostsUsedError{*ref}

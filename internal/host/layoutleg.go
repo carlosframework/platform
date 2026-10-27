@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -206,7 +207,7 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 			// A flat host the pass keeps fenced and down after a refused
 			// nested move classifies flat (no journal), but it does not
 			// wake: status says so, loudly, with the refusal.
-			if why, held := pass.Held(rt.Host); held && word == activator.LayoutFlat {
+			if why, held := pass.Held(rt); held && word == activator.LayoutFlat {
 				word, reason = activator.LayoutFenced, "held down after a refused move to nested: "+why
 			}
 			// The size cell (#329, spec §5.6): the agent's own cgroupfs
@@ -319,12 +320,14 @@ func socketsGID() int {
 	return n
 }
 
-// nestedRowsPresent reports whether any activator-managed row on the box is
-// already at the nested paths.
+// nestedRowsPresent reports whether any activator-managed binary row on the
+// box is already at the nested paths. A row with a runtime is not evidence:
+// a rootfs row is minted nested on every box, so it says nothing about
+// whether the box has moved.
 func nestedRowsPresent(rows []registry.Route) bool {
 	dd := provisionTickConfig(os.Getenv).DataDir
 	for _, rt := range rows {
-		if activator.ActivatorManaged(rt) && provision.NestedPaths(dd, rt) {
+		if activator.ActivatorManaged(rt) && rt.Runtime == "" && provision.NestedPaths(dd, rt) {
 			return true
 		}
 	}
@@ -428,6 +431,33 @@ retry:
 	}
 	recoverLayout(ctx, err == nil)
 	start()
+}
+
+// rootfsSweptMarker is the activator's MarkRootfsSwept.
+type rootfsSweptMarker interface{ MarkRootfsSwept() }
+
+// startupSwept is activatorStart's Sweep's answer to the control
+// service's one sweep of every instance unit a previous agent left (the
+// sweep itself stays in the Sweep literal, where the startup wiring guard
+// reads it): logged, and, only when it answered with no error, the proof
+// rootfs admission waits for
+// (MarkRootfsSwept, rootfs apps Plan 3 Task 7, Astra R3 3). A 502 (some
+// units would not stop) or a transport error marks nothing. startActivator
+// may try again before Start (#433), and a later clean try marks it; after
+// Start nothing sweeps again: a second full sweep then would stop this
+// agent's own units, so rootfs admission stays closed until an agent
+// restart sweeps clean, as seedSweptAtStart does for seeds. Binary rows
+// are unaffected either way.
+func startupSwept(sw instancectl.SweepResponse, err error, svc rootfsSweptMarker) error {
+	if err != nil {
+		log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers; rootfs instances stay off until the agent restarts with a clean sweep)", err)
+		return err
+	}
+	if len(sw.Units) > 0 {
+		log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
+	}
+	svc.MarkRootfsSwept()
+	return nil
 }
 
 // activatorStart keeps sweep, recovery and Start ordered. Legacy boxes run
@@ -759,7 +789,9 @@ func logLayoutResults(rs []layout.Result) (retry bool) {
 	var awake []string
 	for _, r := range rs {
 		switch {
-		case r.Outcome == "unchanged":
+		case r.Outcome == "unchanged", r.Outcome == "kept":
+			// kept is a rootfs row's standing answer (always nested), said
+			// on every pass: as quiet as unchanged.
 		case r.Outcome == "held":
 			retry = true
 			log.Printf("layout: %s: %s -> %s", r.Host, r.Outcome, r.Reason)

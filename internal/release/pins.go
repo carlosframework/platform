@@ -226,14 +226,16 @@ func SettingsRefs(rt registry.Route) ([]string, error) {
 
 // BuildStateKept is a row update settings can hold whose build state the
 // agent keeps and refreshes at every reconcile: an activator-managed exec
-// instance (Kind instance, hibernating, a socket, no Backing, no Tunnel), not
-// a named unit and not the platform's own row. It is the host's
+// instance (registry.Route.ActivatorOwned: an instance, hibernating or with
+// a runtime, a resident rootfs instance included; a socket, no Backing, no
+// Tunnel), not a named unit and not the platform's own row. It is the host's
 // keepsBuildState less workers, which settings never apply to; this package
-// cannot import the activator, so the condition is spelled out here and the
+// cannot import the activator, so the condition is spelled out here (on the
+// registry's predicate, as the activator's ActivatorManaged is) and the
 // host's sweep uses this one.
 func BuildStateKept(rt registry.Route) bool {
-	return rt.Kind == "instance" && rt.Unit == "" && !rt.Platform &&
-		rt.Hibernate && rt.Socket != "" && rt.Backing == "" && rt.Tunnel == ""
+	return rt.ActivatorOwned() && rt.Unit == "" && !rt.Platform &&
+		rt.Socket != "" && rt.Backing == "" && rt.Tunnel == ""
 }
 
 // Generations is the generations file: for each host with a live or pending

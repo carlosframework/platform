@@ -1,0 +1,6 @@
+package domains
+
+// MintedRoute is mintedRoute, for the external tests that drive a minted
+// row through the edge (rootfs_apex_test.go): package edge imports this one,
+// so only an external test package can import both.
+var MintedRoute = mintedRoute

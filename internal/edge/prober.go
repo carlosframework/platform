@@ -23,8 +23,8 @@ package edge
 //     provision.ValidateShape refuses `addrs` together with `hibernate: true`
 //     outright (internal/provision/provision.go, "addr with hibernate"), so a
 //     probed route is never activator-managed in the first place. Reload's
-//     `hib` gate is NOT that door — it reads `Kind == "instance" && Hibernate
-//     && !viaTunnel` and says nothing about addrs — so a hand-written registry
+//     `hib` gate is NOT that door — it reads `ActivatorOwned() && !viaTunnel`
+//     and says nothing about addrs — so a hand-written registry
 //     row could still pair the two, and would then hibernate a process whose
 //     upstream the probe keeps marking down. Fixing that means widening the
 //     gate, not trusting this comment.

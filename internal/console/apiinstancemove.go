@@ -73,6 +73,13 @@ func (s *Server) moveGate(w http.ResponseWriter, r *http.Request) (acct *Account
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
 		return nil, "", "", nil, false
 	}
+	// The class rails below speak for binary records. A record with a
+	// runtime goes on to the door: every start answers it with C23
+	// (refuseRootfsMove), and the status, cut and abort doors find it with
+	// no move, which no runtime record can carry.
+	if rec.Runtime != "" {
+		return acct, app, host, rec, true
+	}
 	if k := rec.Kind; k != "" && k != "instance" {
 		jsonError(w, http.StatusBadRequest, c.kind(k))
 		return nil, "", "", nil, false
@@ -359,6 +366,10 @@ func (s *Server) moveTransitionSaying(w http.ResponseWriter, r *http.Request, ac
 		return
 	}
 	rec, err := provision.SetRecordMove(ctx, s.cfg.Releases, acct.Sqid, app, host, mut)
+	if msg := rootfsMoveRefused(err); msg != "" {
+		jsonError(w, http.StatusConflict, msg)
+		return
+	}
 	if errors.Is(err, provision.ErrMoveConflict) {
 		jsonError(w, http.StatusConflict, conflict(err))
 		return
@@ -413,7 +424,7 @@ func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
-	if s.refuseSeedMove(w, rec) || s.refuseHAMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) || s.refuseHAMove(w, rec) {
 		return
 	}
 	// A replica is refused at the request only (G14): moveGate also fronts
@@ -569,7 +580,7 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	if s.refuseSeedMove(w, rec) || s.refuseHAMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) || s.refuseHAMove(w, rec) {
 		return
 	}
 	// Host-claim consoles start the move under the app's admission: the

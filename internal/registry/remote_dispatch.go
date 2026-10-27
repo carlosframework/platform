@@ -213,6 +213,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.Delete(q.Host)
 	case "Upsert":
 		err = r.Upsert(q.TValue)
+	case "UpsertUnlessRootfs":
+		err = r.UpsertUnlessRootfs(q.TValue)
 	case "SetHold":
 		err = r.SetHold(q.Host, q.Status, q.Op)
 	case "SetHoldIf":
@@ -307,6 +309,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.ClearNextDueIf(q.Host, q.Due)
 	case "AlwaysOnWorkers":
 		out.Routes, err = r.AlwaysOnWorkers()
+	case "ResidentInstances":
+		out.Routes, err = r.ResidentInstances()
 	case "SetSeed":
 		err = r.SetSeed(q.Host, q.Seed)
 	case "SetArgs":

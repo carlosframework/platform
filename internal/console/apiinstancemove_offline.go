@@ -154,6 +154,13 @@ func writeRefusal(w http.ResponseWriter, ref *offlineRefusal) {
 // error's own text: phase1Conflict passes only recorded sentences and
 // answers a fixed one for anything else.
 func offlineConflict(err error) string {
+	// A rootfs record's refusal (RFS-3-C23): rootfsMoveRefused's format,
+	// filled with the host. Written out here, not called, because the moves
+	// copy gate refuses err passed on from this helper.
+	var rootfs *provision.RootfsMoveError
+	if errors.As(err, &rootfs) {
+		return fmt.Sprintf(rootfsMoveWords, rootfs.Host)
+	}
 	msg := strings.TrimPrefix(err.Error(), provision.ErrMoveConflict.Error()+": ")
 	switch {
 	// The offline transitions' own recorded sentences (MV-O34 to MV-O43).
@@ -495,7 +502,7 @@ func (s *Server) offlineClaimEvidence(ctx context.Context, d offlineDoor) *offli
 // claims may have changed since the stage.
 func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d offlineDoor) (string, offlineFleet, bool) {
 	rec, host := d.rec, d.host
-	if s.refuseSeedMove(w, rec) || s.refuseHAMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) || s.refuseHAMove(w, rec) {
 		return "", offlineFleet{}, false
 	}
 	if rec.Role != "" {

@@ -540,3 +540,77 @@ func mustGetObject(t *testing.T, fx *consoleFixture, key string) []byte {
 	}
 	return raw
 }
+
+// `carlos system update` and `carlos system rollback` refuse to move a
+// channel at the rootfs floor below it without --allow-below-rootfs-floor
+// (rootfs apps Plan 3, Task 15 round 4): a named version at the door, the
+// latest release inside the job, both before anything is reserved or
+// written; the override goes through and is signed onto that pointer only.
+func TestSystemDoorsRefuseBelowTheRootfsFloor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
+	seedBox(t, fx, "ie", "linux-arm64", "canary", "v0.17.0")
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-floor")
+	ctx := context.Background()
+	sg := release.RootSigner(fx.priv)
+	rel := func(v string) release.SystemRelease {
+		return release.SystemRelease{Version: v, Artifacts: map[string]release.SystemArtifact{"linux-arm64": {Key: release.SystemArtifactKey(v, "linux-arm64"), SHA256: strings.Repeat("a", 64)}}}
+	}
+	for _, v := range []string{"v0.17.0", "v0.29.0"} {
+		if _, err := release.PromoteSystem(ctx, fx.rel, sg, "router", "canary", rel(v), release.SystemPromoteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+	want := "canary runs v0.29.0, so it takes only v0.29.0 or later, the releases that run rootfs instances. %s is not one. to move it there anyway, pass --allow-below-rootfs-floor"
+	pointer := func() *release.SystemPointer {
+		p, _, err := release.GetSystemPointer(ctx, fx.rel, fx.pub, "router", "canary")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "version": "v0.18.0"}, owner)
+	if st != http.StatusConflict || str(t, out, "error") != fmt.Sprintf(want, "v0.18.0") {
+		t.Fatalf("update to a named v0.18.0 = %d %v", st, out)
+	}
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]any{"channel": "canary"}, owner)
+	if st != http.StatusConflict || str(t, out, "error") != fmt.Sprintf(want, "v0.17.0") {
+		t.Fatalf("rollback to v0.17.0 = %d %v", st, out)
+	}
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "spread": "0s"}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("update to the latest = %d %v", st, out)
+	}
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != fmt.Sprintf(want, "v0.18.0") {
+		t.Fatalf("the latest (v0.18.0) job = %v", job)
+	}
+	if p := pointer(); p.Current.Version != "v0.29.0" {
+		t.Fatalf("a refused promotion moved the pointer to %s", p.Current.Version)
+	}
+
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "spread": "0s", "allow_below_rootfs_floor": true}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("update with the override = %d %v", st, out)
+	}
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != "" {
+		t.Fatalf("the override's job failed: %v", job)
+	}
+	if p := pointer(); p.Current.Version != "v0.18.0" || !p.AllowBelowRootfsFloor {
+		t.Fatalf("the override's pointer = %+v", p)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	// Below the floor now: a rollback to v0.29.0 needs no override, and the
+	// pointer it writes carries none.
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]any{"channel": "canary"}, owner); st != http.StatusOK {
+		t.Fatalf("rollback to v0.29.0 = %d %v", st, out)
+	}
+	if p := pointer(); p.Current.Version != "v0.29.0" || p.AllowBelowRootfsFloor {
+		t.Fatalf("the rollback's pointer = %+v", p)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]any{"channel": "canary", "allow_below_rootfs_floor": true}, owner); st != http.StatusOK || str(t, out, "version") != "v0.17.0" {
+		t.Fatalf("rollback below the floor with the override = %d %v", st, out)
+	}
+}

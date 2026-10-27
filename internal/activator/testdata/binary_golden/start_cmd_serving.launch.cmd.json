@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "host": "h.example.com",
+  "argv": [
+    "$OPT/live/h.example.com",
+    "import",
+    "--dry-run"
+  ],
+  "env": [
+    "PATH=/agent/bin",
+    "HOME=/agent",
+    "LANG=C.UTF-8",
+    "CARLOS_ADMIN_TOKEN=tok",
+    "CARLOS_DB=$ROOT/data/instances/h.example.com/h.example.com.db",
+    "CARLOS_HOST=h.example.com",
+    "CARLOS_RUN_DIR=$ROOT/data/instances/h.example.com/.carlos-run/run_a",
+    "CARLOS_RUN_ID=run_a",
+    "SHOP_MODE=live"
+  ]
+}

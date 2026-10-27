@@ -1238,6 +1238,9 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			sidecars = append(sidecars, rt)
 			continue
 		}
+		// Left on Hibernate: a resident rootfs instance adopts in the awake
+		// group, whose restart is a no-op for an exec row
+		// (host/rootrestart.go); the scheduler moves it, through N1's swap.
 		if rt.Hibernate {
 			hibernating = append(hibernating, rt)
 			continue
@@ -2152,6 +2155,8 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		fmt.Printf("  %s: repointed %s -> %s (%s; sidecar, its worker moves onto it on the agent's drift check)\n", rt.Host, cur, ver, channel)
 		return
 	}
+	// Left on Hibernate: a resident is not asleep, so it gets the
+	// "updated" line below; the scheduler moves it.
 	if rt.Hibernate {
 		// Two different facts, one grep. With no restart callback this pass
 		// genuinely only moved a symlink, and the next wake is when the new

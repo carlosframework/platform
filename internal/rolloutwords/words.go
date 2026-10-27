@@ -68,6 +68,20 @@ const (
 	EventBounceSidecar  = "sidecar restarting (%s)"
 )
 
+// The rootfs refusal event (rootfs apps Plan 3 Task 7), approved in the
+// rootfs copy deck (docs/superpowers/plans/2026-10-24-rootfs-apps-copy.md):
+// a rootfs instance this box refused before its lease. The event is filled
+// with one of the reasons below.
+const (
+	EventRootfsRefused   = "this box cannot run the instance: %s" // RFS-3-C12
+	RootfsRefusedUnarmed = "overlap swaps are not armed here"     // RFS-3-C14, fills RFS-3-C12
+)
+
+// The resident restart event (rootfs apps Plan 3 Task 8), approved in the
+// same deck: an always-on rootfs instance whose process exited or lost its
+// lease, filled with the delay before it is started again.
+const EventResidentExited = "instance exited. starting it again in %s" // RFS-3-C11
+
 // States: the REASON column of `carlos instances list` (spec §9.1).
 const (
 	StateHeld          = "held: build %s failed on this box"

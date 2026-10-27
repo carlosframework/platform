@@ -45,8 +45,8 @@ func newRootfsBackend(t *testing.T) (*ExecBackend, *fakeControl) {
 	unit.set("active", "inv1", true, true)
 	ctl.stopHook = func(string, instancectl.Role) { unit.set("inactive", "inv1", false, false) }
 	b, _ := nestedBackend(t, ctl, unit)
-	b.RootfsOK = func() error { return nil }
-	b.RootfsPlacement = func(registry.Route) error { return nil }
+	b.RootfsOK = func(context.Context) error { return nil }
+	b.RootfsPlacement = func(context.Context, registry.Route) error { return nil }
 	b.ControlGroup = func(context.Context, string) (string, error) { return "", nil }
 	stageRootfsImage(t, b, "v1", release.KindRootfs)
 	pointLive(t, b, rootfsTestHost, release.VersionPath(b.OptDir, rootfsTestAcct, "v1", rootfsTestApp))
@@ -270,11 +270,11 @@ func TestRootfsStartRefusesBeforeRootOnEveryGate(t *testing.T) {
 	}{
 		"no rootfs channel": {func(b *ExecBackend, _ *registry.Route) { b.Control = plainControl(b.Control) }, "cannot start a rootfs instance"},
 		"rootfs probe failed": {func(b *ExecBackend, _ *registry.Route) {
-			b.RootfsOK = func() error { return errors.New("root-image fail") }
+			b.RootfsOK = func(context.Context) error { return errors.New("root-image fail") }
 		}, "root-image fail"},
 		"no rootfs gate": {func(b *ExecBackend, _ *registry.Route) { b.RootfsOK = nil }, "cannot start a rootfs instance"},
 		"placement refused": {func(b *ExecBackend, _ *registry.Route) {
-			b.RootfsPlacement = func(registry.Route) error { return errors.New("rootfs placement refused: shared") }
+			b.RootfsPlacement = func(context.Context, registry.Route) error { return errors.New("rootfs placement refused: shared") }
 		}, "shared"},
 		"no placement gate":   {func(b *ExecBackend, _ *registry.Route) { b.RootfsPlacement = nil }, "cannot start a rootfs instance"},
 		"claim control armed": {func(b *ExecBackend, _ *registry.Route) { b.Cfg.HostWrites.Enabled = true }, "claim"},
@@ -948,8 +948,11 @@ func TestRootfsCmdUnitPollsStopsAndProvesTheRootfsUnit(t *testing.T) {
 func TestBinaryRowsAreUntouchedByTheRootfsPath(t *testing.T) {
 	t.Parallel()
 	b, ctl := newRootfsBackend(t)
-	b.RootfsOK = func() error { t.Error("RootfsOK asked for a binary row"); return nil }
-	b.RootfsPlacement = func(registry.Route) error { t.Error("RootfsPlacement asked for a binary row"); return nil }
+	b.RootfsOK = func(context.Context) error { t.Error("RootfsOK asked for a binary row"); return nil }
+	b.RootfsPlacement = func(context.Context, registry.Route) error {
+		t.Error("RootfsPlacement asked for a binary row")
+		return nil
+	}
 	rt := nestedRoute(b, "blog.example.com")
 	stageLive(t, b, rt.Host, "v1")
 	ctl.onStart = serveHealthy(t, rt.Socket)
@@ -1063,8 +1066,9 @@ func TestRootfsRowsNeverTakeABinaryLaunch(t *testing.T) {
 
 // Fix round 1, item 2: a rootfs row's swap or hold on a box that refuses it
 // is a refusal of the start, never a failure of the build. The swap's
-// StartStaged reaches the binary nested spawn, which refuses a rootfs row
-// before root is asked; both modes are abandoned with nothing executed.
+// StartStaged takes its rootfs arm (Plan 3 N1), whose rootfsGates refuse
+// on a box with no rootfs probe before root is asked; both modes are
+// abandoned with nothing executed.
 func TestARootfsSwapOrHoldOnARefusingBoxIsARefusal(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []SwapMode{ModeOverlap, ModeHold} {
@@ -1110,13 +1114,13 @@ func TestRootfsRefusalsAreNeverABuildFailure(t *testing.T) {
 		},
 		"probe failed": func(t *testing.T) error {
 			b, _ := newRootfsBackend(t)
-			b.RootfsOK = func() error { return errors.New("root-image fail") }
+			b.RootfsOK = func(context.Context) error { return errors.New("root-image fail") }
 			_, _, err := b.StartGenExe(context.Background(), rootfsRoute(b), 2, true, release.StagedIdentity{})
 			return err
 		},
 		"placement refused": func(t *testing.T) error {
 			b, _ := newRootfsBackend(t)
-			b.RootfsPlacement = func(registry.Route) error { return errors.New("this box is shared") }
+			b.RootfsPlacement = func(context.Context, registry.Route) error { return errors.New("this box is shared") }
 			_, _, err := b.StartGen(context.Background(), rootfsRoute(b), 2, true)
 			return err
 		},

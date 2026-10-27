@@ -1,0 +1,5 @@
+$OPT/versions/v2/app
+--socket
+$RUN/g/5/blog.example.com.sock
+--db
+$DATA/blog.example.com.db

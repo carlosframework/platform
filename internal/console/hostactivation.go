@@ -109,12 +109,16 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 	}
 	requestRelease := *rel
 	requestRelease.ReleasedAt = time.Time{}
+	// The rootfs floor override is part of the request (Task 15 round 4): a
+	// retry that asks with a different override is another request, so it
+	// meets the held reservation and is refused, never handed its pointer.
 	request, err := json.Marshal(struct {
-		Channel string
-		Mode    string
-		Release release.SystemRelease
-		Spread  time.Duration
-	}{channel, mode, requestRelease, options.Spread})
+		Channel               string
+		Mode                  string
+		Release               release.SystemRelease
+		Spread                time.Duration
+		AllowBelowRootfsFloor bool
+	}{channel, mode, requestRelease, options.Spread, options.AllowBelowRootfsFloor})
 	if err != nil {
 		return "", err
 	}
@@ -139,9 +143,9 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 	id := hex.EncodeToString(nonce[:])
 	var publication release.SystemPublication
 	if mode == "rollback" {
-		publication, err = release.PrepareSystemRollback(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), "router", channel, options.Actor, id, expectedETag...)
+		publication, err = release.PrepareSystemRollback(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), "router", channel, options, id, expectedETag...)
 	} else {
-		publication, err = release.PrepareSystemPromotion(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), "router", channel, *rel, options, id)
+		publication, err = release.PrepareSystemPromotion(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), "router", channel, *rel, options, id, expectedETag...)
 	}
 	if err != nil {
 		return "", err
@@ -195,18 +199,24 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 }
 
 func (s *Server) promoteHostUpdate(ctx context.Context, rel release.SystemRelease, component, channel string, options release.SystemPromoteOptions) (*release.SystemPointer, error) {
-	id, err := s.reserveHostUpdate(ctx, &rel, channel, "promote", options)
+	// The floor decision binds the snapshot it judged: preparation, here
+	// or in the unreserved fallback, refuses a pointer that moved since.
+	etag, err := s.rootfsFloorGate(ctx, component, channel, rel.Version, options.AllowBelowRootfsFloor)
+	if err != nil {
+		return nil, err
+	}
+	id, err := s.reserveHostUpdate(ctx, &rel, channel, "promote", options, etag)
 	if err != nil {
 		return nil, err
 	}
 	if id == "" {
-		return release.PromoteSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, rel, options)
+		return release.PromoteSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, rel, options, etag)
 	}
 	d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: release.RootSigner(s.cfg.Key).RootPublicKey(), Bucket: s.cfg.Bucket}
 	return d.PublishActivation(ctx, id)
 }
 
-func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, actor string) (*release.SystemPointer, error) {
+func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, actor string, allowBelowRootfsFloor bool) (*release.SystemPointer, error) {
 	d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: release.RootSigner(s.cfg.Key).RootPublicKey(), Bucket: s.cfg.Bucket}
 	floor, err := hostfloor.Read(ctx, s.cfg.Releases, d.PublicKey, s.cfg.Bucket)
 	if err == nil {
@@ -222,6 +232,15 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 			if h.UpdateMode != "rollback" || h.FloorSHA256 != floor.Digest {
 				return nil, activationHeldError{id: id, component: component, channel: channel}
 			}
+			// A retry with another rootfs floor override is another
+			// request: refused, never handed the held pointer.
+			held, err := h.Publication.Verify(d.PublicKey)
+			if err != nil {
+				return nil, err
+			}
+			if held.AllowBelowRootfsFloor != allowBelowRootfsFloor {
+				return nil, activationHeldError{id: id, component: component, channel: channel}
+			}
 			return d.PublishActivation(ctx, id)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -235,12 +254,18 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 		return nil, release.ErrNoSystemHistory
 	}
 	target := current.History[0]
-	id, err := s.reserveHostUpdate(ctx, &target, channel, "rollback", release.SystemPromoteOptions{Actor: actor}, etag)
+	// The floor judges the snapshot the target came from, and both
+	// publication paths carry its ETag and the full options (P1-3, P2-4).
+	if err := rootfsFloorJudge(channel, current, target.Version, allowBelowRootfsFloor); err != nil {
+		return nil, err
+	}
+	options := release.SystemPromoteOptions{Actor: actor, AllowBelowRootfsFloor: allowBelowRootfsFloor}
+	id, err := s.reserveHostUpdate(ctx, &target, channel, "rollback", options, etag)
 	if err != nil {
 		return nil, err
 	}
 	if id == "" {
-		return release.RollbackSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, actor, etag)
+		return release.RollbackSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, options, etag)
 	}
 	return d.PublishActivation(ctx, id)
 }

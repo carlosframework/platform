@@ -17,6 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/hostenv"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // carlos system: what is not an app (spec §0, the console-as-an-app
@@ -291,6 +292,7 @@ func runSystemUpdate(args []string) {
 	platform := fs.String("platform", "linux-arm64", "with --file: the binary's <goos>-<goarch>")
 	spread := fs.String("spread", "5m", "boxes jitter their restarts over this; 0 for a hotfix")
 	yes := fs.Bool("yes", false, "do not ask")
+	allowBelowRootfsFloor := fs.Bool(release.RootfsFloorOverrideFlag, false, release.RootfsFloorOverrideUsage)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *file != "" && *version == "" {
@@ -342,6 +344,9 @@ func runSystemUpdate(args []string) {
 	}
 
 	in := map[string]any{"channel": *channel, "spread": *spread}
+	if *allowBelowRootfsFloor {
+		in["allow_below_rootfs_floor"] = true
+	}
 	if *version != "" {
 		in["version"] = *version
 	}
@@ -568,6 +573,7 @@ func runSystemRollback(args []string) {
 	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	channel := fs.String("channel", "", "canary or stable (required)")
 	yes := fs.Bool("yes", false, "do not ask")
+	allowBelowRootfsFloor := fs.Bool(release.RootfsFloorOverrideFlag, false, release.RootfsFloorOverrideUsage)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *channel == "" {
@@ -582,7 +588,11 @@ func runSystemRollback(args []string) {
 			return
 		}
 	}
-	st, body, err := sess.postJSON(context.Background(), "/api/cli/system/rollback", map[string]string{"channel": *channel})
+	in := map[string]any{"channel": *channel}
+	if *allowBelowRootfsFloor {
+		in["allow_below_rootfs_floor"] = true
+	}
+	st, body, err := sess.postJSON(context.Background(), "/api/cli/system/rollback", in)
 	if err != nil {
 		log.Fatalf("carlos system rollback: %v", err)
 	}

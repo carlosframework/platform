@@ -229,6 +229,8 @@ func Converge(o Ops, p Plan) (Result, error) {
 
 	// A daemon the platform is asked to keep running and to stop when idle is
 	// a contradiction, and hibernation for these apps means an MX that sleeps.
+	// Left on Hibernate: exec rows, a resident rootfs instance included,
+	// never materialize capabilities (host/caps_pass.go).
 	if p.Set.Daemon && p.Hibernate {
 		err := fmt.Errorf("capability daemon and hibernation contradict")
 		o.logf("  %s: %v — nothing written and no unit state changed; fix it with: carlos route --host %s --hibernate=false", p.Host, err, p.Host)

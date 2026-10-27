@@ -111,9 +111,10 @@ type Pass struct {
 }
 
 // Result is what the pass says about one host. Outcome is one of
-// migrated, reverted, recovered, unchanged, skipped, deferred, refused or
+// migrated, reverted, recovered, unchanged, skipped, deferred, refused,
 // held (refused after the host was stopped for a nested move, and kept
-// fenced and down; see migrateHost). A Result with an empty Host is about
+// fenced and down; see migrateHost) or kept (a row with a runtime, which
+// the layout machinery never applies to: exempt). A Result with an empty Host is about
 // the whole pass.
 type Result struct {
 	Host    string
@@ -223,6 +224,66 @@ func deadline(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, quiesceTimeout)
 }
 
+// exempt is the pass's one answer for a row activator.LayoutExempt names
+// (a row with a runtime): the layout machinery never applies to it. Every
+// entry point that has a row calls it before it parses a journal or
+// honours a fence (TestLayoutMachineryAsksLayoutExemptFirst). It is kept
+// where it is, in both modes: a rootfs instance is always nested
+// (anti-goal §2; reconcile mints it so on every box), and an unknown
+// runtime is fixed and inert.
+//
+// What the layout machinery holds for the host name is let go without
+// being read or acted on: a journal is removed unread (the pass never
+// writes one for such a row, so it is planted or an earlier life's), a
+// fence this pass kept (keptFence: the activator still holds it at the
+// pass's generation) is lifted, and a hold and its marker are dropped. A
+// fence of another operation is not the pass's and is left alone. Each is
+// logged, since each is something an operator may want to know was there.
+func (p *Pass) exempt(rt registry.Route) (Result, bool) {
+	if !activator.LayoutExempt(rt) {
+		return Result{}, false
+	}
+	host := rt.Host
+	if JournalPresent(p.DataDir, host) {
+		var err error
+		p.serialize(func() { err = RemoveJournal(p.DataDir, host) })
+		if err != nil {
+			p.logf("layout: %s: a layout journal names a row with a runtime; removing it unread failed: %v (it fences nothing: the row is exempt)", host, err)
+		} else {
+			p.logf("layout: %s: a layout journal named a row with a runtime; removed unread, nothing moved", host)
+		}
+	}
+	if gen, ok := p.keptFence(host); ok {
+		p.logf("layout: %s: the fence this pass kept is lifted: the row has a runtime", host)
+		p.release(host, gen)
+	}
+	p.keptMu.Lock()
+	_, held := p.held[host]
+	delete(p.held, host)
+	p.keptMu.Unlock()
+	if held || HoldMarkerPresent(p.DataDir, host) {
+		removeHoldMarker(p.DataDir, host)
+	}
+	p.forgetAwake(host)
+	return Result{host, "kept", "rootfs instances are always nested"}, true
+}
+
+// exemptRows is exempt over every row of the box not already reported
+// (seen), which it marks.
+func (p *Pass) exemptRows(routes []registry.Route, seen map[string]bool) []Result {
+	var out []Result
+	for _, rt := range routes {
+		if seen[rt.Host] {
+			continue
+		}
+		if r, ok := p.exempt(rt); ok {
+			seen[rt.Host] = true
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // ready is the status a row must have for the pass to move it. Any other
 // status belongs to an operation in flight on the row, the residence
 // move's "moving" among them, and a row about to leave the box is not
@@ -244,14 +305,20 @@ func (p *Pass) Converge(ctx context.Context, mode Mode) []Result {
 	}
 	gate := p.nestedGate()
 	out := p.recover(ctx, mode, gate)
-	if mode == ModeNested {
-		if err := gate(); err != nil {
-			return append(out, Result{Outcome: "refused", Reason: "isolation not ready: " + err.Error()})
-		}
-	}
 	seen := map[string]bool{}
 	for _, r := range out {
 		seen[r.Host] = true
+	}
+	if mode == ModeNested {
+		if err := gate(); err != nil {
+			// The rows with a runtime are let go even so: what the layout
+			// machinery holds for them is not gated on isolation.
+			if routes, lerr := p.Registry.List(); lerr == nil {
+				sort.Slice(routes, func(i, j int) bool { return routes[i].Host < routes[j].Host })
+				out = append(out, p.exemptRows(routes, seen)...)
+			}
+			return append(out, Result{Outcome: "refused", Reason: "isolation not ready: " + err.Error()})
+		}
 	}
 	routes, err := p.Registry.List()
 	if err != nil {
@@ -259,6 +326,7 @@ func (p *Pass) Converge(ctx context.Context, mode Mode) []Result {
 		return append(out, Result{Outcome: "refused", Reason: "list routes: " + err.Error()})
 	}
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Host < routes[j].Host })
+	out = append(out, p.exemptRows(routes, seen)...)
 	migrated := false
 	for _, rt := range routes {
 		if !activator.ActivatorManaged(rt) || seen[rt.Host] {
@@ -284,6 +352,9 @@ func (p *Pass) Converge(ctx context.Context, mode Mode) []Result {
 }
 
 func (p *Pass) convergeHost(ctx context.Context, rt registry.Route, routes []registry.Route, mode Mode) Result {
+	if r, ok := p.exempt(rt); ok {
+		return r
+	}
 	if !ready(rt) {
 		return Result{rt.Host, "deferred", "status " + rt.Status}
 	}
@@ -526,6 +597,13 @@ func (p *Pass) restoreHold(ctx context.Context, host string) Result {
 	if err != nil {
 		return Result{host, "refused", "list routes: " + err.Error()}
 	}
+	if rt != nil {
+		// The pass never holds a row with a runtime (it never moves one),
+		// so a marker naming it is not the pass's and restores nothing.
+		if r, ok := p.exempt(*rt); ok {
+			return r
+		}
+	}
 	if rt == nil || !activator.ActivatorManaged(*rt) {
 		removeHoldMarker(p.DataDir, host)
 		return Result{host, "released", "hold marker dropped: the row is gone or no longer managed"}
@@ -557,6 +635,11 @@ func (p *Pass) restoreHold(ctx context.Context, host string) Result {
 // (the same classes shift holds on). An empty reason means the move
 // would go ahead.
 func (p *Pass) recheck(host string, routes []registry.Route) (reason string, plantable bool) {
+	for _, rt := range routes {
+		if rt.Host == host && activator.LayoutExempt(rt) {
+			return "rootfs instances are always nested", false
+		}
+	}
 	plan, err := PlanFor(p.DataDir, p.socketDir(), host, ModeNested)
 	if err != nil {
 		return err.Error(), false
@@ -585,10 +668,15 @@ func hostsOf(routes []registry.Route) []string {
 	return hosts
 }
 
-// Held reports whether the pass keeps host fenced and down after a
+// Held reports whether the pass keeps rt's host fenced and down after a
 // refused nested move, and why. The fence must still be the pass's own:
-// a record the activator no longer matches is dropped.
-func (p *Pass) Held(host string) (string, bool) {
+// a record the activator no longer matches is dropped. A row with a
+// runtime is never held (exempt lets its hold go at the next pass).
+func (p *Pass) Held(rt registry.Route) (string, bool) {
+	if activator.LayoutExempt(rt) {
+		return "", false
+	}
+	host := rt.Host
 	if _, ok := p.keptFence(host); !ok {
 		p.keptMu.Lock()
 		delete(p.held, host)
@@ -740,6 +828,9 @@ func (p *Pass) shift(host string, mode Mode, prior *Journal) (res Result, h hand
 	}
 	if fresh == nil {
 		return Result{host, "refused", "row vanished under the fence"}, handoverNone, false
+	}
+	if r, ok := p.exempt(*fresh); ok {
+		return r, handoverNone, false
 	}
 	if !ready(*fresh) {
 		return Result{host, "refused", "status " + fresh.Status + " under the fence"}, handoverNone, false
@@ -1090,6 +1181,15 @@ func (p *Pass) recoverHost(ctx context.Context, host string, byHost map[string]r
 	if !controlname.ValidHostShape(host) {
 		return Result{host, "refused", "journal file name is not a host; not acting"}
 	}
+	// A row with a runtime is never the layout machinery's, so its journal
+	// is let go before it is read: a malformed or empty one too, which
+	// would otherwise be refused here and stay.
+	rt, ok := byHost[host]
+	if ok {
+		if r, exempt := p.exempt(rt); exempt {
+			return r
+		}
+	}
 	j, found, err := ReadJournal(p.DataDir, host)
 	if err != nil {
 		return Result{host, "refused", notActing(err)}
@@ -1097,7 +1197,6 @@ func (p *Pass) recoverHost(ctx context.Context, host string, byHost map[string]r
 	if !found {
 		return Result{host, "unchanged", ""}
 	}
-	rt, ok := byHost[host]
 	if !ok {
 		return Result{host, "refused", "journal names a host with no row; not acting"}
 	}
@@ -1143,6 +1242,11 @@ func (p *Pass) recoverHost(ctx context.Context, host string, byHost map[string]r
 	}
 	if fresh == nil {
 		return Result{host, "refused", "row vanished under the fence; not acting"}
+	}
+	// Again on the row as it stands under the fence: a new life minted
+	// with a runtime while the journal waited is let go the same way.
+	if r, exempt := p.exempt(*fresh); exempt {
+		return r
 	}
 	atFrom, err := Validate(j, p.DataDir, p.socketDir(), *fresh)
 	if err != nil {

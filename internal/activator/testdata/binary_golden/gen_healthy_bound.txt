@@ -1,0 +1,4 @@
+spawnHealthTimeout 30s
+genHealthy, answers before the bound: healthy
+genHealthy, answers after the bound: not healthy
+verdictFloorGate window, health due in an hour: bounded by spawnHealthTimeout

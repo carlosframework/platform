@@ -227,7 +227,25 @@ func (a *Service) SetLiveExecGate(gate func(rt registry.Route, build string) err
 // (a cold, pinned or hold start), and Swap never overlaps it. A flat row
 // whose generation path would not fit a unix socket path is handled the
 // same way (genLayout, rev 19 rule 4).
+//
+// The runtime first, before the tier or the layout (Plan 3 N1, Task 10
+// finding F2): a rootfs row starts its image through root
+// (startStagedRootfs, which refuses any layout but nested), and a row with
+// a runtime this agent does not know is refused. Neither ever reaches a
+// binary arm, where a flat row would exec its staged path as a program.
 func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error) {
+	if err := refuseUnknownRuntime(rt); err != nil {
+		return g, nil, err
+	}
+	if rt.Runtime == registry.RuntimeRootfsV1 {
+		// The HA containment check runs for a rootfs row too, and its
+		// refusal is a rootfs refusal (INV-4): nothing launched, so the
+		// swap abandons the attempt and the build is not counted failed.
+		if err := b.haSpawnGate(rt); err != nil {
+			return g, nil, refuseRootfs(err)
+		}
+		return b.startStagedRootfs(ctx, rt, g)
+	}
 	if err := b.haSpawnGate(rt); err != nil {
 		return g, nil, err
 	}
@@ -433,8 +451,12 @@ type SidecarGenStarter interface {
 // generation with none (it was woken on the live link) refuses. It never
 // reads the live link to decide: a repoint can land between that read and
 // the start, and after a fallback the live link names a build the instance
-// is not serving. The supervisor retries with its backoff.
+// is not serving. The supervisor retries with its backoff. A row with a
+// runtime is refused first, on every layout, as StartSidecar refuses it.
 func (b *ExecBackend) StartSidecarGen(ctx context.Context, rt registry.Route, g Gen) (Proc, error) {
+	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
+		return nil, err
+	}
 	if err := b.haSpawnGate(rt); err != nil {
 		return nil, err
 	}
@@ -597,6 +619,49 @@ func (b *SplitBackend) GenPaths(rt registry.Route, n uint64) (Gen, bool) {
 	return Gen{}, false
 }
 
+// errRootfsKillHost is KillHost's and EmptyHost's answer for a row with a
+// runtime (Plan 3 N1, pf 2.2). Both read carlos-exec@<host>, where an
+// absent cgroup counts as proven, and a rootfs process never lives there:
+// its proof is its own unit's cgroup (unitEvents). So the verbs fail
+// closed, before any cgroup is opened, and a path that reaches them with
+// such a row never proves a running process gone.
+var errRootfsKillHost = errors.New("activator: a rootfs row has no host cgroup to kill or prove empty")
+
+// refuseHostCgroupProof is errRootfsKillHost for a row with a runtime
+// (rootfs-v1, or one this agent does not know); nil for a binary row.
+func refuseHostCgroupProof(rt registry.Route) error {
+	if rt.Runtime == "" {
+		return nil
+	}
+	return fmt.Errorf("%s: runtime %q: %w", rt.Host, rt.Runtime, errRootfsKillHost)
+}
+
+// hostCleanup is what KillHost and EmptyHost do with the host cgroup they
+// open: *cgroup.Cleanup's population read, kill and close.
+type hostCleanup interface {
+	Populated() (bool, error)
+	KillAndEmpty(ctx context.Context) error
+	Close() error
+}
+
+// openHostCgroup is KillHost's and EmptyHost's one open of host's own
+// cgroup (carlos-exec@<host>): the openHostCleanup seam when a test sets
+// it, else the cgroup manager's OpenCleanup. No manager at all is
+// cgroup.ErrNoDelegation.
+func (b *ExecBackend) openHostCgroup(host string) (hostCleanup, error) {
+	if b.openHostCleanup != nil {
+		return b.openHostCleanup(host)
+	}
+	if b.Cgroups == nil {
+		return nil, cgroup.ErrNoDelegation
+	}
+	c, err := b.Cgroups.OpenCleanup(host)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
 // KillHost kills whatever is left in rt's own host cgroup and returns once
 // it is empty: a worker's termination proof (zero-downtime spec §7.4, §7.9).
 // It does not look at the row's layout: StartWorker spawns every worker
@@ -609,11 +674,13 @@ func (b *SplitBackend) GenPaths(rt registry.Route, n uint64) (Gen, bool) {
 // that took cgroup.kill is never spawned into again (amadan #272,
 // internal/cgroup/recreate_linux.go). That
 // holds with the flag off too, where only Task 15's F6 path reaches here.
+//
+// A row with a runtime is refused first (errRootfsKillHost).
 func (b *ExecBackend) KillHost(ctx context.Context, rt registry.Route) error {
-	if b.Cgroups == nil {
-		return cgroup.ErrNoDelegation
+	if err := refuseHostCgroupProof(rt); err != nil {
+		return err
 	}
-	c, err := b.Cgroups.OpenCleanup(rt.Host)
+	c, err := b.openHostCgroup(rt.Host)
 	if errors.Is(err, cgroup.ErrNoCgroup) {
 		return nil
 	}
@@ -628,8 +695,13 @@ func (b *ExecBackend) KillHost(ctx context.Context, rt registry.Route) error {
 }
 
 // KillHost dispatches like Start: a unit-backed row's one process tree is
-// systemd's, so there is no host cgroup of ours to kill.
+// systemd's, so there is no host cgroup of ours to kill. A row with a
+// runtime is refused first, whatever its backing and whatever the exec
+// side implements (errRootfsKillHost).
 func (b *SplitBackend) KillHost(ctx context.Context, rt registry.Route) error {
+	if err := refuseHostCgroupProof(rt); err != nil {
+		return err
+	}
 	if rt.Backing == registry.BackingUnit {
 		return nil // systemd owns the unit tenant's tree
 	}
@@ -649,15 +721,13 @@ func (b *SplitBackend) KillHost(ctx context.Context, rt registry.Route) error {
 // cgroup.kill (cgroup.ErrNoKill, a kernel before 5.14): nothing could kill
 // a descendant there, and reading it as an unproven kill would hold every
 // flag-off stop's lease on such a box.
+//
+// A row with a runtime is refused first (errRootfsKillHost).
 func (b *ExecBackend) EmptyHost(ctx context.Context, rt registry.Route) error {
-	open := b.openHostCleanup
-	if open == nil {
-		if b.Cgroups == nil {
-			return cgroup.ErrNoDelegation
-		}
-		open = b.Cgroups.OpenCleanup
+	if err := refuseHostCgroupProof(rt); err != nil {
+		return err
 	}
-	c, err := open(rt.Host)
+	c, err := b.openHostCgroup(rt.Host)
 	if errors.Is(err, cgroup.ErrNoCgroup) {
 		return nil
 	}
@@ -679,8 +749,12 @@ func (b *ExecBackend) EmptyHost(ctx context.Context, rt registry.Route) error {
 }
 
 // EmptyHost dispatches like KillHost: a unit-backed row has no host cgroup
-// of ours. An exec side without the read-first proof gets KillHost.
+// of ours. An exec side without the read-first proof gets KillHost. A row
+// with a runtime is refused first (errRootfsKillHost).
 func (b *SplitBackend) EmptyHost(ctx context.Context, rt registry.Route) error {
+	if err := refuseHostCgroupProof(rt); err != nil {
+		return err
+	}
 	if rt.Backing == registry.BackingUnit {
 		return nil // systemd owns the unit tenant's tree
 	}

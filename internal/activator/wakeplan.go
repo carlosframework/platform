@@ -378,8 +378,8 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 	var healthBy time.Time
 	var left time.Duration
 	if canFall {
-		healthBy = e.wakeStart.Add(firstWakeBudget - firstWakeKillReserve)
-		gate = verdictFloorGate(gate, healthBy, &left)
+		healthBy = e.wakeStart.Add(firstWakeBudgetFor(rt) - firstWakeKillReserve)
+		gate = verdictFloorGate(gate, healthBy, healthBoundFor(rt), &left)
 	}
 	// Every exec here that runs the good build in another build's place is
 	// recorded with the planner's selection (ruling R-PLANNED-RECOVERY): a
@@ -470,18 +470,19 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 var errNoTimeForVerdict = errors.New("too little of the first wake's health window is left for a verdict")
 
 // verdictFloorGate is gate with the first-wake floor asked after it, at
-// the exec: B's window is the earlier of exec + spawnHealthTimeout and
-// healthBy, less now. Below firstWakeMinVerdict it refuses with
+// the exec: B's window is the earlier of exec + bound and healthBy, less
+// now. bound is the row's health bound (healthBoundFor), the one
+// genHealthy will apply. Below firstWakeMinVerdict it refuses with
 // errNoTimeForVerdict and stores the window in *left for the log. The
 // ownership, lease and plan checks go first, so their refusal (abandonment)
 // is never mistaken for a lack of time.
-func verdictFloorGate(gate func() error, healthBy time.Time, left *time.Duration) func() error {
+func verdictFloorGate(gate func() error, healthBy time.Time, bound time.Duration, left *time.Duration) func() error {
 	return func() error {
 		if err := gate(); err != nil {
 			return err
 		}
 		now := time.Now()
-		end := now.Add(spawnHealthTimeout)
+		end := now.Add(bound)
 		if healthBy.Before(end) {
 			end = healthBy
 		}

@@ -524,7 +524,11 @@ func (c *Client) StopRootfs(ctx context.Context, host string, role Role, gen uin
 // CmdRootfs starts host's rootfs cmd unit (run spec §5.4 for a rootfs
 // row): img.Process names a declared process (release, or a worker for a
 // one-off run), or img.Argv is an operator's command. It returns the new
-// invocation.
+// invocation. Root's answers given only before systemctl start are typed
+// as startRootfsQuery types /start's (rootfs apps Plan 3 N1): a 403 is
+// ErrStagedImage, and 400, 409, 501, 503 and 507 are ErrStartRefused.
+// Anything else, a 502 and a transport failure included, may follow a
+// start and stays plain.
 func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, img StagedImage) (string, error) {
 	q := hostRole(host, "")
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
@@ -541,8 +545,11 @@ func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, im
 	var out StartResponse
 	status, _, err := c.doBody(ctx, DeadlineControl, http.MethodPost, "/cmd", q, body, &out)
 	if err != nil {
-		if status == http.StatusForbidden {
+		switch {
+		case status == http.StatusForbidden:
 			return "", fmt.Errorf("%w: %v", ErrStagedImage, err)
+		case startRefused(status):
+			return "", fmt.Errorf("%w: %v", ErrStartRefused, err)
 		}
 		return "", err
 	}

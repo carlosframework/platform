@@ -430,8 +430,8 @@ func (a *Service) startPinned(ctx context.Context, rt registry.Route, pin Gen) (
 //
 // healthBy, when set, caps the health check (zero-downtime spec §8.2): a
 // first wake's B is checked until the earlier of healthBy (the waiters'
-// deadline minus 25 s) and spawnHealthTimeout, which genHealthy applies
-// itself. StartStaged returns the process at once, so this is the only
+// deadline minus 25 s) and the row's health bound (healthBoundFor: 30 s,
+// or 120 s for a rootfs row), which genHealthy applies itself. StartStaged returns the process at once, so this is the only
 // health bound, and a B that misses it comes back with its process for the
 // caller to record and kill. Zero leaves the check as it was.
 func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen, gate func() error, healthBy time.Time) (Proc, string, Gen, error) {
@@ -478,7 +478,7 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 		hctx, cancel = context.WithDeadline(ctx, healthBy)
 		defer cancel()
 	}
-	if err := a.genHealthy(hctx, g); err != nil {
+	if err := a.genHealthy(hctx, rt, g); err != nil {
 		return proc, "", g, err
 	}
 	log.Printf("activator: %s: generation %d of %s: record %s, start %s, healthy %s later", rt.Host, g.N, g.Build,

@@ -215,9 +215,11 @@ type ExecBackend struct {
 	// host.RootfsPlacementAllowed with the box's facts: every rule a
 	// rootfs row must meet before this box starts it (spec §5.7). Nil,
 	// either one: no rootfs row starts here (rootfs apps plan 2; wired by
-	// Task 8, read by Task 9's start path).
-	RootfsOK        func() error
-	RootfsPlacement func(rt registry.Route) error
+	// Task 8, read by Task 9's start path). Each does I/O bounded by the
+	// ctx it is handed (Plan 3 Task 7: the Service asks them before the
+	// lease, off a.mu, under the service's lifetime).
+	RootfsOK        func(ctx context.Context) error
+	RootfsPlacement func(ctx context.Context, rt registry.Route) error
 	// Seeds reads a seed's snapshot from this region's data bucket
 	// (seeded-instances spec §3.4). Nil: no seed can be placed here, and a
 	// seeded row's wake fails rather than starting empty.
@@ -295,10 +297,10 @@ type ExecBackend struct {
 	// cgroup manager's own. Tests replace this seam, never the Cgroups
 	// field.
 	cgroupKill func(ctx context.Context, rt registry.Route, child string) error
-	// openHostCleanup is EmptyHost's open of the host cgroup. Nil:
-	// Cgroups.OpenCleanup. Tests replace this seam, never the Cgroups
-	// field.
-	openHostCleanup func(host string) (*cgroup.Cleanup, error)
+	// openHostCleanup is KillHost's and EmptyHost's open of the host
+	// cgroup (openHostCgroup). Nil: Cgroups.OpenCleanup. Tests replace this
+	// seam, never the Cgroups field.
+	openHostCleanup func(host string) (hostCleanup, error)
 	// strictPreflight is NextSpawnStrict's seam for PrepareStrict's runtime
 	// preflight. Nil: Cgroups.StrictPreflight, the very function
 	// PrepareStrict runs, so S2 and the spawn cannot disagree.
@@ -515,6 +517,10 @@ func (b *ExecBackend) spawnInCgroupGated(rt registry.Route, tier cgroup.Limit, b
 		// The one seam every flat child starts through: a rootfs row never
 		// runs as a flat child (spec anti-goal "a rootfs app running flat").
 		return nil, nil, refuseRootfs(fmt.Errorf("%s: %s", rt.Host, rootfsNotNestedText))
+	}
+	// Nor does a row with a runtime this agent does not know (Plan 3 N1).
+	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
+		return nil, nil, err
 	}
 	if tier == (cgroup.Limit{}) {
 		tier = b.tier(rt)
@@ -970,7 +976,14 @@ var restoreReplica = lease.Restore
 // Seed dispatches by layout, the same way Start does: a nested row seeds
 // through its own launch file and unit, a fenced or conflicting row
 // refuses, and a flat or foreign row seeds through today's exec child.
+//
+// The runtime first (Plan 3 N1): a seed is a binary launch, so a row with
+// a runtime is refused before the token, the instance key or the seed's
+// obligation is written.
 func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
+	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
+		return err
+	}
 	if err := b.haSpawnGate(rt); err != nil {
 		return err
 	}
@@ -990,8 +1003,12 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 // row execs that file by path. A nested row asks root to run the seed unit
 // on it, which root validates and binds in place of the live link. The
 // seed runs at id's own tier (GenTier, ruling R-TIER), never the tier of
-// whatever the live link names by then.
+// whatever the live link names by then. A row with a runtime is refused
+// first, as Seed refuses it.
 func (b *ExecBackend) SeedExe(ctx context.Context, rt registry.Route, id release.StagedIdentity) error {
+	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
+		return err
+	}
 	if err := release.VerifyStaged(id); err != nil {
 		return fmt.Errorf("%s: not seeded with %s: %w", rt.Host, id.Version, err)
 	}
@@ -1922,10 +1939,14 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return nil, "", err
 	}
 	if rt.Runtime == registry.RuntimeRootfsV1 {
-		if err := b.rootfsGates(rt); err != nil {
+		if err := b.rootfsGates(ctx, rt); err != nil {
 			return nil, "", err
 		}
-		return b.startRootfsFromLive(ctx, rt, rt.Socket, 0)
+		proc, id, err := b.startRootfsFromLive(ctx, rt, rt.Socket, 0)
+		return proc, id.Version, err
+	}
+	if err := refuseUnknownRuntime(rt); err != nil {
+		return nil, "", err
 	}
 	p := b.pathsFor(rt)
 	switch p.layout {
@@ -1960,6 +1981,9 @@ func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64,
 	if rt.Runtime == registry.RuntimeRootfsV1 {
 		return b.startRootfsGen(ctx, rt, n, perGen, nil)
 	}
+	if err := refuseUnknownRuntime(rt); err != nil {
+		return nil, Gen{}, err
+	}
 	return b.startGenFrom(ctx, rt, n, perGen, nil, cgroup.Limit{})
 }
 
@@ -1983,6 +2007,9 @@ func (b *ExecBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint
 	}
 	if rt.Runtime == registry.RuntimeRootfsV1 {
 		return b.startRootfsGen(ctx, rt, n, perGen, &id)
+	}
+	if err := refuseUnknownRuntime(rt); err != nil {
+		return nil, Gen{}, err
 	}
 	if err := release.VerifyStaged(id); err != nil {
 		return nil, Gen{}, fmt.Errorf("%s: not started on %s: %w", rt.Host, id.Version, err)
@@ -2795,12 +2822,34 @@ func (b *ExecBackend) killFailedGen(ctx context.Context, rt registry.Route, gen 
 // refuses before anything else runs. Shared so seedUnit and
 // startSidecarUnit gate on NestedOK exactly like startUnit does. Every
 // caller is a binary unit's start, so a rootfs row is refused here: its
-// processes start only through the rootfs verbs (rootfs.go).
+// processes start only through the rootfs verbs (rootfs.go). So is a row
+// with a runtime this agent does not know (Plan 3 N1).
 func (b *ExecBackend) nestedGate(rt registry.Route) error {
+	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
+		return err
+	}
+	return b.nestedReady(rt)
+}
+
+// refuseUnknownRuntime refuses a row whose runtime this agent does not
+// know (errRuntimeUnknown), marked as a refusal; nil for a binary or a
+// rootfs-v1 row. A start path asks it before its layout switch, so no
+// future runtime value degrades to a binary launch.
+func refuseUnknownRuntime(rt registry.Route) error {
+	if registry.ValidRuntime(rt.Runtime) {
+		return nil
+	}
+	return refuseRootfs(fmt.Errorf("%s: runtime %q: %w", rt.Host, rt.Runtime, errRuntimeUnknown))
+}
+
+// refuseRuntimeBinaryLaunch is a binary launch path's runtime-first check:
+// nil for a binary row; a rootfs-v1 row is errRootfsBinaryLaunch and any
+// other runtime errRuntimeUnknown, both marked as refusals.
+func refuseRuntimeBinaryLaunch(rt registry.Route) error {
 	if rt.Runtime == registry.RuntimeRootfsV1 {
 		return refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errRootfsBinaryLaunch))
 	}
-	return b.nestedReady(rt)
+	return refuseUnknownRuntime(rt)
 }
 
 // nestedReady is nestedGate's box half, which a rootfs start asks too
@@ -3041,13 +3090,27 @@ func mergeEnv(base, overlay map[string]string) map[string]string {
 // to mint a native row for a host this method already reports true for.
 // Retiring this file path is a follow-up gated on Eleven's own migration to
 // native sidecar records.
+//
+// A row with a runtime has none, whatever its instance directory holds
+// (Plan 3 N1, pf 1.14): the file sits where the tenant writes, and the
+// co-spawn is a binary launch StartSidecar refuses for such a row, so a
+// planted file would only have the sweep retry a refusal for ever.
 func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
+	if rt.Runtime != "" {
+		return false
+	}
 	_, err := os.Stat(b.pathsFor(rt).sidecarEnv)
 	return err == nil
 }
 
-// StartSidecar dispatches by layout, the same way Start does.
+// StartSidecar dispatches by layout, the same way Start does. The runtime
+// first: the co-spawn execs the live link as a binary, so a rootfs row and
+// a row with a runtime this agent does not know are refused on every
+// layout, before anything is prepared or root is asked.
 func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc, error) {
+	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
+		return nil, err
+	}
 	if err := b.haSpawnGate(rt); err != nil {
 		return nil, err
 	}

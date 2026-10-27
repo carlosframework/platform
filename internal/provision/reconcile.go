@@ -340,6 +340,13 @@ func productionClear(ctx context.Context, s release.Store, pub ed25519.PublicKey
 // elsewhere), while one wrongly promoted to everywhere is a box proxying to an
 // upstream it cannot reach.
 func everywhereClass(rec Record) bool {
+	// A record with a runtime is home-boxed whatever else it says: its
+	// process runs from an image on the box that holds its lease (a rootfs
+	// instance), and an unknown runtime runs nowhere. First and absolute,
+	// ahead of the replica check, and the same test as everywhereRoute's.
+	if rec.Runtime != "" {
+		return false
+	}
 	// A replica is the residence rule made structural (#162): it belongs to
 	// the box its placement names and nowhere else, and this widening is the
 	// mint gate for every non-fleet box. ValidateShape refuses a replica
@@ -406,6 +413,11 @@ func everywhereClass(rec Record) bool {
 // documents as human-gated, which is worse. The conservative gate stands; the
 // gap is tracked in the bookkeeping issue, not papered over here.
 func everywhereRoute(rt registry.Route) bool {
+	// everywhereClass's runtime check, read off the row: a row with any
+	// runtime is home-boxed.
+	if rt.Runtime != "" {
+		return false
+	}
 	// The replica mark is everywhereClass's role check, read off the row
 	// (the record whose class it was may be exactly what is gone) — the
 	// same FIRST-and-absolute position, for the same reason.
@@ -498,7 +510,7 @@ func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
 // one database cost. Deriving DBPath EXPLICITLY here — rather than leaving it
 // empty on a route that has one — is also what keeps ops.FleetDBs'
 // hibernating-exclusion correct: internal/ops/litestream.go builds that
-// exclusion set from `r.Hibernate && r.DBPath != ""`, so a hibernating route
+// exclusion set from `r.ActivatorLeased() && r.DBPath != ""`, so a hibernating route
 // whose row carried no path would be swept up by the dataDir glob and
 // replicated box-wide as if it never slept.
 //
@@ -533,6 +545,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		// instead (mintHeld, ReconcileConfig.PairOf).
 		Incarnation: rec.Incarnation,
 		ServingSeq:  rec.MoveSeq,
+		Runtime:     rec.Runtime,
 		// Born HA (region HA P1a): sticky on the row (registry.Route.HA).
 		HA: rec.HA,
 	}
@@ -546,6 +559,16 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 			rt.Socket = NestedSocket(rec.Host)
 			rt.DBPath = NestedDBPath(dataDir, rec.Host)
 		}
+	}
+	// A rootfs row is never flat, whatever nested says (anti-goal §2): on a
+	// box whose layout is not nested it is minted anyway, and Plan 2's start
+	// refusal says why it does not run. It carries no seed (D5): the
+	// manifest's seed is a binary's argv, and ValidateShape refuses a seed
+	// on a rootfs record.
+	if rt.Rootfs() {
+		rt.Socket = NestedSocket(rec.Host)
+		rt.DBPath = NestedDBPath(dataDir, rec.Host)
+		rt.Seed, rt.SeedSource = "", ""
 	}
 	rt.Addr, rt.Addrs, rt.Health = upstreamCols(rec)
 	return rt
@@ -723,6 +746,10 @@ func shapeMismatch(existing, want registry.Route) string {
 		return fmt.Sprintf("account %q/%q", existing.Account, want.Account)
 	case existing.Kind != want.Kind:
 		return fmt.Sprintf("kind %q/%q", existing.Kind, want.Kind)
+	// A hand-added row is never adopted across runtimes: at the same paths
+	// a binary row and a rootfs record are different processes.
+	case existing.Runtime != want.Runtime:
+		return fmt.Sprintf("runtime %q/%q", existing.Runtime, want.Runtime)
 	case existing.Addr != want.Addr:
 		return fmt.Sprintf("addr %q/%q", existing.Addr, want.Addr)
 	case existing.Addrs != want.Addrs:
@@ -1366,6 +1393,49 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		return m.Updates, true
 	}
+	// strippedRootfs is the box's backstop against an older console
+	// (whole-branch review P1-2): such a console decodes a rootfs record
+	// without its runtime, so a typed rewrite drops it, and its create door
+	// writes a record with none for a rootfs app. A row minted from that
+	// record would be a binary row, its runtime fixed at mint (§5.0), so
+	// before minting a row for a record with no runtime the pass reads the
+	// app's kind marker (release.ReadAppKindMarker: one GET, once per app
+	// per pass, only for a record with no row yet) and a rootfs app's
+	// record is left unmaterialized and logged, an inert refusal. Every
+	// rootfs app has a marker, written by its first ship and never
+	// rewritten; an app with none (binary apps shipped before markers) is
+	// not rootfs. A marker that cannot be read defers the mint this pass.
+	// Only a socket-backed instance record (DerivesPaths) is a process a
+	// runtime describes: a static or upstream-backed record of a rootfs app
+	// carries none by design (the create door mints it plain) and is minted
+	// as before, with no read (whole-branch review round 2, P1).
+	kindReads := map[acctApp]struct {
+		rootfs bool
+		err    error
+	}{}
+	strippedRootfs := func(rec Record) bool {
+		if rec.Runtime != "" || !rec.DerivesPaths() {
+			return false
+		}
+		k := acctApp{rec.Account, rec.App}
+		r, seen := kindReads[k]
+		if !seen {
+			mk, err := release.ReadAppKindMarker(ctx, freshStore(s), rec.Account, rec.App)
+			r.rootfs, r.err = err == nil && mk != nil && mk.Kind == release.KindRootfs, err
+			kindReads[k] = r
+		}
+		switch {
+		case r.err != nil:
+			log.Printf("provision: %s: not minted this pass: the app's kind could not be read: %v", rec.Host, r.err)
+			return true
+		case r.rootfs:
+			log.Printf("provision: %s: not minting a binary row: app %q (acct %q) is a rootfs app and this record carries no runtime, so a console from before rootfs support wrote it; leaving it unmaterialized",
+				rec.Host, rec.App, rec.Account)
+			return true
+		}
+		return false
+	}
+
 	// policyUnread says a row was not minted because policyFor could not
 	// read the app's policy. A read failure is not "no policy": minting now
 	// would mint an instance that inherits manual as auto, and root would
@@ -1469,6 +1539,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// clobber, and a later pass converges it once the manifest reads.
 		seed, seedIsKnown := seedFor(rec.Account, rec.App)
 		existing, ok := byHost[rec.Host]
+		if !ok && strippedRootfs(rec) {
+			continue
+		}
+		// A row with a runtime takes no seed (D5), so a seeded record over
+		// one is refused before seed dispatch: an aborted replica seed would
+		// otherwise retire the row (retireAbortedSeedRow), and a ready one
+		// would converge SeedSource onto it, which a wake's seeded restore
+		// reads. Only a record that lost its runtime (or a bucket write) can
+		// get here, since ValidateShape refuses a seed on a rootfs record.
+		// The row is left as it is and the record is not applied.
+		if rec.Seed != nil && ok && existing.Runtime != "" {
+			log.Printf("provision: %s: record carries seed %s but the row has runtime %q, which takes no seed; leaving the row alone",
+				rec.Host, rec.Seed.ID, existing.Runtime)
+			continue
+		}
 		// A seed is dispatched before anything else (seeded-instances spec
 		// §3.2, codex 13): an aborted one is finished, an unready one is
 		// skipped, and a seeded row never carries the manifest's seed
@@ -1513,6 +1598,19 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				continue
 			}
 			ok, existing = false, registry.Route{}
+			if strippedRootfs(rec) {
+				continue
+			}
+		}
+		// Nor does a row with a runtime take the manifest's seed (D5): it is
+		// a binary's argv, and RouteFor mints a rootfs row without it, so
+		// the owned arm's seed converge must not write it on a later pass.
+		// The row decides when there is one (the runtime is fixed at mint),
+		// so a record that lost its runtime does not seed the rootfs row it
+		// still describes, and a binary row under a record claiming a
+		// runtime keeps its seed. With no row, the record decides.
+		if (!ok && rec.Runtime != "") || (ok && existing.Runtime != "") {
+			seed, seedIsKnown = "", true
 		}
 		// A move's hold is judged first (moves spec §9.6). A missing row is
 		// minted held by mintHeld, which has a ready mint's refusals and
@@ -1676,7 +1774,34 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// under the instance tree (design §8.2, downgrade rules). A row
 				// with a layout journal is mid-move whatever its paths say, and
 				// recovery needs it managed just the same.
-				if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate && !*rec.Hibernate &&
+				//
+				// A row's runtime, and a rootfs row's hibernation, are fixed
+				// at mint (spec §5.0): no record converges either, and the
+				// skip keys on any runtime on either side, as
+				// registry.SetHibernate's refusal does (an unknown runtime is
+				// fixed and inert). An older console's rewrite that drops
+				// "runtime" therefore never changes what the box runs. That
+				// disagreement, and a rootfs hibernation one, is logged and
+				// leaves applied alone: the box's answer is final, and a
+				// record counted unapplied for it would keep the app's report
+				// incomplete for good.
+				if existing.Runtime != "" || rec.Runtime != "" {
+					if existing.Runtime != rec.Runtime {
+						log.Printf("provision: %s: record runtime %q, row %q: the runtime is fixed at mint; leaving the row's runtime and hibernation alone",
+							rec.Host, rec.Runtime, existing.Runtime)
+						// A record that claims a runtime its row does not
+						// run is not applied: no writer of this series
+						// produces it. The other direction, a record that
+						// lost its runtime (an older console's rewrite),
+						// stays applied, as above.
+						if rec.Runtime != "" {
+							applied = false
+						}
+					} else if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
+						log.Printf("provision: %s: record hibernate %v, row %v: a rootfs row's hibernation is fixed at mint; leaving it alone",
+							rec.Host, *rec.Hibernate, existing.Hibernate)
+					}
+				} else if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate && !*rec.Hibernate &&
 					(NestedPaths(cfg.DataDir, existing) || LayoutJournalExists(cfg.DataDir, rec.Host)) {
 					log.Printf("provision: %s: record asks to clear hibernate but the row's paths are nested; revert the layout first", rec.Host)
 					applied = false

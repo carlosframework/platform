@@ -168,37 +168,44 @@ From the plan: Every row goes to the deck in Task 1 and reaches code only once a
 
 | id | file | text | status |
 |---|---|---|---|
-| RFS-3-C01 | `internal/rolloutwords/words.go` (`reasons["release"]`, read after "because") | its release command failed | approved |
-| RFS-3-C02 | `internal/rolloutwords/words.go` (`reasons["release-timeout"]`) | its release command did not finish in time | approved |
-| RFS-3-C03 | `internal/rolloutwords/words.go` (`EventReleaseStarted`) | running the release command of build %s | approved |
-| RFS-3-C04 | `internal/rolloutwords/words.go` (`EventReleaseDone`) | the release command of build %s finished in %s | approved |
-| RFS-3-C05 | `internal/rolloutwords/words.go` (`EventReleaseFailed`; also `ReleaseError.Error`) | the release command of build %s exited with status %d | approved |
-| RFS-3-C06 | `internal/rolloutwords/words.go` (`EventReleaseSignal`; also `ReleaseError.Error`) | the release command of build %s was ended by signal %s | approved |
-| RFS-3-C07 | `internal/rolloutwords/words.go` (`EventReleaseTimedOut`; also `ReleaseError.Error`) | the release command of build %s did not finish within %s, so it was stopped | approved |
-| RFS-3-C08 | `internal/rolloutwords/words.go` (`EventWorkerStarted`) | worker %s started | approved |
-| RFS-3-C09 | `internal/rolloutwords/words.go` (`EventWorkerExited`) | worker %s exited with status %d. starting it again in %s | approved |
-| RFS-3-C10 | `internal/rolloutwords/words.go` (`EventWorkerCrashLoop`) | worker %s keeps exiting. it is started again once a minute | approved |
-| RFS-3-C11 | `internal/rolloutwords/words.go` (`EventResidentExited`) | instance exited. starting it again in %s | approved |
-| RFS-3-C12 | `internal/rolloutwords/words.go` (`EventRootfsRefused`) | this box cannot run the instance: %s | approved |
-| RFS-3-C13 | `internal/rolloutwords/words.go` (`RootfsRefusedClaims`, fills C12) | host claims are armed here | approved |
-| RFS-3-C14 | `internal/rolloutwords/words.go` (`RootfsRefusedUnarmed`, fills C12) | overlap swaps are not armed here | approved |
-| RFS-3-C15 | `internal/activator/rootfs_service.go` (`errRootfsReplicaMissing`, the member's wake reason) | the instance has served before and its database replica is missing, so it was not started with an empty database | approved |
-| RFS-3-C16 | `internal/activator/activator.go` (`serveWakeError`, the 503 body for `errResidentBackoff`) | instance is restarting; retry shortly | approved |
-| RFS-3-C17 | `run.go` (the `--version` flag's help) | a build of the app to run instead of the one the instance serves | approved |
-| RFS-3-C18 | `run.go` (`runUsageRun`, replacing today's approved line at `:28`) | usage: carlos run --app <app> --instance <host> [--file <path>]... [--timeout 30m] [--version <build>] -- <arg>... | approved |
-| RFS-3-C19 | `internal/console/apiruns.go` (400) | %s is not a build name | approved |
-| RFS-3-C20 | `internal/console/apiruns.go` (409) | %s has no build %s | approved |
-| RFS-3-C21 | `run.go` (`runExit`, refused version) | %s: build %s is not on the instance's box, so the run did not start | approved |
-| RFS-3-C22 | `internal/host/runevents.go` (`runRefusedWords`, version) | the build is not on the box | approved |
-| RFS-3-C23 | `internal/console/seedmove.go` (`refuseRootfsMove`, 409) | %s is a rootfs instance, and a rootfs instance does not move. create a new instance where you want it | approved |
-| RFS-3-C24 | `internal/console/seedmove.go` (`rootfsMoveConflict`, `carlos apps place`) | this app's instances are rootfs instances, which do not move. create new instances where you want them | approved |
-| RFS-3-C25 | `internal/host/systemapply.go` (`systemApplyRootfsRefusal`) | %s cannot run rootfs instances, and this box still has: %s. delete those instances before installing it | approved |
-| RFS-3-C26 | `docs/site/cli.md` (`carlos run`, a paragraph) | --version runs another build of the app against the instance, for example the build a deploy is about to bring in. The build must already be on the instance's box. The command still gets the environment the instance serves with. | approved |
-| RFS-3-C27 | `docs/site/cli.md` (`carlos run`, a paragraph) | For a rootfs app the command after -- runs inside the instance's image and is found on the image's PATH. | approved |
-| RFS-3-C28 | `docs/site/cli.md` (`carlos run`, the same paragraph) (live until Plan 6 Task 16 strikes it, replaced by RFS-6-C62) | carlos run does not reach instances on a customer fleet yet. | approved |
-| RFS-3-C29 | `internal/rolloutwords/words.go` (`EventReleaseLeaseLost`) | the release command of build %s was stopped because this box no longer holds the instance. it runs again on the next attempt | approved |
+| RFS-3-C01 | internal/rolloutwords/words.go (reasons["release"], read after "because") | its release command failed | approved |
+| RFS-3-C02 | internal/rolloutwords/words.go (reasons["release-timeout"]) | its release command did not finish in time | approved |
+| RFS-3-C03 | internal/rolloutwords/words.go (EventReleaseStarted) | running the release command of build %s | approved |
+| RFS-3-C04 | internal/rolloutwords/words.go (EventReleaseDone) | the release command of build %s finished in %s | approved |
+| RFS-3-C05 | internal/rolloutwords/words.go (EventReleaseFailed; also ReleaseError.Error) | the release command of build %s exited with status %d | approved |
+| RFS-3-C06 | internal/rolloutwords/words.go (EventReleaseSignal; also ReleaseError.Error) | the release command of build %s was ended by signal %s | approved |
+| RFS-3-C07 | internal/rolloutwords/words.go (EventReleaseTimedOut; also ReleaseError.Error) | the release command of build %s did not finish within %s, so it was stopped | approved |
+| RFS-3-C08 | internal/rolloutwords/words.go (EventWorkerStarted) | worker %s started | approved |
+| RFS-3-C09 | internal/rolloutwords/words.go (EventWorkerExited) | worker %s exited with status %d. starting it again in %s | approved |
+| RFS-3-C10 | internal/rolloutwords/words.go (EventWorkerCrashLoop) | worker %s keeps exiting. it is started again once a minute | approved |
+| RFS-3-C11 | internal/rolloutwords/words.go (EventResidentExited) | instance exited. starting it again in %s | approved |
+| RFS-3-C12 | internal/rolloutwords/words.go (EventRootfsRefused) | this box cannot run the instance: %s | approved |
+| RFS-3-C13 | internal/rolloutwords/words.go (RootfsRefusedClaims, fills C12; struck 2026-10-26 by the Plan 3 pre-flight, row 3.1: host lifecycle claims are shelved and Plan 3 reads no claim switch) | host claims are armed here | struck |
+| RFS-3-C14 | internal/rolloutwords/words.go (RootfsRefusedUnarmed, fills C12) | overlap swaps are not armed here | approved |
+| RFS-3-C15 | internal/activator/rootfs_service.go (errRootfsReplicaMissing, the member's wake reason) | the instance has served before and its database replica is missing, so it was not started with an empty database | approved |
+| RFS-3-C16 | internal/activator/activator.go (serveWakeError, the 503 body for errResidentBackoff) | instance is restarting; retry shortly | approved |
+| RFS-3-C17 | run.go (the --version flag's help) | a build of the app to run instead of the one the instance serves | approved |
+| RFS-3-C18 | run.go (runUsageRun, replacing today's approved line at :30, RUN-C47, which Plan 3 Task 12 marks superseded in the run gate) | usage: carlos run --app <app> --instance <host> [--file <path>]... [--timeout 30m] [--version <build>] -- <arg>... | approved |
+| RFS-3-C19 | internal/console/apiruns.go (400) | %s is not a build name | approved |
+| RFS-3-C20 | internal/console/apiruns.go (409) | %s has no build %s | approved |
+| RFS-3-C21 | run.go (runExit, refused version) | %s: build %s is not on the instance's box, so the run did not start | approved |
+| RFS-3-C22 | internal/host/runevents.go (runRefusedWords, version) | the build is not on the box | approved |
+| RFS-3-C23 | internal/console/seedmove.go (refuseRootfsMove, 409) | %s is a rootfs instance, and a rootfs instance does not move. create a new instance where you want it | approved |
+| RFS-3-C24 | internal/console/seedmove.go (rootfsMoveConflict, carlos apps place) | this app's instances are rootfs instances, which do not move. create new instances where you want them | approved |
+| RFS-3-C25 | internal/host/systemapply.go (systemApplyRootfsRefusal; struck 2026-10-26 by Paul's Task 15 round 3 ruling: the floor refuses by the box's version, not its rows, and RFS-3-C30 replaces it) | %s cannot run rootfs instances, and this box still has: %s. delete those instances before installing it | struck |
+| RFS-3-C26 | docs/site/cli.md (carlos run, a paragraph) | --version runs another build of the app against the instance, for example the build a deploy is about to bring in. The build must already be on the instance's box. The command still gets the environment the instance serves with. | approved |
+| RFS-3-C27 | docs/site/cli.md (carlos run, a paragraph) | For a rootfs app the command after -- runs inside the instance's image and is found on the image's PATH. | approved |
+| RFS-3-C28 | docs/site/cli.md (carlos run, the same paragraph) (live until Plan 6 Task 16 strikes it, replaced by RFS-6-C62) | carlos run does not reach instances on a customer fleet yet. | approved |
+| RFS-3-C29 | internal/rolloutwords/words.go (EventReleaseLeaseLost) | the release command of build %s was stopped because this box no longer holds the instance. it runs again on the next attempt | approved |
+| RFS-3-C30 | internal/console/rootfsfloor.go (consoleRootfsFloorRefusal, carlos system update and rollback refused at a channel on the rootfs floor: the channel, its release, the floor, the target) | %s runs %s, so it takes only %s or later, the releases that run rootfs instances. %s is not one. to move it there anyway, pass --allow-below-rootfs-floor | approved |
+| RFS-3-C31 | internal/console/rootfsfloor.go (consoleRootfsFloorOverride, the console log warning when the override moves a channel below the floor: the target, the floor, the channel, the target) | moving to %s below %s on %s with --allow-below-rootfs-floor: boxes on it may have rootfs instances that %s cannot run | approved |
+| RFS-3-C32 | internal/release/layoutintent.go (RootfsFloorOverrideUsage, the --allow-below-rootfs-floor help on carlos system update, rollback and apply) | allow a release below v0.29.0 where v0.29.0 or later runs now. boxes may have rootfs instances that release cannot run | approved |
+| RFS-3-C33 | internal/host/systemapply.go (systemApplyRootfsFloorRefusal, a hand-run carlos system apply refused on a box on the rootfs floor: the installed release, the floor, the candidate) | this box runs %s, so carlos system apply installs only %s or later here, the releases that run rootfs instances. %s is not one. to install it anyway, pass --allow-below-rootfs-floor | approved |
+| RFS-3-C34 | internal/host/systemapply.go (systemApplyRootfsFloorOverride, the hand-run apply's log warning when the override lets a release below the floor through: the candidate, the floor, the candidate) | installing %s below %s with --allow-below-rootfs-floor: this box may have rootfs instances that %s cannot run | approved |
 
-From the plan: Count: 29 (RFS-3-C29 added in the Astra R1 fix round; Task 1 Step 2 takes it to the deck and Paul). (RFS-3-C28 is live until Plan 6 Task 16 marks it struck when runs reach fleet boxes, R7.)
+From the plan: Count: 29 rows, 28 live, 1 struck (RFS-3-C13). Since then (Task 15 rounds 3 and 4, 2026-10-26/27): 34 rows, 32 live, 2 struck (RFS-3-C13, RFS-3-C25); RFS-3-C30 to C34 were approved by Paul in the copy pass of 2026-10-27, which also revised RFS-4-C01, C05 and C06. The floor moved to the console in round 4, so C30 and C31 are the console's and C33 and C34 the hand-run apply's. (RFS-3-C28 is live until Plan 6 Task 16 marks it struck when runs reach fleet boxes, R7.)
+
+Plan 3's file cells were set on 2026-10-26 (Plan 3 pre-flight, row 8.3) to the one file that holds each literal, with the old where-it-appears text kept as the note, so the gate's applied-text check can read them. C05 to C07 also format through `ReleaseError.Error`, named in the note. RFS-3-C13 was struck the same day (pre-flight row 3.1): host lifecycle claims are shelved, and Plan 3 adds no reader of the claim switch. The texts are unchanged.
 
 ## Plan 4: console and docs (`2026-10-24-rootfs-apps-4-console-and-docs.md`)
 
@@ -208,12 +215,12 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 
 | id | file | text | status |
 |---|---|---|---|
-| RFS-4-C01 | internal/console/rootfs.go | <app> is a rootfs app, and a rootfs app runs only on boxes your account owns. place it on one of your fleets first with carlos apps place | approved |
+| RFS-4-C01 | internal/console/rootfs.go | <app> is a rootfs app, and a rootfs app runs only on boxes your account owns. a rootfs app is placed when it is made: create a new app with carlos apps create <name> --place fleet/<fleet> and ship to it | approved |
 | RFS-4-C02 | internal/console/rootfs.go | <app> is a rootfs app, and a rootfs app does not run in a dedicated pool yet. create the instance without a pool | approved |
 | RFS-4-C03 | internal/console/rootfs.go | <app> is a rootfs app, so it cannot move to the shared boxes. a rootfs app runs only on boxes your account owns | approved |
 | RFS-4-C04 | internal/console/rootfs.go | <app> is a rootfs app with instances, and a rootfs app's instances cannot move to other boxes yet. delete its instances first, or create a new app where you want it to run | approved |
-| RFS-4-C05 | internal/console/rootfs.go | none of fleet <fleet>'s boxes can run a rootfs app yet. a box can once it runs a platform release with rootfs support, on the nested layout, and has passed its rootfs check | approved |
-| RFS-4-C06 | internal/console/rootfs.go | no box in <region> can run a rootfs app yet. a box can once it runs a platform release with rootfs support, on the nested layout, and has passed its rootfs check | approved |
+| RFS-4-C05 | internal/console/rootfs.go | none of fleet <fleet>'s boxes can run a rootfs app yet. a box can once it runs a platform release with rootfs support, on the nested layout, with overlap deploys on, and has passed its rootfs check | approved |
+| RFS-4-C06 | internal/console/rootfs.go | no box in <region> can run a rootfs app yet. a box can once it runs a platform release with rootfs support, on the nested layout, with overlap deploys on, and has passed its rootfs check | approved |
 | RFS-4-C07 | internal/console/rootfs.go | could not check which boxes can run a rootfs app. try again | approved |
 | RFS-4-C08 | internal/console/rootfs.go | could not read this app's releases. try again | approved |
 | RFS-4-C09 | internal/console/rootfs.go | <app> is a rootfs app, and a new rootfs instance cannot start from a copy of another database yet. create it empty, then load the data from your app | approved |
@@ -382,6 +389,13 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 | RFS-4-C137 | docs/site/rootfs.md (fact, R11) | Node stops at start without --jit. node --jitless does run, but only as an interpreter and without WebAssembly, which makes most apps much slower. Ship a Node app with --jit instead. | approved |
 | RFS-4-C138 | docs/site/rootfs.md (fact, R11) | carlos ship --check warns when a process runs Node, Bun or Deno and the release is not shipped with --jit, because the check passes on your machine and the box then stops the process at start. | approved |
 
+### Instance create, mixed versions (whole-branch review round 2)
+
+| id | file | text | status |
+|---|---|---|---|
+| RFS-4-C139 | internal/console/rootfs.go | fleet <fleet> has a box on a platform release older than v0.29.0 (<box> runs <release>). every box of the fleet needs v0.29.0 or later before it can run a rootfs app | approved |
+| RFS-4-C140 | internal/console/rootfs.go | <region> has a box on a platform release older than v0.29.0 (<box> runs <release>). every box in <region> needs v0.29.0 or later before it can run a rootfs app | approved |
+
 From the plan: (The WORKERS count `<running>/<total>` alone is a number, not copy, so it has no row. RFS-4-C20, unused in the first draft, is the sample page's database line.)
 
 ## Plan 5: egress allow (`2026-10-24-rootfs-apps-5-egress-allow.md`)
@@ -529,13 +543,15 @@ Checked in every plan and in the index: each full `RFS-<n>-C<nn>` id, and each b
 ## Counts
 
 Live rows are `pending` (or `approved`); struck rows are kept for history.
-None is struck before the review: RFS-1-C15 and RFS-3-C28 are live until
-Plan 5 Task 2a and Plan 6 Task 16 strike them (Astra R2 finding 5).
+RFS-3-C13 was struck on 2026-10-26 by the Plan 3 pre-flight (row 3.1), and
+RFS-3-C25 the same day by Paul's Task 15 round 3 ruling.
+RFS-1-C15 and RFS-3-C28 are live until Plan 5 Task 2a and Plan 6 Task 16
+strike them (Astra R2 finding 5).
 
 - Plan 1: 85 live, 0 struck, 85 rows
 - Plan 2: 12 live, 0 struck, 12 rows
-- Plan 3: 29 live, 0 struck, 29 rows
+- Plan 3: 32 live, 2 struck, 34 rows
 - Plan 4: 138 live, 0 struck, 138 rows
 - Plan 5: 44 live, 0 struck, 44 rows
 - Plan 6: 64 live, 0 struck, 64 rows
-- Total: 372 live, 0 struck, 372 rows
+- Total: 375 live, 2 struck, 377 rows

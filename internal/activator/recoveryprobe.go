@@ -227,14 +227,14 @@ func (a *Service) finishRecoveryProbe(e *actEntry, fence uint64, w *wokenInstanc
 	now := a.now()
 	e.state = actAwake
 	e.probeFence = fence
-	e.rep, e.proc = w.rep, w.proc
 	e.spawnVersion = w.spawnVersion
 	// Retain the launcher's socket; legacy claim launchers use the same
 	// canonical fallback as an ordinary wake. Publish only when opened.
-	e.gen = w.gen
-	if e.gen.N == 0 && !e.worker {
-		e.gen = canonicalGen(e.route, nextGen(), w.spawnVersion)
+	g := w.gen
+	if g.N == 0 && !e.worker {
+		g = canonicalGen(e.route, nextGen(), w.spawnVersion)
 	}
+	a.installProcLocked(e, w.rep, w.proc, g)
 	e.lastActive, e.spawnedAt = now, now
 	e.bounceAfterWake = false
 	if e.probeObsolete {

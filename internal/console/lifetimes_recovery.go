@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -140,7 +141,10 @@ func (s *Server) recoverOrphanLocked(ctx context.Context, r Retirement) {
 //   - the app lifetime that authorised the allocation is gone (no apps row,
 //     another lifetime, trashed, or the store's trash marker): the
 //     allocation's own slot is retired as an orphan cancelling it, in one
-//     transaction; with no slot of its own it is void;
+//     transaction; with no slot of its own it is void. So is an allocation
+//     whose record has not landed when its body is a binary instance of an
+//     app whose established kind is rootfs (allocationLostFirstKind); a
+//     kind that cannot be read leaves it pending;
 //   - its slot and a record at N under this key: committed;
 //   - its slot and a stale or corrupt body: step 5 on the current ETag, then
 //     6 and 7;
@@ -179,6 +183,22 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 			return
 		}
 		ours := allocationOwnsSlot(slot, a)
+		landed := ours && obs.Present && obs.Rec != nil && !obs.Rec.Retired && obs.Rec.Incarnation == a.Incarnation
+		if alive && !landed {
+			// The first-kind backstop (rootfs spec §5.0; Plan 4 Task 5): a
+			// binary body is never published into an app a rootfs first
+			// ship has fixed. Such an allocation is cancelled as one whose
+			// app is gone; a kind it cannot read leaves it pending.
+			lost, err := s.allocationLostFirstKind(ctx, a)
+			if err != nil {
+				s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: read the app's kind: %v (pending)", a.OpID, a.Host, err)
+				return
+			}
+			if lost {
+				s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s is a binary instance of an app whose first release is rootfs; it is cancelled", a.OpID, a.Host)
+				alive = false
+			}
+		}
 		if !alive {
 			if ours {
 				if err := s.retireSlotOrphanLocked(ctx, a.Host, slot, obs.SlotETag, a.OpID); err != nil && !errors.Is(err, errLifetimeSettling) {
@@ -221,6 +241,27 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: the slot is %+v and the record %v; it stays pending", a.OpID, a.Host, slot, obs.Present)
 		return
 	}
+}
+
+// allocationLostFirstKind reports whether a's body is a binary instance
+// (binaryInstance) of an app whose established kind is rootfs: an instance
+// that can never serve (§5.0). The ship's first-kind slot counts pending
+// allocations and refuses (firstRootfsShipRefusal), so this is a backstop
+// for a kind fixed without that check. A body that does not decode, or a
+// kind that cannot be read, is an error, never an answer.
+func (s *Server) allocationLostFirstKind(ctx context.Context, a Allocation) (bool, error) {
+	var rec provision.Record
+	if err := json.Unmarshal(a.Body, &rec); err != nil {
+		return false, fmt.Errorf("decode its body: %w", err)
+	}
+	if !binaryInstance(rec) {
+		return false, nil
+	}
+	info, err := release.EstablishedKind(ctx, s.cfg.Releases, a.Account, a.App)
+	if err != nil {
+		return false, err
+	}
+	return info.Kind == release.KindRootfs, nil
 }
 
 // allocationAppAlive reports whether the app lifetime that authorised a is

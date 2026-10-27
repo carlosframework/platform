@@ -185,6 +185,14 @@ func validMarkerKind(kind string) bool {
 	return kind == "binary" || kind == "static" || kind == KindRootfs
 }
 
+// ReadAppKindMarker is readAppKindMarker for a box's reconcile pass, which
+// reads the marker alone (one GET) before it mints a row for a record with
+// no runtime (whole-branch review P1-2): the marker is create-only and
+// never rewritten, and every rootfs app's first ship wrote one.
+func ReadAppKindMarker(ctx context.Context, s Store, acct, app string) (*AppKindMarker, error) {
+	return readAppKindMarker(ctx, s, acct, app)
+}
+
 // readAppKindMarker reads and validates an app's kind marker. (nil, nil)
 // when absent. A body that does not decode strictly, has another schema,
 // names another account or app, or carries no valid kind or version is an

@@ -1,0 +1,13 @@
+{
+  "N": 7,
+  "Socket": "$ROOT/run/instances/h.example.com/g7/app.sock",
+  "Control": "$ROOT/run/instances/h.example.com/g7/app.sock.control",
+  "Build": "v2",
+  "StagedPath": "/opt/carlos/versions/v2/blog",
+  "Digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "Demand": "",
+  "Tier": {
+    "MemoryMax": 536870912
+  },
+  "Worker": false
+}

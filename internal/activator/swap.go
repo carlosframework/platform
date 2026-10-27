@@ -246,7 +246,7 @@ func verdictOf(err error) gateVerdict {
 		errors.Is(err, errUnitNoGens), errors.Is(err, errSwapNoGens), errors.Is(err, instancectl.ErrStagedExe),
 		errors.Is(err, instancectl.ErrStagedImage), errors.Is(err, errRootfsRefused),
 		errors.Is(err, errRootfsBinaryLaunch), errors.Is(err, errNoRootfsControl),
-		errors.Is(err, errBuildStateUnwritten):
+		errors.Is(err, errBuildStateUnwritten), errors.Is(err, errOwnershipRefused):
 		return gateNoOwnership
 	}
 	return gateProceed
@@ -354,15 +354,17 @@ func (a *Service) attemptCtx(ctx context.Context) (context.Context, context.Canc
 }
 
 // genHealthy is the successor's health check, through its own handle:
-// GET / below 500 within spawnHealthTimeout (spec §7.5 step 4).
-func (a *Service) genHealthy(ctx context.Context, g Gen) error {
+// GET / below 500 within healthBoundFor(rt) (spec §7.5 step 4): 30 s for a
+// binary row, the rootfs web process's 120 s for a rootfs row. StartStaged
+// waits for nothing, so this is the generation's one health wait.
+func (a *Service) genHealthy(ctx context.Context, rt registry.Route, g Gen) error {
 	if a.genHealth != nil {
 		return a.genHealth(ctx, g)
 	}
 	if g.Socket == "" {
 		return errors.New("generation has no socket")
 	}
-	return waitHealthyCtx(ctx, g.Socket, spawnHealthTimeout)
+	return waitHealthyCtx(ctx, g.Socket, healthBoundFor(rt))
 }
 
 // spawnSuccessor is §7.5 step 3 in both modes. Claims off, it is the
@@ -528,9 +530,7 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		succTier = cgroup.MaxLimit(succTier, incumbent.Tier)
 	}
 	a.mu.Lock()
-	if e.gen.N == incumbent.N {
-		e.gen.Tier = incumbent.Tier
-	}
+	recordCurrentTierLocked(e, incumbent.N, incumbent.Tier)
 	m.gen.Tier = succTier
 	a.mu.Unlock()
 
@@ -600,7 +600,7 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	}
 
 	// Step 4: the health check, through the generation's own handle.
-	if err := a.genHealthy(mctx, m.gen); err != nil {
+	if err := a.genHealthy(mctx, rt, m.gen); err != nil {
 		a.dropMember(e, m)
 		if res, over := stepResult(mctx, err); over {
 			return res
@@ -663,7 +663,7 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		fence.retire(retiring.gen.N) // its schedule writes are refused from here, for good
 		delete(e.ops.members, m.gen.N)
 		a.addMemberLocked(e, retiring) // swapsim:M2
-		e.gen, e.proc = m.gen, m.proc
+		a.installProcLocked(e, nil, m.proc, m.gen)
 		e.spawnVersion, e.staleSince, e.spawnedAt = m.gen.Build, time.Time{}, a.now()
 		a.noteCurrent(e.host, m.gen.N) // plan 1's cache generation (C4)
 		// Runs admitted against the retiring generation are interrupted
@@ -708,7 +708,10 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	if !proven {
 		res.Reason = "retiring generation not yet proven stopped; the sweep finishes it"
 	}
-	// Step 8: a legacy co-spawned sidecar moves onto the new generation.
+	// Step 8: a legacy co-spawned sidecar moves onto the new generation,
+	// and a rootfs build's declared processes beside web are logged, never
+	// started (Plan 3 Task D, D8). W2 hands the workers over here.
 	a.replaceSidecar(e)
+	a.rootfsProcessesHook(ctx, e, rt, m.gen)
 	return res
 }
