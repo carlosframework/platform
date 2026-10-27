@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	boxlayout "github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/provision"
@@ -51,6 +52,9 @@ type fakeInstance struct {
 	// Break replaces one tool the box's script runs with one that fails
 	// after writing part of its output.
 	Break string `json:"break"`
+	// Lose runs this instance's nth command but loses its result, which
+	// reads as TimedOut with no output.
+	Lose int `json:"lose"`
 }
 
 // fakeAWS is the fake aws CLI. It logs every call's arguments, one JSON
@@ -161,7 +165,8 @@ func fakeSendCommand(dir string, cfg fakeAWSConfig, opts map[string]string) int 
 		return 99
 	}
 	n := fakeCounter(dir, "commands")
-	if mine := fakeCounter(dir, "commands-"+opts["--instance-ids"]); inst.GrowDir != "" && (inst.GrowAt == 0 || mine == inst.GrowAt) {
+	mine := fakeCounter(dir, "commands-"+opts["--instance-ids"])
+	if inst.GrowDir != "" && (inst.GrowAt == 0 || mine == inst.GrowAt) {
 		os.WriteFile(filepath.Join(inst.GrowDir, fmt.Sprintf("grow-%d.example.com.db", n)), nil, 0o600)
 	}
 	var stdout, stderr strings.Builder
@@ -182,6 +187,9 @@ func fakeSendCommand(dir string, cfg fakeAWSConfig, opts map[string]string) int 
 		}
 	}
 	out := stdout.String()
+	if inst.Lose == mine {
+		code, status, out = 1, "TimedOut", ""
+	}
 	limit := 24000
 	if inst.Truncate > 0 {
 		limit = inst.Truncate
@@ -228,6 +236,7 @@ func fakeCounter(dir, name string) int {
 type scanWorld struct {
 	t           *testing.T
 	dir, fake   string
+	run         string // the boxes' scratch directory, standing in for /run
 	env         []string
 	coordsPath  string
 	cfg         fakeAWSConfig
@@ -246,11 +255,11 @@ func newScanWorld(t *testing.T) *scanWorld {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	w := &scanWorld{t: t, dir: dir, fake: filepath.Join(dir, "fake"),
+	w := &scanWorld{t: t, dir: dir, fake: filepath.Join(dir, "fake"), run: filepath.Join(dir, "run"),
 		cfg:         fakeAWSConfig{Buckets: map[string]fakeBucket{}, Instances: map[string]fakeInstance{}},
 		coordinates: map[string]map[string]string{}}
 	bin := filepath.Join(dir, "bin")
-	for _, d := range []string{bin, w.fake} {
+	for _, d := range []string{bin, w.fake, w.run} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -260,7 +269,7 @@ func newScanWorld(t *testing.T) *scanWorld {
 	}
 	w.coordsPath = filepath.Join(dir, "coords.json")
 	w.env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "FAKE_AWS_DIR=" + w.fake,
-		"HOSTS_SCAN_POLL=0", "HOSTS_SCAN_WAIT=30", "TMPDIR=" + dir}
+		"HOSTS_SCAN_POLL=0", "HOSTS_SCAN_WAIT=30", "HOSTS_SCAN_RUNDIR=" + w.run, "HOSTS_SCAN_EXPIRE=60", "TMPDIR=" + dir}
 	return w
 }
 
@@ -350,6 +359,20 @@ func (w *scanWorld) calls() [][]string {
 			w.t.Fatal(err)
 		}
 		out = append(out, args)
+	}
+	return out
+}
+
+// leftovers is every scratch listing still on the boxes' scratch directory.
+func (w *scanWorld) leftovers() []string {
+	w.t.Helper()
+	ents, err := os.ReadDir(w.run)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var out []string
+	for _, e := range ents {
+		out = append(out, e.Name())
 	}
 	return out
 }
@@ -508,8 +531,9 @@ func TestHostsUsedScanAWSActivates(t *testing.T) {
 
 // TestHostsUsedScanAWSFailsATargetClosed: each failure gives its target one
 // ok:false line with the reason and no entries, the other targets are still
-// scanned, and the scan exits 1. A listing that changed between pages is
-// scanned again, up to three times.
+// scanned, and the scan exits 1. A box that changes between SSM commands is
+// still listed in full, from the one snapshot its first command took
+// (#444). No snapshot is left on any box, whatever failed.
 func TestHostsUsedScanAWSFailsATargetClosed(t *testing.T) {
 	w := newScanWorld(t)
 	w.bucket("bucket:ok", "instances", "instances/a.example.com/x", "moves/b.example.com/y", "seeds/c.example.com/z")
@@ -537,7 +561,7 @@ func TestHostsUsedScanAWSFailsATargetClosed(t *testing.T) {
 		w.cfg.Buckets["malformed-"+m] = fakeBucket{Malformed: m}
 		malformed = append(malformed, "bucket:malformed-"+m)
 	}
-	for i, tool := range []string{"gzip", "sha256sum", "wc"} {
+	for i, tool := range []string{"gzip", "sha256sum", "wc", "find"} {
 		inst := fmt.Sprintf("i-0b%d", i)
 		w.box("box:broken-"+tool, inst, "shop.example.com.db")
 		w.cfg.Instances[inst] = fakeInstance{Break: tool}
@@ -545,7 +569,7 @@ func TestHostsUsedScanAWSFailsATargetClosed(t *testing.T) {
 
 	roster := map[string]any{"targets": []string{"bucket:ok", "bucket:denied", "bucket:page2", "bucket:noprefix", "bucket:nocoords",
 		"box:okbox", "box:unsent", "box:nodir", "box:cut", "box:grows", "box:grows-once", "box:badinst", "box:nocoords", "pool:p1",
-		"box:broken-gzip", "box:broken-sha256sum", "box:broken-wc"}}
+		"box:broken-gzip", "box:broken-sha256sum", "box:broken-wc", "box:broken-find"}}
 	roster["targets"] = append(roster["targets"].([]string), malformed...)
 	rosterPath := filepath.Join(w.dir, "roster.json")
 	writeJSON(t, rosterPath, roster)
@@ -554,7 +578,7 @@ func TestHostsUsedScanAWSFailsATargetClosed(t *testing.T) {
 		t.Fatalf("scan exit %d, want 1\n%s", code, stderr)
 	}
 	ls := byTarget(got)
-	if want := 17 + len(malformedPages); len(got) != want || len(ls) != want {
+	if want := 18 + len(malformedPages); len(got) != want || len(ls) != want {
 		t.Fatalf("want one line for each of %d targets, got %d: %+v", want, len(got), got)
 	}
 	expect := func(target, want string) {
@@ -573,6 +597,7 @@ func TestHostsUsedScanAWSFailsATargetClosed(t *testing.T) {
 		"bucket:ok":            "",
 		"box:okbox":            "",
 		"box:grows-once":       "",
+		"box:grows":            "",
 		"bucket:denied":        "AccessDenied",
 		"bucket:page2":         "AccessDenied",
 		"bucket:noprefix":      "no prefix for bucket:noprefix",
@@ -580,13 +605,13 @@ func TestHostsUsedScanAWSFailsATargetClosed(t *testing.T) {
 		"box:unsent":           "InvalidInstanceId",
 		"box:nodir":            "Failed (exit 3)",
 		"box:cut":              "cut short",
-		"box:grows":            "changed while it was paged",
 		"box:badinst":          "is not an instance id",
 		"box:nocoords":         "no instance for box:nocoords",
 		"pool:p1":              "does not know this kind of target",
 		"box:broken-gzip":      "does not decode",
 		"box:broken-sha256sum": "Failed (exit 6)",
 		"box:broken-wc":        "Failed (exit 6)",
+		"box:broken-find":      "Failed (exit 4)",
 	} {
 		expect(target, want)
 	}
@@ -597,6 +622,93 @@ func TestHostsUsedScanAWSFailsATargetClosed(t *testing.T) {
 		if slices.Contains(c, "i-0a6; rm -rf /") {
 			t.Errorf("a bad instance id reached aws: %q", c)
 		}
+	}
+	if left := w.leftovers(); len(left) != 0 {
+		t.Errorf("scratch listings left on the boxes: %q", left)
+	}
+}
+
+// TestHostsUsedScanAWSPagesOneSnapshot (#444): on a busy box, files come
+// and go between SSM commands (SQLite -wal and -shm files on annie-welding),
+// so a listing re-taken for every page never matched itself across about
+// 23 pages and the box could not be scanned. Now the box runs find once
+// into a scratch file, and every page is cut from that file: the listing
+// is ok, and it is the directory as that one find saw it. The scratch file
+// is removed afterwards, also when a page fails.
+func TestHostsUsedScanAWSPagesOneSnapshot(t *testing.T) {
+	w := newScanWorld(t)
+	var paths []string
+	for i := range 40 {
+		paths = append(paths, fmt.Sprintf("app-%02d.example.com.db", i))
+	}
+	d := w.box("box:busy", "i-0c1", paths...)
+	w.cfg.Instances["i-0c1"] = fakeInstance{GrowDir: d} // a new file before every command
+	w.box("box:cut", "i-0c2", paths...)
+	w.cfg.Instances["i-0c2"] = fakeInstance{Truncate: 110}
+	rosterPath := filepath.Join(w.dir, "roster.json")
+	writeJSON(t, rosterPath, map[string]any{"targets": []string{"box:busy", "box:cut"}})
+	got, stderr, code := w.scan(rosterPath, "HOSTS_SCAN_PAGE=64")
+	if code != 1 {
+		t.Fatalf("scan exit %d, want 1 for box:cut alone\n%s", code, stderr)
+	}
+	ls := byTarget(got)
+	busy := ls["box:busy"]
+	if !busy.OK || busy.Error != "" {
+		t.Fatalf("box:busy: %+v\n%s", busy, stderr)
+	}
+	for _, p := range paths {
+		if !slices.Contains(busy.Entries, p) {
+			t.Errorf("box:busy is missing %q", p)
+		}
+	}
+	grown := 0
+	for _, e := range busy.Entries {
+		if strings.HasPrefix(e, "grow-") {
+			grown++
+		}
+	}
+	sends := 0
+	for _, c := range w.calls() {
+		if slices.Contains(c, "send-command") && slices.Contains(c, "i-0c1") {
+			sends++
+		}
+	}
+	// The first command's file is in the snapshot; the ones made before
+	// every later page are not.
+	if grown != 1 || sends < 4 {
+		t.Errorf("box:busy has %d grown files over %d commands, want exactly the 1 its snapshot saw over several pages", grown, sends)
+	}
+	if cut := ls["box:cut"]; cut.OK || !strings.Contains(cut.Error, "cut short") {
+		t.Errorf("box:cut: %+v, want ok:false, cut short", cut)
+	}
+	if left := w.leftovers(); len(left) != 0 {
+		t.Errorf("scratch listings left on the boxes: %q", left)
+	}
+}
+
+// TestHostsUsedScanAWSExpiresALostSnapshot (#444, Astra round 1 P2): when
+// the first command's result is lost, the scan never learns the scratch
+// file's name and cannot remove it, so the box removes that exact path
+// itself once HOSTS_SCAN_EXPIRE runs out. The target fails.
+func TestHostsUsedScanAWSExpiresALostSnapshot(t *testing.T) {
+	w := newScanWorld(t)
+	w.box("box:lost", "i-0d1", "shop.example.com.db")
+	w.cfg.Instances["i-0d1"] = fakeInstance{Lose: 1}
+	rosterPath := filepath.Join(w.dir, "roster.json")
+	writeJSON(t, rosterPath, map[string]any{"targets": []string{"box:lost"}})
+	got, stderr, code := w.scan(rosterPath, "HOSTS_SCAN_EXPIRE=5")
+	if l := byTarget(got)["box:lost"]; code != 1 || l.OK || !strings.Contains(l.Error, "TimedOut") {
+		t.Fatalf("box:lost: exit %d, %+v\n%s", code, l, stderr)
+	}
+	if left := w.leftovers(); len(left) != 1 {
+		t.Fatalf("want the lost snapshot still on the box before it expires, got %q", left)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for len(w.leftovers()) != 0 && time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if left := w.leftovers(); len(left) != 0 {
+		t.Errorf("the lost snapshot did not expire: %q", left)
 	}
 }
 

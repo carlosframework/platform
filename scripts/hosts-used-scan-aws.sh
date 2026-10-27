@@ -11,7 +11,7 @@
 #                  moves/ and seeds/ (s3api list-objects-v2, every page).
 #   box:<name>     every path under the box's data directory to depth 3
 #                  (find, run through `aws ssm send-command`), relative to
-#                  that directory.
+#                  that directory, as one find saw it.
 #
 # The roster is provider-neutral and names targets only, so their AWS
 # coordinates come from the operator's coords file, keyed by roster target:
@@ -31,19 +31,32 @@
 # optional for a bucket.
 #
 # Any failure for a target (no coordinates, an AWS error, a command that
-# failed or timed out, a listing that changed while it was paged) gives that
-# target ok:false and the error, which activate refuses. SSM returns at most
-# 24,000 characters of output, so a box's listing comes back in find's own
-# order, gzipped and base64-encoded, in pages of HOSTS_SCAN_PAGE characters; every page
-# carries the whole listing's sha256, length and line count, and the
+# failed or timed out, a find that failed) gives that target ok:false and
+# the error, which activate refuses. SSM returns at most 24,000 characters
+# of output, so a box's listing comes back in pages of HOSTS_SCAN_PAGE
+# characters. A busy box's files come and go between commands (SQLite -wal
+# and -shm files), so the box runs find ONCE (#444), with
+# -ignore_readdir_race so a file that vanishes mid-walk is not an error,
+# and keeps the result, gzipped and base64-encoded, in a scratch file made
+# by mktemp in /run (root-only, tmpfs). Every page is cut from that file
+# and carries the snapshot's sha256, length and line count, and the
 # reassembled listing must match all three. Nothing is truncated silently.
+# The scratch file is removed by its exact name once the box is paged,
+# whether paging worked or not; a box whose snapshot command fails removes
+# its own. Each snapshot also starts a detached timer that removes that
+# same path after HOSTS_SCAN_EXPIRE seconds (900), so a file whose name
+# never reached the scan (a lost or cut first response, an interrupted
+# run) does not outlive it for long. A box paged slower than that fails
+# cleanly: its next page finds the file gone.
 #
-# Read-only: the only AWS calls are s3api list-objects-v2, ssm send-command
-# (running find, which writes nothing on the box) and ssm
-# get-command-invocation. Exit 0 when every target is ok, 1 when any is
-# not (the output file is still written), 2 on bad arguments, a prefix not
-# in plain form, or an output file that could not be written.
-# HOSTS_SCAN_POLL, HOSTS_SCAN_WAIT and HOSTS_SCAN_PAGE exist for tests.
+# Read-only for platform data: the only AWS calls are s3api
+# list-objects-v2, ssm send-command (running find, cut and rm of the
+# scan's own scratch file) and ssm get-command-invocation. Exit 0 when
+# every target is ok, 1 when any is not (the output file is still
+# written), 2 on bad arguments, a prefix not in plain form, or an output
+# file that could not be written. HOSTS_SCAN_POLL, HOSTS_SCAN_WAIT,
+# HOSTS_SCAN_PAGE, HOSTS_SCAN_RUNDIR (the boxes' scratch directory, /run)
+# and HOSTS_SCAN_EXPIRE exist for tests.
 set -uo pipefail
 export LC_ALL=C
 usage() { echo "usage: hosts-used-scan-aws.sh --profile <aws-profile> --targets <coords.json> <roster.json> <scan.jsonl>" >&2; exit 2; }
@@ -66,6 +79,11 @@ case "$page" in ''|*[!0-9]*) echo "HOSTS_SCAN_PAGE must be a number" >&2; exit 2
 # SSM keeps the first 24,000 characters of output; a page and its header
 # line must fit.
 [ "$page" -ge 1 ] && [ "$page" -le 23000 ] || { echo "HOSTS_SCAN_PAGE must be 1 to 23000" >&2; exit 2; }
+rundir="${HOSTS_SCAN_RUNDIR:-/run}"
+# It is written into the box's commands, so only a plain absolute path.
+[[ "$rundir" =~ ^/[A-Za-z0-9._/-]*$ ]] || { echo "HOSTS_SCAN_RUNDIR must be a plain absolute path" >&2; exit 2; }
+expire="${HOSTS_SCAN_EXPIRE:-900}"
+[[ "$expire" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "HOSTS_SCAN_EXPIRE must be a number of seconds" >&2; exit 2; }
 command -v jq >/dev/null || { echo "hosts-used-scan: jq is required" >&2; exit 2; }
 command -v aws >/dev/null || { echo "hosts-used-scan: the aws CLI is required" >&2; exit 2; }
 targets="$(jq -r 'if (.targets|type) == "array" and all(.targets[]; type == "string") then .targets[] else error("no targets array") end' "$roster")" || {
@@ -96,7 +114,11 @@ fi
 export AWS_PAGER=""
 work="$(mktemp -d "${TMPDIR:-/tmp}/hosts-used-scan.XXXXXX")" || exit 2
 part="$(mktemp "$out.XXXXXX")" || { rm -rf "$work"; exit 2; }
-trap 'rm -rf "$work"; rm -f "$part"' EXIT
+# A box snapshot not yet removed ("<region> <instance> <path>"): removed on
+# the way out too, so an interrupted run leaves nothing on a box.
+pending=""
+trap 'drop_pending; rm -rf "$work"; rm -f "$part"' EXIT
+trap 'exit 130' INT TERM
 
 awsp() { aws --profile "$profile" "$@" </dev/null; }
 sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
@@ -174,31 +196,78 @@ scan_bucket() { # <roster target> <bucket>
   echo "ok   bucket:$b: $(jq '.entries|length' <<<"$line") keys" >&2
 }
 
-# remote_script <data dir> <first char> <last char>: the command the box
-# runs. POSIX sh, as AWS-RunShellScript runs it. Read-only: find and
-# encoders over pipes, nothing written (no sort, which can spill to disk;
-# find's order is stable while the directory is unchanged, and a change
-# shows as a different sum). The sum and count are taken from find's own
-# checked output, so a failed or partial encoder can only make the
-# reassembled listing disagree with them, which fails the box.
-remote_script() {
+# The box's commands, POSIX sh, as AWS-RunShellScript runs them (as root).
+#
+# snapshot_script <data dir>: run find once and keep the listing in a
+# scratch file made by mktemp in $rundir, then print its first page. The
+# file's first line is the header, "hosts-used-scan v2 <sha256> <length>
+# <lines> <name>", where sha256 and the line count are of find's own
+# checked output, length is that of the gzipped, base64-encoded listing on
+# the second line, and name is the random part of the file's name. A
+# failed or partial encoder can only make the reassembled listing disagree
+# with them, which fails the box. Until the file is complete, an exit
+# removes it. -ignore_readdir_race: a file that vanishes while find walks
+# (a SQLite -wal or -shm file closing) is not an error; any other find
+# error is.
+snapshot_script() {
   cat <<EOF
 export LC_ALL=C
+umask 077
 cd '$1' || { echo "cannot enter $1" >&2; exit 3; }
+snap=\$(mktemp '$rundir/hosts-used-scan.XXXXXXXXXX') || { echo "cannot make a scratch file in $rundir" >&2; exit 7; }
+trap 'rm -f "\$snap"' EXIT
+# The bounded expiry: this exact path, whatever happens to this command's
+# response. Detached and silent, so the command still returns at once.
+if command -v setsid >/dev/null 2>&1; then
+  setsid sh -c 'sleep $expire; rm -f -- "\$1"' sh "\$snap" </dev/null >/dev/null 2>&1 &
+else
+  sh -c 'sleep $expire; rm -f -- "\$1"' sh "\$snap" </dev/null >/dev/null 2>&1 &
+fi
 nl='
 '
-bad=\$(find . -maxdepth 3 -name "*\${nl}*" -print) || { echo "find failed under $1" >&2; exit 4; }
+bad=\$(find . -maxdepth 3 -ignore_readdir_race -name "*\${nl}*" -print) || { echo "find failed under $1" >&2; exit 4; }
 [ -z "\$bad" ] || { echo "a path under $1 has a newline in its name" >&2; exit 5; }
-list=\$(find . -maxdepth 3 -print) || { echo "find failed under $1" >&2; exit 4; }
+list=\$(find . -maxdepth 3 -ignore_readdir_race -print) || { echo "find failed under $1" >&2; exit 4; }
 sum=\$(printf '%s\n' "\$list" | sha256sum | cut -d' ' -f1)
 n=\$(printf '%s\n' "\$list" | wc -l | tr -d ' ')
 blob=\$(printf '%s\n' "\$list" | gzip -n -c | base64 | tr -d '\n')
 case "\$sum" in *[!0-9a-f]*|'') sum=bad ;; esac
 case "\$n" in *[!0-9]*|'') n=bad ;; esac
 [ "\${#sum}" -eq 64 ] && [ "\$n" != bad ] && [ -n "\$blob" ] || { echo "could not encode the listing of $1" >&2; exit 6; }
-printf 'hosts-used-scan v1 %s %s %s\n' "\$sum" "\${#blob}" "\$n"
-printf '%s' "\$blob" | cut -c $2-$3
+printf 'hosts-used-scan v2 %s %s %s %s\n%s\n' "\$sum" "\${#blob}" "\$n" "\${snap##*.}" "\$blob" >"\$snap" || { echo "could not write the scratch file in $rundir" >&2; exit 7; }
+trap - EXIT
+head -n 1 "\$snap"
+sed -n '2p' "\$snap" | cut -c 1-$2
 EOF
+}
+
+# page_script <name> <first char> <last char>: one page of a snapshot.
+page_script() {
+  cat <<EOF
+export LC_ALL=C
+snap='$rundir/hosts-used-scan.$1'
+[ -f "\$snap" ] && [ ! -L "\$snap" ] || { echo "the scratch listing \$snap is gone" >&2; exit 8; }
+head -n 1 "\$snap"
+sed -n '2p' "\$snap" | cut -c $2-$3
+EOF
+}
+
+# drop_snapshot <region> <instance> <name>: remove the box's scratch file by
+# its exact name, and say so when that fails; the listing itself stands.
+drop_snapshot() {
+  local f="$rundir/hosts-used-scan.$3"
+  if ssm_run "$1" "$2" "rm -f -- '$f' && [ ! -e '$f' ]"; then
+    pending=""
+  else
+    echo "WARN box $2: could not remove the scratch listing $f ($err). remove it by hand" >&2
+    pending=""
+  fi
+}
+drop_pending() {
+  [ -n "$pending" ] || return 0
+  local r i n err=""
+  read -r r i n <<<"$pending"
+  drop_snapshot "$r" "$i" "$n"
 }
 
 # ssm_run <region> <instance> <script>: run it and leave its stdout in
@@ -230,22 +299,37 @@ ssm_run() {
   done
 }
 
-# box_listing <region> <instance> <data dir>: one consistent listing,
-# reassembled from pages, in $work/listing; on failure set $err and return
-# 1 (2 when the listing changed between pages, which is worth a retry).
+# box_listing <region> <instance> <data dir>: one snapshot, reassembled
+# from pages, in $work/listing; on failure set $err and return 1 (2 when
+# the snapshot's header changed between pages, which is worth a retry with
+# a new snapshot). The box's scratch file is removed either way.
 box_listing() {
+  local r="$1" i="$2" d="$3" name="" rc
+  box_pages "$r" "$i" "$d"; rc=$?
+  [ -z "$name" ] || { local keep="$err"; drop_snapshot "$r" "$i" "$name"; err="$keep"; }
+  return "$rc"
+}
+box_pages() {
   local r="$1" i="$2" d="$3" first=1 header="" total=1 got want h
   : >"$work/blob"
   while [ "$first" -le "$total" ]; do
-    ssm_run "$r" "$i" "$(remote_script "$d" "$first" $((first + page - 1)))" || return 1
-    h="$(head -n1 "$work/stdout")"
-    case "$h" in "hosts-used-scan v1 "*) ;; *) err="$i: no listing header in the command's output"; return 1 ;; esac
     if [ -z "$header" ]; then
+      ssm_run "$r" "$i" "$(snapshot_script "$d" "$page")" || return 1
+    else
+      ssm_run "$r" "$i" "$(page_script "$name" "$first" $((first + page - 1)))" || return 1
+    fi
+    h="$(head -n1 "$work/stdout")"
+    case "$h" in "hosts-used-scan v2 "*) ;; *) err="$i: no listing header in the command's output"; return 1 ;; esac
+    if [ -z "$header" ]; then
+      # The name goes into the next commands, so only mktemp's own shape.
+      name="$(cut -d' ' -f6 <<<"$h")"
+      [[ "$name" =~ ^[A-Za-z0-9]{10}$ ]] || { name=""; err="$i: a bad listing header: $h"; return 1; }
+      pending="$r $i $name"
       header="$h"
       total="$(cut -d' ' -f4 <<<"$h")"
       case "$total" in ''|*[!0-9]*) err="$i: a bad listing header: $h"; return 1 ;; esac
     elif [ "$h" != "$header" ]; then
-      err="$i: the listing under $d changed while it was paged"; return 2
+      err="$i: the scratch listing under $rundir changed while it was paged"; return 2
     fi
     got="$(sed -n '2p' "$work/stdout" | tr -d '\r\n')"
     want=$((total - first + 1)); [ "$want" -gt "$page" ] && want="$page"
