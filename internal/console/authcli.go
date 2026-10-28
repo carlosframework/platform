@@ -457,6 +457,9 @@ func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc)
 // request context.
 func (s *Server) cliGate(allow svcrole.Set, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cliBodyWrap != nil && r.Body != nil {
+			r.Body = s.cliBodyWrap(r)
+		}
 		now := time.Now()
 		p, ok := s.store.CLIPrincipal(bearer(r), now)
 		if !ok {

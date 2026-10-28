@@ -112,6 +112,8 @@ type s3Req struct {
 	Token  string // a listing's continuation token: "" on its first page
 	// IfNoneMatch is a conditional read's ETag, "" for a plain one.
 	IfNoneMatch string
+	// At is when the fake answered it, after its delay.
+	At time.Time
 }
 
 // recordS3 installs the recorder as the fake's request hook; fail, when
@@ -121,7 +123,7 @@ func recordS3(lat *perfLatency, fail func(s3Req) bool) *s3Recorder {
 	rec := &s3Recorder{}
 	lat.Fake().OnRequest(func(r *http.Request) (int, <-chan struct{}) {
 		_, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-		q := s3Req{Method: r.Method, Key: key, IfNoneMatch: r.Header.Get("If-None-Match")}
+		q := s3Req{Method: r.Method, Key: key, IfNoneMatch: r.Header.Get("If-None-Match"), At: time.Now()}
 		if key == "" {
 			q.Prefix = r.URL.Query().Get("prefix")
 			q.Token = r.URL.Query().Get("continuation-token")
@@ -303,7 +305,8 @@ func TestLogsHostPickerReadsNoRecords(t *testing.T) {
 }
 
 // TestReqMemoOnlyOnViews: memoize with no memo in the context loads every
-// time; registerRoute installs a memo for GET and HEAD requests only.
+// time; registerRoute installs a whole memo for GET and HEAD requests only,
+// and a write door's memo holds the edges snapshot and box reports alone.
 func TestReqMemoOnlyOnViews(t *testing.T) {
 	loads := 0
 	load := func() (int, error) { loads++; return loads, nil }
@@ -330,9 +333,13 @@ func TestReqMemoOnlyOnViews(t *testing.T) {
 		t.Errorf("a failed load: %d loads, errors %v and %v; want 1 load and its error twice", errs, e1, e2)
 	}
 
+	// A view holds every key; a write door holds only the live edges
+	// snapshot and the box reports (withWriteMemo, console-slow-writes),
+	// which boxes write and the console never does: a record, a manifest
+	// or anything else a door may write is read afresh each time it asks.
 	for _, tc := range []struct {
 		pattern, method string
-		memo            bool
+		view            bool
 	}{
 		{"POST /x", http.MethodPost, false},
 		{"GET /x", http.MethodGet, true},
@@ -343,15 +350,37 @@ func TestReqMemoOnlyOnViews(t *testing.T) {
 	} {
 		t.Run(tc.method+" "+tc.pattern, func(t *testing.T) {
 			s := &Server{mux: http.NewServeMux()}
-			seen := false
+			held := map[string]bool{}
 			s.registerRoute(tc.pattern, func(w http.ResponseWriter, r *http.Request) {
-				seen = r.Context().Value(reqMemoKey{}) != nil
+				for _, key := range []string{"edges", boxesMemoKey(""), boxesMemoKey("fleets/f/"), "instances-manifest:bab/kass", "k"} {
+					held[key] = memoOf(r.Context(), key) != nil
+				}
 			})
 			s.mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(tc.method, "/x", nil))
-			if seen != tc.memo {
-				t.Errorf("memo in the request context: %v, want %v", seen, tc.memo)
+			for key, got := range held {
+				want := tc.view || key == "edges" || strings.HasPrefix(key, "boxes:")
+				if got != want {
+					t.Errorf("memo holds %q: %v, want %v", key, got, want)
+				}
+			}
+			if len(held) != 5 {
+				t.Errorf("the handler saw %d keys, want 5", len(held))
 			}
 		})
+	}
+	// A write door's memo loads a key it does not hold every time.
+	wctx := withWriteMemo(context.Background())
+	loads = 0
+	memoize(wctx, "instances-manifest:bab/kass", load)
+	memoize(wctx, "instances-manifest:bab/kass", load)
+	if loads != 2 {
+		t.Errorf("a write memo loaded a key it does not hold %d times in two asks, want 2", loads)
+	}
+	loads = 0
+	memoize(wctx, "edges", load)
+	memoize(wctx, "edges", load)
+	if loads != 1 {
+		t.Errorf("a write memo loaded the edges snapshot %d times in two asks, want 1", loads)
 	}
 }
 

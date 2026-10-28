@@ -3,10 +3,13 @@ package console
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -17,9 +20,15 @@ import (
 // app's instances.json). It lives in the request's context and dies with the
 // request: nothing is shared between requests, so nothing here can go stale.
 //
-// registerRoute installs it on GET and HEAD requests only. A write door's
-// request has none, so every read a door decides on (liveEdges for
-// placement, the strict box loads) is its own, made when it asks.
+// registerRoute installs it on GET and HEAD requests. A write door's
+// request gets a narrower one (withWriteMemo): only the live edges snapshot
+// and the box reports, which boxes write and the console never does, so no
+// write the door makes can change them under its own request. Every other
+// read a door decides on (a record, a manifest, a pointer) is still its own,
+// made when it asks: a door may write the very object it read a moment ago.
+// Before console-slow-writes a write door had no memo at all, and one
+// instance create read the edges files three times and the box reports
+// twice.
 //
 // A memoized value is shared by every reader in the request: callers treat
 // these results as read-only, as they always have. A failed load is
@@ -32,16 +41,24 @@ type reqMemoKey struct{}
 type reqMemo struct {
 	mu      sync.Mutex
 	entries map[string]*reqMemoEntry
+	// only, when set, is the keys this memo holds: any other key loads
+	// every time, as with no memo (withWriteMemo).
+	only func(key string) bool
 }
 
 type reqMemoEntry struct {
 	done chan struct{}
 	val  any
 	err  error
+	// panicked and panicVal are set when the load panicked: every reader
+	// waiting on it panics with the same value, as the loader did, so a
+	// panic is never a failed read that a caller could answer as "none".
+	panicked bool
+	panicVal any
 }
 
-// errMemoLoadPanicked is what a reader waiting on a load sees when that
-// load panicked.
+// errMemoLoadPanicked is a panicked load's memoized error, for readers
+// that look without waiting (memoFinished).
 var errMemoLoadPanicked = errors.New("console: request memo: the load panicked")
 
 // withReqMemo returns ctx with a fresh, empty memo.
@@ -49,11 +66,38 @@ func withReqMemo(ctx context.Context) context.Context {
 	return context.WithValue(ctx, reqMemoKey{}, &reqMemo{entries: map[string]*reqMemoEntry{}})
 }
 
-// memoize is load's answer for key, made at most once per memo. With no
-// memo in ctx, load runs every time. Concurrent readers of one key in one
-// request wait for the first one's load.
-func memoize[T any](ctx context.Context, key string, load func() (T, error)) (T, error) {
+// withWriteMemo returns ctx with a fresh, empty memo that holds only the
+// keys writeMemoKey names.
+func withWriteMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reqMemoKey{}, &reqMemo{entries: map[string]*reqMemoEntry{}, only: writeMemoKey})
+}
+
+// writeMemoKey is the keys a write door's memo holds: the live edges
+// snapshot (liveEdges) and the box reports (loadBoxes), objects that boxes
+// write and the console never does.
+func writeMemoKey(key string) bool {
+	return key == "edges" || strings.HasPrefix(key, "boxes:")
+}
+
+// memoOf is ctx's memo when it holds key, nil otherwise.
+func memoOf(ctx context.Context, key string) *reqMemo {
 	m, _ := ctx.Value(reqMemoKey{}).(*reqMemo)
+	if m == nil || (m.only != nil && !m.only(key)) {
+		return nil
+	}
+	return m
+}
+
+// memoize is load's answer for key, made at most once per memo. With no
+// memo in ctx, or one that does not hold key, load runs every time.
+// Concurrent readers of one key in one request wait for the first one's
+// load, each for no longer than its own ctx allows: a reader whose ctx
+// ends first gets ctx's error, and the load carries on for the others.
+// When the load panics, the loader and every reader waiting on it panic
+// with the same value. Every goroutine that calls memoize could have been
+// the loader, so each already answers a panic from it.
+func memoize[T any](ctx context.Context, key string, load func() (T, error)) (T, error) {
+	m := memoOf(ctx, key)
 	if m == nil {
 		return load()
 	}
@@ -65,11 +109,25 @@ func memoize[T any](ctx context.Context, key string, load func() (T, error)) (T,
 	}
 	m.mu.Unlock()
 	if ok {
-		<-e.done
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
+		if e.panicked {
+			panic(e.panicVal)
+		}
 		v, _ := e.val.(T)
 		return v, e.err
 	}
 	defer close(e.done)
+	defer func() {
+		if v := recover(); v != nil {
+			e.panicked, e.panicVal = true, v
+			panic(v)
+		}
+	}()
 	v, err := load()
 	e.val, e.err = v, err
 	return v, err
@@ -80,7 +138,7 @@ func memoize[T any](ctx context.Context, key string, load func() (T, error)) (T,
 // such load, one still running, or one that failed). It never loads and
 // never waits.
 func memoFinished[T any](ctx context.Context, key string) (v T, ok bool) {
-	m, _ := ctx.Value(reqMemoKey{}).(*reqMemo)
+	m := memoOf(ctx, key)
 	if m == nil {
 		return v, false
 	}
@@ -102,11 +160,14 @@ func memoFinished[T any](ctx context.Context, key string) (v T, ok bool) {
 	return v, ok
 }
 
-// withReqMemoOnViews gives each GET and HEAD request a memo of its own.
+// withReqMemoOnViews gives each GET and HEAD request a memo of its own,
+// and every other request a write door's (withWriteMemo).
 func withReqMemoOnViews(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if readOnlyMethod(r.Method) {
 			r = r.WithContext(withReqMemo(r.Context()))
+		} else {
+			r = r.WithContext(withWriteMemo(r.Context()))
 		}
 		h(w, r)
 	}
@@ -148,9 +209,30 @@ func (s *Server) loadBoxes(ctx context.Context, st release.Store, prefix string)
 
 // liveEdges is the one read every automatic-eligibility caller makes: the
 // edges files joined with box liveness as of now (F1), once per request.
+// The edges files and the box reports are read at once, each fan-out
+// concurrent (readEdgesSnapshotConcurrently, loadBoxes), and joined by
+// edgesfile.JoinLive: the reads and the answer are readLiveEdgesSnapshot's
+// (console-slow-writes). Only the box reports are read when the edges
+// files would not list, as that read made them after; the answer is still
+// the listing's error.
 func (s *Server) liveEdges(ctx context.Context) (edgesSnapshot, error) {
 	return memoize(ctx, "edges", func() (edgesSnapshot, error) {
-		return readLiveEdgesSnapshot(ctx, s.cfg.Releases, time.Now())
+		now := time.Now()
+		var (
+			snap     edgesSnapshot
+			snapErr  error
+			boxes    []status.Box
+			complete bool
+			boxesErr error
+		)
+		runConcurrently(
+			func() { snap, snapErr = readEdgesSnapshotConcurrently(ctx, s.cfg.Releases) },
+			func() { boxes, complete, boxesErr = s.loadBoxes(ctx, s.cfg.Releases, "") },
+		)
+		if snapErr != nil {
+			return snap, snapErr
+		}
+		return edgesfile.JoinLive(snap, boxes, complete, boxesErr, now), nil
 	})
 }
 
@@ -160,4 +242,37 @@ func (s *Server) instancesManifest(ctx context.Context, sqid, app string) (*prov
 	return memoize(ctx, "instances-manifest:"+sqid+"/"+app, func() (*provision.Manifest, error) {
 		return provision.GetManifest(ctx, s.cfg.Releases, sqid, app)
 	})
+}
+
+// prefetchLiveEdges starts the request's liveEdges read in the background,
+// for a door that will ask for it later and has independent work to do
+// first (console-slow-writes): the answer lands in the request's memo,
+// where the later ask finds it, or waits for it. With no memo holding the
+// snapshot it does nothing, since a read nobody could find would be
+// wasted. ctx bounds the read: pass the door's own deadline, so a stalled
+// read ends when the door's work would. The returned stop cancels the read
+// if it is still running and waits for it, so nothing the prefetch began
+// outlives the handler: call it before returning. A panic in the read is
+// logged here and kept in the memo, and the later ask panics with it in
+// the handler, as it did when the handler made the read itself: a panic
+// never becomes a failed read that a gate could answer as "no files".
+func (s *Server) prefetchLiveEdges(ctx context.Context) (stop func()) {
+	if s.cfg.Releases == nil || memoOf(ctx, "edges") == nil {
+		return func() {}
+	}
+	pctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if v := recover(); v != nil {
+				log.Printf("console: prefetch of the live edges snapshot panicked: %v", v)
+			}
+		}()
+		_, _ = s.liveEdges(pctx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }

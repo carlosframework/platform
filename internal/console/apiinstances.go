@@ -1277,6 +1277,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The live edges snapshot (the edges files and the box reports) is read
+	// while the checks before its first use run: the placement gate, R9 and
+	// the answer's region name all ask it, and nothing they ask depends on
+	// anything read before it (console-slow-writes). It runs under the
+	// door's deadline (ctx), as the checks that ask for it do.
+	defer s.prefetchLiveEdges(ctx)()
 	m, ok := s.instanceManifest(ctx, w, acct, app)
 	if !ok {
 		return
@@ -1460,7 +1466,20 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// needs host-scoped atomic ownership, which is a gap in the instance door
 	// that predates the flat canary host and is not built here. The
 	// sequential case, the common one, is closed.
-	switch hold, err := s.hostHolder(ctx, acct, host, app); {
+	//
+	// The holder check and the claim check below are two reads of
+	// different objects, made at once (console-slow-writes); their answers
+	// are judged in the order they always were, so the holder's refusal
+	// still comes first.
+	var (
+		hold, claimHold   *apexHold
+		holdErr, claimErr error
+	)
+	runConcurrently(
+		func() { hold, holdErr = s.hostHolder(ctx, acct, host, app) },
+		func() { claimHold, claimErr = s.hostClaimHolder(ctx, acct, host, app) },
+	)
+	switch hold, err := hold, holdErr; {
 	case err != nil:
 		log.Printf("console: api instances create %s/%s: host holder check %s: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
@@ -1471,7 +1490,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	// An attached alias has no record and may have no route yet, so the
 	// holder check cannot see it; its authoritative claim is one read.
-	switch hold, err := s.hostClaimHolder(ctx, acct, host, app); {
+	switch hold, err := claimHold, claimErr; {
 	case err != nil:
 		log.Printf("console: api instances create %s/%s: host claim check %s: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
@@ -1649,7 +1668,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs, Role: probeRec.Role}
-		caps, published := placements(ctx, s.cfg.Releases)
+		caps, published := s.placementsIn(ctx)
 		// The replica placement rides the same gate as the record's own
 		// region (#162): a replica named into a placement no box announces
 		// is a mirror nothing will ever provision — an order ledger in a

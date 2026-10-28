@@ -156,8 +156,13 @@ type placementCapability struct {
 // wrong, publishes hibernation_configured true and fails every lease. This
 // is configuration, which is all an edges file can honestly carry.
 func placements(ctx context.Context, s release.Store) (caps map[string]placementCapability, published bool) {
+	return foldPlacements(readEdgesFiles(ctx, s))
+}
+
+// foldPlacements is placements' fold over files already read.
+func foldPlacements(files []edgesFilePlacementView) (caps map[string]placementCapability, published bool) {
 	caps = map[string]placementCapability{}
-	for _, f := range readEdgesFiles(ctx, s) {
+	for _, f := range files {
 		if f.Placement == "" {
 			continue
 		}
@@ -165,6 +170,24 @@ func placements(ctx context.Context, s release.Store) (caps map[string]placement
 		caps[f.Placement] = foldCapability(caps[f.Placement], f)
 	}
 	return caps, published
+}
+
+// placementsIn is placements over the request's live edges snapshot
+// (liveEdges), for a door that reads that snapshot anyway: the edges files
+// are then read once, not once for each (console-slow-writes). The files
+// are the same bytes, read by the same reader; a failed read is
+// readEdgesFiles' answer, no files, logged as it logs it. With no memo
+// holding the snapshot it is placements.
+func (s *Server) placementsIn(ctx context.Context) (caps map[string]placementCapability, published bool) {
+	if s.cfg.Releases == nil || memoOf(ctx, "edges") == nil {
+		return placements(ctx, s.cfg.Releases)
+	}
+	snap, err := s.liveEdges(ctx)
+	if err != nil {
+		log.Printf("console: api instances: could not list %s for the placement join: %v", edgesFilePrefix, err)
+		return foldPlacements(nil)
+	}
+	return foldPlacements(snap.Files)
 }
 
 // foldCapability adds one box's edges file to its code's capability.

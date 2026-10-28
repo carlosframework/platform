@@ -1250,6 +1250,10 @@ type Server struct {
 	// door reads any of it. Tests only: it counts what the door read
 	// before it answered (rootfs Plan 1 preflight 3.2).
 	shipBodyWrap func(io.ReadCloser) io.ReadCloser
+	// cliBodyWrap, when non-nil, wraps every CLI door's request body before
+	// its gate runs. Tests only: the write measurements stamp the moment
+	// the console has read a body's last byte (console-slow-writes).
+	cliBodyWrap func(*http.Request) io.ReadCloser
 	// delegationZone and lookupCNAME are the wildcard-capability door's two
 	// seams (apidomains.go). delegationZone is cfg.DelegationZone, shape-
 	// validated and normalized once here (normalizeDelegationZone);

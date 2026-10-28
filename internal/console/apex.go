@@ -18,9 +18,11 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 // apexHost is the platform apex app would have in the account with this
@@ -143,14 +145,26 @@ func (s *Server) hostHolder(ctx context.Context, acct *Account, host, own string
 	for _, t := range trashed {
 		apps = append(apps, candidate{app: t.App, trashed: true})
 	}
-	for _, c := range apps {
-		if c.app == name {
-			continue
-		}
+	apps = slices.DeleteFunc(apps, func(c candidate) bool { return c.app == name })
+	// Every other app's record at host is read at once, readConcurrency at a
+	// time (console-slow-writes), and judged in the order above, exactly as
+	// when each was judged as it was read: the first app holding the host
+	// answers, and the first read error before any holder fails closed.
+	// Each read is its own record then its slot (readRecord), in that order.
+	type read struct {
+		rec *provision.Record
+		err error
+	}
+	reads := make([]read, len(apps))
+	forEachLimit(len(apps), readConcurrency, func(i int) {
 		// Judged when the request was admitted with lifetimes on (a nil
 		// judge is GetRecord): a body its slot no longer vouches for holds
 		// nothing.
-		rec, _, err := s.readRecord(ctx, acct.Sqid, c.app, host)
+		rec, _, err := s.readRecord(ctx, acct.Sqid, apps[i].app, host)
+		reads[i] = read{rec, err}
+	})
+	for i, c := range apps {
+		rec, err := reads[i].rec, reads[i].err
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

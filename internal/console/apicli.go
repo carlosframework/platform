@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -503,6 +504,10 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
 		return
 	}
+	// The answer's region lines read the live edges snapshot, which nothing
+	// the claim writes can change: it is read while the claim runs
+	// (console-slow-writes).
+	defer s.prefetchLiveEdges(r.Context())()
 	outcome, placed, held := s.claimApp(r.Context(), acct, name, addr, place, ownerClaim, rq)
 	switch outcome {
 	case claimInvalid:
@@ -564,17 +569,32 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			"control_plane": gotCP,
 			"build_probe":   gotProbe,
 		}
-		s.echoCreatedRegion(r.Context(), acct, name, out)
-		// "analytics" and "analytics_from" echo what the app now resolves to,
-		// read back after the write, so the CLI compares that with what it
-		// asked for. A failed write leaves the app following the account.
-		if err := s.applyNewAppAnalytics(r.Context(), acct, name, addr, req.Analytics, analyticsOwner); err != nil {
-			log.Printf("console: api create %s/%s: analytics setting: %v", acct.Sqid, name, err)
-		}
-		if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, name); err != nil {
-			log.Printf("console: api create %s/%s: read back analytics: %v", acct.Sqid, name, err)
-		} else {
-			out["analytics"], out["analytics_from"] = res.Count, res.CountFrom
+		// The region lines and the analytics setting are independent (the
+		// one reads the edges snapshot and the app's row, the other writes
+		// and reads back the app's telemetry), so they run at once
+		// (console-slow-writes), each into its own map.
+		region := map[string]any{}
+		var analytics *telemetry.Resolved
+		runConcurrently(
+			func() { s.echoCreatedRegion(r.Context(), acct, name, region) },
+			func() {
+				// "analytics" and "analytics_from" echo what the app now
+				// resolves to, read back after the write, so the CLI
+				// compares that with what it asked for. A failed write
+				// leaves the app following the account.
+				if err := s.applyNewAppAnalytics(r.Context(), acct, name, addr, req.Analytics, analyticsOwner); err != nil {
+					log.Printf("console: api create %s/%s: analytics setting: %v", acct.Sqid, name, err)
+				}
+				if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, name); err != nil {
+					log.Printf("console: api create %s/%s: read back analytics: %v", acct.Sqid, name, err)
+				} else {
+					analytics = &res
+				}
+			},
+		)
+		maps.Copy(out, region)
+		if analytics != nil {
+			out["analytics"], out["analytics_from"] = analytics.Count, analytics.CountFrom
 		}
 		writeJSON(w, http.StatusOK, out)
 	default:
@@ -902,7 +922,19 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	man, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version)
+	// The version's manifest and the app's pipeline are read at once
+	// (console-slow-writes); each answer is judged where it always was, so
+	// an unshipped version is still refused before the pipeline's error.
+	var (
+		man  *release.Manifest
+		err  error
+		pipe *release.Pipeline
+		perr error
+	)
+	runConcurrently(
+		func() { man, err = release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version) },
+		func() { pipe, perr = release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app) },
+	)
 	if err != nil {
 		jsonError(w, http.StatusNotFound, "Version "+version+" is not a shipped release of "+app+".")
 		return
@@ -921,7 +953,6 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	// means "not safely nil", and treating it as "no pipeline" would drop
 	// this door back to the legacy ladder under exactly the app that opted
 	// out of it — the same line PromoteOnLadder itself takes.
-	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
 	if perr != nil {
 		log.Printf("console: api promote %s/%s: read pipeline: %v", acct.Sqid, app, perr)
 		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)

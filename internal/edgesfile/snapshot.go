@@ -149,11 +149,20 @@ func ReadLiveSnapshot(ctx context.Context, s release.Store, now time.Time) (Snap
 	// actually read. A skipped read leaves that box's liveness UNKNOWN,
 	// and unknown is never "stale".
 	boxes, boxesComplete, err := status.LoadBoxesComplete(ctx, s)
-	if err != nil {
+	return JoinLive(snap, boxes, boxesComplete, err, now), nil
+}
+
+// JoinLive is ReadLiveSnapshot's join, for a reader that made its two reads
+// itself: snap is ReadSnapshot's answer (read without error), and boxes,
+// boxesComplete and loadErr are status.LoadBoxesComplete's. The console
+// makes both reads at once (console-slow-writes); the join, its rulings
+// and its once-said diagnostics are this one.
+func JoinLive(snap Snapshot, boxes []status.Box, boxesComplete bool, loadErr error, now time.Time) Snapshot {
+	if err := loadErr; err != nil {
 		if _, said := livenessSaid.LoadOrStore("load", true); !said {
 			log.Printf("edges: could not load box snapshots (%v), so no box outside the home counts for automatic region placement until they load", err)
 		}
-		return snap, nil
+		return snap
 	}
 	snap.BoxesComplete = boxesComplete
 	// known is every box with a status object at all; live is the fresh
@@ -206,7 +215,7 @@ func ReadLiveSnapshot(ctx context.Context, s release.Store, now time.Time) (Snap
 			log.Printf("edges: %d edges file(s) under %s but no fresh box snapshot matched any of them, so automatic region placement sees the home alone (are edges and status in different buckets? see CARLOS_STATUS_BUCKET/CARLOS_STATUS_PREFIX)", len(snap.Files), Prefix)
 		}
 	}
-	return snap, nil
+	return snap
 }
 
 // Snapshot is one read of control/edges/. Complete is false when any

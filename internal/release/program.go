@@ -16,10 +16,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // ArtifactProgram extracts the Go main package path from a binary's debug/buildinfo,
@@ -118,51 +121,151 @@ func ReleaseProgram(files map[string][]byte) (string, error) {
 // whose manifest declares one, and that release's version. It skips missing
 // manifests (os.ErrNotExist) and manifests that don't parse or validate
 // (logging each), returning store errors to fail the check closed.
+//
+// The manifests are read previousProgramReads at a time (console-slow-writes:
+// one after another they were most of a ship's console time), and then
+// judged in the listing's order, exactly as when each was judged as it was
+// read: the first store error in that order fails the check, and the skips
+// before it are logged as they were. Only the waiting overlaps.
+//
+// What is held is bounded, not only the requests: each manifest is
+// streamed and read no further than maxProgramManifestBytes and one byte,
+// so at most previousProgramReads bodies of that size are in memory at
+// once, and once a manifest is judged its worker keeps only the three
+// fields the comparison reads (program, built-at and version). A manifest
+// over the cap fails the check closed, as a store error does: nothing in
+// validateManifest limits a manifest's size, so one too large to read may
+// be a valid release declaring a program, and skipping it would let a
+// mismatched ship through. No ship door writes one within a hundredth of
+// the cap.
 func PreviousProgram(ctx context.Context, s Store, acct, app string) (string, string, error) {
 	vers, _, err := VersionCandidates(ctx, s, acct, app, 20)
 	if err != nil {
 		return "", "", err
 	}
-	var best *Manifest
-	for _, v := range vers {
-		// Read the manifest using GetQualified, exactly as GetManifest does.
-		raw, _, err := GetQualified(ctx, s, ManifestKey(acct, app, v))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				// In-flight release with no manifest yet; skip it.
-				continue
-			}
+	reads := make([]programRead, len(vers))
+	forEachBounded(len(vers), previousProgramReads, func(i int) {
+		reads[i] = readProgramManifest(ctx, s, acct, app, vers[i])
+	})
+	var best *programRead
+	for i, v := range vers {
+		r := &reads[i]
+		switch {
+		case r.storeErr != nil:
 			// Store error; fail closed.
-			return "", "", err
-		}
-
-		// Decode and validate the manifest ourselves, separating parse errors
-		// (which we skip) from store errors (which fail closed).
-		var m Manifest
-		if err := json.Unmarshal(raw, &m); err != nil {
-			log.Printf("program check: manifest %s/%s: decode error: %v", app, v, err)
+			return "", "", r.storeErr
+		case r.missing:
+			// In-flight release with no manifest yet; skip it.
+			continue
+		case r.skip != "":
+			log.Printf("program check: manifest %s/%s: %s", app, v, r.skip)
 			continue
 		}
-		if err := validateManifest(&m); err != nil {
-			log.Printf("program check: manifest %s/%s: validation error: %v", app, v, err)
+		if r.program == "" {
 			continue
 		}
-		if m.App != app || m.Version != v {
-			log.Printf("program check: manifest %s/%s: declares wrong app/version", app, v)
-			continue
-		}
-
-		if m.Program == "" {
-			continue
-		}
-		if best == nil || m.BuiltAt > best.BuiltAt {
-			best = &m
+		if best == nil || r.builtAt > best.builtAt {
+			best = r
 		}
 	}
 	if best == nil {
 		return "", "", nil
 	}
-	return best.Program, best.Version, nil
+	return best.program, best.version, nil
+}
+
+// previousProgramReads bounds how many manifests PreviousProgram has in
+// flight at once: the console's own fan-out width (its readConcurrency),
+// which is the AWS SDK's idle connections per host.
+const previousProgramReads = 10
+
+// maxProgramManifestBytes is the most of one manifest PreviousProgram
+// reads. A ship door's manifest is a few kilobytes: its largest field,
+// Notes, is capped at MaxNotesLen, and the console's meta part at
+// MaxNotesLen and 8 KiB.
+const maxProgramManifestBytes = 1 << 20
+
+// programRead is one manifest PreviousProgram read: a store error, a
+// missing manifest, a skip (the log line's tail), or the three fields of a
+// valid manifest that the comparison reads.
+type programRead struct {
+	storeErr                  error
+	missing                   bool
+	skip                      string
+	program, builtAt, version string
+}
+
+// readProgramManifest reads and judges one version's manifest for
+// PreviousProgram, separating parse errors (skipped) from store errors
+// and over-cap manifests (which fail closed). It opens the manifest with
+// OpenQualified, the same key and the same not-found answer GetManifest's
+// GetQualified gives, and reads no further than maxProgramManifestBytes
+// and one byte.
+func readProgramManifest(ctx context.Context, s Store, acct, app, v string) programRead {
+	rc, _, err := OpenQualified(ctx, s, ManifestKey(acct, app, v))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return programRead{missing: true}
+		}
+		return programRead{storeErr: err}
+	}
+	raw, err := io.ReadAll(io.LimitReader(rc, maxProgramManifestBytes+1))
+	rc.Close()
+	if err != nil {
+		return programRead{storeErr: err}
+	}
+	if len(raw) > maxProgramManifestBytes {
+		return programRead{storeErr: fmt.Errorf("manifest %s/%s is over %d bytes, more than the program check reads", app, v, maxProgramManifestBytes)}
+	}
+	var m Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return programRead{skip: fmt.Sprintf("decode error: %v", err)}
+	}
+	if err := validateManifest(&m); err != nil {
+		return programRead{skip: fmt.Sprintf("validation error: %v", err)}
+	}
+	if m.App != app || m.Version != v {
+		return programRead{skip: "declares wrong app/version"}
+	}
+	return programRead{program: m.Program, builtAt: m.BuiltAt, version: m.Version}
+}
+
+// forEachBounded runs fn(i) for every i in [0, n), at most limit at a time,
+// and returns when all have. A panic in one is raised again on the caller's
+// goroutine once all have returned, as it would have been had the calls run
+// in sequence.
+func forEachBounded(n, limit int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	limit = max(1, min(limit, n))
+	var (
+		next     atomic.Int64
+		wg       sync.WaitGroup
+		panicked atomic.Pointer[any]
+	)
+	for range limit {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if v := recover(); v != nil {
+					panicked.CompareAndSwap(nil, &v)
+				}
+			}()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	wg.Wait()
+	if v := panicked.Load(); v != nil {
+		panic(*v)
+	}
 }
 
 // ProgramMismatchError is returned when a release attempts to ship a different program

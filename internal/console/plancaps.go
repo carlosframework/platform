@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,7 +48,10 @@ func capMessage(id string, args ...any) string {
 
 // runningThings is the account's live apps (temporary and restoring
 // included) plus the instance records of those apps. Trashed apps and their
-// instances do not count. One key-only list of the account's prefix.
+// instances do not count. One key-only list of each counted app's records
+// prefix, all at once, readConcurrency at a time (console-slow-writes): the
+// account's whole prefix, which it listed before, holds every release,
+// channel and data object too, and its pages came one after another.
 func (s *Server) runningThings(ctx context.Context, acct *Account) (int, error) {
 	apps, err := s.store.LiveAppCount(acct.ID)
 	if err != nil {
@@ -67,15 +72,28 @@ func (s *Server) runningThings(ctx context.Context, acct *Account) (int, error) 
 	if s.cfg.Releases == nil {
 		return apps, nil
 	}
-	keys, err := s.cfg.Releases.List(ctx, "apps/"+acct.Sqid+"/")
-	if err != nil {
-		return 0, err
+	counted := slices.Sorted(maps.Keys(liveSet))
+	type listed struct {
+		keys []string
+		err  error
 	}
+	lists := make([]listed, len(counted))
+	forEachLimit(len(counted), readConcurrency, func(i int) {
+		keys, err := s.cfg.Releases.List(ctx, provision.RecordsPrefix(acct.Sqid, counted[i]))
+		lists[i] = listed{keys, err}
+	})
 	known := map[string]bool{acct.Sqid: true}
 	instances := 0
-	for _, k := range keys {
-		if _, app, _, ok := provision.ParseRecordKey(k, known); ok && liveSet[app] {
-			instances++
+	for i, app := range counted {
+		if lists[i].err != nil {
+			return 0, lists[i].err
+		}
+		// The same parse the whole-prefix count made, so a key is counted
+		// exactly when it was: a record of this app, one level down.
+		for _, k := range lists[i].keys {
+			if _, keyApp, _, ok := provision.ParseRecordKey(k, known); ok && keyApp == app {
+				instances++
+			}
 		}
 	}
 	return apps + instances, nil
