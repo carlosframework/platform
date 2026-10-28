@@ -360,15 +360,15 @@ func TestBillingPageFixedCurrency(t *testing.T) {
 	if !strings.Contains(body, `type="hidden" name="currency" value="eur"`) || strings.Contains(body, `type="radio" name="currency"`) {
 		t.Fatalf("fixed currency: want a hidden eur and no radios:\n%s", body)
 	}
-	if strings.Contains(body, esc(fmt.Sprintf(billingCopy["currency.fixed"], "eur"))) {
+	if strings.Contains(body, esc(fmt.Sprintf(billingCopy["currency.fixed"], "EUR"))) {
 		t.Error("no explicit currency, yet the fixed notice shows")
 	}
-	if _, body := pf.page(t, "currency=eur"); strings.Contains(body, esc(fmt.Sprintf(billingCopy["currency.fixed"], "eur"))) {
+	if _, body := pf.page(t, "currency=eur"); strings.Contains(body, esc(fmt.Sprintf(billingCopy["currency.fixed"], "EUR"))) {
 		t.Error("the fixed currency itself showed the fixed notice")
 	}
 	for _, q := range []string{"usd", "jpy", "<script>"} {
 		_, body := pf.page(t, "currency="+url.QueryEscape(q))
-		if !strings.Contains(body, esc(fmt.Sprintf(billingCopy["currency.fixed"], "eur"))) {
+		if !strings.Contains(body, esc(fmt.Sprintf(billingCopy["currency.fixed"], "EUR"))) {
 			t.Errorf("currency=%q on a eur account: no fixed notice", q)
 		}
 		if !strings.Contains(body, `type="hidden" name="currency" value="eur"`) {
@@ -446,7 +446,7 @@ func TestBillingPagePaidFacts(t *testing.T) {
 	for _, want := range []string{
 		esc(fmt.Sprintf(billingCopy["team.members"], 1, 12)),
 		esc(fmt.Sprintf(billingCopy["renews"], periodEnd.UTC().Format("2 January 2006"))),
-		esc(fmt.Sprintf(billingCopy["fact.currency"], "gbp")),
+		esc(fmt.Sprintf(billingCopy["fact.currency"], "GBP")),
 		base + `change"`, base + `renewal"`, base + `portal"`,
 		`name="pack" value="apps"`, `name="quantity" value="2"`,
 		`name="plan" value="business"`, esc(fmt.Sprintf(billingCopy["button.upgrade"], "Business")),
@@ -957,5 +957,189 @@ func TestBillingPageActionsInOrder(t *testing.T) {
 				last = i
 			}
 		})
+	}
+}
+
+// ---- the thank-you panel ----------------------------------------------------
+
+// payFor makes the fixture's account a live, paid subscriber to plan with
+// packs, in usd; mod adjusts the billing state first.
+func (pf *billingPageFixture) payFor(t *testing.T, plan string, packs map[string]int, mod func(b *billingAccount)) {
+	t.Helper()
+	seats := 0
+	if p := pf.srv.cfg.PlanCatalog.Plans[plan]; p.Team != nil {
+		seats = p.Team.MinMembers
+	}
+	if _, err := pf.st.SetAccountPlan(pf.acct.ID, plan, packs, seats, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	b := billingAccount{AccountID: pf.acct.ID, Customer: "cus_1", Subscription: "sub_1", State: billing.StatePaid, Live: true,
+		Currency: "usd", PeriodEnd: periodEnd, Plan: plan, Seats: seats, PaidSeats: seats, PaidPacks: packs}
+	if mod != nil {
+		mod(&b)
+	}
+	if err := pf.st.PutBillingState(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// welcomePanel is the thank-you panel's markup in body, "" when it is not
+// there.
+func welcomePanel(body string) string {
+	i := strings.Index(body, `<section class="welcome"`)
+	if i < 0 {
+		return ""
+	}
+	s := body[i:]
+	return s[:strings.Index(s, "</section>")+len("</section>")]
+}
+
+// TestBillingPageWelcome: ?welcome=1 (the completed return's marker) shows
+// the thank-you panel above the summary, naming the account, the plan and
+// the room it gives, with Add packs and Upgrade jumping to sections that
+// exist on the page and Go to your apps. The marker alone proves nothing:
+// the panel shows only to an owner whose account is live and paid on that
+// page load.
+func TestBillingPageWelcome(t *testing.T) {
+	pf := newBillingPageFixture(t)
+	sqid := pf.acct.Sqid
+
+	// A free account: a hand-typed marker shows nothing extra.
+	if _, body := pf.page(t, "welcome=1"); welcomePanel(body) != "" || strings.Contains(body, esc(billingCopy["welcome.title"])) {
+		t.Fatalf("free account showed the panel:\n%s", body)
+	}
+
+	pf.payFor(t, "personal", map[string]int{}, nil)
+	// Without the marker, a paid account's page is as before.
+	if _, body := pf.page(t, ""); welcomePanel(body) != "" {
+		t.Fatalf("no marker, yet the panel shows:\n%s", body)
+	}
+	_, body := pf.page(t, "welcome=1")
+	panel := welcomePanel(body)
+	if panel == "" {
+		t.Fatalf("paid account with the marker: no panel:\n%s", body)
+	}
+	l, err := pf.srv.cfg.PlanCatalog.Effective("personal", nil, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := fmt.Sprintf(billingCopy["welcome.room_domains"],
+		fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(l.RunningThings))), billingBytes(l.DiskBytes))
+	for _, want := range []string{
+		esc(billingCopy["welcome.title"]),
+		esc(fmt.Sprintf(billingCopy["welcome.lede"], pf.acct.Name, "Personal")),
+		esc(room),
+		`href="#packs-title"`, esc(billingCopy["welcome.packs"]),
+		`href="#upgrade"`, esc(billingCopy["welcome.upgrade"]),
+		`href="/a/` + sqid + `/"`, esc(billingCopy["welcome.apps"]),
+	} {
+		if !strings.Contains(panel, want) {
+			t.Errorf("panel is missing %q:\n%s", want, panel)
+		}
+	}
+	// Every anchor the panel links lands on an id the page has.
+	for _, m := range regexp.MustCompile(`href="#([^"]+)"`).FindAllStringSubmatch(panel, -1) {
+		if !strings.Contains(body, `id="`+m[1]+`"`) {
+			t.Errorf("the panel links #%s, which the page has no id for", m[1])
+		}
+	}
+	// The panel leads: above the summary tile.
+	if i, j := strings.Index(body, `<section class="welcome"`), strings.Index(body, `class="tile billing-now"`); i > j {
+		t.Error("the panel renders below the summary")
+	}
+	// It carries no form, so it adds nothing a CSRF check would have to cover.
+	if strings.Contains(panel, "<form") {
+		t.Errorf("the panel has a form:\n%s", panel)
+	}
+
+	// The top plan: nothing higher, so no Upgrade.
+	pf.payFor(t, "business", map[string]int{}, nil)
+	_, body = pf.page(t, "welcome=1")
+	if panel := welcomePanel(body); panel == "" || strings.Contains(panel, `href="#upgrade"`) || strings.Contains(panel, esc(billingCopy["welcome.upgrade"])) {
+		t.Errorf("top plan: want the panel without Upgrade:\n%s", panel)
+	}
+	if strings.Contains(body, `id="upgrade"`) {
+		t.Error("top plan: an upgrades section with nothing in it")
+	}
+
+	// Settling or collecting: the marker shows nothing extra, and the page
+	// keeps its notice.
+	for _, c := range []struct {
+		name, notice string
+		mod          func(b *billingAccount)
+	}{
+		{"settling", "notice.settling", func(b *billingAccount) { b.State = billing.StatePending }},
+		{"collecting", "notice.collecting", func(b *billingAccount) { b.Collecting = true }},
+	} {
+		pf.payFor(t, "personal", map[string]int{}, c.mod)
+		_, body := pf.page(t, "welcome=1")
+		if welcomePanel(body) != "" || !strings.Contains(body, esc(billingCopy[c.notice])) {
+			t.Errorf("%s: want its notice and no panel:\n%s", c.name, body)
+		}
+	}
+
+	// A member never sees a purchase thank-you.
+	pf.payFor(t, "personal", map[string]int{}, nil)
+	if err := pf.st.AddMember(pf.acct.ID, "member@example.com", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	member, _ := signInAs(t, pf.consoleFixture, "member@example.com", "code-billing-welcome-member")
+	if _, _, body := get(t, member, pf.ts.URL+pf.billingPath("welcome=1")); welcomePanel(body) != "" {
+		t.Errorf("a member saw the panel:\n%s", body)
+	}
+
+	// The return's plain flash steps aside for the panel.
+	u, _ := url.Parse(pf.ts.URL)
+	done := fmt.Sprintf(billingCopy["checkout.done"], "Personal")
+	pf.owner.Jar.SetCookies(u, []*http.Cookie{{Name: flashCookie, Value: url.QueryEscape("ok|" + done), Path: "/"}})
+	_, body = pf.page(t, "welcome=1")
+	if welcomePanel(body) == "" || strings.Contains(body, esc(done)) {
+		t.Errorf("with the return's flash: want the panel and no flash:\n%s", body)
+	}
+}
+
+// TestBillingPageReadablePacksAndCurrency: the summary lists each pack held
+// as "4 Apps packs" (one line a pack) and names the currency in capitals,
+// as do the currency controls; the values they post stay the codes.
+func TestBillingPageReadablePacksAndCurrency(t *testing.T) {
+	pf := newBillingPageFixture(t)
+	pf.payFor(t, "personal", map[string]int{"apps": 4, "disk": 1}, func(b *billingAccount) { b.Currency = "gbp" })
+	_, body := pf.page(t, "")
+	i := strings.Index(body, `class="tile billing-now"`)
+	summary := body[i:]
+	summary = summary[:strings.Index(summary, "</section>")]
+	for _, want := range []string{
+		"<li>" + esc(fmt.Sprintf(billingCopy["fact.pack_many"], 4, "Apps")) + "</li>",
+		"<li>" + esc(fmt.Sprintf(billingCopy["fact.pack_one"], 1, "Disk")) + "</li>",
+		esc(fmt.Sprintf(billingCopy["fact.currency"], "GBP")),
+	} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("summary is missing %q:\n%s", want, summary)
+		}
+	}
+	if strings.Contains(summary, "apps 4") || strings.Contains(summary, "gbp") {
+		t.Errorf("the summary still shows raw pack or currency codes:\n%s", summary)
+	}
+
+	// The radios' labels read in capitals; their values stay the codes.
+	free := newBillingPageFixture(t)
+	_, body = free.page(t, "")
+	for _, c := range free.srv.billing.cfg.Book.Currencies {
+		if !strings.Contains(body, `value="`+c+`"`) || !strings.Contains(body, "<span>"+strings.ToUpper(c)+"</span>") {
+			t.Errorf("currency %s: want value %q and label %q", c, c, strings.ToUpper(c))
+		}
+	}
+
+	// A fixed currency shows in capitals and still posts its code.
+	if err := free.st.PutBillingState(billingAccount{AccountID: free.acct.ID, Subscription: "sub_old", State: billing.StateEnded,
+		Currency: "eur", PaidPacks: map[string]int{}}); err != nil {
+		t.Fatal(err)
+	}
+	_, body = free.page(t, "currency=usd")
+	for _, want := range []string{`<span class="seg-fixed">EUR</span>`, `name="currency" value="eur"`,
+		esc(fmt.Sprintf(billingCopy["currency.fixed"], "EUR"))} {
+		if !strings.Contains(body, want) {
+			t.Errorf("fixed currency page is missing %q", want)
+		}
 	}
 }

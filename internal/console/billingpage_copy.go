@@ -80,8 +80,8 @@ var billingCopy = map[string]string{
 	"notice.ending":            "Your plan ends on %s. After that the account moves to the free plan.",
 	"notice.seat_drift":        "Your next renewal bills %d seats for %d members.",
 	"notice.owners_only":       "Only an owner of this account can change its plan.",
-	"currency.refused":         "We don't sell in %q. Choose usd, eur or gbp.",
-	"currency.refused_unshown": "We don't sell in that currency. Choose usd, eur or gbp.",
+	"currency.refused":         "We don't support %q. Choose USD, EUR or GBP.",
+	"currency.refused_unshown": "We don't support that currency. Choose USD, EUR or GBP.",
 	"currency.fixed":           "This account pays in %s. To change that, ask an operator.",
 	"buy.title":                "Choose a plan",
 	"buy.button":               "Continue to payment",
@@ -98,7 +98,9 @@ var billingCopy = map[string]string{
 	"pick.title":               "Which account?",
 
 	// Task 8's own drafts, beyond the plan's list: labels the page needs.
-	"fact.packs":      "Packs: %s",
+	// The summary names each pack held on its own line (2026-10-28).
+	"fact.pack_one":   "%d %s pack",
+	"fact.pack_many":  "%d %s packs",
 	"fact.currency":   "Pays in %s",
 	"plan.price":      "%s a year",
 	"pack.price":      "%s a year each",
@@ -138,4 +140,16 @@ var billingCopy = map[string]string{
 	"duration.minutes": "%d minutes",
 	"duration.hour":    "%d hour",
 	"duration.hours":   "%d hours",
+
+	// The thank-you panel after a completed purchase (2026-10-28): the
+	// heading, a line naming the account and its plan, the room the plan
+	// gives (with or without custom domains), and its three links. DRAFTS
+	// for copy review.
+	"welcome.title":        "Thank you for subscribing",
+	"welcome.lede":         "%s is now on %s. Your new limits are ready to use.",
+	"welcome.room":         "You have room for %s, with %s of disk each.",
+	"welcome.room_domains": "You have room for %s, with %s of disk each. You can also use your own domains.",
+	"welcome.packs":        "Add packs",
+	"welcome.upgrade":      "Upgrade",
+	"welcome.apps":         "Go to your apps",
 }

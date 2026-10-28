@@ -198,10 +198,13 @@ type billingView struct {
 	// The summary: the current plan's label, its facts (packs held,
 	// members on a team plan, currency, renewal) and a few of the limits
 	// it gives the account today.
-	Plan      string
-	Facts     []string
-	Includes  []string
-	Offers    billingOffers
+	Plan     string
+	Facts    []string
+	Includes []string
+	Offers   billingOffers
+	// Welcome is the thank-you panel after a completed purchase, nil for
+	// none (billingWelcomeFor).
+	Welcome   *billingWelcome
 	Buy       *billingBuyView
 	Change    *billingChangeView
 	StartOver []billingField // the open intent's own request, for Start over
@@ -215,6 +218,15 @@ type billingOffers struct {
 
 type billingField struct{ Name, Value string }
 
+// billingWelcome is the thank-you panel: the line naming the account and
+// its plan, the room the plan gives ("" when the page names none), and
+// whether the page has packs to add and a plan to upgrade to, so each link
+// lands on a section that is there.
+type billingWelcome struct {
+	Lede, Room     string
+	Packs, Upgrade bool
+}
+
 // billingBuyView is the first purchase: the paid plans, a quantity per
 // offered pack, and the currency, all in one form. Every currency the form
 // can submit has its prices on the page: with radios, each plan, team
@@ -227,6 +239,7 @@ type billingBuyView struct {
 	Packs         []billingPackInput
 	Currencies    []billingCurrencyOption
 	FixedCurrency string
+	FixedLabel    string // FixedCurrency as a person reads it: "EUR"
 }
 
 // billingPrice is one price as the page shows it, in one currency.
@@ -251,8 +264,8 @@ type billingPackInput struct {
 }
 
 type billingCurrencyOption struct {
-	Code    string
-	Checked bool
+	Code, Label string // Label: the code as a person reads it, "USD"
+	Checked     bool
 }
 
 // billingChangeView is a paid account's changes: one form per pack, and an
@@ -321,6 +334,11 @@ func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
 	view := s.billingViewFor(r, in, st, members)
 	view.Eyebrow = fmt.Sprintf(billingCopy["page.eyebrow"], acct.Name)
 	p := s.accountPage(w, r, addr, raw, acct, role)
+	if view.Welcome != nil {
+		// The panel says what the return's plain flash said, and more.
+		view.Welcome.Lede = fmt.Sprintf(billingCopy["welcome.lede"], acct.Name, view.Plan)
+		p.Flash = ""
+	}
 	p.Title = billingCopy["page.title"]
 	p.ActiveNav = "billing"
 	p.Billing = view
@@ -374,6 +392,7 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		plan, packs, sponsored, seats = in.Row.Plan, in.Row.Packs, in.Row.Sponsored, in.Row.Seats
 	}
 	v.Plan = planLabel(plan)
+	var limits *plans.Limits
 	if p, ok := cat.Plans[plan]; ok {
 		held := map[string]int{}
 		for _, name := range heldPacks(packs) {
@@ -384,20 +403,22 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		limitedAt, _ := teamMembers(cat, plan, seats, func() (int, error) { return members, nil })
 		if l, err := cat.Effective(plan, held, sponsored, limitedAt); err == nil {
 			v.Includes = planIncludes(l, p.MaxMembers)
+			limits = &l
 		}
 	}
-	if held := heldPacks(packs); len(held) > 0 {
-		var parts []string
-		for _, name := range held {
-			parts = append(parts, fmt.Sprintf("%s %d", name, packs[name]))
+	// A line per pack held: "4 Apps packs".
+	for _, name := range heldPacks(packs) {
+		key := "fact.pack_many"
+		if packs[name] == 1 {
+			key = "fact.pack_one"
 		}
-		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy["fact.packs"], strings.Join(parts, ", ")))
+		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy[key], packs[name], planLabel(name)))
 	}
 	if p, ok := cat.Plans[plan]; ok && p.Team != nil && b != nil {
 		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy["team.members"], members, b.PaidSeats))
 	}
 	if b != nil && b.Currency != "" {
-		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy["fact.currency"], b.Currency))
+		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy["fact.currency"], strings.ToUpper(b.Currency)))
 	}
 	if b != nil && b.Live && !b.PeriodEnd.IsZero() {
 		switch {
@@ -414,6 +435,9 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 	if v.Offers.Change && b != nil {
 		v.Change = billingChange(cat, book, plan, packs, b.Currency)
 	}
+	if r.URL.Query().Get("welcome") == "1" {
+		v.Welcome = billingWelcomeFor(in, st, v, limits)
+	}
 	if v.Offers.StartOver && in.Intent != nil {
 		ci := in.Intent
 		v.StartOver = []billingField{{"plan", ci.Plan}, {"currency", ci.Currency}}
@@ -423,6 +447,31 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		v.StartOver = append(v.StartOver, billingField{"start_over", "1"})
 	}
 	return v
+}
+
+// billingWelcomeFor is the thank-you panel for a page load carrying the
+// completed return's marker (?welcome=1), or nil. The marker proves
+// nothing on its own, so a stale or hand-typed one shows nothing extra:
+// the panel needs an owner whose account, on this load, holds a live,
+// paid subscription the billing doors manage with nothing for the page to
+// say about it (no notice, so not settling, collecting or ending), which
+// is when the page offers the change forms the panel's links jump to.
+func billingWelcomeFor(in billingPageInput, st billingPageState, v *billingView, limits *plans.Limits) *billingWelcome {
+	b := in.Billing
+	if !in.Owner || st.Notice != "" || v.Change == nil || b == nil || !b.Live || b.State != billing.StatePaid ||
+		in.Row == nil || in.Row.Source != PlanSourceBilling {
+		return nil
+	}
+	w := &billingWelcome{Packs: len(v.Change.Packs) > 0, Upgrade: len(v.Change.Upgrades) > 0}
+	if l := limits; l != nil && l.RunningThings > 0 && l.DiskBytes > 0 {
+		key := "welcome.room"
+		if l.CustomDomains {
+			key = "welcome.room_domains"
+		}
+		running := fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(l.RunningThings)))
+		w.Room = fmt.Sprintf(billingCopy[key], running, billingBytes(l.DiskBytes))
+	}
+	return w
 }
 
 // billingBuy is the purchase form. The currency: an account's fixed one
@@ -436,10 +485,10 @@ func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAc
 	raw := r.URL.Query().Get("currency")
 	codes, order := book.Currencies, book.DefaultCurrency
 	if b != nil && b.Currency != "" {
-		buy.FixedCurrency = b.Currency
+		buy.FixedCurrency, buy.FixedLabel = b.Currency, strings.ToUpper(b.Currency)
 		codes, order = []string{b.Currency}, b.Currency
 		if raw != "" && raw != b.Currency {
-			*notice = fmt.Sprintf(billingCopy["currency.fixed"], b.Currency)
+			*notice = fmt.Sprintf(billingCopy["currency.fixed"], buy.FixedLabel)
 		}
 	} else {
 		chosen := ""
@@ -457,7 +506,7 @@ func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAc
 			}
 		}
 		for _, c := range book.Currencies {
-			buy.Currencies = append(buy.Currencies, billingCurrencyOption{Code: c, Checked: c == chosen})
+			buy.Currencies = append(buy.Currencies, billingCurrencyOption{Code: c, Label: strings.ToUpper(c), Checked: c == chosen})
 		}
 	}
 

@@ -6,6 +6,18 @@
   <h1>{{billingText "page.title"}}</h1>
 </div>
 {{with .Billing}}
+{{with .Welcome}}<section class="welcome" aria-labelledby="welcome-title">
+  <span class="welcome-mark">{{icon "check"}}</span>
+  <div>
+    <h2 id="welcome-title">{{billingText "welcome.title"}}</h2>
+    <p>{{.Lede}}{{if .Room}} {{.Room}}{{end}}</p>
+    <p class="welcome-actions">
+      {{if .Packs}}<a class="btn btn-secondary" href="#packs-title">{{billingText "welcome.packs"}}</a>
+      {{end}}{{if .Upgrade}}<a class="btn btn-secondary" href="#upgrade">{{billingText "welcome.upgrade"}}</a>
+      {{end}}<a class="btn" href="{{$.Base}}/">{{billingText "welcome.apps"}}</a>
+    </p>
+  </div>
+</section>{{end}}
 {{if .Notice}}<p class="banner">{{.Notice}}</p>{{end}}
 {{if .OwnersOnly}}<p class="banner">{{.OwnersOnly}}</p>{{end}}
 {{if .CurrencyNotice}}<p class="banner error">{{.CurrencyNotice}}</p>{{end}}
@@ -58,11 +70,11 @@
   <div class="sectionhead">
     <h2 id="buy-title">{{billingText "buy.title"}}</h2>
     {{if .FixedCurrency}}<p class="currency"><span class="small">{{billingText "currency.legend"}}</span>
-      <span class="seg"><span class="seg-fixed">{{.FixedCurrency}}</span></span><input type="hidden" name="currency" value="{{.FixedCurrency}}"></p>
+      <span class="seg"><span class="seg-fixed">{{.FixedLabel}}</span></span><input type="hidden" name="currency" value="{{.FixedCurrency}}"></p>
     {{else}}<fieldset class="currency">
       <legend class="small">{{billingText "currency.legend"}}</legend>
       <span class="seg">
-      {{range .Currencies}}<label><input type="radio" name="currency" value="{{.Code}}"{{if .Checked}} checked{{end}} required><span>{{.Code}}</span></label>
+      {{range .Currencies}}<label><input type="radio" name="currency" value="{{.Code}}"{{if .Checked}} checked{{end}} required><span>{{.Label}}</span></label>
       {{end}}</span>
     </fieldset>{{end}}
   </div>
@@ -116,7 +128,7 @@
   {{end}}
 </table>
 </div>{{end}}
-{{if .Upgrades}}<div class="settings-row billing-upgrades">
+{{if .Upgrades}}<div class="settings-row billing-upgrades" id="upgrade">
   {{range .Upgrades}}<form method="post" action="{{$.Base}}/billing/change">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="plan" value="{{.Name}}">
