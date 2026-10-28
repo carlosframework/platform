@@ -644,6 +644,12 @@ type actEntry struct {
 	// hold is abandoned, never down (spec §6.4), and its refusal is no
 	// member's event.
 	pinExec bool
+	// pinWebExec is the part of pinExec that is the web's own (Group R,
+	// R3 fix round 1): the pinned build's web ran or may have. A rootfs
+	// release that ran sets pinExec alone (markPinReleaseExec), so an
+	// error before the web's exec abandons the hold with Executed, never
+	// as the build's failure. Under a.mu.
+	pinWebExec bool
 	// holdNext is a hold swap waiting for this entry's stop to finish.
 	// finishStop installs its pinned wake. Written under a.mu.
 	holdNext *holdSpec
@@ -1317,6 +1323,12 @@ type Service struct {
 	// the host's next wake until the sweep proves it
 	// (reapUnprovenWakesLocked). Under a.mu.
 	unprovenWakes map[string]*unprovenWake
+	// releaseOps are the rootfs release commands of this box (Plan 3
+	// Group R), one per host: each record owns its release from admission
+	// until its unit is proven gone, whatever happens to the entry, wake
+	// or swap that started it (INV-R1). The sweep's pass retries an
+	// unproven one (reapReleaseOpsLocked). Made lazily; under a.mu.
+	releaseOps map[string]*releaseOp
 	// owedReleases are lease releases that failed and are retried until
 	// they land (giveBack, #292). Under a.mu.
 	owedReleases map[*owedRelease]struct{}
@@ -1933,7 +1945,9 @@ func (a *Service) wake(e *actEntry) {
 		// A probe's wake ends with its caller (ProbeWake).
 		parent = e.probe.parent
 	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
+	// A rootfs row's ceiling has room for a release inside the wake
+	// (wakeCeilingFor; Group R, R3).
+	ctx, cancel := context.WithTimeout(parent, wakeCeilingFor(e.route))
 	defer cancel()
 	a.mu.Lock()
 	e.wakeCancel = cancel
@@ -2389,9 +2403,15 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// it (reapUnprovenWakesLocked). A legacy sidecar of the host whose
 	// termination is unproven refuses it the same way
 	// (reapStraySidecarsLocked).
+	// A release command of the host that another entry started, running
+	// or not proven stopped, refuses it too (Group R, INV-R1): its record
+	// outlives that entry, and only its proof frees the host.
 	a.mu.Lock()
 	_, unproven := a.unprovenWakes[host]
 	unproven = unproven || len(a.straySidecars[host]) > 0
+	if op := a.releaseOps[host]; op != nil && op.owner != e {
+		unproven = true
+	}
 	a.mu.Unlock()
 	if unproven {
 		return w, fmt.Errorf("%s: refusing to wake: %w", host, errWakeUnproven)
@@ -2480,6 +2500,20 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// refuses the wake here, before the lease: nothing is taken, nothing
 	// runs, and no build is blamed (errStagedBuildNotPublished).
 	if plan.planned() || e.pin != nil {
+		// A rootfs build about to boot has its declared processes read
+		// here, before the lease [pf R3.7]: a staged manifest that is not
+		// the image refuses before Acquire and Restore, once per change,
+		// and never as a resident's failure. runRelease reads them again
+		// under the lease.
+		if rt.Rootfs() {
+			g := genOf(plan.Boot)
+			if e.pin != nil {
+				g = *e.pin
+			}
+			if _, err := a.declaredProcesses(rt, g); err != nil {
+				return w, notAdmitted(refuseRootfs(err))
+			}
+		}
 		if err := a.publishBeforeExec(); err != nil {
 			return w, fmt.Errorf("%s: refusing to wake: %w", host, err)
 		}
@@ -2822,10 +2856,22 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		// The identity step 2b recorded, as the next generation, exactly
 		// where startGen would put it: the canonical socket (and, nested,
 		// the original run unit) with the flag off, generation n's own
-		// socket and unit with it on (startGenExe).
+		// socket and unit with it on (startGenExe). A rootfs build's
+		// release runs first, on that identity, under this wake's lease
+		// (Group R, R3); a release that did not pass fails the wake.
 		var g Gen
-		proc, g, err = a.startGenExe(ctx, ib, rt, id)
-		spawnVer, w.gen = g.Build, g
+		if err = a.releaseInWake(ctx, e, rt, id, lease); err == nil {
+			proc, g, err = a.startGenExe(ctx, ib, rt, id)
+			spawnVer, w.gen = g.Build, g
+		}
+	} else if rt.Rootfs() {
+		// A rootfs row with no plan, no pin and no staged identity [pf
+		// R3.6]: nothing here can decide whether its release is due, so web
+		// does not start on a database its release may not have prepared.
+		// Nothing ran: a refusal, and the lease goes back.
+		w.stopOutcome.notStarted()
+		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+		return w, fmt.Errorf("start %s: %w", host, refuseRootfs(fmt.Errorf("%s: %w", host, errPartialStagedIdentity)))
 	} else {
 		var g Gen
 		proc, g, err = a.startGen(ctx, rt)
@@ -2835,6 +2881,13 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	w.steps.mark(a.now(), "spawn")
 	w.proc = proc
 	if err != nil {
+		// A release of this wake whose unit is not proven stopped keeps
+		// the wake's lease in its record (owed), never given back here
+		// while the release's unit may still write [pf R3.1]: the record
+		// outlives the entry and gives the lease back after its proof.
+		if a.oweWakeLeaseToRelease(e, w, lease) {
+			return w, fmt.Errorf("start %s: %w", host, err)
+		}
 		// A start whose kill was unproven may have left its generation
 		// running with no process handle (plan 2's startUnitAt). Its lease
 		// is kept, process or not (P2-13).
@@ -3004,6 +3057,12 @@ func (a *Service) beginStopLocked(e *actEntry, why string) {
 	e.stopWhy = why
 	if e.cmd != nil {
 		e.cmd.cancelPrepare() // a stop interrupts a run's download
+	}
+	// A release command this entry owns is cancelled, so runRelease stops
+	// and settles its unit at once (Group R, INV-R1). The stop keeps the
+	// lease until the record is proven gone (releasable, finishStop).
+	if op := a.releaseOps[e.host]; op != nil && op.owner == e {
+		op.cancel(fmt.Errorf("%w (%s)", errSwapStopped, why))
 	}
 	e.stopped = make(chan struct{})
 	go a.stop(e)
@@ -4567,6 +4626,9 @@ func (a *Service) finishPendingStops() {
 	// Failed wakes whose generation is not proven stopped hold their lease
 	// until it is (zero-downtime spec §7.4).
 	a.reapUnprovenWakesLocked()
+	// Release commands whose unit is not proven gone, whatever their
+	// owner's state (Group R, INV-R2).
+	a.reapReleaseOpsLocked()
 	// Lease releases that failed are retried on the same tick (#292).
 	a.retryOwedReleasesLocked()
 	a.reapStraySidecarsLocked()
@@ -4727,6 +4789,18 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	// no stop path can skip it.
 	if !a.settleCmds(e) {
 		log.Printf("activator: stop %s: a run is not proven stopped; keeping replication and the lease until it is", e.host)
+		a.mu.Lock()
+		a.keepPendingLocked(e, outcome)
+		a.mu.Unlock()
+		return
+	}
+	// A release command of the host is held to the same rule (Group R,
+	// [pf R1.11]): while its record exists, running or not proven
+	// stopped, replication and the lease stay, and the stop stays pending
+	// until the record's proof (reapReleaseOpsLocked). Here as well as in
+	// releasable, so no stop path can skip it.
+	if a.releaseOpen(e.host) {
+		log.Printf("activator: stop %s: a release command is not proven stopped; keeping replication and the lease until it is", e.host)
 		a.mu.Lock()
 		a.keepPendingLocked(e, outcome)
 		a.mu.Unlock()
@@ -5058,7 +5132,10 @@ func (a *Service) sweepOnce() {
 		// the activator.
 		// A route a lapse turned off (plans 4d) stops, worker or instance,
 		// whatever is in flight; never mid-command, and never a move's probe.
-		if !activeProbe(e) && e.cmd == nil && a.disabled(e.route) {
+		// Nor while a release command of the host is open (Group R): the
+		// stop waits for the first sweep after its record goes.
+		releasing := a.releaseOps[e.host] != nil
+		if !activeProbe(e) && e.cmd == nil && !releasing && a.disabled(e.route) {
 			log.Printf("activator: %s was turned off by its plan — stopping", e.host)
 			a.beginStopLocked(e, StopIdle)
 			continue
@@ -5085,7 +5162,10 @@ func (a *Service) sweepOnce() {
 				idleWindow = d
 			}
 		}
-		if hibernates && e.inflight == 0 && e.cmd == nil && now.Sub(e.lastActive) >= idleWindow {
+		// An instance whose release command is open is never idle (Group R,
+		// C8): a hibernating incumbent keeps serving through an overlap
+		// migration.
+		if hibernates && e.inflight == 0 && e.cmd == nil && !releasing && now.Sub(e.lastActive) >= idleWindow {
 			// Don't sleep into an imminent tick. A wake/sleep pair is a full
 			// checkpoint-and-restore round trip; spending one to be absent
 			// for less time than we would have idled anyway is a straight
@@ -5133,8 +5213,9 @@ func (a *Service) sweepOnce() {
 		// awake-throttled account's instance that is never idle (a steady
 		// pinger, a long stream) still sleeps after the ceiling, whatever is
 		// in flight, and wakes on its next request. Never a worker, and
-		// never mid-command.
-		if f := a.maxRunFor.Load(); f != nil && !e.worker && hibernates && e.cmd == nil {
+		// never mid-command or mid-release: it fires on the first sweep
+		// after the release's record goes.
+		if f := a.maxRunFor.Load(); f != nil && !e.worker && hibernates && e.cmd == nil && !releasing {
 			if d := (*f)(e.route); d > 0 && now.Sub(e.spawnedAt) >= d {
 				log.Printf("activator: %s awake %s, past its plan's ceiling of %s — stopping", e.host, now.Sub(e.spawnedAt).Truncate(time.Second), d)
 				a.beginStopLocked(e, StopIdle)
@@ -5707,9 +5788,14 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// Lease releases that failed (#292, Astra P3) are retried here the same
 	// way, inside the same budget (retryOwedReleasesLocked, also inside
 	// finishPendingStops), and named at exit if they are still owed.
+	//
+	// So are release commands (Group R, INV-R2): a record outlives the
+	// entry that started it, so Shutdown waits on the records themselves
+	// until each is proven (reapReleaseOpsLocked, inside the same pass) or
+	// the budget ends, and names each one left at exit.
 	for {
 		a.mu.Lock()
-		left := len(a.unprovenWakes) + len(a.owedReleases)
+		left := len(a.unprovenWakes) + len(a.owedReleases) + len(a.releaseOps)
 		if left > 0 {
 			a.finishPendingStops()
 		}
@@ -5727,18 +5813,26 @@ func (a *Service) Shutdown(ctx context.Context) {
 }
 
 // logUnresolvedAtExit names what Shutdown's budget ran out on: failed
-// wakes not proven stopped, whose leases are kept, and lease releases that
-// failed and were not resolved by a retry. The TTL frees either.
+// wakes not proven stopped, whose leases are kept, lease releases that
+// failed and were not resolved by a retry, and release commands not proven
+// stopped (each host with its build). The TTL frees each.
 func (a *Service) logUnresolvedAtExit() {
 	a.mu.Lock()
-	var held, owed []string
+	var held, owed, releasing []string
 	for host, u := range a.unprovenWakes {
 		held = append(held, fmt.Sprintf("%s (generation %d)", host, u.gen.N))
 	}
 	for o := range a.owedReleases {
 		owed = append(owed, o.host)
 	}
+	for host, op := range a.releaseOps {
+		releasing = append(releasing, fmt.Sprintf("%s (build %s)", host, op.build.Version))
+	}
 	a.mu.Unlock()
+	if len(releasing) > 0 {
+		slices.Sort(releasing)
+		log.Printf("activator: shutdown: out of time with %d release command(s) not proven stopped, their leases still held: %s", len(releasing), strings.Join(releasing, ", "))
+	}
 	if len(held) > 0 {
 		slices.Sort(held)
 		log.Printf("activator: shutdown: out of time with %d failed wake(s) not proven stopped, their leases still held: %s", len(held), strings.Join(held, ", "))

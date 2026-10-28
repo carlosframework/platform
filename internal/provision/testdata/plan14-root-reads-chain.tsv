@@ -20,3 +20,4 @@ plan14-root-reads-region-ha-p1b1.tsv	185170fe393cb565d18a3359dee5ace12676b3e1ade
 plan14-root-reads-rootfs-apps-3.tsv	4337475617b84cadf26e62a31387b7de1b6e9174bf5e6fa4d191f2d2a024e930
 plan14-root-reads-retire-join-units-on-adopt.tsv	9e0c4a0c3c5299f68a046e989f49f35cfd2af82dbc76f2e5f00d15512f101a9d
 plan14-root-reads-team-scoped-credentials.tsv	b6f3a369ca91563f1d28a9855b242125fab0e3215066c0fd88a93d731459e43b
+plan14-root-reads-rootfs-apps-3-release.tsv	2cced1b359b64855bacc94c64e0370e6b78cfe2c4947d6d4944915b3a05c6a7c

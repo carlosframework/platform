@@ -154,6 +154,23 @@ func TestRootfsCmdVarsFollowTheRunRule(t *testing.T) {
 	if m := envMap(t, env); len(m) != len(vars) || m["PATH"] != "" {
 		t.Errorf("launch env %v", env)
 	}
+	// Group R (R1a): a release is no run. The same composition without a
+	// run's id or directory, a tenant's own CARLOS_RUN_ID included.
+	rel := b.rootfsReleaseVars(rt, withVar(genEnv, "CARLOS_RUN_ID", "tenant"), p.dbPath)
+	for _, k := range []string{"CARLOS_RUN_ID", "CARLOS_RUN_DIR", "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"} {
+		if v, ok := rel[k]; ok {
+			t.Errorf("a release carries %s=%q", k, v)
+		}
+	}
+	for k, v := range want {
+		if k != "CARLOS_RUN_ID" && k != "CARLOS_RUN_DIR" && rel[k] != v {
+			t.Errorf("release %s = %q, want %q", k, rel[k], v)
+		}
+	}
+	wantRel := []string{"CARLOS_ADMIN_TOKEN", "CARLOS_DB", "CARLOS_HOST", "CARLOS_INSTANCE_KEY", "CARLOS_REGION", "CARLOS_SOCKET", "SHOP_MODE"}
+	if got := sortedKeys(rel); !slices.Equal(got, wantRel) {
+		t.Errorf("release variables %v, want %v", got, wantRel)
+	}
 }
 
 // Binary rows take no composer of this file: the socket and database stay

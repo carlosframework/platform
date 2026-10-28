@@ -206,10 +206,15 @@ func (a *Service) swapHold(ctx context.Context, at Attempt, newest func(string) 
 // checks on e, then the gates that refuse a row before anything stops (the
 // kind, the layout, an operation already under way). swapHold asks it twice,
 // before the build's publication and again after it, with a.mu re-taken.
-// The caller holds a.mu.
+// An open release record of the host refuses both (INV-R4) [pf R2.4]; the
+// check is here and not in attemptCurrentLocked, which a release's own
+// gate asks while its record exists. The caller holds a.mu.
 func (a *Service) holdAdmitLocked(e *actEntry, at Attempt, newest func(string) uint64) error {
 	if err := a.swapChecksLocked(e, at, newest); err != nil {
 		return err
+	}
+	if a.releaseOps[at.Host] != nil {
+		return errReleaseOpen
 	}
 	if e.worker || e.route.Kind != "instance" || e.route.Backing == registry.BackingUnit {
 		return errSwapKind
@@ -260,9 +265,22 @@ func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(strin
 	<-hw.next.ready
 	a.mu.Lock()
 	g, werr, proc, execed := hw.next.gen, hw.next.err, hw.next.proc, hw.next.pinExec
+	buildFailable := pinBuildFailedLocked(hw.next, werr)
 	a.mu.Unlock()
 	defer func() { out.Executed = execed || werr == nil || startMayHaveRun(nil, werr) }()
+	var kept releaseKept
 	switch {
+	case werr != nil && errors.Is(werr, errReleaseUnproven):
+		// The build's release ran and its unit is not proven stopped [pf
+		// R3.3]: an uncertainty, never the build's failure (INV-R3). Its
+		// record holds the host; Executed is true (pinExec was set when the
+		// release started).
+		return abandon(werr)
+	case werr != nil && errors.As(werr, &kept):
+		// Any other release result but a failure (cancelled, refused, an
+		// unknown end): abandoned, Executed as the release left it
+		// (holdReleaseResult). Never SwapDown.
+		return abandon(werr)
 	case werr != nil && proc == nil && startMayHaveRun(nil, werr):
 		// A nested start root accepted whose outcome is uncertain (it
 		// exited before it was observed, root's start call failed, or its
@@ -277,6 +295,13 @@ func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(strin
 		// restore, the row, the staged bytes, the claims admission. Nothing
 		// of the build ran, so this is no failure of it and nothing is held
 		// down (spec §6.4, §8.3; index P5/P6). The attempt is abandoned.
+		return abandon(werr)
+	case werr != nil && !buildFailable:
+		// The build's release ran (pinExec) and its web never did: an
+		// error before the web's exec (its preparation, its gate, the
+		// release phase's record) is no failure of the build (INV-R3;
+		// Astra R3 round 1, P1 2). Abandoned, Executed: the release may
+		// have migrated the database, so the hold-ran marker stands.
 		return abandon(werr)
 	case werr == nil:
 		if at.Canary {
@@ -313,6 +338,11 @@ func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(strin
 	case classifyStep(nil, werr) == stepCancelled:
 		// An intentional stop ended the pinned wake (spec §6.4).
 		return abandon(errSwapStopped)
+	}
+	// A failed release reads as the release's failure, as an overlap's
+	// does (releaseFailureReason), not as the wake error that carried it.
+	if reason, ok := releaseFailureReason(werr); ok {
+		return SwapResult{Outcome: SwapDown, Gen: g, Reason: reason, Drain: drain}
 	}
 	return SwapResult{Outcome: SwapDown, Gen: g, Reason: werr.Error(), Drain: drain}
 }
@@ -363,6 +393,25 @@ func (a *Service) startPinnedChecked(ctx context.Context, e *actEntry, rt regist
 	if err := gate(); err != nil {
 		return nil, "", pin, err
 	}
+	// A rootfs build's release runs before its web, on the pin's whole
+	// identity, under this wake's lease and the same gate (Group R, R3).
+	// A release that ran is execution evidence whatever its end [pf
+	// R3.3]: it may have migrated the database. Only its failure comes
+	// back as it is (the hold's SwapDown); anything else is marked so
+	// holdResult abandons the attempt (holdReleaseResult).
+	if rt.Rootfs() {
+		id, ierr := stagedIdentityOf(pin)
+		if ierr != nil {
+			return nil, "", pin, refuseRootfs(ierr)
+		}
+		executed, rerr := a.runRelease(ctx, e, rt, id, watchOf(lease), gate)
+		if executed {
+			a.markPinReleaseExec(e)
+		}
+		if rerr != nil {
+			return nil, "", pin, holdReleaseResult(rerr, a.releaseOpen(rt.Host))
+		}
+	}
 	proc, ver, g, err := a.startPinnedAt(ctx, rt, pin, gate, time.Time{})
 	if proc != nil || genStartUnproven(err) {
 		a.markPinExec(e)
@@ -377,8 +426,27 @@ func (a *Service) startPinnedChecked(ctx context.Context, e *actEntry, rt regist
 // is never a hold's here.
 func (a *Service) markPinExec(e *actEntry) {
 	a.mu.Lock()
+	e.pinExec, e.pinWebExec = true, true
+	a.mu.Unlock()
+}
+
+// markPinReleaseExec records that e's pinned build's release ran (Group R,
+// R3): execution evidence for the attempt (pinExec, so Executed and the
+// hold-ran marker), not for the web (pinWebExec). A web error before its
+// exec then abandons the hold; it is never the build's failure.
+func (a *Service) markPinReleaseExec(e *actEntry) {
+	a.mu.Lock()
 	e.pinExec = true
 	a.mu.Unlock()
+}
+
+// pinBuildFailedLocked reports whether err, a pinned wake's error, can be the
+// build's failure by its evidence: the release failed (a *ReleaseError,
+// its unit proven gone), or the web ran or may have (pinWebExec). A
+// release that ran with a web that never did is not. The caller holds a.mu.
+func pinBuildFailedLocked(e *actEntry, err error) bool {
+	var rerr *ReleaseError
+	return e.pinWebExec || errors.As(err, &rerr)
 }
 
 // pinExecReached reports whether e's pinned wake has execution evidence.
@@ -402,7 +470,10 @@ func (a *Service) wakeFailureEvent(e *actEntry, err error) (string, bool) {
 	if e.pin == nil {
 		return memberSafeWakeReason(err), true
 	}
-	if !a.pinExecReached(e) || classifyStep(nil, err) != stepFailed || errors.Is(err, errPinMismatch) {
+	a.mu.Lock()
+	failable := pinBuildFailedLocked(e, err)
+	a.mu.Unlock()
+	if !a.pinExecReached(e) || !failable || classifyStep(nil, err) != stepFailed || errors.Is(err, errPinMismatch) {
 		log.Printf("activator: %s: hold's pinned wake refused or abandoned: %v", e.host, err)
 		return "", false
 	}

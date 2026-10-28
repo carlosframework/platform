@@ -79,6 +79,7 @@ func residentService(t *testing.T, idle time.Duration, routes ...registry.Route)
 	a, b, clk, _ = testActivator(t, idle)
 	a.gens = true
 	armRootfsForTest(a)
+	startsFromStagedIdentity(b)
 	a.residentJitter = func() float64 { return 0 }
 	l = &fakeResidents{routes: routes}
 	a.residentLister = l
@@ -88,6 +89,16 @@ func residentService(t *testing.T, idle time.Duration, routes ...registry.Route)
 	shut = func(ctx context.Context) { once.Do(func() { a.Shutdown(ctx) }) }
 	t.Cleanup(func() { shut(context.Background()) })
 	return a, b, clk, l, sink, shut
+}
+
+// startsFromStagedIdentity has b start a rootfs row from a staged
+// identity (live/<host> resolving to v1's), as every production rootfs
+// image sits at its version's path: with none, a rootfs wake refuses
+// (Group R [pf R3.6]).
+func startsFromStagedIdentity(b *fakeBackend) {
+	b.mu.Lock()
+	b.ident.on, b.ident.materializeTo = true, "v1"
+	b.mu.Unlock()
 }
 
 // shrinkResidentPoll sets residentPoll for one test. Start reads it once.
@@ -179,6 +190,7 @@ func TestResidentStartsAtBootWithNoRequest(t *testing.T) {
 	}
 	a.gens = true
 	armRootfsForTest(a)
+	startsFromStagedIdentity(b)
 	rt := residentRoute("shop.example.com")
 	if err := reg.Upsert(rt); err != nil {
 		t.Fatal(err)
@@ -405,6 +417,7 @@ func TestResidentRestartsAfterAdoptionAtOnce(t *testing.T) {
 	cur.Store("v1")
 	b.mu.Lock()
 	b.execVerFn = func() string { return cur.Load().(string) }
+	b.ident.onLiveIdentity = func(f *identityFake) { f.live = cur.Load().(string) }
 	b.mu.Unlock()
 	a.liveVer = func(string) (string, error) { return cur.Load().(string), nil }
 	startResident(t, a, host)

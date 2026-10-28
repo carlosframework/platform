@@ -30,7 +30,10 @@ there): refusing an empty boot`. There are two causes:
 - **The instance served and its data is gone.**
 - **The first boot was interrupted** (the agent stopped after the marker
   was confirmed). The instance may never have served. This refusal is by
-  design (Paul's ruling, 2026-10-27, "refuse interrupted init").
+  design (Paul's ruling, 2026-10-27, "refuse interrupted init"). This
+  includes a first boot whose release command never passed and whose box
+  was then lost: the local, partly migrated placeholder database went
+  with the box, and nothing of it was replicated.
 
 Nothing on the box or in the bucket tells these apart. An empty replica
 prefix proves nothing: a first upload that fails only logs, and the

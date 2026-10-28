@@ -105,6 +105,7 @@ func residentKillService(t *testing.T, routes ...registry.Route) (*Service, *kil
 	a.now = clk.now
 	a.gens = true
 	armRootfsForTest(a)
+	startsFromStagedIdentity(kb.fakeBackend)
 	a.residentJitter = func() float64 { return 0 }
 	l := &fakeResidents{routes: routes}
 	a.residentLister = l

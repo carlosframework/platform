@@ -20,3 +20,12 @@ import "github.com/carlosframework/platform/internal/registry"
 func (b *ExecBackend) rootfsCmdVars(rt registry.Route, fileEnv map[string]string, dbPath, runID, runDir string) map[string]string {
 	return rootfsVars(b.cmdVars(rt, fileEnv, dbPath, runID, runDir), rt.Socket, dbPath)
 }
+
+// rootfsReleaseVars is a release command's environment on a rootfs row
+// (Group R, D1): rootfsCmdVars over fileEnv, the environment the run role
+// would launch with now (ReleaseEnv), without a run's id or directory: a
+// release is no carlos run. The row's canonical socket and dbPath are set
+// after the file environment, as for a run.
+func (b *ExecBackend) rootfsReleaseVars(rt registry.Route, fileEnv map[string]string, dbPath string) map[string]string {
+	return withoutVars(b.rootfsCmdVars(rt, fileEnv, dbPath, "", ""), "CARLOS_RUN_ID", "CARLOS_RUN_DIR")
+}

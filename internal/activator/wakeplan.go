@@ -374,11 +374,26 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 	}
 	canFall := plan.FirstWake && plan.Fallback != nil && plan.Mode == ModeOverlap
 	boot := plan.Boot
+	// A rootfs build's release runs before anything of B starts, under
+	// the wake's lease and the plan's gate (Group R, R3; spawnPlannedRelease).
+	released := false
+	if rt.Rootfs() {
+		executed, rerr := a.runRelease(ctx, e, rt, boot, watchOf(lease), a.planGate(ctx, e, lease, plan, boot.Version))
+		if rerr != nil {
+			return a.spawnPlannedRelease(ctx, e, rt, plan, w, lease, canFall, executed, rerr)
+		}
+		released = executed
+	}
 	gate := a.planGate(ctx, e, lease, plan, boot.Version)
 	var healthBy time.Time
 	var left time.Duration
 	if canFall {
 		healthBy = e.wakeStart.Add(firstWakeBudgetFor(rt) - firstWakeKillReserve)
+		if released {
+			// B's window starts once its release has passed [pf R3.4], so
+			// a migration does not spend B's health verdict.
+			healthBy = time.Now().Add(firstWakeBudgetFor(rt) - firstWakeKillReserve)
+		}
 		gate = verdictFloorGate(gate, healthBy, healthBoundFor(rt), &left)
 	}
 	// Every exec here that runs the good build in another build's place is
@@ -386,7 +401,10 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 	// recovery boot (normally recorded at step 2b already), the good build
 	// booted untried and the fallback. Each exec's own context only.
 	proc, ver, g, err := a.startPinnedAt(withRecoverySelection(ctx, plan, rt, boot.Version), rt, genOf(boot), gate, healthBy)
-	w.bootRan = err == nil || startMayHaveRun(proc, err)
+	// B ran when its release did, whatever happens to its web (Astra R3
+	// round 1, P1 1): a hold first wake refused before the web's exec still
+	// leaves the hold-ran marker (afterWake's GenCancelled with Executed).
+	w.bootRan = released || err == nil || startMayHaveRun(proc, err)
 	if proc == nil && errors.Is(err, errNoTimeForVerdict) {
 		// B never ran: too little of its window was left for a verdict at
 		// the exec. The good build boots in its place through the same
@@ -458,6 +476,47 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 			// still recorded (w.failed); its process, proven gone, is what
 			// doWake's cleanup proves once more.
 			return proc, ver, g, fmt.Errorf("%w; the good build was not started: %v", err, ferr)
+		}
+		return fproc, fver, fg, fmt.Errorf("%w; the good build %s failed too: %w", err, good.Version, ferr)
+	}
+	w.fellBack = true
+	return fproc, fver, withIdentity(fg, good), nil
+}
+
+// spawnPlannedRelease is spawnPlanned's own branch for a release of B that
+// did not pass [pf R3.2], so the binary arms above read no release result
+// (INV-6). Only a failure (a *ReleaseError, its unit proven gone) is B's:
+// B ran (w.bootRan), a first wake records it (w.failed), and with canFall
+// the good build boots through its own planGate, beside nothing of B's
+// (no web of B ever started, so nothing is killed first). Every other
+// outcome (unproven, cancelled, refused) records nothing of B and falls
+// back to nothing: w.bootRan is whether the release's unit started, and
+// the error fails the wake. An unproven release keeps the lease in its
+// record (doWake's oweWakeLeaseToRelease), so the good build never starts
+// beside its unit. Never called with a.mu held.
+func (a *Service) spawnPlannedRelease(ctx context.Context, e *actEntry, rt registry.Route, plan WakePlan, w *wokenInstance, lease Lease,
+	canFall, executed bool, err error) (Proc, string, Gen, error) {
+	if classifyRelease(err, a.releaseOpen(rt.Host)) != releaseFailed {
+		w.bootRan = executed
+		return nil, "", Gen{}, err
+	}
+	boot := plan.Boot
+	w.bootRan = true
+	if plan.FirstWake {
+		// The reason the scheduler records and words is the release's, as
+		// an overlap's is (releaseFailureReason).
+		reason, _ := releaseFailureReason(err)
+		w.failed, w.failReason = &boot, reason
+	}
+	if !canFall {
+		return nil, "", Gen{}, err
+	}
+	good := *plan.Fallback
+	fctx := WithPlannedSelection(ctx, PlannedSelection{Build: good.Version, InPlaceOf: boot.Version})
+	fproc, fver, fg, ferr := a.startPinnedAt(fctx, rt, genOf(good), a.planGate(ctx, e, lease, plan, good.Version), time.Time{})
+	if ferr != nil {
+		if fproc == nil && !genStartUnproven(ferr) {
+			return nil, "", Gen{}, fmt.Errorf("%w; the good build was not started: %v", err, ferr)
 		}
 		return fproc, fver, fg, fmt.Errorf("%w; the good build %s failed too: %w", err, good.Version, ferr)
 	}

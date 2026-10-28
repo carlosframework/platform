@@ -133,6 +133,16 @@ func (b *fakeBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.starts++
+	var held *fakeProc
+	if gate := b.startGate; gate != nil {
+		// Held on startGate as Start is (a resident's held start), its
+		// process already the last one, as Start's is.
+		held = &fakeProc{label: "instance", rec: b, stuck: b.procStuck}
+		b.procs = append(b.procs, held)
+		b.mu.Unlock()
+		<-gate
+		b.mu.Lock()
+	}
 	b.order = append(b.order, "start "+id.Version)
 	b.startedRoutes = append(b.startedRoutes, rt)
 	b.ident.exe = append(b.ident.exe, exeCall{n: n, perGen: perGen, id: id})
@@ -145,8 +155,11 @@ func (b *fakeBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint
 	if b.startErr != nil {
 		return nil, g, b.startErr
 	}
-	proc := &fakeProc{label: "instance", rec: b, stuck: b.procStuck}
-	b.procs = append(b.procs, proc)
+	proc := held
+	if proc == nil {
+		proc = &fakeProc{label: "instance", rec: b, stuck: b.procStuck}
+		b.procs = append(b.procs, proc)
+	}
 	g.Build, g.StagedPath, g.Digest, g.Demand = id.Version, id.StagedPath, id.Digest, id.Demand
 	return proc, g, nil
 }

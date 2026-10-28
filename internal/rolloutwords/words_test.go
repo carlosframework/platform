@@ -17,6 +17,9 @@ func allWords() map[string]string {
 		"EventBounceSidecar": EventBounceSidecar, "StateHeld": StateHeld, "StateRollingOut": StateRollingOut,
 		"StateAsleep": StateAsleep, "StateConfigPending": StateConfigPending, "reasonUnknown": reasonUnknown,
 		"EventRootfsRefused": EventRootfsRefused, "RootfsRefusedUnarmed": RootfsRefusedUnarmed,
+		"EventReleaseStarted": EventReleaseStarted, "EventReleaseDone": EventReleaseDone,
+		"EventReleaseFailed": EventReleaseFailed, "EventReleaseSignal": EventReleaseSignal,
+		"EventReleaseTimedOut": EventReleaseTimedOut, "EventReleaseLeaseLost": EventReleaseLeaseLost,
 	}
 	for k, v := range causes {
 		out["cause "+k] = v
@@ -41,19 +44,29 @@ func TestNoEmDashInAnyWord(t *testing.T) {
 }
 
 // The emit sites fill these verbs in this order; an approved rewording must
-// keep them, and carry no other verb.
+// keep them, and carry no other verb. Most words take %s alone; digits
+// names the ones that also take a %d (RFS-3-C05's exit status).
 func TestVerbsAreWhereTheCallersPutThem(t *testing.T) {
 	words := allWords()
+	digits := map[string]int{"EventReleaseFailed": 1}
 	for name, want := range map[string]int{
 		"EventSwapping": 2, "EventSwapped": 2, "EventSwapFailed": 3, "EventHoldDown": 1,
 		"EventCohortHalted": 3, "EventFallbackServed": 2, "EventConfigPending": 2,
 		"EventStagingRefused": 1, "EventBounceInstance": 1, "EventBounceSidecar": 1,
 		"StateHeld": 1, "StateRollingOut": 0, "StateAsleep": 1, "StateConfigPending": 0, "reasonUnknown": 1,
 		"unavailableUnknown": 1, "EventRootfsRefused": 1, "RootfsRefusedUnarmed": 0,
+		"EventReleaseStarted": 1, "EventReleaseDone": 2, "EventReleaseFailed": 1, "EventReleaseSignal": 2,
+		"EventReleaseTimedOut": 2, "EventReleaseLeaseLost": 1,
 	} {
 		s := words[name]
-		if strings.Count(s, "%s") != want || strings.Count(s, "%") != want {
-			t.Errorf("%s = %q: want exactly %d %%s verbs and no other verb", name, s, want)
+		d := digits[name]
+		if strings.Count(s, "%s") != want || strings.Count(s, "%d") != d || strings.Count(s, "%") != want+d {
+			t.Errorf("%s = %q: want exactly %d %%s verbs, %d %%d verbs and no other verb", name, s, want, d)
+		}
+	}
+	for name := range digits {
+		if _, ok := words[name]; !ok {
+			t.Errorf("digits names %s, which is not a word", name)
 		}
 	}
 	for name, s := range words {
@@ -69,7 +82,8 @@ func TestEveryCauseAndReasonHasAPhrase(t *testing.T) {
 			t.Errorf("cause %q has no phrase", c)
 		}
 	}
-	for _, r := range []string{status.ReasonHealth, status.ReasonSettle, status.ReasonExit, status.ReasonStaging, status.ReasonReused} {
+	for _, r := range []string{status.ReasonHealth, status.ReasonSettle, status.ReasonExit, status.ReasonStaging, status.ReasonReused,
+		status.ReasonRelease, status.ReasonReleaseTimeout} {
 		if reasons[r] == "" {
 			t.Errorf("reason %q (plan 5's word) has no phrase", r)
 		}

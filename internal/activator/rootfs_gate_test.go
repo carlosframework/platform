@@ -21,6 +21,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rolloutwords"
 )
 
@@ -45,6 +46,27 @@ func (b *fakeBackend) rootfsStartable(ctx context.Context, rt registry.Route) er
 		return nil
 	}
 	return f(ctx, rt)
+}
+
+// Processes is fakeBackend's ProcessReader, as every production backend
+// has one: processes' answer when set, else a build declaring web alone
+// (no release is due, so a rootfs wake starts web as it did before Group
+// R). Counted.
+func (b *fakeBackend) Processes(rt registry.Route, id release.StagedIdentity) (map[string]release.Process, error) {
+	b.mu.Lock()
+	b.processReads++
+	f := b.processes
+	b.mu.Unlock()
+	if f != nil {
+		return f(rt, id)
+	}
+	return map[string]release.Process{release.ProcessWeb: {Command: []string{"/app/serve"}}}, nil
+}
+
+func (b *fakeBackend) processReadCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.processReads
 }
 
 func (b *fakeBackend) startableAsked(host string) int {
@@ -537,10 +559,9 @@ func TestRootfsPlaceholderFailureStartsNothing(t *testing.T) {
 // requests to A ask them once and coalesce on one wake; and Shutdown is
 // not held up by A's gate, which ends with the service's lifetime.
 func TestRootfsGatesRunOffTheLock(t *testing.T) {
+	// Every host starts from a staged identity (gateService's): a rootfs
+	// row with none refuses (Group R [pf R3.6]).
 	a, b, _, _ := gateService(t)
-	b.mu.Lock()
-	b.ident.on = false
-	b.mu.Unlock()
 	hostA, hostB, hostC := "a.example.com", "blog.example.com", "c.example.com"
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once

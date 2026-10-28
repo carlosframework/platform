@@ -29,6 +29,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -664,6 +665,46 @@ var rootfsProofHandles = map[string]func(t *testing.T, r *rootfsProofRig){
 		}
 		r.noBinaryVerb(t)
 	},
+	// R1a: the unit StartRelease hands back is the rootfs cmd unit's: its
+	// start, poll and stop name it, and its settle stays unproven while
+	// that unit's group is populated, whatever the binary unit answers.
+	"release cmdUnit (StartRelease)": func(t *testing.T, r *rootfsProofRig) {
+		oldEmpty, oldGrace := roleEmptyBound, cmdAcceptGrace
+		roleEmptyBound, cmdAcceptGrace = 100*time.Millisecond, 20*time.Millisecond
+		t.Cleanup(func() { roleEmptyBound, cmdAcceptGrace = oldEmpty, oldGrace })
+		id := stagedRootfsIdentity(t, r.b, "v2")
+		r.ctl.cmdInv = "inv-rel"
+		r.ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-rel", State: instancectl.CmdRunning}
+		r.ctl.cmdStatus = instancectl.CmdStatus{InvocationID: "inv-rel", State: instancectl.CmdGone} // the binary unit's answer
+		env, err := r.b.ReleaseEnv(context.Background(), r.rt)
+		if err != nil {
+			t.Fatalf("ReleaseEnv: %v", err)
+		}
+		u, err := r.b.StartRelease(context.Background(), r.rt, id, env, io.Discard)
+		if err != nil || u == nil || u.Invocation() != "inv-rel" {
+			t.Fatalf("StartRelease = %v, %v", u, err)
+		}
+		r.ctl.mustHaveCallPrefix(t, "cmd-rootfs "+r.rt.Host+" memory_max=")
+		if img := r.ctl.lastRootfsImage(); img.Process != release.ProcessRelease || img.Version != "v2" || img.Path != id.StagedPath || img.Digest != id.Digest || img.Argv != nil {
+			t.Fatalf("the release named image %+v, want B's release process", img)
+		}
+		st, err := u.Poll(context.Background())
+		if err != nil || st.State != instancectl.CmdRunning {
+			t.Fatalf("Poll = %+v, %v; want running, from the rootfs cmd unit", st, err)
+		}
+		r.ctl.mustHaveCallPrefix(t, "cmdstatus-rootfs "+r.rt.Host+" inv-rel")
+		unit := instancectl.RootfsUnitName(instancectl.RoleCmd, r.rt.Host)
+		if err := u.StopAndSettle(context.Background()); err == nil {
+			t.Fatalf("StopAndSettle proved the release unit gone while %s's group is populated", unit)
+		}
+		r.ctl.mustHaveCallPrefix(t, "stop-rootfs "+r.rt.Host+" role=cmd gen=0")
+		r.noBinaryVerb(t)
+		r.setPopulated(t, unit, false)
+		if err := u.StopAndSettle(context.Background()); err != nil {
+			t.Fatalf("StopAndSettle once %s's group is empty: %v", unit, err)
+		}
+		r.noBinaryVerb(t)
+	},
 }
 
 // stagedRootfsIdentity stages acme/shop at ver as root's staging leaves it
@@ -897,6 +938,48 @@ var rootfsRefusals = []struct {
 	// Task 15 round 1: the HA containment refusal of a rootfs row, as
 	// StartStaged marks it.
 	{"an HA containment refusal of a rootfs row (marked)", refuseRootfs(refusedUncontained(errors.New("x")))},
+	// Group R, R1b: a release's own refusals, as runRelease and
+	// StartRelease mark them.
+	{"a release with no watchable lease (errReleaseNoLease, marked)", refuseRootfs(errReleaseNoLease)},
+	{"a release whose declared processes cannot be read (marked)", refuseRootfs(refuseRootfs(fmt.Errorf("x: %w", errNoStagedManifest)))},
+	{"root's refusal of a release start (ErrStagedImage, marked)", refuseRootfs(fmt.Errorf("x: start release: %w", instancectl.ErrStagedImage))},
+	{"root's pre-start refusal of a release (ErrStartRefused, marked)", refuseRootfs(fmt.Errorf("x: start release: %w", instancectl.ErrStartRefused))},
+	// Group R, R2: the overlap swap's release gates, at the admission and
+	// at the exec (where a successor's start surfaces them through
+	// classifyStep).
+	{"an open release record at a swap (errReleaseOpen)", errReleaseOpen},
+	{"an open release record at a successor's exec (launchRefused)", launchRefused{errReleaseOpen}},
+	{"an overlap without its release pass (errReleaseNotPassed)", errReleaseNotPassed},
+	{"a release for a plan-disabled route (errReleaseTurnedOff)", errReleaseTurnedOff},
+}
+
+// rootfsReleaseResults are the release's results that are not the build's
+// failure (Group R, R1b), each as runRelease returns it, with the one
+// outcome classifyRelease gives it (INV-R3): never failed. R2 and R3 add
+// their rows.
+var rootfsReleaseResults = []struct {
+	name   string
+	err    error
+	record bool // a record for the host exists when it is classified
+	want   releaseOutcome
+}{
+	{"another release's record (errReleaseOpen)", errReleaseOpen, true, releaseRefused},
+	{"errReleaseNoLease (marked)", refuseRootfs(errReleaseNoLease), false, releaseRefused},
+	{"root's refusal of the start (marked)", refuseRootfs(fmt.Errorf("x: start release: %w", instancectl.ErrStagedImage)), false, releaseRefused},
+	{"the build not published (errStagedBuildNotPublished)", errStagedBuildNotPublished, false, releaseRefused},
+	{"the exec gate's refusal (launchRefused)", launchRefused{errSwapSuperseded}, false, releaseRefused},
+	{"a run holding the unit (errSwapBusy)", errSwapBusy, false, releaseRefused},
+	{"the unit not proven gone (errReleaseUnproven)", fmt.Errorf("%w: x", errReleaseUnproven), true, releaseUnproven},
+	{"the unit not proven gone after a lease trip", fmt.Errorf("%w: %w: %w (x)", errSwapLeaseLost, errReleaseLeaseLost, errReleaseUnproven), true, releaseUnproven},
+	{"the lease lost (errReleaseLeaseLost)", fmt.Errorf("%w: %w", errSwapLeaseLost, errReleaseLeaseLost), false, releaseCancelled},
+	{"the exec gate's refusal over the lease", launchRefused{fmt.Errorf("%w: %w", errSwapLeaseLost, errReleaseLeaseLost)}, false, releaseCancelled},
+	{"the unit vanished (errReleaseVanished)", errReleaseVanished, false, releaseCancelled},
+	{"no exit recorded (errReleaseNoExit)", errReleaseNoExit, false, releaseCancelled},
+	{"the caller's context", context.Canceled, false, releaseCancelled},
+	// Group R, R2: the swap's gate refusing a plan-disabled route, before
+	// the record and at the release's exec.
+	{"a plan-disabled route (errReleaseTurnedOff)", errReleaseTurnedOff, false, releaseRefused},
+	{"the exec gate over a plan-disabled route", launchRefused{errReleaseTurnedOff}, false, releaseRefused},
 }
 
 func TestRootfsRefusalsAreNotBuildFailures(t *testing.T) {
@@ -911,6 +994,13 @@ func TestRootfsRefusalsAreNotBuildFailures(t *testing.T) {
 		// Task 8: a resident's failure count reads the same classification.
 		if residentFailure(c.err) {
 			t.Errorf("%s: residentFailure = true, want false (never the resident's failure): %v", c.name, c.err)
+		}
+	}
+	// Group R: a release result is the build's failure only as a
+	// ReleaseError (INV-R3); every other result has its one other class.
+	for _, c := range rootfsReleaseResults {
+		if got := classifyRelease(c.err, c.record); got != c.want || got == releaseFailed {
+			t.Errorf("%s: classifyRelease = %v, want %v (never failed): %v", c.name, got, c.want, c.err)
 		}
 	}
 }
@@ -944,6 +1034,30 @@ var rootfsLaunchRows = map[string]func(t *testing.T) (instancectl.Launch, map[st
 		}
 		return l, vars
 	},
+	// R1a: the release's launch file, written by StartRelease from the
+	// environment ReleaseEnv composed, through the production backend.
+	"release": func(t *testing.T) (instancectl.Launch, map[string]string) {
+		eb, ctl := newRootfsBackend(t)
+		var b Backend = productionBackend(t, eb)
+		rb := b.(ReleaseBackend)
+		rt := rootfsRoute(eb)
+		writeInstanceEnv(t, eb, rt, "SHOP_MODE=live\n")
+		id := stagedRootfsIdentity(t, eb, "v2")
+		ctl.cmdInv = "inv-rel"
+		vars, err := rb.ReleaseEnv(context.Background(), rt)
+		if err != nil {
+			t.Fatalf("ReleaseEnv: %v", err)
+		}
+		if vars["SHOP_MODE"] != "live" {
+			t.Fatalf("the instance's file did not reach the composed variables: %v", vars)
+		}
+		u, err := rb.StartRelease(context.Background(), rt, id, vars, io.Discard)
+		if err != nil || u == nil {
+			t.Fatalf("StartRelease: %v, %v", u, err)
+		}
+		t.Cleanup(func() { u.(*cmdUnit).out.Close(); u.(*cmdUnit).errs.Close() })
+		return readLaunchFile(t, eb, rt, instancectl.RoleCmd), vars
+	},
 }
 
 // rootfsComposerRows: process -> its composer's variables, production-wired:
@@ -958,6 +1072,18 @@ var rootfsComposerRows = map[string]func(t *testing.T, envFile string) map[strin
 		up, _ := startRootfsGen7(t, b, ctl, rt, envFile)
 		p := b.pathsFor(rt)
 		return b.rootfsCmdVars(rt, up.LaunchEnv(), p.dbPath, "r1", filepath.Join(p.dataDir, CmdRunDirName, "r1"))
+	},
+	// R1a: the release's composer, over the instance's files as ReleaseEnv
+	// reads them for the run role.
+	"release": func(t *testing.T, envFile string) map[string]string {
+		b, _ := newRootfsBackend(t)
+		rt := rootfsRoute(b)
+		writeInstanceEnv(t, b, rt, envFile)
+		vars, err := b.ReleaseEnv(context.Background(), rt)
+		if err != nil {
+			t.Fatalf("ReleaseEnv: %v", err)
+		}
+		return vars
 	},
 }
 

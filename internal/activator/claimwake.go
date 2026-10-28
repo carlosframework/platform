@@ -169,9 +169,14 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	// (zero-downtime spec §7.4). As doWake does, no new wake starts until
 	// the sweep proves it, and a stray legacy sidecar refuses it the same
 	// way.
+	// A release command's record another entry left (Group R, INV-R1)
+	// holds the host the same way.
 	a.mu.Lock()
 	_, unproven := a.unprovenWakes[e.host]
 	unproven = unproven || len(a.straySidecars[e.host]) > 0
+	if op := a.releaseOps[e.host]; op != nil && op.owner != e {
+		unproven = true
+	}
 	a.mu.Unlock()
 	if unproven {
 		return nil, fmt.Errorf("%s: refusing to wake: %w", e.host, errWakeUnproven)

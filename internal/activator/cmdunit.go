@@ -360,7 +360,17 @@ func (s *cmdStream) copy(c net.Conn) {
 	defer close(s.copied)
 	defer c.Close()
 	_, _ = io.Copy(s.w, c)
+	// A writer that splits lines (a release's, releaseStream) is told the
+	// stream has ended, so a last line with no newline still reaches it.
+	// A run's writers have no such method and are as they were.
+	if e, ok := s.w.(streamEnder); ok {
+		e.endStream()
+	}
 }
+
+// streamEnder is a cmd stream's writer that wants to know its stream has
+// ended (releaseStream).
+type streamEnder interface{ endStream() }
 
 // cmdAcceptGrace is how long Drain waits for a connection still queued in
 // the listener's backlog. A var so tests can shrink it.

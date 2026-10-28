@@ -36,6 +36,13 @@ const (
 func reasonWord(text string) string {
 	t := strings.ToLower(text)
 	switch {
+	// A release command's failure (rootfs apps Plan 3, Group R) first:
+	// its text names the build's exit ("exited") and could name staging,
+	// and neither is why it failed [pf R2.7].
+	case strings.HasPrefix(t, "release timed out"):
+		return status.ReasonReleaseTimeout
+	case strings.HasPrefix(t, "release"):
+		return status.ReasonRelease
 	case strings.Contains(t, "reused"):
 		return status.ReasonReused
 	case strings.Contains(t, "staging"), strings.Contains(t, "staged"), strings.Contains(t, "digest"):

@@ -690,16 +690,19 @@ func (a *Service) reapExited(e *actEntry, m *genMember) {
 // its child, or a worker's host cgroup, empty), and every run of the
 // instance is proven stopped, its unit stopped and its cgroup empty
 // (settleCmds; run spec §5.3, merge ruling M1). A run writes the database
-// as the serving process does, so it is held to the same rule. It runs
+// as the serving process does, so it is held to the same rule, and so is a
+// release command: no record of the host may be open, running or not
+// proven stopped (Group R, [pf R1.11]; finishStop asks it too). It runs
 // without a.mu held; genTerminated may take DeadlineControl, and a run's
 // settle up to cmdStopBound.
 func (a *Service) releasable(e *actEntry) bool {
 	a.mu.Lock()
 	members, strays, restoring := len(e.ops.members), len(a.straySidecars[e.host]), e.ops.restoring
 	resizing := e.ops.resizing
+	releasing := a.releaseOps[e.host] != nil
 	rt, g, p := e.route, e.gen, e.proc
 	a.mu.Unlock()
-	if members > 0 || strays > 0 || restoring || resizing {
+	if members > 0 || strays > 0 || restoring || resizing || releasing {
 		return false
 	}
 	return a.genTerminated(rt, g, p) && a.settleCmds(e)

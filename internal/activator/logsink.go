@@ -137,6 +137,19 @@ func memberSafeWakeReason(err error) string {
 		// N1).
 		err = ErrFenced
 	}
+	if errors.Is(err, errReleaseUnproven) || errors.Is(err, errReleaseOpen) {
+		// A wake refused while the host's release command is running or
+		// not proven stopped, or whose own release could not be proven
+		// stopped (Group R, pf R0.9): the platform holds the host until
+		// its own proof holds, and it reopens by itself. The fence's
+		// existing text; the unit detail is the operator's.
+		err = ErrFenced
+	}
+	var rerr *ReleaseError
+	if errors.As(err, &rerr) {
+		// The build's release command failed (RFS-3-C05 to C07), whole.
+		return "wake failed: " + rerr.Error()
+	}
 	if errors.Is(err, errRootfsReplicaMissing) {
 		// A rootfs row that has served, with no database and no replica
 		// (Plan 3 Task 7): RFS-3-C15, whole.

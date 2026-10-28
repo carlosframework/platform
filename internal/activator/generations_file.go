@@ -112,7 +112,8 @@ func (a *Service) dropPendingGenerationLocked(k pendingGeneration) {
 // generationsSnapshotLocked is what the generations file should say now: for
 // every entry (waking, awake, mid-swap, mid-respawn or stopping, since its
 // processes may still run) what entryGenerationsLocked names, the build of
-// every retained failed wake (unprovenWakes), and every pending build, each
+// every retained failed wake (unprovenWakes), every pending build, and the
+// build of every release command's record (releaseOps), each
 // listed under its host by version when the version is a valid version name,
 // and by staged path (made absolute) when it has one. A build with neither
 // names nothing root could restage or sweep. Each host's lists are sorted and
@@ -154,6 +155,12 @@ func (a *Service) generationsSnapshotLocked() release.Generations {
 	}
 	for _, pb := range a.genPending {
 		add(pb.host, pb.id)
+	}
+	// A release command's build, from its admission until its unit is
+	// proven gone, whatever its owner (Group R): its record may outlive
+	// the entry that started it.
+	for host, op := range a.releaseOps {
+		add(host, op.build)
 	}
 	return release.Generations{Hosts: sortedLists(hosts), Paths: sortedLists(paths)}
 }

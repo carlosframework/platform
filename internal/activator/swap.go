@@ -222,6 +222,14 @@ const (
 //     the build it replaced at once (its veto switch names this sentinel
 //     before the NoOwnership case), since nothing of the attempt ran.
 //
+// The release's gates (rootfs apps Plan 3, Group R, R2) are NoOwnership
+// too: an open release record of the host (errReleaseOpen, INV-R4), an
+// overlap whose build needs a release without this attempt's proven pass
+// (errReleaseNotPassed, INV-R5), and a release refused for a route its
+// plan turned off (errReleaseTurnedOff). Each refuses before anything of
+// the build runs, at the admission or at the exec, so a refusal that
+// surfaces from inside the spawn is abandonment, never the build's failure.
+//
 // errSwapStopped (the barrier's cancel, from memberCurrentLocked) is
 // NoOwnership too: the entry is stopping, so nothing may spawn for it.
 // classifyStep reads it as stepCancelled before it asks this.
@@ -246,7 +254,8 @@ func verdictOf(err error) gateVerdict {
 		errors.Is(err, errUnitNoGens), errors.Is(err, errSwapNoGens), errors.Is(err, instancectl.ErrStagedExe),
 		errors.Is(err, instancectl.ErrStagedImage), errors.Is(err, errRootfsRefused),
 		errors.Is(err, errRootfsBinaryLaunch), errors.Is(err, errNoRootfsControl),
-		errors.Is(err, errBuildStateUnwritten), errors.Is(err, errOwnershipRefused):
+		errors.Is(err, errBuildStateUnwritten), errors.Is(err, errOwnershipRefused),
+		errors.Is(err, errReleaseOpen), errors.Is(err, errReleaseNotPassed), errors.Is(err, errReleaseTurnedOff):
 		return gateNoOwnership
 	}
 	return gateProceed
@@ -305,6 +314,16 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 	if newest == nil {
 		return abandon(errSwapSuperseded)
 	}
+	// INV-R4: an open release record (running, or its unit not proven
+	// stopped) blocks every transition of the host, whatever the mode and
+	// the cause, before anything reads the build or decides whether it
+	// needs a release [pf R2.1]. A binary row never has one.
+	a.mu.Lock()
+	open := a.releaseOps[at.Host] != nil
+	a.mu.Unlock()
+	if open {
+		return abandon(errReleaseOpen)
+	}
 	switch at.Mode {
 	case ModeOverlap:
 		if a.foreignRow(at.Host) {
@@ -317,7 +336,16 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 			res.Mode = ModeHold
 			return res
 		}
-		res := a.swapOverlap(ctx, gb, at, newest)
+		// A rootfs build that declares release runs it from the new image,
+		// under the incumbent's lease, before the swap is admitted (Group R,
+		// R2). The swap is admitted only on that attempt's proven pass.
+		pass, due, res, ok := a.releaseBeforeSwap(ctx, at, newest)
+		if ok {
+			res = a.swapOverlap(ctx, gb, at, newest, pass, due)
+			// A passed release is a process of the build that ran (against
+			// the instance's database), whatever ends the swap after it.
+			res.Executed = res.Executed || pass != nil
+		}
 		res.Mode = ModeOverlap
 		return res
 	case ModeHold:
@@ -414,7 +442,13 @@ func (a *Service) spawnSuccessor(ctx context.Context, gb SwapBackend, e *actEntr
 // leaveSet restores a raised parent when the last member leaves. Nothing
 // here blocks under a.mu except GenSwitched, which plan 1's lock contract
 // puts in the same critical section as e.gen.
-func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, newest func(string) uint64) (out SwapResult) {
+//
+// pass and due are releaseBeforeSwap's: due is whether the attempt's build
+// needed a release, and pass is its proven pass. Both the admission and
+// the exec gate refuse while any release record of the host is open, and,
+// when a release was due, unless pass is this attempt's for this build
+// (INV-R4, INV-R5). No release runs here.
+func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, newest func(string) uint64, pass *releasePass, due bool) (out SwapResult) {
 	// The execution evidence (SwapResult.Executed): the backend returned a
 	// successor process, or its error says the build may have run
 	// (startMayHaveRun), whatever ends the attempt after that.
@@ -490,6 +524,9 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		// than starting a unit (switchPendingLocked).
 		if cmdStartInFlightLocked(e) {
 			return errSwapBusy
+		}
+		if err := a.releaseAdmitsSwapLocked(at, m.gen, pass, due); err != nil {
+			return err
 		}
 		a.addMemberLocked(e, m)
 		// The successor starts from the size column the size pass last
@@ -570,7 +607,10 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	gate := func() error {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		return a.memberCurrentLocked(e, m, mctx, at, newest)
+		if err := a.memberCurrentLocked(e, m, mctx, at, newest); err != nil {
+			return err
+		}
+		return a.releaseAdmitsSwapLocked(at, m.gen, pass, due)
 	}
 	if err := a.admit(ctx, work, gate); err != nil {
 		a.dropMember(e, m) // restores the raised parent (leaveSet)

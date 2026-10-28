@@ -50,8 +50,8 @@ var (
 // plan3GroupsStarted and plan3GroupsLanded: "R" and "W" (and "A" in
 // landed), each added by the task the file comment names.
 var (
-	plan3GroupsStarted = []string{}
-	plan3GroupsLanded  = []string{"A"}
+	plan3GroupsStarted = []string{"R"}
+	plan3GroupsLanded  = []string{"A", "R"}
 )
 
 // The release and the worker machinery, by declared name (plan Task 1).
@@ -206,7 +206,7 @@ func TestPlan3MachineryInventory(t *testing.T) {
 	if len(sources) < 50 {
 		t.Fatalf("found %d sources in internal/activator: the inventory reads the wrong directory", len(sources))
 	}
-	problems, seen := plan3InventoryProblems(t, sources)
+	problems, seen := plan3InventoryProblems(t, sources, plan3GroupStarted)
 	for _, p := range problems {
 		t.Error(p)
 	}
@@ -220,9 +220,12 @@ func TestPlan3MachineryInventory(t *testing.T) {
 }
 
 // The fixture's comment lists what the inventory must refuse and what it
-// must pass: exactly the five refusals below.
+// must pass: exactly the five refusals below. It is judged as on main
+// before R or W started (Group A alone), so a group starting never takes
+// a refusal away from the check.
 func TestPlan3MachineryInventoryFixture(t *testing.T) {
-	problems, _ := plan3InventoryProblems(t, []string{filepath.Join("testdata", "plan3_inventory", "added.go")})
+	onlyA := func(g string) bool { return g == "A" }
+	problems, _ := plan3InventoryProblems(t, []string{filepath.Join("testdata", "plan3_inventory", "added.go")}, onlyA)
 	want := []string{"func runRelease: release machinery before group R has started",
 		"type rootfsWorkerState: worker machinery before group W has started",
 		"method Service.StartRootfsWorker: worker machinery before group W has started",
@@ -238,9 +241,10 @@ func TestPlan3MachineryInventoryFixture(t *testing.T) {
 	}
 }
 
-// plan3InventoryProblems judges every declaration in sources, and reports
-// which baseline keys it saw.
-func plan3InventoryProblems(t *testing.T, sources []string) (problems []string, seen map[string]bool) {
+// plan3InventoryProblems judges every declaration in sources, with started
+// answering which groups have started, and reports which baseline keys it
+// saw.
+func plan3InventoryProblems(t *testing.T, sources []string, started func(string) bool) (problems []string, seen map[string]bool) {
 	t.Helper()
 	seen = map[string]bool{}
 	fset := token.NewFileSet()
@@ -256,10 +260,10 @@ func plan3InventoryProblems(t *testing.T, sources []string) (problems []string, 
 				continue
 			}
 			at := fset.Position(d.pos).String() + ": " + key + ": "
-			if plan3Match(plan3ReleaseInventory, d.name) != "" && !plan3GroupStarted("R") {
+			if plan3Match(plan3ReleaseInventory, d.name) != "" && !started("R") {
 				problems = append(problems, at+"release machinery before group R has started")
 			}
-			if plan3Match(plan3WorkerInventory, d.name) != "" && !plan3GroupStarted("W") {
+			if plan3Match(plan3WorkerInventory, d.name) != "" && !started("W") {
 				problems = append(problems, at+"worker machinery before group W has started")
 			}
 		}

@@ -19,14 +19,19 @@ package activator
 // and proof names the rootfs unit. /sweep is the real handler over the
 // same fake; stuck makes a unit's stop fail (a unit that will not stop),
 // and cmdStatus makes /cmd answer a chosen status before the handler.
+// Group R (R1a) adds a unit's SubState, Result, ExecMainStatus and
+// ExecMainCode (a started unit reads active/running until finish), the
+// capture of every POST /cmd, and a stager declaring chosen processes.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -51,6 +56,15 @@ import (
 type harnessUnit struct {
 	active bool
 	inv    string
+	// sub, result, status and code are SubState, Result, ExecMainStatus
+	// and ExecMainCode (R1a): "running" from a start, set by finish.
+	sub, result, status, code string
+}
+
+// harnessCmd is one POST /cmd as the agent sent it (R1a, after 6c6f8607's).
+type harnessCmd struct {
+	query url.Values
+	body  []byte
 }
 
 type rootfsCtlHarness struct {
@@ -69,6 +83,9 @@ type rootfsCtlHarness struct {
 	cmdStatus int
 	onStart   func(unit string)
 	requests  []string // "METHOD /path" of every request the agent sent
+	// cmds is every POST /cmd the agent sent, its query and body, before
+	// the front answered or handed it on.
+	cmds []harnessCmd
 }
 
 // newRootfsCtlHarness builds the harness for acme/shop's
@@ -160,9 +177,18 @@ func newRootfsCtlHarness(t *testing.T) *rootfsCtlHarness {
 		}, DisableKeepAlives: true},
 	}
 	fs := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isCmd := r.Method == http.MethodPost && r.URL.Path == "/cmd"
+		var body []byte
+		if isCmd {
+			body, _ = io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
 		h.mu.Lock()
 		status := h.cmdStatus
 		h.requests = append(h.requests, r.Method+" "+r.URL.Path)
+		if isCmd {
+			h.cmds = append(h.cmds, harnessCmd{query: r.URL.Query(), body: body})
+		}
 		h.mu.Unlock()
 		if status != 0 && r.Method == http.MethodPost && r.URL.Path == "/cmd" {
 			http.Error(w, "not starting the cmd unit: refused by the test", status)
@@ -195,6 +221,13 @@ func newRootfsCtlHarness(t *testing.T) *rootfsCtlHarness {
 // manifest sibling naming it.
 func stageRootfsForBox(t *testing.T, b *ExecBackend, ver string) {
 	t.Helper()
+	stageRootfsWithProcesses(t, b, ver, map[string]release.Process{release.ProcessWeb: {Command: []string{"/app/serve"}, WorkingDir: "/app"}})
+}
+
+// stageRootfsWithProcesses is stageRootfsForBox with the manifest declaring
+// procs (R1a: a release process beside web), and names the staged build.
+func stageRootfsWithProcesses(t *testing.T, b *ExecBackend, ver string, procs map[string]release.Process) release.StagedIdentity {
+	t.Helper()
 	body := []byte("squashfs image of shop " + ver)
 	if err := release.StageArtifact(b.OptDir, rootfsTestAcct, ver, rootfsTestApp, body); err != nil {
 		t.Fatal(err)
@@ -202,7 +235,7 @@ func stageRootfsForBox(t *testing.T, b *ExecBackend, ver string) {
 	sum := sha256.Sum256(body)
 	m := release.Manifest{Schema: 1, App: rootfsTestApp, Version: ver, Kind: release.KindRootfs,
 		Artifacts: map[string]release.Artifact{"rootfs-" + release.BoxPlatform(): {File: release.RootfsArtifactFile, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(body))}},
-		Processes: map[string]release.Process{release.ProcessWeb: {Command: []string{"/app/serve"}, WorkingDir: "/app"}}}
+		Processes: procs}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
@@ -210,6 +243,7 @@ func stageRootfsForBox(t *testing.T, b *ExecBackend, ver string) {
 	if err := release.StageManifest(b.OptDir, rootfsTestAcct, ver, rootfsTestApp, raw); err != nil {
 		t.Fatal(err)
 	}
+	return release.StagedIdentity{Version: ver, StagedPath: release.VersionPath(b.OptDir, rootfsTestAcct, ver, rootfsTestApp), Digest: hex.EncodeToString(sum[:])}
 }
 
 // runProbes runs the control service's probes, as its probe loop does at
@@ -359,7 +393,7 @@ func (h *rootfsCtlHarness) systemctl(_ context.Context, args ...string) (string,
 	switch args[0] {
 	case "start":
 		h.seq++
-		h.units[last] = &harnessUnit{active: true, inv: fmt.Sprintf("%032x", h.seq)}
+		h.units[last] = &harnessUnit{active: true, inv: fmt.Sprintf("%032x", h.seq), sub: "running"}
 		h.setPopulatedLocked(last, true)
 		if f := h.onStart; f != nil {
 			hook = func() { f(last) }
@@ -371,6 +405,7 @@ func (h *rootfsCtlHarness) systemctl(_ context.Context, args ...string) (string,
 		}
 		if u := h.units[last]; u != nil {
 			u.active = false
+			u.sub = "dead"
 			h.setPopulatedLocked(last, false)
 		}
 		return "", nil
@@ -444,8 +479,12 @@ func (h *rootfsCtlHarness) propsLocked(unit string) map[string]string {
 	m["ActiveState"] = "inactive"
 	if u := h.units[unit]; u != nil {
 		m["InvocationID"] = u.inv
-		if u.active {
+		m["SubState"], m["Result"], m["ExecMainStatus"], m["ExecMainCode"] = u.sub, u.result, u.status, u.code
+		switch {
+		case u.active:
 			m["ActiveState"] = "active"
+		case u.result != "" && u.result != "success":
+			m["ActiveState"] = "failed"
 		}
 	}
 	m["ControlGroup"] = h.controlGroupLocked(unit)
@@ -491,4 +530,48 @@ func (h *rootfsCtlHarness) launchFiles() []string {
 		}
 	}
 	return out
+}
+
+// finish makes unit's main process exit with ExecMainCode code and
+// ExecMainStatus status, as the oneshot rootfs cmd unit (RemainAfterExit)
+// reads after it: a clean exit is active/exited with Result success; any
+// other is failed with Result exit-code, signal or core-dump. Its cgroup
+// is left as it is (setPopulatedLocked).
+func (h *rootfsCtlHarness) finish(unit, code, status string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	u := h.units[unit]
+	if u == nil {
+		h.t.Errorf("finish: %s was never started", unit)
+		return
+	}
+	u.code, u.status = code, status
+	if code == "1" && status == "0" {
+		u.active, u.sub, u.result = true, "exited", "success"
+		return
+	}
+	u.active, u.sub = false, "failed"
+	switch code {
+	case "2":
+		u.result = "signal"
+	case "3":
+		u.result = "core-dump"
+	default:
+		u.result = "exit-code"
+	}
+}
+
+// cmdRequests is a copy of every POST /cmd the agent sent.
+func (h *rootfsCtlHarness) cmdRequests() []harnessCmd {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]harnessCmd(nil), h.cmds...)
+}
+
+// setStuck makes unit's stop fail (stuck) or succeed, leaving its state
+// and invocation as they are.
+func (h *rootfsCtlHarness) setStuck(unit string, stuck bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stuck[unit] = stuck
 }

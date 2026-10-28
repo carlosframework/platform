@@ -37,6 +37,10 @@ var reasons = map[string]string{
 	"exit":    "it exited before it was ready",
 	"staging": "the copy on the box did not match the release",
 	"reused":  "this version name was shipped twice with different content, so ship it under a new name",
+	// Rootfs apps Plan 3, Group R: a build whose release command failed,
+	// and one whose release command ran past its timeout.
+	"release":         "its release command failed",                 // RFS-3-C01
+	"release-timeout": "its release command did not finish in time", // RFS-3-C02
 }
 
 const reasonUnknown = "it failed (%s)"
@@ -81,6 +85,20 @@ const (
 // same deck: an always-on rootfs instance whose process exited or lost its
 // lease, filled with the delay before it is started again.
 const EventResidentExited = "instance exited. starting it again in %s" // RFS-3-C11
+
+// The release command's events (rootfs apps Plan 3, Group R), approved in
+// the same deck: a rootfs build's release process (a database migration)
+// run on this box from the new image before the build serves. Each is
+// filled with the build first. C05 to C07 are also ReleaseError's text,
+// the reason a failed wake or swap carries.
+const (
+	EventReleaseStarted   = "running the release command of build %s"                                                                                      // RFS-3-C03
+	EventReleaseDone      = "the release command of build %s finished in %s"                                                                               // RFS-3-C04
+	EventReleaseFailed    = "the release command of build %s exited with status %d"                                                                        // RFS-3-C05
+	EventReleaseSignal    = "the release command of build %s was ended by signal %s"                                                                       // RFS-3-C06
+	EventReleaseTimedOut  = "the release command of build %s did not finish within %s, so it was stopped"                                                  // RFS-3-C07
+	EventReleaseLeaseLost = "the release command of build %s was stopped because this box no longer holds the instance. it runs again on the next attempt" // RFS-3-C29
+)
 
 // States: the REASON column of `carlos instances list` (spec §9.1).
 const (

@@ -178,11 +178,14 @@ func (a *Service) fenceAndStop(ctx context.Context, host string, generation uint
 		e := a.entries[host]
 		if e == nil {
 			outcome := a.stopHistory[host]
+			// A release command's record that outlived its entry (Group R,
+			// INV-R1): its unit may still write the database.
+			releasing := a.releaseOps[host] != nil
 			a.mu.Unlock()
 			if ctx.Err() != nil || !time.Now().Before(deadline) {
 				return nil, ErrStopUnproven
 			}
-			if !outcome.complete() {
+			if releasing || !outcome.complete() {
 				return nil, ErrStopUnproven
 			}
 			return &StopEvidence{host: host, generation: generation, observation: outcome}, nil
@@ -363,6 +366,13 @@ func (a *Service) cleanupFailedWake(ctx context.Context, e *actEntry, rt registr
 	// it may publish after the release marker the replica's close writes.
 	if e != nil {
 		a.stopFiles(e)
+	}
+	// A release of this wake whose unit is not proven stopped keeps the
+	// lease in its record (doWake hands it over first; this is the
+	// backstop) [pf R3.1]. Nothing of web starts after such a release, so
+	// there is nothing more here to prove or give back.
+	if a.oweWakeLeaseToRelease(e, w, lease) {
+		return
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 	defer cancel()

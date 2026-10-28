@@ -198,6 +198,12 @@ var rootfsCopyBuilt = []string{
 	// the override's help (internal/release/layoutintent.go) and a hand-run
 	// apply's refusal and warning (internal/host/systemapply.go)
 	"RFS-3-C30", "RFS-3-C31", "RFS-3-C32", "RFS-3-C33", "RFS-3-C34",
+	// Plan 3 Group R, R1b: the release command's events
+	// (internal/rolloutwords/words.go)
+	"RFS-3-C03", "RFS-3-C04", "RFS-3-C05", "RFS-3-C06", "RFS-3-C07", "RFS-3-C29",
+	// Plan 3 Group R, R2: the release's failure reasons
+	// (internal/rolloutwords/words.go)
+	"RFS-3-C01", "RFS-3-C02",
 	// Plan 4 Task 2: what the creating release says, and where a rootfs row
 	// may run (internal/console/rootfs.go)
 	"RFS-4-C01", "RFS-4-C02", "RFS-4-C05", "RFS-4-C06", "RFS-4-C07", "RFS-4-C08",

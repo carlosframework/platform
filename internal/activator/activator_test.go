@@ -37,6 +37,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
 
 	_ "modernc.org/sqlite"
@@ -528,6 +529,16 @@ type fakeBackend struct {
 	// repWrap, when set, wraps the replica each lease's Replicate hands
 	// back (Plan 3 Task 8: a replica with the lease's own loss signal).
 	repWrap func(*fakeRep) Rep
+
+	// Group R, R3 (rootfs_wake_release_test.go). processes answers the
+	// ProcessReader (nil: web alone) and processReads counts its reads.
+	// leaseWrap, when set, is the Lease each Acquire hands out in place of
+	// the plain fakeLease (a wake's lease with the lease's own signal), and
+	// acquireCtx, when set, sees each Acquire's context.
+	processes    func(registry.Route, release.StagedIdentity) (map[string]release.Process, error)
+	processReads int
+	leaseWrap    func(*fakeLease) Lease
+	acquireCtx   func(context.Context)
 }
 
 // Layout is fakeBackend's Classifier implementation, always present so
@@ -551,15 +562,22 @@ func (b *fakeBackend) events() []string {
 	return append([]string(nil), b.order...)
 }
 
-func (b *fakeBackend) Acquire(context.Context, registry.Route) (Lease, error) {
+func (b *fakeBackend) Acquire(ctx context.Context, _ registry.Route) (Lease, error) {
 	b.mu.Lock()
 	b.acquires++
 	err := b.acquireErr
 	rep := &fakeRep{b: b}
 	b.reps = append(b.reps, rep)
+	wrap, see := b.leaseWrap, b.acquireCtx
 	b.mu.Unlock()
+	if see != nil {
+		see(ctx)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if wrap != nil {
+		return wrap(&fakeLease{rep: rep, b: b}), nil
 	}
 	return &fakeLease{rep: rep, b: b}, nil
 }

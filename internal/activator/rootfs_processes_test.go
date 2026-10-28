@@ -276,6 +276,8 @@ func workersLine(host, build, names string) string {
 	return "activator: " + host + ": build " + build + " declares workers (" + names + "); this box does not run workers yet"
 }
 
+// releaseLine is D8's release line, which Group R removed (R3): a test
+// asserts it is never logged.
 func releaseLine(host, build string) string {
 	return "activator: " + host + ": build " + build + " declares a release process; this box does not run it yet, so the app's web command must prepare its own database"
 }
@@ -296,7 +298,11 @@ func onlyWebAsked(t *testing.T, ctl *stagedRootfsCtl) {
 	}
 }
 
-// D8. Not parallel: it captures the standard logger.
+// D8, as Group R leaves it: the workers a build declares are logged and
+// not run; its release process is run by every wake and swap site (R1 to
+// R3), so the hook no longer logs it [pf R1.17]. Here the release is the
+// row's good build's, not due, so nothing of it runs either. Not
+// parallel: it captures the standard logger.
 func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
 	t.Run("wake", func(t *testing.T) {
 		logs := captureLogLines(t)
@@ -305,9 +311,9 @@ func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
 			release.ProcessWeb: {Command: []string{"/app/serve"}}, "jobs": {Command: []string{"/app/jobs"}},
 			"mailer": {Command: []string{"/app/mail"}}, release.ProcessRelease: {Command: []string{"/app/migrate"}},
 		}, nil)
-		good := stagedRootfsIdentity(t, lb.eb, "v3")
 		ctl.setServe(serveVersions(t, lb.eb, lb.rt, 0, "v2"))
-		a, rt, evs := rootfsPlanned(t, lb, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good}, registry.RuntimeRootfsV1)
+		a, rt, evs := rootfsPlanned(t, lb, WakePlan{Boot: next, Mode: ModeOverlap}, registry.RuntimeRootfsV1)
+		rt.GoodVersion, rt.GoodDigest = next.Version, next.Digest
 		done, err := a.beginRequest(context.Background(), rt)
 		if err != nil {
 			t.Fatalf("the wake: %v; calls:\n%s", err, ctl.joined())
@@ -319,9 +325,7 @@ func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
 		if n := logs.count(workersLine(rt.Host, "v2", "jobs, mailer")); n != 1 {
 			t.Errorf("the workers line was logged %d times, want once; logs:\n%s", n, logs)
 		}
-		if n := logs.count(releaseLine(rt.Host, "v2")); n != 1 {
-			t.Errorf("the release line was logged %d times, want once; logs:\n%s", n, logs)
-		}
+		noReleaseLine(t, logs, rt.Host)
 		if !entryAwake(a, rt.Host) {
 			t.Fatal("the instance is not awake after its wake")
 		}
@@ -330,8 +334,12 @@ func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
 		logs := captureLogLines(t)
 		f, lb, ctl, at := rootfsSwapFixture(t, ModeOverlap)
 		// v2's manifest, the image the attempt names, declares jobs and
-		// release for this box.
+		// release for this box; v2 is the row's good build, so its release
+		// is not due.
 		writeDeclaredManifest(t, lb.eb, "v2", at.Digest, declaredProcs(), nil)
+		f.a.mu.Lock()
+		f.a.entries[f.host].route.GoodVersion, f.a.entries[f.host].route.GoodDigest = "v2", at.Digest
+		f.a.mu.Unlock()
 		ctl.setServe(serveVersions(t, lb.eb, lb.rt, 0, "v2"))
 		res := f.a.Swap(context.Background(), at, f.newest)
 		if res.Outcome != SwapDone {
@@ -345,9 +353,7 @@ func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
 		if n := logs.count(workersLine(f.host, "v2", "jobs")); n != 1 {
 			t.Errorf("the workers line was logged %d times, want once; logs:\n%s", n, logs)
 		}
-		if n := logs.count(releaseLine(f.host, "v2")); n != 1 {
-			t.Errorf("the release line was logged %d times, want once; logs:\n%s", n, logs)
-		}
+		noReleaseLine(t, logs, f.host)
 	})
 	t.Run("web only", func(t *testing.T) {
 		logs := captureLogLines(t)
@@ -363,32 +369,41 @@ func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
 	})
 	t.Run("refused read", func(t *testing.T) {
 		logs := captureLogLines(t)
-		lb, ctl := newRootfsLaunch(t, &fakeSwapBackend{fakeBackend: &fakeBackend{}})
-		// v2's manifest names another image's digest: root's fake starts
-		// web regardless, so the wake serves while the read is refused.
+		fb := &fakeSwapBackend{fakeBackend: &fakeBackend{}}
+		lb, ctl := newRootfsLaunch(t, fb)
+		// v2's manifest names another image's digest. Group R reads the
+		// declared processes of the build about to boot before the lease
+		// [pf R3.7]: the wake is refused there, and nothing is taken or
+		// started (it no longer serves with the read refused).
 		next := stageDeclared(t, lb.eb, "v2", declaredProcs(), func(m *release.Manifest) {
 			m.Artifacts[release.RootfsArtifactKey] = release.Artifact{File: release.RootfsArtifactFile, SHA256: strings.Repeat("ef", 32), Size: 1}
 		})
 		good := stagedRootfsIdentity(t, lb.eb, "v3")
 		ctl.setServe(serveVersions(t, lb.eb, lb.rt, 0, "v2"))
-		a, rt, evs := rootfsPlanned(t, lb, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good}, registry.RuntimeRootfsV1)
-		done, err := a.beginRequest(context.Background(), rt)
-		if err != nil {
-			t.Fatalf("the wake: %v; calls:\n%s", err, ctl.joined())
+		a, rt, _ := rootfsPlanned(t, lb, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good}, registry.RuntimeRootfsV1)
+		_, err := a.beginRequest(context.Background(), rt)
+		if !errors.Is(err, errRootfsNotAdmitted) || !strings.Contains(err.Error(), "the staged manifest names digest") {
+			t.Fatalf("the wake: %v, want the manifest's refusal before the lease; calls:\n%s", err, ctl.joined())
 		}
-		done()
-		evs.wait(t, GenHealthy)
-		onlyWebAsked(t, ctl)
-		if !entryAwake(a, rt.Host) {
-			t.Fatal("the instance is not awake after its wake")
+		if n := fb.acquireCount(); n != 0 {
+			t.Errorf("%d lease acquires for a refused read, want none", n)
 		}
-		if n := logs.matching("activator: "+rt.Host+": build v2", "declared processes"); n != 1 {
-			t.Errorf("the refused read was logged %d times, want once; logs:\n%s", n, logs)
+		if starts := ctl.started(); len(starts) != 0 {
+			t.Errorf("root was asked for %+v", starts)
 		}
 		if n := logs.matching(rt.Host, "declares"); n != 0 {
 			t.Errorf("a refused read still logged %d declared-process lines; logs:\n%s", n, logs)
 		}
 	})
+}
+
+// noReleaseLine fails t if the hook logged anything of a release process
+// for host: Group R runs it, so D8's line is gone [pf R1.17].
+func noReleaseLine(t *testing.T, logs *logLines, host string) {
+	t.Helper()
+	if n := logs.count(releaseLine(host, "v2")) + logs.matching(host, "declares a release process"); n != 0 {
+		t.Errorf("the release line was logged %d times, want none; logs:\n%s", n, logs)
+	}
 }
 
 // [Astra R1 4] Through the production composition: the Service's backend
@@ -424,9 +439,7 @@ func TestProcessesThroughTheProductionBackend(t *testing.T) {
 	if n := logs.count(workersLine(rt.Host, "v2", "jobs")); n != 1 {
 		t.Errorf("the workers line through the production backend: %d, want 1; logs:\n%s", n, logs)
 	}
-	if n := logs.count(releaseLine(rt.Host, "v2")); n != 1 {
-		t.Errorf("the release line through the production backend: %d, want 1; logs:\n%s", n, logs)
-	}
+	noReleaseLine(t, logs, rt.Host)
 	a.rootfsProcessesHook(context.Background(), nil, unit, g)
 	if n := logs.matching("activator: "+rt.Host+": build v2", "declared processes", "rootfs"); n != 1 {
 		t.Errorf("a unit-backed row's refused read: %d lines, want 1; logs:\n%s", n, logs)

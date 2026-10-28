@@ -7,6 +7,7 @@ package activator
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -67,6 +68,22 @@ func TestProductionBackendImplementsRootfsSeams(t *testing.T) {
 			}
 			return err
 		},
+		// R1a: both release methods refuse, and StartRelease hands back no
+		// unit, so nothing ran.
+		"ReleaseBackend": func() error {
+			r, ok := b.(ReleaseBackend)
+			if !ok {
+				t.Fatal("SplitBackend is not a ReleaseBackend")
+			}
+			if env, err := r.ReleaseEnv(context.Background(), unit); env != nil || !errors.Is(err, errNoRootfsControl) || !errors.Is(err, errRootfsRefused) {
+				t.Errorf("ReleaseEnv on a unit row = %v, %v; want a marked errNoRootfsControl", env, err)
+			}
+			u, err := r.StartRelease(context.Background(), unit, stagedRootfsIdentity(t, eb, "v2"), nil, io.Discard)
+			if u != nil {
+				t.Errorf("StartRelease on a unit row returned a unit")
+			}
+			return err
+		},
 	}
 	for name, refusal := range rows {
 		if err := refusal(); err == nil {
@@ -84,6 +101,9 @@ func TestProductionBackendImplementsRootfsSeams(t *testing.T) {
 	}
 	if err := rows["ProcessReader"](); !errors.Is(err, errNoRootfsControl) || !errors.Is(err, errRootfsRefused) {
 		t.Errorf("Processes on a unit row = %v, want a marked errNoRootfsControl", err)
+	}
+	if err := rows["ReleaseBackend"](); !errors.Is(err, errNoRootfsControl) || !errors.Is(err, errRootfsRefused) {
+		t.Errorf("StartRelease on a unit row = %v, want a marked errNoRootfsControl", err)
 	}
 	// An exec row is forwarded: the exec side's own answers.
 	if err := b.(rootfsStartable).rootfsStartable(context.Background(), rootfsRoute(eb)); err != nil {

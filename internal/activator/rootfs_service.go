@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/rolloutwords"
+	"github.com/carlosframework/platform/internal/runs"
 )
 
 // errRuntimeUnknown refuses a row whose runtime this agent does not know
@@ -51,6 +52,21 @@ func firstWakeBudgetFor(rt registry.Route) time.Duration {
 		return healthBoundFor(rt) + firstWakeKillReserve
 	}
 	return firstWakeBudget
+}
+
+// wakeBaseCeiling is a wake's ceiling for a binary row: wake() ends its
+// context after it, whatever is left to do.
+const wakeBaseCeiling = 5 * time.Minute
+
+// wakeCeilingFor is how long one wake of rt may take in all (wake()'s
+// context) [pf R3.5]: wakeBaseCeiling, and for a rootfs row the longest a
+// release may run (runs.MaxTimeout, which caps releaseTimeout) on top, so
+// a migration inside a wake ends at its own timeout, never at the wake's.
+func wakeCeilingFor(rt registry.Route) time.Duration {
+	if rt.Rootfs() {
+		return wakeBaseCeiling + runs.MaxTimeout
+	}
+	return wakeBaseCeiling
 }
 
 // The admission refusals (Plan 3 Task 7, INV-3), each asked before the
@@ -440,11 +456,17 @@ func retryAfterSeconds(d time.Duration) int {
 // has (errLeaseHeld) and refused config (errConfigRefused) are refusals
 // through verdictOf once doWake has marked them for the row's runtime
 // (markOwnershipRefusal); their retry pacing is residentOwnerWait's, never
-// a failure. Group R extends it through classifyRelease.
+// a failure. A release command's own result (Group R: a *ReleaseError or
+// one of the release's sentinels, isReleaseResult) counts only when
+// classifyRelease reads it as the build's failure (a *ReleaseError): an
+// unproven unit holds the host as errWakeUnproven does, and a lease end, a
+// vanished unit or one with no exit recorded is not the build's (INV-R3).
 func residentFailure(err error) bool {
 	switch {
 	case err == nil:
 		return false
+	case isReleaseResult(err):
+		return classifyRelease(err, false) == releaseFailed
 	case errors.Is(err, ErrFenced), errors.Is(err, errShuttingDown), errors.Is(err, context.Canceled),
 		errors.Is(err, errSwapBusy), errors.Is(err, errWakeUnproven):
 		return false
@@ -539,13 +561,17 @@ func (a *Service) residentJitterLocked() float64 {
 
 // residentHeldLocked reports why host may not start now beside what the
 // backoff says: a fence, a live entry, or an uncertainty latch (a failed
-// wake or a legacy sidecar not proven stopped; Group R adds its release
-// record), or its plan turned it off. The caller holds a.mu.
+// wake or a legacy sidecar not proven stopped, or a release command's
+// record in any state, Group R), or its plan turned it off. The caller
+// holds a.mu.
 func (a *Service) residentHeldLocked(rt registry.Route) bool {
 	if a.fences[rt.Host] != 0 || a.entries[rt.Host] != nil {
 		return true
 	}
 	if _, latched := a.unprovenWakes[rt.Host]; latched || len(a.straySidecars[rt.Host]) > 0 {
+		return true
+	}
+	if a.releaseOps[rt.Host] != nil {
 		return true
 	}
 	return a.disabled(rt)

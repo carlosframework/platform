@@ -50,6 +50,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -366,6 +367,29 @@ func (b *SplitBackend) Processes(rt registry.Route, id release.StagedIdentity) (
 	if rt.Backing != registry.BackingUnit {
 		if r, ok := b.Exec.(ProcessReader); ok {
 			return r.Processes(rt, id)
+		}
+	}
+	return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoRootfsControl))
+}
+
+// ReleaseEnv forwards a release's environment (Group R) to the exec side.
+// A unit-backed row, or an exec side without the release, is refused as
+// Processes refuses it.
+func (b *SplitBackend) ReleaseEnv(ctx context.Context, rt registry.Route) (map[string]string, error) {
+	if rt.Backing != registry.BackingUnit {
+		if r, ok := b.Exec.(ReleaseBackend); ok {
+			return r.ReleaseEnv(ctx, rt)
+		}
+	}
+	return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoRootfsControl))
+}
+
+// StartRelease forwards a release's start (Group R) to the exec side,
+// refused like ReleaseEnv: no unit is returned, so nothing ran.
+func (b *SplitBackend) StartRelease(ctx context.Context, rt registry.Route, id release.StagedIdentity, env map[string]string, out io.Writer) (CmdUnit, error) {
+	if rt.Backing != registry.BackingUnit {
+		if r, ok := b.Exec.(ReleaseBackend); ok {
+			return r.StartRelease(ctx, rt, id, env, out)
 		}
 	}
 	return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoRootfsControl))

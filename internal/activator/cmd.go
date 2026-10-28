@@ -497,7 +497,10 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 		a.mu.Unlock()
 		release()
 		return nil, ErrCmdNotInstance
-	case cmdBusyLocked(e):
+	case cmdBusyLocked(e), a.releaseOps[rt.Host] != nil:
+		// A release command of the host, running or not proven stopped,
+		// holds its cmd unit as a run does (Group R, INV-R1): the record is
+		// asked, never an entry field.
 		a.mu.Unlock()
 		release()
 		return nil, ErrCmdBusy

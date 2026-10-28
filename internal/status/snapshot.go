@@ -443,6 +443,11 @@ const (
 	ReasonExit    = "exit"
 	ReasonStaging = "staging"
 	ReasonReused  = "reused"
+	// ReasonRelease and ReasonReleaseTimeout (rootfs apps Plan 3, Group
+	// R): a build whose release command exited non-zero or by a signal,
+	// and one that ran past its timeout.
+	ReasonRelease        = "release"
+	ReasonReleaseTimeout = "release-timeout"
 )
 
 // ProofWait is a host this box is holding on its current build because its

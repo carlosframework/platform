@@ -181,14 +181,16 @@ func TestRootfsAdmissionWaitsForTheStartupProof(t *testing.T) {
 	if release.BoxPlatform() != "linux-arm64" {
 		// Root stages rootfs images for linux-arm64 alone (a rootfs
 		// manifest carries only release.RootfsArtifactKey), so on this
-		// box root refuses the image itself (ErrStagedImage): after the
-		// admission, the lease and the restore, at root's /start of the
-		// generation. On a linux-arm64 box the wake serves (below).
-		if !errors.Is(err, instancectl.ErrStagedImage) {
-			t.Fatalf("after a clean sweep on %s: %v, want root's staged-image refusal", release.BoxPlatform(), err)
+		// box the staged manifest names no image for it: after the
+		// admission, the lease and the restore, the wake's release
+		// decision reads the declared processes (Group R, R3) and refuses
+		// there, before root's /start. On a linux-arm64 box the wake
+		// serves (below).
+		if !errors.Is(err, errRootfsRefused) || !strings.Contains(err.Error(), "a rootfs release carries one artifact") {
+			t.Fatalf("after a clean sweep on %s: %v, want the staged manifest's refusal", release.BoxPlatform(), err)
 		}
-		if acq, res := hb2.counts(); acq != 1 || res != 1 || h.requested("POST /start") != 1 {
-			t.Fatalf("acquires %d, restores %d, /start asked %d times: the admission did not open", acq, res, h.requested("POST /start"))
+		if acq, res := hb2.counts(); acq != 1 || res != 1 || h.requested("POST /start") != 0 {
+			t.Fatalf("acquires %d, restores %d, /start asked %d times: the admission did not open, or the start ran", acq, res, h.requested("POST /start"))
 		}
 		return
 	}

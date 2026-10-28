@@ -824,6 +824,15 @@ func (l *execLease) RetryRelease(ctx context.Context) error { return l.held.Retr
 // spent handle or a poisoned one.
 func (l *execLease) Err() error { return l.held.Err() }
 
+// SafeUntil is the held lease's safety deadline while ownership holds, and
+// the loss once a renewal has failed (lease.Held.SafeUntil). A release run
+// under a wake's lease (Group R, leaseWatch) is stopped ahead of it.
+func (l *execLease) SafeUntil() (time.Time, error) { return l.held.SafeUntil() }
+
+// Lost closes when the held lease's renewal fails or its safety deadline
+// passes (lease.Held.Lost).
+func (l *execLease) Lost() <-chan struct{} { return l.held.Lost() }
+
 // Restore puts the row's database in place for a wake. A row whose seed is
 // placeable (ready, swapped or placed) or committed goes through the seed
 // fallback (seedplace.go), which never reports fresh; every other row
