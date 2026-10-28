@@ -367,14 +367,26 @@ type usageSweep struct {
 // sweep and nothing else is still a covered day, exactly as before this
 // function existed, even though the bytes themselves are read again by
 // foldStorageAndCensus.
-func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usageAttribution) (*usageSweep, error) {
-	metricsBoxes, err := s.cfg.Releases.ListDirs(ctx, metricsBoxesPrefix)
-	if err != nil {
-		return nil, fmt.Errorf("console: sweep usage: %w", err)
+//
+// Every read goes through st: the bucket itself for statementsPass (through
+// the settled-day cache's filling wrapper, usagedays.go), and for the
+// dashboard a concurrent reader over that cache (readEconomicsUsage). Which
+// keys it reads follows from the two box listings and the dates alone,
+// never from a body, which is what lets readConcurrently fetch them ahead.
+func (s *Server) sweepUsage(ctx context.Context, st release.Store, from, to time.Time, attrib *usageAttribution) (*usageSweep, error) {
+	var (
+		metricsBoxes, edgeBoxes []string
+		mErr, eErr              error
+	)
+	runConcurrently(
+		func() { metricsBoxes, mErr = st.ListDirs(ctx, metricsBoxesPrefix) },
+		func() { edgeBoxes, eErr = st.ListDirs(ctx, usage.EdgeBoxesPrefix) },
+	)
+	if mErr != nil {
+		return nil, fmt.Errorf("console: sweep usage: %w", mErr)
 	}
-	edgeBoxes, err := s.cfg.Releases.ListDirs(ctx, usage.EdgeBoxesPrefix)
-	if err != nil {
-		return nil, fmt.Errorf("console: sweep usage: %w", err)
+	if eErr != nil {
+		return nil, fmt.Errorf("console: sweep usage: %w", eErr)
 	}
 
 	sweep := &usageSweep{
@@ -418,7 +430,7 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usa
 
 		for _, boxPrefix := range metricsBoxes {
 			box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, metricsBoxesPrefix), "/")
-			raw, _, gerr := s.cfg.Releases.Get(ctx, metrics.DayKey(box, date))
+			raw, _, gerr := st.Get(ctx, metrics.DayKey(box, date))
 			if gerr != nil {
 				continue // missing = skip, uncovered by this box
 			}
@@ -482,7 +494,7 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usa
 
 		for _, boxPrefix := range edgeBoxes {
 			box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, usage.EdgeBoxesPrefix), "/")
-			raw, _, gerr := s.cfg.Releases.Get(ctx, usage.EdgeDayKey(box, date))
+			raw, _, gerr := st.Get(ctx, usage.EdgeDayKey(box, date))
 			if gerr != nil {
 				continue // missing = skip, uncovered by this box
 			}
@@ -520,7 +532,7 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usa
 		// its bytes are not accumulated: that needs statementsPass's
 		// ValidAccount guard and pass-scoped dedup logging. Missing = skip,
 		// uncovered by storage (metrics/edge may still have covered it).
-		if raw, _, gerr := s.cfg.Releases.Get(ctx, usage.StorageDayKey(date)); gerr == nil {
+		if raw, _, gerr := st.Get(ctx, usage.StorageDayKey(date)); gerr == nil {
 			var sd usage.StorageDay
 			if jerr := json.Unmarshal(raw, &sd); jerr == nil {
 				covered = true
@@ -559,8 +571,8 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, attrib *usa
 // badStorageKeys dedups a malformed storage-day key's log line at most once
 // per key for this ONE CALL — matching the pre-split pass-scoped behaviour,
 // since each of statementsPass and buildEconomicsView calls this exactly
-// once per invocation.
-func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, dst map[string]map[string]float64) error {
+// once per invocation. Its reads go through st, as sweepUsage's do.
+func (s *Server) foldStorageAndCensus(ctx context.Context, st release.Store, from, to time.Time, dst map[string]map[string]float64) error {
 	touch := func(acct string) map[string]float64 {
 		mm := dst[acct]
 		if mm == nil {
@@ -578,7 +590,7 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, d
 		y, mo, _ := d.Date()
 		daysInMonth := time.Date(y, mo+1, 0, 0, 0, 0, 0, time.UTC).Day()
 
-		if raw, _, gerr := s.cfg.Releases.Get(ctx, usage.StorageDayKey(date)); gerr == nil {
+		if raw, _, gerr := st.Get(ctx, usage.StorageDayKey(date)); gerr == nil {
 			var sd usage.StorageDay
 			if jerr := json.Unmarshal(raw, &sd); jerr != nil {
 				log.Printf("console: fold storage/census: parse %s: %v", usage.StorageDayKey(date), jerr)
@@ -613,7 +625,7 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, d
 
 		// Census does not gate coverage (sweepUsage's covered-day sources are
 		// metrics/edge/storage only) but still feeds app_months when present.
-		if raw, _, gerr := s.cfg.Releases.Get(ctx, usage.CensusDayKey(date)); gerr == nil {
+		if raw, _, gerr := st.Get(ctx, usage.CensusDayKey(date)); gerr == nil {
 			var cd usage.CensusDay
 			if jerr := json.Unmarshal(raw, &cd); jerr != nil {
 				log.Printf("console: fold storage/census: parse %s: %v", usage.CensusDayKey(date), jerr)
@@ -780,7 +792,27 @@ func hasDeviceTag(tags string) bool {
 //     statements are a create-OR-REPLACE snapshot of the whole month to
 //     date, not an append-only ledger, so there is no "as of" boundary to
 //     honor. Modelling-grade, matching every other meter this pass derives.
-func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[string]map[string]float64, error) {
+//
+// Its reads go through st (see sweepUsage); the registry half is
+// fleetMeterBoxes, so a caller reading concurrently asks the registry once.
+func (s *Server) fleetMeters(ctx context.Context, st release.Store, from, to time.Time) (map[string]map[string]float64, error) {
+	boxes, err := s.fleetMeterBoxes()
+	if err != nil {
+		return nil, err
+	}
+	return fleetMetersFrom(ctx, st, boxes, from, to), nil
+}
+
+// fleetMeterBox is one fleet box fleetMeters reads: its fleet and label,
+// the account it bills and whether it is a device.
+type fleetMeterBox struct {
+	fleet, label, acct string
+	device             bool
+}
+
+// fleetMeterBoxes is every box registered to every fleet, ALL statuses (see
+// fleetMeters), in fleet then label order.
+func (s *Server) fleetMeterBoxes() ([]fleetMeterBox, error) {
 	reg, err := s.openPassRegistry()
 	if err != nil {
 		return nil, fmt.Errorf("console: fleet meters: %w", err)
@@ -790,23 +822,33 @@ func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[strin
 		return nil, fmt.Errorf("console: fleet meters: %w", err)
 	}
 
-	type boxOwner struct {
-		acct   string
-		device bool
-	}
 	type boxKey struct{ fleet, label string }
-	boxes := map[boxKey]boxOwner{}
-
+	byKey := map[boxKey]fleetMeterBox{}
 	for _, f := range fleets {
 		fboxes, err := reg.ListFleetBoxes(f.Name)
 		if err != nil {
 			return nil, fmt.Errorf("console: fleet meters: list boxes %s: %w", f.Name, err)
 		}
 		for _, b := range fboxes {
-			boxes[boxKey{fleet: f.Name, label: b.Label}] = boxOwner{acct: f.Account, device: hasDeviceTag(b.Tags)}
+			byKey[boxKey{fleet: f.Name, label: b.Label}] = fleetMeterBox{fleet: f.Name, label: b.Label, acct: f.Account, device: hasDeviceTag(b.Tags)}
 		}
 	}
+	boxes := make([]fleetMeterBox, 0, len(byKey))
+	for _, b := range byKey {
+		boxes = append(boxes, b)
+	}
+	sort.Slice(boxes, func(i, j int) bool {
+		if boxes[i].fleet != boxes[j].fleet {
+			return boxes[i].fleet < boxes[j].fleet
+		}
+		return boxes[i].label < boxes[j].label
+	})
+	return boxes, nil
+}
 
+// fleetMetersFrom is fleetMeters's read over boxes: one Get per box per day
+// in [from, to], through st.
+func fleetMetersFrom(ctx context.Context, st release.Store, boxes []fleetMeterBox, from, to time.Time) map[string]map[string]float64 {
 	out := map[string]map[string]float64{}
 	touch := func(acct string) map[string]float64 {
 		mm := out[acct]
@@ -819,12 +861,12 @@ func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[strin
 
 	fromDay := from.UTC().Truncate(24 * time.Hour)
 	toDay := to.UTC().Truncate(24 * time.Hour)
-	for bk, owner := range boxes {
+	for _, bk := range boxes {
 		meter := usage.MeterFleetBoxHoursServer
-		if owner.device {
+		if bk.device {
 			meter = usage.MeterFleetBoxHoursDevice
 		}
-		fleetStore := release.NewPrefixStore(s.cfg.Releases, "fleets/"+bk.fleet+"/")
+		fleetStore := release.NewPrefixStore(st, "fleets/"+bk.fleet+"/")
 		for d := fromDay; !d.After(toDay); d = d.AddDate(0, 0, 1) {
 			date := usage.DayOf(d)
 			key := metrics.DayKey(bk.label, date)
@@ -838,10 +880,10 @@ func (s *Server) fleetMeters(ctx context.Context, from, to time.Time) (map[strin
 				jobFailed(ctx, fmt.Errorf("fleet meters: parse fleets/%s/%s: %w", bk.fleet, key, jerr))
 				continue
 			}
-			touch(owner.acct)[meter] += rollupPresenceHours(roll)
+			touch(bk.acct)[meter] += rollupPresenceHours(roll)
 		}
 	}
-	return out, nil
+	return out
 }
 
 // statementsPass folds the month's metrics, edge and storage days (plus
@@ -892,15 +934,20 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	month := usage.MonthOf(nowUTC)
 	monthStart := time.Date(y, mo, 1, 0, 0, 0, 0, time.UTC)
 
-	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC, attrib)
+	// The pass reads every day of the month from the bucket, as it always
+	// has, and leaves each settled day it read in the dashboard's day cache
+	// (usagedays.go): no read of its own is skipped or added, and the next
+	// cold dashboard view finds the month's settled days already held.
+	st := s.usageDayFiller(now)
+	sweep, err := s.sweepUsage(ctx, st, monthStart, nowUTC, attrib)
 	if err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}
 	meters := sweep.PerAccount // account -> meter -> value; folded into below
-	if err := s.foldStorageAndCensus(ctx, monthStart, nowUTC, meters); err != nil {
+	if err := s.foldStorageAndCensus(ctx, st, monthStart, nowUTC, meters); err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}
-	fleetMM, err := s.fleetMeters(ctx, monthStart, nowUTC)
+	fleetMM, err := s.fleetMeters(ctx, st, monthStart, nowUTC)
 	if err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}

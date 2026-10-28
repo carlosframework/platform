@@ -104,6 +104,7 @@ type prefetchStore struct {
 	mu      sync.Mutex
 	dry     bool
 	lists   map[string]listed
+	dirs    map[string]listed
 	mods    map[string]listedMod
 	asked   []string
 	pending map[string]*pendingGet
@@ -154,6 +155,23 @@ func (p *prefetchStore) List(ctx context.Context, prefix string) ([]string, erro
 		l = listed{keys: keys, err: err}
 		p.mu.Lock()
 		p.lists[prefix] = l
+		p.mu.Unlock()
+	}
+	return slices.Clone(l.keys), l.err
+}
+
+// ListDirs is List's twin for a reader that discovers its keys a level at
+// a time (the economics sweep's boxes): each prefix is listed once, by the
+// dry pass, and the real pass gets the same answer.
+func (p *prefetchStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	p.mu.Lock()
+	l, ok := p.dirs[prefix]
+	p.mu.Unlock()
+	if !ok {
+		dirs, err := p.Store.ListDirs(ctx, prefix)
+		l = listed{keys: dirs, err: err}
+		p.mu.Lock()
+		p.dirs[prefix] = l
 		p.mu.Unlock()
 	}
 	return slices.Clone(l.keys), l.err
@@ -299,7 +317,7 @@ func readConcurrently[T any](ctx context.Context, st release.Store, dryBody []by
 // readConcurrentlyStats is readConcurrently, and what it held.
 func readConcurrentlyStats[T any](ctx context.Context, st release.Store, dryBody []byte, limit func(key string) int64, read func(release.Store) T) (T, prefetchStats) {
 	p := &prefetchStore{Store: st, dryBody: dryBody, limit: limit, dry: true,
-		lists: map[string]listed{}, mods: map[string]listedMod{}, pending: map[string]*pendingGet{},
+		lists: map[string]listed{}, dirs: map[string]listed{}, mods: map[string]listedMod{}, pending: map[string]*pendingGet{},
 		window: make(chan struct{}, readConcurrency)}
 	read(p)
 	p.mu.Lock()

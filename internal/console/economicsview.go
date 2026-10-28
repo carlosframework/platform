@@ -34,8 +34,12 @@ import (
 const (
 	economicsCacheTTL          = 60 * time.Second
 	economicsStaleServeCeiling = 2 * time.Minute
-	economicsSweepTimeout      = 15 * time.Second
 )
+
+// economicsSweepTimeout bounds one buildEconomicsView; a sweep that runs
+// out of it fails rather than publishing what it had read. A variable only
+// so a test can run out of it quickly.
+var economicsSweepTimeout = 15 * time.Second
 
 // EconomicsView is one priced period, ready to render.
 type EconomicsView struct {
@@ -414,13 +418,35 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		return nil, fmt.Errorf("console: load economics: %w", err)
 	}
 
-	sweep, err := s.sweepUsage(sweepCtx, from, to, attrib)
-	if err != nil {
+	// The period's usage days, the active scenario, the scenario names and
+	// the bills are read at once; their errors are then taken in the order
+	// they were met when the reads ran one after another, so a failed view
+	// fails with the same error.
+	var (
+		used            economicsUsage
+		sc              economics.Scenario
+		scenarioWarning string
+		scenarioNames   []string
+		namesErr        error
+		bills           []economics.Bill
+		billsErr        error
+	)
+	runConcurrently(
+		func() { used, _ = s.readEconomicsUsage(sweepCtx, from, to, attrib, now) },
+		func() { sc, scenarioWarning = s.loadActiveScenario(sweepCtx) },
+		func() { scenarioNames, namesErr = s.listScenarioNames(sweepCtx) },
+		func() { bills, billsErr = s.loadRecentBills(sweepCtx, now) },
+	)
+	if used.err != nil {
+		return nil, fmt.Errorf("console: load economics: %w", used.err)
+	}
+	// Every read above that met the deadline failed, and the ones that
+	// skip a failure (the fleet meters, the scenario) would leave a partial
+	// view: a view past its deadline is never published or cached.
+	if err := sweepCtx.Err(); err != nil {
 		return nil, fmt.Errorf("console: load economics: %w", err)
 	}
-	if err := s.foldStorageAndCensus(sweepCtx, from, to, sweep.PerAccount); err != nil {
-		return nil, fmt.Errorf("console: load economics: %w", err)
-	}
+	sweep := used.sweep
 
 	// Fleet meters (Task 3's fleetMeters) fold into sweep.PerAccount exactly
 	// like statementsPass's own union merge (economicspass.go) — an account
@@ -440,7 +466,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	// TWO banners for the SAME missing registry (loadAttributionForEconomics's
 	// and this one, since fleetMeters opens that identical registry) — see
 	// the warning=="" guard below, which keeps it to one banner, one cause.
-	if fleetMM, ferr := s.fleetMeters(sweepCtx, from, to); ferr != nil {
+	if fleetMM, ferr := used.fleet, used.fleetErr; ferr != nil {
 		log.Printf("console: load economics: fleet meters unavailable: %v", ferr)
 		// Suppress a second banner when routes are ALREADY degraded
 		// (warning != "" here can only mean loadAttributionForEconomics found no
@@ -464,11 +490,8 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		}
 	}
 
-	sc, scenarioWarning := s.loadActiveScenario(sweepCtx)
-
-	scenarioNames, err := s.listScenarioNames(sweepCtx)
-	if err != nil {
-		return nil, fmt.Errorf("console: load economics: %w", err)
+	if namesErr != nil {
+		return nil, fmt.Errorf("console: load economics: %w", namesErr)
 	}
 
 	// Union of accounts to price: every account with usage this period plus
@@ -619,9 +642,8 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	}
 	sort.Slice(boxRows, func(i, j int) bool { return boxRows[i].Box < boxRows[j].Box })
 
-	bills, err := s.loadRecentBills(sweepCtx, now)
-	if err != nil {
-		return nil, fmt.Errorf("console: load economics: %w", err)
+	if billsErr != nil {
+		return nil, fmt.Errorf("console: load economics: %w", billsErr)
 	}
 
 	payload := economicsPayload{

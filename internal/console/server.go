@@ -1165,6 +1165,10 @@ type Server struct {
 	// keyed by period so a cold sweep for one period never blocks a caller
 	// asking for another.
 	economicsCache economicsCache
+	// usageDays holds the settled usage day objects the economics sweep
+	// reads (usagedays.go), so a cold view reads only today and yesterday;
+	// the hourly economics pass fills it as it reads.
+	usageDays usageDayCache
 	// storeSizer is the storage pass's test seam for sizing a provisioned
 	// tenant object store: nil means "use the real S3 sizer"
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a

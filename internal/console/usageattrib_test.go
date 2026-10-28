@@ -287,7 +287,7 @@ func TestUsageReusedHostname(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sweep, err := fx.srv.sweepUsage(ctx, era[0], era[3], attrib)
+	sweep, err := fx.srv.sweepUsage(ctx, fx.srv.cfg.Releases, era[0], era[3], attrib)
 	if err != nil {
 		t.Fatal(err)
 	}

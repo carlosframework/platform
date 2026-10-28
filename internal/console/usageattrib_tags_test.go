@@ -64,7 +64,7 @@ func TestUsageTaggedCustomDomainCounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sweep, err := tb.fx.srv.sweepUsage(context.Background(), hours[0], hours[3], attrib)
+	sweep, err := tb.fx.srv.sweepUsage(context.Background(), tb.fx.srv.cfg.Releases, hours[0], hours[3], attrib)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestUsageTaggedReusedHostname(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sweep, err := fx.srv.sweepUsage(ctx, era[0], era[1].Add(time.Hour), attrib)
+	sweep, err := fx.srv.sweepUsage(ctx, fx.srv.cfg.Releases, era[0], era[1].Add(time.Hour), attrib)
 	if err != nil {
 		t.Fatal(err)
 	}
