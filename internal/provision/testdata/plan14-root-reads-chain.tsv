@@ -27,3 +27,4 @@ plan14-root-reads-cert-warm-propagation-443.tsv	886863e79986b005cf52aa11445a49c1
 plan14-root-reads-console-budget-cold-warm.tsv	886863e79986b005cf52aa11445a49c1bbc3fb9b55bce25915fc21d0e65f1b7f
 plan14-root-reads-console-slow-writes.tsv	fe61ef9b2ecbb7d3d2049b8e6c9746ee08d3ea32dc1e65455e126771447f403f
 plan14-root-reads-rootfs-apps-3-workers.tsv	862d7383ad60d522d6b16f8a545c4cfa37de3d2cc1ba83fec1aff3825a0fe8ab
+plan14-root-reads-fresh-box-446.tsv	862d7383ad60d522d6b16f8a545c4cfa37de3d2cc1ba83fec1aff3825a0fe8ab

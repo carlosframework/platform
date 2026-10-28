@@ -554,8 +554,11 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
 		// Only an activator-managed row has a nested shape: an unflagged
 		// socket route is another supervisor's process, whose paths stay
-		// flat in every release (design §8.2 step 1).
-		if nested && rt.Hibernate {
+		// flat in every release (design §8.2 step 1). A born-HA row is
+		// nested whatever nested says (#446): it wakes only nested (region
+		// HA P1a), and a fresh box mints before its first nested-default
+		// decision, so a flat mint could never wake on it.
+		if (nested || rec.HA) && rt.Hibernate {
 			rt.Socket = NestedSocket(rec.Host)
 			rt.DBPath = NestedDBPath(dataDir, rec.Host)
 		}

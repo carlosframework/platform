@@ -497,6 +497,8 @@ Today the module makes one `aws_instance` and one `aws_eip` (`main.tf:536-587`).
   - the backhaul port from the VPC CIDR.
 
   Drills check public traffic from outside the VPC.
+
+  **Later: close 443 to everything but the NLB** (follow-up, 2026-10-28). Port 80 already admits only the NLB. 443 stays open from anywhere only for cross-region backhaul. The plan is for backhaul to dial the far region's NLB address instead of a box's, with the target box forwarding to the holder. §6 alone does not allow that: §6.4 refuses to forward a request that was already forwarded, and §6.5's retry belongs to the original box, so a backhauled POST landing on a box that is not the holder would get a 503. Closing 443 therefore also needs its own design for that second hop. After it, 443 admits only the NLB's security group, and no box address bypasses the NLB's health and drain. Private links between regions (peering or a transit gateway) were rejected for this: the default VPCs all use 172.31.0.0/16 and cannot peer.
 - **The termination rule and queue:** unchanged. **Alarms:** §20.
 
 ### 12.2 IAM

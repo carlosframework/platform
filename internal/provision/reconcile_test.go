@@ -3778,3 +3778,27 @@ func TestShapeMismatchIgnoresAssets(t *testing.T) {
 		t.Fatalf("differing asset columns blocked adoption: %q, want a match", shapeMismatch(b, a))
 	}
 }
+
+// TestRouteForBornHAIsAlwaysNested pins #446's second fault: a born-HA row
+// is minted at the nested paths whatever the box's layout answer is, as a
+// rootfs row is. A born-HA host wakes only nested (region HA P1a), and a
+// fresh box mints before its first nested-default decision; minted flat, the
+// row could never wake there and the layout pass refuses to move a host with
+// nothing local. A legacy row on the same box keeps the flat mint.
+func TestRouteForBornHAIsAlwaysNested(t *testing.T) {
+	ha := Record{Host: "ha.example.com", App: "web", Account: "bab", Channel: "edge", HA: true}
+	rt := RouteFor(ha, "/data", "", false, nil)
+	if rt.DBPath != NestedDBPath("/data", ha.Host) || rt.Socket != NestedSocket(ha.Host) {
+		t.Fatalf("born-HA row minted at db %q socket %q; want the nested paths %q, %q",
+			rt.DBPath, rt.Socket, NestedDBPath("/data", ha.Host), NestedSocket(ha.Host))
+	}
+	if !rt.HA {
+		t.Fatal("born-HA row lost its HA flag")
+	}
+	legacy := ha
+	legacy.Host, legacy.HA = "legacy.example.com", false
+	lt := RouteFor(legacy, "/data", "", false, nil)
+	if lt.DBPath != DefaultDBPath("/data", legacy.Host) || lt.Socket != DefaultSocket(legacy.Host) {
+		t.Fatalf("legacy row on a box not yet nested minted at db %q socket %q; want flat", lt.DBPath, lt.Socket)
+	}
+}

@@ -288,6 +288,14 @@ func systemctlPlanArming(units, armed []string) [][]string {
 // daemon. Both places that install the drop-in call this explicitly instead.
 var journaldReload = []string{"restart", "systemd-journald"}
 
+// tmpfilesApply applies the conf a live bootstrap just wrote, before it arms
+// any unit (#446). Starting carlos-instance-control.socket creates
+// /run/carlos-control itself, root:root, and only the conf's line gives it
+// group carlos; a fresh box that waited for its next boot had an agent
+// refused at the control socket. The self-update apply does the same after
+// it installs the conf (systemapply.go).
+var tmpfilesApply = []string{"systemd-tmpfiles", "--create", "/etc/tmpfiles.d/carlos.conf"}
+
 // RunBootstrap is the `carlos bootstrap` verb. Idempotent — safe to re-run
 // (which is also how a box enrolls a new socket consumer after the fact).
 func RunBootstrap(args []string) {
@@ -593,6 +601,7 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		for _, args := range privilegedPlan(consumers) {
 			fmt.Printf("  %s\n", strings.Join(args, " "))
 		}
+		fmt.Printf("  %s\n", strings.Join(tmpfilesApply, " "))
 		for _, args := range systemctlPlan(enabledUnits) {
 			fmt.Printf("  systemctl %s\n", strings.Join(args, " "))
 		}
@@ -603,6 +612,9 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	// Repair before arming any root pass that may load these credentials.
 	if err := repairOffcloudCredentials("/etc/carlos/credentials"); err != nil {
 		return err
+	}
+	if out, err := exec.Command(tmpfilesApply[0], tmpfilesApply[1:]...).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %v: %s", strings.Join(tmpfilesApply, " "), err, strings.TrimSpace(string(out)))
 	}
 	for _, args := range systemctlPlan(enabledUnits) {
 		if err := systemctl(args...); err != nil {

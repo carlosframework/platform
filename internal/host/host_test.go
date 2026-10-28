@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -1979,5 +1980,33 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// TestBootstrapAppliesTmpfilesBeforeArming pins #446's first fault: a live
+// bootstrap applies its tmpfiles conf before it starts any unit. Starting
+// carlos-instance-control.socket creates /run/carlos-control itself, root:root,
+// and only the tmpfiles line gives it group carlos, so a fresh box whose conf
+// waited for its next boot had an agent refused at the control socket. The
+// staging run prints the same sequence a live run executes.
+func TestBootstrapAppliesTmpfilesBeforeArming(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	berr := bootstrap(t.TempDir(), nil)
+	os.Stdout = stdout
+	w.Close()
+	b, _ := io.ReadAll(r)
+	if berr != nil {
+		t.Fatalf("bootstrap: %v", berr)
+	}
+	out := string(b)
+	tmp := strings.Index(out, "systemd-tmpfiles --create /etc/tmpfiles.d/carlos.conf")
+	start := strings.Index(out, "systemctl start")
+	if tmp < 0 || start < 0 || tmp > start {
+		t.Fatalf("the plan must apply the tmpfiles conf before it starts units (tmpfiles at %d, start at %d):\n%s", tmp, start, out)
 	}
 }
