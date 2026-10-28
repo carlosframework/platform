@@ -580,7 +580,12 @@ type rolloutView struct {
 	// one exception is a host a box that declined the flag reports held by
 	// the failure book it honours (Task 10), whose view also carries Good,
 	// the attempt, HeldBy and its epoch.
-	Unavailable  string `json:"unavailable,omitempty"`
+	Unavailable string `json:"unavailable,omitempty"`
+	// Workers is a rootfs instance's workers as its box reports them
+	// (status.HostRollout.Workers, sorted by name). Copied only into a view
+	// that carries the report's account and app, so rollout's tenant check
+	// guards it; a refused view never has any.
+	Workers      []workerView `json:"workers,omitempty"`
 	account, app string
 	// heldEpoch is the box's epoch for HeldBy's restriction
 	// (status.HostRollout.HeldEpoch), and heldBook the failure book it
@@ -595,6 +600,26 @@ type rolloutView struct {
 	// refused marks a view built from an Unavailable box, which has no
 	// account or app to check (hosts are unique; the caller filtered by app).
 	refused bool
+}
+
+// workerView is one worker of a rootfs instance as a member sees it
+// (status.WorkerState): its name, the box's state word and its restarts.
+type workerView struct {
+	Name     string `json:"name"`
+	State    string `json:"state"`
+	Restarts int    `json:"restarts,omitempty"`
+}
+
+// workerViews copies a host's reported workers, nil for none.
+func workerViews(ws []status.WorkerState) []workerView {
+	if len(ws) == 0 {
+		return nil
+	}
+	out := make([]workerView, len(ws))
+	for i, w := range ws {
+		out[i] = workerView{Name: w.Name, State: w.State, Restarts: w.Restarts}
+	}
+	return out
 }
 
 // rollout is the join's answer for host, or nil unless the report is this
@@ -895,7 +920,9 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 		// the flag but honours its failure book also reports the hosts the
 		// book holds (Task 10, plan review #5): those keep the code, and
 		// carry the hold and its epoch so a retry can be signed for them
-		// (retryHostBuild), under the report's own account and app.
+		// (retryHostBuild), under the report's own account and app. A
+		// refused view has no account or app for rollout to check, so it
+		// never carries workers; only the tenant-tagged views below do.
 		for host, v := range b.Metrics.RouteVersions {
 			if _, held := ro.Hosts[host]; held {
 				continue
@@ -904,7 +931,8 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 		}
 		for host, hr := range ro.Hosts {
 			put(host, rolloutView{Box: b.Label, Installed: hr.Installed, Good: hr.Good, Attempt: hr.Attempt, AttemptBuild: hr.AttemptBuild,
-				HeldBy: hr.HeldBy, Reason: hr.Reason, Unavailable: ro.Unavailable, account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook, retryV: hr.RetryV})
+				HeldBy: hr.HeldBy, Reason: hr.Reason, Unavailable: ro.Unavailable, Workers: workerViews(hr.Workers),
+				account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook, retryV: hr.RetryV})
 		}
 		return
 	}
@@ -925,6 +953,7 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 			Box: b.Label, Installed: hr.Installed, Serving: hr.Serving, Good: hr.Good, Awake: hr.Awake,
 			Attempt: hr.Attempt, AttemptBuild: hr.AttemptBuild, HeldBy: hr.HeldBy, Reason: hr.Reason,
 			ConfigPending: hr.ConfigPending, Transient: hr.Transient, SchedulerIdle: a.Queued == 0 && a.Running == 0 && a.Settling == 0,
+			Workers: workerViews(hr.Workers),
 			account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook, retryV: hr.RetryV,
 		})
 	}

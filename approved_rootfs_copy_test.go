@@ -21,7 +21,7 @@ import (
 const rootfsCopyRecordPath = "docs/superpowers/plans/2026-10-24-rootfs-apps-copy.md"
 
 // Canonical ids only: two digits from C01 to C99, three digits from C100
-// (Plan 4 runs to RFS-4-C140). No leading zero on a three-digit id, no C00.
+// (Plan 4 runs to RFS-4-C146). No leading zero on a three-digit id, no C00.
 var rootfsCopyIDPattern = regexp.MustCompile(`^RFS-[1-6]-C(0[1-9]|[1-9][0-9]{1,2})$`)
 
 // rootfsCopyIDs is the deck's inventory, pinned as a literal list in the
@@ -106,6 +106,8 @@ var rootfsCopyIDs = []string{
 	"RFS-4-C137", "RFS-4-C138",
 	// Whole-branch review round 2: the mixed-version refusals
 	"RFS-4-C139", "RFS-4-C140",
+	// Task 8b: carlos ship --check --env
+	"RFS-4-C141", "RFS-4-C142", "RFS-4-C143", "RFS-4-C144", "RFS-4-C145", "RFS-4-C146",
 	// Plan 5
 	"RFS-5-C01", "RFS-5-C02", "RFS-5-C03", "RFS-5-C04",
 	"RFS-5-C05", "RFS-5-C06", "RFS-5-C07", "RFS-5-C08",
@@ -141,9 +143,11 @@ var rootfsCopyIDs = []string{
 // neither become struck nor stop being struck without this list changing in
 // the same commit. RFS-3-C13 was struck by the Plan 3 pre-flight (row 3.1,
 // claims shelved), RFS-3-C25 by Paul's Task 15 round 3 ruling (the floor
-// refuses by version). RFS-1-C15 and RFS-3-C28 are live until Plan 5 Task 2a
-// and Plan 6 Task 16 strike them.
-var rootfsCopyStruck = []string{"RFS-3-C13", "RFS-3-C25"}
+// refuses by version), and RFS-4-C03 and C04 by the Plan 4 pre-flight (row
+// 4.4): Paul's Task 13 ruling refuses every rootfs place with RFS-3-C24, so
+// the plan's own place refusal was never built. RFS-1-C15 and RFS-3-C28 are
+// live until Plan 5 Task 2a and Plan 6 Task 16 strike them.
+var rootfsCopyStruck = []string{"RFS-3-C13", "RFS-3-C25", "RFS-4-C03", "RFS-4-C04"}
 
 // rootfsCopyStatuses are the statuses the deck may carry. struck is the
 // rootfs deck's own: a struck row is never reviewed, never built and never
@@ -216,9 +220,32 @@ var rootfsCopyBuilt = []string{
 	// Plan 4 Task 5: the first rootfs release of an app with binary
 	// instances (internal/console/rootfs.go)
 	"RFS-4-C11",
+	// Plan 4 Task 6: RUNTIME and WORKERS, and the create line (instances_rootfs.go)
+	"RFS-4-C12", "RFS-4-C13", "RFS-4-C14", "RFS-4-C15", "RFS-4-C16", "RFS-4-C17", "RFS-4-C18", "RFS-4-C19",
+	// Plan 4 Task 8: the sample app's page and README (examples/rails-shop)
+	"RFS-4-C20", "RFS-4-C21", "RFS-4-C22", "RFS-4-C23", "RFS-4-C24", "RFS-4-C25", "RFS-4-C26", "RFS-4-C27", "RFS-4-C28", "RFS-4-C29",
+	// Plan 4 Task 7: the rootfs contract page, its nav entry and the CLI page's paragraphs (docs/site/rootfs.md, nav.json, cli.md)
+	"RFS-4-C30", "RFS-4-C31", "RFS-4-C32", "RFS-4-C33", "RFS-4-C34", "RFS-4-C35", "RFS-4-C36", "RFS-4-C37",
+	"RFS-4-C38", "RFS-4-C39", "RFS-4-C40", "RFS-4-C41", "RFS-4-C42", "RFS-4-C43", "RFS-4-C44", "RFS-4-C45",
+	"RFS-4-C46", "RFS-4-C47", "RFS-4-C48", "RFS-4-C49", "RFS-4-C50", "RFS-4-C51", "RFS-4-C52", "RFS-4-C53",
+	"RFS-4-C54", "RFS-4-C55", "RFS-4-C56", "RFS-4-C57", "RFS-4-C58", "RFS-4-C59", "RFS-4-C60", "RFS-4-C61",
+	"RFS-4-C62", "RFS-4-C136", "RFS-4-C137", "RFS-4-C138", "RFS-4-C127", "RFS-4-C128", "RFS-4-C129", "RFS-4-C130",
 	// Whole-branch review round 2: a placement with a box below the
 	// rootfs floor (internal/console/rootfs.go)
 	"RFS-4-C139", "RFS-4-C140",
+	// Task 8b: carlos ship --check --env (ship_rootfs.go, docs/site/cli.md);
+	// C145 is Task 9's, in rails.md
+	"RFS-4-C141", "RFS-4-C142", "RFS-4-C143", "RFS-4-C144", "RFS-4-C146",
+	// Plan 4 Task 9: the Rails guide, the Laravel and Django notes, and the Guides nav (docs/site/rails.md, laravel-and-django.md, nav.json)
+	"RFS-4-C63", "RFS-4-C64", "RFS-4-C65", "RFS-4-C66", "RFS-4-C67", "RFS-4-C68", "RFS-4-C69", "RFS-4-C70",
+	"RFS-4-C71", "RFS-4-C72", "RFS-4-C73", "RFS-4-C74", "RFS-4-C75", "RFS-4-C76", "RFS-4-C77", "RFS-4-C78",
+	"RFS-4-C79", "RFS-4-C80", "RFS-4-C81", "RFS-4-C82", "RFS-4-C83", "RFS-4-C84", "RFS-4-C85", "RFS-4-C86",
+	"RFS-4-C87", "RFS-4-C88", "RFS-4-C89", "RFS-4-C90", "RFS-4-C91", "RFS-4-C92", "RFS-4-C93", "RFS-4-C94",
+	"RFS-4-C95", "RFS-4-C96", "RFS-4-C97", "RFS-4-C98", "RFS-4-C99", "RFS-4-C100", "RFS-4-C101", "RFS-4-C102",
+	"RFS-4-C103", "RFS-4-C104", "RFS-4-C105", "RFS-4-C106", "RFS-4-C107", "RFS-4-C108", "RFS-4-C109", "RFS-4-C110",
+	"RFS-4-C111", "RFS-4-C112", "RFS-4-C113", "RFS-4-C114", "RFS-4-C115", "RFS-4-C116", "RFS-4-C117", "RFS-4-C118",
+	"RFS-4-C119", "RFS-4-C120", "RFS-4-C121", "RFS-4-C122", "RFS-4-C123", "RFS-4-C124", "RFS-4-C125", "RFS-4-C126",
+	"RFS-4-C131", "RFS-4-C132", "RFS-4-C133", "RFS-4-C134", "RFS-4-C135", "RFS-4-C145",
 }
 
 func mustParseRootfsRecord(t *testing.T) []copyRow {

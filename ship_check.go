@@ -186,7 +186,7 @@ func (c *rootfsCheck) makeImageAndVolumes(ctx context.Context) bool {
 }
 
 // processVars is process name's environment in the check: its own env,
-// then the instance's CARLOS_* values (validation keeps CARLOS_ names out of
+// then --env's values, then the instance's CARLOS_* values (validation keeps CARLOS_ names out of
 // a process's env). There is no CARLOS_CONTROL_SOCKET or CARLOS_PURGE:
 // nothing serves them here.
 func (c *rootfsCheck) processVars(name string) map[string]string {
@@ -194,6 +194,9 @@ func (c *rootfsCheck) processVars(name string) map[string]string {
 	if vars == nil {
 		vars = map[string]string{}
 	}
+	// --env refuses the four names below, so none can clash; setting them
+	// last keeps it so whatever reaches here.
+	maps.Copy(vars, c.b.checkEnv)
 	vars["CARLOS_SOCKET"] = checkSocket
 	vars["CARLOS_DB"] = checkDB
 	vars["CARLOS_HOST"] = checkHost

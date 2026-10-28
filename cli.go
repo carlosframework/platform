@@ -2280,8 +2280,15 @@ func runShip(args []string) {
 	hibernate := fs.Bool("hibernate", false, "let this rootfs app hibernate when idle. rootfs apps are always on unless their first release opts in")
 	jit := fs.Bool("jit", false, "let this rootfs release's processes run a JIT compiler, as Node, Bun, Deno, the JVM and Ruby's YJIT need. without it a box never lets memory be writable and executable at once")
 	check := fs.Bool("check", false, "run the rootfs image here with Docker or Podman, the way a box would, and ship nothing")
+	var envVars shipCheckEnvFlag
+	fs.Var(&envVars, "env", shipEnvFlagHelp)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
+	// --env is refused before anything else happens, on every ship.
+	checkEnv, err := shipEnvRefusal(fs, *check, envVars)
+	if err != nil {
+		log.Fatal(err)
+	}
 	// A rootfs release is its own body (ship_rootfs.go): its flags are
 	// refused anywhere else, and the binary and static path below never
 	// sees one.
@@ -2292,7 +2299,7 @@ func runShip(args []string) {
 	} else {
 		runShipRootfs(fs, rootfsShipOpts{
 			src: *rootfs, processesFile: *processes,
-			hibernate: *hibernate, jit: *jit, check: *check,
+			hibernate: *hibernate, jit: *jit, check: *check, checkEnv: checkEnv,
 			app: *app, ver: *ver, label: *label, notes: *notes, notesFile: *notesFile, swap: *swap,
 			assets:  assets,
 			console: *consoleFlag, acctRaw: acctRaw, acctIDRaw: acctIDRaw, acctOf: acctOf,

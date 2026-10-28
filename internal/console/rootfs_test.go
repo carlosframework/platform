@@ -1374,3 +1374,198 @@ func TestFirstRootfsShipRefusesOnAnAllocationThatDoesNotRead(t *testing.T) {
 	}
 	shopFirstShipLeftNothing(t, l.fx, "r1")
 }
+
+// ---- Plan 4 Task 6: the list carries runtime and workers ----
+
+// rootfsSecondHost is a second shop instance: the control row a tenant arm
+// checks its workers do arrive for, so an arm cannot pass on a list that
+// carries no workers at all.
+const rootfsSecondHost = "two.example.com"
+
+// writeFleetBoxReport writes a fresh, ready heartbeat for label on fleet,
+// on the rootfs floor, carrying ro as its rollout report.
+func writeFleetBoxReport(t *testing.T, fx *consoleFixture, fleet, label string, ro *status.RolloutReport) {
+	t.Helper()
+	b := status.Box{GeneratedAt: time.Now(), Label: label,
+		Metrics: &status.BoxMetrics{Layout: &status.LayoutReport{Mode: "nested"}, RootfsReady: true,
+			Release: "v" + release.RootfsLifecycleFloor.String(), Rollout: ro}}
+	if err := status.WriteBox(context.Background(), release.NewPrefixStore(fx.rel, "fleets/"+fleet+"/"), b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rootfsListedRows lists shop's instances through the list door: each
+// record's raw keys, by host.
+func rootfsListedRows(t *testing.T, fx *consoleFixture, token string) map[string]map[string]json.RawMessage {
+	t.Helper()
+	code, _, raw := rawReq(t, http.MethodGet, instancesURL(fx, fx.sqid, "shop"), token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s", code, raw)
+	}
+	var out struct {
+		Instances []map[string]json.RawMessage `json:"instances"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("list body %s: %v", raw, err)
+	}
+	rows := map[string]map[string]json.RawMessage{}
+	for _, r := range out.Instances {
+		var host string
+		if err := json.Unmarshal(r["host"], &host); err != nil {
+			t.Fatalf("row %v: %v", r, err)
+		}
+		rows[host] = r
+	}
+	return rows
+}
+
+// rootfsRowRollout is a listed row's rollout object's raw keys, nil when the
+// row has none.
+func rootfsRowRollout(t *testing.T, rows map[string]map[string]json.RawMessage, host string) map[string]json.RawMessage {
+	t.Helper()
+	row, ok := rows[host]
+	if !ok {
+		t.Fatalf("no listed row for %s in %v", host, rows)
+	}
+	raw, ok := row["rollout"]
+	if !ok {
+		return nil
+	}
+	var ro map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &ro); err != nil {
+		t.Fatalf("%s rollout %s: %v", host, raw, err)
+	}
+	return ro
+}
+
+// createShops creates shop's instances hosts through the door.
+func createShops(t *testing.T, fx *consoleFixture, token string, hosts ...string) {
+	t.Helper()
+	for _, h := range hosts {
+		if code, out := createShop(t, fx, token, `{"host":"`+h+`"}`); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+}
+
+const rootfsBothWorkers = `[{"name":"mailer","state":"running"},{"name":"worker","state":"restarting"}]`
+
+func TestInstanceListCarriesRuntimeAndWorkers(t *testing.T) {
+	fx, token := rootfsReadyFleetApp(t, "code-rfs-list-workers", false)
+	createShops(t, fx, token, rootfsShopHost)
+	writeFleetBoxReport(t, fx, "home", "pi-1", &status.RolloutReport{Hosts: map[string]status.HostRollout{
+		rootfsShopHost: {Account: fx.sqid, App: "shop", Installed: "r1", Awake: true, Workers: []status.WorkerState{
+			{Name: "mailer", State: "running"}, {Name: "worker", State: "restarting", Restarts: 0}}},
+	}})
+	rows := rootfsListedRows(t, fx, token)
+	row := rows[rootfsShopHost]
+	if got := string(row["runtime"]); got != `"rootfs-v1"` {
+		t.Errorf("runtime = %s, want \"rootfs-v1\"", got)
+	}
+	if got := string(row["hibernate"]); got != `false` {
+		t.Errorf("hibernate = %s, want false", got)
+	}
+	ro := rootfsRowRollout(t, rows, rootfsShopHost)
+	if ro == nil {
+		t.Fatalf("no rollout on %s: %v", rootfsShopHost, row)
+	}
+	if got := string(ro["workers"]); got != rootfsBothWorkers {
+		t.Fatalf("rollout.workers = %s, want %s", got, rootfsBothWorkers)
+	}
+}
+
+// Review Focus 4 [pf 4.18]: a worker report crosses into this app's list
+// only under the rollout view's tenant check. Every arm also has the control
+// host two.example.com, reported for this account and app with a worker, so
+// each arm proves the workers do reach the list where they belong.
+func TestInstanceListWorkersStayInTheirTenant(t *testing.T) {
+	control := func(fx *consoleFixture) status.HostRollout {
+		return status.HostRollout{Account: fx.sqid, App: "shop", Installed: "r1", Awake: true,
+			Workers: []status.WorkerState{{Name: "worker", State: "running"}}}
+	}
+	const controlWorkers = `[{"name":"worker","state":"running"}]`
+	hostile := []status.WorkerState{{Name: "mailer", State: "running"}, {Name: "worker", State: "running"}}
+	checkControl := func(t *testing.T, rows map[string]map[string]json.RawMessage) {
+		t.Helper()
+		ro := rootfsRowRollout(t, rows, rootfsSecondHost)
+		if ro == nil || string(ro["workers"]) != controlWorkers {
+			t.Fatalf("control %s rollout = %s, want workers %s", rootfsSecondHost, rows[rootfsSecondHost]["rollout"], controlWorkers)
+		}
+	}
+	noRollout := func(t *testing.T, rows map[string]map[string]json.RawMessage) {
+		t.Helper()
+		if ro := rootfsRowRollout(t, rows, rootfsShopHost); ro != nil {
+			t.Fatalf("%s carries another tenant's rollout: %s", rootfsShopHost, rows[rootfsShopHost]["rollout"])
+		}
+	}
+
+	// (i) This account's own fleet box tags this host with another app, or
+	// another account: not this record's report.
+	for _, c := range []struct{ name, code, acct, app string }{
+		{"another app", "code-rfs-tenant-app", "", "other"},
+		{"another account", "code-rfs-tenant-acct", "zzz", "shop"},
+	} {
+		t.Run("tags/"+c.name, func(t *testing.T) {
+			fx, token := rootfsReadyFleetApp(t, c.code, false)
+			createShops(t, fx, token, rootfsShopHost, rootfsSecondHost)
+			acct := c.acct
+			if acct == "" {
+				acct = fx.sqid
+			}
+			writeFleetBoxReport(t, fx, "home", "pi-1", &status.RolloutReport{Hosts: map[string]status.HostRollout{
+				rootfsShopHost:   {Account: acct, App: c.app, Installed: "r1", Awake: true, Workers: hostile},
+				rootfsSecondHost: control(fx),
+			}})
+			rows := rootfsListedRows(t, fx, token)
+			noRollout(t, rows)
+			checkControl(t, rows)
+		})
+	}
+
+	// (ii) Another account's fleet has a fresh box whose report tags this
+	// host with this account and app: a fleet this account does not own is
+	// never read, whatever its reports say.
+	t.Run("foreign fleet", func(t *testing.T) {
+		fx, token := rootfsReadyFleetApp(t, "code-rfs-tenant-fleet", false)
+		createShops(t, fx, token, rootfsShopHost, rootfsSecondHost)
+		reg := openTestReg(t, fx)
+		t.Cleanup(func() { reg.Close() })
+		registerFleetBox(t, reg, "theirs", "theirs-1")
+		writeFleetBoxReport(t, fx, "theirs", "theirs-1", &status.RolloutReport{Hosts: map[string]status.HostRollout{
+			rootfsShopHost: {Account: fx.sqid, App: "shop", Installed: "r1", Awake: true, Workers: hostile},
+		}})
+		writeFleetBoxReport(t, fx, "home", "pi-1", &status.RolloutReport{Hosts: map[string]status.HostRollout{
+			rootfsSecondHost: control(fx),
+		}})
+		rows := rootfsListedRows(t, fx, token)
+		noRollout(t, rows)
+		checkControl(t, rows)
+	})
+
+	// (iii) This account's fleet box cannot arm its scheduler: the hosts it
+	// serves get the refused view, which has no tenant to check, so it never
+	// carries workers; the held host it reports keeps its tenant-tagged view
+	// and its workers.
+	t.Run("refused view", func(t *testing.T) {
+		fx, token := rootfsReadyFleetApp(t, "code-rfs-tenant-refused", false)
+		createShops(t, fx, token, rootfsShopHost, rootfsSecondHost)
+		b := status.Box{GeneratedAt: time.Now(), Label: "pi-1",
+			Metrics: &status.BoxMetrics{Layout: &status.LayoutReport{Mode: "nested"}, RootfsReady: true,
+				Release:       "v" + release.RootfsLifecycleFloor.String(),
+				RouteVersions: map[string]string{rootfsShopHost: "r1", rootfsSecondHost: "r1"},
+				Rollout: &status.RolloutReport{Unavailable: "no-cgroup-delegation", FailureBook: "honoured",
+					Hosts: map[string]status.HostRollout{rootfsSecondHost: control(fx)}}}}
+		if err := status.WriteBox(context.Background(), release.NewPrefixStore(fx.rel, "fleets/home/"), b); err != nil {
+			t.Fatal(err)
+		}
+		rows := rootfsListedRows(t, fx, token)
+		ro := rootfsRowRollout(t, rows, rootfsShopHost)
+		if ro == nil || string(ro["unavailable"]) != `"no-cgroup-delegation"` || string(ro["box"]) != `"pi-1"` {
+			t.Fatalf("%s rollout = %s, want the refused view from pi-1", rootfsShopHost, rows[rootfsShopHost]["rollout"])
+		}
+		if w, ok := ro["workers"]; ok {
+			t.Fatalf("the refused view of %s carries workers %s", rootfsShopHost, w)
+		}
+		checkControl(t, rows)
+	})
+}

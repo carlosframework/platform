@@ -72,7 +72,7 @@ From the plan: Placeholders: `<app>` an app name; `<name>` a process name; `<var
 | RFS-1-C31 | cli.go | JSON file holding the rootfs release's processes: web, any workers, release and console | approved |
 | RFS-1-C32 | cli.go | let this rootfs app hibernate when idle. rootfs apps are always on unless their first release opts in | approved |
 | RFS-1-C33 | cli.go | run the rootfs image here with Docker or Podman, the way a box would, and ship nothing | approved |
-| RFS-1-C34 | ship_rootfs.go | usage: carlos ship --app <a> --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit] [--version <sha>] [--label <one line>] [--notes <text> \| --notes-file <file>] [--swap hold] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]\n       carlos ship --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit] --check | approved |
+| RFS-1-C34 | ship_rootfs.go | usage: carlos ship --app <a> --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit] [--version <sha>] [--label <one line>] [--notes <text> \| --notes-file <file>] [--swap hold] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]\n       carlos ship --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit] --check [--env KEY=VALUE ...] | approved |
 | RFS-1-C35 | ship_rootfs.go | --rootfs cannot be combined with --<flag> | approved |
 | RFS-1-C36 | ship_rootfs.go | --rootfs takes the image or directory as its value, so leave the other arguments off | approved |
 | RFS-1-C37 | ship_rootfs.go | --rootfs needs --processes, a JSON file holding the release's processes | approved |
@@ -217,8 +217,8 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 |---|---|---|---|
 | RFS-4-C01 | internal/console/rootfs.go | <app> is a rootfs app, and a rootfs app runs only on boxes your account owns. a rootfs app is placed when it is made: create a new app with carlos apps create <name> --place fleet/<fleet> and ship to it | approved |
 | RFS-4-C02 | internal/console/rootfs.go | <app> is a rootfs app, and a rootfs app does not run in a dedicated pool yet. create the instance without a pool | approved |
-| RFS-4-C03 | internal/console/rootfs.go | <app> is a rootfs app, so it cannot move to the shared boxes. a rootfs app runs only on boxes your account owns | approved |
-| RFS-4-C04 | internal/console/rootfs.go | <app> is a rootfs app with instances, and a rootfs app's instances cannot move to other boxes yet. delete its instances first, or create a new app where you want it to run | approved |
+| RFS-4-C03 | internal/console/rootfs.go (struck 2026-10-28: Paul's Plan 3 Task 13 ruling refuses carlos apps place for every rootfs app with RFS-3-C24) | <app> is a rootfs app, so it cannot move to the shared boxes. a rootfs app runs only on boxes your account owns | struck |
+| RFS-4-C04 | internal/console/rootfs.go (struck 2026-10-28: Paul's Plan 3 Task 13 ruling refuses carlos apps place for every rootfs app with RFS-3-C24) | <app> is a rootfs app with instances, and a rootfs app's instances cannot move to other boxes yet. delete its instances first, or create a new app where you want it to run | struck |
 | RFS-4-C05 | internal/console/rootfs.go | none of fleet <fleet>'s boxes can run a rootfs app yet. a box can once it runs a platform release with rootfs support, on the nested layout, with overlap deploys on, and has passed its rootfs check | approved |
 | RFS-4-C06 | internal/console/rootfs.go | no box in <region> can run a rootfs app yet. a box can once it runs a platform release with rootfs support, on the nested layout, with overlap deploys on, and has passed its rootfs check | approved |
 | RFS-4-C07 | internal/console/rootfs.go | could not check which boxes can run a rootfs app. try again | approved |
@@ -231,29 +231,29 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 
 | id | file | text | status |
 |---|---|---|---|
-| RFS-4-C12 | instances_rootfs.go, instances_cli.go | RUNTIME | approved |
-| RFS-4-C13 | instances_rootfs.go, instances_cli.go | WORKERS | approved |
-| RFS-4-C14 | instances_rootfs.go, instances_cli.go | binary | approved |
-| RFS-4-C15 | instances_rootfs.go, instances_cli.go | rootfs | approved |
-| RFS-4-C16 | instances_rootfs.go, instances_cli.go | rootfs, hibernates | approved |
-| RFS-4-C17 | instances_rootfs.go, instances_cli.go | <running>/<total>, <name> restarting | approved |
-| RFS-4-C18 | instances_rootfs.go, instances_cli.go | rootfs, always on. it starts as soon as its box picks it up, and does not wait for a request | approved |
-| RFS-4-C19 | instances_rootfs.go, instances_cli.go | rootfs, hibernates when idle | approved |
+| RFS-4-C12 | instances_rootfs.go | RUNTIME | approved |
+| RFS-4-C13 | instances_rootfs.go | WORKERS | approved |
+| RFS-4-C14 | instances_rootfs.go | binary | approved |
+| RFS-4-C15 | instances_rootfs.go | rootfs | approved |
+| RFS-4-C16 | instances_rootfs.go | rootfs, hibernates | approved |
+| RFS-4-C17 | instances_rootfs.go | <running>/<total>, <name> restarting | approved |
+| RFS-4-C18 | instances_rootfs.go | rootfs, always on. it starts as soon as its box picks it up, and does not wait for a request | approved |
+| RFS-4-C19 | instances_rootfs.go | rootfs, hibernates when idle | approved |
 
 ### The sample app (examples/rails-shop)
 
 | id | file | text | status |
 |---|---|---|---|
-| RFS-4-C20 | app/views/pages/show.html.erb | Tables in its database: <tables>. Cable messages: <n>. | approved |
-| RFS-4-C21 | `app/views/layouts/application.html.erb`, `app/views/pages/show.html.erb` | shop | approved |
-| RFS-4-C22 | app/views/pages/show.html.erb | Enqueue a job | approved |
-| RFS-4-C23 | app/views/pages/show.html.erb | Jobs done: <done> of <total> | approved |
-| RFS-4-C24 | app/views/pages/show.html.erb | Heartbeats in the last hour: <n> | approved |
-| RFS-4-C25 | app/views/pages/show.html.erb | Upload a file | approved |
-| RFS-4-C26 | app/views/pages/show.html.erb | This page was cached at <time>. | approved |
-| RFS-4-C27 | v2.patch | Latest note: <note> | approved |
-| RFS-4-C28 | README.md | A small Rails 8 app that runs on CARLOS as a rootfs app. The guide Run a Rails app on your own boxes is built from it. | approved |
-| RFS-4-C29 | README.md | Build it with docker buildx for linux/arm64, check it with carlos ship --check, and ship it with carlos ship --rootfs. The guide has every step. | approved |
+| RFS-4-C20 | examples/rails-shop/app/views/pages/show.html.erb | Tables in its database: <tables>. Cable messages: <n>. | approved |
+| RFS-4-C21 | examples/rails-shop/app/views/layouts/application.html.erb | shop | approved |
+| RFS-4-C22 | examples/rails-shop/app/views/pages/show.html.erb | Enqueue a job | approved |
+| RFS-4-C23 | examples/rails-shop/app/views/pages/show.html.erb | Jobs done: <done> of <total> | approved |
+| RFS-4-C24 | examples/rails-shop/app/views/pages/show.html.erb | Heartbeats in the last hour: <n> | approved |
+| RFS-4-C25 | examples/rails-shop/app/views/pages/show.html.erb | Upload a file | approved |
+| RFS-4-C26 | examples/rails-shop/app/views/pages/show.html.erb | This page was cached at <time>. | approved |
+| RFS-4-C27 | examples/rails-shop/v2.patch | Latest note: <note> | approved |
+| RFS-4-C28 | examples/rails-shop/README.md | A small Rails 8 app that runs on CARLOS as a rootfs app. The guide Run a Rails app on your own boxes is built from it. | approved |
+| RFS-4-C29 | examples/rails-shop/README.md | Build it with docker buildx for linux/arm64, check it with carlos ship --check, and ship it with carlos ship --rootfs. The guide has every step. | approved |
 
 ### docs/site/rootfs.md
 
@@ -261,7 +261,7 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 |---|---|---|---|
 | RFS-4-C30 | docs/site/rootfs.md | Rootfs apps | approved |
 | RFS-4-C31 | docs/site/rootfs.md (fact) | A rootfs app is an app shipped as a read-only Linux image instead of a single binary. You build the image on your own machine, from a Dockerfile or anything else that makes an OCI image or a directory, and carlos ship --rootfs uploads it. The platform never builds anything and never pulls from a registry. | approved |
-| RFS-4-C32 | docs/site/rootfs.md | A rootfs app runs only on boxes your account owns: a fleet of yours on a deployment that runs apps for other people, or any box of a deployment run for one customer. The box must be on the nested layout and must have passed its rootfs check. The console refuses anywhere else, and so does the box. | approved |
+| RFS-4-C32 | docs/site/rootfs.md | A rootfs app runs only on boxes your account owns: a fleet of yours on a deployment that runs apps for other people, or any box of a deployment run for one customer. The box must be on the nested layout, must run overlap deploys and must have passed its rootfs check. The console refuses anywhere else, and so does the box. | approved |
 | RFS-4-C33 | docs/site/rootfs.md | What fixes an app's kind | approved |
 | RFS-4-C34 | docs/site/rootfs.md | An app's first release makes it a binary app or a rootfs app, and it stays that kind. A release of the other kind is refused when you ship it. To change kinds, create a new app. | approved |
 | RFS-4-C35 | docs/site/rootfs.md (fact, D4) | Each instance takes its hibernation setting from the release it is created with, and keeps it. A rootfs app is always on unless that release was shipped with carlos ship --hibernate. A later release that asks for the other setting is refused when you ship it. | approved |
@@ -273,7 +273,7 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 | RFS-4-C41 | docs/site/rootfs.md | Any other name is a worker, up to four of them. A name is lowercase letters, digits and hyphens, starts with a letter, and is at most 16 characters long. | approved |
 | RFS-4-C42 | docs/site/rootfs.md | Commands are not run through a shell, so a $CARLOS_SOCKET written in a command is passed as it is. Read the variable in your server's config file instead, or run the command with sh -c if your image has a shell. | approved |
 | RFS-4-C43 | docs/site/rootfs.md | What every process gets | approved |
-| RFS-4-C44 | docs/site/rootfs.md (fact) | Every process of the instance gets the same environment: web, the workers, release and carlos run alike. That is the app's config bundle, the instance's own variables and secrets, its store's coordinates, and these: | approved |
+| RFS-4-C44 | docs/site/rootfs.md (fact) | Every process of the instance gets the same environment: web, the workers and release alike. That is the app's config bundle, the instance's own variables and secrets, its store's coordinates, and these: | approved |
 | RFS-4-C45 | docs/site/rootfs.md | CARLOS_SOCKET is the unix socket web serves HTTP on. | approved |
 | RFS-4-C46 | docs/site/rootfs.md | CARLOS_DB is the instance's SQLite database, the one file the platform replicates. An app that keeps its data somewhere else can ignore it. | approved |
 | RFS-4-C47 | docs/site/rootfs.md (fact) | CARLOS_HOST, CARLOS_REGION, CARLOS_CONTROL_SOCKET and CARLOS_PURGE mean what they mean for a binary instance, as [What an instance is started with](/docs/cli#what-an-instance-is-started-with) says. | approved |
@@ -286,7 +286,7 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 | RFS-4-C54 | docs/site/rootfs.md | JIT compilers | approved |
 | RFS-4-C55 | docs/site/rootfs.md (fact, R11) | Memory is never writable and executable at once, unless the release is shipped with carlos ship --jit. A JIT compiler needs that: Node, Bun and Deno, the JVM, Ruby's YJIT and PHP's opcache JIT. Ruby, PHP and Python run well without one. | approved |
 | RFS-4-C56 | docs/site/rootfs.md | Network | approved |
-| RFS-4-C57 | docs/site/rootfs.md | An instance can reach public addresses, such as an object store or a managed database's public endpoint. It cannot reach private addresses, the box it runs on, or the cloud's metadata service. | approved |
+| RFS-4-C57 | docs/site/rootfs.md | An instance can reach public addresses, such as an object store or a managed database's public endpoint. It cannot reach a private address unless a system operator allows it for the app with carlos apps set --egress-allow, and it never reaches the box it runs on or the cloud's metadata service. | approved |
 | RFS-4-C58 | docs/site/rootfs.md | Deployments run for one customer | approved |
 | RFS-4-C59 | docs/site/rootfs.md | A deployment whose boxes all belong to one customer says so with CARLOS_DEPLOYMENT_SINGLE_TENANT=1, in the console's environment and in every box's host.env. A rootfs app can then run on any of its boxes, not only on a fleet. Leave it unset on a deployment that runs apps for other people. The console does not start if the value is anything but 0 or 1. | approved |
 | RFS-4-C60 | docs/site/rootfs.md | Dedicated pools do not count as a customer's own boxes yet, because nothing ties a pool to one account. On a deployment that runs apps for other people, a rootfs app cannot run in one. | approved |
@@ -334,11 +334,11 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 | RFS-4-C97 | docs/site/rails.md | Create the app on your fleet, give it instances, a bucket and a secret key base. Then ship the image, promote it, and create the instance. | approved |
 | RFS-4-C98 | docs/site/rails.md | Ship before you create the instance. An app's first release makes it a rootfs app, and an instance takes that, and whether it hibernates, from the release when it is created. | approved |
 | RFS-4-C99 | docs/site/rails.md | The first start runs release, which migrates the empty database, then starts web, then the worker once web answers. carlos instances list shows the instance's runtime and its workers, and carlos logs shows all three processes. | approved |
-| RFS-4-C100 | docs/site/rails.md (fact, D8) | carlos run runs a one-off command in the instance, from its current image. It does not reach instances on a fleet yet. On a deployment run for one customer it works like this: | approved |
+| RFS-4-C100 | docs/site/rails.md (fact, D8) | carlos run does not reach rootfs instances yet. | approved |
 | RFS-4-C101 | docs/site/rails.md | Deploys and migrations | approved |
 | RFS-4-C102 | docs/site/rails.md | A deploy starts the new web beside the old one and moves traffic once the new one answers. release runs first, from the new image, while the old version is still serving. So a migration has to work with the code that is already running: add a column, deploy, use it, and remove the old one in a later deploy. | approved |
 | RFS-4-C103 | docs/site/rails.md | When a migration cannot work that way, ship that release with --swap hold. The old version stops, release runs, and the new version starts. Requests wait for a few seconds while that happens. | approved |
-| RFS-4-C104 | docs/site/rails.md (fact) | If release fails or runs past its time limit, the old version keeps serving and the deploy stops for that instance. carlos instances list says so, and the next deploy tries again. | approved |
+| RFS-4-C104 | docs/site/rails.md (fact) | If release fails or runs past its time limit, the deploy stops for that instance and carlos instances list says so. In a normal deploy the old version keeps serving. With --swap hold the old version has already stopped, so the instance is down until a release passes. The next deploy tries again. | approved |
 | RFS-4-C105 | docs/site/rails.md | Rolling back a release does not roll back the database. carlos rollback brings the previous image back, and it runs against the schema the newer release left. This is the other reason a migration should work with the code before it. | approved |
 | RFS-4-C106 | docs/site/rails.md | During a deploy the old worker stops once the new web is healthy, and then the new worker starts. Two workers never run at once. | approved |
 | RFS-4-C107 | docs/site/rails.md | When something crashes | approved |
@@ -371,21 +371,21 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 
 | id | file | text | status |
 |---|---|---|---|
-| RFS-4-C127 | `cli.md` (carlos instances) | For a rootfs app, RUNTIME says `rootfs`, or `rootfs, hibernates` for an instance that sleeps when idle. WORKERS counts the instance's running workers out of the ones it declares, and names a worker that keeps crashing. A binary instance shows `binary` and a dash. | approved |
-| RFS-4-C128 | `cli.md` (carlos apps) | A rootfs app stays on boxes your account owns. On a deployment that runs apps for other people, --target "" is refused for it, and so is moving it to another fleet while it has instances. [Rootfs apps](/docs/rootfs) says why. | approved |
-| RFS-4-C129 | `nav.json` label | Rootfs apps | approved |
-| RFS-4-C130 | `nav.json` blurb | What a rootfs app's image is started with, what it can write, and where it may run. | approved |
-| RFS-4-C131 | `nav.json` label | Run a Rails app | approved |
-| RFS-4-C132 | `nav.json` blurb | Build a Rails 8 app into an image, ship it, and run it with a worker on your own boxes. | approved |
-| RFS-4-C133 | `nav.json` label | Laravel and Django | approved |
-| RFS-4-C134 | `nav.json` blurb | What changes from the Rails guide for a Laravel or a Django app. | approved |
-| RFS-4-C135 | `nav.json` section | Guides | approved |
+| RFS-4-C127 | docs/site/cli.md (carlos instances) | For a rootfs app, RUNTIME says `rootfs`, or `rootfs, hibernates` for an instance that sleeps when idle. WORKERS counts the instance's running workers out of the ones it declares, and names a worker that keeps crashing. A binary instance shows `binary` and a dash. | approved |
+| RFS-4-C128 | docs/site/cli.md (carlos apps) | carlos apps place refuses a rootfs app, whatever the target, because a rootfs app's instances do not move. Give a rootfs app its fleet with --place fleet/<name> when you create it, before its first ship. [Rootfs apps](/docs/rootfs) says why. | approved |
+| RFS-4-C129 | docs/site/nav.json (label) | Rootfs apps | approved |
+| RFS-4-C130 | docs/site/nav.json (blurb) | What a rootfs app's image is started with, what it can write, and where it may run. | approved |
+| RFS-4-C131 | docs/site/nav.json (label) | Run a Rails app | approved |
+| RFS-4-C132 | docs/site/nav.json (blurb) | Build a Rails 8 app into an image, ship it, and run it with a worker on your own boxes. | approved |
+| RFS-4-C133 | docs/site/nav.json (label) | Laravel and Django | approved |
+| RFS-4-C134 | docs/site/nav.json (blurb) | What changes from the Rails guide for a Laravel or a Django app. | approved |
+| RFS-4-C135 | docs/site/nav.json (section) | Guides | approved |
 
 ### docs/site/rootfs.md, JIT rows
 
 | id | file | text | status |
 |---|---|---|---|
-| RFS-4-C136 | docs/site/rootfs.md (fact, R11) | A release shipped with --jit has jit set in its manifest, and every process of its instances runs with that protection off: web, the workers, release, console, carlos run and interactive sessions. Nothing else about the instance changes. The setting belongs to the release, so a later release can turn it on or off. | approved |
+| RFS-4-C136 | docs/site/rootfs.md (fact, R11) | A release shipped with --jit has jit set in its manifest, and every process of its instances runs with that protection off: web, the workers and release. Nothing else about the instance changes. The setting belongs to the release, so a later release can turn it on or off. | approved |
 | RFS-4-C137 | docs/site/rootfs.md (fact, R11) | Node stops at start without --jit. node --jitless does run, but only as an interpreter and without WebAssembly, which makes most apps much slower. Ship a Node app with --jit instead. | approved |
 | RFS-4-C138 | docs/site/rootfs.md (fact, R11) | carlos ship --check warns when a process runs Node, Bun or Deno and the release is not shipped with --jit, because the check passes on your machine and the box then stops the process at start. | approved |
 
@@ -395,6 +395,17 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 |---|---|---|---|
 | RFS-4-C139 | internal/console/rootfs.go | fleet <fleet> has a box on a platform release older than v0.29.0 (<box> runs <release>). every box of the fleet needs v0.29.0 or later before it can run a rootfs app | approved |
 | RFS-4-C140 | internal/console/rootfs.go | <region> has a box on a platform release older than v0.29.0 (<box> runs <release>). every box in <region> needs v0.29.0 or later before it can run a rootfs app | approved |
+
+### carlos ship --check --env (Task 8b, Paul 2026-10-28)
+
+| id | file | text | status |
+|---|---|---|---|
+| RFS-4-C141 | ship_rootfs.go | with --check, give every process a variable as KEY=VALUE, such as a placeholder secret. repeat it for more than one | approved |
+| RFS-4-C142 | ship_rootfs.go | --env takes KEY=VALUE, and <arg> has no = | approved |
+| RFS-4-C143 | ship_rootfs.go | --env cannot set <name>: the check sets it, as a box would | approved |
+| RFS-4-C144 | ship_rootfs.go | --env works only with --check | approved |
+| RFS-4-C145 | docs/site/rails.md | The check runs without your app's config and secrets, so give it placeholders for anything the app reads at boot. The sample needs a secret key and its store's coordinates: | approved |
+| RFS-4-C146 | docs/site/cli.md | --env KEY=VALUE gives every process in the check a variable, such as a placeholder secret or a store setting. The check never reads the app's real config or secrets. It sets CARLOS_SOCKET, CARLOS_DB, CARLOS_HOST and CARLOS_REGION itself, so --env cannot set those. | approved |
 
 From the plan: (The WORKERS count `<running>/<total>` alone is a number, not copy, so it has no row. RFS-4-C20, unused in the first draft, is the sample page's database line.)
 

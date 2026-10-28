@@ -367,6 +367,9 @@ func runInstancesCreate(args []string) {
 	if rec.PrivateStoreBucket != "" {
 		mutedf(stdout, "  private storage: bucket %s\n", rec.PrivateStoreBucket)
 	}
+	if line := instanceRuntimeLine(rec); line != "" {
+		mutedf(stdout, "  %s", line)
+	}
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
 }
 
@@ -666,7 +669,7 @@ func anyHeld(recs []apiInstanceRecord) bool {
 // printInstancesList is `carlos instances list`'s table.
 func printInstancesList(out io.Writer, recs []apiInstanceRecord) {
 	w := newTable(out)
-	fmt.Fprintln(w, instancesListHeader+"\t"+"SEED")
+	fmt.Fprintln(w, instancesListHeader+"\t"+"SEED"+"\t"+instancesColRuntime+"\t"+instancesColWorkers)
 	for _, r := range recs {
 		rowHealth := r.Health
 		if rowHealth == "" {
@@ -679,9 +682,9 @@ func printInstancesList(out io.Writer, recs []apiInstanceRecord) {
 			}
 			reason += er
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, instanceRegionCell(r), r.Channel, r.Pool,
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, instanceRegionCell(r), r.Channel, r.Pool,
 			installedCell(r), servingCell(r), rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes),
-			egressCell(r.Egress), r.CreatedAt, r.CreatedBy, reason, seedCell(r))
+			egressCell(r.Egress), r.CreatedAt, r.CreatedBy, reason, seedCell(r), runtimeCell(r), workersCell(r))
 	}
 	w.Flush()
 }

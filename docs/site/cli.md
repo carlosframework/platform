@@ -154,6 +154,8 @@ later, puts the app's routes and instances on a fleet your account owns.
 in that empty spelling: leaving it off is a usage error, never a silent
 clear.
 
+carlos apps place refuses a rootfs app, whatever the target, because a rootfs app's instances do not move. Give a rootfs app its fleet with --place fleet/<name> when you create it, before its first ship. [Rootfs apps](/docs/rootfs) says why.
+
 Two more flags are stamped at claim time. `--control-plane` marks the app as
 the control plane, after which it refuses trash, purge, rename and transfer,
 and refuses a service credential's promote — owner only. `--build-probe /path`
@@ -263,6 +265,8 @@ so write it for the person doing a rollback at 2am.
 Files under an asset folder are fetched without the visitor's cookies or login, so put only public files there. Anything that needs to know who is asking belongs outside those folders.
 
 Servers keep a copy only when your app answers with status 200, a `Cache-Control` that allows it (for example `public, max-age=31536000, immutable`), a `Content-Type` that is not HTML, and no `Set-Cookie`. Each response says what happened in a `Carlos-Cache` header: `hit` came from a saved copy, `miss` had no saved copy yet, so the server fetched it and tried to keep one, and `bypass` was fetched without keeping a copy.
+
+--env KEY=VALUE gives every process in the check a variable, such as a placeholder secret or a store setting. The check never reads the app's real config or secrets. It sets CARLOS_SOCKET, CARLOS_DB, CARLOS_HOST and CARLOS_REGION itself, so --env cannot set those.
 
 ### carlos promote
 
@@ -937,6 +941,8 @@ build that failed there is tried again, as a canary:
 ```sh
 carlos instances retry --app hello shop-1.hello.example.com
 ```
+
+For a rootfs app, RUNTIME says `rootfs`, or `rootfs, hibernates` for an instance that sleeps when idle. WORKERS counts the instance's running workers out of the ones it declares, and names a worker that keeps crashing. A binary instance shows `binary` and a dash.
 
 `--environment <e>` on `create`, and `set-environment` on a route that
 already exists, bind one instance to one of the app's named config bundles.

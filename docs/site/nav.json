@@ -1,12 +1,32 @@
 {
   "sections": [
     {
+      "title": "Guides",
+      "pages": [
+        {
+          "slug": "rails",
+          "label": "Run a Rails app",
+          "blurb": "Build a Rails 8 app into an image, ship it, and run it with a worker on your own boxes."
+        },
+        {
+          "slug": "laravel-and-django",
+          "label": "Laravel and Django",
+          "blurb": "What changes from the Rails guide for a Laravel or a Django app."
+        }
+      ]
+    },
+    {
       "title": "Reference",
       "pages": [
         {
           "slug": "cli",
           "label": "The CLI",
           "blurb": "Every carlos command, grouped by whether you are shipping an app, running a deployment, or on a box."
+        },
+        {
+          "slug": "rootfs",
+          "label": "Rootfs apps",
+          "blurb": "What a rootfs app's image is started with, what it can write, and where it may run."
         },
         {
           "slug": "scan-callbacks",

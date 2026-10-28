@@ -1,0 +1,68 @@
+diff --git a/app/controllers/pages_controller.rb b/app/controllers/pages_controller.rb
+index e735e10..96cb6ed 100644
+--- a/app/controllers/pages_controller.rb
++++ b/app/controllers/pages_controller.rb
+@@ -2,6 +2,7 @@ class PagesController < ApplicationController
+   def show
+     @done = Ping.where.not(done_at: nil).count
+     @total = Ping.count
++    @note = Ping.order(:id).last&.note
+     @heartbeats = Heartbeat.where(created_at: 1.hour.ago..).count
+     @uploads = Upload.with_attached_file.order(:id)
+     @cached_at = Rails.cache.fetch("cached_at", expires_in: 30.seconds) { Time.current }
+diff --git a/app/controllers/pings_controller.rb b/app/controllers/pings_controller.rb
+index f5b7020..e1e5779 100644
+--- a/app/controllers/pings_controller.rb
++++ b/app/controllers/pings_controller.rb
+@@ -1,6 +1,6 @@
+ class PingsController < ApplicationController
+   def create
+-    PingJob.perform_later(Ping.create!.id)
++    PingJob.perform_later(Ping.create!(note: "v2").id)
+     redirect_to root_path
+   end
+ end
+diff --git a/app/views/pages/show.html.erb b/app/views/pages/show.html.erb
+index 85757f5..df836d9 100644
+--- a/app/views/pages/show.html.erb
++++ b/app/views/pages/show.html.erb
+@@ -1,6 +1,7 @@
+ <h1>shop</h1>
+ 
+ <p>Jobs done: <%= @done %> of <%= @total %></p>
++<p>Latest note: <%= @note %></p>
+ <p>Heartbeats in the last hour: <%= @heartbeats %></p>
+ <p>This page was cached at <%= @cached_at %>.</p>
+ <p>Tables in its database: <%= @tables.join(", ") %>. Cable messages: <%= @cable_messages %>.</p>
+diff --git a/db/migrate/20261024000008_add_note_to_pings.rb b/db/migrate/20261024000008_add_note_to_pings.rb
+new file mode 100644
+index 0000000..358c58e
+--- /dev/null
++++ b/db/migrate/20261024000008_add_note_to_pings.rb
+@@ -0,0 +1,5 @@
++class AddNoteToPings < ActiveRecord::Migration[8.1]
++  def change
++    add_column :pings, :note, :string
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 5dab864..eb7266b 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_10_24_000007) do
++ActiveRecord::Schema[8.1].define(version: 2026_10_24_000008) do
+   create_table "active_storage_attachments", force: :cascade do |t|
+     t.string "name", null: false
+     t.string "record_type", null: false
+@@ -48,6 +48,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_10_24_000007) do
+     t.datetime "done_at"
+     t.datetime "created_at", null: false
+     t.datetime "updated_at", null: false
++    t.string "note"
+   end
+ 
+   create_table "solid_cable_messages", force: :cascade do |t|

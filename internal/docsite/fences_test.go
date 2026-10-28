@@ -19,6 +19,11 @@ var knownFenceLangs = map[string]bool{
 	// that page exists to prevent (hex secret, raw-byte key) is the one they
 	// make in whatever language they are in.
 	"python": true,
+	// dockerfile, ruby and php, for the Rails guide and the Laravel notes.
+	// The guide quotes the sample app's Dockerfile and Ruby config word for
+	// word (rails_sample_test.go holds it to that), and the Laravel notes
+	// show the one line of config/database.php that differs.
+	"dockerfile": true, "ruby": true, "php": true,
 }
 
 func TestFenceLanguagesAreDeclared(t *testing.T) {

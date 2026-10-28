@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -87,7 +88,7 @@ func TestRolloutWireShape(t *testing.T) {
 		t.Fatalf("instanceList: %v", err)
 	}
 	want := &apiRollout{Box: "b1", Installed: "v2", Serving: "v1", Good: "v1", Awake: true, HeldBy: "v2", Reason: "health", ConfigPending: true, SchedulerIdle: true}
-	if len(recs) != 3 || recs[0].Rollout == nil || *recs[0].Rollout != *want {
+	if len(recs) != 3 || recs[0].Rollout == nil || !reflect.DeepEqual(*recs[0].Rollout, *want) {
 		t.Fatalf("rollout decoded as %+v", recs)
 	}
 	if recs[1].Rollout == nil || recs[1].Rollout.Unavailable != "no-release-key" {

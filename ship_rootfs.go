@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -22,7 +23,62 @@ import (
 // through the console (API mode) or straight to the bucket (direct mode).
 
 // shipRootfsUsage is the rootfs form of ship's usage (RFS-1-C34).
-const shipRootfsUsage = "usage: carlos ship --app <a> --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit] [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--swap hold] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]\n       carlos ship --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit] --check"
+const shipRootfsUsage = "usage: carlos ship --app <a> --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit] [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--swap hold] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]\n       carlos ship --rootfs <image-or-dir> --processes <file.json> [--hibernate] [--jit] --check [--env KEY=VALUE ...]"
+
+// shipEnvFlagHelp is --env's help (RFS-4-C141).
+const shipEnvFlagHelp = "with --check, give every process a variable as KEY=VALUE, such as a placeholder secret. repeat it for more than one"
+
+// shipCheckEnvFlag is --env: repeatable, kept in the order given. Set does
+// not validate; parseShipCheckEnv runs the rules once over the whole list.
+// nil when the flag was never given.
+type shipCheckEnvFlag []string
+
+func (f *shipCheckEnvFlag) String() string { return strings.Join(*f, ",") }
+
+func (f *shipCheckEnvFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+// shipCheckOwnVars are the variables the check sets itself, as a box would,
+// which --env cannot set (RFS-4-C143).
+var shipCheckOwnVars = []string{"CARLOS_SOCKET", "CARLOS_DB", "CARLOS_HOST", "CARLOS_REGION"}
+
+// parseShipCheckEnv is --env's whole rule set, run at the flag before the
+// runtime is asked for anything. Each argument is split at its first =: KEY
+// before it, VALUE after it, which may be empty or hold more = and newlines.
+// A later argument with the same KEY replaces an earlier one. nil when none
+// were given.
+func parseShipCheckEnv(args []string) (map[string]string, error) {
+	var env map[string]string
+	for _, a := range args {
+		k, v, ok := strings.Cut(a, "=")
+		if !ok || k == "" {
+			return nil, fmt.Errorf("--env takes KEY=VALUE, and %s has no =", a)
+		}
+		if slices.Contains(shipCheckOwnVars, k) {
+			return nil, fmt.Errorf("--env cannot set %s: the check sets it, as a box would", k)
+		}
+		if env == nil {
+			env = map[string]string{}
+		}
+		env[k] = v
+	}
+	return env, nil
+}
+
+// shipEnvRefusal is --env's refusal, before anything else happens: with
+// anything but --check it is refused (RFS-4-C144), and its values meet
+// parseShipCheckEnv.
+func shipEnvRefusal(fs *flag.FlagSet, check bool, args []string) (map[string]string, error) {
+	if !flagWasSet(fs, "env") {
+		return nil, nil
+	}
+	if !check {
+		return nil, errors.New("--env works only with --check")
+	}
+	return parseShipCheckEnv(args)
+}
 
 // shipRootfsOnlyFlags are the flags that mean something only with --rootfs,
 // in the order their refusal names them (RFS-1-C38).
@@ -65,6 +121,7 @@ func shipRootfsOnlyRefusal(fs *flag.FlagSet) error {
 type rootfsShipOpts struct {
 	src, processesFile           string
 	hibernate, jit, check        bool
+	checkEnv                     map[string]string // --env, with --check
 	app, ver, label, notes, swap string
 	notesFile, console           string
 	assets                       []string // --assets; nil when not given
@@ -95,6 +152,10 @@ type builtRootfs struct {
 	image string
 	size  int64
 	jit   bool
+
+	// checkEnv is --env: variables the check gives every process, after the
+	// process's own env and before the check's own four.
+	checkEnv map[string]string
 }
 
 var (
@@ -232,6 +293,7 @@ func shipRootfsRun(ctx context.Context, o rootfsShipOpts) error {
 		return err
 	}
 	b.jit = o.jit
+	b.checkEnv = o.checkEnv
 	if o.check {
 		// From here a stop signal cancels the check, which removes its
 		// containers, volumes and image before it returns; the defer above

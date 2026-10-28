@@ -1,0 +1,19 @@
+<h1>shop</h1>
+
+<p>Jobs done: <%= @done %> of <%= @total %></p>
+<p>Heartbeats in the last hour: <%= @heartbeats %></p>
+<p>This page was cached at <%= @cached_at %>.</p>
+<p>Tables in its database: <%= @tables.join(", ") %>. Cable messages: <%= @cable_messages %>.</p>
+
+<%= button_to "Enqueue a job", pings_path %>
+
+<%= form_with url: uploads_path, multipart: true do |form| %>
+  <%= form.file_field :file %>
+  <%= form.submit "Upload a file" %>
+<% end %>
+
+<ul>
+  <% @uploads.each do |upload| %>
+    <li><%= link_to upload.file.filename, upload_path(upload) %></li>
+  <% end %>
+</ul>

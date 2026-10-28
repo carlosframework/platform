@@ -901,3 +901,296 @@ exit 0
 		t.Errorf("--check stored %v", files)
 	}
 }
+
+// runOf is the run argv the check gave process name, from f's recorded
+// calls; nil when it never ran.
+func (f *fakeCheck) runOf(name string) []string {
+	for _, c := range f.calls {
+		if c[0] == "run" && procOf(flagValue(c, "--name")) == name {
+			return c
+		}
+	}
+	return nil
+}
+
+// envArgs is the -e arguments of one run argv, in order.
+func envArgs(argv []string) []string {
+	var vars []string
+	for i, a := range argv {
+		if a == "-e" {
+			vars = append(vars, argv[i+1])
+		}
+	}
+	return vars
+}
+
+// A check without --env runs exactly the argv it always did: every flag, in
+// order, and no variable beyond the process's own and the check's four.
+func TestShipCheckWithoutEnvUnchanged(t *testing.T) {
+	noSettle(t)
+	for _, env := range []map[string]string{nil, {}} {
+		f := newFakeCheck(t)
+		b := shopBuild(t, shopProcs())
+		b.checkEnv = env
+		if r := runRootfsCheck(context.Background(), f.rt(), b, "/probe/carlos", f.out); r.failed {
+			t.Fatalf("report = %q", r.lines)
+		}
+		web := f.runOf("web")
+		if web == nil {
+			t.Fatal("web was never run")
+		}
+		name := flagValue(web, "--name")
+		prefix := strings.TrimSuffix(name, "-web")
+		id := strings.TrimPrefix(prefix, "carlos-check-")
+		want := []string{"run", "-d", "--name", name,
+			"--read-only", "--tmpfs", "/tmp",
+			"--memory", "1073741824", "--memory-swap", "1073741824",
+			"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+			"--platform", "linux/arm64", "--user", "65534:65534",
+			"-v", prefix + "-data:/data/instances/check",
+			"-v", prefix + "-run:/run/carlos/instances/check",
+			"-v", "/probe/carlos:/opt/carlos/carlos:ro",
+			"-e", "A_FIRST=1",
+			"-e", "CARLOS_DB=/data/instances/check/shop.example.com.db",
+			"-e", "CARLOS_HOST=shop.example.com",
+			"-e", "CARLOS_REGION=local",
+			"-e", "CARLOS_SOCKET=/run/carlos/instances/check/app.sock",
+			"-e", "PATH=/srv/bin:/usr/bin",
+			"-e", "SHOP_CERT=" + shopCert,
+			"-e", "SHOP_MODE=production",
+			"-w", "/srv",
+			"--entrypoint", "/srv/server",
+			"--label", "carlos-check=" + id,
+			prefix + ":latest", "--port", "x",
+		}
+		if !slices.Equal(web, want) {
+			t.Errorf("env %#v: web's argv\n got %q\nwant %q", env, web, want)
+		}
+		jobs := f.runOf("jobs")
+		wantJobs := []string{
+			"CARLOS_DB=/data/instances/check/shop.example.com.db", "CARLOS_HOST=shop.example.com",
+			"CARLOS_REGION=local", "CARLOS_SOCKET=/run/carlos/instances/check/app.sock",
+		}
+		if got := envArgs(jobs); !slices.Equal(got, wantJobs) {
+			t.Errorf("env %#v: jobs' variables %q, want %q", env, got, wantJobs)
+		}
+	}
+}
+
+// --env reaches every process of the check, as one -e argument each.
+func TestShipCheckEnvReachesEveryProcess(t *testing.T) {
+	noSettle(t)
+	env, err := parseShipCheckEnv([]string{
+		"SECRET_KEY_BASE=x", "CARLOS_STORE_REGION=eu-west-1", "A=b=c",
+		"REPEATED=first", "EMPTY=", "SHOP_MODE=staging", "REPEATED=last",
+		"MULTI=line one\nline two",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeCheck(t)
+	b := shopBuild(t, shopProcs())
+	b.checkEnv = env
+	if r := runRootfsCheck(context.Background(), f.rt(), b, "/probe/carlos", f.out); r.failed {
+		t.Fatalf("report = %q", r.lines)
+	}
+	given := []string{
+		"A=b=c", "CARLOS_STORE_REGION=eu-west-1", "EMPTY=", "MULTI=line one\nline two",
+		"REPEATED=last", "SECRET_KEY_BASE=x",
+	}
+	checks := []string{
+		"CARLOS_DB=/data/instances/check/shop.example.com.db", "CARLOS_HOST=shop.example.com",
+		"CARLOS_REGION=local", "CARLOS_SOCKET=/run/carlos/instances/check/app.sock",
+	}
+	for _, name := range []string{release.ProcessRelease, release.ProcessWeb, "jobs"} {
+		argv := f.runOf(name)
+		if argv == nil {
+			t.Fatalf("%s was never run", name)
+		}
+		vars := envArgs(argv)
+		for _, want := range append(slices.Clone(given), checks...) {
+			if !slices.Contains(vars, want) {
+				t.Errorf("%s: no -e %q in %q", name, want, vars)
+			}
+		}
+		if slices.Contains(vars, "REPEATED=first") {
+			t.Errorf("%s: a repeated KEY kept its first value: %q", name, vars)
+		}
+		// One argument per variable, never a file.
+		if slices.Contains(argv, "--env-file") {
+			t.Errorf("%s takes an env file", name)
+		}
+	}
+	// A process's own value gives way to --env, for web only: the others
+	// declare no SHOP_MODE.
+	if vars := envArgs(f.runOf(release.ProcessWeb)); !slices.Contains(vars, "SHOP_MODE=staging") || slices.Contains(vars, "SHOP_MODE=production") {
+		t.Errorf("web's SHOP_MODE: %q", vars)
+	}
+
+	// Even a clash the flag rules refuse could not win: the check's four
+	// are set after everything else.
+	f = newFakeCheck(t)
+	b = shopBuild(t, shopProcs())
+	b.checkEnv = map[string]string{"CARLOS_SOCKET": "/elsewhere.sock", "CARLOS_DB": "x", "CARLOS_HOST": "y", "CARLOS_REGION": "z"}
+	if r := runRootfsCheck(context.Background(), f.rt(), b, "/probe/carlos", f.out); r.failed {
+		t.Fatalf("report = %q", r.lines)
+	}
+	for _, name := range []string{release.ProcessRelease, release.ProcessWeb, "jobs"} {
+		if vars := envArgs(f.runOf(name)); !containsAll(vars, checks) {
+			t.Errorf("%s: the check's four lost to --env: %q", name, vars)
+		}
+		for _, v := range envArgs(f.runOf(name)) {
+			if strings.HasPrefix(v, "CARLOS_") && !slices.Contains(checks, v) {
+				t.Errorf("%s: %q beat the check's value", name, v)
+			}
+		}
+	}
+}
+
+func containsAll(have, want []string) bool {
+	for _, w := range want {
+		if !slices.Contains(have, w) {
+			return false
+		}
+	}
+	return true
+}
+
+// Every refusal comes at the flag, before the runtime is asked for anything:
+// through the binary, with a runtime stub that records each call it gets.
+func TestShipCheckEnvRefusals(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the carlos binary")
+	}
+	run, bucket := versioningCLI(t)
+	dir, _ := rootfsRailsDir(t)
+	bin, work := t.TempDir(), t.TempDir()
+	logPath := filepath.Join(work, "log")
+	stubRuntime(t, bin, "docker", fmt.Sprintf("echo \"$@\" >> '%s'\nexit 0\n", logPath))
+	procs := filepath.Join(work, "processes.json")
+	if err := os.WriteFile(procs, []byte(`{"web": {"command": ["bin/rails", "server"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("CARLOS_CONTAINER_RUNTIME", "")
+	t.Setenv("TMPDIR", tmp)
+
+	check := []string{"ship", "--rootfs", dir, "--processes", procs, "--check"}
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"no equals sign", append(slices.Clone(check), "--env", "SECRET_KEY_BASE"), "--env takes KEY=VALUE, and SECRET_KEY_BASE has no ="},
+		{"empty argument", append(slices.Clone(check), "--env", ""), "--env takes KEY=VALUE, and  has no ="},
+		{"empty KEY", append(slices.Clone(check), "--env", "=v"), "--env takes KEY=VALUE, and =v has no ="},
+		{"bad one after a good one", append(slices.Clone(check), "--env", "A=b", "--env", "oops"), "--env takes KEY=VALUE, and oops has no ="},
+		{"CARLOS_SOCKET", append(slices.Clone(check), "--env", "CARLOS_SOCKET=/x"), "--env cannot set CARLOS_SOCKET: the check sets it, as a box would"},
+		{"CARLOS_DB", append(slices.Clone(check), "--env", "CARLOS_DB="), "--env cannot set CARLOS_DB: the check sets it, as a box would"},
+		{"CARLOS_HOST", append(slices.Clone(check), "--env", "CARLOS_HOST=x=y"), "--env cannot set CARLOS_HOST: the check sets it, as a box would"},
+		{"CARLOS_REGION", append(slices.Clone(check), "--env", "CARLOS_REGION=eu"), "--env cannot set CARLOS_REGION: the check sets it, as a box would"},
+		{"without check, rootfs", []string{"ship", "--app", "shop", "--rootfs", dir, "--processes", procs, "--env", "A=b"}, "--env works only with --check"},
+		{"without check, binary", []string{"ship", "--app", "shop", "--env", "A=b", "x"}, "--env works only with --check"},
+		{"without check, a bad value too", []string{"ship", "--app", "shop", "--rootfs", dir, "--processes", procs, "--env", "oops"}, "--env works only with --check"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := run(c.args...)
+			if err == nil {
+				t.Fatalf("ship %q succeeded:\n%s", c.args, out)
+			}
+			if !strings.Contains(out, c.want+"\n") {
+				t.Fatalf("ship %q does not say %q:\n%s", c.args, c.want, out)
+			}
+			if log, err := os.ReadFile(logPath); err == nil {
+				t.Fatalf("the runtime was called:\n%s", log)
+			}
+		})
+	}
+	if files := rootfsStoredFiles(t, bucket); len(files) != 0 {
+		t.Errorf("refused ships stored %v", files)
+	}
+	if left := rootfsScratchLeft(t, tmp); len(left) != 0 {
+		t.Errorf("a refusal left scratch: %v", left)
+	}
+	out, _ := run("ship", "-h")
+	if want := "with --check, give every process a variable as KEY=VALUE, such as a placeholder secret. repeat it for more than one"; !strings.Contains(out, want) {
+		t.Errorf("ship -h does not give --env's help:\n%s", out)
+	}
+	if want := "--check [--env KEY=VALUE ...]"; !strings.Contains(out+shipRootfsUsage, want) {
+		t.Errorf("the usage does not end %q", want)
+	}
+}
+
+// --env through the binary: the values reach the runtime as -e arguments
+// of every process, and nowhere else.
+func TestShipCheckEnvThroughTheBinary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the carlos binary")
+	}
+	run, _ := versioningCLI(t)
+	dir, _ := rootfsRailsDir(t)
+	bin, work := t.TempDir(), t.TempDir()
+	logPath := filepath.Join(work, "log")
+	stubRuntime(t, bin, "docker", fmt.Sprintf(`log='%s'
+work='%s'
+echo "$@" >> "$log"
+case "$1" in
+info) env | LC_ALL=C sort > "$work/env-info"; echo aarch64 ;;
+import) cat > /dev/null ;;
+run) env | LC_ALL=C sort > "$work/env-run"
+     prev=
+     for a in "$@"; do
+       if [ "$prev" = -e ]; then
+         case "$a" in MULTI=*) printf '%%s' "${a#MULTI=}" > "$work/multi" ;; esac
+       fi
+       prev=$a
+     done ;;
+exec) echo '{"status":200,"after_ms":7}' ;;
+inspect) echo '{"Running":true}' ;;
+esac
+exit 0
+`, logPath, work))
+	procs := filepath.Join(work, "processes.json")
+	if err := os.WriteFile(procs, []byte(`{"web": {"command": ["bin/rails", "server"], "working_dir": "/rails"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(work, "probe")
+	if err := os.WriteFile(probe, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("CARLOS_CONTAINER_RUNTIME", "")
+	t.Setenv("CARLOS_CHECK_PROBE", probe)
+	t.Setenv("TMPDIR", t.TempDir())
+
+	out, err := run("ship", "--rootfs", dir, "--processes", procs, "--check",
+		"--env", "SECRET_KEY_BASE=x", "--env", "CARLOS_STORE_REGION=eu-west-1", "--env", "A=b=c",
+		"--env", "REPEATED=first", "--env", "REPEATED=last", "--env", "MULTI=one\ntwo")
+	if err != nil {
+		t.Fatalf("ship --check --env: %v\n%s", err, out)
+	}
+	log, _ := os.ReadFile(logPath)
+	for _, want := range []string{" -e SECRET_KEY_BASE=x ", " -e CARLOS_STORE_REGION=eu-west-1 ", " -e A=b=c ", " -e REPEATED=last "} {
+		if !strings.Contains(string(log), want) {
+			t.Errorf("the runtime never saw %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(string(log), "REPEATED=first") {
+		t.Errorf("a repeated KEY kept its first value:\n%s", log)
+	}
+	if multi, err := os.ReadFile(filepath.Join(work, "multi")); err != nil || string(multi) != "one\ntwo" {
+		t.Errorf("MULTI reached the runtime as %q (%v), want one argument with its newline", multi, err)
+	}
+	info, _ := os.ReadFile(filepath.Join(work, "env-info"))
+	runEnv, _ := os.ReadFile(filepath.Join(work, "env-run"))
+	if !bytes.Equal(info, runEnv) {
+		t.Errorf("the runtime ran web in another environment:\ninfo:\n%s\nrun:\n%s", info, runEnv)
+	}
+	for _, name := range []string{"SECRET_KEY_BASE", "CARLOS_STORE_REGION"} {
+		if bytes.Contains(runEnv, []byte(name+"=")) {
+			t.Errorf("the runtime's own environment has %s", name)
+		}
+	}
+}

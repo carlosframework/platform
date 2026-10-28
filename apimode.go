@@ -3331,6 +3331,13 @@ type apiInstanceRecord struct {
 	// STATIC record (#82's attach writes one) from a real instance — a
 	// static record is a static-deploy target, not an instance to adopt.
 	Kind string `json:"kind"`
+	// Runtime and Hibernate are the record's runtime ("" binary,
+	// "rootfs-v1") and its hibernation, fixed when the create door minted
+	// it (rootfs spec §5.0). Hibernate is nil on a binary record and from an
+	// older console; the RUNTIME column and create's rootfs line read both
+	// (instances_rootfs.go).
+	Runtime   string `json:"runtime"`
+	Hibernate *bool  `json:"hibernate"`
 	// StagedVersion is the console's additive staged_version join (Task 8,
 	// issue #78): whichever version a box's adopt pass last reported for
 	// this host, via status/boxes/<label>.json. Fresh-ish for as long as
@@ -3457,6 +3464,19 @@ type apiRollout struct {
 	// rollout scheduler. When set the box reports no per-host state: awake
 	// and scheduler_idle are meaningless false.
 	Unavailable string `json:"unavailable,omitempty"`
+	// Workers is a rootfs instance's workers as its box reports them,
+	// sorted by name; absent for a binary instance, an asleep one, one that
+	// declares none, and from an older console. The WORKERS column reads it.
+	Workers []apiWorker `json:"workers,omitempty"`
+}
+
+// apiWorker mirrors the console's workerView: one worker's name, its
+// box's state word (running, restarting, crash-loop or stopped) and its
+// restarts since it was last declared.
+type apiWorker struct {
+	Name     string `json:"name"`
+	State    string `json:"state"`
+	Restarts int    `json:"restarts,omitempty"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
