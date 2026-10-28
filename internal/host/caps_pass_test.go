@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/caps"
@@ -854,4 +855,46 @@ func TestCapabilityPassStampsDBPathEvenWhenConvergeIsRefused(t *testing.T) {
 	if got.DBPath != want {
 		t.Errorf("DBPath = %q, want %q — a capability refusal is not a reason to stop replicating data", got.DBPath, want)
 	}
+}
+
+// captureLogThen is captureLog that also calls fn, once, when a line
+// containing marker is logged, before the logging call returns: a test
+// can act at the moment the code under test announces a step.
+func captureLogThen(t *testing.T, marker string, fn func()) func() string {
+	t.Helper()
+	w := &markerWriter{marker: marker, fn: fn}
+	old := log.Writer()
+	flags := log.Flags()
+	log.SetOutput(w)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(old); log.SetFlags(flags) })
+	return w.String
+}
+
+type markerWriter struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	marker string
+	fn     func()
+	fired  bool
+}
+
+func (w *markerWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	fire := !w.fired && bytes.Contains(p, []byte(w.marker))
+	if fire {
+		w.fired = true
+	}
+	w.mu.Unlock()
+	if fire {
+		w.fn()
+	}
+	return n, err
+}
+
+func (w *markerWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }

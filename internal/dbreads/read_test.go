@@ -528,13 +528,23 @@ func (s slowPicked) Put(ctx context.Context, key string, body []byte, ifMatch st
 // one from whenever the election's answer arrived (Astra round 1, finding
 // 3): a hung read ends by picked.Deadline, and a read whose election
 // answered after its deadline starts no work at all.
+//
+// The margins are wide enough for a loaded runner (CI 2026-10-25 and
+// 2026-10-27: a 600 ms deadline passed before the dial, and an answer 100 ms
+// late plus scheduling ran past a 150 ms allowance) and still tell the bug
+// apart: a deadline taken afresh when the election answered would end the
+// first case a whole delay (1 s) late, over twice the allowance.
 func TestServeKeepsThePublishedDeadline(t *testing.T) {
 	t.Parallel()
+	// slack is how long after the later of the published deadline and the
+	// election's answer the read may end: the result's own write and the
+	// scheduler.
+	const slack = 500 * time.Millisecond
 	for name, c := range map[string]struct {
 		deadline, delay time.Duration
 		dials           int64
 	}{
-		"a late answer inside the deadline": {deadline: 600 * time.Millisecond, delay: 300 * time.Millisecond, dials: 1},
+		"a late answer inside the deadline": {deadline: 2500 * time.Millisecond, delay: time.Second, dials: 1},
 		"an answer after the deadline":      {deadline: 200 * time.Millisecond, delay: 300 * time.Millisecond, dials: 0},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -561,7 +571,9 @@ func TestServeKeepsThePublishedDeadline(t *testing.T) {
 			if r.State != StateFailed || r.Code != CodeInterrupted || w.dials.Load() != c.dials {
 				t.Fatalf("result %+v, %d worker connections", r, w.dials.Load())
 			}
-			if over := r.Ended.Sub(p.Deadline); over > 150*time.Millisecond {
+			// An answer after the deadline cannot end the read before it
+			// arrives: that much past the deadline is allowed too.
+			if over := r.Ended.Sub(p.Deadline); over > slack+max(0, c.delay-c.deadline) {
 				t.Fatalf("the read ran %s past the deadline it published", over)
 			}
 		})

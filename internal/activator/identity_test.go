@@ -29,7 +29,7 @@ func stageVersion(t *testing.T, b *ExecBackend, host, ver, body string) string {
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\n# "+ver+"\n"+body), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte("#!/bin/sh\n# "+ver+"\n"+body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	repointLiveLink(t, b, host, bin)
@@ -152,7 +152,7 @@ func TestStartGenExeFlatExecsTheRecordedFile(t *testing.T) {
 		t.Fatalf("StartGenExe: %v", err)
 	}
 	defer proc.Stop(context.Background()) //nolint:errcheck
-	if got := waitForFile(t, marker, 2*time.Second); got != a {
+	if got := waitForFileContent(t, marker, 2*time.Second); got != a {
 		t.Fatalf("execd %q, want the recorded %q", got, a)
 	}
 	// No TierOf here, so the build's tier is GenTier's fallback, the default.
@@ -208,7 +208,7 @@ func TestStartGenExeFlatPerGenBindsTheGenerationSocket(t *testing.T) {
 	if g.Socket != own || g.Control != own+".control" || !isSocket(own) {
 		t.Fatalf("handle = %+v, want generation 9's bound socket %s", g, own)
 	}
-	if got := waitForFile(t, marker, 2*time.Second); got != a {
+	if got := waitForFileContent(t, marker, 2*time.Second); got != a {
 		t.Fatalf("execd %q, want the recorded %q", got, a)
 	}
 	if _, err := os.Lstat(rt.Socket); !os.IsNotExist(err) {
@@ -243,7 +243,7 @@ func TestStartGenExeForeignRunsOnTheCanonicalSocket(t *testing.T) {
 	if g.Socket != rt.Socket || g.Build != "vA" {
 		t.Fatalf("handle = %+v, want vA on the canonical %s", g, rt.Socket)
 	}
-	if got := waitForFile(t, marker, 2*time.Second); got != a {
+	if got := waitForFileContent(t, marker, 2*time.Second); got != a {
 		t.Fatalf("execd %q, want the recorded %q", got, a)
 	}
 }
@@ -265,7 +265,7 @@ func TestSeedExeFlatRunsTheRecordedFile(t *testing.T) {
 	if err := b.SeedExe(context.Background(), rt, id); err != nil {
 		t.Fatalf("SeedExe: %v", err)
 	}
-	if got := waitForFile(t, marker, time.Second); got != a {
+	if got := waitForFileContent(t, marker, time.Second); got != a {
 		t.Fatalf("seeded with %q, want the recorded %q", got, a)
 	}
 
@@ -282,7 +282,7 @@ func TestSeedExeFlatRunsTheRecordedFile(t *testing.T) {
 	if err := b.Seed(context.Background(), rt); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	if got := waitForFile(t, marker, time.Second); got != b.liveLink(host) {
+	if got := waitForFileContent(t, marker, time.Second); got != b.liveLink(host) {
 		t.Fatalf("Seed ran %q, want the live link (today's, which resolves to %s)", got, bPath)
 	}
 }
@@ -566,7 +566,7 @@ func TestADeclinedLinkOutsideTheStoreAsksRootForNothing(t *testing.T) {
 	b.Control = identityControl{ctl}
 	rt.Seed = `["seed"]`
 	hand := filepath.Join(t.TempDir(), "app")
-	if err := os.WriteFile(hand, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := writeExecutable(hand, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	repointLiveLink(t, b, rt.Host, hand)
@@ -610,7 +610,7 @@ func TestADeclinedFlatSeedRunsThePinnedFile(t *testing.T) {
 	if err := b.Seed(context.Background(), rt); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	if got := waitForFile(t, marker, time.Second); got != v1 {
+	if got := waitForFileContent(t, marker, time.Second); got != v1 {
 		t.Fatalf("seeded with %q, want the pinned %q", got, v1)
 	}
 	if got := g.builds(); !slices.Equal(got, []string{"v1"}) {
@@ -689,7 +689,7 @@ func TestBuildIdentityNamesTheStagedCopy(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n# v1\n"), 0o755); err != nil {
+	if err := writeExecutable(path, []byte("#!/bin/sh\n# v1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sum, err := release.FileSHA256(path)

@@ -222,7 +222,7 @@ func TestExecBackendStartChildRegion(t *testing.T) {
 				defer proc.Stop(context.Background())
 			}
 			child := map[string]string{}
-			for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+			for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 				if k, v, ok := strings.Cut(line, "="); ok {
 					child[k] = v
 				}
@@ -254,7 +254,7 @@ func TestExecBackendStartChildHandsTheHost(t *testing.T) {
 		defer proc.Stop(context.Background())
 	}
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}

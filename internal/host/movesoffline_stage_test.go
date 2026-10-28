@@ -237,7 +237,8 @@ func TestOfflineStageThenStartThenSealSkipsThePreCopy(t *testing.T) {
 	// object the stage copied is still in the replica, unchanged, and the
 	// seal copied none of those (the loop below).
 	kept := 0
-	for rel, o := range sw.replicaRel() {
+	atSeal := sw.replicaRel()
+	for rel, o := range atSeal {
 		if s, ok := preStaged[rel]; ok && s.Size == o.Size && preReplica[rel].ETag == o.ETag {
 			kept++
 		}
@@ -246,11 +247,18 @@ func TestOfflineStageThenStartThenSealSkipsThePreCopy(t *testing.T) {
 		t.Fatal("fixture: no pre-copied object survived to the seal, so nothing shows a skip")
 	}
 	t.Logf("the seal copied %d of %d objects; %d were pre-copied and skipped", len(sealCopies), len(sw.replicaRel()), kept)
+	// A recopy is wrong only for an object the replica still holds as the
+	// stage copied it. Litestream rewrites a snapshot under the same key
+	// (0009/<range>.ltx, same size, a new header timestamp) when its
+	// compaction runs again, and then the seal must copy it: comparing
+	// against the replica as it was at the stage alone failed whenever that
+	// rewrite landed in between (here at -cpu 4 without load, 3 of 9).
 	for _, k := range sealCopies {
 		rel := strings.TrimPrefix(k, sealPrefix+"/"+offHost+"/")
 		s, staged := preStaged[rel]
 		o, listed := preReplica[rel]
-		if staged && listed && s.Size == o.Size && s.ETag == o.ETag {
+		now, still := atSeal[rel]
+		if staged && listed && still && s.Size == o.Size && s.ETag == o.ETag && now.ETag == o.ETag && now.Size == o.Size {
 			t.Fatalf("the seal recopied %s, which the stage had copied", rel)
 		}
 	}

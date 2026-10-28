@@ -64,8 +64,8 @@ func TestStartGenWithGenerationsOffIsStart(t *testing.T) {
 		proc, _, _ = b.StartGen(ctx, rt, 5, false) // the recorder never binds; a health error is expected
 		close(done)
 	}()
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
-	gotEnv := strings.TrimSpace(waitForFile(t, envPath, time.Second))
+	gotArgv := strings.Fields(waitForFileContent(t, argvPath, time.Second))
+	gotEnv := strings.TrimSpace(waitForFileContent(t, envPath, time.Second))
 	cancel() // recorded: end the health wait the recorder never answers
 	<-done
 	if proc != nil {

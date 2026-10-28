@@ -82,7 +82,7 @@ func stageHelperApp(t *testing.T, b *ExecBackend, host, ver string) string {
 	}
 	bin := filepath.Join(vdir, "app")
 	script := fmt.Sprintf("#!/bin/sh\nexec '%s' -test.run='^TestInstanceKeyHelperProcess$'\n", self)
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {

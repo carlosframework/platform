@@ -99,6 +99,7 @@ func applyChannelUpdateWith(t *testing.T, f *channelFixture, version string, bod
 	if err := f.a.Run(ctx, false); err != nil {
 		t.Fatal(err)
 	}
+	awaitApplyLockFree(t, f.a)
 	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || r.Version != version {
 		t.Fatalf("the update to %s did not apply: %+v", version, r)
 	}

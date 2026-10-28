@@ -701,7 +701,7 @@ func TestALiveExecGateGatesTheFlatLiveLinkSpawn(t *testing.T) {
 			t.Fatalf("spawn = %v", err)
 		}
 		defer p.Stop(context.Background())
-		if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != v1 {
+		if got := strings.TrimSpace(waitForFileContent(t, out, 5*time.Second)); got != v1 {
 			t.Fatalf("$0 = %q, want the staged v1 the gate was asked about (%s)", got, v1)
 		}
 		if ver != "v1" || !slices.Equal(g.builds(), []string{"v1"}) {
@@ -738,7 +738,7 @@ func TestALiveExecGateGatesTheFlatLiveLinkSpawn(t *testing.T) {
 			t.Fatalf("spawn = %v", err)
 		}
 		defer p.Stop(context.Background())
-		if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != b.liveLink(rt.Host) || ver != "v1" {
+		if got := strings.TrimSpace(waitForFileContent(t, out, 5*time.Second)); got != b.liveLink(rt.Host) || ver != "v1" {
 			t.Fatalf("$0 = %q, version %q; want today's exec of %s, v1", got, ver, b.liveLink(rt.Host))
 		}
 	})
@@ -803,7 +803,7 @@ func TestALiveExecGateGatesAWorkerSpawnFromTheLiveLink(t *testing.T) {
 		t.Fatalf("recycle onto the captured v1 = %v", err)
 	}
 	defer p.Stop(context.Background())
-	if id != onto || strings.TrimSpace(waitForFile(t, out, 5*time.Second)) != v1 {
+	if id != onto || strings.TrimSpace(waitForFileContent(t, out, 5*time.Second)) != v1 {
 		t.Fatalf("recycled %+v, want the captured v1", id)
 	}
 	if !slices.Equal(g.builds(), []string{"v2"}) {
@@ -956,7 +956,7 @@ func TestALiveExecGateGatesTheLegacySidecarStart(t *testing.T) {
 			t.Fatalf("StartSidecar = %v", err)
 		}
 		defer p.Stop(context.Background())
-		if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != v1 {
+		if got := strings.TrimSpace(waitForFileContent(t, out, 5*time.Second)); got != v1 {
 			t.Fatalf("sidecar $0 = %q, want the staged v1 the gate was asked about (%s)", got, v1)
 		}
 		if !slices.Equal(g.builds(), []string{"v1"}) {
@@ -988,7 +988,7 @@ func TestALiveExecGateGatesTheLegacySidecarStart(t *testing.T) {
 			t.Fatalf("StartSidecar = %v", err)
 		}
 		defer p.Stop(context.Background())
-		if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != b.liveLink(rt.Host) {
+		if got := strings.TrimSpace(waitForFileContent(t, out, 5*time.Second)); got != b.liveLink(rt.Host) {
 			t.Fatalf("sidecar $0 = %q, want today's exec of %s", got, b.liveLink(rt.Host))
 		}
 	})

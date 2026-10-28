@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -567,7 +566,7 @@ func TestANestedUnversionedLinkWithNoHookWakesAsToday(t *testing.T) {
 	eb, rt := nestedBackend(t, ctl, unit)
 	eb.Control = rootLikeControl{identityControl{ctl}}
 	hand := filepath.Join(t.TempDir(), "app")
-	if err := os.WriteFile(hand, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := writeExecutable(hand, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	repointLiveLink(t, eb, rt.Host, hand)

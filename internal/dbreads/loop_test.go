@@ -159,12 +159,18 @@ func TestADrainingBoxDoesNotPick(t *testing.T) {
 		c.Draining = flip.Load
 		c.Jitter = func() time.Duration { flip.Store(true); return time.Millisecond }
 	})
-	healthy, _ := fx.agent("uk-1")
+	healthy, hw := fx.agent("uk-1")
 	for i := 0; i < 5; i++ {
 		req := fx.request("SELECT 1", "")
 		fx.submit(req)
 		drain.Pass(context.Background()) // first: it passes the first check, then drains in its jitter
 		drain.Wait()
+		// The last read's worker unit goes away after its connection does,
+		// as systemd's deactivation does: a pass before then counts it as an
+		// orphan and admits nothing, and this test makes one pass a read
+		// (CI 2026-10-26, "no result for dbr_..."). Production passes again
+		// on its ticker; here, wait for the unit to go.
+		waitFor(t, "the last worker unit to go", func() bool { return hw.live.Load() == 0 })
 		healthy.Pass(context.Background())
 		healthy.Wait()
 		if _, _, r := fx.answer(req.ID); r.Box != "uk-1" {

@@ -837,7 +837,7 @@ func TestHAWakeRequestCounts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return e, s.fx.Requests()[n:]
+		return e, s.wakePathRequests(s.fx.Requests()[n:])
 	}
 	e, reqs := wake()
 	// A first wake: the lock's three, then the launch's publish of its
@@ -869,6 +869,40 @@ func TestHAWakeRequestCounts(t *testing.T) {
 	if v := s.lockView(t); v.Lock.Release == nil || !v.Lock.Release.Clean {
 		t.Fatalf("the restored wake's release: %+v", v.Lock.Release)
 	}
+}
+
+// wakePathRequests is reqs without the replica's level listings
+// ("LIST <host>/0001/" ... "LIST <host>/0009/"). Those are litestream's
+// compaction and snapshot monitors, which the store starts in goroutines
+// of their own when the wake opens it: they list their level once at
+// start, whenever they are scheduled, so on a loaded runner they land
+// before the wake returns and otherwise after it (CI, 2026-10-26 and
+// 2026-10-27). They are replication's requests, not the wake's, and
+// counting them made the wake's budget depend on the scheduler.
+func (s *haSvc) wakePathRequests(reqs []string) []string {
+	prefix := s.b.Cfg.hibernatePrefix(s.rt.Host) + "/"
+	var out []string
+	for _, r := range reqs {
+		if level, ok := strings.CutPrefix(r, "LIST "+prefix); ok && isReplicaLevelDir(level) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// isReplicaLevelDir reports whether rel is one of litestream's level
+// directories as a listing names it: four digits and a slash.
+func isReplicaLevelDir(rel string) bool {
+	if len(rel) != 5 || rel[4] != '/' {
+		return false
+	}
+	for _, c := range rel[:4] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // I1, the failed wake (final review F1): the tracked invocation is gone,

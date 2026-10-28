@@ -229,7 +229,7 @@ func TestWorkerCapturedBuildSurvivesARestageOfItsReusedName(t *testing.T) {
 	}
 	// The child's own startup write, waited out so it cannot land after the
 	// removal below and pass for the recycle's.
-	if got := strings.TrimSpace(waitForFile(t, argv0, 5*time.Second)); got != stagedA {
+	if got := strings.TrimSpace(waitForFileContent(t, argv0, 5*time.Second)); got != stagedA {
 		t.Fatalf("the wake exec'd %q; want A's staged path %s", got, stagedA)
 	}
 	captured := a.entryServing(host)
@@ -297,7 +297,7 @@ func TestWorkerCapturedBuildSurvivesARestageOfItsReusedName(t *testing.T) {
 		t.Fatalf("crash the worker: %v", err)
 	}
 	a.sweepOnce()
-	if got := strings.TrimSpace(waitForFile(t, argv0, 5*time.Second)); got != stagedA {
+	if got := strings.TrimSpace(waitForFileContent(t, argv0, 5*time.Second)); got != stagedA {
 		t.Fatalf("the recycle exec'd %q; want A's staged path %s", got, stagedA)
 	}
 	waitFor(t, "the recycle to land", func() bool {
@@ -472,7 +472,7 @@ func TestWorkerFromAChainedLinkIsPublishedByPath(t *testing.T) {
 	if err := a.WakeWorker(rt); err != nil {
 		t.Fatalf("WakeWorker: %v", err)
 	}
-	if got := strings.TrimSpace(waitForFile(t, argv0, 5*time.Second)); got != staged {
+	if got := strings.TrimSpace(waitForFileContent(t, argv0, 5*time.Second)); got != staged {
 		t.Fatalf("the wake exec'd %q; want %s", got, staged)
 	}
 	if id := a.entryServing(host); id.Version != "" || id.StagedPath != staged {

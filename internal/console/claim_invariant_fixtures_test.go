@@ -442,7 +442,7 @@ func (cx *claimCase) scanObjectStaged(t *testing.T) {
 	if err != nil || rec == nil || rec.Provisioned == nil {
 		t.Fatalf("granted store record %+v %v", rec, err)
 	}
-	cx.scanFake.PutObject(rec.Provisioned.Bucket, "claim-fixture.txt", `"claim-fixture"`, time.Now().Add(-time.Hour), 3)
+	cx.scanFake.PutObject(rec.Provisioned.Bucket, "claim-fixture.txt", `"claim-fixture"`, claimFixtureModified, 3)
 }
 
 // scanQueued stages one on-demand item for the drain to read.

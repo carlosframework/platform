@@ -112,6 +112,18 @@ func (w *inProcWorkers) units(context.Context) (int, error) { return int(w.live.
 
 func plentyFree() (uint64, uint64, error) { return 100 << 30, 200 << 30, nil }
 
+// waitFor polls cond until it holds, failing the test after ten seconds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 type fixture struct {
 	t        *testing.T
 	store    release.Store

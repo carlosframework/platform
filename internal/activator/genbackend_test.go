@@ -22,7 +22,7 @@ import (
 func TestVerifyStaged(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "app")
-	if err := os.WriteFile(bin, []byte("build v2"), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte("build v2"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte("build v2"))
@@ -113,7 +113,7 @@ func TestExecBackendStartStagedExecsTheStagedPath(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(v2), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(v2, []byte("#!/bin/sh\nprintf '%s' \"$0\" > '"+marker+"'\n"), 0o755); err != nil {
+	if err := writeExecutable(v2, []byte("#!/bin/sh\nprintf '%s' \"$0\" > '"+marker+"'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	rt := registry.Route{Host: host, Kind: "instance", DBPath: filepath.Join(b.DataDir, host+".db"),
@@ -123,7 +123,7 @@ func TestExecBackendStartStagedExecsTheStagedPath(t *testing.T) {
 		t.Fatalf("StartStaged: %v", err)
 	}
 	defer proc.Stop(context.Background()) //nolint:errcheck
-	if got := waitForFile(t, marker, 2*time.Second); got != v2 {
+	if got := waitForFileContent(t, marker, 2*time.Second); got != v2 {
 		t.Fatalf("the generation execd %q, want the staged %q", got, v2)
 	}
 }
@@ -143,7 +143,7 @@ func TestExecBackendStartStagedReturnsTheProcessAtOnce(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(v2), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(v2, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil { // never binds
+	if err := writeExecutable(v2, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil { // never binds
 		t.Fatal(err)
 	}
 	rt := registry.Route{Host: host, Kind: "instance", DBPath: filepath.Join(b.DataDir, host+".db"),
@@ -187,7 +187,7 @@ func TestExecBackendStartStagedRunsAForeignRowOnItsCanonicalSocket(t *testing.T)
 	if err := os.MkdirAll(filepath.Dir(v2), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(v2, []byte("#!/bin/sh\nprintf '%s' \"$0\" > '"+marker+"'\n"), 0o755); err != nil {
+	if err := writeExecutable(v2, []byte("#!/bin/sh\nprintf '%s' \"$0\" > '"+marker+"'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	rt := registry.Route{Host: host, Kind: "instance", DBPath: filepath.Join(b.DataDir, host+".db"),
@@ -203,7 +203,7 @@ func TestExecBackendStartStagedRunsAForeignRowOnItsCanonicalSocket(t *testing.T)
 	if g.Socket != rt.Socket || g.Control != rt.Socket+".control" {
 		t.Fatalf("foreign generation sockets %q %q, want the canonical %q", g.Socket, g.Control, rt.Socket)
 	}
-	if got := waitForFile(t, marker, 2*time.Second); got != v2 {
+	if got := waitForFileContent(t, marker, 2*time.Second); got != v2 {
 		t.Fatalf("the generation execd %q, want the staged %q", got, v2)
 	}
 }
@@ -218,7 +218,7 @@ func TestExecBackendStartStagedClearsALeftoverCanonicalLink(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(v2), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(v2, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+	if err := writeExecutable(v2, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	rt := registry.Route{Host: host, Kind: "instance", DBPath: filepath.Join(b.DataDir, host+".db"),

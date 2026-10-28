@@ -101,7 +101,7 @@ func stageArgv0Worker(t *testing.T, b *ExecBackend, host, ver, out string) strin
 	}
 	bin := filepath.Join(vdir, "app")
 	script := "#!/bin/sh\n# build " + ver + "\nprintf '%s\\n' \"$0\" > '" + out + ".tmp' && mv '" + out + ".tmp' '" + out + "'\nexec sleep 30\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
@@ -130,7 +130,7 @@ func TestExecBackendWorkerExecsTheStagedPathItResolved(t *testing.T) {
 		t.Fatalf("StartWorkerStaged: %v", err)
 	}
 	defer p.Stop(context.Background())
-	if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != bin {
+	if got := strings.TrimSpace(waitForFileContent(t, out, 5*time.Second)); got != bin {
 		t.Fatalf("$0 = %q; want the staged path %q, never live/%s", got, bin, host)
 	}
 	sum, err := release.FileSHA256(bin)
@@ -165,7 +165,7 @@ func TestExecBackendWorkerRecycleExecsTheCapturedBuildAfterARepoint(t *testing.T
 		t.Fatalf("recycle onto v1: %v", err)
 	}
 	defer p2.Stop(context.Background())
-	if got := strings.TrimSpace(waitForFile(t, out1, 5*time.Second)); got != bin1 {
+	if got := strings.TrimSpace(waitForFileContent(t, out1, 5*time.Second)); got != bin1 {
 		t.Fatalf("recycle exec'd %q, want the captured %q", got, bin1)
 	}
 	if id2 != id1 {
@@ -187,7 +187,7 @@ func TestExecBackendWorkerRecycleRefusesAChangedStagedCopy(t *testing.T) {
 	waitForFile(t, out, 5*time.Second)
 	p1.Stop(context.Background())
 	os.Remove(out)
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\n# tampered, and longer than the original\nexec sleep 30\n"), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte("#!/bin/sh\n# tampered, and longer than the original\nexec sleep 30\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	p2, _, err := b.StartWorkerStaged(context.Background(), workerRoute(host), nil, &id1)

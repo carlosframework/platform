@@ -134,7 +134,7 @@ func stagedID(t *testing.T, dir, ver string) release.StagedIdentity {
 	t.Helper()
 	body := []byte("build " + ver)
 	path := filepath.Join(dir, ver)
-	if err := os.WriteFile(path, body, 0o755); err != nil {
+	if err := writeExecutable(path, body, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(body)
@@ -675,7 +675,7 @@ func (b *execStagedBackend) KillGen(ctx context.Context, _ registry.Route, n uin
 func stagedScript(t *testing.T, dir, ver, body string) release.StagedIdentity {
 	t.Helper()
 	path := filepath.Join(dir, ver)
-	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+	if err := writeExecutable(path, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(body))

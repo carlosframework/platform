@@ -301,7 +301,7 @@ func newSwapFixtureOn(t *testing.T, wrap func(*fakeSwapBackend) Backend) *swapFi
 		t.Fatal(err)
 	}
 	f.staged = filepath.Join(dir, "app")
-	if err := os.WriteFile(f.staged, []byte("build v2"), 0o755); err != nil {
+	if err := writeExecutable(f.staged, []byte("build v2"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte("build v2"))

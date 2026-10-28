@@ -38,7 +38,7 @@ func (b *execIdentityBackend) identityFor(registry.Route) identityBackend { retu
 func stageScript(t *testing.T, eb *ExecBackend, host, body string) {
 	t.Helper()
 	stageLive(t, eb, host, "v1")
-	if err := os.WriteFile(filepath.Join(eb.OptDir, "versions", "v1", "app"), []byte(body), 0o755); err != nil {
+	if err := writeExecutable(filepath.Join(eb.OptDir, "versions", "v1", "app"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }

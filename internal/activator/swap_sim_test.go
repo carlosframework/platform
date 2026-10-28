@@ -126,7 +126,7 @@ func stageSimBuilds(t *testing.T) map[string]simArtifact {
 		}
 		p := filepath.Join(dir, "app")
 		body := []byte("build " + b)
-		if err := os.WriteFile(p, body, 0o755); err != nil {
+		if err := writeExecutable(p, body, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		sum := sha256.Sum256(body)

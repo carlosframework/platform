@@ -631,11 +631,20 @@ func claimSafeName(s string) string {
 // scanner's Scan rather than finishing on an empty bucket.
 type claimOneObjectLister struct{}
 
+// claimFixtureModified is claim-fixture.txt's last-modified time, fixed: an
+// object's version is its ETag and its Modified to the second
+// (ScanObject.Version), and the lister and scanObjectStaged each took
+// time.Now() an hour back. When a second ticked between the stage and the
+// sweep's listing, the sweep recorded its verdict on another version than
+// the scanner held, and the scan/object probe read "pending" (CI under
+// load, TestClaimConsoleMutationInvariant).
+var claimFixtureModified = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+
 func (claimOneObjectLister) ListPage(_ context.Context, _, startAfter string, _ int32) ([]objstore.ScanObject, bool, error) {
 	if startAfter != "" {
 		return nil, false, nil
 	}
-	return []objstore.ScanObject{{Key: "claim-fixture.txt", ETag: `"claim-fixture"`, Size: 3, Modified: time.Now().Add(-time.Hour)}}, false, nil
+	return []objstore.ScanObject{{Key: "claim-fixture.txt", ETag: `"claim-fixture"`, Size: 3, Modified: claimFixtureModified}}, false, nil
 }
 
 // enroll stages an existing, open incarnation: the console's row bound to

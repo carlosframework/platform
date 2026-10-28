@@ -234,9 +234,22 @@ func TestConsolePurgeRetiresEveryLifetime(t *testing.T) {
 		l := newLtOn(t)
 		l.pendingCreate(t, ltFresh, "record")
 		second := l.restart(t)
-		unlock := l.fx.srv.lockApp("bab", ltApp)
+		// The app lock is in-process, per Server: it is the restarted
+		// console's that its recovery waits on. Taking the first console's
+		// held nothing back, so on a loaded runner the recovery could run
+		// before the trash and commit the allocation (CI 2026-10-26).
+		var appWaits atomic.Int32
+		h := func(kind, key, event string) {
+			if kind == "app" && key == "bab/"+ltApp && event == lockWaiting {
+				appWaits.Add(1)
+			}
+		}
+		lifetimeLockHook.Store(&h)
+		t.Cleanup(func() { lifetimeLockHook.Store(nil) })
+		unlock := second.lockApp("bab", ltApp)
 		done := make(chan struct{})
 		go func() { recoverOn(t, second); close(done) }()
+		waitCount(t, &appWaits, 2, "the recovery to wait on the app lock")
 		trashShop(t, l)
 		unlock()
 		<-done

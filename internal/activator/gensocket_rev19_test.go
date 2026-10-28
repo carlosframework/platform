@@ -116,8 +116,8 @@ func TestFlatGenerationLaunchMatchesTheFlagOffLaunch(t *testing.T) {
 			proc, g, _ = b.StartGen(ctx, rt, n, perGen) // the recorder never binds; a health error is expected
 			close(done)
 		}()
-		argv := strings.Split(strings.TrimSpace(waitForFile(t, argvPath, 3*time.Second)), "\n")
-		env := envMap(t, strings.Split(strings.TrimSpace(waitForFile(t, envPath, 3*time.Second)), "\n"))
+		argv := strings.Split(strings.TrimSpace(waitForFileContent(t, argvPath, 3*time.Second)), "\n")
+		env := envMap(t, strings.Split(strings.TrimSpace(waitForFileContent(t, envPath, 3*time.Second)), "\n"))
 		cancel() // recorded: end the health wait the recorder never answers
 		<-done
 		if proc != nil {

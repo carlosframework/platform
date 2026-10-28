@@ -530,6 +530,15 @@ func (h *harness) flushAcks() {
 	waitFor(h.t, "the ack writer to finish", h.m.acks.idle)
 }
 
+// pointerReadIsDue reports whether the next pass reads k's pointers whatever
+// the clock says (pointerReadDue has run since the last read).
+func (m *Manager) pointerReadIsDue(k appKey) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, read := m.pointerRead[k]
+	return !read
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

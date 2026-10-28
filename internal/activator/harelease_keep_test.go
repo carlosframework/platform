@@ -36,7 +36,7 @@ func TestLargeManifestReleaseThenKeep(t *testing.T) {
 	if _, err := s.wakeForTest(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	reqs := s.fx.Requests()[n:]
+	reqs := s.wakePathRequests(s.fx.Requests()[n:])
 	if restoreCalls(s.b) != 0 || strings.Join(reqs, ",") != "GET "+lock+",PUT "+lock {
 		t.Fatalf("a kept wake with a large manifest made %v (%d restores)", reqs, restoreCalls(s.b))
 	}

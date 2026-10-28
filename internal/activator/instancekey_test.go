@@ -809,7 +809,7 @@ func TestExecBackendSeedMintsTheKeyForAFreshFlatInstance(t *testing.T) {
 		t.Fatalf("Seed: %v", err)
 	}
 	seed := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			seed[k] = v
 		}

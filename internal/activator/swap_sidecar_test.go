@@ -587,7 +587,7 @@ func TestStartSidecarGenKeepsTheRoleSidecarChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	// It stays up until the stop: its exit removes its own child.
-	if err := os.WriteFile(v2, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+	if err := writeExecutable(v2, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(b.DataDir, host+"-sidecar.env"), []byte("X=1\n"), 0o600); err != nil {
@@ -627,7 +627,7 @@ func TestExecBackendStartSidecarGen(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(v2), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(v2, []byte("#!/bin/sh\nprintf '%s' \"$0\" > '"+marker+"'\n"), 0o755); err != nil {
+		if err := writeExecutable(v2, []byte("#!/bin/sh\nprintf '%s' \"$0\" > '"+marker+"'\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(b.DataDir, host+"-sidecar.env"), []byte("X=1\n"), 0o600); err != nil {
@@ -651,7 +651,7 @@ func TestExecBackendStartSidecarGen(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer p.Stop(context.Background()) //nolint:errcheck
-		if got := waitForFile(t, marker, 2*time.Second); got != v2 {
+		if got := waitForFileContent(t, marker, 2*time.Second); got != v2 {
 			t.Fatalf("the sidecar execd %q, want the generation's %q", got, v2)
 		}
 	})
@@ -669,7 +669,7 @@ func TestExecBackendStartSidecarGen(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer p.Stop(context.Background()) //nolint:errcheck
-		if got := waitForFile(t, marker, 2*time.Second); got != v2 {
+		if got := waitForFileContent(t, marker, 2*time.Second); got != v2 {
 			t.Fatalf("the sidecar execd %q, want the generation's %q", got, v2)
 		}
 	})

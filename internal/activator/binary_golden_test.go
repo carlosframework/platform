@@ -224,7 +224,7 @@ func TestBinaryStartStagedGolden(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(v2), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(v2, []byte("#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" > '"+marker+"'\nexec sleep 30\n"), 0o755); err != nil {
+		if err := writeExecutable(v2, []byte("#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" > '"+marker+"'\nexec sleep 30\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		rt := registry.Route{Host: host, Kind: "instance", DBPath: filepath.Join(b.DataDir, host+".db"),
@@ -234,7 +234,7 @@ func TestBinaryStartStagedGolden(t *testing.T) {
 			t.Fatalf("StartStaged: %v", err)
 		}
 		defer proc.Stop(context.Background()) //nolint:errcheck
-		argv := waitForFile(t, marker, 2*time.Second)
+		argv := waitForFileContent(t, marker, 2*time.Second)
 		roots := map[string]string{b.OptDir: "$OPT", b.DataDir: "$DATA", b.RunDirOverride: "$RUN"}
 		raw, err := json.MarshalIndent(g, "", "  ")
 		if err != nil {

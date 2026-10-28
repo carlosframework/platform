@@ -92,7 +92,7 @@ func newRootLaunchFixture(t *testing.T) *rootLaunchFixture {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(f.exe, []byte("build"), 0o555); err != nil {
+	if err := writeExecutable(f.exe, []byte("build"), 0o555); err != nil {
 		t.Fatal(err)
 	}
 	var st unix.Stat_t

@@ -4661,7 +4661,7 @@ func stageLive(t *testing.T, b *ExecBackend, host, ver string) {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(vdir, "app")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
@@ -4773,7 +4773,7 @@ func stageLiveUnderAccount(t *testing.T, optDir, host, acct, ver, app string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, app), []byte("bin"), 0o755); err != nil {
+	if err := writeExecutable(filepath.Join(dir, app), []byte("bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(optDir, "live"), 0o755); err != nil {
@@ -5011,7 +5011,7 @@ func TestExecBackendStartWorkerEnvWinsOverTenantFile(t *testing.T) {
 	defer p.Stop(context.Background())
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -5075,7 +5075,7 @@ func stageRecordingLive(t *testing.T, b *ExecBackend, host, ver string) (argvPat
 		t.Fatal(err)
 	}
 	bin := filepath.Join(vdir, "app")
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
@@ -5108,7 +5108,7 @@ func stageRecordingLiveFullEnv(t *testing.T, b *ExecBackend, host, ver string) (
 		t.Fatal(err)
 	}
 	bin := filepath.Join(vdir, "app")
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
@@ -5125,9 +5125,26 @@ func stageRecordingLiveFullEnv(t *testing.T, b *ExecBackend, host, ver string) (
 // Start's health wait) and returns its contents.
 func waitForFile(t *testing.T, path string, within time.Duration) string {
 	t.Helper()
+	return waitForFileWhere(t, path, within, func([]byte) bool { return true })
+}
+
+// waitForFileContent is waitForFile for a file whose contents the test
+// reads: it waits until the file has something in it. Existing is not
+// enough there: the child's shell creates the file for its redirect before
+// printf writes to it, and a read in between saw "" (a CI-load repro,
+// TestExecBackendStartStagedRunsAForeignRowOnItsCanonicalSocket). Every
+// recorder whose contents are read writes at least a newline or a path, in
+// one write. A marker that is only touched is waited for with waitForFile.
+func waitForFileContent(t *testing.T, path string, within time.Duration) string {
+	t.Helper()
+	return waitForFileWhere(t, path, within, func(b []byte) bool { return len(b) > 0 })
+}
+
+func waitForFileWhere(t *testing.T, path string, within time.Duration, ok func([]byte) bool) string {
+	t.Helper()
 	deadline := time.Now().Add(within)
 	for time.Now().Before(deadline) {
-		if b, err := os.ReadFile(path); err == nil {
+		if b, err := os.ReadFile(path); err == nil && ok(b) {
 			return string(b)
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -5192,8 +5209,8 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
-	gotEnv := strings.TrimSpace(waitForFile(t, envPath, time.Second))
+	gotArgv := strings.Fields(waitForFileContent(t, argvPath, time.Second))
+	gotEnv := strings.TrimSpace(waitForFileContent(t, envPath, time.Second))
 
 	// Everything above was seen while the health wait ran; the fake never
 	// binds, so end the wait rather than sit out its timeout.
@@ -5265,7 +5282,7 @@ func TestExecBackendStartWithNilCacheStillBindsControlSocket(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -5469,7 +5486,7 @@ func TestExecBackendStartMergesConfigEnvUnderOwnEnv(t *testing.T) {
 	}
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -5516,7 +5533,7 @@ func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
 	}
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -5527,7 +5544,7 @@ func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
 	if got := child["CARLOS_CONTROL_SOCKET"]; got != rt.Socket+".control" {
 		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — the header channel is ADDITIONAL, it does not replace the socket", got, rt.Socket+".control")
 	}
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	gotArgv := strings.Fields(waitForFileContent(t, argvPath, time.Second))
 	wantArgv := []string{"--socket", rt.Socket, "--db", filepath.Join(b.DataDir, rt.Host+".db")}
 	if !slices.Equal(gotArgv, wantArgv) {
 		t.Fatalf("child argv = %v, want %v — a flag the app binary doesn't parse makes it exit 2 at startup", gotArgv, wantArgv)
@@ -5554,7 +5571,7 @@ func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
 		defer proc.Stop(context.Background())
 	}
 
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, _, ok := strings.Cut(line, "="); ok && k == "CARLOS_PURGE" {
 			t.Fatalf("child saw %q with no cache configured", line)
 		}
@@ -5600,7 +5617,7 @@ func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 	}
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -5648,7 +5665,7 @@ func TestExecBackendStartOverridesTenantSuppliedPurgeVars(t *testing.T) {
 	}
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -5722,7 +5739,7 @@ func stageSeedScript(t *testing.T, b *ExecBackend, host, ver, body string) {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(vdir, "app")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
@@ -5914,14 +5931,14 @@ func TestExecBackendSeedRunsDeclaredArgvWithDBPath(t *testing.T) {
 		t.Fatalf("Seed: %v", err)
 	}
 
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	gotArgv := strings.Fields(waitForFileContent(t, argvPath, time.Second))
 	wantArgv := []string{"seed", "--fixtures", "--db", filepath.Join(b.DataDir, host+".db")}
 	if !slices.Equal(gotArgv, wantArgv) {
 		t.Fatalf("seed argv = %v, want %v", gotArgv, wantArgv)
 	}
 
 	child := map[string]string{}
-	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+	for _, line := range strings.Split(waitForFileContent(t, envPath, time.Second), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			child[k] = v
 		}
@@ -5960,7 +5977,7 @@ func TestExecBackendSeedHonoursRouteDBPath(t *testing.T) {
 	if err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", DBPath: dbPath, Seed: `["seed"]`}); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	gotArgv := strings.Fields(waitForFileContent(t, argvPath, time.Second))
 	wantArgv := []string{"seed", "--db", dbPath}
 	if !slices.Equal(gotArgv, wantArgv) {
 		t.Fatalf("seed argv = %v, want %v", gotArgv, wantArgv)
@@ -6316,7 +6333,7 @@ func TestExecBackendDoesNotNormalizeSquatterSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(vdir, "app")
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
@@ -6397,7 +6414,7 @@ func TestChildProcStopKeepsTheControlSocketUpUntilTheChildExits(t *testing.T) {
 		"touch '" + ready + "'\n" +
 		"while [ ! -f '" + release + "' ]; do sleep 0.02; done\n" +
 		"exit 0\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	if err := writeExecutable(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
