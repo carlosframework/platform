@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -203,5 +204,136 @@ func TestParseIsEnabled(t *testing.T) {
 		case got != nil && *got != *c.want:
 			t.Errorf("parseIsEnabled(%q) = %v, want %v", c.out, *got, *c.want)
 		}
+	}
+}
+
+// The hourly root adopt pass retires what an earlier build installed and
+// this one no longer ships (retiredUnits), on a box that is otherwise fully
+// armed: that is every real box, so the already-armed early return must not
+// skip it. `system apply` retires only what the build it replaces shipped,
+// and bootstrap only runs when someone runs it; a box that left the
+// join-era build by a hand roll keeps the units until this pass (#454).
+func TestEnsureSystemUnitsRetiresUnitsNoLongerShipped(t *testing.T) {
+	root := t.TempDir()
+	etc := filepath.Join(root, "etc")
+	unitDir := filepath.Join(etc, "systemd", "system")
+	lockPath := filepath.Join(t.TempDir(), "lock")
+	dbReadsHostEnv(t, etc)
+	var calls []string
+	systemctl := func(args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		return "", nil
+	}
+	armed := func(args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		switch args[0] {
+		case "is-active":
+			return "active\n", nil
+		case "is-enabled":
+			return "enabled\n", nil
+		}
+		return "", nil
+	}
+	// A first pass installs this build's units, so the next one is armed.
+	ensureSystemUnits(etc, lockPath, systemctl, armed, t.Logf)
+	writeUnit(t, root, "carlos-system-join.path")
+	if err := os.WriteFile(filepath.Join(unitDir, "carlos-system-join.service"), []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	calls = nil
+	ensureSystemUnits(etc, lockPath, systemctl, armed, t.Logf)
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{"disable --now carlos-system-join.path", "disable --now carlos-system-join.service", "daemon-reload"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("calls lack %q:\n%s", want, joined)
+		}
+	}
+	for _, p := range []string{"carlos-system-join.path", "carlos-system-join.service", filepath.Join("multi-user.target.wants", "carlos-system-join.path")} {
+		if _, err := os.Lstat(filepath.Join(unitDir, p)); !os.IsNotExist(err) {
+			t.Errorf("%s still installed (%v)", p, err)
+		}
+	}
+	for _, u := range systemUnitFiles {
+		if _, err := os.Stat(filepath.Join(unitDir, u)); err != nil {
+			t.Errorf("retiring touched this build's %s: %v", u, err)
+		}
+	}
+
+	// Nothing left to retire: the armed pass is back to its five questions.
+	calls = nil
+	ensureSystemUnits(etc, lockPath, systemctl, armed, t.Logf)
+	if len(calls) != 5 {
+		t.Fatalf("an armed box with nothing to retire got %v", calls)
+	}
+}
+
+// A unit systemd will not disable stays on disk for the next pass, and the
+// rest of the pass still runs.
+func TestEnsureSystemUnitsKeepsARetiredUnitItCannotDisable(t *testing.T) {
+	root := t.TempDir()
+	etc := filepath.Join(root, "etc")
+	unitDir := filepath.Join(etc, "systemd", "system")
+	lockPath := filepath.Join(t.TempDir(), "lock")
+	writeUnit(t, root, "carlos-system-join.path")
+	var calls []string
+	systemctl := func(args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if args[0] == "disable" && strings.HasPrefix(args[len(args)-1], "carlos-system-join") {
+			return "", errors.New("Failed to disable unit")
+		}
+		return "", nil
+	}
+	probe := func(args ...string) (string, error) {
+		switch args[0] {
+		case "is-active":
+			return "inactive\n", systemctlExit(3)
+		case "is-enabled":
+			return "disabled\n", systemctlExit(1)
+		}
+		return "", nil
+	}
+	ensureSystemUnits(etc, lockPath, systemctl, probe, t.Logf)
+	// The retire was attempted, on an unarmed box too; only then does the
+	// unit still being there mean the failure kept it.
+	if !slices.Contains(calls, "disable --now carlos-system-join.path") {
+		t.Fatalf("retirement never tried to disable the join unit: %v", calls)
+	}
+	for _, p := range []string{"carlos-system-join.path", filepath.Join("multi-user.target.wants", "carlos-system-join.path")} {
+		if _, err := os.Lstat(filepath.Join(unitDir, p)); err != nil {
+			t.Errorf("%s removed although disable failed (%v)", p, err)
+		}
+	}
+	if !strings.Contains(strings.Join(calls, "\n"), "start carlos-system-update.path") {
+		t.Errorf("a failed retire stopped the arming: %v", calls)
+	}
+}
+
+// An apply in flight owns the unit directory: a locked-out pass retires
+// nothing either.
+func TestEnsureSystemUnitsRetiresNothingUnderARunningApply(t *testing.T) {
+	root := t.TempDir()
+	etc := filepath.Join(root, "etc")
+	lockPath := filepath.Join(t.TempDir(), "lock")
+	writeUnit(t, root, "carlos-system-join.path")
+	held, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := flockExclusiveNonblock(held); err != nil {
+		t.Skipf("flock unsupported on this platform: %v", err)
+	}
+	var calls []string
+	record := func(args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		return "", nil
+	}
+	ensureSystemUnits(etc, lockPath, record, record, t.Logf)
+	if len(calls) != 0 {
+		t.Fatalf("a locked-out pass called systemctl: %v", calls)
+	}
+	if _, err := os.Lstat(filepath.Join(etc, "systemd", "system", "carlos-system-join.path")); err != nil {
+		t.Fatalf("a locked-out pass retired a unit: %v", err)
 	}
 }

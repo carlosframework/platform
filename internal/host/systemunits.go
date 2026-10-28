@@ -109,6 +109,20 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 		logf("adopt: system units: systemctl said nothing; not touching the self-update units: %v / %v / %v", activeErr, ctlActiveErr, dbrActiveErr)
 		return
 	}
+	// Units an earlier build installed and this one no longer ships
+	// (retiredUnits, exact names): disabled, stopped and removed here, under
+	// the apply's lock, before the already-armed early return below, which
+	// is where every real box leaves this pass. A failure is logged and
+	// leaves the unit for the next pass; it never stops the arming.
+	retired, err := retireUnitsIn(unitDir, retiredUnits, func(args ...string) error {
+		_, err := systemctl(args...)
+		return err
+	})
+	if err != nil {
+		logf("adopt: retired units: %v", err)
+	} else if retired {
+		logf("adopt: retired units this build no longer ships: %s", strings.Join(retiredUnits, ", "))
+	}
 	isEnabled := parseIsEnabled(enabled)
 	missing := false
 	for _, u := range systemUnitFiles {
