@@ -166,6 +166,17 @@ func newWriteTransport() *http.Transport {
 	t.DisableKeepAlives = true
 	t.ForceAttemptHTTP2 = false
 	t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	// Clone copies DefaultTransport's TLS config, and once DefaultTransport
+	// has been used (the read client does) its NextProtos hold "h2". With
+	// that, the handshake offers h2 by ALPN, Stripe picks it, and this
+	// HTTP/1.x transport reads an HTTP/2 SETTINGS frame as a malformed
+	// response. Offer HTTP/1.1 only, on a config of our own.
+	if t.TLSClientConfig != nil {
+		t.TLSClientConfig = t.TLSClientConfig.Clone()
+	} else {
+		t.TLSClientConfig = &tls.Config{}
+	}
+	t.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	return t
 }
 
