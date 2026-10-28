@@ -190,7 +190,19 @@ func (e *Edge) armCertIssuance(inner autocert.Cache) autocert.Cache {
 // days early), so there is deliberately NO fencing token here and no
 // readiness predicate on the election: a fence would trade a rare duplicate
 // order for a deployment that can stop issuing altogether.
+//
+// Last, on the issuer only: a name it first saw less than one home map poll
+// ago is held (certsettle.go, #443), because the other edges the CA will
+// also validate through cannot answer for it yet.
 func (e *Edge) issuerHostPolicy() autocert.HostPolicy {
+	return e.issuerHostPolicyAt(time.Now)
+}
+
+// issuerHostPolicyAt is issuerHostPolicy on a given clock. The names the
+// edge serves when it is called are dated as already settled, so it must be
+// built after the registry and the home map's first refresh, as Run does.
+func (e *Edge) issuerHostPolicyAt(now func() time.Time) autocert.HostPolicy {
+	ages := newNameAges(e, now)
 	return func(_ context.Context, host string) error {
 		if !e.deploymentHost(host) {
 			return fmt.Errorf("acme: host %q not in registry", host)
@@ -198,7 +210,7 @@ func (e *Edge) issuerHostPolicy() autocert.HostPolicy {
 		if _, ok := e.issuerGate(); !ok {
 			return errNotIssuer
 		}
-		return nil
+		return ages.holdIfSettling(e, host)
 	}
 }
 

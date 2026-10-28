@@ -94,6 +94,10 @@ const (
 	// enough that one pass over many new hosts reads the bucket once, not once
 	// per host, while the bucket is down.
 	warmEdgeSetEmptyTTL = 30 * time.Second
+	// warmSettleSlack is how long after a held name's window ends the warm
+	// comes back for it (certsettle.go): enough that the pass lands after the
+	// window, not on its edge.
+	warmSettleSlack = 2 * time.Second
 )
 
 // certWarm proactively orders and renews per-host certificates.
@@ -151,6 +155,14 @@ type certWarm struct {
 	// recentOrders stamps the new orders placed in the last warmCappedDelay,
 	// the window warmOrdersPerPass is counted over.
 	recentOrders []time.Time
+	// settleUntil is the warm's one rule for held names (certsettle.go,
+	// #443): a name in it is OWED a pass at max(its deadline, now), and
+	// owedWait is the only thing that turns it into the next pass's time.
+	// An entry leaves only through discharge, which runs when the name is
+	// ordered (success or failure), when it is handed to a schedule that
+	// brings it back by itself (the order cap, the DNS-miss schedule), and
+	// when it leaves the set. A new hold simply moves the deadline.
+	settleUntil map[string]time.Time
 
 	// wake asks the loop for an early pass (nudge). Buffered one deep: a
 	// wake already pending covers any that arrive behind it.
@@ -183,6 +195,7 @@ func newCertWarm(hosts func() []string, getCert func(*tls.ClientHelloInfo) (*tls
 		nextAttempt: map[string]time.Time{},
 		warmed:      map[string]bool{},
 		dnsMisses:   map[string]dnsMiss{},
+		settleUntil: map[string]time.Time{},
 		wake:        make(chan struct{}, 1),
 		now:         time.Now,
 		gateTick:    warmGateRecheck,
@@ -481,10 +494,14 @@ func (c *certWarm) pass() time.Duration {
 		// would strand exactly the domain whose resolver is briefly sick.
 		if !seen {
 			if orders >= budget {
+				// Handed to the cap: the capped delay brings it back.
 				capped = true
+				c.discharge(h)
 				continue
 			}
 			if !c.pointsHere(h) {
+				// Handed to the DNS-miss schedule.
+				c.discharge(h)
 				c.dnsMissed(h, now)
 				continue
 			}
@@ -499,9 +516,24 @@ func (c *certWarm) pass() time.Duration {
 			orders++
 		}
 		if err := c.warmOne(h); err != nil {
+			if left, ok := settleLeft(err); ok {
+				// Held, not failed (certsettle.go, #443): the other edges
+				// cannot answer for this name yet. No backoff, no record, and
+				// the order budget stamped above is handed back.
+				if !seen {
+					c.mu.Lock()
+					c.recentOrders = c.recentOrders[:len(c.recentOrders)-1]
+					c.mu.Unlock()
+					orders--
+				}
+				c.settling(h, left)
+				continue
+			}
+			c.discharge(h)
 			c.fail(gctx, h, err, records[h])
 			continue
 		}
+		c.discharge(h)
 		c.mu.Lock()
 		delete(c.nextAttempt, h)
 		first := !c.warmed[h]
@@ -527,6 +559,7 @@ func (c *certWarm) pass() time.Duration {
 		}
 	}
 	c.mu.Unlock()
+	owed, isOwed := c.owedWait(inSet)
 	// Housekeeping last: it is the least urgent thing this pass does, and
 	// running it after the orders means a slow bucket delays litter removal
 	// rather than certificate issuance (certsweep.go).
@@ -535,10 +568,29 @@ func (c *certWarm) pass() time.Duration {
 	// met a host it had to skip: a host attached a moment later must not be
 	// left for the hourly pass because its wake arrived while the budget was
 	// empty.
+	delay := warmInterval
 	if capped || (orders > 0 && orders >= budget) {
-		return warmCappedDelay
+		delay = warmCappedDelay
 	}
-	return warmInterval
+	// Back just after the soonest owed name's hold ends, so a new host gets
+	// its certificate within about a minute of being minted.
+	if isOwed {
+		delay = min(delay, owed+warmSettleSlack)
+	}
+	return delay
+}
+
+// settling puts a held name back for when its hold ends. nextAttempt is the
+// floor pass() and hasNewHost already honour, so the name is neither retried
+// early nor counted as new by a wake in the meantime; settleUntil is what
+// brings every later pass back for it on time (owedWait).
+func (c *certWarm) settling(host string, left time.Duration) {
+	until := c.now().Add(left)
+	c.mu.Lock()
+	c.nextAttempt[host] = until
+	c.settleUntil[host] = until
+	c.mu.Unlock()
+	log.Printf("edge: cert warm for %s waits %s for the other edges to learn the name", host, left.Round(time.Second))
 }
 
 // warmOne asks autocert for host's certificate, which mints it when absent
@@ -884,4 +936,38 @@ func (c *certWarm) prune(ctx context.Context, records map[string]certwarm.Record
 		}
 		c.clearRecord(ctx, host, "detached")
 	}
+}
+
+// owedWait is the one place the warm's next pass is derived from held names:
+// how long until the soonest owed name may be ordered, counting a deadline
+// that has already passed as now, and false when nothing is owed. A due
+// name was not reached by the pass that just ran (it ended while another
+// order was in flight), so the next pass must come at once. That cannot
+// spin: the next pass reaches it, and every way out of that pass (ordered,
+// failed, held again, capped, DNS miss) discharges it or moves its deadline.
+// Names that left the set are discharged here.
+func (c *certWarm) owedWait(inSet map[string]bool) (time.Duration, bool) {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var soonest time.Duration
+	found := false
+	for h, until := range c.settleUntil {
+		if !inSet[h] {
+			delete(c.settleUntil, h)
+			continue
+		}
+		left := max(until.Sub(now), 0)
+		if !found || left < soonest {
+			soonest, found = left, true
+		}
+	}
+	return soonest, found
+}
+
+// discharge ends what the warm owes a held name (see settleUntil).
+func (c *certWarm) discharge(host string) {
+	c.mu.Lock()
+	delete(c.settleUntil, host)
+	c.mu.Unlock()
 }
