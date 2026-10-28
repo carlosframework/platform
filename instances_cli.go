@@ -217,14 +217,14 @@ func instancesEnable(ctx context.Context, s release.Store, acct, app string, m p
 }
 
 var instancesRecordsUsage = `usage: carlos instances create --app <a> --host <h> [--region <r>] [--channel <c>]
-                                [--kind instance|service|static] [--environment <e>]
+                                [--kind instance|service|static] [--environment <e>] [--scope <s>]
                                 [--addr <a:p,...>] [--health-path <p>] [--health-status <n>]
        carlos instances list            --app <a> [--match <substr>] [--health <slug>]
        carlos instances delete          --app <a> --host <h>
        carlos instances set-upstreams   --app <a> --host <h> [--addrs <a:p,...>]
                                          [--health-path <p>] [--health-status <n>]
        carlos instances set-channel     --app <a> --host <h> --channel <c>
-       carlos instances set-environment --app <a> --host <h> --environment <e>
+       carlos instances set-environment --app <a> --host <h> --environment <e> [--scope <s>]
        carlos instances set-assets      --app <a> <host> on|off
        carlos instances retry           --app <a> <host>
 ` + updatewords.Text("settings.cli.instances-usage-lines") + `
@@ -314,6 +314,7 @@ func runInstancesCreate(args []string) {
 	channel := channelFlag(fs, "release channel the instance follows (default: the manifest's, then this app's other instances, then its pipeline entry)")
 	kind := fs.String("kind", "", "route class: instance (default) | service | static — a static record serves a file tree off the channel pointer and has no process")
 	environment := fs.String("environment", "", "named config bundle this route binds to (default: the app's default bundle) — carlos env environments lists them")
+	scope := fs.String("scope", "", "the team scope that owns --environment, named explicitly: binding an instance into an environment a team credential owns is a deliberate act (carlos env adopt)")
 	addr := fs.String("addr", "", "comma-separated TCP upstream set, host:port each (e.g. 10.0.0.1:8090,10.0.0.2:8090); omitted means the platform's own default upstream")
 	healthPath := fs.String("health-path", "", "states the whole probe alongside --health-status: request path (default \"/\"); honoured for a single --addr too")
 	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200); fields neither flag names take the platform's own defaults")
@@ -354,9 +355,9 @@ func runInstancesCreate(args []string) {
 		}
 		return
 	}
-	rec, err := sess.instanceCreate(context.Background(), acct, app2,
+	rec, err := sess.instanceCreateScoped(context.Background(), acct, app2,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
-		strings.TrimSpace(*kind), strings.TrimSpace(*environment), addrs, probe,
+		strings.TrimSpace(*kind), strings.TrimSpace(*environment), strings.TrimSpace(*scope), addrs, probe,
 		replicaReqFromFlags(*role, *replicas, set["region"]), message)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
@@ -1049,6 +1050,7 @@ func runInstancesSetEnvironment(args []string) {
 	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose config binding to change")
 	environment := fs.String("environment", "", "named config bundle to bind to; empty returns the route to the app's default bundle")
+	scope := fs.String("scope", "", "the team scope that owns --environment, named explicitly (carlos env adopt)")
 	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
@@ -1071,7 +1073,7 @@ func runInstancesSetEnvironment(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
-	rec, err := sess.instanceSetEnvironment(context.Background(), acct, app2, strings.TrimSpace(*host), env)
+	rec, err := sess.instanceSetEnvironmentScoped(context.Background(), acct, app2, strings.TrimSpace(*host), env, strings.TrimSpace(*scope))
 	if err != nil {
 		var prop *apiProposedError
 		if errors.As(err, &prop) {

@@ -100,9 +100,9 @@ func TestLoadInstanceConfigReadsTheLayerAndItsETag(t *testing.T) {
 	// The same newer-schema refusal every other bundle read makes: acting on
 	// a manifest whose unknown fields json.Unmarshal has already dropped
 	// would silently discard whatever they meant.
-	putInstanceRaw(t, ctx, s, "bab", "titogo", "newer.example.com", &Manifest{Schema: 2, App: "titogo"})
+	putInstanceRaw(t, ctx, s, "bab", "titogo", "newer.example.com", &Manifest{Schema: 3, App: "titogo"})
 	if _, _, _, err := LoadInstanceConfig(ctx, s, "bab", "titogo", "newer.example.com"); err == nil {
-		t.Fatal("a schema-2 overlay was accepted, want a refusal naming the upgrade")
+		t.Fatal("a schema-3 overlay was accepted, want a refusal naming the upgrade")
 	}
 
 	// A host that is not a bare hostname never reaches the bucket at all.
@@ -664,7 +664,7 @@ func TestSyncReportsEachRoutesOverlayGetFailureSeparately(t *testing.T) {
 	}
 	unitRoute(t, reg, "cart.example.com", "titogo", "bab", "")
 
-	// Schema 2 is refused by getIfExistsAtETag ("newer than this binary
+	// Schema 3 (above MaxSchema) is refused by getIfExistsAtETag ("newer than this binary
 	// understands"), which is a Get-time failure specific to the object
 	// read, not a listing failure — instanceOverlays only reads keys, never
 	// their bodies, so the listing itself succeeds for both hosts. Deleting
@@ -674,8 +674,8 @@ func TestSyncReportsEachRoutesOverlayGetFailureSeparately(t *testing.T) {
 	if err := DeleteInstanceConfig(ctx, s, "bab", "titogo", "book.example.com"); err != nil {
 		t.Fatalf("DeleteInstanceConfig: %v", err)
 	}
-	putInstanceRaw(t, ctx, s, "bab", "titogo", "book.example.com", &Manifest{Schema: 2, App: "titogo"})
-	putInstanceRaw(t, ctx, s, "bab", "titogo", "cart.example.com", &Manifest{Schema: 2, App: "titogo"})
+	putInstanceRaw(t, ctx, s, "bab", "titogo", "book.example.com", &Manifest{Schema: 3, App: "titogo"})
+	putInstanceRaw(t, ctx, s, "bab", "titogo", "cart.example.com", &Manifest{Schema: 3, App: "titogo"})
 
 	out := captureStdout(t, func() {
 		if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
@@ -1029,12 +1029,12 @@ func TestSyncExecReportsEachRoutesOverlayGetFailureSeparately(t *testing.T) {
 	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"APP_WIDE": "yes"}); err != nil {
 		t.Fatalf("SetEnv: %v", err)
 	}
-	// Schema 2 is refused by getIfExistsAtETag ("newer than this binary
+	// Schema 3 (above MaxSchema) is refused by getIfExistsAtETag ("newer than this binary
 	// understands"), which is a Get-time failure specific to the object
 	// read, not a listing failure — instanceOverlays only reads keys, never
 	// their bodies, so the listing itself succeeds for both hosts.
-	putInstanceRaw(t, ctx, s, "bab", "titogo", "book.example.com", &Manifest{Schema: 2, App: "titogo"})
-	putInstanceRaw(t, ctx, s, "bab", "titogo", "cart.example.com", &Manifest{Schema: 2, App: "titogo"})
+	putInstanceRaw(t, ctx, s, "bab", "titogo", "book.example.com", &Manifest{Schema: 3, App: "titogo"})
+	putInstanceRaw(t, ctx, s, "bab", "titogo", "cart.example.com", &Manifest{Schema: 3, App: "titogo"})
 	for _, host := range []string{"book.example.com", "cart.example.com"} {
 		if err := reg.Upsert(registry.Route{
 			Host: host, Kind: "instance", App: "titogo", Account: "bab", Status: "ready",

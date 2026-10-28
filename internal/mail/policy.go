@@ -6,6 +6,8 @@
 package mail
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -63,6 +65,14 @@ func AppOfCaller(caller string) (acct, app string, ok bool) {
 		}
 		rest = rest[:i]
 	}
+	// An owned environment's user (EnvironmentUserName) sends for the same
+	// app: its events count against the app, like a standalone's.
+	if i := strings.Index(rest, "+e+"); i >= 0 {
+		if rest[i+3:] == "" {
+			return "", "", false
+		}
+		rest = rest[:i]
+	}
 	acct, app, found = strings.Cut(rest, "-")
 	if !found || !release.ValidAccount(acct) || !release.ValidApp(app) {
 		return "", "", false
@@ -82,6 +92,35 @@ func AppOfCaller(caller string) (acct, app string, ok bool) {
 // recreating it, along with every resource association it carries, not
 // editing a name in place.
 func TenantName(acct string) string { return "carlos-" + acct }
+
+// EnvironmentUserName is the principal for one OWNED environment's
+// delivered credential (team-scoped credentials §3a): its own IAM user,
+// for the standalone credential's reason (the two-key ceiling) and one of
+// its own: a team's process must hold no key the owner's instances hold.
+// "+e+" separates it the way "+s+" separates a standalone; AppOfCaller
+// strips it. An IAM user name is at most 64 characters (IAMUserNameMax),
+// and UserName alone runs to 61 at the 16-character account and
+// 32-character app maximum, so a name that does not fit is budgeted:
+// "carlos-mail-<acct>+e+<hash>", the hash of app and environment cut to
+// what the account leaves room for (33 hex characters at the longest
+// account, never more than 32). That form names no app, so SenderOfCaller
+// resolves it through the caller index the walk writes at mint; the
+// readable form still parses by name. Both are stable across walks.
+func EnvironmentUserName(acct, app, env string) string {
+	if name := UserName(acct, app) + "+e+" + env; len(name) <= IAMUserNameMax {
+		return name
+	}
+	sum := sha256.Sum256([]byte(app + "/" + env))
+	prefix := "carlos-mail-" + acct + "+e+"
+	budget := IAMUserNameMax - len(prefix)
+	if budget > 32 {
+		budget = 32
+	}
+	return prefix + hex.EncodeToString(sum[:])[:budget]
+}
+
+// IAMUserNameMax is IAM's limit on a user name's length.
+const IAMUserNameMax = 64
 
 // StandaloneUserName is the principal for one displayed credential.
 //

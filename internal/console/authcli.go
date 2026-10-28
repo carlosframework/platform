@@ -439,11 +439,24 @@ func principalFrom(ctx context.Context) (Principal, bool) {
 // so a door added without naming its roles is unreachable by every service
 // principal rather than open to all of them.
 func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc) {
+	if allow.Permits(svcrole.Team) {
+		// A team credential is admitted only by cliScopedRoute, which runs
+		// the scope check before the handler (teamdoors.go). A plain
+		// registration that admitted it would hand it an app-wide verb.
+		panic("console: cliRoute " + pattern + " admits the team role; a team door is registered through cliScopedRoute")
+	}
 	if s.cliRoles == nil {
 		s.cliRoles = map[string]svcrole.Set{}
 	}
 	s.cliRoles[pattern] = allow
-	s.registerRoute(pattern, func(w http.ResponseWriter, r *http.Request) {
+	s.registerRoute(pattern, s.cliGate(allow, h))
+}
+
+// cliGate is the handler cliRoute and cliScopedRoute register: the bearer
+// resolved once, the role gate, and the principal handed down on the
+// request context.
+func (s *Server) cliGate(allow svcrole.Set, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		p, ok := s.store.CLIPrincipal(bearer(r), now)
 		if !ok {
@@ -473,7 +486,7 @@ func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc)
 			return
 		}
 		h(w, r.WithContext(context.WithValue(r.Context(), cliRouteKey{}, p)))
-	})
+	}
 }
 
 // registerCLIRoutes wires the CLI-identity surface. Called from NewServer.
@@ -569,7 +582,7 @@ func (s *Server) registerCLIRoutes() {
 	// that one reads no body, so a console predating this would answer a
 	// narrowed request by cycling the whole app. Here it answers 404 and the
 	// CLI says why. Same role — the subject is still a running process.
-	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart/scope", svcrole.Allow(svcrole.Operate), s.handleAPIRestartScope)
+	s.cliScopedRoute("POST /api/cli/apps/{account}/{app}/restart/scope", svcrole.Allow(svcrole.Operate), scopeRestartBody, s.handleAPIRestartScope)
 	// `carlos schedule` (apischedule.go, scheduled-work spec §8): declare
 	// recurring work, take it back, and make it fire now. The RESTART class,
 	// not the publish one — operating a running app rather than moving a
@@ -654,7 +667,7 @@ func (s *Server) registerCLIRoutes() {
 	// while the handler refuses is a registration that lies. As at the mint
 	// door, the ANSWER a credential gets here moves from 401 to 403.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances-manifest", svcrole.Set{}, s.handleAPIInstanceEnable)
-	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance, svcrole.Deploy), s.handleAPIInstanceList)
+	s.cliScopedRoute("GET /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance, svcrole.Deploy), scopeList, s.handleAPIInstanceList)
 	// The armed-regions answer for consumer pickers (issue #346) — the
 	// same gate and role as the list beside it; see handleAPIRegions.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/regions", svcrole.Allow(svcrole.Instance, svcrole.Deploy), s.handleAPIRegions)
@@ -706,13 +719,13 @@ func (s *Server) registerCLIRoutes() {
 	// app's owner, and a credential the app itself holds must not be able to
 	// widen or narrow what its owner is shown.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/telemetry", svcrole.Allow(svcrole.Operate), s.handleAPITelemetryPut)
-	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceCreate)
-	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceGet)
+	s.cliScopedRoute("POST /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), scopeCreateBody, s.handleAPIInstanceCreate)
+	s.cliScopedRoute("GET /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), scopeHost, s.handleAPIInstanceGet)
 	// PATCH is the multi-upstream repoint (issue #152): the two fields of a
 	// record — its addr set and its probe — that change while the instance
 	// keeps serving. Same {host} wildcard, same gate, same byte-identical
 	// 404 as its GET and DELETE siblings.
-	s.cliRoute("PATCH /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceUpdate)
+	s.cliScopedRoute("PATCH /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), scopeHost, s.handleAPIInstanceUpdate)
 	// The edge asset cache's purge and status (design §6, apiassets.go).
 	// The purge draws a fresh asset generation for every instance of the
 	// app: the deploy loop's and a deploy pipeline's act, beside the ship
@@ -758,7 +771,7 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/open", svcrole.Allow(svcrole.Instance), s.offlineVerbDoor(offlineVerbOpen))
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/finish", svcrole.Allow(svcrole.Instance), s.offlineVerbDoor(offlineVerbFinish))
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move/offline/abort", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceOfflineAbort)
-	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceDelete)
+	s.cliScopedRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), scopeHost, s.handleAPIInstanceDelete)
 	// The import door (seeded-instances spec §5): the instance role, like
 	// the create door that begins it.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances/{host}/import", svcrole.Allow(svcrole.Instance), s.handleAPIImportUpload)
@@ -777,7 +790,7 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack", svcrole.Exactly(svcrole.Run), s.handleAPIRunAck)
 	// `carlos instances retry <host>` (apiretry.go): the operate family's, as
 	// restart is. The {host} wildcard and the 404 are the instance family's.
-	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/retry", svcrole.Allow(svcrole.Operate), s.handleAPIInstanceRetry)
+	s.cliScopedRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/retry", svcrole.Allow(svcrole.Operate), scopeHost, s.handleAPIInstanceRetry)
 	// The `carlos db` replica door (apidb.go; spec 2026-09-02 §6): an
 	// instance's replicated LTX files, by coordinate, for a member to
 	// restore on their own machine. The zero Set, deliberately: the payload
@@ -843,13 +856,13 @@ func (s *Server) registerCLIRoutes() {
 	// instance. Dropping it here 403s that router on the next console deploy.
 	// Same for logs, above. Pinned by
 	// TestInstanceRoleMatchesTodaysAppTokenReach; spec §5.
-	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainList)
+	s.cliScopedRoute("GET /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeList, s.handleAPIDomainList)
 	// The per-host read (#299): same roles as the list it narrows — it
 	// discloses strictly less (one hostname the caller already owns), so it
 	// cannot need a role the list does not.
-	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainGet)
-	s.cliRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainAttach)
-	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainDetach)
+	s.cliScopedRoute("GET /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainHost, s.handleAPIDomainGet)
+	s.cliScopedRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainBody, s.handleAPIDomainAttach)
+	s.cliScopedRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainHost, s.handleAPIDomainDetach)
 	// The prefix-map publish (path-based routing): replace the WHOLE map of
 	// leading path segments a claimed hostname splits its traffic by. The
 	// tenant's own platform is the writer and the source of truth — it
@@ -888,8 +901,11 @@ func (s *Server) registerCLIRoutes() {
 	// through the same gate as ship/promote, so deploy access no longer
 	// means bucket credentials (issue #43). Secrets arrive already sealed;
 	// the console relays an opaque envelope and holds no key to open it.
-	s.cliRoute("GET /api/cli/apps/{account}/{app}/config", svcrole.Allow(svcrole.Operate), s.handleAPIConfigGet)
-	s.cliRoute("PUT /api/cli/apps/{account}/{app}/config", svcrole.Allow(svcrole.Operate), s.handleAPIConfigPut)
+	s.cliScopedRoute("GET /api/cli/apps/{account}/{app}/config", svcrole.Allow(svcrole.Operate), scopeEnvironmentQuery, s.handleAPIConfigGet)
+	s.cliScopedRoute("PUT /api/cli/apps/{account}/{app}/config", svcrole.Allow(svcrole.Operate), scopeEnvironmentBody, s.handleAPIConfigPut)
+	// The owner's doors onto owned environments (apienv.go): adopt, release
+	// and fork. Closed to every service role, owner-gated inside.
+	s.registerEnvironmentRoutes()
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/config/sync", svcrole.Allow(svcrole.Operate), s.handleAPIConfigSync)
 	// The routes read (apiroutes.go, issue #64) — the member-only door onto
 	// this box's registry rows for one app, so a route's environment

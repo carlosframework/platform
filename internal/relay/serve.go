@@ -337,8 +337,11 @@ func Serve(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 		// racing the next read. A nil record means no app is enabled here
 		// and every allocation goes, which is the "STUN only" state.
 		srv.EndWhere(func(b *Binding) bool {
-			x, ok := cur.Lookup(b.ID.Account, b.ID.App)
-			return !ok || x.Incarnation != b.Incarnation || !slices.Contains(x.Regions, cfg.Region)
+			// By the binding's own incarnation, so an owned environment's
+			// allocation ends when ITS entry leaves the record (a release),
+			// and survives while it stays.
+			x, ok := cur.LookupIncarnation(b.ID.Account, b.ID.App, b.Incarnation)
+			return !ok || !slices.Contains(x.Regions, cfg.Region)
 		}, "authority")
 		if err := WriteHeartbeat(ctx, cfg.Store, hb); err != nil {
 			logf("relay: heartbeat: %v", err)

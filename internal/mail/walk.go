@@ -706,7 +706,21 @@ func grantedDomains(ctx context.Context, s release.Store, acct, app string) ([]*
 // permanently, the same failure class the _USER check exists to catch,
 // just for the one delivered variable it had not been applied to yet.
 func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix, wantKeyID, wantFrom string) ([]string, error) {
-	man, err := appconfig.Get(ctx, s, acct, app)
+	return EnvDeliveredIn(ctx, s, acct, app, "", prefix, wantKeyID, wantFrom)
+}
+
+// EnvDeliveredIn is EnvDelivered against one bundle: the default bundle
+// (env == "") or an owned environment's (team-scoped credentials §3a).
+func EnvDeliveredIn(ctx context.Context, s release.Store, acct, app, env, prefix, wantKeyID, wantFrom string) ([]string, error) {
+	var (
+		man *appconfig.Manifest
+		err error
+	)
+	if env == "" {
+		man, err = appconfig.Get(ctx, s, acct, app)
+	} else {
+		man, err = appconfig.LoadEnvironment(ctx, s, acct, app, env)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -933,6 +947,15 @@ func claimUnserializedApplyGrant(ctx context.Context, s release.Store, acct, app
 // _PASS remains sealed — it IS the secret.
 func writeSMTPEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 	acct, app, prefix, region, keyID, secret, from string) error {
+	return writeSMTPEnvIn(ctx, s, sealPub, acct, app, "", prefix, region, keyID, secret, from)
+}
+
+// writeSMTPEnvIn is writeSMTPEnv into one bundle: the app's default bundle
+// (env == "") or an owned environment's own (team-scoped credentials §3a).
+// ApplyEnvironment goes through the same applyAt as Apply and keeps the
+// bundle's owner mark and schema.
+func writeSMTPEnvIn(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
+	acct, app, env, prefix, region, keyID, secret, from string) error {
 
 	hostName, portName, userName, passName, fromName := EnvNames(prefix)
 	password := SMTPPassword(secret, region)
@@ -949,7 +972,7 @@ func writeSMTPEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 	if err := appconfig.ValidVarValue(password); err != nil {
 		return fmt.Errorf("mail: minted credential for %s is not EnvironmentFile-safe: %w", passName, err)
 	}
-	env, err := appconfig.Seal(sealPub, appconfig.Binding{Account: acct, App: app}, []byte(password))
+	envelope, err := appconfig.Seal(sealPub, appconfig.Binding{Account: acct, App: app}, []byte(password))
 	if err != nil {
 		return fmt.Errorf("mail: seal %s: %w", passName, err)
 	}
@@ -959,7 +982,13 @@ func writeSMTPEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 		portName: {Kind: "env", Value: SMTPPort},
 		fromName: {Kind: "env", Value: from},
 		userName: {Kind: "env", Value: keyID},
-		passName: {Kind: "secret", Envelope: env},
+		passName: {Kind: "secret", Envelope: envelope},
+	}
+	if env != "" {
+		if _, err := appconfig.ApplyEnvironment(ctx, s, acct, app, env, sets, nil); err != nil {
+			return fmt.Errorf("mail: deliver smtp config for %s/%s environment %s: %w", acct, app, env, err)
+		}
+		return nil
 	}
 	if _, err := appconfig.Apply(ctx, s, acct, app, sets, nil); err != nil {
 		return fmt.Errorf("mail: deliver smtp config for %s/%s: %w", acct, app, err)
@@ -1045,10 +1074,48 @@ func claimUnserializedRotate(ctx context.Context, s release.Store, p Provisioner
 	rec.Provisioned.PrevKeyID = rec.Provisioned.KeyID
 	rec.Provisioned.KeyID = keyID
 	rec.Provisioned.At = now
+	// Every owned environment's user rotates with the app's (§3a): same
+	// two-slot discipline per user, delivered into its own bundle.
+	for _, env := range sortedEnvironments(rec) {
+		ep := rec.Environments[env]
+		if ep.PrevKeyID != "" {
+			if err := p.DeleteKey(ctx, ep.IAMUser, ep.PrevKeyID); err != nil {
+				return nil, err
+			}
+		}
+		if err := p.ReapKeys(ctx, ep.IAMUser, []string{ep.KeyID}); err != nil {
+			return nil, err
+		}
+		envKey, envSecret, err := p.MintKey(ctx, ep.IAMUser)
+		if err != nil {
+			return nil, fmt.Errorf("mail: mint key for %s: %w", ep.IAMUser, err)
+		}
+		if err := enforceKeyActive(ctx, p, ep.IAMUser, envKey, ep.Active); err != nil {
+			return nil, err
+		}
+		if err := writeSMTPEnvIn(ctx, s, sealPub, acct, app, env, rec.Declared.EnvPrefix,
+			d.Region, envKey, envSecret, rec.Declared.From); err != nil {
+			return nil, err
+		}
+		ep.PrevKeyID, ep.KeyID, ep.At = ep.KeyID, envKey, now
+	}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err
 	}
 	return rec, nil
+}
+
+// sortedEnvironments is the names of rec's owned-environment credentials,
+// sorted, so every walk over them is deterministic.
+func sortedEnvironments(rec *Record) []string {
+	names := make([]string, 0, len(rec.Environments))
+	for env, ep := range rec.Environments {
+		if ep != nil {
+			names = append(names, env)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // RotateFinish closes the two-key window. This is the only walk that
@@ -1062,13 +1129,30 @@ func claimUnserializedRotateFinish(ctx context.Context, s release.Store, p Provi
 	if rec == nil || rec.Provisioned == nil {
 		return nil, ErrNotProvisioned
 	}
-	if rec.Provisioned.PrevKeyID == "" {
+	pending := rec.Provisioned.PrevKeyID != ""
+	for _, env := range sortedEnvironments(rec) {
+		pending = pending || rec.Environments[env].PrevKeyID != ""
+	}
+	if !pending {
 		return rec, nil // nothing to finish; idempotent
 	}
-	if err := p.DeleteKey(ctx, rec.Provisioned.IAMUser, rec.Provisioned.PrevKeyID); err != nil {
-		return nil, err
+	if rec.Provisioned.PrevKeyID != "" {
+		if err := p.DeleteKey(ctx, rec.Provisioned.IAMUser, rec.Provisioned.PrevKeyID); err != nil {
+			return nil, err
+		}
+		rec.Provisioned.PrevKeyID = ""
 	}
-	rec.Provisioned.PrevKeyID = ""
+	// The owned environments' windows close with the app's (§3a).
+	for _, env := range sortedEnvironments(rec) {
+		ep := rec.Environments[env]
+		if ep.PrevKeyID == "" {
+			continue
+		}
+		if err := p.DeleteKey(ctx, ep.IAMUser, ep.PrevKeyID); err != nil {
+			return nil, err
+		}
+		ep.PrevKeyID = ""
+	}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err
 	}
@@ -1150,6 +1234,21 @@ func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Pr
 		if err := p.SetKeyActive(ctx, sa.IAMUser, sa.KeyID, !paused); err != nil {
 			return nil, err
 		}
+	}
+	// The app-level pause pauses every owned environment's user too (§3a):
+	// a team's process sends as the app's domain, and an abuse brake that
+	// left it sending would be no brake.
+	for _, env := range sortedEnvironments(sn.record("")) {
+		ep := sn.Environments[env]
+		for _, id := range []string{ep.KeyID, ep.PrevKeyID} {
+			if id == "" {
+				continue
+			}
+			if err := p.SetKeyActive(ctx, ep.IAMUser, id, !paused); err != nil {
+				return nil, err
+			}
+		}
+		ep.Active = !paused
 	}
 	sn.Provisioned.Active = !paused
 	if paused {
@@ -1512,6 +1611,16 @@ func claimUnserializedTeardown(ctx context.Context, s release.Store, p Provision
 				return err
 			}
 			if err := p.DeleteUser(ctx, rec.Provisioned.IAMUser); err != nil {
+				return err
+			}
+		}
+		// Every owned environment's user goes with the app's (§3a).
+		for _, env := range sortedEnvironments(rec) {
+			ep := rec.Environments[env]
+			if err := DeleteCallerIndex(ctx, s, ep.IAMUser, acct, app, SenderAppID); err != nil {
+				return err
+			}
+			if err := p.DeleteUser(ctx, ep.IAMUser); err != nil {
 				return err
 			}
 		}

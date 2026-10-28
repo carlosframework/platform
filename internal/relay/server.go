@@ -680,13 +680,18 @@ func (s *Server) auth(username, realm string, src net.Addr) ([]byte, bool) {
 			id.Account, id.App, typedSrc(src), bound.ID.Account, bound.ID.App)
 	}
 
-	app, ok := s.cfg.Authority().Lookup(u.Account, u.App)
+	// The entry the username's incarnation names: the app's own, or one
+	// of its owned environments' (team-scoped credentials §3a). An
+	// incarnation the record does not carry is refused as before, worded by
+	// whether the app is known at all.
+	app, ok := s.cfg.Authority().LookupIncarnation(u.Account, u.App, u.Incarnation)
+	own, known := s.cfg.Authority().Lookup(u.Account, u.App)
 	switch {
-	case !ok:
+	case !ok && !known:
 		return s.refused(id, "unknown app", "relay: auth refused for %s/%s: not in the authority record", id.Account, id.App)
-	case app.Incarnation != u.Incarnation:
+	case !ok:
 		return s.refused(id, "wrong incarnation", "relay: auth refused for %s/%s: incarnation %s, record has %s",
-			id.Account, id.App, u.Incarnation, app.Incarnation)
+			id.Account, id.App, u.Incarnation, own.Incarnation)
 	case !contains(app.Regions, s.cfg.Region):
 		return s.refused(id, "wrong region", "relay: auth refused for %s/%s: region %s not in %v",
 			id.Account, id.App, s.cfg.Region, app.Regions)

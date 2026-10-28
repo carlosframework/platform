@@ -287,24 +287,24 @@ func TestNewerSchemaIsRefusedNotDowngraded(t *testing.T) {
 	// downgrade the object. Both paths must refuse instead.
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	raw := []byte(`{"schema": 2, "app": "keymail", "vars": {}}`)
+	raw := []byte(`{"schema": 3, "app": "keymail", "vars": {}}`)
 	if _, err := s.Put(ctx, Key("bab", "keymail"), raw, ""); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	if _, err := Get(ctx, s, "bab", "keymail"); err == nil {
-		t.Fatal("Get read a schema-2 manifest without complaint, want a refusal")
+		t.Fatal("Get read a schema-3 manifest without complaint, want a refusal")
 	}
 	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"A": "1"}); err == nil {
-		t.Fatal("SetEnv wrote over a schema-2 manifest, want a refusal")
+		t.Fatal("SetEnv wrote over a schema-3 manifest, want a refusal")
 	}
 	if err := SetExecDelivery(ctx, s, "bab", "keymail", ExecDeliveryFile); err == nil {
-		t.Fatal("SetExecDelivery wrote over a schema-2 manifest, want a refusal")
+		t.Fatal("SetExecDelivery wrote over a schema-3 manifest, want a refusal")
 	}
 	got, _, err := s.Get(ctx, Key("bab", "keymail"))
 	if err != nil {
 		t.Fatalf("Get raw: %v", err)
 	}
 	if string(got) != string(raw) {
-		t.Fatalf("schema-2 object was modified: %s", got)
+		t.Fatalf("schema-3 object was modified: %s", got)
 	}
 }

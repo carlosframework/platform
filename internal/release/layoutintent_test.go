@@ -193,3 +193,19 @@ func TestRecordLayoutIntentAppendsWithForceAndScope(t *testing.T) {
 		t.Fatal("bad mode accepted")
 	}
 }
+
+// TestTeamEnvironmentFloorIsPinned pins the first release whose render
+// treats an owned environment as standalone (team-scoped credentials §3).
+func TestTeamEnvironmentFloorIsPinned(t *testing.T) {
+	if TeamEnvironmentFloor != (SemVer{Major: 0, Minor: 30, Patch: 0}) {
+		t.Fatalf("TeamEnvironmentFloor = %+v, want v0.30.0 (the first release carrying the standalone render)", TeamEnvironmentFloor)
+	}
+	if TeamEnvironmentFloor.Compare(RootfsLifecycleFloor) <= 0 {
+		t.Fatal("TeamEnvironmentFloor is not above the rootfs floor it was named after")
+	}
+	for v, below := range map[string]bool{"v0.28.30": true, "v0.29.0": true, "v0.29.9": true, "v0.30.0": false, "v1.0.0": false, "dev": false} {
+		if got := BelowFloor(v, TeamEnvironmentFloor); got != below {
+			t.Errorf("BelowFloor(%q, TeamEnvironmentFloor) = %v, want %v", v, got, below)
+		}
+	}
+}

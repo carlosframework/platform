@@ -166,6 +166,9 @@ commands:
   environments  --app <a>                                                     list an app's named environment bundles
   exec-delivery --app <a> [--environment <name>] file|off|inherit             opt one bundle's TCP-addr exec routes into config delivery
   sync          --app <a>                                                    request immediate config convergence (issue #44)
+  adopt         --app <a> --environment <e> --scope <s>                      mark an unbound environment as owned by a team scope
+  release       --app <a> --environment <e>                                   clear an unbound environment's team scope
+  fork          --app <a> --from <e> --to <n> --scope <s>                     copy an environment's own keys into a new one a team scope owns
 
 --environment names a bundle at apps/<acct>/<app>/environments/<name>.json,
 layered on top of the default bundle (config.json) at materialization time —
@@ -199,6 +202,13 @@ the agent can only request that pass, not write /etc or restart units
 itself. It never restarts a box's shared edge service, only the one app's
 own delivery.
 
+adopt, release and fork are an account owner's acts, through a logged-in
+console only: an environment a team scope owns is standalone (it never
+inherits the default bundle) and receives platform credentials minted for
+it alone. adopt and release refuse while any instance is bound to the
+environment; fork never copies the default bundle's keys or a
+platform-managed one.
+
 Every command above also works through a logged-in console
 (carlos auth login) when CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR are
 unset — [--console <origin>] picks which logged-in console when more than one
@@ -225,6 +235,12 @@ func RunEnv(args []string) {
 		runEnvExecDelivery(args[1:])
 	case "sync":
 		runEnvSync(args[1:])
+	case "adopt":
+		runEnvAdopt(args[1:])
+	case "release":
+		runEnvRelease(args[1:])
+	case "fork":
+		runEnvFork(args[1:])
 	default:
 		fmt.Fprint(os.Stderr, envUsage)
 		os.Exit(1)
@@ -831,8 +847,13 @@ func secretsPubKey() *ecdh.PublicKey {
 // console can supply (the flag may be a name), so the GET is made even when
 // the key comes from the environment. "" means the console does not write
 // bound envelopes (switched off, or too old); the caller seals v1 then.
-func secretsPubKeyAPI(sess *apiSession, account apiAcct, app string) (*ecdh.PublicKey, string) {
-	cfg, err := sess.configGet(context.Background(), account, app, "")
+//
+// The GET names the bundle being written (environment), not the default
+// bundle (team-scoped credentials §5): a team credential reaches only the
+// environments its scope owns, and the default-bundle GET answers it 404;
+// an owned environment's GET carries secrets_pubkey like any other.
+func secretsPubKeyAPI(sess *apiSession, account apiAcct, app, environment string) (*ecdh.PublicKey, string) {
+	cfg, err := sess.configGet(context.Background(), account, app, environment)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -942,7 +963,7 @@ func runSecretsSet(args []string) {
 		// only symptom is a render failure in the hourly adopt log.
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		pub, sealAcct := secretsPubKeyAPI(sess, acct, app2)
+		pub, sealAcct := secretsPubKeyAPI(sess, acct, app2, *environment)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
 			env, err := sealSecretAPI(pub, sealAcct, app2, []byte(v))
@@ -1104,4 +1125,112 @@ func runSecretsGenkey(args []string) {
 	fmt.Fprintln(os.Stderr, "note: config sync reaches unit-backed routes (carlos-app@) via the root adopt pass, "+
 		"and exec-backed instance routes via the agent's in-process loop (materialized to /data/<host>.config.env; "+
 		"the instance's own /data/<host>.env always wins conflicts)")
+}
+
+// runEnvAdopt is `carlos env adopt` (team-scoped credentials §5): an
+// owner's act, through a console, marking an unbound environment as owned
+// by a team scope.
+func runEnvAdopt(args []string) {
+	fs := flag.NewFlagSet("env adopt", flag.ExitOnError)
+	app := appFlag(fs, "")
+	environment := fs.String("environment", "", "the environment to adopt")
+	scope := fs.String("scope", "", "the team scope that will own it")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := consoleOption(fs, "console origin to work through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	usage := "usage: carlos env adopt --app <a> --environment <e> --scope <s> [--console <origin>]"
+	env, sc := strings.TrimSpace(*environment), strings.TrimSpace(*scope)
+	if env == "" || sc == "" {
+		log.Fatal(usage)
+	}
+	checkEnvironmentFlag(env)
+	sess := requireEnvConsoleSession("adopt", *consoleFlag)
+	printUsing(os.Stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
+	out, err := sess.envAdopt(context.Background(), acct, app2, env, sc)
+	if err != nil {
+		log.Fatalf("env adopt: %v", err)
+	}
+	fmt.Fprintf(stdout, "%s environment %s is owned by team scope %s\n", colorFor(stdout).ok("adopted"), out.Environment, out.Scope)
+	if len(out.Stripped) > 0 {
+		mutedf(stdout, "  platform-managed keys left out, to be minted for this environment by the platform: %s\n", strings.Join(out.Stripped, ", "))
+	}
+}
+
+// runEnvRelease is `carlos env release`: the mirror of adopt.
+func runEnvRelease(args []string) {
+	fs := flag.NewFlagSet("env release", flag.ExitOnError)
+	app := appFlag(fs, "")
+	environment := fs.String("environment", "", "the environment to release")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := consoleOption(fs, "console origin to work through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	usage := "usage: carlos env release --app <a> --environment <e> [--console <origin>]"
+	env := strings.TrimSpace(*environment)
+	if env == "" {
+		log.Fatal(usage)
+	}
+	checkEnvironmentFlag(env)
+	sess := requireEnvConsoleSession("release", *consoleFlag)
+	printUsing(os.Stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
+	out, err := sess.envRelease(context.Background(), acct, app2, env)
+	if err != nil {
+		log.Fatalf("env release: %v", err)
+	}
+	fmt.Fprintf(stdout, "%s environment %s from team scope %s; its platform credentials are revoked\n", colorFor(stdout).ok("released"), out.Environment, out.Scope)
+}
+
+// runEnvFork is `carlos env fork`: a new environment a team scope owns,
+// holding the source's own keys.
+func runEnvFork(args []string) {
+	fs := flag.NewFlagSet("env fork", flag.ExitOnError)
+	app := appFlag(fs, "")
+	from := fs.String("from", "", "the environment to copy from (never the default bundle)")
+	to := fs.String("to", "", "the environment to create")
+	scope := fs.String("scope", "", "the team scope that will own it")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := consoleOption(fs, "console origin to work through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	usage := "usage: carlos env fork --app <a> --from <e> --to <n> --scope <s> [--console <origin>]"
+	src, dst, sc := strings.TrimSpace(*from), strings.TrimSpace(*to), strings.TrimSpace(*scope)
+	if src == "" || dst == "" || sc == "" {
+		log.Fatal(usage)
+	}
+	checkEnvironmentFlag(src)
+	checkEnvironmentFlag(dst)
+	sess := requireEnvConsoleSession("fork", *consoleFlag)
+	printUsing(os.Stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, usage)
+	out, err := sess.envFork(context.Background(), acct, app2, src, dst, sc)
+	if err != nil {
+		log.Fatalf("env fork: %v", err)
+	}
+	fmt.Fprintf(stdout, "%s environment %s from %s, owned by team scope %s\n", colorFor(stdout).ok("forked"), out.To, out.From, out.Scope)
+	if len(out.Stripped) > 0 {
+		mutedf(stdout, "  platform-managed keys left out, to be minted for this environment by the platform: %s\n", strings.Join(out.Stripped, ", "))
+	}
+}
+
+// requireEnvConsoleSession is requireAPISession for the env ownership
+// verbs: they are console-authorized, owner-gated writes with no bucket
+// form, because releasing an environment revokes the platform credentials
+// minted for it, which only the console can do.
+func requireEnvConsoleSession(verb, consoleFlag string) *apiSession {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatalf("carlos env %s works through a console, and this shell is in direct bucket mode\n"+
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). An environment's team scope is an\n"+
+			"owner's console-authorized write; unset the store env and run: carlos auth login --console <url>", verb)
+	}
+	return sess
 }

@@ -3519,6 +3519,13 @@ func (rq *instanceReplicaReq) set() []string {
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
 func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq, replicas *instanceReplicaReq, messages ...string) (apiInstanceRecord, error) {
+	return s.instanceCreateScoped(ctx, a, app, host, region, channel, kind, environment, "", addrs, probe, replicas, messages...)
+}
+
+// instanceCreateScoped is instanceCreate with the person's explicit scope
+// for binding into an environment a team scope owns (`--scope`,
+// team-scoped credentials §3); "" for every other create.
+func (s *apiSession) instanceCreateScoped(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment, scope string, addrs []string, probe *instanceProbeReq, replicas *instanceReplicaReq, messages ...string) (apiInstanceRecord, error) {
 	message := firstMutationMessage(messages)
 	in := struct {
 		Host        string            `json:"host"`
@@ -3526,12 +3533,13 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 		Channel     string            `json:"channel,omitempty"`
 		Kind        string            `json:"kind,omitempty"`
 		Environment string            `json:"environment,omitempty"`
+		Scope       string            `json:"scope,omitempty"`
 		Addrs       []string          `json:"addrs,omitempty"`
 		Probe       *instanceProbeReq `json:"probe,omitempty"`
 		Role        string            `json:"role,omitempty"`
 		Replicas    []string          `json:"replicas,omitempty"`
 		Message     string            `json:"message,omitempty"`
-	}{host, region, channel, kind, environment, addrs, probe, replicas.role(), replicas.set(), message}
+	}{host, region, channel, kind, environment, scope, addrs, probe, replicas.role(), replicas.set(), message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -3629,9 +3637,16 @@ func (s *apiSession) instanceSetUpstreams(ctx context.Context, a apiAcct, app, h
 // — including the single origin the app's framework compares against — and
 // every POST to the canary host fails closed while every GET looks fine.
 func (s *apiSession) instanceSetEnvironment(ctx context.Context, a apiAcct, app, host, environment string) (apiInstanceRecord, error) {
+	return s.instanceSetEnvironmentScoped(ctx, a, app, host, environment, "")
+}
+
+// instanceSetEnvironmentScoped is instanceSetEnvironment with the person's
+// explicit scope for rebinding into an owned environment (`--scope`).
+func (s *apiSession) instanceSetEnvironmentScoped(ctx context.Context, a apiAcct, app, host, environment, scope string) (apiInstanceRecord, error) {
 	in := struct {
 		Environment string `json:"environment"`
-	}{environment}
+		Scope       string `json:"scope,omitempty"`
+	}{environment, scope}
 	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -5095,6 +5110,8 @@ type apiServiceView struct {
 	// CommandsUnreadable is a run row whose stored list the console cannot
 	// read; it is refused at sign-in.
 	CommandsUnreadable bool `json:"commands_unreadable"`
+	// Scope is a team credential's scope name; empty for every other role.
+	Scope string `json:"scope"`
 }
 
 // createService mints one account-owned service credential, optionally
@@ -5106,26 +5123,28 @@ type apiServiceView struct {
 // (handleAPIServiceCreate's doorsFor) — read at print time, not
 // hand-maintained here, so this client cannot drift from what the
 // credential will actually be admitted to.
-func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string, rungs []string, commands [][]string) (token string, doors []string, gotRungs []string, gotCommands [][]string, err error) {
+func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string, rungs []string, commands [][]string, scope string) (token string, doors []string, gotRungs []string, gotCommands [][]string, gotScope string, err error) {
 	in := struct {
 		Name     string     `json:"name"`
 		Role     string     `json:"role"`
 		App      string     `json:"app"`
 		Rungs    []string   `json:"rungs,omitempty"`
 		Commands [][]string `json:"commands,omitempty"`
-	}{name, role, app, rungs, commands}
+		Scope    string     `json:"scope,omitempty"`
+	}{name, role, app, rungs, commands, scope}
 	status, body, err := s.postJSON(ctx, servicePath(a, ""), in)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, nil, "", err
 	}
 	if status != http.StatusCreated {
-		return "", nil, nil, nil, apiErrorFromBody(status, body)
+		return "", nil, nil, nil, "", apiErrorFromBody(status, body)
 	}
 	var res struct {
 		Token    string     `json:"token"`
 		Doors    []string   `json:"doors"`
 		Rungs    []string   `json:"rungs"`
 		Commands [][]string `json:"commands"`
+		Scope    string     `json:"scope"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		// The 201 already happened: the credential exists server-side and
@@ -5133,11 +5152,11 @@ func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, a
 		// — was in this unreadable body. Silence here would leave the
 		// operator not knowing the mint even landed. Point at the one way
 		// to recover a working secret for it.
-		return "", nil, nil, nil, fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
+		return "", nil, nil, nil, "", fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
 			"the credential exists and its only plaintext copy is lost; check `carlos services ls` "+
 			"and rotate it", name, err)
 	}
-	return res.Token, res.Doors, res.Rungs, res.Commands, nil
+	return res.Token, res.Doors, res.Rungs, res.Commands, res.Scope, nil
 }
 
 // listServices asks the console for every LIVE credential the caller's
@@ -5360,4 +5379,45 @@ func (s *apiSession) assetsStatus(ctx context.Context, a apiAcct, app string) (a
 		return apiAssetsStatus{}, fmt.Errorf("assets status: unreadable response: %w", err)
 	}
 	return res, nil
+}
+
+// apiEnvOwnership is what the three ownership doors answer (team-scoped
+// credentials §5): the environment and scope acted on, and for adopt and
+// fork the platform-managed keys left out.
+type apiEnvOwnership struct {
+	Environment string   `json:"environment"`
+	From        string   `json:"from"`
+	To          string   `json:"to"`
+	Scope       string   `json:"scope"`
+	Stripped    []string `json:"stripped"`
+}
+
+// envAdopt is `carlos env adopt`: POST .../environments/{name}/adopt.
+func (s *apiSession) envAdopt(ctx context.Context, a apiAcct, app, environment, scope string) (apiEnvOwnership, error) {
+	return s.envOwnership(ctx, apiPath(a, app, "/environments/"+url.PathEscape(environment)+"/adopt"), map[string]string{"scope": scope})
+}
+
+// envRelease is `carlos env release`: POST .../environments/{name}/release.
+func (s *apiSession) envRelease(ctx context.Context, a apiAcct, app, environment string) (apiEnvOwnership, error) {
+	return s.envOwnership(ctx, apiPath(a, app, "/environments/"+url.PathEscape(environment)+"/release"), map[string]string{})
+}
+
+// envFork is `carlos env fork`: POST .../environments/fork.
+func (s *apiSession) envFork(ctx context.Context, a apiAcct, app, from, to, scope string) (apiEnvOwnership, error) {
+	return s.envOwnership(ctx, apiPath(a, app, "/environments/fork"), map[string]string{"from": from, "to": to, "scope": scope})
+}
+
+func (s *apiSession) envOwnership(ctx context.Context, path string, in map[string]string) (apiEnvOwnership, error) {
+	status, body, err := s.postJSON(ctx, path, in)
+	if err != nil {
+		return apiEnvOwnership{}, err
+	}
+	if status != http.StatusOK {
+		return apiEnvOwnership{}, apiErrorFromBody(status, body)
+	}
+	var out apiEnvOwnership
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiEnvOwnership{}, fmt.Errorf("env: unreadable response: %w", err)
+	}
+	return out, nil
 }

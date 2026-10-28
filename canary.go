@@ -499,6 +499,7 @@ func runCanaryDeploy(args []string) {
 	kind := fs.String("kind", "binary", "binary | static")
 	regionFlag := fs.String("region", "", flagRegionCanary)
 	environment := fs.String("environment", "", "named config bundle the canary binds to (default: the app's default bundle)")
+	scopeFlag := fs.String("scope", "", "the team scope that owns --environment, named explicitly (carlos env adopt)")
 	ver := versionFlag(fs, "version (default: git rev-parse --short HEAD)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	label := fs.String("label", "", "one line for humans — shows up in carlos releases and in the console")
@@ -588,7 +589,7 @@ func runCanaryDeploy(args []string) {
 	case canaryPlanTaken:
 		log.Fatalf("canary: %s", canaryHostTaken(host, canaryHostChannel(pre, recs, host)))
 	case canaryPlanCreate:
-		rec, cerr := sess.instanceCreate(ctx, acct, app2, host, strings.TrimSpace(*regionFlag), channel, recKind, env, nil, nil, nil)
+		rec, cerr := sess.instanceCreateScoped(ctx, acct, app2, host, strings.TrimSpace(*regionFlag), channel, recKind, env, strings.TrimSpace(*scopeFlag), nil, nil, nil)
 		if cerr != nil {
 			log.Fatalf("canary: create %s: %v", host, cerr)
 		}
@@ -612,7 +613,7 @@ func runCanaryDeploy(args []string) {
 	// prevent. Only ever sent when the flag was actually typed — an omitted
 	// flag must leave a deliberate binding alone rather than clear it.
 	if flagWasSet(fs, "environment") && plan != canaryPlanCreate {
-		rec, eerr := sess.instanceSetEnvironment(ctx, acct, app2, host, env)
+		rec, eerr := sess.instanceSetEnvironmentScoped(ctx, acct, app2, host, env, strings.TrimSpace(*scopeFlag))
 		if eerr != nil {
 			log.Fatalf("canary: bind %s to environment %q: %v", host, env, eerr)
 		}

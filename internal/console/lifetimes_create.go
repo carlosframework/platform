@@ -66,6 +66,10 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if err := s.firstKindRecheck(ctx, rec); err != nil {
 		return nil, err
 	}
+	// The owned-environment boundary (teamenv.go), the same shape.
+	if err := s.ownedBindingRecheck(ctx, rec); err != nil {
+		return nil, err
+	}
 	ctx = provision.WithLifetimes(ctx, s.judge)
 	host := rec.Host
 	// Step 0: the app's lifecycle, under the app lock.

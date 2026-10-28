@@ -75,6 +75,10 @@ type serviceView struct {
 	// cannot be read, which CLIPrincipal refuses at sign-in. Omitted
 	// otherwise. Commands is then [].
 	CommandsUnreadable bool `json:"commands_unreadable,omitempty"`
+	// Scope is a team credential's scope name (team-scoped credentials
+	// §3); "" for every other row, rendered rather than omitted for App's
+	// reason.
+	Scope string `json:"scope"`
 	// Created is when the credential was GRANTED; Rotated is when its
 	// current secret began. The two answer different questions — how long
 	// has this existed, and how old is the secret in use right now — and a
@@ -190,6 +194,10 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		// a list of argv words. Required for role run, refused for every
 		// other role.
 		Commands [][]string `json:"commands"`
+		// Scope is the team credential's scope name (team-scoped
+		// credentials §5). Required for role team, refused for every
+		// other role.
+		Scope string `json:"scope"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -236,7 +244,9 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	actor := auditActor(p, acct)
-	secret, err := s.store.NewServicePrincipalScopedContext(r.Context(), acct.ID, name, app, role, req.Rungs, req.Commands, actor, time.Now())
+	// Not trimmed: the stored form is the typed form, and a padded scope is
+	// refused by the grammar rather than quietly repaired (teamscope.go).
+	secret, err := s.store.NewServicePrincipalWithScopeContext(r.Context(), acct.ID, name, app, role, req.Rungs, req.Commands, req.Scope, actor, time.Now())
 	if err != nil {
 		// The sentinel, not a string match: a name collision is the
 		// caller's to fix and a busy database is not, and the two must not
@@ -273,6 +283,10 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 			jsonError(w, http.StatusBadRequest, msg+runMintFlagHint(err))
 			return
 		}
+		if msg, ok := teamMintRefusal(err); ok {
+			jsonError(w, http.StatusBadRequest, msg+teamMintFlagHint(err))
+			return
+		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)
 		jsonError(w, http.StatusInternalServerError, "could not mint the credential — try again")
 		return
@@ -296,18 +310,56 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		detail = fmt.Sprintf("minted service credential %s with role deploy over app %s, rungs %s (%s)", name, app, canon, "cli")
 	case svcrole.Run:
 		detail = fmt.Sprintf("minted service credential %s with role run over app %s, commands %s (%s)", name, app, runs.FormatCommandList(commands), "cli")
+	case svcrole.Team:
+		detail = fmt.Sprintf("minted service credential %s with role team over app %s, scope %s (%s)", name, app, req.Scope, "cli")
 	}
 	s.audit(acct, serviceAuditKey(name, app), actor, "service-create", detail)
+	teamScope := ""
+	if role == svcrole.Team {
+		teamScope = req.Scope // already validated by the mint
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"name":     name,
 		"role":     string(role),
 		"app":      app,
 		"rungs":    rungs,
 		"commands": commands,
+		"scope":    teamScope,
 		"account":  acct.Sqid,
 		"token":    secret,
 		"doors":    s.doorsFor(role),
 	})
+}
+
+// teamMintRefusal is the words for a team credential's mint refusals,
+// shared by both mint doors so they cannot describe one rule two ways
+// (runMintRefusal's shape). ok is false for an error that is not one of
+// them.
+func teamMintRefusal(err error) (msg string, ok bool) {
+	var ie *InvalidScopeError
+	switch {
+	case errors.Is(err, ErrAccountScopedTeam):
+		return "a team credential must name one app", true
+	case errors.Is(err, ErrTeamNeedsScope):
+		return "a team credential must name its scope", true
+	case errors.As(err, &ie):
+		return fmt.Sprintf("invalid scope %q: 3-32 characters, a letter first, then letters, digits and hyphens, a letter or digit last", ie.Scope), true
+	case errors.Is(err, ErrScopeNeedsTeam):
+		return "only a team credential takes a scope", true
+	}
+	return "", false
+}
+
+// teamMintFlagHint is the flag the API door adds to teamMintRefusal's
+// sentence, the way runMintFlagHint does for the run rules.
+func teamMintFlagHint(err error) string {
+	switch {
+	case errors.Is(err, ErrAccountScopedTeam):
+		return " (--app)"
+	case errors.Is(err, ErrTeamNeedsScope):
+		return " (--scope)"
+	}
+	return ""
 }
 
 // runMintRefusal is the words for a run credential's mint refusals, shared
@@ -383,6 +435,7 @@ func (s *Server) handleAPIServiceList(w http.ResponseWriter, r *http.Request) {
 			App:      t.App,
 			Rungs:    rungs,
 			Commands: commands,
+			Scope:    t.Scope,
 			// Set only for a run row whose stored list cannot be read:
 			// CLIPrincipal refuses it, and an empty list would read as
 			// a credential that may run nothing rather than one that

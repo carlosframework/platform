@@ -305,6 +305,14 @@ var closedDoors = []string{
 	// pointer-digests read is: a credential has no plan to confirm.
 	"GET /api/cli/apps/{account}/{app}/releases/{version}/authorize",
 	"POST /api/cli/apps/{account}/{app}/releases/{version}/authorize",
+	// Adopting, releasing and forking an environment into or out of a
+	// team scope (team-scoped credentials §5) change what a credential
+	// reaches, and fork moves sealed secrets into a scope's reach: an
+	// owner's acts, through the gate services create uses, and never a
+	// credential's — least of all the team credential whose reach they set.
+	"POST /api/cli/apps/{account}/{app}/environments/{name}/adopt",
+	"POST /api/cli/apps/{account}/{app}/environments/{name}/release",
+	"POST /api/cli/apps/{account}/{app}/environments/fork",
 }
 
 // runDoors are the six `carlos run` doors (service runs spec §1, and § 3's
@@ -789,7 +797,7 @@ func scanCLISource(t *testing.T) *cliSource {
 			// variable rather than a literal, and it is the mechanism these
 			// tests are asserting ABOUT — reading it as a door would be
 			// reading the lock as a way in. It is the only exemption.
-			if fd.Name != nil && (fd.Name.Name == "cliRoute" || fd.Name.Name == "registerRoute") {
+			if fd.Name != nil && (fd.Name.Name == "cliRoute" || fd.Name.Name == "cliScopedRoute" || fd.Name.Name == "registerRoute") {
 				continue
 			}
 			src.inspect(t, fd.Body)
@@ -810,21 +818,28 @@ func (src *cliSource) inspect(t *testing.T, body *ast.BlockStmt) {
 			return true
 		}
 		switch sel.Sel.Name {
-		case "cliRoute":
-			if len(call.Args) != 3 {
-				t.Errorf("cliRoute at %s takes %d arguments; this test expects (pattern, allow, handler)",
-					src.fset.Position(call.Pos()), len(call.Args))
+		case "cliRoute", "cliScopedRoute":
+			// cliScopedRoute (teamdoors.go) is the team role's registration:
+			// the same gate with a scope target between the Set and the
+			// handler. Both are gated doors to this scan.
+			want := 3
+			if sel.Sel.Name == "cliScopedRoute" {
+				want = 4
+			}
+			if len(call.Args) != want {
+				t.Errorf("%s at %s takes %d arguments; this test expects %d",
+					sel.Sel.Name, src.fset.Position(call.Pos()), len(call.Args), want)
 				return true
 			}
 			pattern, ok := stringLit(call.Args[0])
 			if !ok {
-				t.Errorf("cliRoute at %s: pattern is not a string literal, so this test cannot classify it",
-					src.fset.Position(call.Pos()))
+				t.Errorf("%s at %s: pattern is not a string literal, so this test cannot classify it",
+					sel.Sel.Name, src.fset.Position(call.Pos()))
 				return true
 			}
 			src.gated = append(src.gated, pattern)
 			if !strings.Contains(pattern, "/api/cli/") {
-				t.Errorf("%s: registered through cliRoute but is not under /api/cli/", pattern)
+				t.Errorf("%s: registered through %s but is not under /api/cli/", pattern, sel.Sel.Name)
 			}
 		case "Handle", "HandleFunc", "registerRoute":
 			pattern, isLit := stringLit(call.Args[0])
@@ -1106,8 +1121,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 68 {
-		t.Errorf("walked %d closed doors, want all %d (and 68 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
+	if seen != len(closedDoors) || seen != 71 {
+		t.Errorf("walked %d closed doors, want all %d (and 71 today: three environment ownership doors, instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
 			seen, len(closedDoors))
 	}
 }

@@ -68,6 +68,12 @@ type Principal struct {
 	// order minted. nil for every other role, and never empty for a run
 	// principal: CLIPrincipal refuses a run row it cannot read them from.
 	Commands [][]string
+	// Scope is a team credential's scope name (implementation/
+	// team-scoped-credentials.md §3): the owner-chosen capability whose
+	// owned environments the credential reaches. "" for every other role,
+	// and never empty for a team principal: CLIPrincipal refuses a team
+	// row whose scope is empty or not canonical.
+	Scope string
 }
 
 // ErrServiceNameTaken is returned by NewServicePrincipal when the account
@@ -91,12 +97,12 @@ func (s *Store) CLIPrincipal(rawToken string, now time.Time) (Principal, bool) {
 		return Principal{}, false
 	}
 	hash := hashToken(rawToken)
-	var storedHash, addr, kind, app, role, name, rungs, credID, commands string
+	var storedHash, addr, kind, app, role, name, rungs, credID, commands, teamScope string
 	var accountID, expires, revoked int64
 	err := s.db.QueryRow(`SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at, rungs,
-credential_id, commands
+credential_id, commands, scope
 FROM cli_tokens WHERE token_hash = ?`, hash).
-		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs, &credID, &commands)
+		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs, &credID, &commands, &teamScope)
 	if err != nil {
 		return Principal{}, false
 	}
@@ -174,8 +180,19 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 			// enforce nothing.
 			return Principal{}, false
 		}
+		// The team rules, the deploy rules' third twin (design §2): a team
+		// row whose scope is empty or not canonical, or that names no
+		// app, does not resolve; a scope on any other role is a row this
+		// console did not write.
+		if r == svcrole.Team {
+			if !ValidTeamScope(teamScope) || app == "" {
+				return Principal{}, false
+			}
+		} else if teamScope != "" {
+			return Principal{}, false
+		}
 		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope,
-			CredentialID: credID, Commands: granted}
+			CredentialID: credID, Commands: granted, Scope: teamScope}
 	default:
 		return Principal{}, false
 	}
@@ -278,6 +295,28 @@ func (s *Store) claimRawNewServicePrincipal(accountID int64, name, app string, r
 	return s.NewServicePrincipalScoped(accountID, name, app, role, nil, nil, mintedBy, now)
 }
 
+// The team mint rules (design §2, §5), the deploy rules' twin: a team
+// credential names one app and a canonical scope; a scope on any other
+// role is refused.
+func checkTeamMint(role svcrole.Role, app, scope string) error {
+	if role == svcrole.Team {
+		if app == "" {
+			return ErrAccountScopedTeam
+		}
+		if scope == "" {
+			return ErrTeamNeedsScope
+		}
+		if !ValidTeamScope(scope) {
+			return &InvalidScopeError{Scope: scope}
+		}
+		return nil
+	}
+	if scope != "" {
+		return ErrScopeNeedsTeam
+	}
+	return nil
+}
+
 // NewServicePrincipalScoped is NewServicePrincipal with a rung scope, which
 // only a deploy credential takes, and a command list, which only a run
 // credential takes. The rules live here rather than in a handler for the
@@ -285,7 +324,7 @@ func (s *Store) claimRawNewServicePrincipal(accountID int64, name, app string, r
 //
 // Every mint draws a fresh credential_id, including one that reuses a
 // revoked credential's name.
-func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, commands [][]string, mintedBy string, now time.Time) (string, error) {
+func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, commands [][]string, scope string, mintedBy string, now time.Time) (string, error) {
 	if name == "" {
 		return "", errors.New("console: a service credential needs a name")
 	}
@@ -339,6 +378,9 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	if err != nil {
 		return "", err
 	}
+	if err := checkTeamMint(role, app, scope); err != nil {
+		return "", err
+	}
 	credID, err := newCredentialID()
 	if err != nil {
 		return "", err
@@ -362,10 +404,10 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	}
 	if _, err := tx.Exec(`INSERT INTO cli_tokens
 (token_hash, address, label, remote_addr, created_at, rotated_at, expires_at, kind, account_id, app, role, name, rungs,
-credential_id, commands)
-VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+credential_id, commands, scope)
+VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		hashToken(raw), mintedBy, now.Unix(), now.Unix(), cliKindService, accountID, app, string(role), name, canon,
-		credID, cmds); err != nil {
+		credID, cmds, scope); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -385,7 +427,7 @@ VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
 // stays out of CLITokens.
 func (s *Store) ServicePrincipals(accountID int64) ([]CLIToken, error) {
 	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands
+role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands, scope
 FROM cli_tokens WHERE account_id = ? AND kind IN (?, ?) AND revoked_at = 0
 ORDER BY created_at DESC, token_hash`, accountID, cliKindService, cliKindApp)
 	if err != nil {
@@ -630,8 +672,16 @@ func (s *Store) NewServicePrincipalScoped(accountID int64, name, app string, rol
 	return s.NewServicePrincipalScopedContext(context.Background(), accountID, name, app, role, rungs, commands, mintedBy, now)
 }
 func (s *Store) NewServicePrincipalScopedContext(claimContext context.Context, accountID int64, name, app string, role svcrole.Role, rungs []string, commands [][]string, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
+	return s.NewServicePrincipalWithScopeContext(claimContext, accountID, name, app, role, rungs, commands, "", mintedBy, now)
+}
+
+// NewServicePrincipalWithScopeContext is NewServicePrincipalScopedContext
+// with a team credential's scope, which only a team credential takes
+// (checkTeamMint). The two mint doors call this; every other caller mints
+// with no scope through NewServicePrincipalScoped.
+func (s *Store) NewServicePrincipalWithScopeContext(claimContext context.Context, accountID int64, name, app string, role svcrole.Role, rungs []string, commands [][]string, scope string, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
 	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.NewServicePrincipalScoped", func(claimView *Store) error {
-		claimResult0, claimResult1 = claimView.claimRawNewServicePrincipalScoped(accountID, name, app, role, rungs, commands, mintedBy, now)
+		claimResult0, claimResult1 = claimView.claimRawNewServicePrincipalScoped(accountID, name, app, role, rungs, commands, scope, mintedBy, now)
 		return claimResult1
 	})
 	return

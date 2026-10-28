@@ -4117,3 +4117,38 @@ func TestCarlosDeployRoutinePathUsesOnlyDeployDoors(t *testing.T) {
 		t.Errorf("%q is on the deploy door list; the logs read must stay refused to a deploy credential", p)
 	}
 }
+
+// TestSecretsPubKeyAPINamesTheBundleBeingWritten pins the team-scoped
+// credentials §5 check: `carlos secrets set --environment E` reads the
+// sealing key from GET /config?environment=E, the one GET a team
+// credential's owned environment answers, never from the default bundle's.
+func TestSecretsPubKeyAPINamesTheBundleBeingWritten(t *testing.T) {
+	var gotPaths []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPaths = append(gotPaths, r.URL.RequestURI())
+		if r.URL.Query().Get("environment") == "" {
+			http.NotFound(w, r) // what a team credential meets at the default bundle
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"bundle": "team", "secrets_pubkey": testSecretsPubkey(t), "secrets_account": "bab", "environments": []string{"team"}, "vars": []any{}})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	pub, sealAcct := secretsPubKeyAPI(s, apiAcct{Seg: "bab"}, "docs", "team")
+	if pub == nil || sealAcct != "bab" {
+		t.Fatalf("secretsPubKeyAPI = %v, %q", pub, sealAcct)
+	}
+	if len(gotPaths) != 1 || gotPaths[0] != "/api/cli/apps/bab/docs/config?environment=team" {
+		t.Fatalf("GET paths = %v, want the environment's own config GET", gotPaths)
+	}
+}
+
+// testSecretsPubkey is a fresh sealing public key, base64.
+func testSecretsPubkey(t *testing.T) string {
+	t.Helper()
+	_, pub, err := appconfig.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub
+}

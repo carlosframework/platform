@@ -191,6 +191,6 @@ func (s *Server) handleAPIInstanceRetry(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.auditActivity(acct, app, addr, Activity{Action: "retry", TargetType: "instance", Target: host,
-		Message: message, Detail: fmt.Sprintf(apiRetryHostAudit, build, host, "cli")})
+		Message: message, Detail: fmt.Sprintf(apiRetryHostAudit, build, host, "cli") + teamAuditSuffix(teamOf(r))})
 	writeJSON(w, http.StatusOK, map[string]any{"result": "requested", "id": rr.ID, "version": build, "host": host})
 }

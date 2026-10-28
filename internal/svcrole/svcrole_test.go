@@ -237,3 +237,70 @@ func TestDeployIsMintableAndNarrow(t *testing.T) {
 		t.Fatal("Allow adds Admin to every set; that changed")
 	}
 }
+
+// The team role (implementation/team-scoped-credentials.md §2, §8.1): in the
+// catalogue, refused by Allow and Exactly, outside Admin's union, and
+// admitted only by Scoped.
+func TestTeamIsInTheCatalogueAndOutsideAdminsUnion(t *testing.T) {
+	got, ok := Parse("team")
+	if !ok || got != Team {
+		t.Fatalf(`Parse("team") = %q, %v; want %q, true`, got, ok, Team)
+	}
+	found := false
+	for _, r := range All() {
+		found = found || r == Team
+	}
+	if !found {
+		t.Error("All() does not list Team")
+	}
+	for _, s := range []Set{Allow(Publish), Allow(Operate, Instance), Allow(Admin), Exactly(Run), Exactly(Admin)} {
+		if s.Permits(Team) {
+			t.Errorf("%v permits Team; only a Scoped set may", s.Roles())
+		}
+	}
+}
+
+func TestAllowAndExactlyRefuseTeam(t *testing.T) {
+	for _, build := range []struct {
+		name string
+		f    func(...Role) Set
+	}{{"Allow", Allow}, {"Exactly", Exactly}} {
+		for _, roles := range [][]Role{{Team}, {Publish, Team}, {Team, Operate}} {
+			func() {
+				defer func() {
+					got := recover()
+					if got == nil {
+						t.Errorf("%s(%v) did not panic; a team door must be registered through cliScopedRoute", build.name, roles)
+						return
+					}
+					if msg, _ := got.(string); !strings.Contains(msg, "cliScopedRoute") {
+						t.Errorf("%s(%v) panic = %v; want it to name cliScopedRoute", build.name, roles, got)
+					}
+				}()
+				build.f(roles...)
+			}()
+		}
+	}
+}
+
+func TestScopedIsAllowPlusTeam(t *testing.T) {
+	s := Scoped(Allow(Instance, Operate))
+	if got := s.Roles(); !reflect.DeepEqual(got, []Role{Admin, Instance, Operate, Team}) {
+		t.Errorf("Scoped(Allow(Instance, Operate)).Roles() = %v, want [admin instance operate team]", got)
+	}
+	// Scoped of the empty Set admits Team alone: a door no other role
+	// reaches.
+	only := Scoped(Set{})
+	if got := only.Roles(); !reflect.DeepEqual(got, []Role{Team}) {
+		t.Errorf("Scoped(Set{}).Roles() = %v, want [team]", got)
+	}
+	if only.Empty() {
+		t.Error("Scoped(Set{}) reads as empty; it admits Team")
+	}
+	// The input Set is not edited through Scoped's copy.
+	in := Allow(Publish)
+	Scoped(in)
+	if in.Permits(Team) {
+		t.Error("Scoped edited its argument")
+	}
+}

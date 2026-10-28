@@ -1328,6 +1328,16 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 	// The app's config bundle changed: boxes read config only when the
 	// serial moves.
 	s.bumpSerial(ctx)
+	// Every owned environment gets its own credential beside the app's
+	// (team-scoped credentials §3a). The app's enable has landed and is
+	// audited above; an environment's failure names it, and another
+	// enable repairs it.
+	if err := s.mintOwnedEnvironmentsMail(ctx, acct, app); err != nil {
+		log.Printf("console: api email enable %s/%s: owned environments: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			fmt.Sprintf("email is enabled for the app, but a team environment's own credential could not be delivered (%v) — re-run to resume", err))
+		return
+	}
 	s.mailWalkReply(ctx, w, acct, app, rec)
 }
 

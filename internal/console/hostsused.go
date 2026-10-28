@@ -563,6 +563,11 @@ func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) e
 	if err := s.firstKindRecheck(ctx, rec); err != nil {
 		return err
 	}
+	// The owned-environment boundary (teamenv.go): under the lock, the
+	// environment the record binds is still one the door's scope may.
+	if err := s.ownedBindingRecheck(ctx, rec); err != nil {
+		return err
+	}
 	if rec.DataKind() {
 		if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
 			return &hostsUsedError{*ref}

@@ -68,3 +68,56 @@ func TestLease(t *testing.T) {
 		t.Fatal("16m should not be live")
 	}
 }
+
+// An owned environment's entry (team-scoped credentials §3a): the app's own
+// entry answers Lookup, the environment's answers LookupIncarnation for its
+// incarnation alone, and a record from before the field round-trips.
+func TestAuthorityEnvironmentEntries(t *testing.T) {
+	a := &Authority{Apps: []AuthorityApp{
+		{Account: "abc", App: "meet", Incarnation: "0123456789abcdef", Regions: []string{"eu-west-1"}},
+		{Account: "abc", App: "meet", Incarnation: "fedcba9876543210", Regions: []string{"eu-west-1"}, Environment: "team"},
+	}}
+	if got, ok := a.Lookup("abc", "meet"); !ok || got.Incarnation != "0123456789abcdef" || got.Environment != "" {
+		t.Fatalf("Lookup = %+v, %v; want the app's own entry", got, ok)
+	}
+	if got, ok := a.LookupIncarnation("abc", "meet", "fedcba9876543210"); !ok || got.Environment != "team" {
+		t.Fatalf("LookupIncarnation(team) = %+v, %v", got, ok)
+	}
+	if got, ok := a.LookupIncarnation("abc", "meet", "0123456789abcdef"); !ok || got.Environment != "" {
+		t.Fatalf("LookupIncarnation(app) = %+v, %v", got, ok)
+	}
+	if _, ok := a.LookupIncarnation("abc", "meet", "0000000000000000"); ok {
+		t.Fatal("an incarnation the record does not carry was found")
+	}
+	body, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Authority
+	if err := json.Unmarshal(body, &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back.Apps) != 2 || back.Apps[1].Environment != "team" {
+		t.Fatalf("round trip = %+v", back.Apps)
+	}
+	// Two identities, two keys, two suffixes.
+	m := make([]byte, 32)
+	for i := range m {
+		m[i] = byte(i)
+	}
+	masters := []RegionMaster{{Region: "eu-west-1", Kid: "k1", Master: m}}
+	urls := func(string) []string { return nil }
+	appVal, appSuf, err := BuildConfigFor("abc", "meet", "0123456789abcdef", []string{"eu-west-1"}, masters, urls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envVal, envSuf, err := BuildConfigFor("abc", "meet", "fedcba9876543210", []string{"eu-west-1"}, masters, urls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae, _ := ParseConfig(appVal)
+	ee, _ := ParseConfig(envVal)
+	if ae[0].Key == ee[0].Key || appSuf["eu-west-1"] == envSuf["eu-west-1"] {
+		t.Fatal("the environment's identity shares the app's key or suffix")
+	}
+}

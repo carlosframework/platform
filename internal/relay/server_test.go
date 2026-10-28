@@ -335,6 +335,21 @@ func TestServerAuthRefusals(t *testing.T) {
 	if !ok(good) {
 		t.Fatal("a good username was refused")
 	}
+	// An owned environment's identity (team-scoped credentials §3a): its
+	// own incarnation under the app's account and app, accepted once the
+	// record carries its entry and refused before.
+	envUser, _ := creds(now(), "abc", "meet", "fedcba9876543210")
+	if ok(envUser) {
+		t.Fatal("an environment incarnation the record does not carry was accepted")
+	}
+	auth.Apps = append(auth.Apps, AuthorityApp{Account: "abc", App: "meet", Incarnation: "fedcba9876543210", Regions: []string{"test"}, Environment: "team"})
+	if !ok(envUser) {
+		t.Fatal("an owned environment's credential was refused")
+	}
+	if !ok(good) {
+		t.Fatal("the app's own credential was refused beside the environment's")
+	}
+	auth.Apps = auth.Apps[:1]
 
 	cases := []struct{ name, username, reason string }{
 		{"bad shape", "not-a-username", "bad shape"},

@@ -116,6 +116,12 @@ type Record struct {
 	Grant       *GrantBlock   `json:"grant,omitempty"`
 	Provisioned *Provisioned  `json:"provisioned,omitempty"`
 	Standalone  []*Standalone `json:"standalone,omitempty"`
+	// Environments is one Provisioned block per OWNED environment
+	// (team-scoped credentials §3a): a distinct IAM user and key per (app,
+	// owned environment), under the same policy as the app's, delivered
+	// into that environment's bundle alone. Keyed by environment name.
+	// Additive: a record written before it decodes nil.
+	Environments map[string]*Provisioned `json:"environments,omitempty"`
 
 	// from is the sender this Record was decoded from, unexported so it
 	// never reaches the wire and never changes what a Record marshals to.
@@ -135,6 +141,7 @@ func (r *Record) sender() *Sender {
 	}
 	sn.Schema = Schema
 	sn.Declared, sn.Grant, sn.Provisioned, sn.Standalone = r.Declared, r.Grant, r.Provisioned, r.Standalone
+	sn.Environments = r.Environments
 	return sn
 }
 
@@ -142,7 +149,7 @@ func (r *Record) sender() *Sender {
 // sender kept for the write back.
 func (s *Sender) record(app string) *Record {
 	return &Record{Schema: Schema, App: app, Declared: s.Declared, Grant: s.Grant,
-		Provisioned: s.Provisioned, Standalone: s.Standalone, from: s}
+		Provisioned: s.Provisioned, Standalone: s.Standalone, Environments: s.Environments, from: s}
 }
 
 // legacySender renders a Record decoded from LegacyKey as the app sender:

@@ -354,6 +354,17 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	// A team credential attaches an explicit hostname to one of its own
+	// instances and nothing more (§4): no first-route mint, no catch-all,
+	// no wildcard, no catchall, no platform door. Shape refusals, constant
+	// for every account.
+	tv, team := teamFrom(r.Context())
+	if team {
+		if _, catchall := domains.ParseInstanceCatchallHost(in.Host); catchall || in.Kind != "" || in.Wildcard != nil || in.Catchall != nil || in.Platform {
+			teamRefuse(w, "attaches an explicit hostname to one of its instances: no kind, wildcard, catchall, platform or instance catch-all")
+			return
+		}
+	}
 	if s.cfg.HostClaim && (in.Wildcard != nil || in.Catchall != nil) {
 		jsonError(w, http.StatusConflict, claimRefusalText(errClaimAliasCapabilitiesUnsupported))
 		return
@@ -530,6 +541,27 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, ref.Status, capOrError(ref))
 		return
 	}
+	// A hostname this app already holds for a route OUT of the team's scope
+	// answers as taken (§4): the converge below would otherwise repoint it
+	// to the team's route. The same bytes as any other holder's, so the
+	// answer says nothing about which it is.
+	if team {
+		if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil && cur != nil {
+			if _, ok, err := tv.inScopeClaim(ctx, s, host); err != nil || !ok {
+				if err != nil {
+					log.Printf("console: api domains attach %s/%s %s (team %s): %v", acct.Sqid, app, host, tv.scope, err)
+					jsonError(w, http.StatusBadGateway, "could not attach the hostname — try again")
+					return
+				}
+				jsonError(w, http.StatusConflict, hostUnavailableMsg)
+				return
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("console: api domains attach %s/%s %s (team %s): %v", acct.Sqid, app, host, tv.scope, err)
+			jsonError(w, http.StatusBadGateway, "could not attach the hostname — try again")
+			return
+		}
+	}
 	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
@@ -576,7 +608,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if changed {
 		s.auditActivity(acct, app, principal, Activity{
 			Action: "domain-attach", TargetType: "instance", Target: route, Message: message,
-			Detail: "attached hostname " + host + " -> " + route + platformNote(in.Platform) + pendingNote(pending) + " (cli)",
+			Detail: "attached hostname " + host + " -> " + route + platformNote(in.Platform) + pendingNote(pending) + " (cli)" + teamAuditSuffix(tv),
 		})
 		// The claim is what a box's domains pass mints an alias row from, so
 		// this is a box-consumed write (carlos-deploy §3): announce it, and
@@ -1041,7 +1073,7 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if removed {
-		s.audit(acct, app, principal, "domain-detach", "detached hostname "+host+" (cli)")
+		s.audit(acct, app, principal, "domain-detach", "detached hostname "+host+" (cli)"+teamAuditSuffix(teamOf(r)))
 		// Taking a hostname down is the direction people want FAST.
 		s.bumpSerial(ctx)
 	}
@@ -1158,11 +1190,30 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 	// store's arbitrary iteration order pick a different 8 hosts every call.
 	var mine []domains.Claim
 	claimed := make(map[string]bool, len(claims))
+	tv, team := teamFrom(r.Context())
 	for _, c := range claims {
 		claimed[c.Host] = true
-		if c.Account == acct.Sqid && c.App == app {
-			mine = append(mine, c)
+		if c.Account != acct.Sqid || c.App != app {
+			continue
 		}
+		// A team sees the claims whose route is an instance in scope and
+		// nothing else (§4): no first-route or static claim (Route ""),
+		// no catch-all.
+		if team {
+			if c.Route == "" || c.Instances {
+				continue
+			}
+			_, ok, err := tv.inScopeHost(ctx, s, c.Route)
+			if err != nil {
+				log.Printf("console: api domains list %s/%s (team %s): %v", acct.Sqid, app, tv.scope, err)
+				jsonError(w, http.StatusBadGateway, "could not list the hostnames")
+				return
+			}
+			if !ok {
+				continue
+			}
+		}
+		mine = append(mine, c)
 	}
 	sort.Slice(mine, func(i, j int) bool { return mine[i].Host < mine[j].Host })
 	out := make([]domainListItem, 0, len(mine))

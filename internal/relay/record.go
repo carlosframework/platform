@@ -57,8 +57,23 @@ type Record struct {
 	// exactly what we last wrote" is a fact the console can check.
 	IssuedDigest string         `json:"issued_digest,omitempty"`
 	Cutovers     []RouteCutover `json:"cutovers"` // member acks for TCP exec routes
-	EnabledAt    time.Time      `json:"enabled_at"`
-	DisabledAt   time.Time      `json:"disabled_at"`
+	// Environments is one identity per OWNED environment (team-scoped
+	// credentials §3a): its own incarnation, the suffixes last issued for
+	// it and the digest of the envelope last written into its bundle.
+	// Additive: a record written before it decodes nil.
+	Environments map[string]*EnvironmentIssue `json:"environments,omitempty"`
+	EnabledAt    time.Time                    `json:"enabled_at"`
+	DisabledAt   time.Time                    `json:"disabled_at"`
+}
+
+// EnvironmentIssue is what the console issued to one owned environment:
+// a distinct incarnation (so DeriveKey yields a key the app's own
+// instances never hold), and the same bookkeeping the app's own entry
+// keeps for its config.
+type EnvironmentIssue struct {
+	Incarnation    string            `json:"incarnation"`
+	IssuedSuffixes map[string]string `json:"issued_suffixes"`
+	IssuedDigest   string            `json:"issued_digest,omitempty"`
 }
 
 // GetRecord reads the record. Absent is (nil, "", nil) — same idiom as

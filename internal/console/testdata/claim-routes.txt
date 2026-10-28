@@ -42,7 +42,6 @@ route GET /a/{sqid}/trash
 route GET /a/{sqid}/{$}
 route GET /accounts/new
 route GET /api/cli/accounts/{account}/plan
-route GET /api/cli/billing/problems
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
 route GET /api/cli/apps/{account}/{app}/analytics
@@ -92,6 +91,7 @@ route GET /api/cli/apps/{account}/{app}/store/scan/object
 route GET /api/cli/apps/{account}/{app}/tags
 route GET /api/cli/apps/{account}/{app}/tags/{version}
 route GET /api/cli/apps/{account}/{app}/version-target
+route GET /api/cli/billing/problems
 route GET /api/cli/fleets/{account}
 route GET /api/cli/services/{account}
 route GET /api/cli/status/instances
@@ -189,8 +189,6 @@ route POST /a/{sqid}/trash/delete
 route POST /a/{sqid}/trash/restore
 route POST /accounts/new
 route POST /api/cli/accounts/{account}/plan
-route POST /api/cli/billing/house
-route POST /api/cli/billing/problems/{id}/close
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve
 route POST /api/cli/accounts/{account}/store/decline
@@ -212,6 +210,9 @@ route POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify
 route POST /api/cli/apps/{account}/{app}/email/enable
 route POST /api/cli/apps/{account}/{app}/email/pause
 route POST /api/cli/apps/{account}/{app}/email/rotate
+route POST /api/cli/apps/{account}/{app}/environments/fork
+route POST /api/cli/apps/{account}/{app}/environments/{name}/adopt
+route POST /api/cli/apps/{account}/{app}/environments/{name}/release
 route POST /api/cli/apps/{account}/{app}/features
 route POST /api/cli/apps/{account}/{app}/instance-token
 route POST /api/cli/apps/{account}/{app}/instances
@@ -270,6 +271,8 @@ route POST /api/cli/apps/{account}/{app}/store/scan/object
 route POST /api/cli/apps/{account}/{app}/store/scan/revoke
 route POST /api/cli/apps/{account}/{app}/store/scan/sweep
 route POST /api/cli/apps/{account}/{app}/ttl
+route POST /api/cli/billing/house
+route POST /api/cli/billing/problems/{id}/close
 route POST /api/cli/fleets/{account}/new
 route POST /api/cli/fleets/{account}/{fleet}/boxes
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach
@@ -292,7 +295,6 @@ route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
 route POST /api/cli/system/update
 route POST /api/ses/events
-route POST /billing/webhook
 route POST /auth/cli/accounts
 route POST /auth/cli/approve
 route POST /auth/cli/poll
@@ -304,6 +306,7 @@ route POST /auth/email/code
 route POST /auth/email/link
 route POST /auth/email/stepup/code
 route POST /auth/signout
+route POST /billing/webhook
 route POST /fleet/store/{account}/{decision}
 route POST /invite/{token}
 route PUT /api/cli/apps/{account}/{app}/config

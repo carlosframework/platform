@@ -131,6 +131,9 @@ type CLIToken struct {
 	// Commands is a run credential's granted command prefixes in their
 	// stored form, canonical JSON; empty for every other kind and role.
 	Commands string
+	// Scope is a team credential's scope name (implementation/
+	// team-scoped-credentials.md §3); empty for every other kind and role.
+	Scope string
 }
 
 // RungList is Rungs for a person to read: "canary, edge".
@@ -269,6 +272,9 @@ func (s *Store) migrateCLIAuth() error {
 		// token's value; backfillCredentialIDs gives older service rows an id.
 		`ALTER TABLE cli_tokens ADD COLUMN credential_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cli_tokens ADD COLUMN commands TEXT NOT NULL DEFAULT ''`,
+		// scope is a team credential's scope name (team-scoped credentials
+		// §3); '' for every other row, a person's token included.
+		`ALTER TABLE cli_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -679,7 +685,7 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 		var t CLIToken
 		var created, expires, used, revoked, rotated int64
 		if err := rows.Scan(&t.ID, &t.Address, &t.Label, &t.RemoteAddr, &t.Kind, &t.AccountID, &t.App,
-			&t.Role, &t.Name, &created, &expires, &used, &revoked, &rotated, &t.Rungs, &t.Commands); err != nil {
+			&t.Role, &t.Name, &created, &expires, &used, &revoked, &rotated, &t.Rungs, &t.Commands, &t.Scope); err != nil {
 			return nil, err
 		}
 		t.CreatedAt = time.Unix(created, 0).UTC()
@@ -710,7 +716,7 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 // keep that promise.
 func (s *Store) CLITokens(address string) ([]CLIToken, error) {
 	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands
+role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands, scope
 FROM cli_tokens WHERE address = ? AND revoked_at = 0 ORDER BY created_at DESC, token_hash`, address)
 	if err != nil {
 		return nil, err

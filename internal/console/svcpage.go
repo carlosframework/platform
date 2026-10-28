@@ -112,7 +112,10 @@ type ServiceSecretView struct {
 	// Commands is a run credential's commands, "import classic, import
 	// sync"; empty for every other role.
 	Commands string
-	Token    string
+	// TeamScope is a team credential's scope name; empty for every other
+	// role.
+	TeamScope string
+	Token     string
 	// Doors is what the credential may actually reach, read from the SAME
 	// role table the gate consults (doorsFor) — the create response's
 	// `doors`, in a browser. Empty on rotate, which grants nothing new.
@@ -341,6 +344,13 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 		back("err", runMintSentence(msg))
 		return
 	}
+	// The team refusals, same reasoning: the store stays the authority,
+	// and these spare the owner a passkey trip.
+	teamScope := strings.TrimSpace(r.FormValue("scope"))
+	if msg, ok := teamMintRefusal(checkTeamMint(role, app, teamScope)); ok {
+		back("err", runMintSentence(msg))
+		return
+	}
 	if app != "" {
 		found, err := s.store.HasAppIn(acct.ID, app)
 		if err != nil {
@@ -356,7 +366,7 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	secret, err := s.store.NewServicePrincipalScopedContext(r.Context(), acct.ID, name, app, role, r.Form["rungs"], commands, addr, time.Now())
+	secret, err := s.store.NewServicePrincipalWithScopeContext(r.Context(), acct.ID, name, app, role, r.Form["rungs"], commands, teamScope, addr, time.Now())
 	if err != nil {
 		// The sentinel, not a string match: a name collision is the owner's
 		// to fix and a busy database is not.
@@ -398,6 +408,10 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 			back("err", runMintSentence(msg))
 			return
 		}
+		if msg, ok := teamMintRefusal(err); ok {
+			back("err", runMintSentence(msg))
+			return
+		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)
 		back("err", "Could not mint the credential — try again.")
 		return
@@ -414,10 +428,12 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 		detail = fmt.Sprintf("minted service credential %s with role deploy over app %s, rungs %s (%s)", name, app, canon, "console")
 	case svcrole.Run:
 		detail = fmt.Sprintf("minted service credential %s with role run over app %s, commands %s (%s)", name, app, runs.FormatCommandList(commands), "console")
+	case svcrole.Team:
+		detail = fmt.Sprintf("minted service credential %s with role team over app %s, scope %s (%s)", name, app, teamScope, "console")
 	}
 	s.audit(acct, serviceAuditKey(name, app), addr, "service-create", detail)
 	s.renderServiceSecret(w, r, addr, raw, acct, &ServiceSecretView{
-		Name: name, Role: string(role), Scope: scope, App: app,
+		Name: name, Role: string(role), Scope: scope, App: app, TeamScope: teamScope,
 		Rungs:    strings.ReplaceAll(canon, ",", ", "),
 		Commands: runs.FormatCommandList(commands),
 		Token:    secret, Doors: s.doorsFor(role), ScopeKnown: true,

@@ -259,6 +259,12 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 			// the verdict reached here never gets to a write in that case.
 		}
 		v, err := resolveExecDelivery(eb.m, eb.found, func() (*Manifest, bool, error) {
+			// An OWNED environment inherits nothing (team-scoped
+			// credentials §3): its bundle alone decides, and the default
+			// bundle is not read for it.
+			if eb.found && eb.m.Owned() {
+				return standaloneDefault()
+			}
 			d := loadDefault(acct, app)
 			return d.m, d.found, d.err
 		})
@@ -1120,6 +1126,7 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 			continue
 		}
 		eb := envRes{}
+		def := loadDefault
 		if rt.Environment != "" {
 			eb = loadEnv(rt.Environment)
 			if eb.err != nil {
@@ -1135,8 +1142,17 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 				out.Unresolved = append(out.Unresolved, rt.Host)
 				continue
 			}
+			// An OWNED environment is standalone (team-scoped credentials
+			// §3): a default-bundle write reaches none of its routes, and
+			// its opt-in never inherits the default bundle's.
+			if eb.m.Owned() {
+				if envName == "" {
+					continue
+				}
+				def = standaloneDefault
+			}
 		}
-		v, err := resolveExecDelivery(eb.m, eb.found, loadDefault)
+		v, err := resolveExecDelivery(eb.m, eb.found, def)
 		if err != nil {
 			out.Unresolved = append(out.Unresolved, rt.Host)
 			continue

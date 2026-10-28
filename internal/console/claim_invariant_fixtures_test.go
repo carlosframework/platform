@@ -2020,6 +2020,57 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/config", `{"set":{"PORT":{"kind":"env","value":"8080"}}}`),
 	}},
+	// The environment ownership doors (apienv.go, team-scoped credentials
+	// §5): each writes the app's environment bundle through appconfig's
+	// app mutation, so a closed incarnation leaves the owner mark as it
+	// was. The world is staged straight into the store: an unowned
+	// environment for adopt and fork's source, an owned one for release.
+	"route POST /api/cli/apps/{account}/{app}/environments/{name}/adopt": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			if err := appconfig.SaveEnvironment(context.Background(), cx.rel, "bab", "titogo", "lagged",
+				map[string]appconfig.Var{"OWN": {Kind: "env", Value: "1"}}, nil); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/environments/lagged/adopt", `{"scope":"alta"}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return claimEnvironmentOwner(t, cx, "lagged", open, "alta")
+		},
+	}},
+	"route POST /api/cli/apps/{account}/{app}/environments/{name}/release": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			if _, err := appconfig.ApplyEnvironmentOwned(context.Background(), cx.rel, "bab", "titogo", "team", "alta",
+				map[string]appconfig.Var{"OWN": {Kind: "env", Value: "1"}}, nil); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/environments/team/release", `{}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			return claimEnvironmentOwner(t, cx, "team", open, "")
+		},
+	}},
+	"route POST /api/cli/apps/{account}/{app}/environments/fork": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			if err := appconfig.SaveEnvironment(context.Background(), cx.rel, "bab", "titogo", "lagged",
+				map[string]appconfig.Var{"OWN": {Kind: "env", Value: "1"}}, nil); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/environments/fork", `{"from":"lagged","to":"lagged-team","scope":"alta"}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			_, _, found, err := appconfig.GetEnvironment(context.Background(), cx.rel, "bab", "titogo", "lagged-team")
+			if err != nil {
+				return err.Error()
+			}
+			if found != open {
+				return fmt.Sprintf("forked environment present = %v, want %v", found, open)
+			}
+			return ""
+		},
+	}},
 	"route PUT /api/cli/apps/{account}/{app}/domains/{host}/paths": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.claimedAlias(t, "ti.to") },
@@ -2236,4 +2287,25 @@ func claimKeepKass(t *testing.T, cx *claimCase) int {
 		t.Fatal(err)
 	}
 	return cx.form(t, "/a/bab/plan/keep", "keep", "app:kass@"+strconv.FormatInt(created["kass"].Unix(), 10))
+}
+
+// claimEnvironmentOwner is the adopt and release doors' check: the
+// environment's owner mark is want after an open run and unchanged after a
+// foreign one.
+func claimEnvironmentOwner(t *testing.T, cx *claimCase, env string, open bool, want string) string {
+	t.Helper()
+	m, _, found, err := appconfig.GetEnvironment(context.Background(), cx.rel, "bab", "titogo", env)
+	if err != nil {
+		return err.Error()
+	}
+	if !found {
+		return "environment " + env + " is gone"
+	}
+	if open && m.OwnerScope != want {
+		return fmt.Sprintf("owner_scope = %q after the open run, want %q", m.OwnerScope, want)
+	}
+	if !open && m.OwnerScope == want {
+		return fmt.Sprintf("owner_scope = %q after a foreign run, the mutation went through", m.OwnerScope)
+	}
+	return ""
 }

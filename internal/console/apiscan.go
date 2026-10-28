@@ -178,6 +178,13 @@ func (s *Server) scanRecord(ctx context.Context, w http.ResponseWriter, acct *Ac
 			"no store is declared for this app — run `carlos store create` first")
 		return nil, "", false
 	}
+	// A store bound to an owned environment is never scanned (team-scoped
+	// credentials §3a, teamcreds.go): the app store read above names no
+	// environment, so this holds the line for any record that does.
+	if ref := s.scanOwnedEnvironmentRefusal(ctx, acct.Sqid, app, rec); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return nil, "", false
+	}
 	return rec, etag, true
 }
 

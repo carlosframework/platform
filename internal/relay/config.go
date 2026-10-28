@@ -33,19 +33,29 @@ type ConfigEntry struct {
 // masters must cover every region in r.Regions, or BuildConfig refuses
 // rather than issue a config a region can't actually serve.
 func BuildConfig(acct, app string, r *Record, masters []RegionMaster, urls RegionURLs) (string, map[string]string, error) {
+	return BuildConfigFor(acct, app, r.Incarnation, r.Regions, masters, urls)
+}
+
+// BuildConfigFor is BuildConfig for one identity: the app's own
+// (incarnation = r.Incarnation) or an owned environment's (its
+// EnvironmentIssue.Incarnation, team-scoped credentials §3a), over the
+// record's regions. A distinct incarnation is a distinct derived key and a
+// distinct username suffix, which is the whole of what makes an
+// environment's credential its own.
+func BuildConfigFor(acct, app, incarnation string, regions []string, masters []RegionMaster, urls RegionURLs) (string, map[string]string, error) {
 	byRegion := map[string]RegionMaster{}
 	for _, m := range masters {
 		byRegion[m.Region] = m
 	}
-	entries := make([]ConfigEntry, 0, len(r.Regions))
+	entries := make([]ConfigEntry, 0, len(regions))
 	suffixes := map[string]string{}
-	for _, region := range r.Regions {
+	for _, region := range regions {
 		m, ok := byRegion[region]
 		if !ok {
 			return "", nil, fmt.Errorf("relay: no issuer master for region %s", region)
 		}
-		key := DeriveKey(m.Master, acct, app, r.Incarnation)
-		suffix := Suffix(acct, app, r.Incarnation, m.Kid)
+		key := DeriveKey(m.Master, acct, app, incarnation)
+		suffix := Suffix(acct, app, incarnation, m.Kid)
 		suffixes[region] = suffix
 		entries = append(entries, ConfigEntry{Region: region, URLs: urls(region), Key: base64.StdEncoding.EncodeToString(key), UsernameSuffix: suffix})
 	}

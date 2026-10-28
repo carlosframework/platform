@@ -74,6 +74,9 @@ type Sender struct {
 	Grant       *GrantBlock   `json:"grant,omitempty"`
 	Provisioned *Provisioned  `json:"provisioned,omitempty"`
 	Standalone  []*Standalone `json:"standalone,omitempty"`
+	// Environments is the app sender's per-owned-environment credentials
+	// (Record.Environments, team-scoped credentials §3a).
+	Environments map[string]*Provisioned `json:"environments,omitempty"`
 
 	Identity  string `json:"identity,omitempty"`   // external identity ARN (#147, step 3)
 	Address   string `json:"address,omitempty"`    // the exact address, lowercased (#147, step 3)
@@ -448,7 +451,10 @@ func SenderOfCaller(ctx context.Context, s release.Store, caller string) (string
 	if acct, app, ok := AppOfCaller(caller); ok {
 		return acct, app, SenderAppID, true
 	}
-	if !strings.Contains(caller, "+i+") {
+	// A slugged +i+ name, or a budgeted owned-environment name
+	// (EnvironmentUserName's hashed form, "+e+" with no app before it),
+	// reaches the index; both are written at mint.
+	if !strings.Contains(caller, "+i+") && !strings.Contains(caller, "+e+") {
 		return "", "", "", false
 	}
 	name := caller

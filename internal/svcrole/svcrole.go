@@ -61,16 +61,25 @@ const (
 	// carries Admin; a door admits it only by being registered through
 	// Exactly (spec 2026-10-24-service-runs-design.md § 1).
 	Run Role = "run"
-	// Admin is the union of every role except Run, plus ledgers, store and
-	// place. It is NOT "everything harmless": store grant mints a
+	// Team manages instances, config and hostnames ONLY inside the
+	// environments its scope owns, and the instances bound to them. Owned
+	// environments are standalone: they never inherit the default bundle.
+	// Team never reaches the default bundle, an instance outside scope, or
+	// any app-wide verb. A door admits it only through the console's
+	// cliScopedRoute (Scoped below); Allow and Exactly panic on it, so no
+	// plain registration can admit it and Admin's union never carries it
+	// (implementation/team-scoped-credentials.md §2).
+	Team Role = "team"
+	// Admin is the union of every role except Run and Team, plus ledgers,
+	// store and place. It is NOT "everything harmless": store grant mints a
 	// path-scoped IAM user, which is a real handover. Run is reachable only
-	// through Exactly, so an Admin principal cannot start a run by being
-	// Admin.
+	// through Exactly, and Team only through Scoped, so an Admin principal
+	// cannot start a run or act inside a team's scope by being Admin.
 	Admin Role = "admin"
 )
 
 // catalogue is the whole vocabulary, in the order All returns it.
-var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Run, Admin}
+var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Run, Team, Admin}
 
 // All returns the catalogue. The slice is copied so a caller cannot edit the
 // vocabulary by writing through it.
@@ -135,6 +144,14 @@ func Allow(roles ...Role) Set {
 			// to prevent. Fail loud at registration, like a typo.
 			panic("svcrole: Allow called with the run role, which Admin must not reach; use Exactly(Run)")
 		}
+		if r == Team {
+			// A team door is a scoped door: the console's cliScopedRoute
+			// is the only registration that may admit Team, because it is
+			// the only one that runs the scope check. Fail loud here, so a
+			// plain registration cannot hand a team credential an
+			// app-wide verb.
+			panic("svcrole: Allow called with the team role, which only a scoped door admits; register it through cliScopedRoute")
+		}
 		s.roles[r] = true
 	}
 	s.roles[Admin] = true
@@ -157,8 +174,29 @@ func Exactly(roles ...Role) Set {
 		if _, ok := Parse(string(r)); !ok {
 			panic("svcrole: Exactly called with an unknown role " + strconv.Quote(string(r)))
 		}
+		if r == Team {
+			// Same cut as Allow's: Exactly runs no scope check either.
+			panic("svcrole: Exactly called with the team role, which only a scoped door admits; register it through cliScopedRoute")
+		}
 		s.roles[r] = true
 	}
+	return s
+}
+
+// Scoped is allow plus Team: the Set a SCOPED door records, so the door
+// list a credential is shown (doorsFor) and the registration scan see the
+// door's whole reach. It is the only constructor that admits Team, and the
+// console's cliScopedRoute is its only caller: the Set it returns is only
+// meaningful behind a registration that runs the team scope check before
+// the handler (implementation/team-scoped-credentials.md §4). allow is the
+// non-team Set the door would have taken through cliRoute; it may be the
+// empty Set, for a door no other role reaches.
+func Scoped(allow Set) Set {
+	s := Set{roles: make(map[Role]bool, len(allow.roles)+1)}
+	for r := range allow.roles {
+		s.roles[r] = true
+	}
+	s.roles[Team] = true
 	return s
 }
 

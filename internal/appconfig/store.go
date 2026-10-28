@@ -76,8 +76,11 @@ func getIfExistsAtETag(ctx context.Context, s release.Store, key string) (*Manif
 	}
 	// json.Unmarshal has already dropped any fields this binary doesn't
 	// know about, so acting on a newer-schema manifest would silently
-	// discard whatever those fields meant. Refuse instead.
-	if m.Schema > 1 {
+	// discard whatever those fields meant. Refuse instead. Schema 2 is an
+	// owned environment (Manifest.OwnerScope); a binary that stopped at 1
+	// refuses it here, which is what keeps an old box from rendering an
+	// owned bundle with the default bundle folded in.
+	if m.Schema > MaxSchema {
 		return nil, "", false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
 	}
 	return &m, etag, true, nil
@@ -100,8 +103,10 @@ func getForWriteAt(ctx context.Context, s release.Store, key, app string) (Manif
 		}
 		// Same newer-schema refusal as getIfExists — writing back through
 		// this path would downgrade the object to schema 1 minus the fields
-		// unmarshal already dropped.
-		if m.Schema > 1 {
+		// unmarshal already dropped. For an owned (schema 2) environment
+		// this is what keeps an old CLI in bucket mode from rewriting it
+		// without its owner_scope.
+		if m.Schema > MaxSchema {
 			return Manifest{}, "", false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
 		}
 		return m, etag, true, nil
@@ -190,19 +195,27 @@ func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets
 	for k, v := range sets {
 		m.Vars[k] = v
 	}
-	m.Schema, m.App = 1, app
-	raw, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return 0, "", err
-	}
 	// The new etag is returned because the instance layer's writer (design
 	// §6.5) has to hand it to whoever will later compare it with an agent's
 	// delivery ack. The other two bundles' callers ignore it.
-	newETag, err := s.Put(ctx, key, raw, etag)
+	newETag, err := putManifestAt(ctx, s, key, app, &m, etag)
 	if err != nil {
 		return 0, "", err
 	}
 	return removed, newETag, nil
+}
+
+// putManifestAt is the ONE write of a manifest object: it stamps the app
+// and the schema (manifestSchema: 2 for an owned environment, 1 otherwise,
+// so owner_scope and the schema number always travel together) and writes
+// at the caller's CAS position. etag "" is create-only.
+func putManifestAt(ctx context.Context, s release.Store, key, app string, m *Manifest, etag string) (string, error) {
+	m.Schema, m.App = manifestSchema(m), app
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return s.Put(ctx, key, raw, etag)
 }
 
 // DefaultBundle is how the default bundle (config.json) is named to a human
@@ -295,12 +308,7 @@ func claimRawSetExecDeliveryAt(ctx context.Context, s release.Store, acct, app, 
 		return fmt.Errorf("config: %s has no %s bundle — nothing to turn off", app, label)
 	}
 	m.ExecDelivery = value
-	m.Schema, m.App = 1, app
-	raw, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	if _, err := s.Put(ctx, key, raw, etag); err != nil {
+	if _, err := putManifestAt(ctx, s, key, app, &m, etag); err != nil {
 		return err
 	}
 	// The opt-in flag changes what SyncExec delivers for this app's routes,

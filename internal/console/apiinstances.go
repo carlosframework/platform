@@ -994,6 +994,17 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list instances")
 		return
 	}
+	// A team credential's list is the in-scope rows and nothing else,
+	// filtered HERE, before total, counts and the cursor are computed from
+	// them (§4, round 1 P2-7): a count of the whole app would say how many
+	// instances the scope cannot see.
+	if tv, ok := teamFrom(r.Context()); ok {
+		if recs, err = s.teamFilterRecords(ctx, tv, recs); err != nil {
+			log.Printf("console: api instances list %s/%s (team %s): %v", acct.Sqid, app, tv.scope, err)
+			jsonError(w, http.StatusBadGateway, "could not list instances")
+			return
+		}
+	}
 	relevant := recordFleets(recs)
 	if len(skipped) > 0 {
 		// A skipped record's placement is unknown, so every fleet the account
@@ -1320,6 +1331,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		// apiinstanceimport.go).
 		From   *seedFromReq   `json:"from,omitempty"`
 		Import *seedImportReq `json:"import,omitempty"`
+		// Scope is a PERSON's explicit act of binding this instance into an
+		// environment a team scope owns (team-scoped credentials §3): it
+		// must equal the environment's owner, or the create is refused
+		// naming it. Ignored for an unowned environment. A team credential
+		// sends none; the scoped registration already decided its reach.
+		Scope string `json:"scope"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -1327,6 +1344,23 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	message, ok := checkedActivityMessage(w, req.Message)
 	if !ok {
 		return
+	}
+	// A team credential creates socket-backed instances only, from nothing
+	// (§4): no addrs, no static, no seed, no import, no replica. Each is a
+	// refusal on the request's shape, constant for every account and app.
+	tv, team := teamFrom(r.Context())
+	if team {
+		switch {
+		case req.From != nil || req.Import != nil:
+			teamRefuse(w, "cannot seed or import an instance")
+			return
+		case strings.TrimSpace(req.Role) != "" || len(req.Replicas) > 0:
+			teamRefuse(w, "cannot create a replica or name replica placements")
+			return
+		case !(provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}).DerivesPaths():
+			teamRefuse(w, "creates socket-backed instances only: kind instance, with no addrs")
+			return
+		}
 	}
 	seeded := req.From != nil || req.Import != nil
 	if seeded {
@@ -1835,6 +1869,25 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Binding into an OWNED environment (team-scoped credentials §3): a
+	// person's explicit scope, and the floor barrier for everyone. After
+	// the private-storage policy has stamped the final environment, so a
+	// derived name that lands on an owned one meets the same rule.
+	if ref := s.environmentBindingRefusal(ctx, reg, tv, acct, app, rec.Environment, strings.TrimSpace(req.Scope), placed, region, host, ""); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	// The same rule again under the record lock (ownedBindingRecheck, in
+	// every writer below): the scope this request may bind into rides the
+	// context from here, through every context derived from r.
+	{
+		allowed := strings.TrimSpace(req.Scope)
+		if tv != nil {
+			allowed = tv.scope
+		}
+		r = r.WithContext(withBindingScope(r.Context(), allowed))
+		ctx = withBindingScope(ctx, allowed)
+	}
 	if s.refuseMemberUpstreams(w, p, rec.Addrs, nil) {
 		return
 	}
@@ -2016,6 +2069,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		recordWriteErr = s.createRecordMarked(ctx, rec)
 	}
 	if err := recordWriteErr; err != nil {
+		if writeOwnedBindingRefusal(w, err) {
+			return
+		}
 		if ref, ok := lifetimeCreateRefusal(host, err, msgLifetimeCreatePending); ok {
 			if !errors.Is(err, errLifetimeSettling) && !errors.As(err, new(*hostHeldError)) {
 				log.Printf("console: api instances create %s/%s/%s: %v", acct.Sqid, app, host, err)
@@ -2071,7 +2127,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// wildcard-covered). Recorded, not built.
 	s.auditActivity(acct, app, principal, Activity{
 		Action: "instance-create", TargetType: "instance", Target: host, Message: message,
-		Detail: "created instance " + host + " (cli)",
+		Detail: "created instance " + host + " (cli)" + teamAuditSuffix(tv),
 	})
 	// The record is what a box's reconcile leg mints a route from, so this is
 	// a box-consumed write (carlos-deploy §3): announce it, and the instance
@@ -2361,6 +2417,9 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		// absent (or null) leaves them alone, {} clears them back to the
 		// platform defaults, anything else is the new set (spec §5.2).
 		RateLimit *ratelimit.Settings `json:"rate_limit"`
+		// Scope is a person's explicit act of rebinding into an owned
+		// environment (team-scoped credentials §3), as on create.
+		Scope string `json:"scope"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -2369,6 +2428,13 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		req.RateLimit == nil && req.Assets == nil {
 		jsonError(w, http.StatusBadRequest,
 			"nothing to update — send addrs, probe, steering, environment, gate, or a combination")
+		return
+	}
+	// A team credential may not repoint a hostname's upstream (§4): addrs
+	// and steering are refused on shape, before anything is read.
+	tv, team := teamFrom(r.Context())
+	if team && (req.Addrs != nil || req.Steering != nil) {
+		teamRefuse(w, "cannot change an instance's addrs or steering")
 		return
 	}
 	message, ok := checkedActivityMessage(w, req.Message)
@@ -2424,6 +2490,47 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Environment != nil {
 		rec.Environment = strings.TrimSpace(*req.Environment)
+		// A team rebinds only into an environment it owns, never to the
+		// default bundle (§4): the same not-found an unknown environment
+		// gets. A person binding into an owned environment names its
+		// scope, and everyone meets the floor barrier, on the placement
+		// and on the box hosting this instance (§3, round 2 P3).
+		if rec.Environment != stored.Environment || team {
+			if team {
+				owned, err := tv.ownsEnvironment(ctx, s, rec.Environment)
+				if err != nil {
+					log.Printf("console: api instances update %s/%s/%s: environment %q: %v", acct.Sqid, app, host, rec.Environment, err)
+					jsonError(w, http.StatusBadGateway, "could not read the instance")
+					return
+				}
+				if !owned {
+					http.NotFound(w, r)
+					return
+				}
+			}
+			if rec.Environment != "" {
+				reg, err := openRegistry(s.cfg.Registry)
+				if err != nil {
+					log.Printf("console: api instances update %s/%s/%s: open registry: %v", acct.Sqid, app, host, err)
+					jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+					return
+				}
+				placed, err := s.appPlacement(reg, acct, app)
+				if err != nil {
+					log.Printf("console: api instances update %s/%s/%s: check placement: %v", acct.Sqid, app, host, err)
+					jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+					return
+				}
+				region := stored.Region
+				if placed != "" {
+					region = placed
+				}
+				if ref := s.environmentBindingRefusal(ctx, reg, tv, acct, app, rec.Environment, strings.TrimSpace(req.Scope), placed, region, host, s.hostingBoxOf(ctx, host)); ref != nil {
+					jsonError(w, ref.Status, ref.Msg)
+					return
+				}
+			}
+		}
 	}
 	// The gate is the one field this door does not store as it was sent: the
 	// record carries a bcrypt hash and nothing else, so the plaintext lives
@@ -2542,7 +2649,22 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// writer: nothing here hand-builds an object body, so upstream ORDER —
 	// which the reconcile pass's shapeMismatch compares verbatim against the
 	// registry's joined column — lands exactly as the caller stated it.
-	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {
+	// Under the lock, the environment this record binds is re-read
+	// (ownedBindingRecheck): a name made owned since the door's check is
+	// refused with the door's own words.
+	lctx := withBindingScope(ctx, strings.TrimSpace(req.Scope))
+	if team {
+		lctx = withBindingScope(ctx, tv.scope)
+	}
+	if err := s.withRecordLock(rec.Account, rec.App, func() error {
+		if err := s.ownedBindingRecheck(lctx, *rec); err != nil {
+			return err
+		}
+		return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag)
+	}); err != nil {
+		if writeOwnedBindingRefusal(w, err) {
+			return
+		}
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict,
 				"instance "+host+" changed while this request was in flight — read it again and re-apply")
@@ -2587,7 +2709,7 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	s.auditActivity(acct, app, principal, Activity{
 		Action: "instance-update", TargetType: "instance", Target: host, Message: message,
-		Detail: "updated instance " + host + " (" + strings.Join(changed, ", ") + ") (cli)",
+		Detail: "updated instance " + host + " (" + strings.Join(changed, ", ") + ") (cli)" + teamAuditSuffix(tv),
 	})
 	// Strictly after the write landed, and exactly once: the record is what a
 	// box's reconcile leg converges upstreams from (provision.convergeOwned),
@@ -2668,7 +2790,7 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 		if finished {
 			s.auditActivity(acct, app, principal, Activity{
 				Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
-				Detail: "deleted instance " + host + " (cli)",
+				Detail: "deleted instance " + host + " (cli)" + teamAuditSuffix(teamOf(r)),
 			})
 			s.bumpSerial(ctx)
 			writeJSON(w, http.StatusOK, map[string]any{"result": "deleted"})
@@ -2687,7 +2809,7 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 		if accepted, ok := claimRetireAcceptedOf(err); ok {
 			s.auditActivity(acct, app, principal, Activity{
 				Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
-				Detail: "delete of instance " + host + " accepted, operation " + accepted.operation + " (cli)",
+				Detail: "delete of instance " + host + " accepted, operation " + accepted.operation + " (cli)" + teamAuditSuffix(teamOf(r)),
 			})
 			s.bumpSerial(ctx)
 		}
@@ -2707,7 +2829,7 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// for this host to stop existing.
 	s.auditActivity(acct, app, principal, Activity{
 		Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
-		Detail: "deleted instance " + host + " (cli)",
+		Detail: "deleted instance " + host + " (cli)" + teamAuditSuffix(teamOf(r)),
 	})
 	// Retiring a route is reconcile's work too, and the direction people want
 	// FAST: the announcement is what takes the route down in seconds.

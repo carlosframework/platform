@@ -840,6 +840,20 @@ Values land in the app's default bundle. `--environment <name>` writes a named
 bundle instead, layered on top of the default when config is materialized.
 `carlos env environments --app hello` lists the bundle names an app has.
 
+An environment a team scope owns is different: it is standalone, never
+inheriting the default bundle, and the platform mints its mail and relay
+credentials for it alone. An account owner marks one with `carlos env adopt
+--app hello --environment slice --scope alta` (refused while an instance is
+bound to it), clears it with `carlos env release`, or creates one from an
+existing environment's own keys with `carlos env fork --app hello --from
+lagged --to lagged-team --scope alta`. Fork never copies the default bundle or
+a platform-managed key; sealed secrets are copied as they are. A team
+credential (see [carlos services](#carlos-services)) reads and writes only the
+environments its scope owns, and creates one by writing to a name no instance
+references. Binding an instance into an owned environment is a person's
+explicit act: `carlos instances create` and `carlos instances set-environment`
+take `--scope <name>` for it.
+
 Binding a route to a bundle is a different verb depending on the route.
 [carlos instances set-environment](/docs/cli#carlos-instances) is the one to
 reach for: on a provisioned route the binding lives in the instance record,
@@ -2066,6 +2080,16 @@ move `canary/<name>` channels only. CI reads it from
 `CARLOS_SERVICE_TOKEN` with `CARLOS_CONSOLE`.
 
 `run` is for a server that starts commands of an app against its instances, and no other role does that. It is minted with `--app` and `--commands`, and it can run only the commands it names. See [Runs from a service](#runs-from-a-service); it also says what a prefix allows.
+
+`team` is for a server that provisions instances for teams inside one app
+without reaching the app's own: it is minted with `--app` and `--scope`, and it
+reaches only the environments its scope owns (see [carlos env](#carlos-env)),
+the instances bound to them, and their hostnames. It creates socket-backed
+instances, sets their env and secrets, restarts and deletes them, and attaches
+explicit hostnames to them. It never sees the default bundle or an instance on
+it, never sets a platform-managed key, and anything outside its scope answers
+as if it did not exist. Revoking the credential does not release its
+environments; `carlos env release` does.
 
 One door stays shut to every role: `carlos instances enable`, which writes the
 manifest bounding which domain, pool and regions an instance may be created

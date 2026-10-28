@@ -158,17 +158,18 @@ func validServiceHandle(handle string) error {
 
 func runServicesCreate(args []string) {
 	fs := flag.NewFlagSet("services create", flag.ExitOnError)
-	role := fs.String("role", "", "role: publish, deploy, instance, operate, service, run or admin (required)")
+	role := fs.String("role", "", "role: publish, deploy, instance, operate, service, run, team or admin (required)")
 	app := appFlag(fs, "bind the credential to one app (default: account-wide)")
 	rungsRaw := fs.String("rungs", "", "rungs a deploy credential may move, comma-separated: canary, edge, beta (required with --role deploy)")
 	commandsRaw := fs.String("commands", "", `command prefixes a run credential may run, comma-separated, words space-separated: "import classic,import sync" (required with --role run)`)
+	scope := fs.String("scope", "", "scope name a team credential holds: the environments it owns (required with --role team, with --app)")
 	acctRaw := fs.String("account", "", "account (sqid or name) to mint the credential in (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := consoleOption(fs, "console to create it through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	const usageMsg = "usage: carlos services create --role <publish|deploy|instance|operate|service|run|admin> [--app <app>] " +
-		"[--rungs <list>] [--commands <list>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <name>"
+	const usageMsg = "usage: carlos services create --role <publish|deploy|instance|operate|service|run|team|admin> [--app <app>] " +
+		"[--rungs <list>] [--commands <list>] [--scope <name>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <name>"
 	if fs.NArg() != 1 || strings.TrimSpace(*role) == "" {
 		log.Fatal(usageMsg)
 	}
@@ -199,15 +200,24 @@ func runServicesCreate(args []string) {
 		log.Fatal(`services create: --role run needs --commands, the command prefixes it may run: --commands "import classic,import sync"`)
 	}
 	appV := strings.TrimSpace(*app)
+	// The team rules, refused here for the same reason: the console is
+	// certain to refuse them (team-scoped credentials §5).
+	scopeV := strings.TrimSpace(*scope)
+	if scopeV != "" && roleV != string(svcrole.Team) {
+		log.Fatal("services create: --scope is only for --role team")
+	}
+	if roleV == string(svcrole.Team) && (scopeV == "" || appV == "") {
+		log.Fatal("services create: --role team needs --app, the one app it is bound to, and --scope, the scope name whose environments it owns")
+	}
 
 	sess := servicesSignedInSession(*consoleFlag)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	token, doors, gotRungs, gotCommands, err := sess.createService(context.Background(), acct, name, roleV, appV, rungsV, commandsV)
+	token, doors, gotRungs, gotCommands, gotScope, err := sess.createService(context.Background(), acct, name, roleV, appV, rungsV, commandsV, scopeV)
 	if err != nil {
 		log.Fatalf("services create: %v", err)
 	}
-	printServiceCreated(acct.Seg, name, roleV, appV, gotRungs, gotCommands, token, doors)
+	printServiceCreated(acct.Seg, name, roleV, appV, gotRungs, gotCommands, gotScope, token, doors)
 }
 
 // roleNames is svcrole's catalogue as strings, read from the package rather
@@ -257,7 +267,7 @@ func deliverLine(appHint string) string {
 // credential's door list must not read as "any app"; the {app} wildcard in
 // every releases/promote/etc. pattern below is only ever true for THIS app),
 // the doors it reaches, how to deliver it, and how to revoke it.
-func printServiceCreated(acctSeg, name, role, app string, rungs []string, commands [][]string, token string, doors []string) {
+func printServiceCreated(acctSeg, name, role, app string, rungs []string, commands [][]string, teamScope string, token string, doors []string) {
 	scope := "account-wide"
 	if app != "" {
 		scope = "app " + app
@@ -266,6 +276,8 @@ func printServiceCreated(acctSeg, name, role, app string, rungs []string, comman
 		fmt.Fprintf(stdout, "minted service:%s/%s (role deploy, app %s, rungs %s)\n\n", acctSeg, name, app, strings.Join(rungs, ", "))
 	} else if role == string(svcrole.Run) {
 		fmt.Fprintf(stdout, "minted service:%s/%s (role run, app %s, commands %s)\n\n", acctSeg, name, app, runs.FormatCommandList(commands))
+	} else if role == string(svcrole.Team) {
+		fmt.Fprintf(stdout, "minted service:%s/%s (role team, app %s, scope %s)\n\n", acctSeg, name, app, teamScope)
 	} else {
 		fmt.Fprintf(stdout, "minted service:%s/%s (role %s, %s)\n\n", acctSeg, name, role, scope)
 	}
@@ -319,7 +331,7 @@ func runServicesList(args []string) {
 		return
 	}
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tROLE\tAPP\tRUNGS\tCOMMANDS\tLABEL\tCREATED\tROTATED\tLAST USED\tMINTED BY")
+	fmt.Fprintln(w, "NAME\tROLE\tAPP\tRUNGS\tCOMMANDS\tSCOPE\tLABEL\tCREATED\tROTATED\tLAST USED\tMINTED BY")
 	for _, r := range rows {
 		name, label, app := r.Name, r.Label, r.App
 		if name == "" {
@@ -348,6 +360,10 @@ func runServicesList(args []string) {
 		case cmds == "":
 			cmds = "-"
 		}
+		teamScope := r.Scope
+		if teamScope == "" {
+			teamScope = "-"
+		}
 		created, rotated, lastUsed := r.Created, r.Rotated, r.LastUsed
 		if created == "" {
 			created = "-"
@@ -358,8 +374,8 @@ func runServicesList(args []string) {
 		if lastUsed == "" {
 			lastUsed = "-"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			name, r.Role, app, rungs, cmds, label, created, rotated, lastUsed, r.MintedBy)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			name, r.Role, app, rungs, cmds, teamScope, label, created, rotated, lastUsed, r.MintedBy)
 	}
 	w.Flush()
 }

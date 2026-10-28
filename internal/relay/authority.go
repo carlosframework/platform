@@ -20,6 +20,15 @@ type AuthorityApp struct {
 	App         string   `json:"app"`
 	Incarnation string   `json:"incarnation"`
 	Regions     []string `json:"regions"`
+	// Environment names the OWNED environment this entry is the identity
+	// of (team-scoped credentials §3a): a distinct incarnation per owned
+	// environment, under the app's account and app, so the credential a
+	// team's process holds derives from a key the owner's instances never
+	// hold. "" is the app's own entry. Additive: a relay from before this
+	// field reads an environment entry as a second entry for the app and
+	// Lookup answers the app's own first, so the environment's credentials
+	// are refused there ("wrong incarnation"), never accepted for the app.
+	Environment string `json:"environment,omitempty"`
 }
 
 type Authority struct {
@@ -27,12 +36,31 @@ type Authority struct {
 	WrittenAt time.Time      `json:"written_at"`
 }
 
+// Lookup is the app's OWN entry (Environment ""): what the aggregate says
+// about the app as a whole, for the refusal and attribution bookkeeping
+// keyed by account and app.
 func (a *Authority) Lookup(account, app string) (AuthorityApp, bool) {
 	if a == nil {
 		return AuthorityApp{}, false
 	}
 	for _, x := range a.Apps {
-		if x.Account == account && x.App == app {
+		if x.Account == account && x.App == app && x.Environment == "" {
+			return x, true
+		}
+	}
+	return AuthorityApp{}, false
+}
+
+// LookupIncarnation is the entry a credential's username names: the app's
+// own, or one of its owned environments', whichever carries incarnation.
+// auth and the authority sweep decide by this, so an environment's
+// credential is accepted for its own incarnation and no other.
+func (a *Authority) LookupIncarnation(account, app, incarnation string) (AuthorityApp, bool) {
+	if a == nil {
+		return AuthorityApp{}, false
+	}
+	for _, x := range a.Apps {
+		if x.Account == account && x.App == app && x.Incarnation == incarnation {
 			return x, true
 		}
 	}

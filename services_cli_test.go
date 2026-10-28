@@ -106,7 +106,7 @@ func TestAPISessionServiceCreateAndList(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	token, doors, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil)
+	token, doors, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, "")
 	if err != nil {
 		t.Fatalf("createService: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestAPISessionServiceCreateExactAccountID(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	if _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab", Exact: true}, "x", "publish", "", nil, nil); err != nil {
+	if _, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab", Exact: true}, "x", "publish", "", nil, nil, ""); err != nil {
 		t.Fatalf("createService: %v", err)
 	}
 	if gotQuery != "exact=sqid" {
@@ -160,7 +160,7 @@ func TestAPISessionServiceCreateDuplicateName(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	if _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil); err == nil ||
+	if _, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, ""); err == nil ||
 		err.Error() != "a credential named amadan-hub already exists in this account" {
 		t.Fatalf("createService duplicate = %v, want the server's sentence", err)
 	}
@@ -225,7 +225,7 @@ func TestAPISessionServiceDoorsSurfaceServerErrors(t *testing.T) {
 	s := newTestSession(ts.URL)
 	acct := apiAcct{Seg: "bab"}
 
-	if _, _, _, _, err := s.createService(context.Background(), acct, "x", "publish", "", nil, nil); err == nil {
+	if _, _, _, _, _, err := s.createService(context.Background(), acct, "x", "publish", "", nil, nil, ""); err == nil {
 		t.Fatal("createService against a 403 must error")
 	}
 	if _, err := s.listServices(context.Background(), acct); err == nil {
@@ -253,7 +253,7 @@ func TestAPISessionServiceCreateUnreadableBodyTellsOperatorToRecover(t *testing.
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil)
+	_, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, "")
 	if err == nil {
 		t.Fatal("createService with an unreadable 201 body must error")
 	}
@@ -856,7 +856,7 @@ func TestAPISessionServiceCreateCarriesRungs(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, gotRungs, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "ci", "deploy", "hello", []string{"edge", "canary"}, nil)
+	_, _, gotRungs, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "ci", "deploy", "hello", []string{"edge", "canary"}, nil, "")
 	if err != nil {
 		t.Fatalf("createService: %v", err)
 	}
@@ -880,14 +880,14 @@ func TestAPISessionServiceCreateCarriesRungs(t *testing.T) {
 // first line names its rungs; every other role keeps today's line.
 func TestServicesCreatePrintsTheRungsForADeployCredential(t *testing.T) {
 	buf := captureStdout(t)
-	printServiceCreated("bab", "ci", "deploy", "hello", []string{"canary", "edge"}, nil, "tok", nil)
+	printServiceCreated("bab", "ci", "deploy", "hello", []string{"canary", "edge"}, nil, "", "tok", nil)
 	first, _, _ := strings.Cut(buf.String(), "\n")
 	if want := "minted service:bab/ci (role deploy, app hello, rungs canary, edge)"; first != want {
 		t.Fatalf("first line = %q, want %q", first, want)
 	}
 
 	buf2 := captureStdout(t)
-	printServiceCreated("bab", "hub", "publish", "", nil, nil, "tok", nil)
+	printServiceCreated("bab", "hub", "publish", "", nil, nil, "", "tok", nil)
 	first, _, _ = strings.Cut(buf2.String(), "\n")
 	if want := "minted service:bab/hub (role publish, account-wide)"; first != want {
 		t.Fatalf("publish first line = %q, want %q", first, want)
@@ -912,8 +912,8 @@ func TestAPISessionServiceCreateCarriesCommands(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, _, gotCommands, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "imp", "run", "hello", nil,
-		[][]string{{"import", "classic"}})
+	_, _, _, gotCommands, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "imp", "run", "hello", nil,
+		[][]string{{"import", "classic"}}, "")
 	if err != nil {
 		t.Fatalf("createService: %v", err)
 	}
@@ -939,7 +939,7 @@ func TestAPISessionServiceCreateCarriesCommands(t *testing.T) {
 // first line names what it may run.
 func TestServicesCreatePrintsTheCommandsForARunCredential(t *testing.T) {
 	buf := captureStdout(t)
-	printServiceCreated("bab", "imp", "run", "hello", nil, [][]string{{"import", "classic"}, {"import", "sync"}}, "tok", nil)
+	printServiceCreated("bab", "imp", "run", "hello", nil, [][]string{{"import", "classic"}, {"import", "sync"}}, "", "tok", nil)
 	first, _, _ := strings.Cut(buf.String(), "\n")
 	if want := "minted service:bab/imp (role run, app hello, commands import classic, import sync)"; first != want {
 		t.Fatalf("first line = %q, want %q", first, want)

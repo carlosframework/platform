@@ -140,7 +140,11 @@ func TestRunRoleMatrix(t *testing.T) {
 		if r == svcrole.Deploy {
 			rungs = []string{"edge"}
 		}
-		tok, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "role-"+string(r), app, r, rungs, nil, "paul@keymail.dev", time.Now())
+		scope := ""
+		if r == svcrole.Team {
+			scope = "alta"
+		}
+		tok, err := fx.st.NewServicePrincipalWithScopeContext(context.Background(), OpsAccountID, "role-"+string(r), app, r, rungs, nil, scope, "paul@keymail.dev", time.Now())
 		if err != nil {
 			t.Fatalf("mint %s: %v", r, err)
 		}

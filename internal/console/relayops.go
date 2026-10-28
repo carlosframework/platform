@@ -732,6 +732,22 @@ func (s *Server) relayPublishOnce(ctx context.Context, etag string) error {
 			Incarnation: r.Record.Incarnation,
 			Regions:     r.Record.Regions,
 		})
+		// One entry per owned environment, at its own incarnation
+		// (team-scoped credentials §3a), in a stable order.
+		envs := make([]string, 0, len(r.Record.Environments))
+		for env := range r.Record.Environments {
+			envs = append(envs, env)
+		}
+		sort.Strings(envs)
+		for _, env := range envs {
+			a.Apps = append(a.Apps, relay.AuthorityApp{
+				Account:     r.Account,
+				App:         r.App,
+				Incarnation: r.Record.Environments[env].Incarnation,
+				Regions:     r.Record.Regions,
+				Environment: env,
+			})
+		}
 	}
 	body, err := json.MarshalIndent(a, "", "  ")
 	if err != nil {
@@ -886,6 +902,11 @@ func (s *Server) relayExecDelivery(ctx context.Context, acct, app, envName strin
 		if m.ExecDelivery != "" {
 			return m.ExecDelivery == appconfig.ExecDeliveryFile, nil
 		}
+		// An owned environment inherits nothing (team-scoped credentials
+		// §3): silent means off, not the app default.
+		if m.Owned() {
+			return false, nil
+		}
 	}
 	m, err := appconfig.Get(ctx, s.cfg.Releases, acct, app)
 	if err != nil {
@@ -1023,6 +1044,11 @@ func (s *Server) relayEnableWalk(ctx context.Context, acct *Account, app string,
 	if err := s.relayApplyConfig(ctx, acct.Sqid, app, rec); err != nil {
 		return nil, err
 	}
+	// Every owned environment gets its own identity beside the app's
+	// (relayenv.go, team-scoped credentials §3a).
+	if _, err := s.relayConvergeEnvironments(ctx, acct.Sqid, app, rec); err != nil {
+		return nil, err
+	}
 	rec.Phase = relayPhaseAggregate
 	if etag, err = s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 		return nil, err
@@ -1091,6 +1117,11 @@ func (s *Server) relayDisableWalk(ctx context.Context, acct *Account, app string
 		}
 	}
 	if _, err := s.relayUnsetConfig(ctx, acct.Sqid, app); err != nil {
+		return nil, err
+	}
+	// Disabling the app's relay reaps every environment's identity too
+	// (team-scoped credentials §3a, revocation).
+	if err := s.relayWithdrawEnvironments(ctx, acct.Sqid, app, rec); err != nil {
 		return nil, err
 	}
 	rec.Phase = relayPhaseAggregate
@@ -1440,6 +1471,11 @@ func (s *Server) relayReissueWalk(ctx context.Context, r relayAppRecord) error {
 	if err := s.relayApplyConfig(ctx, r.Account, r.App, rec); err != nil {
 		return err
 	}
+	// The environments' identities re-issue from the master in force now
+	// as the app's does.
+	if _, err := s.relayConvergeEnvironments(ctx, r.Account, r.App, rec); err != nil {
+		return err
+	}
 	rec.Phase = relayPhaseAggregate
 	if etag, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag); err != nil {
 		return err
@@ -1560,7 +1596,14 @@ func (s *Server) relayConvergeWalk(ctx context.Context, r relayAppRecord) (strin
 		current := present && v.Kind == "secret" && v.Envelope != "" &&
 			maps.Equal(rec.IssuedSuffixes, want) &&
 			rec.IssuedDigest != "" && relayEnvelopeDigest(v.Envelope) == rec.IssuedDigest
-		if current && rec.Phase == relayPhaseDone {
+		// The environment set converges with the app's own config
+		// (relayenv.go): an owned environment with no current identity
+		// gets one, a released one loses its own.
+		envChanged, err := s.relayConvergeEnvironments(ctx, r.Account, r.App, rec)
+		if err != nil {
+			return "", false, err
+		}
+		if current && !envChanged && rec.Phase == relayPhaseDone {
 			return etag, false, nil
 		}
 		if !current {

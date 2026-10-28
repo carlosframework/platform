@@ -109,16 +109,18 @@ func TestSaveEnvironmentRejectsReservedOrInvalidName(t *testing.T) {
 func TestSaveEnvironmentNewerSchemaRefused(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	raw := []byte(`{"schema": 2, "app": "keymail", "vars": {}}`)
+	// Schema 2 is an owned environment now (MaxSchema); the refusal is at
+	// whatever is above this binary's reach.
+	raw := []byte(`{"schema": 3, "app": "keymail", "vars": {}}`)
 	if _, err := s.Put(ctx, EnvironmentKey("bab", "keymail", "demo"), raw, ""); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	if _, err := LoadEnvironment(ctx, s, "bab", "keymail", "demo"); err == nil {
-		t.Fatal("LoadEnvironment read a schema-2 bundle without complaint, want a refusal")
+		t.Fatal("LoadEnvironment read a schema-3 bundle without complaint, want a refusal")
 	}
 	if err := SaveEnvironment(ctx, s, "bab", "keymail", "demo",
 		map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err == nil {
-		t.Fatal("SaveEnvironment wrote over a schema-2 bundle, want a refusal")
+		t.Fatal("SaveEnvironment wrote over a schema-3 bundle, want a refusal")
 	}
 }
 
@@ -266,7 +268,7 @@ func TestLoadMergedRejectsInvalidEnvironmentName(t *testing.T) {
 func TestLoadMergedSchemaTooNewOnEitherSideRefuses(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	raw := []byte(`{"schema": 2, "app": "keymail", "vars": {}}`)
+	raw := []byte(`{"schema": 3, "app": "keymail", "vars": {}}`)
 	if _, err := s.Put(ctx, EnvironmentKey("bab", "keymail", "demo"), raw, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +276,7 @@ func TestLoadMergedSchemaTooNewOnEitherSideRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := LoadMerged(ctx, s, "bab", "keymail", "demo"); err == nil {
-		t.Fatal("LoadMerged over a schema-2 environment bundle: got nil error, want one")
+		t.Fatal("LoadMerged over a schema-3 environment bundle: got nil error, want one")
 	}
 }
 

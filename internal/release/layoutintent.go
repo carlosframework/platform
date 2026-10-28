@@ -229,6 +229,23 @@ var LayoutFloor = SemVer{Major: 0, Minor: 25, Patch: 0}
 // (host/systemapply.go). TestRootfsLifecycleFloorIsPinned pins it.
 var RootfsLifecycleFloor = SemVer{Major: 0, Minor: 29, Patch: 0}
 
+// TeamEnvironmentFloor is the first platform release whose config render
+// treats an OWNED environment as standalone (appconfig.loadMergedETags,
+// team-scoped credentials §3): a box from before it folds the default
+// bundle into every bound route, which is the hole the design closes, and
+// cannot read a schema-2 bundle at all (so it renders nothing for one, the
+// braces behind this belt). The latest tag at the time of writing is
+// v0.28.30 and the rootfs floor already names v0.29.0 for a main that
+// contains Group A, so this names the next minor: the first release cut
+// from a main that contains the standalone render MUST be v0.30.0, and no
+// release without it may be numbered v0.30.0 or later.
+//
+// The console judges it (console/teamfloor.go): an instance is created in,
+// or rebound into, an owned environment only when every fresh box of the
+// placement, and the box hosting the instance, runs at or above it.
+// TestTeamEnvironmentFloorIsPinned pins it.
+var TeamEnvironmentFloor = SemVer{Major: 0, Minor: 30, Patch: 0}
+
 // RootfsFloorOverrideFlag is the override's flag name, on `carlos system
 // update`, `carlos system rollback` and `carlos system apply`.
 const RootfsFloorOverrideFlag = "allow-below-rootfs-floor"

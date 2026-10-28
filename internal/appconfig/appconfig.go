@@ -86,7 +86,46 @@ type Manifest struct {
 	// that reads a value it does not know runs in hold (spec §4.2).
 	Swap            string `json:"swap,omitempty"`
 	SwapConcurrency int    `json:"swap_concurrency,omitempty"`
+
+	// OwnerScope marks a named environment as OWNED by a team credential's
+	// scope (implementation/team-scoped-credentials.md §3). An owned
+	// environment is STANDALONE: LoadMerged renders it from itself alone and
+	// never folds the default bundle in, AwaitingRestart and SyncExec's
+	// opt-in resolution inherit nothing from the default bundle for it,
+	// and the console's team doors reach exactly the environments whose
+	// scope equals the credential's.
+	//
+	// An owned bundle is written as Schema 2, and the two travel together
+	// (applyAt, manifestSchema): a binary from before this field refuses to
+	// read or rewrite a schema-2 object (getIfExistsAtETag, getForWriteAt),
+	// so an old CLI in bucket mode cannot drop the mark and an old box
+	// cannot render the bundle with the default bundle folded in. Only
+	// ever set on a named environment, never on the default bundle or an
+	// instance overlay. Omitted when empty, so every bundle written before
+	// it marshals byte for byte as before.
+	OwnerScope string `json:"owner_scope,omitempty"`
 }
+
+// MaxSchema is the newest manifest schema this binary reads and writes.
+// Schema 1 is every bundle without an owner; schema 2 is an owned named
+// environment (OwnerScope). A manifest above it is refused on read and on
+// read-for-write rather than silently downgraded.
+const MaxSchema = 2
+
+// manifestSchema is the schema number m is written at: 2 for an owned
+// environment, 1 otherwise. Every writer that round-trips a Manifest
+// (applyAt, SetExecDeliveryAt, the owned-environment writers) stamps it
+// through this one function, so owner_scope and the schema cannot drift
+// apart.
+func manifestSchema(m *Manifest) int {
+	if m.OwnerScope != "" {
+		return 2
+	}
+	return 1
+}
+
+// Owned reports whether m is an owned (standalone) environment bundle.
+func (m *Manifest) Owned() bool { return m != nil && m.OwnerScope != "" }
 
 // ExecDeliveryFile is the only non-empty value ValidExecDelivery accepts
 // today for Manifest.ExecDelivery — see its doc comment.

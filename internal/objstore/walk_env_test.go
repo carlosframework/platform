@@ -302,3 +302,45 @@ func TestPurgeGuardSeesAnEnvironmentStore(t *testing.T) {
 		t.Fatalf("the refused purge destroyed the environment store record: %v", err)
 	}
 }
+
+// TestGrantInPreservesAnOwnedEnvironment (team-scoped credentials §3, §8.14):
+// the store walk delivers into an OWNED environment bundle through the same
+// applyAt every writer uses, and the bundle comes back still owned, still
+// schema 2, with the coordinates beside the team's own keys. An objstore
+// walk that downgraded an owned bundle would hand its instances the default
+// bundle again on the next render.
+func TestGrantInPreservesAnOwnedEnvironment(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	_, pub := testSealKeypair(t)
+	p := NewMemProvisioner("eu-west-1")
+	if _, err := appconfig.ApplyEnvironmentOwned(ctx, s, "bab", "titogo", "team", "alta",
+		map[string]appconfig.Var{"TEAM_ONLY": {Kind: "env", Value: "yes"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	declareIn(t, s, "bab", "titogo", "team", "TITO_S3")
+	if _, err := GrantIn(ctx, s, p, testDeployment(), pub, "bab", "titogo", "team", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	m, _, found, err := appconfig.GetEnvironment(ctx, s, "bab", "titogo", "team")
+	if err != nil || !found {
+		t.Fatalf("GetEnvironment: %v, %v", found, err)
+	}
+	if m.OwnerScope != "alta" || m.Schema != 2 {
+		t.Fatalf("after the store walk the bundle is %+v, want owned by alta at schema 2", m)
+	}
+	if m.Vars["TEAM_ONLY"].Value != "yes" || m.Vars["TITO_S3_BUCKET"].Value == "" {
+		t.Fatalf("vars = %v, want the team's key beside the store coordinates", m.Vars)
+	}
+	// The teardown's unset goes through the same path and keeps the mark.
+	if err := TeardownIn(ctx, s, p, nil, "bab", "titogo", "team"); err != nil {
+		t.Fatal(err)
+	}
+	m, _, found, err = appconfig.GetEnvironment(ctx, s, "bab", "titogo", "team")
+	if err != nil || !found || m.OwnerScope != "alta" || m.Schema != 2 {
+		t.Fatalf("after teardown: %+v, %v, %v", m, found, err)
+	}
+	if _, ok := m.Vars["TITO_S3_BUCKET"]; ok {
+		t.Error("teardown left the store coordinates in the owned bundle")
+	}
+}

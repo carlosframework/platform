@@ -169,6 +169,27 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 		}
 		mine = append(mine, rt)
 	}
+	// A team credential's candidates are the in-scope routes, filtered
+	// BEFORE resolution (§4, round 1 P2-3): the refusal below lists what
+	// the caller may address, so for a team it can name only routes bound
+	// to the scope's environments, and an out-of-scope selector reads as
+	// one that matches nothing.
+	tv, team := teamFrom(r.Context())
+	if team {
+		var kept []registry.Route
+		for _, rt := range mine {
+			owned, err := tv.ownsEnvironment(r.Context(), s, rt.Environment)
+			if err != nil {
+				log.Printf("console: api restart scope %s/%s (team %s): %v", acct.Sqid, app, tv.scope, err)
+				jsonError(w, http.StatusBadGateway, "could not read the config — nothing was cycled; try again")
+				return
+			}
+			if owned {
+				kept = append(kept, rt)
+			}
+		}
+		mine = kept
+	}
 	scope, addressed, refusal := resolveRestartScope(mine, host, envName)
 	if refusal != "" {
 		jsonError(w, http.StatusBadRequest, refusal)
@@ -231,7 +252,7 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 		TargetType: targetType,
 		Target:     scope.Value,
 		Message:    message,
-		Detail:     restartAuditWords(scope),
+		Detail:     restartAuditWords(scope) + teamAuditSuffix(tv),
 	})
 	// The request is in the bucket; this is what makes boxes LOOK at it — they
 	// read restart requests only when the serial moves.

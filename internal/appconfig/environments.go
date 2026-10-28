@@ -222,6 +222,23 @@ func loadMergedETags(ctx context.Context, s release.Store, acct, app, envName st
 	if !envFound {
 		return nil, "", "", fmt.Errorf("config: environment %q not found for %s/%s — bound but never created (`carlos env set --app %s --environment %s ...`)", envName, acct, app, app, envName)
 	}
+	// THE STANDALONE BRANCH (team-scoped credentials §3, round 1 P1-1): an
+	// owned environment renders from itself ALONE. The default bundle was
+	// read beside it (the read above is one call either way) and is
+	// deliberately not folded in: a team credential controls the other
+	// variables of the same process, and any inherited secret would be one
+	// it could make the app hand to a host of its choosing. The default's
+	// etag is reported as "" because that layer was no part of the merge.
+	// TestLoadMergedOwnedEnvironmentIsStandalone fails if this branch is
+	// removed.
+	if env.OwnerScope != "" {
+		merged := &Manifest{App: app, Vars: make(map[string]Var, len(env.Vars)), OwnerScope: env.OwnerScope}
+		merged.Schema = manifestSchema(merged)
+		for k, v := range env.Vars {
+			merged.Vars[k] = v
+		}
+		return merged, "", envETag, nil
+	}
 	merged := &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}
 	if defFound {
 		for k, v := range def.Vars {

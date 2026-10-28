@@ -190,6 +190,14 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	if !validAPIEnvironment(w, envName) {
 		return
 	}
+	// A team credential reads only an environment it owns (the scoped
+	// registration refused everything else, the default bundle included),
+	// and sees only its own environments listed (§4).
+	tv, team := teamFrom(r.Context())
+	if team && envName == "" {
+		http.NotFound(w, r)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)
 	defer cancel()
 	var m *appconfig.Manifest
@@ -207,7 +215,12 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	// Always present, possibly empty: it powers `carlos env environments`
 	// without a fourth door, and a client should read the key rather than
 	// test for its absence.
-	envs, err := appconfig.ListEnvironments(ctx, s.cfg.Releases, acct.Sqid, app)
+	var envs []string
+	if team {
+		envs, err = tv.ownedNames(ctx, s)
+	} else {
+		envs, err = appconfig.ListEnvironments(ctx, s.cfg.Releases, acct.Sqid, app)
+	}
 	if err != nil {
 		log.Printf("console: api config environments %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the config — try again")
@@ -328,6 +341,20 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	if !validAPIEnvironment(w, envName) {
 		return
 	}
+	// A team credential writes only an environment it owns or may create
+	// (§3's capture rules, teamApplyEnvironment), never the default bundle,
+	// never exec_delivery, and never a platform-managed key (§3a).
+	tv, team := teamFrom(r.Context())
+	if team {
+		if envName == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if req.ExecDelivery != nil {
+			teamRefuse(w, "cannot set exec_delivery")
+			return
+		}
+	}
 	// Sorted, so a request with several defects always refuses on the same
 	// one — a map's own iteration order would make the error a caller sees
 	// depend on nothing they can reason about.
@@ -435,15 +462,36 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	bundle := configBundleName(envName)
 	removed := 0
+	audit := ""
+	if team {
+		managed, err := s.platformManagedKeys(ctx, acct.Sqid, app, envName)
+		if err != nil {
+			log.Printf("console: api config apply %s/%s (%s): platform-managed keys: %v", acct.Sqid, app, bundle, err)
+			jsonError(w, http.StatusBadGateway, "could not read the config — try again")
+			return
+		}
+		if bad := platformManagedList(managed, append(keys, req.Unset...)); len(bad) > 0 {
+			teamRefuse(w, "cannot set or unset a platform-managed key ("+strings.Join(bad, ", ")+"): the platform delivers those into its environments itself")
+			return
+		}
+		audit = tv.auditSuffix()
+	}
 	// Skipped entirely for an exec_delivery-only request: Apply with neither
 	// sets nor unsets against an app with no bundle is appconfig's
 	// unset-only refusal (applyAt), and asking to set a flag is not asking
 	// to remove anything.
 	if len(sets) > 0 || len(req.Unset) > 0 {
 		var err error
-		if envName == "" {
+		switch {
+		case envName == "":
 			removed, err = appconfig.Apply(ctx, s.cfg.Releases, acct.Sqid, app, sets, req.Unset)
-		} else {
+		case team:
+			removed, err = s.teamApplyEnvironment(ctx, tv, envName, sets, req.Unset)
+			if errors.Is(err, errTeamOutOfScope) {
+				http.NotFound(w, r)
+				return
+			}
+		default:
 			removed, err = appconfig.ApplyEnvironment(ctx, s.cfg.Releases, acct.Sqid, app, envName, sets, req.Unset)
 		}
 		if err != nil {
@@ -459,7 +507,7 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		// what happened.
 		s.auditActivity(acct, app, addr, Activity{
 			Action: "config", TargetType: "environment", Target: bundle, Message: message,
-			Detail: fmt.Sprintf("config: %d set, %d unset (%s) (cli)", len(sets), removed, bundle),
+			Detail: fmt.Sprintf("config: %d set, %d unset (%s) (cli)", len(sets), removed, bundle) + audit,
 		})
 		// Box-consumed (carlos-deploy §3): the fast loop's config-sync leg
 		// renders this bundle onto every route that references it. Announced
@@ -611,4 +659,60 @@ func (s *Server) handleAPIConfigSync(w http.ResponseWriter, r *http.Request) {
 	// was written to skip.
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"result": "requested"})
+}
+
+// errTeamOutOfScope is teamApplyEnvironment's answer for a name the scope
+// may neither write nor create: the door renders it as the not-found an
+// unknown environment gets (§3, §4).
+var errTeamOutOfScope = errors.New("console: environment is out of the team's scope")
+
+// teamApplyEnvironment is a team credential's PUT /config: a write into an
+// environment its scope owns, or the creation of one it may own, under the
+// capture rules of §3 (round 1, P1-2). Under the app's record lock
+// (s.lockApp, the lock every record write holds, so no record can start
+// referencing the name while this looks): a name any record of the app
+// references — a record bound to a never-created environment included —
+// or that any bundle already holds, is not the scope's to create; the
+// scope's own bundle is written, and a bundle another scope holds is out
+// of scope. The ownership is re-checked on the CAS bytes inside
+// appconfig.ApplyEnvironmentOwned, so a release or adopt that lands between
+// the check here and the write is a refusal, not a write into a bundle the
+// scope no longer holds.
+func (s *Server) teamApplyEnvironment(ctx context.Context, tv *teamView, envName string, sets map[string]appconfig.Var, unsets []string) (int, error) {
+	defer s.lockApp(tv.acct.Sqid, tv.app)()
+	m, _, found, err := appconfig.GetEnvironment(ctx, s.cfg.Releases, tv.acct.Sqid, tv.app, envName)
+	if err != nil {
+		return 0, err
+	}
+	if found {
+		if m.OwnerScope != tv.scope {
+			return 0, errTeamOutOfScope
+		}
+	} else {
+		recs, truncated, err := s.listRecords(ctx, tv.acct.Sqid, tv.app, instanceListMax)
+		if err != nil {
+			return 0, err
+		}
+		if truncated {
+			// More records than the listing holds: whether one references
+			// the name is not known, so the name is not the scope's.
+			return 0, fmt.Errorf("config: %s/%s has more than %d instance records, so a new environment's name cannot be checked against them", tv.acct.Sqid, tv.app, instanceListMax)
+		}
+		for _, rec := range recs {
+			if rec.Environment == envName {
+				return 0, errTeamOutOfScope
+			}
+		}
+	}
+	removed, err := appconfig.ApplyEnvironmentOwned(ctx, s.cfg.Releases, tv.acct.Sqid, tv.app, envName, tv.scope, sets, unsets)
+	if errors.Is(err, appconfig.ErrNotOwnedBy) {
+		return 0, errTeamOutOfScope
+	}
+	if err == nil && !found {
+		// A bundle this scope just brought into being: the walks mint its
+		// own platform credentials (§3a), under the lock, best-effort — a
+		// re-enable repairs anything that did not land.
+		s.mintOwnedEnvironment(ctx, tv.acct, tv.app, envName)
+	}
+	return removed, err
 }
