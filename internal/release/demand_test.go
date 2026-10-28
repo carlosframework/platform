@@ -228,3 +228,42 @@ func TestCanonicalDemandIsHoldWhenItCannotCompare(t *testing.T) {
 		}
 	})
 }
+
+// A rootfs release's image sits under its own artifact key (BoxArtifact),
+// not the platform itself: CanonicalDemand compares the staged image with
+// that artifact, so a rootfs adoption with no demand runs in overlap and one
+// whose release asks for hold runs in hold. A box of a platform the release
+// has no image for cannot compare and runs in hold.
+func TestCanonicalDemandReadsTheRootfsImageArtifact(t *testing.T) {
+	onArm64(t)
+	ctx := context.Background()
+	img := []byte("squashfs image bytes")
+	for _, tc := range []struct {
+		name, swap, platform, want string
+	}{
+		{"no demand: overlap", "", "linux-arm64", ""},
+		{"a hold demand: hold", "hold", "linux-arm64", DemandHold},
+		{"no image for this platform: hold", "", "linux-amd64", DemandHold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewDirStore(t.TempDir())
+			m := stagedRootfsManifest(t, img)
+			m.Swap = tc.swap
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Put(ctx, ManifestKey("bab", "shop", "v1"), raw, ""); err != nil {
+				t.Fatal(err)
+			}
+			opt := t.TempDir()
+			if err := StageArtifact(opt, "bab", "v1", "shop", img); err != nil {
+				t.Fatal(err)
+			}
+			d, sum, err := CanonicalDemand(ctx, s, "bab", "shop", "v1", tc.platform, VersionPath(opt, "bab", "v1", "shop"))
+			if err != nil || d != tc.want || sum != etagOf(img) {
+				t.Fatalf("CanonicalDemand = %q, %q, %v; want %q and the image's digest", d, sum, err, tc.want)
+			}
+		})
+	}
+}

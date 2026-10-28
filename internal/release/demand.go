@@ -54,7 +54,11 @@ func CanonicalDemand(ctx context.Context, s Store, acct, app, version, platform,
 	if merr != nil {
 		return DemandHold, digest, nil
 	}
-	art, ok := m.Artifacts[platform]
+	// The artifact a box of platform stages: Artifacts[platform] for a
+	// binary, the rootfs image's key for a rootfs release (BoxArtifact).
+	// Reading Artifacts[platform] for a rootfs release found nothing, so
+	// every rootfs adoption ran in hold.
+	art, ok := m.BoxArtifact(platform)
 	if !ok {
 		return DemandHold, digest, nil
 	}
