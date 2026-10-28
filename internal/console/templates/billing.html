@@ -30,7 +30,7 @@
   <button type="submit">{{billingText "button.confirm"}}</button>
 </form></div>{{end}}
 {{if eq . "continue"}}<div class="settings-row"><form method="get" action="{{$.Base}}/billing/continue">
-  <button type="submit">{{billingText "button.continue"}}</button>
+  <button type="submit" data-busy>{{billingText "button.continue"}}</button>
 </form></div>{{end}}
 {{if eq . "start_over"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/checkout">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -95,7 +95,7 @@
   </table>
   </div>{{end}}
   <div class="buy-foot">
-    <button type="submit">{{billingText "buy.button"}}</button>
+    <button type="submit" data-busy>{{billingText "buy.button"}}</button>
   </div>
 </form>
 {{end}}{{end}}
