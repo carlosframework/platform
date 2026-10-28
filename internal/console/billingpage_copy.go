@@ -98,7 +98,6 @@ var billingCopy = map[string]string{
 	"pick.title":               "Which account?",
 
 	// Task 8's own drafts, beyond the plan's list: labels the page needs.
-	"fact.plan":       "Plan: %s",
 	"fact.packs":      "Packs: %s",
 	"fact.currency":   "Pays in %s",
 	"plan.price":      "%s a year",
@@ -116,4 +115,27 @@ var billingCopy = map[string]string{
 	"error.title":         "Error",
 	"page.read_failed":    "We couldn't read billing. Please try again.",
 	"upgrade.read_failed": "We couldn't read your accounts. Please try again.",
+
+	// The page's styling pass (2026-10-28): the summary's heading, the
+	// packs heading and line, and the limits a plan card and a pack row
+	// list, in the words `carlos accounts plan` uses. DRAFTS for copy
+	// review.
+	"summary.title":    "Your plan",
+	"packs.title":      "Packs",
+	"packs.lede":       "Optional. Each pack adds to the plan's limits.",
+	"pack.adds":        "Adds %s",
+	"limit.running":    "%s apps and instances",
+	"limit.idle":       "Sleeps after %s",
+	"limit.disk":       "%s disk per app",
+	"limit.storage":    "%s object storage",
+	"limit.email":      "%s emails a day",
+	"limit.bandwidth":  "%s bandwidth a month",
+	"limit.domains":    "Custom domains",
+	"limit.members":    "Up to %d members",
+	"duration.second":  "%d second",
+	"duration.seconds": "%d seconds",
+	"duration.minute":  "%d minute",
+	"duration.minutes": "%d minutes",
+	"duration.hour":    "%d hour",
+	"duration.hours":   "%d hours",
 }

@@ -510,6 +510,37 @@ func TestBillingPagePaidFacts(t *testing.T) {
 // TestBillingPageOpenIntent: an open Checkout offers continue (a GET, so
 // the session token never rides in a URL) and start over (the intent's
 // own request, posted with CSRF).
+// TestBillingPageSummaryCountsPaidSeats: the summary shows a team plan's
+// limits at its paid seats, as enforcement counts them (teamMembers), not
+// at the current member count. 20 seats with 10 members is 20 seats'
+// limits: 25 x 0.2 x 20 = 100 apps and instances, not 50.
+func TestBillingPageSummaryCountsPaidSeats(t *testing.T) {
+	pf := newBillingPageFixture(t)
+	for i := 0; i < 9; i++ { // the owner and 9: 10 members
+		if err := pf.st.AddMember(pf.acct.ID, fmt.Sprintf("s%d@example.com", i), RoleMember, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pf.st.SetAccountPlan(pf.acct.ID, "community", map[string]int{}, 20, PlanSourceBilling, nil, "billing", "billing", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := pf.st.PutBillingState(billingAccount{AccountID: pf.acct.ID, Subscription: "sub_1", State: billing.StatePaid, Live: true,
+		Currency: "usd", PeriodEnd: periodEnd, Plan: "community", Seats: 20, PaidSeats: 20, PaidPacks: map[string]int{}}); err != nil {
+		t.Fatal(err)
+	}
+	_, body := pf.page(t, "")
+	i := strings.Index(body, `class="tile billing-now"`)
+	if i < 0 {
+		t.Fatalf("no summary:\n%s", body)
+	}
+	summary := body[i:]
+	summary = summary[:strings.Index(summary, "</section>")]
+	running := func(n string) string { return esc(fmt.Sprintf(billingCopy["limit.running"], n)) }
+	if !strings.Contains(summary, running("100")) || strings.Contains(summary, running("50")) {
+		t.Errorf("the summary is not at 20 paid seats (want %q):\n%s", running("100"), summary)
+	}
+}
+
 func TestBillingPageOpenIntent(t *testing.T) {
 	pf := newBillingPageFixture(t)
 	ci := testIntent(pf.acct.ID, "ci_page")

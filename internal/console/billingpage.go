@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -193,8 +194,13 @@ type billingView struct {
 	Notice, OwnersOnly, CurrencyNotice string
 	// Actions is decideBillingPage's Offered: the template renders each
 	// offered action in this order.
-	Actions   []string
+	Actions []string
+	// The summary: the current plan's label, its facts (packs held,
+	// members on a team plan, currency, renewal) and a few of the limits
+	// it gives the account today.
+	Plan      string
 	Facts     []string
+	Includes  []string
 	Offers    billingOffers
 	Buy       *billingBuyView
 	Change    *billingChangeView
@@ -232,10 +238,14 @@ type billingPlanOption struct {
 	// Prices and, on a team plan, Totals: one per currency the form can
 	// submit.
 	Prices, Totals []billingPrice
+	// Includes is a few of the plan's limits for this account today
+	// (planIncludes).
+	Includes []string
 }
 
 type billingPackInput struct {
 	Name, Price string         // Price: the change form's, in the subscription's currency
+	Label, Adds string         // the pack as the page names it, and what one adds
 	Prices      []billingPrice // the purchase form's, one per currency it can submit
 	Max, Value  int
 }
@@ -356,12 +366,26 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		}
 	}
 
-	// The facts.
+	// The summary.
 	plan, packs := cat.DefaultPlan, map[string]int(nil)
+	var sponsored *plans.Limits
+	seats := 0
 	if in.Row != nil {
-		plan, packs = in.Row.Plan, in.Row.Packs
+		plan, packs, sponsored, seats = in.Row.Plan, in.Row.Packs, in.Row.Sponsored, in.Row.Seats
 	}
-	v.Facts = append(v.Facts, fmt.Sprintf(billingCopy["fact.plan"], planLabel(plan)))
+	v.Plan = planLabel(plan)
+	if p, ok := cat.Plans[plan]; ok {
+		held := map[string]int{}
+		for _, name := range heldPacks(packs) {
+			held[name] = packs[name]
+		}
+		// The limits the account has now: a team plan's at its paid seats
+		// when billing wrote some, as enforcement counts them (teamMembers).
+		limitedAt, _ := teamMembers(cat, plan, seats, func() (int, error) { return members, nil })
+		if l, err := cat.Effective(plan, held, sponsored, limitedAt); err == nil {
+			v.Includes = planIncludes(l, p.MaxMembers)
+		}
+	}
 	if held := heldPacks(packs); len(held) > 0 {
 		var parts []string
 		for _, name := range held {
@@ -445,6 +469,9 @@ func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAc
 	for _, name := range paidPlansByTotal(cat, book, order) {
 		p := cat.Plans[name]
 		opt := billingPlanOption{Name: name, Label: planLabel(name), Checked: name == want}
+		if l, err := cat.Effective(name, nil, nil, members); err == nil {
+			opt.Includes = planIncludes(l, p.MaxMembers)
+		}
 		for _, c := range codes {
 			price, ok := book.PlanPrice(name, c)
 			if !ok {
@@ -463,7 +490,7 @@ func (s *Server) billingBuy(r *http.Request, book *plans.PriceBook, b *billingAc
 				continue
 			}
 			seen[pk] = true
-			in := billingPackInput{Name: pk, Max: cat.Packs[pk].MaxQuantity}
+			in := billingPackInput{Name: pk, Label: planLabel(pk), Adds: packAdds(cat.Packs[pk].Adds), Max: cat.Packs[pk].MaxQuantity}
 			for _, c := range codes {
 				if price, ok := book.PackPrice(pk, c); ok {
 					in.Prices = append(in.Prices, billingPrice{c, fmt.Sprintf(billingCopy["pack.price"], plans.FormatMinor(c, price))})
@@ -506,7 +533,7 @@ func billingChange(cat *plans.Catalog, book *plans.PriceBook, plan string, packs
 }
 
 func packInput(cat *plans.Catalog, book *plans.PriceBook, name, currency string, value int) billingPackInput {
-	in := billingPackInput{Name: name, Max: cat.Packs[name].MaxQuantity, Value: value}
+	in := billingPackInput{Name: name, Label: planLabel(name), Adds: packAdds(cat.Packs[name].Adds), Max: cat.Packs[name].MaxQuantity, Value: value}
 	if price, ok := book.PackPrice(name, currency); ok {
 		in.Price = fmt.Sprintf(billingCopy["pack.price"], plans.FormatMinor(currency, price))
 	}
@@ -582,6 +609,99 @@ func planLabel(name string) string {
 }
 
 func billingDate(t time.Time) string { return t.UTC().Format("2 January 2006") }
+
+// planIncludes is a few of l's limits as a plan card lists them, in the
+// words `carlos accounts plan` uses: apps and instances, sleeps after,
+// disk per app, custom domains, and the member cap of a plan that has one
+// (maxMembers, 0 for none). A limit of 0 is left out.
+func planIncludes(l plans.Limits, maxMembers int) []string {
+	var out []string
+	if l.RunningThings > 0 {
+		out = append(out, fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(l.RunningThings))))
+	}
+	if l.IdleSeconds > 0 {
+		out = append(out, fmt.Sprintf(billingCopy["limit.idle"], billingDuration(l.IdleSeconds)))
+	}
+	if l.DiskBytes > 0 {
+		out = append(out, fmt.Sprintf(billingCopy["limit.disk"], billingBytes(l.DiskBytes)))
+	}
+	if l.CustomDomains {
+		out = append(out, billingCopy["limit.domains"])
+	}
+	if maxMembers > 0 {
+		out = append(out, fmt.Sprintf(billingCopy["limit.members"], maxMembers))
+	}
+	return out
+}
+
+// packAdds is what one unit of a pack adds, as its row says it; "" when
+// it adds nothing the page names.
+func packAdds(a plans.Limits) string {
+	var parts []string
+	if a.RunningThings > 0 {
+		parts = append(parts, fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(a.RunningThings))))
+	}
+	if a.DiskBytes > 0 {
+		parts = append(parts, fmt.Sprintf(billingCopy["limit.disk"], billingBytes(a.DiskBytes)))
+	}
+	if a.StorageBytes > 0 {
+		parts = append(parts, fmt.Sprintf(billingCopy["limit.storage"], billingBytes(a.StorageBytes)))
+	}
+	if a.EmailPerDay > 0 {
+		parts = append(parts, fmt.Sprintf(billingCopy["limit.email"], billingCount(int64(a.EmailPerDay))))
+	}
+	if a.BandwidthBytesMonth > 0 {
+		parts = append(parts, fmt.Sprintf(billingCopy["limit.bandwidth"], billingBytes(a.BandwidthBytesMonth)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(billingCopy["pack.adds"], strings.Join(parts, ", "))
+}
+
+// billingBytes is a size in GB, or MB below one GB, in the binary units
+// the catalog's numbers are written in (as accounts_plan.go's planBytes).
+func billingBytes(b int64) string {
+	const mb, gb = 1 << 20, 1 << 30
+	if b >= gb {
+		if b%gb == 0 {
+			return billingCount(b/gb) + " GB"
+		}
+		return strconv.FormatFloat(float64(b)/gb, 'f', 1, 64) + " GB"
+	}
+	return billingCount(b/mb) + " MB"
+}
+
+// billingCount is n with its thousands grouped: 1000 is "1,000".
+func billingCount(n int64) string {
+	if n < 0 {
+		return "-" + billingCount(-n)
+	}
+	s := strconv.FormatInt(n, 10)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
+}
+
+// billingDuration is seconds in the largest whole unit: 900 is "15
+// minutes", 90 is "90 seconds".
+func billingDuration(s int) string {
+	unit := func(n int, one, many string) string {
+		if n == 1 {
+			return fmt.Sprintf(billingCopy[one], n)
+		}
+		return fmt.Sprintf(billingCopy[many], n)
+	}
+	switch {
+	case s%3600 == 0:
+		return unit(s/3600, "duration.hour", "duration.hours")
+	case s%60 == 0:
+		return unit(s/60, "duration.minute", "duration.minutes")
+	default:
+		return unit(s, "duration.second", "duration.seconds")
+	}
+}
 
 // ---- /upgrade -------------------------------------------------------------
 

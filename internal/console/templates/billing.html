@@ -9,10 +9,20 @@
 {{if .Notice}}<p class="banner">{{.Notice}}</p>{{end}}
 {{if .OwnersOnly}}<p class="banner">{{.OwnersOnly}}</p>{{end}}
 {{if .CurrencyNotice}}<p class="banner error">{{.CurrencyNotice}}</p>{{end}}
-<ul>
-  {{range .Facts}}<li>{{.}}</li>
-  {{end}}
-</ul>
+<section class="tile billing-now" aria-labelledby="billing-now-title">
+  <div>
+    <h2 id="billing-now-title">{{billingText "summary.title"}}</h2>
+    <p class="tile-value">{{.Plan}}</p>
+    {{if .Facts}}<ul class="billing-facts">
+      {{range .Facts}}<li>{{.}}</li>
+      {{end}}
+    </ul>{{end}}
+  </div>
+  {{if .Includes}}<ul class="billing-includes">
+    {{range .Includes}}<li>{{icon "check"}}<span>{{.}}</span></li>
+    {{end}}
+  </ul>{{end}}
+</section>
 {{/* The offered actions, in decideBillingPage's order. */}}
 {{range .Actions}}
 {{if eq . "confirm"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/confirm">
@@ -37,59 +47,80 @@
   <button type="submit">{{billingText "button.resume"}}</button>
 </form></div>{{end}}
 {{if eq . "buy"}}{{with $.Billing.Buy}}
-<h2>{{billingText "buy.title"}}</h2>
 {{if .Currencies}}<style>
 {{range .Currencies}}.buy:has(input[name=currency][value={{.Code}}]:checked) .price:not(.price-{{.Code}}){display:none}
 {{end}}</style>{{end}}
+{{/* One form: the currency, a plan card per paid plan, the packs. Every
+     price stays on the page in every currency the form can submit; the
+     rules above show the checked currency's. */}}
 <form class="buy" method="post" action="{{$.Base}}/billing/checkout">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
-  {{if .FixedCurrency}}<p>{{.FixedCurrency}}<input type="hidden" name="currency" value="{{.FixedCurrency}}"></p>
-  {{else}}<p>{{billingText "currency.legend"}}:
-    {{range .Currencies}}<label><input type="radio" name="currency" value="{{.Code}}"{{if .Checked}} checked{{end}} required> {{.Code}}</label>
-    {{end}}
-  </p>{{end}}
-  {{range .Plans}}<p data-plan="{{.Name}}">
-    <label><input type="radio" name="plan" value="{{.Name}}"{{if .Checked}} checked{{end}} required> {{.Label}}</label>
-    {{range .Prices}}<span class="small price price-{{.Code}}" data-currency="{{.Code}}">{{.Text}}</span>
-    {{end}}{{range .Totals}}<span class="small price price-{{.Code}} total" data-currency="{{.Code}}">{{.Text}}</span>
-    {{end}}
-  </p>
-  {{end}}
+  <div class="sectionhead">
+    <h2 id="buy-title">{{billingText "buy.title"}}</h2>
+    {{if .FixedCurrency}}<p class="currency"><span class="small">{{billingText "currency.legend"}}</span>
+      <span class="seg"><span class="seg-fixed">{{.FixedCurrency}}</span></span><input type="hidden" name="currency" value="{{.FixedCurrency}}"></p>
+    {{else}}<fieldset class="currency">
+      <legend class="small">{{billingText "currency.legend"}}</legend>
+      <span class="seg">
+      {{range .Currencies}}<label><input type="radio" name="currency" value="{{.Code}}"{{if .Checked}} checked{{end}} required><span>{{.Code}}</span></label>
+      {{end}}</span>
+    </fieldset>{{end}}
+  </div>
+  <fieldset class="plan-cards" aria-labelledby="buy-title">
+  {{range .Plans}}<div class="plan-card">
+    <p data-plan="{{.Name}}">
+      <label><input type="radio" name="plan" value="{{.Name}}"{{if .Checked}} checked{{end}} required aria-describedby="plan-{{.Name}}-cost{{if .Includes}} plan-{{.Name}}-incl{{end}}"> <span class="plan-name">{{.Label}}</span></label>
+      <span class="plan-cost" id="plan-{{.Name}}-cost">
+      {{range .Prices}}<span class="small price price-{{.Code}}" data-currency="{{.Code}}">{{.Text}}</span>
+      {{end}}{{range .Totals}}<span class="small price price-{{.Code}} total" data-currency="{{.Code}}">{{.Text}}</span>
+      {{end}}</span>
+    </p>
+    {{if .Includes}}<ul class="plan-incl" id="plan-{{.Name}}-incl">
+      {{range .Includes}}<li>{{icon "check"}}<span>{{.}}</span></li>
+      {{end}}
+    </ul>{{end}}
+  </div>
+  {{end}}</fieldset>
+  {{if .Packs}}<h3 id="packs-title">{{billingText "packs.title"}}</h3>
+  <p class="small">{{billingText "packs.lede"}}</p>
   <div class="tablewrap">
-  <table>
+  <table class="packs" aria-labelledby="packs-title">
     {{range .Packs}}<tr data-pack="{{.Name}}">
-      <td><label for="pack-{{.Name}}">{{.Name}}</label></td>
-      <td><input type="number" id="pack-{{.Name}}" name="pack_{{.Name}}" min="0" max="{{.Max}}" step="1" value="{{.Value}}"></td>
+      <td><label for="pack-{{.Name}}">{{.Label}}</label>{{if .Adds}}<span class="small" id="pack-{{.Name}}-adds">{{.Adds}}</span>{{end}}</td>
+      <td><input type="number" id="pack-{{.Name}}" name="pack_{{.Name}}" min="0" max="{{.Max}}" step="1" value="{{.Value}}" inputmode="numeric"{{if .Adds}} aria-describedby="pack-{{.Name}}-adds"{{end}}></td>
       <td>{{range .Prices}}<span class="small price price-{{.Code}}" data-currency="{{.Code}}">{{.Text}}</span>
       {{end}}</td>
     </tr>
     {{end}}
   </table>
+  </div>{{end}}
+  <div class="buy-foot">
+    <button type="submit">{{billingText "buy.button"}}</button>
   </div>
-  <button type="submit">{{billingText "buy.button"}}</button>
 </form>
 {{end}}{{end}}
 {{if eq . "change"}}{{with $.Billing.Change}}
+{{if .Packs}}<h2 id="packs-title">{{billingText "packs.title"}}</h2>
 <div class="tablewrap">
-<table>
+<table class="packs packs-change" aria-labelledby="packs-title">
   {{range .Packs}}<tr>
-    <td><label for="change-{{.Name}}">{{.Name}}</label></td>
+    <td><label for="change-{{.Name}}">{{.Label}}</label>{{if .Adds}}<span class="small" id="change-{{.Name}}-adds">{{.Adds}}</span>{{end}}</td>
     <td class="small">{{.Price}}</td>
     <td><form method="post" action="{{$.Base}}/billing/change">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <input type="hidden" name="pack" value="{{.Name}}">
-      <input type="number" id="change-{{.Name}}" name="quantity" value="{{.Value}}" min="0" max="{{.Max}}" step="1">
-      <button class="linkish" type="submit">{{billingText "button.change"}}</button>
+      <input type="number" id="change-{{.Name}}" name="quantity" value="{{.Value}}" min="0" max="{{.Max}}" step="1" inputmode="numeric"{{if .Adds}} aria-describedby="change-{{.Name}}-adds"{{end}}>
+      <button class="btn-sm btn-secondary" type="submit">{{billingText "button.change"}}</button>
     </form></td>
   </tr>
   {{end}}
 </table>
-</div>
-{{if .Upgrades}}<div class="settings-row">
+</div>{{end}}
+{{if .Upgrades}}<div class="settings-row billing-upgrades">
   {{range .Upgrades}}<form method="post" action="{{$.Base}}/billing/change">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="plan" value="{{.Name}}">
-    <button type="submit">{{.Label}}</button>
+    <button class="btn-secondary" type="submit">{{.Label}}</button>
   </form>
   {{end}}
 </div>{{end}}
