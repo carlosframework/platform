@@ -16,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // ErrStillRunning is Stop's answer when ctx expired before termination was
@@ -52,6 +53,11 @@ type unitProc struct {
 	// returns ErrStillRunning, which otherwise leaves ctl and logs open
 	// for as long as the agent runs. Armed at most once per unitProc.
 	listenersArmed atomic.Bool
+	// listenersClosed is set once closeListeners has closed both
+	// listeners (the log listener unlinks its socket as it closes), so a
+	// rootfs worker's next invocation of the same name may bind them
+	// again (workerReleased, W1.17).
+	listenersClosed atomic.Bool
 	// stopRequested is set before the FIRST Control.Stop this proc's owner
 	// ever issues for it: once true, the observer stops treating a
 	// differently-invoked or not-yet-invoked unit as a FOREIGN restart to
@@ -73,6 +79,30 @@ type unitProc struct {
 	// from, decided by the read that composed launchEnv (instance-key
 	// ruling 29). Written with launchEnv, never again.
 	launchKeyLayer instancekey.Layer
+	// worker is the rootfs worker this handle watches (rootfs apps Plan 3,
+	// W1), "" for every other handle. A worker's unit is its own
+	// (rootfsUnitFor), its stop names it, and observe tells the member
+	// nothing of its end: the supervisor does (W1b).
+	worker string
+	// workerExit and workerExitOK are the exit record observe read for a
+	// worker's own invocation, written once before done closes and read
+	// through WorkerExit.
+	workerExit   instancectl.ExitRecord
+	workerExitOK bool
+}
+
+// WorkerExit is the exit record observe read when this worker's own
+// invocation ended: ok is false while the handle has not ended, for a
+// worker that left no record or whose end was not its own invocation's
+// (a foreign restart, a replacement after stop), and for every handle
+// that is not a worker's.
+func (p *unitProc) WorkerExit() (instancectl.ExitRecord, bool) {
+	select {
+	case <-p.done:
+		return p.workerExit, p.workerExitOK
+	default:
+		return instancectl.ExitRecord{}, false
+	}
 }
 
 // launchEnvProc is a generation handle that kept the file environment its
@@ -158,6 +188,39 @@ func unitNameFor(rt registry.Route, role instancectl.Role, gen uint64) string {
 	return instancectl.RootfsUnitName(role, rt.Host)
 }
 
+// rootfsUnitFor is unitNameFor with a worker's name: the named worker's
+// unit (WorkerUnitName) for RoleWorker on a rootfs row, and unitNameFor's
+// answer otherwise, so a worker with no name still has no unit. A worker
+// is never a generation, never on a binary row and always a valid worker
+// name; any of those answers "".
+func rootfsUnitFor(rt registry.Route, role instancectl.Role, gen uint64, worker string) string {
+	if role != instancectl.RoleWorker || worker == "" {
+		return unitNameFor(rt, role, gen)
+	}
+	if rt.Runtime != registry.RuntimeRootfsV1 || gen != 0 || !release.ValidWorkerName(worker) {
+		return ""
+	}
+	return instancectl.WorkerUnitName(rt.Host, worker)
+}
+
+// newRootfsWorkerProc starts observing the named rootfs worker's unit, as
+// newUnitProcFor does a role's. The worker holds no control listener;
+// logs is its own log listener. A binary row or a name that is no
+// worker's is refused before anything watches.
+func (b *ExecBackend) newRootfsWorkerProc(rt registry.Route, name string, p instancePaths, inv string, logs *logListener) (*unitProc, error) {
+	if !rt.Rootfs() {
+		return nil, fmt.Errorf("%s: a worker unit is a rootfs instance's alone", rt.Host)
+	}
+	unit := rootfsUnitFor(rt, instancectl.RoleWorker, 0, name)
+	if unit == "" {
+		return nil, fmt.Errorf("%s: %q is not a worker name", rt.Host, name)
+	}
+	up := &unitProc{b: b, rt: rt, role: instancectl.RoleWorker, worker: name, unit: unit, slice: instancectl.SliceName(rt.Host),
+		invocation: inv, runDir: p.runDir, dataDir: p.dataDir, logs: logs, done: make(chan struct{})}
+	go b.observe(up)
+	return up, nil
+}
+
 // stopRole stops one role's unit: a rootfs row's through RootfsControl, a
 // binary row's original template through Control and its generation
 // through GenControl. A generation stop never touches a sibling
@@ -223,7 +286,16 @@ func (p *unitProc) Stop(ctx context.Context) error {
 
 // stopUnit asks the control service to stop this proc's unit. For a
 // generation, a stop that succeeded also removed the unit's files there.
+// A worker's stop names the worker and never kills: root refuses kill for
+// anything but a generation.
 func (p *unitProc) stopUnit(ctx context.Context) error {
+	if p.worker != "" {
+		rc, err := p.b.rootfsControl()
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.rt.Host, err)
+		}
+		return rc.StopRootfs(ctx, p.rt.Host, instancectl.RoleWorker, 0, p.worker, false)
+	}
 	err := p.b.stopRole(ctx, p.rt, p.role, p.gen)
 	if err == nil && p.gen != 0 {
 		p.genFilesGone.Store(true)
@@ -251,6 +323,18 @@ func (p *unitProc) finaliseGen() {
 	}
 }
 
+// Released reports whether the handle has let go of everything a later
+// invocation of its unit reuses: its observer has finished and both
+// listeners are closed (workerReleased, W1.17).
+func (p *unitProc) Released() bool {
+	select {
+	case <-p.done:
+		return p.listenersClosed.Load()
+	default:
+		return false
+	}
+}
+
 func (p *unitProc) closeListeners() {
 	if p.closeOnce.Swap(true) {
 		return
@@ -261,6 +345,7 @@ func (p *unitProc) closeListeners() {
 	if p.logs != nil {
 		p.logs.Close()
 	}
+	p.listenersClosed.Store(true)
 }
 
 // observe is the goroutine of design §6.5. It proves termination from two
@@ -325,7 +410,9 @@ func (b *ExecBackend) observe(p *unitProc) {
 		// disprove, because systemd's own state machine already disproved
 		// it by allowing a new invocation to begin.
 		if p.stopRequested.Load() && err == nil && !terminal && (foreign || inv == "") {
-			emitEvent(b.Logs, p.rt, "warn", "instance exited (status unknown: replaced after stop)")
+			if p.worker == "" {
+				emitEvent(b.Logs, p.rt, "warn", "instance exited (status unknown: replaced after stop)")
+			}
 			p.exited.Store(true)
 			close(p.done)
 			return
@@ -380,7 +467,13 @@ func (b *ExecBackend) observe(p *unitProc) {
 			if !exists || !populated {
 				if terminal {
 					rec, ok := p.readRecord()
-					emitEvent(b.Logs, p.rt, exitLevel(rec, ok), exitLine(rec, ok))
+					if p.worker != "" {
+						// A worker's end is the supervisor's to tell (W1b):
+						// the record is kept for it, never worded here.
+						p.workerExit, p.workerExitOK = rec, ok
+					} else {
+						emitEvent(b.Logs, p.rt, exitLevel(rec, ok), exitLine(rec, ok))
+					}
 					// The record is single-use (design §6.5): consumed
 					// exactly once into the member-facing line above, then
 					// cleared so it can never be misread as evidence for a
@@ -388,7 +481,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 					// clears records left over from EARLIER invocations;
 					// this one is this invocation's own to remove).
 					p.removeRecord()
-				} else {
+				} else if p.worker == "" {
 					emitEvent(b.Logs, p.rt, "warn", "instance exited (status unknown: restarted outside the activator)")
 				}
 				p.finaliseGen()
@@ -453,6 +546,9 @@ func exitLevel(rec instancectl.ExitRecord, ok bool) string {
 }
 
 func (p *unitProc) recordName() string {
+	if p.worker != "" {
+		return instancectl.WorkerExitRecordName(p.worker, p.invocation)
+	}
 	if p.gen == 0 {
 		return instancectl.ExitRecordName(p.role, p.invocation)
 	}
@@ -483,7 +579,9 @@ func (p *unitProc) removeRecord() {
 // removeLaunch deletes a generation's launch file once the generation is
 // proven gone. Generation numbers are never reused, so nothing else would.
 // The original templates' launch file is rewritten by every start and is
-// left alone. os.Remove never follows the final component.
+// left alone, and so is a worker's: the Service removes a worker's files
+// only once RootfsWorkerGone proved it gone (removeRootfsWorkerFiles).
+// os.Remove never follows the final component.
 func (p *unitProc) removeLaunch() {
 	if p.gen != 0 && p.dataDir != "" {
 		_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(p.gen)))

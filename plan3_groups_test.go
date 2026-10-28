@@ -50,8 +50,8 @@ var (
 // plan3GroupsStarted and plan3GroupsLanded: "R" and "W" (and "A" in
 // landed), each added by the task the file comment names.
 var (
-	plan3GroupsStarted = []string{"R"}
-	plan3GroupsLanded  = []string{"A", "R"}
+	plan3GroupsStarted = []string{"R", "W"}
+	plan3GroupsLanded  = []string{"A", "R", "W"}
 )
 
 // The release and the worker machinery, by declared name (plan Task 1).

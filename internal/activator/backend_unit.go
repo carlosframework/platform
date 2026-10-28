@@ -395,6 +395,29 @@ func (b *SplitBackend) StartRelease(ctx context.Context, rt registry.Route, id r
 	return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoRootfsControl))
 }
 
+// LaunchRootfsWorker forwards a rootfs worker's start (Group W) to the
+// exec side. A unit-backed row, or an exec side without workers, is
+// refused as Processes refuses it: no handle, so nothing ran.
+func (b *SplitBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route, name string, g Gen, web Proc) (Proc, error) {
+	if rt.Backing != registry.BackingUnit {
+		if w, ok := b.Exec.(RootfsWorkerBackend); ok {
+			return w.LaunchRootfsWorker(ctx, rt, name, g, web)
+		}
+	}
+	return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoRootfsControl))
+}
+
+// RootfsWorkerGone forwards a rootfs worker's proof (Group W) to the exec
+// side, refused like LaunchRootfsWorker: a refusal is never the proof.
+func (b *SplitBackend) RootfsWorkerGone(ctx context.Context, rt registry.Route, name string) error {
+	if rt.Backing != registry.BackingUnit {
+		if w, ok := b.Exec.(RootfsWorkerBackend); ok {
+			return w.RootfsWorkerGone(ctx, rt, name)
+		}
+	}
+	return refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoRootfsControl))
+}
+
 func (b *SplitBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	return b.pick(rt).Restore(ctx, rt)
 }

@@ -40,6 +40,11 @@ type stagedRootfsCtl struct {
 	units  map[string][3]string // unit -> ActiveState, InvocationID, "populated" or ""
 	starts []stagedRootfsStart
 	serve  func(gen uint64, img instancectl.StagedImage)
+	// workerStopErr, when set, is what a worker's StopRootfs answers (a
+	// stop root could not prove), leaving its unit as it was; every other
+	// stop is unaffected (Group W).
+	workerStopErr error
+	workerStarts  int
 }
 
 type stagedRootfsStart struct {
@@ -68,9 +73,18 @@ func (c *stagedRootfsCtl) StopRootfs(ctx context.Context, host string, role inst
 	if err := c.fakeControl.StopRootfs(ctx, host, role, gen, worker, kill); err != nil {
 		return err
 	}
+	c.umu.Lock()
+	werr := c.workerStopErr
+	c.umu.Unlock()
+	if role == instancectl.RoleWorker && werr != nil {
+		return werr
+	}
 	unit := instancectl.RootfsUnitName(role, host)
-	if gen != 0 {
+	switch {
+	case gen != 0:
 		unit = instancectl.RootfsGenUnitName(host, gen)
+	case role == instancectl.RoleWorker:
+		unit = instancectl.WorkerUnitName(host, worker)
 	}
 	c.umu.Lock()
 	if u, ok := c.units[unit]; ok {

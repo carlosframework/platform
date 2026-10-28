@@ -84,6 +84,20 @@ func TestProductionBackendImplementsRootfsSeams(t *testing.T) {
 			}
 			return err
 		},
+		// W1a: both worker methods refuse, LaunchRootfsWorker hands back no
+		// handle, and RootfsWorkerGone's refusal is never the proof.
+		"RootfsWorkerBackend": func() error {
+			w, ok := b.(RootfsWorkerBackend)
+			if !ok {
+				t.Fatal("SplitBackend is not a RootfsWorkerBackend")
+			}
+			id := stagedRootfsIdentity(t, eb, "v2")
+			g := Gen{N: 7, Build: id.Version, StagedPath: id.StagedPath, Digest: id.Digest}
+			if p, err := w.LaunchRootfsWorker(context.Background(), unit, "jobs", g, &fakeProc{}); p != nil || !errors.Is(err, errNoRootfsControl) || !errors.Is(err, errRootfsRefused) {
+				t.Errorf("LaunchRootfsWorker on a unit row = %v, %v; want a marked errNoRootfsControl", p, err)
+			}
+			return w.RootfsWorkerGone(context.Background(), unit, "jobs")
+		},
 	}
 	for name, refusal := range rows {
 		if err := refusal(); err == nil {
@@ -104,6 +118,9 @@ func TestProductionBackendImplementsRootfsSeams(t *testing.T) {
 	}
 	if err := rows["ReleaseBackend"](); !errors.Is(err, errNoRootfsControl) || !errors.Is(err, errRootfsRefused) {
 		t.Errorf("StartRelease on a unit row = %v, want a marked errNoRootfsControl", err)
+	}
+	if err := rows["RootfsWorkerBackend"](); !errors.Is(err, errNoRootfsControl) || !errors.Is(err, errRootfsRefused) {
+		t.Errorf("RootfsWorkerGone on a unit row = %v, want a marked errNoRootfsControl", err)
 	}
 	// An exec row is forwarded: the exec side's own answers.
 	if err := b.(rootfsStartable).rootfsStartable(context.Background(), rootfsRoute(eb)); err != nil {

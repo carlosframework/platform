@@ -923,6 +923,9 @@ func (f simAct) ReplaceWorker(context.Context, activator.Attempt, *release.Stage
 
 func (f simAct) PublishHeldServing(string) {}
 
+// RootfsWorkers: the simulation models binary instances, which have none.
+func (f simAct) RootfsWorkers(string) []activator.WorkerReport { return nil }
+
 // EffectiveMode: the simulation has no foreign-layout rows.
 func (f simAct) EffectiveMode(_ string, m activator.SwapMode) activator.SwapMode { return m }
 

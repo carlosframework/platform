@@ -1,6 +1,9 @@
 package rollout
 
 import (
+	"sort"
+
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -57,8 +60,15 @@ func (m *Manager) Status() status.RolloutReport {
 			// A host the activator was not asked about joined between the name
 			// read and this loop: nothing says it is settled, so this report
 			// calls it transient and the next one asks.
-			if tr, ok := asked[host]; !ok || tr {
+			if a, ok := asked[host]; !ok || a.transient {
 				hr.Serving, hr.Awake, hr.Transient = "", false, true
+			}
+			if len(asked[host].workers) > 0 {
+				hr.Workers = make([]status.WorkerState, 0, len(asked[host].workers))
+				for _, w := range asked[host].workers {
+					hr.Workers = append(hr.Workers, status.WorkerState{Name: w.Name, State: w.State, Restarts: w.Restarts})
+				}
+				sort.Slice(hr.Workers, func(i, j int) bool { return hr.Workers[i].Name < hr.Workers[j].Name })
 			}
 			if v, ok := cfg[host]; ok {
 				hr.ConfigPending, hr.ConfigError = true, v.reason
@@ -130,16 +140,24 @@ func (m *Manager) Status() status.RolloutReport {
 	return r
 }
 
+// hostAsk is what one pass of askActivator learned about a host.
+type hostAsk struct {
+	transient bool
+	workers   []activator.WorkerReport
+}
+
 // askActivator answers, for each host among the schedulers' at the moment
 // their names are read, whether its process is starting or stopping: the
 // activator owns the host and has no current generation for it (a wake or an
 // observation not yet current, a hibernation under way). A host the activator
 // does not own is asleep, and one it has a current generation for is awake;
-// both answer false. The names are read under each scheduler.mu and the
-// activator is asked after it is released (scheduler.view's rule), so no
-// Manager or scheduler lock is held across the ask. A host missing from the
-// answer joined after the names were read, and Status reports it transient.
-func (m *Manager) askActivator(scheds []*scheduler) map[string]bool {
+// both answer false. The same ask gets the host's rootfs workers (nil for a
+// binary host or one with none). The names are read under each scheduler.mu
+// and the activator is asked after it is released (scheduler.view's rule), so
+// no Manager or scheduler lock is held across the ask. A host missing from
+// the answer joined after the names were read, and Status reports it
+// transient.
+func (m *Manager) askActivator(scheds []*scheduler) map[string]hostAsk {
 	var names []string
 	for _, s := range scheds {
 		s.mu.Lock()
@@ -148,13 +166,13 @@ func (m *Manager) askActivator(scheds []*scheduler) map[string]bool {
 		}
 		s.mu.Unlock()
 	}
-	out := make(map[string]bool, len(names))
+	out := make(map[string]hostAsk, len(names))
 	for _, host := range names {
-		if g, ok := m.d.Act.Current(host); ok && g.Build != "" {
-			out[host] = false
-			continue
+		a := hostAsk{workers: m.d.Act.RootfsWorkers(host)}
+		if g, ok := m.d.Act.Current(host); !ok || g.Build == "" {
+			a.transient = m.d.Act.Owns(host)
 		}
-		out[host] = m.d.Act.Owns(host)
+		out[host] = a
 	}
 	return out
 }

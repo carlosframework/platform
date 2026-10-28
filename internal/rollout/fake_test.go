@@ -54,6 +54,36 @@ type fakeAct struct {
 	// for an attempt that ended out. Unset, only an abandoned attempt ran
 	// nothing.
 	executed func(a activator.Attempt, out activator.SwapOutcome) bool
+	// workers is what RootfsWorkers answers per host (nil: none), and
+	// workerCalls counts the asks per host.
+	workers     map[string][]activator.WorkerReport
+	workerCalls map[string]int
+}
+
+// RootfsWorkers answers the workers a test set for host.
+func (f *fakeAct) RootfsWorkers(host string) []activator.WorkerReport {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.workerCalls == nil {
+		f.workerCalls = map[string]int{}
+	}
+	f.workerCalls[host]++
+	return append([]activator.WorkerReport(nil), f.workers[host]...)
+}
+
+func (f *fakeAct) setWorkers(host string, ws []activator.WorkerReport) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.workers == nil {
+		f.workers = map[string][]activator.WorkerReport{}
+	}
+	f.workers[host] = ws
+}
+
+func (f *fakeAct) workerAsks(host string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.workerCalls[host]
 }
 
 // PublishHeldServing runs onHeldPublish, when set.
@@ -90,6 +120,18 @@ func newFakeAct() *fakeAct {
 type probeAct struct {
 	*fakeAct
 	hook atomic.Pointer[func(method, host string)]
+	// workersHook is run before every RootfsWorkers, apart from hook so the
+	// tests that install a hook for Owns and Current see no new method.
+	workersHook atomic.Pointer[func(method, host string)]
+}
+
+// onWorkersAsk installs f as the RootfsWorkers hook; nil removes it.
+func (p *probeAct) onWorkersAsk(f func(method, host string)) {
+	if f == nil {
+		p.workersHook.Store(nil)
+		return
+	}
+	p.workersHook.Store(&f)
 }
 
 // onAsk installs f as the hook; nil removes it.
@@ -115,6 +157,13 @@ func (p *probeAct) Owns(host string) bool {
 func (p *probeAct) Current(host string) (activator.Gen, bool) {
 	p.ask("Current", host)
 	return p.fakeAct.Current(host)
+}
+
+func (p *probeAct) RootfsWorkers(host string) []activator.WorkerReport {
+	if f := p.workersHook.Load(); f != nil {
+		(*f)("RootfsWorkers", host)
+	}
+	return p.fakeAct.RootfsWorkers(host)
 }
 
 func (f *fakeAct) Current(host string) (activator.Gen, bool) {

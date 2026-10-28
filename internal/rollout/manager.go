@@ -30,6 +30,9 @@ import (
 type Activator interface {
 	Current(host string) (activator.Gen, bool)
 	Owns(host string) bool
+	// RootfsWorkers is host's workers, sorted by name: nil for a binary host
+	// or one with none (Plan 3 Group W).
+	RootfsWorkers(host string) []activator.WorkerReport
 	Swap(ctx context.Context, a activator.Attempt, newest func(host string) uint64) activator.SwapResult
 	ReplaceWorker(ctx context.Context, a activator.Attempt, fallback *release.StagedIdentity, newest func(host string) uint64) activator.SwapResult
 	PublishHeldServing(host string)

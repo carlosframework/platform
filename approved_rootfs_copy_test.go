@@ -204,6 +204,9 @@ var rootfsCopyBuilt = []string{
 	// Plan 3 Group R, R2: the release's failure reasons
 	// (internal/rolloutwords/words.go)
 	"RFS-3-C01", "RFS-3-C02",
+	// Plan 3 Group W, W1b: the worker events
+	// (internal/rolloutwords/words.go)
+	"RFS-3-C08", "RFS-3-C09", "RFS-3-C10",
 	// Plan 4 Task 2: what the creating release says, and where a rootfs row
 	// may run (internal/console/rootfs.go)
 	"RFS-4-C01", "RFS-4-C02", "RFS-4-C05", "RFS-4-C06", "RFS-4-C07", "RFS-4-C08",

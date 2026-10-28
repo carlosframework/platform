@@ -705,6 +705,61 @@ var rootfsProofHandles = map[string]func(t *testing.T, r *rootfsProofRig){
 		}
 		r.noBinaryVerb(t)
 	},
+	// W1a [pf W1.26]: a rootfs worker's handle stops and is proven through
+	// the worker unit alone, with no binary unit loaded and that unit's
+	// group populated: its Stop and RootfsWorkerGone stay unproven, the
+	// launch file stays, and root is never asked to kill a worker. Proven
+	// once the group empties.
+	"rootfs worker unitProc": func(t *testing.T, r *rootfsProofRig) {
+		old := roleEmptyBound
+		roleEmptyBound = 100 * time.Millisecond
+		t.Cleanup(func() { roleEmptyBound = old })
+		unit := instancectl.WorkerUnitName(r.rt.Host, "jobs")
+		r.mu.Lock()
+		r.unit[unit] = [2]string{"active", "inv1"}
+		r.mu.Unlock()
+		r.setPopulated(t, unit, true)
+		id := stagedRootfsIdentity(t, r.b, "v2")
+		g := Gen{N: 7, Control: nestedGenSocketIn(r.b.pathsFor(r.rt).runDir, 7) + ".control", Build: id.Version, StagedPath: id.StagedPath, Digest: id.Digest, Tier: r.b.GenTier(r.rt, id.Version)}
+		p, err := r.b.LaunchRootfsWorker(context.Background(), r.rt, "jobs", g, &fakeProc{})
+		if err != nil {
+			t.Fatalf("LaunchRootfsWorker: %v", err)
+		}
+		t.Cleanup(func() {
+			r.setPopulated(t, unit, false)
+			waitFor(t, "the worker to exit once its group is empty", p.Exited)
+		})
+		if up := p.(*unitProc); up.unit != unit {
+			t.Fatalf("the handle watches %q, want %q", up.unit, unit)
+		}
+		r.ctl.mustHaveCallPrefix(t, "start-rootfs-worker "+r.rt.Host+" jobs ")
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		if err := p.Stop(ctx); !errors.Is(err, ErrStillRunning) {
+			t.Fatalf("Stop with %s's group populated = %v, want ErrStillRunning", unit, err)
+		}
+		if p.Exited() {
+			t.Fatal("the worker read as exited while its unit's group is populated")
+		}
+		r.ctl.mustHaveCallPrefix(t, "stop-rootfs "+r.rt.Host+" role=worker gen=0 worker=jobs kill=false")
+		if err := r.b.RootfsWorkerGone(context.Background(), r.rt, "jobs"); err == nil {
+			t.Fatalf("RootfsWorkerGone proved the worker gone while %s's group is populated", unit)
+		}
+		for _, c := range r.ctl.callList() {
+			if strings.Contains(c, "role=worker") && strings.Contains(c, "kill=true") {
+				t.Errorf("root was asked to kill a worker: %q", c)
+			}
+		}
+		r.noBinaryVerb(t)
+		if _, err := os.Stat(filepath.Join(r.b.pathsFor(r.rt).dataDir, instancectl.WorkerLaunchFileName("jobs"))); err != nil {
+			t.Errorf("the unproven worker's launch file: %v, want it kept", err)
+		}
+		r.setPopulated(t, unit, false)
+		if err := r.b.RootfsWorkerGone(context.Background(), r.rt, "jobs"); err != nil {
+			t.Fatalf("RootfsWorkerGone once %s's group is empty: %v", unit, err)
+		}
+		r.noBinaryVerb(t)
+	},
 }
 
 // stagedRootfsIdentity stages acme/shop at ver as root's staging leaves it
@@ -1058,6 +1113,24 @@ var rootfsLaunchRows = map[string]func(t *testing.T) (instancectl.Launch, map[st
 		t.Cleanup(func() { u.(*cmdUnit).out.Close(); u.(*cmdUnit).errs.Close() })
 		return readLaunchFile(t, eb, rt, instancectl.RoleCmd), vars
 	},
+	// W1a: a worker's launch file, written by LaunchRootfsWorker through
+	// the production backend from its web generation's launch environment.
+	"worker": func(t *testing.T) (instancectl.Launch, map[string]string) {
+		eb, ctl, rt, units := newWorkerBackend(t)
+		var b Backend = productionBackend(t, eb)
+		web, g := startWorkerWeb(t, eb, ctl, rt, units, "SHOP_MODE=live\n")
+		units.set(instancectl.WorkerUnitName(rt.Host, "jobs"), "active", "inv1", true)
+		wp, err := b.(RootfsWorkerBackend).LaunchRootfsWorker(context.Background(), rt, "jobs", g, web)
+		if err != nil {
+			t.Fatalf("LaunchRootfsWorker: %v", err)
+		}
+		t.Cleanup(func() { wp.Stop(context.Background()) }) //nolint:errcheck
+		vars := eb.rootfsWorkerVars(rt, g, eb.pathsFor(rt).dbPath, web.LaunchEnv(), true)
+		if vars["SHOP_MODE"] != "live" {
+			t.Fatalf("the instance's file did not reach the composed variables: %v", vars)
+		}
+		return readLaunchNamed(t, eb, rt, instancectl.WorkerLaunchFileName("jobs")), vars
+	},
 }
 
 // rootfsComposerRows: process -> its composer's variables, production-wired:
@@ -1084,6 +1157,13 @@ var rootfsComposerRows = map[string]func(t *testing.T, envFile string) map[strin
 			t.Fatalf("ReleaseEnv: %v", err)
 		}
 		return vars
+	},
+	// W1a: a worker's composer, over the file environment its web
+	// generation launched with.
+	"worker": func(t *testing.T, envFile string) map[string]string {
+		b, ctl, rt, units := newWorkerBackend(t)
+		web, g := startWorkerWeb(t, b, ctl, rt, units, envFile)
+		return b.rootfsWorkerVars(rt, g, b.pathsFor(rt).dbPath, web.LaunchEnv(), web.ctl != nil)
 	},
 }
 

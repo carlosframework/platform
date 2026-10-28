@@ -692,7 +692,9 @@ func (a *Service) reapExited(e *actEntry, m *genMember) {
 // (settleCmds; run spec §5.3, merge ruling M1). A run writes the database
 // as the serving process does, so it is held to the same rule, and so is a
 // release command: no record of the host may be open, running or not
-// proven stopped (Group R, [pf R1.11]; finishStop asks it too). It runs
+// proven stopped (Group R, [pf R1.11]; finishStop asks it too), and so is
+// a rootfs worker: none may run, be starting or be a stray
+// (rootfsWorkersGone, Group W; finishStop asks it too). It runs
 // without a.mu held; genTerminated may take DeadlineControl, and a run's
 // settle up to cmdStopBound.
 func (a *Service) releasable(e *actEntry) bool {
@@ -705,7 +707,9 @@ func (a *Service) releasable(e *actEntry) bool {
 	if members > 0 || strays > 0 || restoring || resizing || releasing {
 		return false
 	}
-	return a.genTerminated(rt, g, p) && a.settleCmds(e)
+	// A rootfs instance's workers (Group W, W1.20): none runs, starts or is
+	// a stray; due strays are re-proven here, off a.mu.
+	return a.rootfsWorkersGone(e) && a.genTerminated(rt, g, p) && a.settleCmds(e)
 }
 
 // resizeInFlight reports whether a live size change of e is in flight

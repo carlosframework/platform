@@ -397,6 +397,19 @@ type HostRollout struct {
 	// field sees a transient host as Serving "" and Awake false, that is,
 	// asleep.
 	Transient bool `json:"transient,omitempty"`
+	// Workers is a rootfs instance's workers, sorted by name, as the
+	// activator reports them (Plan 3 Group W). Absent for a binary
+	// instance, an asleep one and one that declares none.
+	Workers []WorkerState `json:"workers,omitempty"`
+}
+
+// WorkerState is one worker of a rootfs instance. State is the activator's
+// word, passed through: running, restarting, crash-loop or stopped.
+// Restarts counts the restarts since the worker was last declared.
+type WorkerState struct {
+	Name     string `json:"name"`
+	State    string `json:"state"` // running | restarting | crash-loop | stopped
+	Restarts int    `json:"restarts,omitempty"`
 }
 
 // AppRollout counts one app's attempts. Settling is canary settles and

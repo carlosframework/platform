@@ -833,6 +833,17 @@ type actEntry struct {
 	// exited (reapShedLocked): a terminal stop keeps the lease until then,
 	// and no respawn execs beside it.
 	shed *shedChild
+
+	// A rootfs instance's declared workers (Plan 3 Group W, W1): by name,
+	// registered by doWake (declareRootfsWorkers), started and supervised
+	// on the resident tick (superviseRootfsLocked) and stopped first by
+	// every stop (stopRootfsWorkers). strayRootfsWorkers are workers whose
+	// stop is not proven: they keep the lease (releasable) and their builds
+	// pinned until the sweep proves them. workerProofs is the claim of a
+	// stop or proof in flight per worker name. All written under a.mu.
+	rootfsWorkers      map[string]*rootfsWorker
+	strayRootfsWorkers []*rootfsWorker
+	workerProofs       map[string]chan struct{}
 }
 
 // shedChild is a respawn child that was exec'd and then refused at its
@@ -1231,6 +1242,11 @@ type Service struct {
 	due     DueStore
 	now     func() time.Time             // a seam for the unit tests' clock
 	liveVer func(string) (string, error) // live/<host> symlink target; a seam for tests
+
+	// leaseNow is the clock a worker start's headroom is read against the
+	// lease's safety deadline on (workerHeadroom): nil is the real clock,
+	// as the lease runs. A seam for the unit tests, set before any start.
+	leaseNow func() time.Time
 
 	// Routes, when non-nil, is read by doWake before Acquire (design §6.8)
 	// to refresh the route against the registry's committed row rather than
@@ -3019,10 +3035,13 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 		w.steps.mark(a.now(), "sidecar")
 	}
-	// 7. A rootfs build's declared processes beside web (Plan 3 Task D,
-	// D8): logged, never started, and never a failure of this wake. W1
-	// starts the workers here.
-	a.rootfsProcessesHook(ctx, e, rt, w.gen)
+	// 7. A rootfs build's declared workers (Plan 3 Group W, W1; spec
+	// §5.4), once web is started, healthy and replicating: registered,
+	// never started here. The resident tick starts them once wake() has
+	// installed the entry awake under its lease watch (Paul's ruling, W1
+	// round 2). This stays the last step of doWake and doWake returns nil
+	// after it: a worker is never a failure of this wake.
+	a.declareRootfsWorkers(e, rt, w)
 	return w, nil
 }
 
@@ -4358,6 +4377,15 @@ func (a *Service) stop(e *actEntry) {
 		bound.Stop() // the common case closes in milliseconds; don't leave a 2m timer standing
 	}
 
+	// A rootfs instance's workers stop first [pf W1.8, W1.9]: before the
+	// sidecar-start join and the barrier's drain, so a worker's stop is not
+	// queued behind a draining generation. Each is stopped and proven gone
+	// in parallel, after any start in flight has finished; one not proven
+	// is a stray, and releasable keeps the lease until the sweep proves it.
+	if !a.stopRootfsWorkers(e) {
+		log.Printf("activator: stop %s: a worker is not proven stopped; the lease is kept until it is", e.host)
+	}
+
 	// A sidecar restart (sweepOnce) runs its backend.StartSidecar call off
 	// a.mu (design §6.7) and may still be in flight when a stop begins. Wait,
 	// bounded by sidecarStopTimeout, for it to land: either it installs a
@@ -4804,6 +4832,18 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 		a.mu.Lock()
 		a.keepPendingLocked(e, outcome)
 		a.mu.Unlock()
+		return
+	}
+	// And a rootfs worker (Group W, W1.20): one that may run, or a stray,
+	// keeps replication and the lease, here as well as in releasable.
+	a.mu.Lock()
+	workersLive := rootfsWorkersLiveLocked(e)
+	if workersLive {
+		a.keepPendingLocked(e, outcome)
+	}
+	a.mu.Unlock()
+	if workersLive {
+		log.Printf("activator: stop %s: a worker is not proven stopped; keeping replication and the lease until it is", e.host)
 		return
 	}
 	// Close = final sync + lease release. After a lost lease the release part
@@ -5814,11 +5854,13 @@ func (a *Service) Shutdown(ctx context.Context) {
 
 // logUnresolvedAtExit names what Shutdown's budget ran out on: failed
 // wakes not proven stopped, whose leases are kept, lease releases that
-// failed and were not resolved by a retry, and release commands not proven
-// stopped (each host with its build). The TTL frees each.
+// failed and were not resolved by a retry, release commands not proven
+// stopped (each host with its build), and rootfs workers not proven
+// stopped (each host with the worker's name; W1.21). The TTL frees each.
 func (a *Service) logUnresolvedAtExit() {
 	a.mu.Lock()
 	var held, owed, releasing []string
+	workers := a.workerStraysAtExitLocked()
 	for host, u := range a.unprovenWakes {
 		held = append(held, fmt.Sprintf("%s (generation %d)", host, u.gen.N))
 	}
@@ -5829,6 +5871,9 @@ func (a *Service) logUnresolvedAtExit() {
 		releasing = append(releasing, fmt.Sprintf("%s (build %s)", host, op.build.Version))
 	}
 	a.mu.Unlock()
+	if len(workers) > 0 {
+		log.Printf("activator: shutdown: out of time with %d worker(s) not proven stopped, their instances' leases still held: %s", len(workers), strings.Join(workers, ", "))
+	}
 	if len(releasing) > 0 {
 		slices.Sort(releasing)
 		log.Printf("activator: shutdown: out of time with %d release command(s) not proven stopped, their leases still held: %s", len(releasing), strings.Join(releasing, ", "))

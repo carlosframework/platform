@@ -1851,6 +1851,30 @@ func TestReleaseOpConsumersReadTheRecord(t *testing.T) {
 			t.Fatal("the claim was read for a host with an open release record")
 		}
 	})
+
+	// A rootfs worker's start (Group W, [pf W0.1]): a restart is refused
+	// while the host's record exists, asking root nothing, and starts on
+	// the first tick after the record is gone.
+	t.Run("a worker start", func(t *testing.T) {
+		r := newWorkerRig(t, workerHost(), "jobs")
+		r.wake(t)
+		r.b.lastWorker(t, "jobs").exit("exited", "1")
+		r.tick(t)
+		openReleaseRecord(r.a, r.host)
+		r.clk.advance(sidecarRestartMax)
+		r.tick(t)
+		if n := len(r.b.workers("jobs")); n != 1 {
+			t.Fatalf("root was asked for %d worker starts over an open release record", n-1)
+		}
+		r.a.mu.Lock()
+		delete(r.a.releaseOps, r.host)
+		r.a.mu.Unlock()
+		r.clk.advance(sidecarRestartMax)
+		r.tick(t)
+		if n := len(r.b.workers("jobs")); n != 2 {
+			t.Fatalf("%d worker starts after the record went, want 1", n-1)
+		}
+	})
 }
 
 // INV-R2: an unproven release of an awake incumbent, whose owner never

@@ -749,9 +749,11 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		res.Reason = "retiring generation not yet proven stopped; the sweep finishes it"
 	}
 	// Step 8: a legacy co-spawned sidecar moves onto the new generation,
-	// and a rootfs build's declared processes beside web are logged, never
-	// started (Plan 3 Task D, D8). W2 hands the workers over here.
+	// and a rootfs row's workers are handed over (Group W, W2): the
+	// retiring generation's are stopped and proven gone, then the new
+	// generation's are registered for the tick to start. Nothing here
+	// launches a worker.
 	a.replaceSidecar(e)
-	a.rootfsProcessesHook(ctx, e, rt, m.gen)
+	a.handOverRootfsWorkers(e)
 	return res
 }

@@ -100,6 +100,17 @@ const (
 	EventReleaseLeaseLost = "the release command of build %s was stopped because this box no longer holds the instance. it runs again on the next attempt" // RFS-3-C29
 )
 
+// A rootfs instance's worker events (rootfs apps Plan 3, Group W),
+// approved in the same deck: a worker the build declares beside web,
+// filled with the worker's name first. C09's status is the exit code, or
+// 128 plus the signal's number for a signal's end; its delay is the wait
+// before the restart, formatted as C11's is.
+const (
+	EventWorkerStarted   = "worker %s started"                                          // RFS-3-C08
+	EventWorkerExited    = "worker %s exited with status %d. starting it again in %s"   // RFS-3-C09
+	EventWorkerCrashLoop = "worker %s keeps exiting. it is started again once a minute" // RFS-3-C10
+)
+
 // States: the REASON column of `carlos instances list` (spec §9.1).
 const (
 	StateHeld          = "held: build %s failed on this box"

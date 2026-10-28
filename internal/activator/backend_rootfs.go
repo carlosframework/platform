@@ -9,7 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
-	"slices"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -81,37 +81,6 @@ func (b *ExecBackend) Processes(rt registry.Route, id release.StagedIdentity) (m
 		return nil, refuseRootfs(fmt.Errorf("%s: build %s: the staged manifest declares no processes", rt.Host, id.Version))
 	}
 	return m.Processes, nil
-}
-
-// rootfsProcessesHook is where a rootfs wake (doWake, after step 6) and
-// an overlap swap (swapOverlap, step 8) meet the processes the serving
-// build declares beside web. This box runs web and, before it, the
-// release (Group R: every wake and swap site runs it), so it reads
-// Processes(rt, stagedIdentityOf(g)) and logs, once per call, the workers
-// it does not run yet (D8); a refused read logs once. It starts nothing
-// and never fails a wake or a swap. Group W's W1 makes the doWake call
-// start the workers and W2 the swap's hand them over (ctx and e are
-// theirs). A binary row reads nothing. The caller does not hold a.mu: the
-// read is file I/O.
-func (a *Service) rootfsProcessesHook(ctx context.Context, e *actEntry, rt registry.Route, g Gen) {
-	if !rt.Rootfs() {
-		return
-	}
-	procs, err := a.declaredProcesses(rt, g)
-	if err != nil {
-		log.Printf("activator: %s: build %s: its declared processes cannot be read, so this box runs web alone: %v", rt.Host, g.Build, err)
-		return
-	}
-	var workers []string
-	for name := range procs {
-		if release.ValidWorkerName(name) {
-			workers = append(workers, name)
-		}
-	}
-	slices.Sort(workers)
-	if len(workers) > 0 {
-		log.Printf("activator: %s: build %s declares workers (%s); this box does not run workers yet", rt.Host, g.Build, strings.Join(workers, ", "))
-	}
 }
 
 // declaredProcesses is g's declared processes through the Service's
@@ -338,4 +307,182 @@ func (e lineEmitter) Write(p []byte) (int, error) {
 		e(string(p))
 	}
 	return len(p), nil
+}
+
+// RootfsWorkerBackend is the agent's half of a rootfs worker (Group W,
+// W1). The control verbs are Plan 2's RootfsControl (StartRootfsWorker,
+// StopRootfs). ExecBackend has it; SplitBackend forwards it for an exec
+// row.
+type RootfsWorkerBackend interface {
+	// LaunchRootfsWorker starts worker name of generation g, whose web
+	// handle is web, and returns once root has started its unit. A refusal
+	// before root started anything returns no handle and an error marked
+	// refuseRootfs or launchRefused; any other error may come with a
+	// handle whose unit may run, which the caller proves gone
+	// (RootfsWorkerGone).
+	LaunchRootfsWorker(ctx context.Context, rt registry.Route, name string, g Gen, web Proc) (Proc, error)
+	// RootfsWorkerGone stops the worker unit (kill=false) and proves its
+	// cgroup empty. nil is the proof.
+	RootfsWorkerGone(ctx context.Context, rt registry.Route, name string) error
+}
+
+var (
+	_ RootfsWorkerBackend = (*ExecBackend)(nil)
+	_ RootfsWorkerBackend = (*SplitBackend)(nil)
+)
+
+// LaunchRootfsWorker implements RootfsWorkerBackend, in spawnRootfs's
+// shape: a rootfs row and a worker name; web's launch environment (a web
+// handle that kept none is refused, nothing prepared); every rootfs gate;
+// a control channel with a rootfs half; g's whole staged identity, its
+// image checked against its digest and named as rootfsImage names it
+// (RFS-2-C07 included) with the worker as its process; the worker's
+// directories, records and log listener (prepareWorker); its launch file,
+// the composed environment alone (rootfsWorkerVars through
+// rootfsLaunchEnv); the caller's exec gate, the last thing before root is
+// asked; then StartRootfsWorker at g's memory.max. Root's answers given
+// before systemctl start are refusals: the launch file goes and the
+// listener closes. Any other failure, or no invocation, may have started
+// the unit: a handle comes back with the error and the files stay, for
+// the caller's RootfsWorkerGone.
+func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route, name string, g Gen, web Proc) (Proc, error) {
+	if !rt.Rootfs() {
+		return nil, refuseRootfs(fmt.Errorf("%s: a worker runs only on a rootfs instance", rt.Host))
+	}
+	if !release.ValidWorkerName(name) {
+		return nil, refuseRootfs(fmt.Errorf("%s: %q is not a worker name", rt.Host, name))
+	}
+	var genEnv map[string]string
+	if le, ok := web.(launchEnvProc); ok {
+		genEnv = le.LaunchEnv()
+	}
+	if genEnv == nil {
+		return nil, refuseRootfs(fmt.Errorf("%s: worker %s: its web generation kept no launch environment", rt.Host, name))
+	}
+	haveControl := false
+	if up, ok := web.(*unitProc); ok && up.ctl != nil {
+		haveControl = true
+	}
+	if err := b.rootfsGates(ctx, rt); err != nil {
+		return nil, err
+	}
+	rc, err := b.rootfsControl()
+	if err != nil {
+		return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, err))
+	}
+	id, err := stagedIdentityOf(g)
+	if err != nil {
+		return nil, refuseRootfs(fmt.Errorf("%s: worker %s: %w", rt.Host, name, err))
+	}
+	if err := release.VerifyStaged(id); err != nil {
+		return nil, fmt.Errorf("%s: worker %s not started on %s: %w", rt.Host, name, id.Version, err)
+	}
+	img, err := b.rootfsImage(rt, id)
+	if err != nil {
+		return nil, err
+	}
+	img.Process = name
+	p, logs, err := b.prepareWorker(rt, name)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (Proc, error) {
+		_ = os.Remove(filepath.Join(p.dataDir, instancectl.WorkerLaunchFileName(name)))
+		logs.Close()
+		return nil, err
+	}
+	env := rootfsLaunchEnv(b.rootfsWorkerVars(rt, g, p.dbPath, genEnv, haveControl))
+	if err := b.writeRootfsWorkerLaunch(p, rt.Host, name, env); err != nil {
+		return fail(err)
+	}
+	// The caller's exec gate, right before root is asked: a refusal starts
+	// nothing.
+	if err := runExecGate(ctx); err != nil {
+		return fail(err)
+	}
+	unit := rootfsUnitFor(rt, instancectl.RoleWorker, 0, name)
+	inv, err := rc.StartRootfsWorker(ctx, rt.Host, name, g.Tier.MemoryMax, img)
+	if errors.Is(err, instancectl.ErrStagedImage) || errors.Is(err, instancectl.ErrStartRefused) {
+		// Answered before systemctl start: nothing of the build ran
+		// (INV-4).
+		return fail(refuseRootfs(fmt.Errorf("%s: start %s: %w", rt.Host, unit, err)))
+	}
+	if err != nil || inv == "" {
+		if err == nil {
+			err = exitedUnobserved{unit: unit}
+		}
+		// The request may have reached systemd: the unit may run, so its
+		// files and listener stay with a handle the caller proves gone.
+		log.Printf("activator: %s: start of %s (worker %s of build %s) failed, it may have begun: %v", rt.Host, unit, name, id.Version, err)
+		up, perr := b.newRootfsWorkerProc(rt, name, p, inv, logs)
+		if perr != nil {
+			return nil, markStartUncertain(fmt.Errorf("%s: start %s: %w; %v", rt.Host, unit, err, perr))
+		}
+		return up, markStartUncertain(fmt.Errorf("%s: start %s: %w", rt.Host, unit, err))
+	}
+	log.Printf("activator: %s: started %s (worker %s of build %s) memory.max=%d", rt.Host, unit, name, id.Version, g.Tier.MemoryMax)
+	up, err := b.newRootfsWorkerProc(rt, name, p, inv, logs)
+	if err != nil {
+		return nil, markStartUncertain(err)
+	}
+	return up, nil
+}
+
+// RootfsWorkerGone implements RootfsWorkerBackend: root stops the worker
+// unit (kill=false: root kills only a generation) on DeadlineControl, then
+// the agent reads the unit's cgroup (unitEvents) until it is empty or
+// roleEmptyBound passes. Neither bound is the caller's: a cancelled caller
+// still gets its answer. Every StopRootfs error is unproven (root's
+// ErrGenUnproven for a stop it could not prove or a start or removal in
+// flight, a 502, a transport failure), and so is a group still populated.
+// Only nil from both is the proof, and only a caller holding it removes
+// the worker's files (removeRootfsWorkerFiles).
+func (b *ExecBackend) RootfsWorkerGone(ctx context.Context, rt registry.Route, name string) error {
+	if !rt.Rootfs() {
+		return refuseRootfs(fmt.Errorf("%s: a worker runs only on a rootfs instance", rt.Host))
+	}
+	unit := rootfsUnitFor(rt, instancectl.RoleWorker, 0, name)
+	if unit == "" {
+		return fmt.Errorf("%s: %q is not a worker name", rt.Host, name)
+	}
+	rc, err := b.rootfsControl()
+	if err != nil {
+		return fmt.Errorf("%s: %w", rt.Host, err)
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
+	err = rc.StopRootfs(sctx, rt.Host, instancectl.RoleWorker, 0, name, false)
+	cancel()
+	if err != nil {
+		log.Printf("activator: %s: stop %s: %v", rt.Host, unit, err)
+		return fmt.Errorf("%s: stop %s: %w", rt.Host, unit, err)
+	}
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), roleEmptyBound)
+	defer wcancel()
+	if err := b.waitUnitCgroupEmpty(wctx, rt, unit); err != nil {
+		log.Printf("activator: %s: %s after its stop: %v", rt.Host, unit, err)
+		return fmt.Errorf("%s: %s after its stop: %w", rt.Host, unit, err)
+	}
+	return nil
+}
+
+// removeRootfsWorkerFiles removes what the agent wrote for the named
+// worker: its launch file in the instance directory and every exit record
+// of it in the run directory, with os.Remove (which never follows the
+// final component). Another worker's and every generation's files stay.
+// It is called only by a caller holding RootfsWorkerGone's nil (INV-2).
+func (b *ExecBackend) removeRootfsWorkerFiles(rt registry.Route, name string) {
+	p := b.pathsFor(rt)
+	if !rt.Rootfs() || p.layout != LayoutNested || !release.ValidWorkerName(name) {
+		return
+	}
+	_ = os.Remove(filepath.Join(p.dataDir, instancectl.WorkerLaunchFileName(name)))
+	entries, err := os.ReadDir(p.runDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), instancectl.WorkerExitPrefix(name)) {
+			_ = os.Remove(filepath.Join(p.runDir, e.Name()))
+		}
+	}
 }

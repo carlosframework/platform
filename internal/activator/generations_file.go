@@ -176,7 +176,8 @@ func (a *Service) generationsSnapshotLocked() release.Generations {
 //     stored, so both are on disk before either execs;
 //   - a socketless attempt's build and fallback (Task 11);
 //   - the generation every run not yet proven settled was admitted
-//     against (merge ruling M2).
+//     against (merge ruling M2);
+//   - every rootfs worker's build, and every stray's (Group W).
 //
 // The plan's builds stay listed while the entry lives, as e.plan does
 // (afterWake reads it after the wake): a few more pins than the processes
@@ -215,6 +216,15 @@ func (a *Service) entryGenerationsLocked(e *actEntry, add func(release.StagedIde
 	// own process once a swap retires it.
 	for _, h := range cmdHoldsLocked(e) {
 		gen(h.gen)
+	}
+	// A rootfs worker's build, its own identity (W1.19): from its start's
+	// registration, before root is asked, while it runs, and while it is a
+	// stray, whatever happened to its generation since.
+	for _, wk := range e.rootfsWorkers {
+		add(wk.build)
+	}
+	for _, wk := range e.strayRootfsWorkers {
+		add(wk.build)
 	}
 }
 

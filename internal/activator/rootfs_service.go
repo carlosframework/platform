@@ -658,10 +658,11 @@ func (a *Service) residentOrderLocked(routes []registry.Route) []registry.Route 
 //     sweep's crash arm stops one (StopExited), so a crash is seen within
 //     residentPoll rather than the sweep's 30 s. A resident with no lease
 //     watch (its replica has no lease signal), awake or stopping, whose
-//     replica reports its lease lost has its generations killed once and
-//     its stop begun (residentLeaseLostLocked): the second line under the
-//     watch installProcLocked installs. Then superviseRootfsLocked for
-//     every other awake rootfs entry.
+//     replica reports its lease lost has its generations killed once, its
+//     workers stopped (stopRootfsWorkersAtLoss) and its stop begun
+//     (residentLeaseLostLocked): the second line under the watch
+//     installProcLocked installs. Then superviseRootfsLocked (the
+//     workers, Group W) for every other awake rootfs entry.
 //  3. A host no longer listed is forgotten. Each listed row, from just
 //     after the last host reserved (residentOrderLocked), not held
 //     (residentHeldLocked), not starting, not waiting (residentWaitingLocked),
@@ -695,6 +696,7 @@ func (a *Service) rootfsTick() {
 				e.ownerKilled = true
 				if gens := a.residentLeaseLostLocked(e, err); gens != nil {
 					go a.killResidentGens(e.route, gens)
+					go a.stopRootfsWorkersAtLoss(e) // [pf W1.10]
 				}
 				continue
 			}
@@ -921,12 +923,24 @@ func (a *Service) residentLeaseShort(e *actEntry, left time.Duration) {
 
 // residentLeaseLost is the loss itself: e is stopped if it is still awake,
 // and every generation it has is killed and proven gone, off a.mu.
+//
+// Its workers are stopped at the same moment, beside the kills and
+// without waiting for the entry's stop [pf W1.10]: root kills only a
+// generation, so each is stopped and proven gone (stopRootfsWorkersAtLoss).
 func (a *Service) residentLeaseLost(e *actEntry, err error) {
 	a.mu.Lock()
 	gens := a.residentLeaseLostLocked(e, err)
+	rt := e.route
 	a.mu.Unlock()
 	if gens != nil {
-		a.killResidentGens(e.route, gens)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.stopRootfsWorkersAtLoss(e)
+		}()
+		a.killResidentGens(rt, gens)
+		wg.Wait()
 	}
 }
 
@@ -984,10 +998,6 @@ func (a *Service) killResidentGens(rt registry.Route, gens []uint64) {
 	}
 	wg.Wait()
 }
-
-// superviseRootfsLocked is the resident tick's supervision hook for an awake
-// rootfs entry. A no-op in group A; W1 fills it with worker supervision.
-func (a *Service) superviseRootfsLocked(e *actEntry) {}
 
 // noteResidentWakeLocked is a wake's outcome for residency, in wake's final
 // critical section. A proactive wake (e.resident) gives back its

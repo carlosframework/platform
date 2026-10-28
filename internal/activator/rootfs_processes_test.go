@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"maps"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -298,9 +300,10 @@ func onlyWebAsked(t *testing.T, ctl *stagedRootfsCtl) {
 	}
 }
 
-// D8, as Group R leaves it: the workers a build declares are logged and
-// not run; its release process is run by every wake and swap site (R1 to
-// R3), so the hook no longer logs it [pf R1.17]. Here the release is the
+// D8, as Groups R and W leave it: the workers a build declares are run
+// (W1 at a wake, W2 at an overlap swap's handover; the tick starts both)
+// and D8's workers line is gone; its release process is run by every wake
+// and swap site (R1 to R3), so no line names it either [pf R1.17, W2.5]. Here the release is the
 // row's good build's, not due, so nothing of it runs either. Not
 // parallel: it captures the standard logger.
 func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
@@ -321,9 +324,47 @@ func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
 		done()
 		evs.wait(t, GenHealthy)
 		onlyStart(t, ctl, next)
-		onlyWebAsked(t, ctl)
-		if n := logs.count(workersLine(rt.Host, "v2", "jobs, mailer")); n != 1 {
-			t.Errorf("the workers line was logged %d times, want once; logs:\n%s", n, logs)
+		// Group W (W1.12; Paul's ruling, W1 round 2): the wake starts no
+		// worker; the tick's first pass on the awake entry starts the
+		// declared workers, through root's worker start, and D8's workers
+		// line is no longer logged. No command, no binary start, and
+		// root's images are web's, then the two workers' (in either
+		// order: the tick starts them side by side).
+		noCallStarts(t, ctl.fakeControl, "start-rootfs-worker")
+		a.rootfsTick()
+		waitFor(t, "the tick's worker starts", func() bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			e := a.entries[rt.Host]
+			if e == nil {
+				return false
+			}
+			for _, wk := range e.rootfsWorkers {
+				if wk.starting || wk.proc == nil {
+					return false
+				}
+			}
+			return len(e.rootfsWorkers) == 2
+		})
+		noBinaryStart(t, ctl)
+		noCallStarts(t, ctl.fakeControl, "cmd-rootfs")
+		for _, w := range []string{"jobs", "mailer"} {
+			ctl.mustHaveCallPrefix(t, "start-rootfs-worker "+lb.rt.Host+" "+w+" ")
+		}
+		ctl.fakeControl.mu.Lock()
+		var procs []string
+		for _, img := range ctl.fakeControl.rootfsImages {
+			procs = append(procs, img.Process)
+		}
+		ctl.fakeControl.mu.Unlock()
+		if len(procs) > 1 {
+			slices.Sort(procs[1:]) // the tick starts the workers side by side
+		}
+		if want := []string{release.ProcessWeb, "jobs", "mailer"}; !slices.Equal(procs, want) {
+			t.Errorf("root's images ran %v, want %v", procs, want)
+		}
+		if n := logs.count(workersLine(rt.Host, "v2", "jobs, mailer")) + logs.matching(rt.Host, "does not run workers yet"); n != 0 {
+			t.Errorf("the workers line was logged %d times, want none; logs:\n%s", n, logs)
 		}
 		noReleaseLine(t, logs, rt.Host)
 		if !entryAwake(a, rt.Host) {
@@ -332,26 +373,65 @@ func TestDeclaredProcessesAreLoggedNotRun(t *testing.T) {
 	})
 	t.Run("swap", func(t *testing.T) {
 		logs := captureLogLines(t)
-		f, lb, ctl, at := rootfsSwapFixture(t, ModeOverlap)
-		// v2's manifest, the image the attempt names, declares jobs and
-		// release for this box; v2 is the row's good build, so its release
-		// is not due.
-		writeDeclaredManifest(t, lb.eb, "v2", at.Digest, declaredProcs(), nil)
-		f.a.mu.Lock()
-		f.a.entries[f.host].route.GoodVersion, f.a.entries[f.host].route.GoodDigest = "v2", at.Digest
-		f.a.mu.Unlock()
-		ctl.setServe(serveVersions(t, lb.eb, lb.rt, 0, "v2"))
+		// Group W (W2, with Paul's ruling): the incumbent (a staged
+		// rootfs v1) runs jobs; v2, the attempt's build, declares jobs
+		// and release, and is the row's good build, so its release is not
+		// due. Step 8 stops and proves v1's jobs before it registers
+		// v2's, launches nothing, and the next tick starts v2's jobs.
+		f, lb, ctl, at := rootfsWorkerFixture(t, declaredProcs(), declaredProcs())
+		g1 := f.incumbent.N
+		var regMu sync.Mutex
+		var atStop []string
+		ctl.fakeControl.stopHook = func(_ string, role instancectl.Role) {
+			if role == instancectl.RoleWorker {
+				reg := registered(f.a, f.host)
+				regMu.Lock()
+				atStop = append(atStop, reg...)
+				regMu.Unlock()
+			}
+		}
+		before := len(ctl.callList())
 		res := f.a.Swap(context.Background(), at, f.newest)
 		if res.Outcome != SwapDone {
 			t.Fatalf("Swap = %+v, want done; calls:\n%s", res, ctl.joined())
 		}
 		onlyStart(t, ctl, release.StagedIdentity{Version: "v2", StagedPath: at.StagedPath, Digest: at.Digest})
-		onlyWebAsked(t, ctl)
 		if g, _ := f.a.genStateForTest(f.host); g.Build != "v2" {
 			t.Fatalf("serving %+v, want v2", g)
 		}
-		if n := logs.count(workersLine(f.host, "v2", "jobs")); n != 1 {
-			t.Errorf("the workers line was logged %d times, want once; logs:\n%s", n, logs)
+		calls := ctl.callList()[before:]
+		if slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "start-rootfs-worker ") }) {
+			t.Fatalf("the swap launched a worker; the tick alone starts them; calls:\n%s", strings.Join(calls, "\n"))
+		}
+		if !slices.Contains(calls, "stop-rootfs "+lb.rt.Host+" role=worker gen=0 worker=jobs kill=false") {
+			t.Fatalf("v1's jobs was not stopped; calls:\n%s", strings.Join(calls, "\n"))
+		}
+		regMu.Lock()
+		stopSaw := slices.Clone(atStop)
+		regMu.Unlock()
+		// Root is asked twice per proof (the stop, then the handle's own
+		// listener close); each time only v1's jobs is registered.
+		want := fmt.Sprintf("jobs gen%d started", g1)
+		if len(stopSaw) == 0 || slices.ContainsFunc(stopSaw, func(r string) bool { return r != want }) {
+			t.Errorf("at v1's jobs' stop the entry had %v registered, want %q alone: the new set registered before the old was proven", stopSaw, want)
+		}
+		if got, want := registered(f.a, f.host), []string{fmt.Sprintf("jobs gen%d pending", res.Gen.N)}; !slices.Equal(got, want) {
+			t.Fatalf("registered %v after the swap, want %v", got, want)
+		}
+		if s := strayNames(f.a, f.host); len(s) != 0 {
+			t.Fatalf("strays %v: v1's jobs was not proven", s)
+		}
+		tickWorkers(t, f.a, f.host)
+		calls = ctl.callList()[before:]
+		if !slices.ContainsFunc(calls, func(c string) bool {
+			return strings.HasPrefix(c, "start-rootfs-worker "+lb.rt.Host+" jobs ") && strings.HasSuffix(c, "process=jobs version=v2")
+		}) {
+			t.Fatalf("the tick did not start v2's jobs; calls:\n%s", strings.Join(calls, "\n"))
+		}
+		noBinaryStart(t, ctl)
+		noCallStarts(t, ctl.fakeControl, "cmd-rootfs")
+		if n := logs.count(workersLine(f.host, "v2", "jobs")) + logs.matching(f.host, "does not run workers yet"); n != 0 {
+			t.Errorf("the workers line was logged %d times, want none; logs:\n%s", n, logs)
 		}
 		noReleaseLine(t, logs, f.host)
 	})
@@ -433,19 +513,26 @@ func TestProcessesThroughTheProductionBackend(t *testing.T) {
 		t.Errorf("a unit-backed row: %v, want errNoRootfsControl", err)
 	}
 
-	// The hook reads through the same seam.
+	// The workers' registration (a wake's or a swap's handover) reads
+	// through the same seam. An entry that is not the host's registers
+	// nothing, so only the read and its diagnostics run. A readable
+	// declaration logs no line (D8's workers line is gone).
 	g := Gen{N: 3, Build: id.Version, StagedPath: id.StagedPath, Digest: id.Digest}
-	a.rootfsProcessesHook(context.Background(), nil, rt, g)
-	if n := logs.count(workersLine(rt.Host, "v2", "jobs")); n != 1 {
-		t.Errorf("the workers line through the production backend: %d, want 1; logs:\n%s", n, logs)
+	declare := func(rt registry.Route, g Gen) {
+		a.registerRootfsWorkers(&actEntry{host: rt.Host}, rt, g, func() bool { return true })
+	}
+	quiet := logs.matching(rt.Host)
+	declare(rt, g)
+	if n := logs.count(workersLine(rt.Host, "v2", "jobs")) + logs.matching(rt.Host) - quiet; n != 0 {
+		t.Errorf("a readable declaration through the production backend logged %d lines; logs:\n%s", n, logs)
 	}
 	noReleaseLine(t, logs, rt.Host)
-	a.rootfsProcessesHook(context.Background(), nil, unit, g)
+	declare(unit, g)
 	if n := logs.matching("activator: "+rt.Host+": build v2", "declared processes", "rootfs"); n != 1 {
 		t.Errorf("a unit-backed row's refused read: %d lines, want 1; logs:\n%s", n, logs)
 	}
 	// A partial generation is refused before any read, and logs once.
-	a.rootfsProcessesHook(context.Background(), nil, rt, Gen{N: 4, Build: "v2"})
+	declare(rt, Gen{N: 4, Build: "v2"})
 	if n := logs.matching("activator: "+rt.Host+": build v2", "declared processes", "names no staged image"); n != 1 {
 		t.Errorf("a partial generation's refused read: %d lines, want 1; logs:\n%s", n, logs)
 	}
@@ -453,7 +540,7 @@ func TestProcessesThroughTheProductionBackend(t *testing.T) {
 	bin := rt
 	bin.Runtime = ""
 	before := logs.matching(rt.Host)
-	a.rootfsProcessesHook(context.Background(), nil, bin, g)
+	declare(bin, g)
 	if n := logs.matching(rt.Host); n != before {
 		t.Errorf("a binary row logged; logs:\n%s", logs)
 	}

@@ -29,3 +29,14 @@ func (b *ExecBackend) rootfsCmdVars(rt registry.Route, fileEnv map[string]string
 func (b *ExecBackend) rootfsReleaseVars(rt registry.Route, fileEnv map[string]string, dbPath string) map[string]string {
 	return withoutVars(b.rootfsCmdVars(rt, fileEnv, dbPath, "", ""), "CARLOS_RUN_ID", "CARLOS_RUN_DIR")
 }
+
+// rootfsWorkerVars is a rootfs worker's environment (Group W, D1): the
+// file environment genEnv its web generation g launched with (that
+// handle's LaunchEnv), the agent-owned variables as web got them, with
+// g's control socket only when web's listener bound (haveControl), then
+// rootfsVars with the row's canonical socket and dbPath. So a worker's
+// launch file is web's, CARLOS_SOCKET aside: a worker serves nothing, and
+// names the instance's socket, never a generation's.
+func (b *ExecBackend) rootfsWorkerVars(rt registry.Route, g Gen, dbPath string, genEnv map[string]string, haveControl bool) map[string]string {
+	return rootfsVars(b.agentOwnedVars(rt, g.Control, genEnv, haveControl), rt.Socket, dbPath)
+}

@@ -191,6 +191,54 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 	return p, ctl, logs, env, keyLayer, nil
 }
 
+// prepareWorker is prepare for a rootfs worker (rootfs apps Plan 3, W1):
+// the instance's two directories and the log socket's, this worker's
+// stale exit records cleared, and its log listener bound where root's
+// WorkerDropIn points StandardOutput= (workerLogSocket). It reads no env
+// file: a worker's environment is its web generation's launch environment
+// (LaunchRootfsWorker), never the sidecar's file prepareKeyedAt's default
+// arm reads. It binds no control listener (the web generation holds the
+// instance's) and asks no replica gate (a rootfs record is never a
+// replica). Another worker's and every generation's records are kept.
+func (b *ExecBackend) prepareWorker(rt registry.Route, name string) (instancePaths, *logListener, error) {
+	p := b.pathsFor(rt)
+	if !release.ValidWorkerName(name) {
+		return p, nil, fmt.Errorf("%s: %q is not a worker name", rt.Host, name)
+	}
+	if err := os.MkdirAll(p.dataDir, 0o700); err != nil {
+		return p, nil, err
+	}
+	if err := os.MkdirAll(p.runDir, 0o750|os.ModeSetgid); err != nil {
+		return p, nil, err
+	}
+	sock := b.workerLogSocket(rt.Host, name)
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		return p, nil, err
+	}
+	if entries, err := os.ReadDir(p.runDir); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), instancectl.WorkerExitPrefix(name)) {
+				_ = os.Remove(filepath.Join(p.runDir, e.Name()))
+			}
+		}
+	}
+	logs, err := listenLogs(sock, b.logEmitter(rt))
+	if err != nil {
+		return p, nil, fmt.Errorf("log listener for %s worker %s: %w", rt.Host, name, err)
+	}
+	return p, logs, nil
+}
+
+// workerLogSocket is a worker's log socket, honouring the test override
+// of the run directory (RunDirOverride) as logSocketFor does; otherwise
+// root's WorkerLogSocket, the path WorkerDropIn names.
+func (b *ExecBackend) workerLogSocket(host, name string) string {
+	if b.RunDirOverride != "" {
+		return filepath.Join(b.RunDirOverride, "logs", instancectl.WorkerKey(host, name)+".worker.sock")
+	}
+	return instancectl.WorkerLogSocket(host, name)
+}
+
 // exitPrefix is the exit records prepare clears before a start: this
 // role's for the original templates, this generation's alone otherwise.
 // A sibling generation's record is never touched (zero-downtime spec
@@ -295,16 +343,29 @@ func (b *ExecBackend) writeRootfsLaunchFor(p instancePaths, role instancectl.Rol
 		Runtime: registry.RuntimeRootfsV1, Process: process, Env: env})
 }
 
+// writeRootfsWorkerLaunch is writeRootfsLaunchFor for the named worker:
+// launch.worker.<name>.json, the worker's process and env, no argv.
+func (b *ExecBackend) writeRootfsWorkerLaunch(p instancePaths, host, name string, env []string) error {
+	return writeLaunchNamed(p, instancectl.WorkerLaunchFileName(name), instancectl.Launch{Schema: instancectl.LaunchSchemaRootfs, Host: host,
+		Runtime: registry.RuntimeRootfsV1, Process: name, Env: env})
+}
+
 // writeLaunchFile is both shapes' atomic write, under the role's or the
 // generation's launch file name.
 func writeLaunchFile(p instancePaths, role instancectl.Role, gen uint64, l instancectl.Launch) error {
-	raw, err := json.MarshalIndent(l, "", "  ")
-	if err != nil {
-		return err
-	}
 	name := instancectl.LaunchFileName(role)
 	if gen != 0 {
 		name = instancectl.GenLaunchFileName(gen)
+	}
+	return writeLaunchNamed(p, name, l)
+}
+
+// writeLaunchNamed is the atomic write of a launch file named name in the
+// instance directory.
+func writeLaunchNamed(p instancePaths, name string, l instancectl.Launch) error {
+	raw, err := json.MarshalIndent(l, "", "  ")
+	if err != nil {
+		return err
 	}
 	return instancefs.WriteAtomic(p.dataDir, name, append(raw, '\n'), 0o600)
 }
