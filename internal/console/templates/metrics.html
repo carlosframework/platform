@@ -54,16 +54,18 @@
 {{end}}
 <section co-section aria-labelledby="console-speed">
 <div rst-box-head><h2 id="console-speed">Console speed</h2></div>
-<p co-note>How long the console took to send the first byte of each page over its last 2,048 requests. Pages should answer within 150 ms.</p>
+<p co-note>This page shows the time to first byte for page requests among the last 2,048 measured requests. Warm requests make no S3 or box requests before the first byte. They use memory and the console database and have a 150 ms budget. Cold requests make at least one S3 or box request before the first byte and have a 500 ms budget.</p>
 {{if .ConsoleSpeed}}
 <div rst-card class="co-table-wrap">
 <table co-table>
-  <tr><th>Route</th><th co-m-hide>Requests</th><th>Over 150 ms</th><th co-m-hide>p50</th><th>p95</th><th co-m-hide>S3 requests</th></tr>
+  <tr><th>Route</th><th co-m-hide>Warm</th><th>Over 150 ms</th><th co-m-hide>Cold</th><th>Over 500 ms</th><th co-m-hide>p50</th><th>p95</th><th co-m-hide>S3 requests</th></tr>
   {{range .ConsoleSpeed}}
   <tr>
     <td>{{.Route}}</td>
-    <td co-m-hide>{{.Requests}}</td>
-    <td>{{.Over}}</td>
+    <td co-m-hide>{{.Warm}}</td>
+    <td>{{.WarmOver}}</td>
+    <td co-m-hide>{{.Cold}}</td>
+    <td>{{.ColdOver}}</td>
     <td co-m-hide>{{.P50}}</td>
     <td>{{.P95}}</td>
     <td co-m-hide>{{.S3}}</td>
@@ -72,6 +74,25 @@
 </table>
 </div>
 {{else}}{{template "op_empty" (opEmpty "" "No requests measured since the console started.")}}{{end}}
-<p co-note>The console has made {{.ConsoleS3Background}} S3 requests that no page request caused since it started.</p>
+<div rst-box-head><h2 id="console-changes">Changes</h2></div>
+<p co-note>Each change is timed from when the console has read the whole request to its first byte. Upload time does not count. The budget is 500 ms.</p>
+{{if .ConsoleChanges}}
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Route</th><th co-m-hide>Requests</th><th>Over 500 ms</th><th co-m-hide>p50</th><th>p95</th><th co-m-hide>S3 requests</th></tr>
+  {{range .ConsoleChanges}}
+  <tr>
+    <td>{{.Route}}</td>
+    <td co-m-hide>{{.Requests}}</td>
+    <td>{{.WriteOver}}</td>
+    <td co-m-hide>{{.P50}}</td>
+    <td>{{.P95}}</td>
+    <td co-m-hide>{{.S3}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}{{template "op_empty" (opEmpty "" "No changes measured since the console started.")}}{{end}}
+<p co-note>The console has made {{.ConsoleS3Background}} S3 requests since it started outside page requests and background jobs.</p>
 </section>
 {{template "op_bottom" .}}{{end}}

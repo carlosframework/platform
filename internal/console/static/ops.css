@@ -25,7 +25,7 @@
 [co-cols="people"]   { --rst-cols: minmax(12rem, 2fr) minmax(8rem, 1fr) 7rem 7rem; }
 [co-cols="activity"] { --rst-cols: 6rem minmax(10rem, 1.2fr) minmax(12rem, 2fr) minmax(7rem, 1fr); }
 [co-cols="boxes"]    { --rst-cols: minmax(8rem, 1fr) 7rem 6rem minmax(9rem, 1.4fr) 8rem; }
-[co-cols="jobs"]     { --rst-cols: minmax(10rem, 1.5fr) 9rem 8rem minmax(10rem, 2fr); }
+[co-cols="jobs"]     { --rst-cols: minmax(10rem, 1.5fr) 9rem 8rem 7rem 6rem minmax(10rem, 2fr); }
 [co-cols="persons"]  { --rst-cols: minmax(12rem, 2fr) 7rem 7rem 6rem; }
 [co-cols="accounts"] { --rst-cols: minmax(10rem, 2fr) 7rem minmax(6rem, 1fr) 5rem 6rem; }
 [co-cols="feed"]     { --rst-cols: 6rem minmax(10rem, 1.2fr) minmax(7rem, 1fr) minmax(12rem, 2fr) minmax(7rem, 1fr); }
@@ -52,6 +52,22 @@
   [co-cols="personaccts"] > [rst-lrow] > :nth-child(n+3),
   [co-cols="boxes"] > [rst-lrow] > :nth-child(n+3),
   [co-cols="jobs"] > [rst-lrow] > :nth-child(n+3) { display: none; }
+}
+
+/* The jobs list is six columns, about 56rem with Rastrillo's gaps and
+   padding: wider than the main column beside the 15rem rail on a 1,024 px
+   window. So the card is a size container, and when it is narrower than
+   that (and the window is wider than a phone, whose two-cell rule above
+   applies), each row keeps its five short cells on one line and the note
+   takes a line of its own under them, or none when it is empty. */
+[co-cols="jobs"] { container-type: inline-size; }
+@media (min-width: 801px) {
+  @container (max-width: 56rem) {
+    [co-cols="jobs"] > [rst-lrow] { grid-template-columns: minmax(8rem, 1fr) 8rem 6.5rem 5.5rem 6.5rem; }
+    [co-cols="jobs"] > [rst-lrow] > :nth-child(6) { grid-column: 1 / -1; }
+    [co-cols="jobs"] > [rst-lrow] > :nth-child(6):empty,
+    [co-cols="jobs"] > [rst-lrow="head"] > :nth-child(6) { display: none; }
+  }
 }
 
 /* A page's view switch under a stats band: the band has no margin of its

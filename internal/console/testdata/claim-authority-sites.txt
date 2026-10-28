@@ -4,7 +4,7 @@
 ../../cmd/console/main.go|serve|lease.NewVersionedS3(context.Background(), buckets)
 ../../cmd/console/main.go|serve|release.NewS3StoreIn(context.Background(), dbBucket, dbRegion)
 ../../cmd/console/main.go|serve|mail.NewAWSProvisioner(ctx, region, mailBoundary)
-../../cmd/console/main.go|storeBackend|objstore.NewAWSProvisioner(context.Background(), region, endpoint, boundary)
+../../cmd/console/main.go|storeBackend|objstore.NewAWSProvisionerWith(context.Background(), region, endpoint, boundary, console.TimeS3HTTP(rec))
 ../../cmd/console/main.go|storeScannerFor|objstore.NewClamAVScanner(context.Background(), d.Region, d.Endpoint, addr, maxBytes, signer)
 ../hostops/app_mutation_runner.go|RunAppMutation|b.control.BeginExclusive(ctx, account, app, a.Value.AppID, AppOperation{ID: id, Kind: OpAppMutation, AppID: a.Value.AppID, Phase: "issued", Intent: intent}, owner)
 ../hostops/ingest.go|RecoverIngest|w.RecoverSQLTransaction(ctx, account, app, appID, e.ID, local)

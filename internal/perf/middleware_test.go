@@ -405,57 +405,233 @@ func (m *manualClock) advance(d time.Duration) {
 
 // TestOverBudgetIsJudgedOnFirstByte: not acceptance. The clock is moved
 // by hand inside the handlers, so the first-byte and total times are
-// exact and nothing waits on a real sleep.
+// exact and nothing waits on a real sleep. A warm read is judged at
+// WarmBudget on its first byte, however long its body then runs.
 func TestOverBudgetIsJudgedOnFirstByte(t *testing.T) {
 	clk := newManualClock()
-	opts := perf.Options{Budget: 20 * time.Millisecond}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "first")
 		w.(http.Flusher).Flush()
-		clk.advance(50 * time.Millisecond)
+		clk.advance(900 * time.Millisecond)
 		io.WriteString(w, "rest")
 	})
 	mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {
-		clk.advance(50 * time.Millisecond)
-		io.WriteString(w, "late")
-	})
-	mux.HandleFunc("POST /slow", func(w http.ResponseWriter, r *http.Request) {
-		clk.advance(50 * time.Millisecond)
+		clk.advance(151 * time.Millisecond)
 		io.WriteString(w, "late")
 	})
 
 	var a perf.Recorder
 	perf.SetClock(&a, clk.now)
-	_, ss := serve(t, &a, opts, mux, "GET", "/stream")
-	if s := only(t, ss); s.Over || s.Budget != 20 || s.TTFB != 0 || s.Total != 50 {
-		t.Fatalf("stream sample = %+v, want not over, budget 20, ttfb 0, total 50", s)
+	_, ss := serve(t, &a, perf.Options{}, mux, "GET", "/stream")
+	if s := only(t, ss); s.Over || s.Class != perf.ClassWarm || s.Budget != 150 || s.TTFB != 0 || s.Total != 900 {
+		t.Fatalf("stream sample = %+v, want warm, not over, budget 150, ttfb 0, total 900", s)
 	}
 	var b perf.Recorder
 	perf.SetClock(&b, clk.now)
-	_, ss = serve(t, &b, opts, mux, "GET", "/slow")
-	if s := only(t, ss); !s.Over || s.TTFB != 50 {
-		t.Fatalf("slow GET sample = %+v, want over with ttfb 50", s)
-	}
-	var p perf.Recorder
-	perf.SetClock(&p, clk.now)
-	_, ss = serve(t, &p, opts, mux, "POST", "/slow")
-	if s := only(t, ss); s.Over || s.Budget != 0 || s.TTFB != 50 {
-		t.Fatalf("POST sample = %+v, want ttfb 50, not over and budget 0", s)
+	_, ss = serve(t, &b, perf.Options{}, mux, "GET", "/slow")
+	if s := only(t, ss); !s.Over || s.Class != perf.ClassWarm || s.TTFB != 151 || s.Latency != 151 {
+		t.Fatalf("slow GET sample = %+v, want warm and over with ttfb 151", s)
 	}
 }
 
-// TestDefaultBudgetAppliesToReads: not acceptance. A zero Budget is
-// DefaultBudget, for GET and HEAD alike.
-func TestDefaultBudgetAppliesToReads(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/x", func(w http.ResponseWriter, r *http.Request) {})
-	for _, m := range []string{"GET", "HEAD"} {
-		var c perf.Recorder
-		_, ss := serve(t, &c, perf.Options{}, mux, m, "/x")
-		if s := only(t, ss); s.Budget != float64(perf.DefaultBudget/time.Millisecond) || s.Method != m {
-			t.Fatalf("%s sample = %+v, want budget %v", m, s, perf.DefaultBudget)
+// TestColdReadsHaveTheColdBudget: not acceptance. A read that made an
+// outbound call before its first byte is cold and judged at ColdBudget;
+// one whose only call came after the first byte was served from memory
+// and stays warm.
+func TestColdReadsHaveTheColdBudget(t *testing.T) {
+	clk := newManualClock()
+	var c perf.Recorder
+	perf.SetClock(&c, clk.now)
+	call := func(r *http.Request) {
+		req, _ := http.NewRequestWithContext(r.Context(), "GET", "http://store.example.com/k", nil)
+		resp, err := perf.TimeDoer(answering{}, "s3", &c).Do(req)
+		if err != nil {
+			t.Fatal(err)
 		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	took := map[string]time.Duration{"/cold-in": 499 * time.Millisecond, "/cold-over": 501 * time.Millisecond, "/after": 200 * time.Millisecond}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /cold-in", func(w http.ResponseWriter, r *http.Request) {
+		call(r)
+		clk.advance(took[r.URL.Path])
+		io.WriteString(w, "ok")
+	})
+	mux.HandleFunc("GET /cold-over", func(w http.ResponseWriter, r *http.Request) {
+		call(r)
+		clk.advance(took[r.URL.Path])
+		io.WriteString(w, "ok")
+	})
+	mux.HandleFunc("HEAD /after", func(w http.ResponseWriter, r *http.Request) {
+		clk.advance(took[r.URL.Path])
+		w.WriteHeader(http.StatusOK)
+		call(r)
+	})
+	for _, tc := range []struct {
+		method, path, class string
+		budget              float64
+		over                bool
+	}{
+		{"GET", "/cold-in", perf.ClassCold, 500, false},
+		{"GET", "/cold-over", perf.ClassCold, 500, true},
+		{"HEAD", "/after", perf.ClassWarm, 150, true},
+	} {
+		c := perf.Recorder{}
+		perf.SetClock(&c, clk.now)
+		_, ss := serve(t, &c, perf.Options{}, mux, tc.method, tc.path)
+		s := only(t, ss)
+		if s.Class != tc.class || s.Budget != tc.budget || s.Over != tc.over || s.Calls["s3"] != 1 {
+			t.Errorf("%s %s sample = %+v, want class %s, budget %v, over %v and one s3 call", tc.method, tc.path, s, tc.class, tc.budget, tc.over)
+		}
+	}
+}
+
+// slowBody is a request body whose reads move the clock: an upload
+// arriving slowly.
+type slowBody struct {
+	r    io.Reader
+	clk  *manualClock
+	each time.Duration
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	b.clk.advance(b.each)
+	if len(p) > 4 {
+		p = p[:4]
+	}
+	return b.r.Read(p)
+}
+
+// TestWritesAreJudgedFromTheBodyRead: not acceptance. A write's budget
+// runs from the read that finished its body to its first byte, so a slow
+// upload is not the console's latency. The body is finished by EOF, or
+// by reading as many bytes as Content-Length declared (a JSON decoder
+// stops there without asking for EOF), else by the last read before the
+// first byte. A write that read no body is judged from its start.
+func TestWritesAreJudgedFromTheBodyRead(t *testing.T) {
+	clk := newManualClock()
+	work := 0 * time.Millisecond
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /all", func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		clk.advance(work)
+		w.WriteHeader(http.StatusSeeOther)
+	})
+	mux.HandleFunc("PUT /declared", func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 64)
+		got := 0
+		for got < int(r.ContentLength) {
+			n, _ := r.Body.Read(buf)
+			got += n
+		}
+		clk.advance(work)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("PATCH /part", func(w http.ResponseWriter, r *http.Request) {
+		r.Body.Read(make([]byte, 4))
+		clk.advance(work)
+		w.WriteHeader(http.StatusOK)
+		io.ReadAll(r.Body) // after the first byte: changes nothing
+	})
+	mux.HandleFunc("DELETE /none", func(w http.ResponseWriter, r *http.Request) {
+		clk.advance(work)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	run := func(method, path string, contentLength int64) perf.Sample {
+		t.Helper()
+		var c perf.Recorder
+		perf.SetClock(&c, clk.now)
+		req := httptest.NewRequest(method, path, nil)
+		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("0123456789abcdef"), clk: clk, each: time.Second})
+		req.ContentLength = contentLength
+		perf.Middleware(&c, perf.Options{Logger: quiet})(mux).ServeHTTP(httptest.NewRecorder(), req)
+		return only(t, c.Snapshot())
+	}
+
+	// Sixteen bytes in fours: four reads of data and, read to the end, a
+	// fifth that answers EOF, each a second.
+	work = 400 * time.Millisecond
+	if s := run("POST", "/all", -1); s.Class != perf.ClassWrite || s.Budget != 500 || s.Over || s.BodyRead != 5000 || s.Latency != 400 || s.TTFB != 5400 {
+		t.Errorf("POST read to EOF = %+v, want write, budget 500, body read at 5000, latency 400, not over", s)
+	}
+	work = 501 * time.Millisecond
+	if s := run("POST", "/all", -1); !s.Over || s.Latency != 501 {
+		t.Errorf("POST 501 ms after its body = %+v, want over with latency 501", s)
+	}
+	work = 100 * time.Millisecond
+	if s := run("PUT", "/declared", 16); s.BodyRead != 4000 || s.Latency != 100 || s.Over {
+		t.Errorf("PUT read to its Content-Length = %+v, want body read at 4000 and latency 100", s)
+	}
+	if s := run("PATCH", "/part", 16); s.BodyRead != 1000 || s.Latency != 100 {
+		t.Errorf("PATCH that read part of its body = %+v, want body read at its last read (1000) and latency 100", s)
+	}
+	work = 600 * time.Millisecond
+	if s := run("DELETE", "/none", 16); s.BodyRead != 0 || s.Latency != 600 || !s.Over {
+		t.Errorf("DELETE that read no body = %+v, want judged from its start: latency 600, over", s)
+	}
+}
+
+// TestOtherMethodsHaveNoBudget: not acceptance.
+func TestOtherMethodsHaveNoBudget(t *testing.T) {
+	clk := newManualClock()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/x", func(w http.ResponseWriter, r *http.Request) { clk.advance(time.Second) })
+	var c perf.Recorder
+	perf.SetClock(&c, clk.now)
+	_, ss := serve(t, &c, perf.Options{}, mux, "OPTIONS", "/x")
+	if s := only(t, ss); s.Class != "" || s.Budget != 0 || s.Over {
+		t.Fatalf("OPTIONS sample = %+v, want no class, no budget, not over", s)
+	}
+}
+
+// countingCounter is a perf.Counter for the tests.
+type countingCounter struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (k *countingCounter) CountCall(name string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.n == nil {
+		k.n = map[string]int{}
+	}
+	k.n[name]++
+}
+
+// TestTimeDoerChargesTheContextsCounter: not acceptance. A call on a
+// context carrying a Counter, and no measured request, is the Counter's
+// and not background; a measured request under that context still counts
+// its own calls.
+func TestTimeDoerChargesTheContextsCounter(t *testing.T) {
+	var c perf.Recorder
+	k := &countingCounter{}
+	ctx := perf.WithCounter(context.Background(), k)
+	d := perf.TimeDoer(answering{}, "s3", &c)
+	do := func(ctx context.Context) {
+		req, _ := http.NewRequestWithContext(ctx, "GET", "http://store.example.com/k", nil)
+		resp, err := d.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	do(ctx)
+	do(ctx)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /x", func(w http.ResponseWriter, r *http.Request) { do(r.Context()) })
+	rec := httptest.NewRecorder()
+	perf.Middleware(&c, perf.Options{Logger: quiet})(mux).ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "GET", "/x", nil))
+	if k.n["s3"] != 2 {
+		t.Errorf("counter = %v, want 2 s3 calls", k.n)
+	}
+	if bg := c.Background(); len(bg) != 0 {
+		t.Errorf("background = %v, want none", bg)
+	}
+	if s := only(t, c.Snapshot()); s.Calls["s3"] != 1 {
+		t.Errorf("request sample calls = %v, want its own one", s.Calls)
 	}
 }
 
@@ -465,7 +641,7 @@ func TestUnknownMethodsFoldToOther(t *testing.T) {
 	mux.HandleFunc("/x", func(w http.ResponseWriter, r *http.Request) {})
 	var c perf.Recorder
 	_, ss := serve(t, &c, perf.Options{}, mux, "BREW", "/x")
-	if s := only(t, ss); s.Method != "OTHER" || s.Budget != 0 {
+	if s := only(t, ss); s.Method != "OTHER" || s.Budget != 0 || s.Class != "" {
 		t.Fatalf("sample = %+v, want method OTHER and no budget", s)
 	}
 }

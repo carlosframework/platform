@@ -36,6 +36,10 @@ flagged, 9 left alone). Every row below is approved by delegation to Luna,
 Placeholders: `<n>` a whole number. In CPF-9 it is a time in whole
 milliseconds.
 
+Retired 2026-10-28: the two-tier budget (`2026-10-28-console-budget-copy.md`)
+replaced CPF-2 with CPF-20 and CPF-11 with CPF-27. Their rows stay below as
+history; the gate no longer builds them.
+
 ## Console speed table (plan 1)
 
 | id | file | text | status |

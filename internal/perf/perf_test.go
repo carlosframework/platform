@@ -29,7 +29,7 @@ func TestRingKeepsTheLast2048(t *testing.T) {
 func TestGroupsPercentilesNearestRank(t *testing.T) {
 	var ss []Sample
 	for i := 1; i <= 100; i++ {
-		ss = append(ss, Sample{Screen: "GET /x", Method: "GET", TTFB: float64(i), Total: float64(i), Over: i == 100})
+		ss = append(ss, Sample{Screen: "GET /x", Method: "GET", Latency: float64(i), Total: float64(i), Over: i == 100})
 	}
 	gs := Groups(ss)
 	if len(gs) != 1 {
@@ -43,8 +43,8 @@ func TestGroupsPercentilesNearestRank(t *testing.T) {
 
 func TestGroupsSlowestFirst(t *testing.T) {
 	gs := Groups([]Sample{
-		{Screen: "GET /a", Method: "GET", TTFB: 10},
-		{Screen: "GET /b", Method: "GET", TTFB: 90},
+		{Screen: "GET /a", Method: "GET", Latency: 10},
+		{Screen: "GET /b", Method: "GET", Latency: 90},
 	})
 	if len(gs) != 2 || gs[0].Screen != "GET /b" || gs[1].Screen != "GET /a" {
 		t.Fatalf("got %+v, want [B, A]", gs)
@@ -332,5 +332,42 @@ func TestBackgroundCountsAccumulate(t *testing.T) {
 	again := r.Background()
 	if again["s3"] != 3 || len(again) != 1 {
 		t.Fatalf("mutating the copy changed the recorder: %v", again)
+	}
+}
+
+// A group counts its warm, cold and write requests apart, each with its
+// own over-budget count, and its percentiles are of the judged time.
+func TestGroupsCountEachClass(t *testing.T) {
+	gs := Groups([]Sample{
+		{Screen: "GET /a", Method: "GET", Class: ClassWarm, Latency: 10},
+		{Screen: "GET /a", Method: "GET", Class: ClassWarm, Latency: 160, Over: true},
+		{Screen: "GET /a", Method: "GET", Class: ClassCold, Latency: 400},
+		{Screen: "GET /a", Method: "GET", Class: ClassCold, Latency: 600, Over: true},
+		{Screen: "GET /a", Method: "GET", Class: ClassCold, Latency: 700, Over: true},
+		{Screen: "POST /b", Method: "POST", Class: ClassWrite, TTFB: 9000, Latency: 300},
+		{Screen: "POST /b", Method: "POST", Class: ClassWrite, TTFB: 9000, Latency: 501, Over: true},
+	})
+	if len(gs) != 2 {
+		t.Fatalf("groups = %+v, want 2", gs)
+	}
+	a, b := gs[0], gs[1]
+	if a.Screen != "GET /a" || a.Warm != 2 || a.WarmOver != 1 || a.Cold != 3 || a.ColdOver != 2 || a.Writes != 0 || a.Over != 3 {
+		t.Errorf("GET group = %+v, want 2 warm (1 over), 3 cold (2 over)", a)
+	}
+	if b.Screen != "POST /b" || b.Writes != 2 || b.WriteOver != 1 || b.Warm+b.Cold != 0 || b.P95 != 501 {
+		t.Errorf("POST group = %+v, want 2 writes (1 over), p95 501 (the judged time, not the first byte)", b)
+	}
+}
+
+func TestLastIsTheNewestSample(t *testing.T) {
+	var r Recorder
+	if _, ok := r.Last(); ok {
+		t.Fatal("Last on an empty ring reported a sample")
+	}
+	for i := 0; i < Capacity+5; i++ {
+		r.add(Sample{Screen: "GET /x", Method: "GET", TTFB: float64(i)}, nil)
+		if s, ok := r.Last(); !ok || s.TTFB != float64(i) {
+			t.Fatalf("after sample %d, Last = %+v, %v", i, s, ok)
+		}
 	}
 }

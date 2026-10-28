@@ -4,11 +4,16 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
+	"math"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/carlosframework/platform/internal/perf"
 )
 
 // The background job registry: every claim worker (claim_workers.go) wraps
@@ -18,6 +23,12 @@ import (
 // until its next run). A pass that logs a failure and steps over it calls
 // jobFailed beside the log line, so a run that "succeeded" while it
 // swallowed an error still shows as Failed.
+//
+// Each run also carries a perf.Counter on its context: the S3 and box
+// requests the pass makes through the console's timed clients are charged
+// to the job (perf.TimeDoer), counted since the console started and per
+// finished run, rather than to the recorder's unattributed background
+// count.
 
 // JobState is a job's last outcome.
 type JobState int
@@ -30,11 +41,20 @@ const (
 
 // JobStatus is one job as the registry last saw it. LastRan is when the
 // last run finished; Err is that run's error, "" when it succeeded.
+//
+// Runs is how many runs have finished since the console started. Calls is
+// every outbound request the job's runs made since then, by span name
+// ("s3", "box"), the run in progress and work a run left behind
+// included; RunCalls is the finished runs' alone, so RunCalls/Runs is
+// the requests per run.
 type JobStatus struct {
-	Name    string
-	State   JobState
-	LastRan time.Time
-	Err     string
+	Name     string
+	State    JobState
+	LastRan  time.Time
+	Err      string
+	Runs     int64
+	Calls    map[string]int64
+	RunCalls map[string]int64
 }
 
 // jobEntry is one job's record. configured is false once the worker has
@@ -105,11 +125,40 @@ func (j *jobRegistry) exited(name string) {
 }
 
 // jobRun is the handle one run carries on its context, where jobFailed
-// finds it. A pass may fan out (the mail push sends per app in parallel),
-// hence the lock.
+// finds it, and the perf.Counter its outbound requests are charged to. A
+// pass may fan out (the mail push sends per app in parallel), hence the
+// lock.
 type jobRun struct {
 	mu  sync.Mutex
 	err error
+
+	reg  *jobRegistry
+	name string
+	// calls is this run's requests, until finished is set; a request
+	// after that (work the run detached) counts in the job's total only.
+	calls    map[string]int64
+	finished bool
+}
+
+// CountCall charges one outbound request to the run's job: to the job's
+// total at once, so the operator pages see a long run's requests as it
+// makes them, and to the run's own count until the run has finished.
+func (r *jobRun) CountCall(name string) {
+	r.reg.mu.Lock()
+	e := r.reg.entry(r.name)
+	if e.status.Calls == nil {
+		e.status.Calls = map[string]int64{}
+	}
+	e.status.Calls[name]++
+	r.reg.mu.Unlock()
+	r.mu.Lock()
+	if !r.finished {
+		if r.calls == nil {
+			r.calls = map[string]int64{}
+		}
+		r.calls[name]++
+	}
+	r.mu.Unlock()
 }
 
 type jobRunKey struct{}
@@ -138,19 +187,29 @@ func (j *jobRegistry) Run(ctx context.Context, name string, pass func(context.Co
 	e.started = j.now()
 	j.mu.Unlock()
 
-	run := &jobRun{}
-	err := runRecovered(context.WithValue(ctx, jobRunKey{}, run), name, pass)
+	run := &jobRun{reg: j, name: name}
+	runCtx := perf.WithCounter(context.WithValue(ctx, jobRunKey{}, run), run)
+	err := runRecovered(runCtx, name, pass)
 
+	run.mu.Lock()
 	recorded := err
 	if recorded == nil {
-		run.mu.Lock()
 		recorded = run.err
-		run.mu.Unlock()
 	}
+	run.finished = true
+	calls := run.calls
+	run.mu.Unlock()
 	j.mu.Lock()
 	e = j.entry(name)
 	e.configured = true
 	e.running = false
+	e.status.Runs++
+	for k, n := range calls {
+		if e.status.RunCalls == nil {
+			e.status.RunCalls = map[string]int64{}
+		}
+		e.status.RunCalls[k] += n
+	}
 	e.status.LastRan = j.now()
 	if recorded != nil {
 		e.status.State = JobFailed
@@ -203,7 +262,9 @@ func (j *jobRegistry) Snapshot() []JobStatus {
 	out := make([]JobStatus, 0, len(j.jobs))
 	for _, e := range j.jobs {
 		if e.configured {
-			out = append(out, e.status)
+			st := e.status
+			st.Calls, st.RunCalls = maps.Clone(st.Calls), maps.Clone(st.RunCalls)
+			out = append(out, st)
 		}
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
@@ -251,13 +312,18 @@ const (
 // one line in the table.
 const jobNoteRunes = 160
 
-// opJobRow is op_jobs's data: one job's label, status pill, last finish and
-// the first line of its last error.
+// opJobRow is op_jobs's data: one job's label, status pill, last finish,
+// its S3 requests since the console started and per finished run, and the
+// first line of its last error.
 type opJobRow struct {
 	Label   string
 	Status  opPill
 	LastRan time.Time
-	Note    string
+	S3      int64
+	// S3PerRun is the finished runs' S3 requests over their number, to a
+	// whole number; "" before the first run finishes.
+	S3PerRun string
+	Note     string
 }
 
 // opJobRows is snap as the jobs table's rows, sorted by label. A name with
@@ -270,7 +336,10 @@ func opJobRows(snap []JobStatus) []opJobRow {
 		if !ok {
 			label = st.Name
 		}
-		row := opJobRow{Label: label, LastRan: st.LastRan}
+		row := opJobRow{Label: label, LastRan: st.LastRan, S3: st.Calls["s3"]}
+		if st.Runs > 0 {
+			row.S3PerRun = strconv.FormatInt(int64(math.Round(float64(st.RunCalls["s3"])/float64(st.Runs))), 10)
+		}
 		switch st.State {
 		case JobOK:
 			row.Status = opPill{Label: jobWordOK, Tone: "positive"}

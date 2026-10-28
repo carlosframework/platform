@@ -3,19 +3,26 @@ package console
 import (
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/perf"
 )
 
-// consoleSpeedRow is one line of the Console speed table on /fleet/metrics:
-// one route's requests, how many were over the first-byte budget, and its
-// p50 and p95. S3 is the S3 requests the route's requests made. Route is
-// what the table's Route cell shows: the pattern with the method.
+// consoleSpeedRow is one line of the Console speed tables on
+// /fleet/metrics: one route's requests, how many were over their budget,
+// and the p50 and p95 of the judged time. A read's requests are counted
+// warm and cold, each with its own over-budget count (perf.WarmBudget,
+// perf.ColdBudget); a write's are Writes, over perf.WriteBudget. S3 is the
+// S3 requests the route's requests made. Route is what the table's Route
+// cell shows: the pattern with the method.
 type consoleSpeedRow struct {
 	Screen, Method string
 	Route          string
 	Requests, Over int
+	Warm, WarmOver int
+	Cold, ColdOver int
+	WriteOver      int
 	S3             int
 	P50, P95       string
 }
@@ -27,17 +34,40 @@ func consoleSpeedRows(groups []perf.Group) []consoleSpeedRow {
 	rows := make([]consoleSpeedRow, 0, len(groups))
 	for _, g := range groups {
 		rows = append(rows, consoleSpeedRow{
-			Screen:   g.Screen,
-			Method:   g.Method,
-			Route:    consoleSpeedRoute(g.Screen, g.Method),
-			Requests: g.Requests,
-			Over:     g.Over,
-			S3:       g.Calls["s3"],
-			P50:      consoleSpeedMillis(g.P50),
-			P95:      consoleSpeedMillis(g.P95),
+			Screen:    g.Screen,
+			Method:    g.Method,
+			Route:     consoleSpeedRoute(g.Screen, g.Method),
+			Requests:  g.Requests,
+			Over:      g.Over,
+			Warm:      g.Warm,
+			WarmOver:  g.WarmOver,
+			Cold:      g.Cold,
+			ColdOver:  g.ColdOver,
+			WriteOver: g.WriteOver,
+			S3:        g.Calls["s3"],
+			P50:       consoleSpeedMillis(g.P50),
+			P95:       consoleSpeedMillis(g.P95),
 		})
 	}
 	return rows
+}
+
+// consoleSpeedTables splits the rows into the two tables: pages (GET and
+// HEAD, judged warm or cold on their first byte) and changes (POST, PUT,
+// PATCH and DELETE, judged from the body read against perf.WriteBudget).
+// Every other method (OPTIONS, CONNECT, OTHER) has no budget, so it is in
+// neither table rather than shown under a budget it is not held to. Each
+// table keeps the rows' order.
+func consoleSpeedTables(groups []perf.Group) (pages, changes []consoleSpeedRow) {
+	for _, row := range consoleSpeedRows(groups) {
+		switch row.Method {
+		case http.MethodGet, http.MethodHead:
+			pages = append(pages, row)
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			changes = append(changes, row)
+		}
+	}
+	return pages, changes
 }
 
 // consoleSpeedMillis is a time in milliseconds, rounded to a whole number.

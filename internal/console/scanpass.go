@@ -251,7 +251,9 @@ func (s *Server) storeIsDue(ctx context.Context, rec *objstore.Record, acct, app
 }
 
 // storeLister routes through the test seam or builds a real S3 lister, the
-// way sizeStore already does for the storage sweep.
+// way sizeStore already does for the storage sweep. The client is timed
+// into the console's recorder (TimeS3Client), so the scan run's listings
+// count on its job.
 func (s *Server) storeLister(ctx context.Context, p *objstore.Provisioned) (objstore.ObjectLister, error) {
 	if s.storeListerFor != nil {
 		return s.storeListerFor(ctx, p)
@@ -260,7 +262,7 @@ func (s *Server) storeLister(ctx context.Context, p *objstore.Provisioned) (objs
 	if err != nil {
 		return nil, err
 	}
-	return objstore.NewObjectLister(client), nil
+	return objstore.NewObjectLister(TimeS3Client(client, s.perf)), nil
 }
 
 // errNoScanner is what the doors return when scanning was never configured.

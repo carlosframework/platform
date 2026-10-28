@@ -358,7 +358,12 @@ func serve() {
 	}
 	hostClaim := hostClaimEnabled(os.Getenv)
 	st := openServeDB(hostClaim)
-	storeProvisioner, storeDeployment := storeBackend()
+	// One request-timing ring for the whole console: the server records
+	// into it, and the S3 clients below count their calls into it, so a
+	// page's S3 requests are charged to the page that made them (and a
+	// background job's to the job).
+	rec := new(perf.Recorder)
+	storeProvisioner, storeDeployment := storeBackend(rec)
 	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
 	catalog, err := planCatalog()
 	if err != nil {
@@ -401,10 +406,6 @@ func serve() {
 		return mail.NewAWSProvisioner(ctx, region, mailBoundary)
 	}
 	mailProvisioner, dnsWriter := mailBackends(mailDep, newMailProvisioner, dnsrec.NewRoute53Writer)
-	// One request-timing ring for the whole console: the server records
-	// into it, and the S3 clients below count their calls into it, so a
-	// page's S3 requests are charged to the page that made them.
-	rec := new(perf.Recorder)
 	// One release.Store, named, because the senders sweep below needs the
 	// same one the server got.
 	rel := openStore(rec)
@@ -939,7 +940,7 @@ func appsDomain() string {
 // did not choose, and the RECORD would then say that is where the app's data
 // lives. CARLOS_STORE_ENDPOINT stays optional: an empty endpoint is what
 // "real AWS S3" means (objstore.NewAWSProvisioner).
-func storeBackend() (objstore.Provisioner, objstore.Deployment) {
+func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment) {
 	backend := strings.TrimSpace(os.Getenv("CARLOS_STORE_BACKEND"))
 	if backend == "" {
 		return nil, objstore.Deployment{}
@@ -978,7 +979,7 @@ func storeBackend() (objstore.Provisioner, objstore.Deployment) {
 		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_USER_BOUNDARY (the permissions-boundary policy ARN store users are created under; infra/modules/region-host outputs it as store_user_boundary_arn)")
 	}
 	endpoint := strings.TrimSpace(os.Getenv("CARLOS_STORE_ENDPOINT"))
-	p, err := objstore.NewAWSProvisioner(context.Background(), region, endpoint, boundary)
+	p, err := objstore.NewAWSProvisionerWith(context.Background(), region, endpoint, boundary, console.TimeS3HTTP(rec))
 	if err != nil {
 		log.Fatal(err)
 	}

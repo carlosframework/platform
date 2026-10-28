@@ -79,9 +79,21 @@ var _ Provisioner = (*awsProvisioner)(nil)
 // twin, so a non-AWS backend (endpoint set, "aws" backend) still means
 // IAM-against-real-AWS in v1 — there is nothing else for it to point at.
 func NewAWSProvisioner(ctx context.Context, region, endpoint, boundary string) (Provisioner, error) {
+	return NewAWSProvisionerWith(ctx, region, endpoint, boundary, nil)
+}
+
+// NewAWSProvisionerWith is NewAWSProvisioner with wrap applied to its S3
+// client's HTTP doer; a nil wrap leaves the client exactly as
+// NewAWSProvisioner builds it. The console passes a wrap that times and
+// counts each S3 request (console.TimeS3HTTP). The IAM client is not
+// wrapped.
+func NewAWSProvisionerWith(ctx context.Context, region, endpoint, boundary string, wrap func(awss3.HTTPClient) awss3.HTTPClient) (Provisioner, error) {
 	s3Client, err := S3ClientFor(ctx, region, endpoint)
 	if err != nil {
 		return nil, err
+	}
+	if wrap != nil {
+		s3Client = awss3.New(s3Client.Options(), func(o *awss3.Options) { o.HTTPClient = wrap(o.HTTPClient) })
 	}
 	cfg, err := rootaws.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 	if err != nil {

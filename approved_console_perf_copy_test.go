@@ -14,7 +14,9 @@ import (
 // the moves gate's helpers (parseCopyTable, checkMovesInventory,
 // checkMovesNoEmDash, checkRunBuilt, checkRunApplied), exactly as the edge
 // asset cache gate does, so the parser, the em dash rule and the "text is in
-// the file" match are the record formats' already.
+// the file" match are the record formats' already. The two-tier budget's rows
+// (CPF-20 on) are a second record, 2026-10-28-console-budget-copy.md, read
+// beside the first as one inventory.
 //
 //   - TestConsolePerfCopyInventory: the record names exactly
 //     consolePerfCopyIDs, and no row holds an em dash;
@@ -23,13 +25,19 @@ import (
 //     names. No pending string reaches code or templates.
 const consolePerfCopyRecordPath = "docs/superpowers/plans/2026-10-25-console-perf-copy.md"
 
+// consoleBudgetCopyRecordPath is the two-tier budget's record (CPF-20 on).
+const consoleBudgetCopyRecordPath = "docs/superpowers/plans/2026-10-28-console-budget-copy.md"
+
 var consolePerfCopyIDPattern = regexp.MustCompile(`^CPF-[0-9]+$`)
 
-// consolePerfCopyIDs is the record's inventory, pinned: CPF-1 to CPF-11 (plan
-// 1). Plan 2 adds its rows from CPF-20 and extends this list.
+// consolePerfCopyIDs is the records' inventory, pinned: CPF-1 to CPF-11
+// (plan 1) and CPF-20 to CPF-30 (the two-tier budget).
 var consolePerfCopyIDs = func() []string {
-	ids := make([]string, 0, 11)
+	ids := make([]string, 0, 22)
 	for i := 1; i <= 11; i++ {
+		ids = append(ids, "CPF-"+strconv.Itoa(i))
+	}
+	for i := 20; i <= 30; i++ {
 		ids = append(ids, "CPF-"+strconv.Itoa(i))
 	}
 	return ids
@@ -40,9 +48,16 @@ var consolePerfCopyIDs = func() []string {
 // once the row is approved. An entry is "CPF-n", checked in the row's first
 // file, or "CPF-n@<path>", checked in that file. The record's file cell is
 // metadata and is never edited for this.
+//
+// CPF-2 and CPF-11 are retired: the two-tier budget replaced them with CPF-20
+// and CPF-27, and their rows stay in the first record as history. CPF-20 is
+// retired in turn by CPF-30 (it miscounted the window), its row kept as
+// history in the second record.
 var consolePerfCopyBuilt = []string{
-	"CPF-1", "CPF-2", "CPF-3", "CPF-4", "CPF-5", "CPF-6",
-	"CPF-7", "CPF-8", "CPF-9", "CPF-10", "CPF-11",
+	"CPF-1", "CPF-3", "CPF-4", "CPF-5", "CPF-6",
+	"CPF-7", "CPF-8", "CPF-9", "CPF-10",
+	"CPF-21", "CPF-22", "CPF-23", "CPF-24",
+	"CPF-25", "CPF-26", "CPF-27", "CPF-28", "CPF-29", "CPF-30",
 }
 
 // consolePerfBuiltRows is entryBuiltRows (approved_asset_cache_copy_test.go)
@@ -60,15 +75,31 @@ func checkConsolePerfBuilt(rows []copyRow, entries []string, root string) []stri
 	return append(problems, checkRunApplied(built, root)...)
 }
 
+// mustParseConsolePerfCopyRecord reads both records as one, refusing an id
+// that is in both.
 func mustParseConsolePerfCopyRecord(t *testing.T) []copyRow {
 	t.Helper()
-	raw, err := os.ReadFile(consolePerfCopyRecordPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, err := parseCopyTable(string(raw), consolePerfCopyRecordPath, consolePerfCopyIDPattern, "a CPF-<n>")
-	if err != nil {
-		t.Fatal(err)
+	var rows []copyRow
+	seen := map[string]string{}
+	for _, path := range []string{consolePerfCopyRecordPath, consoleBudgetCopyRecordPath} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, err := parseCopyTable(string(raw), path, consolePerfCopyIDPattern, "a CPF-<n>")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(part) == 0 {
+			t.Fatalf("%s has no rows", path)
+		}
+		for _, r := range part {
+			if prev, dup := seen[r.ID]; dup {
+				t.Fatalf("copy id %s is in both %s and %s", r.ID, prev, path)
+			}
+			seen[r.ID] = path
+		}
+		rows = append(rows, part...)
 	}
 	return rows
 }

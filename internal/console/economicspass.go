@@ -21,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1182,18 +1183,21 @@ func (s *Server) sizeStore(ctx context.Context, p *objstore.Provisioned) (int64,
 	if s.storeSizer != nil {
 		return s.storeSizer(ctx, p)
 	}
-	return sizeProvisionedStore(ctx, p)
+	return sizeProvisionedStore(ctx, p, s.perf)
 }
 
 // sizeProvisionedStore sums a tenant object store's live bytes with a
 // paginated ListObjectsV2, using an S3 client built exactly the way
 // objstore.NewAWSProvisioner builds its own (objstore.S3ClientFor: region +
-// optional endpoint override for S3-compatible backends).
-func sizeProvisionedStore(ctx context.Context, p *objstore.Provisioned) (int64, error) {
-	client, err := objstore.S3ClientFor(ctx, p.Region, p.Endpoint)
+// optional endpoint override for S3-compatible backends). The client is
+// timed into rec (TimeS3Client), so each listing page counts on the
+// economics run that made it.
+func sizeProvisionedStore(ctx context.Context, p *objstore.Provisioned, rec *perf.Recorder) (int64, error) {
+	bare, err := objstore.S3ClientFor(ctx, p.Region, p.Endpoint)
 	if err != nil {
 		return 0, err
 	}
+	client := TimeS3Client(bare, rec)
 	var total int64
 	var token *string
 	for {

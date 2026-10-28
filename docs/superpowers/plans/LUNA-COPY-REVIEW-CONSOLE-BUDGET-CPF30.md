@@ -1,0 +1,2 @@
+This page shows the time to first byte for page requests among the last 2,048 measured requests. Warm requests make no S3 or box requests before the first byte. They use memory and the console database and have a 150 ms budget. Cold requests make at least one S3 or box request before the first byte and have a 500 ms budget.
+why: Fixes the request-count scope.

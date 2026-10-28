@@ -166,12 +166,13 @@ func TestLatencyAppClientAnswersTheContract(t *testing.T) {
 // cache answers an app page from memory in far less than the budget, so
 // whether the over-budget warning fired would depend on how fast the
 // page is; reading the frame afresh through the delayed fake makes the
-// view's S3 round trips the cost, whatever the cache saves. The frame's
-// reads run at once (console-perf-hot-routes), so the delay is 50 ms here,
-// not the walk's 25: the cold page's few rounds of them still cross the
-// budget.
+// view's S3 round trips the cost, whatever the cache saves. Such a view
+// is cold (it made S3 requests before its first byte), so its budget is
+// perf.ColdBudget, 500 ms. The frame's reads run at once
+// (console-perf-hot-routes), so the delay is 200 ms here, not the walk's
+// 25: the cold page's few rounds of them still cross that budget.
 func TestFixtureOverTheS3FakeServesAppPage(t *testing.T) {
-	lat := &perfLatency{S3Delay: 50 * time.Millisecond, HostDelay: 40 * time.Millisecond}
+	lat := &perfLatency{S3Delay: 200 * time.Millisecond, HostDelay: 40 * time.Millisecond}
 	fx := newConsoleFixtureWith(t, consoleFixtureOptions{WithKey: true, S3: lat, AppClient: lat.AppClient()})
 	c := signInPaul(t, fx)
 	const screen = "GET /a/{sqid}/apps/{app}"
@@ -259,6 +260,8 @@ func TestFixtureOverTheS3FakeServesAppPage(t *testing.T) {
 			t.Errorf("no over-budget warning for %s; log:\n%s", want, logs.String())
 		} else if n := strings.Count(logs.String(), want+" "); n != 1 {
 			t.Errorf("over-budget warnings for %s = %d, want 1 (once a minute per route); log:\n%s", want, n, logs.String())
+		} else if !strings.Contains(logs.String(), want+" method=GET status=200 class=cold") {
+			t.Errorf("the over-budget warning for %s does not say the view was cold; log:\n%s", want, logs.String())
 		}
 	}
 }

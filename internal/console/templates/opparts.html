@@ -89,12 +89,14 @@
 
 {{/* jobs: the background jobs table (data []opJobRow), one row per
      configured job: its label, status pill, when its last run finished
-     (the exact time as the title) and the first line of its last error. */}}
+     (the exact time as the title), its S3 requests since the console
+     started and per finished run (jobs.go), and the first line of its
+     last error. */}}
 {{define "op_jobs"}}<div rst-box-head id="jobs"><h2>Background jobs</h2></div>
 <div rst-card co-cols="jobs">
-  <div rst-lrow="head"><span>Job</span><span>Status</span><span>Last ran</span><span>Note</span></div>
+  <div rst-lrow="head"><span>Job</span><span>Status</span><span>Last ran</span><span>S3 requests</span><span>Average S3 requests</span><span>Note</span></div>
   {{- range .}}
-  <div rst-lrow><span>{{.Label}}</span><span>{{template "op_status" .Status}}</span>{{if .LastRan.IsZero}}<span>{{ago .LastRan}}</span>{{else}}<span title="{{fmtTime .LastRan}}">{{ago .LastRan}}</span>{{end}}<span>{{.Note}}</span></div>
+  <div rst-lrow><span>{{.Label}}</span><span>{{template "op_status" .Status}}</span>{{if .LastRan.IsZero}}<span>{{ago .LastRan}}</span>{{else}}<span title="{{fmtTime .LastRan}}">{{ago .LastRan}}</span>{{end}}<span>{{.S3}}</span><span>{{.S3PerRun}}</span><span>{{.Note}}</span></div>
   {{- end}}
 </div>{{end}}
 

@@ -18,8 +18,22 @@ import (
 // release.VersionCandidates), and a wrapper would change those answers.
 // Swapping the client changes no method set and sends no request.
 func TimeS3Store(s *release.S3Store, rec *perf.Recorder) *release.S3Store {
-	s.Client = awss3.New(s.Client.Options(), func(o *awss3.Options) {
-		o.HTTPClient = perf.TimeDoer(o.HTTPClient, "s3", rec)
-	})
+	s.Client = TimeS3Client(s.Client, rec)
 	return s
+}
+
+// TimeS3Client is c with its HTTP doer timed and counted as TimeS3Store's
+// is: each request is one "s3" span and count on the console request whose
+// context it carries, else on the job run's (jobs.go), else one background
+// count in rec. It is for the S3 clients the console builds outside the
+// deployment store: the tenant-bucket sizer and lister (economics and
+// scan passes) and the store provisioner. c is not changed.
+func TimeS3Client(c *awss3.Client, rec *perf.Recorder) *awss3.Client {
+	return awss3.New(c.Options(), func(o *awss3.Options) { o.HTTPClient = TimeS3HTTP(rec)(o.HTTPClient) })
+}
+
+// TimeS3HTTP wraps an S3 client's HTTP doer the same way, for a constructor
+// that takes the wrap rather than the client (objstore.NewAWSProvisionerWith).
+func TimeS3HTTP(rec *perf.Recorder) func(awss3.HTTPClient) awss3.HTTPClient {
+	return func(d awss3.HTTPClient) awss3.HTTPClient { return perf.TimeDoer(d, "s3", rec) }
 }

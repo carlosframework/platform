@@ -3,6 +3,7 @@ package console
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,13 +13,13 @@ import (
 
 func TestConsoleSpeedRowsFormat(t *testing.T) {
 	rows := consoleSpeedRows([]perf.Group{
-		{Screen: "GET /a", Method: "GET", P50: 12.4, P95: 151.6, Requests: 3, Over: 1, Calls: map[string]int{"s3": 7}},
+		{Screen: "GET /a", Method: "GET", P50: 12.4, P95: 151.6, Requests: 3, Over: 1, Warm: 2, WarmOver: 1, Cold: 1, Calls: map[string]int{"s3": 7}},
 		{Screen: "POST /b", Method: "POST", P50: 0.4, P95: 2, Requests: 1},
 	})
 	if len(rows) != 2 {
 		t.Fatalf("rows = %+v, want 2", rows)
 	}
-	want := consoleSpeedRow{Screen: "GET /a", Method: "GET", Route: "GET /a", Requests: 3, Over: 1, S3: 7, P50: "12 ms", P95: "152 ms"}
+	want := consoleSpeedRow{Screen: "GET /a", Method: "GET", Route: "GET /a", Requests: 3, Over: 1, Warm: 2, WarmOver: 1, Cold: 1, S3: 7, P50: "12 ms", P95: "152 ms"}
 	if rows[0] != want {
 		t.Errorf("row 0 = %+v, want %+v", rows[0], want)
 	}
@@ -144,5 +145,76 @@ func TestFleetMetricsConsoleSpeedEmptyState(t *testing.T) {
 	}
 	if !strings.Contains(again, "GET /fleet/metrics") {
 		t.Errorf("second /fleet/metrics lacks its own route row:\n%s", again)
+	}
+}
+
+// The pages table holds GET and HEAD, the changes table POST, PUT, PATCH
+// and DELETE, each in the groups' order; a change row carries its
+// over-budget count. OPTIONS, CONNECT and OTHER have no budget and are in
+// neither table.
+func TestConsoleSpeedTablesSplitPagesAndChanges(t *testing.T) {
+	pages, changes := consoleSpeedTables([]perf.Group{
+		{Screen: "POST /a", Method: "POST", P95: 900, Requests: 2, Writes: 2, WriteOver: 1, Over: 1},
+		{Screen: "/x", Method: "OPTIONS", P95: 900, Requests: 1},
+		{Screen: "GET /b", Method: "GET", P95: 600, Requests: 2, Cold: 2, ColdOver: 1, Over: 1},
+		{Screen: "/x", Method: "CONNECT", P95: 50, Requests: 1},
+		{Screen: "/c", Method: "PUT", P95: 40, Requests: 1, Writes: 1},
+		{Screen: "/c", Method: "PATCH", P95: 30, Requests: 1, Writes: 1},
+		{Screen: "unmatched", Method: "OTHER", P95: 20, Requests: 1},
+		{Screen: "/c", Method: "DELETE", P95: 10, Requests: 1, Writes: 1},
+		{Screen: "GET /b", Method: "HEAD", P95: 1, Requests: 1, Warm: 1},
+	})
+	var got []string
+	for _, r := range pages {
+		got = append(got, r.Route)
+	}
+	if want := []string{"GET /b", "GET /b (HEAD)"}; !slices.Equal(got, want) {
+		t.Errorf("pages = %q, want %q", got, want)
+	}
+	got = nil
+	for _, r := range changes {
+		got = append(got, r.Route)
+	}
+	if want := []string{"POST /a", "PUT /c", "PATCH /c", "DELETE /c"}; !slices.Equal(got, want) {
+		t.Errorf("changes = %q, want %q", got, want)
+	}
+	if pages[0].Cold != 2 || pages[0].ColdOver != 1 || changes[0].WriteOver != 1 {
+		t.Errorf("pages[0] = %+v, changes[0] = %+v, want the cold and write over counts kept", pages[0], changes[0])
+	}
+}
+
+// On the page: a write is a row of the Changes table, not of the pages
+// table, and an OPTIONS, which has no budget, is in neither.
+func TestFleetMetricsListsWritesUnderChanges(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := operatorBrowser(t, fx)
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodOptions} {
+		req, _ := http.NewRequest(m, fx.ts.URL+"/fleet/architecture", nil)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		waitPerfRequests(t, fx.srv, "/fleet/architecture", m, 1)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/metrics")
+	if status != 200 {
+		t.Fatalf("/fleet/metrics = %d: %s", status, body)
+	}
+	pages, changes, ok := strings.Cut(body, `id="console-changes"`)
+	if !ok {
+		t.Fatalf("/fleet/metrics has no Changes section:\n%s", body)
+	}
+	if !strings.Contains(pages, "<td>GET /fleet/architecture</td>") || strings.Contains(pages, "<td>POST /fleet/architecture</td>") {
+		t.Errorf("the pages table should list the GET and not the POST:\n%s", pages)
+	}
+	if !strings.Contains(changes, "<td>POST /fleet/architecture</td>") || strings.Contains(changes, "<td>GET /fleet/architecture</td>") {
+		t.Errorf("the Changes table should list the POST and not the GET:\n%s", changes)
+	}
+	if strings.Contains(body, "<td>OPTIONS /fleet/architecture</td>") {
+		t.Errorf("/fleet/metrics lists the OPTIONS, which has no budget:\n%s", body)
+	}
+	if !strings.Contains(pages, "<th co-m-hide>Warm</th><th>Over 150 ms</th><th co-m-hide>Cold</th><th>Over 500 ms</th>") {
+		t.Errorf("the pages table lacks the warm and cold columns:\n%s", pages)
 	}
 }

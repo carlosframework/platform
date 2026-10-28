@@ -2372,9 +2372,12 @@ type page struct {
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
 
-	// The Console speed table on /fleet/metrics (perfspeed.go), and the S3
-	// requests made outside any page request since the console started.
+	// The Console speed tables on /fleet/metrics (perfspeed.go): pages
+	// (GET and HEAD) and changes (every other method). Then the S3
+	// requests made since the console started that neither a page request
+	// nor a background job's run made (jobs.go charges those to the job).
 	ConsoleSpeed        []consoleSpeedRow
+	ConsoleChanges      []consoleSpeedRow
 	ConsoleS3Background int64
 
 	// /fleet/architecture (archgraph.go): the deployment's map. Arch is nil
@@ -3722,7 +3725,7 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 	// it: a request is recorded once it has rendered.
 	p := s.opPage(addr, raw, "metrics")
 	p.Metrics, p.MetricAlerts = boxes, alerts
-	p.ConsoleSpeed = consoleSpeedRows(s.PerfGroups())
+	p.ConsoleSpeed, p.ConsoleChanges = consoleSpeedTables(s.PerfGroups())
 	p.ConsoleS3Background = s.PerfBackground()["s3"]
 	s.render(w, http.StatusOK, "metrics", p)
 }

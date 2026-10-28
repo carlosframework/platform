@@ -365,7 +365,7 @@ func TestJobNoteIsTheFirstLineCappedAndEscaped(t *testing.T) {
 	body := b.String()
 	for _, w := range []string{
 		`<div rst-box-head id="jobs"><h2>Background jobs</h2></div>`,
-		`<div rst-lrow="head"><span>Job</span><span>Status</span><span>Last ran</span><span>Note</span></div>`,
+		`<div rst-lrow="head"><span>Job</span><span>Status</span><span>Last ran</span><span>S3 requests</span><span>Average S3 requests</span><span>Note</span></div>`,
 		"&lt;b&gt;disk&lt;/b&gt; full",
 		`title="2026-10-26 09:30 UTC"`,
 		`<span rst-status rst-tone="negative">Failed</span>`,

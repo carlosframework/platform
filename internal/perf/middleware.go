@@ -23,26 +23,25 @@ type Options struct {
 	// Skip leaves a request unmeasured. Nil skips /healthz only: a
 	// probe would crowd real pages out of the ring.
 	Skip func(*http.Request) bool
-	// Budget is the first-byte budget for a GET or HEAD; zero means
-	// DefaultBudget. Other methods have none and are never over.
-	Budget time.Duration
 	// Logger receives the over-budget warnings and the lost-route
 	// warning. Nil is slog.Default().
 	Logger *slog.Logger
 }
 
 // Middleware measures every request next serves that opts.Skip does
-// not skip, recording into c. Each measured response carries one
-// Server-Timing header: app (time to first byte), then each span that
-// ended before the first byte, by name.
+// not skip, recording into c, and judges it against WarmBudget,
+// ColdBudget or WriteBudget (see the package comment). Each measured
+// response carries one Server-Timing header: app (time to first byte),
+// then each span that ended before the first byte, by name.
+//
+// The request body is wrapped so its reads are timed: a write's budget
+// runs from the read that finished the body. The wrapper is a plain
+// io.ReadCloser, so nothing type-asserts the body underneath.
 //
 // Mount it directly around the mux: it reads the matched pattern back
 // from the request it passed down, so middleware between the two that
 // copies the request hides the route (and is warned about, once).
 func Middleware(c *Recorder, opts Options) func(http.Handler) http.Handler {
-	if opts.Budget <= 0 {
-		opts.Budget = DefaultBudget
-	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
@@ -71,6 +70,15 @@ func Middleware(c *Recorder, opts Options) func(http.Handler) http.Handler {
 }
 
 func defaultSkip(r *http.Request) bool { return r.URL.Path == "/healthz" }
+
+// isWrite is whether method has the write budget.
+func isWrite(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
 
 func defaultScreen(r *http.Request) string {
 	// A CONNECT is the one request ServeMux answers with a redirect
@@ -117,16 +125,28 @@ type writer struct {
 	// done is set once the sample is handed to the recorder. After it
 	// a span or a call changes nothing: the sample is the recorder's.
 	done bool
+	// cold is set by an outbound call made before the first byte: the
+	// read was not served from memory alone.
+	cold bool
+
+	// The request body's reads before the first byte: bodyLen is its
+	// Content-Length (-1 unknown), bodyN the bytes read so far, bodyAt
+	// the last read's time, and bodyEnded whether that read reached the
+	// end, after which bodyAt stays.
+	bodyLen   int64
+	bodyN     int64
+	bodyAt    time.Time
+	bodyEnded bool
 }
 
 func begin(c *Recorder, w http.ResponseWriter, r *http.Request, opts *Options) (*writer, *http.Request) {
 	start := c.now()
 	s := Sample{At: start.UTC(), Method: method(r.Method)}
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		s.Budget = ms(opts.Budget)
-	}
-	q := &writer{ResponseWriter: w, recorder: c, opts: opts, start: start, sample: s}
+	q := &writer{ResponseWriter: w, recorder: c, opts: opts, start: start, sample: s, bodyLen: r.ContentLength}
 	r2 := r.WithContext(context.WithValue(r.Context(), contextKey{}, q))
+	if r.Body != nil && r.Body != http.NoBody {
+		r2.Body = &bodyReader{ReadCloser: r.Body, q: q}
+	}
 	// A mux outside this one may already have set Pattern. Cleared on
 	// this copy, so the pattern read back is the inner mux's or
 	// nothing: an inherited pattern would group every route under it
@@ -215,6 +235,9 @@ func (q *writer) call(name string) bool {
 	if q.done {
 		return false
 	}
+	if !q.committed {
+		q.cold = true
+	}
 	if q.sample.Calls == nil {
 		q.sample.Calls = map[string]int{}
 	}
@@ -245,6 +268,7 @@ func (q *writer) commit(status int) bool {
 	q.committed = true
 	q.sample.Status = status
 	q.sample.TTFB = ms(q.since(q.start))
+	q.stampBody()
 	names := make([]string, 0, len(q.sample.Spans))
 	for name := range q.sample.Spans {
 		names = append(names, name)
@@ -262,6 +286,48 @@ func (q *writer) commit(status int) bool {
 func (q *writer) Write(b []byte) (int, error) {
 	q.commit(http.StatusOK)
 	return q.ResponseWriter.Write(b)
+}
+
+// stampBody puts the body's last read before the first byte into the
+// sample. q.mu is held, and the first byte has just been stamped.
+func (q *writer) stampBody() {
+	if !q.bodyAt.IsZero() {
+		q.sample.BodyRead = ms(q.bodyAt.Sub(q.start))
+	}
+}
+
+// bodyRead notes one read of the request body that returned n bytes and
+// err. Reads after the first byte, or after the body ended, change
+// nothing: the write's budget is judged up to its first byte.
+func (q *writer) bodyRead(n int, err error) {
+	if n == 0 && err == nil {
+		return
+	}
+	now := q.recorder.now()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.committed || q.bodyEnded {
+		return
+	}
+	q.bodyN += int64(n)
+	q.bodyAt = now
+	if err != nil || (q.bodyLen >= 0 && q.bodyN >= q.bodyLen) {
+		q.bodyEnded = true
+	}
+}
+
+// bodyReader times the request body's reads for its writer. Read only:
+// io.Copy then reads it through Read, and a handler that type-asserts
+// the body finds nothing it would have found on the bare one either.
+type bodyReader struct {
+	io.ReadCloser
+	q *writer
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.q.bodyRead(n, err)
+	return n, err
 }
 
 // Unwrap lets http.ResponseController reach the writer underneath.
@@ -287,6 +353,7 @@ func (q *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 			q.committed = true
 			q.sample.Status = http.StatusSwitchingProtocols
 			q.sample.TTFB = ms(q.since(q.start))
+			q.stampBody()
 		}
 		q.mu.Unlock()
 	}
@@ -309,6 +376,7 @@ func (q *writer) finish(r *http.Request, screenIsDefault bool, lostRoute *sync.O
 		if !committed {
 			q.committed = true
 			q.sample.TTFB = ms(q.since(q.start))
+			q.stampBody()
 		}
 	}
 	q.mu.Unlock()
@@ -327,7 +395,7 @@ func (q *writer) finish(r *http.Request, screenIsDefault bool, lostRoute *sync.O
 	lost := screenIsDefault && r.Pattern == "" &&
 		q.sample.Status != http.StatusNotFound && q.sample.Status != http.StatusMethodNotAllowed
 	q.sample.Total = ms(q.since(q.start))
-	q.sample.Over = q.sample.Budget > 0 && q.sample.TTFB > q.sample.Budget
+	q.judge()
 	// Handed over once. From here the sample is the recorder's (add
 	// keeps its own copy of the maps), and done turns every later span
 	// and call into a no-op.
@@ -347,6 +415,46 @@ func (q *writer) finish(r *http.Request, screenIsDefault bool, lostRoute *sync.O
 	}
 }
 
+// judge classes the sample and sets its judged time, budget and verdict.
+// q.mu is held, and the first byte has been stamped.
+func (q *writer) judge() {
+	s := &q.sample
+	s.Latency = s.TTFB
+	switch {
+	case s.Method == http.MethodGet || s.Method == http.MethodHead:
+		s.Class, s.Budget = ClassWarm, ms(WarmBudget)
+		if q.cold {
+			s.Class, s.Budget = ClassCold, ms(ColdBudget)
+		}
+	case isWrite(s.Method):
+		s.Class, s.Budget = ClassWrite, ms(WriteBudget)
+		s.Latency = max(0, s.TTFB-s.BodyRead)
+	}
+	s.Over = s.Budget > 0 && s.Latency > s.Budget
+}
+
+// Counter receives the outbound requests TimeDoer sees on a context that
+// carries it (WithCounter) when no measured request owns that context: a
+// background job's run, so its requests are charged to the job rather
+// than to the recorder's background counts. CountCall is called from the
+// goroutine making the request, so it must be safe for concurrent use.
+type Counter interface {
+	CountCall(name string)
+}
+
+type counterKey struct{}
+
+// WithCounter returns ctx carrying k. A measured request on a context
+// derived from it still counts its own calls; k gets the rest.
+func WithCounter(ctx context.Context, k Counter) context.Context {
+	return context.WithValue(ctx, counterKey{}, k)
+}
+
+func counterFrom(ctx context.Context) Counter {
+	k, _ := ctx.Value(counterKey{}).(Counter)
+	return k
+}
+
 // Doer is the one method of *http.Client that outbound calls use.
 type Doer interface {
 	Do(*http.Request) (*http.Response, error)
@@ -354,13 +462,14 @@ type Doer interface {
 
 // TimeDoer wraps d so that each Do is one span named name and one count
 // in Calls[name] on the measured request the outgoing request's context
-// belongs to. On a context no measured request owns it counts into c's
-// background counts instead (a nil c drops the count). So does a call
-// made on a measured request's context after that request finished,
-// by work it detached (context.WithoutCancel keeps the request's
-// values): the recorded sample never changes, and the call is still
-// counted somewhere. Counting is at the HTTP boundary, so every page of
-// a paginated listing is one count.
+// belongs to. On a context no measured request owns it counts into the
+// Counter the context carries (WithCounter), else into c's background
+// counts (a nil c drops the count). So does a call made on a measured
+// request's context after that request finished, by work it detached
+// (context.WithoutCancel keeps the request's values): the recorded
+// sample never changes, and the call is still counted somewhere.
+// Counting is at the HTTP boundary, so every page of a paginated listing
+// is one count.
 //
 // The span stays open until the response body reaches EOF or is closed,
 // whichever comes first, so a prompt header followed by a slow body is
@@ -382,7 +491,9 @@ type timedDoer struct {
 func (t *timedDoer) Do(req *http.Request) (*http.Response, error) {
 	q := fromContext(req.Context())
 	if q == nil || !q.call(t.name) {
-		if t.c != nil {
+		if k := counterFrom(req.Context()); k != nil {
+			k.CountCall(t.name)
+		} else if t.c != nil {
 			t.c.countBackground(t.name)
 		}
 		return t.d.Do(req)

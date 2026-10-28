@@ -32,6 +32,7 @@ import (
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
@@ -68,11 +69,18 @@ type perfScreenTarget struct {
 var perfQuiesce = func(fx *consoleFixture) {}
 
 // perfColdReset runs before a screen's cold request, so that it meets a
-// console that has cached nothing for it: no app-tab frames (appframe.go)
-// and no remembered account manifests.
+// console that has cached nothing for it: no app-tab frames (appframe.go),
+// no remembered account manifests and no metrics sweep (metricsview.go),
+// unless one is in flight.
 var perfColdReset = func(fx *consoleFixture) {
 	fx.srv.frames.forgetAll()
 	fx.srv.manifestSeen.Clear()
+	mc := &fx.srv.metricsCache
+	mc.mu.Lock()
+	if !mc.sweeping {
+		mc.at, mc.boxes, mc.alerts = time.Time{}, nil, nil
+	}
+	mc.mu.Unlock()
 }
 
 // perfEnforce is whether timing fails the walk: only in CI, where the
@@ -80,11 +88,38 @@ var perfColdReset = func(fx *consoleFixture) {
 // checks fail everywhere.
 func perfEnforce() bool { return os.Getenv("CI") != "" || os.Getenv("AMADAN_CI") != "" }
 
+// The walk's budgets are the console's own (internal/perf): a warm view,
+// one that made no S3 or host call before its first byte, has 150 ms; a
+// cold view 500 ms; and no view of a screen may take longer than 500 ms. A
+// write has 500 ms from when its body was read. The console's sample for
+// each request says which a view was (perf.Recorder.Last).
 const (
-	perfBudget      = 150 * time.Millisecond
-	perfWorstBudget = 450 * time.Millisecond
-	perfTotalBudget = 10 * time.Second
+	perfBudget      = perf.WarmBudget
+	perfColdBudget  = perf.ColdBudget
+	perfWorstBudget = perf.ColdBudget
+	perfWriteBudget = perf.WriteBudget
+	// perfTotalBudget was 10 s while the screens that read remotely on
+	// every view were over records, requested twice with latency off. The
+	// two-tier rule times them (a cold view and one repeat each, about 5 s
+	// of injected latency in all), so the walk takes about 11 s.
+	perfTotalBudget = 15 * time.Second
 )
+
+// perfBudgetOf is the first-byte budget of a read of class (perf.ClassWarm
+// or perf.ClassCold).
+func perfBudgetOf(class string) time.Duration {
+	if class == perf.ClassCold {
+		return perfColdBudget
+	}
+	return perfBudget
+}
+
+// perfRemeasure is whether the walk times the screens with an over record
+// as it times the rest, and prints whether each would pass, without
+// failing on them: CARLOS_PERF_REMEASURE=1, for the round that re-checks
+// the records. Off, an over screen is requested twice with latency off and
+// only its calls are printed, which keeps the walk inside perfTotalBudget.
+func perfRemeasure() bool { return os.Getenv("CARLOS_PERF_REMEASURE") != "" }
 
 // perfSeeds is what newPerfFixture seeded that perfTargets needs to spell
 // a path, and the walk's in-flight counter, keyed by fixture.
@@ -600,10 +635,17 @@ func perfWalkTargets(fx *consoleFixture) []perfScreenTarget {
 
 // perfStructural is the walk's fixture checks, made before anything is
 // measured: a parameterised screen with no target, a target or record
-// naming no screen, a skip record on a screen that also has targets.
-func perfStructural(inventory []string, targets map[string][]perfTarget, recs map[string]perfRecord) []string {
+// naming no screen, a skip record on a screen that also has targets. A
+// record may also name one of writes, the writes the walk makes
+// (perfWriteScreens); only an over record means anything there.
+func perfStructural(inventory []string, targets map[string][]perfTarget, recs map[string]perfRecord, writes ...string) []string {
 	inInv := map[string]bool{}
 	var problems []string
+	for _, s := range writes {
+		if rec, ok := recs[s]; ok && rec.Kind != "over" {
+			problems = append(problems, fmt.Sprintf("perf-budgets.txt line %d: %s is a write the walk makes; only an over record applies to it", rec.Line, s))
+		}
+	}
 	for _, s := range inventory {
 		inInv[s] = true
 		_, has := targets[s]
@@ -621,7 +663,7 @@ func perfStructural(inventory []string, targets map[string][]perfTarget, recs ma
 		}
 	}
 	for _, s := range slices.Sorted(mapKeys(recs)) {
-		if !inInv[s] {
+		if !inInv[s] && !slices.Contains(writes, s) {
 			problems = append(problems, fmt.Sprintf("perf-budgets.txt line %d names %q, which is not in the inventory: stale, delete it", recs[s].Line, s))
 		}
 	}
@@ -666,7 +708,9 @@ func (b perfBearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-// perfResult is one walked request's measurement.
+// perfResult is one walked request's measurement. class and latency are
+// the console's own sample's: whether it was warm or cold (or a write),
+// and the time it judged (a write's, from its body read).
 type perfResult struct {
 	ttfb      time.Duration
 	status    int
@@ -675,6 +719,18 @@ type perfResult struct {
 	notIdle   bool
 	location  string
 	bodyStart string
+	class     string
+	latency   time.Duration
+}
+
+// perfSampled fills r's class and latency from the console's newest
+// sample, which is r's: the walk makes one request at a time and waits for
+// its handler to return.
+func perfSampled(fx *consoleFixture, r *perfResult) {
+	if s, ok := fx.srv.perf.Last(); ok {
+		r.class = s.Class
+		r.latency = time.Duration(s.Latency * float64(time.Millisecond))
+	}
 }
 
 // perfOnce makes one request and reads it to the end; TTFB is httptrace's
@@ -709,10 +765,23 @@ func perfOnce(fx *consoleFixture, lat *perfLatency, c *http.Client, tg perfTarge
 	}
 	r.bodyStart = string(body)
 	r.notIdle = !perfIdle(seeds.inflight, 2*time.Second)
+	perfSampled(fx, &r)
 	perfQuiesce(fx)
 	s1, h1 := lat.Calls()
 	r.s3, r.host = s1-s0, h1-h0
 	return r
+}
+
+// perfMedian is the median of ds, which it sorts; zero for none.
+func perfMedian(ds []time.Duration) time.Duration {
+	if len(ds) == 0 {
+		return 0
+	}
+	slices.Sort(ds)
+	if n := len(ds); n%2 == 0 {
+		return (ds[n/2-1] + ds[n/2]) / 2
+	}
+	return ds[len(ds)/2]
 }
 
 // perfIdle waits up to grace for every handler to return.
@@ -773,7 +842,7 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 	fx, lat := newPerfFixture(t)
 	recs := loadPerfBudgets(t)
 	inventory := perfInventory(fx.srv.claimEntries.snapshot())
-	if problems := perfStructural(inventory, perfTargets(fx), recs); len(problems) > 0 {
+	if problems := perfStructural(inventory, perfTargets(fx), recs, perfWriteScreens...); len(problems) > 0 {
 		for _, p := range problems {
 			t.Error(p)
 		}
@@ -805,6 +874,11 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 		return false
 	}
 
+	remeasure := perfRemeasure()
+	// verdicts is, per screen with an over record, what fails under the
+	// rule when remeasuring ("" for a target that passes).
+	verdicts := map[string][]string{}
+	var verdictOrder []string
 	var table []string
 	for _, w := range perfWalkTargets(fx) {
 		tg := w.Target
@@ -817,7 +891,7 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 		if w.Record != nil {
 			kind = w.Record.Kind
 		}
-		if kind == "over" {
+		if kind == "over" && !remeasure {
 			lat.Enable(false)
 			var r perfResult
 			for i := 0; i < 2; i++ {
@@ -825,9 +899,14 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 				check(label, tg, r)
 			}
 			t.Logf("%s: over (%s): %d S3 and %d host calls warm", label, w.Record.Reason, r.s3, r.host)
-			table = append(table, fmt.Sprintf("%s\t-\t-\t-\t%d+%d\tover", label, r.s3, r.host))
+			table = append(table, fmt.Sprintf("%s\t-\t-\t-\t-\t%d+%d\tover", label, r.s3, r.host))
 			continue
 		}
+
+		// fails is what this target breaks of the rule: errors in CI for
+		// a screen with no over record, a verdict for one with.
+		var fails []string
+		fail := func(format string, a ...any) { fails = append(fails, fmt.Sprintf(format, a...)) }
 
 		cold, coldCalls := "-", ""
 		if kind != "deferred" {
@@ -838,18 +917,25 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 			// started cost the test milliseconds.
 			r := perfOnce(fx, lat, c, tg, func() { lat.Enable(false) })
 			if check(label+" (cold)", tg, r) {
-				cold, coldCalls = ms(r.ttfb), fmt.Sprintf(" (%d+%d)", r.s3, r.host)
-				if r.ttfb > perfBudget {
-					timing("%s: cold first byte %sms, over %v", label, ms(r.ttfb), perfBudget)
+				cold, coldCalls = ms(r.ttfb), fmt.Sprintf(" (%d+%d %s)", r.s3, r.host, r.class)
+				if budget := perfBudgetOf(r.class); r.ttfb > budget {
+					fail("first view after a cache reset (%s) first byte %sms, over %v", r.class, ms(r.ttfb), budget)
 				}
 			}
 		}
 
-		lat.Enable(true)
-		var ttfbs []time.Duration
+		// Two views with latency off fill whatever the screen caches, and are
+		// not counted. Then the counted views, with latency on: eight when
+		// the first is warm, for the warm median; one when it is cold, since
+		// a view that reads remotely every time has no warm median, and the
+		// cold view above, which made the most remote calls, is its second
+		// timed sample. That keeps the walk inside perfTotalBudget now that
+		// the screens that read on every view are timed.
+		var all, warm []time.Duration
 		var maxCalls, maxS3, maxHost int64
 		good := true
-		for i := 0; i < 10; i++ {
+		for i, n := 0, 10; i < n; i++ {
+			lat.Enable(i >= 2)
 			r := perfOnce(fx, lat, c, tg, nil)
 			if !check(label, tg, r) {
 				good = false
@@ -858,7 +944,13 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 			if i < 2 {
 				continue
 			}
-			ttfbs = append(ttfbs, r.ttfb)
+			if i == 2 && r.class == perf.ClassCold {
+				n = 3
+			}
+			all = append(all, r.ttfb)
+			if r.class == perf.ClassWarm {
+				warm = append(warm, r.ttfb)
+			}
 			if r.s3+r.host > maxCalls {
 				maxCalls, maxS3, maxHost = r.s3+r.host, r.s3, r.host
 			}
@@ -867,14 +959,39 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 		if !good {
 			continue
 		}
-		slices.Sort(ttfbs)
-		median, worst := (ttfbs[3]+ttfbs[4])/2, ttfbs[len(ttfbs)-1]
-		table = append(table, fmt.Sprintf("%s\t%s%s\t%s\t%s\t%d+%d\t%s", label, cold, coldCalls, ms(median), ms(worst), maxS3, maxHost, kind))
-		t.Logf("%s: cold %sms, median %sms, worst %sms, calls %d S3 + %d host", label, cold, ms(median), ms(worst), maxS3, maxHost)
-		if kind == "deferred" {
-			if worst > perfWorstBudget {
-				timing("%s: worst first byte %sms, over %v", label, ms(worst), perfWorstBudget)
+		worst := slices.Max(all)
+		median := perfMedian(all)
+		warmMedian := "-"
+		if len(warm) > 0 {
+			m := perfMedian(warm)
+			warmMedian = ms(m)
+			if kind != "deferred" && m > perfBudget {
+				fail("warm median first byte %sms, over %v", ms(m), perfBudget)
 			}
+		}
+		if worst > perfWorstBudget {
+			fail("worst first byte %sms, over %v", ms(worst), perfWorstBudget)
+		}
+		table = append(table, fmt.Sprintf("%s\t%s%s\t%d/%d\t%s\t%s\t%d+%d\t%s", label, cold, coldCalls, len(warm), len(all), warmMedian, ms(worst), maxS3, maxHost, kind))
+		t.Logf("%s: cold %sms%s, warm %d of %d (median %sms), median %sms, worst %sms, calls %d S3 + %d host",
+			label, cold, coldCalls, len(warm), len(all), warmMedian, ms(median), ms(worst), maxS3, maxHost)
+		if kind == "over" {
+			if _, seen := verdicts[w.Screen]; !seen {
+				verdictOrder = append(verdictOrder, w.Screen)
+				verdicts[w.Screen] = []string{}
+			}
+			for _, f := range fails {
+				verdicts[w.Screen] = append(verdicts[w.Screen], tg.Path+": "+f)
+			}
+			if maxCalls > 0 {
+				verdicts[w.Screen+"\x00calls"] = append(verdicts[w.Screen+"\x00calls"], fmt.Sprintf("%s %d", tg.Path, maxCalls))
+			}
+			continue
+		}
+		for _, f := range fails {
+			timing("%s: %s", label, f)
+		}
+		if kind == "deferred" {
 			continue
 		}
 		allow := int64(0)
@@ -882,22 +999,105 @@ func TestConsoleScreensMeetTheBudget(t *testing.T) {
 			allow = int64(w.Record.Calls)
 		}
 		if maxCalls > allow {
-			t.Errorf("%s: %d remote calls on a warm GET (%d S3, %d host), allowance %d: remove them, or record calls/over in testdata/perf-budgets.txt",
+			t.Errorf("%s: %d remote calls on a repeat view (%d S3, %d host), allowance %d: remove them, or record calls/over in testdata/perf-budgets.txt",
 				label, maxCalls, maxS3, maxHost, allow)
 		}
-		if median > perfBudget {
-			timing("%s: median first byte %sms, over %v", label, ms(median), perfBudget)
+	}
+	for _, screen := range verdictOrder {
+		calls := verdicts[screen+"\x00calls"]
+		callNote := "no remote calls on a repeat view"
+		if len(calls) > 0 {
+			callNote = "remote calls on a repeat view: " + strings.Join(calls, ", ")
 		}
-		if worst > perfWorstBudget {
-			timing("%s: worst first byte %sms, over %v", label, ms(worst), perfWorstBudget)
+		if fs := verdicts[screen]; len(fs) > 0 {
+			t.Logf("REMEASURE %s: still over: %s (%s)", screen, strings.Join(fs, "; "), callNote)
+		} else {
+			t.Logf("REMEASURE %s: passes the rule (%s)", screen, callNote)
 		}
 	}
-	t.Logf("screen\tcold ms\tmedian ms\tworst ms\tcalls (S3+host)\trecord\n%s", strings.Join(table, "\n"))
+
+	table = append(table, perfWalkWrites(t, fx, lat, clients.paul, recs, timing)...)
+	t.Logf("screen\tcold ms (calls, class)\twarm views\twarm median ms\tworst ms\tcalls (S3+host)\trecord\n%s", strings.Join(table, "\n"))
 	total := time.Since(began)
 	t.Logf("walk took %v", total.Round(time.Millisecond))
-	if enforce && total > perfTotalBudget {
+	if enforce && !remeasure && total > perfTotalBudget {
 		t.Errorf("the walk took %v, over %v", total.Round(time.Millisecond), perfTotalBudget)
 	}
+}
+
+// perfWriteScreens are the writes the walk makes, by registered pattern.
+var perfWriteScreens = []string{"POST /a/{sqid}/apps/{app}/promote"}
+
+// perfWalkWrites makes the walk's writes, once each with latency on, after
+// every screen's views (a write changes what they show), and judges each on
+// the console's own sample: from when its handler had read the request body
+// to its first byte, within perfWriteBudget, unless the write has an over
+// record, which is printed and never failed. It returns the walk table's
+// lines.
+func perfWalkWrites(t *testing.T, fx *consoleFixture, lat *perfLatency, c *http.Client, recs map[string]perfRecord,
+	timing func(string, ...any)) []string {
+	t.Helper()
+	seeds := perfSeedsOf(fx)
+	app := fx.path("/apps/kass")
+	csrf := sessionToken(t, fx, c)
+	writes := []struct {
+		screen, what string
+		do           func() (int, string)
+	}{
+		{"POST /a/{sqid}/apps/{app}/promote", "promote v2 to stable", func() (int, string) {
+			status, _, body := postForm(t, c, fx.ts.URL+app+"/promote",
+				url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v2"}, "confirmed": {"1"}})
+			return status, body
+		}},
+	}
+	if len(writes) != len(perfWriteScreens) {
+		t.Fatalf("perfWalkWrites makes %d writes, perfWriteScreens names %d", len(writes), len(perfWriteScreens))
+	}
+	var table []string
+	for i, w := range writes {
+		if w.screen != perfWriteScreens[i] {
+			t.Fatalf("perfWalkWrites write %d is %s, perfWriteScreens names %s", i, w.screen, perfWriteScreens[i])
+		}
+		s0, h0 := lat.Calls()
+		lat.Enable(true)
+		start := time.Now()
+		status, body := w.do()
+		took := time.Since(start)
+		lat.Enable(false)
+		if !perfIdle(seeds.inflight, 2*time.Second) {
+			t.Errorf("%s: a handler was still running 2s after its response", w.screen)
+			continue
+		}
+		var r perfResult
+		perfSampled(fx, &r)
+		s1, h1 := lat.Calls()
+		label := w.screen + " (" + w.what + ")"
+		if status != http.StatusSeeOther {
+			t.Errorf("%s answered %d, want 303:\n%s", label, status, body)
+			continue
+		}
+		if r.class != perf.ClassWrite {
+			t.Errorf("%s: the console's sample is class %q, want %q", label, r.class, perf.ClassWrite)
+			continue
+		}
+		rec, over := recs[w.screen]
+		kind := ""
+		if over {
+			kind = rec.Kind
+		}
+		table = append(table, fmt.Sprintf("%s\t-\t-\t%s after the body (%s whole request)\t-\t%d+%d\twrite %s", label, ms(r.latency), ms(took), s1-s0, h1-h0, kind))
+		t.Logf("%s: %sms from the body read to the first byte (%sms for the whole request), %d S3 + %d host calls", label, ms(r.latency), ms(took), s1-s0, h1-h0)
+		if r.latency > perfWriteBudget {
+			if over {
+				t.Logf("%s: over (%s): %sms after the body, over %v", label, rec.Reason, ms(r.latency), perfWriteBudget)
+			} else {
+				timing("%s: %sms from the body read to the first byte, over %v", label, ms(r.latency), perfWriteBudget)
+			}
+		} else if over {
+			t.Logf("REMEASURE %s: passes the rule (%sms after the body)", w.screen, ms(r.latency))
+		}
+	}
+	return table
 }
 
 // perfSessionCeiling reads testdata/perf-session-s3.txt: one line,

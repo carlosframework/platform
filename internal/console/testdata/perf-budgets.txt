@@ -1,19 +1,31 @@
 # Console perf budgets. One record per line; blank lines and comments are
 # ignored. Read by the perf walk (perfbudgets_test.go).
 #
-#   <screen> over: <reason>        known slow today; measured and printed, never
-#                                  failed; the next round deletes the record
+# The rule (internal/perf): a view that made no S3 or host call before its
+# first byte is warm, and the walk holds a screen's warm views to a median
+# of 150 ms; a view that made one is cold, held to 500 ms; no view of a
+# screen may take longer than 500 ms. A write the walk makes has 500 ms from
+# when its request body was read. By default a repeat view makes no remote
+# call at all.
+#
+#   <screen> over: <reason>        fails the rule today; measured and printed,
+#                                  never failed; the next round deletes the
+#                                  record (CARLOS_PERF_REMEASURE=1 times these
+#                                  screens and prints whether each would pass)
 #   <screen> calls <n>: <reason>   this screen may make n remote calls on a
-#                                  warm-cache GET (n >= 1)
+#                                  repeat view (n >= 1); each such view is
+#                                  cold, so it is held to 500 ms
 #   <screen> deferred: <reason>    a deferred-part endpoint: timed and printed,
-#                                  exempt from 150 ms and the call count
+#                                  held only to the 500 ms worst, exempt from
+#                                  the warm median and the call count
 #   <screen> skip: <reason>        not requested (a POST-only door that answers
 #                                  GET with the gate's 404, a JSON door)
 #
 # <screen> is the registered pattern verbatim: "GET /a/{sqid}/apps/{app}" (an
 # upper-case method, a space, the path) or "/fleet/architecture" (a method-less
 # registration). Every record needs a reason after the colon. A screen may
-# appear once.
+# appear once. A write the walk makes (perfWriteScreens) may have an over
+# record and nothing else.
 #
 # A # starts a comment that runs to the end of the line, so a reason cannot
 # contain one: name a discussion as "discussion 404", not "#404". A comment
@@ -29,7 +41,7 @@ GET /static/{hash}/{file...} skip: static asset, not a screen; consolePerfSkip l
 /fleet/economics/scenarios skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
 /fleet/economics/tier skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
 
-# Deferred parts: timed and printed, exempt from 150 ms and the call count.
+# Deferred parts: timed and printed, held to the 500 ms worst only.
 GET /a/{sqid}/apps/new calls 1: the account telemetry settings, which set the analytics checkbox the form starts from (1 S3 call warm, 10 ms or less)
 
 # The CLI doors flagship's speed table put slowest (console-perf-hot-routes,
@@ -42,39 +54,44 @@ GET /api/cli/apps/{account}/{app}/instances calls 50: carlos instances list: the
 GET /api/cli/system/status calls 14: carlos system status: the canary and stable pointers, bootstrap/carlos (a conditional read once its ETag is known, so an unchanged binary is not downloaded again), and the same box reports; median about 130 ms
 GET /a/{sqid}/apps/{app}/logs/data deferred: deferred part (the Logs tab's data endpoint)
 
-# Known slow today (measured 2026-10-26 after console-perf-quick-wins, with
-# 25 ms per S3 request and 40 ms per app-host call; counts and times
-# re-measured 2026-10-27 after console-perf-hot-routes, whose fixture has
-# seven boxes and six edges files, and whose app-tab frame reads at once).
-# The next round deletes these. "the app-tab frame" is what every app tab reads before its own part:
-# the production flag, the pipeline, and a listing plus one read per channel
-# (6 S3 calls). It is cached per app for 30 s (appframe.go), so a warm view
-# reads none of it; the account manifest is read once per process and then
-# remembered. A cold view (perfColdReset) reads both: 7 S3 calls, about
-# 80 ms now the frame's reads run at once.
-# The walk prints only warm counts for these records; the cold counts below
-# were measured by walking with each record turned into a calls record.
-/fleet/architecture over: reads economics/active.json, infra/inventory.json and status/fleet.json, and lists and reads every box report (12 S3 calls warm and cold, median about 370 ms)
-GET /a/{sqid}/apps/{app} over: Overview is the release listing and every manifest (3 S3 calls warm, median about 80 ms); cold, also the app-tab frame, the account manifest and every box's metrics hours for two days (141 S3 calls, about 610 ms)
-GET /a/{sqid}/apps/{app}/account-review over: a warm view reads nothing (0 S3 calls; the app-tab frame is cached); a cold view reads the frame and the account manifest (7 S3 calls, about 80 ms)
-GET /a/{sqid}/apps/{app}/activity over: a warm view reads nothing (0 S3 calls; the app-tab frame is cached); a cold view reads the frame and the account manifest (7 S3 calls, about 80 ms)
-GET /a/{sqid}/apps/{app}/analytics over: both telemetry settings, the analytics day listing and one day read (4 S3 calls warm, median about 105 ms); cold, also the app-tab frame and the account manifest (11 S3 calls, about 180 ms)
-GET /a/{sqid}/apps/{app}/availability over: both telemetry settings and three listings and a read each for the log and error chunks (10 S3 calls warm, median about 260 ms); cold, also the app-tab frame and the account manifest (17 S3 calls, about 335 ms)
-GET /a/{sqid}/apps/{app}/errors over: both telemetry settings and three listings and a read each for the log and error chunks (10 S3 calls warm, median about 260 ms); cold, also the app-tab frame and the account manifest (17 S3 calls, about 335 ms)
-GET /a/{sqid}/apps/{app}/instances over: instances.json, and every edges file and box report listed and read once per view (17 S3 calls warm, median about 500 ms: the edges files are still read one after another); cold, also the app-tab frame and the account manifest (24 S3 calls and 1 host call, about 615 ms)
-GET /a/{sqid}/apps/{app}/instances/{host} over: the instance record, instances.json, the edges listing, and the box reports and the fleet box reports listed and read once per view (14 S3 calls warm, median about 210 ms); cold, also the app-tab frame and the account manifest (21 S3 calls, about 290 ms)
-GET /a/{sqid}/apps/{app}/logs over: three listings for the log chunks and a chunk read; the host picker uses the records the page already holds (4 S3 calls warm, median about 105 ms); cold, also the app-tab frame and the account manifest (11 S3 calls, about 180 ms)
-GET /a/{sqid}/apps/{app}/releases over: the release and tag listings, at most 20 manifests, retention and instances.json (6 S3 calls warm, median about 160 ms; 4 on the fixture's empty page 2); cold, also the app-tab frame and the account manifest (13 S3 calls, about 235 ms; 11 on page 2)
-GET /a/{sqid}/apps/{app}/settings over: the one-key app listing for the rename check (a second for the legacy prefix when the first is empty) and the swap policy (2 S3 calls warm, 3 at most, median about 55 ms); cold, also the app-tab frame and the account manifest (9 S3 calls, about 130 ms)
-GET /a/{sqid}/apps/{app}/settings/{section} over: Domains still reads the domain claims, cert-warm records, every box report and every instance record (16 S3 calls warm, median about 420 ms; 24 cold); the other sections read only their own data, warm (cold adds the app-tab frame and the account manifest, 7 more): General 2 (cold 9), Environments 5 (12), Storage 4 (11), Email 1 (8), Feature flags 1 (8), Errors and analytics 2 (9), the pipeline section, Placement and Delete none (7); the advanced redirect none, warm or cold
-GET /a/{sqid}/fleet over: reads status/fleet.json and lists and reads each customer fleet's box reports (3 S3 calls warm and cold, median about 80 ms)
-GET /a/{sqid}/fleets/{fleet} over: lists and reads the fleet's box reports (2 S3 calls warm and cold, median about 55 ms)
-GET /a/{sqid}/plan/keep over: the lapse inventory lists every app's instance records and reads each one, lists every app's sidecar records, and lists the domain claims (8 S3 calls warm for two apps and three instances, median 209 ms; it grows with the account)
-GET /a/{sqid}/settings calls 2: the account telemetry settings and the storage entitlement
-GET /a/{sqid}/trash over: reads each trashed app's deleted.json marker (1 S3 call warm and cold per app)
-GET /fleet over: the dashboard reads status/fleet.json, lists and reads every box report once each, and for a store operator lists and reads the storage entitlements, the same reads Boxes makes, all at once; operator pages are seldom viewed and carry no cache, and its SQLite reads add no remote call (12 S3 calls warm and cold, median about 133 ms, inside the budget; kept out of the timed walk, whose eleven views of it would cost 1.5 s of the walk's 10 s)
-GET /fleet/boxes over: lists and reads every box report, reads status/fleet.json, and lists and reads the storage entitlements, all at once; operator pages are seldom viewed and carry no cache (12 S3 calls warm and cold, median about 133 ms, inside the budget; kept out of the timed walk as Dashboard is)
-GET /fleet/economics over: a cold view reads the period's usage days ten at a time, each no further than 8 MiB, and keeps the settled ones, every day before yesterday, for up to 6 h (console-economics-speed); month to date on the 27th, five objects a day and six more: 141 S3 calls, about 400 ms, with nothing held (was 168 one after another, about 4.3 s); 16 S3 calls, about 110 ms, once a view or the hourly economics pass has read the settled days; warm views come from the 60 s cache (0 S3 calls)
-GET /fleet/economics/accounts over: shares /fleet/economics's sweep and its settled days, so its own cold view is that same sweep (141 S3 calls with nothing held, 16 with the settled days held, on the 27th); 0 S3 calls warm
-GET /fleet/metrics over: a cold view reads every box's metrics hours for two days (about 120 S3 calls, counted in Overview's cold view); warm views are cached (0 S3 calls), and the walk never sees it cold: the app pages before it fill that cache and perfColdReset leaves it
-GET /fleet/store over: lists the storage entitlements and the storage usage days and reads each pending application (3 S3 calls warm and cold, median about 80 ms)
+# Screens that read remotely on every view (re-measured 2026-10-28 against
+# the two-tier rule, 25 ms per S3 request and 40 ms per app-host call; each
+# was an over record under the 150 ms rule and now passes: cold first view
+# and every repeat view under 500 ms). "the app-tab frame" is what every app
+# tab reads before its own part: the production flag, the pipeline, and a
+# listing plus one read per channel (6 S3 calls), cached per app for 30 s
+# (appframe.go); the account manifest is read once per process. A cold view
+# (perfColdReset) reads both: 7 S3 calls, about 80 ms.
+/fleet/architecture calls 12: reads economics/active.json, infra/inventory.json and status/fleet.json, and lists and reads every box report (12 S3 calls warm and cold, about 390 ms)
+GET /a/{sqid}/apps/{app}/analytics calls 4: both telemetry settings, the analytics day listing and one day read (about 105 ms); cold, also the app-tab frame and the account manifest (11 S3 calls, about 190 ms)
+GET /a/{sqid}/apps/{app}/availability calls 10: both telemetry settings and three listings and a read each for the log and error chunks (about 265 ms); cold, also the app-tab frame and the account manifest (17 S3 calls, about 340 ms)
+GET /a/{sqid}/apps/{app}/errors calls 10: both telemetry settings and three listings and a read each for the log and error chunks (about 265 ms); cold, also the app-tab frame and the account manifest (17 S3 calls, about 340 ms)
+GET /a/{sqid}/apps/{app}/logs calls 4: three listings for the log chunks and a chunk read; the host picker uses the records the page already holds (about 105 ms); cold, also the app-tab frame and the account manifest (11 S3 calls, about 185 ms)
+GET /a/{sqid}/apps/{app}/releases calls 6: the release and tag listings, at most 20 manifests, retention and instances.json (about 165 ms; 4 on the fixture's empty page 2); cold, also the app-tab frame and the account manifest (13 S3 calls, about 240 ms; 11 on page 2)
+GET /a/{sqid}/apps/{app}/settings calls 3: the one-key app listing for the rename check (a second for the legacy prefix when the first is empty) and the swap policy (2 S3 calls on the fixture, about 55 ms); cold, also the app-tab frame and the account manifest (9 S3 calls, about 160 ms)
+GET /a/{sqid}/fleet calls 3: reads status/fleet.json and lists and reads each customer fleet's box reports (about 90 ms); cold, also the fleets' box report listings (36 S3 calls, about 245 ms)
+GET /a/{sqid}/fleets/{fleet} calls 2: lists and reads the fleet's box reports (2 S3 calls warm and cold, about 55 ms)
+GET /a/{sqid}/plan/keep calls 8: the lapse inventory lists every app's instance records and reads each one, lists every app's sidecar records, and lists the domain claims (8 S3 calls for two apps and three instances, about 210 ms; it grows with the account)
+GET /a/{sqid}/settings calls 2: the account telemetry settings and the storage entitlement (about 53 ms warm and cold)
+GET /a/{sqid}/trash calls 1: reads each trashed app's deleted.json marker (1 S3 call per trashed app, about 28 ms)
+GET /fleet calls 12: the dashboard reads status/fleet.json, lists and reads every box report once each, and for a store operator lists and reads the storage entitlements, the same reads Boxes makes, all at once; operator pages carry no cache (12 S3 calls warm and cold, about 140 ms)
+GET /fleet/boxes calls 12: lists and reads every box report, reads status/fleet.json, and lists and reads the storage entitlements, all at once; operator pages carry no cache (12 S3 calls warm and cold, about 140 ms)
+GET /fleet/store calls 3: lists the storage entitlements and the storage usage days and reads each pending application (3 S3 calls warm and cold, about 80 ms)
+
+# Known slow today: fails the two-tier rule (re-measured 2026-10-28 with
+# CARLOS_PERF_REMEASURE=1, 25 ms per S3 request and 40 ms per app-host call;
+# the cold view starts with no app-tab frame, no account manifest and no
+# metrics sweep, which a console that has seen no metrics view for two
+# minutes (metricsStaleServeCeiling) does not have either). The next round
+# deletes these.
+GET /a/{sqid}/apps/{app} over: cold, the app-tab frame, the account manifest and every box's metrics hours for two days (141 S3 calls, about 715 ms, over 500 ms); a repeat view is the release listing and every manifest (3 S3 calls, about 80 ms)
+GET /a/{sqid}/apps/{app}/instances over: cold, the app-tab frame, the account manifest, the metrics sweep, instances.json, and every edges file and box report (122 S3 calls and 1 host call, about 1,315 ms, over 500 ms); a repeat view still reads instances.json and every edges file and box report (17 S3 calls, 500 to 620 ms, at or over 500 ms: the edges files are read one after another)
+GET /a/{sqid}/apps/{app}/instances/{host} over: cold, the app-tab frame, the account manifest and the metrics sweep beside the instance record, instances.json, the edges listing and the box and fleet box reports (119 S3 calls, about 505 ms, over 500 ms); a repeat view reads the last five (14 S3 calls, 210 to 325 ms)
+GET /a/{sqid}/apps/{app}/settings/{section} over: Domains reads the domain claims, cert-warm records, every box report and every instance record (16 S3 calls on a repeat view, 430 to 470 ms; cold 24, about 555 ms, over 500 ms); every other section passes and reads only its own data on a repeat view: General 2 (cold 9), Environments 5 (12), Storage 4 (11), Email 1 (8), Feature flags 1 (8), Errors and analytics 2 (9), the pipeline section, Placement and Delete none (7); the advanced redirect none, warm or cold
+POST /a/{sqid}/apps/{app}/promote over: promoting v2 to stable reads and writes 18 S3 objects, about 520 ms from the body read to the first byte, over 500 ms (console-slow-writes is speeding it up)
+
+# Deleted 2026-10-28, passing the two-tier rule with no remote call on a
+# repeat view: account-review and activity (cold 7 S3 calls, about 80 ms),
+# /fleet/economics (cold 146 S3 calls, about 410 ms), /fleet/economics/accounts
+# and /fleet/metrics (cold 98 S3 calls, about 160 ms).
+

@@ -65,10 +65,12 @@ func seedOperatorShotExtras(t *testing.T, fx *consoleFixture) {
 }
 
 // TestOperatorScreenshots is a review aid, not acceptance: it renders every
-// operator page on the seeded world at 1280 and 390 px wide, light and
-// dark, with headless Chromium, into $CONSOLE_OPS_SHOTS_DIR as
-// <page>-<width>-<scheme>.png. It is skipped unless that directory is set
-// and chromium is on the PATH.
+// operator page on the seeded world at 1280, 1024 (the rail beside a
+// narrow main column) and 390 px wide, light and dark, with headless
+// Chromium, into $CONSOLE_OPS_SHOTS_DIR as <page>-<width>-<scheme>.png.
+// $CONSOLE_OPS_SHOTS_PAGES, a comma-separated list of shot names, narrows
+// it to those pages. It is skipped unless that directory is set and
+// chromium is on the PATH.
 //
 // Two servers on 127.0.0.1 stand in front of the console: each adds Paul's
 // session cookie to every request, and the dark one also marks every HTML
@@ -131,8 +133,17 @@ func TestOperatorScreenshots(t *testing.T) {
 		srv  *httptest.Server
 	}{{"light", front(false)}, {"dark", front(true)}}
 
+	only := map[string]bool{}
+	for _, name := range strings.Split(os.Getenv("CONSOLE_OPS_SHOTS_PAGES"), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			only[name] = true
+		}
+	}
 	for _, pg := range opShotPages {
-		for _, width := range []int{1280, 390} {
+		if len(only) > 0 && !only[pg.name] {
+			continue
+		}
+		for _, width := range []int{1280, 1024, 390} {
 			for _, sc := range schemes {
 				out := filepath.Join(dir, pg.name+"-"+strconv.Itoa(width)+"-"+sc.name+".png")
 				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

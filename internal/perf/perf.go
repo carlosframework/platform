@@ -2,11 +2,17 @@
 // keeps what it measured: a bounded ring of recent samples, summarised
 // per route as p50 and p95.
 //
-// The design follows Rastrillo's perf package, without its labels, cold
-// start or startup span: the console has no cold-start budget. The
-// budget is judged on time to first byte, so a download or a stream that
-// starts quickly is not a failure however long it runs, and only a read
-// (GET or HEAD) has one.
+// The design follows Rastrillo's perf package, without its labels or
+// startup span. The rule is two-tier, Tito Go's and Rastrillo's: a read
+// (GET or HEAD) is warm when it made no outbound call before its first
+// byte, so it was served from memory and the console's own database, and
+// cold when it made at least one (an S3 or box request). A warm read has
+// WarmBudget, a cold one ColdBudget, both judged on time to first byte, so
+// a download or a stream that starts quickly is not a failure however
+// long it runs. A write (POST, PUT, PATCH, DELETE) has WriteBudget,
+// judged from when the handler had read the request body to the first
+// byte, so an upload's transfer time is not charged to the console. Any
+// other method has no budget.
 //
 // A sample's Screen is a route pattern, never a path. A path can carry a
 // token, and an over-budget warning is a log line that outlives the
@@ -24,10 +30,29 @@ import (
 // ring, so a busy process's memory is bounded by construction.
 const Capacity = 2048
 
-// DefaultBudget is the first-byte budget for a GET or HEAD.
-const DefaultBudget = 150 * time.Millisecond
+// The budgets.
+const (
+	// WarmBudget is the first-byte budget for a warm read: a GET or HEAD
+	// that made no outbound call before its first byte.
+	WarmBudget = 150 * time.Millisecond
+	// ColdBudget is the first-byte budget for a cold read: a GET or HEAD
+	// that made at least one outbound call (S3 or a box) before its first
+	// byte.
+	ColdBudget = 500 * time.Millisecond
+	// WriteBudget is a write's budget (POST, PUT, PATCH, DELETE), from
+	// the moment its handler had read the request body to its first byte.
+	WriteBudget = 500 * time.Millisecond
+)
 
-// Sample is one request. Times are in milliseconds.
+// A sample's class: which budget it was judged against.
+const (
+	ClassWarm  = "warm"
+	ClassCold  = "cold"
+	ClassWrite = "write"
+)
+
+// Sample is one request. Times are in milliseconds from the request's
+// start.
 type Sample struct {
 	At     time.Time          `json:"at"`
 	Screen string             `json:"screen"`
@@ -38,20 +63,44 @@ type Sample struct {
 	Spans  map[string]float64 `json:"spans_ms,omitempty"`
 	// Calls counts the outbound HTTP requests the request made, by span
 	// name.
-	Calls  map[string]int `json:"calls,omitempty"`
-	Budget float64        `json:"budget_ms"`
-	Over   bool           `json:"over_budget"`
+	Calls map[string]int `json:"calls,omitempty"`
+	// BodyRead is when the handler had read the request body: the read
+	// that reached its end (EOF, or as many bytes as Content-Length
+	// declared), else the last read before the first byte. Zero when it
+	// read none before the first byte.
+	BodyRead float64 `json:"body_read_ms,omitempty"`
+	// Class is ClassWarm or ClassCold for a GET or HEAD, ClassWrite for a
+	// POST, PUT, PATCH or DELETE, and "" for any other method, which has
+	// no budget.
+	Class string `json:"class,omitempty"`
+	// Latency is the time judged against Budget: TTFB for a read, TTFB
+	// less BodyRead for a write.
+	Latency float64 `json:"latency_ms"`
+	Budget  float64 `json:"budget_ms"`
+	Over    bool    `json:"over_budget"`
 }
 
-// Group is one screen and method's requests.
+// Group is one screen and method's requests. A GET or HEAD group counts
+// its warm and cold requests apart, each against its own budget; a
+// write group's requests are all Writes.
 type Group struct {
-	Screen   string  `json:"screen"`
-	Method   string  `json:"method"`
-	Requests int     `json:"requests"`
-	Over     int     `json:"over_budget"`
-	P50      float64 `json:"p50_ms"`
-	P95      float64 `json:"p95_ms"`
-	Total95  float64 `json:"total_p95_ms"`
+	Screen   string `json:"screen"`
+	Method   string `json:"method"`
+	Requests int    `json:"requests"`
+	// Over is every request over its budget: WarmOver, ColdOver and
+	// WriteOver together.
+	Over      int `json:"over_budget"`
+	Warm      int `json:"warm"`
+	WarmOver  int `json:"warm_over_budget"`
+	Cold      int `json:"cold"`
+	ColdOver  int `json:"cold_over_budget"`
+	Writes    int `json:"writes"`
+	WriteOver int `json:"write_over_budget"`
+	// P50 and P95 are of Latency, the judged time: first byte for a
+	// read, from the body read to the first byte for a write.
+	P50     float64 `json:"p50_ms"`
+	P95     float64 `json:"p95_ms"`
+	Total95 float64 `json:"total_p95_ms"`
 	// Calls is summed over the group's samples.
 	Calls map[string]int `json:"calls,omitempty"`
 }
@@ -64,7 +113,7 @@ type Recorder struct {
 	next    int
 
 	// background counts outbound requests made on a context no measured
-	// request owns, since the process started.
+	// request owns and no Counter claims, since the process started.
 	background map[string]int64
 
 	// Over-budget logging is throttled twice, both on a rolling minute:
@@ -113,6 +162,18 @@ func (c *Recorder) Snapshot() []Sample {
 	return out
 }
 
+// Last returns the most recent sample, and false when there is none. A
+// test that makes one request at a time reads that request's class and
+// judged time here.
+func (c *Recorder) Last() (Sample, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.samples) == 0 {
+		return Sample{}, false
+	}
+	return cloneSample(c.samples[(c.next+len(c.samples)-1)%len(c.samples)]), true
+}
+
 // cloneSample returns s with its own Spans and Calls maps.
 func cloneSample(s Sample) Sample {
 	if s.Spans != nil {
@@ -136,8 +197,9 @@ func cloneSample(s Sample) Sample {
 func (c *Recorder) Groups() []Group { return Groups(c.Snapshot()) }
 
 // Background returns how many outbound requests, by span name, were made
-// on a context no measured request owns (background passes, view-cache
-// loads), counted since the process started. It is a copy.
+// on a context that neither a measured request owns nor a Counter claims
+// (view-cache loads, start-up reads, a pass outside the job registry),
+// counted since the process started. It is a copy.
 func (c *Recorder) Background() map[string]int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -157,8 +219,8 @@ func (c *Recorder) countBackground(name string) {
 	c.mu.Unlock()
 }
 
-// Groups buckets samples by screen and method, with first-byte p50 and
-// p95 and total p95, slowest p95 first. Ties break by method, then
+// Groups buckets samples by screen and method, with the judged time's p50
+// and p95 and total p95, slowest p95 first. Ties break by method, then
 // screen.
 func Groups(samples []Sample) []Group {
 	type key struct{ screen, method string }
@@ -170,13 +232,30 @@ func Groups(samples []Sample) []Group {
 	out := make([]Group, 0, len(buckets))
 	for k, ss := range buckets {
 		g := Group{Screen: k.screen, Method: k.method, Requests: len(ss)}
-		ttfb := make([]float64, 0, len(ss))
+		latency := make([]float64, 0, len(ss))
 		total := make([]float64, 0, len(ss))
 		for _, s := range ss {
 			if s.Over {
 				g.Over++
 			}
-			ttfb = append(ttfb, s.TTFB)
+			switch s.Class {
+			case ClassWarm:
+				g.Warm++
+				if s.Over {
+					g.WarmOver++
+				}
+			case ClassCold:
+				g.Cold++
+				if s.Over {
+					g.ColdOver++
+				}
+			case ClassWrite:
+				g.Writes++
+				if s.Over {
+					g.WriteOver++
+				}
+			}
+			latency = append(latency, s.Latency)
 			total = append(total, s.Total)
 			for name, n := range s.Calls {
 				if g.Calls == nil {
@@ -185,8 +264,8 @@ func Groups(samples []Sample) []Group {
 				g.Calls[name] += n
 			}
 		}
-		g.P50 = percentile(ttfb, 50)
-		g.P95 = percentile(ttfb, 95)
+		g.P50 = percentile(latency, 50)
+		g.P95 = percentile(latency, 95)
 		g.Total95 = percentile(total, 95)
 		out = append(out, g)
 	}
@@ -233,8 +312,9 @@ func (c *Recorder) add(s Sample, log *slog.Logger) {
 	c.mu.Unlock()
 	if emit && log != nil {
 		log.Warn("request over performance budget",
-			"screen", s.Screen, "method", s.Method, "status", s.Status,
-			"ttfb_ms", s.TTFB, "total_ms", s.Total, "budget_ms", s.Budget, "spans_ms", s.Spans)
+			"screen", s.Screen, "method", s.Method, "status", s.Status, "class", s.Class,
+			"latency_ms", s.Latency, "ttfb_ms", s.TTFB, "body_read_ms", s.BodyRead,
+			"total_ms", s.Total, "budget_ms", s.Budget, "spans_ms", s.Spans, "calls", s.Calls)
 	}
 }
 

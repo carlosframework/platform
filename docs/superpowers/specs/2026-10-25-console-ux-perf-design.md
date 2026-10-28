@@ -161,6 +161,17 @@ layout; dark-mode work beyond keeping new CSS on the existing variables.
 
 ### 2.1 The rule
 
+**Superseded 2026-10-28 (branch `console-budget-cold-warm`) by a two-tier
+rule, the one Tito Go and Rastrillo use.** A GET or HEAD that made no S3 or
+box request before its first byte is *warm* and has **150 ms**; one that made
+at least one is *cold* and has **500 ms**, both to first byte. A write (POST,
+PUT, PATCH, DELETE) has **500 ms** from the moment its handler had read the
+request body, so an upload's transfer time is not the console's latency. The
+constants are `perf.WarmBudget`, `perf.ColdBudget` and `perf.WriteBudget`; the
+CI walk holds warm views to a 150 ms median, every view to 500 ms, and the
+walk's writes to 500 ms after the body. The text below is the first round's
+rule, kept as history.
+
 Same rule as Rastrillo's `perf`:
 
 - A **GET or HEAD to a console screen** must send its first byte within
