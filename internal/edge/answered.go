@@ -58,10 +58,12 @@ const causeClientGone = "client_gone"
 
 // clientGoneGrace is how long a client may wait before its leaving stops
 // being its own business. Past it the wait is the finding: a dead unix
-// socket is redialled for 13s (dialUnixWithRetry) and a wedged instance is
-// never timed out at all, so a monitor or a visitor that gives up first is
-// the only way those outages end — and filing nothing for them would hide
-// exactly the worst ones (apperr.CauseAbandoned).
+// socket, a refused loopback TCP upstream and a probed route with a local
+// upstream are all held for 13s or more (dialUnixWithRetry, retryLocalDial)
+// and a wedged instance is never timed out at all, so a monitor or a
+// visitor that gives up first is the only way those outages end — and
+// filing nothing for them would hide exactly the worst ones
+// (apperr.CauseAbandoned).
 var clientGoneGrace = 5 * time.Second // a var only so a test can shorten it
 
 // withOutcome returns r carrying a fresh outcome and the outcome itself.

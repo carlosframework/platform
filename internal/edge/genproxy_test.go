@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/unixdial"
 )
 
 // fakeGens is a GenSource a test drives by hand: switchTo is plan 3's
@@ -504,5 +506,64 @@ func TestGenRoundTripperGivesUpWhenEveryGenerationIsStale(t *testing.T) {
 	}
 	if got := b.closed.Load(); got != 1 {
 		t.Fatalf("body closed %d times, want 1", got)
+	}
+}
+
+// blockingDialer is a Dialer whose connect never completes: its control
+// hook parks until the attempt's context ends, as a stuck dial would.
+func blockingDialer() *net.Dialer {
+	return &net.Dialer{ControlContext: func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+}
+
+// An attempt is bounded by the one hold deadline: a dial that blocks gives
+// errHoldExpired at the deadline instead of outliving the hold.
+func TestDialUnixRetryingAttemptEndsAtTheDeadline(t *testing.T) {
+	dir := genSockDir(t)
+	resolve := func() (string, bool) { return filepath.Join(dir, "x.sock"), true }
+	start := time.Now()
+	_, err := dialUnixUntil(context.Background(), start.Add(300*time.Millisecond), blockingDialer(), resolve)
+	if !errors.Is(err, errHoldExpired) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want errHoldExpired wrapping DeadlineExceeded", err)
+	}
+	if took := time.Since(start); took < 250*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("returned after %v, want about 300ms", took)
+	}
+}
+
+func TestDialGenAttemptEndsAtTheDeadline(t *testing.T) {
+	dir := genSockDir(t)
+	own := GenInfo{Socket: filepath.Join(dir, "x.sock"), N: 1}
+	src := newFakeGens(true)
+	src.switchTo("inst.example.com", own)
+	start := time.Now()
+	_, err := dialGenUntil(context.Background(), start.Add(300*time.Millisecond), blockingDialer(), src, "inst.example.com", own)
+	if !errors.Is(err, errHoldExpired) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want errHoldExpired wrapping DeadlineExceeded", err)
+	}
+	if took := time.Since(start); took < 250*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("returned after %v, want about 300ms", took)
+	}
+}
+
+// A dial that outlasts the deadline and then fails for its own reason (a
+// listener bound to another path) keeps that reason.
+func TestDialGenKeepsUnrelatedErrorAtDeadline(t *testing.T) {
+	dir := genSockDir(t)
+	own := GenInfo{Socket: filepath.Join(dir, "x.sock"), N: 1}
+	src := newFakeGens(true)
+	src.switchTo("inst.example.com", own)
+	d := &net.Dialer{ControlContext: func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+		<-ctx.Done()
+		return unixdial.ErrPeerMismatch
+	}}
+	_, err := dialGenUntil(context.Background(), time.Now().Add(200*time.Millisecond), d, src, "inst.example.com", own)
+	if !errors.Is(err, unixdial.ErrPeerMismatch) {
+		t.Fatalf("err = %v, want ErrPeerMismatch", err)
+	}
+	if errors.Is(err, errHoldExpired) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, an unrelated error is not a hold timeout", err)
 	}
 }

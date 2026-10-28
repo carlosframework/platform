@@ -121,13 +121,25 @@ type proberSet struct {
 	mu     sync.Mutex
 	hosts  map[string]*hostProber
 	client *http.Client
+	// hold is the Edge's local-upstream hold (localhold.go), which Sync
+	// hands to every hostProber so each can work out its own D10b hold.
+	hold localHold
 }
 
-func newProberSet() *proberSet {
+// newProberSet builds the set with hold.probe as the probe timeout (T in
+// the readmission formula, spec §3), and hold.dialer, when set, as the
+// probes' dialer, so a test's instrumented dialer sees the probes too. A
+// non-positive probe falls back to probeTimeout: an unbounded probe would
+// stall every tick behind one black-holed upstream.
+func newProberSet(hold localHold) *proberSet {
+	if hold.probe <= 0 {
+		hold.probe = probeTimeout
+	}
 	return &proberSet{
 		hosts: make(map[string]*hostProber),
+		hold:  hold,
 		client: &http.Client{
-			Timeout: probeTimeout,
+			Timeout: hold.probe,
 			// A redirect is not health: an upstream answering 302 has not
 			// served the configured status, and following the hop would
 			// probe something the operator never named.
@@ -140,7 +152,8 @@ func newProberSet() *proberSet {
 				// bounded tightly, since every probed upstream holds one.
 				MaxIdleConnsPerHost:   1,
 				IdleConnTimeout:       90 * time.Second,
-				ResponseHeaderTimeout: probeTimeout,
+				ResponseHeaderTimeout: hold.probe,
+				DialContext:           hold.dialer, // nil: the default dialer
 			},
 		},
 	}
@@ -170,6 +183,12 @@ type hostProber struct {
 	ctx    context.Context
 	done   chan struct{}
 
+	// local and hold are D10b's (spec §3), fixed here and never changed:
+	// local when any addr is this box's loopback, and hold how long a
+	// request may wait for the live set to readmit one.
+	local bool
+	hold  time.Duration
+
 	mu    sync.Mutex
 	order []string // addrs in spec order — Live/State iterate this, not the map
 	state map[string]*upstreamState
@@ -185,7 +204,7 @@ type upstreamState struct {
 	lastError string
 }
 
-func newHostProber(spec probeSpec, client *http.Client) *hostProber {
+func newHostProber(spec probeSpec, client *http.Client, hold localHold) *hostProber {
 	h := spec.Health
 	hp := &hostProber{
 		spec:     spec,
@@ -231,8 +250,32 @@ func newHostProber(spec probeSpec, client *http.Client) *hostProber {
 		// Rule 1: everything starts live.
 		hp.state[addr] = &upstreamState{up: true, since: now}
 	}
+	hp.hold, hp.local = readmitHold(hp.order, hp.interval, hp.riseAt, hold)
 	hp.ctx, hp.cancel = context.WithCancel(context.Background())
 	return hp
+}
+
+// readmitHold is D10b's hold for a probed host (spec §3), from the clamped
+// cadence the prober actually runs. One probe of an addr starts at most
+//
+//	G = max(I, T) + (N-1)*T
+//
+// after the one before it (I the interval, T the probe timeout, N the
+// addrs), so an upstream that is back rejoins within R = r*G + T (r the
+// rise count). The hold is min(dial + R, cap). ok is false when no addr is
+// local, or when the dial hold or cap is off: such a host answers at once.
+func readmitHold(order []string, interval time.Duration, rise int, hold localHold) (time.Duration, bool) {
+	if hold.dial <= 0 || hold.cap <= 0 || !slices.ContainsFunc(order, isLocalUpstream) {
+		return 0, false
+	}
+	t := hold.probe
+	g := max(interval, t) + time.Duration(len(order)-1)*t
+	r := time.Duration(rise)
+	// Saturate rather than overflow: a hand-written rise_after can be huge.
+	if g > 0 && r > hold.cap/g {
+		return hold.cap, true
+	}
+	return min(hold.dial+r*g+t, hold.cap), true
 }
 
 // stop cancels the goroutine's context — aborting any in-flight probe at once,
@@ -289,7 +332,7 @@ func (p *proberSet) Sync(want map[string]probeSpec) {
 		// that removed the outgoing prober, so a concurrent Live never
 		// observes a replaced host as having no upstreams — a gap there
 		// would be a 503 for a route that is perfectly healthy.
-		hp := newHostProber(w, p.client)
+		hp := newHostProber(w, p.client, p.hold)
 		p.hosts[host] = hp
 		started = append(started, hp)
 	}
@@ -327,6 +370,19 @@ func (p *proberSet) Live(host string) []string {
 		}
 	}
 	return out
+}
+
+// Hold reports host's D10b hold: how long multiProxy may wait for the live
+// set to readmit an upstream, and whether the host has a local upstream at
+// all. An unknown host, or one with no local addr, is (0, false).
+func (p *proberSet) Hold(host string) (time.Duration, bool) {
+	p.mu.Lock()
+	hp := p.hosts[host]
+	p.mu.Unlock()
+	if hp == nil || !hp.local {
+		return 0, false
+	}
+	return hp.hold, true
 }
 
 // Eject drops addr from host's live set immediately — the in-request

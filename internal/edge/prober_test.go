@@ -71,7 +71,7 @@ func TestProberFailsAwayAndBack(t *testing.T) {
 		}.WithDefaults(),
 	}
 
-	p := newProberSet()
+	p := newProberSet(defaultLocalHold())
 	defer p.Stop()
 	// Optimism: a fresh Sync must not 503 a healthy fleet while the first
 	// probes run, so both upstreams are live before any probe has landed.
@@ -132,7 +132,7 @@ func TestProberSendsConfiguredHostHeader(t *testing.T) {
 
 	// HostHeader set: it wins over the route host, so a shared upstream that
 	// vhosts on Host can be probed on the name it actually answers to.
-	p := newProberSet()
+	p := newProberSet(defaultLocalHold())
 	p.Sync(map[string]probeSpec{"m.example.com": {
 		Host:  "m.example.com",
 		Addrs: []string{ts.Listener.Addr().String()},
@@ -155,7 +155,7 @@ func TestProberSendsConfiguredHostHeader(t *testing.T) {
 
 	// HostHeader unset: the route host is substituted — WithDefaults
 	// deliberately leaves HostHeader empty so the prober can see "unset".
-	p2 := newProberSet()
+	p2 := newProberSet(defaultLocalHold())
 	defer p2.Stop()
 	p2.Sync(map[string]probeSpec{"m.example.com": {
 		Host:   "m.example.com",
@@ -175,7 +175,7 @@ func TestSyncStopsVanishedHosts(t *testing.T) {
 	backend, ok, hits := switchableBackend(t, http.StatusInternalServerError)
 	ok.Store(true)
 
-	p := newProberSet()
+	p := newProberSet(defaultLocalHold())
 	defer p.Stop()
 	spec := probeSpec{
 		Host:   "m.example.com",
@@ -249,7 +249,7 @@ func TestSyncReplacesChangedSpecWithoutAGap(t *testing.T) {
 		}
 	}
 
-	p := newProberSet()
+	p := newProberSet(defaultLocalHold())
 	defer p.Stop()
 	p.Sync(map[string]probeSpec{host: spec(aAddr, bAddr)})
 	waitFor(t, 2*time.Second, "the outgoing addr set to be probed", func() bool {
@@ -321,7 +321,7 @@ func TestSyncNormalizesHealthBeforeComparing(t *testing.T) {
 	backend, ok, _ := switchableBackend(t, http.StatusInternalServerError)
 	ok.Store(true)
 
-	p := newProberSet()
+	p := newProberSet(defaultLocalHold())
 	defer p.Stop()
 	proberFor := func() *hostProber {
 		p.mu.Lock()
@@ -367,7 +367,7 @@ func TestEjectIsImmediateAndProbeRejoins(t *testing.T) {
 	t.Cleanup(b.Close)
 	aAddr, bAddr := a.Listener.Addr().String(), b.Listener.Addr().String()
 
-	p := newProberSet()
+	p := newProberSet(defaultLocalHold())
 	defer p.Stop()
 	p.Sync(map[string]probeSpec{"m.example.com": {
 		Host:  "m.example.com",
@@ -438,7 +438,7 @@ func TestProberClampsNonPositiveInterval(t *testing.T) {
 			Host:   "m.example.com",
 			Addrs:  []string{"10.0.0.1:80"},
 			Health: provision.Health{IntervalMS: ms},
-		}, nil)
+		}, nil, defaultLocalHold())
 		if hp.interval != fallbackProbeInterval {
 			t.Errorf("interval_ms %d clamped to %v, want the %v fallback", ms, hp.interval, fallbackProbeInterval)
 		}
@@ -449,7 +449,7 @@ func TestProberClampsNonPositiveInterval(t *testing.T) {
 	// panic.
 	backend, ok, hits := switchableBackend(t, http.StatusInternalServerError)
 	ok.Store(true)
-	p := newProberSet()
+	p := newProberSet(defaultLocalHold())
 	defer p.Stop()
 	p.Sync(map[string]probeSpec{"m.example.com": {
 		Host:   "m.example.com",
@@ -482,7 +482,7 @@ func TestProberClampsNonPositiveFailAndRiseCounts(t *testing.T) {
 		Host:   "m.example.com",
 		Addrs:  []string{addr},
 		Health: provision.Health{Path: "/", Status: 200, IntervalMS: 20, FailAfter: -1, RiseAfter: 0},
-	}, nil)
+	}, nil, defaultLocalHold())
 	if hp.failAt != fallbackFailAfter || hp.riseAt != fallbackRiseAfter {
 		t.Fatalf("clamped counts = fail %d rise %d, want %d/%d", hp.failAt, hp.riseAt, fallbackFailAfter, fallbackRiseAfter)
 	}
@@ -528,7 +528,7 @@ func TestProberStateReturnsCopies(t *testing.T) {
 	backend, ok, _ := switchableBackend(t, http.StatusInternalServerError)
 	ok.Store(true)
 
-	p := newProberSet()
+	p := newProberSet(defaultLocalHold())
 	defer p.Stop()
 	addr := backend.Listener.Addr().String()
 	p.Sync(map[string]probeSpec{"m.example.com": {

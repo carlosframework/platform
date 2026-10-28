@@ -97,7 +97,10 @@ type Activator interface {
 // its backend. The host→backend map is swapped atomically, so reloads and
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
-	reg       *registry.Registry
+	reg *registry.Registry
+	// hold is this Edge's local-upstream hold settings (localhold.go), set
+	// before the startup Reload and read by it.
+	hold      localHold
 	upstreams atomic.Pointer[map[string]upstream]
 	// act, when non-nil, is the hibernation activator: hibernate-flagged
 	// instance routes stop being always-on backends and become on-demand
@@ -455,7 +458,13 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
+	return newEdge(reg, act, defaultLocalHold())
+}
+
+// newEdge is New with the local-upstream hold settings given, so a test can
+// shorten or turn off a hold on its own Edge without touching a global.
+func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, error) {
+	e := &Edge{reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000)}
 	e.geo = geo.NewSwappable()
@@ -848,7 +857,7 @@ func (e *Edge) Reload() error {
 			var p *httputil.ReverseProxy
 			switch {
 			case t.Health == "":
-				p = tcpProxy(addrs[0])
+				p = tcpProxy(addrs[0], e.hold)
 			default:
 				var h provision.Health
 				if err := json.Unmarshal([]byte(t.Health), &h); err != nil {
@@ -861,14 +870,14 @@ func (e *Edge) Reload() error {
 					// as long as it exists.
 					e.logThrottled("health-parse "+t.Host, fmt.Sprintf(
 						"route %s: unparseable health config (%v) — serving %s unprobed", t.Host, err, addrs[0]))
-					p = tcpProxy(addrs[0])
+					p = tcpProxy(addrs[0], e.hold)
 					break
 				}
 				// Raw parse, deliberately un-normalized: Sync runs every spec
 				// through Health.WithDefaults itself, and normalizing here too
 				// would just be a second place to keep in step with it.
 				probeSpecs[t.Host] = probeSpec{Host: t.Host, Addrs: addrs, Health: h}
-				p = multiProxy(t.Host, e.probers)
+				p = multiProxy(t.Host, e.probers, e.hold)
 			}
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
@@ -2733,7 +2742,28 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 // tcpProxy reverse-proxies to a TCP upstream at http://addr with the same
 // Host preservation and idle bounds as unixProxy — this is what lets
 // whole-app tenants sit behind the edge without unix-socket support.
-func tcpProxy(addr string) *httputil.ReverseProxy {
+//
+// A loopback upstream is this box's own process, so a refused dial there is
+// a restart in progress: the dial is retried for hold.dial (one deadline
+// fixed per dial) instead of 502ing at once. hold.dial <= 0, or a remote
+// addr, keeps the stock dialer (hold.dialer is nil in production).
+func tcpProxy(addr string, hold localHold) *httputil.ReverseProxy {
+	tr := &http.Transport{
+		MaxIdleConns:    32,
+		IdleConnTimeout: 90 * time.Second,
+		DialContext:     hold.dialer,
+	}
+	if hold.dial > 0 && isLocalUpstream(addr) {
+		dial := hold.dialer
+		if dial == nil {
+			dial = (&net.Dialer{}).DialContext
+		}
+		tr.DialContext = func(ctx context.Context, network, a string) (net.Conn, error) {
+			return retryLocalDial(ctx, time.Now().Add(hold.dial), func(actx context.Context) (net.Conn, error) {
+				return dial(actx, network, a)
+			})
+		}
+	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
@@ -2743,17 +2773,15 @@ func tcpProxy(addr string) *httputil.ReverseProxy {
 			pr.Out.Host = pr.In.Host // backend sees the real hostname
 			scrubInboundPurgeHeader(pr)
 		},
-		Transport: &http.Transport{
-			MaxIdleConns:    32,
-			IdleConnTimeout: 90 * time.Second,
-		},
+		Transport:    tr,
 		ErrorHandler: defaultProxyError(proxyCause),
 	}
 }
 
 // errNoLiveUpstream is the sentinel multiProxy's dialer returns when a probed
 // route has nothing left to try — an empty live set, or every live upstream
-// refusing the dial inside this one request. multiProxy's ErrorHandler turns
+// refusing the dial inside this one request — or, for a route with a local
+// upstream, when its D10b hold ends first. multiProxy's ErrorHandler turns
 // it into 503 + Retry-After: 2, the same "nobody is home right now, come back
 // shortly" answer errFleetDark gets, rather than the ReverseProxy default's
 // 502 (which reads as "your backend is broken" and is what an UNPROBED addr
@@ -2814,7 +2842,7 @@ const multiDialTimeout = 3 * time.Second
 // handshake per request to a backend that is, in every deployment this exists
 // for, on the same network. The unprobed tcpProxy path keeps its pool
 // untouched.
-func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
+func multiProxy(host string, p *proberSet, hold localHold) *httputil.ReverseProxy {
 	// Per-ROUTE cursor: closed over by this proxy alone, so two routes cannot
 	// interleave their rotations (a global counter would make a two-upstream
 	// route's balance depend on the request rate of every other route on the
@@ -2822,7 +2850,10 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 	// upstream set — which is what you want, since the set it was counting
 	// over no longer exists.
 	var cursor atomic.Uint64
-	dialer := &net.Dialer{Timeout: multiDialTimeout}
+	dial := hold.dialer
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
@@ -2833,50 +2864,109 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 			scrubInboundPurgeHeader(pr)
 		},
 		Transport: &http.Transport{
+			// The dialer works in passes (D10b, spec §3). A pass walks a fresh
+			// Live snapshot once; a host with no local upstream gets one pass,
+			// as before. A host with a local upstream, when a pass connects
+			// nothing, waits 100ms and passes again until its hold ends: the
+			// local upstream is restarting, and the prober will readmit it.
+			// Only the live set is ever dialed, so a held request waits for
+			// readmission; it never dials an ejected upstream itself.
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				live := p.Live(host)
-				if len(live) == 0 {
-					return nil, errNoLiveUpstream
+				holdFor, local := p.Hold(host)
+				// One deadline, fixed on entry, bounds every attempt and
+				// every wait between passes.
+				var deadline time.Time
+				if local {
+					deadline = time.Now().Add(holdFor)
 				}
-				// Start where the last request left off, then walk the whole
-				// snapshot once. Snapshot rather than re-reading Live per
-				// attempt: each Eject below shrinks the live set, and re-reading
-				// would skip untried upstreams as the list moved under us.
-				//
-				// The index arithmetic stays in uint64 all the way to the
-				// modulo. Converting the counter to int first would wrap
-				// NEGATIVE once it passed 2^31 on a 32-bit box (the Pi fleet),
-				// and Go's modulo keeps the sign — so the very next request
-				// after that wrap would index out of range and panic the edge.
-				start := cursor.Add(1) - 1
-				n := uint64(len(live))
-				var lastErr error
-				for i := range live {
-					if err := ctx.Err(); err != nil {
-						// The client went away (or the request deadline
-						// expired) mid-loop. Stop, and do NOT eject: a dial we
-						// abandoned says nothing about the upstream's health,
-						// and marking it down here would take a healthy box out
-						// of rotation because one user hit stop.
-						return nil, err
+				var (
+					lastErr error
+					tried   int
+				)
+				noLive := func() error {
+					if tried == 0 {
+						if local {
+							return fmt.Errorf("%w for %s within its %v hold", errNoLiveUpstream, host, holdFor)
+						}
+						return errNoLiveUpstream
 					}
-					addr := live[(start+uint64(i))%n]
-					conn, err := dialer.DialContext(ctx, network, addr)
-					if err == nil {
-						return conn, nil
-					}
-					lastErr = err
-					if ctx.Err() != nil {
-						return nil, err // as above: our own cancellation, not the upstream's fault
-					}
-					// The fast path the probe cadence cannot match: a box that
-					// died since the last tick is out of rotation now, for
-					// every other in-flight request too, instead of collecting
-					// failures until fail_after.
-					p.Eject(host, addr)
+					return fmt.Errorf("%w for %s: %d dial(s) refused, last: %v",
+						errNoLiveUpstream, host, tried, lastErr)
 				}
-				return nil, fmt.Errorf("%w for %s: %d upstream(s) refused, last: %v",
-					errNoLiveUpstream, host, len(live), lastErr)
+				for {
+					live := p.Live(host)
+					if len(live) > 0 {
+						// Start where the last pass left off, then walk the
+						// whole snapshot once. Snapshot rather than re-reading
+						// Live per attempt: each Eject below shrinks the live
+						// set, and re-reading would skip untried upstreams as
+						// the list moved under us.
+						//
+						// The index arithmetic stays in uint64 all the way to
+						// the modulo. Converting the counter to int first would
+						// wrap NEGATIVE once it passed 2^31 on a 32-bit box
+						// (the Pi fleet), and Go's modulo keeps the sign — so
+						// the very next request after that wrap would index out
+						// of range and panic the edge.
+						start := cursor.Add(1) - 1
+						n := uint64(len(live))
+						for i := range live {
+							if err := ctx.Err(); err != nil {
+								// The client went away (or the request deadline
+								// expired) mid-loop. Stop, and do NOT eject: a
+								// dial we abandoned says nothing about the
+								// upstream's health, and marking it down here
+								// would take a healthy box out of rotation
+								// because one user hit stop.
+								return nil, err
+							}
+							addr := live[(start+uint64(i))%n]
+							// Each attempt ends at the earlier of
+							// multiDialTimeout and the hold's deadline.
+							until := time.Now().Add(multiDialTimeout)
+							if local && deadline.Before(until) {
+								until = deadline
+							}
+							actx, cancel := context.WithDeadline(ctx, until)
+							conn, err := dial(actx, network, addr)
+							cancel()
+							if err == nil {
+								return conn, nil
+							}
+							lastErr = err
+							tried++
+							if ctx.Err() != nil {
+								return nil, err // as above: our own cancellation, not the upstream's fault
+							}
+							if local && !time.Now().Before(deadline) {
+								// The hold ran out mid-attempt: the budget is
+								// spent, not the upstream. No Eject.
+								return nil, noLive()
+							}
+							// The fast path the probe cadence cannot match: a
+							// box that died since the last tick is out of
+							// rotation now, for every other in-flight request
+							// too, instead of collecting failures until
+							// fail_after.
+							p.Eject(host, addr)
+						}
+					}
+					if !local {
+						return nil, noLive()
+					}
+					left := time.Until(deadline)
+					if left <= 0 {
+						return nil, noLive()
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(min(localDialStep, left)):
+					}
+					if !time.Now().Before(deadline) {
+						return nil, noLive()
+					}
+				}
 			},
 			// No MaxIdleConns/IdleConnTimeout twin of tcpProxy's: with
 			// keep-alives off nothing is ever pooled, so the idle bounds that
@@ -3501,7 +3591,7 @@ func backhaulProxy(host, eip, box, auth, doorAuth string, assetFill bool, tr htt
 
 // dialUnixWithRetry masks the brief gap during an instance restart: while the
 // old process has exited and the new one hasn't rebound the socket, dials fail
-// with ENOENT/ECONNREFUSED. Retry those for a short window so no in-flight
+// with ENOENT/ECONNREFUSED. Retry those for localDialHold so no in-flight
 // request is dropped; any other error fails fast. The window must exceed a
 // deploy's socket-absent gap — the instance drain (10s) plus rebind — so an
 // in-flight request is never 502'd mid-deploy; a sustained-down backend hangs
@@ -3640,10 +3730,17 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		// connection exhaustion. No ReadTimeout/WriteTimeout — those would
 		// break long-lived proxied WebSockets.
 		srv := &http.Server{Addr: *httpAddr, Handler: e, ReadHeaderTimeout: 10 * time.Second}
+		// Bound here, on this goroutine, as ListenAndServe would; the line
+		// below means the bind succeeded.
+		ln, err := listen("http", *httpAddr, ":http")
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Print(listenersLine(ln, *httpAddr, nil, ""))
 		go func() {
 			log.Printf("edge: DEV MODE — plain HTTP, serving %d route(s) on %s (registry %s)",
 				len(e.current()), *httpAddr, *registryPath)
-			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				log.Fatalf("edge: http listener %s: %v", *httpAddr, err)
 			}
 		}()
@@ -3814,16 +3911,29 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	httpSrv := &http.Server{Addr: *httpAddr, Handler: acmeAndFallback, ReadHeaderTimeout: 10 * time.Second}
 	httpsSrv := &http.Server{Addr: *httpsAddr, Handler: e, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second}
 
+	// Bind both before serving either, on this goroutine, as ListenAndServe
+	// and ListenAndServeTLS do internally (empty flags become :http and
+	// :https). The line below means both binds succeeded.
+	httpLn, err := listen("http", *httpAddr, ":http")
+	if err != nil {
+		log.Fatal(err)
+	}
+	httpsLn, err := listen("https", *httpsAddr, ":https")
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(listenersLine(httpLn, *httpAddr, httpsLn, *httpsAddr))
+
 	// :80 serves the ACME HTTP-01 challenge and redirects everything else.
 	go func() {
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(httpLn); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("edge: http listener %s: %v", *httpAddr, err)
 		}
 	}()
 	go func() {
 		log.Printf("edge: serving %d route(s) on %s (registry %s, acme cache %s)",
 			len(e.current()), *httpsAddr, *registryPath, *acmeCache)
-		if err := httpsSrv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+		if err := httpsSrv.ServeTLS(httpsLn, "", ""); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("edge: https listener %s: %v", *httpsAddr, err)
 		}
 	}()

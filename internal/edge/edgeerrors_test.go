@@ -198,7 +198,7 @@ func TestEdgeFilesUnavailableByCause(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	e, err := New(reg, nil)
+	e, err := newEdge(reg, nil, noHold())
 	if err != nil {
 		t.Fatal(err)
 	}

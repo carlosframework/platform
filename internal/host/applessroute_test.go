@@ -81,14 +81,21 @@ func captureShipLog(t *testing.T) *bytes.Buffer {
 
 // TestErrshipAppLessRouteWritesNothing is the dev-bucket regression end to
 // end. The route is the shape found on leo-climbing: an instance row with
-// an account, no app, and a TCP upstream nobody listens on. Every request
-// is a refused 502 that the edge files under (bab, ""). The errors shipper
+// an account, no app, and a TCP upstream that fails every request. Every
+// request is a 502 that the edge files under (bab, ""). The errors shipper
 // must write nothing for it (it once wrote apps/bab//errors/...), prune
 // nothing, keep shipping the app beside it, and say so once.
 func TestErrshipAppLessRouteWritesNothing(t *testing.T) {
-	dead := httptest.NewServer(http.NotFoundHandler())
+	// An upstream that hangs up on every request: still a 502 the edge files,
+	// but not a refused dial, which a loopback route now holds for 13s
+	// (edge.localDialHold) waiting for a restarting process to come back.
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			c.Close()
+		}
+	}))
+	t.Cleanup(dead.Close)
 	deadAddr := dead.Listener.Addr().String()
-	dead.Close() // nothing listens here now: every dial is refused
 
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
 	if err != nil {
@@ -120,7 +127,7 @@ func TestErrshipAppLessRouteWritesNothing(t *testing.T) {
 		}
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("%s answered %d, want a refused 502", host, resp.StatusCode)
+			t.Fatalf("%s answered %d, want a 502", host, resp.StatusCode)
 		}
 	}
 

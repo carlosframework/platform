@@ -1776,9 +1776,10 @@ func TestAllUpstreamsDownAnswers503WithRetryAfter(t *testing.T) {
 		t.Fatalf("upsert: %v", err)
 	}
 
-	e, err := New(reg, nil)
+	// noHold: the point here is the 503 itself, not the D10b wait.
+	e, err := newEdge(reg, nil, noHold())
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatalf("newEdge: %v", err)
 	}
 	defer e.probers.Stop()
 	srv := httptest.NewServer(e)
@@ -1818,9 +1819,10 @@ func TestSingleAddrWithHealthGets503Semantics(t *testing.T) {
 		t.Fatalf("upsert: %v", err)
 	}
 
-	e, err := New(reg, nil)
+	// noHold: the point here is the 503 itself, not the D10b wait.
+	e, err := newEdge(reg, nil, noHold())
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatalf("newEdge: %v", err)
 	}
 	defer e.probers.Stop()
 	srv := httptest.NewServer(e)
@@ -1919,7 +1921,7 @@ func TestLegacySingleAddrRouteUnchanged(t *testing.T) {
 		t.Fatalf("upsert: %v", err)
 	}
 
-	e, err := New(reg, nil)
+	e, err := newEdge(reg, nil, noHold())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1990,7 +1992,15 @@ func TestReloadSwapsUpstreamSet(t *testing.T) {
 // whatever it reads with tag so a test can tell WHICH upstream served it.
 func upgradeEchoBackend(t *testing.T, tag string) string {
 	t.Helper()
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewServer(upgradeEchoHandler(tag))
+	t.Cleanup(ts.Close)
+	return ts.Listener.Addr().String()
+}
+
+// upgradeEchoHandler is upgradeEchoBackend's handler, for a test that
+// starts its own listener.
+func upgradeEchoHandler(tag string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == testProbePath {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -2015,9 +2025,7 @@ func upgradeEchoBackend(t *testing.T, tag string) string {
 		}
 		buf.WriteString(tag + ":" + line)
 		buf.Flush()
-	}))
-	t.Cleanup(ts.Close)
-	return ts.Listener.Addr().String()
+	})
 }
 
 // TestMultiUpstreamServesWebSocketUpgrade guards the one thing multiProxy's
@@ -2151,7 +2159,7 @@ func TestMultiAddrWithoutHealthServesFirstUnprobed(t *testing.T) {
 		t.Fatalf("upsert: %v", err)
 	}
 
-	e, err := New(reg, nil)
+	e, err := newEdge(reg, nil, noHold())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
