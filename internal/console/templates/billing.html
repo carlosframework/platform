@@ -87,7 +87,7 @@
   <table class="packs" aria-labelledby="packs-title">
     {{range .Packs}}<tr data-pack="{{.Name}}">
       <td><label for="pack-{{.Name}}">{{.Label}}</label>{{if .Adds}}<span class="small" id="pack-{{.Name}}-adds">{{.Adds}}</span>{{end}}</td>
-      <td><input type="number" id="pack-{{.Name}}" name="pack_{{.Name}}" min="0" max="{{.Max}}" step="1" value="{{.Value}}" inputmode="numeric"{{if .Adds}} aria-describedby="pack-{{.Name}}-adds"{{end}}></td>
+      <td><input type="number" id="pack-{{.Name}}" name="pack_{{.Name}}" min="0" max="{{.Max}}" step="1" value="{{.Value}}" inputmode="numeric" data-select{{if .Adds}} aria-describedby="pack-{{.Name}}-adds"{{end}}></td>
       <td>{{range .Prices}}<span class="small price price-{{.Code}}" data-currency="{{.Code}}">{{.Text}}</span>
       {{end}}</td>
     </tr>
@@ -109,7 +109,7 @@
     <td><form method="post" action="{{$.Base}}/billing/change">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <input type="hidden" name="pack" value="{{.Name}}">
-      <input type="number" id="change-{{.Name}}" name="quantity" value="{{.Value}}" min="0" max="{{.Max}}" step="1" inputmode="numeric"{{if .Adds}} aria-describedby="change-{{.Name}}-adds"{{end}}>
+      <input type="number" id="change-{{.Name}}" name="quantity" value="{{.Value}}" min="0" max="{{.Max}}" step="1" inputmode="numeric" data-select{{if .Adds}} aria-describedby="change-{{.Name}}-adds"{{end}}>
       <button class="btn-sm btn-secondary" type="submit">{{billingText "button.change"}}</button>
     </form></td>
   </tr>

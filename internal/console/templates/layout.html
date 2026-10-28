@@ -766,6 +766,14 @@
       f.submit();
     }, minBusy);
   });
+  // A quantity box marked data-select selects its number when it gets
+  // focus, so typing replaces the 0 instead of adding to it.
+  document.addEventListener("focusin", function (e) {
+    var t = e.target;
+    if (t.matches && t.matches("input[data-select]")) {
+      setTimeout(function () { t.select(); }, 0);
+    }
+  });
   // Coming back with the Back button restores the page from cache with the
   // button still busy; give it back.
   window.addEventListener("pageshow", function (e) {
