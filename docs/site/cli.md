@@ -427,6 +427,56 @@ Each page then has one address, and relative links in the page resolve
 against its own folder. If the site's `_redirects` rules name that path, or
 redirect its slash form, the folder is served at the path as asked instead.
 
+#### Response headers for a static site
+
+Put a file named `_headers` at the top of the site directory to set response
+headers on the paths you choose. It uses the format Netlify and Cloudflare
+Pages use: a path on a line of its own, then the headers for it, each on an
+indented line below it.
+
+```text
+# Released versions never change.
+/1.0.0/*
+  Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *
+
+# The latest 1.x moves with each release.
+/1/*
+  Cache-Control: public, max-age=300
+  Access-Control-Allow-Origin: *
+```
+
+`Access-Control-Allow-Origin: *` lets pages on other sites fetch these
+files, load them as JavaScript modules and pin them with integrity hashes. A
+plain stylesheet or script tag works without it.
+
+- A path works as a `_redirects` source does. `:name` matches one segment, a
+  `*` at the end matches the rest of the path, and a URL with a host applies
+  only to requests for that host.
+- Rules match the address the browser asked for, before any `_redirects`
+  rewrite. If `/1/*` is rewritten to `/1.0.0/:splat`, a request for
+  `/1/site.css` gets the headers for `/1/*`.
+- Every rule that matches applies. When two set the same header, the one
+  lower in the file wins, so put general rules first and specific ones after
+  them.
+- Headers are sent with a file served normally, including its 304 and range
+  responses. Redirects, not-found pages and errors don't get them.
+- A `Cache-Control` rule replaces the `no-cache` every file gets by default.
+
+These headers can be set:
+
+| Header | Values |
+| --- | --- |
+| `Cache-Control` | any list of directives, such as `public, max-age=300` |
+| `Access-Control-Allow-Origin` | `*` |
+| `Access-Control-Expose-Headers` | a list of header names |
+| `Cross-Origin-Resource-Policy` | `same-origin`, `same-site` or `cross-origin` |
+| `Timing-Allow-Origin` | `*` |
+
+`carlos ship` and `carlos deploy` refuse a `_headers` file with a line they
+cannot use, and name the line. Any other header is refused too. A file can
+have up to 100 paths. The edge does not serve the `_headers` file itself.
+
 #### Two builds at once
 
 When a new build reaches an awake instance, it starts beside the old one,

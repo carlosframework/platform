@@ -107,6 +107,14 @@ func PackDir(dir string) ([]byte, error) {
 				return nil, fmt.Errorf("pack %s: %s: %w", dir, name, err)
 			}
 		}
+		if name == headersFile {
+			// Refused here for the same reason: a header the edge cannot
+			// send is an error the shipper sees, not one that silently
+			// never arrives.
+			if _, err := parseHeaders(b); err != nil {
+				return nil, fmt.Errorf("pack %s: %s: %w", dir, name, err)
+			}
+		}
 	}
 	if err := tw.Close(); err != nil {
 		return nil, err
@@ -139,6 +147,7 @@ type staticSite struct {
 	digest    string         // the served tree's manifest digest
 	name      string         // the served tree's directory: siteDirName(version, digest)
 	redirects *redirectRules // the served tree's _redirects; nil when it has none
+	headers   *headerRules   // the served tree's _headers; nil when it has none
 
 	// ratchet is #253's per-box ratchet for this process's pointer reads
 	// (Edge.staticRatchet); nil admits every verified pointer.
@@ -191,21 +200,24 @@ func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// its copy without asking, so a site last deployed a month ago kept
 	// showing the old page for days after the next deploy (discussion #195).
 	// no-cache is "store it, but ask first"; the ETag serveTree sets is what
-	// makes asking cost a 304. It also keeps these responses out of the
-	// edge's own shared cache, which admits only a positive lifetime — as
-	// they always were, having named none. (net/http strips the header again
-	// from the errors it writes itself, a 416 or a 400: neither is a status a
-	// browser caches on a guess.)
+	// makes asking cost a 304. A _headers rule may replace it on an answer
+	// that carries a file (serveFile); the edge's own shared cache holds none
+	// of them either way, since Edge.ServeHTTP leaves static routes out of
+	// it. (net/http strips the header again from the errors it writes
+	// itself, a 416 or a 400: neither is a status a browser caches on a
+	// guess.)
 	w.Header().Set("Cache-Control", "no-cache")
 	s.serveTree(tree, w, r)
 }
 
 // servedTree is what one request is answered from: an extracted tree, the
-// version it holds, and the rules its _redirects declared. They travel
-// together so a request never pairs one version's files with another's rules.
+// version it holds, and the rules its _redirects and _headers declared. They
+// travel together so a request never pairs one version's files with another's
+// rules.
 type servedTree struct {
 	dir, version string
 	redirects    *redirectRules
+	headers      *headerRules
 }
 
 // dir is where the tree named name lives once extracted.
@@ -264,6 +276,7 @@ func (s *staticSite) currentDir(ctx context.Context) (servedTree, error) {
 		}
 		s.version, s.digest, s.name = cp.Version, digest, name
 		s.redirects = s.loadRedirects(s.dir(name), cp.Version)
+		s.headers = s.loadHeaders(s.dir(name), cp.Version)
 	}
 	s.checkedAt = time.Now()
 	return s.served(), nil
@@ -271,7 +284,7 @@ func (s *staticSite) currentDir(ctx context.Context) (servedTree, error) {
 
 // served is the tree currently being served. The caller holds mu.
 func (s *staticSite) served() servedTree {
-	return servedTree{dir: s.dir(s.name), version: s.version, redirects: s.redirects}
+	return servedTree{dir: s.dir(s.name), version: s.version, redirects: s.redirects, headers: s.headers}
 }
 
 // loadRedirects parses the _redirects at the root of an extracted tree, once
@@ -290,6 +303,25 @@ func (s *staticSite) loadRedirects(dir, version string) *redirectRules {
 	rules, err := parseRedirects(data)
 	if err != nil {
 		log.Printf("edge: static %s/%s: %s %s: %s", s.app, s.channel, version, redirectsFile, strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
+	return rules
+}
+
+// loadHeaders parses the _headers at the root of an extracted tree, once per
+// version swap, as loadRedirects does _redirects: no file is no rules, and a
+// line that does not parse is logged and skipped (ship refuses such a tree).
+func (s *staticSite) loadHeaders(dir, version string) *headerRules {
+	data, err := os.ReadFile(filepath.Join(dir, headersFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		log.Printf("edge: static %s/%s: %s %s: %v — serving without its rules", s.app, s.channel, version, headersFile, err)
+		return nil
+	}
+	rules, err := parseHeaders(data)
+	if err != nil {
+		log.Printf("edge: static %s/%s: %s %s: %s", s.app, s.channel, version, headersFile, strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 	return rules
 }
@@ -470,6 +502,11 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 	}
 	// Clean rooted at "/" so no request path can climb out of the tree.
 	p := path.Clean("/" + r.URL.Path)
+	// The _headers rules match the URL the browser holds, so they are looked
+	// up here, before a _redirects rewrite moves p: /1/fiesta.css rewritten
+	// onto /1.0.0/fiesta.css keeps /1/*'s short max-age rather than taking
+	// the exact release's immutable one (spec section 4.1).
+	extra := tree.headers.lookup(requestHost(r.Host), p)
 	status, rewritten := http.StatusOK, false
 	// guard is whether the guard still has this request to decide: it runs
 	// for r, and ServeHTTP's hard check on the request path noted nothing.
@@ -486,8 +523,9 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 			fp = filepath.Join(fp, "index.html")
 			fi, err = os.Stat(fp)
 		}
-		// The _redirects file is configuration and answers nothing.
-		found := err == nil && !fi.IsDir() && p != "/"+redirectsFile
+		// The _redirects and _headers files are configuration and answer
+		// nothing.
+		found := err == nil && !fi.IsDir() && p != "/"+redirectsFile && p != "/"+headersFile
 		if !rewritten {
 			// The probe tier, which ServeHTTP leaves to the tree: a path like
 			// /wp-login.php is a probe only when the site has no such page,
@@ -570,7 +608,7 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 			w.WriteHeader(http.StatusMovedPermanently)
 			return
 		}
-		s.serveFile(fp, p, fi, status, w, r)
+		s.serveFile(fp, p, fi, status, extra, w, r)
 		return
 	}
 }
@@ -588,7 +626,12 @@ func staticGuardPending(r *http.Request) bool {
 // gets a content tag and net/http's conditional and range handling. Any other
 // status — a _redirects 404 page — is the file's bytes under that status,
 // with no validator: ServeContent knows only how to succeed.
-func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, status int, w http.ResponseWriter, r *http.Request) {
+//
+// extra is the _headers rules' match for the request, nil for none. Only the
+// 200 path takes it, through a headerWriter that applies it if ServeContent
+// answers 200, 206 or 304 and leaves its 412s and 416s as they are: a 404 page
+// marked immutable would pin a typo in every browser for a year.
+func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, status int, extra http.Header, w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(fp)
 	if err != nil {
 		// ServeFile's mapping, kept: a file that vanished since the Stat is
@@ -625,6 +668,11 @@ func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, status int, w http.
 			io.Copy(w, f)
 		}
 		return
+	}
+	if extra != nil {
+		hw := newHeaderWriter(w, extra)
+		defer hw.finish()
+		w = hw
 	}
 	// Stat the OPEN file: its identity is what a remembered tag is checked
 	// against, and it is the file whose bytes are about to be sent.

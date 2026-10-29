@@ -2059,6 +2059,17 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// exists to hold: the status host caches for itself; its responses never
 	// enter the shared response cache.
 	//
+	// Kind=="static" is exempt in both directions too, whether this box serves
+	// the tree or proxies the route to one that does (static-headers spec
+	// section 4.4). A _headers max-age would otherwise make its answers
+	// storable, and the cache is the wrong place for them:
+	//   - a hit replays a stored 200 with no Age and no conditional handling,
+	//     so a revalidation gets the whole file instead of a 304;
+	//   - a hit replays the X-Carlos-Version frozen at store time, which the
+	//     static deploy watch reads to know a deploy landed;
+	//   - a static deploy does not purge it;
+	//   - the tree is on a box's disk already, so a hit saves nothing.
+	//
 	// A gated row's verify request is exempt in both directions too: it must
 	// reach the import rather than a response cached for the legacy route,
 	// and the import's answer must not outlive a rollback.
@@ -2070,7 +2081,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-		up.route.Kind != "status" && up.route.ImportGate == ""
+		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == ""
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
@@ -2178,9 +2189,10 @@ func (e *Edge) cacheMaxBody() int {
 // The stored TTL is clamped to DefaultCacheMaxTTL so a lost purge always
 // self-heals within a bounded window.
 //
-// One refusal is NOT made here because it has to be made earlier, where the
-// route is still in hand: Kind=="status" responses are never admitted at
-// all. See the cacheable computation in ServeHTTP for why.
+// Two refusals are NOT made here because they have to be made earlier, where
+// the route is still in hand: Kind=="status" and Kind=="static" responses
+// are never admitted at all. See the cacheable computation in ServeHTTP for
+// why.
 func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if e.cache == nil || !rec.cacheable || rec.truncated {
 		return

@@ -1,0 +1,9 @@
+- **P1 — Census update missing.** [static.go:314](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/static-headers/internal/edge/static.go:314) adds `staticSite.loadHeaders` with an `os.ReadFile`, but this branch contains no census overlay or chain update. The [committed edge fingerprint](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/static-headers/internal/provision/testdata/plan14-root-reads-static-dir-slash.tsv:5) still matches the base (`b11d75a4…`); independently recomputing it for this tip gives `8cce0717…`. [TestPlan14RootReadCensus](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/static-headers/internal/provision/plan14_root_reads_test.go:700) rejects that mismatch, blocking CI and merge. **Fix:** generate the claims, overlay and approval card; obtain the required independent census approval; commit the update and verify the gate. **Fault family:** census coverage and approval of changes to root-binary source.
+
+- **P3 — Compression test discards the body.** [static_headers_test.go:160](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/static-headers/internal/edge/static_headers_test.go:160) checks compression headers but ignores the encoded bytes. A response labelled gzip with corrupted or incorrect content could pass. **Follow-up:** decompress the returned body, check decoding errors, and compare it with the fixture’s CSS. **Fault family:** compression representation fidelity; a test gap, with no runtime defect identified.
+
+No P2 findings. Leave the writer placement and revised `no-cache` comment unchanged: both accurately implement the approved behavior.
+
+Formatting and diff checks passed. Focused tests could not start because the read-only sandbox prevented Go from creating its work directory. No files were changed.
+
+**NOT READY**

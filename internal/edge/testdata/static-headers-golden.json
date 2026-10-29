@@ -1,0 +1,165 @@
+{
+  "200": {
+    "status": 200,
+    "header": {
+      "Accept-Ranges": [
+        "bytes"
+      ],
+      "Cache-Control": [
+        "no-cache"
+      ],
+      "Content-Length": [
+        "1536"
+      ],
+      "Content-Type": [
+        "text/css; charset=utf-8"
+      ],
+      "Etag": [
+        "W/\"9219ce153461a243baf14213cbffe250\""
+      ],
+      "X-Carlos-Version": [
+        "v1"
+      ]
+    }
+  },
+  "206": {
+    "status": 206,
+    "header": {
+      "Accept-Ranges": [
+        "bytes"
+      ],
+      "Cache-Control": [
+        "no-cache"
+      ],
+      "Content-Length": [
+        "4"
+      ],
+      "Content-Range": [
+        "bytes 0-3/1536"
+      ],
+      "Content-Type": [
+        "text/css; charset=utf-8"
+      ],
+      "Etag": [
+        "W/\"9219ce153461a243baf14213cbffe250\""
+      ],
+      "X-Carlos-Version": [
+        "v1"
+      ]
+    }
+  },
+  "301": {
+    "status": 301,
+    "header": {
+      "Cache-Control": [
+        "no-cache"
+      ],
+      "Content-Length": [
+        "0"
+      ],
+      "Location": [
+        "./1.0.0/"
+      ],
+      "X-Carlos-Version": [
+        "v1"
+      ]
+    }
+  },
+  "304": {
+    "status": 304,
+    "header": {
+      "Cache-Control": [
+        "no-cache"
+      ],
+      "Etag": [
+        "W/\"9219ce153461a243baf14213cbffe250\""
+      ],
+      "X-Carlos-Version": [
+        "v1"
+      ]
+    }
+  },
+  "404": {
+    "status": 404,
+    "header": {
+      "Cache-Control": [
+        "no-cache"
+      ],
+      "Content-Length": [
+        "19"
+      ],
+      "Content-Type": [
+        "text/plain; charset=utf-8"
+      ],
+      "X-Carlos-Version": [
+        "v1"
+      ],
+      "X-Content-Type-Options": [
+        "nosniff"
+      ]
+    }
+  },
+  "412": {
+    "status": 412,
+    "header": {
+      "Cache-Control": [
+        "no-cache"
+      ],
+      "Content-Length": [
+        "0"
+      ],
+      "Content-Type": [
+        "text/css; charset=utf-8"
+      ],
+      "Etag": [
+        "W/\"9219ce153461a243baf14213cbffe250\""
+      ],
+      "X-Carlos-Version": [
+        "v1"
+      ]
+    }
+  },
+  "416": {
+    "status": 416,
+    "header": {
+      "Content-Length": [
+        "33"
+      ],
+      "Content-Range": [
+        "bytes */1536"
+      ],
+      "Content-Type": [
+        "text/plain; charset=utf-8"
+      ],
+      "X-Carlos-Version": [
+        "v1"
+      ],
+      "X-Content-Type-Options": [
+        "nosniff"
+      ]
+    }
+  },
+  "HEAD": {
+    "status": 200,
+    "header": {
+      "Accept-Ranges": [
+        "bytes"
+      ],
+      "Cache-Control": [
+        "no-cache"
+      ],
+      "Content-Length": [
+        "1536"
+      ],
+      "Content-Type": [
+        "text/css; charset=utf-8"
+      ],
+      "Etag": [
+        "W/\"9219ce153461a243baf14213cbffe250\""
+      ],
+      "X-Carlos-Version": [
+        "v1"
+      ]
+    }
+  }
+}
