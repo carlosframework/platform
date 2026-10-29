@@ -439,6 +439,19 @@ rules:
 	return false
 }
 
+// redirectsSlashForm reports whether the rules would answer the slash form
+// of rawPath (rawPath + "/", whose cleaned path is p) with a redirect, given
+// that the folder there exists. serveTree asks before sending a folder
+// requested without its slash to the slash form: when the site's own rules
+// redirect that form anywhere, the edge's redirect would at best add a hop
+// and at worst loop (a forced "/about/* /about 301!" answers /about/ with
+// /about, and resolve skips the rule's redirect of /about to itself), so the
+// edge leaves the path alone. A nil set redirects nothing.
+func (rs *redirectRules) redirectsSlashForm(host, p, rawPath, rawQuery string) bool {
+	act, ok := rs.resolve(host, p, rawPath+"/", rawQuery, true)
+	return ok && act.location != ""
+}
+
 // hostOf is the host of a "scheme://host[:port]" prefix, normalized as
 // requestHost normalizes a request's.
 func hostOf(prefix string) string {

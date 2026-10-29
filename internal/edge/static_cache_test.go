@@ -328,9 +328,11 @@ func TestStaticTagCoversTheContentType(t *testing.T) {
 	if err := release.Promote(context.Background(), store, priv, release.OpsAccount, "site", "canary/x", "v3"); err != nil {
 		t.Fatalf("Promote v3: %v", err)
 	}
-	resp, body := reqStatic(t, "GET", srv.URL, "/about", map[string]string{"If-None-Match": plainTag})
+	// Asked for as /about/: /about is now a directory, which redirects to its
+	// slash form (TestStaticDirectoryWithoutSlashRedirects).
+	resp, body := reqStatic(t, "GET", srv.URL, "/about/", map[string]string{"If-None-Match": plainTag})
 	if resp.StatusCode != http.StatusOK || body != same || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
-		t.Fatalf("revalidating /about after it became HTML = %d %q; want a text/html 200", resp.StatusCode, resp.Header.Get("Content-Type"))
+		t.Fatalf("revalidating /about/ after it became HTML = %d %q; want a text/html 200", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
 }
 

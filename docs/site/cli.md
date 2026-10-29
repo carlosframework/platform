@@ -419,6 +419,12 @@ cannot use, and name the line. Netlify's conditions, such as `Country=`, and
 proxying to another host are not supported. A file can have up to 2,000
 rules. The edge does not serve the `_redirects` file itself.
 
+A folder requested without its trailing slash, such as `/blog/post`, is
+redirected with a 301 to `/blog/post/`, where its `index.html` is served.
+Each page then has one address, and relative links in the page resolve
+against its own folder. If the site's `_redirects` rules name that path, or
+redirect its slash form, the folder is served at the path as asked instead.
+
 #### Two builds at once
 
 When a new build reaches an awake instance, it starts beside the old one,

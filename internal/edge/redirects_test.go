@@ -317,3 +317,96 @@ func TestStaticWithoutRedirectsIsUnchanged(t *testing.T) {
 		t.Fatalf("GET under a file = %d, want 404", got.code)
 	}
 }
+
+// A directory asked for without its trailing slash is sent to the slash
+// form, as GitHub Pages and Netlify do: one URL per page (analytics counted
+// /blog/post and /blog/post/ as two pages), and the page's relative links
+// resolve against its own directory. The Location is relative, so it
+// survives any prefix the request arrived under, and keeps the query.
+func TestStaticDirectoryWithoutSlashRedirects(t *testing.T) {
+	srv, c := redirectFixture(t, "")
+	const host = "site.example.com"
+	for _, tc := range []struct {
+		path, location string
+		code           int
+		body           string
+	}{
+		{"/about", "./about/", 301, ""},
+		{"/about?ref=feed", "./about/?ref=feed", 301, ""},
+		{"/about/", "", 200, "about"},
+		{"/docs", "", 404, ""},            // a directory with no index.html stays a 404
+		{"/style.css", "", 200, "body{}"}, // a file is never redirected
+		{"/", "", 200, "home"},
+	} {
+		got := fetch(t, c, "GET", srv.URL, host, tc.path)
+		if got.code != tc.code || got.location != tc.location || (tc.body != "" && got.body != tc.body) {
+			t.Errorf("GET %s = %d %q %q, want %d %q %q", tc.path, got.code, got.location, got.body, tc.code, tc.location, tc.body)
+		}
+	}
+	if got := fetch(t, c, "HEAD", srv.URL, host, "/about"); got.code != 301 || got.location != "./about/" {
+		t.Errorf("HEAD /about = %d %q, want 301 ./about/", got.code, got.location)
+	}
+	// The redirect resolves to the slash form, which serves the page.
+	follow := &http.Client{}
+	req, _ := http.NewRequest("GET", srv.URL+"/about", nil)
+	req.Host = host
+	resp, err := follow.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(b) != "about" || resp.Request.URL.Path != "/about/" {
+		t.Errorf("following /about ended at %s = %d %q, want /about/ 200 \"about\"", resp.Request.URL.Path, resp.StatusCode, b)
+	}
+}
+
+// A site whose _redirects send the slash form back to the bare path would
+// loop with this redirect, whatever shape the rule takes: named outright, a
+// splat, a placeholder, or for this host only. The slash redirect stands
+// aside, and /about serves the page.
+func TestStaticDirectorySlashRedirectYieldsToTheSitesRules(t *testing.T) {
+	const host = "site.example.com"
+	for _, rules := range []string{
+		"/about/  /about  301!\n",
+		"/about/*  /about  301!\n",
+		"/:slug  /:slug  301!\n",
+		"https://site.example.com/about/*  https://site.example.com/about  301!\n",
+	} {
+		srv, c := redirectFixture(t, rules)
+		if got := fetch(t, c, "GET", srv.URL, host, "/about/"); got.code != 301 || !strings.HasSuffix(got.location, "/about") {
+			t.Errorf("rules %q: GET /about/ = %d %q, want the site's 301 to /about", rules, got.code, got.location)
+		}
+		if got := fetch(t, c, "GET", srv.URL, host, "/about"); got.code != 200 || got.body != "about" {
+			t.Errorf("rules %q: GET /about = %d %q %q, want 200 \"about\" (no slash redirect, no loop)", rules, got.code, got.location, got.body)
+		}
+		// Following redirects from either form ends on the page, never in a
+		// loop. (A rule with a host redirects to that host, which the test
+		// client cannot dial; the two answers above already show no loop.)
+		if strings.HasPrefix(rules, "https://") {
+			continue
+		}
+		for _, start := range []string{"/about", "/about/"} {
+			req, _ := http.NewRequest("GET", srv.URL+start, nil)
+			req.Host = host
+			resp, err := (&http.Client{}).Do(req)
+			if err != nil {
+				t.Errorf("rules %q: following %s: %v", rules, start, err)
+				continue
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Errorf("rules %q: following %s ended %d", rules, start, resp.StatusCode)
+			}
+		}
+	}
+}
+
+// A non-forced rule never fires on a folder that exists, so it does not stop
+// the slash redirect: only rules that would redirect the slash form do.
+func TestStaticDirectorySlashRedirectIgnoresRulesThatDoNotFire(t *testing.T) {
+	srv, c := redirectFixture(t, "/about/*  /elsewhere  301\n")
+	if got := fetch(t, c, "GET", srv.URL, "site.example.com", "/about"); got.code != 301 || got.location != "./about/" {
+		t.Fatalf("GET /about = %d %q, want 301 ./about/", got.code, got.location)
+	}
+}

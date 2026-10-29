@@ -481,7 +481,8 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 	for {
 		fp := filepath.Join(tree.dir, filepath.FromSlash(p))
 		fi, err := os.Stat(fp)
-		if err == nil && fi.IsDir() {
+		isDir := err == nil && fi.IsDir()
+		if isDir {
 			fp = filepath.Join(fp, "index.html")
 			fi, err = os.Stat(fp)
 		}
@@ -533,6 +534,29 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 		}
 		if !found {
 			http.NotFound(w, r)
+			return
+		}
+		if !rewritten && isDir && r.URL.Path != "" && !strings.HasSuffix(r.URL.Path, "/") &&
+			!tree.redirects.names(requestHost(r.Host), p) &&
+			!tree.redirects.redirectsSlashForm(requestHost(r.Host), p, r.URL.Path, r.URL.RawQuery) {
+			// A directory asked for without its trailing slash goes to the
+			// slash form, as GitHub Pages and Netlify send it: one URL per
+			// page, so analytics does not count /blog/post and /blog/post/
+			// as two, and the page's relative links resolve against its own
+			// directory rather than its parent. Relative, so it survives any
+			// prefix the request arrived under; "./" so a first segment with
+			// a colon is never read as a scheme. The site's _redirects come
+			// first: a rule naming this path says the site has a page here,
+			// and a rule that would redirect the slash form (a forced
+			// "/about/ /about 301!", "/about/* /about 301!" or
+			// "/:slug /:slug 301!") would loop with this one, so in either
+			// case the path is served as it is.
+			loc := "./" + path.Base(r.URL.EscapedPath()) + "/"
+			if q := r.URL.RawQuery; q != "" {
+				loc += "?" + q
+			}
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusMovedPermanently)
 			return
 		}
 		if !rewritten && strings.HasSuffix(r.URL.Path, "/index.html") {
