@@ -1372,6 +1372,19 @@ type Server struct {
 	// log line was written, pruned past two hours. Zero values are ready.
 	hostLocks      keyedLocks
 	lifetimeLogged sync.Map
+	// regionalMu is the regional-domains mutex (#447, spec §6.7): the
+	// placements PUT holds it from its evidence reads to its claim write,
+	// and every door that could create a covering catch-all takes it too,
+	// so neither can slip in between the other's check and write. Acquired
+	// after any app or host lock, never before. The zero value is ready.
+	// (#447 T10 R1) Every system pointer publication the regional floor
+	// judges also takes it, from its last judgment to its pointer write
+	// (regionalFloorPublish), and the PUT's barrier reads the system
+	// pointers under it, so a claim and a downgrade cannot cross.
+	regionalMu sync.Mutex
+	// regionalFloorHooks are test seams around regionalFloorPublish's
+	// critical section; nil in production.
+	regionalFloorHooks regionalFloorHooks
 	// The trash sweep's clock (lifetimes_purge.go) and the box floor
 	// watch's memory (lifetimes_floor.go).
 	trashSweepState

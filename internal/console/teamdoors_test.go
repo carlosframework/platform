@@ -50,6 +50,9 @@ var teamDoors = []string{
 	"POST /api/cli/apps/{account}/{app}/restart/scope",
 	"GET /api/cli/apps/{account}/{app}/domains",
 	"GET /api/cli/apps/{account}/{app}/domains/{host}",
+	// The placements read (#447) is the per-host read's twin: same roles,
+	// same team scope.
+	"GET /api/cli/apps/{account}/{app}/domains/{host}/placements",
 	"POST /api/cli/apps/{account}/{app}/domains",
 	"DELETE /api/cli/apps/{account}/{app}/domains/{host}",
 }

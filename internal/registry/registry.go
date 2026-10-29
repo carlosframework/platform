@@ -785,6 +785,21 @@ CREATE TABLE IF NOT EXISTS wildcard_domains (
 );`); err != nil {
 		return err
 	}
+	// regional_domains is a derived table (#447): the alias pass writes one
+	// row per regional claim key (the apex, and "*.<apex>" with a catch-all)
+	// on every box, naming the bound target this box may serve it with, or
+	// "" for none. Wholly pass-owned, additive, same shape as the two above.
+	if _, err := r.sql.Exec(`
+CREATE TABLE IF NOT EXISTS regional_domains (
+  host       TEXT PRIMARY KEY,
+  target     TEXT NOT NULL DEFAULT '',
+  account    TEXT NOT NULL DEFAULT '',
+  app        TEXT NOT NULL DEFAULT '',
+  region     TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0
+);`); err != nil {
+		return err
+	}
 	// route_paths is a derived table (the domains reconcile pass owns every
 	// row, materializing a claim's Paths map into it) — a plain CREATE TABLE
 	// IF NOT EXISTS, the same additive shape as route_aliases and
@@ -3471,6 +3486,103 @@ func (r *Registry) DeleteWildcardDomain(host string) error {
 	return err
 }
 
+// RegionalDomain is one derived row of the regional_domains table (#447,
+// spec §7.2): a regional claim's key (its apex, or "*.<apex>" for a
+// catch-all) and the target this box may serve it with. Every box writes a
+// row for every regional claim, whether or not it holds a target, so the
+// edge knows the name is regional: Target "" means deny on this box. Region
+// is the deriving box's region ("" for the home), the region the edge's
+// Reload re-checks the target against. Wholly pass-owned, like
+// route_aliases.
+type RegionalDomain struct {
+	Host, Target, Account, App, Region string // Target "" means deny on this box
+	CreatedAt                          int64
+}
+
+// ListRegional returns every regional_domains row, ordered by host.
+func (r *Registry) ListRegional() ([]RegionalDomain, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ListRegional"}, nil)
+		return out.Regional, err
+	}
+
+	rows, err := r.sql.Query(`SELECT host, target, account, app, region, created_at FROM regional_domains ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RegionalDomain
+	for rows.Next() {
+		var d RegionalDomain
+		if err := rows.Scan(&d.Host, &d.Target, &d.Account, &d.App, &d.Region, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// ReplaceRegionalSet makes host's regional_domains rows exactly rows, in
+// one SQLite transaction (#447, ruling 7). host is a regional claim's host;
+// its rows are keyed host and "*."+host, and rows may hold only those keys
+// (each at most once), or nothing, which removes the claim's rows. A row
+// already present has its target, account, app and region updated and
+// keeps its first created_at: created_at is not hashed by Fingerprint, and
+// a pass that re-derives the same row must not look like a change. A key of
+// the claim's that rows does not name is deleted.
+//
+// It is the only writer of the table. A claim's apex and star rows decide
+// together whether a covering route can answer a name under the claim
+// (spec §7.3, §7.4), so a write that fails at any row (an injected fault, a
+// full disk) rolls back and leaves the claim's rows exactly as they were;
+// no half of a set ever lands. Other claims' rows are never touched. Over
+// the remote transport the whole set is one request, applied by the same
+// transaction on the serving side.
+func (r *Registry) ReplaceRegionalSet(host string, rows []RegionalDomain) error {
+	star := "*." + host
+	if host == "" || strings.HasPrefix(host, "*.") {
+		return fmt.Errorf("regional set: %q is not a claim host", host)
+	}
+	seen := make(map[string]bool, 2)
+	for _, d := range rows {
+		if d.Host != host && d.Host != star {
+			return fmt.Errorf("regional set %s: row %q is not one of its keys", host, d.Host)
+		}
+		if seen[d.Host] {
+			return fmt.Errorf("regional set %s: row %q given twice", host, d.Host)
+		}
+		seen[d.Host] = true
+	}
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "ReplaceRegionalSet", Host: host, RDs: rows}, nil)
+		return err
+	}
+
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, d := range rows {
+		if _, err := tx.Exec(`
+INSERT INTO regional_domains (host, target, account, app, region, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(host) DO UPDATE SET target=excluded.target, account=excluded.account, app=excluded.app, region=excluded.region`,
+			d.Host, d.Target, d.Account, d.App, d.Region, d.CreatedAt); err != nil {
+			return err
+		}
+	}
+	for _, k := range []string{host, star} {
+		if seen[k] {
+			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM regional_domains WHERE host = ?`, k); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // RoutePath is one derived row of the route_paths table: a leading URL path
 // segment on Host that is served by the route at Target instead of by Host's
 // own route. Wholly pass-owned, like route_aliases and wildcard_domains:
@@ -3547,7 +3659,8 @@ func (r *Registry) DeletePath(host, prefix string) error {
 }
 
 // Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases,
-// wildcard_domains and route_paths tables over a fresh connection, for the
+// wildcard_domains, route_paths and regional_domains tables over a fresh
+// connection, for the
 // edge's cheap
 // change poll. It is content-accurate: it hashes the actual VALUES of the
 // reload-relevant columns, not a length-weighted aggregate, so two
@@ -3843,6 +3956,35 @@ FROM route_paths ORDER BY host, prefix`)
 		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e", host, prefix, target, account, app)
 	}
 	if err := prows.Err(); err != nil {
+		return "", err
+	}
+
+	// regional_domains (#447): each row decides whether the edge serves or
+	// denies a regional name, so a derivation change must reload the edge.
+	// host, target, account, app and region hash; created_at does not, so a
+	// pass that re-derives the same row reloads nothing. The section marker
+	// is written only when a row exists: a registry with no regional rows
+	// digests exactly as it did before the table existed (the pinned digests
+	// in ratelimit_fingerprint_test.go), and the marker still keeps a regional
+	// row's bytes from being read as a route_paths row's.
+	rdrows, err := db.Query(`SELECT host, target, account, app, region FROM regional_domains ORDER BY host`)
+	if err != nil {
+		return "", err
+	}
+	defer rdrows.Close()
+	marked := false
+	for rdrows.Next() {
+		var host, target, account, app, region string
+		if err := rdrows.Scan(&host, &target, &account, &app, &region); err != nil {
+			return "", err
+		}
+		if !marked {
+			fmt.Fprint(h, "\x1dregional_domains\x1e")
+			marked = true
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e", host, target, account, app, region)
+	}
+	if err := rdrows.Err(); err != nil {
 		return "", err
 	}
 

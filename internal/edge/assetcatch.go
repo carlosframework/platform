@@ -1048,6 +1048,9 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	if !ok {
 		return false
 	}
+	// The regional test hook (regional.go): the far catch has taken the
+	// request, so a fill or a forward to the home may follow.
+	observeRegional("asset-fill", host)
 	forward := func() { e.farForward(w, r, host, eip, box) }
 	if !canonicalAssetPath(r.URL) {
 		forward()

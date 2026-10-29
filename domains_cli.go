@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -18,7 +19,7 @@ import (
 	"time"
 )
 
-const domainsUsage = `usage: carlos domains <attach|verify|detach|list|paths> [flags]
+const domainsUsage = `usage: carlos domains <attach|verify|detach|list|paths|placements> [flags]
 
   attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
@@ -51,6 +52,14 @@ const domainsUsage = `usage: carlos domains <attach|verify|detach|list|paths> [f
                   by, as PUBLISHED. Read-only: the platform that owns the
                   hostname republishes the whole map, so there is no verb
                   here that writes one.
+  placements --app <a> [--set <region>=<instance>]... [--wildcard] [--catchall] [flags] <hostname>
+                  without --set, shows which instance serves the hostname in
+                  each region, whether it is ready, and the addresses to
+                  point DNS at. with --set, makes the hostname a regional
+                  domain. each region serves it from the instance named for
+                  it, and a request is never sent to another region. give
+                  the whole set every time. --wildcard and --catchall take
+                  effect only when the domain is created.
 
   --account    <a>       account (sqid or name; default "ops")
   --account-id <id>      account sqid, matched as a sqid ONLY
@@ -77,6 +86,9 @@ const domainsListUsage = `usage: carlos domains list --app <a> [--account <a>] [
 const domainsPathsUsage = `usage: carlos domains paths --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
+const domainsPlacementsUsage = `usage: carlos domains placements --app <a> [--set <region>=<instance>]... [--wildcard] [--catchall] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
+`
+
 // runDomains dispatches the domains sub-verbs. attach/detach/list are
 // positional words, not flags, and must never reach fs.Parse — the same
 // shape runInstances uses for its own sub-verbs.
@@ -97,6 +109,9 @@ func runDomains(args []string) {
 			return
 		case "paths":
 			runDomainsPaths(args[1:])
+			return
+		case "placements":
+			runDomainsPlacements(args[1:])
 			return
 		}
 	}
@@ -457,6 +472,171 @@ func runDomainsPaths(args []string) {
 	}
 	w.Flush()
 	mutedf(stdout, "(published desired state; \"carlos routes --app %s\" shows which of these a box is actually serving)", app2)
+}
+
+// runDomainsPlacements prints one hostname's placements (#447): per region,
+// the instance that serves it, whether the region is ready, and the
+// addresses of the boxes that count toward that, which are the addresses to
+// point DNS at. With --set it first replaces the whole set (the PUT), and
+// creates the regional domain if there is none, then prints the view the
+// console answers with.
+func runDomainsPlacements(args []string) {
+	fs := flag.NewFlagSet("domains placements", flag.ExitOnError)
+	app := appFlag(fs, "app the hostname belongs to")
+	var set placementSet
+	fs.Var(&set, "set", "give the region and the instance that serves the hostname there, as region=instance. repeat this for each region")
+	wildcard := fs.Bool("wildcard", false, "use one wildcard certificate for the domain. set it only when the domain is created. it needs a CNAME. the message says which CNAME is missing")
+	catchall := fs.Bool("catchall", false, "also serve every one-label name under the domain from the same instances. set it only when the domain is created. it requires --wildcard")
+	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, domainsPlacementsUsage)
+	fs.Parse(args)
+	host := strings.TrimSpace(fs.Arg(0))
+	if host == "" || fs.NArg() > 1 {
+		log.Fatal(domainsPlacementsUsage)
+	}
+	// Sent only when named, as attach sends them (fs.Visit sees only the
+	// flags on the command line), so an explicit false is a real false.
+	var wildcardArg, catchallArg *bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "wildcard":
+			v := *wildcard
+			wildcardArg = &v
+		case "catchall":
+			v := *catchall
+			catchallArg = &v
+		}
+	})
+	// The capabilities belong to the write; a read would ignore them.
+	if len(set) == 0 && (wildcardArg != nil || catchallArg != nil) {
+		log.Fatal(domainsPlacementsUsage)
+	}
+	sess := requireAPISession("placements", *consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, domainsPlacementsUsage)
+	ctx := context.Background()
+	if len(set) == 0 {
+		pl, err := sess.domainPlacements(ctx, acct, app2, host)
+		if err != nil {
+			log.Fatalf("domains placements: %v", err)
+		}
+		printPlacements(pl)
+		return
+	}
+	pl, err := sess.domainSetPlacements(ctx, acct, app2, host, set, wildcardArg, catchallArg)
+	var proof *placementsProofError
+	if errors.As(err, &proof) {
+		// Nothing was written: the PUT never stores a claim unproven, so
+		// the next step is this command again, not domains verify.
+		fmt.Fprintln(stdout, proof.Error())
+		if proof.Verify.Name != "" {
+			fmt.Fprintf(stdout, "Add:  TXT %s -> %s\n", proof.Verify.Name, proof.Verify.Value)
+		}
+		os.Exit(1)
+	}
+	if err != nil {
+		log.Fatalf("domains placements: %v", err)
+	}
+	fmt.Fprintln(stdout, fmt.Sprintf("%s now serves from one instance in each of %d regions.", pl.Host, len(pl.Placements)))
+	printPlacements(pl)
+}
+
+// placementSet is --set: each value a region=instance pair, kept in the
+// order given and exactly as typed. The console normalises and judges
+// them (a region named twice is its refusal, RD-18), so the CLI only
+// splits; a value with no "=" is a usage error.
+type placementSet []apiPlacementIn
+
+func (p *placementSet) String() string {
+	if p == nil {
+		return ""
+	}
+	pairs := make([]string, 0, len(*p))
+	for _, b := range *p {
+		pairs = append(pairs, b.Region+"="+b.Host)
+	}
+	return strings.Join(pairs, ",")
+}
+
+func (p *placementSet) Set(v string) error {
+	region, host, ok := strings.Cut(v, "=")
+	if !ok {
+		// RD-42.
+		return errors.New("write each --set as region=instance, like uk=shop-uk.example.net")
+	}
+	*p = append(*p, apiPlacementIn{Region: region, Host: host})
+	return nil
+}
+
+// printPlacements prints the placements GET: the claim's mode line (RD-6 or
+// RD-7), the table (RD-5), each region that is not ready with its reason
+// (RD-9 to RD-14), then the DNS line (RD-8) when any region is ready.
+func printPlacements(pl apiPlacements) {
+	if pl.Mode == "regional" {
+		fmt.Fprintln(stdout, fmt.Sprintf("%s is a regional domain. each region serves it from its own instance.", pl.Host))
+	} else {
+		fmt.Fprintln(stdout, fmt.Sprintf("%s is served from %s.", pl.Host, pl.Route))
+	}
+	w := newTable(stdout)
+	fmt.Fprintln(w, "REGION\tINSTANCE\tREADY\tADDRESSES")
+	anyReady := false
+	for _, p := range pl.Placements {
+		ready := "no"
+		if p.Ready {
+			ready, anyReady = "yes", true
+		}
+		// Only the boxes that count: a listed box that does not count is
+		// not an address to point DNS at.
+		var addrs []string
+		for _, b := range p.Boxes {
+			if b.Counted && b.EIP != "" {
+				addrs = append(addrs, b.EIP)
+			}
+		}
+		addresses := strings.Join(addrs, ",")
+		if addresses == "" {
+			addresses = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", orDash(p.Region), p.Target, ready, addresses)
+	}
+	w.Flush()
+	for _, p := range pl.Placements {
+		if p.Ready {
+			continue
+		}
+		why := placementReason(p)
+		if p.Region != "" {
+			why = p.Region + ": " + why
+		}
+		fmt.Fprintln(stdout, why)
+	}
+	if anyReady {
+		fmt.Fprintln(stdout, fmt.Sprintf("point DNS for %s at the addresses of the ready regions, with latency-based routing.", pl.Host))
+	}
+}
+
+// placementReason is the sentence for a not-ready placement's reason. A
+// reason this CLI does not know (a newer console) prints as the console
+// sent it.
+func placementReason(p apiPlacement) string {
+	switch p.Reason {
+	case "no-serving-box":
+		return fmt.Sprintf("no server in this region serves %s yet.", p.Target)
+	case "below-floor":
+		return "the servers here run a release too old for regional domains."
+	case "no-address":
+		return "no fixed address is published for this region."
+	case "evidence-incomplete":
+		return "not every server has reported. try again in a few minutes."
+	case "settling":
+		return "the domain was just created. wait for every server to report. this takes up to five minutes."
+	case "route-collision":
+		return "another route already uses this hostname, so no region is ready."
+	}
+	return p.Reason
 }
 
 // printDomainRecords prints the records the member must create, grouped by

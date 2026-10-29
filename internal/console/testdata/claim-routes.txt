@@ -53,6 +53,7 @@ route GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}
 route GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}
 route GET /api/cli/apps/{account}/{app}/domains
 route GET /api/cli/apps/{account}/{app}/domains/{host}
+route GET /api/cli/apps/{account}/{app}/domains/{host}/placements
 route GET /api/cli/apps/{account}/{app}/door-keys
 route GET /api/cli/apps/{account}/{app}/edge-refs/{code}
 route GET /api/cli/apps/{account}/{app}/email
@@ -311,6 +312,7 @@ route POST /fleet/store/{account}/{decision}
 route POST /invite/{token}
 route PUT /api/cli/apps/{account}/{app}/config
 route PUT /api/cli/apps/{account}/{app}/domains/{host}/paths
+route PUT /api/cli/apps/{account}/{app}/domains/{host}/placements
 route PUT /api/cli/apps/{account}/{app}/email/events/push
 route PUT /api/cli/apps/{account}/{app}/instances-manifest
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/import

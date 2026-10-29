@@ -275,3 +275,39 @@ func TestSystemPromotionBindsTheExpectedETag(t *testing.T) {
 		t.Fatalf("the rollback with the override = %+v, %v", p, err)
 	}
 }
+
+// The regional floor override (#447 W7) rides one pointer write as the
+// rootfs one does: signed and verified on the promote and on the rollback
+// that asks for it, and gone from the next write that does not.
+func TestSystemPointerCarriesTheRegionalFloorOverrideForOneWrite(t *testing.T) {
+	priv, pub := testKeys(t)
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	sg := RootSigner(priv)
+	for _, v := range []string{"v0.30.0", "v0.31.0"} {
+		if _, err := PromoteSystem(ctx, s, sg, SystemComponentRouter, "stable", testSystemRelease(v), SystemPromoteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := PromoteSystem(ctx, s, sg, SystemComponentRouter, "stable", testSystemRelease("v0.30.2"),
+		SystemPromoteOptions{AllowBelowRegionalFloor: true}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable")
+	if err != nil || !got.AllowBelowRegionalFloor || got.AllowBelowRootfsFloor {
+		t.Fatalf("the verified pointer = %+v, %v; want the regional override alone", got, err)
+	}
+	if _, err := RollbackSystem(ctx, s, sg, SystemComponentRouter, "stable", SystemPromoteOptions{Actor: "paul"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable"); err != nil || got.AllowBelowRegionalFloor {
+		t.Fatalf("a rollback kept the override: %+v, %v", got, err)
+	}
+	p, err := RollbackSystem(ctx, s, sg, SystemComponentRouter, "stable", SystemPromoteOptions{Actor: "paul", AllowBelowRegionalFloor: true})
+	if err != nil || p.Current.Version != "v0.30.0" || !p.AllowBelowRegionalFloor {
+		t.Fatalf("the rollback with the override = %+v, %v", p, err)
+	}
+	if got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable"); err != nil || !got.AllowBelowRegionalFloor {
+		t.Fatalf("the signed rollback lost the override: %+v, %v", got, err)
+	}
+}

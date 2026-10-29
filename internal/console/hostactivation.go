@@ -112,13 +112,17 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 	// The rootfs floor override is part of the request (Task 15 round 4): a
 	// retry that asks with a different override is another request, so it
 	// meets the held reservation and is refused, never handed its pointer.
+	// So is the regional floor override (#447 W7). omitempty keeps a
+	// request without it at the digest it had before the field existed, so
+	// a reservation held across a console upgrade still meets its retry.
 	request, err := json.Marshal(struct {
-		Channel               string
-		Mode                  string
-		Release               release.SystemRelease
-		Spread                time.Duration
-		AllowBelowRootfsFloor bool
-	}{channel, mode, requestRelease, options.Spread, options.AllowBelowRootfsFloor})
+		Channel                 string
+		Mode                    string
+		Release                 release.SystemRelease
+		Spread                  time.Duration
+		AllowBelowRootfsFloor   bool
+		AllowBelowRegionalFloor bool `json:",omitempty"`
+	}{channel, mode, requestRelease, options.Spread, options.AllowBelowRootfsFloor, options.AllowBelowRegionalFloor})
 	if err != nil {
 		return "", err
 	}
@@ -201,7 +205,7 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 func (s *Server) promoteHostUpdate(ctx context.Context, rel release.SystemRelease, component, channel string, options release.SystemPromoteOptions) (*release.SystemPointer, error) {
 	// The floor decision binds the snapshot it judged: preparation, here
 	// or in the unreserved fallback, refuses a pointer that moved since.
-	etag, err := s.rootfsFloorGate(ctx, component, channel, rel.Version, options.AllowBelowRootfsFloor)
+	cur, etag, err := s.systemFloorSnapshot(ctx, component, channel, rel.Version, options.AllowBelowRootfsFloor, options.AllowBelowRegionalFloor)
 	if err != nil {
 		return nil, err
 	}
@@ -209,14 +213,21 @@ func (s *Server) promoteHostUpdate(ctx context.Context, rel release.SystemReleas
 	if err != nil {
 		return nil, err
 	}
-	if id == "" {
-		return release.PromoteSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, rel, options, etag)
-	}
+	// The regional floor is judged again on the same snapshot under
+	// regionalMu, with the write (#447 T10 R1 P1). A reservation held from
+	// an earlier attempt binds the same snapshot through its expected ETag,
+	// and one already published judged here as its own target, which never
+	// crosses, so it keeps its idempotent answer.
 	d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: release.RootSigner(s.cfg.Key).RootPublicKey(), Bucket: s.cfg.Bucket}
-	return d.PublishActivation(ctx, id)
+	return s.regionalFloorPublish(ctx, channel, judgedPointer(cur), rel.Version, options.AllowBelowRegionalFloor, func() (*release.SystemPointer, error) {
+		if id == "" {
+			return release.PromoteSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, rel, options, etag)
+		}
+		return d.PublishActivation(ctx, id)
+	})
 }
 
-func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, actor string, allowBelowRootfsFloor bool) (*release.SystemPointer, error) {
+func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, actor string, allowBelowRootfsFloor, allowBelowRegionalFloor bool) (*release.SystemPointer, error) {
 	d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: release.RootSigner(s.cfg.Key).RootPublicKey(), Bucket: s.cfg.Bucket}
 	floor, err := hostfloor.Read(ctx, s.cfg.Releases, d.PublicKey, s.cfg.Bucket)
 	if err == nil {
@@ -232,16 +243,34 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 			if h.UpdateMode != "rollback" || h.FloorSHA256 != floor.Digest {
 				return nil, activationHeldError{id: id, component: component, channel: channel}
 			}
-			// A retry with another rootfs floor override is another
-			// request: refused, never handed the held pointer.
+			// A retry with another rootfs or regional floor override is
+			// another request: refused, never handed the held pointer.
 			held, err := h.Publication.Verify(d.PublicKey)
 			if err != nil {
 				return nil, err
 			}
-			if held.AllowBelowRootfsFloor != allowBelowRootfsFloor {
+			if held.AllowBelowRootfsFloor != allowBelowRootfsFloor || held.AllowBelowRegionalFloor != allowBelowRegionalFloor {
 				return nil, activationHeldError{id: id, component: component, channel: channel}
 			}
-			return d.PublishActivation(ctx, id)
+			// An unpublished rollback is judged again under regionalMu
+			// before it publishes (#447 T10 R1 P1): a regional claim may
+			// have been created since it was reserved. It is judged on the
+			// pointer as it stands: the one it replaces, or, once it has
+			// landed, itself, which never crosses, so a publication already
+			// committed keeps its idempotent answer. Any other pointer fails
+			// the publication's CAS whatever the judgment. The rootfs floor
+			// needs no second look: it depends on the pointer alone, which
+			// the CAS binds.
+			standing := func() (*release.SystemPointer, error) {
+				p, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, d.PublicKey, component, channel)
+				if errors.Is(err, os.ErrNotExist) {
+					return nil, nil
+				}
+				return p, err
+			}
+			return s.regionalFloorPublish(ctx, channel, standing, held.Current.Version, allowBelowRegionalFloor, func() (*release.SystemPointer, error) {
+				return d.PublishActivation(ctx, id)
+			})
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -254,20 +283,26 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 		return nil, release.ErrNoSystemHistory
 	}
 	target := current.History[0]
-	// The floor judges the snapshot the target came from, and both
-	// publication paths carry its ETag and the full options (P1-3, P2-4).
+	// Both floors judge the snapshot the target came from, and both
+	// publication paths carry its ETag and the full options (P1-3, P2-4;
+	// #447 W7).
 	if err := rootfsFloorJudge(channel, current, target.Version, allowBelowRootfsFloor); err != nil {
 		return nil, err
 	}
-	options := release.SystemPromoteOptions{Actor: actor, AllowBelowRootfsFloor: allowBelowRootfsFloor}
+	if err := s.regionalFloorJudge(ctx, channel, current, target.Version, allowBelowRegionalFloor); err != nil {
+		return nil, err
+	}
+	options := release.SystemPromoteOptions{Actor: actor, AllowBelowRootfsFloor: allowBelowRootfsFloor, AllowBelowRegionalFloor: allowBelowRegionalFloor}
 	id, err := s.reserveHostUpdate(ctx, &target, channel, "rollback", options, etag)
 	if err != nil {
 		return nil, err
 	}
-	if id == "" {
-		return release.RollbackSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, options, etag)
-	}
-	return d.PublishActivation(ctx, id)
+	return s.regionalFloorPublish(ctx, channel, judgedPointer(current), target.Version, allowBelowRegionalFloor, func() (*release.SystemPointer, error) {
+		if id == "" {
+			return release.RollbackSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, options, etag)
+		}
+		return d.PublishActivation(ctx, id)
+	})
 }
 
 // handleAPISystemActivationCancel is the operator's way out of an executable

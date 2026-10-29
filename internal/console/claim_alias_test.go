@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -98,5 +99,55 @@ func TestFlaggedDomainCapabilitiesRefuseBeforeBucketRead(t *testing.T) {
 	}
 	if w.Code != http.StatusConflict {
 		t.Fatalf("status=%d", w.Code)
+	}
+}
+
+// TestHostClaimAttachOnARegionalClaim: the host-claim attach decodes the
+// claim itself, so it answers a regional claim (#447) as AttachClaimProven
+// does: a bound host is a no-op, any other route is ErrRegionalClaim, and
+// the claim is never rewritten.
+func TestHostClaimAttachOnARegionalClaim(t *testing.T) {
+	ctx := context.Background()
+	cx := newClaimCase(t)
+	cx.claimedRoute(t)
+	acct, err := cx.st.AccountBySqid("bab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(host, bound string) []byte {
+		t.Helper()
+		c := domains.Claim{Host: host, Account: "bab", App: "titogo", Route: bound, CreatedAt: "t",
+			Placements: []domains.Placement{{Region: "", Host: bound}}}
+		if _, err := domains.SetClaimPlacements(ctx, cx.rel, c, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+		raw, _, err := cx.rel.Get(ctx, domains.ClaimKey(host))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	attach := func(host string) error {
+		t.Helper()
+		created, changed, pending, err := cx.srv.attachDomainClaim(ctx, acct, "titogo",
+			domains.Claim{Host: host, Account: "bab", App: "titogo", Route: claimAliasRoute}, time.Now(), nil)
+		if created || changed || pending {
+			t.Fatalf("attach %s: created=%v changed=%v pending=%v", host, created, changed, pending)
+		}
+		return err
+	}
+	for host, bound := range map[string]string{"shop.example.com": claimAliasRoute, "shop-two.example.com": "shop-uk.example.net"} {
+		before := put(host, bound)
+		err := attach(host)
+		switch {
+		case bound == claimAliasRoute && err != nil:
+			t.Fatalf("attach naming a bound host: %v, want a no-op", err)
+		case bound != claimAliasRoute && !errors.Is(err, domains.ErrRegionalClaim):
+			t.Fatalf("attach naming another route: %v, want ErrRegionalClaim", err)
+		}
+		after, _, err := cx.rel.Get(ctx, domains.ClaimKey(host))
+		if err != nil || string(after) != string(before) {
+			t.Fatalf("claim %s rewritten:\n%s\n%s (%v)", host, before, after, err)
+		}
 	}
 }

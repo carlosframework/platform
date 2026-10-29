@@ -36,6 +36,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/gate"
@@ -59,6 +60,30 @@ const instanceStoreTimeout = 15 * time.Second
 // what it is. The response says so with `truncated` rather than silently
 // serving a prefix.
 const instanceListMax = 500
+
+// The instance create's stages instanceCreateHook names (#447, spec §13 W11).
+const (
+	// instanceCreateAfterClaimCheck: the door's holder and claim checks
+	// have been judged and admitted the host; no lock is held.
+	instanceCreateAfterClaimCheck = "after-claim-check"
+	// instanceCreateAfterRecordWrite: the record write returned with the
+	// record written, still inside the app lock and the host exclusion
+	// (createRecordMarked, createRecordWithLifetime).
+	instanceCreateAfterRecordWrite = "after-record-write"
+)
+
+// instanceCreateHook, when set, is called at each stage of an instance
+// create with the host. A TEST SEAM (nil in production): the interleaving
+// witnesses park a create there while a placements PUT runs. An
+// atomic.Pointer, as lifetimeLockHook is, so a test may set it while a
+// handler goroutine reads it.
+var instanceCreateHook atomic.Pointer[func(stage, host string)]
+
+func instanceCreateStage(stage, host string) {
+	if h := instanceCreateHook.Load(); h != nil {
+		(*h)(stage, host)
+	}
+}
 
 // instanceGate is the preamble every instance verb shares, in the order the
 // family fixed (handleAPIPromote): principal FIRST, budget second, then the
@@ -1528,6 +1553,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusConflict, claimHeldSentence(host, hold))
 		return
 	}
+	instanceCreateStage(instanceCreateAfterClaimCheck, host)
 	// A fleet-placed app (customer-fleets plan, `carlos apps place`) governs
 	// every one of its instances' Region uniformly — spec's "one flag on the
 	// app, all its instances follow" (appPlacement, fleets.go) — so when a

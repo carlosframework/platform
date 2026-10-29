@@ -15,9 +15,10 @@ import (
 // release.RootfsLifecycleFloor or later is never moved to a release below
 // it, or to one whose version does not parse, unless the operator passes
 // --allow-below-rootfs-floor. Every promotion that publishes a pointer
-// (promoteHostUpdate, rollbackHostUpdate) asks rootfsFloorGate first,
+// (promoteHostUpdate, rollbackHostUpdate) asks systemFloorGate first,
 // before any activation reservation exists, so no box is ever handed a
-// pointer it would refuse and no reservation waits on one.
+// pointer it would refuse and no reservation waits on one. The regional
+// floor (regionalfloor.go) is judged on the same pointer read.
 
 // consoleRootfsFloorRefusal (RFS-3-C30) takes the channel, its current
 // release, the floor and the target.
@@ -35,30 +36,44 @@ type rootfsFloorError struct{ msg string }
 func (e rootfsFloorError) Error() string { return e.msg }
 func (e rootfsFloorError) Unwrap() error { return errRootfsFloorPromotion }
 
-// rootfsFloorGate refuses moving component/channel to target while the
-// channel's current pointer is at or above the floor and target is below
-// it or does not parse; allow is the operator's override, which is logged.
-// A channel with no pointer yet has nothing to protect. A pointer that
-// cannot be read refuses: the promotion cannot tell what it would replace.
+// systemFloorGate refuses moving component/channel to target where either
+// floor refuses it: the rootfs floor (rootfsFloorJudge, allowRootfs its
+// override) and the regional floor (regionalFloorJudge, allowRegional),
+// both judged on the ONE pointer read, so the ETag it returns covers
+// exactly the state both decided on. A channel with no pointer yet has
+// nothing to protect. A pointer that cannot be read refuses: the promotion
+// cannot tell what it would replace.
 //
 // It returns the ETag of the pointer snapshot it judged ("" for none). A
 // caller that goes on to publish passes it as the preparation's expected
 // ETag, so the decision covers exactly the state the publication replaces:
 // a channel that moved in between (say to the floor) fails the CAS, never
 // takes a release nobody checked against it (whole-branch review P1-3).
-func (s *Server) rootfsFloorGate(ctx context.Context, component, channel, target string, allow bool) (string, error) {
-	cur, etag, err := release.GetSystemPointer(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key).RootPublicKey(), component, channel)
-	if errors.Is(err, os.ErrNotExist) {
-		return etag, nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return etag, rootfsFloorJudge(channel, cur, target, allow)
+func (s *Server) systemFloorGate(ctx context.Context, component, channel, target string, allowRootfs, allowRegional bool) (string, error) {
+	_, etag, err := s.systemFloorSnapshot(ctx, component, channel, target, allowRootfs, allowRegional)
+	return etag, err
 }
 
-// rootfsFloorJudge is rootfsFloorGate's decision on a pointer already read
-// (rollbackHostUpdate judges the snapshot its target came from).
+// systemFloorSnapshot is systemFloorGate returning the judged pointer too
+// (nil for none): promoteHostUpdate judges the regional floor on it again
+// under regionalMu just before it publishes (regionalFloorPublish).
+func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, target string, allowRootfs, allowRegional bool) (*release.SystemPointer, string, error) {
+	cur, etag, err := release.GetSystemPointer(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key).RootPublicKey(), component, channel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, etag, nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if err := rootfsFloorJudge(channel, cur, target, allowRootfs); err != nil {
+		return cur, etag, err
+	}
+	return cur, etag, s.regionalFloorJudge(ctx, channel, cur, target, allowRegional)
+}
+
+// rootfsFloorJudge is the rootfs half of systemFloorGate's decision, on a
+// pointer already read (rollbackHostUpdate judges the snapshot its target
+// came from).
 func rootfsFloorJudge(channel string, cur *release.SystemPointer, target string, allow bool) error {
 	if release.RootfsFloorAllows(cur.Current.Version, target) {
 		return nil

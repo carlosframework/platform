@@ -45,6 +45,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/certwarm"
@@ -586,6 +587,12 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// stranger" — would make this door a hostname-ownership oracle.
 		jsonError(w, http.StatusConflict, hostUnavailableMsg)
 		return
+	} else if errors.Is(err, domains.ErrRegionalClaim) {
+		// The caller's own regional claim (AttachClaimProven answers it
+		// only after the owner match), named by a route that is not one of
+		// its bound hosts: RD-26.
+		jsonError(w, http.StatusConflict, domains.ErrRegionalClaim.Error())
+		return
 	} else if msg, ok := claimAliasRefusal(err); ok {
 		jsonError(w, http.StatusConflict, msg)
 		return
@@ -655,21 +662,53 @@ const wildFailMsg = "too many wildcard attempts with no _acme-challenge CNAME in
 // flip AFTER the underlying claim attach above has already succeeded and
 // established ownership. ok=false means a response has already been
 // written — the same resolveAliasRoute convention this file already uses.
+// Both attach branches that take capabilities (the alias and the
+// first-route one) call it; it is the one console writer that sets
+// Catchall from a caller's request.
 //
 // Absent fields mean "leave unchanged": the door reads the claim's CURRENT
 // capabilities as the baseline and overrides only the field(s) the caller
 // actually named, so a caller flipping catchall alone cannot accidentally
 // clear an already-enabled wildcard, and vice versa.
+//
+// The read, every decision and the write sit under regionalMu (#447, Paul's
+// ruling 8). A catch-all on host covers every one-label name under it, and
+// none of those may be regional (spec §6.7); the placements PUT judges a
+// parent's Catchall under the same mutex. So this door takes regionalMu
+// first, reads the claim under it, decides the regional checks (ruling 6's
+// fixed capabilities, the descendant scan) on that read, and writes with a
+// CAS on that read's ETag (SetClaimCapabilitiesAt). No decision uses a read
+// taken before the mutex: a request that read Catchall on, waited, and
+// found it turned off and a regional name made under host meanwhile is
+// judged as the false-to-true transition it now is. A claim that changed
+// between the read and the write (a writer outside the mutex, such as a
+// detach) is the retry answer, never a write over it. A claim gone or no
+// longer the caller's by the time the mutex is taken is the neutral 404,
+// the answer a lost CAS on such a claim gets. Every
+// request takes the mutex, the disabling ones too: one path, and whether a
+// request leaves Catchall on can depend on the claim it reads.
 func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app string, p Principal, host string, wantWildcard, wantCatchall *bool) (ok bool) {
 	if s.cfg.HostClaim {
 		jsonError(w, http.StatusConflict, claimRefusalText(errClaimAliasCapabilitiesUnsupported))
 		return false
 	}
 	principal := auditActor(p, acct)
-	cur, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	capabilityStage(capabilityBeforeDecision, host)
+	// Held through the write, the audit and the serial bump.
+	s.regionalMu.Lock()
+	defer s.regionalMu.Unlock()
+	cur, etag, err := domains.GetClaimETag(ctx, s.cfg.Releases, host)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && (cur.Account != acct.Sqid || cur.App != app)) {
+		// The claim went, or changed hands, while this request waited for
+		// the mutex: the byte-identical 404 a lost CAS gets below, decided
+		// before any regional check, DNS lookup or write, so the answer
+		// does not depend on when the claim went.
+		http.NotFound(w, r)
+		return false
+	}
 	if err != nil {
 		log.Printf("console: api domains capabilities %s/%s %s: read after attach: %v", acct.Sqid, app, host, err)
-		jsonError(w, http.StatusBadGateway, "could not update the hostname's capabilities — try again")
+		jsonError(w, http.StatusBadGateway, capabilitiesRetryMsg)
 		return false
 	}
 	wildcard, catchall := cur.Wildcard, cur.Catchall
@@ -678,6 +717,35 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 	}
 	if wantCatchall != nil {
 		catchall = *wantCatchall
+	}
+	if wantWildcard != nil && !*wantWildcard {
+		// Disabling wildcard cascades catchall off in the SAME call (the
+		// switch below says why), decided here so the regional rule judges
+		// the values that would be written.
+		catchall = false
+	}
+	// A regional claim's capabilities are fixed when it is created (#447,
+	// spec §6.3): any change is refused before the DNS gate below, so no
+	// CNAME lookup, no wildFail count and no write. The same values fall
+	// through to SetClaimCapabilitiesAt, which answers changed == false.
+	if cur.Regional() && (wildcard != cur.Wildcard || catchall != cur.Catchall) {
+		jsonError(w, http.StatusConflict, domains.ErrRegionalClaim.Error())
+		return false
+	}
+	// On the false-to-true Catchall transition, judged on the read above,
+	// the descendant scan. Before the enabling gate: a refused change makes
+	// no CNAME lookup. Both 409 cases (a regional claim, or one the listing
+	// shows but could not read) answer RD-28, so the answer never says which
+	// name sits under host. A claim whose Catchall is already on needs no
+	// scan: the PUT refuses a regional name under it while it is on.
+	if catchall && !cur.Catchall {
+		if ref := s.regionalDescendantRefusal(ctx, host); ref != nil {
+			if ref.Status == http.StatusConflict {
+				ref = &doorRefusal{http.StatusConflict, catchallOverRegionalMsg(host)}
+			}
+			jsonError(w, ref.Status, ref.Msg)
+			return false
+		}
 	}
 	// enabling is the false->true TRANSITION only — re-sending wildcard:true
 	// for a claim that already has it must not re-run the gate. Two reasons:
@@ -689,47 +757,15 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 	enabling := wantWildcard != nil && *wantWildcard && !cur.Wildcard
 	switch {
 	case wantWildcard != nil && !*wantWildcard:
-		// Disabling wildcard cascades catchall off in the SAME call —
-		// turning off never requires DNS, and a caller disabling wildcard is
-		// not asking for a 422. The door normalizes here rather than calling
-		// SetClaimCapabilities with catchall still true and letting its own
-		// ErrCatchallNeedsWildcard refuse a request that was never asking to
-		// enable anything.
-		catchall = false
+		// Disabling wildcard cascades catchall off in the SAME call (set
+		// above) — turning off never requires DNS, and a caller disabling
+		// wildcard is not asking for a 422. The door normalizes rather than
+		// calling SetClaimCapabilities with catchall still true and letting
+		// its own ErrCatchallNeedsWildcard refuse a request that was never
+		// asking to enable anything.
 	case enabling:
-		// Enabling wildcard requires a configured delegation zone and a live
-		// _acme-challenge CNAME delegating to it — the claim-derived-
-		// wildcards spec's ACME story (§4): this deployment's own zone
-		// issues the wildcard cert, so it must control the challenge record.
-		if s.delegationZone == "" {
-			jsonError(w, http.StatusUnprocessableEntity, "deployment has no delegation zone configured")
-			return false
-		}
-		// PEEKED before the DNS round trip (C33 review): once a principal
-		// has already tripped wildFail, running the lookup again buys the
-		// caller nothing but costs the console another live, sequential
-		// outbound DNS call. A caller who has never failed never trips
-		// this — wildFailTripped only ever reads TRUE from a count that
-		// CONSUMED (below) put there — so this can never turn away a
-		// legitimate, exempt caller.
-		if s.wildFailTripped(p, time.Now()) {
-			jsonError(w, http.StatusTooManyRequests, wildFailMsg)
-			return false
-		}
-		if !s.delegationCNAMEDelegated(ctx, host) {
-			// CONSUMED only here, on an ACTUAL failure (spec §4a). A
-			// succeeding enable is once-per-domain and exempt (domainsGate
-			// carries only the convergence ceiling, not a workload budget);
-			// a failure is what the peek above exists to eventually stop
-			// paying for. Counted AFTER the lookup, so the bound is on
-			// FAILURES rather than on attempts — a caller whose CNAME is
-			// correct never meets it at all.
-			if !s.allowWildFail(p, time.Now()) {
-				jsonError(w, http.StatusTooManyRequests, wildFailMsg)
-				return false
-			}
-			jsonError(w, http.StatusUnprocessableEntity,
-				"create CNAME _acme-challenge."+host+" -> _acme-challenge."+host+"."+s.delegationZone+", then retry")
+		if ref := s.wildcardEnablingRefusal(ctx, p, host); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
 			return false
 		}
 	}
@@ -737,7 +773,21 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return false
 	}
-	capChanged, err := domains.SetClaimCapabilities(ctx, s.cfg.Releases, host, acct.Sqid, app, wildcard, catchall)
+	capChanged, err := domains.SetClaimCapabilitiesAt(ctx, s.cfg.Releases, host, cur, etag, acct.Sqid, app, wildcard, catchall)
+	if errors.Is(err, release.ErrCASConflict) {
+		// The claim changed after the read the decisions above were made on,
+		// and nothing was written. One more read says only how to answer,
+		// never whether to write: a claim gone or no longer the caller's is
+		// the byte-identical 404 below; any other change is the retry.
+		if now, rerr := domains.GetClaim(ctx, s.cfg.Releases, host); errors.Is(rerr, os.ErrNotExist) ||
+			(rerr == nil && (now.Account != acct.Sqid || now.App != app)) {
+			err = domains.ErrHostUnavailable
+		} else {
+			log.Printf("console: api domains capabilities %s/%s %s: claim changed since the read: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusBadGateway, capabilitiesRetryMsg)
+			return false
+		}
+	}
 	if errors.Is(err, domains.ErrCatchallNeedsWildcard) {
 		jsonError(w, http.StatusUnprocessableEntity, err.Error())
 		return false
@@ -752,7 +802,7 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 		return false
 	} else if err != nil {
 		log.Printf("console: api domains capabilities %s/%s %s: %v", acct.Sqid, app, host, err)
-		jsonError(w, http.StatusBadGateway, "could not update the hostname's capabilities — try again")
+		jsonError(w, http.StatusBadGateway, capabilitiesRetryMsg)
 		return false
 	}
 	if capChanged {
@@ -764,6 +814,74 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 		// claim-derived-wildcards, Task 5 addendum).
 	}
 	return true
+}
+
+// capabilitiesRetryMsg is the capability door's answer to a read or write
+// that did not go through, a lost compare-and-swap included: try again.
+const capabilitiesRetryMsg = "could not update the hostname's capabilities — try again"
+
+// capabilityBeforeDecision is the stage capabilityDoorHook names: in
+// setDomainCapabilities, after every read the attach door made and before
+// regionalMu is taken and the claim read that the decisions use.
+const capabilityBeforeDecision = "before-decision"
+
+// capabilityDoorHook, when set, is called at capabilityBeforeDecision with
+// the host. A TEST SEAM (nil in production): the ruling 8 witness parks a
+// capability request there while other writers run. An atomic.Pointer, as
+// instanceCreateHook is, so a test may set it while a handler reads it.
+var capabilityDoorHook atomic.Pointer[func(stage, host string)]
+
+func capabilityStage(stage, host string) {
+	if h := capabilityDoorHook.Load(); h != nil {
+		(*h)(stage, host)
+	}
+}
+
+// catchallOverRegionalMsg is RD-28: the capability door's answer when a
+// regional claim, or a claim that could not be read, sits one label under
+// host.
+func catchallOverRegionalMsg(host string) string {
+	return "a catch-all on " + host + " would cover a regional domain under it, so it cannot be turned on."
+}
+
+// wildcardEnablingRefusal is the gate a claim's Wildcard passes on its way
+// from false to true: setDomainCapabilities runs it on that transition, and
+// the placements door (apiplacements.go, #447) runs it when it creates a
+// regional claim with wildcard, so neither door is a way round the other's
+// CNAME check. nil admits.
+func (s *Server) wildcardEnablingRefusal(ctx context.Context, p Principal, host string) *doorRefusal {
+	// Enabling wildcard requires a configured delegation zone and a live
+	// _acme-challenge CNAME delegating to it — the claim-derived-
+	// wildcards spec's ACME story (§4): this deployment's own zone
+	// issues the wildcard cert, so it must control the challenge record.
+	if s.delegationZone == "" {
+		return &doorRefusal{http.StatusUnprocessableEntity, "deployment has no delegation zone configured"}
+	}
+	// PEEKED before the DNS round trip (C33 review): once a principal
+	// has already tripped wildFail, running the lookup again buys the
+	// caller nothing but costs the console another live, sequential
+	// outbound DNS call. A caller who has never failed never trips
+	// this — wildFailTripped only ever reads TRUE from a count that
+	// CONSUMED (below) put there — so this can never turn away a
+	// legitimate, exempt caller.
+	if s.wildFailTripped(p, time.Now()) {
+		return &doorRefusal{http.StatusTooManyRequests, wildFailMsg}
+	}
+	if !s.delegationCNAMEDelegated(ctx, host) {
+		// CONSUMED only here, on an ACTUAL failure (spec §4a). A
+		// succeeding enable is once-per-domain and exempt (domainsGate
+		// carries only the convergence ceiling, not a workload budget);
+		// a failure is what the peek above exists to eventually stop
+		// paying for. Counted AFTER the lookup, so the bound is on
+		// FAILURES rather than on attempts — a caller whose CNAME is
+		// correct never meets it at all.
+		if !s.allowWildFail(p, time.Now()) {
+			return &doorRefusal{http.StatusTooManyRequests, wildFailMsg}
+		}
+		return &doorRefusal{http.StatusUnprocessableEntity,
+			"create CNAME _acme-challenge." + host + " -> _acme-challenge." + host + "." + s.delegationZone + ", then retry"}
+	}
+	return nil
 }
 
 // delegationCNAMEDelegated reports whether host's _acme-challenge CNAME
@@ -870,7 +988,16 @@ func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
 	paths := *in.Paths
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	changed, err := domains.SetClaimPaths(ctx, s.cfg.Releases, host, acct.Sqid, app, paths)
+	// SetClaimPaths copies the claim it reads, Catchall included, and writes
+	// it back against that read's ETag. A write that leaves a catch-all on
+	// takes regionalMu (#447, Paul's ruling 8), so its read and write both
+	// sit under it. No app or host lock is held here; SetClaimPaths takes
+	// none, so regionalMu stays the innermost lock.
+	changed, err := func() (bool, error) {
+		s.regionalMu.Lock()
+		defer s.regionalMu.Unlock()
+		return domains.SetClaimPaths(ctx, s.cfg.Releases, host, acct.Sqid, app, paths)
+	}()
 	if errors.Is(err, domains.ErrTooManyPaths) {
 		jsonError(w, http.StatusUnprocessableEntity,
 			fmt.Sprintf("a hostname may carry at most %d path prefixes", domains.MaxPathsPerClaim))
@@ -885,6 +1012,11 @@ func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
 		// The wrapped message names the offending entry — the one thing that
 		// makes a 10,000-entry map fixable.
 		jsonError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	} else if errors.Is(err, domains.ErrRegionalClaim) {
+		// The caller's own regional claim (#447): SetClaimPaths refuses it
+		// after its owner gate, so this names no one else's hostname.
+		jsonError(w, http.StatusConflict, domains.ErrRegionalClaim.Error())
 		return
 	} else if errors.Is(err, domains.ErrHostUnavailable) {
 		// The family's byte-identical 404 discipline, copied verbatim from
@@ -1018,9 +1150,32 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	// Admitted on, the claim read, the record and the claim release run
 	// inside the app lock and the hostname exclusion that every attach of
-	// the hostname holds from its claim to its record (lifetimes.go).
-	if lifetimesUnit(ctx) {
+	// the hostname holds from its claim to its record (lifetimes.go). A team
+	// credential's detach takes them too, admitted on or off.
+	tv, team := teamFrom(r.Context())
+	if lifetimesUnit(ctx) || team {
 		defer s.lockAppHost(acct.Sqid, app, host)()
+	}
+	// A team's scope step judged the claim before this handler ran, and the
+	// claim may have changed since (#447: a pending claim the team could
+	// detach can be replaced by a regional one it cannot). So the scope is
+	// judged again here, under the locks, and only the revision judged is
+	// deleted (DetachClaimAt, a conditional delete). Out of scope now is the
+	// scope step's own not-found answer. A team never takes the first-route
+	// branches below: a claim in its scope has a Route.
+	teamETag := ""
+	if team {
+		_, etag, ok, err := tv.inScopeClaimAt(ctx, s, host)
+		if err != nil {
+			log.Printf("console: api domains detach %s/%s %s (team %s): %v", acct.Sqid, app, host, tv.scope, err)
+			jsonError(w, http.StatusBadGateway, "could not read the hostname — try again")
+			return
+		}
+		if !ok {
+			jsonError(w, http.StatusNotFound, "no such hostname")
+			return
+		}
+		teamETag = etag
 	}
 	// The first-route half (#82): a claim with an empty Route minted the
 	// app's own primary route via a declared provision record, and that
@@ -1030,7 +1185,9 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	// first-route claim takes this branch; every other shape (absent,
 	// another owner's, an alias) skips it silently and DetachClaim's own
 	// neutrality answers as before.
-	if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
+	if team {
+		// No first-route branch for a team (above).
+	} else if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
 		cur.Account == acct.Sqid && cur.App == app && cur.Route == "" && lifetimesUnit(ctx) {
 		// Admitted on: the record retires through its tombstone inside the
 		// two locks held above (domainattach.go detachRetireLocked).
@@ -1058,7 +1215,17 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	removed, err := s.detachDomainClaim(ctx, host, acct.Sqid, app)
+	var (
+		removed bool
+		err     error
+	)
+	if team && !s.cfg.HostClaim {
+		removed, err = domains.DetachClaimAt(ctx, s.cfg.Releases, host, acct.Sqid, app, teamETag)
+	} else {
+		// A host-claim console's detachDomainClaim never deletes an alias
+		// marker (errClaimAliasDetachUnsupported), team or not.
+		removed, err = s.detachDomainClaim(ctx, host, acct.Sqid, app)
+	}
 	if msg, ok := claimAliasRefusal(err); ok {
 		jsonError(w, http.StatusConflict, msg)
 		return
@@ -1105,6 +1272,9 @@ type domainListItem struct {
 	// omitted the way an unstamped reading is).
 	Wildcard bool `json:"wildcard"`
 	Catchall bool `json:"catchall"`
+	// Mode is "regional" for a regional claim (#447, spec §6.4), whose
+	// readiness lives in the placements GET; omitted for single mode.
+	Mode string `json:"mode,omitempty"`
 	// DelegationStatus stamps "delegated"/"missing" from the SAME CNAME
 	// check the attach gate uses, live on every list call — never cached
 	// from whenever wildcard was enabled. Omitted (not "unknown") when the
@@ -1198,9 +1368,9 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		}
 		// A team sees the claims whose route is an instance in scope and
 		// nothing else (§4): no first-route or static claim (Route ""),
-		// no catch-all.
+		// no catch-all, no regional claim (#447, inScopeClaim's rule).
 		if team {
-			if c.Route == "" || c.Instances {
+			if c.Route == "" || c.Instances || c.Regional() {
 				continue
 			}
 			_, ok, err := tv.inScopeHost(ctx, s, c.Route)
@@ -1261,6 +1431,9 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[string]status.AliasReading, warm *certwarm.Record, targets DNSTargets, now time.Time, delegation bool) domainListItem {
 	item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending",
 		Wildcard: c.Wildcard, Catchall: c.Catchall}
+	if c.Regional() {
+		item.Mode = "regional"
+	}
 	reading, seen := readings[c.Host]
 	if seen {
 		item.Status = "live"
@@ -1274,7 +1447,16 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 	// record) — pointing them at "create this record" guidance would blame
 	// them for our outage. Only "" (no answer yet) and "elsewhere" (a real,
 	// wrong answer) earn guidance.
-	if item.DNSStatus != "pointing" && item.DNSStatus != "unresolved" {
+	switch {
+	case c.Regional():
+		// Each region has its own addresses, which the placements read
+		// gives: the single-edge advice and its records would send every
+		// region's visitors to every edge. A wildcard's delegation CNAME is
+		// not a pointing record, and stays: without it the delegation check
+		// below can say "missing" with nothing to create.
+		item.Guidance = regionalDNSGuidance(c.Host)
+		item.Records = delegationRecords(c.Host, c.Wildcard, s.delegationZone)
+	case item.DNSStatus != "pointing" && item.DNSStatus != "unresolved":
 		item.Guidance = domainGuidance(c.Host, targets)
 		// The structured form of the SAME advice, emitted under exactly the
 		// same condition so the two can never disagree about whether there is
@@ -1381,6 +1563,12 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "no such hostname")
 		return
 	}
+	// A team answers with the claim it was authorized for only: the scope
+	// step read the claim before this read, and it may have turned regional
+	// (or moved out of scope) in between (#447).
+	if !s.teamClaimSnapshotInScope(w, r, ctx, c, "api domain get") {
+		return
+	}
 	now := time.Now()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domain": s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now),
@@ -1405,6 +1593,30 @@ func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 		// tell a nil from a {} to loop over it.
 		"paths": pathsOrEmpty(c.Paths),
 	})
+}
+
+// teamClaimSnapshotInScope judges, for a team request, the claim snapshot a
+// per-host door is about to answer with: the scope step's rule
+// (claimInScope) on what the handler itself read. Out of scope answers the
+// scope step's not-found bytes; a read the judgement needs and cannot make
+// answers 502. ok is false when it has answered. Every other caller is
+// in scope.
+func (s *Server) teamClaimSnapshotInScope(w http.ResponseWriter, r *http.Request, ctx context.Context, c *domains.Claim, door string) bool {
+	tv, team := teamFrom(r.Context())
+	if !team {
+		return true
+	}
+	ok, err := tv.claimInScope(ctx, s, c)
+	if err != nil {
+		log.Printf("console: %s %s/%s %s (team %s): %v", door, tv.acct.Sqid, tv.app, c.Host, tv.scope, err)
+		jsonError(w, http.StatusBadGateway, "could not read the hostname — try again")
+		return false
+	}
+	if !ok {
+		jsonError(w, http.StatusNotFound, "no such hostname")
+		return false
+	}
+	return true
 }
 
 // domainListCNAMELookupCap bounds how many live CNAME lookups one

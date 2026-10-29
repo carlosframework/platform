@@ -197,7 +197,7 @@ func TestPlan9OperatorCancelsAnUnpublishedActivation(t *testing.T) {
 	held := plan9Roster(t, fx.srv)
 	stale := *held.Roster.Activations[id].Publication
 	// The wedge: a different request for the channel is refused while held.
-	if _, err := fx.srv.rollbackHostUpdate(ctx, "router", "stable", "paul@keymail.dev", false); err == nil {
+	if _, err := fx.srv.rollbackHostUpdate(ctx, "router", "stable", "paul@keymail.dev", false, false); err == nil {
 		t.Fatal("rollback succeeded through a held activation")
 	}
 	if fx.srv.cfg.Releases == nil {
@@ -235,7 +235,7 @@ func TestPlan9OperatorCancelsAnUnpublishedActivation(t *testing.T) {
 	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/activation/cancel", map[string]string{"channel": "stable"}, owner); st != http.StatusNotFound {
 		t.Fatalf("cancel with nothing held = %d %v, want 404", st, out)
 	}
-	p, err := fx.srv.rollbackHostUpdate(ctx, "router", "stable", "paul@keymail.dev", false)
+	p, err := fx.srv.rollbackHostUpdate(ctx, "router", "stable", "paul@keymail.dev", false, false)
 	if err != nil || p.Current.Version != "v1.1.0" {
 		t.Fatalf("rollback after cancel = %v, %v", p, err)
 	}

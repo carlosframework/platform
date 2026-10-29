@@ -158,6 +158,12 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 		if apex, held := claimed[parent]; !held || apex.Account != c.Account || apex.Pending {
 			sayInstanceCatchallOnce(c.Host, "inert: its parent "+parent+" is not claimed by account "+c.Account)
 			continue
+		} else if apex.Regional() {
+			// A regional parent (#447) is not held for this purpose: a name
+			// under it would be served from whichever box has the
+			// instance, whatever the region.
+			sayInstanceCatchallOnce(c.Host, "inert: its parent "+parent+" is regional")
+			continue
 		}
 		var hostsOf map[string]int
 		var unknownOf map[string]bool
@@ -261,6 +267,11 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 // seconds cadence, on every serial bump — so the difference is one bucket
 // call against one plus a GET per claim in the deployment, every few
 // seconds, on every box. nil is legal and means today's uncached fold.
+//
+// With no report there is no Region input, so regional claims (#447) derive
+// as on a home-region box. A box in another region must call
+// ReconcileAliasesReport with AliasReport.Region set, as the agent's
+// aliasPassReporting does.
 func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time, deploymentRoutes map[string]bool, cache *ClaimCache) error {
 	return ReconcileAliasesReport(ctx, s, reg, now, deploymentRoutes, cache, nil)
 }
@@ -286,6 +297,11 @@ type AliasReport struct {
 	// map is non-nil and still used, but it may be missing the very route a
 	// claim conflicts with, so the pass cannot vouch for it.
 	DeploymentRoutesPartial bool
+	// Region is an INPUT, set by the caller before the pass: this box's
+	// region code (ReconcileConfig.Region, "" for the home region). A
+	// regional claim (#447) derives its regional_domains rows for this
+	// region's placement.
+	Region string
 }
 
 // relevantDropped returns the hosts of the listed-but-unread claims that the
@@ -349,6 +365,8 @@ func relevantDropped(dropped []droppedClaim, routes []registry.Route, aliases []
 //   - the label count for an instance catch-all failed
 //   - an alias, instance alias, catch-all alias, wildcard or path upsert failed
 //   - an alias, wildcard or path delete failed
+//   - a regional_domains set write failed, or a regional row was kept
+//     because its claim was listed but not read this pass
 //   - a listed claim yielded no claim and the pass cannot rule it out
 //     (relevantDropped: any read error, unparseable body or newer schema; a
 //     not-found body only when its account owns a route on this box)
@@ -382,6 +400,10 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	if err != nil {
 		return err
 	}
+	existingRegional, err := reg.ListRegional()
+	if err != nil {
+		return err
+	}
 	if h := relevantDropped(dropped, routes, existing); len(h) > 0 {
 		log.Printf("domains: %d claim(s) listed but unreadable this pass (e.g. %s) — the pass is incomplete", len(h), h[0])
 		incomplete = true
@@ -389,6 +411,11 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	desired := map[string]bool{}
 	desiredWild := map[string]registry.WildcardDomain{}
 	desiredPaths := map[string]registry.RoutePath{} // key: host + "\x00" + prefix
+	desiredRegional := map[string]registry.RegionalDomain{}
+	boxRegion := ""
+	if rep != nil {
+		boxRegion = rep.Region
+	}
 	wildCount := 0
 	for _, c := range claims {
 		// A pending claim (#215) is a reservation by someone who has not
@@ -398,6 +425,23 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 		// because the edge orders certificates only for names it routes,
 		// from getting a certificate.
 		if c.Pending {
+			continue
+		}
+		// A regional claim (#447, spec §7.2) derives regional_domains rows
+		// and, where it is bound here, its wildcard parent; then it
+		// continues, so the plain-alias, paths and catch-all halves below
+		// never see it.
+		if c.Regional() {
+			if deriveRegional(c, byHost, boxRegion, desiredRegional, now) && c.Wildcard {
+				if wildCount >= maxWildcardDomains {
+					log.Printf("domains: wildcard %s dropped: per-box cap %d reached", c.Host, maxWildcardDomains)
+				} else {
+					wildCount++
+					desiredWild[c.Host] = registry.WildcardDomain{
+						Host: c.Host, Account: c.Account, App: c.App, CreatedAt: now().Unix(),
+					}
+				}
+			}
 			continue
 		}
 		// Plain alias derivation (#164): a routeless (first-route) claim is
@@ -692,10 +736,56 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 		}
 	}
 
+	// regional_domains is wholly pass-owned too, with one exception: a row
+	// whose claim the listing shows but whose body this pass did not read
+	// (a failed GET, an unparseable body, a not-found) is kept exactly as
+	// it is, and the pass is incomplete. Reload judges a kept row again
+	// against the routes it serves (spec §7.3), so keeping it never binds a
+	// target that has stopped qualifying.
+	unread := make(map[string]bool, len(dropped))
+	for _, d := range dropped {
+		unread[d.host] = true
+	}
+	if writeRegional(reg, existingRegional, desiredRegional, unread) {
+		incomplete = true
+	}
+
 	// wildcard_domains is wholly pass-owned, like route_aliases.
 	existingWild, err := reg.ListWildcardDomains()
 	if err != nil {
 		return err
+	}
+	// One exception (#447, T4+T5 R1 P2-1): a regional claim listed but not
+	// read this pass keeps its rows (above), and its wildcard parent stays
+	// with them while the kept binding still serves here, i.e. the kept
+	// apex row names a target that release.RegionalTarget accepts on the
+	// routes this pass read, for the row's own account, app and region (the
+	// test Reload applies to the same row), and the parent row is of that
+	// same account and app. It counts against the per-box cap like any
+	// other parent. Without it the parent goes, the edges file withdraws
+	// the certificate-only entry, and the edge stops presenting the
+	// wildcard for names the kept row still serves.
+	keptRegional := make(map[string]registry.RegionalDomain, len(existingRegional))
+	for _, d := range existingRegional {
+		keptRegional[d.Host] = d
+	}
+	for _, w := range existingWild {
+		if _, ok := desiredWild[w.Host]; ok || !unread[w.Host] {
+			continue
+		}
+		row, ok := keptRegional[w.Host]
+		if !ok || row.Target == "" || row.Account != w.Account || row.App != w.App {
+			continue
+		}
+		if rt, ok := byHost[row.Target]; !ok || !release.RegionalTarget(rt, row.Account, row.App, row.Region) {
+			continue
+		}
+		if wildCount >= maxWildcardDomains {
+			log.Printf("domains: wildcard %s dropped: per-box cap %d reached", w.Host, maxWildcardDomains)
+			continue
+		}
+		wildCount++
+		desiredWild[w.Host] = w
 	}
 	for h, w := range desiredWild {
 		cur := false
@@ -748,4 +838,109 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 		rep.Complete = !incomplete
 	}
 	return nil
+}
+
+// deriveRegional adds a regional claim's desired regional_domains rows (#447,
+// spec §7.2) for a box in boxRegion: the claim's host and, with Wildcard and
+// Catchall, "*.<host>", each naming the claim's placement for boxRegion when
+// that route is on this box and release.RegionalTarget accepts it, and ""
+// (deny here) otherwise. The rows are desired on every box, bound or not, and
+// whether or not a real route holds the key: the edge's Reload gives the key
+// a deny entry over such a route (ruling 5b), so the row is never shadowed.
+//
+// A regional claim's capabilities are fixed from its creation (ruling 6), so
+// the set of keys never changes: the first pass that reads the claim writes
+// the apex and the star together.
+//
+// It reports whether this box is bound (a target was kept). A claim host that
+// is not a normalised hostname, or is under the reserved sidecar suffix,
+// derives nothing: the key would become an edge routing key.
+func deriveRegional(c Claim, byHost map[string]registry.Route, boxRegion string, desired map[string]registry.RegionalDomain, now func() time.Time) (bound bool) {
+	if n, ok := NormalizeAliasHost(c.Host); !ok || n != c.Host || strings.HasSuffix(c.Host, sidecarSuffix) {
+		log.Printf("domains: regional %s refused: not a normalised hostname", c.Host)
+		return false
+	}
+	t := c.PlacementFor(boxRegion)
+	if rt, ok := byHost[t]; t == "" || !ok || !release.RegionalTarget(rt, c.Account, c.App, boxRegion) {
+		t = ""
+	}
+	keys := []string{c.Host}
+	if c.Wildcard && c.Catchall {
+		keys = append(keys, "*."+c.Host)
+	}
+	for _, k := range keys {
+		desired[k] = registry.RegionalDomain{
+			Host: k, Target: t, Account: c.Account, App: c.App, Region: boxRegion,
+			CreatedAt: now().Unix(),
+		}
+	}
+	return t != ""
+}
+
+// writeRegional brings regional_domains to desired, one claim at a time
+// (#447, ruling 7). A claim's rows are its apex and, for a catch-all,
+// "*.<apex>"; they are grouped by the apex and written only as a whole set,
+// by registry.ReplaceRegionalSet in one transaction, so a box never holds
+// one without the other: a box holding a catch-all claim's apex holds its
+// star (spec §7.2), and a failed write leaves the claim's rows exactly as
+// they were. A claim whose rows already match is not written. A claim no
+// longer desired has its rows removed as a set, unless the claim (the
+// apex) is in unread, in which case they are kept as they are. It reports
+// whether the result is incomplete: a set write failed, or rows were kept.
+func writeRegional(reg *registry.Registry, existing []registry.RegionalDomain, desired map[string]registry.RegionalDomain, unread map[string]bool) (incomplete bool) {
+	claimOf := func(key string) string { return strings.TrimPrefix(key, "*.") }
+	have := map[string][]registry.RegionalDomain{}
+	for _, d := range existing {
+		have[claimOf(d.Host)] = append(have[claimOf(d.Host)], d)
+	}
+	want := map[string][]registry.RegionalDomain{}
+	for _, d := range desired {
+		want[claimOf(d.Host)] = append(want[claimOf(d.Host)], d)
+	}
+	claims := make([]string, 0, len(have)+len(want))
+	for c := range want {
+		claims = append(claims, c)
+	}
+	for c := range have {
+		if _, ok := want[c]; !ok {
+			claims = append(claims, c)
+		}
+	}
+	sort.Strings(claims)
+	for _, c := range claims {
+		rows, desiredHere := want[c]
+		if !desiredHere && unread[c] {
+			incomplete = true // kept as they are: the claim was not read
+			continue
+		}
+		if regionalSetEqual(have[c], rows) {
+			continue // already the rows we want: no write
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
+		if err := reg.ReplaceRegionalSet(c, rows); err != nil {
+			log.Printf("domains: write regional %s (%d row(s)): %v; its rows are left as they were", c, len(rows), err)
+			incomplete = true
+		}
+	}
+	return incomplete
+}
+
+// regionalSetEqual reports whether two sets of one claim's rows hold the
+// same keys with the same target, account, app and region (created_at is
+// not part of any decision).
+func regionalSetEqual(a, b []registry.RegionalDomain) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byHost := make(map[string]registry.RegionalDomain, len(a))
+	for _, d := range a {
+		byHost[d.Host] = d
+	}
+	for _, d := range b {
+		h, ok := byHost[d.Host]
+		if !ok || h.Target != d.Target || h.Account != d.Account || h.App != d.App || h.Region != d.Region {
+			return false
+		}
+	}
+	return true
 }

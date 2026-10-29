@@ -46,7 +46,9 @@ func (s *Server) createRecordWithLifetime(ctx context.Context, rec provision.Rec
 	var out *provision.Record
 	err := s.withAppHost(rec.Account, rec.App, rec.Host, func() error {
 		var err error
-		out, err = s.createRecordWithLifetimeLocked(ctx, rec, lifetime)
+		if out, err = s.createRecordWithLifetimeLocked(ctx, rec, lifetime); err == nil {
+			instanceCreateStage(instanceCreateAfterRecordWrite, rec.Host) // still under both locks
+		}
 		return err
 	})
 	return out, err
@@ -55,8 +57,9 @@ func (s *Server) createRecordWithLifetime(ctx context.Context, rec provision.Rec
 // createRecordWithLifetimeLocked is the protocol under both locks, which the
 // caller holds (the attach door's form). It returns the record as written,
 // or: release.ErrCASConflict (a valid record under this key, the slot
-// untouched), *hostHeldError, *lifetimeAppError, errLifetimeSettling,
-// errLifetimePending, or a read error with nothing persisted.
+// untouched), *hostHeldError, *regionalHostError, *lifetimeAppError,
+// errLifetimeSettling, errLifetimePending, or a read error with nothing
+// persisted.
 func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provision.Record, lifetime string) (*provision.Record, error) {
 	if len(rec.Maintenance) != 0 {
 		return nil, provision.ErrMaintenanceProjection
@@ -75,6 +78,14 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	// Step 0: the app's lifecycle, under the app lock.
 	acct, life, err := s.lifetimeAppCheck(ctx, rec.Account, rec.App, lifetime)
 	if err != nil {
+		return nil, err
+	}
+	// The regional recheck (#447, spec §6.3 rev 5): the door's claim check
+	// ran before any lock, so a regional claim written since is caught here,
+	// under the hostname exclusion and before BeginAllocation. A refusal
+	// after that point would leave a pending allocation that recovery
+	// completes into the very record this refuses.
+	if err := s.regionalRecheck(ctx, rec); err != nil {
 		return nil, err
 	}
 	// Step 1.

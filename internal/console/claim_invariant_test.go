@@ -121,6 +121,8 @@ var claimUnsupported = map[string]string{
 		"(db region forward spec §6): the reads route reads the record and answers main's residency sentence, writing nothing",
 	appRegionSetCopy.ClaimOff: "changing an app's stored region writes its SQL row, and no claim operation gates that write; " +
 		"both doors refuse after their caller gates and before they read or write anything",
+	placementsHostClaimMsg: "a regional claim is written by SetClaimPlacements, which no host-claim operation gates (#447 plan note 9); " +
+		"the placements PUT refuses after its caller gates and before it reads or writes anything",
 	seedClaimConsoleRefusal().Msg: "seeded instances need nested boxes, and the claim-armed path waits for #250 (seeded-instances spec §3.4); " +
 		"every import door refuses before it reads the record, and the legacy route assignment before it reads anything",
 }

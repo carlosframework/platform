@@ -96,6 +96,10 @@ func TestAdvertisedStatesAreExactlyTheReachableOnes(t *testing.T) {
 	// stored pending is exactly what a member's unproven attach writes.
 	s, _, _ := claimState(domains.Claim{Pending: true}, status.AliasReading{DNSStatus: "pointing"}, true, nil, now)
 	produced[s] = true
+	// "regional" comes from the claim too (#447): a claim with placements
+	// is exactly what the placements PUT writes, and no box reports on it.
+	s, _, _ = claimState(domains.Claim{Placements: []domains.Placement{{Host: "shop-ie.example.net"}}}, status.AliasReading{}, false, nil, now)
+	produced[s] = true
 	for _, s := range domainStates {
 		if !produced[s] {
 			t.Errorf("state %q is advertised but nothing produces it", s)

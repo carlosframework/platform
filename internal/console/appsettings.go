@@ -755,6 +755,10 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 			continue
 		}
 		dv := claimDomainView(c.Host, s.dnsTargets(ctx))
+		if c.Regional() {
+			// Not the single-edge advice: see domainItem.
+			dv.Guidance = regionalDNSGuidance(c.Host)
+		}
 		dv.State, dv.Reason, dv.Detail = state(c)
 		if c.Pending {
 			// The proof comes first: until it is published nothing else on

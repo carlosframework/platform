@@ -829,6 +829,10 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}": claimRead("serves exact LTX versions through lease.VersionedStore reads only"),
 	"route GET /api/cli/apps/{account}/{app}/domains":               claimRead("lists domain claims"),
 	"route GET /api/cli/apps/{account}/{app}/domains/{host}":        claimRead("reads one domain claim and its DNS status"),
+
+	// The placements read (#447).
+	"route GET /api/cli/apps/{account}/{app}/domains/{host}/placements": claimRead("reads one domain claim, the edges files and the box heartbeats"),
+
 	"route GET /api/cli/apps/{account}/{app}/door-keys":             claimRead("lists door keys"),
 	"route GET /api/cli/apps/{account}/{app}/edge-refs/{code}":      claimRead("reads one edge record and the mesh key to verify the code"),
 	"route GET /api/cli/apps/{account}/{app}/email":                 claimRead("reads the email record"),
@@ -2075,6 +2079,15 @@ var claimFixtures = map[string]claimFixture{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.claimedAlias(t, "ti.to") },
 		do:    claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/domains/ti.to/paths", `{"paths":{"paulca":"`+claimAliasRoute+`"}}`),
+	}},
+	// The placements write (#447): a host-claim console refuses it (RD-25)
+	// after its caller gates and before it reads or writes anything.
+	"route PUT /api/cli/apps/{account}/{app}/domains/{host}/placements": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  claimWorldInstance,
+		do:     claimRefusedAPI(http.MethodPut, "/api/cli/apps/bab/titogo/domains/shop.example.com/placements", `{"placements":[{"region":"ie","host":"acme.go.tito.io"}]}`),
+		status: http.StatusConflict,
+		msg:    placementsHostClaimMsg,
 	}},
 	"route PUT /api/cli/apps/{account}/{app}/email/events/push": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),

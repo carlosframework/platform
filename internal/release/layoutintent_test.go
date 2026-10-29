@@ -174,6 +174,33 @@ func TestRootfsFloorAllows(t *testing.T) {
 	}
 }
 
+// RegionalFloorAllows is RootfsFloorAllows against RegionalDomainsFloor
+// (#447 W7): a channel below the floor, or whose version does not parse,
+// moves anywhere; one at or above it only to a parseable candidate at or
+// above it. Whether a regional claim exists is the console's question.
+func TestRegionalFloorAllows(t *testing.T) {
+	for _, c := range []struct {
+		installed, candidate string
+		want                 bool
+	}{
+		{"v0.30.2", "v0.30.3", true}, {"v0.30.2", "abc123", true}, {"dev", "v0.20.0", true}, {"", "v0.20.0", true},
+		{"v0.31.0", "v0.31.0", true}, {"v0.31.0", "v0.32.1", true}, {"v0.33.0", "v0.31.0", true},
+		{"v0.31.0", "v0.30.2", false}, {"v0.31.0", "v0.30.99", false}, {"v1.0.0", "v0.30.0", false},
+		{"v0.31.0", "abc123", false}, {"v0.31.0", "", false}, {"0.31.0", "v0.31", false},
+	} {
+		if got := RegionalFloorAllows(c.installed, c.candidate); got != c.want {
+			t.Errorf("RegionalFloorAllows(%q, %q) = %v, want %v", c.installed, c.candidate, got, c.want)
+		}
+	}
+	// The flag's help names the floor it overrides.
+	if !strings.Contains(RegionalFloorOverrideUsage, "v"+RegionalDomainsFloor.String()) {
+		t.Errorf("RegionalFloorOverrideUsage %q does not name v%s", RegionalFloorOverrideUsage, RegionalDomainsFloor)
+	}
+	if RegionalFloorOverrideFlag != "allow-below-regional-floor" {
+		t.Errorf("RegionalFloorOverrideFlag = %q", RegionalFloorOverrideFlag)
+	}
+}
+
 func TestRecordLayoutIntentAppendsWithForceAndScope(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
@@ -207,5 +234,24 @@ func TestTeamEnvironmentFloorIsPinned(t *testing.T) {
 		if got := BelowFloor(v, TeamEnvironmentFloor); got != below {
 			t.Errorf("BelowFloor(%q, TeamEnvironmentFloor) = %v, want %v", v, got, below)
 		}
+	}
+}
+
+// TestRegionalDomainsFloorIsPinned pins the first release that reads a
+// regional custom-domain claim (#447, spec §10.1).
+func TestRegionalDomainsFloorIsPinned(t *testing.T) {
+	if RegionalDomainsFloor != (SemVer{Major: 0, Minor: 31, Patch: 0}) {
+		t.Fatalf("RegionalDomainsFloor = %+v, want v0.31.0 (the first release carrying regional claims)", RegionalDomainsFloor)
+	}
+	if RegionalDomainsFloor.Compare(TeamEnvironmentFloor) <= 0 {
+		t.Fatal("RegionalDomainsFloor is not above TeamEnvironmentFloor")
+	}
+	for v, below := range map[string]bool{"v0.30.2": true, "v0.30.3": true, "v0.31.0": false, "v0.31.1": false, "v1.0.0": false, "dev": false} {
+		if got := BelowFloor(v, RegionalDomainsFloor); got != below {
+			t.Errorf("BelowFloor(%q, RegionalDomainsFloor) = %v, want %v", v, got, below)
+		}
+	}
+	if !strings.Contains(RegionalFloorOverrideUsage, "v"+RegionalDomainsFloor.String()) {
+		t.Errorf("RegionalFloorOverrideUsage %q does not name v%s", RegionalFloorOverrideUsage, RegionalDomainsFloor)
 	}
 }

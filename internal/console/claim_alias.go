@@ -18,8 +18,26 @@ import (
 
 // A short alias request finishes before the first renewal deadline. An
 // issued call that fails to finish remains in the durable effect journal.
+//
+// Claims off, AttachClaimProven's converge copies the claim it reads,
+// Catchall included, and writes it back against that read's ETag. A write
+// that leaves a catch-all on takes regionalMu (#447, Paul's ruling 8), so
+// the call runs under it: its read, its decision and its write. Callers may
+// hold the app lock and the hostname exclusion (attachFirstRouteLocked) or
+// the account's plan lock, all taken before this; AttachClaimProven takes
+// no lock, so regionalMu stays innermost. A TXT proof lookup, made only on
+// a create or a pending claim, runs under it too, bounded by the request's
+// context.
+//
+// Host-claim mode is left as it is: there the placements PUT and the
+// capability door both refuse, so nothing can make a regional name or turn
+// a catch-all on for this write to race, and taking regionalMu inside the
+// alias registration's lifecycle would order an app mutation before it,
+// the reverse of the catch-all doors.
 func (s *Server) attachDomainClaim(ctx context.Context, acct *Account, app string, incoming domains.Claim, now time.Time, prove func() bool) (bool, bool, bool, error) {
 	if !s.cfg.HostClaim {
+		s.regionalMu.Lock()
+		defer s.regionalMu.Unlock()
 		return domains.AttachClaimProven(ctx, s.cfg.Releases, incoming, now, prove)
 	}
 	a := s.cfg.ClaimAuthority
@@ -93,6 +111,19 @@ func (s *Server) attachDomainClaim(ctx context.Context, acct *Account, app strin
 		// Replacing another owner's marker belongs to that owner's retirement.
 		if current.Account != acct.Sqid || current.App != app {
 			return false, false, false, domains.ErrHostUnavailable
+		}
+		// A regional claim (#447) is the placements door's alone, and this
+		// decode skips the schema check GetClaim makes, so it is answered
+		// here as AttachClaimProven answers it: a bound host is a no-op,
+		// any other route is refused. The placements door refuses host-claim
+		// mode, so a regional claim here was written before the mode changed.
+		if current.Regional() {
+			for _, p := range current.Placements {
+				if p.Host == incoming.Route {
+					return false, false, false, nil
+				}
+			}
+			return false, false, false, domains.ErrRegionalClaim
 		}
 		if current.Acquisition == "" || current.Route == "" || current.RecordIncarnation == "" || etag == "" {
 			return false, false, false, hostops.ErrPending

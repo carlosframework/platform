@@ -246,6 +246,24 @@ var RootfsLifecycleFloor = SemVer{Major: 0, Minor: 29, Patch: 0}
 // TestTeamEnvironmentFloorIsPinned pins it.
 var TeamEnvironmentFloor = SemVer{Major: 0, Minor: 30, Patch: 0}
 
+// RegionalDomainsFloor is the first platform release that reads a regional
+// custom-domain claim (#447). A box below it skips the claim entirely: a
+// regional claim is stamped schema 2, and every older reader refuses a
+// schema above 1 (TestTodaysReaderRuleSkipsSchema2 pins that), so the box
+// serves nothing for the name rather than an ordinary alias of its route.
+// Hence the barrier: the placements PUT creates a regional claim only when
+// every fresh box and every followed system channel is at or above the
+// floor (console/apiplacements.go, regionalReadyRefusal), the placements
+// GET counts a box toward a region's readiness only at or above it
+// (boxAtRegionalFloor), and while a regional claim exists a channel is not
+// moved below it without the override (console/regionalfloor.go).
+// Single-mode claims ignore it. The latest tag at the
+// time of writing is v0.30.3 and no v0.31.x exists, so this names the next
+// minor: the first release cut from a main that contains regional domains
+// MUST be v0.31.0, and no release without it may be numbered v0.31.0 or
+// later. TestRegionalDomainsFloorIsPinned pins it.
+var RegionalDomainsFloor = SemVer{Major: 0, Minor: 31, Patch: 0}
+
 // RootfsFloorOverrideFlag is the override's flag name, on `carlos system
 // update`, `carlos system rollback` and `carlos system apply`.
 const RootfsFloorOverrideFlag = "allow-below-rootfs-floor"
@@ -266,6 +284,31 @@ func RootfsFloorAllows(installed, candidate string) bool {
 	}
 	c, ok := ParseReleaseVersion(candidate)
 	return ok && c.Compare(RootfsLifecycleFloor) >= 0
+}
+
+// RegionalFloorOverrideFlag is the regional floor override's flag name,
+// on `carlos system update` and `carlos system rollback` (#447 W7). Boxes
+// have no counterpart: the floor binds the console's promotion alone.
+const RegionalFloorOverrideFlag = "allow-below-regional-floor"
+
+// RegionalFloorOverrideUsage (RD-32) is the override flag's help text,
+// shared by the two commands.
+const RegionalFloorOverrideUsage = "allow a release below v0.31.0 while regional domains exist. servers running that release stop serving them"
+
+// RegionalFloorAllows is RootfsFloorAllows against RegionalDomainsFloor:
+// a channel running installed may move to candidate without the override
+// when installed is below the floor or does not parse, and when it is at
+// or above it only to a candidate whose version parses at or above it.
+// The console asks it first and reads the claims only when it says no
+// (console/regionalfloor.go): the floor binds only while a regional claim
+// exists.
+func RegionalFloorAllows(installed, candidate string) bool {
+	in, ok := ParseReleaseVersion(installed)
+	if !ok || in.Compare(RegionalDomainsFloor) < 0 {
+		return true
+	}
+	c, ok := ParseReleaseVersion(candidate)
+	return ok && c.Compare(RegionalDomainsFloor) >= 0
 }
 
 // ParseReleaseVersion parses a release tag with or without its leading v.

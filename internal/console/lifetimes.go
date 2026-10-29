@@ -25,7 +25,8 @@ import (
 //
 //   - createRecordWithLifetime (the create, seed and import doors) takes
 //     s.lockApp then withHostname; createRecordWithLifetimeLocked assumes
-//     both.
+//     both. Their lifetimes-off twin, createRecordMarked, takes the same
+//     two in the same order (#447's regional recheck).
 //   - the attach door takes s.lockApp before it enters its hostname
 //     exclusion; attachFirstRouteLocked and rollbackAttachLocked assume
 //     both. A claims-off detach admitted on runs its claim read, record
@@ -73,6 +74,34 @@ func (e *hostHeldError) Error() string {
 	return "console: lifetimes: " + hostHeldSentence(e.Host, e.Hold)
 }
 
+// regionalHostError is an instance create refused by the recheck under the
+// hostname exclusion (#447, spec §6.3): host's claim is regional.
+// lifetimeCreateRefusal answers it with claimHeldSentence(host, hold), the
+// bytes the create door's first check gives, so the create, seed, import
+// and first-route doors answer it alike. Nothing is persisted.
+type regionalHostError struct {
+	host string
+	hold *apexHold
+}
+
+func (e *regionalHostError) Error() string {
+	return "console: create: " + claimHeldSentence(e.host, e.hold)
+}
+
+// regionalRecheck is that recheck: one claim read, under the hostname
+// exclusion the caller holds, before anything is persisted. A read error is
+// returned wrapped (fail closed).
+func (s *Server) regionalRecheck(ctx context.Context, rec provision.Record) error {
+	hold, err := s.regionalClaimHold(ctx, rec.Account, rec.Host)
+	if err != nil {
+		return fmt.Errorf("console: create %s: read the hostname's claim: %w", rec.Host, err)
+	}
+	if hold != nil {
+		return &regionalHostError{host: rec.Host, hold: hold}
+	}
+	return nil
+}
+
 // lifetimeAppError is step 0's refusal: the app this create was admitted for
 // is unreadable, in the trash, gone, or a different lifetime under the same
 // name. Nothing is persisted.
@@ -102,7 +131,10 @@ func lifetimeCreateRefusal(host string, err error, pendingMsg string) (*doorRefu
 	var held *hostHeldError
 	var app *lifetimeAppError
 	var used *hostsUsedError
+	var regional *regionalHostError
 	switch {
+	case errors.As(err, &regional):
+		return &doorRefusal{http.StatusConflict, claimHeldSentence(host, regional.hold)}, true
 	case errors.As(err, &used):
 		// The hostname history's refusal (hostsused.go), lifetimes on or off.
 		return &used.ref, true

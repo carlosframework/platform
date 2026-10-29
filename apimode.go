@@ -4657,6 +4657,115 @@ func (s *apiSession) domainPaths(ctx context.Context, a apiAcct, app, host strin
 	return res.Paths, nil
 }
 
+// apiPlacementBox is one box serving a placement's target
+// (internal/console/apiplacements.go placementBox). Counted: the box counts
+// toward the region's readiness.
+type apiPlacementBox struct {
+	Box       string `json:"box"`
+	EIP       string `json:"eip"`
+	AWSRegion string `json:"aws_region"`
+	Release   string `json:"release"`
+	Counted   bool   `json:"counted"`
+}
+
+// apiPlacement is one region's entry of the placements GET.
+type apiPlacement struct {
+	Region string            `json:"region"`
+	Target string            `json:"target"`
+	Ready  bool              `json:"ready"`
+	Reason string            `json:"reason"`
+	Boxes  []apiPlacementBox `json:"boxes"`
+}
+
+// apiPlacements is the placements GET's body (#447).
+type apiPlacements struct {
+	Host       string         `json:"host"`
+	Mode       string         `json:"mode"`
+	Route      string         `json:"route"`
+	Wildcard   bool           `json:"wildcard"`
+	Catchall   bool           `json:"catchall"`
+	Placements []apiPlacement `json:"placements"`
+}
+
+// domainPlacements reads one hostname's placements: per region, the
+// instance that serves it, the boxes serving that instance and whether the
+// region is ready.
+func (s *apiSession) domainPlacements(ctx context.Context, a apiAcct, app, host string) (apiPlacements, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)+"/placements"))
+	if err != nil {
+		return apiPlacements{}, err
+	}
+	if status != http.StatusOK {
+		return apiPlacements{}, apiErrorFromBody(status, body)
+	}
+	var res apiPlacements
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiPlacements{}, fmt.Errorf("domains placements: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// apiPlacementIn is one binding the placements PUT sends: a region as the
+// member named it and the instance hostname that serves the domain there.
+type apiPlacementIn struct {
+	Region string `json:"region"`
+	Host   string `json:"host"`
+}
+
+// placementsOldConsoleMsg (RD-16) is the placements PUT's answer from
+// a console without the door: the mux's bare 404, no JSON error.
+const placementsOldConsoleMsg = "this console does not support regional domains yet."
+
+// placementsProofError is the placements PUT's 409 when the hostname's
+// proof of control is pending: the console wrote nothing and sent the TXT
+// record to publish (Verify) instead of an error sentence.
+type placementsProofError struct {
+	Host   string
+	Verify *apiDomainDNSRecord
+}
+
+// Error is RD-43; the CLI prints the record after it.
+func (e *placementsProofError) Error() string {
+	return fmt.Sprintf("prove you control %s first. add this TXT record, then run the same command again.", e.Host)
+}
+
+// domainSetPlacements is the placements PUT (#447): the whole set, in the
+// order given and as typed, and the two capabilities only when named
+// (nil is not sent). The answer is the placements GET's body. A bare 404 is
+// a console that predates the door (RD-16); a 409 carrying "verify" is
+// proof pending, as *placementsProofError.
+func (s *apiSession) domainSetPlacements(ctx context.Context, a apiAcct, app, host string, set []apiPlacementIn, wildcard, catchall *bool) (apiPlacements, error) {
+	in := struct {
+		Placements []apiPlacementIn `json:"placements"`
+		Wildcard   *bool            `json:"wildcard,omitempty"`
+		Catchall   *bool            `json:"catchall,omitempty"`
+	}{set, wildcard, catchall}
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)+"/placements"), in)
+	if err != nil {
+		return apiPlacements{}, err
+	}
+	switch {
+	case status == http.StatusNotFound && !hasJSONError(body):
+		return apiPlacements{}, errors.New(placementsOldConsoleMsg)
+	case status == http.StatusConflict && !hasJSONError(body):
+		var proof struct {
+			Verified *bool               `json:"verified"`
+			Verify   *apiDomainDNSRecord `json:"verify"`
+		}
+		if json.Unmarshal(body, &proof) == nil && proof.Verified != nil && !*proof.Verified && proof.Verify != nil {
+			return apiPlacements{}, &placementsProofError{Host: host, Verify: proof.Verify}
+		}
+		return apiPlacements{}, apiErrorFromBody(status, body)
+	case status != http.StatusOK:
+		return apiPlacements{}, apiErrorFromBody(status, body)
+	}
+	var res apiPlacements
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiPlacements{}, fmt.Errorf("domains placements: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // shipTimeout bounds ship's own context — generous on purpose. The console
 // gives itself up to 10 minutes to read the request body and 2 minutes to
 // store it (internal/console/apicli.go), well past the 30s absolute Timeout

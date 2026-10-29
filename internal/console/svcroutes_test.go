@@ -271,6 +271,11 @@ var closedDoors = []string{
 	// instance role, which is the point of the family: an app process mints
 	// a bot per member, inside bounds a person set.
 	"PUT /api/cli/apps/{account}/{app}/sidecars-manifest",
+	// The placements write (#447, spec §6.2): the only way into regional
+	// mode, fixing where a hostname is served in every region and its
+	// capabilities for the claim's life. A person's act: no credential the
+	// app holds, and no team credential, may make a name regional.
+	"PUT /api/cli/apps/{account}/{app}/domains/{host}/placements",
 	// `carlos system` (apisystem.go): what the whole deployment RUNS. The
 	// same cut as the mint and fleet doors, taken over the substrate every
 	// tenant sits inside rather than over one account's credentials, so it
@@ -676,6 +681,11 @@ var exemptFromLegacyPin = map[string]bool{
 	// published, which the instance list and GET .../instances/{host} the
 	// role already reaches carry most of.
 	"GET /api/cli/apps/{account}/{app}/assets": true,
+	// The placements read (#447) stands on GET .../domains/{host}'s
+	// footing: the same claim, plus which boxes serve its route and their
+	// public addresses, which DNS for the route already shows. It did not
+	// exist before service principals.
+	"GET /api/cli/apps/{account}/{app}/domains/{host}/placements": true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec
@@ -1121,8 +1131,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 71 {
-		t.Errorf("walked %d closed doors, want all %d (and 71 today: three environment ownership doors, instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
+	if seen != len(closedDoors) || seen != 72 {
+		t.Errorf("walked %d closed doors, want all %d (and 72 today: three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
 			seen, len(closedDoors))
 	}
 }

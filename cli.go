@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/host"
@@ -150,6 +151,44 @@ func addMintsNested(ctx context.Context, store release.Store, boxLabel func() st
 	return false, nil
 }
 
+// addRegionalCheck is `carlos add`'s side of W12 (#447): a host a regional
+// claim holds cannot be a route. For host "X" the claim read is X's; for
+// "*.Y" it is Y's, and the wildcard is refused whether or not that claim has
+// Catchall.
+//
+// One claim object is read by key through the store the caller's
+// deploymentReadSeam returned; nothing is listed. skipped means the check
+// could not be made: no store, or a read that failed other than not-found
+// (not-found is an answer, "no claim"). The caller proceeds on skipped, since
+// this verb runs at provision time on boxes with no store and the edge's
+// Reload denies a regional key regardless.
+func addRegionalCheck(ctx context.Context, store release.Store, host string) (refused, skipped bool) {
+	if store == nil {
+		return false, true
+	}
+	c, err := domains.GetClaim(ctx, store, regionalClaimHost(host))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, false
+	}
+	if err != nil {
+		return false, true
+	}
+	return c.Regional(), false
+}
+
+// regionalClaimHost is the host whose claim decides whether `carlos add
+// <host>` is allowed: the host itself, or the parent of a "*." wildcard, in
+// the canonical spelling claims are written under (NormalizeAliasHost:
+// lower-case, one trailing dot dropped). A host that does not normalize keeps
+// its lower-cased spelling, so it reads as not-found exactly as it always did.
+func regionalClaimHost(host string) string {
+	h := strings.ToLower(strings.TrimPrefix(host, "*."))
+	if n, ok := domains.NormalizeAliasHost(h); ok {
+		return n
+	}
+	return h
+}
+
 // boxLabelForAdd is the label this box's status publishes under, which is
 // what a layout intent's scope names. A function value so runAdd's `host`
 // string does not shadow the package.
@@ -179,6 +218,18 @@ func runAdd(args []string) {
 	host := fs.Arg(0)
 	if err := addRail(host, *kind); err != nil {
 		log.Fatalf("add %s: %v", host, err)
+	}
+	// W12 (#447): a host a regional claim holds is not a route here. One
+	// claim read through the same store seam the checks below use; when it
+	// cannot be read the verb says so and goes on (the edge's Reload denies a
+	// regional key whatever this row says).
+	regionalStore, _ := deploymentReadSeam()
+	refused, skipped := addRegionalCheck(context.Background(), regionalStore, host)
+	if refused {
+		log.Fatalf("%s belongs to a regional domain, so it cannot be a route here. detach the domain first.", host)
+	}
+	if skipped {
+		fmt.Fprintf(os.Stderr, "could not read the domain claim for %s, so the regional domain check was skipped.\n", regionalClaimHost(host))
 	}
 	if err := appRail(*app); err != nil {
 		log.Fatalf("add %s: %v", host, err)

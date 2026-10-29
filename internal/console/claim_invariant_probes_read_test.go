@@ -202,8 +202,13 @@ var claimReadProbes = map[string]claimProbe{
 		"/api/cli/apps/bab/titogo/db/"+claimDBHost+"/ltx/0", `"files"`, `"handle"`, `"min_txid":1`),
 	"route GET /api/cli/apps/{account}/{app}/domains":        claimAPIRead(claimWorldAlias, "/api/cli/apps/bab/titogo/domains", "tickets.example.com"),
 	"route GET /api/cli/apps/{account}/{app}/domains/{host}": claimAPIRead(claimWorldAlias, "/api/cli/apps/bab/titogo/domains/tickets.example.com", "tickets.example.com"),
-	"route GET /api/cli/apps/{account}/{app}/door-keys":      claimAPIRead(claimWorldDoorKey, "/api/cli/apps/bab/titogo/door-keys", `"label":"router"`),
-	"route GET /api/cli/apps/{account}/{app}/policy":         claimAPIRead(claimWorldPolicy, "/api/cli/apps/bab/titogo/policy", `"default_size":"small"`),
+
+	// The placements read (#447).
+	"route GET /api/cli/apps/{account}/{app}/domains/{host}/placements": claimAPIRead(claimWorldAlias,
+		"/api/cli/apps/bab/titogo/domains/tickets.example.com/placements", `"mode":"single"`),
+
+	"route GET /api/cli/apps/{account}/{app}/door-keys": claimAPIRead(claimWorldDoorKey, "/api/cli/apps/bab/titogo/door-keys", `"label":"router"`),
+	"route GET /api/cli/apps/{account}/{app}/policy":    claimAPIRead(claimWorldPolicy, "/api/cli/apps/bab/titogo/policy", `"default_size":"small"`),
 	"route GET /api/cli/apps/{account}/{app}/email": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailDeclared(t) },
 		"/api/cli/apps/bab/titogo/email", claimMailDomain),
 	"route GET /api/cli/apps/{account}/{app}/email/events": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailProvisioned(t) },

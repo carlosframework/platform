@@ -318,10 +318,16 @@ type perfWriteLimit struct {
 //     (the version's manifest and the pipeline are read at once).
 //   - config put (10, about 320 ms) and instances-manifest put (6, about
 //     195 ms): unchanged, every request a write or the read its CAS needs.
+//
+// Regional domains (#447, 2026-10-29) raised instance create from 51 to 52:
+// the regional recheck (Task 3, spec §6.3) reads the new hostname's claim
+// once more under the record lock and the hostname exclusion, so a regional
+// domain written since the door's first check refuses the create. About
+// 580 ms, inside the door's budget.
 func perfWriteLimits() map[string]perfWriteLimit {
 	return map[string]perfWriteLimit{
 		"ship":                   {Calls: 32, Budget: perfWriteBudget},
-		"instance create":        {Calls: 51, Budget: 700 * time.Millisecond, Over: "23 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
+		"instance create":        {Calls: 52, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
 		"app create":             {Calls: 50, Budget: perfWriteBudget},
 		"promote":                {Calls: 18, Budget: 600 * time.Millisecond, Over: "the signed promote's own reads and writes, one after another, inside release.PromoteOnLadder: on flagship 470 ms before this branch, one read fewer after it"},
 		"config put":             {Calls: 10, Budget: perfWriteBudget},

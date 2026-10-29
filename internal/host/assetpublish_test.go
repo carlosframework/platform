@@ -370,7 +370,7 @@ func TestAssetAuthorityRecordsTheStartTime(t *testing.T) {
 	if err := reconcileSerializedAuth(context.Background(), b.recs, b.reg, b.reconcileConfig(), nil, auth); err != nil {
 		t.Fatal(err)
 	}
-	if err := aliasPassReporting(context.Background(), b.doms, b.reg, nil, auth); err != nil {
+	if err := aliasPassReporting(context.Background(), b.doms, b.reg, nil, auth, ""); err != nil {
 		t.Fatal(err)
 	}
 	// Records started at T0 (read 1), aliases at T0+1h (read 2): hostAt is
@@ -1162,7 +1162,7 @@ func (b *authorityBox) cycle() {
 	if err := reconcileSerializedAuth(ctx, b.recs, b.reg, b.reconcileConfig(), nil, b.auth); err != nil {
 		b.t.Logf("records pass: %v", err)
 	}
-	if err := aliasPassReporting(ctx, b.doms, b.reg, nil, b.auth); err != nil {
+	if err := aliasPassReporting(ctx, b.doms, b.reg, nil, b.auth, ""); err != nil {
 		b.t.Logf("alias pass: %v", err)
 	}
 	if err := edgesFileWriteClaims(ctx, b.base, b.reg, edgesFile{Box: "annie"}, "1.2.3.4", &b.last, false, nil, false, b.policy, nil); err != nil {
@@ -1494,7 +1494,7 @@ func TestAssetDecisionOverlappingAnAliasPassWithholds(t *testing.T) {
 	b.clock.advance(25 * time.Minute)
 	b.auth.recordsPass(b.clock.now(), provision.ReconcileReport{Complete: map[string]bool{b.acct + "/shop": true}})
 	b.once(func() {
-		if err := aliasPassReporting(ctx, b.doms, b.reg, nil, b.auth); err != nil {
+		if err := aliasPassReporting(ctx, b.doms, b.reg, nil, b.auth, ""); err != nil {
 			t.Error(err)
 		}
 	})
@@ -1530,7 +1530,7 @@ func TestAssetDecisionOverlappingAnAliasPassWithholds(t *testing.T) {
 	fired := false
 	b.once(func() {
 		fired = true
-		if err := aliasPassReporting(ctx, b.doms, b.reg, nil, b.auth); err != nil {
+		if err := aliasPassReporting(ctx, b.doms, b.reg, nil, b.auth, ""); err != nil {
 			t.Error(err)
 		}
 	})

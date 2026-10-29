@@ -453,6 +453,13 @@ type upstream struct {
 	// rate_limit column, parsed once per reload (parseRateSettings). An alias
 	// copies it with the rest of the primary's entry.
 	rate ratelimit.Settings
+	// regional marks an entry built from a regional_domains row (#447,
+	// regional.go): regionalServe (the bound target's entry, no path map) or
+	// regionalDeny (zero route, nil proxy). regionalGate decides on it before
+	// any arm can leave the box. regionalKey is the row's host, the bounded
+	// key the gate logs under.
+	regional    regionalMode
+	regionalKey string
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
@@ -1082,6 +1089,16 @@ func (e *Edge) Reload() error {
 		up.alias, up.platformAlias = true, false
 		m[a.Alias] = up
 	}
+	// Regional names (#447, regional.go): after the alias fold, so a
+	// regional row replaces any alias of the same key, and over a real route
+	// at its own key too (ruling 5b): every row becomes a serve or a deny
+	// entry, judged against the same routes slice this reload built m from.
+	// An error aborts the reload like every registry read here.
+	regionalRows, err := e.reg.ListRegional()
+	if err != nil {
+		return err
+	}
+	e.foldRegional(m, routes, regionalRows)
 	// Fleet channel auth: registry-backed, so this refreshes on the SAME poll
 	// that rebuilds routes — Task 1's Fingerprint moves on every fleet
 	// mutation (including token rotation), and the edge's existing 2s
@@ -1445,7 +1462,9 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
 	m := e.current()
 	up, ok := lookupIn(m, host)
-	if !ok || up.paths == nil {
+	// A regional entry (#447) never selects by path: regionalGate decides
+	// on the request's Host, before any path is selected.
+	if !ok || up.paths == nil || up.regional != regionalNone {
 		return up, ok
 	}
 	// BOTH FORMS, cleaned first. The prefix map is consulted for the
@@ -1673,6 +1692,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = e.withForwardKey(r)
 
 	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	// Regional names (#447, regional.go): a regional name is never served
+	// from, or backhauled to, another region. Decided here, on the Host's own
+	// entry, before every arm below that can leave the box: the exact-home
+	// backhaul and far asset catch, and the miss arm's door dial, far asset
+	// catch and backhaul. Door callers pass through this same line.
+	if e.regionalGate(w, r, host, up, ok, hopped) {
+		return
+	}
 	// A local match through a one-label "*.<parent>" key (a route
 	// catch-all) does not beat ANOTHER box's exact host. That is the same
 	// precedence one box keeps (lookupIn: exact first, then the star),
@@ -1692,6 +1719,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	// A regional deny entry the gate let through to the exact-home arm above
+	// (a star match whose exact name another box served) that the arm did
+	// not answer: no mesh key, or the map moved between the two reads. The
+	// entry has no proxy; it is refused, never served.
+	if ok && up.regional == regionalDeny {
+		e.regionalRefuse(w, up, "no bound target on this box")
+		return
 	}
 	if !ok {
 		if hopped {
@@ -3389,6 +3424,7 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 	// The client boundary for informational responses: a 1xx from the home
 	// reaches w through the proxy's trace hook, past ModifyResponse, so the
 	// asset vocabulary comes off it here (assetInformationalScrub).
+	observeRegional("backhaul", host)
 	backhaulProxy(host, eip, box, auth, doorAuth, false, e.backhaulTransport(eip), e.logThrottled).ServeHTTP(assetInformationalScrub{w}, r)
 	return true
 }

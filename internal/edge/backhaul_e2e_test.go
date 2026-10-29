@@ -504,18 +504,21 @@ type backhaulScene struct {
 	// aEIP and bEIP are the two edges' addresses as their edges files
 	// publish them.
 	aEIP, bEIP string
+	// bucket is the shared bucket's directory, so a test can boot another
+	// box on it (a fresh box with an empty registry).
+	bucket string
 }
 
 // backhaulSceneExtra is what a scene adds to the standard two edges: more
 // route rows on either edge, the home edge's activator, more certificates in
-// the bucket, and more entries in the home edge's edges file (host → the
-// JSON of its entry, edgesHostView's shape). The zero value is the standard
-// scene.
+// the bucket, and more entries in the home edge's and the sending edge's
+// edges files (host → the JSON of its entry, edgesHostView's shape). The zero
+// value is the standard scene.
 type backhaulSceneExtra struct {
-	homeRoutes, farRoutes []registry.Route
-	homeAct               Activator
-	certs                 []string
-	homeEntries           map[string]string
+	homeRoutes, farRoutes   []registry.Route
+	homeAct                 Activator
+	certs                   []string
+	homeEntries, farEntries map[string]string
 }
 
 func newBackhaulScene(t *testing.T) *backhaulScene {
@@ -532,6 +535,7 @@ func newBackhaulSceneWith(t *testing.T, x backhaulSceneExtra) *backhaulScene {
 		ca:      newE2ECA(t),
 		leaf:    map[string]*x509.Certificate{},
 		deadEIP: e2eDeadEIP(t),
+		bucket:  bucket,
 	}
 
 	// The housekeeper's one-time mint (Task 2), and the certs Part 2's issuer
@@ -579,7 +583,7 @@ func newBackhaulSceneWith(t *testing.T, x backhaulSceneExtra) *backhaulScene {
 	}
 	s.aEIP, s.bEIP = eip, bEIP
 	s.publishHomeEdgesFile(t, x.homeEntries)
-	s.publishEdgesFile(t, "betty", bEIP, e2eSenderHost)
+	s.publishFarEdgesFile(t, x.farEntries)
 	s.publishEdgesFile(t, "carol", s.deadEIP, e2eDeadHost)
 	return s
 }
@@ -594,6 +598,17 @@ func (s *backhaulScene) publishHomeEdgesFile(t *testing.T, extra map[string]stri
 		entries[h] = entry
 	}
 	s.publishEdgesEntries(t, "annie", s.aEIP, entries)
+}
+
+// publishFarEdgesFile (re)writes the sending edge's file: its own route, plus
+// extra (host → entry JSON).
+func (s *backhaulScene) publishFarEdgesFile(t *testing.T, extra map[string]string) {
+	t.Helper()
+	entries := map[string]string{e2eSenderHost: `{"role":"home"}`}
+	for h, entry := range extra {
+		entries[h] = entry
+	}
+	s.publishEdgesEntries(t, "betty", s.bEIP, entries)
 }
 
 // publishEdgesFile writes one box's control/edges/<box>.json — homedOn's shape,

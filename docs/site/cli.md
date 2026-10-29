@@ -1307,6 +1307,22 @@ expecting many new instances a week should also enable `--wildcard` on
 carlos domains detach --app teams '*.example.com'
 ```
 
+#### One domain, one instance per region
+
+A regional domain is served in each region by that region's own instance of the app. A request that reaches a server in one region is answered there and never sent to another region. If that region's instance is not running, the request gets a 503.
+
+```sh
+carlos domains placements --app shop example.com
+carlos domains placements --app shop --set ie=shop-ie.example.net --set uk=shop-uk.example.net example.com
+carlos domains placements --app shop --set ie=shop-ie.example.net --set uk=shop-uk.example.net --wildcard --catchall example.com
+```
+
+`--set` gives the whole set each time, one `region=instance` per region. Without `--set`, the command shows each region's instance, whether it is ready, and the addresses where its servers answer. Once every region you named is ready, point DNS for the domain at those addresses with latency-based routing.
+
+A regional domain has to be new. A hostname already attached as an ordinary domain is refused, and so is one that a catch-all already covers. To make an attached hostname regional, detach it first, then set its placements again. `--wildcard` and `--catchall` are set when the domain is created and cannot be changed afterwards. To change them, detach it first, then set its placements again.
+
+Each instance stays separate, with its own data, backups and hostname. Path prefixes, static sites and fleet placements are not supported on a regional domain.
+
 ### carlos features
 
 Sets or lists an app's own feature flags — switches the app defines, the

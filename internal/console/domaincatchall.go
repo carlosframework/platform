@@ -33,6 +33,11 @@ func catchallParentMsg(parent string) string {
 	return "attach " + parent + " to an app in this account first — an instance catch-all on *." + parent + " needs " + parent + " itself held by the same account"
 }
 
+// instanceCatchallOverRegionalMsg is RD-29: an instance catch-all whose
+// parent is regional, or has a regional (or unreadable) claim one label
+// under it.
+const instanceCatchallOverRegionalMsg = "an instance catch-all cannot cover a regional domain."
+
 // catchallParentRefused reports whether parent may never carry an instance
 // catch-all on this deployment, decided from the name and the config alone.
 //
@@ -96,11 +101,39 @@ func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app,
 	if ref := s.customDomainRefusal(acct, parent); ref != nil {
 		return false, ref
 	}
+	// No instance catch-all covers a regional name (#447, spec §6.7): not
+	// one under parent (the descendant scan), and not parent itself
+	// (domains.AttachInstanceCatchall's ErrRegionalClaim). regionalMu is held
+	// across the scan and the write, so a placements PUT cannot create a
+	// regional name under parent between them. Every 409 is RD-29.
+	//
+	// The scan answers only a caller whose account holds parent, verified,
+	// as AttachInstanceCatchall judges it: anyone else gets catchallParentMsg
+	// first, the answer they get today, so RD-29 never tells another
+	// account that a regional name sits under a domain it does not hold.
+	// AttachInstanceCatchall judges the parent again under its own write.
+	switch apex, err := domains.GetClaim(ctx, s.cfg.Releases, parent); {
+	case errors.Is(err, os.ErrNotExist), err == nil && (apex.Account != acct.Sqid || apex.Pending):
+		return false, &doorRefusal{http.StatusConflict, catchallParentMsg(parent)}
+	case err != nil:
+		return false, claimRefusal(domains.InstanceCatchallHost(parent), err)
+	}
+	s.regionalMu.Lock()
+	defer s.regionalMu.Unlock()
+	if ref := s.regionalDescendantRefusal(ctx, parent); ref != nil {
+		if ref.Status == http.StatusConflict {
+			ref = &doorRefusal{http.StatusConflict, instanceCatchallOverRegionalMsg}
+		}
+		return false, ref
+	}
 	created, err := domains.AttachInstanceCatchall(ctx, s.cfg.Releases, parent, acct.Sqid, app,
 		time.Now().UTC().Format(time.RFC3339), principal)
 	switch {
 	case errors.Is(err, domains.ErrParentNotHeld):
 		return false, &doorRefusal{http.StatusConflict, catchallParentMsg(parent)}
+	case errors.Is(err, domains.ErrRegionalClaim):
+		// Before claimRefusal, which answers the sentinel with RD-26.
+		return false, &doorRefusal{http.StatusConflict, instanceCatchallOverRegionalMsg}
 	case err != nil:
 		return false, claimRefusal(domains.InstanceCatchallHost(parent), err)
 	}

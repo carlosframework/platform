@@ -82,6 +82,7 @@ type remoteRequest struct {
 	A              RouteAlias
 	Alias          string
 	W              WildcardDomain
+	RDs            []RegionalDomain
 	P              RoutePath
 	Prefix         string
 	Path           string
@@ -124,6 +125,7 @@ type remoteResponse struct {
 	Route      *Route
 	Aliases    []RouteAlias
 	Wildcards  []WildcardDomain
+	Regional   []RegionalDomain
 	Paths      []RoutePath
 	Timers     []Timer
 	Number     int
@@ -339,6 +341,10 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.UpsertWildcardDomain(q.W)
 	case "DeleteWildcardDomain":
 		err = r.DeleteWildcardDomain(q.Host)
+	case "ListRegional":
+		out.Regional, err = r.ListRegional()
+	case "ReplaceRegionalSet":
+		err = r.ReplaceRegionalSet(q.Host, q.RDs)
 	case "ListPaths":
 		out.Paths, err = r.ListPaths()
 	case "UpsertPath":

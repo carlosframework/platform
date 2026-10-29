@@ -8,6 +8,7 @@
 package domains
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -91,6 +93,14 @@ type Claim struct {
 	// a hostname (NormalizeAliasHost), so an older console cannot rewrite or
 	// detach it either. Declared here for the round-trip reason above.
 	Instances bool `json:"instances,omitempty"`
+	// Placements makes this a regional claim (#447): the hostname is served
+	// in each listed region by that region's bound host, never backhauled.
+	// Only SetClaimPlacements writes it, and only on a schema-2 claim, which
+	// every binary before this field skips (getClaimETag, readClaimDetail),
+	// so an old box derives nothing from a regional claim rather than routing
+	// it as a plain alias of Route. A schema-1 claim never carries it.
+	// Declared here for the round-trip reason above.
+	Placements []Placement `json:"placements,omitempty"`
 	// Pending marks a claim whose writer has not yet proved control of the
 	// hostname (#215): no TXT record carrying ChallengeToken was found at
 	// ChallengeName(Host) when it was written. A pending claim is a
@@ -111,6 +121,152 @@ type Claim struct {
 	// (RFC3339, UTC). Meaningless on a verified claim, and cleared when the
 	// claim is verified.
 	PendingUntil string `json:"pending_until,omitempty"`
+}
+
+// MaxPlacements bounds a regional claim's placement list, which holds at
+// most one entry per region.
+const MaxPlacements = 8
+
+// Placement binds one region of a regional claim to the host that serves the
+// claim's name there.
+type Placement struct {
+	Region string `json:"region"` // a stored region code: "" is the home region
+	Host   string `json:"host"`
+}
+
+// Regional reports whether c is a regional claim (#447).
+func (c Claim) Regional() bool { return len(c.Placements) > 0 }
+
+// PlacementFor is the host bound to region, or "" when the claim has none
+// there.
+func (c Claim) PlacementFor(region string) string {
+	for _, p := range c.Placements {
+		if p.Region == region {
+			return p.Host
+		}
+	}
+	return ""
+}
+
+// boundHost reports whether host is one of c's bound hosts.
+func (c Claim) boundHost(host string) bool {
+	for _, p := range c.Placements {
+		if p.Host == host {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidPlacements reports whether c is a well-formed regional claim: schema
+// 2; 1 to MaxPlacements placements with unique regions and unique hosts, each
+// host a normalised hostname outside the reserved sidecar suffix; Route one of
+// those hosts; and none of the shapes a regional claim never takes (a prefix
+// map, an instance catch-all, a pending reservation).
+func (c Claim) ValidPlacements() bool {
+	if c.Schema != 2 || len(c.Placements) == 0 || len(c.Placements) > MaxPlacements {
+		return false
+	}
+	if len(c.Paths) > 0 || c.Instances || c.Pending {
+		return false
+	}
+	regions := make(map[string]bool, len(c.Placements))
+	hosts := make(map[string]bool, len(c.Placements))
+	for _, p := range c.Placements {
+		if regions[p.Region] || hosts[p.Host] {
+			return false
+		}
+		regions[p.Region], hosts[p.Host] = true, true
+		if n, ok := NormalizeAliasHost(p.Host); !ok || n != p.Host || strings.HasSuffix(p.Host, sidecarSuffix) {
+			return false
+		}
+	}
+	return hosts[c.Route]
+}
+
+// RegionalRoute is the Route a regional claim with placements ps carries:
+// keep when it is still one of the bound hosts, otherwise the host bound to
+// the first region in code order, the home region ("") first. The placements
+// door uses it on create (keep "") and on every update.
+func RegionalRoute(ps []Placement, keep string) string {
+	first := -1
+	for i, p := range ps {
+		if p.Host == keep && keep != "" {
+			return keep
+		}
+		if first < 0 || p.Region < ps[first].Region {
+			first = i
+		}
+	}
+	if first < 0 {
+		return ""
+	}
+	return ps[first].Host
+}
+
+// claimSchemaOK is the reader rule for a decoded claim: schema 1 (or an
+// older body with no schema) without placements, or schema 2 with valid
+// placements. Anything else, newer schemas included, is refused and skipped.
+func claimSchemaOK(c Claim) bool {
+	if c.Schema <= 1 {
+		return !c.Regional()
+	}
+	return c.Schema == 2 && c.Regional() && c.ValidPlacements()
+}
+
+// claimSchemaRefusal says why claimSchemaOK refused c.
+func claimSchemaRefusal(c Claim) string {
+	if c.Schema > 2 {
+		return fmt.Sprintf("schema %d is newer than this binary understands", c.Schema)
+	}
+	return fmt.Sprintf("schema %d with invalid placements", c.Schema)
+}
+
+// ErrRegionalClaim is returned by every writer asked to change a regional
+// claim in a way only the placements door may: a route that is not one of
+// its bound hosts, its capabilities, its prefix map, or an instance catch-all
+// under it.
+var ErrRegionalClaim = errors.New("this is a regional domain. carlos domains placements is the only way to change where it is served, and its wildcard and catch-all settings are fixed when it is created. to change those, detach it first, then set its placements again.")
+
+// ErrBadPlacements is returned by SetClaimPlacements for a claim that would
+// not pass ValidPlacements once written.
+var ErrBadPlacements = errors.New("domains: invalid placements")
+
+// claimRawSetClaimPlacements writes next as a regional claim: schema 2 and
+// verified are stamped here, the placements are stored in region order, and
+// the rest is written as given. cur nil and etag "" is a create-only Put;
+// otherwise the Put is a CAS on etag. When the bytes equal cur's, nothing is
+// written (changed false). release.ErrCASConflict is returned as it is, with
+// no retry: the caller decided from cur, so a lost race is the caller's to
+// re-read and judge.
+func claimRawSetClaimPlacements(ctx context.Context, s release.Store, next Claim, cur *Claim, etag string) (changed bool, err error) {
+	next.Schema = 2
+	next.Pending, next.PendingUntil = false, ""
+	next.Placements = append([]Placement(nil), next.Placements...)
+	sort.SliceStable(next.Placements, func(i, j int) bool { return next.Placements[i].Region < next.Placements[j].Region })
+	if !next.ValidPlacements() || next.Account == "" || next.App == "" {
+		return false, ErrBadPlacements
+	}
+	if n, ok := NormalizeAliasHost(next.Host); !ok || n != next.Host {
+		return false, ErrBadPlacements
+	}
+	body, err := json.Marshal(next)
+	if err != nil {
+		return false, err
+	}
+	if cur != nil {
+		old, err := json.Marshal(*cur)
+		if err != nil {
+			return false, err
+		}
+		if bytes.Equal(old, body) {
+			return false, nil
+		}
+	}
+	if _, err := s.Put(ctx, ClaimKey(next.Host), body, etag); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // InstanceCatchallHost is the claim host of parent's instance catch-all:
@@ -300,6 +456,12 @@ func claimRawAttachInstanceCatchall(ctx context.Context, s release.Store, parent
 		// A pending parent (#215) is a reservation, not a holding.
 		return false, ErrParentNotHeld
 	}
+	if apex.Regional() {
+		// A regional parent (#447) lends no catch-all its names: a name under
+		// it would be served by one region's instance everywhere. Answered
+		// only to the parent's own account, so it says nothing to anyone else.
+		return false, ErrRegionalClaim
+	}
 	host := InstanceCatchallHost(parent)
 	body, err := json.Marshal(Claim{
 		Schema: 1, Host: host, Account: account, App: app,
@@ -388,11 +550,11 @@ func ForeignInstanceCatchall(ctx context.Context, s release.Store, host, account
 // prove control supersedes a pending claim at any time.
 const ClaimPendingTTL = 7 * 24 * time.Hour
 
-// pendingLive reports whether c is pending and still reserving its hostname
+// PendingLive reports whether c is pending and still reserving its hostname
 // at now. A pending claim with no readable expiry is hand-written or damaged,
 // and is treated as expired: the conservative direction for a reservation
 // nobody proved is to let it go.
-func (c Claim) pendingLive(now time.Time) bool {
+func (c Claim) PendingLive(now time.Time) bool {
 	if !c.Pending {
 		return false
 	}
@@ -436,7 +598,8 @@ var ErrHostUnavailable = errors.New("hostname unavailable")
 // getClaimETag reads and parses host's claim, carrying the etag it was read
 // under. Not-found stays os.ErrNotExist-wrapped. A schema newer than this
 // binary understands is refused rather than silently truncated by
-// json.Unmarshal — the GetManifestETag precedent (provision.go).
+// json.Unmarshal — the GetManifestETag precedent (provision.go) — and so is
+// a schema-2 claim whose placements are not valid (claimSchemaOK).
 func getClaimETag(ctx context.Context, s release.Store, host string) (*Claim, string, error) {
 	raw, etag, err := s.Get(ctx, ClaimKey(host))
 	if err != nil {
@@ -446,10 +609,20 @@ func getClaimETag(ctx context.Context, s release.Store, host string) (*Claim, st
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, "", fmt.Errorf("domains: claim %s: %w", host, err)
 	}
-	if c.Schema > 1 {
-		return nil, "", fmt.Errorf("domains: claim %s: schema %d is newer than this binary understands — upgrade carlos", host, c.Schema)
+	if !claimSchemaOK(c) {
+		if c.Schema > 2 {
+			return nil, "", fmt.Errorf("domains: claim %s: schema %d is newer than this binary understands — upgrade carlos", host, c.Schema)
+		}
+		return nil, "", fmt.Errorf("domains: claim %s: %s", host, claimSchemaRefusal(c))
 	}
 	return &c, etag, nil
+}
+
+// GetClaimETag reads host's claim with the etag it was read under, for a
+// caller that writes it back with a CAS (SetClaimPlacements). Not-found stays
+// os.ErrNotExist-wrapped.
+func GetClaimETag(ctx context.Context, s release.Store, host string) (*Claim, string, error) {
+	return getClaimETag(ctx, s, host)
 }
 
 // GetClaim reads host's claim. Not-found stays os.ErrNotExist-wrapped.
@@ -502,7 +675,9 @@ func AttachClaim(ctx context.Context, s release.Store, c Claim) (created, change
 //     time, and by anyone once it has expired; otherwise ErrHostUnavailable,
 //     byte-identical to the verified case;
 //   - the caller's own claim: converged — a pending one becomes verified
-//     once proven (its expiry is never pushed back) — and Route repointed.
+//     once proven (its expiry is never pushed back) — and Route repointed;
+//   - the caller's own REGIONAL claim (#447): a no-op when Route is one of
+//     its bound hosts, otherwise ErrRegionalClaim. Never written here.
 //
 // Verification is one-way and sticky: nothing here ever turns a verified
 // claim back into a pending one. pending reports the state of the claim as
@@ -554,7 +729,7 @@ func AttachClaimProven(ctx context.Context, s release.Store, c Claim, now time.T
 			// control, and to anyone once it has run out. Both refusals are
 			// the same ErrHostUnavailable, so the answer still never says
 			// whether the name is held, or how firmly.
-			if !cur.Pending || (cur.pendingLive(now) && !isProven()) {
+			if !cur.Pending || (cur.PendingLive(now) && !isProven()) {
 				return false, false, false, ErrHostUnavailable
 			}
 			next := fresh()
@@ -572,6 +747,17 @@ func AttachClaimProven(ctx context.Context, s release.Store, c Claim, now time.T
 			} else {
 				return false, false, false, err
 			}
+		}
+		// A regional claim (#447) is changed only by the placements door. A
+		// route that is one of its bound hosts is already served by it, so the
+		// attach is a no-op (`carlos deploy` re-attaches on every run); any
+		// other route would repoint it, and is refused. Nothing here ever
+		// writes schema 2: c.Schema is 1, set above.
+		if cur.Regional() {
+			if c.Route != "" && cur.boundHost(c.Route) {
+				return false, false, false, nil
+			}
+			return false, false, false, ErrRegionalClaim
 		}
 		// Converge repoints Route and settles the pending state, and nothing
 		// else: the stored claim keeps its CreatedAt (the claim's age) and
@@ -643,6 +829,35 @@ func claimRawDetachClaim(ctx context.Context, s release.Store, host, account, ap
 	return true, nil
 }
 
+// claimRawDetachClaimAt is DetachClaim held to one revision of the claim:
+// it deletes host's claim only when it is still account/app's and its ETag
+// is etag, the revision the caller authorized (a team credential's detach,
+// #447). The delete is release.DeleteIfMatch, so a claim replaced between
+// the read here and the delete is not removed either. A changed or absent
+// claim answers removed=false, like any claim that is not the caller's. A
+// store that cannot delete conditionally refuses
+// (release.ErrConditionalDeleteUnsupported): never an unconditional delete.
+func claimRawDetachClaimAt(ctx context.Context, s release.Store, host, account, app, etag string) (bool, error) {
+	cur, curETag, err := getClaimETag(ctx, s, host)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if curETag != etag || cur.Account != account || cur.App != app {
+		return false, nil
+	}
+	err = release.DeleteIfMatch(ctx, s, ClaimKey(host), etag)
+	if errors.Is(err, release.ErrCASConflict) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ListClaims returns every valid claim in the bucket. An unparseable or
 // newer-schema object is logged and skipped — one bad claim must never take
 // the whole listing down.
@@ -702,8 +917,8 @@ func readClaimDetail(ctx context.Context, s release.Store, key string) (c Claim,
 		log.Printf("domains: claim %s: unparseable: %v", key, err)
 		return Claim{}, false, true, false
 	}
-	if c.Schema > 1 {
-		log.Printf("domains: claim %s: schema %d is newer than this binary understands, skipping", key, c.Schema)
+	if !claimSchemaOK(c) {
+		log.Printf("domains: claim %s: %s, skipping", key, claimSchemaRefusal(c))
 		return Claim{}, false, true, false
 	}
 	return c, true, true, false
@@ -766,13 +981,21 @@ func HostDenied(host string, deny []string) bool {
 // is a config error, not a state — refused at the write path, never stored.
 var ErrCatchallNeedsWildcard = errors.New("catchall requires wildcard (no cert could serve the catch-all)")
 
-// SetClaimCapabilities is the ONLY writer of a claim's Wildcard/Catchall
-// fields. AttachClaim's converge deliberately repoints Route and nothing
-// else — it can preserve these fields but never set them (#151's ruling) —
-// so capability changes go through this CAS read-modify-write, which
-// preserves every other field. Owner-gated: a caller who does not hold the
-// claim gets the same neutral ErrHostUnavailable the attach door uses, and
-// a missing claim answers identically (no existence oracle).
+// SetClaimCapabilities and SetClaimCapabilitiesAt are the ONLY writers of
+// a claim's Wildcard/Catchall fields on an existing claim
+// (SetClaimPlacements sets them once, when it creates a regional claim, and
+// these refuse to change them on one after: ErrRegionalClaim, with the
+// claim's own values accepted as a no-op). AttachClaim's converge
+// deliberately repoints Route and nothing else — it can preserve these
+// fields but never set them (#151's ruling) — so capability changes go
+// through this CAS read-modify-write, which preserves every other field.
+// Owner-gated: a caller who does not hold the claim gets the same neutral
+// ErrHostUnavailable the attach door uses, and a missing claim answers
+// identically (no existence oracle).
+//
+// SetClaimCapabilities rereads and retries a lost CAS itself. The console's
+// capability door does not use it: it decides under regionalMu from its own
+// read and writes with SetClaimCapabilitiesAt against that read (#447).
 func claimRawSetClaimCapabilities(ctx context.Context, s release.Store, host, account, app string, wildcard, catchall bool) (changed bool, err error) {
 	if catchall && !wildcard {
 		return false, ErrCatchallNeedsWildcard
@@ -784,30 +1007,61 @@ func claimRawSetClaimCapabilities(ctx context.Context, s release.Store, host, ac
 		} else if err != nil {
 			return false, err
 		}
-		// An instance catch-all has no capabilities to set: it answers as a
-		// claim the caller does not hold. No door reaches this with a "*"
-		// host; the check keeps it true for any caller that ever does.
-		if cur.Account != account || cur.App != app || cur.Instances {
-			return false, ErrHostUnavailable
-		}
-		if cur.Wildcard == wildcard && cur.Catchall == catchall {
-			return false, nil
-		}
-		next := *cur
-		next.Wildcard = wildcard
-		next.Catchall = catchall
-		body, err := json.Marshal(next)
-		if err != nil {
-			return false, err
-		}
-		if _, err := s.Put(ctx, ClaimKey(host), body, etag); err == nil {
-			return true, nil
-		} else if errors.Is(err, release.ErrCASConflict) && attempt < 3 {
+		changed, err := setClaimCapabilitiesAt(ctx, s, host, cur, etag, account, app, wildcard, catchall)
+		if errors.Is(err, release.ErrCASConflict) && attempt < 3 {
 			continue
-		} else {
-			return false, err
 		}
+		return changed, err
 	}
+}
+
+// claimRawSetClaimCapabilitiesAt writes wildcard and catchall onto cur, the
+// claim at host as the caller read it, with a CAS on etag, the ETag of that read.
+// It never rereads: the caller judged cur (for the console, the regional
+// checks under regionalMu), so a claim that changed since is
+// release.ErrCASConflict, returned as it is with nothing written, for the
+// caller to answer. The rules are SetClaimCapabilities': catchall needs
+// wildcard, the owner gate, the same values are a no-op, and a regional
+// claim's capabilities are fixed.
+func claimRawSetClaimCapabilitiesAt(ctx context.Context, s release.Store, host string, cur *Claim, etag, account, app string, wildcard, catchall bool) (changed bool, err error) {
+	if catchall && !wildcard {
+		return false, ErrCatchallNeedsWildcard
+	}
+	return setClaimCapabilitiesAt(ctx, s, host, cur, etag, account, app, wildcard, catchall)
+}
+
+func setClaimCapabilitiesAt(ctx context.Context, s release.Store, host string, cur *Claim, etag, account, app string, wildcard, catchall bool) (changed bool, err error) {
+	// An instance catch-all has no capabilities to set: it answers as a
+	// claim the caller does not hold. No door reaches this with a "*"
+	// host; the check keeps it true for any caller that ever does.
+	if cur == nil || cur.Account != account || cur.App != app || cur.Instances {
+		return false, ErrHostUnavailable
+	}
+	if cur.Wildcard == wildcard && cur.Catchall == catchall {
+		return false, nil
+	}
+	// A regional claim's capabilities are fixed when the placements door
+	// creates it (#447 ruling 6); the same values are accepted above.
+	if cur.Regional() {
+		return false, ErrRegionalClaim
+	}
+	// An empty etag would be a create-only Put, which an existing claim
+	// always fails; refused here so the answer is the CAS's, not a 412
+	// dressed as something else.
+	if etag == "" {
+		return false, release.ErrCASConflict
+	}
+	next := *cur
+	next.Wildcard = wildcard
+	next.Catchall = catchall
+	body, err := json.Marshal(next)
+	if err != nil {
+		return false, err
+	}
+	if _, err := s.Put(ctx, ClaimKey(host), body, etag); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // MaxPathsPerClaim bounds a claim's prefix map. Unlike maxWildcardDomains
@@ -898,6 +1152,10 @@ func claimRawSetClaimPaths(ctx context.Context, s release.Store, host, account, 
 		if cur.Account != account || cur.App != app || cur.Instances {
 			return false, ErrHostUnavailable
 		}
+		// A regional claim carries no prefix map (#447 ruling 4).
+		if cur.Regional() {
+			return false, ErrRegionalClaim
+		}
 		if samePaths(cur.Paths, paths) {
 			return false, nil
 		}
@@ -953,6 +1211,13 @@ func DetachClaim(ctx context.Context, s release.Store, host, account, app string
 	})
 	return
 }
+func DetachClaimAt(ctx context.Context, s release.Store, host, account, app, etag string) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, account, app, "domains.DetachClaimAt", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawDetachClaimAt(claimContext, s, host, account, app, etag)
+		return claimResult1
+	})
+	return
+}
 func SetClaimCapabilities(ctx context.Context, s release.Store, host, account, app string, wildcard, catchall bool) (claimResult0 bool, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, account, app, "domains.SetClaimCapabilities", func(claimContext context.Context) error {
 		claimResult0, claimResult1 = claimRawSetClaimCapabilities(claimContext, s, host, account, app, wildcard, catchall)
@@ -960,9 +1225,23 @@ func SetClaimCapabilities(ctx context.Context, s release.Store, host, account, a
 	})
 	return
 }
+func SetClaimCapabilitiesAt(ctx context.Context, s release.Store, host string, cur *Claim, etag, account, app string, wildcard, catchall bool) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, account, app, "domains.SetClaimCapabilitiesAt", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawSetClaimCapabilitiesAt(claimContext, s, host, cur, etag, account, app, wildcard, catchall)
+		return claimResult1
+	})
+	return
+}
 func SetClaimPaths(ctx context.Context, s release.Store, host, account, app string, paths map[string]string) (claimResult0 bool, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, account, app, "domains.SetClaimPaths", func(claimContext context.Context) error {
 		claimResult0, claimResult1 = claimRawSetClaimPaths(claimContext, s, host, account, app, paths)
+		return claimResult1
+	})
+	return
+}
+func SetClaimPlacements(ctx context.Context, s release.Store, next Claim, cur *Claim, etag string) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, next.Account, next.App, "domains.SetClaimPlacements", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawSetClaimPlacements(claimContext, s, next, cur, etag)
 		return claimResult1
 	})
 	return

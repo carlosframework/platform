@@ -1,0 +1,13 @@
+{
+  "*.shop.example.com": {
+    "role": "wildcard",
+    "platform": false,
+    "wildcard": true
+  },
+  "shop-ie.example.net": {
+    "role": "home",
+    "platform": true,
+    "account": "abc",
+    "app": "shop"
+  }
+}

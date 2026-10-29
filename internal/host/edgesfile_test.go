@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/moves"
@@ -2332,4 +2334,191 @@ func TestSizesAddNoBoxStoreRequests(t *testing.T) {
 	if got, want := st.seen[before:], []string{"GET " + edgesFileKey("annie"), "PUT " + edgesFileKey("annie")}; !slices.Equal(got, want) {
 		t.Errorf("a changed total made %v, want %v", got, want)
 	}
+}
+
+// updateGoldens rewrites the regional edges-file goldens from the real
+// writer: go test ./internal/host/ -run TestEdgesFileNeverPublishesRegionalNames -update
+var updateGoldens = flag.Bool("update", false, "rewrite the regional edges-file goldens (internal/edgesfile/testdata) from the real writer")
+
+// regionalBoxGoldens are the hosts blocks the real writer publishes for each
+// box of the W1 scene (#447): box name, region, the bound target this box
+// serves, and the golden file that pins its hosts block. internal/edge's W1
+// (Task 5) serves each box's file from these, rebased only to the box's EIP;
+// it cannot import this package to run the writer itself.
+var regionalBoxGoldens = []struct {
+	box, region, target, golden string
+}{
+	{"annie", "", "shop-ie.example.net", "regional-box.golden.json"},
+	{"betty", "uk", "shop-uk.example.net", "regional-box-uk.golden.json"},
+}
+
+// regionalEdgesHosts runs one box of the regional scene through production
+// wiring: the regional claim (Wildcard and Catchall, placements home ->
+// shop-ie.example.net and uk -> shop-uk.example.net) written by
+// domains.SetClaimPlacements, the agent's alias pass (aliasPassReporting)
+// with the box's region, then the real edges-file writer. target, when not
+// "", is a ready, provisioned, socket-served instance of the claim's app on
+// the box in its region. It returns the published hosts block raw and
+// parsed.
+func regionalEdgesHosts(t *testing.T, box, region, target string) (json.RawMessage, map[string]edgeHost) {
+	t.Helper()
+	return regionalEdgesHostsAfter(t, box, region, target, 0)
+}
+
+// regionalClaimUnreadable is the deployment bucket with the regional claim's
+// GET failing while the listing still shows it (spec §7.2's unread claim).
+type regionalClaimUnreadable struct{ release.Store }
+
+func (s regionalClaimUnreadable) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == domains.ClaimKey("shop.example.com") {
+		return nil, "", errors.New("synthetic 403")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// regionalEdgesHostsAfter is regionalEdgesHosts with unreadPasses more alias
+// passes, each unable to read the claim, between the first pass and the
+// write.
+func regionalEdgesHostsAfter(t *testing.T, box, region, target string, unreadPasses int) (json.RawMessage, map[string]edgeHost) {
+	t.Helper()
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	claim := domains.Claim{
+		Schema: 2, Host: "shop.example.com", Account: "abc", App: "shop", Route: "shop-ie.example.net",
+		Wildcard: true, Catchall: true,
+		CreatedAt: "2026-10-29T00:00:00Z", CreatedBy: "owner@example.com",
+		Placements: []domains.Placement{
+			{Region: "", Host: "shop-ie.example.net"},
+			{Region: "uk", Host: "shop-uk.example.net"},
+		},
+	}
+	if changed, err := domains.SetClaimPlacements(ctx, s, claim, nil, ""); err != nil || !changed {
+		t.Fatalf("SetClaimPlacements: changed=%v err=%v", changed, err)
+	}
+	reg := edgesTestRegistry(t)
+	if target != "" {
+		if err := reg.Upsert(registry.Route{Host: target, Kind: "instance", Socket: "/run/carlos/" + target + ".sock",
+			Status: "ready", Account: "abc", App: "shop", Region: region}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetProvisioned(target, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := aliasPassReporting(ctx, s, reg, nil, newAssetAuthority(nil), region); err != nil {
+		t.Fatalf("alias pass: %v", err)
+	}
+	for i := 0; i < unreadPasses; i++ {
+		if err := aliasPassReporting(ctx, regionalClaimUnreadable{s}, reg, nil, newAssetAuthority(nil), region); err != nil {
+			t.Fatalf("unread alias pass: %v", err)
+		}
+	}
+	var last []byte
+	if err := edgesFileWrite(ctx, s, reg, edgesFile{Box: box}, "1.2.3.4", &last, false); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(ctx, edgesFileKey(box))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := edgesfile.Parse(body); err != nil {
+		t.Fatalf("the file does not parse: %v", err)
+	}
+	var raw struct {
+		Hosts json.RawMessage `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	var hosts map[string]edgeHost
+	if err := json.Unmarshal(raw.Hosts, &hosts); err != nil {
+		t.Fatal(err)
+	}
+	return raw.Hosts, hosts
+}
+
+// TestEdgesFileNeverPublishesRegionalNames (W2, #447 spec §7.1): a box that
+// serves a regional claim's bound target publishes the target as a home row
+// and the claim's "*.<apex>" as the certificate-only wildcard entry, and
+// never the apex under any role nor the star under a dial-capable one. A box
+// without a target publishes neither name. Each bound box's hosts block is
+// byte for byte the golden W1 serves.
+func TestEdgesFileNeverPublishesRegionalNames(t *testing.T) {
+	const apex, star = "shop.example.com", "*.shop.example.com"
+	for _, b := range regionalBoxGoldens {
+		t.Run(b.box, func(t *testing.T) {
+			raw, hosts := regionalEdgesHosts(t, b.box, b.region, b.target)
+			if h, ok := hosts[b.target]; !ok || h.Role != "home" || h.Alias {
+				t.Fatalf("target %s = %+v %v, want a home row", b.target, h, ok)
+			}
+			if h, ok := hosts[apex]; ok {
+				t.Fatalf("the regional apex is published: %+v", h)
+			}
+			h, ok := hosts[star]
+			if !ok || h.Role != "wildcard" || !h.Wildcard || h.Alias || h.TargetHost != "" {
+				t.Fatalf("%s = %+v %v, want the certificate-only wildcard entry", star, h, ok)
+			}
+			if len(hosts) != 2 {
+				t.Fatalf("hosts = %+v, want the target and the wildcard entry only", hosts)
+			}
+
+			path := filepath.Join("..", "edgesfile", "testdata", b.golden)
+			if *updateGoldens {
+				var pretty bytes.Buffer
+				if err := json.Indent(&pretty, raw, "", "  "); err != nil {
+					t.Fatal(err)
+				}
+				pretty.WriteByte('\n')
+				if err := os.WriteFile(path, pretty.Bytes(), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			golden, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want, got bytes.Buffer
+			if err := json.Compact(&want, golden); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Compact(&got, raw); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Fatalf("hosts block =\n%s\nwant (golden %s)\n%s", got.Bytes(), b.golden, want.Bytes())
+			}
+		})
+	}
+	// (#447, T4+T5 R1 P2-1) After passes that cannot read the claim, a
+	// bound box still publishes the same block, the certificate-only
+	// wildcard entry included, so every box keeps loading the parent's PEM
+	// for the names the kept rows serve. internal/edge's
+	// TestRegionalWildcardCertSurvivesAnUnreadableClaim is the reader half.
+	for _, b := range regionalBoxGoldens {
+		t.Run(b.box+" after unread passes", func(t *testing.T) {
+			raw, _ := regionalEdgesHostsAfter(t, b.box, b.region, b.target, 2)
+			golden, err := os.ReadFile(filepath.Join("..", "edgesfile", "testdata", b.golden))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want, got bytes.Buffer
+			if err := json.Compact(&want, golden); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Compact(&got, raw); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Fatalf("hosts block after unread passes =\n%s\nwant (golden %s)\n%s", got.Bytes(), b.golden, want.Bytes())
+			}
+		})
+	}
+	t.Run("unbound", func(t *testing.T) {
+		_, hosts := regionalEdgesHosts(t, "carol", "de", "")
+		for _, k := range []string{apex, star} {
+			if h, ok := hosts[k]; ok {
+				t.Fatalf("a box with no target published %s: %+v", k, h)
+			}
+		}
+	})
 }

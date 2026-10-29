@@ -764,6 +764,13 @@ func claimRefusal(host string, err error) *doorRefusal {
 	if errors.Is(err, domains.ErrHostUnavailable) {
 		return &doorRefusal{http.StatusConflict, hostUnavailableMsg}
 	}
+	// The caller's own regional claim (#447): every writer answers it only
+	// after its owner match, so this names nobody else's hostname. RD-26
+	// here; a door with its own words for it (the catch-all door) answers
+	// it before calling this.
+	if errors.Is(err, domains.ErrRegionalClaim) {
+		return &doorRefusal{http.StatusConflict, domains.ErrRegionalClaim.Error()}
+	}
 	log.Printf("console: attach %s: claim write: %v", host, err)
 	return &doorRefusal{http.StatusInternalServerError,
 		"could not claim this domain — try again in a moment"}

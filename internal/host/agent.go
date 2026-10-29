@@ -1169,13 +1169,17 @@ var aliasPassMu sync.Mutex
 // running for its whole length (passBegin, passEnd), so an asset decision
 // that overlaps it withholds rather than mixing its writes. The error is the
 // pass's own, for the caller to log as before.
-func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority) error {
+//
+// region is this box's region code (ReconcileConfig.Region, "" for the
+// home): a regional claim (#447) derives its regional_domains rows for this
+// region's placement.
+func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority, region string) error {
 	aliasPassMu.Lock()
 	defer aliasPassMu.Unlock()
 	start := auth.passBegin()
 	defer auth.passEnd()
 	deploymentRoutes, routesWhole := edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
-	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole}
+	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region}
 	err := domains.ReconcileAliasesReport(ctx, store, reg, time.Now, deploymentRoutes, cache, &rep)
 	auth.aliasPass(start, rep)
 	return err
@@ -3884,7 +3888,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 		plansPass(ctx, store, reg, os.Getenv)
 		runMovesPass(ctx, store)
 		runRunsPass(ctx)
-		if err := aliasPassReporting(ctx, store, reg, &aliasClaimCache, boxAssetAuthority); err != nil {
+		if err := aliasPassReporting(ctx, store, reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
 		}
 		if !isFleetBox {
@@ -4475,12 +4479,16 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	// snapshot (issue #151) — read fresh alongside routes above rather than
 	// folded into the caller's Probes in statusLoop, since reg is already in
 	// scope here and a failed read must not sink the whole snapshot: logged
-	// and left nil (CollectBox already treats nil the same as "no alias rows
-	// exist"), same best-effort shape as every other probe in this loop.
+	// and left nil, same best-effort shape as every other probe in this loop.
+	// AliasesRead says the read succeeded (#447, ruling 5a): nil Aliases is
+	// "no alias rows" only with it, and a heartbeat without it is incomplete
+	// evidence to the console. The caller's value is never trusted.
+	p.AliasesRead = false
 	if aliases, err := reg.ListAliases(); err != nil {
 		log.Printf("agent: status tick: list aliases: %v", err)
 	} else {
 		p.Aliases = aliases
+		p.AliasesRead = true
 	}
 
 	box := status.CollectBox(routes, p, now)

@@ -12,8 +12,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -278,6 +280,16 @@ type fakeDomainsConsole struct {
 	// predating path routing sends.
 	paths         map[string]string
 	lastPathsPath string
+	// placements is what the placements GET answers, and
+	// lastPlacementsPath records the URL it was asked for.
+	placements         map[string]any
+	lastPlacementsPath string
+	// The placements PUT: the body it was sent, raw by key so a test can
+	// tell an absent key from a false one, and its answer. putStatus 0 is
+	// 200 with placements; putBody, when set, is written verbatim.
+	lastPlacementsPut map[string]json.RawMessage
+	putStatus         int
+	putBody           string
 }
 
 func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
@@ -306,6 +318,21 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 		case r.Method == http.MethodDelete:
 			fc.lastDetachPath = r.URL.Path
 			json.NewEncoder(w).Encode(map[string]any{"host": "x", "removed": fc.detachRemoved})
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/placements"):
+			fc.lastPlacementsPath = r.URL.Path
+			fc.lastPlacementsPut = nil
+			json.NewDecoder(r.Body).Decode(&fc.lastPlacementsPut)
+			if fc.putStatus != 0 {
+				w.WriteHeader(fc.putStatus)
+			}
+			if fc.putBody != "" {
+				w.Write([]byte(fc.putBody))
+				return
+			}
+			json.NewEncoder(w).Encode(fc.placements)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/placements"):
+			fc.lastPlacementsPath = r.URL.Path
+			json.NewEncoder(w).Encode(fc.placements)
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/domains/"):
 			// The per-host claim door, which carries the published prefix
 			// map. Matched BEFORE the catch-all list GET below, which would
@@ -724,6 +751,15 @@ func TestDomainsCLIUsageErrors(t *testing.T) {
 		{"list no app", []string{"domains", "list"}, "no deployment target configured"},
 		{"paths no app", []string{"domains", "paths", "ti.to"}, "no deployment target configured"},
 		{"paths no positional host", []string{"domains", "paths", "-app", "tito"}, "usage: carlos domains paths"},
+		{"placements no positional host", []string{"domains", "placements", "-app", "tito"}, "usage: carlos domains placements"},
+		// A --set value is region=instance; without the "=" it is refused
+		// before anything is sent (RD-42).
+		{"placements set without =", []string{"domains", "placements", "-app", "tito", "-set", "shop-uk.example.net", "shop.example.com"},
+			"write each --set as region=instance, like uk=shop-uk.example.net"},
+		// The capabilities take effect only with --set: on a read they
+		// would be ignored, so naming one there is a usage error.
+		{"placements wildcard without set", []string{"domains", "placements", "-app", "tito", "-wildcard", "shop.example.com"},
+			"usage: carlos domains placements"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := run(tc.args...)
@@ -789,5 +825,433 @@ func TestRunDomainsInstanceCatchall(t *testing.T) {
 	runDomains([]string{"detach", "-app", "tito", "*.teams.example.com"})
 	if !strings.HasSuffix(fc.lastDetachPath, "/domains/*.teams.example.com") {
 		t.Fatalf("detach path = %s", fc.lastDetachPath)
+	}
+}
+
+// TestAPISessionDomainPlacements: domainPlacements GETs the placements door
+// for one hostname and decodes every field, aws_region included, and an
+// empty boxes list as empty.
+func TestAPISessionDomainPlacements(t *testing.T) {
+	var gotPath, gotMethod string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		w.Write([]byte(`{"host":"example.com","mode":"regional","route":"shop-ie.example.net","wildcard":true,"catchall":true,
+			"placements":[
+			 {"region":"ie","target":"shop-ie.example.net","ready":true,
+			  "boxes":[{"box":"annie","eip":"203.0.113.10","aws_region":"eu-west-1","release":"v0.31.0","counted":true}]},
+			 {"region":"uk","target":"shop-uk.example.net","ready":false,"reason":"no-serving-box","boxes":[]}]}`))
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	got, err := s.domainPlacements(context.Background(), apiAcct{Seg: "bab"}, "shop", "example.com")
+	if err != nil {
+		t.Fatalf("domainPlacements: %v", err)
+	}
+	if gotPath != "/api/cli/apps/bab/shop/domains/example.com/placements" || gotMethod != http.MethodGet {
+		t.Fatalf("request = %s %s, want GET .../shop/domains/example.com/placements", gotMethod, gotPath)
+	}
+	if got.Host != "example.com" || got.Mode != "regional" || got.Route != "shop-ie.example.net" ||
+		!got.Wildcard || !got.Catchall || len(got.Placements) != 2 {
+		t.Fatalf("answer = %+v", got)
+	}
+	ie, uk := got.Placements[0], got.Placements[1]
+	wantBox := apiPlacementBox{Box: "annie", EIP: "203.0.113.10", AWSRegion: "eu-west-1", Release: "v0.31.0", Counted: true}
+	if ie.Region != "ie" || ie.Target != "shop-ie.example.net" || !ie.Ready || ie.Reason != "" ||
+		len(ie.Boxes) != 1 || ie.Boxes[0] != wantBox {
+		t.Fatalf("ie = %+v, want ready with %+v", ie, wantBox)
+	}
+	if uk.Region != "uk" || uk.Ready || uk.Reason != "no-serving-box" || len(uk.Boxes) != 0 {
+		t.Fatalf("uk = %+v, want not ready, no-serving-box, no boxes", uk)
+	}
+}
+
+// TestRunDomainsPlacementsPrintsTable: a single-mode claim prints RD-7, the
+// RD-5 table with one ready row whose ADDRESSES are its counted boxes' EIPs,
+// and RD-8.
+func TestRunDomainsPlacementsPrintsTable(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.placements = map[string]any{
+		"host": "shop.example.com", "mode": "single", "route": "shop-ie.example.net",
+		"placements": []map[string]any{{
+			"region": "ie", "target": "shop-ie.example.net", "ready": true,
+			"boxes": []map[string]any{
+				{"box": "annie", "eip": "203.0.113.10", "aws_region": "eu-west-1", "release": "v0.30.2", "counted": true},
+				{"box": "betty", "eip": "203.0.113.11", "aws_region": "eu-west-1", "release": "v0.30.2", "counted": false},
+			},
+		}},
+	}
+	buf := captureStdout(t)
+
+	runDomains([]string{"placements", "-app", "tito", "shop.example.com"})
+
+	if !strings.HasSuffix(fc.lastPlacementsPath, "/domains/shop.example.com/placements") {
+		t.Fatalf("asked for %q, want the placements door for shop.example.com", fc.lastPlacementsPath)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"shop.example.com is served from shop-ie.example.net.",
+		"point DNS for shop.example.com at the addresses of the ready regions, with latency-based routing.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	var header, row []string
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) > 0 && f[0] == "REGION" {
+			header = f
+		}
+		if len(f) > 0 && f[0] == "ie" {
+			row = f
+		}
+	}
+	if strings.Join(header, " ") != "REGION INSTANCE READY ADDRESSES" {
+		t.Fatalf("header = %q:\n%s", header, out)
+	}
+	if strings.Join(row, " ") != "ie shop-ie.example.net yes 203.0.113.10" {
+		t.Fatalf("row = %q, want betty (not counted) left out of ADDRESSES:\n%s", row, out)
+	}
+}
+
+// TestRunDomainsPlacementsPrintsTheReason: a region that is not ready says
+// why, and with no ready region there is no DNS line.
+func TestRunDomainsPlacementsPrintsTheReason(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.placements = map[string]any{
+		"host": "shop.example.com", "mode": "single", "route": "shop-ie.example.net",
+		"placements": []map[string]any{{
+			"region": "", "target": "shop-ie.example.net", "ready": false, "reason": "no-serving-box", "boxes": []any{},
+		}},
+	}
+	buf := captureStdout(t)
+
+	runDomains([]string{"placements", "-app", "tito", "shop.example.com"})
+
+	out := buf.String()
+	if !strings.Contains(out, "no server in this region serves shop-ie.example.net yet.") {
+		t.Fatalf("stdout missing the no-serving-box sentence:\n%s", out)
+	}
+	if strings.Contains(out, "point DNS") {
+		t.Fatalf("stdout tells the member to point DNS with no ready region:\n%s", out)
+	}
+}
+
+// regionalPlacementsAnswer is a regional claim's placements body: ie ready
+// from annie, uk not ready with no serving box.
+func regionalPlacementsAnswer() map[string]any {
+	return map[string]any{
+		"host": "shop.example.com", "mode": "regional", "route": "shop-ie.example.net",
+		"placements": []map[string]any{
+			{"region": "ie", "target": "shop-ie.example.net", "ready": true,
+				"boxes": []map[string]any{{"box": "annie", "eip": "203.0.113.10", "aws_region": "eu-west-1", "release": "v0.31.0", "counted": true}}},
+			{"region": "uk", "target": "shop-uk.example.net", "ready": false, "reason": "no-serving-box", "boxes": []any{}},
+		},
+	}
+}
+
+// TestRunDomainsPlacementsSendsTheWholeSet (Review Focus 3): every --set is
+// sent in the order given and exactly as typed, the same region twice
+// included (the console refuses that, RD-18, not the CLI); no capability
+// key is sent when no flag is named. The answer prints RD-15 and the view.
+func TestRunDomainsPlacementsSendsTheWholeSet(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.placements = regionalPlacementsAnswer()
+	buf := captureStdout(t)
+
+	runDomains([]string{"placements", "-app", "tito", "-account", "bab",
+		"-set", "uk=shop-uk.example.net", "-set", "IE=Shop-IE.example.net", "-set", "uk=other.example.net", "shop.example.com"})
+
+	if fc.lastPlacementsPath != "/api/cli/apps/bab/tito/domains/shop.example.com/placements" {
+		t.Fatalf("PUT path = %q", fc.lastPlacementsPath)
+	}
+	var set []map[string]string
+	if err := json.Unmarshal(fc.lastPlacementsPut["placements"], &set); err != nil {
+		t.Fatalf("placements %s: %v", fc.lastPlacementsPut["placements"], err)
+	}
+	want := []map[string]string{
+		{"region": "uk", "host": "shop-uk.example.net"},
+		{"region": "IE", "host": "Shop-IE.example.net"},
+		{"region": "uk", "host": "other.example.net"},
+	}
+	if len(set) != len(want) {
+		t.Fatalf("placements sent = %v, want %v", set, want)
+	}
+	for i := range want {
+		if set[i]["region"] != want[i]["region"] || set[i]["host"] != want[i]["host"] || len(set[i]) != 2 {
+			t.Fatalf("placements sent = %v, want %v", set, want)
+		}
+	}
+	if _, ok := fc.lastPlacementsPut["wildcard"]; ok {
+		t.Fatalf("body = %v, want no wildcard key", fc.lastPlacementsPut)
+	}
+	if _, ok := fc.lastPlacementsPut["catchall"]; ok {
+		t.Fatalf("body = %v, want no catchall key", fc.lastPlacementsPut)
+	}
+	out := buf.String()
+	for _, line := range []string{
+		"shop.example.com now serves from one instance in each of 2 regions.",
+		"shop.example.com is a regional domain. each region serves it from its own instance.",
+	} {
+		if !strings.Contains(out, line) {
+			t.Fatalf("stdout missing %q:\n%s", line, out)
+		}
+	}
+	if strings.Index(out, "now serves") > strings.Index(out, "is a regional domain") {
+		t.Fatalf("RD-15 comes after the view:\n%s", out)
+	}
+}
+
+// TestRunDomainsPlacementsCapabilityFlagsSentOnlyWhenNamed: --wildcard and
+// --catchall are sent only when named, an explicit false as false, as
+// attach sends them.
+func TestRunDomainsPlacementsCapabilityFlagsSentOnlyWhenNamed(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.placements = regionalPlacementsAnswer()
+	captureStdout(t)
+	base := []string{"placements", "-app", "tito", "-account", "bab", "-set", "ie=shop-ie.example.net"}
+	for _, c := range []struct {
+		name               string
+		flags              []string
+		wildcard, catchall string // "" absent
+	}{
+		{"neither", nil, "", ""},
+		{"wildcard", []string{"-wildcard"}, "true", ""},
+		{"wildcard false", []string{"-wildcard=false"}, "false", ""},
+		{"catchall", []string{"-catchall"}, "", "true"},
+		{"both", []string{"-wildcard", "-catchall"}, "true", "true"},
+	} {
+		runDomains(append(append(append([]string{}, base...), c.flags...), "shop.example.com"))
+		for key, want := range map[string]string{"wildcard": c.wildcard, "catchall": c.catchall} {
+			got, ok := fc.lastPlacementsPut[key]
+			if (want == "") == ok || (ok && string(got) != want) {
+				t.Errorf("%s: %s = %s (present %v), want %q", c.name, key, got, ok, want)
+			}
+		}
+	}
+}
+
+// TestRunDomainsPlacementsPrintsRegionalView: the read of a regional claim
+// prints RD-6, a row per region, the reason line of the region that is not
+// ready, and RD-8 because one is.
+func TestRunDomainsPlacementsPrintsRegionalView(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.placements = regionalPlacementsAnswer()
+	buf := captureStdout(t)
+
+	runDomains([]string{"placements", "-app", "tito", "-account", "bab", "shop.example.com"})
+
+	if fc.lastPlacementsPut != nil {
+		t.Fatalf("a read sent a PUT: %v", fc.lastPlacementsPut)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"shop.example.com is a regional domain. each region serves it from its own instance.",
+		"uk: no server in this region serves shop-uk.example.net yet.",
+		"point DNS for shop.example.com at the addresses of the ready regions, with latency-based routing.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	rows := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) == 4 {
+			rows[f[0]] = strings.Join(f, " ")
+		}
+	}
+	if rows["ie"] != "ie shop-ie.example.net yes 203.0.113.10" || rows["uk"] != "uk shop-uk.example.net no -" {
+		t.Fatalf("rows = %v:\n%s", rows, out)
+	}
+	if strings.Contains(out, "now serves") {
+		t.Fatalf("a read printed RD-15:\n%s", out)
+	}
+}
+
+// TestAPISessionDomainPlacementsSet: the PUT's wire shape, its answer, and
+// the two refusals the CLI reads itself: a bare 404 (a console without the
+// door, Review Focus 5) is RD-16, and the 409 that carries "verify" (proof
+// pending, no claim written) comes back with the record to publish.
+func TestAPISessionDomainPlacementsSet(t *testing.T) {
+	var (
+		status int
+		body   string
+		got    map[string]json.RawMessage
+		method string
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method = r.Method
+		got = nil
+		json.NewDecoder(r.Body).Decode(&got)
+		if status != 0 {
+			w.WriteHeader(status)
+		}
+		w.Write([]byte(body))
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	ctx := context.Background()
+	tru := true
+	set := []apiPlacementIn{{Region: "ie", Host: "shop-ie.example.net"}}
+
+	body = `{"host":"shop.example.com","mode":"regional","route":"shop-ie.example.net","placements":[{"region":"ie","target":"shop-ie.example.net","ready":false,"reason":"settling","boxes":[]}]}`
+	pl, err := s.domainSetPlacements(ctx, apiAcct{Seg: "bab"}, "shop", "shop.example.com", set, &tru, nil)
+	if err != nil || method != http.MethodPut || pl.Mode != "regional" || len(pl.Placements) != 1 || pl.Placements[0].Reason != "settling" {
+		t.Fatalf("PUT = %s %+v, %v", method, pl, err)
+	}
+	if string(got["wildcard"]) != "true" || got["catchall"] != nil || string(got["placements"]) != `[{"region":"ie","host":"shop-ie.example.net"}]` {
+		t.Fatalf("body = %v", got)
+	}
+
+	status, body = http.StatusNotFound, "404 page not found\n"
+	if _, err := s.domainSetPlacements(ctx, apiAcct{Seg: "bab"}, "shop", "shop.example.com", set, nil, nil); err == nil ||
+		err.Error() != "this console does not support regional domains yet." {
+		t.Fatalf("bare 404 = %v, want RD-16", err)
+	}
+	// A 404 the console wrote itself is its own diagnosis.
+	status, body = http.StatusNotFound, `{"error":"no such app"}`
+	if _, err := s.domainSetPlacements(ctx, apiAcct{Seg: "bab"}, "shop", "shop.example.com", set, nil, nil); err == nil || err.Error() != "no such app" {
+		t.Fatalf("JSON 404 = %v, want the console's own error", err)
+	}
+
+	status, body = http.StatusConflict, `{"host":"shop.example.com","route":"shop-ie.example.net","created":false,"verified":false,`+
+		`"verify":{"type":"TXT","name":"_carlos-challenge.shop.example.com","value":"proof-123","ttl":300,"set":"verify"}}`
+	_, err = s.domainSetPlacements(ctx, apiAcct{Seg: "bab"}, "shop", "shop.example.com", set, nil, nil)
+	var proof *placementsProofError
+	if !errors.As(err, &proof) || proof.Verify == nil || proof.Verify.Name != "_carlos-challenge.shop.example.com" || proof.Verify.Value != "proof-123" {
+		t.Fatalf("proof 409 = %v, want the record to publish", err)
+	}
+	// Any other 409 is the console's sentence.
+	status, body = http.StatusConflict, `{"error":"hostname unavailable"}`
+	if _, err := s.domainSetPlacements(ctx, apiAcct{Seg: "bab"}, "shop", "shop.example.com", set, nil, nil); err == nil ||
+		errors.As(err, &proof) || err.Error() != "hostname unavailable" {
+		t.Fatalf("plain 409 = %v", err)
+	}
+}
+
+// TestRunDomainsPlacementsAgainstAnOlderConsole (Review Focus 5): a console
+// that predates the door answers the PUT with the mux's bare 404; the
+// member reads RD-16, not a decode error. Through the real binary, since
+// the verb exits.
+func TestRunDomainsPlacementsAgainstAnOlderConsole(t *testing.T) {
+	bin := buildCarlos(t)
+	fc := newFakeDomainsConsole(t)
+	home := t.TempDir()
+	creds := filepath.Join(home, "credentials")
+	writeTestCredential(t, creds, fc.ts.URL)
+	run := func() (string, error) {
+		cmd := exec.Command(bin, "domains", "placements", "-app", "tito", "-account", "bab",
+			"-set", "ie=shop-ie.example.net", "shop.example.com")
+		cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+creds, "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR=")
+		cmd.Dir = home
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	fc.putStatus, fc.putBody = http.StatusNotFound, "404 page not found\n"
+	out, err := run()
+	if err == nil || !strings.Contains(out, "this console does not support regional domains yet.") {
+		t.Fatalf("against an older console: %v\n%s", err, out)
+	}
+
+	// Proof pending: nothing was written, and the member is told which
+	// record to publish and to run the command again.
+	fc.putStatus = http.StatusConflict
+	fc.putBody = `{"host":"shop.example.com","route":"shop-ie.example.net","created":false,"verified":false,` +
+		`"verify":{"type":"TXT","name":"_carlos-challenge.shop.example.com","value":"proof-123","ttl":300,"set":"verify"}}`
+	out, err = run()
+	for _, want := range []string{
+		"prove you control shop.example.com first. add this TXT record, then run the same command again.",
+		"Add:  TXT _carlos-challenge.shop.example.com -> proof-123",
+	} {
+		if err == nil || !strings.Contains(out, want) {
+			t.Fatalf("proof pending: %v, output missing %q:\n%s", err, want, out)
+		}
+	}
+	if strings.Contains(out, "carlos domains verify") {
+		t.Fatalf("proof pending points at domains verify, which has no claim to verify:\n%s", out)
+	}
+}
+
+// TestRunDomainsPlacementsPublishedExamples (#447 whole-branch R1 P2-1):
+// every fenced `carlos domains placements` line in docs/site/cli.md runs as
+// published, through the real binary (a usage error is a log.Fatal), and
+// reaches the console: the read as a GET, each --set line as a PUT carrying
+// its whole set and exactly the capability flags it names. Go's flag parser
+// stops at the first non-flag, so a hostname placed before --set is a usage
+// error, which is what the page used to show.
+func TestRunDomainsPlacementsPublishedExamples(t *testing.T) {
+	raw, err := os.ReadFile("docs/site/cli.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var examples [][]string
+	inFence := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence && strings.HasPrefix(line, "carlos domains placements ") {
+			examples = append(examples, strings.Fields(line)[1:])
+		}
+	}
+	if len(examples) < 3 {
+		t.Fatalf("docs/site/cli.md has %d placements examples, want the read and both writes", len(examples))
+	}
+
+	bin := buildCarlos(t)
+	fc := newFakeDomainsConsole(t)
+	fc.placements = regionalPlacementsAnswer()
+	home := t.TempDir()
+	creds := filepath.Join(home, "credentials")
+	writeTestCredential(t, creds, fc.ts.URL)
+	writes := 0
+	for _, args := range examples {
+		fc.lastPlacementsPath, fc.lastPlacementsPut = "", nil
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+creds, "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR=")
+		cmd.Dir = home
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		host := args[len(args)-1]
+		if !strings.HasSuffix(fc.lastPlacementsPath, "/domains/"+host+"/placements") {
+			t.Fatalf("carlos %s asked for %q, want the placements door for %s", strings.Join(args, " "), fc.lastPlacementsPath, host)
+		}
+		var sets int
+		named := map[string]bool{}
+		for _, a := range args {
+			switch a {
+			case "--set", "-set":
+				sets++
+			case "--wildcard", "-wildcard":
+				named["wildcard"] = true
+			case "--catchall", "-catchall":
+				named["catchall"] = true
+			}
+		}
+		if sets == 0 {
+			if fc.lastPlacementsPut != nil {
+				t.Fatalf("carlos %s (a read) sent a PUT: %v", strings.Join(args, " "), fc.lastPlacementsPut)
+			}
+			continue
+		}
+		writes++
+		var set []map[string]string
+		if err := json.Unmarshal(fc.lastPlacementsPut["placements"], &set); err != nil || len(set) != sets {
+			t.Fatalf("carlos %s sent placements %s (%v), want %d entries", strings.Join(args, " "), fc.lastPlacementsPut["placements"], err, sets)
+		}
+		for _, key := range []string{"wildcard", "catchall"} {
+			got, ok := fc.lastPlacementsPut[key]
+			if ok != named[key] || (ok && string(got) != "true") {
+				t.Fatalf("carlos %s sent %s = %s (present %v), want present %v", strings.Join(args, " "), key, got, ok, named[key])
+			}
+		}
+	}
+	if writes < 2 {
+		t.Fatalf("ran %d published write examples, want both", writes)
 	}
 }

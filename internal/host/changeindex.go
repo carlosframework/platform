@@ -330,7 +330,7 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 		// the domain claims, not the record families, so they read the
 		// bucket. The pass's report feeds the box's domain confirmed time
 		// (edge asset cache design §4.2).
-		if err := aliasPassReporting(ctx, l.store, l.reg, &aliasClaimCache, boxAssetAuthority); err != nil {
+		if err := aliasPassReporting(ctx, l.store, l.reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
 			log.Printf("agent: fast converge alias pass: %v", err)
 		}
 		mark("aliases")

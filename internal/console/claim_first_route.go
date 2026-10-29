@@ -2,7 +2,9 @@ package console
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -12,6 +14,17 @@ import (
 )
 
 func (s *Server) attachClaimFirstRoute(ctx context.Context, acct *Account, app, host, channel, principal string) (attachResult, *doorRefusal) {
+	// A regional claim of this app (#447, spec §6.3) never gains a
+	// first-route record: read the claim before anything else, as the
+	// claims-off paths do through AttachClaimProven. Only the caller's own
+	// claim is answered here, so the refusal names no one else's hostname.
+	switch c, err := domains.GetClaim(ctx, s.cfg.Releases, host); {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return attachResult{}, claimRefusal(host, err)
+	case c.Account == acct.Sqid && c.App == app && c.Regional():
+		return attachResult{}, claimRefusal(host, domains.ErrRegionalClaim)
+	}
 	if !s.domainProver(ctx, host, acct.Sqid)() {
 		return attachResult{}, &doorRefusal{http.StatusConflict, verifyGuidance(s.domainChallenge(host, acct.Sqid))}
 	}

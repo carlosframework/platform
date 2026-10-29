@@ -68,6 +68,14 @@ const (
 	// state: a box never reports on a pending claim, so any reading for the
 	// host belongs to someone else's route, not to this claim.
 	StateUnverified = "unverified"
+	// StateRegional — a regional domain (#447). Its readiness is a
+	// per-region answer that only the placements read gives: no box
+	// reports a hostname reading for it (regional derivation writes no
+	// ordinary alias row, so the heartbeats never carry one), and without
+	// this state it would read "checking" forever. The detail points at
+	// carlos domains placements; nothing here reads per region, so the
+	// list keeps its request budget.
+	StateRegional = "regional"
 )
 
 // domainStates is the vocabulary this build can actually produce, in
@@ -82,6 +90,7 @@ const (
 // them.
 var domainStates = []string{
 	StateUnverified, StateChecking, StatePendingDNS, StateMisdirected, StateIssuingCert, StateFailed, StateLive, StateUnknown,
+	StateRegional,
 }
 
 // domainFailedAttempts is how many consecutive failed warm attempts it takes
@@ -155,12 +164,17 @@ func domainState(reading status.AliasReading, seen bool, warm *certwarm.Record, 
 }
 
 // claimState is domainState for a claim: an unproven claim reads
-// "unverified" whatever the readings say (see StateUnverified), and every
-// other claim reads what its readings derive.
+// "unverified" whatever the readings say (see StateUnverified), a regional
+// claim reads "regional" (see StateRegional), and every other claim reads
+// what its readings derive. The list, the per-host GET and the settings
+// page all derive through here, so the three say the same thing.
 func claimState(c domains.Claim, reading status.AliasReading, seen bool, warm *certwarm.Record, now time.Time) (state, reason, detail string) {
 	if c.Pending {
 		return StateUnverified, "ownership-unproven",
 			"Prove you control this hostname by adding the TXT record below. Nothing is served for it until then."
+	}
+	if c.Regional() {
+		return StateRegional, "per-region", regionalStateDetail
 	}
 	return domainState(reading, seen, warm, now)
 }
@@ -218,20 +232,29 @@ func domainRecords(host string, t DNSTargets, wildcard bool, delegationZone stri
 			TTL: domainRecordTTL, Set: "a",
 		})
 	}
-	// A wildcard-enabled claim also needs its delegation CNAME, and it is
-	// required alongside EITHER alternative above — the platform already
-	// instructs this at the attach door and stamps delegation_status from it,
-	// so omitting it here would make "what you must create" incomplete
-	// against our own surface.
-	if wildcard && delegationZone != "" {
-		out = append(out, dnsRecord{
-			Type:  "CNAME",
-			Name:  "_acme-challenge." + host,
-			Value: "_acme-challenge." + host + "." + delegationZone,
-			TTL:   domainRecordTTL, Set: "acme", Required: true,
-		})
+	return append(out, delegationRecords(host, wildcard, delegationZone)...)
+}
+
+// delegationRecords is a wildcard-enabled claim's delegation CNAME, or
+// nothing. It is required alongside EITHER pointing alternative — the
+// platform already instructs this at the attach door and stamps
+// delegation_status from it, so omitting it would make "what you must
+// create" incomplete against our own surface.
+//
+// Split out of domainRecords for the regional domain (#447), which gets
+// this record and none of the pointing ones: where its traffic goes is per
+// region and the placements read says it, but its one certificate still
+// needs the delegation, wherever the traffic points.
+func delegationRecords(host string, wildcard bool, delegationZone string) []dnsRecord {
+	if !wildcard || delegationZone == "" {
+		return nil
 	}
-	return out
+	return []dnsRecord{{
+		Type:  "CNAME",
+		Name:  "_acme-challenge." + host,
+		Value: "_acme-challenge." + host + "." + delegationZone,
+		TTL:   domainRecordTTL, Set: "acme", Required: true,
+	}}
 }
 
 // deploymentCapability is the self-describing block folded into the domains

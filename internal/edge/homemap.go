@@ -985,6 +985,7 @@ func (m *homeMap) Home(host string) (eip, box string, ok bool) {
 	if !ok {
 		return "", "", false
 	}
+	observeRegional("home", host)
 	return h.eip, h.box, true
 }
 
@@ -998,6 +999,7 @@ func (m *homeMap) ExactHome(host string) (eip, box string, ok bool) {
 		return "", "", false
 	}
 	if h, found := m.snapshot().hosts[host]; found && h.dial {
+		observeRegional("exact-home", host)
 		return h.eip, h.box, true
 	}
 	return "", "", false

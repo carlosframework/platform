@@ -148,6 +148,11 @@ type Probes struct {
 	// here means "no aliases known this tick," identical on the wire to "no
 	// alias rows exist."
 	Aliases []registry.RouteAlias
+	// AliasesRead is true when this tick's alias read (the reg.ListAliases()
+	// that fills Aliases above) succeeded (#447, ruling 5a). It is what tells
+	// "no alias rows" from "the read failed", which Aliases alone cannot: the
+	// console takes a heartbeat without it as incomplete evidence.
+	AliasesRead bool
 
 	// DBBytes sizes one route's SQLite database on local disk: the file at
 	// registry.Route.DBPath plus its -wal. CollectBox calls it for every
@@ -639,6 +644,11 @@ type BoxMetrics struct {
 	// present-but-empty map) when this box has no alias rows, same
 	// "absent, not empty" rule as RouteVersions.
 	Aliases map[string]AliasReading `json:"aliases,omitempty"`
+	// AliasesRead is Probes.AliasesRead carried through: this box read its
+	// alias rows this tick, so an absent Aliases map means it has none
+	// (#447, ruling 5a). Omitted when the read failed, which is also how a
+	// box on a binary that predates the field looks.
+	AliasesRead bool `json:"aliases_read,omitempty"`
 	// RouteDBBytes is host -> on-disk size of that route's SQLite database
 	// (file plus -wal), for this box's own routes with a DBPath. It is
 	// RouteVersions' twin: hostname-keyed, so it lives in this private block
@@ -1115,11 +1125,13 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// that predates Metrics entirely. An EMPTY (non-nil) probe or alias table
 	// counts as nothing known for exactly the same reason an empty
 	// routeVersions map does: a box with no multi-upstream route (or no
-	// alias) has nothing to say, not something empty to say.
+	// alias) has nothing to say, not something empty to say. The one
+	// exception is AliasesRead (#447): a successful read of no alias rows IS
+	// something to say, so it attaches the block on its own.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
-		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
+		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil {
@@ -1147,6 +1159,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			RouteVersions: routeVersions,
 			RouteServing:  routeServing,
 			Aliases:       aliasReadings,
+			AliasesRead:   p.AliasesRead,
 			// Carried through as the prober handed it over: proberSet.State
 			// already returns a fresh copy per call, so there is nothing here
 			// for a later probe tick to mutate under the marshaller. An empty

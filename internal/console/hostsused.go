@@ -556,9 +556,17 @@ func recordUse(rec provision.Record) provision.HostUse {
 // (gateDataCreate) and its mark, then provision.CreateRecord. Exempt kinds
 // write as before. It holds the app lock, as the lifetime create does, so
 // carlos apps place's check of the app's records holds through its writes
-// (placeAppTarget).
+// (placeAppTarget), and then the hostname exclusion (the lock table's order,
+// lifetimes.go), so the regional recheck (#447) and the write are one hold
+// against a placements PUT.
 func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) error {
 	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
+	defer s.lockHostname(rec.Host)()
+	// The regional recheck (spec §6.3): a regional claim written since the
+	// door's first check refuses the create before anything is marked.
+	if err := s.regionalRecheck(ctx, rec); err != nil {
+		return err
+	}
 	// The first-kind boundary (rootfs.go): under the lock, before the mark.
 	if err := s.firstKindRecheck(ctx, rec); err != nil {
 		return err
@@ -576,7 +584,11 @@ func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) e
 			return err
 		}
 	}
-	return provision.CreateRecord(ctx, s.cfg.Releases, rec)
+	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
+		return err
+	}
+	instanceCreateStage(instanceCreateAfterRecordWrite, rec.Host) // still under both locks
+	return nil
 }
 
 // createSidecarMarked is the sidecar door's create: a sidecar is always a

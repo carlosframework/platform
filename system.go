@@ -293,6 +293,7 @@ func runSystemUpdate(args []string) {
 	spread := fs.String("spread", "5m", "boxes jitter their restarts over this; 0 for a hotfix")
 	yes := fs.Bool("yes", false, "do not ask")
 	allowBelowRootfsFloor := fs.Bool(release.RootfsFloorOverrideFlag, false, release.RootfsFloorOverrideUsage)
+	allowBelowRegionalFloor := fs.Bool(release.RegionalFloorOverrideFlag, false, release.RegionalFloorOverrideUsage)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *file != "" && *version == "" {
@@ -346,6 +347,9 @@ func runSystemUpdate(args []string) {
 	in := map[string]any{"channel": *channel, "spread": *spread}
 	if *allowBelowRootfsFloor {
 		in["allow_below_rootfs_floor"] = true
+	}
+	if *allowBelowRegionalFloor {
+		in["allow_below_regional_floor"] = true
 	}
 	if *version != "" {
 		in["version"] = *version
@@ -574,6 +578,7 @@ func runSystemRollback(args []string) {
 	channel := fs.String("channel", "", "canary or stable (required)")
 	yes := fs.Bool("yes", false, "do not ask")
 	allowBelowRootfsFloor := fs.Bool(release.RootfsFloorOverrideFlag, false, release.RootfsFloorOverrideUsage)
+	allowBelowRegionalFloor := fs.Bool(release.RegionalFloorOverrideFlag, false, release.RegionalFloorOverrideUsage)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *channel == "" {
@@ -591,6 +596,9 @@ func runSystemRollback(args []string) {
 	in := map[string]any{"channel": *channel}
 	if *allowBelowRootfsFloor {
 		in["allow_below_rootfs_floor"] = true
+	}
+	if *allowBelowRegionalFloor {
+		in["allow_below_regional_floor"] = true
 	}
 	st, body, err := sess.postJSON(context.Background(), "/api/cli/system/rollback", in)
 	if err != nil {

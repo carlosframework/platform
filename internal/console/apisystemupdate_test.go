@@ -614,3 +614,89 @@ func TestSystemDoorsRefuseBelowTheRootfsFloor(t *testing.T) {
 		t.Fatalf("rollback below the floor with the override = %d %v", st, out)
 	}
 }
+
+// `carlos system update` and `carlos system rollback` refuse to move a
+// channel at the regional floor below it while a regional claim exists,
+// without --allow-below-regional-floor (#447 W7): a named version at the
+// door, the latest release inside the job, both before anything is
+// reserved or written; the rootfs override does not stand in for it; the
+// override goes through and is signed onto that pointer only.
+func TestSystemDoorsRefuseBelowTheRegionalFloor(t *testing.T) {
+	fx := newConsoleFixture(t)
+	systemFeed(t, fx, map[string][]byte{"carlos-linux-arm64": []byte("ELF arm64")})
+	seedBox(t, fx, "ie", "linux-arm64", "canary", "v0.31.0")
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-regional-floor")
+	ctx := context.Background()
+	sg := release.RootSigner(fx.priv)
+	rel := func(v string) release.SystemRelease {
+		return release.SystemRelease{Version: v, Artifacts: map[string]release.SystemArtifact{"linux-arm64": {Key: release.SystemArtifactKey(v, "linux-arm64"), SHA256: strings.Repeat("a", 64)}}}
+	}
+	for _, v := range []string{"v0.30.0", "v0.31.0"} {
+		if _, err := release.PromoteSystem(ctx, fx.rel, sg, "router", "canary", rel(v), release.SystemPromoteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+	putRegionalClaim(t, fx.rel, "shop.example.com", "acct", "shop", rdHomeHost, false, false)
+	want := "canary runs v0.31.0. this deployment has a regional domain, so it must run v0.31.0 or later. %s is not one. to move the channel there anyway, pass --allow-below-regional-floor"
+	pointer := func() *release.SystemPointer {
+		p, _, err := release.GetSystemPointer(ctx, fx.rel, fx.pub, "router", "canary")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	st, out := postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "version": "v0.30.2"}, owner)
+	if st != http.StatusConflict || str(t, out, "error") != fmt.Sprintf(want, "v0.30.2") {
+		t.Fatalf("update to a named v0.30.2 = %d %v", st, out)
+	}
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]any{"channel": "canary"}, owner)
+	if st != http.StatusConflict || str(t, out, "error") != fmt.Sprintf(want, "v0.30.0") {
+		t.Fatalf("rollback to v0.30.0 = %d %v", st, out)
+	}
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]any{"channel": "canary", "allow_below_rootfs_floor": true}, owner)
+	if st != http.StatusConflict || str(t, out, "error") != fmt.Sprintf(want, "v0.30.0") {
+		t.Fatalf("rollback to v0.30.0 with the rootfs override = %d %v", st, out)
+	}
+	// The latest public release (v0.18.0) is below the rootfs floor too: the
+	// rootfs override clears that floor and meets this one.
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "spread": "0s", "allow_below_rootfs_floor": true}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("update to the latest = %d %v", st, out)
+	}
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != fmt.Sprintf(want, "v0.18.0") {
+		t.Fatalf("the latest (v0.18.0) job = %v", job)
+	}
+	if p := pointer(); p.Current.Version != "v0.31.0" {
+		t.Fatalf("a refused promotion moved the pointer to %s", p.Current.Version)
+	}
+
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/update", map[string]any{"channel": "canary", "spread": "0s", "allow_below_rootfs_floor": true, "allow_below_regional_floor": true}, owner)
+	if st != http.StatusOK {
+		t.Fatalf("update with both overrides = %d %v", st, out)
+	}
+	if job := waitJob(t, fx, owner, str(t, out, "job")); job["error"] != "" {
+		t.Fatalf("the overrides' job failed: %v", job)
+	}
+	if p := pointer(); p.Current.Version != "v0.18.0" || !p.AllowBelowRegionalFloor || !p.AllowBelowRootfsFloor {
+		t.Fatalf("the overrides' pointer = %+v", p)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	// Below the floor now: a rollback to v0.31.0 needs no override, and the
+	// pointer it writes carries none.
+	if st, out := postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]any{"channel": "canary"}, owner); st != http.StatusOK {
+		t.Fatalf("rollback to v0.31.0 = %d %v", st, out)
+	}
+	if p := pointer(); p.Current.Version != "v0.31.0" || p.AllowBelowRegionalFloor {
+		t.Fatalf("the rollback's pointer = %+v", p)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]any{"channel": "canary", "allow_below_regional_floor": true}, owner)
+	if st != http.StatusOK || str(t, out, "version") != "v0.30.0" {
+		t.Fatalf("rollback below the floor with the override = %d %v", st, out)
+	}
+	if p := pointer(); !p.AllowBelowRegionalFloor {
+		t.Fatalf("the override's rollback pointer = %+v", p)
+	}
+}

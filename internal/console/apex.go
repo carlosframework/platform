@@ -39,11 +39,14 @@ func (s *Server) apexHost(sqid, app string) string {
 // apexHold is who already holds an apex: the app a route or an instance
 // record belongs to — "" for a route that names no app (a status page, a bare
 // proxy, anything hand-added) — whether that app is in the trash, and the
-// account a route says it serves when that is not the apex's own.
+// account a route says it serves when that is not the apex's own. Regional
+// is set for a regional claim (#447) of the asking account, whichever app
+// holds it: a regional name is never an instance's hostname.
 type apexHold struct {
 	Holder       string
 	Trashed      bool
 	OtherAccount string
+	Regional     bool
 }
 
 // apexErr says which store an apexHolder failure came from, so a door can
@@ -189,7 +192,10 @@ func (s *Server) hostHolder(ctx context.Context, acct *Account, host, own string
 // there is no claim or it is own's. A claim of another account comes back
 // with only OtherAccount set and no Holder: domains.ErrHostUnavailable is
 // deliberately neutral about who owns a hostname, and this door must not be a
-// way round that. Anything but "no such claim" is an error: it fails closed.
+// way round that. A regional claim of acct (#447, spec §6.3) comes back as
+// Regional whatever own is, the claim's own app included: no real route of
+// a regional name is minted. Anything but "no such claim" is an error: it
+// fails closed.
 func (s *Server) hostClaimHolder(ctx context.Context, acct *Account, host, own string) (*apexHold, error) {
 	if s.cfg.Releases == nil {
 		return nil, nil
@@ -204,17 +210,47 @@ func (s *Server) hostClaimHolder(ctx context.Context, acct *Account, host, own s
 	switch {
 	case c.Account != acct.Sqid:
 		return &apexHold{OtherAccount: c.Account}, nil
+	case c.Regional():
+		return &apexHold{Regional: true}, nil
 	case c.App != own:
 		return &apexHold{Holder: c.App}, nil
 	}
 	return nil, nil
 }
 
+// regionalClaimHold is the instance create's recheck under the hostname
+// exclusion (#447, spec §6.3): host's claim, read once. It is nil when there
+// is no claim or the claim is not regional; &apexHold{OtherAccount} for
+// another account's regional claim, so the refusal is as neutral as
+// hostClaimHolder's; &apexHold{Regional: true} for this account's. A read
+// error is returned: the caller fails closed.
+func (s *Server) regionalClaimHold(ctx context.Context, acct, host string) (*apexHold, error) {
+	if s.cfg.Releases == nil {
+		return nil, nil
+	}
+	c, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case !c.Regional():
+		return nil, nil
+	case c.Account != acct:
+		return &apexHold{OtherAccount: c.Account}, nil
+	}
+	return &apexHold{Regional: true}, nil
+}
+
 // claimHeldSentence is hostHeldSentence for a hostname claim. A claim of
 // another account is refused without saying whose or that it is a claim.
+// A regional claim of this account is RD-27.
 func claimHeldSentence(host string, hold *apexHold) string {
-	if hold.OtherAccount != "" {
+	switch {
+	case hold.OtherAccount != "":
 		return hostHeldSentence(host, nil)
+	case hold.Regional:
+		return host + " is a regional domain, so it cannot also be an instance's hostname. choose another name."
 	}
 	return hostHeldSentence(host, hold)
 }

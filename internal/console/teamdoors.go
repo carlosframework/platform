@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/domains"
@@ -88,11 +89,19 @@ func (s *Server) cliScopedRoute(pattern string, allow svcrole.Set, target scopeT
 			if !ok {
 				return
 			}
+			if h := teamScopedHook.Load(); h != nil {
+				(*h)(r)
+			}
 			r = r.WithContext(context.WithValue(r.Context(), teamKey{}, tv))
 		}
 		h(w, r)
 	}))
 }
+
+// teamScopedHook, when set, runs after a team request passes its scope
+// step and before the handler. A TEST SEAM: the stale-authorization races
+// (#447), where the target changes between the two.
+var teamScopedHook atomic.Pointer[func(r *http.Request)]
 
 // teamKey is the context key the scoped registration stashes the team's
 // view under. Unexported, so nothing outside this package can forge one.
@@ -226,19 +235,45 @@ func (tv *teamView) inScopeHost(ctx context.Context, s *Server, host string) (*p
 // account's and app's, with a non-empty Route that is an instance in
 // scope. A claim with Route == "" (a first-route or static claim) is out of
 // scope by definition (§3), so the alias door can never retire a record.
+// A regional claim (#447, spec §6.4) is out of scope too, whichever of its
+// bound hosts is in scope: it serves the app in every region at once.
 func (tv *teamView) inScopeClaim(ctx context.Context, s *Server, host string) (*domains.Claim, bool, error) {
-	c, err := domains.GetClaim(ctx, s.cfg.Releases, host)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, false, err
+	c, _, ok, err := tv.inScopeClaimAt(ctx, s, host)
+	return c, ok, err
+}
+
+// inScopeClaimAt is inScopeClaim with the ETag of the revision it judged,
+// so a writer can act on exactly that revision (the team detach deletes
+// only it, #447).
+func (tv *teamView) inScopeClaimAt(ctx context.Context, s *Server, host string) (*domains.Claim, string, bool, error) {
+	c, etag, err := domains.GetClaimETag(ctx, s.cfg.Releases, host)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", false, nil
 	}
-	if err != nil || c == nil || c.Account != tv.acct.Sqid || c.App != tv.app || c.Route == "" || c.Instances {
-		return nil, false, nil
+	if err != nil {
+		return nil, "", false, err
+	}
+	ok, err := tv.claimInScope(ctx, s, c)
+	if err != nil || !ok {
+		return nil, "", false, err
+	}
+	return c, etag, true, nil
+}
+
+// claimInScope is inScopeClaim's rule applied to a claim already read. The
+// scope step judges the claim it reads before the handler runs; a handler
+// that reads the claim again judges what it read here before answering
+// with it, so the revision a team sees is the revision that was authorized
+// (#447: a claim can turn regional in between).
+func (tv *teamView) claimInScope(ctx context.Context, s *Server, c *domains.Claim) (bool, error) {
+	if c == nil || c.Account != tv.acct.Sqid || c.App != tv.app || c.Route == "" || c.Instances || c.Regional() {
+		return false, nil
 	}
 	_, ok, err := tv.inScopeHost(ctx, s, c.Route)
 	if err != nil || !ok {
-		return nil, false, err
+		return false, err
 	}
-	return c, true, nil
+	return true, nil
 }
 
 // teamInScope is THE deciding function (§4): for a team principal at a

@@ -36,6 +36,14 @@ type SystemPointer struct {
 	// flag is signed so a held activation's override can be compared with a
 	// retry's. Boxes do not read it. Every later write starts without it.
 	AllowBelowRootfsFloor bool `json:"allow_below_rootfs_floor,omitempty"`
+	// AllowBelowRegionalFloor records that THIS write moved the channel
+	// below RegionalDomainsFloor while a regional claim existed, on the
+	// operator's override (`carlos system update` or `rollback`
+	// --allow-below-regional-floor, #447 W7), the same way: judged by the
+	// console (console/regionalfloor.go), signed so a held activation's
+	// override can be compared with a retry's, never read by boxes, and
+	// absent from every later write.
+	AllowBelowRegionalFloor bool `json:"allow_below_regional_floor,omitempty"`
 }
 
 // SystemRelease is everything a box needs to install one version. It travels
@@ -261,6 +269,9 @@ type SystemPromoteOptions struct {
 	// part of an activation request's identity and is signed onto the
 	// pointer (SystemPointer.AllowBelowRootfsFloor).
 	AllowBelowRootfsFloor bool
+	// AllowBelowRegionalFloor is the operator's regional floor override,
+	// carried the same way (SystemPointer.AllowBelowRegionalFloor).
+	AllowBelowRegionalFloor bool
 }
 
 // PromoteSystem writes the pointer for one channel, CAS-guarded. The
@@ -305,7 +316,7 @@ func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, 
 		old = nil
 	}
 	next := &SystemPointer{ActivationID: id, Component: component, Channel: channel, Current: rel, Spread: o.Spread.String(),
-		AllowBelowRootfsFloor: o.AllowBelowRootfsFloor}
+		AllowBelowRootfsFloor: o.AllowBelowRootfsFloor, AllowBelowRegionalFloor: o.AllowBelowRegionalFloor}
 	if rel.ReleasedAt.IsZero() {
 		next.Current.ReleasedAt = time.Now().UTC().Truncate(time.Second)
 	}
@@ -343,8 +354,8 @@ func RollbackSystem(ctx context.Context, s Store, sg Signer, component, channel 
 	return PublishSystemPublication(ctx, s, sg.verifyPub(), prepared)
 }
 
-// PrepareSystemRollback takes the actor and the rootfs floor override from
-// o; the rollback keeps the old pointer's spread.
+// PrepareSystemRollback takes the actor and the rootfs and regional floor
+// overrides from o; the rollback keeps the old pointer's spread.
 func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, channel string, o SystemPromoteOptions, id string, expectedETag ...string) (SystemPublication, error) {
 	key := SystemPointerKey(component, channel)
 	body, etag, err := s.Get(ctx, key)
@@ -364,8 +375,9 @@ func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, c
 	next := &SystemPointer{ActivationID: id,
 		Component: component, Channel: channel,
 		Current: old.History[0], History: old.History[1:], Spread: old.Spread,
-		Audit:                 prependCapped(Promotion{Version: old.History[0].Version, From: old.Current.Version, To: channel, Actor: o.Actor, At: time.Now().UTC()}, old.Audit, auditMax),
-		AllowBelowRootfsFloor: o.AllowBelowRootfsFloor,
+		Audit:                   prependCapped(Promotion{Version: old.History[0].Version, From: old.Current.Version, To: channel, Actor: o.Actor, At: time.Now().UTC()}, old.Audit, auditMax),
+		AllowBelowRootfsFloor:   o.AllowBelowRootfsFloor,
+		AllowBelowRegionalFloor: o.AllowBelowRegionalFloor,
 	}
 	wrapper, err := signSystemPointer(sg, next)
 	if err != nil {

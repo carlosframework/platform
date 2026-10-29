@@ -326,3 +326,34 @@ func TestCollectBoxCarriesSizeCommitted(t *testing.T) {
 		t.Fatalf("snapshot with no figure carries the key: %s", got)
 	}
 }
+
+// TestCollectBoxCarriesAliasesRead (#447, ruling 5a): a heartbeat says
+// whether the box's alias read succeeded this tick, because nil Aliases is
+// both "no rows" and "the read failed". AliasesRead alone attaches the
+// metrics block, so a box with no alias rows still says it read them; false
+// omits the key.
+func TestCollectBoxCarriesAliasesRead(t *testing.T) {
+	at := time.Date(2026, 10, 29, 9, 0, 0, 0, time.UTC)
+	b := CollectBox(nil, Probes{AliasesRead: true}, at)
+	if b.Metrics == nil || !b.Metrics.AliasesRead {
+		t.Fatalf("metrics = %+v, want aliases_read", b.Metrics)
+	}
+	out, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"metrics":{"aliases_read":true}`) {
+		t.Fatalf("json lacks the aliases_read-only metrics block: %s", out)
+	}
+	off := CollectBox(nil, Probes{Release: "v1"}, at)
+	out, err = json.Marshal(off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.Metrics == nil || off.Metrics.AliasesRead || strings.Contains(string(out), "aliases_read") {
+		t.Fatalf("a failed read published aliases_read: %s", out)
+	}
+	if none := CollectBox(nil, Probes{}, at); none.Metrics != nil {
+		t.Fatalf("an all-unknown Probes attached metrics: %+v", none.Metrics)
+	}
+}

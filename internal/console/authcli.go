@@ -864,6 +864,15 @@ func (s *Server) registerCLIRoutes() {
 	// discloses strictly less (one hostname the caller already owns), so it
 	// cannot need a role the list does not.
 	s.cliScopedRoute("GET /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainHost, s.handleAPIDomainGet)
+	// The placements read (#447, apiplacements.go): which boxes serve the
+	// claim's target, where, and whether it is ready. The per-host read's
+	// roles and team scope exactly; it discloses no more about the claim.
+	s.cliScopedRoute("GET /api/cli/apps/{account}/{app}/domains/{host}/placements", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainHost, s.handleAPIDomainPlacementsGet)
+	// The placements write (#447, spec §6.2): the only way into regional
+	// mode. A person's act and no service role's: it fixes where a name is
+	// served in every region and its capabilities for the claim's life, and
+	// a team credential (no team set here) cannot reach it either.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/domains/{host}/placements", svcrole.Set{}, s.handleAPIDomainPlacementsPut)
 	s.cliScopedRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainBody, s.handleAPIDomainAttach)
 	s.cliScopedRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainHost, s.handleAPIDomainDetach)
 	// The prefix-map publish (path-based routing): replace the WHOLE map of
