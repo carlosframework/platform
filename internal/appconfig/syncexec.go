@@ -711,18 +711,39 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 	// the app's own supervisor has stopped reading it) because carlos has
 	// no way to know when that is.
 	for _, rt := range routes {
-		if !execAddrCandidate(rt) || !o.kept(rt) {
+		if !o.kept(rt) {
 			continue
 		}
-		c := checkOptedIn(release.RouteAccount(rt), rt.App, rt.Environment)
-		if c.v || !c.known {
-			continue
+		switch {
+		case execAddrCandidate(rt):
+			c := checkOptedIn(release.RouteAccount(rt), rt.App, rt.Environment)
+			if c.v || !c.known {
+				continue
+			}
+			path := ConfigEnvPath(dataDir, rt)
+			if _, err := os.Stat(path); err != nil {
+				continue // nothing was ever staged for this route: nothing to warn about
+			}
+			fmt.Printf("  %s: exec_delivery is off (or was never set) but %s still exists from an earlier opt-in — it holds DECRYPTED secrets and carlos will never update or remove it while this app stays un-opted-in; delete it by hand once the app's own supervisor has stopped reading it\n", rt.Host, path)
+		case stampedForDelivery(rt):
+			// A route can gain a unit stamp AFTER exec delivery already
+			// staged this file (the test above this comment's home,
+			// TestSyncExecLeavesAStampedRoutesOldFileAlone, does exactly
+			// that): execAddrCandidate excludes it the moment it is
+			// stamped, so the opt-out branch above never sees it again and
+			// stays silent forever. The same "frozen, not updated" fact is
+			// true here and deserves the same one-line-per-pass notice.
+			// What this line does NOT claim is that nothing reads the file:
+			// a unit still loading it is exactly what the root pass's
+			// unmanaged-file guard refuses (unitsync.go, planStamped), and
+			// the stamp alone is no evidence the unit moved off it (review
+			// round 1 P2-7).
+			path := ConfigEnvPath(dataDir, rt)
+			if _, err := os.Stat(path); err != nil {
+				continue // nothing was ever staged for this route: nothing to warn about
+			}
+			fmt.Printf("  %s: %s was written by exec delivery before this route named its unit; exec delivery has stopped updating it and carlos will never remove it. Check what still reads it before deleting it\n", rt.Host, path)
 		}
-		path := ConfigEnvPath(dataDir, rt)
-		if _, err := os.Stat(path); err != nil {
-			continue // nothing was ever staged for this route: nothing to warn about
-		}
-		fmt.Printf("  %s: exec_delivery is off (or was never set) but %s still exists from an earlier opt-in — it holds DECRYPTED secrets and carlos will never update or remove it while this app stays un-opted-in; delete it by hand once the app's own supervisor has stopped reading it\n", rt.Host, path)
 	}
 	// An empty route list is never authority to delete anything —
 	// registry.Open silently creates an empty database on a wrong path or
@@ -844,10 +865,18 @@ func WithHostOutcome(outcome func(host string, done bool)) SyncOption {
 // StartWorker's spawn. Every other clause is untouched: a sidecar row is
 // still excluded by Platform, a non-ready Status, or Backing ==
 // BackingUnit, same as an instance would be.
+//
+// A STAMPED route (rt.Unit != "") belongs to the root pass too, whatever
+// its backing: see stamped.go and spec
+// 2026-09-07-named-unit-config-delivery-design.md §3.1. Excluding it here
+// removes it from execSyncable, execAddrCandidate, execSidecarCandidate,
+// ExecConfigApps, the exec fingerprint and AwaitingRestart's delivered-to
+// set at once.
 func execRouteBase(rt registry.Route) bool {
 	return (rt.Kind == "instance" || rt.IsSidecar()) && rt.App != "" && !rt.Platform &&
 		(rt.Status == "" || rt.Status == "ready") &&
-		rt.Backing != registry.BackingUnit
+		rt.Backing != registry.BackingUnit &&
+		rt.Unit == ""
 }
 
 // execSyncable: lifecycle-managed instances the ACTIVATOR spawns — and
@@ -1030,25 +1059,81 @@ type RestartHost struct {
 	Unit string
 }
 
-// RestartPending is what a config write left behind on ONE box: files that
-// landed for processes carlos does not own, and therefore does not restart.
-//
-// Unresolved is the honest half and the reason this is not a plain
-// []string. A route whose exec_delivery could not be resolved this call —
-// its bundle unreadable, or the bundle it is bound to missing outright —
-// is a route nothing can say "delivered" or "not delivered" about. Dropping
-// it silently would commit the very conflation this notice exists to end:
-// "nothing needs a restart" and "I could not tell" rendered identically is
-// how discussion #16 got filed in the first place.
-type RestartPending struct {
-	Hosts      []RestartHost
-	Unresolved []string
+// BlockedHost is a stamped route the root pass will refuse for a reason
+// knowable from the registry alone (spec §3.4, codex R2-6): the shape
+// rail, the name rail, the hostname rail or the one-route-per-unit rule.
+// The systemd-side refusals (alias, load state, the EnvironmentFiles
+// verification) are not knowable at the door and are not claimed here.
+type BlockedHost struct {
+	Host   string
+	Reason string
 }
 
-// Empty reports whether there is nothing to say — no host delivered to and
-// none unresolved. The renderers' one test, so "say nothing" is one
-// judgement rather than four.
-func (r RestartPending) Empty() bool { return len(r.Hosts) == 0 && len(r.Unresolved) == 0 }
+// RestartPending is what a config write left behind on ONE box.
+//
+// Hosts: files that landed for processes carlos does not own, and
+// therefore does not restart. Unresolved: routes nothing can say
+// "delivered" or "not delivered" about. Undelivered: routes this write
+// reached that no pass delivers a file to (an un-opted addr route with no
+// stamp). Blocked: stamped routes the root pass will refuse. Each is its
+// own list because the honest sentence differs, and "could not tell" is
+// never rendered as any of the others.
+type RestartPending struct {
+	Hosts       []RestartHost
+	Unresolved  []string
+	Undelivered []string
+	Blocked     []BlockedHost
+}
+
+// Empty reports whether there is nothing to say. The renderers' one test.
+func (r RestartPending) Empty() bool {
+	return len(r.Hosts) == 0 && len(r.Unresolved) == 0 && len(r.Undelivered) == 0 && len(r.Blocked) == 0
+}
+
+// BlockedStamps applies the door-side rails to the stamped routes of
+// (acct, app) in routes, the routes planStamped would deliver
+// (stampedForDelivery, the one classification for delivery and its
+// notices; review round 1 P2-4). Uniqueness is checked against the FULL
+// list regardless of envName, so a route of another account or another
+// environment still blocks this one's unit — but only this account's
+// hosts are returned, no other account's host is named in a reason, and
+// (spec §3.4: "the same environment and account narrowing applies as for
+// Hosts") only routes bound to envName ("" = every route of the app) are
+// returned, so a write to one environment does not report a blocked route
+// it never reached. Owned-environment reachability is AwaitingRestart's
+// (it needs the bundle), which is why the notice applies it before taking
+// a host from here.
+func BlockedStamps(routes []registry.Route, acct, app, envName string) []BlockedHost {
+	byUnit := map[string]int{}
+	for _, rt := range routes {
+		if stampedForDelivery(rt) && StampShape(rt) == nil && DeliverableUnitName(rt.Unit) == nil && BareHostname(rt.Host) {
+			byUnit[rt.Unit]++
+		}
+	}
+	var out []BlockedHost
+	for _, rt := range routes {
+		if !stampedForDelivery(rt) || rt.App != app || release.RouteAccount(rt) != acct {
+			continue
+		}
+		if envName != "" && rt.Environment != envName {
+			continue
+		}
+		// Fixed strings per rail, never an error's text (spec §3.4): Reason
+		// is rendered to a person by the CLI.
+		switch {
+		case stampShapeReason(rt) != "":
+			out = append(out, BlockedHost{rt.Host, stampShapeReason(rt)})
+		case unitNameReason(rt.Unit) != "":
+			out = append(out, BlockedHost{rt.Host, unitNameReason(rt.Unit)})
+		case !BareHostname(rt.Host):
+			out = append(out, BlockedHost{rt.Host, HostRailReason(rt.Host)})
+		case byUnit[rt.Unit] > 1:
+			out = append(out, BlockedHost{rt.Host, fmt.Sprintf("two or more routes on this box name %s; one unit takes one route's config", rt.Unit)})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
+	return out
+}
 
 // AwaitingRestart answers, for a config write to app's envName bundle
 // ("" = the default), which of this box's routes were handed a file that
@@ -1077,6 +1162,14 @@ func (r RestartPending) Empty() bool { return len(r.Hosts) == 0 && len(r.Unresol
 // short list read as a complete one.
 func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Route, acct, app, envName string, keys []string) RestartPending {
 	var out RestartPending
+	// The door-side rails over the full box list; a blocked host is
+	// reported only once the loop below has established that this write
+	// reaches it (environment narrowing, and an owned environment's
+	// standalone boundary; review round 1 P2-5).
+	blocked := map[string]string{}
+	for _, b := range BlockedStamps(routes, acct, app, envName) {
+		blocked[b.Host] = b.Reason
+	}
 	// The instance layer, through the same loader the sweeps use, so this
 	// notice and the pass that writes the files agree about what sits above
 	// a bundle. One listing for the app, then a Get per route that has an
@@ -1114,7 +1207,8 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 		return e
 	}
 	for _, rt := range routes {
-		if !execAddrCandidate(rt) || rt.App != app || release.RouteAccount(rt) != acct {
+		stamped := stampedForDelivery(rt)
+		if (!execAddrCandidate(rt) && !stamped) || rt.App != app || release.RouteAccount(rt) != acct {
 			continue
 		}
 		// Which routes a write REACHES. A named bundle is read by the
@@ -1129,6 +1223,26 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 		def := loadDefault
 		if rt.Environment != "" {
 			eb = loadEnv(rt.Environment)
+			// An OWNED environment is standalone (team-scoped credentials
+			// §3): a default-bundle write reaches none of its routes, and
+			// its opt-in never inherits the default bundle's. Decided
+			// before the blocked notice, which is about routes the write
+			// reaches; a bundle that cannot be read decides nothing here.
+			if eb.err == nil && eb.found && eb.m.Owned() {
+				if envName == "" {
+					continue
+				}
+				def = standaloneDefault
+			}
+		}
+		// Blocked is decided before bundle resolution (spec §3.4): a route
+		// the root pass will refuse is reported as blocked, not as healthy
+		// and not as unresolved.
+		if reason, bad := blocked[rt.Host]; bad {
+			out.Blocked = append(out.Blocked, BlockedHost{Host: rt.Host, Reason: reason})
+			continue
+		}
+		if rt.Environment != "" {
 			if eb.err != nil {
 				out.Unresolved = append(out.Unresolved, rt.Host)
 				continue
@@ -1142,25 +1256,41 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 				out.Unresolved = append(out.Unresolved, rt.Host)
 				continue
 			}
-			// An OWNED environment is standalone (team-scoped credentials
-			// §3): a default-bundle write reaches none of its routes, and
-			// its opt-in never inherits the default bundle's.
-			if eb.m.Owned() {
-				if envName == "" {
-					continue
-				}
-				def = standaloneDefault
-			}
 		}
 		v, err := resolveExecDelivery(eb.m, eb.found, def)
 		if err != nil {
 			out.Unresolved = append(out.Unresolved, rt.Host)
 			continue
 		}
-		// Not opted in — including the Unknown case, which decides "off"
-		// — means no file was ever written for this route, by this write
-		// or any other. Nothing to say.
+		// A stamped route is delivered and restarted by the root pass within
+		// seconds of this write; it has nothing to be told about unless a
+		// layer it is rendered from would not resolve. The bundles were
+		// checked above; the instance overlay is checked here, because the
+		// root pass loads it for a stamped route and refuses delivery when
+		// it will not read (sync.go; review round 1 P2-6).
+		if stamped {
+			// The default bundle is required by delivery whatever the
+			// exec-delivery opt-in says (round 2 P2-5: resolveExecDelivery
+			// returns before reading it when the environment sets
+			// exec_delivery explicitly); only an owned environment stands
+			// alone without it.
+			if def != nil && !(eb.found && eb.m != nil && eb.m.Owned()) {
+				if _, _, defErr := loadDefault(); defErr != nil {
+					out.Unresolved = append(out.Unresolved, rt.Host)
+					continue
+				}
+			}
+			if _, _, instErr := overlayFor(acct, app, rt.Host); instErr != nil {
+				out.Unresolved = append(out.Unresolved, rt.Host)
+			}
+			continue
+		}
+		// Not opted in — including the Unknown case, which decides "off" —
+		// means no pass delivers a file to this route: this write reached
+		// nothing here. Say so (spec §3.4, codex R1-9: "this write", not
+		// "no file" — an opted-out route may hold a file from before).
 		if !v.On {
+			out.Undelivered = append(out.Undelivered, rt.Host)
 			continue
 		}
 		// The shadowing test, and the reason keys is a parameter: where every
@@ -1197,7 +1327,9 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 	// across passes, where registry order is not. Same discipline as
 	// ExecConfigApps'.
 	sort.Slice(out.Hosts, func(i, j int) bool { return out.Hosts[i].Host < out.Hosts[j].Host })
+	sort.Slice(out.Blocked, func(i, j int) bool { return out.Blocked[i].Host < out.Blocked[j].Host })
 	sort.Strings(out.Unresolved)
+	sort.Strings(out.Undelivered)
 	return out
 }
 

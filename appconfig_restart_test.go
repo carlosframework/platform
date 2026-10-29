@@ -140,3 +140,38 @@ func TestRestartFromAPIPreservesNil(t *testing.T) {
 		t.Fatalf("hosts = %+v, want the unit carried through", got.pending.Hosts)
 	}
 }
+
+func TestRestartFromAPICarriesUndeliveredAndBlocked(t *testing.T) {
+	got := restartFromAPI(&apiConfigRestart{Known: true,
+		Undelivered: []string{"plain.example.com"},
+		Blocked:     []apiConfigBlockedHost{{Host: "a.example.com", Reason: "two or more routes on this box name shared.service"}},
+	})
+	if !got.known || len(got.pending.Undelivered) != 1 || len(got.pending.Blocked) != 1 ||
+		got.pending.Blocked[0].Reason == "" {
+		t.Fatalf("restartFromAPI = %+v", got)
+	}
+}
+
+func TestPrintRestartNoticeUndeliveredAndBlocked(t *testing.T) {
+	var b bytes.Buffer
+	printRestartNotice(&b, "relay", &restartAnswer{known: true, pending: appconfig.RestartPending{
+		Undelivered: []string{"plain.example.com"},
+		Blocked:     []appconfig.BlockedHost{{Host: "a.example.com", Reason: "two or more routes on this box name shared.service; one unit takes one route's config"}},
+	}})
+	out := b.String()
+	for _, want := range []string{"note:", "did not reach plain.example.com", "carlos route --unit", "exec-delivery --app relay file",
+		"blocked", "a.example.com", "shared.service", restartCopyScope} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestPrintRestartNoticeStillRendersAnOldConsolesUnitRemedy(t *testing.T) {
+	var b bytes.Buffer
+	printRestartNotice(&b, "relay", restartFromAPI(&apiConfigRestart{Known: true,
+		Hosts: []apiConfigRestartHost{{Host: "console.example.com", Unit: "console.service"}}}))
+	if !strings.Contains(b.String(), "carlos restart --app relay cycles console.service") {
+		t.Fatalf("old-console unit remedy lost:\n%s", b.String())
+	}
+}

@@ -76,8 +76,12 @@ func ConfigRouteFingerprints(routes []registry.Route) (exec, unit string) {
 		if execSyncable(rt) || execAddrCandidate(rt) {
 			execRows = append(execRows, row)
 		}
-		if syncable(rt) && rt.Backing == registry.BackingUnit {
-			unitRows = append(unitRows, row)
+		if unitDelivered(rt) {
+			// Unit is part of the unit row (spec §3.5): a re-stamp to a
+			// different unit changes which drop-in the route belongs in
+			// without changing the env file's bytes, and this digest is
+			// what turns that registry change into a root pass request.
+			unitRows = append(unitRows, row+"|"+rt.Unit)
 		}
 	}
 	return digestRows(execRows), digestRows(unitRows)

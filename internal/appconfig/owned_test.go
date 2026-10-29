@@ -111,8 +111,11 @@ func TestAwaitingRestartOwnedEnvironmentInheritsNothing(t *testing.T) {
 		{Host: "one.docs.example", Kind: "instance", App: "docs", Account: "bab", Status: "ready", Addr: "127.0.0.1:8080", Environment: "team"},
 	}
 	// The app opted in, the owned bundle did not: no file is written for
-	// its route, so nothing is pending for it on any write.
-	if got := AwaitingRestart(ctx, s, routes, "bab", "docs", "team", []string{"TEAM_ONLY"}); !got.Empty() {
+	// its route, so no host is pending a restart on any write. The write
+	// still reached a route no pass delivers to, which is what Undelivered
+	// says (named-unit config delivery design §3.4).
+	if got := AwaitingRestart(ctx, s, routes, "bab", "docs", "team", []string{"TEAM_ONLY"}); len(got.Hosts) != 0 || len(got.Unresolved) != 0 || len(got.Blocked) != 0 ||
+		len(got.Undelivered) != 1 || got.Undelivered[0] != "one.docs.example" {
 		t.Fatalf("an owned bundle inherited the app's exec_delivery: %+v", got)
 	}
 	// The owned bundle's OWN opt-in counts, and then only its own writes

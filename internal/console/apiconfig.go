@@ -567,11 +567,23 @@ type apiConfigRestart struct {
 	// Unresolved got neither a yes nor a no: their bundle would not read,
 	// or the bundle they are bound to is missing.
 	Unresolved []string `json:"unresolved,omitempty"`
+	// Undelivered: routes this write reached that no pass delivers to.
+	// Blocked: stamped routes the root pass will refuse, with the reason.
+	// Both omitted when empty so an older CLI sees exactly what it saw.
+	Undelivered []string               `json:"undelivered,omitempty"`
+	Blocked     []apiConfigBlockedHost `json:"blocked,omitempty"`
 }
 
 type apiConfigRestartHost struct {
 	Host string `json:"host"`
 	Unit string `json:"unit,omitempty"`
+}
+
+// apiConfigBlockedHost is a stamped route the root pass will refuse, with
+// the door-side reason.
+type apiConfigBlockedHost struct {
+	Host   string `json:"host"`
+	Reason string `json:"reason"`
 }
 
 // configRestartNotice resolves the notice for one config write, or reports
@@ -599,10 +611,18 @@ func (s *Server) configRestartNotice(ctx context.Context, acct, app, envName str
 		log.Printf("console: api config: registry list: %v", err)
 		return apiConfigRestart{}
 	}
-	p := appconfig.AwaitingRestart(ctx, s.cfg.Releases, routes, acct, app, envName, keys)
-	out := apiConfigRestart{Known: true, Unresolved: p.Unresolved}
+	return restartWire(appconfig.AwaitingRestart(ctx, s.cfg.Releases, routes, acct, app, envName, keys))
+}
+
+// restartWire is the wire shape of one RestartPending, Known: this box
+// looked. Pure, so the field-by-field copy is testable without a server.
+func restartWire(p appconfig.RestartPending) apiConfigRestart {
+	out := apiConfigRestart{Known: true, Unresolved: p.Unresolved, Undelivered: p.Undelivered}
 	for _, h := range p.Hosts {
 		out.Hosts = append(out.Hosts, apiConfigRestartHost{Host: h.Host, Unit: h.Unit})
+	}
+	for _, b := range p.Blocked {
+		out.Blocked = append(out.Blocked, apiConfigBlockedHost{Host: b.Host, Reason: b.Reason})
 	}
 	return out
 }

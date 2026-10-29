@@ -52,7 +52,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "help", "-h", "--help":
+	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "named-units", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -107,6 +107,8 @@ func runSystem(args []string) {
 	case "host-env":
 		// host.env from and into the deployment's parameters (§5 step 2).
 		hostenv.RunSystemHostEnv(rest)
+	case "named-units":
+		host.RunSystemNamedUnits(rest)
 	case "db-worker":
 		// The db-read worker (db region forward spec §8.3): systemd starts
 		// it per connection to carlos-dbread.socket. Never run by hand.
@@ -147,6 +149,7 @@ func systemUsage() {
        carlos system legacy-routes assign --name <name> --to <account>/<app>
        carlos system lifetimes cutover [--no-wait]
        carlos system hosts-used status
+       carlos system named-units install <file>
        carlos system box role <box> <default|legacy|platform>
        carlos system box publish-record
        carlos system group role <region> <default|legacy>

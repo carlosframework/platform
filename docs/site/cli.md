@@ -879,6 +879,11 @@ carries on with the old values until its own supervisor restarts it. `set` and
 `unset` say so, naming the routes it applies to, and say when they could not
 work it out rather than staying quiet about it.
 
+A write that reaches a route no pass delivers to says so ("this write did
+not reach <host>"), with the two ways out: name the unit that runs the
+process on the box, or opt the bundle into file delivery. A stamped route
+the root pass will refuse is reported as blocked with the reason.
+
 ### carlos secrets
 
 The same shape as `carlos env`, sealed. `list` prints key names and never
@@ -887,6 +892,11 @@ values.
 ```sh
 carlos secrets set --app hello STRIPE_KEY=sk_live_example
 ```
+
+A write that reaches a route no pass delivers to says so ("this write did
+not reach <host>"), with the two ways out: name the unit that runs the
+process on the box, or opt the bundle into file delivery. A stamped route
+the root pass will refuse is reported as blocked with the reason.
 
 Sealing uses a public key; the private half lives on the box that decrypts
 them and never leaves it, in either mode. `carlos secrets genkey` mints the
@@ -2146,8 +2156,9 @@ carlos add --app hello --socket /run/hello.sock hello.example.com
 `--channel` sets what the route follows, `--kind` picks instance, service or
 static, and `--addr` takes a TCP upstream where the app is not a socket
 tenant. `--unit console.service` names the systemd unit that owns the route's
-process, which is what lets adoption cycle it; leave it off for an ordinary
-exec child.
+process, which is what lets adoption cycle it and the root pass deliver its
+config; it needs `--addr` and neither `--socket` nor `--hibernate`; leave it
+off for an ordinary exec child.
 
 ### carlos remove
 
@@ -2173,6 +2184,32 @@ carlos route --host hello.example.com --channel edge
 `--grant` and `--revoke` change a capability. `--hibernate` lets the route sleep
 when idle. `--backing` and `--unit` are two answers to one question — who owns
 this route's process — so the command will not let you write both.
+
+Naming a unit also hands its config to the root pass: on every config
+write the pass renders the route's bundle to `/etc/carlos/apps/<host>.env`,
+keeps a drop-in under `/etc/systemd/system/<unit>.d/` that makes the box's
+`/etc/carlos/units/<unit>.base.env` (if there is one) and that file the
+unit's only `EnvironmentFile=` sources, reloads systemd and restarts the
+unit. The box delivers only to a unit that `/etc/carlos/named-units.json`
+(a root-owned file written when the box is set up) declares for the route,
+with the route's host, account and app, never from the route row alone:
+
+```json
+{"schema":1,"units":[
+  {"host":"relay.example.com","account":"bab","app":"relay","unit":"relay.service",
+   "addr":"127.0.0.1:8451","health":{"path":"/ready"}}
+]}
+```
+
+Removing a unit's line is what removes its drop-in; changing or removing
+the route only stops delivery. The box's own file for the unit,
+`/etc/carlos/units/<unit>.base.env`, must be plain ASCII `NAME=value`
+lines and `#` comments. A unit that loads any other environment
+file, or a variable named in both the base file and the route's config, is
+refused and the reason is logged on the box until one of them is changed.
+A stamp needs an addr upstream and no hibernation; `--unit` refuses a
+socket or hibernating row, `--hibernate` refuses a stamped one, and
+`--unit -` always clears.
 
 `--replication` picks how often the route's database is copied off the box:
 `stream` syncs on every change, about once a second; `batched` at most every
@@ -2500,6 +2537,22 @@ console executable and its `.prev` recovery image in place.
 image before starting `apply`, `recover`, `edge` or `console`. Once armed,
 the local floor remains enforced independently of `CARLOS_HOST_CLAIM`.
 The member command remains `carlos ops host resolve`.
+
+#### carlos system named-units
+
+`carlos system named-units install <file>` installs the box's declaration
+of named units, `/etc/carlos/named-units.json`, from `<file>`. It runs as
+root only. It checks the file first (schema 1, one JSON document, one line
+per host and per unit, as shown under `carlos route`), then replaces the
+live file in one step while holding the lock the config pass holds, so a
+pass never sees half a change. Provisioning writes the file before the
+agent starts, or runs this command; editing the file by hand while carlos
+runs is not supported, and a pass that sees the file change under it does
+nothing and says so.
+
+```sh
+carlos system named-units install /root/named-units.json
+```
 
 #### carlos system db-worker
 

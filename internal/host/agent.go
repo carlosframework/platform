@@ -5024,11 +5024,16 @@ func openStatusStore(ctx context.Context, getenv func(string) string) (release.S
 // RunAdopt is the `carlos adopt` verb: one immediate adoption pass — the
 // carlos-adopt.timer unit's ExecStart, and an operator's "converge now".
 // Runs as root (see carlos-adopt.service): this is the ONLY place the
-// UNIT-BACKED half of config sync (appconfig.Sync) may run, because it
-// writes /etc/carlos/apps and restarts units — the same filesystem-write
-// shape release staging needs root for, and exactly what the sandboxed
+// UNIT-BACKED half of config sync (appconfig.Sync, which is
+// appconfig.SyncUnits underneath) may run, because it writes
+// /etc/carlos/apps and restarts units — the same filesystem-write shape
+// release staging needs root for, and exactly what the sandboxed
 // carlos-edge.service's in-process adopt loop (ProtectSystem=strict,
-// ReadWritePaths=/data /run/carlos only) cannot do. The EXEC-BACKED half
+// ReadWritePaths=/data /run/carlos only) cannot do. For a route that names
+// its own unit (spec 2026-09-07-named-unit-config-delivery-design.md
+// §3.2), this same pass also writes that unit's drop-in under
+// /etc/systemd/system/<unit>.d/ and runs `daemon-reload` before it
+// restarts anything — root-only for the same reason. The EXEC-BACKED half
 // (appconfig.SyncExec) runs elsewhere, in the agent's in-process
 // configSyncLoop: it needs neither root nor /etc access, because it only
 // ever writes under /data and bounces its own children.
@@ -5219,13 +5224,12 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// cycle. See rootRestartRoute for why the named-unit arm has to exist on
 	// THIS pass.
 	//
-	// Only the RELEASE pass can actually reach that arm. appconfig.Sync skips
-	// every route whose Backing is not BackingUnit before it restarts anything
-	// (an exec-backed route's config is delivered by the agent's in-process
-	// loop instead), and a unit-backed route is exactly what `carlos route
-	// -unit` refuses to stamp — so config sync sees no unit-named route by
-	// construction. It is handed the same callback anyway because there should
-	// be ONE restart dispatch on this pass, not two that could drift.
+	// The release pass reaches that arm for stamped routes. Config sync
+	// does NOT: appconfig.SyncUnits restarts a stamped route's unit itself,
+	// bound to the unit it prepared rather than re-read from the row (spec
+	// 2026-09-07-named-unit-config-delivery-design.md §3.2), and uses this
+	// callback only for carlos-app@ routes. Both still dispatch through
+	// makeRestartRoute's arms for what they hand it.
 	//
 	// settled: D1's settle passing records the build in the healthy history
 	// (D3, proofobserve.go). Root is the process that can hash the unit's
@@ -5276,7 +5280,7 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
 		if err != nil {
 			log.Printf("adopt: config sync disabled: %v", err)
-		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckFunc(ctx, store, "adopt"), claims.Writes); err != nil {
+		} else if err := appconfig.SyncUnits(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckFunc(ctx, store, "adopt"), productionUnitOps(appconfig.DefaultEnvDir), claims.Writes); err != nil {
 			log.Printf("adopt: config sync: %v", err)
 		}
 	}

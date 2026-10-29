@@ -69,7 +69,11 @@ type Callbacks struct {
 	// Unmanaged is the restart a socket route outside Managed gets in
 	// Restart's place. Ignored while Managed is nil.
 	Unmanaged func(host string) error
-	enabled   bool
+	// Units, when set, is the root pass's seam onto systemd (unitsync.go):
+	// the stamped half of Sync runs only with it. Nil skips stamped routes
+	// with a log line, the shape every test of the carlos-app@ half uses.
+	Units   *UnitOps
+	enabled bool
 }
 
 // ErrDeliveredOnWake is a restart callback's answer for an instance that is

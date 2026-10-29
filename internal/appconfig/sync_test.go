@@ -1,9 +1,11 @@
 package appconfig
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -338,17 +340,22 @@ func TestSyncSkipsExecBackedRoutes(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	var restarted []string
-	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
-		restarted = append(restarted, h)
-		return nil
-	}, nil); err != nil {
-		t.Fatalf("Sync: %v", err)
-	}
+	out := captureStdout(t, func() {
+		if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+			restarted = append(restarted, h)
+			return nil
+		}, nil); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+	})
 	if _, err := os.Stat(filepath.Join(envDir, "execshape.example.com.env")); !os.IsNotExist(err) {
 		t.Fatalf("expected no env file for an exec-backed route, stat err = %v", err)
 	}
 	if len(restarted) != 0 {
 		t.Fatalf("restarted = %v, want none", restarted)
+	}
+	if !strings.Contains(out, "execshape.example.com") || !strings.Contains(out, "exec-backed") {
+		t.Fatalf("expected the exec-backed skip line naming the host, got %q", out)
 	}
 }
 
@@ -1130,5 +1137,39 @@ func TestSyncMaterializesEveryRouteOfAMultiRouteApp(t *testing.T) {
 		if string(got) != "LOG_LEVEL=debug\nCARLOS_PURGE=header\n" {
 			t.Fatalf("%s: rendered env = %q, want LOG_LEVEL=debug + CARLOS_PURGE=header", host, got)
 		}
+	}
+}
+
+func TestPrepareAndCommitHostOutcomes(t *testing.T) {
+	envDir := t.TempDir()
+	priv, _, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	rt := registry.Route{Host: "keymail.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready"}
+	m := &Manifest{Vars: map[string]Var{"LOG_LEVEL": {Kind: "env", Value: "debug"}}}
+
+	hr, err := prepareHost(rt, m, false, privKey, envDir)
+	if err != nil || hr == nil || hr.existed || hr.cur != nil || hr.path != filepath.Join(envDir, "keymail.example.com.env") {
+		t.Fatalf("first prepare: %+v, %v", hr, err)
+	}
+	if !commitHost(rt.Host, hr.path, hr.rendered) {
+		t.Fatal("commitHost failed")
+	}
+	hr2, err := prepareHost(rt, m, false, privKey, envDir)
+	if err != nil || hr2 == nil || !hr2.existed || !bytes.Equal(hr2.cur, hr2.rendered) {
+		t.Fatalf("second prepare: %+v, %v", hr2, err)
+	}
+
+	// A non-bare host is a refusal: a nil render with no error, nothing
+	// written.
+	bad := rt
+	bad.Host = "../x"
+	if hr, err := prepareHost(bad, m, false, privKey, envDir); hr != nil || err != nil {
+		t.Fatalf("prepareHost accepted a non-bare hostname: %+v, %v", hr, err)
 	}
 }

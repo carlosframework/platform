@@ -3019,6 +3019,17 @@ type apiConfigRestart struct {
 	Known      bool                   `json:"known"`
 	Hosts      []apiConfigRestartHost `json:"hosts"`
 	Unresolved []string               `json:"unresolved"`
+	// Undelivered and Blocked are additive (spec §3.4): an older console
+	// sends neither and this binary prints nothing for them.
+	Undelivered []string               `json:"undelivered,omitempty"`
+	Blocked     []apiConfigBlockedHost `json:"blocked,omitempty"`
+}
+
+// apiConfigBlockedHost is a stamped route the root pass will refuse, with
+// the door-side reason.
+type apiConfigBlockedHost struct {
+	Host   string `json:"host"`
+	Reason string `json:"reason"`
 }
 
 // apiConfigRestartHost is one delivered-to route. Unit decides which remedy

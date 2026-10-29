@@ -581,7 +581,7 @@ func TestUnitRailRefusals(t *testing.T) {
 	}
 	unitBacked := console
 	unitBacked.Backing = registry.BackingUnit
-	err := unitRail(unitBacked)
+	err := unitRail(unitBacked, "console.service")
 	if err == nil {
 		t.Fatal("unitRail(unit-backed route) accepted; want a refusal")
 	}
@@ -603,10 +603,37 @@ func TestUnitRailRefusals(t *testing.T) {
 		{"service route", func() registry.Route { rt := console; rt.Kind = "service"; return rt }()},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if err := unitRail(c.rt); err != nil {
+			if err := unitRail(c.rt, "console.service"); err != nil {
 				t.Fatalf("unitRail(%+v) = %v, want accepted", c.rt, err)
 			}
 		})
+	}
+}
+
+func TestUnitRailValidatesTheResultingRow(t *testing.T) {
+	sock := registry.Route{Host: "s.example.com", Kind: "instance", App: "relay", Socket: "/run/s.sock"}
+	if err := unitRail(sock, "s.service"); err == nil || !strings.Contains(err.Error(), "socket") {
+		t.Fatalf("stamping a socket route = %v, want a socket refusal", err)
+	}
+	hib := registry.Route{Host: "h.example.com", Kind: "instance", App: "relay", Addr: "127.0.0.1:1", Hibernate: true}
+	if err := unitRail(hib, "h.service"); err == nil || !strings.Contains(err.Error(), "hibernat") {
+		t.Fatalf("stamping a hibernating route = %v, want a hibernate refusal", err)
+	}
+	// Clearing is always allowed, whatever the old row's shape.
+	sock.Unit = "s.service"
+	if err := unitRail(sock, ""); err != nil {
+		t.Fatalf("clearing a stamp on a socket route = %v, want accepted", err)
+	}
+}
+
+func TestHibernateRailRefusesAStampedRow(t *testing.T) {
+	stamped := registry.Route{Host: "c.example.com", Kind: "instance", App: "console", Addr: "127.0.0.1:8090", Unit: "console.service"}
+	if err := hibernateRail(stamped); err == nil || !strings.Contains(err.Error(), "console.service") {
+		t.Fatalf("hibernateRail(stamped) = %v, want a refusal naming the unit", err)
+	}
+	stamped.Unit = ""
+	if err := hibernateRail(stamped); err != nil {
+		t.Fatalf("hibernateRail(unstamped) = %v, want accepted", err)
 	}
 }
 
@@ -918,6 +945,158 @@ func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
 	}
 	if soloRt.Addr != "127.0.0.1:9200" {
 		t.Errorf("solo Addr = %q, want the second --addr to have won", soloRt.Addr)
+	}
+}
+
+// TestAddUnitStamp exercises `carlos add --unit` at the door, validating the
+// ROW THAT WOULD RESULT the way unitRail does — not the raw flags on this
+// one invocation. A bare --unit re-add of an existing addr-backed route
+// carries no --addr of its own, but the existing row's Addr is merged in
+// before the shape check runs, so it must be accepted (review fix round 1,
+// finding 1). A fresh --unit add with no --addr anywhere, or with --socket,
+// has no way to reach the supported stamped shape and must be refused.
+func TestAddUnitStamp(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// (a) An existing addr-backed route, re-added with --unit and no --addr:
+	// the existing row's Addr is merged in before the shape check runs, so
+	// this must be accepted, not refused for "no addr upstream".
+	const host = "stamped.example.com"
+	if out, err := run("add", "-registry", regPath, "-app", "stamped",
+		"-addr", "127.0.0.1:8090", host); err != nil {
+		t.Fatalf("add: %v\n%s", err, out)
+	}
+	if out, err := run("add", "-registry", regPath, "-app", "stamped",
+		"-unit", "stamped.service", host); err != nil {
+		t.Fatalf("re-add with --unit and no --addr: %v\n%s", err, out)
+	}
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	defer reg.Close()
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Unit != "stamped.service" {
+		t.Errorf("Unit = %q, want stamped.service", rt.Unit)
+	}
+	if rt.Addr != "127.0.0.1:8090" {
+		t.Errorf("Addr = %q, want the existing row's addr preserved", rt.Addr)
+	}
+
+	// (b) A fresh add naming --unit with no --addr anywhere has no addr
+	// upstream in the row that would result, and StampShape refuses it.
+	out, err := run("add", "-registry", regPath, "-app", "fresh",
+		"-unit", "fresh.service", "fresh.example.com")
+	if err == nil {
+		t.Fatalf("add --unit with no --addr and no existing row: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(out, "addr") {
+		t.Errorf("refusal = %q, want it to mention addr", out)
+	}
+
+	// (c) --unit with --socket is refused at the flag level, before any row
+	// is built.
+	out, err = run("add", "-registry", regPath, "-app", "sockety",
+		"-unit", "sockety.service", "-socket", "/run/sockety.sock", "sockety.example.com")
+	if err == nil {
+		t.Fatalf("add --unit --socket: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(out, "socket") {
+		t.Errorf("refusal = %q, want it to mention socket", out)
+	}
+}
+
+// TestAddOnAStampedRouteStaysStamped covers final-review item A: `runAdd`
+// must validate the row `registry.Upsert` will actually store, not the raw
+// flags on this invocation — a routine re-add of an already-stamped route
+// with no --unit on the command line still has a unit once Upsert's
+// CASE-preserved `unit` column is accounted for, and must not slip past the
+// guards that keep a stamped row in appconfig.StampShape.
+func TestAddOnAStampedRouteStaysStamped(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	const host = "relay.example.com"
+	if out, err := run("add", "-registry", regPath, "-app", "relay",
+		"-unit", "relay.service", "-addr", "127.0.0.1:8451", host); err != nil {
+		t.Fatalf("add stamped route: %v\n%s", err, out)
+	}
+
+	// (a) A bare re-add naming only -channel: no --unit, no --socket, no
+	// --hibernate on this invocation. The row that results must still be
+	// stamped (Upsert preserves the existing unit column), and the default
+	// socket / hibernate guards must have seen that, not an empty flag.
+	out, err := run("add", "-registry", regPath, "-app", "relay",
+		"-channel", "edge", host)
+	if err != nil {
+		t.Fatalf("bare re-add of a stamped route: want exit 0, got %v\n%s", err, out)
+	}
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	defer reg.Close()
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %+v, %v", host, rt, err)
+	}
+	if rt.Unit != "relay.service" {
+		t.Errorf("Unit = %q, want relay.service preserved across a bare re-add", rt.Unit)
+	}
+	if rt.Addr != "127.0.0.1:8451" {
+		t.Errorf("Addr = %q, want the existing addr preserved", rt.Addr)
+	}
+	if rt.Socket != "" {
+		t.Errorf("Socket = %q, want none: a stamped route never gets the default socket", rt.Socket)
+	}
+	if rt.Hibernate {
+		t.Error("Hibernate = true, want false")
+	}
+	if rt.Channel != "edge" {
+		t.Errorf("Channel = %q, want edge", rt.Channel)
+	}
+
+	// (b) Re-adding that same stamped route with -hibernate (still no
+	// --unit on the command line) must be refused: the row that would
+	// result is stamped AND hibernating, which appconfig.StampShape
+	// forbids. The refusal must name the unit and the way to unstamp.
+	out, err = run("add", "-registry", regPath, "-app", "relay",
+		"-hibernate", host)
+	if err == nil {
+		t.Fatalf("re-add of a stamped route with -hibernate: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(out, "relay.service") {
+		t.Errorf("refusal = %q, want it to name the unit relay.service", out)
+	}
+	if !strings.Contains(out, "--unit -") {
+		t.Errorf("refusal = %q, want it to name `--unit -` as the way to unstamp", out)
 	}
 }
 

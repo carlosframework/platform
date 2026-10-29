@@ -2735,3 +2735,58 @@ func TestSyncExecWithRouteFilter(t *testing.T) {
 		t.Fatalf("bounced %v, want only shop.example.com", bounced)
 	}
 }
+
+func TestSyncExecLeavesAStampedRoutesOldFileAlone(t *testing.T) {
+	ctx, s, reg, dataDir, priv, _ := execKit(t)
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"TOKEN": "old"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "relay", ExecDeliveryFile); err != nil {
+		t.Fatal(err)
+	}
+	rt := registry.Route{Host: "relay.example.com", Kind: "instance", App: "relay", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8451"}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncExec(ctx, reg, s, privKey, dataDir, nil, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dataDir, "relay.example.com.config.env")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the opted-in addr route must have a file before the stamp: %v", err)
+	}
+	// Stamp it and change the bundle: the exec side must neither refresh
+	// nor remove the file (spec §3.3, the ruling at syncexec.go:428).
+	if err := reg.SetUnit("relay.example.com", "relay.service"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"TOKEN": "new"}); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := SyncExec(ctx, reg, s, privKey, dataDir, nil, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("file removed for a stamped route: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("file refreshed for a stamped route: %q -> %q", before, after)
+	}
+	// The frozen-secrets warning must still fire once the route is
+	// stamped, not just for the exec opt-out shape it was written for
+	// (final review item B): this file still holds decrypted secrets and
+	// carlos still won't ever touch it again. It must not claim nothing
+	// reads the file (review round 1 P2-7).
+	if !strings.Contains(out, "relay.example.com") || !strings.Contains(out, "stopped updating it") || !strings.Contains(out, "before deleting it") || strings.Contains(out, "nothing reads it") {
+		t.Fatalf("no stamped-route frozen-secrets notice for relay.example.com: %q", out)
+	}
+}

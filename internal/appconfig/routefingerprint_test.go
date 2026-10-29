@@ -113,3 +113,35 @@ func TestConfigRouteFingerprintsEmptySetIsStable(t *testing.T) {
 		t.Fatal("the empty set must have a real digest, not the empty string: the fast loop tells 'never computed' from 'computed, and empty' by its own bool, not by this value")
 	}
 }
+
+func fpStampedRoute(host, unit string) registry.Route {
+	return registry.Route{Host: host, Kind: "instance", App: "woodstar-relay",
+		Account: "bdm", Status: "ready", Addr: "127.0.0.1:8451", Unit: unit}
+}
+
+func TestConfigRouteFingerprintsStampedRouteIsInTheUnitHalf(t *testing.T) {
+	stamped := []registry.Route{fpStampedRoute("relay.bdm.oncarlos.com", "woodstar-relay.service")}
+	none := []registry.Route{}
+	e, u := ConfigRouteFingerprints(stamped)
+	e0, u0 := ConfigRouteFingerprints(none)
+	if e != e0 {
+		t.Fatal("a stamped route must not be in the exec digest")
+	}
+	if u == u0 {
+		t.Fatal("a stamped route must be in the unit digest")
+	}
+	_, u2 := ConfigRouteFingerprints([]registry.Route{fpStampedRoute("relay.bdm.oncarlos.com", "other.service")})
+	if u == u2 {
+		t.Fatal("re-stamping to a different unit must move the unit digest")
+	}
+}
+
+func TestUnitConfigAppsIncludesStampedRoutes(t *testing.T) {
+	got := UnitConfigApps([]registry.Route{fpStampedRoute("relay.bdm.oncarlos.com", "woodstar-relay.service")})
+	if len(got) != 1 || got[0] != [2]string{"bdm", "woodstar-relay"} {
+		t.Fatalf("UnitConfigApps = %v, want [[bdm woodstar-relay]]", got)
+	}
+	if got := ExecConfigApps([]registry.Route{fpStampedRoute("relay.bdm.oncarlos.com", "woodstar-relay.service")}); len(got) != 0 {
+		t.Fatalf("ExecConfigApps = %v, want none for a stamped route", got)
+	}
+}

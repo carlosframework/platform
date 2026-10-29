@@ -547,6 +547,15 @@ unchanged.
   916cd6b+ AND its console row is stamped, the old rule stands: promote →
   adopt → `systemctl restart console.service`, and the header overclaims
   until the restart. Ordinary unit/exec tenants restart themselves either way.
+  A stamped route also receives its config from the root pass (spec
+  `docs/superpowers/specs/2026-09-07-named-unit-config-delivery-design.md`):
+  the drop-in it writes RESETS the unit's `EnvironmentFile=` list to the
+  box's `/etc/carlos/units/<unit>.base.env` (root's, written at
+  provisioning, optional) and then the rendered bundle (that spec's §12,
+  from the console config design §4.1). A unit loading any other
+  environment file is refused before its first drop-in, and a name in both
+  the base file and the bundle blocks the route; `Environment=` lines are
+  untouched.
 - **`carlos restart -app X`** (#113, merged 916cd6b, live after the same
   roll): member-facing process cycle with no version or config change —
   console door touches `apps/<acct>/<app>/restart-gen.json` + bumps the

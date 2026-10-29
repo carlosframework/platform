@@ -50,6 +50,10 @@ func restartFromAPI(r *apiConfigRestart) *restartAnswer {
 	for _, h := range r.Hosts {
 		out.pending.Hosts = append(out.pending.Hosts, appconfig.RestartHost{Host: h.Host, Unit: h.Unit})
 	}
+	out.pending.Undelivered = r.Undelivered
+	for _, b := range r.Blocked {
+		out.pending.Blocked = append(out.pending.Blocked, appconfig.BlockedHost{Host: b.Host, Reason: b.Reason})
+	}
 	return out
 }
 
@@ -114,6 +118,12 @@ func printRestartNotice(w io.Writer, app string, a *restartAnswer) {
 	for _, h := range a.pending.Unresolved {
 		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(restartCopyUnresolved, h))
 	}
+	for _, h := range a.pending.Undelivered {
+		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(restartCopyUndelivered, h, app))
+	}
+	for _, b := range a.pending.Blocked {
+		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(restartCopyBlocked, b.Host, b.Reason))
+	}
 	// Once, under the list, rather than on every line: the caveat is about
 	// the LIST — what this box could see — so repeating it per host would be
 	// three copies of one sentence saying nothing more the third time.
@@ -149,12 +159,14 @@ func checkNoEmptyValues(kv map[string]string) error {
 const (
 	// Carries its own "secrets set:" prefix, so its one call site prints it
 	// bare rather than prefixing it again.
-	secretsCopyEmpty      = "secrets set: %s: empty value: nothing stored. To remove a secret use `carlos secrets unset`; for a deliberately empty value use `carlos env set`. (A command substitution that produced nothing is the usual cause.)"
-	restartCopyPlain      = "%s has the file but is still running the old values. carlos routes to this process without owning it. Restart to fix."
-	restartCopyUnit       = "%s has the file but is still running the old values. carlos restart --app %s cycles %s."
-	restartCopyUnresolved = "could not tell whether %s picked this up. Its config bundle would not load."
-	restartCopyUnknown    = "could not check which routes are still running the old values. This console cannot see the route registry."
-	restartCopyScope      = "(this machine's routes only)"
+	secretsCopyEmpty       = "secrets set: %s: empty value: nothing stored. To remove a secret use `carlos secrets unset`; for a deliberately empty value use `carlos env set`. (A command substitution that produced nothing is the usual cause.)"
+	restartCopyPlain       = "%s has the file but is still running the old values. carlos routes to this process without owning it. Restart to fix."
+	restartCopyUnit        = "%s has the file but is still running the old values. carlos restart --app %s cycles %s."
+	restartCopyUnresolved  = "could not tell whether %s picked this up. Its config bundle would not load."
+	restartCopyUnknown     = "could not check which routes are still running the old values. This console cannot see the route registry."
+	restartCopyScope       = "(this machine's routes only)"
+	restartCopyUndelivered = "this write did not reach %s. No pass delivers config to it. If a systemd unit runs its process, name it on the box (carlos route --unit); if the app's own supervisor reads a delivered file, opt the bundle in (carlos env exec-delivery --app %s file)."
+	restartCopyBlocked     = "delivery to %s is blocked: %s"
 )
 
 const envUsage = `usage: carlos env <command>

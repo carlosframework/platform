@@ -259,7 +259,38 @@ func runAdd(args []string) {
 		log.Fatalf("add %s: --backing unit with --unit %s: a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
 			"so a second unit name here would be two answers to one question — drop one of the two flags", host, *unit, host)
 	}
-	if *socket == "" && *addr == "" && *kind == "instance" {
+	// Opened here, before the default-socket and flag-combination guards
+	// below, so both validate the ROW THAT WOULD RESULT rather than the raw
+	// flags on this invocation: a bare re-add of an existing stamped route
+	// (e.g. `carlos add -app relay -channel edge relay.example.com`, no
+	// --unit) still names a unit via the existing row, and must not slip
+	// past the guards that exist to keep a stamped row in StampShape.
+	r, err := registry.Open(*reg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	existing, err := r.Get(host)
+	if err != nil {
+		log.Fatal(err)
+	}
+	effectiveUnit := *unit
+	if effectiveUnit == "" && existing != nil {
+		effectiveUnit = existing.Unit
+	}
+	// The root pass delivers config to a stamped route only in one shape
+	// (appconfig.StampShape); this door must not mint a row it would refuse
+	// every pass. Only the unambiguous flag-level combinations are refused
+	// here — --socket and --hibernate never belong on a stamped route,
+	// whatever else the invocation carries. Whether the row ends up with an
+	// addr is NOT decided here: a bare --unit re-add of an existing
+	// addr-backed route has no --addr on this invocation at all, and the
+	// existing row's Addr is merged in below — so that check waits until
+	// the row that would actually result is built.
+	if effectiveUnit != "" && (*socket != "" || *hibernate) {
+		log.Fatalf("add %s: unit %s needs --addr and neither --socket nor --hibernate: the root pass delivers config to a stamped route only when a unit owns an addr-backed, always-on process — clear the stamp first with `carlos route --host %s --unit -`", host, effectiveUnit, host)
+	}
+	// A stamped route never gets a default socket; it needs an addr.
+	if *socket == "" && *addr == "" && *kind == "instance" && effectiveUnit == "" {
 		if *backing == registry.BackingUnit {
 			// The carlos-app@<host>.socket unit's path — enable that unit
 			// alongside this route (or use --addr for a TCP-only app). Not a
@@ -290,11 +321,7 @@ func runAdd(args []string) {
 	if *kind == "instance" && *backing == "" && *hibernate && *addr == "" &&
 		*socket == provision.DefaultSocket(host) && *dbPath == provision.DefaultDBPath(dataDir(), host) {
 		store, _ := deploymentReadSeam()
-		var evidence []registry.Route
-		if r, err := registry.Open(*reg); err == nil {
-			evidence, _ = r.List()
-			r.Close()
-		}
+		evidence, _ := r.List()
 		nested, err := addMintsNested(context.Background(), store, boxLabelForAdd, evidence, dataDir())
 		if err != nil {
 			log.Fatalf("add %s: %v", host, err)
@@ -344,10 +371,6 @@ func runAdd(args []string) {
 			log.Fatalf("add %s: %s (%s)", host, daemonHibernateRefusal, note)
 		}
 	}
-	r, err := registry.Open(*reg)
-	if err != nil {
-		log.Fatal(err)
-	}
 	// The account is stamped on the row: it is what adopt and the edge build
 	// this app's bucket keys from. Reads still fall back to the legacy
 	// unqualified keys, so an unmigrated app added here keeps working.
@@ -356,10 +379,6 @@ func runAdd(args []string) {
 	// verb the operator reads back must say which one happened (issue #69):
 	// "added" printed over a rewrite is how vitogo's operator was left
 	// believing a fresh row existed while a running edge kept the old one.
-	existing, err := r.Get(host)
-	if err != nil {
-		log.Fatal(err)
-	}
 	if err := refuseAddRootfs(host, existing); err != nil {
 		log.Fatalf("%v", err)
 	}
@@ -422,6 +441,19 @@ func runAdd(args []string) {
 		// a shape change the next converge repairs — the mark is a routing
 		// annotation, not a loss of state.
 		route.Replicas = existing.Replicas
+	}
+	// Now that --addr has had its chance to come from the existing row (an
+	// addr-preserving re-add), validate the ROW THAT WOULD RESULT the way
+	// unitRail does: a stamped route the root pass would refuse every pass
+	// must not be minted here either. Its "no addr upstream" reason is
+	// accurate for a fresh add with no --addr and no existing row to fall
+	// back to.
+	if effectiveUnit != "" {
+		effective := route
+		effective.Unit = effectiveUnit
+		if err := appconfig.StampShape(effective); err != nil {
+			log.Fatalf("add %s: %v — the root pass delivers config to a stamped route only when a unit owns an addr-backed, always-on process", host, err)
+		}
 	}
 	if addBeforeWrite != nil {
 		addBeforeWrite(host)
@@ -1651,6 +1683,9 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 			rt.Host, provision.SidecarManifestKey(release.RouteAccount(rt), rt.App))
 	}
 	if on {
+		if err := hibernateRail(rt); err != nil {
+			log.Fatalf("route: %s: %v", rt.Host, err)
+		}
 		store, pub := deploymentReadSeam()
 		daemon, note, proven := routeDaemonCheck(context.Background(), store, pub, release.RouteAccount(rt), rt)
 		if !proven {
@@ -1816,7 +1851,7 @@ func backingRail(rt registry.Route, backing string) error {
 // most needed. What it does instead is print what the next adopt pass will do
 // with the value, at the moment of typing.
 func runRouteUnit(r *registry.Registry, rt registry.Route, unit string, dryRun bool) {
-	if err := unitRail(rt); err != nil {
+	if err := unitRail(rt, unit); err != nil {
 		log.Fatalf("route: %s: %v", rt.Host, err)
 	}
 	prefix := ""
@@ -1841,22 +1876,38 @@ func runRouteUnit(r *registry.Registry, rt registry.Route, unit string, dryRun b
 }
 
 // unitRail is the row-shape half of runRouteUnit's refusals, split out as a
-// pure function for the same reason backingRail is: a rail nobody can
-// exercise without running the process is a rail nobody tests.
+// pure function for the same reason backingRail is. It validates the ROW
+// THAT WOULD RESULT (spec 2026-09-07-named-unit-config-delivery-design.md
+// §3.1, codex R3-5): clearing a stamp (unit == "") is always allowed, so
+// that no row can be stranded; stamping refuses a unit-backed row (two
+// answers to one question) and a row outside the supported stamped shape
+// (appconfig.StampShape: an addr upstream, no socket, no hibernation),
+// which the root pass would refuse every pass anyway.
 //
-// Deliberately NARROWER than backingRail. It does not refuse Platform rows:
-// this column is not derived by the domains reconciler (mintedRoute never
-// sets it) and registry.Upsert preserves a non-empty value, so a stamp there
-// survives a re-mint rather than being silently reverted — and the
-// deployment's own console can legitimately be a platform-minted row. It does
-// not refuse non-instance kinds either: a `service` route is precisely a
-// sibling process the platform only proxies, and naming the unit that owns it
-// is a true statement, even though adoption has no version to move for one
-// today.
-func unitRail(rt registry.Route) error {
+// Deliberately NOT refused: Platform rows and service rows — see the
+// previous version's reasoning, which still holds.
+func unitRail(rt registry.Route, unit string) error {
+	if unit == "" {
+		return nil
+	}
 	if rt.Backing == registry.BackingUnit {
 		return fmt.Errorf("unit-backed route — its process is the carlos-app@%s unit the platform derives and already restarts, "+
 			"so a second unit name here would be two answers to one question (drop the backing first with `carlos route --backing \"\"` if this route really is owned by a bespoke service)", rt.Host)
+	}
+	proposed := rt
+	proposed.Unit = unit
+	if err := appconfig.StampShape(proposed); err != nil {
+		return fmt.Errorf("%v — the root pass delivers config only to an addr-backed, non-hibernating route", err)
+	}
+	return nil
+}
+
+// hibernateRail refuses hibernation on a stamped row: the root pass
+// restarts a stamped unit on config change, and a hibernating route is the
+// activator's to wake, so the two would fight over one process.
+func hibernateRail(rt registry.Route) error {
+	if rt.Unit != "" {
+		return fmt.Errorf("route names unit %s — a stamped route is restarted by the root config pass and cannot also hibernate; clear the stamp first (`carlos route --host %s --unit -`)", rt.Unit, rt.Host)
 	}
 	return nil
 }

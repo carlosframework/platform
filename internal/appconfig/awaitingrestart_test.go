@@ -3,6 +3,7 @@ package appconfig
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -62,19 +63,20 @@ func TestAwaitingRestartSkipsUnoptedAndSocketRoutes(t *testing.T) {
 	}
 
 	// The same addr route, with the app never opted in: no file was ever
-	// written for it, so there is nothing to restart over.
+	// written for it, so there is nothing to restart over — but the write
+	// still reached nothing here, which Undelivered now says.
 	ctx2, s2, _, _, _, _ := execKit(t)
 	got = AwaitingRestart(ctx2, s2, []registry.Route{addrRoute("connect.example.com", "relay", "bab", "")},
 		"bab", "relay", "", []string{"K"})
-	if !got.Empty() {
-		t.Fatalf("got %+v, want nothing for an app that never opted in", got)
+	if len(got.Hosts) != 0 || len(got.Undelivered) != 1 || got.Undelivered[0] != "connect.example.com" {
+		t.Fatalf("got %+v, want no Hosts and connect.example.com in Undelivered for an app that never opted in", got)
 	}
 }
 
-// TestAwaitingRestartCarriesUnit pins the field that decides which remedy
-// the CLI offers. An addr route naming its own unit (issue #110's consoles)
-// is the one addr shape `carlos restart` can actually cycle.
-func TestAwaitingRestartCarriesUnit(t *testing.T) {
+// TestAwaitingRestartLeavesStampedRoutesToTheRootPass: a stamped route is
+// the root pass's (spec §3.1); it is delivered and restarted there, so it
+// is never a host the notice tells someone to restart by hand.
+func TestAwaitingRestartLeavesStampedRoutesToTheRootPass(t *testing.T) {
 	ctx, s, _, _, _, _ := execKit(t)
 	if err := SetExecDelivery(ctx, s, "bab", "relay", ExecDeliveryFile); err != nil {
 		t.Fatalf("SetExecDelivery: %v", err)
@@ -82,8 +84,8 @@ func TestAwaitingRestartCarriesUnit(t *testing.T) {
 	rt := addrRoute("console.example.com", "relay", "bab", "")
 	rt.Unit = "console.service"
 	got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "relay", "", nil)
-	if len(got.Hosts) != 1 || got.Hosts[0].Unit != "console.service" {
-		t.Fatalf("Hosts = %+v, want console.service carried through", got.Hosts)
+	if len(got.Hosts) != 0 {
+		t.Fatalf("Hosts = %+v, want none for a stamped route", got.Hosts)
 	}
 }
 
@@ -232,8 +234,9 @@ func TestAwaitingRestartUnknownExecDeliveryIsOff(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 	routes := []registry.Route{addrRoute("connect.example.com", "relay", "bab", "")}
-	if got := AwaitingRestart(ctx, s, routes, "bab", "relay", "", nil); !got.Empty() {
-		t.Fatalf("got %+v, want nothing for an exec_delivery value this binary does not understand", got)
+	got := AwaitingRestart(ctx, s, routes, "bab", "relay", "", nil)
+	if len(got.Hosts) != 0 || len(got.Undelivered) != 1 || got.Undelivered[0] != "connect.example.com" {
+		t.Fatalf("got %+v, want no Hosts and connect.example.com in Undelivered for an exec_delivery value this binary does not understand", got)
 	}
 }
 
@@ -359,5 +362,204 @@ func TestAwaitingRestartSorted(t *testing.T) {
 		if got.Hosts[i].Host != w {
 			t.Fatalf("Hosts[%d] = %q, want %q", i, got.Hosts[i].Host, w)
 		}
+	}
+}
+
+func TestAwaitingRestartListsUnoptedAddrRouteAsUndelivered(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"K": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	routes := []registry.Route{addrRoute("plain.example.com", "relay", "bab", "")}
+	got := AwaitingRestart(ctx, s, routes, "bab", "relay", "", []string{"K"})
+	if len(got.Undelivered) != 1 || got.Undelivered[0] != "plain.example.com" {
+		t.Fatalf("Undelivered = %v, want [plain.example.com]", got.Undelivered)
+	}
+	if len(got.Hosts) != 0 || got.Empty() {
+		t.Fatalf("Hosts = %v, Empty = %v", got.Hosts, got.Empty())
+	}
+}
+
+func TestAwaitingRestartStampedRouteWithMissingBundleIsUnresolved(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"K": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	rt := addrRoute("relay.example.com", "relay", "bab", "missing")
+	rt.Unit = "relay.service"
+	got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "relay", "", []string{"K"})
+	if len(got.Unresolved) != 1 || got.Unresolved[0] != "relay.example.com" {
+		t.Fatalf("Unresolved = %v, want the stamped route with a missing bound bundle", got.Unresolved)
+	}
+	if len(got.Hosts) != 0 || len(got.Undelivered) != 0 || len(got.Blocked) != 0 {
+		t.Fatalf("stamped route leaked into another set: %+v", got)
+	}
+}
+
+func TestAwaitingRestartHealthyStampedRouteIsListedNowhere(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"K": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	rt := addrRoute("relay.example.com", "relay", "bab", "")
+	rt.Unit = "relay.service"
+	got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "relay", "", []string{"K"})
+	if !got.Empty() {
+		t.Fatalf("healthy stamped route must be silent, got %+v", got)
+	}
+}
+
+func TestAwaitingRestartBlockedStamps(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"K": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	sock := addrRoute("sock.example.com", "relay", "bab", "")
+	sock.Unit, sock.Addr, sock.Socket = "sock.service", "", "/run/x.sock"
+	tmpl := addrRoute("tmpl.example.com", "relay", "bab", "")
+	tmpl.Unit = "carlos-app@.service"
+	a := addrRoute("a.example.com", "relay", "bab", "")
+	a.Unit = "shared.service"
+	// The duplicate is another ACCOUNT's route: it blocks a but is not disclosed.
+	other := addrRoute("other.example.com", "relay", "bae", "")
+	other.Unit = "shared.service"
+	got := AwaitingRestart(ctx, s, []registry.Route{sock, tmpl, a, other}, "bab", "relay", "", []string{"K"})
+	byHost := map[string]string{}
+	for _, b := range got.Blocked {
+		byHost[b.Host] = b.Reason
+	}
+	if len(byHost) != 3 {
+		t.Fatalf("Blocked = %+v, want sock, tmpl and a", got.Blocked)
+	}
+	if !strings.Contains(byHost["sock.example.com"], "socket") ||
+		!strings.Contains(byHost["tmpl.example.com"], "template") ||
+		!strings.Contains(byHost["a.example.com"], "shared.service") {
+		t.Fatalf("reasons = %v", byHost)
+	}
+	if _, leaked := byHost["other.example.com"]; leaked {
+		t.Fatal("another account's route must not be disclosed")
+	}
+	if strings.Contains(byHost["a.example.com"], "other.example.com") {
+		t.Fatal("the reason must not name another account's host")
+	}
+	if got.Empty() {
+		t.Fatal("Blocked must count as something to say")
+	}
+}
+
+// TestAwaitingRestartBlockedStampsAreNarrowedToTheWrittenEnvironment pins
+// spec §3.4's "the same environment and account narrowing applies as for
+// Hosts": a write to one environment's bundle must not report a blocked
+// stamped route bound to a DIFFERENT environment (or unbound), since that
+// write never reached it.
+func TestAwaitingRestartBlockedStampsAreNarrowedToTheWrittenEnvironment(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	prod := addrRoute("prod.example.com", "relay", "bab", "prod")
+	prod.Unit, prod.Addr, prod.Socket = "prod.service", "", "/run/prod.sock"
+	staging := addrRoute("staging.example.com", "relay", "bab", "staging")
+	staging.Unit, staging.Addr, staging.Socket = "staging.service", "", "/run/staging.sock"
+	routes := []registry.Route{prod, staging}
+
+	got := AwaitingRestart(ctx, s, routes, "bab", "relay", "staging", nil)
+	if len(got.Blocked) != 1 || got.Blocked[0].Host != "staging.example.com" {
+		t.Fatalf("Blocked = %+v, want only staging.example.com for a write to staging", got.Blocked)
+	}
+
+	got = AwaitingRestart(ctx, s, routes, "bab", "relay", "", nil)
+	if len(got.Blocked) != 2 {
+		t.Fatalf("Blocked = %+v, want both prod and staging for a default-bundle write", got.Blocked)
+	}
+}
+
+// Review round 1 P2-4: delivery and its notices share one classification.
+// A unit-backed row carrying its derived stamp is delivered on the
+// carlos-app@ path (stampedForDelivery), so the socket and name rails do
+// not report it blocked, and it does not count toward another route's
+// duplicate-unit refusal.
+func TestAwaitingRestartUnitBackedStampIsNeitherBlockedNorADuplicate(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"K": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	unitBacked := registry.Route{Host: "km.example.com", Kind: "instance", App: "relay", Account: "bab", Status: "ready",
+		Backing: registry.BackingUnit, Socket: "/run/carlos/apps/km.example.com.sock", Unit: "carlos-app@km.example.com.service"}
+	twin := unitBacked
+	twin.Host, twin.Socket, twin.Backing, twin.Addr = "twin.example.com", "", "", "127.0.0.1:1"
+	twin.Unit = "shared.service"
+	shadow := unitBacked
+	shadow.Host, shadow.Unit = "shadow.example.com", "shared.service"
+	got := AwaitingRestart(ctx, s, []registry.Route{unitBacked, twin, shadow}, "bab", "relay", "", []string{"K"})
+	if len(got.Blocked) != 0 {
+		t.Fatalf("Blocked = %+v, want none: a unit-backed stamp is not the by-unit path's and must not count as its duplicate", got.Blocked)
+	}
+}
+
+// Review round 1 P2-5: a blocked stamped route bound to an OWNED
+// environment is reported only by a write that reaches it, never by a
+// default-bundle write.
+func TestAwaitingRestartBlockedStampRespectsAnOwnedEnvironment(t *testing.T) {
+	ctx, s, _ := ownedWorld(t)
+	rt := registry.Route{Host: "one.docs.example", Kind: "instance", App: "docs", Account: "bab", Status: "ready",
+		Socket: "/run/one.sock", Environment: "team", Unit: "docs.service"}
+	if got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "docs", "", []string{"OWNER_CANARY"}); !got.Empty() {
+		t.Fatalf("a default-bundle write reported a route on an owned environment: %+v", got)
+	}
+	got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "docs", "team", []string{"TEAM_ONLY"})
+	if len(got.Blocked) != 1 || got.Blocked[0].Host != "one.docs.example" || !strings.Contains(got.Blocked[0].Reason, "socket") {
+		t.Fatalf("the owned bundle's own write must report the blocked stamp: %+v", got)
+	}
+}
+
+// Review round 1 P2-6: the root pass loads a stamped route's instance
+// overlay and refuses delivery when it will not read, so the notice must
+// not call such a route healthy.
+func TestAwaitingRestartStampedRouteWithACorruptOverlayIsUnresolved(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"K": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	rt := addrRoute("relay.example.com", "relay", "bab", "")
+	rt.Unit = "relay.service"
+	if got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "relay", "", nil); !got.Empty() {
+		t.Fatalf("healthy stamped route must be silent, got %+v", got)
+	}
+	if _, err := s.Put(ctx, InstancesConfigPrefix("bab", "relay")+"relay.example.com.json", []byte("{"), ""); err != nil {
+		t.Fatal(err)
+	}
+	got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "relay", "", nil)
+	if len(got.Unresolved) != 1 || got.Unresolved[0] != "relay.example.com" || len(got.Blocked) != 0 || len(got.Hosts) != 0 {
+		t.Fatalf("a stamped route with a corrupt overlay must be Unresolved, got %+v", got)
+	}
+}
+
+// Round 2 P2-5: a stamped route on a named environment that sets
+// exec_delivery explicitly still needs the default bundle, which delivery
+// reads; a corrupt default is Unresolved, not silence.
+func TestAwaitingRestartStampedRouteNeedsTheDefaultBundleWhateverTheOptIn(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetEnv(ctx, s, "bab", "relay", map[string]string{"K": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyEnvironment(ctx, s, "bab", "relay", "staging", map[string]Var{"S": {Kind: "env", Value: "1"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetExecDeliveryAt(ctx, s, "bab", "relay", "staging", ExecDeliveryFile); err != nil {
+		t.Fatal(err)
+	}
+	rt := addrRoute("relay.example.com", "relay", "bab", "staging")
+	rt.Unit = "relay.service"
+	if got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "relay", "staging", []string{"S"}); !got.Empty() {
+		t.Fatalf("healthy: %+v", got)
+	}
+	_, etag, err := s.Get(ctx, Key("bab", "relay"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, Key("bab", "relay"), []byte("{"), etag); err != nil {
+		t.Fatal(err)
+	}
+	got := AwaitingRestart(ctx, s, []registry.Route{rt}, "bab", "relay", "staging", []string{"S"})
+	if len(got.Unresolved) != 1 || got.Unresolved[0] != "relay.example.com" {
+		t.Fatalf("a corrupt default bundle must be Unresolved for a stamped route, got %+v", got)
 	}
 }
