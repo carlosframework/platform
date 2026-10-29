@@ -971,3 +971,20 @@ func TestFlushAndHijackStillWork(t *testing.T) {
 		}
 	})
 }
+
+func TestStarted(t *testing.T) {
+	if _, ok := perf.Started(context.Background()); ok {
+		t.Fatal("an unmeasured context reported a start")
+	}
+	var c perf.Recorder
+	var got time.Time
+	var ok bool
+	h := perf.Middleware(&c, perf.Options{Logger: quiet})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, ok = perf.Started(r.Context())
+	}))
+	before := time.Now()
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/apps", nil))
+	if !ok || got.Before(before.Add(-time.Second)) || got.After(time.Now()) {
+		t.Fatalf("Started = %v, %v", got, ok)
+	}
+}

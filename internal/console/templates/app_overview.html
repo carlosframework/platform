@@ -63,6 +63,28 @@
   </a>
 </section>
 {{end}}
+{{/* Traffic: the Analytics tab's 7-day window, read beside the rest of this
+     page under its own deadline (handleApp). Off shows where to turn it on;
+     a failed read says so rather than showing zeros. */}}
+<section class="an-overview" aria-labelledby="an-overview-head">
+  <div class="an-overview-head">
+    <h2 id="an-overview-head">Traffic, last 7 days</h2>
+    <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">View analytics</a>
+  </div>
+  {{if .TrafficSlow}}
+  <p class="small">Traffic is still loading. Reload this page, or check the <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">Analytics</a> tab.</p>
+  {{else}}{{with .Traffic}}
+  {{if or .On .HasData}}
+  {{template "trafficfigures" .}}
+  {{if .Chart}}{{template "trafficchart" .Chart}}{{else}}<p class="an-empty">No page views in the last 7 days.</p>{{end}}
+  {{if not .On}}<p class="small">Analytics is off for this app. These are the numbers counted while it was on.</p>{{end}}
+  {{else}}
+  <p class="small">Analytics is off for this app. Turn it on from the <a href="{{$.Nav}}/apps/{{$.AppName}}/analytics">Analytics</a> tab to see page views and visitors here.</p>
+  {{end}}
+  {{else}}
+  <p class="small">Traffic could not be read just now. Check the <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">Analytics</a> tab.</p>
+  {{end}}{{end}}
+</section>
 {{/* The legacy safety-delay flag: legacy-path-only, exactly as ladder.html
      skips this same block in pipeline mode. A pipelined app's bake story is
      its own per-channel windows (spec §3) — this global on/off line would

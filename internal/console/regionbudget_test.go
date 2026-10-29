@@ -152,11 +152,14 @@ var regionBudgetBaseline = map[string]map[string]int{
 	"CLI /api/cli/apps/{sqid}/shop/regions":                       {"Get apps": 1, "Get control": 9, "Get status": 4, "List control": 3, "List status": 2},
 	"CLI /api/cli/apps/{sqid}/shop/routes":                        {"Get status": 2, "List status": 1},
 	"GET /a/{sqid}/":                                              {"Get apps": 5, "Get status": 2, "List apps": 2, "List status": 1},
-	"GET /a/{sqid}/apps/shop":                                     {"Get accounts": 1, "Get apps": 4, "Get metrics": 48, "List alerts": 1, "List apps": 2, "List metrics": 1},
-	"GET /a/{sqid}/apps/shop/releases":                            {"Get accounts": 1, "Get apps": 6, "List apps": 3},
-	"GET /a/{sqid}/apps/shop/instances":                           {"Get accounts": 1, "Get apps": 4, "Get control": 3, "Get status": 2, "List apps": 1, "List control": 1, "List status": 1},
-	"GET /a/{sqid}/apps/shop/instances/eu.shop.example.com":       {"Get accounts": 1, "Get apps": 3, "List apps": 1},
-	"GET /a/{sqid}/apps/shop/settings":                            {"Get accounts": 1, "Get apps": 10, "Get status": 2, "List apps": 5, "List control": 1, "List domains": 1, "List status": 1},
+	// The Overview's traffic card (console-analytics-ui, 2026-10-28) adds the
+	// account's analytics setting and the listing of the app's analytics
+	// boxes; the labels add nothing.
+	"GET /a/{sqid}/apps/shop":                               {"Get accounts": 2, "Get apps": 4, "Get metrics": 48, "List alerts": 1, "List apps": 2, "ListDirs apps": 1, "List metrics": 1},
+	"GET /a/{sqid}/apps/shop/releases":                      {"Get accounts": 1, "Get apps": 6, "List apps": 3},
+	"GET /a/{sqid}/apps/shop/instances":                     {"Get accounts": 1, "Get apps": 4, "Get control": 3, "Get status": 2, "List apps": 1, "List control": 1, "List status": 1},
+	"GET /a/{sqid}/apps/shop/instances/eu.shop.example.com": {"Get accounts": 1, "Get apps": 3, "List apps": 1},
+	"GET /a/{sqid}/apps/shop/settings":                      {"Get accounts": 1, "Get apps": 10, "Get status": 2, "List apps": 5, "List control": 1, "List domains": 1, "List status": 1},
 }
 
 // TestRegionLabelsAddNoStoreReads (spec §7, labels R2-1): no request makes a

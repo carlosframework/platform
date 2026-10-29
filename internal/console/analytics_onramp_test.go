@@ -26,9 +26,12 @@ const (
 	onrampMemberOff = "An account owner can turn on analytics."
 )
 
-// onrampDataMarkers are the tab's data sections: the summary table, the
-// top-keys tables' empty rows, and the terminal hint under them.
-var onrampDataMarkers = []string{"<th>Page views</th>", "Nothing yet.", "<h3>Top pages", "carlos analytics --app titogo"}
+// onrampDataMarkers are the tab's data sections: the headline figures, the
+// breakdown lists' empty rows, and the terminal hint under them.
+var onrampDataMarkers = []string{"<dt>Page views</dt>", "Nothing yet.", ">Top pages</h3>", "carlos analytics --app titogo"}
+
+// onrampRangePicker is the period picker, which shows in every state.
+const onrampRangePicker = `<nav class="an-range" aria-label="Period">`
 
 func TestAnalyticsTabOffStateOwner(t *testing.T) {
 	fx, _ := instanceFixture(t, "code-onramp-tab-owner")
@@ -79,7 +82,7 @@ func TestAnalyticsTabOffStateOwner(t *testing.T) {
 	if strings.Contains(body, onrampOffLead) || strings.Contains(body, onrampTurnOn) {
 		t.Error("the off state still shows after turning on")
 	}
-	for _, want := range append([]string{`<form method="get" class="toolbar">`}, onrampDataMarkers...) {
+	for _, want := range append([]string{onrampRangePicker}, onrampDataMarkers...) {
 		if !strings.Contains(body, want) {
 			t.Errorf("on: the tab is missing the data section %q", want)
 		}
@@ -144,7 +147,7 @@ func TestAnalyticsTabOffStateKeepsRangePickerForOlderData(t *testing.T) {
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-onramp-tab-older-browser")
 	_, _, body := get(t, c, fx.u("/apps/titogo/analytics"))
-	for _, want := range []string{onrampOffLead, onrampTurnOn, `<form method="get" class="toolbar">`, `<option value="7d">`} {
+	for _, want := range []string{onrampOffLead, onrampTurnOn, onrampRangePicker, `<a href="?range=7d">`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("off, data only before today: default tab missing %q", want)
 		}
@@ -155,8 +158,8 @@ func TestAnalyticsTabOffStateKeepsRangePickerForOlderData(t *testing.T) {
 		}
 	}
 	_, _, body = get(t, c, fx.u("/apps/titogo/analytics?range=7d"))
-	for _, want := range []string{onrampOffLead, `<form method="get" class="toolbar">`, `<option value="7d" selected>`,
-		"<th>Page views</th>", "<td>5</td>", "/pricing"} {
+	for _, want := range []string{onrampOffLead, onrampRangePicker, `<a href="?range=7d" aria-current="page">`,
+		"<dt>Page views</dt>", "<dd>5</dd>", "/pricing"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("?range=7d with older data: missing %q", want)
 		}
@@ -170,7 +173,7 @@ func TestAnalyticsTabOffStateKeepsCountedData(t *testing.T) {
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-onramp-tab-data-browser")
 	_, _, body := get(t, c, fx.u("/apps/titogo/analytics"))
-	for _, want := range []string{onrampOffLead, onrampTurnOn, "<th>Page views</th>", "/pricing", `aria-label="Page views"`} {
+	for _, want := range []string{onrampOffLead, onrampTurnOn, "<dt>Page views</dt>", "/pricing", `aria-label="Page views per hour"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("off with counted data: missing %q", want)
 		}

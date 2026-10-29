@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
@@ -133,6 +134,13 @@ func usageDayDate(key string) (date string, ok bool) {
 	if box, ok := daysDirBox(dir, usage.EdgeBoxesPrefix); ok {
 		return date, key == usage.EdgeDayKey(box, date)
 	}
+	// An app's analytics day file (analytics.DayKey), which the Analytics
+	// tab and the Overview's traffic card read through the same cache:
+	// apps/<sqid>/<app>/analytics/<box>/days/<date>.json.
+	if parts := strings.Split(dir, "/"); len(parts) == 6 && parts[0] == "apps" && parts[3] == "analytics" && parts[5] == "days" {
+		want, err := analytics.DayKey(parts[1], parts[2], parts[4], date)
+		return date, err == nil && key == want
+	}
 	return "", false
 }
 
@@ -189,11 +197,16 @@ func usageDaySettled(date string, now time.Time) bool {
 }
 
 // usageDayFirstKept is the oldest date the cache keeps at now: the first of
-// last month, the oldest day any period the page offers starts on.
+// last month, the oldest day any economics period starts on, or the first
+// day of the Analytics tab's 30 days when that is older (early March, when
+// last month is February).
 func usageDayFirstKept(now time.Time) string {
 	now = now.UTC()
-	first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	return usage.DayOf(first.AddDate(0, -1, 0))
+	first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
+	if a := now.Truncate(24*time.Hour).AddDate(0, 0, -29); a.Before(first) {
+		first = a
+	}
+	return usage.DayOf(first)
 }
 
 // get is key's entry, when it was read less than usageDayMaxAge before now.

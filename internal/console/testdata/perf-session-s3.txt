@@ -1,1 +1,1 @@
-401 after console-perf-hot-routes, 2026-10-27: the fixture now has seven boxes, six edges files and four live apps, one with 30 instances (320 before on the old fixture); the concurrent reads add no request
+415 after console-analytics-ui, 2026-10-28: the Overview's traffic card reads the app's analytics (one listing, the week's day files through the settled-day cache, the two settings objects); its counts are held a minute, so each later Overview view adds only the two settings reads (401 before)

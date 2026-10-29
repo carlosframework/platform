@@ -673,6 +673,115 @@
   }
   .packs input[type=number]:hover { border-color: var(--ink); }
   .packs input[type=number]:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  /* Analytics (app_analytics.html, and the Overview's traffic card). The
+     chart is the page's one loud element; everything around it stays in
+     text ink and hairlines. */
+  .an-off { margin: 0 0 1.5rem; }
+  .an-range { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; margin: 0 0 1.75rem; }
+  .an-range a {
+    padding: 0.3rem 0.75rem; border-radius: 999px; color: var(--muted);
+    text-decoration: none; font-size: 0.9rem;
+  }
+  .an-range a:hover { color: var(--ink); background: var(--accent-soft); }
+  .an-range a[aria-current="page"] { color: var(--ink); background: var(--accent-soft); font-weight: 600; }
+  .an-range a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .an-span { margin-left: 0.75rem; color: var(--muted); font-size: 0.85rem; }
+  .an-figures { display: flex; flex-wrap: wrap; gap: 1rem 3.5rem; margin: 0 0 1.5rem; }
+  .an-figures dt { color: var(--muted); font-size: 0.9rem; }
+  .an-figures dd { margin: 0; font-size: 2.25rem; font-weight: 600; line-height: 1.15; letter-spacing: -0.01em; }
+  .an-figures dd.an-note { font-size: 0.8rem; font-weight: 400; color: var(--muted); max-width: 16rem; line-height: 1.4; margin-top: 0.3rem; letter-spacing: 0; }
+  .an-empty { color: var(--muted); padding: 2.5rem 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); max-width: none; }
+  .an-insights { color: var(--ink); font-size: 0.95rem; margin: 0.75rem 0 0.5rem; max-width: none; }
+  .an-quality { margin: 0 0 2rem; max-width: 48rem; }
+
+  .an-chart { margin: 0; padding-left: 2.25rem; }
+  .an-plot { position: relative; height: 14rem; }
+  .an-overview .an-plot { height: 7rem; }
+  .an-grid span {
+    position: absolute; left: 0; right: 0; height: 0;
+    border-top: 1px solid var(--rule);
+  }
+  .an-grid i {
+    position: absolute; right: calc(100% + 0.5rem); top: -0.6em;
+    font-style: normal; font-size: 0.75rem; color: var(--muted);
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .an-cols, .an-xaxis { display: grid; grid-template-columns: repeat(var(--an-cols), minmax(0, 1fr)); }
+  .an-cols { position: absolute; inset: 0; }
+  /* A column is the hit target, full height, so a zero hour still answers
+     a hover; the bar inside it is capped at 24px and never fills the slot. */
+  button.an-col, .an-col {
+    position: relative; display: flex; align-items: flex-end; justify-content: center;
+    height: 100%; padding: 0 1px; margin: 0; border: 0; border-radius: 0.25rem;
+    background: transparent; color: inherit; font: inherit; cursor: default;
+  }
+  button.an-col:hover, button.an-col:focus-visible { background: var(--accent-soft); }
+  button.an-col:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .an-bar {
+    position: relative; display: block; width: 100%; max-width: 24px; min-height: 0;
+    background: var(--accent); border-radius: 4px 4px 0 0;
+  }
+  button.an-col:hover .an-bar, button.an-col:focus-visible .an-bar { background: var(--accent-strong); }
+  /* The hour or day still being counted: the same hue, hatched, because the
+     bar will still grow. (No percentages in this sheet's own rules: the
+     metrics boundary tests read every "NN%" on an app page as a reading.) */
+  .an-partial .an-bar { background: repeating-linear-gradient(135deg, var(--accent) 0 3px, var(--accent-soft) 3px 6px); }
+  .an-gap::after {
+    content: ""; position: absolute; bottom: -0.55rem; left: 50%; width: 5px; height: 5px;
+    margin-left: -2.5px; border-radius: 50%; background: var(--warn);
+  }
+  .an-tip {
+    display: none; position: absolute; z-index: 2; bottom: calc(100% + 0.4rem); left: 50%;
+    transform: translateX(-50%); width: max-content; max-width: 15rem;
+    padding: 0.5rem 0.7rem; border-radius: 0.4rem; text-align: left;
+    background: var(--ink); color: var(--bg); font-size: 0.8rem; line-height: 1.45;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); pointer-events: none;
+  }
+  .an-tip b { display: block; font-size: 0.95rem; font-weight: 600; }
+  .an-tip span { display: block; }
+  .an-tip .an-when { opacity: 0.75; margin-top: 0.15rem; }
+  .an-edge-start .an-tip { left: 0; transform: none; }
+  .an-edge-end .an-tip { left: auto; right: 0; transform: none; }
+  button.an-col:hover .an-tip, button.an-col:focus .an-tip { display: block; }
+  /* The tip is the bar's child, so it opens just above the bar's top,
+     where the eye already is, and never covers the bar it describes. */
+  .an-future { cursor: default; }
+  .an-xaxis { margin-top: 0.35rem; font-size: 0.75rem; color: var(--muted); white-space: nowrap; }
+  .an-xaxis span { justify-self: center; }
+
+  .an-breakdowns { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 2rem 3rem; margin: 0 0 2rem; }
+  .an-card h3 { font-size: 1rem; margin: 0 0 0.6rem; }
+  .an-share { list-style: none; margin: 0 0 0.5rem; }
+  .an-share li {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto 3rem; column-gap: 0.75rem;
+    align-items: baseline; padding: 0.4rem 0 0.45rem; border-bottom: 1px solid var(--rule);
+  }
+  .an-key { overflow-wrap: anywhere; }
+  .an-flag { margin-right: 0.4rem; }
+  .an-val { font-variant-numeric: tabular-nums; text-align: right; }
+  .an-pct { font-variant-numeric: tabular-nums; text-align: right; color: var(--muted); font-size: 0.85rem; }
+  .an-track { grid-column: 1 / -1; display: block; height: 3px; margin-top: 0.3rem; border-radius: 2px; background: var(--accent-soft); }
+  .an-track span { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
+  .an-muted .an-key { color: var(--muted); }
+  .an-muted .an-track span { background: var(--muted); opacity: 0.5; }
+
+  .an-overview { margin: 0 0 2rem; padding: 1.25rem 1.4rem 1.4rem; border: 1px solid var(--rule); border-radius: 0.6rem; }
+  .an-overview-head { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin: 0 0 1rem; }
+  .an-overview-head h2 { font-size: 1rem; margin: 0; }
+  .an-overview .an-figures { gap: 0.75rem 2.5rem; margin-bottom: 1rem; }
+  .an-overview .an-figures dd:not(.an-note) { font-size: 1.6rem; }
+  .an-overview .an-empty { padding: 1.5rem 0; }
+  @media (max-width: 40rem) {
+    .an-figures { gap: 1rem 2rem; }
+    .an-figures dd:not(.an-note) { font-size: 1.75rem; }
+    .an-plot { height: 11rem; }
+    .an-span { flex-basis: 100%; margin: 0.4rem 0 0 0.75rem; }
+  }
+  @media (forced-colors: active) {
+    .an-bar, .an-track span { background: CanvasText; }
+    .an-tip { border: 1px solid CanvasText; }
+  }
   .buy-foot { margin: 1.75rem 0 0; }
   .buy-foot button { padding: 0.7rem 1.5rem; }
   .billing-upgrades { margin-top: 1.25rem; }

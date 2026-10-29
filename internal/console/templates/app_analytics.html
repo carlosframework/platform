@@ -8,6 +8,7 @@
 {{/* A failed read resolves to the defaults, which say "off": offering the
      switch then would be a guess, so the error stands alone. */}}
 {{if and (not .AnalyticsErr) (not .AnalyticsWin.On)}}
+<div class="an-off">
 <p><strong>Analytics is off for this app.</strong>
 When analytics is on, the edge counts HTML page views and daily visitors. No JavaScript, no cookie, no stored IP.</p>
 {{if .IsOwner}}
@@ -20,44 +21,133 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
 {{else}}
 <p class="small">An account owner can turn on analytics.</p>
 {{end}}
+</div>
 {{end}}
 {{/* The range picker always shows: numbers counted while analytics was on
-     stay reachable after it is switched off. With nothing counted in the
-     window there are no empty tables, chart or "Nothing yet" rows. */}}
-<form method="get" class="toolbar">
-  <label>range
-    <select name="range">
-      <option value="today"{{if eq .AnalyticsRange "today"}} selected{{end}}>today</option>
-      <option value="7d"{{if eq .AnalyticsRange "7d"}} selected{{end}}>7 days</option>
-      <option value="30d"{{if eq .AnalyticsRange "30d"}} selected{{end}}>30 days</option>
-    </select>
-  </label>
-  <button type="submit" class="btn-sm">Update</button>
-</form>
+     stay reachable after it is switched off. Three links rather than a
+     select and a button: one click, and every view is a URL. */}}
+<nav class="an-range" aria-label="Period">
+  <a href="?range=today"{{if eq .AnalyticsRange "today"}} aria-current="page"{{end}}>Today</a>
+  <a href="?range=7d"{{if eq .AnalyticsRange "7d"}} aria-current="page"{{end}}>7 days</a>
+  <a href="?range=30d"{{if eq .AnalyticsRange "30d"}} aria-current="page"{{end}}>30 days</a>
+  {{if .AnalyticsWin.Span}}<span class="an-span">{{.AnalyticsWin.Span}}</span>{{end}}
+</nav>
 {{if or .AnalyticsWin.On .AnalyticsWin.HasData}}
 {{with .AnalyticsWin}}
-<div class="tablewrap"><table>
-  <tr><th>Page views</th><th>Visitors{{if ne $.AnalyticsRange "today"}} (daily visitors, summed){{end}}</th><th>Bytes served</th><th>Bots excluded</th><th>Dropped</th></tr>
-  <tr><td>{{.Sum.PV}}</td><td>{{.Sum.Visitors}}</td><td>{{.Sum.Bytes}}</td><td>{{.Sum.Bots}}</td><td>{{.Sum.Dropped.Flush}}</td></tr>
-</table></div>
-{{if .ChartBars}}
-<svg viewBox="0 0 480 140" width="100%" role="img" aria-label="Page views">
-  {{range .ChartBars}}<rect x="{{.X}}" y="{{.Y}}" width="{{.W}}" height="{{.H}}" fill="currentColor"><title>{{.Label}}: {{.Value}}</title></rect>{{end}}
-  <text x="0" y="136" class="small">{{if eq $.AnalyticsRange "today"}}per hour, UTC{{else}}per day{{end}}; peak {{.ChartMax}}</text>
-</svg>
+{{template "trafficfigures" .}}
+{{if .Chart}}
+{{template "trafficchart" .Chart}}
+{{if .Insights}}<p class="an-insights">{{range $i, $s := .Insights}}{{if $i}} {{end}}{{$s}}{{end}}</p>{{end}}
+{{else}}
+<p class="an-empty">No page views in this period.</p>
 {{end}}
-{{range .Sum.Days}}{{if .Restarted}}<p class="small">{{.Date}}: counts since the last flush may be missing (the edge restarted that day).</p>{{end}}{{end}}
-<h3>Top pages{{if .Sum.PagesApprox}} <span class="small">approximate: more than 500 distinct keys</span>{{end}}</h3>
-{{template "kvtable" .Sum.Pages}}
-<h3>Top referers{{if .Sum.ReferersApprox}} <span class="small">approximate</span>{{end}}</h3>
-{{template "kvtable" .Sum.Referers}}
-<h3>Named events{{if .Sum.EventsApprox}} <span class="small">approximate</span>{{end}}</h3>
-{{template "kvtable" .Sum.Events}}
-<h3>Countries</h3>
-{{with geoCountries .Sum.Countries}}<div class="tablewrap"><table>{{range sortedKV .}}<tr><td>{{geoLabel .Key}}</td><td>{{.Value}}</td></tr>{{end}}</table></div>{{else}}<p class="small">No country data for this period.</p>{{end}}
-{{range geoAttributions .Sum.GeoSources}}<p class="small"><a href="{{.URL}}">{{.Text}}</a></p>{{end}}
+{{template "trafficquality" .}}
+<div class="an-breakdowns">
+  <section class="an-card" aria-labelledby="an-pages">
+    <h3 id="an-pages">Top pages</h3>
+    {{template "sharelist" .Pages}}
+    {{if .Sum.PagesApprox}}<p class="small">Approximate: more than 500 different pages were viewed.</p>{{end}}
+  </section>
+  <section class="an-card" aria-labelledby="an-referers">
+    <h3 id="an-referers">Referrers</h3>
+    {{template "sharelist" .Referers}}
+    {{if .Sum.ReferersApprox}}<p class="small">Approximate: more than 500 referrers were seen.</p>{{end}}
+  </section>
+  <section class="an-card" aria-labelledby="an-countries">
+    <h3 id="an-countries">Countries</h3>
+    {{if .Countries}}{{template "sharelist" .Countries}}{{else}}<p class="small">No country data for this period.</p>{{end}}
+    {{range geoAttributions .Sum.GeoSources}}<p class="small"><a href="{{.URL}}">{{.Text}}</a></p>{{end}}
+  </section>
+  <section class="an-card" aria-labelledby="an-events">
+    <h3 id="an-events">Named events</h3>
+    {{template "sharelist" .Events}}
+    {{if .Sum.EventsApprox}}<p class="small">Approximate: more than 500 event names were seen.</p>{{end}}
+  </section>
+</div>
 {{end}}
 <p class="small">Times are UTC. The same view from a terminal: <code>carlos analytics --app {{.AppName}} --range {{.AnalyticsRange}}</code>.</p>
 {{end}}
 {{template "bottom" .}}{{end}}
-{{define "kvtable"}}{{if .}}<div class="tablewrap"><table>{{range sortedKV .}}<tr><td>{{.Key}}</td><td>{{.Value}}</td></tr>{{end}}</table></div>{{else}}<p class="small">Nothing yet.</p>{{end}}{{end}}
+
+{{/* The three numbers a reader came for, then the chart. Visitors are
+     estimated per day, so a multi-day total is a sum of days and says so. */}}
+{{define "trafficfigures"}}
+<dl class="an-figures">
+  <div>
+    <dt>Page views</dt>
+    <dd>{{count .Sum.PV}}</dd>
+  </div>
+  <div>
+    <dt>Visitors</dt>
+    <dd>{{count .Sum.Visitors}}</dd>
+    <dd class="an-note">{{if eq .Range "today"}}Estimated.{{else}}Daily visitors are added up. One person seen on two days counts twice.{{end}}</dd>
+  </div>
+  <div>
+    <dt>Data served</dt>
+    <dd><span title="{{count .Sum.Bytes}} bytes">{{dataSize .Sum.Bytes}}</span></dd>
+  </div>
+</dl>
+{{end}}
+
+{{/* What could make a number low: bots left out on purpose, counts the
+     edge dropped, days an edge restarted before it flushed. Said once. */}}
+{{define "trafficquality"}}
+<p class="an-quality small">
+  {{if .Sum.Bots}}{{count .Sum.Bots}} bot request{{if ne .Sum.Bots 1}}s are{{else}} is{{end}} not included in page views or visitors.{{else}}No bots detected.{{end}}
+  {{if .Sum.Dropped.Flush}} Some counts could not be saved and are missing.{{end}}
+  {{with .Restarts}} {{.}}{{end}}
+</p>
+{{end}}
+
+{{/* The chart: one button per hour or day, so a tooltip opens on hover,
+     on keyboard focus and on tap. Each button's aria-label says the whole
+     reading; the visible tooltip says it in lines. Without the script every
+     column is still a focusable button with its reading. */}}
+{{define "trafficchart"}}
+<figure class="an-chart an-chart-{{.Unit}}" style="--an-cols: {{.N}}">
+  <figcaption class="visually-hidden">Page views per {{.Unit}}, UTC</figcaption>
+  <div class="an-plot">
+    <div class="an-grid" aria-hidden="true">{{range .Ticks}}<span style="bottom: {{.Pct}}%"><i>{{.Label}}</i></span>{{end}}</div>
+    <div class="an-cols" role="group" aria-label="Page views per {{.Unit}}">
+      {{range .Cols}}{{if .Future}}<span class="an-col an-future" aria-hidden="true"></span>{{else}}<button type="button" class="an-col{{if .Partial}} an-partial{{end}}{{if .Gap}} an-gap{{end}}{{if .Edge}} an-edge-{{.Edge}}{{end}}" aria-label="{{.Label}}"><span class="an-bar" style="height: {{.HPct}}%"><span class="an-tip" aria-hidden="true"><b>{{index .Lines 0}}</b>{{range $i, $l := .Lines}}{{if $i}}<span>{{$l}}</span>{{end}}{{end}}<span class="an-when">{{.When}}</span></span></span></button>{{end}}{{end}}
+    </div>
+  </div>
+  <div class="an-xaxis" aria-hidden="true">{{range .XLabels}}<span style="grid-column: {{.Col}}">{{.Label}}</span>{{end}}</div>
+</figure>
+<script>
+(function () {
+  // Arrow keys move between columns, Home and End jump, Escape closes. The
+  // group is one Tab stop: the focused column is the only one with
+  // tabindex 0. Pointer hover and tap need nothing here; CSS shows the tip.
+  var groups = document.querySelectorAll(".an-cols:not([data-an])");
+  groups.forEach(function (g) {
+    g.setAttribute("data-an", "");
+    var cols = Array.prototype.slice.call(g.querySelectorAll("button.an-col"));
+    if (!cols.length) return;
+    cols.forEach(function (c, i) { c.tabIndex = i === cols.length - 1 ? 0 : -1; });
+    g.addEventListener("keydown", function (e) {
+      var i = cols.indexOf(document.activeElement);
+      if (i < 0) return;
+      var j = i;
+      if (e.key === "ArrowRight") j = Math.min(cols.length - 1, i + 1);
+      else if (e.key === "ArrowLeft") j = Math.max(0, i - 1);
+      else if (e.key === "Home") j = 0;
+      else if (e.key === "End") j = cols.length - 1;
+      else if (e.key === "Escape") { cols[i].blur(); return; }
+      else return;
+      e.preventDefault();
+      cols[i].tabIndex = -1;
+      cols[j].tabIndex = 0;
+      cols[j].focus();
+    });
+  });
+})();
+</script>
+{{end}}
+
+{{define "sharelist"}}{{if .}}<ol class="an-share">{{range .}}<li{{if .Muted}} class="an-muted"{{end}}>
+  <span class="an-key" title="{{.Key}}">{{if .Flag}}<span class="an-flag" aria-hidden="true">{{.Flag}}</span>{{end}}{{.Label}}</span>
+  <span class="an-val">{{count .Value}}</span>
+  <span class="an-pct">{{.Share}}</span>
+  <span class="an-track" aria-hidden="true"><span style="width: {{.Bar}}%"></span></span>
+</li>{{end}}</ol>{{else}}<p class="small">Nothing yet.</p>{{end}}{{end}}

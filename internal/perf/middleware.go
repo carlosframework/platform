@@ -161,6 +161,16 @@ func fromContext(ctx context.Context) *writer {
 	return q
 }
 
+// Started is when the middleware began measuring the request: what a
+// handler holding part of its page to a latency budget counts from. ok is
+// false on a request the middleware did not measure.
+func Started(ctx context.Context) (t time.Time, ok bool) {
+	if q := fromContext(ctx); q != nil {
+		return q.start, true
+	}
+	return time.Time{}, false
+}
+
 // Span starts timing one named part of the request's work and returns
 // the func that ends it; call it with defer. Spans of the same name add
 // up, so a loop of queries is one "db" span. Each name becomes a

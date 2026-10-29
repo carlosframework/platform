@@ -120,8 +120,11 @@ func seedAnalytics(t *testing.T, fx *consoleFixture, when time.Time) {
 	}
 }
 
-// seedTime is the stamp seedAnalytics uses — midday of the current UTC day.
-func seedTime() time.Time { return time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour) }
+// seedTime is the stamp seedAnalytics uses: the start of the current UTC
+// hour, which is always today and never in the future. (Midday was in the
+// future every morning, and the chart does not draw hours that have not
+// happened.)
+func seedTime() time.Time { return time.Now().UTC().Truncate(time.Hour) }
 
 func TestAPIAnalyticsSummary(t *testing.T) {
 	fx, token := instanceFixture(t, "code-analytics-api")
@@ -167,7 +170,7 @@ func TestAppAnalyticsPage(t *testing.T) {
 		t.Fatalf("%d %s", status, body)
 	}
 	// Off: the switch and the reading, and the numbers that exist already.
-	for _, want := range []string{"Analytics is off for this app", "No JavaScript, no cookie", "/pricing", "news.ycombinator.com", "signup", "<svg"} {
+	for _, want := range []string{"Analytics is off for this app", "No JavaScript, no cookie", "/pricing", "news.ycombinator.com", "signup", `class="an-chart an-chart-hour"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page missing %q", want)
 		}
@@ -178,7 +181,7 @@ func TestAppAnalyticsPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, body = get(t, c, fx.u("/apps/titogo/analytics?range=7d"))
-	if strings.Contains(body, "Analytics is off") || !strings.Contains(body, "daily visitors, summed") || !strings.Contains(body, "carlos analytics --app titogo") {
+	if strings.Contains(body, "Analytics is off") || !strings.Contains(body, "Daily visitors are added up.") || !strings.Contains(body, "carlos analytics --app titogo") {
 		t.Fatal("on + 7d page")
 	}
 }
@@ -211,7 +214,7 @@ func TestAppAnalyticsPageCountriesAndAttribution(t *testing.T) {
 		}
 	}
 	_, _, body = get(t, c, fx.u("/apps/titogo/analytics"))
-	for _, want := range []string{"<h3>Countries</h3>", "<td>GB</td><td>2</td>", "<td>unknown</td><td>1</td>",
+	for _, want := range []string{">Countries</h3>", "United Kingdom</span>\n  <span class=\"an-val\">2</span>", "Unknown</span>\n  <span class=\"an-val\">1</span>",
 		`href="https://db-ip.com">IP Geolocation by DB-IP</a>`, "GeoLite2 data created by MaxMind"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page lacks %q", want)

@@ -166,6 +166,10 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"geoCountries":    geoCountries,
 	"geoLabel":        geoLabel,
 	"geoAttributions": geoAttributions,
+	// count and dataSize: the Analytics tab's numbers as a person reads
+	// them (1,284 and 1.6 MB, decimal units, analyticsdisplay.go).
+	"count":    groupedCount,
+	"dataSize": humanBytes,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
@@ -1169,6 +1173,9 @@ type Server struct {
 	// reads (usagedays.go), so a cold view reads only today and yesterday;
 	// the hourly economics pass fills it as it reads.
 	usageDays usageDayCache
+	// trafficMemo holds the Overview traffic card's counts for a minute
+	// (analyticsview.go, analyticsMemo).
+	trafficMemo analyticsMemo
 	// storeSizer is the storage pass's test seam for sizing a provisioned
 	// tenant object store: nil means "use the real S3 sizer"
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
@@ -2508,6 +2515,11 @@ type page struct {
 	AnalyticsWin   analyticsWindow
 	AnalyticsRange string // "today" | "7d" | "30d"
 	AnalyticsErr   string
+	// Traffic is the Overview's traffic card: the Analytics tab's 7-day
+	// window, read the same way; nil when the read failed. TrafficSlow: it
+	// had not finished when the rest of the page was ready.
+	Traffic     *analyticsWindow
+	TrafficSlow bool
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -4175,6 +4187,29 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	app := p.Detail.App
+	// The traffic card reads beside everything else this page reads. The
+	// page waits for it only until overviewTrafficBudget after the request
+	// started (trafficWait), then renders the card as still loading: a slow
+	// bucket costs the card its numbers, never the page its budget.
+	// The read is under the request's context, so it stops when the
+	// handler returns, and the channel is buffered, so a late result is
+	// dropped, not leaked.
+	start, measured := perf.Started(r.Context())
+	if !measured {
+		start = time.Now()
+	}
+	traffic := make(chan *analyticsWindow, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(r.Context(), overviewTrafficTimeout)
+		defer cancel()
+		win, err := s.readAnalyticsVia(ctx, acct.Sqid, app, range7d, time.Now(), &s.trafficMemo)
+		if err != nil {
+			log.Printf("console: overview traffic %s/%s: %v", acct.Sqid, app, err)
+			traffic <- nil
+			return
+		}
+		traffic <- &win
+	}()
 	versions, err := Versions(r.Context(), s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: versions %s: %v", app, err)
@@ -4217,6 +4252,19 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		// EXECUTION will require, not the one they were proposed under.
 		p.Pending = s.pendingChangeViews(pcs, p.Detail.Pipeline)
 	}
+	end = perf.Span(r, "s3")
+	wait := time.NewTimer(trafficWait(start, time.Now()))
+	select {
+	case p.Traffic = <-traffic:
+	case <-wait.C:
+		select {
+		case p.Traffic = <-traffic:
+		default:
+			p.TrafficSlow = true
+		}
+	}
+	wait.Stop()
+	end()
 	s.render(w, http.StatusOK, "app_overview", p)
 }
 

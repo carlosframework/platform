@@ -1,0 +1,18 @@
+1. **P1 — CI: chart tests fail before noon UTC.**  
+   [seedTime](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/console-analytics-ui/internal/console/apianalytics_test.go:124) seeds today’s traffic at noon. The new chart excludes future hours and returns nil when no past hour has traffic ([analyticsdisplay.go:113](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/console-analytics-ui/internal/console/analyticsdisplay.go:113)). Before noon, `TestAppAnalyticsPage` and `TestAnalyticsTabOffStateKeepsCountedData` therefore fail their chart assertions. **Fix:** seed an elapsed hour or inject a fixed clock shared by fixtures and handlers. **Fault family:** time-independent test fixtures. Verified by tracing the code; HTTP execution was blocked by sandbox socket restrictions.
+
+2. **P2 — Overview: the traffic card can delay the entire page by two seconds.**  
+   The handler unconditionally waits at [server.go:4243](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/console-analytics-ui/internal/console/server.go:4243), before rendering. If other reads finish quickly but analytics stalls, the page waits for its two-second timeout, exceeding the stated GET budgets. The comment that only the card is delayed is false. **Fix:** bound the wait within the page’s remaining latency budget and render the unavailable state on timeout. **Fault family:** optional data must respect page latency limits.
+
+3. **P2 — Missing-count message uses the wrong unit.**  
+   [app_analytics.html:97](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/console-analytics-ui/internal/console/templates/app_analytics.html:97) describes `Dropped.Flush` as missing page views. [Meter.Requeue](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/console-analytics-ui/internal/analytics/meter.go:265) increments it once per discarded delta batch. Losing a batch containing 1,000 views produces “1 page view … missing”; an events-only batch can produce the same message. **Fix:** describe discarded batches and leave the lost page-view count unspecified. **Fault family:** displayed units must match stored counters.
+
+4. **P2 — Bot exclusion message incorrectly includes data served.**  
+   [app_analytics.html:96](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/console-analytics-ui/internal/console/templates/app_analytics.html:96) says bot requests are excluded from “these numbers,” but [meter.go:178](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/console-analytics-ui/internal/analytics/meter.go:178) includes their bytes. For example, the existing fixture’s bot contributes 500 bytes to data served. **Fix:** scope the exclusion statement to page views and visitors. **Fault family:** displayed claims must match aggregation semantics.
+
+5. **P2 — Restart notes promise an unsupported five-minute loss bound.**  
+   [analyticsdisplay.go:452](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/console-analytics-ui/internal/console/analyticsdisplay.go:452) and the chart tooltip say at most about five minutes may be missing. A failed flush is retained for retry; restarting before that retry loses both that batch and newly accumulated traffic. Multiple restarts can lose further windows. **Fix:** describe unsaved counts without a five-minute upper bound, including in tooltips. **Fault family:** loss warnings must reflect retry and restart behavior.
+
+Twelve targeted arithmetic/cache tests passed. HTTP tests compiled but could not execute because listening sockets are prohibited. No full suites or cross-platform builds ran. No files were edited; the working tree remains clean.
+
+**NOT READY**

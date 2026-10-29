@@ -10,16 +10,17 @@ package console
 import (
 	"context"
 	"crypto/subtle"
-	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"net/url"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/geoip"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/telemetry"
 )
 
@@ -231,14 +232,22 @@ func analyticsAudit(count, door string) string {
 
 // analyticsWindow is one assembled read: the summary, the range it covers,
 // the resolved setting (so the page can say counting is off, and where that
-// came from), and the chart geometry the template plots.
+// came from), and what the page draws from it (analyticsdisplay.go).
 type analyticsWindow struct {
-	Sum       analytics.Summary
-	Range     string
-	On        bool
-	Setting   telemetry.Resolved
-	ChartBars []chartBar
-	ChartMax  int64
+	Sum      analytics.Summary
+	Range    string
+	On       bool
+	Setting  telemetry.Resolved
+	Span     string
+	Chart    *trafficChart
+	Insights []string
+	Pages    []shareRow
+	Referers []shareRow
+	Events   []shareRow
+	// Countries is the top 10 plus the rest (geoip spec §9).
+	Countries []shareRow
+	// Restarts is restartNote's sentence, "" when no edge restarted.
+	Restarts string
 }
 
 // HasData reports whether the window holds anything counted. With analytics
@@ -251,16 +260,6 @@ func (w analyticsWindow) HasData() bool {
 		len(s.Pages) > 0 || len(s.Referers) > 0 || len(s.Events) > 0 || len(s.Countries) > 0
 }
 
-// chartBar is one plotted column: the reading, and the rectangle that draws
-// it. The geometry is computed here rather than in the template because a
-// template cannot divide, and because the scaling is the part worth testing.
-type chartBar struct {
-	Label   string
-	Value   int64
-	X, Y, W float64
-	H       float64
-}
-
 // The three windows the tab and the API accept. Anything else is a mistake
 // worth naming at the API and worth ignoring at the page.
 const (
@@ -268,6 +267,90 @@ const (
 	range7d    = "7d"
 	range30d   = "30d"
 )
+
+// analyticsMemo holds the Overview traffic card's counts per app for
+// analyticsMemoTTL, so an Overview opened again within a minute reads no
+// day files at all: the edge writes them every five minutes, so a minute
+// old is as fresh as the bucket. The Analytics tab and the CLI do not use
+// it; someone looking at analytics gets the bucket as it is. A held
+// Summary is shared between views and must not be changed.
+type analyticsMemo struct {
+	mu sync.Mutex
+	m  map[string]analyticsMemoEntry
+}
+
+type analyticsMemoEntry struct {
+	at  time.Time
+	sum analytics.Summary
+}
+
+const (
+	analyticsMemoTTL = time.Minute
+	analyticsMemoMax = 512
+)
+
+// get is key's counts when they were read less than analyticsMemoTTL ago.
+// A nil memo holds nothing.
+func (c *analyticsMemo) get(key string, now time.Time) (analytics.Summary, bool) {
+	if c == nil {
+		return analytics.Summary{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.m[key]
+	if !ok || now.Sub(e.at) >= analyticsMemoTTL || now.Before(e.at) {
+		return analytics.Summary{}, false
+	}
+	return e.sum, true
+}
+
+// put keeps key's counts, read at now. Expired entries go first; past
+// analyticsMemoMax the oldest goes.
+func (c *analyticsMemo) put(key string, sum analytics.Summary, now time.Time) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = map[string]analyticsMemoEntry{}
+	}
+	for k, e := range c.m {
+		if now.Sub(e.at) >= analyticsMemoTTL {
+			delete(c.m, k)
+		}
+	}
+	for len(c.m) >= analyticsMemoMax {
+		oldest := ""
+		for k, e := range c.m {
+			if oldest == "" || e.at.Before(c.m[oldest].at) {
+				oldest = k
+			}
+		}
+		delete(c.m, oldest)
+	}
+	c.m[key] = analyticsMemoEntry{at: now, sum: sum}
+}
+
+// overviewTrafficTimeout bounds the Overview's traffic card read, and
+// overviewTrafficBudget is the latest, counted from the start of the
+// request (perf.Started), that the Overview waits for it (handleApp):
+// inside the 500 ms cold budget with room to render. A warm
+// read takes a few concurrent GETs, well inside it; a cold one past it
+// shows the card as still loading, and leaves its settled days in the
+// cache for the next view.
+const (
+	overviewTrafficTimeout = 2 * time.Second
+	overviewTrafficBudget  = 300 * time.Millisecond
+)
+
+// trafficWait is how long the Overview may still wait for the traffic card
+// at now, for a request that started at start: what is left of
+// overviewTrafficBudget, never negative. A page whose other reads already
+// used the budget does not wait at all.
+func trafficWait(start, now time.Time) time.Duration {
+	return max(0, overviewTrafficBudget-now.Sub(start))
+}
 
 func validRange(s string) bool { return s == rangeToday || s == range7d || s == range30d }
 
@@ -288,19 +371,19 @@ func analyticsSpan(rng string, now time.Time) (from, to time.Time) {
 	}
 }
 
-// chartWidth and chartHeight are the plot's viewBox units — not pixels: the
-// SVG scales to whatever column it lands in, so these fix only the aspect
-// and the resolution of the geometry.
-const (
-	chartWidth  = 480.0
-	chartHeight = 120.0
-)
-
 // readAnalytics assembles the window. It resolves the setting first and then
 // reads whichever way that came out: numbers already collected are still
 // shown after an owner turns counting off, because they were collected while
 // it was on and hiding them would read as data loss.
 func (s *Server) readAnalytics(ctx context.Context, sqid, app, rng string, now time.Time) (analyticsWindow, error) {
+	return s.readAnalyticsVia(ctx, sqid, app, rng, now, nil)
+}
+
+// readAnalyticsVia is readAnalytics, with the counts taken from memo when
+// it holds them for this window (the Overview's traffic card). The setting
+// is read every time either way: an owner who turns analytics on sees it
+// on at once.
+func (s *Server) readAnalyticsVia(ctx context.Context, sqid, app, rng string, now time.Time, memo *analyticsMemo) (analyticsWindow, error) {
 	out := analyticsWindow{Range: rng}
 	res, err := telemetry.Resolve(ctx, s.cfg.Releases, sqid, app)
 	if err != nil {
@@ -314,89 +397,46 @@ func (s *Server) readAnalytics(ctx context.Context, sqid, app, rng string, now t
 		return out, nil
 	}
 	from, to := analyticsSpan(rng, now)
-	sum, err := analytics.ReadRange(ctx, s.cfg.Releases, sqid, app, from, to)
-	if err != nil {
-		return out, err
+	key := sqid + "/" + app + "/" + rng + "/" + to.Format("2006-01-02")
+	sum, hit := memo.get(key, now)
+	if !hit {
+		sum, err = s.readAnalyticsRange(ctx, sqid, app, from, to, now)
+		if err != nil {
+			return out, err
+		}
+		memo.put(key, sum, now)
 	}
 	out.Sum = sum
-	vals, labels := chartSeries(rng, sum)
-	out.ChartBars, out.ChartMax = chartBars(vals, labels, chartWidth, chartHeight)
+	out.Span = analyticsSpanText(rng, now)
+	out.Chart = buildTrafficChart(rng, sum, now)
+	out.Insights = analyticsInsights(rng, sum, now)
+	out.Pages = shareRows(sum.Pages, pageLabel)
+	out.Referers = shareRows(sum.Referers, refererLabel)
+	out.Events = shareRows(sum.Events, pageLabel)
+	out.Countries = shareRows(geoCountries(sum.Countries), countryLabel)
+	out.Restarts = restartNote(sum.Days)
 	return out, nil
 }
 
-// chartSeries picks what the bars plot: today is the 24 hourly page-view
-// counts, a multi-day window is one bar per day. A day the range covers but
-// no box wrote a file for is a zero rather than a gap — ReadRange returns
-// one DaySummary per date either way, so the axis stays evenly spaced.
-func chartSeries(rng string, sum analytics.Summary) (vals []int64, labels []string) {
-	if rng == rangeToday {
-		if len(sum.Days) == 0 {
-			return nil, nil
-		}
-		// The last row, not the first: today's span is one date, and taking
-		// the tail keeps this right if a caller ever passes a wider one.
-		d := sum.Days[len(sum.Days)-1]
-		for h := 0; h < 24; h++ {
-			vals = append(vals, d.Hours[h])
-			labels = append(labels, fmt.Sprintf("%02d", h))
-		}
-		return vals, labels
+// readAnalyticsRange is analytics.ReadRange through the settled-day cache
+// (usagedays.go), with its reads made concurrently (hotreads.go). A day
+// file stops changing a day after the day ends, so a warm 30-day view reads
+// one listing and today's and yesterday's file per box; before this, every
+// view read every box's file for every day of the window, one after
+// another. Request budget: nothing on a timer; per view, one LIST of the
+// app's boxes plus two GETs per box, and one GET per box per settled day
+// at most every usageDayMaxAge.
+func (s *Server) readAnalyticsRange(ctx context.Context, sqid, app string, from, to, now time.Time) (analytics.Summary, error) {
+	type read struct {
+		sum analytics.Summary
+		err error
 	}
-	for _, d := range sum.Days {
-		vals = append(vals, d.PV)
-		labels = append(labels, dayLabel(d.Date))
-	}
-	return vals, labels
-}
-
-// dayLabel shortens a UTC date to MM-DD: thirty bars cannot each carry a
-// year, and the window's own dates are printed in full beside the chart.
-func dayLabel(date string) string {
-	if len(date) == len("2006-01-02") {
-		return date[5:]
-	}
-	return date
-}
-
-// chartBars scales vals onto a w x h box: one column per reading, two units
-// of gap between columns, height proportional to the largest reading in the
-// window — returned as the second value, so the template can say what the
-// peak was rather than leaving the axis unlabelled.
-//
-// Nothing to plot — no readings, or nothing but zeros — returns no bars at
-// all: a row of flat rectangles under a "peak 0" caption is noise, and the
-// template renders no chart rather than an empty one. Coordinates are
-// rounded to two decimals for the reason sparkPoints rounds its own: the
-// trailing digits of a binary fraction are bytes on every page view that
-// change nothing anyone can see.
-func chartBars(vals []int64, labels []string, w, h float64) ([]chartBar, int64) {
-	var max int64
-	for _, v := range vals {
-		if v > max {
-			max = v
-		}
-	}
-	if len(vals) == 0 || max <= 0 {
-		return nil, max
-	}
-	step := w / float64(len(vals))
-	bw := step - 2
-	if bw <= 0 {
-		bw = step // more columns than gaps will fit: draw them touching
-	}
-	out := make([]chartBar, 0, len(vals))
-	for i, v := range vals {
-		b := chartBar{Value: v, X: round2(float64(i) * step), W: round2(bw)}
-		if i < len(labels) {
-			b.Label = labels[i]
-		}
-		if v > 0 {
-			b.H = round2(float64(v) / float64(max) * h)
-		}
-		b.Y = round2(h - b.H)
-		out = append(out, b)
-	}
-	return out, max
+	// "{}" is an empty day file, which ReadRange folds in as nothing.
+	r := readConcurrently(ctx, s.usageDayReader(now), []byte("{}"), usageDayLimit, func(st release.Store) read {
+		sum, err := analytics.ReadRange(ctx, st, sqid, app, from, to)
+		return read{sum, err}
+	})
+	return r.sum, r.err
 }
 
 func round2(f float64) float64 { return math.Round(f*100) / 100 }
